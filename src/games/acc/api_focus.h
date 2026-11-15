@@ -34,6 +34,16 @@
 //     gate (`acc api focus: light gate`) compares the lit scene colour before the first pass at output resolution,
 //     and a stage gate (`acc api focus: stage gate`) every other eye-size target those passes wrote (AO,
 //     reflections), as it stands then: which stage a difference in the light comes from.
+//   - Step 5 (acc_api_focus_dlaa, default 1, with step 4; log only so far): at the scene's end each focus view's lit
+//     scene colour through DLAA of our own with its own history (focus_dlaa.h). A DLAA gate (`acc api focus: dlaa
+//     gate`) at each eye's tone mapping pass: the focus view's output against the eye's upscaled colour, and the
+//     focus view's motion vectors against the game's own.
+//   - Step 5b (acc_api_focus_tone, default 1, with the DLAA): the eye's tone mapping pass (its whole output
+//     rectangle) drawn again for its focus view into a final image of ours, nothing of it interpreted: every parameter
+//     and input the eye's own, over the whole eye as it would lie around the focus view at the focus view's density
+//     (a viewport larger than the target, the scissor the focus view), with the colour input alone replaced by a
+//     texture laid out like the eye's holding the focus view's DLAA output (its scene colour without NGX) in its
+//     place. A tone gate (`acc api focus: tone gate`): that image against the eye's final one.
 #pragma once
 
 struct ID3D11Device;
@@ -46,6 +56,10 @@ struct ApiFocusConfig {
     bool after = true;      // step 3, velocity and translucency (with base)
     bool eyeCensus = true;  // log only: the per-eye passes' census at two gate frames (acc_api_eye_census)
     bool eyePasses = true;  // step 4, the per-eye passes (acc_api_focus_eye, with step 3)
+    bool dlaa = true;       // step 5, each focus view through DLAA at the scene's end (acc_api_focus_dlaa, with step 4)
+    bool dlaaEvaluate = true;  // false: its inputs only, no NGX (checks on any GPU)
+    bool tone = true;       // step 5b, the tone mapping pass drawn again per focus view (acc_api_focus_tone, with dlaa)
+    bool shaders = false;   // diagnostics: keep the shaders' code, write a pass's disassembly (acc_api_focus_shaders)
     double box = 0.30;      // of the eye's tangent span, both axes
     double density = 1.50;  // focus pixels per eye pixel
     unsigned gateFirst = 300, gateEvery = 90, gateSamples = 8;
@@ -64,8 +78,10 @@ struct ApiFocusTotals {
                        syntheses = 0, viewWrites = 0, gates = 0, gbufferGates = 0, twinTextures = 0, srvsSwapped = 0,
                        velocityReissued = 0, translucentReissued = 0, velocityGates = 0, censusRecords = 0,
                        censusWithRect = 0, eyeDrawsReissued = 0, eyeDispatchesReissued = 0, cbsRewritten = 0,
-                       lightGates = 0, screenRules = 0, fogTwins = 0, fogResamples = 0;  // screenRules: screen-to-UV rules taken through the clip remap
+                       lightGates = 0, screenRules = 0, fogTwins = 0, fogResamples = 0, dlaaRuns = 0, dlaaGates = 0, toneReissued = 0, toneCbsRewritten = 0, toneGates = 0;  // screenRules: screen-to-UV rules taken through the clip remap
     int focusSize[2] = {0, 0};
+    double lastDlaaBlockAgree[2] = {0, 0};  // the last DLAA gate's block-mean agreement per eye (0-1)
+    double lastToneBlockAgree[2] = {0, 0}, lastTonePointAgree[2] = {0, 0}, lastToneRatio[2] = {0, 0};  // the last tone gate's, and focus/eye brightness
     int stageTargets = 0;          // the last stage gate's targets compared
     double lastStageWorst = 1;     // and its worst agreement over them and both eyes (0-1)
     double lastAgree[2] = {0, 0};  // the last depth gate's agreement at 0,0 per eye (0-1)

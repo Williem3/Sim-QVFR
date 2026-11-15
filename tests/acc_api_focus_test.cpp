@@ -18,6 +18,7 @@
 #include <wrl/client.h>
 
 #include "games/acc/api_focus.h"
+#include "games/acc/focus_dlaa.h"
 #include "games/acc/focus_view.h"
 
 using Microsoft::WRL::ComPtr;
@@ -165,6 +166,35 @@ HzbUseOut ps_hzb(float4 pos : SV_Position) {
     o.stage = o.scene;  // a target of its own as well (UE's AO target): the stage gate's
     return o;
 }
+// ACC's post chain, in short, per eye: the scene colour upscaled to the eye's output size into the corner of a wider
+// texture (ACC's DLSS: 3462x2781 to 5190x4168 of 6928x4168), a half-size bloom from it (the eye over the same share
+// of its texture), and the tone mapper over the eye's whole output rectangle of the pair, UE's DrawRectangle at b1
+// and the bilinear clamps ((size - 0.5) / texture) in its own parameters.
+cbuffer PostRect : register(b1) { float4 PostPosScaleBias; float4 PostUvScaleBias; float4 PostInvSizes; };
+cbuffer ToneParams : register(b0) { float4 ToneClamp; };  // the colour's UV maximum, the bloom's
+struct PostOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; float2 screen : TEXCOORD1; };
+PostOut vs_post_rect(uint vertex : SV_VertexID) {
+    float2 c = float2(vertex == 1 ? 2 : 0, vertex == 2 ? 2 : 0);
+    PostOut o;
+    float2 px = PostPosScaleBias.zw + c * PostPosScaleBias.xy;
+    o.pos = float4(px * PostInvSizes.xy * float2(2, -2) + float2(-1, 1), 0, 1);
+    o.uv = (PostUvScaleBias.zw + c * PostUvScaleBias.xy) * PostInvSizes.zw;
+    o.screen = o.pos.xy;  // the view's own screen position: UE's tone mapper makes its vignette from it
+    return o;
+}
+Texture2D<float4> PostColour : register(t0);
+Texture2D<float4> PostBloom : register(t1);
+SamplerState PostSampler : register(s0);
+float4 ps_upscale(PostOut i) : SV_Target { return PostColour.SampleLevel(PostSampler, i.uv, 0); }
+float4 ps_bloom(PostOut i) : SV_Target { return PostColour.SampleLevel(PostSampler, i.uv, 0) * 0.5; }
+float4 ps_tone(PostOut i) : SV_Target {
+    float3 c = PostColour.SampleLevel(PostSampler, min(i.uv, ToneClamp.xy), 0).rgb +
+               PostBloom.SampleLevel(PostSampler, min(i.uv, ToneClamp.zw), 0).rgb * 0.5;
+    c *= 1 - 0.35 * dot(i.screen, i.screen);  // a vignette over the eye (ACC has one in VR: 2026-11-15 12:20)
+    float2 view = i.uv / ToneClamp.xy * 2 - 1;  // ... and a second one from the colour's UV, as a pass might
+    c *= 1 - 0.2 * dot(view, view);
+    return float4(c / (1 + c), 1);
+}
 float4 ps_velocity(VelOut i) : SV_Target {
     float2 v = i.cur.xy / i.cur.w - i.prev.xy / i.prev.w;
     uint z = asuint(i.pos.z);
@@ -221,6 +251,7 @@ int SIM_QVFR_TEST_MAIN() {
     config.gateFirst = 2;
     config.gateEvery = 1;
     config.gateSamples = 2;
+    config.dlaaEvaluate = false;  // the focus views' DLAA inputs only: NGX needs an RTX GPU
     check(acc::api_focus_start(device.Get(), config), "started on the device's immediate context");
 
     // The eyes: 128x96 each, side by side with UE's 2 px between, in a 260x99 target (UE's 6928x2784 shape).
@@ -241,6 +272,42 @@ int SIM_QVFR_TEST_MAIN() {
         return 1;
     ComPtr<ID3D11ComputeShader> hzbCs;
     ComPtr<ID3D11PixelShader> hzbPs;
+    // The post chain: an upscaled colour 1.5x the eye in a wider texture, a half-size bloom, the pair's final image.
+    const float wout = 1.5f * 128, houtPx = 1.5f * 96, cw = 260, ch = houtPx;
+    ComPtr<ID3D11VertexShader> postVs;
+    ComPtr<ID3D11PixelShader> upscalePs, bloomPs, tonePs;
+    ComPtr<ID3D11Texture2D> upTex, bloomTex, finalTex;
+    ComPtr<ID3D11RenderTargetView> upRtv, bloomRtv, finalRtv;
+    ComPtr<ID3D11ShaderResourceView> upSrv, bloomSrv;
+    ComPtr<ID3D11Buffer> postRect, toneParams;
+    {
+        const ComPtr<ID3DBlob> a = compile(kShaders, "vs_post_rect", "vs_5_0"), b = compile(kShaders, "ps_upscale", "ps_5_0"),
+                               c = compile(kShaders, "ps_bloom", "ps_5_0"), e = compile(kShaders, "ps_tone", "ps_5_0");
+        if (!a || !b || !c || !e)
+            return 1;
+        device->CreateVertexShader(a->GetBufferPointer(), a->GetBufferSize(), nullptr, &postVs);
+        device->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &upscalePs);
+        device->CreatePixelShader(c->GetBufferPointer(), c->GetBufferSize(), nullptr, &bloomPs);
+        device->CreatePixelShader(e->GetBufferPointer(), e->GetBufferSize(), nullptr, &tonePs);
+        D3D11_TEXTURE2D_DESC pd2 = {static_cast<UINT>(cw), static_cast<UINT>(ch), 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0},
+                                    D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        device->CreateTexture2D(&pd2, nullptr, &upTex);
+        device->CreateRenderTargetView(upTex.Get(), nullptr, &upRtv);
+        device->CreateShaderResourceView(upTex.Get(), nullptr, &upSrv);
+        pd2.Width /= 2;
+        pd2.Height /= 2;
+        device->CreateTexture2D(&pd2, nullptr, &bloomTex);
+        device->CreateRenderTargetView(bloomTex.Get(), nullptr, &bloomRtv);
+        device->CreateShaderResourceView(bloomTex.Get(), nullptr, &bloomSrv);
+        pd2.Width = static_cast<UINT>(2 * wout);
+        pd2.Height = static_cast<UINT>(houtPx);
+        pd2.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        device->CreateTexture2D(&pd2, nullptr, &finalTex);
+        device->CreateRenderTargetView(finalTex.Get(), nullptr, &finalRtv);
+        const D3D11_BUFFER_DESC cbd = {256, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
+        device->CreateBuffer(&cbd, nullptr, &postRect);
+        device->CreateBuffer(&cbd, nullptr, &toneParams);
+    }
     device->CreateComputeShader(hzbCsCode->GetBufferPointer(), hzbCsCode->GetBufferSize(), nullptr, &hzbCs);
     device->CreatePixelShader(hzbPsCode->GetBufferPointer(), hzbPsCode->GetBufferSize(), nullptr, &hzbPs);
     ComPtr<ID3D11VertexShader> rectVs;
@@ -402,6 +469,7 @@ int SIM_QVFR_TEST_MAIN() {
     // ACC's velocity target (RGBA16 UNORM), cleared to 0 (nothing moving) each frame.
     D3D11_TEXTURE2D_DESC vd = td;
     vd.Format = DXGI_FORMAT_R16G16B16A16_UNORM;
+    vd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;  // as ACC: its upscaler reads it
     ComPtr<ID3D11Texture2D> velocityTex;
     device->CreateTexture2D(&vd, nullptr, &velocityTex);
     ComPtr<ID3D11RenderTargetView> velocityRtv;
@@ -511,8 +579,8 @@ int SIM_QVFR_TEST_MAIN() {
             context->CSSetConstantBuffers(0, 1, hzbCbs);
             ID3D11ShaderResourceView* din = depthSrv.Get();
             context->CSSetShaderResources(0, 1, &din);
-            ID3D11UnorderedAccessView* hout = hzbUav[e].Get();
-            context->CSSetUnorderedAccessViews(0, 1, &hout, nullptr);
+            ID3D11UnorderedAccessView* hzbOut = hzbUav[e].Get();
+            context->CSSetUnorderedAccessViews(0, 1, &hzbOut, nullptr);
             context->CSSetShader(hzbCs.Get(), nullptr, 0);
             context->Dispatch(static_cast<UINT>(w / 2 + 7) / 8, static_cast<UINT>(h / 2 + 7) / 8, 1);
             ID3D11UnorderedAccessView* noU = nullptr;
@@ -671,6 +739,47 @@ int SIM_QVFR_TEST_MAIN() {
         const D3D11_VIEWPORT ovp = {0, 0, 64, 128, 0, 1};
         context->RSSetViewports(1, &ovp);
         context->Draw(3, 0);
+        // The post chain, eye by eye (the same textures for both, as ACC): upscale, bloom, tone mapping.
+        const auto rect = [&](float pw, float ph, float uw, float uh, float ux, float tw, float th) {
+            if (SUCCEEDED(context->Map(postRect.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                const float r[12] = {pw, ph, 0, 0, uw, uh, ux, 0, 1 / pw, 1 / ph, 1 / tw, 1 / th};
+                std::memcpy(m.pData, r, sizeof(r));
+                context->Unmap(postRect.Get(), 0);
+            }
+        };
+        const auto pass = [&](ID3D11RenderTargetView* target, float x, float pw, float ph, ID3D11PixelShader* shader,
+                              ID3D11ShaderResourceView* in0, ID3D11ShaderResourceView* in1) {
+            ID3D11ShaderResourceView* none2[2] = {};
+            context->PSSetShaderResources(0, 2, none2);
+            context->OMSetRenderTargets(1, &target, nullptr);
+            const D3D11_VIEWPORT pvp = {x, 0, pw, ph, 0, 1};
+            const D3D11_RECT psc = {static_cast<LONG>(x), 0, static_cast<LONG>(x + pw), static_cast<LONG>(ph)};
+            context->RSSetViewports(1, &pvp);
+            context->RSSetScissorRects(1, &psc);
+            ID3D11ShaderResourceView* in[2] = {in0, in1};
+            context->PSSetShaderResources(0, 2, in);
+            context->VSSetShader(postVs.Get(), nullptr, 0);
+            context->PSSetShader(shader, nullptr, 0);
+            context->Draw(3, 0);
+        };
+        if (SUCCEEDED(context->Map(toneParams.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+            const float tc[4] = {(wout - 0.5f) / cw, (houtPx - 0.5f) / ch, (wout / 2 - 0.5f) / (cw / 2), (houtPx / 2 - 0.5f) / (ch / 2)};
+            std::memcpy(m.pData, tc, sizeof(tc));
+            context->Unmap(toneParams.Get(), 0);
+        }
+        for (int e = 0; e < 2; ++e) {
+            ID3D11Buffer* postCbs[2] = {toneParams.Get(), postRect.Get()};
+            context->VSSetConstantBuffers(0, 2, postCbs);
+            context->PSSetConstantBuffers(0, 2, postCbs);
+            rect(wout, houtPx, w, h, e == 0 ? 0.0f : w + 2, bw, bh);  // the eye's scene colour to its output size
+            pass(upRtv.Get(), 0, wout, houtPx, upscalePs.Get(), gbufferSrv[0].Get(), nullptr);
+            rect(wout / 2, houtPx / 2, wout, houtPx, 0, cw, ch);
+            pass(bloomRtv.Get(), 0, wout / 2, houtPx / 2, bloomPs.Get(), upSrv.Get(), nullptr);
+            rect(wout, houtPx, wout, houtPx, 0, cw, ch);
+            pass(finalRtv.Get(), e * wout, wout, houtPx, tonePs.Get(), upSrv.Get(), bloomSrv.Get());
+        }
+        ID3D11ShaderResourceView* none2[2] = {};
+        context->PSSetShaderResources(0, 2, none2);
         acc::api_focus_frame_end();
     }
     const acc::ApiFocusTotals t = acc::api_focus_totals();
@@ -715,7 +824,7 @@ int SIM_QVFR_TEST_MAIN() {
                   "from the prepass on (each eye's HZB build, compute, light and HZB-reading draws, the pass after the base "
                   "pass, the output pass), %llu with the eye's geometry in another constant buffer", t.censusRecords,
                   t.censusWithRect);
-    check(t.censusRecords == 12 && t.censusWithRect >= 8, what);
+    check(t.censusRecords == 18 && t.censusWithRect >= 8, what);
     std::snprintf(what, sizeof(what), "the per-eye passes drawn again for the focus views: %llu draws and %llu dispatches "
                   "(of 20 each: per eye and frame a light and an HZB-reading draw, a compute pass and an HZB build), "
                   "%llu parameter buffers rewritten; the light gate ran (%llu): %.2f%% / %.2f%% of scene colour agrees, "
@@ -736,6 +845,58 @@ int SIM_QVFR_TEST_MAIN() {
     std::snprintf(what, sizeof(what), "each eye's fog volume given a focus twin (%llu) resampled from it every frame (%llu "
                   "times), read through the focus View's own factors", t.fogTwins, t.fogResamples);
     check(t.fogTwins == 2 && t.fogResamples >= 8, what);
+    std::snprintf(what, sizeof(what), "the tone mapping pass drawn again for each focus view (%llu, %llu parameter buffers "
+                  "mapped); the tone gate ran (%llu): points agree %.2f%% / %.2f%%, focus/eye brightness %.3f / %.3f",
+                  t.toneReissued, t.toneCbsRewritten, t.toneGates, t.lastTonePointAgree[0] * 100, t.lastTonePointAgree[1] * 100,
+                  t.lastToneRatio[0], t.lastToneRatio[1]);
+    check(t.toneReissued >= 8 && t.toneCbsRewritten >= 8 && t.toneGates >= 3 && t.lastTonePointAgree[0] > 0.9 &&
+              t.lastTonePointAgree[1] > 0.9 && std::fabs(t.lastToneRatio[0] - 1) < 0.05 && std::fabs(t.lastToneRatio[1] - 1) < 0.05,
+          what);
+    // The focus views' DLAA inputs (made at the first pass at output resolution, every frame with a scene): view
+    // 0's vectors where the moving object was drawn: it was 0.3 m left and 0.25 m down, so to where it was is left
+    // (x < 0) and down the image (y > 0).
+    {
+        double sx = 0, sy = 0;
+        unsigned long long moving = 0, texels = 0;
+        if (ID3D11Texture2D* vectors = acc::focus_dlaa_vectors(0)) {
+            D3D11_TEXTURE2D_DESC vecDesc{};
+            vectors->GetDesc(&vecDesc);
+            D3D11_TEXTURE2D_DESC stagingDesc = vecDesc;
+            stagingDesc.Usage = D3D11_USAGE_STAGING;
+            stagingDesc.BindFlags = 0;
+            stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            ComPtr<ID3D11Texture2D> staging;
+            D3D11_MAPPED_SUBRESOURCE vm{};
+            if (SUCCEEDED(device->CreateTexture2D(&stagingDesc, nullptr, &staging))) {
+                context->CopyResource(staging.Get(), vectors);
+                if (SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &vm))) {
+                    const auto half = [](uint16_t v) {
+                        const int e = (v >> 10) & 31, m = v & 1023;
+                        const double f = e == 0 ? std::ldexp(m, -24) : std::ldexp(m | 1024, e - 25);
+                        return v & 0x8000 ? -f : f;
+                    };
+                    for (UINT y = 0; y < vecDesc.Height; ++y) {
+                        const uint16_t* row = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(vm.pData) + y * vm.RowPitch);
+                        for (UINT x = 0; x < vecDesc.Width; ++x) {
+                            const double vx = half(row[x * 2]), vy = half(row[x * 2 + 1]);
+                            ++texels;
+                            if (std::fabs(vx) + std::fabs(vy) > 0.5) {
+                                ++moving;
+                                sx += vx;
+                                sy += vy;
+                            }
+                        }
+                    }
+                    context->Unmap(staging.Get(), 0);
+                }
+            }
+        }
+        const acc::ApiFocusTotals t2 = acc::api_focus_totals();
+        std::snprintf(what, sizeof(what), "the focus views' DLAA inputs made at each scene's end (%llu frames): view 0's vectors "
+                      "move in %llu of %llu texels, on average %.2f, %.2f px to where the point was (left and down the image)",
+                      t2.dlaaRuns, moving, texels, moving ? sx / moving : 0.0, moving ? sy / moving : 0.0);
+        check(t2.dlaaRuns >= 4 && moving * 5 > texels && moving && sx / moving < -0.5 && sy / moving > 0.5, what);
+    }
     acc::api_focus_stop();
     std::printf("%s\n", failures ? "acc_api_focus_test: FAILED" : "acc_api_focus_test: all passed");
     return failures ? 1 : 0;
