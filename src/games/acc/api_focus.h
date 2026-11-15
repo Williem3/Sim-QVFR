@@ -44,6 +44,16 @@
 //     (a viewport larger than the target, the scissor the focus view), with the colour input alone replaced by a
 //     texture laid out like the eye's holding the focus view's DLAA output (its scene colour without NGX) in its
 //     place. A tone gate (`acc api focus: tone gate`): that image against the eye's final one.
+//   - Step 6 (acc_api_focus_compose, default 1, with step 5b): QVFR shown. The focus view is the box in the eye's
+//     OUTPUT pixels (the output size from the tone mapping pass; one focus pixel per output pixel, its corner on a
+//     whole pixel, whatever the game's upscaling ratio), and right after the eye's tone mapping pass its final image
+//     goes into the eye's own final image texel for texel, with a feathered edge. Everything the game does with its
+//     final image after that (its mirror, the frame for the runtime) carries it. A compose gate (`acc api focus:
+//     compose gate`) reads it back.
+//   - Step 7 (acc_api_focus_gaze, default 1): the box follows the gaze: its centre each frame from the tangents the
+//     layer hands over at xrLocateViews (GameAdapter::wants_gaze), clamped inside the eye, then on the output grid.
+//     The focus Views carry the previous frame's box in their previous-frame matrices, so motion vectors and the
+//     focus views' DLAA history hold while it moves.
 #pragma once
 
 struct ID3D11Device;
@@ -55,10 +65,21 @@ struct ApiFocusConfig {
     bool base = true;       // step 2, the base pass
     bool after = true;      // step 3, velocity and translucency (with base)
     bool eyeCensus = true;  // log only: the per-eye passes' census at two gate frames (acc_api_eye_census)
+    unsigned censusFrame = 0;  // also a census at this frame, whatever the gates (acc_api_census_frame)
     bool eyePasses = true;  // step 4, the per-eye passes (acc_api_focus_eye, with step 3)
     bool dlaa = true;       // step 5, each focus view through DLAA at the scene's end (acc_api_focus_dlaa, with step 4)
     bool dlaaEvaluate = true;  // false: its inputs only, no NGX (checks on any GPU)
     bool tone = true;       // step 5b, the tone mapping pass drawn again per focus view (acc_api_focus_tone, with dlaa)
+    bool maskEyeLayout = true;  // mask passes (shadow projection): the pixel shader gets the eye's View laid out around
+                                // the focus view (acc_api_focus_mask_eye)
+    bool traceInEye = true;     // passes tracing through the screen (reflections) work in the eye's screen
+                                // (acc_api_focus_trace_eye)
+    bool gaze = true;           // step 7, the focus box follows the gaze (acc_api_focus_gaze, with [quad] gaze)
+    bool gazeSweep = false;     // diagnostics: a gaze that circles slowly, for runs with nobody in the headset
+                                // (acc_api_focus_gaze_sweep)
+    bool compose = true;    // step 6, each focus view's final image into its eye's (acc_api_focus_compose, with tone)
+    double feather = 0.04;  // the blended edge, of the box's shorter side (acc_api_focus_feather, percent)
+    bool outline = false;   // diagnostics: the box's edge drawn (acc_api_focus_outline)
     bool shaders = false;   // diagnostics: keep the shaders' code, write a pass's disassembly (acc_api_focus_shaders)
     double box = 0.30;      // of the eye's tangent span, both axes
     double density = 1.50;  // focus pixels per eye pixel
@@ -70,6 +91,9 @@ ApiFocusConfig api_focus_config(const wchar_t* ini);
 bool api_focus_start(ID3D11Device* device, const ApiFocusConfig& config);
 // Every xrEndFrame.
 void api_focus_frame_end();
+// Every stereo xrLocateViews (GameAdapter::qvfr_set_gaze): where each eye looks, as tangents (x right, y up) in that
+// eye's frame; `tracked` false: no gaze sample (straight ahead, with the menu's offset).
+void api_focus_set_gaze(const float (&tan)[2][2], const bool (&valid)[2], bool tracked);
 void api_focus_stop();
 
 // For tests.
@@ -78,8 +102,9 @@ struct ApiFocusTotals {
                        syntheses = 0, viewWrites = 0, gates = 0, gbufferGates = 0, twinTextures = 0, srvsSwapped = 0,
                        velocityReissued = 0, translucentReissued = 0, velocityGates = 0, censusRecords = 0,
                        censusWithRect = 0, eyeDrawsReissued = 0, eyeDispatchesReissued = 0, cbsRewritten = 0,
-                       lightGates = 0, screenRules = 0, fogTwins = 0, fogResamples = 0, dlaaRuns = 0, dlaaGates = 0, toneReissued = 0, toneCbsRewritten = 0, toneGates = 0;  // screenRules: screen-to-UV rules taken through the clip remap
+                       lightGates = 0, screenRules = 0, fogTwins = 0, fogResamples = 0, dlaaRuns = 0, dlaaGates = 0, toneReissued = 0, toneCbsRewritten = 0, toneGates = 0, pastes = 0, maskDraws = 0, eyeLayoutViews = 0, traceDraws = 0, gazeSets = 0, boxMoves = 0;  // screenRules: screen-to-UV rules taken through the clip remap
     int focusSize[2] = {0, 0};
+    double lastComposeSame[2] = {0, 0};  // the last compose gate's share of equal texels per eye (0-1)
     double lastDlaaBlockAgree[2] = {0, 0};  // the last DLAA gate's block-mean agreement per eye (0-1)
     double lastToneBlockAgree[2] = {0, 0}, lastTonePointAgree[2] = {0, 0}, lastToneRatio[2] = {0, 0};  // the last tone gate's, and focus/eye brightness
     int stageTargets = 0;          // the last stage gate's targets compared

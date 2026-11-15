@@ -38,7 +38,13 @@ public:
         return true;
     }
     // No focus cull yet. Live resolution: the views laid out again in the launch target (views.cpp).
-    void qvfr_set_gaze(const float (&tan)[2][2], const bool (&valid)[2], bool) override { views_set_gaze(tan, valid); }
+    void qvfr_set_gaze(const float (&tan)[2][2], const bool (&valid)[2], bool tracked) override {
+        if (apiFocus_)
+            api_focus_set_gaze(tan, valid, tracked);
+        else
+            views_set_gaze(tan, valid);
+    }
+    bool wants_gaze() const override { return apiFocus_ && apiFocusConfig_.gaze; }
     // The copies gate keeps its launch layout (views 2-3 at the eyes' size): no live resolution then.
     bool qvfr_live_resolution() const override { return !gates_.copies && GameAdapter::qvfr_live_resolution(); }
     void qvfr_set_live_layout(const Views4Layout& live) override {

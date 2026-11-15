@@ -182,6 +182,9 @@ public:
     // observes_d3d11() asks for it (a game's log-only D3D11 probes, ATS).
     virtual void d3d11_session(ID3D11Device* device) { (void)device; }
     virtual bool observes_d3d11() const { return false; }
+    // A game without the layer's QVFR pipeline that follows the gaze itself (ATS's API-level focus view, ACC's): the
+    // layer sets its gaze actions up and calls qvfr_note_views and qvfr_set_gaze at every stereo xrLocateViews.
+    virtual bool wants_gaze() const { return false; }
     // The OpenXR session began (true: xrBeginSession succeeded) or is being created or destroyed (false). Until
     // it begins, the runtime may have no views to answer with.
     virtual void session_running(bool running) { (void)running; }

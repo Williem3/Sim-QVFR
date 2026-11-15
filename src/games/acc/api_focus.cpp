@@ -75,6 +75,8 @@ unsigned gatesTaken = 0, censusesWritten = 0;
 bool censusNow = false;  // this frame is a census frame
 
 bool census_frame(uint64_t f) {
+    if (config.eyeCensus && config.censusFrame && f == config.censusFrame)  // a scene the depth gate never counts (the garage)
+        return true;
     if (!config.eyeCensus || censusesWritten >= 2 || gatesTaken >= config.gateSamples || f < config.gateFirst ||
         (f - config.gateFirst) % config.gateEvery != 0)
         return false;
@@ -163,10 +165,27 @@ struct EyeFocus {
     // The eye's focus View as last made (the full-size one): what the focus view's DLAA takes (focus_dlaa.h).
     float focusClipToPrevClip[16] = {}, focusJitter[2] = {};
     uint64_t focusViewFrame = ~0ull;
+    // The focus view's top left pixel in the eye's output image, once the box is on that grid (-1: not yet).
+    int boxPx[2] = {-1, -1};
+    int lastBoxPx[2] = {-1, -1};  // the frame before's (counting the box's moves)
     float otherRect[2] = {}, otherSize[2] = {}, otherBuffer[2] = {}, otherProj[4] = {};
 };
 EyeFocus eyes[2];
 int focusW = 0, focusH = 0;  // each focus view, fixed at the first one
+// The gaze (R1 step 7): as last handed over at xrLocateViews (another thread: under `mutex`), and this frame's copy,
+// taken at the frame's first observed call so both eyes' boxes are of one sample.
+struct Gaze {
+    float tan[2][2] = {};
+    bool valid[2] = {false, false};
+    bool tracked = false;
+} latestGaze, frameGaze;
+unsigned gazeLogged = 0;
+// Each eye's output size (ACC upscales its eyes: 3462x2781 drawn, 5190x4168 shown), from its whole-output pass (the
+// tone mapper's viewport); 0 until one was seen. With it the focus view is the box in OUTPUT pixels, one focus pixel
+// per output pixel, its corner on a whole output pixel: the focus image then goes into the eye's final image texel
+// for texel (R1 step 6), whatever the game's upscaling ratio.
+float outputSize[2] = {0, 0};
+bool outputSizeChanged = false;  // the focus size and every twin made for the old one go at the next frame's start
 
 const float* vec(const std::vector<float>& f, int v) { return f.data() + v * 4; }
 
@@ -213,7 +232,9 @@ EyeFocus* focus_for(const std::vector<float>& f) {
     }
     float eyeP[16], focusP[16];
     std::memcpy(eyeP, vec(f, fv::kViewToClipNoAA), sizeof(eyeP));
-    double cx = 0, cy = 0;  // straight ahead (no gaze yet)
+    // The box's centre: where the eye looks (its tangents), else straight ahead; kept inside the eye below.
+    double cx = config.gaze && frameGaze.valid[e] ? frameGaze.tan[e][0] : 0;
+    double cy = config.gaze && frameGaze.valid[e] ? frameGaze.tan[e][1] : 0;
     simqvfr::FocusBox box;
     if (!simqvfr::clamp_focus_centre(eyeP, config.box, config.box, cx, cy) ||
         !simqvfr::focus_projection(eyeP, config.box, config.box, cx, cy, box, focusP)) {
@@ -222,23 +243,52 @@ EyeFocus* focus_for(const std::vector<float>& f) {
         return nullptr;
     }
     std::memcpy(ef.proj, eyeP, sizeof(ef.proj));
-    const simqvfr::ClipRemap r = simqvfr::clip_remap(eyeP, focusP);
+    simqvfr::ClipRemap r = simqvfr::clip_remap(eyeP, focusP);
+    const float* viewSize = vec(f, fv::kViewSizeAndInvSize);
+    if (!focusW) {
+        const bool output = outputSize[0] > 0 && outputSize[1] > 0;
+        focusW = std::max(16, static_cast<int>(std::lround(output ? outputSize[0] * config.box : viewSize[0] * config.box * config.density)));
+        focusH = std::max(16, static_cast<int>(std::lround(output ? outputSize[1] * config.box : viewSize[1] * config.box * config.density)));
+        // The width 2 more than a multiple of 4: the pair's targets (2 x width + 4, the right view at half of that, as
+        // UE lays out its eyes) then halve twice exactly, as UE's do for its half- and quarter-size passes.
+        focusW = 4 * static_cast<int>(std::lround((focusW - 2) / 4.0)) + 2;
+        totals.focusSize[0] = focusW;
+        totals.focusSize[1] = focusH;
+        if (output)
+            simqvfr::logf("acc api focus: each focus view %dx%d (box %.0f%% of the eye's %gx%g output: one focus pixel per "
+                          "output pixel; the eye is drawn at %gx%g); the pair %dx%d",
+                          focusW, focusH, config.box * 100, outputSize[0], outputSize[1], viewSize[0], viewSize[1],
+                          2 * focusW + kGap, focusH);
+        else
+            simqvfr::logf("acc api focus: each focus view %dx%d (box %.0f%% of the eye's %gx%g tangent span, density %.0f%%); "
+                          "the pair %dx%d",
+                          focusW, focusH, config.box * 100, viewSize[0], viewSize[1], config.density * 100, 2 * focusW + kGap,
+                          focusH);
+    }
+    ef.boxPx[0] = ef.boxPx[1] = -1;
+    if (outputSize[0] > 0 && outputSize[1] > 0) {
+        ef.boxPx[0] = 0;  // (set below; marks that the last position is worth comparing)
+        // The box on the output grid: its size exactly focusW x focusH output pixels, its corner the nearest whole pixel.
+        const double wo = outputSize[0], ho = outputSize[1];
+        const double a = wo / focusW, c = ho / focusH;
+        const double centreX = -r.b / r.a, centreY = -r.d / r.c;  // the box's centre in the eye's clip space
+        const double left = std::clamp(std::round((centreX - 1 / a + 1) / 2 * wo), 0.0, wo - focusW);
+        const double top = std::clamp(std::round((1 - (centreY + 1 / c)) / 2 * ho), 0.0, ho - focusH);
+        r.a = a;
+        r.c = c;
+        r.b = -a * (2 * left / wo - 1 + 1 / a);
+        r.d = -c * (1 - 2 * top / ho - 1 / c);
+        if (ef.boxPx[0] >= 0 && (static_cast<int>(left) != ef.lastBoxPx[0] || static_cast<int>(top) != ef.lastBoxPx[1]))
+            ++totals.boxMoves;
+        ef.boxPx[0] = ef.lastBoxPx[0] = static_cast<int>(left);
+        ef.boxPx[1] = ef.lastBoxPx[1] = static_cast<int>(top);
+    }
     ef.prev = ef.valid ? ef.now : r;
     ef.now = r;
     ef.valid = true;
     ef.frame = now;
     std::memcpy(ef.eyeRectMin, vec(f, fv::kViewRectMin), sizeof(ef.eyeRectMin));
     std::memcpy(ef.eyeSize, vec(f, fv::kViewSizeAndInvSize), sizeof(ef.eyeSize));
-    if (!focusW) {
-        focusW = std::max(16, static_cast<int>(std::lround(ef.eyeSize[0] * config.box * config.density)));
-        focusH = std::max(16, static_cast<int>(std::lround(ef.eyeSize[1] * config.box * config.density)));
-        totals.focusSize[0] = focusW;
-        totals.focusSize[1] = focusH;
-        simqvfr::logf("acc api focus: each focus view %dx%d (box %.0f%% of the eye's %gx%g tangent span, density %.0f%%); "
-                      "the pair %dx%d",
-                      focusW, focusH, config.box * 100, ef.eyeSize[0], ef.eyeSize[1], config.density * 100,
-                      2 * focusW + kGap, focusH);
-    }
     return &ef;
 }
 
@@ -389,9 +439,14 @@ ID3D11Texture2D* twin_texture(ID3D11Resource* r) {
     static_cast<ID3D11Texture2D*>(r)->GetDesc(&d);
     const bool full = std::fabs(static_cast<float>(d.Width) - eyeBuffer[0]) < 0.5f &&
                       std::fabs(static_cast<float>(d.Height) - eyeBuffer[1]) < 0.5f;
-    // UE's half-size targets (3464x1392 of 6928x2784): the per-eye passes' half-resolution work (AO, reflections).
-    const bool half = config.eyePasses && std::fabs(2.0f * d.Width - eyeBuffer[0]) < 0.5f &&
-                      std::fabs(2.0f * d.Height - eyeBuffer[1]) < 0.5f;
+    // UE's half-size targets (3464x1392 of 6928x2784) and the quarter and eighth ones (1732x696: ACC's AO works a
+    // level lower in the pits and the garage, 2026-11-15 13:14): the per-eye passes' lower-resolution work.
+    int level = 0;
+    for (int k = 1; k <= 3 && config.eyePasses && !level; ++k)
+        if (std::fabs(static_cast<float>(d.Width << k) - eyeBuffer[0]) < 0.5f &&
+            std::fabs(static_cast<float>(d.Height << k) - eyeBuffer[1]) < 0.5f)
+            level = k;
+    const bool half = level > 0;
     const bool same = !full && !half && mipTwinEye.count(r) != 0;
     if ((!full && !half && !same) || d.SampleDesc.Count != 1)
         return nullptr;
@@ -402,8 +457,8 @@ ID3D11Texture2D* twin_texture(ID3D11Resource* r) {
     t.game = d;
     D3D11_TEXTURE2D_DESC td = d;
     if (!same) {
-        td.Width = static_cast<UINT>(full ? pair_buffer_width() : pair_buffer_width() / 2);
-        td.Height = static_cast<UINT>(full ? pair_buffer_height() : pair_buffer_height() / 2);
+        td.Width = static_cast<UINT>((pair_buffer_width() + (1 << level) - 1) >> level);
+        td.Height = static_cast<UINT>((pair_buffer_height() + (1 << level) - 1) >> level);
         td.MipLevels = 1;
     }
     td.MiscFlags &= ~static_cast<UINT>(D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
@@ -1442,7 +1497,8 @@ void velocity_gate() {
             continue;
         const double tol = 2 * 2.0 / focusW;  // two focus pixels of motion, in NDC
         const auto close = [&](const double (&f)[2], const double (&g)[2]) {
-            const double ex = ef.now.a * g[0], ey = ef.now.c * g[1];
+            // The focus view's motion: the eye's through the remap, and the box's own move since the last frame.
+            const double ex = ef.now.a * g[0] + (ef.now.b - ef.prev.b), ey = ef.now.c * g[1] + (ef.now.d - ef.prev.d);
             return std::fabs(f[0] - ex) <= tol + 0.05 * std::fabs(ex) && std::fabs(f[1] - ey) <= tol + 0.05 * std::fabs(ey);
         };
         uint64_t n = 0, neither = 0, both = 0, bothClose = 0, onlyFocus = 0, onlyEye = 0, depthN = 0, depthClose = 0;
@@ -1552,6 +1608,7 @@ bool past_scene(ID3D11View* v);
 void run_focus_dlaa(ID3D11DeviceContext* context);
 ID3D11Texture2D* texture_of(ID3D11View* v, ComPtr<ID3D11Resource>& hold);
 int eye_of_viewport(const D3D11_VIEWPORT& vp, bool& half);
+double halved(double v, int level);
 
 struct Census {
     uint64_t frame = ~0ull;
@@ -2045,6 +2102,31 @@ void build_value_map() {
     add(wh / bwh, fwh / fbwh);
     add(hh / bhh, fhh / fbhh);
     add((x1h + wh) / bwh, (fx1h + fwh) / fbwh);
+    for (int k = 2; k <= 3; ++k) {  // the quarter- and eighth-size passes' values, as the half-size ones
+        const double wk = halved(w, k), hk = halved(h, k), x1k = halved(x1, k), bwk = bw / (1 << k), bhk = bh / (1 << k);
+        const double fwk = halved(fw, k), fhk = halved(fh, k), fx1k = halved(fx1, k), fbwk = std::ceil(fbw / (1 << k)),
+                     fbhk = std::ceil(fbh / (1 << k));
+        for (const auto& [ev, fv2] : std::vector<std::pair<double, double>>{{wk, fwk}, {hk, fhk}, {x1k, fx1k}, {bhk, fbhk},
+                                                                           {x1k + wk, fx1k + fwk}}) {
+            px.push_back({ev, fv2});
+            add(ev, fv2);
+        }
+        for (const auto& [ev, fv2] : std::vector<std::pair<double, double>>{{wk, fwk}, {hk, fhk}, {bwk, fbwk}, {bhk, fbhk}}) {
+            add(1 / ev, 1 / fv2);
+            add(2 / ev, 2 / fv2);
+            add(0.5 / ev, 0.5 / fv2);
+        }
+        add(wk / bwk, fwk / fbwk);
+        add(hk / bhk, fhk / fbhk);
+        add(bwk / wk, fbwk / fwk);
+        add(bhk / hk, fbhk / fhk);
+        add((x1k + wk) / bwk, (fx1k + fwk) / fbwk);
+        add((wk - 0.5) / bwk, (fwk - 0.5) / fbwk);
+        add((hk - 0.5) / bhk, (fhk - 0.5) / fbhk);
+        add((x1k + 0.5) / bwk, (fx1k + 0.5) / fbwk);
+        add((x1k + wk - 0.5) / bwk, (fx1k + fwk - 0.5) / fbwk);
+        valueMap.pairs.push_back({{bwk / 64, bhk / 64}, {fbwk / 64, fbhk / 64}});
+    }
     add((w - 0.5) / bw, (fw - 0.5) / fbw);
     add((h - 0.5) / bh, (fh - 0.5) / fbh);
     add((x1 + 0.5) / bw, (fx1 + 0.5) / fbw);
@@ -2097,7 +2179,61 @@ std::vector<float> cbScratch;
 
 // The constant buffer a per-eye pass's focus re-issue binds in place of `b`: a View's focus twin, a parameter buffer
 // with the eye's geometry mapped to the focus pair's, or `b` itself.
-ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye) {
+// The eye's View for a pixel shader that works from SV_Position with parameters made for the EYE's screen (UE's
+// shadow projection: its screen-to-shadow matrix; 2026-11-15 the garage's shadows lay in the focus box as dark shapes,
+// the whole eye's shadow picture shrunk into it). The eye's matrices as they are, and its pixels laid out as the whole
+// eye would lie around the focus view in the twins (a rectangle larger than the focus view, its corner outside the
+// target): every screen position the shader derives from a focus pixel is then the eye's, and the eye's own
+// parameters hold. Rasterising is the vertex shader's, which keeps the focus View.
+struct EyeLayoutView {
+    ComPtr<ID3D11Buffer> buffer;
+    uint64_t generation = ~0ull, frame = ~0ull;
+    int eye = -1;
+};
+std::unordered_map<ID3D11Buffer*, EyeLayoutView> eyeLayoutViews;
+std::vector<float> eyeLayoutScratch;
+
+ID3D11Buffer* eye_layout_view(ID3D11Buffer* b, int e) {
+    const auto s = shadows.find(b);
+    if (s == shadows.end() || !looks_like_view(s->second.floats) || (e != 0 && e != 1) || !eyes[e].valid)
+        return nullptr;
+    EyeLayoutView& t = eyeLayoutViews[b];
+    const uint64_t now = frame.load(std::memory_order_relaxed);
+    if (t.buffer && t.generation == s->second.generation && t.frame == now && t.eye == e)
+        return t.buffer.Get();
+    const unsigned bytes = static_cast<unsigned>(s->second.floats.size() * 4);
+    if (!t.buffer) {
+        const D3D11_BUFFER_DESC d = {bytes, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        if (FAILED(device->CreateBuffer(&d, nullptr, &t.buffer)))
+            return nullptr;
+    }
+    const simqvfr::ClipRemap& r = eyes[e].now;
+    const double wv = focusW * r.a, hv = focusH * r.c;  // the eye at the focus view's density
+    const double left = (0.5 - (1 + r.b) / (2 * r.a)) * wv, top = (0.5 - (1 - r.d) / (2 * r.c)) * hv;  // the focus view in it
+    fv::Params p;  // no remap: the eye's own projection
+    p.rectMin[0] = static_cast<float>(focus_x0(e) - left);
+    p.rectMin[1] = static_cast<float>(-top);
+    p.size[0] = static_cast<float>(wv);
+    p.size[1] = static_cast<float>(hv);
+    p.buffer[0] = static_cast<float>(pair_buffer_width());
+    p.buffer[1] = static_cast<float>(pair_buffer_height());
+    eyeLayoutScratch.resize(s->second.floats.size());
+    if (!fv::synthesize(s->second.floats.data(), eyeLayoutScratch.size(), p, eyeLayoutScratch.data()))
+        return nullptr;
+    // Its jitter stays the eye's (synthesize scaled it to the larger rectangle), and reads stay inside the focus view.
+    std::memcpy(eyeLayoutScratch.data() + fv::kTemporalAAJitter * 4, s->second.floats.data() + fv::kTemporalAAJitter * 4, 16);
+    const double bw = p.buffer[0], bh = p.buffer[1], x0 = focus_x0(e);
+    fv::detail::set4(eyeLayoutScratch.data(), fv::kBufferBilinearUVMinMax, (x0 + 0.5) / bw, 0.5 / bh, (x0 + focusW - 0.5) / bw,
+                     (focusH - 0.5) / bh);
+    context1->UpdateSubresource(t.buffer.Get(), 0, nullptr, eyeLayoutScratch.data(), 0, 0);
+    t.generation = s->second.generation;
+    t.frame = now;
+    t.eye = e;
+    ++totals.eyeLayoutViews;
+    return t.buffer.Get();
+}
+
+ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout = false, bool eyeParameters = false) {
     rewritten = false;
     if (!b)
         return nullptr;
@@ -2105,9 +2241,13 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye) {
     if (s == shadows.end() || s->second.floats.size() * 4 != buffer_bytes(b))
         return b;
     if (looks_like_view(s->second.floats)) {
-        ID3D11Buffer* t = twin_view(b);
+        ID3D11Buffer* t = eyeLayout ? eye_layout_view(b, eye) : nullptr;
+        if (!t)
+            t = twin_view(b);
         return t ? t : b;
     }
+    if (eyeParameters)  // the pass works in the eye's screen: its own parameters as the game wrote them
+        return b;
     TwinCb& t = twinCbs[b];
     const uint64_t now = frame.load(std::memory_order_relaxed);
     if (t.generation == s->second.generation && t.frame == now && t.eye == eye) {
@@ -2192,25 +2332,37 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye) {
 }
 
 // The eye whose rectangle (full or half size) `vp` is, or -1.
-int eye_of_viewport(const D3D11_VIEWPORT& vp, bool& half) {
-    half = false;
+// A size halved `level` times as UE halves its (each time rounded up).
+double halved(double v, int level) {
+    for (int k = 0; k < level; ++k)
+        v = std::ceil(v / 2);
+    return v;
+}
+
+// The eye whose rectangle `vp` is at full size or halved `level` times (1 to 3), or -1.
+int eye_of_viewport_level(const D3D11_VIEWPORT& vp, int& level) {
+    level = 0;
     if (std::fabs(vp.TopLeftY) > 0.5f)
         return -1;
     for (int e = 0; e < 2; ++e) {
         const EyeFocus& ef = eyes[e];
         if (!ef.valid)
             continue;
-        if (std::fabs(vp.TopLeftX - ef.eyeRectMin[0]) < 0.5f && std::fabs(vp.Width - ef.eyeSize[0]) < 0.5f &&
-            std::fabs(vp.Height - ef.eyeSize[1]) < 0.5f)
-            return e;
-        if (std::fabs(vp.TopLeftX - std::ceil(ef.eyeRectMin[0] / 2)) < 0.5f &&
-            std::fabs(vp.Width - std::ceil(ef.eyeSize[0] / 2)) < 0.5f &&
-            std::fabs(vp.Height - std::ceil(ef.eyeSize[1] / 2)) < 0.5f) {
-            half = true;
-            return e;
-        }
+        for (int k = 0; k <= 3; ++k)
+            if (std::fabs(vp.TopLeftX - halved(ef.eyeRectMin[0], k)) < 0.5f && std::fabs(vp.Width - halved(ef.eyeSize[0], k)) < 0.5f &&
+                std::fabs(vp.Height - halved(ef.eyeSize[1], k)) < 0.5f) {
+                level = k;
+                return e;
+            }
     }
     return -1;
+}
+
+int eye_of_viewport(const D3D11_VIEWPORT& vp, bool& half) {
+    int level = 0;
+    const int e = eye_of_viewport_level(vp, level);
+    half = level > 0;
+    return e;
 }
 
 float map_pixel(float v) {
@@ -2219,11 +2371,12 @@ float map_pixel(float v) {
 }
 
 // Stage constant buffers swapped for their focus versions; counts the rewritten parameter buffers.
-int focus_cbs(ID3D11Buffer* const (&in)[kSlots], ID3D11Buffer* (&out)[kSlots], int eye) {
+int focus_cbs(ID3D11Buffer* const (&in)[kSlots], ID3D11Buffer* (&out)[kSlots], int eye, bool eyeLayout = false,
+              bool eyeParameters = false) {
     int rewritten = 0;
     for (int i = 0; i < kSlots; ++i) {
         bool r = false;
-        out[i] = focus_cb(in[i], r, eye);
+        out[i] = focus_cb(in[i], r, eye, eyeLayout, eyeParameters);
         rewritten += r ? 1 : 0;
     }
     return rewritten;
@@ -2271,8 +2424,9 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
     D3D11_VIEWPORT oldVp[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
     UINT nVp = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
     context->RSGetViewports(&nVp, oldVp);
-    bool half = false;
-    const int e = nVp >= 1 ? eye_of_viewport(oldVp[0], half) : -1;
+    int level = 0;
+    const int e = nVp >= 1 ? eye_of_viewport_level(oldVp[0], level) : -1;
+    const bool half = level > 0;
     if (e < 0 || (rtTop == 0 && !dsv))
         return false;
     build_value_map();
@@ -2293,23 +2447,80 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
     context1->VSGetConstantBuffers1(0, kSlots, vs, vsFirst, vsNum);
     context1->PSGetConstantBuffers1(0, kSlots, ps, psFirst, psNum);
     ID3D11Buffer* vsF[kSlots], * psF[kSlots];
-    const int rewritten = focus_cbs(vs, vsF, e) + focus_cbs(ps, psF, e);
+    // A mask pass: geometry on the eye depth into one 8-bit target of the eye pair's size (UE's shadow projection into
+    // its light attenuation target; scene colour is 16-bit float). Its pixel shader works from SV_Position with the
+    // eye's screen-to-shadow matrix: it gets the eye's View laid out around the focus view (eye_layout_view).
+    bool mask = false;
+    if (config.maskEyeLayout && dsv && rtTop == 1 && rtvs[0] && !half) {
+        D3D11_RENDER_TARGET_VIEW_DESC md{};
+        rtvs[0]->GetDesc(&md);
+        mask = md.Format == DXGI_FORMAT_B8G8R8A8_UNORM || md.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+               md.Format == DXGI_FORMAT_R8G8B8A8_UNORM || md.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    }
+    totals.maskDraws += mask ? 1 : 0;
     ID3D11ShaderResourceView* srvs[kSrvSlots] = {};
     ID3D11ShaderResourceView* srvTwin[kSrvSlots] = {};
     context->PSGetShaderResources(0, kSrvSlots, srvs);
+    // A pass tracing through the eye's screen (UE's screen-space reflections: it reads the eye's HZB and the previous
+    // frame's upscaled colour, a texture taller than the eye targets). Traced inside the focus view alone, a ray that
+    // leaves the box finds nothing and the reflection is lost (2026-11-15 13:20, the garage: the focus views'
+    // reflections 30% weaker than the eyes', scene colour 3% darker). So its pixel shader works in the EYE's screen:
+    // the eye's View laid out around the focus view, the eye's own parameters and the eye's own HZB; what it reads at
+    // its own pixel (depth, the GBuffer) and what it writes are the focus view's twins.
+    // Recognised by its own output as well: one 16-bit float target of the eye pair's size that is not scene colour
+    // (UE binds inputs it no longer reads: the AO pass, into an 8-bit target, still has both textures bound, and was
+    // taken for one at 13:22).
+    bool traces = false;
+    bool ownFloatTarget = false;
+    if (config.traceInEye && level == 0 && !dsv && rtTop == 1 && rtvs[0]) {
+        D3D11_RENDER_TARGET_VIEW_DESC fd{};
+        rtvs[0]->GetDesc(&fd);
+        ComPtr<ID3D11Resource> target;
+        rtvTwin[0]->GetResource(&target);
+        ownFloatTarget = fd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && target.Get() != frameColourTwin.Get();
+    }
+    if (ownFloatTarget) {
+        bool hzb = false, tall = false;
+        for (int i = 0; i < kSrvSlots; ++i) {
+            if (!srvs[i])
+                continue;
+            ComPtr<ID3D11Resource> r;
+            srvs[i]->GetResource(&r);
+            if (mipTwinEye.count(r.Get()))
+                hzb = true;
+            else if (!tall) {
+                D3D11_RESOURCE_DIMENSION dim{};
+                r->GetType(&dim);
+                if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+                    D3D11_TEXTURE2D_DESC td{};
+                    static_cast<ID3D11Texture2D*>(r.Get())->GetDesc(&td);
+                    tall = td.Height > eyeBuffer[1] + 0.5f && td.Width >= eyeBuffer[0] * 0.5f;
+                }
+            }
+        }
+        traces = hzb && tall;
+    }
+    totals.traceDraws += traces ? 1 : 0;
+    const int rewritten = focus_cbs(vs, vsF, e) + focus_cbs(ps, psF, e, mask || traces, traces);
     for (int i = 0; i < kSrvSlots; ++i) {
         srvTwin[i] = srvs[i];
-        if (srvs[i])
-            if (ID3D11ShaderResourceView* t = twin_srv(srvs[i]))
-                srvTwin[i] = t;
+        if (!srvs[i])
+            continue;
+        if (traces) {  // the eye's own HZB stays
+            ComPtr<ID3D11Resource> r;
+            srvs[i]->GetResource(&r);
+            if (mipTwinEye.count(r.Get()))
+                continue;
+        }
+        if (ID3D11ShaderResourceView* t = twin_srv(srvs[i]))
+            srvTwin[i] = t;
     }
     D3D11_RECT oldSc[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
     UINT nSc = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
     context->RSGetScissorRects(&nSc, oldSc);
-    const float fx = half ? static_cast<float>(std::ceil((e == 0 ? 0 : focusW + kGap) / 2.0))
-                          : static_cast<float>(e == 0 ? 0 : focusW + kGap);
-    const float fwv = half ? static_cast<float>(std::ceil(focusW / 2.0)) : static_cast<float>(focusW);
-    const float fhv = half ? static_cast<float>(std::ceil(focusH / 2.0)) : static_cast<float>(focusH);
+    const float fx = static_cast<float>(halved(e == 0 ? 0 : focusW + kGap, level));
+    const float fwv = static_cast<float>(halved(focusW, level));
+    const float fhv = static_cast<float>(halved(focusH, level));
     const D3D11_VIEWPORT vp = {fx, 0, fwv, fhv, oldVp[0].MinDepth, oldVp[0].MaxDepth};
     D3D11_RECT sc = {static_cast<LONG>(fx), 0, static_cast<LONG>(fx + fwv), static_cast<LONG>(fhv)};
     if (nSc >= 1) {  // the game's scissor through the map where it is the eye's geometry, else the focus rectangle
@@ -2671,6 +2882,9 @@ void light_gate() {
                 }
             }
         uint64_t blocks = 0, blocksAgree = 0;
+        size_t worst = 0;
+        float worstBy = -1, worstF = 0, worstE = 0;
+        double capF = 0, capE = 0;  // the brightness with each block's mean capped at 3 (what tone mapping keeps)
         for (size_t b = 0; b < blockN.size(); ++b)
             if (blockN[b]) {
                 float mf[4] = {}, me[4] = {};
@@ -2680,7 +2894,17 @@ void light_gate() {
                 }
                 ++blocks;
                 blocksAgree += close(mf, me) ? 1 : 0;
+                const float sf = mf[0] + mf[1] + mf[2], se = me[0] + me[1] + me[2];
+                capF += std::min(sf, 3.0f);
+                capE += std::min(se, 3.0f);
+                if (std::fabs(sf - se) > worstBy)
+                    worstBy = std::fabs(sf - se), worst = b, worstF = sf, worstE = se;
             }
+        if (gatesTaken <= 4)
+            simqvfr::logf("acc api focus: light gate %u eye %d: the block that differs most at %d,%d (of %dx%d blocks): focus %.3f, "
+                          "eye %.3f (r+g+b); the brightness with block means capped at 3: focus/eye %.3f",
+                          gatesTaken, e, static_cast<int>(worst % bw), static_cast<int>(worst / bw), bw, bh, worstF, worstE,
+                          capE > 0 ? capF / capE : 0);
         blockEye[e] = blocks ? static_cast<double>(blocksAgree) / blocks : 0;
         agreeEye[e] = n ? static_cast<double>(agree) / n : 0;
         ratioEye[e] = sumE > 0 ? sumF / sumE : 0;
@@ -3059,6 +3283,170 @@ void focus_to_eye_uv(int e, double& sx, double& sy, double& bx, double& by) {
     by = 0.5 - (1 - ef.now.d) / (2 * ef.now.c);
 }
 
+// R1 step 6: the focus view's final image into the eye's own final image, texel for texel (the box is on the output
+// grid), right after the eye's tone mapping pass and before anything the game draws over its final image or does
+// with it (its mirror, the frame it hands the runtime). A feathered edge blends it into the eye's own pixels.
+ComPtr<ID3D11VertexShader> pasteVs;
+ComPtr<ID3D11PixelShader> pastePs;
+ComPtr<ID3D11Buffer> pasteParams;
+ComPtr<ID3D11BlendState> pasteBlend;
+ComPtr<ID3D11RasterizerState> pasteRaster;
+ComPtr<ID3D11ShaderResourceView> focusFinalSrv;
+int composeImages = 0;
+
+bool paste_ready() {
+    if (pasteVs)
+        return true;
+    static const char kCode[] = R"(
+Texture2D<float4> Focus : register(t0);
+cbuffer Params : register(b0) { float4 SourceAndSize; float4 FeatherOutline; };
+struct Out { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+Out vs(uint id : SV_VertexID) {
+    Out o;
+    o.uv = float2(id == 1 ? 2 : 0, id == 2 ? 2 : 0);
+    o.pos = float4(o.uv.x * 2 - 1, 1 - o.uv.y * 2, 0, 1);
+    return o;
+}
+float4 ps(Out i) : SV_Target {
+    float2 p = i.uv * SourceAndSize.zw;  // the pixel within the focus view (centres at .5)
+    float4 c = Focus.Load(int3(SourceAndSize.xy + floor(p), 0));
+    float edge = min(min(p.x, SourceAndSize.z - p.x), min(p.y, SourceAndSize.w - p.y));
+    if (edge < FeatherOutline.y)
+        return float4(1, 0.1, 0.8, 1);  // diagnostics: the box's outline
+    return float4(c.rgb, FeatherOutline.x > 0 ? saturate(edge / FeatherOutline.x) : 1);
+}
+)";
+    ComPtr<ID3DBlob> v, f, errors;
+    const D3D11_BUFFER_DESC bd = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    D3D11_BLEND_DESC bl{};
+    bl.RenderTarget[0].BlendEnable = TRUE;
+    bl.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    bl.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    bl.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    bl.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
+    bl.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+    bl.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    bl.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE;
+    const D3D11_RASTERIZER_DESC rs = {D3D11_FILL_SOLID, D3D11_CULL_NONE, FALSE, 0, 0, 0, TRUE, FALSE, FALSE, FALSE};
+    if (FAILED(D3DCompile(kCode, sizeof(kCode) - 1, "acc_focus_paste", nullptr, nullptr, "vs", "vs_5_0", 0, 0, &v, &errors)) ||
+        FAILED(D3DCompile(kCode, sizeof(kCode) - 1, "acc_focus_paste", nullptr, nullptr, "ps", "ps_5_0", 0, 0, &f, &errors)) ||
+        FAILED(device->CreateVertexShader(v->GetBufferPointer(), v->GetBufferSize(), nullptr, &pasteVs)) ||
+        FAILED(device->CreatePixelShader(f->GetBufferPointer(), f->GetBufferSize(), nullptr, &pastePs)) ||
+        FAILED(device->CreateBuffer(&bd, nullptr, &pasteParams)) || FAILED(device->CreateBlendState(&bl, &pasteBlend)) ||
+        FAILED(device->CreateRasterizerState(&rs, &pasteRaster))) {
+        pasteVs.Reset();
+        return false;
+    }
+    return true;
+}
+
+// Eye `e`'s focus view (of focusFinal) into the game's final image `gameRtv`, whose viewport for that eye is `gvp`.
+// The caller holds a state guard. True: drawn.
+bool paste_focus(ID3D11DeviceContext* context, int e, const D3D11_VIEWPORT& gvp, ID3D11RenderTargetView* gameRtv) {
+    const EyeFocus& ef = eyes[e];
+    if (ef.boxPx[0] < 0 || !focusFinal || !paste_ready())
+        return false;
+    if (!focusFinalSrv) {
+        D3D11_RENDER_TARGET_VIEW_DESC rd{};
+        focusFinalRtv->GetDesc(&rd);
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.Format = rd.Format;
+        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sd.Texture2D.MipLevels = 1;
+        if (FAILED(device->CreateShaderResourceView(focusFinal.Get(), &sd, &focusFinalSrv)))
+            return false;
+    }
+    const float params[8] = {static_cast<float>(focus_x0(e)), 0, static_cast<float>(focusW), static_cast<float>(focusH),
+                             static_cast<float>(config.feather * std::min(focusW, focusH)), config.outline ? 3.0f : 0.0f, 0, 0};
+    context->UpdateSubresource(pasteParams.Get(), 0, nullptr, params, 0, 0);
+    const D3D11_VIEWPORT vp = {gvp.TopLeftX + ef.boxPx[0], gvp.TopLeftY + ef.boxPx[1], static_cast<float>(focusW),
+                               static_cast<float>(focusH), 0, 1};
+    const D3D11_RECT sc = {static_cast<LONG>(vp.TopLeftX), static_cast<LONG>(vp.TopLeftY), static_cast<LONG>(vp.TopLeftX + focusW),
+                           static_cast<LONG>(vp.TopLeftY + focusH)};
+    ID3D11Buffer* cb = pasteParams.Get();
+    ID3D11ShaderResourceView* in = focusFinalSrv.Get();
+    ID3D11ShaderResourceView* none = nullptr;
+    const float factor[4] = {1, 1, 1, 1};
+    context->OMSetRenderTargets(1, &gameRtv, nullptr);
+    context->OMSetBlendState(pasteBlend.Get(), factor, 0xffffffff);
+    context->OMSetDepthStencilState(nullptr, 0);
+    context->RSSetState(pasteRaster.Get());
+    context->RSSetViewports(1, &vp);
+    context->RSSetScissorRects(1, &sc);
+    context->IASetInputLayout(nullptr);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->VSSetShader(pasteVs.Get(), nullptr, 0);
+    context->GSSetShader(nullptr, nullptr, 0);
+    context->HSSetShader(nullptr, nullptr, 0);
+    context->DSSetShader(nullptr, nullptr, 0);
+    context->PSSetShader(pastePs.Get(), nullptr, 0);
+    context->PSSetConstantBuffers(0, 1, &cb);
+    context->PSSetShaderResources(0, 1, &in);
+    context->Draw(3, 0);
+    context->PSSetShaderResources(0, 1, &none);
+    context->OMSetRenderTargets(0, nullptr, nullptr);
+    ++totals.pastes;
+    return true;
+}
+
+// A gate frame's check of the paste: the eye's final image inside the box (the feathered edge left out) against the
+// focus view's final image, texel for texel.
+void compose_gate(int e, const D3D11_VIEWPORT& gvp, ID3D11Texture2D* eyeFinal) {
+    const EyeFocus& ef = eyes[e];
+    D3D11_TEXTURE2D_DESC od{};
+    eyeFinal->GetDesc(&od);
+    if (ef.boxPx[0] < 0 || !colour_supported(od.Format))
+        return;
+    const int x0 = static_cast<int>(gvp.TopLeftX) + ef.boxPx[0], y0 = static_cast<int>(gvp.TopLeftY) + ef.boxPx[1];
+    const D3D11_BOX box = {static_cast<UINT>(x0), static_cast<UINT>(y0), 0, static_cast<UINT>(x0 + focusW), static_cast<UINT>(y0 + focusH), 1};
+    Readback focusR, eyeR;
+    if (box.right > od.Width || box.bottom > od.Height || !read_back(focusFinal.Get(), nullptr, focusR) ||
+        !read_back(eyeFinal, &box, eyeR))
+        return;
+    const int margin = static_cast<int>(config.feather * std::min(focusW, focusH)) + 4;
+    uint64_t n = 0, same = 0;
+    for (int y = margin; y < focusH - margin; y += 3)
+        for (int x = margin; x < focusW - margin; x += 3) {
+            float cf[4], ce[4];
+            if (!colour_at(focusR, focus_x0(e) + x, y, cf) || !colour_at(eyeR, x0 + x, y0 + y, ce))
+                continue;
+            ++n;
+            same += std::fabs(cf[0] - ce[0]) <= 0.006f && std::fabs(cf[1] - ce[1]) <= 0.006f && std::fabs(cf[2] - ce[2]) <= 0.006f ? 1 : 0;
+        }
+    totals.lastComposeSame[e] = n ? static_cast<double>(same) / n : 0;
+    if (composeImages < 4) {  // the eye's final image around the box, as shown: the seam to look at
+        ++composeImages;
+        const int m = 200;
+        D3D11_BOX around = box;
+        around.left = static_cast<UINT>(std::max(static_cast<int>(gvp.TopLeftX), x0 - m));
+        around.top = static_cast<UINT>(std::max(0, y0 - m));
+        around.right = static_cast<UINT>(std::min(static_cast<int>(gvp.TopLeftX + gvp.Width), x0 + focusW + m));
+        around.bottom = static_cast<UINT>(std::min(static_cast<int>(od.Height), y0 + focusH + m));
+        Readback shown;
+        if (read_back(eyeFinal, &around, shown)) {
+            const unsigned w = around.right - around.left, h = around.bottom - around.top;
+            std::vector<uint8_t> img(static_cast<size_t>(w) * h * 4, 255);
+            for (unsigned y = 0; y < h; ++y)
+                for (unsigned x = 0; x < w; ++x) {
+                    float c[4] = {};
+                    colour_at(shown, static_cast<int>(around.left + x), static_cast<int>(around.top + y), c);
+                    uint8_t* o = &img[(static_cast<size_t>(y) * w + x) * 4];
+                    o[0] = static_cast<uint8_t>(std::clamp(c[2], 0.0f, 1.0f) * 255);
+                    o[1] = static_cast<uint8_t>(std::clamp(c[1], 0.0f, 1.0f) * 255);
+                    o[2] = static_cast<uint8_t>(std::clamp(c[0], 0.0f, 1.0f) * 255);
+                }
+            const std::wstring path = captures_path(L"acc-focus-composed-gate" + std::to_wstring(gatesTaken) + L"-eye" + std::to_wstring(e) + L".png");
+            if (simqvfr::write_png_bgra(path, img, w, h))
+                simqvfr::logf("acc api focus: compose gate %u eye %d: the eye's final image around the box (%u px beyond it) in %ls",
+                              gatesTaken, e, static_cast<unsigned>(m), path.c_str());
+        }
+    }
+    simqvfr::logf("acc api focus: compose gate %u frame %llu eye %d: the focus view %dx%d in the eye's final image at %d,%d "
+                  "(of its %gx%g): %.2f%% of %llu texels inside the feathered edge equal the focus view's",
+                  gatesTaken, static_cast<unsigned long long>(fs.frame), e, focusW, focusH, ef.boxPx[0], ef.boxPx[1], gvp.Width,
+                  gvp.Height, totals.lastComposeSame[e] * 100, static_cast<unsigned long long>(n));
+}
+
 // An eye's whole-output pass (the tone mapper)? Its eye, or -1.
 int output_pass_eye(const D3D11_VIEWPORT& vp, ID3D11RenderTargetView* rtv, D3D11_TEXTURE2D_DESC& target) {
     if (!rtv || vp.Height <= eyeBuffer[1] || std::fabs(vp.TopLeftY) > 0.5f)
@@ -3084,6 +3472,7 @@ int output_pass_eye(const D3D11_VIEWPORT& vp, ID3D11RenderTargetView* rtv, D3D11
 // where the focus view is. Only the pixels inside the scissor are drawn, so only that part of it is ever read. UE's
 // DrawRectangle (recognised by the game's own values) gets its UV scale and bias for our texture's whole-texel
 // size and placement; every other UV the pass derives is the eye's to within a texel of the bloom.
+void tone_gate(int e);
 ComPtr<ID3D11Texture2D> virtualColour;
 ComPtr<ID3D11ShaderResourceView> virtualColourSrv;
 
@@ -3107,6 +3496,14 @@ bool reissue_tone(ID3D11DeviceContext* context, const hooks::DrawCall& call, int
         return false;
     const double wout = gvp.Width, hout = gvp.Height, cw = cd.Width, ch = cd.Height;
     const double fw = focusW, fh = focusH;
+    if (std::fabs(outputSize[0] - gvp.Width) > 0.5f || std::fabs(outputSize[1] - gvp.Height) > 0.5f) {
+        outputSize[0] = gvp.Width;
+        outputSize[1] = gvp.Height;
+        outputSizeChanged = true;  // the focus views sized and placed on this grid from the next frame on
+        simqvfr::logf("acc api focus: each eye's output is %gx%g (its tone mapping pass); the focus views take that grid from the "
+                      "next frame", gvp.Width, gvp.Height);
+        return false;
+    }
     if (config.shaders && !toneShadersDumped) {
         toneShadersDumped = true;
         dump_bound_shaders(context, L"acc-tone");
@@ -3187,7 +3584,12 @@ bool reissue_tone(ID3D11DeviceContext* context, const hooks::DrawCall& call, int
     ComPtr<ID3D11Resource> targetHold;
     D3D11_TEXTURE2D_DESC gd{};
     texture_of(gameRtv, targetHold)->GetDesc(&gd);
-    if (!focusFinal || focusFinalFormat != gd.Format) {
+    D3D11_TEXTURE2D_DESC finalDesc{};
+    if (focusFinal)
+        focusFinal->GetDesc(&finalDesc);
+    if (!focusFinal || focusFinalFormat != gd.Format || finalDesc.Width != static_cast<UINT>(pair_width()) ||
+        finalDesc.Height != static_cast<UINT>(focusH)) {
+        focusFinalSrv.Reset();
         D3D11_TEXTURE2D_DESC td = gd;
         td.Width = static_cast<UINT>(pair_width());
         td.Height = static_cast<UINT>(focusH);
@@ -3291,14 +3693,18 @@ bool reissue_tone(ID3D11DeviceContext* context, const hooks::DrawCall& call, int
     }
     ++totals.toneReissued;
     totals.toneCbsRewritten += static_cast<unsigned long long>(rewritten);
-    if (fs.gateDue) {  // compared once the game's own pass has drawn (the next call seen)
-        ComPtr<ID3D11Resource> gh;
-        toneGate[e].eyeFinal = texture_of(gameRtv, gh);
+    ComPtr<ID3D11Resource> gh;
+    ID3D11Texture2D* eyeFinal = texture_of(gameRtv, gh);
+    if (fs.gateDue && eyeFinal) {  // the game's own pass has drawn (this observer runs after it): compared before the paste
+        context->OMSetRenderTargets(0, nullptr, nullptr);
+        toneGate[e].eyeFinal = eyeFinal;
         toneGate[e].x = gvp.TopLeftX;
         toneGate[e].w = gvp.Width;
         toneGate[e].h = gvp.Height;
-        toneGate[e].pending = true;
+        tone_gate(e);
     }
+    if (config.compose && paste_focus(context, e, gvp, gameRtv) && fs.gateDue && eyeFinal)
+        compose_gate(e, gvp, eyeFinal);
     return true;
 }
 
@@ -3416,6 +3822,33 @@ void new_frame_if_needed() {
     previousBase = fs.base;
     previousVelocity = fs.velocity;
     fs = FrameState{};
+    frameGaze = latestGaze;
+    if (config.gazeSweep) {  // diagnostics: a slow circle, the two eyes alike
+        const double t = static_cast<double>(f) * 0.035;
+        for (int e = 0; e < 2; ++e) {
+            frameGaze.tan[e][0] = static_cast<float>(0.22 * std::cos(t));
+            frameGaze.tan[e][1] = static_cast<float>(0.16 * std::sin(t * 1.3));
+            frameGaze.valid[e] = true;
+        }
+        frameGaze.tracked = true;
+    }
+    if (outputSizeChanged) {
+        outputSizeChanged = false;
+        for (EyeFocus& ef : eyes)
+            ef = EyeFocus{};
+        focusW = focusH = 0;
+        twinViews.clear();
+        eyeLayoutViews.clear();
+        rtvTwins.clear();
+        dsvTwins.clear();
+        srvTwins.clear();
+        uavTwins.clear();
+        twinTextures.clear();
+        mipTwinEye.clear();
+        fogVolumes.clear();
+        eyeDepth.Reset();
+        twinDepth.Reset();
+    }
     stageTargets.clear();
     frameColourTwin.Reset();
     frameVelocityTwin.Reset();
@@ -3457,9 +3890,6 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         if (dsv)
             dsv->Release();
     };
-    for (int e = 0; e < 2; ++e)
-        if (toneGate[e].pending)
-            tone_gate(e);
     const bool pair = call.instances >= 2 && call.instances % 2 == 0 &&
                       (call.entry == hooks::kDrawIndexedInstanced || call.entry == hooks::kDrawInstanced);
     if (!pair) {  // the census: the per-eye work (the two-eye draws are understood)
@@ -3475,12 +3905,12 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     // prepass was drawn again (a stray two-eye depth draw before UE's clear made the first build gate too early,
     // 2026-11-15 08:30); the GBuffer gate at the first other draw once the base pass was.
     if (fs.gateDue && !fs.depthDone && rtCount >= 3 && onEyeDepth &&
-        fs.prepass >= std::max<uint64_t>(10, previousPrepass / 2)) {
+        fs.prepass >= std::max<uint64_t>(4, previousPrepass / 2)) {  // 4: ACC's garage has 7-9 prepass draws (13:18)
         fs.depthDone = true;
         fs.depthCounted = depth_gate();
     }
     if (fs.gateDue && fs.depthCounted && !fs.gbufferDone && config.base &&
-        fs.base >= std::max<uint64_t>(10, previousBase / 2) && !(pair && rtCount >= 3 && onEyeDepth)) {
+        fs.base >= std::max<uint64_t>(4, previousBase / 2) && !(pair && rtCount >= 3 && onEyeDepth)) {
         fs.gbufferDone = true;
         gbuffer_gate();
     }
@@ -3734,6 +4164,21 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
 
 }  // namespace
 
+void api_focus_set_gaze(const float (&tan)[2][2], const bool (&valid)[2], bool tracked) {
+    std::lock_guard guard(mutex);
+    std::memcpy(latestGaze.tan, tan, sizeof(latestGaze.tan));
+    latestGaze.valid[0] = valid[0];
+    latestGaze.valid[1] = valid[1];
+    latestGaze.tracked = tracked;
+    ++totals.gazeSets;
+    if (gazeLogged < 2 && (gazeLogged == 0 || tracked)) {  // the first one, and the first tracked one
+        gazeLogged = tracked ? 2 : 1;
+        simqvfr::logf("acc api focus: gaze %s: the left eye looks at tangents %.3f, %.3f, the right at %.3f, %.3f; the focus "
+                      "boxes follow it",
+                      tracked ? "tracked" : "not tracked (straight ahead)", tan[0][0], tan[0][1], tan[1][0], tan[1][1]);
+    }
+}
+
 ApiFocusConfig api_focus_config(const wchar_t* ini) {
     ApiFocusConfig c;
     if (!ini)
@@ -3746,6 +4191,14 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     c.dlaa = c.eyePasses && GetPrivateProfileIntW(L"experiment", L"acc_api_focus_dlaa", 1, ini) != 0;
     c.tone = c.dlaa && GetPrivateProfileIntW(L"experiment", L"acc_api_focus_tone", 1, ini) != 0;
     c.shaders = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_shaders", 0, ini) != 0;
+    c.censusFrame = GetPrivateProfileIntW(L"experiment", L"acc_api_census_frame", 0, ini);
+    c.maskEyeLayout = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_mask_eye", 1, ini) != 0;
+    c.traceInEye = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_trace_eye", 1, ini) != 0;
+    c.gaze = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_gaze", 1, ini) != 0;
+    c.gazeSweep = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_gaze_sweep", 0, ini) != 0;
+    c.compose = c.tone && GetPrivateProfileIntW(L"experiment", L"acc_api_focus_compose", 1, ini) != 0;
+    c.feather = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_api_focus_feather", 4, ini)), 0, 40) / 100.0;
+    c.outline = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_outline", 0, ini) != 0;
     c.box = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_api_focus_box", 30, ini)), 5, 100) / 100.0;
     c.density =
         std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_api_focus_density", 150, ini)), 25, 400) / 100.0;
@@ -3883,12 +4336,23 @@ void api_focus_stop() {
     gameVectors.Reset();
     focus_dlaa_stop(device.Get());
     postCbs.clear();
+    eyeLayoutViews.clear();
     focusFinal.Reset();
     focusFinalRtv.Reset();
     focusFinalFormat = DXGI_FORMAT_UNKNOWN;
     virtualColour.Reset();
     virtualColourSrv.Reset();
     toneRectangleLogged = -1;
+    focusFinalSrv.Reset();
+    pasteVs.Reset();
+    pastePs.Reset();
+    pasteParams.Reset();
+    pasteBlend.Reset();
+    pasteRaster.Reset();
+    outputSize[0] = outputSize[1] = 0;
+    outputSizeChanged = false;
+    latestGaze = frameGaze = Gaze{};
+    gazeLogged = 0;
     for (ToneGate& g : toneGate)
         g = ToneGate{};
     census = Census{};
