@@ -23,6 +23,15 @@
 //     target) and translucency (one or two targets) drawn again, their screen inputs from twins. A velocity gate after
 //     the velocity pass: motion present in both or neither, the focus's equal to the eye's times the remap's scale
 //     (`acc api focus: velocity gate`). Translucency isn't gated until the lighting passes are drawn again.
+//   - The per-eye pass census (acc_api_eye_census, default 1, log only): at the gate frames after the 1st and 5th counted gates, every
+//     draw and dispatch from the base pass on, with the eye View it binds, other constant buffers holding the eye's
+//     rectangle, and its targets, UAVs and screen inputs by size: logs\acc-focus-eye-census-<frame>.txt.
+//   - Step 4 (acc_api_focus_eye, default 1, with step 3): the per-eye passes after the base pass (lighting, shadow
+//     projection, AO, reflections, fog): each draw at an eye's rectangle (full or half size) into twinned targets, and
+//     each dispatch with one eye's View into twinned UAVs, drawn again for that eye's focus view: the View's focus
+//     twin, parameter buffers with the eye's geometry mapped to the focus pair's (sizes, offsets, reciprocals, UV
+//     ratios), the viewport and scissor mapped, compute groups scaled. Half-size targets get half-size twins. A light
+//     gate (`acc api focus: light gate`) compares the lit scene colour before the first pass at output resolution.
 #pragma once
 
 struct ID3D11Device;
@@ -33,6 +42,8 @@ struct ApiFocusConfig {
     bool on = false;
     bool base = true;       // step 2, the base pass
     bool after = true;      // step 3, velocity and translucency (with base)
+    bool eyeCensus = true;  // log only: the per-eye passes' census at two gate frames (acc_api_eye_census)
+    bool eyePasses = true;  // step 4, the per-eye passes (acc_api_focus_eye, with step 3)
     double box = 0.30;      // of the eye's tangent span, both axes
     double density = 1.50;  // focus pixels per eye pixel
     unsigned gateFirst = 300, gateEvery = 90, gateSamples = 8;
@@ -49,7 +60,9 @@ void api_focus_stop();
 struct ApiFocusTotals {
     unsigned long long frames = 0, reissued = 0, baseReissued = 0, skippedNoView = 0, skippedNoTwin = 0, twinsMade = 0,
                        syntheses = 0, viewWrites = 0, gates = 0, gbufferGates = 0, twinTextures = 0, srvsSwapped = 0,
-                       velocityReissued = 0, translucentReissued = 0, velocityGates = 0;
+                       velocityReissued = 0, translucentReissued = 0, velocityGates = 0, censusRecords = 0,
+                       censusWithRect = 0, eyeDrawsReissued = 0, eyeDispatchesReissued = 0, cbsRewritten = 0,
+                       lightGates = 0;
     int focusSize[2] = {0, 0};
     double lastAgree[2] = {0, 0};  // the last depth gate's agreement at 0,0 per eye (0-1)
     int lastBest[2][2] = {};       // and its best offset
@@ -59,6 +72,8 @@ struct ApiFocusTotals {
     double lastVelocityWritten[2] = {0, 0};   // the share of points with motion in the eye
     double lastVelocityRatio[2][2] = {};      // median focus/eye motion, per eye, x and y
     double lastVelocityDepthAgree[2] = {0, 0};  // its .zw depth where both moved (0-1; 0: no .zw)
+    double lastLightAgree[2] = {0, 0};  // the last light gate's (lit scene colour), per eye (0-1)
+    double lastLightRatio[2] = {0, 0};  // its focus/eye brightness
 };
 ApiFocusTotals api_focus_totals();
 
