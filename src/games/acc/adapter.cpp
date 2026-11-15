@@ -6,6 +6,7 @@
 
 #include "../../log.h"
 #include "../diag_switches.h"
+#include "api_probe.h"
 #include "fixation.h"
 #include "game.h"
 #include "gates.h"
@@ -74,7 +75,15 @@ public:
         pass_probe_frame_end();
     }
     void session_running(bool running) override { views_session_running(running); }
-    void instance_created(const wchar_t* ini, const wchar_t*) override {
+    void instance_created(const wchar_t* ini, const wchar_t* mode) override {
+        // The API-level probe (api_probe.h; acc_api_probe=1): ACC's own two eyes only (baseline=1), since QVFR's four
+        // views hook the same d3d11 functions.
+        if (const ApiProbeConfig probe = api_probe_config(ini); probe.on) {
+            if (mode && _wcsicmp(mode, L"views4") == 0)
+                simqvfr::log_line("acc api probe: off: QVFR's four views run (use it with baseline=1)");
+            else
+                apiProbe_ = api_probe_install(probe);
+        }
         fixes_ = views_fixes(ini);
         gates_ = gate_run(ini);
         passProbe_ = pass_probe_config(ini);
@@ -91,11 +100,22 @@ public:
                           "shadows, 6 box convergence, 7 bloom share), the ini's read from %ls",
                           diag_.ini().c_str());
     }
+    bool observes_d3d11() const override { return apiProbe_; }
+    void frame_end() override {
+        if (apiProbe_)
+            api_probe_frame_end();
+    }
     void d3d11_session(ID3D11Device* device) override {
+        if (apiProbe_) {
+            api_probe_device(device);
+            return;
+        }
         view_share_start(device);
         fixation_start(device);
     }
     void session_destroyed() override {
+        if (apiProbe_)
+            api_probe_stop();
         fixation_stop();
         view_share_stop();
     }
@@ -105,6 +125,7 @@ private:
     GateRun gates_;                       // acc_copies / acc_focus (gates.h)
     PassProbeConfig passProbe_;           // acc_pass_probe / acc_focus_skip_ab (mesh_passes.h)
     bool liveIgnoredLogged_ = false;
+    bool apiProbe_ = false;               // acc_api_probe=1 (api_probe.h)
     std::atomic<bool> convergeOff_{false};  // acc_diag switch 6
     simqvfr::games::DiagSwitches diag_;  // acc_diag=1
     void diag_poll() {
