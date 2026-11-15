@@ -242,19 +242,22 @@ int SIM_QVFR_TEST_MAIN() {
             context->DrawInstanced(9, 2, 0, 0);
             context->VSSetConstantBuffers(0, 3, cbs);
         }
-        // A planar reflection before the eyes, as ACC draws one: its own View (rect 0,0, filling its own 64x64 target,
-        // another projection) in a two-eye-looking draw. Not an eye: not drawn again, and not the left eye's focus box.
+        // A planar reflection before the eyes, as ACC draws one: its own View (rect 0,0, 64x16, another projection)
+        // with the eye pair's BufferSize, drawn two-eye-looking into the eye depth's corner (2026-11-15 09:32: taken
+        // for the left eye). Not an eye: not drawn again, and not the left eye's focus box.
         if (SUCCEEDED(context->Map(reflectionView.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
-            fill_view(static_cast<float*>(m.pData), 2048, 0.4, 0, 64, 64, 64, 64, 1.0f);
+            fill_view(static_cast<float*>(m.pData), 2048, 0.4, 0, 64, 16, bw, bh, 1.0f);
             context->Unmap(reflectionView.Get(), 0);
         }
         {
             ID3D11Buffer* reflectionCbs[3] = {pad.Get(), reflectionView.Get(), reflectionView.Get()};
             context->VSSetConstantBuffers(0, 3, reflectionCbs);
-            context->OMSetRenderTargets(0, nullptr, shadowDsv.Get());
+            context->OMSetRenderTargets(0, nullptr, dsv.Get());
+            const D3D11_VIEWPORT rvp = {0, 0, 64, 16, 0, 1};
+            context->RSSetViewports(1, &rvp);
             context->DrawInstanced(9, 2, 0, 0);
             context->VSSetConstantBuffers(0, 3, cbs);
-            context->OMSetRenderTargets(0, nullptr, dsv.Get());
+            context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 0.0f, 0);  // UE's clear before its prepass
         }
         context->OMSetRenderTargets(0, nullptr, dsv.Get());
         const D3D11_VIEWPORT vp = {0, 0, 2 * w + 2, h, 0, 1};

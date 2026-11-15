@@ -134,6 +134,12 @@ struct EyeFocus {
     simqvfr::ClipRemap now, prev;
     bool hadPrev = false;
     float eyeRectMin[2] = {}, eyeSize[2] = {};
+    float proj[16] = {};  // the deciding View's projection
+    // Views of this eye taken later in a frame with another projection or rect, since the last gate (they get a
+    // twin made with the deciding View's remap): the hand-off's suspect for eye 0's failing gates.
+    unsigned others = 0, otherFrames = 0;
+    uint64_t lastOtherFrame = ~0ull;
+    float otherRect[2] = {}, otherSize[2] = {}, otherBuffer[2] = {}, otherProj[4] = {};
 };
 EyeFocus eyes[2];
 int focusW = 0, focusH = 0;  // each focus view, fixed at the first one
@@ -155,8 +161,32 @@ EyeFocus* focus_for(const std::vector<float>& f) {
     const int e = eye_of(f);
     EyeFocus& ef = eyes[e];
     const uint64_t now = frame.load(std::memory_order_relaxed);
-    if (ef.frame == now)
+    if (ef.frame == now) {
+        if (ef.valid) {
+            const float* p = vec(f, fv::kViewToClipNoAA);
+            const float* rect = vec(f, fv::kViewRectMin);
+            const float* size = vec(f, fv::kViewSizeAndInvSize);
+            bool same = std::fabs(rect[0] - ef.eyeRectMin[0]) < 0.5f && std::fabs(rect[1] - ef.eyeRectMin[1]) < 0.5f &&
+                        std::fabs(size[0] - ef.eyeSize[0]) < 0.5f && std::fabs(size[1] - ef.eyeSize[1]) < 0.5f;
+            for (int i = 0; same && i < 16; ++i)
+                same = std::fabs(p[i] - ef.proj[i]) <= 1e-4f * std::max(1.0f, std::fabs(ef.proj[i]));
+            if (!same) {
+                ++ef.others;
+                if (ef.lastOtherFrame != now) {
+                    ef.lastOtherFrame = now;
+                    ++ef.otherFrames;
+                }
+                std::memcpy(ef.otherRect, rect, sizeof(ef.otherRect));
+                std::memcpy(ef.otherSize, size, sizeof(ef.otherSize));
+                std::memcpy(ef.otherBuffer, vec(f, fv::kBufferSizeAndInvSize), sizeof(ef.otherBuffer));
+                ef.otherProj[0] = p[0];
+                ef.otherProj[1] = p[5];
+                ef.otherProj[2] = p[8];
+                ef.otherProj[3] = p[9];
+            }
+        }
         return ef.valid ? &ef : nullptr;
+    }
     float eyeP[16], focusP[16];
     std::memcpy(eyeP, vec(f, fv::kViewToClipNoAA), sizeof(eyeP));
     double cx = 0, cy = 0;  // straight ahead (no gaze yet)
@@ -167,6 +197,7 @@ EyeFocus* focus_for(const std::vector<float>& f) {
         ef.frame = now;
         return nullptr;
     }
+    std::memcpy(ef.proj, eyeP, sizeof(ef.proj));
     const simqvfr::ClipRemap r = simqvfr::clip_remap(eyeP, focusP);
     ef.prev = ef.valid ? ef.now : r;
     ef.now = r;
@@ -900,6 +931,17 @@ bool depth_gate() {
                           "%gx%g, its box %u,%u-%u,%u of the eye depth",
                           gatesTaken, e, ef.now.a, ef.now.b, ef.now.c, ef.now.d, ef.eyeRectMin[0], ef.eyeRectMin[1],
                           ef.eyeSize[0], ef.eyeSize[1], box.left, box.top, box.right, box.bottom);
+            simqvfr::logf("acc api focus: depth gate %u eye %d: its projection %.4f %.4f %.4f %.4f (xx yy zx zy); since "
+                          "the last gate %u later Views of this eye with another projection or rect, in %u frames%s",
+                          gatesTaken, e, ef.proj[0], ef.proj[5], ef.proj[8], ef.proj[9], ef.others, ef.otherFrames,
+                          ef.others ? "" : " (none)");
+            if (ef.others)
+                simqvfr::logf("acc api focus: depth gate %u eye %d: the last other View at %g,%g %gx%g, buffer %gx%g, "
+                              "projection %.4f %.4f %.4f %.4f",
+                              gatesTaken, e, ef.otherRect[0], ef.otherRect[1], ef.otherSize[0], ef.otherSize[1],
+                              ef.otherBuffer[0], ef.otherBuffer[1], ef.otherProj[0], ef.otherProj[1], ef.otherProj[2],
+                              ef.otherProj[3]);
+            eyes[e].others = eyes[e].otherFrames = 0;
         }
         // A failing eye: its whole depth as the eye depth holds it, quarter size, the box outlined in red: where the
         // gate looked (2026-11-15 09:05: eye 0 failing in gates 3-6, the box's eye panel a near surface).
@@ -1158,9 +1200,15 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
                 continue;
             const float* bufferSize = vec(s->second.floats, fv::kBufferSizeAndInvSize);
             const float viewWidth = vec(s->second.floats, fv::kViewSizeAndInvSize)[0];
+            const float viewHeight = vec(s->second.floats, fv::kViewSizeAndInvSize)[1];
+            // And one of a side-by-side pair filling the target: two views and UE's gap across it (3462 + 2 + 3462 of
+            // 6928), its height (2781 of 2784). ACC's planar reflection draws into the eye targets' corner with
+            // BufferSize the eye pair's (rect 0,0, 2048x512, its own projection): taken as the left eye's when it came
+            // first in a frame, it made eye 0's focus box and gate wrong in most gates (2026-11-15 09:32).
             if (std::fabs(bufferSize[0] - static_cast<float>(depthDesc.Width)) > 0.5f ||
                 std::fabs(bufferSize[1] - static_cast<float>(depthDesc.Height)) > 0.5f ||
-                bufferSize[0] < 2 * viewWidth - 1) {  // and one of a side-by-side pair (a reflection's View fills its target)
+                std::fabs(2 * viewWidth + kGap - bufferSize[0]) > 4.5f || bufferSize[1] - viewHeight > 8.5f ||
+                viewHeight > bufferSize[1] + 0.5f) {
                 ++otherViews;
                 continue;
             }
