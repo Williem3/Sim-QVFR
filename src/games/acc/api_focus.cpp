@@ -306,7 +306,15 @@ struct TwinTexture {
 };
 std::unordered_map<ID3D11Resource*, TwinTexture> twinTextures;
 
-// The twin of game texture `r`, made at the pair's size if `r` is a texture of the eye pair's size. Null: not one.
+// UE's HZB (one 2048x2048 R16F chain of 11 mips per eye, built by compute from the eye depth between the prepass and
+// the base pass, read by AO and SSR; 2026-11-15 10:39 census): game textures a per-eye dispatch with no View wrote,
+// twinned at their own size and mips (the focus view's HZB in their top-left, at the eye's 2:1 scale), with the eye
+// they belong to.
+std::unordered_map<ID3D11Resource*, int> mipTwinEye;
+UINT hzbSize[2] = {0, 0};  // the HZB's size (its UV factors: view size / (2 x size))
+
+// The twin of game texture `r`, made at the pair's size if `r` is a texture of the eye pair's size (or at its own size
+// and mips: an HZB). Null: not one.
 ID3D11Texture2D* twin_texture(ID3D11Resource* r) {
     if (!r || !focusW || !(eyeBuffer[0] > 0))
         return nullptr;
@@ -321,7 +329,8 @@ ID3D11Texture2D* twin_texture(ID3D11Resource* r) {
     // UE's half-size targets (3464x1392 of 6928x2784): the per-eye passes' half-resolution work (AO, reflections).
     const bool half = config.eyePasses && std::fabs(2.0f * d.Width - eyeBuffer[0]) < 0.5f &&
                       std::fabs(2.0f * d.Height - eyeBuffer[1]) < 0.5f;
-    if ((!full && !half) || d.SampleDesc.Count != 1)
+    const bool same = !full && !half && mipTwinEye.count(r) != 0;
+    if ((!full && !half && !same) || d.SampleDesc.Count != 1)
         return nullptr;
     TwinTexture& t = twinTextures[r];
     if (t.texture && std::memcmp(&t.game, &d, sizeof(d)) == 0)
@@ -329,9 +338,11 @@ ID3D11Texture2D* twin_texture(ID3D11Resource* r) {
     t = TwinTexture{};
     t.game = d;
     D3D11_TEXTURE2D_DESC td = d;
-    td.Width = static_cast<UINT>(full ? pair_buffer_width() : pair_buffer_width() / 2);
-    td.Height = static_cast<UINT>(full ? pair_buffer_height() : pair_buffer_height() / 2);
-    td.MipLevels = 1;
+    if (!same) {
+        td.Width = static_cast<UINT>(full ? pair_buffer_width() : pair_buffer_width() / 2);
+        td.Height = static_cast<UINT>(full ? pair_buffer_height() : pair_buffer_height() / 2);
+        td.MipLevels = 1;
+    }
     td.MiscFlags &= ~static_cast<UINT>(D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
                                        D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX | D3D11_RESOURCE_MISC_GENERATE_MIPS);
     if (FAILED(device->CreateTexture2D(&td, nullptr, &t.texture))) {
@@ -411,8 +422,12 @@ ID3D11ShaderResourceView* twin_srv(ID3D11ShaderResourceView* v) {
         g->GetDesc(&d);
         if (d.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D)
             return;
-        d.Texture2D.MostDetailedMip = 0;
-        d.Texture2D.MipLevels = 1;
+        D3D11_TEXTURE2D_DESC td{};
+        tex->GetDesc(&td);
+        if (td.MipLevels == 1) {  // an eye-size twin: one mip; an HZB twin keeps the view's mip range
+            d.Texture2D.MostDetailedMip = 0;
+            d.Texture2D.MipLevels = 1;
+        }
         device->CreateShaderResourceView(tex, &d, &out);
     });
 }
@@ -425,7 +440,10 @@ ID3D11UnorderedAccessView* twin_uav(ID3D11UnorderedAccessView* v) {
         g->GetDesc(&d);
         if (d.ViewDimension != D3D11_UAV_DIMENSION_TEXTURE2D)
             return;
-        d.Texture2D.MipSlice = 0;
+        D3D11_TEXTURE2D_DESC td{};
+        tex->GetDesc(&td);
+        if (td.MipLevels == 1)  // an HZB twin keeps the view's mip (UE writes its chain mip by mip)
+            d.Texture2D.MipSlice = 0;
         device->CreateUnorderedAccessView(tex, &d, &out);
     });
 }
@@ -871,7 +889,7 @@ void save_panels(const std::wstring& name, const char* what, double agree, Pixel
 
 struct FrameState {
     uint64_t frame = ~0ull;
-    uint64_t prepass = 0, base = 0, velocity = 0, translucent = 0, eyeDraws = 0, eyeDispatches = 0;
+    uint64_t prepass = 0, base = 0, velocity = 0, translucent = 0, eyeDraws = 0, eyeDispatches = 0, hzbDispatches = 0;
     double ms = 0;
     bool gateDue = false, depthDone = false, depthCounted = false, gbufferDone = false, velocityDone = false,
          lightDone = false;
@@ -1384,11 +1402,21 @@ struct GeomValue {
 std::vector<GeomValue> geom_values() {
     const double w = eyes[0].eyeSize[0], h = eyes[0].eyeSize[1], x1 = eyes[1].eyeRectMin[0], bw = eyeBuffer[0],
                  bh = eyeBuffer[1];
-    return {{w, "W", true},          {h, "H", true},          {x1, "X1", true},          {bw, "BW", true},
-            {bh, "BH", true},        {std::floor(w / 2), "W/2", true}, {std::ceil(h / 2), "H/2", true},
-            {1 / bw, "1/BW", false}, {1 / bh, "1/BH", false}, {1 / w, "1/W", false},     {1 / h, "1/H", false},
-            {w / bw, "W/BW", false}, {h / bh, "H/BH", false}, {x1 / bw, "X1/BW", false}, {(x1 + w) / bw, "(X1+W)/BW", false},
-            {2 / bw, "2/BW", false}, {2 / bh, "2/BH", false}, {w / 2 / bw, "W/2BW", false}};
+    std::vector<GeomValue> v = {
+        {w, "W", true},          {h, "H", true},          {x1, "X1", true},          {bw, "BW", true},
+        {bh, "BH", true},        {std::floor(w / 2), "W/2", true}, {std::ceil(h / 2), "H/2", true},
+        {1 / bw, "1/BW", false}, {1 / bh, "1/BH", false}, {1 / w, "1/W", false},     {1 / h, "1/H", false},
+        {w / bw, "W/BW", false}, {h / bh, "H/BH", false}, {(x1 + w) / bw, "(X1+W)/BW", false},
+        {2 / bw, "2/BW", false}, {2 / bh, "2/BH", false}, {w / 2 / bw, "W/2BW", false}};
+    // X1/BW (0.5) left out: it is everywhere. The HZB's UV factors once its size is known.
+    if (hzbSize[0] && hzbSize[1]) {
+        const double hw = 2.0 * hzbSize[0], hh = 2.0 * hzbSize[1];
+        v.push_back({w / hw, "W/2HZB", false});
+        v.push_back({h / hh, "H/2HZB", false});
+        v.push_back({hw / w, "2HZB/W", false});
+        v.push_back({hh / h, "2HZB/H", false});
+    }
+    return v;
 }
 
 void describe_cb(const char* stage, int slot, ID3D11Buffer* b, std::string& out, bool& hasRect) {
@@ -1615,17 +1643,20 @@ struct ValueMap {
     std::vector<std::pair<double, double>> pixels;   // the pixel ones (viewports, scissors, integers)
     int focusW = 0, focusH = 0;
     float eyeBuffer[2] = {};
+    UINT hzb[2] = {};
 } valueMap;
 
 void build_value_map() {
     if (valueMap.focusW == focusW && valueMap.focusH == focusH && valueMap.eyeBuffer[0] == eyeBuffer[0] &&
-        valueMap.eyeBuffer[1] == eyeBuffer[1])
+        valueMap.eyeBuffer[1] == eyeBuffer[1] && valueMap.hzb[0] == hzbSize[0] && valueMap.hzb[1] == hzbSize[1])
         return;
     valueMap = ValueMap{};
     valueMap.focusW = focusW;
     valueMap.focusH = focusH;
     valueMap.eyeBuffer[0] = eyeBuffer[0];
     valueMap.eyeBuffer[1] = eyeBuffer[1];
+    valueMap.hzb[0] = hzbSize[0];
+    valueMap.hzb[1] = hzbSize[1];
     const auto up2 = [](double v) { return std::ceil(v / 2); };  // UE's DivideAndRoundUp(x, 2)
     const double w = eyes[0].eyeSize[0], h = eyes[0].eyeSize[1], x1 = eyes[1].eyeRectMin[0], bw = eyeBuffer[0],
                  bh = eyeBuffer[1];
@@ -1646,7 +1677,17 @@ void build_value_map() {
     }
     add(w / bw, fw / fbw);
     add(h / bh, fh / fbh);
+    add(w / (2 * bw), fw / (2 * fbw));  // the HZB build's (W/2 over the buffer)
     add((x1 + w) / bw, (fx1 + fw) / fbw);
+    // The HZB's UV factors (view size / (2 x HZB size)) and their inverses: the focus HZB sits in the twin's corner
+    // at the eye's 2:1 scale, so the factors scale with the view.
+    if (hzbSize[0] && hzbSize[1]) {
+        const double hw = 2.0 * hzbSize[0], hh2 = 2.0 * hzbSize[1];
+        add(w / hw, fw / hw);
+        add(h / hh2, fh / hh2);
+        add(hw / w, hw / fw);
+        add(hh2 / h, hh2 / fh);
+    }
     add(wh / bwh, fwh / fbwh);
     add(hh / bhh, fhh / fbhh);
     add((x1h + wh) / bwh, (fx1h + fwh) / fbwh);
@@ -1884,8 +1925,83 @@ constexpr int kCsSrvSlots = 32, kCsUavSlots = 8;
 
 // A per-eye dispatch (one eye's View, every UAV of the eye pair's or half size): dispatched again for that eye's focus
 // view, its groups scaled by the focus/eye size (8x8 groups over 3462x2781 = 433x348 -> 195x157 over 1558x1251).
+// A dispatch with no View building an eye's HZB (2026-11-15 10:39 census): every UAV a 2D texture of neither eye-pair
+// size, reading an HZB already known (its later mips: that HZB's eye) or the eye depth (its first mip: the eye from the
+// view's UV maximum in its parameters, (X1+W)/BW for eye 1, W/BW for eye 0). Its UAV textures are marked as that eye's
+// HZB (twinned at their own size and mips). -1: not one.
+int hzb_eye(ID3D11Buffer* const (&cs)[kSlots], ID3D11ShaderResourceView* const* srvs, int nSrvs,
+            ID3D11UnorderedAccessView* const* uavs, int nUavs) {
+    const auto tex2d = [](ID3D11View* v, ComPtr<ID3D11Resource>& r, D3D11_TEXTURE2D_DESC& d) {
+        v->GetResource(&r);
+        D3D11_RESOURCE_DIMENSION dim{};
+        r->GetType(&dim);
+        if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+            return false;
+        static_cast<ID3D11Texture2D*>(r.Get())->GetDesc(&d);
+        return true;
+    };
+    bool anyUav = false;
+    for (int i = 0; i < nUavs; ++i)
+        if (uavs[i]) {
+            ComPtr<ID3D11Resource> r;
+            D3D11_TEXTURE2D_DESC d{};
+            if (!tex2d(uavs[i], r, d) || *size_class(d.Width, d.Height) || d.MipLevels < 2)
+                return -1;
+            anyUav = true;
+        }
+    if (!anyUav)
+        return -1;
+    int e = -1;
+    bool readsEyeDepth = false;
+    for (int i = 0; i < nSrvs; ++i)
+        if (srvs[i]) {
+            ComPtr<ID3D11Resource> r;
+            D3D11_TEXTURE2D_DESC d{};
+            if (!tex2d(srvs[i], r, d))
+                continue;
+            if (const auto it = mipTwinEye.find(r.Get()); it != mipTwinEye.end())
+                e = it->second;
+            else if (*size_class(d.Width, d.Height) == 'E' && eyeDepth && r.Get() == eyeDepth.Get())
+                readsEyeDepth = true;
+        }
+    if (e < 0 && readsEyeDepth) {
+        const double end1 = (eyes[1].eyeRectMin[0] + eyes[1].eyeSize[0]) / eyeBuffer[0], end0 = eyes[0].eyeSize[0] / eyeBuffer[0];
+        bool has1 = false, has0 = false;
+        for (ID3D11Buffer* b : cs) {
+            const auto s = b ? shadows.find(b) : shadows.end();
+            if (s == shadows.end() || looks_like_view(s->second.floats))
+                continue;
+            for (const float f : s->second.floats) {
+                has1 = has1 || std::fabs(f - end1) <= 2e-6 * end1;
+                has0 = has0 || std::fabs(f - end0) <= 2e-6 * end0;
+            }
+        }
+        e = has1 ? 1 : has0 ? 0 : -1;
+    }
+    if (e < 0)
+        return -1;
+    for (int i = 0; i < nUavs; ++i)
+        if (uavs[i]) {
+            ComPtr<ID3D11Resource> r;
+            D3D11_TEXTURE2D_DESC d{};
+            tex2d(uavs[i], r, d);
+            if (mipTwinEye.emplace(r.Get(), e).second) {
+                srvTwins.clear();  // views of it looked at before it was known (no twin then): made again
+                uavTwins.clear();
+                simqvfr::logf("acc api focus: eye %d's HZB: %ux%u, %u mips (format %d), twinned at its own size", e, d.Width,
+                              d.Height, d.MipLevels, static_cast<int>(d.Format));
+            } else {
+                mipTwinEye[r.Get()] = e;
+            }
+            hzbSize[0] = d.Width;
+            hzbSize[1] = d.Height;
+        }
+    return e;
+}
+
 void reissue_eye_dispatch(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
-    if (!config.eyePasses || !focusW || !eyes[0].valid || !eyes[1].valid || !x || !y || fs.base == 0)
+    // From the prepass on: UE builds the HZB between the prepass and the base pass.
+    if (!config.eyePasses || !focusW || !eyes[0].valid || !eyes[1].valid || !x || !y || (fs.base == 0 && fs.prepass == 0))
         return;
     ID3D11Buffer* cs[kSlots] = {};
     UINT csFirst[kSlots] = {}, csNum[kSlots] = {};
@@ -1903,6 +2019,20 @@ void reissue_eye_dispatch(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) 
     }
     ID3D11UnorderedAccessView* uavs[kCsUavSlots] = {};
     context->CSGetUnorderedAccessViews(0, kCsUavSlots, uavs);
+    // Before the base pass only HZB builds are drawn again, whatever View a stale binding still holds; after it, a
+    // dispatch with no eye View may be one too.
+    if (e == -1 || fs.base == 0) {
+        ID3D11ShaderResourceView* in[kCsSrvSlots] = {};
+        context->CSGetShaderResources(0, kCsSrvSlots, in);
+        const int he = hzb_eye(cs, in, kCsSrvSlots, uavs, kCsUavSlots);
+        release_all(reinterpret_cast<ID3D11View* const*>(in), kCsSrvSlots);
+        if (he >= 0) {
+            e = he;
+            ++fs.hzbDispatches;
+        } else if (fs.base == 0) {
+            e = -1;
+        }
+    }
     ID3D11UnorderedAccessView* uavTwin[kCsUavSlots] = {};
     bool any = false, ok = e == 0 || e == 1;
     for (int i = 0; ok && i < kCsUavSlots; ++i)
@@ -2022,11 +2152,11 @@ void light_gate() {
         }
     }
     simqvfr::logf("acc api focus: light gate %u frame %llu (scene colour, format %d, after %llu per-eye draws and %llu "
-                  "dispatches drawn again): %.2f%% / %.2f%% of points agree (eye 0 / eye 1, within 0.03 + 5%%); focus/eye "
+                  "dispatches drawn again, %llu of them the HZB's): %.2f%% / %.2f%% of points agree (eye 0 / eye 1, within 0.03 + 5%%); focus/eye "
                   "brightness %.3f / %.3f",
                   gatesTaken, static_cast<unsigned long long>(fs.frame), static_cast<int>(d.Format),
                   static_cast<unsigned long long>(fs.eyeDraws), static_cast<unsigned long long>(fs.eyeDispatches),
-                  agreeEye[0] * 100, agreeEye[1] * 100, ratioEye[0], ratioEye[1]);
+                  static_cast<unsigned long long>(fs.hzbDispatches), agreeEye[0] * 100, agreeEye[1] * 100, ratioEye[0], ratioEye[1]);
 }
 
 // Output resolution: a target or UAV taller than the eye pair's (DLSS's 5190x4168): the per-eye passes are over.
@@ -2194,6 +2324,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
                 srvTwins.clear();
                 uavTwins.clear();
                 twinTextures.clear();
+                mipTwinEye.clear();
                 eyeDepth.Reset();
                 twinDepth.Reset();
                 simqvfr::logf("acc api focus: the eye pair's targets are %gx%g (each eye %gx%g)", eyeBuffer[0], eyeBuffer[1],
@@ -2443,6 +2574,8 @@ void api_focus_stop() {
     srvTwins.clear();
     uavTwins.clear();
     twinTextures.clear();
+    mipTwinEye.clear();
+    hzbSize[0] = hzbSize[1] = 0;
     shadows.clear();
     eyeBuffer[0] = eyeBuffer[1] = 0;
     for (EyeFocus& ef : eyes)

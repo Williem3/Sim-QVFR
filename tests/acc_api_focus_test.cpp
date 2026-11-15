@@ -47,7 +47,7 @@ cbuffer Pad : register(b0) { float4 Unused; };
 cbuffer View : register(b1) { row_major float4x4 TranslatedWorldToClip; float4 ViewRest[191]; float4 WidthShare; };
 cbuffer InstancedView : register(b2) { row_major float4x4 InstancedTranslatedWorldToClip; float4 InstancedRest[191]; float4 InstancedWidthShare; };
 static const float3 kPoints[9] = {
-    float3(-40, -40, 10), float3(0, 40, 10), float3(40, -40, 10),     // a wall 10 m ahead, over the whole view
+    float3(-400, -400, 10), float3(0, 400, 10), float3(400, -400, 10),  // a wall 10 m ahead, over the whole view (no sky)
     float3(-1, -1, 3), float3(-1, 1, 3), float3(1, 1, 3),             // a 2 m square 3 m ahead
     float3(-1, -1, 3), float3(1, 1, 3), float3(1, -1, 3) };
 struct VOut { float4 pos : SV_Position; float2 clip : SV_ClipDistance0; nointerpolation float3 colour : COLOUR; };
@@ -93,8 +93,8 @@ VelOut vs_velocity(uint vertex : SV_VertexID, uint instance : SV_InstanceID) {
     o.pos = c;
     return o;
 }
-// UE's per-eye passes, in short. A full-screen rectangle (DrawRectangleParameters: the rectangle in target pixels,
-// the inverse target size) adding a GBuffer target into scene colour, and a compute pass (the rectangle as integers,
+// UE's per-eye passes, in short. A full-screen rectangle (DrawRectangleParameters: the rectangle relative to the
+// viewport, the viewport's inverse size) adding a GBuffer target into scene colour, and a compute pass (the rectangle as integers,
 // 8x8 groups) writing scene colour from a screen input: both carry the eye's geometry outside the View.
 cbuffer DrawRect : register(b0) { float4 PosScaleBias; float4 InvTargetSize; };
 float4 vs_rect(uint vertex : SV_VertexID) : SV_Position {
@@ -103,7 +103,7 @@ float4 vs_rect(uint vertex : SV_VertexID) : SV_Position {
     return float4(px.x * InvTargetSize.x * 2 - 1, 1 - px.y * InvTargetSize.y * 2, 0, 1);
 }
 Texture2D<float4> LightInput : register(t1);
-float4 ps_light(float4 pos : SV_Position) : SV_Target { return LightInput.Load(int3(pos.xy, 0)) * 0.5; }
+float4 ps_light(float4 pos : SV_Position) : SV_Target { return LightInput.Load(int3(pos.xy, 0)) * 0.25; }
 cbuffer CsRect : register(b0) { uint4 RectXWH; };
 Texture2D<float4> CsInput : register(t0);
 RWTexture2D<float4> CsOutput : register(u0);
@@ -111,7 +111,25 @@ RWTexture2D<float4> CsOutput : register(u0);
     if (id.x >= RectXWH.y || id.y >= RectXWH.z)
         return;
     uint2 p = uint2(RectXWH.x + id.x, id.y);
-    CsOutput[p] = CsInput.Load(int3(p, 0));
+    CsOutput[p] = CsInput.Load(int3(p, 0)) * 0.2;  // scene colour kept well below 1 (an 8-bit target saturates)
+}
+// UE's HZB, in short: built per eye after the prepass by compute with no View bound (the view's rectangle and its UV
+// end in a parameter buffer), 2:1 from the eye depth into its own power-of-two-ish chain; read by a per-eye pass
+// through the HZB's UV factor (view size / (2 x HZB size)), like UE's AO and SSR.
+cbuffer HzbBuild : register(b0) { float4 HzbRect; float4 HzbUv; };  // (W, H, X, 0), (UV min, UV max, 0, 0)
+Texture2D<float> HzbDepth : register(t0);
+RWTexture2D<float> HzbOut : register(u0);
+[numthreads(8, 8, 1)] void cs_hzb(uint3 id : SV_DispatchThreadID) {
+    if (id.x * 2 >= (uint)HzbRect.x || id.y * 2 >= (uint)HzbRect.y)
+        return;
+    int2 p = int2(HzbRect.z + id.x * 2, id.y * 2);
+    HzbOut[id.xy] = max(HzbDepth.Load(int3(p, 0)), HzbDepth.Load(int3(p + 1, 0)));
+}
+cbuffer HzbUse : register(b0) { float4 UsePosScaleBias; float4 UseInvTargetSize; float4 HzbFactor; };  // (W/2HZB, H/2HZB, X, W)
+Texture2D<float> Hzb : register(t2);
+float4 ps_hzb(float4 pos : SV_Position) : SV_Target {
+    float2 uv = float2((pos.x - HzbFactor.z) / HzbFactor.w, pos.y / UsePosScaleBias.y);
+    return float4(Hzb.Load(int3(uv * HzbFactor.xy * 80, 0)) * 0.5, 0, 0, 0);  // square 0.17, wall 0.05: above the gate's tolerance
 }
 float4 ps_velocity(VelOut i) : SV_Target {
     float2 v = i.cur.xy / i.cur.w - i.prev.xy / i.prev.w;
@@ -183,6 +201,13 @@ int SIM_QVFR_TEST_MAIN() {
                            lightCsCode = compile(kShaders, "cs_light", "cs_5_0");
     if (!rectVsCode || !lightPsCode || !lightCsCode)
         return 1;
+    const ComPtr<ID3DBlob> hzbCsCode = compile(kShaders, "cs_hzb", "cs_5_0"), hzbPsCode = compile(kShaders, "ps_hzb", "ps_5_0");
+    if (!hzbCsCode || !hzbPsCode)
+        return 1;
+    ComPtr<ID3D11ComputeShader> hzbCs;
+    ComPtr<ID3D11PixelShader> hzbPs;
+    device->CreateComputeShader(hzbCsCode->GetBufferPointer(), hzbCsCode->GetBufferSize(), nullptr, &hzbCs);
+    device->CreatePixelShader(hzbPsCode->GetBufferPointer(), hzbPsCode->GetBufferSize(), nullptr, &hzbPs);
     ComPtr<ID3D11VertexShader> rectVs;
     ComPtr<ID3D11PixelShader> lightPs;
     ComPtr<ID3D11ComputeShader> lightCs;
@@ -264,6 +289,33 @@ int SIM_QVFR_TEST_MAIN() {
     bld.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
     ComPtr<ID3D11BlendState> addBlend;
     device->CreateBlendState(&bld, &addBlend);
+    // Each eye's HZB: 80x80, 2 mips (UE's 2048x2048, 11), R32F; the eye depth read through an SRV.
+    ComPtr<ID3D11Texture2D> hzbTex[2];
+    ComPtr<ID3D11UnorderedAccessView> hzbUav[2];
+    ComPtr<ID3D11ShaderResourceView> hzbSrv[2];
+    {
+        D3D11_TEXTURE2D_DESC hzd = {80, 80, 2, 1, DXGI_FORMAT_R32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT,
+                                    D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, 0, 0};
+        for (int e = 0; e < 2; ++e) {
+            device->CreateTexture2D(&hzd, nullptr, &hzbTex[e]);
+            D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+            ud.Format = DXGI_FORMAT_R32_FLOAT;
+            ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+            device->CreateUnorderedAccessView(hzbTex[e].Get(), &ud, &hzbUav[e]);
+            device->CreateShaderResourceView(hzbTex[e].Get(), nullptr, &hzbSrv[e]);
+        }
+    }
+    ComPtr<ID3D11ShaderResourceView> depthSrv;
+    {
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd2{};
+        sd2.Format = DXGI_FORMAT_R32_FLOAT;
+        sd2.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sd2.Texture2D.MipLevels = 1;
+        device->CreateShaderResourceView(depth.Get(), &sd2, &depthSrv);
+    }
+    ComPtr<ID3D11Buffer> hzbParams, hzbUseParams;
+    device->CreateBuffer(&pd, nullptr, &hzbParams);
+    device->CreateBuffer(&pd, nullptr, &hzbUseParams);
     // A target at output resolution (taller than the eye pair's): the first pass into it ends the per-eye passes.
     D3D11_TEXTURE2D_DESC od = td;
     od.Width = 64;
@@ -372,6 +424,29 @@ int SIM_QVFR_TEST_MAIN() {
         context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         for (int i = 0; i < 12; ++i)  // UE's prepass: many draws (the gate waits for a real share of them)
             context->DrawInstanced(9, 2, 0, 0);
+        // Each eye's HZB from the depth, by compute with no View bound (the depth unbound as a target around it).
+        context->OMSetRenderTargets(0, nullptr, nullptr);
+        for (int e = 0; e < 2; ++e) {
+            const float x = e == 0 ? 0.0f : w + 2;
+            if (SUCCEEDED(context->Map(hzbParams.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                const float hp[8] = {w, h, x, 0, x / bw, (x + w) / bw, 0, 0};
+                std::memcpy(m.pData, hp, sizeof(hp));
+                context->Unmap(hzbParams.Get(), 0);
+            }
+            ID3D11Buffer* hzbCbs[1] = {hzbParams.Get()};
+            context->CSSetConstantBuffers(0, 1, hzbCbs);
+            ID3D11ShaderResourceView* din = depthSrv.Get();
+            context->CSSetShaderResources(0, 1, &din);
+            ID3D11UnorderedAccessView* hout = hzbUav[e].Get();
+            context->CSSetUnorderedAccessViews(0, 1, &hout, nullptr);
+            context->CSSetShader(hzbCs.Get(), nullptr, 0);
+            context->Dispatch(static_cast<UINT>(w / 2 + 7) / 8, static_cast<UINT>(h / 2 + 7) / 8, 1);
+            ID3D11UnorderedAccessView* noU = nullptr;
+            ID3D11ShaderResourceView* noS = nullptr;
+            context->CSSetUnorderedAccessViews(0, 1, &noU, nullptr);
+            context->CSSetShaderResources(0, 1, &noS);
+        }
+        context->OMSetRenderTargets(0, nullptr, dsv.Get());
         // The shadow map's draw.
         context->OMSetRenderTargets(0, nullptr, shadowDsv.Get());
         context->DrawInstanced(9, 2, 0, 0);
@@ -449,7 +524,7 @@ int SIM_QVFR_TEST_MAIN() {
             ID3D11UnorderedAccessView* noUav = nullptr;
             context->CSSetUnorderedAccessViews(0, 1, &noUav, nullptr);
             if (SUCCEEDED(context->Map(rectParams.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
-                const float rect8[8] = {w, h, x, 0, 1 / bw, 1 / bh, 0, 0};
+                const float rect8[8] = {w, h, 0, 0, 1 / w, 1 / h, 0, 0};  // UE's: relative to the viewport, its inverse size
                 std::memcpy(m.pData, rect8, sizeof(rect8));
                 context->Unmap(rectParams.Get(), 0);
             }
@@ -468,16 +543,31 @@ int SIM_QVFR_TEST_MAIN() {
             context->VSSetShader(rectVs.Get(), nullptr, 0);
             context->PSSetShader(lightPs.Get(), nullptr, 0);
             context->Draw(3, 0);
-            ID3D11ShaderResourceView* noSrv[2] = {};
-            context->PSSetShaderResources(0, 2, noSrv);
+            ID3D11ShaderResourceView* noSrv[3] = {};
+            context->PSSetShaderResources(0, 3, noSrv);
+            // A pass reading the eye's HZB through its UV factor (UE's AO, SSR).
+            if (SUCCEEDED(context->Map(hzbUseParams.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                const float up[12] = {w, h, 0, 0, 1 / w, 1 / h, 0, 0, w / 160, h / 160, x, w};
+                std::memcpy(m.pData, up, sizeof(up));
+                context->Unmap(hzbUseParams.Get(), 0);
+            }
+            ID3D11Buffer* useCbs[3] = {hzbUseParams.Get(), e == 0 ? view.Get() : instanced.Get(), pad.Get()};
+            context->VSSetConstantBuffers(0, 3, useCbs);
+            context->PSSetConstantBuffers(0, 3, useCbs);
+            ID3D11ShaderResourceView* hzbIn[3] = {nullptr, nullptr, hzbSrv[e].Get()};
+            context->PSSetShaderResources(0, 3, hzbIn);
+            context->PSSetShader(hzbPs.Get(), nullptr, 0);
+            context->Draw(3, 0);
+            context->PSSetShaderResources(0, 3, noSrv);
             context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
         }
         context->RSSetViewports(1, &vp);
         context->RSSetScissorRects(1, &sc);
         context->VSSetConstantBuffers(0, 3, cbs);
         context->PSSetConstantBuffers(0, 3, cbs);
-        // Translucency: two-eye draws into scene colour (GBuffer target 0 here) on the eye depth.
-        ID3D11RenderTargetView* sceneColour = rtv[0].Get();
+        // Translucency: two-eye draws on the eye depth into a target of their own (GBuffer target 2 here, like UE's
+        // separate translucency): the light gate reads scene colour (target 0) as the per-eye passes left it.
+        ID3D11RenderTargetView* sceneColour = rtv[2].Get();
         context->OMSetRenderTargets(1, &sceneColour, dsv.Get());
         context->VSSetShader(vs.Get(), nullptr, 0);
         context->PSSetShader(ps.Get(), nullptr, 0);
@@ -530,15 +620,17 @@ int SIM_QVFR_TEST_MAIN() {
               std::fabs(t.lastVelocityRatio[0][1] - 2) < 0.05 && std::fabs(t.lastVelocityRatio[1][1] - 2) < 0.05,
           what);
     std::snprintf(what, sizeof(what), "the per-eye census written at the gate frame after the 1st counted gate: %llu single-eye draws/dispatches "
-                  "from the prepass on (each eye's compute and rectangle, the pass after the base pass, the output pass), "
-                  "%llu with the eye's geometry in another constant buffer", t.censusRecords, t.censusWithRect);
-    check(t.censusRecords == 6 && t.censusWithRect >= 4, what);
+                  "from the prepass on (each eye's HZB build, compute, light and HZB-reading draws, the pass after the base "
+                  "pass, the output pass), %llu with the eye's geometry in another constant buffer", t.censusRecords,
+                  t.censusWithRect);
+    check(t.censusRecords == 10 && t.censusWithRect >= 8, what);
     std::snprintf(what, sizeof(what), "the per-eye passes drawn again for the focus views: %llu draws and %llu dispatches "
-                  "(of 10 each), %llu parameter buffers rewritten; the light gate ran (%llu): %.2f%% / %.2f%% of scene "
-                  "colour agrees, brightness %.3f / %.3f",
+                  "(of 20 each: per eye and frame a light and an HZB-reading draw, a compute pass and an HZB build), "
+                  "%llu parameter buffers rewritten; the light gate ran (%llu): %.2f%% / %.2f%% of scene colour agrees, "
+                  "brightness %.3f / %.3f",
                   t.eyeDrawsReissued, t.eyeDispatchesReissued, t.cbsRewritten, t.lightGates, t.lastLightAgree[0] * 100,
                   t.lastLightAgree[1] * 100, t.lastLightRatio[0], t.lastLightRatio[1]);
-    check(t.eyeDrawsReissued == 10 && t.eyeDispatchesReissued == 10 && t.cbsRewritten >= 20 && t.lightGates == 2 &&
+    check(t.eyeDrawsReissued == 20 && t.eyeDispatchesReissued == 20 && t.cbsRewritten >= 50 && t.lightGates == 2 &&
               t.lastLightAgree[0] > 0.97 && t.lastLightAgree[1] > 0.97 && std::fabs(t.lastLightRatio[0] - 1) < 0.03 &&
               std::fabs(t.lastLightRatio[1] - 1) < 0.03,
           what);
