@@ -19,6 +19,10 @@
 //     the eye's at the same points (the focus pixel mapped back through the clip remap), with an alignment search;
 //     at its end, each GBuffer target's twin against the eye's. Only each eye's box region is read back. Images below
 //     99% (depth) and 95% (targets) in logs\captures. Log `acc api focus: depth gate`, `acc api focus: gbuffer gate`.
+//   - Step 3 (acc_api_focus_after, default 1, with the base pass): the velocity pass (two-eye draws into one R16G16
+//     target) and translucency (one or two targets) drawn again, their screen inputs from twins. A velocity gate after
+//     the velocity pass: motion present in both or neither, the focus's equal to the eye's times the remap's scale
+//     (`acc api focus: velocity gate`). Translucency isn't gated until the lighting passes are drawn again.
 #pragma once
 
 struct ID3D11Device;
@@ -28,6 +32,7 @@ namespace acc {
 struct ApiFocusConfig {
     bool on = false;
     bool base = true;       // step 2, the base pass
+    bool after = true;      // step 3, velocity and translucency (with base)
     double box = 0.30;      // of the eye's tangent span, both axes
     double density = 1.50;  // focus pixels per eye pixel
     unsigned gateFirst = 300, gateEvery = 90, gateSamples = 8;
@@ -43,12 +48,17 @@ void api_focus_stop();
 // For tests.
 struct ApiFocusTotals {
     unsigned long long frames = 0, reissued = 0, baseReissued = 0, skippedNoView = 0, skippedNoTwin = 0, twinsMade = 0,
-                       syntheses = 0, viewWrites = 0, gates = 0, gbufferGates = 0, twinTextures = 0, srvsSwapped = 0;
+                       syntheses = 0, viewWrites = 0, gates = 0, gbufferGates = 0, twinTextures = 0, srvsSwapped = 0,
+                       velocityReissued = 0, translucentReissued = 0, velocityGates = 0;
     int focusSize[2] = {0, 0};
     double lastAgree[2] = {0, 0};  // the last depth gate's agreement at 0,0 per eye (0-1)
     int lastBest[2][2] = {};       // and its best offset
     double lastTargetAgree[8][2] = {};  // the last GBuffer gate's, per target and eye (0-1)
     int gbufferTargets = 0;             // targets it compared
+    double lastVelocityAgree[2] = {0, 0};     // the last velocity gate's, per eye (0-1)
+    double lastVelocityWritten[2] = {0, 0};   // the share of points with motion in the eye
+    double lastVelocityRatio[2][2] = {};      // median focus/eye motion, per eye, x and y
+    double lastVelocityDepthAgree[2] = {0, 0};  // its .zw depth where both moved (0-1; 0: no .zw)
 };
 ApiFocusTotals api_focus_totals();
 

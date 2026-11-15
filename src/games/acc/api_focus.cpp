@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <limits>
 #include <cstring>
 #include <filesystem>
 #include <string>
@@ -834,18 +835,20 @@ void save_panels(const std::wstring& name, const char* what, double agree, Pixel
 
 struct FrameState {
     uint64_t frame = ~0ull;
-    uint64_t prepass = 0, base = 0;
+    uint64_t prepass = 0, base = 0, velocity = 0, translucent = 0;
     double ms = 0;
-    bool gateDue = false, depthDone = false, depthCounted = false, gbufferDone = false;
+    bool gateDue = false, depthDone = false, depthCounted = false, gbufferDone = false, velocityDone = false;
 } fs;
-uint64_t previousPrepass = 0, previousBase = 0;
+uint64_t previousPrepass = 0, previousBase = 0, previousVelocity = 0;
 uint64_t windowFrames = 0, windowPrepass = 0, windowBase = 0, windowNoView = 0, windowNoTwin = 0, windowOtherDepth = 0,
-         windowSrvs = 0;
+         windowSrvs = 0, windowVelocity = 0, windowTranslucent = 0;
 double windowMs = 0;
 unsigned gatesTaken = 0, skyGates = 0;
 int depthImages[2] = {0, 0}, targetImages[8] = {}, wholeEyeImages[2] = {0, 0};
 ComPtr<ID3D11Texture2D> eyeDepth, twinDepth;  // this gate frame's
 ComPtr<ID3D11Texture2D> eyeTargets[8], twinTargets[8];
+ComPtr<ID3D11Texture2D> eyeVelocity, twinVelocity;  // this gate frame's
+int velocityImages[2] = {0, 0};
 
 bool is_gate_frame(uint64_t f) {
     return gatesTaken < config.gateSamples && f >= config.gateFirst && (f - config.gateFirst) % config.gateEvery == 0;
@@ -1104,6 +1107,153 @@ void gbuffer_gate() {
     totals.gbufferTargets = compared;
 }
 
+// UE's velocity target: 0 where nothing moving was drawn (the clear), else the clip-space motion (current - previous,
+// NDC) encoded as v * 0.2495 + 32767 / 65535 (4.26's EncodeVelocityToTexture). ACC's is RGBA16 UNORM (format 11):
+// 4.26's VELOCITY_ENCODE_DEPTH, the pixel's device depth as a float's high and low 16 bits in .zw (2026-11-15 09:59:
+// an R16G16-only rule matched none of ACC's 38 velocity draws). R16G16 (no depth) is UE's other layout.
+bool is_velocity_format(DXGI_FORMAT f) {
+    return f == DXGI_FORMAT_R16G16_UNORM || f == DXGI_FORMAT_R16G16_TYPELESS || f == DXGI_FORMAT_R16G16B16A16_UNORM ||
+           f == DXGI_FORMAT_R16G16B16A16_TYPELESS;
+}
+
+// depth: the .zw depth (NaN where the layout has none).
+bool velocity_at(const Readback& r, int x, int y, bool& written, double (&v)[2], float& depth) {
+    const bool four = r.format == DXGI_FORMAT_R16G16B16A16_UNORM || r.format == DXGI_FORMAT_R16G16B16A16_TYPELESS;
+    const uint8_t* p = texel_at(r, x, y, four ? 8 : 4);
+    if (!p)
+        return false;
+    uint16_t u[4] = {};
+    std::memcpy(u, p, four ? 8 : 4);
+    written = u[0] || u[1] || u[2] || u[3];
+    for (int i = 0; i < 2; ++i)
+        v[i] = (u[i] / 65535.0 - 32767.0 / 65535.0) / (0.499 * 0.5);
+    depth = std::numeric_limits<float>::quiet_NaN();
+    if (four) {
+        const uint32_t bits = (static_cast<uint32_t>(u[2]) << 16) | u[3];  // saturate(k / 65535 + 0.1 / 65535): k back
+        std::memcpy(&depth, &bits, 4);
+    }
+    return true;
+}
+
+// After the velocity pass: the twin's motion against the eye's at the same points. The focus view's clip is the eye's
+// through the remap (x a, y c), so its motion is the eye's times a and c; the medians of the measured ratios check that
+// (and the encoding: a square-root encoding would show sqrt(a)).
+void velocity_gate() {
+    if (!eyeVelocity || !twinVelocity)
+        return;
+    ++totals.velocityGates;
+    Readback focusR;
+    if (!read_back(twinVelocity.Get(), nullptr, focusR)) {
+        simqvfr::log_line("acc api focus: velocity gate: read-back failed");
+        return;
+    }
+    for (int e = 0; e < 2; ++e) {
+        if (!eyes[e].valid)
+            continue;
+        const EyeFocus& ef = eyes[e];
+        const D3D11_BOX box = eye_box(e, eyeVelocity.Get());
+        Readback eyeR;
+        if (!read_back(eyeVelocity.Get(), &box, eyeR))
+            continue;
+        const double tol = 2 * 2.0 / focusW;  // two focus pixels of motion, in NDC
+        const auto close = [&](const double (&f)[2], const double (&g)[2]) {
+            const double ex = ef.now.a * g[0], ey = ef.now.c * g[1];
+            return std::fabs(f[0] - ex) <= tol + 0.05 * std::fabs(ex) && std::fabs(f[1] - ey) <= tol + 0.05 * std::fabs(ey);
+        };
+        uint64_t n = 0, neither = 0, both = 0, bothClose = 0, onlyFocus = 0, onlyEye = 0, depthN = 0, depthClose = 0;
+        std::vector<double> rx, ry;
+        for (int y = 2; y < focusH - 2; y += 4)
+            for (int x = 2; x < focusW - 2; x += 4) {
+                int ex, ey;
+                eye_texel(e, x, y, ex, ey);
+                bool wf = false, we = false;
+                double vf[2], ve[2];
+                float zf, ze;
+                if (!velocity_at(focusR, focus_x0(e) + x, y, wf, vf, zf) || !velocity_at(eyeR, ex, ey, we, ve, ze))
+                    continue;
+                ++n;
+                if (!wf && !we) {
+                    ++neither;
+                } else if (wf && we) {
+                    ++both;
+                    bothClose += close(vf, ve) ? 1 : 0;
+                    if (zf == zf && ze == ze) {
+                        ++depthN;
+                        depthClose += std::fabs(zf - ze) <= 0.02f * std::max(std::fabs(zf), std::fabs(ze)) ? 1 : 0;
+                    }
+                    const double minMotion = 8.0 / ef.eyeSize[0];  // 4 eye pixels
+                    if (std::fabs(ve[0]) > minMotion)
+                        rx.push_back(vf[0] / ve[0]);
+                    if (std::fabs(ve[1]) > minMotion)
+                        ry.push_back(vf[1] / ve[1]);
+                } else {
+                    ++(wf ? onlyFocus : onlyEye);
+                }
+            }
+        const auto median = [](std::vector<double>& v) {
+            if (v.empty())
+                return 0.0;
+            std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(v.size() / 2), v.end());
+            return v[v.size() / 2];
+        };
+        const double agree = n ? static_cast<double>(neither + bothClose) / n : 0;
+        const double mx = median(rx), my = median(ry);
+        totals.lastVelocityAgree[e] = agree;
+        totals.lastVelocityWritten[e] = n ? static_cast<double>(both + onlyEye) / n : 0;
+        totals.lastVelocityRatio[e][0] = mx;
+        totals.lastVelocityRatio[e][1] = my;
+        totals.lastVelocityDepthAgree[e] = depthN ? static_cast<double>(depthClose) / depthN : 0;
+        const auto pct = [&](uint64_t k) { return n ? 100.0 * static_cast<double>(k) / n : 0.0; };
+        simqvfr::logf("acc api focus: velocity gate %u frame %llu eye %d: %.2f%% of %llu points agree (nothing moving in "
+                      "both %.1f%%, moving in both %.1f%% of which %.1f%% within 2 focus px + 5%%, only in the focus %.2f%%, "
+                      "only in the eye %.2f%%); median focus/eye motion x %.3f (%zu points, expected %.3f) y %.3f (%zu, "
+                      "expected %.3f); format %d, its depth (.zw) within 2%% at %.1f%% of %llu points moving in both",
+                      gatesTaken, static_cast<unsigned long long>(fs.frame), e, agree * 100,
+                      static_cast<unsigned long long>(n), pct(neither), pct(both),
+                      both ? 100.0 * static_cast<double>(bothClose) / both : 0.0, pct(onlyFocus), pct(onlyEye), mx,
+                      rx.size(), ef.now.a, my, ry.size(), ef.now.c, static_cast<int>(eyeR.format),
+                      depthN ? 100.0 * static_cast<double>(depthClose) / depthN : 0.0,
+                      static_cast<unsigned long long>(depthN));
+        if (agree < 0.95 && velocityImages[e] < 2) {
+            ++velocityImages[e];
+            char what[80];
+            std::snprintf(what, sizeof(what), "velocity gate %u eye %d", gatesTaken, e);
+            const auto shade = [](bool w, const double (&v)[2], double scale, uint8_t (&px)[3]) {
+                if (!w) {
+                    px[0] = px[1] = px[2] = 0;
+                    return;
+                }
+                px[0] = static_cast<uint8_t>(std::clamp(128 + v[0] * scale * 2000, 0.0, 255.0));
+                px[1] = static_cast<uint8_t>(std::clamp(128 + v[1] * scale * 2000, 0.0, 255.0));
+                px[2] = 128;
+            };
+            save_panels(L"acc-focus-velocity-gate" + std::to_wstring(gatesTaken) + L"-eye" + std::to_wstring(e) + L".png",
+                        what, agree, [&](int x, int y, uint8_t (&px)[3][3]) {
+                            int ex, ey;
+                            eye_texel(e, x, y, ex, ey);
+                            bool wf = false, we = false;
+                            double vf[2] = {}, ve[2] = {};
+                            float zf, ze;
+                            velocity_at(focusR, focus_x0(e) + x, y, wf, vf, zf);
+                            velocity_at(eyeR, ex, ey, we, ve, ze);
+                            shade(wf, vf, 1.0 / ef.now.a, px[0]);
+                            shade(we, ve, 1.0, px[1]);
+                            if (!wf && !we) {
+                                px[2][0] = px[2][1] = px[2][2] = 40;
+                            } else if (wf && we && close(vf, ve)) {
+                                px[2][0] = px[2][1] = px[2][2] = 110;
+                            } else if (wf && !we) {
+                                px[2][0] = 255, px[2][1] = 0, px[2][2] = 0;
+                            } else if (we && !wf) {
+                                px[2][0] = 0, px[2][1] = 0, px[2][2] = 255;
+                            } else {
+                                px[2][0] = 255, px[2][1] = 220, px[2][2] = 0;
+                            }
+                        });
+        }
+    }
+}
+
 // ---- The re-issue --------------------------------------------------------------------------------------------------
 
 constexpr int kSrvSlots = 24;  // pixel shader resources looked at per base pass draw
@@ -1114,6 +1264,7 @@ void new_frame_if_needed() {
         return;
     previousPrepass = fs.prepass;
     previousBase = fs.base;
+    previousVelocity = fs.velocity;
     fs = FrameState{};
     fs.frame = f;
     fs.gateDue = is_gate_frame(f);
@@ -1169,9 +1320,25 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         fs.gbufferDone = true;
         gbuffer_gate();
     }
+    // After the base pass (acc_api_focus_after): the velocity pass (one R16G16 target) and translucency (one or two
+    // targets: scene colour, ACC's separate translucency). Translucency blends over lit scene colour, which the focus
+    // twins hold only once the per-eye lighting passes are drawn again: drawn now, not gated yet.
+    DXGI_FORMAT rt0Format = DXGI_FORMAT_UNKNOWN;
+    if (rtvs[0]) {
+        D3D11_RENDER_TARGET_VIEW_DESC rd{};
+        rtvs[0]->GetDesc(&rd);
+        rt0Format = rd.Format;
+    }
+    const bool velocityDraw = config.after && pair && dsv && rtCount == 1 && rtvs[0] && is_velocity_format(rt0Format);
+    const bool translucentDraw = config.after && pair && dsv && rtCount >= 1 && rtCount <= 2 && !velocityDraw;
+    if (fs.gateDue && fs.depthCounted && !fs.velocityDone && !velocityDraw &&
+        fs.velocity >= std::max<uint64_t>(4, previousVelocity / 2)) {
+        fs.velocityDone = true;
+        velocity_gate();
+    }
     const bool prepassDraw = pair && rtCount == 0 && dsv;
     const bool baseDraw = config.base && pair && rtCount >= 3 && dsv;
-    if (!prepassDraw && !baseDraw) {
+    if (!prepassDraw && !baseDraw && !velocityDraw && !translucentDraw) {
         done();
         return;
     }
@@ -1283,7 +1450,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     ID3D11ShaderResourceView* srvs[kSrvSlots] = {};
     ID3D11ShaderResourceView* srvTwin[kSrvSlots] = {};
     int srvSwapped = 0;
-    if (baseDraw) {
+    if (!prepassDraw) {
         context->PSGetShaderResources(0, kSrvSlots, srvs);
         for (int i = 0; i < kSrvSlots; ++i) {
             srvTwin[i] = srvs[i];
@@ -1328,6 +1495,17 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     if (baseDraw) {
         ++fs.base;
         ++totals.baseReissued;
+    } else if (velocityDraw) {
+        ++fs.velocity;
+        ++totals.velocityReissued;
+        if (fs.gateDue) {
+            ComPtr<ID3D11Resource> hold;
+            eyeVelocity = texture_of(rtvs[0], hold);
+            twinVelocity = eyeVelocity ? twinTextures[eyeVelocity.Get()].texture : nullptr;
+        }
+    } else if (translucentDraw) {
+        ++fs.translucent;
+        ++totals.translucentReissued;
     } else {
         ++fs.prepass;
     }
@@ -1353,6 +1531,7 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
         return c;
     c.on = GetPrivateProfileIntW(L"experiment", L"acc_api_focus", 0, ini) != 0;
     c.base = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_base", 1, ini) != 0;
+    c.after = c.base && GetPrivateProfileIntW(L"experiment", L"acc_api_focus_after", 1, ini) != 0;
     c.box = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_api_focus_box", 30, ini)), 5, 100) / 100.0;
     c.density =
         std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_api_focus_density", 150, ini)), 25, 400) / 100.0;
@@ -1396,7 +1575,7 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
     }
     simqvfr::logf("acc api focus: on (R1, log only: the two-eye depth prepass%s drawn again for the focus views); box "
                   "%.0f%%, density %.0f%%; gates from frame %u every %u, %u samples",
-                  c.base ? " and base pass" : "", c.box * 100, c.density * 100, c.gateFirst, c.gateEvery, c.gateSamples);
+                  c.after ? ", base pass, velocity and translucency" : c.base ? " and base pass" : "", c.box * 100, c.density * 100, c.gateFirst, c.gateEvery, c.gateSamples);
     return true;
 }
 
@@ -1410,21 +1589,25 @@ void api_focus_frame_end() {
     if (fs.frame == frame.load()) {
         windowPrepass += fs.prepass;
         windowBase += fs.base;
+        windowVelocity += fs.velocity;
+        windowTranslucent += fs.translucent;
         windowMs += fs.ms;
     }
     frame.fetch_add(1);
     if (windowFrames >= 900) {
         const double n = static_cast<double>(windowFrames);
-        simqvfr::logf("acc api focus: %llu frames: per frame %.1f prepass and %.1f base pass draws drawn again (%.3f ms CPU), "
-                      "%.1f screen inputs read from twins; not drawn: %llu without a View twin, %llu without a target "
+        simqvfr::logf("acc api focus: %llu frames: per frame %.1f prepass, %.1f base pass, %.1f velocity and %.1f "
+                      "translucency draws drawn again (%.3f ms CPU), %.1f screen inputs read from twins; not drawn: %llu without a View twin, %llu without a target "
                       "twin, %.1f per frame into other depth targets (shadow maps); %llu View twins, %llu syntheses, %llu "
                       "texture twins",
-                      static_cast<unsigned long long>(windowFrames), windowPrepass / n, windowBase / n, windowMs / n,
+                      static_cast<unsigned long long>(windowFrames), windowPrepass / n, windowBase / n,
+                      windowVelocity / n, windowTranslucent / n, windowMs / n,
                       windowSrvs / n, static_cast<unsigned long long>(windowNoView),
                       static_cast<unsigned long long>(windowNoTwin), windowOtherDepth / n,
                       static_cast<unsigned long long>(totals.twinsMade), static_cast<unsigned long long>(totals.syntheses),
                       static_cast<unsigned long long>(totals.twinTextures));
         windowFrames = windowPrepass = windowBase = windowNoView = windowNoTwin = windowOtherDepth = windowSrvs = 0;
+        windowVelocity = windowTranslucent = 0;
         windowMs = 0;
     }
 }
@@ -1449,6 +1632,8 @@ void api_focus_stop() {
         t.Reset();
     for (auto& t : twinTargets)
         t.Reset();
+    eyeVelocity.Reset();
+    twinVelocity.Reset();
     context1.Reset();
     device.Reset();
 }

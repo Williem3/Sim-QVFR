@@ -74,6 +74,32 @@ GBuffer ps_base(VOut i) {
     g.c = ScreenInput.Load(int3(i.pos.xy, 0));
     return g;
 }
+// UE's velocity pass, in short: an object that moved since the last frame (it was 0.3 m left and 0.25 m down), its
+// previous clip position through the View's PrevTranslatedWorldToClip (v91 = ViewRest[87]), the clip-space motion
+// encoded as UE 4.26 does into ACC's RGBA16 UNORM (VELOCITY_ENCODE_DEPTH: the device depth's float bits in .zw).
+float4 row(uint eye, uint i) { return eye == 0 ? ViewRest[87 + i] : InstancedRest[87 + i]; }
+struct VelOut { float4 pos : SV_Position; float2 clip : SV_ClipDistance0; float4 cur : CUR; float4 prev : PREV; };
+VelOut vs_velocity(uint vertex : SV_VertexID, uint instance : SV_InstanceID) {
+    VelOut o;
+    uint eye = instance % 2;
+    float3 p = kPoints[vertex];
+    float4 c = mul(float4(p, 1), eye == 0 ? TranslatedWorldToClip : InstancedTranslatedWorldToClip);
+    float3 q = p - float3(0.3, 0.25, 0);
+    o.prev = q.x * row(eye, 0) + q.y * row(eye, 1) + q.z * row(eye, 2) + row(eye, 3);
+    o.cur = c;
+    o.clip = float2(c.x + c.w, -c.x + c.w);
+    float s = WidthShare.y;
+    c.x = c.x * s / 2 + (eye == 0 ? -1 : 1) * (1 - s / 2) * c.w;
+    o.pos = c;
+    return o;
+}
+float4 ps_velocity(VelOut i) : SV_Target {
+    float2 v = i.cur.xy / i.cur.w - i.prev.xy / i.prev.w;
+    uint z = asuint(i.pos.z);
+    return float4(v * (0.499f * 0.5f) + 32767.0f / 65535.0f,
+                  saturate(float((z >> 16) & 0xFFFF) / 65535.0f + 0.1f / 65535.0f),
+                  saturate(float(z & 0xFFFF) / 65535.0f + 0.1f / 65535.0f));
+}
 )";
 
 // A minimal View: camera at the origin looking down +z (TranslatedWorldToView = identity), the eye's projection, the
@@ -127,9 +153,15 @@ int SIM_QVFR_TEST_MAIN() {
     // The eyes: 128x96 each, side by side with UE's 2 px between, in a 260x99 target (UE's 6928x2784 shape).
     const float w = 128, h = 96, bw = 2 * w + 4, bh = h + 3, share = static_cast<float>(2 * w / (2 * w + 2));
     const ComPtr<ID3DBlob> vsCode = compile(kShaders, "vs", "vs_5_0"), psCode = compile(kShaders, "ps_post", "ps_5_0"),
-                           baseCode = compile(kShaders, "ps_base", "ps_5_0");
-    if (!vsCode || !psCode || !baseCode)
+                           baseCode = compile(kShaders, "ps_base", "ps_5_0"),
+                           velVsCode = compile(kShaders, "vs_velocity", "vs_5_0"),
+                           velPsCode = compile(kShaders, "ps_velocity", "ps_5_0");
+    if (!vsCode || !psCode || !baseCode || !velVsCode || !velPsCode)
         return 1;
+    ComPtr<ID3D11VertexShader> velVs;
+    ComPtr<ID3D11PixelShader> velPs;
+    device->CreateVertexShader(velVsCode->GetBufferPointer(), velVsCode->GetBufferSize(), nullptr, &velVs);
+    device->CreatePixelShader(velPsCode->GetBufferPointer(), velPsCode->GetBufferSize(), nullptr, &velPs);
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps, psBase;
     device->CreateVertexShader(vsCode->GetBufferPointer(), vsCode->GetBufferSize(), nullptr, &vs);
@@ -178,6 +210,13 @@ int SIM_QVFR_TEST_MAIN() {
         device->CreateTexture2D(&td, nullptr, &gbuffer[i]);
         device->CreateRenderTargetView(gbuffer[i].Get(), nullptr, &rtv[i]);
     }
+    // ACC's velocity target (RGBA16 UNORM), cleared to 0 (nothing moving) each frame.
+    D3D11_TEXTURE2D_DESC vd = td;
+    vd.Format = DXGI_FORMAT_R16G16B16A16_UNORM;
+    ComPtr<ID3D11Texture2D> velocityTex;
+    device->CreateTexture2D(&vd, nullptr, &velocityTex);
+    ComPtr<ID3D11RenderTargetView> velocityRtv;
+    device->CreateRenderTargetView(velocityTex.Get(), nullptr, &velocityRtv);
     // A screen-space input (UE's decal buffers): cleared each frame, read by the base pass.
     td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     ComPtr<ID3D11Texture2D> screenTex;
@@ -314,14 +353,32 @@ int SIM_QVFR_TEST_MAIN() {
         context->OMSetDepthStencilState(depthState.Get(), 0);
         context->PSSetShader(ps.Get(), nullptr, 0);
         context->Draw(3, 0);
+        // The velocity pass: the moving object's two-eye draws into the velocity target on the eye depth (near or
+        // equal, no writes).
+        const float zero[4] = {};
+        context->ClearRenderTargetView(velocityRtv.Get(), zero);
+        ID3D11RenderTargetView* vel = velocityRtv.Get();
+        context->OMSetRenderTargets(1, &vel, dsv.Get());
+        context->OMSetDepthStencilState(equalState.Get(), 0);
+        context->VSSetShader(velVs.Get(), nullptr, 0);
+        context->PSSetShader(velPs.Get(), nullptr, 0);
+        for (int i = 0; i < 6; ++i)
+            context->DrawInstanced(9, 2, 0, 0);
+        // Translucency: two-eye draws into scene colour (GBuffer target 0 here) on the eye depth.
+        ID3D11RenderTargetView* sceneColour = rtv[0].Get();
+        context->OMSetRenderTargets(1, &sceneColour, dsv.Get());
+        context->VSSetShader(vs.Get(), nullptr, 0);
+        context->PSSetShader(ps.Get(), nullptr, 0);
+        for (int i = 0; i < 4; ++i)
+            context->DrawInstanced(9, 2, 0, 0);
         acc::api_focus_frame_end();
     }
     const acc::ApiFocusTotals t = acc::api_focus_totals();
-    char what[240];
-    std::snprintf(what, sizeof(what), "every prepass and base pass draw drawn again (%llu of 120, +1 of the half-size pair in frame 0 before the eyes' "
+    char what[400];
+    std::snprintf(what, sizeof(what), "every prepass, base pass, velocity and translucency draw drawn again (%llu of 170, +1 of the half-size pair in frame 0 before the eyes' "
                   "were known; none into the shadow map), the focus views %dx%d (the eyes', not the half-size pair's)", t.reissued,
                   t.focusSize[0], t.focusSize[1]);
-    check((t.reissued == 120 || t.reissued == 121) && t.baseReissued == 60 && t.focusSize[0] == 64 && t.focusSize[1] == 48, what);
+    check((t.reissued == 170 || t.reissued == 171) && t.baseReissued == 60 && t.focusSize[0] == 64 && t.focusSize[1] == 48, what);
     check(t.viewWrites >= 10 && (t.twinsMade == 2 || t.twinsMade == 4) && t.syntheses >= 10 && t.skippedNoView == 0 && t.skippedNoTwin == 0,
           "both View buffers copied as mapped, two focus twins (two more of the half-size pair in frame 0, dropped), made again each frame");
     check(gameStateKept, "the game's depth target, viewport and View buffers bound again after each re-issue");
@@ -341,6 +398,19 @@ int SIM_QVFR_TEST_MAIN() {
                       t.gbufferTargets, worst * 100, t.srvsSwapped);
         check(t.gbufferGates == 2 && t.gbufferTargets == 3 && worst > 0.97 && t.srvsSwapped == 60, what);
     }
+    std::snprintf(what, sizeof(what), "velocity (%llu of 30) and translucency (%llu of 20) drawn again; the velocity gate ran "
+                  "(%llu): %.2f%% / %.2f%% agree, motion in %.0f%% of the eye's points, focus/eye motion x %.3f / %.3f, y "
+                  "%.3f / %.3f (the remap's 2.0), its .zw depth %.2f%% / %.2f%%",
+                  t.velocityReissued, t.translucentReissued, t.velocityGates, t.lastVelocityAgree[0] * 100,
+                  t.lastVelocityAgree[1] * 100, t.lastVelocityWritten[0] * 100, t.lastVelocityRatio[0][0],
+                  t.lastVelocityRatio[1][0], t.lastVelocityRatio[0][1], t.lastVelocityRatio[1][1],
+                  t.lastVelocityDepthAgree[0] * 100, t.lastVelocityDepthAgree[1] * 100);
+    check(t.velocityReissued == 30 && t.translucentReissued == 20 && t.velocityGates == 2 && t.lastVelocityAgree[0] > 0.97 &&
+              t.lastVelocityAgree[1] > 0.97 && t.lastVelocityWritten[0] > 0.2 && t.lastVelocityDepthAgree[0] > 0.97 &&
+              t.lastVelocityDepthAgree[1] > 0.97 &&
+              std::fabs(t.lastVelocityRatio[0][0] - 2) < 0.05 && std::fabs(t.lastVelocityRatio[1][0] - 2) < 0.05 &&
+              std::fabs(t.lastVelocityRatio[0][1] - 2) < 0.05 && std::fabs(t.lastVelocityRatio[1][1] - 2) < 0.05,
+          what);
     acc::api_focus_stop();
     std::printf("%s\n", failures ? "acc_api_focus_test: FAILED" : "acc_api_focus_test: all passed");
     return failures ? 1 : 0;
