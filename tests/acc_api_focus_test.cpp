@@ -103,7 +103,22 @@ float4 vs_rect(uint vertex : SV_VertexID) : SV_Position {
     return float4(px.x * InvTargetSize.x * 2 - 1, 1 - px.y * InvTargetSize.y * 2, 0, 1);
 }
 Texture2D<float4> LightInput : register(t1);
-float4 ps_light(float4 pos : SV_Position) : SV_Target { return LightInput.Load(int3(pos.xy, 0)) * 0.25; }
+// UE's volumetric fog, in short: a volume per eye written by a compute pass with the eye's View bound (one froxel
+// per 8x8 pixels), read through the View's own factors (v140 here: 1 / (froxels x 8)) from SV_Position.
+Texture3D<float4> Fog : register(t4);
+SamplerState FogSampler : register(s0);
+float4 ps_light(float4 pos : SV_Position) : SV_Target {
+    float4 c = LightInput.Load(int3(pos.xy, 0)) * 0.25;
+    c.b = Fog.SampleLevel(FogSampler, float3((pos.xy - ViewRest[125].xy) * ViewRest[136].xy, 0.5), 0).r * 0.5;
+    return c;
+}
+cbuffer FogBuild : register(b0) { float4 FogSize; };  // froxels x, y, z and the gradient's divisor
+RWTexture3D<float4> FogOut : register(u0);
+[numthreads(4, 4, 4)] void cs_fog(uint3 id : SV_DispatchThreadID) {
+    if (any(id >= (uint3)FogSize.xyz))
+        return;
+    FogOut[id] = float4((id.x + id.y) / FogSize.w, 0, 0, 0);
+}
 cbuffer CsRect : register(b0) { uint4 RectXWH; };
 Texture2D<float4> CsInput : register(t0);
 RWTexture2D<float4> CsOutput : register(u0);
@@ -125,11 +140,30 @@ RWTexture2D<float> HzbOut : register(u0);
     int2 p = int2(HzbRect.z + id.x * 2, id.y * 2);
     HzbOut[id.xy] = max(HzbDepth.Load(int3(p, 0)), HzbDepth.Load(int3(p + 1, 0)));
 }
-cbuffer HzbUse : register(b0) { float4 UsePosScaleBias; float4 UseInvTargetSize; float4 HzbFactor; };  // (W/2HZB, H/2HZB, X, W)
+// UE's AO parameters as well: HZBRemapping (half the UV factor), the projection's x scale (InvTanHalfFov) and the
+// noise texture's UV scale (the buffer's extent / 64), each of which must follow the focus view: against the View's
+// own projection and buffer size the last two give 1 in the eye and in a focus view whose parameters were mapped.
+cbuffer HzbUse : register(b0) {
+    float4 UsePosScaleBias; float4 UseInvTargetSize;
+    float4 HzbFactor;  // (W/2HZB, H/2HZB, X, W)
+    float4 HzbRemap;   // (W/4HZB, -H/4HZB, the projection's x scale, 0)
+    float4 HzbNoise;   // (BW/64, BH/64, 0, 0)
+    float4 ForeignRule;  // screen position to UV into a texture with no twin (SSR's previous-frame colour): (0.4, -0.3, 0.4, 0.3)
+};
+Texture2D<float> Foreign : register(t3);
 Texture2D<float> Hzb : register(t2);
-float4 ps_hzb(float4 pos : SV_Position) : SV_Target {
+struct HzbUseOut { float4 scene : SV_Target0; float4 stage : SV_Target1; };
+HzbUseOut ps_hzb(float4 pos : SV_Position) {
     float2 uv = float2((pos.x - HzbFactor.z) / HzbFactor.w, pos.y / UsePosScaleBias.y);
-    return float4(Hzb.Load(int3(uv * HzbFactor.xy * 80, 0)) * 0.5, 0, 0, 0);  // square 0.17, wall 0.05: above the gate's tolerance
+    float2 factor = float2(HzbRemap.x * 2, HzbFactor.y);
+    float scale = HzbRemap.z / ViewRest[28].x * HzbNoise.x * 64 / ViewRest[128].x * HzbNoise.y * 64 / ViewRest[128].y;
+    HzbUseOut o;
+    o.scene = float4(Hzb.Load(int3(uv * factor * 100, 0)) * 0.5 * scale, 0, 0, 0);  // square 0.17, wall 0.05: above the gate's tolerance
+    // The eye's own texture read where the focus pixel falls in the eye (the rule taken through the clip remap).
+    float2 ndc = (pos.xy - ViewRest[125].xy) / ViewRest[126].xy * float2(2, -2) + float2(-1, 1);
+    o.scene.g = Foreign.Load(int3((ndc * ForeignRule.xy + ForeignRule.zw) * 16, 0)) * 0.2;
+    o.stage = o.scene;  // a target of its own as well (UE's AO target): the stage gate's
+    return o;
 }
 float4 ps_velocity(VelOut i) : SV_Target {
     float2 v = i.cur.xy / i.cur.w - i.prev.xy / i.prev.w;
@@ -165,6 +199,7 @@ void fill_view(float* f, int floats, double ox, float rectX, float w, float h, f
     fv::detail::set4(f, fv::kViewRectMin, rectX, 0, 0, 0);
     fv::detail::set4(f, fv::kViewSizeAndInvSize, w, h, 1 / w, 1 / h);
     fv::detail::set4(f, fv::kBufferSizeAndInvSize, bw, bh, 1 / bw, 1 / bh);
+    fv::detail::set4(f, 140, 1 / (std::ceil(w / 8) * 8), 1 / (std::ceil(h / 8) * 8), 0, 0);  // the fog factors
     f[195 * 4 + 1] = share;
 }
 
@@ -275,6 +310,45 @@ int SIM_QVFR_TEST_MAIN() {
         }
         device->CreateUnorderedAccessView(gbuffer[0].Get(), nullptr, &sceneUav);
     }
+    // A target of the HZB-reading pass's own (UE's AO target), cleared each frame: the stage gate's.
+    ComPtr<ID3D11Texture2D> stageTex;
+    ComPtr<ID3D11RenderTargetView> stageRtv;
+    device->CreateTexture2D(&td, nullptr, &stageTex);
+    device->CreateRenderTargetView(stageTex.Get(), nullptr, &stageRtv);
+    // Each eye's fog volume: one froxel per 8x8 pixels, 4 slices.
+    ComPtr<ID3D11ComputeShader> fogCs;
+    ComPtr<ID3D11UnorderedAccessView> fogUav[2];
+    ComPtr<ID3D11ShaderResourceView> fogSrv[2];
+    ComPtr<ID3D11Buffer> fogParams;
+    {
+        const ComPtr<ID3DBlob> fogCode = compile(kShaders, "cs_fog", "cs_5_0");
+        if (!fogCode)
+            return 1;
+        device->CreateComputeShader(fogCode->GetBufferPointer(), fogCode->GetBufferSize(), nullptr, &fogCs);
+        const D3D11_TEXTURE3D_DESC vd = {static_cast<UINT>(w) / 8, static_cast<UINT>(h) / 8, 4, 1, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                         D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, 0, 0};
+        for (int e = 0; e < 2; ++e) {
+            ComPtr<ID3D11Texture3D> volume;
+            device->CreateTexture3D(&vd, nullptr, &volume);
+            device->CreateUnorderedAccessView(volume.Get(), nullptr, &fogUav[e]);
+            device->CreateShaderResourceView(volume.Get(), nullptr, &fogSrv[e]);
+        }
+        const D3D11_BUFFER_DESC fbd = {256, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
+        device->CreateBuffer(&fbd, nullptr, &fogParams);
+    }
+    // A texture that is not the eye pair's (no twin): 16x16, 2x2-texel checks, read through a screen-to-UV rule.
+    ComPtr<ID3D11ShaderResourceView> foreignSrv;
+    {
+        uint8_t checks[16 * 16];
+        for (int i = 0; i < 256; ++i)
+            checks[i] = ((i % 16) / 2 + (i / 16) / 2) % 2 ? 255 : 0;
+        const D3D11_TEXTURE2D_DESC fd = {16, 16, 1, 1, DXGI_FORMAT_R8_UNORM, {1, 0}, D3D11_USAGE_IMMUTABLE,
+                                         D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        const D3D11_SUBRESOURCE_DATA init = {checks, 16, 0};
+        ComPtr<ID3D11Texture2D> foreignTex;
+        device->CreateTexture2D(&fd, &init, &foreignTex);
+        device->CreateShaderResourceView(foreignTex.Get(), nullptr, &foreignSrv);
+    }
     // The per-eye passes' parameters (UE's single-frame uniform buffers, written before each use).
     D3D11_BUFFER_DESC pd = {256, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
     ComPtr<ID3D11Buffer> rectParams, csParams;
@@ -289,12 +363,12 @@ int SIM_QVFR_TEST_MAIN() {
     bld.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
     ComPtr<ID3D11BlendState> addBlend;
     device->CreateBlendState(&bld, &addBlend);
-    // Each eye's HZB: 80x80, 2 mips (UE's 2048x2048, 11), R32F; the eye depth read through an SRV.
+    // Each eye's HZB: 100x100 (not 80: W / 160 would equal the projection's 0.8), 2 mips (UE's 2048x2048, 11), R32F; the eye depth read through an SRV.
     ComPtr<ID3D11Texture2D> hzbTex[2];
     ComPtr<ID3D11UnorderedAccessView> hzbUav[2];
     ComPtr<ID3D11ShaderResourceView> hzbSrv[2];
     {
-        D3D11_TEXTURE2D_DESC hzd = {80, 80, 2, 1, DXGI_FORMAT_R32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT,
+        D3D11_TEXTURE2D_DESC hzd = {100, 100, 2, 1, DXGI_FORMAT_R32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT,
                                     D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, 0, 0};
         for (int e = 0; e < 2; ++e) {
             device->CreateTexture2D(&hzd, nullptr, &hzbTex[e]);
@@ -504,6 +578,7 @@ int SIM_QVFR_TEST_MAIN() {
             context->DrawInstanced(9, 2, 0, 0);
         // The per-eye passes, eye by eye: compute writes scene colour from the screen input over the eye's rectangle,
         // then a full-screen rectangle adds GBuffer target 1 into it.
+        context->ClearRenderTargetView(stageRtv.Get(), zero);
         for (int e = 0; e < 2; ++e) {
             const float x = e == 0 ? 0.0f : w + 2;
             if (SUCCEEDED(context->Map(csParams.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
@@ -523,6 +598,19 @@ int SIM_QVFR_TEST_MAIN() {
             context->Dispatch(static_cast<UINT>(w) / 8, static_cast<UINT>(h) / 8, 1);
             ID3D11UnorderedAccessView* noUav = nullptr;
             context->CSSetUnorderedAccessViews(0, 1, &noUav, nullptr);
+            // The eye's fog volume, by compute with its View bound.
+            if (SUCCEEDED(context->Map(fogParams.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                const float fp[4] = {w / 8, h / 8, 4, w / 8 + h / 8};
+                std::memcpy(m.pData, fp, sizeof(fp));
+                context->Unmap(fogParams.Get(), 0);
+            }
+            ID3D11Buffer* fogCbs[3] = {fogParams.Get(), e == 0 ? view.Get() : instanced.Get(), pad.Get()};
+            context->CSSetConstantBuffers(0, 3, fogCbs);
+            ID3D11UnorderedAccessView* fogOut = fogUav[e].Get();
+            context->CSSetUnorderedAccessViews(0, 1, &fogOut, nullptr);
+            context->CSSetShader(fogCs.Get(), nullptr, 0);
+            context->Dispatch(static_cast<UINT>(w) / 32, static_cast<UINT>(h) / 32, 1);
+            context->CSSetUnorderedAccessViews(0, 1, &noUav, nullptr);
             if (SUCCEEDED(context->Map(rectParams.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
                 const float rect8[8] = {w, h, 0, 0, 1 / w, 1 / h, 0, 0};  // UE's: relative to the viewport, its inverse size
                 std::memcpy(m.pData, rect8, sizeof(rect8));
@@ -538,27 +626,31 @@ int SIM_QVFR_TEST_MAIN() {
             ID3D11Buffer* rectCbs[3] = {rectParams.Get(), e == 0 ? view.Get() : instanced.Get(), pad.Get()};
             context->VSSetConstantBuffers(0, 3, rectCbs);
             context->PSSetConstantBuffers(0, 3, rectCbs);
-            ID3D11ShaderResourceView* lightIn[2] = {nullptr, gbufferSrv[1].Get()};
-            context->PSSetShaderResources(0, 2, lightIn);
+            ID3D11ShaderResourceView* lightIn[5] = {nullptr, gbufferSrv[1].Get(), nullptr, nullptr, fogSrv[e].Get()};
+            context->PSSetShaderResources(0, 5, lightIn);
             context->VSSetShader(rectVs.Get(), nullptr, 0);
             context->PSSetShader(lightPs.Get(), nullptr, 0);
             context->Draw(3, 0);
-            ID3D11ShaderResourceView* noSrv[3] = {};
-            context->PSSetShaderResources(0, 3, noSrv);
+            ID3D11ShaderResourceView* noSrv[5] = {};
+            context->PSSetShaderResources(0, 5, noSrv);
             // A pass reading the eye's HZB through its UV factor (UE's AO, SSR).
             if (SUCCEEDED(context->Map(hzbUseParams.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
-                const float up[12] = {w, h, 0, 0, 1 / w, 1 / h, 0, 0, w / 160, h / 160, x, w};
+                const float up[24] = {w, h, 0, 0, 1 / w, 1 / h, 0, 0, w / 200, h / 200, x, w,
+                                      w / 400, -h / 400, 0.8f, 0, bw / 64, bh / 64, 0, 0, 0.4f, -0.3f, 0.4f, 0.3f};
                 std::memcpy(m.pData, up, sizeof(up));
                 context->Unmap(hzbUseParams.Get(), 0);
             }
+            ID3D11RenderTargetView* sceneAndStage[2] = {rtv[0].Get(), stageRtv.Get()};
+            context->OMSetRenderTargets(2, sceneAndStage, nullptr);
             ID3D11Buffer* useCbs[3] = {hzbUseParams.Get(), e == 0 ? view.Get() : instanced.Get(), pad.Get()};
             context->VSSetConstantBuffers(0, 3, useCbs);
             context->PSSetConstantBuffers(0, 3, useCbs);
-            ID3D11ShaderResourceView* hzbIn[3] = {nullptr, nullptr, hzbSrv[e].Get()};
-            context->PSSetShaderResources(0, 3, hzbIn);
+            ID3D11ShaderResourceView* hzbIn[4] = {nullptr, nullptr, hzbSrv[e].Get(), foreignSrv.Get()};
+            context->PSSetShaderResources(0, 4, hzbIn);
             context->PSSetShader(hzbPs.Get(), nullptr, 0);
             context->Draw(3, 0);
-            context->PSSetShaderResources(0, 3, noSrv);
+            ID3D11ShaderResourceView* noSrv4[4] = {};
+            context->PSSetShaderResources(0, 4, noSrv4);
             context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
         }
         context->RSSetViewports(1, &vp);
@@ -623,7 +715,7 @@ int SIM_QVFR_TEST_MAIN() {
                   "from the prepass on (each eye's HZB build, compute, light and HZB-reading draws, the pass after the base "
                   "pass, the output pass), %llu with the eye's geometry in another constant buffer", t.censusRecords,
                   t.censusWithRect);
-    check(t.censusRecords == 10 && t.censusWithRect >= 8, what);
+    check(t.censusRecords == 12 && t.censusWithRect >= 8, what);
     std::snprintf(what, sizeof(what), "the per-eye passes drawn again for the focus views: %llu draws and %llu dispatches "
                   "(of 20 each: per eye and frame a light and an HZB-reading draw, a compute pass and an HZB build), "
                   "%llu parameter buffers rewritten; the light gate ran (%llu): %.2f%% / %.2f%% of scene colour agrees, "
@@ -634,6 +726,16 @@ int SIM_QVFR_TEST_MAIN() {
               t.lastLightAgree[0] > 0.97 && t.lastLightAgree[1] > 0.97 && std::fabs(t.lastLightRatio[0] - 1) < 0.03 &&
               std::fabs(t.lastLightRatio[1] - 1) < 0.03,
           what);
+    std::snprintf(what, sizeof(what), "the stage gate compared the HZB-reading pass's own target (%d): worst %.2f%% (its HZB "
+                  "remapping, projection scale and noise scale mapped to the focus view's)", t.stageTargets,
+                  t.lastStageWorst * 100);
+    check(t.stageTargets == 1 && t.lastStageWorst > 0.97, what);
+    std::snprintf(what, sizeof(what), "the screen-to-UV rule into a texture with no twin taken through the clip remap "
+                  "(%llu times: once per eye and frame, 5 frames)", t.screenRules);
+    check(t.screenRules == 10, what);
+    std::snprintf(what, sizeof(what), "each eye's fog volume given a focus twin (%llu) resampled from it every frame (%llu "
+                  "times), read through the focus View's own factors", t.fogTwins, t.fogResamples);
+    check(t.fogTwins == 2 && t.fogResamples >= 8, what);
     acc::api_focus_stop();
     std::printf("%s\n", failures ? "acc_api_focus_test: FAILED" : "acc_api_focus_test: all passed");
     return failures ? 1 : 0;

@@ -31,7 +31,9 @@
 //     each dispatch with one eye's View into twinned UAVs, drawn again for that eye's focus view: the View's focus
 //     twin, parameter buffers with the eye's geometry mapped to the focus pair's (sizes, offsets, reciprocals, UV
 //     ratios), the viewport and scissor mapped, compute groups scaled. Half-size targets get half-size twins. A light
-//     gate (`acc api focus: light gate`) compares the lit scene colour before the first pass at output resolution.
+//     gate (`acc api focus: light gate`) compares the lit scene colour before the first pass at output resolution,
+//     and a stage gate (`acc api focus: stage gate`) every other eye-size target those passes wrote (AO,
+//     reflections), as it stands then: which stage a difference in the light comes from.
 #pragma once
 
 struct ID3D11Device;
@@ -62,8 +64,10 @@ struct ApiFocusTotals {
                        syntheses = 0, viewWrites = 0, gates = 0, gbufferGates = 0, twinTextures = 0, srvsSwapped = 0,
                        velocityReissued = 0, translucentReissued = 0, velocityGates = 0, censusRecords = 0,
                        censusWithRect = 0, eyeDrawsReissued = 0, eyeDispatchesReissued = 0, cbsRewritten = 0,
-                       lightGates = 0;
+                       lightGates = 0, screenRules = 0, fogTwins = 0, fogResamples = 0;  // screenRules: screen-to-UV rules taken through the clip remap
     int focusSize[2] = {0, 0};
+    int stageTargets = 0;          // the last stage gate's targets compared
+    double lastStageWorst = 1;     // and its worst agreement over them and both eyes (0-1)
     double lastAgree[2] = {0, 0};  // the last depth gate's agreement at 0,0 per eye (0-1)
     int lastBest[2][2] = {};       // and its best offset
     double lastTargetAgree[8][2] = {};  // the last GBuffer gate's, per target and eye (0-1)
