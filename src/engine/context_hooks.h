@@ -42,7 +42,21 @@ enum Entry : int {
     kDispatch,
     kDispatchIndirect,
     kDrawAuto,
+    // ACC's focus views (games/acc/api_focus.h): its targets' twins cleared with them.
+    kClearRenderTargetView,
+    kClearDepthStencilView,
     kEntries
+};
+
+// A draw as the game made it: enough to make it again (the instanced and plain forms' arguments in d3d11.h order;
+// the indirect forms' buffer and offset).
+struct DrawCall {
+    Entry entry = kDraw;
+    UINT count = 0, instances = 1, start = 0, startInstance = 0;  // vertex or index count, instance count, first
+                                                                  // vertex or index, first instance
+    INT baseVertex = 0;                                           // the indexed forms'
+    ID3D11Buffer* indirect = nullptr;
+    UINT indirectOffset = 0;
 };
 
 struct Observers {
@@ -76,6 +90,12 @@ struct Observers {
                    const void* data, UINT rowPitch, UINT depthPitch) = nullptr;
     // Dispatch (its group counts) and DispatchIndirect (counts 0), before they go on.
     void (*dispatch)(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) = nullptr;
+    // After any draw went on, with all its arguments (to make it again; calls from the observer go straight on).
+    void (*draw_call_after)(ID3D11DeviceContext* context, const DrawCall& call) = nullptr;
+    // ClearRenderTargetView / ClearDepthStencilView, before they go on.
+    void (*clear_target)(ID3D11DeviceContext* context, ID3D11RenderTargetView* rtv, const FLOAT* color) = nullptr;
+    void (*clear_depth)(ID3D11DeviceContext* context, ID3D11DepthStencilView* dsv, UINT flags, FLOAT depth,
+                        UINT8 stencil) = nullptr;
 };
 
 struct Stats {

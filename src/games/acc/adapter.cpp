@@ -6,6 +6,7 @@
 
 #include "../../log.h"
 #include "../diag_switches.h"
+#include "api_focus.h"
 #include "api_probe.h"
 #include "fixation.h"
 #include "game.h"
@@ -78,9 +79,22 @@ public:
     void instance_created(const wchar_t* ini, const wchar_t* mode) override {
         // The API-level probe (api_probe.h; acc_api_probe=1): ACC's own two eyes only (baseline=1), since QVFR's four
         // views hook the same d3d11 functions.
+        const bool views4 = mode && _wcsicmp(mode, L"views4") == 0;
+        // The API-level QVFR's first step (api_focus.h; acc_api_focus=1): likewise outside the four views; it owns the
+        // context hooks, so the probe stays off with it.
+        if (const ApiFocusConfig focus = api_focus_config(ini); focus.on) {
+            if (views4)
+                simqvfr::log_line("acc api focus: off: QVFR's four views run (use it with baseline=1)");
+            else {
+                apiFocus_ = true;
+                apiFocusConfig_ = focus;
+            }
+        }
         if (const ApiProbeConfig probe = api_probe_config(ini); probe.on) {
-            if (mode && _wcsicmp(mode, L"views4") == 0)
+            if (views4)
                 simqvfr::log_line("acc api probe: off: QVFR's four views run (use it with baseline=1)");
+            else if (apiFocus_)
+                simqvfr::log_line("acc api probe: off: acc_api_focus runs (they share the context hooks)");
             else
                 apiProbe_ = api_probe_install(probe);
         }
@@ -100,12 +114,18 @@ public:
                           "shadows, 6 box convergence, 7 bloom share), the ini's read from %ls",
                           diag_.ini().c_str());
     }
-    bool observes_d3d11() const override { return apiProbe_; }
+    bool observes_d3d11() const override { return apiProbe_ || apiFocus_; }
     void frame_end() override {
         if (apiProbe_)
             api_probe_frame_end();
+        if (apiFocus_)
+            api_focus_frame_end();
     }
     void d3d11_session(ID3D11Device* device) override {
+        if (apiFocus_) {
+            api_focus_start(device, apiFocusConfig_);
+            return;
+        }
         if (apiProbe_) {
             api_probe_device(device);
             return;
@@ -116,6 +136,8 @@ public:
     void session_destroyed() override {
         if (apiProbe_)
             api_probe_stop();
+        if (apiFocus_)
+            api_focus_stop();
         fixation_stop();
         view_share_stop();
     }
@@ -126,6 +148,8 @@ private:
     PassProbeConfig passProbe_;           // acc_pass_probe / acc_focus_skip_ab (mesh_passes.h)
     bool liveIgnoredLogged_ = false;
     bool apiProbe_ = false;               // acc_api_probe=1 (api_probe.h)
+    bool apiFocus_ = false;               // acc_api_focus=1 (api_focus.h)
+    ApiFocusConfig apiFocusConfig_;
     std::atomic<bool> convergeOff_{false};  // acc_diag switch 6
     simqvfr::games::DiagSwitches diag_;  // acc_diag=1
     void diag_poll() {

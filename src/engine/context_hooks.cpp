@@ -18,7 +18,7 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 // d3d11.h order: IUnknown 3 + ID3D11DeviceChild 4, then ID3D11DeviceContext's own.
-constexpr unsigned kSlot[kEntries] = {33, 34, 12, 13, 20, 21, 39, 40, 58, 44, 45, 119, 123, 15, 14, 48, 41, 42, 38};
+constexpr unsigned kSlot[kEntries] = {33, 34, 12, 13, 20, 21, 39, 40, 58, 44, 45, 119, 123, 15, 14, 48, 41, 42, 38, 50, 53};
 constexpr const char* kName[kEntries] = {"OMSetRenderTargets",   "OMSetRenderTargetsAndUnorderedAccessViews",
                                          "DrawIndexed",          "Draw",
                                          "DrawIndexedInstanced", "DrawInstanced",
@@ -28,7 +28,8 @@ constexpr const char* kName[kEntries] = {"OMSetRenderTargets",   "OMSetRenderTar
                                          "PSSetConstantBuffers1", "Unmap",
                                          "Map",                  "UpdateSubresource",
                                          "Dispatch",             "DispatchIndirect",
-                                         "DrawAuto"};
+                                         "DrawAuto",             "ClearRenderTargetView",
+                                         "ClearDepthStencilView"};
 constexpr int kFunctions = 4;  // per entry: LMU's measurements found 4 on WARP and an RTX 5070 Ti
 
 struct Functions {
@@ -83,6 +84,8 @@ struct Detours {
                           E == kDrawIndexedInstancedIndirect || E == kDrawInstancedIndirect || E == kDrawAuto) {
                 if (g.observers.draw_after)
                     after<E>(context, a...);
+                if (g.observers.draw_call_after)
+                    call_after<E>(context, a...);
             }
             --depth;
         }
@@ -122,6 +125,38 @@ struct Detours {
             g.observers.draw_after(c, X, 0, 0);
         }
     }
+    template <Entry X>
+    static void call_after(ID3D11DeviceContext* c, A... a) {
+        DrawCall d;
+        d.entry = X;
+        const auto args = std::make_tuple(a...);
+        if constexpr (X == kDrawIndexed) {
+            d.count = std::get<0>(args);
+            d.start = std::get<1>(args);
+            d.baseVertex = std::get<2>(args);
+        } else if constexpr (X == kDraw) {
+            d.count = std::get<0>(args);
+            d.start = std::get<1>(args);
+        } else if constexpr (X == kDrawIndexedInstanced) {
+            d.count = std::get<0>(args);
+            d.instances = std::get<1>(args);
+            d.start = std::get<2>(args);
+            d.baseVertex = std::get<3>(args);
+            d.startInstance = std::get<4>(args);
+        } else if constexpr (X == kDrawInstanced) {
+            d.count = std::get<0>(args);
+            d.instances = std::get<1>(args);
+            d.start = std::get<2>(args);
+            d.startInstance = std::get<3>(args);
+        } else if constexpr (X == kDrawIndexedInstancedIndirect || X == kDrawInstancedIndirect) {
+            d.instances = 0;
+            d.indirect = std::get<0>(args);
+            d.indirectOffset = std::get<1>(args);
+        } else {
+            d.instances = 0;
+        }
+        g.observers.draw_call_after(c, d);
+    }
     template <std::size_t... N>
     static void* get(int n, std::index_sequence<N...>) {
         void* const table[] = {reinterpret_cast<void*>(&fn<static_cast<int>(N)>)...};
@@ -154,6 +189,14 @@ struct Detours {
         } else if constexpr (X == kDispatchIndirect) {
             if (o.dispatch)
                 o.dispatch(c, 0, 0, 0);
+        } else if constexpr (X == kClearRenderTargetView) {
+            const auto args = std::make_tuple(a...);
+            if (o.clear_target)
+                o.clear_target(c, std::get<0>(args), std::get<1>(args));
+        } else if constexpr (X == kClearDepthStencilView) {
+            const auto args = std::make_tuple(a...);
+            if (o.clear_depth)
+                o.clear_depth(c, std::get<0>(args), std::get<1>(args), std::get<2>(args), std::get<3>(args));
         } else if constexpr (X == kUpdateSubresource) {
             const auto args = std::make_tuple(a...);
             if (o.update)
@@ -221,6 +264,10 @@ void* detour_for(int e, int n) {
         case kDispatch: return Detours<kDispatch, UINT, UINT, UINT>::get(n);
         case kDispatchIndirect: return Detours<kDispatchIndirect, ID3D11Buffer*, UINT>::get(n);
         case kDrawAuto: return Detours<kDrawAuto>::get(n);
+        case kClearRenderTargetView:
+            return Detours<kClearRenderTargetView, ID3D11RenderTargetView*, const FLOAT*>::get(n);
+        case kClearDepthStencilView:
+            return Detours<kClearDepthStencilView, ID3D11DepthStencilView*, UINT, FLOAT, UINT8>::get(n);
         default: return nullptr;
     }
 }
