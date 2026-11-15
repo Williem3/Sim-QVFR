@@ -6,6 +6,7 @@
 //   - The depth gate after the prepass: the twin's depth against the eye's at the same points, both eyes in
 //     agreement at offset 0,0.
 //   - What the game draws next sees its own state (its depth target still bound, its viewport, its View buffers).
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -49,7 +50,7 @@ static const float3 kPoints[9] = {
     float3(-40, -40, 10), float3(0, 40, 10), float3(40, -40, 10),     // a wall 10 m ahead, over the whole view
     float3(-1, -1, 3), float3(-1, 1, 3), float3(1, 1, 3),             // a 2 m square 3 m ahead
     float3(-1, -1, 3), float3(1, 1, 3), float3(1, -1, 3) };
-struct VOut { float4 pos : SV_Position; float2 clip : SV_ClipDistance0; };
+struct VOut { float4 pos : SV_Position; float2 clip : SV_ClipDistance0; nointerpolation float3 colour : COLOUR; };
 VOut vs(uint vertex : SV_VertexID, uint instance : SV_InstanceID) {
     VOut o;
     uint eye = instance % 2;
@@ -58,9 +59,21 @@ VOut vs(uint vertex : SV_VertexID, uint instance : SV_InstanceID) {
     float s = WidthShare.y;
     c.x = c.x * s / 2 + (eye == 0 ? -1 : 1) * (1 - s / 2) * c.w;
     o.pos = c;
+    o.colour = vertex < 3 ? float3(0.2, 0.4, 0.6) : float3(0.9, 0.1, 0.3);
     return o;
 }
 float4 ps_post(float4 pos : SV_Position) : SV_Target { return 1; }
+// UE's base pass, in short: three GBuffer targets, one of them from a screen-space input read at SV_Position (the
+// decal buffers').
+Texture2D<float4> ScreenInput : register(t0);
+struct GBuffer { float4 a : SV_Target0; float4 b : SV_Target1; float4 c : SV_Target2; };
+GBuffer ps_base(VOut i) {
+    GBuffer g;
+    g.a = float4(i.colour, 1);
+    g.b = float4(i.colour.bgr, 0.5);
+    g.c = ScreenInput.Load(int3(i.pos.xy, 0));
+    return g;
+}
 )";
 
 // A minimal View: camera at the origin looking down +z (TranslatedWorldToView = identity), the eye's projection, the
@@ -113,18 +126,23 @@ int SIM_QVFR_TEST_MAIN() {
 
     // The eyes: 128x96 each, side by side with UE's 2 px between, in a 260x99 target (UE's 6928x2784 shape).
     const float w = 128, h = 96, bw = 2 * w + 4, bh = h + 3, share = static_cast<float>(2 * w / (2 * w + 2));
-    const ComPtr<ID3DBlob> vsCode = compile(kShaders, "vs", "vs_5_0"), psCode = compile(kShaders, "ps_post", "ps_5_0");
-    if (!vsCode || !psCode)
+    const ComPtr<ID3DBlob> vsCode = compile(kShaders, "vs", "vs_5_0"), psCode = compile(kShaders, "ps_post", "ps_5_0"),
+                           baseCode = compile(kShaders, "ps_base", "ps_5_0");
+    if (!vsCode || !psCode || !baseCode)
         return 1;
     ComPtr<ID3D11VertexShader> vs;
-    ComPtr<ID3D11PixelShader> ps;
+    ComPtr<ID3D11PixelShader> ps, psBase;
     device->CreateVertexShader(vsCode->GetBufferPointer(), vsCode->GetBufferSize(), nullptr, &vs);
     device->CreatePixelShader(psCode->GetBufferPointer(), psCode->GetBufferSize(), nullptr, &ps);
+    device->CreatePixelShader(baseCode->GetBufferPointer(), baseCode->GetBufferSize(), nullptr, &psBase);
     D3D11_BUFFER_DESC bd = {8192, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
-    ComPtr<ID3D11Buffer> view, instanced, pad;
+    ComPtr<ID3D11Buffer> view, instanced, pad, reflectionView, halfView, halfInstanced;
     device->CreateBuffer(&bd, nullptr, &view);
+    device->CreateBuffer(&bd, nullptr, &reflectionView);
+    device->CreateBuffer(&bd, nullptr, &halfView);
     bd.ByteWidth = 4096;
     device->CreateBuffer(&bd, nullptr, &instanced);
+    device->CreateBuffer(&bd, nullptr, &halfInstanced);
     bd.ByteWidth = 256;
     device->CreateBuffer(&bd, nullptr, &pad);
     D3D11_TEXTURE2D_DESC td = {static_cast<UINT>(bw), static_cast<UINT>(bh), 1, 1, DXGI_FORMAT_R32_TYPELESS, {1, 0},
@@ -136,6 +154,14 @@ int SIM_QVFR_TEST_MAIN() {
     dd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
     ComPtr<ID3D11DepthStencilView> dsv;
     device->CreateDepthStencilView(depth.Get(), &dd, &dsv);
+    // The half-size pair's depth (ACC draws two-eye at half size too: 64x48 eyes in a 132x51 target here).
+    D3D11_TEXTURE2D_DESC hd = td;
+    hd.Width = 132;
+    hd.Height = 51;
+    ComPtr<ID3D11Texture2D> halfTex;
+    device->CreateTexture2D(&hd, nullptr, &halfTex);
+    ComPtr<ID3D11DepthStencilView> halfDsv;
+    device->CreateDepthStencilView(halfTex.Get(), &dd, &halfDsv);
     // A shadow map's depth target (another size): its two-eye-looking draws aren't the eyes' and aren't drawn again.
     D3D11_TEXTURE2D_DESC sd = td;
     sd.Width = sd.Height = 64;
@@ -145,13 +171,27 @@ int SIM_QVFR_TEST_MAIN() {
     device->CreateDepthStencilView(shadowTex.Get(), &dd, &shadowDsv);
     td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     td.BindFlags = D3D11_BIND_RENDER_TARGET;
-    // The base pass's GBuffer: three colour targets on the eye depth (the gate's moment).
+    // The base pass's GBuffer: three colour targets on the eye depth.
     ComPtr<ID3D11Texture2D> gbuffer[3];
     ComPtr<ID3D11RenderTargetView> rtv[3];
     for (int i = 0; i < 3; ++i) {
         device->CreateTexture2D(&td, nullptr, &gbuffer[i]);
         device->CreateRenderTargetView(gbuffer[i].Get(), nullptr, &rtv[i]);
     }
+    // A screen-space input (UE's decal buffers): cleared each frame, read by the base pass.
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    ComPtr<ID3D11Texture2D> screenTex;
+    device->CreateTexture2D(&td, nullptr, &screenTex);
+    ComPtr<ID3D11RenderTargetView> screenRtv;
+    ComPtr<ID3D11ShaderResourceView> screenSrv;
+    device->CreateRenderTargetView(screenTex.Get(), nullptr, &screenRtv);
+    device->CreateShaderResourceView(screenTex.Get(), nullptr, &screenSrv);
+    D3D11_DEPTH_STENCIL_DESC equal{};
+    equal.DepthEnable = TRUE;
+    equal.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    equal.DepthFunc = D3D11_COMPARISON_GREATER_EQUAL;  // UE's base pass after its prepass: near or equal, no writes
+    ComPtr<ID3D11DepthStencilState> equalState;
+    device->CreateDepthStencilState(&equal, &equalState);
     D3D11_DEPTH_STENCIL_DESC ds{};
     ds.DepthEnable = TRUE;
     ds.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
@@ -178,14 +218,49 @@ int SIM_QVFR_TEST_MAIN() {
             context->Unmap(instanced.Get(), 0);
         }
         context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 0.0f, 0);
-        context->OMSetRenderTargets(0, nullptr, dsv.Get());
         context->OMSetDepthStencilState(depthState.Get(), 0);
         context->RSSetState(raster.Get());
+        context->VSSetShader(vs.Get(), nullptr, 0);
+        context->PSSetShader(nullptr, nullptr, 0);
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ID3D11Buffer* cbs[3] = {pad.Get(), view.Get(), instanced.Get()};
+        // A half-size pair before the eyes (before any full-size View in frame 0): not the eyes' focus boxes.
+        if (SUCCEEDED(context->Map(halfView.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+            fill_view(static_cast<float*>(m.pData), 2048, 0.1, 0, 64, 48, 132, 51, 128.0f / 130);
+            context->Unmap(halfView.Get(), 0);
+        }
+        if (SUCCEEDED(context->Map(halfInstanced.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+            fill_view(static_cast<float*>(m.pData), 1024, -0.1, 66, 64, 48, 132, 51, 128.0f / 130);
+            context->Unmap(halfInstanced.Get(), 0);
+        }
+        {
+            ID3D11Buffer* halfCbs[3] = {pad.Get(), halfView.Get(), halfInstanced.Get()};
+            context->VSSetConstantBuffers(0, 3, halfCbs);
+            context->OMSetRenderTargets(0, nullptr, halfDsv.Get());
+            const D3D11_VIEWPORT hvp = {0, 0, 130, 48, 0, 1};
+            context->RSSetViewports(1, &hvp);
+            context->DrawInstanced(9, 2, 0, 0);
+            context->VSSetConstantBuffers(0, 3, cbs);
+        }
+        // A planar reflection before the eyes, as ACC draws one: its own View (rect 0,0, filling its own 64x64 target,
+        // another projection) in a two-eye-looking draw. Not an eye: not drawn again, and not the left eye's focus box.
+        if (SUCCEEDED(context->Map(reflectionView.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+            fill_view(static_cast<float*>(m.pData), 2048, 0.4, 0, 64, 64, 64, 64, 1.0f);
+            context->Unmap(reflectionView.Get(), 0);
+        }
+        {
+            ID3D11Buffer* reflectionCbs[3] = {pad.Get(), reflectionView.Get(), reflectionView.Get()};
+            context->VSSetConstantBuffers(0, 3, reflectionCbs);
+            context->OMSetRenderTargets(0, nullptr, shadowDsv.Get());
+            context->DrawInstanced(9, 2, 0, 0);
+            context->VSSetConstantBuffers(0, 3, cbs);
+            context->OMSetRenderTargets(0, nullptr, dsv.Get());
+        }
+        context->OMSetRenderTargets(0, nullptr, dsv.Get());
         const D3D11_VIEWPORT vp = {0, 0, 2 * w + 2, h, 0, 1};
         const D3D11_RECT sc = {0, 0, static_cast<LONG>(2 * w + 2), static_cast<LONG>(h)};
         context->RSSetViewports(1, &vp);
         context->RSSetScissorRects(1, &sc);
-        ID3D11Buffer* cbs[3] = {pad.Get(), view.Get(), instanced.Get()};
         context->VSSetConstantBuffers(0, 3, cbs);
         context->VSSetShader(vs.Get(), nullptr, 0);
         context->PSSetShader(nullptr, nullptr, 0);
@@ -216,20 +291,36 @@ int SIM_QVFR_TEST_MAIN() {
             if (boundRtv)
                 boundRtv->Release();
         }
-        // The base pass after the prepass (the gate's moment): the GBuffer on the eye depth.
+        // The base pass after the prepass (the depth gate at its start): the GBuffer on the eye depth.
+        const float screenClear[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+        context->ClearRenderTargetView(screenRtv.Get(), screenClear);
         ID3D11RenderTargetView* r[3] = {rtv[0].Get(), rtv[1].Get(), rtv[2].Get()};
+        const float black[4] = {};
+        for (auto& v : rtv)
+            context->ClearRenderTargetView(v.Get(), black);
         context->OMSetRenderTargets(3, r, dsv.Get());
+        context->OMSetDepthStencilState(equalState.Get(), 0);
+        context->PSSetShader(psBase.Get(), nullptr, 0);
+        ID3D11ShaderResourceView* in = screenSrv.Get();
+        context->PSSetShaderResources(0, 1, &in);
+        for (int i = 0; i < 12; ++i)
+            context->DrawInstanced(9, 2, 0, 0);
+        ID3D11ShaderResourceView* none = nullptr;
+        context->PSSetShaderResources(0, 1, &none);
+        // A pass after it (the GBuffer gate's moment).
+        context->OMSetDepthStencilState(depthState.Get(), 0);
         context->PSSetShader(ps.Get(), nullptr, 0);
         context->Draw(3, 0);
         acc::api_focus_frame_end();
     }
     const acc::ApiFocusTotals t = acc::api_focus_totals();
     char what[240];
-    std::snprintf(what, sizeof(what), "every prepass draw drawn again (%llu of 60; none into the shadow map), the focus views %dx%d", t.reissued,
+    std::snprintf(what, sizeof(what), "every prepass and base pass draw drawn again (%llu of 120, +1 of the half-size pair in frame 0 before the eyes' "
+                  "were known; none into the shadow map), the focus views %dx%d (the eyes', not the half-size pair's)", t.reissued,
                   t.focusSize[0], t.focusSize[1]);
-    check(t.reissued == 60 && t.focusSize[0] == 64 && t.focusSize[1] == 48, what);
-    check(t.viewWrites >= 10 && t.twinsMade == 2 && t.syntheses >= 10 && t.skippedNoView == 0 && t.skippedNoTwin == 0,
-          "both View buffers copied as mapped, two focus twins, made again each frame");
+    check((t.reissued == 120 || t.reissued == 121) && t.baseReissued == 60 && t.focusSize[0] == 64 && t.focusSize[1] == 48, what);
+    check(t.viewWrites >= 10 && (t.twinsMade == 2 || t.twinsMade == 4) && t.syntheses >= 10 && t.skippedNoView == 0 && t.skippedNoTwin == 0,
+          "both View buffers copied as mapped, two focus twins (two more of the half-size pair in frame 0, dropped), made again each frame");
     check(gameStateKept, "the game's depth target, viewport and View buffers bound again after each re-issue");
     std::snprintf(what, sizeof(what), "the depth gate ran (%llu) and both eyes agree at 0,0: %.2f%% and %.2f%% (best offsets "
                   "%d,%d and %d,%d)", t.gates, t.lastAgree[0] * 100, t.lastAgree[1] * 100, t.lastBest[0][0],
@@ -237,6 +328,16 @@ int SIM_QVFR_TEST_MAIN() {
     check(t.gates == 2 && t.lastAgree[0] > 0.97 && t.lastAgree[1] > 0.97 && t.lastBest[0][0] == 0 && t.lastBest[0][1] == 0 &&
               t.lastBest[1][0] == 0 && t.lastBest[1][1] == 0,
           what);
+    {
+        double worst = 1;
+        for (int i = 0; i < t.gbufferTargets; ++i)
+            for (int e = 0; e < 2; ++e)
+                worst = std::min(worst, t.lastTargetAgree[i][e]);
+        std::snprintf(what, sizeof(what), "the GBuffer gate ran (%llu) over %d targets, the twins agree with the eyes' (worst "
+                      "%.2f%%); the screen input read from its twin (%llu times), cleared with the game's", t.gbufferGates,
+                      t.gbufferTargets, worst * 100, t.srvsSwapped);
+        check(t.gbufferGates == 2 && t.gbufferTargets == 3 && worst > 0.97 && t.srvsSwapped == 60, what);
+    }
     acc::api_focus_stop();
     std::printf("%s\n", failures ? "acc_api_focus_test: FAILED" : "acc_api_focus_test: all passed");
     return failures ? 1 : 0;

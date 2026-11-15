@@ -1,8 +1,9 @@
-// ACC's API-level QVFR, R1 step 1 (api_focus.h).
+// ACC's API-level QVFR, route R1 (api_focus.h).
 #include "api_focus.h"
 
 #include <windows.h>
 #include <d3d11_1.h>
+#include <d3dcompiler.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -241,126 +242,164 @@ ID3D11Buffer* twin_view(ID3D11Buffer* b) {
     return t.buffer.Get();
 }
 
-// ---- Depth twins ---------------------------------------------------------------------------------------------------
+// ---- Twins of UE's eye-size textures, and views made like the game's ----------------------------------------------
 
-struct TwinDepth {
-    ID3D11Resource* game = nullptr;  // compared only
+// The eye pair's target size (the Views' BufferSize): the largest side-by-side pair seen. ACC also draws two-eye at
+// half size (3464x1392 targets, 1731x1391 per eye), and a half-size View taken for the left eye made its focus box
+// half size in some frames (2026-11-15 08:56).
+float eyeBuffer[2] = {0, 0};
+
+struct TwinTexture {
     ComPtr<ID3D11Texture2D> texture;
-    ComPtr<ID3D11DepthStencilView> dsv;
-    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    D3D11_TEXTURE2D_DESC game{};  // the game texture's description when the twin was made
 };
-std::unordered_map<ID3D11DepthStencilView*, TwinDepth> twinDepths;
-ComPtr<ID3D11Texture2D> eyeDepthTexture;  // the game's, for the gate (this frame's prepass target)
-ID3D11DepthStencilView* lastTwinDsv = nullptr;
+std::unordered_map<ID3D11Resource*, TwinTexture> twinTextures;
 
-TwinDepth* twin_depth(ID3D11DepthStencilView* dsv) {
-    ComPtr<ID3D11Resource> r;
-    dsv->GetResource(&r);
-    ComPtr<ID3D11Texture2D> tex;
-    if (!r || FAILED(r.As(&tex)))
+// The twin of game texture `r`, made at the pair's size if `r` is a texture of the eye pair's size. Null: not one.
+ID3D11Texture2D* twin_texture(ID3D11Resource* r) {
+    if (!r || !focusW || !(eyeBuffer[0] > 0))
         return nullptr;
-    TwinDepth& t = twinDepths[dsv];
-    if (t.dsv && t.game == r.Get())
-        return &t;
+    D3D11_RESOURCE_DIMENSION dim{};
+    r->GetType(&dim);
+    if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+        return nullptr;
     D3D11_TEXTURE2D_DESC d{};
-    tex->GetDesc(&d);
-    D3D11_DEPTH_STENCIL_VIEW_DESC vd{};
-    dsv->GetDesc(&vd);
-    d.Width = static_cast<UINT>(pair_buffer_width());
-    d.Height = static_cast<UINT>(focusH);
-    d.MipLevels = 1;
-    d.ArraySize = 1;
-    d.MiscFlags &= ~static_cast<UINT>(D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
-                                      D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX);
-    t = TwinDepth{};
-    if (FAILED(device->CreateTexture2D(&d, nullptr, &t.texture)) ||
-        FAILED(device->CreateDepthStencilView(t.texture.Get(), &vd, &t.dsv))) {
-        twinDepths.erase(dsv);
+    static_cast<ID3D11Texture2D*>(r)->GetDesc(&d);
+    if (std::fabs(static_cast<float>(d.Width) - eyeBuffer[0]) > 0.5f ||
+        std::fabs(static_cast<float>(d.Height) - eyeBuffer[1]) > 0.5f || d.SampleDesc.Count != 1)
+        return nullptr;
+    TwinTexture& t = twinTextures[r];
+    if (t.texture && std::memcmp(&t.game, &d, sizeof(d)) == 0)
+        return t.texture.Get();
+    t = TwinTexture{};
+    t.game = d;
+    D3D11_TEXTURE2D_DESC td = d;
+    td.Width = static_cast<UINT>(pair_buffer_width());
+    td.Height = static_cast<UINT>(focusH);
+    td.MipLevels = 1;
+    td.MiscFlags &= ~static_cast<UINT>(D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
+                                       D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX | D3D11_RESOURCE_MISC_GENERATE_MIPS);
+    if (FAILED(device->CreateTexture2D(&td, nullptr, &t.texture))) {
+        twinTextures.erase(r);
         return nullptr;
     }
+    ++totals.twinTextures;
+    simqvfr::logf("acc api focus: a twin %ux%u (format %d, bind 0x%x) of UE's %ux%u", td.Width, td.Height,
+                  static_cast<int>(td.Format), td.BindFlags, d.Width, d.Height);
+    return t.texture.Get();
+}
+
+bool has_twin(ID3D11Resource* r) {
+    const auto it = twinTextures.find(r);
+    return it != twinTextures.end() && it->second.texture;
+}
+
+template <typename V>
+struct ViewTwin {
+    ID3D11Resource* game = nullptr;  // compared only
+    ID3D11Texture2D* twinOf = nullptr;
+    ComPtr<V> twin;                  // null: the game view isn't one to swap
+};
+std::unordered_map<ID3D11RenderTargetView*, ViewTwin<ID3D11RenderTargetView>> rtvTwins;
+std::unordered_map<ID3D11DepthStencilView*, ViewTwin<ID3D11DepthStencilView>> dsvTwins;
+std::unordered_map<ID3D11ShaderResourceView*, ViewTwin<ID3D11ShaderResourceView>> srvTwins;
+
+// The twin view of `view` (a view of an eye-size texture), made like it; null: not one, or not makeable.
+template <typename V, typename Map, typename Make>
+V* twin_view_of(V* view, Map& map, Make make) {
+    if (!view)
+        return nullptr;
+    ComPtr<ID3D11Resource> r;
+    view->GetResource(&r);
+    // Known: the twin as made (or none: material textures, shadow maps), without describing the texture again.
+    if (const auto it = map.find(view); it != map.end() && it->second.game == r.Get() &&
+                                        (!it->second.twinOf || has_twin(r.Get())))
+        return it->second.twin.Get();
+    ID3D11Texture2D* twinTex = twin_texture(r.Get());
+    auto& t = map[view];
+    if (t.game == r.Get() && t.twinOf == twinTex && (t.twin || !twinTex))
+        return t.twin.Get();
     t.game = r.Get();
-    t.format = d.Format;
-    context1->ClearDepthStencilView(t.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.0f, 0);  // UE's reversed Z
-    simqvfr::logf("acc api focus: a depth twin %ux%u (format %d) of UE's %ux%u", d.Width, d.Height, static_cast<int>(d.Format),
-                  [&] {
-                      D3D11_TEXTURE2D_DESC g{};
-                      tex->GetDesc(&g);
-                      return g.Width;
-                  }(),
-                  [&] {
-                      D3D11_TEXTURE2D_DESC g{};
-                      tex->GetDesc(&g);
-                      return g.Height;
-                  }());
-    return &t;
+    t.twinOf = twinTex;
+    t.twin.Reset();
+    if (twinTex)
+        make(view, twinTex, t.twin);
+    return t.twin.Get();
+}
+
+ID3D11RenderTargetView* twin_rtv(ID3D11RenderTargetView* v) {
+    return twin_view_of(v, rtvTwins, [](ID3D11RenderTargetView* g, ID3D11Texture2D* tex, ComPtr<ID3D11RenderTargetView>& out) {
+        D3D11_RENDER_TARGET_VIEW_DESC d{};
+        g->GetDesc(&d);
+        if (d.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D)
+            return;
+        d.Texture2D.MipSlice = 0;
+        device->CreateRenderTargetView(tex, &d, &out);
+    });
+}
+
+ID3D11DepthStencilView* twin_dsv(ID3D11DepthStencilView* v) {
+    return twin_view_of(v, dsvTwins, [](ID3D11DepthStencilView* g, ID3D11Texture2D* tex, ComPtr<ID3D11DepthStencilView>& out) {
+        D3D11_DEPTH_STENCIL_VIEW_DESC d{};
+        g->GetDesc(&d);
+        if (d.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D)
+            return;
+        d.Texture2D.MipSlice = 0;
+        if (SUCCEEDED(device->CreateDepthStencilView(tex, &d, &out)) && !(d.Flags & D3D11_DSV_READ_ONLY_DEPTH))
+            context1->ClearDepthStencilView(out.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.0f, 0);  // reversed Z
+    });
+}
+
+ID3D11ShaderResourceView* twin_srv(ID3D11ShaderResourceView* v) {
+    return twin_view_of(v, srvTwins, [](ID3D11ShaderResourceView* g, ID3D11Texture2D* tex, ComPtr<ID3D11ShaderResourceView>& out) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC d{};
+        g->GetDesc(&d);
+        if (d.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D)
+            return;
+        d.Texture2D.MostDetailedMip = 0;
+        d.Texture2D.MipLevels = 1;
+        device->CreateShaderResourceView(tex, &d, &out);
+    });
 }
 
 void on_clear_depth(ID3D11DeviceContext*, ID3D11DepthStencilView* dsv, UINT flags, FLOAT depth, UINT8 stencil) {
     std::lock_guard guard(mutex);
-    const auto it = twinDepths.find(dsv);
-    if (it != twinDepths.end() && it->second.dsv)
-        context1->ClearDepthStencilView(it->second.dsv.Get(), flags, depth, stencil);
+    ComPtr<ID3D11Resource> r;
+    dsv->GetResource(&r);
+    if (!has_twin(r.Get()))
+        return;
+    if (ID3D11DepthStencilView* t = twin_dsv(dsv))
+        context1->ClearDepthStencilView(t, flags, depth, stencil);
 }
 
-// ---- The re-issue --------------------------------------------------------------------------------------------------
-
-struct FrameState {
-    uint64_t frame = ~0ull;
-    uint64_t reissued = 0;
-    double ms = 0;
-    bool gateDue = false, gateDone = false;
-} fs;
-uint64_t windowFrames = 0, windowReissued = 0, windowNoView = 0, windowNoTwin = 0, windowOtherDepth = 0;
-int imagesSaved[2] = {0, 0};
-double windowMs = 0;
-unsigned gatesTaken = 0, skyGates = 0;
-
-bool is_gate_frame(uint64_t f) {
-    return gatesTaken < config.gateSamples && f >= config.gateFirst && (f - config.gateFirst) % config.gateEvery == 0;
+void on_clear_target(ID3D11DeviceContext*, ID3D11RenderTargetView* rtv, const FLOAT* color) {
+    std::lock_guard guard(mutex);
+    ComPtr<ID3D11Resource> r;
+    rtv->GetResource(&r);
+    if (!has_twin(r.Get()))
+        return;
+    if (ID3D11RenderTargetView* t = twin_rtv(rtv))
+        context1->ClearRenderTargetView(t, color);
 }
 
-uint32_t depth_texel(const uint8_t* row, int x, DXGI_FORMAT f, float& out) {
-    switch (f) {
-        case DXGI_FORMAT_R32_TYPELESS:
-        case DXGI_FORMAT_D32_FLOAT:
-        case DXGI_FORMAT_R32_FLOAT:
-            std::memcpy(&out, row + x * 4, 4);
-            return 1;
-        case DXGI_FORMAT_R32G8X24_TYPELESS:
-        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-            std::memcpy(&out, row + x * 8, 4);
-            return 1;
-        case DXGI_FORMAT_R24G8_TYPELESS:
-        case DXGI_FORMAT_D24_UNORM_S8_UINT: {
-            uint32_t v;
-            std::memcpy(&v, row + x * 4, 4);
-            out = static_cast<float>(v & 0xFFFFFF) / 16777215.0f;
-            return 1;
-        }
-        case DXGI_FORMAT_R16_TYPELESS:
-        case DXGI_FORMAT_D16_UNORM: {
-            uint16_t v;
-            std::memcpy(&v, row + x * 2, 2);
-            out = v / 65535.0f;
-            return 1;
-        }
-        default:
-            return 0;
-    }
-}
+// ---- Read-backs and texel decoding ---------------------------------------------------------------------------------
 
 struct Readback {
     std::vector<uint8_t> bytes;
     UINT rowPitch = 0, width = 0, height = 0;
+    int left = 0, top = 0;  // where in the texture it starts
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 };
 
-bool read_back(ID3D11Texture2D* tex, Readback& out) {
+// `box` of `tex` (all of it: null) through a staging texture of the box's size.
+bool read_back(ID3D11Texture2D* tex, const D3D11_BOX* box, Readback& out) {
     D3D11_TEXTURE2D_DESC d{};
     tex->GetDesc(&d);
     if (d.SampleDesc.Count != 1)
         return false;
     D3D11_TEXTURE2D_DESC sd = d;
+    sd.Width = box ? box->right - box->left : d.Width;
+    sd.Height = box ? box->bottom - box->top : d.Height;
     sd.Usage = D3D11_USAGE_STAGING;
     sd.BindFlags = 0;
     sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -370,119 +409,454 @@ bool read_back(ID3D11Texture2D* tex, Readback& out) {
     ComPtr<ID3D11Texture2D> staging;
     if (FAILED(device->CreateTexture2D(&sd, nullptr, &staging)))
         return false;
-    context1->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, tex, 0, nullptr);
+    context1->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, tex, 0, box);
     D3D11_MAPPED_SUBRESOURCE m{};
     if (FAILED(context1->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m)))
         return false;
     out.rowPitch = m.RowPitch;
-    out.width = d.Width;
-    out.height = d.Height;
+    out.width = sd.Width;
+    out.height = sd.Height;
+    out.left = box ? static_cast<int>(box->left) : 0;
+    out.top = box ? static_cast<int>(box->top) : 0;
     out.format = d.Format;
     const auto* p = static_cast<const uint8_t*>(m.pData);
-    out.bytes.assign(p, p + static_cast<size_t>(m.RowPitch) * d.Height);
+    out.bytes.assign(p, p + static_cast<size_t>(m.RowPitch) * sd.Height);
     context1->Unmap(staging.Get(), 0);
     return true;
 }
 
-bool sample(const Readback& r, int x, int y, float& v) {
-    if (x < 0 || y < 0 || x >= static_cast<int>(r.width) || y >= static_cast<int>(r.height))
-        return false;
-    return depth_texel(r.bytes.data() + static_cast<size_t>(y) * r.rowPitch, x, r.format, v) != 0;
+// A depth texture can't be copied by box (Direct3D copies depth-stencil resources whole: 154 MB for UE's eye target),
+// so its box goes through a compute shader that reads the depth through a shader resource view into an R32 texture of
+// the box's size. The game's compute state is put back.
+ComPtr<ID3D11ComputeShader> depthCopy;
+ComPtr<ID3D11Buffer> depthCopyOrigin;
+
+DXGI_FORMAT depth_srv_format(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        case DXGI_FORMAT_R24G8_TYPELESS:
+        case DXGI_FORMAT_D24_UNORM_S8_UINT: return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        case DXGI_FORMAT_R32_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT: return DXGI_FORMAT_R32_FLOAT;
+        case DXGI_FORMAT_R16_TYPELESS:
+        case DXGI_FORMAT_D16_UNORM: return DXGI_FORMAT_R16_UNORM;
+        default: return DXGI_FORMAT_UNKNOWN;
+    }
 }
 
-// The twin's depth against the eye's at the same points: each focus pixel (a grid) mapped to the eye's pixels through
-// the inverse clip remap (the NoAA one: the jitters differ by a fraction of a pixel), nearest texel.
-// Depth (reversed Z, UE units: depth = near / distance) as grey, log scale from 1e-4 (far) to 1 (near); sky black.
-uint8_t grey(float d) {
+bool read_depth_box(ID3D11Texture2D* tex, const D3D11_BOX& box, Readback& out) {
+    D3D11_TEXTURE2D_DESC d{};
+    tex->GetDesc(&d);
+    const DXGI_FORMAT srvFormat = depth_srv_format(d.Format);
+    if (!(d.BindFlags & D3D11_BIND_SHADER_RESOURCE) || srvFormat == DXGI_FORMAT_UNKNOWN || d.SampleDesc.Count != 1)
+        return false;
+    if (!depthCopy) {
+        static const char kCs[] = R"(
+Texture2D<float> Source : register(t0);
+RWTexture2D<float> Target : register(u0);
+cbuffer Origin : register(b0) { uint4 OriginAndSize; };
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x < OriginAndSize.z && id.y < OriginAndSize.w)
+        Target[id.xy] = Source[id.xy + OriginAndSize.xy];
+}
+)";
+        ComPtr<ID3DBlob> code, errors;
+        if (FAILED(D3DCompile(kCs, sizeof(kCs) - 1, "acc_depth_box", nullptr, nullptr, "main", "cs_5_0", 0, 0, &code, &errors)) ||
+            FAILED(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &depthCopy)))
+            return false;
+        const D3D11_BUFFER_DESC bd = {16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        if (FAILED(device->CreateBuffer(&bd, nullptr, &depthCopyOrigin)))
+            return false;
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+    sd.Format = srvFormat;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MipLevels = 1;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    const UINT w = box.right - box.left, h = box.bottom - box.top;
+    const D3D11_TEXTURE2D_DESC td = {w, h, 1, 1, DXGI_FORMAT_R32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT,
+                                     D3D11_BIND_UNORDERED_ACCESS, 0, 0};
+    ComPtr<ID3D11Texture2D> target;
+    ComPtr<ID3D11UnorderedAccessView> uav;
+    if (FAILED(device->CreateShaderResourceView(tex, &sd, &srv)) || FAILED(device->CreateTexture2D(&td, nullptr, &target)) ||
+        FAILED(device->CreateUnorderedAccessView(target.Get(), nullptr, &uav)))
+        return false;
+    const UINT origin[4] = {box.left, box.top, w, h};
+    context1->UpdateSubresource(depthCopyOrigin.Get(), 0, nullptr, origin, 0, 0);
+    // The depth is the game's bound depth target here (the base pass's start): Direct3D won't read a texture bound for
+    // writing, so the output targets come off around the copy and go back as they were.
+    ID3D11RenderTargetView* omRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+    ID3D11DepthStencilView* omDsv = nullptr;
+    context1->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, omRtvs, &omDsv);
+    UINT omTop = 0;
+    for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
+        if (omRtvs[i])
+            omTop = i + 1;
+    context1->OMSetRenderTargets(0, nullptr, nullptr);
+    // The game's compute state, put back after.
+    ComPtr<ID3D11ComputeShader> oldCs;
+    ID3D11ClassInstance* oldInstances[256] = {};
+    UINT oldInstanceCount = 256;
+    context1->CSGetShader(&oldCs, oldInstances, &oldInstanceCount);
+    ID3D11ShaderResourceView* oldSrv = nullptr;
+    ID3D11UnorderedAccessView* oldUav = nullptr;
+    ID3D11Buffer* oldCb = nullptr;
+    context1->CSGetShaderResources(0, 1, &oldSrv);
+    context1->CSGetUnorderedAccessViews(0, 1, &oldUav);
+    context1->CSGetConstantBuffers(0, 1, &oldCb);
+    ID3D11ShaderResourceView* s0 = srv.Get();
+    ID3D11UnorderedAccessView* u0 = uav.Get();
+    ID3D11Buffer* b0 = depthCopyOrigin.Get();
+    context1->CSSetShader(depthCopy.Get(), nullptr, 0);
+    context1->CSSetShaderResources(0, 1, &s0);
+    context1->CSSetUnorderedAccessViews(0, 1, &u0, nullptr);
+    context1->CSSetConstantBuffers(0, 1, &b0);
+    context1->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+    ID3D11ShaderResourceView* nullSrv = nullptr;
+    context1->CSSetShaderResources(0, 1, &nullSrv);
+    context1->CSSetShader(oldCs.Get(), oldInstances, oldInstanceCount);
+    context1->CSSetShaderResources(0, 1, &oldSrv);
+    const UINT keep = static_cast<UINT>(-1);
+    context1->CSSetUnorderedAccessViews(0, 1, &oldUav, &keep);
+    context1->CSSetConstantBuffers(0, 1, &oldCb);
+    context1->OMSetRenderTargets(omTop, omRtvs, omDsv);
+    for (ID3D11RenderTargetView* v : omRtvs)
+        if (v)
+            v->Release();
+    if (omDsv)
+        omDsv->Release();
+    for (UINT i = 0; i < oldInstanceCount; ++i)
+        if (oldInstances[i])
+            oldInstances[i]->Release();
+    if (oldSrv)
+        oldSrv->Release();
+    if (oldUav)
+        oldUav->Release();
+    if (oldCb)
+        oldCb->Release();
+    if (!read_back(target.Get(), nullptr, out))
+        return false;
+    out.left = static_cast<int>(box.left);
+    out.top = static_cast<int>(box.top);
+    return true;
+}
+
+float half_to_float(uint16_t h) {
+    const uint32_t s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023;
+    float v = e == 0 ? std::ldexp(static_cast<float>(m), -24) : e == 31 ? (m ? NAN : INFINITY)
+                                                                        : std::ldexp(static_cast<float>(m | 1024), static_cast<int>(e) - 25);
+    return s ? -v : v;
+}
+
+float small_float(uint32_t bits, int mantissa) {  // R11G11B10's: 5 exponent bits, no sign
+    const uint32_t e = bits >> mantissa, m = bits & ((1u << mantissa) - 1);
+    if (e == 0)
+        return std::ldexp(static_cast<float>(m), -14 - mantissa);
+    if (e == 31)
+        return INFINITY;
+    return std::ldexp(static_cast<float>(m | (1u << mantissa)), static_cast<int>(e) - 15 - mantissa);
+}
+
+// Texture coordinates (x, y) of the texture the read-back came from.
+const uint8_t* texel_at(const Readback& r, int x, int y, int bytes) {
+    x -= r.left;
+    y -= r.top;
+    if (x < 0 || y < 0 || x >= static_cast<int>(r.width) || y >= static_cast<int>(r.height))
+        return nullptr;
+    return r.bytes.data() + static_cast<size_t>(y) * r.rowPitch + static_cast<size_t>(x) * bytes;
+}
+
+bool depth_at(const Readback& r, int x, int y, float& out) {
+    switch (r.format) {
+        case DXGI_FORMAT_R32_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT:
+        case DXGI_FORMAT_R32_FLOAT:
+            if (const uint8_t* p = texel_at(r, x, y, 4)) {
+                std::memcpy(&out, p, 4);
+                return true;
+            }
+            return false;
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+            if (const uint8_t* p = texel_at(r, x, y, 8)) {
+                std::memcpy(&out, p, 4);
+                return true;
+            }
+            return false;
+        case DXGI_FORMAT_R24G8_TYPELESS:
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:
+            if (const uint8_t* p = texel_at(r, x, y, 4)) {
+                uint32_t v;
+                std::memcpy(&v, p, 4);
+                out = static_cast<float>(v & 0xFFFFFF) / 16777215.0f;
+                return true;
+            }
+            return false;
+        case DXGI_FORMAT_R16_TYPELESS:
+        case DXGI_FORMAT_D16_UNORM:
+            if (const uint8_t* p = texel_at(r, x, y, 2)) {
+                uint16_t v;
+                std::memcpy(&v, p, 2);
+                out = v / 65535.0f;
+                return true;
+            }
+            return false;
+        default:
+            return false;
+    }
+}
+
+bool colour_supported(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM:
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R11G11B10_FLOAT:
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8X8_UNORM: case DXGI_FORMAT_R16G16_TYPELESS: case DXGI_FORMAT_R16G16_FLOAT:
+        case DXGI_FORMAT_R16G16_UNORM: case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_R8G8_UNORM:
+        case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool colour_at(const Readback& r, int x, int y, float (&c)[4]) {
+    c[0] = c[1] = c[2] = 0;
+    c[3] = 1;
+    const auto u16 = [](const uint8_t* p, int i) {
+        uint16_t v;
+        std::memcpy(&v, p + 2 * i, 2);
+        return v;
+    };
+    switch (r.format) {
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+            if (const uint8_t* p = texel_at(r, x, y, 8)) {
+                for (int i = 0; i < 4; ++i)
+                    c[i] = half_to_float(u16(p, i));
+                return true;
+            }
+            return false;
+        case DXGI_FORMAT_R16G16B16A16_UNORM:
+            if (const uint8_t* p = texel_at(r, x, y, 8)) {
+                for (int i = 0; i < 4; ++i)
+                    c[i] = u16(p, i) / 65535.0f;
+                return true;
+            }
+            return false;
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+            if (const uint8_t* p = texel_at(r, x, y, 16)) {
+                std::memcpy(c, p, 16);
+                return true;
+            }
+            return false;
+        case DXGI_FORMAT_R16G16_TYPELESS:
+        case DXGI_FORMAT_R16G16_FLOAT:
+            if (const uint8_t* p = texel_at(r, x, y, 4)) {
+                c[0] = half_to_float(u16(p, 0));
+                c[1] = half_to_float(u16(p, 1));
+                return true;
+            }
+            return false;
+        case DXGI_FORMAT_R16G16_UNORM:
+            if (const uint8_t* p = texel_at(r, x, y, 4)) {
+                c[0] = u16(p, 0) / 65535.0f;
+                c[1] = u16(p, 1) / 65535.0f;
+                return true;
+            }
+            return false;
+        case DXGI_FORMAT_R32_FLOAT:
+            if (const uint8_t* p = texel_at(r, x, y, 4)) {
+                std::memcpy(c, p, 4);
+                return true;
+            }
+            return false;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+            if (const uint8_t* p = texel_at(r, x, y, 4)) {
+                uint32_t v;
+                std::memcpy(&v, p, 4);
+                c[0] = (v & 1023) / 1023.0f;
+                c[1] = ((v >> 10) & 1023) / 1023.0f;
+                c[2] = ((v >> 20) & 1023) / 1023.0f;
+                c[3] = (v >> 30) / 3.0f;
+                return true;
+            }
+            return false;
+        case DXGI_FORMAT_R11G11B10_FLOAT:
+            if (const uint8_t* p = texel_at(r, x, y, 4)) {
+                uint32_t v;
+                std::memcpy(&v, p, 4);
+                c[0] = small_float(v & 2047, 6);
+                c[1] = small_float((v >> 11) & 2047, 6);
+                c[2] = small_float(v >> 22, 5);
+                return true;
+            }
+            return false;
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8X8_UNORM:
+            if (const uint8_t* p = texel_at(r, x, y, 4)) {
+                for (int i = 0; i < 4; ++i)
+                    c[i] = p[i] / 255.0f;
+                return true;
+            }
+            return false;
+        case DXGI_FORMAT_R8G8_UNORM:
+            if (const uint8_t* p = texel_at(r, x, y, 2)) {
+                c[0] = p[0] / 255.0f;
+                c[1] = p[1] / 255.0f;
+                return true;
+            }
+            return false;
+        case DXGI_FORMAT_R8_UNORM:
+            if (const uint8_t* p = texel_at(r, x, y, 1)) {
+                c[0] = p[0] / 255.0f;
+                return true;
+            }
+            return false;
+        default:
+            return false;
+    }
+}
+
+// ---- Gates ---------------------------------------------------------------------------------------------------------
+
+// The eye texel seen at focus pixel (x, y) of eye `e` (the NoAA clip remap backwards).
+void eye_texel(int e, double x, double y, int& ex, int& ey) {
+    const EyeFocus& ef = eyes[e];
+    const double nfx = (x + 0.5) / focusW * 2 - 1, nfy = 1 - (y + 0.5) / focusH * 2;
+    const double nex = (nfx - ef.now.b) / ef.now.a, ney = (nfy - ef.now.d) / ef.now.c;
+    ex = static_cast<int>(std::floor(ef.eyeRectMin[0] + (nex + 1) / 2 * ef.eyeSize[0]));
+    ey = static_cast<int>(std::floor(ef.eyeRectMin[1] + (1 - ney) / 2 * ef.eyeSize[1]));
+}
+
+// The box of an eye texture covering eye `e`'s focus box, with a margin for the alignment search.
+D3D11_BOX eye_box(int e, ID3D11Texture2D* tex) {
+    D3D11_TEXTURE2D_DESC d{};
+    tex->GetDesc(&d);
+    int x0, y0, x1, y1;
+    eye_texel(e, -0.5, -0.5, x0, y0);
+    eye_texel(e, focusW - 0.5, focusH - 0.5, x1, y1);
+    const int m = 4;
+    D3D11_BOX b{};
+    b.left = static_cast<UINT>(std::clamp(std::min(x0, x1) - m, 0, static_cast<int>(d.Width) - 1));
+    b.right = static_cast<UINT>(std::clamp(std::max(x0, x1) + m, static_cast<int>(b.left) + 1, static_cast<int>(d.Width)));
+    b.top = static_cast<UINT>(std::clamp(std::min(y0, y1) - m, 0, static_cast<int>(d.Height) - 1));
+    b.bottom = static_cast<UINT>(std::clamp(std::max(y0, y1) + m, static_cast<int>(b.top) + 1, static_cast<int>(d.Height)));
+    b.back = 1;
+    return b;
+}
+
+int focus_x0(int e) { return e == 0 ? 0 : focusW + kGap; }
+
+uint8_t grey(float d) {  // depth (reversed Z) as grey, log scale from 1e-4 (far) to 1 (near); sky black
     if (!(d > 0))
         return 0;
     const double g = (std::log10(d) + 4.0) / 4.0;
     return static_cast<uint8_t>(std::clamp(g, 0.02, 1.0) * 255);
 }
 
-// One gate's images for eye `e`, every focus pixel: the focus depth | the eye's at the same points | where they
-// disagree (red: depth only in the focus, blue: only in the eye, yellow: both but more than 2% apart).
-void save_images(int e, const Readback& eyeR, const Readback& focusR, double agree) {
-    const EyeFocus& ef = eyes[e];
-    const int fx0 = e == 0 ? 0 : focusW + kGap, w = focusW, h = focusH;
-    std::vector<uint8_t> img(static_cast<size_t>(3 * w) * h * 4, 255);
-    for (int y = 0; y < h; ++y)
-        for (int x = 0; x < w; ++x) {
-            const double nfx = (x + 0.5) / w * 2 - 1, nfy = 1 - (y + 0.5) / h * 2;
-            const double nex = (nfx - ef.now.b) / ef.now.a, ney = (nfy - ef.now.d) / ef.now.c;
-            const int ex = static_cast<int>(std::floor(ef.eyeRectMin[0] + (nex + 1) / 2 * ef.eyeSize[0]));
-            const int ey = static_cast<int>(std::floor(ef.eyeRectMin[1] + (1 - ney) / 2 * ef.eyeSize[1]));
-            float df = 0, de = 0;
-            sample(focusR, fx0 + x, y, df);
-            sample(eyeR, ex, ey, de);
-            const auto put = [&](int panel, uint8_t b, uint8_t g, uint8_t r) {
-                uint8_t* p = &img[(static_cast<size_t>(y) * 3 * w + static_cast<size_t>(panel) * w + x) * 4];
-                p[0] = b;
-                p[1] = g;
-                p[2] = r;
-                p[3] = 255;
-            };
-            put(0, grey(df), grey(df), grey(df));
-            put(1, grey(de), grey(de), grey(de));
-            const bool fs0 = !(df > 0), es0 = !(de > 0);
-            const uint8_t base = static_cast<uint8_t>(grey(de) / 3);
-            if (fs0 == es0 && (fs0 || std::fabs(df - de) <= 0.02 * std::max(df, de)))
-                put(2, base, base, base);
-            else if (es0)
-                put(2, 0, 0, 255);  // only in the focus
-            else if (fs0)
-                put(2, 255, 0, 0);  // only in the eye
-            else
-                put(2, 0, 220, 255);  // both, apart
-        }
+uint8_t tone(float v) {  // a colour channel for an image: floats tone-mapped
+    if (!(v > 0))
+        return 0;
+    return static_cast<uint8_t>(std::clamp(v / (1 + v) * 2, 0.0f, 1.0f) * 255);
+}
+
+std::wstring captures_path(const std::wstring& name) {
     const std::filesystem::path dir = std::filesystem::path(simqvfr::log_directory()) / L"captures";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    const std::wstring path = (dir / (L"acc-focus-depth-gate" + std::to_wstring(gatesTaken) + L"-frame" +
-                                      std::to_wstring(fs.frame) + L"-eye" + std::to_wstring(e) + L".png"))
-                                  .wstring();
-    if (simqvfr::write_png_bgra(path, img, static_cast<unsigned>(3 * w), static_cast<unsigned>(h)))
-        simqvfr::logf("acc api focus: depth gate %u eye %d (%.2f%%): images in %ls (focus | the eye at the same points | "
-                      "red only in the focus, blue only in the eye, yellow apart)",
-                      gatesTaken, e, agree * 100, path.c_str());
+    return (dir / name).wstring();
 }
 
-void gate(ID3D11Texture2D* eyeTex, ID3D11Texture2D* twinTex) {
-    Readback eyeR, focusR;
-    if (!read_back(eyeTex, eyeR) || !read_back(twinTex, focusR)) {
+// Three panels: the focus view | the eye at the same points | where they disagree.
+template <typename Pixel>
+void save_panels(const std::wstring& name, const char* what, double agree, Pixel pixel) {
+    const int w = focusW, h = focusH;
+    std::vector<uint8_t> img(static_cast<size_t>(3 * w) * h * 4, 255);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            uint8_t px[3][3];
+            pixel(x, y, px);
+            for (int p = 0; p < 3; ++p) {
+                uint8_t* o = &img[(static_cast<size_t>(y) * 3 * w + static_cast<size_t>(p) * w + x) * 4];
+                o[0] = px[p][2];
+                o[1] = px[p][1];
+                o[2] = px[p][0];
+                o[3] = 255;
+            }
+        }
+    const std::wstring path = captures_path(name);
+    if (simqvfr::write_png_bgra(path, img, static_cast<unsigned>(3 * w), static_cast<unsigned>(h)))
+        simqvfr::logf("acc api focus: %s (%.2f%%): images in %ls (focus | the eye at the same points | red only in the "
+                      "focus, blue only in the eye, yellow apart)",
+                      what, agree * 100, path.c_str());
+}
+
+struct FrameState {
+    uint64_t frame = ~0ull;
+    uint64_t prepass = 0, base = 0;
+    double ms = 0;
+    bool gateDue = false, depthDone = false, depthCounted = false, gbufferDone = false;
+} fs;
+uint64_t previousPrepass = 0, previousBase = 0;
+uint64_t windowFrames = 0, windowPrepass = 0, windowBase = 0, windowNoView = 0, windowNoTwin = 0, windowOtherDepth = 0,
+         windowSrvs = 0;
+double windowMs = 0;
+unsigned gatesTaken = 0, skyGates = 0;
+int depthImages[2] = {0, 0}, targetImages[8] = {}, wholeEyeImages[2] = {0, 0};
+ComPtr<ID3D11Texture2D> eyeDepth, twinDepth;  // this gate frame's
+ComPtr<ID3D11Texture2D> eyeTargets[8], twinTargets[8];
+
+bool is_gate_frame(uint64_t f) {
+    return gatesTaken < config.gateSamples && f >= config.gateFirst && (f - config.gateFirst) % config.gateEvery == 0;
+}
+
+// At the base pass's start: the twin's depth against the eye's. False: skipped (menus, loading) or failed.
+bool depth_gate() {
+    Readback focusR;
+    if (!eyeDepth || !twinDepth || !read_back(twinDepth.Get(), nullptr, focusR)) {
         simqvfr::log_line("acc api focus: depth gate: read-back failed (multisampled depth?)");
-        return;
+        return false;
     }
-    // A sample counts only with something in front of the eyes: menus and loading screens (both eyes' boxes 90% or
-    // more empty depth) are skipped, so the samples land in the first seconds on track (runs are 1-2 minutes).
     {
         uint64_t n = 0, sky = 0;
-        for (int e = 0; e < 2; ++e) {
-            const int fx0 = e == 0 ? 0 : focusW + kGap;
+        for (int e = 0; e < 2; ++e)
             for (int y = 2; y < focusH - 2; y += 16)
                 for (int x = 2; x < focusW - 2; x += 16) {
                     float df = 0;
-                    if (!sample(focusR, fx0 + x, y, df))
+                    if (!depth_at(focusR, focus_x0(e) + x, y, df))
                         continue;
                     ++n;
                     sky += df > 0 ? 0 : 1;
                 }
-        }
         if (!n || sky * 10 >= n * 9) {
             if (skyGates++ % 20 == 0)
                 simqvfr::logf("acc api focus: depth gate skipped at frame %llu: the focus boxes are %.0f%% empty (menus or "
                               "loading); %u skipped so far",
                               static_cast<unsigned long long>(fs.frame), n ? 100.0 * sky / n : 100.0, skyGates);
-            return;
+            return false;
         }
     }
     ++gatesTaken;
     ++totals.gates;
     for (int e = 0; e < 2; ++e) {
-        const EyeFocus& ef = eyes[e];
-        if (!ef.valid)
+        if (!eyes[e].valid)
             continue;
-        const int fx0 = e == 0 ? 0 : focusW + kGap;
+        const D3D11_BOX box = eye_box(e, eyeDepth.Get());
+        Readback eyeR;
+        if (!read_depth_box(eyeDepth.Get(), box, eyeR)) {
+            simqvfr::logf("acc api focus: depth gate eye %d: the eye depth's box couldn't be read", e);
+            continue;
+        }
         int best = -1, bestDx = 0, bestDy = 0;
         double agree0 = 0;
         uint64_t skyBoth = 0, focusOnly = 0, eyeOnly = 0, apart = 0, n0 = 0;
@@ -491,15 +865,13 @@ void gate(ID3D11Texture2D* eyeTex, ID3D11Texture2D* twinTex) {
                 uint64_t n = 0, agree = 0;
                 for (int y = 2; y < focusH - 2; y += 4)
                     for (int x = 2; x < focusW - 2; x += 4) {
-                        const double nfx = (x + 0.5) / focusW * 2 - 1, nfy = 1 - (y + 0.5) / focusH * 2;
-                        const double nex = (nfx - ef.now.b) / ef.now.a, ney = (nfy - ef.now.d) / ef.now.c;
-                        const int ex = static_cast<int>(std::floor(ef.eyeRectMin[0] + (nex + 1) / 2 * ef.eyeSize[0])) + dx;
-                        const int ey = static_cast<int>(std::floor(ef.eyeRectMin[1] + (1 - ney) / 2 * ef.eyeSize[1])) + dy;
+                        int ex, ey;
+                        eye_texel(e, x, y, ex, ey);
                         float df = 0, de = 0;
-                        if (!sample(focusR, fx0 + x, y, df) || !sample(eyeR, ex, ey, de))
+                        if (!depth_at(focusR, focus_x0(e) + x, y, df) || !depth_at(eyeR, ex + dx, ey + dy, de))
                             continue;
                         ++n;
-                        const bool fs0 = df <= 0, es0 = de <= 0;
+                        const bool fs0 = !(df > 0), es0 = !(de > 0);
                         if (fs0 && es0) {
                             ++agree;
                             if (dx == 0 && dy == 0)
@@ -522,32 +894,202 @@ void gate(ID3D11Texture2D* eyeTex, ID3D11Texture2D* twinTex) {
                 }
             }
         totals.lastAgree[e] = agree0;
-        if (agree0 < 0.99 && imagesSaved[e] < 3) {
-            ++imagesSaved[e];
-            save_images(e, eyeR, focusR, agree0);
+        {
+            const EyeFocus& ef = eyes[e];
+            simqvfr::logf("acc api focus: depth gate %u eye %d used: remap a %.5f b %.5f c %.5f d %.5f, the eye at %g,%g "
+                          "%gx%g, its box %u,%u-%u,%u of the eye depth",
+                          gatesTaken, e, ef.now.a, ef.now.b, ef.now.c, ef.now.d, ef.eyeRectMin[0], ef.eyeRectMin[1],
+                          ef.eyeSize[0], ef.eyeSize[1], box.left, box.top, box.right, box.bottom);
+        }
+        // A failing eye: its whole depth as the eye depth holds it, quarter size, the box outlined in red: where the
+        // gate looked (2026-11-15 09:05: eye 0 failing in gates 3-6, the box's eye panel a near surface).
+        if (agree0 < 0.5 && wholeEyeImages[e] < 1) {
+            ++wholeEyeImages[e];
+            const EyeFocus& ef = eyes[e];
+            D3D11_TEXTURE2D_DESC dd{};
+            eyeDepth->GetDesc(&dd);
+            D3D11_BOX whole{};
+            whole.left = static_cast<UINT>(ef.eyeRectMin[0]);
+            whole.top = static_cast<UINT>(ef.eyeRectMin[1]);
+            whole.right = std::min(dd.Width, static_cast<UINT>(ef.eyeRectMin[0] + ef.eyeSize[0]));
+            whole.bottom = std::min(dd.Height, static_cast<UINT>(ef.eyeRectMin[1] + ef.eyeSize[1]));
+            whole.back = 1;
+            Readback all;
+            if (read_depth_box(eyeDepth.Get(), whole, all)) {
+                const int w = static_cast<int>(all.width) / 4, h = static_cast<int>(all.height) / 4;
+                std::vector<uint8_t> img(static_cast<size_t>(w) * h * 4, 255);
+                for (int y = 0; y < h; ++y)
+                    for (int x = 0; x < w; ++x) {
+                        float d = 0;
+                        depth_at(all, all.left + x * 4, all.top + y * 4, d);
+                        const int tx = all.left + x * 4, ty = all.top + y * 4;
+                        const bool edge = (std::abs(tx - static_cast<int>(box.left)) < 4 || std::abs(tx - static_cast<int>(box.right)) < 4) &&
+                                              ty >= static_cast<int>(box.top) && ty <= static_cast<int>(box.bottom) ||
+                                          (std::abs(ty - static_cast<int>(box.top)) < 4 || std::abs(ty - static_cast<int>(box.bottom)) < 4) &&
+                                              tx >= static_cast<int>(box.left) && tx <= static_cast<int>(box.right);
+                        uint8_t* o = &img[(static_cast<size_t>(y) * w + x) * 4];
+                        o[0] = edge ? 0 : grey(d);
+                        o[1] = edge ? 0 : grey(d);
+                        o[2] = edge ? 255 : grey(d);
+                        o[3] = 255;
+                    }
+                const std::wstring path = captures_path(L"acc-focus-depth-gate" + std::to_wstring(gatesTaken) + L"-eye" +
+                                                        std::to_wstring(e) + L"-whole.png");
+                if (simqvfr::write_png_bgra(path, img, static_cast<unsigned>(w), static_cast<unsigned>(h)))
+                    simqvfr::logf("acc api focus: depth gate %u eye %d: the eye's whole depth (quarter size, the box in red) "
+                                  "in %ls",
+                                  gatesTaken, e, path.c_str());
+            }
         }
         totals.lastBest[e][0] = bestDx;
         totals.lastBest[e][1] = bestDy;
         simqvfr::logf("acc api focus: depth gate %u frame %llu eye %d: %.2f%% of %llu points agree at 0,0 (best %.2f%% at "
-                      "%d,%d eye px); sky in both %.1f%%, depth only in the focus %.2f%%, only in the eye %.2f%%, in both but "
-                      "more than 2%% apart %.2f%%",
+                      "%d,%d eye px); sky in both %.1f%%, depth only in the focus %.2f%%, only in the eye %.2f%%, in both "
+                      "but more than 2%% apart %.2f%%",
                       gatesTaken, static_cast<unsigned long long>(fs.frame), e, agree0 * 100,
-                      static_cast<unsigned long long>(n0), best / 100.0, bestDx, bestDy,
-                      n0 ? 100.0 * skyBoth / n0 : 0.0, n0 ? 100.0 * focusOnly / n0 : 0.0, n0 ? 100.0 * eyeOnly / n0 : 0.0,
-                      n0 ? 100.0 * apart / n0 : 0.0);
+                      static_cast<unsigned long long>(n0), best / 100.0, bestDx, bestDy, n0 ? 100.0 * skyBoth / n0 : 0.0,
+                      n0 ? 100.0 * focusOnly / n0 : 0.0, n0 ? 100.0 * eyeOnly / n0 : 0.0, n0 ? 100.0 * apart / n0 : 0.0);
+        if (agree0 < 0.99 && depthImages[e] < 3) {
+            ++depthImages[e];
+            char what[64];
+            std::snprintf(what, sizeof(what), "depth gate %u eye %d", gatesTaken, e);
+            save_panels(L"acc-focus-depth-gate" + std::to_wstring(gatesTaken) + L"-eye" + std::to_wstring(e) + L".png", what,
+                        agree0, [&](int x, int y, uint8_t (&px)[3][3]) {
+                            int ex, ey;
+                            eye_texel(e, x, y, ex, ey);
+                            float df = 0, de = 0;
+                            depth_at(focusR, focus_x0(e) + x, y, df);
+                            depth_at(eyeR, ex, ey, de);
+                            for (int c = 0; c < 3; ++c) {
+                                px[0][c] = grey(df);
+                                px[1][c] = grey(de);
+                            }
+                            const bool fs0 = !(df > 0), es0 = !(de > 0);
+                            const uint8_t base = static_cast<uint8_t>(grey(de) / 3);
+                            const bool same = fs0 == es0 && (fs0 || std::fabs(df - de) <= 0.02 * std::max(df, de));
+                            if (same) {
+                                px[2][0] = px[2][1] = px[2][2] = base;
+                            } else if (es0) {
+                                px[2][0] = 255, px[2][1] = 0, px[2][2] = 0;  // only in the focus: red
+                            } else if (fs0) {
+                                px[2][0] = 0, px[2][1] = 0, px[2][2] = 255;  // only in the eye: blue
+                            } else {
+                                px[2][0] = 255, px[2][1] = 220, px[2][2] = 0;  // apart: yellow
+                            }
+                        });
+        }
     }
+    return true;
 }
 
-uint64_t previousReissued = 0;  // the last frame's prepass draws drawn again
+// At the base pass's end: each GBuffer target's twin against the eye's at the same points.
+void gbuffer_gate() {
+    ++totals.gbufferGates;
+    int compared = 0;
+    for (int t = 0; t < 8; ++t) {
+        if (!eyeTargets[t] || !twinTargets[t])
+            continue;
+        D3D11_TEXTURE2D_DESC d{};
+        eyeTargets[t]->GetDesc(&d);
+        if (!colour_supported(d.Format)) {
+            simqvfr::logf("acc api focus: gbuffer gate %u target %d: format %d not compared", gatesTaken, t,
+                          static_cast<int>(d.Format));
+            continue;
+        }
+        Readback focusR;
+        if (!read_back(twinTargets[t].Get(), nullptr, focusR))
+            continue;
+        ++compared;
+        double agreeEye[2] = {0, 0};
+        for (int e = 0; e < 2; ++e) {
+            if (!eyes[e].valid)
+                continue;
+            const D3D11_BOX box = eye_box(e, eyeTargets[t].Get());
+            Readback eyeR;
+            if (!read_back(eyeTargets[t].Get(), &box, eyeR))
+                continue;
+            uint64_t n = 0, agree = 0;
+            const auto close = [](const float (&a)[4], const float (&b)[4]) {
+                for (int c = 0; c < 4; ++c) {
+                    const float x = a[c], y = b[c];
+                    if (!(std::fabs(x - y) <= 0.03f + 0.03f * std::max(std::fabs(x), std::fabs(y))))
+                        return false;
+                }
+                return true;
+            };
+            for (int y = 2; y < focusH - 2; y += 4)
+                for (int x = 2; x < focusW - 2; x += 4) {
+                    int ex, ey;
+                    eye_texel(e, x, y, ex, ey);
+                    float cf[4], ce[4];
+                    if (!colour_at(focusR, focus_x0(e) + x, y, cf) || !colour_at(eyeR, ex, ey, ce))
+                        continue;
+                    ++n;
+                    agree += close(cf, ce) ? 1 : 0;
+                }
+            agreeEye[e] = n ? static_cast<double>(agree) / n : 0;
+            totals.lastTargetAgree[t][e] = agreeEye[e];
+            if (agreeEye[e] < 0.95 && targetImages[t] < 2) {
+                ++targetImages[t];
+                char what[80];
+                std::snprintf(what, sizeof(what), "gbuffer gate %u target %d eye %d", gatesTaken, t, e);
+                save_panels(L"acc-focus-gbuffer-gate" + std::to_wstring(gatesTaken) + L"-rt" + std::to_wstring(t) + L"-eye" +
+                                std::to_wstring(e) + L".png",
+                            what, agreeEye[e], [&](int x, int y, uint8_t (&px)[3][3]) {
+                                int ex, ey;
+                                eye_texel(e, x, y, ex, ey);
+                                float cf[4] = {}, ce[4] = {};
+                                colour_at(focusR, focus_x0(e) + x, y, cf);
+                                colour_at(eyeR, ex, ey, ce);
+                                for (int c = 0; c < 3; ++c) {
+                                    px[0][c] = tone(cf[c]);
+                                    px[1][c] = tone(ce[c]);
+                                }
+                                if (close(cf, ce)) {
+                                    const uint8_t g = static_cast<uint8_t>((px[1][0] + px[1][1] + px[1][2]) / 9);
+                                    px[2][0] = px[2][1] = px[2][2] = g;
+                                } else {
+                                    px[2][0] = 255, px[2][1] = 220, px[2][2] = 0;
+                                }
+                            });
+            }
+        }
+        simqvfr::logf("acc api focus: gbuffer gate %u frame %llu target %d (format %d): %.2f%% / %.2f%% of points agree "
+                      "(eye 0 / eye 1, within 3%%)",
+                      gatesTaken, static_cast<unsigned long long>(fs.frame), t, static_cast<int>(d.Format),
+                      agreeEye[0] * 100, agreeEye[1] * 100);
+    }
+    totals.gbufferTargets = compared;
+}
+
+// ---- The re-issue --------------------------------------------------------------------------------------------------
+
+constexpr int kSrvSlots = 24;  // pixel shader resources looked at per base pass draw
 
 void new_frame_if_needed() {
     const uint64_t f = frame.load(std::memory_order_relaxed);
     if (fs.frame == f)
         return;
-    previousReissued = fs.reissued;
+    previousPrepass = fs.prepass;
+    previousBase = fs.base;
     fs = FrameState{};
     fs.frame = f;
     fs.gateDue = is_gate_frame(f);
+}
+
+ID3D11Texture2D* texture_of(ID3D11View* v, ComPtr<ID3D11Resource>& hold) {
+    hold.Reset();
+    if (!v)
+        return nullptr;
+    v->GetResource(&hold);
+    ComPtr<ID3D11Texture2D> t;
+    return hold && SUCCEEDED(hold.As(&t)) ? t.Get() : nullptr;
+}
+
+void release_all(ID3D11View* const* v, int n) {
+    for (int i = 0; i < n; ++i)
+        if (v[i])
+            v[i]->Release();
 }
 
 void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
@@ -556,34 +1098,39 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
     ID3D11DepthStencilView* dsv = nullptr;
     context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
-    int rtCount = 0;
-    for (ID3D11RenderTargetView* r : rtvs)
-        if (r) {
+    int rtCount = 0, rtTop = 0;
+    for (int i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
+        if (rtvs[i]) {
             ++rtCount;
-            r->Release();
+            rtTop = i + 1;
         }
-    const bool pair = call.instances >= 2 && call.instances % 2 == 0 &&
-                      (call.entry == hooks::kDrawIndexedInstanced || call.entry == hooks::kDrawInstanced);
-    // The gate: at the base pass's first draw (UE's GBuffer, 3 or more targets, on the eye depth), once a real share of
-    // the frame's prepass was drawn again: the prepass is complete there. (The first run took the first other draw
-    // after any re-issue, and some frames had a stray two-eye depth draw before UE's clear: half the gates read a
-    // twin holding that alone, 2026-11-15 08:30.)
-    bool baseStart = false;
-    if (fs.gateDue && !fs.gateDone && fs.reissued >= std::max<uint64_t>(10, previousReissued / 2) && rtCount >= 3 && dsv &&
-        eyeDepthTexture) {
-        ComPtr<ID3D11Resource> r;
-        dsv->GetResource(&r);
-        baseStart = r.Get() == eyeDepthTexture.Get();
-    }
-    if (baseStart) {
-        fs.gateDone = true;
-        const auto it = lastTwinDsv ? twinDepths.find(lastTwinDsv) : twinDepths.end();
-        if (eyeDepthTexture && it != twinDepths.end())
-            gate(eyeDepthTexture.Get(), it->second.texture.Get());
-    }
-    if (!pair || rtCount != 0 || !dsv) {  // R1 step 1: the depth prepass only (two-eye draws into depth alone)
+    const auto done = [&] {
+        release_all(reinterpret_cast<ID3D11View* const*>(rtvs), D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT);
         if (dsv)
             dsv->Release();
+    };
+    const bool pair = call.instances >= 2 && call.instances % 2 == 0 &&
+                      (call.entry == hooks::kDrawIndexedInstanced || call.entry == hooks::kDrawInstanced);
+    ComPtr<ID3D11Resource> dsvRes;
+    ID3D11Texture2D* depthTex = texture_of(dsv, dsvRes);
+    const bool onEyeDepth = depthTex && eyeDepth && depthTex == eyeDepth.Get();
+    // Gates. The depth gate at the base pass's first draw (3+ targets on the eye depth) once a real share of the frame's
+    // prepass was drawn again (a stray two-eye depth draw before UE's clear made the first build gate too early,
+    // 2026-11-15 08:30); the GBuffer gate at the first other draw once the base pass was.
+    if (fs.gateDue && !fs.depthDone && rtCount >= 3 && onEyeDepth &&
+        fs.prepass >= std::max<uint64_t>(10, previousPrepass / 2)) {
+        fs.depthDone = true;
+        fs.depthCounted = depth_gate();
+    }
+    if (fs.gateDue && fs.depthCounted && !fs.gbufferDone && config.base &&
+        fs.base >= std::max<uint64_t>(10, previousBase / 2) && !(pair && rtCount >= 3 && onEyeDepth)) {
+        fs.gbufferDone = true;
+        gbuffer_gate();
+    }
+    const bool prepassDraw = pair && rtCount == 0 && dsv;
+    const bool baseDraw = config.base && pair && rtCount >= 3 && dsv;
+    if (!prepassDraw && !baseDraw) {
+        done();
         return;
     }
     const double t0 = qpc_ms();
@@ -594,22 +1141,47 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     context1->VSGetConstantBuffers1(0, kSlots, vs, vsFirst, vsNum);
     context1->PSGetConstantBuffers1(0, kSlots, ps, psFirst, psNum);
     ID3D11Buffer* vsTwin[kSlots], * psTwin[kSlots];
-    int views = 0, missing = 0;
-    float eyeBuffer[2] = {0, 0};  // the bound Views' target size: the eye pair's (shadow depth passes bind a View too)
+    int views = 0, otherViews = 0;
+    // An eye View is a View whose BufferSize is the depth target this draw draws into: UE's other perspective Views
+    // (ACC's planar reflection at 0,0, 2048x512; the shadow passes binding the main View over a shadow map) aren't, and
+    // one taken for the left eye made its focus box and the gate's mapping wrong in most frames (2026-11-15 08:49).
+    D3D11_TEXTURE2D_DESC depthDesc{};
+    if (depthTex)
+        depthTex->GetDesc(&depthDesc);
     const auto swap = [&](ID3D11Buffer* const (&in)[kSlots], ID3D11Buffer* (&out)[kSlots]) {
         for (int i = 0; i < kSlots; ++i) {
             out[i] = in[i];
-            const unsigned bytes = buffer_bytes(in[i]);
-            if (!shadowed_size(bytes))
+            if (!shadowed_size(buffer_bytes(in[i])))
                 continue;
             const auto s = shadows.find(in[i]);
-            const bool isView = s != shadows.end() && looks_like_view(s->second.floats);
-            if (!isView) {
-                if (s == shadows.end() && bytes == kViewBytes)
-                    ++missing;  // a View-sized buffer never seen written
+            if (s == shadows.end() || !looks_like_view(s->second.floats))
+                continue;
+            const float* bufferSize = vec(s->second.floats, fv::kBufferSizeAndInvSize);
+            const float viewWidth = vec(s->second.floats, fv::kViewSizeAndInvSize)[0];
+            if (std::fabs(bufferSize[0] - static_cast<float>(depthDesc.Width)) > 0.5f ||
+                std::fabs(bufferSize[1] - static_cast<float>(depthDesc.Height)) > 0.5f ||
+                bufferSize[0] < 2 * viewWidth - 1) {  // and one of a side-by-side pair (a reflection's View fills its target)
+                ++otherViews;
                 continue;
             }
-            std::memcpy(eyeBuffer, vec(s->second.floats, fv::kBufferSizeAndInvSize), sizeof(eyeBuffer));
+            if (bufferSize[0] * bufferSize[1] > eyeBuffer[0] * eyeBuffer[1] + 0.5f) {
+                std::memcpy(eyeBuffer, bufferSize, sizeof(eyeBuffer));
+                for (EyeFocus& ef : eyes)
+                    ef = EyeFocus{};  // this frame's boxes again, from the eye pair's own Views
+                focusW = focusH = 0;  // and the focus size from them; twins made for a smaller pair go
+                twinViews.clear();
+                rtvTwins.clear();
+                dsvTwins.clear();
+                srvTwins.clear();
+                twinTextures.clear();
+                eyeDepth.Reset();
+                twinDepth.Reset();
+                simqvfr::logf("acc api focus: the eye pair's targets are %gx%g (each eye %gx%g)", eyeBuffer[0], eyeBuffer[1],
+                              viewWidth, vec(s->second.floats, fv::kViewSizeAndInvSize)[1]);
+            } else if (std::fabs(bufferSize[0] - eyeBuffer[0]) > 0.5f || std::fabs(bufferSize[1] - eyeBuffer[1]) > 0.5f) {
+                ++otherViews;  // a pair of another size (the half-size targets)
+                continue;
+            }
             if (ID3D11Buffer* t = twin_view(in[i])) {
                 out[i] = t;
                 ++views;
@@ -618,79 +1190,111 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     };
     swap(vs, vsTwin);
     swap(ps, psTwin);
-    // Only into the eye pair's depth target: its size is the Views' BufferSize (UE's shadow depth passes draw two-eye
-    // too, into the shadow maps: 2026-11-15 08:19 run).
-    bool eyeTarget = false;
-    {
-        ComPtr<ID3D11Resource> r;
-        dsv->GetResource(&r);
-        ComPtr<ID3D11Texture2D> tex;
-        if (r && SUCCEEDED(r.As(&tex))) {
-            D3D11_TEXTURE2D_DESC d{};
-            tex->GetDesc(&d);
-            eyeTarget = std::fabs(static_cast<float>(d.Width) - eyeBuffer[0]) < 0.5f &&
-                        std::fabs(static_cast<float>(d.Height) - eyeBuffer[1]) < 0.5f;
-        }
-    }
-    if (views && !eyeTarget) {
-        ++windowOtherDepth;
+    const auto finish = [&] {
         for (ID3D11Buffer* b : vs)
             if (b)
                 b->Release();
         for (ID3D11Buffer* b : ps)
             if (b)
                 b->Release();
-        dsv->Release();
+        done();
+        fs.ms += qpc_ms() - t0;
+    };
+    if (!views) {
+        if (otherViews) {
+            ++windowOtherDepth;  // the shadow passes: Views of the eyes over another depth target
+        } else {
+            ++windowNoView;
+            ++totals.skippedNoView;
+        }
+        finish();
         return;
     }
-    TwinDepth* td = views ? twin_depth(dsv) : nullptr;
-    if (!views || !td) {
-        ++(views ? windowNoTwin : windowNoView);
-        ++(views ? totals.skippedNoTwin : totals.skippedNoView);
-        (void)missing;
-    } else {
-        D3D11_VIEWPORT oldVp[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
-        UINT nVp = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-        context->RSGetViewports(&nVp, oldVp);
-        D3D11_RECT oldSc[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
-        UINT nSc = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-        context->RSGetScissorRects(&nSc, oldSc);
-        const D3D11_VIEWPORT vp = {0, 0, static_cast<float>(pair_width()), static_cast<float>(focusH),
-                                   nVp ? oldVp[0].MinDepth : 0.0f, nVp ? oldVp[0].MaxDepth : 1.0f};
-        const D3D11_RECT sc = {0, 0, pair_width(), focusH};
-        context->OMSetRenderTargets(0, nullptr, td->dsv.Get());
-        context->RSSetViewports(1, &vp);
-        context->RSSetScissorRects(1, &sc);
-        context1->VSSetConstantBuffers1(0, kSlots, vsTwin, vsFirst, vsNum);
-        context1->PSSetConstantBuffers1(0, kSlots, psTwin, psFirst, psNum);
-        if (call.entry == hooks::kDrawIndexedInstanced)
-            context->DrawIndexedInstanced(call.count, call.instances, call.start, call.baseVertex, call.startInstance);
-        else
-            context->DrawInstanced(call.count, call.instances, call.start, call.startInstance);
-        context1->VSSetConstantBuffers1(0, kSlots, vs, vsFirst, vsNum);
-        context1->PSSetConstantBuffers1(0, kSlots, ps, psFirst, psNum);
-        context->RSSetViewports(nVp, oldVp);
-        context->RSSetScissorRects(nSc, oldSc);
-        context->OMSetRenderTargets(0, nullptr, dsv);
-        ++fs.reissued;
-        ++totals.reissued;
-        lastTwinDsv = dsv;
-        if (fs.gateDue) {
-            ComPtr<ID3D11Resource> r;
-            dsv->GetResource(&r);
-            eyeDepthTexture.Reset();
-            if (r)
-                r.As(&eyeDepthTexture);
+    // Only into the eye pair's depth target (the Views' BufferSize): UE's shadow depth passes draw two-eye too.
+    ID3D11DepthStencilView* dsvTwin = twin_dsv(dsv);
+    if (!dsvTwin) {
+        D3D11_TEXTURE2D_DESC d{};
+        if (depthTex)
+            depthTex->GetDesc(&d);
+        const bool eyeSize = std::fabs(static_cast<float>(d.Width) - eyeBuffer[0]) < 0.5f &&
+                             std::fabs(static_cast<float>(d.Height) - eyeBuffer[1]) < 0.5f;
+        ++(eyeSize ? windowNoTwin : windowOtherDepth);
+        totals.skippedNoTwin += eyeSize ? 1 : 0;
+        finish();
+        return;
+    }
+    ID3D11RenderTargetView* rtvTwin[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+    for (int i = 0; i < rtTop; ++i)
+        if (rtvs[i] && !(rtvTwin[i] = twin_rtv(rtvs[i]))) {
+            ++windowNoTwin;
+            ++totals.skippedNoTwin;
+            finish();
+            return;
+        }
+    // Screen-space inputs of the eye pair's size read from their twins.
+    ID3D11ShaderResourceView* srvs[kSrvSlots] = {};
+    ID3D11ShaderResourceView* srvTwin[kSrvSlots] = {};
+    int srvSwapped = 0;
+    if (baseDraw) {
+        context->PSGetShaderResources(0, kSrvSlots, srvs);
+        for (int i = 0; i < kSrvSlots; ++i) {
+            srvTwin[i] = srvs[i];
+            if (srvs[i])
+                if (ID3D11ShaderResourceView* t = twin_srv(srvs[i])) {
+                    srvTwin[i] = t;
+                    ++srvSwapped;
+                }
         }
     }
-    for (ID3D11Buffer* b : vs)
-        if (b)
-            b->Release();
-    for (ID3D11Buffer* b : ps)
-        if (b)
-            b->Release();
-    dsv->Release();
-    fs.ms += qpc_ms() - t0;
+    D3D11_VIEWPORT oldVp[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+    UINT nVp = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    context->RSGetViewports(&nVp, oldVp);
+    D3D11_RECT oldSc[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+    UINT nSc = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    context->RSGetScissorRects(&nSc, oldSc);
+    const D3D11_VIEWPORT vp = {0, 0, static_cast<float>(pair_width()), static_cast<float>(focusH),
+                               nVp ? oldVp[0].MinDepth : 0.0f, nVp ? oldVp[0].MaxDepth : 1.0f};
+    const D3D11_RECT sc = {0, 0, pair_width(), focusH};
+    context->OMSetRenderTargets(static_cast<UINT>(rtTop), rtvTwin, dsvTwin);
+    context->RSSetViewports(1, &vp);
+    context->RSSetScissorRects(1, &sc);
+    context1->VSSetConstantBuffers1(0, kSlots, vsTwin, vsFirst, vsNum);
+    context1->PSSetConstantBuffers1(0, kSlots, psTwin, psFirst, psNum);
+    if (srvSwapped)
+        context->PSSetShaderResources(0, kSrvSlots, srvTwin);
+    if (call.entry == hooks::kDrawIndexedInstanced)
+        context->DrawIndexedInstanced(call.count, call.instances, call.start, call.baseVertex, call.startInstance);
+    else
+        context->DrawInstanced(call.count, call.instances, call.start, call.startInstance);
+    if (srvSwapped)
+        context->PSSetShaderResources(0, kSrvSlots, srvs);
+    context1->VSSetConstantBuffers1(0, kSlots, vs, vsFirst, vsNum);
+    context1->PSSetConstantBuffers1(0, kSlots, ps, psFirst, psNum);
+    context->RSSetViewports(nVp, oldVp);
+    context->RSSetScissorRects(nSc, oldSc);
+    context->OMSetRenderTargets(static_cast<UINT>(rtTop), rtvs, dsv);
+    release_all(reinterpret_cast<ID3D11View* const*>(srvs), kSrvSlots);
+    windowSrvs += static_cast<uint64_t>(srvSwapped);
+    totals.srvsSwapped += static_cast<uint64_t>(srvSwapped);
+    ++totals.reissued;
+    if (baseDraw) {
+        ++fs.base;
+        ++totals.baseReissued;
+    } else {
+        ++fs.prepass;
+    }
+    // What the gates compare: this frame's eye depth and GBuffer and their twins.
+    if (prepassDraw || !eyeDepth) {
+        eyeDepth = depthTex;
+        twinDepth = twinTextures[depthTex].texture;
+    }
+    if (fs.gateDue && baseDraw)
+        for (int i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+            ComPtr<ID3D11Resource> hold;
+            eyeTargets[i] = i < rtTop ? texture_of(rtvs[i], hold) : nullptr;
+            twinTargets[i] = eyeTargets[i] ? twinTextures[eyeTargets[i].Get()].texture : nullptr;
+        }
+    finish();
 }
 
 }  // namespace
@@ -700,6 +1304,7 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     if (!ini)
         return c;
     c.on = GetPrivateProfileIntW(L"experiment", L"acc_api_focus", 0, ini) != 0;
+    c.base = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_base", 1, ini) != 0;
     c.box = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_api_focus_box", 30, ini)), 5, 100) / 100.0;
     c.density =
         std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_api_focus_density", 150, ini)), 25, 400) / 100.0;
@@ -731,18 +1336,19 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
     o.update = &on_update;
     o.draw_call_after = &on_draw_call;
     o.clear_depth = &on_clear_depth;
+    o.clear_target = &on_clear_target;
     using E = hooks::Entry;
     uint32_t wanted = 0;
     for (const E e : {E::kDrawIndexed, E::kDraw, E::kDrawIndexedInstanced, E::kDrawInstanced, E::kMap, E::kUnmap,
-                      E::kUpdateSubresource, E::kClearDepthStencilView})
+                      E::kUpdateSubresource, E::kClearDepthStencilView, E::kClearRenderTargetView})
         wanted |= 1u << e;
     if (!hooks::install(ctx.Get(), wanted, o)) {
         simqvfr::log_line("acc api focus: the immediate context's hooks NOT installed: off");
         return false;
     }
-    simqvfr::logf("acc api focus: on (R1 step 1: the two-eye depth prepass drawn again for the focus views, log only); box "
-                  "%.0f%%, density %.0f%%; depth gate from frame %u every %u, %u samples",
-                  c.box * 100, c.density * 100, c.gateFirst, c.gateEvery, c.gateSamples);
+    simqvfr::logf("acc api focus: on (R1, log only: the two-eye depth prepass%s drawn again for the focus views); box "
+                  "%.0f%%, density %.0f%%; gates from frame %u every %u, %u samples",
+                  c.base ? " and base pass" : "", c.box * 100, c.density * 100, c.gateFirst, c.gateEvery, c.gateSamples);
     return true;
 }
 
@@ -753,19 +1359,24 @@ void api_focus_frame_end() {
     std::lock_guard guard(mutex);
     ++totals.frames;
     ++windowFrames;
-    windowReissued += fs.frame == frame.load() ? fs.reissued : 0;
-    windowMs += fs.frame == frame.load() ? fs.ms : 0;
+    if (fs.frame == frame.load()) {
+        windowPrepass += fs.prepass;
+        windowBase += fs.base;
+        windowMs += fs.ms;
+    }
     frame.fetch_add(1);
     if (windowFrames >= 900) {
-        simqvfr::logf("acc api focus: %llu frames: %.1f prepass draws drawn again per frame (%.3f ms CPU per frame), not "
-                      "drawn: %llu without a View twin, %llu without a depth twin, %.1f per frame into other depth targets "
-                      "(shadow maps); %llu View twins, %llu syntheses, %llu View-sized writes seen",
-                      static_cast<unsigned long long>(windowFrames), static_cast<double>(windowReissued) / windowFrames,
-                      windowMs / windowFrames, static_cast<unsigned long long>(windowNoView),
-                      static_cast<unsigned long long>(windowNoTwin), static_cast<double>(windowOtherDepth) / windowFrames,
-                      static_cast<unsigned long long>(totals.twinsMade),
-                      static_cast<unsigned long long>(totals.syntheses), static_cast<unsigned long long>(totals.viewWrites));
-        windowFrames = windowReissued = windowNoView = windowNoTwin = windowOtherDepth = 0;
+        const double n = static_cast<double>(windowFrames);
+        simqvfr::logf("acc api focus: %llu frames: per frame %.1f prepass and %.1f base pass draws drawn again (%.3f ms CPU), "
+                      "%.1f screen inputs read from twins; not drawn: %llu without a View twin, %llu without a target "
+                      "twin, %.1f per frame into other depth targets (shadow maps); %llu View twins, %llu syntheses, %llu "
+                      "texture twins",
+                      static_cast<unsigned long long>(windowFrames), windowPrepass / n, windowBase / n, windowMs / n,
+                      windowSrvs / n, static_cast<unsigned long long>(windowNoView),
+                      static_cast<unsigned long long>(windowNoTwin), windowOtherDepth / n,
+                      static_cast<unsigned long long>(totals.twinsMade), static_cast<unsigned long long>(totals.syntheses),
+                      static_cast<unsigned long long>(totals.twinTextures));
+        windowFrames = windowPrepass = windowBase = windowNoView = windowNoTwin = windowOtherDepth = windowSrvs = 0;
         windowMs = 0;
     }
 }
@@ -774,10 +1385,22 @@ void api_focus_stop() {
     hooks::uninstall();
     std::lock_guard guard(mutex);
     twinViews.clear();
-    twinDepths.clear();
+    rtvTwins.clear();
+    dsvTwins.clear();
+    srvTwins.clear();
+    twinTextures.clear();
     shadows.clear();
-    eyeDepthTexture.Reset();
-    lastTwinDsv = nullptr;
+    eyeBuffer[0] = eyeBuffer[1] = 0;
+    for (EyeFocus& ef : eyes)
+        ef = EyeFocus{};
+    eyeDepth.Reset();
+    twinDepth.Reset();
+    depthCopy.Reset();
+    depthCopyOrigin.Reset();
+    for (auto& t : eyeTargets)
+        t.Reset();
+    for (auto& t : twinTargets)
+        t.Reset();
     context1.Reset();
     device.Reset();
 }
