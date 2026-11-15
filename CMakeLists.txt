@@ -615,6 +615,13 @@ target_compile_definitions(acc_api_probe_test PRIVATE UNICODE _UNICODE WIN32_LEA
 target_compile_options(acc_api_probe_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(acc_api_probe_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
 
+# Offline check of ACC's focus View synthesis (tests/acc_focus_view_test.cpp); with a folder, the API probe's saved View
+# buffers through the identity remap (the game's data: local).
+sim_qvfr_test(acc_focus_view_test tests/acc_focus_view_test.cpp)
+target_include_directories(acc_focus_view_test PRIVATE src)
+target_compile_definitions(acc_focus_view_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_focus_view_test PRIVATE /W4 /permissive- /utf-8)
+
 # Offline check of ACC's gate comparisons (tests/acc_gates_test.cpp).
 sim_qvfr_test(acc_gates_test tests/acc_gates_test.cpp)
 target_include_directories(acc_gates_test PRIVATE src)
