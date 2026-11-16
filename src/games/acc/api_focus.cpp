@@ -11,14 +11,18 @@
 #include <atomic>
 #include <cmath>
 #include <limits>
+#include <cstdarg>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <string>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "../../engine/context_hooks.h"
+#include "../../engine/d3d11_section_timer.h"
 #include "../../engine/d3d11_state_guard.h"
 #include "../../engine/object_vtable.h"
 #include "../../log.h"
@@ -46,6 +50,83 @@ std::mutex mutex;  // the context's observers (UE's render thread) and the frame
 ApiFocusTotals totals;
 std::atomic<uint64_t> frame{0};
 
+// R1 step 8: what the focus views cost. GPU: timestamps around each piece of our work, one frame in
+// acc_api_gpu_timing_every (engine/d3d11_section_timer.h); gate frames aren't sampled (their read-backs stall).
+// CPU: every observer's time on the game's render thread (the CPU copies of its buffers, the decisions, our work).
+enum GpuSection {
+    kGpuPrepass, kGpuBase, kGpuVelocity, kGpuTranslucent, kGpuEyeDraw, kGpuEyeMask, kGpuEyeTrace, kGpuEyeDispatch,
+    kGpuHzb, kGpuClear, kGpuFog, kGpuDlaa, kGpuVirtualCopy, kGpuTone, kGpuPaste, kGpuBatch, kGpuSections
+};
+const char* const kGpuSectionName[kGpuSections] = {
+    "prepass", "base pass", "velocity", "translucency", "per-eye draws", "shadow masks", "reflections (traced)",
+    "per-eye dispatches", "HZB", "twin clears", "fog volumes", "DLAA", "colour copy", "tone mapping", "paste",
+    "two-eye draws (batched)"};
+simqvfr::D3D11SectionTimer gpuTimer;
+double windowObserverMs = 0, windowMapMs = 0, windowEyeCpuMs = 0, windowToneCpuMs = 0;
+uint64_t windowObserverCalls = 0;
+// Per A/B group (0: the focus views on, 1: off), frames that count (no gate, no census): the render thread's time in
+// our observers and the wall time from one frame end to the next.
+// Group 0: ON; 1-3: one part left out (scene draws, per-eye passes, DLAA + tone + paste); 4: all of it left out.
+// 5: every draw of ours left out (our buffer writes, binds and clears kept); 6: and our buffer uploads too.
+constexpr int kAbGroups = 10;
+const char* const kAbGroupName[kAbGroups] = {"ON", "without the scene draws", "without the per-eye passes",
+                                             "without DLAA, tone mapping and paste", "OFF (all, the hooks still watching)",
+                                             "without any draw (writes, binds, clears kept)",
+                                             "without any draw or buffer upload (binds, clears kept)",
+                                             "without any draw, upload or target switch (other binds kept)",
+                                             "without any draw, upload or bind (clears kept)",
+                                             "interleaved (the two-eye draws not batched)"};
+void flush_batch(int why);               // the batched two-eye draws executed (why: kFlushWhy)
+bool batch_reads(ID3D11Resource* r);     // a batched draw reads it as the game's own
+bool ab_no_targets();     // this frame leaves out our target switches (render targets, depth, UAVs)
+bool ab_no_binds();       // and every other bind of ours
+bool ab_skips(int part);  // this frame leaves out that part (1 scene draws, 2 per-eye passes, 3 post)
+bool ab_no_uploads();     // this frame leaves out our buffer uploads
+double abCpuMs[kAbGroups] = {}, abWallMs[kAbGroups] = {}, abGpuMs[kAbGroups] = {}, abFrameCpuStart = 0, abLastFrameEnd = 0;
+uint64_t abFrames[kAbGroups] = {}, abGpuFrames[kAbGroups] = {};
+bool abWasOff = false, abResetDlaa = false;
+// Frames the focus views are drawn but not shown after a gap (run 7, 2026-11-16: the user saw a black box right as
+// they came back: their first frames' histories, last frame's matrices and DLAA's, are seconds old).
+constexpr int kWarmFrames = 3;
+int warmFrames = 0;
+// Paired: each OFF window's mean frame time against the mean of the ON windows either side of it (track position moves
+// frame time far more than a part does: run 3, 2026-11-16).
+int64_t abWindow = -1;   // the window being summed
+int abWindowSkip = 0;
+double abWindowMs = 0;
+uint64_t abWindowN = 0;
+double abOnBefore = -1, abPendingOff = -1;
+int abPendingSkip = 0;
+double abDeltaSum[kAbGroups] = {}, abDeltaSq[kAbGroups] = {};
+int abDeltaN[kAbGroups] = {};
+void ab_window_done() {
+    if (abWindow < 0 || abWindowN < 30)
+        return;
+    const double mean = abWindowMs / static_cast<double>(abWindowN);
+    if (abWindowSkip == 0) {
+        if (abPendingOff >= 0 && abOnBefore >= 0) {
+            const double d = abPendingOff - (abOnBefore + mean) / 2;
+            abDeltaSum[abPendingSkip] += d;
+            abDeltaSq[abPendingSkip] += d * d;
+            ++abDeltaN[abPendingSkip];
+        }
+        abPendingOff = -1;
+        abOnBefore = mean;
+    } else {
+        abPendingOff = mean;
+        abPendingSkip = abWindowSkip;
+    }
+}
+struct ObserverClock {  // an observer's CPU time, into `into`
+    double& into;
+    double t0;
+    explicit ObserverClock(double& d);
+    ~ObserverClock();
+};
+void new_frame_if_needed();
+std::string gpu_label(const char* fmt, ...);
+bool frame_ab_off();  // this frame without the focus views' work (acc_api_focus_ab)
+
 double qpc_ms() {
     static const double perMs = [] {
         LARGE_INTEGER f;
@@ -55,6 +136,13 @@ double qpc_ms() {
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
     return static_cast<double>(t.QuadPart) / perMs;
+}
+
+ObserverClock::ObserverClock(double& d) : into(d), t0(qpc_ms()) {}
+ObserverClock::~ObserverClock() {
+    into += qpc_ms() - t0;
+    if (&into == &windowObserverMs || &into == &windowMapMs)  // the entries, not the parts timed inside them
+        ++windowObserverCalls;
 }
 
 unsigned buffer_bytes(ID3D11Buffer* b) {
@@ -119,12 +207,14 @@ void on_map(ID3D11DeviceContext*, ID3D11Resource* r, UINT, D3D11_MAP type, const
     if (!shadowed_size(bytes) && !(bytes && bytes <= 65536 && shadow_all()))
         return;
     std::lock_guard guard(mutex);
+    ObserverClock clock(windowMapMs);
     if (pendingMaps.size() < 64)
         pendingMaps.push_back({r, m.pData, bytes});
 }
 
 void on_unmap(ID3D11DeviceContext*, ID3D11Resource* r, UINT) {
     std::lock_guard guard(mutex);
+    ObserverClock clock(windowMapMs);
     for (size_t i = 0; i < pendingMaps.size(); ++i)
         if (pendingMaps[i].resource == r) {
             if (pendingMaps[i].data)
@@ -135,6 +225,11 @@ void on_unmap(ID3D11DeviceContext*, ID3D11Resource* r, UINT) {
 }
 
 void on_update(ID3D11DeviceContext*, ID3D11Resource* r, UINT, const D3D11_BOX* box, const void* data, UINT, UINT) {
+    {
+        std::lock_guard guard(mutex);
+        if (batch_reads(r))
+            flush_batch(1);  // a batched draw reads it: executed before the write
+    }
     D3D11_RESOURCE_DIMENSION dim{};
     r->GetType(&dim);
     if (dim != D3D11_RESOURCE_DIMENSION_BUFFER || !data)
@@ -143,6 +238,7 @@ void on_update(ID3D11DeviceContext*, ID3D11Resource* r, UINT, const D3D11_BOX* b
     if (!shadowed_size(bytes) && !(bytes && bytes <= 65536 && shadow_all()))
         return;
     std::lock_guard guard(mutex);
+    ObserverClock clock(windowMapMs);
     if (box)
         write_shadow(static_cast<ID3D11Buffer*>(r), data, box->left, box->right - box->left, bytes);
     else
@@ -303,6 +399,8 @@ int pair_buffer_height() { return (focusH + 15) / 16 * 16; }
 struct TwinView {
     ComPtr<ID3D11Buffer> buffer;
     uint64_t generation = ~0ull, frame = ~0ull;
+    std::vector<float> data;  // as last synthesized (the batched draws' copies are made from it)
+    uint64_t version = 0;
 };
 
 // UE's volumetric fog (2026-11-15 census: per eye three compute passes into 433x348x128 RGBA16F volumes, one froxel
@@ -354,7 +452,13 @@ void patch_fog_factors(const float* eye, float* out, size_t floats) {
     }
 }
 std::unordered_map<ID3D11Buffer*, TwinView> twinViews;
+std::unordered_map<ID3D11Buffer*, TwinView*> twinViewOf;  // a twin buffer's own entry
 std::vector<float> scratch;
+void clear_twin_views() {  // the batched draws executed first: they hold copies of these
+    flush_batch(6);
+    twinViews.clear();
+    twinViewOf.clear();
+}
 
 // The focus twin of game View buffer `b`, current; null: not a View (or not seen written).
 ID3D11Buffer* twin_view(ID3D11Buffer* b) {
@@ -373,6 +477,7 @@ ID3D11Buffer* twin_view(ID3D11Buffer* b) {
         const D3D11_BUFFER_DESC d = {bytes, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
         if (FAILED(device->CreateBuffer(&d, nullptr, &t.buffer)))
             return nullptr;
+        twinViewOf[t.buffer.Get()] = &t;
         ++totals.twinsMade;
     }
     const int e = eye_of(s->second.floats);
@@ -399,7 +504,10 @@ ID3D11Buffer* twin_view(ID3D11Buffer* b) {
         std::memcpy(ef->focusJitter, scratch.data() + fv::kTemporalAAJitter * 4, sizeof(ef->focusJitter));
         ef->focusViewFrame = now;
     }
-    context1->UpdateSubresource(t.buffer.Get(), 0, nullptr, scratch.data(), 0, 0);
+    if (!ab_no_uploads())
+        context1->UpdateSubresource(t.buffer.Get(), 0, nullptr, scratch.data(), 0, 0);
+    t.data = scratch;
+    ++t.version;
     t.generation = s->second.generation;
     t.frame = now;
     ++totals.syntheses;
@@ -529,8 +637,10 @@ ID3D11DepthStencilView* twin_dsv(ID3D11DepthStencilView* v) {
         if (d.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D)
             return;
         d.Texture2D.MipSlice = 0;
-        if (SUCCEEDED(device->CreateDepthStencilView(tex, &d, &out)) && !(d.Flags & D3D11_DSV_READ_ONLY_DEPTH))
+        if (SUCCEEDED(device->CreateDepthStencilView(tex, &d, &out)) && !(d.Flags & D3D11_DSV_READ_ONLY_DEPTH)) {
+            simqvfr::D3D11SectionTimer::Scope timed(gpuTimer, context1.Get(), kGpuClear);
             context1->ClearDepthStencilView(out.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.0f, 0);  // reversed Z
+        }
     });
 }
 
@@ -671,7 +781,8 @@ cbuffer Box : register(b0) { float4 UvScaleBias; float4 SizeAndInvSize; };  // e
                              static_cast<float>(ex * (0.5 - (1 + ef.now.b) / (2 * ef.now.a))),
                              static_cast<float>(ey * (0.5 - (1 - ef.now.d) / (2 * ef.now.c))),
                              static_cast<float>(tw), static_cast<float>(th), static_cast<float>(f.game.Depth), 0};
-    context1->UpdateSubresource(fogResampleParams.Get(), 0, nullptr, params, 0, 0);
+    if (!ab_no_uploads())
+        context1->UpdateSubresource(fogResampleParams.Get(), 0, nullptr, params, 0, 0);
     // The game's compute state off around it (its volume may still be bound for writing there) and back after.
     ComPtr<ID3D11ComputeShader> oldCs;
     ID3D11ClassInstance* oldInstances[256] = {};
@@ -694,7 +805,10 @@ cbuffer Box : register(b0) { float4 UvScaleBias; float4 SizeAndInvSize; };  // e
     context1->CSSetShaderResources(0, 1, &s0);
     context1->CSSetConstantBuffers(0, 1, &b0);
     context1->CSSetSamplers(0, 1, &sm);
-    context1->Dispatch((tw + 3) / 4, (th + 3) / 4, (f.game.Depth + 3) / 4);
+    {
+        simqvfr::D3D11SectionTimer::Scope timed(gpuTimer, context1.Get(), kGpuFog);
+        context1->Dispatch((tw + 3) / 4, (th + 3) / 4, (f.game.Depth + 3) / 4);
+    }
     ID3D11UnorderedAccessView* none[8] = {};
     context1->CSSetUnorderedAccessViews(0, 8, none, nullptr);
     context1->CSSetShader(oldCs.Get(), oldInstances, oldInstanceCount);
@@ -721,22 +835,36 @@ cbuffer Box : register(b0) { float4 UvScaleBias; float4 SizeAndInvSize; };  // e
 
 void on_clear_depth(ID3D11DeviceContext*, ID3D11DepthStencilView* dsv, UINT flags, FLOAT depth, UINT8 stencil) {
     std::lock_guard guard(mutex);
+    ObserverClock clock(windowObserverMs);
+    new_frame_if_needed();
+    flush_batch(2);
+    if (frame_ab_off())
+        return;
     ComPtr<ID3D11Resource> r;
     dsv->GetResource(&r);
     if (!has_twin(r.Get()))
         return;
-    if (ID3D11DepthStencilView* t = twin_dsv(dsv))
+    if (ID3D11DepthStencilView* t = twin_dsv(dsv)) {
+        simqvfr::D3D11SectionTimer::Scope timed(gpuTimer, context1.Get(), kGpuClear);
         context1->ClearDepthStencilView(t, flags, depth, stencil);
+    }
 }
 
 void on_clear_target(ID3D11DeviceContext*, ID3D11RenderTargetView* rtv, const FLOAT* color) {
     std::lock_guard guard(mutex);
+    ObserverClock clock(windowObserverMs);
+    new_frame_if_needed();
+    flush_batch(2);
+    if (frame_ab_off())
+        return;
     ComPtr<ID3D11Resource> r;
     rtv->GetResource(&r);
     if (!has_twin(r.Get()))
         return;
-    if (ID3D11RenderTargetView* t = twin_rtv(rtv))
+    if (ID3D11RenderTargetView* t = twin_rtv(rtv)) {
+        simqvfr::D3D11SectionTimer::Scope timed(gpuTimer, context1.Get(), kGpuClear);
         context1->ClearRenderTargetView(t, color);
+    }
 }
 
 // ---- Read-backs and texel decoding ---------------------------------------------------------------------------------
@@ -750,6 +878,7 @@ struct Readback {
 
 // `box` of `tex` (all of it: null) through a staging texture of the box's size.
 bool read_back(ID3D11Texture2D* tex, const D3D11_BOX* box, Readback& out) {
+    flush_batch(4);
     D3D11_TEXTURE2D_DESC d{};
     tex->GetDesc(&d);
     if (d.SampleDesc.Count != 1)
@@ -803,6 +932,7 @@ DXGI_FORMAT depth_srv_format(DXGI_FORMAT f) {
 }
 
 bool read_depth_box(ID3D11Texture2D* tex, const D3D11_BOX& box, Readback& out) {
+    flush_batch(4);
     D3D11_TEXTURE2D_DESC d{};
     tex->GetDesc(&d);
     const DXGI_FORMAT srvFormat = depth_srv_format(d.Format);
@@ -1137,6 +1267,8 @@ std::wstring captures_path(const std::wstring& name) {
 // Three panels: the focus view | the eye at the same points | where they disagree.
 template <typename Pixel>
 void save_panels(const std::wstring& name, const char* what, double agree, Pixel pixel) {
+    if (!config.gateImages)  // no image captures unless asked for (acc_api_gate_images)
+        return;
     const int w = focusW, h = focusH;
     std::vector<uint8_t> img(static_cast<size_t>(3 * w) * h * 4, 255);
     for (int y = 0; y < h; ++y)
@@ -1162,9 +1294,20 @@ struct FrameState {
     uint64_t frame = ~0ull;
     uint64_t prepass = 0, base = 0, velocity = 0, translucent = 0, eyeDraws = 0, eyeDispatches = 0, hzbDispatches = 0;
     double ms = 0;
+    bool abOff = false;  // acc_api_focus_ab: this frame without the focus views' work (all of it)
+    int abSkip = 0;      // 0: everything; 1 the scene draws, 2 the per-eye passes, 3 DLAA + tone + paste left out; 4 all
+    int abGroup = 0;     // the A/B group this frame counts in; -1: none (a window's first frames, gates)
+    int64_t abWindow = -1;  // its A/B window (-1: before the A/B)
     bool gateDue = false, depthDone = false, depthCounted = false, gbufferDone = false, velocityDone = false,
          lightDone = false, dlaaDone = false, dlaaGated[2] = {false, false}, toneDone[2] = {false, false};
 } fs;
+bool frame_ab_off() { return fs.abOff; }
+// Levels 5-8 leave out more and more around the draws; 9 is everything on, the two-eye draws interleaved (run 7's
+// windows of 9 were taken for levels by >= and left everything out, 2026-11-16).
+bool ab_skips(int part) { return fs.abSkip == part || (fs.abSkip >= 5 && fs.abSkip <= 8); }
+bool ab_no_uploads() { return fs.abSkip >= 6 && fs.abSkip <= 8; }
+bool ab_no_targets() { return fs.abSkip == 7 || fs.abSkip == 8; }
+bool ab_no_binds() { return fs.abSkip == 8; }
 // This frame's focus scene colour and velocity (our twins): the focus views' DLAA takes them at the scene's end.
 ComPtr<ID3D11Texture2D> frameColourTwin, frameVelocityTwin;
 ComPtr<ID3D11Texture2D> gameVectors;  // a gate frame's: the game's own vectors at output size, as last written
@@ -1288,7 +1431,7 @@ bool depth_gate() {
         }
         // A failing eye: its whole depth as the eye depth holds it, quarter size, the box outlined in red: where the
         // gate looked (2026-11-15 09:05: eye 0 failing in gates 3-6, the box's eye panel a near surface).
-        if (agree0 < 0.5 && wholeEyeImages[e] < 1) {
+        if (config.gateImages && agree0 < 0.5 && wholeEyeImages[e] < 1) {
             ++wholeEyeImages[e];
             const EyeFocus& ef = eyes[e];
             D3D11_TEXTURE2D_DESC dd{};
@@ -1972,7 +2115,11 @@ void census_write() {
 
 void on_dispatch(ID3D11DeviceContext* c, UINT x, UINT y, UINT z) {
     std::lock_guard guard(mutex);
+    ObserverClock clock(windowObserverMs);
     new_frame_if_needed();
+    flush_batch(3);
+    if (fs.abOff)
+        return;
     census_record(c, x || y || z ? "CS" : "CSind", x, y, z, true);
     if ((!fs.dlaaDone || fs.gateDue) && config.dlaa && fs.base > 0 && fs.eyeDraws + fs.eyeDispatches >= 2) {
         ID3D11UnorderedAccessView* u = nullptr;
@@ -2225,7 +2372,8 @@ ID3D11Buffer* eye_layout_view(ID3D11Buffer* b, int e) {
     const double bw = p.buffer[0], bh = p.buffer[1], x0 = focus_x0(e);
     fv::detail::set4(eyeLayoutScratch.data(), fv::kBufferBilinearUVMinMax, (x0 + 0.5) / bw, 0.5 / bh, (x0 + focusW - 0.5) / bw,
                      (focusH - 0.5) / bh);
-    context1->UpdateSubresource(t.buffer.Get(), 0, nullptr, eyeLayoutScratch.data(), 0, 0);
+    if (!ab_no_uploads())
+        context1->UpdateSubresource(t.buffer.Get(), 0, nullptr, eyeLayoutScratch.data(), 0, 0);
     t.generation = s->second.generation;
     t.frame = now;
     t.eye = e;
@@ -2326,7 +2474,8 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
             return b;
         }
     }
-    context1->UpdateSubresource(t.buffer.Get(), 0, nullptr, cbScratch.data(), 0, 0);
+    if (!ab_no_uploads())
+        context1->UpdateSubresource(t.buffer.Get(), 0, nullptr, cbScratch.data(), 0, 0);
     rewritten = true;
     return t.buffer.Get();
 }
@@ -2418,6 +2567,7 @@ void note_stage_target(ID3D11View* game, ID3D11View* twin, const char* kind, UIN
 // eye's focus view. True: drawn again.
 bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call, ID3D11RenderTargetView* const* rtvs,
                       int rtTop, ID3D11DepthStencilView* dsv) {
+    ObserverClock clock(windowEyeCpuMs);
     // After the base pass started: UE's occlusion boxes (per-eye depth-only draws before it) stay the eye's alone.
     if (!config.eyePasses || !focusW || !eyes[0].valid || !eyes[1].valid || fs.base == 0)
         return false;
@@ -2429,6 +2579,7 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
     const bool half = level > 0;
     if (e < 0 || (rtTop == 0 && !dsv))
         return false;
+    flush_batch(4);
     build_value_map();
     ID3D11RenderTargetView* rtvTwin[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
     for (int i = 0; i < rtTop; ++i)
@@ -2529,26 +2680,46 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
         if (l >= 0 && t >= 0 && r > l && b > t)
             sc = {static_cast<LONG>(l), static_cast<LONG>(t), static_cast<LONG>(r), static_cast<LONG>(b)};
     }
-    context->OMSetRenderTargets(static_cast<UINT>(rtTop), rtvTwin, dsvTwin);
-    context->RSSetViewports(1, &vp);
-    context->RSSetScissorRects(1, &sc);
-    context1->VSSetConstantBuffers1(0, kSlots, vsF, vsFirst, vsNum);
-    context1->PSSetConstantBuffers1(0, kSlots, psF, psFirst, psNum);
-    context->PSSetShaderResources(0, kSrvSlots, srvTwin);
-    switch (call.entry) {
-        case hooks::kDrawIndexed: context->DrawIndexed(call.count, call.start, call.baseVertex); break;
-        case hooks::kDraw: context->Draw(call.count, call.start); break;
-        case hooks::kDrawIndexedInstanced:
-            context->DrawIndexedInstanced(call.count, call.instances, call.start, call.baseVertex, call.startInstance);
-            break;
-        default: context->DrawInstanced(call.count, call.instances, call.start, call.startInstance); break;
+    const bool bindTargets = !ab_no_targets(), bindRest = !ab_no_binds();  // the A/B's levels
+    if (bindTargets)
+        context->OMSetRenderTargets(static_cast<UINT>(rtTop), rtvTwin, dsvTwin);
+    if (bindRest) {
+        context->RSSetViewports(1, &vp);
+        context->RSSetScissorRects(1, &sc);
+        context1->VSSetConstantBuffers1(0, kSlots, vsF, vsFirst, vsNum);
+        context1->PSSetConstantBuffers1(0, kSlots, psF, psFirst, psNum);
+        context->PSSetShaderResources(0, kSrvSlots, srvTwin);
     }
-    context->PSSetShaderResources(0, kSrvSlots, srvs);
-    context1->VSSetConstantBuffers1(0, kSlots, vs, vsFirst, vsNum);
-    context1->PSSetConstantBuffers1(0, kSlots, ps, psFirst, psNum);
-    context->RSSetViewports(nVp, oldVp);
-    context->RSSetScissorRects(nSc, oldSc);
-    context->OMSetRenderTargets(static_cast<UINT>(rtTop), rtvs, dsv);
+    {
+        std::string label;
+        if (gpuTimer.sampling()) {
+            D3D11_RENDER_TARGET_VIEW_DESC ld{};
+            if (rtvs[0])
+                rtvs[0]->GetDesc(&ld);
+            label = gpu_label("level %d, %d target%s (format %d)%s, %u x %u", level, rtTop, rtTop == 1 ? "" : "s",
+                              static_cast<int>(ld.Format), dsv ? " on depth" : "", call.count, call.instances);
+        }
+        simqvfr::D3D11SectionTimer::Scope timed(gpuTimer, context, mask ? kGpuEyeMask : traces ? kGpuEyeTrace : kGpuEyeDraw,
+                                                label);
+        switch (ab_skips(2) ? -1 : static_cast<int>(call.entry)) {
+            case -1: break;  // the A/B: the per-eye passes left out
+            case hooks::kDrawIndexed: context->DrawIndexed(call.count, call.start, call.baseVertex); break;
+            case hooks::kDraw: context->Draw(call.count, call.start); break;
+            case hooks::kDrawIndexedInstanced:
+                context->DrawIndexedInstanced(call.count, call.instances, call.start, call.baseVertex, call.startInstance);
+                break;
+            default: context->DrawInstanced(call.count, call.instances, call.start, call.startInstance); break;
+        }
+    }
+    if (bindRest) {
+        context->PSSetShaderResources(0, kSrvSlots, srvs);
+        context1->VSSetConstantBuffers1(0, kSlots, vs, vsFirst, vsNum);
+        context1->PSSetConstantBuffers1(0, kSlots, ps, psFirst, psNum);
+        context->RSSetViewports(nVp, oldVp);
+        context->RSSetScissorRects(nSc, oldSc);
+    }
+    if (bindTargets)
+        context->OMSetRenderTargets(static_cast<UINT>(rtTop), rtvs, dsv);
     release_all(reinterpret_cast<ID3D11View* const*>(srvs), kSrvSlots);
     release_buffers(vs, kSlots);
     release_buffers(ps, kSlots);
@@ -2654,6 +2825,7 @@ int hzb_eye(ID3D11Buffer* const (&cs)[kSlots], ID3D11ShaderResourceView* const* 
 }
 
 void reissue_eye_dispatch(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
+    ObserverClock clock(windowEyeCpuMs);
     // From the prepass on: UE builds the HZB between the prepass and the base pass.
     if (!config.eyePasses || !focusW || !eyes[0].valid || !eyes[1].valid || !x || !y || (fs.base == 0 && fs.prepass == 0))
         return;
@@ -2679,6 +2851,7 @@ void reissue_eye_dispatch(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) 
     // dispatched again (the focus view's volume is resampled from the eye's).
     for (ID3D11UnorderedAccessView* u : uavs)
         note_fog_volume(u, e);
+    bool isHzb = false;
     if (e == -1 || fs.base == 0) {
         ID3D11ShaderResourceView* in[kCsSrvSlots] = {};
         context->CSGetShaderResources(0, kCsSrvSlots, in);
@@ -2686,6 +2859,7 @@ void reissue_eye_dispatch(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) 
         release_all(reinterpret_cast<ID3D11View* const*>(in), kCsSrvSlots);
         if (he >= 0) {
             e = he;
+            isHzb = true;
             ++fs.hzbDispatches;
         } else if (fs.base == 0) {
             e = -1;
@@ -2705,6 +2879,7 @@ void reissue_eye_dispatch(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) 
         release_buffers(cs, kSlots);
         return;
     }
+    flush_batch(4);
     build_value_map();
     ID3D11Buffer* csF[kSlots];
     const int rewritten = focus_cbs(cs, csF, e);
@@ -2719,16 +2894,37 @@ void reissue_eye_dispatch(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) 
     }
     // A texture bound for writing reads as unbound: the game's UAVs off first, its SRVs back after.
     ID3D11UnorderedAccessView* none[kCsUavSlots] = {};
-    context->CSSetUnorderedAccessViews(0, kCsUavSlots, none, nullptr);
-    context->CSSetShaderResources(0, kCsSrvSlots, srvTwin);
-    context->CSSetUnorderedAccessViews(0, kCsUavSlots, uavTwin, nullptr);
-    context1->CSSetConstantBuffers1(0, kSlots, csF, csFirst, csNum);
+    const bool bindTargets = !ab_no_targets(), bindRest = !ab_no_binds();  // the A/B's levels
+    if (bindTargets)
+        context->CSSetUnorderedAccessViews(0, kCsUavSlots, none, nullptr);
+    if (bindRest)
+        context->CSSetShaderResources(0, kCsSrvSlots, srvTwin);
+    if (bindTargets)
+        context->CSSetUnorderedAccessViews(0, kCsUavSlots, uavTwin, nullptr);
+    if (bindRest)
+        context1->CSSetConstantBuffers1(0, kSlots, csF, csFirst, csNum);
     const double sx = static_cast<double>(focusW) / eyes[e].eyeSize[0], sy = static_cast<double>(focusH) / eyes[e].eyeSize[1];
-    context->Dispatch(static_cast<UINT>(std::ceil(x * sx - 1e-6)), static_cast<UINT>(std::ceil(y * sy - 1e-6)), z);
-    context->CSSetUnorderedAccessViews(0, kCsUavSlots, none, nullptr);
-    context->CSSetShaderResources(0, kCsSrvSlots, srvs);
-    context->CSSetUnorderedAccessViews(0, kCsUavSlots, uavs, nullptr);
-    context1->CSSetConstantBuffers1(0, kSlots, cs, csFirst, csNum);
+    {
+        const UINT gx = static_cast<UINT>(std::ceil(x * sx - 1e-6)), gy = static_cast<UINT>(std::ceil(y * sy - 1e-6));
+        std::string label;
+        if (gpuTimer.sampling()) {
+            D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+            if (uavs[0])
+                uavs[0]->GetDesc(&ud);
+            label = gpu_label("%ux%ux%u groups (the eye's %ux%u), UAV format %d", gx, gy, z, x, y, static_cast<int>(ud.Format));
+        }
+        simqvfr::D3D11SectionTimer::Scope timed(gpuTimer, context, isHzb ? kGpuHzb : kGpuEyeDispatch, label);
+        if (!ab_skips(2))
+            context->Dispatch(gx, gy, z);
+    }
+    if (bindTargets)
+        context->CSSetUnorderedAccessViews(0, kCsUavSlots, none, nullptr);
+    if (bindRest)
+        context->CSSetShaderResources(0, kCsSrvSlots, srvs);
+    if (bindTargets)
+        context->CSSetUnorderedAccessViews(0, kCsUavSlots, uavs, nullptr);
+    if (bindRest)
+        context1->CSSetConstantBuffers1(0, kSlots, cs, csFirst, csNum);
     for (int i = 0; i < kCsUavSlots; ++i)
         note_stage_target(uavs[i], uavTwin[i], "compute", x, y);
     release_all(reinterpret_cast<ID3D11View* const*>(srvs), kCsSrvSlots);
@@ -2827,7 +3023,7 @@ void stage_gate() {
     totals.lastStageWorst = worst;
 }
 
-int lightImages[2] = {0, 0};
+int lightImages[2] = {0, 0}, flipImages[2] = {0, 0};
 void light_gate() {
     fs.lightDone = true;
     stage_gate();
@@ -2863,6 +3059,14 @@ void light_gate() {
         const int bw = (focusW + kBlock - 1) / kBlock, bh = (focusH + kBlock - 1) / kBlock;
         std::vector<float> blockF(static_cast<size_t>(bw) * bh * 3, 0.0f), blockE(blockF.size(), 0.0f);
         std::vector<int> blockN(static_cast<size_t>(bw) * bh, 0);
+        // The flip check (contact shadows, 2026-11-16): on the old views4 path the box showed regions lit in one view and
+        // shadowed in the other (a sunlit strip on the dash shadowed inside the box, lit just outside) that the 32-pixel
+        // means passed. 16-pixel blocks' brightness, a block flipped where one view's is over twice the other's, and the
+        // largest connected region of flipped blocks one way: a shadow edge a pixel off makes thin lines, a flip areas.
+        constexpr int kFlipBlock = 16;
+        const int fbw = (focusW + kFlipBlock - 1) / kFlipBlock, fbh = (focusH + kFlipBlock - 1) / kFlipBlock;
+        std::vector<float> flipF(static_cast<size_t>(fbw) * fbh, 0.0f), flipE(flipF.size(), 0.0f);
+        std::vector<int> flipN(flipF.size(), 0);
         for (int y = 2; y < focusH - 2; y += 4)
             for (int x = 2; x < focusW - 2; x += 4) {
                 int ex, ey;
@@ -2874,6 +3078,10 @@ void light_gate() {
                 agree += close(cf, ce) ? 1 : 0;
                 sumF += cf[0] + cf[1] + cf[2];
                 sumE += ce[0] + ce[1] + ce[2];
+                const size_t fb = static_cast<size_t>(y / kFlipBlock) * fbw + x / kFlipBlock;
+                flipF[fb] += cf[0] + cf[1] + cf[2];
+                flipE[fb] += ce[0] + ce[1] + ce[2];
+                ++flipN[fb];
                 const size_t b = static_cast<size_t>(y / kBlock) * bw + x / kBlock;
                 ++blockN[b];
                 for (int c = 0; c < 3; ++c) {
@@ -2905,6 +3113,80 @@ void light_gate() {
                           "eye %.3f (r+g+b); the brightness with block means capped at 3: focus/eye %.3f",
                           gatesTaken, e, static_cast<int>(worst % bw), static_cast<int>(worst / bw), bw, bh, worstF, worstE,
                           capE > 0 ? capF / capE : 0);
+        {  // the flip check's verdict
+            std::vector<int8_t> flip(flipF.size(), 0);  // -1: the focus view darker, 1: brighter
+            int lit = 0, darker = 0, brighter = 0;
+            for (size_t b = 0; b < flip.size(); ++b) {
+                if (flipN[b] < 4)
+                    continue;
+                const float f = flipF[b] / flipN[b], v = flipE[b] / flipN[b];
+                if (std::max(f, v) < 0.06f)  // dark in both: no light to lose
+                    continue;
+                ++lit;
+                if (std::fabs(f - v) > 0.09f && (f > 2 * v || v > 2 * f)) {
+                    flip[b] = f > v ? 1 : -1;
+                    ++(f > v ? brighter : darker);
+                }
+            }
+            int largest = 0, largestAt = -1, largestSign = 0;
+            std::vector<uint8_t> seen(flip.size(), 0);
+            std::vector<int> stack;
+            for (size_t b0 = 0; b0 < flip.size(); ++b0) {
+                if (!flip[b0] || seen[b0])
+                    continue;
+                int size = 0;
+                stack.assign(1, static_cast<int>(b0));
+                seen[b0] = 1;
+                while (!stack.empty()) {
+                    const int b = stack.back();
+                    stack.pop_back();
+                    ++size;
+                    const int bx = b % fbw, by = b / fbw;
+                    const int next[4][2] = {{bx - 1, by}, {bx + 1, by}, {bx, by - 1}, {bx, by + 1}};
+                    for (const auto& q : next) {
+                        if (q[0] < 0 || q[1] < 0 || q[0] >= fbw || q[1] >= fbh)
+                            continue;
+                        const int nb = q[1] * fbw + q[0];
+                        if (!seen[nb] && flip[nb] == flip[b0]) {
+                            seen[nb] = 1;
+                            stack.push_back(nb);
+                        }
+                    }
+                }
+                if (size > largest)
+                    largest = size, largestAt = static_cast<int>(b0), largestSign = flip[b0];
+            }
+            totals.lastFlipLargest[e] = largest;
+            totals.lastFlipShare[e] = lit ? static_cast<double>(darker + brighter) / lit : 0;
+            simqvfr::logf("acc api focus: flip check %u eye %d: %d of %d lit 16-pixel blocks lit in one view and dark in the "
+                          "other (over 2x: the focus view darker in %d, brighter in %d); the largest region %d blocks%s%s",
+                          gatesTaken, e, darker + brighter, lit, darker, brighter, largest,
+                          largestAt < 0 ? "" : largestSign < 0 ? ", the focus view darker, from block " : ", the focus view brighter, from block ",
+                          largestAt < 0 ? "" : (std::to_string(largestAt % fbw) + "," + std::to_string(largestAt / fbw) + " of " +
+                                                std::to_string(fbw) + "x" + std::to_string(fbh)).c_str());
+            if (largest >= 6 && flipImages[e] < 3) {  // where: the two views and the flipped blocks
+                ++flipImages[e];
+                char what[80];
+                std::snprintf(what, sizeof(what), "flip check %u eye %d", gatesTaken, e);
+                save_panels(L"acc-focus-flip-gate" + std::to_wstring(gatesTaken) + L"-eye" + std::to_wstring(e) + L".png", what,
+                            totals.lastFlipShare[e], [&](int x, int y, uint8_t (&px)[3][3]) {
+                                int ex, ey;
+                                eye_texel(e, x, y, ex, ey);
+                                float cf[4] = {}, ce[4] = {};
+                                colour_at(focusR, focus_x0(e) + x, y, cf);
+                                colour_at(eyeR, ex, ey, ce);
+                                for (int c = 0; c < 3; ++c) {
+                                    px[0][c] = tone(cf[c]);
+                                    px[1][c] = tone(ce[c]);
+                                }
+                                const int8_t fl = flip[static_cast<size_t>(y / kFlipBlock) * fbw + x / kFlipBlock];
+                                const uint8_t g = static_cast<uint8_t>((px[1][0] + px[1][1] + px[1][2]) / 9);
+                                px[2][0] = fl < 0 ? 40 : fl > 0 ? 255 : g;   // the focus view darker: blue, brighter: yellow
+                                px[2][1] = fl < 0 ? 90 : fl > 0 ? 220 : g;
+                                px[2][2] = fl < 0 ? 255 : fl > 0 ? 0 : g;
+                            });
+            }
+        }
         blockEye[e] = blocks ? static_cast<double>(blocksAgree) / blocks : 0;
         agreeEye[e] = n ? static_cast<double>(agree) / n : 0;
         ratioEye[e] = sumE > 0 ? sumF / sumE : 0;
@@ -2961,8 +3243,9 @@ bool past_scene(ID3D11View* v) {
 // DLAA with its own history (focus_dlaa.h), from this frame's twins and focus Views. Log only so far: the output
 // stays in its own texture.
 void run_focus_dlaa(ID3D11DeviceContext* context) {
+    flush_batch(4);
     fs.dlaaDone = true;
-    if (!config.dlaa || !frameColourTwin || !twinDepth || !focusW)
+    if (!config.dlaa || !frameColourTwin || !twinDepth || !focusW || ab_skips(3))
         return;
     FocusDlaaFrame f;
     f.colour = frameColourTwin.Get();
@@ -2971,6 +3254,8 @@ void run_focus_dlaa(ID3D11DeviceContext* context) {
     f.width = static_cast<unsigned>(focusW);
     f.height = static_cast<unsigned>(focusH);
     f.evaluate = config.dlaaEvaluate;
+    f.reset = abResetDlaa;
+    abResetDlaa = false;
     for (int e = 0; e < 2; ++e) {
         const EyeFocus& ef = eyes[e];
         if (!ef.valid || ef.focusViewFrame != fs.frame)
@@ -2981,6 +3266,7 @@ void run_focus_dlaa(ID3D11DeviceContext* context) {
         std::memcpy(f.views[e].jitter, ef.focusJitter, sizeof(ef.focusJitter));
     }
     const double t0 = qpc_ms();
+    simqvfr::D3D11SectionTimer::Scope timed(gpuTimer, context, kGpuDlaa);
     if (focus_dlaa_run(device.Get(), context, f)) {
         ++totals.dlaaRuns;
         ++windowDlaaRuns;
@@ -3382,7 +3668,10 @@ bool paste_focus(ID3D11DeviceContext* context, int e, const D3D11_VIEWPORT& gvp,
     context->PSSetShader(pastePs.Get(), nullptr, 0);
     context->PSSetConstantBuffers(0, 1, &cb);
     context->PSSetShaderResources(0, 1, &in);
-    context->Draw(3, 0);
+    {
+        simqvfr::D3D11SectionTimer::Scope timed(gpuTimer, context, kGpuPaste);
+        context->Draw(3, 0);
+    }
     context->PSSetShaderResources(0, 1, &none);
     context->OMSetRenderTargets(0, nullptr, nullptr);
     ++totals.pastes;
@@ -3414,7 +3703,7 @@ void compose_gate(int e, const D3D11_VIEWPORT& gvp, ID3D11Texture2D* eyeFinal) {
             same += std::fabs(cf[0] - ce[0]) <= 0.006f && std::fabs(cf[1] - ce[1]) <= 0.006f && std::fabs(cf[2] - ce[2]) <= 0.006f ? 1 : 0;
         }
     totals.lastComposeSame[e] = n ? static_cast<double>(same) / n : 0;
-    if (composeImages < 4) {  // the eye's final image around the box, as shown: the seam to look at
+    if (config.gateImages && composeImages < 4) {  // the eye's final image around the box, as shown: the seam to look at
         ++composeImages;
         const int m = 200;
         D3D11_BOX around = box;
@@ -3478,6 +3767,10 @@ ComPtr<ID3D11ShaderResourceView> virtualColourSrv;
 
 bool reissue_tone(ID3D11DeviceContext* context, const hooks::DrawCall& call, int e, const D3D11_VIEWPORT& gvp,
                   ID3D11RenderTargetView* gameRtv) {
+    ObserverClock clock(windowToneCpuMs);  // with the paste (and on gate frames the gates)
+    flush_batch(4);
+    if (ab_skips(3))
+        return false;  // the A/B: DLAA, tone mapping and paste left out
     constexpr int kPostSrvs = 16;
     ID3D11ShaderResourceView* srvs[kPostSrvs] = {};
     context->PSGetShaderResources(0, kPostSrvs, srvs);
@@ -3577,7 +3870,10 @@ bool reissue_tone(ID3D11DeviceContext* context, const hooks::DrawCall& call, int
     if (ox + static_cast<UINT>(focusW) > tw || oy + static_cast<UINT>(focusH) > th)
         return false;
     context->OMSetRenderTargets(0, nullptr, nullptr);
-    context->CopySubresourceRegion(virtualColour.Get(), 0, ox, oy, 0, focusIn, 0, &from);
+    {
+        simqvfr::D3D11SectionTimer::Scope timed(gpuTimer, context, kGpuVirtualCopy);
+        context->CopySubresourceRegion(virtualColour.Get(), 0, ox, oy, 0, focusIn, 0, &from);
+    }
     // Our target: the focus pair's final image, in the game's target's format.
     D3D11_RENDER_TARGET_VIEW_DESC rd{};
     gameRtv->GetDesc(&rd);
@@ -3683,13 +3979,16 @@ bool reissue_tone(ID3D11DeviceContext* context, const hooks::DrawCall& call, int
     context1->PSSetConstantBuffers1(0, kSlots, psF, psFirst, psNum);
     ID3D11ShaderResourceView* in0 = virtualColourSrv.Get();
     context->PSSetShaderResources(0, 1, &in0);
-    switch (call.entry) {
-        case hooks::kDrawIndexed: context->DrawIndexed(call.count, call.start, call.baseVertex); break;
-        case hooks::kDraw: context->Draw(call.count, call.start); break;
-        case hooks::kDrawIndexedInstanced:
-            context->DrawIndexedInstanced(call.count, call.instances, call.start, call.baseVertex, call.startInstance);
-            break;
-        default: context->DrawInstanced(call.count, call.instances, call.start, call.startInstance); break;
+    {
+        simqvfr::D3D11SectionTimer::Scope timed(gpuTimer, context, kGpuTone);
+        switch (call.entry) {
+            case hooks::kDrawIndexed: context->DrawIndexed(call.count, call.start, call.baseVertex); break;
+            case hooks::kDraw: context->Draw(call.count, call.start); break;
+            case hooks::kDrawIndexedInstanced:
+                context->DrawIndexedInstanced(call.count, call.instances, call.start, call.baseVertex, call.startInstance);
+                break;
+            default: context->DrawInstanced(call.count, call.instances, call.start, call.startInstance); break;
+        }
     }
     ++totals.toneReissued;
     totals.toneCbsRewritten += static_cast<unsigned long long>(rewritten);
@@ -3703,7 +4002,7 @@ bool reissue_tone(ID3D11DeviceContext* context, const hooks::DrawCall& call, int
         toneGate[e].h = gvp.Height;
         tone_gate(e);
     }
-    if (config.compose && paste_focus(context, e, gvp, gameRtv) && fs.gateDue && eyeFinal)
+    if (config.compose && (fs.abSkip == 0 || fs.abSkip == 9) && warmFrames == 0 && paste_focus(context, e, gvp, gameRtv) && fs.gateDue && eyeFinal)
         compose_gate(e, gvp, eyeFinal);
     return true;
 }
@@ -3818,6 +4117,7 @@ void new_frame_if_needed() {
     const uint64_t f = frame.load(std::memory_order_relaxed);
     if (fs.frame == f)
         return;
+    flush_batch(5);
     previousPrepass = fs.prepass;
     previousBase = fs.base;
     previousVelocity = fs.velocity;
@@ -3837,7 +4137,7 @@ void new_frame_if_needed() {
         for (EyeFocus& ef : eyes)
             ef = EyeFocus{};
         focusW = focusH = 0;
-        twinViews.clear();
+        clear_twin_views();
         eyeLayoutViews.clear();
         rtvTwins.clear();
         dsvTwins.clear();
@@ -3854,8 +4154,43 @@ void new_frame_if_needed() {
     frameVelocityTwin.Reset();
     gameVectors.Reset();
     fs.frame = f;
-    fs.gateDue = is_gate_frame(f);
-    censusNow = census_frame(f);
+    if (config.abFrames && f < 1200)
+        fs.abGroup = -1;  // the menus and the garage before it: in no group
+    if (config.abFrames && f >= 1200) {
+        const uint64_t w = (f - 1200) / config.abFrames;
+        fs.abWindow = static_cast<int64_t>(w);
+        static const int kParts2[3] = {5, 6, 4}, kParts3[4] = {6, 7, 8, 4}, kParts4[2] = {9, 4};
+        fs.abSkip = w % 2 == 0          ? 0
+                    : config.abParts == 1 ? static_cast<int>((w / 2) % 4) + 1
+                    : config.abParts == 2 ? kParts2[(w / 2) % 3]
+                    : config.abParts == 3 ? kParts3[(w / 2) % 4]
+                    : config.abParts == 4 ? kParts4[(w / 2) % 2]
+                                          : 4;
+        fs.abGroup = (f - 1200) % config.abFrames < 30 ? -1 : fs.abSkip;  // settling after a switch
+    }
+    fs.abOff = fs.abSkip == 4;
+    const bool shown = fs.abSkip == 0 || fs.abSkip == 9;  // the focus views drawn and pasted
+    if (warmFrames > 0)
+        --warmFrames;
+    if (abWasOff && shown) {
+        abResetDlaa = true;  // back on: the focus views' DLAA history is frames old (or made from parts left out)
+        warmFrames = kWarmFrames;
+    }
+    abWasOff = !shown;
+    fs.gateDue = fs.abSkip == 0 && is_gate_frame(f);
+    censusNow = fs.abSkip == 0 && census_frame(f);
+    if (fs.gateDue || censusNow)
+        fs.abGroup = -1;
+    gpuTimer.frame(context1.Get(), fs.abGroup == 0, fs.abGroup);
+}
+
+std::string gpu_label(const char* fmt, ...) {
+    char text[160];
+    va_list a;
+    va_start(a, fmt);
+    std::vsnprintf(text, sizeof(text), fmt, a);
+    va_end(a);
+    return text;
 }
 
 ID3D11Texture2D* texture_of(ID3D11View* v, ComPtr<ID3D11Resource>& hold) {
@@ -3873,9 +4208,302 @@ void release_all(ID3D11View* const* v, int n) {
             v[i]->Release();
 }
 
+// ---- R1 step 8: the two-eye re-issues batched per pass (acc_api_focus_batch, default 1) -----------------------------
+// Runs 4-6 (2026-11-16, recon "Step 8 run 6"): switching the game's targets to the twins and back around each re-issued
+// draw cost ~2.8 ms a frame by itself. So the two-eye draws (prepass, base pass, velocity, translucency) are recorded on
+// a deferred context of ours, each with its whole pipeline state as the game left it (our twins in place of its eye-size
+// targets, Views and screen inputs), and executed once: when the game changes its targets (the pass ends), and before
+// anything that could change what a recorded draw reads or writes: a Map or UpdateSubresource of a resource one binds
+// (vertex, index, shader-resource buffers, a parameter buffer we hold no copy of), a clear, a dispatch, any work of
+// ours on the immediate context, the frame's end. Parameter buffers are not bound as the game's: their contents of the
+// moment (the CPU copies, the View twins' synthesis) go into dynamic copies of ours mapped on the deferred context, so
+// the game rewriting its pooled buffers for the next draw, or us a View twin, doesn't reach a recorded draw.
+constexpr int kBatchCbs = D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;  // 14
+constexpr int kBatchSrvs = 32, kBatchSamplers = 16, kBatchVbs = 16;
+struct CbMirror {
+    ComPtr<ID3D11Buffer> buffer;
+    uint64_t version = ~0ull, batch = ~0ull;  // the contents mapped, in which list
+};
+struct Batch {
+    ComPtr<ID3D11DeviceContext1> dc;
+    bool failed = false;
+    unsigned draws = 0;
+    uint64_t id = 0;
+    UINT rtCount = 0;
+    ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};  // the game's, compared only
+    ID3D11DepthStencilView* dsv = nullptr;
+    std::unordered_set<ID3D11Resource*> refs;  // what recorded draws read as the game's own (a write: execute first)
+    std::unordered_map<ID3D11Buffer*, CbMirror> mirrors;
+} batch;
+uint64_t windowBatches = 0, windowBatched = 0, windowBatchFallback = 0;
+uint64_t windowFlushWhy[8] = {};
+const char* const kFlushWhy[8] = {"targets", "a write", "a clear", "a dispatch", "our work", "the frame's end",
+                                  "the twins made again", "the A/B"};
+
+void flush_batch(int why) {
+    if (!batch.draws)
+        return;
+    ComPtr<ID3D11CommandList> list;
+    if (SUCCEEDED(batch.dc->FinishCommandList(FALSE, &list))) {
+        simqvfr::D3D11SectionTimer::Scope timed(gpuTimer, context1.Get(), kGpuBatch);
+        context1->ExecuteCommandList(list.Get(), TRUE);  // the immediate context's state as it was
+    }
+    ++windowBatches;
+    ++totals.batches;
+    ++windowFlushWhy[why];
+    batch.draws = 0;
+    batch.refs.clear();
+    ++batch.id;
+    if (batch.mirrors.size() > 8192)
+        batch.mirrors.clear();
+}
+
+bool batch_reads(ID3D11Resource* r) { return batch.draws && r && batch.refs.count(r); }
+
+// Our dynamic copy of `source` (the game's buffer or a View twin) holding `data` (version `version`), mapped on the
+// deferred context if this list doesn't hold that version yet. Null: no copy made.
+ID3D11Buffer* mirror_of(ID3D11Buffer* source, const std::vector<float>& data, uint64_t version) {
+    CbMirror& m = batch.mirrors[source];
+    const UINT bytes = static_cast<UINT>(data.size() * 4);
+    if (m.buffer) {
+        D3D11_BUFFER_DESC have{};
+        m.buffer->GetDesc(&have);
+        if (have.ByteWidth != bytes)
+            m.buffer.Reset();
+    }
+    if (!m.buffer) {
+        const D3D11_BUFFER_DESC d = {bytes, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
+        if (!bytes || bytes % 16 || FAILED(device->CreateBuffer(&d, nullptr, &m.buffer)))
+            return nullptr;
+        m.batch = ~0ull;
+    }
+    if (m.batch != batch.id || m.version != version) {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(batch.dc->Map(m.buffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+            return nullptr;
+        std::memcpy(mapped.pData, data.data(), bytes);
+        batch.dc->Unmap(m.buffer.Get(), 0);
+        m.batch = batch.id;
+        m.version = version;
+    }
+    return m.buffer.Get();
+}
+
+// A parameter buffer slot for the deferred context: our copy of its contents, or the game's own buffer when we hold no
+// copy (never written since we watch: contents fixed; a write to it executes the list first).
+ID3D11Buffer* batch_cb(ID3D11Buffer* b) {
+    if (!b)
+        return nullptr;
+    if (const auto t = twinViewOf.find(b); t != twinViewOf.end())
+        return mirror_of(b, t->second->data, t->second->version);
+    const auto s = shadows.find(b);
+    if (s != shadows.end() && s->second.floats.size() * 4 == buffer_bytes(b))
+        return mirror_of(b, s->second.floats, s->second.generation);
+    batch.refs.insert(b);
+    return b;
+}
+
+// Eye `call` (a two-eye draw the game just made) recorded for the focus pair: `cbVs`/`cbPs` the first kSlots slots as
+// the interleaved path would bind them (View twins), `psSrvs` its pixel shader inputs (twins in place), null to take
+// the game's. False: not recordable (left to the interleaved path).
+bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtTop, ID3D11RenderTargetView* const* gameRtvs,
+                    ID3D11DepthStencilView* gameDsv, ID3D11RenderTargetView* const* rtvTwin, ID3D11DepthStencilView* dsvTwin,
+                    ID3D11Buffer* const* cbVs, const UINT* vsFirst, const UINT* vsNum, ID3D11Buffer* const* cbPs,
+                    const UINT* psFirst, const UINT* psNum, ID3D11ShaderResourceView* const* psSrvs,
+                    const D3D11_VIEWPORT& vp, const D3D11_RECT& sc) {
+    if (batch.failed)
+        return false;
+    if (!batch.dc) {
+        ComPtr<ID3D11Device1> d1;
+        if (FAILED(device.As(&d1)) || FAILED(d1->CreateDeferredContext1(0, &batch.dc))) {
+            batch.failed = true;
+            simqvfr::log_line("acc api focus: no deferred context: the two-eye draws stay interleaved");
+            return false;
+        }
+        simqvfr::log_line("acc api focus: the two-eye draws batched per pass (a deferred context of ours)");
+    }
+    // Shaders: tessellation, geometry and class instances stay interleaved (none seen in ACC).
+    ComPtr<ID3D11HullShader> hs;
+    ComPtr<ID3D11DomainShader> ds;
+    ComPtr<ID3D11GeometryShader> gs;
+    c->HSGetShader(&hs, nullptr, nullptr);
+    c->DSGetShader(&ds, nullptr, nullptr);
+    c->GSGetShader(&gs, nullptr, nullptr);
+    ID3D11ClassInstance* inst[8] = {};
+    UINT nVs = 8, nPs = 8;
+    ComPtr<ID3D11VertexShader> vsh;
+    ComPtr<ID3D11PixelShader> psh;
+    c->VSGetShader(&vsh, inst, &nVs);
+    for (UINT i = 0; i < nVs; ++i)
+        if (inst[i])
+            inst[i]->Release();
+    c->PSGetShader(&psh, inst, &nPs);
+    for (UINT i = 0; i < nPs; ++i)
+        if (inst[i])
+            inst[i]->Release();
+    ID3D11UnorderedAccessView* omUavs[D3D11_PS_CS_UAV_REGISTER_COUNT] = {};
+    c->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, D3D11_PS_CS_UAV_REGISTER_COUNT, omUavs);
+    bool uav = false;
+    for (ID3D11UnorderedAccessView*& u : omUavs)
+        if (u) {
+            uav = true;
+            u->Release();
+        }
+    if (hs || ds || gs || nVs || nPs || uav || !vsh) {
+        ++windowBatchFallback;
+        return false;
+    }
+    // The game's targets: the list holds draws for one set (executed when they change).
+    bool same = batch.draws && batch.rtCount == static_cast<UINT>(rtTop) && batch.dsv == gameDsv;
+    for (int i = 0; same && i < rtTop; ++i)
+        same = batch.rtvs[i] == gameRtvs[i];
+    if (batch.draws && !same)
+        flush_batch(0);
+    if (!batch.draws) {
+        batch.rtCount = static_cast<UINT>(rtTop);
+        batch.dsv = gameDsv;
+        for (int i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
+            batch.rtvs[i] = i < rtTop ? gameRtvs[i] : nullptr;
+    }
+    ID3D11DeviceContext1* dc = batch.dc.Get();
+    // Input assembly.
+    ComPtr<ID3D11InputLayout> layout;
+    c->IAGetInputLayout(&layout);
+    D3D11_PRIMITIVE_TOPOLOGY topology{};
+    c->IAGetPrimitiveTopology(&topology);
+    ComPtr<ID3D11Buffer> ib;
+    DXGI_FORMAT ibFormat{};
+    UINT ibOffset = 0;
+    c->IAGetIndexBuffer(&ib, &ibFormat, &ibOffset);
+    ID3D11Buffer* vbs[kBatchVbs] = {};
+    UINT strides[kBatchVbs] = {}, offsets[kBatchVbs] = {};
+    c->IAGetVertexBuffers(0, kBatchVbs, vbs, strides, offsets);
+    dc->IASetInputLayout(layout.Get());
+    dc->IASetPrimitiveTopology(topology);
+    dc->IASetIndexBuffer(ib.Get(), ibFormat, ibOffset);
+    dc->IASetVertexBuffers(0, kBatchVbs, vbs, strides, offsets);
+    batch.refs.insert(ib.Get());
+    for (ID3D11Buffer*& b : vbs)
+        if (b) {
+            batch.refs.insert(b);
+            b->Release();
+        }
+    // Shaders, parameter buffers (copies), inputs, samplers.
+    dc->VSSetShader(vsh.Get(), nullptr, 0);
+    dc->PSSetShader(psh.Get(), nullptr, 0);
+    const auto stage_cbs = [&](bool pixel, ID3D11Buffer* const* first8, const UINT* f8, const UINT* n8) {
+        ID3D11Buffer* rest[kBatchCbs] = {};
+        UINT restFirst[kBatchCbs] = {}, restNum[kBatchCbs] = {};
+        if (pixel)
+            context1->PSGetConstantBuffers1(0, kBatchCbs, rest, restFirst, restNum);
+        else
+            context1->VSGetConstantBuffers1(0, kBatchCbs, rest, restFirst, restNum);
+        ID3D11Buffer* out[kBatchCbs] = {};
+        UINT first[kBatchCbs] = {}, num[kBatchCbs] = {};
+        for (int i = 0; i < kBatchCbs; ++i) {
+            ID3D11Buffer* b = i < kSlots ? first8[i] : rest[i];
+            first[i] = i < kSlots ? f8[i] : restFirst[i];
+            num[i] = i < kSlots ? n8[i] : restNum[i];
+            if (!num[i] && b)
+                num[i] = buffer_bytes(b) / 16;  // the whole buffer (the plain form)
+            out[i] = batch_cb(b);
+        }
+        release_buffers(rest, kBatchCbs);
+        if (pixel)
+            dc->PSSetConstantBuffers1(0, kBatchCbs, out, first, num);
+        else
+            dc->VSSetConstantBuffers1(0, kBatchCbs, out, first, num);
+    };
+    stage_cbs(false, cbVs, vsFirst, vsNum);
+    stage_cbs(true, cbPs, psFirst, psNum);
+    ID3D11ShaderResourceView* srvs[kBatchSrvs] = {};
+    c->VSGetShaderResources(0, kBatchSrvs, srvs);
+    dc->VSSetShaderResources(0, kBatchSrvs, srvs);
+    const auto note_srvs = [&] {
+        for (ID3D11ShaderResourceView*& v : srvs)
+            if (v) {
+                ComPtr<ID3D11Resource> r;
+                v->GetResource(&r);
+                batch.refs.insert(r.Get());
+                v->Release();
+                v = nullptr;
+            }
+    };
+    note_srvs();
+    c->PSGetShaderResources(0, kBatchSrvs, srvs);
+    if (psSrvs)
+        for (int i = 0; i < kSrvSlots; ++i) {  // twins in place of the game's (the game's released below)
+            if (srvs[i])
+                srvs[i]->Release();
+            srvs[i] = psSrvs[i];
+            if (srvs[i])
+                srvs[i]->AddRef();
+        }
+    dc->PSSetShaderResources(0, kBatchSrvs, srvs);
+    note_srvs();
+    ID3D11SamplerState* samplers[kBatchSamplers] = {};
+    c->VSGetSamplers(0, kBatchSamplers, samplers);
+    dc->VSSetSamplers(0, kBatchSamplers, samplers);
+    for (ID3D11SamplerState*& s : samplers)
+        if (s) {
+            s->Release();
+            s = nullptr;
+        }
+    c->PSGetSamplers(0, kBatchSamplers, samplers);
+    dc->PSSetSamplers(0, kBatchSamplers, samplers);
+    for (ID3D11SamplerState* s : samplers)
+        if (s)
+            s->Release();
+    // Rasterizer, output merger: the game's states, our targets and rectangle.
+    ComPtr<ID3D11RasterizerState> rs;
+    c->RSGetState(&rs);
+    dc->RSSetState(rs.Get());
+    dc->RSSetViewports(1, &vp);
+    dc->RSSetScissorRects(1, &sc);
+    ComPtr<ID3D11BlendState> blend;
+    FLOAT factor[4] = {};
+    UINT mask = 0;
+    c->OMGetBlendState(&blend, factor, &mask);
+    dc->OMSetBlendState(blend.Get(), factor, mask);
+    ComPtr<ID3D11DepthStencilState> dss;
+    UINT ref = 0;
+    c->OMGetDepthStencilState(&dss, &ref);
+    dc->OMSetDepthStencilState(dss.Get(), ref);
+    dc->OMSetRenderTargets(static_cast<UINT>(rtTop), rtvTwin, dsvTwin);
+    if (call.entry == hooks::kDrawIndexedInstanced)
+        dc->DrawIndexedInstanced(call.count, call.instances, call.start, call.baseVertex, call.startInstance);
+    else
+        dc->DrawInstanced(call.count, call.instances, call.start, call.startInstance);
+    ++batch.draws;
+    ++windowBatched;
+    ++totals.batchedDraws;
+    return true;
+}
+
+// The game sets its targets: a pass ends when they differ from the batched draws'.
+void on_targets(ID3D11DeviceContext*, UINT count, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv) {
+    std::lock_guard guard(mutex);
+    if (!batch.draws)
+        return;
+    bool same = dsv == batch.dsv;
+    for (UINT i = 0; same && i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
+        same = (rtvs && i < count ? rtvs[i] : nullptr) == batch.rtvs[i];
+    if (!same)
+        flush_batch(0);
+}
+
+void on_map_before(ID3D11DeviceContext*, ID3D11Resource* r, UINT, D3D11_MAP) {
+    std::lock_guard guard(mutex);
+    if (batch_reads(r))
+        flush_batch(1);
+}
+
 void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     std::lock_guard guard(mutex);
+    ObserverClock clock(windowObserverMs);
     new_frame_if_needed();
+    if (fs.abOff)
+        return;
     ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
     ID3D11DepthStencilView* dsv = nullptr;
     context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
@@ -4006,7 +4634,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
                 for (EyeFocus& ef : eyes)
                     ef = EyeFocus{};  // this frame's boxes again, from the eye pair's own Views
                 focusW = focusH = 0;  // and the focus size from them; twins made for a smaller pair go
-                twinViews.clear();
+                clear_twin_views();
                 rtvTwins.clear();
                 dsvTwins.clear();
                 srvTwins.clear();
@@ -4097,24 +4725,42 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     const D3D11_VIEWPORT vp = {0, 0, static_cast<float>(pair_width()), static_cast<float>(focusH),
                                nVp ? oldVp[0].MinDepth : 0.0f, nVp ? oldVp[0].MaxDepth : 1.0f};
     const D3D11_RECT sc = {0, 0, pair_width(), focusH};
-    context->OMSetRenderTargets(static_cast<UINT>(rtTop), rtvTwin, dsvTwin);
-    context->RSSetViewports(1, &vp);
-    context->RSSetScissorRects(1, &sc);
-    context1->VSSetConstantBuffers1(0, kSlots, vsTwin, vsFirst, vsNum);
-    context1->PSSetConstantBuffers1(0, kSlots, psTwin, psFirst, psNum);
-    if (srvSwapped)
-        context->PSSetShaderResources(0, kSrvSlots, srvTwin);
-    if (call.entry == hooks::kDrawIndexedInstanced)
-        context->DrawIndexedInstanced(call.count, call.instances, call.start, call.baseVertex, call.startInstance);
-    else
-        context->DrawInstanced(call.count, call.instances, call.start, call.startInstance);
-    if (srvSwapped)
-        context->PSSetShaderResources(0, kSrvSlots, srvs);
-    context1->VSSetConstantBuffers1(0, kSlots, vs, vsFirst, vsNum);
-    context1->PSSetConstantBuffers1(0, kSlots, ps, psFirst, psNum);
-    context->RSSetViewports(nVp, oldVp);
-    context->RSSetScissorRects(nSc, oldSc);
-    context->OMSetRenderTargets(static_cast<UINT>(rtTop), rtvs, dsv);
+    // Batched (the A/B's interleaved window and its draw-less levels aside): recorded, executed at the pass's end.
+    const bool recorded = config.batch && fs.abSkip == 0 &&  // 9: interleaved
+                          record_two_eye(context, call, rtTop, rtvs, dsv, rtvTwin, dsvTwin, vsTwin, vsFirst, vsNum, psTwin,
+                                         psFirst, psNum, prepassDraw ? nullptr : srvTwin, vp, sc);
+    const bool bindTargets = !recorded && !ab_no_targets(), bindRest = !recorded && !ab_no_binds();  // the A/B's levels
+    if (bindTargets)
+        context->OMSetRenderTargets(static_cast<UINT>(rtTop), rtvTwin, dsvTwin);
+    if (bindRest) {
+        context->RSSetViewports(1, &vp);
+        context->RSSetScissorRects(1, &sc);
+        context1->VSSetConstantBuffers1(0, kSlots, vsTwin, vsFirst, vsNum);
+        context1->PSSetConstantBuffers1(0, kSlots, psTwin, psFirst, psNum);
+        if (srvSwapped)
+            context->PSSetShaderResources(0, kSrvSlots, srvTwin);
+    }
+    {
+        simqvfr::D3D11SectionTimer::Scope timed(gpuTimer, context, baseDraw          ? kGpuBase
+                                                                   : velocityDraw    ? kGpuVelocity
+                                                                   : translucentDraw ? kGpuTranslucent
+                                                                                     : kGpuPrepass);
+        if (ab_skips(1) || recorded) {
+        } else if (call.entry == hooks::kDrawIndexedInstanced)
+            context->DrawIndexedInstanced(call.count, call.instances, call.start, call.baseVertex, call.startInstance);
+        else
+            context->DrawInstanced(call.count, call.instances, call.start, call.startInstance);
+    }
+    if (bindRest) {
+        if (srvSwapped)
+            context->PSSetShaderResources(0, kSrvSlots, srvs);
+        context1->VSSetConstantBuffers1(0, kSlots, vs, vsFirst, vsNum);
+        context1->PSSetConstantBuffers1(0, kSlots, ps, psFirst, psNum);
+        context->RSSetViewports(nVp, oldVp);
+        context->RSSetScissorRects(nSc, oldSc);
+    }
+    if (bindTargets)
+        context->OMSetRenderTargets(static_cast<UINT>(rtTop), rtvs, dsv);
     release_all(reinterpret_cast<ID3D11View* const*>(srvs), kSrvSlots);
     windowSrvs += static_cast<uint64_t>(srvSwapped);
     totals.srvsSwapped += static_cast<uint64_t>(srvSwapped);
@@ -4205,6 +4851,11 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     c.gateFirst = GetPrivateProfileIntW(L"experiment", L"acc_api_gate_first", 300, ini);
     c.gateEvery = std::max(1u, static_cast<unsigned>(GetPrivateProfileIntW(L"experiment", L"acc_api_gate_every", 90, ini)));
     c.gateSamples = GetPrivateProfileIntW(L"experiment", L"acc_api_gate_samples", 8, ini);
+    c.gpuTimingEvery = GetPrivateProfileIntW(L"experiment", L"acc_api_gpu_timing", 8, ini);
+    c.gateImages = GetPrivateProfileIntW(L"experiment", L"acc_api_gate_images", 0, ini) != 0;
+    c.batch = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_batch", 1, ini) != 0;
+    c.abFrames = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_ab", 0, ini);
+    c.abParts = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_ab_parts", 0, ini);
     return c;
 }
 
@@ -4225,6 +4876,8 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
         context1 = ctx1;
         if (c.shaders)
             keep_shaders_of(d);
+        if (c.gpuTimingEvery && !gpuTimer.start(d, c.gpuTimingEvery, 4096))
+            simqvfr::log_line("acc api focus: GPU timing: the queries couldn't be made; no GPU times");
     }
     hooks::Observers o;
     o.map = &on_map;
@@ -4234,9 +4887,12 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
     o.clear_depth = &on_clear_depth;
     o.clear_target = &on_clear_target;
     o.dispatch = &on_dispatch;
+    o.targets = &on_targets;
+    o.map_before = &on_map_before;
     using E = hooks::Entry;
     uint32_t wanted = 0;
-    for (const E e : {E::kDrawIndexed, E::kDraw, E::kDrawIndexedInstanced, E::kDrawInstanced, E::kMap, E::kUnmap,
+    for (const E e : {E::kOMSetRenderTargets, E::kOMSetRenderTargetsAndUavs, E::kDrawIndexed, E::kDraw,
+                      E::kDrawIndexedInstanced, E::kDrawInstanced, E::kMap, E::kUnmap,
                       E::kUpdateSubresource, E::kClearDepthStencilView, E::kClearRenderTargetView, E::kDispatch,
                       E::kDispatchIndirect})
         wanted |= 1u << e;
@@ -4258,6 +4914,10 @@ void api_focus_frame_end() {
         return;
     hooks::rescan();
     std::lock_guard guard(mutex);
+    if (batch.draws) {
+        hooks::Bypass through;  // our call on the game's thread, outside an observer
+        flush_batch(5);
+    }
     ++totals.frames;
     ++windowFrames;
     if (fs.frame == frame.load()) {
@@ -4271,6 +4931,27 @@ void api_focus_frame_end() {
     }
     if (census.frame == frame.load())
         census_write();
+    {  // A/B and the clean CPU numbers: frames without a gate or a census, by group
+        const double now = qpc_ms();
+        const double cpu = windowObserverMs + windowMapMs;
+        if (fs.frame == frame.load() && abLastFrameEnd > 0 && fs.abGroup >= 0 && !fs.gateDue && !censusNow) {
+            const int g = fs.abGroup;
+            abCpuMs[g] += cpu - abFrameCpuStart;
+            abWallMs[g] += now - abLastFrameEnd;
+            ++abFrames[g];
+            if (fs.abWindow != abWindow) {
+                ab_window_done();
+                abWindow = fs.abWindow;
+                abWindowSkip = fs.abSkip;
+                abWindowMs = 0;
+                abWindowN = 0;
+            }
+            abWindowMs += now - abLastFrameEnd;
+            ++abWindowN;
+        }
+        abLastFrameEnd = now;
+        abFrameCpuStart = cpu;
+    }
 
     frame.fetch_add(1);
     if (windowFrames >= 900) {
@@ -4294,6 +4975,106 @@ void api_focus_frame_end() {
                           static_cast<unsigned long long>(windowDlaaRuns), static_cast<unsigned long long>(windowFrames),
                           windowDlaaMs / n, dt.evaluations, dt.failed, dt.featuresMade);
         }
+        if (windowBatched || windowBatchFallback) {
+            std::string why;
+            char item[64];
+            for (int i = 0; i < 8; ++i)
+                if (windowFlushWhy[i]) {
+                    std::snprintf(item, sizeof(item), "%s%s %.1f", why.empty() ? "" : ", ", kFlushWhy[i], windowFlushWhy[i] / n);
+                    why += item;
+                }
+            simqvfr::logf("acc api focus: batches per frame: %.1f two-eye draws recorded in %.1f lists (%.1f left "
+                          "interleaved: not recordable); executed at %s", windowBatched / n, windowBatches / n,
+                          windowBatchFallback / n, why.empty() ? "-" : why.c_str());
+        }
+        windowBatched = windowBatches = windowBatchFallback = 0;
+        for (uint64_t& w : windowFlushWhy)
+            w = 0;
+        // Step 8: the render thread's time in our observers, and the GPU's in our work.
+        simqvfr::logf("acc api focus: CPU on the render thread per frame: %.3f ms in the draw/dispatch/clear observers "
+                      "(of it %.3f ms the per-eye passes drawn again, %.3f ms tone mapping and paste, %.3f ms the two-eye "
+                      "draws drawn again, %.3f ms DLAA), %.3f ms copying the game's buffer writes; %.0f observer calls",
+                      windowObserverMs / n, windowEyeCpuMs / n, windowToneCpuMs / n, windowMs / n, windowDlaaMs / n,
+                      windowMapMs / n, windowObserverCalls / n);
+        if (gpuTimer.running()) {
+            const simqvfr::D3D11SectionTimer::Report r = gpuTimer.take();
+            for (int g = 0; g < kAbGroups; ++g) {
+                abGpuMs[g] += r.groupMs[g] * r.groupFrames[g];
+                abGpuFrames[g] += r.groupFrames[g];
+            }
+            if (r.sampled) {
+                double ours = 0;
+                std::string parts;
+                char item[96];
+                for (int i = 0; i < kGpuSections; ++i) {
+                    ours += r.ms[i];
+                    if (r.count[i] <= 0)
+                        continue;
+                    std::snprintf(item, sizeof(item), "%s%s %.3f (%.0f)", parts.empty() ? "" : ", ", kGpuSectionName[i],
+                                  r.ms[i], r.count[i]);
+                    parts += item;
+                }
+                simqvfr::logf("acc api focus: GPU (timestamps, %u of %u frames sampled): the frame's GPU period %.2f ms "
+                              "(%.2f ms in sampled frames); the focus views' work %.2f ms a frame: %s ms (pieces)%s",
+                              r.sampled, r.frames, r.periodMs, r.periodSampledMs, ours, parts.c_str(),
+                              r.capped > 0 ? "; some pieces not timed (out of queries)" : "");
+                std::string top;
+                for (size_t i = 0; i < r.labels.size() && i < 12; ++i) {
+                    const auto& l = r.labels[i];
+                    if (l.ms < 0.005)
+                        break;
+                    std::snprintf(item, sizeof(item), "%s%s", top.empty() ? "" : "; ", kGpuSectionName[l.section]);
+                    top += item;
+                    if (!l.name.empty())
+                        top += " [" + l.name + "]";
+                    std::snprintf(item, sizeof(item), " %.3f ms (%.1fx)", l.ms, l.count);
+                    top += item;
+                }
+                if (!top.empty())
+                    simqvfr::logf("acc api focus: GPU, heaviest pieces a frame: %s", top.c_str());
+            }
+        }
+        {
+            const auto per = [](double v, uint64_t k) { return k ? v / static_cast<double>(k) : 0.0; };
+            if (config.abFrames) {  // the session's so far
+                std::string groups;
+                char item[200];
+                for (int g = 0; g < kAbGroups; ++g) {
+                    if (!abFrames[g])
+                        continue;
+                    std::snprintf(item, sizeof(item), "%s%s: %llu frames, frame time %.2f ms, GPU period %.2f ms, CPU %.3f ms",
+                                  groups.empty() ? "" : "; ", kAbGroupName[g], static_cast<unsigned long long>(abFrames[g]),
+                                  per(abWallMs[g], abFrames[g]), per(abGpuMs[g], abGpuFrames[g]), per(abCpuMs[g], abFrames[g]));
+                    groups += item;
+                }
+                if (!groups.empty())
+                    simqvfr::logf("acc api focus: A/B since the start (windows of %u frames, gate frames and each window's "
+                                  "first 30 left out; CPU: the render thread in our observers): %s", config.abFrames,
+                                  groups.c_str());
+                std::string paired;
+                for (int g = 1; g < kAbGroups; ++g) {
+                    if (!abDeltaN[g])
+                        continue;
+                    const double k = abDeltaN[g], mean = abDeltaSum[g] / k;
+                    const double sd = k > 1 ? std::sqrt(std::max(0.0, (abDeltaSq[g] - k * mean * mean) / (k - 1))) : 0;
+                    std::snprintf(item, sizeof(item), "%s%s %+.2f ms (%d pairs, spread %.2f)", paired.empty() ? "" : "; ",
+                                  kAbGroupName[g], mean, abDeltaN[g], sd);
+                    paired += item;
+                }
+                if (!paired.empty())
+                    simqvfr::logf("acc api focus: A/B paired (each OFF window's frame time against the ON windows either "
+                                  "side, minus: what leaving it out saves): %s", paired.c_str());
+            } else if (abFrames[0]) {
+                simqvfr::logf("acc api focus: without gate frames: frame time %.2f ms, render-thread CPU in our observers "
+                              "%.3f ms (%llu frames)", per(abWallMs[0], abFrames[0]), per(abCpuMs[0], abFrames[0]),
+                              static_cast<unsigned long long>(abFrames[0]));
+                abCpuMs[0] = abWallMs[0] = 0;
+                abFrames[0] = 0;
+            }
+        }
+        abFrameCpuStart = 0;
+        windowObserverMs = windowMapMs = windowEyeCpuMs = windowToneCpuMs = 0;
+        windowObserverCalls = 0;
         windowDlaaRuns = 0;
         windowDlaaMs = 0;
         windowFrames = windowPrepass = windowBase = windowNoView = windowNoTwin = windowOtherDepth = windowSrvs = 0;
@@ -4306,7 +5087,9 @@ void api_focus_frame_end() {
 void api_focus_stop() {
     hooks::uninstall();
     std::lock_guard guard(mutex);
+    batch = Batch{};  // not executed: the session ends (and this may not be the game's thread)
     twinViews.clear();
+    twinViewOf.clear();
     rtvTwins.clear();
     dsvTwins.clear();
     srvTwins.clear();
@@ -4335,6 +5118,7 @@ void api_focus_stop() {
     frameVelocityTwin.Reset();
     gameVectors.Reset();
     focus_dlaa_stop(device.Get());
+    gpuTimer.stop();
     postCbs.clear();
     eyeLayoutViews.clear();
     focusFinal.Reset();

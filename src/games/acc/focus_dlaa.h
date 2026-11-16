@@ -23,6 +23,7 @@ struct FocusDlaaFrame {
     ID3D11Texture2D* velocity = nullptr;  // the pair's velocity (RGBA16 UNORM or RG16), or null: the camera's motion alone
     unsigned width = 0, height = 0;       // each focus view
     bool evaluate = true;                 // false: the inputs only (no NGX: checks on any GPU)
+    bool reset = false;                   // no history this frame (the focus views back after frames without them)
     struct View {
         bool valid = false;
         unsigned x = 0;                 // its left edge in the pair (top 0)

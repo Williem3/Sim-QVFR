@@ -260,7 +260,7 @@ bool focus_dlaa_run(ID3D11Device* device, ID3D11DeviceContext* context, const Fo
         // UE's projection jitter is (sample x 2 / width, sample x -2 / height): the sample, in pixels, is what DLSS takes.
         ev.jitterX = v.jitter[0] * f.width / 2;
         ev.jitterY = -v.jitter[1] * f.height / 2;
-        ev.reset = !s.evaluated;
+        ev.reset = !s.evaluated || f.reset;
         unsigned result = 0;
         if (ngx::evaluate(context, s.feature, ev, result)) {
             s.evaluated = true;

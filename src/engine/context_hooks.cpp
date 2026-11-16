@@ -221,6 +221,11 @@ struct MapDetours {
         using Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, D3D11_MAP, UINT,
                                                D3D11_MAPPED_SUBRESOURCE*);
         const Fn real = reinterpret_cast<Fn>(g.functions[kMap].real[N]);
+        if (depth == 0 && context == g.context && g.observers.map_before) {
+            ++depth;
+            g.observers.map_before(context, resource, subresource, type);
+            --depth;
+        }
         ++depth;
         const HRESULT hr = real(context, resource, subresource, type, flags, mapped);
         if (depth == 1 && context == g.context && SUCCEEDED(hr) && mapped && g.observers.map)

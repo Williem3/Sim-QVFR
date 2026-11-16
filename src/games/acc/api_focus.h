@@ -17,8 +17,8 @@
 //   - Gates (from frame acc_api_gate_first, default 300, every acc_api_gate_every = 90, until acc_api_gate_samples = 8
 //     counted; menus and loading, 90% empty depth, don't count): at the base pass's start, the twin's depth against
 //     the eye's at the same points (the focus pixel mapped back through the clip remap), with an alignment search;
-//     at its end, each GBuffer target's twin against the eye's. Only each eye's box region is read back. Images below
-//     99% (depth) and 95% (targets) in logs\captures. Log `acc api focus: depth gate`, `acc api focus: gbuffer gate`.
+//     at its end, each GBuffer target's twin against the eye's. Only each eye's box region is read back. With
+//     acc_api_gate_images=1 (default 0) images below 99% (depth) and 95% (targets) in logs\captures. Log `acc api focus: depth gate`, `acc api focus: gbuffer gate`.
 //   - Step 3 (acc_api_focus_after, default 1, with the base pass): the velocity pass (two-eye draws into one R16G16
 //     target) and translucency (one or two targets) drawn again, their screen inputs from twins. A velocity gate after
 //     the velocity pass: motion present in both or neither, the focus's equal to the eye's times the remap's scale
@@ -54,6 +54,21 @@
 //     layer hands over at xrLocateViews (GameAdapter::wants_gaze), clamped inside the eye, then on the output grid.
 //     The focus Views carry the previous frame's box in their previous-frame matrices, so motion vectors and the
 //     focus views' DLAA history hold while it moves.
+//   - Step 8, cost (log only): every 900 frames the render thread's time in our observers (and in which part), and the
+//     GPU's time in each section of our work from timestamp queries around each piece, one frame in
+//     acc_api_gpu_timing (default 8; 0: off), gate frames left out (engine/d3d11_section_timer.h), with the frame's GPU
+//     period beside it and the heaviest pieces (`acc api focus: GPU`, `acc api focus: CPU`). Gate and census frames
+//     count in neither. acc_api_focus_ab=N: from frame 1200 the focus views' work (every draw drawn again, DLAA, tone
+//     mapping, paste) skipped every other N frames, the hooks still watching: `acc api focus: A/B`. With
+//     acc_api_focus_ab_parts=1 the OFF windows take turns leaving out one part (the two-eye scene draws, the per-eye
+//     passes' draws and dispatches, DLAA + tone mapping + paste) or all of it; the box is not pasted in any OFF window;
+//     each window's first 30 frames count nowhere; the totals are the session's so far. acc_api_focus_ab_parts=2:
+//     the OFF windows leave out every draw of ours (buffer writes, binds, clears kept), then every draw and our buffer
+//     uploads, then all: what the work around the draws costs.
+//   - Batching (acc_api_focus_batch, default 1; runs 4-6: the target switches around each re-issue cost ~2.8 ms): the
+//     two-eye re-issues recorded on a deferred context of ours, each with the whole pipeline state and its parameter
+//     buffers' contents of the moment, executed once when the game changes targets or before anything that could change
+//     what a recorded draw reads (`acc api focus: batches`). acc_api_focus_ab_parts=4: OFF windows interleaved, all.
 #pragma once
 
 struct ID3D11Device;
@@ -84,6 +99,15 @@ struct ApiFocusConfig {
     double box = 0.30;      // of the eye's tangent span, both axes
     double density = 1.50;  // focus pixels per eye pixel
     unsigned gateFirst = 300, gateEvery = 90, gateSamples = 8;
+    bool gateImages = false;  // diagnostics: the gates save images to logs\captures (acc_api_gate_images; off: numbers only)
+    unsigned gpuTimingEvery = 8;
+    bool batch = true;        // step 8: the two-eye re-issues recorded and executed once per pass (acc_api_focus_batch)
+    unsigned abFrames = 0;    // step 8 diagnostics: from frame 1200, the focus views' work off and on every this many frames
+                              // (acc_api_focus_ab; 0: never off): GPU, CPU and frame time of each, in one session
+    unsigned abParts = 0;     // the OFF windows take turns (acc_api_focus_ab_parts): 1 the scene draws, the per-eye passes,
+                              // DLAA + tone + paste, all; 2 every draw (writes and binds kept), every draw and our buffer
+                              // uploads, all; 3 every draw and upload, and the target switches, and every bind, all;
+                              // 4 the batching (the two-eye draws interleaved as before), all  // step 8: GPU timestamps around our work in one frame of this many (acc_api_gpu_timing, 0: off)
 };
 ApiFocusConfig api_focus_config(const wchar_t* ini);
 
@@ -119,6 +143,9 @@ struct ApiFocusTotals {
     double lastVelocityDepthAgree[2] = {0, 0};  // its .zw depth where both moved (0-1; 0: no .zw)
     double lastLightAgree[2] = {0, 0};  // the last light gate's (lit scene colour), per eye (0-1)
     double lastLightRatio[2] = {0, 0};  // its focus/eye brightness
+    unsigned long long batchedDraws = 0, batches = 0;  // step 8: two-eye re-issues recorded, lists executed
+    int lastFlipLargest[2] = {0, 0};    // its flip check: the largest region of 16-pixel blocks flipped one way
+    double lastFlipShare[2] = {0, 0};   // and the share of lit blocks flipped (0-1)
 };
 ApiFocusTotals api_focus_totals();
 

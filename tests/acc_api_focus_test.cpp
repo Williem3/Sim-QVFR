@@ -17,6 +17,7 @@
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 
+#include "engine/d3d11_section_timer.h"
 #include "games/acc/api_focus.h"
 #include "games/acc/focus_dlaa.h"
 #include "games/acc/focus_view.h"
@@ -797,6 +798,9 @@ int SIM_QVFR_TEST_MAIN() {
     check(t.viewWrites >= 10 && t.twinsMade >= 2 && t.twinsMade <= 8 && t.syntheses >= 10 && t.skippedNoView == 0 && t.skippedNoTwin == 0,
           "both View buffers copied as mapped, two focus twins (two more of the half-size pair in frame 0, dropped), made again each frame");
     check(gameStateKept, "the game's depth target, viewport and View buffers bound again after each re-issue");
+    std::snprintf(what, sizeof(what), "the two-eye re-issues batched: %llu recorded on our deferred context, executed in %llu "
+                  "lists (the gates below compare what those drew)", t.batchedDraws, t.batches);
+    check(t.batchedDraws >= 150 && t.batches >= 10 && t.batches < t.batchedDraws, what);
     std::snprintf(what, sizeof(what), "the depth gate ran (%llu) and both eyes agree at 0,0: %.2f%% and %.2f%% (best offsets "
                   "%d,%d and %d,%d)", t.gates, t.lastAgree[0] * 100, t.lastAgree[1] * 100, t.lastBest[0][0],
                   t.lastBest[0][1], t.lastBest[1][0], t.lastBest[1][1]);
@@ -843,6 +847,10 @@ int SIM_QVFR_TEST_MAIN() {
                   "remapping, projection scale and noise scale mapped to the focus view's)", t.stageTargets,
                   t.lastStageWorst * 100);
     check(t.stageTargets == 1 && t.lastStageWorst > 0.95, what);
+    std::snprintf(what, sizeof(what), "the flip check (lit in one view, dark in the other) finds none where the lighting "
+                  "agrees: largest regions %d / %d blocks, %.2f%% / %.2f%% of lit blocks", t.lastFlipLargest[0],
+                  t.lastFlipLargest[1], t.lastFlipShare[0] * 100, t.lastFlipShare[1] * 100);
+    check(t.lastFlipLargest[0] <= 1 && t.lastFlipLargest[1] <= 1 && t.lastFlipShare[0] < 0.02 && t.lastFlipShare[1] < 0.02, what);
     std::snprintf(what, sizeof(what), "the screen-to-UV rule into a texture with no twin taken through the clip remap "
                   "(%llu times: once per eye and frame, 5 frames)", t.screenRules);
     check(t.screenRules == 10, what);
@@ -906,6 +914,39 @@ int SIM_QVFR_TEST_MAIN() {
         check(t2.dlaaRuns >= 4 && moving * 5 > texels && moving && sx / moving < -0.5 && sy / moving > 0.5, what);
     }
     acc::api_focus_stop();
+    {  // step 8's GPU timer on its own: sections timed in sampled frames, the frame's period in every frame
+        simqvfr::D3D11SectionTimer timer;
+        const bool started = timer.start(device.Get(), 2, 8);
+        D3D11_TEXTURE2D_DESC timedDesc = {256, 256, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+        ComPtr<ID3D11Texture2D> timedTex;
+        ComPtr<ID3D11RenderTargetView> timedRtv;
+        device->CreateTexture2D(&timedDesc, nullptr, &timedTex);
+        device->CreateRenderTargetView(timedTex.Get(), nullptr, &timedRtv);
+        const float grey[4] = {0.5f, 0.5f, 0.5f, 1};
+        for (int f = 0; f < 12; ++f) {
+            timer.frame(context.Get(), f != 5);
+            for (int i = 0; i < 12; ++i) {  // 12 pieces, 8 stamped: 4 counted as not timed
+                simqvfr::D3D11SectionTimer::Scope timed(timer, context.Get(), i % 3, i % 2 ? "odd" : "even");
+                context->ClearRenderTargetView(timedRtv.Get(), grey);
+            }
+            context->Flush();
+            Sleep(5);
+        }
+        for (int f = 0; f < 8; ++f) {  // the last frames read back
+            timer.frame(context.Get(), false, 1);  // an A/B's other group
+            context->Flush();
+            Sleep(5);
+        }
+        const simqvfr::D3D11SectionTimer::Report r = timer.take();
+        std::snprintf(what, sizeof(what), "the GPU section timer: %u frames read, %u sampled; per sampled frame %.0f / %.0f / %.0f "
+                      "pieces in sections 0-2, %.0f not timed, %zu labels; period %.3f ms; groups %u / %u frames", r.frames, r.sampled,
+                      r.count[0], r.count[1], r.count[2], r.capped, r.labels.size(), r.periodMs, r.groupFrames[0], r.groupFrames[1]);
+        check(started && r.frames >= 16 && r.sampled >= 4 && r.sampled <= 6 && r.count[0] + r.count[1] + r.count[2] == 8 &&
+                  r.capped == 4 && r.labels.size() >= 2 && r.labels.size() <= 6 && r.ms[0] >= 0 && r.groupFrames[1] >= 4 &&
+                  r.groupFrames[0] >= 4,
+              what);
+        timer.stop();
+    }
     std::printf("%s\n", failures ? "acc_api_focus_test: FAILED" : "acc_api_focus_test: all passed");
     return failures ? 1 : 0;
 }

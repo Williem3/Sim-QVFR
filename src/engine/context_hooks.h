@@ -82,6 +82,8 @@ struct Observers {
                              ID3D11Buffer** out) = nullptr;
     // Unmap, before it goes on: the resource the game just wrote.
     void (*unmap)(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT subresource) = nullptr;
+    // Map, before it goes on (to finish work that reads the resource first).
+    void (*map_before)(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT subresource, D3D11_MAP type) = nullptr;
     // Map, after it succeeded: where the game will write (`mapped`).
     void (*map)(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT subresource, D3D11_MAP type,
                 const D3D11_MAPPED_SUBRESOURCE& mapped) = nullptr;
