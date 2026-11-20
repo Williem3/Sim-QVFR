@@ -71,6 +71,11 @@ double number_at(const std::string& json, size_t at, double fallback) {
 
 double headroom(double ms, double budget) { return budget > 0 && ms >= 0 ? (budget - ms) / budget * 100 : 0; }
 
+// Per frame in xrWaitFrame, on average: the runtime held ACE (the display paced the frame, not ACE's own work).
+constexpr double kHeldMs = 1.0;
+// The busiest thread's time plus xrWaitFrame's hold, against the frame: more than this and the thread ran beside it.
+constexpr double kOnPathSlack = 1.1;
+
 OsdTone headroom_tone(double percent) {
     return percent >= 15 ? OsdTone::Good : percent >= 0 ? OsdTone::Warn : OsdTone::Bad;
 }
@@ -184,7 +189,16 @@ OsdSummary osd_summary(const OsdInput& in) {
     }
     s.waitMs = waitFrames ? waitTotal / static_cast<double>(waitFrames) : -1;
     s.cpuThreadMs = in.cpuBusiestPercent >= 0 && s.frameMs > 0 ? in.cpuBusiestPercent / 100 * s.frameMs : -1;
-    s.cpuHeadroom = headroom(std::max(s.cpuMs, s.cpuThreadMs), s.budgetMs);
+    // A thread on the frame's path makes the render thread wait for it outside xrWaitFrame, so its time and
+    // xrWaitFrame's hold fit in the frame together: what is left of a thread at 95% of a 22.2 ms budget is a 1.1 ms
+    // hold. A thread whose time and the hold add up to more than the frame ran beside it, spinning: 96% of a core
+    // read as 13.3 ms of 13.89 online (2026-11) with ~10 ms per frame in xrWaitFrame and every frame on time. The
+    // same holds at half rate (the runtime holds a late game a whole refresh) and with frames over budget for other
+    // reasons. kOnPathSlack covers the two windows' mismatch (the frames' half second, the thread's samples).
+    s.cpuThreadOnPath = in.cpuBusiestIsRender || s.waitMs < 0 || s.cpuThreadMs < 0 ||
+                        s.cpuThreadMs + s.waitMs <= kOnPathSlack * s.frameMs;
+    s.cpuFrameMs = s.cpuThreadOnPath ? std::max(s.cpuMs, s.cpuThreadMs) : s.cpuMs;
+    s.cpuHeadroom = headroom(s.cpuFrameMs, s.budgetMs);
     // GPU: the whole GPU's time per frame when its busy share is known; ACE's queue time otherwise.
     s.gpuGameMs = in.gpuMs;
     s.gpuLayerMs = in.composeMs;
@@ -206,15 +220,19 @@ OsdSummary osd_summary(const OsdInput& in) {
     if (s.budgetMs <= 0 || (s.cpuMs < 0 && s.gpuMs < 0 && in.gpuBusyPercent < 0))
         return s;
     // Direct signals, when the layer measures them: the whole GPU busy (95% or more: nothing left), the busiest
-    // thread at a full core, or frames over budget with ACE barely held in xrWaitFrame (it was late itself).
-    // Over budget with neither: the runtime or frame generation paces ACE.
+    // thread at a full core on the frame's path, or frames over budget with ACE barely held in xrWaitFrame (it was
+    // late itself), or over budget with that thread needing more than a budget per frame (at half rate the runtime
+    // holds the late game a whole refresh, so the thread is far from a full core). Over budget with neither: the
+    // runtime or frame generation paces ACE.
     const bool over = s.frameMs > 1.05 * s.budgetMs;
     if (in.gpuBusyPercent >= 0 && (s.waitMs >= 0 || in.cpuBusiestPercent >= 0)) {
         const bool gpuFull = in.gpuBusyPercent >= 95;
-        const bool cpuFull = in.cpuBusiestPercent >= 95 || (over && s.waitMs >= 0 && s.waitMs < 1.0 && !gpuFull);
+        const bool threadOver = over && s.cpuThreadOnPath && s.cpuThreadMs > s.budgetMs;
+        const bool cpuFull = (in.cpuBusiestPercent >= 95 && s.cpuThreadOnPath) || threadOver ||
+                             (over && s.waitMs >= 0 && s.waitMs < kHeldMs && !gpuFull);
         // Held in xrWaitFrame and still past the budget, even by a little: something below ACE (the runtime,
         // frame generation) sets its pace, not its own work.
-        const bool held = s.waitMs >= 1.0 && s.frameMs > 1.01 * s.budgetMs;
+        const bool held = s.waitMs >= kHeldMs && s.frameMs > 1.01 * s.budgetMs;
         s.bound = gpuFull ? OsdBound::Gpu : cpuFull ? OsdBound::Cpu : over || held ? OsdBound::Pacing : OsdBound::None;
         return s;
     }
@@ -263,9 +281,9 @@ std::vector<OsdTile> osd_tiles(const OsdInput& in, const OsdSummary& s) {
         }
         return t;
     };
-    // The CPU's time per frame: the render thread's work or the busiest thread's, whichever is longer (the
-    // headroom's measure; the cells below show both).
-    tiles.push_back(processor(L"CPU", std::max(s.cpuMs, s.cpuThreadMs), s.cpuHeadroom));
+    // The CPU's time per frame: the render thread's work or the busiest thread's, whichever is longer, the busiest
+    // only when it can be on the frame's path (cpuFrameMs: the headroom's measure; the cells below show both).
+    tiles.push_back(processor(L"CPU", s.cpuFrameMs, s.cpuHeadroom));
     OsdTile gpu = processor(s.gpuWhole ? lang::tr(L"GPU (all work)") : L"GPU", s.gpuMs, s.gpuHeadroom);
     if (s.gpuMs < 0 && in.gpuBusyPercent >= 0)  // no timestamps (not QVFR): the GPU's busy share
         gpu.detail = lang::trf(L"{percent}% busy", {{L"percent", format(L"%.0f", in.gpuBusyPercent)}});
@@ -331,7 +349,11 @@ std::vector<OsdRow> osd_rows(const OsdInput& in, const OsdSummary& s) {
             std::wstring who =
                 in.cpuBusiestIsRender ? std::wstring(lang::tr(L"render")) : in.cpuBusiestName.substr(0, 12);
             r.value = format(L"%.0f%%", in.cpuBusiestPercent) + (who.empty() ? L"" : L" · " + who);
-            r.tone = in.cpuBusiestPercent >= 95 ? OsdTone::Bad : in.cpuBusiestPercent >= 85 ? OsdTone::Warn : OsdTone::Good;
+            // Off the frame's path (the display paced the frame): grey, it holds nothing up however busy.
+            r.tone = !s.cpuThreadOnPath           ? OsdTone::Neutral
+                     : in.cpuBusiestPercent >= 95 ? OsdTone::Bad
+                     : in.cpuBusiestPercent >= 85 ? OsdTone::Warn
+                                                  : OsdTone::Good;
         }
         rows.push_back(r);
     }
@@ -393,7 +415,7 @@ std::wstring osd_menu_line(const OsdSummary& s, bool& bad) {
     bad = false;
     if (s.fps <= 0)
         return L"";
-    const double cpu = std::max(s.cpuMs, s.cpuThreadMs);
+    const double cpu = s.cpuFrameMs;
     std::wstring line;
     const auto ms = [](double v) {
         wchar_t text[32];

@@ -125,6 +125,12 @@ struct OsdSummary {
     // CPU: the render thread's work per frame (wall time), what of it ran and what was blocked, the busiest
     // ACE thread's time per frame (its share of a core times the frame time), and xrWaitFrame's hold.
     double cpuMs = -1, cpuBusyMs = -1, cpuBlockedMs = -1, cpuThreadMs = -1, waitMs = -1;
+    // Whether the busiest thread can be on the frame's path: its time and xrWaitFrame's hold fit in the frame together.
+    // When they don't, it ran beside the frame (a spinner, such as one that only shows up online, reads as the whole
+    // frame). True when either is unknown, or it is the render thread. The CPU tile, menu line and headroom take
+    // cpuFrameMs: the render thread's work, or the busiest thread's time when that is longer and on the frame's path.
+    bool cpuThreadOnPath = true;
+    double cpuFrameMs = -1;
     // GPU: the whole GPU's time per ACE frame (its busy share times the frame time; ACE's queue time when
     // the busy share is unknown), and its parts: ACE's queue, frame generation, the layer's composition, the rest
     // (the runtime's compositor, other apps). -1: unknown.

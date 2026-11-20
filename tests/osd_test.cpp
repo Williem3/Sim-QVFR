@@ -254,8 +254,34 @@ int SIM_QVFR_TEST_MAIN() {
                   close_to(s.cpuThreadMs, 0.6 * 22.222, 0.01) && close_to(s.waitMs, 9.7, 0.05) &&
                   row(rows, L"Render thread")->value == L"9.0 busy · 3.5 blocked",
               "the render thread: 12.5 ms of work, 9 running and 3.5 blocked; the busiest thread 60% of the frame");
-        check(close_to(s.cpuHeadroom, (22.222 - 0.6 * 22.222) / 22.222 * 100, 0.1),
-              "CPU headroom from the busier of the render thread's work and the busiest thread");
+        check(s.cpuThreadOnPath && close_to(s.cpuFrameMs, 0.6 * 22.222, 0.01) &&
+                  close_to(s.cpuHeadroom, (22.222 - 0.6 * 22.222) / 22.222 * 100, 0.1),
+              "the thread's 13.3 ms and the 9.7 ms hold fit in the frame: on its path, the headroom from the busier");
+    }
+    {
+        // Not held in xrWaitFrame (the frame waits on ACE's own threads): the busiest thread counts when longer.
+        const OsdSummary s = osd_summary(measured(22.222, 9, 12.5, 0.2, 70, 80));
+        check(s.cpuThreadOnPath && close_to(s.cpuFrameMs, 0.8 * 22.222, 0.01) &&
+                  close_to(s.cpuHeadroom, (22.222 - 0.8 * 22.222) / 22.222 * 100, 0.1),
+              "not held: CPU headroom from the busier of the render thread's work and the busiest thread");
+        // 2x frame generation: a thread on the path at 95% of a 22.2 ms frame leaves a 1.1 ms hold, still CPU bound.
+        const OsdSummary fg = osd_summary(measured(22.222, 4, 5, 1.2, 70, 95));
+        check(fg.cpuThreadOnPath && fg.bound == OsdBound::Cpu && close_to(fg.cpuFrameMs, 0.95 * 22.222, 0.01),
+              "frame generation: a thread at 95% with a 1.2 ms hold is on the path, CPU bound");
+        // 90 Hz: a thread on the path at 85% (9.4 ms) leaves a 1.7 ms hold; its time sets the headroom, its row yellow.
+        OsdInput at90 = measured(11.111, 4, 5, 1.7, 60, 85);
+        at90.fg = OsdFg::Off;
+        at90.fgMultiplier = 1;
+        const OsdSummary s90 = osd_summary(at90);
+        check(s90.cpuThreadOnPath && close_to(s90.cpuFrameMs, 0.85 * 11.111, 0.01) &&
+                  row(osd_rows(at90, s90), L"Busiest game thread")->tone == OsdTone::Warn,
+              "90 Hz: a thread at 85% with a 1.7 ms hold is on the path, 15% headroom, its row yellow");
+        OsdInput unknown = measured(22.222, 9, 12.5, -1, 70, 80);
+        check(osd_summary(unknown).cpuThreadOnPath && close_to(osd_summary(unknown).cpuFrameMs, 0.8 * 22.222, 0.01),
+              "xrWaitFrame's hold unknown: the busiest thread counts, as before");
+        OsdInput render = measured(22.222, 9, 12.5, 9.7, 70, 80);
+        render.cpuBusiestIsRender = true;
+        check(osd_summary(render).cpuThreadOnPath, "the render thread as the busiest is always on the frame's path");
     }
     {
         // A D3D11 game (LMU): no queue timestamps, so the game's part is its process's share of the GPU, the layer's
@@ -304,8 +330,44 @@ int SIM_QVFR_TEST_MAIN() {
     {
         check(osd_summary(measured(26, 9, 25.5, 0.3, 80, 60)).bound == OsdBound::Cpu,
               "over budget, barely held in xrWaitFrame, the GPU not full: CPU bound");
-        check(osd_summary(measured(22.222, 9, 12, 10, 70, 97)).bound == OsdBound::Cpu,
-              "a thread at a full core: CPU bound, whatever the render thread shows");
+        check(osd_summary(measured(22.222, 9, 12, 0.3, 70, 97)).bound == OsdBound::Cpu,
+              "a thread at a full core with the render thread not held: CPU bound, whatever the render thread shows");
+        // The online report (2026-11): one thread at 96% of a core, frames on time, ~10 ms per frame in xrWaitFrame.
+        // A spinner: not CPU bound, and the CPU tile the render thread's work, not 96% of the frame.
+        const OsdInput spinner = measured(22.222, 4, 5, 10, 70, 96);
+        const OsdSummary sp = osd_summary(spinner);
+        check(sp.bound == OsdBound::None && !sp.cpuThreadOnPath && close_to(sp.cpuFrameMs, 5, 0.05) &&
+                  osd_tiles(spinner, sp)[2].value == L"5.0" && row(osd_rows(spinner, sp), L"Busiest game thread")->tone ==
+                                                                   OsdTone::Neutral,
+              "a spinner at 96% while the display paces the frame: neither, CPU 5.0 ms, its row grey");
+        bool bad = false;
+        check(osd_menu_line(sp, bad).find(L"CPU 5.0 ms") != std::wstring::npos, "the menu line's CPU skips the spinner too");
+        // Half rate (Varjo, SteamVR's motion smoothing) at 90 Hz: a game thread needs 12.2 ms a frame, more than the
+        // 11.1 ms budget, so the runtime runs the game every other refresh (22.2 ms) and holds it 9 ms in xrWaitFrame.
+        // The thread is at 55% of a core, far from full, yet it is what makes the frames late: CPU bound.
+        OsdInput half = measured(22.222, 8, 9, 9, 50, 55);
+        half.fg = OsdFg::Off;
+        half.fgMultiplier = 1;
+        const OsdSummary hs = osd_summary(half);
+        check(close_to(hs.budgetMs, 11.111, 0.01) && hs.cpuThreadOnPath && hs.bound == OsdBound::Cpu &&
+                  close_to(hs.cpuFrameMs, 0.55 * 22.222, 0.01) && hs.cpuHeadroom < 0,
+              "half rate with a thread needing more than a budget per frame: CPU bound, its time counted, over");
+        // The same half rate with every thread well within a budget: the runtime's own half rate, pacing.
+        OsdInput halfPaced = half;
+        halfPaced.cpuBusiestPercent = 30;
+        for (OsdFrame& f : halfPaced.frames)
+            f.waitMs = 14;
+        check(osd_summary(halfPaced).bound == OsdBound::Pacing, "half rate with no thread over a budget: pacing");
+        // A spinner while frames run late for another reason (half rate, the GPU at 88%): it doesn't fit beside the
+        // hold, so it is off the path and the verdict is pacing, not CPU.
+        OsdInput halfSpinner = half;
+        halfSpinner.gpuBusyPercent = 88;
+        halfSpinner.cpuBusiestPercent = 96;
+        for (OsdFrame& f : halfSpinner.frames)
+            f.waitMs = 10;
+        const OsdSummary hsp = osd_summary(halfSpinner);
+        check(!hsp.cpuThreadOnPath && hsp.bound == OsdBound::Pacing && close_to(hsp.cpuFrameMs, 9, 0.05),
+              "a spinner during half rate: off the path, pacing, the CPU the render thread's work");
         const OsdInput paced = measured(26, 9, 12, 13, 80, 60);
         check(osd_summary(paced).bound == OsdBound::Pacing && osd_rows(paced, osd_summary(paced))[1].value == L"Pacing",
               "over budget, held in xrWaitFrame, neither processor full: pacing");
@@ -486,7 +548,7 @@ int SIM_QVFR_TEST_MAIN() {
         s.fps = 90;
         s.budgetMs = 11.1;
         s.gpuMs = 9.8;
-        s.cpuMs = 7.1;
+        s.cpuMs = s.cpuFrameMs = 7.1;
         bool bad = true;
         check(osd_menu_line(s, bad) == L"GPU 9.8 ms · CPU 7.1 ms · 1.3 ms left · 0% missed" && !bad,
               "menu line: the times and the headroom");

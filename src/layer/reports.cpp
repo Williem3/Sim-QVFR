@@ -165,9 +165,9 @@ void report_load(double frameMs) {
     if (osd_shown(s)) {
         static const char* const kBounds[] = {"unknown", "neither", "CPU", "GPU", "pacing"};
         std::snprintf(shown, sizeof(shown),
-                      "; overlay: CPU %.1f ms (%.0f%% headroom), GPU %.1f ms%s (%.0f%% headroom), limited by %s",
-                      std::max(s.cpuMs, s.cpuThreadMs), s.cpuHeadroom, s.gpuMs, s.gpuWhole ? " all work" : "", s.gpuHeadroom,
-                      kBounds[static_cast<int>(s.bound)]);
+                      "; overlay: CPU %.1f ms (%.0f%% headroom%s), GPU %.1f ms%s (%.0f%% headroom), limited by %s",
+                      s.cpuFrameMs, s.cpuHeadroom, s.cpuThreadOnPath ? "" : ", busiest thread off the frame's path",
+                      s.gpuMs, s.gpuWhole ? " all work" : "", s.gpuHeadroom, kBounds[static_cast<int>(s.bound)]);
     }
     logf("views4 load: %s; %s%s (%d and %d samples)", gpuText, cpuText, shown, gpuSamples, cpuSamples);
     // Every busy thread, not only the busiest: a share of one core each (a thread near 100% limits the frame
