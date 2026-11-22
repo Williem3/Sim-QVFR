@@ -13,9 +13,12 @@ bool overlay_target(UINT n, ID3D11RenderTargetView* const* rtvs) {
     return r && r.Get() == g.eyeFinal[g.pass & 1].Get();
 }
 
-// DLAA: which depth target a pass's render targets are drawn with (inside the tracked passes only: the views are held).
+// DLAA and night car lighting: which depth target a pass's render targets are drawn with (inside the tracked passes
+// only: the views are held). The relight reads it too, DLSS on or off (it was DLSS's alone: night cars did nothing
+// without DLSS, 2026-11-22).
 void note_scene_bind(UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv) {
-    if (!dsv || !n || n == D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL || !rtvs || !rtvs[0] || !simqvfr::dlss_wanted())
+    if (!dsv || !n || n == D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL || !rtvs || !rtvs[0] ||
+        !(simqvfr::dlss_wanted() || g.carLightOn))
         return;
     for (State::SceneBind& b : g.sceneBinds)
         if (b.rtv.Get() == rtvs[0]) {
