@@ -280,6 +280,7 @@ simqvfr::Views4Frame record{};
 bool haveRecord = false;
 uint64_t recordFrame = ~0ull;  // the frame the record and the focus finals are of; the atlas takes each once
 uint64_t atlasTaken = ~0ull;
+ComPtr<ID3D11Texture2D> focusSource[2];  // where each focus view's final image is (its region at focus_x0(e))
 ComPtr<ID3D11Texture2D> atlas;
 int cell[2] = {0, 0};
 unsigned long long atlasFrames = 0, atlasRefused = 0;
@@ -2400,10 +2401,19 @@ void build_value_map() {
                 }),
                 v.end());
     };
-    // An eye value of exactly 1 isn't the eye's geometry alone: a buffer holding 1.0 as a weight or a flag was
-    // rewritten to the focus view's value for the eighth level's (h8 - 0.5) / bh8, which is exactly 1 for ACC's eye at
-    // a 30% periphery (2026-11-23 capture: every reflection capture 1% darker in the focus views). Not mapped.
-    all.erase(std::remove_if(all.begin(), all.end(), [](const auto& e) { return std::fabs(e.first - 1.0) < 1e-7; }),
+    // Round eye values aren't the eye's geometry alone: ACC's buffers hold 1, 2, 0.5 as weights, flags and transform
+    // rows. With the eye at a 30% periphery the eighth level's (h8 - 0.5) / bh8 is exactly 1 and the half level's
+    // bw/2 : w/2 exactly 2, so every 1.0 and 2.0 was rewritten to the focus view's value (2026-11-23 captures: reflection
+    // captures 1% darker; the cars' AO volumes, their transform rows' w at 0.99, drawn as black wedges on the cage).
+    // Exact small integers (to 16) and 0.5, 0.25, 0.125 are not mapped.
+    all.erase(std::remove_if(all.begin(), all.end(),
+                             [](const auto& e) {
+                                 const double v = e.first;
+                                 const bool integer = v <= 16 && std::fabs(v - std::round(v)) < 1e-7 * std::max(1.0, v);
+                                 const bool fraction = std::fabs(v - 0.5) < 1e-9 || std::fabs(v - 0.25) < 1e-9 ||
+                                                       std::fabs(v - 0.125) < 1e-9;
+                                 return integer || fraction;
+                             }),
               all.end());
     clean(all);
     clean(px);
@@ -4238,18 +4248,17 @@ void eye_size_tone_made(int e, ID3D11RenderTargetView* twin) {
     t->GetDesc(&d);
     if (d.Width < static_cast<UINT>(pair_width()) || d.Height < static_cast<UINT>(focusH))
         return;
-    if (focusFinal.Get() != t.Get()) {
-        focusFinal = t;
-        focusFinalRtv.Reset();
-        focusFinalSrv.Reset();
-        focusFinalFormat = d.Format;
-        if (eyeSizeToneLogged++ < 2)
-            simqvfr::logf("acc api focus: the eye's tone mapping drawn at its own size (no DLSS): the focus pair's final image "
-                          "is its twin %ux%u (format %d)", d.Width, d.Height, static_cast<int>(d.Format));
+    // Each eye's own: ACC tone-maps the two eyes into two targets (2026-11-23 15:45 run: the left focus view grey, its
+    // half of the right eye's twin never written, when one image was taken for both).
+    if (focusSource[e].Get() != t.Get()) {
+        focusSource[e] = t;
+        if (eyeSizeToneLogged++ < 4)
+            simqvfr::logf("acc api focus: eye %d's tone mapping drawn at its own size (no DLSS): its focus view's final image "
+                          "is in the twin %ux%u (format %d)", e, d.Width, d.Height, static_cast<int>(d.Format));
     }
     toneMade[e] = fs.frame;
-    if (dumpNow && e == 1)
-        dump_texture(focusFinal.Get(), "focus-final");
+    if (dumpNow)
+        dump_texture(t.Get(), "focus-final-" + std::to_string(e));
     if (toneMade[0] == fs.frame && toneMade[1] == fs.frame && warmFrames == 0 && (fs.abSkip == 0 || fs.abSkip == 9))
         store_record();
 }
@@ -4503,6 +4512,7 @@ bool reissue_tone(ID3D11DeviceContext* context, const hooks::DrawCall& call, int
         tone_gate(e);
     }
     if (config.composed) {  // the layer composes: this eye's focus final made; with both, the frame's record
+        focusSource[e] = focusFinal;
         if (dumpNow && e == 1) {
             dump_texture(focusFinal.Get(), "focus-final");
             dump_texture(eyeFinal, "eye-final");
@@ -5544,11 +5554,11 @@ ID3D11Texture2D* api_focus_atlas(ID3D11Texture2D* const (&eyesIn)[2], const XrRe
         return refuse_atlas("no focus views this frame");
     if (GetCurrentThreadId() != renderThread)
         return refuse_atlas("xrEndFrame is not on the thread ACC draws on");
-    if (!eyesIn[0] || !eyesIn[1] || !focusFinal)
+    if (!eyesIn[0] || !eyesIn[1] || !focusSource[0] || !focusSource[1])
         return nullptr;
     D3D11_TEXTURE2D_DESC ed{}, fd{};
     eyesIn[0]->GetDesc(&ed);
-    focusFinal->GetDesc(&fd);
+    focusSource[0]->GetDesc(&fd);
     if (typeless_of(ed.Format) != typeless_of(fd.Format) || ed.SampleDesc.Count != 1)
         return refuse_atlas("the eyes' and the focus views' images don't copy into one texture");
     int eyeW = 0, eyeH = 0;
@@ -5585,7 +5595,7 @@ ID3D11Texture2D* api_focus_atlas(ID3D11Texture2D* const (&eyesIn)[2], const XrRe
         context1->CopySubresourceRegion(atlas.Get(), 0, static_cast<UINT>(e * cw), 0, 0, eyesIn[e], 0, &eyeBox);
         const D3D11_BOX focusBox = {static_cast<UINT>(focus_x0(e)), 0, 0, static_cast<UINT>(focus_x0(e) + focusW),
                                     static_cast<UINT>(focusH), 1};
-        context1->CopySubresourceRegion(atlas.Get(), 0, static_cast<UINT>(e * cw), static_cast<UINT>(ch), 0, focusFinal.Get(), 0,
+        context1->CopySubresourceRegion(atlas.Get(), 0, static_cast<UINT>(e * cw), static_cast<UINT>(ch), 0, focusSource[e].Get(), 0,
                                         &focusBox);
         const float aw = 2.0f * cw, ah = 2.0f * ch;
         const float outer[4] = {e * cw / aw, 0.0f, r.extent.width / aw, r.extent.height / ah};
@@ -5937,6 +5947,8 @@ void api_focus_stop() {
     toneRectangleLogged = -1;
     focusFinalSrv.Reset();
     atlas.Reset();
+    focusSource[0].Reset();
+    focusSource[1].Reset();
     cell[0] = cell[1] = 0;
     haveRecord = false;
     recordFrame = atlasTaken = ~0ull;

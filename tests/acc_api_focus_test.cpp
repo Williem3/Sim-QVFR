@@ -545,15 +545,17 @@ int SIM_QVFR_TEST_MAIN() {
     bool recorded = false;
     // Round 2: ACC without DLSS: no upscale, its tone mapping at the eye's size into an 8-bit eye-size target, a 3D
     // colour table among its inputs; drawn again for the focus views by the per-eye passes, and that twin composed.
-    ComPtr<ID3D11Texture2D> eyeToneTex, lutTex;
-    ComPtr<ID3D11RenderTargetView> eyeToneRtv;
+    ComPtr<ID3D11Texture2D> eyeToneTex[2], lutTex;  // one target per eye, as ACC tone-maps them
+    ComPtr<ID3D11RenderTargetView> eyeToneRtv[2];
     ComPtr<ID3D11ShaderResourceView> lutSrv;
     {
         const D3D11_TEXTURE2D_DESC toneDesc = {static_cast<UINT>(bw), static_cast<UINT>(bh), 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM,
                                                {1, 0}, D3D11_USAGE_DEFAULT,
                                                D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0};
-        device->CreateTexture2D(&toneDesc, nullptr, &eyeToneTex);
-        device->CreateRenderTargetView(eyeToneTex.Get(), nullptr, &eyeToneRtv);
+        for (int e = 0; e < 2; ++e) {
+            device->CreateTexture2D(&toneDesc, nullptr, &eyeToneTex[e]);
+            device->CreateRenderTargetView(eyeToneTex[e].Get(), nullptr, &eyeToneRtv[e]);
+        }
         const uint32_t lut[8] = {0xff000000u, 0xff0000ffu, 0xff00ff00u, 0xff00ffffu, 0xffff0000u, 0xffff00ffu, 0xffffff00u, 0xffffffffu};
         const D3D11_TEXTURE3D_DESC ld = {2, 2, 2, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
         const D3D11_SUBRESOURCE_DATA li = {lut, 8, 16};
@@ -563,6 +565,7 @@ int SIM_QVFR_TEST_MAIN() {
     }
     int atlases2 = 0;
     float lastUv2[4][4] = {};
+    ID3D11Texture2D* lastAtlas2 = nullptr;
     for (int round = 0; round < 3; ++round) {
     if (round == 1) {
         t0 = acc::api_focus_totals();
@@ -846,7 +849,7 @@ int SIM_QVFR_TEST_MAIN() {
             rect(w, h, w, h, e == 0 ? 0.0f : w + 2, bw, bh);
             ID3D11ShaderResourceView* table = lutSrv.Get();
             context->PSSetShaderResources(2, 1, &table);
-            pass(eyeToneRtv.Get(), e == 0 ? 0.0f : w + 2, w, h, tonePs.Get(), gbufferSrv[0].Get(), gbufferSrv[0].Get());
+            pass(eyeToneRtv[e].Get(), e == 0 ? 0.0f : w + 2, w, h, tonePs.Get(), gbufferSrv[0].Get(), gbufferSrv[0].Get());
             ID3D11ShaderResourceView* noTable = nullptr;
             context->PSSetShaderResources(2, 1, &noTable);
         }
@@ -875,13 +878,14 @@ int SIM_QVFR_TEST_MAIN() {
             recorded = acc::api_focus_record(lastRecord);
         }
         if (round == 2) {  // xrEndFrame without DLSS: the eyes' final images are eye-size
-            ID3D11Texture2D* const eyeImages[2] = {eyeToneTex.Get(), eyeToneTex.Get()};
+            ID3D11Texture2D* const eyeImages[2] = {eyeToneTex[0].Get(), eyeToneTex[1].Get()};
             const XrRect2Di rects[2] = {{{0, 0}, {static_cast<int32_t>(w), static_cast<int32_t>(h)}},
                                         {{static_cast<int32_t>(w) + 2, 0}, {static_cast<int32_t>(w), static_cast<int32_t>(h)}}};
             float uv[4][4] = {};
-            if (acc::api_focus_atlas(eyeImages, rects, uv)) {
+            if (ID3D11Texture2D* a = acc::api_focus_atlas(eyeImages, rects, uv)) {
                 ++atlases2;
                 std::memcpy(lastUv2, uv, sizeof(uv));
+                lastAtlas2 = a;
             }
             recorded = acc::api_focus_record(lastRecord);
         }
@@ -1074,6 +1078,39 @@ int SIM_QVFR_TEST_MAIN() {
             check(atlases2 >= 3 && std::fabs(lastUv2[3][0] - 128 / aw2) < 1e-5f && std::fabs(lastUv2[3][1] - 96 / ah2) < 1e-5f &&
                       std::fabs(lastUv2[3][2] - 78 / aw2) < 1e-5f,
                   what);
+            // Both focus views hold an image (each eye tone-mapped into its own target: one taken for both left the
+            // left focus view empty, 2026-11-23).
+            double mean[2] = {0, 0};
+            if (lastAtlas2) {
+                D3D11_TEXTURE2D_DESC ad{};
+                lastAtlas2->GetDesc(&ad);
+                ad.Usage = D3D11_USAGE_STAGING;
+                ad.BindFlags = 0;
+                ad.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                ComPtr<ID3D11Texture2D> st;
+                D3D11_MAPPED_SUBRESOURCE am{};
+                if (SUCCEEDED(device->CreateTexture2D(&ad, nullptr, &st))) {
+                    context->CopyResource(st.Get(), lastAtlas2);
+                    if (SUCCEEDED(context->Map(st.Get(), 0, D3D11_MAP_READ, 0, &am))) {
+                        for (int e = 0; e < 2; ++e) {
+                            const int x0 = static_cast<int>(lastUv2[e + 2][0] * ad.Width), y0 = static_cast<int>(lastUv2[e + 2][1] * ad.Height);
+                            double sum = 0;
+                            int count = 0;
+                            for (int y = y0; y < y0 + 60; y += 3)
+                                for (int x = x0; x < x0 + 78; x += 3) {
+                                    const uint8_t* p = static_cast<const uint8_t*>(am.pData) + y * am.RowPitch + x * 4;
+                                    sum += p[0] + p[1] + p[2];
+                                    ++count;
+                                }
+                            mean[e] = count ? sum / count : 0;
+                        }
+                        context->Unmap(st.Get(), 0);
+                    }
+                }
+            }
+            std::snprintf(what, sizeof(what), "without DLSS, each focus view's final image from its own eye's target: mean "
+                          "r+g+b %.1f (left) and %.1f (right) in the atlas", mean[0], mean[1]);
+            check(mean[0] > 20 && mean[1] > 20, what);
         }
         bool inside = recorded;
         for (int e = 0; e < 2 && inside; ++e)
