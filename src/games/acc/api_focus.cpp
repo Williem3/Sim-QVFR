@@ -21,6 +21,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "../../dev_build.h"
 #include "../../engine/context_hooks.h"
 #include "../../engine/d3d11_section_timer.h"
 #include "../../engine/d3d11_state_guard.h"
@@ -1292,6 +1293,77 @@ std::wstring captures_path(const std::wstring& name) {
     return (dir / name).wstring();
 }
 
+// ---- The DLAA dump (development builds only: Ctrl+Alt+D) ------------------------------------------------------------
+// RenderDoc can't replay NGX (2026-11-23: the focus DLAA output, and ACC's whole post chain, replay black), so a frame's
+// DLAA inputs and output are saved from the live frame instead, when the user presses the key: the next frame's focus
+// colour, depth, velocity and the vectors we made, each focus view's DLAA output, the eye's own DLSS output, both final
+// images and the atlas, as DDS (logs\captures\acc-dump-<frame>-<name>.dds, rows packed: tools\dds_read.py), and each
+// focus view's jitter and box in the log. Nothing is ever saved without the key.
+bool dumpArmed = false, dumpNow = false, dumpKeyDown = false;
+unsigned dumpsTaken = 0;
+uint64_t dumpFrame = 0;  // the frame being dumped
+
+UINT format_bytes(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_FLOAT: return 16;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM:
+        case DXGI_FORMAT_R32G32_TYPELESS: case DXGI_FORMAT_R32G32_FLOAT: case DXGI_FORMAT_R32G8X24_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+            return 8;
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R11G11B10_FLOAT:
+        case DXGI_FORMAT_R16G16_TYPELESS: case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R16G16_UNORM:
+        case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_D32_FLOAT: case DXGI_FORMAT_R24G8_TYPELESS:
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:
+            return 4;
+        case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R16_UNORM: return 2;
+        case DXGI_FORMAT_R8_TYPELESS: case DXGI_FORMAT_R8_UNORM: return 1;
+        default: return 0;
+    }
+}
+
+bool read_back(ID3D11Texture2D* tex, const D3D11_BOX* box, Readback& out);
+
+// `tex` (all of it) to logs\captures\acc-dump-<frame>-<name>.dds, this frame being dumped.
+void dump_texture(ID3D11Texture2D* tex, const std::string& name) {
+    if (!dumpNow || !tex)
+        return;
+    Readback r;
+    D3D11_TEXTURE2D_DESC d{};
+    tex->GetDesc(&d);
+    const UINT bpp = format_bytes(d.Format);
+    if (!bpp || d.SampleDesc.Count != 1 || !read_back(tex, nullptr, r)) {
+        simqvfr::logf("acc api focus: dump: %s not saved (format %d, %u samples)", name.c_str(), static_cast<int>(d.Format),
+                      d.SampleDesc.Count);
+        return;
+    }
+    const std::wstring path = captures_path(L"acc-dump-" + std::to_wstring(dumpFrame) + L"-" +
+                                            std::wstring(name.begin(), name.end()) + L".dds");
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"wb") || !f)
+        return;
+    uint32_t h[32] = {};
+    h[0] = 124;                       // dwSize
+    h[1] = 0x1 | 0x2 | 0x4 | 0x1000 | 0x8;  // caps, height, width, pixel format, pitch
+    h[2] = r.height;
+    h[3] = r.width;
+    h[4] = r.width * bpp;             // the rows as written: packed
+    h[18] = 32;                       // DDS_PIXELFORMAT size
+    h[19] = 0x4;                      // its FourCC
+    h[20] = 0x30315844;               // 'DX10'
+    h[26] = 0x1000;                   // caps: a texture
+    const uint32_t dx10[5] = {static_cast<uint32_t>(d.Format), 3, 0, 1, 0};  // format, 2D, -, array 1, -
+    std::fwrite("DDS ", 1, 4, f);
+    std::fwrite(h, 4, 31, f);
+    std::fwrite(dx10, 4, 5, f);
+    for (UINT y = 0; y < r.height; ++y)
+        std::fwrite(r.bytes.data() + static_cast<size_t>(y) * r.rowPitch, 1, static_cast<size_t>(r.width) * bpp, f);
+    std::fclose(f);
+    simqvfr::logf("acc api focus: dump: %s %ux%u (format %d) in %ls", name.c_str(), r.width, r.height,
+                  static_cast<int>(d.Format), path.c_str());
+}
+
 // Three panels: the focus view | the eye at the same points | where they disagree.
 template <typename Pixel>
 void save_panels(const std::wstring& name, const char* what, double agree, Pixel pixel) {
@@ -2441,6 +2513,7 @@ unsigned long long gridRemaps = 0;
 LightGrid lastGrid;  // the last grid remapped (tests)
 
 void focus_to_eye_uv(int e, double& sx, double& sy, double& bx, double& by);
+void eye_size_tone_made(int e, ID3D11RenderTargetView* twin);
 
 // Eye `e`'s NumCulledLightsGrid (the game's view `eyeGrid`, 2 entries a cell) as the focus view's grid of `g.focus`
 // cells: each focus cell takes the eye cell under its centre (the lists themselves, CulledLightDataGrid, are the eye's).
@@ -3053,6 +3126,27 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
     }
     if (bindTargets)
         context->OMSetRenderTargets(static_cast<UINT>(rtTop), rtvs, dsv);
+    // ACC without DLSS (2026-11-23 capture acc_nodlss_frame2329: eyes rendered at the output size): its whole post chain
+    // runs at the eye's size, so the per-eye passes drawn again include its tone mapping, into a twin of the eye's
+    // 8-bit target. That pass (the eye's rectangle, one 8-bit target, no depth, a 3D colour table among its inputs) is
+    // the focus view's final image when the layer composes.
+    if (config.composed && level == 0 && !dsv && rtTop == 1 && rtvs[0] && rtvTwin[0]) {
+        D3D11_RENDER_TARGET_VIEW_DESC td{};
+        rtvs[0]->GetDesc(&td);
+        const DXGI_FORMAT f = td.Format;
+        const bool eightBit = f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+                              f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                              f == DXGI_FORMAT_B8G8R8A8_TYPELESS || f == DXGI_FORMAT_R8G8B8A8_TYPELESS;
+        bool table = false;
+        for (int i = 0; eightBit && i < kSrvSlots && !table; ++i)
+            if (srvs[i]) {
+                D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+                srvs[i]->GetDesc(&sd);
+                table = sd.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE3D;
+            }
+        if (eightBit && table)
+            eye_size_tone_made(e, rtvTwin[0]);
+    }
     release_all(reinterpret_cast<ID3D11View* const*>(srvs), kSrvSlots);
     release_buffers(vs, kSlots);
     release_buffers(ps, kSlots);
@@ -3606,6 +3700,23 @@ void run_focus_dlaa(ID3D11DeviceContext* context) {
         ++totals.dlaaRuns;
         ++windowDlaaRuns;
     }
+    if (dumpNow) {  // what DLAA took and gave (development builds: Ctrl+Alt+D)
+        dump_texture(frameColourTwin.Get(), "focus-colour");
+        dump_texture(twinDepth.Get(), "focus-depth");
+        dump_texture(frameVelocityTwin.Get(), "focus-velocity");
+        for (int e = 0; e < 2; ++e) {
+            dump_texture(focus_dlaa_vectors(e), "focus-vectors-" + std::to_string(e));
+            dump_texture(focus_dlaa_output(e), "focus-dlaa-" + std::to_string(e));
+            const EyeFocus& ef = eyes[e];
+            simqvfr::logf("acc api focus: dump: focus view %d at x %d of the pair (%dx%d): jitter %.4f, %.4f (clip units; "
+                          "%.3f, %.3f focus px), the remap a %.4f b %.4f c %.4f d %.4f, the box's tangents %.4f..%.4f x "
+                          "%.4f..%.4f of the eye's %.4f..%.4f x %.4f..%.4f",
+                          e, focus_x0(e), focusW, focusH, ef.focusJitter[0], ef.focusJitter[1], ef.focusJitter[0] * focusW / 2,
+                          -ef.focusJitter[1] * focusH / 2, ef.now.a, ef.now.b, ef.now.c, ef.now.d, ef.box.focusTan[0],
+                          ef.box.focusTan[1], ef.box.focusTan[2], ef.box.focusTan[3], ef.box.eyeTan[0], ef.box.eyeTan[1],
+                          ef.box.eyeTan[2], ef.box.eyeTan[3]);
+        }
+    }
     windowDlaaMs += qpc_ms() - t0;
 }
 
@@ -4113,6 +4224,35 @@ void store_record() {
     haveRecord = true;
     recordFrame = fs.frame;
 }
+
+unsigned eyeSizeToneLogged = 0;
+// The eye's own tone mapping pass drawn again for eye `e`'s focus view into `twin` (ACC without DLSS): that twin is the
+// focus pair's final image; with both eyes', the frame's record.
+void eye_size_tone_made(int e, ID3D11RenderTargetView* twin) {
+    ComPtr<ID3D11Resource> r;
+    twin->GetResource(&r);
+    ComPtr<ID3D11Texture2D> t;
+    if (!r || FAILED(r.As(&t)))
+        return;
+    D3D11_TEXTURE2D_DESC d{};
+    t->GetDesc(&d);
+    if (d.Width < static_cast<UINT>(pair_width()) || d.Height < static_cast<UINT>(focusH))
+        return;
+    if (focusFinal.Get() != t.Get()) {
+        focusFinal = t;
+        focusFinalRtv.Reset();
+        focusFinalSrv.Reset();
+        focusFinalFormat = d.Format;
+        if (eyeSizeToneLogged++ < 2)
+            simqvfr::logf("acc api focus: the eye's tone mapping drawn at its own size (no DLSS): the focus pair's final image "
+                          "is its twin %ux%u (format %d)", d.Width, d.Height, static_cast<int>(d.Format));
+    }
+    toneMade[e] = fs.frame;
+    if (dumpNow && e == 1)
+        dump_texture(focusFinal.Get(), "focus-final");
+    if (toneMade[0] == fs.frame && toneMade[1] == fs.frame && warmFrames == 0 && (fs.abSkip == 0 || fs.abSkip == 9))
+        store_record();
+}
 ComPtr<ID3D11Texture2D> virtualColour;
 ComPtr<ID3D11ShaderResourceView> virtualColourSrv;
 
@@ -4135,6 +4275,8 @@ bool reissue_tone(ID3D11DeviceContext* context, const hooks::DrawCall& call, int
     D3D11_TEXTURE2D_DESC cd{};
     if (!colour)
         return false;
+    if (dumpNow)
+        dump_texture(colour, "eye-dlss-" + std::to_string(e));  // the game's own upscaled colour (its DLSS output)
     colour->GetDesc(&cd);
     // As tall as the output or a few rows taller (UE rounds its upscaled colour's extent up: 1252 for a 1250 output at
     // 30% of a Pimax eye, 2026-11-23; 4168 for 4168 at native).
@@ -4361,6 +4503,10 @@ bool reissue_tone(ID3D11DeviceContext* context, const hooks::DrawCall& call, int
         tone_gate(e);
     }
     if (config.composed) {  // the layer composes: this eye's focus final made; with both, the frame's record
+        if (dumpNow && e == 1) {
+            dump_texture(focusFinal.Get(), "focus-final");
+            dump_texture(eyeFinal, "eye-final");
+        }
         toneMade[e] = fs.frame;
         if (toneMade[0] == fs.frame && toneMade[1] == fs.frame && warmFrames == 0 && (fs.abSkip == 0 || fs.abSkip == 9))
             store_record();
@@ -4533,6 +4679,12 @@ void new_frame_if_needed() {
     frameVelocityTwin.Reset();
     gameVectors.Reset();
     fs.frame = f;
+    dumpNow = dumpArmed;
+    dumpArmed = false;
+    if (dumpNow)
+        dumpFrame = f;
+    if (dumpNow)
+        simqvfr::logf("acc api focus: dump: frame %llu (Ctrl+Alt+D)", static_cast<unsigned long long>(f));
     if (config.abFrames && f < 1200)
         fs.abGroup = -1;  // the menus and the garage before it: in no group
     if (config.abFrames && f >= 1200) {
@@ -5119,7 +5271,10 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
                 ++otherViews;
                 continue;
             }
-            if (bufferSize[0] * bufferSize[1] > eyeBuffer[0] * eyeBuffer[1] + 0.5f) {
+            // A larger pair, or a smaller one met in a base pass draw (3+ targets on its depth: no half-size pass is one),
+            // as when ACC's DLSS goes back on: the eye pair's targets again.
+            const bool other = std::fabs(bufferSize[0] - eyeBuffer[0]) > 0.5f || std::fabs(bufferSize[1] - eyeBuffer[1]) > 0.5f;
+            if (bufferSize[0] * bufferSize[1] > eyeBuffer[0] * eyeBuffer[1] + 0.5f || (other && baseDraw)) {
                 std::memcpy(eyeBuffer, bufferSize, sizeof(eyeBuffer));
                 for (EyeFocus& ef : eyes)
                     ef = EyeFocus{};  // this frame's boxes again, from the eye pair's own Views
@@ -5439,6 +5594,7 @@ ID3D11Texture2D* api_focus_atlas(ID3D11Texture2D* const (&eyesIn)[2], const XrRe
         std::memcpy(uv[e + 2], focus, sizeof(focus));
     }
     atlasTaken = recordFrame;
+    dump_texture(atlas.Get(), "atlas");
     if (atlasFrames++ == 0)
         simqvfr::logf("acc api focus: frame %llu: the first four views handed to the layer's compositor",
                       static_cast<unsigned long long>(recordFrame));
@@ -5551,6 +5707,15 @@ void api_focus_frame_end() {
         return;
     hooks::rescan();
     std::lock_guard guard(mutex);
+    if constexpr (simqvfr::kDevBuild) {  // a diagnostic hotkey: never in a player's build (dev_build.h)
+        const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
+                          (GetAsyncKeyState('D') & 0x8000);
+        if (down && !dumpKeyDown && !dumpArmed && dumpsTaken < 20) {
+            dumpArmed = true;
+            ++dumpsTaken;
+        }
+        dumpKeyDown = down;
+    }
     if (batch.draws) {
         hooks::Bypass through;  // our call on the game's thread, outside an observer
         flush_batch(5);

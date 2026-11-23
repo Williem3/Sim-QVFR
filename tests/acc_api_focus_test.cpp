@@ -543,7 +543,27 @@ int SIM_QVFR_TEST_MAIN() {
     float lastUv[4][4] = {};
     simqvfr::Views4Frame lastRecord{};
     bool recorded = false;
-    for (int round = 0; round < 2; ++round) {
+    // Round 2: ACC without DLSS: no upscale, its tone mapping at the eye's size into an 8-bit eye-size target, a 3D
+    // colour table among its inputs; drawn again for the focus views by the per-eye passes, and that twin composed.
+    ComPtr<ID3D11Texture2D> eyeToneTex, lutTex;
+    ComPtr<ID3D11RenderTargetView> eyeToneRtv;
+    ComPtr<ID3D11ShaderResourceView> lutSrv;
+    {
+        const D3D11_TEXTURE2D_DESC toneDesc = {static_cast<UINT>(bw), static_cast<UINT>(bh), 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM,
+                                               {1, 0}, D3D11_USAGE_DEFAULT,
+                                               D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        device->CreateTexture2D(&toneDesc, nullptr, &eyeToneTex);
+        device->CreateRenderTargetView(eyeToneTex.Get(), nullptr, &eyeToneRtv);
+        const uint32_t lut[8] = {0xff000000u, 0xff0000ffu, 0xff00ff00u, 0xff00ffffu, 0xffff0000u, 0xffff00ffu, 0xffffff00u, 0xffffffffu};
+        const D3D11_TEXTURE3D_DESC ld = {2, 2, 2, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        const D3D11_SUBRESOURCE_DATA li = {lut, 8, 16};
+        ComPtr<ID3D11Texture3D> lut3;
+        device->CreateTexture3D(&ld, &li, &lut3);
+        device->CreateShaderResourceView(lut3.Get(), nullptr, &lutSrv);
+    }
+    int atlases2 = 0;
+    float lastUv2[4][4] = {};
+    for (int round = 0; round < 3; ++round) {
     if (round == 1) {
         t0 = acc::api_focus_totals();
         acc::api_focus_test_set_composed(true);
@@ -819,7 +839,18 @@ int SIM_QVFR_TEST_MAIN() {
             std::memcpy(m.pData, tc, sizeof(tc));
             context->Unmap(toneParams.Get(), 0);
         }
-        for (int e = 0; e < 2; ++e) {
+        for (int e = 0; e < 2 && round == 2; ++e) {  // no DLSS: tone mapping at the eye's size
+            ID3D11Buffer* postCbs[2] = {toneParams.Get(), postRect.Get()};
+            context->VSSetConstantBuffers(0, 2, postCbs);
+            context->PSSetConstantBuffers(0, 2, postCbs);
+            rect(w, h, w, h, e == 0 ? 0.0f : w + 2, bw, bh);
+            ID3D11ShaderResourceView* table = lutSrv.Get();
+            context->PSSetShaderResources(2, 1, &table);
+            pass(eyeToneRtv.Get(), e == 0 ? 0.0f : w + 2, w, h, tonePs.Get(), gbufferSrv[0].Get(), gbufferSrv[0].Get());
+            ID3D11ShaderResourceView* noTable = nullptr;
+            context->PSSetShaderResources(2, 1, &noTable);
+        }
+        for (int e = 0; e < 2 && round < 2; ++e) {
             ID3D11Buffer* postCbs[2] = {toneParams.Get(), postRect.Get()};
             context->VSSetConstantBuffers(0, 2, postCbs);
             context->PSSetConstantBuffers(0, 2, postCbs);
@@ -840,6 +871,17 @@ int SIM_QVFR_TEST_MAIN() {
             if (acc::api_focus_atlas(eyeImages, rects, uv)) {
                 ++atlases;
                 std::memcpy(lastUv, uv, sizeof(uv));
+            }
+            recorded = acc::api_focus_record(lastRecord);
+        }
+        if (round == 2) {  // xrEndFrame without DLSS: the eyes' final images are eye-size
+            ID3D11Texture2D* const eyeImages[2] = {eyeToneTex.Get(), eyeToneTex.Get()};
+            const XrRect2Di rects[2] = {{{0, 0}, {static_cast<int32_t>(w), static_cast<int32_t>(h)}},
+                                        {{static_cast<int32_t>(w) + 2, 0}, {static_cast<int32_t>(w), static_cast<int32_t>(h)}}};
+            float uv[4][4] = {};
+            if (acc::api_focus_atlas(eyeImages, rects, uv)) {
+                ++atlases2;
+                std::memcpy(lastUv2, uv, sizeof(uv));
             }
             recorded = acc::api_focus_record(lastRecord);
         }
@@ -1023,6 +1065,15 @@ int SIM_QVFR_TEST_MAIN() {
                           "%ux6x2 (cells of %u px): %u of %u cells take the eye cell under their centre (%llu grids made)",
                           dims[0], dims[1], dims[2], 1u << dims[3], dims[4], 1u << dims[5], same, n, t1.gridRemaps);
             check(made && n > 0 && same * 100 >= n * 97 && dims[4] == kGx && t1.gridRemaps >= 4, what);
+        }
+        {
+            const float aw2 = 2 * std::max(128.0f, 78.0f), ah2 = 2 * std::max(96.0f, 60.0f);
+            std::snprintf(what, sizeof(what), "without DLSS (the tone pass at the eye's size, drawn again for the focus views): "
+                          "the atlas in %d of 5 frames, the right focus view at %.3f, %.3f, %.3f x %.3f of it", atlases2,
+                          lastUv2[3][0], lastUv2[3][1], lastUv2[3][2], lastUv2[3][3]);
+            check(atlases2 >= 3 && std::fabs(lastUv2[3][0] - 128 / aw2) < 1e-5f && std::fabs(lastUv2[3][1] - 96 / ah2) < 1e-5f &&
+                      std::fabs(lastUv2[3][2] - 78 / aw2) < 1e-5f,
+                  what);
         }
         bool inside = recorded;
         for (int e = 0; e < 2 && inside; ++e)
