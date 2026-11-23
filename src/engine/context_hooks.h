@@ -35,26 +35,24 @@ enum Entry : int {
     kVSSetConstantBuffers1,
     kPSSetConstantBuffers1,
     kUnmap,
-    // ACC's API-level probe (games/acc/api_probe.h): how its constant buffers are filled, its compute passes, the
-    // draws with no instance count to double.
+    // ACC's API-level focus views (games/acc/api_focus.h): how its constant buffers are filled, its compute passes, the
+    // draws with no instance count, its targets' twins cleared with them.
     kMap,
     kUpdateSubresource,
     kDispatch,
     kDispatchIndirect,
     kDrawAuto,
-    // ACC's focus views (games/acc/api_focus.h): its targets' twins cleared with them.
     kClearRenderTargetView,
     kClearDepthStencilView,
     kEntries
 };
 
-// A draw as the game made it: enough to make it again (the instanced and plain forms' arguments in d3d11.h order;
-// the indirect forms' buffer and offset).
+// A draw's arguments, for `draw_replace` (the ones a kind lacks: instances 1, the rest 0).
 struct DrawCall {
+    UINT count = 0, instances = 1, start = 0, startInstance = 0;
+    INT baseVertex = 0;
+    // For `draw_call_after`: which draw, and the indirect forms' buffer and offset (their counts 0).
     Entry entry = kDraw;
-    UINT count = 0, instances = 1, start = 0, startInstance = 0;  // vertex or index count, instance count, first
-                                                                  // vertex or index, first instance
-    INT baseVertex = 0;                                           // the indexed forms'
     ID3D11Buffer* indirect = nullptr;
     UINT indirectOffset = 0;
 };
@@ -64,14 +62,18 @@ struct Observers {
     // D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL: unchanged, not reported).
     void (*targets)(ID3D11DeviceContext* context, UINT count, ID3D11RenderTargetView* const* rtvs,
                     ID3D11DepthStencilView* dsv) = nullptr;
-    // Any draw: which entry, and its vertex or index count and instance count (1 for the plain ones, 0 if indirect or
-    // DrawAuto).
+    // Any draw: which entry, and its vertex or index count and instance count (1 for the plain ones, 0 if indirect).
     void (*draw)(ID3D11DeviceContext* context, Entry entry, UINT count, UINT instances) = nullptr;
     // ExecuteCommandList, before it runs (d3d11 replays the list through the context's own functions: those calls are
     // seen too, inside it).
     void (*execute)(ID3D11DeviceContext* context, ID3D11CommandList* list) = nullptr;
+    // The four direct draws (not the indirect ones), after `draw`: return true when the observer drew in the game's
+    // place (its own calls on the context go straight through); the game's call is then not passed on. `draw_after`
+    // still runs.
+    bool (*draw_replace)(ID3D11DeviceContext* context, Entry entry, const DrawCall& call) = nullptr;
     // After any draw went on (the same arguments as `draw`): to put back what the observer changed before it.
-    void (*draw_after)(ID3D11DeviceContext* context, Entry entry, UINT count, UINT instances) = nullptr;
+    // `start`: Draw's StartVertexLocation (0 for the other draws).
+    void (*draw_after)(ID3D11DeviceContext* context, Entry entry, UINT count, UINT instances, UINT start) = nullptr;
     // RSSetViewports / RSSetScissorRects, as filters: the game's array in `in`; return true to pass `out` (room for
     // D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE entries, `count` of them used) on instead.
     bool (*viewports)(ID3D11DeviceContext* context, UINT count, const D3D11_VIEWPORT* in, D3D11_VIEWPORT* out) = nullptr;
@@ -92,7 +94,8 @@ struct Observers {
                    const void* data, UINT rowPitch, UINT depthPitch) = nullptr;
     // Dispatch (its group counts) and DispatchIndirect (counts 0), before they go on.
     void (*dispatch)(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) = nullptr;
-    // After any draw went on, with all its arguments (to make it again; calls from the observer go straight on).
+    // After any draw went on (DrawAuto included), with all its arguments (to make it again; calls from the observer go
+    // straight on).
     void (*draw_call_after)(ID3D11DeviceContext* context, const DrawCall& call) = nullptr;
     // ClearRenderTargetView / ClearDepthStencilView, before they go on.
     void (*clear_target)(ID3D11DeviceContext* context, ID3D11RenderTargetView* rtv, const FLOAT* color) = nullptr;
@@ -113,7 +116,8 @@ bool install(ID3D11DeviceContext* context, uint32_t wanted, const Observers& obs
 // The entries' current functions hooked if new (the game's thread, between its commands: an xrEndFrame).
 void rescan();
 // Observing stops (session end): the hooks stay in d3d11's code and pass every call straight on. A later install on
-// the same context hooks again only what's new.
+// the same context hooks again only what's new. Calls already inside an observer are waited out (up to 500 ms), so
+// the observers' state may be freed after it returns; not to be called from inside an observer.
 void uninstall();
 Stats stats();
 bool installed();

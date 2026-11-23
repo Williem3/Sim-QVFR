@@ -110,6 +110,27 @@ struct FocusMipBias {
 
 FocusMipBias add_focus_mip_bias(const uint8_t* data, size_t size, const FocusMipBiasOptions& options = {});
 
+// add_own_pixel_loads is for a scene draw's focus view in its eye's pass (the SCS games, 2026-11-22): a pixel shader that
+// reads the target's own lit image and G-buffer at its pixel through a texel it computes from an interpolant: the
+// vertex shader's projected position (x: w, yz: screen 0..1 times w), divided by its w and scaled by constants
+// (normalized_to_texture, viewport_size) into a texel, then `ftoi` and `ld`. With both views drawn in one pass the
+// interpolants are the eye's (NVIDIA's multi-view shares every output but the position), so the focus view's pixels
+// read the eye's corner at the periphery's resolution: ATS's regulatory and warning signs a mosaic in the focus box,
+// following the periphery's size (RenderDoc, ats_signs_frame3536: PS 10395's ld at the eye's texel). The texel those
+// loads want is the pixel being drawn, in either view (the eye's corner and the focus region sit where the targets'
+// own pixels are), so that `ftoi` reads SV_Position.xy instead.
+//
+// Matched strictly: `div rA.ab, vN.ab', vN.c` (an interpolant's two components over a third of the same one), then only
+// `mul`s of rA.ab by other values, then `ftoi rB.xy, rA.ab` whose rB is an `ld`'s coordinate before rB is written again.
+// Anything else touching rA.ab first (an add: a refraction offset) drops the match. Needs SV_Position in the input
+// signature (declared when the shader didn't read it). Everything else stays as the shader had it.
+struct OwnPixelLoads {
+    std::vector<uint8_t> bytecode;  // empty when not converted (`error` says why)
+    std::string error;
+    int loads = 0;  // ftoi coordinates now taken from SV_Position
+};
+OwnPixelLoads add_own_pixel_loads(const uint8_t* data, size_t size);
+
 // add_slot_output is for other cars' motion vectors (docs/recon-lmu.md "stage 3"): a pixel shader that also writes, to
 // render target `reg` (SV_Target1 by default, a uint), the first element of a uint buffer at `srvSlot`: the draw's car
 // part slot, bound per draw by the caller (unbound: 0, none). Everything the shader wrote it still writes.
@@ -118,16 +139,77 @@ FocusMipBias add_focus_mip_bias(const uint8_t* data, size_t size, const FocusMip
 // instruction ld o<reg>.x, l(0, 0, 0, 0), t<srvSlot>.xxxx (an output written once and never again: SM4/5 keep it). The
 // output signature gains SV_Target<reg> (uint, x) after its last element. Refused when the shader already has that
 // output or declares that resource, or isn't a pixel shader.
+//
+// With `normalReg` (LMU's night car lighting, games/lmu/car_light.h): the surface normal the vertex shader handed on also
+// goes to render target `normalReg` (float4: xyz * 0.5 + 0.5, w 1), taken from the .z of the inputs whose semantics are
+// TEXCOORD<normalFirst>, +1, +2 (LMU's tangent frame rows: tangent, binormal, normal as columns; vertex_normal_rows
+// says which vertex shaders write it that way). When the shader lacks those inputs (or doesn't declare their z), the
+// slot alone is added and `normal` stays false.
+//
+// With the normal, `aoResource` (a texture register; ~0u none): the shader's own baked ambient occlusion goes to the
+// normal's w, component `aoComponent` of the first sample of that texture, copied right after it (w is 1 before, so
+// a path that doesn't sample it keeps 1).
 struct SlotOutputOptions {
     uint32_t srvSlot = 127;
     uint32_t reg = 1;
+    uint32_t normalReg = ~0u;  // ~0u: no normal output
+    uint32_t normalFirst = 2;
+    uint32_t aoResource = ~0u;
+    uint32_t aoComponent = 1;
+    // With the normal, `detailReg` (a render target; ~0u none) and `detailResource` (a texture register): the direction
+    // the shader looks its first sample of that texture up with (LMU: the ambient cube map, irradDiffuse, with the
+    // normal its normal maps bent), as it is (any length: a float target), copied right before that sample (its result
+    // may land in the coordinate's register); until then the vertex shader's normal, as it is (a path without the sample
+    // keeps that).
+    uint32_t detailReg = ~0u;
+    uint32_t detailResource = ~0u;
 };
 
 struct SlotOutput {
     std::vector<uint8_t> bytecode;  // empty when not converted (`error` says why)
     std::string error;
+    bool normal = false;  // the normal output was added
+    bool ao = false;      // and the baked ambient occlusion in its w
+    bool detail = false;  // and the bent normal at detailReg
 };
 
 SlotOutput add_slot_output(const uint8_t* data, size_t size, const SlotOutputOptions& options = {});
+
+// A vertex shader that writes a normal's world-space x, y, z into the .z of its outputs TEXCOORD<first>, +1, +2 (one
+// register's x, y, z each: `mov o5.z, r3.x`, `mov o6.z, r3.y`, `mov o7.z, r3.z`), the layout add_slot_output's
+// normal reads. False: another layout, or not a vertex shader.
+bool vertex_normal_rows(const uint8_t* data, size_t size, uint32_t first = 2);
+
+// How many vectors (16 bytes) of the constant buffer in `slot` the shader declares; 0: none, or not a shader. What lies
+// past that in a bound range is not the shader's (a pooled buffer's leftovers).
+uint32_t constant_buffer_vectors(const uint8_t* data, size_t size, uint32_t slot);
+// The rows of constant buffer slot the program reads by a fixed index (bit r % 64 of rows[r / 64], rows below 4096);
+// rows read only through a relative index (an array: cb0[r0.x + 33]) aren't set. False: the program couldn't be read.
+bool constant_buffer_static_rows(const uint8_t* data, size_t size, uint32_t slot, uint64_t (&rows)[64]);
+// The rows of that slot the program reads by a fixed index with three or four distinct components in one operand
+// (cb0[6].xyzx: a colour, a direction), as opposed to a scale pair's .xy / .zw or a single component. ATS's material
+// shaders multiply their albedo by such a tint, which can sit right before the scene's viewport size (the violet flash,
+// 2026-11-22: a white tint taken for normalized_to_texture). False: the program couldn't be read.
+bool constant_buffer_colour_rows(const uint8_t* data, size_t size, uint32_t slot, uint64_t (&rows)[64]);
+
+// add_position_remap is for a full-screen pass drawn again over a region of its screen (the SCS focus view): a vertex
+// shader whose vertex position input v<reg>.xy (0..1 over the screen) reads instead v.xy * s + o, with (s, o) the
+// first vector of constant buffer `cbSlot` (xy: s, zw: o), so everything the shader derives from it (clip position,
+// texture rectangle, screen pixels) is the region's. Only a shader whose every read of v<reg> is one of three shapes is
+// converted, so the caller knows what each derived value is:
+//   - the clip position: mad r, v.x|y, l(2), l(-1) (immediates);
+//   - a rectangle: mad r, v, cb0[k], cb0[k] (one row k: xy offset, zw scale) -> rectRow;
+//   - screen pixels: mul r, v, cb0[s] (one row s: the viewport size) -> sizeRow.
+// Anything else (another use, a relative index, an index range over the input) is refused.
+struct PositionRemapOptions {
+    uint32_t inputRegister = 0;
+    uint32_t cbSlot = 12;
+};
+struct PositionRemap {
+    std::vector<uint8_t> bytecode;  // empty when not converted (`error` says why)
+    std::string error;
+    int rectRow = -1, sizeRow = -1;  // -1: none
+};
+PositionRemap add_position_remap(const uint8_t* data, size_t size, const PositionRemapOptions& options = {});
 
 }  // namespace simqvfr::dxbc

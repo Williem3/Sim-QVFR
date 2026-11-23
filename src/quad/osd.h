@@ -13,15 +13,26 @@ namespace simqvfr {
 
 // Where the card floats ([osd], reloaded live), placed as the settings menu's panel is (settings_menu.h's
 // MenuPlacement, menu_pose): degrees right (yaw) and up (pitch) of straight ahead, and its width in
-// degrees. The default sits above the view's centre, clear of the menu.
+// degrees. The default sits straight ahead, low, beside the menu (its default place, settings_menu.h).
 struct OsdPlacement {
     bool enabled = false;
-    int yaw = 0, pitch = 18, width = 26;
+    int yaw = 0, pitch = -25, width = 19;
     bool operator==(const OsdPlacement&) const = default;
 };
 inline constexpr int kOsdYawMax = 35, kOsdPitchMax = 30, kOsdWidthMin = 12, kOsdWidthMax = 45;
 OsdPlacement read_osd_placement(const wchar_t* ini);
 bool write_osd_placement(const wchar_t* ini, const OsdPlacement& placement);
+
+// The clock ([clock], reloaded live): the local time alone on a small card of its own, placed as the overlay's card
+// (degrees right, up, wide). Off by default; the default place is low on the right, across from the menu's.
+struct ClockPlacement {
+    bool enabled = false;
+    int yaw = 22, pitch = -23, width = 8;
+    bool operator==(const ClockPlacement&) const = default;
+};
+inline constexpr int kClockYawMax = kOsdYawMax, kClockPitchMax = kOsdPitchMax, kClockWidthMin = 4, kClockWidthMax = 20;
+ClockPlacement read_clock_placement(const wchar_t* ini);
+bool write_clock_placement(const wchar_t* ini, const ClockPlacement& placement);
 
 // One of ACE's frames, as the layer sees it: from the previous xrEndFrame to this one; the render
 // thread's span from xrWaitFrame's return to xrEndFrame (its work for the frame: the frame's critical
@@ -32,7 +43,22 @@ struct OsdFrame {
     double cpuMs = -1;   // running, ms (-1: unknown); without workMs, the render thread's CPU over the interval
     double workMs = -1;  // xrWaitFrame's return to xrEndFrame, wall time
     double waitMs = -1;  // in xrWaitFrame
+    // The display refreshes from the previous frame's display time to this one's (osd_refreshes_between): 1 shown on
+    // its refresh, 2 or more the runtime showed a frame again in between. 0: unknown.
+    int refreshes = 0;
+    // A setting that changes the picture or its cost changed just before this frame (the headset menu or the launcher):
+    // the frame graph marks it, so a step's effect lines up with the step.
+    bool changed = false;
 };
+
+// The display refreshes between two frames' display times (xrEndFrame's displayTime, ns) at the display's period
+// (ns): their gap in whole periods. What the headset showed, which the CPU's interval between xrEndFrame calls
+// is not: the runtime takes a frame handed in a little late for its refresh all the same (the next one comes
+// early). 0: unknown (no previous frame, no period, or the same display time again).
+int osd_refreshes_between(int64_t previousNs, int64_t displayNs, int64_t periodNs);
+
+// A frame's refreshes: from the display times when known, else its interval in whole budgets (at least 1).
+int osd_refreshes(const OsdFrame& frame, double budgetMs);
 
 // Frame generation as Cheeky reports it (its snapshot's "fg").
 enum class OsdFg { Off, Starting, On };
@@ -67,6 +93,10 @@ struct OsdInput {
     uint64_t vramUsed = 0, vramBudget = 0;  // bytes, 0: unknown
     OsdMultiView multiView = OsdMultiView::None;
     bool dlss = false;  // DLSS evaluated views since the card was last drawn (said beside the multi-view badge)
+    std::wstring upscaler = L"DLSS";  // what evaluated them: "DLSS", "FSR4", "FSR3.1" (engine/dlss_views.h)
+    // Night car lighting's cost per frame (games/adapter.h qvfr_car_light_costs), -1 unknown: shown in frame
+    // generation's cell while frame generation is off (a game with it has no Cheeky: LMU).
+    double carLightGpuMs = -1, carLightCpuMs = -1;
 };
 
 // What the card takes from Cheeky's runtime snapshot (CheekyRuntime_Snapshot's JSON): whether frame
@@ -91,7 +121,7 @@ struct OsdSummary {
     double shownFps = 0;          // frames the headset shows: with frame generation, generated ones too
     double refreshHz = 0;         // 0: unknown
     double budgetMs = 0;        // 0: unknown
-    double latePercent = 0;     // frames over the budget by more than 5% (each costs frame rate)
+    double missedPercent = 0;   // frames that missed a refresh (osd_refreshes 2 or more: each costs frame rate)
     double jitterMs = 0;        // standard deviation of the frame times
     double frameP90Ms = 0;      // the 90th percentile frame time
     double low1Fps = 0;         // the 1% low: 1000 / the 99th percentile frame time
@@ -107,6 +137,10 @@ struct OsdSummary {
     OsdBound bound = OsdBound::Unknown;
 };
 OsdSummary osd_summary(const OsdInput& input);
+
+// The headset menu's frame line, from what the overlay last showed: "GPU 9.8 ms · CPU 7.1 ms · 1.3 ms left · 0% missed"
+// ("0.8 ms over" past the budget). `bad`: over the budget, or frames missing the headset (the line in red).
+std::wstring osd_menu_line(const OsdSummary& summary, bool& bad);
 
 // The colours of the card's state: macOS's system green, yellow and red, and grey.
 enum class OsdTone { Neutral, Good, Warn, Bad };
@@ -134,17 +168,32 @@ std::vector<OsdRow> osd_rows(const OsdInput& input, const OsdSummary& summary);
 // SMVR (Sim-QVFR's software multi-view) green, Fallback (the focus views in passes of their own again) yellow.
 OsdRow osd_badge(const OsdInput& input);
 
+// One panel pixel for a quad layer: GDI's BGRx `gdi` (sRGB) with `alpha`, as RGBA premultiplied in linear light and
+// encoded sRGB again (the swapchain is _SRGB). Transparent is black: a runtime that blends the layer as premultiplied
+// (OpenXR's default, the layers carry no UNPREMULTIPLIED flag) shows nothing there. Straight alpha with the card's
+// grey left in the clear corners showed that grey on runtimes that blend as premultiplied: square corners over a dark
+// background, rounded over a bright one (2026-11-16).
+uint32_t panel_rgba(uint32_t gdi, uint8_t alpha);
+// A rounded rectangle's coverage (0..1) at pixel (x, y) of a width x height panel with corners of `radius`, antialiased.
+double panel_corner_coverage(int x, int y, int width, int height, int radius);
+
 // The local time on a 12-hour clock ("9:05 PM"), from the hour (0-23) and minute: the card's clock.
 std::wstring osd_clock(int hour, int minute);
 
-// RGBA8 pixels (sRGB, straight alpha), kOsdWidth x kOsdHeight: a rounded translucent card with the
-// `tiles` across the top, a strip graph of the recent frame times (`history`, ms, oldest first)
-// against the budget, then `rows` as a grid of three columns; `badge` (osd_badge) at the right of the CPU tile's label;
+// RGBA8 pixels (sRGB, premultiplied alpha: panel_rgba), kOsdWidth x kOsdHeight: a rounded translucent card with the
+// `tiles` across the top, a strip graph of the recent frames (`history`, oldest first: each bar its frame time against
+// the budget, coloured by its refreshes: green shown on its refresh, yellow one missed, red more), then `rows` as a
+// grid of three columns; `badge` (osd_badge) at the right of the CPU tile's label;
 // `clock` (osd_clock, empty: none) at the graph's right end, which then leaves room for it.
 inline constexpr int kOsdWidth = 1024, kOsdHeight = 496;
-std::vector<uint32_t> draw_osd_panel(const OsdSummary& summary, const std::vector<double>& history,
+std::vector<uint32_t> draw_osd_panel(const OsdSummary& summary, const std::vector<OsdFrame>& history,
                                      const std::vector<OsdTile>& tiles, const std::vector<OsdRow>& rows,
                                      const OsdRow& badge = {}, const std::wstring& clock = {});
+
+// RGBA8 pixels (sRGB, premultiplied alpha), kClockWidth x kClockHeight: the clock's card, rounded all round, `time` (osd_clock) large and
+// white on the overlay card's translucent dark.
+inline constexpr int kClockWidth = 320, kClockHeight = 112;
+std::vector<uint32_t> draw_clock_panel(const std::wstring& time);
 
 // The same card with a notice instead of the numbers: `title` in yellow, then `lines`, each a paragraph
 // (wrapped; the first in white, the rest grey). The layer shows it for a while at the session's start when

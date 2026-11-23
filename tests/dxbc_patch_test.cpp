@@ -23,19 +23,14 @@
 #include <wrl/client.h>
 
 #include "engine/dxbc_patch.h"
+#include "test_util.h"
 
 using Microsoft::WRL::ComPtr;
 namespace dxbc = simqvfr::dxbc;
 
 namespace {
 
-int failures = 0;
 D3D_DRIVER_TYPE driverType = D3D_DRIVER_TYPE_WARP;  // --hardware: this PC's GPU
-
-void check(bool ok, const char* what) {
-    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
-    failures += ok ? 0 : 1;
-}
 
 std::vector<uint8_t> compile(const char* source, const char* profile) {
     ComPtr<ID3DBlob> code, errors;
@@ -662,6 +657,14 @@ void real_shaders(Gpu& g, const char* folder) {
             code.resize(std::fread(code.data(), 1, code.size(), f));
             std::fclose(f);
         }
+        if (const dxbc::PositionRemap pr = dxbc::add_position_remap(code.data(), code.size()); !pr.bytecode.empty()) {
+            ComPtr<ID3D11VertexShader> remapped;
+            const bool made = SUCCEEDED(g.device->CreateVertexShader(pr.bytecode.data(), pr.bytecode.size(), nullptr, &remapped));
+            std::printf("     position remap %s: rectangle row %d, size row %d%s\n", name.c_str(), pr.rectRow, pr.sizeRow,
+                        made ? "" : ", NOT CREATED");
+            if (!made)
+                mismatches.push_back(name + ": position remap not created");
+        }
         const dxbc::InstancedView iv = dxbc::add_instanced_view(code.data(), code.size());
         if (iv.bytecode.empty()) {
             ++refused[iv.error];
@@ -952,16 +955,401 @@ void real_pixel_shaders(Gpu& g, const char* folder) {
     for (const std::string& f : failed)
         std::printf("     not created: %s\n", f.c_str());
     check(converted > 0 && created == converted, "focus mip bias: every converted game pixel shader is created");
+    // The same shaders through add_own_pixel_loads (the SCS games' signs): which convert, each created.
+    unsigned ownConverted = 0, ownCreated = 0, ownLoads = 0;
+    std::vector<std::string> ownNames;
+    for (const auto& entry : fs::directory_iterator(folder)) {
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("PS_", 0) != 0 || entry.path().extension() != ".dxbc")
+            continue;
+        std::vector<uint8_t> code;
+        if (FILE* f = nullptr; _wfopen_s(&f, entry.path().c_str(), L"rb") == 0 && f) {
+            std::fseek(f, 0, SEEK_END);
+            code.resize(static_cast<size_t>(std::ftell(f)));
+            std::fseek(f, 0, SEEK_SET);
+            code.resize(std::fread(code.data(), 1, code.size(), f));
+            std::fclose(f);
+        }
+        const dxbc::OwnPixelLoads o = dxbc::add_own_pixel_loads(code.data(), code.size());
+        if (o.bytecode.empty())
+            continue;
+        ++ownConverted;
+        ownLoads += static_cast<unsigned>(o.loads);
+        ownNames.push_back(name);
+        ComPtr<ID3D11PixelShader> ps;
+        if (SUCCEEDED(g.device->CreatePixelShader(o.bytecode.data(), o.bytecode.size(), nullptr, &ps)))
+            ++ownCreated;
+    }
+    std::printf("     own pixel loads: %u game pixel shaders converted (%u ld coordinates), %u created\n", ownConverted,
+                ownLoads, ownCreated);
+    for (const std::string& n : ownNames)
+        std::printf("       %s\n", n.c_str());
+    check(ownCreated == ownConverted, "own pixel loads: every converted game pixel shader is created");
+}
+
+// A compiled shader's container with its program chunk replaced by `program` (its signatures kept): malformed programs
+// that must be refused, never read past their ends. The checksum is left zero (the edits don't check it).
+std::vector<uint8_t> with_program(const std::vector<uint8_t>& container, std::vector<uint32_t> program) {
+    if (container.size() < 32 || program.size() < 2)
+        return {};
+    program[1] = static_cast<uint32_t>(program.size());
+    uint32_t count = 0;
+    std::memcpy(&count, container.data() + 28, 4);
+    std::vector<std::pair<uint32_t, std::vector<uint8_t>>> chunks;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t at = 0, cc = 0, len = 0;
+        std::memcpy(&at, container.data() + 32 + i * 4, 4);
+        std::memcpy(&cc, container.data() + at, 4);
+        std::memcpy(&len, container.data() + at + 4, 4);
+        std::vector<uint8_t> data(container.data() + at + 8, container.data() + at + 8 + len);
+        if (std::memcmp(&cc, "SHDR", 4) == 0 || std::memcmp(&cc, "SHEX", 4) == 0)
+            data.assign(reinterpret_cast<const uint8_t*>(program.data()),
+                        reinterpret_cast<const uint8_t*>(program.data()) + program.size() * 4);
+        chunks.emplace_back(cc, std::move(data));
+    }
+    uint32_t total = 32 + count * 4;
+    for (const auto& c : chunks)
+        total += 8 + static_cast<uint32_t>(c.second.size());
+    std::vector<uint8_t> out(total, 0);
+    std::memcpy(out.data(), "DXBC", 4);
+    const uint32_t one = 1;
+    std::memcpy(out.data() + 20, &one, 4);
+    std::memcpy(out.data() + 24, &total, 4);
+    std::memcpy(out.data() + 28, &count, 4);
+    uint32_t at = 32 + count * 4;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t len = static_cast<uint32_t>(chunks[i].second.size());
+        std::memcpy(out.data() + 32 + i * 4, &at, 4);
+        std::memcpy(out.data() + at, &chunks[i].first, 4);
+        std::memcpy(out.data() + at + 4, &len, 4);
+        if (len)
+            std::memcpy(out.data() + at + 8, chunks[i].second.data(), len);
+        at += 8 + len;
+    }
+    return out;
+}
+
+// Malformed token streams: each refused with an error (the caller keeps the original shader), none read past its end.
+// ---- add_own_pixel_loads: ld at a projected screen position reads the pixel's own texel ----
+
+// A 64x32 R32_FLOAT texture whose texel (x, y) holds x + 100 y. The vertex shader hands every pixel the same "projected
+// position" (w 2, screen 0.25 and 0.75 times w), as an eye's interpolant reaches a focus view's pixels: the game's
+// shader then reads texel (16, 24) everywhere; converted, each pixel its own.
+const char* kOwnVs = R"(
+struct O { float4 pos : SV_Position; float3 s : TEXCOORD3; };
+O main(uint id : SV_VertexID) {
+    O o;
+    float2 uv = float2((id << 1) & 2, id & 2);
+    o.pos = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    o.s = float3(2, 0.5, 1.5);
+    return o;
+}
+)";
+const char* kOwnPsHead = R"(
+Texture2D<float> t : register(t0);
+cbuffer C : register(b0) { float4 nt; float4 vsz; };
+struct O { float4 pos : SV_Position; float3 s : TEXCOORD3; };
+)";
+
+std::vector<float> own_draw(Gpu& g, const std::vector<uint8_t>& ps) {
+    std::vector<float> texels(64 * 32);
+    for (int y = 0; y < 32; ++y)
+        for (int x = 0; x < 64; ++x)
+            texels[y * 64 + x] = static_cast<float>(x + 100 * y);
+    const D3D11_SUBRESOURCE_DATA init = {texels.data(), 64 * 4, 0};
+    D3D11_TEXTURE2D_DESC td = {64, 32, 1, 1, DXGI_FORMAT_R32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    ComPtr<ID3D11Texture2D> tex, target, staging;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> shader;
+    const std::vector<uint8_t> vsCode = compile(kOwnVs, "vs_5_0");
+    if (vsCode.empty() || FAILED(g.device->CreateTexture2D(&td, &init, &tex)) ||
+        FAILED(g.device->CreateShaderResourceView(tex.Get(), nullptr, &srv)) ||
+        FAILED(g.device->CreateVertexShader(vsCode.data(), vsCode.size(), nullptr, &vs)) ||
+        FAILED(g.device->CreatePixelShader(ps.data(), ps.size(), nullptr, &shader)))
+        return {};
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    if (FAILED(g.device->CreateTexture2D(&td, nullptr, &target)) ||
+        FAILED(g.device->CreateRenderTargetView(target.Get(), nullptr, &rtv)))
+        return {};
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(g.device->CreateTexture2D(&td, nullptr, &staging)))
+        return {};
+    // normalized_to_texture and viewport_size of a full view (the corner's would scale both the same way).
+    const float constants[8] = {1, 1, 1, 1, 64, 32, 1, 1};
+    ComPtr<ID3D11Buffer> cb = constant_buffer(g, constants, sizeof(constants));
+    const D3D11_VIEWPORT viewport = {0, 0, 64, 32, 0, 1};
+    g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+    g.context->RSSetViewports(1, &viewport);
+    g.context->IASetInputLayout(nullptr);
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.context->VSSetShader(vs.Get(), nullptr, 0);
+    g.context->PSSetShader(shader.Get(), nullptr, 0);
+    g.context->PSSetShaderResources(0, 1, srv.GetAddressOf());
+    g.context->PSSetConstantBuffers(0, 1, cb.GetAddressOf());
+    g.context->Draw(3, 0);
+    g.context->CopyResource(staging.Get(), target.Get());
+    D3D11_MAPPED_SUBRESOURCE map;
+    if (FAILED(g.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map)))
+        return {};
+    std::vector<float> out(64 * 32);
+    for (int y = 0; y < 32; ++y)
+        std::memcpy(out.data() + y * 64, static_cast<const uint8_t*>(map.pData) + y * map.RowPitch, 64 * 4);
+    g.context->Unmap(staging.Get(), 0);
+    return out;
+}
+
+void own_pixel_loads_cases(Gpu& g) {
+    // Prism's shape (PS 10395 of ats_signs_frame3536): screen = s.yz / s.x, times normalized_to_texture.xy, times
+    // viewport_size.xy / viewport_size.zw, to an int, ld.
+    const char* body =
+        "float4 main(O i) : SV_Target { float2 uv = i.s.yz / i.s.x; uv = uv * nt.xy; uv = uv * (vsz.xy / vsz.zw);"
+        " int2 p = (int2)uv; return float4(t.Load(int3(p, 0)), 0, 0, 1); }";
+    const std::vector<uint8_t> original = compile((std::string(kOwnPsHead) + body).c_str(), "ps_5_0");
+    const dxbc::OwnPixelLoads c = dxbc::add_own_pixel_loads(original.data(), original.size());
+    check(!original.empty() && !c.bytecode.empty() && c.loads == 1 && dxbc::checksum_ok(c.bytecode.data(), c.bytecode.size()),
+          ("own pixel loads: converted, one ld coordinate (" + c.error + ")").c_str());
+    if (c.bytecode.empty())
+        return;
+    const std::vector<float> before = own_draw(g, original), after = own_draw(g, c.bytecode);
+    const bool drawn = before.size() == 64 * 32 && after.size() == 64 * 32;
+    std::printf("     own pixel loads: pixel 10,20 before %.0f after %.0f; pixel 63,0 before %.0f after %.0f\n",
+                drawn ? before[20 * 64 + 10] : -1, drawn ? after[20 * 64 + 10] : -1, drawn ? before[63] : -1,
+                drawn ? after[63] : -1);
+    check(drawn && before[20 * 64 + 10] == 16 + 2400 && before[63] == 16 + 2400,
+          "own pixel loads: the game's shader reads the interpolant's texel (16, 24) everywhere");
+    bool own = drawn;
+    for (int y = 0; own && y < 32; ++y)
+        for (int x = 0; x < 64; ++x)
+            own = own && after[y * 64 + x] == static_cast<float>(x + 100 * y);
+    check(own, "own pixel loads: converted, every pixel reads its own texel");
+
+    // Refused: the coordinate gains an offset (a refraction's), and no ld at all.
+    const char* offset =
+        "float4 main(O i) : SV_Target { float2 uv = i.s.yz / i.s.x; uv = uv * nt.xy + 0.01;"
+        " int2 p = (int2)(uv * vsz.xy); return float4(t.Load(int3(p, 0)), 0, 0, 1); }";
+    const std::vector<uint8_t> shifted = compile((std::string(kOwnPsHead) + offset).c_str(), "ps_5_0");
+    check(!shifted.empty() && dxbc::add_own_pixel_loads(shifted.data(), shifted.size()).bytecode.empty(),
+          "own pixel loads: a coordinate with an offset is left alone");
+    const std::vector<uint8_t> none = compile((std::string(kOwnPsHead) +
+                                               "float4 main(O i) : SV_Target { return i.s.yzxx / i.s.x; }").c_str(),
+                                              "ps_5_0");
+    check(!none.empty() && dxbc::add_own_pixel_loads(none.data(), none.size()).bytecode.empty(),
+          "own pixel loads: a shader without such an ld is left alone");
+}
+
+void malformed_cases() {
+    const std::vector<uint8_t> vs = compile(kPassThrough, "vs_4_0");
+    const std::vector<uint8_t> ps = compile(
+        "Texture2D t : register(t0); SamplerState s : register(s0);"
+        "float4 main(float4 p : SV_Position) : SV_Target { return t.Sample(s, p.xy); }", "ps_4_0");
+    check(!vs.empty() && !ps.empty(), "malformed: the carrier shaders compiled");
+    if (vs.empty() || ps.empty())
+        return;
+    const uint32_t vsVersion = (1u << 16) | (4u << 4), psVersion = 4u << 4;
+    const auto op = [](uint32_t code, uint32_t length) { return code | (length << 24); };
+    const uint32_t kExtended = 0x80000000u, kRet = 62, kMov = 54, kDclTemps = 104, kDclCb = 89, kCustomData = 53,
+                   kSample = 69;
+    struct Case {
+        const char* name;
+        std::vector<uint32_t> tokens;  // tokens[1] (the length) filled in
+    };
+    // Each program's last instruction is the malformed one: nothing after it in the chunk to read by mistake.
+    const Case vertex[] = {
+        {"a truncated extended opcode chain", {vsVersion, 0, op(kMov, 2) | kExtended, kExtended}},
+        {"dcl_temps of one token", {vsVersion, 0, op(kDclTemps, 1)}},
+        {"dcl_constantbuffer of two tokens", {vsVersion, 0, op(kDclCb, 2), 0x00008000u /* a constant buffer, no indices */}},
+        {"customdata at the program's end", {vsVersion, 0, op(kRet, 1), kCustomData}},
+    };
+    for (const Case& c : vertex) {
+        const std::vector<uint8_t> bad = with_program(vs, c.tokens);
+        const dxbc::SecondView sv = dxbc::add_second_view(bad.data(), bad.size());
+        check(!bad.empty() && sv.bytecode.empty() && !sv.error.empty(), (std::string("malformed: second view refuses ") + c.name).c_str());
+        const dxbc::InstancedView iv = dxbc::add_instanced_view(bad.data(), bad.size());
+        check(!bad.empty() && iv.bytecode.empty() && !iv.error.empty(), (std::string("malformed: instanced view refuses ") + c.name).c_str());
+    }
+    std::vector<uint32_t> longSample = {psVersion, 0, op(kSample, 126)};  // as sample_b 128 tokens: past the 7-bit length
+    longSample.resize(longSample.size() + 125, 0);
+    longSample.push_back(op(kRet, 1));
+    const Case pixel[] = {
+        {"dcl_temps of one token", {psVersion, 0, op(kDclTemps, 1)}},
+        {"dcl_constantbuffer of two tokens", {psVersion, 0, op(kDclCb, 2), 0x00008000u}},
+        {"customdata at the program's end", {psVersion, 0, op(kRet, 1), kCustomData}},
+        {"a sample whose sample_b would be longer than 127 tokens", longSample},
+    };
+    for (const Case& c : pixel) {
+        const std::vector<uint8_t> bad = with_program(ps, c.tokens);
+        const dxbc::FocusMipBias b = dxbc::add_focus_mip_bias(bad.data(), bad.size());
+        check(!bad.empty() && b.bytecode.empty() && !b.error.empty(), (std::string("malformed: focus mip bias refuses ") + c.name).c_str());
+    }
+    const std::vector<uint8_t> bad = with_program(ps, {psVersion, 0, op(kRet, 1), kCustomData});
+    check(dxbc::constant_buffer_vectors(bad.data(), bad.size(), 0) == 0, "malformed: declared constants of customdata at the end: none");
+}
+
+// A full-screen pass's vertex shader as the SCS games write theirs: the unit vertex's clip position, a texture
+// rectangle (row 0) times the texture scale (row 2), and screen pixels (v * the viewport size, row 3).
+const char* kFullScreenVs = R"(
+cbuffer C : register(b0) { float4 rect; float4 flip; float4 ntt; float4 size; };
+struct Out { float4 pos : SV_Position; float4 t : TEXCOORD0; };
+Out main(float2 v : POSITION) {
+    Out o;
+    o.pos = float4(v.x * 2 - 1, -(v.y * 2 - 1) * flip.x, flip.z, 1);
+    float2 r = v * rect.zw + rect.xy;
+    o.t.xy = r * ntt.xy;
+    o.t.zw = v * size.xy;
+    return o;
+}
+)";
+
+// Three vertices through `vs` (stream output of the position and TEXCOORD0); `remap` bound in b12.
+bool stream_full_screen(Gpu& g, const std::vector<uint8_t>& vs, const float (&points)[3][2], const float (&remap)[8],
+                        float (&out)[3][8]) {
+    ComPtr<ID3D11VertexShader> shader;
+    if (FAILED(g.device->CreateVertexShader(vs.data(), vs.size(), nullptr, &shader)))
+        return false;
+    const D3D11_SO_DECLARATION_ENTRY decl[] = {{0, "SV_POSITION", 0, 0, 4, 0}, {0, "TEXCOORD", 0, 0, 4, 0}};
+    UINT stride = 32;
+    ComPtr<ID3D11GeometryShader> so;
+    if (FAILED(g.device->CreateGeometryShaderWithStreamOutput(vs.data(), vs.size(), decl, 2, &stride, 1,
+                                                              D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &so)))
+        return false;
+    const D3D11_INPUT_ELEMENT_DESC element = {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0};
+    ComPtr<ID3D11InputLayout> layout;
+    if (FAILED(g.device->CreateInputLayout(&element, 1, vs.data(), vs.size(), &layout)))
+        return false;
+    const float constants[16] = {0.1f, 0.2f, 0.5f, 0.25f, 1, -0.5f, 0.5f, 0, 0.4f, 0.4f, 2.5f, 2.5f, 1616, 1350, 0.4f, 0.4f};
+    const D3D11_SUBRESOURCE_DATA vInit = {points, 0, 0}, cInit = {constants, 0, 0}, rInit = {remap, 0, 0};
+    D3D11_BUFFER_DESC bd = {sizeof(points), D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0};
+    D3D11_BUFFER_DESC cd = {sizeof(constants), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    D3D11_BUFFER_DESC rd = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    D3D11_BUFFER_DESC od = {stride * 3, D3D11_USAGE_DEFAULT, D3D11_BIND_STREAM_OUTPUT, 0, 0, 0};
+    D3D11_BUFFER_DESC sd = {stride * 3, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+    ComPtr<ID3D11Buffer> vb, cb, rb, o, staging;
+    if (FAILED(g.device->CreateBuffer(&bd, &vInit, &vb)) || FAILED(g.device->CreateBuffer(&cd, &cInit, &cb)) ||
+        FAILED(g.device->CreateBuffer(&rd, &rInit, &rb)) || FAILED(g.device->CreateBuffer(&od, nullptr, &o)) ||
+        FAILED(g.device->CreateBuffer(&sd, nullptr, &staging)))
+        return false;
+    const UINT vbStride = 8, offset = 0;
+    g.context->IASetInputLayout(layout.Get());
+    g.context->IASetVertexBuffers(0, 1, vb.GetAddressOf(), &vbStride, &offset);
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+    g.context->VSSetShader(shader.Get(), nullptr, 0);
+    g.context->VSSetConstantBuffers(0, 1, cb.GetAddressOf());
+    g.context->VSSetConstantBuffers(12, 1, rb.GetAddressOf());
+    g.context->GSSetShader(so.Get(), nullptr, 0);
+    g.context->PSSetShader(nullptr, nullptr, 0);
+    g.context->SOSetTargets(1, o.GetAddressOf(), &offset);
+    g.context->Draw(3, 0);
+    ID3D11Buffer* none = nullptr;
+    g.context->SOSetTargets(1, &none, &offset);
+    g.context->GSSetShader(nullptr, nullptr, 0);
+    g.context->CopyResource(staging.Get(), o.Get());
+    D3D11_MAPPED_SUBRESOURCE map;
+    if (FAILED(g.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map)))
+        return false;
+    std::memcpy(out, map.pData, sizeof(out));
+    g.context->Unmap(staging.Get(), 0);
+    return true;
+}
+
+void position_remap_cases(Gpu& g) {
+    for (const char* profile : {"vs_4_0", "vs_5_0"}) {
+        const std::string what = std::string("position remap ") + profile;
+        const std::vector<uint8_t> vs = compile(kFullScreenVs, profile);
+        const dxbc::PositionRemap pr = dxbc::add_position_remap(vs.data(), vs.size());
+        check(!pr.bytecode.empty(), (what + ": converted" + (pr.error.empty() ? "" : " (" + pr.error + ")")).c_str());
+        if (pr.bytecode.empty())
+            continue;
+        check(pr.rectRow == 0 && pr.sizeRow == 3, (what + ": the rectangle at row 0, the size at row 3").c_str());
+        check(dxbc::checksum_ok(pr.bytecode.data(), pr.bytecode.size()), (what + ": checksum").c_str());
+        // The converted shader on the unit vertices: its texture coordinates the original's on the remapped vertices
+        // (v * s + o), its clip position the original's on the unit ones (the undo in cb[1]; flip.x = 1).
+        const float s[2] = {0.25f, 0.3f}, o[2] = {0.35f, 0.4f};
+        const float unit[3][2] = {{0, 0}, {2, 0}, {0, 2}};
+        float moved[3][2];
+        for (int v = 0; v < 3; ++v)
+            moved[v][0] = unit[v][0] * s[0] + o[0], moved[v][1] = unit[v][1] * s[1] + o[1];
+        const float remap[8] = {s[0], s[1], o[0], o[1], 1 / s[0], 1 / s[1], (1 - 2 * o[0]) / s[0] - 1, 1 - (1 - 2 * o[1]) / s[1]};
+        const float identity[8] = {1, 1, 0, 0, 1, 1, 0, 0};
+        float a[3][8] = {}, b[3][8] = {}, c0[3][8] = {}, c1[3][8] = {};
+        const bool ran = stream_full_screen(g, vs, moved, identity, a) && stream_full_screen(g, pr.bytecode, unit, remap, b) &&
+                         stream_full_screen(g, vs, unit, identity, c0) && stream_full_screen(g, pr.bytecode, unit, identity, c1);
+        bool texcoords = ran, position = ran, same = ran;
+        for (int v = 0; v < 3 && ran; ++v)
+            for (int c = 0; c < 8; ++c) {
+                (c < 4 ? position : texcoords) = (c < 4 ? position : texcoords) && close(c < 4 ? c0[v][c] : a[v][c], b[v][c]);
+                same = same && close(c0[v][c], c1[v][c]);
+            }
+        check(texcoords, (what + ": its texture coordinates the original's on the region's vertices").c_str());
+        check(position, (what + ": its clip position the original's (the remap undone)").c_str());
+        check(same, (what + ": with an identity remap, the original exactly").c_str());
+        const dxbc::PositionRemap again = dxbc::add_position_remap(pr.bytecode.data(), pr.bytecode.size());
+        check(again.bytecode.empty() && !again.error.empty(), (what + ": a converted shader is refused").c_str());
+    }
+    const std::vector<uint8_t> other = compile(
+        "cbuffer C : register(b0) { float4 k; };"
+        "float4 main(float2 v : POSITION, out float4 t : TEXCOORD0) : SV_Position { t = v.xyxy * v.yxyx; return float4(v * 2 - 1, k.z, 1); }",
+        "vs_5_0");
+    const dxbc::PositionRemap no = dxbc::add_position_remap(other.data(), other.size());
+    check(!other.empty() && no.bytecode.empty() && !no.error.empty(), "position remap: another use of the vertex is refused");
 }
 
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
+    if (argc > 3 && std::strcmp(argv[1], "--own-pixel-loads") == 0) {  // <in.dxbc> <out.dxbc>: one shader converted
+        std::vector<uint8_t> code;
+        if (FILE* f = nullptr; fopen_s(&f, argv[2], "rb") == 0 && f) {
+            std::fseek(f, 0, SEEK_END);
+            code.resize(static_cast<size_t>(std::ftell(f)));
+            std::fseek(f, 0, SEEK_SET);
+            code.resize(std::fread(code.data(), 1, code.size(), f));
+            std::fclose(f);
+        }
+        const dxbc::OwnPixelLoads o = dxbc::add_own_pixel_loads(code.data(), code.size());
+        if (o.bytecode.empty()) {
+            std::printf("not converted: %s\n", o.error.c_str());
+            return 1;
+        }
+        if (FILE* f = nullptr; fopen_s(&f, argv[3], "wb") == 0 && f) {
+            std::fwrite(o.bytecode.data(), 1, o.bytecode.size(), f);
+            std::fclose(f);
+        }
+        std::printf("converted: %d loads\n", o.loads);
+        return 0;
+    }
     if (argc > 1 && std::strcmp(argv[1], "--hardware") == 0) {  // this PC's GPU instead of WARP
         driverType = D3D_DRIVER_TYPE_HARDWARE;
         --argc;
         ++argv;
     }
+    {  // a shader's declared constants (what a ranged bind holds past them isn't the shader's)
+        const std::vector<uint8_t> ps = compile(
+            "cbuffer C : register(b0) { float4 a[23]; }; cbuffer D : register(b2) { float4 d[5]; };"
+            "float4 main(float4 p : SV_Position) : SV_Target { return a[22] + a[3] + d[4]; }", "ps_5_0");
+        check(dxbc::constant_buffer_vectors(ps.data(), ps.size(), 0) == 23, "declared constants: cb0 of 23 vectors");
+        check(dxbc::constant_buffer_vectors(ps.data(), ps.size(), 2) == 5, "declared constants: cb2 of 5 vectors");
+        check(dxbc::constant_buffer_vectors(ps.data(), ps.size(), 1) == 0, "declared constants: no cb1");
+        check(dxbc::constant_buffer_vectors(ps.data(), 12, 0) == 0, "declared constants: not a container");
+    }
+    {  // the rows read by a fixed index: a matrix and a count yes, an array read by a loop's index no (ATS's occluders)
+        const std::vector<uint8_t> ps = compile(
+            "cbuffer C : register(b0) { float4x4 m; uint count; float3 pad; float4 boxes[15]; };"
+            "float4 main(float4 p : SV_Position) : SV_Target {"
+            "  float4 r = mul(float4(p.xyz, 1), m); float d = 999;"
+            "  for (uint i = 0; i < count && d > 0; ++i) d = min(d, dot(boxes[i].xyz, r.xyz) - boxes[i].w);"
+            "  return r * d; }",
+            "ps_5_0");
+        uint64_t rows[64];
+        const bool read = dxbc::constant_buffer_static_rows(ps.data(), ps.size(), 0, rows);
+        check(read && (rows[0] & 0x1f) == 0x1f, "fixed rows: the matrix's four rows and the count's");
+        check(read && (rows[0] & ~0x1full) == 0 && rows[1] == 0, "fixed rows: not the array read by the loop's index");
+        check(!dxbc::constant_buffer_static_rows(ps.data(), 12, 0, rows), "fixed rows: not a container");
+    }
+    malformed_cases();
     Gpu g;
     if (FAILED(D3D11CreateDevice(nullptr, driverType, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &g.device,
                                  nullptr, &g.context))) {
@@ -1001,6 +1389,8 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
 
     instanced_cases(g, plain, pixel);
     mip_bias_cases(g);
+    position_remap_cases(g);
+    own_pixel_loads_cases(g);
     if (argc > 1) {  // a game's shaders: vertex ones (logs\shaders of a probe run with lmu_mvr_dump=1) both ways, pixel
         real_shaders(g, argv[1]);  // ones through the focus mip bias
         real_pixel_shaders(g, argv[1]);

@@ -5,11 +5,14 @@
 #include "cheeky/cheeky_host.h"
 #include "log.h"
 #include "probe/cpu_load.h"
+#include "probe/cpu_placement.h"
+#include "probe/cpu_isolation.h"
 #include "probe/cpu_profile.h"
+#include "probe/frame_parts.h"
 #include "probe/d3d12_trace.h"
 #include "probe/hang_watch.h"
 #include "probe/pass_census.h"
-#include "probe/replay_probe.h"
+#include "games/ace/replay_probe.h"
 #include "probe/pix_capture.h"
 #include "probe/probe.h"
 #include "xr.h"
@@ -21,6 +24,8 @@ XrResult XRAPI_CALL layerEndFrame(XrSession session, const XrFrameEndInfo* info)
     hang_watch_frame();
     cpu_profile_mark_frame();  // the game's frame ends here: a running capture's samples go to their frames
     cpu_load_render_thread(GetCurrentThreadId());
+    cpu_placement_frame();  // which kind of core the render thread is on (read only)
+    cpu_isolation_frame();  // [experiment] cpu_isolate: the render thread's core to itself, or the A/B's side
     cpu_profile_poll();
     frame_capture_poll();
     if ((experiment.views4 || experiment.measure) && cpu.msPerTick > 0) {
@@ -29,7 +34,7 @@ XrResult XRAPI_CALL layerEndFrame(XrSession session, const XrFrameEndInfo* info)
             pacing.interval.push_back(static_cast<float>((now - pacing.lastEnd) * cpu.msPerTick));
         pacing.lastEnd = now;
     }
-    osd_measure();   // before the layer's own work in the frame
+    osd_measure(info ? info->displayTime : 0);  // before the layer's own work in the frame
     cheeky_frame();  // Cheeky's frame callback, after ACE's frame is recorded
     XrResult r;
     if (!cpu.realEndFrame) {
@@ -48,7 +53,13 @@ XrResult XRAPI_CALL layerEndFrame(XrSession session, const XrFrameEndInfo* info)
 XrResult end_frame(XrSession session, const XrFrameEndInfo* frameInfo) {
     XrFrameEndInfo withMenu{};
     std::vector<const XrCompositionLayerBaseHeader*> menuLayers;
-    const XrFrameEndInfo* info = menu_frame(session, frameInfo, withMenu, menuLayers);
+    hang_watch_stage("overlay and menu: before");
+    const XrFrameEndInfo* info;
+    {
+        FramePartTimer part(FramePart::menu);
+        info = menu_frame(session, frameInfo, withMenu, menuLayers);
+    }
+    hang_watch_stage("overlay and menu: done");
     ++endFrames;
     // The API path's gaze: ACE attaches its action sets (and the layer's gaze with them) at start-up, but not on every
     // launch (the 18:38 run: none in over two minutes); five seconds in, the layer attaches its own.
@@ -85,9 +96,16 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* frameInfo) {
         pass_census_frame_end();
     if (experiment.replayProbe)
         replay_probe_frame_end();
-    game->frame_end();
+    {
+        FramePartTimer part(FramePart::gameEnd);
+        game->frame_end();
+    }
     if (experiment.views4) {
-        game->qvfr_frame_end();
+        {
+            FramePartTimer part(FramePart::qvfrEnd);
+            game->qvfr_frame_end();
+        }
+        FramePartTimer part(FramePart::submit);
         return views4_submit(session, info);
     }
     if (experiment.replayCompose)  // P3: the composed output in place of ACE's eyes (views4's submission)
@@ -103,8 +121,13 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* frameInfo) {
                 }
                 break;
             }
-    if (!experiment.twoLoops)
-        return next.EndFrame(session, info);
+    if (!experiment.twoLoops) {
+        const XrFrameEndInfo* adjusted = game->adjust_frame_end(info, next.EnumerateSwapchainImages);
+        hang_watch_stage("the runtime's xrEndFrame");
+        const XrResult result = next.EndFrame(session, adjusted);
+        hang_watch_stage("after xrEndFrame");
+        return result;
+    }
 
     std::unique_lock lock(loops.mutex);
     if (!loops.active) {

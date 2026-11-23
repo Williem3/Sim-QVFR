@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+#include "../i18n.h"
+#include "../text.h"
 #include "settings.h"
 
 namespace simqvfr::launcher {
@@ -50,7 +52,8 @@ struct ReportSources {
     std::wstring gameCrashes;  // the game's crash reports folder (game_crashes_folder); empty: none
 };
 
-// The files to zip from `sources`, as of `now` (FILETIME units): the newest kReportLogs session logs, the
+// The files to zip from `sources`, as of `now` (FILETIME units): the newest kReportLogs session logs (each with its
+// launch's copy of the game's graphics settings, game-settings-<time>.txt, where the launch made one), the
 // two ini files, the game's crash reports during those sessions (kReportGameCrashes), the newest
 // kReportCpuProfiles CPU captures and kReportDumps hang dumps (each under kReportMaxDumpBytes) of the last
 // kReportMaxAgeDays, Cheeky's snapshot; kReportMaxBytes in all.
@@ -68,8 +71,21 @@ std::string redact_dump(std::string dump, const std::vector<std::string>& ids);
 // (ACC's "loaded local account:" line) and Steam name (Steam's "user stats, user:" warning), wherever they
 // appear, and every SteamID64.
 std::string redact_game_log(std::string log);
-// Writes `files` into a new zip at `zip` (stored entries, CRC-32). Empty on success, else why.
-std::wstring write_zip(const std::wstring& zip, const std::vector<ReportFile>& files);
+// Who this PC's files name: %USERPROFILE%, %USERNAME%, %COMPUTERNAME% (Windows' own calls if a variable is unset).
+struct Identity {
+    std::wstring profile, user, computer;
+};
+Identity current_identity();
+// `data` without `who`, in any case, as ASCII/UTF-8 and as UTF-16: the profile folder's name in its paths (with \, /
+// or JSON's \\), the user name in paths (\Users\<name>\) and USERNAME=, the computer name after COMPUTERNAME=,
+// USERDOMAIN= and \\; a name of 4 characters or more also wherever it stands as a word. Text gets <user> and
+// <computer>; `keepSize` (a minidump: its offsets must hold, as in redact_dump) gets '0's of the same length.
+std::string redact_identity(std::string data, const Identity& who, bool keepSize);
+// Writes `files` into a new zip at `zip` (stored entries, CRC-32), each through redact_identity with `who` (a .dmp
+// keeping its size): launch.txt, the logs and the ini name the user's folders, and the zip goes into a public issue.
+// Empty on success, else why.
+std::wstring write_zip(const std::wstring& zip, const std::vector<ReportFile>& files,
+                       const Identity& who = current_identity());
 uint32_t crc32(const void* data, size_t size, uint32_t crc = 0);
 
 // The machine, for the issue (system_info() asks Windows; the rest only format, for the test).
@@ -87,9 +103,9 @@ std::wstring openxr_runtime_name(const std::string& manifestJson, const std::wst
 
 // What the user says in the launcher before the issue opens: the kind of problem (kIssueKinds, 0: not
 // sure) and what happened, in their words.
-inline constexpr const wchar_t* kIssueKinds[] = {L"Not sure",      L"Crash or freeze", L"Performance",
-                                                 L"Visual glitch", L"Eye tracking",    L"Foveated DLSS or frame generation",
-                                                 L"Launcher"};
+inline constexpr const wchar_t* kIssueKinds[] = {I18N(L"Not sure"),      I18N(L"Crash or freeze"), I18N(L"Performance"),
+                                                 I18N(L"Visual glitch"), I18N(L"Eye tracking"),
+                                                 I18N(L"Foveated DLSS or frame generation"), I18N(L"Launcher")};
 inline constexpr int kIssueKindCount = static_cast<int>(sizeof(kIssueKinds) / sizeof(kIssueKinds[0]));
 // Each kind's issue form in .github/ISSUE_TEMPLATE (bug.yml for "Not sure"); its title prefix is the kind's
 // name ("Problem" for bug.yml).
@@ -99,8 +115,11 @@ static_assert(sizeof(kIssueTemplates) / sizeof(kIssueTemplates[0]) == kIssueKind
 
 // A known cause the last session shows, with what to try: the Diagnostics pane lists them before the report
 // (many problems end there), and the issue carries them as "Launcher checks".
+// A likely cause: in English (title, fix: the report and its issue text) and in the player's language (shownTitle,
+// shownFix: the launcher's Diagnostics, Report and Overview).
 struct Cause {
     std::wstring title, fix;
+    std::wstring shownTitle, shownFix;
 };
 std::vector<Cause> likely_causes(const Settings& settings, const RuntimeInfo& runtime);
 
@@ -113,7 +132,11 @@ struct IssueReport {
     int kind = 0;               // kIssueKinds
     std::wstring description;   // what happened, as typed in the launcher (may be empty)
     std::vector<Cause> causes;  // likely_causes
+    std::wstring gameSettings;  // the newest launch's game graphics (newest_game_settings); empty: none copied
 };
+// The newest run folder's copy of the game's graphics settings (game_settings_snapshot.h), its summary line; empty when
+// the newest launch made none (a game with no reader yet).
+std::wstring newest_game_settings(const std::wstring& logs);
 // "[Performance] <the description's first line, up to ~70 characters>", or "[Performance] Sim-QVFR
 // <version>: " when there is no description ("[Problem]" for "Not sure", as bug.yml's title).
 std::wstring issue_title(const IssueReport& report);
@@ -131,7 +154,8 @@ struct IssueField {
 };
 // what (the description), files (the zip to drag in), checks (the causes) and details, in that order.
 std::vector<IssueField> issue_fields(const IssueReport& report);
-std::string utf8(const std::wstring& text);
+// UTF-16 to UTF-8 (text.h narrow).
+inline std::string utf8(const std::wstring& text) { return narrow(text); }
 // UTF-8, percent-encoded but for RFC 3986's unreserved characters.
 std::string url_encode(const std::wstring& text);
 // https://github.com/<repo>/issues/new?template=<form>&title=...&<id>=..., at most `max` characters: lines

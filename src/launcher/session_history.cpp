@@ -8,6 +8,8 @@
 
 #include <windows.h>
 
+#include "../ini.h"
+#include "../lang.h"
 #include "../quad/gaze_deadzone.h"
 
 namespace simqvfr::launcher {
@@ -17,11 +19,7 @@ namespace fs = std::filesystem;
 
 constexpr wchar_t kSection[] = L"session";
 
-std::wstring read(const std::wstring& file, const wchar_t* key) {
-    wchar_t buffer[512] = {};
-    GetPrivateProfileStringW(kSection, key, L"", buffer, static_cast<DWORD>(std::size(buffer)), file.c_str());
-    return buffer;
-}
+std::wstring read(const std::wstring& file, const wchar_t* key) { return ini_get(file.c_str(), kSection, key); }
 
 double read_number(const std::wstring& file, const wchar_t* key) {
     const std::wstring v = read(file, key);
@@ -89,10 +87,32 @@ std::wstring session_run_ini(const std::wstring& log) {
 
 bool baseline_mode(const std::wstring& mode) { return mode.rfind(L"Off", 0) == 0; }
 
+std::wstring session_record_id(const SessionInfo& s) {
+    const std::wstring id = session_id(s.log);
+    if (id.empty() || s.stint <= 1)
+        return id;
+    wchar_t suffix[8];
+    swprintf_s(suffix, L"-s%02d", std::min(s.stint, 99));
+    return id + suffix;
+}
+
+std::wstring stint_text(const SessionRecord& r) {
+    std::wstring length;
+    if (r.seconds >= 0)
+        length = r.seconds < 60 ? std::to_wstring(static_cast<int>(std::lround(r.seconds))) + L" s"
+                                : std::to_wstring(static_cast<int>(std::lround(r.seconds / 60))) + L" min";
+    if (r.stint <= 1)
+        return length;
+    const std::wstring stint = lang::trf(L"Stint {number}", {{L"number", std::to_wstring(r.stint)}});
+    return length.empty() ? stint : stint + L" · " + length;
+}
+
 SessionRecord session_record(const SessionInfo& s, const std::wstring& game, const Settings& settings) {
     SessionRecord r;
-    r.id = session_id(s.log);
+    r.id = session_record_id(s);
     r.game = game;
+    r.stint = s.stint;
+    r.seconds = s.seconds;
     r.time = s.time;
     r.mode = s.mode;
     r.baseline = baseline_mode(s.mode);
@@ -128,7 +148,8 @@ bool store_session(const std::wstring& folder, const SessionRecord& r, const std
     bool ok = put(L"game", r.game) && put(L"time", r.time) && put(L"mode", r.mode) && put(L"baseline", r.baseline ? L"1" : L"0") &&
               put(L"fps", number_text(r.fps)) && put(L"frame_p50_ms", number_text(r.frameP50)) &&
               put(L"frame_p90_ms", number_text(r.frameP90)) && put(L"late_percent", number_text(r.latePercent)) &&
-              put(L"cpu_ms", number_text(r.cpuMs)) && put(L"gpu_ms", number_text(r.gpuMs)) && put(L"limited", r.limited);
+              put(L"cpu_ms", number_text(r.cpuMs)) && put(L"gpu_ms", number_text(r.gpuMs)) && put(L"limited", r.limited) &&
+              put(L"stint", std::to_wstring(r.stint)) && put(L"seconds", number_text(r.seconds));
     ok = ok && MoveFileExW(temp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
     if (!ok) {
         DeleteFileW(temp.c_str());
@@ -157,6 +178,8 @@ std::vector<SessionRecord> load_sessions(const std::wstring& folder) {
         r.cpuMs = read_number(file, L"cpu_ms");
         r.gpuMs = read_number(file, L"gpu_ms");
         r.limited = read(file, L"limited");
+        r.stint = static_cast<int>(std::max(0.0, read_number(file, L"stint")));
+        r.seconds = read_number(file, L"seconds");
         r.settings = load_settings(file);
         if (r.fps > 0)
             out.push_back(std::move(r));
@@ -184,6 +207,20 @@ std::vector<std::wstring> setting_changes(const Settings& a, const Settings& b) 
         values(L"Focus density", percent(a.inner), percent(b.inner));
     values(L"Object detail", percent(a.objectDetail), percent(b.objectDetail));
     values(L"Sharpening", percent(a.sharpen), percent(b.sharpen));
+    values(L"Periphery texture match", percent(a.textureMatch), percent(b.textureMatch));
+    {
+        const auto grade = [](const ColorGrade& g) {
+            if (!g.on)
+                return std::wstring(L"Off");
+            return color_exposure_text(g.exposure) + L", " + color_percent_text(g.brightness) + L" / " +
+                   color_percent_text(g.contrast) + L" / " + color_percent_text(g.saturation);
+        };
+        values(L"Color correction", grade(a.grade), grade(b.grade));
+    }
+    {
+        const auto eye = [](int v) { return std::wstring(v == 1 ? L"Left" : v == 2 ? L"Right" : L"None"); };
+        values(L"Eye off", eye(a.eyeOff), eye(b.eyeOff));  // a session with one eye off renders far less
+    }
     on_off(L"Runtime composition", a.nativeQuad != 0, b.nativeQuad != 0);
     on_off(L"Crop", a.crop, b.crop);
     if (a.crop && b.crop) {
@@ -203,19 +240,21 @@ std::vector<std::wstring> setting_changes(const Settings& a, const Settings& b) 
     }
     values(L"Focus width", percent(a.width), percent(b.width));
     values(L"Focus height", percent(a.height), percent(b.height));
-    if (!a.shape.corners && !b.shape.corners)
+    if (!a.shape.custom && !b.shape.custom)
         values(L"Corner radius", percent(a.corner), percent(b.corner));
     values(L"Feather", percent(a.feather), percent(b.feather));
     if (a.eyeTracking && b.eyeTracking) {
         values(L"Gaze offset", degrees(a.offset.gaze), degrees(b.offset.gaze));
+        values(L"Horizontal gaze offset", degrees(a.offset.gazeX), degrees(b.offset.gazeX));
         values(L"Gaze dead-zone", gaze_deadzone_text(a.gazeDeadzone) + L"°", gaze_deadzone_text(b.gazeDeadzone) + L"°");
     } else if (!a.eyeTracking && !b.eyeTracking) {
         values(L"Vertical position", degrees(a.offset.fixed), degrees(b.offset.fixed));
+        values(L"Horizontal position", degrees(a.offset.fixedX), degrees(b.offset.fixedX));
     }
-    if (a.shape.corners != b.shape.corners)
-        values(L"Focus shape", a.shape.corners ? L"Custom corners" : L"Rectangle", b.shape.corners ? L"Custom corners" : L"Rectangle");
-    else if (a.shape.corners && !(a.shape == b.shape))
-        out.push_back(L"Focus shape corners");
+    if (a.shape.custom != b.shape.custom)
+        values(L"Focus shape", a.shape.custom ? L"Custom shape" : L"Rectangle", b.shape.custom ? L"Custom shape" : L"Rectangle");
+    else if (a.shape.custom && !(a.shape == b.shape))
+        out.push_back(L"Focus shape points");
     on_off(L"Focus outline", a.outline, b.outline);
     const CheekySettings &c = a.cheeky, &d = b.cheeky;
     on_off(L"Cheeky Foveated DLSS", c.load, d.load);
@@ -242,6 +281,38 @@ std::vector<std::wstring> setting_changes(const Settings& a, const Settings& b) 
         if (!(x == d))
             out.push_back(L"Foveated DLSS options");
     }
+    // Sim-QVFR's own DLSS (LMU), or AMD FSR in its place: the switch, then each option, by the DLSS card's names. The
+    // DLL's folder isn't compared (which DLL, not a setting of the picture).
+    const DlssSettings &e = a.dlss, &f = b.dlss;
+    const auto upscaler = [](const DlssSettings& d) { return std::wstring(d.upscaler == 1 ? L"FSR" : L"DLSS"); };
+    if (e.on && f.on && e.upscaler != f.upscaler)
+        values(L"Upscaler", upscaler(e), upscaler(f));
+    on_off(upscaler(f), e.on, f.on);
+    if (e.on && f.on) {
+        const auto mode = [](const DlssSettings& d) {
+            return std::wstring(d.upscaler == 1 ? kFsrFocusModes[dlss_choice_index(kFsrFocusModes, d.focusScale, true)].name
+                                                : kDlssFocusModes[dlss_choice_index(kDlssFocusModes, d.focusScale, true)].name);
+        };
+        if (e.focusScale != f.focusScale)  // by value: DLSS and FSR name the same mode differently (DLAA, Native AA)
+            values(L"Focus views", mode(e), mode(f));
+        values(L"Focus preset", kDlssFocusPresets[dlss_choice_index(kDlssFocusPresets, e.focusPreset)].name,
+               kDlssFocusPresets[dlss_choice_index(kDlssFocusPresets, f.focusPreset)].name);
+        values(L"Periphery preset", kDlssEyePresets[dlss_choice_index(kDlssEyePresets, e.eyePreset)].name,
+               kDlssEyePresets[dlss_choice_index(kDlssEyePresets, f.eyePreset)].name);
+        values(L"Texture sharpening",
+               kDlssTextureSharpening[dlss_choice_index(kDlssTextureSharpening, e.textureSharpening, true)].name,
+               kDlssTextureSharpening[dlss_choice_index(kDlssTextureSharpening, f.textureSharpening, true)].name);
+        on_off(L"Other cars’ motion", e.carVectors, f.carVectors);
+    }
+    // DLSS-NR on those views: the switch, and one line for its options (preset, style, the sliders, the periphery).
+    on_off(L"Use DLSS-NR", a.nr.on, b.nr.on);
+    if (a.nr.on && b.nr.on) {
+        NrSettings x = a.nr;
+        x.folder = b.nr.folder;
+        if (!(x == b.nr))
+            out.push_back(L"DLSS-NR options");
+    }
+    on_off(L"Main thread’s own core", a.cpuIsolateMain, b.cpuIsolateMain);  // CPU boost: the main thread's frame time
     return out;
 }
 

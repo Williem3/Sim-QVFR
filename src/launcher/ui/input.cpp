@@ -10,6 +10,7 @@
 #include "../launcher.h"
 #include "../game_tabs.h"
 #include "../settings.h"
+#include "../update_check.h"
 #include "../../engine/nvapi_gpus.h"
 #include "../../games/game.h"
 #include "window_state.h"
@@ -19,6 +20,10 @@ namespace simqvfr::launcher::ui::win {
 
 void activate(Ctl id, int option) {
     end_capture();  // any click ends catching a hotkey (one on a hotkey's button starts again)
+    if (lmu_game_ctl(id) || id == kLmuReload || id == kLmuOpenFolder || id == kLmuRestore || id == kLmuFovReset) {
+        lmu_game_activate(id, option);  // LMU's own files (pane_lmu_game.cpp)
+        return;
+    }
     switch (id) {
     case kPage:
         app.pane = static_cast<Pane>(option);
@@ -29,6 +34,8 @@ void activate(Ctl id, int option) {
         }
         if (app.pane == Pane::Headset)
             open_pads();
+        if (app.pane == Pane::LmuGame)  // the game may have written its files since
+            lmu_game_refresh();
         if (app.pane == Pane::Overview) {  // the profile in use, the last session, the layers below
             refresh_profiles();
             reload_runtime();
@@ -46,13 +53,13 @@ void activate(Ctl id, int option) {
         return;
     case kSearchField: SetFocus(app.searchEdit); return;
     case kSheetButton: close_sheet(option); return;
-    case kChecksBadge: jump_to({L"Launch checks", L"Launch checks", Pane::Game}); return;
+    case kChecksBadge: jump_to({tr(L"Launch checks"), tr(L"Launch checks"), Pane::Game}); return;
     case kUndoBadge: undo_restore(); return;
     case kUndoChange: undo_change(); return;
     case kLaunchBadge: {
         const LaunchOutcome o = app.watch.outcome();
         if (o.link == LaunchLink::Diagnostics) {
-            jump_to({L"Diagnostics", L"Diagnostics", Pane::Game});
+            jump_to({tr(L"Diagnostics"), tr(L"Diagnostics"), Pane::Game});
         } else if (o.link == LaunchLink::Report) {
             if (o.state == LaunchState::Crashed)
                 app.reportKind = 1;  // kIssueKinds: Crash or freeze
@@ -84,23 +91,24 @@ void activate(Ctl id, int option) {
         if (id == kProfileUse || id == kProfileRevert) {
             use_profile(name);
             if (id == kProfileRevert && app.profileMatches)
-                app.profileMessage = L"Back to " + name + L".";
+                app.profileMessage = trf(L"Back to {name}.", {{L"name", name}});
         } else if (id == kProfileUpdate) {  // the settings now, into the profile in use: no question, it's its own button
             if (save_profile(profiles_folder(app.ini), settings_profile(app.s, name))) {
-                app.profileMessage = L"Updated " + name + L" with the settings you have now.";
+                app.profileMessage = trf(L"Updated {name} with the settings you have now.", {{L"name", name}});
             } else {
-                app.profileMessage = L"Couldn’t update " + name + L".";
+                app.profileMessage = trf(L"Couldn’t update {name}.", {{L"name", name}});
             }
             refresh_profiles();
         } else if (id == kProfileShare && load_profile(profiles_folder(app.ini), name, p, app.s.eyeTracking)) {
             app.profileMessage = copy_text(widen(share_profile(p)))
-                                     ? L"Copied " + name + L" to the clipboard: paste it in a chat or a post."
-                                     : L"Couldn’t copy to the clipboard.";
+                                     ? trf(L"Copied {name} to the clipboard: paste it in a chat or a post.",
+                                           {{L"name", name}})
+                                     : std::wstring(tr(L"Couldn’t copy to the clipboard."));
         } else if (id == kProfileDelete) {
             Sheet s;
-            s.title = L"Delete " + name + L"?";
-            s.text = L"It goes from Your profiles. The settings you have now stay as they are.";
-            s.buttons = {L"Cancel", L"Delete"};
+            s.title = trf(L"Delete {name}?", {{L"name", name}});
+            s.text = tr(L"It goes from Your profiles. The settings you have now stay as they are.");
+            s.buttons = {tr(L"Cancel"), tr(L"Delete")};
             s.focus = 0;
             s.danger = true;
             s.done = [name](int button, const std::wstring&) {
@@ -109,7 +117,7 @@ void activate(Ctl id, int option) {
                 delete_profile(profiles_folder(app.ini), name);
                 if (_wcsicmp(name.c_str(), app.profileCurrent.c_str()) == 0)
                     set_current_profile(app.ini.c_str(), L"");
-                app.profileMessage = L"Deleted " + name + L".";
+                app.profileMessage = trf(L"Deleted {name}.", {{L"name", name}});
                 refresh_profiles();
             };
             open_sheet(std::move(s));
@@ -142,11 +150,11 @@ void activate(Ctl id, int option) {
         }
         // On: only once the player has read and accepted that a kick or a ban is theirs to risk.
         Sheet s;
-        s.title = L"Run " + short_name() + L" with its anti-cheat?";
-        s.text = L"This lets you join online servers with Sim-QVFR running. The game’s anti-cheat can kick you, or ban your "
-                 L"account, for using Sim-QVFR.\n\nSim-QVFR and its developer are not responsible for any kick or ban. By "
-                 L"turning this on, you accept that risk and the responsibility for it.";
-        s.buttons = {L"Cancel", L"I accept the risk"};
+        s.title = trf(L"Run {game} with its anti-cheat?", {{L"game", short_name()}});
+        s.text = tr(L"This lets you join online servers with Sim-QVFR running. The game’s anti-cheat can kick you, or "
+                    L"ban your account, for using Sim-QVFR.\n\nSim-QVFR and its developer are not responsible for any "
+                    L"kick or ban. By turning this on, you accept that risk and the responsibility for it.");
+        s.buttons = {tr(L"Cancel"), tr(L"I accept the risk")};
         s.focus = 0;
         s.danger = true;
         s.done = [](int button, const std::wstring&) {
@@ -158,7 +166,8 @@ void activate(Ctl id, int option) {
         open_sheet(std::move(s));
         return;
     }
-    case kDiagKind: open_popup(id); return;
+    case kDiagKind:
+    case kLanguage: open_popup(id); return;
     case kDiagDescription:
         if (app.panel != PanelKind::Report)
             return;
@@ -201,10 +210,13 @@ void activate(Ctl id, int option) {
         app.layerMessage.clear();
         break;
     case kGameTab: select_game(option); return;
+    case kNightQuality:
     case kMode:
     case kShape:
     case kVisor:
     case kHelmetDetail:
+    case kEyeOff:
+    case kCorridorPreset:
     case kDlssFocusPreset:
     case kDlssEyePreset:
     case kNrOrder:
@@ -244,7 +256,19 @@ void activate(Ctl id, int option) {
     case kDlssFocusMode:
     case kDlssSharpening:
     case kNrStyle:
-    case kNrPreset: open_popup(id); return;
+    case kNrPreset:
+    case kShapePointPick: open_popup(id); return;
+    case kShapeRemove:  // the picked point of the custom shape (not below three; nothing with Whole shape picked)
+        if (!focus_shape_remove_point(app.s.shape, app.shapePoint))
+            return;
+        app.shapePoint = std::clamp(app.shapePoint - 1, 0, app.s.shape.count - 1);
+        changed();
+        return;
+    case kShapeReset:  // the custom shape back to the box's four corners
+        focus_shape_reset(app.s.shape);
+        app.shapePoint = kFocusWholeShape;
+        changed();
+        return;
     case kNrOn:
         if (own_nr_available()) {  // greyed out without DLSS on or the player's nvngx_dlssnr.dll
             app.s.nr.on = !app.s.nr.on;
@@ -261,13 +285,13 @@ void activate(Ctl id, int option) {
         return;
     case kNrFolder: choose_nr_dll(); return;
     case kDlssOn:
-        if (own_dlss_available()) {  // greyed out without QVFR, an RTX card or multi-view rendering
+        if (own_upscaler_available()) {  // greyed out without QVFR (DLSS or, without an RTX card, FSR)
             app.s.dlss.on = !app.s.dlss.on;
             changed();
         }
         return;
     case kDlssCarVectors:
-        if (own_dlss_available() && app.s.dlss.on) {  // greyed out while DLSS is off
+        if (own_upscaler_available() && app.s.dlss.on) {  // greyed out while DLSS (or FSR) is off
             app.s.dlss.carVectors = !app.s.dlss.carVectors;
             changed();
         }
@@ -281,7 +305,9 @@ void activate(Ctl id, int option) {
         }
         return;
     case kOsdOn: app.s.osd.enabled = !app.s.osd.enabled; changed(); return;
+    case kClockOn: app.s.clock.enabled = !app.s.clock.enabled; changed(); return;
     case kHotkeyFooter: app.s.hotkeyFooter = !app.s.hotkeyFooter; changed(); return;
+    case kCpuIsolateMain: app.s.cpuIsolateMain = !app.s.cpuIsolateMain; changed(); return;
     case kUpdateCheck:
         app.s.updateCheck = !app.s.updateCheck;
         app.s.updateAsked = true;  // a choice: the first start's question is answered
@@ -291,11 +317,15 @@ void activate(Ctl id, int option) {
         return;
     case kUpdateNow: start_update_check(); InvalidateRect(app.hwnd, nullptr, FALSE); return;
     case kUpdateDownload:
-        if (!app.release.url.empty() && app.release.url.rfind(L"https://github.com/", 0) == 0)
+        // The page GitHub's API named: opened only if it is one of this repository's release pages.
+        if (trusted_release_page(app.release.url))
             ShellExecuteW(app.hwnd, L"open", app.release.url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return;
     case kUpdateBadge: open_panel(PanelKind::About); return;
     case kUpdateInstall: start_install(); InvalidateRect(app.hwnd, nullptr, FALSE); return;
+    case kUpdateRollback: start_restore(); InvalidateRect(app.hwnd, nullptr, FALSE); return;
+    case kUpdateSkip: skip_release(true); InvalidateRect(app.hwnd, nullptr, FALSE); return;
+    case kUpdateUnskip: skip_release(false); InvalidateRect(app.hwnd, nullptr, FALSE); return;
     case kGameShown: {
         std::size_t count = 0;
         const games::GameInfo* const* all = games::all_games(count);
@@ -306,9 +336,9 @@ void activate(Ctl id, int option) {
             return;  // the last tab stays
         // An installed game is hidden by its listing in hidden_games; one Steam doesn't find is shown by shown_games.
         if (installed(*all[option]))
-            app.s.hiddenGames = with_game_hidden(app.s.hiddenGames, game_id(*all[option]), hide);
+            app.s.hiddenGames = with_game_hidden(app.s.hiddenGames, games::wide_id(*all[option]), hide);
         else
-            app.s.shownGames = with_game_hidden(app.s.shownGames, game_id(*all[option]), !hide);
+            app.s.shownGames = with_game_hidden(app.s.shownGames, games::wide_id(*all[option]), !hide);
         changed();
         if (hide && all[option] == &games::launcher_game())  // the game in use went: the first shown takes over
             for (std::size_t i = 0; i < count; ++i)
@@ -325,7 +355,7 @@ void activate(Ctl id, int option) {
         InvalidateRect(app.hwnd, nullptr, FALSE);
         return;
     case kColorReset:
-        app.s.gameColors.erase(game_id(color_game()));
+        app.s.gameColors.erase(games::wide_id(color_game()));
         app.colorLoaded = -2;
         load_color_edit();
         apply_theme();
@@ -334,12 +364,6 @@ void activate(Ctl id, int option) {
     case kCropOn:
         if (app.s.mode == RenderMode::Qvfr && game_has(&games::GameFeatures::fovCrop)) {
             app.s.crop = !app.s.crop;
-            changed();
-        }
-        return;
-    case kNativeQuad:  // auto (1) or off (0); a hand-set 2 (asked for behind another layer) becomes off, then auto
-        if (app.s.mode == RenderMode::Qvfr && game_has(&games::GameFeatures::nativeQuadViews)) {
-            app.s.nativeQuad = app.s.nativeQuad ? 0 : 1;
             changed();
         }
         return;
@@ -353,6 +377,44 @@ void activate(Ctl id, int option) {
     case kCheekyMotionFix: app.s.cheeky.motionFix = !app.s.cheeky.motionFix; changed(); return;
     case kCheekyNr: app.s.cheeky.nr = !app.s.cheeky.nr; changed(); return;
     case kOutline: app.s.outline = !app.s.outline; changed(); return;
+    case kCorridorShow:
+        if (app.s.mode == RenderMode::Qvfr && game_has(&games::GameFeatures::focusCorridor)) {
+            app.s.corridorShow = !app.s.corridorShow;
+            changed();
+        }
+        return;
+    case kCorridorOn:
+        if (app.s.mode == RenderMode::Qvfr && game_has(&games::GameFeatures::focusCorridor)) {
+            // On: the cockpit's shape and size (the player's kept); off: the player's back (road_focus_shape.h).
+            // Under native quad views (the last session's), no larger than the runtime's focus region (rounded, a
+            // point under it: inside it).
+            const RuntimeInfo& rt = app.runtime;
+            const bool region = rt.quadViewsUsed && rt.quadFocusWidth > 1 && rt.quadFocusHeight > 1;
+            road_focus_switched(!app.s.corridor, app.s.corridorPreset, app.s.shape, app.s.width, app.s.height,
+                                app.s.offset, app.s.roadSaved, region ? rt.quadFocusWidth - 1 : 0,
+                                region ? rt.quadFocusHeight - 1 : 0);
+            app.s.corridor = !app.s.corridor;
+            changed();
+        }
+        return;
+    case kGradeOn:
+        if (app.s.mode == RenderMode::Qvfr && game_has(&games::GameFeatures::sharpening)) {
+            app.s.grade.on = !app.s.grade.on;
+            changed();
+        }
+        return;
+    case kNightOn:
+        if (app.s.mode == RenderMode::Qvfr && game_has(&games::GameFeatures::carLighting)) {
+            app.s.carLight.on = !app.s.carLight.on;
+            changed();
+        }
+        return;
+    case kNightShadows: app.s.carLight.shadows = !app.s.carLight.shadows; changed(); return;
+    case kNightDetail: app.s.carLight.detail = !app.s.carLight.detail; changed(); return;
+    case kNightReflections: app.s.carLight.reflections = !app.s.carLight.reflections; changed(); return;
+    case kNightHeadlights: app.s.carLight.headlights = !app.s.carLight.headlights; changed(); return;
+    case kNightGround: app.s.carLight.ground = !app.s.carLight.ground; changed(); return;
+    case kNightVision: app.s.carLight.nightVision = !app.s.carLight.nightVision; changed(); return;
     case kCheekyUse: app.s.cheeky.load = !app.s.cheeky.load; changed(); return;
     case kCheekyOn: app.s.cheeky.processing = !app.s.cheeky.processing; changed(); return;
     case kCheekyOuter: app.s.cheeky.outerDlaa = !app.s.cheeky.outerDlaa; changed(); return;
@@ -384,6 +446,7 @@ void set_slider(Ctl id, int value) {
     *v = std::clamp(value, r.min, r.max);
     if (id == kColorValue)
         apply_color_edit();
+    shape_slider_set(id);
     changed();
 }
 
@@ -397,6 +460,8 @@ namespace {
 // window's default button. Space presses these too.
 bool push_button(Ctl id) {
     switch (id) {
+    case kShapeRemove:
+    case kShapeReset:
     case kCheekyRuntime:
     case kDlssFolder:
     case kDlssIncluded:
@@ -404,6 +469,9 @@ bool push_button(Ctl id) {
     case kUpdateNow:
     case kUpdateDownload:
     case kUpdateInstall:
+    case kUpdateRollback:
+    case kUpdateSkip:
+    case kUpdateUnskip:
     case kUpdateBadge:
     case kLayerApply:
     case kLayerRevert:
@@ -456,10 +524,24 @@ bool push_button(Ctl id) {
 
 // A switch or a pop-up button: Space toggles or opens it; Return, as on Windows, presses Launch.
 bool space_control(Ctl id) {
+    if (lmu_game_ctl(id))  // LMU's switches and pop-ups
+        return true;
     switch (id) {
     case kMethod:
     case kMode:
     case kOutline:
+    case kCorridorOn:
+    case kCorridorPreset:
+    case kCorridorShow:
+    case kGradeOn:
+    case kNightOn:
+    case kNightQuality:
+    case kNightShadows:
+    case kNightDetail:
+    case kNightReflections:
+    case kNightHeadlights:
+    case kNightGround:
+    case kNightVision:
     case kCheekyUse:
     case kCheekyOn:
     case kCheekyOuter:
@@ -488,14 +570,16 @@ bool space_control(Ctl id) {
     case kDlssEyePreset:
     case kDlssSharpening:
     case kOsdOn:
+    case kClockOn:
     case kHotkeyFooter:
+    case kCpuIsolateMain:
     case kUpdateCheck:
-    case kNativeQuad:
     case kCropOn:
     case kHelmetOn:
     case kVisor:
     case kShape:
     case kHelmetDetail:
+    case kEyeOff:
     case kLayerProfile:
     case kOverviewProfile:
     case kPreviewEye:
@@ -505,6 +589,7 @@ bool space_control(Ctl id) {
     case kDiagBaseline:
     case kDiagDebugLogs:
     case kDiagKind:
+    case kLanguage:
     case kGameShown:
     case kAntiCheat:
     case kColorGame: return true;
@@ -681,7 +766,8 @@ void on_key(WPARAM key) {
         break;
     }
     case kMenuPanel:
-    case kOsdPanel: {  // arrows move the panel a degree, Page Up / Page Down ten
+    case kOsdPanel:
+    case kClockPanel: {  // arrows move the panel a degree, Page Up / Page Down ten
         const int step = key == VK_PRIOR || key == VK_NEXT ? 10 : 1;
         const int dx = key == VK_RIGHT ? step : key == VK_LEFT ? -step : 0;
         const int dy = key == VK_UP || key == VK_PRIOR ? step : key == VK_DOWN || key == VK_NEXT ? -step : 0;

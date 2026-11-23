@@ -16,17 +16,11 @@
 #include "engine/dxbc_patch.h"
 #include "games/lmu/mvr_pass.h"
 #include "games/lmu/mvr_probe.h"
+#include "test_util.h"
 
 using Microsoft::WRL::ComPtr;
 
 namespace {
-
-int failures = 0;
-
-void check(bool ok, const char* what) {
-    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
-    failures += ok ? 0 : 1;
-}
 
 int twoViewsOn = 0, twoViewsCalls = 0;
 int fake_two_views(ID3D11DeviceContext*, bool on) {
@@ -99,10 +93,11 @@ int SIM_QVFR_TEST_MAIN() {
         return 1;
     }
     lmu::mvr_set_two_views(&fake_two_views);
-    // The hooks are on every function the context's twelve entries hold (with multithread protection off and on, idle
+    // The hooks are on every function the context's thirteen entries hold (with multithread protection off and on, idle
     // and busy), in d3d11's code: ten, PSSetShader's with texture sharpening possible (mvr_mip_bias_hooks, before the
-    // install) and ExecuteCommandList's (the game's command lists); DrawIndexed's only with the focus post
-    // (lmu_focus_post_test). The context's vtable pointer as it was (its entries are d3d11's to rewrite).
+    // install), ExecuteCommandList's (the game's command lists) and VSSetConstantBuffers' (the remap kept at b13);
+    // DrawIndexed's only with the focus post (lmu_focus_post_test). The context's vtable pointer as it was (its entries
+    // are d3d11's to rewrite).
     lmu::mvr_mip_bias_hooks(true);
     void** const ownVtable = *reinterpret_cast<void***>(context.Get());
     check(lmu::mvr_pass_install(device.Get()), "the immediate context hooked");
@@ -110,12 +105,13 @@ int SIM_QVFR_TEST_MAIN() {
     char what[200];
     const lmu::MvrPassStats installed = lmu::mvr_pass_stats();
     std::snprintf(what, sizeof(what),
-                  "%llu functions hooked for %llu entries (twelve with PSSetShader and ExecuteCommandList: no DrawIndexed "
-                  "without the focus post; two each at least: protection off and on), %llu of them ResolveSubresource's",
+                  "%llu functions hooked for %llu entries (fourteen with PSSetShader, ExecuteCommandList, "
+                  "VSSetConstantBuffers and RSGetViewports: no DrawIndexed without the focus post; two each at least: protection off and "
+                  "on), %llu of them ResolveSubresource's",
                   static_cast<unsigned long long>(installed.contextFunctions),
                   static_cast<unsigned long long>(installed.contextEntries),
                   static_cast<unsigned long long>(installed.resolveFunctions));
-    check(installed.contextEntries == 12 && installed.contextFunctions >= 24 && installed.resolveFunctions >= 2, what);
+    check(installed.contextEntries == 14 && installed.contextFunctions >= 24 && installed.resolveFunctions >= 2, what);
     ComPtr<ID3D11DeviceContext4> context4;
     check(SUCCEEDED(context.As(&context4)) && static_cast<ID3D11DeviceContext*>(context4.Get()) == context.Get(),
           "ID3D11DeviceContext4 is the same pointer: calls through it reach the hooks too");
@@ -153,6 +149,17 @@ int SIM_QVFR_TEST_MAIN() {
     check(bound_vs(context.Get()) == twin.Get() && twoViewsOn == 1 && n == 2 && same(vps[0], 0, 0, 100, 80) &&
               same(vps[1], 100, 0, 60, 50),
           "pass 0 begins on a depth target: the twin, two views, the focus viewport beside the eye (100,0 60x50)");
+    {  // The game reading its viewport back (YEBIS's start): its own one, not our two; ours still see the two.
+        lmu::mvr_test_reads_as_game(true);
+        D3D11_VIEWPORT own[16];
+        UINT count = 0;
+        context->RSGetViewports(&count, nullptr);
+        const UINT gn = viewports(context.Get(), own);
+        lmu::mvr_test_reads_as_game(false);
+        check(count == 1 && gn == 1 && same(own[0], 0, 0, 100, 80) && viewports(context.Get(), vps) == 2 &&
+                  lmu::mvr_pass_stats().gameViewportReads >= 2,
+              "the game's viewport read in the pass: its own 100x80, not the focus view's beside it (ours: both)");
+    }
     ID3D11Buffer* cb = nullptr;
     context->VSGetConstantBuffers(13, 1, &cb);
     check(cb != nullptr, "the remap bound at cb13");
@@ -172,6 +179,25 @@ int SIM_QVFR_TEST_MAIN() {
     context->RSSetViewports(1, &quarter);
     n = viewports(context.Get(), vps);
     check(n == 2 && same(vps[1], 25, 0, 15, 12.5f), "a quarter-size pass: its focus viewport at quarter size (25,0 15x12.5)");
+    {  // The live resolution (Post Effects Low with MSAA off: no depth copy ends the cut before YEBIS starts, and YEBIS
+       // sizes its region from the viewport it reads back): the game's full viewport bound cut to the eye's, read back
+       // by the game as it set it (else its copy stretches the eye's corner over the whole target: the zoomed periphery).
+        lmu::mvr_size_cut(true, 256, 128, 100, 80);
+        const D3D11_VIEWPORT full = {0, 0, 256, 128, 0, 1};
+        context->RSSetViewports(1, &full);
+        D3D11_VIEWPORT bound[16], own[16];
+        const UINT bn = viewports(context.Get(), bound);
+        lmu::mvr_test_reads_as_game(true);
+        const UINT gn = viewports(context.Get(), own);
+        lmu::mvr_test_reads_as_game(false);
+        lmu::mvr_size_cut(false, 0, 0, 0, 0);
+        context->RSSetViewports(1, &quarter);
+        std::snprintf(what, sizeof(what),
+                      "live resolution: the game's 256x128 viewport bound as %u (%.0fx%.0f first), read back by the "
+                      "game as %u (%.0fx%.0f)",
+                      bn, bound[0].Width, bound[0].Height, gn, own[0].Width, own[0].Height);
+        check(bn == 2 && same(bound[0], 0, 0, 100, 80) && gn == 1 && same(own[0], 0, 0, 256, 128), what);
+    }
     const D3D11_RECT scissor = {0, 0, 25, 20};
     context->RSSetScissorRects(1, &scissor);
     D3D11_RECT rects[16];
@@ -762,6 +788,94 @@ O main(float4 p : POSITION, float4 c : COLOR0) {
                           "pixels differ), the focus view's as its own projection draws it (%d of 3000 differ: edges; %d lit)",
                           eyeDiff, focusDiff, lit);
             check(eyeDiff == 0 && focusDiff <= 60 && lit > 2500, what);  // gaps where neighbours' w differ, in both
+
+            // The focus mask (quad/focus_mask.h): the same pass with a trapezoid (top corners 30% in) and a 1-texel
+            // margin. The eye exactly as before; in the focus view the texels past the margin outside the shape left
+            // black (the scene's draws failed the mask's depth: the default LESS test, so the nearest is 0), the rest
+            // as before; the pass's state as the game left it after the mask.
+            {
+                const simqvfr::FocusArea trapezoid =
+                    simqvfr::focus_area_points({{-20, 50}, {20, 50}, {50, -50}, {-50, -50}});
+                lmu::mvr_focus_mask(true, trapezoid, 1);
+                ComPtr<ID3D11Texture2D> mkT;
+                ComPtr<ID3D11RenderTargetView> mkR;
+                ComPtr<ID3D11DepthStencilView> mkD;
+                target(256, 128, mkT, mkR, mkD);
+                const lmu::MvrPassStats beforeMask = lmu::mvr_pass_stats();
+                context->RSSetViewports(1, &eye);
+                context->OMSetRenderTargets(1, mkR.GetAddressOf(), mkD.Get());
+                context->VSSetShader(svs.Get(), nullptr, 0);
+                lmu::mvr_pass_begin(0, &fv, false);
+                draw_scene(eyeCb.Get());
+                D3D11_VIEWPORT after[16];
+                const UINT afterCount = viewports(context.Get(), after);
+                ID3D11DepthStencilView* boundDsv = nullptr;
+                context->OMGetRenderTargets(0, nullptr, &boundDsv);
+                const bool stateKept = bound_vs(context.Get()) == stwin.Get() && afterCount == 2 &&
+                                       same(after[1], 100, 0, 60, 50) && boundDsv == mkD.Get();
+                if (boundDsv)
+                    boundDsv->Release();
+                draw_scene(eyeCb.Get());  // a second draw in the pass: the mask isn't drawn again
+                lmu::mvr_pass_end(0);
+                lmu::mvr_focus_mask(false, trapezoid, 1);
+                const lmu::MvrPassStats afterMask = lmu::mvr_pass_stats();
+                check(stateKept, "focus mask: after it the game's state in the pass (the twin, both viewports, its depth)");
+                check(afterMask.focusMaskDraws == beforeMask.focusMaskDraws + 1 &&
+                          afterMask.focusMaskRecords == beforeMask.focusMaskRecords + 1,
+                      "focus mask: drawn once in the pass, recorded once");
+                const std::vector<uint32_t> mk = read(mkT.Get(), 256, 128);
+                int eyeChanged = 0, masked = 0, maskedLit = 0, shownChanged = 0, shown = 0, wantMasked = 0;
+                for (UINT y = 0; y < 80; ++y)
+                    for (UINT x = 0; x < 100; ++x)
+                        eyeChanged += mk[y * 256 + x] != mv[y * 256 + x] ? 1 : 0;
+                const double margin = simqvfr::focus_mask_margin(1, 60, 50);
+                simqvfr::FocusArea area = trapezoid;
+                area.aspect = 60.0f / 50.0f;
+                for (UINT y = 0; y < 50; ++y)
+                    for (UINT x = 0; x < 60; ++x) {
+                        const double inside = simqvfr::focus_area_inside(area, (x + 0.5) / 60, (y + 0.5) / 50);
+                        const uint32_t px = mk[y * 256 + 100 + x], was = mv[y * 256 + 100 + x];
+                        if (inside < -margin - 0.03) {  // well past the margin: masked
+                            ++wantMasked;
+                            masked += px == 0 ? 1 : 0;
+                            maskedLit += was != 0 ? 1 : 0;
+                        } else if (inside > 0) {  // shown: untouched
+                            ++shown;
+                            shownChanged += px != was ? 1 : 0;
+                        }
+                    }
+                std::snprintf(what, sizeof(what),
+                              "focus mask: the eye untouched (%d of 8000 differ); %d of %d texels past the margin black "
+                              "(%d lit without the mask); %d of %d shown texels differ",
+                              eyeChanged, masked, wantMasked, maskedLit, shownChanged, shown);
+                check(eyeChanged == 0 && wantMasked > 600 && masked == wantMasked && maskedLit > wantMasked / 2 &&
+                          shownChanged == 0,
+                      what);
+
+                // NVIDIA's single-pass stereo (the stand-in switch): off around the mask's command list, on again after.
+                lmu::mvr_use_instanced(false, false);
+                lmu::mvr_focus_mask(true, trapezoid, 1);
+                target(256, 128, mkT, mkR, mkD);
+                context->RSSetViewports(1, &eye);
+                context->OMSetRenderTargets(1, mkR.GetAddressOf(), mkD.Get());
+                context->VSSetShader(game.Get(), nullptr, 0);
+                lmu::mvr_pass_begin(0, &fv, false);
+                const int callsBefore = twoViewsCalls;
+                const lmu::MvrPassStats beforeNv = lmu::mvr_pass_stats();
+                context->Draw(3, 0);
+                const lmu::MvrPassStats afterNv = lmu::mvr_pass_stats();
+                std::snprintf(what, sizeof(what),
+                              "focus mask, NVIDIA's path: single-pass stereo off and on around it (%d switches), on after, "
+                              "the twin bound, two viewports",
+                              twoViewsCalls - callsBefore);
+                check(afterNv.focusMaskDraws == beforeNv.focusMaskDraws + 1 && twoViewsCalls - callsBefore == 2 &&
+                          twoViewsOn == 1 && bound_vs(context.Get()) == gameTwin.Get() &&
+                          viewports(context.Get(), after) == 2,
+                      what);
+                lmu::mvr_pass_end(0);
+                lmu::mvr_focus_mask(false, trapezoid, 1);
+                lmu::mvr_use_instanced(true);
+            }
             context->OMSetRenderTargets(1, rtv.GetAddressOf(), dsv.Get());
             context->IASetInputLayout(nullptr);
             context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R16_UINT, 0);

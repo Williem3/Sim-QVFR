@@ -6,11 +6,13 @@
 
 #include <MinHook.h>
 
+#include <atomic>
 #include <mutex>
 #include <tuple>
 #include <utility>
 
 #include "../log.h"
+#include "code_patch.h"
 
 namespace simqvfr::context_hooks {
 namespace {
@@ -40,7 +42,8 @@ struct Functions {
 };
 
 struct State {
-    ID3D11DeviceContext* context = nullptr;  // raw: the game's, alive while its session is
+    // Raw: the game's, alive while its session is. Atomic: the detours read it on game threads while uninstall clears it.
+    std::atomic<ID3D11DeviceContext*> context{nullptr};
     uint32_t wanted = 0;
     Observers observers;
     Functions functions[kEntries];
@@ -50,6 +53,11 @@ struct State {
 
 // Calls inside an observer, and one d3d11 function calling another of the same entry, go straight through.
 thread_local int depth = 0;
+// Observed detour calls, for uninstall to wait out (a caller frees its observers' state after it).
+std::atomic<int> inFlight{0};
+struct InFlight {
+    ~InFlight() { inFlight.fetch_sub(1); }
+};
 
 template <Entry E, typename... A>
 struct Detours {
@@ -57,12 +65,28 @@ struct Detours {
     static void STDMETHODCALLTYPE fn(ID3D11DeviceContext* context, A... a) {
         using Fn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, A...);
         const Fn real = reinterpret_cast<Fn>(g.functions[E].real[N]);
-        if (depth != 0 || context != g.context) {
+        if (depth != 0) {
             ++depth;
             real(context, a...);
             --depth;
             return;
         }
+        // Counted only for the game's context (other threads' deferred contexts never touch the counter): counted, then
+        // checked again, so a call uninstall's wait didn't see has seen the cleared context.
+        bool observed = context == g.context.load(std::memory_order_relaxed);
+        if (observed) {
+            inFlight.fetch_add(1);
+            observed = context == g.context.load();
+            if (!observed)
+                inFlight.fetch_sub(1);
+        }
+        if (!observed) {
+            ++depth;
+            real(context, a...);
+            --depth;
+            return;
+        }
+        const InFlight counted;
         if constexpr (E == kRSSetViewports || E == kRSSetScissorRects) {
             filter<E>(real, context, a...);
         } else if constexpr (E == kVSSetConstantBuffers1 || E == kPSSetConstantBuffers1) {
@@ -79,13 +103,19 @@ struct Detours {
         } else {
             ++depth;
             observe<E>(context, a...);
-            real(context, a...);
+            bool replaced = false;
+            if constexpr (E == kDrawIndexed || E == kDraw || E == kDrawIndexedInstanced || E == kDrawInstanced) {
+                if (g.observers.draw_replace)
+                    replaced = g.observers.draw_replace(context, E, call<E>(a...));
+            }
+            if (!replaced)
+                real(context, a...);
             if constexpr (E == kDrawIndexed || E == kDraw || E == kDrawIndexedInstanced || E == kDrawInstanced ||
                           E == kDrawIndexedInstancedIndirect || E == kDrawInstancedIndirect || E == kDrawAuto) {
                 if (g.observers.draw_after)
                     after<E>(context, a...);
                 if (g.observers.draw_call_after)
-                    call_after<E>(context, a...);
+                    g.observers.draw_call_after(context, full_call<E>(a...));
             }
             --depth;
         }
@@ -115,47 +145,59 @@ struct Detours {
     }
 
     template <Entry X>
-    static void after(ID3D11DeviceContext* c, A... a) {
-        if constexpr (X == kDrawIndexed || X == kDraw) {
-            g.observers.draw_after(c, X, std::get<0>(std::make_tuple(a...)), 1);
-        } else if constexpr (X == kDrawIndexedInstanced || X == kDrawInstanced) {
-            const auto args = std::make_tuple(a...);
-            g.observers.draw_after(c, X, std::get<0>(args), std::get<1>(args));
-        } else {
-            g.observers.draw_after(c, X, 0, 0);
-        }
-    }
-    template <Entry X>
-    static void call_after(ID3D11DeviceContext* c, A... a) {
-        DrawCall d;
-        d.entry = X;
+    static DrawCall call(A... a) {
         const auto args = std::make_tuple(a...);
+        DrawCall d;
+        d.count = std::get<0>(args);
         if constexpr (X == kDrawIndexed) {
-            d.count = std::get<0>(args);
             d.start = std::get<1>(args);
             d.baseVertex = std::get<2>(args);
         } else if constexpr (X == kDraw) {
-            d.count = std::get<0>(args);
             d.start = std::get<1>(args);
         } else if constexpr (X == kDrawIndexedInstanced) {
-            d.count = std::get<0>(args);
             d.instances = std::get<1>(args);
             d.start = std::get<2>(args);
             d.baseVertex = std::get<3>(args);
             d.startInstance = std::get<4>(args);
         } else if constexpr (X == kDrawInstanced) {
-            d.count = std::get<0>(args);
             d.instances = std::get<1>(args);
             d.start = std::get<2>(args);
             d.startInstance = std::get<3>(args);
+        }
+        return d;
+    }
+
+    // Any draw's arguments, with its entry (indirect: the buffer and offset, counts 0; DrawAuto: none).
+    template <Entry X>
+    static DrawCall full_call(A... a) {
+        DrawCall d;
+        if constexpr (X == kDrawIndexed || X == kDraw || X == kDrawIndexedInstanced || X == kDrawInstanced) {
+            d = call<X>(a...);
         } else if constexpr (X == kDrawIndexedInstancedIndirect || X == kDrawInstancedIndirect) {
+            const auto args = std::make_tuple(a...);
             d.instances = 0;
             d.indirect = std::get<0>(args);
             d.indirectOffset = std::get<1>(args);
         } else {
             d.instances = 0;
         }
-        g.observers.draw_call_after(c, d);
+        d.entry = X;
+        return d;
+    }
+
+    template <Entry X>
+    static void after(ID3D11DeviceContext* c, A... a) {
+        if constexpr (X == kDraw) {
+            const auto args = std::make_tuple(a...);
+            g.observers.draw_after(c, X, std::get<0>(args), 1, std::get<1>(args));
+        } else if constexpr (X == kDrawIndexed) {
+            g.observers.draw_after(c, X, std::get<0>(std::make_tuple(a...)), 1, 0);
+        } else if constexpr (X == kDrawIndexedInstanced || X == kDrawInstanced) {
+            const auto args = std::make_tuple(a...);
+            g.observers.draw_after(c, X, std::get<0>(args), std::get<1>(args), 0);
+        } else {
+            g.observers.draw_after(c, X, 0, 0, 0);
+        }
     }
     template <std::size_t... N>
     static void* get(int n, std::index_sequence<N...>) {
@@ -213,7 +255,7 @@ struct Detours {
     }
 };
 
-// Map returns its HRESULT, and is observed after it went on (the observer wants the mapped place).
+// Map returns its HRESULT: observed before (map_before) and after it went on (the observer wants the mapped place).
 struct MapDetours {
     template <int N>
     static HRESULT STDMETHODCALLTYPE fn(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT subresource,
@@ -221,14 +263,25 @@ struct MapDetours {
         using Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, D3D11_MAP, UINT,
                                                D3D11_MAPPED_SUBRESOURCE*);
         const Fn real = reinterpret_cast<Fn>(g.functions[kMap].real[N]);
-        if (depth == 0 && context == g.context && g.observers.map_before) {
-            ++depth;
-            g.observers.map_before(context, resource, subresource, type);
-            --depth;
+        bool observed = depth == 0 && context == g.context.load(std::memory_order_relaxed);
+        if (observed) {  // counted for uninstall's wait, as the other detours
+            inFlight.fetch_add(1);
+            observed = context == g.context.load();
+            if (!observed)
+                inFlight.fetch_sub(1);
         }
+        if (!observed) {
+            ++depth;
+            const HRESULT hr = real(context, resource, subresource, type, flags, mapped);
+            --depth;
+            return hr;
+        }
+        const InFlight counted;
         ++depth;
+        if (g.observers.map_before)
+            g.observers.map_before(context, resource, subresource, type);
         const HRESULT hr = real(context, resource, subresource, type, flags, mapped);
-        if (depth == 1 && context == g.context && SUCCEEDED(hr) && mapped && g.observers.map)
+        if (SUCCEEDED(hr) && mapped && g.observers.map)
             g.observers.map(context, resource, subresource, type, *mapped);
         --depth;
         return hr;
@@ -277,11 +330,24 @@ void* detour_for(int e, int n) {
     }
 }
 
+// Entries whose detours take the same arguments and mean the same to the observers (an indirect draw is reported as
+// 0 vertices, 0 instances either way).
+int signature(int e) { return e == kDrawInstancedIndirect ? kDrawIndexedInstancedIndirect : e; }
+
+// The entry other than `e` already hooked on `fn`, or -1. Under g.mutex.
+int owner_of(int e, void* fn) {
+    for (int o = 0; o < kEntries; ++o)
+        for (int i = 0; o != e && i < g.functions[o].count; ++i)
+            if (g.functions[o].target[i] == fn)
+                return o;
+    return -1;
+}
+
 // The function entry `e` holds now, hooked if new. Under g.mutex.
 void hook_entry(int e) {
     if (!(g.wanted & (1u << e)))
         return;
-    void* fn = (*reinterpret_cast<void** const*>(g.context))[kSlot[e]];
+    void* fn = (*reinterpret_cast<void** const*>(g.context.load()))[kSlot[e]];
     Functions& f = g.functions[e];
     for (int i = 0; i < f.count; ++i)
         if (f.target[i] == fn)
@@ -296,12 +362,30 @@ void hook_entry(int e) {
     }
     const int n = f.count;
     f.target[n] = fn;
-    if (MH_CreateHook(fn, detour_for(e, n), &f.real[n]) == MH_OK && MH_EnableHook(fn) == MH_OK) {
+    // One d3d11 function in two entries: one detour only (MinHook refuses a second), so calls through this entry reach
+    // the other entry's. Kept when they read the same arguments; otherwise neither is observed there, since the
+    // detour would read this entry's arguments as its own.
+    if (const int other = owner_of(e, fn); other >= 0) {
+        f.real[n] = fn;
+        ++g.stats.failed;
+        if (signature(other) != signature(e) && MH_DisableHook(fn) == MH_OK)
+            logf("context hooks: the context's %s and %s entries share function %p: unhooked, calls through both pass "
+                 "on unobserved", kName[other], kName[e], fn);
+        else
+            logf("context hooks: the context's %s entry shares function %p with %s: its calls are seen as %s'", kName[e],
+                 fn, kName[other], kName[other]);
+        ++f.count;
+        return;
+    }
+    const MH_STATUS created = MH_CreateHook(fn, detour_for(e, n), &f.real[n]);
+    if (created == MH_OK && MH_EnableHook(fn) == MH_OK) {
         ++g.stats.functions;
     } else {
         f.real[n] = fn;
         ++g.stats.failed;
-        logf("context hooks: the context's %s function %p couldn't be hooked", kName[e], fn);
+        // ALREADY_CREATED here: hooked by other code of ours (not this file's): its detour gets the calls, not ours.
+        logf("context hooks: the context's %s function %p couldn't be hooked%s", kName[e], fn,
+             created == MH_ERROR_ALREADY_CREATED ? " (another hook of ours is on it)" : "");
     }
     ++f.count;  // last: the detours read real[] up to it
 }
@@ -315,15 +399,13 @@ void hook_entries() {
 
 bool install(ID3D11DeviceContext* context, uint32_t wanted, const Observers& observers) {
     std::lock_guard lock(g.mutex);
-    if (!context || g.context)
-        return g.context == context && context;
-    if (const MH_STATUS init = MH_Initialize(); init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED) {
-        log_line("context hooks: MH_Initialize failed: off");
+    if (ID3D11DeviceContext* const current = g.context.load(); !context || current)
+        return current == context && context;
+    if (!minhook_ready("context hooks", ": off"))
         return false;
-    }
-    g.context = context;
     g.wanted = wanted;
     g.observers = observers;
+    g.context.store(context);  // last: the detours start observing once it's set
     ComPtr<ID3D11Device> device;
     context->GetDevice(&device);
     // A command of ours that changes nothing the game sees: a 16-byte constant buffer of our own updated.
@@ -365,14 +447,26 @@ bool install(ID3D11DeviceContext* context, uint32_t wanted, const Observers& obs
 
 void rescan() {
     std::lock_guard lock(g.mutex);
-    if (g.context)
+    if (g.context.load())
         hook_entries();
 }
 
 // The hooks stay in d3d11's code (a game thread may be inside one): with no context they pass every call straight on.
+// The detours themselves (this file's state) live for the process. Calls already inside an observer are waited out
+// (bounded) so the caller may free its observers' state after this returns; never from inside an observer.
 void uninstall() {
     std::lock_guard lock(g.mutex);
-    g.context = nullptr;
+    g.context.store(nullptr);
+    if (depth != 0)
+        return;  // inside a detour on this thread: waiting would wait on ourselves
+    const ULONGLONG start = GetTickCount64();
+    while (inFlight.load() != 0) {
+        if (GetTickCount64() - start > 500) {
+            log_line("context hooks: uninstall: a call still inside an observer after 500 ms: going on");
+            return;
+        }
+        Sleep(0);
+    }
 }
 
 Bypass::Bypass() { ++depth; }
@@ -385,7 +479,7 @@ Stats stats() {
 
 bool installed() {
     std::lock_guard lock(g.mutex);
-    return g.context != nullptr;
+    return g.context.load() != nullptr;
 }
 
 }  // namespace simqvfr::context_hooks

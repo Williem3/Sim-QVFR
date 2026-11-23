@@ -3,8 +3,10 @@
 #include "engine/dxbc_patch.h"
 
 #include <algorithm>
+#include <iterator>
 #include <cstring>
 #include <map>
+#include <set>
 
 namespace simqvfr::dxbc {
 
@@ -62,7 +64,7 @@ void md5_block(uint32_t (&s)[4], const uint8_t* block) {
 
 enum : uint32_t {
     kOpLd = 45, kOpDclResource = 88,
-    kOpAnd = 1, kOpGe = 29, kOpLt = 49, kOpMad = 50, kOpCustomData = 53, kOpMov = 54, kOpMovc = 55, kOpMul = 56,
+    kOpAnd = 1, kOpDiv = 14, kOpGe = 29, kOpLt = 49, kOpMad = 50, kOpCustomData = 53, kOpMov = 54, kOpMovc = 55, kOpMul = 56,
     kOpRet = 62, kOpRetc = 63, kOpSample = 69, kOpSampleC = 70, kOpSampleCLz = 71, kOpSampleL = 72, kOpSampleD = 73,
     kOpSampleB = 74, kOpUshr = 85, kOpDclConstantBuffer = 89, kOpDclIndexRange = 91, kOpDclInput = 95,
     kOpDclInputSgv = 96, kOpDclInputSiv = 97, kOpDclInputPs = 98, kOpDclInputPsSgv = 99, kOpDclInputPsSiv = 100,
@@ -73,10 +75,32 @@ enum : uint32_t { kTemp = 0, kInput = 1, kOutput = 2, kImm32 = 4, kImm64 = 5, kR
 enum : uint32_t { kResourceDimensionBuffer = 1, kReturnTypeUint = 4, kNameTarget = 64 };
 // System value names (declarations' name tokens and the signatures' system values share them).
 enum : uint32_t { kNamePosition = 1, kNameRenderTargetArrayIndex = 4, kNameViewportArrayIndex = 5, kNameInstanceId = 8 };
-enum : uint32_t { kComponentUint32 = 1 };
+enum : uint32_t { kComponentUint32 = 1, kComponentFloat32 = 3 };
 
 uint32_t opcode_of(uint32_t token) { return token & 0x7ff; }
-uint32_t length_of(const uint32_t* t) { return opcode_of(t[0]) == kOpCustomData ? t[1] : (t[0] >> 24) & 0x7f; }
+// The instruction's length at t with `left` tokens remaining (0: unreadable). A customdata block keeps its length in
+// its second token, which a truncated program may not have.
+uint32_t length_of(const uint32_t* t, size_t left) {
+    if (left == 0)
+        return 0;
+    if (opcode_of(t[0]) == kOpCustomData)
+        return left >= 2 ? t[1] : 0;
+    return (t[0] >> 24) & 0x7f;
+}
+// The longest instruction the 7-bit length field holds: a rewrite that grows one past it is refused.
+constexpr uint32_t kMaxInstructionLength = 0x7f;
+
+// Where the first operand starts in the instruction at t (n tokens): past the opcode token and its extended opcode
+// tokens. 0 when that chain runs past the instruction (malformed).
+size_t operands_at(const uint32_t* t, size_t n) {
+    size_t at = 1;
+    for (bool extended = (t[0] >> 31) != 0; extended; ++at) {
+        if (at >= n)
+            return 0;
+        extended = (t[at] >> 31) != 0;
+    }
+    return at <= n ? at : 0;
+}
 
 // Declarations: D3D10's (88-106), D3D11's (143-162, 206) and customdata (an immediate constant buffer).
 bool is_declaration(uint32_t op) {
@@ -112,6 +136,8 @@ struct Operand {
     uint32_t type = 0, dims = 0;
     bool index0Immediate = false;
     uint32_t index0 = 0;
+    uint32_t index1Representation = 0;  // 0 immediate, 2 relative, 3 immediate plus relative
+    uint32_t index1 = 0;                // its immediate part (representations 0 and 3)
 };
 
 // One operand at t (n tokens left): its length in tokens, 0 when it can't be read.
@@ -134,12 +160,16 @@ size_t read_operand(const uint32_t* t, size_t n, Operand& o) {
         at += comps == 1 ? 2 : comps == 2 ? 8 : 0;
     for (uint32_t d = 0; d < o.dims; ++d) {
         const uint32_t representation = (token >> (22 + 3 * d)) & 7;
+        if (d == 1)
+            o.index1Representation = representation;
         if (representation == 0 || representation == 3) {
             if (at >= n)
                 return 0;
             if (d == 0) {
                 o.index0Immediate = representation == 0;
                 o.index0 = t[at];
+            } else if (d == 1) {
+                o.index1 = t[at];
             }
             ++at;
         } else if (representation == 1 || representation == 4) {
@@ -382,7 +412,7 @@ SecondView add_second_view(const uint8_t* data, size_t size, const SecondViewOpt
     uint32_t temps = 0;
     size_t tempsAt = 0, lastOutputDcl = 0, lastCbDcl = 0, firstInstruction = 0, globalFlagsEnd = 2;
     for (size_t i = 2; i < length;) {
-        const uint32_t n = length_of(tokens + i);
+        const uint32_t n = length_of(tokens + i, length - i);
         if (n == 0 || i + n > length) {
             r.error = "instruction walk";
             return r;
@@ -390,6 +420,10 @@ SecondView add_second_view(const uint8_t* data, size_t size, const SecondViewOpt
         const uint32_t op = opcode_of(tokens[i]);
         if (!firstInstruction && !is_declaration(op))
             firstInstruction = i;
+        if ((op == kOpDclTemps && n < 2) || (op == kOpDclConstantBuffer && n < 3)) {
+            r.error = "malformed declaration";
+            return r;
+        }
         if (op == kOpDclTemps) {
             temps = tokens[i + 1];
             tempsAt = i;
@@ -413,9 +447,12 @@ SecondView add_second_view(const uint8_t* data, size_t size, const SecondViewOpt
             }
         } else if (!is_declaration(op)) {
             // Every operand read; SV_Position may only be the first (the destination) and never relatively indexed.
-            size_t at = i + 1;
-            for (bool extended = (tokens[i] >> 31) != 0; extended; ++at)
-                extended = (tokens[at] >> 31) != 0;
+            const size_t first = operands_at(tokens + i, n);
+            if (!first) {
+                r.error = "extended opcode chain past the instruction";
+                return r;
+            }
+            size_t at = i + first;
             for (int k = 0; at < i + n; ++k) {
                 Operand o;
                 const size_t len = read_operand(tokens + at, i + n - at, o);
@@ -484,7 +521,7 @@ SecondView add_second_view(const uint8_t* data, size_t size, const SecondViewOpt
             if (!tempsAt)
                 out.insert(out.end(), {instruction(kOpDclTemps, 2), 2u});
         }
-        const uint32_t n = length_of(tokens + i);
+        const uint32_t n = length_of(tokens + i, length - i);
         const uint32_t op = opcode_of(tokens[i]);
         if (op == kOpRet || op == kOpRetc)
             out.insert(out.end(), epilogue.begin(), epilogue.end());
@@ -493,9 +530,9 @@ SecondView add_second_view(const uint8_t* data, size_t size, const SecondViewOpt
         if (i == tempsAt)
             out[start + 1] = temps + 2;
         if (!is_declaration(op)) {
-            size_t at = 1;
-            for (bool extended = (tokens[i] >> 31) != 0; extended; ++at)
-                extended = (tokens[i + at] >> 31) != 0;
+            size_t at = operands_at(tokens + i, n);
+            if (!at)
+                at = n;  // not reached: the first pass refused it
             Operand o;
             const size_t len = read_operand(tokens + i + at, n - at, o);
             if (len && o.type == kOutput && o.index0Immediate && o.index0 == r.positionRegister) {
@@ -600,7 +637,7 @@ InstancedView add_instanced_view(const uint8_t* data, size_t size, const Instanc
     uint32_t temps = 0;
     size_t tempsAt = 0, lastInputDcl = 0, lastOutputDcl = 0, lastCbDcl = 0, firstInstruction = 0, globalFlagsEnd = 2;
     for (size_t i = 2; i < length;) {
-        const uint32_t n = length_of(tokens + i);
+        const uint32_t n = length_of(tokens + i, length - i);
         if (n == 0 || i + n > length) {
             r.error = "instruction walk";
             return r;
@@ -608,6 +645,10 @@ InstancedView add_instanced_view(const uint8_t* data, size_t size, const Instanc
         const uint32_t op = opcode_of(tokens[i]);
         if (!firstInstruction && !is_declaration(op))
             firstInstruction = i;
+        if ((op == kOpDclTemps && n < 2) || (op == kOpDclConstantBuffer && n < 3)) {
+            r.error = "malformed declaration";
+            return r;
+        }
         if (op == kOpDclTemps) {
             temps = tokens[i + 1];
             tempsAt = i;
@@ -645,9 +686,12 @@ InstancedView add_instanced_view(const uint8_t* data, size_t size, const Instanc
                 }
             }
         } else if (!is_declaration(op)) {
-            size_t at = i + 1;
-            for (bool extended = (tokens[i] >> 31) != 0; extended; ++at)
-                extended = (tokens[at] >> 31) != 0;
+            const size_t first = operands_at(tokens + i, n);
+            if (!first) {
+                r.error = "extended opcode chain past the instruction";
+                return r;
+            }
+            size_t at = i + first;
             for (int k = 0; at < i + n; ++k) {
                 Operand o;
                 const size_t len = read_operand(tokens + at, i + n - at, o);
@@ -760,7 +804,7 @@ InstancedView add_instanced_view(const uint8_t* data, size_t size, const Instanc
         }
         if (i == firstInstruction)
             out.insert(out.end(), prologue.begin(), prologue.end());
-        const uint32_t n = length_of(tokens + i);
+        const uint32_t n = length_of(tokens + i, length - i);
         const uint32_t op = opcode_of(tokens[i]);
         if (op == kOpRet || op == kOpRetc)
             out.insert(out.end(), epilogue.begin(), epilogue.end());
@@ -769,9 +813,9 @@ InstancedView add_instanced_view(const uint8_t* data, size_t size, const Instanc
         if (i == tempsAt)
             out[start + 1] = temps + 3;
         if (!is_declaration(op)) {
-            size_t at = 1;
-            for (bool extended = (tokens[i] >> 31) != 0; extended; ++at)
-                extended = (tokens[i + at] >> 31) != 0;
+            size_t at = operands_at(tokens + i, n);
+            if (!at)
+                at = n;  // not reached: the first pass refused it
             for (int k = 0; at < n; ++k) {
                 Operand o;
                 const size_t len = read_operand(tokens + i + at, n - at, o);
@@ -860,7 +904,7 @@ FocusMipBias add_focus_mip_bias(const uint8_t* data, size_t size, const FocusMip
     size_t tempsAt = 0, lastCbDcl = 0, lastInputDcl = 0, firstOutputDcl = 0, firstInstruction = 0, globalFlagsEnd = 2,
            positionDclAt = 0;
     for (size_t i = 2; i < length;) {
-        const uint32_t n = length_of(tokens + i);
+        const uint32_t n = length_of(tokens + i, length - i);
         if (n == 0 || i + n > length) {
             r.error = "instruction walk";
             return r;
@@ -868,12 +912,20 @@ FocusMipBias add_focus_mip_bias(const uint8_t* data, size_t size, const FocusMip
         const uint32_t op = opcode_of(tokens[i]);
         if (!firstInstruction && !is_declaration(op))
             firstInstruction = i;
+        if ((op == kOpDclTemps && n < 2) || (op == kOpDclConstantBuffer && n < 3)) {
+            r.error = "malformed declaration";
+            return r;
+        }
+        if (op == kOpSample && n + 2 > kMaxInstructionLength) {  // its sample_b's length wouldn't fit the opcode token
+            r.error = "a sample too long to bias";
+            return r;
+        }
         if (op == kOpDclTemps) {
             temps = tokens[i + 1];
             tempsAt = i;
         } else if (op == kOpDclConstantBuffer) {
             lastCbDcl = i + n;
-            if (n >= 3 && tokens[i + 2] == options.cbSlot) {
+            if (tokens[i + 2] == options.cbSlot) {
                 r.error = "the bias's constant buffer slot is in use";
                 return r;
             }
@@ -960,7 +1012,7 @@ FocusMipBias add_focus_mip_bias(const uint8_t* data, size_t size, const FocusMip
                 out.insert(out.end(), {instruction(kOpDclTemps, 2), 1u});
             out.insert(out.end(), prologue.begin(), prologue.end());
         }
-        const uint32_t n = length_of(tokens + i);
+        const uint32_t n = length_of(tokens + i, length - i);
         const uint32_t op = opcode_of(tokens[i]);
         const size_t start = out.size();
         out.insert(out.end(), tokens + i, tokens + i + n);
@@ -979,6 +1031,277 @@ FocusMipBias add_focus_mip_bias(const uint8_t* data, size_t size, const FocusMip
     out[1] = static_cast<uint32_t>(out.size());
 
     position->neverWritten |= 0x3;  // in an input signature: the components read
+    program->data.assign(reinterpret_cast<const uint8_t*>(out.data()),
+                         reinterpret_cast<const uint8_t*>(out.data()) + out.size() * 4);
+    signature->data = write_signature(inputs);
+    r.bytecode = write_chunks(chunks);
+    return r;
+}
+
+namespace {
+
+// One instruction's operands: where each starts (token offset in the instruction), its length, what it is.
+struct Op {
+    size_t at = 0, len = 0;
+    Operand o;
+    uint32_t token = 0;
+};
+bool operands_of(const uint32_t* t, size_t n, std::vector<Op>& ops) {
+    ops.clear();
+    size_t at = operands_at(t, n);
+    if (!at)
+        return false;
+    while (at < n) {
+        Op op;
+        op.at = at;
+        op.token = t[at];
+        op.len = read_operand(t + at, n - at, op.o);
+        if (!op.len)
+            return false;
+        ops.push_back(op);
+        at += op.len;
+    }
+    return true;
+}
+// A plain temp or input operand: one immediate index, no extended (modifier) token.
+bool plain(const Op& op, uint32_t type) {
+    return op.o.type == type && op.o.dims == 1 && op.o.index0Immediate && (op.token >> 31) == 0 && op.len == 2;
+}
+uint32_t mask_of(const Op& op) { return ((op.token >> 2) & 3) == 0 ? (op.token >> 4) & 0xf : 0; }
+// A source's swizzle (selection mode 1) as four components; false for a mask or select-1 operand.
+bool swizzle_of(const Op& op, int (&c)[4]) {
+    if (((op.token >> 2) & 3) != 1)
+        return false;
+    const uint32_t s = (op.token >> 4) & 0xff;
+    for (int k = 0; k < 4; ++k)
+        c[k] = (s >> (2 * k)) & 3;
+    return true;
+}
+// The components a source reads into a destination mask, in the mask's order (up to 4).
+std::vector<int> read_into(const Op& src, uint32_t mask) {
+    std::vector<int> r;
+    int c[4];
+    if (!swizzle_of(src, c))
+        return r;
+    for (int k = 0; k < 4; ++k)
+        if (mask & (1u << k))
+            r.push_back(c[k]);
+    return r;
+}
+
+}  // namespace
+
+OwnPixelLoads add_own_pixel_loads(const uint8_t* data, size_t size) {
+    OwnPixelLoads r;
+    std::vector<Chunk> chunks;
+    if (!read_chunks(data, size, chunks)) {
+        r.error = "not a DXBC container";
+        return r;
+    }
+    Chunk* program = nullptr;
+    Chunk* signature = nullptr;
+    for (Chunk& c : chunks) {
+        if (c.fourcc == fourcc("SHDR") || c.fourcc == fourcc("SHEX"))
+            program = &c;
+        else if (c.fourcc == fourcc("ISGN"))
+            signature = &c;
+    }
+    if (!program || !signature || program->data.size() < 8) {
+        r.error = !program ? "no SHDR/SHEX" : "no ISGN";
+        return r;
+    }
+    std::vector<Element> inputs;
+    if (!read_signature(signature->data, inputs)) {
+        r.error = "unreadable input signature";
+        return r;
+    }
+    Element* position = nullptr;
+    for (Element& el : inputs)
+        if (el.systemValue == kNamePosition)
+            position = &el;
+    if (!position) {
+        r.error = "no SV_Position input";
+        return r;
+    }
+    const uint32_t posReg = position->reg;
+    const auto* tokens = reinterpret_cast<const uint32_t*>(program->data.data());
+    const uint32_t version = tokens[0], length = tokens[1];
+    if ((version >> 16) != 0) {
+        r.error = "not a pixel shader";
+        return r;
+    }
+    if (size_t{length} * 4 > program->data.size() || length < 2) {
+        r.error = "program length";
+        return r;
+    }
+    constexpr uint32_t kOpFtoi = 27;
+    struct Chain {
+        uint32_t mask = 0;   // rA's components holding the screen texel
+        int comps[2] = {};   // in the mask's order
+    };
+    struct Site {
+        size_t srcAt = 0;    // the ftoi's source operand, in program tokens
+        uint32_t dstReg = 0, dstMask = 0;
+        bool confirmed = false;
+    };
+    std::map<uint32_t, Chain> chains;  // temp -> its chain
+    std::vector<Site> sites, done;
+    size_t lastInputDcl = 0, firstOutputDcl = 0, tempsAt = 0, firstInstruction = 0, positionDclAt = 0;
+    std::vector<Op> ops;
+    for (size_t i = 2; i < length;) {
+        const uint32_t n = length_of(tokens + i, length - i);
+        if (n == 0 || i + n > length) {
+            r.error = "instruction walk";
+            return r;
+        }
+        const uint32_t op = opcode_of(tokens[i]);
+        if (is_declaration(op)) {
+            if (op == kOpDclInputPs || op == kOpDclInputPsSgv || op == kOpDclInputPsSiv) {
+                lastInputDcl = i + n;
+                Operand o;
+                if (read_operand(tokens + i + 1, n - 1, o) && o.type == kInput && o.index0Immediate && o.index0 == posReg)
+                    positionDclAt = i;
+            } else if ((op == kOpDclOutput || op == kOpDclOutputSgv || op == kOpDclOutputSiv) && !firstOutputDcl) {
+                firstOutputDcl = i;
+            } else if (op == kOpDclTemps) {
+                tempsAt = i;
+            } else if (op == kOpDclIndexRange) {
+                Operand o;
+                if (read_operand(tokens + i + 1, n - 1, o) && o.type == kInput && o.index0 <= posReg &&
+                    posReg < o.index0 + tokens[i + n - 1]) {
+                    r.error = "SV_Position in an index range";
+                    return r;
+                }
+            }
+            i += n;
+            continue;
+        }
+        if (!firstInstruction)
+            firstInstruction = i;
+        const bool parsed = operands_of(tokens + i, n, ops);
+        // An ld reading a pending site's register confirms it (the coordinate is its first source).
+        if (parsed && op == kOpLd && ops.size() >= 2 && plain(ops[1], kTemp))
+            for (Site& s : sites)
+                if (s.dstReg == ops[1].o.index0)
+                    s.confirmed = true;
+        // What this instruction writes (its first operand, a temp): chains and pending sites it breaks.
+        uint32_t wReg = ~0u, wMask = 0;
+        if (parsed && !ops.empty() && ops[0].o.type == kTemp && ops[0].o.index0Immediate) {
+            wReg = ops[0].o.index0;
+            wMask = mask_of(ops[0]);
+        }
+        bool keep = false;
+        if (parsed && op == kOpDiv && ops.size() == 3 && plain(ops[0], kTemp) && plain(ops[1], kInput) &&
+            plain(ops[2], kInput) && ops[1].o.index0 == ops[2].o.index0 && ops[1].o.index0 != posReg) {
+            const uint32_t m = mask_of(ops[0]);
+            const std::vector<int> num = read_into(ops[1], m), den = read_into(ops[2], m);
+            if (num.size() == 2 && den.size() == 2 && den[0] == den[1] && num[0] != den[0] && num[1] != den[0] &&
+                num[0] != num[1]) {
+                Chain c;
+                c.mask = m;
+                int k = 0;
+                for (int b = 0; b < 4; ++b)
+                    if (m & (1u << b))
+                        c.comps[k++] = b;
+                chains[wReg] = c;
+                keep = true;
+            }
+        } else if (parsed && op == kOpMul && ops.size() == 3 && wReg != ~0u && chains.count(wReg) &&
+                   wMask == chains[wReg].mask) {
+            // rA.ab = rA.ab * x (either order): the chain goes on.
+            for (int s = 1; s <= 2; ++s)
+                if (plain(ops[s], kTemp) && ops[s].o.index0 == wReg) {
+                    const std::vector<int> in = read_into(ops[s], wMask);
+                    const Chain& c = chains[wReg];
+                    if (in.size() == 2 && in[0] == c.comps[0] && in[1] == c.comps[1])
+                        keep = true;
+                }
+        } else if (parsed && op == kOpFtoi && ops.size() == 2 && plain(ops[0], kTemp) && plain(ops[1], kTemp) &&
+                   chains.count(ops[1].o.index0)) {
+            const Chain& c = chains[ops[1].o.index0];
+            const uint32_t m = mask_of(ops[0]);
+            const std::vector<int> in = read_into(ops[1], m);
+            if (in.size() == 2 && in[0] == c.comps[0] && in[1] == c.comps[1]) {
+                Site s;
+                s.srcAt = i + ops[1].at;
+                s.dstReg = wReg;
+                s.dstMask = m;
+                // A site on the same register replaced: the older one stands or falls as it is.
+                for (auto it = sites.begin(); it != sites.end();)
+                    if (it->dstReg == wReg) {
+                        if (it->confirmed)
+                            done.push_back(*it);
+                        it = sites.erase(it);
+                    } else {
+                        ++it;
+                    }
+                sites.push_back(s);
+                wReg = ~0u;  // the new site's own write
+            }
+        }
+        if (!keep && wReg != ~0u) {
+            if (auto it = chains.find(wReg); it != chains.end() && (it->second.mask & wMask))
+                chains.erase(it);
+            for (auto it = sites.begin(); it != sites.end();)
+                if (it->dstReg == wReg && (it->dstMask & wMask)) {
+                    if (it->confirmed)
+                        done.push_back(*it);
+                    it = sites.erase(it);
+                } else {
+                    ++it;
+                }
+        }
+        // Control flow ends a straight run: keep it simple (only what one block shows).
+        if (op == kOpRet || op == kOpRetc)
+            for (const Site& s : sites)
+                if (s.confirmed)
+                    done.push_back(s);
+        if (op == kOpRet || op == kOpRetc)
+            sites.clear();
+        i += n;
+    }
+    for (const Site& s : sites)
+        if (s.confirmed)
+            done.push_back(s);
+    if (done.empty()) {
+        r.error = "no ld at a projected screen position";
+        return r;
+    }
+    std::vector<uint32_t> prog(tokens, tokens + length);
+    std::set<size_t> patched;
+    for (const Site& s : done) {
+        if (!patched.insert(s.srcAt).second)
+            continue;
+        int sw[4] = {0, 0, 0, 0};
+        int k = 0;
+        for (int b = 0; b < 4; ++b)
+            if (s.dstMask & (1u << b))
+                sw[b] = k++;  // the mask's first component takes x, its second y
+        prog[s.srcAt] = operand(2, 1, swizzle(sw[0], sw[1], sw[2], sw[3]), kInput, 1);
+        prog[s.srcAt + 1] = posReg;
+        ++r.loads;
+    }
+    // SV_Position declared where the shader didn't (its mask gains x and y where it had none).
+    std::vector<uint32_t> positionDcl;
+    if (!positionDclAt) {
+        positionDcl.push_back(instruction(kOpDclInputPsSiv, 4) | (kInterpolationLinearNoPerspective << 11));
+        dst(positionDcl, kInput, posReg, 0x3);
+        positionDcl.push_back(kNamePosition);
+    }
+    const size_t positionAt = lastInputDcl ? lastInputDcl : firstOutputDcl ? firstOutputDcl : tempsAt ? tempsAt : firstInstruction;
+    std::vector<uint32_t> out(prog.begin(), prog.begin() + 2);
+    for (size_t i = 2; i < length;) {
+        if (i == positionAt)
+            out.insert(out.end(), positionDcl.begin(), positionDcl.end());
+        const uint32_t n = length_of(prog.data() + i, length - i);
+        const size_t start = out.size();
+        out.insert(out.end(), prog.begin() + i, prog.begin() + i + n);
+        if (i == positionDclAt && ((prog[i + 1] >> 2) & 3) == 0)
+            out[start + 1] |= 0x3u << 4;
+        i += n;
+    }
+    out[1] = static_cast<uint32_t>(out.size());
+    position->neverWritten |= 0x3;
     program->data.assign(reinterpret_cast<const uint8_t*>(out.data()),
                          reinterpret_cast<const uint8_t*>(out.data()) + out.size() * 4);
     signature->data = write_signature(inputs);
@@ -1011,14 +1334,38 @@ SlotOutput add_slot_output(const uint8_t* data, size_t size, const SlotOutputOpt
         return r;
     }
     uint32_t targetName = kNameTarget;
+    bool normalTaken = false, detailTaken = false;
     for (const Element& el : outputs) {
         if (el.reg == options.reg || (el.name == "SV_Target" && el.index == options.reg)) {
             r.error = "the slot's render target is written already";
             return r;
         }
+        if (options.normalReg != ~0u &&
+            (el.reg == options.normalReg || (el.name == "SV_Target" && el.index == options.normalReg)))
+            normalTaken = true;
+        if (options.detailReg != ~0u &&
+            (el.reg == options.detailReg || (el.name == "SV_Target" && el.index == options.detailReg)))
+            detailTaken = true;
         if (el.name == "SV_Target")
             targetName = el.systemValue;  // as the compiler records it
     }
+    // The normal's inputs: TEXCOORD<first..first+2> with z in the input signature.
+    uint32_t normalInputs[3] = {~0u, ~0u, ~0u};
+    bool wantNormal = options.normalReg != ~0u && !normalTaken;
+    if (wantNormal) {
+        std::vector<Element> inputs;
+        const Chunk* isgn = nullptr;
+        for (const Chunk& c : chunks)
+            if (c.fourcc == fourcc("ISGN"))
+                isgn = &c;
+        if (isgn && read_signature(isgn->data, inputs))
+            for (const Element& el : inputs)
+                if (el.name == "TEXCOORD" && el.index >= options.normalFirst && el.index < options.normalFirst + 3 &&
+                    (el.mask & 0x4))
+                    normalInputs[el.index - options.normalFirst] = el.reg;
+        wantNormal = normalInputs[0] != ~0u && normalInputs[1] != ~0u && normalInputs[2] != ~0u;
+    }
+    bool normalDeclared[3] = {};
     const auto* tokens = reinterpret_cast<const uint32_t*>(program->data.data());
     const uint32_t version = tokens[0], length = tokens[1];
     if ((version >> 16) != 0) {
@@ -1033,7 +1380,7 @@ SlotOutput add_slot_output(const uint8_t* data, size_t size, const SlotOutputOpt
     // after the last output declaration (or before the temps / the first instruction).
     size_t globalFlagsEnd = 2, lastResourceDcl = 0, lastOutputDcl = 0, tempsAt = 0, firstInstruction = 0;
     for (size_t i = 2; i < length;) {
-        const uint32_t n = length_of(tokens + i);
+        const uint32_t n = length_of(tokens + i, length - i);
         if (n == 0 || i + n > length) {
             r.error = "instruction walk";
             return r;
@@ -1054,6 +1401,13 @@ SlotOutput add_slot_output(const uint8_t* data, size_t size, const SlotOutputOpt
             lastOutputDcl = i + n;
         } else if (op == kOpDclTemps) {
             tempsAt = i;
+        } else if (wantNormal && (op == kOpDclInputPs || op == kOpDclInputPsSgv || op == kOpDclInputPsSiv) && n >= 3) {
+            // The normal's inputs declared with their z (the shader reads them): the z is interpolated for us too.
+            const uint32_t token = tokens[i + 1];
+            const uint32_t mask = ((token >> 2) & 3) == 0 ? (token >> 4) & 0xf : 0;
+            for (int k = 0; k < 3; ++k)
+                if (((token >> 12) & 0xff) == kInput && tokens[i + 2] == normalInputs[k] && (mask & 0x4))
+                    normalDeclared[k] = true;
         }
         i += n;
     }
@@ -1061,6 +1415,70 @@ SlotOutput add_slot_output(const uint8_t* data, size_t size, const SlotOutputOpt
         r.error = "no instructions";
         return r;
     }
+    wantNormal = wantNormal && normalDeclared[0] && normalDeclared[1] && normalDeclared[2];
+    // The baked ambient occlusion: the first sample of `aoResource` into a temp whose mask has the component, copied to
+    // the normal's w right after it.
+    size_t aoAfter = 0;
+    uint32_t aoTemp = 0, aoComp = 0;
+    if (wantNormal && options.aoResource != ~0u && options.aoComponent < 4) {
+        for (size_t i = firstInstruction; i < length && !aoAfter;) {
+            const uint32_t n = length_of(tokens + i, length - i);
+            if (!n || i + n > length)
+                break;
+            const uint32_t op = opcode_of(tokens[i]);
+            if (op >= kOpSample && op <= kOpSampleB) {
+                const size_t first = operands_at(tokens + i, n);
+                Operand dst0, coord, res;
+                const size_t l0 = first ? read_operand(tokens + i + first, n - first, dst0) : 0;
+                const size_t l1 = l0 ? read_operand(tokens + i + first + l0, n - first - l0, coord) : 0;
+                const size_t l2 = l1 ? read_operand(tokens + i + first + l0 + l1, n - first - l0 - l1, res) : 0;
+                const uint32_t dtok = first ? tokens[i + first] : 0;
+                const uint32_t rtok = l2 ? tokens[i + first + l0 + l1] : 0;
+                if (l2 && res.type == kResource && res.index0Immediate && res.index0 == options.aoResource &&
+                    dst0.type == kTemp && dst0.index0Immediate && ((dtok >> 2) & 3) == 0) {
+                    // The destination component the texture's component lands in (the resource operand's swizzle
+                    // picks the texel's component for each: `sample r0.x, ..., t0.yxzw` puts its .y in r0.x).
+                    const uint32_t mask = (dtok >> 4) & 0xf;
+                    const bool swizzled = ((rtok >> 2) & 3) == 1;
+                    for (uint32_t c = 0; c < 4 && !aoAfter; ++c)
+                        if ((mask & (1u << c)) &&
+                            (swizzled ? ((rtok >> (4 + 2 * c)) & 3) : c) == options.aoComponent) {
+                            aoAfter = i + n;
+                            aoTemp = dst0.index0;
+                            aoComp = c;
+                        }
+                }
+            }
+            i += n;
+        }
+    }
+    // The bent normal: the coordinate operand of the first sample of `detailResource` (copied as it is: its register,
+    // swizzle and any modifier), written right before that sample (its result may go to the coordinate's register).
+    size_t detailAt = 0;
+    std::vector<uint32_t> detailCoord;
+    if (wantNormal && !detailTaken && options.detailReg != ~0u && options.detailResource != ~0u) {
+        for (size_t i = firstInstruction; i < length && !detailAt;) {
+            const uint32_t n = length_of(tokens + i, length - i);
+            if (!n || i + n > length)
+                break;
+            const uint32_t op = opcode_of(tokens[i]);
+            if (op >= kOpSample && op <= kOpSampleB) {
+                const size_t first = operands_at(tokens + i, n);
+                Operand dst0, coord, res;
+                const size_t l0 = first ? read_operand(tokens + i + first, n - first, dst0) : 0;
+                const size_t l1 = l0 ? read_operand(tokens + i + first + l0, n - first - l0, coord) : 0;
+                const size_t l2 = l1 ? read_operand(tokens + i + first + l0 + l1, n - first - l0 - l1, res) : 0;
+                const uint32_t ctok = l1 ? tokens[i + first + l0] : 0;
+                if (l2 && res.type == kResource && res.index0Immediate && res.index0 == options.detailResource &&
+                    (coord.type == kTemp || coord.type == kInput) && (ctok & 3) == 2 && ((ctok >> 2) & 3) == 1) {
+                    detailAt = i;
+                    detailCoord.assign(tokens + i + first + l0, tokens + i + first + l0 + l1);
+                }
+            }
+            i += n;
+        }
+    }
+    const bool wantDetail = !detailCoord.empty();
     const std::vector<uint32_t> resourceDcl = {instruction(kOpDclResource, 4) | (kResourceDimensionBuffer << 11),
                                                operand(0, 0, 0, kResource, 1), options.srvSlot,
                                                kReturnTypeUint | (kReturnTypeUint << 4) | (kReturnTypeUint << 8) |
@@ -1071,17 +1489,65 @@ SlotOutput add_slot_output(const uint8_t* data, size_t size, const SlotOutputOpt
                                         operand(2, 0, 0x1, kOutput, 1), options.reg,
                                         operand(2, 0, 0, kImm32, 0), 0u, 0u, 0u, 0u,
                                         operand(2, 1, swizzle(0, 0, 0, 0), kResource, 1), options.srvSlot};
+    std::vector<uint32_t> normalDcl, normalCode;
+    if (wantNormal) {
+        normalDcl = {instruction(kOpDclOutput, 3), operand(2, 0, 0xf, kOutput, 1), options.normalReg};
+        constexpr uint32_t kHalf = 0x3f000000u, kOne = 0x3f800000u;
+        // mad o<n>.<c>, v<row c>.z, l(0.5), l(0.5) for c = x, y, z; mov o<n>.w, l(1)
+        for (uint32_t k = 0; k < 3; ++k) {
+            normalCode.push_back(instruction(kOpMad, 15));
+            dst(normalCode, kOutput, options.normalReg, 1u << k);
+            normalCode.push_back(operand(2, 2, 2, kInput, 1));  // select-1: .z
+            normalCode.push_back(normalInputs[k]);
+            normalCode.insert(normalCode.end(), {operand(2, 0, 0, kImm32, 0), kHalf, kHalf, kHalf, kHalf});
+            normalCode.insert(normalCode.end(), {operand(2, 0, 0, kImm32, 0), kHalf, kHalf, kHalf, kHalf});
+        }
+        normalCode.push_back(instruction(kOpMov, 8));
+        dst(normalCode, kOutput, options.normalReg, 0x8);
+        normalCode.insert(normalCode.end(), {operand(2, 0, 0, kImm32, 0), kOne, kOne, kOne, kOne});
+        if (wantDetail) {  // the bent normal's target (a float target: as it is): the vertex shader's normal until the sample
+            normalDcl.insert(normalDcl.end(), {instruction(kOpDclOutput, 3), operand(2, 0, 0xf, kOutput, 1), options.detailReg});
+            for (uint32_t k = 0; k < 3; ++k) {
+                normalCode.push_back(instruction(kOpMov, 5));
+                dst(normalCode, kOutput, options.detailReg, 1u << k);
+                normalCode.push_back(operand(2, 2, 2, kInput, 1));
+                normalCode.push_back(normalInputs[k]);
+            }
+            normalCode.push_back(instruction(kOpMov, 8));
+            dst(normalCode, kOutput, options.detailReg, 0x8);
+            normalCode.insert(normalCode.end(), {operand(2, 0, 0, kImm32, 0), kOne, kOne, kOne, kOne});
+        }
+    }
+    std::vector<uint32_t> detailCode;
+    if (wantDetail) {  // mov o<detail>.xyz, <the sample's coordinate>: as it is (a cube map's needn't be unit length; a
+                       // UNORM target's x 0.5 + 0.5 clamped one past 1 and bent its direction: review, 2026-11-19)
+        detailCode.push_back(instruction(kOpMov, static_cast<uint32_t>(1 + 2 + detailCoord.size())));
+        dst(detailCode, kOutput, options.detailReg, 0x7);
+        detailCode.insert(detailCode.end(), detailCoord.begin(), detailCoord.end());
+    }
     const size_t resourceAt = lastResourceDcl ? lastResourceDcl : globalFlagsEnd;
     const size_t outputAt = lastOutputDcl ? lastOutputDcl : tempsAt ? tempsAt : firstInstruction;
     std::vector<uint32_t> out(tokens, tokens + 2);
     for (size_t i = 2; i < length;) {
         if (i == resourceAt)
             out.insert(out.end(), resourceDcl.begin(), resourceDcl.end());
-        if (i == outputAt)
+        if (i == outputAt) {
             out.insert(out.end(), outputDcl.begin(), outputDcl.end());
-        if (i == firstInstruction)
+            out.insert(out.end(), normalDcl.begin(), normalDcl.end());
+        }
+        if (i == firstInstruction) {
             out.insert(out.end(), load.begin(), load.end());
-        const uint32_t n = length_of(tokens + i);
+            out.insert(out.end(), normalCode.begin(), normalCode.end());
+        }
+        if (detailAt && i == detailAt)
+            out.insert(out.end(), detailCode.begin(), detailCode.end());
+        if (aoAfter && i == aoAfter) {  // mov o<n>.w, r<ao>.<component>
+            const uint32_t c = aoComp;
+            out.push_back(instruction(kOpMov, 5));
+            dst(out, kOutput, options.normalReg, 0x8);
+            src_temp(out, aoTemp, swizzle(static_cast<int>(c), static_cast<int>(c), static_cast<int>(c), static_cast<int>(c)));
+        }
+        const uint32_t n = length_of(tokens + i, length - i);
         out.insert(out.end(), tokens + i, tokens + i + n);
         i += n;
     }
@@ -1092,9 +1558,495 @@ SlotOutput add_slot_output(const uint8_t* data, size_t size, const SlotOutputOpt
         ++at;
     outputs.insert(outputs.begin() + static_cast<std::ptrdiff_t>(at),
                    Element{"SV_Target", options.reg, targetName, kComponentUint32, options.reg, 0x1, 0xe});
+    if (wantNormal) {
+        size_t nat = 0;
+        while (nat < outputs.size() && outputs[nat].reg < options.normalReg)
+            ++nat;
+        outputs.insert(outputs.begin() + static_cast<std::ptrdiff_t>(nat),
+                       Element{"SV_Target", options.normalReg, targetName, kComponentFloat32, options.normalReg, 0xf, 0x0});
+        r.normal = true;
+        r.ao = aoAfter != 0;
+        if (wantDetail) {
+            size_t dat = 0;
+            while (dat < outputs.size() && outputs[dat].reg < options.detailReg)
+                ++dat;
+            outputs.insert(outputs.begin() + static_cast<std::ptrdiff_t>(dat),
+                           Element{"SV_Target", options.detailReg, targetName, kComponentFloat32, options.detailReg, 0xf, 0x0});
+            r.detail = true;
+        }
+    }
     program->data.assign(reinterpret_cast<const uint8_t*>(out.data()),
                          reinterpret_cast<const uint8_t*>(out.data()) + out.size() * 4);
     signature->data = write_signature(outputs);
+    r.bytecode = write_chunks(chunks);
+    return r;
+}
+
+bool vertex_normal_rows(const uint8_t* data, size_t size, uint32_t first) {
+    std::vector<Chunk> chunks;
+    if (!read_chunks(data, size, chunks))
+        return false;
+    const Chunk* program = nullptr;
+    const Chunk* signature = nullptr;
+    for (const Chunk& c : chunks) {
+        if (c.fourcc == fourcc("SHDR") || c.fourcc == fourcc("SHEX"))
+            program = &c;
+        else if (c.fourcc == fourcc("OSGN"))
+            signature = &c;
+    }
+    std::vector<Element> outputs;
+    if (!program || !signature || program->data.size() < 8 || !read_signature(signature->data, outputs))
+        return false;
+    uint32_t rows[3] = {~0u, ~0u, ~0u};
+    for (const Element& el : outputs)
+        if (el.name == "TEXCOORD" && el.index >= first && el.index < first + 3)
+            rows[el.index - first] = el.reg;
+    if (rows[0] == ~0u || rows[1] == ~0u || rows[2] == ~0u)
+        return false;
+    const size_t words = program->data.size() / 4;
+    std::vector<uint32_t> t(words);
+    std::memcpy(t.data(), program->data.data(), words * 4);
+    if ((t[0] >> 16) != 1 || t[1] > words)  // a vertex shader
+        return false;
+    // Per row: the temp register whose component k (x, y, z for the rows) a `mov o<row>.z, r<T>.<k>` copies.
+    int temp[3] = {-1, -1, -1};
+    bool clash = false;
+    for (size_t i = 2; i < t[1];) {
+        const uint32_t n = length_of(&t[i], t[1] - i);
+        if (!n || i + n > t[1])
+            return false;
+        if (opcode_of(t[i]) == kOpMov && !(t[i] >> 31) && n >= 5) {
+            Operand d, s;
+            const size_t dl = read_operand(&t[i + 1], n - 1, d);
+            const size_t sl = dl ? read_operand(&t[i + 1 + dl], n - 1 - dl, s) : 0;
+            const uint32_t dtok = t[i + 1], stok = dl ? t[i + 1 + dl] : 0;
+            if (dl && sl && d.type == kOutput && d.index0Immediate && ((dtok >> 2) & 3) == 0) {
+                const uint32_t mask = (dtok >> 4) & 0xf;
+                for (int k = 0; k < 3; ++k) {
+                    if (d.index0 != rows[k] || !(mask & 0x4))
+                        continue;
+                    // The z of this row: from one temp's component k (the swizzle's z slot picks k, or select-1 k).
+                    const uint32_t mode = (stok >> 2) & 3;
+                    const uint32_t comp = mode == 1 ? (stok >> (4 + 2 * 2)) & 3 : mode == 2 ? (stok >> 4) & 3 : 9;
+                    if (s.type == kTemp && s.index0Immediate && comp == static_cast<uint32_t>(k))
+                        temp[k] = temp[k] < 0 || temp[k] == static_cast<int>(s.index0) ? static_cast<int>(s.index0) : -2;
+                    else
+                        clash = true;  // the row's z from anything else
+                }
+            }
+        }
+        i += n;
+    }
+    return !clash && temp[0] >= 0 && temp[0] == temp[1] && temp[1] == temp[2];
+}
+
+bool constant_buffer_static_rows(const uint8_t* data, size_t size, uint32_t slot, uint64_t (&rows)[64]) {
+    std::fill(std::begin(rows), std::end(rows), 0ull);
+    std::vector<Chunk> chunks;
+    if (!read_chunks(data, size, chunks))
+        return false;
+    for (const Chunk& c : chunks) {
+        if (c.fourcc != fourcc("SHDR") && c.fourcc != fourcc("SHEX"))
+            continue;
+        const size_t words = c.data.size() / 4;
+        if (words < 2)
+            return false;
+        std::vector<uint32_t> t(words);
+        std::memcpy(t.data(), c.data.data(), words * 4);
+        for (size_t i = 2; i < words;) {
+            const uint32_t n = length_of(&t[i], words - i);
+            if (!n || i + n > words)
+                return false;
+            const uint32_t op = opcode_of(t[i]);
+            if (!is_declaration(op)) {
+                const size_t first = operands_at(&t[i], n);
+                if (!first)
+                    return false;
+                for (size_t at = i + first; at < i + n;) {
+                    Operand o;
+                    const size_t len = read_operand(&t[at], i + n - at, o);
+                    if (!len)
+                        return false;
+                    if (o.type == kConstantBuffer && o.dims == 2 && o.index0Immediate && o.index0 == slot &&
+                        o.index1Representation == 0 && o.index1 < 4096)
+                        rows[o.index1 / 64] |= 1ull << (o.index1 % 64);
+                    at += len;
+                }
+            }
+            i += n;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool constant_buffer_colour_rows(const uint8_t* data, size_t size, uint32_t slot, uint64_t (&rows)[64]) {
+    std::fill(std::begin(rows), std::end(rows), 0ull);
+    std::vector<Chunk> chunks;
+    if (!read_chunks(data, size, chunks))
+        return false;
+    for (const Chunk& c : chunks) {
+        if (c.fourcc != fourcc("SHDR") && c.fourcc != fourcc("SHEX"))
+            continue;
+        const size_t words = c.data.size() / 4;
+        if (words < 2)
+            return false;
+        std::vector<uint32_t> t(words);
+        std::memcpy(t.data(), c.data.data(), words * 4);
+        for (size_t i = 2; i < words;) {
+            const uint32_t n = length_of(&t[i], words - i);
+            if (!n || i + n > words)
+                return false;
+            const uint32_t op = opcode_of(t[i]);
+            if (!is_declaration(op)) {
+                const size_t first = operands_at(&t[i], n);
+                if (!first)
+                    return false;
+                for (size_t at = i + first; at < i + n;) {
+                    Operand o;
+                    const size_t len = read_operand(&t[at], i + n - at, o);
+                    if (!len)
+                        return false;
+                    const uint32_t token = t[at];
+                    if (o.type == kConstantBuffer && o.dims == 2 && o.index0Immediate && o.index0 == slot &&
+                        o.index1Representation == 0 && o.index1 < 4096 && (token & 3) == 2 && ((token >> 2) & 3) == 1) {
+                        const uint32_t s = (token >> 4) & 0xff;
+                        unsigned seen = 0;
+                        for (int k = 0; k < 4; ++k)
+                            seen |= 1u << ((s >> (2 * k)) & 3);
+                        if (((seen & 1) + ((seen >> 1) & 1) + ((seen >> 2) & 1) + ((seen >> 3) & 1)) >= 3)
+                            rows[o.index1 / 64] |= 1ull << (o.index1 % 64);
+                    }
+                    at += len;
+                }
+            }
+            i += n;
+        }
+        return true;
+    }
+    return false;
+}
+
+uint32_t constant_buffer_vectors(const uint8_t* data, size_t size, uint32_t slot) {
+    std::vector<Chunk> chunks;
+    if (!read_chunks(data, size, chunks))
+        return 0;
+    for (const Chunk& c : chunks) {
+        if (c.fourcc != fourcc("SHDR") && c.fourcc != fourcc("SHEX"))
+            continue;
+        const size_t words = c.data.size() / 4;
+        if (words < 2)
+            return 0;
+        std::vector<uint32_t> t(words);
+        std::memcpy(t.data(), c.data.data(), words * 4);
+        for (size_t i = 2; i < words;) {
+            const uint32_t n = length_of(&t[i], words - i);
+            if (!n || i + n > words)
+                break;
+            // dcl_constantbuffer cbN[size]: the operand (a constant buffer, two immediate indices), N, size.
+            if (opcode_of(t[i]) == kOpDclConstantBuffer && n >= 4 && ((t[i + 1] >> 12) & 0xff) == kConstantBuffer &&
+                ((t[i + 1] >> 20) & 3) == 2 && t[i + 2] == slot)
+                return t[i + 3];
+            i += n;
+        }
+    }
+    return 0;
+}
+
+PositionRemap add_position_remap(const uint8_t* data, size_t size, const PositionRemapOptions& options) {
+    PositionRemap r;
+    std::vector<Chunk> chunks;
+    if (!read_chunks(data, size, chunks)) {
+        r.error = "not a DXBC container";
+        return r;
+    }
+    int programAt = -1, outputsAt = -1;
+    for (size_t c = 0; c < chunks.size(); ++c)
+        if (chunks[c].fourcc == fourcc("SHDR") || chunks[c].fourcc == fourcc("SHEX"))
+            programAt = static_cast<int>(c);
+        else if (chunks[c].fourcc == fourcc("OSGN"))
+            outputsAt = static_cast<int>(c);
+    if (programAt < 0 || outputsAt < 0 || chunks[programAt].data.size() < 8) {
+        r.error = programAt < 0 ? "no SHDR/SHEX" : "no OSGN";
+        return r;
+    }
+    std::vector<Element> outputs;
+    if (!read_signature(chunks[outputsAt].data, outputs)) {
+        r.error = "unreadable output signature";
+        return r;
+    }
+    uint32_t positionRegister = ~0u;
+    for (const Element& el : outputs)
+        if (el.systemValue == kNamePosition)
+            positionRegister = el.reg;
+    if (positionRegister == ~0u) {
+        r.error = "no SV_Position output";
+        return r;
+    }
+    const size_t words = chunks[programAt].data.size() / 4;
+    std::vector<uint32_t> tokens(words);
+    std::memcpy(tokens.data(), chunks[programAt].data.data(), words * 4);
+    const uint32_t version = tokens[0], length = tokens[1];
+    if ((version >> 16) != 1) {
+        r.error = "not a vertex shader";
+        return r;
+    }
+    if (length < 2 || length > words) {
+        r.error = "program length";
+        return r;
+    }
+    const uint32_t reg = options.inputRegister;
+    // The operand at `at` (its token) of an instruction: its immediate values' place (kImm32), else 0.
+    const auto imm_values = [&](size_t at, size_t len) -> size_t {
+        const uint32_t comps = tokens[at] & 3;
+        const size_t values = comps == 1 ? 1 : comps == 2 ? 4 : 0;
+        return values && len > values ? at + len - values : 0;
+    };
+    const auto has_value = [&](size_t at, size_t len, float want) {
+        const size_t v = imm_values(at, len);
+        if (!v)
+            return false;
+        for (size_t k = v; k < at + len; ++k) {
+            float f;
+            std::memcpy(&f, &tokens[k], 4);
+            if (f == want)
+                return true;
+        }
+        return false;
+    };
+
+    // First pass: the declarations, and every read of the input classified.
+    uint32_t temps = 0;
+    size_t tempsAt = 0, lastCbDcl = 0, globalFlagsEnd = 2, firstInstruction = 0;
+    int reads = 0, positionWrites = 0;
+    for (size_t i = 2; i < length;) {
+        const uint32_t n = length_of(&tokens[i], length - i);
+        if (n == 0 || i + n > length) {
+            r.error = "instruction walk";
+            return r;
+        }
+        const uint32_t op = opcode_of(tokens[i]);
+        if (!firstInstruction && !is_declaration(op))
+            firstInstruction = i;
+        if (op == kOpDclTemps) {
+            if (n < 2) {
+                r.error = "malformed declaration";
+                return r;
+            }
+            temps = tokens[i + 1];
+            tempsAt = i;
+        } else if (op == kOpDclConstantBuffer) {
+            if (n < 4) {
+                r.error = "malformed declaration";
+                return r;
+            }
+            lastCbDcl = i + n;
+            if (tokens[i + 2] == options.cbSlot) {
+                r.error = "the remap's constant buffer slot is in use";
+                return r;
+            }
+        } else if (op == kOpDclGlobalFlags) {
+            globalFlagsEnd = i + n;
+        } else if (op == kOpDclIndexRange) {
+            Operand o;
+            if (read_operand(&tokens[i + 1], n - 1, o) && ((o.type == kInput && o.index0 <= reg && reg < o.index0 + tokens[i + n - 1]) ||
+                                                           (o.type == kOutput && o.index0 <= positionRegister &&
+                                                            positionRegister < o.index0 + tokens[i + n - 1]))) {
+                r.error = "the input or the position in an index range";
+                return r;
+            }
+        } else if (!is_declaration(op)) {
+            const size_t first = operands_at(&tokens[i], n);
+            if (!first) {
+                r.error = "extended opcode chain past the instruction";
+                return r;
+            }
+            struct Read {
+                Operand o;
+                size_t at, len;
+            } ops[6];
+            int count = 0;
+            bool input = false;
+            for (size_t at = i + first; at < i + n;) {
+                Operand o;
+                const size_t len = read_operand(&tokens[at], i + n - at, o);
+                if (!len) {
+                    r.error = "unreadable operand (opcode " + std::to_string(op) + ")";
+                    return r;
+                }
+                if (o.type == kOutput && (!o.index0Immediate || o.index0 == positionRegister)) {
+                    if (count != 0 || !o.index0Immediate) {
+                        r.error = "SV_Position written other than as a first operand";
+                        return r;
+                    }
+                    ++positionWrites;
+                }
+                if (o.type == kInput) {
+                    if (!o.index0Immediate) {
+                        r.error = "an input read by a relative index";
+                        return r;
+                    }
+                    if (o.index0 == reg) {
+                        if ((tokens[at] >> 31) != 0) {
+                            r.error = "the input read with a modifier";
+                            return r;
+                        }
+                        input = true;
+                    }
+                }
+                if (count < 6)
+                    ops[count] = {o, at, len};
+                ++count;
+                at += len;
+            }
+            if (input) {
+                ++reads;
+                const auto is_input = [&](int k) { return ops[k].o.type == kInput && ops[k].o.index0 == reg; };
+                const auto cb0_row = [&](int k) {
+                    const Operand& o = ops[k].o;
+                    return o.type == kConstantBuffer && o.dims == 2 && o.index0Immediate && o.index0 == 0 &&
+                                   o.index1Representation == 0
+                               ? static_cast<int>(o.index1)
+                               : -1;
+                };
+                bool known = false;
+                if (op == kOpMad && count == 4 && is_input(1) && !is_input(2) && !is_input(3)) {
+                    if (ops[2].o.type == kImm32 && ops[3].o.type == kImm32)  // the clip position
+                        known = has_value(ops[2].at, ops[2].len, 2.0f) && has_value(ops[3].at, ops[3].len, -1.0f);
+                    else if (const int k = cb0_row(2); k >= 0 && k == cb0_row(3) && (r.rectRow < 0 || r.rectRow == k)) {
+                        r.rectRow = k;  // a rectangle: v * row.zw + row.xy
+                        known = true;
+                    }
+                } else if (op == kOpMul && count == 3 && (is_input(1) != is_input(2))) {
+                    if (const int s = cb0_row(is_input(1) ? 2 : 1); s >= 0 && (r.sizeRow < 0 || r.sizeRow == s)) {
+                        r.sizeRow = s;  // screen pixels: v * the viewport size
+                        known = true;
+                    }
+                }
+                if (!known) {
+                    r.error = "the input read other than as a position, rectangle or screen size (opcode " +
+                              std::to_string(op) + ")";
+                    return r;
+                }
+            }
+        }
+        i += n;
+    }
+    if (!firstInstruction || reads == 0) {
+        r.error = reads ? "no instructions" : "the input never read";
+        return r;
+    }
+    if (r.rectRow >= 0 && r.rectRow == r.sizeRow) {
+        r.error = "one row as rectangle and size";
+        return r;
+    }
+    // The caller rewrites those two rows for the region, so nothing else may read them: the rectangle row nowhere else,
+    // the size row only as size.zw / size.xy (a texel size: the caller keeps that ratio).
+    for (size_t i = firstInstruction; (r.rectRow >= 0 || r.sizeRow >= 0) && i < length;) {
+        const uint32_t n = length_of(&tokens[i], length - i);
+        const uint32_t op = opcode_of(tokens[i]);
+        if (!is_declaration(op)) {
+            bool input = false;
+            int rect = 0, sized = 0, operands = 0;
+            for (size_t at = i + operands_at(&tokens[i], n); at < i + n; ++operands) {
+                Operand o;
+                const size_t len = read_operand(&tokens[at], i + n - at, o);
+                if (!len)
+                    break;
+                input = input || (o.type == kInput && o.index0 == reg);
+                if (o.type == kConstantBuffer && o.dims == 2 && o.index0 == 0 && o.index1Representation == 0) {
+                    rect += static_cast<int>(o.index1) == r.rectRow ? 1 : 0;
+                    sized += static_cast<int>(o.index1) == r.sizeRow ? 1 : 0;
+                }
+                at += len;
+            }
+            if (!input && rect) {
+                r.error = "the rectangle row read elsewhere";
+                return r;
+            }
+            if (!input && sized && !(op == kOpDiv && sized == 2 && operands == 3)) {
+                r.error = "the size row read elsewhere";
+                return r;
+            }
+        }
+        i += n;
+    }
+    if (positionWrites == 0) {
+        r.error = "SV_Position never written";
+        return r;
+    }
+    const uint32_t tempP = temps, tempT = temps + 1;  // the remapped vertex; the position before its undo
+
+    const std::vector<uint32_t> cbDcl = {instruction(kOpDclConstantBuffer, 4),
+                                         operand(2, 1, swizzle(0, 1, 2, 3), kConstantBuffer, 2), options.cbSlot, 2};
+    // Before each ret: position.xy = T.xy * cb[1].xy + cb[1].zw (the remap's effect on the clip position undone, so
+    // the draw covers the pixels it did); position.zw = T.zw.
+    std::vector<uint32_t> epilogue;
+    epilogue.push_back(instruction(kOpMad, 11));
+    dst(epilogue, kOutput, positionRegister, 0x3);
+    src_temp(epilogue, tempT, swizzle(0, 1, 0, 0));
+    src_cb(epilogue, options.cbSlot, 1, swizzle(0, 1, 0, 0));
+    src_cb(epilogue, options.cbSlot, 1, swizzle(2, 3, 2, 2));
+    epilogue.push_back(instruction(kOpMov, 5));
+    dst(epilogue, kOutput, positionRegister, 0xc);
+    src_temp(epilogue, tempT, swizzle(0, 1, 2, 3));
+    // At the start: P.zw = 0; P.xy = v.xy * cb[0].xy + cb[0].zw.
+    std::vector<uint32_t> prologue;
+    prologue.push_back(instruction(kOpMov, 8));
+    dst(prologue, kTemp, tempP, 0xc);
+    prologue.insert(prologue.end(), {operand(2, 0, 0, kImm32, 0), 0u, 0u, 0u, 0u});
+    prologue.push_back(instruction(kOpMad, 11));  // 1 + dst 2 + input 2 + two constants of 3
+    dst(prologue, kTemp, tempP, 0x3);
+    src_input(prologue, reg, swizzle(0, 1, 0, 0));
+    src_cb(prologue, options.cbSlot, 0, swizzle(0, 1, 0, 0));
+    src_cb(prologue, options.cbSlot, 0, swizzle(2, 3, 2, 2));
+
+    const size_t cbAt = lastCbDcl ? lastCbDcl : globalFlagsEnd;
+    const auto retarget = [](std::vector<uint32_t>& code, size_t at, uint32_t type, uint32_t index) {
+        code[at] = (code[at] & ~(0xffu << 12)) | (type << 12);
+        size_t idx = at + 1;  // the first index: past any extended operand tokens
+        for (bool extended = (code[at] >> 31) != 0; extended; ++idx)
+            extended = (code[idx] >> 31) != 0;
+        code[idx] = index;
+    };
+    std::vector<uint32_t> out(tokens.begin(), tokens.begin() + 2);
+    for (size_t i = 2; i < length;) {
+        if (i == cbAt)
+            out.insert(out.end(), cbDcl.begin(), cbDcl.end());
+        if (i == firstInstruction) {
+            if (!tempsAt)
+                out.insert(out.end(), {instruction(kOpDclTemps, 2), 2u});
+            out.insert(out.end(), prologue.begin(), prologue.end());
+        }
+        const uint32_t n = length_of(&tokens[i], length - i);
+        const uint32_t op = opcode_of(tokens[i]);
+        if (op == kOpRet || op == kOpRetc)
+            out.insert(out.end(), epilogue.begin(), epilogue.end());
+        const size_t start = out.size();
+        out.insert(out.end(), tokens.begin() + i, tokens.begin() + i + n);
+        if (i == tempsAt)
+            out[start + 1] = temps + 2;
+        if (!is_declaration(op)) {
+            size_t at = operands_at(&tokens[i], n);
+            for (int k = 0; at && at < n; ++k) {
+                Operand o;
+                const size_t len = read_operand(&tokens[i + at], n - at, o);
+                if (!len)
+                    break;
+                if (o.type == kInput && o.index0Immediate && o.index0 == reg)
+                    retarget(out, start + at, kTemp, tempP);
+                else if (k == 0 && o.type == kOutput && o.index0Immediate && o.index0 == positionRegister)
+                    retarget(out, start + at, kTemp, tempT);
+                at += len;
+            }
+        }
+        i += n;
+    }
+    if (cbAt >= length)
+        out.insert(out.end(), cbDcl.begin(), cbDcl.end());
+    out[1] = static_cast<uint32_t>(out.size());
+    chunks[programAt].data.assign(reinterpret_cast<const uint8_t*>(out.data()),
+                                  reinterpret_cast<const uint8_t*>(out.data()) + out.size() * 4);
     r.bytecode = write_chunks(chunks);
     return r;
 }

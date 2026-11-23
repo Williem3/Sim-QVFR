@@ -1,5 +1,7 @@
 #include "settings_menu.h"
 
+#include "corner_fit.h"
+#include "focus_mask.h"
 #include "fov_crop.h"
 #include "views4_layout.h"
 
@@ -8,10 +10,21 @@
 
 #include <windows.h>
 
-#include "../ini_put.h"
+#include "../ini.h"
+#include "../lang.h"
 
 namespace simqvfr {
 namespace {
+
+// The menu's words in the player's language for the panel (`shown`), or in English for the log ("settings menu: ...
+// -> ..." stays English whatever the language). Literals passed here are marked I18N for tools/lang_extract.py.
+struct Words {
+    bool shown = true;
+    const wchar_t* t(const wchar_t* english) const { return shown ? lang::tr(english) : english; }
+    std::wstring f(const wchar_t* english, std::initializer_list<std::pair<const wchar_t*, std::wstring>> args) const {
+        return shown ? lang::trf(english, args) : lang::fill(english, args);
+    }
+};
 
 struct Spec {
     MenuItem item;
@@ -19,97 +32,158 @@ struct Spec {
     int min, max, step;
 };
 
-// The launcher's ranges (kOuterRange, kInnerRange, kSizeRange, kFeatherRange, kCornerRange).
+// A slider of the shared table's key (qvfr_settings.h), so the menu's ranges and steps are the launcher's and the layer's.
+constexpr Spec spec_of(MenuItem item, const wchar_t* label, const IniInt& k) { return {item, label, k.min, k.max, k.step}; }
+static_assert(kCropTop.max == static_cast<int>(kCropMax * 100), "the table's crop sides are fov_crop.h's kCropMax");
+
 constexpr Spec kSpecs[] = {
-    {MenuItem::Periphery, L"Periphery", 10, 100, 5},  {MenuItem::Density, L"Focus density", 50, 400, 5},
-    {MenuItem::ObjectDetail, L"Object detail", 0, 100, 10},  // the launcher's kObjectDetailRange
-    {MenuItem::Sharpening, L"Sharpening", 0, 100, 5},        // the launcher's kSharpenRange
-    {MenuItem::FocusQuadDistance, L"Focus quad distance", 0, kFocusQuadSteps - 1, 1},  // steps of kFocusQuadDistances
-    {MenuItem::Width, L"Focus width", 10, 100, 1},     {MenuItem::Height, L"Focus height", 10, 100, 1},
-    {MenuItem::Feather, L"Feather", 0, 50, 1},         {MenuItem::Corners, L"Corners", 0, 100, 5},
-    {MenuItem::Outline, L"Outline", 0, 1, 1},          {MenuItem::EyeTracking, L"Eye tracking", 0, 1, 1},
-    {MenuItem::FocusOffset, L"Focus up / down", -kFocusOffsetMax, kFocusOffsetMax, 1},
-    {MenuItem::GazeDeadzone, L"Gaze dead-zone", 0, kGazeDeadzoneMax, 5},  // tenths of a degree, 0.5 a step
-    // The Focus shape page: each corner's insets, percent of the box (focus_shape.h's kFocusCornerMax).
-    {MenuItem::Shape, L"Shape", 0, 1, 1},
-    {MenuItem::ShapeTopLeftIn, L"Top left in", 0, kFocusCornerMax, 5},
-    {MenuItem::ShapeTopLeftDown, L"Top left down", 0, kFocusCornerMax, 5},
-    {MenuItem::ShapeTopRightIn, L"Top right in", 0, kFocusCornerMax, 5},
-    {MenuItem::ShapeTopRightDown, L"Top right down", 0, kFocusCornerMax, 5},
-    {MenuItem::ShapeBottomLeftIn, L"Bottom left in", 0, kFocusCornerMax, 5},
-    {MenuItem::ShapeBottomLeftUp, L"Bottom left up", 0, kFocusCornerMax, 5},
-    {MenuItem::ShapeBottomRightIn, L"Bottom right in", 0, kFocusCornerMax, 5},
-    {MenuItem::ShapeBottomRightUp, L"Bottom right up", 0, kFocusCornerMax, 5},
+    spec_of(MenuItem::Periphery, I18N(L"Periphery resolution"), kPeripheryScale),
+    spec_of(MenuItem::Density, I18N(L"Focus density"), kFocusDensity),
+    spec_of(MenuItem::ObjectDetail, I18N(L"Object detail"), kObjectDetail),
+    spec_of(MenuItem::Sharpening, I18N(L"Sharpening"), kSharpenPercent),
+    spec_of(MenuItem::TextureMatch, I18N(L"Periphery texture match"), kPeripheryTextureMatch),
+    // The Colour page (color_grade.h): the switch, exposure in tenths of a stop, the rest in percent.
+    spec_of(MenuItem::ColorOn, I18N(L"Color correction"), kColorCorrection),
+    spec_of(MenuItem::ColorExposure, I18N(L"Exposure"), kColorExposure),
+    spec_of(MenuItem::ColorBrightness, I18N(L"Brightness"), kColorBrightness),
+    spec_of(MenuItem::ColorContrast, I18N(L"Contrast"), kColorContrast),
+    spec_of(MenuItem::ColorSaturation, I18N(L"Saturation"), kColorSaturation),
+    // Night cars (car_lighting.h): the switch, then percent each.
+    spec_of(MenuItem::CarLightOn, I18N(L"Night car lighting"), kCarLight),
+    {MenuItem::CarLightQuality, I18N(L"Quality"), 0, kCarLightPresets - 1, 1},
+    spec_of(MenuItem::CarLightFill, I18N(L"Fill light"), kCarLightFill),
+    spec_of(MenuItem::CarLightOcclusion, I18N(L"Ambient occlusion"), kCarLightOcclusion),
+    spec_of(MenuItem::CarLightHighlights, I18N(L"Highlights"), kCarLightHighlights),
+    spec_of(MenuItem::CarLightGloss, I18N(L"Paint gloss"), kCarLightGloss),
+    spec_of(MenuItem::CarLightSmooth, I18N(L"Smoothing"), kCarLightSmooth),
+    spec_of(MenuItem::CarLightShadows, I18N(L"Floodlight shadows"), kCarLightShadows),
+    spec_of(MenuItem::CarLightDetail, I18N(L"Paint detail"), kCarLightDetail),
+    spec_of(MenuItem::CarLightReflections, I18N(L"Lacquer reflections"), kCarLightReflections),
+    spec_of(MenuItem::CarLightHeadlights, I18N(L"Headlight highlights"), kCarLightHeadlights),
+    spec_of(MenuItem::CarLightGround, I18N(L"Shadows on the ground"), kCarLightGround),
+    spec_of(MenuItem::CarLightNightVision, I18N(L"Night vision color"), kCarLightNightVision),
+    spec_of(MenuItem::EyeOff, I18N(L"Eye off"), kEyeOff),  // [quad] eye_off: none, left, right
+    // Steps of kFocusQuadDistances.
+    {MenuItem::FocusQuadDistance, I18N(L"Focus quad distance"), 0, kFocusQuadSteps - 1, 1},
+    spec_of(MenuItem::Width, I18N(L"Focus width"), kFocusPercent),
+    spec_of(MenuItem::Height, I18N(L"Focus height"), kFocusHeightPercent),
+    spec_of(MenuItem::Feather, I18N(L"Feather"), kFeatherPercent),
+    spec_of(MenuItem::Corners, I18N(L"Corner radius"), kCornerRadiusPercent),
+    spec_of(MenuItem::Outline, I18N(L"Show focus outline"), kDebugBorder),
+    spec_of(MenuItem::FocusCorridor, I18N(L"Road focus"), kFocusCorridor),
+    spec_of(MenuItem::FocusCorridorWidth, I18N(L"Road width"), kFocusCorridorWidth),
+    spec_of(MenuItem::FocusCorridorHeight, I18N(L"Road height"), kFocusCorridorHeight),
+    spec_of(MenuItem::FocusCorridorPreset, I18N(L"Cockpit preset"), kFocusCorridorPreset),
+    spec_of(MenuItem::FocusCorridorSpread, I18N(L"Road widening"), kFocusCorridorSpread),
+    spec_of(MenuItem::FocusCorridorBlend, I18N(L"Road edge blend"), kFocusCorridorBlend),
+    spec_of(MenuItem::FocusCorridorShow, I18N(L"Show Road focus area"), kFocusCorridorShow),
+    spec_of(MenuItem::EyeTracking, I18N(L"Foveated mode"), kGaze),
+    {MenuItem::FocusOffset, I18N(L"Gaze offset"), -kFocusOffsetMax, kFocusOffsetMax, 1},
+    {MenuItem::FocusOffsetX, I18N(L"Horizontal gaze offset"), -kFocusOffsetMax, kFocusOffsetMax, 1},
+    {MenuItem::GazeDeadzone, I18N(L"Gaze dead-zone"), 0, kGazeDeadzoneMax, 5},  // tenths of a degree, 0.5 a step
+    // The Foveation section's Custom shape: which point, then its place, percent of the box from its centre
+    // (focus_shape.h's kFocusPointReach).
+    {MenuItem::Shape, I18N(L"Shape"), 0, 1, 1},
+    {MenuItem::ShapePoint, I18N(L"Adjust point"), 0, kFocusPointsMax - 1, 1},
+    {MenuItem::ShapePointY, I18N(L"Up/Down"), -kFocusPointReach, kFocusPointReach, 1},
+    {MenuItem::ShapePointX, I18N(L"Left/Right"), -kFocusPointReach, kFocusPointReach, 1},
     // The performance overlay's place, degrees (the launcher's sliders).
-    {MenuItem::Overlay, L"Performance overlay", 0, 1, 1},
-    {MenuItem::OverlayYaw, L"Overlay left / right", -kOsdYawMax, kOsdYawMax, 1},
-    {MenuItem::OverlayPitch, L"Overlay up / down", -kOsdPitchMax, kOsdPitchMax, 1},
-    {MenuItem::OverlayWidth, L"Overlay size", kOsdWidthMin, kOsdWidthMax, 1},
+    {MenuItem::Overlay, I18N(L"Show the overlay"), 0, 1, 1},
+    {MenuItem::OverlayYaw, I18N(L"Horizontal"), -kOsdYawMax, kOsdYawMax, 1},
+    {MenuItem::OverlayPitch, I18N(L"Vertical"), -kOsdPitchMax, kOsdPitchMax, 1},
+    {MenuItem::OverlayWidth, I18N(L"Size"), kOsdWidthMin, kOsdWidthMax, 1},
+    // The clock's place, degrees (its size: the launcher's slider).
+    {MenuItem::Clock, I18N(L"Show the clock"), 0, 1, 1},
+    {MenuItem::ClockYaw, I18N(L"Horizontal"), -kClockYawMax, kClockYawMax, 1},
+    {MenuItem::ClockPitch, I18N(L"Vertical"), -kClockPitchMax, kClockPitchMax, 1},
+    {MenuItem::ClockWidth, I18N(L"Size"), kClockWidthMin, kClockWidthMax, 1},
     // The panel's place, degrees (the launcher's kMenuYawRange, kMenuPitchRange, kMenuWidthRange).
-    {MenuItem::MenuYaw, L"Menu left / right", -kMenuYawMax, kMenuYawMax, 1},
-    {MenuItem::MenuPitch, L"Menu up / down", -kMenuPitchMax, kMenuPitchMax, 1},
-    {MenuItem::MenuWidth, L"Menu size", kMenuWidthMin, kMenuWidthMax, 1},
+    {MenuItem::MenuYaw, I18N(L"Horizontal"), -kMenuYawMax, kMenuYawMax, 1},
+    {MenuItem::MenuPitch, I18N(L"Vertical"), -kMenuPitchMax, kMenuPitchMax, 1},
+    {MenuItem::MenuWidth, I18N(L"Size"), kMenuWidthMin, kMenuWidthMax, 1},
     // The page switch and the Foveated DLSS page (cheeky_settings.h's ranges; presets step through its list).
-    {MenuItem::Page, L"Page", 0, 1, 1},
-    {MenuItem::CheekyProcessing, L"Foveated DLSS", 0, 1, 1},
-    {MenuItem::CheekyOuterDlaa, L"Cheaper outer views", 0, 1, 1},
-    {MenuItem::CheekyOuterScale, L"Outer DLAA scale", kCheekyScaleMin, kCheekyScaleMax, kCheekyScaleStep},
-    {MenuItem::CheekyOuterPreset, L"Outer preset", 0, 0, 1},
-    {MenuItem::CheekyFocusPreset, L"Focus preset", 0, 0, 1},
-    {MenuItem::CheekySupersampling, L"Focus supersampling", kCheekySupersamplingMin, kCheekySupersamplingMax,
+    {MenuItem::Page, I18N(L"Page"), 0, 1, 1},
+    {MenuItem::CheekyProcessing, I18N(L"Foveated DLSS"), 0, 1, 1},
+    {MenuItem::CheekyOuterDlaa, I18N(L"Cheaper outer views"), 0, 1, 1},
+    {MenuItem::CheekyOuterScale, I18N(L"Outer DLAA scale"), kCheekyScaleMin, kCheekyScaleMax, kCheekyScaleStep},
+    {MenuItem::CheekyOuterPreset, I18N(L"Outer preset"), 0, 0, 1},
+    {MenuItem::CheekyFocusPreset, I18N(L"Focus preset"), 0, 0, 1},
+    {MenuItem::CheekySupersampling, I18N(L"Focus supersampling"), kCheekySupersamplingMin, kCheekySupersamplingMax,
      kCheekySupersamplingStep},
-    {MenuItem::CheekyMotionFix, L"Fix motion-vector blur", 0, 1, 1},
-    {MenuItem::CheekyNr, L"DLSS-NR (experimental)", 0, 1, 1},
-    {MenuItem::CheekyNrPreset, L"DLSS-NR preset", 0, kCheekyNrPresetMax, 1},
-    {MenuItem::CheekyNrPasses, L"DLSS-NR passes", 1, kCheekyNrPassesMax, 1},
-    {MenuItem::FgOn, L"Frame generation", 0, 1, 1},
-    {MenuItem::FgMultiplier, L"Multiplier", 2, kCheekyFgMultiplierMax, 1},
-    {MenuItem::FgSize, L"Center region", kCheekyFgSizeMin, kCheekyFgSizeMax, kCheekyFgSizeStep},
-    {MenuItem::FgScale, L"Center FG scale", 25, 100, 25},
-    {MenuItem::FgPeriphery, L"Periphery FG scale", 25, 100, 25},
-    {MenuItem::FgRelease, L"Release game", 0, 2, 1},
-    {MenuItem::FgBorder, L"Show FG region", 0, 1, 1},
-    // The View crop page: shares of each eye's view removed at each side (fov_crop.h's kCropMax).
-    {MenuItem::Crop, L"Crop the view", 0, 1, 1},
-    {MenuItem::CropTop, L"Top", 0, static_cast<int>(kCropMax * 100), 1},
-    {MenuItem::CropBottom, L"Bottom", 0, static_cast<int>(kCropMax * 100), 1},
-    {MenuItem::CropOuter, L"Outer side (temple)", 0, static_cast<int>(kCropMax * 100), 1},
-    {MenuItem::CropInner, L"Inner side (nose)", 0, static_cast<int>(kCropMax * 100), 1},
-    {MenuItem::Helmet, L"Helmet overlay", 0, 1, 1},
-    {MenuItem::HelmetRim, L"Helmet rim", 0, kHelmetRimMax, 1},
-    {MenuItem::HelmetCorners, L"Helmet corners", 0, kHelmetCornersMax, 10},
-    {MenuItem::HelmetLight, L"Helmet lighting", 0, kHelmetLightMax, kHelmetLightStep},
-    {MenuItem::HelmetDebug, L"Show helmet light", 0, 1, 1},
-    {MenuItem::Visor, L"Visor", 0, 2, 1},
-    {MenuItem::HelmetSize, L"Helmet size", kHelmetSizeMin, kHelmetSizeMax, 5},
-    {MenuItem::HelmetHeight, L"Helmet height", -kHelmetHeightMax, kHelmetHeightMax, 1},
-    {MenuItem::HelmetDepth, L"Helmet depth", 0, kHelmetDepthMax, 1},
-    {MenuItem::HelmetDetail, L"Helmet detail", 0, 1, 1},
-    {MenuItem::Optimize, L"Optimize for frame rate", 0, 0, 1},
-    {MenuItem::Profile, L"Profile", 0, 0, 1},
-    {MenuItem::HotkeyFooter, L"Hotkeys footer", 0, 1, 1},
+    {MenuItem::CheekyMotionFix, I18N(L"Fix motion-vector blur"), 0, 1, 1},
+    {MenuItem::CheekyNr, L"DLSS-NR", 0, 1, 1},
+    {MenuItem::CheekyNrPreset, I18N(L"DLSS-NR preset"), 0, kCheekyNrPresetMax, 1},
+    {MenuItem::CheekyNrPasses, I18N(L"DLSS-NR passes"), 1, kCheekyNrPassesMax, 1},
+    {MenuItem::FgOn, I18N(L"Frame generation"), 0, 1, 1},
+    {MenuItem::FgMultiplier, I18N(L"Multiplier"), 2, kCheekyFgMultiplierMax, 1},
+    {MenuItem::FgSize, I18N(L"Center region"), kCheekyFgSizeMin, kCheekyFgSizeMax, kCheekyFgSizeStep},
+    {MenuItem::FgScale, I18N(L"Center FG scale"), 25, 100, 25},
+    {MenuItem::FgPeriphery, I18N(L"Periphery FG scale"), 25, 100, 25},
+    {MenuItem::FgRelease, I18N(L"Release game"), 0, 2, 1},
+    {MenuItem::FgBorder, I18N(L"Show the center region"), 0, 1, 1},
+    // The View & helmet section's crop: shares of each eye's view removed at each side (fov_crop.h's kCropMax).
+    spec_of(MenuItem::Crop, I18N(L"Crop the view"), kCropEnabled),
+    spec_of(MenuItem::CropTop, I18N(L"Top"), kCropTop),
+    spec_of(MenuItem::CropBottom, I18N(L"Bottom"), kCropBottom),
+    spec_of(MenuItem::CropOuter, I18N(L"Outer side (temple)"), kCropOuter),
+    spec_of(MenuItem::CropInner, I18N(L"Inner side (nose)"), kCropInner),
+    {MenuItem::Helmet, I18N(L"Show a helmet"), 0, 1, 1},
+    {MenuItem::HelmetRim, I18N(L"Rim"), 0, kHelmetRimMax, 1},
+    {MenuItem::HelmetCorners, I18N(L"Corners"), 0, kHelmetCornersMax, 10},
+    {MenuItem::HelmetLight, I18N(L"Lighting"), 0, kHelmetLightMax, kHelmetLightStep},
+    {MenuItem::HelmetDebug, I18N(L"Show helmet light"), 0, 1, 1},
+    {MenuItem::Visor, I18N(L"Visor"), 0, 2, 1},
+    {MenuItem::HelmetSize, I18N(L"Size"), kHelmetSizeMin, kHelmetSizeMax, 5},
+    {MenuItem::HelmetHeight, I18N(L"Height"), -kHelmetHeightMax, kHelmetHeightMax, 1},
+    {MenuItem::HelmetDepth, I18N(L"Depth"), 0, kHelmetDepthMax, 1},
+    {MenuItem::HelmetDetail, I18N(L"Detail"), 0, 1, 1},
+    {MenuItem::Optimize, I18N(L"Auto-fit to headset rate"), 0, 0, 1},
+    {MenuItem::Profile, I18N(L"Profile"), 0, 0, 1},
+    {MenuItem::HotkeyFooter, I18N(L"Show the hotkeys under the menu"), 0, 1, 1},
+    spec_of(MenuItem::CpuIsolateMain, I18N(L"Give the main thread a core of its own"), kCpuIsolateMain),
     // The DLSS page (Sim-QVFR's own; engine/dlss_settings.h's choices).
-    {MenuItem::DlssOn, L"DLSS", 0, 1, 1},
-    {MenuItem::DlssFocusMode, L"Focus views", 0, 0, 1},
-    {MenuItem::DlssFocusPreset, L"Focus preset", 0, 0, 1},
-    {MenuItem::DlssEyePreset, L"Periphery preset", 0, 0, 1},
-    {MenuItem::DlssSharpening, L"Texture sharpening", 0, 0, 1},
+    {MenuItem::DlssOn, I18N(L"Use DLSS"), 0, 1, 1},
+    {MenuItem::DlssUpscaler, I18N(L"Upscaler"), 0, 1, 1},
+    {MenuItem::DlssFocusMode, I18N(L"Focus views"), 0, 0, 1},
+    {MenuItem::DlssFocusPreset, I18N(L"Focus preset"), 0, 0, 1},
+    {MenuItem::DlssEyePreset, I18N(L"Periphery preset"), 0, 0, 1},
+    {MenuItem::DlssSharpening, I18N(L"Texture sharpening"), 0, 0, 1},
     // The DLSS-NR page (engine/nr_settings.h's ranges).
-    {MenuItem::NrOn, L"DLSS-NR", 0, 1, 1},
-    {MenuItem::NrIntensity, L"Intensity", 0, 100, 5},
-    {MenuItem::NrStyle, L"Style", 0, 2, 1},
-    {MenuItem::NrPreset, L"Preset", 0, 2, 1},
-    {MenuItem::NrLocalTone, L"Local tone", 0, 200, 10},
-    {MenuItem::NrLocalStructure, L"Local structure", 0, 200, 10},
-    {MenuItem::NrAutoMask, L"Auto mask", 0, 1, 1},
-    {MenuItem::NrOrder, L"Runs", 0, 1, 1},
-    {MenuItem::NrFocusScale, L"Focus working size", kNrScaleMin, 100, 5},
-    {MenuItem::NrEdgeBlend, L"Edge blend", 0, kNrEdgeMax, 2},
-    {MenuItem::NrPeriphery, L"Periphery too", 0, 1, 1},
-    {MenuItem::NrPeripheryScale, L"Periphery working size", kNrScaleMin, 100, 5},
-    {MenuItem::NrPeripheryCoverage, L"Periphery covered", kNrCoverageMin, 100, 10},
-    {MenuItem::NrLimit, L"Working size limit", kNrLimitMin, kNrLimitMax, 1},  // tenths of a megapixel a view
+    {MenuItem::NrOn, I18N(L"Use DLSS-NR"), 0, 1, 1},
+    {MenuItem::NrIntensity, I18N(L"Intensity"), 0, 100, 5},
+    {MenuItem::NrStyle, I18N(L"Style"), 0, 2, 1},
+    {MenuItem::NrPreset, I18N(L"Preset"), 0, 2, 1},
+    {MenuItem::NrLocalTone, I18N(L"Local tone"), 0, 200, 10},
+    {MenuItem::NrLocalStructure, I18N(L"Local structure"), 0, 200, 10},
+    {MenuItem::NrAutoMask, I18N(L"Auto mask"), 0, 1, 1},
+    {MenuItem::NrOrder, I18N(L"Runs"), 0, 1, 1},
+    {MenuItem::NrFocusScale, I18N(L"Focus working size"), kNrScaleMin, 100, 5},
+    {MenuItem::NrEdgeBlend, I18N(L"Edge blend"), 0, kNrEdgeMax, 2},
+    {MenuItem::NrPeriphery, I18N(L"Periphery too"), 0, 1, 1},
+    {MenuItem::NrPeripheryScale, I18N(L"Periphery working size"), kNrScaleMin, 100, 5},
+    {MenuItem::NrPeripheryCoverage, I18N(L"Periphery covered"), kNrCoverageMin, 100, 10},
+    {MenuItem::NrLimit, I18N(L"Working size limit"), kNrLimitMin, kNrLimitMax, 1},  // tenths of a megapixel a view
+    // The sections: the launcher's card names (HeadDlss: "FSR" while FSR runs the views, menu_lines).
+    {MenuItem::HeadResolution, I18N(L"Resolution"), 0, 0, 0},
+    {MenuItem::HeadFoveation, I18N(L"Foveation"), 0, 0, 0},
+    {MenuItem::HeadView, I18N(L"View & helmet"), 0, 0, 0},
+    {MenuItem::HeadDlss, L"DLSS", 0, 0, 0},
+    {MenuItem::HeadNr, L"DLSS-NR", 0, 0, 0},
+    {MenuItem::HeadCheeky, I18N(L"Foveated DLSS"), 0, 0, 0},
+    {MenuItem::HeadFg, I18N(L"Frame generation"), 0, 0, 0},
+    {MenuItem::HeadMenu, I18N(L"Headset menu"), 0, 0, 0},
+    {MenuItem::HeadOverlay, I18N(L"Performance overlay"), 0, 0, 0},
+    {MenuItem::HeadClock, I18N(L"Clock"), 0, 0, 0},
+    {MenuItem::HeadVision, I18N(L"Vision"), 0, 0, 0},
+    {MenuItem::HeadCpu, L"CPU", 0, 0, 0},
+    {MenuItem::HeadColor, I18N(L"Color"), 0, 0, 0},
+    {MenuItem::HeadCarLight, I18N(L"Night cars"), 0, 0, 0},
 };
+
+// AMD FSR runs the DLSS page's views: a PC without an NVIDIA RTX card, or the experiment's Upscaler on FSR.
+bool fsr_runs(const SettingsMenu& menu) {
+    return menu.launch.fsrPc || (menu.launch.fsr && menu.values.dlss.upscaler == 1);
+}
 
 const Spec& spec(MenuItem item) {
     for (const Spec& s : kSpecs)
@@ -150,27 +224,39 @@ int* value_of(MenuValues& v, MenuItem item) {
     case MenuItem::Density: return &v.density;
     case MenuItem::ObjectDetail: return &v.objectDetail;
     case MenuItem::Sharpening: return &v.sharpen;
+    case MenuItem::TextureMatch: return &v.textureMatch;
+    case MenuItem::ColorExposure: return &v.color.exposure;
+    case MenuItem::ColorBrightness: return &v.color.brightness;
+    case MenuItem::ColorContrast: return &v.color.contrast;
+    case MenuItem::ColorSaturation: return &v.color.saturation;
+    case MenuItem::CarLightFill: return &v.carLight.fill;
+    case MenuItem::CarLightOcclusion: return &v.carLight.occlusion;
+    case MenuItem::CarLightHighlights: return &v.carLight.highlights;
+    case MenuItem::CarLightGloss: return &v.carLight.gloss;
+    case MenuItem::CarLightSmooth: return &v.carLight.smooth;
+    case MenuItem::EyeOff: return &v.eyeOff;
     case MenuItem::FocusQuadDistance: return &v.focusQuadStep;
     case MenuItem::Width: return &v.width;
     case MenuItem::Height: return &v.height;
     case MenuItem::Feather: return &v.feather;
+    case MenuItem::FocusCorridorWidth: return &v.focusCorridorWidth;
+    case MenuItem::FocusCorridorHeight: return &v.focusCorridorHeight;
+    case MenuItem::FocusCorridorPreset: return &v.focusCorridorPreset;
+    case MenuItem::FocusCorridorSpread: return &v.focusCorridorSpread;
+    case MenuItem::FocusCorridorBlend: return &v.focusCorridorBlend;
     case MenuItem::Corners: return &v.corners;
     case MenuItem::FocusOffset: return &v.offset.for_mode(v.eyeTracking);
     case MenuItem::GazeDeadzone: return &v.gazeDeadzone;
-    case MenuItem::ShapeTopLeftIn: return &v.shape.in[static_cast<int>(FocusCorner::TopLeft)];
-    case MenuItem::ShapeTopLeftDown: return &v.shape.vertical[static_cast<int>(FocusCorner::TopLeft)];
-    case MenuItem::ShapeTopRightIn: return &v.shape.in[static_cast<int>(FocusCorner::TopRight)];
-    case MenuItem::ShapeTopRightDown: return &v.shape.vertical[static_cast<int>(FocusCorner::TopRight)];
-    case MenuItem::ShapeBottomLeftIn: return &v.shape.in[static_cast<int>(FocusCorner::BottomLeft)];
-    case MenuItem::ShapeBottomLeftUp: return &v.shape.vertical[static_cast<int>(FocusCorner::BottomLeft)];
-    case MenuItem::ShapeBottomRightIn: return &v.shape.in[static_cast<int>(FocusCorner::BottomRight)];
-    case MenuItem::ShapeBottomRightUp: return &v.shape.vertical[static_cast<int>(FocusCorner::BottomRight)];
+    case MenuItem::FocusOffsetX: return &v.offset.for_mode_x(v.eyeTracking);
     case MenuItem::MenuYaw: return &v.placement.yaw;
     case MenuItem::MenuPitch: return &v.placement.pitch;
     case MenuItem::MenuWidth: return &v.placement.width;
     case MenuItem::OverlayYaw: return &v.overlay.yaw;
     case MenuItem::OverlayPitch: return &v.overlay.pitch;
     case MenuItem::OverlayWidth: return &v.overlay.width;
+    case MenuItem::ClockYaw: return &v.clock.yaw;
+    case MenuItem::ClockPitch: return &v.clock.pitch;
+    case MenuItem::ClockWidth: return &v.clock.width;
     case MenuItem::CropTop: return &v.cropTop;
     case MenuItem::CropBottom: return &v.cropBottom;
     case MenuItem::CropOuter: return &v.cropOuter;
@@ -184,14 +270,12 @@ int* value_of(MenuValues& v, MenuItem item) {
     }
 }
 
-int read_int(const wchar_t* ini, const wchar_t* section, const wchar_t* key, int fallback) {
-    return static_cast<int>(GetPrivateProfileIntW(section, key, fallback, ini));
-}
-
 // Only a value that differs is written: a step changes one key of the ~50 written (ini_put.h).
 bool write(const wchar_t* ini, const wchar_t* section, const wchar_t* key, int value) {
     return ini_put(ini, section, key, value);
 }
+
+bool write(const wchar_t* ini, const IniInt& k, int value) { return ini_put(ini, k.section, k.key, value); }
 
 }  // namespace
 
@@ -204,22 +288,23 @@ std::vector<MenuItem> menu_items(bool qvfr) {
     return items;
 }
 
+namespace {
+
+// The View page: the launcher's View & helmet card, as the game has it.
+bool view_section(const SettingsMenu& menu) { return menu.launch.qvfr && (menu.launch.cropPage || menu.launch.helmetPage); }
+// The Colour page: QVFR in a game whose compositor runs (as sharpening).
+bool color_section(const SettingsMenu& menu) { return menu.launch.qvfr && menu.launch.sharpening; }
+
+}  // namespace
+
 std::vector<MenuPage> menu_pages(const SettingsMenu& menu) {
-    std::vector<MenuPage> pages = {MenuPage::Settings, MenuPage::Shape};
-    if (menu.launch.qvfr && menu.launch.cropPage)
-        pages.push_back(MenuPage::Crop);
-    if (menu.launch.qvfr && menu.launch.helmetPage)
-        pages.push_back(MenuPage::Helmet);
-    if (menu.cheeky.available) {
-        pages.push_back(MenuPage::Dlss);
-        if (menu.launch.fgPage)
-            pages.push_back(MenuPage::Fg);
-    }
-    if (menu.launch.qvfr && menu.launch.ownDlss)
-        pages.push_back(MenuPage::OwnDlss);
-    if (menu.launch.qvfr && menu.launch.ownDlss && menu.launch.ownNr)
-        pages.push_back(MenuPage::OwnNr);
+    std::vector<MenuPage> pages = {MenuPage::Picture, MenuPage::Foveation};
+    if (color_section(menu))  // after Foveation, at the user's ask (2026-11-18)
+        pages.push_back(MenuPage::Color);
+    if (view_section(menu))
+        pages.push_back(MenuPage::View);
     pages.push_back(MenuPage::Headset);
+    pages.push_back(MenuPage::Game);  // every game and method: the CPU card
     return pages;
 }
 
@@ -230,111 +315,189 @@ MenuPage menu_page(const SettingsMenu& menu) {
 
 std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
     std::vector<MenuItem> items = {MenuItem::Page};
+    const auto add = [&items](std::initializer_list<MenuItem> more) { items.insert(items.end(), more); };
+    const MenuLaunch& l = menu.launch;
+    const MenuValues& v = menu.values;
     const MenuPage page = menu_page(menu);
-    if (page == MenuPage::Headset) {
-        items.insert(items.end(), {MenuItem::Overlay, MenuItem::OverlayYaw, MenuItem::OverlayPitch, MenuItem::OverlayWidth,
-                                   MenuItem::MenuYaw, MenuItem::MenuPitch, MenuItem::MenuWidth, MenuItem::HotkeyFooter});
-    } else if (page == MenuPage::Fg) {
-        items.insert(items.end(), {MenuItem::FgOn, MenuItem::FgMultiplier, MenuItem::FgSize, MenuItem::FgScale,
-                                   MenuItem::FgPeriphery, MenuItem::FgRelease, MenuItem::FgBorder});
-    } else if (page == MenuPage::Shape) {
-        items.push_back(MenuItem::Shape);
-        if (menu.values.shape.corners)
-            items.insert(items.end(), {MenuItem::ShapeTopLeftIn, MenuItem::ShapeTopLeftDown, MenuItem::ShapeTopRightIn,
-                                       MenuItem::ShapeTopRightDown, MenuItem::ShapeBottomLeftIn, MenuItem::ShapeBottomLeftUp,
-                                       MenuItem::ShapeBottomRightIn, MenuItem::ShapeBottomRightUp});
-    } else if (page == MenuPage::Crop) {
-        items.push_back(MenuItem::Crop);
-        if (menu.values.crop)
-            items.insert(items.end(), {MenuItem::CropTop, MenuItem::CropBottom, MenuItem::CropOuter, MenuItem::CropInner});
-    } else if (page == MenuPage::Helmet) {
-        items.push_back(MenuItem::Helmet);
-        if (menu.values.helmet.on && menu.launch.helmetPieces)
-            items.insert(items.end(), {MenuItem::Visor, MenuItem::HelmetSize, MenuItem::HelmetHeight, MenuItem::HelmetDepth,
-                                       MenuItem::HelmetDetail, MenuItem::HelmetLight, MenuItem::HelmetDebug});
-        else if (menu.values.helmet.on)
-            items.insert(items.end(), {MenuItem::HelmetRim, MenuItem::HelmetCorners, MenuItem::HelmetLight, MenuItem::HelmetDebug});
-    } else if (page == MenuPage::OwnDlss) {
-        items.push_back(MenuItem::DlssOn);
-        if (menu.values.dlss.on)
-            items.insert(items.end(), {MenuItem::DlssFocusMode, MenuItem::DlssFocusPreset, MenuItem::DlssEyePreset,
-                                       MenuItem::DlssSharpening});
-    } else if (page == MenuPage::OwnNr) {
-        items.push_back(MenuItem::NrOn);
-        if (menu.values.nr.on) {
-            items.insert(items.end(), {MenuItem::NrIntensity, MenuItem::NrStyle, MenuItem::NrPreset, MenuItem::NrLocalTone,
-                                       MenuItem::NrLocalStructure, MenuItem::NrAutoMask, MenuItem::NrOrder, MenuItem::NrFocusScale,
-                                       MenuItem::NrLimit, MenuItem::NrEdgeBlend, MenuItem::NrPeriphery});
-            if (menu.values.nr.periphery)
-                items.insert(items.end(), {MenuItem::NrPeripheryScale, MenuItem::NrPeripheryCoverage});
+    if (page == MenuPage::Headset) {  // the launcher's Headset tab: its cards in its order
+        add({MenuItem::HeadMenu, MenuItem::MenuYaw, MenuItem::MenuPitch, MenuItem::MenuWidth, MenuItem::HotkeyFooter,
+             MenuItem::HeadOverlay, MenuItem::Overlay});
+        if (v.overlay.enabled)  // its place while it shows, as the launcher reveals it
+            add({MenuItem::OverlayYaw, MenuItem::OverlayPitch, MenuItem::OverlayWidth});
+        add({MenuItem::HeadClock, MenuItem::Clock});
+        if (v.clock.enabled)
+            add({MenuItem::ClockYaw, MenuItem::ClockPitch, MenuItem::ClockWidth});
+    } else if (page == MenuPage::Game) {
+        add({MenuItem::HeadCpu, MenuItem::CpuIsolateMain});
+    } else if (page == MenuPage::Color) {  // the launcher's Colour card: the switch, its values while it is on
+        add({MenuItem::HeadColor, MenuItem::ColorOn});
+        if (v.color.on)
+            add({MenuItem::ColorExposure, MenuItem::ColorBrightness, MenuItem::ColorContrast, MenuItem::ColorSaturation});
+        if (menu.launch.carLighting) {  // Night cars: the switch, its values while it is on
+            add({MenuItem::HeadCarLight, MenuItem::CarLightOn});
+            if (v.carLight.on)
+                add({MenuItem::CarLightQuality, MenuItem::CarLightFill, MenuItem::CarLightOcclusion,
+                     MenuItem::CarLightHighlights,
+                     MenuItem::CarLightGloss, MenuItem::CarLightSmooth, MenuItem::CarLightShadows,
+                     MenuItem::CarLightDetail, MenuItem::CarLightReflections, MenuItem::CarLightHeadlights,
+                     MenuItem::CarLightGround, MenuItem::CarLightNightVision});
         }
-    } else if (page == MenuPage::Dlss) {
-        items.insert(items.end(), {MenuItem::CheekyProcessing, MenuItem::CheekyOuterDlaa, MenuItem::CheekyOuterScale,
-                                   MenuItem::CheekyOuterPreset, MenuItem::CheekyFocusPreset, MenuItem::CheekySupersampling,
-                                   MenuItem::CheekyMotionFix, MenuItem::CheekyNr, MenuItem::CheekyNrPreset,
-                                   MenuItem::CheekyNrPasses});
-    } else {
+    } else if (page == MenuPage::View) {  // the launcher's View & helmet card
+        items.push_back(MenuItem::HeadView);
+        if (l.cropPage) {
+            items.push_back(MenuItem::Crop);
+            if (v.crop)
+                add({MenuItem::CropTop, MenuItem::CropBottom, MenuItem::CropOuter, MenuItem::CropInner});
+        }
+        if (l.helmetPage) {
+            items.push_back(MenuItem::Helmet);
+            if (v.helmet.on && l.helmetPieces)
+                add({MenuItem::Visor, MenuItem::HelmetSize, MenuItem::HelmetHeight, MenuItem::HelmetDepth,
+                     MenuItem::HelmetDetail, MenuItem::HelmetLight, MenuItem::HelmetDebug});
+            else if (v.helmet.on)
+                add({MenuItem::HelmetRim, MenuItem::HelmetCorners, MenuItem::HelmetLight, MenuItem::HelmetDebug});
+        }
+    } else if (page == MenuPage::Foveation) {
+        // The launcher's Foveation card in its order: mode, size, shape (its corner radius, or the point to adjust and
+        // its place: three lines for any number of points), feather, the focus's place, the gaze dead-zone (eye
+        // tracked), the outline.
+        add({MenuItem::HeadFoveation, MenuItem::EyeTracking, MenuItem::Width, MenuItem::Height});
+        if (l.shapePage)
+            items.push_back(MenuItem::Shape);
+        if (l.shapePage && v.shape.custom)
+            add({MenuItem::ShapePoint, MenuItem::ShapePointY, MenuItem::ShapePointX});
+        else
+            items.push_back(MenuItem::Corners);
+        items.push_back(MenuItem::Feather);
+        if (!l.runtimeComposes)  // the runtime places the focus area in its own focus region: the offsets do nothing
+            add({MenuItem::FocusOffset, MenuItem::FocusOffsetX});
+        if (v.eyeTracking)
+            items.push_back(MenuItem::GazeDeadzone);
+        if (l.qvfr && l.focusQuads)  // focus_layer=2's test
+            items.push_back(MenuItem::FocusQuadDistance);
+        if (l.qvfr && l.focusCorridor && !v.eyeTracking) {  // road focus: fixed foveation only
+            items.push_back(MenuItem::FocusCorridor);
+            if (v.focusCorridor)
+                add({MenuItem::FocusCorridorPreset, MenuItem::FocusCorridorWidth, MenuItem::FocusCorridorHeight,
+                     MenuItem::FocusCorridorSpread, MenuItem::FocusCorridorBlend, MenuItem::FocusCorridorShow});
+        }
+        items.push_back(MenuItem::Outline);
+    } else {  // Picture: the profile, the Resolution card, the game's upscaler cards, Vision
         if (!menu.profiles.empty())
             items.push_back(MenuItem::Profile);
-        std::vector<MenuItem> method = menu_items(menu.launch.qvfr);
-        if (menu.launch.qvfr && menu.launch.objectDetail)  // only a game with it (X-Plane), after Focus density
-            method.insert(std::find(method.begin(), method.end(), MenuItem::Density) + 1, MenuItem::ObjectDetail);
-        if (menu.launch.qvfr && menu.launch.sharpening) {  // a game with it, after Focus density (and detail)
-            auto at = std::find(method.begin(), method.end(), MenuItem::ObjectDetail);
-            if (at == method.end())
-                at = std::find(method.begin(), method.end(), MenuItem::Density);
-            method.insert(at == method.end() ? at : at + 1, MenuItem::Sharpening);
+        if (l.qvfr) {
+            add({MenuItem::HeadResolution, MenuItem::Periphery, MenuItem::Density});
+            if (l.objectDetail)  // only a game with it (X-Plane)
+                items.push_back(MenuItem::ObjectDetail);
+            if (l.sharpening)
+                items.push_back(MenuItem::Sharpening);
+            if (l.textureMatch)
+                items.push_back(MenuItem::TextureMatch);
+            if (l.optimize)
+                items.push_back(MenuItem::Optimize);
         }
-        if (menu.launch.qvfr && menu.launch.focusQuads) {  // focus_layer=2's test, after Gaze dead-zone
-            const auto at = std::find(method.begin(), method.end(), MenuItem::GazeDeadzone);
-            method.insert(at == method.end() ? at : at + 1, MenuItem::FocusQuadDistance);
+        if (l.apiDlss)  // the API path's DLSS: the focus views' mode and preset, live (the periphery: F, fixed)
+            add({MenuItem::HeadDlss, MenuItem::DlssFocusMode, MenuItem::DlssFocusPreset});
+        if (l.qvfr && l.ownDlss) {
+            add({MenuItem::HeadDlss, MenuItem::DlssOn});
+            // AMD FSR has no NGX presets: their rows go while it runs the views. The Upscaler row is the RTX test's only.
+            const bool fsr = fsr_runs(menu);
+            if (v.dlss.on && l.fsr && !l.fsrPc)
+                items.push_back(MenuItem::DlssUpscaler);
+            if (v.dlss.on && fsr)
+                add({MenuItem::DlssFocusMode, MenuItem::DlssSharpening});
+            else if (v.dlss.on)
+                add({MenuItem::DlssFocusMode, MenuItem::DlssFocusPreset, MenuItem::DlssEyePreset, MenuItem::DlssSharpening});
+            if (l.ownNr) {
+                add({MenuItem::HeadNr, MenuItem::NrOn});
+                if (v.nr.on) {
+                    add({MenuItem::NrIntensity, MenuItem::NrStyle, MenuItem::NrPreset, MenuItem::NrLocalTone,
+                         MenuItem::NrLocalStructure, MenuItem::NrAutoMask, MenuItem::NrOrder, MenuItem::NrFocusScale,
+                         MenuItem::NrLimit, MenuItem::NrEdgeBlend, MenuItem::NrPeriphery});
+                    if (v.nr.periphery)
+                        add({MenuItem::NrPeripheryScale, MenuItem::NrPeripheryCoverage});
+                }
+            }
         }
-        items.insert(items.end(), method.begin(), method.end());
-        if (menu.launch.apiDlss)  // the API path's DLSS: the focus views' mode and preset, live (the periphery: F, fixed)
-            items.insert(items.end(), {MenuItem::DlssFocusMode, MenuItem::DlssFocusPreset});
-        if (menu.launch.qvfr)  // last: Up from the page switch reaches it
-            items.push_back(MenuItem::Optimize);
+        if (menu.cheeky.available) {
+            add({MenuItem::HeadCheeky, MenuItem::CheekyProcessing, MenuItem::CheekyOuterDlaa, MenuItem::CheekyOuterScale,
+                 MenuItem::CheekyOuterPreset, MenuItem::CheekyFocusPreset, MenuItem::CheekySupersampling,
+                 MenuItem::CheekyMotionFix, MenuItem::CheekyNr, MenuItem::CheekyNrPreset, MenuItem::CheekyNrPasses});
+            if (l.fgPage)
+                add({MenuItem::HeadFg, MenuItem::FgOn, MenuItem::FgMultiplier, MenuItem::FgSize, MenuItem::FgScale,
+                     MenuItem::FgPeriphery, MenuItem::FgRelease, MenuItem::FgBorder});
+        }
+        if (l.eyeOff)  // a game with it (LMU): the Vision card
+            add({MenuItem::HeadVision, MenuItem::EyeOff});
     }
     return items;
 }
 
+MenuItem menu_section(const SettingsMenu& menu) {
+    const std::vector<MenuItem> items = menu_page_items(menu);
+    const int at = std::clamp(menu.selected, 0, static_cast<int>(items.size()) - 1);
+    for (int i = at; i >= 0; --i)
+        if (menu_item_is_header(items[i]))
+            return items[i];
+    for (const MenuItem item : items)  // the page switch, the profile: the page's first section
+        if (menu_item_is_header(item))
+            return item;
+    return MenuItem::HeadFoveation;
+}
+
 namespace {
 
-std::wstring page_name(const SettingsMenu& menu, MenuPage page) {
+std::wstring page_name(const SettingsMenu&, MenuPage page, const Words& w) {
     switch (page) {
-    case MenuPage::Dlss: return L"Foveated DLSS";
-    case MenuPage::OwnDlss: return L"DLSS";
-    case MenuPage::OwnNr: return L"DLSS-NR";
-    case MenuPage::Fg: return L"Frame generation";
-    case MenuPage::Headset: return L"Overlay and menu";
-    case MenuPage::Shape: return L"Focus shape";
-    case MenuPage::Crop: return L"View crop";
-    case MenuPage::Helmet: return L"Helmet";
-    default: return menu.launch.apiPath ? L"QVFR (API path)" : menu.launch.qvfr ? L"QVFR" : L"Two-loop (legacy)";
+    case MenuPage::Foveation: return w.t(I18N(L"Foveation"));
+    case MenuPage::Color: return w.t(I18N(L"Color"));
+    case MenuPage::View: return w.t(I18N(L"View"));
+    case MenuPage::Headset: return w.t(I18N(L"Headset"));
+    case MenuPage::Game: return w.t(I18N(L"Game"));
+    default: return w.t(I18N(L"Picture"));
     }
 }
 
 }  // namespace
 
+std::vector<std::wstring> menu_tabs(const SettingsMenu& menu) {
+    std::vector<std::wstring> tabs;
+    for (const MenuPage p : menu_pages(menu))
+        tabs.push_back(page_name(menu, p, Words{}));
+    return tabs;
+}
+
 std::wstring menu_title(const SettingsMenu& menu) {
-    const MenuPage page = menu_page(menu);
-    return page == MenuPage::Settings ? page_name(menu, page) + L" settings" : page_name(menu, page);
+    // The launcher's name for the panel; the method where it isn't plain QVFR. The page: the tabs under it.
+    return lang::tr(menu.launch.apiPath ? I18N(L"Headset menu \u00b7 QVFR (API path)")
+                    : menu.launch.qvfr  ? I18N(L"Headset menu")
+                                        : I18N(L"Headset menu \u00b7 Two-loop (legacy)"));
+}
+
+std::wstring menu_page_name(const SettingsMenu& menu, bool shown) {
+    return page_name(menu, menu_page(menu), Words{shown});
 }
 
 std::wstring menu_subtitle(const SettingsMenu& menu) {
     if (!menu.notice.empty())
         return menu.notice;
     const MenuPage page = menu_page(menu);
-    // The runtime composing the views (Pimax, Varjo): the focus area shows inside the runtime's own focus region.
-    if (page == MenuPage::Settings && menu.optimizeDetail.empty() && menu.launch.runtimeComposes)
-        return L"The runtime composes the views: the focus area shows inside its own focus region";
-    if (page == MenuPage::Settings)
+    const MenuItem section = menu_section(menu);
+    // The optimizer's detail on the Resolution card (it sets the focus size too, but it is started there).
+    if (section == MenuItem::HeadResolution && !menu.optimizeDetail.empty())
         return menu.optimizeDetail;
-    if (page == MenuPage::OwnDlss)
-        return L"NVIDIA DLSS, run by Sim-QVFR through NVIDIA's NGX: changes apply at once";
-    if (page == MenuPage::OwnNr)
-        return L"NVIDIA DLSS neural rendering, your own nvngx_dlssnr.dll (experimental)";
-    return page == MenuPage::Dlss || page == MenuPage::Fg ? cheeky_version_label(menu.cheeky.version) : L"";
+    // The runtime composing the views (Pimax, Varjo): the focus area shows inside the runtime's own focus region.
+    if (page == MenuPage::Foveation && menu.launch.runtimeComposes)
+        return lang::tr(L"The runtime composes the views: the focus area shows inside its own focus region");
+    if (page == MenuPage::Foveation || section == MenuItem::HeadResolution)
+        return L"";
+    if (section == MenuItem::HeadDlss && menu.launch.ownDlss && fsr_runs(menu))
+        return lang::tr(L"AMD FSR, run by Sim-QVFR (experimental): changes apply at once");
+    if (section == MenuItem::HeadDlss && menu.launch.ownDlss)
+        return lang::tr(L"NVIDIA DLSS, run by Sim-QVFR through NVIDIA's NGX: changes apply at once");
+    if (section == MenuItem::HeadNr)
+        return lang::tr(L"NVIDIA DLSS neural rendering, your own nvngx_dlssnr.dll (experimental)");
+    return section == MenuItem::HeadCheeky || section == MenuItem::HeadFg ? cheeky_version_label(menu.cheeky.version) : L"";
 }
 
 bool menu_key(SettingsMenu& menu, MenuKey key) {
@@ -343,8 +506,12 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
     const std::vector<MenuItem> items = menu_page_items(menu);
     const int n = static_cast<int>(items.size());
     menu.selected = std::clamp(menu.selected, 0, n - 1);
-    if (key == MenuKey::Up || key == MenuKey::Down) {
-        menu.selected = (menu.selected + (key == MenuKey::Down ? 1 : n - 1)) % n;
+    if (key == MenuKey::Up || key == MenuKey::Down) {  // the next line that isn't a section's heading (wrapping)
+        for (int tries = 0; tries < n; ++tries) {
+            menu.selected = (menu.selected + (key == MenuKey::Down ? 1 : n - 1)) % n;
+            if (!menu_item_is_header(items[menu.selected]))
+                break;
+        }
         return false;
     }
     const MenuItem item = items[menu.selected];
@@ -363,8 +530,11 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
     if (item == MenuItem::Page) {  // the next or previous page, with the switch still selected
         menu.page = (menu.page + (key == MenuKey::Right ? 1 : pages - 1)) % pages;
         menu.selected = 0;
+        menu.scroll = 0;
         return false;
     }
+    if (menu_item_is_header(item))  // never selected by the keys; a stale index lands here at most
+        return false;
     CheekySettings& c = menu.cheeky.values;
     const int step = key == MenuKey::Right ? 1 : -1;
     DlssSettings& dl = menu.values.dlss;
@@ -379,7 +549,25 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
         return *number != before;
     }
     switch (item) {
+    case MenuItem::ShapePoint: {  // Whole shape, then each point (wrapping): nothing changes but what the lines move
+        const int count = std::clamp(menu.values.shape.count, 1, kFocusPointsMax);
+        const int at = std::clamp(menu.shapePoint, kFocusWholeShape, count - 1) + 1;  // 0: the whole shape
+        menu.shapePoint = ((at + step) % (count + 1) + count + 1) % (count + 1) - 1;
+        return false;
+    }
+    case MenuItem::ShapePointY:
+    case MenuItem::ShapePointX: {  // one percent of the box a step (the box's edges hold)
+        FocusShape& sh = menu.values.shape;
+        menu.shapePoint = std::clamp(menu.shapePoint, kFocusWholeShape, std::clamp(sh.count, 1, kFocusPointsMax) - 1);
+        if (menu.shapePoint == kFocusWholeShape)  // every point together, the shape kept
+            return item == MenuItem::ShapePointY ? focus_shape_move(sh, 0, step) : focus_shape_move(sh, step, 0);
+        int& at = item == MenuItem::ShapePointY ? sh.points[menu.shapePoint].y : sh.points[menu.shapePoint].x;
+        const int before = at;
+        at = std::clamp(at + step, -kFocusPointReach, kFocusPointReach);
+        return at != before;
+    }
     case MenuItem::DlssOn: dl.on = !dl.on; return true;
+    case MenuItem::DlssUpscaler: dl.upscaler = dl.upscaler == 1 ? 0 : 1; return true;
     case MenuItem::DlssFocusMode: {  // DLAA, then each smaller render (no wrap)
         const int before = dl.focusScale;
         dl.focusScale = dlss_choice_step(kDlssFocusModes, dl.focusScale, step);
@@ -434,6 +622,14 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
             d = d <= kHelmetDepthMin ? 0 : d - (d > 20 ? 5 : 1);
         return d != before;
     }
+    case MenuItem::CarLightQuality: {  // Low .. High (no wrap): sets the switches; from Custom, the nearest first
+        const int before = car_lighting_preset_of(menu.values.carLight);
+        const int next = car_lighting_preset_step(menu.values.carLight, step);
+        if (next == before)
+            return false;
+        car_lighting_preset(menu.values.carLight, next);
+        return true;
+    }
     case MenuItem::Visor: {  // closed, half, open (no wrap)
         const int before = static_cast<int>(menu.values.helmet.visor);
         menu.values.helmet.visor = static_cast<VisorPosition>(std::clamp(before + step, 0, 2));
@@ -461,17 +657,51 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
     }
     default: break;
     }
-    if (item == MenuItem::Outline || item == MenuItem::EyeTracking || item == MenuItem::Overlay || item == MenuItem::Crop ||
+    if (item == MenuItem::FocusCorridor) {  // on: the preset's shape, size and place (the player's kept); off: theirs back
+        MenuValues& v = menu.values;
+        road_focus_switched(!v.focusCorridor, v.focusCorridorPreset, v.shape, v.width, v.height, v.offset, v.roadSaved,
+                            menu.launch.runtimeFocusWidth, menu.launch.runtimeFocusHeight);
+        v.focusCorridor = !v.focusCorridor;
+        return true;
+    }
+    if (item == MenuItem::FocusCorridorPreset) {  // the other preset, set at once while Road focus is on
+        MenuValues& v = menu.values;
+        const int before = v.focusCorridorPreset;
+        v.focusCorridorPreset = kFocusCorridorPreset.clamp(before + (key == MenuKey::Right ? 1 : -1));
+        if (v.focusCorridorPreset == before)
+            return false;
+        if (v.focusCorridor)
+            road_focus_apply(v.focusCorridorPreset, v.shape, v.width, v.height, v.offset, menu.launch.runtimeFocusWidth,
+                             menu.launch.runtimeFocusHeight);
+        return true;
+    }
+    if (item == MenuItem::Outline || item == MenuItem::EyeTracking || item == MenuItem::Overlay || item == MenuItem::Clock ||
+        item == MenuItem::Crop ||
         item == MenuItem::Helmet || item == MenuItem::HelmetDebug || item == MenuItem::HelmetDetail ||
-        item == MenuItem::Shape || item == MenuItem::HotkeyFooter) {
+        item == MenuItem::Shape || item == MenuItem::HotkeyFooter || item == MenuItem::CpuIsolateMain ||
+        item == MenuItem::ColorOn || item == MenuItem::CarLightOn || item == MenuItem::CarLightShadows ||
+        item == MenuItem::CarLightDetail || item == MenuItem::CarLightReflections ||
+        item == MenuItem::CarLightHeadlights || item == MenuItem::CarLightGround || item == MenuItem::CarLightNightVision ||
+        item == MenuItem::FocusCorridorShow) {
         bool& flag = item == MenuItem::Outline       ? menu.values.outline
+                     : item == MenuItem::FocusCorridorShow ? menu.values.focusCorridorShow
+                     : item == MenuItem::ColorOn     ? menu.values.color.on
+                     : item == MenuItem::CarLightOn  ? menu.values.carLight.on
+                     : item == MenuItem::CarLightShadows ? menu.values.carLight.shadows
+                     : item == MenuItem::CarLightDetail ? menu.values.carLight.detail
+                     : item == MenuItem::CarLightReflections ? menu.values.carLight.reflections
+                     : item == MenuItem::CarLightHeadlights ? menu.values.carLight.headlights
+                     : item == MenuItem::CarLightGround ? menu.values.carLight.ground
+                     : item == MenuItem::CarLightNightVision ? menu.values.carLight.nightVision
                      : item == MenuItem::HotkeyFooter ? menu.values.hotkeyFooter
-                     : item == MenuItem::Shape       ? menu.values.shape.corners
+                     : item == MenuItem::CpuIsolateMain ? menu.values.cpuIsolateMain
+                     : item == MenuItem::Shape       ? menu.values.shape.custom
                      : item == MenuItem::EyeTracking ? menu.values.eyeTracking
                      : item == MenuItem::Crop        ? menu.values.crop
                      : item == MenuItem::Helmet      ? menu.values.helmet.on
                      : item == MenuItem::HelmetDebug ? menu.values.helmet.debugLight
                      : item == MenuItem::HelmetDetail ? menu.values.helmet.detail
+                     : item == MenuItem::Clock       ? menu.values.clock.enabled
                                                      : menu.values.overlay.enabled;
         flag = !flag;
         return true;
@@ -485,32 +715,47 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
 
 MenuValues read_menu_values(const wchar_t* ini) {
     MenuValues v;
-    v.width = std::clamp(read_int(ini, L"experiment", L"focus_percent", v.width), 10, 100);
-    v.height = std::clamp(read_int(ini, L"experiment", L"focus_height_percent", v.width), 10, 100);
-    const int eyeScale = read_int(ini, L"experiment", L"eye_scale", v.periphery);
-    const int periphery = read_int(ini, L"experiment", L"periphery_scale", 0);
-    v.periphery = std::clamp(periphery ? periphery : eyeScale, 10, 100);
-    const int density = read_int(ini, L"experiment", L"focus_density", 0);
-    v.density = std::clamp(density ? density : static_cast<int>(std::lround(100.0 * eyeScale / v.width)), 50, 400);
-    v.feather = std::clamp(read_int(ini, L"quad", L"feather_percent", v.feather), 0, 50);
-    v.corners = std::clamp(read_int(ini, L"quad", L"corner_radius_percent", v.corners), 0, 100);
-    v.outline = read_int(ini, L"quad", L"debug_border", 0) != 0;
-    v.eyeTracking = read_int(ini, L"quad", L"gaze", 1) != 0;
+    v.width = ini_int(ini, kFocusPercent);
+    v.height = ini_int(ini, kFocusHeightPercent, v.width);
+    const int eyeScale = ini_raw(ini, kEyeScale, kEyeScale.def);
+    const int periphery = ini_raw(ini, kPeripheryScale, 0);
+    v.periphery = kPeripheryScale.clamp(periphery ? periphery : eyeScale);
+    const int density = ini_raw(ini, kFocusDensity, 0);
+    v.density = kFocusDensity.clamp(density ? density : static_cast<int>(std::lround(100.0 * kEyeScale.clamp(eyeScale) / v.width)));
+    v.feather = ini_int(ini, kFeatherPercent);
+    v.corners = ini_int(ini, kCornerRadiusPercent);
+    v.outline = ini_flag(ini, kDebugBorder);
+    v.eyeTracking = ini_flag(ini, kGaze);
     v.offset = read_focus_offset(ini);
     v.gazeDeadzone = read_gaze_deadzone(ini);
     v.shape = read_focus_shape(ini);
+    v.focusMask = ini_flag(ini, kFocusMask);
+    v.focusMaskMargin = ini_int(ini, kFocusMaskMargin);
+    v.focusCorridor = ini_flag(ini, kFocusCorridor);
+    v.focusCorridorWidth = ini_int(ini, kFocusCorridorWidth);
+    v.focusCorridorHeight = ini_int(ini, kFocusCorridorHeight);
+    v.focusCorridorPreset = ini_int(ini, kFocusCorridorPreset);
+    v.focusCorridorSpread = ini_int(ini, kFocusCorridorSpread);
+    v.focusCorridorBlend = ini_int(ini, kFocusCorridorBlend);
+    v.focusCorridorShow = ini_flag(ini, kFocusCorridorShow);
+    v.roadSaved = read_road_focus_saved(ini);
     v.overlay = read_osd_placement(ini);
+    v.clock = read_clock_placement(ini);
     v.placement = read_menu_placement(ini);
-    v.hotkeyFooter = GetPrivateProfileIntW(L"menu", L"hotkey_footer", 1, ini) != 0;
-    const int cropMax = static_cast<int>(kCropMax * 100);
-    v.crop = read_int(ini, L"crop", L"enabled", 0) != 0;
-    v.cropTop = std::clamp(read_int(ini, L"crop", L"top", 0), 0, cropMax);
-    v.cropBottom = std::clamp(read_int(ini, L"crop", L"bottom", 0), 0, cropMax);
-    v.cropOuter = std::clamp(read_int(ini, L"crop", L"outer", 0), 0, cropMax);
-    v.cropInner = std::clamp(read_int(ini, L"crop", L"inner", 0), 0, cropMax);
+    v.hotkeyFooter = ini_flag(ini, kHotkeyFooter);
+    v.cpuIsolateMain = ini_flag(ini, kCpuIsolateMain);
+    v.crop = ini_flag(ini, kCropEnabled);
+    v.cropTop = ini_int(ini, kCropTop);
+    v.cropBottom = ini_int(ini, kCropBottom);
+    v.cropOuter = ini_int(ini, kCropOuter);
+    v.cropInner = ini_int(ini, kCropInner);
     v.helmet = read_helmet_settings(ini);
-    v.objectDetail = std::clamp(read_int(ini, L"experiment", L"object_detail", v.objectDetail), 0, 100);
-    v.sharpen = std::clamp(read_int(ini, L"quad", L"sharpen_percent", v.sharpen), 0, 100);
+    v.objectDetail = ini_int(ini, kObjectDetail);
+    v.sharpen = ini_int(ini, kSharpenPercent);
+    v.textureMatch = ini_int(ini, kPeripheryTextureMatch);
+    v.color = read_color_grade(ini);
+    v.carLight = read_car_lighting(ini);
+    v.eyeOff = ini_int(ini, kEyeOff);
     v.focusQuadStep = focus_quad_step(read_focus_quad_distance(ini));
     v.dlss = read_dlss_settings(ini);
     v.nr = read_nr_settings(ini);
@@ -518,38 +763,58 @@ MenuValues read_menu_values(const wchar_t* ini) {
 }
 
 bool write_menu_values(const wchar_t* ini, const MenuValues& v, bool qvfr, bool objectDetail, bool focusQuads,
-                       bool sharpening) {
+                       bool sharpening, bool eyeOff, bool carLighting, bool focusCorridor, bool textureMatch) {
     bool ok = true;
-    if (qvfr && sharpening)
-        ok &= write(ini, L"quad", L"sharpen_percent", std::clamp(v.sharpen, 0, 100));
+    if (qvfr && textureMatch)
+        ok &= write(ini, kPeripheryTextureMatch, kPeripheryTextureMatch.clamp(v.textureMatch));
+    if (qvfr && focusCorridor) {
+        ok &= write(ini, kFocusCorridor, v.focusCorridor ? 1 : 0);
+        ok &= write(ini, kFocusCorridorWidth, kFocusCorridorWidth.clamp(v.focusCorridorWidth));
+        ok &= write(ini, kFocusCorridorHeight, kFocusCorridorHeight.clamp(v.focusCorridorHeight));
+        ok &= write(ini, kFocusCorridorPreset, kFocusCorridorPreset.clamp(v.focusCorridorPreset));
+        ok &= write(ini, kFocusCorridorSpread, kFocusCorridorSpread.clamp(v.focusCorridorSpread));
+        ok &= write(ini, kFocusCorridorBlend, kFocusCorridorBlend.clamp(v.focusCorridorBlend));
+        ok &= write(ini, kFocusCorridorShow, v.focusCorridorShow ? 1 : 0);
+        ok &= write_road_focus_saved(ini, v.roadSaved);
+    }
+    if (qvfr && carLighting)
+        ok &= write_car_lighting(ini, v.carLight);
+    if (eyeOff)  // QVFR or not: the layer shows the eye black either way
+        ok &= write(ini, kEyeOff, kEyeOff.clamp(v.eyeOff));
+    if (qvfr && sharpening) {
+        ok &= write(ini, kSharpenPercent, kSharpenPercent.clamp(v.sharpen));
+        ok &= write_color_grade(ini, v.color);
+    }
     if (qvfr && focusQuads)
         ok &= write(ini, L"experiment", L"focus_quad_distance", focus_quad_metres(v.focusQuadStep));
     if (qvfr && objectDetail)
-        ok &= write(ini, L"experiment", L"object_detail", std::clamp(v.objectDetail, 0, 100));
+        ok &= write(ini, kObjectDetail, kObjectDetail.clamp(v.objectDetail));
     if (qvfr) {
-        ok &= write(ini, L"experiment", L"periphery_scale", v.periphery);
-        ok &= write(ini, L"experiment", L"focus_density", v.density);
-        ok &= write(ini, L"crop", L"enabled", v.crop ? 1 : 0);
-        ok &= write(ini, L"crop", L"top", v.cropTop);
-        ok &= write(ini, L"crop", L"bottom", v.cropBottom);
-        ok &= write(ini, L"crop", L"outer", v.cropOuter);
-        ok &= write(ini, L"crop", L"inner", v.cropInner);
+        ok &= write(ini, kPeripheryScale, v.periphery);
+        ok &= write(ini, kFocusDensity, v.density);
+        ok &= write(ini, kCropEnabled, v.crop ? 1 : 0);
+        ok &= write(ini, kCropTop, v.cropTop);
+        ok &= write(ini, kCropBottom, v.cropBottom);
+        ok &= write(ini, kCropOuter, v.cropOuter);
+        ok &= write(ini, kCropInner, v.cropInner);
         ok &= write_helmet_settings(ini, v.helmet);
     }
-    ok &= write(ini, L"experiment", L"focus_percent", v.width);
-    ok &= write(ini, L"experiment", L"focus_height_percent", v.height);
-    ok &= write(ini, L"quad", L"feather_percent", v.feather);
-    ok &= write(ini, L"quad", L"corner_radius_percent", v.corners);
-    ok &= write(ini, L"quad", L"debug_border", v.outline ? 1 : 0);
-    ok &= write(ini, L"quad", L"gaze", v.eyeTracking ? 1 : 0);
+    ok &= write(ini, kFocusPercent, v.width);
+    ok &= write(ini, kFocusHeightPercent, v.height);
+    ok &= write(ini, kFeatherPercent, v.feather);
+    ok &= write(ini, kCornerRadiusPercent, v.corners);
+    ok &= write(ini, kDebugBorder, v.outline ? 1 : 0);
+    ok &= write(ini, kGaze, v.eyeTracking ? 1 : 0);
     ok &= write_focus_offset(ini, v.offset);
     ok &= write_gaze_deadzone(ini, v.gazeDeadzone);
     ok &= write_focus_shape(ini, v.shape);
     ok &= write_osd_placement(ini, v.overlay);
+    ok &= write_clock_placement(ini, v.clock);
     ok &= write(ini, L"menu", L"yaw", v.placement.yaw);
     ok &= write(ini, L"menu", L"pitch", v.placement.pitch);
     ok &= write(ini, L"menu", L"width", v.placement.width);
-    ok &= write(ini, L"menu", L"hotkey_footer", v.hotkeyFooter ? 1 : 0);
+    ok &= write(ini, kHotkeyFooter, v.hotkeyFooter ? 1 : 0);
+    ok &= write(ini, kCpuIsolateMain, v.cpuIsolateMain ? 1 : 0);
     return ok;
 }
 
@@ -570,6 +835,18 @@ MenuFit menu_fit(const SettingsMenu& menu) {
     f.densityX = f.densityY = v.density;
     if (!menu.launch.qvfr)
         return f;
+    if (menu.launch.cornerFit) {  // the corner path's own rule, the one it draws by
+        const CornerFit c = corner_fit(v.periphery, v.width, v.height, v.density);
+        f.periphery = c.periphery;
+        f.peripheryCapped = c.periphery != v.periphery;
+        f.peripheryByRoom = c.peripheryByRoom;
+        f.peripheryRaised = c.peripheryRaised;
+        f.focusCapped = c.densityCapped;
+        f.densityX = f.densityY = c.density * 100;
+        f.focusWidth = c.density * c.focusX;
+        f.focusHeight = c.density * c.focusY;
+        return f;
+    }
     // The layer's own rule (views4_fit), in percent.
     const Views4Fit fit = views4_fit(launch_layout(menu.launch), v.periphery / 100.0, f.wantFocusWidth / 100,
                                      f.wantFocusHeight / 100, v.crop_width() / 100, v.crop_height() / 100);
@@ -592,8 +869,10 @@ bool menu_over_launch(const SettingsMenu& menu) {
 namespace {
 
 // "12° right", "4° down", "0°".
-std::wstring degrees(int v, const wchar_t* plus, const wchar_t* minus) {
-    return v == 0 ? L"0\u00b0" : std::to_wstring(v < 0 ? -v : v) + L"\u00b0 " + (v > 0 ? plus : minus);
+// `plus` and `minus` are whole texts with {degrees} ("{degrees} right"), marked with I18N where they are passed (as
+// the launcher's Headset menu pane).
+std::wstring degrees(const Words& w, int v, const wchar_t* plus, const wchar_t* minus) {
+    return v == 0 ? L"0\u00b0" : w.f(v > 0 ? plus : minus, {{L"degrees", std::to_wstring(v < 0 ? -v : v) + L"\u00b0"}});
 }
 
 std::wstring percent(double v) { return std::to_wstring(static_cast<int>(std::lround(v))) + L"%"; }
@@ -627,7 +906,8 @@ MenuResolution menu_resolution(const SettingsMenu& menu) {
     MenuResolution r;
     const MenuLaunch& l = menu.launch;
     const MenuPage page = menu_page(menu);
-    if (!l.qvfr || (page != MenuPage::Settings && page != MenuPage::Crop && menu.cheeky.available))
+    const MenuItem section = menu_section(menu);
+    if (!l.qvfr || (section != MenuItem::HeadResolution && page != MenuPage::Foveation && section != MenuItem::HeadView))
         return r;
     const MenuFit f = menu_fit(menu);
     const MenuValues& v = menu.values;
@@ -647,20 +927,30 @@ MenuStats menu_stats(const SettingsMenu& menu) {
     // Density in effect (QVFR: the fit's, horizontal; Two-loop: eye_scale over the box's share).
     const double density = l.qvfr ? f.densityX : l.twoLoopScale * 100 / menu.values.width;
     if (l.nativePpd > 0)
-        s.centerPpd = static_cast<int>(std::lround(l.nativePpd * density / 100));
+        s.centerPpd = static_cast<int>(std::lround(l.nativePpd * (l.outputCap > 0 ? std::min(density, l.outputCap) : density) / 100));
     // Rendered against both native eyes, in pixels when the native size is known (as the launcher).
+    // The focus mask (a game with it, QVFR): the share of the focus views' pixels it skips, at their size in pixels (a
+    // nominal 2000-wide native eye while the native size is unknown: only the margin depends on it).
+    double masked = 0;
+    if (l.qvfr && l.focusMask && menu.values.focusMask) {
+        const int nw = l.nativeWidth > 0 ? l.nativeWidth : 2000, nh = l.nativeHeight > 0 ? l.nativeHeight : 2000;
+        masked = focus_mask_share(focus_area_of(menu.values.shape, menu.values.corners),
+                                  static_cast<unsigned>(std::max(px(nw, f.focusWidth), 1)),
+                                  static_cast<unsigned>(std::max(px(nh, f.focusHeight), 1)),
+                                  static_cast<unsigned>(std::max(menu.values.focusMaskMargin, 0)));
+    }
     double rendered, native;
     if (l.nativeWidth > 0 && l.nativeHeight > 0) {
         const auto area = [&](double w, double h) {
             return static_cast<double>(px(l.nativeWidth, w)) * px(l.nativeHeight, h);
         };
         rendered = l.qvfr ? 2 * (area(f.periphery * menu.values.crop_width() / 100, f.periphery * menu.values.crop_height() / 100) +
-                                 area(f.focusWidth, f.focusHeight))
+                                 area(f.focusWidth, f.focusHeight) * (1 - masked))
                           : 4 * area(l.twoLoopScale, l.twoLoopScale);
         native = 2.0 * l.nativeWidth * l.nativeHeight;
     } else {
         rendered = l.qvfr ? 2 * (f.periphery * f.periphery * menu.values.crop_width() * menu.values.crop_height() / 1e4 +
-                                 f.focusWidth * f.focusHeight)
+                                 f.focusWidth * f.focusHeight * (1 - masked))
                           : 4 * l.twoLoopScale * l.twoLoopScale;
         native = 2 * 100.0 * 100.0;
     }
@@ -671,129 +961,209 @@ MenuStats menu_stats(const SettingsMenu& menu) {
 std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
     std::vector<std::wstring> notes;
     const MenuPage page = menu_page(menu);
-    if (page == MenuPage::Fg) {
+    const MenuItem section = menu_section(menu);
+    if (page == MenuPage::Headset || page == MenuPage::Game)
+        return notes;
+    if (page == MenuPage::Color && section == MenuItem::HeadCarLight) {
+        if (menu.values.carLight.on && !menu.launch.carLightReady)
+            notes.push_back(lang::tr(L"Starts at the next launch (it was off when the game started)"));
+        if (menu.values.carLight.on)
+            notes.push_back(lang::tr(L"Relights the cars at night: highlights from the floodlights, shading in the creases"));
+        return notes;
+    }
+    if (page == MenuPage::Color) {
+        if (menu.values.color.on && menu.colorState == 1)
+            notes.push_back(lang::tr(L"Paused: the runtime's periphery couldn't be graded, so the focus area isn't either"));
+        else if (menu.values.color.on && menu.colorState == 2)
+            notes.push_back(lang::tr(L"Not applied with focus_layer: the runtime shows the game's own periphery"));
+        if (menu.values.color.on)
+            notes.push_back(lang::tr(L"The whole view, periphery and focus alike; menus show as the game draws them"));
+        return notes;
+    }
+    if (section == MenuItem::HeadFg) {
         if (menu.cheeky.values.fg)
-            notes.push_back(L"Needs OpenXR Toolkit's Turbo mode and other frame generation off");
+            notes.push_back(lang::tr(L"Needs OpenXR Toolkit's Turbo mode and other frame generation off"));
         return notes;
     }
-    if (page == MenuPage::OwnDlss) {
-        if (menu.values.dlss.on)
-            notes.push_back(menu.values.dlss.eyePreset == 6 ? L"Periphery F: cheaper, more aliasing; suits eye tracking"
-                                                            : L"Periphery K: steadier; F is cheaper and suits eye tracking");
+    if (section == MenuItem::HeadDlss && menu.launch.ownDlss && fsr_runs(menu)) {
         if (menu.values.dlss.on && menu.values.dlss.textureSharpening != 0 && !menu.launch.sharpeningReady)
-            notes.push_back(L"Texture sharpening was off at launch: it starts at the next launch");
-        notes.push_back(L"Each change rebuilds DLSS: a short stutter (not texture sharpening)");
+            notes.push_back(lang::tr(L"Texture sharpening was off at launch: it starts at the next launch"));
+        notes.push_back(lang::tr(L"Each change rebuilds FSR: a short stutter (not texture sharpening)"));
         return notes;
     }
-    if (page == MenuPage::OwnNr) {
+    if (section == MenuItem::HeadDlss && menu.launch.ownDlss) {
+        if (menu.values.dlss.on)
+            notes.push_back(lang::tr(menu.values.dlss.eyePreset == 6
+                                         ? I18N(L"Periphery F: cheaper, more aliasing; suits eye tracking")
+                                         : I18N(L"Periphery K: steadier; F is cheaper and suits eye tracking")));
+        if (menu.values.dlss.on && menu.values.dlss.textureSharpening != 0 && !menu.launch.sharpeningReady)
+            notes.push_back(lang::tr(L"Texture sharpening was off at launch: it starts at the next launch"));
+        notes.push_back(lang::tr(L"Each change rebuilds DLSS: a short stutter (not texture sharpening)"));
+        return notes;
+    }
+    if (section == MenuItem::HeadNr) {
         const NrSettings& n = menu.values.nr;
         if (n.on && !menu.values.dlss.on)
-            notes.push_back(L"Runs with DLSS on (the DLSS page): it takes DLSS's depth and motion");
+            notes.push_back(lang::tr(L"Runs with DLSS on (Use DLSS, above): it takes DLSS's depth and motion"));
         if (n.on)
-            notes.push_back(L"Each view: 2 ms of GPU at least, about 2 ms and 130 MB a megapixel worked on");
+            notes.push_back(lang::tr(L"Each view: 2 ms of GPU at least, about 2 ms and 130 MB a megapixel worked on"));
         if (n.on)
-            notes.push_back(L"Preset, working sizes, coverage and order rebuild it: a short stutter");
+            notes.push_back(lang::tr(L"Preset, working sizes, coverage and order rebuild it: a short stutter"));
         return notes;
     }
-    if (page == MenuPage::Dlss || page == MenuPage::Helmet)
+    if (section == MenuItem::HeadCheeky || section == MenuItem::HeadVision ||
+        (section == MenuItem::HeadDlss && !menu.launch.ownDlss))
         return notes;
-    if (page == MenuPage::Shape) {
-        notes.push_back(menu.values.shape.corners
-                            ? L"The focus views still render the whole box: the shape picks what stays sharp"
-                            : L"Corners pulls each corner of the focus area in, e.g. the top ones for a trapezoid");
-        return notes;
+    if (section == MenuItem::HeadFoveation) {
+        // On the shape's lines: what Custom shape does (the resolution's notes stay with the Resolution section).
+        const std::vector<MenuItem> items = menu_page_items(menu);
+        const MenuItem at = items[std::clamp(menu.selected, 0, static_cast<int>(items.size()) - 1)];
+        const bool shapeLine = at == MenuItem::Shape || at == MenuItem::ShapePoint || at == MenuItem::ShapePointY ||
+                               at == MenuItem::ShapePointX;
+        if (shapeLine) {
+            const bool masks = menu.launch.focusMask && menu.values.focusMask;
+            notes.push_back(lang::tr(
+                !menu.values.shape.custom
+                    ? I18N(L"Custom shape outlines the focus area with up to 10 points, e.g. your windscreen's shape")
+                : at == MenuItem::ShapePoint
+                    ? I18N(L"Add or remove points in the launcher: click the focus area to add, right-click a point to remove")
+                : masks ? I18N(L"What's outside the shape isn't rendered: the shape saves pixels too")
+                        : I18N(L"The focus views still render the whole box: the shape picks what stays sharp")));
+            return notes;
+        }
     }
-    if (page == MenuPage::Crop) {
+    if (section == MenuItem::HeadView) {
         // The FOV follows at once; the views' pixels only without DLSS (and up to the launch size).
         if (menu.launch.dlssHeld)
-            notes.push_back(L"DLSS is on: the view crops now, its pixel savings apply at the next launch");
+            notes.push_back(lang::tr(L"DLSS is on: the view crops now, its pixel savings apply at the next launch"));
         if (menu.values.crop_width() > menu.launch.cropWidth + 0.5 || menu.values.crop_height() > menu.launch.cropHeight + 0.5)
-            notes.push_back(L"Less crop than at launch: the periphery is softer until the next launch");
+            notes.push_back(lang::tr(L"Less crop than at launch: the periphery is softer until the next launch"));
         return notes;
     }
-    if (!menu.dlssState.empty())
+    if (!menu.dlssState.empty())  // in the player's language already (layer/menu.cpp)
         notes.push_back(menu.dlssState);
     if (menu.launch.qvfr && menu.launch.dlssHeld)
-        notes.push_back(L"DLSS is on: resolution changes apply at the next launch");
+        notes.push_back(lang::tr(L"DLSS is on: resolution changes apply at the next launch"));
     else if (menu.launch.apiPath) {
         // The API path's periphery is live from its launch value down to a quarter of it (the game's eye targets are
         // made once, at launch); above, at the next launch.
         const double top = menu.launch.outer, floor = menu.launch.outer / 4;
         if (menu.values.periphery > top + 0.5)
-            notes.push_back(L"Periphery above its launch value (" + percent(top) + L") applies at the next launch");
+            notes.push_back(lang::trf(L"Periphery above its launch value ({percent}) applies at the next launch",
+                                      {{L"percent", percent(top)}}));
         else if (menu.values.periphery < floor - 0.5)
-            notes.push_back(L"Periphery stays at " + percent(floor) + L" (a quarter of its launch value) until the next launch");
+            notes.push_back(
+                lang::trf(L"Periphery stays at {percent} (a quarter of its launch value) until the next launch",
+                          {{L"percent", percent(floor)}}));
         else
-            notes.push_back(L"Periphery applies now up to its launch value (" + percent(top) + L"); focus density and mode too");
+            notes.push_back(
+                lang::trf(L"Periphery applies now up to its launch value ({percent}); focus density and mode too",
+                          {{L"percent", percent(top)}}));
     }
     else if (menu.launch.qvfr && !menu.launch.liveResolution)
-        notes.push_back(L"Resolution changes apply at the next launch in this game");
+        notes.push_back(lang::tr(L"Resolution changes apply at the next launch in this game"));
     const MenuFit f = menu_fit(menu);
     const MenuLaunch& l = menu.launch;
     const bool known = l.nativeWidth > 0 && l.nativeHeight > 0;
     if (f.focusCapped)
-        notes.push_back(known ? L"Focus area needs " + pixels(l, f.wantFocusWidth, f.wantFocusHeight) + L" px, " +
-                                    pixels(l, f.focusWidth, f.focusHeight) + L" fits: lower Focus density, width or height"
-                              : L"Focus area is too large for this launch: lower Focus density, width or height");
+        notes.push_back(
+            known ? lang::trf(L"Focus area needs {needed} px, {fits} fits: lower Focus density, width or height",
+                              {{L"needed", pixels(l, f.wantFocusWidth, f.wantFocusHeight)},
+                               {L"fits", pixels(l, f.focusWidth, f.focusHeight)}})
+                  : std::wstring(
+                        lang::tr(L"Focus area is too large for this launch: lower Focus density, width or height")));
     // The periphery's views at a density, over the FOV crop's share of the eye.
     const auto periphery = [&](double density) {
         return pixels(l, density * menu.values.crop_width() / 100, density * menu.values.crop_height() / 100);
     };
     if (f.peripheryCapped && f.peripheryByRoom)
-        notes.push_back(L"Periphery needs " + (known ? periphery(menu.values.periphery) + L" px, the focus area leaves " +
-                                                           periphery(f.periphery)
-                                                     : std::wstring(L"more room")) +
-                        L": lower Focus density or size to make room");
+        notes.push_back(
+            known ? lang::trf(L"Periphery needs {needed} px, the focus area leaves {left}: lower Focus density or "
+                              L"size to make room",
+                              {{L"needed", periphery(menu.values.periphery)}, {L"left", periphery(f.periphery)}})
+                  : std::wstring(lang::tr(L"Periphery needs more room: lower Focus density or size to make room")));
+    else if (f.peripheryCapped && f.peripheryRaised)
+        notes.push_back(lang::trf(L"Periphery below {percent} isn't used in this game: {percent} now",
+                                  {{L"percent", percent(f.periphery)}}));
     else if (f.peripheryCapped)
-        notes.push_back(L"Periphery above " + percent(f.periphery) + L" does not fit this launch: relaunch to use it");
+        notes.push_back(lang::trf(L"Periphery above {percent} does not fit this launch: relaunch to use it",
+                                  {{L"percent", percent(f.periphery)}}));
     return notes;
 }
 
-std::vector<MenuLine> menu_lines(const SettingsMenu& menu) {
+std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
     std::vector<MenuLine> lines;
     const std::vector<MenuItem> items = menu_page_items(menu);
     MenuValues v = menu.values;
     const CheekySettings& c = menu.cheeky.values;
     const MenuFit fit = menu_fit(menu);
+    const Words w{shown};  // the panel's language, or English for the log (layer/menu.cpp)
+    const auto on_off = [&w](bool on) { return std::wstring(w.t(on ? I18N(L"On") : I18N(L"Off"))); };
     for (size_t i = 0; i < items.size(); ++i) {
         MenuLine line;
-        line.label = spec(items[i]).label;
+        line.label = items[i] == MenuItem::DlssOn && fsr_runs(menu)        ? w.t(I18N(L"Use FSR"))
+                     : items[i] == MenuItem::HeadDlss && fsr_runs(menu)    ? L"FSR"
+                     : items[i] == MenuItem::FocusOffset && !v.eyeTracking ? w.t(I18N(L"Vertical position"))
+                     : items[i] == MenuItem::FocusOffsetX && !v.eyeTracking ? w.t(I18N(L"Horizontal position"))
+                                                                            : w.t(spec(items[i]).label);
         line.selected = static_cast<int>(i) == menu.selected;
-        if (items[i] == MenuItem::Page)
-            line.value = page_name(menu, menu_page(menu));
-        else if (items[i] == MenuItem::Optimize)
-            line.value = menu.optimizeStatus.empty() ? L"Right: run · Left: undo" : menu.optimizeStatus;
-        else if (items[i] == MenuItem::Profile)
-            line.value = menu.profile < 0 || menu.profile >= static_cast<int>(menu.profiles.size())
-                             ? L"Your own"
-                             : menu.profiles[menu.profile] + (menu.profileChanged ? L" (changed)" : L"");
+        line.header = menu_item_is_header(items[i]);
+        if (line.header) {
+            line.selected = false;
+            lines.push_back(line);
+            continue;
+        }
+        if (items[i] == MenuItem::Page) {
+            const int pages = static_cast<int>(menu_pages(menu).size());
+            line.value = w.f(I18N(L"{page}  {number} of {count}"),
+                             {{L"page", page_name(menu, menu_page(menu), w)},
+                              {L"number", std::to_wstring(std::clamp(menu.page, 0, pages - 1) + 1)},
+                              {L"count", std::to_wstring(pages)}});
+        } else if (items[i] == MenuItem::Optimize)
+            line.value = std::wstring(menu.optimizeStatus.empty() ? w.t(I18N(L"Right: start · Left: undo"))
+                                                                  : w.t(menu.optimizeStatus.c_str()));  // optimizer.cpp's
+        else if (items[i] == MenuItem::Profile) {
+            const bool known = menu.profile >= 0 && menu.profile < static_cast<int>(menu.profiles.size());
+            // A preset's name in the player's language (profiles.cpp marks them); a saved one's as written.
+            const std::wstring name = known ? std::wstring(w.t(menu.profiles[menu.profile].c_str())) : std::wstring();
+            line.value = !known                ? std::wstring(w.t(I18N(L"Your own")))
+                         : menu.profileChanged ? w.f(I18N(L"{profile} (changed)"), {{L"profile", name}})
+                                               : name;
+        }
         else if (items[i] == MenuItem::NrStyle)
-            line.value = dlss_choice_name(kNrStyles, v.nr.style);
+            line.value = w.t(dlss_choice_name(kNrStyles, v.nr.style));
         else if (items[i] == MenuItem::NrPreset)
-            line.value = dlss_choice_name(kNrPresets, v.nr.preset);
+            line.value = w.t(dlss_choice_name(kNrPresets, v.nr.preset));
         else if (items[i] == MenuItem::NrOrder)
-            line.value = v.nr.beforeDlss ? L"Before DLSS" : L"After DLSS";
+            line.value = w.t(v.nr.beforeDlss ? I18N(L"Before DLSS") : I18N(L"After DLSS"));
         else if (items[i] == MenuItem::NrLimit)
-            line.value = std::to_wstring(v.nr.workingLimit / 10) + L"." + std::to_wstring(v.nr.workingLimit % 10) + L" MP a view";
+            line.value = w.f(I18N(L"{megapixels} MP a view"),
+                             {{L"megapixels", std::to_wstring(v.nr.workingLimit / 10) + L"." +
+                                                  std::to_wstring(v.nr.workingLimit % 10)}});
         else if (const bool* flag = nr_flag(v.nr, items[i]))
-            line.value = *flag ? L"On" : L"Off";
+            line.value = on_off(*flag);
         else if (const int* number = nr_number(v.nr, items[i]))
             line.value = std::to_wstring(*number) + L"%";
         else if (items[i] == MenuItem::DlssOn)
-            line.value = v.dlss.on ? L"On" : L"Off";
+            line.value = on_off(v.dlss.on);
+        else if (items[i] == MenuItem::DlssUpscaler)
+            line.value = v.dlss.upscaler == 1 ? L"AMD FSR" : L"NVIDIA DLSS";
+        else if (items[i] == MenuItem::DlssFocusMode && fsr_runs(menu) && v.dlss.focusScale >= 100)
+            line.value = w.t(I18N(L"Native AA"));
         else if (items[i] == MenuItem::DlssFocusMode)
-            line.value = std::wstring(dlss_choice_name(kDlssFocusModes, v.dlss.focusScale)) +
+            line.value = std::wstring(w.t(dlss_choice_name(kDlssFocusModes, v.dlss.focusScale))) +
                          (v.dlss.focusScale < 100 ? L" (" + std::to_wstring(v.dlss.focusScale) + L"%)" : L"");
         else if (items[i] == MenuItem::DlssFocusPreset)
-            line.value = v.dlss.focusPreset ? dlss_choice_name(kDlssFocusPresets, v.dlss.focusPreset)
-                         : menu.launch.apiDlss  ? L"The game's own"
-                                                : (v.dlss.focusScale == 50 ? L"Default (M)" : L"Default (K)");
+            line.value = v.dlss.focusPreset ? w.t(dlss_choice_name(kDlssFocusPresets, v.dlss.focusPreset))
+                         : menu.launch.apiDlss ? w.t(I18N(L"The game's own"))
+                         : v.dlss.focusScale == 50 ? w.t(I18N(L"Default (M)"))
+                                                   : w.t(I18N(L"Default (K)"));
         else if (items[i] == MenuItem::DlssEyePreset)
-            line.value = dlss_choice_name(kDlssEyePresets, v.dlss.eyePreset);
+            line.value = w.t(dlss_choice_name(kDlssEyePresets, v.dlss.eyePreset));
         else if (items[i] == MenuItem::DlssSharpening)
-            line.value = dlss_choice_name(kDlssTextureSharpening, v.dlss.textureSharpening);
+            line.value = w.t(dlss_choice_name(kDlssTextureSharpening, v.dlss.textureSharpening));
         else if (items[i] == MenuItem::FgOn)
-            line.value = c.fg ? L"On" : L"Off";
+            line.value = on_off(c.fg);
         else if (items[i] == MenuItem::FgMultiplier)
             line.value = std::to_wstring(c.fgMultiplier) + L"x";
         else if (items[i] == MenuItem::FgSize)
@@ -803,90 +1173,166 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu) {
         else if (items[i] == MenuItem::FgPeriphery)
             line.value = std::to_wstring(c.fgPeriphery) + L"%";
         else if (items[i] == MenuItem::FgBorder)
-            line.value = c.fgBorder ? L"On" : L"Off";
+            line.value = on_off(c.fgBorder);
         else if (items[i] == MenuItem::FgRelease)
-            line.value = kCheekyFgReleaseNames[cheeky_fg_release_index(c.fgRelease)];
+            line.value = w.t(kCheekyFgReleaseNames[cheeky_fg_release_index(c.fgRelease)]);
         else if (items[i] == MenuItem::CheekyProcessing)
-            line.value = c.processing ? L"On" : L"Off";
+            line.value = on_off(c.processing);
         else if (items[i] == MenuItem::CheekyOuterDlaa)
-            line.value = c.outerDlaa ? L"On" : L"Off";
+            line.value = on_off(c.outerDlaa);
         else if (items[i] == MenuItem::CheekyOuterScale)
             line.value = std::to_wstring(c.outerScale) + L"%";
         else if (items[i] == MenuItem::CheekyOuterPreset)
-            line.value = cheeky_preset_name(c.outerPreset);
+            line.value = w.t(cheeky_preset_name(c.outerPreset));
         else if (items[i] == MenuItem::CheekyFocusPreset)
-            line.value = cheeky_preset_name(c.focusPreset);
+            line.value = w.t(cheeky_preset_name(c.focusPreset));
         else if (items[i] == MenuItem::CheekySupersampling)
             line.value = std::to_wstring(c.supersampling) + L"%";
         else if (items[i] == MenuItem::CheekyMotionFix)
-            line.value = c.motionFix ? L"On" : L"Off";
+            line.value = on_off(c.motionFix);
         else if (items[i] == MenuItem::CheekyNr)
-            line.value = c.nr ? L"On" : L"Off";
+            line.value = on_off(c.nr);
         else if (items[i] == MenuItem::CheekyNrPreset)
-            line.value = kCheekyNrPresets[std::clamp(c.nrPreset, 0, kCheekyNrPresetMax)];
+            line.value = w.t(kCheekyNrPresets[std::clamp(c.nrPreset, 0, kCheekyNrPresetMax)]);
         else if (items[i] == MenuItem::CheekyNrPasses)
             line.value = std::to_wstring(c.nrPasses);
         else if (items[i] == MenuItem::Outline)
-            line.value = v.outline ? L"On" : L"Off";
+            line.value = on_off(v.outline);
+        else if (items[i] == MenuItem::FocusCorridor)
+            line.value = on_off(v.focusCorridor);
+        else if (items[i] == MenuItem::FocusCorridorWidth)
+            line.value = std::to_wstring(v.focusCorridorWidth) + L" m";
+        else if (items[i] == MenuItem::FocusCorridorPreset)
+            line.value = w.t(v.focusCorridorPreset == 1 ? I18N(L"Preset B") : I18N(L"Preset A"));
+        else if (items[i] == MenuItem::FocusCorridorSpread)
+            line.value = std::to_wstring(v.focusCorridorSpread) + L"\u00b0";
+        else if (items[i] == MenuItem::FocusCorridorBlend)
+            line.value = std::to_wstring(v.focusCorridorBlend / 10) + L"." + std::to_wstring(v.focusCorridorBlend % 10) +
+                         L" m";
+        else if (items[i] == MenuItem::FocusCorridorShow)
+            line.value = on_off(v.focusCorridorShow);
+        else if (items[i] == MenuItem::FocusCorridorHeight)
+            line.value = std::to_wstring(v.focusCorridorHeight / 10) + L"." + std::to_wstring(v.focusCorridorHeight % 10) +
+                         L" m";
         else if (items[i] == MenuItem::Shape)
-            line.value = v.shape.corners ? L"Corners" : L"Box";
-        else if (items[i] == MenuItem::Corners && v.shape.corners)
-            line.value = L"Corner shape";
+            line.value = w.t(v.shape.custom ? I18N(L"Custom shape") : I18N(L"Rectangle"));
+        else if (items[i] == MenuItem::ShapePoint)  // "Whole shape", "Point 2 of 5"
+            line.value = menu.shapePoint <= kFocusWholeShape
+                             ? std::wstring(w.t(I18N(L"Whole shape")))
+                             : w.f(I18N(L"Point {n} of {count}"),
+                                   {{L"n", std::to_wstring(std::clamp(menu.shapePoint, 0, std::max(v.shape.count, 1) - 1) + 1)},
+                                    {L"count", std::to_wstring(v.shape.count)}});
+        else if (items[i] == MenuItem::ShapePointY || items[i] == MenuItem::ShapePointX) {
+            // The picked point's place, or the whole shape's middle.
+            const FocusPoint p =
+                menu.shapePoint <= kFocusWholeShape
+                    ? focus_shape_centre(v.shape)
+                    : v.shape.points[std::clamp(menu.shapePoint, 0, std::clamp(v.shape.count, 1, kFocusPointsMax) - 1)];
+            line.value = std::to_wstring(items[i] == MenuItem::ShapePointY ? p.y : p.x);
+        }
         else if (items[i] == MenuItem::EyeTracking)
-            line.value = v.eyeTracking ? L"On" : L"Off";
+            line.value = w.t(v.eyeTracking ? I18N(L"Eye tracked") : I18N(L"Fixed"));
         else if (items[i] == MenuItem::Overlay)
-            line.value = v.overlay.enabled ? L"On" : L"Off";
+            line.value = on_off(v.overlay.enabled);
+        else if (items[i] == MenuItem::Clock)
+            line.value = on_off(v.clock.enabled);
         else if (items[i] == MenuItem::HotkeyFooter)
-            line.value = v.hotkeyFooter ? L"On" : L"Off";
+            line.value = on_off(v.hotkeyFooter);
+        else if (items[i] == MenuItem::CpuIsolateMain)
+            line.value = on_off(v.cpuIsolateMain);
+        else if (items[i] == MenuItem::ColorOn)
+            line.value = on_off(v.color.on);
+        else if (items[i] == MenuItem::CarLightOn)
+            line.value = on_off(v.carLight.on);
+        else if (items[i] == MenuItem::CarLightQuality) {
+            static const wchar_t* const kNames[kCarLightPresets] = {I18N(L"Low"), I18N(L"Medium"), I18N(L"High")};
+            const int p = car_lighting_preset_of(v.carLight);
+            line.value = w.t(p < 0 ? I18N(L"Custom") : kNames[p]);
+        } else if (items[i] == MenuItem::CarLightShadows)
+            line.value = on_off(v.carLight.shadows);
+        else if (items[i] == MenuItem::CarLightDetail)
+            line.value = on_off(v.carLight.detail);
+        else if (items[i] == MenuItem::CarLightReflections)
+            line.value = on_off(v.carLight.reflections);
+        else if (items[i] == MenuItem::CarLightHeadlights)
+            line.value = on_off(v.carLight.headlights);
+        else if (items[i] == MenuItem::CarLightGround)
+            line.value = on_off(v.carLight.ground);
+        else if (items[i] == MenuItem::CarLightNightVision)
+            line.value = on_off(v.carLight.nightVision);
+        else if (items[i] == MenuItem::CarLightFill || items[i] == MenuItem::CarLightOcclusion ||
+                 items[i] == MenuItem::CarLightHighlights || items[i] == MenuItem::CarLightGloss)
+            line.value = std::to_wstring(*value_of(v, items[i])) + L"%";
+        else if (items[i] == MenuItem::CarLightSmooth)
+            line.value = v.carLight.smooth ? std::to_wstring(v.carLight.smooth) + L" cm" : on_off(false);
+        else if (items[i] == MenuItem::ColorExposure)
+            line.value = color_exposure_text(v.color.exposure);
+        else if (items[i] == MenuItem::ColorBrightness || items[i] == MenuItem::ColorContrast ||
+                 items[i] == MenuItem::ColorSaturation)
+            line.value = color_percent_text(*value_of(v, items[i]));
         else if (items[i] == MenuItem::Crop)
-            line.value = v.crop ? L"On" : L"Off";
+            line.value = on_off(v.crop);
         else if (items[i] == MenuItem::Helmet)
-            line.value = v.helmet.on ? L"On" : L"Off";
+            line.value = on_off(v.helmet.on);
         else if (items[i] == MenuItem::HelmetDebug)
-            line.value = v.helmet.debugLight ? L"On" : L"Off";
+            line.value = on_off(v.helmet.debugLight);
         else if (items[i] == MenuItem::Visor)
-            line.value = kVisorPositionNames[static_cast<int>(v.helmet.visor)];
+            line.value = w.t(kVisorPositionNames[static_cast<int>(v.helmet.visor)]);
         else if (items[i] == MenuItem::HelmetSize)
-            line.value = std::to_wstring(v.helmet.size) + L"\u00b0";
+            line.value = std::to_wstring(v.helmet.size) + L"°";
         else if (items[i] == MenuItem::HelmetHeight)
-            line.value = degrees(v.helmet.height, L"up", L"down");
+            line.value = degrees(w, v.helmet.height, I18N(L"{degrees} up"), I18N(L"{degrees} down"));
         else if (items[i] == MenuItem::FocusOffset)
-            line.value = degrees(v.offset.for_mode(v.eyeTracking), L"up", L"down");
+            line.value = degrees(w, v.offset.for_mode(v.eyeTracking), I18N(L"{degrees} up"), I18N(L"{degrees} down"));
+        else if (items[i] == MenuItem::FocusOffsetX)
+            line.value = degrees(w, v.offset.for_mode_x(v.eyeTracking), I18N(L"{degrees} right"), I18N(L"{degrees} left"));
         else if (items[i] == MenuItem::GazeDeadzone)
-            line.value = !v.eyeTracking      ? L"Eye tracking off"
-                         : v.gazeDeadzone == 0 ? L"Off (follows every sample)"
+            line.value = !v.eyeTracking        ? std::wstring(w.t(I18N(L"Eye tracking off")))
+                         : v.gazeDeadzone == 0 ? std::wstring(w.t(I18N(L"Off (follows every sample)")))
                                                : gaze_deadzone_text(v.gazeDeadzone) + L"°";
         else if (items[i] == MenuItem::FocusQuadDistance)
             line.value = std::to_wstring(focus_quad_metres(v.focusQuadStep)) + L" m";
-        else if (items[i] == MenuItem::Sharpening && v.sharpen == 0)
-            line.value = L"Off";
+        else if ((items[i] == MenuItem::Sharpening && v.sharpen == 0) ||
+                 (items[i] == MenuItem::TextureMatch && v.textureMatch == 0))
+            line.value = w.t(I18N(L"Off"));
+        else if (items[i] == MenuItem::EyeOff)
+            line.value = w.t(v.eyeOff == 1   ? I18N(L"Left (right eye only)")
+                             : v.eyeOff == 2 ? I18N(L"Right (left eye only)")
+                                             : I18N(L"None"));
         else if (items[i] == MenuItem::HelmetDetail)
-            line.value = kHelmetDetailNames[v.helmet.detail ? 1 : 0];
+            line.value = w.t(kHelmetDetailNames[v.helmet.detail ? 1 : 0]);
         else if (items[i] == MenuItem::HelmetDepth)
-            line.value = v.helmet.depth ? std::to_wstring(v.helmet.depth) + L" cm" : L"Far";
+            line.value = v.helmet.depth ? std::to_wstring(v.helmet.depth) + L" cm" : std::wstring(w.t(I18N(L"Far")));
         else if (items[i] == MenuItem::OverlayYaw)
-            line.value = degrees(v.overlay.yaw, L"right", L"left");
+            line.value = degrees(w, v.overlay.yaw, I18N(L"{degrees} right"), I18N(L"{degrees} left"));
         else if (items[i] == MenuItem::OverlayPitch)
-            line.value = degrees(v.overlay.pitch, L"up", L"down");
+            line.value = degrees(w, v.overlay.pitch, I18N(L"{degrees} up"), I18N(L"{degrees} down"));
         else if (items[i] == MenuItem::OverlayWidth)
-            line.value = std::to_wstring(v.overlay.width) + L"\u00b0";
+            line.value = std::to_wstring(v.overlay.width) + L"°";
+        else if (items[i] == MenuItem::ClockYaw)
+            line.value = degrees(w, v.clock.yaw, I18N(L"{degrees} right"), I18N(L"{degrees} left"));
+        else if (items[i] == MenuItem::ClockPitch)
+            line.value = degrees(w, v.clock.pitch, I18N(L"{degrees} up"), I18N(L"{degrees} down"));
+        else if (items[i] == MenuItem::ClockWidth)
+            line.value = std::to_wstring(v.clock.width) + L"°";
         else if (items[i] == MenuItem::MenuYaw)
-            line.value = degrees(v.placement.yaw, L"right", L"left");
+            line.value = degrees(w, v.placement.yaw, I18N(L"{degrees} right"), I18N(L"{degrees} left"));
         else if (items[i] == MenuItem::MenuPitch)
-            line.value = degrees(v.placement.pitch, L"up", L"down");
+            line.value = degrees(w, v.placement.pitch, I18N(L"{degrees} up"), I18N(L"{degrees} down"));
         else if (items[i] == MenuItem::MenuWidth)
-            line.value = std::to_wstring(v.placement.width) + L"\u00b0";
+            line.value = std::to_wstring(v.placement.width) + L"°";
         else
             line.value = std::to_wstring(*value_of(v, items[i])) + L"%";
         // What is in effect when the asked value does not fit the launch size.
         if (items[i] == MenuItem::Periphery && fit.peripheryCapped) {
             line.capped = true;
-            line.value += L"  (" + percent(fit.periphery) + L" now)";
+            line.value += L"  " + w.f(I18N(L"({percent} now)"), {{L"percent", percent(fit.periphery)}});
         } else if (items[i] == MenuItem::Density && fit.focusCapped) {
             line.capped = true;
-            line.value += std::lround(fit.densityX) == std::lround(fit.densityY)
-                              ? L"  (" + percent(fit.densityX) + L" now)"
-                              : L"  (" + percent(fit.densityX) + L" x " + percent(fit.densityY) + L" now)";
+            line.value += L"  " + (std::lround(fit.densityX) == std::lround(fit.densityY)
+                                       ? w.f(I18N(L"({percent} now)"), {{L"percent", percent(fit.densityX)}})
+                                       : w.f(I18N(L"({width} x {height} now)"),
+                                             {{L"width", percent(fit.densityX)}, {L"height", percent(fit.densityY)}}));
         }
         lines.push_back(line);
     }
@@ -894,12 +1340,7 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu) {
 }
 
 MenuPlacement read_menu_placement(const wchar_t* ini) {
-    // As strings: GetPrivateProfileInt reads negative values as 0.
-    const auto read = [ini](const wchar_t* key, int fallback) {
-        wchar_t text[16] = {};
-        GetPrivateProfileStringW(L"menu", key, L"", text, 16, ini);
-        return text[0] ? _wtoi(text) : fallback;
-    };
+    const auto read = [ini](const wchar_t* key, int fallback) { return ini_signed(ini, L"menu", key, fallback); };
     MenuPlacement p;
     p.yaw = std::clamp(read(L"yaw", p.yaw), -kMenuYawMax, kMenuYawMax);
     p.pitch = std::clamp(read(L"pitch", p.pitch), -kMenuPitchMax, kMenuPitchMax);

@@ -13,6 +13,7 @@
 #include <wrl/client.h>
 
 #include "../xr.h"
+#include "focus_shape.h"
 #include "helmet.h"
 #include "helmet_pieces.h"
 
@@ -31,10 +32,9 @@ struct EyeComposition {
     float border;         // debug: width of an outline at the box edge, as a fraction of the box (0 = off)
     float borderColor[4]; // its colour (linear RGBA)
     float cornerRadius;   // rounded box corners: radius as a share of half the box's shorter side (0 = square)
-    // The focus area's corners pulled in (focus_shape.h): top left, top right, bottom right, bottom left, each
-    // across then up or down, as shares of the box (0..0.45). Any nonzero: that quadrilateral, without
-    // cornerRadius; all 0: the box.
-    float cornerInset[8];
+    // The focus area's free-form outline (focus_shape.h's words): any: that outline, without cornerRadius; none: the
+    // box.
+    FocusShapeWords shape;
     float outputSize[2];  // the share of the eye's half of the output drawn, from its top left (FOV crop); 0 = all
     // The helmet overlay (helmet.h). viewTan: the tangents the eye's output covers (left, right, up, down;
     // all 0 = outerTan); with the helmet on, the uncropped eye, and what ACE did not render is the shell.
@@ -57,8 +57,11 @@ struct EyeComposition {
     // The visor: 0 auto (a tint when its image has no transparency, else blended as drawn), 1 always a tint
     // (the scene filtered by its colour, like glass), 2 always blended as drawn.
     int visorBlend;
-    // Sharpening (compose_shader.h's cas_sample, AMD's CAS): 0 off (the views resampled bilinear, as before), 1 the most.
+    // Sharpening of the focus view (compose_shader.h's cas_peak, AMD's CAS): CAS's own sharpness 0..1 (lobe -1/8..-1/5)
+    // above 0; 0 off (bilinear). The periphery is never sharpened.
     float sharpness = 0;
+    // Colour correction of the whole eye, periphery and focus alike (color_grade.h color_grade_constants): all 0 off.
+    float color[3] = {};
 };
 
 // The helmet as its own layer (helmet.h): the pieces, lit by the frame, drawn into a head-locked quad that
@@ -106,6 +109,9 @@ public:
     // Debug, views4: saves the whole four-view image as <prefix>-views.png and the output's left eye
     // as <prefix>-output.png (both in RENDER_TARGET state). Stalls the GPU.
     bool save_views4_captures(ID3D12Resource* views, ID3D12Resource* output, const std::wstring& prefix);
+    // Development builds' census capture: all of each image (both eyes): -views, -focus, -output.
+    bool save_census_captures(ID3D12Resource* views, ID3D12Resource* focus, D3D12_RESOURCE_STATES focusState,
+                              ID3D12Resource* output, const std::wstring& prefix);
     void shutdown();
 
 protected:
@@ -121,6 +127,7 @@ private:
         Com<ID3D12CommandAllocator> allocator;
         Com<ID3D12GraphicsCommandList> list;
         UINT64 fenceValue = 0;
+        Com<ID3D12Resource> keep[2];  // a timed-out copy's buffers, held until the GPU is past fenceValue
     };
     Slot* next_slot();
     bool submit(Slot& slot);
@@ -142,6 +149,7 @@ private:
     Com<ID3D12Fence> fence_;
     HANDLE fenceEvent_ = nullptr;
     UINT64 fenceCounter_ = 0;
+    bool gpuWaitLogged_ = false;  // next_slot's skipped frame, logged once
     UINT srvIncrement_ = 0, rtvIncrement_ = 0;
     Slot slots_[kSlots];
     UINT slotIndex_ = 0;

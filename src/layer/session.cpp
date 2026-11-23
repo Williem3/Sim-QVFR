@@ -12,6 +12,8 @@
 #include "cheeky/cheeky_host.h"
 #include "log.h"
 #include "probe/cpu_load.h"
+#include "probe/cpu_placement.h"
+#include "probe/cpu_isolation.h"
 #include "probe/d3d11_capture.h"
 #include "probe/d3d11_compose_timer.h"
 #include "probe/d3d12_trace.h"
@@ -20,7 +22,7 @@
 #include "probe/gpu_load.h"
 #include "probe/hang_watch.h"
 #include "probe/pass_census.h"
-#include "probe/replay_probe.h"
+#include "games/ace/replay_probe.h"
 #include "probe/probe.h"
 #include "probe/vram_census.h"
 #include "quad/session_graphics.h"
@@ -39,6 +41,8 @@ XrResult XRAPI_CALL layerEnumerateViewConfigurationViews(XrInstance instance, Xr
         std::lock_guard guard(quad.mutex);
         quad.nativeW = views[0].recommendedImageRectWidth;
         quad.nativeH = views[0].recommendedImageRectHeight;
+        quad.maxW = views[0].maxImageRectWidth;
+        quad.maxH = views[0].maxImageRectHeight;
         runtime_info(L"recommended_width", std::to_wstring(views[0].recommendedImageRectWidth));
         runtime_info(L"recommended_height", std::to_wstring(views[0].recommendedImageRectHeight));
         runtime_info(L"max_width", std::to_wstring(views[0].maxImageRectWidth));
@@ -92,6 +96,8 @@ XrResult XRAPI_CALL layerEnumerateViewConfigurationViews(XrInstance instance, Xr
         quad.reportedW = views[0].recommendedImageRectWidth;
         quad.reportedH = views[0].recommendedImageRectHeight;
     }
+    if (stereo)
+        game->views_offered(views[0].recommendedImageRectWidth, views[0].recommendedImageRectHeight);
     if (XR_SUCCEEDED(r) && views && countOutput)
         for (uint32_t i = 0; i < *countOutput && i < capacity; ++i)
             logf("xrEnumerateViewConfigurationViews type=%d view=%u recommended=%ux%u max=%ux%u samples=%u", type, i,
@@ -106,6 +112,8 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
     XrResult r = next.CreateSession(instance, info, session);
     logf("xrCreateSession result=%d bindingType=%d", r, binding ? binding->type : 0);
     if (XR_SUCCEEDED(r))
+        gaze_session_created(instance, info->systemId);
+    if (XR_SUCCEEDED(r))
         native_quad_plan(instance, info->systemId);  // begun as a quad view session if the runtime composes them
     if (XR_SUCCEEDED(r)) {
         {
@@ -113,6 +121,7 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
             sessionGraphics = session_graphics(binding);
         }
         hang_watch_arm(experiment.hangWatchSeconds);
+        log_async(true);  // while the session runs, the game's threads don't wait on the log's disk writes
         game->session_created(experiment.probes && probe_start());
         if (!experiment.probes)
             log_line(experiment.views3 ? "engine probes and D3D12 trace off (probes=0); views3 cannot report the view mode"
@@ -128,6 +137,7 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
                 if (LUID adapter{}; graphics.adapter_luid(adapter))
                     gpu_load_start(static_cast<uint32_t>(adapter.HighPart), adapter.LowPart);
                 cpu_load_start();
+                cpu_placement_start();
                 if (experiment.views4ComposeD3D11)
                     d3d11_compose_timer_start(device);
             }
@@ -183,7 +193,11 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
                 focusSettings.costAb = experiment.replayCostAb;
                 focusSettings.sky = experiment.replaySky;
                 focusSettings.tyres = experiment.replayTyres;
+                focusSettings.depthFade = experiment.replayDepthFade;
+                focusSettings.flagsWidth = experiment.replayFlagsWidth;
+                focusSettings.fixation = experiment.replayFixation;
                 focusSettings.gpuSteps = experiment.replayGpuSteps;
+                focusSettings.maskAb = experiment.replayMaskAb && experiment.replayGpuSteps;
                 focusSettings.recordTiming = experiment.replayRecordTiming;
                 focusSettings.cullProbe = experiment.replayCullProbe;
                 focusSettings.cull = experiment.replayCull;
@@ -207,6 +221,7 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
                 const LUID adapter = d3d12->device->GetAdapterLuid();
                 gpu_load_start(static_cast<uint32_t>(adapter.HighPart), adapter.LowPart);
                 cpu_load_start();
+                cpu_placement_start();
             }
             cheeky_session(d3d12->device, d3d12->queue);
         } else if (experiment.quad) {
@@ -226,6 +241,8 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
     ini_worker_sync();  // the menu's and hotkeys' last changes reach the ini
     menu_shutdown();  // its swapchain and space belong to the session
     osd_shutdown();
+    clock_shutdown();
+    eye_off_session_ended();
     probe_stop();
     game->session_destroyed();
     dred_stop();
@@ -236,20 +253,52 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
         v4d3d11.chains.clear();
         v4d3d11.outChain = XR_NULL_HANDLE;  // the session's: destroyed with it
         v4d3d11.outImages.clear();
+        v4d3d11.outDensity = {};
+        v4d3d11.retiredChain = XR_NULL_HANDLE;  // also the session's
+        v4d3d11.retiredFrames = 0;
+        v4d3d11.growFailed = false;
         v4d3d11.failed = false;
         v4d3d11.focusChain = XR_NULL_HANDLE;  // also the session's
         v4d3d11.focusImages.clear();
         v4d3d11.focusW = v4d3d11.focusH = 0;
         v4d3d11.focusFailed = false;
-        v4d3d11.peripheryChain = XR_NULL_HANDLE;  // also the session's
-        v4d3d11.peripheryImages.clear();
-        v4d3d11.peripheryFailed = v4d3d11.peripheryDrawFailed = v4d3d11.peripherySharpened = false;
+        for (ID3D11RenderTargetView* t : v4d3d11.padTargets)
+            if (t)
+                t->Release();
+        v4d3d11.padTargets.clear();
+        v4d3d11.padChain = v4d3d11.padRetired = XR_NULL_HANDLE;  // the session's
+        v4d3d11.padImages.clear();
+        v4d3d11.padFormat = 0;
+        v4d3d11.padW = v4d3d11.padH = 0;
+        v4d3d11.padRetiredFrames = 0;
+        v4d3d11.padFailed = false;
+        v4d3d11.padGradeFailed = false;
+        v4d3d11.padGradeRetry = 0;
+        v4d3d11.padGradeLogged = false;
+        v4d3d11.gradeLayerLogged = false;
+        v4d3d11.gradeState = 0;
+        if (v4d3d11.padded)
+            logf("native quad views: %llu frames with views 0-1 padded out to the runtime's eyes (%llu of them without "
+                 "focus views)",
+                 static_cast<unsigned long long>(v4d3d11.padded),
+                 static_cast<unsigned long long>(v4d3d11.paddedEyesOnly));
+        v4d3d11.padded = 0;
+        v4d3d11.paddedEyesOnly = 0;
+        v4d3d11.outPending = v4d3d11.focusPending = v4d3d11.padPending = {};  // gone with their chains
         v4d3d11.loggedTexelsPerPixel = 0;
         v4d3d11.layered = 0;
     }
     {
+        // No tracker: asked for ~10 s with the Foveation eye tracked, and neither the eye gaze extension nor the
+        // runtime's own foveation (runtime composition: it moved its focus views, native_quad.cpp wrote "1") tracked.
+        // Not after a Fixed session: its lookups run only for a live switch (issue 39's false "no samples").
+        bool runtimeMoved = false;
+        {
+            std::lock_guard guard(nativeQuad.gazeMutex);
+            runtimeMoved = nativeQuad.gazeMoves > 0;
+        }
         std::lock_guard guard(gaze.mutex);
-        if (gaze.queries > 900 && gaze.tracked == 0)  // asked for ~10 s, never tracked
+        if (gaze.wantedQueries > 900 && gaze.tracked == 0 && !runtimeMoved)
             runtime_info(L"eye_tracking", L"0");
     }
     {
@@ -270,6 +319,8 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
         quad.appChain = quad.outChain = XR_NULL_HANDLE;
         quad.appImages.clear();
         quad.outImages.clear();
+        quad.outPending = {};
+        quad.outDensity = {};
         quad.outerCaptured = quad.aViewsValid = quad.releaseHeld = false;
         quad.device = nullptr;
         quad.queue = nullptr;
@@ -290,6 +341,9 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
     measuredEyeChain = XR_NULL_HANDLE;  // the session's swapchain
     gpu_load_stop();
     cpu_load_stop();
+    cpu_placement_stop();
+    cpu_isolation_end();
+    log_async(false);  // the session's last lines written before it goes
     pad_watch_stop();
     {
         std::lock_guard guard(gaze.mutex);  // the session's spaces and attachment go with it
@@ -417,8 +471,16 @@ void quad_adopt_chain(XrSession session, const XrSwapchainCreateInfo* info, XrSw
     }
     XrSwapchainCreateInfo out = *info;
     out.next = nullptr;
-    out.width = 2 * quad.nativeW;
-    out.height = quad.nativeH;
+    // views4: at the focus density's size (quad/output_density.h; made once, not grown live); the two loops at native.
+    if (experiment.views4Compose || experiment.replayCompose) {
+        views4_output_chain(quad.outDensity);
+    } else {
+        quad.outDensity = {};
+        quad.outDensity.eyeW = quad.nativeW;
+        quad.outDensity.eyeH = quad.nativeH;
+    }
+    out.width = 2 * quad.outDensity.eyeW;
+    out.height = quad.outDensity.eyeH;
     out.mipCount = 1;
     out.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
     XrSwapchain outChain = XR_NULL_HANDLE;
@@ -526,6 +588,8 @@ XrResult XRAPI_CALL layerEnumerateSwapchainImages(XrSwapchain swapchain, uint32_
 XrResult XRAPI_CALL layerAcquireSwapchainImage(XrSwapchain swapchain, const XrSwapchainImageAcquireInfo* info,
                                                uint32_t* index) {
     const XrResult r = next.AcquireSwapchainImage(swapchain, info, index);
+    if (XR_SUCCEEDED(r))
+        game->swapchain_acquired(swapchain, *index, next.EnumerateSwapchainImages);
     if (XR_SUCCEEDED(r) && experiment.d3d11CaptureFrame)
         d3d11_capture_acquired(swapchain, *index);
     if (XR_SUCCEEDED(r) && v4d3d11_tracks_chains()) {
@@ -543,6 +607,57 @@ XrResult XRAPI_CALL layerAcquireSwapchainImage(XrSwapchain swapchain, const XrSw
             quad.appAcquired = *index;
     }
     return r;
+}
+
+// Everything kept for the game's swapchain goes before it does (its raw image pointers would dangle, and the runtime
+// may hand the handle value out again): its size, the outline's and the D3D11 compositor's images, the game adapter's
+// (ATS's corner), and, for the eye chain the quad pipeline adopted, the adoption with its output chain, so a chain
+// made again (a game's settings change) is adopted afresh.
+XrResult XRAPI_CALL layerDestroySwapchain(XrSwapchain swapchain) {
+    logf("xrDestroySwapchain handle=%p", static_cast<void*>(swapchain));
+    {
+        std::lock_guard guard(chainMutex);
+        chainSizes.erase(swapchain);
+    }
+    {
+        std::lock_guard guard(v4outline.mutex);
+        v4outline.formats.erase(swapchain);
+        v4outline.images.erase(swapchain);
+        v4outline.acquired.erase(swapchain);
+        if (v4outline.chain == swapchain)
+            v4outline.chain = XR_NULL_HANDLE;  // taken again from the next frame's projection layer
+    }
+    {
+        std::lock_guard guard(v4d3d11.mutex);
+        v4d3d11.chains.erase(swapchain);
+    }
+    {
+        std::lock_guard guard(quad.mutex);
+        if (swapchain == quad.appChain) {
+            log_line("quad: the game destroyed its adopted eye chain: output chain and compositor released, the next "
+                     "eye chain is adopted");
+            if (quad.outChain)
+                next.DestroySwapchain(quad.outChain);  // a pending (acquired) image goes with it
+            quad.appChain = quad.outChain = XR_NULL_HANDLE;
+            quad.appImages.clear();
+            quad.outImages.clear();
+            quad.outPending = {};
+            quad.outDensity = {};
+            quad.appAcquired = 0;
+            quad.outerCaptured = quad.releaseHeld = quad.v4Composed = false;
+            // The compositor was made for that chain's format; the helmet's pieces load again into the next one.
+            quad.compositor.shutdown();
+            for (int p = 0; p < 3; ++p) {
+                quad.helmetPiecesTried[p].clear();
+                quad.helmetPiecesWritten[p] = {};
+            }
+            quad.helmetPiecesLoaded = false;
+        }
+    }
+    XrSwapchain measured = swapchain;
+    measuredEyeChain.compare_exchange_strong(measured, XR_NULL_HANDLE);
+    game->swapchain_destroyed(swapchain);
+    return next.DestroySwapchain(swapchain);
 }
 
 }  // namespace simqvfr::layer

@@ -18,17 +18,11 @@
 
 #include "games/lmu/mvr_pass.h"
 #include "games/lmu/mvr_probe.h"
+#include "test_util.h"
 
 using Microsoft::WRL::ComPtr;
 
 namespace {
-
-int failures = 0;
-
-void check(bool ok, const char* what) {
-    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
-    failures += ok ? 0 : 1;
-}
 
 int fake_two_views(ID3D11DeviceContext*, bool) { return 0; }
 
@@ -221,7 +215,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     const lmu::MvrPassStats installed = lmu::mvr_pass_stats();
     std::snprintf(what, sizeof(what), "%llu entries hooked (seventeen with car tracking, ExecuteCommandList among them)",
                   static_cast<unsigned long long>(installed.contextEntries));
-    check(installed.contextEntries == 17, what);
+    check(installed.contextEntries == 18, what);
 
     int mapsOk = 0, maps = 0;
     // A draw as LMU makes it: the per-draw buffer written (Map discard, Unmap), the mesh's buffers bound, DrawIndexed.
@@ -272,6 +266,30 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
               c.newKeys == 2 && c.matched == 0 && c.frames == 1 && s.carOtherOffset == 0 && s.carNoMatrix == 0 &&
               s.carDynamicVb == 2,
           what);
+    // The per-draw buffer's writes after it was learned went through our copy (the driver's memory, write-combined on
+    // some drivers, never read back) and reached the buffer whole.
+    std::snprintf(what, sizeof(what), "frame 1: the 7 writes after the buffer was learned made through our copy (%llu)",
+                  static_cast<unsigned long long>(s.carShadowWrites));
+    check(s.carShadowWrites == 7, what);
+    {  // the frame's last write (the static world's: PerDraw as it starts), as the GPU reads it
+        D3D11_BUFFER_DESC sd = {sizeof(PerDraw), D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+        ComPtr<ID3D11Buffer> staging;
+        device->CreateBuffer(&sd, nullptr, &staging);
+        PerDraw got{};
+        got.pad[0] = 0;
+        const PerDraw want{};
+        D3D11_MAPPED_SUBRESOURCE m{};
+        bool same = false;
+        if (staging) {
+            context->CopyResource(staging.Get(), perDraw.Get());
+            if (SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) {
+                std::memcpy(&got, m.pData, sizeof(got));
+                context->Unmap(staging.Get(), 0);
+                same = std::memcmp(&got, &want, sizeof(got)) == 0;
+            }
+        }
+        check(same, "a write through our copy: the buffer the GPU reads holds the game's bytes");
+    }
 
     frame(moved7, 4);  // the ring refilled: its part 4 vertices further on
     s = lmu::mvr_pass_stats();
@@ -318,6 +336,5 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                     (after - untimed) / 5 * 36000 / 1e6);
     }
 
-    std::printf("RESULT: %s\n", failures ? "FAIL" : "pass");
-    return failures ? 1 : 0;
+    return test_result();
 }

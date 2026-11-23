@@ -1,4 +1,4 @@
-// Offline check of the focus replay (probe/replay_probe.h, mode 3, every stereo list) on a WARP device: a miniature of
+// Offline check of the focus replay (games/ace/replay_probe.h, mode 3, every stereo list) on a WARP device: a miniature of
 // ACE's single-pass-stereo scene (two viewports side by side, the eye from SV_InstanceID routed by SV_ViewportArrayIndex,
 // projections read from root parameter 1 in ACE's pass-constant layout, reverse-Z): a depth-only list, a colour list
 // (R11G11B10_FLOAT, depth test EQUAL, a colour that is a smooth function of world position) and a half-width pass with
@@ -17,19 +17,14 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
-#include "probe/replay_probe.h"
+#include "games/ace/stereo_flag.h"
+#include "games/ace/replay_probe.h"
+#include "test_util.h"
 #include "xr.h"
 
 using Microsoft::WRL::ComPtr;
 
 namespace {
-
-int failures = 0;
-void check(bool ok, const char* what) {
-    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok)
-        ++failures;
-}
 
 // ACE's projection rows: x (sx, 0, ox, 0), y (0, sy, oy, 0), z (0, 0, n, f) reverse-Z, w (0, 0, -1, 0).
 void put_projection(float* rows, int base, float sx, float ox, float sy, float oy) {
@@ -115,14 +110,17 @@ void check_inverse_projection() {
 
 int SIM_QVFR_TEST_MAIN() {
     check_inverse_projection();
-    wchar_t temp[MAX_PATH] = {};
-    GetTempPathW(MAX_PATH, temp);
-    const std::wstring logPath = std::wstring(temp) + L"simqvfr-replay-focus-test.log";
+    const std::wstring logPath = temp_path(L"simqvfr-replay-focus-test.log");
     DeleteFileW(logPath.c_str());
     SetEnvironmentVariableW(L"SIM_QVFR_LOG", logPath.c_str());
     ComPtr<IDXGIFactory4> factory;
     ComPtr<IDXGIAdapter> warp;
     ComPtr<ID3D12Device> device;
+    {  // D3D12's debug layer where it is installed (Graphics Tools): its errors are printed at the end
+        ComPtr<ID3D12Debug> debug;
+        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug))))
+            debug->EnableDebugLayer();
+    }
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))) ||
         FAILED(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) {
         std::puts("no WARP D3D12 device");
@@ -146,6 +144,7 @@ int SIM_QVFR_TEST_MAIN() {
     settings.saveCount = 2;
     settings.allTargets = true;
     settings.fog = true;  // compiles the fog-constants shader (no fog passes here: nothing else changes)
+    simqvfr::ace_known_build_for_tests(true);  // (this test exe is not ACE)
     check(simqvfr::replay_probe_start(device.Get(), 3, queue.Get(), settings), "probe installs in mode 3");
 
     // The "game": root 0 unused, root 1 the pass constants; depth-only, colour and half-width pipelines, reverse-Z.
@@ -299,6 +298,7 @@ int SIM_QVFR_TEST_MAIN() {
     };
 
     simqvfr::ReplayFocusCompare compare;
+    double firstAgree = 0, firstColour = 0;  // the first sample's, without the focus mask
     const auto wait_compare = [&](uint64_t sample) {
         for (int i = 0; i < 200 && compare.sample < sample; ++i) {
             Sleep(50);
@@ -325,10 +325,16 @@ int SIM_QVFR_TEST_MAIN() {
             check(compare.colourHoodAgree >= compare.colourEyeAgree, "the neighbourhood test is at least as tolerant");
             eyeW = 320;
             eyeH = 240;
+            // The focus mask from here on (quad/focus_mask.h): the top corners 30% in, a 1-texel margin.
+            const simqvfr::FocusArea trapezoid = simqvfr::focus_area_points({{-20, 50}, {20, 50}, {50, -50}, {-50, -50}});
+            simqvfr::replay_probe_set_focus_mask(true, trapezoid, 1);
+            firstAgree = compare.agree;
+            firstColour = compare.colourAgree;
             make_targets();
         }
         frame();
     }
+    check(simqvfr::replay_probe_census(1), "the draw census arms while the API path runs");
     frame();  // frame 4 gets the second sample (frame 2) copied, before its clear
     const simqvfr::ReplayProbeStats stats = simqvfr::replay_probe_take_stats();
     std::printf("lists replayed %llu, executed %llu; twins made %llu, made again %llu\n",
@@ -341,9 +347,48 @@ int SIM_QVFR_TEST_MAIN() {
     wait_compare(2);
     check(compare.sample == 2, "the second sample, after the game's targets were made again, was compared");
     check(compare.pixels > 3000, "at the new size (more focus pixels)");
-    check(compare.agree > 0.97 && compare.shiftX == 0 && compare.shiftY == 0, "depth agrees at shift (0, 0)");
-    check(compare.colourAgree > 0.95, "colour agrees");
+    // With the focus mask the focus views' cut corners hold the nearest depth and no colour: the replay no longer agrees
+    // with the eye reference there, and still does elsewhere (the shift found stays 0, 0).
+    std::printf("focus mask: depth agreement %.2f%% -> %.2f%%, colour %.2f%% -> %.2f%%\n", firstAgree * 100,
+                compare.agree * 100, firstColour * 100, compare.colourAgree * 100);
+    check(compare.shiftX == 0 && compare.shiftY == 0, "with the focus mask: still aligned at shift (0, 0)");
+    // (the trapezoid hides about 29% of each focus view: depth there is the nearest, colour black where the scene was lit)
+    check(compare.agree < firstAgree - 0.15 && compare.agree > 0.6 && compare.colourAgree < firstColour - 0.05,
+          "with the focus mask: the cut corners differ from the eye reference, the rest agrees");
+    {
+        const std::string log = read_text(logPath);
+        check(log.find("replay mask: on: ") != std::string::npos, "the log says the mask was recorded into the clear list");
+        // The draw census: frame 4's three lists, each with its targets, how the replay took it and its pipeline's draws.
+        size_t lists = 0;
+        for (size_t at = log.find("a stereo scene list (replayed)"); at != std::string::npos;
+             at = log.find("a stereo scene list (replayed)", at + 1))
+            ++lists;
+        check(lists == 3, "the census describes the frame's three stereo lists as replayed");
+        check(log.find("draws 1 (indexed 0, indirect 0), instances 2..2, elements 12, with one viewport 0, with two 1") !=
+                  std::string::npos,
+              "the census counts a list's draws by pipeline, with their instances and viewports");
+    }
     check(SUCCEEDED(device->GetDeviceRemovedReason()), "the device is fine");
+    {  // the debug layer's errors, if it ran
+        ComPtr<ID3D12InfoQueue> info;
+        if (SUCCEEDED(device.As(&info))) {
+            const UINT64 n = info->GetNumStoredMessages();
+            int errors = 0;
+            for (UINT64 i = 0; i < n; ++i) {
+                SIZE_T size = 0;
+                info->GetMessage(i, nullptr, &size);
+                std::string buffer(size, '\0');
+                auto* m = reinterpret_cast<D3D12_MESSAGE*>(buffer.data());
+                if (SUCCEEDED(info->GetMessage(i, m, &size)) &&
+                    (m->Severity == D3D12_MESSAGE_SEVERITY_ERROR || m->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION) &&
+                    errors++ < 8)
+                    std::printf("debug layer: %s\n", m->pDescription);
+            }
+            std::printf("debug layer: %d errors\n", errors);
+        } else {
+            std::puts("debug layer: not installed");
+        }
+    }
     CloseHandle(event);
     std::printf("%s\n", failures ? "replay focus test FAILED" : "replay focus test passed");
     return failures ? 1 : 0;
