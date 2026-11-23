@@ -109,8 +109,13 @@ Texture2D<float4> LightInput : register(t1);
 // per 8x8 pixels), read through the View's own factors (v140 here: 1 / (froxels x 8)) from SV_Position.
 Texture3D<float4> Fog : register(t4);
 SamplerState FogSampler : register(s0);
+// UE's light grid (ForwardLightData): cells of 2^shift pixels of the view, a uint pair per cell (count, start).
+Buffer<uint> LightGrid : register(t3);
+cbuffer ForwardLight : register(b3) { uint4 FwdA; uint4 FwdB; uint4 FwdC; };  // .w cells | x, y, z | shift
 float4 ps_light(float4 pos : SV_Position) : SV_Target {
     float4 c = LightInput.Load(int3(pos.xy, 0)) * 0.25;
+    uint2 cell = min((uint2)(pos.xy - ViewRest[125].xy) >> FwdC.x, FwdB.xy - 1);
+    c.a += LightGrid[(cell.y * FwdB.x + cell.x) * 2] * 1e-9;  // read, as UE's lighting reads it
     c.b = Fog.SampleLevel(FogSampler, float3((pos.xy - ViewRest[125].xy) * ViewRest[136].xy, 0.5), 0).r * 0.5;
     return c;
 }
@@ -237,6 +242,7 @@ void fill_view(float* f, int floats, double ox, float rectX, float w, float h, f
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);  // every line out before anything that could stop the program
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_1;
@@ -504,6 +510,31 @@ int SIM_QVFR_TEST_MAIN() {
     ComPtr<ID3D11RasterizerState> raster;
     device->CreateRasterizerState(&rd, &raster);
 
+    // UE's light grid for each eye: cells of 16 px (shift 4) over the 128x96 eye, 2 depth slices; each cell's first uint
+    // its own index (+ 1000 for the right eye), so the focus grid shows which eye cell each focus cell took.
+    constexpr uint32_t kGridShift = 4, kGx = 8, kGy = 6, kGz = 2, kCells = kGx * kGy * kGz;
+    ComPtr<ID3D11Buffer> fwdCb, gridBuf[2];
+    ComPtr<ID3D11ShaderResourceView> gridSrv[2];
+    const uint32_t fwd[16] = {7, 2, 0, kCells, kGx, kGy, kGz, 32, kGridShift, 0, 0, 0, 0, 0, 0, 0};
+    {
+        const D3D11_BUFFER_DESC cd = {sizeof(fwd), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        device->CreateBuffer(&cd, nullptr, &fwdCb);  // written each frame below, as UE writes its uniform buffers
+        for (int e = 0; e < 2; ++e) {
+            std::vector<uint32_t> cells(kCells * 2);
+            for (uint32_t i = 0; i < kCells; ++i) {
+                cells[i * 2] = i + 1000u * static_cast<uint32_t>(e);
+                cells[i * 2 + 1] = 7;
+            }
+            const D3D11_BUFFER_DESC gd = {kCells * 2 * 4, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0, 0};
+            const D3D11_SUBRESOURCE_DATA gi = {cells.data(), 0, 0};
+            device->CreateBuffer(&gd, &gi, &gridBuf[e]);
+            D3D11_SHADER_RESOURCE_VIEW_DESC gsd{};
+            gsd.Format = DXGI_FORMAT_R32_UINT;
+            gsd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+            gsd.Buffer.NumElements = kCells * 2;
+            device->CreateShaderResourceView(gridBuf[e].Get(), &gsd, &gridSrv[e]);
+        }
+    }
     bool gameStateKept = true;
     // Round 0: the focus views pasted into the eyes (baseline runs). Round 1: the API path composed by the layer: the focus
     // views at the adapter's size, no paste, the atlas handed over at each frame's end.
@@ -711,10 +742,11 @@ int SIM_QVFR_TEST_MAIN() {
             const D3D11_RECT esc = {static_cast<LONG>(x), 0, static_cast<LONG>(x + w), static_cast<LONG>(h)};
             context->RSSetViewports(1, &evp);
             context->RSSetScissorRects(1, &esc);
-            ID3D11Buffer* rectCbs[3] = {rectParams.Get(), e == 0 ? view.Get() : instanced.Get(), pad.Get()};
-            context->VSSetConstantBuffers(0, 3, rectCbs);
-            context->PSSetConstantBuffers(0, 3, rectCbs);
-            ID3D11ShaderResourceView* lightIn[5] = {nullptr, gbufferSrv[1].Get(), nullptr, nullptr, fogSrv[e].Get()};
+            context->UpdateSubresource(fwdCb.Get(), 0, nullptr, fwd, 0, 0);
+            ID3D11Buffer* rectCbs[4] = {rectParams.Get(), e == 0 ? view.Get() : instanced.Get(), pad.Get(), fwdCb.Get()};
+            context->VSSetConstantBuffers(0, 4, rectCbs);
+            context->PSSetConstantBuffers(0, 4, rectCbs);
+            ID3D11ShaderResourceView* lightIn[5] = {nullptr, gbufferSrv[1].Get(), nullptr, gridSrv[e].Get(), fogSrv[e].Get()};
             context->PSSetShaderResources(0, 5, lightIn);
             context->VSSetShader(rectVs.Get(), nullptr, 0);
             context->PSSetShader(lightPs.Get(), nullptr, 0);
@@ -953,6 +985,45 @@ int SIM_QVFR_TEST_MAIN() {
                   std::fabs(lastUv[3][2] - 78 / aw) < 1e-5f && std::fabs(lastUv[3][3] - 60 / ah) < 1e-5f &&
                   std::fabs(lastUv[1][0] - 192 / aw) < 1e-5f && std::fabs(lastUv[1][2] - 192 / aw) < 1e-5f,
               what);
+        {  // the focus view's light grid: each focus cell holds the eye cell under its centre (from the record's box)
+            std::vector<uint32_t> values;
+            uint32_t dims[6] = {};
+            const bool made = acc::api_focus_test_grid(1, values, dims);
+            int shown = 0;
+            const float* o = lastRecord.outerTan[1];
+            const float* fo = lastRecord.focusTan[1];
+            uint32_t n = 0, same = 0;
+            const double fw = t1.focusSize[0], fh = t1.focusSize[1];
+            for (uint32_t z = 0; made && z < dims[2]; ++z)
+                for (uint32_t fy = 0; fy < dims[1]; ++fy)
+                    for (uint32_t fx = 0; fx < dims[0]; ++fx) {
+                        const double cellPx = static_cast<double>(1u << dims[3]);
+                        const double px = std::min((fx + 0.5) * cellPx, fw - 0.5), py = std::min((fy + 0.5) * cellPx, fh - 0.5);
+                        const double tx = fo[0] + px / fw * (fo[1] - fo[0]), ty = fo[2] + py / fh * (fo[3] - fo[2]);
+                        const double ex = (tx - o[0]) / (o[1] - o[0]) * w, ey = (ty - o[2]) / (o[3] - o[2]) * h;
+                        // A centre on an eye cell's edge (to 0.01 px) may take either cell.
+                        const auto cell_of = [&](double ax, double ay) {
+                            const uint32_t cx = std::min(kGx - 1, static_cast<uint32_t>(std::max(0.0, ax)) >> kGridShift);
+                            const uint32_t cy = std::min(kGy - 1, static_cast<uint32_t>(std::max(0.0, ay)) >> kGridShift);
+                            return (z * kGy + cy) * kGx + cx + 1000;
+                        };
+                        const uint32_t want = cell_of(ex, ey);
+                        const uint32_t i = ((z * dims[1] + fy) * dims[0] + fx) * 2;
+                        ++n;
+                        bool ok = false;
+                        for (const double dx : {-0.01, 0.0, 0.01})
+                            for (const double dy : {-0.01, 0.0, 0.01})
+                                ok = ok || (i + 1 < values.size() && values[i] == cell_of(ex + dx, ey + dy) && values[i + 1] == 7);
+                        same += ok ? 1 : 0;
+                        if (!ok && shown++ < 6)
+                            std::printf("     cell %u,%u,%u: has %u, the eye cell under its centre (%.2f, %.2f eye px) is %u\n", fx,
+                                        fy, z, i < values.size() ? values[i] : 0, ex, ey, want);
+                    }
+            std::snprintf(what, sizeof(what), "the right focus view's light grid %ux%ux%u (cells of %u px) from the eye's "
+                          "%ux6x2 (cells of %u px): %u of %u cells take the eye cell under their centre (%llu grids made)",
+                          dims[0], dims[1], dims[2], 1u << dims[3], dims[4], 1u << dims[5], same, n, t1.gridRemaps);
+            check(made && n > 0 && same * 100 >= n * 97 && dims[4] == kGx && t1.gridRemaps >= 4, what);
+        }
         bool inside = recorded;
         for (int e = 0; e < 2 && inside; ++e)
             inside = lastRecord.focusTan[e][0] >= lastRecord.outerTan[e][0] - 1e-5f &&

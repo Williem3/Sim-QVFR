@@ -71,6 +71,9 @@
 //     what a recorded draw reads (`acc api focus: batches`). acc_api_focus_ab_parts=4: OFF windows interleaved, all.
 #pragma once
 
+#include <cstdint>
+#include <vector>
+
 #include "../adapter.h"
 
 struct ID3D11Device;
@@ -149,7 +152,8 @@ struct ApiFocusTotals {
     double lastLightAgree[2] = {0, 0};  // the last light gate's (lit scene colour), per eye (0-1)
     double lastLightRatio[2] = {0, 0};  // its focus/eye brightness
     unsigned long long batchedDraws = 0, batches = 0;
-    unsigned long long rewriteHits = 0, rewriteMisses = 0, poolHits = 0;  // parameter buffer rewrites cached, pooled  // step 8: two-eye re-issues recorded, lists executed
+    unsigned long long rewriteHits = 0, rewriteMisses = 0, poolHits = 0;
+    unsigned long long gridRemaps = 0;  // focus light grids made (UE's ForwardLightData grid, per eye and frame)  // parameter buffer rewrites cached, pooled  // step 8: two-eye re-issues recorded, lists executed
     int lastFlipLargest[2] = {0, 0};    // its flip check: the largest region of 16-pixel blocks flipped one way
     double lastFlipShare[2] = {0, 0};   // and the share of lit blocks flipped (0-1)
 };
@@ -160,6 +164,9 @@ ApiFocusTotals api_focus_totals();
 void api_focus_set_layout(int width, int height, double boxX, double boxY);
 // Tests: the composed path switched on after the start (a QVFR launch sets it through the adapter).
 void api_focus_test_set_composed(bool on);
+// Tests: eye `e`'s focus light grid as last made (2 uints a cell) and its sizes: focus cells x, y, depth slices, the focus
+// cells' shift, the eye's cells across, the eye's shift. False: none made.
+bool api_focus_test_grid(int e, std::vector<uint32_t>& values, uint32_t (&dims)[6]);
 // The atlas's cell: every view's region fits one (GameAdapter::qvfr_target_sizes).
 void api_focus_cell(int (&cell)[2]);
 // This frame's record for the layer's composition (Views4Frame: tangents left, right, up, down; the focus views
