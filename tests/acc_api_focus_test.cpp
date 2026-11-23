@@ -275,7 +275,7 @@ int SIM_QVFR_TEST_MAIN() {
     ComPtr<ID3D11ComputeShader> hzbCs;
     ComPtr<ID3D11PixelShader> hzbPs;
     // The post chain: an upscaled colour 1.5x the eye in a wider texture, a half-size bloom, the pair's final image.
-    const float wout = 1.5f * 128, houtPx = 1.5f * 96, cw = 260, ch = houtPx;
+    const float wout = 1.5f * 128, houtPx = 1.5f * 96, cw = 260, ch = houtPx + 2;  // a little taller, as UE rounds it (ACC 2026-11-23)
     ComPtr<ID3D11VertexShader> postVs;
     ComPtr<ID3D11PixelShader> upscalePs, bloomPs, tonePs;
     ComPtr<ID3D11Texture2D> upTex, bloomTex, finalTex;

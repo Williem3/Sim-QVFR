@@ -3926,7 +3926,9 @@ bool reissue_tone(ID3D11DeviceContext* context, const hooks::DrawCall& call, int
     if (!colour)
         return false;
     colour->GetDesc(&cd);
-    if (std::fabs(cd.Height - gvp.Height) > 0.5f || cd.Width < gvp.Width || cd.SampleDesc.Count != 1)
+    // As tall as the output or a few rows taller (UE rounds its upscaled colour's extent up: 1252 for a 1250 output at
+    // 30% of a Pimax eye, 2026-11-23; 4168 for 4168 at native).
+    if (cd.Height + 0.5f < gvp.Height || cd.Height - gvp.Height > 16.5f || cd.Width < gvp.Width || cd.SampleDesc.Count != 1)
         return false;
     const double wout = gvp.Width, hout = gvp.Height, cw = cd.Width, ch = cd.Height;
     const double fw = focusW, fh = focusH;
@@ -4286,7 +4288,11 @@ void new_frame_if_needed() {
     }
     if (config.composed && layoutWanted) {  // the adapter's sizes (launch, then live): every twin made again for them
         layoutWanted = false;
-        if (wantFocus[0] != focusW || wantFocus[1] != focusH || wantBox[0] != config.box || wantBox[1] != config.boxY) {
+        // Compared as focus_for rounds them (the width 2 more than a multiple of 4): a request for 1557 is the 1558 in use
+        // (2026-11-23: every live read made the twins again, every ~12 s).
+        const int rw = std::max(16, 4 * static_cast<int>(std::lround((wantFocus[0] - 2) / 4.0)) + 2);
+        const int rh = std::max(16, wantFocus[1]);
+        if (rw != focusW || rh != focusH || wantBox[0] != config.box || wantBox[1] != config.boxY) {
             config.box = wantBox[0];
             config.boxY = wantBox[1];
             if (focusW)
@@ -5086,6 +5092,9 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
 
 void api_focus_set_layout(int width, int height, double boxX, double boxY) {
     std::lock_guard guard(mutex);
+    if (width == wantFocus[0] && height == wantFocus[1] && std::clamp(boxX, 0.05, 1.0) == wantBox[0] &&
+        std::clamp(boxY, 0.05, 1.0) == wantBox[1])
+        return;  // as asked before
     wantFocus[0] = width;
     wantFocus[1] = height;
     wantBox[0] = std::clamp(boxX, 0.05, 1.0);
