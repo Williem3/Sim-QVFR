@@ -179,6 +179,7 @@ bool native_quad_wanted(std::string* why) {
 
 void load_experiment() {
     const std::wstring ini = experiment_ini();
+    game->configure(ini.c_str());  // the adapter's own launch keys, before any of its flags is read below
     wchar_t mode[32] = {};
     GetPrivateProfileStringW(L"experiment", L"mode", L"off", mode, 32, ini.c_str());
     // [experiment] baseline=1: mode=off whatever `mode` says (the launcher writes its own mode at every launch),

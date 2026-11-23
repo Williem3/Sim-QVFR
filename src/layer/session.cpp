@@ -59,14 +59,20 @@ XrResult XRAPI_CALL layerEnumerateViewConfigurationViews(XrInstance instance, Xr
     // (With separate views at least the layer floor: the game's menus fill the layer, its scene passes render inside it.)
     const double viewWidth = layout.layer_width();
     const double viewHeight = layout.layer_height();
-    const double widthScale = experiment.views4 ? (separate || oneSize ? viewWidth
+    // Focus views in the adapter's own images (qvfr_focus_own_targets, ACC's API path): the game draws the periphery alone.
+    const bool ownFocus = separate && game->qvfr_focus_own_targets();
+    const double widthScale = experiment.views4 ? (ownFocus ? layout.outer_width() : separate || oneSize ? viewWidth
                                                    : columns ? layout.column_eye_width() : layout.eye_width())
                                                 : experiment.eyeScale * (experiment.replayCompose ? experiment.crop().kept_width() : 1.0);
     const double heightScale = experiment.views4
-                                   ? (separate ? viewHeight : oneSize ? 2 * viewHeight
+                                   ? (ownFocus ? layout.outer_height() : separate ? viewHeight : oneSize ? 2 * viewHeight
                                                             : columns ? layout.column_eye_height() : layout.eye_height())
                                    : experiment.eyeScale * (experiment.replayCompose ? experiment.crop().kept_height() : 1.0);
-    if ((oneSize || separate) && stereo &&
+    if (ownFocus && stereo)
+        logf("views4: the game draws its two eyes alone at the periphery's %.2f x %.2f of the native eye; the focus views "
+             "(%.2f x %.2f) are the adapter's own images", layout.outer_width(), layout.outer_height(), layout.focus,
+             layout.focusHeight);
+    else if ((oneSize || separate) && stereo &&
         (layout.outer_width() != layout.focus || layout.outer_height() != layout.focusHeight || layout.layerFloor > 0 ||
          layout.secondViewRoom))
         logf("views4: the game draws every view at one size: %.2f x %.2f of the native eye (outer asked %.2f x %.2f, "

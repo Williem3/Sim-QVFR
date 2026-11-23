@@ -505,6 +505,19 @@ int SIM_QVFR_TEST_MAIN() {
     device->CreateRasterizerState(&rd, &raster);
 
     bool gameStateKept = true;
+    // Round 0: the focus views pasted into the eyes (baseline runs). Round 1: the API path composed by the layer: the focus
+    // views at the adapter's size, no paste, the atlas handed over at each frame's end.
+    acc::ApiFocusTotals t0{};
+    int atlases = 0;
+    float lastUv[4][4] = {};
+    simqvfr::Views4Frame lastRecord{};
+    bool recorded = false;
+    for (int round = 0; round < 2; ++round) {
+    if (round == 1) {
+        t0 = acc::api_focus_totals();
+        acc::api_focus_test_set_composed(true);
+        acc::api_focus_set_layout(78, 60, 0.4, 0.45);
+    }
     for (int frame = 0; frame < 5; ++frame) {
         {  // the gaze moves every frame: the focus boxes follow it (step 7)
             const float g[2][2] = {{0.04f * frame, -0.03f * frame}, {0.04f * frame, -0.03f * frame}};
@@ -787,9 +800,22 @@ int SIM_QVFR_TEST_MAIN() {
         }
         ID3D11ShaderResourceView* none2[2] = {};
         context->PSSetShaderResources(0, 2, none2);
+        if (round == 1) {  // xrEndFrame: the layer takes the four views
+            ID3D11Texture2D* const eyeImages[2] = {finalTex.Get(), finalTex.Get()};
+            const XrRect2Di rects[2] = {{{0, 0}, {static_cast<int32_t>(wout), static_cast<int32_t>(houtPx)}},
+                                        {{static_cast<int32_t>(wout), 0}, {static_cast<int32_t>(wout), static_cast<int32_t>(houtPx)}}};
+            float uv[4][4] = {};
+            if (acc::api_focus_atlas(eyeImages, rects, uv)) {
+                ++atlases;
+                std::memcpy(lastUv, uv, sizeof(uv));
+            }
+            recorded = acc::api_focus_record(lastRecord);
+        }
         acc::api_focus_frame_end();
     }
-    const acc::ApiFocusTotals t = acc::api_focus_totals();
+    }
+    const acc::ApiFocusTotals t1 = acc::api_focus_totals();
+    const acc::ApiFocusTotals& t = t0;
     char what[400];
     std::snprintf(what, sizeof(what), "every prepass, base pass, velocity and translucency draw drawn again (%llu of 170, +1 of the half-size pair in frame 0 before the eyes' "
                   "were known; none into the shadow map), the focus views %dx%d (the eyes', not the half-size pair's)", t.reissued,
@@ -915,6 +941,30 @@ int SIM_QVFR_TEST_MAIN() {
                       "move in %llu of %llu texels, on average %.2f, %.2f px to where the point was (left and down the image)",
                       t2.dlaaRuns, moving, texels, moving ? sx / moving : 0.0, moving ? sy / moving : 0.0);
         check(t2.dlaaRuns >= 4 && moving * 5 > texels && moving && sx / moving < -0.5 && sy / moving > 0.5, what);
+    }
+    {
+        std::snprintf(what, sizeof(what), "composed by the layer: the focus views at the adapter's 78x60 (%dx%d), no paste "
+                      "(%llu, %llu before), the atlas in %d of 5 frames: the right focus view at %.3f, %.3f, %.3f x %.3f of it",
+                      t1.focusSize[0], t1.focusSize[1], t1.pastes, t.pastes, atlases, lastUv[3][0], lastUv[3][1], lastUv[3][2],
+                      lastUv[3][3]);
+        const float aw = 2 * std::max(192.0f, 78.0f), ah = 2 * std::max(144.0f, 60.0f);
+        check(t1.focusSize[0] == 78 && t1.focusSize[1] == 60 && t1.pastes == t.pastes && atlases >= 3 &&
+                  std::fabs(lastUv[3][0] - 192 / aw) < 1e-5f && std::fabs(lastUv[3][1] - 144 / ah) < 1e-5f &&
+                  std::fabs(lastUv[3][2] - 78 / aw) < 1e-5f && std::fabs(lastUv[3][3] - 60 / ah) < 1e-5f &&
+                  std::fabs(lastUv[1][0] - 192 / aw) < 1e-5f && std::fabs(lastUv[1][2] - 192 / aw) < 1e-5f,
+              what);
+        bool inside = recorded;
+        for (int e = 0; e < 2 && inside; ++e)
+            inside = lastRecord.focusTan[e][0] >= lastRecord.outerTan[e][0] - 1e-5f &&
+                     lastRecord.focusTan[e][1] <= lastRecord.outerTan[e][1] + 1e-5f &&
+                     lastRecord.focusTan[e][2] <= lastRecord.outerTan[e][2] + 1e-5f &&
+                     lastRecord.focusTan[e][3] >= lastRecord.outerTan[e][3] - 1e-5f &&
+                     lastRecord.focusTan[e][1] - lastRecord.focusTan[e][0] <
+                         0.5f * (lastRecord.outerTan[e][1] - lastRecord.outerTan[e][0]);
+        std::snprintf(what, sizeof(what), "the record: each focus view's tangents inside its eye's (left eye %.3f..%.3f of "
+                      "%.3f..%.3f), the box 40%% wide", lastRecord.focusTan[0][0], lastRecord.focusTan[0][1],
+                      lastRecord.outerTan[0][0], lastRecord.outerTan[0][1]);
+        check(inside, what);
     }
     acc::api_focus_stop();
     {  // step 8's GPU timer on its own: sections timed in sampled frames, the frame's period in every frame

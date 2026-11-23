@@ -840,7 +840,7 @@ target_compile_options(acc_focus_view_test PRIVATE /W4 /permissive- /utf-8)
 # Offline check of ACC's API-level QVFR, R1 step 1 (the depth prepass drawn again for the focus views) on a WARP device
 # (tests/acc_api_focus_test.cpp).
 sim_qvfr_test(acc_api_focus_test tests/acc_api_focus_test.cpp)
-target_include_directories(acc_api_focus_test PRIVATE src)
+target_include_directories(acc_api_focus_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(acc_api_focus_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(acc_api_focus_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(acc_api_focus_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)

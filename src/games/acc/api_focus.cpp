@@ -265,8 +265,24 @@ struct EyeFocus {
     int boxPx[2] = {-1, -1};
     int lastBoxPx[2] = {-1, -1};  // the frame before's (counting the box's moves)
     float otherRect[2] = {}, otherSize[2] = {}, otherBuffer[2] = {}, otherProj[4] = {};
+    simqvfr::FocusBox box;  // this frame's (composed: the record's tangents)
 };
 EyeFocus eyes[2];
+// The API path composed by the layer (config.composed): the focus views' pixel size and box as the adapter asks for them
+// (api_focus_set_layout, any thread, under `mutex`), taken at a frame's start; the frame's record and the atlas.
+int wantFocus[2] = {0, 0};
+double wantBox[2] = {0, 0};
+bool layoutWanted = false;
+DWORD renderThread = 0;     // the thread the game draws on (the atlas copies only there)
+uint64_t toneMade[2] = {~0ull, ~0ull};  // the frame each eye's focus final image was made in
+simqvfr::Views4Frame record{};
+bool haveRecord = false;
+uint64_t recordFrame = ~0ull;  // the frame the record and the focus finals are of; the atlas takes each once
+uint64_t atlasTaken = ~0ull;
+ComPtr<ID3D11Texture2D> atlas;
+int cell[2] = {0, 0};
+unsigned long long atlasFrames = 0, atlasRefused = 0;
+const char* atlasRefusal = nullptr;
 int focusW = 0, focusH = 0;  // each focus view, fixed at the first one
 // The gaze (R1 step 7): as last handed over at xrLocateViews (another thread: under `mutex`), and this frame's copy,
 // taken at the frame's first observed call so both eyes' boxes are of one sample.
@@ -332,8 +348,9 @@ EyeFocus* focus_for(const std::vector<float>& f) {
     double cx = config.gaze && frameGaze.valid[e] ? frameGaze.tan[e][0] : 0;
     double cy = config.gaze && frameGaze.valid[e] ? frameGaze.tan[e][1] : 0;
     simqvfr::FocusBox box;
-    if (!simqvfr::clamp_focus_centre(eyeP, config.box, config.box, cx, cy) ||
-        !simqvfr::focus_projection(eyeP, config.box, config.box, cx, cy, box, focusP)) {
+    const double boxY = config.composed ? config.boxY : config.box;
+    if (!simqvfr::clamp_focus_centre(eyeP, config.box, boxY, cx, cy) ||
+        !simqvfr::focus_projection(eyeP, config.box, boxY, cx, cy, box, focusP)) {
         ef.valid = false;
         ef.frame = now;
         return nullptr;
@@ -341,6 +358,17 @@ EyeFocus* focus_for(const std::vector<float>& f) {
     std::memcpy(ef.proj, eyeP, sizeof(ef.proj));
     simqvfr::ClipRemap r = simqvfr::clip_remap(eyeP, focusP);
     const float* viewSize = vec(f, fv::kViewSizeAndInvSize);
+    ef.box = box;
+    if (!focusW && config.composed && wantFocus[0] > 0 && wantFocus[1] > 0) {
+        // Composed by the layer: the box at the focus density of the native eye, whatever ACC renders or outputs.
+        focusW = std::max(16, 4 * static_cast<int>(std::lround((wantFocus[0] - 2) / 4.0)) + 2);
+        focusH = std::max(16, wantFocus[1]);
+        totals.focusSize[0] = focusW;
+        totals.focusSize[1] = focusH;
+        simqvfr::logf("acc api focus: each focus view %dx%d (box %.0f%% x %.0f%% of the eye's tangent span, at the focus "
+                      "density of the native eye; the eye drawn at %gx%g); the pair %dx%d; composed by the layer",
+                      focusW, focusH, config.box * 100, config.boxY * 100, viewSize[0], viewSize[1], 2 * focusW + kGap, focusH);
+    }
     if (!focusW) {
         const bool output = outputSize[0] > 0 && outputSize[1] > 0;
         focusW = std::max(16, static_cast<int>(std::lround(output ? outputSize[0] * config.box : viewSize[0] * config.box * config.density)));
@@ -362,7 +390,7 @@ EyeFocus* focus_for(const std::vector<float>& f) {
                           focusH);
     }
     ef.boxPx[0] = ef.boxPx[1] = -1;
-    if (outputSize[0] > 0 && outputSize[1] > 0) {
+    if (!config.composed && outputSize[0] > 0 && outputSize[1] > 0) {
         ef.boxPx[0] = 0;  // (set below; marks that the last position is worth comparing)
         // The box on the output grid: its size exactly focusW x focusH output pixels, its corner the nearest whole pixel.
         const double wo = outputSize[0], ho = outputSize[1];
@@ -3859,6 +3887,22 @@ int output_pass_eye(const D3D11_VIEWPORT& vp, ID3D11RenderTargetView* rtv, D3D11
 // DrawRectangle (recognised by the game's own values) gets its UV scale and bias for our texture's whole-texel
 // size and placement; every other UV the pass derives is the eye's to within a texel of the bloom.
 void tone_gate(int e);
+// The frame's record (adapter.h Views4Frame: tangents left, right, up, down; each focus view off-centre in its eye,
+// unturned), from the boxes this frame's focus views were drawn with.
+void store_record() {
+    simqvfr::Views4Frame f{};
+    for (int e = 0; e < 2; ++e) {
+        const simqvfr::FocusBox& b = eyes[e].box;
+        const float outer[4] = {b.eyeTan[0], b.eyeTan[1], b.eyeTan[3], b.eyeTan[2]};
+        const float focus[4] = {b.focusTan[0], b.focusTan[1], b.focusTan[3], b.focusTan[2]};
+        std::memcpy(f.outerTan[e], outer, sizeof(outer));
+        std::memcpy(f.focusTan[e], focus, sizeof(focus));
+        f.turn[e] = {0, 0, 0, 1};
+    }
+    record = f;
+    haveRecord = true;
+    recordFrame = fs.frame;
+}
 ComPtr<ID3D11Texture2D> virtualColour;
 ComPtr<ID3D11ShaderResourceView> virtualColourSrv;
 
@@ -3886,6 +3930,11 @@ bool reissue_tone(ID3D11DeviceContext* context, const hooks::DrawCall& call, int
         return false;
     const double wout = gvp.Width, hout = gvp.Height, cw = cd.Width, ch = cd.Height;
     const double fw = focusW, fh = focusH;
+    if (config.composed && (std::fabs(outputSize[0] - gvp.Width) > 0.5f || std::fabs(outputSize[1] - gvp.Height) > 0.5f)) {
+        outputSize[0] = gvp.Width;  // noted only: the focus views keep their own size (the layer composes)
+        outputSize[1] = gvp.Height;
+        simqvfr::logf("acc api focus: each eye's output is %gx%g (its tone mapping pass)", gvp.Width, gvp.Height);
+    }
     if (std::fabs(outputSize[0] - gvp.Width) > 0.5f || std::fabs(outputSize[1] - gvp.Height) > 0.5f) {
         outputSize[0] = gvp.Width;
         outputSize[1] = gvp.Height;
@@ -4099,6 +4148,12 @@ bool reissue_tone(ID3D11DeviceContext* context, const hooks::DrawCall& call, int
         toneGate[e].h = gvp.Height;
         tone_gate(e);
     }
+    if (config.composed) {  // the layer composes: this eye's focus final made; with both, the frame's record
+        toneMade[e] = fs.frame;
+        if (toneMade[0] == fs.frame && toneMade[1] == fs.frame && warmFrames == 0 && (fs.abSkip == 0 || fs.abSkip == 9))
+            store_record();
+        return true;
+    }
     if (config.compose && (fs.abSkip == 0 || fs.abSkip == 9) && warmFrames == 0 && paste_focus(context, e, gvp, gameRtv) && fs.gateDue && eyeFinal)
         compose_gate(e, gvp, eyeFinal);
     return true;
@@ -4228,6 +4283,17 @@ void new_frame_if_needed() {
             frameGaze.valid[e] = true;
         }
         frameGaze.tracked = true;
+    }
+    if (config.composed && layoutWanted) {  // the adapter's sizes (launch, then live): every twin made again for them
+        layoutWanted = false;
+        if (wantFocus[0] != focusW || wantFocus[1] != focusH || wantBox[0] != config.box || wantBox[1] != config.boxY) {
+            config.box = wantBox[0];
+            config.boxY = wantBox[1];
+            if (focusW)
+                outputSizeChanged = true;
+            simqvfr::logf("acc api focus: the focus views asked at %dx%d, box %.0f%% x %.0f%% (from the next frames)",
+                          wantFocus[0], wantFocus[1], wantBox[0] * 100, wantBox[1] * 100);
+        }
     }
     if (outputSizeChanged) {
         outputSizeChanged = false;
@@ -4708,6 +4774,7 @@ void on_map_before(ID3D11DeviceContext*, ID3D11Resource* r, UINT, D3D11_MAP) {
 void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     std::lock_guard guard(mutex);
     ObserverClock clock(windowObserverMs);
+    renderThread = GetCurrentThreadId();
     new_frame_if_needed();
     if (fs.abOff)
         return;
@@ -5017,6 +5084,123 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
 
 }  // namespace
 
+void api_focus_set_layout(int width, int height, double boxX, double boxY) {
+    std::lock_guard guard(mutex);
+    wantFocus[0] = width;
+    wantFocus[1] = height;
+    wantBox[0] = std::clamp(boxX, 0.05, 1.0);
+    wantBox[1] = std::clamp(boxY, 0.05, 1.0);
+    layoutWanted = true;
+}
+
+void api_focus_test_set_composed(bool on) {
+    std::lock_guard guard(mutex);
+    config.composed = on;
+}
+
+void api_focus_cell(int (&c)[2]) {
+    std::lock_guard guard(mutex);
+    c[0] = cell[0];
+    c[1] = cell[1];
+}
+
+bool api_focus_record(simqvfr::Views4Frame& out) {
+    std::lock_guard guard(mutex);
+    if (!haveRecord)
+        return false;
+    out = record;
+    return true;
+}
+
+namespace {
+DXGI_FORMAT typeless_of(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+            return DXGI_FORMAT_R8G8B8A8_TYPELESS;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+            return DXGI_FORMAT_B8G8R8A8_TYPELESS;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM:
+            return DXGI_FORMAT_R10G10B10A2_TYPELESS;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM:
+            return DXGI_FORMAT_R16G16B16A16_TYPELESS;
+        default: return f;
+    }
+}
+
+ID3D11Texture2D* refuse_atlas(const char* why) {
+    ++atlasRefused;
+    if (atlasRefusal != why)
+        simqvfr::logf("acc api focus: not composed (%s): the headset shows ACC's eyes alone", why);
+    atlasRefusal = why;
+    return nullptr;
+}
+}  // namespace
+
+ID3D11Texture2D* api_focus_atlas(ID3D11Texture2D* const (&eyesIn)[2], const XrRect2Di (&rects)[2], float (&uv)[4][4]) {
+    std::lock_guard guard(mutex);
+    if (!config.composed || !device || !context1)
+        return nullptr;
+    if (!haveRecord || recordFrame != fs.frame || atlasTaken == recordFrame)
+        return refuse_atlas("no focus views this frame");
+    if (GetCurrentThreadId() != renderThread)
+        return refuse_atlas("xrEndFrame is not on the thread ACC draws on");
+    if (!eyesIn[0] || !eyesIn[1] || !focusFinal)
+        return nullptr;
+    D3D11_TEXTURE2D_DESC ed{}, fd{};
+    eyesIn[0]->GetDesc(&ed);
+    focusFinal->GetDesc(&fd);
+    if (typeless_of(ed.Format) != typeless_of(fd.Format) || ed.SampleDesc.Count != 1)
+        return refuse_atlas("the eyes' and the focus views' images don't copy into one texture");
+    int eyeW = 0, eyeH = 0;
+    for (int e = 0; e < 2; ++e) {
+        eyeW = std::max(eyeW, static_cast<int>(rects[e].extent.width));
+        eyeH = std::max(eyeH, static_cast<int>(rects[e].extent.height));
+    }
+    const int cw = std::max(eyeW, focusW), ch = std::max(eyeH, focusH);
+    D3D11_TEXTURE2D_DESC have{};
+    if (atlas)
+        atlas->GetDesc(&have);
+    if (!atlas || have.Width != static_cast<UINT>(2 * cw) || have.Height != static_cast<UINT>(2 * ch) ||
+        have.Format != typeless_of(ed.Format)) {
+        atlas.Reset();
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = static_cast<UINT>(2 * cw);
+        td.Height = static_cast<UINT>(2 * ch);
+        td.MipLevels = td.ArraySize = 1;
+        td.Format = typeless_of(ed.Format);
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(device->CreateTexture2D(&td, nullptr, &atlas)))
+            return refuse_atlas("the atlas couldn't be made");
+        cell[0] = cw;
+        cell[1] = ch;
+        simqvfr::logf("acc api focus: the layer composes from an atlas %ux%u (format %d): eyes %dx%d, focus views %dx%d",
+                      td.Width, td.Height, static_cast<int>(td.Format), eyeW, eyeH, focusW, focusH);
+    }
+    for (int e = 0; e < 2; ++e) {
+        const XrRect2Di& r = rects[e];
+        const D3D11_BOX eyeBox = {static_cast<UINT>(r.offset.x), static_cast<UINT>(r.offset.y), 0,
+                                  static_cast<UINT>(r.offset.x + r.extent.width), static_cast<UINT>(r.offset.y + r.extent.height), 1};
+        context1->CopySubresourceRegion(atlas.Get(), 0, static_cast<UINT>(e * cw), 0, 0, eyesIn[e], 0, &eyeBox);
+        const D3D11_BOX focusBox = {static_cast<UINT>(focus_x0(e)), 0, 0, static_cast<UINT>(focus_x0(e) + focusW),
+                                    static_cast<UINT>(focusH), 1};
+        context1->CopySubresourceRegion(atlas.Get(), 0, static_cast<UINT>(e * cw), static_cast<UINT>(ch), 0, focusFinal.Get(), 0,
+                                        &focusBox);
+        const float aw = 2.0f * cw, ah = 2.0f * ch;
+        const float outer[4] = {e * cw / aw, 0.0f, r.extent.width / aw, r.extent.height / ah};
+        const float focus[4] = {e * cw / aw, ch / ah, focusW / aw, focusH / ah};
+        std::memcpy(uv[e], outer, sizeof(outer));
+        std::memcpy(uv[e + 2], focus, sizeof(focus));
+    }
+    atlasTaken = recordFrame;
+    if (atlasFrames++ == 0)
+        simqvfr::logf("acc api focus: frame %llu: the first four views handed to the layer's compositor",
+                      static_cast<unsigned long long>(recordFrame));
+    atlasRefusal = nullptr;
+    return atlas.Get();
+}
+
 void api_focus_set_gaze(const float (&tan)[2][2], const bool (&valid)[2], bool tracked) {
     std::lock_guard guard(mutex);
     std::memcpy(latestGaze.tan, tan, sizeof(latestGaze.tan));
@@ -5053,6 +5237,7 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     c.feather = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_api_focus_feather", 4, ini)), 0, 40) / 100.0;
     c.outline = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_outline", 0, ini) != 0;
     c.box = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_api_focus_box", 30, ini)), 5, 100) / 100.0;
+    c.boxY = c.box;
     c.density =
         std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_api_focus_density", 150, ini)), 25, 400) / 100.0;
     c.gateFirst = GetPrivateProfileIntW(L"experiment", L"acc_api_gate_first", 300, ini);
@@ -5341,6 +5526,11 @@ void api_focus_stop() {
     virtualColourSrv.Reset();
     toneRectangleLogged = -1;
     focusFinalSrv.Reset();
+    atlas.Reset();
+    cell[0] = cell[1] = 0;
+    haveRecord = false;
+    recordFrame = atlasTaken = ~0ull;
+    toneMade[0] = toneMade[1] = ~0ull;
     pasteVs.Reset();
     pastePs.Reset();
     pasteParams.Reset();

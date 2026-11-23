@@ -71,7 +71,10 @@
 //     what a recorded draw reads (`acc api focus: batches`). acc_api_focus_ab_parts=4: OFF windows interleaved, all.
 #pragma once
 
+#include "../adapter.h"
+
 struct ID3D11Device;
+struct ID3D11Texture2D;
 
 namespace acc {
 
@@ -93,10 +96,12 @@ struct ApiFocusConfig {
     bool gazeSweep = false;     // diagnostics: a gaze that circles slowly, for runs with nobody in the headset
                                 // (acc_api_focus_gaze_sweep)
     bool compose = true;    // step 6, each focus view's final image into its eye's (acc_api_focus_compose, with tone)
+    bool composed = false;  // the API path under QVFR: no paste, the layer composes from api_focus_atlas (adapter)
     double feather = 0.04;  // the blended edge, of the box's shorter side (acc_api_focus_feather, percent)
     bool outline = false;   // diagnostics: the box's edge drawn (acc_api_focus_outline)
     bool shaders = false;   // diagnostics: keep the shaders' code, write a pass's disassembly (acc_api_focus_shaders)
-    double box = 0.30;      // of the eye's tangent span, both axes
+    double box = 0.30;      // of the eye's tangent span, both axes (composed: horizontally)
+    double boxY = 0.30;     // composed: vertically
     double density = 1.50;  // focus pixels per eye pixel
     unsigned gateFirst = 300, gateEvery = 90, gateSamples = 8;
     bool gateImages = false;  // diagnostics: the gates save images to logs\captures (acc_api_gate_images; off: numbers only)
@@ -149,5 +154,20 @@ struct ApiFocusTotals {
     double lastFlipShare[2] = {0, 0};   // and the share of lit blocks flipped (0-1)
 };
 ApiFocusTotals api_focus_totals();
+
+// The API path composed by the layer (ApiFocusConfig::composed): each focus view `width` x `height` pixels for a box of
+// `boxX` x `boxY` of the eye's tangent span (any thread; taken at the next frame's start, every twin made again).
+void api_focus_set_layout(int width, int height, double boxX, double boxY);
+// Tests: the composed path switched on after the start (a QVFR launch sets it through the adapter).
+void api_focus_test_set_composed(bool on);
+// The atlas's cell: every view's region fits one (GameAdapter::qvfr_target_sizes).
+void api_focus_cell(int (&cell)[2]);
+// This frame's record for the layer's composition (Views4Frame: tangents left, right, up, down; the focus views
+// off-centre, unturned). False: none yet.
+bool api_focus_record(simqvfr::Views4Frame& frame);
+// xrEndFrame, the game's render thread: the eyes' submitted regions and the focus views' final images copied into one
+// texture of four cells (eyes on top, focus views below), each view's region (u0, v0, du, dv). Null: nothing to
+// compose this frame (no focus views made, another thread, formats that don't copy).
+ID3D11Texture2D* api_focus_atlas(ID3D11Texture2D* const (&eyes)[2], const XrRect2Di (&rects)[2], float (&uv)[4][4]);
 
 }  // namespace acc

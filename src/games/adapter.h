@@ -110,6 +110,19 @@ public:
         (void)uv;
         return nullptr;
     }
+    // The same with each eye's region of its image as submitted (`rects`: a game whose eyes are halves of one
+    // double-wide image in each swapchain, ACC through OpenComposite). By default qvfr_views_atlas.
+    virtual ID3D11Texture2D* qvfr_views_atlas_rects(ID3D11Texture2D* const (&eyes)[2], const XrRect2Di (&rects)[2],
+                                                    float (&uv)[4][4]) {
+        (void)rects;
+        return qvfr_views_atlas(eyes, uv);
+    }
+    // With qvfr_separate_views: the focus views are images of the adapter's own (ACC's API path draws them into
+    // textures of ours), so the game is offered the outer view's size alone and its two eye images hold the periphery.
+    virtual bool qvfr_focus_own_targets() const { return false; }
+    // At load_experiment's start, before the layer reads any of this class's QVFR flags: the adapter's own launch keys
+    // from the experiment ini (which path its QVFR takes). instance_created comes later.
+    virtual void configure(const wchar_t* ini) { (void)ini; }
     // False: the game uses no OpenXR input (no xrAttachSessionActionSets, LMU), so the layer attaches its own gaze and
     // menu actions alone at xrBeginSession; otherwise they ride along with the game's (one attach per session).
     virtual bool attaches_action_sets() const { return true; }
