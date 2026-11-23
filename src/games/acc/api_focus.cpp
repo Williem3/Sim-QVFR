@@ -2176,7 +2176,9 @@ struct ValueMap {
     UINT hzb[2] = {};
     float projX = 0;
     double remapA = 0;
+    uint64_t stamp = 0;  // which build: rewrites cached for one build hold for it alone
 } valueMap;
+uint64_t valueMapBuilds = 0;
 
 void build_value_map() {
     if (valueMap.focusW == focusW && valueMap.focusH == focusH && valueMap.eyeBuffer[0] == eyeBuffer[0] &&
@@ -2184,6 +2186,7 @@ void build_value_map() {
         valueMap.projX == eyes[0].proj[0] && valueMap.remapA == eyes[0].now.a)
         return;
     valueMap = ValueMap{};
+    valueMap.stamp = ++valueMapBuilds;
     valueMap.focusW = focusW;
     valueMap.focusH = focusH;
     valueMap.eyeBuffer[0] = eyeBuffer[0];
@@ -2324,6 +2327,48 @@ struct TwinCb {
 std::unordered_map<ID3D11Buffer*, TwinCb> twinCbs;
 std::vector<float> cbScratch;
 
+// Step 8, CPU (2026-11-16): a parameter buffer's rewrite worked out once per content, eye and value map, then replayed:
+// the floats it sets, and where a screen-to-UV rule sits (those follow the box as it moves, so they are made again from
+// the eye's remap each time). Run 7 had the per-eye passes at ~25 us a draw, most of it the float-by-float search.
+struct RewriteOps {
+    std::vector<std::pair<uint32_t, uint32_t>> sets;  // index, the float's new bits
+    std::vector<uint32_t> screens;                    // first index of each screen-to-UV rule (4 floats)
+};
+std::unordered_map<uint64_t, RewriteOps> rewriteCache;
+// The rewritten buffers themselves, by content: one already holding it is bound again, nothing uploaded.
+struct PooledCb {
+    ComPtr<ID3D11Buffer> buffer;
+    std::vector<float> data;
+};
+std::unordered_map<uint64_t, PooledCb> cbPool;
+uint64_t windowRewriteHits = 0, windowRewriteMisses = 0, windowPoolHits = 0, windowPoolUploads = 0;
+double windowRewriteMs = 0, windowRecordMs = 0, windowExecuteMs = 0;
+
+uint64_t hash_words(const void* data, size_t bytes, uint64_t seed) {
+    uint64_t h = 1469598103934665603ull ^ seed;
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    size_t i = 0;
+    for (; i + 8 <= bytes; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        h = (h ^ w) * 1099511628211ull;
+        h ^= h >> 29;
+    }
+    for (; i < bytes; ++i)
+        h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
+// The screen-to-UV rule at `i` of `src` through eye `eye`'s clip remap backwards, into `out`.
+void screen_rule(const float* src, size_t i, int eye, float* out) {
+    const simqvfr::ClipRemap& r = eyes[eye].now;
+    const double sx = src[i], sy = src[i + 1], ox = src[i + 2], oy = src[i + 3];
+    out[i] = static_cast<float>(sx / r.a);
+    out[i + 1] = static_cast<float>(sy / r.c);
+    out[i + 2] = static_cast<float>(ox - sx * r.b / r.a);
+    out[i + 3] = static_cast<float>(oy - sy * r.d / r.c);
+}
+
 // The constant buffer a per-eye pass's focus re-issue binds in place of `b`: a View's focus twin, a parameter buffer
 // with the eye's geometry mapped to the focus pair's, or `b` itself.
 // The eye's View for a pixel shader that works from SV_Position with parameters made for the EYE's screen (UE's
@@ -2381,6 +2426,36 @@ ID3D11Buffer* eye_layout_view(ID3D11Buffer* b, int e) {
     return t.buffer.Get();
 }
 
+// cbScratch (a rewritten buffer's contents) bound from the pool: a buffer of ours already holding exactly that, or a new
+// one uploaded once. Null back to `game` if none could be made.
+ID3D11Buffer* pooled_cb(TwinCb& t, bool& rewritten, ID3D11Buffer* game) {
+    const unsigned bytes = static_cast<unsigned>(cbScratch.size() * 4);
+    const uint64_t h = hash_words(cbScratch.data(), bytes, bytes);
+    PooledCb& p = cbPool[h];
+    if (p.buffer && p.data.size() == cbScratch.size() && std::memcmp(p.data.data(), cbScratch.data(), bytes) == 0) {
+        ++windowPoolHits;
+        ++totals.poolHits;
+    } else {
+        if (cbPool.size() > 4096) {  // bounded: made again as needed
+            cbPool.clear();
+            return pooled_cb(t, rewritten, game);
+        }
+        p.buffer.Reset();
+        const D3D11_BUFFER_DESC d = {bytes, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        const D3D11_SUBRESOURCE_DATA init = {cbScratch.data(), 0, 0};
+        if (FAILED(device->CreateBuffer(&d, &init, &p.buffer))) {
+            cbPool.erase(h);
+            t.rewritten = false;
+            return game;
+        }
+        p.data = cbScratch;
+        ++windowPoolUploads;
+    }
+    t.buffer = p.buffer;
+    rewritten = true;
+    return t.buffer.Get();
+}
+
 ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout = false, bool eyeParameters = false) {
     rewritten = false;
     if (!b)
@@ -2405,7 +2480,28 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
     t.generation = s->second.generation;
     t.frame = now;
     t.eye = eye;
-    cbScratch.assign(s->second.floats.begin(), s->second.floats.end());
+    const double rewriteT0 = qpc_ms();
+    const std::vector<float>& src = s->second.floats;
+    const uint64_t key = hash_words(src.data(), src.size() * 4, (static_cast<uint64_t>(eye + 2) << 48) ^ valueMap.stamp);
+    cbScratch.assign(src.begin(), src.end());
+    if (const auto hit = rewriteCache.find(key); hit != rewriteCache.end()) {
+        ++windowRewriteHits;
+        ++totals.rewriteHits;
+        for (const auto& [i, bits] : hit->second.sets)
+            std::memcpy(&cbScratch[i], &bits, 4);
+        for (const uint32_t i : hit->second.screens) {
+            screen_rule(src.data(), i, eye, cbScratch.data());
+            ++totals.screenRules;
+        }
+        windowRewriteMs += qpc_ms() - rewriteT0;
+        t.rewritten = !hit->second.sets.empty() || !hit->second.screens.empty();
+        if (!t.rewritten)
+            return b;
+        return pooled_cb(t, rewritten, b);
+    }
+    ++windowRewriteMisses;
+    ++totals.rewriteMisses;
+    RewriteOps ops;
     int changed = 0;
     for (size_t i = 0; i < cbScratch.size(); ++i) {
         float& f = cbScratch[i];
@@ -2423,12 +2519,8 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
             double known;
             if (sy < 0 && sy > -8 && std::fabs(ox - f) <= 1e-6f * f && std::fabs(oy + sy) <= 1e-6f * -sy &&
                 !map_value(valueMap.entries, f, known, 2e-6) && !map_value(valueMap.entries, sy, known, 2e-6)) {
-                const simqvfr::ClipRemap& r = eyes[eye].now;
-                const double sx = f;
-                cbScratch[i] = static_cast<float>(sx / r.a);
-                cbScratch[i + 1] = static_cast<float>(sy / r.c);
-                cbScratch[i + 2] = static_cast<float>(ox - sx * r.b / r.a);
-                cbScratch[i + 3] = static_cast<float>(oy - sy * r.d / r.c);
+                screen_rule(src.data(), i, eye, cbScratch.data());
+                ops.screens.push_back(static_cast<uint32_t>(i));
                 changed += 4;
                 ++totals.screenRules;
                 i += 3;
@@ -2459,25 +2551,30 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
             ++changed;
         }
     }
+    // What it set, for the next buffer with this content (the screen rules' spans aside: they follow the box).
+    {
+        size_t span = 0;
+        std::sort(ops.screens.begin(), ops.screens.end());
+        for (size_t i = 0; i < cbScratch.size(); ++i) {
+            while (span < ops.screens.size() && ops.screens[span] + 3 < i)
+                ++span;
+            if (span < ops.screens.size() && i >= ops.screens[span] && i <= ops.screens[span] + 3)
+                continue;
+            uint32_t a, b2;
+            std::memcpy(&a, &cbScratch[i], 4);
+            std::memcpy(&b2, &src[i], 4);
+            if (a != b2)
+                ops.sets.push_back({static_cast<uint32_t>(i), a});
+        }
+    }
+    if (rewriteCache.size() > 8192)
+        rewriteCache.clear();
+    rewriteCache.emplace(key, std::move(ops));
+    windowRewriteMs += qpc_ms() - rewriteT0;
     t.rewritten = changed > 0;
     if (!t.rewritten)
         return b;
-    const unsigned bytes = static_cast<unsigned>(cbScratch.size() * 4);
-    D3D11_BUFFER_DESC have{};
-    if (t.buffer)
-        t.buffer->GetDesc(&have);
-    if (!t.buffer || have.ByteWidth != bytes) {
-        t.buffer.Reset();
-        const D3D11_BUFFER_DESC d = {bytes, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
-        if (FAILED(device->CreateBuffer(&d, nullptr, &t.buffer))) {
-            t.rewritten = false;
-            return b;
-        }
-    }
-    if (!ab_no_uploads())
-        context1->UpdateSubresource(t.buffer.Get(), 0, nullptr, cbScratch.data(), 0, 0);
-    rewritten = true;
-    return t.buffer.Get();
+    return pooled_cb(t, rewritten, b);
 }
 
 // The eye whose rectangle (full or half size) `vp` is, or -1.
@@ -4224,8 +4321,37 @@ struct CbMirror {
     ComPtr<ID3D11Buffer> buffer;
     uint64_t version = ~0ull, batch = ~0ull;  // the contents mapped, in which list
 };
+// What the list being recorded has set (raw pointers: the deferred context holds them while the list lives).
+struct BatchState {
+    bool valid = false;
+    ID3D11InputLayout* layout = nullptr;
+    D3D11_PRIMITIVE_TOPOLOGY topology{};
+    ID3D11Buffer* ib = nullptr;
+    DXGI_FORMAT ibFormat{};
+    UINT ibOffset = 0;
+    ID3D11Buffer* vbs[kBatchVbs] = {};
+    UINT strides[kBatchVbs] = {}, offsets[kBatchVbs] = {};
+    ID3D11VertexShader* vs = nullptr;
+    ID3D11PixelShader* ps = nullptr;
+    ID3D11Buffer* vsCbs[kBatchCbs] = {};
+    ID3D11Buffer* psCbs[kBatchCbs] = {};
+    UINT vsFirst[kBatchCbs] = {}, vsNum[kBatchCbs] = {}, psFirst[kBatchCbs] = {}, psNum[kBatchCbs] = {};
+    ID3D11ShaderResourceView* vsSrvs[kBatchSrvs] = {};
+    ID3D11ShaderResourceView* psSrvs[kBatchSrvs] = {};
+    ID3D11SamplerState* vsSamplers[kBatchSamplers] = {};
+    ID3D11SamplerState* psSamplers[kBatchSamplers] = {};
+    ID3D11RasterizerState* rs = nullptr;
+    ID3D11BlendState* blend = nullptr;
+    FLOAT factor[4] = {};
+    UINT mask = 0;
+    ID3D11DepthStencilState* dss = nullptr;
+    UINT ref = 0;
+    D3D11_VIEWPORT vp{};
+    D3D11_RECT sc{};
+};
 struct Batch {
     ComPtr<ID3D11DeviceContext1> dc;
+    BatchState last;
     bool failed = false;
     unsigned draws = 0;
     uint64_t id = 0;
@@ -4243,6 +4369,7 @@ const char* const kFlushWhy[8] = {"targets", "a write", "a clear", "a dispatch",
 void flush_batch(int why) {
     if (!batch.draws)
         return;
+    const double executeT0 = qpc_ms();
     ComPtr<ID3D11CommandList> list;
     if (SUCCEEDED(batch.dc->FinishCommandList(FALSE, &list))) {
         simqvfr::D3D11SectionTimer::Scope timed(gpuTimer, context1.Get(), kGpuBatch);
@@ -4253,7 +4380,9 @@ void flush_batch(int why) {
     ++windowFlushWhy[why];
     batch.draws = 0;
     batch.refs.clear();
+    batch.last = BatchState{};  // the next list starts from the deferred context's defaults
     ++batch.id;
+    windowExecuteMs += qpc_ms() - executeT0;
     if (batch.mirrors.size() > 8192)
         batch.mirrors.clear();
 }
@@ -4322,6 +4451,11 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
         }
         simqvfr::log_line("acc api focus: the two-eye draws batched per pass (a deferred context of ours)");
     }
+    const double recordT0 = qpc_ms();
+    struct Clock {
+        double t0;
+        ~Clock() { windowRecordMs += qpc_ms() - t0; }
+    } clock{recordT0};
     // Shaders: tessellation, geometry and class instances stay interleaved (none seen in ACC).
     ComPtr<ID3D11HullShader> hs;
     ComPtr<ID3D11DomainShader> ds;
@@ -4366,110 +4500,183 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
             batch.rtvs[i] = i < rtTop ? gameRtvs[i] : nullptr;
     }
     ID3D11DeviceContext1* dc = batch.dc.Get();
+    BatchState& L = batch.last;  // what the list has set so far: only changes are recorded (state is mostly shared)
+    const bool first = !L.valid;
+    L.valid = true;
     // Input assembly.
-    ComPtr<ID3D11InputLayout> layout;
-    c->IAGetInputLayout(&layout);
-    D3D11_PRIMITIVE_TOPOLOGY topology{};
-    c->IAGetPrimitiveTopology(&topology);
-    ComPtr<ID3D11Buffer> ib;
-    DXGI_FORMAT ibFormat{};
-    UINT ibOffset = 0;
-    c->IAGetIndexBuffer(&ib, &ibFormat, &ibOffset);
-    ID3D11Buffer* vbs[kBatchVbs] = {};
-    UINT strides[kBatchVbs] = {}, offsets[kBatchVbs] = {};
-    c->IAGetVertexBuffers(0, kBatchVbs, vbs, strides, offsets);
-    dc->IASetInputLayout(layout.Get());
-    dc->IASetPrimitiveTopology(topology);
-    dc->IASetIndexBuffer(ib.Get(), ibFormat, ibOffset);
-    dc->IASetVertexBuffers(0, kBatchVbs, vbs, strides, offsets);
-    batch.refs.insert(ib.Get());
-    for (ID3D11Buffer*& b : vbs)
-        if (b) {
-            batch.refs.insert(b);
-            b->Release();
+    {
+        ComPtr<ID3D11InputLayout> layout;
+        c->IAGetInputLayout(&layout);
+        if (first || layout.Get() != L.layout) {
+            dc->IASetInputLayout(layout.Get());
+            L.layout = layout.Get();
         }
+        D3D11_PRIMITIVE_TOPOLOGY topology{};
+        c->IAGetPrimitiveTopology(&topology);
+        if (first || topology != L.topology) {
+            dc->IASetPrimitiveTopology(topology);
+            L.topology = topology;
+        }
+        ComPtr<ID3D11Buffer> ib;
+        DXGI_FORMAT ibFormat{};
+        UINT ibOffset = 0;
+        c->IAGetIndexBuffer(&ib, &ibFormat, &ibOffset);
+        if (first || ib.Get() != L.ib || ibFormat != L.ibFormat || ibOffset != L.ibOffset) {
+            dc->IASetIndexBuffer(ib.Get(), ibFormat, ibOffset);
+            L.ib = ib.Get();
+            L.ibFormat = ibFormat;
+            L.ibOffset = ibOffset;
+            if (ib)
+                batch.refs.insert(ib.Get());
+        }
+        ID3D11Buffer* vbs[kBatchVbs] = {};
+        UINT strides[kBatchVbs] = {}, offsets[kBatchVbs] = {};
+        c->IAGetVertexBuffers(0, kBatchVbs, vbs, strides, offsets);
+        if (first || std::memcmp(vbs, L.vbs, sizeof(vbs)) || std::memcmp(strides, L.strides, sizeof(strides)) ||
+            std::memcmp(offsets, L.offsets, sizeof(offsets))) {
+            dc->IASetVertexBuffers(0, kBatchVbs, vbs, strides, offsets);
+            std::memcpy(L.vbs, vbs, sizeof(vbs));
+            std::memcpy(L.strides, strides, sizeof(strides));
+            std::memcpy(L.offsets, offsets, sizeof(offsets));
+            for (ID3D11Buffer* b : vbs)
+                if (b)
+                    batch.refs.insert(b);
+        }
+        release_buffers(vbs, kBatchVbs);  // the list holds its own references
+    }
     // Shaders, parameter buffers (copies), inputs, samplers.
-    dc->VSSetShader(vsh.Get(), nullptr, 0);
-    dc->PSSetShader(psh.Get(), nullptr, 0);
+    if (first || vsh.Get() != L.vs) {
+        dc->VSSetShader(vsh.Get(), nullptr, 0);
+        L.vs = vsh.Get();
+    }
+    if (first || psh.Get() != L.ps) {
+        dc->PSSetShader(psh.Get(), nullptr, 0);
+        L.ps = psh.Get();
+    }
     const auto stage_cbs = [&](bool pixel, ID3D11Buffer* const* first8, const UINT* f8, const UINT* n8) {
         ID3D11Buffer* rest[kBatchCbs] = {};
         UINT restFirst[kBatchCbs] = {}, restNum[kBatchCbs] = {};
         if (pixel)
-            context1->PSGetConstantBuffers1(0, kBatchCbs, rest, restFirst, restNum);
+            context1->PSGetConstantBuffers1(kSlots, kBatchCbs - kSlots, rest + kSlots, restFirst + kSlots, restNum + kSlots);
         else
-            context1->VSGetConstantBuffers1(0, kBatchCbs, rest, restFirst, restNum);
+            context1->VSGetConstantBuffers1(kSlots, kBatchCbs - kSlots, rest + kSlots, restFirst + kSlots, restNum + kSlots);
         ID3D11Buffer* out[kBatchCbs] = {};
-        UINT first[kBatchCbs] = {}, num[kBatchCbs] = {};
+        UINT firsts[kBatchCbs] = {}, nums[kBatchCbs] = {};
         for (int i = 0; i < kBatchCbs; ++i) {
             ID3D11Buffer* b = i < kSlots ? first8[i] : rest[i];
-            first[i] = i < kSlots ? f8[i] : restFirst[i];
-            num[i] = i < kSlots ? n8[i] : restNum[i];
-            if (!num[i] && b)
-                num[i] = buffer_bytes(b) / 16;  // the whole buffer (the plain form)
-            out[i] = batch_cb(b);
+            firsts[i] = i < kSlots ? f8[i] : restFirst[i];
+            nums[i] = i < kSlots ? n8[i] : restNum[i];
+            if (!nums[i] && b)
+                nums[i] = buffer_bytes(b) / 16;  // the whole buffer (the plain form)
+            out[i] = batch_cb(b);  // our copy, mapped again only when its contents changed
         }
         release_buffers(rest, kBatchCbs);
-        if (pixel)
-            dc->PSSetConstantBuffers1(0, kBatchCbs, out, first, num);
-        else
-            dc->VSSetConstantBuffers1(0, kBatchCbs, out, first, num);
+        ID3D11Buffer** lastOut = pixel ? L.psCbs : L.vsCbs;
+        UINT* lastFirst = pixel ? L.psFirst : L.vsFirst;
+        UINT* lastNum = pixel ? L.psNum : L.vsNum;
+        if (first || std::memcmp(out, lastOut, sizeof(out)) || std::memcmp(firsts, lastFirst, sizeof(firsts)) ||
+            std::memcmp(nums, lastNum, sizeof(nums))) {
+            if (pixel)
+                dc->PSSetConstantBuffers1(0, kBatchCbs, out, firsts, nums);
+            else
+                dc->VSSetConstantBuffers1(0, kBatchCbs, out, firsts, nums);
+            std::memcpy(lastOut, out, sizeof(out));
+            std::memcpy(lastFirst, firsts, sizeof(firsts));
+            std::memcpy(lastNum, nums, sizeof(nums));
+        }
     };
     stage_cbs(false, cbVs, vsFirst, vsNum);
     stage_cbs(true, cbPs, psFirst, psNum);
-    ID3D11ShaderResourceView* srvs[kBatchSrvs] = {};
-    c->VSGetShaderResources(0, kBatchSrvs, srvs);
-    dc->VSSetShaderResources(0, kBatchSrvs, srvs);
-    const auto note_srvs = [&] {
-        for (ID3D11ShaderResourceView*& v : srvs)
-            if (v) {
-                ComPtr<ID3D11Resource> r;
-                v->GetResource(&r);
-                batch.refs.insert(r.Get());
-                v->Release();
-                v = nullptr;
+    // Inputs: the game's resources noted (a write to one executes the list first) only where a slot changed.
+    const auto stage_srvs = [&](bool pixel) {
+        ID3D11ShaderResourceView* srvs[kBatchSrvs] = {};
+        if (pixel)
+            c->PSGetShaderResources(0, kBatchSrvs, srvs);
+        else
+            c->VSGetShaderResources(0, kBatchSrvs, srvs);
+        if (pixel && psSrvs)
+            for (int i = 0; i < kSrvSlots; ++i) {  // twins in place of the game's
+                if (srvs[i])
+                    srvs[i]->Release();
+                srvs[i] = psSrvs[i];
+                if (srvs[i])
+                    srvs[i]->AddRef();
             }
+        ID3D11ShaderResourceView** last = pixel ? L.psSrvs : L.vsSrvs;
+        if (first || std::memcmp(srvs, last, sizeof(srvs))) {
+            if (pixel)
+                dc->PSSetShaderResources(0, kBatchSrvs, srvs);
+            else
+                dc->VSSetShaderResources(0, kBatchSrvs, srvs);
+            for (int i = 0; i < kBatchSrvs; ++i)
+                if (srvs[i] && (first || srvs[i] != last[i])) {
+                    ComPtr<ID3D11Resource> r;
+                    srvs[i]->GetResource(&r);
+                    batch.refs.insert(r.Get());
+                }
+            std::memcpy(last, srvs, sizeof(srvs));
+        }
+        for (ID3D11ShaderResourceView* v : srvs)
+            if (v)
+                v->Release();
     };
-    note_srvs();
-    c->PSGetShaderResources(0, kBatchSrvs, srvs);
-    if (psSrvs)
-        for (int i = 0; i < kSrvSlots; ++i) {  // twins in place of the game's (the game's released below)
-            if (srvs[i])
-                srvs[i]->Release();
-            srvs[i] = psSrvs[i];
-            if (srvs[i])
-                srvs[i]->AddRef();
+    stage_srvs(false);
+    stage_srvs(true);
+    const auto stage_samplers = [&](bool pixel) {
+        ID3D11SamplerState* samplers[kBatchSamplers] = {};
+        if (pixel)
+            c->PSGetSamplers(0, kBatchSamplers, samplers);
+        else
+            c->VSGetSamplers(0, kBatchSamplers, samplers);
+        ID3D11SamplerState** last = pixel ? L.psSamplers : L.vsSamplers;
+        if (first || std::memcmp(samplers, last, sizeof(samplers))) {
+            if (pixel)
+                dc->PSSetSamplers(0, kBatchSamplers, samplers);
+            else
+                dc->VSSetSamplers(0, kBatchSamplers, samplers);
+            std::memcpy(last, samplers, sizeof(samplers));
         }
-    dc->PSSetShaderResources(0, kBatchSrvs, srvs);
-    note_srvs();
-    ID3D11SamplerState* samplers[kBatchSamplers] = {};
-    c->VSGetSamplers(0, kBatchSamplers, samplers);
-    dc->VSSetSamplers(0, kBatchSamplers, samplers);
-    for (ID3D11SamplerState*& s : samplers)
-        if (s) {
-            s->Release();
-            s = nullptr;
+        for (ID3D11SamplerState* s : samplers)
+            if (s)
+                s->Release();
+    };
+    stage_samplers(false);
+    stage_samplers(true);
+    // Rasterizer, output merger: the game's states, our targets and rectangle (the last two once per list).
+    {
+        ComPtr<ID3D11RasterizerState> rs;
+        c->RSGetState(&rs);
+        if (first || rs.Get() != L.rs) {
+            dc->RSSetState(rs.Get());
+            L.rs = rs.Get();
         }
-    c->PSGetSamplers(0, kBatchSamplers, samplers);
-    dc->PSSetSamplers(0, kBatchSamplers, samplers);
-    for (ID3D11SamplerState* s : samplers)
-        if (s)
-            s->Release();
-    // Rasterizer, output merger: the game's states, our targets and rectangle.
-    ComPtr<ID3D11RasterizerState> rs;
-    c->RSGetState(&rs);
-    dc->RSSetState(rs.Get());
-    dc->RSSetViewports(1, &vp);
-    dc->RSSetScissorRects(1, &sc);
-    ComPtr<ID3D11BlendState> blend;
-    FLOAT factor[4] = {};
-    UINT mask = 0;
-    c->OMGetBlendState(&blend, factor, &mask);
-    dc->OMSetBlendState(blend.Get(), factor, mask);
-    ComPtr<ID3D11DepthStencilState> dss;
-    UINT ref = 0;
-    c->OMGetDepthStencilState(&dss, &ref);
-    dc->OMSetDepthStencilState(dss.Get(), ref);
-    dc->OMSetRenderTargets(static_cast<UINT>(rtTop), rtvTwin, dsvTwin);
+        ComPtr<ID3D11BlendState> blend;
+        FLOAT factor[4] = {};
+        UINT mask = 0;
+        c->OMGetBlendState(&blend, factor, &mask);
+        if (first || blend.Get() != L.blend || std::memcmp(factor, L.factor, sizeof(factor)) || mask != L.mask) {
+            dc->OMSetBlendState(blend.Get(), factor, mask);
+            L.blend = blend.Get();
+            std::memcpy(L.factor, factor, sizeof(factor));
+            L.mask = mask;
+        }
+        ComPtr<ID3D11DepthStencilState> dss;
+        UINT ref = 0;
+        c->OMGetDepthStencilState(&dss, &ref);
+        if (first || dss.Get() != L.dss || ref != L.ref) {
+            dc->OMSetDepthStencilState(dss.Get(), ref);
+            L.dss = dss.Get();
+            L.ref = ref;
+        }
+    }
+    if (first || std::memcmp(&vp, &L.vp, sizeof(vp)) || std::memcmp(&sc, &L.sc, sizeof(sc))) {
+        dc->RSSetViewports(1, &vp);
+        dc->RSSetScissorRects(1, &sc);
+        L.vp = vp;
+        L.sc = sc;
+    }
+    if (first)  // the twins of the list's one set of game targets
+        dc->OMSetRenderTargets(static_cast<UINT>(rtTop), rtvTwin, dsvTwin);
     if (call.entry == hooks::kDrawIndexedInstanced)
         dc->DrawIndexedInstanced(call.count, call.instances, call.start, call.baseVertex, call.startInstance);
     else
@@ -4996,6 +5203,12 @@ void api_focus_frame_end() {
                       "draws drawn again, %.3f ms DLAA), %.3f ms copying the game's buffer writes; %.0f observer calls",
                       windowObserverMs / n, windowEyeCpuMs / n, windowToneCpuMs / n, windowMs / n, windowDlaaMs / n,
                       windowMapMs / n, windowObserverCalls / n);
+        simqvfr::logf("acc api focus: CPU details per frame: parameter buffer rewrites %.3f ms (%.1f from the cache, %.1f "
+                      "worked out), %.1f bound from the pool, %.1f uploaded; batched draws recorded %.3f ms, lists "
+                      "executed %.3f ms", windowRewriteMs / n, windowRewriteHits / n, windowRewriteMisses / n,
+                      windowPoolHits / n, windowPoolUploads / n, windowRecordMs / n, windowExecuteMs / n);
+        windowRewriteMs = windowRecordMs = windowExecuteMs = 0;
+        windowRewriteHits = windowRewriteMisses = windowPoolHits = windowPoolUploads = 0;
         if (gpuTimer.running()) {
             const simqvfr::D3D11SectionTimer::Report r = gpuTimer.take();
             for (int g = 0; g < kAbGroups; ++g) {
@@ -5141,6 +5354,8 @@ void api_focus_stop() {
         g = ToneGate{};
     census = Census{};
     twinCbs.clear();
+    rewriteCache.clear();
+    cbPool.clear();
     valueMap = ValueMap{};
     gatesTaken = censusesWritten = 0;
     censusNow = false;

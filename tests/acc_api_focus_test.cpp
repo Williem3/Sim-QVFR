@@ -801,6 +801,9 @@ int SIM_QVFR_TEST_MAIN() {
     std::snprintf(what, sizeof(what), "the two-eye re-issues batched: %llu recorded on our deferred context, executed in %llu "
                   "lists (the gates below compare what those drew)", t.batchedDraws, t.batches);
     check(t.batchedDraws >= 150 && t.batches >= 10 && t.batches < t.batchedDraws, what);
+    std::snprintf(what, sizeof(what), "parameter buffer rewrites replayed from the cache (%llu, %llu worked out) and bound "
+                  "from the pool (%llu), every gate after them as before", t.rewriteHits, t.rewriteMisses, t.poolHits);
+    check(t.rewriteHits > 0 && t.rewriteMisses > 0 && t.poolHits > 0, what);
     std::snprintf(what, sizeof(what), "the depth gate ran (%llu) and both eyes agree at 0,0: %.2f%% and %.2f%% (best offsets "
                   "%d,%d and %d,%d)", t.gates, t.lastAgree[0] * 100, t.lastAgree[1] * 100, t.lastBest[0][0],
                   t.lastBest[0][1], t.lastBest[1][0], t.lastBest[1][1]);

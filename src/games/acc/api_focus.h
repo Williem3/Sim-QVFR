@@ -143,7 +143,8 @@ struct ApiFocusTotals {
     double lastVelocityDepthAgree[2] = {0, 0};  // its .zw depth where both moved (0-1; 0: no .zw)
     double lastLightAgree[2] = {0, 0};  // the last light gate's (lit scene colour), per eye (0-1)
     double lastLightRatio[2] = {0, 0};  // its focus/eye brightness
-    unsigned long long batchedDraws = 0, batches = 0;  // step 8: two-eye re-issues recorded, lists executed
+    unsigned long long batchedDraws = 0, batches = 0;
+    unsigned long long rewriteHits = 0, rewriteMisses = 0, poolHits = 0;  // parameter buffer rewrites cached, pooled  // step 8: two-eye re-issues recorded, lists executed
     int lastFlipLargest[2] = {0, 0};    // its flip check: the largest region of 16-pixel blocks flipped one way
     double lastFlipShare[2] = {0, 0};   // and the share of lit blocks flipped (0-1)
 };
