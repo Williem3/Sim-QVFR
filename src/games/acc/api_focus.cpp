@@ -2734,39 +2734,35 @@ ID3D11ShaderResourceView* focus_grid_srv(ID3D11ShaderResourceView* eyeGrid, int 
     }
     // Diagnostics: a grid found in the parameters but its buffer not taken (the focus views then index the eye's grid
     // with their own pixels: the wrong cells; 2026-11-24 13:30, the pit-wall posts lit white in the focus views)
-    // Two entries a cell (count, offset), and with ACC's instanced stereo both eyes' grids in one buffer, the left's
-    // cells then the right's (2026-11-24 13:58: 64000 R32_UINT for 16000 cells; taken at 14:03 as four entries a cell
-    // of one eye, the right focus view's posts stayed white). The light lists themselves (128 a cell) are not the grid.
+    // Entries a cell: UE's two (count, offset), or ACC's four (2026-11-24 13:58: 64000 R32_UINT for 16000 cells). The
+    // light lists themselves (128 a cell) are not the grid.
     const UINT eyeCells = g.eye[0] * g.eye[1] * g.eye[2];
-    const UINT views = eyeCells && elements % (eyeCells * 2) == 0 ? elements / (eyeCells * 2) : 0;
-    const UINT stride = views;  // (kept in FocusGrid::stride: the views the buffer holds)
-    if ((views != 1 && views != 2) || !bytes) {
+    const UINT stride = eyeCells && elements % eyeCells == 0 ? elements / eyeCells : 0;
+    if ((stride != 2 && stride != 4) || !bytes) {
         static unsigned refusedLogged = 0;
         if (refusedLogged++ < 4)
             simqvfr::logf("acc api focus: eye %d's light grid %ux%ux%u found in the parameters, but the bound buffer view has "
                           "%u elements (format %d), not %u: the eye's grid stays", e, g.eye[0], g.eye[1], g.eye[2], elements,
-                          static_cast<int>(vd.Format), eyeCells * 2);  // (or twice that: both eyes')
+                          static_cast<int>(vd.Format), eyeCells * 2);
         return nullptr;
     }
     ComPtr<ID3D11Resource> res;
     eyeGrid->GetResource(&res);
-    // Both eyes' grids in one: one focus grid for both eyes' draws, each half mapped with its own eye's focus box (kept
-    // under the left's).
-    FocusGrid& fg = focusGrids[views == 2 ? 0 : e][res.Get()];
+    FocusGrid& fg = focusGrids[e][res.Get()];
     const uint32_t cells = g.focus[0] * g.focus[1] * g.eye[2];
     if (!fg.buffer || fg.cells != cells || fg.format != vd.Format || fg.stride != stride) {
         fg = FocusGrid{};
         fg.stride = stride;
-        const D3D11_BUFFER_DESC bd = {cells * 2 * views * bytes, D3D11_USAGE_DEFAULT,
+        const D3D11_BUFFER_DESC bd = {cells * stride * bytes, D3D11_USAGE_DEFAULT,
                                       D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, 0, 0, 0};
         D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
         sd.Format = vd.Format;
         sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
-        sd.Buffer.NumElements = cells * 2 * views;
+        sd.Buffer.NumElements = cells * stride;
         D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
         ud.Format = vd.Format;
         ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-        ud.Buffer.NumElements = cells * 2 * views;
+        ud.Buffer.NumElements = cells * stride;
         if (FAILED(device->CreateBuffer(&bd, nullptr, &fg.buffer)) ||
             FAILED(device->CreateShaderResourceView(fg.buffer.Get(), &sd, &fg.srv)) ||
             FAILED(device->CreateUnorderedAccessView(fg.buffer.Get(), &ud, &fg.uav))) {
@@ -2789,7 +2785,7 @@ ID3D11ShaderResourceView* focus_grid_srv(ID3D11ShaderResourceView* eyeGrid, int 
         static const char kCs[] = R"(
 Buffer<uint> EyeGrid : register(t0);
 RWBuffer<uint> FocusGrid : register(u0);
-cbuffer P : register(b0) { uint4 Focus; uint4 Eye; float4 Map; float4 Size; uint4 Base; };  // focus x, y, z, shift; eye x, y, shift; cell bases in, out
+cbuffer P : register(b0) { uint4 Focus; uint4 Eye; float4 Map; float4 Size; };  // focus x, y, z, shift; eye x, y, shift, stride
 [numthreads(64, 1, 1)] void main(uint3 id : SV_DispatchThreadID) {
     uint n = Focus.x * Focus.y * Focus.z;
     if (id.x >= n)
@@ -2799,14 +2795,13 @@ cbuffer P : register(b0) { uint4 Focus; uint4 Eye; float4 Map; float4 Size; uint
     float2 p = min((float2(fx, fy) + 0.5) * cellPx, Size.xy - 0.5);  // the focus cell's centre, focus pixels
     float2 eye = clamp((p / Size.xy * Map.xy + Map.zw) * Size.zw, 0, Size.zw - 1);  // the eye pixel there
     uint2 ec = min((uint2)eye >> Eye.z, Eye.xy - 1);
-    uint ei = Base.x + (z * Eye.y + ec.y) * Eye.x + ec.x;
-    uint fi = Base.y + id.x;
-    FocusGrid[fi * 2] = EyeGrid[ei * 2];
-    FocusGrid[fi * 2 + 1] = EyeGrid[ei * 2 + 1];
+    uint ei = (z * Eye.y + ec.y) * Eye.x + ec.x;
+    for (uint k = 0; k < Eye.w; ++k)
+        FocusGrid[id.x * Eye.w + k] = EyeGrid[ei * Eye.w + k];
 }
 )";
         ComPtr<ID3DBlob> code, errors;
-        const D3D11_BUFFER_DESC pd = {80, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        const D3D11_BUFFER_DESC pd = {64, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
         if (FAILED(D3DCompile(kCs, sizeof(kCs) - 1, "acc_focus_grid", nullptr, nullptr, "main", "cs_5_0", 0, 0, &code, &errors)) ||
             FAILED(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &gridCs)) ||
             FAILED(device->CreateBuffer(&pd, nullptr, &gridParams))) {
@@ -2814,6 +2809,16 @@ cbuffer P : register(b0) { uint4 Focus; uint4 Eye; float4 Map; float4 Size; uint
             return nullptr;
         }
     }
+    double sx, sy, bx, by;
+    focus_to_eye_uv(e, sx, sy, bx, by);
+    struct {
+        uint32_t focus[4], eye[4];
+        float map[4], size[4];
+    } prm = {{g.focus[0], g.focus[1], g.eye[2], g.focusShift},
+             {g.eye[0], g.eye[1], g.shift, stride},
+             {static_cast<float>(sx), static_cast<float>(sy), static_cast<float>(bx), static_cast<float>(by)},
+             {static_cast<float>(focusW), static_cast<float>(focusH), eyes[e].eyeSize[0], eyes[e].eyeSize[1]}};
+    context1->UpdateSubresource(gridParams.Get(), 0, nullptr, &prm, 0, 0);
     simqvfr::StateGuard guard(context1.Get());  // the game's compute state back
     ID3D11ShaderResourceView* in = eyeGrid;
     ID3D11UnorderedAccessView* none[8] = {};
@@ -2824,22 +2829,7 @@ cbuffer P : register(b0) { uint4 Focus; uint4 Eye; float4 Map; float4 Size; uint
     context1->CSSetShaderResources(0, 1, &in);
     context1->CSSetUnorderedAccessViews(0, 8, out, nullptr);
     context1->CSSetConstantBuffers(0, 1, &cb);
-    for (UINT v = 0; v < views; ++v) {
-        const int ve = views == 2 ? static_cast<int>(v) : e;  // whose focus box maps this half
-        double sx, sy, bx, by;
-        focus_to_eye_uv(ve, sx, sy, bx, by);
-        struct {
-            uint32_t focus[4], eye[4];
-            float map[4], size[4];
-            uint32_t base[4];
-        } prm = {{g.focus[0], g.focus[1], g.eye[2], g.focusShift},
-                 {g.eye[0], g.eye[1], g.shift, 0},
-                 {static_cast<float>(sx), static_cast<float>(sy), static_cast<float>(bx), static_cast<float>(by)},
-                 {static_cast<float>(focusW), static_cast<float>(focusH), eyes[ve].eyeSize[0], eyes[ve].eyeSize[1]},
-                 {v * eyeCells, v * cells, 0, 0}};
-        context1->UpdateSubresource(gridParams.Get(), 0, nullptr, &prm, 0, 0);
-        context1->Dispatch((cells + 63) / 64, 1, 1);
-    }
+    context1->Dispatch((cells + 63) / 64, 1, 1);
     context1->CSSetUnorderedAccessViews(0, 8, none, nullptr);
     fg.eyeSrv = eyeGrid;
     fg.frame = now;
