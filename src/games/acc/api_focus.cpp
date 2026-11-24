@@ -4744,6 +4744,7 @@ int typeless_family(DXGI_FORMAT f) {
 }
 unsigned dlssTwinLogged = 0;
 uint64_t dlaaCopiedSeq = 0;  // ACC's last DLSS evaluation whose output twin got its focus view's DLAA image
+unsigned toneProbeLogs = 0;
 // Periphery DLAA: ACC evaluates DLSS once per eye (its colour subrect at 0 or at the right eye's x), each into a texture
 // of its own from a pool (2026-11-24 12:04: the textures change from frame to frame), and its post chain reads that
 // texture, drawn again from its twin: each new evaluation's output twin takes its eye's focus DLAA image, once our
@@ -6457,6 +6458,40 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
                 fs.toneDone[e] = true;
                 reissue_tone(context, call, e, gvp, rtvs[0]);
             }
+        }
+    }
+    if (!pair && acc_dlss_now() && rtTop == 1 && !dsv && rtvs[0] && (fs.frame % 300 == 7 || toneProbeLogs < 6)) {
+        // Diagnostics (the right focus view not updated on track, 2026-11-24 12:09): every one-target pass after ACC's
+        // DLSS with a 3D texture bound (tone mapping candidates), and what the redraw makes of it.
+        ID3D11ShaderResourceView* probeSrvs[kSrvSlots] = {};
+        context->PSGetShaderResources(0, kSrvSlots, probeSrvs);
+        bool volume = false;
+        for (ID3D11ShaderResourceView* v : probeSrvs)
+            if (v) {
+                D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+                v->GetDesc(&sd);
+                volume = volume || sd.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE3D;
+                v->Release();
+            }
+        if (volume) {
+            ++toneProbeLogs;
+            D3D11_VIEWPORT pvp{};
+            UINT one = 1;
+            context->RSGetViewports(&one, &pvp);
+            int lvl = 0;
+            const int pe = one ? eye_of_viewport_level(pvp, lvl) : -1;
+            ComPtr<ID3D11Resource> hold;
+            D3D11_TEXTURE2D_DESC td{};
+            if (ID3D11Texture2D* t = texture_of(rtvs[0], hold))
+                t->GetDesc(&td);
+            D3D11_RENDER_TARGET_VIEW_DESC rd{};
+            rtvs[0]->GetDesc(&rd);
+            simqvfr::logf("acc api focus: tone probe frame %llu: a pass after ACC's DLSS at %.0f,%.0f %.0fx%.0f into %ux%u "
+                          "(format %d, view %d): eye %d level %d, target twin %s, eyes valid %d %d, eye sizes %.0fx%.0f at %.0f",
+                          static_cast<unsigned long long>(fs.frame), pvp.TopLeftX, pvp.TopLeftY, pvp.Width, pvp.Height,
+                          td.Width, td.Height, static_cast<int>(td.Format), static_cast<int>(rd.Format), pe, lvl,
+                          twin_rtv(rtvs[0]) ? "yes" : "NO", eyes[0].valid, eyes[1].valid, eyes[1].eyeSize[0],
+                          eyes[1].eyeSize[1], eyes[1].eyeRectMin[0]);
         }
     }
     if (!pair && reissue_eye_draw(context, call, rtvs, rtTop, dsv)) {
