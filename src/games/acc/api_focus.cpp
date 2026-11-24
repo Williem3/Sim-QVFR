@@ -301,7 +301,7 @@ int wantScale = 100, wantPreset = 0;  // [dlss] focus_scale, focus_preset (api_f
 // The mode taken: the asked one once it has held for kScaleSettleFrames (stepping through modes in the menu made every
 // twin again for each step, four times in half a second, and ACC's driver failed at 14:54, 2026-11-24).
 int settledScale = 100, lastAskedScale = 100;
-uint64_t scaleDetourFrom = 0, scaleDetourUntil = 0;  // between these frames the focus views are drawn at DLAA (the first-load detour)
+uint64_t scaleDetourUntil = 0;  // before this frame the focus views are drawn at DLAA (the first-load detour)
 constexpr uint64_t kScaleDetourFrames = 90;
 uint64_t askedScaleFrames = 0;
 constexpr uint64_t kScaleSettleFrames = 45;
@@ -313,7 +313,7 @@ bool accDlssRunning = false;  // ... and whether it evaluated in the frame befor
 bool acc_output_eye_size();
 int effective_focus_scale() {
     if (!config.dlaa || !config.dlaaEvaluate || settledScale >= 100 || !accDlssRunning ||
-        (frame.load(std::memory_order_relaxed) >= scaleDetourFrom && frame.load(std::memory_order_relaxed) < scaleDetourUntil))
+        frame.load(std::memory_order_relaxed) < scaleDetourUntil)
         return 100;
     if (const FocusDlaaTotals t = focus_dlaa_totals(); t.featuresMade && !t.started)
         return 100;
@@ -6139,12 +6139,9 @@ void new_frame_if_needed() {
         // the stale block over the part beyond the drawn size (2026-11-24 14:42-15:08: a rebuild of the twins alone, or of
         // everything a mode change rebuilds, didn't). Its cause is still open.
         postRebuildPending = false;
-        // (from a second after: the block shows once the focus views have been drawn a while; `f` is this frame, fs is
-        // reset above)
-        scaleDetourFrom = f + 90;
-        scaleDetourUntil = f + 90 + kScaleDetourFrames;
-        simqvfr::logf("acc api focus: the first frame drawn at a mode below DLAA: the focus views at DLAA for %llu frames "
-                      "from a second on, then back", static_cast<unsigned long long>(kScaleDetourFrames));
+        scaleDetourUntil = fs.frame + kScaleDetourFrames;
+        simqvfr::logf("acc api focus: the first frame drawn at a mode below DLAA: the focus views at DLAA for %llu frames, "
+                      "then back", static_cast<unsigned long long>(kScaleDetourFrames));
     }
     if (focusW && config.composed && effective_focus_scale() != focusScale) {
         simqvfr::logf("acc api focus: the focus views' DLSS mode %d%% -> %d%% (from the next frames)", focusScale,
@@ -7492,7 +7489,7 @@ void api_focus_stop() {
     leave_post_phase();
     clear_post_set();
     postRebuildDone = postRebuildPending = false;
-    scaleDetourFrom = scaleDetourUntil = 0;
+    scaleDetourUntil = 0;
     twinViews.clear();
     twinViewOf.clear();
     rtvTwins.clear();
