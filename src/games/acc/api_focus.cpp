@@ -2734,14 +2734,11 @@ ID3D11ShaderResourceView* focus_grid_srv(ID3D11ShaderResourceView* eyeGrid, int 
     }
     // Diagnostics: a grid found in the parameters but its buffer not taken (the focus views then index the eye's grid
     // with their own pixels: the wrong cells; 2026-11-24 13:30, the pit-wall posts lit white in the focus views)
-    // Two entries a cell (count, list start), the lights' grid and then, NumGridCells further, the reflection captures'
-    // (UE 4.26's GetCulledReflectionCapturesGrid; 2026-11-24 14:23 dump of eye 0's 64000 entries: counts of 1 with
-    // starts to 13972 in the first half, counts of 2 with starts 20506-40914 in the second). The light lists themselves
-    // (128 a cell) are not the grid.
+    // Entries a cell: UE's two (count, offset), or ACC's four (2026-11-24 13:58: 64000 R32_UINT for 16000 cells). The
+    // light lists themselves (128 a cell) are not the grid.
     const UINT eyeCells = g.eye[0] * g.eye[1] * g.eye[2];
-    const UINT halves = eyeCells && elements % (eyeCells * 2) == 0 ? elements / (eyeCells * 2) : 0;
-    const UINT stride = halves;  // (FocusGrid::stride: the grids the buffer holds)
-    if ((halves != 1 && halves != 2) || !bytes || !(eyes[e].eyeSize[0] > 0) || !(eyes[e].eyeSize[1] > 0)) {
+    const UINT stride = eyeCells && elements % eyeCells == 0 ? elements / eyeCells : 0;
+    if ((stride != 2 && stride != 4) || !bytes) {
         static unsigned refusedLogged = 0;
         if (refusedLogged++ < 4)
             simqvfr::logf("acc api focus: eye %d's light grid %ux%ux%u found in the parameters, but the bound buffer view has "
@@ -2788,16 +2785,16 @@ ID3D11ShaderResourceView* focus_grid_srv(ID3D11ShaderResourceView* eyeGrid, int 
     if (!fg.buffer || fg.cells != cells || fg.format != vd.Format || fg.stride != stride) {
         fg = FocusGrid{};
         fg.stride = stride;
-        const D3D11_BUFFER_DESC bd = {cells * 2 * halves * bytes, D3D11_USAGE_DEFAULT,
+        const D3D11_BUFFER_DESC bd = {cells * stride * bytes, D3D11_USAGE_DEFAULT,
                                       D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, 0, 0, 0};
         D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
         sd.Format = vd.Format;
         sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
-        sd.Buffer.NumElements = cells * 2 * halves;
+        sd.Buffer.NumElements = cells * stride;
         D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
         ud.Format = vd.Format;
         ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-        ud.Buffer.NumElements = cells * 2 * halves;
+        ud.Buffer.NumElements = cells * stride;
         if (FAILED(device->CreateBuffer(&bd, nullptr, &fg.buffer)) ||
             FAILED(device->CreateShaderResourceView(fg.buffer.Get(), &sd, &fg.srv)) ||
             FAILED(device->CreateUnorderedAccessView(fg.buffer.Get(), &ud, &fg.uav))) {
@@ -2806,8 +2803,7 @@ ID3D11ShaderResourceView* focus_grid_srv(ID3D11ShaderResourceView* eyeGrid, int 
         }
         fg.cells = cells;
         fg.format = vd.Format;
-        static unsigned givenLogged[2] = {0, 0};
-        if (givenLogged[e]++ < 2) {
+        if (gridLogged < 2) {
             ++gridLogged;
             simqvfr::logf("acc api focus: eye %d's light grid %ux%ux%u (cells of %u px) given to the focus view as %ux%ux%u "
                           "(cells of %u px)", e, g.eye[0], g.eye[1], g.eye[2], 1u << g.shift, g.focus[0], g.focus[1], g.eye[2],
@@ -2821,20 +2817,19 @@ ID3D11ShaderResourceView* focus_grid_srv(ID3D11ShaderResourceView* eyeGrid, int 
         static const char kCs[] = R"(
 Buffer<uint> EyeGrid : register(t0);
 RWBuffer<uint> FocusGrid : register(u0);
-cbuffer P : register(b0) { uint4 Focus; uint4 Eye; float4 Map; float4 Size; };  // focus x, y, z, shift; eye x, y, shift, halves
+cbuffer P : register(b0) { uint4 Focus; uint4 Eye; float4 Map; float4 Size; };  // focus x, y, z, shift; eye x, y, shift, stride
 [numthreads(64, 1, 1)] void main(uint3 id : SV_DispatchThreadID) {
-    uint n = Focus.x * Focus.y * Focus.z;  // a grid's cells
-    if (id.x >= n * Eye.w)
+    uint n = Focus.x * Focus.y * Focus.z;
+    if (id.x >= n)
         return;
-    uint half = id.x / n, c = id.x - half * n;  // the lights' grid, then the reflection captures'
-    uint fx = c % Focus.x, fy = (c / Focus.x) % Focus.y, z = c / (Focus.x * Focus.y);
+    uint fx = id.x % Focus.x, fy = (id.x / Focus.x) % Focus.y, z = id.x / (Focus.x * Focus.y);
     float cellPx = (float)(1u << Focus.w);
     float2 p = min((float2(fx, fy) + 0.5) * cellPx, Size.xy - 0.5);  // the focus cell's centre, focus pixels
     float2 eye = clamp((p / Size.xy * Map.xy + Map.zw) * Size.zw, 0, Size.zw - 1);  // the eye pixel there
     uint2 ec = min((uint2)eye >> Eye.z, Eye.xy - 1);
-    uint ei = half * Eye.x * Eye.y * Focus.z + (z * Eye.y + ec.y) * Eye.x + ec.x;
-    FocusGrid[id.x * 2] = EyeGrid[ei * 2];
-    FocusGrid[id.x * 2 + 1] = EyeGrid[ei * 2 + 1];
+    uint ei = (z * Eye.y + ec.y) * Eye.x + ec.x;
+    for (uint k = 0; k < Eye.w; ++k)
+        FocusGrid[id.x * Eye.w + k] = EyeGrid[ei * Eye.w + k];
 }
 )";
         ComPtr<ID3DBlob> code, errors;
@@ -2852,7 +2847,7 @@ cbuffer P : register(b0) { uint4 Focus; uint4 Eye; float4 Map; float4 Size; };  
         uint32_t focus[4], eye[4];
         float map[4], size[4];
     } prm = {{g.focus[0], g.focus[1], g.eye[2], g.focusShift},
-             {g.eye[0], g.eye[1], g.shift, halves},
+             {g.eye[0], g.eye[1], g.shift, stride},
              {static_cast<float>(sx), static_cast<float>(sy), static_cast<float>(bx), static_cast<float>(by)},
              {static_cast<float>(focusW), static_cast<float>(focusH), eyes[e].eyeSize[0], eyes[e].eyeSize[1]}};
     context1->UpdateSubresource(gridParams.Get(), 0, nullptr, &prm, 0, 0);
@@ -2866,7 +2861,7 @@ cbuffer P : register(b0) { uint4 Focus; uint4 Eye; float4 Map; float4 Size; };  
     context1->CSSetShaderResources(0, 1, &in);
     context1->CSSetUnorderedAccessViews(0, 8, out, nullptr);
     context1->CSSetConstantBuffers(0, 1, &cb);
-    context1->Dispatch((cells * halves + 63) / 64, 1, 1);
+    context1->Dispatch((cells + 63) / 64, 1, 1);
     context1->CSSetUnorderedAccessViews(0, 8, none, nullptr);
     fg.eyeSrv = eyeGrid;
     fg.frame = now;
@@ -2880,37 +2875,10 @@ cbuffer P : register(b0) { uint4 Focus; uint4 Eye; float4 Map; float4 Size; };  
 void swap_light_grid(ID3D11ShaderResourceView* const* srvs, ID3D11ShaderResourceView** out, int n, int e) {
     if (!drawGrid.found)
         return;
-    bool swapped = false;
     for (int i = 0; i < n; ++i)
         if (srvs[i] && out[i] == srvs[i])
-            if (ID3D11ShaderResourceView* t = focus_grid_srv(srvs[i], e, drawGrid)) {
+            if (ID3D11ShaderResourceView* t = focus_grid_srv(srvs[i], e, drawGrid))
                 out[i] = t;
-                swapped = true;
-            }
-    // Diagnostics (the right focus view's posts, 2026-11-24 14:23: only the left eye's grid was ever taken): a draw with
-    // a grid in its parameters and no grid buffer swapped, once per eye: its buffer inputs.
-    static unsigned unswappedLogged[2] = {0, 0};
-    if (!swapped && (e == 0 || e == 1) && unswappedLogged[e] < 3) {
-        std::string list;
-        for (int i = 0; i < n; ++i) {
-            if (!srvs[i])
-                continue;
-            D3D11_SHADER_RESOURCE_VIEW_DESC vd{};
-            srvs[i]->GetDesc(&vd);
-            if (vd.ViewDimension != D3D11_SRV_DIMENSION_BUFFER && vd.ViewDimension != D3D11_SRV_DIMENSION_BUFFEREX)
-                continue;
-            char one[64];
-            std::snprintf(one, sizeof(one), " t%d %u elements f%d%s;", i,
-                          vd.ViewDimension == D3D11_SRV_DIMENSION_BUFFER ? vd.Buffer.NumElements : vd.BufferEx.NumElements,
-                          static_cast<int>(vd.Format), out[i] != srvs[i] ? " (twinned)" : "");
-            list += one;
-        }
-        if (!list.empty()) {
-            ++unswappedLogged[e];
-            simqvfr::logf("acc api focus: eye %d: a draw with a light grid in its parameters, no grid buffer taken; its "
-                          "buffers:%s", e, list.c_str());
-        }
-    }
 }
 std::unordered_map<uint64_t, RewriteOps> rewriteCache;
 // The rewritten buffers themselves, by content: one already holding it is bound again, nothing uploaded.
