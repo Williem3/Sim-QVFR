@@ -3,6 +3,7 @@
 
 #include <windows.h>
 #include <d3d11_1.h>
+#include <dxgi1_4.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 
@@ -297,6 +298,11 @@ int outW = 0, outH = 0;
 int focusScale = 100;   // the mode the focus views are drawn at, percent of outW x outH each way
 int focusPreset = 0;    // their NGX preset (0: its default)
 int wantScale = 100, wantPreset = 0;  // [dlss] focus_scale, focus_preset (api_focus_set_dlss: any thread, under `mutex`)
+// The mode taken: the asked one once it has held for kScaleSettleFrames (stepping through modes in the menu made every
+// twin again for each step, four times in half a second, and ACC's driver failed at 14:54, 2026-11-24).
+int settledScale = 100, lastAskedScale = 100;
+uint64_t askedScaleFrames = 0;
+constexpr uint64_t kScaleSettleFrames = 45;
 uint64_t accEvalSeen = 0;  // ACC's DLSS evaluations counted at the last frame's start (periphery_dlaa.h)
 bool accDlssRunning = false;  // ... and whether it evaluated in the frame before
 // The mode the focus views are drawn at: the one asked for when our DLSS can upscale them (it runs: NGX started or not
@@ -304,12 +310,12 @@ bool accDlssRunning = false;  // ... and whether it evaluated in the frame befor
 // it the focus views are tone-mapped at their drawn size, so they're drawn at the size shown).
 bool acc_output_eye_size();
 int effective_focus_scale() {
-    if (!config.dlaa || !config.dlaaEvaluate || wantScale >= 100 || !accDlssRunning)
+    if (!config.dlaa || !config.dlaaEvaluate || settledScale >= 100 || !accDlssRunning)
         return 100;
     if (const FocusDlaaTotals t = focus_dlaa_totals(); t.featuresMade && !t.started)
         return 100;
 
-    return std::clamp(wantScale, 33, 100);
+    return std::clamp(settledScale, 33, 100);
 }
 // ACC's own DLSS has evaluated in this frame (periphery_dlaa.h): its post chain follows.
 bool acc_dlss_now() { return periphery_dlaa_sequence() != accEvalSeen; }
@@ -2031,6 +2037,8 @@ void flip_switch(int which) {
 bool past_scene(ID3D11View* v);
 void run_focus_dlaa(ID3D11DeviceContext* context);
 void copy_dlaa_into_outputs(ID3D11DeviceContext* context);
+void clear_resample_views();
+void log_vram(const char* when);
 ID3D11Texture2D* texture_of(ID3D11View* v, ComPtr<ID3D11Resource>& hold);
 int eye_of_viewport(const D3D11_VIEWPORT& vp, bool& half);
 double halved(double v, int level);
@@ -3446,6 +3454,7 @@ struct DepthResampleView {
     ComPtr<ID3D11UnorderedAccessView> uav;
 };
 std::unordered_map<ID3D11Texture2D*, DepthResampleView> depthResampleViews;
+void clear_resample_views() { depthResampleViews.clear(); }
 
 DepthResampleView* depth_resample_view(ID3D11Texture2D* t, bool write) {
     if (depthResampleViews.size() > 48)
@@ -4950,6 +4959,24 @@ int typeless_family(DXGI_FORMAT f) {
     }
 }
 unsigned dlssTwinLogged = 0;
+// The game's local video memory as the adapter counts it (this process): budget and use, MB.
+void log_vram(const char* when) {
+    static ComPtr<IDXGIAdapter3> adapter;
+    static bool tried = false;
+    if (!tried && device) {
+        tried = true;
+        ComPtr<IDXGIDevice> dxgi;
+        ComPtr<IDXGIAdapter> a;
+        if (SUCCEEDED(device.As(&dxgi)) && SUCCEEDED(dxgi->GetAdapter(&a)))
+            a.As(&adapter);
+    }
+    DXGI_QUERY_VIDEO_MEMORY_INFO m{};
+    if (!adapter || FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &m)))
+        return;
+    simqvfr::logf("acc api focus: video memory %s: %llu MB used of a %llu MB budget (twins: %zu textures)", when,
+                  static_cast<unsigned long long>(m.CurrentUsage >> 20), static_cast<unsigned long long>(m.Budget >> 20),
+                  twinTextures.size());
+}
 uint64_t dlaaCopiedSeq = 0;  // ACC's last DLSS evaluation whose output twin got its focus view's DLAA image
 unsigned toneProbeLogs = 0;
 // Periphery DLAA: ACC evaluates DLSS once per eye (its colour subrect at 0 or at the right eye's x), each into a texture
@@ -6089,6 +6116,12 @@ void new_frame_if_needed() {
         accDlssRunning = seq != accEvalSeen;
         accEvalSeen = seq;
         focusPreset = wantPreset;  // (the observers hold `mutex`)
+        if (wantScale != lastAskedScale) {
+            lastAskedScale = wantScale;
+            askedScaleFrames = 0;
+        } else if (++askedScaleFrames == kScaleSettleFrames || !focusW) {
+            settledScale = wantScale;
+        }
     }
     if (focusW && config.composed && effective_focus_scale() != focusScale) {
         simqvfr::logf("acc api focus: the focus views' DLSS mode %d%% -> %d%% (from the next frames)", focusScale,
@@ -6099,6 +6132,8 @@ void new_frame_if_needed() {
         outputSizeChanged = false;
         outW = outH = 0;
         clear_post_set();
+        clear_resample_views();  // they hold views of the old twins (up to 48)
+        log_vram("before the focus views are made again");
         for (EyeFocus& ef : eyes)
             ef = EyeFocus{};
         focusW = focusH = 0;
@@ -7291,6 +7326,7 @@ void api_focus_frame_end() {
 
     frame.fetch_add(1);
     if (windowFrames >= 900) {
+        log_vram("now");
         const double n = static_cast<double>(windowFrames);
         simqvfr::logf("acc api focus: %llu frames: per frame %.1f prepass, %.1f base pass, %.1f velocity and %.1f "
                       "translucency draws drawn again (%.3f ms CPU), %.1f screen inputs read from twins; not drawn: %llu without a View twin, %llu without a target "
