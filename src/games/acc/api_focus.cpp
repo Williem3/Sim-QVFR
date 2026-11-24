@@ -3056,6 +3056,7 @@ struct PhaseSet {
     int w = 0, h = 0;
 } otherPhase;
 unsigned postPhaseLogged = 0;
+bool postRebuildDone = false, postRebuildPending = false;
 
 void swap_phase() {
     flush_batch(4);  // recorded draws hold the views being swapped
@@ -3082,6 +3083,13 @@ void enter_post_phase() {
     otherPhase.w = outW;
     otherPhase.h = outH;
     swap_phase();
+    // The first post phase of a session: every twin made again once (next frame), as a mode change does. Until then the
+    // left focus view showed a stale, brighter block over the part of it beyond the drawn size (2026-11-24 14:56 dump:
+    // x > 1206, y < 967 of 2078x1667 at Balanced, gone after a mode change).
+    if (!postRebuildDone) {
+        postRebuildDone = true;
+        postRebuildPending = true;
+    }
     if (postPhaseLogged++ < 2)
         simqvfr::logf("acc api focus: the focus views drawn at %dx%d, upscaled to %dx%d by our DLSS; ACC's post chain "
                       "drawn again for them at %dx%d", otherPhase.w, otherPhase.h, focusW, focusH, focusW, focusH);
@@ -6123,6 +6131,11 @@ void new_frame_if_needed() {
             settledScale = wantScale;
         }
     }
+    if (postRebuildPending) {
+        postRebuildPending = false;
+        simqvfr::log_line("acc api focus: the first frame drawn at a mode below DLAA: every focus twin made again once");
+        outputSizeChanged = true;
+    }
     if (focusW && config.composed && effective_focus_scale() != focusScale) {
         simqvfr::logf("acc api focus: the focus views' DLSS mode %d%% -> %d%% (from the next frames)", focusScale,
                       effective_focus_scale());
@@ -7468,6 +7481,7 @@ void api_focus_stop() {
     batch = Batch{};  // not executed: the session ends (and this may not be the game's thread)
     leave_post_phase();
     clear_post_set();
+    postRebuildDone = postRebuildPending = false;
     twinViews.clear();
     twinViewOf.clear();
     rtvTwins.clear();
