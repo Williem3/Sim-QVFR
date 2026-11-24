@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <initializer_list>
 
 #include <windows.h>
@@ -19,6 +20,7 @@
 
 #include "engine/d3d11_section_timer.h"
 #include "games/acc/api_focus.h"
+#include "log.h"
 #include "games/acc/focus_dlaa.h"
 #include "games/acc/focus_view.h"
 
@@ -172,6 +174,27 @@ HzbUseOut ps_hzb(float4 pos : SV_Position) {
     o.stage = o.scene;  // a target of its own as well (UE's AO target): the stage gate's
     return o;
 }
+// UE's deferred decals and ACC's AO volumes, in short: geometry drawn with a box -> clip matrix of its own and shaded
+// from SV_Position through a pixel -> box matrix of its own, both made by the game from the eye's projection and
+// pixels, outside the View (capture acc_artefact_frame4578, 2026-11-23).
+cbuffer BoxVs : register(b0) { float4 BoxOther[4]; row_major float4x4 BoxToClip; };
+float4 vs_box(uint vertex : SV_VertexID) : SV_Position {
+    float3 p = float3(vertex == 2 ? 9 : -3, vertex == 1 ? 9 : -3, 0);  // over the whole view, in the box's own space
+    return mul(float4(p, 1), BoxToClip);
+}
+cbuffer BoxPs : register(b0) { row_major float4x4 SvToBox; float4 BoxParams; };
+float4 ps_box(float4 pos : SV_Position) : SV_Target {
+    float4 q = mul(float4(pos.xyz, 1), SvToBox);
+    float2 local = q.xy / q.w;
+    return 0.5 + 0.1 * local.x + 0.1 * local.y;  // the box's own coordinates: the same at the same scene point
+}
+// UE's screen-space reflections, in short: a full-screen pass into a 16-bit float target of its own, with the eye's
+// HZB and a texture taller than the eye targets among its inputs. A gradient across the eye: the eye's image resampled
+// into the focus view agrees with the eye at the same points only if the two views' geometry is right.
+float4 ps_trace(float4 pos : SV_Position) : SV_Target {
+    float2 uv = (pos.xy - ViewRest[125].xy) / ViewRest[126].xy;
+    return float4(0.2 + 0.6 * uv.x, 0.2 + 0.6 * uv.y, 0.5, 1);
+}
 // ACC's post chain, in short, per eye: the scene colour upscaled to the eye's output size into the corner of a wider
 // texture (ACC's DLSS: 3462x2781 to 5190x4168 of 6928x4168), a half-size bloom from it (the eye over the same share
 // of its texture), and the tone mapper over the eye's whole output rectangle of the pair, UE's DrawRectangle at b1
@@ -243,6 +266,7 @@ void fill_view(float* f, int floats, double ox, float rectX, float w, float h, f
 
 int SIM_QVFR_TEST_MAIN() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);  // every line out before anything that could stop the program
+    const std::filesystem::file_time_type testStart = std::filesystem::file_time_type::clock::now();
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_1;
@@ -260,6 +284,7 @@ int SIM_QVFR_TEST_MAIN() {
     config.gateSamples = 2;
     config.dlaaEvaluate = false;
     config.gaze = true;  // the focus views' DLAA inputs only: NGX needs an RTX GPU
+    config.traceHybrid = false;  // rounds 0 and 1: the eye's image alone (the test's tracing pass has no coverage channel)
     check(acc::api_focus_start(device.Get(), config), "started on the device's immediate context");
 
     // The eyes: 128x96 each, side by side with UE's 2 px between, in a 260x99 target (UE's 6928x2784 shape).
@@ -390,6 +415,57 @@ int SIM_QVFR_TEST_MAIN() {
     ComPtr<ID3D11RenderTargetView> stageRtv;
     device->CreateTexture2D(&td, nullptr, &stageTex);
     device->CreateRenderTargetView(stageTex.Get(), nullptr, &stageRtv);
+    // A target of the box draw's own (ACC's AO volumes go into its AO target), and that draw's shaders and parameters.
+    ComPtr<ID3D11Texture2D> boxTex;
+    ComPtr<ID3D11RenderTargetView> boxRtv;
+    device->CreateTexture2D(&td, nullptr, &boxTex);
+    device->CreateRenderTargetView(boxTex.Get(), nullptr, &boxRtv);
+    // A target of the tracing pass's own (UE's reflections): 16-bit float, the eye pair's size.
+    ComPtr<ID3D11Texture2D> traceTex;
+    ComPtr<ID3D11RenderTargetView> traceRtv;
+    ComPtr<ID3D11PixelShader> tracePs;
+    {
+        D3D11_TEXTURE2D_DESC fd = td;
+        fd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        fd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+        device->CreateTexture2D(&fd, nullptr, &traceTex);
+        device->CreateRenderTargetView(traceTex.Get(), nullptr, &traceRtv);
+        const ComPtr<ID3DBlob> c = compile(kShaders, "ps_trace", "ps_5_0");
+        if (!c)
+            return 1;
+        device->CreatePixelShader(c->GetBufferPointer(), c->GetBufferSize(), nullptr, &tracePs);
+    }
+    // The tracing pass's filter (UE's reflection filter over time): a compute pass reading the tracing pass's target,
+    // writing a float target of its own. And an ambient occlusion target: 8-bit, one channel.
+    ComPtr<ID3D11Texture2D> filterTex, aoTex;
+    ComPtr<ID3D11UnorderedAccessView> filterUav;
+    ComPtr<ID3D11ShaderResourceView> traceSrv;
+    ComPtr<ID3D11RenderTargetView> aoRtv;
+    {
+        D3D11_TEXTURE2D_DESC fd = td;
+        fd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        fd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+        device->CreateTexture2D(&fd, nullptr, &filterTex);
+        device->CreateUnorderedAccessView(filterTex.Get(), nullptr, &filterUav);
+        device->CreateShaderResourceView(traceTex.Get(), nullptr, &traceSrv);
+        fd.Format = DXGI_FORMAT_R8_UNORM;
+        fd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+        device->CreateTexture2D(&fd, nullptr, &aoTex);
+        device->CreateRenderTargetView(aoTex.Get(), nullptr, &aoRtv);
+    }
+    ComPtr<ID3D11VertexShader> boxVs;
+    ComPtr<ID3D11PixelShader> boxPs;
+    ComPtr<ID3D11Buffer> boxVsParams, boxPsParams;
+    {
+        const ComPtr<ID3DBlob> a = compile(kShaders, "vs_box", "vs_5_0"), b = compile(kShaders, "ps_box", "ps_5_0");
+        if (!a || !b)
+            return 1;
+        device->CreateVertexShader(a->GetBufferPointer(), a->GetBufferSize(), nullptr, &boxVs);
+        device->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &boxPs);
+        const D3D11_BUFFER_DESC bd = {256, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
+        device->CreateBuffer(&bd, nullptr, &boxVsParams);
+        device->CreateBuffer(&bd, nullptr, &boxPsParams);
+    }
     // Each eye's fog volume: one froxel per 8x8 pixels, 4 slices.
     ComPtr<ID3D11ComputeShader> fogCs;
     ComPtr<ID3D11UnorderedAccessView> fogUav[2];
@@ -573,6 +649,17 @@ int SIM_QVFR_TEST_MAIN() {
         acc::api_focus_set_layout(78, 60, 0.4, 0.45);
     }
     for (int frame = 0; frame < 5; ++frame) {
+        if (round == 2 && frame == 0) {  // the reflections' switch twice: traced again, then the hybrid;
+            acc::api_focus_test_switch(2);
+            acc::api_focus_test_switch(2);
+            acc::api_focus_test_switch(3);  // and its filter: the game's own -> our blur
+        }
+        if (round == 1 && frame == 2)  // a development switch: the filter's image from the unfiltered tracing image
+            acc::api_focus_test_switch(3);
+        if (round == 1 && frame == 4)
+            acc::api_focus_test_switch(3);
+        if (round == 0 && frame == 3)  // a dump frame (the development key): every per-eye pass compared, focus against eye
+            acc::api_focus_test_dump();
         {  // the gaze moves every frame: the focus boxes follow it (step 7)
             const float g[2][2] = {{0.04f * frame, -0.03f * frame}, {0.04f * frame, -0.03f * frame}};
             const bool gv[2] = {true, true};
@@ -721,6 +808,9 @@ int SIM_QVFR_TEST_MAIN() {
         // The per-eye passes, eye by eye: compute writes scene colour from the screen input over the eye's rectangle,
         // then a full-screen rectangle adds GBuffer target 1 into it.
         context->ClearRenderTargetView(stageRtv.Get(), zero);
+        context->ClearRenderTargetView(boxRtv.Get(), zero);
+        context->ClearRenderTargetView(traceRtv.Get(), zero);
+        context->ClearRenderTargetView(aoRtv.Get(), zero);
         for (int e = 0; e < 2; ++e) {
             const float x = e == 0 ? 0.0f : w + 2;
             if (SUCCEEDED(context->Map(csParams.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
@@ -795,6 +885,99 @@ int SIM_QVFR_TEST_MAIN() {
             ID3D11ShaderResourceView* noSrv4[4] = {};
             context->PSSetShaderResources(0, 4, noSrv4);
             context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+            // A tracing pass (reflections): its own float target, the eye's HZB and a taller texture among its inputs.
+            {
+                if (SUCCEEDED(context->Map(rectParams.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                    const float rect8[8] = {w, h, 0, 0, 1 / w, 1 / h, 0, 0};
+                    std::memcpy(m.pData, rect8, sizeof(rect8));
+                    context->Unmap(rectParams.Get(), 0);
+                }
+                ID3D11RenderTargetView* traceOut = traceRtv.Get();
+                context->OMSetRenderTargets(1, &traceOut, nullptr);
+                ID3D11Buffer* traceCbs[3] = {rectParams.Get(), e == 0 ? view.Get() : instanced.Get(), pad.Get()};
+                context->VSSetConstantBuffers(0, 3, traceCbs);
+                context->PSSetConstantBuffers(0, 3, traceCbs);
+                ID3D11ShaderResourceView* traceIn[4] = {nullptr, upSrv.Get(), hzbSrv[e].Get(), nullptr};
+                context->PSSetShaderResources(0, 4, traceIn);
+                context->VSSetShader(rectVs.Get(), nullptr, 0);
+                context->PSSetShader(tracePs.Get(), nullptr, 0);
+                context->Draw(3, 0);
+                ID3D11ShaderResourceView* noTrace[4] = {};
+                context->PSSetShaderResources(0, 4, noTrace);
+                // The ambient occlusion pass: full screen into the 8-bit one-channel target, the eye's HZB read.
+                ID3D11RenderTargetView* aoOut = aoRtv.Get();
+                context->OMSetRenderTargets(1, &aoOut, nullptr);
+                ID3D11ShaderResourceView* aoIn[4] = {nullptr, nullptr, hzbSrv[e].Get(), nullptr};
+                context->PSSetShaderResources(0, 4, aoIn);
+                context->Draw(3, 0);
+                context->PSSetShaderResources(0, 4, noTrace);
+                // The tracing pass's filter, by compute: reads the tracing pass's target.
+                ID3D11RenderTargetView* noTarget = nullptr;
+                context->OMSetRenderTargets(1, &noTarget, nullptr);
+                if (SUCCEEDED(context->Map(csParams.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                    const uint32_t rect4[4] = {static_cast<uint32_t>(x), static_cast<uint32_t>(w), static_cast<uint32_t>(h), 0};
+                    std::memcpy(m.pData, rect4, sizeof(rect4));
+                    context->Unmap(csParams.Get(), 0);
+                }
+                ID3D11Buffer* filterCbs[3] = {csParams.Get(), e == 0 ? view.Get() : instanced.Get(), pad.Get()};
+                context->CSSetConstantBuffers(0, 3, filterCbs);
+                ID3D11ShaderResourceView* filterIn = traceSrv.Get();
+                context->CSSetShaderResources(0, 1, &filterIn);
+                ID3D11UnorderedAccessView* filterOut = filterUav.Get();
+                context->CSSetUnorderedAccessViews(0, 1, &filterOut, nullptr);
+                context->CSSetShader(lightCs.Get(), nullptr, 0);
+                context->Dispatch(static_cast<UINT>(w) / 8, static_cast<UINT>(h) / 8, 1);
+                ID3D11UnorderedAccessView* noFilter = nullptr;
+                context->CSSetUnorderedAccessViews(0, 1, &noFilter, nullptr);
+                ID3D11ShaderResourceView* noFilterIn = nullptr;
+                context->CSSetShaderResources(0, 1, &noFilterIn);
+            }
+            // A box draw (a decal, an AO volume): a 6 m square 5 m ahead as the box's own x, y in -1..1 and beyond.
+            // Its box -> clip = box -> view x the eye's projection; its pixel -> box = the inverse of box -> clip ->
+            // the eye's pixels (x, y, device depth, 1). Neither is in the View; both are the eye's.
+            {
+                fv::detail::M4 boxToView, proj, toSv;
+                boxToView.m[0][0] = boxToView.m[1][1] = 3;
+                boxToView.m[2][2] = boxToView.m[3][3] = 1;
+                boxToView.m[3][2] = 5;
+                proj.m[0][0] = 0.8;
+                proj.m[1][1] = 1.0;
+                proj.m[2][0] = e == 0 ? 0.1 : -0.1;
+                proj.m[2][3] = 1;
+                proj.m[3][2] = 1.0;
+                const fv::detail::M4 boxToClip = fv::detail::mul(boxToView, proj);
+                toSv.m[0][0] = w / 2;  // clip -> (pixel x, pixel y, depth, 1) x w
+                toSv.m[1][1] = -h / 2;
+                toSv.m[2][2] = 1;
+                toSv.m[3][0] = x + w / 2;
+                toSv.m[3][1] = h / 2;
+                toSv.m[3][3] = 1;
+                fv::detail::M4 svToBox;
+                fv::detail::invert(fv::detail::mul(boxToClip, toSv), svToBox);
+                float vsp[64] = {0, 0, 0, 1, 1.5f, 2.5f, 0, 1, 0, 0, 1, 1, 0, 0.155f, 0, 0.18f}, psp[64] = {};
+                fv::detail::store(vsp, 4, boxToClip);
+                fv::detail::store(psp, 0, svToBox);
+                psp[16] = 1;
+                psp[17] = 0.026f;
+                psp[19] = 4;
+                if (SUCCEEDED(context->Map(boxVsParams.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                    std::memcpy(m.pData, vsp, sizeof(vsp));
+                    context->Unmap(boxVsParams.Get(), 0);
+                }
+                if (SUCCEEDED(context->Map(boxPsParams.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                    std::memcpy(m.pData, psp, sizeof(psp));
+                    context->Unmap(boxPsParams.Get(), 0);
+                }
+                ID3D11RenderTargetView* boxOut = boxRtv.Get();
+                context->OMSetRenderTargets(1, &boxOut, nullptr);
+                ID3D11Buffer* bv = boxVsParams.Get();
+                ID3D11Buffer* bp = boxPsParams.Get();
+                context->VSSetConstantBuffers(0, 1, &bv);
+                context->PSSetConstantBuffers(0, 1, &bp);
+                context->VSSetShader(boxVs.Get(), nullptr, 0);
+                context->PSSetShader(boxPs.Get(), nullptr, 0);
+                context->Draw(3, 0);
+            }
         }
         context->RSSetViewports(1, &vp);
         context->RSSetScissorRects(1, &sc);
@@ -853,6 +1036,8 @@ int SIM_QVFR_TEST_MAIN() {
             ID3D11ShaderResourceView* noTable = nullptr;
             context->PSSetShaderResources(2, 1, &noTable);
         }
+        if (round == 2)  // ... and the game uses the left eye's target again before the frame ends (2026-11-23 16:26:
+            context->ClearRenderTargetView(eyeToneRtv[0].Get(), zero);  // the left focus view black in the atlas)
         for (int e = 0; e < 2 && round < 2; ++e) {
             ID3D11Buffer* postCbs[2] = {toneParams.Get(), postRect.Get()};
             context->VSSetConstantBuffers(0, 2, postCbs);
@@ -936,24 +1121,89 @@ int SIM_QVFR_TEST_MAIN() {
               t.lastVelocityDepthAgree[1] > 0.97,  // (the motion ratio is no longer the remap's alone: the box moves with the gaze)
           what);
     std::snprintf(what, sizeof(what), "the per-eye census written at the gate frame after the 1st counted gate: %llu single-eye draws/dispatches "
-                  "from the prepass on (each eye's HZB build, compute, light and HZB-reading draws, the pass after the base "
+                  "from the prepass on (each eye's HZB build, compute, light, HZB-reading and box draws, the pass after the base "
                   "pass, the output pass), %llu with the eye's geometry in another constant buffer", t.censusRecords,
                   t.censusWithRect);
-    check(t.censusRecords == 18 && t.censusWithRect >= 8, what);
+    check(t.censusRecords == 26 && t.censusWithRect >= 8, what);
     std::snprintf(what, sizeof(what), "the per-eye passes drawn again for the focus views: %llu draws and %llu dispatches "
-                  "(of 20 each: per eye and frame a light and an HZB-reading draw, a compute pass and an HZB build), "
+                  "(of 50 and 30: per eye and frame a light, an HZB-reading, a tracing, an AO and a box draw, two compute passes and an HZB build), "
                   "%llu parameter buffers rewritten; the light gate ran (%llu): %.2f%% / %.2f%% of scene colour agrees, "
                   "brightness %.3f / %.3f",
                   t.eyeDrawsReissued, t.eyeDispatchesReissued, t.cbsRewritten, t.lightGates, t.lastLightAgree[0] * 100,
                   t.lastLightAgree[1] * 100, t.lastLightRatio[0], t.lastLightRatio[1]);
-    check(t.eyeDrawsReissued == 20 && t.eyeDispatchesReissued == 20 && t.cbsRewritten >= 50 && t.lightGates == 2 &&
+    check(t.eyeDrawsReissued == 50 && t.eyeDispatchesReissued == 30 && t.cbsRewritten >= 50 && t.lightGates == 2 &&
               t.lastLightAgree[0] > 0.95 && t.lastLightAgree[1] > 0.95 && std::fabs(t.lastLightRatio[0] - 1) < 0.03 &&
               std::fabs(t.lastLightRatio[1] - 1) < 0.03,
           what);
-    std::snprintf(what, sizeof(what), "the stage gate compared the HZB-reading pass's own target (%d): worst %.2f%% (its HZB "
-                  "remapping, projection scale and noise scale mapped to the focus view's)", t.stageTargets,
+    std::snprintf(what, sizeof(what), "the stage gate compared the HZB-reading pass's and the box draw's own targets (%d): worst %.2f%% (the HZB "
+                  "remapping, projection scale and noise scale mapped to the focus view's; the box's own matrices taken to it)", t.stageTargets,
                   t.lastStageWorst * 100);
-    check(t.stageTargets == 1 && t.lastStageWorst > 0.95, what);
+    check(t.stageTargets == 5 && t.lastStageWorst > 0.95, what);
+    std::snprintf(what, sizeof(what), "a tracing pass (reflections: its own float target, the eye's HZB and a taller texture "
+                  "read) not traced again for the focus views: the eye's image resampled into each focus view's, %llu times "
+                  "(its target is the stage gate's third)", t.traceResamples);
+    check(t.traceResamples == 10 && t.traceDraws == 10, what);
+    std::snprintf(what, sizeof(what), "the ambient occlusion pass (8-bit, one channel, the eye's HZB read) and the compute pass "
+                  "fed by the tracing pass take the eye's images too: %llu and %llu resamples", t.aoResamples,
+                  t.traceComputeResamples);
+    check(t.aoResamples == 10 && t.traceComputeResamples == 10, what);
+    std::snprintf(what, sizeof(what), "those resamples follow the focus view's depth (each focus pixel takes the eye's texels "
+                  "on its own surface): %llu of 30 done by depth", t.depthResamples);
+    check(t.depthResamples == 30, what);
+    {
+        // The dump frame's files are the test's own: removed (those written since the test began).
+        std::error_code ec;
+        const std::filesystem::path logs = simqvfr::log_directory();
+        int removed = 0;
+        for (const std::filesystem::path& dir : {logs / L"captures", logs})  // images and DDS; the shaders' text
+            for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+                const std::wstring name = entry.path().filename().wstring();
+                if (name.rfind(L"acc-dump-", 0) == 0 && entry.is_regular_file(ec) && entry.last_write_time(ec) >= testStart) {
+                    std::filesystem::remove(entry.path(), ec);
+                    ++removed;
+                }
+            }
+        std::snprintf(what, sizeof(what), "a dump frame: %llu per-eye passes compared, the focus view against the eye at the "
+                      "same points (%llu marked: a target's agreement fell in that pass), %d files written and removed",
+                      t.dumpPasses, t.dumpPassesMarked, removed);
+        check(t.poseChecks == 1 && t.lastPoseBest[0][0] == 0 && t.lastPoseBest[0][1] == 0 && t.lastPoseBest[1][0] == 0 &&
+                  t.lastPoseBest[1][1] == 0,
+              "a dump frame's pose check: the focus view's depth agrees best with the eye's unmoved (the same pose)");
+        check(t.dumpPasses == 16 && t.dumpPassesMarked >= 1 && t.dumpPassesMarked <= 4 && removed > 0, what);  // 8 an eye
+    }
+    std::snprintf(what, sizeof(what), "a draw with its own box matrices (a decal, an AO volume: box -> clip in the vertex "
+                  "shader's buffer, pixel -> box in the pixel shader's) had both taken to the focus view: %llu draws (its "
+                  "target is the stage gate's second)", t.boxDraws);
+    check(t.boxDraws == 10, what);
+    {
+        // Capture acc_artefact_frame4578, event 17152 (an AO volume in the left eye, 1039x834 at 0, 0): the game's
+        // two matrices take each other back through the eye's pixels, and after the rule through the focus view's.
+        const float toClip[16] = {0.588633f, -9.71882f, 0, -0.234521f, 118.257f, 2.51997f, 0, 222.196f,
+                                  -72.4583f, -9.0964f, 0, 43.6316f, 35.9738f, -87.6222f, 10, -7.09568f};
+        const float fromSv[16] = {1.97146e-05f, 3.9425e-06f, -1.99714e-05f, 0, 0.00024501f, -1.00149e-07f, 1.82695e-06f, 0,
+                                  -0.935118f, -0.00458336f, 0.0345738f, 0.1f, -0.116703f, 0.00140363f, 0.0151438f, 0};
+        const float other[16] = {-7.69137e-06f, 2.9781e-05f, 0.000120392f, 0, -0.000307244f, -1.14386e-06f, -2.70294e-06f, 0,
+                                 1.20943f, -0.410477f, 0.238054f, 0.1f, 0.132043f, 0.0109697f, -0.0945596f, 0};
+        const float eyeMin[2] = {0, 0}, eyeSize[2] = {1039, 834}, focusMin[2] = {1560, 0}, focusSize[2] = {1558, 1250};
+        simqvfr::ClipRemap r;  // that frame's: the box 20% of the eye, the eye's centre 0.16857 off, jitter in b and d
+        r.a = 5;
+        r.b = -0.84598;
+        r.c = 5;
+        r.d = 0.00058;
+        float toClipF[16], fromSvF[16];
+        fv::to_clip_for_focus(toClip, r, toClipF);
+        fv::from_sv_depth_for_focus(fromSv, r, eyeMin, eyeSize, focusMin, focusSize, fromSvF);
+        const bool shapes = fv::to_clip_shape(toClip, 10) && fv::from_sv_depth_shape(fromSv, 10) && !fv::to_clip_shape(fromSv, 10) &&
+                            !fv::from_sv_depth_shape(toClip, 10) && fv::to_clip_shape(toClipF, 10) &&
+                            fv::from_sv_depth_shape(fromSvF, 10);
+        const bool pairs = fv::box_matrices_pair(toClip, fromSv, eyeMin, eyeSize) && !fv::box_matrices_pair(toClip, other, eyeMin, eyeSize);
+        const bool focusPairs = fv::box_matrices_pair(toClipF, fromSvF, focusMin, focusSize);
+        const bool asWritten = fv::box_matrices_pair(toClip, fromSv, focusMin, focusSize);  // what the focus draw had before
+        std::snprintf(what, sizeof(what), "the captured AO volume's matrices: shapes %d, a pair in the eye %d (and not with "
+                      "another volume's), a pair in the focus view after the rule %d, not one there as the game wrote them %d",
+                      shapes, pairs, focusPairs, !asWritten);
+        check(shapes && pairs && focusPairs && !asWritten, what);
+    }
     std::snprintf(what, sizeof(what), "the flip check (lit in one view, dark in the other) finds none where the lighting "
                   "agrees: largest regions %d / %d blocks, %.2f%% / %.2f%% of lit blocks", t.lastFlipLargest[0],
                   t.lastFlipLargest[1], t.lastFlipShare[0] * 100, t.lastFlipShare[1] * 100);
@@ -1080,7 +1330,7 @@ int SIM_QVFR_TEST_MAIN() {
                   what);
             // Both focus views hold an image (each eye tone-mapped into its own target: one taken for both left the
             // left focus view empty, 2026-11-23).
-            double mean[2] = {0, 0};
+            double mean[2] = {0, 0}, edge[2] = {0, 0};
             if (lastAtlas2) {
                 D3D11_TEXTURE2D_DESC ad{};
                 lastAtlas2->GetDesc(&ad);
@@ -1103,6 +1353,18 @@ int SIM_QVFR_TEST_MAIN() {
                                     ++count;
                                 }
                             mean[e] = count ? sum / count : 0;
+                            // The image's corners against its middle: the tone pass's vignette is the eye's at the
+                            // focus view's place (weak there), not a whole one across the focus view.
+                            double corner = 0, middle = 0;
+                            for (int y = 0; y < 6; ++y)
+                                for (int x = 0; x < 6; ++x)
+                                    for (int c = 0; c < 3; ++c) {
+                                        const uint8_t* base = static_cast<const uint8_t*>(am.pData);
+                                        corner += base[(y0 + y) * am.RowPitch + (x0 + x) * 4 + c] +
+                                                  base[(y0 + 59 - y) * am.RowPitch + (x0 + x) * 4 + c];
+                                        middle += 2.0 * base[(y0 + 27 + y) * am.RowPitch + (x0 + x) * 4 + c];
+                                    }
+                            edge[e] = middle > 0 ? corner / middle : 0;
                         }
                         context->Unmap(st.Get(), 0);
                     }
@@ -1111,6 +1373,21 @@ int SIM_QVFR_TEST_MAIN() {
             std::snprintf(what, sizeof(what), "without DLSS, each focus view's final image from its own eye's target: mean "
                           "r+g+b %.1f (left) and %.1f (right) in the atlas", mean[0], mean[1]);
             check(mean[0] > 20 && mean[1] > 20, what);
+            const acc::ApiFocusTotals t3 = acc::api_focus_totals();
+            std::snprintf(what, sizeof(what), "without DLSS, the tone pass drawn for the focus views over the eye's screen (%llu "
+                          "times): the left edge's corners against its middle %.2f (left) and %.2f (right)", t3.toneEyeScreens,
+                          edge[0], edge[1]);
+            std::snprintf(what, sizeof(what), "the development switch: the reflection filter's image taken from the unfiltered "
+                      "tracing image while it was on (%llu times: two frames, both eyes)", t3.filterFromTrace);
+        check(t3.filterFromTrace == 4, what);
+        std::snprintf(what, sizeof(what), "the hybrid reflections: the tracing pass drawn again over the eye's resampled image "
+                      "%llu times, the filter's image made from it by the blur %llu times, copied %llu (5 frames, both eyes)",
+                      t3.traceHybrids, t3.reflectionBlurs, t3.filterCopies);
+        check(t3.traceHybrids == 10 && t3.reflectionBlurs == 10 && t3.filterCopies == 0, what);
+        std::snprintf(what, sizeof(what), "without DLSS, the tone pass drawn for the focus views over the eye's screen (%llu "
+                      "times): the left edge's corners against its middle %.2f (left) and %.2f (right)", t3.toneEyeScreens,
+                      edge[0], edge[1]);
+        check(t3.toneEyeScreens >= 10 && edge[0] > 0.85 && edge[1] > 0.85, what);  // 0.67 / 0.70 with a vignette of its own
         }
         bool inside = recorded;
         for (int e = 0; e < 2 && inside; ++e)

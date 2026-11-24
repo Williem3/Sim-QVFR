@@ -289,4 +289,99 @@ inline bool synthesize(const float* eye, std::size_t floats, const Params& p, fl
     return true;
 }
 
+// ---- A draw's own matrices, composed by the game with the eye's projection and pixels -------------------------------
+// UE's deferred decals and ACC's AO volumes (a box drawn on depth) carry two matrices outside the View, each made on the
+// CPU from the eye's projection: the vertex shader's box -> clip, and the pixel shader's (SV_Position x, y, device depth,
+// 1) -> box, the first one's inverse through the eye's pixel rectangle. Drawn again for a focus view with both as the
+// game wrote them, the box lands where it is in the EYE's clip space and each focus pixel is taken for the eye pixel of
+// the same number: the volume's shading at the wrong place (capture acc_artefact_frame4578, 2026-11-23, events 17152 /
+// 17159: the same clip positions in both draws; sharp black wedges in the focus view's AO).
+
+// The eye's clip -> the focus view's as their Views have it, TAA jitter included: x' = a x + b w, y' = c y + d w.
+inline simqvfr::ClipRemap view_remap(const float* eyeView, const float* focusView) {
+    const float* e = eyeView + kViewToClip * 4;
+    const float* f = focusView + kViewToClip * 4;
+    simqvfr::ClipRemap r;
+    r.a = static_cast<double>(f[0]) / e[0];
+    r.c = static_cast<double>(f[5]) / e[5];
+    r.b = f[8] - r.a * e[8];
+    r.d = f[9] - r.c * e[9];
+    return r;
+}
+
+// `m` (16 floats, row vectors) has the shape of anything -> clip under UE's reversed infinite projection of near plane
+// `nearPlane`: clip z is the near plane for every point, and x, y, w are independent.
+inline bool to_clip_shape(const float* m, double nearPlane) {
+    if (m[2] != 0 || m[6] != 0 || m[10] != 0 || !(nearPlane > 0) || !(std::fabs(m[14] - nearPlane) <= 1e-5 * nearPlane))
+        return false;
+    for (int i = 0; i < 16; ++i)
+        if (!std::isfinite(m[i]))
+            return false;
+    const double a[3][3] = {{m[0], m[1], m[3]}, {m[4], m[5], m[7]}, {m[8], m[9], m[11]}};
+    const double det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) +
+                       a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    return std::isfinite(det) && det != 0;
+}
+
+// `s` (16 floats) has the shape of (SV_Position x, y, device depth, 1) -> anything homogeneous: its w is depth / near.
+inline bool from_sv_depth_shape(const float* s, double nearPlane) {
+    if (s[3] != 0 || s[7] != 0 || s[15] != 0 || !(nearPlane > 0) || !(std::fabs(s[11] * nearPlane - 1) <= 1e-4))
+        return false;
+    for (int i = 0; i < 16; ++i)
+        if (!std::isfinite(s[i]))
+            return false;
+    return true;
+}
+
+// `fromSv` takes back what `toClip` does, through the eye's pixel rectangle: points of the box, put through `toClip`
+// and onto the eye's pixels, come back as themselves.
+inline bool box_matrices_pair(const float* toClip, const float* fromSv, const float (&eyeRectMin)[2], const float (&eyeSize)[2]) {
+    static constexpr double kPoints[4][3] = {{0.3, -0.2, 0.5}, {-0.6, 0.4, -0.1}, {0.1, 0.7, 0.2}, {-0.4, -0.5, -0.7}};
+    for (const auto& p : kPoints) {
+        double c[4], q[4];
+        for (int j = 0; j < 4; ++j)
+            c[j] = p[0] * toClip[j] + p[1] * toClip[4 + j] + p[2] * toClip[8 + j] + toClip[12 + j];
+        if (std::fabs(c[3]) < 1e-9)
+            return false;
+        const double px = eyeRectMin[0] + (c[0] / c[3] + 1) * eyeSize[0] / 2, py = eyeRectMin[1] + (1 - c[1] / c[3]) * eyeSize[1] / 2;
+        const double depth = c[2] / c[3];
+        for (int j = 0; j < 4; ++j)
+            q[j] = px * fromSv[j] + py * fromSv[4 + j] + depth * fromSv[8 + j] + fromSv[12 + j];
+        if (std::fabs(q[3]) < 1e-12)
+            return false;
+        for (int j = 0; j < 3; ++j)
+            if (!(std::fabs(q[j] / q[3] - p[j]) <= 2e-3))
+                return false;
+    }
+    return true;
+}
+
+// `m` (anything -> the eye's clip) for the focus view: m R, into `out` (may be `m`).
+inline void to_clip_for_focus(const float* m, const simqvfr::ClipRemap& r, float* out) {
+    for (int k = 0; k < 4; ++k) {
+        const double x = m[k * 4], y = m[k * 4 + 1], w = m[k * 4 + 3];
+        out[k * 4] = static_cast<float>(r.a * x + r.b * w);
+        out[k * 4 + 1] = static_cast<float>(r.c * y + r.d * w);
+        out[k * 4 + 2] = m[k * 4 + 2];
+        out[k * 4 + 3] = m[k * 4 + 3];
+    }
+}
+
+// `s` ((SV_Position x, y, device depth, 1) of the EYE's pixels -> anything) for the focus view's pixels: each focus
+// pixel taken to the eye pixel of the same scene point first (depth is the same in both), into `out` (may be `s`).
+inline void from_sv_depth_for_focus(const float* s, const simqvfr::ClipRemap& r, const float (&eyeRectMin)[2],
+                                    const float (&eyeSize)[2], const float (&focusRectMin)[2], const float (&focusSize)[2],
+                                    float* out) {
+    const double kx = eyeSize[0] / (r.a * focusSize[0]), ky = eyeSize[1] / (r.c * focusSize[1]);
+    const double ox = eyeRectMin[0] + eyeSize[0] / 2 * (1 - (1 + r.b) / r.a) - kx * focusRectMin[0];
+    const double oy = eyeRectMin[1] + eyeSize[1] / 2 * (1 - (1 - r.d) / r.c) - ky * focusRectMin[1];
+    for (int j = 0; j < 4; ++j) {
+        const double s0 = s[j], s1 = s[4 + j], s3 = s[12 + j];
+        out[j] = static_cast<float>(kx * s0);
+        out[4 + j] = static_cast<float>(ky * s1);
+        out[8 + j] = s[8 + j];
+        out[12 + j] = static_cast<float>(s3 + ox * s0 + oy * s1);
+    }
+}
+
 }  // namespace acc::focus_view

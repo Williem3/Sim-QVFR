@@ -95,6 +95,49 @@ struct ApiFocusConfig {
                                 // the focus view (acc_api_focus_mask_eye)
     bool traceInEye = true;     // passes tracing through the screen (reflections) work in the eye's screen
                                 // (acc_api_focus_trace_eye)
+    bool traceUpscale = true;   // ... and are not traced again for the focus views: the eye's image of such a pass is
+                                // resampled smoothly into the focus view's (acc_api_focus_trace_upscale). The eye is
+                                // the low-resolution periphery, and rays traced through it for a focus view several
+                                // times denser land in steps of an eye texel (streaks and blocks, 2026-11-23)
+    bool aoUpscale = true;      // the screen-space ambient occlusion pass (a full-screen draw into an 8-bit single-
+                                // channel target, reading the eye's HZB) the same way: the eye's image resampled
+                                // (acc_api_focus_ao_upscale). Drawn again it differed most along the focus view's
+                                // border (2026-11-23 19:21 dumps: 74-95% of points agree)
+    bool traceHybrid = true;    // ... and then the tracing pass IS drawn again, in the focus view's own screen (its own
+                                // depth pyramid: sharp, this frame's), over that resampled image: where its rays hit
+                                // inside the focus view its own reflection shows, where they leave it the eye's does
+                                // (acc_api_focus_trace_hybrid). The eye's image alone trailed behind a moving head at
+                                // the periphery's resolution (2026-11-23 20:17: gone with the eye's image off). The
+                                // filter's image for the focus view is then that hybrid image, unfiltered
+    bool hybridGameFilter = true;  // the hybrid image then goes through the GAME's own reflection filter, dispatched
+                                   // again for the focus view (its own history, at the focus view's size): the game's
+                                   // look. Off: the blur below in its place (acc_api_focus_hybrid_game_filter). That
+                                   // filter failed for the focus views before because its viewport's last pixel
+                                   // (X1+W-1, H-1 as integers) wasn't in the value map: with ACC's DLSS on the focus
+                                   // view was cut at the eye's 1039x834 (the hard-edged block of 2026-11-23 19:21)
+    unsigned reflectionBlur = 6;  // the hybrid image's grain taken out in place of the game's filter: a blur of this
+                                  // many focus pixels each way (0: none), kept on each surface by its depth (a
+                                  // surface's device depth is a plane across the screen: texels off that plane don't
+                                  // count). No history, so nothing trails (acc_api_focus_reflection_blur). The user,
+                                  // 2026-11-23: the hybrid "the most stable but ridiculously grainy"
+    bool bloomUpscale = true;   // without DLSS, the tone mapping pass's bloom for a focus view is the eye's bloom image
+                                // resampled (acc_api_focus_bloom_upscale): the bloom chain below quarter size has no
+                                // focus twins, so the focus chain mixed in the eye's small images pixel for pixel
+                                // (rows of lights that aren't there; the focus image far darker than the eye's)
+    bool filterFromTrace = false;  // the reflection filter's image for a focus view from the eye's UNFILTERED tracing
+                                   // image of this frame (no history in it: nothing can trail behind a moving head;
+                                   // grainier), not the eye's filtered one (acc_api_focus_filter_from_trace)
+    bool upscaleByDepth = true; // those resamples follow the focus view's own depth: each focus pixel takes the eye's
+                                // texels that lie on its surface (weighted by how close their depth is to its own),
+                                // so the eye's coarse edges don't show beside the focus view's sharp ones
+                                // (acc_api_focus_upscale_depth; 2026-11-23 19:51: a beam's AO outline beside the beam,
+                                // moving with the head; a shimmering shade around a rail)
+    bool toneEyeScreen = true;  // without DLSS, the eye-size tone mapping pass is drawn for a focus view over the whole
+                                // eye's screen (a viewport of the eye at the focus view's density, cut to the focus
+                                // view): its vignette is then the eye's at that place, not one across the focus view
+                                // (acc_api_focus_tone_eye_screen)
+    bool boxMatrices = true;    // a draw's own box -> clip and SV_Position -> box matrices (decals, AO volumes) taken
+                                // to the focus view (acc_api_focus_box_matrices)
     bool gaze = true;           // step 7, the focus box follows the gaze (acc_api_focus_gaze, with [quad] gaze)
     bool gazeSweep = false;     // diagnostics: a gaze that circles slowly, for runs with nobody in the headset
                                 // (acc_api_focus_gaze_sweep)
@@ -153,6 +196,18 @@ struct ApiFocusTotals {
     double lastLightRatio[2] = {0, 0};  // its focus/eye brightness
     unsigned long long batchedDraws = 0, batches = 0;
     unsigned long long rewriteHits = 0, rewriteMisses = 0, poolHits = 0;
+    unsigned long long aoResamples = 0, traceComputeResamples = 0;  // the AO pass; compute passes fed by a tracing pass
+    unsigned long long reflectionBlurs = 0;
+    unsigned long long traceHybrids = 0, filterCopies = 0, bloomResamples = 0;
+    unsigned long long filterFromTrace = 0;  // filter outputs taken from the unfiltered tracing image
+    unsigned long long poseChecks = 0;      // dump frames' pose checks (the focus depth against the eye's, moved about)
+    int lastPoseBest[2][2] = {};            // the last one's best offset per eye, eye pixels
+    unsigned long long depthResamples = 0;  // of all those, the ones done by depth
+    unsigned long long traceResamples = 0;  // tracing passes whose eye image was resampled into the focus view
+    unsigned long long toneEyeScreens = 0;  // eye-size tone passes drawn over the eye's screen for a focus view
+    unsigned long long dumpPasses = 0;  // per-eye passes compared on dump frames (Ctrl+Alt+D), and those marked
+    unsigned long long dumpPassesMarked = 0;
+    unsigned long long boxDraws = 0;    // per-eye draws whose own box matrices were taken to the focus view
     unsigned long long gridRemaps = 0;  // focus light grids made (UE's ForwardLightData grid, per eye and frame)  // parameter buffer rewrites cached, pooled  // step 8: two-eye re-issues recorded, lists executed
     int lastFlipLargest[2] = {0, 0};    // its flip check: the largest region of 16-pixel blocks flipped one way
     double lastFlipShare[2] = {0, 0};   // and the share of lit blocks flipped (0-1)
@@ -162,6 +217,11 @@ ApiFocusTotals api_focus_totals();
 // The API path composed by the layer (ApiFocusConfig::composed): each focus view `width` x `height` pixels for a box of
 // `boxX` x `boxY` of the eye's tangent span (any thread; taken at the next frame's start, every twin made again).
 void api_focus_set_layout(int width, int height, double boxX, double boxY);
+// Tests: a development switch flipped (1 the AO resample, 2 the reflections' resample, 3 the filter from the unfiltered
+// tracing image), as Ctrl+Alt+1 / 2 / 3 do in development builds.
+void api_focus_test_switch(int which);
+// Tests: the next frame is a dump frame (development builds: Ctrl+Alt+D).
+void api_focus_test_dump();
 // Tests: the composed path switched on after the start (a QVFR launch sets it through the adapter).
 void api_focus_test_set_composed(bool on);
 // Tests: eye `e`'s focus light grid as last made (2 uints a cell) and its sizes: focus cells x, y, depth slices, the focus
