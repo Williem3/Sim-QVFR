@@ -3873,8 +3873,10 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
                     continue;
                 const float* r = sh->second.floats.data();
                 if (is(r[0], W) && is(r[1], H) && r[2] == 0 && r[3] == 0 && is(r[4], W) && is(r[5], H) &&
-                    (std::fabs(r[6] - X) < 0.5f || std::fabs(r[6]) < 0.5f) && (std::fabs(r[7] - Y) < 0.5f || std::fabs(r[7]) < 0.5f) &&
-                    is(r[8], 1.0 / W) && is(r[9], 1.0 / H)) {
+                    // (the rectangle at the eye's own place: the right eye's DrawRectangle at 0 takes its offset in the
+                    // pixel shader, X1 in its parameters, so its UV rule here would move it twice: 2026-11-24 11:32, the
+                    // right focus view black when taken)
+                    std::fabs(r[6] - X) < 0.5f && std::fabs(r[7] - Y) < 0.5f && is(r[8], 1.0 / W) && is(r[9], 1.0 / H)) {
                     drawBox.rect = b;
                     drawBox.rectAt = 4;
                     drawBox.rectUv[0] = static_cast<float>(vw);
