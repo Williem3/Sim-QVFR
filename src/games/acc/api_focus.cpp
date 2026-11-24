@@ -301,10 +301,15 @@ bool accDlssRunning = false;  // ... and whether it evaluated in the frame befor
 // The mode the focus views are drawn at: the one asked for when our DLSS can upscale them (it runs: NGX started or not
 // tried yet, the inputs made) and ACC's own DLSS runs (its eyes' post chain then takes an output-size image; without
 // it the focus views are tone-mapped at their drawn size, so they're drawn at the size shown).
+bool acc_output_eye_size();
 int effective_focus_scale() {
     if (!config.dlaa || !config.dlaaEvaluate || wantScale >= 100 || !accDlssRunning)
         return 100;
     if (const FocusDlaaTotals t = focus_dlaa_totals(); t.featuresMade && !t.started)
+        return 100;
+    // ACC's DLSS output no taller than the eyes (periphery DLAA): the post chain is drawn again at the focus views' drawn
+    // size (the eye-size path), so they're shown at it. (Modes below DLAA there: not yet.)
+    if (acc_output_eye_size())
         return 100;
     return std::clamp(wantScale, 33, 100);
 }
@@ -587,6 +592,11 @@ ID3D11Buffer* twin_view(ID3D11Buffer* b) {
 // half size (3464x1392 targets, 1731x1391 per eye), and a half-size View taken for the left eye made its focus box
 // half size in some frames (2026-11-15 08:56).
 float eyeBuffer[2] = {0, 0};
+// ACC's DLSS writes an image no taller than the eyes' targets (periphery DLAA): its post chain runs at the eyes' size.
+bool acc_output_eye_size() {
+    const PeripheryDlaaEval ev = periphery_dlaa_last_eval();
+    return ev.sequence && ev.outputSize[1] && eyeBuffer[1] > 0 && ev.outputSize[1] <= eyeBuffer[1] + 0.5f;
+}
 
 struct TwinTexture {
     ComPtr<ID3D11Texture2D> texture;
@@ -2410,8 +2420,7 @@ void on_dispatch(ID3D11DeviceContext* c, UINT x, UINT y, UINT z) {
         if (u)
             u->Release();
     }
-    if (!acc_dlss_now())  // after ACC's DLSS: its post chain, not drawn again (the tone pass aside)
-        reissue_eye_dispatch(c, x, y, z);
+    reissue_eye_dispatch(c, x, y, z);
 }
 
 // ---- The re-issue --------------------------------------------------------------------------------------------------
@@ -4685,6 +4694,18 @@ bool past_scene(ID3D11View* v) {
 // R1 step 5: at the scene's end (the first pass at output resolution), each focus view's lit scene colour through
 // DLAA with its own history (focus_dlaa.h), from this frame's twins and focus Views. Log only so far: the output
 // stays in its own texture.
+unsigned dlssTwinLogged = 0;
+// A format's typeless family (copies need the same one).
+int typeless_family(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM:
+            return 1;
+        case DXGI_FORMAT_R11G11B10_FLOAT: return 2;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM: return 3;
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_FLOAT: return 4;
+        default: return 100 + static_cast<int>(f);
+    }
+}
 void run_focus_dlaa(ID3D11DeviceContext* context) {
     flush_batch(4);
     fs.dlaaDone = true;
@@ -4716,6 +4737,32 @@ void run_focus_dlaa(ID3D11DeviceContext* context) {
     if (focus_dlaa_run(device.Get(), context, f)) {
         ++totals.dlaaRuns;
         ++windowDlaaRuns;
+        // Periphery DLAA: ACC's post chain reads its DLSS output at the eyes' size and is drawn again from the twins, so
+        // that output's twin takes each focus view's DLAA image (NGX's own writes to it aren't draws we see).
+        if (acc_output_eye_size() && outW == focusW && outH == focusH) {
+            const PeripheryDlaaEval ev = periphery_dlaa_last_eval();
+            if (ID3D11Texture2D* twin = twin_texture(static_cast<ID3D11Resource*>(ev.output))) {
+                D3D11_TEXTURE2D_DESC td{};
+                twin->GetDesc(&td);
+                for (int e = 0; e < 2; ++e)
+                    if (ID3D11Texture2D* out = focus_dlaa_output(e)) {
+                        D3D11_TEXTURE2D_DESC od{};
+                        out->GetDesc(&od);
+                        const D3D11_BOX box = {0, 0, 0, static_cast<UINT>(focusW), static_cast<UINT>(focusH), 1};
+                        if (od.Format == td.Format || typeless_family(od.Format) == typeless_family(td.Format))
+                            context->CopySubresourceRegion(twin, 0, static_cast<UINT>(focus_x0(e)), 0, 0, out, 0, &box);
+                        else if (dlssTwinLogged++ < 2)
+                            simqvfr::logf("acc api focus: ACC's DLSS output twin (format %d) can't take the focus DLAA "
+                                          "image (format %d)", static_cast<int>(td.Format), static_cast<int>(od.Format));
+                    }
+                if (dlssTwinLogged == 0) {
+                    dlssTwinLogged = 1;
+                    simqvfr::logf("acc api focus: periphery DLAA: ACC's DLSS output %ux%u is the eyes' size; its post chain "
+                                  "drawn again for the focus views from a twin %ux%u holding their DLAA images",
+                                  ev.outputSize[0], ev.outputSize[1], td.Width, td.Height);
+                }
+            }
+        }
     }
     if (dumpNow) {  // what DLAA took and gave (development builds: Ctrl+Alt+D)
         dump_texture(frameColourTwin.Get(), "focus-colour");
@@ -5203,22 +5250,14 @@ void compose_gate(int e, const D3D11_VIEWPORT& gvp, ID3D11Texture2D* eyeFinal) {
 
 // An eye's whole-output pass (the tone mapper)? Its eye, or -1.
 int output_pass_eye(const D3D11_VIEWPORT& vp, ID3D11RenderTargetView* rtv, D3D11_TEXTURE2D_DESC& target) {
-    // After ACC's DLSS this frame the output may be the eyes' own size (periphery DLAA): a pass at least an eye's height.
-    const bool dlss = acc_dlss_now();
-    const float minHeight = dlss ? std::max(64.0f, eyes[0].eyeSize[1] - 0.5f) : eyeBuffer[1] + 0.5f;
-    if (!rtv || vp.Height < minHeight || std::fabs(vp.TopLeftY) > 0.5f)
+    // (Output no taller than the eyes, as at periphery DLAA: the eye-size path, reissue_eye_draw's tone pass.)
+    if (!rtv || vp.Height <= eyeBuffer[1] || std::fabs(vp.TopLeftY) > 0.5f)
         return -1;
     ComPtr<ID3D11Resource> hold;
     ID3D11Texture2D* t = texture_of(rtv, hold);
     if (!t)
         return -1;
     t->GetDesc(&target);
-    if (dlss) {  // the eyes' layout with UE's gap (DLSS off, 2026-11-23: 1557x1250 at 0,0 and 1560,0 of 3120x1252)
-        if (target.Width + 0.5f < 2 * vp.Width || target.Width > 2 * vp.Width + 16.5f || vp.Height > target.Height + 0.5f ||
-            target.Height - vp.Height > 16.5f)
-            return -1;
-        return vp.TopLeftX < 0.5f ? 0 : vp.TopLeftX + 0.5f >= vp.Width && vp.TopLeftX + vp.Width <= target.Width + 0.5f ? 1 : -1;
-    }
     if (std::fabs(2 * vp.Width - target.Width) > 0.5f || std::fabs(vp.Height - target.Height) > 0.5f)
         return -1;
     return vp.TopLeftX < 0.5f ? 0 : std::fabs(vp.TopLeftX - vp.Width) < 0.5f ? 1 : -1;
@@ -6298,7 +6337,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
             }
         }
     }
-    if (!pair && !acc_dlss_now() && reissue_eye_draw(context, call, rtvs, rtTop, dsv)) {
+    if (!pair && reissue_eye_draw(context, call, rtvs, rtTop, dsv)) {
         done();
         return;
     }
