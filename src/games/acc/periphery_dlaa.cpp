@@ -26,7 +26,7 @@ thread_local int evalDepth = 0;
 std::atomic<uint64_t> sequenceNow{0};
 std::atomic<unsigned> featureOut[2];  // the last feature ACC made: its output size
 SRWLOCK evalLock = SRWLOCK_INIT;
-PeripheryDlaaEval lastEval;
+PeripheryDlaaEval lastEval, prevEval;
 
 }  // namespace
 
@@ -35,6 +35,13 @@ PeripheryDlaaOwnScope::~PeripheryDlaaOwnScope() { --ownDepth; }
 
 uint64_t periphery_dlaa_sequence() { return sequenceNow.load(std::memory_order_relaxed); }
 bool periphery_dlaa_in_eval() { return evalDepth > 0; }
+
+void periphery_dlaa_last_two(PeripheryDlaaEval (&two)[2]) {
+    AcquireSRWLockShared(&evalLock);
+    two[0] = prevEval;
+    two[1] = lastEval;
+    ReleaseSRWLockShared(&evalLock);
+}
 
 PeripheryDlaaEval periphery_dlaa_last_eval() {
     AcquireSRWLockShared(&evalLock);
@@ -219,18 +226,25 @@ NVSDK_NGX_Result evaluateHook(ID3D11DeviceContext* c, const NVSDK_NGX_Handle* h,
             }
         };
         size_of(out, e.outputSize);
+        e.outBase[0] = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X);
+        e.outBase[1] = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y);
+        e.colourBase[0] = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X);
+        e.colourBase[1] = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y);
         e.eyeOutput[0] = featureOut[0].load();
         e.eyeOutput[1] = featureOut[1].load();
         unsigned colourSize[2] = {};
         size_of(colour, colourSize);
         AcquireSRWLockExclusive(&evalLock);
+        prevEval = lastEval;
         lastEval = e;
         ReleaseSRWLockExclusive(&evalLock);
         sequenceNow.store(e.sequence, std::memory_order_relaxed);
         if (e.sequence <= 8 || e.sequence % 1800 == 0)
-            simqvfr::logf("acc periphery dlaa: ACC's DLSS evaluation %llu: colour %ux%u (render region %ux%u) -> output %ux%u",
-                          static_cast<unsigned long long>(e.sequence), colourSize[0], colourSize[1], e.render[0], e.render[1],
-                          e.outputSize[0], e.outputSize[1]);
+            simqvfr::logf("acc periphery dlaa: ACC's DLSS evaluation %llu: colour %p %ux%u (render region %ux%u at %u,%u) -> "
+                          "output %p %ux%u at %u,%u",
+                          static_cast<unsigned long long>(e.sequence), colour, colourSize[0], colourSize[1], e.render[0],
+                          e.render[1], e.colourBase[0], e.colourBase[1], out, e.outputSize[0], e.outputSize[1], e.outBase[0],
+                          e.outBase[1]);
     }
     ++evalDepth;  // NGX's own Direct3D calls while it runs (api_focus.cpp leaves them alone)
     const NVSDK_NGX_Result r = evaluateOriginal(c, h, bag, progress);

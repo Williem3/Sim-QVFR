@@ -34,8 +34,11 @@ struct PeripheryDlaaEval {
     void* colour = nullptr;
     unsigned render[2] = {}, outputSize[2] = {};
     unsigned eyeOutput[2] = {};  // each view's output (its feature's OutWidth x OutHeight; the texture may hold two)
+    unsigned outBase[2] = {}, colourBase[2] = {};  // its output and colour subrects' corners
 };
 PeripheryDlaaEval periphery_dlaa_last_eval();
+// The two latest evaluations, older first (one per eye a frame): `two[i].sequence` 0 where none.
+void periphery_dlaa_last_two(PeripheryDlaaEval (&two)[2]);
 uint64_t periphery_dlaa_sequence();  // the same count, cheaply
 // On this thread, inside one of ACC's DLSS evaluations: the Direct3D calls seen now are NGX's own, not ACC's.
 bool periphery_dlaa_in_eval();

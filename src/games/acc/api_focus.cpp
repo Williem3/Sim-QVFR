@@ -4773,12 +4773,23 @@ void run_focus_dlaa(ID3D11DeviceContext* context) {
         // Periphery DLAA: ACC's post chain reads its DLSS output at the eyes' size and is drawn again from the twins, so
         // that output's twin takes each focus view's DLAA image (NGX's own writes to it aren't draws we see).
         if (acc_output_eye_size() && outW == focusW && outH == focusH) {
-            const PeripheryDlaaEval ev = periphery_dlaa_last_eval();
-            if (ID3D11Texture2D* twin = twin_texture(static_cast<ID3D11Resource*>(ev.output))) {
+            // Each eye's own evaluation's output (the right eye's subrect at x > 0 of the same texture, or a texture of
+            // its own; the right focus view showed bloom alone when only the last output's twin was filled, 11:58).
+            PeripheryDlaaEval two[2];
+            periphery_dlaa_last_two(two);
+            for (int k = 0; k < 2; ++k) {
+                const PeripheryDlaaEval& ev = two[k];
+                if (!ev.sequence)
+                    continue;
+                const bool shared = two[0].output == two[1].output;
+                const int eyeOf = shared ? (ev.outBase[0] > 0 ? 1 : 0) : k;
+                ID3D11Texture2D* twin = twin_texture(static_cast<ID3D11Resource*>(ev.output));
+                if (!twin)
+                    continue;
                 D3D11_TEXTURE2D_DESC td{};
                 twin->GetDesc(&td);
                 for (int e = 0; e < 2; ++e)
-                    if (ID3D11Texture2D* out = focus_dlaa_output(e)) {
+                    if (ID3D11Texture2D* out = shared || e == eyeOf ? focus_dlaa_output(e) : nullptr) {
                         D3D11_TEXTURE2D_DESC od{};
                         out->GetDesc(&od);
                         const D3D11_BOX box = {0, 0, 0, static_cast<UINT>(focusW), static_cast<UINT>(focusH), 1};
@@ -4788,12 +4799,17 @@ void run_focus_dlaa(ID3D11DeviceContext* context) {
                             simqvfr::logf("acc api focus: ACC's DLSS output twin (format %d) can't take the focus DLAA "
                                           "image (format %d)", static_cast<int>(td.Format), static_cast<int>(od.Format));
                     }
-                if (dlssTwinLogged == 0) {
-                    dlssTwinLogged = 1;
-                    simqvfr::logf("acc api focus: periphery DLAA: ACC's DLSS output %ux%u is the eyes' size; its post chain "
-                                  "drawn again for the focus views from a twin %ux%u holding their DLAA images",
-                                  ev.outputSize[0], ev.outputSize[1], td.Width, td.Height);
+                if (dlssTwinLogged < 2) {
+                    ++dlssTwinLogged;
+                    simqvfr::logf("acc api focus: periphery DLAA: ACC's DLSS output %p %ux%u (at %u,%u; %s) is the eyes' size; "
+                                  "its post chain drawn again for the focus views from a twin %ux%u holding %s",
+                                  ev.output, ev.outputSize[0], ev.outputSize[1], ev.outBase[0], ev.outBase[1],
+                                  shared ? "both eyes in one texture" : "a texture per eye", td.Width, td.Height,
+                                  shared ? "both focus views' DLAA images" : (eyeOf ? "the right focus view's DLAA image"
+                                                                                     : "the left focus view's DLAA image"));
                 }
+                if (shared)
+                    break;  // both copied into the one twin
             }
         }
     }
