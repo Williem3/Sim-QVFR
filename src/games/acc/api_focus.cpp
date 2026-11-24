@@ -2652,6 +2652,11 @@ struct RewriteOps {
     LightGrid grid;                                   // the buffer holds ForwardLightData's grid (patched in `sets`)
 };
 LightGrid drawGrid;  // the draw being made again binds a light grid's parameters (focus_cb sets it)
+// The grid each game parameter buffer held when last rewritten for an eye: a buffer rewritten earlier in the frame for
+// that eye is bound again as it was (focus_cb's early return), and its grid must come with it (2026-11-24 14:35: the
+// right eye's reflection environment pass found "no grid in its parameters" and kept the eye's grid; its pit-wall posts
+// lit as in no other view).
+std::unordered_map<ID3D11Buffer*, LightGrid> cbGrids[2];
 unsigned gridLogged = 0;
 
 // ForwardLightData's grid in `src` (eye `e`'s, as the game wrote it: NumGridCells at .w of one vector, CulledGridSize
@@ -3184,6 +3189,9 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
     if (t.generation == s->second.generation && t.frame == now && t.eye == eye && t.toClipAt == toClipAt &&
         t.fromSvAt == fromSvAt && t.rectAt == rectAt) {
         rewritten = t.rewritten;
+        if (eye == 0 || eye == 1)
+            if (const auto g = cbGrids[eye].find(b); g != cbGrids[eye].end() && g->second.found)
+                drawGrid = g->second;
         return t.rewritten ? t.buffer.Get() : b;
     }
     t.generation = s->second.generation;
@@ -3210,6 +3218,8 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
         ++totals.rewriteHits;
         if (hit->second.grid.found)
             drawGrid = hit->second.grid;
+        if (eye == 0 || eye == 1)
+            cbGrids[eye][b] = hit->second.grid;
         for (const auto& [i, bits] : hit->second.sets)
             std::memcpy(&cbScratch[i], &bits, 4);
         for (const uint32_t i : hit->second.screens) {
@@ -3282,8 +3292,12 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
         }
     }
     // UE's light grid in it: the focus view's cells (after the value map, which leaves these integers alone).
+    if (eye == 0 || eye == 1)
+        cbGrids[eye][b] = LightGrid{};
     if (patch_light_grid(src, cbScratch, eye, ops.grid)) {
         drawGrid = ops.grid;
+        if (eye == 0 || eye == 1)
+            cbGrids[eye][b] = ops.grid;
         ++changed;
         static unsigned foundLogged = 0;
         if (foundLogged++ < 2)
