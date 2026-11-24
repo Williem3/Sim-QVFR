@@ -3686,9 +3686,16 @@ void resample_bloom(int e, ID3D11ShaderResourceView* game, ID3D11ShaderResourceV
     if (!trace_mapping(e, m, src, dst))
         return;
     const EyeFocus& ef = eyes[e];
-    src = {static_cast<int>(halved(ef.eyeRectMin[0], 1)), 0, static_cast<int>(halved(ef.eyeSize[0], 1)),
+    // At periphery DLAA ACC's post chain works per eye in textures of its own, the right eye's at the corner too
+    // (2026-11-24 12:36 dump: the right eye's bloom at 0 of its 1560x626 texture, and its tone pass reading the twin's
+    // left slot): then the right eye's bloom is read and written at the corner.
+    PeripheryDlaaEval two[2];
+    periphery_dlaa_last_two(two);
+    const bool corner = e == 1 && acc_output_eye_size() && two[0].sequence && two[0].output != two[1].output;
+    src = {corner ? 0 : static_cast<int>(halved(ef.eyeRectMin[0], 1)), 0, static_cast<int>(halved(ef.eyeSize[0], 1)),
            static_cast<int>(halved(ef.eyeSize[1], 1))};
-    dst = {static_cast<int>(halved(focus_x0(e), 1)), 0, static_cast<int>(halved(focusW, 1)), static_cast<int>(halved(focusH, 1))};
+    dst = {corner ? 0 : static_cast<int>(halved(focus_x0(e), 1)), 0, static_cast<int>(halved(focusW, 1)),
+           static_cast<int>(halved(focusH, 1))};
     if (!traceResample.resample_target(gt.Get(), src, tt.Get(), dst, m))
         return;
     ++totals.bloomResamples;
