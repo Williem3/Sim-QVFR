@@ -2726,13 +2726,21 @@ ID3D11ShaderResourceView* focus_grid_srv(ID3D11ShaderResourceView* eyeGrid, int 
     if (vd.ViewDimension != D3D11_SRV_DIMENSION_BUFFER && vd.ViewDimension != D3D11_SRV_DIMENSION_BUFFEREX)
         return nullptr;
     const UINT elements = vd.ViewDimension == D3D11_SRV_DIMENSION_BUFFER ? vd.Buffer.NumElements : vd.BufferEx.NumElements;
-    if (elements != g.eye[0] * g.eye[1] * g.eye[2] * 2)
-        return nullptr;
     UINT bytes = 0;
     switch (vd.Format) {
         case DXGI_FORMAT_R32_UINT: bytes = 4; break;
         case DXGI_FORMAT_R16_UINT: bytes = 2; break;
-        default: return nullptr;
+        default: break;
+    }
+    // Diagnostics: a grid found in the parameters but its buffer not taken (the focus views then index the eye's grid
+    // with their own pixels: the wrong cells; 2026-11-24 13:30, the pit-wall posts lit white in the focus views)
+    if (elements != g.eye[0] * g.eye[1] * g.eye[2] * 2 || !bytes) {
+        static unsigned refusedLogged = 0;
+        if (refusedLogged++ < 4)
+            simqvfr::logf("acc api focus: eye %d's light grid %ux%ux%u found in the parameters, but the bound buffer view has "
+                          "%u elements (format %d), not %u: the eye's grid stays", e, g.eye[0], g.eye[1], g.eye[2], elements,
+                          static_cast<int>(vd.Format), g.eye[0] * g.eye[1] * g.eye[2] * 2);
+        return nullptr;
     }
     ComPtr<ID3D11Resource> res;
     eyeGrid->GetResource(&res);
@@ -3213,6 +3221,11 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
     if (patch_light_grid(src, cbScratch, eye, ops.grid)) {
         drawGrid = ops.grid;
         ++changed;
+        static unsigned foundLogged = 0;
+        if (foundLogged++ < 2)
+            simqvfr::logf("acc api focus: eye %d: a light grid %ux%ux%u (cells of %u px) in a parameter buffer; the focus "
+                          "view's %ux%u (cells of %u px)", eye, ops.grid.eye[0], ops.grid.eye[1], ops.grid.eye[2],
+                          1u << ops.grid.shift, ops.grid.focus[0], ops.grid.focus[1], 1u << ops.grid.focusShift);
     }
     // What it set, for the next buffer with this content (the screen rules' spans aside: they follow the box).
     {
