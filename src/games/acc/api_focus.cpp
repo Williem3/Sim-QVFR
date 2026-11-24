@@ -6133,19 +6133,8 @@ void new_frame_if_needed() {
     }
     if (postRebuildPending) {
         postRebuildPending = false;
-        simqvfr::log_line("acc api focus: the first frame drawn at a mode below DLAA: every focus twin, parameter rewrite and "
-                          "our DLSS feature made again once");
+        simqvfr::log_line("acc api focus: the first frame drawn at a mode below DLAA: every focus twin made again once");
         outputSizeChanged = true;
-        // as a mode change does it: the value maps and every rewrite worked out with them, and our DLSS features
-        // (14:56 / 15:01: twins alone made again, the block stayed; a mode change cleared it)
-        valueMap = ValueMap{};
-        otherPhase.valueMap = ValueMap{};
-        rewriteCache.clear();
-        cbPool.clear();
-        twinCbs.clear();
-        cbGrids[0].clear();
-        cbGrids[1].clear();
-        focus_dlaa_stop(device.Get());
     }
     if (focusW && config.composed && effective_focus_scale() != focusScale) {
         simqvfr::logf("acc api focus: the focus views' DLSS mode %d%% -> %d%% (from the next frames)", focusScale,
