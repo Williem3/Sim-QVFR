@@ -81,6 +81,7 @@ const char* const kAbGroupName[kAbGroups] = {"ON", "without the scene draws", "w
                                              "without any draw, upload or bind (clears kept)",
                                              "interleaved (the two-eye draws not batched)"};
 void flush_batch(int why);               // the batched two-eye draws executed (why: kFlushWhy)
+bool postPhase = false;                  // ACC's post chain's twins swapped in (swap_phase)
 bool batch_reads(ID3D11Resource* r);     // a batched draw reads it as the game's own
 bool ab_no_targets();     // this frame leaves out our target switches (render targets, depth, UAVs)
 bool ab_no_binds();       // and every other bind of ours
@@ -307,10 +308,7 @@ int effective_focus_scale() {
         return 100;
     if (const FocusDlaaTotals t = focus_dlaa_totals(); t.featuresMade && !t.started)
         return 100;
-    // ACC's DLSS output no taller than the eyes (periphery DLAA): the post chain is drawn again at the focus views' drawn
-    // size (the eye-size path), so they're shown at it. (Modes below DLAA there: not yet.)
-    if (acc_output_eye_size())
-        return 100;
+
     return std::clamp(wantScale, 33, 100);
 }
 // ACC's own DLSS has evaluated in this frame (periphery_dlaa.h): its post chain follows.
@@ -570,7 +568,7 @@ ID3D11Buffer* twin_view(ID3D11Buffer* b) {
     scratch[kWidthShare * 4 + 1] = static_cast<float>(2.0 * focusW / pair_width());
     patch_fog_factors(s->second.floats.data(), scratch.data(), scratch.size());
     if (const float* size = vec(s->second.floats, fv::kViewSizeAndInvSize);
-        std::fabs(size[0] - ef->eyeSize[0]) < 0.5f && std::fabs(size[1] - ef->eyeSize[1]) < 0.5f) {
+        !postPhase && std::fabs(size[0] - ef->eyeSize[0]) < 0.5f && std::fabs(size[1] - ef->eyeSize[1]) < 0.5f) {
         std::memcpy(ef->focusClipToPrevClip, scratch.data() + fv::kClipToPrevClip * 4, sizeof(ef->focusClipToPrevClip));
         std::memcpy(ef->focusJitter, scratch.data() + fv::kTemporalAAJitter * 4, sizeof(ef->focusJitter));
         ef->viewRemap = fv::view_remap(s->second.floats.data(), scratch.data());
@@ -2953,6 +2951,68 @@ struct EyeLayoutView {
 std::unordered_map<ID3D11Buffer*, EyeLayoutView> eyeLayoutViews;
 std::vector<float> eyeLayoutScratch;
 
+// The focus views' DLSS below DLAA on the eye-size path (periphery DLAA, or ACC without DLSS upscaling): the scene is
+// drawn into twins at the drawn size (focusW x focusH), our DLSS upscales each view to the shown size (outW x outH), and
+// ACC's post chain after its own DLSS is drawn again into twins at the shown size. Every twin, View twin, parameter
+// rewrite and the value map depend on the size, so the post chain has its own set, swapped in for it ("the post
+// phase", from our DLSS run to the frame's end), with focusW x focusH the shown size while it lasts.
+struct PhaseSet {
+    std::unordered_map<ID3D11Resource*, TwinTexture> twinTextures;
+    std::unordered_map<ID3D11Resource*, int> mipTwinEye;
+    std::unordered_map<ID3D11RenderTargetView*, ViewTwin<ID3D11RenderTargetView>> rtvTwins;
+    std::unordered_map<ID3D11DepthStencilView*, ViewTwin<ID3D11DepthStencilView>> dsvTwins;
+    std::unordered_map<ID3D11ShaderResourceView*, ViewTwin<ID3D11ShaderResourceView>> srvTwins;
+    std::unordered_map<ID3D11UnorderedAccessView*, ViewTwin<ID3D11UnorderedAccessView>> uavTwins;
+    std::unordered_map<ID3D11Buffer*, TwinView> twinViews;
+    std::unordered_map<ID3D11Buffer*, TwinView*> twinViewOf;
+    std::unordered_map<ID3D11Buffer*, EyeLayoutView> eyeLayoutViews;
+    std::unordered_map<ID3D11Buffer*, TwinCb> twinCbs;
+    ValueMap valueMap;
+    int w = 0, h = 0;
+} otherPhase;
+unsigned postPhaseLogged = 0;
+
+void swap_phase() {
+    flush_batch(4);  // recorded draws hold the views being swapped
+    std::swap(twinTextures, otherPhase.twinTextures);
+    std::swap(mipTwinEye, otherPhase.mipTwinEye);
+    std::swap(rtvTwins, otherPhase.rtvTwins);
+    std::swap(dsvTwins, otherPhase.dsvTwins);
+    std::swap(srvTwins, otherPhase.srvTwins);
+    std::swap(uavTwins, otherPhase.uavTwins);
+    std::swap(twinViews, otherPhase.twinViews);
+    std::swap(twinViewOf, otherPhase.twinViewOf);
+    std::swap(eyeLayoutViews, otherPhase.eyeLayoutViews);
+    std::swap(twinCbs, otherPhase.twinCbs);
+    std::swap(valueMap, otherPhase.valueMap);
+    std::swap(focusW, otherPhase.w);
+    std::swap(focusH, otherPhase.h);
+    postPhase = !postPhase;
+}
+
+// Into the post phase (our DLSS has run this frame), when the views are shown larger than drawn.
+void enter_post_phase() {
+    if (postPhase || !config.composed || outW == focusW && outH == focusH || !acc_output_eye_size())
+        return;
+    otherPhase.w = outW;
+    otherPhase.h = outH;
+    swap_phase();
+    if (postPhaseLogged++ < 2)
+        simqvfr::logf("acc api focus: the focus views drawn at %dx%d, upscaled to %dx%d by our DLSS; ACC's post chain "
+                      "drawn again for them at %dx%d", otherPhase.w, otherPhase.h, focusW, focusH, focusW, focusH);
+}
+
+// Back to the scene's set (a frame's start, before anything else).
+void leave_post_phase() {
+    if (postPhase)
+        swap_phase();
+}
+
+// Every twin of both sets gone (a new layout, the session's end).
+void clear_post_set() {
+    otherPhase = PhaseSet{};
+}
+
 ID3D11Buffer* eye_layout_view(ID3D11Buffer* b, int e) {
     const auto s = shadows.find(b);
     if (s == shadows.end() || !looks_like_view(s->second.floats) || (e != 0 && e != 1) || !eyes[e].valid)
@@ -4875,6 +4935,7 @@ void run_focus_dlaa(ID3D11DeviceContext* context) {
     if (focus_dlaa_run(device.Get(), context, f)) {
         ++totals.dlaaRuns;
         ++windowDlaaRuns;
+        enter_post_phase();  // ACC's post chain at the shown size from here (modes below DLAA)
         copy_dlaa_into_outputs(context);
         // Periphery DLAA: ACC's post chain reads its DLSS output at the eyes' size and is drawn again from the twins, so
         // that output's twin takes each focus view's DLAA image (NGX's own writes to it aren't draws we see).
@@ -5897,6 +5958,7 @@ void new_frame_if_needed() {
     if (fs.frame == f)
         return;
     flush_batch(5);
+    leave_post_phase();  // the scene's twins again
     previousPrepass = fs.prepass;
     previousBase = fs.base;
     previousVelocity = fs.velocity;
@@ -5940,6 +6002,7 @@ void new_frame_if_needed() {
     if (outputSizeChanged) {
         outputSizeChanged = false;
         outW = outH = 0;
+        clear_post_set();
         for (EyeFocus& ef : eyes)
             ef = EyeFocus{};
         focusW = focusH = 0;
@@ -6605,6 +6668,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
                 for (EyeFocus& ef : eyes)
                     ef = EyeFocus{};  // this frame's boxes again, from the eye pair's own Views
                 focusW = focusH = outW = outH = 0;  // and the focus size from them; twins made for a smaller pair go
+                clear_post_set();
                 clear_twin_views();
                 rtvTwins.clear();
                 dsvTwins.clear();
@@ -7270,6 +7334,8 @@ void api_focus_stop() {
     hooks::uninstall();
     std::lock_guard guard(mutex);
     batch = Batch{};  // not executed: the session ends (and this may not be the game's thread)
+    leave_post_phase();
+    clear_post_set();
     twinViews.clear();
     twinViewOf.clear();
     rtvTwins.clear();
