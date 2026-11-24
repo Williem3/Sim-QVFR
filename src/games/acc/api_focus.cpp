@@ -4014,6 +4014,35 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
     }
     if (bindTargets)
         context->OMSetRenderTargets(static_cast<UINT>(rtTop), rtvs, dsv);
+    if (toneLike && dumpNow) {  // development: the tone pass's inputs as the focus view's redraw read them
+        std::string list;
+        for (int i = 0; i < kSrvSlots; ++i) {
+            if (!srvs[i])
+                continue;
+            ComPtr<ID3D11Resource> gr;
+            srvs[i]->GetResource(&gr);
+            D3D11_RESOURCE_DIMENSION dim{};
+            gr->GetType(&dim);
+            char one[96];
+            if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+                D3D11_TEXTURE2D_DESC gd{};
+                static_cast<ID3D11Texture2D*>(gr.Get())->GetDesc(&gd);
+                std::snprintf(one, sizeof(one), " t%d %ux%u f%d%s;", i, gd.Width, gd.Height, static_cast<int>(gd.Format),
+                              srvTwin[i] != srvs[i] ? " twin" : "");
+                if (srvTwin[i] != srvs[i]) {
+                    ComPtr<ID3D11Resource> tr;
+                    srvTwin[i]->GetResource(&tr);
+                    dump_texture(static_cast<ID3D11Texture2D*>(tr.Get()),
+                                 "tone-" + std::to_string(e) + "-t" + std::to_string(i) + "-twin");
+                }
+                dump_texture(static_cast<ID3D11Texture2D*>(gr.Get()), "tone-" + std::to_string(e) + "-t" + std::to_string(i));
+            } else {
+                std::snprintf(one, sizeof(one), " t%d dim %d;", i, static_cast<int>(dim));
+            }
+            list += one;
+        }
+        simqvfr::logf("acc api focus: dump: eye %d's tone pass inputs:%s", e, list.c_str());
+    }
     if (toneLike) {  // the focus view's final image when the layer composes
         static unsigned toneDraws[2] = {0, 0};
         if (toneDraws[e]++ < 4 || fs.frame % 600 == 0)
