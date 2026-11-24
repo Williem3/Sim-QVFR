@@ -2032,6 +2032,7 @@ void flip_switch(int which) {
 }
 bool past_scene(ID3D11View* v);
 void run_focus_dlaa(ID3D11DeviceContext* context);
+void copy_dlaa_into_outputs(ID3D11DeviceContext* context);
 ID3D11Texture2D* texture_of(ID3D11View* v, ComPtr<ID3D11Resource>& hold);
 int eye_of_viewport(const D3D11_VIEWPORT& vp, bool& half);
 double halved(double v, int level);
@@ -2405,6 +2406,7 @@ void on_dispatch(ID3D11DeviceContext* c, UINT x, UINT y, UINT z) {
     flush_batch(3);
     if (fs.abOff)
         return;
+    copy_dlaa_into_outputs(c);  // after ACC's DLSS for the right eye
     census_record(c, x || y || z ? "CS" : "CSind", x, y, z, true);
     if ((!fs.dlaaDone || fs.gateDue) && config.dlaa && fs.base > 0 && fs.eyeDraws + fs.eyeDispatches >= 2) {
         ID3D11UnorderedAccessView* u = nullptr;
@@ -3883,15 +3885,17 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
                     continue;
                 const float* r = sh->second.floats.data();
                 if (is(r[0], W) && is(r[1], H) && r[2] == 0 && r[3] == 0 && is(r[4], W) && is(r[5], H) &&
-                    // (the rectangle at the eye's own place: the right eye's DrawRectangle at 0 takes its offset in the
-                    // pixel shader, X1 in its parameters, so its UV rule here would move it twice: 2026-11-24 11:32, the
-                    // right focus view black when taken)
-                    std::fabs(r[6] - X) < 0.5f && std::fabs(r[7] - Y) < 0.5f && is(r[8], 1.0 / W) && is(r[9], 1.0 / H)) {
+                    // The rectangle at the eye's own place, or at 0 with the right eye's offset added in the pixel shader
+                    // (X1 in its parameters, mapped to the focus pair's by the value map): then the UV rule leaves the
+                    // offset out, or the right eye's colour is read past its slot (2026-11-24 11:32 / 12:04)
+                    (std::fabs(r[6] - X) < 0.5f || std::fabs(r[6]) < 0.5f) && (std::fabs(r[7] - Y) < 0.5f || std::fabs(r[7]) < 0.5f) &&
+                    is(r[8], 1.0 / W) && is(r[9], 1.0 / H)) {
+                    const bool placed = std::fabs(r[6] - X) < 0.5f;
                     drawBox.rect = b;
                     drawBox.rectAt = 4;
                     drawBox.rectUv[0] = static_cast<float>(vw);
                     drawBox.rectUv[1] = static_cast<float>(vh);
-                    drawBox.rectUv[2] = static_cast<float>(focus_x0(e) - left);
+                    drawBox.rectUv[2] = static_cast<float>((placed ? focus_x0(e) : 0) - left);
                     drawBox.rectUv[3] = static_cast<float>(-top);
                     eyeScreenView[0] = focus_x0(e) - left;
                     eyeScreenView[1] = -top;
@@ -4727,7 +4731,6 @@ bool past_scene(ID3D11View* v) {
 // R1 step 5: at the scene's end (the first pass at output resolution), each focus view's lit scene colour through
 // DLAA with its own history (focus_dlaa.h), from this frame's twins and focus Views. Log only so far: the output
 // stays in its own texture.
-unsigned dlssTwinLogged = 0;
 // A format's typeless family (copies need the same one).
 int typeless_family(DXGI_FORMAT f) {
     switch (f) {
@@ -4738,6 +4741,49 @@ int typeless_family(DXGI_FORMAT f) {
         case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_FLOAT: return 4;
         default: return 100 + static_cast<int>(f);
     }
+}
+unsigned dlssTwinLogged = 0;
+uint64_t dlaaCopiedSeq = 0;  // ACC's last DLSS evaluation whose output twin got its focus view's DLAA image
+// Periphery DLAA: ACC evaluates DLSS once per eye (its colour subrect at 0 or at the right eye's x), each into a texture
+// of its own from a pool (2026-11-24 12:04: the textures change from frame to frame), and its post chain reads that
+// texture, drawn again from its twin: each new evaluation's output twin takes its eye's focus DLAA image, once our
+// DLAA has run this frame. Called from the observers (the evaluation itself is inside NGX).
+void copy_dlaa_into_outputs(ID3D11DeviceContext* context) {
+    if (!fs.dlaaDone || !acc_output_eye_size() || outW != focusW || outH != focusH)
+        return;
+    const uint64_t seq = periphery_dlaa_sequence();
+    if (seq == dlaaCopiedSeq)
+        return;
+    PeripheryDlaaEval two[2];
+    periphery_dlaa_last_two(two);
+    for (const PeripheryDlaaEval& ev : two) {
+        if (!ev.sequence || ev.sequence <= dlaaCopiedSeq || ev.sequence <= accEvalSeen)
+            continue;  // copied already, or of an earlier frame
+        const int e = ev.colourBase[0] > 0 ? 1 : 0;
+        ID3D11Texture2D* out = focus_dlaa_output(e);
+        ID3D11Texture2D* twin = twin_texture(static_cast<ID3D11Resource*>(ev.output));
+        if (!out || !twin)
+            continue;
+        D3D11_TEXTURE2D_DESC td{}, od{};
+        twin->GetDesc(&td);
+        out->GetDesc(&od);
+        if (typeless_family(od.Format) != typeless_family(td.Format)) {
+            if (dlssTwinLogged++ < 2)
+                simqvfr::logf("acc api focus: ACC's DLSS output twin (format %d) can't take the focus DLAA image (format %d)",
+                              static_cast<int>(td.Format), static_cast<int>(od.Format));
+            continue;
+        }
+        const D3D11_BOX box = {0, 0, 0, static_cast<UINT>(focusW), static_cast<UINT>(focusH), 1};
+        context->CopySubresourceRegion(twin, 0, static_cast<UINT>(focus_x0(e)), 0, 0, out, 0, &box);
+        if (dlssTwinLogged < 4) {
+            ++dlssTwinLogged;
+            simqvfr::logf("acc api focus: periphery DLAA: eye %d's DLSS evaluation %llu (colour subrect at %u) wrote %p "
+                          "%ux%u; its twin %ux%u holds the focus view's DLAA image for the post chain drawn again",
+                          e, static_cast<unsigned long long>(ev.sequence), ev.colourBase[0], ev.output, ev.outputSize[0],
+                          ev.outputSize[1], td.Width, td.Height);
+        }
+    }
+    dlaaCopiedSeq = seq;
 }
 void run_focus_dlaa(ID3D11DeviceContext* context) {
     flush_batch(4);
@@ -4770,10 +4816,11 @@ void run_focus_dlaa(ID3D11DeviceContext* context) {
     if (focus_dlaa_run(device.Get(), context, f)) {
         ++totals.dlaaRuns;
         ++windowDlaaRuns;
+        copy_dlaa_into_outputs(context);
         // Periphery DLAA: ACC's post chain reads its DLSS output at the eyes' size and is drawn again from the twins, so
         // that output's twin takes each focus view's DLAA image (NGX's own writes to it aren't draws we see).
-        if (acc_output_eye_size() && outW == focusW && outH == focusH) {
-            // Each eye's own evaluation's output (the right eye's subrect at x > 0 of the same texture, or a texture of
+        if (false) {
+            // (replaced by copy_dlaa_into_outputs, after each of ACC's evaluations) Each eye's own evaluation's output (the right eye's subrect at x > 0 of the same texture, or a texture of
             // its own; the right focus view showed bloom alone when only the last output's twin was filled, 11:58).
             PeripheryDlaaEval two[2];
             periphery_dlaa_last_two(two);
@@ -6326,6 +6373,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     new_frame_if_needed();
     if (fs.abOff)
         return;
+    copy_dlaa_into_outputs(context);  // after ACC's DLSS for the right eye
     ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
     ID3D11DepthStencilView* dsv = nullptr;
     context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
