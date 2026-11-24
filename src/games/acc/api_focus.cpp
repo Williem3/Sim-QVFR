@@ -3851,7 +3851,10 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
         double sx, sy, bx, by;
         focus_to_eye_uv(e, sx, sy, bx, by);
         const double vw = focusW / sx, vh = focusH / sy, left = bx * vw, top = by * vh;
-        const float W = eyes[e].eyeSize[0], H = eyes[e].eyeSize[1], X = eyes[e].eyeRectMin[0], Y = eyes[e].eyeRectMin[1];
+        // The pass's own size: its viewport (the eye's, or at periphery DLAA the DLSS output's: 1557x1250 for an eye
+        // drawn at 1556x1249, 2026-11-24 11:17); the rectangle's place 0 or the eye's.
+        const float W = nVp ? oldVp[0].Width : eyes[e].eyeSize[0], H = nVp ? oldVp[0].Height : eyes[e].eyeSize[1],
+                    X = eyes[e].eyeRectMin[0], Y = eyes[e].eyeRectMin[1];
         const auto is = [](float v, double want) { return std::fabs(v - want) <= 1e-5 * std::fabs(want); };
         for (int stage = 0; stage < 2 && !eyeScreen; ++stage)
             for (int k = 0; k < kSlots && !eyeScreen; ++k) {
@@ -3861,7 +3864,8 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
                     continue;
                 const float* r = sh->second.floats.data();
                 if (is(r[0], W) && is(r[1], H) && r[2] == 0 && r[3] == 0 && is(r[4], W) && is(r[5], H) &&
-                    std::fabs(r[6] - X) < 0.5f && std::fabs(r[7] - Y) < 0.5f && is(r[8], 1.0 / W) && is(r[9], 1.0 / H)) {
+                    (std::fabs(r[6] - X) < 0.5f || std::fabs(r[6]) < 0.5f) && (std::fabs(r[7] - Y) < 0.5f || std::fabs(r[7]) < 0.5f) &&
+                    is(r[8], 1.0 / W) && is(r[9], 1.0 / H)) {
                     drawBox.rect = b;
                     drawBox.rectAt = 4;
                     drawBox.rectUv[0] = static_cast<float>(vw);

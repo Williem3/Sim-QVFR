@@ -41,7 +41,9 @@ public:
             apiFocus_ = true;
             apiFocusConfig_ = focus;
             apiFocusConfig_.composed = true;
-            peripheryDlaa_ = GetPrivateProfileIntW(L"experiment", L"acc_periphery_dlaa", 1, ini) != 0;
+            const int dlaaMode = static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_periphery_dlaa", 1, ini));
+            peripheryDlaa_ = dlaaMode != 0;
+            periphery_dlaa_mode(dlaaMode);
             periphery_dlaa_watch(peripheryDlaa_);
             const simqvfr::DlssSettings dlss = simqvfr::read_dlss_settings(ini);
             api_focus_set_dlss(dlss.focusScale, dlss.focusPreset);

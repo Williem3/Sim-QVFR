@@ -24,6 +24,7 @@ std::atomic<unsigned> lastTarget[2], lastRender[2];
 thread_local int ownDepth = 0;
 thread_local int evalDepth = 0;
 std::atomic<uint64_t> sequenceNow{0};
+std::atomic<unsigned> featureOut[2];  // the last feature ACC made: its output size
 SRWLOCK evalLock = SRWLOCK_INIT;
 PeripheryDlaaEval lastEval;
 
@@ -42,11 +43,15 @@ PeripheryDlaaEval periphery_dlaa_last_eval() {
     return e;
 }
 
-void periphery_dlaa_answer(bool on, unsigned w, unsigned h, unsigned& rw, unsigned& rh) {
-    // Not exactly the output: at 100% ACC's DLSS doesn't run at all (2026-11-24 10:56 run: no feature made, no
-    // evaluation, UE's own path without DLSS). One part in a thousand under it keeps DLSS on, as good as DLAA.
+std::atomic<int> answerMode{1};
+void periphery_dlaa_mode(int mode) { answerMode = mode; }
+
+void periphery_dlaa_answer(bool on, unsigned w, unsigned h, unsigned& rw, unsigned& rh, int mode) {
+    // Mode 1: exactly the output, NGX's own minimum kept (the 10:56 run answered every bound at 100% and ACC's DLSS
+    // didn't run at all; whether it was the minimum is what mode 1 tests). Mode 2: one part in a thousand under it (DLSS
+    // runs, but ACC's eyes are then one pixel smaller than its output: 1556x1249 for 1557x1250, 2026-11-24 11:17).
     if (on && w > 16 && h > 16 && rw && rh) {
-        const unsigned aw = w - (w + 999) / 1000, ah = h - (h + 999) / 1000;
+        const unsigned aw = mode == 2 ? w - (w + 999) / 1000 : w, ah = mode == 2 ? h - (h + 999) / 1000 : h;
         if (rw < aw || rh < ah) {
             rw = aw;
             rh = ah;
@@ -112,7 +117,7 @@ NVSDK_NGX_Result NVSDK_CONV optimalHook(Bag* p) {
     const unsigned ow = get_ui(p, NVSDK_NGX_Parameter_OutWidth), oh = get_ui(p, NVSDK_NGX_Parameter_OutHeight);
     unsigned rw = ow, rh = oh;
     const bool on = enabled.load();
-    periphery_dlaa_answer(on, w, h, rw, rh);
+    periphery_dlaa_answer(on, w, h, rw, rh, answerMode.load());
     const bool force = rw != ow || rh != oh;
     queries.fetch_add(1);
     lastTarget[0] = w;
@@ -122,7 +127,7 @@ NVSDK_NGX_Result NVSDK_CONV optimalHook(Bag* p) {
     if (logged.fetch_add(1) < 16)
         simqvfr::logf("acc periphery dlaa: ACC asked NGX's optimal settings: output %ux%u, quality %d -> render %ux%u; "
                       "answered %ux%u%s", w, h, get_i(p, NVSDK_NGX_Parameter_PerfQualityValue), ow, oh, rw, rh,
-                      force ? " (as good as DLAA)" : "");
+                      force ? " (DLAA)" : "");
     if (force) {
         forced.fetch_add(1);
         p->Set(NVSDK_NGX_Parameter_OutWidth, rw);
@@ -171,6 +176,8 @@ NVSDK_NGX_Result createHook(ID3D11DeviceContext* c, NVSDK_NGX_Feature feature, B
         const unsigned ow = get_ui(bag, NVSDK_NGX_Parameter_OutWidth), oh = get_ui(bag, NVSDK_NGX_Parameter_OutHeight);
         const int quality = get_i(bag, NVSDK_NGX_Parameter_PerfQualityValue);
         featuresMade.fetch_add(1);
+        featureOut[0] = ow;
+        featureOut[1] = oh;
         const bool dlaa = enabled.load() && w == ow && h == oh && quality != NVSDK_NGX_PerfQuality_Value_DLAA;
         const bool nearly = enabled.load() && w * 100 >= ow * 99 && h * 100 >= oh * 99;  // our near-DLAA answer
         if (dlaa) {
@@ -212,6 +219,8 @@ NVSDK_NGX_Result evaluateHook(ID3D11DeviceContext* c, const NVSDK_NGX_Handle* h,
             }
         };
         size_of(out, e.outputSize);
+        e.eyeOutput[0] = featureOut[0].load();
+        e.eyeOutput[1] = featureOut[1].load();
         unsigned colourSize[2] = {};
         size_of(colour, colourSize);
         AcquireSRWLockExclusive(&evalLock);

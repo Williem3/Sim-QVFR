@@ -33,6 +33,7 @@ struct PeripheryDlaaEval {
     void* output = nullptr;  // ID3D11Resource*, not held
     void* colour = nullptr;
     unsigned render[2] = {}, outputSize[2] = {};
+    unsigned eyeOutput[2] = {};  // each view's output (its feature's OutWidth x OutHeight; the texture may hold two)
 };
 PeripheryDlaaEval periphery_dlaa_last_eval();
 uint64_t periphery_dlaa_sequence();  // the same count, cheaply
@@ -47,6 +48,8 @@ struct PeripheryDlaaTotals {
 PeripheryDlaaTotals periphery_dlaa_totals();
 
 // Tests: the answer the query gets for an output `w` x `h` whose optimal render size NGX gave as `rw` x `rh`.
-void periphery_dlaa_answer(bool on, unsigned w, unsigned h, unsigned& rw, unsigned& rh);
+void periphery_dlaa_answer(bool on, unsigned w, unsigned h, unsigned& rw, unsigned& rh, int mode = 1);
+// [experiment] acc_periphery_dlaa: 1 render = output, 2 one part in a thousand under it (before the watch starts).
+void periphery_dlaa_mode(int mode);
 
 }  // namespace acc
