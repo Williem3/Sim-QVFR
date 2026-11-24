@@ -301,8 +301,6 @@ int wantScale = 100, wantPreset = 0;  // [dlss] focus_scale, focus_preset (api_f
 // The mode taken: the asked one once it has held for kScaleSettleFrames (stepping through modes in the menu made every
 // twin again for each step, four times in half a second, and ACC's driver failed at 14:54, 2026-11-24).
 int settledScale = 100, lastAskedScale = 100;
-uint64_t scaleDetourUntil = 0;  // before this frame the focus views are drawn at DLAA (the first-load detour)
-constexpr uint64_t kScaleDetourFrames = 90;
 uint64_t askedScaleFrames = 0;
 constexpr uint64_t kScaleSettleFrames = 45;
 uint64_t accEvalSeen = 0;  // ACC's DLSS evaluations counted at the last frame's start (periphery_dlaa.h)
@@ -312,8 +310,7 @@ bool accDlssRunning = false;  // ... and whether it evaluated in the frame befor
 // it the focus views are tone-mapped at their drawn size, so they're drawn at the size shown).
 bool acc_output_eye_size();
 int effective_focus_scale() {
-    if (!config.dlaa || !config.dlaaEvaluate || settledScale >= 100 || !accDlssRunning ||
-        frame.load(std::memory_order_relaxed) < scaleDetourUntil)
+    if (!config.dlaa || !config.dlaaEvaluate || settledScale >= 100 || !accDlssRunning)
         return 100;
     if (const FocusDlaaTotals t = focus_dlaa_totals(); t.featuresMade && !t.started)
         return 100;
@@ -6135,13 +6132,20 @@ void new_frame_if_needed() {
         }
     }
     if (postRebuildPending) {
-        // The session's first frame below DLAA: the mode switched away and back, as the player's menu change that clears
-        // the stale block over the part beyond the drawn size (2026-11-24 14:42-15:08: a rebuild of the twins alone, or of
-        // everything a mode change rebuilds, didn't). Its cause is still open.
         postRebuildPending = false;
-        scaleDetourUntil = fs.frame + kScaleDetourFrames;
-        simqvfr::logf("acc api focus: the first frame drawn at a mode below DLAA: the focus views at DLAA for %llu frames, "
-                      "then back", static_cast<unsigned long long>(kScaleDetourFrames));
+        simqvfr::log_line("acc api focus: the first frame drawn at a mode below DLAA: every focus twin, parameter rewrite and "
+                          "our DLSS feature made again once");
+        outputSizeChanged = true;
+        // as a mode change does it: the value maps and every rewrite worked out with them, and our DLSS features
+        // (14:56 / 15:01: twins alone made again, the block stayed; a mode change cleared it)
+        valueMap = ValueMap{};
+        otherPhase.valueMap = ValueMap{};
+        rewriteCache.clear();
+        cbPool.clear();
+        twinCbs.clear();
+        cbGrids[0].clear();
+        cbGrids[1].clear();
+        focus_dlaa_stop(device.Get());
     }
     if (focusW && config.composed && effective_focus_scale() != focusScale) {
         simqvfr::logf("acc api focus: the focus views' DLSS mode %d%% -> %d%% (from the next frames)", focusScale,
@@ -7489,7 +7493,6 @@ void api_focus_stop() {
     leave_post_phase();
     clear_post_set();
     postRebuildDone = postRebuildPending = false;
-    scaleDetourUntil = 0;
     twinViews.clear();
     twinViewOf.clear();
     rtvTwins.clear();
