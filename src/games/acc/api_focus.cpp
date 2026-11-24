@@ -4774,8 +4774,15 @@ void copy_dlaa_into_outputs(ID3D11DeviceContext* context) {
                               static_cast<int>(td.Format), static_cast<int>(od.Format));
             continue;
         }
+        // Where in the twin: each evaluation writes its own texture at its output corner (0,0 for both eyes, 12:04), and
+        // the right eye's tone pass reads its texture there, at the left slot (12:13: the right focus view's final image
+        // a stale picture while its slot alone was filled). Both slots take it: the pass's own UV decides which it reads.
         const D3D11_BOX box = {0, 0, 0, static_cast<UINT>(focusW), static_cast<UINT>(focusH), 1};
-        context->CopySubresourceRegion(twin, 0, static_cast<UINT>(focus_x0(e)), 0, 0, out, 0, &box);
+        if (two[0].output == two[1].output)  // one texture for both eyes: each its own slot
+            context->CopySubresourceRegion(twin, 0, static_cast<UINT>(focus_x0(e)), 0, 0, out, 0, &box);
+        else
+            for (int slot = 0; slot < 2; ++slot)
+                context->CopySubresourceRegion(twin, 0, static_cast<UINT>(focus_x0(slot)), 0, 0, out, 0, &box);
         if (dlssTwinLogged < 4) {
             ++dlssTwinLogged;
             simqvfr::logf("acc api focus: periphery DLAA: eye %d's DLSS evaluation %llu (colour subrect at %u) wrote %p "
