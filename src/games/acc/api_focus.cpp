@@ -622,8 +622,14 @@ ID3D11Texture2D* twin_texture(ID3D11Resource* r) {
         return nullptr;
     D3D11_TEXTURE2D_DESC d{};
     static_cast<ID3D11Texture2D*>(r)->GetDesc(&d);
-    const bool full = std::fabs(static_cast<float>(d.Width) - eyeBuffer[0]) < 0.5f &&
-                      std::fabs(static_cast<float>(d.Height) - eyeBuffer[1]) < 0.5f;
+    bool full = std::fabs(static_cast<float>(d.Width) - eyeBuffer[0]) < 0.5f &&
+                std::fabs(static_cast<float>(d.Height) - eyeBuffer[1]) < 0.5f;
+    // At periphery DLAA ACC's post chain also draws into output-pair targets, two eyes side by side with no gap
+    // (3114x1250 for 1557x1250 eyes in 3120x1252 eye targets, 2026-11-24 11:26 census): the eye pair's twin too.
+    if (!full && acc_output_eye_size()) {
+        const PeripheryDlaaEval ev = periphery_dlaa_last_eval();
+        full = ev.eyeOutput[0] && d.Width == 2 * ev.eyeOutput[0] && d.Height == ev.eyeOutput[1];
+    }
     // UE's half-size targets (3464x1392 of 6928x2784) and the quarter and eighth ones (1732x696: ACC's AO works a
     // level lower in the pits and the garage, 2026-11-15 13:14): the per-eye passes' lower-resolution work.
     int level = 0;
@@ -3189,12 +3195,15 @@ int eye_of_viewport_level(const D3D11_VIEWPORT& vp, int& level) {
         const EyeFocus& ef = eyes[e];
         if (!ef.valid)
             continue;
-        for (int k = 0; k <= 3; ++k)
-            if (std::fabs(vp.TopLeftX - halved(ef.eyeRectMin[0], k)) < 0.5f && std::fabs(vp.Width - halved(ef.eyeSize[0], k)) < 0.5f &&
-                std::fabs(vp.Height - halved(ef.eyeSize[1], k)) < 0.5f) {
+        for (int k = 0; k <= 3; ++k) {
+            // The right eye at its View's place, or (periphery DLAA: ACC's output-pair targets) right after the left.
+            const bool at = std::fabs(vp.TopLeftX - halved(ef.eyeRectMin[0], k)) < 0.5f ||
+                            (e == 1 && acc_output_eye_size() && std::fabs(vp.TopLeftX - halved(ef.eyeSize[0], k)) < 0.5f);
+            if (at && std::fabs(vp.Width - halved(ef.eyeSize[0], k)) < 0.5f && std::fabs(vp.Height - halved(ef.eyeSize[1], k)) < 0.5f) {
                 level = k;
                 return e;
             }
+        }
     }
     return -1;
 }
