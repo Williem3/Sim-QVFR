@@ -3689,9 +3689,15 @@ void resample_bloom(int e, ID3D11ShaderResourceView* game, ID3D11ShaderResourceV
     // At periphery DLAA ACC's post chain works per eye in textures of its own, the right eye's at the corner too
     // (2026-11-24 12:36 dump: the right eye's bloom at 0 of its 1560x626 texture, and its tone pass reading the twin's
     // left slot): then the right eye's bloom is read and written at the corner.
-    PeripheryDlaaEval two[2];
-    periphery_dlaa_last_two(two);
-    const bool corner = e == 1 && acc_output_eye_size() && two[0].sequence && two[0].output != two[1].output;
+    // Told apart by the textures themselves (with or without ACC's DLSS): the right eye's bloom in another texture than
+    // the left's this frame is at its corner (DLSS off 12:40: the extra lights back in the right eye).
+    static ID3D11Resource* leftBloom = nullptr;
+    static uint64_t leftBloomFrame = ~0ull;
+    if (e == 0) {
+        leftBloom = gr.Get();
+        leftBloomFrame = fs.frame;
+    }
+    const bool corner = e == 1 && leftBloomFrame == fs.frame && leftBloom && leftBloom != gr.Get();
     src = {corner ? 0 : static_cast<int>(halved(ef.eyeRectMin[0], 1)), 0, static_cast<int>(halved(ef.eyeSize[0], 1)),
            static_cast<int>(halved(ef.eyeSize[1], 1))};
     dst = {corner ? 0 : static_cast<int>(halved(focus_x0(e), 1)), 0, static_cast<int>(halved(focusW, 1)),
@@ -4021,7 +4027,11 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
     }
     if (bindTargets)
         context->OMSetRenderTargets(static_cast<UINT>(rtTop), rtvs, dsv);
-    if (toneLike && dumpNow) {  // development: the tone pass's inputs as the focus view's redraw read them
+    static uint64_t toneDumped[2] = {~0ull, ~0ull};
+    // development: the tone pass's inputs as the focus view's redraw read them (once per eye a dump frame: saving
+    // every input of every candidate stalled ACC past the hang watch, 12:40)
+    if (toneLike && dumpNow && toneDumped[e] != fs.frame) {
+        toneDumped[e] = fs.frame;
         std::string list;
         for (int i = 0; i < kSrvSlots; ++i) {
             if (!srvs[i])
