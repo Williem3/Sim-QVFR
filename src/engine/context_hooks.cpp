@@ -108,6 +108,12 @@ struct Detours {
                 if (g.observers.draw_replace)
                     replaced = g.observers.draw_replace(context, E, call<E>(a...));
             }
+            if constexpr (E == kDispatch) {
+                if (g.observers.dispatch_replace) {
+                    const auto args = std::make_tuple(a...);
+                    replaced = g.observers.dispatch_replace(context, std::get<0>(args), std::get<1>(args), std::get<2>(args));
+                }
+            }
             if (!replaced)
                 real(context, a...);
             if constexpr (E == kDrawIndexed || E == kDraw || E == kDrawIndexedInstanced || E == kDrawInstanced ||
@@ -116,6 +122,10 @@ struct Detours {
                     after<E>(context, a...);
                 if (g.observers.draw_call_after)
                     g.observers.draw_call_after(context, full_call<E>(a...));
+            }
+            if constexpr (E == kDispatch || E == kDispatchIndirect) {
+                if (g.observers.dispatch_after)
+                    g.observers.dispatch_after(context);
             }
             --depth;
         }

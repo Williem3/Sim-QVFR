@@ -94,6 +94,11 @@ struct Observers {
                    const void* data, UINT rowPitch, UINT depthPitch) = nullptr;
     // Dispatch (its group counts) and DispatchIndirect (counts 0), before they go on.
     void (*dispatch)(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) = nullptr;
+    // Dispatch, after `dispatch`: return true when the observer dispatched in the game's place (with other group counts);
+    // the game's call is then not passed on.
+    bool (*dispatch_replace)(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) = nullptr;
+    // After a Dispatch or DispatchIndirect went on (or was replaced): to put back what the observer changed before it.
+    void (*dispatch_after)(ID3D11DeviceContext* context) = nullptr;
     // After any draw went on (DrawAuto included), with all its arguments (to make it again; calls from the observer go
     // straight on).
     void (*draw_call_after)(ID3D11DeviceContext* context, const DrawCall& call) = nullptr;
