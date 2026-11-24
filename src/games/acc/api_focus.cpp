@@ -2748,6 +2748,38 @@ ID3D11ShaderResourceView* focus_grid_srv(ID3D11ShaderResourceView* eyeGrid, int 
     }
     ComPtr<ID3D11Resource> res;
     eyeGrid->GetResource(&res);
+    // Development (Ctrl+Alt+D): the eye's grid buffer as it is, raw, once per eye a dump frame: its layout (two entries
+    // a cell for both eyes, or four for one) read from the numbers, offline.
+    static uint64_t gridDumped[2] = {~0ull, ~0ull};
+    if (dumpNow && gridDumped[e] != fs.frame && res) {
+        gridDumped[e] = fs.frame;
+        D3D11_BUFFER_DESC bd{};
+        static_cast<ID3D11Buffer*>(res.Get())->GetDesc(&bd);
+        D3D11_BUFFER_DESC sd = bd;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.BindFlags = 0;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        sd.MiscFlags = 0;
+        sd.StructureByteStride = 0;
+        ComPtr<ID3D11Buffer> staging;
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (SUCCEEDED(device->CreateBuffer(&sd, nullptr, &staging))) {
+            context1->CopyResource(staging.Get(), res.Get());
+            if (SUCCEEDED(context1->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) {
+                const std::wstring path = captures_path(L"acc-dump-" + std::to_wstring(fs.frame) + L"-grid-eye" +
+                                                        std::to_wstring(e) + L".bin");
+                if (FILE* f = _wfopen(path.c_str(), L"wb")) {
+                    fwrite(m.pData, 1, bd.ByteWidth, f);
+                    fclose(f);
+                }
+                context1->Unmap(staging.Get(), 0);
+                simqvfr::logf("acc api focus: dump: eye %d's light grid buffer %u bytes (view: first element %u, %u elements, "
+                              "format %d; the parameters' grid %ux%ux%u, cells of %u px)", e, bd.ByteWidth,
+                              vd.ViewDimension == D3D11_SRV_DIMENSION_BUFFER ? vd.Buffer.FirstElement : vd.BufferEx.FirstElement,
+                              elements, static_cast<int>(vd.Format), g.eye[0], g.eye[1], g.eye[2], 1u << g.shift);
+            }
+        }
+    }
     FocusGrid& fg = focusGrids[e][res.Get()];
     const uint32_t cells = g.focus[0] * g.focus[1] * g.eye[2];
     if (!fg.buffer || fg.cells != cells || fg.format != vd.Format || fg.stride != stride) {
