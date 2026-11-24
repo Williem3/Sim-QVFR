@@ -36,6 +36,22 @@ PeripheryDlaaOwnScope::~PeripheryDlaaOwnScope() { --ownDepth; }
 uint64_t periphery_dlaa_sequence() { return sequenceNow.load(std::memory_order_relaxed); }
 bool periphery_dlaa_in_eval() { return evalDepth > 0; }
 
+namespace {
+const void* recentOutputs[16] = {};
+unsigned recentNext = 0;
+}  // namespace
+
+bool periphery_dlaa_is_output(const void* resource) {
+    if (!resource)
+        return false;
+    AcquireSRWLockShared(&evalLock);
+    bool found = false;
+    for (const void* r : recentOutputs)
+        found = found || r == resource;
+    ReleaseSRWLockShared(&evalLock);
+    return found;
+}
+
 void periphery_dlaa_last_two(PeripheryDlaaEval (&two)[2]) {
     AcquireSRWLockShared(&evalLock);
     two[0] = prevEval;
@@ -237,6 +253,11 @@ NVSDK_NGX_Result evaluateHook(ID3D11DeviceContext* c, const NVSDK_NGX_Handle* h,
         AcquireSRWLockExclusive(&evalLock);
         prevEval = lastEval;
         lastEval = e;
+        bool known = false;
+        for (const void* r : recentOutputs)
+            known = known || r == out;
+        if (!known)
+            recentOutputs[recentNext++ % 16] = out;
         ReleaseSRWLockExclusive(&evalLock);
         sequenceNow.store(e.sequence, std::memory_order_relaxed);
         if (e.sequence <= 8 || e.sequence % 1800 == 0)

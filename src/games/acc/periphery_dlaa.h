@@ -40,6 +40,8 @@ PeripheryDlaaEval periphery_dlaa_last_eval();
 // The two latest evaluations, older first (one per eye a frame): `two[i].sequence` 0 where none.
 void periphery_dlaa_last_two(PeripheryDlaaEval (&two)[2]);
 uint64_t periphery_dlaa_sequence();  // the same count, cheaply
+// `resource` is one of the textures ACC's DLSS wrote lately (its pool: a few per eye).
+bool periphery_dlaa_is_output(const void* resource);
 // On this thread, inside one of ACC's DLSS evaluations: the Direct3D calls seen now are NGX's own, not ACC's.
 bool periphery_dlaa_in_eval();
 

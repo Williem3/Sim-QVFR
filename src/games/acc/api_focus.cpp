@@ -4001,6 +4001,11 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
             srvs[i]->GetResource(&r);
             if (mipTwinEye.count(r.Get()))
                 continue;
+            // and the eye's previous frame (ACC's DLSS output at periphery DLAA, the eye's size: its twin holds the focus
+            // views' images laid out as ours, or nothing yet in the scene's set): the eye's, through the clip remap as
+            // before (2026-11-24 13:30 dumps: the focus view's reflections 40% brighter than the eye's at DLAA)
+            if (periphery_dlaa_is_output(r.Get()))
+                continue;
         }
         if (ID3D11ShaderResourceView* t = twin_srv(srvs[i]))
             srvTwin[i] = t;
