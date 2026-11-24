@@ -2873,6 +2873,33 @@ cbuffer P : register(b0) { uint4 Focus; uint4 Eye; float4 Map; float4 Size; };  
 
 // The draw's shader inputs `srvs` (n of them, twins already in `out`): the eye's light grid replaced by the focus view's.
 void swap_light_grid(ID3D11ShaderResourceView* const* srvs, ID3D11ShaderResourceView** out, int n, int e) {
+    // Diagnostics (the right focus view's pit-wall posts, 2026-11-24: only the left eye's grid was ever taken): per eye,
+    // a few draws binding a grid-sized buffer (64000 or 32000 entries), with what the redraw made of them.
+    static unsigned probeLogged[2] = {0, 0};
+    if ((e == 0 || e == 1) && probeLogged[e] < 4) {
+        std::string list;
+        for (int i = 0; i < n; ++i) {
+            if (!srvs[i])
+                continue;
+            D3D11_SHADER_RESOURCE_VIEW_DESC vd{};
+            srvs[i]->GetDesc(&vd);
+            if (vd.ViewDimension != D3D11_SRV_DIMENSION_BUFFER && vd.ViewDimension != D3D11_SRV_DIMENSION_BUFFEREX)
+                continue;
+            const UINT el = vd.ViewDimension == D3D11_SRV_DIMENSION_BUFFER ? vd.Buffer.NumElements : vd.BufferEx.NumElements;
+            if (el != 64000 && el != 32000)
+                continue;
+            ComPtr<ID3D11Resource> r;
+            srvs[i]->GetResource(&r);
+            char one[96];
+            std::snprintf(one, sizeof(one), " t%d %u elements f%d buffer %p;", i, el, static_cast<int>(vd.Format), r.Get());
+            list += one;
+        }
+        if (!list.empty()) {
+            ++probeLogged[e];
+            simqvfr::logf("acc api focus: grid probe eye %d frame %llu: grid in the parameters %s; grid-sized buffers:%s", e,
+                          static_cast<unsigned long long>(fs.frame), drawGrid.found ? "yes" : "NO", list.c_str());
+        }
+    }
     if (!drawGrid.found)
         return;
     for (int i = 0; i < n; ++i)
