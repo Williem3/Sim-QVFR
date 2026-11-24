@@ -3697,7 +3697,12 @@ void resample_bloom(int e, ID3D11ShaderResourceView* game, ID3D11ShaderResourceV
         leftBloom = gr.Get();
         leftBloomFrame = fs.frame;
     }
-    const bool corner = e == 1 && leftBloomFrame == fs.frame && leftBloom && leftBloom != gr.Get();
+    // With ACC's DLSS on, the right eye's bloom reuses the left's pooled texture, at its corner as well (bb2d0cd held, and
+    // baefe7e's texture test alone lost it, 12:49): per-eye DLSS outputs say the same.
+    PeripheryDlaaEval two[2];
+    periphery_dlaa_last_two(two);
+    const bool perEyeDlss = acc_output_eye_size() && accDlssRunning && two[0].sequence && two[0].output != two[1].output;
+    const bool corner = e == 1 && (perEyeDlss || (leftBloomFrame == fs.frame && leftBloom && leftBloom != gr.Get()));
     src = {corner ? 0 : static_cast<int>(halved(ef.eyeRectMin[0], 1)), 0, static_cast<int>(halved(ef.eyeSize[0], 1)),
            static_cast<int>(halved(ef.eyeSize[1], 1))};
     dst = {corner ? 0 : static_cast<int>(halved(focus_x0(e), 1)), 0, static_cast<int>(halved(focusW, 1)),
