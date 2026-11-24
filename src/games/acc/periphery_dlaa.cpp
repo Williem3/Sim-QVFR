@@ -43,9 +43,14 @@ PeripheryDlaaEval periphery_dlaa_last_eval() {
 }
 
 void periphery_dlaa_answer(bool on, unsigned w, unsigned h, unsigned& rw, unsigned& rh) {
-    if (on && w && h && rw && rh && (rw != w || rh != h)) {
-        rw = w;
-        rh = h;
+    // Not exactly the output: at 100% ACC's DLSS doesn't run at all (2026-11-24 10:56 run: no feature made, no
+    // evaluation, UE's own path without DLSS). One part in a thousand under it keeps DLSS on, as good as DLAA.
+    if (on && w > 16 && h > 16 && rw && rh) {
+        const unsigned aw = w - (w + 999) / 1000, ah = h - (h + 999) / 1000;
+        if (rw < aw || rh < ah) {
+            rw = aw;
+            rh = ah;
+        }
     }
 }
 
@@ -115,17 +120,15 @@ NVSDK_NGX_Result NVSDK_CONV optimalHook(Bag* p) {
     lastRender[0] = rw;
     lastRender[1] = rh;
     if (logged.fetch_add(1) < 16)
-        simqvfr::logf("acc periphery dlaa: ACC asked NGX's optimal settings: output %ux%u, quality %d -> render %ux%u%s", w,
-                      h, get_i(p, NVSDK_NGX_Parameter_PerfQualityValue), ow, oh,
-                      force ? "; answered render = output (DLAA)" : "");
+        simqvfr::logf("acc periphery dlaa: ACC asked NGX's optimal settings: output %ux%u, quality %d -> render %ux%u; "
+                      "answered %ux%u%s", w, h, get_i(p, NVSDK_NGX_Parameter_PerfQualityValue), ow, oh, rw, rh,
+                      force ? " (as good as DLAA)" : "");
     if (force) {
         forced.fetch_add(1);
-        p->Set(NVSDK_NGX_Parameter_OutWidth, w);
-        p->Set(NVSDK_NGX_Parameter_OutHeight, h);
+        p->Set(NVSDK_NGX_Parameter_OutWidth, rw);
+        p->Set(NVSDK_NGX_Parameter_OutHeight, rh);
         p->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, w);
         p->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, h);
-        p->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, w);
-        p->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, h);
     }
     return r;
 }
@@ -169,6 +172,7 @@ NVSDK_NGX_Result createHook(ID3D11DeviceContext* c, NVSDK_NGX_Feature feature, B
         const int quality = get_i(bag, NVSDK_NGX_Parameter_PerfQualityValue);
         featuresMade.fetch_add(1);
         const bool dlaa = enabled.load() && w == ow && h == oh && quality != NVSDK_NGX_PerfQuality_Value_DLAA;
+        const bool nearly = enabled.load() && w * 100 >= ow * 99 && h * 100 >= oh * 99;  // our near-DLAA answer
         if (dlaa) {
             bag->Set(NVSDK_NGX_Parameter_PerfQualityValue, static_cast<int>(NVSDK_NGX_PerfQuality_Value_DLAA));
             featuresDlaa.fetch_add(1);
@@ -176,6 +180,7 @@ NVSDK_NGX_Result createHook(ID3D11DeviceContext* c, NVSDK_NGX_Feature feature, B
         if (logged.fetch_add(1) < 16)
             simqvfr::logf("acc periphery dlaa: a DLSS feature made %ux%u -> %ux%u, quality %d%s", w, h, ow, oh, quality,
                           dlaa                   ? " (made as DLAA)"
+                          : nearly ? " (at the periphery DLAA answer)"
                           : enabled.load() && (w != ow || h != oh) ? " (still upscaling: its render size didn't come "
                                                                      "from the query since it was detoured)"
                                                  : "");

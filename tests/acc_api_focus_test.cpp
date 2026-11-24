@@ -269,7 +269,7 @@ int SIM_QVFR_TEST_MAIN() {
     {  // ACC's periphery at DLAA: NGX's optimal render size answered as the output (periphery_dlaa.h)
         unsigned rw = 1039, rh = 834;
         acc::periphery_dlaa_answer(true, 1557, 1250, rw, rh);
-        check(rw == 1557 && rh == 1250, "periphery DLAA: render = output");
+        check(rw == 1555 && rh == 1248, "periphery DLAA: render one part in a thousand under the output");
         rw = 1039, rh = 834;
         acc::periphery_dlaa_answer(false, 1557, 1250, rw, rh);
         check(rw == 1039 && rh == 834, "periphery DLAA off: NGX's own answer");
