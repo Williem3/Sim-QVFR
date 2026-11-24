@@ -4,6 +4,8 @@
 #include <d3d11.h>
 
 #include <atomic>
+#include <string_view>
+#include <winternl.h>
 
 #include "../../engine/ngx_common.h"
 #include "../../log.h"
@@ -55,6 +57,10 @@ void periphery_dlaa_set(bool on) {
 #if !defined(SIM_QVFR_NGX)
 
 bool periphery_dlaa_install(bool on) {
+    enabled = on;
+    return false;
+}
+bool periphery_dlaa_watch(bool on) {
     enabled = on;
     return false;
 }
@@ -220,6 +226,10 @@ NVSDK_NGX_Result evaluateHook(ID3D11DeviceContext* c, const NVSDK_NGX_Handle* h,
 
 }  // namespace
 
+namespace {
+bool hook_exports(HMODULE ngx, bool atLoad);
+}
+
 bool periphery_dlaa_install(bool on) {
     enabled = on;
     if (installed.load())
@@ -227,6 +237,52 @@ bool periphery_dlaa_install(bool on) {
     HMODULE ngx = GetModuleHandleW(L"_nvngx.dll");
     if (!ngx)
         return false;
+    return hook_exports(ngx, false);
+}
+
+namespace {
+
+// LdrRegisterDllNotification's callback data (winternl.h has no declaration of its own).
+struct DllNotification {
+    ULONG flags;
+    const UNICODE_STRING* fullName;
+    const UNICODE_STRING* baseName;
+    PVOID base;
+    ULONG size;
+};
+using DllNotify = VOID(CALLBACK*)(ULONG reason, const DllNotification* data, PVOID context);
+using RegisterFn = LONG(NTAPI*)(ULONG flags, DllNotify callback, PVOID context, PVOID* cookie);
+PVOID watchCookie = nullptr;
+
+VOID CALLBACK on_dll(ULONG reason, const DllNotification* data, PVOID) {
+    constexpr ULONG kLoaded = 1;
+    if (reason != kLoaded || !data || !data->baseName || !data->baseName->Buffer || installed.load())
+        return;
+    const std::wstring_view name(data->baseName->Buffer, data->baseName->Length / sizeof(wchar_t));
+    if (name.size() != 10 || _wcsnicmp(name.data(), L"_nvngx.dll", 10) != 0)
+        return;
+    // Mapped, its DllMain not run yet: its exports detoured, nothing of it called (no bag of our own then).
+    hook_exports(static_cast<HMODULE>(data->base), true);
+}
+
+}  // namespace
+
+bool periphery_dlaa_watch(bool on) {
+    enabled = on;
+    if (installed.load() || watchCookie)
+        return true;
+    if (GetModuleHandleW(L"_nvngx.dll"))
+        return periphery_dlaa_install(on);
+    const auto reg = reinterpret_cast<RegisterFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrRegisterDllNotification"));
+    const bool ok = reg && reg(0, &on_dll, nullptr, &watchCookie) == 0;
+    simqvfr::log_line(ok ? "acc periphery dlaa: watching for NGX's load (ACC's DLSS asks its render size right after)"
+                         : "acc periphery dlaa: can't watch DLL loads; NGX detoured when found later");
+    return ok;
+}
+
+namespace {
+
+bool hook_exports(HMODULE ngx, bool atLoad) {
     AcquireSRWLockExclusive(&lock);
     if (tried) {
         ReleaseSRWLockExclusive(&lock);
@@ -271,6 +327,8 @@ bool periphery_dlaa_install(bool on) {
     }
     installed = true;
     simqvfr::log_line("acc periphery dlaa: NGX's D3D11 parameter and create exports detoured (_nvngx.dll)");
+    if (atLoad)
+        return true;  // ACC's own first bag brings the query's callback
     // ACC has its bags already (it started NGX before the layer loaded): one of our own, for the callback it carries.
     Bag* bag = nullptr;
     if (ok(capabilityOriginal(&bag)) && bag) {
@@ -280,6 +338,8 @@ bool periphery_dlaa_install(bool on) {
     }
     return true;
 }
+
+}  // namespace
 
 PeripheryDlaaTotals periphery_dlaa_totals() {
     PeripheryDlaaTotals t;

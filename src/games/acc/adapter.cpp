@@ -42,6 +42,7 @@ public:
             apiFocusConfig_ = focus;
             apiFocusConfig_.composed = true;
             peripheryDlaa_ = GetPrivateProfileIntW(L"experiment", L"acc_periphery_dlaa", 1, ini) != 0;
+            periphery_dlaa_watch(peripheryDlaa_);
             const simqvfr::DlssSettings dlss = simqvfr::read_dlss_settings(ini);
             api_focus_set_dlss(dlss.focusScale, dlss.focusPreset);
             simqvfr::log_line("acc: QVFR through the API path (ACC's own two eyes at the periphery's size, the focus views "
