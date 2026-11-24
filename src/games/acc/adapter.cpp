@@ -8,6 +8,7 @@
 #include "../../log.h"
 #include "../diag_switches.h"
 #include "api_focus.h"
+#include "periphery_dlaa.h"
 #include "api_probe.h"
 #include "fixation.h"
 #include "game.h"
@@ -40,11 +41,20 @@ public:
             apiFocus_ = true;
             apiFocusConfig_ = focus;
             apiFocusConfig_.composed = true;
+            peripheryDlaa_ = GetPrivateProfileIntW(L"experiment", L"acc_periphery_dlaa", 1, ini) != 0;
+            const simqvfr::DlssSettings dlss = simqvfr::read_dlss_settings(ini);
+            api_focus_set_dlss(dlss.focusScale, dlss.focusPreset);
             simqvfr::log_line("acc: QVFR through the API path (ACC's own two eyes at the periphery's size, the focus views "
                               "drawn again at the D3D11 level, the four composed by the layer); no game memory written");
         }
     }
     bool qvfr_eye_columns() const override { return !apiPath_; }
+    // ACC's DLSS on the eyes (at DLAA: periphery_dlaa.h), ours on the focus views with the player's mode and preset.
+    bool qvfr_focus_dlss() const override { return apiPath_; }
+    void qvfr_set_dlss(const simqvfr::DlssSettings& s) override {
+        if (apiPath_)
+            api_focus_set_dlss(s.focusScale, s.focusPreset);
+    }
     bool qvfr_separate_views() const override { return apiPath_; }
     bool qvfr_focus_own_targets() const override { return apiPath_; }
     void views_offered(uint32_t width, uint32_t height) override {
@@ -188,11 +198,18 @@ public:
     void frame_end() override {
         if (apiProbe_)
             api_probe_frame_end();
-        if (apiFocus_)
+        if (apiFocus_) {
             api_focus_frame_end();
+            if (peripheryDlaaTry_ && ++peripheryDlaaFrames_ % 90 == 0 && periphery_dlaa_install(peripheryDlaa_))
+                peripheryDlaaTry_ = false;  // _nvngx.dll loaded later than the session (ACC's DLSS switched on)
+        }
     }
     void d3d11_session(ID3D11Device* device) override {
         if (apiFocus_) {
+            // Before our own NGX starts (focus DLAA): ACC's DLSS at DLAA in every mode (periphery_dlaa.h)
+            peripheryDlaaTry_ = !periphery_dlaa_install(peripheryDlaa_);
+            if (peripheryDlaaTry_)
+                simqvfr::log_line("acc periphery dlaa: NGX not loaded yet (ACC's DLSS off?); tried again while ACC runs");
             api_focus_start(device, apiFocusConfig_);
             return;
         }
@@ -213,6 +230,8 @@ public:
     }
 
 private:
+    bool peripheryDlaa_ = true, peripheryDlaaTry_ = false;  // [experiment] acc_periphery_dlaa (periphery_dlaa.h)
+    uint64_t peripheryDlaaFrames_ = 0;
     // The API path's focus views: each the box's share of the native eye at the focus density (layout.focus x the
     // native width; the native size from what ACC was offered, outer x native).
     void send_focus_size() {

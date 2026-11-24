@@ -1,0 +1,49 @@
+// ACC's periphery at DLAA in every in-game DLSS mode, on the API path (api_focus.h), at NVIDIA's NGX API only: ACC's own
+// DLSS (NVIDIA's UE4 plugin, linked into the exe) asks NGX's optimal-settings query for its render size in the chosen
+// mode, and that answer is made render = output, so ACC draws its eyes at the full size it was offered and its DLSS
+// only antialiases them (ACC has no DLAA mode of its own). As ACE's API path does (probe/focus_ngx.cpp, D3D12), here
+// through the driver's _nvngx.dll D3D11 exports: the parameter bags it hands out carry the query's callback (in the
+// nvngx_dlss.dll ACC loaded), which is detoured; ACC's SuperSampling features are made with DLAA's quality value when
+// their render size is their output size. Nothing of ACC's code or memory is touched.
+// [experiment] acc_periphery_dlaa (default 1 on the API path).
+#pragma once
+
+#include <cstdint>
+
+namespace acc {
+
+// Detours NGX's exports once _nvngx.dll is loaded (cheap to call again; true once installed). `on` false: the query and
+// the features pass unchanged (only logged).
+bool periphery_dlaa_install(bool on);
+void periphery_dlaa_set(bool on);  // live
+
+// Our own NGX calls (focus DLAA) are made inside this scope on their thread: the hooks leave them alone.
+struct PeripheryDlaaOwnScope {
+    PeripheryDlaaOwnScope();
+    ~PeripheryDlaaOwnScope();
+};
+
+// ACC's DLSS evaluations (one per eye a frame): the last one's output texture (what ACC's post chain reads next) and
+// sizes; `sequence` counts them (0: none seen).
+struct PeripheryDlaaEval {
+    uint64_t sequence = 0;
+    void* output = nullptr;  // ID3D11Resource*, not held
+    void* colour = nullptr;
+    unsigned render[2] = {}, outputSize[2] = {};
+};
+PeripheryDlaaEval periphery_dlaa_last_eval();
+uint64_t periphery_dlaa_sequence();  // the same count, cheaply
+// On this thread, inside one of ACC's DLSS evaluations: the Direct3D calls seen now are NGX's own, not ACC's.
+bool periphery_dlaa_in_eval();
+
+struct PeripheryDlaaTotals {
+    bool installed = false, callbackHooked = false;
+    uint64_t queries = 0, forced = 0, featuresMade = 0, featuresDlaa = 0, evaluations = 0;
+    unsigned lastTarget[2] = {}, lastRender[2] = {};  // the last query's output size and the render size answered
+};
+PeripheryDlaaTotals periphery_dlaa_totals();
+
+// Tests: the answer the query gets for an output `w` x `h` whose optimal render size NGX gave as `rw` x `rh`.
+void periphery_dlaa_answer(bool on, unsigned w, unsigned h, unsigned& rw, unsigned& rh);
+
+}  // namespace acc

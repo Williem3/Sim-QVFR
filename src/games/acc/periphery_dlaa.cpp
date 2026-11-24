@@ -1,0 +1,302 @@
+#include "periphery_dlaa.h"
+
+#include <windows.h>
+#include <d3d11.h>
+
+#include <atomic>
+
+#include "../../engine/ngx_common.h"
+#include "../../log.h"
+
+#if defined(SIM_QVFR_NGX)
+#include <MinHook.h>
+#include <nvsdk_ngx_params.h>
+#endif
+
+namespace acc {
+namespace {
+
+std::atomic<bool> enabled{false};
+std::atomic<uint64_t> queries{0}, forced{0}, featuresMade{0}, featuresDlaa{0};
+std::atomic<unsigned> lastTarget[2], lastRender[2];
+thread_local int ownDepth = 0;
+thread_local int evalDepth = 0;
+std::atomic<uint64_t> sequenceNow{0};
+SRWLOCK evalLock = SRWLOCK_INIT;
+PeripheryDlaaEval lastEval;
+
+}  // namespace
+
+PeripheryDlaaOwnScope::PeripheryDlaaOwnScope() { ++ownDepth; }
+PeripheryDlaaOwnScope::~PeripheryDlaaOwnScope() { --ownDepth; }
+
+uint64_t periphery_dlaa_sequence() { return sequenceNow.load(std::memory_order_relaxed); }
+bool periphery_dlaa_in_eval() { return evalDepth > 0; }
+
+PeripheryDlaaEval periphery_dlaa_last_eval() {
+    AcquireSRWLockShared(&evalLock);
+    const PeripheryDlaaEval e = lastEval;
+    ReleaseSRWLockShared(&evalLock);
+    return e;
+}
+
+void periphery_dlaa_answer(bool on, unsigned w, unsigned h, unsigned& rw, unsigned& rh) {
+    if (on && w && h && rw && rh && (rw != w || rh != h)) {
+        rw = w;
+        rh = h;
+    }
+}
+
+void periphery_dlaa_set(bool on) {
+    if (enabled.exchange(on) != on)
+        simqvfr::logf("acc periphery dlaa: %s (the next query or feature ACC makes)", on ? "on" : "off");
+}
+
+#if !defined(SIM_QVFR_NGX)
+
+bool periphery_dlaa_install(bool on) {
+    enabled = on;
+    return false;
+}
+PeripheryDlaaTotals periphery_dlaa_totals() { return {}; }
+
+#else
+
+namespace {
+
+using Bag = NVSDK_NGX_Parameter;
+using BagFn = NVSDK_NGX_Result (*)(Bag**);
+using CreateFn = NVSDK_NGX_Result (*)(ID3D11DeviceContext*, NVSDK_NGX_Feature, Bag*, NVSDK_NGX_Handle**);
+using OptimalFn = NVSDK_NGX_Result(NVSDK_CONV*)(Bag*);
+using EvaluateFn = NVSDK_NGX_Result (*)(ID3D11DeviceContext*, const NVSDK_NGX_Handle*, const Bag*, void*);
+EvaluateFn evaluateOriginal = nullptr;
+std::atomic<uint64_t> evaluations{0};
+
+std::atomic<bool> installed{false}, callbackHooked{false};
+bool tried = false;
+SRWLOCK lock = SRWLOCK_INIT;
+BagFn capabilityOriginal = nullptr, allocateOriginal = nullptr;
+using DestroyFn = NVSDK_NGX_Result (*)(Bag*);
+DestroyFn destroyFn = nullptr;
+CreateFn createOriginal = nullptr;
+OptimalFn optimalOriginal = nullptr;
+std::atomic<unsigned> logged{0};
+
+bool ok(NVSDK_NGX_Result r) { return simqvfr::ngx_succeeded(static_cast<unsigned>(r)); }
+unsigned get_ui(const Bag* b, const char* k) {
+    unsigned v = 0;
+    return ok(b->Get(k, &v)) ? v : 0;
+}
+int get_i(const Bag* b, const char* k) {
+    int v = 0;
+    return ok(b->Get(k, &v)) ? v : 0;
+}
+
+// The query: ACC's render size for its mode. Answered render = output (every dynamic bound too) while on.
+NVSDK_NGX_Result NVSDK_CONV optimalHook(Bag* p) {
+    const NVSDK_NGX_Result r = optimalOriginal(p);
+    if (!p || !ok(r) || ownDepth)
+        return r;
+    const unsigned w = get_ui(p, NVSDK_NGX_Parameter_Width), h = get_ui(p, NVSDK_NGX_Parameter_Height);
+    const unsigned ow = get_ui(p, NVSDK_NGX_Parameter_OutWidth), oh = get_ui(p, NVSDK_NGX_Parameter_OutHeight);
+    unsigned rw = ow, rh = oh;
+    const bool on = enabled.load();
+    periphery_dlaa_answer(on, w, h, rw, rh);
+    const bool force = rw != ow || rh != oh;
+    queries.fetch_add(1);
+    lastTarget[0] = w;
+    lastTarget[1] = h;
+    lastRender[0] = rw;
+    lastRender[1] = rh;
+    if (logged.fetch_add(1) < 16)
+        simqvfr::logf("acc periphery dlaa: ACC asked NGX's optimal settings: output %ux%u, quality %d -> render %ux%u%s", w,
+                      h, get_i(p, NVSDK_NGX_Parameter_PerfQualityValue), ow, oh,
+                      force ? "; answered render = output (DLAA)" : "");
+    if (force) {
+        forced.fetch_add(1);
+        p->Set(NVSDK_NGX_Parameter_OutWidth, w);
+        p->Set(NVSDK_NGX_Parameter_OutHeight, h);
+        p->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, w);
+        p->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, h);
+        p->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, w);
+        p->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, h);
+    }
+    return r;
+}
+
+// A bag NGX hands out: the query's callback it carries, detoured once (one nvngx_dlss.dll in the process).
+void hook_callback(Bag* bag) {
+    if (!bag || callbackHooked.load())
+        return;
+    void* callback = nullptr;
+    if (!ok(bag->Get(NVSDK_NGX_Parameter_DLSSOptimalSettingsCallback, &callback)) || !callback)
+        return;
+    if (callbackHooked.exchange(true))
+        return;
+    MH_STATUS s = MH_CreateHook(callback, reinterpret_cast<void*>(&optimalHook), reinterpret_cast<void**>(&optimalOriginal));
+    if (s == MH_OK)
+        s = MH_EnableHook(callback);
+    if (s != MH_OK)
+        callbackHooked = false;
+    simqvfr::logf("acc periphery dlaa: NGX's DLSS optimal-settings query %s", s == MH_OK ? "detoured" : MH_StatusToString(s));
+}
+
+NVSDK_NGX_Result capabilityHook(Bag** out) {
+    const NVSDK_NGX_Result r = capabilityOriginal(out);
+    if (ok(r) && out)
+        hook_callback(*out);
+    return r;
+}
+
+NVSDK_NGX_Result allocateHook(Bag** out) {
+    const NVSDK_NGX_Result r = allocateOriginal(out);
+    if (ok(r) && out)
+        hook_callback(*out);
+    return r;
+}
+
+// ACC's features: one rendered at its output size is made with DLAA's quality value (its preset then DLAA's).
+NVSDK_NGX_Result createHook(ID3D11DeviceContext* c, NVSDK_NGX_Feature feature, Bag* bag, NVSDK_NGX_Handle** out) {
+    if (feature == NVSDK_NGX_Feature_SuperSampling && bag && !ownDepth) {
+        const unsigned w = get_ui(bag, NVSDK_NGX_Parameter_Width), h = get_ui(bag, NVSDK_NGX_Parameter_Height);
+        const unsigned ow = get_ui(bag, NVSDK_NGX_Parameter_OutWidth), oh = get_ui(bag, NVSDK_NGX_Parameter_OutHeight);
+        const int quality = get_i(bag, NVSDK_NGX_Parameter_PerfQualityValue);
+        featuresMade.fetch_add(1);
+        const bool dlaa = enabled.load() && w == ow && h == oh && quality != NVSDK_NGX_PerfQuality_Value_DLAA;
+        if (dlaa) {
+            bag->Set(NVSDK_NGX_Parameter_PerfQualityValue, static_cast<int>(NVSDK_NGX_PerfQuality_Value_DLAA));
+            featuresDlaa.fetch_add(1);
+        }
+        if (logged.fetch_add(1) < 16)
+            simqvfr::logf("acc periphery dlaa: a DLSS feature made %ux%u -> %ux%u, quality %d%s", w, h, ow, oh, quality,
+                          dlaa                   ? " (made as DLAA)"
+                          : enabled.load() && (w != ow || h != oh) ? " (still upscaling: its render size didn't come "
+                                                                     "from the query since it was detoured)"
+                                                 : "");
+    }
+    return createOriginal(c, feature, bag, out);
+}
+
+// ACC's evaluations: what it upscales or antialiases, and into which texture (the scene's end for its post chain).
+NVSDK_NGX_Result evaluateHook(ID3D11DeviceContext* c, const NVSDK_NGX_Handle* h, const Bag* bag, void* progress) {
+    if (!ownDepth && bag) {
+        ID3D11Resource* out = nullptr;
+        ID3D11Resource* colour = nullptr;
+        bag->Get(NVSDK_NGX_Parameter_Output, &out);
+        bag->Get(NVSDK_NGX_Parameter_Color, &colour);
+        PeripheryDlaaEval e;
+        e.sequence = evaluations.fetch_add(1) + 1;
+        e.output = out;
+        e.colour = colour;
+        e.render[0] = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width);
+        e.render[1] = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height);
+        const auto size_of = [](ID3D11Resource* r, unsigned (&wh)[2]) {
+            ID3D11Texture2D* t = nullptr;
+            if (r && SUCCEEDED(r->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t)))) {
+                D3D11_TEXTURE2D_DESC d{};
+                t->GetDesc(&d);
+                wh[0] = d.Width;
+                wh[1] = d.Height;
+                t->Release();
+            }
+        };
+        size_of(out, e.outputSize);
+        unsigned colourSize[2] = {};
+        size_of(colour, colourSize);
+        AcquireSRWLockExclusive(&evalLock);
+        lastEval = e;
+        ReleaseSRWLockExclusive(&evalLock);
+        sequenceNow.store(e.sequence, std::memory_order_relaxed);
+        if (e.sequence <= 8 || e.sequence % 1800 == 0)
+            simqvfr::logf("acc periphery dlaa: ACC's DLSS evaluation %llu: colour %ux%u (render region %ux%u) -> output %ux%u",
+                          static_cast<unsigned long long>(e.sequence), colourSize[0], colourSize[1], e.render[0], e.render[1],
+                          e.outputSize[0], e.outputSize[1]);
+    }
+    ++evalDepth;  // NGX's own Direct3D calls while it runs (api_focus.cpp leaves them alone)
+    const NVSDK_NGX_Result r = evaluateOriginal(c, h, bag, progress);
+    --evalDepth;
+    return r;
+}
+
+}  // namespace
+
+bool periphery_dlaa_install(bool on) {
+    enabled = on;
+    if (installed.load())
+        return true;
+    HMODULE ngx = GetModuleHandleW(L"_nvngx.dll");
+    if (!ngx)
+        return false;
+    AcquireSRWLockExclusive(&lock);
+    if (tried) {
+        ReleaseSRWLockExclusive(&lock);
+        return installed.load();
+    }
+    tried = true;
+    ReleaseSRWLockExclusive(&lock);
+    void* const capability = reinterpret_cast<void*>(GetProcAddress(ngx, "NVSDK_NGX_D3D11_GetCapabilityParameters"));
+    void* const allocate = reinterpret_cast<void*>(GetProcAddress(ngx, "NVSDK_NGX_D3D11_AllocateParameters"));
+    void* const create = reinterpret_cast<void*>(GetProcAddress(ngx, "NVSDK_NGX_D3D11_CreateFeature"));
+    void* const evaluate = reinterpret_cast<void*>(GetProcAddress(ngx, "NVSDK_NGX_D3D11_EvaluateFeature"));
+    destroyFn = reinterpret_cast<DestroyFn>(GetProcAddress(ngx, "NVSDK_NGX_D3D11_DestroyParameters"));
+    if (!capability || !create) {
+        simqvfr::log_line("acc periphery dlaa: _nvngx.dll lacks a D3D11 export (capability parameters / create); ACC's "
+                          "DLSS keeps its own render size");
+        return false;
+    }
+    if (const MH_STATUS init = MH_Initialize(); init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED) {
+        simqvfr::logf("acc periphery dlaa: MinHook: %s", MH_StatusToString(init));
+        return false;
+    }
+    bool good = MH_CreateHook(capability, reinterpret_cast<void*>(&capabilityHook),
+                              reinterpret_cast<void**>(&capabilityOriginal)) == MH_OK &&
+                MH_QueueEnableHook(capability) == MH_OK;
+    if (good && allocate &&
+        MH_CreateHook(allocate, reinterpret_cast<void*>(&allocateHook), reinterpret_cast<void**>(&allocateOriginal)) == MH_OK)
+        MH_QueueEnableHook(allocate);
+    if (good && evaluate &&
+        MH_CreateHook(evaluate, reinterpret_cast<void*>(&evaluateHook), reinterpret_cast<void**>(&evaluateOriginal)) == MH_OK)
+        MH_QueueEnableHook(evaluate);
+    good = good && MH_CreateHook(create, reinterpret_cast<void*>(&createHook), reinterpret_cast<void**>(&createOriginal)) == MH_OK &&
+           MH_QueueEnableHook(create) == MH_OK && MH_ApplyQueued() == MH_OK;
+    if (!good) {
+        MH_RemoveHook(capability);
+        MH_RemoveHook(create);
+        if (allocate)
+            MH_RemoveHook(allocate);
+        if (evaluate)
+            MH_RemoveHook(evaluate);
+        simqvfr::log_line("acc periphery dlaa: could not detour NGX's D3D11 exports; ACC's DLSS keeps its own render size");
+        return false;
+    }
+    installed = true;
+    simqvfr::log_line("acc periphery dlaa: NGX's D3D11 parameter and create exports detoured (_nvngx.dll)");
+    // ACC has its bags already (it started NGX before the layer loaded): one of our own, for the callback it carries.
+    Bag* bag = nullptr;
+    if (ok(capabilityOriginal(&bag)) && bag) {
+        hook_callback(bag);
+        if (destroyFn)
+            destroyFn(bag);
+    }
+    return true;
+}
+
+PeripheryDlaaTotals periphery_dlaa_totals() {
+    PeripheryDlaaTotals t;
+    t.installed = installed.load();
+    t.callbackHooked = callbackHooked.load();
+    t.queries = queries.load();
+    t.forced = forced.load();
+    t.featuresMade = featuresMade.load();
+    t.featuresDlaa = featuresDlaa.load();
+    t.evaluations = evaluations.load();
+    for (int i = 0; i < 2; ++i) {
+        t.lastTarget[i] = lastTarget[i].load();
+        t.lastRender[i] = lastRender[i].load();
+    }
+    return t;
+}
+
+#endif
+
+}  // namespace acc

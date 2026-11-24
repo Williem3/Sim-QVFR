@@ -23,6 +23,7 @@
 #include "log.h"
 #include "games/acc/focus_dlaa.h"
 #include "games/acc/focus_view.h"
+#include "games/acc/periphery_dlaa.h"
 
 using Microsoft::WRL::ComPtr;
 namespace fv = acc::focus_view;
@@ -265,6 +266,17 @@ void fill_view(float* f, int floats, double ox, float rectX, float w, float h, f
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
+    {  // ACC's periphery at DLAA: NGX's optimal render size answered as the output (periphery_dlaa.h)
+        unsigned rw = 1039, rh = 834;
+        acc::periphery_dlaa_answer(true, 1557, 1250, rw, rh);
+        check(rw == 1557 && rh == 1250, "periphery DLAA: render = output");
+        rw = 1039, rh = 834;
+        acc::periphery_dlaa_answer(false, 1557, 1250, rw, rh);
+        check(rw == 1039 && rh == 834, "periphery DLAA off: NGX's own answer");
+        rw = 0, rh = 0;
+        acc::periphery_dlaa_answer(true, 1557, 1250, rw, rh);
+        check(rw == 0 && rh == 0, "periphery DLAA: a mode NGX doesn't offer stays unoffered");
+    }
     std::setvbuf(stdout, nullptr, _IONBF, 0);  // every line out before anything that could stop the program
     const std::filesystem::file_time_type testStart = std::filesystem::file_time_type::clock::now();
     ComPtr<ID3D11Device> device;

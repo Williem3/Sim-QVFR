@@ -406,7 +406,7 @@ void live_reload() {
     stint_check(*s);
     live_apply(s->live);
     cheeky_apply_settings(s->cheeky, s->live.gaze);
-    if (experiment.views4 && game_features().sideLoadedDlss) {
+    if (experiment.views4 && (game_features().sideLoadedDlss || game->qvfr_focus_dlss())) {
         game->qvfr_set_dlss(s->menu.dlss);  // [dlss], read with the menu's values: the adapter applies a change
         game->qvfr_set_nr(s->menu.nr);      // [dlss_nr] likewise
     }

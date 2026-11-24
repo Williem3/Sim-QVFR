@@ -21,7 +21,9 @@ struct FocusDlaaFrame {
     ID3D11Texture2D* colour = nullptr;    // the focus pair's scene colour
     ID3D11Texture2D* depth = nullptr;     // the pair's depth (R32G8X24 or R32, typeless)
     ID3D11Texture2D* velocity = nullptr;  // the pair's velocity (RGBA16 UNORM or RG16), or null: the camera's motion alone
-    unsigned width = 0, height = 0;       // each focus view
+    unsigned width = 0, height = 0;       // each focus view as drawn (its render size)
+    unsigned outWidth = 0, outHeight = 0; // and as shown: DLAA when the same (0: the same), else super resolution
+    int preset = 0;                       // NGX's render preset (0: its default for the mode)
     bool evaluate = true;                 // false: the inputs only (no NGX: checks on any GPU)
     bool reset = false;                   // no history this frame (the focus views back after frames without them)
     struct View {
@@ -36,7 +38,7 @@ struct FocusDlaaFrame {
 // game's immediate context inside one of the caller's observers; the context's state is put back before it returns.
 // False: no inputs made. Without NGX (not built in, refused: logged once) the inputs are still made.
 bool focus_dlaa_run(ID3D11Device* device, ID3D11DeviceContext* context, const FocusDlaaFrame& frame);
-// View `eye`'s anti-aliased colour (the colour's format, width x height) and the vectors its last evaluation got
+// View `eye`'s anti-aliased colour (the colour's format, outWidth x outHeight) and the vectors its last evaluation got
 // (RG16F, pixels to where the point was; made with or without NGX); null before the first.
 ID3D11Texture2D* focus_dlaa_output(int eye);
 ID3D11Texture2D* focus_dlaa_vectors(int eye);

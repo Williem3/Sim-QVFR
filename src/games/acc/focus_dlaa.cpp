@@ -1,5 +1,6 @@
 // See focus_dlaa.h.
 #include "focus_dlaa.h"
+#include "periphery_dlaa.h"
 
 #include <windows.h>
 #include <d3d11_1.h>
@@ -32,7 +33,8 @@ struct Slot {
 struct State {
     bool inputsTried = false, inputsOff = false;
     bool ngxTried = false, ngxOff = false;  // NGX: tried to start; given up for the session
-    unsigned width = 0, height = 0;
+    unsigned width = 0, height = 0, outWidth = 0, outHeight = 0;
+    int preset = 0;
     DXGI_FORMAT colourFormat = DXGI_FORMAT_UNKNOWN;
     Slot slots[2];
     ComPtr<ID3D11ComputeShader> inputs;
@@ -126,17 +128,22 @@ bool ensure_inputs(ID3D11Device* device, const FocusDlaaFrame& f) {
     D3D11_TEXTURE2D_DESC cd{};
     f.colour->GetDesc(&cd);
     const DXGI_FORMAT format = typed(cd.Format);
-    if (d.width == f.width && d.height == f.height && d.colourFormat == format && d.slots[0].depth && d.slots[1].depth)
+    const unsigned ow = f.outWidth ? f.outWidth : f.width, oh = f.outHeight ? f.outHeight : f.height;
+    if (d.width == f.width && d.height == f.height && d.outWidth == ow && d.outHeight == oh && d.preset == f.preset &&
+        d.colourFormat == format && d.slots[0].depth && d.slots[1].depth)
         return true;
-    release_slots();
+    release_slots();  // a new size, mode or preset: new features (no history)
     d.width = f.width;
     d.height = f.height;
+    d.outWidth = ow;
+    d.outHeight = oh;
+    d.preset = f.preset;
     d.colourFormat = format;
     const UINT rw = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
     for (Slot& s : d.slots)
         if (!make(device, s.depth, f.width, f.height, DXGI_FORMAT_R32_FLOAT, rw) ||
             !make(device, s.vectors, f.width, f.height, DXGI_FORMAT_R16G16_FLOAT, rw) ||
-            !make(device, s.output, f.width, f.height, format, rw | D3D11_BIND_RENDER_TARGET) ||
+            !make(device, s.output, ow, oh, format, rw | D3D11_BIND_RENDER_TARGET) ||
             FAILED(device->CreateUnorderedAccessView(s.depth.Get(), nullptr, &s.depthUav)) ||
             FAILED(device->CreateUnorderedAccessView(s.vectors.Get(), nullptr, &s.vectorsUav))) {
             d.inputsOff = true;
@@ -176,17 +183,20 @@ bool ensure_features(ID3D11Device* device, ID3D11DeviceContext* context, const F
         LARGE_INTEGER t0, t1, hz;
         QueryPerformanceFrequency(&hz);
         QueryPerformanceCounter(&t0);
-        s.feature = ngx::create(context, f.width, f.height, f.width, f.height, true, 0, result);
+        s.feature = ngx::create(context, f.width, f.height, d.outWidth, d.outHeight, true, d.preset, result);
         QueryPerformanceCounter(&t1);
         if (!s.feature) {
             char why[96];
-            std::snprintf(why, sizeof(why), "NGX refused view %d's feature at %ux%u (0x%08x)", e, f.width, f.height, result);
+            std::snprintf(why, sizeof(why), "NGX refused view %d's feature at %ux%u -> %ux%u (0x%08x)", e, f.width, f.height,
+                          d.outWidth, d.outHeight, result);
             ngx_off(why);
             return false;
         }
         ++d.totals.featuresMade;
-        simqvfr::logf("acc focus dlaa: view %d's feature made: DLAA %ux%u, colour format %d, reversed depth (%.0f ms)", e,
-                      f.width, f.height, static_cast<int>(d.colourFormat), (t1.QuadPart - t0.QuadPart) * 1000.0 / hz.QuadPart);
+        simqvfr::logf("acc focus dlaa: view %d's feature made: %s %ux%u -> %ux%u, preset %d, colour format %d, reversed depth "
+                      "(%.0f ms)", e, f.width == d.outWidth && f.height == d.outHeight ? "DLAA" : "super resolution", f.width,
+                      f.height, d.outWidth, d.outHeight, d.preset, static_cast<int>(d.colourFormat),
+                      (t1.QuadPart - t0.QuadPart) * 1000.0 / hz.QuadPart);
         if (e == 1)
             simqvfr::logf("acc focus dlaa: nvngx_dlss.dll in use: %ls",
                           ngx::loaded_dll().empty() ? L"(none named)" : ngx::loaded_dll().c_str());
@@ -199,6 +209,7 @@ bool ensure_features(ID3D11Device* device, ID3D11DeviceContext* context, const F
 bool focus_dlaa_run(ID3D11Device* device, ID3D11DeviceContext* context, const FocusDlaaFrame& f) {
     if (!device || !context || !f.colour || !f.depth || !f.width || !f.height)
         return false;
+    PeripheryDlaaOwnScope own;  // our NGX calls past the periphery DLAA hooks (periphery_dlaa.h)
     simqvfr::StateGuard guard(context);  // the game's state back when this returns
     if (!ensure_inputs(device, f))
         return false;
@@ -291,7 +302,7 @@ void focus_dlaa_stop(ID3D11Device*) {
     d.inputs.Reset();
     d.params.Reset();
     d.inputsTried = d.inputsOff = false;
-    d.width = d.height = 0;
+    d.width = d.height = d.outWidth = d.outHeight = 0;
 }
 
 FocusDlaaTotals focus_dlaa_totals() { return d.totals; }

@@ -216,6 +216,10 @@ void menu_open(int64_t now) {
         menu.model.launch.apiPath = experiment.replayCompose;
         menu.model.launch.apiDlss = experiment.replayCompose && experiment.replayDlss != 0;
         menu.model.launch.apiFocusScale = experiment.replayDlssFocusScale;
+        if (experiment.views4 && game->qvfr_focus_dlss()) {  // ACC's API path: its DLSS on the eyes, ours on the focus
+            menu.model.launch.apiDlss = true;
+            menu.model.launch.apiFocusScale = menu.model.values.dlss.focusScale;
+        }
         menu.model.dlssState.clear();
         menu.model.colorState = v4d3d11.gradeState.load(std::memory_order_relaxed);  // the Color page's note
         if (experiment.replayCompose) {  // what DLSS runs, read each time the menu is drawn

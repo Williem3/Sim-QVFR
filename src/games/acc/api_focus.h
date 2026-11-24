@@ -217,6 +217,10 @@ ApiFocusTotals api_focus_totals();
 // The API path composed by the layer (ApiFocusConfig::composed): each focus view `width` x `height` pixels for a box of
 // `boxX` x `boxY` of the eye's tangent span (any thread; taken at the next frame's start, every twin made again).
 void api_focus_set_layout(int width, int height, double boxX, double boxY);
+// The focus views' DLSS ([dlss] focus_scale, focus_preset; launch and live, any thread): drawn at `focusScalePercent` of
+// their size each way and upscaled to it by our DLSS (100: DLAA), with NGX preset `preset` (0: its default). Drawn at
+// the size shown while ACC's own DLSS is off or ours can't run. Taken at a frame's start (a new mode: every twin again).
+void api_focus_set_dlss(int focusScalePercent, int preset);
 // Tests: a development switch flipped (1 the AO resample, 2 the reflections' resample, 3 the filter from the unfiltered
 // tracing image), as Ctrl+Alt+1 / 2 / 3 do in development builds.
 void api_focus_test_switch(int which);
