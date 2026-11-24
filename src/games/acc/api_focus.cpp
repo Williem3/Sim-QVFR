@@ -4000,8 +4000,16 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
     }
     if (bindTargets)
         context->OMSetRenderTargets(static_cast<UINT>(rtTop), rtvs, dsv);
-    if (toneLike)  // the focus view's final image when the layer composes
+    if (toneLike) {  // the focus view's final image when the layer composes
+        static unsigned toneDraws[2] = {0, 0};
+        if (toneDraws[e]++ < 4 || fs.frame % 600 == 0)
+            simqvfr::logf("acc api focus: tone pass eye %d (frame %llu): the game's viewport %.0f,%.0f %.0fx%.0f; ours %.1f,%.1f "
+                          "%.1fx%.1f, %s; the scissor's left %.0f",
+                          e, static_cast<unsigned long long>(fs.frame), oldVp[0].TopLeftX, oldVp[0].TopLeftY, oldVp[0].Width,
+                          oldVp[0].Height, vp.TopLeftX, vp.TopLeftY, vp.Width, vp.Height,
+                          eyeScreen ? "over the eye's screen" : "over the focus view alone", static_cast<double>(sc.left));
         eye_size_tone_made(e, rtvTwin[0]);
+    }
     release_all(reinterpret_cast<ID3D11View* const*>(srvs), kSrvSlots);
     release_buffers(vs, kSlots);
     release_buffers(ps, kSlots);
@@ -5351,6 +5359,31 @@ void eye_size_tone_made(int e, ID3D11RenderTargetView* twin) {
                           "kept from the twin %ux%u (format %d)", e, d.Width, d.Height, static_cast<int>(d.Format));
     }
     toneMade[e] = fs.frame;
+    // Diagnostics (the right focus view black at periphery DLAA, 2026-11-24 11:40): the centre texel of this eye's slot
+    // in the final image and in ACC's DLSS output twin (the colour the pass read), a few times a session.
+    static unsigned toneChecks[2] = {0, 0};
+    if (fs.frame % 600 == 0 || toneChecks[e] < 3) {
+        ++toneChecks[e];
+        const auto centre = [&](ID3D11Texture2D* tex, float (&c)[4]) {
+            if (!tex)
+                return false;
+            const UINT x = static_cast<UINT>(focus_x0(e) + focusW / 2), y = static_cast<UINT>(focusH / 2);
+            const D3D11_BOX b1 = {x, y, 0, x + 1, y + 1, 1};
+            Readback r;
+            return read_back(tex, &b1, r) && colour_at(r, 0, 0, c);
+        };
+        float fc[4] = {}, dc[4] = {};
+        const bool haveF = centre(t.Get(), fc);
+        bool haveD = false;
+        if (acc_output_eye_size())
+            haveD = centre(twin_texture(static_cast<ID3D11Resource*>(periphery_dlaa_last_eval().output)), dc);
+        D3D11_RENDER_TARGET_VIEW_DESC rd{};
+        twin->GetDesc(&rd);
+        simqvfr::logf("acc api focus: tone check frame %llu eye %d: the final image's centre texel %s %.3f %.3f %.3f (target %ux%u, "
+                      "format %d); ACC's DLSS output twin there %s %.3f %.3f %.3f",
+                      static_cast<unsigned long long>(fs.frame), e, haveF ? "" : "(unread)", fc[0], fc[1], fc[2], d.Width,
+                      d.Height, static_cast<int>(rd.Format), haveD ? "" : "(unread)", dc[0], dc[1], dc[2]);
+    }
     if (dumpNow)
         dump_texture(t.Get(), "focus-final-" + std::to_string(e));
     if (toneMade[0] == fs.frame && toneMade[1] == fs.frame && warmFrames == 0 && (fs.abSkip == 0 || fs.abSkip == 9))
