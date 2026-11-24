@@ -674,6 +674,7 @@ struct ViewTwin {
     ID3D11Resource* game = nullptr;  // compared only
     ID3D11Texture2D* twinOf = nullptr;
     ComPtr<V> twin;                  // null: the game view isn't one to swap
+    bool outputPair = false;         // decided with ACC's output-pair targets twinned (acc_output_eye_size)
 };
 std::unordered_map<ID3D11RenderTargetView*, ViewTwin<ID3D11RenderTargetView>> rtvTwins;
 std::unordered_map<ID3D11DepthStencilView*, ViewTwin<ID3D11DepthStencilView>> dsvTwins;
@@ -687,11 +688,16 @@ V* twin_view_of(V* view, Map& map, Make make) {
     ComPtr<ID3D11Resource> r;
     view->GetResource(&r);
     // Known: the twin as made (or none: material textures, shadow maps), without describing the texture again.
+    // A view found with no twin is looked at again once ACC's output-pair targets are twinned (periphery DLAA): the right
+    // eye's tone pass target was first seen before ACC's first DLSS evaluation and kept no twin (2026-11-24 11:48).
+    const bool pairs = acc_output_eye_size();
     if (const auto it = map.find(view); it != map.end() && it->second.game == r.Get() &&
-                                        (!it->second.twinOf || has_twin(r.Get())))
+                                        (!it->second.twinOf || has_twin(r.Get())) &&
+                                        (it->second.twinOf || it->second.outputPair == pairs))
         return it->second.twin.Get();
     ID3D11Texture2D* twinTex = twin_texture(r.Get());
     auto& t = map[view];
+    t.outputPair = pairs;
     if (t.game == r.Get() && t.twinOf == twinTex && (t.twin || !twinTex))
         return t.twin.Get();
     t.game = r.Get();
@@ -3849,6 +3855,10 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
                 toneLike = sd.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE3D;
             }
     }
+    // With ACC's DLSS running, only a pass after its evaluation can be the tone mapping pass: scene passes also draw into
+    // 8-bit eye targets with a 3D texture bound (11:48: four a frame per eye, the right focus view taken from one).
+    if (toneLike && accDlssRunning && !acc_dlss_now())
+        toneLike = false;
     // Drawn over the whole eye's screen: UE's tone mapper makes its vignette (and ACC its own in VR) from the pass's
     // screen position, so drawn over the focus view alone the focus view got a whole eye's vignette of its own
     // (2026-11-23 17:18 dumps: the focus image 0.75 of the eye's at its border, 0.98 at its centre). The viewport is the
