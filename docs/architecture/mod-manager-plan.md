@@ -127,7 +127,7 @@ Each phase leaves the app working.
 3. **Trust and loading.** The pinned-thumbprint check in the core, approval by hash, refusal under anti-cheat, safe
    `LoadLibraryExW`, and a packaging guard. Status: first step done, see below.
 4. **Extract the games into their own DLLs.** The SCS games first (after `lmu/mvr_probe` becomes an engine service),
-   then X-Plane, ACC once it is remade, ACE, and LMU last. Status: SCS, X-Plane, ACE and LMU done (ACC waits for its
+   then X-Plane, ACC once it is remade, ACE, and LMU last. Status: SCS, X-Plane, ACE, LMU and rFactor 2 done (ACC waits for its
    remake), see below.
 5. **Dynamic tabs.** The launcher scans `mods/*/mod.json` and builds each tab from `settings.json`. It never loads a
    mod DLL itself. Status: first step done (the Mods card), see below.
@@ -189,7 +189,7 @@ Willie chose option A (2026-11-24): community mods may run online, but only sign
   only. Nothing is signed, so no signature is lent.
   - "The package's own" means the file, not the id: its SHA-256 must be the one the package's root `SHA256.txt`
     lists for `mods/<id>/<dll>` (`shipped_by_package`). A build tree has no `SHA256.txt`, so the path decides there.
-  - Add a mod refuses a zip that uses a first-party id (`scs`, `xplane`) unless its DLL carries the maintainer's
+  - Add a mod refuses a zip that uses a first-party id (`scs`, `xplane`, `ace`, `lmu`, `rf2`) unless its DLL carries the maintainer's
     signature. Before this (found 2026-11-24), a zip saying `"id": "scs"` replaced the shipped mod and loaded on an
     unsigned nightly with no approval.
   - Still open: a first-party mod updated from a release on an unsigned build no longer matches the package's
@@ -298,6 +298,22 @@ Left for later:
   is still before X-Plane makes any shader module.
 - **Not yet checked in a headset.** First run: X-Plane 12 from a nightly build, with the log showing the mod loaded
   and the patches in.
+
+## Phase 4: rFactor 2 as its own DLL (2026-11-25, feature/rf2-as-mod)
+
+rF2 (experimental, from development's 1.2.4) makes QVFR itself at the D3D11 level (`adapter_qvfr`). Its renderer is
+header-only; `SIM_QVFR_RF2_AS_MOD` (on for nightly packages) builds `mods\rf2\sim-qvfr-rf2.dll` from `rf2/adapter.cpp`
+and `rf2/mod_entry.cpp`. Fingerprints only: no game code, memory or addresses. ABI 1 appends it needed:
+
+- `SqvfrMod`: `adapter_qvfr`, `qvfr_set_regulator`, `qvfr_set_density`, `qvfr_set_focus_look`, `qvfr_regulator_status`.
+  An older table gets GameAdapter's defaults.
+- `SqvfrHost`: `d3d11_hooks_install_more` (the later observers `resolve`, `resolved` and `other_targets`, in their own
+  sized `SqvfrD3D11ObserversMore`, since `SqvfrD3D11Observers` has no size), `d3d11_hooks_retarget`, and
+  `gpu_load_latest` (the GPU regulator's load feed). With a core too old for the later observers, the mod's install
+  fails and rF2 runs without QVFR.
+- `SQVFR_D3D11_RESOLVE_SUBRESOURCE` (14).
+
+No settings.json: rF2's player settings (the GPU regulator) are the core's, on its Game tab.
 
 ## Phase 4, next: ACE as its own DLL (map, 2026-11-24)
 
