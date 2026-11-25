@@ -195,6 +195,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
                 refresh_checks();
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
+            record_launch();  // once it settled: the safe-mode streak and whose a crash was
             // Launch checks: Steam, ACE, the layers and the game folder change outside the launcher.
             static int ticks = 0;
             if (++ticks % 4 == 0) {

@@ -500,6 +500,7 @@ struct App {
     int colorValue = 100;
     // The game launched from here, followed until the next launch (launch_watch.h): the action bar's status.
     LaunchWatch watch;
+    bool watchRecorded = false;  // the watched launch's streak and attribution kept (record_launch)
     // Restore Defaults: the settings before it, for Undo (the action bar, Ctrl+Z) until the next change.
     std::optional<Settings> undoRestore;
     // The last few sessions (session_history.h), newest first, each with the settings it ran with: Diagnostics compares
@@ -750,6 +751,13 @@ float game_page(float x, float y, float w, bool draw);
 
 // pane_mods.cpp: the Mods card on the Game tab; the mods read again; a control of its own used (true: handled).
 void mods_refresh();
+// The installed mods as the crash attribution knows them (crash_blame.h): read first if they weren't.
+std::vector<BlameMod> blame_mods();
+// app_actions.cpp: a finished launch's crash streak and attribution kept, once it settled (safe_mode.h, crash_blame.h);
+// the sheet for a crash or fault in a mod (the launch badge's LaunchLink::Mod): whose it was, where to report it, and
+// one launch without it once safe mode is offered.
+void record_launch(bool exited = false);  // exited: the game exited, even before it settled
+void open_mod_crash_sheet();
 bool mods_press(Ctl id, int option);
 float settings_pane(float x, float y, float w, bool draw);  // the Settings panel: the Mods section
 

@@ -36,6 +36,7 @@
 #include "../games/game.h"
 #include "../ini.h"
 #include "../lang.h"
+#include "../mod_api/mod_trust.h"
 #include "../log_prefix.h"
 #include "../profile/profiles.h"
 #include "../probe/hang_dump.h"
@@ -49,6 +50,7 @@
 #include "log_retention.h"
 #include "preflight.h"
 #include "report.h"
+#include "safe_mode.h"
 #include "settings.h"
 #include "signature_check.h"
 
@@ -489,6 +491,11 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
         variables.emplace_back(L"XR_LOADER_DEBUG", L"warn");
     if (debugLogs > 0)
         variables.emplace_back(L"SIM_QVFR_LOG_LEVEL", L"debug");
+    // Safe mode (safe_mode.h): the one launch without the community mod the player chose after two crashes in a row.
+    // The layer leaves it out (mod_trust.h safe_mode_names: never a first-party mod).
+    const SafeMode safeMode = read_safe_mode(ini.wstring(), widen(info.id));
+    if (safeMode.next && !safeMode.modId.empty())
+        variables.emplace_back(simqvfr::mod_api::kSafeModeEnv, safeMode.modId);
     // An elevated game's OpenXR loader ignores XR_API_LAYER_PATH and reads explicit layers from HKLM alone, so the
     // manifests XR_ENABLE_API_LAYERS names are registered there for this launch (explicit_layers.h), unless
     // [launcher] elevated_registration=0.
@@ -661,6 +668,12 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
     say(L"Started " + std::wstring(info.name) + L" (pid " + std::to_wstring(pi.dwProcessId) + L").");
     if (baseline)  // one launch only
         WritePrivateProfileStringW(L"launcher", L"baseline_next", L"0", ini.c_str());
+    if (safeMode.next) {  // one launch only
+        SafeMode used = safeMode;
+        used.next = false;
+        write_safe_mode(ini.wstring(), widen(info.id), used);
+        say(L"  safe mode: " + safeMode.modId + L" left out of this launch (two crashes in a row with it)");
+    }
     if (debugLogs > 0)
         WritePrivateProfileStringW(L"launcher", L"debug_logs", std::to_wstring(debugLogs - 1).c_str(), ini.c_str());
     if (pi.hThread)

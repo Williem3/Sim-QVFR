@@ -2,9 +2,161 @@
 // retention, the session history, the game tabs, per-game settings, older versions' leftovers, and an elevated
 // launch's explicit registrations (explicit_layers.h) on a scratch registry key.
 #include "launcher_test_kit.h"
+#include "launcher/crash_blame.h"
 #include "launcher/mod_catalog.h"
+#include "launcher/safe_mode.h"
+
+#include <dbghelp.h>
 
 namespace {
+
+// A minidump of this process at an access violation of its own (MiniDumpWriteDump with the exception), at `path`.
+// (dbghelp loaded here, not linked: the one test program's other tests check it never loads in their processes)
+volatile int* volatile nowhere = nullptr;
+decltype(&MiniDumpWriteDump) writeDump = nullptr;
+LONG dump_here(EXCEPTION_POINTERS* p, const wchar_t* path) {
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+        MINIDUMP_EXCEPTION_INFORMATION e{GetCurrentThreadId(), p, FALSE};
+        if (writeDump)
+            writeDump(GetCurrentProcess(), GetCurrentProcessId(), f, MiniDumpNormal, &e, nullptr, nullptr);
+        CloseHandle(f);
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+bool fault_into_dump(const wchar_t* path) {
+    if (HMODULE dbghelp = LoadLibraryExW(L"dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32))
+        writeDump = reinterpret_cast<decltype(&MiniDumpWriteDump)>(GetProcAddress(dbghelp, "MiniDumpWriteDump"));
+    __try {
+        *nowhere = 1;
+    } __except (dump_here(GetExceptionInformation(), path)) {
+        return true;
+    }
+    return false;
+}
+
+// Whose a crash was (crash_blame.h), what the action bar says of it, and safe mode (safe_mode.h).
+void crash_blame_checks() {
+    // The layer's log: the mod that loaded and the guard's fault.
+    const std::string log =
+        "[10:00:00.100] game: Test Game's mod loaded from E:\\pkg\\mods\\hello\\sqvfr-mod-hello.dll: third-party (approved "
+        "by hash), ABI 1, its table 400 bytes\n"
+        "[10:00:05.000] mod: hello faulted in frame_end (exception 0xC0000005 at sqvfr-mod-hello.dll+0x1a2b0): it is off "
+        "for the rest of this session, the game runs on without it\n"
+        "[10:00:05.001] mod: hello faulted in frame_end (exception 0xC000001D at sqvfr-mod-hello.dll+0x10): second\n";
+    const LayerModLog l = read_layer_mod_log(log);
+    check(l.modPath == L"E:\\pkg\\mods\\hello\\sqvfr-mod-hello.dll" && l.trust == "third-party",
+          "crash blame: the log's loaded mod and its trust");
+    check(l.guard.known() && l.guard.modId == "hello" && l.guard.entry == "frame_end" && l.guard.code == 0xC0000005 &&
+              l.guard.module == L"sqvfr-mod-hello.dll" && l.guard.offset == 0x1a2b0 && !l.guard.ours,
+          "crash blame: the guard's first fault, whole");
+    const LayerModLog ours = read_layer_mod_log(
+        "mod: hello faulted in qvfr_start (exception 0xC0000005 at sim-qvfr.dll+0x99, Sim-QVFR's own code, called by "
+        "the mod): it is off\n");
+    check(ours.guard.ours && ours.guard.module == L"sim-qvfr.dll" && ours.guard.offset == 0x99,
+          "crash blame: a fault in sim-qvfr.dll during a mod's call is marked ours");
+    check(!read_layer_mod_log("game: Test Game's mod hello left out of this launch (safe mode, ...)\n").guard.known() &&
+              read_layer_mod_log("game: Test Game's mod hello left out of this launch (safe mode, ...)\n").safeModeMod ==
+                  L"hello",
+          "crash blame: the log's safe-mode line");
+
+    std::vector<BlameMod> mods(2);
+    mods[0] = {L"hello", L"Hello", L"0.1.0", L"Ann", L"https://example.org/hello", L"E:\\pkg\\mods\\hello", true, false};
+    mods[1] = {L"scs", L"SCS games", L"1.0", L"Sim-QVFR", L"", L"E:\\pkg\\mods\\scs", false, false};
+    CrashFault f;
+    f.from = CrashFault::From::Windows;
+    f.module = L"E:\\pkg\\mods\\hello\\sqvfr-mod-hello.dll";
+    f.code = 0xC0000005;
+    CrashBlame b = blame_fault(f, mods);
+    check(b.owner == CrashOwner::TheirMod && b.mod.id == L"hello" && b.moduleName == L"sqvfr-mod-hello.dll",
+          "crash blame: a fault in a community mod's DLL is its author's");
+    check(blame_text(b).find(L"community mod Hello v0.1.0 by Ann") != std::wstring::npos &&
+              blame_text(b).find(L"https://example.org/hello") != std::wstring::npos,
+          "crash blame: the report line names the mod, its version, author and link");
+    f.module = L"E:\\pkg\\mods\\scs\\sim-qvfr-scs.dll";
+    check(blame_fault(f, mods).owner == CrashOwner::OurMod, "crash blame: our own mod's fault is ours");
+    f.module = L"E:\\pkg\\layer\\sim-qvfr.dll";
+    check(blame_fault(f, mods).owner == CrashOwner::Core, "crash blame: sim-qvfr.dll is ours");
+    f.module = L"C:\\Windows\\System32\\DriverStore\\nvwgf2umx.dll";
+    check(blame_fault(f, mods).owner == CrashOwner::Other, "crash blame: a driver's fault is nobody's here");
+    f.module = L"E:\\pkg\\mods\\hello2\\x.dll";
+    check(blame_fault(f, mods).owner == CrashOwner::Other, "crash blame: a folder that only starts with a mod's isn't it");
+    check(blame_fault(l.guard, mods).owner == CrashOwner::TheirMod, "crash blame: the guard's fault in a community mod");
+    check(blame_fault(ours.guard, mods).owner == CrashOwner::Core, "crash blame: the guard's fault in our host entry");
+
+    // A real minidump: its exception and the module holding the address.
+    const fs::path scratch = temp_path(L"simqvfr-crash-blame-test");
+    std::error_code made;
+    fs::create_directories(scratch, made);
+    const fs::path dump = scratch / L"fault.dmp";
+    check(fault_into_dump(dump.c_str()), "crash blame: the test faulted");
+    CrashFault d;
+    wchar_t self[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    check(dump_fault(dump.wstring(), d) && d.from == CrashFault::From::Dump && d.code == 0xC0000005 &&
+              _wcsicmp(fs::path(d.module).filename().c_str(), fs::path(self).filename().c_str()) == 0 && d.offset > 0,
+          "crash blame: a minidump's fault and module");
+    std::vector<BlameMod> asMod(1);
+    asMod[0] = {L"tests", L"Tests", L"1", L"Bob", L"https://example.org/t", fs::path(self).parent_path().wstring(), true, false};
+    check(blame_fault(d, asMod).owner == CrashOwner::TheirMod, "crash blame: a dump's module in a mod's folder");
+    check(!dump_fault((scratch / L"none.dmp").wstring(), d), "crash blame: no dump, no fault");
+
+    // What the action bar says.
+    const std::wstring game = L"Test Game";
+    LaunchSeen s;
+    s.exited = true;
+    s.layerLoaded = true;
+    s.ranSeconds = 120;
+    s.exitCode = 0xC0000005;
+    s.loadedMod = mods[0];
+    s.blame = b;  // in the community mod's DLL (Windows' record)
+    LaunchOutcome o = launch_outcome(s, game);
+    check(o.state == LaunchState::Crashed && o.link == LaunchLink::Mod &&
+              o.text == L"Test Game crashed in the mod Hello by Ann · What to do",
+          "launch status: a crash in a community mod sends the player to its author");
+    s.crashStreak = 2;
+    o = launch_outcome(s, game);
+    check(o.link == LaunchLink::Mod && o.text == L"Test Game crashed in the mod Hello by Ann · Launch once without Hello?",
+          "launch status: the second crash in a row offers a launch without the mod");
+    s.crashStreak = 1;
+    s.blame = blame_fault(CrashFault{CrashFault::From::Dump, L"E:\\pkg\\layer\\sim-qvfr.dll", 0xC0000005, 0x10}, mods);
+    o = launch_outcome(s, game);
+    check(o.link == LaunchLink::Report && o.text == L"Test Game crashed in Sim-QVFR (sim-qvfr.dll) after 2 min · Report an issue",
+          "launch status: a crash in the core stays ours");
+    s.exitCode = 0;
+    s.modLog = l;
+    s.blame = blame_fault(l.guard, mods);
+    o = launch_outcome(s, game);
+    check(o.state == LaunchState::Closed && o.tone == 1 && o.link == LaunchLink::Mod &&
+              o.text == L"Test Game closed after 2 min · the mod Hello by Ann faulted and was turned off",
+          "launch status: a fault the guard stopped, the game ran on");
+    s.modLog = ours;
+    s.blame = blame_fault(ours.guard, mods);
+    o = launch_outcome(s, game);
+    check(o.link == LaunchLink::Report && o.text.find(L"Sim-QVFR stopped a fault in Hello and turned it off") != std::wstring::npos,
+          "launch status: a fault in our host entry stays ours");
+    check(launch_clean(s) && !launch_crashed(s), "launch status: a run the guard kept going is clean");
+
+    // Safe mode.
+    SafeMode m;
+    m = after_launch(m, true, false, L"hello");
+    check(m.streak == 1 && m.modId == L"hello" && !m.offered(), "safe mode: one crash, no offer yet");
+    m = after_launch(m, true, false, L"hello");
+    check(m.streak == 2 && m.offered(), "safe mode: two crashes in a row with the mod: offered");
+    m = after_launch(m, true, false, L"");
+    check(m.streak == 2, "safe mode: a crash without a community mod counts for nothing");
+    m = after_launch(m, true, false, L"other");
+    check(m.streak == 1 && m.modId == L"other", "safe mode: another mod starts its own count");
+    m = after_launch(m, false, true, L"other");
+    check(m == SafeMode{}, "safe mode: a clean run clears it");
+    m = after_launch(m, false, false, L"hello");
+    check(m.streak == 0, "safe mode: a close without Sim-QVFR neither counts nor clears");
+    const std::wstring ini = (scratch / L"safe-mode.ini").wstring();
+    SafeMode w{2, L"hello", true};
+    check(write_safe_mode(ini, L"testgame", w) && read_safe_mode(ini, L"testgame") == w &&
+              read_safe_mode(ini, L"other") == SafeMode{},
+          "safe mode: kept per game in the ini");
+}
 
 // The game tabs (game_tabs.h; the Games pane): the hidden list, the colours as text, HSV, readable accents, and the
 // settings keeping both launcher-wide.
@@ -1096,6 +1248,7 @@ int SIM_QVFR_TEST_MAIN() {
     mod_catalog_checks();
     game_tabs_checks();
     launch_status_checks();
+    crash_blame_checks();
     session_history_checks();
     log_retention_checks();
     log_retention_strict_checks();

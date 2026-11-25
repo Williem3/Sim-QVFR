@@ -1029,6 +1029,27 @@ void start_mod_add(const std::wstring& zip) {
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
+std::vector<BlameMod> blame_mods() {
+    if (!app.modsRead)
+        mods_refresh();
+    std::vector<BlameMod> out;
+    for (size_t i = 0; i < app.mods.size(); ++i) {
+        const ModEntry& m = app.mods[i];
+        BlameMod b;
+        b.id = m.id;
+        b.name = m.name;
+        b.version = m.version;
+        b.author = m.author;
+        b.source = m.source;
+        b.folder = m.folder;
+        b.developer = m.developer;
+        // the core's own decision: a mod it takes for third-party is a community mod (its author's)
+        b.thirdParty = m.developer || (i < app.modStatus.size() && app.modStatus[i].offline.trust == ModTrust::Community);
+        out.push_back(std::move(b));
+    }
+    return out;
+}
+
 void mods_refresh() {
     app.modsRead = true;
     const mod_api::ModFacts core = mod_api::read_mod_facts((fs::path(layer_folder()) / L"sim-qvfr.dll").wstring());

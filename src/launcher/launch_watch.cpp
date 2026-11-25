@@ -9,6 +9,7 @@
 #include "../lang.h"
 #include "launch_plan.h"
 #include "report.h"
+#include "safe_mode.h"
 #include "settings.h"
 
 namespace fs = std::filesystem;
@@ -102,9 +103,23 @@ std::wstring loader_error(const std::string& output) {
     return {};
 }
 
+bool launch_crashed(const LaunchSeen& seen) {
+    return seen.exited && (seen.hang || seen.crashReport || crash_exit_code(seen.exitCode));
+}
+
+bool launch_clean(const LaunchSeen& seen) { return seen.exited && seen.layerLoaded && !launch_crashed(seen); }
+
 LaunchOutcome launch_outcome(const LaunchSeen& seen, const std::wstring& name) {
     using lang::tr;
     using lang::trf;
+    const BlameMod& bm = seen.blame.mod;
+    const std::wstring modName = bm.name.empty() ? bm.id : bm.name;
+    const std::wstring author = bm.author.empty() ? std::wstring(tr(L"its author")) : bm.author;
+    const std::wstring loadedName = seen.loadedMod.name.empty() ? seen.loadedMod.id : seen.loadedMod.name;
+    // Two crashes in a row with this community mod: one launch without it is offered (safe_mode.h).
+    const bool offerSafe = seen.thirdPartyLoaded() && seen.crashStreak >= kSafeModeCrashes;
+    const std::wstring safe =
+        offerSafe ? L" · " + trf(L"Launch once without {mod}?", {{L"mod", loadedName}}) : std::wstring();
     const std::wstring openxr = seen.loaderError.empty() ? L"" : L" · OpenXR: " + seen.loaderError;
     const std::wstring report = L" · " + std::wstring(tr(L"Report an issue"));
     if (!seen.exited) {
@@ -122,18 +137,51 @@ LaunchOutcome launch_outcome(const LaunchSeen& seen, const std::wstring& name) {
     const std::wstring ran = duration_text(seen.ranSeconds);
     if (seen.hang)
         return {LaunchState::Crashed, 2,
-                trf(L"{game} stopped responding after {time}", {{L"game", name}, {L"time", ran}}) + report,
-                LaunchLink::Report};
-    if (seen.crashReport || crash_exit_code(seen.exitCode))
+                trf(L"{game} stopped responding after {time}", {{L"game", name}, {L"time", ran}}) +
+                    (offerSafe ? safe : report),
+                offerSafe ? LaunchLink::Mod : LaunchLink::Report};
+    if (seen.crashReport || crash_exit_code(seen.exitCode)) {
+        // Whose it was (crash_blame.h): a community mod's goes to its author; ours, or a host entry's, stays ours.
+        const bool crashRecord = seen.blame.fault.from == CrashFault::From::Dump ||
+                                 seen.blame.fault.from == CrashFault::From::Windows;
+        if (crashRecord && seen.blame.owner == CrashOwner::TheirMod)
+            return {LaunchState::Crashed, 2,
+                    trf(L"{game} crashed in the mod {mod} by {author}",
+                        {{L"game", name}, {L"mod", modName}, {L"author", author}}) +
+                        (offerSafe ? safe : L" · " + std::wstring(tr(L"What to do"))),
+                    LaunchLink::Mod};
+        if (crashRecord && (seen.blame.owner == CrashOwner::Core || seen.blame.owner == CrashOwner::OurMod))
+            return {LaunchState::Crashed, 2,
+                    trf(L"{game} crashed in Sim-QVFR ({module}) after {time}",
+                        {{L"game", name}, {L"module", seen.blame.moduleName}, {L"time", ran}}) +
+                        (offerSafe ? safe : report),
+                    offerSafe ? LaunchLink::Mod : LaunchLink::Report};
         return {LaunchState::Crashed, 2,
                 (seen.layerLoaded ? trf(L"{game} crashed after {time}", {{L"game", name}, {L"time", ran}})
                                   : trf(L"{game} crashed while starting", {{L"game", name}})) +
-                    report,
-                LaunchLink::Report};
+                    (offerSafe ? safe : report),
+                offerSafe ? LaunchLink::Mod : LaunchLink::Report};
+    }
     if (!seen.layerLoaded)
         return {LaunchState::ClosedNoLayer, 1,
                 trf(L"{game} closed without loading Sim-QVFR", {{L"game", name}}) + (openxr.empty() ? report : openxr),
                 LaunchLink::Report};
+    // The core's guard stopped a fault in the mod and turned it off; the game ran on (mod_api/mod_guard.h).
+    if (seen.modLog.guard.known()) {
+        const std::wstring closed = trf(L"{game} closed after {time}", {{L"game", name}, {L"time", ran}});
+        if (seen.blame.owner == CrashOwner::TheirMod)
+            return {LaunchState::Closed, 1,
+                    closed + L" · " +
+                        trf(L"the mod {mod} by {author} faulted and was turned off",
+                            {{L"mod", modName}, {L"author", author}}),
+                    LaunchLink::Mod};
+        return {LaunchState::Closed, 1,
+                closed + L" · " +
+                    trf(L"Sim-QVFR stopped a fault in {mod} and turned it off",
+                        {{L"mod", modName.empty() ? widen(seen.modLog.guard.modId) : modName}}) +
+                    report,
+                LaunchLink::Report};
+    }
     return {LaunchState::Closed, 0,
             trf(L"{game} closed after {time}", {{L"game", name}, {L"time", ran}}) +
                 (seen.fps > 0 ? L" · " + fps_text(seen.fps) : L""),
@@ -141,8 +189,18 @@ LaunchOutcome launch_outcome(const LaunchSeen& seen, const std::wstring& name) {
 }
 
 void LaunchWatch::start(const LaunchedGame& launched, const games::GameInfo& game, const std::wstring& runtimeIni,
-                        const std::wstring& crashFolder) {
+                        const std::wstring& crashFolder, std::vector<BlameMod> mods, int streak) {
     stop();
+    mods_ = std::move(mods);
+    priorStreak_ = streak;
+    logRead_ = false;
+    exe_.clear();
+    if (launched.process) {
+        wchar_t image[MAX_PATH] = {};
+        DWORD n = MAX_PATH;
+        if (QueryFullProcessImageNameW(launched.process, 0, image, &n))
+            exe_ = fs::path(image).filename().wstring();
+    }
     game_ = &game;
     process_ = launched.process;
     pid_ = launched.pid;
@@ -166,6 +224,62 @@ void LaunchWatch::stop() {
 }
 
 LaunchOutcome LaunchWatch::outcome() const { return launch_outcome(seen_, game_ ? game_->name : L""); }
+
+bool LaunchWatch::settled() const {
+    return game_ && seen_.exited && seconds_between(exitedAt_, now_ticks()) > kCrashReportSeconds;
+}
+
+namespace {
+
+// A dump since `since` in the game's crash reports (its report folders) or Windows' LocalDumps of the process.
+bool crash_dump_fault(const std::wstring& crashFolder, const std::wstring& exe, DWORD pid, uint64_t since,
+                      CrashFault& fault) {
+    std::error_code ec;
+    if (!crashFolder.empty())
+        for (fs::directory_iterator it(crashFolder, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code e;
+            if (!it->is_directory(e))
+                continue;
+            for (fs::directory_iterator f(it->path(), e), fend; !e && f != fend; f.increment(e)) {
+                const fs::path& p = f->path();
+                if (_wcsicmp(p.extension().c_str(), L".dmp") != 0)
+                    continue;
+                WIN32_FILE_ATTRIBUTE_DATA a{};
+                if (GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &a) && ticks(a.ftLastWriteTime) >= since &&
+                    dump_fault(p.wstring(), fault))
+                    return true;
+            }
+        }
+    wchar_t local[MAX_PATH] = {};
+    if (!exe.empty() && pid && GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH)) {
+        const fs::path dump = fs::path(local) / L"CrashDumps" / (exe + L"." + std::to_wstring(pid) + L".dmp");
+        WIN32_FILE_ATTRIBUTE_DATA a{};
+        if (GetFileAttributesExW(dump.c_str(), GetFileExInfoStandard, &a) && ticks(a.ftLastWriteTime) >= since &&
+            dump_fault(dump.wstring(), fault))
+            return true;
+    }
+    return false;
+}
+
+std::string read_text(const std::wstring& path) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                              OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return {};
+    std::string text;
+    LARGE_INTEGER size{};
+    if (GetFileSizeEx(file, &size) && size.QuadPart > 0 && size.QuadPart < (64ll << 20)) {
+        text.resize(static_cast<size_t>(size.QuadPart));
+        DWORD read = 0;
+        if (!ReadFile(file, text.data(), static_cast<DWORD>(text.size()), &read, nullptr))
+            read = 0;
+        text.resize(read);
+    }
+    CloseHandle(file);
+    return text;
+}
+
+}  // namespace
 
 bool LaunchWatch::poll() {
     if (!game_)
@@ -229,6 +343,30 @@ bool LaunchWatch::poll() {
             if (!log_.empty() && _wcsicmp(session.log.c_str(), log_.c_str()) == 0 && session.fps > 0)
                 seen_.fps = session.fps;
         }
+        // The launch's log (complete once the game has exited): its mod, and a fault the guard stopped.
+        if (!logRead_ && !log_.empty()) {
+            logRead_ = true;
+            seen_.modLog = read_layer_mod_log(read_text(log_));
+            if (const BlameMod* m = mod_at(seen_.modLog.modPath, mods_))
+                seen_.loadedMod = *m;
+            // the core's own word: a mod it took for "third-party" is a community mod, whatever the catalog says now
+            if (!seen_.loadedMod.id.empty() && seen_.modLog.trust == "third-party")
+                seen_.loadedMod.thirdParty = true;
+        }
+        // Whose a crash was: a dump, else Windows' record (written a moment after the exit), else the guard's.
+        if (launch_crashed(seen_) && !seen_.hang && seen_.blame.fault.from != CrashFault::From::Dump &&
+            seen_.blame.fault.from != CrashFault::From::Windows) {
+            CrashFault fault;
+            if (crash_dump_fault(crashFolder_, exe_, pid_, started_, fault) || windows_fault(pid_, started_, fault))
+                seen_.blame = blame_fault(fault, mods_);
+        }
+        if (seen_.blame.fault.from == CrashFault::From::None && seen_.modLog.guard.known())
+            seen_.blame = blame_fault(seen_.modLog.guard, mods_);
+        const std::wstring community = seen_.thirdPartyLoaded() ? seen_.loadedMod.id : std::wstring();
+        SafeMode prior;
+        prior.streak = priorStreak_;
+        prior.modId = community;
+        seen_.crashStreak = after_launch(prior, launch_crashed(seen_), launch_clean(seen_), community).streak;
     }
     return launch_outcome(seen_, game_->name).text != launch_outcome(before, game_->name).text;
 }

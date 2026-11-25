@@ -972,6 +972,8 @@ std::wstring issue_details(const IssueReport& r) {
              L")\n";
     if (!r.gameSettings.empty())  // as the newest launch read them; game-settings-<time>.txt in the zip has each run's
         b += L"- **Game graphics (last launch):** " + r.gameSettings + L"\n";
+    if (!r.lastCrash.empty())  // whose it was (crash_blame.h): a community mod's goes to its author
+        b += L"- **Last crash:** " + r.lastCrash + L"\n";
     b += L"\n**Last session**\n```text\n" + without_folders(session_summary_text(rt)) + L"```\n";
     return b;
 }

@@ -9,6 +9,7 @@
 
 #include <windows.h>
 #include <dwmapi.h>
+#include <shellapi.h>
 
 #include "../launcher.h"
 #include "../launch_plan.h"
@@ -16,6 +17,7 @@
 #include "../report.h"
 #include "../game_tabs.h"
 #include "../settings.h"
+#include "../safe_mode.h"
 #include "../session_history.h"
 #include "../../games/game.h"
 #include "../../engine/fsr_probe.h"
@@ -584,6 +586,11 @@ void launch() {
 
 namespace {
 
+void open_url(const std::wstring& url) {
+    if (url.rfind(L"https://", 0) == 0)  // mod.json's source link, checked https (mod_catalog.h valid_source_link)
+        ShellExecuteW(app.hwnd, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
 // The launch itself (main.cpp's launch_game), then the watch on what becomes of it.
 void start_launch() {
     app.status = Status::Starting;
@@ -603,13 +610,107 @@ void start_launch() {
         const Settings now = load_settings(app.ini);
         app.s.baselineNext = now.baselineNext;
         app.s.debugLogs = now.debugLogs;
+        const std::wstring gameId = widen(games::launcher_game().id);
         app.watch.start(launched, games::launcher_game(), runtime_info_path(),
-                        game_crashes_folder(games::launcher_game().crashReports));
+                        game_crashes_folder(games::launcher_game().crashReports), blame_mods(),
+                        read_safe_mode(app.ini, gameId).streak);
+        app.watchRecorded = false;
         refresh_checks();
     }
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
 }  // namespace
+
+
+void record_launch(bool exited) {
+    if (app.watchRecorded || !app.watch.active() ||
+        !(app.watch.settled() || (exited && app.watch.seen().exited)))
+        return;
+    app.watchRecorded = true;
+    const LaunchSeen& seen = app.watch.seen();
+    const std::wstring gameId = widen(app.watch.game()->id);
+    const std::wstring community = seen.thirdPartyLoaded() ? seen.loadedMod.id : std::wstring();
+    const SafeMode before = read_safe_mode(app.ini, gameId);
+    const SafeMode after = after_launch(before, launch_crashed(seen), launch_clean(seen), community);
+    if (!(after == before))
+        write_safe_mode(app.ini, gameId, after);
+    if (launch_crashed(seen) || seen.modLog.guard.known())
+        save_last_crash(runtime_info_path(), app.watch.game()->name, seen.blame, !launch_crashed(seen));
+}
+
+void open_mod_crash_sheet() {
+    if (!app.watch.active())
+        return;
+    const LaunchSeen& seen = app.watch.seen();
+    const games::GameInfo& game = *app.watch.game();
+    const std::wstring gameId = widen(game.id);
+    const bool crashed = launch_crashed(seen);
+    // The mod: the one the crash or the guard names, else the community mod that loaded.
+    const BlameMod mod = !seen.blame.mod.id.empty() ? seen.blame.mod : seen.loadedMod;
+    const std::wstring name = mod.name.empty() ? mod.id : mod.name;
+    const std::wstring author = mod.author.empty() ? std::wstring(tr(L"its author")) : mod.author;
+    const bool theirs = seen.blame.owner == CrashOwner::TheirMod;
+    const bool offerSafe = seen.thirdPartyLoaded() && seen.crashStreak >= kSafeModeCrashes;
+    Sheet s;
+    s.width = 520;
+    s.title = theirs ? (crashed ? trf(L"{game} crashed in {mod}", {{L"game", game.name}, {L"mod", name}})
+                                : trf(L"{mod} faulted and was turned off", {{L"mod", name}}))
+                     : trf(L"{game} keeps crashing with {mod}", {{L"game", game.name}, {L"mod", name}});
+    std::wstring text;
+    if (theirs) {
+        text = trf(L"The fault was in {module}, part of the mod {mod} {version} by {author}: a community mod, not part "
+                   L"of Sim-QVFR.",
+                   {{L"module", seen.blame.moduleName.empty() ? std::wstring(tr(L"the mod")) : seen.blame.moduleName},
+                    {L"mod", name},
+                    {L"version", mod.version.empty() ? L"" : L"v" + mod.version},
+                    {L"author", author}});
+        if (!crashed)
+            text += L" " + std::wstring(tr(L"Sim-QVFR stopped the fault and turned the mod off for the rest of that "
+                                           L"session; the game ran on without it."));
+        text += L"\n\n" + (mod.source.empty()
+                                 ? std::wstring(tr(L"Please tell the mod's author. Report an issue makes a zip of the logs "
+                                                   L"you can send them."))
+                                 : trf(L"Please report it to the mod's author at {link}. Report an issue makes a zip of the "
+                                       L"logs you can attach there.",
+                                       {{L"link", mod.source}}));
+    } else {
+        text = trf(L"{game} crashed {count} times in a row with the community mod {mod} by {author} loaded. Where the "
+                   L"crash was doesn't show it was the mod's, but a launch without it tells.",
+                   {{L"game", game.name}, {L"count", std::to_wstring(seen.crashStreak)}, {L"mod", name}, {L"author", author}});
+    }
+    if (offerSafe)
+        text += L"\n\n" + trf(L"Launch once without {mod}: {game} then runs without the mod, and Sim-QVFR only logs "
+                                L"(the game's own VR). The next launch has the mod again.",
+                                {{L"mod", name}, {L"game", game.name}});
+    s.text = text;
+    s.buttons = {tr(L"Close"), tr(L"Report an issue")};
+    const bool link = !mod.source.empty();
+    if (link)
+        s.buttons.push_back(tr(L"Open the mod's page"));
+    if (offerSafe)
+        s.buttons.push_back(tr(L"Launch without it"));
+    s.focus = static_cast<int>(s.buttons.size()) - 1;
+    const std::wstring source = mod.source, modId = mod.id;
+    s.done = [link, offerSafe, source, modId, gameId](int button, const std::wstring&) {
+        if (button == 1) {
+            app.reportKind = 1;  // kIssueKinds: Crash or freeze
+            show_page(Pane::Game);
+            open_panel(PanelKind::Report);
+        } else if (link && button == 2) {
+            open_url(source);
+        } else if (offerSafe && button == (link ? 3 : 2)) {
+            record_launch(true);
+            SafeMode st = read_safe_mode(app.ini, gameId);
+            st.modId = modId;
+            st.next = true;
+            write_safe_mode(app.ini, gameId, st);
+            app.watch.stop();
+            launch();
+        }
+        InvalidateRect(app.hwnd, nullptr, FALSE);
+    };
+    open_sheet(std::move(s));
+}
 
 }  // namespace simqvfr::launcher::ui::win

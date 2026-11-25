@@ -63,15 +63,19 @@ void activate(Ctl id, int option) {
     case kUndoChange: undo_change(); return;
     case kLaunchBadge: {
         const LaunchOutcome o = app.watch.outcome();
-        if (o.link == LaunchLink::Diagnostics) {
+        if (o.link == LaunchLink::Mod) {
+            open_mod_crash_sheet();
+        } else if (o.link == LaunchLink::Diagnostics) {
             jump_to({tr(L"Diagnostics"), tr(L"Diagnostics"), Pane::Game});
         } else if (o.link == LaunchLink::Report) {
             if (o.state == LaunchState::Crashed)
                 app.reportKind = 1;  // kIssueKinds: Crash or freeze
             show_page(Pane::Game);
             open_panel(PanelKind::Report);
-            if (o.finished())
+            if (o.finished()) {
+                record_launch(true);
                 app.watch.stop();  // seen: Report an issue has its logs
+            }
         }
         return;
     }

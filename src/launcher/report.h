@@ -133,6 +133,7 @@ struct IssueReport {
     std::wstring description;   // what happened, as typed in the launcher (may be empty)
     std::vector<Cause> causes;  // likely_causes
     std::wstring gameSettings;  // the newest launch's game graphics (newest_game_settings); empty: none copied
+    std::wstring lastCrash;     // whose the last crash or mod fault was (crash_blame.h last_crash_text); empty: none
 };
 // The newest run folder's copy of the game's graphics settings (game_settings_snapshot.h), its summary line; empty when
 // the newest launch made none (a game with no reader yet).
