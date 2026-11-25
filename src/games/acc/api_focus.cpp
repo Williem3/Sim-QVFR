@@ -7030,8 +7030,7 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
         release_all(reinterpret_cast<ID3D11View* const*>(srvs), 32);
         release_all(reinterpret_cast<ID3D11View* const*>(uavs), 8);
         if (e >= 0 && trace_frame())
-            census.text += "    > an HZB build of eye " + std::to_string(e) + "
-";
+            census.text += "    > an HZB build of eye " + std::to_string(e) + "\n";
     }
     if (e < 0 || !cut_for(e)) {
         release_buffers(c.cs, kSlots);
