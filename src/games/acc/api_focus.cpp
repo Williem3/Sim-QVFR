@@ -119,7 +119,7 @@ bool focusComposeOff = false;
 // intermittent, so the press after seeing it shows the frames before.
 struct FrameNote {
     uint64_t frame = 0, prepass = 0, base = 0, eyeDraws = 0, eyeDispatches = 0, dlssEvals = 0, gameDraws = 0,
-             gamePairDraws = 0, batched = 0, fallback = 0, noView = 0, noTwin = 0, otherDepth = 0;
+             gamePairDraws = 0, batched = 0, fallback = 0, noView = 0, noTwin = 0, otherDepth = 0, maskDraws = 0;
     bool tone0 = false, tone1 = false, dlaa = false, record = false;
     double ms = 0;
 };
@@ -130,25 +130,29 @@ uint64_t frameNoteCount = 0, frameNoteSeq = 0;
 uint64_t gameDrawsNow = 0, gamePairDrawsNow = 0;
 // The focus views' side of each frame (the road's black pieces are in the focus views only, 2026-11-25): two-eye draws
 // recorded for them, drawn directly (fallback), and left out (no View twin, no target twin, another depth target).
-uint64_t noteBatched = 0, noteFallback = 0, noteNoView = 0, noteNoTwin = 0, noteOtherDepth = 0;
+uint64_t noteBatched = 0, noteFallback = 0, noteNoView = 0, noteNoTwin = 0, noteOtherDepth = 0, noteMask = 0;
+// This frame's shadow-mask target (UE's light attenuation: the per-eye "mask" passes) and its focus twin, for the
+// ring (the road pop-in: on single frames the focus views' lit surfaces drop to a third, 2026-11-25 ring 2206).
+ComPtr<ID3D11Texture2D> maskGameNow, maskTwinNow;
 double frameNoteLast = 0;
 void print_frame_notes() {
     if (frameNoteCount > 0) {
             std::string t = "# frame prepass base per-eye-draws dispatches dlss-evals tone0 tone1 dlaa record ms "
                             "acc-draws acc-two-eye-draws focus-two-eye-recorded focus-fallback skipped-no-view "
-                            "skipped-no-twin other-depth";
+                            "skipped-no-twin other-depth focus-mask-draws";
             char one[220];
             const uint64_t count = std::min<uint64_t>(frameNoteCount, 240);
             for (uint64_t k = frameNoteCount - count; k < frameNoteCount; ++k) {
                 const FrameNote& m = frameNotes[k % 240];
-                std::snprintf(one, sizeof(one), "\n%llu %llu %llu %llu %llu %llu %d %d %d %d %.1f %llu %llu %llu %llu %llu %llu %llu",
+                std::snprintf(one, sizeof(one), "\n%llu %llu %llu %llu %llu %llu %d %d %d %d %.1f %llu %llu %llu %llu %llu %llu %llu %llu",
                               static_cast<unsigned long long>(m.frame), static_cast<unsigned long long>(m.prepass),
                               static_cast<unsigned long long>(m.base), static_cast<unsigned long long>(m.eyeDraws),
                               static_cast<unsigned long long>(m.eyeDispatches), static_cast<unsigned long long>(m.dlssEvals),
                               m.tone0, m.tone1, m.dlaa, m.record, m.ms, static_cast<unsigned long long>(m.gameDraws),
                               static_cast<unsigned long long>(m.gamePairDraws), static_cast<unsigned long long>(m.batched),
                               static_cast<unsigned long long>(m.fallback), static_cast<unsigned long long>(m.noView),
-                              static_cast<unsigned long long>(m.noTwin), static_cast<unsigned long long>(m.otherDepth));
+                              static_cast<unsigned long long>(m.noTwin), static_cast<unsigned long long>(m.otherDepth),
+                              static_cast<unsigned long long>(m.maskDraws));
                 t += one;
             }
             const FrameNote& last = frameNotes[(frameNoteCount - 1) % 240];
@@ -4836,6 +4840,14 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
         note_stage_target(rtvs[i], rtvTwin[i], "draw", call.count, call.instances);
         dump_pass(e, rtvs[i], rtvTwin[i], "draw", call.count, call.instances);
     }
+    if (mask && rtvs[0] && rtvTwin[0]) {
+        ++noteMask;
+        ComPtr<ID3D11Resource> g, t;
+        rtvs[0]->GetResource(&g);
+        rtvTwin[0]->GetResource(&t);
+        g.As(&maskGameNow);
+        t.As(&maskTwinNow);
+    }
     ++fs.eyeDraws;
     ++totals.eyeDrawsReissued;
     windowCbsRewritten += static_cast<uint64_t>(rewritten);
@@ -8049,14 +8061,38 @@ ID3D11Texture2D* refuse_atlas(const char* why) {
 // oldest first, RGBA8 rows). The road's black pieces in the focus views come and go within frames; the press after
 // seeing one keeps it (2026-11-25).
 constexpr UINT kRingFrames = 120, kRingScale = 8;
-ComPtr<ID3D11Texture2D> ringTex;
-ComPtr<ID3D11UnorderedAccessView> ringUav;
 ComPtr<ID3D11ComputeShader> ringCs;
 ComPtr<ID3D11Buffer> ringParams;
-UINT ringW = 0, ringH = 0;
-uint64_t ringPushed = 0;
-std::vector<uint64_t> ringFrameOf;
+struct Ring {
+    ComPtr<ID3D11Texture2D> tex;
+    ComPtr<ID3D11UnorderedAccessView> uav;
+    UINT w = 0, h = 0;
+    uint64_t pushed = 0;
+    std::vector<uint64_t> frameOf;
+};
+Ring rings[3];  // 0 the atlas, 1 the focus views' shadow-mask twin, 2 the eyes' own shadow mask
+const char* const kRingNames[3] = {"atlas", "mask-twin", "mask-eye"};
+void ring_push_into(Ring& r, ID3D11Texture2D* atlasTex, DXGI_FORMAT typed);
 void ring_push(ID3D11Texture2D* atlasTex, DXGI_FORMAT typed) {
+    ring_push_into(rings[0], atlasTex, typed);
+    for (int k = 1; k < 3; ++k) {
+        ID3D11Texture2D* t = k == 1 ? maskTwinNow.Get() : maskGameNow.Get();
+        if (!t)
+            continue;
+        D3D11_TEXTURE2D_DESC d{};
+        t->GetDesc(&d);
+        ring_push_into(rings[k], t, d.Format);
+    }
+    maskTwinNow.Reset();
+    maskGameNow.Reset();
+}
+void ring_push_into(Ring& r, ID3D11Texture2D* atlasTex, DXGI_FORMAT typed) {
+    ComPtr<ID3D11Texture2D>& ringTex = r.tex;
+    ComPtr<ID3D11UnorderedAccessView>& ringUav = r.uav;
+    UINT& ringW = r.w;
+    UINT& ringH = r.h;
+    uint64_t& ringPushed = r.pushed;
+    std::vector<uint64_t>& ringFrameOf = r.frameOf;
     if (!device || !context1)
         return;
     D3D11_TEXTURE2D_DESC ad{};
@@ -8164,9 +8200,20 @@ cbuffer P : register(b0) { uint4 SizeSlice; };
     if (oldCb) oldCb->Release();
     ++ringPushed;
 }
+void ring_write_one(int k);
 void ring_write() {
+    for (int k = 0; k < 3; ++k)
+        ring_write_one(k);
+}
+void ring_write_one(int k) {
+    Ring& r = rings[k];
+    ComPtr<ID3D11Texture2D>& ringTex = r.tex;
+    UINT& ringW = r.w;
+    UINT& ringH = r.h;
+    uint64_t& ringPushed = r.pushed;
+    std::vector<uint64_t>& ringFrameOf = r.frameOf;
     if (!ringTex || !ringPushed) {
-        simqvfr::logf("acc api focus: the atlas ring: nothing to write (%s)", ringTex ? "no frame yet" : "not made");
+        simqvfr::logf("acc api focus: the %s ring: nothing to write (%s)", kRingNames[k], ringTex ? "no frame yet" : "not made");
         return;
     }
     hooks::Bypass through;
@@ -8181,8 +8228,9 @@ void ring_write() {
     context1->CopyResource(staging.Get(), ringTex.Get());
     const uint64_t count = std::min<uint64_t>(ringPushed, kRingFrames);
     const uint64_t newest = ringFrameOf[(ringPushed - 1) % kRingFrames];
-    const std::wstring path = std::wstring(simqvfr::log_directory()) + L"\\captures\\acc-atlas-ring-" +
-                              std::to_wstring(newest) + L".raw";
+    const std::string nm = kRingNames[k];
+    const std::wstring path = std::wstring(simqvfr::log_directory()) + L"\\captures\\acc-" +
+                              std::wstring(nm.begin(), nm.end()) + L"-ring-" + std::to_wstring(newest) + L".raw";
     FILE* f = nullptr;
     if (_wfopen_s(&f, path.c_str(), L"wb") || !f)
         return;
@@ -8200,8 +8248,8 @@ void ring_write() {
         }
     }
     std::fclose(f);
-    simqvfr::logf("acc api focus: the last %llu frames' atlases (1/%u size) in %ls", static_cast<unsigned long long>(count),
-                  kRingScale, path.c_str());
+    simqvfr::logf("acc api focus: the last %llu frames' %s images (1/%u size) in %ls",
+                  static_cast<unsigned long long>(count), kRingNames[k], kRingScale, path.c_str());
 }
 
 ID3D11Texture2D* api_focus_atlas(ID3D11Texture2D* const (&eyesIn)[2], const XrRect2Di (&rects)[2], float (&uv)[4][4]) {
@@ -8404,11 +8452,11 @@ void api_focus_frame_end() {
         const uint64_t seq = periphery_dlaa_sequence();
         n = FrameNote{fs.frame, fs.prepass, fs.base, fs.eyeDraws, fs.eyeDispatches, seq - frameNoteSeq,
                       gameDrawsNow, gamePairDrawsNow, noteBatched, noteFallback, noteNoView, noteNoTwin,
-                      noteOtherDepth,
+                      noteOtherDepth, noteMask,
                       toneMade[0] == fs.frame, toneMade[1] == fs.frame, fs.dlaaDone, haveRecord,
                       frameNoteLast > 0 ? now - frameNoteLast : 0};
         gameDrawsNow = gamePairDrawsNow = 0;
-        noteBatched = noteFallback = noteNoView = noteNoTwin = noteOtherDepth = 0;
+        noteBatched = noteFallback = noteNoView = noteNoTwin = noteOtherDepth = noteMask = 0;
         frameNoteSeq = seq;
         frameNoteLast = now;
     }
