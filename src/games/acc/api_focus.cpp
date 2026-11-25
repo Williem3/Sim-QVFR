@@ -112,6 +112,37 @@ UINT toneVsFixedBytes[2] = {0, 0};
 // abForce (Ctrl+Alt+8 / 9 / 0, development): one part of the focus views' work left out every frame (1 the two-eye
 // redraws, 2 the per-eye passes, 3 the post chain), to find which part makes the road pop in as black.
 int abForce = 0;
+// Ctrl+Alt+8 (development): the focus views' work all runs but the layer composes the eyes alone (the road pop-in: is
+// the black only what the focus slots show, or does our work change ACC's own image?).
+bool focusComposeOff = false;
+// The last 240 frames' counters (development builds), written to the log at Ctrl+Alt+D: the road pop-in is
+// intermittent, so the press after seeing it shows the frames before.
+struct FrameNote {
+    uint64_t frame = 0, prepass = 0, base = 0, eyeDraws = 0, eyeDispatches = 0, dlssEvals = 0;
+    bool tone0 = false, tone1 = false, dlaa = false, record = false;
+    double ms = 0;
+};
+FrameNote frameNotes[240];
+uint64_t frameNoteCount = 0, frameNoteSeq = 0;
+double frameNoteLast = 0;
+void print_frame_notes() {
+    if (frameNoteCount > 0) {
+            std::string t = "acc api focus: the last frames (frame prepass base per-eye-draws dispatches dlss-evals "
+                            "tone0 tone1 dlaa record ms):";
+            char one[120];
+            const uint64_t count = std::min<uint64_t>(frameNoteCount, 240);
+            for (uint64_t k = frameNoteCount - count; k < frameNoteCount; ++k) {
+                const FrameNote& m = frameNotes[k % 240];
+                std::snprintf(one, sizeof(one), "\n  %llu %llu %llu %llu %llu %llu %d %d %d %d %.1f",
+                              static_cast<unsigned long long>(m.frame), static_cast<unsigned long long>(m.prepass),
+                              static_cast<unsigned long long>(m.base), static_cast<unsigned long long>(m.eyeDraws),
+                              static_cast<unsigned long long>(m.eyeDispatches), static_cast<unsigned long long>(m.dlssEvals),
+                              m.tone0, m.tone1, m.dlaa, m.record, m.ms);
+                t += one;
+            }
+            simqvfr::log_line(t.c_str());
+        }
+}
 ComPtr<ID3D11ShaderResourceView> whiteSrv;
 ID3D11ShaderResourceView* white_srv() {
     if (!whiteSrv && device) {
@@ -4578,7 +4609,10 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
             f[at - 1] = static_cast<float>(1 / th);
             f[at] = static_cast<float>(vw / 2);
             f[at + 1] = static_cast<float>(-vh / 2);
-            f[at + 2] = static_cast<float>(vw / 2 + eyeScreenView[0]);
+            // (the rectangle's own x offset, as rectUv: at the slot's place when ACC drew it at the eye's place, at 0
+            // when the right eye's pass works from its own image's origin; the right view's vignette was taken far to
+            // the left, 2026-11-25 analysis of dump 7974)
+            f[at + 2] = static_cast<float>(vw / 2 + drawBox.rectUv[2]);
             f[at + 3] = static_cast<float>(vh / 2 + eyeScreenView[1]);
             const UINT bytes = static_cast<UINT>(f.size() * 4);
             if (!toneVsFixed[e] || toneVsFixedBytes[e] != bytes) {
@@ -7951,7 +7985,7 @@ void api_focus_cell(int (&c)[2]) {
 
 bool api_focus_record(simqvfr::Views4Frame& out) {
     std::lock_guard guard(mutex);
-    if (!haveRecord)
+    if (!haveRecord || focusComposeOff)
         return false;
     out = record;
     return true;
@@ -8173,12 +8207,23 @@ void api_focus_frame_end() {
         return;
     hooks::rescan();
     std::lock_guard guard(mutex);
+    if constexpr (simqvfr::kDevBuild) {
+        const double now = qpc_ms();
+        FrameNote& n = frameNotes[frameNoteCount++ % 240];
+        const uint64_t seq = periphery_dlaa_sequence();
+        n = FrameNote{fs.frame, fs.prepass, fs.base, fs.eyeDraws, fs.eyeDispatches, seq - frameNoteSeq,
+                      toneMade[0] == fs.frame, toneMade[1] == fs.frame, fs.dlaaDone, haveRecord,
+                      frameNoteLast > 0 ? now - frameNoteLast : 0};
+        frameNoteSeq = seq;
+        frameNoteLast = now;
+    }
     if constexpr (simqvfr::kDevBuild) {  // a diagnostic hotkey: never in a player's build (dev_build.h)
         const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
                           (GetAsyncKeyState('D') & 0x8000);
         if (down && !dumpKeyDown && !dumpArmed && dumpsTaken < 20) {
             dumpArmed = true;
             ++dumpsTaken;
+            print_frame_notes();
             periphery_dlaa_capture_arm();  // ACC's DLSS inputs and outputs, now and ~240 frames on
             if (cutScale < 0.999 && cutW > 16) {  // and the cut's census (above census_frame)
                 const uint64_t f = frame.load(std::memory_order_relaxed);
@@ -8195,7 +8240,15 @@ void api_focus_frame_end() {
             const int pad = k < 6 ? VK_NUMPAD4 + k : VK_NUMPAD0;
             const bool held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
                               ((GetAsyncKeyState(digit) & 0x8000) || (GetAsyncKeyState(pad) & 0x8000));
-            if (held && !extraDown[k] && k >= 4) {  // 8, 9, 0: one part of the focus work left out (again: none)
+            if (held && !extraDown[k] && k == 4) {  // 8: the focus views composed or not, their work running
+                focusComposeOff = !focusComposeOff;
+                simqvfr::logf("acc api focus: switch 8 (frame %llu): the focus views' work running, the eyes composed "
+                              "alone: %s", static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)),
+                              focusComposeOff ? "ON" : "off");
+                const int tone = focusComposeOff ? 1320 : 440;
+                std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
+            }
+            if (held && !extraDown[k] && k >= 5) {  // 9, 0: one part of the focus work left out (again: none)
                 const int part = k - 3;
                 abForce = abForce == part ? 0 : part;
                 simqvfr::logf("acc api focus: switch %c (frame %llu): the focus views' %s left out: %s", digit,
