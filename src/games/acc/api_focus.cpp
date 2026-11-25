@@ -2869,6 +2869,14 @@ int pair_class(float fx, float fy) {
 // The cut value of an eye pair (x, y) (valueMap.eyePairMaps), false: none.
 bool eye_pair_map(float fx, float fy, double& mx, double& my) {
     const double x = std::fabs(as_number(fx)), y = std::fabs(as_number(fy));
+    // Round pairs ((0.5, 1), (2, 1): weights and settings in many passes, 2026-11-25 offline check) are never the
+    // eye's, even where the quarter level's W/BW is exactly 0.5 and H/BH exactly 1.
+    const auto round_value = [](double v) {
+        return (v <= 16 && std::fabs(v - std::round(v)) < 1e-7 * std::max(1.0, v)) || std::fabs(v - 0.5) < 1e-9 ||
+               std::fabs(v - 0.25) < 1e-9 || std::fabs(v - 0.125) < 1e-9;
+    };
+    if (round_value(x) && round_value(y))
+        return false;
     for (const auto& e : valueMap.eyePairMaps)
         if (std::fabs(x - e[0]) <= 1e-6 * e[0] && std::fabs(y - e[1]) <= 1e-6 * e[1]) {
             mx = e[2];
@@ -3648,7 +3656,10 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
         // eye read depth from the old right eye's place (x 2076 to the clamp), so the right eye's AO and reflections
         // went dark (2026-11-25 analysis: the right-eye shades).
         if (cutPhase && eye == 1 && (i & 3) == 2 && i + 1 < src.size() && src[i + 1] == 0 && eyeBuffer[0] > 0 &&
-            std::fabs(src[i] - eyes[1].eyeRectMin[0] / eyeBuffer[0]) <= 1e-6 && pair_class(src[i - 2], src[i - 1]) == 1) {
+            std::fabs(src[i] - eyes[1].eyeRectMin[0] / eyeBuffer[0]) <= 1e-6 &&
+            (pair_class(src[i - 2], src[i - 1]) == 1 ||
+             (std::fabs(src[i - 2] - eyes[1].eyeSize[0] / eyeBuffer[0]) <= 1e-6 &&
+              std::fabs(src[i - 1] - eyes[1].eyeSize[1] / eyeBuffer[1]) <= 1e-6))) {  // (or the eye's W/BW, H/BH)
             cbScratch[i] = static_cast<float>((focusW + gap_now()) / static_cast<double>(eyeBuffer[0]));
             ++changed;
             ++totals.cutPairsMapped;
