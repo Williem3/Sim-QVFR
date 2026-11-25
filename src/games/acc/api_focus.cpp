@@ -2257,6 +2257,120 @@ void describe_cb(const char* stage, int slot, ID3D11Buffer* b, std::string& out,
     }
 }
 
+
+// ---- The cut's trace (development builds: the cut's census frames, Ctrl+Alt+D while cut) ----------------------------
+// Each census line says whether the cut took the call (and the viewport or groups it gave it); every eye-size or
+// half-size target or UAV the frame writes before ACC's DLSS is copied at ACC's first evaluation and written at the
+// frame's end: logs\captures\acctrace-<frame>-<n>.raw (n in the order first written; the census line that first wrote
+// it in the index acctrace-<frame>.txt). One run shows which pass leaves an eye's corner wrong.
+std::string cutNote;  // the cut's decision for the draw being recorded (on_draw_before -> census_record)
+struct TraceTarget {
+    ComPtr<ID3D11Texture2D> texture;
+    unsigned firstRecord = 0;
+    ComPtr<ID3D11Texture2D> staging;
+    D3D11_TEXTURE2D_DESC desc{};
+};
+std::vector<TraceTarget> traceTargets;
+uint64_t traceFrame = 0;
+bool traceCopied = false;
+bool trace_frame() { return censusNow && fs.frame && (fs.frame == cutCensusAt[0] || fs.frame == cutCensusAt[1]); }
+void trace_note(ID3D11View* v) {
+    if (!v || !trace_frame() || traceCopied)
+        return;
+    ComPtr<ID3D11Resource> r;
+    v->GetResource(&r);
+    ComPtr<ID3D11Texture2D> t;
+    if (FAILED(r.As(&t)))
+        return;
+    for (const TraceTarget& x : traceTargets)
+        if (x.texture.Get() == t.Get())
+            return;
+    D3D11_TEXTURE2D_DESC d{};
+    t->GetDesc(&d);
+    // The eye pair's targets and their halves, quarters (UE's lower levels), and the per-eye ones (motion vectors)
+    bool eyeish = false;
+    for (int k = 0; k <= 2 && !eyeish; ++k) {
+        const double bw = halved(eyeBuffer[0], k), bh = halved(eyeBuffer[1], k);
+        const double ew = halved(eyes[0].eyeSize[0], k), eh = halved(eyes[0].eyeSize[1], k);
+        eyeish = (std::fabs(d.Width - bw) < 1.5 && std::fabs(d.Height - bh) < 1.5) ||
+                 (std::fabs(d.Width - ew) < 1.5 && std::fabs(d.Height - eh) < 1.5);
+    }
+    if (!eyeish || d.SampleDesc.Count != 1 || traceTargets.size() >= 40)
+        return;
+    traceFrame = fs.frame;
+    traceTargets.push_back({t, census.records, nullptr, d});
+}
+// At ACC's first DLSS evaluation of a trace frame: copies (no waits here).
+void trace_copy(ID3D11DeviceContext* c) {
+    if (traceCopied || traceTargets.empty() || traceFrame != fs.frame)
+        return;
+    traceCopied = true;
+    hooks::Bypass through;
+    size_t bytes = 0;
+    for (TraceTarget& x : traceTargets) {
+        D3D11_TEXTURE2D_DESC sd = x.desc;
+        const UINT bpp = format_bytes(sd.Format);
+        if (!bpp)
+            continue;
+        bytes += static_cast<size_t>(sd.Width) * sd.Height * bpp;
+        if (bytes > (900u << 20))
+            break;  // (system memory: a cap)
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.BindFlags = 0;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        sd.MiscFlags = 0;
+        sd.MipLevels = 1;
+        sd.ArraySize = 1;
+        if (SUCCEEDED(device->CreateTexture2D(&sd, nullptr, &x.staging)))
+            c->CopySubresourceRegion(x.staging.Get(), 0, 0, 0, 0, x.texture.Get(), 0, nullptr);
+    }
+}
+// At the trace frame's end: written out.
+void trace_write() {
+    if (!traceTargets.empty() && !traceCopied && traceFrame != fs.frame) {
+        traceTargets.clear();  // its frame had no DLSS evaluation: nothing copied
+        return;
+    }
+    if (traceTargets.empty() || !traceCopied)
+        return;
+    hooks::Bypass through;
+    const std::wstring dir = std::wstring(simqvfr::log_directory()) + L"\\captures\\";
+    std::string index;
+    int n = 0;
+    for (TraceTarget& x : traceTargets) {
+        ++n;
+        char line[160];
+        std::snprintf(line, sizeof(line), "%d first written by census line %u: %ux%u format %d%s\n", n, x.firstRecord,
+                      x.desc.Width, x.desc.Height, static_cast<int>(x.desc.Format), x.staging ? "" : " (not copied)");
+        index += line;
+        if (!x.staging)
+            continue;
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (SUCCEEDED(context1->Map(x.staging.Get(), 0, D3D11_MAP_READ, 0, &m))) {
+            const std::wstring path = dir + L"acctrace-" + std::to_wstring(traceFrame) + L"-" + std::to_wstring(n) + L".raw";
+            FILE* f = nullptr;
+            if (_wfopen_s(&f, path.c_str(), L"wb") == 0 && f) {
+                const uint32_t head[5] = {0x57525651u, x.desc.Width, x.desc.Height, static_cast<uint32_t>(x.desc.Format),
+                                          m.RowPitch};
+                std::fwrite(head, sizeof(head), 1, f);
+                std::fwrite(m.pData, m.RowPitch, x.desc.Height, f);
+                std::fclose(f);
+            }
+            context1->Unmap(x.staging.Get(), 0);
+        }
+    }
+    const std::wstring ipath = dir + L"acctrace-" + std::to_wstring(traceFrame) + L".txt";
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, ipath.c_str(), L"wb") == 0 && f) {
+        std::fwrite(index.data(), 1, index.size(), f);
+        std::fclose(f);
+    }
+    simqvfr::logf("acc api focus: the cut's trace frame %llu: %zu targets written (index %ls)",
+                  static_cast<unsigned long long>(traceFrame), traceTargets.size(), ipath.c_str());
+    traceTargets.clear();
+    traceCopied = false;
+}
+
 void census_record(ID3D11DeviceContext* c, const char* kind, UINT a, UINT b, UINT d, bool compute) {
     // From the prepass on (UE builds the HZB and other per-eye inputs between the prepass and the base pass).
     if (!censusNow || !(fs.prepass > 0 || fs.base > 0) || !focusW || census.lines >= 8000)
@@ -2301,6 +2415,7 @@ void census_record(ID3D11DeviceContext* c, const char* kind, UINT a, UINT b, UIN
                 std::snprintf(t, sizeof(t), " u%d:", i);
                 line += t;
                 describe_resource(uavs[i], line);
+                trace_note(uavs[i]);
                 if (line.size() >= 2 && line.compare(line.size() - 2, 2, " H") == 0)
                     ++census.half;
             }
@@ -2332,6 +2447,7 @@ void census_record(ID3D11DeviceContext* c, const char* kind, UINT a, UINT b, UIN
                 std::snprintf(t, sizeof(t), " %d:", i);
                 line += t;
                 describe_resource(rtvs[i], line);
+                trace_note(rtvs[i]);
                 if (line.size() >= 2 && line.compare(line.size() - 2, 2, " H") == 0)
                     ++census.half;
             }
@@ -2384,6 +2500,10 @@ void census_record(ID3D11DeviceContext* c, const char* kind, UINT a, UINT b, UIN
     std::snprintf(t, sizeof(t), " | eye %s%s", viewEye == -1 ? "-" : viewEye == 2 ? "both" : viewEye == 0 ? "0" : "1",
                   hasRect ? " RECT" : "");
     line += t;
+    if (!compute && trace_frame()) {  // the cut's decision for this draw
+        line += " | " + (cutNote.empty() ? std::string("cut ?") : cutNote);
+        cutNote.clear();
+    }
     census.text += line + "\n" + dumps;
     ++census.lines;
 }
@@ -6753,6 +6873,8 @@ void on_draw_before(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT insta
         return;
     std::lock_guard guard(mutex);
     new_frame_if_needed();
+    if (trace_frame())
+        cutNote = "cut no (off now)";
     if (!cut_now())
         return;
     UINT nVp = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
@@ -6767,8 +6889,15 @@ void on_draw_before(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT insta
                       std::fabs(vps[0].TopLeftY) < 0.5f && eyes[1].valid &&
                       std::fabs(vps[0].Width - (eyes[1].eyeRectMin[0] + eyes[1].eyeSize[0])) < 0.5f &&
                       std::fabs(vps[0].Height - eyes[0].eyeSize[1]) < 0.5f;
-    if (e < 0 && !pair)
+    if (e < 0 && !pair) {
+        if (trace_frame()) {
+            char t[120];
+            std::snprintf(t, sizeof(t), "cut no (viewport %g,%g %gx%g, %u of them, not an eye's)", vps[0].TopLeftX,
+                          vps[0].TopLeftY, vps[0].Width, vps[0].Height, nVp);
+            cutNote = t;
+        }
         return;
+    }
     CutSaved& c = cutSaved;
     c = CutSaved{};
     context1->VSGetConstantBuffers1(0, kSlots, c.vs, c.vsFirst, c.vsNum);
@@ -6806,6 +6935,12 @@ void on_draw_before(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT insta
     }
     c.active = true;
     ++cutDraws;
+    if (trace_frame()) {
+        char t[160];
+        std::snprintf(t, sizeof(t), "cut %s level %d -> %g,%g %gx%g (%u viewports)", pair ? "pair" : e == 0 ? "eye 0" : "eye 1",
+                      level, cv[0].TopLeftX, cv[0].TopLeftY, cv[0].Width, cv[0].Height, nVp);
+        cutNote = t;
+    }
     if (cutLogged < 3) {
         ++cutLogged;
         simqvfr::logf("acc api focus: the cut: %s drawn at %gx%g at %g,%g (the game's %gx%g at %g,%g)",
@@ -6865,6 +7000,8 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
     }
     if (e < 0) {
         release_buffers(c.cs, kSlots);
+        if (trace_frame())
+            census.text += "    > cut no (no eye-size View bound)\n";
         return false;
     }
     enter_cut();
@@ -6904,6 +7041,11 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
         }
     }
     ++cutDispatches;
+    if (trace_frame()) {
+        char t[120];
+        std::snprintf(t, sizeof(t), "    > cut eye %d: groups %ux%ux%u -> %ux%ux%u\n", e, x, y, z, gx, gy, z);
+        census.text += t;
+    }
     context->Dispatch(gx, gy, z);
     return true;
 }
@@ -6941,7 +7083,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     };
     const bool pair = call.instances >= 2 && call.instances % 2 == 0 &&
                       (call.entry == hooks::kDrawIndexedInstanced || call.entry == hooks::kDrawInstanced);
-    if (!pair) {  // the census: the per-eye work (the two-eye draws are understood)
+    if (!pair || trace_frame()) {  // the census: the per-eye work (the two-eye draws are understood; all in the cut's trace)
         static const char* kinds[] = {"DI", "D", "DII", "DI_"};
         const int k = call.entry == hooks::kDrawIndexed ? 0 : call.entry == hooks::kDraw ? 1
                       : call.entry == hooks::kDrawIndexedInstanced ? 2 : 3;
@@ -7277,6 +7419,17 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
 
 }  // namespace
 
+namespace {
+// ACC's DLSS evaluations (development builds): the cut's trace copies its targets at the first one of its frame.
+void trace_watch(bool after, bool, void*, void*, void*, void*, void*, float, float, unsigned) {
+    if (after)
+        return;
+    std::lock_guard guard(mutex);
+    if (context1)
+        trace_copy(context1.Get());
+}
+}  // namespace
+
 void api_focus_set_cut(double scale) {
     std::lock_guard guard(mutex);
     if (std::fabs(scale - wantCut) > 1e-4)
@@ -7557,6 +7710,8 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
     }
     // (dump_acc_eval read ACC's DLSS images back inside its evaluation and hung ACC, 2026-11-24 17:48: replaced by
     // periphery_dlaa_capture_arm, which copies there and reads them evaluations later)
+    if constexpr (simqvfr::kDevBuild)
+        periphery_dlaa_set_watch(&trace_watch);
     // (D3D11's multithread protection was tried here for the track-load crashes, 2026-11-24 3da08a1: our observers'
     // CPU went about three times up with it, every call locking; removed.)
     simqvfr::logf("acc api focus: on (R1, log only: the two-eye depth prepass%s drawn again for the focus views); box "
@@ -7624,6 +7779,7 @@ void api_focus_frame_end() {
     }
     if (census.frame == frame.load())
         census_write();
+    trace_write();
     {  // A/B and the clean CPU numbers: frames without a gate or a census, by group
         const double now = qpc_ms();
         const double cpu = windowObserverMs + windowMapMs;
