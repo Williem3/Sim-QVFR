@@ -42,6 +42,8 @@ std::atomic<unsigned> cutW{0}, cutH{0}, cutRightX{0};
 std::atomic<unsigned> cutLogged{0}, cutMvLogged{0}, cutBasesLogged{0};
 std::atomic<unsigned> cutResetKey[2] = {0, 0};  // each eye's cut size at its last evaluation (a change resets DLSS)
 }  // namespace
+std::atomic<PeripheryDlaaWatch> evalWatch{nullptr};
+void periphery_dlaa_set_watch(PeripheryDlaaWatch watch) { evalWatch = watch; }
 void periphery_dlaa_set_cut(unsigned w, unsigned h, unsigned rightX) {
     cutW = w;
     cutH = h;
@@ -331,9 +333,33 @@ NVSDK_NGX_Result evaluateHook(ID3D11DeviceContext* c, const NVSDK_NGX_Handle* h,
             simqvfr::logf("acc periphery dlaa: the cut: ACC's DLSS for the %s eye reads %ux%u%s", right ? "right" : "left", w,
                           h, right ? " from its corner" : "");
     }
+    const PeripheryDlaaWatch watch = !ownDepth && bag ? evalWatch.load() : nullptr;
+    void *wc = nullptr, *wd = nullptr, *wm = nullptr, *we = nullptr, *wo = nullptr;
+    float pre = 0, scale = 0;
+    unsigned reset = 0;
+    bool wright = false;
+    if (watch) {
+        ID3D11Resource* r = nullptr;
+        if (ok(bag->Get(NVSDK_NGX_Parameter_Color, &r))) wc = r;
+        r = nullptr;
+        if (ok(bag->Get(NVSDK_NGX_Parameter_Depth, &r))) wd = r;
+        r = nullptr;
+        if (ok(bag->Get(NVSDK_NGX_Parameter_MotionVectors, &r))) wm = r;
+        r = nullptr;
+        if (ok(bag->Get(NVSDK_NGX_Parameter_ExposureTexture, &r))) we = r;
+        r = nullptr;
+        if (ok(bag->Get(NVSDK_NGX_Parameter_Output, &r))) wo = r;
+        bag->Get(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, &pre);
+        bag->Get(NVSDK_NGX_Parameter_DLSS_Exposure_Scale, &scale);
+        bag->Get(NVSDK_NGX_Parameter_Reset, &reset);
+        wright = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X) > 0;
+        watch(false, wright, wc, wd, wm, we, wo, pre, scale, reset);
+    }
     ++evalDepth;  // NGX's own Direct3D calls while it runs (api_focus.cpp leaves them alone)
     const NVSDK_NGX_Result r = evaluateOriginal(c, h, bag, progress);
     --evalDepth;
+    if (watch)
+        watch(true, wright, wc, wd, wm, we, wo, pre, scale, reset);
     return r;
 }
 

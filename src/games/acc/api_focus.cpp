@@ -7277,6 +7277,34 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
 
 }  // namespace
 
+namespace {
+// Ctrl+Alt+D (development builds): ACC's DLSS evaluations of the dump's frame, inputs and output, as NGX was given them.
+void dump_acc_eval(bool after, bool right, void* colour, void* depth, void* motion, void* exposure, void* output,
+                   float preExposure, float exposureScale, unsigned reset) {
+    std::lock_guard guard(mutex);
+    if (!dumpNow)
+        return;
+    const std::string eye = right ? "right" : "left";
+    const auto tex = [&](void* p, const char* name) {
+        if (!p)
+            return;
+        ComPtr<ID3D11Texture2D> t;
+        if (SUCCEEDED(static_cast<ID3D11Resource*>(p)->QueryInterface(IID_PPV_ARGS(&t))))
+            dump_texture(t.Get(), "accdlss-" + eye + "-" + name);
+    };
+    if (!after) {
+        simqvfr::logf("acc api focus: dump: ACC's DLSS for the %s eye: pre-exposure %g, exposure scale %g, exposure texture "
+                      "%s, reset %u", eye.c_str(), preExposure, exposureScale, exposure ? "yes" : "none", reset);
+        tex(colour, "colour");
+        tex(depth, "depth");
+        tex(motion, "motion");
+        tex(exposure, "exposure");
+    } else {
+        tex(output, "output");
+    }
+}
+}  // namespace
+
 void api_focus_set_cut(double scale) {
     std::lock_guard guard(mutex);
     if (std::fabs(scale - wantCut) > 1e-4)
@@ -7555,6 +7583,8 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
         simqvfr::log_line("acc api focus: the immediate context's hooks NOT installed: off");
         return false;
     }
+    if constexpr (simqvfr::kDevBuild)
+        periphery_dlaa_set_watch(&dump_acc_eval);
     // (D3D11's multithread protection was tried here for the track-load crashes, 2026-11-24 3da08a1: our observers'
     // CPU went about three times up with it, every call locking; removed.)
     simqvfr::logf("acc api focus: on (R1, log only: the two-eye depth prepass%s drawn again for the focus views); box "
