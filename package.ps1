@@ -405,6 +405,23 @@ try {
         $sdkArchive = Join-Path (Split-Path -Parent $archive) "sqvfr-sdk-$Version.zip"
         Compress-Archive -Path $sdkStage -DestinationPath $sdkArchive
         Remove-Item -LiteralPath $sdkStage -Recurse -Force
+        # The SDK proves itself: the example mod built from the zip alone, outside the repository, as sdk\README.md says
+        # an author does it. A package whose SDK can't build its own example isn't made.
+        $selfTest = Join-Path ([System.IO.Path]::GetTempPath()) ('sqvfr-sdk-selftest-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+        try {
+            Expand-Archive -LiteralPath $sdkArchive -DestinationPath $selfTest
+            $sdkRoot = Join-Path $selfTest "sqvfr-sdk-$Version"
+            if (-not (Test-Path -LiteralPath (Join-Path $sdkRoot 'include\mod_api.h'))) { throw "The SDK zip has no include\mod_api.h at its root folder" }
+            $example = Join-Path $sdkRoot 'examples\hello'
+            $exampleBuild = Join-Path $selfTest 'build'
+            Invoke-Native 'SDK self-test configure' { cmake -S $example -B $exampleBuild -A x64 } | Out-Null
+            Invoke-Native 'SDK self-test build' { cmake --build $exampleBuild --config Release --target sqvfr_mod_zip_hello } | Out-Null
+            $built = Get-ChildItem -LiteralPath $exampleBuild -Filter 'sqvfr-mod-hello-*.zip' -File
+            if (-not $built) { throw 'SDK self-test: the example built no sqvfr-mod-hello-*.zip' }
+            Write-Host "  SDK self-test: examples\hello built from the SDK zip alone ($($built[0].Name))"
+        } finally {
+            Remove-Item -LiteralPath $selfTest -Recurse -Force -ErrorAction SilentlyContinue
+        }
         Write-Output "SDK archive:     $sdkArchive"
     }
 } finally {
