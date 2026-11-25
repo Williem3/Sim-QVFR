@@ -91,6 +91,11 @@ bool cutPhase = false;
 // kept as ACC wrote them (the focus area darker toward its edges: a vignette of its own?); 5, the cut held off (the
 // black pop-in while driving: does it need the cut?).
 bool toneEyeVs = false, cutHeldOff = false;
+// The tone pass's large vertex parameter buffer (2048 B) left as ACC wrote it while the DrawRectangle buffer (64 B) is
+// mapped: with every VS buffer left (switch 4) the focus area's brightness matched the eye's but its image was zoomed
+// x5; mapped, the focus area was darker with a falloff of its own extent (2026-11-25 analysis, dumps 1006/4053/7859).
+// On by default; Ctrl+Alt+6 back to mapping it (A/B).
+bool toneKeepBigVs = true;
 // The cut call being rewritten binds last frame's DLSS output (one of the two latest evaluations' outputs), and in
 // which slots (the trace's note).
 bool cutReadsLastOutput = false;
@@ -881,6 +886,21 @@ cbuffer Box : register(b0) { float4 UvScaleBias; float4 SizeAndInvSize; };  // e
         }
     }
     const UINT tw = static_cast<UINT>((focusW + 7) / 8), th = static_cast<UINT>((focusH + 7) / 8);
+    // Made again when the focus size it was made for isn't this phase's: made at the shown size (the post set swapped
+    // in on a level's first frame) and filled at the drawn size, the froxels beyond were never written and the fog
+    // draw read them: the orange (left) and black (right) block on first load (dump 4053, 2026-11-25 analysis).
+    if (f.twin) {
+        D3D11_TEXTURE3D_DESC cur{};
+        f.twin->GetDesc(&cur);
+        if (cur.Width != tw || cur.Height != th) {
+            simqvfr::logf("acc api focus: eye %d's fog twin %ux%u made again at %ux%u (focus %dx%d%s)", f.eye, cur.Width,
+                          cur.Height, tw, th, focusW, focusH, postPhase ? ", post set in" : "");
+            f.twin.Reset();
+            f.twinSrv.Reset();
+            f.twinUav.Reset();
+            f.resampled = ~0ull;
+        }
+    }
     if (!f.twin) {
         D3D11_TEXTURE3D_DESC td = f.game;
         td.Width = tw;
@@ -906,7 +926,8 @@ cbuffer Box : register(b0) { float4 UvScaleBias; float4 SizeAndInvSize; };  // e
     // Focus UV (0-1 over the focus view) to the eye's: the clip remap backwards; then onto the eye's volume, whose
     // froxels cover (froxels x 8) pixels, a little more than the view.
     // (R2's cut: the cut Views' fog factors are 1 / the cut's size, so the eye's volume spans the cut eye: 1 each way)
-    const bool cutFog = config.composed && cutScale < 0.999 && cutW > 16 && accDlssRunning;
+    // (d5619f6 leaves the fog whole under the cut: its volume follows the full eye again)
+    const bool cutFog = false;
     const double ex = cutFog ? 1.0 : ef.eyeSize[0] / (f.game.Width * 8.0),
                  ey = cutFog ? 1.0 : ef.eyeSize[1] / (f.game.Height * 8.0);
     const float params[8] = {static_cast<float>(ex / ef.now.a), static_cast<float>(ey / ef.now.c),
@@ -3347,8 +3368,9 @@ struct PhaseSet {
 } otherPhase;
 unsigned postPhaseLogged = 0;
 
-void swap_set(PhaseSet& o) {
-    flush_batch(4);  // recorded draws hold the views being swapped
+void swap_set(PhaseSet& o, bool flush = true) {
+    if (flush)
+        flush_batch(4);  // recorded draws hold the views being swapped
     std::swap(twinTextures, o.twinTextures);
     std::swap(mipTwinEye, o.mipTwinEye);
     std::swap(rtvTwins, o.rtvTwins);
@@ -3384,13 +3406,15 @@ bool cut_for(int e) { return e < 0 ? !acc_dlss_now() : !acc_dlss_done(e); }
 void enter_cut() {
     cutSet.w = cutW;
     cutSet.h = cutH;
-    swap_set(cutSet);
+    // No flush: the focus views' recorded draws keep their own resources alive and the cut only rewrites the game's
+    // own calls (flushing at each one made 11 command lists a frame 235: the cut cost frames, 2026-11-25 analysis).
+    swap_set(cutSet, false);
     cutPhase = true;
 }
 void leave_cut() {
     if (!cutPhase)
         return;
-    swap_set(cutSet);
+    swap_set(cutSet, false);
     cutPhase = false;
 }
 // Where eye `e`'s image is in its targets this frame (the cut's corner, or the eye's own rectangle): what resamples
@@ -4487,8 +4511,15 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
         }
         totals.toneEyeScreens += eyeScreen ? 1 : 0;
     }
-    const int rewritten = focus_cbs(vs, vsF, e, false, toneEyeVs && toneLike) +
-                          focus_cbs(ps, psF, e, mask || traces, traces);
+    int rewritten = focus_cbs(vs, vsF, e, false, toneEyeVs && toneLike) +
+                    focus_cbs(ps, psF, e, mask || traces, traces);
+    if (toneLike && toneKeepBigVs && !toneEyeVs)
+        for (int i = 0; i < kSlots; ++i)
+            if (vs[i] && vsF[i] != vs[i] && buffer_bytes(vs[i]) >= 1024) {
+                const auto sh = shadows.find(vs[i]);
+                if (sh == shadows.end() || !looks_like_view(sh->second.floats))
+                    vsF[i] = vs[i];
+            }
     drawBox = BoxDraw{};
     for (int i = 0; i < kSrvSlots; ++i) {
         srvTwin[i] = srvs[i];
@@ -8042,16 +8073,18 @@ void api_focus_frame_end() {
         dumpKeyDown = down;
         // Ctrl+Alt+1 / 2 / 3: the AO resample, the reflections' resample, the filter from the unfiltered tracing image,
         // each flipped while looking (which of them carries an artefact).
-        static bool extraDown[2] = {false, false};
-        for (int k = 0; k < 2; ++k) {  // Ctrl+Alt+4, Ctrl+Alt+5 (above)
+        static bool extraDown[3] = {false, false, false};
+        for (int k = 0; k < 3; ++k) {  // Ctrl+Alt+4, 5, 6 (above)
             const bool held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
                               ((GetAsyncKeyState('4' + k) & 0x8000) || (GetAsyncKeyState(VK_NUMPAD4 + k) & 0x8000));
             if (held && !extraDown[k]) {
-                bool& v = k == 0 ? toneEyeVs : cutHeldOff;
+                bool& v = k == 0 ? toneEyeVs : k == 1 ? cutHeldOff : toneKeepBigVs;
                 v = !v;
                 simqvfr::logf("acc api focus: switch %d (frame %llu): %s %s", 4 + k,
                               static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)),
-                              k == 0 ? "the tone pass's vertex parameters as ACC wrote them:" : "the cut held off:",
+                              k == 0 ? "the tone pass's vertex parameters as ACC wrote them:"
+                              : k == 1 ? "the cut held off:"
+                                       : "the tone pass's large vertex buffer as ACC wrote it:",
                               v ? "ON" : "off");
                 const int tone = v ? 1320 : 440;
                 std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
