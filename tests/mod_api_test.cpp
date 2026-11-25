@@ -555,6 +555,58 @@ void trust_rules() {
     dev.firstPartyPath = true;
     check(decide_mod_trust(dev).trust == ModTrust::Refused, "trust: a file that can't be read is refused");
 
+    // Developer mode: a build in the developer's folder loads without approval, offline only, still third-party.
+    {
+        TrustInput d;
+        d.mod.sha256 = hash;
+        d.developerFolder = true;
+        const auto offline = decide_mod_trust(d);
+        check(offline.trust == ModTrust::Community && offline.why.find("developer folder") != std::string::npos,
+              "trust: developer mode loads the developer's build without approval, as third-party");
+        d.onlineLaunch = true;
+        check(decide_mod_trust(d).trust == ModTrust::Refused, "trust: developer mode never runs online");
+        d.approval.sha256 = hash;
+        d.approval.online = true;
+        d.mod.signatureTrusted = true;
+        d.mod.thumbprint = author;
+        d.mod.signer = L"Some Author";
+        check(decide_mod_trust(d).trust == ModTrust::Refused,
+              "trust: not even signed, approved and allowed online, from the developer folder");
+        d.mod.thumbprint = official;
+        check(decide_mod_trust(d).trust == ModTrust::Official, "trust: the maintainer's signature stays official there");
+    }
+    {  // the folder setting: nightly builds only, a full path to a folder that exists; files inside it
+        namespace fs = std::filesystem;
+        wchar_t tmp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmp);
+        const fs::path root = fs::path(tmp) / L"sim-qvfr-devmode-test";
+        std::error_code ec;
+        fs::remove_all(root, ec);
+        fs::create_directories(root / L"build" / L"mods" / L"Release" / L"mymod", ec);
+        const std::wstring ini = (root / L"sim-qvfr.ini").wstring();
+        const std::wstring folder = (root / L"build" / L"mods" / L"Release").wstring();
+        WritePrivateProfileStringW(L"mods", L"developer_folder", folder.c_str(), ini.c_str());
+        check(simqvfr::mod_api::developer_folder(ini).empty(), "developer mode: off unless developer_mode=1");
+        WritePrivateProfileStringW(L"mods", L"developer_mode", L"1", ini.c_str());
+        const std::wstring got = simqvfr::mod_api::developer_folder(ini);
+        if (simqvfr::mod_api::developer_mode_built()) {
+            check(!got.empty(), "developer mode: on in a nightly build, the folder named");
+            const std::wstring dll = (fs::path(folder) / L"mymod" / L"sim-qvfr-mymod.dll").wstring();
+            check(simqvfr::mod_api::in_developer_folder(dll, got), "developer mode: a mod built in it is in it");
+            check(!simqvfr::mod_api::in_developer_folder((root / L"other" / L"x.dll").wstring(), got) &&
+                      !simqvfr::mod_api::in_developer_folder(folder + L"-other\\x.dll", got) &&
+                      !simqvfr::mod_api::in_developer_folder(dll, L""),
+                  "developer mode: a file elsewhere (or a folder that only starts the same) isn't");
+            WritePrivateProfileStringW(L"mods", L"developer_folder", L"relative\\folder", ini.c_str());
+            check(simqvfr::mod_api::developer_folder(ini).empty(), "developer mode: a relative folder is no folder");
+            WritePrivateProfileStringW(L"mods", L"developer_folder", (root / L"missing").wstring().c_str(), ini.c_str());
+            check(simqvfr::mod_api::developer_folder(ini).empty(), "developer mode: a folder that isn't there is none");
+        } else {
+            check(got.empty(), "developer mode: compiled out of a stable build, whatever the ini says");
+        }
+        fs::remove_all(root, ec);
+    }
+
     // First-party is the package's own file, not the id: shipped_by_package checks the package's SHA256.txt.
     {
         namespace fs = std::filesystem;

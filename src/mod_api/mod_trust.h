@@ -12,6 +12,10 @@
 //     sim-qvfr.ini). In a launch protected by an anti-cheat it also needs the author's OWN trusted signature and the
 //     user's "Allow online" for that mod ([mods] <id>_online=1): the anti-cheat then sees the author's name, not the
 //     maintainer's, and the user chose the risk.
+//   - Developer folder (developer mode; nightly builds only, compiled out of a stable one): a mod built in the folder
+//     the user named as theirs ([mods] developer_mode=1, developer_folder=<a folder of mod folders, such as a mod
+//     project's build\mods\Release>) loads straight from there without its file's approval, so each rebuild runs at the
+//     next launch. Offline only, whatever its signature and "Allow online"; still labelled third-party.
 //   - Refused: anything else; the game then runs with its identity alone (the layer only logs).
 #pragma once
 
@@ -56,6 +60,7 @@ struct TrustInput {
     bool coreOfficial = false;   // the core DLL itself is officially signed (a release), not a development build
     bool firstPartyPath = false; // a first-party id and the package's own file (shipped_by_package)
     bool onlineLaunch = false;   // the game's anti-cheat protects this launch
+    bool developerFolder = false; // developer mode: the file is in the user's developer folder (developer_folder)
 };
 
 enum class ModTrust { Official, FirstPartyUnsignedBuild, Community, Refused };
@@ -74,6 +79,17 @@ const char* trust_label(ModTrust trust);
 ModApproval read_mod_approval(const std::wstring& ini, const std::wstring& id);
 // Writes it (the launcher, when the user approves a mod). An empty sha256 takes the approval away.
 bool write_mod_approval(const std::wstring& ini, const std::wstring& id, const ModApproval& approval);
+
+// Developer mode ([mods] developer_mode=1 and developer_folder in `ini`): the folder whose mod folders load without
+// approval, offline only. Empty when it is off, the folder isn't a full path to one that exists, or this isn't a
+// nightly build (SIM_QVFR_NIGHTLY: a stable build never has it).
+std::wstring developer_folder(const std::wstring& ini);
+// The same from the ini the core and launcher read approvals from: SIM_QVFR_INI, else sim-qvfr.ini beside this module.
+std::wstring developer_folder();
+// Whether developer mode is compiled in (a nightly build).
+bool developer_mode_built();
+// Whether the file at `path` lies in `folder` (developer_folder's; empty: no).
+bool in_developer_folder(const std::wstring& path, const std::wstring& folder);
 
 // The file's signature and SHA-256. Offline: only certificates Windows already has are used (no fetch from the game's
 // process), and revocation isn't checked.

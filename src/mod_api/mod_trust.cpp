@@ -118,6 +118,16 @@ TrustVerdict decide_mod_trust(const TrustInput& in) {
         v.why = "shipped with this unsigned (development or nightly) build; nothing in it is signed";
         return v;
     }
+    // Developer mode: the user's own builds, from the folder they named; never while an anti-cheat runs.
+    if (in.developerFolder) {
+        if (in.onlineLaunch) {
+            v.why = "third-party from the developer folder (developer mode): it never runs while the anti-cheat runs";
+            return v;
+        }
+        v.trust = ModTrust::Community;
+        v.why = "third-party, from the developer folder (developer mode): it loads without approval, offline only";
+        return v;
+    }
     const std::string signer = in.mod.signatureTrusted && !in.mod.signer.empty() ? narrow(in.mod.signer) : "";
     if (in.approval.sha256.empty()) {
         v.why = "third-party and not approved: approve it in the launcher ([mods] <id>_sha256)";
@@ -180,6 +190,56 @@ bool write_mod_approval(const std::wstring& ini, const std::wstring& id, const M
     ok &= WritePrivateProfileStringW(L"mods", (id + L"_online").c_str(),
                                      !hash.empty() && approval.online ? L"1" : nullptr, ini.c_str()) != 0;
     return ok;
+}
+
+bool developer_mode_built() {
+#if defined(SIM_QVFR_NIGHTLY)
+    return true;
+#else
+    return false;
+#endif
+}
+
+std::wstring developer_folder(const std::wstring& ini) {
+    if (!developer_mode_built() || ini.empty() || GetPrivateProfileIntW(L"mods", L"developer_mode", 0, ini.c_str()) != 1)
+        return {};
+    wchar_t buffer[MAX_PATH] = {};
+    GetPrivateProfileStringW(L"mods", L"developer_folder", L"", buffer, MAX_PATH, ini.c_str());
+    namespace fs = std::filesystem;
+    const fs::path folder = buffer;
+    std::error_code ec;
+    if (folder.empty() || !folder.is_absolute() || !fs::is_directory(folder, ec))
+        return {};
+    const fs::path canonical = fs::weakly_canonical(folder, ec);
+    return ec ? folder.wstring() : canonical.wstring();
+}
+
+std::wstring developer_folder() {
+    if (!developer_mode_built())
+        return {};
+    wchar_t env[MAX_PATH] = {};
+    const DWORD n = GetEnvironmentVariableW(L"SIM_QVFR_INI", env, MAX_PATH);
+    if (n > 0 && n < MAX_PATH && std::filesystem::path(env).is_absolute())
+        return developer_folder(env);
+    const std::wstring here = module_path(reinterpret_cast<const void*>(&developer_mode_built));
+    if (here.empty())
+        return {};
+    return developer_folder((std::filesystem::path(here).parent_path() / L"sim-qvfr.ini").wstring());
+}
+
+bool in_developer_folder(const std::wstring& path, const std::wstring& folder) {
+    if (folder.empty() || path.empty())
+        return false;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path file = fs::weakly_canonical(fs::path(path), ec);
+    if (ec)
+        file = path;
+    const std::wstring f = file.wstring(), root = fs::path(folder).wstring();
+    if (f.size() <= root.size() + 1 || _wcsnicmp(f.c_str(), root.c_str(), root.size()) != 0)
+        return false;
+    const wchar_t sep = f[root.size()];
+    return sep == L'\\' || sep == L'/' || root.back() == L'\\' || root.back() == L'/';
 }
 
 ModFacts read_mod_facts(const std::wstring& path) {

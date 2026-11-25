@@ -21,6 +21,7 @@
 #include "scssoftware/ets2/game.h"
 #include "xplane/game.h"
 #include "../json.h"
+#include "../mod_api/mod_trust.h"
 #include "../mod_api/source_link.h"
 #include "../module_path.h"
 
@@ -226,6 +227,7 @@ int add_games_of(const std::filesystem::path& modFolder) {
         o.info.qvfrImage = image_of(g.string_at("image"));
         o.mod.modId = folderName;
         o.mod.dll = dll;
+        o.mod.folder = modFolder.wstring();
         o.mod.game = &o.info;
         listed.push_back(&o.info);
         ++added;
@@ -262,6 +264,7 @@ const std::vector<const GameInfo*>& games_locked() {
     if (!modGamesRead) {
         modGamesRead = true;
         add_from(own_mods_folder());
+        add_from(mod_api::developer_folder());  // developer mode's own builds (nightly only; empty when off)
     }
     return listed;
 }
@@ -294,7 +297,7 @@ const ModGame* mod_game(const GameInfo* game) {
 int rescan_mod_games() {
     std::lock_guard<std::mutex> lock(modGamesLock);
     games_locked();
-    return add_from(own_mods_folder());
+    return add_from(own_mods_folder()) + add_from(mod_api::developer_folder());
 }
 
 int add_mod_games_from(const std::wstring& modsFolder) {

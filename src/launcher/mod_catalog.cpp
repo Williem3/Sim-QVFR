@@ -232,7 +232,9 @@ ModStatus mod_status(const ModEntry& mod, const std::wstring& ini, bool coreOffi
     in.mod = st.facts;
     in.approval = st.approval;
     in.coreOfficial = coreOfficial;
-    in.firstPartyPath = mod_api::first_party_mod(mod.id) && mod_api::shipped_by_package(mod.dllPath, st.facts.sha256);
+    in.firstPartyPath = !mod.developer && mod_api::first_party_mod(mod.id) &&
+                        mod_api::shipped_by_package(mod.dllPath, st.facts.sha256);
+    in.developerFolder = mod.developer;
     st.offline = mod_api::decide_mod_trust(in);
     in.onlineLaunch = true;
     st.online = mod_api::decide_mod_trust(in);

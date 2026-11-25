@@ -567,6 +567,7 @@ struct App {
     std::vector<ModEntry> mods;
     std::vector<ModStatus> modStatus;
     bool modsRead = false;
+    std::wstring modsDeveloperFolder;  // developer mode's folder as last read (mod_trust.h developer_folder); empty: off
     bool coreOfficial = false;
     // Their updates: the newest release of each of Sim-QVFR's own mods (by id) as last checked; a check or an
     // install running; what the last one said (tone 2: an error).

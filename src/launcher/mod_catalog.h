@@ -47,6 +47,7 @@ struct ModEntry {
     std::vector<ModSetting> settings;
     std::wstring error;    // why the mod is unusable (mod.json missing or wrong); settings.json errors go to settingsError
     std::wstring settingsError;
+    bool developer = false;  // from developer mode's developer folder (mod_trust.h developer_folder), not the package's
 };
 
 // A name a mod or a setting key may have: 1..32 of a-z, 0-9, '_' and (`dash`) '-'.

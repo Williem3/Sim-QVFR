@@ -28,6 +28,10 @@ set_property(CACHE SIM_QVFR_CHANNEL PROPERTY STRINGS stable nightly)
 if(NOT SIM_QVFR_CHANNEL MATCHES "^(stable|nightly)$")
   message(FATAL_ERROR "SIM_QVFR_CHANNEL must be stable or nightly, not '${SIM_QVFR_CHANNEL}'")
 endif()
+# What only a nightly build has (src/mod_api/mod_trust.h developer mode): compiled out of a stable one.
+if(SIM_QVFR_CHANNEL STREQUAL "nightly")
+  add_compile_definitions(SIM_QVFR_NIGHTLY=1)
+endif()
 # A development build (version "dev") or a release: diagnostic hotkeys and switches exist in development builds only
 # (src/dev_build.h).
 if(SIM_QVFR_VERSION STREQUAL "dev")

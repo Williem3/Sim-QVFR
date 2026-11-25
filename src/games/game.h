@@ -130,6 +130,7 @@ const GameInfo* const* all_games(std::size_t& count);
 // the launcher restarts. The core loads that mod's DLL for it (games/adapters.cpp), through the trust check.
 struct ModGame {
     std::wstring modId, dll;  // its mods\<modId>\<dll>
+    std::wstring folder;      // that mod's folder, in full (the package's mods\, or developer mode's developer folder)
     const GameInfo* game = nullptr;
 };
 // The mod that adds `game`; null for one of Sim-QVFR's own.

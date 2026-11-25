@@ -193,6 +193,10 @@ void settings_rows(Body& b, size_t i) {
 // The mod's folder to the Recycle Bin, after asking (Windows asks too on a drive without one).
 void remove_mod(size_t i) {
     const ModEntry& m = app.mods[i];
+    if (m.developer) {  // the developer's own build folder: theirs to change, never the Recycle Bin's
+        notify(tr(L"Not removed"), tr(L"This mod is in your developer folder: remove it there, or turn developer mode off."));
+        return;
+    }
     Sheet s;
     s.title = trf(L"Remove {mod}?", {{L"mod", m.name}});
     s.text = trf(L"Its folder ({folder}) goes to the Recycle Bin, so you can get it back from there. Its settings and "
@@ -404,6 +408,10 @@ std::vector<PillSpec> row_pills(size_t i) {
         p.push_back({2, tr(L"Won’t load"), nullptr, false});
         return p;
     }
+    if (m.developer) {
+        p.push_back({1, tr(L"Developer folder · offline only"), nullptr, false});
+        return p;
+    }
     if (update_available(i))
         p.push_back({1, tr(L"Update available"), nullptr, false});
     switch (st.offline.trust) {
@@ -495,6 +503,11 @@ struct Banner {
 Banner banner_of(const ModEntry& m, const ModStatus& st) {
     if (!m.error.empty())
         return {2, tr(L"Won’t load"), m.error};
+    if (m.developer && st.offline.trust == ModTrust::Community)
+        return {1, tr(L"Developer mode: your own build"),
+                tr(L"Loads from your developer folder without approval, so each rebuild runs at the next launch. Offline "
+                   L"only: it never runs while a game’s anti-cheat is active. Still a third-party mod in logs and "
+                   L"reports.")};
     switch (st.offline.trust) {
     case ModTrust::Official: return {0, tr(L"Official mod"), tr(L"Made and signed by Sim-QVFR. It runs in every launch.")};
     case ModTrust::FirstPartyUnsignedBuild:
@@ -1021,6 +1034,21 @@ void mods_refresh() {
     const mod_api::ModFacts core = mod_api::read_mod_facts((fs::path(layer_folder()) / L"sim-qvfr.dll").wstring());
     app.coreOfficial = core.signatureTrusted && mod_api::official_thumbprint(core.thumbprint);
     app.mods = scan_mods(mods_folder_path());
+    // Developer mode (nightly builds only): the mods in the developer's own folder, listed after the package's.
+    app.modsDeveloperFolder = mod_api::developer_folder(app.ini);
+    if (!app.modsDeveloperFolder.empty() && !mod_api::in_developer_folder(app.modsDeveloperFolder, mods_folder_path()) &&
+        _wcsicmp(fs::path(app.modsDeveloperFolder).wstring().c_str(), fs::path(mods_folder_path()).wstring().c_str()) != 0) {
+        const size_t installed = app.mods.size();
+        for (ModEntry& m : scan_mods(app.modsDeveloperFolder)) {
+            m.developer = true;
+            for (size_t k = 0; k < installed; ++k)
+                if (_wcsicmp(app.mods[k].id.c_str(), m.id.c_str()) == 0 && m.error.empty())
+                    m.error = tr(L"A mod with this id is installed too: remove one of them.");
+            app.mods.push_back(std::move(m));
+        }
+    } else {
+        app.modsDeveloperFolder.clear();  // never the package's own mods folder
+    }
     app.modStatus.clear();
     for (const ModEntry& m : app.mods)
         app.modStatus.push_back(mod_status(m, app.ini, app.coreOfficial));
@@ -1176,9 +1204,12 @@ float settings_pane(float x, float y, float w, bool draw) {
         });
     }
     // Built in (Sim-QVFR's own), then third-party.
-    std::vector<size_t> own, others;
+    std::vector<size_t> own, others, developer;
     for (size_t i = 0; i < app.mods.size() && i < app.modStatus.size(); ++i)
-        (mod_api::first_party_mod(app.mods[i].id) ? own : others).push_back(i);
+        (app.mods[i].developer                 ? developer
+         : mod_api::first_party_mod(app.mods[i].id) ? own
+                                                    : others)
+            .push_back(i);
     std::wstring ownCaption;
     if (!own.empty()) {
         const ModEntry& first = app.mods[own.front()];
@@ -1189,6 +1220,17 @@ float settings_pane(float x, float y, float w, bool draw) {
     }
     mod_group(b, tr(L"Built in"), ownCaption, own);
     mod_group(b, tr(L"Third-party"), tr(L"Not made by Sim-QVFR"), others);
+    if (!app.modsDeveloperFolder.empty()) {  // developer mode on: always said, even with no mod in the folder yet
+        const std::wstring label = trf(L"Developer mode is on: mods in {folder} load without approval, offline only.",
+                                       {{L"folder", app.modsDeveloperFolder}});
+        const uint32_t tone = app.c->warning;
+        const float lh = app.canvas.measure_height(label, t::kCallout, w);
+        b.custom(lh, [label, lh, tone](const Rect& r) {
+            app.canvas.text(label, t::kCallout, {r.x, r.y, r.w, lh + 2}, col(tone), Align::Leading, false, true);
+            reader_text(r, label);
+        });
+        mod_group(b, tr(L"Developer folder"), tr(L"Your own builds"), developer);
+    }
     // The drop zone: a zip dropped anywhere on the window adds it; a click chooses one.
     b.custom(56, [](const Rect& r) {
         const bool over = pointer_in(r);

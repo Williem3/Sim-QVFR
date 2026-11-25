@@ -64,8 +64,9 @@ std::wstring approvals_ini() { return mod_api::mods_ini(); }
 // check (mod_api/mod_trust.h) lets it load; `firstParty`: a mod the package ships. `online`: the game's anti-cheat
 // protects this launch.
 GameAdapter& through_mod_dll(const GameInfo* game, const wchar_t* folder, const wchar_t* dll, bool firstParty,
-                             bool online) {
-    const std::wstring path = mod_api::mod_dll_path(folder, dll);
+                             bool online, const std::wstring& fullFolder = {}) {
+    const std::wstring path = fullFolder.empty() ? mod_api::mod_dll_path(folder, dll)
+                                                 : (std::filesystem::path(fullFolder) / dll).wstring();
     std::string why;
     mod_api::TrustVerdict verdict;
     if (std::unique_ptr<mod_api::PluginAdapter> mod =
@@ -114,7 +115,7 @@ GameAdapter& adapter_for(const GameInfo* game) {
     // A game a community mod adds (game.h mod_game): that mod's DLL, through the trust check like any mod.
     if (const ModGame* m = mod_game(game)) {
         static GameAdapter& modded = through_mod_dll(game, m->modId.c_str(), m->dll.c_str(),
-                                                     mod_api::first_party_mod(m->modId), protectedLaunch);
+                                                     mod_api::first_party_mod(m->modId), protectedLaunch, m->folder);
         return modded;
     }
     // A new game adds its adapter here (src/games/README.md).
