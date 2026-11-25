@@ -71,8 +71,9 @@ enum class MenuItem {
     // The CPU page: the main thread's core ([cpu] isolate_main_thread, probe/cpu_isolation.h), Turbo mode ([cpu] turbo,
     // layer/turbo.h).
     CpuIsolateMain, Turbo,
-    // The clock's size ([clock] width, degrees), as the launcher's Clock card.
-    ClockWidth,
+    // The clock's size ([clock] width, degrees), as the launcher's Clock card; then its 24-hour switch ([clock] hour24,
+    // also the overlay card's clock).
+    ClockWidth, Clock24,
     // The Colour page (quad/color_grade.h; a game with it, MenuLaunch::sharpening): the switch, then its four values.
     ColorOn, ColorExposure, ColorBrightness, ColorContrast, ColorSaturation,
     // The Colour page's Night cars section (quad/car_lighting.h; a game with it, MenuLaunch::carLighting): the switch,

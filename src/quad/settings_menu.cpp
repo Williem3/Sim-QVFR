@@ -100,6 +100,7 @@ constexpr Spec kSpecs[] = {
     {MenuItem::ClockYaw, I18N(L"Horizontal"), -kClockYawMax, kClockYawMax, 1},
     {MenuItem::ClockPitch, I18N(L"Vertical"), -kClockPitchMax, kClockPitchMax, 1},
     {MenuItem::ClockWidth, I18N(L"Size"), kClockWidthMin, kClockWidthMax, 1},
+    {MenuItem::Clock24, I18N(L"24-hour clock"), 0, 1, 1},
     // The panel's place, degrees (the launcher's kMenuYawRange, kMenuPitchRange, kMenuWidthRange).
     {MenuItem::MenuYaw, I18N(L"Horizontal"), -kMenuYawMax, kMenuYawMax, 1},
     {MenuItem::MenuPitch, I18N(L"Vertical"), -kMenuPitchMax, kMenuPitchMax, 1},
@@ -331,6 +332,7 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
         add({MenuItem::HeadClock, MenuItem::Clock});
         if (v.clock.enabled)
             add({MenuItem::ClockYaw, MenuItem::ClockPitch, MenuItem::ClockWidth});
+        add({MenuItem::Clock24});  // with the clock off too: the overlay's card shows the time
         if (l.showcase)  // a game with it: Stock or QVFR, and the overlay's A/B table
             add({MenuItem::HeadShowcase, MenuItem::ShowcaseStock, MenuItem::AbTable});
     } else if (page == MenuPage::Game) {
@@ -687,7 +689,7 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
         return true;
     }
     if (item == MenuItem::Outline || item == MenuItem::EyeTracking || item == MenuItem::Overlay || item == MenuItem::Clock ||
-        item == MenuItem::Crop ||
+        item == MenuItem::Clock24 || item == MenuItem::Crop ||
         item == MenuItem::Helmet || item == MenuItem::HelmetDebug || item == MenuItem::HelmetDetail ||
         item == MenuItem::Shape || item == MenuItem::HotkeyFooter || item == MenuItem::CpuIsolateMain ||
         item == MenuItem::Turbo ||
@@ -717,6 +719,7 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
                      : item == MenuItem::HelmetDebug ? menu.values.helmet.debugLight
                      : item == MenuItem::HelmetDetail ? menu.values.helmet.detail
                      : item == MenuItem::Clock       ? menu.values.clock.enabled
+                     : item == MenuItem::Clock24     ? menu.values.clock.hour24
                                                      : menu.values.overlay.enabled;
         flag = !flag;
         if (item == MenuItem::AbTable && flag)  // the table is the overlay's card: on with it
@@ -1291,6 +1294,8 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
             line.value = on_off(v.overlay.abTable);
         else if (items[i] == MenuItem::Clock)
             line.value = on_off(v.clock.enabled);
+        else if (items[i] == MenuItem::Clock24)
+            line.value = on_off(v.clock.hour24);
         else if (items[i] == MenuItem::HotkeyFooter)
             line.value = on_off(v.hotkeyFooter);
         else if (items[i] == MenuItem::CpuIsolateMain)

@@ -49,8 +49,15 @@ int SIM_QVFR_TEST_MAIN() {
         check(read_hotkeys(hotkeysIni.c_str()) == defaults &&
                   key_text(defaults[static_cast<int>(HotkeyAction::Overlay)].key) == L"Ctrl+Alt+P" &&
                   key_text(defaults[static_cast<int>(HotkeyAction::FrameCapture)].key) == L"Ctrl+Alt+F" &&
+                  key_text(defaults[static_cast<int>(HotkeyAction::Clock)].key) == L"Ctrl+Alt+T" &&
                   !defaults[static_cast<int>(HotkeyAction::MenuToggle)].key.set(),
               "hotkeys: unset, the defaults (no open/close key)");
+        {
+            bool clean = true;  // the defaults: no two actions share a key
+            for (int a = 0; a < kHotkeyActions; ++a)
+                clean &= hotkey_clash(defaults, static_cast<HotkeyAction>(a), false) == -1;
+            check(clean, "hotkeys: no default key clashes with another (the clock's Ctrl+Alt+T among them)");
+        }
         Hotkeys changedKeys = defaults;
         changedKeys[static_cast<int>(HotkeyAction::Visor)].key = {};
         changedKeys[static_cast<int>(HotkeyAction::MenuToggle)].pad = {L"0EB7_0020", 4, L"Wheel"};

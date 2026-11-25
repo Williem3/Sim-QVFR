@@ -451,7 +451,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
               menu_page_items(moving) == std::vector<MenuItem>{MenuItem::Page, MenuItem::HeadMenu, MenuItem::MenuYaw,
                                                                MenuItem::MenuPitch, MenuItem::MenuWidth, MenuItem::HotkeyFooter,
                                                                MenuItem::HeadOverlay, MenuItem::Overlay, MenuItem::HeadClock,
-                                                               MenuItem::Clock},
+                                                               MenuItem::Clock, MenuItem::Clock24},
           "the Headset page: the menu's card, the overlay's and the clock's, their places hidden while they're off");
     check(line_of(moving, MenuItem::MenuYaw).label == L"Horizontal" && line_of(moving, MenuItem::MenuYaw).value == L"22° left" &&
               line_of(moving, MenuItem::MenuPitch).label == L"Vertical" && line_of(moving, MenuItem::MenuPitch).value == L"23° down" &&
@@ -482,6 +482,10 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     menu_key(moving, MenuKey::Right);
     pick(moving, MenuItem::ClockWidth);
     menu_key(moving, MenuKey::Right);
+    check(line_of(moving, MenuItem::Clock24).label == L"24-hour clock" && line_of(moving, MenuItem::Clock24).value == L"Off",
+          "the clock's 24-hour switch: off by default");
+    pick(moving, MenuItem::Clock24);
+    menu_key(moving, MenuKey::Right);
     pick(moving, MenuItem::MenuYaw);
     menu_key(moving, MenuKey::Left);
     menu_key(moving, MenuKey::Left);
@@ -497,9 +501,10 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     check(overlayMoved == OsdPlacement{true, 3, -26, 19} && reread.overlay == overlayMoved &&
               line_of(moving, MenuItem::OverlayYaw).value == L"3° right",
           "the overlay turns on and moves: right 3 degrees and down 1, written to [osd] and read back");
-    check(clockMoved == ClockPlacement{true, 21, -22, 9} && reread.clock == clockMoved &&
-              line_of(moving, MenuItem::Clock).value == L"On" && line_of(moving, MenuItem::ClockYaw).value == L"21° right",
-          "the clock turns on, moves left 1 and up 1 and grows a degree, written to [clock] and read back");
+    check(clockMoved == ClockPlacement{true, 21, -22, 9, true} && reread.clock == clockMoved &&
+              line_of(moving, MenuItem::Clock).value == L"On" && line_of(moving, MenuItem::ClockYaw).value == L"21° right" &&
+              line_of(moving, MenuItem::Clock24).value == L"On",
+          "the clock turns on, moves left 1 and up 1, grows a degree and goes 24-hour, written to [clock] and read back");
     check(moved.yaw == -24 && moved.pitch == -23 && moved.width == 21 && reread.placement == moved &&
               line_of(moving, MenuItem::MenuYaw).value == L"24° left",
           "the menu moves itself: left 2 degrees and 1 degree wider, written to [menu] and read back");
