@@ -28,6 +28,7 @@
 #include "../quad/car_lighting.h"
 #include "../quad/eye_off.h"
 #include "../quad/showcase.h"
+#include "mod_guard.h"
 
 namespace simqvfr::mod_api {
 
@@ -105,30 +106,49 @@ static_assert(sizeof(SqvfrDrawCall) == sizeof(ch::DrawCall), "SqvfrDrawCall mirr
 
 SqvfrD3D11Observers modObservers = {};
 
-void t_targets(ID3D11DeviceContext* c, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv) {
-    modObservers.targets(c, n, reinterpret_cast<void* const*>(rtvs), dsv);
+// A call into the mod's code, guarded (mod_guard.h): skipped once a fault turned the mod off.
+template <class R, class... P, class... A> R mod_call(const char* name, R (*fn)(P...), A... args) {
+    ModGuard* g = current_guard();
+    return g ? guarded(*g, name, fn, args...) : fn(args...);
 }
-void t_draw(ID3D11DeviceContext* c, ch::Entry e, UINT count, UINT instances) { modObservers.draw(c, e, count, instances); }
-void t_execute(ID3D11DeviceContext* c, ID3D11CommandList* list) { modObservers.execute(c, list); }
+
+void t_targets(ID3D11DeviceContext* c, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv) {
+    mod_call("d3d11.targets", modObservers.targets, static_cast<void*>(c), static_cast<uint32_t>(n),
+             reinterpret_cast<void* const*>(rtvs), static_cast<void*>(dsv));
+}
+void t_draw(ID3D11DeviceContext* c, ch::Entry e, UINT count, UINT instances) {
+    mod_call("d3d11.draw", modObservers.draw, static_cast<void*>(c), static_cast<int32_t>(e), static_cast<uint32_t>(count),
+             static_cast<uint32_t>(instances));
+}
+void t_execute(ID3D11DeviceContext* c, ID3D11CommandList* list) {
+    mod_call("d3d11.execute", modObservers.execute, static_cast<void*>(c), static_cast<void*>(list));
+}
 bool t_draw_replace(ID3D11DeviceContext* c, ch::Entry e, const ch::DrawCall& call) {
     const SqvfrDrawCall d = {call.count, call.instances, call.start, call.startInstance, call.baseVertex};
-    return modObservers.draw_replace(c, e, &d) != 0;
+    return mod_call("d3d11.draw_replace", modObservers.draw_replace, static_cast<void*>(c), static_cast<int32_t>(e),
+                    &d) != 0;
 }
 void t_draw_after(ID3D11DeviceContext* c, ch::Entry e, UINT count, UINT instances, UINT start) {
-    modObservers.draw_after(c, e, count, instances, start);
+    mod_call("d3d11.draw_after", modObservers.draw_after, static_cast<void*>(c), static_cast<int32_t>(e),
+             static_cast<uint32_t>(count), static_cast<uint32_t>(instances), static_cast<uint32_t>(start));
 }
 bool t_viewports(ID3D11DeviceContext* c, UINT n, const D3D11_VIEWPORT* in, D3D11_VIEWPORT* out) {
-    return modObservers.viewports(c, n, in, out) != 0;
+    return mod_call("d3d11.viewports", modObservers.viewports, static_cast<void*>(c), static_cast<uint32_t>(n),
+                    static_cast<const void*>(in), static_cast<void*>(out)) != 0;
 }
 bool t_scissors(ID3D11DeviceContext* c, UINT n, const D3D11_RECT* in, D3D11_RECT* out) {
-    return modObservers.scissors(c, n, in, out) != 0;
+    return mod_call("d3d11.scissors", modObservers.scissors, static_cast<void*>(c), static_cast<uint32_t>(n),
+                    static_cast<const void*>(in), static_cast<void*>(out)) != 0;
 }
 bool t_constant_buffers(ID3D11DeviceContext* c, bool pixel, UINT start, UINT n, ID3D11Buffer* const* in,
                         ID3D11Buffer** out) {
-    return modObservers.constant_buffers(c, b(pixel), start, n, reinterpret_cast<void* const*>(in),
-                                         reinterpret_cast<void**>(out)) != 0;
+    return mod_call("d3d11.constant_buffers", modObservers.constant_buffers, static_cast<void*>(c), b(pixel),
+                    static_cast<uint32_t>(start), static_cast<uint32_t>(n), reinterpret_cast<void* const*>(in),
+                    reinterpret_cast<void**>(out)) != 0;
 }
-void t_unmap(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub) { modObservers.unmap(c, r, sub); }
+void t_unmap(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub) {
+    mod_call("d3d11.unmap", modObservers.unmap, static_cast<void*>(c), static_cast<void*>(r), static_cast<uint32_t>(sub));
+}
 
 int32_t host_d3d11_hooks_install(void* context, uint32_t wanted, const SqvfrD3D11Observers* observers) {
     if (!context || !observers || ch::installed())
@@ -228,11 +248,22 @@ int32_t host_aftermath_attach(void* device, void* context, int32_t shaderErrors)
 }
 void host_aftermath_mark(uint64_t code) { aftermath::mark(code); }
 int32_t host_aftermath_marking() { return b(aftermath::marking()); }
-void host_aftermath_set_marker_names(void (*name)(uint64_t, char*, unsigned)) { aftermath::set_marker_names(name); }
+// The mod's marker names and hang callback, guarded like its table (mod_guard.h).
+void (*modMarkerName)(uint64_t, char*, unsigned) = nullptr;
+void t_marker_name(uint64_t code, char* out, unsigned size) { mod_call("aftermath_marker_name", modMarkerName, code, out, size); }
+void host_aftermath_set_marker_names(void (*name)(uint64_t, char*, unsigned)) {
+    modMarkerName = name;
+    aftermath::set_marker_names(name ? t_marker_name : nullptr);
+}
 void host_aftermath_after_removal(unsigned waitMs) { aftermath::after_removal(waitMs); }
 void host_aftermath_detach() { aftermath::detach(); }
 
-void host_hang_watch_on_fire(void (*fn)(void)) { hang_watch_on_fire(fn); }
+void (*modHangFire)(void) = nullptr;
+void t_hang_fire() { mod_call("hang_watch_on_fire", modHangFire); }
+void host_hang_watch_on_fire(void (*fn)(void)) {
+    modHangFire = fn;
+    hang_watch_on_fire(fn ? t_hang_fire : nullptr);
+}
 
 int32_t host_stock_wanted() { return b(stock_wanted()); }
 void host_set_stock_active(int32_t on) { set_stock_active(on != 0); }

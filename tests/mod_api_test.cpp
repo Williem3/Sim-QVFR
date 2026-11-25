@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 
 #include "games/scssoftware/adapter.h"
@@ -1153,6 +1154,52 @@ void focus_images_through_the_tables() {
     }
 }
 
+// Fail-soft (mod_guard.h): a fault in a mod's entry turns the mod off for the session; the core's calls answer as if
+// it had no entries, and the game runs on. A C++ exception leaving the mod is a fault too; the entry point is guarded.
+volatile int* volatile faultAt = nullptr;
+int guardFrameEnds = 0;
+void mod_faults_turn_it_off() {
+    using simqvfr::mod_api::fault_line;
+    using simqvfr::mod_api::stops_fault;
+    SqvfrMod t = {};
+    t.size = sizeof t;
+    t.abi = SQVFR_ABI_VERSION;
+    t.gameId = "testgame";
+    t.frame_end = [](void*) { ++guardFrameEnds; };
+    t.has_qvfr = [](void*) -> int32_t { return 1; };
+    t.qvfr_start = [](void*, const SqvfrQvfrStart*) -> int32_t { return *faultAt; };
+    std::string why;
+    auto a = PluginAdapter::create(&test_game(), &t, why);
+    check(a != nullptr, "guard: the table is taken");
+    if (!a)
+        return;
+    a->frame_end();
+    check(guardFrameEnds == 1 && !a->guard().off, "guard: a good entry runs");
+    check(!a->qvfr_start(QvfrStart{}) && a->guard().off && a->guard().faults == 1,
+          "guard: a fault in an entry is stopped and turns the mod off");
+    a->frame_end();
+    check(guardFrameEnds == 1, "guard: once off, its entries aren't called");
+    check(a->has_qvfr(), "guard: once off, a query gets GameAdapter's answer");
+
+    SqvfrMod th = t;
+    th.qvfr_start = [](void*, const SqvfrQvfrStart*) -> int32_t { throw std::runtime_error("from the mod"); };
+    auto c = PluginAdapter::create(&test_game(), &th, why);
+    check(c && !c->qvfr_start(QvfrStart{}) && c->guard().off, "guard: a C++ exception leaving the mod is a fault");
+
+    check(!PluginAdapter::load(&test_game(), [](const SqvfrHost*) -> const SqvfrMod* { return reinterpret_cast<const SqvfrMod*>(static_cast<intptr_t>(*faultAt)); }, why, "crashy") &&
+              why.find("faulted in its entry point") != std::string::npos,
+          "guard: a fault in the entry point refuses the mod");
+
+    check(stops_fault(0xC0000005) && stops_fault(0xE06D7363) && !stops_fault(0xC00000FD) && !stops_fault(0x80000003),
+          "guard: faults stopped, a stack overflow and a breakpoint not");
+    const std::string line = fault_line("hello", "frame_end", 0xC0000005, "sqvfr-mod-hello.dll+0x1a2b0", false);
+    check(line == "mod: hello faulted in frame_end (exception 0xC0000005 at sqvfr-mod-hello.dll+0x1a2b0): it is off for "
+                  "the rest of this session, the game runs on without it",
+          "guard: the log line the launcher reads");
+    check(fault_line("hello", "qvfr_start", 5, "sim-qvfr.dll+0x9", true).find("Sim-QVFR's own code") != std::string::npos,
+          "guard: a fault in the core during a mod's call says so");
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
@@ -1169,6 +1216,7 @@ int SIM_QVFR_TEST_MAIN() {
     mod_reads_its_settings();
     sdk_example_loads();
     mod_adds_a_game();
+    mod_faults_turn_it_off();
     if (failures) {
         std::printf("mod_api_test: %d failure(s)\n", failures);
         return 1;

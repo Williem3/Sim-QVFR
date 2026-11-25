@@ -9,6 +9,7 @@
 
 #include "../games/adapter.h"
 #include "mod_api.h"
+#include "mod_guard.h"
 
 namespace simqvfr::mod_api {
 
@@ -87,15 +88,22 @@ public:
     FocusImages* focus_images() override;
 
     const SqvfrMod& table() const { return *mod_; }
+    // Its fail-soft state (mod_guard.h): off once one of its entries faulted.
+    const ModGuard& guard() const { return *guard_; }
 
 private:
-    PluginAdapter(const games::GameInfo* game, const SqvfrMod* mod) : game_(game), mod_(mod) {}
-    // The mod's entry `field`, or null when its table is too short for it (or it left it null).
-    template <class Fn> Fn entry(Fn SqvfrMod::* field) const;
+    PluginAdapter(const games::GameInfo* game, const SqvfrMod* mod)
+        : game_(game), mod_(mod), guard_(std::make_unique<ModGuard>()) {
+        guard_->id = game && game->id ? game->id : "?";
+    }
+    // The mod's entry `field` (named `name` in the log), guarded; false when its table is too short for it, it left it
+    // null, or a fault turned the mod off.
+    template <class Fn> GuardedEntry<Fn> entry(Fn SqvfrMod::* field, const char* name) const;
 
     const games::GameInfo* game_;
     const SqvfrMod* mod_;
     std::unique_ptr<SqvfrHost> host_;  // the table `load` passed to the mod
+    std::unique_ptr<ModGuard> guard_;   // fail-soft (mod_guard.h)
     std::unique_ptr<FocusImages> images_;  // the mod's focus_images table as the core's FocusImages (first asked)
     bool imagesAsked_ = false;
 };
