@@ -119,7 +119,8 @@ bool focusComposeOff = false;
 // intermittent, so the press after seeing it shows the frames before.
 struct FrameNote {
     uint64_t frame = 0, prepass = 0, base = 0, eyeDraws = 0, eyeDispatches = 0, dlssEvals = 0, gameDraws = 0,
-             gamePairDraws = 0, batched = 0, fallback = 0, noView = 0, noTwin = 0, otherDepth = 0, maskDraws = 0;
+             gamePairDraws = 0, batched = 0, fallback = 0, noView = 0, noTwin = 0, otherDepth = 0, maskDraws = 0,
+             lights = 0, d36 = 0, d36Box = 0, maskClears = 0, lightCbs = 0;
     bool tone0 = false, tone1 = false, dlaa = false, record = false;
     double ms = 0;
 };
@@ -134,17 +135,23 @@ uint64_t noteBatched = 0, noteFallback = 0, noteNoView = 0, noteNoTwin = 0, note
 // This frame's shadow-mask target (UE's light attenuation: the per-eye "mask" passes) and its focus twin, for the
 // ring (the road pop-in: on single frames the focus views' lit surfaces drop to a third, 2026-11-25 ring 2206).
 ComPtr<ID3D11Texture2D> maskGameNow, maskTwinNow;
+// The lighting chain per frame (the focus-only drop to a third of the direct light, 2026-11-25): light draws (2376 /
+// 1296 vertices) redrawn, 36-vertex projection draws redrawn and those with their box matrices found, 4-vertex draws
+// into an 8-bit eye-pair target (the mask's clear quad), parameter buffers rewritten in them; and the focus scene
+// colour right after the last light draw (copied into afterLights, kept by the ring).
+uint64_t noteLights = 0, note36 = 0, note36Box = 0, noteMaskClear = 0, noteLightCbs = 0;
+ComPtr<ID3D11Texture2D> afterLights, afterLightsNow;
 double frameNoteLast = 0;
 void print_frame_notes() {
     if (frameNoteCount > 0) {
             std::string t = "# frame prepass base per-eye-draws dispatches dlss-evals tone0 tone1 dlaa record ms "
                             "acc-draws acc-two-eye-draws focus-two-eye-recorded focus-fallback skipped-no-view "
-                            "skipped-no-twin other-depth focus-mask-draws";
+                            "skipped-no-twin other-depth focus-mask-draws lights d36 d36-box mask-clears light-cbs";
             char one[220];
             const uint64_t count = std::min<uint64_t>(frameNoteCount, 240);
             for (uint64_t k = frameNoteCount - count; k < frameNoteCount; ++k) {
                 const FrameNote& m = frameNotes[k % 240];
-                std::snprintf(one, sizeof(one), "\n%llu %llu %llu %llu %llu %llu %d %d %d %d %.1f %llu %llu %llu %llu %llu %llu %llu %llu",
+                std::snprintf(one, sizeof(one), "\n%llu %llu %llu %llu %llu %llu %d %d %d %d %.1f %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
                               static_cast<unsigned long long>(m.frame), static_cast<unsigned long long>(m.prepass),
                               static_cast<unsigned long long>(m.base), static_cast<unsigned long long>(m.eyeDraws),
                               static_cast<unsigned long long>(m.eyeDispatches), static_cast<unsigned long long>(m.dlssEvals),
@@ -152,7 +159,9 @@ void print_frame_notes() {
                               static_cast<unsigned long long>(m.gamePairDraws), static_cast<unsigned long long>(m.batched),
                               static_cast<unsigned long long>(m.fallback), static_cast<unsigned long long>(m.noView),
                               static_cast<unsigned long long>(m.noTwin), static_cast<unsigned long long>(m.otherDepth),
-                              static_cast<unsigned long long>(m.maskDraws));
+                              static_cast<unsigned long long>(m.maskDraws), static_cast<unsigned long long>(m.lights),
+                              static_cast<unsigned long long>(m.d36), static_cast<unsigned long long>(m.d36Box),
+                              static_cast<unsigned long long>(m.maskClears), static_cast<unsigned long long>(m.lightCbs));
                 t += one;
             }
             const FrameNote& last = frameNotes[(frameNoteCount - 1) % 240];
@@ -4602,6 +4611,11 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
     }
     int rewritten = focus_cbs(vs, vsF, e, false, toneEyeVs && toneLike) +
                     focus_cbs(ps, psF, e, mask || traces, traces);
+    if (call.count == 36 && call.instances == 1) {
+        ++note36;
+        if (drawBox.toClipAt >= 0 || drawBox.fromSvAt >= 0)
+            ++note36Box;
+    }
     if (toneLike && toneKeepBigVs && !toneEyeVs)
         for (int i = 0; i < kSlots; ++i)
             if (vs[i] && vsF[i] != vs[i] && buffer_bytes(vs[i]) >= 1024) {
@@ -4832,6 +4846,53 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
                           oldVp[0].Height, vp.TopLeftX, vp.TopLeftY, vp.Width, vp.Height,
                           eyeScreen ? "over the eye's screen" : "over the focus view alone", static_cast<double>(sc.left));
         eye_size_tone_made(e, rtvTwin[0]);
+    }
+    if constexpr (simqvfr::kDevBuild) {
+        if ((call.count == 2376 || call.count == 1296) && rtTop >= 1 && rtvTwin[0]) {
+            ++noteLights;
+            noteLightCbs += static_cast<uint64_t>(rewritten);
+            ComPtr<ID3D11Resource> t;
+            rtvTwin[0]->GetResource(&t);
+            t.As(&afterLightsNow);
+            if (srvs[8] && srvTwin[8] && srvTwin[8] != srvs[8]) {  // the mask the light reads
+                ComPtr<ID3D11Resource> g, tw;
+                srvs[8]->GetResource(&g);
+                srvTwin[8]->GetResource(&tw);
+                g.As(&maskGameNow);
+                tw.As(&maskTwinNow);
+            }
+        }
+        // The focus scene colour right after this light draw.
+        if (afterLightsNow) {  // copied right after each light draw: the last one's result stays
+            D3D11_TEXTURE2D_DESC d{};
+            afterLightsNow->GetDesc(&d);
+            D3D11_TEXTURE2D_DESC have{};
+            if (afterLights)
+                afterLights->GetDesc(&have);
+            if (!afterLights || have.Width != d.Width || have.Height != d.Height || have.Format != d.Format) {
+                afterLights.Reset();
+                D3D11_TEXTURE2D_DESC td = d;
+                td.MipLevels = 1;
+                td.ArraySize = 1;
+                td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                td.CPUAccessFlags = 0;
+                td.MiscFlags = 0;
+                td.Usage = D3D11_USAGE_DEFAULT;
+                if (FAILED(device->CreateTexture2D(&td, nullptr, &afterLights)))
+                    afterLightsNow.Reset();
+            }
+            if (afterLights) {
+            hooks::Bypass through;
+            context1->CopySubresourceRegion(afterLights.Get(), 0, 0, 0, 0, afterLightsNow.Get(), 0, nullptr);
+            }
+            afterLightsNow.Reset();
+        }
+        if (call.count == 4 && call.instances == 1 && rtTop == 1 && !dsv && rtvs[0]) {
+            D3D11_RENDER_TARGET_VIEW_DESC md{};
+            rtvs[0]->GetDesc(&md);
+            if (md.Format == DXGI_FORMAT_B8G8R8A8_UNORM || md.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
+                ++noteMaskClear;
+        }
     }
     release_all(reinterpret_cast<ID3D11View* const*>(srvs), kSrvSlots);
     release_buffers(vs, kSlots);
@@ -8070,13 +8131,13 @@ struct Ring {
     uint64_t pushed = 0;
     std::vector<uint64_t> frameOf;
 };
-Ring rings[3];  // 0 the atlas, 1 the focus views' shadow-mask twin, 2 the eyes' own shadow mask
-const char* const kRingNames[3] = {"atlas", "mask-twin", "mask-eye"};
+Ring rings[4];  // 0 the atlas, 1 the focus views' shadow-mask twin, 2 the eyes' own shadow mask, 3 focus scene colour
+const char* const kRingNames[4] = {"atlas", "mask-twin", "mask-eye", "focus-lit"};
 void ring_push_into(Ring& r, ID3D11Texture2D* atlasTex, DXGI_FORMAT typed);
 void ring_push(ID3D11Texture2D* atlasTex, DXGI_FORMAT typed) {
     ring_push_into(rings[0], atlasTex, typed);
-    for (int k = 1; k < 3; ++k) {
-        ID3D11Texture2D* t = k == 1 ? maskTwinNow.Get() : maskGameNow.Get();
+    for (int k = 1; k < 4; ++k) {
+        ID3D11Texture2D* t = k == 1 ? maskTwinNow.Get() : k == 2 ? maskGameNow.Get() : afterLights.Get();
         if (!t)
             continue;
         D3D11_TEXTURE2D_DESC d{};
@@ -8452,11 +8513,12 @@ void api_focus_frame_end() {
         const uint64_t seq = periphery_dlaa_sequence();
         n = FrameNote{fs.frame, fs.prepass, fs.base, fs.eyeDraws, fs.eyeDispatches, seq - frameNoteSeq,
                       gameDrawsNow, gamePairDrawsNow, noteBatched, noteFallback, noteNoView, noteNoTwin,
-                      noteOtherDepth, noteMask,
+                      noteOtherDepth, noteMask, noteLights, note36, note36Box, noteMaskClear, noteLightCbs,
                       toneMade[0] == fs.frame, toneMade[1] == fs.frame, fs.dlaaDone, haveRecord,
                       frameNoteLast > 0 ? now - frameNoteLast : 0};
         gameDrawsNow = gamePairDrawsNow = 0;
         noteBatched = noteFallback = noteNoView = noteNoTwin = noteOtherDepth = noteMask = 0;
+        noteLights = note36 = note36Box = noteMaskClear = noteLightCbs = 0;
         frameNoteSeq = seq;
         frameNoteLast = now;
     }
@@ -8473,6 +8535,9 @@ void api_focus_frame_end() {
                 const uint64_t f = frame.load(std::memory_order_relaxed);
                 cutCensusAt[0] = f + 4;
                 cutCensusAt[1] = f + 8;
+            } else if constexpr (simqvfr::kDevBuild) {  // without the cut: one census and trace of a normal frame
+                cutCensusAt[0] = 0;
+                cutCensusAt[1] = frame.load(std::memory_order_relaxed) + 8;
             }
         }
         dumpKeyDown = down;
