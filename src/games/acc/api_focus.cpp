@@ -83,6 +83,14 @@ const char* const kAbGroupName[kAbGroups] = {"ON", "without the scene draws", "w
                                              "interleaved (the two-eye draws not batched)"};
 void flush_batch(int why);               // the batched two-eye draws executed (why: kFlushWhy)
 bool postPhase = false;                  // ACC's post chain's twins swapped in (swap_phase)
+// R2, the cut (docs/recon-acc.md "R2: room in ACC's targets"): the eyes drawn at the live periphery's share of their
+// size, into the top left of ACC's own targets laid out as the focus pair is (eye 1 at cutW + 2), up to ACC's DLSS,
+// which upscales them to their output. cutPhase: the cut's set swapped in around one of ACC's own draws.
+bool cutPhase = false;
+double wantCut = 1;     // the live periphery against the launch one (api_focus_set_cut: any thread, under `mutex`)
+double cutScale = 1;    // as taken at a frame's start
+int cutW = 0, cutH = 0;  // each eye's drawn size while cut (its corner: eye 0 at 0,0, eye 1 at cutW + 2, 0)
+int cut_buffer_dim(int axis);  // the game's eye targets (cutPhase: the pair's "buffer" is the game's own)
 bool batch_reads(ID3D11Resource* r);     // a batched draw reads it as the game's own
 bool ab_no_targets();     // this frame leaves out our target switches (render targets, depth, UAVs)
 bool ab_no_binds();       // and every other bind of ours
@@ -464,10 +472,10 @@ EyeFocus* focus_for(const std::vector<float>& f) {
 }
 
 int pair_width() { return 2 * focusW + kGap; }
-int pair_buffer_width() { return pair_width() + kGap; }  // UE's eye targets are 2 px wider than their viewport
+int pair_buffer_width() { return cutPhase ? cut_buffer_dim(0) : pair_width() + kGap; }  // UE's eye targets are 2 px wider than their viewport
 // UE's targets are their views' extent rounded up to 16 (2781 -> 2784); the focus pair's the same (1251 -> 1264), so
 // the half-size targets (UE's 3464x1392) halve exactly too.
-int pair_buffer_height() { return (focusH + 15) / 16 * 16; }
+int pair_buffer_height() { return cutPhase ? cut_buffer_dim(1) : (focusH + 15) / 16 * 16; }
 
 // ---- Focus twins of the View buffers -------------------------------------------------------------------------------
 
@@ -540,7 +548,8 @@ ID3D11Buffer* twin_view(ID3D11Buffer* b) {
     const auto s = shadows.find(b);
     if (s == shadows.end() || !looks_like_view(s->second.floats))
         return nullptr;
-    EyeFocus* ef = focus_for(s->second.floats);
+    EyeFocus* ef = cutPhase ? (eyes[eye_of(s->second.floats)].valid ? &eyes[eye_of(s->second.floats)] : nullptr)
+                            : focus_for(s->second.floats);
     if (!ef)
         return nullptr;
     TwinView& t = twinViews[b];
@@ -557,8 +566,8 @@ ID3D11Buffer* twin_view(ID3D11Buffer* b) {
     }
     const int e = eye_of(s->second.floats);
     fv::Params p;
-    p.now = ef->now;
-    p.prev = ef->prev;
+    p.now = cutPhase ? simqvfr::ClipRemap{} : ef->now;  // the cut keeps the eye's projection (only its pixels change)
+    p.prev = cutPhase ? simqvfr::ClipRemap{} : ef->prev;
     p.rectMin[0] = static_cast<float>(e == 0 ? 0 : focusW + kGap);
     p.rectMin[1] = 0;
     p.size[0] = static_cast<float>(focusW);
@@ -574,7 +583,7 @@ ID3D11Buffer* twin_view(ID3D11Buffer* b) {
     scratch[kWidthShare * 4 + 1] = static_cast<float>(2.0 * focusW / pair_width());
     patch_fog_factors(s->second.floats.data(), scratch.data(), scratch.size());
     if (const float* size = vec(s->second.floats, fv::kViewSizeAndInvSize);
-        !postPhase && std::fabs(size[0] - ef->eyeSize[0]) < 0.5f && std::fabs(size[1] - ef->eyeSize[1]) < 0.5f) {
+        !postPhase && !cutPhase && std::fabs(size[0] - ef->eyeSize[0]) < 0.5f && std::fabs(size[1] - ef->eyeSize[1]) < 0.5f) {
         std::memcpy(ef->focusClipToPrevClip, scratch.data() + fv::kClipToPrevClip * 4, sizeof(ef->focusClipToPrevClip));
         std::memcpy(ef->focusJitter, scratch.data() + fv::kTemporalAAJitter * 4, sizeof(ef->focusJitter));
         ef->viewRemap = fv::view_remap(s->second.floats.data(), scratch.data());
@@ -596,6 +605,7 @@ ID3D11Buffer* twin_view(ID3D11Buffer* b) {
 // half size (3464x1392 targets, 1731x1391 per eye), and a half-size View taken for the left eye made its focus box
 // half size in some frames (2026-11-15 08:56).
 float eyeBuffer[2] = {0, 0};
+int cut_buffer_dim(int axis) { return static_cast<int>(eyeBuffer[axis] + 0.5f); }
 // ACC's DLSS writes an image no taller than the eyes' targets (periphery DLAA): its post chain runs at the eyes' size.
 bool acc_output_eye_size() {
     const PeripheryDlaaEval ev = periphery_dlaa_last_eval();
@@ -869,7 +879,10 @@ cbuffer Box : register(b0) { float4 UvScaleBias; float4 SizeAndInvSize; };  // e
     f.resampled = now;
     // Focus UV (0-1 over the focus view) to the eye's: the clip remap backwards; then onto the eye's volume, whose
     // froxels cover (froxels x 8) pixels, a little more than the view.
-    const double ex = ef.eyeSize[0] / (f.game.Width * 8.0), ey = ef.eyeSize[1] / (f.game.Height * 8.0);
+    // (R2's cut: the cut Views' fog factors are 1 / the cut's size, so the eye's volume spans the cut eye: 1 each way)
+    const bool cutFog = config.composed && cutScale < 0.999 && cutW > 16 && accDlssRunning;
+    const double ex = cutFog ? 1.0 : ef.eyeSize[0] / (f.game.Width * 8.0),
+                 ey = cutFog ? 1.0 : ef.eyeSize[1] / (f.game.Height * 8.0);
     const float params[8] = {static_cast<float>(ex / ef.now.a), static_cast<float>(ey / ef.now.c),
                              static_cast<float>(ex * (0.5 - (1 + ef.now.b) / (2 * ef.now.a))),
                              static_cast<float>(ey * (0.5 - (1 - ef.now.d) / (2 * ef.now.c))),
@@ -2476,7 +2489,7 @@ uint64_t valueMapBuilds = 0;
 void build_value_map() {
     if (valueMap.focusW == focusW && valueMap.focusH == focusH && valueMap.eyeBuffer[0] == eyeBuffer[0] &&
         valueMap.eyeBuffer[1] == eyeBuffer[1] && valueMap.hzb[0] == hzbSize[0] && valueMap.hzb[1] == hzbSize[1] &&
-        valueMap.projX == eyes[0].proj[0] && valueMap.remapA == eyes[0].now.a)
+        valueMap.projX == eyes[0].proj[0] && valueMap.remapA == (cutPhase ? 1.0 : eyes[0].now.a))
         return;
     valueMap = ValueMap{};
     valueMap.stamp = ++valueMapBuilds;
@@ -2487,7 +2500,7 @@ void build_value_map() {
     valueMap.hzb[0] = hzbSize[0];
     valueMap.hzb[1] = hzbSize[1];
     valueMap.projX = eyes[0].proj[0];
-    valueMap.remapA = eyes[0].now.a;
+    valueMap.remapA = cutPhase ? 1.0 : eyes[0].now.a;
     const auto up2 = [](double v) { return std::ceil(v / 2); };  // UE's DivideAndRoundUp(x, 2)
     const double w = eyes[0].eyeSize[0], h = eyes[0].eyeSize[1], x1 = eyes[1].eyeRectMin[0], bw = eyeBuffer[0],
                  bh = eyeBuffer[1];
@@ -2541,7 +2554,7 @@ void build_value_map() {
     // view's aspect ratio; its noise repeats every 64 pixels of the buffer (ViewportUVToRandomUV = extent / 64).
     // The x scale is the same in both eyes (their projections differ in the centre only); 1.0 would be ambiguous.
     if (std::fabs(eyes[0].proj[0] - 1.0f) > 1e-3f && std::fabs(eyes[0].proj[0] - eyes[1].proj[0]) < 1e-6f)
-        add(eyes[0].proj[0], eyes[0].proj[0] * eyes[0].now.a);
+        add(eyes[0].proj[0], eyes[0].proj[0] * (cutPhase ? 1.0 : eyes[0].now.a));
     add(w / h, fw / fh);
     for (const auto& [ex, ey, fx, fy] : std::vector<std::array<double, 4>>{{bw, bh, fbw, fbh}, {bwh, bhh, fbwh, fbhh},
                                                                           {w, h, fw, fh}, {wh, hh, fwh, fhh}})
@@ -2673,7 +2686,7 @@ unsigned gridLogged = 0;
 // are small against the eye's (about a quarter of one in eye pixels, at least 4 px): few pixels near an eye cell's
 // edge get its neighbour's. False: none in it.
 bool patch_light_grid(const std::vector<float>& src, std::vector<float>& f, int e, LightGrid& g) {
-    if (e < 0 || e > 1 || !focusW || !focusH || src.size() != f.size())
+    if (cutPhase || e < 0 || e > 1 || !focusW || !focusH || src.size() != f.size())
         return false;
     const double ew = eyes[e].eyeSize[0], eh = eyes[e].eyeSize[1];
     for (size_t i = 0; i + 12 <= src.size(); i += 4) {
@@ -2733,7 +2746,10 @@ void eye_size_tone_made(int e, ID3D11RenderTargetView* twin);
 // Eye `e`'s NumCulledLightsGrid (the game's view `eyeGrid`, 2 entries a cell) as the focus view's grid of `g.focus`
 // cells: each focus cell takes the eye cell under its centre (the lists themselves, CulledLightDataGrid, are the eye's).
 // Made once a frame. Null: not a buffer we can remap (the game's then stays).
+void drawn_eye(int e, float (&min)[2], float (&size)[2]);
 ID3D11ShaderResourceView* focus_grid_srv(ID3D11ShaderResourceView* eyeGrid, int e, const LightGrid& g) {
+    float gridMin[2], gridEye[2];
+    drawn_eye(e, gridMin, gridEye);  // the eye's pixels its grid was culled for (R2's cut: the cut's)
     D3D11_SHADER_RESOURCE_VIEW_DESC vd{};
     eyeGrid->GetDesc(&vd);
     if (vd.ViewDimension != D3D11_SRV_DIMENSION_BUFFER && vd.ViewDimension != D3D11_SRV_DIMENSION_BUFFEREX)
@@ -2862,7 +2878,7 @@ cbuffer P : register(b0) { uint4 Focus; uint4 Eye; float4 Map; float4 Size; };  
     } prm = {{g.focus[0], g.focus[1], g.eye[2], g.focusShift},
              {g.eye[0], g.eye[1], g.shift, stride},
              {static_cast<float>(sx), static_cast<float>(sy), static_cast<float>(bx), static_cast<float>(by)},
-             {static_cast<float>(focusW), static_cast<float>(focusH), eyes[e].eyeSize[0], eyes[e].eyeSize[1]}};
+             {static_cast<float>(focusW), static_cast<float>(focusH), gridEye[0], gridEye[1]}};
     context1->UpdateSubresource(gridParams.Get(), 0, nullptr, &prm, 0, 0);
     simqvfr::StateGuard guard(context1.Get());  // the game's compute state back
     ID3D11ShaderResourceView* in = eyeGrid;
@@ -2947,7 +2963,7 @@ uint64_t hash_words(const void* data, size_t bytes, uint64_t seed) {
 
 // The screen-to-UV rule at `i` of `src` through eye `eye`'s clip remap backwards, into `out`.
 void screen_rule(const float* src, size_t i, int eye, float* out) {
-    const simqvfr::ClipRemap& r = eyes[eye].now;
+    const simqvfr::ClipRemap r = cutPhase ? simqvfr::ClipRemap{} : eyes[eye].now;
     const double sx = src[i], sy = src[i + 1], ox = src[i + 2], oy = src[i + 3];
     out[i] = static_cast<float>(sx / r.a);
     out[i + 1] = static_cast<float>(sy / r.c);
@@ -3011,12 +3027,13 @@ bool find_box_draw(ID3D11Buffer* const* vs, ID3D11Buffer* const* ps, int n, int 
 // The box matrices of `src` (at `toClipAt` / `fromSvAt`, -1: none) for eye `eye`'s focus view, into `out`.
 void apply_box_matrices(const float* src, float* out, int eye, int toClipAt, int fromSvAt) {
     const EyeFocus& ef = eyes[eye];
+    const simqvfr::ClipRemap remap = cutPhase ? simqvfr::ClipRemap{} : ef.viewRemap;
     if (toClipAt >= 0)
-        fv::to_clip_for_focus(src + toClipAt, ef.viewRemap, out + toClipAt);
+        fv::to_clip_for_focus(src + toClipAt, remap, out + toClipAt);
     if (fromSvAt >= 0) {
         const float fmin[2] = {static_cast<float>(focus_x0(eye)), 0};
         const float fsize[2] = {static_cast<float>(focusW), static_cast<float>(focusH)};
-        fv::from_sv_depth_for_focus(src + fromSvAt, ef.viewRemap, ef.eyeRectMin, ef.eyeSize, fmin, fsize, out + fromSvAt);
+        fv::from_sv_depth_for_focus(src + fromSvAt, remap, ef.eyeRectMin, ef.eyeSize, fmin, fsize, out + fromSvAt);
     }
 }
 
@@ -3057,22 +3074,62 @@ struct PhaseSet {
 } otherPhase;
 unsigned postPhaseLogged = 0;
 
-void swap_phase() {
+void swap_set(PhaseSet& o) {
     flush_batch(4);  // recorded draws hold the views being swapped
-    std::swap(twinTextures, otherPhase.twinTextures);
-    std::swap(mipTwinEye, otherPhase.mipTwinEye);
-    std::swap(rtvTwins, otherPhase.rtvTwins);
-    std::swap(dsvTwins, otherPhase.dsvTwins);
-    std::swap(srvTwins, otherPhase.srvTwins);
-    std::swap(uavTwins, otherPhase.uavTwins);
-    std::swap(twinViews, otherPhase.twinViews);
-    std::swap(twinViewOf, otherPhase.twinViewOf);
-    std::swap(eyeLayoutViews, otherPhase.eyeLayoutViews);
-    std::swap(twinCbs, otherPhase.twinCbs);
-    std::swap(valueMap, otherPhase.valueMap);
-    std::swap(focusW, otherPhase.w);
-    std::swap(focusH, otherPhase.h);
+    std::swap(twinTextures, o.twinTextures);
+    std::swap(mipTwinEye, o.mipTwinEye);
+    std::swap(rtvTwins, o.rtvTwins);
+    std::swap(dsvTwins, o.dsvTwins);
+    std::swap(srvTwins, o.srvTwins);
+    std::swap(uavTwins, o.uavTwins);
+    std::swap(twinViews, o.twinViews);
+    std::swap(twinViewOf, o.twinViewOf);
+    std::swap(eyeLayoutViews, o.eyeLayoutViews);
+    std::swap(twinCbs, o.twinCbs);
+    std::swap(valueMap, o.valueMap);
+    std::swap(focusW, o.w);
+    std::swap(focusH, o.h);
+}
+void swap_phase() {
+    swap_set(otherPhase);
     postPhase = !postPhase;
+}
+
+// ---- R2: the cut (the eyes at the live periphery's share, in their own targets' corner) ----------------------------
+PhaseSet cutSet;
+unsigned long long cutDraws = 0, cutDispatches = 0, cutSkipped = 0;
+// The cut applies until ACC's DLSS evaluates (it upscales the cut eyes to their output); without ACC's DLSS: never
+// (its post chain would need the cut too).
+bool cut_now() {
+    return config.composed && cutScale < 0.999 && cutW > 16 && cutH > 16 && eyes[0].valid && eyes[1].valid &&
+           eyeBuffer[0] > 0 && accDlssRunning && !acc_dlss_now() && !postPhase;
+}
+void enter_cut() {
+    cutSet.w = cutW;
+    cutSet.h = cutH;
+    swap_set(cutSet);
+    cutPhase = true;
+}
+void leave_cut() {
+    if (!cutPhase)
+        return;
+    swap_set(cutSet);
+    cutPhase = false;
+}
+// Where eye `e`'s image is in its targets this frame (the cut's corner, or the eye's own rectangle): what resamples
+// of the eye's images read from.
+void drawn_eye(int e, float (&min)[2], float (&size)[2]) {
+    if (config.composed && cutScale < 0.999 && cutW > 16 && accDlssRunning) {
+        min[0] = static_cast<float>(e == 0 ? 0 : cutW + kGap);
+        min[1] = 0;
+        size[0] = static_cast<float>(cutW);
+        size[1] = static_cast<float>(cutH);
+        return;
+    }
+    min[0] = eyes[e].eyeRectMin[0];
+    min[1] = eyes[e].eyeRectMin[1];
+    size[0] = eyes[e].eyeSize[0];
+    size[1] = eyes[e].eyeSize[1];
 }
 
 // Into the post phase (our DLSS has run this frame), when the views are shown larger than drawn.
@@ -3660,9 +3717,10 @@ cbuffer P : register(b0) { float4 Map; float4 EyeRect; float4 FocusRect; };  // 
         return false;
     double sx, sy, bx, by;
     focus_to_eye_uv(e, sx, sy, bx, by);
-    const EyeFocus& ef = eyes[e];
+    float dmin[2], dsize[2];
+    drawn_eye(e, dmin, dsize);  // (R2's cut: the eye's corner)
     const float prm[12] = {static_cast<float>(sx), static_cast<float>(sy), static_cast<float>(bx), static_cast<float>(by),
-                           ef.eyeRectMin[0], ef.eyeRectMin[1], ef.eyeSize[0], ef.eyeSize[1],
+                           dmin[0], dmin[1], dsize[0], dsize[1],
                            static_cast<float>(focus_x0(e)), 0, static_cast<float>(focusW), static_cast<float>(focusH)};
     context1->UpdateSubresource(depthResampleParams.Get(), 0, nullptr, prm, 0, 0);
     simqvfr::StateGuard guard(context1.Get());  // the game's state back, its targets and compute outputs included
@@ -3704,8 +3762,9 @@ bool trace_mapping(int e, simqvfr::ViewMapping& m, simqvfr::ViewRegion& src, sim
         m.focusTan[i] = static_cast<float>(x ? ((eyeNdc[i] - r.b) / r.a - zx) / xx : ((eyeNdc[i] - r.d) / r.c - zy) / yy);
     }
     m.rotation[0] = m.rotation[4] = m.rotation[8] = 1;
-    src = {static_cast<int>(ef.eyeRectMin[0]), static_cast<int>(ef.eyeRectMin[1]), static_cast<int>(ef.eyeSize[0]),
-           static_cast<int>(ef.eyeSize[1])};
+    float dmin[2], dsize[2];
+    drawn_eye(e, dmin, dsize);  // (R2's cut: the eye's corner)
+    src = {static_cast<int>(dmin[0]), static_cast<int>(dmin[1]), static_cast<int>(dsize[0]), static_cast<int>(dsize[1])};
     dst = {focus_x0(e), 0, focusW, focusH};
     return true;
 }
@@ -6123,6 +6182,27 @@ void new_frame_if_needed() {
             settledScale = wantScale;
         }
     }
+    {  // R2's cut: the live periphery's share of the eyes, from the next frame
+        const double s = std::clamp(wantCut, 0.25, 1.0);
+        int w = 0, h = 0;
+        if (s < 0.999 && eyes[0].eyeSize[0] > 16) {
+            w = 4 * static_cast<int>(std::lround((eyes[0].eyeSize[0] * s - 2) / 4.0)) + 2;
+            h = static_cast<int>(std::lround(eyes[0].eyeSize[1] * s));
+        }
+        if (s != cutScale || w != cutW || h != cutH) {
+            cutScale = s;
+            cutW = w;
+            cutH = h;
+            leave_cut();
+            cutSet = PhaseSet{};
+            simqvfr::logf("acc api focus: the cut: the eyes drawn at %.0f%% of their size (%dx%d in their targets' corner) "
+                          "up to ACC's DLSS", s * 100, w, h);
+        }
+        // ACC's DLSS told where the eyes are (this frame's evaluations): only while it runs and the cut applies
+        const bool on = config.composed && cutW > 16 && accDlssRunning;
+        periphery_dlaa_set_cut(on ? static_cast<unsigned>(cutW) : 0, on ? static_cast<unsigned>(cutH) : 0,
+                               static_cast<unsigned>(cutW + kGap));
+    }
     if (focusW && config.composed && effective_focus_scale() != focusScale) {
         simqvfr::logf("acc api focus: the focus views' DLSS mode %d%% -> %d%% (from the next frames)", focusScale,
                       effective_focus_scale());
@@ -6617,6 +6697,186 @@ void on_map_before(ID3D11DeviceContext*, ID3D11Resource* r, UINT, D3D11_MAP) {
         flush_batch(1);
 }
 
+// R2's cut on ACC's own draws and dispatches: before the call its constant buffers (the eye Views, parameter buffers
+// through the cut's value map), viewports and scissors (or compute groups) are the cut's; after it, the game's again.
+struct CutSaved {
+    bool active = false, compute = false;
+    ID3D11Buffer* vs[kSlots] = {};
+    ID3D11Buffer* ps[kSlots] = {};
+    ID3D11Buffer* cs[kSlots] = {};
+    UINT vsFirst[kSlots] = {}, vsNum[kSlots] = {}, psFirst[kSlots] = {}, psNum[kSlots] = {}, csFirst[kSlots] = {},
+         csNum[kSlots] = {};
+    D3D11_VIEWPORT vp[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+    D3D11_RECT sc[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+    UINT nVp = 0, nSc = 0;
+} cutSaved;
+unsigned cutLogged = 0;
+
+// The cut's viewport for a game viewport of eye `e` at `level` (or the two-eye pair's when e < 0).
+D3D11_VIEWPORT cut_viewport(const D3D11_VIEWPORT& game, int e, int level) {
+    D3D11_VIEWPORT v = game;
+    if (e < 0) {
+        v.TopLeftX = 0;
+        v.TopLeftY = 0;
+        v.Width = static_cast<float>(halved(2 * cutW + kGap, level));
+        v.Height = static_cast<float>(halved(cutH, level));
+        return v;
+    }
+    v.TopLeftX = static_cast<float>(halved(e == 0 ? 0 : cutW + kGap, level));
+    v.TopLeftY = 0;
+    v.Width = static_cast<float>(halved(cutW, level));
+    v.Height = static_cast<float>(halved(cutH, level));
+    return v;
+}
+
+void on_draw_before(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT instances) {
+    if (periphery_dlaa_in_eval())
+        return;
+    std::lock_guard guard(mutex);
+    new_frame_if_needed();
+    if (!cut_now())
+        return;
+    UINT nVp = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    D3D11_VIEWPORT vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+    context->RSGetViewports(&nVp, vps);
+    if (!nVp)
+        return;
+    int level = 0;
+    int e = eye_of_viewport_level(vps[0], level);
+    // A two-eye draw: instanced stereo over the pair's viewport (both eyes and UE's gap).
+    const bool pair = e < 0 && instances >= 2 && instances % 2 == 0 && std::fabs(vps[0].TopLeftX) < 0.5f &&
+                      std::fabs(vps[0].TopLeftY) < 0.5f && eyes[1].valid &&
+                      std::fabs(vps[0].Width - (eyes[1].eyeRectMin[0] + eyes[1].eyeSize[0])) < 0.5f &&
+                      std::fabs(vps[0].Height - eyes[0].eyeSize[1]) < 0.5f;
+    if (e < 0 && !pair)
+        return;
+    CutSaved& c = cutSaved;
+    c = CutSaved{};
+    context1->VSGetConstantBuffers1(0, kSlots, c.vs, c.vsFirst, c.vsNum);
+    context1->PSGetConstantBuffers1(0, kSlots, c.ps, c.psFirst, c.psNum);
+    c.nVp = nVp;
+    std::memcpy(c.vp, vps, sizeof(D3D11_VIEWPORT) * nVp);
+    c.nSc = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    context->RSGetScissorRects(&c.nSc, c.sc);
+    enter_cut();
+    build_value_map();
+    ID3D11Buffer* vsC[kSlots];
+    ID3D11Buffer* psC[kSlots];
+    if (pair) {  // the eye Views alone (the two-eye draws read nothing else of the eyes')
+        for (int i = 0; i < kSlots; ++i) {
+            ID3D11Buffer* tv = c.vs[i] ? twin_view(c.vs[i]) : nullptr;
+            vsC[i] = tv ? tv : c.vs[i];
+            ID3D11Buffer* tp = c.ps[i] ? twin_view(c.ps[i]) : nullptr;
+            psC[i] = tp ? tp : c.ps[i];
+        }
+    } else {
+        focus_cbs(c.vs, vsC, e);
+        focus_cbs(c.ps, psC, e);
+    }
+    D3D11_VIEWPORT cv[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+    for (UINT i = 0; i < nVp; ++i)
+        cv[i] = cut_viewport(vps[i], pair ? -1 : e, level);
+    leave_cut();
+    context1->VSSetConstantBuffers1(0, kSlots, vsC, c.vsFirst, c.vsNum);
+    context1->PSSetConstantBuffers1(0, kSlots, psC, c.psFirst, c.psNum);
+    context->RSSetViewports(nVp, cv);
+    if (c.nSc) {  // the scissor: the cut viewport's rectangle (UE's scissors follow its viewports)
+        D3D11_RECT r = {static_cast<LONG>(cv[0].TopLeftX), static_cast<LONG>(cv[0].TopLeftY),
+                        static_cast<LONG>(cv[0].TopLeftX + cv[0].Width), static_cast<LONG>(cv[0].TopLeftY + cv[0].Height)};
+        context->RSSetScissorRects(1, &r);
+    }
+    c.active = true;
+    ++cutDraws;
+    if (cutLogged < 3) {
+        ++cutLogged;
+        simqvfr::logf("acc api focus: the cut: %s drawn at %gx%g at %g,%g (the game's %gx%g at %g,%g)",
+                      pair ? "a two-eye draw" : e == 0 ? "a left-eye draw" : "a right-eye draw", cv[0].Width, cv[0].Height,
+                      cv[0].TopLeftX, cv[0].TopLeftY, vps[0].Width, vps[0].Height, vps[0].TopLeftX, vps[0].TopLeftY);
+    }
+}
+
+void restore_cut(ID3D11DeviceContext* context) {
+    CutSaved& c = cutSaved;
+    if (!c.active)
+        return;
+    c.active = false;
+    if (c.compute) {
+        context1->CSSetConstantBuffers1(0, kSlots, c.cs, c.csFirst, c.csNum);
+        release_buffers(c.cs, kSlots);
+        return;
+    }
+    context1->VSSetConstantBuffers1(0, kSlots, c.vs, c.vsFirst, c.vsNum);
+    context1->PSSetConstantBuffers1(0, kSlots, c.ps, c.psFirst, c.psNum);
+    context->RSSetViewports(c.nVp, c.vp);
+    if (c.nSc)
+        context->RSSetScissorRects(c.nSc, c.sc);
+    release_buffers(c.vs, kSlots);
+    release_buffers(c.ps, kSlots);
+}
+
+void on_draw_after_cut(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT, UINT) {
+    if (!cutSaved.active)
+        return;
+    std::lock_guard guard(mutex);
+    restore_cut(context);
+}
+
+// A compute pass of an eye (it binds that eye's View): its parameters the cut's, and its groups (when they cover the
+// eye's pixels in groups of 4 to 32) cut to the cut's share, one more each way.
+bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
+    if (periphery_dlaa_in_eval())
+        return false;
+    std::lock_guard guard(mutex);
+    if (!cut_now())
+        return false;
+    CutSaved& c = cutSaved;
+    c = CutSaved{};
+    context1->CSGetConstantBuffers1(0, kSlots, c.cs, c.csFirst, c.csNum);
+    int e = -1;
+    for (ID3D11Buffer* b : c.cs) {
+        const auto sh = b ? shadows.find(b) : shadows.end();
+        if (sh != shadows.end() && looks_like_view(sh->second.floats)) {
+            const float* size = vec(sh->second.floats, fv::kViewSizeAndInvSize);
+            const int ve = eye_of(sh->second.floats);
+            if (std::fabs(size[0] - eyes[ve].eyeSize[0]) < 0.5f && std::fabs(size[1] - eyes[ve].eyeSize[1]) < 0.5f) {
+                e = ve;
+                break;
+            }
+        }
+    }
+    if (e < 0) {
+        release_buffers(c.cs, kSlots);
+        return false;
+    }
+    enter_cut();
+    build_value_map();
+    ID3D11Buffer* csC[kSlots];
+    focus_cbs(c.cs, csC, e);
+    leave_cut();
+    context1->CSSetConstantBuffers1(0, kSlots, csC, c.csFirst, c.csNum);
+    c.compute = true;
+    c.active = true;
+    UINT gx = x, gy = y;
+    const double ew = eyes[e].eyeSize[0], eh = eyes[e].eyeSize[1];
+    for (const UINT g : {4u, 8u, 16u, 32u}) {
+        if (x == static_cast<UINT>(std::ceil(ew / g)) && y == static_cast<UINT>(std::ceil(eh / g))) {
+            gx = std::min(x, static_cast<UINT>(std::ceil(cutW / static_cast<double>(g))) + 1);
+            gy = std::min(y, static_cast<UINT>(std::ceil(cutH / static_cast<double>(g))) + 1);
+            break;
+        }
+    }
+    ++cutDispatches;
+    context->Dispatch(gx, gy, z);
+    return true;
+}
+
+void on_dispatch_after_cut(ID3D11DeviceContext* context) {
+    if (!cutSaved.active)
+        return;
+    std::lock_guard guard(mutex);
+    restore_cut(context);
+}
+
 void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     if (periphery_dlaa_in_eval())
         return;  // NGX's own calls inside ACC's DLSS
@@ -6976,6 +7236,13 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
 
 }  // namespace
 
+void api_focus_set_cut(double scale) {
+    std::lock_guard guard(mutex);
+    if (std::fabs(scale - wantCut) > 1e-4)
+        simqvfr::logf("acc api focus: the periphery asked at %.0f%% of the launch size", scale * 100);
+    wantCut = scale;
+}
+
 void api_focus_set_dlss(int focusScalePercent, int preset) {
     std::lock_guard guard(mutex);
     if (focusScalePercent != wantScale || preset != wantPreset)
@@ -7227,6 +7494,10 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
     o.unmap = &on_unmap;
     o.update = &on_update;
     o.draw_call_after = &on_draw_call;
+    o.draw = &on_draw_before;
+    o.draw_after = &on_draw_after_cut;
+    o.dispatch_replace = &on_dispatch_cut;
+    o.dispatch_after = &on_dispatch_after_cut;
     o.clear_depth = &on_clear_depth;
     o.clear_target = &on_clear_target;
     o.dispatch = &on_dispatch;
@@ -7327,6 +7598,10 @@ void api_focus_frame_end() {
     frame.fetch_add(1);
     if (windowFrames >= 900) {
         log_vram("now");
+        if (cutDraws || cutDispatches)
+            simqvfr::logf("acc api focus: the cut (%dx%d): %llu draws and %llu dispatches of ACC's drawn in the eyes' corner "
+                          "over %u frames", cutW, cutH, cutDraws, cutDispatches, windowFrames);
+        cutDraws = cutDispatches = 0;
         const double n = static_cast<double>(windowFrames);
         simqvfr::logf("acc api focus: %llu frames: per frame %.1f prepass, %.1f base pass, %.1f velocity and %.1f "
                       "translucency draws drawn again (%.3f ms CPU), %.1f screen inputs read from twins; not drawn: %llu without a View twin, %llu without a target "

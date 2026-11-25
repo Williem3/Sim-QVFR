@@ -37,6 +37,16 @@ uint64_t periphery_dlaa_sequence() { return sequenceNow.load(std::memory_order_r
 bool periphery_dlaa_in_eval() { return evalDepth > 0; }
 
 namespace {
+std::atomic<unsigned> cutW{0}, cutH{0}, cutRightX{0};
+std::atomic<unsigned> cutLogged{0};
+}  // namespace
+void periphery_dlaa_set_cut(unsigned w, unsigned h, unsigned rightX) {
+    cutW = w;
+    cutH = h;
+    cutRightX = rightX;
+}
+
+namespace {
 const void* recentOutputs[16] = {};
 unsigned recentNext = 0;
 }  // namespace
@@ -266,6 +276,23 @@ NVSDK_NGX_Result evaluateHook(ID3D11DeviceContext* c, const NVSDK_NGX_Handle* h,
                           static_cast<unsigned long long>(e.sequence), colour, colourSize[0], colourSize[1], e.render[0],
                           e.render[1], e.colourBase[0], e.colourBase[1], out, e.outputSize[0], e.outputSize[1], e.outBase[0],
                           e.outBase[1]);
+    }
+    // R2's cut: the eye is in its targets' corner at the cut size (the right eye's at its own x), NGX told so.
+    if (const unsigned w = cutW.load(); w && bag && !ownDepth) {
+        Bag* b = const_cast<Bag*>(bag);
+        const unsigned h = cutH.load();
+        const bool right = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X) > 0;
+        b->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, w);
+        b->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, h);
+        if (right) {
+            const unsigned x = cutRightX.load();
+            b->Set(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X, x);
+            b->Set(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, x);
+            b->Set(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X, x);
+        }
+        if (cutLogged.fetch_add(1) < 4)
+            simqvfr::logf("acc periphery dlaa: the cut: ACC's DLSS for the %s eye reads %ux%u%s", right ? "right" : "left", w,
+                          h, right ? " from its corner" : "");
     }
     ++evalDepth;  // NGX's own Direct3D calls while it runs (api_focus.cpp leaves them alone)
     const NVSDK_NGX_Result r = evaluateOriginal(c, h, bag, progress);

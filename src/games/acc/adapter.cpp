@@ -69,6 +69,7 @@ public:
     bool qvfr_start(const simqvfr::games::QvfrStart& s) override {
         if (apiPath_) {  // nothing of the 4views path: the focus views' sizes, from the layout the layer offered ACC
             layout_ = s.layout;
+            launchOuter_ = s.layout.outer_width();
             box_[0] = s.focusFraction;
             box_[1] = s.focusFractionY > 0 ? s.focusFractionY : s.focusFraction;
             send_focus_size();
@@ -100,6 +101,9 @@ public:
             layout_.focus = live.focus;
             layout_.focusHeight = live.focusHeight;
             send_focus_size();
+            // R2's cut: the periphery live, down from the size ACC was launched with (that size is the ceiling)
+            if (launchOuter_ > 0 && live.outer_width() > 0)
+                api_focus_set_cut(std::min(1.0, live.outer_width() / launchOuter_));
             return;
         }
         if (gates_.copies) {
@@ -248,6 +252,7 @@ private:
     }
     bool apiPath_ = false;      // acc_api_focus=1 with QVFR: the layer composes (configure)
     Views4Layout layout_;       // the focus views' share of the native eye (launch, then live)
+    double launchOuter_ = 0;    // the periphery's share at launch (R2's cut scales down from it)
     double box_[2] = {0.3, 0.3};
     uint32_t offered_[2] = {0, 0};
     ViewsFixes fixes_;                    // [experiment] acc_* fixes (views.h)
