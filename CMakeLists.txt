@@ -71,6 +71,17 @@ function(sim_qvfr_version_info target file_name file_type description)
   set_property(TARGET ${target} PROPERTY SIM_QVFR_VERSION_INFO TRUE)
 endfunction()
 
+# A shipped binary's debug symbols: the full PDB beside it for us (sim-qvfr.pdb), and a stripped one for others
+# (sim-qvfr.public.pdb: public symbols and frame data only, no object files, command lines or folders of the build
+# machine) that a nightly's SDK zip carries as sdk\symbols\...\sim-qvfr.pdb (package.ps1). The binary names its PDB by
+# file name alone, and keeps the linker's Release optimisations as without /DEBUG. An author's debugger or crash dump
+# then names Sim-QVFR's own frames.
+function(sim_qvfr_public_pdb target)
+  target_link_options(${target} PRIVATE /DEBUG /PDBALTPATH:%_PDB%
+    "/PDBSTRIPPED:$<TARGET_FILE_DIR:${target}>/$<TARGET_FILE_BASE_NAME:${target}>.public.pdb"
+    $<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
+endfunction()
+
 # A test or hardware check (tests/<name>.cpp): compiled as objects of the one test program, sim_qvfr_tests.exe (below),
 # which runs it as `sim_qvfr_tests <name> [arguments]`. One program and not one per test: Windows Defender checks every
 # new exe on its first start, one at a time (about 2 s each: the first suite after a build waited over a minute on
@@ -251,6 +262,7 @@ target_compile_options(sim_qvfr PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(sim_qvfr PRIVATE sim_qvfr_layer)
 set_target_properties(sim_qvfr PROPERTIES OUTPUT_NAME sim-qvfr)
 sim_qvfr_version_info(sim_qvfr sim-qvfr.dll VFT_DLL "Sim-QVFR OpenXR layer")
+sim_qvfr_public_pdb(sim_qvfr)
 # A linker map next to the DLL, to name the layer's frames in a game's crash call stack (no effect on the code).
 target_link_options(sim_qvfr PRIVATE /MAP)
 if(SIM_QVFR_NGX_DLL)
@@ -278,6 +290,7 @@ if(SIM_QVFR_SCS_AS_MOD)
   set_target_properties(sim_qvfr_scs PROPERTIES OUTPUT_NAME sim-qvfr-scs
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/mods/scs)
   sim_qvfr_version_info(sim_qvfr_scs sim-qvfr-scs.dll VFT_DLL "Sim-QVFR game mod: ATS and ETS2")
+  sim_qvfr_public_pdb(sim_qvfr_scs)
   add_custom_command(TARGET sim_qvfr_scs POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/scssoftware/mod.json
             $<TARGET_FILE_DIR:sim_qvfr_scs>/mod.json)
@@ -301,6 +314,7 @@ if(SIM_QVFR_XPLANE_AS_MOD)
   set_target_properties(sim_qvfr_xplane PROPERTIES OUTPUT_NAME sim-qvfr-xplane
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/mods/xplane)
   sim_qvfr_version_info(sim_qvfr_xplane sim-qvfr-xplane.dll VFT_DLL "Sim-QVFR game mod: X-Plane 12")
+  sim_qvfr_public_pdb(sim_qvfr_xplane)
   add_custom_command(TARGET sim_qvfr_xplane POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/xplane/mod.json
             $<TARGET_FILE_DIR:sim_qvfr_xplane>/mod.json)
@@ -323,6 +337,7 @@ if(SIM_QVFR_ACE_AS_MOD)
   set_target_properties(sim_qvfr_ace PROPERTIES OUTPUT_NAME sim-qvfr-ace
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/mods/ace)
   sim_qvfr_version_info(sim_qvfr_ace sim-qvfr-ace.dll VFT_DLL "Sim-QVFR game mod: Assetto Corsa EVO")
+  sim_qvfr_public_pdb(sim_qvfr_ace)
   add_custom_command(TARGET sim_qvfr_ace POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/ace/mod.json
             $<TARGET_FILE_DIR:sim_qvfr_ace>/mod.json)
@@ -360,6 +375,7 @@ if(SIM_QVFR_LMU_AS_MOD)
   set_target_properties(sim_qvfr_lmu PROPERTIES OUTPUT_NAME sim-qvfr-lmu
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/mods/lmu)
   sim_qvfr_version_info(sim_qvfr_lmu sim-qvfr-lmu.dll VFT_DLL "Sim-QVFR game mod: Le Mans Ultimate")
+  sim_qvfr_public_pdb(sim_qvfr_lmu)
   add_custom_command(TARGET sim_qvfr_lmu POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/lmu/mod.json
             $<TARGET_FILE_DIR:sim_qvfr_lmu>/mod.json)
@@ -934,6 +950,7 @@ target_link_libraries(sim_qvfr_launcher PRIVATE sim_qvfr_launcher_shared shell32
 target_precompile_headers(sim_qvfr_launcher PRIVATE ${SIM_QVFR_PCH})
 set_target_properties(sim_qvfr_launcher PROPERTIES OUTPUT_NAME sim-qvfr-launcher)
 sim_qvfr_version_info(sim_qvfr_launcher sim-qvfr-launcher.exe VFT_APP "Sim-QVFR launcher")
+sim_qvfr_public_pdb(sim_qvfr_launcher)
 # A development build gets the default settings next to the launcher, once: an edited copy is kept.
 add_custom_command(TARGET sim_qvfr_launcher POST_BUILD
   COMMAND ${CMAKE_COMMAND} -DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/manifest/sim-qvfr.ini

@@ -169,8 +169,19 @@ if ((Test-Path -LiteralPath $stage) -or (Test-Path -LiteralPath $archive)) { thr
 # %LOCALAPPDATA%: Defender's MpCmdRun can't scan folders directly under %LOCALAPPDATA% (fails with 0x80508023).
 $work = Join-Path (Join-Path $env:TEMP 'sim-qvfr-package') ([Guid]::NewGuid().ToString('N').Substring(0, 8))
 Invoke-Native 'git worktree add' { git -C $repo worktree add --detach $work $hash } | Out-Null
+# Built through a drive letter of its own (subst), so what the compiler and linker record of the build folder (the debug
+# symbols' object file names, the SDK's symbols\) is that letter alone, never the user's profile folder in %TEMP%.
+$buildDrive = $null
+foreach ($letter in [char[]]'QRSTUVWXYP') {
+    if (-not (Test-Path -LiteralPath "${letter}:\")) {
+        & subst "${letter}:" $work
+        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath "${letter}:\CMakeLists.txt")) { $buildDrive = "${letter}:"; break }
+    }
+}
+if (-not $buildDrive) { Invoke-Native 'git worktree remove' { git -C $repo worktree remove --force $work } | Out-Null; throw 'No free drive letter to build on (subst)' }
+$src = "$buildDrive\"
 try {
-    Write-Host "Building $short in $work"
+    Write-Host "Building $short in $work (as $buildDrive)"
     # The build and the tests at below-normal priority (the compilers and tests inherit it), so a game running in
     # the headset meanwhile keeps its frames.
     $self = [Diagnostics.Process]::GetCurrentProcess()
@@ -179,7 +190,7 @@ try {
     try {
         # Never the local analysis tools, whatever the environment says (SIM_QVFR_LOCAL_DIR).
         $env:SIM_QVFR_LOCAL_DIR = $null
-        $configure = @('-S', $work, '-B', (Join-Path $work 'build'), '-G', 'Ninja Multi-Config', "-DSIM_QVFR_VERSION=$Version ($short)",
+        $configure = @('-S', $src, '-B', (Join-Path $src 'build'), '-G', 'Ninja Multi-Config', "-DSIM_QVFR_VERSION=$Version ($short)",
                        '-DSIM_QVFR_LOCAL_DIR=', "-DSIM_QVFR_CHANNEL=$channel",
                        "-DSIM_QVFR_SCS_AS_MOD=$(if ($Nightly) { 'ON' } else { 'OFF' })",
                        "-DSIM_QVFR_XPLANE_AS_MOD=$(if ($Nightly) { 'ON' } else { 'OFF' })",
@@ -188,7 +199,7 @@ try {
         if ($NgxSdk) { $configure += "-DNGX_SDK_DIR=$NgxSdk" }
         $configure += "-DFFX_SDK_DIR=$FfxSdk"  # empty: no FSR (a local FFX_SDK_DIR never leaks in)
         Invoke-Native 'cmake configure' { cmake @configure } | Out-Null
-        $build = Invoke-Native 'cmake build' { cmake --build (Join-Path $work 'build') --config Release }
+        $build = Invoke-Native 'cmake build' { cmake --build (Join-Path $src 'build') --config Release }
         $warnings = $build | Where-Object { $_ -match ': warning ' }
         if ($warnings) { $warnings | ForEach-Object { Write-Host $_ }; throw 'The build has warnings' }
 
@@ -203,7 +214,7 @@ try {
             $ctestSkip = @('-E', ('^(' + ($SkipTest -join '|') + ')$'))
         }
         $tests = Invoke-Native 'ctest' {
-            ctest --test-dir (Join-Path $work 'build') -C Release -j $env:NUMBER_OF_PROCESSORS --output-on-failure --no-tests=error @ctestSkip
+            ctest --test-dir (Join-Path $src 'build') -C Release -j $env:NUMBER_OF_PROCESSORS --output-on-failure --no-tests=error @ctestSkip
         }
         $tests | Where-Object { $_ -match 'Test +#|tests passed' } | ForEach-Object { Write-Host "  $($_.ToString().Trim())" }
     } finally {
@@ -368,12 +379,36 @@ try {
             Copy-Item -LiteralPath (Join-Path $work "src\mod_api\$header") -Destination (Join-Path $sdkStage 'include')
         }
         Set-Content -LiteralPath (Join-Path $sdkStage 'VERSION') -Value $Version -Encoding ASCII  # stamped into each mod.json
+        # The debug symbols of what this package ships (public symbols: CMakeLists.txt sim_qvfr_public_pdb), so an
+        # author's debugger or crash dump names Sim-QVFR's frames: sdk\symbols\<the binary's own path in the package>.
+        # The stripped PDBs (<name>.public.pdb: public symbols and frame data), each under the name its binary asks for.
+        $symbols = @{ 'layer\sim-qvfr.pdb' = 'sim-qvfr.public.pdb'; 'sim-qvfr-launcher.pdb' = 'sim-qvfr-launcher.public.pdb' }
+        foreach ($mod in ($firstPartyMods | Where-Object { $_ -like '*.dll' })) {
+            $symbols[[IO.Path]::ChangeExtension($mod, '.pdb')] = [IO.Path]::ChangeExtension($mod, '.public.pdb')
+        }
+        $latin1 = [Text.Encoding]::GetEncoding(28591)
+        foreach ($entry in $symbols.GetEnumerator()) {
+            $from = Join-Path (Join-Path $work 'build\Release') $entry.Value
+            if (-not (Test-Path -LiteralPath $from)) { throw "No debug symbols for the SDK: $from" }
+            # Nothing of the build machine's user in what ships: built on its own drive letter (above).
+            $bytes = [IO.File]::ReadAllBytes($from)
+            foreach ($text in $latin1.GetString($bytes), [Text.Encoding]::Unicode.GetString($bytes)) {
+                if ($text.IndexOf($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                    $text.IndexOf("\$env:USERNAME\", [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                    throw "The debug symbols name this machine's user folder: $from"
+                }
+            }
+            $to = Join-Path (Join-Path $sdkStage 'symbols') $entry.Key
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $to) | Out-Null
+            Copy-Item -LiteralPath $from -Destination $to
+        }
         $sdkArchive = Join-Path (Split-Path -Parent $archive) "sqvfr-sdk-$Version.zip"
         Compress-Archive -Path $sdkStage -DestinationPath $sdkArchive
         Remove-Item -LiteralPath $sdkStage -Recurse -Force
         Write-Output "SDK archive:     $sdkArchive"
     }
 } finally {
+    & subst $buildDrive /D | Out-Null
     Invoke-Native 'git worktree remove' { git -C $repo worktree remove --force $work } | Out-Null
 }
 Write-Output "Package folder:  $stage"

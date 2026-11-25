@@ -246,7 +246,8 @@ it:
 ## 9. Trust: what players see
 
 - A mod not made by Sim-QVFR runs **only after the player approves** that exact file in Settings > Mods. A rebuilt
-  DLL needs approving again.
+  DLL needs approving again, except on the author's own machine in **developer mode** (nightly builds only;
+  `README.md`): mods in the developer folder load without approval, offline only.
 - It runs **in an online, anti-cheat-protected launch** only when the player also turns on **Allow online** for it,
   **and** the DLL carries a valid Authenticode signature of **your own**. Unsigned mods never run online.
 - Sim-QVFR's own signature never covers your mod. Logs and reports label it "third-party".
@@ -277,6 +278,9 @@ it:
 - Then grow it one feature at a time (section 4's ladder). After each step, launch with **Game › Diagnostics › Next
   launch without QVFR** and compare: frames gained, and nothing visibly worse.
 - Turn on **Detailed logs** for `SQVFR_LOG_DEBUG` lines. Check `host->log_debug_on()` before building costly ones.
+- **A crash: yours or the core's?** Use the SDK's `symbols\` (README.md, "When it crashes") with your debugger or the
+  crash dump: the faulting module tells you. A crash in your DLL is yours to fix; one in `sim-qvfr.dll` goes to
+  Sim-QVFR with the dump and the session log.
 - Keep a mod's own tests runnable without the game: pure maths in headers, tested on their own.
 - **Measure before you change anything.** Capture a frame with RenderDoc and go pass by pass: which pass draws the
   eyes, at what size, into which target, with which cameras. Write down what you found before you write code.
