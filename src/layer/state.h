@@ -29,6 +29,7 @@
 #include "quad/compositor.h"
 #include "quad/d3d11_compositor.h"
 #include "quad/focus_offset.h"
+#include "quad/regulator_settings.h"
 #include "quad/focus_outline.h"
 #include "quad/focus_shape.h"
 #include "quad/fov_crop.h"
@@ -819,6 +820,7 @@ struct Clock {
     XrCompositionLayerQuad layer{XR_TYPE_COMPOSITION_LAYER_QUAD};
     std::wstring shown;  // the time on the card (or being drawn)
     std::future<std::vector<uint32_t>> drawing;
+    bool hotkeyHeld = false;  // the clock hotkey (HotkeyAction::Clock) held at the last frame
 };
 
 // A notice in the performance overlay's card, for the first kNoticeMs of the session's frames, when the layer

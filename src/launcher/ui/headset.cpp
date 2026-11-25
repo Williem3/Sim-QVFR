@@ -68,8 +68,14 @@ Card clock_card() {
                       {kClockPitch, tr(L"Vertical"), app.s.clock.pitch, L"°"});
             r.slider({kClockSize, tr(L"Size"), app.s.clock.width, L"°"});
         });
-        b.note(tr(L"The performance overlay keeps its own clock; the headset menu’s Headset page turns this one on "
-                  L"and off and moves it too."));
+        b.toggle(kClock24, tr(L"24-hour clock"), app.s.clock.hour24,
+                 app.s.clock.hour24 ? tr(L"21:47, on this card and the overlay’s.") : tr(L"9:47 PM, on this card and the overlay’s."));
+        const std::wstring key = key_text(app.s.hotkeys[static_cast<int>(HotkeyAction::Clock)].key);
+        b.note(key.empty() ? tr(L"The performance overlay keeps its own clock; the headset menu’s Headset page turns this one on "
+                                L"and off and moves it too.")
+                           : trf(L"{key} in the game shows or hides it. The performance overlay keeps its own clock; the "
+                                 L"headset menu’s Headset page turns this one on and off and moves it too.",
+                                 {{L"key", key}}));
     };
     c.reset = [](Settings& s) { s.clock = ClockPlacement{}; };
     return c;
@@ -210,6 +216,7 @@ Card hotkeys_card() {
         inGame.insert(inGame.end(), {HotkeyAction::CpuCapture, HotkeyAction::FrameCapture});
         if (game_has(&games::GameFeatures::showcase))  // the showcase: Stock or QVFR, live
             inGame.push_back(HotkeyAction::ShowcaseStock);
+        inGame.push_back(HotkeyAction::Clock);
         hotkey_rows(b, inGame);
         b.note(pads_found());
     };

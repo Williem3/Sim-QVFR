@@ -228,6 +228,7 @@ void activate(Ctl id, int option) {
     case kCorridorPreset:
     case kDlssFocusPreset:
     case kDlssEyePreset:
+    case kDlssGlow:
     case kNrOrder:
     case kFgMultiplier:
     case kFgScale:
@@ -314,6 +315,7 @@ void activate(Ctl id, int option) {
         return;
     case kOsdOn: app.s.osd.enabled = !app.s.osd.enabled; changed(); return;
     case kClockOn: app.s.clock.enabled = !app.s.clock.enabled; changed(); return;
+    case kClock24: app.s.clock.hour24 = !app.s.clock.hour24; changed(); return;
     case kHotkeyFooter: app.s.hotkeyFooter = !app.s.hotkeyFooter; changed(); return;
     case kCpuIsolateMain: app.s.cpuIsolateMain = !app.s.cpuIsolateMain; changed(); return;
     case kTurbo: app.s.turbo = !app.s.turbo; changed(); return;
@@ -401,6 +403,8 @@ void activate(Ctl id, int option) {
             changed();
         }
         return;
+    case kRegFocus: app.s.regulator.focus = !app.s.regulator.focus; changed(); return;
+    case kRegPeriphery: app.s.regulator.periphery = !app.s.regulator.periphery; changed(); return;
     case kGradeOn:
         if (game_has(&games::GameFeatures::sharpening)) {
             app.s.grade.on = !app.s.grade.on;
@@ -435,6 +439,7 @@ void activate(Ctl id, int option) {
     case kLaunch: launch(); return;
     case kThemeToggle: cycle_theme(); return;
     case kSupport: ShellExecuteW(app.hwnd, L"open", kSupportUrl, nullptr, nullptr, SW_SHOWNORMAL); return;
+    case kDiscord: ShellExecuteW(app.hwnd, L"open", kDiscordUrl, nullptr, nullptr, SW_SHOWNORMAL); return;
     default: break;
     }
     InvalidateRect(app.hwnd, nullptr, FALSE);
@@ -484,6 +489,7 @@ bool push_button(Ctl id) {
     case kLayerDown:
     case kSupport:
     case kSettings:
+    case kDiscord:
     case kRestore:
     case kCardMenu:
     case kColorGame:
@@ -542,6 +548,8 @@ bool space_control(Ctl id) {
     case kCorridorOn:
     case kCorridorPreset:
     case kCorridorShow:
+    case kRegFocus:
+    case kRegPeriphery:
     case kGradeOn:
     case kNightOn:
     case kNightQuality:
@@ -578,8 +586,10 @@ bool space_control(Ctl id) {
     case kDlssFocusPreset:
     case kDlssEyePreset:
     case kDlssSharpening:
+    case kDlssGlow:
     case kOsdOn:
     case kClockOn:
+    case kClock24:
     case kHotkeyFooter:
     case kCpuIsolateMain:
     case kTurbo:

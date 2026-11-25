@@ -2,6 +2,7 @@
 // projection slots hold that shape), and LMU's own size rounding. Header-only, for tests/lmu_focus_test.cpp.
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 
 #include "../../quad/offaxis_focus.h"
@@ -23,6 +24,14 @@ inline unsigned scaled_size(unsigned recommended, float scale) {
     const auto i = static_cast<unsigned>(x);
     return static_cast<float>(i) == x ? i : i + 1;
 }
+
+// The eye's live share of its target (qvfr_frame_set_live_scales), as the layout asks it (views4_live_one_size), kept
+// only off zero. Beside its focus view the eye is 1 / beside_scale() of the target, below 10% once the focus view is
+// wider than ~9 eyes (periphery 10%, focus 1.08 native widths: 8.5%); a 10% floor rendered the eye wider than its room
+// and eye + focus overflowed the target (1.2.4-beta: eye 373 + focus 3404 in 3726), so no focus views at launch. The
+// layout reaches ~0.05% at its extremes (periphery 10% x a 20% crop, focus 4 native widths, live at a tenth of launch).
+inline constexpr double kMinLiveOuterShare = 1e-4;
+inline double live_outer_share(double outer) { return std::clamp(outer, kMinLiveOuterShare, 1.0); }
 
 // An eye's projection in the slots' shape (offaxis_focus.h projection_shape) from the FOV the game was handed, as
 // tangents left, right, down, up: what the focus maths read of the game's slot (m[0], m[5], m[8], m[9]), from OpenXR

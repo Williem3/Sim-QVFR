@@ -14,6 +14,7 @@
 #include "../update_check.h"
 #include "../../games/game.h"
 #include "../../profile/profiles.h"
+#include "brand_logo.h"
 #include "launcher_version.h"
 #include "window_state.h"
 #include "controls.h"
@@ -58,12 +59,33 @@ void tab_shape(Tab tab, float cx, float cy, float s) {
     }
 }
 
-// The logo: a blue square, a red circle and a yellow triangle (Picture, Headset, Game), `size` high, centred on cx.
-void brand_mark(float cx, float y, float size) {
-    const float s = size * 0.62f, gap = size * 0.14f, w = 3 * s + 2 * gap, x = cx - w / 2, top = y + (size - s) / 2;
-    app.canvas.fill({x, top, s, s}, col(app.c->blue));
-    app.canvas.circle(x + s + gap + s / 2, top + s / 2, s / 2, col(app.c->red), true);
-    app.canvas.path("M0 12L6 0L12 12Z", {x + 2 * (s + gap), top, s, s}, 12, col(app.c->yellow), 0, true);
+// The logo (brand_logo.h): with `compact`, the app icon's tile, `w` x `w`, centred on (x, y); otherwise the SQVFR
+// wordmark, its letters starting at x (in line with the games' abbreviations under it) and `w` wide, its baseline on y;
+// its trail runs left of x. The rail is dark in both themes, so it always uses the on-dark colours.
+void brand_mark(float x, float y, float w, bool compact) {
+    Canvas& cv = app.canvas;
+    const auto letters = [&](const char* sq, const char* vfr, float trail, bool trailAll, float x, float y, float box, float s) {
+        // The motion-blur trail: faint copies of the letters, spread over the SVG's offset to the left.
+        for (const float k : {0.7f, 1.0f, 1.3f}) {
+            const Rect r{x - trail * k * s, y, box * s, box * s};
+            cv.path(sq, r, box, col(0x2f6fb8, 0.2f), 0, true);
+            if (trailAll)
+                cv.path(vfr, r, box, col(0x2f6fb8, 0.2f), 0, true);
+        }
+        const Rect r{x, y, box * s, box * s};
+        cv.path(sq, r, box, col(0xf2f4f7), 0, true);
+        cv.path(vfr, r, box, col(0x5fe0d2), 0, true);
+    };
+    if (!compact) {  // the wordmark: its letters span x 55..289; its baseline is y 84 of its 308 x 120 units
+        const float s = w / 234;
+        letters(brand::kWordSq, brand::kWordVfr, brand::kWordTrail, true, x - 55 * s, y - 84 * s, 308, s);
+        return;
+    }
+    const Rect tile{x - w / 2, y - w / 2, w, w};
+    cv.fill(tile, col(0x111418), w * 0.22f);
+    cv.push_clip(tile);
+    letters(brand::kIconSq, brand::kIconVfr, brand::kIconTrail, false, tile.x, tile.y, 100, w / 100);
+    cv.pop_clip();
 }
 
 // The theme button's glyph: a sun (light), a crescent (dark), or a half-filled circle (following Windows).
@@ -259,18 +281,23 @@ std::wstring rail_abbreviation(const games::GameInfo& game) {
 }
 
 // The rail: the logo, a block per game with a tab (the selected one yellow, with a notch toward the page), and at the
-// bottom Support on Ko-fi and the version (it opens About; a dot when an update is available).
+// bottom Discord, Support on Ko-fi and the version (it opens About; a dot when an update is available).
 void rail(float H) {
     Canvas& cv = app.canvas;
     const float W = rail_width(), top = t::kTopbarHeight;
     const bool compact = W < t::kRailWidth;
     cv.fill({0, 0, W, H}, col(app.c->rail));
-    brand_mark(W / 2, (top - 20) / 2, 20);
+    if (compact)
+        brand_mark(W / 2, top / 2, 40, true);
+    else  // the abbreviations' left edge and width below; its baseline level with the top bar's tab labels (topbar()
+          // centres them in the same height)
+        brand_mark(16, (top - t::kTabLabel.lineHeight) / 2 + cv.baseline(t::kTabLabel), W - 16 - 8, false);
     // The bottom first: the blocks take what is left above it.
     // The About button: the kit's small control height; compact, two lines (the icon over the version number).
     const float aboutH = compact ? 4 + 12 + 2 + t::kRailName.lineHeight + 4 : 26, heartR = compact ? 14.0f : 16.0f;
-    const float bottomH = t::kSpace4 + 2 * heartR + (compact ? 0 : t::kSpace2 + t::kRailName.lineHeight) + t::kSpace3 + aboutH +
-                          t::kSpace2 + aboutH + t::kSpace4;  // Settings, then About
+    const float roundH = 2 * heartR + (compact ? 0 : t::kSpace2 + t::kRailName.lineHeight);  // Discord's and Ko-fi's
+    const float bottomH = t::kSpace4 + 2 * (roundH + t::kSpace3) + aboutH + t::kSpace2 + aboutH +
+                          t::kSpace4;  // Discord, Ko-fi, Settings, then About
     std::size_t count = 0;
     const games::GameInfo* const* all = games::all_games(count);
     std::vector<int> shown;
@@ -309,28 +336,36 @@ void rail(float H) {
         app.hits.push_back({kGameTab, block, i, compact ? std::wstring(game.name) : std::wstring(), game.name, selected ? 1 : 0});
         y += blockH;
     }
-    // Support on Ko-fi: a red circle with a heart.
+    // Discord, then Support on Ko-fi: each a coloured circle with its icon and, not compact, its label under it.
     float by = H - bottomH + t::kSpace4;
     const float cx = W / 2;
-    const Rect kofi{0, by, W, 2 * heartR + (compact ? 0 : t::kSpace2 + t::kRailName.lineHeight)};
-    cv.circle(cx, by + heartR, heartR, col(app.c->red), true);
-    if (app.pressed == kSupport && kofi.contains(app.mouseX, app.mouseY))  // held: a shade darker, as a button's
-        cv.circle(cx, by + heartR, heartR, col(0, 0.12f), true);
-    const float hs = heartR;
-    cv.path("M8 13.5C8 13.5 2 9.9 2 5.9 2 4 3.4 2.75 5 2.75 6.3 2.75 7.4 3.5 8 4.6 8.6 3.5 9.7 2.75 11 2.75 12.6 2.75 14 4 14 5.9 "
-            "14 9.9 8 13.5 8 13.5Z",
-            {cx - hs / 2, by + heartR - hs / 2 + 1, hs, hs}, 16, col(app.c->on_red), 0, true);
-    if (!compact) {
-        const t::TypeStyle kofiStyle{11, 13, 700, false};
-        cv.text(fit(tr(L"Support on Ko-fi"), kofiStyle, W - 2 * t::kSpace2), kofiStyle,
-                {0, by + 2 * heartR + t::kSpace2, W, t::kRailName.lineHeight}, col(app.c->rail_text), Align::Center);
-    }
-    if (pointer_in(kofi))
-        cv.circle(cx, by + heartR, heartR + 3, col(0xffffff, 0.5f), false, 1.5f);
-    if (focused(kSupport))
-        cv.stroke(kofi.inset(6, -3), col(app.c->rail_text), 2, t::kRadiusControl);
-    app.hits.push_back({kSupport, kofi, -1, tr(L"Support Sim-QVFR on Ko-fi")});
-    by += kofi.h + t::kSpace3;
+    const auto round_button = [&](Ctl id, Color fill, Color ink, const char* icon, const std::wstring& label,
+                                  const std::wstring& tip) {
+        const Rect r{0, by, W, roundH};
+        cv.circle(cx, by + heartR, heartR, fill, true);
+        if (app.pressed == id && r.contains(app.mouseX, app.mouseY))  // held: a shade darker, as a button's
+            cv.circle(cx, by + heartR, heartR, col(0, 0.12f), true);
+        const float hs = heartR;
+        cv.path(icon, {cx - hs / 2, by + heartR - hs / 2 + 1, hs, hs}, 16, ink, 0, true);
+        if (!compact) {
+            const t::TypeStyle style{11, 13, 700, false};
+            cv.text(fit(label, style, W - 2 * t::kSpace2), style, {0, by + 2 * heartR + t::kSpace2, W, t::kRailName.lineHeight},
+                    col(app.c->rail_text), Align::Center);
+        }
+        if (pointer_in(r))
+            cv.circle(cx, by + heartR, heartR + 3, col(0xffffff, 0.5f), false, 1.5f);
+        if (focused(id))
+            cv.stroke(r.inset(6, -3), col(app.c->rail_text), 2, t::kRadiusControl);
+        app.hits.push_back({id, r, -1, tip});
+        by += r.h + t::kSpace3;
+    };
+    // Discord's blurple with a speech bubble; its name is the label (a brand, not translated).
+    round_button(kDiscord, col(0x5865f2), col(0xffffff), "M2 3H14V11H7.5L4.5 14V11H2Z", L"Discord",
+                 tr(L"Sim-QVFR’s Discord server"));
+    round_button(kSupport, col(app.c->red), col(app.c->on_red),
+                 "M8 13.5C8 13.5 2 9.9 2 5.9 2 4 3.4 2.75 5 2.75 6.3 2.75 7.4 3.5 8 4.6 8.6 3.5 9.7 2.75 11 2.75 12.6 2.75 14 4 "
+                 "14 5.9 14 9.9 8 13.5 8 13.5Z",
+                 tr(L"Support on Ko-fi"), tr(L"Support Sim-QVFR on Ko-fi"));
     // The Settings button (the app's own settings, not a game's: the installed mods), as About's: a gear and its name.
     {
         const Rect sr{6, by, W - 12, aboutH};

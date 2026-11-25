@@ -59,7 +59,7 @@ enum Ctl {
     // kPage: a page (option: its Pane) in the strip under the top bar; kGameTab: a game on the rail (option: its index in
     // games::all_games).
     kNone, kPage, kGameTab, kMode, kOuter, kInner, kObjectDetail, kWidth, kHeight, kCorner, kFocusOffset, kGazeDeadzone, kOutline, kColor, kFeather, kMenuYaw,
-    kMenuPitch, kMenuWidth, kMenuPanel, kSupport, kRestore, kLaunch,
+    kMenuPitch, kMenuWidth, kMenuPanel, kSupport, kDiscord, kRestore, kLaunch,
     // The focus area's shape ([quad] focus_shape, Foveation pane): box or custom, then the point to adjust (a pop-up,
     // app.shapePoint) and its place, starting the shape again, removing the point; kShapeCanvas the preview's focus
     // area with a custom shape (option: kShapeCanvasEye x the eye drawn + the point, kShapeCanvasBox for the area
@@ -72,9 +72,9 @@ enum Ctl {
     kFgOn, kFgMultiplier, kFgSize, kFgScale, kFgPeriphery, kFgRelease, kFgBorder,
     // Sim-QVFR's own DLSS ([dlss], DLSS pane; a game with GameFeatures::sideLoadedDlss): on, another nvngx_dlss.dll's
     // folder (Choose…, Use included), the focus views' mode and preset, the eyes' preset, texture sharpening, the other
-    // cars' motion.
+    // cars' motion, the lights' glow.
     kDlssOn, kDlssFolder, kDlssIncluded, kDlssFocusMode, kDlssFocusPreset, kDlssEyePreset, kDlssSharpening,
-    kDlssCarVectors,
+    kDlssCarVectors, kDlssGlow,
     // DLSS-NR on those views ([dlss_nr], DLSS pane): on, the player's nvngx_dlssnr.dll (Choose…), the model's settings,
     // where it runs relative to DLSS, the working sizes, the edge blend, the periphery and how much of it.
     kNrOn, kNrFolder, kNrIntensity, kNrStyle, kNrPreset, kNrLocalTone, kNrLocalStructure, kNrAutoMask, kNrOrder,
@@ -82,11 +82,14 @@ enum Ctl {
     // The performance overlay ([osd], Headset menu pane).
     kOsdOn, kOsdYaw, kOsdPitch, kOsdSize, kOsdPanel,
     // The clock ([clock], Headset pane).
-    kClockOn, kClockYaw, kClockPitch, kClockSize, kClockPanel,
+    kClockOn, kClockYaw, kClockPitch, kClockSize, kClockPanel, kClock24,
     // Sharpening ([quad] sharpen_percent, Resolution pane).
     kSharpen,
     // Periphery texture match ([quad] periphery_texture_match, Resolution pane; ACE).
     kTextureMatch,
+    // The GPU regulator ([regulator], Foveation card; a game with GameFeatures::gpuRegulator): the two switches (Focus
+    // density, Periphery), the GPU time over which it lowers them and under which it raises them, the frames before a 1% step down and before a 1% step up.
+    kRegFocus, kRegPeriphery, kRegDecrease, kRegIncrease, kRegLowerFrames, kRegRaiseFrames,
     // Colour correction ([quad] color_correction and its values, the Picture tab's Color card).
     kGradeOn, kGradeExposure, kGradeBrightness, kGradeContrast, kGradeSaturation,
     // Night car lighting ([quad] car_light and its values, the Picture tab's Night cars card; LMU).
@@ -209,6 +212,8 @@ inline constexpr wchar_t kFgMultipliers[3][4] = {L"2x", L"3x", L"4x"};
 inline constexpr wchar_t kFgQuarters[4][8] = {L"25%", L"50%", L"75%", L"100%"};
 
 inline constexpr wchar_t kSupportUrl[] = L"https://ko-fi.com/williem3";
+// The community's Discord server (the rail's Discord button, above Ko-fi).
+inline constexpr wchar_t kDiscordUrl[] = L"https://discord.gg/FXsXbJvskk";
 
 // The OpenXR layers card's More (its list, for troubleshooting): Launch checks' Open OpenXR layers opens it.
 inline constexpr wchar_t kLayersMore[] = I18N(L"the add-ons and their order");
@@ -267,7 +272,8 @@ inline constexpr UINT kCaptureMs = 30;
 // The hotkeys' names, in HotkeyAction's order.
 inline constexpr const wchar_t* kHotkeyLabels[kHotkeyActions] = {
     I18N(L"Open or close"), I18N(L"Up"),          I18N(L"Down"),        I18N(L"Left"),         I18N(L"Right"),
-    I18N(L"Overlay"),       I18N(L"Helmet visor"), I18N(L"CPU capture"), I18N(L"Frame capture"), I18N(L"Stock / QVFR")};
+    I18N(L"Overlay"),       I18N(L"Helmet visor"), I18N(L"CPU capture"), I18N(L"Frame capture"), I18N(L"Stock / QVFR"),
+    I18N(L"Clock")};
 
 struct Hit {
     Ctl id;

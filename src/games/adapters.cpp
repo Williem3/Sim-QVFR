@@ -28,6 +28,8 @@
 #include "scssoftware/ats/game.h"
 #include "scssoftware/ets2/game.h"
 #include "lmu/game.h"
+#include "rf2/adapter.h"
+#include "rf2/game.h"
 #ifndef SIM_QVFR_XPLANE_AS_MOD
 #include "xplane/adapter.h"
 #endif
@@ -182,6 +184,9 @@ GameAdapter& adapter_for(const GameInfo* game) {
         return ets2;
     }
 #endif
+    // rFactor 2 (experimental): QVFR at the D3D11 level, both views in each eye's pass, composed at its resolve.
+    if (game == &::rf2::kGame)
+        return ::rf2::adapter();
     return none;
 }
 

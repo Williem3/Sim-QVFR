@@ -38,12 +38,14 @@ ClockPlacement read_clock_placement(const wchar_t* ini) {
     p.yaw = std::clamp(read(L"yaw", p.yaw), -kClockYawMax, kClockYawMax);
     p.pitch = std::clamp(read(L"pitch", p.pitch), -kClockPitchMax, kClockPitchMax);
     p.width = std::clamp(read(L"width", p.width), kClockWidthMin, kClockWidthMax);
+    p.hour24 = read(L"hour24", 0) != 0;
     return p;
 }
 
 bool write_clock_placement(const wchar_t* ini, const ClockPlacement& p) {
     const auto put = [ini](const wchar_t* key, int value) { return ini_put(ini, L"clock", key, value); };
-    return put(L"enabled", p.enabled ? 1 : 0) && put(L"yaw", p.yaw) && put(L"pitch", p.pitch) && put(L"width", p.width);
+    return put(L"enabled", p.enabled ? 1 : 0) && put(L"yaw", p.yaw) && put(L"pitch", p.pitch) && put(L"width", p.width) &&
+           put(L"hour24", p.hour24 ? 1 : 0);
 }
 
 namespace {
@@ -337,6 +339,15 @@ std::vector<OsdRow> osd_rows(const OsdInput& in, const OsdSummary& s) {
         }
         rows.push_back(r);
     }
+    if (in.regulatorOn) {
+        // The views' sizes now, periphery then focus density ("off": that axis isn't regulated); yellow while below the set ones.
+        OsdRow r{lang::tr(L"Regulator (periphery · focus)")};
+        const auto axis = [](bool on, double percent) { return on ? format(L"%.0f%%", percent) : lang::tr(L"Off"); };
+        r.value = axis(in.regulatorPeriphery, in.regulatorPeripheryPercent) + L" · " +
+                  axis(in.regulatorFocus, in.regulatorDensityPercent);
+        r.tone = in.regulatorCutPeriphery > 0 || in.regulatorCutDensity > 0 ? OsdTone::Warn : OsdTone::Good;
+        rows.push_back(r);
+    }
     {
         OsdRow r{lang::tr(L"Render thread")};
         r.value = s.cpuBusyMs >= 0 ? lang::trf(L"{busy} busy · {blocked} blocked",
@@ -425,11 +436,16 @@ std::wstring osd_menu_line(const OsdSummary& s, bool& bad) {
     return line;
 }
 
-std::wstring osd_clock(int hour, int minute) {
+std::wstring osd_clock(int hour, int minute, bool hour24) {
     hour = ((hour % 24) + 24) % 24;
-    const int twelve = hour % 12 == 0 ? 12 : hour % 12;
+    minute = ((minute % 60) + 60) % 60;
     wchar_t s[16];
-    swprintf_s(s, L"%d:%02d %s", twelve, ((minute % 60) + 60) % 60, hour < 12 ? L"AM" : L"PM");
+    if (hour24) {
+        swprintf_s(s, L"%02d:%02d", hour, minute);
+        return s;
+    }
+    const int twelve = hour % 12 == 0 ? 12 : hour % 12;
+    swprintf_s(s, L"%d:%02d %s", twelve, minute, hour < 12 ? L"AM" : L"PM");
     return s;
 }
 

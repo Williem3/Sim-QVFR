@@ -57,9 +57,9 @@ enum class MenuItem {
     // The settings page, after Sharpening, for a game with it (MenuLaunch::textureMatch: ACE).
     TextureMatch,
     // The DLSS page, Sim-QVFR's own ([dlss], engine/dlss_settings.h), for a game with it (MenuLaunch::ownDlss: LMU): on,
-    // the focus views' mode and preset, the eyes' preset, texture sharpening; with MenuLaunch::fsr the upscaler (DLSS or
-    // AMD FSR, an experiment).
-    DlssOn, DlssUpscaler, DlssFocusMode, DlssFocusPreset, DlssEyePreset, DlssSharpening,
+    // the focus views' mode and preset, the eyes' preset, texture sharpening, the lights' glow; with MenuLaunch::fsr the
+    // upscaler (DLSS or AMD FSR, an experiment).
+    DlssOn, DlssUpscaler, DlssFocusMode, DlssFocusPreset, DlssEyePreset, DlssSharpening, DlssLightGlow,
     // The DLSS-NR page ([dlss_nr], engine/nr_settings.h), for a launch that can run it (MenuLaunch::ownNr): on, the
     // model's settings, where it runs relative to DLSS, the focus views' working size, the edge blend, the periphery
     // and how much of it at what working size.
@@ -71,8 +71,9 @@ enum class MenuItem {
     // The CPU page: the main thread's core ([cpu] isolate_main_thread, probe/cpu_isolation.h), Turbo mode ([cpu] turbo,
     // layer/turbo.h).
     CpuIsolateMain, Turbo,
-    // The clock's size ([clock] width, degrees), as the launcher's Clock card.
-    ClockWidth,
+    // The clock's size ([clock] width, degrees), as the launcher's Clock card; then its 24-hour switch ([clock] hour24,
+    // also the overlay card's clock).
+    ClockWidth, Clock24,
     // The Colour page (quad/color_grade.h; a game with it, MenuLaunch::sharpening): the switch, then its four values.
     ColorOn, ColorExposure, ColorBrightness, ColorContrast, ColorSaturation,
     // The Colour page's Night cars section (quad/car_lighting.h; a game with it, MenuLaunch::carLighting): the switch,
@@ -218,6 +219,10 @@ struct MenuLaunch {
     // size, quad/output_density.h); above it the density only antialiases. 0: no such cap (the runtime composes).
     double outputCap = 0;
     bool apiDlss = false;  // the API path with DLSS: the two presets on the settings page ([dlss] eye_preset, focus_preset)
+    // The game's adapter makes QVFR at the D3D11 level (GameAdapter::adapter_qvfr: RF2) and the menu steers it: periphery,
+    // focus density, the focus area's size, feather, corners, outline and its up/down place; no eye tracking, shape, crop,
+    // helmet or optimizer (the layer has no views of its own there).
+    bool adapterQvfr = false;
 };
 
 // Cheeky Foveated DLSS, when the layer runs it: its version (for the credit line) and [cheeky]'s live keys.

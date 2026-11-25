@@ -282,6 +282,9 @@ int SIM_QVFR_TEST_MAIN() {
     check(osd_clock(0, 5) == L"12:05 AM" && osd_clock(9, 41) == L"9:41 AM" && osd_clock(12, 0) == L"12:00 PM" &&
               osd_clock(23, 59) == L"11:59 PM" && osd_clock(13, 7) == L"1:07 PM",
           "the clock: 12-hour, minutes padded, midnight and noon as 12");
+    check(osd_clock(0, 5, true) == L"00:05" && osd_clock(9, 41, true) == L"09:41" && osd_clock(12, 0, true) == L"12:00" &&
+              osd_clock(23, 59, true) == L"23:59" && osd_clock(13, 7, true) == L"13:07" && osd_clock(24, 60, true) == L"00:00",
+          "the clock: 24-hour, hours and minutes padded, wrapped");
     {
         // Cheeky's layer gives ACE the doubled period (22.2 ms): with the headset's refresh known, the budget is
         // that refresh times the multiplier, not doubled again (the 44.4 ms that showed false headroom).
@@ -333,12 +336,13 @@ int SIM_QVFR_TEST_MAIN() {
         WritePrivateProfileStringW(L"osd", L"yaw", L"-90", ini.c_str());
         check(read_osd_placement(ini.c_str()).yaw == -kOsdYawMax, "and so is the yaw");
         // The clock: its own section, off by default, low on the right.
-        check(read_clock_placement(ini.c_str()) == ClockPlacement{} && !ClockPlacement{}.enabled && ClockPlacement{}.yaw > 0,
-              "no [clock]: off, low on the right");
-        const ClockPlacement c{true, -30, 12, 10};
+        check(read_clock_placement(ini.c_str()) == ClockPlacement{} && !ClockPlacement{}.enabled && ClockPlacement{}.yaw > 0 &&
+                  !ClockPlacement{}.hour24,
+              "no [clock]: off, low on the right, 12-hour");
+        const ClockPlacement c{true, -30, 12, 10, true};
         check(write_clock_placement(ini.c_str(), c) && read_clock_placement(ini.c_str()) == c &&
                   read_osd_placement(ini.c_str()).yaw == -kOsdYawMax,
-              "[clock] round trip, [osd] untouched");
+              "[clock] round trip (24-hour too), [osd] untouched");
         WritePrivateProfileStringW(L"clock", L"width", L"1", ini.c_str());
         WritePrivateProfileStringW(L"clock", L"pitch", L"80", ini.c_str());
         const ClockPlacement clamped = read_clock_placement(ini.c_str());

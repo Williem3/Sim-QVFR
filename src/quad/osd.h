@@ -26,9 +26,11 @@ bool write_osd_placement(const wchar_t* ini, const OsdPlacement& placement);
 
 // The clock ([clock], reloaded live): the local time alone on a small card of its own, placed as the overlay's card
 // (degrees right, up, wide). Off by default; the default place is low on the right, across from the menu's.
+// hour24 ([clock] hour24): a 24-hour clock ("21:47") instead of 12-hour ("9:47 PM"), on this card and the overlay's.
 struct ClockPlacement {
     bool enabled = false;
     int yaw = 22, pitch = -23, width = 8;
+    bool hour24 = false;
     bool operator==(const ClockPlacement&) const = default;
 };
 inline constexpr int kClockYawMax = kOsdYawMax, kClockPitchMax = kOsdPitchMax, kClockWidthMin = 4, kClockWidthMax = 20;
@@ -94,6 +96,11 @@ struct OsdInput {
     uint64_t vramUsed = 0, vramBudget = 0;  // bytes, 0: unknown
     OsdMultiView multiView = OsdMultiView::None;
     bool dlss = false;  // DLSS evaluated views since the card was last drawn (said beside the multi-view badge)
+    // A game's GPU regulator (RF2): the periphery and the focus density it has brought the set ones down to (percent), and by
+    // how many percentage points: a row of its own while it runs.
+    bool regulatorOn = false, regulatorPeriphery = false, regulatorFocus = false;
+    double regulatorPeripheryPercent = 0, regulatorDensityPercent = 0;
+    int regulatorCutPeriphery = 0, regulatorCutDensity = 0;
     std::wstring upscaler = L"DLSS";  // what evaluated them: "DLSS", "FSR4", "FSR3.1" (engine/dlss_views.h)
     // Night car lighting's cost per frame (games/adapter.h qvfr_car_light_costs), -1 unknown: shown in frame
     // generation's cell while frame generation is off (a game with it has no Cheeky: LMU).
@@ -178,8 +185,9 @@ uint32_t panel_rgba(uint32_t gdi, uint8_t alpha);
 // A rounded rectangle's coverage (0..1) at pixel (x, y) of a width x height panel with corners of `radius`, antialiased.
 double panel_corner_coverage(int x, int y, int width, int height, int radius);
 
-// The local time on a 12-hour clock ("9:05 PM"), from the hour (0-23) and minute: the card's clock.
-std::wstring osd_clock(int hour, int minute);
+// The local time from the hour (0-23) and minute: on a 12-hour clock ("9:05 PM"), or with `hour24` a 24-hour one
+// ("21:05", "09:05"): the cards' clock.
+std::wstring osd_clock(int hour, int minute, bool hour24 = false);
 
 // RGBA8 pixels (sRGB, premultiplied alpha: panel_rgba), kOsdWidth x kOsdHeight: a rounded translucent card with the
 // `tiles` across the top, a strip graph of the recent frames (`history`, oldest first: each bar its frame time against

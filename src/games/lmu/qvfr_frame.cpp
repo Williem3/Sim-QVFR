@@ -1842,7 +1842,8 @@ void qvfr_frame_mask_taken(uint32_t viewIndex) {
 }
 
 void qvfr_frame_set_live_scales(double outer, double focus) {
-    const float o = static_cast<float>(std::clamp(outer, 0.1, 1.0)), f = static_cast<float>(std::clamp(focus, 0.1, 1.0));
+    // The eye as the layout asks (focus_math.h live_outer_share: a 10% floor overflowed the target beside a wide focus).
+    const float o = static_cast<float>(live_outer_share(outer)), f = static_cast<float>(std::clamp(focus, 0.1, 1.0));
     std::lock_guard guard(liveMutex);
     if (o == liveScale[0] && f == liveScale[1])
         return;

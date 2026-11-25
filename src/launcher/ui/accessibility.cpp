@@ -152,6 +152,7 @@ std::wstring own_name(const Hit& h) {
     case kVersion: return tr(L"About Sim-QVFR");
     case kSettings: return tr(L"Settings");
     case kSupport: return tr(L"Support Sim-QVFR on Ko-fi");
+    case kDiscord: return tr(L"Sim-QVFR’s Discord server");
     case kPanelClose: return tr(L"Close");
     case kCardMenu:
         return h.option >= 0 && h.option < static_cast<int>(app.cardTitles.size())
