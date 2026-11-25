@@ -579,7 +579,8 @@ const XrCompositionLayerBaseHeader* osd_frame(XrSession session, int64_t now) {
             GetLocalTime(&local);  // the card's clock (redrawn every kOsdDrawMs: the minute turns over in time)
             osd.drawing = std::async(std::launch::async, [in = std::move(in), summary = osd.shown,
                                                           history = std::vector<OsdFrame>(osd.history.begin(), osd.history.end()),
-                                                          clock = osd_clock(local.wHour, local.wMinute)] {
+                                                          clock = osd_clock(local.wHour, local.wMinute,
+                                                                            clockCard.placement.hour24)] {
                 return draw_osd_panel(summary, history, osd_tiles(in, summary), osd_rows(in, summary), osd_badge(in), clock);
             });
         }
@@ -684,14 +685,35 @@ bool clock_resources(XrSession session) {
     return true;
 }
 
+// The clock hotkey (Ctrl+Alt+T by default) shows or hides the clock's card: [clock] enabled, written to the ini the layer
+// reloads from and to the launcher's (the next launch starts with it), as the overlay's hotkey writes [osd].
+void clock_hotkey() {
+    const bool held = hotkey_held(HotkeyAction::Clock);
+    if (held && !clockCard.hotkeyHeld) {
+        ClockPlacement placement = clockCard.placement;
+        placement.enabled = !placement.enabled;
+        wchar_t path[MAX_PATH] = {};
+        const DWORD n = GetEnvironmentVariableW(L"SIM_QVFR_SETTINGS", path, MAX_PATH);
+        const std::wstring settings = n > 0 && n < MAX_PATH ? std::wstring(path) : std::wstring();
+        ini_write_later([ini = live.ini, settings, placement] {
+            write_clock_placement(ini.c_str(), placement);
+            if (!settings.empty())
+                write_clock_placement(settings.c_str(), placement);
+        });
+        logf("clock: hotkey: %s", placement.enabled ? "on" : "off");
+        clock_placement_changed(placement);  // at once; the ini on the worker
+    }
+    clockCard.hotkeyHeld = held;
+}
+
 }  // namespace
 
 void clock_placement_changed(const ClockPlacement& placement) {
     if (clockCard.read && placement == clockCard.placement)
         return;
     if (clockCard.read || placement.enabled)
-        logf("clock: %s, %d deg right, %d deg up, %d deg wide", placement.enabled ? "on" : "off", placement.yaw,
-             placement.pitch, placement.width);
+        logf("clock: %s, %d deg right, %d deg up, %d deg wide, %d-hour", placement.enabled ? "on" : "off", placement.yaw,
+             placement.pitch, placement.width, placement.hour24 ? 24 : 12);
     clockCard.placement = placement;
     clockCard.read = true;
     clock_place();
@@ -700,12 +722,13 @@ void clock_placement_changed(const ClockPlacement& placement) {
 const XrCompositionLayerBaseHeader* clock_frame(XrSession session) {
     if (!clockCard.read)
         clock_placement_changed(read_clock_placement(live.ini.c_str()));
+    clock_hotkey();  // each frame, the card on or off
     if (!clockCard.placement.enabled || !clock_resources(session))
         return nullptr;
     // Redrawn when the minute turns over: GetLocalTime is cheap, the drawing (GDI) goes to a worker.
     SYSTEMTIME local{};
     GetLocalTime(&local);
-    std::wstring time = osd_clock(local.wHour, local.wMinute);
+    std::wstring time = osd_clock(local.wHour, local.wMinute, clockCard.placement.hour24);
     if (time != clockCard.shown && !clockCard.drawing.valid()) {
         clockCard.shown = time;
         clockCard.drawing = std::async(std::launch::async, [time = std::move(time)] { return draw_clock_panel(time); });

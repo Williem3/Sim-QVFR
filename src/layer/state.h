@@ -844,6 +844,7 @@ struct Clock {
     XrCompositionLayerQuad layer{XR_TYPE_COMPOSITION_LAYER_QUAD};
     std::wstring shown;  // the time on the card (or being drawn)
     std::future<std::vector<uint32_t>> drawing;
+    bool hotkeyHeld = false;  // the clock hotkey (HotkeyAction::Clock) held at the last frame
 };
 
 // A notice in the performance overlay's card, for the first kNoticeMs of the session's frames, when the layer
