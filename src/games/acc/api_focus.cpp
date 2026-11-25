@@ -177,7 +177,14 @@ bool shadowed_size(unsigned bytes) { return bytes == kViewBytes || bytes == kIns
 unsigned gatesTaken = 0, censusesWritten = 0;
 bool censusNow = false;  // this frame is a census frame
 
+// The cut's census (development builds, Ctrl+Alt+D while the cut applies): one frame drawn at the eyes' full size, then
+// one cut, each written as a census with every pass's constants, so the two can be compared offline (which values
+// follow the cut, which don't: exposure, the passes reading last frame's images).
+uint64_t cutCensusAt[2] = {0, 0};
+bool cutSuppressed = false;  // this frame: the cut left off (the census's full-size frame)
 bool census_frame(uint64_t f) {
+    if (f && (f == cutCensusAt[0] || f == cutCensusAt[1]))
+        return true;
     if (config.eyeCensus && config.censusFrame && f == config.censusFrame)  // a scene the depth gate never counts (the garage)
         return true;
     if (!config.eyeCensus || censusesWritten >= 2 || gatesTaken >= config.gateSamples || f < config.gateFirst ||
@@ -2252,7 +2259,7 @@ void describe_cb(const char* stage, int slot, ID3D11Buffer* b, std::string& out,
 
 void census_record(ID3D11DeviceContext* c, const char* kind, UINT a, UINT b, UINT d, bool compute) {
     // From the prepass on (UE builds the HZB and other per-eye inputs between the prepass and the base pass).
-    if (!censusNow || !(fs.prepass > 0 || fs.base > 0) || !focusW || census.lines >= 1500)
+    if (!censusNow || !(fs.prepass > 0 || fs.base > 0) || !focusW || census.lines >= 8000)
         return;
     census.frame = fs.frame;
     ++census.records;
@@ -3103,7 +3110,7 @@ unsigned long long cutDraws = 0, cutDispatches = 0, cutSkipped = 0;
 // (its post chain would need the cut too).
 bool cut_now() {
     return config.composed && cutScale < 0.999 && cutW > 16 && cutH > 16 && eyes[0].valid && eyes[1].valid &&
-           eyeBuffer[0] > 0 && accDlssRunning && !acc_dlss_now() && !postPhase;
+           eyeBuffer[0] > 0 && accDlssRunning && !acc_dlss_now() && !postPhase && !cutSuppressed;
 }
 void enter_cut() {
     cutSet.w = cutW;
@@ -3120,7 +3127,7 @@ void leave_cut() {
 // Where eye `e`'s image is in its targets this frame (the cut's corner, or the eye's own rectangle): what resamples
 // of the eye's images read from.
 void drawn_eye(int e, float (&min)[2], float (&size)[2]) {
-    if (config.composed && cutScale < 0.999 && cutW > 16 && accDlssRunning) {
+    if (config.composed && cutScale < 0.999 && cutW > 16 && accDlssRunning && !cutSuppressed) {
         min[0] = static_cast<float>(e == 0 ? 0 : cutW + kGap);
         min[1] = 0;
         size[0] = static_cast<float>(cutW);
@@ -6272,6 +6279,12 @@ void new_frame_if_needed() {
     abWasOff = !shown;
     fs.gateDue = fs.abSkip == 0 && is_gate_frame(f);
     censusNow = fs.abSkip == 0 && census_frame(f);
+    cutSuppressed = f == cutCensusAt[0];
+    if (cutSuppressed) {
+        periphery_dlaa_set_cut(0, 0, 0);  // ACC's DLSS reads the full eyes this frame
+        simqvfr::logf("acc api focus: the cut's census: frame %llu at the eyes' full size, frame %llu cut (%dx%d)",
+                      static_cast<unsigned long long>(f), static_cast<unsigned long long>(cutCensusAt[1]), cutW, cutH);
+    }
     if (fs.gateDue || censusNow)
         fs.abGroup = -1;
     gpuTimer.frame(context1.Get(), fs.abGroup == 0, fs.abGroup);
@@ -7542,6 +7555,11 @@ void api_focus_frame_end() {
         if (down && !dumpKeyDown && !dumpArmed && dumpsTaken < 20) {
             dumpArmed = true;
             ++dumpsTaken;
+            if (cutScale < 0.999 && cutW > 16) {  // and the cut's census (above census_frame)
+                const uint64_t f = frame.load(std::memory_order_relaxed);
+                cutCensusAt[0] = f + 4;
+                cutCensusAt[1] = f + 8;
+            }
         }
         dumpKeyDown = down;
         // Ctrl+Alt+1 / 2 / 3: the AO resample, the reflections' resample, the filter from the unfiltered tracing image,
