@@ -87,6 +87,10 @@ bool postPhase = false;                  // ACC's post chain's twins swapped in 
 // size, into the top left of ACC's own targets laid out as the focus pair is (eye 1 at cutW + 2), up to ACC's DLSS,
 // which upscales them to their output. cutPhase: the cut's set swapped in around one of ACC's own draws.
 bool cutPhase = false;
+// Development switches for the 2026-11-25 run (Ctrl+Alt+4, Ctrl+Alt+5): 4, the eye-size tone pass's vertex parameters
+// kept as ACC wrote them (the focus area darker toward its edges: a vignette of its own?); 5, the cut held off (the
+// black pop-in while driving: does it need the cut?).
+bool toneEyeVs = false, cutHeldOff = false;
 // The cut call being rewritten binds last frame's DLSS output (one of the two latest evaluations' outputs), and in
 // which slots (the trace's note).
 bool cutReadsLastOutput = false;
@@ -3372,7 +3376,7 @@ unsigned long long cutDraws = 0, cutDispatches = 0, cutSkipped = 0;
 int gap_now() { return cutPhase ? cutGap : kGap; }
 bool cut_now() {
     return config.composed && cutScale < 0.999 && cutW > 16 && cutH > 16 && eyes[0].valid && eyes[1].valid &&
-           eyeBuffer[0] > 0 && accDlssRunning && !postPhase && !cutSuppressed &&
+           eyeBuffer[0] > 0 && accDlssRunning && !postPhase && !cutSuppressed && !cutHeldOff &&
            !(acc_dlss_done(0) && acc_dlss_done(1));
 }
 // The cut for one eye's pass (-1: a two-eye draw): until that eye's own DLSS (both eyes': until the first).
@@ -3392,7 +3396,7 @@ void leave_cut() {
 // Where eye `e`'s image is in its targets this frame (the cut's corner, or the eye's own rectangle): what resamples
 // of the eye's images read from.
 void drawn_eye(int e, float (&min)[2], float (&size)[2]) {
-    if (config.composed && cutScale < 0.999 && cutW > 16 && accDlssRunning && !cutSuppressed) {
+    if (config.composed && cutScale < 0.999 && cutW > 16 && accDlssRunning && !cutSuppressed && !cutHeldOff) {
         min[0] = static_cast<float>(e == 0 ? 0 : cutW + cutGap);
         min[1] = 0;
         size[0] = static_cast<float>(cutW);
@@ -4483,7 +4487,8 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
         }
         totals.toneEyeScreens += eyeScreen ? 1 : 0;
     }
-    const int rewritten = focus_cbs(vs, vsF, e) + focus_cbs(ps, psF, e, mask || traces, traces);
+    const int rewritten = focus_cbs(vs, vsF, e, false, toneEyeVs && toneLike) +
+                          focus_cbs(ps, psF, e, mask || traces, traces);
     drawBox = BoxDraw{};
     for (int i = 0; i < kSrvSlots; ++i) {
         srvTwin[i] = srvs[i];
@@ -4698,18 +4703,25 @@ int hzb_eye(ID3D11Buffer* const (&cs)[kSlots], ID3D11ShaderResourceView* const* 
         const double bw = eyeBuffer[0], end1 = eyes[1].eyeRectMin[0] + eyes[1].eyeSize[0], end0 = eyes[0].eyeSize[0];
         const auto is = [](float f, double v) { return std::fabs(f - v) <= 2e-6 * v; };
         for (const size_t reach : {size_t{32}, size_t{1} << 20}) {
-            bool has1 = false, has0 = false;
+            bool has1 = false, has0 = false, round1 = false;
             for (ID3D11Buffer* b : cs) {
                 const auto s = b ? shadows.find(b) : shadows.end();
                 if (s == shadows.end() || looks_like_view(s->second.floats))
                     continue;
                 const size_t n = std::min(reach, s->second.floats.size());
+                // When the right eye ends exactly at the targets' edge (a 40% launch: (2076 + 2076) / 4152), its UV
+                // maximum is 1.0, a value found in many buffers: it says nothing (both eyes' HZBs were taken for eye
+                // 1's on first load at 40%, until a rebuild; 2026-11-25 analysis of the orange block).
+                const bool roundEnd1 = std::fabs(end1 / bw - 1.0) < 1e-9;
                 for (size_t i = 0; i < n; ++i) {
                     const float f = s->second.floats[i];
-                    has1 = has1 || is(f, end1 / bw) || is(f, (end1 - 0.5) / bw);
+                    has1 = has1 || (!roundEnd1 && is(f, end1 / bw)) || is(f, (end1 - 0.5) / bw);
+                    round1 = round1 || (roundEnd1 && is(f, 1.0));
                     has0 = has0 || is(f, end0 / bw) || is(f, (end0 - 0.5) / bw);
                 }
             }
+            if (!has1 && !has0 && round1)
+                has1 = true;  // the 1.0 alone (no left-eye value beside it): the right eye's, as before
             e = has1 && !has0 ? 1 : has0 && !has1 ? 0 : -1;
             if (e >= 0 || has1 || has0) {
                 if (e < 0)
@@ -5499,6 +5511,15 @@ void run_focus_dlaa(ID3D11DeviceContext* context) {
     if (dumpNow) {  // what DLAA took and gave (development builds: Ctrl+Alt+D)
         dump_texture(frameColourTwin.Get(), "focus-colour");
         dump_texture(twinDepth.Get(), "focus-depth");
+        // Each eye's HZB (mip 0) and its focus twin, with the eye the code took it for (the orange block on first
+        // load: both HZBs were taken for the right eye's at a 40% launch until a rebuild, 2026-11-25 analysis).
+        int hzbN = 0;
+        for (const auto& [res, eyeOf] : mipTwinEye) {
+            const std::string tag = "hzb" + std::to_string(hzbN++) + "-eye" + std::to_string(eyeOf);
+            dump_texture(static_cast<ID3D11Texture2D*>(res), tag);
+            if (const auto tw = twinTextures.find(res); tw != twinTextures.end())
+                dump_texture(tw->second.texture.Get(), tag + "-twin");
+        }
         dump_texture(frameVelocityTwin.Get(), "focus-velocity");
         for (int e = 0; e < 2; ++e) {
             dump_texture(focus_dlaa_vectors(e), "focus-vectors-" + std::to_string(e));
@@ -6542,7 +6563,7 @@ void new_frame_if_needed() {
                           "up to ACC's DLSS", s * 100, w, h);
         }
         // ACC's DLSS told where the eyes are (this frame's evaluations): only while it runs and the cut applies
-        const bool on = config.composed && cutW > 16 && accDlssRunning;
+        const bool on = config.composed && cutW > 16 && accDlssRunning && !cutHeldOff;
         periphery_dlaa_set_cut(on ? static_cast<unsigned>(cutW) : 0, on ? static_cast<unsigned>(cutH) : 0,
                                static_cast<unsigned>(cutW + cutGap));
     }
@@ -8021,6 +8042,22 @@ void api_focus_frame_end() {
         dumpKeyDown = down;
         // Ctrl+Alt+1 / 2 / 3: the AO resample, the reflections' resample, the filter from the unfiltered tracing image,
         // each flipped while looking (which of them carries an artefact).
+        static bool extraDown[2] = {false, false};
+        for (int k = 0; k < 2; ++k) {  // Ctrl+Alt+4, Ctrl+Alt+5 (above)
+            const bool held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
+                              ((GetAsyncKeyState('4' + k) & 0x8000) || (GetAsyncKeyState(VK_NUMPAD4 + k) & 0x8000));
+            if (held && !extraDown[k]) {
+                bool& v = k == 0 ? toneEyeVs : cutHeldOff;
+                v = !v;
+                simqvfr::logf("acc api focus: switch %d (frame %llu): %s %s", 4 + k,
+                              static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)),
+                              k == 0 ? "the tone pass's vertex parameters as ACC wrote them:" : "the cut held off:",
+                              v ? "ON" : "off");
+                const int tone = v ? 1320 : 440;
+                std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
+            }
+            extraDown[k] = held;
+        }
         static bool switchDown[3] = {false, false, false};
         for (int k = 0; k < 3; ++k) {
             const bool held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
