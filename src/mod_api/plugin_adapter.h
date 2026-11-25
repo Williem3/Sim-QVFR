@@ -70,6 +70,12 @@ public:
     games::QvfrMultiView qvfr_multi_view() const override;
     bool qvfr_car_light_costs(double& gpuMs, double& cpuMs) const override;
     bool qvfr_upscaler(const wchar_t*& badge, unsigned long long& evaluations) const override;
+    bool adapter_qvfr() const override;
+    void qvfr_set_regulator(const GpuRegulatorSettings& settings, double density) override;
+    void qvfr_set_density(double peripheryScale, double focusWidth, double focusHeight) override;
+    void qvfr_set_focus_look(double feather, double cornerRadius, bool outline, const float (&outlineColor)[4],
+                             double offsetDegrees) override;
+    games::QvfrRegulatorStatus qvfr_regulator_status() const override;
 
     void early_start(const wchar_t* ini) override;
     void instance_created(const wchar_t* ini, const wchar_t* mode) override;

@@ -19,6 +19,7 @@
 #include "games/scssoftware/ats/game.h"
 #include "games/scssoftware/ets2/game.h"
 #include "games/adapter.h"
+#include "games/identity_adapter.h"
 #include "log.h"
 #include "probe/frame_parts.h"
 #include "quad/eye_off.h"
@@ -30,6 +31,7 @@
 #include "sha256_file.h"
 #include "mod_api/mod.hpp"
 #include "mod_api/plugin_adapter.h"
+#include "quad/regulator_settings.h"
 
 namespace {
 
@@ -1154,6 +1156,79 @@ void focus_images_through_the_tables() {
     }
 }
 
+// An adapter that makes QVFR itself (rFactor 2's): its regulator, sizes, focus look and status cross the tables whole.
+class RegulatorRecorder final : public simqvfr::games::IdentityAdapter {
+public:
+    RegulatorRecorder() : IdentityAdapter(&test_game()) {}
+    simqvfr::GpuRegulatorSettings regulator;
+    double density = 0, periphery = 0, width = 0, height = 0, feather = 0, radius = 0, offset = 0;
+    bool outline = false;
+    float color[4] = {};
+    bool adapter_qvfr() const override { return true; }
+    void qvfr_set_regulator(const simqvfr::GpuRegulatorSettings& s, double d) override {
+        regulator = s;
+        density = d;
+    }
+    void qvfr_set_density(double p, double w, double h) override {
+        periphery = p;
+        width = w;
+        height = h;
+    }
+    void qvfr_set_focus_look(double f, double r, bool o, const float (&c)[4], double off) override {
+        feather = f;
+        radius = r;
+        outline = o;
+        for (int i = 0; i < 4; ++i)
+            color[i] = c[i];
+        offset = off;
+    }
+    simqvfr::games::QvfrRegulatorStatus qvfr_regulator_status() const override {
+        simqvfr::games::QvfrRegulatorStatus r;
+        r.active = true;
+        r.focus = true;
+        r.peripheryPercent = 81.5;
+        r.densityPercent = 77;
+        r.cutDensity = 23;
+        return r;
+    }
+};
+
+void adapter_qvfr_through_the_tables() {
+    RegulatorRecorder rec;
+    simqvfr::mod_api::AdapterMod mod(rec);
+    const SqvfrMod t = sqvfr::mod_table(mod, "testgame");
+    std::string why;
+    auto a = PluginAdapter::create(&test_game(), &t, why);
+    check(a != nullptr, "adapter QVFR: the table is taken");
+    if (!a)
+        return;
+    check(a->adapter_qvfr(), "adapter QVFR: adapter_qvfr forwards");
+    simqvfr::GpuRegulatorSettings s;
+    s.focus = true;
+    s.decreaseAbove = 111;
+    s.increaseBelow = 95;
+    s.lowerFrames = 3;
+    s.raiseFrames = 120;
+    a->qvfr_set_regulator(s, 0.9);
+    check(rec.regulator == s && rec.density == 0.9, "adapter QVFR: the regulator's settings arrive whole");
+    a->qvfr_set_density(0.6, 0.4, 0.35);
+    check(rec.periphery == 0.6 && rec.width == 0.4 && rec.height == 0.35, "adapter QVFR: the view sizes arrive");
+    const float c[4] = {0.1f, 0.2f, 0.3f, 1.f};
+    a->qvfr_set_focus_look(0.1, 0.2, true, c, -3.5);
+    check(rec.feather == 0.1 && rec.radius == 0.2 && rec.outline && rec.color[2] == 0.3f && rec.offset == -3.5,
+          "adapter QVFR: the focus look arrives");
+    const simqvfr::games::QvfrRegulatorStatus r = a->qvfr_regulator_status();
+    check(r.active && r.focus && !r.periphery && r.peripheryPercent == 81.5 && r.densityPercent == 77 &&
+              r.cutDensity == 23,
+          "adapter QVFR: the regulator's status comes back");
+
+    // A table from before these entries (an older mod): the core's defaults.
+    SqvfrMod older = t;
+    older.size = static_cast<uint32_t>(offsetof(SqvfrMod, adapter_qvfr));
+    auto o = PluginAdapter::create(&test_game(), &older, why);
+    check(o && !o->adapter_qvfr() && !o->qvfr_regulator_status().active, "adapter QVFR: an older table gets the defaults");
+}
+
 // Fail-soft (mod_guard.h): a fault in a mod's entry turns the mod off for the session; the core's calls answer as if
 // it had no entries, and the game runs on. A C++ exception leaving the mod is a fault too; the entry point is guarded.
 volatile int* volatile faultAt = nullptr;
@@ -1223,6 +1298,7 @@ int SIM_QVFR_TEST_MAIN() {
     sdk_example_loads();
     mod_adds_a_game();
     mod_faults_turn_it_off();
+    adapter_qvfr_through_the_tables();
     if (failures) {
         std::printf("mod_api_test: %d failure(s)\n", failures);
         return 1;

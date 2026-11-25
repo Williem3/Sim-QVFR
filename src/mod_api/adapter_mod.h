@@ -7,6 +7,7 @@
 #include <memory>
 
 #include "../games/adapter.h"
+#include "../quad/regulator_settings.h"
 #include "convert.h"
 #include "mod.hpp"
 
@@ -168,6 +169,34 @@ public:
     bool qvfr_car_light_costs(double& gpu, double& cpu) override { return a_.qvfr_car_light_costs(gpu, cpu); }
     bool qvfr_upscaler(const wchar_t*& badge, unsigned long long& evaluations) override {
         return a_.qvfr_upscaler(badge, evaluations);
+    }
+    int32_t adapter_qvfr() override { return to_c(a_.adapter_qvfr()); }
+    void qvfr_set_regulator(const SqvfrRegulatorSettings& c, double density) override {
+        GpuRegulatorSettings s;
+        s.focus = c.focus != 0;
+        s.periphery = c.periphery != 0;
+        s.decreaseAbove = c.decreaseAbove;
+        s.increaseBelow = c.increaseBelow;
+        s.lowerFrames = c.lowerFrames;
+        s.raiseFrames = c.raiseFrames;
+        a_.qvfr_set_regulator(s, density);
+    }
+    void qvfr_set_density(double periphery, double width, double height) override {
+        a_.qvfr_set_density(periphery, width, height);
+    }
+    void qvfr_set_focus_look(double feather, double radius, bool outline, const float (&color)[4], double offset) override {
+        a_.qvfr_set_focus_look(feather, radius, outline, color, offset);
+    }
+    bool qvfr_regulator_status(SqvfrRegulatorStatus& out) override {
+        const games::QvfrRegulatorStatus r = a_.qvfr_regulator_status();
+        out.active = to_c(r.active);
+        out.periphery = to_c(r.periphery);
+        out.focus = to_c(r.focus);
+        out.peripheryPercent = r.peripheryPercent;
+        out.densityPercent = r.densityPercent;
+        out.cutPeriphery = r.cutPeriphery;
+        out.cutDensity = r.cutDensity;
+        return true;
     }
 
     void early_start(const wchar_t* ini) override { a_.early_start(ini); }

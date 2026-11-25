@@ -95,6 +95,12 @@ public:
     // The game's upscaler for the overlay (games/adapter.h qvfr_upscaler): its badge (lives for the process) and the
     // views it has evaluated this session.
     virtual bool qvfr_upscaler(const wchar_t*&, unsigned long long&) { return false; }
+    // A game whose mod makes QVFR itself at the D3D11 level (games/adapter.h adapter_qvfr and what it takes).
+    virtual int32_t adapter_qvfr() { return kDefault; }
+    virtual void qvfr_set_regulator(const SqvfrRegulatorSettings&, double) {}
+    virtual void qvfr_set_density(double, double, double) {}
+    virtual void qvfr_set_focus_look(double, double, bool, const float (&)[4], double) {}
+    virtual bool qvfr_regulator_status(SqvfrRegulatorStatus&) { return false; }
 
     // The game's own experiments and watches.
     virtual void early_start(const wchar_t*) {}
@@ -280,6 +286,27 @@ inline SqvfrMod mod_table(Mod& mod, const char* gameId) {
             *badge = ok ? b : nullptr;
         if (evaluations)
             *evaluations = ok ? n : 0;
+        return ok ? int32_t{1} : int32_t{0};
+    };
+    t.adapter_qvfr = [](void* s) { return as_mod(s).adapter_qvfr(); };
+    t.qvfr_set_regulator = [](void* s, const SqvfrRegulatorSettings* settings, double density) {
+        if (settings)
+            as_mod(s).qvfr_set_regulator(*settings, density);
+    };
+    t.qvfr_set_density = [](void* s, double periphery, double width, double height) {
+        as_mod(s).qvfr_set_density(periphery, width, height);
+    };
+    t.qvfr_set_focus_look = [](void* s, double feather, double radius, int32_t outline, const float color[4],
+                               double offset) {
+        static const float none[4] = {0, 0, 0, 0};
+        as_mod(s).qvfr_set_focus_look(feather, radius, outline != 0,
+                                      *reinterpret_cast<const float(*)[4]>(color ? color : none), offset);
+    };
+    t.qvfr_regulator_status = [](void* s, SqvfrRegulatorStatus* out) {
+        SqvfrRegulatorStatus r = {};
+        const bool ok = as_mod(s).qvfr_regulator_status(r);
+        if (ok && out)
+            *out = r;
         return ok ? int32_t{1} : int32_t{0};
     };
     return t;

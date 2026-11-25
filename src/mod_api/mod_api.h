@@ -152,7 +152,8 @@ enum {
     SQVFR_D3D11_RS_SET_SCISSOR_RECTS = 10,
     SQVFR_D3D11_VS_SET_CONSTANT_BUFFERS1 = 11,
     SQVFR_D3D11_PS_SET_CONSTANT_BUFFERS1 = 12,
-    SQVFR_D3D11_UNMAP = 13
+    SQVFR_D3D11_UNMAP = 13,
+    SQVFR_D3D11_RESOLVE_SUBRESOURCE = 14  /* SqvfrD3D11ObserversMore's resolve / resolved (d3d11_hooks_install_more) */
 };
 
 /* context_hooks.h DrawCall. */
@@ -176,6 +177,37 @@ typedef struct SqvfrD3D11Observers {
                                 void** out);
     void (*unmap)(void* context, void* resource, uint32_t subresource);
 } SqvfrD3D11Observers;
+
+/* The observers appended to context_hooks.h after the first ones (SqvfrHost::d3d11_hooks_install_more). Starts with
+ * its own size (append-only). `dst`/`src` ID3D11Resource*, `format` a DXGI_FORMAT. `other_targets`: a target bind on
+ * another immediate context than the observed one (SqvfrHost::d3d11_hooks_retarget moves to it). */
+typedef struct SqvfrD3D11ObserversMore {
+    uint32_t size;
+    void (*resolve)(void* context, void* dst, uint32_t dstSub, void* src, uint32_t srcSub, uint32_t format);
+    void (*resolved)(void* context, void* dst, uint32_t dstSub, void* src, uint32_t srcSub, uint32_t format);
+    void (*other_targets)(void* context, uint32_t count, void* const* rtvs, void* dsv);
+} SqvfrD3D11ObserversMore;
+
+/* probe/gpu_load.h GpuLoad: the adapter's busiest 3D or compute engine (`busy`) and this process on it (`game`), in
+ * percent. `valid` 0 before the second sample or without the counters. */
+typedef struct SqvfrGpuLoad {
+    int32_t valid;
+    double busy, game;
+} SqvfrGpuLoad;
+
+/* quad/regulator_settings.h GpuRegulatorSettings (booleans as int32_t; milliseconds in tenths). */
+typedef struct SqvfrRegulatorSettings {
+    int32_t focus, periphery;
+    int32_t decreaseAbove, increaseBelow;
+    int32_t lowerFrames, raiseFrames;
+} SqvfrRegulatorSettings;
+
+/* games/adapter.h QvfrRegulatorStatus (booleans as int32_t). */
+typedef struct SqvfrRegulatorStatus {
+    int32_t active, periphery, focus;
+    double peripheryPercent, densityPercent;
+    int32_t cutPeriphery, cutDensity;
+} SqvfrRegulatorStatus;
 
 /* engine/nvapi_stereo.h Support. */
 typedef struct SqvfrNvapiSupport {
@@ -391,6 +423,14 @@ typedef struct SqvfrHost {
     uint64_t (*multi_view_shaders_count)(int32_t what);
     /* The core's own folder (the layer's DLL's): where NVIDIA's and AMD's runtime DLLs it ships sit; never null. */
     const wchar_t* (*core_dir)(void);
+    /* ---- Appended for game mods that make QVFR at the D3D11 level themselves (rFactor 2's) ---- */
+    /* d3d11_hooks_install with the later observers too (`more`, null: none; read up to its own size). */
+    int32_t (*d3d11_hooks_install_more)(void* context, uint32_t wanted, const SqvfrD3D11Observers* observers,
+                                        const SqvfrD3D11ObserversMore* more);
+    /* context_hooks.h retarget: observing moves to `context` (another immediate context of the game's). */
+    int32_t (*d3d11_hooks_retarget)(void* context);
+    /* probe/gpu_load.h gpu_load_latest: the last sample of the GPU's load. 0: none (`out` cleared). */
+    int32_t (*gpu_load_latest)(SqvfrGpuLoad* out);
 } SqvfrHost;
 
 /* ---- mod -> core ---- */
@@ -470,6 +510,14 @@ typedef struct SqvfrMod {
     /* games/adapter.h qvfr_upscaler: the overlay's name for it (lives for the process) and the views it has evaluated
      * this session. 0: none. */
     int32_t (*qvfr_upscaler)(void* self, const wchar_t** badge, uint64_t* evaluations);
+    /* ---- Appended for game mods that make QVFR at the D3D11 level themselves (rFactor 2's) ---- */
+    int32_t (*adapter_qvfr)(void* self);                                  /* (query) */
+    void (*qvfr_set_regulator)(void* self, const SqvfrRegulatorSettings* settings, double density);
+    void (*qvfr_set_density)(void* self, double peripheryScale, double focusWidth, double focusHeight);
+    void (*qvfr_set_focus_look)(void* self, double feather, double cornerRadius, int32_t outline,
+                                const float outlineColor[4], double offsetDegrees);
+    /* 0: not regulating (`out` untouched). */
+    int32_t (*qvfr_regulator_status)(void* self, SqvfrRegulatorStatus* out);
 } SqvfrMod;
 
 /* The mod's one export (SQVFR_MOD_ENTRY_NAME). `host` lives for the process. Null: the mod refuses this core (it logs

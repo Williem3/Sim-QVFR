@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "convert.h"
+#include "../quad/regulator_settings.h"
 #include "host_services.h"
 
 namespace simqvfr::mod_api {
@@ -328,6 +329,48 @@ bool PluginAdapter::qvfr_upscaler(const wchar_t*& badge, unsigned long long& eva
     badge = b;
     evaluations = n;
     return true;
+}
+
+bool PluginAdapter::adapter_qvfr() const {
+    auto fn = entry(&SqvfrMod::adapter_qvfr, "adapter_qvfr");
+    return fn ? answer(fn(mod_->self), GameAdapter::adapter_qvfr()) : GameAdapter::adapter_qvfr();
+}
+
+void PluginAdapter::qvfr_set_regulator(const GpuRegulatorSettings& s, double density) {
+    if (auto fn = entry(&SqvfrMod::qvfr_set_regulator, "qvfr_set_regulator")) {
+        const SqvfrRegulatorSettings c = {to_c(s.focus), to_c(s.periphery), s.decreaseAbove, s.increaseBelow,
+                                          s.lowerFrames,  s.raiseFrames};
+        fn(mod_->self, &c, density);
+    }
+}
+
+void PluginAdapter::qvfr_set_density(double peripheryScale, double focusWidth, double focusHeight) {
+    if (auto fn = entry(&SqvfrMod::qvfr_set_density, "qvfr_set_density"))
+        fn(mod_->self, peripheryScale, focusWidth, focusHeight);
+}
+
+void PluginAdapter::qvfr_set_focus_look(double feather, double cornerRadius, bool outline, const float (&color)[4],
+                                        double offsetDegrees) {
+    if (auto fn = entry(&SqvfrMod::qvfr_set_focus_look, "qvfr_set_focus_look"))
+        fn(mod_->self, feather, cornerRadius, to_c(outline), color, offsetDegrees);
+}
+
+games::QvfrRegulatorStatus PluginAdapter::qvfr_regulator_status() const {
+    auto fn = entry(&SqvfrMod::qvfr_regulator_status, "qvfr_regulator_status");
+    if (!fn)
+        return GameAdapter::qvfr_regulator_status();
+    SqvfrRegulatorStatus c = {};
+    games::QvfrRegulatorStatus r;
+    if (fn(mod_->self, &c) == 0)
+        return r;
+    r.active = c.active != 0;
+    r.periphery = c.periphery != 0;
+    r.focus = c.focus != 0;
+    r.peripheryPercent = c.peripheryPercent;
+    r.densityPercent = c.densityPercent;
+    r.cutPeriphery = c.cutPeriphery;
+    r.cutDensity = c.cutDensity;
+    return r;
 }
 
 void PluginAdapter::early_start(const wchar_t* ini) {

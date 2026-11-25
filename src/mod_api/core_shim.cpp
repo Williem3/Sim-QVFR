@@ -20,6 +20,7 @@
 #include "../probe/aftermath.h"
 #include "../probe/d3d11_capture.h"
 #include "../probe/frame_parts.h"
+#include "../probe/gpu_load.h"
 #include "../probe/hang_watch.h"
 #include "../probe/pass_census.h"
 #include "../probe/probe.h"
@@ -160,13 +161,28 @@ int32_t c_constant_buffers(void* c, int32_t pixel, uint32_t start, uint32_t n, v
 void c_unmap(void* c, void* r, uint32_t sub) {
     modObservers.unmap(static_cast<ID3D11DeviceContext*>(c), static_cast<ID3D11Resource*>(r), sub);
 }
+void c_resolve(void* c, void* dst, uint32_t dstSub, void* src, uint32_t srcSub, uint32_t f) {
+    modObservers.resolve(static_cast<ID3D11DeviceContext*>(c), static_cast<ID3D11Resource*>(dst), dstSub,
+                         static_cast<ID3D11Resource*>(src), srcSub, static_cast<DXGI_FORMAT>(f));
+}
+void c_resolved(void* c, void* dst, uint32_t dstSub, void* src, uint32_t srcSub, uint32_t f) {
+    modObservers.resolved(static_cast<ID3D11DeviceContext*>(c), static_cast<ID3D11Resource*>(dst), dstSub,
+                          static_cast<ID3D11Resource*>(src), srcSub, static_cast<DXGI_FORMAT>(f));
+}
+void c_other_targets(void* c, uint32_t n, void* const* rtvs, void* dsv) {
+    modObservers.other_targets(static_cast<ID3D11DeviceContext*>(c), n,
+                               reinterpret_cast<ID3D11RenderTargetView* const*>(rtvs),
+                               static_cast<ID3D11DepthStencilView*>(dsv));
+}
 
 }  // namespace
 
 bool install(ID3D11DeviceContext* context, uint32_t wanted, const Observers& observers) {
     auto fn = entry(&SqvfrHost::d3d11_hooks_install);
-    if (!fn)
-        return false;
+    auto more = entry(&SqvfrHost::d3d11_hooks_install_more);
+    const bool wantsMore = observers.resolve || observers.resolved || observers.other_targets;
+    if (!fn || (wantsMore && !more))
+        return false;  // a core too old for the later observers: nothing hooked, as if unavailable
     modObservers = observers;
     SqvfrD3D11Observers o = {};
     o.targets = observers.targets ? c_targets : nullptr;
@@ -178,8 +194,16 @@ bool install(ID3D11DeviceContext* context, uint32_t wanted, const Observers& obs
     o.scissors = observers.scissors ? c_scissors : nullptr;
     o.constant_buffers = observers.constant_buffers ? c_constant_buffers : nullptr;
     o.unmap = observers.unmap ? c_unmap : nullptr;
-    return fn(context, wanted, &o) != 0;
+    if (!wantsMore)
+        return fn(context, wanted, &o) != 0;
+    SqvfrD3D11ObserversMore m = {};
+    m.size = sizeof m;
+    m.resolve = observers.resolve ? c_resolve : nullptr;
+    m.resolved = observers.resolved ? c_resolved : nullptr;
+    m.other_targets = observers.other_targets ? c_other_targets : nullptr;
+    return more(context, wanted, &o, &m) != 0;
 }
+bool retarget(ID3D11DeviceContext* context) { return SQVFR_CALL(d3d11_hooks_retarget, 0, context) != 0; }
 void rescan() { SQVFR_DO(d3d11_hooks_rescan); }
 void uninstall() { SQVFR_DO(d3d11_hooks_uninstall); }
 bool installed() { return SQVFR_CALL(d3d11_hooks_installed, 0) != 0; }
@@ -229,6 +253,17 @@ void detach() { SQVFR_DO(aftermath_detach); }
 }  // namespace aftermath
 
 void hang_watch_on_fire(void (*fn)()) { SQVFR_DO(hang_watch_on_fire, fn); }
+
+GpuLoad gpu_load_latest() {
+    SqvfrGpuLoad c = {};
+    GpuLoad g;
+    if (SQVFR_CALL(gpu_load_latest, 0, &c) != 0) {
+        g.valid = c.valid != 0;
+        g.busy = c.busy;
+        g.game = c.game;
+    }
+    return g;
+}
 
 // ---- The layer's switches (quad/showcase.h, eye_off.h, car_lighting.h): the core's copy, read through the host ----
 
