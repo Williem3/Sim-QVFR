@@ -89,6 +89,10 @@ bool postPhase = false;                  // ACC's post chain's twins swapped in 
 bool cutPhase = false;
 double wantCut = 1;     // the live periphery against the launch one (api_focus_set_cut: any thread, under `mutex`)
 double cutScale = 1;    // as taken at a frame's start
+// The cut lays its eyes out as ACC does: the right eye cutGap past the left's end, ACC's own gap (0 when the eye pair
+// fills its targets exactly, 4152 = 2 x 2076; 3 at 1557 in 3120). With UE's 2 px instead, the eye's 2076 stood for both
+// the cut's width and its right eye's x and every such value was mapped to one of them (2026-11-25 08:20 log).
+int cutGap = 2;
 constexpr double kMinCut = 0.5;  // NGX's lowest render size for ACC's DLSS feature, of its output
 int cutW = 0, cutH = 0;  // each eye's drawn size while cut (its corner: eye 0 at 0,0, eye 1 at cutW + 2, 0)
 int cut_buffer_dim(int axis);  // the game's eye targets (cutPhase: the pair's "buffer" is the game's own)
@@ -479,6 +483,7 @@ EyeFocus* focus_for(const std::vector<float>& f) {
     return &ef;
 }
 
+int gap_now();
 int pair_width() { return 2 * focusW + kGap; }
 int pair_buffer_width() { return cutPhase ? cut_buffer_dim(0) : pair_width() + kGap; }  // UE's eye targets are 2 px wider than their viewport
 // UE's targets are their views' extent rounded up to 16 (2781 -> 2784); the focus pair's the same (1251 -> 1264), so
@@ -576,7 +581,7 @@ ID3D11Buffer* twin_view(ID3D11Buffer* b) {
     fv::Params p;
     p.now = cutPhase ? simqvfr::ClipRemap{} : ef->now;  // the cut keeps the eye's projection (only its pixels change)
     p.prev = cutPhase ? simqvfr::ClipRemap{} : ef->prev;
-    p.rectMin[0] = static_cast<float>(e == 0 ? 0 : focusW + kGap);
+    p.rectMin[0] = static_cast<float>(e == 0 ? 0 : focusW + gap_now());
     p.rectMin[1] = 0;
     p.size[0] = static_cast<float>(focusW);
     p.size[1] = static_cast<float>(focusH);
@@ -2632,7 +2637,7 @@ void build_value_map() {
     const auto up2 = [](double v) { return std::ceil(v / 2); };  // UE's DivideAndRoundUp(x, 2)
     const double w = eyes[0].eyeSize[0], h = eyes[0].eyeSize[1], x1 = eyes[1].eyeRectMin[0], bw = eyeBuffer[0],
                  bh = eyeBuffer[1];
-    const double fw = focusW, fh = focusH, fx1 = focusW + kGap, fbw = pair_buffer_width(), fbh = pair_buffer_height();
+    const double fw = focusW, fh = focusH, fx1 = focusW + gap_now(), fbw = pair_buffer_width(), fbh = pair_buffer_height();
     const double wh = up2(w), hh = up2(h), x1h = up2(x1), bwh = bw / 2, bhh = bh / 2;
     const double fwh = up2(fw), fhh = up2(fh), fx1h = up2(fx1), fbwh = fbw / 2, fbhh = fbh / 2;
     std::vector<std::pair<double, double>> px = {{w, fw},   {h, fh},     {x1, fx1},   {bw, fbw},          {bh, fbh},
@@ -3228,6 +3233,7 @@ PhaseSet cutSet;
 unsigned long long cutDraws = 0, cutDispatches = 0, cutSkipped = 0;
 // The cut applies until ACC's DLSS evaluates (it upscales the cut eyes to their output); without ACC's DLSS: never
 // (its post chain would need the cut too).
+int gap_now() { return cutPhase ? cutGap : kGap; }
 bool cut_now() {
     return config.composed && cutScale < 0.999 && cutW > 16 && cutH > 16 && eyes[0].valid && eyes[1].valid &&
            eyeBuffer[0] > 0 && accDlssRunning && !acc_dlss_now() && !postPhase && !cutSuppressed;
@@ -3248,7 +3254,7 @@ void leave_cut() {
 // of the eye's images read from.
 void drawn_eye(int e, float (&min)[2], float (&size)[2]) {
     if (config.composed && cutScale < 0.999 && cutW > 16 && accDlssRunning && !cutSuppressed) {
-        min[0] = static_cast<float>(e == 0 ? 0 : cutW + kGap);
+        min[0] = static_cast<float>(e == 0 ? 0 : cutW + cutGap);
         min[1] = 0;
         size[0] = static_cast<float>(cutW);
         size[1] = static_cast<float>(cutH);
@@ -6322,7 +6328,9 @@ void new_frame_if_needed() {
                 w += 4;
             h = std::max(static_cast<int>(std::lround(eh * s)), (eh + 1) / 2);
         }
-        if (s != cutScale || w != cutW || h != cutH) {
+        const int gap = eyes[1].valid ? std::max(0, static_cast<int>(std::lround(eyes[1].eyeRectMin[0] - eyes[0].eyeSize[0]))) : 2;
+        if (s != cutScale || w != cutW || h != cutH || gap != cutGap) {
+            cutGap = gap;
             cutScale = s;
             cutW = w;
             cutH = h;
@@ -6334,7 +6342,7 @@ void new_frame_if_needed() {
         // ACC's DLSS told where the eyes are (this frame's evaluations): only while it runs and the cut applies
         const bool on = config.composed && cutW > 16 && accDlssRunning;
         periphery_dlaa_set_cut(on ? static_cast<unsigned>(cutW) : 0, on ? static_cast<unsigned>(cutH) : 0,
-                               static_cast<unsigned>(cutW + kGap));
+                               static_cast<unsigned>(cutW + cutGap));
     }
     if (focusW && config.composed && effective_focus_scale() != focusScale) {
         simqvfr::logf("acc api focus: the focus views' DLSS mode %d%% -> %d%% (from the next frames)", focusScale,
@@ -6857,11 +6865,11 @@ D3D11_VIEWPORT cut_viewport(const D3D11_VIEWPORT& game, int e, int level) {
     if (e < 0) {
         v.TopLeftX = 0;
         v.TopLeftY = 0;
-        v.Width = static_cast<float>(halved(2 * cutW + kGap, level));
+        v.Width = static_cast<float>(halved(2 * cutW + cutGap, level));
         v.Height = static_cast<float>(halved(cutH, level));
         return v;
     }
-    v.TopLeftX = static_cast<float>(halved(e == 0 ? 0 : cutW + kGap, level));
+    v.TopLeftX = static_cast<float>(halved(e == 0 ? 0 : cutW + cutGap, level));
     v.TopLeftY = 0;
     v.Width = static_cast<float>(halved(cutW, level));
     v.Height = static_cast<float>(halved(cutH, level));
