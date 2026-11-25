@@ -65,6 +65,13 @@ std::wstring approvals_ini() { return mod_api::mods_ini(); }
 // protects this launch.
 GameAdapter& through_mod_dll(const GameInfo* game, const wchar_t* folder, const wchar_t* dll, bool firstParty,
                              bool online, const std::wstring& fullFolder = {}) {
+    // Safe mode (launcher/safe_mode.h): the launcher asked for one launch without this community mod after it crashed
+    // the game twice in a row. A first-party mod is never left out this way.
+    if (mod_api::safe_mode_skips(folder, firstParty)) {
+        logf("game: %ls's mod %ls left out of this launch (safe mode, the launcher's one launch without it after two "
+             "crashes in a row): Sim-QVFR only logs in this launch.", game->name, folder);
+        return *new IdentityAdapter(game);
+    }
     const std::wstring path = fullFolder.empty() ? mod_api::mod_dll_path(folder, dll)
                                                  : (std::filesystem::path(fullFolder) / dll).wstring();
     std::string why;

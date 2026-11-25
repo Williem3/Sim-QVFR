@@ -1198,6 +1198,12 @@ void mod_faults_turn_it_off() {
           "guard: the log line the launcher reads");
     check(fault_line("hello", "qvfr_start", 5, "sim-qvfr.dll+0x9", true).find("Sim-QVFR's own code") != std::string::npos,
           "guard: a fault in the core during a mod's call says so");
+
+    using simqvfr::mod_api::safe_mode_names;
+    check(safe_mode_names(L"a, hello", L"hello", false) && safe_mode_names(L"HELLO", L"hello", false) &&
+              !safe_mode_names(L"hello", L"hello", true) && !safe_mode_names(L"", L"hello", false) &&
+              !safe_mode_names(L"hello2", L"hello", false),
+          "safe mode: the layer leaves out a named community mod, never a first-party one");
 }
 
 }  // namespace

@@ -91,6 +91,14 @@ bool developer_mode_built();
 // Whether the file at `path` lies in `folder` (developer_folder's; empty: no).
 bool in_developer_folder(const std::wstring& path, const std::wstring& folder);
 
+// Safe mode (launcher/safe_mode.h): the environment variable naming the community mods (their ids, comma-separated)
+// the launcher leaves out of one launch, after two crashes in a row with them.
+inline constexpr wchar_t kSafeModeEnv[] = L"SIM_QVFR_SAFE_MODE";
+// Whether `value` (kSafeModeEnv's) names mod `id`, which isn't first-party: a first-party mod is never left out.
+bool safe_mode_names(const std::wstring& value, const wchar_t* id, bool firstParty);
+// The same for this process's kSafeModeEnv.
+bool safe_mode_skips(const wchar_t* id, bool firstParty);
+
 // The file's signature and SHA-256. Offline: only certificates Windows already has are used (no fetch from the game's
 // process), and revocation isn't checked.
 ModFacts read_mod_facts(const std::wstring& path);

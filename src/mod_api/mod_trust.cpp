@@ -227,6 +227,32 @@ std::wstring developer_folder() {
     return developer_folder((std::filesystem::path(here).parent_path() / L"sim-qvfr.ini").wstring());
 }
 
+bool safe_mode_names(const std::wstring& value, const wchar_t* id, bool firstParty) {
+    if (firstParty || !id || !*id)
+        return false;
+    size_t at = 0;
+    while (at <= value.size()) {
+        size_t end = value.find(L',', at);
+        if (end == std::wstring::npos)
+            end = value.size();
+        std::wstring name = value.substr(at, end - at);
+        while (!name.empty() && iswspace(name.front()))
+            name.erase(name.begin());
+        while (!name.empty() && iswspace(name.back()))
+            name.pop_back();
+        if (!name.empty() && _wcsicmp(name.c_str(), id) == 0)
+            return true;
+        at = end + 1;
+    }
+    return false;
+}
+
+bool safe_mode_skips(const wchar_t* id, bool firstParty) {
+    wchar_t value[512] = {};
+    const DWORD n = GetEnvironmentVariableW(kSafeModeEnv, value, 512);
+    return n > 0 && n < 512 && safe_mode_names(value, id, firstParty);
+}
+
 bool in_developer_folder(const std::wstring& path, const std::wstring& folder) {
     if (folder.empty() || path.empty())
         return false;
