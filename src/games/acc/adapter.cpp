@@ -102,8 +102,11 @@ public:
             layout_.focusHeight = live.focusHeight;
             send_focus_size();
             // R2's cut: the periphery live, down from the size ACC was launched with (that size is the ceiling)
-            if (launchOuter_ > 0 && live.outer_width() > 0)
-                api_focus_set_cut(std::min(1.0, live.outer_width() / launchOuter_));
+            // (separate views: views4_live_one_size keeps the launch `outer` and puts the live share in width[0], half
+            // of the periphery over the layer's width)
+            const double liveOuter = live.live ? 2 * live.width[0] * live.layer_width() : live.outer_width();
+            if (launchOuter_ > 0 && liveOuter > 0)
+                api_focus_set_cut(std::min(1.0, liveOuter / launchOuter_));
             return;
         }
         if (gates_.copies) {
