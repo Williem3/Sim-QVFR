@@ -8080,6 +8080,7 @@ cbuffer P : register(b0) { uint4 SizeSlice; };
             FAILED(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &ringCs)) ||
             FAILED(device->CreateBuffer(&bd, nullptr, &ringParams))) {
             ringCs.Reset();
+            simqvfr::log_line("acc api focus: the atlas ring: its shader couldn't be made");
             return;
         }
     }
@@ -8098,6 +8099,7 @@ cbuffer P : register(b0) { uint4 SizeSlice; };
         if (FAILED(device->CreateTexture2D(&td, nullptr, &ringTex)) ||
             FAILED(device->CreateUnorderedAccessView(ringTex.Get(), nullptr, &ringUav))) {
             ringTex.Reset();
+            simqvfr::log_line("acc api focus: the atlas ring: its texture couldn't be made");
             return;
         }
         ringW = w;
@@ -8105,13 +8107,28 @@ cbuffer P : register(b0) { uint4 SizeSlice; };
         ringPushed = 0;
         ringFrameOf.assign(kRingFrames, 0);
     }
+    // (the swapchain images may be typeless: a view needs a type)
+    switch (typed) {
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS: typed = DXGI_FORMAT_B8G8R8A8_UNORM; break;
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS: typed = DXGI_FORMAT_R8G8B8A8_UNORM; break;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS: typed = DXGI_FORMAT_R10G10B10A2_UNORM; break;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS: typed = DXGI_FORMAT_R16G16B16A16_FLOAT; break;
+        default: break;
+    }
     D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
     sd.Format = typed;
     sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     sd.Texture2D.MipLevels = 1;
     ComPtr<ID3D11ShaderResourceView> src;
-    if (FAILED(device->CreateShaderResourceView(atlasTex, &sd, &src)))
+    if (const HRESULT hr = device->CreateShaderResourceView(atlasTex, &sd, &src); FAILED(hr)) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            simqvfr::logf("acc api focus: the atlas ring: no view of the atlas (format %d, hr 0x%08lx)",
+                          static_cast<int>(typed), static_cast<unsigned long>(hr));
+        }
         return;
+    }
     const UINT slice = static_cast<UINT>(ringPushed % kRingFrames);
     ringFrameOf[slice] = fs.frame;
     const UINT params[4] = {w, h, slice, 0};
@@ -8148,8 +8165,10 @@ cbuffer P : register(b0) { uint4 SizeSlice; };
     ++ringPushed;
 }
 void ring_write() {
-    if (!ringTex || !ringPushed)
+    if (!ringTex || !ringPushed) {
+        simqvfr::logf("acc api focus: the atlas ring: nothing to write (%s)", ringTex ? "no frame yet" : "not made");
         return;
+    }
     hooks::Bypass through;
     D3D11_TEXTURE2D_DESC td{};
     ringTex->GetDesc(&td);
