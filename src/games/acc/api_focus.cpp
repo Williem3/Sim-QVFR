@@ -2309,6 +2309,7 @@ void trace_note(ID3D11View* v) {
         eyeish = (std::fabs(d.Width - bw) < 1.5 && std::fabs(d.Height - bh) < 1.5) ||
                  (std::fabs(d.Width - ew) < 1.5 && std::fabs(d.Height - eh) < 1.5);
     }
+    eyeish = eyeish || mipTwinEye.count(t.Get()) != 0;  // and the eyes' HZBs (mip 0 is copied)
     if (!eyeish || d.SampleDesc.Count != 1 || traceTargets.size() >= 40)
         return;
     traceFrame = fs.frame;
