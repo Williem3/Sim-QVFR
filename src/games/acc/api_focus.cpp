@@ -8043,6 +8043,148 @@ ID3D11Texture2D* refuse_atlas(const char* why) {
 }
 }  // namespace
 
+
+// ---- The atlas ring (development builds): the last 120 frames' atlases (eyes and focus views) at 1/8 size, written
+// at Ctrl+Alt+D to logs\captures\acc-atlas-ring-<frame>.raw (header 'QVRA', width, height, count, then the frames
+// oldest first, RGBA8 rows). The road's black pieces in the focus views come and go within frames; the press after
+// seeing one keeps it (2026-11-25).
+constexpr UINT kRingFrames = 120, kRingScale = 8;
+ComPtr<ID3D11Texture2D> ringTex;
+ComPtr<ID3D11UnorderedAccessView> ringUav;
+ComPtr<ID3D11ComputeShader> ringCs;
+ComPtr<ID3D11Buffer> ringParams;
+UINT ringW = 0, ringH = 0;
+uint64_t ringPushed = 0;
+std::vector<uint64_t> ringFrameOf;
+void ring_push(ID3D11Texture2D* atlasTex, DXGI_FORMAT typed) {
+    if (!device || !context1)
+        return;
+    D3D11_TEXTURE2D_DESC ad{};
+    atlasTex->GetDesc(&ad);
+    const UINT w = ad.Width / kRingScale, h = ad.Height / kRingScale;
+    if (!ringCs) {
+        static const char kCs[] = R"(
+Texture2D<float4> Source : register(t0);
+RWTexture2DArray<unorm float4> Target : register(u0);
+cbuffer P : register(b0) { uint4 SizeSlice; };
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= SizeSlice.x || id.y >= SizeSlice.y)
+        return;
+    float4 c = Source.Load(int3(id.xy * 8 + 4, 0));
+    Target[uint3(id.xy, SizeSlice.z)] = saturate(c);
+}
+)";
+        ComPtr<ID3DBlob> code, errors;
+        const D3D11_BUFFER_DESC bd = {16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        if (FAILED(D3DCompile(kCs, sizeof(kCs) - 1, "acc_atlas_ring", nullptr, nullptr, "main", "cs_5_0", 0, 0, &code, &errors)) ||
+            FAILED(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &ringCs)) ||
+            FAILED(device->CreateBuffer(&bd, nullptr, &ringParams))) {
+            ringCs.Reset();
+            return;
+        }
+    }
+    if (!ringTex || ringW != w || ringH != h) {
+        ringTex.Reset();
+        ringUav.Reset();
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = w;
+        td.Height = h;
+        td.MipLevels = 1;
+        td.ArraySize = kRingFrames;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+        if (FAILED(device->CreateTexture2D(&td, nullptr, &ringTex)) ||
+            FAILED(device->CreateUnorderedAccessView(ringTex.Get(), nullptr, &ringUav))) {
+            ringTex.Reset();
+            return;
+        }
+        ringW = w;
+        ringH = h;
+        ringPushed = 0;
+        ringFrameOf.assign(kRingFrames, 0);
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+    sd.Format = typed;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MipLevels = 1;
+    ComPtr<ID3D11ShaderResourceView> src;
+    if (FAILED(device->CreateShaderResourceView(atlasTex, &sd, &src)))
+        return;
+    const UINT slice = static_cast<UINT>(ringPushed % kRingFrames);
+    ringFrameOf[slice] = fs.frame;
+    const UINT params[4] = {w, h, slice, 0};
+    hooks::Bypass through;
+    ID3D11ComputeShader* oldCs = nullptr;
+    ID3D11ClassInstance* inst[256];
+    UINT nInst = 256;
+    context1->CSGetShader(&oldCs, inst, &nInst);
+    ID3D11ShaderResourceView* oldSrv = nullptr;
+    context1->CSGetShaderResources(0, 1, &oldSrv);
+    ID3D11UnorderedAccessView* oldUav = nullptr;
+    context1->CSGetUnorderedAccessViews(0, 1, &oldUav);
+    ID3D11Buffer* oldCb = nullptr;
+    context1->CSGetConstantBuffers(0, 1, &oldCb);
+    context1->UpdateSubresource(ringParams.Get(), 0, nullptr, params, 0, 0);
+    context1->CSSetShader(ringCs.Get(), nullptr, 0);
+    ID3D11ShaderResourceView* s0 = src.Get();
+    context1->CSSetShaderResources(0, 1, &s0);
+    ID3D11UnorderedAccessView* u0 = ringUav.Get();
+    context1->CSSetUnorderedAccessViews(0, 1, &u0, nullptr);
+    ID3D11Buffer* b0 = ringParams.Get();
+    context1->CSSetConstantBuffers(0, 1, &b0);
+    context1->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+    context1->CSSetShader(oldCs, inst, nInst);
+    context1->CSSetShaderResources(0, 1, &oldSrv);
+    context1->CSSetUnorderedAccessViews(0, 1, &oldUav, nullptr);
+    context1->CSSetConstantBuffers(0, 1, &oldCb);
+    if (oldCs) oldCs->Release();
+    for (UINT i = 0; i < nInst; ++i)
+        if (inst[i]) inst[i]->Release();
+    if (oldSrv) oldSrv->Release();
+    if (oldUav) oldUav->Release();
+    if (oldCb) oldCb->Release();
+    ++ringPushed;
+}
+void ring_write() {
+    if (!ringTex || !ringPushed)
+        return;
+    hooks::Bypass through;
+    D3D11_TEXTURE2D_DESC td{};
+    ringTex->GetDesc(&td);
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(device->CreateTexture2D(&td, nullptr, &staging)))
+        return;
+    context1->CopyResource(staging.Get(), ringTex.Get());
+    const uint64_t count = std::min<uint64_t>(ringPushed, kRingFrames);
+    const uint64_t newest = ringFrameOf[(ringPushed - 1) % kRingFrames];
+    const std::wstring path = std::wstring(simqvfr::log_directory()) + L"\\captures\\acc-atlas-ring-" +
+                              std::to_wstring(newest) + L".raw";
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"wb") || !f)
+        return;
+    const uint32_t head[4] = {0x41525651u, ringW, ringH, static_cast<uint32_t>(count)};
+    std::fwrite(head, sizeof(head), 1, f);
+    for (uint64_t k = ringPushed - count; k < ringPushed; ++k) {
+        const UINT slice = static_cast<UINT>(k % kRingFrames);
+        const uint64_t frameOf = ringFrameOf[slice];
+        std::fwrite(&frameOf, sizeof(frameOf), 1, f);
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (SUCCEEDED(context1->Map(staging.Get(), slice, D3D11_MAP_READ, 0, &m))) {
+            for (UINT y = 0; y < ringH; ++y)
+                std::fwrite(static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch, 1, ringW * 4, f);
+            context1->Unmap(staging.Get(), slice);
+        }
+    }
+    std::fclose(f);
+    simqvfr::logf("acc api focus: the last %llu frames' atlases (1/%u size) in %ls", static_cast<unsigned long long>(count),
+                  kRingScale, path.c_str());
+}
+
 ID3D11Texture2D* api_focus_atlas(ID3D11Texture2D* const (&eyesIn)[2], const XrRect2Di (&rects)[2], float (&uv)[4][4]) {
     std::lock_guard guard(mutex);
     if (!config.composed || !device || !context1)
@@ -8101,6 +8243,8 @@ ID3D11Texture2D* api_focus_atlas(ID3D11Texture2D* const (&eyesIn)[2], const XrRe
         std::memcpy(uv[e + 2], focus, sizeof(focus));
     }
     atlasTaken = recordFrame;
+    if constexpr (simqvfr::kDevBuild)
+        ring_push(atlas.Get(), ed.Format);
     dump_texture(atlas.Get(), "atlas");
     if (atlasFrames++ == 0)
         simqvfr::logf("acc api focus: frame %llu: the first four views handed to the layer's compositor",
@@ -8256,6 +8400,7 @@ void api_focus_frame_end() {
             dumpArmed = true;
             ++dumpsTaken;
             print_frame_notes();
+            ring_write();
             periphery_dlaa_capture_arm();  // ACC's DLSS inputs and outputs, now and ~240 frames on
             if (cutScale < 0.999 && cutW > 16) {  // and the cut's census (above census_frame)
                 const uint64_t f = frame.load(std::memory_order_relaxed);
