@@ -62,6 +62,10 @@ struct LaunchOutcome {
     int tone = 3;  // the badge's: 0 good, 1 warning, 2 problem, 3 in progress
     std::wstring text;
     LaunchLink link = LaunchLink::None;
+    // The badge's word when it isn't the state's own ("Mod problem", "Crashed"); empty: the state's.
+    std::wstring word;
+    // Something broke and the badge leads to what and whose: a warning sign and "Details ›" on it.
+    bool details = false;
     bool finished() const { return state == LaunchState::Closed || state == LaunchState::ClosedNoLayer || state == LaunchState::Crashed; }
 };
 

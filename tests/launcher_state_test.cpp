@@ -112,7 +112,7 @@ void crash_blame_checks() {
     s.blame = b;  // in the community mod's DLL (Windows' record)
     LaunchOutcome o = launch_outcome(s, game);
     check(o.state == LaunchState::Crashed && o.link == LaunchLink::Mod &&
-              o.text == L"Test Game crashed in the mod Hello by Ann · What to do",
+              o.text == L"Test Game crashed in the mod Hello by Ann" && o.word == L"Crashed" && o.details,
           "launch status: a crash in a community mod sends the player to its author");
     s.crashStreak = 2;
     o = launch_outcome(s, game);
@@ -128,7 +128,8 @@ void crash_blame_checks() {
     s.blame = blame_fault(l.guard, mods);
     o = launch_outcome(s, game);
     check(o.state == LaunchState::Closed && o.tone == 1 && o.link == LaunchLink::Mod &&
-              o.text == L"Test Game closed after 2 min · the mod Hello by Ann faulted and was turned off",
+              o.text == L"Test Game closed after 2 min · the mod Hello by Ann faulted and was turned off" &&
+              o.word == L"Mod problem" && o.details,
           "launch status: a fault the guard stopped, the game ran on");
     s.modLog = ours;
     s.blame = blame_fault(ours.guard, mods);
@@ -136,6 +137,15 @@ void crash_blame_checks() {
     check(o.link == LaunchLink::Report && o.text.find(L"Sim-QVFR stopped a fault in Hello and turned it off") != std::wstring::npos,
           "launch status: a fault in our host entry stays ours");
     check(launch_clean(s) && !launch_crashed(s), "launch status: a run the guard kept going is clean");
+    check(o.word == L"Mod problem" && o.details, "launch status: our own mod's fault shows as a mod problem too");
+    LaunchSeen plain;
+    plain.exited = true;
+    plain.layerLoaded = true;
+    check(launch_outcome(plain, game).word.empty() && !launch_outcome(plain, game).details,
+          "launch status: a plain close keeps its badge (no warning, no Details)");
+    plain.exitCode = 0xC0000005;
+    check(launch_outcome(plain, game).word == L"Crashed" && launch_outcome(plain, game).details,
+          "launch status: a crash nobody is named for: Crashed, with Details");
 
     // Safe mode.
     SafeMode m;

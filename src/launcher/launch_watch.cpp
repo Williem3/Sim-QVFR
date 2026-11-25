@@ -135,11 +135,12 @@ LaunchOutcome launch_outcome(const LaunchSeen& seen, const std::wstring& name) {
         return {LaunchState::Starting, 3, trf(L"Starting {game}…", {{L"game", name}}), LaunchLink::None};
     }
     const std::wstring ran = duration_text(seen.ranSeconds);
+    const std::wstring crashedWord = tr(L"Crashed");
     if (seen.hang)
         return {LaunchState::Crashed, 2,
                 trf(L"{game} stopped responding after {time}", {{L"game", name}, {L"time", ran}}) +
                     (offerSafe ? safe : report),
-                offerSafe ? LaunchLink::Mod : LaunchLink::Report};
+                offerSafe ? LaunchLink::Mod : LaunchLink::Report, tr(L"Not responding"), true};
     if (seen.crashReport || crash_exit_code(seen.exitCode)) {
         // Whose it was (crash_blame.h): a community mod's goes to its author; ours, or a host entry's, stays ours.
         const bool crashRecord = seen.blame.fault.from == CrashFault::From::Dump ||
@@ -148,19 +149,19 @@ LaunchOutcome launch_outcome(const LaunchSeen& seen, const std::wstring& name) {
             return {LaunchState::Crashed, 2,
                     trf(L"{game} crashed in the mod {mod} by {author}",
                         {{L"game", name}, {L"mod", modName}, {L"author", author}}) +
-                        (offerSafe ? safe : L" · " + std::wstring(tr(L"What to do"))),
-                    LaunchLink::Mod};
+                        safe,
+                    LaunchLink::Mod, crashedWord, true};
         if (crashRecord && (seen.blame.owner == CrashOwner::Core || seen.blame.owner == CrashOwner::OurMod))
             return {LaunchState::Crashed, 2,
                     trf(L"{game} crashed in Sim-QVFR ({module}) after {time}",
                         {{L"game", name}, {L"module", seen.blame.moduleName}, {L"time", ran}}) +
                         (offerSafe ? safe : report),
-                    offerSafe ? LaunchLink::Mod : LaunchLink::Report};
+                    offerSafe ? LaunchLink::Mod : LaunchLink::Report, crashedWord, true};
         return {LaunchState::Crashed, 2,
                 (seen.layerLoaded ? trf(L"{game} crashed after {time}", {{L"game", name}, {L"time", ran}})
                                   : trf(L"{game} crashed while starting", {{L"game", name}})) +
                     (offerSafe ? safe : report),
-                offerSafe ? LaunchLink::Mod : LaunchLink::Report};
+                offerSafe ? LaunchLink::Mod : LaunchLink::Report, crashedWord, true};
     }
     if (!seen.layerLoaded)
         return {LaunchState::ClosedNoLayer, 1,
@@ -174,13 +175,13 @@ LaunchOutcome launch_outcome(const LaunchSeen& seen, const std::wstring& name) {
                     closed + L" · " +
                         trf(L"the mod {mod} by {author} faulted and was turned off",
                             {{L"mod", modName}, {L"author", author}}),
-                    LaunchLink::Mod};
+                    LaunchLink::Mod, tr(L"Mod problem"), true};
         return {LaunchState::Closed, 1,
                 closed + L" · " +
                     trf(L"Sim-QVFR stopped a fault in {mod} and turned it off",
                         {{L"mod", modName.empty() ? widen(seen.modLog.guard.modId) : modName}}) +
                     report,
-                LaunchLink::Report};
+                LaunchLink::Report, tr(L"Mod problem"), true};
     }
     return {LaunchState::Closed, 0,
             trf(L"{game} closed after {time}", {{L"game", name}, {L"time", ran}}) +

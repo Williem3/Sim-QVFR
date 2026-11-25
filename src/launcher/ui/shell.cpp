@@ -111,7 +111,11 @@ struct StatusNow {
     int tone = 0;  // badge's: 0 success, 1 warning, 2 danger, 3 neutral
     std::wstring word, text;
     Ctl link = kNone;
+    bool details = false;  // something broke: a warning sign for the dot, and "Details ›" after the word
 };
+
+// A warning sign (a triangle with "!"), in a 16-unit box.
+constexpr const char* kIconWarning = "M8 2.25L14.25 13.25H1.75Z M8 6.25V9.5 M8 11.25V11.5";
 
 std::wstring launch_word(LaunchState state) {
     switch (state) {
@@ -131,8 +135,9 @@ StatusNow status_now() {
     const LaunchOutcome launchNow = watching ? app.watch.outcome() : LaunchOutcome{};
     const bool launchFirst = watching && (launchNow.state == LaunchState::Starting || launchNow.tone == 1 || launchNow.tone == 2);
     const auto launch_status = [&] {
-        return StatusNow{launchNow.tone, launch_word(launchNow.state), launchNow.text,
-                         launchNow.link != LaunchLink::None ? kLaunchBadge : kNone};
+        return StatusNow{launchNow.tone, launchNow.word.empty() ? launch_word(launchNow.state) : launchNow.word,
+                         launchNow.text, launchNow.link != LaunchLink::None ? kLaunchBadge : kNone,
+                         launchNow.details && launchNow.link != LaunchLink::None};
     };
     size_t bad = 0, warn = 0;
     for (const Check& c : app.checks) {
@@ -438,7 +443,10 @@ void topbar(float W) {
     const float chevronW = 8 + 12;
     const float prefixW = std::ceil(cv.measure(tr(L"Profile: "), t::kBody));
     const float nameW = std::ceil(cv.measure(profile, t::kBodyStrong));
-    const float statusTextW = std::ceil(cv.measure(status.word, t::kBodyMedium));
+    const std::wstring detailsLabel = tr(L"Details");
+    const float detailsW = status.details ? 10 + std::ceil(cv.measure(detailsLabel, t::kBodyMedium)) + 4 + 8 : 0;
+    const float markW = status.details ? 14.0f : 8.0f;  // the warning sign, else the dot
+    const float statusTextW = std::ceil(cv.measure(status.word, t::kBodyMedium)) + detailsW + (markW - 8);
     // Tabs' widths at full spacing.
     const auto tabs_width = [&](float tabPad) {
         float w = 0;
@@ -481,10 +489,22 @@ void topbar(float W) {
         if (status.link != kNone && pointer_in(sr))
             cv.fill(sr, col(app.c->control_hover), t::kRadiusControl);
         const Color c = col(tone_color(status.tone));
-        cv.circle(x + 4, H / 2, 4, c, true);
-        const std::wstring word = fit(status.word, t::kBodyMedium, statusW - 14);
+        if (status.details)
+            cv.path(kIconWarning, {x - 1, H / 2 - 7, 14, 14}, 16, c, 1.5f);
+        else
+            cv.circle(x + 4, H / 2, 4, c, true);
+        const float wordX = x + markW + 6;
+        const float wordRoom = std::max(0.0f, statusW - (markW + 6) - detailsW);
+        const std::wstring word = fit(status.word, t::kBodyMedium, wordRoom);
         if (!word.empty())
-            cv.text(word, t::kBodyMedium, {x + 14, sr.y, statusW - 14 + 2, sr.h}, c);
+            cv.text(word, t::kBodyMedium, {wordX, sr.y, wordRoom + 2, sr.h}, c);
+        if (status.details) {  // "Details ›": the badge leads to what broke and whose it was
+            const float dx = wordX + std::min(wordRoom, std::ceil(cv.measure(word, t::kBodyMedium))) + 10;
+            const float dw = std::ceil(cv.measure(detailsLabel, t::kBodyMedium));
+            const Color link = col(pointer_in(sr) ? app.c->text : app.c->label);
+            cv.text(detailsLabel, t::kBodyMedium, {dx, sr.y, dw + 2, sr.h}, link);
+            cv.path("M4 1.5L7.5 5L4 8.5", {dx + dw + 4, H / 2 - 5, 8, 10}, 10, link, 1.5f);
+        }
         app.hits.push_back({status.link, sr, -1, status.text != status.word ? status.text : std::wstring(), status.text});
     }
     // The profile menu: the profile in use (Custom when the settings differ from every profile), a chevron.
