@@ -2764,6 +2764,25 @@ void build_value_map() {
                                  return integer || fraction;
                              }),
               all.end());
+    // In the cut ACC's targets keep their size, so their own values (sizes, inverse sizes) must stay. When the eye pair
+    // fills its targets exactly (4152 = 2 x 2076) eye values coincide with them (0.5/W = 1/BW, BW = X1 + W): mapped as
+    // the eye's, the passes read 1.6x too far (seams at the predicted places, 2026-11-25 root-cause analysis).
+    if (cutPhase) {
+        // Only the targets' own size and inverse size (the analysis's proven cases: inverse texture sizes 1/4152,
+        // 1/1668 and 4152 rewritten); halves are left to the map (BW/2 = W is the eye's width there, and must map).
+        const std::vector<double> bufferValues = {bw, bh, 1 / bw, 1 / bh};
+        const auto buffer_value = [&](double v) {
+            for (const double b : bufferValues)
+                if (std::fabs(v - b) <= 1e-7 * std::fabs(b))
+                    return true;
+            return false;
+        };
+        const auto keep = [&](std::vector<std::pair<double, double>>& v) {
+            v.erase(std::remove_if(v.begin(), v.end(), [&](const auto& e) { return buffer_value(e.first); }), v.end());
+        };
+        keep(all);
+        keep(px);
+    }
     clean(all);
     clean(px);
     valueMap.entries = std::move(all);
@@ -7006,6 +7025,27 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
     std::lock_guard guard(mutex);
     if (!cut_now())
         return false;
+    {
+        // UE's volumetric fog (froxel volumes, 3D UAVs) is left as ACC issued it: its grid covers the eye's frustum,
+        // which the cut keeps, and the cut eye reads that whole grid. Cut, the grid was rewritten to the cut's share
+        // and only part of it computed, while the read still spanned all of it: the cells never computed read as zero,
+        // an exactly black band at the predicted place in two runs (2026-11-25 root-cause analysis of the cut traces).
+        ID3D11UnorderedAccessView* uavs[8] = {};
+        context->CSGetUnorderedAccessViews(0, 8, uavs);
+        bool volume = false;
+        for (ID3D11UnorderedAccessView* u : uavs)
+            if (u) {
+                D3D11_UNORDERED_ACCESS_VIEW_DESC d{};
+                u->GetDesc(&d);
+                volume = volume || d.ViewDimension == D3D11_UAV_DIMENSION_TEXTURE3D;
+            }
+        release_all(reinterpret_cast<ID3D11View* const*>(uavs), 8);
+        if (volume) {
+            if (trace_frame())
+                census.text += "    > cut no (a 3D volume: the fog, left whole)\n";
+            return false;
+        }
+    }
     CutSaved& c = cutSaved;
     c = CutSaved{};
     context1->CSGetConstantBuffers1(0, kSlots, c.cs, c.csFirst, c.csNum);
