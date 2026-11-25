@@ -2623,6 +2623,10 @@ struct ValueMap {
     // eye's, each as is, inverse, twice inverse and half inverse. A pair matching the targets' alone is the targets'
     // even where each of its values alone is also an eye value (2076, 834 at a 40% launch).
     std::vector<std::array<double, 2>> bufferPairs, eyePairs;
+    // The cut only: the eye's pairs with their cut values (eye x, y -> cut x, y): sizes and their inverses at each
+    // level, and the eye-over-target UV scales (W/BW, H/BH: 0.5 and 0.9994 at a 40% launch, which single values never
+    // map: 0.5 is everywhere, 0.9994 met (H-1)/H; the reflections' temporal pass read 1.6x too far, 2026-11-25).
+    std::vector<std::array<double, 4>> eyePairMaps;
     // Values too round to map alone (43.5, 21.75): mapped only as an x, y pair in two floats side by side.
     struct Pair {
         double eye[2], focus[2];
@@ -2782,6 +2786,21 @@ void build_value_map() {
     valueMap.buffers.clear();
     valueMap.bufferPairs.clear();
     valueMap.eyePairs.clear();
+    valueMap.eyePairMaps.clear();
+    if (cutPhase) {
+        for (int k = 0; k <= 3; ++k) {
+            const double ex = halved(w, k), ey = halved(h, k), cx = halved(fw, k), cy = halved(fh, k);
+            const double bx = bw / (1 << k), by = bh / (1 << k);
+            auto& m = valueMap.eyePairMaps;
+            m.push_back({ex, ey, cx, cy});
+            for (const double s2 : {1.0, 2.0, 0.5})
+                m.push_back({s2 / ex, s2 / ey, s2 / cx, s2 / cy});
+            m.push_back({ex / bx, ey / by, cx / bx, cy / by});
+            m.push_back({bx / ex, by / ey, bx / cx, by / cy});
+        }
+        for (const auto& e : valueMap.eyePairMaps)
+            valueMap.eyePairs.push_back({e[0], e[1]});
+    }
     if (cutPhase) {
         const auto forms = [](std::vector<std::array<double, 2>>& out, double x, double y) {
             out.push_back({x, y});
@@ -2846,6 +2865,28 @@ int pair_class(float fx, float fy) {
     };
     const bool b = in(valueMap.bufferPairs), e = in(valueMap.eyePairs);
     return b && !e ? 1 : e && !b ? 2 : 0;
+}
+// The cut value of an eye pair (x, y) (valueMap.eyePairMaps), false: none.
+bool eye_pair_map(float fx, float fy, double& mx, double& my) {
+    const double x = std::fabs(as_number(fx)), y = std::fabs(as_number(fy));
+    for (const auto& e : valueMap.eyePairMaps)
+        if (std::fabs(x - e[0]) <= 1e-6 * e[0] && std::fabs(y - e[1]) <= 1e-6 * e[1]) {
+            mx = e[2];
+            my = e[3];
+            return true;
+        }
+    return false;
+}
+// `v` written as `like` is stored: an integer's bits stay an integer, a float keeps its sign.
+void set_like(float like, double v, float& out) {
+    uint32_t u;
+    std::memcpy(&u, &like, 4);
+    if (u >= 16 && u <= 65536) {
+        const uint32_t n = static_cast<uint32_t>(std::lround(v));
+        std::memcpy(&out, &n, 4);
+        return;
+    }
+    out = static_cast<float>(like < 0 ? -v : v);
 }
 bool is_buffer_value(double v) {
     const double a = std::fabs(v);
@@ -3592,6 +3633,27 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
                 ++i;
                 continue;
             }
+            double mx, my;
+            if (cls == 2 && eye_pair_map(src[i], src[i + 1], mx, my)) {
+                set_like(src[i], mx, cbScratch[i]);
+                set_like(src[i + 1], my, cbScratch[i + 1]);
+                changed += 2;
+                ++totals.cutPairsMapped;
+                ++i;
+                continue;
+            }
+        }
+        // The cut, the right eye: a UV transform of the eye in its target, (scale x, y) one of the targets' pairs then
+        // (offset x, 0) with offset x the right eye's start X1/BW (0.5: never mapped alone). UE's HZB build of the right
+        // eye read depth from the old right eye's place (x 2076 to the clamp), so the right eye's AO and reflections
+        // went dark (2026-11-25 analysis: the right-eye shades).
+        if (cutPhase && eye == 1 && (i & 3) == 2 && i + 1 < src.size() && src[i + 1] == 0 && eyeBuffer[0] > 0 &&
+            std::fabs(src[i] - eyes[1].eyeRectMin[0] / eyeBuffer[0]) <= 1e-6 && pair_class(src[i - 2], src[i - 1]) == 1) {
+            cbScratch[i] = static_cast<float>((focusW + gap_now()) / static_cast<double>(eyeBuffer[0]));
+            ++changed;
+            ++totals.cutPairsMapped;
+            ++i;
+            continue;
         }
         // The cut: a value that is both one of the targets' own and the eye's is the targets' when its float2 partner
         // is (2/BW beside 2/BH: the AO pass's inverse half-target size, read 1.66x too far when mapped, 2026-11-25).
