@@ -96,6 +96,24 @@ bool toneEyeVs = false, cutHeldOff = false;
 // x5; mapped, the focus area was darker with a falloff of its own extent (2026-11-25 analysis, dumps 1006/4053/7859).
 // On by default; Ctrl+Alt+6 back to mapping it (A/B).
 bool toneKeepBigVs = true;
+// Ctrl+Alt+7: the focus views' tone redraw reads a 1x1 white texture instead of each of the pass's inputs that has no
+// twin (static textures: the 1024x1024 BC t2 there, 2026-11-25 analysis: a mask stretched over the eye would make the
+// focus area's own falloff). Ctrl+Alt+8: the focus views' work all left out (the eyes alone in the headset): is the
+// road's black pop-in ACC's own?
+bool toneWhiteInputs = false, focusAllOff = false;
+ComPtr<ID3D11ShaderResourceView> whiteSrv;
+ID3D11ShaderResourceView* white_srv() {
+    if (!whiteSrv && device) {
+        const uint32_t px = 0xffffffffu;
+        const D3D11_TEXTURE2D_DESC d = {1, 1, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_IMMUTABLE,
+                                        D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        const D3D11_SUBRESOURCE_DATA init = {&px, 4, 4};
+        ComPtr<ID3D11Texture2D> t;
+        if (SUCCEEDED(device->CreateTexture2D(&d, &init, &t)))
+            device->CreateShaderResourceView(t.Get(), nullptr, &whiteSrv);
+    }
+    return whiteSrv.Get();
+}
 // The cut call being rewritten binds last frame's DLSS output (one of the two latest evaluations' outputs), and in
 // which slots (the trace's note).
 bool cutReadsLastOutput = false;
@@ -149,6 +167,7 @@ void ab_window_done() {
         abPendingSkip = abWindowSkip;
     }
 }
+double cutHookMs = 0;  // the cut's own hooks (before, after, dispatch), this 900-frame window
 struct ObserverClock {  // an observer's CPU time, into `into`
     double& into;
     double t0;
@@ -2838,6 +2857,8 @@ void build_value_map() {
             forms(valueMap.bufferPairs, std::ceil(bw / (1 << k)), std::ceil(bh / (1 << k)));
             forms(valueMap.eyePairs, halved(w, k), halved(h, k));
         }
+        std::sort(valueMap.bufferPairs.begin(), valueMap.bufferPairs.end());  // pair_class searches them by x
+        std::sort(valueMap.eyePairs.begin(), valueMap.eyePairs.end());
     }
     if (cutPhase) {
         for (const auto* v : {&all, &px})
@@ -2883,9 +2904,11 @@ int pair_class(float fx, float fy) {
     const double x = std::fabs(as_number(fx)), y = std::fabs(as_number(fy));
     if (!(x > 0) || !(y > 0))
         return 0;
-    const auto in = [&](const std::vector<std::array<double, 2>>& v) {
-        for (const auto& p : v)
-            if (std::fabs(x - p[0]) <= 1e-6 * p[0] && std::fabs(y - p[1]) <= 1e-6 * p[1])
+    const auto in = [&](const std::vector<std::array<double, 2>>& v) {  // sorted by x (build_value_map)
+        auto it = std::lower_bound(v.begin(), v.end(), x * (1 - 1e-6),
+                                   [](const std::array<double, 2>& p, double k) { return p[0] < k; });
+        for (; it != v.end() && (*it)[0] <= x * (1 + 1e-6); ++it)
+            if (std::fabs(y - (*it)[1]) <= 1e-6 * (*it)[1])
                 return true;
         return false;
     };
@@ -4541,6 +4564,17 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
     }
     if (!traces)
         swap_light_grid(srvs, srvTwin, kSrvSlots, e);
+    if (toneLike && toneWhiteInputs)
+        for (int i = 0; i < kSrvSlots; ++i)
+            if (srvs[i] && srvTwin[i] == srvs[i]) {
+                ComPtr<ID3D11Resource> r;
+                srvs[i]->GetResource(&r);
+                D3D11_RESOURCE_DIMENSION dim{};
+                r->GetType(&dim);
+                if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+                    if (ID3D11ShaderResourceView* w = white_srv())
+                        srvTwin[i] = w;
+            }
     D3D11_RECT oldSc[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
     UINT nSc = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
     context->RSGetScissorRects(&nSc, oldSc);
@@ -4631,6 +4665,23 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
     // every input of every candidate stalled ACC past the hang watch, 12:40)
     if (toneLike && dumpNow && toneDumped[e] != fs.frame) {
         toneDumped[e] = fs.frame;
+        for (int stage = 0; stage < 2; ++stage)
+            for (int i = 0; i < kSlots; ++i) {
+                ID3D11Buffer* b = stage == 0 ? vs[i] : ps[i];
+                const auto sh = b ? shadows.find(b) : shadows.end();
+                if (sh == shadows.end())
+                    continue;
+                std::string line;
+                char num[32];
+                for (size_t k = 0; k < sh->second.floats.size(); ++k) {
+                    std::snprintf(num, sizeof(num), "%s%.7g", k ? " " : "", sh->second.floats[k]);
+                    line += num;
+                }
+                simqvfr::logf("acc api focus: dump: tone pass eye %d %s%d (%zu floats, as ACC wrote them%s): %s", e,
+                              stage == 0 ? "VS" : "PS", i, sh->second.floats.size(),
+                              (stage == 0 ? vsF[i] : psF[i]) != b ? "; rewritten for the focus view" : "; bound as is",
+                              line.c_str());
+            }
         std::string list;
         for (int i = 0; i < kSrvSlots; ++i) {
             if (!srvs[i])
@@ -6650,6 +6701,8 @@ void new_frame_if_needed() {
                                           : 4;
         fs.abGroup = (f - 1200) % config.abFrames < 30 ? -1 : fs.abSkip;  // settling after a switch
     }
+    if (focusAllOff)
+        fs.abSkip = 4;  // Ctrl+Alt+8 (development)
     fs.abOff = fs.abSkip == 4;
     const bool shown = fs.abSkip == 0 || fs.abSkip == 9;  // the focus views drawn and pasted
     if (warmFrames > 0)
@@ -7158,6 +7211,7 @@ void on_draw_before(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT insta
     if (periphery_dlaa_in_eval())
         return;
     std::lock_guard guard(mutex);
+    ObserverClock cutClock(cutHookMs);
     new_frame_if_needed();
     if (trace_frame())
         cutNote = "cut no (off now)";
@@ -7197,7 +7251,10 @@ void on_draw_before(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT insta
     std::memcpy(c.vp, vps, sizeof(D3D11_VIEWPORT) * nVp);
     c.nSc = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
     context->RSGetScissorRects(&c.nSc, c.sc);
-    note_last_output(context, false);
+    if (!pair)
+        note_last_output(context, false);
+    else
+        cutReadsLastOutput = false;
     enter_cut();
     build_value_map();
     ID3D11Buffer* vsC[kSlots];
@@ -7266,6 +7323,7 @@ void on_draw_after_cut(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT, U
     if (!cutSaved.active)
         return;
     std::lock_guard guard(mutex);
+    ObserverClock cutClock(cutHookMs);
     restore_cut(context);
 }
 
@@ -7275,6 +7333,7 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
     if (periphery_dlaa_in_eval())
         return false;
     std::lock_guard guard(mutex);
+    ObserverClock cutClock(cutHookMs);
     if (!cut_now())
         return false;
     {
@@ -8073,18 +8132,20 @@ void api_focus_frame_end() {
         dumpKeyDown = down;
         // Ctrl+Alt+1 / 2 / 3: the AO resample, the reflections' resample, the filter from the unfiltered tracing image,
         // each flipped while looking (which of them carries an artefact).
-        static bool extraDown[3] = {false, false, false};
-        for (int k = 0; k < 3; ++k) {  // Ctrl+Alt+4, 5, 6 (above)
+        static bool extraDown[5] = {false, false, false, false, false};
+        for (int k = 0; k < 5; ++k) {  // Ctrl+Alt+4 to 8 (above)
             const bool held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
                               ((GetAsyncKeyState('4' + k) & 0x8000) || (GetAsyncKeyState(VK_NUMPAD4 + k) & 0x8000));
             if (held && !extraDown[k]) {
-                bool& v = k == 0 ? toneEyeVs : k == 1 ? cutHeldOff : toneKeepBigVs;
+                bool& v = k == 0 ? toneEyeVs : k == 1 ? cutHeldOff : k == 2 ? toneKeepBigVs : k == 3 ? toneWhiteInputs : focusAllOff;
                 v = !v;
                 simqvfr::logf("acc api focus: switch %d (frame %llu): %s %s", 4 + k,
                               static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)),
                               k == 0 ? "the tone pass's vertex parameters as ACC wrote them:"
                               : k == 1 ? "the cut held off:"
-                                       : "the tone pass's large vertex buffer as ACC wrote it:",
+                              : k == 2 ? "the tone pass's large vertex buffer as ACC wrote it:"
+                              : k == 3 ? "the focus tone redraw's untwinned inputs white:"
+                                       : "the focus views' work all left out:",
                               v ? "ON" : "off");
                 const int tone = v ? 1320 : 440;
                 std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
@@ -8154,12 +8215,13 @@ void api_focus_frame_end() {
         log_vram("now");
         if (cutDraws || cutDispatches)
             simqvfr::logf("acc api focus: the cut (%dx%d): %llu draws and %llu dispatches of ACC's drawn in the eyes' corner "
-                          "over %u frames; since the start %llu ambiguous values kept as the targets' (their partner "
-                          "was), %llu last-frame rules kept",
-                          cutW, cutH, cutDraws, cutDispatches, windowFrames,
+                          "over %u frames, the cut's own hooks %.3f ms a frame; since the start %llu ambiguous values "
+                          "kept as the targets' (their partner was), %llu last-frame rules kept",
+                          cutW, cutH, cutDraws, cutDispatches, windowFrames, cutHookMs / std::max<double>(1, windowFrames),
                           static_cast<unsigned long long>(totals.cutBufferKept),
                           static_cast<unsigned long long>(totals.cutRulesKept));
         cutDraws = cutDispatches = 0;
+        cutHookMs = 0;
         const double n = static_cast<double>(windowFrames);
         simqvfr::logf("acc api focus: %llu frames: per frame %.1f prepass, %.1f base pass, %.1f velocity and %.1f "
                       "translucency draws drawn again (%.3f ms CPU), %.1f screen inputs read from twins; not drawn: %llu without a View twin, %llu without a target "
