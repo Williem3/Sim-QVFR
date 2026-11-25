@@ -339,6 +339,11 @@ int effective_focus_scale() {
 }
 // ACC's own DLSS has evaluated in this frame (periphery_dlaa.h): its post chain follows.
 bool acc_dlss_now() { return periphery_dlaa_sequence() != accEvalSeen; }
+// Eye e's own DLSS evaluated this frame: ACC runs each eye's motion vectors, DLSS and post chain in turn, so the right
+// eye's motion vectors come after the left eye's DLSS (2026-11-25 08:35 trace: drawn full size into the cut's eyes,
+// the right eye smeared and went black).
+uint64_t accEyeSeen[2] = {0, 0};
+bool acc_dlss_done(int e) { return periphery_dlaa_eye_sequence(e) != accEyeSeen[e ? 1 : 0]; }
 int out_x0(int e) { return e == 0 ? 0 : outW + 2; }
 int out_pair_width() { return 2 * outW + 2; }
 // The gaze (R1 step 7): as last handed over at xrLocateViews (another thread: under `mutex`), and this frame's copy,
@@ -3236,8 +3241,11 @@ unsigned long long cutDraws = 0, cutDispatches = 0, cutSkipped = 0;
 int gap_now() { return cutPhase ? cutGap : kGap; }
 bool cut_now() {
     return config.composed && cutScale < 0.999 && cutW > 16 && cutH > 16 && eyes[0].valid && eyes[1].valid &&
-           eyeBuffer[0] > 0 && accDlssRunning && !acc_dlss_now() && !postPhase && !cutSuppressed;
+           eyeBuffer[0] > 0 && accDlssRunning && !postPhase && !cutSuppressed &&
+           !(acc_dlss_done(0) && acc_dlss_done(1));
 }
+// The cut for one eye's pass (-1: a two-eye draw): until that eye's own DLSS (both eyes': until the first).
+bool cut_for(int e) { return e < 0 ? !acc_dlss_now() : !acc_dlss_done(e); }
 void enter_cut() {
     cutSet.w = cutW;
     cutSet.h = cutH;
@@ -6308,6 +6316,8 @@ void new_frame_if_needed() {
         const uint64_t seq = periphery_dlaa_sequence();
         accDlssRunning = seq != accEvalSeen;
         accEvalSeen = seq;
+        accEyeSeen[0] = periphery_dlaa_eye_sequence(0);
+        accEyeSeen[1] = periphery_dlaa_eye_sequence(1);
         focusPreset = wantPreset;  // (the observers hold `mutex`)
         if (wantScale != lastAskedScale) {
             lastAskedScale = wantScale;
@@ -6897,6 +6907,11 @@ void on_draw_before(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT insta
                       std::fabs(vps[0].TopLeftY) < 0.5f && eyes[1].valid &&
                       std::fabs(vps[0].Width - (eyes[1].eyeRectMin[0] + eyes[1].eyeSize[0])) < 0.5f &&
                       std::fabs(vps[0].Height - eyes[0].eyeSize[1]) < 0.5f;
+    if ((e >= 0 || pair) && !cut_for(pair ? -1 : e)) {
+        if (trace_frame())
+            cutNote = "cut no (that eye's DLSS ran)";
+        return;
+    }
     if (e < 0 && !pair) {
         if (trace_frame()) {
             char t[120];
@@ -7006,10 +7021,22 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
             }
         }
     }
-    if (e < 0) {
+    if (e < 0) {  // UE's HZB builds bind no View: the eye from what they read and their parameters (hzb_eye)
+        ID3D11ShaderResourceView* srvs[32] = {};
+        ID3D11UnorderedAccessView* uavs[8] = {};
+        context->CSGetShaderResources(0, 32, srvs);
+        context->CSGetUnorderedAccessViews(0, 8, uavs);
+        e = hzb_eye(c.cs, srvs, 32, uavs, 8);
+        release_all(reinterpret_cast<ID3D11View* const*>(srvs), 32);
+        release_all(reinterpret_cast<ID3D11View* const*>(uavs), 8);
+        if (e >= 0 && trace_frame())
+            census.text += "    > an HZB build of eye " + std::to_string(e) + "
+";
+    }
+    if (e < 0 || !cut_for(e)) {
         release_buffers(c.cs, kSlots);
         if (trace_frame())
-            census.text += "    > cut no (no eye-size View bound)\n";
+            census.text += e < 0 ? "    > cut no (no eye-size View bound)\n" : "    > cut no (that eye's DLSS ran)\n";
         return false;
     }
     enter_cut();

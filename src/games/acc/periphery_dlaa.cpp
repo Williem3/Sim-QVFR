@@ -29,6 +29,7 @@ std::atomic<unsigned> lastTarget[2], lastRender[2];
 thread_local int ownDepth = 0;
 thread_local int evalDepth = 0;
 std::atomic<uint64_t> sequenceNow{0};
+std::atomic<uint64_t> eyeSequence[2] = {0, 0};
 std::atomic<unsigned> featureOut[2];  // the last feature ACC made: its output size
 SRWLOCK evalLock = SRWLOCK_INIT;
 PeripheryDlaaEval lastEval, prevEval;
@@ -39,6 +40,7 @@ PeripheryDlaaOwnScope::PeripheryDlaaOwnScope() { ++ownDepth; }
 PeripheryDlaaOwnScope::~PeripheryDlaaOwnScope() { --ownDepth; }
 
 uint64_t periphery_dlaa_sequence() { return sequenceNow.load(std::memory_order_relaxed); }
+uint64_t periphery_dlaa_eye_sequence(int eye) { return eyeSequence[eye ? 1 : 0].load(std::memory_order_relaxed); }
 bool periphery_dlaa_in_eval() { return evalDepth > 0; }
 
 namespace {
@@ -427,6 +429,7 @@ NVSDK_NGX_Result evaluateHook(ID3D11DeviceContext* c, const NVSDK_NGX_Handle* h,
             recentOutputs[recentNext++ % 16] = out;
         ReleaseSRWLockExclusive(&evalLock);
         sequenceNow.store(e.sequence, std::memory_order_relaxed);
+        eyeSequence[e.colourBase[0] > 0 ? 1 : 0].store(e.sequence, std::memory_order_relaxed);
         if (e.sequence <= 8 || e.sequence % 1800 == 0)
             simqvfr::logf("acc periphery dlaa: ACC's DLSS evaluation %llu: colour %p %ux%u (render region %ux%u at %u,%u) -> "
                           "output %p %ux%u at %u,%u",

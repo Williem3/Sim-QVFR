@@ -40,6 +40,8 @@ PeripheryDlaaEval periphery_dlaa_last_eval();
 // The two latest evaluations, older first (one per eye a frame): `two[i].sequence` 0 where none.
 void periphery_dlaa_last_two(PeripheryDlaaEval (&two)[2]);
 uint64_t periphery_dlaa_sequence();  // the same count, cheaply
+// The count at eye `eye`'s latest evaluation (0 left: its colour subrect at x 0; 1 right), 0 before any.
+uint64_t periphery_dlaa_eye_sequence(int eye);
 // R2's cut (api_focus.h api_focus_set_cut): ACC's eyes drawn at `w` x `h` in their targets' corner, the right eye's at x
 // `rightX`: its evaluations then read that region (render subrect and input bases rewritten). w 0: as ACC set them.
 void periphery_dlaa_set_cut(unsigned w, unsigned h, unsigned rightX);
