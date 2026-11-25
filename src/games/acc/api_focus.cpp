@@ -141,6 +141,45 @@ ComPtr<ID3D11Texture2D> maskGameNow, maskTwinNow;
 // colour right after the last light draw (copied into afterLights, kept by the ring).
 uint64_t noteLights = 0, note36 = 0, note36Box = 0, noteMaskClear = 0, noteLightCbs = 0;
 ComPtr<ID3D11Texture2D> afterLights, afterLightsNow;
+// The two-eye depth-only draws (counted as prepass) of this frame and the last, by what they are: on the frames where
+// the focus views lose their direct light their count jumps by 25-60 (2026-11-25 rings 2206, 3133); the extra ones are
+// logged with their state (development builds, the first 6 jumps).
+struct PrepassSig {
+    const void* vs;
+    const void* ps;
+    UINT count, instances;
+    UINT depthWrite, depthFunc, stencil, stencilRef, writeMask, targets;
+    bool operator<(const PrepassSig& o) const {
+        return std::tie(vs, ps, count, instances, depthWrite, depthFunc, stencil, stencilRef, writeMask, targets) <
+               std::tie(o.vs, o.ps, o.count, o.instances, o.depthWrite, o.depthFunc, o.stencil, o.stencilRef, o.writeMask,
+                        o.targets);
+    }
+    bool operator==(const PrepassSig& o) const { return !(*this < o) && !(o < *this); }
+};
+std::vector<PrepassSig> prepassNow, prepassLast;
+unsigned prepassJumpsLogged = 0;
+void note_prepass_frame(uint64_t frameNo) {
+    std::sort(prepassNow.begin(), prepassNow.end());
+    if (!prepassLast.empty() && prepassNow.size() > prepassLast.size() + 25 && prepassJumpsLogged < 6) {
+        ++prepassJumpsLogged;
+        std::vector<PrepassSig> extra;
+        std::set_difference(prepassNow.begin(), prepassNow.end(), prepassLast.begin(), prepassLast.end(),
+                            std::back_inserter(extra));
+        std::string t;
+        char one[200];
+        for (size_t k = 0; k < extra.size() && k < 80; ++k) {
+            const PrepassSig& g = extra[k];
+            std::snprintf(one, sizeof(one), "\n  vs %p ps %p %u x%u depth write %u func %u stencil %u ref %u colour mask %u targets %u",
+                          g.vs, g.ps, g.count, g.instances, g.depthWrite, g.depthFunc, g.stencil, g.stencilRef, g.writeMask,
+                          g.targets);
+            t += one;
+        }
+        simqvfr::logf("acc api focus: frame %llu: %zu two-eye depth-only draws against %zu the frame before; %zu not in it:%s",
+                      static_cast<unsigned long long>(frameNo), prepassNow.size(), prepassLast.size(), extra.size(), t.c_str());
+    }
+    prepassLast.swap(prepassNow);
+    prepassNow.clear();
+}
 double frameNoteLast = 0;
 void print_frame_notes() {
     if (frameNoteCount > 0) {
@@ -7982,6 +8021,44 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         ++totals.translucentReissued;
     } else {
         ++fs.prepass;
+        if constexpr (simqvfr::kDevBuild) {
+            PrepassSig g{};
+            ID3D11VertexShader* vsh = nullptr;
+            ID3D11PixelShader* psh = nullptr;
+            context->VSGetShader(&vsh, nullptr, nullptr);
+            context->PSGetShader(&psh, nullptr, nullptr);
+            g.vs = vsh;
+            g.ps = psh;
+            if (vsh) vsh->Release();
+            if (psh) psh->Release();
+            g.count = call.count;
+            g.instances = call.instances;
+            ID3D11DepthStencilState* dss = nullptr;
+            UINT ref = 0;
+            context->OMGetDepthStencilState(&dss, &ref);
+            if (dss) {
+                D3D11_DEPTH_STENCIL_DESC dd{};
+                dss->GetDesc(&dd);
+                g.depthWrite = dd.DepthEnable ? static_cast<UINT>(dd.DepthWriteMask) : 9;
+                g.depthFunc = static_cast<UINT>(dd.DepthFunc);
+                g.stencil = dd.StencilEnable ? 1 : 0;
+                dss->Release();
+            }
+            g.stencilRef = ref;
+            ID3D11BlendState* bs = nullptr;
+            FLOAT bf[4];
+            UINT sm = 0;
+            context->OMGetBlendState(&bs, bf, &sm);
+            g.writeMask = 15;
+            if (bs) {
+                D3D11_BLEND_DESC bd{};
+                bs->GetDesc(&bd);
+                g.writeMask = bd.RenderTarget[0].RenderTargetWriteMask;
+                bs->Release();
+            }
+            g.targets = static_cast<UINT>(rtTop);
+            prepassNow.push_back(g);
+        }
     }
     // What the gates compare: this frame's eye depth and GBuffer and their twins.
     if (prepassDraw || !eyeDepth) {
@@ -8263,7 +8340,7 @@ cbuffer P : register(b0) { uint4 SizeSlice; };
 }
 void ring_write_one(int k);
 void ring_write() {
-    for (int k = 0; k < 3; ++k)
+    for (int k = 0; k < 4; ++k)
         ring_write_one(k);
 }
 void ring_write_one(int k) {
@@ -8521,6 +8598,7 @@ void api_focus_frame_end() {
         noteLights = note36 = note36Box = noteMaskClear = noteLightCbs = 0;
         frameNoteSeq = seq;
         frameNoteLast = now;
+        note_prepass_frame(fs.frame);
     }
     if constexpr (simqvfr::kDevBuild) {  // a diagnostic hotkey: never in a player's build (dev_build.h)
         const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
