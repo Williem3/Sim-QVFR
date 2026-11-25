@@ -75,18 +75,25 @@ against the SDK. The stable releases (1.2.x and on) don't change.
      and accent colour, and on its Game tab "Mod by <author>, v<version>" with the mod's source / support link and
      its settings.
    - **Developer mode.** Local and explicit, never online, never in a stable build, always shown as on: a build
-     folder trusted so each rebuild needn't be approved again, and Detailed logs for that mod's game. Not built yet.
+     folder trusted so each rebuild needn't be approved again. Built (feature/mod-dev-mode): `[mods] developer_mode=1`
+     and `developer_folder=<a folder of mod folders>` in sim-qvfr.ini (mod_trust.h `developer_folder`); compiled into
+     nightly builds only (`SIM_QVFR_NIGHTLY`); the core lists the games of the mods there and loads them from there,
+     offline only whatever their signature or Allow online, labelled third-party ("from the developer folder"); the
+     launcher's Mods screen says "Developer mode is on" and lists them under Developer folder, with no Approve, Allow
+     online or Remove for them. Detailed logs stay the player's own switch.
    - **SDK self-test.** Each nightly package builds `examples/hello` from its own SDK zip, outside the repository, so
-     the zip is proven to be all an author needs. Not built yet.
+     the zip is proven to be all an author needs. Built: package.ps1 -Nightly refuses the package when it doesn't.
    - **A crash in a mod is its author's.** The core makes that plain and limits it: the crash report and report
      bundle name the module that faulted (the mod's DLL or ours) and the mod's id, version, author and source link,
      and the launcher sends players to that author; the core's calls into a mod's table are guarded, a fault logs
      "<mod> faulted in <entry>" and turns that mod off for the session; after two crashes in a row with a community
      mod loaded the launcher offers one launch without it. A crash in the core, or caused by a host entry, stays
      ours, so the report keeps the two apart. Not built yet.
-   - **Debug symbols.** Each nightly ships `sqvfr-symbols-<version>.zip` beside the package: the PDBs of the layer, the
-     launcher and our own mods (public symbols, no source paths of the build machine), so an author's debugger or a
-     crash dump names our frames and shows when a bug is in the core.
+   - **Debug symbols.** Each nightly's SDK zip carries `symbols\` (built): stripped PDBs (public symbols and frame data)
+     of the layer, the launcher and our own mods, at each binary's path in the package, so an author's debugger or a
+     crash dump names our frames and shows when a bug is in the core. The package builds on a drive letter of its own
+     (subst), so the PDBs name no folder of the build machine's user; sdk/README.md "When it crashes" says how to use
+     them.
 
 Layout on disk:
 
