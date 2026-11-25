@@ -6875,13 +6875,32 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
     context1->CSSetConstantBuffers1(0, kSlots, csC, c.csFirst, c.csNum);
     c.compute = true;
     c.active = true;
+    // Groups over the eye's pixels (or its half, quarter: UE's lower levels) in tiles of 4 to 64 a side, each axis its
+    // own (the exposure histogram: 13x20 groups of 64x32 over the half-size eye, 2026-11-24 17:08 census): cut to the
+    // cut's share, one more each way.
     UINT gx = x, gy = y;
-    const double ew = eyes[e].eyeSize[0], eh = eyes[e].eyeSize[1];
-    for (const UINT g : {4u, 8u, 16u, 32u}) {
+    const bool tiles64 = z == 1;  // (UE's fog volumes, 3D dispatches over 64-pixel tiles, keep their own rule)
+    for (const UINT g : {4u, 8u, 16u, 32u}) {  // the rule before 2026-11-24 17:08, every dispatch
+        const double ew = eyes[e].eyeSize[0], eh = eyes[e].eyeSize[1];
         if (x == static_cast<UINT>(std::ceil(ew / g)) && y == static_cast<UINT>(std::ceil(eh / g))) {
             gx = std::min(x, static_cast<UINT>(std::ceil(cutW / static_cast<double>(g))) + 1);
             gy = std::min(y, static_cast<UINT>(std::ceil(cutH / static_cast<double>(g))) + 1);
             break;
+        }
+    }
+    for (int level = 0; level <= 2 && tiles64 && gx == x && gy == y; ++level) {
+        const double ew = halved(eyes[e].eyeSize[0], level), eh = halved(eyes[e].eyeSize[1], level);
+        const double cw = halved(cutW, level), ch = halved(cutH, level);
+        UINT tx = 0, ty = 0;
+        for (const UINT g : {4u, 8u, 16u, 32u, 64u}) {
+            if (!tx && x == static_cast<UINT>(std::ceil(ew / g)))
+                tx = g;
+            if (!ty && y == static_cast<UINT>(std::ceil(eh / g)))
+                ty = g;
+        }
+        if (tx && ty && x > 1 && y > 1) {
+            gx = std::min(x, static_cast<UINT>(std::ceil(cw / tx)) + 1);
+            gy = std::min(y, static_cast<UINT>(std::ceil(ch / ty)) + 1);
         }
     }
     ++cutDispatches;

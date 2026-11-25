@@ -39,7 +39,7 @@ bool periphery_dlaa_in_eval() { return evalDepth > 0; }
 
 namespace {
 std::atomic<unsigned> cutW{0}, cutH{0}, cutRightX{0};
-std::atomic<unsigned> cutLogged{0}, cutMvLogged{0};
+std::atomic<unsigned> cutLogged{0}, cutMvLogged{0}, cutBasesLogged{0};
 std::atomic<unsigned> cutResetKey[2] = {0, 0};  // each eye's cut size at its last evaluation (a change resets DLSS)
 }  // namespace
 void periphery_dlaa_set_cut(unsigned w, unsigned h, unsigned rightX) {
@@ -310,11 +310,22 @@ NVSDK_NGX_Result evaluateHook(ID3D11DeviceContext* c, const NVSDK_NGX_Handle* h,
                           pixelScaled ? ", scaled to the cut" : " (not in pixels: kept)");
         b->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, w);
         b->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, h);
-        if (right) {
+        if (right) {  // each input moved only where ACC had it at the right eye's x (its motion vectors: a texture
+                      // of the eye's own size at 0,0, 2026-11-24 17:08 census)
             const unsigned x = cutRightX.load();
+            const unsigned depthX = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X);
+            const unsigned mvX = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X);
+            const unsigned colourX = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X);
             b->Set(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X, x);
-            b->Set(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, x);
-            b->Set(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X, x);
+            if (depthX > 0)
+                b->Set(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, x);
+            if (mvX > 0)
+                b->Set(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X, x);
+            if (cutBasesLogged.fetch_add(1) < 2)
+                simqvfr::logf("acc periphery dlaa: the cut: the right eye's inputs at colour %u, depth %u, motion vectors %u "
+                              "(ACC's); colour%s%s moved to %u",
+                              colourX, depthX, mvX,
+                              depthX > 0 ? ", depth" : "", mvX > 0 ? ", motion vectors" : "", x);
         }
         if (cutLogged.fetch_add(1) < 4)
             simqvfr::logf("acc periphery dlaa: the cut: ACC's DLSS for the %s eye reads %ux%u%s", right ? "right" : "left", w,
