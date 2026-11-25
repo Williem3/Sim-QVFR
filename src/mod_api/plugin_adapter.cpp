@@ -69,6 +69,8 @@ std::unique_ptr<PluginAdapter> PluginAdapter::load(const games::GameInfo* game, 
     return adapter;
 }
 
+PluginAdapter::~PluginAdapter() { clear_current_guard(guard_.get()); }
+
 template <class Fn> GuardedEntry<Fn> PluginAdapter::entry(Fn SqvfrMod::* field, const char* name) const {
     // The entry's offset in the table, from the member pointer (tables are standard layout).
     const auto offset =

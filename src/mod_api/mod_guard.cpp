@@ -25,6 +25,10 @@ std::string narrow(const std::wstring& w) {
 
 ModGuard* current_guard() { return currentGuard.load(); }
 void set_current_guard(ModGuard* guard) { currentGuard.store(guard); }
+void clear_current_guard(ModGuard* guard) {
+    ModGuard* expected = guard;
+    currentGuard.compare_exchange_strong(expected, nullptr);
+}
 
 bool stops_fault(uint32_t code) {
     switch (code) {

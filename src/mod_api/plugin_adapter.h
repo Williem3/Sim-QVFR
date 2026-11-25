@@ -26,6 +26,9 @@ public:
     static std::unique_ptr<PluginAdapter> load(const games::GameInfo* game, SqvfrModEntry entry, std::string& why,
                                                const std::string& modId = {});
 
+    // The host table's callbacks stop naming its guard (mod_guard.h current_guard) once it is gone.
+    ~PluginAdapter() override;
+
     const games::GameInfo* info() const override { return game_; }
     bool has_qvfr() const override;
     void views_offered(uint32_t width, uint32_t height) override;

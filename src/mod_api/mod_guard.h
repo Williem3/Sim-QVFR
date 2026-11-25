@@ -30,6 +30,8 @@ struct ModGuard {
 // The guard of the mod the host table's callbacks belong to: the last mod loaded (one game, so one mod, a process).
 ModGuard* current_guard();
 void set_current_guard(ModGuard* guard);
+// Clears it if it is still `guard` (its mod's adapter going away).
+void clear_current_guard(ModGuard* guard);
 
 // What the filter kept of a fault.
 struct ModFault {
