@@ -87,12 +87,10 @@ bool postPhase = false;                  // ACC's post chain's twins swapped in 
 // size, into the top left of ACC's own targets laid out as the focus pair is (eye 1 at cutW + 2), up to ACC's DLSS,
 // which upscales them to their output. cutPhase: the cut's set swapped in around one of ACC's own draws.
 bool cutPhase = false;
-// Screen-to-UV rules seen in the right eye's passes (rule_key of scale x, y): each eye at its origin, or the pair's.
-std::unordered_set<uint64_t> perEyeRules, pairRules;
-uint64_t ruleKnowledge = 0;
-uint64_t rule_key(float sx, float sy) {
-    return (static_cast<uint64_t>(std::llround(sx * 1e6)) << 32) ^ static_cast<uint64_t>(std::llround(-sy * 1e6));
-}
+// The cut call being rewritten binds last frame's DLSS output (one of the two latest evaluations' outputs), and in
+// which slots (the trace's note).
+bool cutReadsLastOutput = false;
+std::string cutOutputSlots;
 double wantCut = 1;     // the live periphery against the launch one (api_focus_set_cut: any thread, under `mutex`)
 double cutScale = 1;    // as taken at a frame's start
 // The cut lays its eyes out as ACC does: the right eye cutGap past the left's end, ACC's own gap (0 when the eye pair
@@ -3494,7 +3492,7 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
     const std::vector<float>& src = s->second.floats;
     const uint64_t key = hash_words(src.data(), src.size() * 4,
                                     (static_cast<uint64_t>(eye + 2) << 48) ^ valueMap.stamp ^
-                                        (cutPhase ? (ruleKnowledge + 1) * 0x5bd1e995ull : 0) ^
+                                        (cutPhase && cutReadsLastOutput ? 0x5bd1e995ull << 20 : 0) ^
                                         (static_cast<uint64_t>(toClipAt + 1) * 0x9E3779B97F4A7C15ull) ^
                                         (static_cast<uint64_t>(fromSvAt + 1) * 0xC2B2AE3D27D4EB4Full) ^
                                         (static_cast<uint64_t>(rectAt + 1) * 0x165667B19E3779F9ull));
@@ -3548,23 +3546,18 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
         if ((eye == 0 || eye == 1) && f > 0 && f < 8 && i + 3 < cbScratch.size()) {
             const float sy = cbScratch[i + 1], ox = cbScratch[i + 2], oy = cbScratch[i + 3];
             double known;
-            // Screen-to-UV rules (scale x, -scale y, offset x, offset y = scale): the right eye's tells which texture
-            // a rule addresses. Its offset x equal to its scale: each eye at its own origin (ACC's DLSS output, last
-            // frame's image, full size); larger: the eye pair's own target (the right eye at its x). Learnt from the
-            // right eye, the cut leaves the first kind as ACC wrote it for both eyes (the reflections fetched from 60%
-            // of their place, 2026-11-25 analysis); the left eye's alone can't tell them apart.
-            if (sy < 0 && sy > -8 && std::fabs(oy + sy) <= 1e-6f * -sy) {
-                const uint64_t key = rule_key(f, sy);
-                if (eye == 1) {
-                    auto& set = std::fabs(ox - f) <= 1e-6f * f ? perEyeRules : pairRules;
-                    if (set.insert(key).second)
-                        ++ruleKnowledge;
-                }
-                if (cutPhase && std::fabs(ox - f) <= 1e-6f * f && perEyeRules.count(key) && !pairRules.count(key)) {
-                    ++totals.cutRulesKept;
-                    i += 3;
-                    continue;
-                }
+            // The cut, a call that binds last frame's DLSS output (full size, each eye at its origin of a target the
+            // pair's size): a screen-to-UV rule of the full eye over that size (W/2BW, H/2BH, offset = scale) is that
+            // texture's and stays as ACC wrote it (the reflections fetched from 60% of their place, 2026-11-25
+            // analysis). Values alone can't tell it from the left eye's rule into the pair's own targets (the same
+            // numbers), nor HZB rules (their own form, mapped): the bound texture decides.
+            if (cutPhase && cutReadsLastOutput && sy < 0 && std::fabs(ox - f) <= 1e-6f * f &&
+                std::fabs(oy + sy) <= 1e-6f * -sy && eyeBuffer[0] > 0 &&
+                std::fabs(f - eyes[0].eyeSize[0] / (2.0 * eyeBuffer[0])) <= 1e-5 * f &&
+                std::fabs(-sy - eyes[0].eyeSize[1] / (2.0 * eyeBuffer[1])) <= 1e-5 * -sy) {
+                ++totals.cutRulesKept;
+                i += 3;
+                continue;
             }
             if (sy < 0 && sy > -8 && std::fabs(ox - f) <= 1e-6f * f && std::fabs(oy + sy) <= 1e-6f * -sy &&
                 !map_value(valueMap.entries, f, known, 2e-6) && !map_value(valueMap.entries, sy, known, 2e-6)) {
@@ -6995,6 +6988,30 @@ struct CutSaved {
 unsigned cutLogged = 0;
 
 // The cut's viewport for a game viewport of eye `e` at `level` (or the two-eye pair's when e < 0).
+// Whether the call about to be cut binds last frame's DLSS output (the two latest evaluations' outputs: before this
+// frame's DLSS, the last frame's), and in which slots.
+void note_last_output(ID3D11DeviceContext* context, bool compute) {
+    PeripheryDlaaEval two[2];
+    periphery_dlaa_last_two(two);
+    ID3D11ShaderResourceView* srvs[32] = {};
+    if (compute)
+        context->CSGetShaderResources(0, 32, srvs);
+    else
+        context->PSGetShaderResources(0, 32, srvs);
+    cutReadsLastOutput = false;
+    cutOutputSlots.clear();
+    for (int i = 0; i < 32; ++i)
+        if (srvs[i]) {
+            ComPtr<ID3D11Resource> r;
+            srvs[i]->GetResource(&r);
+            if (r.Get() && (r.Get() == two[0].output || r.Get() == two[1].output)) {
+                cutReadsLastOutput = true;
+                cutOutputSlots += " t" + std::to_string(i);
+            }
+            srvs[i]->Release();
+        }
+}
+
 D3D11_VIEWPORT cut_viewport(const D3D11_VIEWPORT& game, int e, int level) {
     D3D11_VIEWPORT v = game;
     if (e < 0) {
@@ -7054,6 +7071,7 @@ void on_draw_before(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT insta
     std::memcpy(c.vp, vps, sizeof(D3D11_VIEWPORT) * nVp);
     c.nSc = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
     context->RSGetScissorRects(&c.nSc, c.sc);
+    note_last_output(context, false);
     enter_cut();
     build_value_map();
     ID3D11Buffer* vsC[kSlots];
@@ -7088,6 +7106,8 @@ void on_draw_before(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT insta
         std::snprintf(t, sizeof(t), "cut %s level %d -> %g,%g %gx%g (%u viewports)", pair ? "pair" : e == 0 ? "eye 0" : "eye 1",
                       level, cv[0].TopLeftX, cv[0].TopLeftY, cv[0].Width, cv[0].Height, nVp);
         cutNote = t;
+        if (cutReadsLastOutput)
+            cutNote += "; reads last frame's DLSS output at" + cutOutputSlots;
     }
     if (cutLogged < 3) {
         ++cutLogged;
@@ -7184,6 +7204,7 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
             census.text += e < 0 ? "    > cut no (no eye-size View bound)\n" : "    > cut no (that eye's DLSS ran)\n";
         return false;
     }
+    note_last_output(context, true);
     enter_cut();
     build_value_map();
     ID3D11Buffer* csC[kSlots];
@@ -7223,7 +7244,9 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
     ++cutDispatches;
     if (trace_frame()) {
         char t[120];
-        std::snprintf(t, sizeof(t), "    > cut eye %d: groups %ux%ux%u -> %ux%ux%u\n", e, x, y, z, gx, gy, z);
+        std::snprintf(t, sizeof(t), "    > cut eye %d: groups %ux%ux%u -> %ux%ux%u%s%s\n", e, x, y, z, gx, gy, z,
+                      cutReadsLastOutput ? "; reads last frame's DLSS output at" : "",
+                      cutReadsLastOutput ? cutOutputSlots.c_str() : "");
         census.text += t;
     }
     context->Dispatch(gx, gy, z);
