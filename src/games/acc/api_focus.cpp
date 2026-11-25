@@ -7084,7 +7084,10 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
             // first in a frame, it made eye 0's focus box and gate wrong in most gates (2026-11-15 09:32).
             if (std::fabs(bufferSize[0] - static_cast<float>(depthDesc.Width)) > 0.5f ||
                 std::fabs(bufferSize[1] - static_cast<float>(depthDesc.Height)) > 0.5f ||
-                std::fabs(2 * viewWidth + kGap - bufferSize[0]) > 4.5f || bufferSize[1] - viewHeight > 8.5f ||
+                // (UE's targets can be wider than the pair: at a low periphery, eyes 778 wide, they were 2048 on track,
+                // the planar reflection's width, and no focus views were drawn: 2026-11-24 17:14)
+                2 * viewWidth + kGap > bufferSize[0] + 4.5f ||
+                (bufferSize[0] - (2 * viewWidth + kGap) > 4.5f && bufferSize[0] > 2048.5f) || bufferSize[1] - viewHeight > 8.5f ||
                 viewHeight > bufferSize[1] + 0.5f) {
                 ++otherViews;
                 continue;
