@@ -119,7 +119,7 @@ bool focusComposeOff = false;
 // intermittent, so the press after seeing it shows the frames before.
 struct FrameNote {
     uint64_t frame = 0, prepass = 0, base = 0, eyeDraws = 0, eyeDispatches = 0, dlssEvals = 0, gameDraws = 0,
-             gamePairDraws = 0;
+             gamePairDraws = 0, batched = 0, fallback = 0, noView = 0, noTwin = 0, otherDepth = 0;
     bool tone0 = false, tone1 = false, dlaa = false, record = false;
     double ms = 0;
 };
@@ -128,21 +128,27 @@ uint64_t frameNoteCount = 0, frameNoteSeq = 0;
 // ACC's own draws this frame, counted before anything of ours (all of them, and the two-eye ones), whether or not
 // the focus views' work runs: the baseline for the road pop-in (flapping draw counts with our work on?).
 uint64_t gameDrawsNow = 0, gamePairDrawsNow = 0;
+// The focus views' side of each frame (the road's black pieces are in the focus views only, 2026-11-25): two-eye draws
+// recorded for them, drawn directly (fallback), and left out (no View twin, no target twin, another depth target).
+uint64_t noteBatched = 0, noteFallback = 0, noteNoView = 0, noteNoTwin = 0, noteOtherDepth = 0;
 double frameNoteLast = 0;
 void print_frame_notes() {
     if (frameNoteCount > 0) {
             std::string t = "# frame prepass base per-eye-draws dispatches dlss-evals tone0 tone1 dlaa record ms "
-                            "acc-draws acc-two-eye-draws";
-            char one[160];
+                            "acc-draws acc-two-eye-draws focus-two-eye-recorded focus-fallback skipped-no-view "
+                            "skipped-no-twin other-depth";
+            char one[220];
             const uint64_t count = std::min<uint64_t>(frameNoteCount, 240);
             for (uint64_t k = frameNoteCount - count; k < frameNoteCount; ++k) {
                 const FrameNote& m = frameNotes[k % 240];
-                std::snprintf(one, sizeof(one), "\n%llu %llu %llu %llu %llu %llu %d %d %d %d %.1f %llu %llu",
+                std::snprintf(one, sizeof(one), "\n%llu %llu %llu %llu %llu %llu %d %d %d %d %.1f %llu %llu %llu %llu %llu %llu %llu",
                               static_cast<unsigned long long>(m.frame), static_cast<unsigned long long>(m.prepass),
                               static_cast<unsigned long long>(m.base), static_cast<unsigned long long>(m.eyeDraws),
                               static_cast<unsigned long long>(m.eyeDispatches), static_cast<unsigned long long>(m.dlssEvals),
                               m.tone0, m.tone1, m.dlaa, m.record, m.ms, static_cast<unsigned long long>(m.gameDraws),
-                              static_cast<unsigned long long>(m.gamePairDraws));
+                              static_cast<unsigned long long>(m.gamePairDraws), static_cast<unsigned long long>(m.batched),
+                              static_cast<unsigned long long>(m.fallback), static_cast<unsigned long long>(m.noView),
+                              static_cast<unsigned long long>(m.noTwin), static_cast<unsigned long long>(m.otherDepth));
                 t += one;
             }
             const FrameNote& last = frameNotes[(frameNoteCount - 1) % 240];
@@ -7034,6 +7040,7 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
         }
     if (hs || ds || gs || nVs || nPs || uav || !vsh) {
         ++windowBatchFallback;
+        ++noteFallback;
         return false;
     }
     // The game's targets: the list holds draws for one set (executed when they change).
@@ -7232,6 +7239,7 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
         dc->DrawInstanced(call.count, call.instances, call.start, call.startInstance);
     ++batch.draws;
     ++windowBatched;
+    ++noteBatched;
     ++totals.batchedDraws;
     return true;
 }
@@ -7778,8 +7786,10 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     if (!views || otherViews) {
         if (otherViews) {
             ++windowOtherDepth;  // the shadow passes: Views of the eyes over another depth target
+            ++noteOtherDepth;
         } else {
             ++windowNoView;
+            ++noteNoView;
             ++totals.skippedNoView;
         }
         finish();
@@ -7794,6 +7804,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         const bool eyeSize = std::fabs(static_cast<float>(d.Width) - eyeBuffer[0]) < 0.5f &&
                              std::fabs(static_cast<float>(d.Height) - eyeBuffer[1]) < 0.5f;
         ++(eyeSize ? windowNoTwin : windowOtherDepth);
+        ++(eyeSize ? noteNoTwin : noteOtherDepth);
         totals.skippedNoTwin += eyeSize ? 1 : 0;
         finish();
         return;
@@ -8229,10 +8240,12 @@ void api_focus_frame_end() {
         FrameNote& n = frameNotes[frameNoteCount++ % 240];
         const uint64_t seq = periphery_dlaa_sequence();
         n = FrameNote{fs.frame, fs.prepass, fs.base, fs.eyeDraws, fs.eyeDispatches, seq - frameNoteSeq,
-                      gameDrawsNow, gamePairDrawsNow,
+                      gameDrawsNow, gamePairDrawsNow, noteBatched, noteFallback, noteNoView, noteNoTwin,
+                      noteOtherDepth,
                       toneMade[0] == fs.frame, toneMade[1] == fs.frame, fs.dlaaDone, haveRecord,
                       frameNoteLast > 0 ? now - frameNoteLast : 0};
         gameDrawsNow = gamePairDrawsNow = 0;
+        noteBatched = noteFallback = noteNoView = noteNoTwin = noteOtherDepth = 0;
         frameNoteSeq = seq;
         frameNoteLast = now;
     }
