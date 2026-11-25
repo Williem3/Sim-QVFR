@@ -118,29 +118,43 @@ bool focusComposeOff = false;
 // The last 240 frames' counters (development builds), written to the log at Ctrl+Alt+D: the road pop-in is
 // intermittent, so the press after seeing it shows the frames before.
 struct FrameNote {
-    uint64_t frame = 0, prepass = 0, base = 0, eyeDraws = 0, eyeDispatches = 0, dlssEvals = 0;
+    uint64_t frame = 0, prepass = 0, base = 0, eyeDraws = 0, eyeDispatches = 0, dlssEvals = 0, gameDraws = 0,
+             gamePairDraws = 0;
     bool tone0 = false, tone1 = false, dlaa = false, record = false;
     double ms = 0;
 };
 FrameNote frameNotes[240];
 uint64_t frameNoteCount = 0, frameNoteSeq = 0;
+// ACC's own draws this frame, counted before anything of ours (all of them, and the two-eye ones), whether or not
+// the focus views' work runs: the baseline for the road pop-in (flapping draw counts with our work on?).
+uint64_t gameDrawsNow = 0, gamePairDrawsNow = 0;
 double frameNoteLast = 0;
 void print_frame_notes() {
     if (frameNoteCount > 0) {
-            std::string t = "acc api focus: the last frames (frame prepass base per-eye-draws dispatches dlss-evals "
-                            "tone0 tone1 dlaa record ms):";
-            char one[120];
+            std::string t = "# frame prepass base per-eye-draws dispatches dlss-evals tone0 tone1 dlaa record ms "
+                            "acc-draws acc-two-eye-draws";
+            char one[160];
             const uint64_t count = std::min<uint64_t>(frameNoteCount, 240);
             for (uint64_t k = frameNoteCount - count; k < frameNoteCount; ++k) {
                 const FrameNote& m = frameNotes[k % 240];
-                std::snprintf(one, sizeof(one), "\n  %llu %llu %llu %llu %llu %llu %d %d %d %d %.1f",
+                std::snprintf(one, sizeof(one), "\n%llu %llu %llu %llu %llu %llu %d %d %d %d %.1f %llu %llu",
                               static_cast<unsigned long long>(m.frame), static_cast<unsigned long long>(m.prepass),
                               static_cast<unsigned long long>(m.base), static_cast<unsigned long long>(m.eyeDraws),
                               static_cast<unsigned long long>(m.eyeDispatches), static_cast<unsigned long long>(m.dlssEvals),
-                              m.tone0, m.tone1, m.dlaa, m.record, m.ms);
+                              m.tone0, m.tone1, m.dlaa, m.record, m.ms, static_cast<unsigned long long>(m.gameDraws),
+                              static_cast<unsigned long long>(m.gamePairDraws));
                 t += one;
             }
-            simqvfr::log_line(t.c_str());
+            const FrameNote& last = frameNotes[(frameNoteCount - 1) % 240];
+            const std::wstring path = std::wstring(simqvfr::log_directory()) + L"\\captures\\acc-frames-" +
+                                      std::to_wstring(last.frame) + L".txt";
+            FILE* f = nullptr;
+            if (_wfopen_s(&f, path.c_str(), L"wb") == 0 && f) {
+                std::fwrite(t.data(), 1, t.size(), f);
+                std::fclose(f);
+            }
+            simqvfr::logf("acc api focus: the last %llu frames' counters in %ls", static_cast<unsigned long long>(count),
+                          path.c_str());
         }
 }
 ComPtr<ID3D11ShaderResourceView> whiteSrv;
@@ -7302,6 +7316,9 @@ void on_draw_before(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT insta
     if (periphery_dlaa_in_eval())
         return;
     std::lock_guard guard(mutex);
+    ++gameDrawsNow;
+    if (instances >= 2)
+        ++gamePairDrawsNow;
     ObserverClock cutClock(cutHookMs);
     new_frame_if_needed();
     if (trace_frame())
@@ -8212,8 +8229,10 @@ void api_focus_frame_end() {
         FrameNote& n = frameNotes[frameNoteCount++ % 240];
         const uint64_t seq = periphery_dlaa_sequence();
         n = FrameNote{fs.frame, fs.prepass, fs.base, fs.eyeDraws, fs.eyeDispatches, seq - frameNoteSeq,
+                      gameDrawsNow, gamePairDrawsNow,
                       toneMade[0] == fs.frame, toneMade[1] == fs.frame, fs.dlaaDone, haveRecord,
                       frameNoteLast > 0 ? now - frameNoteLast : 0};
+        gameDrawsNow = gamePairDrawsNow = 0;
         frameNoteSeq = seq;
         frameNoteLast = now;
     }
@@ -8249,7 +8268,7 @@ void api_focus_frame_end() {
                 std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
             }
             if (held && !extraDown[k] && k >= 5) {  // 9, 0: one part of the focus work left out (again: none)
-                const int part = k - 3;
+                const int part = k - 4;  // 9: the two-eye redraws, 0: the per-eye passes
                 abForce = abForce == part ? 0 : part;
                 simqvfr::logf("acc api focus: switch %c (frame %llu): the focus views' %s left out: %s", digit,
                               static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)),
@@ -8259,14 +8278,14 @@ void api_focus_frame_end() {
                 std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
             }
             if (held && !extraDown[k] && k < 4) {
-                bool& v = k == 0 ? toneEyeVs : k == 1 ? cutHeldOff : k == 2 ? toneVignetteFix : toneWhiteInputs;
+                bool& v = k == 0 ? toneEyeVs : k == 1 ? cutHeldOff : k == 2 ? toneVignetteFix : focusAllOff;
                 v = !v;
                 simqvfr::logf("acc api focus: switch %d (frame %llu): %s %s", 4 + k,
                               static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)),
                               k == 0 ? "the tone pass's vertex parameters as ACC wrote them:"
                               : k == 1 ? "the cut held off:"
                               : k == 2 ? "the tone pass's vignette set for the focus view:"
-                              : k == 3 ? "the focus tone redraw's untwinned inputs white:"
+                              : k == 3 ? "the focus views' work all left out:"
                                        : "the focus views' work all left out:",
                               v ? "ON" : "off");
                 const int tone = v ? 1320 : 440;
