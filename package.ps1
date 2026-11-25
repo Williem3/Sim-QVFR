@@ -19,7 +19,7 @@
 # -Nightly packages the nightly line (docs/architecture/mod-manager-plan.md "Nightly channel"): the version becomes
 # <release>-nightly.<yyyyMMdd> (the release from -Version, else SIM_QVFR_RELEASE's numbers; the date in UTC), the
 # launcher's update channel nightly (it looks only at sqvfr-nightly-*.zip, and stable launchers never at those), the
-# SCS games, X-Plane, ACE and LMU their own mods (mods\scs\, mods\xplane\, mods\ace\, mods\lmu\), and the zip
+# SCS games, X-Plane, ACE, LMU and rF2 their own mods (mods\scs\, mods\xplane\, mods\ace\, mods\lmu\, mods\rf2\), and the zip
 # dist\sqvfr-nightly-<release>.<yyyyMMdd>.zip.
 param([string]$Version = '',
       [string]$Commit = 'HEAD',
@@ -195,7 +195,8 @@ try {
                        "-DSIM_QVFR_SCS_AS_MOD=$(if ($Nightly) { 'ON' } else { 'OFF' })",
                        "-DSIM_QVFR_XPLANE_AS_MOD=$(if ($Nightly) { 'ON' } else { 'OFF' })",
                        "-DSIM_QVFR_ACE_AS_MOD=$(if ($Nightly) { 'ON' } else { 'OFF' })",
-                       "-DSIM_QVFR_LMU_AS_MOD=$(if ($Nightly) { 'ON' } else { 'OFF' })")
+                       "-DSIM_QVFR_LMU_AS_MOD=$(if ($Nightly) { 'ON' } else { 'OFF' })",
+                       "-DSIM_QVFR_RF2_AS_MOD=$(if ($Nightly) { 'ON' } else { 'OFF' })")
         if ($NgxSdk) { $configure += "-DNGX_SDK_DIR=$NgxSdk" }
         $configure += "-DFFX_SDK_DIR=$FfxSdk"  # empty: no FSR (a local FFX_SDK_DIR never leaks in)
         Invoke-Native 'cmake configure' { cmake @configure } | Out-Null
@@ -250,7 +251,8 @@ try {
     $firstPartyMods = @('mods\scs\sim-qvfr-scs.dll', 'mods\scs\mod.json',
                         'mods\xplane\sim-qvfr-xplane.dll', 'mods\xplane\mod.json',
                         'mods\ace\sim-qvfr-ace.dll', 'mods\ace\mod.json',
-                        'mods\lmu\sim-qvfr-lmu.dll', 'mods\lmu\mod.json')
+                        'mods\lmu\sim-qvfr-lmu.dll', 'mods\lmu\mod.json',
+                        'mods\rf2\sim-qvfr-rf2.dll', 'mods\rf2\mod.json')
     if ($Nightly) {
         foreach ($file in $firstPartyMods) {
             $target = Join-Path $stage $file

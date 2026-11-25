@@ -28,7 +28,9 @@
 #include "scssoftware/ats/game.h"
 #include "scssoftware/ets2/game.h"
 #include "lmu/game.h"
+#ifndef SIM_QVFR_RF2_AS_MOD
 #include "rf2/adapter.h"
+#endif
 #include "rf2/game.h"
 #ifndef SIM_QVFR_XPLANE_AS_MOD
 #include "xplane/adapter.h"
@@ -184,9 +186,17 @@ GameAdapter& adapter_for(const GameInfo* game) {
         return ets2;
     }
 #endif
-    // rFactor 2 (experimental): QVFR at the D3D11 level, both views in each eye's pass, composed at its resolve.
-    if (game == &::rf2::kGame)
-        return ::rf2::adapter();
+    // rFactor 2 (experimental): QVFR at the D3D11 level, both views in each eye's pass, composed at its resolve, through
+    // the game-mod ABI (rf2/mod_entry.cpp): built in, or with SIM_QVFR_RF2_AS_MOD its own DLL, mods\rf2\sim-qvfr-rf2.dll.
+    if (game == &::rf2::kGame) {
+#ifdef SIM_QVFR_RF2_AS_MOD
+        static GameAdapter& rf2 = through_mod_dll(game, L"rf2", L"sim-qvfr-rf2.dll", mod_api::first_party_mod(L"rf2"),
+                                                  protectedLaunch);
+#else
+        static GameAdapter& rf2 = through_mod(game, &::rf2::mod_entry);
+#endif
+        return rf2;
+    }
     return none;
 }
 

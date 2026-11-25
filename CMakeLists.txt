@@ -184,6 +184,12 @@ set(SIM_QVFR_LMU_SOURCES
   src/games/lmu/mvr_pass_samples.cpp src/games/lmu/focus_post.cpp src/games/lmu/dlss_inputs.cpp src/games/lmu/fixation.cpp
   src/games/lmu/car_motion.cpp src/games/lmu/car_light.cpp)
 
+# rFactor 2 (experimental): built into the core, or with SIM_QVFR_RF2_AS_MOD as its own game mod, mods/rf2/sim-qvfr-rf2.dll.
+# Its renderer is header-only (games/rf2/*.h); the context hooks, shader twins, NVIDIA's multi-view and the GPU load it
+# uses stay the core's (through the host table in the mod).
+option(SIM_QVFR_RF2_AS_MOD "Build rFactor 2 as its own mod DLL (mods/rf2/sim-qvfr-rf2.dll)" OFF)
+set(SIM_QVFR_RF2_SOURCES src/games/rf2/adapter.cpp src/games/rf2/mod_entry.cpp)
+
 # Every source the layer shares with its tests except the layer itself (sim_qvfr_layer below), compiled once.
 # A test links this and takes only the objects it references.
 add_library(sim_qvfr_core STATIC
@@ -191,7 +197,7 @@ add_library(sim_qvfr_core STATIC
   src/probe/probe.cpp src/probe/hang_watch.cpp src/probe/aftermath.cpp
   src/probe/d3d11_capture.cpp src/probe/d3d12_trace.cpp src/probe/dred.cpp src/probe/pass_census.cpp src/probe/pix_capture.cpp src/probe/cpp_exceptions.cpp src/probe/gpu_frame_timer.cpp src/probe/d3d11_compose_timer.cpp src/probe/gpu_load.cpp src/probe/cpu_load.cpp src/probe/cpu_placement.cpp src/probe/cpu_isolation.cpp src/probe/cpu_profile.cpp src/probe/vram_census.cpp src/probe/run_exit.cpp
   src/probe/d3d12_vtable_index.c
-  src/games/acc/adapter.cpp src/games/acc/views.cpp src/games/acc/view_share.cpp src/games/acc/mesh_passes.cpp src/games/acc/gates.cpp src/games/acc/fixation.cpp src/engine/multi_view_shaders.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/rf2/adapter.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp
+  src/games/acc/adapter.cpp src/games/acc/views.cpp src/games/acc/view_share.cpp src/games/acc/mesh_passes.cpp src/games/acc/gates.cpp src/games/acc/fixation.cpp src/engine/multi_view_shaders.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp
   src/quad/compositor.cpp src/quad/helmet_pieces.cpp src/quad/d3d11_compositor.cpp src/quad/d3d11_view_resample.cpp src/quad/d3d11_depth_probe.cpp src/quad/d3d11_fixation.cpp src/quad/focus_outline.cpp src/quad/settings_menu.cpp src/quad/menu_panel.cpp
   src/quad/osd.cpp src/quad/osd_panel.cpp src/quad/showcase.cpp src/quad/shared_state.cpp src/quad/qvfr_optimizer.cpp src/cheeky/cheeky_host.cpp
   src/input/hotkeys.cpp src/profile/profiles.cpp src/input/pad_input.cpp)
@@ -219,6 +225,11 @@ if(SIM_QVFR_LMU_AS_MOD)
   target_compile_definitions(sim_qvfr_core PRIVATE SIM_QVFR_LMU_AS_MOD)
 else()
   target_sources(sim_qvfr_core PRIVATE ${SIM_QVFR_LMU_SOURCES})
+endif()
+if(SIM_QVFR_RF2_AS_MOD)
+  target_compile_definitions(sim_qvfr_core PRIVATE SIM_QVFR_RF2_AS_MOD)
+else()
+  target_sources(sim_qvfr_core PRIVATE ${SIM_QVFR_RF2_SOURCES})
 endif()
 if(SIM_QVFR_AFTERMATH)
   set_property(SOURCE src/probe/aftermath.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${AFTERMATH_SDK_DIR}/include")
@@ -390,6 +401,24 @@ if(SIM_QVFR_LMU_AS_MOD)
     target_compile_definitions(sim_qvfr_lmu_inproc PRIVATE SIM_QVFR_NGX)
   endif()
   target_link_libraries(sim_qvfr_lmu_inproc PUBLIC sim_qvfr_core d3d11)
+endif()
+
+if(SIM_QVFR_RF2_AS_MOD)
+  # rFactor 2 as a game mod: its sources, the core's services through the host table (mod_api/core_shim.cpp: logs, the
+  # D3D11 context hooks with their later observers, the multi-view shader service, NVIDIA's multi-view, the GPU load).
+  add_library(sim_qvfr_rf2 SHARED ${SIM_QVFR_RF2_SOURCES} src/games/rf2/mod_export.cpp src/mod_api/core_shim.cpp)
+  target_include_directories(sim_qvfr_rf2 PRIVATE src ${THIRD_PARTY}/openxr/include)
+  target_compile_definitions(sim_qvfr_rf2 PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX SIM_QVFR_MOD_BUILD)
+  target_compile_options(sim_qvfr_rf2 PRIVATE /W4 /permissive- /utf-8)
+  target_link_libraries(sim_qvfr_rf2 PRIVATE d3d11 dxgi d3dcompiler ole32 dxguid bcrypt)
+  set_target_properties(sim_qvfr_rf2 PROPERTIES OUTPUT_NAME sim-qvfr-rf2
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/mods/rf2)
+  sim_qvfr_version_info(sim_qvfr_rf2 sim-qvfr-rf2.dll VFT_DLL "Sim-QVFR game mod: rFactor 2 (experimental)")
+  sim_qvfr_public_pdb(sim_qvfr_rf2)
+  add_custom_command(TARGET sim_qvfr_rf2 POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/rf2/mod.json
+            $<TARGET_FILE_DIR:sim_qvfr_rf2>/mod.json)
+  add_dependencies(sim_qvfr sim_qvfr_rf2)
 endif()
 
 # Offline check of the layer chain (tests/layer_chain_test.cpp): it negotiates the built sim-qvfr.dll.
