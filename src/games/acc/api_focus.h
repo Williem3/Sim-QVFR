@@ -177,7 +177,7 @@ struct ApiFocusTotals {
                        syntheses = 0, viewWrites = 0, gates = 0, gbufferGates = 0, twinTextures = 0, srvsSwapped = 0,
                        velocityReissued = 0, translucentReissued = 0, velocityGates = 0, censusRecords = 0,
                        censusWithRect = 0, eyeDrawsReissued = 0, eyeDispatchesReissued = 0, cbsRewritten = 0,
-                       lightGates = 0, screenRules = 0, fogTwins = 0, fogResamples = 0, dlaaRuns = 0, dlaaGates = 0, toneReissued = 0, toneCbsRewritten = 0, toneGates = 0, pastes = 0, maskDraws = 0, eyeLayoutViews = 0, traceDraws = 0, gazeSets = 0, boxMoves = 0;  // screenRules: screen-to-UV rules taken through the clip remap
+                       lightGates = 0, screenRules = 0, fogTwins = 0, fogResamples = 0, dlaaRuns = 0, dlaaGates = 0, toneReissued = 0, toneCbsRewritten = 0, toneGates = 0, pastes = 0, maskDraws = 0, eyeLayoutViews = 0, traceDraws = 0, gazeSets = 0, boxMoves = 0, cutBufferKept = 0, cutRulesKept = 0;  // screenRules: screen-to-UV rules taken through the clip remap
     int focusSize[2] = {0, 0};
     double lastComposeSame[2] = {0, 0};  // the last compose gate's share of equal texels per eye (0-1)
     double lastDlaaBlockAgree[2] = {0, 0};  // the last DLAA gate's block-mean agreement per eye (0-1)
