@@ -89,6 +89,7 @@ bool postPhase = false;                  // ACC's post chain's twins swapped in 
 bool cutPhase = false;
 double wantCut = 1;     // the live periphery against the launch one (api_focus_set_cut: any thread, under `mutex`)
 double cutScale = 1;    // as taken at a frame's start
+constexpr double kMinCut = 0.5;  // NGX's lowest render size for ACC's DLSS feature, of its output
 int cutW = 0, cutH = 0;  // each eye's drawn size while cut (its corner: eye 0 at 0,0, eye 1 at cutW + 2, 0)
 int cut_buffer_dim(int axis);  // the game's eye targets (cutPhase: the pair's "buffer" is the game's own)
 bool batch_reads(ID3D11Resource* r);     // a batched draw reads it as the game's own
@@ -6183,11 +6184,16 @@ void new_frame_if_needed() {
         }
     }
     {  // R2's cut: the live periphery's share of the eyes, from the next frame
-        const double s = std::clamp(wantCut, 0.25, 1.0);
+        // At least half the eyes' size: ACC's DLSS feature (made in Quality mode, periphery_dlaa.cpp) takes render
+        // sizes from 50% to 100% of its output (NGX refused 778x625 of a DLAA feature's 1028-1038, 2026-11-24 16:27).
+        const double s = std::clamp(wantCut, kMinCut, 1.0);
         int w = 0, h = 0;
         if (s < 0.999 && eyes[0].eyeSize[0] > 16) {
-            w = 4 * static_cast<int>(std::lround((eyes[0].eyeSize[0] * s - 2) / 4.0)) + 2;
-            h = static_cast<int>(std::lround(eyes[0].eyeSize[1] * s));
+            const int ew = static_cast<int>(eyes[0].eyeSize[0] + 0.5f), eh = static_cast<int>(eyes[0].eyeSize[1] + 0.5f);
+            w = 4 * static_cast<int>(std::lround((ew * s - 2) / 4.0)) + 2;
+            while (2 * w < ew)
+                w += 4;
+            h = std::max(static_cast<int>(std::lround(eh * s)), (eh + 1) / 2);
         }
         if (s != cutScale || w != cutW || h != cutH) {
             cutScale = s;

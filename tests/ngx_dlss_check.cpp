@@ -330,6 +330,18 @@ int SIM_QVFR_TEST_MAIN(int argc, wchar_t** argv) {
     std::printf("DLSS available %d, needs a newer driver %d, feature init result 0x%08x\n", available, needsDriver,
                 unsigned(initResult));
     check(available != 0, "DLSS is available to this process");
+    if (available) {  // each mode's dynamic render range (ACC's live periphery cut needs a mode whose range is wide)
+        for (const unsigned ow : {1038u, 1557u})
+            for (const int q : {0, 1, 2, 3, 4, 5}) {
+                const unsigned oh = ow == 1038 ? 833 : 1250;
+                unsigned rw = 0, rh = 0, xw = 0, xh = 0, nw = 0, nh = 0;
+                float sharp = 0;
+                const NVSDK_NGX_Result g = NGX_DLSS_GET_OPTIMAL_SETTINGS(
+                    params, ow, oh, static_cast<NVSDK_NGX_PerfQuality_Value>(q), &rw, &rh, &xw, &xh, &nw, &nh, &sharp);
+                std::printf("range %ux%u mode %d: 0x%08x optimal %ux%u, max %ux%u, min %ux%u\n", ow, oh, q, unsigned(g), rw,
+                            rh, xw, xh, nw, nh);
+            }
+    }
 
     if (available) {
         // Sizes as QVFR runs LMU on this machine's headset: periphery views ~1600x1280, focus views ~1280x1300.

@@ -214,7 +214,12 @@ NVSDK_NGX_Result createHook(ID3D11DeviceContext* c, NVSDK_NGX_Feature feature, B
         const bool dlaa = enabled.load() && w == ow && h == oh && quality != NVSDK_NGX_PerfQuality_Value_DLAA;
         const bool nearly = enabled.load() && w * 100 >= ow * 99 && h * 100 >= oh * 99;  // our near-DLAA answer
         if (dlaa) {
-            bag->Set(NVSDK_NGX_Parameter_PerfQualityValue, static_cast<int>(NVSDK_NGX_PerfQuality_Value_DLAA));
+            // Quality mode at render = output is DLAA, and its render range is 50-100% of the output (DLAA's own is
+            // 99-100%: NGX refused the live periphery's smaller eyes, 2026-11-24 16:27). DLAA's preset hint kept.
+            unsigned preset = 0;
+            if (ok(bag->Get(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, &preset)) && preset)
+                bag->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality, preset);
+            bag->Set(NVSDK_NGX_Parameter_PerfQualityValue, static_cast<int>(NVSDK_NGX_PerfQuality_Value_MaxQuality));
             featuresDlaa.fetch_add(1);
         }
         if (logged.fetch_add(1) < 16)
