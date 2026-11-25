@@ -7520,22 +7520,8 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
         simqvfr::log_line("acc api focus: the immediate context's hooks NOT installed: off");
         return false;
     }
-    // The immediate context made safe across threads (d3d11's own lock in every call): ACC's game thread destroys
-    // its loading-screen swapchain at track load, and the runtime's xrDestroySwapchain (Pimax's) uses this device's
-    // context there while the render thread draws. Six crashes in NVIDIA's driver thread on 2026-11-24 all came
-    // within a second of that destroy (16:21 dump: the game thread in PiOpenXR's destroy inside d3d11, the render
-    // thread blocked in xrAcquireSwapchainImage). The context hooks know the protected functions (context_hooks.cpp).
-    {
-        ComPtr<ID3D11Multithread> mt;
-        if (SUCCEEDED(ctx.As(&mt))) {
-            const bool was = mt->GetMultithreadProtected() != FALSE;
-            if (!was)
-                mt->SetMultithreadProtected(TRUE);
-            simqvfr::logf("acc api focus: the immediate context's multithread protection %s",
-                          was ? "was on already" : "turned on (a runtime's calls on other threads)");
-            hooks::rescan();
-        }
-    }
+    // (D3D11's multithread protection was tried here for the track-load crashes, 2026-11-24 3da08a1: our observers'
+    // CPU went about three times up with it, every call locking; removed.)
     simqvfr::logf("acc api focus: on (R1, log only: the two-eye depth prepass%s drawn again for the focus views); box "
                   "%.0f%%, density %.0f%%; gates from frame %u every %u, %u samples",
                   c.eyePasses ? ", base pass, velocity, translucency and the per-eye passes"

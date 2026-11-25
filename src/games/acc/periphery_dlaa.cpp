@@ -4,6 +4,7 @@
 #include <d3d11.h>
 
 #include <atomic>
+#include <cmath>
 #include <string_view>
 #include <winternl.h>
 
@@ -38,7 +39,8 @@ bool periphery_dlaa_in_eval() { return evalDepth > 0; }
 
 namespace {
 std::atomic<unsigned> cutW{0}, cutH{0}, cutRightX{0};
-std::atomic<unsigned> cutLogged{0};
+std::atomic<unsigned> cutLogged{0}, cutMvLogged{0};
+std::atomic<unsigned> cutResetKey[2] = {0, 0};  // each eye's cut size at its last evaluation (a change resets DLSS)
 }  // namespace
 void periphery_dlaa_set_cut(unsigned w, unsigned h, unsigned rightX) {
     cutW = w;
@@ -287,6 +289,25 @@ NVSDK_NGX_Result evaluateHook(ID3D11DeviceContext* c, const NVSDK_NGX_Handle* h,
         Bag* b = const_cast<Bag*>(bag);
         const unsigned h = cutH.load();
         const bool right = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X) > 0;
+        // Motion vectors in the render's pixels (UE's DLSS: its UV velocity times the render size): the cut's render is
+        // smaller, so its scale too (2026-11-24 16:38: dark trails over the periphery at 87%). The history is dropped
+        // when the cut's size changes (each eye's next evaluation).
+        const unsigned fullW = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width);
+        const unsigned fullH = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height);
+        float sx = 0, sy = 0;
+        bag->Get(NVSDK_NGX_Parameter_MV_Scale_X, &sx);
+        bag->Get(NVSDK_NGX_Parameter_MV_Scale_Y, &sy);
+        const bool pixelScaled = std::fabs(sx) > 2 && fullW && fullH;
+        if (pixelScaled) {
+            b->Set(NVSDK_NGX_Parameter_MV_Scale_X, sx * static_cast<float>(w) / static_cast<float>(fullW));
+            b->Set(NVSDK_NGX_Parameter_MV_Scale_Y, sy * static_cast<float>(h) / static_cast<float>(fullH));
+        }
+        const unsigned key = w * 65536u + h;
+        if (cutResetKey[right ? 1 : 0].exchange(key) != key)
+            b->Set(NVSDK_NGX_Parameter_Reset, 1);
+        if (cutMvLogged.fetch_add(1) < 4)
+            simqvfr::logf("acc periphery dlaa: the cut: ACC's motion-vector scale %.1f %.1f for %ux%u%s", sx, sy, fullW, fullH,
+                          pixelScaled ? ", scaled to the cut" : " (not in pixels: kept)");
         b->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, w);
         b->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, h);
         if (right) {
