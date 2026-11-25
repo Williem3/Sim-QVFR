@@ -280,7 +280,9 @@ it:
 - Turn on **Detailed logs** for `SQVFR_LOG_DEBUG` lines. Check `host->log_debug_on()` before building costly ones.
 - **A crash: yours or the core's?** Use the SDK's `symbols\` (README.md, "When it crashes") with your debugger or the
   crash dump: the faulting module tells you. A crash in your DLL is yours to fix; one in `sim-qvfr.dll` goes to
-  Sim-QVFR with the dump and the session log.
+  Sim-QVFR with the dump and the session log. A fault in one of your entries is stopped and turns your mod off for the
+  session (`mod: <id> faulted in <entry>` in the log). After a crash in your DLL the launcher sends players to your
+  `source` link, and after two in a row it offers them a launch without your mod (README.md, "When it crashes").
 - Keep a mod's own tests runnable without the game: pure maths in headers, tested on their own.
 - **Measure before you change anything.** Capture a frame with RenderDoc and go pass by pass: which pass draws the
   eyes, at what size, into which target, with which cameras. Write down what you found before you write code.

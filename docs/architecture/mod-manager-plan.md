@@ -88,7 +88,23 @@ against the SDK. The stable releases (1.2.x and on) don't change.
      and the launcher sends players to that author; the core's calls into a mod's table are guarded, a fault logs
      "<mod> faulted in <entry>" and turns that mod off for the session; after two crashes in a row with a community
      mod loaded the launcher offers one launch without it. A crash in the core, or caused by a host entry, stays
-     ours, so the report keeps the two apart. Not built yet.
+     ours, so the report keeps the two apart. Built (feature/mod-crash-handling):
+     - Fail-soft: `mod_api/mod_guard.h`. Every PluginAdapter entry and each callback a mod hands the host table (the
+       D3D11 observers, Aftermath marker names, the hang watch's) runs under SEH. A fault stops: access violation,
+       illegal instruction, divide by zero, a C++ exception leaving the mod; never a stack overflow or a breakpoint.
+       Then the log says `mod: <id> faulted in <entry> (exception 0x... at <module>+0x...)`, adding "Sim-QVFR's own
+       code" when the address is in sim-qvfr.dll. The mod is off for the session: its entries answer as if null, its
+       callbacks are skipped. The entry point is guarded too. Its hooks into the game are not.
+     - Attribution: `launcher/crash_blame.h`. After a crash the launcher reads, in order: a minidump since the launch
+       (the game's crash reports, or `%LOCALAPPDATA%\CrashDumps\<exe>.<pid>.dmp`); Windows' Application Error record
+       (event 1000) of the pid; the guard's log line. The module decides whose it was: a mod's folder (third-party by
+       the core's verdict, or the developer folder) is its author's; sim-qvfr.dll and our own mods are ours; anything
+       else is nobody's. A community mod's crash says "crashed in the mod X by Y", and a sheet links its `source`;
+       ours keep Report an issue. The report's details get a "Last crash" line (runtime.ini `[last_crash]`).
+     - Safe mode: `launcher/safe_mode.h`. It lives in sim-qvfr.ini `[safe_mode]` as `<game>_streak/_mod/_next`. After
+       two crashes (or hangs) in a row with a community mod loaded, the sheet offers "Launch without it". That launch
+       sets `SIM_QVFR_SAFE_MODE=<id>`, and the layer leaves that mod out (`mod_trust.h safe_mode_names`, never a
+       first-party mod), so the game runs with Sim-QVFR only logging. A clean run clears the streak.
    - **Debug symbols.** Each nightly's SDK zip carries `symbols\` (built): stripped PDBs (public symbols and frame data)
      of the layer, the launcher and our own mods, at each binary's path in the package, so an author's debugger or a
      crash dump names our frames and shows when a bug is in the core. The package builds on a drive letter of its own

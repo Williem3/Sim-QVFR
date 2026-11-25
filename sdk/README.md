@@ -86,6 +86,21 @@ in the package (`symbols\layer\sim-qvfr.pdb` for `layer\sim-qvfr.dll`, `symbols\
   log.
 - The symbols match one nightly exactly. Use the SDK from the same nightly as the Sim-QVFR you test with.
 
+What Sim-QVFR does about it (and what your players see):
+
+- **The core's calls into your mod are guarded.** A fault in one of your table's entries, or in a callback you gave the
+  host table (D3D11 observers, marker names, the hang watch), is stopped: the log says
+  `mod: <id> faulted in <entry> (exception 0x... at <module>+0x...)`, your mod is turned off for the rest of that
+  session, and the game runs on without it. A C++ exception leaving your entry is a fault too: catch your own. Your
+  hooks into the game are not guarded: a fault there crashes the game.
+- **A crash is attributed.** After a crash the launcher reads the dump (the game's crash reporter's, or Windows'
+  LocalDumps) or Windows' crash record, and the faulting module decides: in your DLL, the launcher tells players the
+  crash was in your mod, by you, and to report it at your mod.json `source` link. In `sim-qvfr.dll` (even when your mod
+  called it) it stays Sim-QVFR's. Anywhere else (the game, a driver) nobody is blamed. Report an issue's details name
+  the last crash's module and mod (id, version, author, link).
+- **Safe mode.** After two crashes in a row with a community mod loaded, the launcher offers players one launch
+  without it (that game only). A clean run clears the count. Sim-QVFR's own mods are never left out.
+
 ## Shipping it
 
 - Hand players the zip. They add it the same way you did.
