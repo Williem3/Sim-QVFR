@@ -5,9 +5,13 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstdio>
+#include <string>
+#include <vector>
 #include <string_view>
 #include <winternl.h>
 
+#include "../../engine/context_hooks.h"
 #include "../../engine/ngx_common.h"
 #include "../../log.h"
 
@@ -43,6 +47,12 @@ std::atomic<unsigned> cutLogged{0}, cutMvLogged{0}, cutBasesLogged{0};
 std::atomic<unsigned> cutResetKey[2] = {0, 0};  // each eye's cut size at its last evaluation (a change resets DLSS)
 }  // namespace
 std::atomic<PeripheryDlaaWatch> evalWatch{nullptr};
+namespace {
+std::atomic<bool> captureArmed{false};
+}  // namespace
+void periphery_dlaa_capture_arm() { captureArmed = true; }
+
+
 void periphery_dlaa_set_watch(PeripheryDlaaWatch watch) { evalWatch = watch; }
 void periphery_dlaa_set_cut(unsigned w, unsigned h, unsigned rightX) {
     cutW = w;
@@ -238,6 +248,144 @@ NVSDK_NGX_Result createHook(ID3D11DeviceContext* c, NVSDK_NGX_Feature feature, B
 }
 
 // ACC's evaluations: what it upscales or antialiases, and into which texture (the scene's end for its post chain).
+namespace {
+// ---- The capture (render thread only: ACC evaluates there) ----
+struct CapturedTexture {
+    ID3D11Texture2D* staging = nullptr;
+    std::string name;
+    unsigned width = 0, height = 0, format = 0;
+};
+struct CapturePoint {
+    uint64_t at = 0;  // the evaluation count it copies at (both eyes: this one and the next)
+    std::vector<CapturedTexture> textures;
+    std::vector<const void*> seen;
+    uint64_t copiedAt = 0;  // the last evaluation that copied into it; written 6 evaluations later
+    bool written = false;
+};
+unsigned captureCount = 0;
+uint64_t captureStart = 0;
+CapturePoint capturePoints[2];
+
+void capture_copy(ID3D11DeviceContext* c, CapturePoint& p, void* res, const char* what, bool right) {
+    if (!res)
+        return;
+    for (const void* s : p.seen)
+        if (s == res)
+            return;
+    p.seen.push_back(res);
+    ID3D11Texture2D* t = nullptr;
+    if (FAILED(static_cast<ID3D11Resource*>(res)->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t))))
+        return;
+    D3D11_TEXTURE2D_DESC d{};
+    t->GetDesc(&d);
+    ID3D11Device* dev = nullptr;
+    c->GetDevice(&dev);
+    if (d.SampleDesc.Count == 1 && dev) {
+        D3D11_TEXTURE2D_DESC sd = d;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.BindFlags = 0;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        sd.MiscFlags = 0;
+        sd.MipLevels = 1;
+        sd.ArraySize = 1;
+        ID3D11Texture2D* s = nullptr;
+        if (SUCCEEDED(dev->CreateTexture2D(&sd, nullptr, &s))) {
+            simqvfr::context_hooks::Bypass bypass;
+            c->CopySubresourceRegion(s, 0, 0, 0, 0, t, 0, nullptr);
+            p.textures.push_back({s, std::string(right ? "right-" : "left-") + what, d.Width, d.Height,
+                                  static_cast<unsigned>(d.Format)});
+        }
+    }
+    if (dev)
+        dev->Release();
+    t->Release();
+}
+
+void capture_write(ID3D11DeviceContext* c, CapturePoint& p, int point) {
+    simqvfr::context_hooks::Bypass bypass;
+    for (CapturedTexture& ct : p.textures) {
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (SUCCEEDED(c->Map(ct.staging, 0, D3D11_MAP_READ, 0, &m))) {
+            const std::wstring path = simqvfr::log_directory() + L"\\captures\\accdlss-" + std::to_wstring(captureCount) +
+                                      L"-" + std::to_wstring(point) + L"-" + std::wstring(ct.name.begin(), ct.name.end()) +
+                                      L".raw";
+            FILE* f = nullptr;
+            if (_wfopen_s(&f, path.c_str(), L"wb") == 0 && f) {
+                const uint32_t head[5] = {0x57525651u, ct.width, ct.height, ct.format, m.RowPitch};
+                std::fwrite(head, sizeof(head), 1, f);
+                std::fwrite(m.pData, m.RowPitch, ct.height, f);
+                std::fclose(f);
+            }
+            c->Unmap(ct.staging, 0);
+        }
+        ct.staging->Release();
+        ct.staging = nullptr;
+    }
+    simqvfr::logf("acc periphery dlaa: capture %u point %d written: %zu textures", captureCount, point, p.textures.size());
+    p.textures.clear();
+    p.seen.clear();
+    p.written = true;
+}
+
+// Before each of ACC's evaluations (render thread).
+void capture_step(ID3D11DeviceContext* c, const Bag* bag, uint64_t seq) {
+    if (captureArmed.exchange(false)) {
+        for (CapturePoint& p : capturePoints)
+            for (CapturedTexture& ct : p.textures)
+                if (ct.staging)
+                    ct.staging->Release();
+        ++captureCount;
+        captureStart = seq;
+        capturePoints[0] = CapturePoint{};
+        capturePoints[1] = CapturePoint{};
+        capturePoints[0].at = seq + 2;    // the next frame's two evaluations
+        capturePoints[1].at = seq + 480;  // about 240 frames on
+        simqvfr::logf("acc periphery dlaa: capture %u armed at evaluation %llu", captureCount,
+                      static_cast<unsigned long long>(seq));
+    }
+    if (!captureStart)
+        return;
+    if (seq - captureStart <= 1500 && (seq - captureStart) % 30 == 0) {
+        float pre = 0, scale = 0;
+        bag->Get(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, &pre);
+        bag->Get(NVSDK_NGX_Parameter_DLSS_Exposure_Scale, &scale);
+        simqvfr::logf("acc periphery dlaa: capture %u, evaluation +%llu: pre-exposure %g, exposure scale %g, render %ux%u",
+                      captureCount, static_cast<unsigned long long>(seq - captureStart), pre, scale,
+                      get_ui(bag, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width),
+                      get_ui(bag, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height));
+    }
+    for (int k = 0; k < 2; ++k) {
+        CapturePoint& p = capturePoints[k];
+        if (p.written || !p.at)
+            continue;
+        if (seq == p.at || seq == p.at + 1) {
+            const bool right = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X) > 0;
+            const auto take = [&](const char* param, const char* name) {
+                ID3D11Resource* r = nullptr;
+                if (ok(bag->Get(param, &r)))
+                    capture_copy(c, p, r, name, right);
+            };
+            take(NVSDK_NGX_Parameter_Color, "colour");
+            take(NVSDK_NGX_Parameter_Depth, "depth");
+            take(NVSDK_NGX_Parameter_MotionVectors, "motion");
+            take(NVSDK_NGX_Parameter_ExposureTexture, "exposure");
+            p.copiedAt = seq;
+        } else if (p.copiedAt && seq >= p.copiedAt + 6) {
+            capture_write(c, p, k);
+        }
+    }
+}
+// After each evaluation: its output at the capture points.
+void capture_after(ID3D11DeviceContext* c, const Bag* bag, uint64_t seq) {
+    for (CapturePoint& p : capturePoints)
+        if (!p.written && p.at && (seq == p.at || seq == p.at + 1)) {
+            ID3D11Resource* r = nullptr;
+            if (ok(bag->Get(NVSDK_NGX_Parameter_Output, &r)))
+                capture_copy(c, p, r, "output", get_ui(bag, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X) > 0);
+        }
+}
+}  // namespace
+
 NVSDK_NGX_Result evaluateHook(ID3D11DeviceContext* c, const NVSDK_NGX_Handle* h, const Bag* bag, void* progress) {
     if (!ownDepth && bag) {
         ID3D11Resource* out = nullptr;
@@ -333,6 +481,9 @@ NVSDK_NGX_Result evaluateHook(ID3D11DeviceContext* c, const NVSDK_NGX_Handle* h,
             simqvfr::logf("acc periphery dlaa: the cut: ACC's DLSS for the %s eye reads %ux%u%s", right ? "right" : "left", w,
                           h, right ? " from its corner" : "");
     }
+    const uint64_t capSeq = sequenceNow.load(std::memory_order_relaxed);
+    if (!ownDepth && bag)
+        capture_step(c, bag, capSeq);
     const PeripheryDlaaWatch watch = !ownDepth && bag ? evalWatch.load() : nullptr;
     void *wc = nullptr, *wd = nullptr, *wm = nullptr, *we = nullptr, *wo = nullptr;
     float pre = 0, scale = 0;
@@ -360,6 +511,8 @@ NVSDK_NGX_Result evaluateHook(ID3D11DeviceContext* c, const NVSDK_NGX_Handle* h,
     --evalDepth;
     if (watch)
         watch(true, wright, wc, wd, wm, we, wo, pre, scale, reset);
+    if (!ownDepth && bag)
+        capture_after(c, bag, capSeq);
     return r;
 }
 

@@ -45,6 +45,10 @@ uint64_t periphery_dlaa_sequence();  // the same count, cheaply
 void periphery_dlaa_set_cut(unsigned w, unsigned h, unsigned rightX);
 // A diagnostic (development builds' Ctrl+Alt+D): called around each of ACC's evaluations with its inputs (`after`
 // false) and its output (`after` true); resources not held. Null: none.
+// A capture (development builds' Ctrl+Alt+D): ACC's DLSS evaluations' inputs and outputs copied to the CPU at two
+// points (the next frame, and about 240 frames on), written to logs\captures\accdlss-<n>-<point>-<eye>-<name>.raw a
+// few evaluations after each (no waits inside ACC's calls); its pre-exposure logged every 30 evaluations for 1500.
+void periphery_dlaa_capture_arm();
 using PeripheryDlaaWatch = void (*)(bool after, bool right, void* colour, void* depth, void* motion, void* exposure,
                                     void* output, float preExposure, float exposureScale, unsigned reset);
 void periphery_dlaa_set_watch(PeripheryDlaaWatch watch);
