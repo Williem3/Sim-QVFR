@@ -68,6 +68,25 @@ against the SDK. The stable releases (1.2.x and on) don't change.
    - `package.ps1` signs only a fixed list of first-party files.
 3. **First game through the seam: SCS Software's adapter** (ATS and ETS2), not ACC, which is being remade. LMU
    comes last.
+4. **Mod authors and our launcher (Willie, 2026-11-25).**
+   - **No launcher branding of their own.** The launcher always looks like Sim-QVFR's: it is what players learn to
+     trust, a rebranded one is how a malicious mod would pass itself off as ours, and it keeps support and the
+     licence clear. A mod brings its game's identity inside it instead (mod.json): the game's name, short name, art
+     and accent colour, and on its Game tab "Mod by <author>, v<version>" with the mod's source / support link and
+     its settings.
+   - **Developer mode.** Local and explicit, never online, never in a stable build, always shown as on: a build
+     folder trusted so each rebuild needn't be approved again, and Detailed logs for that mod's game. Not built yet.
+   - **SDK self-test.** Each nightly package builds `examples/hello` from its own SDK zip, outside the repository, so
+     the zip is proven to be all an author needs. Not built yet.
+   - **A crash in a mod is its author's.** The core makes that plain and limits it: the crash report and report
+     bundle name the module that faulted (the mod's DLL or ours) and the mod's id, version, author and source link,
+     and the launcher sends players to that author; the core's calls into a mod's table are guarded, a fault logs
+     "<mod> faulted in <entry>" and turns that mod off for the session; after two crashes in a row with a community
+     mod loaded the launcher offers one launch without it. A crash in the core, or caused by a host entry, stays
+     ours, so the report keeps the two apart. Not built yet.
+   - **Debug symbols.** Each nightly ships `sqvfr-symbols-<version>.zip` beside the package: the PDBs of the layer, the
+     launcher and our own mods (public symbols, no source paths of the build machine), so an author's debugger or a
+     crash dump names our frames and shows when a bug is in the core.
 
 Layout on disk:
 
