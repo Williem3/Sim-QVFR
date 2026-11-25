@@ -101,6 +101,17 @@ bool toneKeepBigVs = true;
 // focus area's own falloff). Ctrl+Alt+8: the focus views' work all left out (the eyes alone in the headset): is the
 // road's black pop-in ACC's own?
 bool toneWhiteInputs = false, focusAllOff = false;
+// The tone pass's vignette for the focus redraw (default on; Ctrl+Alt+6 toggles it for an A/B): UE turns the pass's
+// UV into a pixel by the colour extent and then into a screen position by the eye's clip-to-pixel rule
+// (VS0 [Extent.xy, _, InvExtent.xy, W/2, -H/2, W/2, H/2]); the focus redraw's UV is the focus view's, so the vignette
+// was evaluated across the focus view (its own falloff: the focus area darker, 2026-11-25 analysis). Set to the twin's
+// extent and the eye-screen viewport's own rule, the vignette is the eye's at the box's place.
+bool toneVignetteFix = true;
+ComPtr<ID3D11Buffer> toneVsFixed[2];
+UINT toneVsFixedBytes[2] = {0, 0};
+// abForce (Ctrl+Alt+8 / 9 / 0, development): one part of the focus views' work left out every frame (1 the two-eye
+// redraws, 2 the per-eye passes, 3 the post chain), to find which part makes the road pop in as black.
+int abForce = 0;
 ComPtr<ID3D11ShaderResourceView> whiteSrv;
 ID3D11ShaderResourceView* white_srv() {
     if (!whiteSrv && device) {
@@ -4543,6 +4554,50 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
                 if (sh == shadows.end() || !looks_like_view(sh->second.floats))
                     vsF[i] = vs[i];
             }
+    if (toneLike && toneVignetteFix && eyeScreen && !toneEyeVs && (e == 0 || e == 1))
+        for (int i = 0; i < kSlots; ++i) {
+            const auto sh = vs[i] && buffer_bytes(vs[i]) >= 1024 ? shadows.find(vs[i]) : shadows.end();
+            if (sh == shadows.end() || looks_like_view(sh->second.floats))
+                continue;
+            const std::vector<float>& src = sh->second.floats;
+            const double hw = eyes[e].eyeSize[0] / 2, hh = eyes[e].eyeSize[1] / 2;
+            const auto is = [](float f, double v) { return std::fabs(f - v) <= 1e-5 * std::fabs(v); };
+            size_t at = 0;
+            for (size_t k = 5; k + 3 < src.size() && !at; ++k)
+                if (is(src[k], hw) && is(src[k + 1], -hh) && is(src[k + 2], hw) && is(src[k + 3], hh) &&
+                    src[k - 5] > 16 && src[k - 4] > 16 && is(src[k - 2], 1.0 / src[k - 5]) && is(src[k - 1], 1.0 / src[k - 4]))
+                    at = k;
+            if (!at)
+                continue;
+            std::vector<float> f = src;
+            const double tw = pair_buffer_width(), th = pair_buffer_height();
+            const double vw = eyeScreenView[2], vh = eyeScreenView[3];
+            f[at - 5] = static_cast<float>(tw);
+            f[at - 4] = static_cast<float>(th);
+            f[at - 2] = static_cast<float>(1 / tw);
+            f[at - 1] = static_cast<float>(1 / th);
+            f[at] = static_cast<float>(vw / 2);
+            f[at + 1] = static_cast<float>(-vh / 2);
+            f[at + 2] = static_cast<float>(vw / 2 + eyeScreenView[0]);
+            f[at + 3] = static_cast<float>(vh / 2 + eyeScreenView[1]);
+            const UINT bytes = static_cast<UINT>(f.size() * 4);
+            if (!toneVsFixed[e] || toneVsFixedBytes[e] != bytes) {
+                const D3D11_BUFFER_DESC bd = {bytes, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+                toneVsFixed[e].Reset();
+                device->CreateBuffer(&bd, nullptr, &toneVsFixed[e]);
+                toneVsFixedBytes[e] = bytes;
+            }
+            if (toneVsFixed[e]) {
+                context->UpdateSubresource(toneVsFixed[e].Get(), 0, nullptr, f.data(), 0, 0);
+                vsF[i] = toneVsFixed[e].Get();
+                static unsigned vigLogged = 0;
+                if (vigLogged++ < 2)
+                    simqvfr::logf("acc api focus: the tone pass's vignette for focus view %d: VS%d [%zu..%zu] extent %gx%g, rule "
+                                  "%g %g %g %g (the eye's %g %g)", e, i, at - 5, at + 3, tw, th, f[at], f[at + 1],
+                                  f[at + 2], f[at + 3], hw, -hh);
+            }
+            break;
+        }
     drawBox = BoxDraw{};
     for (int i = 0; i < kSrvSlots; ++i) {
         srvTwin[i] = srvs[i];
@@ -6702,7 +6757,9 @@ void new_frame_if_needed() {
         fs.abGroup = (f - 1200) % config.abFrames < 30 ? -1 : fs.abSkip;  // settling after a switch
     }
     if (focusAllOff)
-        fs.abSkip = 4;  // Ctrl+Alt+8 (development)
+        fs.abSkip = 4;  // (development)
+    else if (abForce)
+        fs.abSkip = abForce;  // Ctrl+Alt+8 / 9 / 0 (development)
     fs.abOff = fs.abSkip == 4;
     const bool shown = fs.abSkip == 0 || fs.abSkip == 9;  // the focus views drawn and pasted
     if (warmFrames > 0)
@@ -8132,18 +8189,30 @@ void api_focus_frame_end() {
         dumpKeyDown = down;
         // Ctrl+Alt+1 / 2 / 3: the AO resample, the reflections' resample, the filter from the unfiltered tracing image,
         // each flipped while looking (which of them carries an artefact).
-        static bool extraDown[5] = {false, false, false, false, false};
-        for (int k = 0; k < 5; ++k) {  // Ctrl+Alt+4 to 8 (above)
+        static bool extraDown[7] = {false, false, false, false, false, false, false};
+        for (int k = 0; k < 7; ++k) {  // Ctrl+Alt+4 to 9 and 0 (above)
+            const int digit = k < 6 ? '4' + k : '0';
+            const int pad = k < 6 ? VK_NUMPAD4 + k : VK_NUMPAD0;
             const bool held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
-                              ((GetAsyncKeyState('4' + k) & 0x8000) || (GetAsyncKeyState(VK_NUMPAD4 + k) & 0x8000));
-            if (held && !extraDown[k]) {
-                bool& v = k == 0 ? toneEyeVs : k == 1 ? cutHeldOff : k == 2 ? toneKeepBigVs : k == 3 ? toneWhiteInputs : focusAllOff;
+                              ((GetAsyncKeyState(digit) & 0x8000) || (GetAsyncKeyState(pad) & 0x8000));
+            if (held && !extraDown[k] && k >= 4) {  // 8, 9, 0: one part of the focus work left out (again: none)
+                const int part = k - 3;
+                abForce = abForce == part ? 0 : part;
+                simqvfr::logf("acc api focus: switch %c (frame %llu): the focus views' %s left out: %s", digit,
+                              static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)),
+                              part == 1 ? "two-eye redraws" : part == 2 ? "per-eye passes" : "post chain",
+                              abForce == part ? "ON" : "off");
+                const int tone = abForce == part ? 1320 : 440;
+                std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
+            }
+            if (held && !extraDown[k] && k < 4) {
+                bool& v = k == 0 ? toneEyeVs : k == 1 ? cutHeldOff : k == 2 ? toneVignetteFix : toneWhiteInputs;
                 v = !v;
                 simqvfr::logf("acc api focus: switch %d (frame %llu): %s %s", 4 + k,
                               static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)),
                               k == 0 ? "the tone pass's vertex parameters as ACC wrote them:"
                               : k == 1 ? "the cut held off:"
-                              : k == 2 ? "the tone pass's large vertex buffer as ACC wrote it:"
+                              : k == 2 ? "the tone pass's vignette set for the focus view:"
                               : k == 3 ? "the focus tone redraw's untwinned inputs white:"
                                        : "the focus views' work all left out:",
                               v ? "ON" : "off");
