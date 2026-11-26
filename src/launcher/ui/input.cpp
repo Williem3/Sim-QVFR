@@ -191,8 +191,13 @@ void activate(Ctl id, int option) {
         return;
     case kReportOpen: open_panel(PanelKind::Report); return;
     case kOverviewCard:
-        if (option >= 0 && option < static_cast<int>(app.overviewTargets.size()))
-            jump_to(app.overviewTargets[static_cast<size_t>(option)]);
+        if (option >= 0 && option < static_cast<int>(app.overviewTargets.size())) {
+            // Games in the rail: in Settings (the rail's Settings button), not on the Game tab.
+            if (app.overviewTargets[static_cast<size_t>(option)].label == tr(L"Games in the rail"))
+                open_panel(PanelKind::Settings);
+            else
+                jump_to(app.overviewTargets[static_cast<size_t>(option)]);
+        }
         return;
     case kKofiTile: ShellExecuteW(app.hwnd, L"open", kSupportUrl, nullptr, nullptr, SW_SHOWNORMAL); return;
     case kPanelClose: close_panel(); return;
@@ -783,9 +788,13 @@ void on_key(WPARAM key) {
     }
     case kTopTab: {  // the tabs: Left and Right, Home and End
         const int i = static_cast<int>(tab_of(app.pane));
-        if (key == VK_LEFT || key == VK_RIGHT)
-            show_tab(static_cast<Tab>((i + (key == VK_RIGHT ? 1 : tab_count() - 1)) % tab_count()));
-        else if (key == VK_HOME || key == VK_END)
+        if (key == VK_LEFT || key == VK_RIGHT) {
+            int next = i;
+            do  // the next tab shown (a mod's layout may have fewer)
+                next = (next + (key == VK_RIGHT ? 1 : tab_count() - 1)) % tab_count();
+            while (!tab_shown(static_cast<Tab>(next)) && next != i);
+            show_tab(static_cast<Tab>(next));
+        } else if (key == VK_HOME || key == VK_END)
             show_tab(key == VK_HOME ? Tab::Overview : static_cast<Tab>(tab_count() - 1));
         break;
     }

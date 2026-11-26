@@ -20,6 +20,7 @@
 #include "../mod_update.h"
 #include "../layer_order.h"
 #include "../preflight.h"
+#include "../report.h"
 #include "../session_history.h"
 #include "../settings.h"
 #include "../update_check.h"
@@ -598,9 +599,6 @@ struct App {
     float modDetailScroll = 0, modDetailScrollMax = 0;
     std::wstring modsMessage;
     int modsTone = 3;
-    // The Mod settings card's sections opened or closed by the user (by "<mod id>/<entry index>"); others as their
-    // settings.json says ("collapsed").
-    std::map<std::wstring, bool> modSectionsOpen;
     bool lmuGameRead = false;
     std::wstring lmuGameMessage;
     int lmuGameTone = 3;
@@ -791,6 +789,9 @@ void mods_status_poll();
 // False (no card) for one of Sim-QVFR's own games.
 struct Card;
 bool mod_game_card(Card& card);
+// The shown game's mod as Report an issue sees it (pane_mods.cpp): whose it is (`community`: not Sim-QVFR's), where its
+// reports go (mod.json "issues"). False when it isn't a game a mod adds, or the mod names no repository.
+bool shown_game_issue_target(ModIssueTarget& target, bool& community);
 // A game a mod adds whose mod the core takes (its offline verdict isn't refused): it gets a tab by default.
 bool mod_game_approved(const games::GameInfo& game);
 // A game with a tab unless hidden: installed, or mod_game_approved (pane_games.cpp).
@@ -884,6 +885,11 @@ void paint();
 // shell.cpp: the tabs and their pages, the rail, the top bar and the page strip.
 // The tabs shown: the Developer tab only with [launcher] developer=1 (the last of kTabs).
 int tab_count();
+// The shown game's layout from its mod (layout.json, pane_mods.cpp), if it has one: `custom`; then the page in tab
+// `tab`'s place (Picture: its first, Headset: its second), or null when that tab isn't shown. Not custom: null.
+const ModPage* layout_page(Tab tab, bool& custom);
+// Whether tab `tab` shows for the shown game (a mod's layout may have fewer tabs than Picture and Headset).
+bool tab_shown(Tab tab);
 Tab tab_of(Pane pane);
 const wchar_t* tab_label(Tab tab);
 uint32_t section_color(Tab tab);

@@ -43,6 +43,11 @@ static_assert(std::size(kPaneLabels) == kPanes, "a name for every pane");
 bool pane_shown(int pane) {
     if (pane == static_cast<int>(Pane::Developer))  // [launcher] developer=1
         return app.s.developer;
+    if (pane == static_cast<int>(Pane::Picture) || pane == static_cast<int>(Pane::Headset)) {
+        bool custom = false;  // a mod's layout with fewer tabs: the one it hasn't
+        const ModPage* page = layout_page(pane == static_cast<int>(Pane::Picture) ? Tab::Picture : Tab::Headset, custom);
+        return !custom || page;
+    }
     return pane != static_cast<int>(Pane::LmuGame) || lmu_game_shown();
 }
 

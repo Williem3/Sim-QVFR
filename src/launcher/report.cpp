@@ -1049,8 +1049,9 @@ std::string url_encode(const std::wstring& text) {
 
 std::string issue_url(const std::wstring& repo, const char* form, const std::wstring& title,
                       const std::vector<IssueField>& fields, size_t max) {
-    const std::string head =
-        "https://github.com/" + utf8(repo) + "/issues/new?template=" + form + "&title=" + url_encode(title);
+    const std::string head = "https://github.com/" + utf8(repo) + "/issues/new?" +
+                             (form && *form ? "template=" + std::string(form) + "&" : std::string()) +
+                             "title=" + url_encode(title);
     const auto build = [&](const std::vector<IssueField>& f) {
         std::string url = head;
         for (const IssueField& field : f)
@@ -1080,6 +1081,82 @@ std::string issue_url(const std::wstring& repo, const char* form, const std::wst
         }
     }
     return url.size() <= max ? url : head.substr(0, std::min(head.size(), max));
+}
+
+IssueRoute issue_route(bool communityGame, bool modderRepo, bool coreFault) {
+    if (!communityGame)
+        return IssueRoute::Ours;
+    if (coreFault)
+        return IssueRoute::OursCoreFault;
+    return modderRepo ? IssueRoute::Modder : IssueRoute::ModderNoRepo;
+}
+
+std::wstring core_fault_note(const std::wstring& modName) {
+    return L"_Reported to Sim-QVFR, not to the author of " + modName +
+           L": the last crash was in Sim-QVFR's own core (sim-qvfr.dll)._\n\n";
+}
+
+namespace {
+
+// The value after "- **<label>:** " in issue_details' text, or "not known".
+std::wstring detail_line(const std::wstring& details, const std::wstring& label) {
+    const std::wstring key = L"- **" + label + L":** ";
+    const size_t at = details.find(key);
+    if (at == std::wstring::npos)
+        return L"not known";
+    const size_t from = at + key.size(), end = details.find(L'\n', from);
+    return details.substr(from, end == std::wstring::npos ? std::wstring::npos : end - from);
+}
+
+}  // namespace
+
+std::vector<IssueField> mod_issue_fields(const IssueReport& r, const ModIssueTarget& t) {
+    const std::wstring details = issue_details(r);
+    const auto value = [&](const std::string& key) -> std::wstring {
+        if (key == "what")
+            return r.description;
+        if (key == "files")
+            return r.zipName.empty() ? L"" : L"Drag in `" + r.zipName + L"` (Sim-QVFR's launcher saved it and showed it in Explorer) and any screenshots.\n";
+        if (key == "version")
+            return L"Sim-QVFR " + (r.version.empty() ? std::wstring(L"not known") : r.version);
+        if (key == "mod")
+            return t.modName + L" (" + t.modId + L")" + (t.modVersion.empty() ? L"" : L" v" + t.modVersion);
+        if (key == "game")
+            return t.game.empty() ? L"not known" : t.game;
+        if (key == "headset")
+            return detail_line(details, L"Headset");
+        if (key == "runtime")
+            return detail_line(details, L"OpenXR runtime");
+        if (key == "gpu")
+            return detail_line(details, L"GPU");
+        if (key == "settings")
+            return detail_line(details, L"Method") + L"; " + detail_line(details, L"Resolution") +
+                   (r.gameSettings.empty() ? L"" : L"; game: " + r.gameSettings);
+        if (key == "crash")
+            return r.lastCrash.empty() ? L"none" : r.lastCrash;
+        return {};
+    };
+    std::vector<IssueField> out;
+    for (const char* key : kModIssueKeys) {
+        const auto mapped = t.fields.find(key);
+        out.push_back({mapped != t.fields.end() ? mapped->second : std::string(key), value(key)});
+    }
+    return out;
+}
+
+std::string mod_issue_url(const IssueReport& r, const ModIssueTarget& t, size_t max) {
+    const std::wstring title = issue_title(r);
+    std::vector<IssueField> fields = mod_issue_fields(r, t);
+    if (!t.form.empty())
+        return issue_url(t.repo, t.form.c_str(), title, fields, max);
+    // No form of theirs: one body, "### <key>" sections, the long ones last (the trim takes from the end).
+    static const wchar_t* const kHeads[] = {L"What happened", L"Logs", L"Sim-QVFR", L"Mod", L"Game", L"Headset",
+                                            L"OpenXR runtime", L"GPU", L"Settings", L"Last crash"};
+    std::wstring body;
+    for (size_t i = 0; i < fields.size(); ++i)
+        if (!fields[i].value.empty())
+            body += L"### " + std::wstring(kHeads[i]) + L"\n\n" + fields[i].value + L"\n\n";
+    return issue_url(t.repo, "", title, {{"body", body}}, max);
 }
 
 }  // namespace simqvfr::launcher

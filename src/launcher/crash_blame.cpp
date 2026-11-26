@@ -359,6 +359,14 @@ void save_last_crash(const std::wstring& runtimeIni, const std::wstring& game, c
     WritePrivateProfileStringW(section, L"at", at, runtimeIni.c_str());
     WritePrivateProfileStringW(section, L"guarded", guarded ? L"1" : L"0", runtimeIni.c_str());
     WritePrivateProfileStringW(section, L"blame", blame_text(blame).c_str(), runtimeIni.c_str());
+    WritePrivateProfileStringW(section, L"owner", std::to_wstring(static_cast<int>(blame.owner)).c_str(), runtimeIni.c_str());
+}
+
+bool last_crash_in_core(const std::wstring& runtimeIni, const std::wstring& game) {
+    wchar_t kept[128] = {};
+    GetPrivateProfileStringW(L"last_crash", L"game", L"", kept, 128, runtimeIni.c_str());
+    return !game.empty() && game == kept &&
+           GetPrivateProfileIntW(L"last_crash", L"owner", -1, runtimeIni.c_str()) == static_cast<int>(CrashOwner::Core);
 }
 
 std::wstring last_crash_text(const std::wstring& runtimeIni) {

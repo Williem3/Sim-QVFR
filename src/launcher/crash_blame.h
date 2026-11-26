@@ -81,5 +81,8 @@ std::wstring blame_text(const CrashBlame& blame);
 void save_last_crash(const std::wstring& runtimeIni, const std::wstring& game, const CrashBlame& blame, bool guarded);
 // "" when none was kept.
 std::wstring last_crash_text(const std::wstring& runtimeIni);
+// Whether the last crash kept is game `game`'s and was in Sim-QVFR's core (its reports then go to Sim-QVFR, even for a
+// game a community mod adds).
+bool last_crash_in_core(const std::wstring& runtimeIni, const std::wstring& game);
 
 }  // namespace simqvfr::launcher

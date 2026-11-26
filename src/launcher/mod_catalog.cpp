@@ -15,6 +15,7 @@
 #include <windows.h>
 
 #include "../json.h"
+#include "core_cards.h"
 
 namespace simqvfr::launcher {
 
@@ -106,6 +107,29 @@ bool parse_mod_manifest(const std::string& text, ModEntry& mod, std::wstring& er
     mod.source = valid_source_link(source) ? ascii_wide(source) : std::wstring();
     mod.license = shown(root.string_at("license"), 40);
     mod.sdk = shown(root.string_at("sdk"), 32);
+    // Where its issues go (a bad block: left out, the source's repository and a plain issue then).
+    mod.issuesRepo = github_repo_of(mod.source);
+    mod.issuesTemplate.clear();
+    mod.issuesFields.clear();
+    mod.issuesBlock = false;
+    if (const json::Value* issues = root.find("issues"); issues && issues->type == json::Value::Type::Object) {
+        mod.issuesBlock = true;
+        if (const std::wstring repo = updates_repo(issues->string_at("repo")); !repo.empty())
+            mod.issuesRepo = repo;
+        const std::string form = issues->string_at("template");
+        const bool plain = form.size() > 4 && form.size() <= 64 && form.find_first_of("/\\:?&#%") == std::string::npos &&
+                           form.find("..") == std::string::npos &&
+                           (form.ends_with(".yml") || form.ends_with(".yaml") || form.ends_with(".md"));
+        if (plain)
+            mod.issuesTemplate = form;
+        if (const json::Value* fields = issues->find("fields"); fields && fields->type == json::Value::Type::Object)
+            for (const auto& [ours, theirs] : fields->members)
+                if (theirs.type == json::Value::Type::String && valid_mod_name(ours, false) && !theirs.text.empty() &&
+                    theirs.text.size() <= 64 &&
+                    theirs.text.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") ==
+                        std::string::npos && mod.issuesFields.size() < 16)
+                    mod.issuesFields[ours] = theirs.text;
+    }
     mod.minSimQvfr = shown(root.string_at("minSimQvfr"), 32);
     if (!mod.minSimQvfr.empty() && !known_version(mod.minSimQvfr)) {
         error = L"mod.json's minSimQvfr isn't a version (\"1.2.4\", \"1.2.4-nightly.20261126\")";
@@ -405,6 +429,21 @@ bool parse_mod_settings(const std::string& text, std::vector<ModSetting>& settin
             s.def = mod_number_text(d, s);
         } else if (type == "section") {
             s.kind = ModSetting::Kind::Section;
+            s.sectionId = v.string_at("id");
+            if (!s.sectionId.empty() && !valid_mod_name(s.sectionId, false))
+                return fail(L"a section's id isn't a name (a-z, 0-9 and _, up to 32)");
+            for (const ModSetting& other : settings)
+                if (!s.sectionId.empty() && other.sectionId == s.sectionId)
+                    return fail(L"two sections have the id " + ascii_wide(s.sectionId));
+            const std::string tab = v.string_at("tab");
+            if (tab == "picture")
+                s.tab = 0;
+            else if (tab == "headset")
+                s.tab = 1;
+            else if (tab.empty() || tab == "game")
+                s.tab = 2;
+            else
+                return fail(L"the section " + s.label + L"'s tab isn't picture, headset or game");
             const json::Value* collapsed = v.find("collapsed");
             s.collapsed = collapsed && collapsed->type == json::Value::Type::Bool && collapsed->boolean;
             if (s.label.empty())
@@ -470,6 +509,122 @@ bool parse_mod_settings(const std::string& text, std::vector<ModSetting>& settin
     return true;
 }
 
+bool parse_mod_layout(const std::string& text, const std::vector<ModSetting>& settings, std::vector<ModPage>& pages,
+                      std::vector<std::wstring>& notes, std::wstring& error) {
+    pages.clear();
+    notes.clear();
+    json::Value root;
+    if (!json::parse(text, root) || root.type != json::Value::Type::Object) {
+        error = L"layout.json isn't valid JSON";
+        return false;
+    }
+    const json::Value* list = root.find("pages");
+    if (!list || list->type != json::Value::Type::Array || list->items.empty() ||
+        list->items.size() > static_cast<size_t>(kModPagesMax)) {
+        error = L"layout.json needs \"pages\": 1 to " + std::to_wstring(kModPagesMax) + L" tabs";
+        return false;
+    }
+    for (const json::Value& p : list->items) {
+        ModPage page;
+        page.id = p.type == json::Value::Type::Object ? p.string_at("id") : std::string();
+        if (!valid_mod_name(page.id, false)) {
+            error = L"a tab of layout.json has no id (a-z, 0-9 and _, up to 32)";
+            pages.clear();
+            return false;
+        }
+        for (const ModPage& other : pages)
+            if (other.id == page.id) {
+                error = L"two tabs of layout.json have the id " + ascii_wide(page.id);
+                pages.clear();
+                return false;
+            }
+        page.label = shown(p.string_at("label"), kModPageLabel);
+        if (page.label.empty()) {
+            error = L"the tab " + ascii_wide(page.id) + L" has no label";
+            pages.clear();
+            return false;
+        }
+        const std::string icon = p.string_at("icon");
+        page.icon = icon == "circle" ? 1 : icon == "square" ? 0 : static_cast<int>(pages.size());
+        const json::Value* cards = p.find("cards");
+        if (!cards || cards->type != json::Value::Type::Array) {
+            error = L"the tab " + ascii_wide(page.id) + L" has no \"cards\" list";
+            pages.clear();
+            return false;
+        }
+        for (const json::Value& c : cards->items) {
+            if (page.cards.size() >= static_cast<size_t>(kModPageCards)) {
+                notes.push_back(L"the tab " + ascii_wide(page.id) + L" has more than " + std::to_wstring(kModPageCards) +
+                                L" cards: the rest are left out");
+                break;
+            }
+            ModCardRef ref;
+            const std::string core = c.type == json::Value::Type::Object ? c.string_at("core") : std::string();
+            const std::string mod = c.type == json::Value::Type::Object ? c.string_at("mod") : std::string();
+            if (core.empty() == mod.empty()) {
+                notes.push_back(L"a card of the tab " + ascii_wide(page.id) + L" names neither one \"core\" nor one \"mod\" card: left out");
+                continue;
+            }
+            ref.core = !core.empty();
+            ref.id = ref.core ? core : mod;
+            const std::wstring name = (ref.core ? L"core:" : L"mod:") + widen(ref.id);
+            if (ref.core && !known_core_card(ref.id.c_str())) {
+                notes.push_back(L"no card " + name + L" (unknown id): left out");
+                continue;
+            }
+            bool gameTab = false;
+            for (const CoreCardId& k : kCoreCards)
+                gameTab |= ref.core && k.page == 2 && ref.id == k.id;
+            if (gameTab) {
+                notes.push_back(name + L" is on the Game tab, which stays Sim-QVFR's own: left out");
+                continue;
+            }
+            if (!ref.core && std::none_of(settings.begin(), settings.end(), [&](const ModSetting& s) {
+                    return s.kind == ModSetting::Kind::Section && s.sectionId == ref.id;
+                })) {
+                notes.push_back(L"no section with the id " + widen(ref.id) + L" in settings.json: " + name + L" left out");
+                continue;
+            }
+            bool twice = false;
+            for (const ModPage& other : pages)
+                twice |= std::find(other.cards.begin(), other.cards.end(), ref) != other.cards.end();
+            twice |= std::find(page.cards.begin(), page.cards.end(), ref) != page.cards.end();
+            if (twice) {
+                notes.push_back(name + L" is placed twice: the second left out");
+                continue;
+            }
+            page.cards.push_back(ref);
+        }
+        pages.push_back(std::move(page));
+    }
+    return true;
+}
+
+std::vector<ModPage> default_layout() {
+    std::vector<ModPage> pages(2);
+    pages[0] = {"picture", L"Picture", 0, {}};
+    pages[1] = {"headset", L"Headset", 1, {}};
+    for (const CoreCardId& c : kCoreCards)
+        if (c.page < 2)
+            pages[static_cast<size_t>(c.page)].cards.push_back({true, c.id});
+    return pages;
+}
+
+std::wstring github_repo_of(const std::wstring& link) {
+    const std::wstring prefix = L"https://github.com/";
+    if (link.size() <= prefix.size() || _wcsnicmp(link.c_str(), prefix.c_str(), prefix.size()) != 0)
+        return {};
+    const std::wstring rest = link.substr(prefix.size());
+    const size_t a = rest.find(L'/');
+    if (a == std::wstring::npos || a == 0)
+        return {};
+    const size_t b = rest.find(L'/', a + 1);
+    std::string repo;
+    for (wchar_t c : rest.substr(0, b == std::wstring::npos ? std::wstring::npos : b))
+        repo += c < 0x80 ? static_cast<char>(c) : '?';
+    return updates_repo(repo);  // the same rules as an "updates" repository
+}
+
 std::vector<ModEntry> scan_mods(const std::wstring& modsFolder) {
     std::vector<ModEntry> mods;
     std::error_code ec;
@@ -495,6 +650,9 @@ std::vector<ModEntry> scan_mods(const std::wstring& modsFolder) {
             if (read_file(it->path() / L"settings.json", text))
                 parse_mod_settings(text, mod.settings, mod.settingsError);
             refresh_mod_status(mod);
+            if (read_file(it->path() / L"layout.json", text) &&
+                !parse_mod_layout(text, mod.settings, mod.pages, mod.layoutNotes, mod.layoutError))
+                mod.pages.clear();
         }
         mods.push_back(std::move(mod));
     }

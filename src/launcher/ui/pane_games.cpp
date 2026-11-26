@@ -407,14 +407,27 @@ Card cpu_card() {
     return c;
 }
 
-// The Game tab's cards, in order: what everyone needs first (the checks, racing online, getting help), the game's CPU,
-// then the last sessions and the games, the OpenXR layers (for troubleshooting) last.
-float game_page(float x, float y, float w, bool draw) {
-    std::vector<Card> cards = {checks_card(), online_card(), help_card(), cpu_card(),
-                               diagnostics_card(), games_card(), mods_card(), layers_card()};
-    if (Card own; mod_game_card(own))  // a game a mod adds: its mod first
-        cards.insert(cards.begin(), std::move(own));
-    return card_grid(cards, x, y, w, draw);
+// The Game tab's cards by their ids (core_cards.h): what everyone needs first (the checks, racing online, getting help),
+// the game's CPU, then the last sessions, the OpenXR layers (for troubleshooting) last. The tab is Sim-QVFR's own on
+// every game (tab_cards); the games' list is in Settings.
+bool game_core_card(const std::string& id, Card& out) {
+    if (id == "launch_checks")
+        out = checks_card();
+    else if (id == "online")
+        out = online_card();
+    else if (id == "get_help")
+        out = help_card();
+    else if (id == "cpu")
+        out = cpu_card();
+    else if (id == "diagnostics")
+        out = diagnostics_card();
+    else if (id == "openxr_layers")
+        out = layers_card();
+    else
+        return false;
+    return true;
 }
+
+float game_page(float x, float y, float w, bool draw) { return card_grid(tab_cards(Tab::Game), x, y, w, draw); }
 
 }  // namespace simqvfr::launcher::ui::win

@@ -852,36 +852,44 @@ Card frame_generation_card() {
 }
 
 // The cards this game and these settings show, in reading order.
-std::vector<Card> picture_cards() {
-    std::vector<Card> cards = {resolution_card(), foveation_card(), preview_card()};
-    if (game_has(&games::GameFeatures::gpuRegulator))
-        cards.push_back(regulator_card());
-    if (game_has(&games::GameFeatures::sharpening))  // every game whose compositor runs; after Foveation, as in the headset
-        cards.push_back(color_card());
-    if (game_has(&games::GameFeatures::carLighting))  // LMU: after Color, as in the headset menu's Color page
-        cards.push_back(night_cars_card());
-    if (game_has(&games::GameFeatures::fovCrop) || game_has(&games::GameFeatures::helmet))
-        cards.push_back(view_card());
-    if (rendering_shown())
-        cards.push_back(rendering_card());
-    // Each feature's card holds its switch; what its switch turns on follows straight under it.
-    if (game_has(&games::GameFeatures::sideLoadedDlss) && fsr_pc()) {
-        cards.push_back(fsr_card());  // no NVIDIA RTX card: AMD FSR, the same settings
-    } else if (game_has(&games::GameFeatures::sideLoadedDlss)) {
-        cards.push_back(dlss_card());
-        if (own_dlss_available() && app.s.dlss.on)
-            cards.push_back(nr_card());
-    }
-    if (game_has(&games::GameFeatures::foveatedDlss)) {
-        cards.push_back(cheeky_card());
-        if (game_has(&games::GameFeatures::frameGeneration) && app.s.cheeky.load)
-            cards.push_back(frame_generation_card());
-    }
-    return cards;
-}
-
 }  // namespace
 
-float picture_page(float x, float y, float w, bool draw) { return card_grid(picture_cards(), x, y, w, draw); }
+// The Picture tab's cards by their ids (core_cards.h, today's order there), each where its game has the feature.
+bool picture_core_card(const std::string& id, Card& out) {
+    const bool dlss = game_has(&games::GameFeatures::sideLoadedDlss);
+    if (id == "resolution")
+        out = resolution_card();
+    else if (id == "foveation")
+        out = foveation_card();
+    else if (id == "preview")
+        out = preview_card();
+    else if (id == "gpu_regulator" && game_has(&games::GameFeatures::gpuRegulator))
+        out = regulator_card();
+    else if (id == "color" && game_has(&games::GameFeatures::sharpening))  // every game whose compositor runs
+        out = color_card();
+    else if (id == "game_lighting" && game_has(&games::GameFeatures::carLighting))  // LMU: after Color, as in the headset
+        out = night_cars_card();
+    else if (id == "view_helmet" && (game_has(&games::GameFeatures::fovCrop) || game_has(&games::GameFeatures::helmet)))
+        out = view_card();
+    else if (id == "rendering" && rendering_shown())
+        out = rendering_card();
+    // Each feature's card holds its switch; what its switch turns on follows straight under it.
+    else if (id == "fsr" && dlss && fsr_pc())  // no NVIDIA RTX card: AMD FSR, the same settings
+        out = fsr_card();
+    else if (id == "dlss" && dlss && !fsr_pc())
+        out = dlss_card();
+    else if (id == "dlss_nr" && dlss && !fsr_pc() && own_dlss_available() && app.s.dlss.on)
+        out = nr_card();
+    else if (id == "foveated_dlss" && game_has(&games::GameFeatures::foveatedDlss))
+        out = cheeky_card();
+    else if (id == "frame_generation" && game_has(&games::GameFeatures::foveatedDlss) &&
+             game_has(&games::GameFeatures::frameGeneration) && app.s.cheeky.load)
+        out = frame_generation_card();
+    else
+        return false;
+    return true;
+}
+
+float picture_page(float x, float y, float w, bool draw) { return card_grid(tab_cards(Tab::Picture), x, y, w, draw); }
 
 }  // namespace simqvfr::launcher::ui::win

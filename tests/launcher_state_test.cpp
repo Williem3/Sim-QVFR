@@ -3,7 +3,9 @@
 // launch's explicit registrations (explicit_layers.h) on a scratch registry key.
 #include "launcher_test_kit.h"
 #include "launcher/crash_blame.h"
+#include "launcher/core_cards.h"
 #include "launcher/mod_catalog.h"
+#include "launcher/report.h"
 #include "launcher/safe_mode.h"
 
 #include <dbghelp.h>
@@ -1063,6 +1065,163 @@ void mod_settings_types_checks() {
     fs::remove_all(dir, ec);
 }
 
+// A mod's own game tabs (layout.json), its sections placed by id or on a tab of a game it doesn't add, the default
+// layout (today's tabs) and the first-party mods' layout files that reproduce it; where reports go.
+void mod_layout_checks() {
+    std::vector<ModSetting> s;
+    std::wstring error;
+    check(parse_mod_settings(R"({"settings":[
+        {"type":"section","id":"look","label":"Look","tab":"picture"},
+        {"key":"glare","type":"toggle"},
+        {"type":"section","id":"diag","label":"Diagnostics","tab":"headset"},
+        {"type":"section","label":"Plain"}]})", s, error) &&
+              s[0].sectionId == "look" && s[0].tab == 0 && s[2].tab == 1 && s[3].tab == 2 && s[3].sectionId.empty(),
+          "layout: a section's id and tab (default game)");
+    check(!parse_mod_settings(R"({"settings":[{"type":"section","label":"A","tab":"overview"}]})", s, error) &&
+              !parse_mod_settings(R"({"settings":[{"type":"section","id":"a","label":"A"},{"type":"section","id":"a","label":"B"}]})", s, error) &&
+              !parse_mod_settings(R"({"settings":[{"type":"section","id":"Bad Id","label":"A"}]})", s, error),
+          "layout: a bad tab, a section id twice or not a name refuses settings.json");
+    parse_mod_settings(R"({"settings":[{"type":"section","id":"look","label":"Look"},{"key":"glare","type":"toggle"},
+        {"type":"section","id":"diag","label":"Diagnostics"}]})", s, error);
+
+    std::vector<ModPage> pages;
+    std::vector<std::wstring> notes;
+    check(parse_mod_layout(R"({"pages":[
+        {"id":"look","label":"Look","icon":"square","cards":[{"mod":"look"},{"core":"resolution"},{"core":"foveation"}]},
+        {"id":"diag","label":"Diagnostics","icon":"circle","cards":[{"mod":"diag"},{"core":"overlay"}]}]})",
+                           s, pages, notes, error) &&
+              pages.size() == 2 && notes.empty() && pages[0].label == L"Look" && pages[0].icon == 0 && pages[1].icon == 1 &&
+              pages[0].cards.size() == 3 && !pages[0].cards[0].core && pages[0].cards[0].id == "look" &&
+              pages[0].cards[1].core && pages[0].cards[1].id == "resolution",
+          "layout: tabs of core and mod cards, in order");
+    check(parse_mod_layout(R"({"pages":[{"id":"a","label":"A","cards":[{"core":"warp_drive"},{"core":"launch_checks"},
+        {"core":"openxr_layers"},{"mod":"nothing"},{"core":"clock"},{"core":"clock"},{"core":"clock","mod":"look"},{}]}]})",
+                           s, pages, notes, error) &&
+              pages.size() == 1 && pages[0].cards.size() == 1 && pages[0].cards[0].id == "clock" && notes.size() == 7,
+          "layout: unknown ids, Game tab cards, missing sections, twice and malformed cards left out, each said");
+    check(notes[0].find(L"core:warp_drive") != std::wstring::npos && notes[1].find(L"Game tab") != std::wstring::npos,
+          "layout: the notes name the card and why");
+    for (const char* bad : {R"({"pages":[]})", R"({"pages":[{"id":"a","label":"A","cards":[]},{"id":"b","label":"B","cards":[]},
+                                                 {"id":"c","label":"C","cards":[]}]})",
+                            R"({"pages":[{"id":"a","cards":[]}]})", R"({"pages":[{"id":"a","label":"A"}]})",
+                            R"({"pages":[{"id":"a","label":"A","cards":[]},{"id":"a","label":"B","cards":[]}]})",
+                            R"({"pages":[{"label":"A","cards":[]}]})", "not json", R"({"tabs":[]})"})
+        check(!parse_mod_layout(bad, s, pages, notes, error) && pages.empty() && !error.empty(),
+              "layout: no tabs, more than two, no label, no cards, an id twice or none refuse layout.json");
+
+    // The default layout: today's Picture and Headset tabs, every card of core_cards.h in its order.
+    const std::vector<ModPage> def = default_layout();
+    size_t picture = 0, headset = 0;
+    for (const CoreCardId& c : kCoreCards) {
+        picture += c.page == 0 ? 1 : 0;
+        headset += c.page == 1 ? 1 : 0;
+    }
+    check(def.size() == 2 && def[0].label == L"Picture" && def[1].label == L"Headset" && def[0].cards.size() == picture &&
+              def[1].cards.size() == headset && def[0].cards.front().id == "resolution" && def[1].cards.back().id == "hotkeys",
+          "layout: the default is today's Picture and Headset tabs");
+    // Sim-QVFR's own mods' layout.json: the default, exactly (the reference examples).
+    const fs::path games = fs::path(__FILE__).parent_path().parent_path() / L"src" / L"games";
+    int read = 0;
+    for (const wchar_t* game : {L"ace", L"lmu", L"rf2", L"scssoftware", L"xplane"}) {
+        std::ifstream in(games / game / L"layout.json", std::ios::binary);
+        if (!in)
+            continue;
+        ++read;
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        std::vector<ModSetting> none;
+        check(parse_mod_layout(text, none, pages, notes, error) && notes.empty() && pages == def,
+              "layout: a first-party mod's layout.json reproduces today's tabs");
+    }
+    check(read == 5 || read == 0, "layout: every first-party mod has its layout.json");
+    check(known_core_card("dlss_nr") && !known_core_card("games") && guardrail_card("get_help") && !guardrail_card("clock"),
+          "layout: the core card ids; the guardrail cards");
+
+    // mod.json "issues": its repository, form and field ids.
+    ModEntry m;
+    check(parse_mod_manifest(R"({"id":"ams2","dll":"a.dll","source":"https://github.com/oxhype/ams2-qvfr/tree/main/src",
+        "license":"MIT"})", m, error) &&
+              m.issuesRepo == L"oxhype/ams2-qvfr" && m.issuesTemplate.empty() && !m.issuesBlock,
+          "issues: without a block, the source's GitHub repository and a plain issue");
+    check(parse_mod_manifest(R"({"id":"ams2","dll":"a.dll","source":"https://github.com/oxhype/ams2-qvfr","license":"MIT",
+        "issues":{"repo":"oxhype/ams2-issues","template":"sqvfr-report.yml","fields":{"what":"description","gpu":"graphics",
+        "Bad Key":"x","crash":"has space"}}})", m, error) &&
+              m.issuesRepo == L"oxhype/ams2-issues" && m.issuesTemplate == "sqvfr-report.yml" && m.issuesFields.size() == 2 &&
+              m.issuesFields["what"] == "description",
+          "issues: the block's repository, form and field map (bad entries left out)");
+    check(parse_mod_manifest(R"({"id":"ams2","dll":"a.dll","source":"https://gitlab.com/x/y","license":"MIT",
+        "issues":{"template":"../evil.yml"}})", m, error) &&
+              m.issuesRepo.empty() && m.issuesTemplate.empty(),
+          "issues: no GitHub repository, and a form name that isn't a plain file name, left out");
+    check(github_repo_of(L"https://github.com/a/b/tree/x") == L"a/b" && github_repo_of(L"https://github.com/a").empty() &&
+              github_repo_of(L"https://example.org/a/b").empty(),
+          "issues: a GitHub link's repository");
+
+    // Where reports go.
+    check(issue_route(false, true, false) == IssueRoute::Ours && issue_route(false, false, true) == IssueRoute::Ours,
+          "report: Sim-QVFR's own games and mods report to Sim-QVFR");
+    check(issue_route(true, true, false) == IssueRoute::Modder && issue_route(true, false, false) == IssueRoute::ModderNoRepo,
+          "report: a community mod's game reports to its author, never to Sim-QVFR");
+    check(issue_route(true, true, true) == IssueRoute::OursCoreFault && issue_route(true, false, true) == IssueRoute::OursCoreFault,
+          "report: a crash in Sim-QVFR's core goes to Sim-QVFR, even for a community mod's game");
+    check(core_fault_note(L"AMS2 QVFR").find(L"AMS2 QVFR") != std::wstring::npos, "report: and it says so");
+
+    IssueReport r;
+    r.version = L"1.2.4-nightly.20261126";
+    r.description = L"The focus view flickers";
+    r.zipName = L"sim-qvfr-report.zip";
+    r.lastCrash = L"AMS2, 2026-11-26 21:00: 0xC0000005 in ams2-qvfr.dll+0x10";
+    ModIssueTarget t;
+    t.repo = L"oxhype/ams2-qvfr";
+    t.form = "sqvfr-report.yml";
+    t.fields = {{"what", "description"}};
+    t.modId = L"ams2";
+    t.modName = L"AMS2 QVFR";
+    t.modVersion = L"0.3.0";
+    t.game = L"Automobilista 2";
+    const std::vector<IssueField> fields = mod_issue_fields(r, t);
+    check(fields.size() == std::size(kModIssueKeys) && fields[0].id == "description" && fields[0].value == r.description &&
+              fields[2].id == "version" && fields[3].value == L"AMS2 QVFR (ams2) v0.3.0" && fields[4].value == L"Automobilista 2" &&
+              fields[9].value == r.lastCrash,
+          "report: the author's form gets every key, under its own ids where it maps them");
+    const std::string url = mod_issue_url(r, t);
+    check(url.rfind("https://github.com/oxhype/ams2-qvfr/issues/new?template=sqvfr-report.yml&title=", 0) == 0 &&
+              url.find("&description=The%20focus%20view%20flickers") != std::string::npos &&
+              url.find("&mod=AMS2%20QVFR") != std::string::npos,
+          "report: the new-issue link on the author's form, prefilled");
+    t.form.clear();
+    const std::string plain = mod_issue_url(r, t);
+    check(plain.rfind("https://github.com/oxhype/ams2-qvfr/issues/new?title=", 0) == 0 &&
+              plain.find("template=") == std::string::npos && plain.find("&body=") != std::string::npos &&
+              plain.find("Last%20crash") != std::string::npos,
+          "report: no form of theirs: a plain issue, every field in its body");
+    r.description = std::wstring(20000, L'x') + L"\n";
+    for (int k = 0; k < 400; ++k)
+        r.description += L"a long line of what happened, over and over\n";
+    t.form = "sqvfr-report.yml";
+    const std::string longUrl = mod_issue_url(r, t, 2000);
+    check(longUrl.size() <= 2000 && longUrl.find("Trimmed") != std::string::npos, "report: a long report is trimmed to fit, and says so");
+    t.form.clear();
+    const std::string longPlain = mod_issue_url(r, t, 2000);
+    check(longPlain.size() <= 2000, "report: a long plain issue fits too");
+
+    // The last crash's owner, kept for the routing.
+    const fs::path dir = fs::temp_directory_path() / L"sim-qvfr-layout-test";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    const std::wstring runtime = (dir / L"runtime.ini").wstring();
+    DeleteFileW(runtime.c_str());
+    CrashBlame core;
+    core.owner = CrashOwner::Core;
+    core.fault = CrashFault{CrashFault::From::Windows, L"E:\\pkg\\layer\\sim-qvfr.dll", 0xC0000005, 0x10};
+    save_last_crash(runtime, L"Automobilista 2", core, false);
+    check(last_crash_in_core(runtime, L"Automobilista 2") && !last_crash_in_core(runtime, L"Le Mans Ultimate"),
+          "report: a crash in the core is known as that game's");
+    core.owner = CrashOwner::TheirMod;
+    save_last_crash(runtime, L"Automobilista 2", core, false);
+    check(!last_crash_in_core(runtime, L"Automobilista 2"), "report: a crash in the mod isn't the core's");
+    fs::remove_all(dir, ec);
+}
+
 void mod_catalog_checks() {
     const fs::path dir = fs::temp_directory_path() / L"sim-qvfr-mod-catalog-test";
     std::error_code ec;
@@ -1522,6 +1681,7 @@ int SIM_QVFR_TEST_MAIN() {
     per_game_folder_checks();
     mod_catalog_checks();
     mod_settings_types_checks();
+    mod_layout_checks();
     game_tabs_checks();
     launch_status_checks();
     crash_blame_checks();

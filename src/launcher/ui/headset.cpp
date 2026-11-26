@@ -224,15 +224,27 @@ Card hotkeys_card() {
     return c;
 }
 
-std::vector<Card> headset_cards() {
-    std::vector<Card> cards = {menu_card(), overlay_card(), clock_card(), placement_card(), hotkeys_card()};
-    if (game_has(&games::GameFeatures::eyeOff))  // a game whose eye passes can be turned off (LMU)
-        cards.insert(cards.begin() + 3, vision_card());
-    return cards;
-}
-
 }  // namespace
 
-float headset_page(float x, float y, float w, bool draw) { return card_grid(headset_cards(), x, y, w, draw); }
+// The Headset tab's cards by their ids (core_cards.h).
+bool headset_core_card(const std::string& id, Card& out) {
+    if (id == "headset_menu")
+        out = menu_card();
+    else if (id == "overlay")
+        out = overlay_card();
+    else if (id == "clock")
+        out = clock_card();
+    else if (id == "vision" && game_has(&games::GameFeatures::eyeOff))  // a game whose eye passes can be turned off (LMU)
+        out = vision_card();
+    else if (id == "placement")
+        out = placement_card();
+    else if (id == "hotkeys")
+        out = hotkeys_card();
+    else
+        return false;
+    return true;
+}
+
+float headset_page(float x, float y, float w, bool draw) { return card_grid(tab_cards(Tab::Headset), x, y, w, draw); }
 
 }  // namespace simqvfr::launcher::ui::win

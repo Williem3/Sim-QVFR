@@ -128,7 +128,15 @@ Card help_card();
 Card games_card();
 Card online_card();  // racing online: offline only, or LMU's anti-cheat switch and its risk
 Card layers_card();
-Card mods_card();  // the installed game mods: who made them, approval, Allow online, their settings
+// Sim-QVFR's own cards by their ids (core_cards.h): false when `id` isn't one of that tab's, or its game hasn't the
+// feature (picture.cpp, headset.cpp, pane_games.cpp).
+bool picture_core_card(const std::string& id, Card& out);
+bool headset_core_card(const std::string& id, Card& out);
+bool game_core_card(const std::string& id, Card& out);
+// A tab's cards for the shown game (pane_mods.cpp): Sim-QVFR's in today's order, or for a game a mod adds with a
+// layout.json, that layout's (Picture's and Headset's places; the Game tab is always Sim-QVFR's); then the mods'
+// sections that name that tab, each a card "From <mod>".
+std::vector<Card> tab_cards(Tab tab);
 
 // The card menu's Reset this card: asks first, then the card's settings go back to their defaults (a change like any
 // other: saved and sent to a running game).

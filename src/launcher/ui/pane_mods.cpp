@@ -19,7 +19,9 @@
 
 #include "../launcher.h"
 #include "../mod_catalog.h"
+#include "../core_cards.h"
 #include "../mod_update.h"
+#include "../report.h"
 #include "../update_check.h"
 #include "launcher_version.h"
 #include "../../games/game.h"
@@ -831,6 +833,19 @@ float details_content(size_t i, float x, float y, float w, bool draw) {
                                     app.canvas.text(fit(built, t::kMono, vw), t::kMono, {vx, vy, vw, 20}, col(app.c->label));
                                 return 20.0f;
                             }});
+        // Its layout.json: what was left out of it, or why it isn't used (the game then has the default tabs).
+        if (!m.layoutError.empty() || !m.layoutNotes.empty()) {
+            std::wstring text = m.layoutError.empty() ? L"" : m.layoutError + L" (the default tabs are used).";
+            for (const std::wstring& n : m.layoutNotes)
+                text += (text.empty() ? L"" : L"\n") + n;
+            rows.push_back({tr(L"Layout"), [text](float vx, float vy, float vw, bool d) {
+                                const float th = app.canvas.measure_height(text, t::kCallout, vw);
+                                if (d)
+                                    app.canvas.text(text, t::kCallout, {vx, vy, vw, th + 2}, col(app.c->warning),
+                                                    Align::Leading, false, true);
+                                return std::max(20.0f, th);
+                            }});
+        }
         if (!st.facts.sha256.empty())
             rows.push_back({tr(L"File hash"), [&st](float vx, float vy, float vw, bool d) {
                                 if (d) {
@@ -1207,13 +1222,6 @@ Ctl setting_ctl(size_t mod, size_t k) {
     return static_cast<Ctl>(kModSetting0 + static_cast<int>(mod) * kModSettingsMax + static_cast<int>(k));
 }
 
-// Section `k` of mod `m` open: as the user left it, else as its settings.json says.
-std::wstring section_key(const ModEntry& m, size_t k) { return m.id + L"/" + std::to_wstring(k); }
-bool section_open(const ModEntry& m, size_t k) {
-    const auto it = app.modSectionsOpen.find(section_key(m, k));
-    return it != app.modSectionsOpen.end() ? it->second : !m.settings[k].collapsed;
-}
-
 // The hits a control just pushed (`id`'s) show its tooltip.
 void tip_hits(Ctl id, const std::wstring& tip) {
     if (tip.empty())
@@ -1233,21 +1241,18 @@ void disabled_row(Body& b, const ModSetting& s, const std::wstring& value, const
         s.label + L": " + value + L". " + desc);
 }
 
-// A mod's settings (its settings.json), on the Game tab of a game it covers: its sections (collapsible), presets,
-// switches, choices, sliders, numbers, texts and images, each shown and usable as its show_if and enable_if say.
-void settings_rows(Body& b, size_t i) {
+// One card's worth of a mod's settings: the entries of section `section` (its index; -1: those before the first section),
+// each shown and usable as its show_if and enable_if say. A section closed at first ("collapsed") keeps them behind More.
+void settings_rows(Body& b, size_t i, int section);
+
+void settings_rows_of(Body& b, size_t i, int section) {
     const ModEntry& m = app.mods[i];
-    if (!m.settingsError.empty())
-        b.note(m.settingsError);
     const ModValues values = mod_values(app.ini, m.id, m.settings);
     const bool running = game_running();
     const OwnHelpOnly ownHelp;  // no Sim-QVFR help icon on a label of theirs
     for (size_t k = 0; k < m.settings.size() && k < static_cast<size_t>(kModSettingsMax); ++k) {
         const ModSetting& s = m.settings[k];
-        if (!mod_setting_shown(m.settings, k, values))
-            continue;
-        // In a closed section: only its heading shows.
-        if (s.section >= 0 && static_cast<size_t>(s.section) < m.settings.size() && !section_open(m, static_cast<size_t>(s.section)))
+        if (s.kind == ModSetting::Kind::Section || s.section != section || !mod_setting_shown(m.settings, k, values))
             continue;
         const Ctl id = setting_ctl(i, k);
         const bool enabled = mod_setting_enabled(m.settings, k, values);
@@ -1259,27 +1264,7 @@ void settings_rows(Body& b, size_t i) {
                                                                                   m.settings)}});
         const std::string value = s.has_value() ? values.at(s.key) : std::string();
         switch (s.kind) {
-        case ModSetting::Kind::Section: {
-            // A heading with a chevron, its description under it; a click opens or closes it.
-            const bool open = section_open(m, k);
-            const float dh = s.help.empty() ? 0 : app.canvas.measure_height(s.help, t::kCallout, b.width());
-            const float h = 24 + (dh > 0 ? 2 + dh : 0);
-            if (k > 0)
-                b.divider();
-            b.custom(h, [&s, open, dh, id](const Rect& r) {
-                app.canvas.path(open ? kIconChevronDown : kIconChevronRight, {r.x, r.y + 6, 12, 12}, 16,
-                                col(app.c->label_secondary), 1.6f);
-                app.canvas.text(s.label, t::kBodyStrong, {r.x + 18, r.y, r.w - 18, 24}, col(app.c->label));
-                if (dh > 0)
-                    app.canvas.text(s.help, t::kCallout, {r.x, r.y + 26, r.w, dh + 2}, col(app.c->label_secondary),
-                                    Align::Leading, false, true);
-                const Rect hit{r.x, r.y, std::min(r.w, 18 + std::ceil(app.canvas.measure(s.label, t::kBodyStrong)) + 4), 24};
-                app.hits.push_back({id, hit, -1, s.tooltip, s.label, open ? 1 : 0, s.help});
-                if (focused(id))
-                    focus_ring(hit.inset(-2, 0), t::kRadiusControl);
-            });
-            continue;
-        }
+        case ModSetting::Kind::Section: break;
         case ModSetting::Kind::Toggle:
             b.toggle(id, s.label, value == "1", enabled ? s.help : (s.help.empty() ? why : s.help + L" " + why), !enabled,
                      Applies::NextLaunch);
@@ -1380,6 +1365,24 @@ void settings_rows(Body& b, size_t i) {
         if (b.drawing())
             tip_hits(id, s.tooltip);
     }
+}
+
+void settings_rows(Body& b, size_t i, int section) {
+    const ModEntry& m = app.mods[i];
+    if (section >= 0 && static_cast<size_t>(section) < m.settings.size()) {
+        const ModSetting& head = m.settings[static_cast<size_t>(section)];
+        if (!head.help.empty())
+            b.note(head.help);
+        if (head.collapsed) {
+            std::vector<std::wstring> labels;
+            for (const ModSetting& s : m.settings)
+                if (s.section == section && s.kind != ModSetting::Kind::Section)
+                    labels.push_back(s.label);
+            b.more(head.label, labels, [i, section](Body& inner) { settings_rows_of(inner, i, section); });
+            return;
+        }
+    }
+    settings_rows_of(b, i, section);
 }
 
 // The number of mod `i`'s entry `k`: a field for the exact value (the main button writes it, on its step and range).
@@ -1561,11 +1564,8 @@ bool mods_press(Ctl id, int option) {
             return true;
         const ModEntry& m = app.mods[i];
         const ModSetting& s = m.settings[k];
-        if (s.kind == ModSetting::Kind::Section) {  // opened or closed, for this launcher's run
-            app.modSectionsOpen[section_key(m, k)] = !section_open(m, k);
-            InvalidateRect(app.hwnd, nullptr, FALSE);
+        if (s.kind == ModSetting::Kind::Section)  // a card's title: nothing to press
             return true;
-        }
         // Hidden or greyed out by its conditions: nothing to do.
         const ModValues values = mod_values(app.ini, m.id, m.settings);
         if (!mod_setting_shown(m.settings, k, values) || !mod_setting_enabled(m.settings, k, values))
@@ -1672,6 +1672,10 @@ float settings_pane(float x, float y, float w, bool draw) {
         });
         mod_group(b, tr(L"Developer folder"), tr(L"Your own builds"), developer);
     }
+    // The games in the rail and their colours (Games in the rail, once on the Game tab).
+    b.divider();
+    b.group(tr(L"Games in the rail"));
+    games_card().body(b);
 #if defined(SIM_QVFR_NIGHTLY)
     // The release channel: this is a nightly; the way back to stable (update_install.cpp start_go_stable).
     b.group(tr(L"Release channel"));
@@ -1769,29 +1773,148 @@ bool mod_game_card(Card& card) {
     return true;
 }
 
-Card mods_card() {
+namespace {
+
+// The mod (its index in app.mods) that adds the shown game, or app.mods.size().
+size_t shown_game_mod() {
+    const games::ModGame* mg = games::mod_game(&games::launcher_game());
+    if (!mg)
+        return app.mods.size();
     ensure_read();
-    Card c{Tab::Game, tr(L"Mod settings")};
-    c.body = [](Body& b) {
-        const std::wstring game = games::wide_id(games::launcher_game());
-        bool any = false;
-        for (size_t i = 0; i < app.mods.size(); ++i) {
-            const ModEntry& m = app.mods[i];
-            if (m.settings.empty() && m.settingsError.empty())
-                continue;
-            if (std::none_of(m.games.begin(), m.games.end(),
-                             [&](const std::wstring& g) { return _wcsicmp(g.c_str(), game.c_str()) == 0; }))
-                continue;
-            if (any)
-                b.divider();
-            any = true;
-            b.group(m.name);
-            settings_rows(b, i);
-        }
-        if (!any)
-            b.note(tr(L"No installed mod has settings for this game. Settings (in the rail) lists every mod."));
+    for (size_t i = 0; i < app.mods.size(); ++i)
+        if (_wcsicmp(app.mods[i].id.c_str(), mg->modId.c_str()) == 0 && _wcsicmp(app.mods[i].folder.c_str(), mg->folder.c_str()) == 0)
+            return i;
+    return app.mods.size();
+}
+
+// A mod's section (`section`; -1: its entries before the first) as a card of its own; `from`: headed "From <mod>" (a
+// game the mod doesn't add).
+Card section_card(size_t i, int section, Tab tab, bool from) {
+    const ModEntry& m = app.mods[i];
+    // Its title: the section's label, its first line whose it is; the entries before any section: "From <mod>".
+    const std::wstring from_ = trf(L"From {mod}", {{L"mod", m.name}});
+    const std::wstring title = section >= 0 ? m.settings[static_cast<size_t>(section)].label : from_;
+    Card c{tab, title, Applies::NextLaunch};
+    const bool line = from && section >= 0;
+    c.body = [i, section, line, from_](Body& b) {
+        if (line)
+            b.chip(3, from_);
+        if (i < app.mods.size())
+            settings_rows(b, i, section);
     };
     return c;
+}
+
+// The sections of every mod covering the shown game whose "tab" is `tab` (their entries before the first section: the
+// Game tab), each a card "From <mod>"; `skip`: the mod whose layout already places its own sections.
+void mod_section_cards(Tab tab, size_t skip, std::vector<Card>& out) {
+    ensure_read();
+    const int want = tab == Tab::Picture ? 0 : tab == Tab::Headset ? 1 : 2;  // ModSetting::tab
+    const std::wstring game = games::wide_id(games::launcher_game());
+    for (size_t i = 0; i < app.mods.size(); ++i) {
+        const ModEntry& m = app.mods[i];
+        if (i == skip || (m.settings.empty() && m.settingsError.empty()) ||
+            std::none_of(m.games.begin(), m.games.end(),
+                         [&](const std::wstring& g) { return _wcsicmp(g.c_str(), game.c_str()) == 0; }))
+            continue;
+        if (!m.settingsError.empty()) {  // its settings.json can't be used: said where its settings would be
+            if (tab == Tab::Game) {
+                Card c{Tab::Game, trf(L"From {mod}", {{L"mod", m.name}})};
+                const std::wstring why = m.settingsError;
+                c.body = [why](Body& b) { b.note(why); };
+                out.push_back(std::move(c));
+            }
+            continue;
+        }
+        const bool loose = std::any_of(m.settings.begin(), m.settings.end(), [](const ModSetting& s) {
+            return s.section < 0 && s.kind != ModSetting::Kind::Section;
+        });
+        if (loose && tab == Tab::Game)
+            out.push_back(section_card(i, -1, tab, true));
+        for (size_t k = 0; k < m.settings.size(); ++k)
+            if (m.settings[k].kind == ModSetting::Kind::Section && m.settings[k].tab == want)
+                out.push_back(section_card(i, static_cast<int>(k), tab, true));
+    }
+}
+
+}  // namespace
+
+const ModPage* layout_page(Tab tab, bool& custom) {
+    custom = false;
+    const size_t i = shown_game_mod();
+    if (i >= app.mods.size() || app.mods[i].pages.empty() || !app.mods[i].error.empty())
+        return nullptr;
+    custom = true;
+    const size_t slot = tab == Tab::Picture ? 0 : tab == Tab::Headset ? 1 : 99;
+    return slot < app.mods[i].pages.size() ? &app.mods[i].pages[slot] : nullptr;
+}
+
+bool shown_game_issue_target(ModIssueTarget& t, bool& community) {
+    community = false;
+    const size_t i = shown_game_mod();
+    if (i >= app.mods.size())
+        return false;
+    const ModEntry& m = app.mods[i];
+    community = !mod_api::first_party_mod(m.id);
+    t.repo = m.issuesRepo;
+    t.form = m.issuesTemplate;
+    t.fields = m.issuesFields;
+    t.modId = m.id;
+    t.modName = m.name;
+    t.modVersion = m.version;
+    t.game = games::launcher_game().name;
+    t.source = m.source;
+    return !t.repo.empty();
+}
+
+std::vector<Card> tab_cards(Tab tab) {
+    std::vector<Card> cards;
+    const size_t owner = shown_game_mod();
+    bool custom = false;
+    const ModPage* page = layout_page(tab, custom);
+    // The Game tab: Sim-QVFR's own on every game, a game a mod adds led by its mod's card.
+    if (tab == Tab::Game) {
+        if (Card own; mod_game_card(own))
+            cards.push_back(std::move(own));
+        for (const CoreCardId& c : kCoreCards)
+            if (c.page == 2 && std::string_view(c.id) == "openxr_layers")
+                mod_section_cards(tab, custom ? owner : app.mods.size(), cards);  // the mods' cards before the layers
+            else if (Card card; c.page == 2 && game_core_card(c.id, card))
+                cards.push_back(std::move(card));
+        if (Card card; game_core_card("openxr_layers", card))
+            cards.push_back(std::move(card));
+        return cards;
+    }
+    const auto core = [&](const std::string& id, Card& out) {
+        return picture_core_card(id, out) || headset_core_card(id, out);
+    };
+    if (!custom) {  // today's tabs
+        const int want = tab == Tab::Picture ? 0 : 1;
+        for (const CoreCardId& c : kCoreCards)
+            if (Card card; c.page == want && core(c.id, card))
+                cards.push_back(std::move(card));
+        mod_section_cards(tab, app.mods.size(), cards);
+        return cards;
+    }
+    if (!page)
+        return cards;
+    // A mod's own tab: a community mod's card first on its first, then its layout's cards in order.
+    if (tab == Tab::Picture && owner < app.mods.size() && !mod_api::first_party_mod(app.mods[owner].id))
+        if (Card own; mod_game_card(own))
+            cards.push_back(std::move(own));
+    for (const ModCardRef& ref : page->cards) {
+        if (ref.core) {
+            if (Card card; core(ref.id, card))
+                cards.push_back(std::move(card));
+            continue;
+        }
+        const ModEntry& m = app.mods[owner];
+        for (size_t k = 0; k < m.settings.size(); ++k)
+            if (m.settings[k].kind == ModSetting::Kind::Section && m.settings[k].sectionId == ref.id)
+                cards.push_back(section_card(owner, static_cast<int>(k), tab, false));
+    }
+    mod_section_cards(tab, owner, cards);  // other mods' sections for this tab
+    return cards;
 }
 
 }  // namespace simqvfr::launcher::ui::win

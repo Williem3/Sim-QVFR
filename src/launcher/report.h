@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -163,7 +164,36 @@ std::string url_encode(const std::wstring& text);
 // are dropped from the end of the last fields first (details, then checks) until it fits, with a note that
 // the zip's issue.md has everything. GitHub reads the forms from the repository's default branch, and opens
 // an empty issue, every field dropped, when it has no form of that name.
+// `form` empty: a plain new issue (fields such as "body" prefilled).
 std::string issue_url(const std::wstring& repo, const char* form, const std::wstring& title,
                       const std::vector<IssueField>& fields, size_t max = kIssueUrlMax);
+
+// ---- A community mod's game: reports go to its author (mod.json "issues", mod_catalog.h) ----
+
+// Where Report an issue goes for the shown game: Sim-QVFR's repository (its own games and mods); the mod author's (a
+// game a community mod adds); Sim-QVFR's after all, because the last crash of that game was in Sim-QVFR's own core (said
+// in the launcher and the report); or, a community mod naming no GitHub repository, nowhere of Sim-QVFR's: the logs are
+// saved and its source page opens.
+enum class IssueRoute { Ours, Modder, OursCoreFault, ModderNoRepo };
+IssueRoute issue_route(bool communityGame, bool modderRepo, bool coreFault);
+// The line the report's issue starts with when it goes to Sim-QVFR for a community mod's game (OursCoreFault).
+std::wstring core_fault_note(const std::wstring& modName);
+
+// The fields a mod author's issue form gets, by our keys (the SDK's form, sdk/templates/.github/ISSUE_TEMPLATE/
+// sqvfr-report.yml, uses these ids; a mod's "issues".fields maps them to its own form's).
+inline constexpr const char* kModIssueKeys[] = {"what", "files", "version", "mod", "game", "headset", "runtime",
+                                                "gpu", "settings", "crash"};
+struct ModIssueTarget {
+    std::wstring repo;                          // "owner/name"
+    std::string form;                           // its issue form; empty: a plain issue, the body filled in
+    std::map<std::string, std::string> fields;  // our key -> its form's field id (unmapped: our key)
+    std::wstring modId, modName, modVersion, game;
+    std::wstring source;  // its source page (ModderNoRepo opens it)
+};
+// Our keys' values for the report (each key once, in kModIssueKeys' order), under the target's field ids.
+std::vector<IssueField> mod_issue_fields(const IssueReport& report, const ModIssueTarget& target);
+// The new-issue link on the author's repository: their form with its fields prefilled, or (no form) a plain issue
+// whose body holds every field; trimmed to `max` as issue_url does, the trim said in the text.
+std::string mod_issue_url(const IssueReport& report, const ModIssueTarget& target, size_t max = kIssueUrlMax);
 
 }  // namespace simqvfr::launcher

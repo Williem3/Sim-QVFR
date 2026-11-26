@@ -24,6 +24,15 @@
 //       mod writes to its status.json (mod_status.hpp) under that key, re-read while the launcher runs.
 //   { "type": "image", "file": "diagram.png", "caption": "..." }  a PNG of the mod's folder (kModImageBytes,
 //       kModImageSide), shown at most kModImageShownH high.
+//   A section also takes "id" (a name its mod's layout.json places it by) and "tab" ("picture", "headset" or "game",
+//   the default): on a game the mod doesn't add, each section is a card of its own on that tab, headed "From <mod>".
+//
+// layout.json (a mod's own game only, the one its mod.json adds with an "exe"): the game's tabs after Overview, up to
+// kModPagesMax, each a list of cards: Sim-QVFR's by id (core_cards.h) or the mod's sections by their "id".
+//   { "pages": [ { "id": "look", "label": "Look", "icon": "square",
+//                  "cards": [ { "core": "resolution" }, { "mod": "look" } ] } ] }
+// The Game tab is always Sim-QVFR's own (launch checks, racing online, getting help, CPU, diagnostics, layers): a layout
+// never holds its cards, nor removes it. Without a layout.json a mod's game has the default (Picture, Headset).
 //   Any entry: "tooltip" (shown on hover), "show_if" / "enable_if": { "key": "<a toggle, choice, slider or number>",
 //       and one of "equals": v, "not_equals": v, "in": [v, ...], "above": n, "below": n } (a section's applies to its
 //       entries too).
@@ -48,6 +57,9 @@ inline constexpr unsigned kModImageSide = 1024;
 inline constexpr float kModImageShownH = 200;
 inline constexpr size_t kModStatusBytes = 16 * 1024;
 inline constexpr size_t kModStatusLine = 160;
+inline constexpr int kModPagesMax = 2;        // a layout's tabs: in the Picture and Headset tabs' places
+inline constexpr int kModPageCards = 16;      // the cards of one tab, at most
+inline constexpr size_t kModPageLabel = 16;   // a tab's name, at most
 
 struct ModOption {
     std::string value;
@@ -82,10 +94,26 @@ struct ModSetting {
     std::wstring image;                   // an image's file name (in the mod's folder)
     ModCondition showIf, enableIf;
     int section = -1;                     // the section it is in (its index), -1: none
+    std::string sectionId;                // a section's "id" (layout.json "mod" cards name it); may be empty
+    int tab = 2;                          // a section's "tab": 0 Picture, 1 Headset, 2 Game
     int steps() const;                    // a slider's: (max - min) / step
     long long step_count() const;         // a slider's or number's: (max - min) / step
     bool has_value() const { return kind == Kind::Toggle || kind == Kind::Choice || kind == Kind::Slider || kind == Kind::Number; }
     bool numeric() const { return kind == Kind::Slider || kind == Kind::Number; }
+};
+
+// layout.json: a tab of a mod's own game, and its cards.
+struct ModCardRef {
+    bool core = false;  // one of Sim-QVFR's (core_cards.h), else a section of the mod's settings.json
+    std::string id;
+    bool operator==(const ModCardRef&) const = default;
+};
+struct ModPage {
+    std::string id;
+    std::wstring label;
+    int icon = 0;  // 0 a square (the Picture tab's), 1 a circle (the Headset tab's)
+    std::vector<ModCardRef> cards;
+    bool operator==(const ModPage&) const = default;
 };
 
 // The settings' values, by key (mod_setting_value of each that has one).
@@ -115,6 +143,19 @@ struct ModEntry {
     bool patchesGameCode = false;
     std::vector<std::wstring> games;  // the games it covers (their ids)
     std::vector<ModSetting> settings;
+    // Its game's tabs (layout.json; only used for a game the mod adds), what was left out of them and why, and why the
+    // file couldn't be used at all.
+    std::vector<ModPage> pages;
+    std::vector<std::wstring> layoutNotes;
+    std::wstring layoutError;
+    // Where players report problems with it (mod.json "issues": { "repo": "owner/name", "template": "<form>.yml",
+    // "fields": { "<our key>": "<its form's field id>" } }): the repository (default: its GitHub source's), the issue
+    // form (empty: a plain issue, its body filled in), and its form's ids for our keys (kModIssueKeys, report.h).
+    // `issuesBlock`: mod.json has the block.
+    std::wstring issuesRepo;
+    std::string issuesTemplate;
+    std::map<std::string, std::string> issuesFields;
+    bool issuesBlock = false;
     std::wstring error;    // why the mod is unusable (mod.json missing or wrong); settings.json errors go to settingsError
     std::wstring settingsError;
     bool developer = false;  // from developer mode's developer folder (mod_trust.h developer_folder), not the package's
@@ -137,6 +178,16 @@ std::wstring updates_repo(const std::string& text);
 bool valid_updates_asset(const std::string& pattern);
 // settings.json's text. False, with `error`, when it can't be used (then no settings show).
 bool parse_mod_settings(const std::string& text, std::vector<ModSetting>& settings, std::wstring& error);
+
+// layout.json's text, against the mod's `settings` (its sections' ids). False, with `error`, when it can't be used (the
+// game then has the default layout). A card that can't be placed (an unknown id, a Game tab card, a section that isn't
+// there, twice) is left out, said in `notes`.
+bool parse_mod_layout(const std::string& text, const std::vector<ModSetting>& settings, std::vector<ModPage>& pages,
+                      std::vector<std::wstring>& notes, std::wstring& error);
+// Today's tabs as a layout: Picture and Headset, every core card of each in order (core_cards.h).
+std::vector<ModPage> default_layout();
+// "owner/name" of a GitHub link's repository (https://github.com/owner/name[/tree/...]), or empty.
+std::wstring github_repo_of(const std::wstring& link);
 
 // The mods in `modsFolder` (each subfolder with a mod.json), by id, at most kModsMax. A folder that is a link or a
 // junction is left out.

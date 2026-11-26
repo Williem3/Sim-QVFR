@@ -36,8 +36,18 @@ const std::vector<Pane> kTabPages[kTabs] = {
 constexpr const wchar_t* kTabLabels[kTabs] = {I18N(L"Overview"), I18N(L"Picture"), I18N(L"Headset"), I18N(L"Game"),
                                                    I18N(L"Developer")};
 
+// The look tab `tab` takes: in a mod's layout, its page's icon (a square: Picture's, a circle: Headset's).
+Tab tab_look(Tab tab) {
+    if (tab != Tab::Picture && tab != Tab::Headset)
+        return tab;
+    bool custom = false;
+    const ModPage* page = layout_page(tab, custom);
+    return custom && page ? (page->icon == 1 ? Tab::Headset : Tab::Picture) : tab;
+}
+
 // A tab's colour (its shape, its underline): ink for Overview, then blue, red and yellow.
-uint32_t tab_color(Tab tab) {
+uint32_t tab_color(Tab tabIn) {
+    const Tab tab = tab_look(tabIn);
     switch (tab) {
     case Tab::Picture: return app.c->blue;
     case Tab::Headset: return app.c->red;
@@ -48,7 +58,8 @@ uint32_t tab_color(Tab tab) {
 }
 
 // A tab's shape, `s` across, centred at (cx, cy): an outlined square, a square, a circle, a triangle.
-void tab_shape(Tab tab, float cx, float cy, float s) {
+void tab_shape(Tab tabIn, float cx, float cy, float s) {
+    const Tab tab = tab_look(tabIn);
     const Color c = col(tab_color(tab));
     switch (tab) {
     case Tab::Overview: app.canvas.stroke({cx - s / 2, cy - s / 2, s, s}, c, 1.6f); break;
@@ -247,7 +258,14 @@ Tab tab_of(Pane pane) {
 }
 
 // A tab's name as shown (the current language).
-const wchar_t* tab_label(Tab tab) { return tr(kTabLabels[static_cast<int>(tab)]); }
+const wchar_t* tab_label(Tab tab) {
+    bool custom = false;
+    if (const ModPage* page = layout_page(tab, custom))  // a mod's tab: its own name
+        return page->label.c_str();
+    return tr(kTabLabels[static_cast<int>(tab)]);
+}
+
+bool tab_shown(Tab tab) { return !tab_pages(tab).empty(); }
 
 // The tab's pages this game has (the DLSS page only where the game has DLSS).
 std::vector<Pane> tab_pages(Tab tab) {
@@ -264,7 +282,11 @@ void show_page(Pane pane) { activate(kPage, static_cast<int>(pane)); }
 void show_tab(Tab tab) {
     Pane p = app.tabPage[static_cast<int>(tab)];
     const std::vector<Pane> pages = tab_pages(tab);
-    if (std::find(pages.begin(), pages.end(), p) == pages.end() && !pages.empty())
+    if (pages.empty()) {  // a tab this game hasn't (a mod's layout with one tab): Overview
+        show_page(Pane::Overview);
+        return;
+    }
+    if (std::find(pages.begin(), pages.end(), p) == pages.end())
         p = pages.front();
     show_page(p);
 }
@@ -486,7 +508,8 @@ void topbar(float W) {
     const auto tabs_width = [&](float tabPad) {
         float w = 0;
         for (int i = 0; i < tab_count(); ++i)
-            w += tabPad + 10 + 8 + std::ceil(cv.measure(tab_label(static_cast<Tab>(i)), t::kTabLabel)) + tabPad;
+            if (tab_shown(static_cast<Tab>(i)))
+                w += tabPad + 10 + 8 + std::ceil(cv.measure(tab_label(static_cast<Tab>(i)), t::kTabLabel)) + tabPad;
         return w;
     };
     bool withPrefix = true;
@@ -584,6 +607,8 @@ void topbar(float W) {
     float tx = x0 + pad;
     for (int i = 0; i < tab_count(); ++i) {
         const Tab tab = static_cast<Tab>(i);
+        if (!tab_shown(tab))
+            continue;
         const std::wstring full = tab_label(tab);
         const std::wstring label = std::ceil(cv.measure(full, t::kTabLabel)) > labelMax ? fit(full, t::kTabLabel, labelMax) : full;
         const float lw = std::ceil(cv.measure(label, t::kTabLabel));

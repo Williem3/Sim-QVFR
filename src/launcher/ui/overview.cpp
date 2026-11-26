@@ -718,7 +718,11 @@ float overview_page(float x, float y, float w, bool draw) {
         std::vector<Tile> tiles;
         bool kofi;
     } groups[] = {{Tab::Picture, picture_tiles(), false}, {Tab::Headset, headset_tiles(), false}, {Tab::Game, game_tiles(), true}};
+    bool custom = false;
+    layout_page(Tab::Picture, custom);
     for (const auto& g : groups) {
+        if (custom && g.tab != Tab::Game)  // a mod's own tabs: their cards aren't Sim-QVFR's tiles
+            continue;
         ry += group_header(g.tab, rx, ry, rw, draw) + 12;
         ry += tile_grid(g.tiles, g.kofi, rx, ry, rw, draw) + 24;
     }
