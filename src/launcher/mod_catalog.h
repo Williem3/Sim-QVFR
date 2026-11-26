@@ -28,8 +28,9 @@
 //   the default): on a game the mod doesn't add, each section is a card of its own on that tab, headed "From <mod>".
 //
 // layout.json (a mod's own game only, the one its mod.json adds with an "exe"): the game's tabs after Overview, up to
-// kModPagesMax, each a list of cards: Sim-QVFR's by id (core_cards.h) or the mod's sections by their "id".
-//   { "pages": [ { "id": "look", "label": "Look", "icon": "square",
+// kModPagesMax, each named, marked ("icon": square, circle, diamond, ring; "color": blue, red, green, orange, yellow)
+// and a list of cards: Sim-QVFR's by id (core_cards.h) or the mod's sections by their "id".
+//   { "pages": [ { "id": "look", "label": "Look", "icon": "square", "color": "blue",
 //                  "cards": [ { "core": "resolution" }, { "mod": "look" } ] } ] }
 // The Game tab is always Sim-QVFR's own (launch checks, racing online, getting help, CPU, diagnostics, layers): a layout
 // never holds its cards, nor removes it. Without a layout.json a mod's game has the default (Picture, Headset).
@@ -57,7 +58,7 @@ inline constexpr unsigned kModImageSide = 1024;
 inline constexpr float kModImageShownH = 200;
 inline constexpr size_t kModStatusBytes = 16 * 1024;
 inline constexpr size_t kModStatusLine = 160;
-inline constexpr int kModPagesMax = 2;        // a layout's tabs: in the Picture and Headset tabs' places
+inline constexpr int kModPagesMax = 5;        // a layout's tabs: in the Picture and Headset tabs' places, and 3 more
 inline constexpr int kModPageCards = 16;      // the cards of one tab, at most
 inline constexpr size_t kModPageLabel = 16;   // a tab's name, at most
 
@@ -111,7 +112,8 @@ struct ModCardRef {
 struct ModPage {
     std::string id;
     std::wstring label;
-    int icon = 0;  // 0 a square (the Picture tab's), 1 a circle (the Headset tab's)
+    int icon = 0;   // 0 a square (the Picture tab's), 1 a circle (the Headset tab's), 2 a diamond, 3 a ring
+    int color = 0;  // 0 blue (Picture's), 1 red (Headset's), 2 green, 3 orange, 4 yellow
     std::vector<ModCardRef> cards;
     bool operator==(const ModPage&) const = default;
 };

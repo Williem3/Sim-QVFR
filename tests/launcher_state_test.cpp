@@ -1101,13 +1101,22 @@ void mod_layout_checks() {
           "layout: unknown ids, Game tab cards, missing sections, twice and malformed cards left out, each said");
     check(notes[0].find(L"core:warp_drive") != std::wstring::npos && notes[1].find(L"Game tab") != std::wstring::npos,
           "layout: the notes name the card and why");
+    // More tabs than Picture and Headset: up to five, each with its own mark (a shape and a colour), defaults by place.
+    check(parse_mod_layout(R"({"pages":[{"id":"a","label":"A","cards":[]},{"id":"b","label":"B","cards":[]},
+        {"id":"c","label":"C","icon":"ring","color":"yellow","cards":[{"core":"clock"}]},{"id":"d","label":"D","cards":[]},
+        {"id":"e","label":"E","icon":"hexagon","color":"pink","cards":[]}]})", s, pages, notes, error) &&
+              pages.size() == 5 && pages[0].icon == 0 && pages[0].color == 0 && pages[1].icon == 1 && pages[1].color == 1 &&
+              pages[2].icon == 3 && pages[2].color == 4 && pages[3].icon == 3 && pages[3].color == 3 && pages[4].icon == 2 &&
+              pages[4].color == 4 && notes.size() == 2,
+          "layout: five tabs, their marks chosen or by place, an unknown icon or colour said and its default used");
     for (const char* bad : {R"({"pages":[]})", R"({"pages":[{"id":"a","label":"A","cards":[]},{"id":"b","label":"B","cards":[]},
-                                                 {"id":"c","label":"C","cards":[]}]})",
+                                                 {"id":"c","label":"C","cards":[]},{"id":"d","label":"D","cards":[]},
+                                                 {"id":"e","label":"E","cards":[]},{"id":"f","label":"F","cards":[]}]})",
                             R"({"pages":[{"id":"a","cards":[]}]})", R"({"pages":[{"id":"a","label":"A"}]})",
                             R"({"pages":[{"id":"a","label":"A","cards":[]},{"id":"a","label":"B","cards":[]}]})",
                             R"({"pages":[{"label":"A","cards":[]}]})", "not json", R"({"tabs":[]})"})
         check(!parse_mod_layout(bad, s, pages, notes, error) && pages.empty() && !error.empty(),
-              "layout: no tabs, more than two, no label, no cards, an id twice or none refuse layout.json");
+              "layout: no tabs, more than five, no label, no cards, an id twice or none refuse layout.json");
 
     // The default layout: today's Picture and Headset tabs, every card of core_cards.h in its order.
     const std::vector<ModPage> def = default_layout();

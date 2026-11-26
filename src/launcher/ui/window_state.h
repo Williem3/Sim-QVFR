@@ -45,16 +45,18 @@ using lang::trn;
 // headset.cpp, pane_games.cpp game_page). Manage profiles and About are panels (panels.cpp).
 // LmuGame: Le Mans Ultimate's own graphics settings (pane_lmu_game.cpp), a second page of the Game tab, LMU only.
 // Developer: the Developer tab's ([launcher] developer=1; developer.cpp).
-enum class Pane { Overview, Picture, Headset, Game, LmuGame, Developer };
+// ModTab3..5: a mod's own game's third to fifth tabs (its layout.json; its first two take Picture's and Headset's places).
+enum class Pane { Overview, Picture, Headset, Game, LmuGame, Developer, ModTab3, ModTab4, ModTab5 };
 
-inline constexpr int kPanes = 6;
+inline constexpr int kPanes = 9;
 
 // The top bar's tabs (docs/ui/OVERHAUL_PLAN.md). Until each tab has its cards, the old panes are its pages, picked in a
 // strip under the top bar (shell.cpp kTabPages).
 // The Developer tab, last, shows only with [launcher] developer=1 (tab_count).
-enum class Tab { Overview, Picture, Headset, Game, Developer };
+// A mod's own game shows its layout's tabs in Picture's, Headset's and ModTab3..5's places (only those it has).
+enum class Tab { Overview, Picture, Headset, ModTab3, ModTab4, ModTab5, Game, Developer };
 
-inline constexpr int kTabs = 5;
+inline constexpr int kTabs = 8;
 
 enum Ctl {
     // kPage: a page (option: its Pane) in the strip under the top bar; kGameTab: a game on the rail (option: its index in
@@ -411,7 +413,8 @@ struct App {
     bool iniFound = false;
     std::string iniText;  // the ini's bytes when last read or saved here (follow_ini)
     Pane pane = Pane::Overview;
-    Pane tabPage[kTabs] = {Pane::Overview, Pane::Picture, Pane::Headset, Pane::Game, Pane::Developer};  // each tab's page
+    Pane tabPage[kTabs] = {Pane::Overview, Pane::Picture, Pane::Headset, Pane::ModTab3,  // each tab's page
+                           Pane::ModTab4,  Pane::ModTab5, Pane::Game,    Pane::Developer};
     // The Developer tab's Stock/QVFR: the running game's [quad] stock as last read (devStockAt, GetTickCount64) or set.
     bool devStock = false;
     uint64_t devStockAt = 0;
@@ -886,7 +889,8 @@ void paint();
 // The tabs shown: the Developer tab only with [launcher] developer=1 (the last of kTabs).
 int tab_count();
 // The shown game's layout from its mod (layout.json, pane_mods.cpp), if it has one: `custom`; then the page in tab
-// `tab`'s place (Picture: its first, Headset: its second), or null when that tab isn't shown. Not custom: null.
+// `tab`'s place (Picture: its first, Headset: its second, ModTab3..5: the rest), or null when that tab isn't shown.
+// Not custom: null.
 const ModPage* layout_page(Tab tab, bool& custom);
 // Whether tab `tab` shows for the shown game (a mod's layout may have fewer tabs than Picture and Headset).
 bool tab_shown(Tab tab);

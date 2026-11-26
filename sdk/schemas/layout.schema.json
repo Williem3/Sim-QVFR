@@ -1,21 +1,22 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Sim-QVFR mod layout (layout.json)",
-  "description": "The tabs of the game your mod adds (mod.json games[] with an \"exe\"), in the launcher's top bar after Overview and before Game: up to 2, in the Picture and Headset tabs' places. Each tab is a list of cards: Sim-QVFR's own by id, or your settings.json sections by their \"id\". Overview and the Game tab (launch checks, racing online, getting help, CPU, diagnostics, OpenXR layers) stay Sim-QVFR's on every game; a community mod's \"Mod by\" card leads its first tab. Ignored for a game Sim-QVFR ships. Without this file your game has Sim-QVFR's own Picture and Headset tabs.",
+  "description": "The tabs of the game your mod adds (mod.json games[] with an \"exe\"), in the launcher's top bar after Overview and before Game: up to 5 (the first two in the Picture and Headset tabs' places), each named and marked by the mod. Each tab is a list of cards: Sim-QVFR's own by id, or your settings.json sections by their \"id\". Overview and the Game tab (launch checks, racing online, getting help, CPU, diagnostics, OpenXR layers) stay Sim-QVFR's on every game; a community mod's \"Mod by\" card leads its first tab. Ignored for a game Sim-QVFR ships. Without this file your game has Sim-QVFR's own Picture and Headset tabs.",
   "type": "object",
   "required": ["pages"],
   "properties": {
     "pages": {
       "type": "array",
       "minItems": 1,
-      "maxItems": 2,
+      "maxItems": 5,
       "items": {
         "type": "object",
         "required": ["id", "label", "cards"],
         "properties": {
           "id": { "type": "string", "pattern": "^[a-z0-9_]{1,32}$" },
-          "label": { "description": "The tab's name in the top bar.", "type": "string", "maxLength": 16 },
-          "icon": { "description": "Its mark: a blue square (Picture's) or a red circle (Headset's). Default: the place it takes.", "enum": ["square", "circle"] },
+          "label": { "description": "The tab's name in the top bar (cut with … when the window is too narrow for every tab's).", "type": "string", "maxLength": 16 },
+          "icon": { "description": "Its mark's shape. Default by its place: square, circle, diamond, ring, diamond.", "enum": ["square", "circle", "diamond", "ring"] },
+          "color": { "description": "Its mark's and underline's colour, one of the launcher's. Default by its place: blue, red, green, orange, yellow.", "enum": ["blue", "red", "green", "orange", "yellow"] },
           "cards": {
             "type": "array",
             "maxItems": 16,

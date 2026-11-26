@@ -270,7 +270,10 @@ section. You get your default when the player never changed a setting, or when t
 service. Settings are read when the game starts, so a change applies at the next launch.
 
 **Your game's tabs** (`layout.json`, schema `schemas/layout.schema.json`): for the game your mod adds (a `games` entry
-with an `exe`), you design the tabs between Overview and Game, up to two, in the Picture and Headset tabs' places:
+with an `exe`), you design the tabs between Overview and Game, up to five, each named (`label`, up to 16 characters;
+the top bar cuts names with … when the window is too narrow) and marked: `icon` square, circle, diamond or ring, and
+`color` blue, red, green, orange or yellow (defaults by place). Keep names short (a word or two): with five tabs and long
+names, a small window cuts every tab's name (its full name shows on hover).
 
 ```json
 { "pages": [

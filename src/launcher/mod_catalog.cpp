@@ -544,8 +544,24 @@ bool parse_mod_layout(const std::string& text, const std::vector<ModSetting>& se
             pages.clear();
             return false;
         }
-        const std::string icon = p.string_at("icon");
-        page.icon = icon == "circle" ? 1 : icon == "square" ? 0 : static_cast<int>(pages.size());
+        // Its mark: a shape and a colour of the launcher's (default: one of each, by its place).
+        static const char* const kIcons[] = {"square", "circle", "diamond", "ring"};
+        static const char* const kColors[] = {"blue", "red", "green", "orange", "yellow"};
+        static const int kDefaultIcon[] = {0, 1, 2, 3, 2}, kDefaultColor[] = {0, 1, 2, 3, 4};
+        const size_t place = std::min(pages.size(), std::size(kDefaultIcon) - 1);
+        page.icon = kDefaultIcon[place];
+        page.color = kDefaultColor[place];
+        const std::string icon = p.string_at("icon"), color = p.string_at("color");
+        for (int k = 0; k < static_cast<int>(std::size(kIcons)); ++k)
+            if (icon == kIcons[k])
+                page.icon = k;
+        for (int k = 0; k < static_cast<int>(std::size(kColors)); ++k)
+            if (color == kColors[k])
+                page.color = k;
+        if (!icon.empty() && std::none_of(std::begin(kIcons), std::end(kIcons), [&](const char* k) { return icon == k; }))
+            notes.push_back(L"the tab " + ascii_wide(page.id) + L"'s icon isn't square, circle, diamond or ring: its default");
+        if (!color.empty() && std::none_of(std::begin(kColors), std::end(kColors), [&](const char* k) { return color == k; }))
+            notes.push_back(L"the tab " + ascii_wide(page.id) + L"'s color isn't blue, red, green, orange or yellow: its default");
         const json::Value* cards = p.find("cards");
         if (!cards || cards->type != json::Value::Type::Array) {
             error = L"the tab " + ascii_wide(page.id) + L" has no \"cards\" list";
@@ -602,8 +618,8 @@ bool parse_mod_layout(const std::string& text, const std::vector<ModSetting>& se
 
 std::vector<ModPage> default_layout() {
     std::vector<ModPage> pages(2);
-    pages[0] = {"picture", L"Picture", 0, {}};
-    pages[1] = {"headset", L"Headset", 1, {}};
+    pages[0] = {"picture", L"Picture", 0, 0, {}};
+    pages[1] = {"headset", L"Headset", 1, 1, {}};
     for (const CoreCardId& c : kCoreCards)
         if (c.page < 2)
             pages[static_cast<size_t>(c.page)].cards.push_back({true, c.id});

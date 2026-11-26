@@ -124,11 +124,11 @@ still labelled third-party in the logs and reports. Set `developer_mode=0` when 
   with `sqvfr::setting_on`, `sqvfr::setting_choice`, `sqvfr::setting_float` and `sqvfr::setting_int` (`mod.hpp`). A mod
   sees only its own. A preset isn't stored: read the settings it sets. The demo mod's `settings.json` uses every type.
 - **Your game's own tabs** (`layout.json`, schema `schemas/layout.schema.json`; only for a game your mod adds): up to
-  two tabs between Overview and Game, each named and marked by you, each a list of cards: Sim-QVFR's own by id
+  five tabs between Overview and Game, each named and marked by you (a shape and a colour), each a list of cards: Sim-QVFR's own by id
   (`{"core": "resolution"}`, shown only where your `features` offer them) and your `settings.json` sections by their
   `id` (`{"mod": "look"}`). Overview and the Game tab (launch checks, racing online, getting help, CPU, diagnostics,
   layers) stay Sim-QVFR's on every game, and a community mod's "Mod by" card leads your first tab. The demo mod's
-  `layout.json` makes Look and Diagnostics; Sim-QVFR's own mods' `layout.json` reproduce the standard Picture and
+  `layout.json` makes Look, Diagnostics and Comfort; Sim-QVFR's own mods' `layout.json` reproduce the standard Picture and
   Headset tabs. A card the launcher can't place is left out, and your mod's Details > Technical details say why.
 - **Settings for a game you don't add** (ATS, LMU...): each `section` names its `"tab"` (`picture`, `headset` or
   `game`, the default) and shows there as a card of its own, headed **From <your mod>**. It can't change or hide

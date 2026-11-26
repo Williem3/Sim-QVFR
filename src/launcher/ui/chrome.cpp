@@ -11,9 +11,13 @@
 #include "../settings.h"
 #include "../../games/game.h"
 #include "window_state.h"
+#include "card.h"
 #include "controls.h"
 
 namespace simqvfr::launcher::ui::win {
+
+// A mod's own game's third to fifth tabs (its layout.json): their cards.
+static float mod_tab_page(Tab tab, float x, float y, float w, bool draw) { return card_grid(tab_cards(tab), x, y, w, draw); }
 
 // The current page's content at (x, y), width w. Returns its height.
 float pane_content(float x, float y, float w, bool draw) {
@@ -24,15 +28,30 @@ float pane_content(float x, float y, float w, bool draw) {
     case Pane::Game: return game_page(x, y, w, draw);
     case Pane::LmuGame: return lmu_game_page(x, y, w, draw);
     case Pane::Developer: return app.s.developer ? developer_page(x, y, w, draw) : 0;
+    case Pane::ModTab3: return mod_tab_page(Tab::ModTab3, x, y, w, draw);
+    case Pane::ModTab4: return mod_tab_page(Tab::ModTab4, x, y, w, draw);
+    case Pane::ModTab5: return mod_tab_page(Tab::ModTab5, x, y, w, draw);
     }
     return 0;
 }
 
 namespace {
 
+// The tab a page of a mod's layout may take (Picture, Headset, ModTab3..5), else Overview.
+Tab pane_slot(int pane) {
+    switch (static_cast<Pane>(pane)) {
+    case Pane::Picture: return Tab::Picture;
+    case Pane::Headset: return Tab::Headset;
+    case Pane::ModTab3: return Tab::ModTab3;
+    case Pane::ModTab4: return Tab::ModTab4;
+    case Pane::ModTab5: return Tab::ModTab5;
+    default: return Tab::Overview;
+    }
+}
+
 constexpr const wchar_t* kPaneLabels[] = {I18N(L"Overview"), I18N(L"Picture"), I18N(L"Headset"), I18N(L"Game"),
                                           I18N(L"In-game settings"),
-                                          I18N(L"Developer")};
+                                          I18N(L"Developer"), L"3", L"4", L"5"};  // 3-5: a mod's tabs, by their names
 
 static_assert(std::size(kPaneLabels) == kPanes, "a name for every pane");
 
@@ -43,16 +62,22 @@ static_assert(std::size(kPaneLabels) == kPanes, "a name for every pane");
 bool pane_shown(int pane) {
     if (pane == static_cast<int>(Pane::Developer))  // [launcher] developer=1
         return app.s.developer;
-    if (pane == static_cast<int>(Pane::Picture) || pane == static_cast<int>(Pane::Headset)) {
-        bool custom = false;  // a mod's layout with fewer tabs: the one it hasn't
-        const ModPage* page = layout_page(pane == static_cast<int>(Pane::Picture) ? Tab::Picture : Tab::Headset, custom);
-        return !custom || page;
+    if (const Tab slot = pane_slot(pane); slot != Tab::Overview) {
+        bool custom = false;  // a mod's layout: only the tabs it has; Sim-QVFR's own: Picture and Headset
+        const ModPage* page = layout_page(slot, custom);
+        return custom ? page != nullptr : slot == Tab::Picture || slot == Tab::Headset;
     }
     return pane != static_cast<int>(Pane::LmuGame) || lmu_game_shown();
 }
 
 // A page's name in the page strip and as its title, in the current language.
-const wchar_t* pane_label(int pane) { return tr(kPaneLabels[std::clamp(pane, 0, kPanes - 1)]); }
+const wchar_t* pane_label(int pane) {
+    bool custom = false;
+    if (const Tab slot = pane_slot(pane); slot != Tab::Overview)
+        if (const ModPage* page = layout_page(slot, custom))  // a mod's tab: its own name
+            return page->label.c_str();
+    return tr(kPaneLabels[std::clamp(pane, 0, kPanes - 1)]);
+}
 
 // The shown pane nearest `pane` in `step`'s direction (-1 or 1), or `pane` itself if shown; `from` if none.
 int shown_pane(int pane, int step, int from) {

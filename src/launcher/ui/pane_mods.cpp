@@ -1845,7 +1845,12 @@ const ModPage* layout_page(Tab tab, bool& custom) {
     if (i >= app.mods.size() || app.mods[i].pages.empty() || !app.mods[i].error.empty())
         return nullptr;
     custom = true;
-    const size_t slot = tab == Tab::Picture ? 0 : tab == Tab::Headset ? 1 : 99;
+    const size_t slot = tab == Tab::Picture   ? 0
+                        : tab == Tab::Headset ? 1
+                        : tab == Tab::ModTab3 ? 2
+                        : tab == Tab::ModTab4 ? 3
+                        : tab == Tab::ModTab5 ? 4
+                                              : 99;
     return slot < app.mods[i].pages.size() ? &app.mods[i].pages[slot] : nullptr;
 }
 
@@ -1889,6 +1894,8 @@ std::vector<Card> tab_cards(Tab tab) {
         return picture_core_card(id, out) || headset_core_card(id, out);
     };
     if (!custom) {  // today's tabs
+        if (tab != Tab::Picture && tab != Tab::Headset)
+            return cards;
         const int want = tab == Tab::Picture ? 0 : 1;
         for (const CoreCardId& c : kCoreCards)
             if (Card card; c.page == want && core(c.id, card))

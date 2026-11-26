@@ -28,26 +28,41 @@ const std::vector<Pane> kTabPages[kTabs] = {
     {Pane::Overview},
     {Pane::Picture},
     {Pane::Headset},
+    {Pane::ModTab3},  // a mod's own game's third to fifth tabs only (pane_shown)
+    {Pane::ModTab4},
+    {Pane::ModTab5},
     {Pane::Game, Pane::LmuGame},  // the second only for LMU (pane_shown)
     {Pane::Developer},
 };
 
 // English, as identities; tab_label() and the top bar show them through tr().
-constexpr const wchar_t* kTabLabels[kTabs] = {I18N(L"Overview"), I18N(L"Picture"), I18N(L"Headset"), I18N(L"Game"),
-                                                   I18N(L"Developer")};
+constexpr const wchar_t* kTabLabels[kTabs] = {I18N(L"Overview"), I18N(L"Picture"), I18N(L"Headset"), L"3", L"4", L"5",
+                                              I18N(L"Game"), I18N(L"Developer")};  // 3-5: a mod's tabs, by their names
 
-// The look tab `tab` takes: in a mod's layout, its page's icon (a square: Picture's, a circle: Headset's).
-Tab tab_look(Tab tab) {
-    if (tab != Tab::Picture && tab != Tab::Headset)
-        return tab;
+// A mod's tab: its layout's page (null: not a mod's own tab).
+const ModPage* mod_tab(Tab tab) {
     bool custom = false;
     const ModPage* page = layout_page(tab, custom);
-    return custom && page ? (page->icon == 1 ? Tab::Headset : Tab::Picture) : tab;
+    return custom ? page : nullptr;
 }
 
-// A tab's colour (its shape, its underline): ink for Overview, then blue, red and yellow.
-uint32_t tab_color(Tab tabIn) {
-    const Tab tab = tab_look(tabIn);
+// A mod's tab's colour (layout.json "color"): blue, red, green, orange, yellow.
+uint32_t mod_tab_color(int color) {
+    switch (color) {
+    case 1: return app.c->red;
+    case 2: return app.c->success;
+    case 3: return app.c->warning;
+    case 4: return app.c->yellow;
+    default: return app.c->blue;
+    }
+}
+
+}  // namespace
+
+// A tab's colour (its shape, its underline): ink for Overview, then blue, red and yellow; a mod's tab its own.
+uint32_t tab_color(Tab tab) {
+    if (const ModPage* page = mod_tab(tab))
+        return mod_tab_color(page->color);
     switch (tab) {
     case Tab::Picture: return app.c->blue;
     case Tab::Headset: return app.c->red;
@@ -57,18 +72,30 @@ uint32_t tab_color(Tab tabIn) {
     }
 }
 
-// A tab's shape, `s` across, centred at (cx, cy): an outlined square, a square, a circle, a triangle.
-void tab_shape(Tab tabIn, float cx, float cy, float s) {
-    const Tab tab = tab_look(tabIn);
+// A tab's shape, `s` across, centred at (cx, cy): an outlined square, a square, a circle, a triangle; a mod's tab its own
+// (layout.json "icon": a square, a circle, a diamond or a ring).
+void tab_shape(Tab tab, float cx, float cy, float s) {
     const Color c = col(tab_color(tab));
+    if (const ModPage* page = mod_tab(tab)) {
+        switch (page->icon) {
+        case 1: app.canvas.circle(cx, cy, s / 2, c, true); break;
+        case 2: app.canvas.path("M5 0L10 5L5 10L0 5Z", {cx - s / 2, cy - s / 2, s, s}, 10, c, 0, true); break;
+        case 3: app.canvas.circle(cx, cy, s / 2 - 0.8f, c, false, 1.8f); break;
+        default: app.canvas.fill({cx - s / 2, cy - s / 2, s, s}, c); break;
+        }
+        return;
+    }
     switch (tab) {
     case Tab::Overview: app.canvas.stroke({cx - s / 2, cy - s / 2, s, s}, c, 1.6f); break;
     case Tab::Picture: app.canvas.fill({cx - s / 2, cy - s / 2, s, s}, c); break;
     case Tab::Headset: app.canvas.circle(cx, cy, s / 2, c, true); break;
     case Tab::Game: app.canvas.path("M0 10L5 0.5L10 10Z", {cx - s / 2, cy - s / 2, s, s}, 10, c, 0, true); break;
     case Tab::Developer: app.canvas.circle(cx, cy, s / 2, c, false, 1.6f); break;  // an outlined circle: not a player's
+    default: break;
     }
 }
+
+namespace {
 
 // The logo (brand_logo.h): with `compact`, the app icon's tile, `w` x `w`, centred on (x, y); otherwise the SQVFR
 // wordmark, its letters starting at x (in line with the games' abbreviations under it) and `w` wide, its baseline on y;
