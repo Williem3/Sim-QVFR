@@ -74,8 +74,8 @@ against the SDK. The stable releases (1.2.x and on) don't change.
     the pinned thumbprint), writes release notes from the commits since the last `v*-nightly.*` tag, picks the mods
     whose sources (or `src/mod_api/`, `src/engine/`) changed since it, prints the tags, assets and SHA-256s, and waits
     for `yes` typed in full. Then it pushes the tags and makes the pre-releases: `v<version>` (the package and the
-    SDK zip) and `mod-<id>-v<version>` per changed mod. `-DryRun` stops before publishing (`-NoSign` with it skips
-    signing). Nightly launchers' Check for Updates and Settings > Mods offer only these.
+    SDK zip) and `mod-<id>-v<version>` per changed mod. `-DryRun` stops before publishing and doesn't sign (no
+    SimplySign login; `-SignDryRun` signs it too). Nightly launchers' Check for Updates and Settings > Mods offer only these.
   - **What a nightly launcher installs** (`install.h` `unofficial_binary`): the launcher, the layer and every mod DLL
     of a package, or a mod release's DLLs, must carry Sim-QVFR's own signature, or nothing is installed. Going back
     to stable is checked the same way (stable releases are signed).

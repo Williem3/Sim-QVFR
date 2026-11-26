@@ -14,16 +14,19 @@
 # 4. Release notes from the commit log since the last nightly tag; the mods changed since it (their sources, or the
 #    core's mod ABI and engine) get a mod-<id>-v<version> release of their own.
 # 5. Prints the tags, assets, sizes and SHA-256s it would publish, then waits for "yes" typed in full. Only then: the
-#    tags pushed and the GitHub pre-releases made (gh). -DryRun stops before that; -NoSign (dry runs only) skips signing.
+#    tags pushed and the GitHub pre-releases made (gh). -DryRun stops before that and never signs (no SimplySign
+#    needed; -SignDryRun signs it anyway, to try the signing too).
 param([string]$NgxSdk = '',
       [string]$FfxSdk = '',
       [string]$Branch = 'feature/mod-manager',
       [string]$OutputDirectory = '',
       [switch]$DryRun,
-      [switch]$NoSign,
+      [switch]$SignDryRun,
       [string]$CertificateThumbprint = '4683DA63C881A76D5A1E803751B481F621ADF9C1')
 $ErrorActionPreference = 'Stop'
-if ($NoSign -and -not $DryRun) { throw '-NoSign is for dry runs only: a published nightly is always signed' }
+if ($SignDryRun -and -not $DryRun) { throw '-SignDryRun is for dry runs: a published nightly is always signed' }
+# A dry run builds unsigned unless asked: it needs no SimplySign login. A real run always signs.
+$NoSign = $DryRun -and -not $SignDryRun
 if (-not $NgxSdk) { throw 'Pass -NgxSdk <folder>: a signed nightly ships with DLSS (package.ps1 explains the folder)' }
 
 $repo = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
@@ -152,7 +155,7 @@ if ($notes.Count -gt 25) { Write-Host "  ... ($($notes.Count - 25) more lines)" 
 
 if ($DryRun) {
     Write-Host ''
-    Write-Host "Dry run: nothing tagged, pushed or published.$(if ($NoSign) { ' Built UNSIGNED (-NoSign).' })"
+    Write-Host "Dry run: nothing tagged, pushed or published.$(if ($NoSign) { ' Signing skipped (a dry run doesn''t sign; -SignDryRun does): the files are UNSIGNED.' })"
     return
 }
 
