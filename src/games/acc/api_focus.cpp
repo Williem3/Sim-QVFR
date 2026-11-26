@@ -3235,7 +3235,8 @@ ID3D11ShaderResourceView* focus_grid_srv(ID3D11ShaderResourceView* eyeGrid, int 
     }
     // Diagnostics: a grid found in the parameters but its buffer not taken (the focus views then index the eye's grid
     // with their own pixels: the wrong cells; 2026-11-24 13:30, the pit-wall posts lit white in the focus views)
-    // Entries a cell: UE's two (count, offset), or ACC's four (2026-11-24 13:58: 64000 R32_UINT for 16000 cells). The
+    // Entries a cell: UE's two (count, offset), or four with the reflection captures' section after the lights' (2026-11-24
+    // 13:58: 64000 R32_UINT for 16000 cells; two sections, not interleaved: the dumped grid, 2026-11-25). The
     // light lists themselves (128 a cell) are not the grid.
     const UINT eyeCells = g.eye[0] * g.eye[1] * g.eye[2];
     const UINT stride = eyeCells && elements % eyeCells == 0 ? elements / eyeCells : 0;
@@ -3329,8 +3330,14 @@ cbuffer P : register(b0) { uint4 Focus; uint4 Eye; float4 Map; float4 Size; };  
     float2 eye = clamp((p / Size.xy * Map.xy + Map.zw) * Size.zw, 0, Size.zw - 1);  // the eye pixel there
     uint2 ec = min((uint2)eye >> Eye.z, Eye.xy - 1);
     uint ei = (z * Eye.y + ec.y) * Eye.x + ec.x;
-    for (uint k = 0; k < Eye.w; ++k)
-        FocusGrid[id.x * Eye.w + k] = EyeGrid[ei * Eye.w + k];
+    // UE's layout, two entries (count, start) a cell, in sections of NumGridCells cells: the lights', then (four
+    // entries a cell in all) the reflection captures', read at (NumGridCells + cell) * 2. Not four a cell interleaved
+    // (2026-11-25: read that way the reflection pass's lists were scrambled in 32-px tiles in the focus views).
+    uint eyeN = Eye.x * Eye.y * Focus.z;
+    for (uint s = 0; s < Eye.w / 2; ++s) {
+        FocusGrid[(s * n + id.x) * 2] = EyeGrid[(s * eyeN + ei) * 2];
+        FocusGrid[(s * n + id.x) * 2 + 1] = EyeGrid[(s * eyeN + ei) * 2 + 1];
+    }
 }
 )";
         ComPtr<ID3DBlob> code, errors;
