@@ -9214,9 +9214,37 @@ D3D11_RECT room_rect() {
     return {mvr_room_x(), 0, mvr_room_x() + pair_width(), focusH};
 }
 // The room of a target cleared once a frame (what MVR draws there is all it holds).
+// The room exists only while ACC's targets are enlarged for it (ACC's DLSS asked for the larger render size). DLSS
+// turned off in the game (2026-11-26) reallocated them at the eyes' size, 4152x1668, and the room's work went on at
+// x 4176..6416: copies and clears outside the textures, then the device removed. Every piece of the room's work checks.
+bool room_fits_in(ID3D11Resource* r) {
+    ComPtr<ID3D11Texture2D> t;
+    if (!r || FAILED(r->QueryInterface(IID_PPV_ARGS(&t))))
+        return false;
+    D3D11_TEXTURE2D_DESC d{};
+    t->GetDesc(&d);
+    return mvr_room_x() + pair_width() <= static_cast<int>(d.Width) && focusH <= static_cast<int>(d.Height);
+}
+bool room_fits() {
+    const bool fits = mvr_room_x() + pair_width() <= static_cast<int>(eyeBuffer[0]) && focusH <= static_cast<int>(eyeBuffer[1]);
+    static int logged = -1;
+    if (logged != static_cast<int>(fits)) {
+        logged = static_cast<int>(fits);
+        simqvfr::logf("acc api focus: the room %s (ACC's targets %gx%g, the room at x %d, %dx%d)",
+                      fits ? "fits: MVR and the room's work on" : "doesn't fit (ACC's DLSS off?): MVR and the room's work off",
+                      eyeBuffer[0], eyeBuffer[1], mvr_room_x(), pair_width(), focusH);
+    }
+    return fits;
+}
 void room_clear(ID3D11RenderTargetView* rtv) {
     if (!rtv)
         return;
+    {
+        ComPtr<ID3D11Resource> res;
+        rtv->GetResource(&res);
+        if (!room_fits_in(res.Get()))
+            return;
+    }
     for (const auto& c : roomCleared)
         if (c.Get() == rtv)
             return;
@@ -9264,7 +9292,8 @@ void room_inputs(ID3D11ShaderResourceView* const* srvs, int n) {
             continue;
         D3D11_TEXTURE2D_DESC gd{};
         static_cast<ID3D11Texture2D*>(r.Get())->GetDesc(&gd);
-        if (depth_format(gd.Format) || gd.SampleDesc.Count > 1 || std::fabs(gd.Width - eyeBuffer[0]) > 0.5f)
+        if (depth_format(gd.Format) || gd.SampleDesc.Count > 1 || std::fabs(gd.Width - eyeBuffer[0]) > 0.5f ||
+            !room_fits_in(r.Get()))
             continue;
         const D3D11_BOX box = {0, 0, 0, static_cast<UINT>(pair_width()), static_cast<UINT>(focusH), 1};
         hooks::Bypass through;
@@ -9328,7 +9357,7 @@ void main(float4 pos : SV_Position) { if ((Stencil.Load(int3((int2)pos.xy + Offs
 
 // The room's depth and stencil into the depth twin (CopySubresourceRegion can't take a region of a depth texture).
 void room_copy_depth(ID3D11Resource* game, ID3D11DepthStencilView* twinDsv) {
-    if (!twinDsv || !room_copy_shaders())
+    if (!twinDsv || !room_fits_in(game) || !room_copy_shaders())
         return;
     D3D11_TEXTURE2D_DESC gd{};
     static_cast<ID3D11Texture2D*>(game)->GetDesc(&gd);
@@ -9445,6 +9474,8 @@ void room_to_twins() {
     for (const auto& v : roomTargets) {
         ComPtr<ID3D11Resource> r;
         v->GetResource(&r);
+        if (!room_fits_in(r.Get()))
+            continue;
         ComPtr<ID3D11DepthStencilView> dsv;
         if (SUCCEEDED(v.As(&dsv))) {  // its twin (made now if the focus views' redraws never needed it)
             room_copy_depth(r.Get(), twin_dsv(dsv.Get()));
@@ -9614,8 +9645,7 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
         }
         ID3D11VertexShader* twin = vs ? mvr_twin(vs.Get()) : nullptr;
         ID3D11Buffer* variantCb = nullptr;
-        if (twin && mvr_room_x() + pair_width() <= static_cast<int>(eyeBuffer[0]) &&
-            focusH <= static_cast<int>(eyeBuffer[1])) {
+        if (twin && room_fits()) {
             mvr_remap_update();
             if (const auto v = mvrVariant.find(vs.Get()); v != mvrVariant.end() && v->second > 0 && mvrVariantCb[v->second])
                 variantCb = mvrVariantCb[v->second].Get();
@@ -10440,7 +10470,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         }
     };
     // MVR on: a prepass or base pass draw whose shader has no twin goes into the room with the rest
-    const bool intoRoom = mvrActive && roomScale > 1.001 && (prepassDraw || baseDraw);
+    const bool intoRoom = mvrActive && roomScale > 1.001 && (prepassDraw || baseDraw) && room_fits();
     if (intoRoom && mvrIsolate == 1) {  // isolate: MVR's draws alone
         for (ID3D11Buffer* b : vs)
             if (b)
