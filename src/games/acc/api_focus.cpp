@@ -1760,6 +1760,13 @@ void eye_texel(int e, double x, double y, int& ex, int& ey) {
     const EyeFocus& ef = eyes[e];
     const double nfx = (x + 0.5) / focusW * 2 - 1, nfy = 1 - (y + 0.5) / focusH * 2;
     const double nex = (nfx - ef.now.b) / ef.now.a, ney = (nfy - ef.now.d) / ef.now.c;
+    // The room's cut draws each eye at its output size in its targets' corner (eye 0 at 0, eye 1 at cutW + gap): the
+    // dump's comparisons read the eye there, not at the View's rectangle (2026-11-26: every pass "differed" at 175%).
+    if (roomScale > 1.001 && cutW > 0 && cutH > 0 && cutW < ef.eyeSize[0] - 0.5f) {
+        ex = static_cast<int>(std::floor((e ? cutW + cutGap : 0) + (nex + 1) / 2 * cutW));
+        ey = static_cast<int>(std::floor((1 - ney) / 2 * cutH));
+        return;
+    }
     ex = static_cast<int>(std::floor(ef.eyeRectMin[0] + (nex + 1) / 2 * ef.eyeSize[0]));
     ey = static_cast<int>(std::floor(ef.eyeRectMin[1] + (1 - ney) / 2 * ef.eyeSize[1]));
 }
@@ -5656,7 +5663,7 @@ void dump_pass(int e, ID3D11View* game, ID3D11View* twin, const char* kind, UINT
     if (!marked)
         return;
     ++totals.dumpPassesMarked;
-    if (dumpMarked++ >= 8)
+    if (dumpMarked++ >= 24)
         return;
     const std::wstring name = L"acc-dump-" + std::to_wstring(dumpFrame) + L"-pass" + std::to_wstring(pass) + L"-eye" +
                               std::to_wstring(e);
