@@ -5238,7 +5238,7 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
     ComPtr<ID3D11PixelShader> leafGamePs;
     bool leafing = false;
     ComPtr<ID3D11Buffer> leafGameCb13;
-    if (!marching && bindRest && leafMipPercent > 0) {
+    if (!marching && bindRest) {
         context->PSGetShader(&leafGamePs, nullptr, nullptr);
         context->PSGetConstantBuffers(13, 1, &leafGameCb13);
         leafing = leaf_bind(leafGamePs.Get());
@@ -6611,7 +6611,7 @@ uint64_t leafCbFrame = ~0ull;
 float leafBias = 0;
 unsigned leafLogged = 0, leafTwinsMade = 0, leafTwinsRefused = 0;
 ID3D11PixelShader* leaf_twin(ID3D11PixelShader* ps) {
-    if (!ps || leafMipPercent <= 0)
+    if (!ps || (leafMipPercent <= 0 && !simqvfr::kDevBuild))  // (dev builds make them at 0% too: dumped, not bound)
         return nullptr;
     if (const auto it = leafTwins.find(ps); it != leafTwins.end())
         return it->second.Get();
@@ -6627,8 +6627,26 @@ ID3D11PixelShader* leaf_twin(ID3D11PixelShader* ps) {
     simqvfr::dxbc::FocusMipBiasOptions o;
     o.discardOnly = true;
     const simqvfr::dxbc::FocusMipBias b = simqvfr::dxbc::add_focus_mip_bias(code.data(), code.size(), o);
+    if constexpr (simqvfr::kDevBuild) {  // each twin's code before it is bound (local only): the offline look after a hang
+        if (!b.bytecode.empty() && leafTwinsMade < 64) {
+            const std::wstring dir = std::wstring(simqvfr::log_directory()) + L"\shaders";
+            CreateDirectoryW(dir.c_str(), nullptr);
+            wchar_t name[64];
+            for (int k = 0; k < 2; ++k) {
+                swprintf(name, 64, k ? L"\leaf-%u-twin.dxbc" : L"\leaf-%u.dxbc", leafTwinsMade);
+                const std::vector<uint8_t>& c = k ? b.bytecode : code;
+                if (FILE* f = _wfopen((dir + name).c_str(), L"wb")) {
+                    fwrite(c.data(), 1, c.size(), f);
+                    fflush(f);
+                    fclose(f);
+                }
+            }
+        }
+    }
     if (!b.bytecode.empty() && originalCreatePs)
         originalCreatePs(device.Get(), b.bytecode.data(), b.bytecode.size(), nullptr, reinterpret_cast<void**>(slot.GetAddressOf()));
+    if (slot && leafTwinsMade < 64)
+        simqvfr::logf("acc api focus: leaf edges: twin %u made (%d samples feed a discard)", leafTwinsMade, b.samples);
     ++(slot ? leafTwinsMade : leafTwinsRefused);
     return slot.Get();
 }
@@ -6660,8 +6678,8 @@ void leaf_update(int roomX, int pairW, int h) {
 }
 
 bool leaf_bind(ID3D11PixelShader* game) {
-    ID3D11PixelShader* lt = leafMipPercent > 0 ? leaf_twin(game) : nullptr;
-    if (!lt)
+    ID3D11PixelShader* lt = leaf_twin(game);
+    if (!lt || leafMipPercent <= 0)
         return false;
     leaf_update(mvr_room_x(), pair_width(), focusH);
     if (!leafCbAll)
@@ -7974,12 +7992,11 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
     }
     // (the focus views' leaf edges: the pixel shader's discard twin, its bias over the whole target)
     bool leafNow = false;
-    if (leafMipPercent > 0)
-        if (ID3D11PixelShader* lt = leaf_twin(psh.Get())) {
+    if (ID3D11PixelShader* lt = leaf_twin(psh.Get()); lt && leafMipPercent > 0) {
             leaf_update(mvr_room_x(), pair_width(), focusH);
             psh = lt;
-            leafNow = leafCbAll != nullptr;
-        }
+        leafNow = leafCbAll != nullptr;
+    }
     if (first || psh.Get() != L.ps) {
         dc->PSSetShader(psh.Get(), nullptr, 0);
         L.ps = psh.Get();
@@ -10062,10 +10079,10 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
             context->VSSetShader(twin, nullptr, 0);
             ID3D11Buffer* rcb = variantCb ? variantCb : mvrRemapCb.Get();
             context->VSSetConstantBuffers(13, 1, &rcb);
-            if (leafMipPercent > 0) {  // the focus views' leaf edges: the discard twin, biased inside the room only
+            {  // the focus views' leaf edges: the discard twin, biased inside the room only
                 ComPtr<ID3D11PixelShader> gamePs;
                 context->PSGetShader(&gamePs, nullptr, nullptr);
-                if (ID3D11PixelShader* lt = leaf_twin(gamePs.Get())) {
+                if (ID3D11PixelShader* lt = leaf_twin(gamePs.Get()); lt && leafMipPercent > 0) {
                     leaf_update(mvr_room_x(), pair_width(), focusH);
                     if (leafCbRoom) {
                         f.leafPs = gamePs;
