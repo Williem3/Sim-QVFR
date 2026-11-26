@@ -12180,7 +12180,9 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     leafMipPercent[1] = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"quad", L"leaf_edges_fences", 0, ini)), 0, 200);
     c.traceInEye = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_trace_eye", 1, ini) != 0;
     c.traceUpscale = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_trace_upscale", 1, ini) != 0;
-    c.traceHybrid = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_trace_hybrid", 1, ini) != 0;
+    // Off since 2026-11-26: the hybrid's own trace over the eye's image left the focus views' reflections at 40-45% of
+    // the eye's in every MVR dump (both eyes); the eye's image alone matches it (98-99% of points, the same brightness).
+    c.traceHybrid = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_trace_hybrid", 0, ini) != 0;
     c.hybridGameFilter = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_hybrid_game_filter", 1, ini) != 0;
     c.reflectionBlur = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_reflection_blur", 6, ini);
     c.bloomUpscale = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_bloom_upscale", 1, ini) != 0;
