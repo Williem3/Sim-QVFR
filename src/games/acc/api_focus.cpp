@@ -7524,6 +7524,18 @@ ID3D11Buffer* batch_cb(ID3D11Buffer* b) {
 // take GREATER_EQUAL with a small depth bias toward the viewer (reversed Z: positive) instead.
 std::unordered_map<ID3D11DepthStencilState*, ComPtr<ID3D11DepthStencilState>> tolerantDss;
 std::unordered_map<ID3D11RasterizerState*, ComPtr<ID3D11RasterizerState>> tolerantRs;
+// A draw that only tests depth (the base pass after the prepass, velocity): the one the bias is for. 2026-11-26 (runs
+// 22:13 / 22:23): 45% of the prepass draws have no twin (13 shaders made before the session) and were redrawn into the
+// room with the bias toward the viewer, while 95% of the base pass is MVR's, unbiased: the base pass's GREATER_EQUAL
+// test then failed for 100% of MVR's pixels (the dark focus box: no GBuffer). So the bias goes to the testing draws only,
+// MVR's and the redraws alike, and the prepass writes its depth as is.
+bool depth_writes(ID3D11DepthStencilState* d) {
+    if (!d)
+        return true;  // (the default state writes)
+    D3D11_DEPTH_STENCIL_DESC dd{};
+    d->GetDesc(&dd);
+    return dd.DepthEnable && dd.DepthWriteMask != D3D11_DEPTH_WRITE_MASK_ZERO;
+}
 ComPtr<ID3D11DepthStencilState> tolerant_depth(ID3D11DepthStencilState* d) {
     if (!d)
         return d;
@@ -7778,7 +7790,10 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
     {
         ComPtr<ID3D11RasterizerState> rs;
         c->RSGetState(&rs);
-        if (mvrActive)
+        ComPtr<ID3D11DepthStencilState> gameDss;
+        UINT gameRef = 0;
+        c->OMGetDepthStencilState(&gameDss, &gameRef);
+        if (mvrActive && !depth_writes(gameDss.Get()))
             rs = tolerant_raster(rs.Get());
         if (first || rs.Get() != L.rs) {
             dc->RSSetState(rs.Get());
@@ -7945,6 +7960,8 @@ struct FastCut {
     uint32_t fogSrvSlots = 0;     // pixel shader slots given the cut's fog volume
     bool mvr = false;             // drawn with its focus views (NVIDIA's two views): put back after
     ComPtr<ID3D11VertexShader> mvrVs;
+    bool mvrRsSet = false;        // its rasterizer state biased (a depth-testing draw): the game's put back after
+    ComPtr<ID3D11RasterizerState> mvrRs;
 } fastCut;
 std::unordered_map<ID3D11ShaderResourceView*, bool> srvIsFog;  // ACC's views: on a fog volume (cut twins swapped in)
 double cutFastMs = 0, cutLegacyMs = 0;  // this window, per path (the A/B)
@@ -9655,8 +9672,16 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
                                   rs ? rd.ScissorEnable : -1, rs ? rd.DepthClipEnable : -1);
                 }
             }
-            if (dumpNow)
-                mvr_pass_keep(twin, rcb, two, sc, gbRtCount >= 3);
+            {
+                ComPtr<ID3D11DepthStencilState> gameDss;
+                UINT gameRef = 0;
+                context->OMGetDepthStencilState(&gameDss, &gameRef);
+                if (!depth_writes(gameDss.Get())) {  // the base pass's test against a prepass partly redrawn: biased
+                    context->RSGetState(&f.mvrRs);
+                    f.mvrRsSet = true;
+                    context->RSSetState(tolerant_raster(f.mvrRs.Get()).Get());
+                }
+            }
             f.mvr = true;
             f.mvrVs = vs;
             f.active = true;
@@ -9723,8 +9748,12 @@ void restore_cut_bound(ID3D11DeviceContext* context) {
         context->VSSetShader(f.mvrVs.Get(), nullptr, 0);
         ID3D11Buffer* none = nullptr;
         context->VSSetConstantBuffers(13, 1, &none);
+        if (f.mvrRsSet)
+            context->RSSetState(f.mvrRs.Get());
         f.mvr = false;
         f.mvrVs.Reset();
+        f.mvrRsSet = false;
+        f.mvrRs.Reset();
     }
 }
 
@@ -10155,8 +10184,6 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     const bool pairPassDraw = call.instances >= 2 && gbDsv && (gbRtCount == 0 || gbRtCount >= 3);
     if (mvrActive && !pairPassDraw)
         room_to_twins();  // MVR's passes are over (for now): the focus views' work reads the twins from here
-    if (thisMvr && dumpNow)
-        mvr_pass_probe(context, call);
     if (thisMvr && dumpNow) {
         mvr_probe(context, call);
         ComPtr<ID3D11VertexShader> gvs;
@@ -10535,7 +10562,8 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         context->OMGetDepthStencilState(&keptDss, &keptRef);
         context->RSGetState(&keptRs);
         context->OMSetDepthStencilState(tolerant_depth(keptDss.Get()).Get(), keptRef);
-        context->RSSetState(tolerant_raster(keptRs.Get()).Get());
+        if (!depth_writes(keptDss.Get()))
+            context->RSSetState(tolerant_raster(keptRs.Get()).Get());
     }
     if (bindTargets)
         context->OMSetRenderTargets(static_cast<UINT>(rtTop), rtvTwin, dsvTwin);
