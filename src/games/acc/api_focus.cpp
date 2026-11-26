@@ -103,6 +103,9 @@ bool cutPhase = false;
 // kept as ACC wrote them (the focus area darker toward its edges: a vignette of its own?); 5, the cut held off (the
 // black pop-in while driving: does it need the cut?).
 bool toneEyeVs = false, cutHeldOff = false;
+// The cut's per-draw path as before 2026-11-26 (state read back and put back around every cut draw), for an A/B in one
+// run against the bound-state path (Ctrl+Alt+4 in development builds; the tone pass's VS switch it replaced is done).
+bool cutLegacy = false;
 // The tone pass's large vertex parameter buffer (2048 B) left as ACC wrote it while the DrawRectangle buffer (64 B) is
 // mapped: with every VS buffer left (switch 4) the focus area's brightness matched the eye's but its image was zoomed
 // x5; mapped, the focus area was darker with a falloff of its own extent (2026-11-25 analysis, dumps 1006/4053/7859).
@@ -373,7 +376,9 @@ struct PendingMap {
 };
 std::vector<PendingMap> pendingMaps;
 
+void cut_buffer_written(ID3D11Buffer* b);
 void write_shadow(ID3D11Buffer* b, const void* data, unsigned offset, unsigned bytes, unsigned total) {
+    cut_buffer_written(b);
     Shadow& s = shadows[b];
     if (s.floats.size() != total / 4)
         s.floats.assign(total / 4, 0.0f);
@@ -7495,6 +7500,313 @@ D3D11_VIEWPORT cut_viewport(const D3D11_VIEWPORT& game, int e, int level) {
     return v;
 }
 
+// ---- The cut from the bindings the game made (2026-11-26) -----------------------------------------------------------
+// The per-draw cut read the game's state back (constant buffers, viewports, scissors, every pixel shader resource and
+// its texture) and worked out each buffer's cut copy again at every one of ~900 draws a frame: ~3.5 ms of ACC's render
+// thread (2026-11-25 11:03 run, 3.7 us a draw). Here the game's bindings are kept as it makes them (context hooks on
+// the setters), each slot's cut copy is kept until the game binds or writes another, and only the slots whose copy
+// differs are set (and put back after the draw, for the focus views' redraw that reads the game's state).
+struct GameBindings {
+    ID3D11Buffer* cb[3][kSlots] = {};  // VS, PS, CS: as the game bound them (not held: bound, d3d11 holds them)
+    UINT first[3][kSlots] = {}, num[3][kSlots] = {};
+    D3D11_VIEWPORT vp[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+    D3D11_RECT sc[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+    UINT nVp = 0, nSc = 0;
+    static constexpr int kSrvs = 32;
+    ID3D11ShaderResourceView* psSrv[kSrvs] = {};
+    uint64_t psSrvSerial = 1;
+    uint64_t frame = ~0ull;  // read back from the context once a frame (anything we didn't see set is caught there)
+} gb;
+struct SlotCut {
+    ID3D11Buffer* game = nullptr;
+    ComPtr<ID3D11Buffer> out;  // held: a pooled copy may leave its pool
+    int key = -1;
+    uint64_t frame = ~0ull;
+    bool stale = true;
+};
+SlotCut slotCut[2][kSlots];
+std::unordered_map<ID3D11ShaderResourceView*, ID3D11Resource*> srvResource;  // a view's texture (not held)
+uint64_t lastOutputSerial = 0;
+void* lastOutputs[2] = {};
+bool lastOutputReads = false;
+struct FastCut {
+    bool active = false;
+    UINT lo[2] = {}, hi[2] = {};  // the slots set per stage: [lo, hi)
+} fastCut;
+double cutFastMs = 0, cutLegacyMs = 0;  // this window, per path (the A/B)
+uint64_t cutFastDraws = 0, cutLegacyDraws = 0, cutSlotsWorked = 0, cutSlotsSet = 0;
+uint64_t cutChecks = 0, cutChecked = 0, cutCheckMismatches = 0;
+
+void cut_buffer_written(ID3D11Buffer* b) {
+    for (auto& stage : slotCut)
+        for (SlotCut& c : stage)
+            if (c.game == b)
+                c.stale = true;
+}
+
+void read_bindings_back(ID3D11DeviceContext* context) {
+    for (int st = 0; st < 3; ++st) {
+        ID3D11Buffer* b[kSlots] = {};
+        if (st == 0)
+            context1->VSGetConstantBuffers1(0, kSlots, b, gb.first[st], gb.num[st]);
+        else if (st == 1)
+            context1->PSGetConstantBuffers1(0, kSlots, b, gb.first[st], gb.num[st]);
+        else
+            context1->CSGetConstantBuffers1(0, kSlots, b, gb.first[st], gb.num[st]);
+        for (int i = 0; i < kSlots; ++i) {
+            gb.cb[st][i] = b[i];
+            if (b[i])
+                b[i]->Release();
+        }
+    }
+    gb.nVp = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    context->RSGetViewports(&gb.nVp, gb.vp);
+    gb.nSc = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    context->RSGetScissorRects(&gb.nSc, gb.sc);
+    context->PSGetShaderResources(0, GameBindings::kSrvs, gb.psSrv);
+    for (ID3D11ShaderResourceView* v : gb.psSrv)
+        if (v)
+            v->Release();
+    ++gb.psSrvSerial;
+    for (auto& stage : slotCut)
+        for (SlotCut& c : stage)
+            c.stale = true;
+}
+
+void on_bind(ID3D11DeviceContext*, hooks::Entry entry, UINT start, UINT count, void* const* items, const UINT* first,
+             const UINT* num) {
+    std::lock_guard guard(mutex);
+    using E = hooks::Entry;
+    if (entry == E::kClearState) {
+        gb = GameBindings{};
+        gb.frame = fs.frame;  // all unbound: nothing to read back
+        gb.psSrvSerial = lastOutputSerial + 1;
+        for (auto& stage : slotCut)
+            for (SlotCut& c : stage)
+                c.stale = true;
+        return;
+    }
+    if (entry == E::kPSSetShaderResources) {
+        for (UINT k = 0; k < count && start + k < GameBindings::kSrvs; ++k)
+            gb.psSrv[start + k] = items ? static_cast<ID3D11ShaderResourceView*>(items[k]) : nullptr;
+        ++gb.psSrvSerial;
+        return;
+    }
+    if (entry == E::kCSSetShaderResources)
+        return;
+    const int st = entry == E::kVSSetConstantBuffers || entry == E::kVSSetConstantBuffers1   ? 0
+                   : entry == E::kPSSetConstantBuffers || entry == E::kPSSetConstantBuffers1 ? 1
+                                                                                             : 2;
+    for (UINT k = 0; k < count && start + k < kSlots; ++k) {
+        const UINT i = start + k;
+        gb.cb[st][i] = items ? static_cast<ID3D11Buffer*>(items[k]) : nullptr;
+        gb.first[st][i] = first ? first[k] : 0;
+        gb.num[st][i] = num ? num[k] : 4096;
+        if (st < 2)
+            slotCut[st][i].stale = true;
+    }
+}
+
+bool on_viewports_seen(ID3D11DeviceContext*, UINT count, const D3D11_VIEWPORT* in, D3D11_VIEWPORT*) {
+    std::lock_guard guard(mutex);
+    gb.nVp = std::min<UINT>(count, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE);
+    if (in)
+        std::memcpy(gb.vp, in, sizeof(D3D11_VIEWPORT) * gb.nVp);
+    else
+        gb.nVp = 0;
+    return false;
+}
+bool on_scissors_seen(ID3D11DeviceContext*, UINT count, const D3D11_RECT* in, D3D11_RECT*) {
+    std::lock_guard guard(mutex);
+    gb.nSc = std::min<UINT>(count, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE);
+    if (in)
+        std::memcpy(gb.sc, in, sizeof(D3D11_RECT) * gb.nSc);
+    else
+        gb.nSc = 0;
+    return false;
+}
+
+// Whether the draw's pixel shader resources hold last frame's DLSS output (the bound-state twin of note_last_output):
+// worked out again only when the game bound other views or ACC's DLSS evaluated.
+void note_last_output_bound() {
+    PeripheryDlaaEval two[2];
+    periphery_dlaa_last_two(two);
+    if (gb.psSrvSerial == lastOutputSerial && two[0].output == lastOutputs[0] && two[1].output == lastOutputs[1]) {
+        cutReadsLastOutput = lastOutputReads;
+        return;
+    }
+    lastOutputSerial = gb.psSrvSerial;
+    lastOutputs[0] = two[0].output;
+    lastOutputs[1] = two[1].output;
+    bool reads = false;
+    for (ID3D11ShaderResourceView* v : gb.psSrv) {
+        if (!v)
+            continue;
+        auto it = srvResource.find(v);
+        if (it == srvResource.end()) {
+            if (srvResource.size() > 65536)
+                srvResource.clear();
+            ComPtr<ID3D11Resource> r;
+            v->GetResource(&r);
+            it = srvResource.emplace(v, r.Get()).first;
+        }
+        if (it->second && (it->second == two[0].output || it->second == two[1].output))
+            reads = true;
+    }
+    lastOutputReads = reads;
+    cutReadsLastOutput = reads;
+    for (auto& stage : slotCut)  // the rules a copy keeps follow it
+        for (SlotCut& c : stage)
+            c.stale = true;
+}
+
+// The cut from the bindings the game made: true when this draw was cut (fastCut holds what to put back).
+bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
+    if (gb.frame != fs.frame) {
+        read_bindings_back(context);
+        gb.frame = fs.frame;
+    }
+    // Every 64th draw checked against the context's own state: a binding we didn't see (a setter d3d11 routes past our
+    // hooks) would cut with the wrong buffers; then the per-draw path for the rest of the session, logged.
+    if ((++cutChecks & 63) == 0) {
+        ID3D11Buffer* b[2][kSlots] = {};
+        UINT f[2][kSlots] = {}, n[2][kSlots] = {};
+        context1->VSGetConstantBuffers1(0, kSlots, b[0], f[0], n[0]);
+        context1->PSGetConstantBuffers1(0, kSlots, b[1], f[1], n[1]);
+        D3D11_VIEWPORT v[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+        UINT nv = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+        context->RSGetViewports(&nv, v);
+        int bad = -1;
+        for (int st = 0; st < 2; ++st)
+            for (int i = 0; i < kSlots; ++i) {
+                if (b[st][i] != gb.cb[st][i] && bad < 0)
+                    bad = st * kSlots + i;
+                if (b[st][i])
+                    b[st][i]->Release();
+            }
+        const bool vpBad = nv != gb.nVp || (nv && std::memcmp(v, gb.vp, sizeof(D3D11_VIEWPORT) * nv) != 0);
+        ++cutChecked;
+        if (bad >= 0 || vpBad) {
+            ++cutCheckMismatches;
+            simqvfr::logf("acc api focus: the cut's copy of the game's bindings differs from the context's (%s%s, check %llu): "
+                          "the per-draw path from now on", bad >= 0 ? (bad < kSlots ? "a VS constant buffer" : "a PS constant buffer") : "",
+                          vpBad ? " the viewports" : "", static_cast<unsigned long long>(cutChecked));
+            cutLegacy = true;
+            read_bindings_back(context);
+            return false;
+        }
+    }
+    if (!gb.nVp)
+        return false;
+    const D3D11_VIEWPORT* vps = gb.vp;
+    int level = 0;
+    const int e = eye_of_viewport_level(vps[0], level);
+    const bool pair = e < 0 && instances >= 2 && instances % 2 == 0 && std::fabs(vps[0].TopLeftX) < 0.5f &&
+                      std::fabs(vps[0].TopLeftY) < 0.5f && eyes[1].valid &&
+                      std::fabs(vps[0].Width - (eyes[1].eyeRectMin[0] + eyes[1].eyeSize[0])) < 0.5f &&
+                      std::fabs(vps[0].Height - eyes[0].eyeSize[1]) < 0.5f;
+    if (e < 0 && !pair)
+        return false;
+    if (!cut_for(pair ? -1 : e))
+        return false;
+    if (!pair)
+        note_last_output_bound();
+    else
+        cutReadsLastOutput = false;
+    // (the cut's size in it: the slider moves it between frames, and a copy follows it)
+    const int key = ((cutW * 4096 + cutH) * 4 + (pair ? 2 : e)) * 16 + level * 2 + (cutReadsLastOutput ? 1 : 0);
+    ID3D11Buffer* out[2][kSlots];
+    bool entered = false;
+    for (int st = 0; st < 2; ++st)
+        for (int i = 0; i < kSlots; ++i) {
+            ID3D11Buffer* b = gb.cb[st][i];
+            SlotCut& c = slotCut[st][i];
+            out[st][i] = b;
+            if (!b)
+                continue;
+            if (c.game != b || c.stale || c.key != key || c.frame != fs.frame) {
+                if (!entered) {
+                    enter_cut();
+                    build_value_map();
+                    entered = true;
+                }
+                ID3D11Buffer* o = nullptr;
+                if (pair) {
+                    o = twin_view(b);
+                } else {
+                    bool r = false;
+                    o = focus_cb(b, r, e);
+                }
+                c.game = b;
+                c.out = o ? o : b;
+                c.key = key;
+                c.frame = fs.frame;
+                c.stale = false;
+                ++cutSlotsWorked;
+            }
+            out[st][i] = c.out.Get();
+        }
+    if (entered)
+        leave_cut();
+    FastCut& f = fastCut;
+    f = FastCut{};
+    for (int st = 0; st < 2; ++st) {
+        UINT lo = kSlots, hi = 0;
+        for (int i = 0; i < kSlots; ++i)
+            if (out[st][i] != gb.cb[st][i]) {
+                lo = std::min<UINT>(lo, static_cast<UINT>(i));
+                hi = static_cast<UINT>(i) + 1;
+            }
+        if (lo >= hi)
+            continue;
+        f.lo[st] = lo;
+        f.hi[st] = hi;
+        cutSlotsSet += hi - lo;
+        if (st == 0)
+            context1->VSSetConstantBuffers1(lo, hi - lo, &out[st][lo], &gb.first[st][lo], &gb.num[st][lo]);
+        else
+            context1->PSSetConstantBuffers1(lo, hi - lo, &out[st][lo], &gb.first[st][lo], &gb.num[st][lo]);
+    }
+    D3D11_VIEWPORT cv[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+    for (UINT i = 0; i < gb.nVp; ++i)
+        cv[i] = cut_viewport(vps[i], pair ? -1 : e, level);
+    context->RSSetViewports(gb.nVp, cv);
+    if (gb.nSc) {
+        const D3D11_RECT r = {static_cast<LONG>(cv[0].TopLeftX), static_cast<LONG>(cv[0].TopLeftY),
+                              static_cast<LONG>(cv[0].TopLeftX + cv[0].Width), static_cast<LONG>(cv[0].TopLeftY + cv[0].Height)};
+        context->RSSetScissorRects(1, &r);
+    }
+    f.active = true;
+    ++cutDraws;
+    ++cutFastDraws;
+    if (cutLogged < 3) {
+        ++cutLogged;
+        simqvfr::logf("acc api focus: the cut (bound state): %s drawn at %gx%g at %g,%g (the game's %gx%g at %g,%g)",
+                      pair ? "a two-eye draw" : e == 0 ? "a left-eye draw" : "a right-eye draw", cv[0].Width, cv[0].Height,
+                      cv[0].TopLeftX, cv[0].TopLeftY, vps[0].Width, vps[0].Height, vps[0].TopLeftX, vps[0].TopLeftY);
+    }
+    return true;
+}
+
+void restore_cut_bound(ID3D11DeviceContext* context) {
+    FastCut& f = fastCut;
+    if (!f.active)
+        return;
+    f.active = false;
+    for (int st = 0; st < 2; ++st) {
+        const UINT lo = f.lo[st], hi = f.hi[st];
+        if (lo >= hi)
+            continue;
+        if (st == 0)
+            context1->VSSetConstantBuffers1(lo, hi - lo, &gb.cb[st][lo], &gb.first[st][lo], &gb.num[st][lo]);
+        else
+            context1->PSSetConstantBuffers1(lo, hi - lo, &gb.cb[st][lo], &gb.first[st][lo], &gb.num[st][lo]);
+    }
+    context->RSSetViewports(gb.nVp, gb.vp);
+    if (gb.nSc)
+        context->RSSetScissorRects(gb.nSc, gb.sc);
+}
+
 void on_draw_before(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT instances) {
     if (periphery_dlaa_in_eval())
         return;
@@ -7508,6 +7820,13 @@ void on_draw_before(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT insta
         cutNote = "cut no (off now)";
     if (!cut_now())
         return;
+    if (!cutLegacy && !trace_frame()) {  // (trace frames keep the per-draw path: its census notes)
+        ObserverClock fastClock(cutFastMs);
+        cut_draw_bound(context, instances);
+        return;
+    }
+    ObserverClock legacyClock(cutLegacyMs);
+    ++cutLegacyDraws;
     UINT nVp = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
     D3D11_VIEWPORT vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
     context->RSGetViewports(&nVp, vps);
@@ -7611,10 +7930,16 @@ void restore_cut(ID3D11DeviceContext* context) {
 }
 
 void on_draw_after_cut(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT, UINT) {
-    if (!cutSaved.active)
+    if (!cutSaved.active && !fastCut.active)
         return;
     std::lock_guard guard(mutex);
     ObserverClock cutClock(cutHookMs);
+    if (fastCut.active) {
+        ObserverClock fastClock(cutFastMs);
+        restore_cut_bound(context);
+        return;
+    }
+    ObserverClock legacyClock(cutLegacyMs);
     restore_cut(context);
 }
 
@@ -8616,12 +8941,17 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
     o.dispatch = &on_dispatch;
     o.targets = &on_targets;
     o.map_before = &on_map_before;
+    o.bind = &on_bind;
+    o.viewports = &on_viewports_seen;
+    o.scissors = &on_scissors_seen;
     using E = hooks::Entry;
     uint32_t wanted = 0;
     for (const E e : {E::kOMSetRenderTargets, E::kOMSetRenderTargetsAndUavs, E::kDrawIndexed, E::kDraw,
                       E::kDrawIndexedInstanced, E::kDrawInstanced, E::kMap, E::kUnmap,
                       E::kUpdateSubresource, E::kClearDepthStencilView, E::kClearRenderTargetView, E::kDispatch,
-                      E::kDispatchIndirect})
+                      E::kDispatchIndirect, E::kRSSetViewports, E::kRSSetScissorRects, E::kVSSetConstantBuffers,
+                      E::kVSSetConstantBuffers1, E::kPSSetConstantBuffers, E::kPSSetConstantBuffers1,
+                      E::kCSSetConstantBuffers, E::kCSSetConstantBuffers1, E::kPSSetShaderResources, E::kClearState})
         wanted |= 1u << e;
     if (!hooks::install(ctx.Get(), wanted, o)) {
         simqvfr::log_line("acc api focus: the immediate context's hooks NOT installed: off");
@@ -8711,11 +9041,11 @@ void api_focus_frame_end() {
                 std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
             }
             if (held && !extraDown[k] && k < 4) {
-                bool& v = k == 0 ? toneEyeVs : k == 1 ? cutHeldOff : k == 2 ? toneVignetteFix : focusAllOff;
+                bool& v = k == 0 ? cutLegacy : k == 1 ? cutHeldOff : k == 2 ? toneVignetteFix : focusAllOff;
                 v = !v;
                 simqvfr::logf("acc api focus: switch %d (frame %llu): %s %s", 4 + k,
                               static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)),
-                              k == 0 ? "the tone pass's vertex parameters as ACC wrote them:"
+                              k == 0 ? "the cut's per-draw path as before (state read back each draw):"
                               : k == 1 ? "the cut held off:"
                               : k == 2 ? "the tone pass's vignette set for the focus view:"
                               : k == 3 ? "the focus views' work all left out:"
@@ -8794,6 +9124,18 @@ void api_focus_frame_end() {
                           cutW, cutH, cutDraws, cutDispatches, windowFrames, cutHookMs / std::max<double>(1, windowFrames),
                           static_cast<unsigned long long>(totals.cutBufferKept),
                           static_cast<unsigned long long>(totals.cutRulesKept));
+        if (cutFastDraws || cutLegacyDraws)
+            simqvfr::logf("acc api focus: the cut's per-draw cost: bound state %.3f ms a frame over %llu draws (%.2f us a draw; "
+                          "%llu slot copies worked out, %llu slots set; bindings checked %llu times, %llu differed), read back each draw %.3f ms a frame over %llu "
+                          "draws (%.2f us a draw)",
+                          cutFastMs / std::max<double>(1, windowFrames), static_cast<unsigned long long>(cutFastDraws),
+                          cutFastDraws ? cutFastMs * 1000 / cutFastDraws : 0.0,
+                          static_cast<unsigned long long>(cutSlotsWorked), static_cast<unsigned long long>(cutSlotsSet),
+                          static_cast<unsigned long long>(cutChecked), static_cast<unsigned long long>(cutCheckMismatches),
+                          cutLegacyMs / std::max<double>(1, windowFrames), static_cast<unsigned long long>(cutLegacyDraws),
+                          cutLegacyDraws ? cutLegacyMs * 1000 / cutLegacyDraws : 0.0);
+        cutFastMs = cutLegacyMs = 0;
+        cutFastDraws = cutLegacyDraws = cutSlotsWorked = cutSlotsSet = 0;
         cutDraws = cutDispatches = 0;
         cutHookMs = 0;
         const double n = static_cast<double>(windowFrames);

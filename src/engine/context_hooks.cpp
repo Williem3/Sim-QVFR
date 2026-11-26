@@ -20,7 +20,8 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 // d3d11.h order: IUnknown 3 + ID3D11DeviceChild 4, then ID3D11DeviceContext's own.
-constexpr unsigned kSlot[kEntries] = {33, 34, 12, 13, 20, 21, 39, 40, 58, 44, 45, 119, 123, 15, 14, 48, 41, 42, 38, 50, 53};
+constexpr unsigned kSlot[kEntries] = {33, 34, 12, 13, 20, 21, 39, 40, 58, 44, 45, 119, 123, 15, 14, 48, 41, 42, 38, 50, 53,
+                                      7,  16, 71, 124, 8, 67, 110};
 constexpr const char* kName[kEntries] = {"OMSetRenderTargets",   "OMSetRenderTargetsAndUnorderedAccessViews",
                                          "DrawIndexed",          "Draw",
                                          "DrawIndexedInstanced", "DrawInstanced",
@@ -31,7 +32,10 @@ constexpr const char* kName[kEntries] = {"OMSetRenderTargets",   "OMSetRenderTar
                                          "Map",                  "UpdateSubresource",
                                          "Dispatch",             "DispatchIndirect",
                                          "DrawAuto",             "ClearRenderTargetView",
-                                         "ClearDepthStencilView"};
+                                         "ClearDepthStencilView", "VSSetConstantBuffers",
+                                         "PSSetConstantBuffers", "CSSetConstantBuffers",
+                                         "CSSetConstantBuffers1", "PSSetShaderResources",
+                                         "CSSetShaderResources", "ClearState"};
 constexpr int kFunctions = 4;  // per entry: LMU's measurements found 4 on WARP and an RTX 5070 Ti
 
 struct Functions {
@@ -94,6 +98,9 @@ struct Detours {
             const UINT start = std::get<0>(args), count = std::get<1>(args);
             ID3D11Buffer* out[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
             ++depth;
+            if (g.observers.bind)
+                g.observers.bind(context, E, start, count, reinterpret_cast<void* const*>(std::get<2>(args)),
+                                 std::get<3>(args), std::get<4>(args));
             if (g.observers.constant_buffers && std::get<2>(args) && count <= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT &&
                 g.observers.constant_buffers(context, E == kPSSetConstantBuffers1, start, count, std::get<2>(args), out))
                 real(context, start, count, out, std::get<3>(args), std::get<4>(args));
@@ -261,6 +268,20 @@ struct Detours {
             const auto args = std::make_tuple(a...);
             if (o.unmap)
                 o.unmap(c, std::get<0>(args), std::get<1>(args));
+        } else if constexpr (X == kVSSetConstantBuffers || X == kPSSetConstantBuffers || X == kCSSetConstantBuffers ||
+                             X == kPSSetShaderResources || X == kCSSetShaderResources) {
+            const auto args = std::make_tuple(a...);
+            if (o.bind)
+                o.bind(c, X, std::get<0>(args), std::get<1>(args), reinterpret_cast<void* const*>(std::get<2>(args)),
+                       nullptr, nullptr);
+        } else if constexpr (X == kCSSetConstantBuffers1) {
+            const auto args = std::make_tuple(a...);
+            if (o.bind)
+                o.bind(c, X, std::get<0>(args), std::get<1>(args), reinterpret_cast<void* const*>(std::get<2>(args)),
+                       std::get<3>(args), std::get<4>(args));
+        } else if constexpr (X == kClearState) {
+            if (o.bind)
+                o.bind(c, X, 0, 0, nullptr, nullptr, nullptr);
         }
     }
 };
@@ -336,6 +357,16 @@ void* detour_for(int e, int n) {
             return Detours<kClearRenderTargetView, ID3D11RenderTargetView*, const FLOAT*>::get(n);
         case kClearDepthStencilView:
             return Detours<kClearDepthStencilView, ID3D11DepthStencilView*, UINT, FLOAT, UINT8>::get(n);
+        case kVSSetConstantBuffers: return Detours<kVSSetConstantBuffers, UINT, UINT, ID3D11Buffer* const*>::get(n);
+        case kPSSetConstantBuffers: return Detours<kPSSetConstantBuffers, UINT, UINT, ID3D11Buffer* const*>::get(n);
+        case kCSSetConstantBuffers: return Detours<kCSSetConstantBuffers, UINT, UINT, ID3D11Buffer* const*>::get(n);
+        case kCSSetConstantBuffers1:
+            return Detours<kCSSetConstantBuffers1, UINT, UINT, ID3D11Buffer* const*, const UINT*, const UINT*>::get(n);
+        case kPSSetShaderResources:
+            return Detours<kPSSetShaderResources, UINT, UINT, ID3D11ShaderResourceView* const*>::get(n);
+        case kCSSetShaderResources:
+            return Detours<kCSSetShaderResources, UINT, UINT, ID3D11ShaderResourceView* const*>::get(n);
+        case kClearState: return Detours<kClearState>::get(n);
         default: return nullptr;
     }
 }

@@ -44,6 +44,15 @@ enum Entry : int {
     kDrawAuto,
     kClearRenderTargetView,
     kClearDepthStencilView,
+    // The bindings the game makes, for an observer that keeps its own copy of them (ACC's cut: no state read back per
+    // draw): the constant buffers of the stages without a filter, the shader resources, and ClearState.
+    kVSSetConstantBuffers,
+    kPSSetConstantBuffers,
+    kCSSetConstantBuffers,
+    kCSSetConstantBuffers1,
+    kPSSetShaderResources,
+    kCSSetShaderResources,
+    kClearState,
     kEntries
 };
 
@@ -106,6 +115,11 @@ struct Observers {
     void (*clear_target)(ID3D11DeviceContext* context, ID3D11RenderTargetView* rtv, const FLOAT* color) = nullptr;
     void (*clear_depth)(ID3D11DeviceContext* context, ID3D11DepthStencilView* dsv, UINT flags, FLOAT depth,
                         UINT8 stencil) = nullptr;
+    // A binding, before it goes on: the constant buffers of any stage (VS/PS/CS, with or without ranges: `first` and
+    // `num` null without), the PS/CS shader resources (`items` the views), and ClearState (count 0, items null).
+    // VS/PS SetConstantBuffers1 reach it before the `constant_buffers` filter, with the game's buffers.
+    void (*bind)(ID3D11DeviceContext* context, Entry entry, UINT start, UINT count, void* const* items,
+                 const UINT* first, const UINT* num) = nullptr;
 };
 
 struct Stats {
