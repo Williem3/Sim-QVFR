@@ -4072,6 +4072,57 @@ void clear_post_set() {
     otherPhase = PhaseSet{};
 }
 
+// Eye `e`'s View as the eye is actually drawn (R2's cut and the room: in its targets' corner at the cut's size, not
+// where and how large the game's View says): for a focus pass reading the EYE's own textures through it (the deferred
+// light's contact-shadow march, add_eye_march's cb12). Without the cut it is the game's View. 2026-11-26 MVR run: the
+// right focus view's dark shadow-like patches, the dump's pose check for eye 1 at 0%.
+std::unordered_map<ID3D11Buffer*, EyeLayoutView> eyeDrawnViews;
+bool eyeDrawnViewOn = true;  // Ctrl+Alt+U (development builds): the game's View instead, for the A/B
+unsigned eyeDrawnLogged = 0;
+ID3D11Buffer* eye_drawn_view(ID3D11Buffer* b, int e) {
+    const auto s = shadows.find(b);
+    if (!eyeDrawnViewOn || s == shadows.end() || !looks_like_view(s->second.floats) || (e != 0 && e != 1) || !eyes[e].valid)
+        return b;
+    float dmin[2], dsize[2];
+    drawn_eye(e, dmin, dsize);
+    const float* gameRect = vec(s->second.floats, fv::kViewSizeAndInvSize);
+    if (std::fabs(dsize[0] - gameRect[0]) < 0.5f && std::fabs(dsize[1] - gameRect[1]) < 0.5f &&
+        std::fabs(dmin[0] - eyes[e].eyeRectMin[0]) < 0.5f)
+        return b;  // drawn where the game's View says
+    EyeLayoutView& t = eyeDrawnViews[b];
+    const uint64_t now = frame.load(std::memory_order_relaxed);
+    if (t.buffer && t.generation == s->second.generation && t.frame == now && t.eye == e)
+        return t.buffer.Get();
+    const unsigned bytes = static_cast<unsigned>(s->second.floats.size() * 4);
+    if (!t.buffer) {
+        const D3D11_BUFFER_DESC d = {bytes, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        if (FAILED(device->CreateBuffer(&d, nullptr, &t.buffer)))
+            return b;
+    }
+    fv::Params p;  // no remap: the eye's own projection, at the drawn rectangle
+    p.rectMin[0] = dmin[0];
+    p.rectMin[1] = dmin[1];
+    p.size[0] = dsize[0];
+    p.size[1] = dsize[1];
+    p.buffer[0] = eyeBuffer[0];
+    p.buffer[1] = eyeBuffer[1];
+    std::vector<float> f(s->second.floats.size());
+    if (!fv::synthesize(s->second.floats.data(), f.size(), p, f.data()))
+        return b;
+    std::memcpy(f.data() + fv::kTemporalAAJitter * 4, s->second.floats.data() + fv::kTemporalAAJitter * 4, 16);
+    context1->UpdateSubresource(t.buffer.Get(), 0, nullptr, f.data(), 0, 0);
+    t.generation = s->second.generation;
+    t.frame = now;
+    t.eye = e;
+    if (eyeDrawnLogged < 4) {
+        ++eyeDrawnLogged;
+        simqvfr::logf("acc api focus: eye %d's View as drawn: %.0fx%.0f at %.0f,%.0f in %.0fx%.0f (the game's says %.0fx%.0f at "
+                      "%.0f,%.0f)", e, dsize[0], dsize[1], dmin[0], dmin[1], eyeBuffer[0], eyeBuffer[1], gameRect[0],
+                      gameRect[1], eyes[e].eyeRectMin[0], eyes[e].eyeRectMin[1]);
+    }
+    return t.buffer.Get();
+}
+
 ID3D11Buffer* eye_layout_view(ID3D11Buffer* b, int e) {
     const auto s = shadows.find(b);
     if (s == shadows.end() || !looks_like_view(s->second.floats) || (e != 0 && e != 1) || !eyes[e].valid)
@@ -5374,6 +5425,7 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
             }
         if (ID3D11PixelShader* twinPs = view ? eye_march_ps(marchGamePs.Get()) : nullptr) {
             context->PSSetShader(twinPs, nullptr, 0);
+            view = eye_drawn_view(view, e);  // (the eye where it is drawn: R2's cut)
             context->PSSetConstantBuffers(12, 1, &view);
             ID3D11ShaderResourceView* eyeTex[3] = {srvs[2], srvs[3], srvs[4]};
             context->PSSetShaderResources(20, 3, eyeTex);
@@ -12209,6 +12261,20 @@ void api_focus_frame_end() {
                 std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
             }
             yDown = held;
+        }
+        {  // Ctrl+Alt+U: the contact-shadow march through the game's View instead of the eye as drawn (eyeDrawnViewOn)
+            static bool uDown = false;
+            const bool held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
+                              (GetAsyncKeyState('U') & 0x8000);
+            if (held && !uDown) {
+                eyeDrawnViewOn = !eyeDrawnViewOn;
+                simqvfr::logf("acc api focus: switch U (frame %llu): the contact-shadow march through the eye as drawn: %s",
+                              static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)),
+                              eyeDrawnViewOn ? "ON" : "off (the game's View)");
+                const int tone = eyeDrawnViewOn ? 1320 : 440;
+                std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
+            }
+            uDown = held;
         }
         {  // Ctrl+Alt+M: NVIDIA's multi-view rendering on / off (from the next frame): the focus views' A/B
             static bool mDown = false;
