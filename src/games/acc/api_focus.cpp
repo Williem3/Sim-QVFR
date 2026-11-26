@@ -256,6 +256,7 @@ double cutScale = 1;    // as taken at a frame's start
 // the cut's width and its right eye's x and every such value was mapped to one of them (2026-11-25 08:20 log).
 int cutGap = 2;
 constexpr double kMinCut = 0.5;  // NGX's lowest render size for ACC's DLSS feature, of its output
+double roomScale = 1;  // R2's room: ACC's eyes rendered this many times their output size (the cut keeps the output)
 int cutW = 0, cutH = 0;  // each eye's drawn size while cut (its corner: eye 0 at 0,0, eye 1 at cutW + 2, 0)
 int cut_buffer_dim(int axis);  // the game's eye targets (cutPhase: the pair's "buffer" is the game's own)
 bool batch_reads(ID3D11Resource* r);     // a batched draw reads it as the game's own
@@ -3602,7 +3603,7 @@ unsigned long long cutDraws = 0, cutDispatches = 0, cutSkipped = 0;
 // (its post chain would need the cut too).
 int gap_now() { return cutPhase ? cutGap : kGap; }
 bool cut_now() {
-    return config.composed && cutScale < 0.999 && cutW > 16 && cutH > 16 && eyes[0].valid && eyes[1].valid &&
+    return config.composed && (cutScale < 0.999 || roomScale > 1.001) && cutW > 16 && cutH > 16 && eyes[0].valid && eyes[1].valid &&
            eyeBuffer[0] > 0 && accDlssRunning && !postPhase && !cutSuppressed && !cutHeldOff &&
            !(acc_dlss_done(0) && acc_dlss_done(1));
 }
@@ -3625,7 +3626,8 @@ void leave_cut() {
 // Where eye `e`'s image is in its targets this frame (the cut's corner, or the eye's own rectangle): what resamples
 // of the eye's images read from.
 void drawn_eye(int e, float (&min)[2], float (&size)[2]) {
-    if (config.composed && cutScale < 0.999 && cutW > 16 && accDlssRunning && !cutSuppressed && !cutHeldOff) {
+    if (config.composed && (cutScale < 0.999 || roomScale > 1.001) && cutW > 16 && accDlssRunning && !cutSuppressed &&
+        !cutHeldOff) {
         min[0] = static_cast<float>(e == 0 ? 0 : cutW + cutGap);
         min[1] = 0;
         size[0] = static_cast<float>(cutW);
@@ -6915,12 +6917,17 @@ void new_frame_if_needed() {
         // sizes from 50% to 100% of its output (NGX refused 778x625 of a DLAA feature's 1028-1038, 2026-11-24 16:27).
         const double s = std::clamp(wantCut, kMinCut, 1.0);
         int w = 0, h = 0;
-        if (s < 0.999 && eyes[0].eyeSize[0] > 16) {
-            const int ew = static_cast<int>(eyes[0].eyeSize[0] + 0.5f), eh = static_cast<int>(eyes[0].eyeSize[1] + 0.5f);
-            w = 4 * static_cast<int>(std::lround((ew * s - 2) / 4.0)) + 2;
-            while (2 * w < ew)
+        // (with the room: the base is the eye's output, its View's size / the room; the cut always runs)
+        if ((s < 0.999 || roomScale > 1.001) && eyes[0].eyeSize[0] > 16) {
+            const int ew = static_cast<int>(eyes[0].eyeSize[0] / roomScale + 0.5),
+                      eh = static_cast<int>(eyes[0].eyeSize[1] / roomScale + 0.5);
+            const PeripheryDlaaEval ev = periphery_dlaa_last_eval();
+            const int bw = roomScale > 1.001 && ev.eyeOutput[0] ? static_cast<int>(ev.eyeOutput[0]) : ew,
+                      bh = roomScale > 1.001 && ev.eyeOutput[1] ? static_cast<int>(ev.eyeOutput[1]) : eh;
+            w = s < 0.999 ? 4 * static_cast<int>(std::lround((bw * s - 2) / 4.0)) + 2 : bw;
+            while (2 * w < bw)
                 w += 4;
-            h = std::max(static_cast<int>(std::lround(eh * s)), (eh + 1) / 2);
+            h = s < 0.999 ? std::max(static_cast<int>(std::lround(bh * s)), (bh + 1) / 2) : bh;
         }
         const int gap = eyes[1].valid ? std::max(0, static_cast<int>(std::lround(eyes[1].eyeRectMin[0] - eyes[0].eyeSize[0]))) : 2;
         if (s != cutScale || w != cutW || h != cutH || gap != cutGap) {
@@ -8474,6 +8481,11 @@ void trace_watch(bool after, bool, void*, void*, void*, void*, void*, float, flo
         trace_copy(context1.Get());
 }
 }  // namespace
+
+void api_focus_set_room(double scale) {
+    std::lock_guard guard(mutex);
+    roomScale = std::max(1.0, scale);
+}
 
 void api_focus_set_cut(double scale) {
     std::lock_guard guard(mutex);

@@ -44,11 +44,8 @@ public:
             const int dlaaMode = static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_periphery_dlaa", 1, ini));
             peripheryDlaa_ = dlaaMode != 0;
             periphery_dlaa_mode(dlaaMode);
-            if (const int room = static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_room_probe", 0, ini)); room > 100) {
-                periphery_dlaa_room_probe(room);
-                simqvfr::logf("acc: room probe: ACC's render size answered at %d%% of its output (the picture is not right)",
-                              room);
-            }
+            // R2's room (acc_room: 1 worked out from the layout at the session's start, 0 off, > 100 that percent)
+            roomSetting_ = static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_room", 0, ini));
             periphery_dlaa_watch(peripheryDlaa_);
             const simqvfr::DlssSettings dlss = simqvfr::read_dlss_settings(ini);
             api_focus_set_dlss(dlss.focusScale, dlss.focusPreset);
@@ -75,6 +72,7 @@ public:
         if (apiPath_) {  // nothing of the 4views path: the focus views' sizes, from the layout the layer offered ACC
             layout_ = s.layout;
             launchOuter_ = s.layout.outer_width();
+            set_room(s.layout);
             box_[0] = s.focusFraction;
             box_[1] = s.focusFractionY > 0 ? s.focusFractionY : s.focusFraction;
             send_focus_size();
@@ -258,6 +256,27 @@ private:
         const int h = static_cast<int>(std::lround(layout_.focusHeight * nativeH));
         api_focus_set_layout(w, h, box_[0], box_[1]);
     }
+    // R2's room (periphery_dlaa.h): before ACC's DLSS asks its render size. Room beside the eye pair for the focus pair
+    // (both focus views and a few pixels of gap, 5% more for the box or density raised live) and the focus view's
+    // height; UE scales its targets on both axes. Above 200% none (UE's upscalers stop at 2x).
+    void set_room(const Views4Layout& l) {
+        if (!peripheryDlaa_ || roomSetting_ == 0 || !(l.outer_width() > 0) || !(l.outer_height() > 0))
+            return;
+        double f = roomSetting_ > 100 ? roomSetting_ / 100.0
+                                      : std::max(1.0 + 1.05 * l.focus / l.outer_width() + 0.01, 1.05 * l.focusHeight / l.outer_height());
+        f = std::ceil(f * 100) / 100;
+        if (f > 2.0) {
+            simqvfr::logf("acc: room: %.0f%% asked (focus %.2f beside a %.2f periphery): above 200%%, none: the focus views in "
+                          "their own textures", f * 100, l.focus, l.outer_width());
+            return;
+        }
+        periphery_dlaa_room_probe(static_cast<int>(std::lround(f * 100)));
+        api_focus_set_room(f);
+        simqvfr::logf("acc: room: ACC's render size asked at %.0f%% of its output (focus %.2f x %.2f beside a %.2f x %.2f "
+                      "periphery): the eyes drawn at their output size in its corner", f * 100, l.focus, l.focusHeight,
+                      l.outer_width(), l.outer_height());
+    }
+    int roomSetting_ = 0;
     bool apiPath_ = false;      // acc_api_focus=1 with QVFR: the layer composes (configure)
     Views4Layout layout_;       // the focus views' share of the native eye (launch, then live)
     double launchOuter_ = 0;    // the periphery's share at launch (R2's cut scales down from it)

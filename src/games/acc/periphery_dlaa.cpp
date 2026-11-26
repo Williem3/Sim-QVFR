@@ -94,11 +94,14 @@ PeripheryDlaaEval periphery_dlaa_last_eval() {
 
 std::atomic<int> answerMode{1};
 void periphery_dlaa_mode(int mode) { answerMode = mode; }
-// R2 room probe ([experiment] acc_room_probe, percent; 0 off): the render size answered that much larger than the
-// output, to see whether UE takes a render size above its output (its targets then made larger: room beside the eyes
-// before ACC's DLSS). A probe: the picture is not right while it is on.
+// R2's room (option B, 2026-11-26): ACC's render size answered this many percent of its output (0 or 100: the
+// output), so UE makes its targets before its DLSS that much larger on both axes (probe 2026-11-26 02:47: at 170%
+// eyes 2205x1772 in 4416x1772 targets for a 1297x1042 output, the output and the post chain unchanged). The cut
+// (api_focus.cpp) draws the eyes at their output size in the corner; the rest is room for the focus views. ACC's
+// feature is made at render = output (DLAA) and its evaluations read the corner (periphery_dlaa_set_cut).
 std::atomic<int> roomPercent{0};
 void periphery_dlaa_room_probe(int percent) { roomPercent = percent; }
+int periphery_dlaa_room() { return roomPercent.load(); }
 
 void periphery_dlaa_answer(bool on, unsigned w, unsigned h, unsigned& rw, unsigned& rh, int mode) {
     // Mode 1: exactly the output, NGX's own minimum kept (the 10:56 run answered every bound at 100% and ACC's DLSS
@@ -230,9 +233,18 @@ NVSDK_NGX_Result allocateHook(Bag** out) {
 // ACC's features: one rendered at its output size is made with DLAA's quality value (its preset then DLAA's).
 NVSDK_NGX_Result createHook(ID3D11DeviceContext* c, NVSDK_NGX_Feature feature, Bag* bag, NVSDK_NGX_Handle** out) {
     if (feature == NVSDK_NGX_Feature_SuperSampling && bag && !ownDepth) {
-        const unsigned w = get_ui(bag, NVSDK_NGX_Parameter_Width), h = get_ui(bag, NVSDK_NGX_Parameter_Height);
         const unsigned ow = get_ui(bag, NVSDK_NGX_Parameter_OutWidth), oh = get_ui(bag, NVSDK_NGX_Parameter_OutHeight);
         const int quality = get_i(bag, NVSDK_NGX_Parameter_PerfQualityValue);
+        unsigned w = get_ui(bag, NVSDK_NGX_Parameter_Width), h = get_ui(bag, NVSDK_NGX_Parameter_Height);
+        // The room: ACC's render size above its output; the feature made at its output (the cut's corner is read)
+        if (enabled.load() && roomPercent.load() > 100 && ow && oh && (w > ow || h > oh)) {
+            simqvfr::logf("acc periphery dlaa: the room: ACC's feature %ux%u -> %ux%u made at %ux%u -> %ux%u (its eyes "
+                          "drawn at their output size in the corner)", w, h, ow, oh, ow, oh, ow, oh);
+            bag->Set(NVSDK_NGX_Parameter_Width, ow);
+            bag->Set(NVSDK_NGX_Parameter_Height, oh);
+            w = ow;
+            h = oh;
+        }
         featuresMade.fetch_add(1);
         featureOut[0] = ow;
         featureOut[1] = oh;

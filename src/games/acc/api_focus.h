@@ -224,6 +224,9 @@ void api_focus_set_dlss(int focusScalePercent, int preset);
 // R2 (docs/recon-acc.md): the periphery at `scale` (<= 1) of the size ACC was launched with, live: the eyes drawn into
 // their targets' corner up to ACC's DLSS, which upscales them to their output. 1: as launched.
 void api_focus_set_cut(double scale);
+// R2's room (option B): ACC renders `scale` times its output on both axes before its DLSS; the eyes are cut to their
+// output size (times the live periphery's share) in the corner. 1: none.
+void api_focus_set_room(double scale);
 // Tests: a development switch flipped (1 the AO resample, 2 the reflections' resample, 3 the filter from the unfiltered
 // tracing image), as Ctrl+Alt+1 / 2 / 3 do in development builds.
 void api_focus_test_switch(int which);
