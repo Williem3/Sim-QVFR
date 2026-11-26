@@ -71,10 +71,6 @@ inline constexpr IniInt kPeripheryTextureMatch{L"quad", L"periphery_texture_matc
 // Leaf edges (a game with GameFeatures::leafEdges, ACC): the focus views' alpha-tested edges cut at a coarser texture
 // level, as the periphery cuts them, so thin leaves and wires don't thin out in the focus area. Percent of the way to
 // the periphery's level: trees (instanced foliage) and fences (the rest) apart. 0 off (the game's own, sharp). Live.
-// Multi-view rendering, the player's switch (a game with GameFeatures::multiViewSwitch, ACC): each eye's pass also draws
-// its focus view (NVIDIA's on an RTX 20 series or newer, Sim-QVFR's own by instancing elsewhere). Off by default while
-// it is experimental; the next launch.
-inline constexpr IniInt kMultiViewOn{L"quad", L"multi_view", 0, 0, 1, 1};
 inline constexpr IniInt kLeafEdgesTrees{L"quad", L"leaf_edges_trees", 110, 0, 200, 10};
 inline constexpr IniInt kLeafEdgesFences{L"quad", L"leaf_edges_fences", 0, 0, 200, 10};
 // Colour correction (quad/color_grade.h; a game whose compositor runs, GameFeatures::sharpening): the switch, then the

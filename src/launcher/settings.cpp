@@ -54,7 +54,6 @@ Settings load_settings(const std::wstring& ini) {
     s.sharpen = ini_int(f, kSharpenPercent);
     s.textureMatch = ini_int(f, kPeripheryTextureMatch);
     s.leafTrees = ini_int(f, kLeafEdgesTrees);
-    s.multiView = ini_flag(f, kMultiViewOn);
     s.leafFences = ini_int(f, kLeafEdgesFences);
     s.grade = read_color_grade(f);
     s.carLight = read_car_lighting(f);
@@ -217,7 +216,6 @@ bool save_live_settings(const std::wstring& ini, const Settings& in) {
         ok &= write(ini, kSharpenPercent, n(clamp_to(s.sharpen, kSharpenRange)));
         ok &= write(ini, kPeripheryTextureMatch, n(clamp_to(s.textureMatch, kTextureMatchRange)));
         ok &= write(ini, kLeafEdgesTrees, n(clamp_to(s.leafTrees, kLeafEdgesRange)));
-        ok &= write(ini, kMultiViewOn, s.multiView ? L"1" : L"0");
         ok &= write(ini, kLeafEdgesFences, n(clamp_to(s.leafFences, kLeafEdgesRange)));
         ok &= write_color_grade(ini.c_str(), s.grade);
         ok &= write_car_lighting(ini.c_str(), s.carLight);

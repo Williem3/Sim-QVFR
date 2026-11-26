@@ -11985,7 +11985,7 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     ApiFocusConfig c;
     if (!ini)
         return c;
-    c.on = GetPrivateProfileIntW(L"experiment", L"acc_api_focus", 0, ini) != 0;
+    c.on = GetPrivateProfileIntW(L"experiment", L"acc_api_focus", 1, ini) != 0;  // ACC's QVFR since 2026-11-26
     c.base = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_base", 1, ini) != 0;
     c.after = c.base && GetPrivateProfileIntW(L"experiment", L"acc_api_focus_after", 1, ini) != 0;
     c.eyeCensus = GetPrivateProfileIntW(L"experiment", L"acc_api_eye_census", 1, ini) != 0;
@@ -12028,8 +12028,8 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     c.gpuTimingEvery = GetPrivateProfileIntW(L"experiment", L"acc_api_gpu_timing", 8, ini);
     c.gpuGame = GetPrivateProfileIntW(L"experiment", L"acc_api_gpu_game", 0, ini) != 0;
     cutFogOn = GetPrivateProfileIntW(L"experiment", L"acc_cut_fog", 1, ini) != 0;
-    // The player's switch ([quad] multi_view); [experiment] acc_mvr overrides it (development)
-    mvrOn = GetPrivateProfileIntW(L"experiment", L"acc_mvr", GetPrivateProfileIntW(L"quad", L"multi_view", 0, ini), ini) != 0;
+    // Always on (MVR on an RTX 20 series or newer, SMVR elsewhere); [experiment] acc_mvr=0 turns it off (development)
+    mvrOn = GetPrivateProfileIntW(L"experiment", L"acc_mvr", 1, ini) != 0;
     mvrForceSoftware = GetPrivateProfileIntW(L"experiment", L"acc_mvr_software", 0, ini) != 0;
     if (mvrOn)
         c.shaders = true;  // the vertex shaders' code kept at creation (their twins)

@@ -47,9 +47,6 @@ struct Settings {
     // [quad] leaf_edges_trees / leaf_edges_fences (QVFR, a game with GameFeatures::leafEdges: ACC): the focus views'
     // alpha-tested edges, percent of the way to the periphery's coarser cut; 0 off (live).
     int leafTrees = kLeafEdgesTrees.def, leafFences = kLeafEdgesFences.def;
-    // [quad] multi_view (QVFR, a game with GameFeatures::multiViewSwitch: ACC): each eye's pass also draws its focus view
-    // (the next launch); off by default while experimental.
-    bool multiView = kMultiViewOn.def != 0;
     // [quad] color_correction and its values (QVFR, a game with GameFeatures::sharpening; quad/color_grade.h): the
     // headset image's exposure, brightness, contrast and saturation, off (the default) or on (live).
     ColorGrade grade;

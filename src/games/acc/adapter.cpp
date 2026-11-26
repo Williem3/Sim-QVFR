@@ -94,9 +94,8 @@ public:
             peripheryDlaa_ = dlaaMode != 0;
             periphery_dlaa_mode(dlaaMode);
             // R2's room (acc_room: 1 worked out from the layout at the session's start, 0 off, > 100 that percent)
-            // (the player's switch, [quad] multi_view, gives the room; [experiment] acc_room overrides it)
-            const int multiView = static_cast<int>(GetPrivateProfileIntW(L"quad", L"multi_view", 0, ini)) != 0 ? 1 : 0;
-            roomSetting_ = static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_room", multiView, ini));
+            // (multi-view rendering is always on, so the room is: [experiment] acc_room=0 turns it off, development)
+            roomSetting_ = static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_room", 1, ini));
             // Without ACC's DLSS the room comes from the layer: ACC offered more than the periphery's size
             // (qvfr_offer_scale), its eyes cut to the periphery's size in their corner to its final image.
             const int dlssSetting = acc_dlss_setting();

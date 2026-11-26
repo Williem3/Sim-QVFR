@@ -61,7 +61,8 @@ bool own_dlss_available(std::wstring* why) {
 }
 
 bool multi_view_game() {
-    return game_has(&games::GameFeatures::multiView) || game_has(&games::GameFeatures::layerMultiView);
+    return game_has(&games::GameFeatures::multiView) || game_has(&games::GameFeatures::layerMultiView) ||
+           game_has(&games::GameFeatures::multiViewSwitch);
 }
 
 std::wstring multi_view_way(bool full) {
@@ -506,7 +507,7 @@ Card view_card() {
 // are their own cards, each with its switch. The runtime composing the views (Pimax, Varjo) has no switch: it is
 // automatic ([experiment] native_quad_views, the report bundle says what the last launch did).
 bool rendering_shown() {
-    return method_shown() || multi_view_game() || game_has(&games::GameFeatures::multiViewSwitch);
+    return method_shown() || multi_view_game();
 }
 
 Card rendering_card() {
@@ -517,12 +518,6 @@ Card rendering_card() {
                     Applies::NextLaunch);
             b.note(tr(L"Two-loop renders each headset frame twice. Switch to Quad View Foveated Rendering; Two-loop "
                       L"won’t be offered again."));
-        }
-        if (game_has(&games::GameFeatures::multiViewSwitch) && qvfr()) {  // ACC: the player's switch, experimental
-            b.toggle(kMultiViewOn, tr(L"Multi-view rendering"), app.s.multiView,
-                     trf(L"Each eye’s pass also draws its focus view, by {way}: less CPU time a frame. Experimental, "
-                         L"so it starts off; the overlay shows MVR, SMVR or Fallback. It takes effect at the next launch.",
-                         {{L"way", multi_view_way(true)}}));
         }
         if (multi_view_game()) {
             if (!qvfr()) {
@@ -539,7 +534,6 @@ Card rendering_card() {
     c.reset = [](Settings& s) {
         const Settings d;
         s.mode = d.mode;
-        s.multiView = d.multiView;
     };
     return c;
 }
