@@ -4399,6 +4399,24 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
                           "view's %ux%u (cells of %u px)", eye, ops.grid.eye[0], ops.grid.eye[1], ops.grid.eye[2],
                           1u << ops.grid.shift, ops.grid.focus[0], ops.grid.focus[1], 1u << ops.grid.focusShift);
     }
+    // UE's FVolumetricFogGlobalData in it (GridSizeInt, GridSize, GridZParams, SVPosToVolumeUV ...): its SVPosToVolumeUV
+    // the focus view's (1 / its size: the twin volume over the focus view), set here rather than by the value map, whose
+    // 1 / (froxels x 8) can equal 1 / the eye buffer's height (2026-11-26 dump 3812: 1/2920 both, the focus views got
+    // 1/912, their buffer's, not 1/899).
+    if (!cutPhase && fogGrid[0] && fogGrid[1] && focusW && focusH)
+        for (size_t i = 0; i + 16 <= src.size(); i += 4) {
+            uint32_t gi[3];
+            std::memcpy(gi, &src[i], sizeof(gi));
+            if (gi[0] != fogGrid[0] || gi[1] != fogGrid[1] || src[i + 4] != static_cast<float>(fogGrid[0]) ||
+                src[i + 5] != static_cast<float>(fogGrid[1]))
+                continue;
+            const double ux = 1.0 / (8.0 * fogGrid[0]), uy = 1.0 / (8.0 * fogGrid[1]);
+            if (std::fabs(src[i + 12] - ux) > 1e-6 * ux || std::fabs(src[i + 13] - uy) > 1e-6 * uy)
+                continue;
+            cbScratch[i + 12] = 1.0f / static_cast<float>(focusW);
+            cbScratch[i + 13] = 1.0f / static_cast<float>(focusH);
+            ++changed;
+        }
     // What it set, for the next buffer with this content (the screen rules' spans aside: they follow the box).
     {
         size_t span = 0;
@@ -12565,6 +12583,25 @@ void api_focus_frame_end() {
         cutDraws = cutDispatches = 0;
         cutHookMs = 0;
         const double n = static_cast<double>(windowFrames);
+        // Once, on track: what of ACC's frame was recognised (its fingerprints: no address is read), so a log after an ACC
+        // update shows at a glance whether every piece still matches. "no" lines name what fell back.
+        static bool fingerprintsLogged = false;
+        if (!fingerprintsLogged && totals.toneReissued > 0 && fs.base > 0) {
+            fingerprintsLogged = true;
+            const auto yn = [](bool v) { return v ? "yes" : "NO"; };
+            simqvfr::logf("acc fingerprints: eye Views %s; tone pass %s (%llu drawn again); light grid %s (%llu focus grids); "
+                          "fog factors %s; reflections' tracing pass %s (%llu resampled); contact-shadow march %s (%llu); "
+                          "MVR %s (%llu draws with their focus views, %llu without a twin); leaf-edge twins %u, position "
+                          "twins %u",
+                          yn(eyes[0].valid && eyes[1].valid), yn(totals.toneReissued > 0),
+                          static_cast<unsigned long long>(totals.toneReissued), yn(totals.gridRemaps > 0),
+                          static_cast<unsigned long long>(totals.gridRemaps), yn(fogFactorIndex >= 0),
+                          yn(totals.traceResamples > 0), static_cast<unsigned long long>(totals.traceResamples),
+                          yn(totals.eyeMarches > 0), static_cast<unsigned long long>(totals.eyeMarches),
+                          !mvrOn ? "off" : mvrDraws > 0 ? (mvrInstancing ? "yes (SMVR)" : "yes") : "NO",
+                          static_cast<unsigned long long>(mvrDraws), static_cast<unsigned long long>(mvrNoTwin),
+                          leafTwinsMade, posTwinsMade);
+        }
         simqvfr::logf("acc api focus: %llu frames: per frame %.1f prepass, %.1f base pass, %.1f velocity and %.1f "
                       "translucency draws drawn again (%.3f ms CPU), %.1f screen inputs read from twins; not drawn: %llu without a View twin, %llu without a target "
                       "twin, %.1f per frame into other depth targets (shadow maps); %llu View twins, %llu syntheses, %llu "
