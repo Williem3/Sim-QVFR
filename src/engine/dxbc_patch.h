@@ -128,6 +128,9 @@ EyeMarch add_eye_march(const uint8_t* data, size_t size, const EyeMarchOptions& 
 
 struct FocusMipBiasOptions {
     uint32_t cbSlot = 13;  // (x0, y0, x1, y1), then (focus view's bias, eye view's bias, -, -)
+    // Only the samples whose results reach a discard (UE's opacity mask, clip()): alpha-tested leaves and fences cut at
+    // the eye's mip level in the focus view, their colour and normals left sharp (ACC, 2026-11-26).
+    bool discardOnly = false;
 };
 
 struct FocusMipBias {

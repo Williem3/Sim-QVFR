@@ -64,7 +64,7 @@ void md5_block(uint32_t (&s)[4], const uint8_t* block) {
 
 enum : uint32_t {
     kOpLd = 45, kOpDclResource = 88,
-    kOpAnd = 1, kOpIAdd = 30, kOpDiv = 14, kOpGe = 29, kOpLt = 49, kOpMad = 50, kOpCustomData = 53, kOpMov = 54, kOpMovc = 55, kOpMul = 56,
+    kOpAnd = 1, kOpDiscard = 13, kOpIAdd = 30, kOpDiv = 14, kOpGe = 29, kOpLt = 49, kOpMad = 50, kOpCustomData = 53, kOpMov = 54, kOpMovc = 55, kOpMul = 56,
     kOpRet = 62, kOpRetc = 63, kOpSample = 69, kOpSampleC = 70, kOpSampleCLz = 71, kOpSampleL = 72, kOpSampleD = 73,
     kOpSampleB = 74, kOpUshr = 85, kOpDclConstantBuffer = 89, kOpDclIndexRange = 91, kOpDclInput = 95,
     kOpDclInputSgv = 96, kOpDclInputSiv = 97, kOpDclInputPs = 98, kOpDclInputPsSgv = 99, kOpDclInputPsSiv = 100,
@@ -1037,6 +1037,71 @@ FocusMipBias add_focus_mip_bias(const uint8_t* data, size_t size, const FocusMip
         r.error = firstInstruction ? "no plain samples" : "no instructions";
         return r;
     }
+    // discardOnly: the plain samples whose results reach a discard (UE's opacity mask: clip()), traced backwards through
+    // the temps each instruction writes and reads; control flow ignored (any write before the discard counts).
+    std::vector<size_t> fedSamples;
+    if (options.discardOnly) {
+        struct Ins {
+            size_t at;
+            uint32_t n, op;
+            std::vector<uint32_t> temps;  // temp registers read (sources)
+            int dest = -1;                // temp register written (first operand), -1 none
+        };
+        std::vector<Ins> list;
+        for (size_t i = 2; i < length;) {
+            const uint32_t n = length_of(tokens + i, length - i);
+            const uint32_t op = opcode_of(tokens[i]);
+            Ins in{i, n, op, {}, -1};
+            if (!is_declaration(op)) {
+                size_t at = operands_at(tokens + i, n);
+                const bool hasDest = op != kOpDiscard && op != kOpRet && op != kOpRetc && at;
+                for (int k = 0; at && at < n; ++k) {
+                    Operand o;
+                    const size_t len = read_operand(tokens + i + at, n - at, o);
+                    if (!len)
+                        break;
+                    if (o.type == kTemp && o.index0Immediate) {
+                        if (k == 0 && hasDest)
+                            in.dest = static_cast<int>(o.index0);
+                        else
+                            in.temps.push_back(o.index0);
+                    }
+                    at += len;
+                }
+            }
+            list.push_back(in);
+            i += n;
+        }
+        std::vector<bool> marked(list.size(), false);
+        for (size_t d = 0; d < list.size(); ++d) {
+            if (list[d].op != kOpDiscard)
+                continue;
+            std::vector<bool> needed(temps + 1, false);
+            for (uint32_t t : list[d].temps)
+                if (t < needed.size())
+                    needed[t] = true;
+            for (size_t j = d; j-- > 0;) {
+                const Ins& in = list[j];
+                if (in.dest < 0 || static_cast<size_t>(in.dest) >= needed.size() || !needed[in.dest])
+                    continue;
+                if (in.op == kOpSample) {
+                    marked[j] = true;  // the sample itself is biased; its coordinates aren't followed
+                    continue;
+                }
+                for (uint32_t t : in.temps)
+                    if (t < needed.size())
+                        needed[t] = true;
+            }
+        }
+        for (size_t j = 0; j < list.size(); ++j)
+            if (marked[j])
+                fedSamples.push_back(list[j].at);
+        r.samples = static_cast<int>(fedSamples.size());
+        if (fedSamples.empty()) {
+            r.error = "no samples feed a discard";
+            return r;
+        }
+    }
     r.positionRead = positionDclAt != 0;
     const uint32_t tempB = temps;
 
@@ -1099,7 +1164,9 @@ FocusMipBias add_focus_mip_bias(const uint8_t* data, size_t size, const FocusMip
             out[start + 1] = temps + 1;
         if (i == positionDclAt && ((tokens[i + 1] >> 2) & 3) == 0)
             out[start + 1] |= 0x3u << 4;  // its mask gains x and y
-        if (op == kOpSample) {  // the opcode and length change; extended tokens (offsets, resource kind) stay
+        if (op == kOpSample &&
+            (!options.discardOnly || std::find(fedSamples.begin(), fedSamples.end(), i) != fedSamples.end())) {
+            // (the opcode and length change; extended tokens (offsets, resource kind) stay)
             out[start] = (out[start] & ~(0x7ffu | (0x7fu << 24))) | kOpSampleB | ((n + 2) << 24);
             out.insert(out.end(), bias, bias + 2);
         }

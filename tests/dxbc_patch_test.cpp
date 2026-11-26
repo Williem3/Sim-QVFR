@@ -527,6 +527,38 @@ void instanced_case(Gpu& g, const char* name, const std::vector<uint8_t>& origin
 }
 
 
+
+// The focus mip bias on the opacity mask alone (ACC's leaves): of two plain samples only the one feeding clip() biased.
+void discard_bias_case(Gpu& g) {
+    static const char kPs[] = R"(
+Texture2D C : register(t0); Texture2D M : register(t1); SamplerState S : register(s0);
+float4 main(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float4 c = C.Sample(S, uv);
+    float a = M.Sample(S, uv * 2).w;
+    clip(a - 0.333);
+    return c;
+}
+)";
+    const std::vector<uint8_t> ps = compile(kPs, "ps_5_0");
+    dxbc::FocusMipBiasOptions o;
+    o.discardOnly = true;
+    const dxbc::FocusMipBias b = ps.empty() ? dxbc::FocusMipBias{} : dxbc::add_focus_mip_bias(ps.data(), ps.size(), o);
+    char what[160];
+    std::snprintf(what, sizeof(what), "discard-only mip bias: %d of 2 samples biased%s%s", b.samples,
+                  b.error.empty() ? "" : ": ", b.error.c_str());
+    check(!b.bytecode.empty() && b.samples == 1, what);
+    ComPtr<ID3D11PixelShader> made;
+    check(!b.bytecode.empty() && SUCCEEDED(g.device->CreatePixelShader(b.bytecode.data(), b.bytecode.size(), nullptr, &made)),
+          "discard-only mip bias: created");
+    static const char kNoClip[] = R"(
+Texture2D C : register(t0); SamplerState S : register(s0);
+float4 main(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return C.Sample(S, uv); }
+)";
+    const std::vector<uint8_t> plainPs = compile(kNoClip, "ps_5_0");
+    const dxbc::FocusMipBias none = dxbc::add_focus_mip_bias(plainPs.data(), plainPs.size(), o);
+    check(none.bytecode.empty() && none.error == "no samples feed a discard", "discard-only mip bias: a shader without clip() refused");
+}
+
 // add_eye_march: a light pass's march reads (computed positions) move to t20-22 and its ScreenPositionScaleBias to
 // cb12; its reads at its own pixel stay. Drawn on WARP with 1x1 textures of distinct values in each slot.
 void eye_march_case(Gpu& g) {
@@ -1696,6 +1728,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     instanced_cases(g, plain, pixel);
     instanced_by_eye_case(g);
     eye_march_case(g);
+    discard_bias_case(g);
     mip_bias_cases(g);
     position_remap_cases(g);
     own_pixel_loads_cases(g);

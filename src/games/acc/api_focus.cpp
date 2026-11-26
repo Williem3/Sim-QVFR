@@ -3822,6 +3822,8 @@ std::unordered_set<ID3D11Resource*> maskTextures;  // this frame's mask passes' 
 std::unordered_map<ID3D11PixelShader*, ComPtr<ID3D11PixelShader>> eyeMarchPs;
 unsigned eyeMarchLogged = 0;
 ID3D11PixelShader* eye_march_ps(ID3D11PixelShader* ps);
+int leafMipPercent = 100;  // the focus views' leaf edges, percent of the eye's coarseness (leaf_twin below)
+bool leaf_bind(ID3D11PixelShader* game);  // the leaf-edge twin and its cb13 (whole target) bound; false: none
 uint64_t maskTexturesFrame = ~0ull;
 unsigned screenLightLogged = 0;
 
@@ -5232,6 +5234,15 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
             ++totals.eyeMarches;
         }
     }
+    // The focus views' leaf edges at the eye's coarseness (the opacity mask's discard twin)
+    ComPtr<ID3D11PixelShader> leafGamePs;
+    bool leafing = false;
+    ComPtr<ID3D11Buffer> leafGameCb13;
+    if (!marching && bindRest && leafMipPercent > 0) {
+        context->PSGetShader(&leafGamePs, nullptr, nullptr);
+        context->PSGetConstantBuffers(13, 1, &leafGameCb13);
+        leafing = leaf_bind(leafGamePs.Get());
+    }
     {
         std::string label;
         if (gpuTimer.sampling()) {
@@ -5252,6 +5263,11 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
                 break;
             default: context->DrawInstanced(call.count, call.instances, call.start, call.startInstance); break;
         }
+    }
+    if (leafing) {
+        context->PSSetShader(leafGamePs.Get(), nullptr, 0);
+        ID3D11Buffer* old = leafGameCb13.Get();
+        context->PSSetConstantBuffers(13, 1, &old);
     }
     if (marching) {
         context->PSSetShader(marchGamePs.Get(), nullptr, 0);
@@ -6583,6 +6599,79 @@ ID3D11PixelShader* eye_march_ps(ID3D11PixelShader* ps) {
     return slot.Get();
 }
 
+// ---- The focus views' leaf edges at the eye's coarseness (alpha-tested foliage) ----
+// 2026-11-26 dumps 5393/5761: the same tree meshes in both views, but the opacity mask's alpha test ran on mips
+// log2(density) finer in the focus views (coverage 0.92 vs 0.97: thin, see-through canopies). The pixel shaders that
+// discard get a twin whose samples feeding the discard are biased by `leafMipPercent` % of log2(the focus views'
+// pixels per eye pixel) (dxbc::add_focus_mip_bias with discardOnly); colour and normals stay sharp. The twin's bias
+// applies inside a rectangle (its cb13): the whole target for the redraws, the room for MVR's draws (view 1 there).
+std::unordered_map<ID3D11PixelShader*, ComPtr<ID3D11PixelShader>> leafTwins;
+ComPtr<ID3D11Buffer> leafCbAll, leafCbRoom;
+uint64_t leafCbFrame = ~0ull;
+float leafBias = 0;
+unsigned leafLogged = 0, leafTwinsMade = 0, leafTwinsRefused = 0;
+ID3D11PixelShader* leaf_twin(ID3D11PixelShader* ps) {
+    if (!ps || leafMipPercent <= 0)
+        return nullptr;
+    if (const auto it = leafTwins.find(ps); it != leafTwins.end())
+        return it->second.Get();
+    ComPtr<ID3D11PixelShader>& slot = leafTwins[ps];
+    std::vector<uint8_t> code;
+    {
+        std::lock_guard guard(shaderMutex);
+        if (const auto k = shaderCode.find(ps); k != shaderCode.end())
+            code = k->second;
+    }
+    if (code.empty())
+        return nullptr;
+    simqvfr::dxbc::FocusMipBiasOptions o;
+    o.discardOnly = true;
+    const simqvfr::dxbc::FocusMipBias b = simqvfr::dxbc::add_focus_mip_bias(code.data(), code.size(), o);
+    if (!b.bytecode.empty() && originalCreatePs)
+        originalCreatePs(device.Get(), b.bytecode.data(), b.bytecode.size(), nullptr, reinterpret_cast<void**>(slot.GetAddressOf()));
+    ++(slot ? leafTwinsMade : leafTwinsRefused);
+    return slot.Get();
+}
+// The bias for this frame, and the two rectangles' buffers: (x0, y0, x1, y1), (focus bias, eye bias, -, -).
+void leaf_update(int roomX, int pairW, int h) {
+    const uint64_t now = frame.load(std::memory_order_relaxed);
+    if (leafCbFrame == now)
+        return;
+    leafCbFrame = now;
+    const double a = std::max(1.0, static_cast<double>(eyes[0].now.a));
+    const double eyeW = cutW > 16 && (cutScale < 0.999 || roomScale > 1.001) ? cutW : eyes[0].eyeSize[0];
+    const double density = eyeW > 0 ? a * focusW / eyeW : 1;  // focus pixels per eye pixel
+    leafBias = static_cast<float>(leafMipPercent / 100.0 * std::log2(std::max(1.0, density)));
+    const float all[8] = {-1e9f, -1e9f, 1e9f, 1e9f, leafBias, 0, 0, 0};
+    const float room[8] = {static_cast<float>(roomX), 0, static_cast<float>(roomX + pairW), static_cast<float>(h), leafBias, 0, 0, 0};
+    const D3D11_BUFFER_DESC bd = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    if (!leafCbAll)
+        device->CreateBuffer(&bd, nullptr, &leafCbAll);
+    if (!leafCbRoom)
+        device->CreateBuffer(&bd, nullptr, &leafCbRoom);
+    if (leafCbAll)
+        context1->UpdateSubresource(leafCbAll.Get(), 0, nullptr, all, 0, 0);
+    if (leafCbRoom)
+        context1->UpdateSubresource(leafCbRoom.Get(), 0, nullptr, room, 0, 0);
+    if (leafLogged++ == 0 || (leafLogged % 5400) == 0)
+        simqvfr::logf("acc api focus: leaf edges: the opacity masks' mip bias %.2f (%d%% of log2 %.2f focus pixels per eye "
+                      "pixel); %u shader twins made, %u refused (no discard, or code not kept)",
+                      leafBias, leafMipPercent, density, leafTwinsMade, leafTwinsRefused);
+}
+
+bool leaf_bind(ID3D11PixelShader* game) {
+    ID3D11PixelShader* lt = leafMipPercent > 0 ? leaf_twin(game) : nullptr;
+    if (!lt)
+        return false;
+    leaf_update(mvr_room_x(), pair_width(), focusH);
+    if (!leafCbAll)
+        return false;
+    context1->PSSetShader(lt, nullptr, 0);
+    ID3D11Buffer* cb = leafCbAll.Get();
+    context1->PSSetConstantBuffers(13, 1, &cb);
+    return true;
+}
+
 struct MvrCensus {
     std::unordered_map<void*, bool> shaders;  // seen: code kept or not
     uint64_t draws[4] = {}, drawsKnown[4] = {};
@@ -7883,6 +7972,14 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
         dc->VSSetShader(vsh.Get(), nullptr, 0);
         L.vs = vsh.Get();
     }
+    // (the focus views' leaf edges: the pixel shader's discard twin, its bias over the whole target)
+    bool leafNow = false;
+    if (leafMipPercent > 0)
+        if (ID3D11PixelShader* lt = leaf_twin(psh.Get())) {
+            leaf_update(mvr_room_x(), pair_width(), focusH);
+            psh = lt;
+            leafNow = leafCbAll != nullptr;
+        }
     if (first || psh.Get() != L.ps) {
         dc->PSSetShader(psh.Get(), nullptr, 0);
         L.ps = psh.Get();
@@ -7903,6 +8000,11 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
             if (!nums[i] && b)
                 nums[i] = buffer_bytes(b) / 16;  // the whole buffer (the plain form)
             out[i] = batch_cb(b);  // our copy, mapped again only when its contents changed
+        }
+        if (pixel && leafNow) {
+            out[13] = leafCbAll.Get();
+            firsts[13] = 0;
+            nums[13] = 2;
         }
         release_buffers(rest, kBatchCbs);
         ID3D11Buffer** lastOut = pixel ? L.psCbs : L.vsCbs;
@@ -8155,6 +8257,9 @@ struct FastCut {
     bool smvr = false;            // SMVR: the draw doubled in the game's place (draw_replace)
     bool smvrLayoutSet = false;   // the layout twin bound: the game's put back after
     ComPtr<ID3D11InputLayout> smvrLayout;
+    bool leaf = false;            // the leaf-edge twin bound (its bias in the room): the game's shader and cb13 put back
+    ComPtr<ID3D11PixelShader> leafPs;
+    ComPtr<ID3D11Buffer> leafCb13;
 } fastCut;
 std::unordered_map<ID3D11ShaderResourceView*, bool> srvIsFog;  // ACC's views: on a fog volume (cut twins swapped in)
 double cutFastMs = 0, cutLegacyMs = 0;  // this window, per path (the A/B)
@@ -9957,6 +10062,21 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
             context->VSSetShader(twin, nullptr, 0);
             ID3D11Buffer* rcb = variantCb ? variantCb : mvrRemapCb.Get();
             context->VSSetConstantBuffers(13, 1, &rcb);
+            if (leafMipPercent > 0) {  // the focus views' leaf edges: the discard twin, biased inside the room only
+                ComPtr<ID3D11PixelShader> gamePs;
+                context->PSGetShader(&gamePs, nullptr, nullptr);
+                if (ID3D11PixelShader* lt = leaf_twin(gamePs.Get())) {
+                    leaf_update(mvr_room_x(), pair_width(), focusH);
+                    if (leafCbRoom) {
+                        f.leafPs = gamePs;
+                        context->PSGetConstantBuffers(13, 1, f.leafCb13.ReleaseAndGetAddressOf());
+                        context->PSSetShader(lt, nullptr, 0);
+                        ID3D11Buffer* cb = leafCbRoom.Get();
+                        context->PSSetConstantBuffers(13, 1, &cb);
+                        f.leaf = true;
+                    }
+                }
+            }
             if (mvrInstancing) {
                 f.smvr = true;
                 if (layoutTwin) {
@@ -10079,6 +10199,14 @@ void restore_cut_bound(ID3D11DeviceContext* context) {
         context->VSSetShader(f.mvrVs.Get(), nullptr, 0);
         ID3D11Buffer* none = nullptr;
         context->VSSetConstantBuffers(13, 1, &none);
+        if (f.leaf) {
+            context->PSSetShader(f.leafPs.Get(), nullptr, 0);
+            ID3D11Buffer* old = f.leafCb13.Get();
+            context->PSSetConstantBuffers(13, 1, &old);
+            f.leaf = false;
+            f.leafPs.Reset();
+            f.leafCb13.Reset();
+        }
         if (f.mvrRsSet)
             context->RSSetState(f.mvrRs.Get());
         f.mvr = false;
@@ -11479,6 +11607,8 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     c.maskEyeLayout = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_mask_eye", 1, ini) != 0;
     c.lightEyeLayout = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_light_eye", 1, ini) != 0;
     c.lightEyeMarch = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_light_eye_march", 1, ini) != 0;
+    // The focus views' leaf edges: percent of the eye's coarseness (100: the periphery's, 0: as sharp as before)
+    leafMipPercent = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_leaf_edges", 100, ini)), 0, 200);
     c.traceInEye = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_trace_eye", 1, ini) != 0;
     c.traceUpscale = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_trace_upscale", 1, ini) != 0;
     c.traceHybrid = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_trace_hybrid", 1, ini) != 0;
@@ -11669,6 +11799,20 @@ void api_focus_frame_end() {
                 std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
             }
             extraDown[k] = held;
+        }
+        {  // Ctrl+Alt+L: the focus views' leaf edges, 100% (the periphery's coarseness) -> 50% -> 0% (sharp) -> 150% -> 100%
+            static bool lDown = false;
+            const bool held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
+                              (GetAsyncKeyState('L') & 0x8000);
+            if (held && !lDown) {
+                leafMipPercent = leafMipPercent >= 150 ? 100 : leafMipPercent >= 100 ? 50 : leafMipPercent >= 50 ? 0 : 150;
+                leafCbFrame = ~0ull;
+                simqvfr::logf("acc api focus: switch L (frame %llu): the focus views' leaf edges at %d%% of the eye's coarseness",
+                              static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)), leafMipPercent);
+                const int tone = leafMipPercent == 0 ? 440 : leafMipPercent == 50 ? 660 : leafMipPercent == 100 ? 880 : 1320;
+                std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
+            }
+            lDown = held;
         }
         {  // Ctrl+Alt+M: NVIDIA's multi-view rendering on / off (from the next frame): the focus views' A/B
             static bool mDown = false;
