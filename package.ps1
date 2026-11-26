@@ -191,12 +191,7 @@ try {
         # Never the local analysis tools, whatever the environment says (SIM_QVFR_LOCAL_DIR).
         $env:SIM_QVFR_LOCAL_DIR = $null
         $configure = @('-S', $src, '-B', (Join-Path $src 'build'), '-G', 'Ninja Multi-Config', "-DSIM_QVFR_VERSION=$Version ($short)",
-                       '-DSIM_QVFR_LOCAL_DIR=', "-DSIM_QVFR_CHANNEL=$channel",
-                       "-DSIM_QVFR_SCS_AS_MOD=$(if ($Nightly) { 'ON' } else { 'OFF' })",
-                       "-DSIM_QVFR_XPLANE_AS_MOD=$(if ($Nightly) { 'ON' } else { 'OFF' })",
-                       "-DSIM_QVFR_ACE_AS_MOD=$(if ($Nightly) { 'ON' } else { 'OFF' })",
-                       "-DSIM_QVFR_LMU_AS_MOD=$(if ($Nightly) { 'ON' } else { 'OFF' })",
-                       "-DSIM_QVFR_RF2_AS_MOD=$(if ($Nightly) { 'ON' } else { 'OFF' })")
+                       '-DSIM_QVFR_LOCAL_DIR=', "-DSIM_QVFR_CHANNEL=$channel")  # nightly: every game its own mod DLL
         if ($NgxSdk) { $configure += "-DNGX_SDK_DIR=$NgxSdk" }
         $configure += "-DFFX_SDK_DIR=$FfxSdk"  # empty: no FSR (a local FFX_SDK_DIR never leaks in)
         Invoke-Native 'cmake configure' { cmake @configure } | Out-Null

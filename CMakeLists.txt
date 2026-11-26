@@ -32,6 +32,18 @@ endif()
 if(SIM_QVFR_CHANNEL STREQUAL "nightly")
   add_compile_definitions(SIM_QVFR_NIGHTLY=1)
 endif()
+# The games (docs/architecture/mod-manager-plan.md): in a nightly build each is only its own mod DLL, mods/<id>/, never
+# in the core; a stable build keeps every one in the core. Set by the channel alone: SIM_QVFR_<GAME>_AS_MOD below
+# follow it (a -D of one of them is ignored, so the two lines never mix).
+if(SIM_QVFR_CHANNEL STREQUAL "nightly")
+  set(SIM_QVFR_GAMES_AS_MODS ON)
+else()
+  set(SIM_QVFR_GAMES_AS_MODS OFF)
+endif()
+foreach(_game SCS XPLANE ACE LMU RF2)
+  unset(SIM_QVFR_${_game}_AS_MOD CACHE)
+  set(SIM_QVFR_${_game}_AS_MOD ${SIM_QVFR_GAMES_AS_MODS})
+endforeach()
 # A development build (version "dev") or a release: diagnostic hotkeys and switches exist in development builds only
 # (src/dev_build.h).
 if(SIM_QVFR_VERSION STREQUAL "dev")
@@ -143,9 +155,8 @@ if(AFTERMATH_SDK_DIR AND SIM_QVFR_VERSION STREQUAL "dev" AND EXISTS "${AFTERMATH
    AND EXISTS "${AFTERMATH_SDK_DIR}/lib/x64/GFSDK_Aftermath_Lib.x64.dll")
   set(SIM_QVFR_AFTERMATH ON)
 endif()
-# SCS Software's games (ATS, ETS2): built into the core, or with SIM_QVFR_SCS_AS_MOD as their own game mod, the DLL
+# SCS Software's games (ATS, ETS2): built into the core (stable), or as their own game mod (nightly), the DLL
 # mods/scs/sim-qvfr-scs.dll the core loads (src/mod_api, docs/architecture/mod-manager-plan.md; the nightly line).
-option(SIM_QVFR_SCS_AS_MOD "Build SCS Software's games as their own mod DLL (mods/scs/sim-qvfr-scs.dll)" OFF)
 set(SIM_QVFR_SCS_SOURCES
   src/games/scssoftware/adapter.cpp src/games/scssoftware/mod_entry.cpp src/games/scssoftware/pass_probe.cpp
   src/games/scssoftware/corner.cpp src/games/scssoftware/corner_math.cpp src/games/scssoftware/corner_mirrors.cpp
@@ -154,9 +165,8 @@ set(SIM_QVFR_SCS_SOURCES
   src/games/scssoftware/corner_mirror_diag.cpp src/games/scssoftware/corner_anomaly.cpp
   src/games/scssoftware/fixation.cpp)
 
-# X-Plane 12: built into the core, or with SIM_QVFR_XPLANE_AS_MOD as its own game mod, mods/xplane/sim-qvfr-xplane.dll.
+# X-Plane 12: built into the core (stable), or as its own game mod (nightly, SIM_QVFR_XPLANE_AS_MOD), mods/xplane/sim-qvfr-xplane.dll.
 # Its early start then runs from the Vulkan layer's vkCreateInstance (vk_early_layer.cpp), outside the loader lock.
-option(SIM_QVFR_XPLANE_AS_MOD "Build X-Plane 12 as its own mod DLL (mods/xplane/sim-qvfr-xplane.dll)" OFF)
 set(SIM_QVFR_XPLANE_SOURCES
   src/games/xplane/adapter.cpp src/games/xplane/mod_entry.cpp src/games/xplane/four_views.cpp
   src/games/xplane/four_views_shaders.cpp src/games/xplane/four_views_frame.cpp src/games/xplane/focus_projection.cpp
@@ -164,9 +174,8 @@ set(SIM_QVFR_XPLANE_SOURCES
   src/games/xplane/spirv_patch_focus.cpp src/games/xplane/spirv_patch_rays.cpp src/games/xplane/spirv_patch_view_rects.cpp
   src/games/xplane/spirv_patch_diag.cpp)
 
-# Assetto Corsa EVO: built into the core, or with SIM_QVFR_ACE_AS_MOD as its own game mod, mods/ace/sim-qvfr-ace.dll.
+# Assetto Corsa EVO: built into the core (stable), or as its own game mod (nightly, SIM_QVFR_ACE_AS_MOD), mods/ace/sim-qvfr-ace.dll.
 # Its focus views reach the core through the mod ABI's focus images (quad/focus_images.h, mod_api.h SqvfrFocusImages).
-option(SIM_QVFR_ACE_AS_MOD "Build Assetto Corsa EVO as its own mod DLL (mods/ace/sim-qvfr-ace.dll)" OFF)
 set(SIM_QVFR_ACE_SOURCES
   src/games/ace/double_render.cpp src/games/ace/views3.cpp src/games/ace/views4.cpp src/games/ace/replay_probe.cpp
   src/games/ace/replay_focus.cpp src/games/ace/replay_lighting.cpp src/games/ace/replay_transparents.cpp src/games/ace/replay_post.cpp
@@ -175,19 +184,17 @@ set(SIM_QVFR_ACE_SOURCES
   src/games/ace/focus_images.cpp
   src/games/ace/mod_entry.cpp src/probe/focus_ngx.cpp)
 
-# Le Mans Ultimate: built into the core, or with SIM_QVFR_LMU_AS_MOD as its own game mod, mods/lmu/sim-qvfr-lmu.dll.
+# Le Mans Ultimate: built into the core (stable), or as its own game mod (nightly, SIM_QVFR_LMU_AS_MOD), mods/lmu/sim-qvfr-lmu.dll.
 # The multi-view shader service (engine/multi_view_shaders.h) stays the core's; NVIDIA's and AMD's DLLs stay in layer\ (core_dir).
-option(SIM_QVFR_LMU_AS_MOD "Build Le Mans Ultimate as its own mod DLL (mods/lmu/sim-qvfr-lmu.dll)" OFF)
 set(SIM_QVFR_LMU_SOURCES
   src/games/lmu/adapter.cpp src/games/lmu/mod_entry.cpp src/games/lmu/qvfr_frame.cpp src/games/lmu/pass_costs.cpp
   src/games/lmu/native_menus.cpp src/games/lmu/mvr_pass.cpp src/games/lmu/mvr_pass_trace.cpp src/games/lmu/mvr_pass_census.cpp
   src/games/lmu/mvr_pass_samples.cpp src/games/lmu/focus_post.cpp src/games/lmu/dlss_inputs.cpp src/games/lmu/fixation.cpp
   src/games/lmu/car_motion.cpp src/games/lmu/car_light.cpp)
 
-# rFactor 2 (experimental): built into the core, or with SIM_QVFR_RF2_AS_MOD as its own game mod, mods/rf2/sim-qvfr-rf2.dll.
+# rFactor 2 (experimental): built into the core (stable), or as its own game mod (nightly, SIM_QVFR_RF2_AS_MOD), mods/rf2/sim-qvfr-rf2.dll.
 # Its renderer is header-only (games/rf2/*.h); the context hooks, shader twins, NVIDIA's multi-view and the GPU load it
 # uses stay the core's (through the host table in the mod).
-option(SIM_QVFR_RF2_AS_MOD "Build rFactor 2 as its own mod DLL (mods/rf2/sim-qvfr-rf2.dll)" OFF)
 set(SIM_QVFR_RF2_SOURCES src/games/rf2/adapter.cpp src/games/rf2/mod_entry.cpp)
 
 # Every source the layer shares with its tests except the layer itself (sim_qvfr_layer below), compiled once.

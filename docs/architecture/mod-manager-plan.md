@@ -129,6 +129,9 @@ Each phase leaves the app working.
 4. **Extract the games into their own DLLs.** The SCS games first (after `lmu/mvr_probe` becomes an engine service),
    then X-Plane, ACC once it is remade, ACE, and LMU last. Status: SCS, X-Plane, ACE, LMU and rFactor 2 done (ACC waits for its
    remake), see below.
+   Since 2026-11-26 the channel decides, not a per-game option: a nightly build (`SIM_QVFR_CHANNEL=nightly`) has every
+   game only as its own mod DLL, a stable build every game in the core. The `SIM_QVFR_<GAME>_AS_MOD` switches below
+   follow the channel and can't be set apart.
 5. **Dynamic tabs.** The launcher scans `mods/*/mod.json` and builds each tab from `settings.json`. It never loads a
    mod DLL itself. Status: first step done (the Mods card), see below.
 6. **The SDK and its docs.** An `sdk/` folder with `mod_api.h`, `mod.hpp`, helpers that hold no global state, a
