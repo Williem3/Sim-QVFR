@@ -290,6 +290,10 @@ public:
     // xrDestroySwapchain for one of the game's swapchains, before it goes on (any thread the game destroys it on):
     // whatever the adapter keeps for `chain` (its images' raw pointers) must go now; the handle may come back for another.
     virtual void swapchain_destroyed(XrSwapchain chain) { (void)chain; }
+    // A swapchain the game destroys on another thread than the one that ends its frames goes to the runtime at the next
+    // xrEndFrame, on that thread (ACC: the runtime's destroy used the game's D3D11 immediate context from ACC's game
+    // thread while its render thread used it, unprotected: the driver crashed at track loads).
+    virtual bool defer_swapchain_destroy() const { return false; }
     // `enumerate`: the next layer's xrEnumerateSwapchainImages (the swapchains' images, if the adapter draws into them).
     virtual const XrFrameEndInfo* adjust_frame_end(const XrFrameEndInfo* info, PFN_xrEnumerateSwapchainImages enumerate) {
         (void)enumerate;

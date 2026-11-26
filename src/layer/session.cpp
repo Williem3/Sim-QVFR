@@ -2,6 +2,7 @@
 // create, enumerate and acquire hooks.
 #include <algorithm>
 #include <cmath>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -238,6 +239,8 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
 }
 
 XrResult XRAPI_CALL layerDestroySession(XrSession session) {
+    deferred_destroys_flush("before the session goes");
+    deferred_destroys_frame_thread(0);
     game->session_running(false);
     // First: the gaze thread locates spaces in the runtime; nothing of the session may go while it still runs (it crashed
     // inside the runtime at a game exit, 2026-11-10 15:56, with the teardown below under way).
@@ -619,6 +622,28 @@ XrResult XRAPI_CALL layerAcquireSwapchainImage(XrSwapchain swapchain, const XrSw
 // may hand the handle value out again): its size, the outline's and the D3D11 compositor's images, the game adapter's
 // (ATS's corner), and, for the eye chain the quad pipeline adopted, the adoption with its output chain, so a chain
 // made again (a game's settings change) is adopted afresh.
+namespace {
+std::mutex deferredMutex;
+std::vector<XrSwapchain> deferredDestroys;
+std::atomic<DWORD> frameThread{0};
+}  // namespace
+
+void deferred_destroys_frame_thread(DWORD thread) { frameThread.store(thread, std::memory_order_relaxed); }
+
+void deferred_destroys_flush(const char* where) {
+    std::vector<XrSwapchain> list;
+    {
+        std::lock_guard guard(deferredMutex);
+        if (deferredDestroys.empty())
+            return;
+        list.swap(deferredDestroys);
+    }
+    for (XrSwapchain s : list) {
+        const XrResult r = next.DestroySwapchain(s);
+        logf("xrDestroySwapchain handle=%p: destroyed now, %s (result %d)", static_cast<void*>(s), where, static_cast<int>(r));
+    }
+}
+
 XrResult XRAPI_CALL layerDestroySwapchain(XrSwapchain swapchain) {
     logf("xrDestroySwapchain handle=%p", static_cast<void*>(swapchain));
     {
@@ -663,6 +688,14 @@ XrResult XRAPI_CALL layerDestroySwapchain(XrSwapchain swapchain) {
     XrSwapchain measured = swapchain;
     measuredEyeChain.compare_exchange_strong(measured, XR_NULL_HANDLE);
     game->swapchain_destroyed(swapchain);
+    if (const DWORD ft = frameThread.load(std::memory_order_relaxed);
+        game->defer_swapchain_destroy() && ft && ft != GetCurrentThreadId()) {
+        std::lock_guard guard(deferredMutex);
+        deferredDestroys.push_back(swapchain);
+        logf("xrDestroySwapchain handle=%p: on thread %lu, not the frame thread %lu: destroyed at the next xrEndFrame",
+             static_cast<void*>(swapchain), GetCurrentThreadId(), ft);
+        return XR_SUCCESS;
+    }
     return next.DestroySwapchain(swapchain);
 }
 

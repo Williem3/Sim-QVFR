@@ -54,6 +54,7 @@ public:
         }
     }
     bool qvfr_eye_columns() const override { return !apiPath_; }
+    bool defer_swapchain_destroy() const override { return apiPath_; }
     // ACC's DLSS on the eyes (at DLAA: periphery_dlaa.h), ours on the focus views with the player's mode and preset.
     bool qvfr_focus_dlss() const override { return apiPath_; }
     void qvfr_set_dlss(const simqvfr::DlssSettings& s) override {

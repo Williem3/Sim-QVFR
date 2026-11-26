@@ -73,6 +73,10 @@ XrResult XRAPI_CALL timedLocateViewsBelow(XrSession session, const XrViewLocateI
 double report_pacing();
 XrDuration pacing_waited(XrDuration predicted);
 void report_load(double frameMs);
+// Swapchains the game destroyed off its frame thread (GameAdapter::defer_swapchain_destroy), destroyed now: at
+// xrEndFrame (on the frame thread) and before the session goes.
+void deferred_destroys_flush(const char* where);
+void deferred_destroys_frame_thread(DWORD thread);
 void report_cpu_times();
 bool is_game_process();
 
