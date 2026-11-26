@@ -86,6 +86,18 @@ bool postPhase = false;                  // ACC's post chain's twins swapped in 
 // R2, the cut (docs/recon-acc.md "R2: room in ACC's targets"): the eyes drawn at the live periphery's share of their
 // size, into the top left of ACC's own targets laid out as the focus pair is (eye 1 at cutW + 2), up to ACC's DLSS,
 // which upscales them to their output. cutPhase: the cut's set swapped in around one of ACC's own draws.
+// A clear of a game texture that has no twin yet, this frame: the twin made later in the frame (at the first redraw
+// into it) takes it. ACC's render-target pool hands out a new texture now and then; its twin was made after ACC
+// cleared it, uninitialised, and the focus views read that for one frame: the decal buffers' twins (three format-90
+// eye-size targets before the base pass) left the road, kerbs and stands at a third of their light, the "black road"
+// flashes in the focus area (2026-11-25: 11 of 11 events in three runs fell on such a twin's creation).
+struct PendingClear {
+    uint64_t frame = ~0ull;
+    float color[4] = {};
+    D3D11_RENDER_TARGET_VIEW_DESC view{};
+};
+std::unordered_map<ID3D11Resource*, PendingClear> pendingClears;
+uint64_t noteClearsNoTwin = 0, noteClearsReplayed = 0;
 bool cutPhase = false;
 // Development switches for the 2026-11-25 run (Ctrl+Alt+4, Ctrl+Alt+5): 4, the eye-size tone pass's vertex parameters
 // kept as ACC wrote them (the focus area darker toward its edges: a vignette of its own?); 5, the cut held off (the
@@ -120,7 +132,7 @@ bool focusComposeOff = false;
 struct FrameNote {
     uint64_t frame = 0, prepass = 0, base = 0, eyeDraws = 0, eyeDispatches = 0, dlssEvals = 0, gameDraws = 0,
              gamePairDraws = 0, batched = 0, fallback = 0, noView = 0, noTwin = 0, otherDepth = 0, maskDraws = 0,
-             lights = 0, d36 = 0, d36Box = 0, maskClears = 0, lightCbs = 0;
+             lights = 0, d36 = 0, d36Box = 0, maskClears = 0, lightCbs = 0, clearsNoTwin = 0, clearsReplayed = 0;
     bool tone0 = false, tone1 = false, dlaa = false, record = false;
     double ms = 0;
 };
@@ -185,12 +197,13 @@ void print_frame_notes() {
     if (frameNoteCount > 0) {
             std::string t = "# frame prepass base per-eye-draws dispatches dlss-evals tone0 tone1 dlaa record ms "
                             "acc-draws acc-two-eye-draws focus-two-eye-recorded focus-fallback skipped-no-view "
-                            "skipped-no-twin other-depth focus-mask-draws lights d36 d36-box mask-clears light-cbs";
+                            "skipped-no-twin other-depth focus-mask-draws lights d36 d36-box mask-clears light-cbs clears-no-twin "
+                            "clears-replayed";
             char one[220];
             const uint64_t count = std::min<uint64_t>(frameNoteCount, 240);
             for (uint64_t k = frameNoteCount - count; k < frameNoteCount; ++k) {
                 const FrameNote& m = frameNotes[k % 240];
-                std::snprintf(one, sizeof(one), "\n%llu %llu %llu %llu %llu %llu %d %d %d %d %.1f %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+                std::snprintf(one, sizeof(one), "\n%llu %llu %llu %llu %llu %llu %d %d %d %d %.1f %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
                               static_cast<unsigned long long>(m.frame), static_cast<unsigned long long>(m.prepass),
                               static_cast<unsigned long long>(m.base), static_cast<unsigned long long>(m.eyeDraws),
                               static_cast<unsigned long long>(m.eyeDispatches), static_cast<unsigned long long>(m.dlssEvals),
@@ -200,7 +213,8 @@ void print_frame_notes() {
                               static_cast<unsigned long long>(m.noTwin), static_cast<unsigned long long>(m.otherDepth),
                               static_cast<unsigned long long>(m.maskDraws), static_cast<unsigned long long>(m.lights),
                               static_cast<unsigned long long>(m.d36), static_cast<unsigned long long>(m.d36Box),
-                              static_cast<unsigned long long>(m.maskClears), static_cast<unsigned long long>(m.lightCbs));
+                              static_cast<unsigned long long>(m.maskClears), static_cast<unsigned long long>(m.lightCbs),
+                              static_cast<unsigned long long>(m.clearsNoTwin), static_cast<unsigned long long>(m.clearsReplayed));
                 t += one;
             }
             const FrameNote& last = frameNotes[(frameNoteCount - 1) % 240];
@@ -837,6 +851,25 @@ ID3D11Texture2D* twin_texture(ID3D11Resource* r) {
         return nullptr;
     }
     ++totals.twinTextures;
+    if (const auto pc = pendingClears.find(r); pc != pendingClears.end()) {
+        if (pc->second.frame == frame.load(std::memory_order_relaxed) && (td.BindFlags & D3D11_BIND_RENDER_TARGET)) {
+            D3D11_RENDER_TARGET_VIEW_DESC vd = pc->second.view;
+            vd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+            vd.Texture2D.MipSlice = 0;
+            ComPtr<ID3D11RenderTargetView> v;
+            if (SUCCEEDED(device->CreateRenderTargetView(t.texture.Get(), &vd, &v))) {
+                context1->ClearRenderTargetView(v.Get(), pc->second.color);
+                ++noteClearsReplayed;
+                static unsigned clearLogged = 0;
+                if (clearLogged++ < 8)
+                    simqvfr::logf("acc api focus: frame %llu: a twin made after ACC cleared its texture (format %d): "
+                                  "cleared now to %g %g %g %g",
+                                  static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)), static_cast<int>(vd.Format),
+                                  pc->second.color[0], pc->second.color[1], pc->second.color[2], pc->second.color[3]);
+            }
+        }
+        pendingClears.erase(pc);
+    }
     simqvfr::logf("acc api focus: a twin %ux%u (format %d, bind 0x%x) of UE's %ux%u", td.Width, td.Height,
                   static_cast<int>(td.Format), td.BindFlags, d.Width, d.Height);
     return t.texture.Get();
@@ -1145,8 +1178,16 @@ void on_clear_target(ID3D11DeviceContext*, ID3D11RenderTargetView* rtv, const FL
         return;
     ComPtr<ID3D11Resource> r;
     rtv->GetResource(&r);
-    if (!has_twin(r.Get()))
+    if (!has_twin(r.Get())) {
+        PendingClear& pc = pendingClears[r.Get()];
+        pc.frame = frame.load(std::memory_order_relaxed);
+        std::memcpy(pc.color, color, sizeof(pc.color));
+        rtv->GetDesc(&pc.view);
+        ++noteClearsNoTwin;
+        if (pendingClears.size() > 256)
+            pendingClears.clear();
         return;
+    }
     if (ID3D11RenderTargetView* t = twin_rtv(rtv)) {
         simqvfr::D3D11SectionTimer::Scope timed(gpuTimer, context1.Get(), kGpuClear);
         context1->ClearRenderTargetView(t, color);
@@ -8591,11 +8632,13 @@ void api_focus_frame_end() {
         n = FrameNote{fs.frame, fs.prepass, fs.base, fs.eyeDraws, fs.eyeDispatches, seq - frameNoteSeq,
                       gameDrawsNow, gamePairDrawsNow, noteBatched, noteFallback, noteNoView, noteNoTwin,
                       noteOtherDepth, noteMask, noteLights, note36, note36Box, noteMaskClear, noteLightCbs,
+                      noteClearsNoTwin, noteClearsReplayed,
                       toneMade[0] == fs.frame, toneMade[1] == fs.frame, fs.dlaaDone, haveRecord,
                       frameNoteLast > 0 ? now - frameNoteLast : 0};
         gameDrawsNow = gamePairDrawsNow = 0;
         noteBatched = noteFallback = noteNoView = noteNoTwin = noteOtherDepth = noteMask = 0;
         noteLights = note36 = note36Box = noteMaskClear = noteLightCbs = 0;
+        noteClearsNoTwin = noteClearsReplayed = 0;
         frameNoteSeq = seq;
         frameNoteLast = now;
         note_prepass_frame(fs.frame);
