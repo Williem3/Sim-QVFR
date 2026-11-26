@@ -1,12 +1,19 @@
 # Nightly line only (docs/architecture/mod-manager-plan.md "Nightly channel"): every push to feature/mod-manager or
-# nightly builds the package on a Windows runner, runs every offline test (package.ps1 does), and keeps the
-# sqvfr-nightly-*.zip as a downloadable artifact for 14 days. Nothing is published as a release.
+# nightly builds the package on a Windows runner and runs every offline test (package.ps1 does). The result is the
+# UNSIGNED nightly build, for downloading and testing by hand:
+#   - kept as a downloadable artifact for 14 days, and
+#   - published to the one rolling pre-release tagged "nightly-unsigned" (replaced on each push).
+# No launcher ever offers it as an update: its assets are named sqvfr-unsigned-*, which neither channel's package prefix
+# (sim-qvfr-, sqvfr-nightly-) nor a mod release (tag mod-<id>-v<version>, asset sqvfr-mod-*) matches, the update check
+# skips the nightly-unsigned tag by name (src/launcher/update_check.h kUnsignedNightlyTag), and a nightly launcher
+# installs only packages and mods Sim-QVFR signed. Signed nightly releases are made by hand on the maintainer's PC
+# (tools/publish-nightly.ps1).
 #
-# The artifact is NOT signed (the certificate's key stays on the maintainer's PC: sign before publishing) and has
-# no DLSS (NVIDIA's SDK is never in this repository: -NoDlss). The Defender scan is skipped (-NoScan): runners
-# don't keep Defender's signatures current. load_test is left out (-SkipTest): its live GPU check needs a real GPU's
-# engine counters, and a runner has only Microsoft's Basic Render Driver; VERSION.txt in the zip says it was skipped,
-# and it still runs on every local build. It never runs for development or main.
+# It is NOT signed (the certificate's key stays with the maintainer) and has no DLSS (NVIDIA's SDK is never in this
+# repository and isn't downloaded here: -NoDlss). The Defender scan is skipped (-NoScan): runners don't keep Defender's
+# signatures current. load_test is left out (-SkipTest): its live GPU check needs a real GPU's engine counters, and a
+# runner has only Microsoft's Basic Render Driver; VERSION.txt in the zip says it was skipped, and it still runs on
+# every local build. It never runs for development or main.
 name: Nightly package
 
 on:
@@ -15,7 +22,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write  # the rolling nightly-unsigned pre-release
 
 concurrency:
   group: nightly-package-${{ github.ref }}
@@ -27,18 +34,47 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # package.ps1 reads the commit and its history
 
       - name: Package (nightly, unsigned, no DLSS)
         shell: powershell
         run: ./package.ps1 -Nightly -NoDlss -NoScan -SkipTest load_test -OutputDirectory "$env:RUNNER_TEMP\dist"
 
-      - name: Upload the nightly zip
+      - name: Name the assets unsigned
+        shell: powershell
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'unsigned'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'dist') -Filter 'sqvfr-*.zip' | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $out ('sqvfr-unsigned-' + $_.Name.Substring(6)))
+          }
+          Get-ChildItem -LiteralPath $out | ForEach-Object { Write-Host $_.Name }
+
+      - name: Upload the unsigned build
         uses: actions/upload-artifact@v4
         with:
-          name: sqvfr-nightly-${{ github.sha }}
-          path: |
-            ${{ runner.temp }}/dist/sqvfr-nightly-*.zip
-            ${{ runner.temp }}/dist/sqvfr-mod-*.zip
-            ${{ runner.temp }}/dist/sqvfr-sdk-*.zip
+          name: sqvfr-unsigned-nightly-${{ github.sha }}
+          path: ${{ runner.temp }}/unsigned/sqvfr-unsigned-*.zip
           if-no-files-found: error
           retention-days: 14
+
+      - name: Replace the rolling nightly-unsigned pre-release
+        if: github.ref == 'refs/heads/feature/mod-manager'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = "UNSIGNED automatic build of the nightly line, commit $env:GITHUB_SHA, for testing by hand. No DLSS. " +
+                   "No launcher offers it as an update: Windows and anti-cheats may warn about unsigned files. " +
+                   "Signed nightly releases are the ones tagged v<version>-nightly.<date>."
+          gh release view nightly-unsigned *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release delete nightly-unsigned --yes --cleanup-tag
+            if ($LASTEXITCODE -ne 0) { throw 'gh release delete failed' }
+          }
+          $files = Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'unsigned') -Filter 'sqvfr-unsigned-*.zip' |
+            ForEach-Object { $_.FullName }
+          gh release create nightly-unsigned @files --prerelease --target $env:GITHUB_SHA `
+            --title 'Nightly build (unsigned, automatic)' --notes $notes
+          if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
