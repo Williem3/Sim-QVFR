@@ -12,7 +12,9 @@
 #    Desktop logged in), the package, the SDK zip and one zip per mod with their SHA256 lists.
 # 3. Each signature checked: valid and Sim-QVFR's own certificate (the pinned thumbprint).
 # 4. Release notes from the commit log since the last nightly tag; the mods changed since it (their sources, or the
-#    core's mod ABI and engine) get a mod-<id>-v<version> release of their own.
+#    core's mod ABI and engine) get a mod-<id>-v<version> release of their own, <version> the mod's own (its
+#    mod.json): one whose version is released already is left out and named (tools\publish-mod.ps1 releases a mod
+#    alone, after its version is raised).
 # 5. Prints the tags, assets, sizes and SHA-256s it would publish, then waits for "yes" typed in full. Only then: the
 #    tags pushed and the GitHub pre-releases made (gh). -DryRun stops before that and never signs (no SimplySign
 #    needed; -SignDryRun signs it anyway, to try the signing too).
@@ -158,10 +160,14 @@ function Asset([string]$file) {
 }
 $mainAssets = @(Asset (Join-Path $OutputDirectory "$($stage.Name).zip")) +
               @(Get-ChildItem -LiteralPath $OutputDirectory -Filter "sqvfr-sdk-$version.zip" | ForEach-Object { Asset $_.FullName })
+$modReleased = @(Invoke-Git tag --list 'mod-*-v*' | ForEach-Object { $_.ToString().Trim() })
+$modUnchanged = @()
 $modReleases = foreach ($id in $modsChanged) {
-    $zip = Join-Path $OutputDirectory "sqvfr-mod-$id-$version.zip"
+    $modVersion = (Get-Content -LiteralPath (Join-Path $stage.FullName "mods\$id\mod.json") -Raw | ConvertFrom-Json).version
+    if ($modReleased -contains "mod-$id-v$modVersion") { $modUnchanged += "$id $modVersion"; continue }
+    $zip = Join-Path $OutputDirectory "sqvfr-mod-$id-$modVersion.zip"
     if (-not (Test-Path -LiteralPath $zip)) { throw "No $zip for the changed mod $id" }
-    [pscustomobject]@{ Tag = "mod-$id-v$version"; Asset = Asset $zip }
+    [pscustomobject]@{ Tag = "mod-$id-v$modVersion"; Asset = Asset $zip }
 }
 Write-Host ''
 Write-Host "==== Would publish (commit $short, $Branch) ===="
@@ -169,6 +175,7 @@ Write-Host "Pre-release $tag"
 $mainAssets | Format-Table Asset, MB, SHA256 -AutoSize | Out-String -Width 200 | Write-Host
 foreach ($m in $modReleases) { Write-Host "Pre-release $($m.Tag): $($m.Asset.Asset)  $($m.Asset.MB) MB  $($m.Asset.SHA256)" }
 if (-not $modReleases) { Write-Host 'No mod changed since the last nightly: no mod releases' }
+foreach ($u in $modUnchanged) { Write-Host "Changed, but its version ($u) is released already: raise it in its mod.json to release it" }
 Write-Host ''
 $signatures | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
 Write-Host "Release notes ($notesFile):"
@@ -195,7 +202,7 @@ Invoke-Native "gh release create $tag" {
 foreach ($m in $modReleases) {
     Invoke-Native "gh release create $($m.Tag)" {
         gh release create $m.Tag $m.Asset.Path --prerelease --verify-tag --title "Sim-QVFR mod $($m.Tag)" `
-            --notes "The $($m.Tag.Split('-')[1]) mod of Sim-QVFR $version (nightly), signed. Nightly launchers update it from Settings > Mods."
+            --notes "The $($m.Tag.Split('-')[1]) mod $($m.Tag -replace '^mod-[^-]+-v', '') of Sim-QVFR $version (nightly), signed. Nightly launchers update it from Settings > Mods."
     } | Out-Null
 }
 Write-Host "Published $tag$(if ($modReleases) { ' and ' + (($modReleases | ForEach-Object { $_.Tag }) -join ', ') })."
