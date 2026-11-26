@@ -651,6 +651,81 @@ O main(uint id : SV_VertexID) { O o; float2 t = float2((id << 1) & 2, id & 2); o
     check(close(px[0], 0.25f) && close(px[1], 2.0f) && close(px[2], 0.75f) && close(px[3], 0.0625f), what);
 }
 
+
+// add_pixel_position_remap: a pixel shader writing SV_Position.xy; inside rectangle 0 (x 2..4) its xy become
+// xy * (2, 1) + (10, 0), rectangle 1 empty, elsewhere as it was. Drawn on WARP into a 4x4 target.
+void pixel_position_remap_case(Gpu& g) {
+    static const char kPs[] = R"(
+float4 main(float4 p : SV_Position) : SV_Target { return float4(p.xy, p.z, 1); }
+)";
+    static const char kVs[] = R"(
+float4 main(uint id : SV_VertexID) : SV_Position { float2 t = float2((id << 1) & 2, id & 2); return float4(t * float2(2, -2) + float2(-1, 1), 0.25, 1); }
+)";
+    const std::vector<uint8_t> ps = compile(kPs, "ps_5_0"), vs = compile(kVs, "vs_5_0");
+    const dxbc::PixelPositionRemap m = ps.empty() ? dxbc::PixelPositionRemap{} : dxbc::add_pixel_position_remap(ps.data(), ps.size());
+    char what[200];
+    std::snprintf(what, sizeof(what), "pixel position remap: converted (%d reads)%s%s", m.reads, m.error.empty() ? "" : ": ",
+                  m.error.c_str());
+    check(!m.bytecode.empty() && m.reads >= 1, what);
+    if (m.bytecode.empty())
+        return;
+    check(dxbc::checksum_ok(m.bytecode.data(), m.bytecode.size()), "pixel position remap: the container's checksum");
+    ComPtr<ID3D11PixelShader> p;
+    ComPtr<ID3D11VertexShader> v;
+    if (FAILED(g.device->CreatePixelShader(m.bytecode.data(), m.bytecode.size(), nullptr, &p)) ||
+        FAILED(g.device->CreateVertexShader(vs.data(), vs.size(), nullptr, &v))) {
+        check(false, "pixel position remap: created");
+        return;
+    }
+    const float cb[16] = {2, -1e9f, 1e9f, 1e9f, 2, 1, 10, 0, 0, 0, 0, 0, 1, 1, 0, 0};  // rect 0 x 2.., S, O; rect 1 empty
+    ComPtr<ID3D11Buffer> cb12 = constant_buffer(g, cb, sizeof(cb));
+    ComPtr<ID3D11Texture2D> target, staging;
+    D3D11_TEXTURE2D_DESC td = {4, 4, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+    g.device->CreateTexture2D(&td, nullptr, &target);
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    g.device->CreateTexture2D(&td, nullptr, &staging);
+    ComPtr<ID3D11RenderTargetView> rtv;
+    g.device->CreateRenderTargetView(target.Get(), nullptr, &rtv);
+    const D3D11_VIEWPORT vp = {0, 0, 4, 4, 0, 1};
+    g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+    g.context->RSSetViewports(1, &vp);
+    g.context->IASetInputLayout(nullptr);
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.context->VSSetShader(v.Get(), nullptr, 0);
+    g.context->PSSetShader(p.Get(), nullptr, 0);
+    g.context->PSSetConstantBuffers(12, 1, cb12.GetAddressOf());
+    g.context->Draw(3, 0);
+    g.context->CopyResource(staging.Get(), target.Get());
+    D3D11_MAPPED_SUBRESOURCE map{};
+    if (FAILED(g.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) {
+        check(false, "pixel position remap: read back");
+        return;
+    }
+    bool ok = true;
+    float bad[4] = {};
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x) {
+            const float* px = reinterpret_cast<const float*>(static_cast<const uint8_t*>(map.pData) + y * map.RowPitch) + 4 * x;
+            const float cx = x + 0.5f, cy = y + 0.5f;
+            const float wantX = cx >= 2 ? 2 * cx + 10 : cx, wantY = cy;
+            if (!close(px[0], wantX) || !close(px[1], wantY) || !close(px[2], 0.25f)) {
+                ok = false;
+                std::memcpy(bad, px, sizeof(bad));
+            }
+        }
+    g.context->Unmap(staging.Get(), 0);
+    std::snprintf(what, sizeof(what), "pixel position remap: inside the rectangle xy*S+O, outside as it was, z kept (bad %.2f %.2f %.2f)",
+                  bad[0], bad[1], bad[2]);
+    check(ok, what);
+    // refused: a shader that doesn't read SV_Position
+    static const char kNoPos[] = R"(float4 main(float2 uv : TEXCOORD0) : SV_Target { return float4(uv, 0, 1); })";
+    const std::vector<uint8_t> np = compile(kNoPos, "ps_5_0");
+    check(!np.empty() && dxbc::add_pixel_position_remap(np.data(), np.size()).bytecode.empty(),
+          "pixel position remap: a shader without SV_Position refused");
+}
+
 // ACC's instanced stereo under Sim-QVFR's own multi-view: the game's eye = its instance & 1; each instance drawn twice
 // (view = SV_InstanceID & 1, the game's instance = SV_InstanceID >> 1); view 1 takes its eye's remap (cb13[eye]) and
 // viewport 1 + eye (each focus view its own viewport and scissor).
@@ -1300,6 +1375,43 @@ void leaf_pixel_shaders(Gpu& g, const char* folder) {
     if (!files)
         return;
     std::printf("     leaf shaders: %u, converted %u (%u samples biased), created %u\n", files, converted, samples, created);
+    {  // the same shaders through add_pixel_position_remap (ACC's MVR: the focus pixels at the eye's screen position)
+        unsigned pc = 0, pcreated = 0;
+        std::map<std::string, unsigned> prefused;
+        for (const auto& entry : fs::directory_iterator(folder)) {
+            const std::string name = entry.path().filename().string();
+            if (name.rfind("leaf-", 0) != 0 || name.find("-twin") != std::string::npos || entry.path().extension() != ".dxbc")
+                continue;
+            std::vector<uint8_t> code;
+            if (FILE* f = nullptr; _wfopen_s(&f, entry.path().c_str(), L"rb") == 0 && f) {
+                std::fseek(f, 0, SEEK_END);
+                code.resize(static_cast<size_t>(std::ftell(f)));
+                std::fseek(f, 0, SEEK_SET);
+                code.resize(std::fread(code.data(), 1, code.size(), f));
+                std::fclose(f);
+            }
+            dxbc::PixelPositionRemap pr;
+            for (uint32_t cb = 12; cb >= 8; --cb) {
+                dxbc::PixelPositionRemapOptions po;
+                po.cbSlot = cb;
+                pr = dxbc::add_pixel_position_remap(code.data(), code.size(), po);
+                if (pr.error != "the remap's constant buffer slot is in use")
+                    break;
+            }
+            if (pr.bytecode.empty()) {
+                ++prefused[pr.error];
+                continue;
+            }
+            ++pc;
+            ComPtr<ID3D11PixelShader> ps;
+            if (SUCCEEDED(g.device->CreatePixelShader(pr.bytecode.data(), pr.bytecode.size(), nullptr, &ps)))
+                ++pcreated;
+        }
+        std::printf("     position remap: converted %u, created %u\n", pc, pcreated);
+        for (const auto& [why, n] : prefused)
+            std::printf("     position remap refused %u: %s\n", n, why.c_str());
+        check(pc == pcreated, "position remap: every converted game pixel shader is created");
+    }
     for (const auto& [why, n] : refused)
         std::printf("     refused %u: %s\n", n, why.c_str());
     check(converted > 0 && created == converted, "leaf edges: every converted game pixel shader is created");
@@ -1781,6 +1893,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     instanced_cases(g, plain, pixel);
     instanced_by_eye_case(g);
     eye_march_case(g);
+    pixel_position_remap_case(g);
     discard_bias_case(g);
     mip_bias_cases(g);
     position_remap_cases(g);

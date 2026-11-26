@@ -144,6 +144,22 @@ struct FocusMipBias {
 
 FocusMipBias add_focus_mip_bias(const uint8_t* data, size_t size, const FocusMipBiasOptions& options = {});
 
+// add_pixel_position_remap is for a scene draw's focus view drawn in its eye's pass (ACC's MVR, 2026-11-26): a pixel
+// shader that works out its world position from SV_Position with its View's SvPositionToTranslatedWorld (UE's landscape
+// and others) gets the eye's matrix, so for the focus view's pixels SV_Position must say where that point is on the
+// EYE's screen. The twin reads SV_Position through a temp: inside rectangle k (cb[cbSlot][2k] = x0, y0, x1, y1) its x
+// and y become xy * cb[2k+1].xy + cb[2k+1].zw (z and w, the same in both views, stay); elsewhere as it was. Two
+// rectangles: the two focus views beside each other.
+struct PixelPositionRemapOptions {
+    uint32_t cbSlot = 12;
+};
+struct PixelPositionRemap {
+    std::vector<uint8_t> bytecode;  // empty when not converted (`error` says why)
+    std::string error;
+    int reads = 0;  // SV_Position reads now from the remapped temp
+};
+PixelPositionRemap add_pixel_position_remap(const uint8_t* data, size_t size, const PixelPositionRemapOptions& options = {});
+
 // add_own_pixel_loads is for a scene draw's focus view in its eye's pass (the SCS games, 2026-11-22): a pixel shader that
 // reads the target's own lit image and G-buffer at its pixel through a texel it computes from an interpolant: the
 // vertex shader's projected position (x: w, yz: screen 0..1 times w), divided by its w and scaled by constants

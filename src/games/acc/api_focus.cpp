@@ -6904,6 +6904,7 @@ ID3D11PixelShader* eye_march_ps(ID3D11PixelShader* ps) {
 // applies inside a rectangle (its cb13): the whole target for the redraws, the room for MVR's draws (view 1 there).
 struct LeafTwin {
     ComPtr<ID3D11PixelShader> ps;
+    std::vector<uint8_t> code;  // its bytecode (the position remap is made from it: pos_twin)
     UINT slot = 13;  // its bias's constant buffer slot: 13, else the highest one the shader leaves free
 };
 std::unordered_map<ID3D11PixelShader*, LeafTwin> leafTwins;
@@ -6980,6 +6981,8 @@ ID3D11PixelShader* leaf_twin(ID3D11PixelShader* ps, UINT* cbSlot = nullptr) {
     }
     if (!b.bytecode.empty() && originalCreatePs)
         originalCreatePs(device.Get(), b.bytecode.data(), b.bytecode.size(), nullptr, reinterpret_cast<void**>(slot.GetAddressOf()));
+    if (slot)
+        made.code = b.bytecode;
     if (slot && leafTwinsMade < 64)
         simqvfr::logf("acc api focus: leaf edges: twin %u made (%d samples feed a discard, its bias in b%u)", leafTwinsMade,
                       b.samples, made.slot);
@@ -7036,6 +7039,111 @@ bool leaf_bind(ID3D11PixelShader* game, int cls, UINT& slot, ComPtr<ID3D11Buffer
     context1->PSSetShader(lt, nullptr, 0);
     ID3D11Buffer* cb = leafCbAll[cls].Get();
     context1->PSSetConstantBuffers(slot, 1, &cb);
+    return true;
+}
+
+// ---- MVR's focus pixels at the eye's screen position (dxbc::add_pixel_position_remap) ----
+// 2026-11-26 dumps 4345/5148: ACC's ground (grass, sand, the track) works out its world position from SV_Position with
+// the bound View's SvPositionToTranslatedWorld. In MVR's draws that View is the eye's, so the focus views' pixels (in the
+// room) landed at the wrong world points: the ground's normals and layers from elsewhere, the light on the sand and the
+// grass shifting as the car moved (GBuffer 80-85% agreeing with MVR, 92-94% without). Each such pixel shader gets a
+// twin whose SV_Position, inside a focus view's rectangle, is the eye's pixel at the same direction.
+struct PosTwin {
+    ComPtr<ID3D11PixelShader> ps;
+    UINT slot = 12;
+};
+std::unordered_map<ID3D11PixelShader*, PosTwin> posTwins;  // by the shader it is made from (the game's or a leaf twin)
+std::map<std::string, unsigned> posRefusals;
+unsigned posTwinsMade = 0, posLogged = 0;
+bool posRemapOn = true;  // Ctrl+Alt+P (development builds): off for the A/B
+ComPtr<ID3D11Buffer> posCb;
+uint64_t posCbFrame = ~0ull;
+ID3D11PixelShader* pos_twin(ID3D11PixelShader* base, const std::vector<uint8_t>* baseCode, UINT* cbSlot) {
+    if (!base)
+        return nullptr;
+    if (const auto it = posTwins.find(base); it != posTwins.end()) {
+        if (cbSlot)
+            *cbSlot = it->second.slot;
+        return it->second.ps.Get();
+    }
+    PosTwin& made = posTwins[base];
+    std::vector<uint8_t> code;
+    if (baseCode) {
+        code = *baseCode;
+    } else {
+        std::lock_guard guard(shaderMutex);
+        if (const auto k = shaderCode.find(base); k != shaderCode.end())
+            code = k->second;
+    }
+    if (code.empty()) {
+        ++posRefusals["its code not kept"];
+        return nullptr;
+    }
+    simqvfr::dxbc::PixelPositionRemap r;
+    for (UINT cb = 12; cb >= 8; --cb) {
+        simqvfr::dxbc::PixelPositionRemapOptions o;
+        o.cbSlot = cb;
+        r = simqvfr::dxbc::add_pixel_position_remap(code.data(), code.size(), o);
+        made.slot = cb;
+        if (r.error != "the remap's constant buffer slot is in use")
+            break;
+    }
+    if (r.bytecode.empty()) {
+        ++posRefusals[r.error];
+        return nullptr;
+    }
+    if (originalCreatePs)
+        originalCreatePs(device.Get(), r.bytecode.data(), r.bytecode.size(), nullptr, reinterpret_cast<void**>(made.ps.GetAddressOf()));
+    if (made.ps)
+        ++posTwinsMade;
+    if (cbSlot)
+        *cbSlot = made.slot;
+    return made.ps.Get();
+}
+// The two focus views' rectangles in the room and each one's map onto its eye's drawn pixels (drawn_eye: the cut's
+// corner), from its clip remap: eye NDC = (focus NDC - b) / a, y likewise with c, d.
+bool pos_cb_update() {
+    const uint64_t now = frame.load(std::memory_order_relaxed);
+    if (posCbFrame == now && posCb)
+        return true;
+    if (!eyes[0].valid || !eyes[1].valid || !focusW || !focusH)
+        return false;
+    float v[16] = {};
+    for (int e = 0; e < 2; ++e) {
+        const simqvfr::ClipRemap& r = eyes[e].now;
+        if (!(r.a > 0) || !(r.c > 0))
+            return false;
+        float dmin[2], dsize[2];
+        drawn_eye(e, dmin, dsize);
+        const double x0 = mvr_room_x() + (e == 0 ? 0 : focusW + kGap), fw = focusW, fh = focusH;
+        const double sx = dsize[0] / (r.a * fw), sy = dsize[1] / (r.c * fh);
+        const double ox = dmin[0] + dsize[0] / 2.0 - dsize[0] / (2.0 * r.a) * (1 + r.b) - sx * x0;
+        const double oy = dmin[1] + dsize[1] / 2.0 - dsize[1] / (2.0 * r.c) * (1 - r.d);
+        float* q = v + 8 * e;
+        q[0] = static_cast<float>(x0);
+        q[1] = 0;
+        q[2] = static_cast<float>(x0 + fw);
+        q[3] = static_cast<float>(fh);
+        q[4] = static_cast<float>(sx);
+        q[5] = static_cast<float>(sy);
+        q[6] = static_cast<float>(ox);
+        q[7] = static_cast<float>(oy);
+    }
+    if (!posCb) {
+        const D3D11_BUFFER_DESC d = {64, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        if (FAILED(device->CreateBuffer(&d, nullptr, &posCb)))
+            return false;
+    }
+    context1->UpdateSubresource(posCb.Get(), 0, nullptr, v, 0, 0);
+    posCbFrame = now;
+    if (posLogged++ == 0 || posLogged % 5400 == 0) {
+        std::string why;
+        for (const auto& [reason, n] : posRefusals)
+            why += (why.empty() ? "" : ", ") + std::to_string(n) + " " + reason;
+        simqvfr::logf("acc api focus: MVR's focus pixels at the eye's screen position: left x*%.4f%+.1f y*%.4f%+.1f, right "
+                      "x*%.4f%+.1f y*%.4f%+.1f; %u shader twins made (refused: %s)", v[4], v[6], v[5], v[7], v[12], v[14],
+                      v[13], v[15], posTwinsMade, why.empty() ? "none" : why.c_str());
+    }
     return true;
 }
 
@@ -8659,6 +8767,10 @@ struct FastCut {
     ComPtr<ID3D11PixelShader> leafPs;
     ComPtr<ID3D11Buffer> leafCb13;  // (the game's buffer in the twin's bias slot)
     UINT leafSlot = 13;
+    bool pos = false;             // the position remap twin bound: the game's shader and the slot's buffer put back
+    ComPtr<ID3D11PixelShader> posGamePs;
+    ComPtr<ID3D11Buffer> posGameCb;
+    UINT posSlot = 12;
 } fastCut;
 std::unordered_map<ID3D11ShaderResourceView*, bool> srvIsFog;  // ACC's views: on a fog volume (cut twins swapped in)
 double cutFastMs = 0, cutLegacyMs = 0;  // this window, per path (the A/B)
@@ -10479,6 +10591,25 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
                         f.leaf = true;
                     }
                 }
+                // the focus pixels at the eye's screen position (on top of the leaf twin when that is bound)
+                if (posRemapOn && pos_cb_update()) {
+                    ComPtr<ID3D11PixelShader> bound;
+                    context->PSGetShader(&bound, nullptr, nullptr);
+                    const std::vector<uint8_t>* code = nullptr;
+                    if (f.leaf)
+                        if (const auto lt = leafTwins.find(gamePs.Get()); lt != leafTwins.end() && !lt->second.code.empty())
+                            code = &lt->second.code;
+                    UINT posSlot = 12;
+                    if (ID3D11PixelShader* pt = pos_twin(bound.Get(), code, &posSlot)) {
+                        f.pos = true;
+                        f.posGamePs = gamePs;
+                        f.posSlot = posSlot;
+                        context->PSGetConstantBuffers(posSlot, 1, f.posGameCb.ReleaseAndGetAddressOf());
+                        context->PSSetShader(pt, nullptr, 0);
+                        ID3D11Buffer* cb = posCb.Get();
+                        context->PSSetConstantBuffers(posSlot, 1, &cb);
+                    }
+                }
             }
             if (mvrInstancing) {
                 f.smvr = true;
@@ -10594,6 +10725,14 @@ void restore_cut_bound(ID3D11DeviceContext* context) {
         context->VSSetShader(f.mvrVs.Get(), nullptr, 0);
         ID3D11Buffer* none = nullptr;
         context->VSSetConstantBuffers(13, 1, &none);
+        if (f.pos) {
+            context->PSSetShader(f.posGamePs.Get(), nullptr, 0);
+            ID3D11Buffer* old = f.posGameCb.Get();
+            context->PSSetConstantBuffers(f.posSlot, 1, &old);
+            f.pos = false;
+            f.posGamePs.Reset();
+            f.posGameCb.Reset();
+        }
         if (f.leaf) {
             context->PSSetShader(f.leafPs.Get(), nullptr, 0);
             ID3D11Buffer* old = f.leafCb13.Get();
@@ -12294,6 +12433,19 @@ void api_focus_frame_end() {
                 std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
             }
             uDown = held;
+        }
+        {  // Ctrl+Alt+P: MVR's focus pixels at the eye's screen position (posRemapOn) on / off
+            static bool pDown = false;
+            const bool held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
+                              (GetAsyncKeyState('P') & 0x8000);
+            if (held && !pDown) {
+                posRemapOn = !posRemapOn;
+                simqvfr::logf("acc api focus: switch P (frame %llu): MVR's focus pixels at the eye's screen position: %s",
+                              static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)), posRemapOn ? "ON" : "off");
+                const int tone = posRemapOn ? 1320 : 440;
+                std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
+            }
+            pDown = held;
         }
         {  // Ctrl+Alt+M: NVIDIA's multi-view rendering on / off (from the next frame): the focus views' A/B
             static bool mDown = false;
