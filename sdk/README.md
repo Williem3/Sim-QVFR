@@ -1,13 +1,14 @@
 # Sim-QVFR mod SDK
 
 Everything you need to build a game mod for Sim-QVFR: one DLL per game that tells Sim-QVFR's core how that game draws,
-so the core can give it quad-view foveated rendering and everything built on it.
+so the core can give it quad-view foveated rendering (QVFR) and everything built on it.
 
-**Start with [AGENTS.md](AGENTS.md).** It explains what a mod is for, the rule for how it hooks into a game, and what
-to fill in for each feature. It is written for coding agents and people alike.
+**Then read [AGENTS.md](AGENTS.md).** It explains what a mod is for, the rule for how it may touch a game, and what to
+fill in for each feature. It is written for coding agents and people alike. This README is the workflow, start to
+finish.
 
-> The mod manager is on Sim-QVFR's **nightly** channel. The ABI (version 1) can still grow, so rebuild your mod when
-> a nightly says it changed.
+> The mod manager is on Sim-QVFR's **nightly** channel. The ABI (version 1) can still grow, so rebuild your mod when a
+> nightly's notes say it changed.
 
 ## What's here
 
@@ -16,61 +17,106 @@ to fill in for each feature. It is written for coding agents and people alike.
 | `AGENTS.md` | The rules and the feature guide (`CLAUDE.md` points to it) |
 | `include/mod_api.h` | The C contract between the core and a mod |
 | `include/mod.hpp` | A header-only C++ wrapper: derive from `sqvfr::Mod`, override what your game does |
+| `include/openxr/` | Khronos' OpenXR headers (`licenses\`), for the demo game |
 | `cmake/SqvfrMod.cmake` | `sqvfr_add_mod()`: builds the DLL and the zip players add |
 | `schemas/` | JSON schemas for `mod.json` and `settings.json` |
-| `examples/hello/` | The smallest mod: it identifies the game, reads its settings and logs a line |
+| `examples/hello/` | The smallest mod: it names two games, reads its settings and logs a line |
+| `examples/demo-game/` | A small open VR "game" of our own (OpenXR + D3D11), to try a whole mod on |
+| `examples/demo-mod/` | A whole mod for it: the game added, recognised, and given QVFR at a fixed size |
 | `symbols/` | The debug symbols of the nightly this SDK came with (the layer, the launcher, Sim-QVFR's own mods) |
 
-Get the SDK as `sqvfr-sdk-<version>.zip`, built with each nightly: it has the headers in `include/`. In the Sim-QVFR
-repository they are in `src/mod_api/`, and `SqvfrMod.cmake` finds them there.
+In the Sim-QVFR repository the headers are in `src/mod_api/` and `third_party/openxr/`; the examples find them there.
 
-## Making a mod, step by step
+## 1. Install a nightly and get the SDK
 
-You need Windows, Visual Studio 2022 or newer (the Build Tools are enough, with the C++ workload) and CMake 3.21 or
-newer.
+1. From Sim-QVFR's GitHub releases, take the newest **nightly** (`sqvfr-nightly-<version>.zip`, a pre-release tagged
+   `v<version>-nightly.<date>`) and unzip it to a folder of its own. Keep any stable Sim-QVFR you have elsewhere: a
+   nightly never touches it, and its launcher's **Settings > Release channel** goes back to stable when you're done.
+   (The `nightly-unsigned` pre-release is an automatic build of the newest commit: fine for trying things, but its files
+   aren't signed and it has no DLSS.)
+2. From the same release, take `sqvfr-sdk-<version>.zip`: this folder. Use the SDK of the nightly you test with: its
+   headers and `symbols\` match that build exactly.
 
-1. **Copy `examples/hello`** to a folder of your own and rename it. In `mod.json`, set your own `id`, `name`,
-   `author`, `version`, `dll` (`sim-qvfr-<id>.dll`) and `games`. In `CMakeLists.txt`, point `include(...)` at this
-   SDK's `cmake/SqvfrMod.cmake`.
+You also need Windows, Visual Studio 2022 or newer (the Build Tools are enough, with the C++ workload) and CMake 3.21 or
+newer. A VR headset and its OpenXR runtime (SteamVR, Pimax, Varjo...) to test.
+
+## 2. Try the demo first (15 minutes)
+
+The demo game and its mod are the whole path on a game whose every line is open: a mod that adds a game to the
+launcher, recognises it, and gives it QVFR at a fixed size.
+
+```
+cmake -S examples/demo-game -B build-game -A x64
+cmake --build build-game --config Release
+cmake -S examples/demo-mod -B build-mod -A x64
+cmake --build build-mod --config Release --target sqvfr_mod_zip_demo
+```
+
+1. Copy `build-game\Release\SqvfrDemoGame.exe` to a folder of its own (for example `C:\Games\SqvfrDemo\`).
+2. Drop `build-mod\sqvfr-mod-sqvfr-demo-0.1.0.zip` on the launcher window and confirm. In **Settings > Mods**, press
+   **Approve** on "Demo game mod (SDK example)".
+3. The rail now has **DEMO** (its teal colour and icon come from `mod.json`). Its Game tab opens with the mod's card:
+   "Mod by Sim-QVFR SDK, v0.1.0" and the source link. **Launch checks** says the game isn't found (Steam doesn't know
+   it): **Choose folder…** and pick the folder from step 1.
+4. Press **Launch DEMO** with the headset on: rows of coloured cubes, a sharp box in the middle of each eye and a
+   softer periphery around it. The game's log (**Game › Get help › Open logs folder**) has the mod's lines
+   (`demo mod: eye passes recognised...`).
+5. On the Game tab's **Mod settings** card: set **Focus views** to **Empty** and launch again: the box shows where the
+   focus views go, blank. That card is the mod's `settings.json`: a toggle, a choice and a slider.
+
+Read `examples/demo-mod/demo_mod.cpp` next: about 300 lines, every step commented.
+
+## 3. Make your own mod
+
+1. **Copy an example** to a folder of your own: `examples/hello` for a game Sim-QVFR already has (settings only), or
+   `examples/demo-mod` for a new game. In `mod.json`, set your own `id` (a-z, 0-9, `_`, `-`; not one Sim-QVFR uses:
+   `scs`, `xplane`, `ace`, `lmu`, `rf2`), `name`, `author`, `version`, `dll` (`sim-qvfr-<id>.dll`), `source` and
+   `license` (section 7), and your game's entry in `games` (AGENTS.md section 7: its `exe`, Steam folder and app id,
+   `accent` and `icon`). In `CMakeLists.txt`, point `include(...)` at this SDK's `cmake/SqvfrMod.cmake` and set the
+   `ID` and `VERSION`.
 2. **Build it and make the zip:**
    ```
    cmake -S . -B build -A x64
-   cmake --build build --config Release --target sqvfr_mod_zip_hello
+   cmake --build build --config Release --target sqvfr_mod_zip_<name>
    ```
-   CMake picks the newest Visual Studio installed. The target is `sqvfr_mod_zip_<name>`, after the name you pass to
-   `sqvfr_add_mod` in `CMakeLists.txt`. This writes `build/sqvfr-mod-<id>-<version>.zip`.
-3. **Add it.** Drop the zip on the Sim-QVFR launcher window, or use **Settings > Mods > Add a mod…**. Confirm.
-4. **Approve it.** In **Settings > Mods**, press **Approve** on your mod. Approval covers this exact file, so each
-   rebuild needs approving again.
-5. **See its settings.** The example names ATS and ETS2 in `games`, so its two settings show on those games' Game tab
-   (**Mod settings**). It doesn't run in them: Sim-QVFR's own mod serves those games.
-6. **Point it at your game.** Replace `games` with your game's entry (AGENTS.md section 7: its `exe`, Steam folder
-   and app id). Build and add it again, and approve it. The launcher lists your game; launch it from there, then
-   open the game's log (**Game › Get help › Open logs folder**). The example writes
-   `hello mod: running in <your game>, feeling calm`.
+   `<name>` is the first argument of `sqvfr_add_mod` in your `CMakeLists.txt`. This writes
+   `build/sqvfr-mod-<id>-<version>.zip`, and `build/mods/Release/<id>/` (the mod folder as it installs).
+3. **Add it** (drop the zip on the launcher, or **Settings > Mods > Add a mod…**) and **approve it** in **Settings >
+   Mods**. Approval covers this exact file, so each rebuild needs approving again: use developer mode (next section)
+   while you work.
+4. **Climb the ladder** (AGENTS.md section 4), one rung per launch: the game listed and started; your mod's line in its
+   log; QVFR at a fixed size; then the rest.
 
-From there, climb AGENTS.md's ladder (section 4) one rung at a time. For a new game, add its entry to `mod.json`
-(AGENTS.md section 7): the launcher then lists it.
+## 4. Developer mode: no approval after each rebuild (nightly builds)
 
-## Developer mode: no approval after each rebuild (nightly builds)
-
-Approving your mod again after every build gets old fast. On a nightly build, point Sim-QVFR at your build folder
-instead: in the `sim-qvfr.ini` beside the launcher, under `[mods]`, set
+On a nightly build, point Sim-QVFR at your build folder: in the `sim-qvfr.ini` beside the launcher, under `[mods]`, set
 
 ```
 developer_mode=1
 developer_folder=C:\path\to\your\mod\build\mods\Release
 ```
 
-(the folder that holds your mod's folder, `<id>\` with its DLL and `mod.json`, as `sqvfr_add_mod` builds it). The
-mods there then load without approval, so each rebuild runs at the next launch; you don't add the zip at all. The
-launcher's **Settings > Mods** says **Developer mode is on** and lists them under **Developer folder**.
+(the folder that holds your mod's folder, `<id>\` with its DLL and `mod.json`, as `sqvfr_add_mod` builds it). The mods
+there then load without approval, so each rebuild runs at the next launch; you don't add the zip at all. The launcher's
+**Settings > Mods** says **Developer mode is on** and lists them under **Developer folder**.
 
 Developer mode is for your own machine only: it exists in nightly builds alone (never a stable release), mods from the
 developer folder never run while a game's anti-cheat is active (whatever their signature or Allow online), and they're
 still labelled third-party in the logs and reports. Set `developer_mode=0` when you're done.
 
-## When it crashes: Sim-QVFR's or yours?
+## 5. Settings and your game's look
+
+- **Settings** (`settings.json`, schema `schemas/settings.schema.json`): up to 16, each a **toggle**, a **choice** of 2
+  to 4 options, or a **slider** (`min`, `max`, `step`, `default`, an optional `unit`; at most 1000 steps). They show on
+  your games' Game tab (**Mod settings**), are saved in `[mod_<id>]` of `sim-qvfr.ini`, and your mod reads them at the
+  game's start with `sqvfr::setting_on`, `sqvfr::setting_choice` and `sqvfr::setting_float` (`mod.hpp`). A mod sees only
+  its own.
+- **Your game's look** (`mod.json`'s game entry): `name` and `short` (the rail), `accent` (`"#rrggbb"`, its colour
+  until the player picks one) and `icon` (a PNG in your mod's folder, up to 1024 x 1024 and 1 MB). Once your mod is
+  approved, your game is in the rail even when Steam doesn't find it; its Game tab opens with your mod's card (the icon,
+  "Mod by <author>, v<version>", your source link).
+
+## 6. When it crashes: Sim-QVFR's or yours?
 
 A crash inside your mod's own code or hooks is yours to fix. The SDK's `symbols\` folder tells the two apart: it has
 the debug symbols (public symbols: function names, no source) of the nightly the SDK came with, at each binary's path
@@ -101,9 +147,22 @@ What Sim-QVFR does about it (and what your players see):
 - **Safe mode.** After two crashes in a row with a community mod loaded, the launcher offers players one launch
   without it (that game only). A clean run clears the count. Sim-QVFR's own mods are never left out.
 
-## Shipping it
+## 7. Open source, and shipping it
 
-- Hand players the zip. They add it the same way you did.
-- To let players run it in online, anti-cheat-protected sessions, sign the DLL with **your own** code-signing
-  certificate (Authenticode). Players must also turn on **Allow online** for it. Unsigned mods never run online.
+- **Mods are open source.** `mod.json` must link your source code (`source`: an https link to the repository) and name
+  its licence (`license`: an SPDX id such as `MIT`), or the launcher refuses the mod. Players see the link (**View
+  source**) before they add it and on your game's card. The repository holds everything needed to build the DLL you
+  ship: keep that promise, players and reviewers rely on it.
+- **Public files hold how the game draws, never its code** (AGENTS.md section 2): exe hashes, shader checksums, pass
+  patterns, OpenXR sizes. No addresses, offsets or anything about an anti-cheat.
+- **Publish the zip** as a release of your repository. Players drop it on the launcher, then approve it.
 - Optional: put a `SHA256.txt` in the zip (`<sha256>  <file>` per line), so a damaged download is refused.
+
+## 8. Online play and signing
+
+- A mod never runs while a game's anti-cheat is active, unless **both**: the DLL carries a valid Authenticode signature
+  of **your own** code-signing certificate, **and** the player turns on **Allow online** for it in **Settings > Mods**.
+  Unsigned mods, and mods from the developer folder, never run online.
+- Sim-QVFR's own signature never covers your mod: logs and reports label it "third-party".
+- Online play with any mod is at the player's own risk: anti-cheats may act on any tool in the game's process. Say so
+  on your mod's page.

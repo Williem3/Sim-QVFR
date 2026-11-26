@@ -5,6 +5,11 @@ them. Its main use is a walkthrough: **taking a VR game Sim-QVFR doesn't support
 community mod.** It is the one source of truth for how a mod is built. `CLAUDE.md` only points here. Read all of it
 before writing code.
 
+**Start from the demo.** `examples/demo-game` is a small open VR game of our own and `examples/demo-mod` a whole mod
+for it: the game added to the launcher, recognised by its passes, and given QVFR at a fixed size at the D3D11 level
+(README.md section 2). Build and run it once before your own game; its `demo_mod.cpp` is the template for a game that
+renders each eye in a pass of its own.
+
 **What "done" looks like for a new game:** the launcher lists and starts it, the game draws a sharp focus view and a
 cheaper periphery for each eye, the two meet with no visible seam, and the overlay shows more GPU frame time than the
 same scene without Sim-QVFR.
@@ -109,7 +114,10 @@ Climb one rung at a time. Each rung ends with a launch, and the log or the human
    The launcher lists the game and starts it.
 2. **The core loads you in the game.** The game's log says your mod loaded, and your `instance_created` logs a line.
    `has_qvfr` still answers 0.
-3. **Quad views running.** `has_qvfr` 1, `qvfr_start`, frames reported. Expect a fixed focus box in the middle.
+3. **Quad views running.** `has_qvfr` 1, `qvfr_start`, and the four views drawn where the layout puts them. Expect a
+   fixed focus box in the middle. `examples/demo-mod` is this rung: with no frames recorded (`qvfr_take_frame` false),
+   the core composes a box of the set size centred on each eye's view axis, so the mod only has to draw that part of
+   the eye into the focus view.
 4. **The focus box in the right place.** It sits where the periphery says it should, at every distance: convergence
    and depth agree, and moving the head doesn't make it swim.
 5. **Focus matches the periphery.** Same exposure, colour, bloom, glare and fog in both. Post-processing that reads the
@@ -278,8 +286,9 @@ it:
 - **Captures can hang a game** (one hung at its menu under PIX). Capture offline, and keep a way back.
 
 
-- Build the example first (`examples/hello`, see `README.md`), add its zip through the launcher, approve it, and check
-  the game's log for its line. That proves your tool chain, packaging and trust steps before any rendering work.
+- Build and run the demo first (`examples/demo-game`, `examples/demo-mod`, README.md section 2), then your own copy of
+  an example: add its zip through the launcher, approve it (or use developer mode), and check the game's log for its
+  line. That proves your tool chain, packaging and trust steps before any rendering work.
 - Then grow it one feature at a time (section 4's ladder). After each step, launch with **Game › Diagnostics › Next
   launch without QVFR** and compare: frames gained, and nothing visibly worse.
 - Turn on **Detailed logs** for `SQVFR_LOG_DEBUG` lines. Check `host->log_debug_on()` before building costly ones.
