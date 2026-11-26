@@ -7518,6 +7518,54 @@ ID3D11Buffer* batch_cb(ID3D11Buffer* b) {
 // Eye `call` (a two-eye draw the game just made) recorded for the focus pair: `cbVs`/`cbPs` the first kSlots slots as
 // the interleaved path would bind them (View twins), `psSrvs` its pixel shader inputs (twins in place), null to take
 // the game's. False: not recordable (left to the interleaved path).
+// MVR on: the focus views' depth comes from MVR's draws (the eye's maths remapped), while their velocity and
+// translucency and the draws without a twin are redrawn with the focus Views' own: the same surface lands a few ULP apart,
+// so an EQUAL depth test (the base pass after the prepass) or GREATER_EQUAL (reversed Z) fails at random. Those redraws
+// take GREATER_EQUAL with a small depth bias toward the viewer (reversed Z: positive) instead.
+std::unordered_map<ID3D11DepthStencilState*, ComPtr<ID3D11DepthStencilState>> tolerantDss;
+std::unordered_map<ID3D11RasterizerState*, ComPtr<ID3D11RasterizerState>> tolerantRs;
+ComPtr<ID3D11DepthStencilState> tolerant_depth(ID3D11DepthStencilState* d) {
+    if (!d)
+        return d;
+    if (const auto it = tolerantDss.find(d); it != tolerantDss.end())
+        return it->second;
+    D3D11_DEPTH_STENCIL_DESC dd{};
+    d->GetDesc(&dd);
+    ComPtr<ID3D11DepthStencilState> out = d;
+    if (dd.DepthEnable && (dd.DepthFunc == D3D11_COMPARISON_EQUAL || dd.DepthFunc == D3D11_COMPARISON_GREATER_EQUAL ||
+                           dd.DepthFunc == D3D11_COMPARISON_GREATER)) {
+        dd.DepthFunc = D3D11_COMPARISON_GREATER_EQUAL;
+        ComPtr<ID3D11DepthStencilState> made;
+        if (SUCCEEDED(device->CreateDepthStencilState(&dd, &made)))
+            out = made;
+    }
+    tolerantDss[d] = out;
+    return out;
+}
+ComPtr<ID3D11RasterizerState> tolerant_raster(ID3D11RasterizerState* r) {
+    if (const auto it = tolerantRs.find(r); it != tolerantRs.end())
+        return it->second;
+    D3D11_RASTERIZER_DESC rd{};
+    if (r) {
+        r->GetDesc(&rd);
+    } else {
+        rd.FillMode = D3D11_FILL_SOLID;
+        rd.CullMode = D3D11_CULL_BACK;
+        rd.DepthClipEnable = TRUE;
+    }
+    ComPtr<ID3D11RasterizerState> out = r;
+    if (rd.DepthBias == 0 && rd.SlopeScaledDepthBias == 0) {
+        rd.DepthBias = 64;               // a few ULP of a 32-bit float depth, toward the viewer (reversed Z)
+        rd.SlopeScaledDepthBias = 0.5f;  // and more on surfaces at grazing angles (the road)
+        rd.DepthBiasClamp = 0.0005f;
+        ComPtr<ID3D11RasterizerState> made;
+        if (SUCCEEDED(device->CreateRasterizerState(&rd, &made)))
+            out = made;
+    }
+    tolerantRs[r] = out;
+    return out;
+}
+
 bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtTop, ID3D11RenderTargetView* const* gameRtvs,
                     ID3D11DepthStencilView* gameDsv, ID3D11RenderTargetView* const* rtvTwin, ID3D11DepthStencilView* dsvTwin,
                     ID3D11Buffer* const* cbVs, const UINT* vsFirst, const UINT* vsNum, ID3D11Buffer* const* cbPs,
@@ -7730,6 +7778,8 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
     {
         ComPtr<ID3D11RasterizerState> rs;
         c->RSGetState(&rs);
+        if (mvrActive)
+            rs = tolerant_raster(rs.Get());
         if (first || rs.Get() != L.rs) {
             dc->RSSetState(rs.Get());
             L.rs = rs.Get();
@@ -7747,6 +7797,8 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
         ComPtr<ID3D11DepthStencilState> dss;
         UINT ref = 0;
         c->OMGetDepthStencilState(&dss, &ref);
+        if (mvrActive)
+            dss = tolerant_depth(dss.Get());
         if (first || dss.Get() != L.dss || ref != L.ref) {
             dc->OMSetDepthStencilState(dss.Get(), ref);
             L.dss = dss.Get();
@@ -8161,6 +8213,32 @@ void mvr_remap_update() {
         r[4 * e + 1] = static_cast<float>(0.5 * pf * m.b + sgn * (1 - pf / 2) - pf / p * m.a * sgn * (1 - p / 2));
         r[4 * e + 2] = static_cast<float>(m.c);
         r[4 * e + 3] = static_cast<float>(m.d);
+        // The jitter (2026-11-26, run 21:19: the double images stayed with the differing shaders off, and the road went
+        // black where its prepass came from MVR and its base pass from a redraw): the eye's sub-pixel offset jp pixels
+        // is jp x 2 / cutW in the cut eye's clip, so MVR's view 1 carried a x that (1.5 focus pixels for 1 eye pixel),
+        // while the focus Views (the redraws, the velocity pass, our DLSS's jitter input) carry jp x 2 / focusW: the
+        // two never met, depth tests between them failed (EQUAL on the base pass) and DLSS ghosted the near cockpit.
+        // So view 1 gets the focus Views' own: B += pf/2 (jf - a jp 2/cutW), D += jf_y - c jp_y 2/cutH.
+        // (this frame's: from the eye's own View bound for this draw, as the focus View will be synthesized from it)
+        double jfx = eyes[e].focusJitter[0], jfy = eyes[e].focusJitter[1];
+        for (int i = 0; i < kSlots; ++i) {
+            ID3D11Buffer* b = gb.cb[0][i];
+            const auto sh = b ? shadows.find(b) : shadows.end();
+            if (sh == shadows.end() || !looks_like_view(sh->second.floats) || eye_of(sh->second.floats) != e)
+                continue;
+            const float* jit = vec(sh->second.floats, fv::kTemporalAAJitter);
+            const float* size = vec(sh->second.floats, fv::kViewSizeAndInvSize);
+            if (focusW > 0 && focusH > 0) {
+                jfx = jit[0] * size[0] / focusW;
+                jfy = jit[1] * size[1] / focusH;
+            }
+            break;
+        }
+        if (cutW > 0 && cutH > 0 && focusW > 0 && focusH > 0) {
+            const double jex = jfx * focusW / cutW, jey = jfy * focusH / cutH;  // the eye's, in the cut eye's clip
+            r[4 * e + 1] += static_cast<float>(0.5 * pf * (jfx - m.a * jex));
+            r[4 * e + 3] += static_cast<float>(jfy - m.c * jey);
+        }
     }
     context1->UpdateSubresource(mvrRemapCb.Get(), 0, nullptr, r, 0, 0);
     {  // the variants: 1 eyes swapped, 2 the position taken as unsqueezed (A = pf/2 a, B = pf/2 b + s (1 - pf/2)), 3 both
@@ -8706,13 +8784,10 @@ void mvr_pixel_verdicts() {
             if (sum[j] > sum[k] + 1e-9)
                 k = j;
         const double mean = sum[k] / std::max(1u, pixCount[vs]);
-        if (mean < 0.85) {  // no variant covers what the redraw does: MVR off for it (the room's redraw draws it)
-            mvrShunned.insert(vs);
+        if (mean < 0.85)  // (logged only: taking a shader off MVR mixes its passes' paths, 2026-11-26 run 21:19)
             ++changed[4];
-        } else if (k > 0) {
-            mvrVariant[vs] = k;
+        else if (k > 0)
             ++changed[k];
-        }
     }
     simqvfr::logf("acc api focus: MVR pixel probe: %u draws, %u differing from the redraw (%u fixed by eyes swapped, %u by "
                   "unsqueezed, %u by both); shaders given a variant: swapped %u, unsqueezed %u, both %u, MVR off %u (of %zu)",
@@ -10073,6 +10148,15 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
                           record_two_eye(context, call, rtTop, rtvs, dsv, rtvTwin, dsvTwin, vsTwin, vsFirst, vsNum, psTwin,
                                          psFirst, psNum, prepassDraw ? nullptr : srvTwin, vp, sc);
     const bool bindTargets = !recorded && !ab_no_targets(), bindRest = !recorded && !ab_no_binds();  // the A/B's levels
+    ComPtr<ID3D11DepthStencilState> keptDss;
+    ComPtr<ID3D11RasterizerState> keptRs;
+    UINT keptRef = 0;
+    if (!recorded && mvrActive) {  // (as the batched ones: tolerant depth tests while MVR runs)
+        context->OMGetDepthStencilState(&keptDss, &keptRef);
+        context->RSGetState(&keptRs);
+        context->OMSetDepthStencilState(tolerant_depth(keptDss.Get()).Get(), keptRef);
+        context->RSSetState(tolerant_raster(keptRs.Get()).Get());
+    }
     if (bindTargets)
         context->OMSetRenderTargets(static_cast<UINT>(rtTop), rtvTwin, dsvTwin);
     if (bindRest) {
@@ -10093,6 +10177,10 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
             context->DrawIndexedInstanced(call.count, call.instances, call.start, call.baseVertex, call.startInstance);
         else
             context->DrawInstanced(call.count, call.instances, call.start, call.startInstance);
+    }
+    if (!recorded && mvrActive) {
+        context->OMSetDepthStencilState(keptDss.Get(), keptRef);
+        context->RSSetState(keptRs.Get());
     }
     if (bindRest) {
         if (srvSwapped)
