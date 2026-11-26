@@ -539,7 +539,18 @@ SecondView add_second_view(const uint8_t* data, size_t size, const SecondViewOpt
     epilogue.push_back(instruction(kOpMov, 5));
     dst(epilogue, kOutput, r.rightRegister, 0xc);
     src_temp(epilogue, tempT, swizzle(2, 2, 2, 3));
-    if (r.hasMask) {  // mov o<mask>.x, l(mask)
+    if (r.hasMask && options.remapByInstance && options.maskOdd) {
+        // each eye's own viewport for view 1: and U.x, instance, 1; movc o<mask>.x, U.x, l(maskOdd), l(mask)
+        epilogue.push_back(instruction(kOpAnd, 7));
+        dst(epilogue, kTemp, tempU, 0x1);
+        src_input(epilogue, r.instanceRegister, swizzle(0, 0, 0, 0));
+        epilogue.insert(epilogue.end(), {operand(1, 0, 0, kImm32, 0), 1u});
+        epilogue.push_back(instruction(kOpMovc, 9));
+        dst(epilogue, kOutput, r.maskRegister, 0x1);
+        src_temp(epilogue, tempU, swizzle(0, 0, 0, 0));
+        epilogue.insert(epilogue.end(), {operand(1, 0, 0, kImm32, 0), options.maskOdd});
+        epilogue.insert(epilogue.end(), {operand(1, 0, 0, kImm32, 0), options.mask});
+    } else if (r.hasMask) {  // mov o<mask>.x, l(mask)
         epilogue.push_back(instruction(kOpMov, 5));
         dst(epilogue, kOutput, r.maskRegister, 0x1);
         epilogue.insert(epilogue.end(), {operand(1, 0, 0, kImm32, 0), options.mask});

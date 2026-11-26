@@ -8129,6 +8129,16 @@ TwinInfo twin_info(const simqvfr::dxbc::SecondView& sv, int nvStatus) {
 uint64_t mvrRemapFrame = ~0ull;
 unsigned long long mvrDraws = 0, mvrNoTwin = 0, mvrNoCode = 0, mvrRefused = 0, mvrTessellated = 0, mvrGeometry = 0;
 
+// View 1's viewport by eye (the twin's NV_VIEWPORT_MASK): left focus view viewport 1, right viewport 2. Both carry the
+// pair's transform; the scissors keep each eye's geometry inside its own focus view (one viewport and one scissor over
+// the pair let big cockpit meshes past an eye's box spill into the other eye's focus view: the double images, proven
+// 2026-11-26 from the vertex dumps).
+constexpr uint32_t kMvrMaskRight = 0x00040001;
+void mvr_focus_scissors(int x0, D3D11_RECT* out) {
+    for (int e = 0; e < 2; ++e)
+        out[e] = {static_cast<LONG>(x0 + focus_x0(e)), 0, static_cast<LONG>(x0 + focus_x0(e) + focusW), static_cast<LONG>(focusH)};
+}
+
 bool mvr_ready() {
     if (mvrTried)
         return mvrReady;
@@ -8165,6 +8175,7 @@ ID3D11VertexShader* mvr_twin(ID3D11VertexShader* vs) {
         if (slot) {  // the converted code too (the probe)
             simqvfr::dxbc::SecondViewOptions o2;
             o2.remapByInstance = true;
+            o2.maskOdd = kMvrMaskRight;
             const simqvfr::dxbc::SecondView sv2 = simqvfr::dxbc::add_second_view(code.data(), code.size(), o2);
             mvrTwinCode[vs] = sv2.bytecode;
             mvrTwinInfo[vs] = twin_info(sv2, 0);
@@ -8173,6 +8184,7 @@ ID3D11VertexShader* mvr_twin(ID3D11VertexShader* vs) {
     }
     simqvfr::dxbc::SecondViewOptions o;
     o.remapByInstance = true;
+    o.maskOdd = kMvrMaskRight;
     const simqvfr::dxbc::SecondView sv = simqvfr::dxbc::add_second_view(code.data(), code.size(), o);
     ComPtr<ID3D11VertexShader> twin;
     const int status = sv.bytecode.empty() ? -1 : simqvfr::nvapi::create_second_view_shader(device.Get(), sv, &twin);
@@ -8435,7 +8447,7 @@ void main(float4 pos : SV_Position) {
     context->VSSetShader(twin, nullptr, 0);
     ID3D11Buffer* rcb = mvrRemapCb.Get();
     context->VSSetConstantBuffers(13, 1, &rcb);
-    D3D11_VIEWPORT two[2] = {};
+    D3D11_VIEWPORT two[3] = {};
     two[0].Width = static_cast<float>(2 * cutW + cutGap);
     two[0].Height = static_cast<float>(cutH);
     two[0].MaxDepth = 1;
@@ -8443,10 +8455,11 @@ void main(float4 pos : SV_Position) {
     two[1].Width = static_cast<float>(pair_width());
     two[1].Height = static_cast<float>(focusH);
     two[1].MaxDepth = 1;
-    context->RSSetViewports(2, two);
-    const D3D11_RECT sc[2] = {{0, 0, static_cast<LONG>(two[0].Width), static_cast<LONG>(two[0].Height)},
-                              {mvr_room_x(), 0, mvr_room_x() + pair_width(), focusH}};
-    context->RSSetScissorRects(2, sc);
+    two[2] = two[1];
+    context->RSSetViewports(3, two);
+    D3D11_RECT sc[3] = {{0, 0, static_cast<LONG>(two[0].Width), static_cast<LONG>(two[0].Height)}};
+    mvr_focus_scissors(mvr_room_x(), sc + 1);
+    context->RSSetScissorRects(3, sc);
     context->PSSetShader(bboxPs.Get(), nullptr, 0);
     ID3D11Buffer* pcb = bboxCb.Get();
     context->PSSetConstantBuffers(0, 1, &pcb);
@@ -8847,11 +8860,13 @@ void mvr_pixel_probe(ID3D11DeviceContext* context, const hooks::DrawCall& call, 
     for (int k = 0; k < 4; ++k) {
         ID3D11Buffer* rcb = mvrVariantCb[k] ? mvrVariantCb[k].Get() : mvrRemapCb.Get();
         context->VSSetConstantBuffers(13, 1, &rcb);
-        const D3D11_VIEWPORT two[2] = {{0, 0, static_cast<float>(2 * cutW + cutGap), static_cast<float>(cutH), 0, 1},
+        const D3D11_VIEWPORT two[3] = {{0, 0, static_cast<float>(2 * cutW + cutGap), static_cast<float>(cutH), 0, 1},
+                                       {0, 0, static_cast<float>(pw), static_cast<float>(ph), 0, 1},
                                        {0, 0, static_cast<float>(pw), static_cast<float>(ph), 0, 1}};
-        const D3D11_RECT sc[2] = {{0, 0, 0, 0}, {0, 0, static_cast<LONG>(pw), static_cast<LONG>(ph)}};
-        context->RSSetViewports(2, two);
-        context->RSSetScissorRects(2, sc);
+        D3D11_RECT sc[3] = {{0, 0, 0, 0}};
+        mvr_focus_scissors(0, sc + 1);
+        context->RSSetViewports(3, two);
+        context->RSSetScissorRects(3, sc);
         ID3D11RenderTargetView* rt = pixRtv[1 + k].Get();
         context->OMSetRenderTargets(1, &rt, nullptr);
         simqvfr::nvapi::set_two_views(context, true);
@@ -9390,18 +9405,18 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
             ID3D11Buffer* rcb = variantCb ? variantCb : mvrRemapCb.Get();
             context->VSSetConstantBuffers(13, 1, &rcb);
             simqvfr::nvapi::set_two_views(context, true);
-            D3D11_VIEWPORT two[2] = {cv[0], cv[0]};
+            D3D11_VIEWPORT two[3] = {cv[0], cv[0], cv[0]};
             two[1].TopLeftX = static_cast<float>(mvr_room_x());
             two[1].TopLeftY = 0;
             two[1].Width = static_cast<float>(pair_width());
             two[1].Height = static_cast<float>(focusH);
-            context->RSSetViewports(2, two);
-            const D3D11_RECT sc[2] = {
+            two[2] = two[1];  // the same pair transform; each focus view clipped to its own rectangle by its scissor
+            context->RSSetViewports(3, two);
+            D3D11_RECT sc[3] = {
                 {static_cast<LONG>(two[0].TopLeftX), static_cast<LONG>(two[0].TopLeftY),
-                 static_cast<LONG>(two[0].TopLeftX + two[0].Width), static_cast<LONG>(two[0].TopLeftY + two[0].Height)},
-                {static_cast<LONG>(two[1].TopLeftX), 0, static_cast<LONG>(two[1].TopLeftX + two[1].Width),
-                 static_cast<LONG>(two[1].Height)}};
-            context->RSSetScissorRects(2, sc);
+                 static_cast<LONG>(two[0].TopLeftX + two[0].Width), static_cast<LONG>(two[0].TopLeftY + two[0].Height)}};
+            mvr_focus_scissors(mvr_room_x(), sc + 1);
+            context->RSSetScissorRects(3, sc);
             if (dumpNow) {
                 static unsigned listed = 0;
                 if (listed++ < 400) {

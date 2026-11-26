@@ -39,6 +39,10 @@ struct SecondViewOptions {
     // bit): the remap is the constant buffer's first vector for even instances and its second for odd ones, each eye's
     // own (its focus view's projection). The shader must read SV_InstanceID (refused otherwise).
     bool remapByInstance = false;
+    // With remapByInstance: the mask for odd instances (the right eye), 0 = `mask` for both. ACC gives each focus view
+    // its own viewport (0x00020001 left, 0x00040001 right), so a scissor per view keeps an eye's geometry out of the
+    // other eye's focus view (2026-11-26: big cockpit meshes past their box spilled into the neighbour).
+    uint32_t maskOdd = 0;
 };
 
 struct SecondView {

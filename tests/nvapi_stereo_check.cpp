@@ -182,10 +182,13 @@ Result draw(ID3D11Device* device, ID3D11DeviceContext* context, const Variant& v
         return r;
     const float clear[4] = {0, 0, 0, 0};
     context->ClearRenderTargetView(rtv.Get(), clear);
-    const D3D11_VIEWPORT viewports[2] = {{0, 0, 128, 128, 0, 1}, {128, 0, 128, 128, 0, 1}};
+    // (mask 0x0004xxxx: view 1 to viewport 2, the right half; viewport 1 then a decoy over the left half)
+    const bool third = (v.mask >> 16) == 0x0004;
+    const D3D11_VIEWPORT viewports[3] = {{0, 0, 128, 128, 0, 1}, {third ? 0.0f : 128.0f, 0, 128, 128, 0, 1},
+                                         {128, 0, 128, 128, 0, 1}};
     const UINT stride = 16, offset = 0;
     context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
-    context->RSSetViewports(2, viewports);
+    context->RSSetViewports(third ? 3 : 2, viewports);
     context->RSSetState(raster.Get());
     context->IASetInputLayout(layout.Get());
     context->IASetVertexBuffers(0, 1, vb.GetAddressOf(), &stride, &offset);
@@ -898,6 +901,12 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     print(swapped, rs);
     check(rs.ok && view1_at(rs.half[0][0], 0, area0) && std::abs(rs.half[0][1].count - area0) <= area0 / 50,
           "the mask's halves route the views: swapped, view 1 left and view 0 right");
+    // ACC's right eye: view 1 to viewport 2 (a focus view's own viewport and scissor, 2026-11-26)
+    const Variant third = {"independent mask 0x00040001 (view 1 to viewport 2)", true, true, 0, 1, true, 0x00040001};
+    const Result r3 = draw(device.Get(), context.Get(), third);
+    print(third, r3);
+    check(r3.ok && std::abs(r3.half[0][0].count - area0) <= area0 / 50 && view1_at(r3.half[0][1], 128, area0),
+          "view 1 routed to viewport 2 by the mask's high bits (viewport 1 a decoy on the left)");
     const Result rl = draw(device.Get(), context.Get(), slices);
     print(slices, rl);
     check(rl.ok && std::abs(rl.half[0][0].count - area0) <= area0 / 50 && view1_at(rl.half[1][0], 0, area0),

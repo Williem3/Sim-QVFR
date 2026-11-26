@@ -239,6 +239,7 @@ float4 main(In i) : SV_Position { return i.p + float4(Shift.x * (float)(i.id & 1
     const std::vector<uint8_t> original = compile(kEyes, "vs_5_0");
     dxbc::SecondViewOptions o;
     o.remapByInstance = true;
+    o.maskOdd = 0x00040001;  // the right eye's view 1 to viewport 2 (ACC)
     const dxbc::SecondView sv = original.empty() ? dxbc::SecondView{} : dxbc::add_second_view(original.data(), original.size(), o);
     char what[200];
     std::snprintf(what, sizeof(what), "remap by instance: converted (SV_InstanceID v%u)%s%s", sv.instanceRegister,
@@ -303,7 +304,7 @@ float4 main(In i) : SV_Position { return i.p + float4(Shift.x * (float)(i.id & 1
         check(false, "remap by instance: read back");
         return;
     }
-    bool posOk = true, rightOk = true;
+    bool posOk = true, rightOk = true, maskOk = true;
     float sample[4] = {};
     for (UINT inst = 0; inst < kInstances; ++inst)
         for (int v = 0; v < 3; ++v) {
@@ -311,6 +312,9 @@ float4 main(In i) : SV_Position { return i.p + float4(Shift.x * (float)(i.id & 1
             float pos[4], right[4];
             std::memcpy(pos, row, 16);
             std::memcpy(right, row + 16, 16);
+            uint32_t mask = 0;
+            std::memcpy(&mask, row + 32, 4);
+            maskOk = maskOk && mask == ((inst & 1) ? 0x00040001u : 0x00020001u);
             const float want[4] = {points[v][0] + shift[0] * static_cast<float>(inst & 1),
                                    points[v][1] + shift[1] * static_cast<float>(inst >> 1), points[v][2], points[v][3]};
             const float* r = remap + 4 * (inst & 1);
@@ -327,6 +331,7 @@ float4 main(In i) : SV_Position { return i.p + float4(Shift.x * (float)(i.id & 1
     std::snprintf(what, sizeof(what), "remap by instance: NV_XYZW_RIGHT from cb13[instance & 1] (instance 3: %.4f %.4f %.4f %.4f)",
                   sample[0], sample[1], sample[2], sample[3]);
     check(rightOk, what);
+    check(maskOk, "remap by instance: NV_VIEWPORT_MASK by eye (even 0x00020001, odd 0x00040001)");
 }
 
 // ---- add_instanced_view: the vendor-neutral two views (instancing and SV_ViewportArrayIndex) ----
