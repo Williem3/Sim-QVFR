@@ -149,6 +149,64 @@ Layout on disk:
 - `games/<id>/`: user data that no update touches. It holds `sim-qvfr-<id>.ini` and `logs/`.
 - `sim-qvfr.ini`: global keys only.
 
+## ABI 1 review before the freeze (2026-11-26; not frozen: Willie decides)
+
+What in the mod interface (`mod_api.h`'s `SqvfrHost` and `SqvfrMod`, `mod.hpp`, `mod.json`, `settings.json`) looks
+wrong, awkward or risky to keep forever, each with a recommendation. Breaking changes are cheap now (only Sim-QVFR's
+own five mods and the SDK examples use ABI 1) and expensive after the freeze (`SQVFR_ABI_VERSION` 2 and every
+community mod rebuilt).
+
+1. **`SqvfrD3D11Observers` has no `size`.** It can't grow, which is why rF2 needed `SqvfrD3D11ObserversMore` and
+   `d3d11_hooks_install_more`. Recommend: before the freeze, give it a leading `size`, fold `resolve`, `resolved`
+   and `other_targets` into it, and keep one `d3d11_hooks_install`. Every struct passed by pointer should start with
+   its size (as `SqvfrFocusImagesStart` does); `SqvfrQvfrStart`, `SqvfrLayout`, `SqvfrViews4Frame`, `SqvfrView`,
+   `SqvfrLiveView`, `SqvfrDlssSettings` and `SqvfrNrSettings` don't either.
+2. **Game patching services in the host table.** `hook`, `unhook`, `code_matches`, `code_write`, `code_redirect`,
+   `vtable_slot`, `vtable_slot_replace`, `readable`, `module_base` and `hook_*` let any mod patch a game's code, which
+   AGENTS.md forbids for community mods (and which anti-cheats look for). Recommend: the core gives them to
+   first-party mods only (null in a third-party mod's copy of the table), so the rule is enforced, not just written.
+   Revisit if a community game truly needs one.
+3. **First-party and diagnostic internals in the public table.** `aftermath_*`, `pass_census_*`,
+   `probe_set_observer`, `d3d11_capture_armed`, `frame_part_add`, `note_scene_frame`, `stock_wanted` /
+   `set_stock_active`, `eye_off`, `car_lighting_bits`, and the YEBIS / final-blit counters of
+   `multi_view_shaders_count` name LMU's and ACE's internals. Freezing them makes them promises forever. Recommend: a
+   small, documented public core (logs, settings, paths, D3D11 hooks, multi-view shaders, NVIDIA multi-view, GPU load)
+   plus an extension lookup, `const void* (*extension)(const char* name, uint32_t version)`, for everything else: a
+   first-party mod asks for "sqvfr.aftermath" v1 and gets null when it's gone, with no ABI break.
+4. **Game-specific entries in `SqvfrMod`.** `qvfr_set_focus_corridor` (road focus), `qvfr_set_object_detail`,
+   `qvfr_car_light_costs`, `qvfr_copies_layout` (ACC's gates), `qvfr_game_image`, `qvfr_upscaler`, the regulator
+   entries (rF2) and DLSS-NR's 20-field settings are one game's features. Recommend: the same: keep the generic QVFR
+   entries in the table, and move one-game features behind the extension lookup in the other direction (the mod's
+   `extension(name)`), so the core asks a mod for "sqvfr.road_focus" instead of carrying an entry for it.
+5. **Mods re-implement the core's layout maths.** The demo mod copies `views4_rect_eye_columns` to find where its
+   views go, and `SqvfrLayout` exposes engine internals (`layerFloor`, `secondViewRoom`, `secondViewBeside`,
+   `sharedColumnWidth`) to do it. Recommend: a host entry `view_rect(view, targetWidth, targetHeight, out)` (and the
+   focus box's tangents per eye, `focus_tangents(eye, out[4])`), and trim `SqvfrLayout` to what a mod can't get that
+   way. Then a layout change in the core never silently breaks a mod.
+6. **Two string encodings.** Paths come as `wchar_t*` (UTF-16), names and logs as `char*` (UTF-8). Workable, but
+   say it in the header per field. Recommend: keep, and document "UTF-16 paths, UTF-8 everything else" in
+   `mod_api.h`'s preamble.
+7. **Answers and booleans.** Some entries return a query (`int32_t`, below 0 = the core's default), some 0/1
+   (`qvfr_start`, `qvfr_take_frame`), some `bool`-like `int32_t` arguments. Recommend: keep (it works), and mark every
+   entry in the header as "(query)", "(0/1)" or "(void)" so authors don't guess. `mod.hpp` already hides it.
+8. **Threads and lifetimes aren't per entry.** AGENTS.md says "the game's threads"; the header doesn't say which entry
+   runs on which thread, or how long a returned pointer must live (`qvfr_upscaler`'s badge, `focus_images`' table).
+   Recommend: one line per entry in `mod_api.h` (thread, may block or not, pointer lifetime) before the freeze.
+9. **One mod per game, one game per process.** The fail-soft guard and the host callbacks assume one mod in a process
+   (`current_guard`). Fine today; recommend writing it down as a rule of ABI 1, so a future "two mods in one game"
+   (an add-on mod beside a game mod) is a planned ABI 2 change, not a surprise.
+10. **`mod.json`.** Recommend: add `"schema": 1` (as settings.json's own version) so the launcher can refuse a newer
+    manifest cleanly; keep the `games[].id` rule (a-z, 0-9, `_`, `-`) and the reserved first-party ids; consider
+    `games[].minNightly` (the oldest Sim-QVFR it needs), since `abi` alone can't say "needs the slider settings".
+11. **`settings.json`.** Values are text in `[mod_<id>]` (sliders on their step). Recommend: keep; add a `"schema": 1`
+    as above; reserve the type names `text` and `key` (a hotkey) for later instead of inventing new ones.
+12. **The freeze rule itself.** Recommend writing it into `mod_api.h`: tables and sized structs only grow at the end;
+    an entry is never removed or reordered (a retired one stays, the core never calling it); a changed meaning is a
+    new entry; `SQVFR_ABI_VERSION` 2 only for what can't be done by appending.
+
+Suggested order: items 1, 2, 3 and 5 are the breaking ones and should land before the freeze; 6 to 12 are
+documentation and can land any time.
+
 ## Phases
 
 Each phase leaves the app working.
