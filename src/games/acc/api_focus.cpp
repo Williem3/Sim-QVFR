@@ -60,13 +60,45 @@ std::atomic<uint64_t> frame{0};
 // CPU: every observer's time on the game's render thread (the CPU copies of its buffers, the decisions, our work).
 enum GpuSection {
     kGpuPrepass, kGpuBase, kGpuVelocity, kGpuTranslucent, kGpuEyeDraw, kGpuEyeMask, kGpuEyeTrace, kGpuEyeDispatch,
-    kGpuHzb, kGpuClear, kGpuFog, kGpuDlaa, kGpuVirtualCopy, kGpuTone, kGpuPaste, kGpuBatch, kGpuSections
+    kGpuHzb, kGpuClear, kGpuFog, kGpuDlaa, kGpuVirtualCopy, kGpuTone, kGpuPaste, kGpuBatch, kGpuGameDraw,
+    kGpuGameDispatch, kGpuGameClear, kGpuSections
 };
 const char* const kGpuSectionName[kGpuSections] = {
     "prepass", "base pass", "velocity", "translucency", "per-eye draws", "shadow masks", "reflections (traced)",
     "per-eye dispatches", "HZB", "twin clears", "fog volumes", "DLAA", "colour copy", "tone mapping", "paste",
-    "two-eye draws (batched)"};
+    "two-eye draws (batched)", "ACC's draws", "ACC's dispatches", "ACC's clears"};
 simqvfr::D3D11SectionTimer gpuTimer;
+// ACC's own work timed (acc_api_gpu_game, sampled frames only): what R2's room made larger (2026-11-26 run 19:19: the
+// GPU 14-18 ms a frame against ~13.5 before it). A clear is timed from its observer to the next observed call.
+bool gamePieceOpen = false;
+void end_game_piece(ID3D11DeviceContext* c) {
+    if (!gamePieceOpen)
+        return;
+    gamePieceOpen = false;
+    gpuTimer.end(c);
+}
+std::string target_label(ID3D11View* v) {
+    if (!v)
+        return "no target";
+    ComPtr<ID3D11Resource> r;
+    v->GetResource(&r);
+    D3D11_RESOURCE_DIMENSION dim{};
+    if (r)
+        r->GetType(&dim);
+    if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+        return "not 2D";
+    D3D11_TEXTURE2D_DESC d{};
+    static_cast<ID3D11Texture2D*>(r.Get())->GetDesc(&d);
+    char t[64];
+    std::snprintf(t, sizeof(t), "%ux%u f%d", d.Width, d.Height, static_cast<int>(d.Format));
+    return t;
+}
+void begin_game_piece(ID3D11DeviceContext* c, int section, const std::string& label) {
+    if (!config.gpuGame || !gpuTimer.sampling() || gamePieceOpen)
+        return;
+    gpuTimer.begin(c, section, label);
+    gamePieceOpen = true;
+}
 double windowObserverMs = 0, windowMapMs = 0, windowEyeCpuMs = 0, windowToneCpuMs = 0;
 uint64_t windowObserverCalls = 0;
 // Per A/B group (0: the focus views on, 1: off), frames that count (no gate, no census): the render thread's time in
@@ -1207,6 +1239,13 @@ void on_clear_depth(ID3D11DeviceContext*, ID3D11DepthStencilView* dsv, UINT flag
     std::lock_guard guard(mutex);
     ObserverClock clock(windowObserverMs);
     new_frame_if_needed();
+    struct BeginAtEnd {
+        ID3D11DepthStencilView* v;
+        ~BeginAtEnd() {
+            if (config.gpuGame && gpuTimer.sampling())
+                begin_game_piece(context1.Get(), kGpuGameClear, "depth " + target_label(v));
+        }
+    } beginAtEnd{dsv};
     flush_batch(2);
     if (frame_ab_off())
         return;
@@ -1224,6 +1263,13 @@ void on_clear_target(ID3D11DeviceContext*, ID3D11RenderTargetView* rtv, const FL
     std::lock_guard guard(mutex);
     ObserverClock clock(windowObserverMs);
     new_frame_if_needed();
+    struct BeginAtEnd {
+        ID3D11RenderTargetView* v;
+        ~BeginAtEnd() {
+            if (config.gpuGame && gpuTimer.sampling())
+                begin_game_piece(context1.Get(), kGpuGameClear, "colour " + target_label(v));
+        }
+    } beginAtEnd{rtv};
     flush_batch(2);
     if (frame_ab_off())
         return;
@@ -6937,6 +6983,7 @@ void light_gate_if_due(ID3D11View* output) {
 
 
 void new_frame_if_needed() {
+    end_game_piece(context1.Get());
     const uint64_t f = frame.load(std::memory_order_relaxed);
     if (fs.frame == f)
         return;
@@ -7510,6 +7557,7 @@ void on_targets(ID3D11DeviceContext*, UINT count, ID3D11RenderTargetView* const*
     if (periphery_dlaa_in_eval())
         return;  // NGX's own calls inside ACC's DLSS
     std::lock_guard guard(mutex);
+    end_game_piece(context1.Get());
     if (!batch.draws)
         return;
     bool same = dsv == batch.dsv;
@@ -7898,6 +7946,21 @@ void on_draw_before(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT insta
         ++gamePairDrawsNow;
     ObserverClock cutClock(cutHookMs);
     new_frame_if_needed();
+    if (config.gpuGame && gpuTimer.sampling()) {
+        ID3D11RenderTargetView* rt = nullptr;
+        ID3D11DepthStencilView* ds = nullptr;
+        context->OMGetRenderTargets(1, &rt, &ds);
+        D3D11_VIEWPORT v{};
+        UINT one = 1;
+        context->RSGetViewports(&one, &v);
+        char t[96];
+        std::snprintf(t, sizeof(t), "vp %gx%g at %g, %s", v.Width, v.Height, v.TopLeftX, cut_now() ? "cut on" : "no cut");
+        begin_game_piece(context, kGpuGameDraw, std::string(t) + ", " + (rt ? target_label(rt) : "depth " + target_label(ds)));
+        if (rt)
+            rt->Release();
+        if (ds)
+            ds->Release();
+    }
     if (trace_frame())
         cutNote = "cut no (off now)";
     if (!cut_now())
@@ -8013,6 +8076,10 @@ void restore_cut(ID3D11DeviceContext* context) {
 }
 
 void on_draw_after_cut(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT, UINT) {
+    if (gamePieceOpen) {
+        std::lock_guard guard(mutex);
+        end_game_piece(context);
+    }
     if (!cutSaved.active && !fastCut.active)
         return;
     std::lock_guard guard(mutex);
@@ -8033,6 +8100,11 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
         return false;
     std::lock_guard guard(mutex);
     ObserverClock cutClock(cutHookMs);
+    if (config.gpuGame && gpuTimer.sampling()) {
+        char t[64];
+        std::snprintf(t, sizeof(t), "%ux%ux%u groups, %s", x, y, z, cut_now() ? "cut on" : "no cut");
+        begin_game_piece(context, kGpuGameDispatch, t);
+    }
     if (!cut_now())
         return false;
     {
@@ -8139,6 +8211,10 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
 }
 
 void on_dispatch_after_cut(ID3D11DeviceContext* context) {
+    if (gamePieceOpen) {
+        std::lock_guard guard(mutex);
+        end_game_piece(context);
+    }
     if (!cutSaved.active)
         return;
     std::lock_guard guard(mutex);
@@ -8990,6 +9066,7 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     c.gateEvery = std::max(1u, static_cast<unsigned>(GetPrivateProfileIntW(L"experiment", L"acc_api_gate_every", 90, ini)));
     c.gateSamples = GetPrivateProfileIntW(L"experiment", L"acc_api_gate_samples", 8, ini);
     c.gpuTimingEvery = GetPrivateProfileIntW(L"experiment", L"acc_api_gpu_timing", 8, ini);
+    c.gpuGame = GetPrivateProfileIntW(L"experiment", L"acc_api_gpu_game", 0, ini) != 0;
     c.gateImages = GetPrivateProfileIntW(L"experiment", L"acc_api_gate_images", 0, ini) != 0;
     c.batch = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_batch", 1, ini) != 0;
     c.abFrames = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_ab", 0, ini);
@@ -9067,6 +9144,10 @@ void api_focus_frame_end() {
         return;
     hooks::rescan();
     std::lock_guard guard(mutex);
+    {
+        hooks::Bypass through;
+        end_game_piece(context1.Get());  // (a clear's piece ends before the layer's own work at the frame's end)
+    }
     if constexpr (simqvfr::kDevBuild) {
         const double now = qpc_ms();
         FrameNote& n = frameNotes[frameNoteCount++ % 240];
@@ -9298,7 +9379,7 @@ void api_focus_frame_end() {
                               r.sampled, r.frames, r.periodMs, r.periodSampledMs, ours, parts.c_str(),
                               r.capped > 0 ? "; some pieces not timed (out of queries)" : "");
                 std::string top;
-                for (size_t i = 0; i < r.labels.size() && i < 12; ++i) {
+                for (size_t i = 0; i < r.labels.size() && i < (config.gpuGame ? 40u : 12u); ++i) {
                     const auto& l = r.labels[i];
                     if (l.ms < 0.005)
                         break;

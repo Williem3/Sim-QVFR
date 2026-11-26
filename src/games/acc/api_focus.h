@@ -152,6 +152,7 @@ struct ApiFocusConfig {
     unsigned gateFirst = 300, gateEvery = 90, gateSamples = 8;
     bool gateImages = false;  // diagnostics: the gates save images to logs\captures (acc_api_gate_images; off: numbers only)
     unsigned gpuTimingEvery = 8;
+    bool gpuGame = false;  // diagnostics: ACC's own draws, dispatches and clears timed too, by size (acc_api_gpu_game)
     bool batch = true;        // step 8: the two-eye re-issues recorded and executed once per pass (acc_api_focus_batch)
     unsigned abFrames = 0;    // step 8 diagnostics: from frame 1200, the focus views' work off and on every this many frames
                               // (acc_api_focus_ab; 0: never off): GPU, CPU and frame time of each, in one session
