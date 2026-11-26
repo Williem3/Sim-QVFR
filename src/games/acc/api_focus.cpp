@@ -117,6 +117,21 @@ const char* const kAbGroupName[kAbGroups] = {"ON", "without the scene draws", "w
                                              "interleaved (the two-eye draws not batched)"};
 void flush_batch(int why);               // the batched two-eye draws executed (why: kFlushWhy)
 bool postPhase = false;                  // ACC's post chain's twins swapped in (swap_phase)
+// MVR stage 2: the focus views' prepass and base pass come from the room (ACC's draws with their focus views, the rest
+// redrawn into the room), copied into the twins after them; roomPhase: a redraw into the room (its Views' rectangles
+// in the room, the game's own targets and buffer size).
+bool roomPhase = false;
+int mvr_room_x();
+bool mvrOn = false;
+bool mvrActive = false;   // this frame (taken from mvrOn at its start: Ctrl+Alt+M flips mvrOn)
+bool drawWasMvr = false;  // the draw being observed was drawn with its focus views (its redraw not needed)
+bool mvrRoomDirty = false;
+std::vector<ComPtr<ID3D11RenderTargetView>> roomCleared;  // targets whose room was cleared this frame
+std::vector<ComPtr<ID3D11View>> roomTargets;               // the game's target views the room was drawn into this frame
+uint64_t gbTargetsSerial = 1, roomTargetsSerial = 0, roomInputsSerial = 0;
+std::vector<ComPtr<ID3D11Resource>> roomInputs;            // twins copied into the room this frame (DBuffer)
+ComPtr<ID3D11Resource> roomDepth;
+void room_to_twins();
 UINT gbRtCount = 0;  // the game's bound targets (on_targets): which pass a two-eye draw is
 bool gbDsv = false;
 ComPtr<ID3D11Resource> mvrBaseTarget, mvrDepthTarget;  // what the MVR base pass drew into this frame (the dump)
@@ -741,10 +756,10 @@ EyeFocus* focus_for(const std::vector<float>& f) {
 
 int gap_now();
 int pair_width() { return 2 * focusW + kGap; }
-int pair_buffer_width() { return cutPhase ? cut_buffer_dim(0) : pair_width() + kGap; }  // UE's eye targets are 2 px wider than their viewport
+int pair_buffer_width() { return cutPhase || roomPhase ? cut_buffer_dim(0) : pair_width() + kGap; }  // UE's eye targets are 2 px wider than their viewport
 // UE's targets are their views' extent rounded up to 16 (2781 -> 2784); the focus pair's the same (1251 -> 1264), so
 // the half-size targets (UE's 3464x1392) halve exactly too.
-int pair_buffer_height() { return cutPhase ? cut_buffer_dim(1) : (focusH + 15) / 16 * 16; }
+int pair_buffer_height() { return cutPhase || roomPhase ? cut_buffer_dim(1) : (focusH + 15) / 16 * 16; }
 
 // ---- Focus twins of the View buffers -------------------------------------------------------------------------------
 
@@ -919,7 +934,7 @@ ID3D11Buffer* twin_view(ID3D11Buffer* b) {
     fv::Params p;
     p.now = cutPhase ? simqvfr::ClipRemap{} : ef->now;  // the cut keeps the eye's projection (only its pixels change)
     p.prev = cutPhase ? simqvfr::ClipRemap{} : ef->prev;
-    p.rectMin[0] = static_cast<float>(e == 0 ? 0 : focusW + gap_now());
+    p.rectMin[0] = static_cast<float>((e == 0 ? 0 : focusW + gap_now()) + (roomPhase ? mvr_room_x() : 0));
     p.rectMin[1] = 0;
     p.size[0] = static_cast<float>(focusW);
     p.size[1] = static_cast<float>(focusH);
@@ -2954,6 +2969,8 @@ void on_dispatch(ID3D11DeviceContext* c, UINT x, UINT y, UINT z) {
     ObserverClock clock(windowObserverMs);
     new_frame_if_needed();
     room_post_geometry();
+    if (mvrActive)
+        room_to_twins();
     flush_batch(3);
     if (fs.abOff)
         return;
@@ -7157,6 +7174,16 @@ void new_frame_if_needed() {
     flush_batch(5);
     leave_post_phase();  // the scene's twins again
     room_pre_geometry();
+    if (mvrActive)
+        room_to_twins();  // (a frame that ended inside MVR's passes)
+    mvrActive = mvrOn;
+    roomCleared.clear();
+    roomTargets.clear();
+    roomTargetsSerial = roomInputsSerial = 0;
+    roomInputs.clear();
+    roomDepth.Reset();
+    mvrRoomDirty = false;
+    drawWasMvr = false;
     if (!dumpNow) {
         mvrDumped = false;
         mvrBaseTarget.Reset();
@@ -7734,6 +7761,7 @@ void on_targets(ID3D11DeviceContext*, UINT count, ID3D11RenderTargetView* const*
     for (UINT i = 0; rtvs && i < count; ++i)
         gbRtCount += rtvs[i] ? 1 : 0;
     gbDsv = dsv != nullptr;
+    ++gbTargetsSerial;
     if (!batch.draws)
         return;
     bool same = dsv == batch.dsv;
@@ -7979,7 +8007,6 @@ void note_last_output_bound() {
 // two views route to viewport 1, the focus pair laid out in the room beside the cut eyes (the room: option B).
 // Stage 1 draws it beside the focus views' redraws (which still feed the focus views), so one run compares the two
 // (Ctrl+Alt+D dumps both); [experiment] acc_mvr=1, development switch Ctrl+Alt+M.
-bool mvrOn = false;
 bool mvrTried = false, mvrReady = false;
 ComPtr<ID3D11Buffer> mvrRemapCb;
 std::unordered_map<ID3D11VertexShader*, ComPtr<ID3D11VertexShader>> mvrTwins;  // null: none can be made
@@ -8066,6 +8093,246 @@ void mvr_remap_update() {
         simqvfr::logf("acc api focus: MVR: remaps (p %.5f, pf %.5f): left %g %g %g %g, right %g %g %g %g; room at x %d, "
                       "focus pair %dx%d", p, pf, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], mvr_room_x(), pair_width(),
                       focusH);
+}
+
+// ---- MVR stage 2: the room feeds the focus views ----
+PhaseSet roomSet;
+unsigned long long roomRedraws = 0, roomCopies = 0, roomInputCopies = 0, roomDepthCopies = 0;
+ComPtr<ID3D11VertexShader> roomCopyVs;
+ComPtr<ID3D11PixelShader> roomDepthPs, roomStencilPs;
+ComPtr<ID3D11Buffer> roomCopyCb;
+ComPtr<ID3D11DepthStencilState> roomDepthState, roomStencilState[8];
+ComPtr<ID3D11RasterizerState> roomRaster;
+ComPtr<ID3D11BlendState> roomNoColour;
+
+void enter_room() {
+    roomSet.w = focusW;
+    roomSet.h = focusH;
+    swap_set(roomSet, false);
+    focusW = roomSet.w;  // (the same sizes: the room's own caches only)
+    focusH = roomSet.h;
+    roomPhase = true;
+}
+void leave_room() {
+    if (!roomPhase)
+        return;
+    const int w = focusW, h = focusH;
+    swap_set(roomSet, false);
+    focusW = w;
+    focusH = h;
+    roomPhase = false;
+}
+D3D11_RECT room_rect() {
+    return {mvr_room_x(), 0, mvr_room_x() + pair_width(), focusH};
+}
+// The room of a target cleared once a frame (what MVR draws there is all it holds).
+void room_clear(ID3D11RenderTargetView* rtv) {
+    if (!rtv)
+        return;
+    for (const auto& c : roomCleared)
+        if (c.Get() == rtv)
+            return;
+    roomCleared.emplace_back(rtv);
+    const FLOAT zero[4] = {};
+    const D3D11_RECT r = room_rect();
+    context1->ClearView(rtv, zero, &r, 1);
+}
+void room_note_target(ID3D11View* v) {
+    if (!v)
+        return;
+    for (const auto& t : roomTargets)
+        if (t.Get() == v)
+            return;
+    roomTargets.emplace_back(v);
+}
+bool depth_format(DXGI_FORMAT f) {
+    return f == DXGI_FORMAT_R32G8X24_TYPELESS || f == DXGI_FORMAT_D32_FLOAT_S8X24_UINT || f == DXGI_FORMAT_R24G8_TYPELESS ||
+           f == DXGI_FORMAT_D24_UNORM_S8_UINT || f == DXGI_FORMAT_R32_TYPELESS || f == DXGI_FORMAT_D32_FLOAT ||
+           f == DXGI_FORMAT_R16_TYPELESS || f == DXGI_FORMAT_D16_UNORM;
+}
+// The pass's inputs that have twins (screen-space, the per-eye passes' products: UE's DBuffer) copied into the room,
+// once a frame: the base pass reads them at its pixel, which for view 1 lies in the room.
+void room_inputs(ID3D11ShaderResourceView* const* srvs, int n) {
+    for (int i = 0; i < n; ++i) {
+        if (!srvs[i])
+            continue;
+        ComPtr<ID3D11Resource> r;
+        srvs[i]->GetResource(&r);
+        bool done = false;
+        for (const auto& c : roomInputs)
+            done = done || c.Get() == r.Get();
+        if (done)
+            continue;
+        roomInputs.push_back(r);
+        const auto it = twinTextures.find(r.Get());
+        if (it == twinTextures.end() || !it->second.texture || mipTwinEye.count(r.Get()))
+            continue;
+        D3D11_TEXTURE2D_DESC gd{};
+        static_cast<ID3D11Texture2D*>(r.Get())->GetDesc(&gd);
+        if (depth_format(gd.Format) || gd.SampleDesc.Count > 1 || std::fabs(gd.Width - eyeBuffer[0]) > 0.5f)
+            continue;
+        const D3D11_BOX box = {0, 0, 0, static_cast<UINT>(pair_width()), static_cast<UINT>(focusH), 1};
+        hooks::Bypass through;
+        context1->CopySubresourceRegion(r.Get(), 0, static_cast<UINT>(mvr_room_x()), 0, 0, it->second.texture.Get(), 0, &box);
+        ++roomInputCopies;
+    }
+}
+
+bool room_copy_shaders() {
+    if (roomCopyVs)
+        return true;
+    static const char kVs[] = "float4 main(uint id : SV_VertexID) : SV_Position { float2 p = float2((id << 1) & 2, id & 2); "
+                              "return float4(p * float2(2, -2) + float2(-1, 1), 0, 1); }";
+    static const char kDepth[] = R"(
+Texture2D<float> Depth : register(t0);
+cbuffer P : register(b0) { int4 Offset; };
+float main(float4 pos : SV_Position) : SV_Depth { return Depth.Load(int3((int2)pos.xy + Offset.xy, 0)); }
+)";
+    static const char kStencil[] = R"(
+Texture2D<uint2> Stencil : register(t0);
+cbuffer P : register(b0) { int4 Offset; };
+void main(float4 pos : SV_Position) { if ((Stencil.Load(int3((int2)pos.xy + Offset.xy, 0)).y & (uint)Offset.z) == 0) discard; }
+)";
+    ComPtr<ID3DBlob> v, d, st, err;
+    if (FAILED(D3DCompile(kVs, sizeof(kVs) - 1, "room_vs", nullptr, nullptr, "main", "vs_5_0", 0, 0, &v, &err)) ||
+        FAILED(D3DCompile(kDepth, sizeof(kDepth) - 1, "room_depth", nullptr, nullptr, "main", "ps_5_0", 0, 0, &d, &err)) ||
+        FAILED(D3DCompile(kStencil, sizeof(kStencil) - 1, "room_stencil", nullptr, nullptr, "main", "ps_5_0", 0, 0, &st, &err)) ||
+        FAILED(device->CreateVertexShader(v->GetBufferPointer(), v->GetBufferSize(), nullptr, &roomCopyVs)) ||
+        FAILED(device->CreatePixelShader(d->GetBufferPointer(), d->GetBufferSize(), nullptr, &roomDepthPs)) ||
+        FAILED(device->CreatePixelShader(st->GetBufferPointer(), st->GetBufferSize(), nullptr, &roomStencilPs))) {
+        roomCopyVs.Reset();
+        return false;
+    }
+    const D3D11_BUFFER_DESC bd = {16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    device->CreateBuffer(&bd, nullptr, &roomCopyCb);
+    D3D11_DEPTH_STENCIL_DESC dd{};
+    dd.DepthEnable = TRUE;
+    dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    dd.DepthFunc = D3D11_COMPARISON_ALWAYS;
+    device->CreateDepthStencilState(&dd, &roomDepthState);
+    for (int b = 0; b < 8; ++b) {
+        D3D11_DEPTH_STENCIL_DESC sd{};
+        sd.DepthEnable = FALSE;
+        sd.StencilEnable = TRUE;
+        sd.StencilReadMask = 0xff;
+        sd.StencilWriteMask = static_cast<UINT8>(1u << b);
+        sd.FrontFace = {D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_REPLACE, D3D11_COMPARISON_ALWAYS};
+        sd.BackFace = sd.FrontFace;
+        device->CreateDepthStencilState(&sd, &roomStencilState[b]);
+    }
+    D3D11_RASTERIZER_DESC rd{};
+    rd.FillMode = D3D11_FILL_SOLID;
+    rd.CullMode = D3D11_CULL_NONE;
+    rd.DepthClipEnable = FALSE;
+    device->CreateRasterizerState(&rd, &roomRaster);
+    D3D11_BLEND_DESC bl{};
+    bl.RenderTarget[0].RenderTargetWriteMask = 0;
+    device->CreateBlendState(&bl, &roomNoColour);
+    return true;
+}
+
+// The room's depth and stencil into the depth twin (CopySubresourceRegion can't take a region of a depth texture).
+void room_copy_depth(ID3D11Resource* game, ID3D11DepthStencilView* twinDsv) {
+    if (!twinDsv || !room_copy_shaders())
+        return;
+    D3D11_TEXTURE2D_DESC gd{};
+    static_cast<ID3D11Texture2D*>(game)->GetDesc(&gd);
+    DXGI_FORMAT depthView = DXGI_FORMAT_UNKNOWN, stencilView = DXGI_FORMAT_UNKNOWN;
+    if (gd.Format == DXGI_FORMAT_R32G8X24_TYPELESS) {
+        depthView = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        stencilView = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+    } else if (gd.Format == DXGI_FORMAT_R24G8_TYPELESS) {
+        depthView = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        stencilView = DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+    } else if (gd.Format == DXGI_FORMAT_R32_TYPELESS) {
+        depthView = DXGI_FORMAT_R32_FLOAT;
+    }
+    if (depthView == DXGI_FORMAT_UNKNOWN || !(gd.BindFlags & D3D11_BIND_SHADER_RESOURCE))
+        return;
+    static std::unordered_map<ID3D11Resource*, std::pair<ComPtr<ID3D11ShaderResourceView>, ComPtr<ID3D11ShaderResourceView>>> views;
+    auto& vv = views[game];
+    if (!vv.first) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.Format = depthView;
+        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sd.Texture2D.MipLevels = 1;
+        device->CreateShaderResourceView(game, &sd, &vv.first);
+        if (stencilView != DXGI_FORMAT_UNKNOWN) {
+            sd.Format = stencilView;
+            device->CreateShaderResourceView(game, &sd, &vv.second);
+        }
+    }
+    if (!vv.first)
+        return;
+    hooks::Bypass through;
+    simqvfr::StateGuard guard(context1.Get());
+    ID3D11RenderTargetView* noRt[1] = {};
+    ID3D11ShaderResourceView* none[1] = {};
+    context1->PSSetShaderResources(0, 1, none);  // (the game's depth may be bound as an input: not as both)
+    context1->OMSetRenderTargets(0, noRt, twinDsv);
+    const D3D11_VIEWPORT vp = {0, 0, static_cast<float>(pair_width()), static_cast<float>(focusH), 0, 1};
+    context1->RSSetViewports(1, &vp);
+    const D3D11_RECT sc = {0, 0, pair_width(), focusH};
+    context1->RSSetScissorRects(1, &sc);
+    context1->RSSetState(roomRaster.Get());
+    context1->OMSetBlendState(roomNoColour.Get(), nullptr, 0xffffffff);
+    context1->IASetInputLayout(nullptr);
+    context1->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context1->VSSetShader(roomCopyVs.Get(), nullptr, 0);
+    context1->GSSetShader(nullptr, nullptr, 0);
+    context1->HSSetShader(nullptr, nullptr, 0);
+    context1->DSSetShader(nullptr, nullptr, 0);
+    ID3D11Buffer* cb = roomCopyCb.Get();
+    context1->PSSetConstantBuffers(0, 1, &cb);
+    int prm[4] = {mvr_room_x(), 0, 0, 0};
+    context1->UpdateSubresource(roomCopyCb.Get(), 0, nullptr, prm, 0, 0);
+    ID3D11ShaderResourceView* dsrv = vv.first.Get();
+    context1->PSSetShaderResources(0, 1, &dsrv);
+    context1->PSSetShader(roomDepthPs.Get(), nullptr, 0);
+    context1->OMSetDepthStencilState(roomDepthState.Get(), 0);
+    context1->Draw(3, 0);
+    if (vv.second) {
+        context1->ClearDepthStencilView(twinDsv, D3D11_CLEAR_STENCIL, 0, 0);
+        ID3D11ShaderResourceView* ssrv = vv.second.Get();
+        context1->PSSetShaderResources(0, 1, &ssrv);
+        context1->PSSetShader(roomStencilPs.Get(), nullptr, 0);
+        for (int b = 0; b < 8; ++b) {
+            prm[2] = 1 << b;
+            context1->UpdateSubresource(roomCopyCb.Get(), 0, nullptr, prm, 0, 0);
+            context1->OMSetDepthStencilState(roomStencilState[b].Get(), 0xff);
+            context1->Draw(3, 0);
+        }
+    }
+    context1->PSSetShaderResources(0, 1, none);
+    ++roomDepthCopies;
+}
+
+// After MVR's passes, before anything of the focus views reads them: the room into the twins.
+void room_to_twins() {
+    if (!mvrRoomDirty)
+        return;
+    mvrRoomDirty = false;
+    flush_batch(4);  // the room's own redraws first
+    const D3D11_BOX box = {static_cast<UINT>(mvr_room_x()), 0, 0, static_cast<UINT>(mvr_room_x() + pair_width()),
+                           static_cast<UINT>(focusH), 1};
+    for (const auto& v : roomTargets) {
+        ComPtr<ID3D11Resource> r;
+        v->GetResource(&r);
+        ComPtr<ID3D11DepthStencilView> dsv;
+        if (SUCCEEDED(v.As(&dsv))) {  // its twin (made now if the focus views' redraws never needed it)
+            room_copy_depth(r.Get(), twin_dsv(dsv.Get()));
+            continue;
+        }
+        ComPtr<ID3D11RenderTargetView> rtv;
+        if (FAILED(v.As(&rtv)) || !twin_rtv(rtv.Get()))
+            continue;
+        const auto it = twinTextures.find(r.Get());
+        if (it == twinTextures.end() || !it->second.texture)
+            continue;
+        hooks::Bypass through;
+        context1->CopySubresourceRegion(it->second.texture.Get(), 0, 0, 0, 0, r.Get(), 0, &box);
+        ++roomCopies;
+    }
 }
 
 // The cut from the bindings the game made: true when this draw was cut (fastCut holds what to put back).
@@ -8201,13 +8468,34 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
         cv[i] = cut_viewport(vps[i], pair ? -1 : e, level);
     // MVR: a two-eye prepass or base pass draw with its focus views, into the room (viewport 1)
     const bool mvrKind = pair && level == 0 && gbDsv && (gbRtCount == 0 || gbRtCount >= 3);
-    if (mvrOn && mvrKind && roomScale > 1.001 && focusW > 16 && gb.nVp == 1 && mvr_ready()) {
+    if (mvrActive && mvrKind && roomScale > 1.001 && focusW > 16 && gb.nVp == 1 && mvr_ready()) {
         ComPtr<ID3D11VertexShader> vs;
         context->VSGetShader(&vs, nullptr, nullptr);
         ID3D11VertexShader* twin = vs ? mvr_twin(vs.Get()) : nullptr;
         if (twin && mvr_room_x() + pair_width() <= static_cast<int>(eyeBuffer[0]) &&
             focusH <= static_cast<int>(eyeBuffer[1])) {
             mvr_remap_update();
+            if (roomTargetsSerial != gbTargetsSerial) {  // the room: cleared once a frame per target, targets noted
+                roomTargetsSerial = gbTargetsSerial;
+                ID3D11RenderTargetView* rt[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+                ID3D11DepthStencilView* ds = nullptr;
+                context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rt, &ds);
+                for (ID3D11RenderTargetView* v : rt)
+                    if (v) {
+                        room_clear(v);
+                        room_note_target(v);
+                    }
+                room_note_target(ds);
+                release_all(reinterpret_cast<ID3D11View* const*>(rt), D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT);
+                if (ds)
+                    ds->Release();
+            }
+            if (gbRtCount >= 3 && roomInputsSerial != gb.psSrvSerial) {  // the pass's twinned inputs in the room
+                roomInputsSerial = gb.psSrvSerial;
+                room_inputs(gb.psSrv, GameBindings::kSrvs);
+            }
+            mvrRoomDirty = true;
+            drawWasMvr = true;
             context->VSSetShader(twin, nullptr, 0);
             ID3D11Buffer* rcb = mvrRemapCb.Get();
             context->VSSetConstantBuffers(13, 1, &rcb);
@@ -8717,6 +9005,42 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     renderThread = GetCurrentThreadId();
     new_frame_if_needed();
     room_post_geometry();
+    const bool thisMvr = drawWasMvr;
+    drawWasMvr = false;
+    const bool pairPassDraw = call.instances >= 2 && gbDsv && (gbRtCount == 0 || gbRtCount >= 3);
+    if (mvrActive && !pairPassDraw)
+        room_to_twins();  // MVR's passes are over (for now): the focus views' work reads the twins from here
+    if (thisMvr) {  // drawn with its focus views: no redraw; the frame's bookkeeping as a redraw would have kept it
+        const bool base = gbRtCount >= 3;
+        ++(base ? fs.base : fs.prepass);
+        ++(base ? totals.baseReissued : totals.reissued);
+        static uint64_t booked[2] = {~0ull, ~0ull};
+        if (booked[base ? 1 : 0] != fs.frame) {
+            booked[base ? 1 : 0] = fs.frame;
+            ID3D11RenderTargetView* rt[1] = {};
+            ID3D11DepthStencilView* ds = nullptr;
+            context->OMGetRenderTargets(1, rt, &ds);
+            if (ds) {
+                ComPtr<ID3D11Resource> hold;
+                if (ID3D11Texture2D* d = texture_of(ds, hold)) {
+                    twin_dsv(ds);  // its twin made (the room is copied into it)
+                    eyeDepth = d;
+                    twinDepth = twinTextures[d].texture;
+                }
+                ds->Release();
+            }
+            if (rt[0]) {
+                if (base && config.dlaa && !frameColourTwin && twin_rtv(rt[0])) {
+                    ComPtr<ID3D11Resource> hold;
+                    if (ID3D11Texture2D* t = texture_of(rt[0], hold))
+                        if (const auto it = twinTextures.find(t); it != twinTextures.end())
+                            frameColourTwin = it->second.texture;
+                }
+                rt[0]->Release();
+            }
+        }
+        return;
+    }
     if (dumpNow && mvrBaseTarget && !mvrDumped && call.instances < 2 && fs.base > 0) {
         mvrDumped = true;
         flush_batch(4);
@@ -8932,8 +9256,19 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
             }
         }
     };
+    // MVR on: a prepass or base pass draw whose shader has no twin goes into the room with the rest
+    const bool intoRoom = mvrActive && roomScale > 1.001 && (prepassDraw || baseDraw);
+    if (intoRoom)
+        enter_room();
     swap(vs, vsTwin);
     swap(ps, psTwin);
+    struct LeaveRoom {
+        bool on;
+        ~LeaveRoom() {
+            if (on)
+                leave_room();
+        }
+    } leaveRoom{intoRoom};
     const auto finish = [&] {
         for (ID3D11Buffer* b : vs)
             if (b)
@@ -8959,7 +9294,17 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         return;
     }
     // Only into the eye pair's depth target (the Views' BufferSize): UE's shadow depth passes draw two-eye too.
-    ID3D11DepthStencilView* dsvTwin = twin_dsv(dsv);
+    ID3D11DepthStencilView* dsvTwin = intoRoom ? dsv : twin_dsv(dsv);
+    if (intoRoom) {
+        for (int i = 0; i < rtTop; ++i)
+            if (rtvs[i]) {
+                room_clear(rtvs[i]);
+                room_note_target(rtvs[i]);
+            }
+        room_note_target(dsv);
+        mvrRoomDirty = true;
+        ++roomRedraws;
+    }
     if (!dsvTwin) {
         D3D11_TEXTURE2D_DESC d{};
         if (depthTex)
@@ -8974,7 +9319,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     }
     ID3D11RenderTargetView* rtvTwin[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
     for (int i = 0; i < rtTop; ++i)
-        if (rtvs[i] && !(rtvTwin[i] = twin_rtv(rtvs[i]))) {
+        if (rtvs[i] && !(rtvTwin[i] = intoRoom ? rtvs[i] : twin_rtv(rtvs[i]))) {
             ++windowNoTwin;
             ++totals.skippedNoTwin;
             finish();
@@ -8986,9 +9331,11 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     int srvSwapped = 0;
     if (!prepassDraw) {
         context->PSGetShaderResources(0, kSrvSlots, srvs);
+        if (intoRoom)
+            room_inputs(srvs, kSrvSlots);
         for (int i = 0; i < kSrvSlots; ++i) {
             srvTwin[i] = srvs[i];
-            if (srvs[i])
+            if (srvs[i] && !intoRoom)
                 if (ID3D11ShaderResourceView* t = twin_srv(srvs[i])) {
                     srvTwin[i] = t;
                     ++srvSwapped;
@@ -9001,9 +9348,13 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     D3D11_RECT oldSc[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
     UINT nSc = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
     context->RSGetScissorRects(&nSc, oldSc);
-    const D3D11_VIEWPORT vp = {0, 0, static_cast<float>(pair_width()), static_cast<float>(focusH),
-                               nVp ? oldVp[0].MinDepth : 0.0f, nVp ? oldVp[0].MaxDepth : 1.0f};
-    const D3D11_RECT sc = {0, 0, pair_width(), focusH};
+    D3D11_VIEWPORT vp = {0, 0, static_cast<float>(pair_width()), static_cast<float>(focusH),
+                         nVp ? oldVp[0].MinDepth : 0.0f, nVp ? oldVp[0].MaxDepth : 1.0f};
+    D3D11_RECT sc = {0, 0, pair_width(), focusH};
+    if (roomPhase) {  // into the room
+        vp.TopLeftX = static_cast<float>(mvr_room_x());
+        sc = room_rect();
+    }
     // Batched (the A/B's interleaved window and its draw-less levels aside): recorded, executed at the pass's end.
     const bool recorded = config.batch && fs.abSkip == 0 &&  // 9: interleaved
                           record_two_eye(context, call, rtTop, rtvs, dsv, rtvTwin, dsvTwin, vsTwin, vsFirst, vsNum, psTwin,
@@ -9733,6 +10084,19 @@ void api_focus_frame_end() {
             }
             extraDown[k] = held;
         }
+        {  // Ctrl+Alt+M: NVIDIA's multi-view rendering on / off (from the next frame): the focus views' A/B
+            static bool mDown = false;
+            const bool held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
+                              (GetAsyncKeyState('M') & 0x8000);
+            if (held && !mDown) {
+                mvrOn = !mvrOn;
+                simqvfr::logf("acc api focus: switch M (frame %llu): NVIDIA's multi-view rendering %s",
+                              static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)), mvrOn ? "ON" : "off");
+                const int tone = mvrOn ? 1320 : 440;
+                std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
+            }
+            mDown = held;
+        }
         static bool switchDown[3] = {false, false, false};
         for (int k = 0; k < 3; ++k) {
             const bool held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
@@ -9806,6 +10170,13 @@ void api_focus_frame_end() {
             simqvfr::logf("acc api focus: MVR: %llu two-eye draws drawn with their focus views (%.1f a frame); %llu without a "
                           "twin (%llu shaders without code, %llu refused)", mvrDraws, mvrDraws / std::max<double>(1, windowFrames),
                           mvrNoTwin, mvrNoCode, mvrRefused);
+        if (mvrOn || roomRedraws)
+            simqvfr::logf("acc api focus: MVR's room: %llu prepass/base draws redrawn into it (no twin), %llu targets copied "
+                          "into the twins, %llu depth copies, %llu inputs copied into it (%.1f / %.1f / %.1f / %.1f a frame)",
+                          roomRedraws, roomCopies, roomDepthCopies, roomInputCopies,
+                          roomRedraws / std::max<double>(1, windowFrames), roomCopies / std::max<double>(1, windowFrames),
+                          roomDepthCopies / std::max<double>(1, windowFrames), roomInputCopies / std::max<double>(1, windowFrames));
+        roomRedraws = roomCopies = roomDepthCopies = roomInputCopies = 0;
         mvrDraws = mvrNoTwin = 0;
         if (cutFastDraws || cutLegacyDraws)
             simqvfr::logf("acc api focus: the cut's per-draw cost: bound state %.3f ms a frame over %llu draws (%.2f us a draw; "
