@@ -16,6 +16,8 @@ namespace acc {
 // the features pass unchanged (only logged).
 bool periphery_dlaa_install(bool on);
 void periphery_dlaa_set(bool on);  // live
+// R2 room probe ([experiment] acc_room_probe, percent of the output; 0 off): ACC's render size answered larger.
+void periphery_dlaa_room_probe(int percent);
 // As early as possible (the layer's load): detours NGX's exports the moment _nvngx.dll is mapped (Windows' DLL-load
 // notification), before ACC's DLSS asks its render size, which it does once at its start. False: not watching.
 bool periphery_dlaa_watch(bool on);

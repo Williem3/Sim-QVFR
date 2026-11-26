@@ -44,6 +44,11 @@ public:
             const int dlaaMode = static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_periphery_dlaa", 1, ini));
             peripheryDlaa_ = dlaaMode != 0;
             periphery_dlaa_mode(dlaaMode);
+            if (const int room = static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_room_probe", 0, ini)); room > 100) {
+                periphery_dlaa_room_probe(room);
+                simqvfr::logf("acc: room probe: ACC's render size answered at %d%% of its output (the picture is not right)",
+                              room);
+            }
             periphery_dlaa_watch(peripheryDlaa_);
             const simqvfr::DlssSettings dlss = simqvfr::read_dlss_settings(ini);
             api_focus_set_dlss(dlss.focusScale, dlss.focusPreset);

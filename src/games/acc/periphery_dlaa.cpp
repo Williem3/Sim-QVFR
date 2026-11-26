@@ -94,6 +94,11 @@ PeripheryDlaaEval periphery_dlaa_last_eval() {
 
 std::atomic<int> answerMode{1};
 void periphery_dlaa_mode(int mode) { answerMode = mode; }
+// R2 room probe ([experiment] acc_room_probe, percent; 0 off): the render size answered that much larger than the
+// output, to see whether UE takes a render size above its output (its targets then made larger: room beside the eyes
+// before ACC's DLSS). A probe: the picture is not right while it is on.
+std::atomic<int> roomPercent{0};
+void periphery_dlaa_room_probe(int percent) { roomPercent = percent; }
 
 void periphery_dlaa_answer(bool on, unsigned w, unsigned h, unsigned& rw, unsigned& rh, int mode) {
     // Mode 1: exactly the output, NGX's own minimum kept (the 10:56 run answered every bound at 100% and ACC's DLSS
@@ -167,6 +172,10 @@ NVSDK_NGX_Result NVSDK_CONV optimalHook(Bag* p) {
     unsigned rw = ow, rh = oh;
     const bool on = enabled.load();
     periphery_dlaa_answer(on, w, h, rw, rh, answerMode.load());
+    if (const int room = roomPercent.load(); on && room > 100 && rw && rh) {
+        rw = static_cast<unsigned>(static_cast<uint64_t>(w) * room / 100);
+        rh = static_cast<unsigned>(static_cast<uint64_t>(h) * room / 100);
+    }
     const bool force = rw != ow || rh != oh;
     queries.fetch_add(1);
     lastTarget[0] = w;
@@ -181,8 +190,8 @@ NVSDK_NGX_Result NVSDK_CONV optimalHook(Bag* p) {
         forced.fetch_add(1);
         p->Set(NVSDK_NGX_Parameter_OutWidth, rw);
         p->Set(NVSDK_NGX_Parameter_OutHeight, rh);
-        p->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, w);
-        p->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, h);
+        p->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, std::max(w, rw));
+        p->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, std::max(h, rh));
     }
     return r;
 }
