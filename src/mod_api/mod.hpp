@@ -117,36 +117,20 @@ public:
     virtual void qvfr_set_live(double, double, double, bool) {}
     virtual void qvfr_set_focus_mask(bool, const SqvfrFocusArea&, int32_t) {}
     virtual void qvfr_set_focus_visible(const float (&)[4]) {}
-    virtual void qvfr_set_focus_corridor(bool, int32_t, int32_t, int32_t, int32_t, bool) {}
-    virtual void qvfr_set_object_detail(int32_t) {}
     virtual void qvfr_set_dlss(const SqvfrDlssSettings&) {}
-    virtual void qvfr_set_nr(const SqvfrNrSettings&) {}
     virtual bool qvfr_dlss_held() { return false; }
     virtual void qvfr_target_sizes(int32_t (&render)[2], int32_t (&output)[2]) {
         render[0] = render[1] = output[0] = output[1] = 0;
     }
     virtual bool qvfr_take_frame(SqvfrViews4Frame&) { return false; }
     virtual bool qvfr_latest_frame(SqvfrViews4Frame&) { return false; }
-    virtual int32_t qvfr_copies_layout(const wchar_t*) { return kDefault; }
     virtual double qvfr_fixation_m() { return 0; }
-    virtual int32_t qvfr_wants_game_image() { return kDefault; }
-    virtual void qvfr_game_image(void*, const int32_t (&)[4][4]) {}
     // The views as an array of this build's SqvfrView (at most 16).
     virtual void qvfr_note_views(const SqvfrView*, uint32_t) {}
     virtual void qvfr_jitter_views(SqvfrView*, uint32_t) {}
     virtual void visibility_mask_taken(uint32_t) {}
     virtual void qvfr_frame_end() {}
     virtual int32_t qvfr_multi_view() { return SQVFR_MULTI_VIEW_NONE; }
-    virtual bool qvfr_car_light_costs(double&, double&) { return false; }
-    // The game's upscaler for the overlay (games/adapter.h qvfr_upscaler): its badge (lives for the process) and the
-    // views it has evaluated this session.
-    virtual bool qvfr_upscaler(const wchar_t*&, unsigned long long&) { return false; }
-    // A game whose mod makes QVFR itself at the D3D11 level (games/adapter.h adapter_qvfr and what it takes).
-    virtual int32_t adapter_qvfr() { return kDefault; }
-    virtual void qvfr_set_regulator(const SqvfrRegulatorSettings&, double) {}
-    virtual void qvfr_set_density(double, double, double) {}
-    virtual void qvfr_set_focus_look(double, double, bool, const float (&)[4], double) {}
-    virtual bool qvfr_regulator_status(SqvfrRegulatorStatus&) { return false; }
 
     // The game's own experiments and watches.
     virtual void early_start(const wchar_t*) {}
@@ -168,6 +152,8 @@ public:
     virtual const void* adjust_frame_end(const void*, void*) { return nullptr; }
     // A D3D12 game whose mod renders the focus views itself: its table (focus_images_table), for the process.
     virtual const SqvfrFocusImages* focus_images() { return nullptr; }
+    // A further table by name and version (mod_api.h SqvfrMod::extension), which must outlive the mod; null: none.
+    virtual const void* extension(const char*, uint32_t) { return nullptr; }
 };
 
 // A D3D12 mod's own focus views (mod_api.h SqvfrFocusImages), the core composing them with the game's eyes: derive,
@@ -267,18 +253,9 @@ inline SqvfrMod mod_table(Mod& mod, const char* gameId) {
     t.qvfr_set_focus_visible = [](void* s, const float visible[4]) {
         as_mod(s).qvfr_set_focus_visible(*reinterpret_cast<const float(*)[4]>(visible));
     };
-    t.qvfr_set_focus_corridor = [](void* s, int32_t on, int32_t w, int32_t h, int32_t spread, int32_t blend,
-                                   int32_t show) {
-        as_mod(s).qvfr_set_focus_corridor(on != 0, w, h, spread, blend, show != 0);
-    };
-    t.qvfr_set_object_detail = [](void* s, int32_t percent) { as_mod(s).qvfr_set_object_detail(percent); };
     t.qvfr_set_dlss = [](void* s, const SqvfrDlssSettings* d) {
         if (d)
             as_mod(s).qvfr_set_dlss(read_sized(d));
-    };
-    t.qvfr_set_nr = [](void* s, const SqvfrNrSettings* n) {
-        if (n)
-            as_mod(s).qvfr_set_nr(read_sized(n));
     };
     t.qvfr_dlss_held = [](void* s) { return b(as_mod(s).qvfr_dlss_held()); };
     t.qvfr_target_sizes = [](void* s, int32_t render[2], int32_t output[2]) {
@@ -298,12 +275,7 @@ inline SqvfrMod mod_table(Mod& mod, const char* gameId) {
         write_sized(f, frame);
         return int32_t{1};
     };
-    t.qvfr_copies_layout = [](void* s, const wchar_t* ini) { return as_mod(s).qvfr_copies_layout(ini); };
     t.qvfr_fixation_m = [](void* s) { return as_mod(s).qvfr_fixation_m(); };
-    t.qvfr_wants_game_image = [](void* s) { return as_mod(s).qvfr_wants_game_image(); };
-    t.qvfr_game_image = [](void* s, void* image, const int32_t rects[4][4]) {
-        as_mod(s).qvfr_game_image(image, *reinterpret_cast<const int32_t(*)[4][4]>(rects));
-    };
     t.qvfr_note_views = [](void* s, const SqvfrView* v, uint32_t count) {
         SqvfrView views[detail::kViewsMax];
         const uint32_t n = detail::read_views(v, count, views);
@@ -321,15 +293,6 @@ inline SqvfrMod mod_table(Mod& mod, const char* gameId) {
     t.visibility_mask_taken = [](void* s, uint32_t view) { as_mod(s).visibility_mask_taken(view); };
     t.qvfr_frame_end = [](void* s) { as_mod(s).qvfr_frame_end(); };
     t.qvfr_multi_view = [](void* s) { return as_mod(s).qvfr_multi_view(); };
-    t.qvfr_car_light_costs = [](void* s, double* gpu, double* cpu) {
-        double g = 0, c = 0;
-        const bool ok = as_mod(s).qvfr_car_light_costs(g, c);
-        if (gpu)
-            *gpu = g;
-        if (cpu)
-            *cpu = c;
-        return b(ok);
-    };
 
     t.early_start = [](void* s, const wchar_t* ini) { as_mod(s).early_start(ini); };
     t.instance_created = [](void* s, const wchar_t* ini, const wchar_t* mode) { as_mod(s).instance_created(ini, mode); };
@@ -357,36 +320,8 @@ inline SqvfrMod mod_table(Mod& mod, const char* gameId) {
         return as_mod(s).adjust_frame_end(frameEnd, enumerate);
     };
     t.focus_images = [](void* s) { return as_mod(s).focus_images(); };
-    t.qvfr_upscaler = [](void* s, const wchar_t** badge, uint64_t* evaluations) {
-        const wchar_t* b = nullptr;
-        unsigned long long n = 0;
-        const bool ok = as_mod(s).qvfr_upscaler(b, n);
-        if (badge)
-            *badge = ok ? b : nullptr;
-        if (evaluations)
-            *evaluations = ok ? n : 0;
-        return ok ? int32_t{1} : int32_t{0};
-    };
-    t.adapter_qvfr = [](void* s) { return as_mod(s).adapter_qvfr(); };
-    t.qvfr_set_regulator = [](void* s, const SqvfrRegulatorSettings* settings, double density) {
-        if (settings)
-            as_mod(s).qvfr_set_regulator(read_sized(settings), density);
-    };
-    t.qvfr_set_density = [](void* s, double periphery, double width, double height) {
-        as_mod(s).qvfr_set_density(periphery, width, height);
-    };
-    t.qvfr_set_focus_look = [](void* s, double feather, double radius, int32_t outline, const float color[4],
-                               double offset) {
-        static const float none[4] = {0, 0, 0, 0};
-        as_mod(s).qvfr_set_focus_look(feather, radius, outline != 0,
-                                      *reinterpret_cast<const float(*)[4]>(color ? color : none), offset);
-    };
-    t.qvfr_regulator_status = [](void* s, SqvfrRegulatorStatus* out) {
-        SqvfrRegulatorStatus r = sized<SqvfrRegulatorStatus>();
-        const bool ok = as_mod(s).qvfr_regulator_status(r);
-        if (ok)
-            write_sized(out, r);
-        return ok ? int32_t{1} : int32_t{0};
+    t.extension = [](void* s, const char* name, uint32_t version) {
+        return name ? as_mod(s).extension(name, version) : nullptr;
     };
     return t;
 }

@@ -874,42 +874,69 @@ void host_d3d11_hooks_on_warp() {
 void host_table_filled() {
     const SqvfrHost& h = simqvfr::mod_api::host_table();
     check(h.size == sizeof(SqvfrHost) && h.abi == SQVFR_ABI_VERSION, "the host table's header");
-    check(h.log && h.ini_path && h.captures_dir && h.request_game_exit && h.extension, "every host entry is filled");
-    check(h.log_debug_on && h.log_dir && h.d3d11_hooks_install && h.d3d11_hooks_rescan && h.d3d11_hooks_uninstall &&
+    check(h.log && h.log_debug_on && h.ini_path && h.log_dir && h.captures_dir && h.core_dir && h.mod_setting &&
+              h.d3d11_hooks_install && h.d3d11_hooks_retarget && h.d3d11_hooks_rescan && h.d3d11_hooks_uninstall &&
               h.d3d11_hooks_installed && h.d3d11_hooks_bypass && h.multi_view_shaders_install &&
               h.multi_view_shaders_device && h.multi_view_shaders_option && h.multi_view_shaders_frame_end &&
-              h.multi_view_shaders_backend && h.nvapi_query && h.nvapi_set_two_views && h.nvapi_status_name &&
-              h.aftermath_built && h.aftermath_enable_dumps && h.aftermath_attach && h.aftermath_mark &&
-              h.aftermath_marking && h.aftermath_set_marker_names && h.aftermath_after_removal && h.aftermath_detach &&
-              h.hang_watch_on_fire && h.stock_wanted && h.set_stock_active && h.note_scene_frame && h.eye_off &&
-              h.car_lighting_bits && h.mod_setting,
-          "every appended host entry is filled");
-    check(h.pass_census_installed &&
-              h.pass_census_barrier_after_next_dispatch && h.pass_census_set_view_columns && h.probe_set_observer,
-          "the D3D12 mods' host entries are filled");
-    check(h.frame_part_add && h.d3d11_capture_armed && h.multi_view_shaders_count && h.core_dir,
-          "the D3D11 mods' host entries are filled");
+              h.multi_view_shaders_backend && h.multi_view_shaders_count && h.nvapi_query && h.nvapi_set_two_views &&
+              h.nvapi_status_name && h.gpu_load_latest && h.hang_watch_on_fire && h.eye_off && h.extension,
+          "every host entry is filled");
     check(h.core_dir()[0] != 0 && simqvfr::core_directory() == h.core_dir(), "the host's folder is the core's");
-    {  // a frame part a mod times lands in the core's one copy
-        (void)simqvfr::frame_part_take(simqvfr::FramePart::dlssEnd);
-        h.frame_part_add(static_cast<int32_t>(simqvfr::FramePart::dlssEnd), 1234);
-        check(simqvfr::frame_part_take(simqvfr::FramePart::dlssEnd) == 1234, "a mod's frame part is the core's");
-    }
     check(h.multi_view_shaders_count(SQVFR_MVS_COUNT_USABLE) == 0 && h.multi_view_shaders_count(99) == 0,
           "the multi-view shader service's counts (not installed: none; an unknown one: 0)");
-    // The shared switches are the core's one copy.
-    simqvfr::set_stock_wanted(true);
-    check(h.stock_wanted() == 1, "stock_wanted through the host is the core's");
-    simqvfr::set_stock_wanted(false);
     simqvfr::set_eye_off(1);
     check(h.eye_off() == 1, "eye_off through the host is the core's");
     simqvfr::set_eye_off(-1);
-    h.set_stock_active(1);
-    check(simqvfr::stock_active(), "set_stock_active through the host reaches the core");
-    h.set_stock_active(0);
-    const uint64_t frames = simqvfr::scene_frames();
-    h.note_scene_frame();
-    check(simqvfr::scene_frames() == frames + 1, "note_scene_frame through the host counts in the core");
+
+    // Sim-QVFR's internals: first-party extensions only, each the core's one copy.
+    static SqvfrHost own = simqvfr::mod_api::host_table();
+    own.modId = "internals";
+    simqvfr::mod_api::mark_first_party(&own);
+    const auto* diag = static_cast<const SqvfrExtDiagnostics*>(
+        own.extension(&own, SQVFR_EXT_DIAGNOSTICS, SQVFR_EXT_DIAGNOSTICS_VERSION));
+    const auto* sw =
+        static_cast<const SqvfrExtSwitches*>(own.extension(&own, SQVFR_EXT_SWITCHES, SQVFR_EXT_SWITCHES_VERSION));
+    const auto* am =
+        static_cast<const SqvfrExtAftermath*>(own.extension(&own, SQVFR_EXT_AFTERMATH, SQVFR_EXT_AFTERMATH_VERSION));
+    const auto* pc = static_cast<const SqvfrExtPassCensus*>(
+        own.extension(&own, SQVFR_EXT_PASS_CENSUS, SQVFR_EXT_PASS_CENSUS_VERSION));
+    const auto* mvc = static_cast<const SqvfrExtMultiViewCounters*>(
+        own.extension(&own, SQVFR_EXT_MULTI_VIEW_COUNTERS, SQVFR_EXT_MULTI_VIEW_COUNTERS_VERSION));
+    check(diag && diag->size == sizeof(SqvfrExtDiagnostics) && diag->probe_set_observer && diag->frame_part_add &&
+              diag->d3d11_capture_armed && diag->request_game_exit,
+          "sqvfr.diagnostics is filled");
+    check(sw && sw->stock_wanted && sw->set_stock_active && sw->note_scene_frame && sw->car_lighting_bits,
+          "sqvfr.switches is filled");
+    check(am && am->built && am->enable_dumps && am->attach && am->mark && am->marking && am->set_marker_names &&
+              am->after_removal && am->detach,
+          "sqvfr.aftermath is filled");
+    check(pc && pc->installed && pc->barrier_after_next_dispatch && pc->set_view_columns, "sqvfr.pass_census is filled");
+    check(mvc && mvc->count && mvc->count(SQVFR_MVC_YEBIS_COPIES) == 0 && mvc->count(99) == 0,
+          "sqvfr.multi_view_counters is filled");
+    if (diag) {  // a frame part a mod times lands in the core's one copy
+        (void)simqvfr::frame_part_take(simqvfr::FramePart::dlssEnd);
+        diag->frame_part_add(static_cast<int32_t>(simqvfr::FramePart::dlssEnd), 1234);
+        check(simqvfr::frame_part_take(simqvfr::FramePart::dlssEnd) == 1234, "a mod's frame part is the core's");
+    }
+    if (sw) {  // the shared switches are the core's one copy
+        simqvfr::set_stock_wanted(true);
+        check(sw->stock_wanted() == 1, "stock_wanted through the host is the core's");
+        simqvfr::set_stock_wanted(false);
+        sw->set_stock_active(1);
+        check(simqvfr::stock_active(), "set_stock_active through the host reaches the core");
+        sw->set_stock_active(0);
+        const uint64_t frames = simqvfr::scene_frames();
+        sw->note_scene_frame();
+        check(simqvfr::scene_frames() == frames + 1, "note_scene_frame through the host counts in the core");
+    }
+    static SqvfrHost community = simqvfr::mod_api::host_table();
+    community.modId = "outsider";
+    const char* internals[] = {SQVFR_EXT_DIAGNOSTICS, SQVFR_EXT_SWITCHES, SQVFR_EXT_AFTERMATH, SQVFR_EXT_PASS_CENSUS,
+                               SQVFR_EXT_MULTI_VIEW_COUNTERS};
+    bool none = true;
+    for (const char* name : internals)
+        none = none && !community.extension(&community, name, 1);
+    check(none, "a community mod gets none of Sim-QVFR's internals");
     // Nested bypasses balance (context_hooks.h's depth count).
     h.d3d11_hooks_bypass(1);
     h.d3d11_hooks_bypass(1);
@@ -1305,6 +1332,10 @@ void adapter_qvfr_through_the_tables() {
     RegulatorRecorder rec;
     simqvfr::mod_api::AdapterMod mod(rec);
     const SqvfrMod t = sqvfr::mod_table(mod, "testgame");
+    check(t.extension(t.self, SQVFR_MOD_EXT_ADAPTER_QVFR, SQVFR_MOD_EXT_ADAPTER_QVFR_VERSION) != nullptr &&
+              !t.extension(t.self, SQVFR_MOD_EXT_ADAPTER_QVFR, SQVFR_MOD_EXT_ADAPTER_QVFR_VERSION + 1) &&
+              !t.extension(t.self, "sqvfr.nothing", 1) && !t.extension(t.self, nullptr, 1),
+          "adapter QVFR: the first-party mod answers its extension by name and version only");
     std::string why;
     auto a = PluginAdapter::create(&test_game(), &t, why);
     check(a != nullptr, "adapter QVFR: the table is taken");
@@ -1330,11 +1361,23 @@ void adapter_qvfr_through_the_tables() {
               r.cutDensity == 23,
           "adapter QVFR: the regulator's status comes back");
 
-    // A table from before these entries (an older mod): the core's defaults.
-    SqvfrMod older = t;
-    older.size = static_cast<uint32_t>(offsetof(SqvfrMod, adapter_qvfr));
-    auto o = PluginAdapter::create(&test_game(), &older, why);
-    check(o && !o->adapter_qvfr() && !o->qvfr_regulator_status().active, "adapter QVFR: an older table gets the defaults");
+    // A mod without the extension (a community mod): the core's defaults.
+    SqvfrMod without = t;
+    without.extension = nullptr;
+    auto o = PluginAdapter::create(&test_game(), &without, why);
+    check(o && !o->adapter_qvfr() && !o->qvfr_regulator_status().active, "adapter QVFR: no extension, the defaults");
+    // An extension table too short for an entry: that entry is the default.
+    static SqvfrModExtAdapterQvfr shortExt = {};
+    shortExt = *static_cast<const SqvfrModExtAdapterQvfr*>(
+        t.extension(t.self, SQVFR_MOD_EXT_ADAPTER_QVFR, SQVFR_MOD_EXT_ADAPTER_QVFR_VERSION));
+    shortExt.size = static_cast<uint32_t>(offsetof(SqvfrModExtAdapterQvfr, regulator_status));
+    SqvfrMod shorter = t;
+    shorter.extension = [](void*, const char* name, uint32_t) -> const void* {
+        return std::strcmp(name, SQVFR_MOD_EXT_ADAPTER_QVFR) == 0 ? &shortExt : nullptr;
+    };
+    auto sh = PluginAdapter::create(&test_game(), &shorter, why);
+    check(sh && sh->adapter_qvfr() && !sh->qvfr_regulator_status().active,
+          "adapter QVFR: an entry past the extension's size is the default");
 }
 
 // Fail-soft (mod_guard.h): a fault in a mod's entry turns the mod off for the session; the core's calls answer as if

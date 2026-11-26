@@ -37,7 +37,9 @@ std::unique_ptr<PluginAdapter> PluginAdapter::create(const games::GameInfo* game
     why = table_problem(mod, game);
     if (!why.empty())
         return nullptr;
-    return std::unique_ptr<PluginAdapter>(new PluginAdapter(game, mod));
+    std::unique_ptr<PluginAdapter> adapter(new PluginAdapter(game, mod));
+    adapter->find_extensions();
+    return adapter;
 }
 
 std::unique_ptr<PluginAdapter> PluginAdapter::load(const games::GameInfo* game, SqvfrModEntry entry,
@@ -61,13 +63,15 @@ std::unique_ptr<PluginAdapter> PluginAdapter::load(const games::GameInfo* game, 
         why = "the mod faulted in its entry point (" SQVFR_MOD_ENTRY_NAME ")";
         return nullptr;
     }
-    auto adapter = create(game, table, why);
-    if (!adapter) {
+    why = table_problem(table, game);
+    if (!why.empty()) {
         (void)host.release();  // a refused mod may still hold it: kept for the process
         return nullptr;
     }
+    std::unique_ptr<PluginAdapter> adapter(new PluginAdapter(game, table));
     adapter->host_ = std::move(host);
     adapter->guard_ = std::move(guard);
+    adapter->find_extensions();  // under the mod's own guard
     set_current_guard(adapter->guard_.get());
     return adapter;
 }
@@ -81,6 +85,31 @@ template <class Fn> GuardedEntry<Fn> PluginAdapter::entry(Fn SqvfrMod::* field, 
     if (offset + sizeof(Fn) > mod_->size)
         return {nullptr, name, guard_.get()};
     return {mod_->*field, name, guard_.get()};
+}
+
+template <class T> const T* PluginAdapter::find(const char* name, uint32_t version) {
+    auto fn = entry(&SqvfrMod::extension, "extension");
+    const T* t = fn ? static_cast<const T*>(fn(mod_->self, name, version)) : nullptr;
+    return t && t->size >= offsetof(T, self) + sizeof(void*) ? t : nullptr;
+}
+
+void PluginAdapter::find_extensions() {
+    roadFocus_ = find<SqvfrModExtRoadFocus>(SQVFR_MOD_EXT_ROAD_FOCUS, SQVFR_MOD_EXT_ROAD_FOCUS_VERSION);
+    objectDetail_ = find<SqvfrModExtObjectDetail>(SQVFR_MOD_EXT_OBJECT_DETAIL, SQVFR_MOD_EXT_OBJECT_DETAIL_VERSION);
+    carLighting_ = find<SqvfrModExtCarLighting>(SQVFR_MOD_EXT_CAR_LIGHTING, SQVFR_MOD_EXT_CAR_LIGHTING_VERSION);
+    copiesLayout_ = find<SqvfrModExtCopiesLayout>(SQVFR_MOD_EXT_COPIES_LAYOUT, SQVFR_MOD_EXT_COPIES_LAYOUT_VERSION);
+    gameImage_ = find<SqvfrModExtGameImage>(SQVFR_MOD_EXT_GAME_IMAGE, SQVFR_MOD_EXT_GAME_IMAGE_VERSION);
+    dlssNr_ = find<SqvfrModExtDlssNr>(SQVFR_MOD_EXT_DLSS_NR, SQVFR_MOD_EXT_DLSS_NR_VERSION);
+    upscaler_ = find<SqvfrModExtUpscaler>(SQVFR_MOD_EXT_UPSCALER, SQVFR_MOD_EXT_UPSCALER_VERSION);
+    adapterQvfr_ = find<SqvfrModExtAdapterQvfr>(SQVFR_MOD_EXT_ADAPTER_QVFR, SQVFR_MOD_EXT_ADAPTER_QVFR_VERSION);
+}
+
+template <class T, class Fn> GuardedEntry<Fn> PluginAdapter::ext(const T* t, Fn T::* field, const char* name) const {
+    if (!t)
+        return {nullptr, name, guard_.get()};
+    const auto offset =
+        static_cast<std::size_t>(reinterpret_cast<const char*>(&(t->*field)) - reinterpret_cast<const char*>(t));
+    return {offset + sizeof(Fn) <= t->size ? t->*field : nullptr, name, guard_.get()};
 }
 
 // ---- Queries: below 0 (or no entry) is GameAdapter's own answer ----
@@ -100,7 +129,6 @@ SQVFR_QUERY(qvfr_one_view_size, qvfr_one_view_size)
 SQVFR_QUERY(qvfr_separate_views, qvfr_separate_views)
 SQVFR_QUERY(attaches_action_sets, attaches_action_sets)
 SQVFR_QUERY(qvfr_live_resolution, qvfr_live_resolution)
-SQVFR_QUERY(qvfr_wants_game_image, qvfr_wants_game_image)
 SQVFR_QUERY(observes_d3d11, observes_d3d11)
 SQVFR_QUERY(wants_gaze, wants_gaze)
 SQVFR_QUERY(shows_overlay, shows_overlay)
@@ -113,8 +141,14 @@ bool PluginAdapter::own_qvfr(const wchar_t* ini) const {
 }
 
 bool PluginAdapter::qvfr_copies_layout(const wchar_t* ini) const {
-    auto fn = entry(&SqvfrMod::qvfr_copies_layout, "qvfr_copies_layout");
-    return fn ? answer(fn(mod_->self, ini), GameAdapter::qvfr_copies_layout(ini)) : GameAdapter::qvfr_copies_layout(ini);
+    auto fn = ext(copiesLayout_, &SqvfrModExtCopiesLayout::copies_layout, "copies_layout.copies_layout");
+    return fn ? answer(fn(copiesLayout_->self, ini), GameAdapter::qvfr_copies_layout(ini))
+              : GameAdapter::qvfr_copies_layout(ini);
+}
+
+bool PluginAdapter::qvfr_wants_game_image() const {
+    auto fn = ext(gameImage_, &SqvfrModExtGameImage::wants, "game_image.wants");
+    return fn ? answer(fn(gameImage_->self), GameAdapter::qvfr_wants_game_image()) : GameAdapter::qvfr_wants_game_image();
 }
 
 unsigned PluginAdapter::hang_watch_s() const {
@@ -192,13 +226,13 @@ void PluginAdapter::qvfr_set_focus_visible(const float (&visible)[4]) {
 }
 
 void PluginAdapter::qvfr_set_focus_corridor(bool on, int widthM, int heightDm, int spreadDeg, int blendDm, bool show) {
-    if (auto fn = entry(&SqvfrMod::qvfr_set_focus_corridor, "qvfr_set_focus_corridor"))
-        fn(mod_->self, to_c(on), widthM, heightDm, spreadDeg, blendDm, to_c(show));
+    if (auto fn = ext(roadFocus_, &SqvfrModExtRoadFocus::set, "road_focus.set"))
+        fn(roadFocus_->self, to_c(on), widthM, heightDm, spreadDeg, blendDm, to_c(show));
 }
 
 void PluginAdapter::qvfr_set_object_detail(int percent) {
-    if (auto fn = entry(&SqvfrMod::qvfr_set_object_detail, "qvfr_set_object_detail"))
-        fn(mod_->self, percent);
+    if (auto fn = ext(objectDetail_, &SqvfrModExtObjectDetail::set, "object_detail.set"))
+        fn(objectDetail_->self, percent);
 }
 
 void PluginAdapter::qvfr_set_dlss(const DlssSettings& settings) {
@@ -209,9 +243,9 @@ void PluginAdapter::qvfr_set_dlss(const DlssSettings& settings) {
 }
 
 void PluginAdapter::qvfr_set_nr(const NrSettings& settings) {
-    if (auto fn = entry(&SqvfrMod::qvfr_set_nr, "qvfr_set_nr")) {
+    if (auto fn = ext(dlssNr_, &SqvfrModExtDlssNr::set, "dlss_nr.set")) {
         const SqvfrNrSettings c = to_c(settings);
-        fn(mod_->self, &c);
+        fn(dlssNr_->self, &c);
     }
 }
 
@@ -254,12 +288,12 @@ double PluginAdapter::qvfr_fixation_m() const {
 }
 
 void PluginAdapter::qvfr_game_image(ID3D11Texture2D* image, const int (&rects)[4][4]) {
-    if (auto fn = entry(&SqvfrMod::qvfr_game_image, "qvfr_game_image")) {
+    if (auto fn = ext(gameImage_, &SqvfrModExtGameImage::image, "game_image.image")) {
         int32_t r[4][4];
         for (int v = 0; v < 4; ++v)
             for (int i = 0; i < 4; ++i)
                 r[v][i] = rects[v][i];
-        fn(mod_->self, image, r);
+        fn(gameImage_->self, image, r);
     }
 }
 
@@ -315,19 +349,19 @@ games::QvfrMultiView PluginAdapter::qvfr_multi_view() const {
 }
 
 bool PluginAdapter::qvfr_car_light_costs(double& gpuMs, double& cpuMs) const {
-    auto fn = entry(&SqvfrMod::qvfr_car_light_costs, "qvfr_car_light_costs");
+    auto fn = ext(carLighting_, &SqvfrModExtCarLighting::costs, "car_lighting.costs");
     if (!fn)
         return GameAdapter::qvfr_car_light_costs(gpuMs, cpuMs);
-    return fn(mod_->self, &gpuMs, &cpuMs) != 0;
+    return fn(carLighting_->self, &gpuMs, &cpuMs) != 0;
 }
 
 bool PluginAdapter::qvfr_upscaler(const wchar_t*& badge, unsigned long long& evaluations) const {
-    auto fn = entry(&SqvfrMod::qvfr_upscaler, "qvfr_upscaler");
+    auto fn = ext(upscaler_, &SqvfrModExtUpscaler::badge, "upscaler.badge");
     if (!fn)
         return GameAdapter::qvfr_upscaler(badge, evaluations);
     const wchar_t* b = nullptr;
     uint64_t n = 0;
-    if (fn(mod_->self, &b, &n) == 0 || !b)
+    if (fn(upscaler_->self, &b, &n) == 0 || !b)
         return false;
     badge = b;
     evaluations = n;
@@ -335,36 +369,36 @@ bool PluginAdapter::qvfr_upscaler(const wchar_t*& badge, unsigned long long& eva
 }
 
 bool PluginAdapter::adapter_qvfr() const {
-    auto fn = entry(&SqvfrMod::adapter_qvfr, "adapter_qvfr");
-    return fn ? answer(fn(mod_->self), GameAdapter::adapter_qvfr()) : GameAdapter::adapter_qvfr();
+    auto fn = ext(adapterQvfr_, &SqvfrModExtAdapterQvfr::adapter_qvfr, "adapter_qvfr.adapter_qvfr");
+    return fn ? answer(fn(adapterQvfr_->self), GameAdapter::adapter_qvfr()) : GameAdapter::adapter_qvfr();
 }
 
 void PluginAdapter::qvfr_set_regulator(const GpuRegulatorSettings& s, double density) {
-    if (auto fn = entry(&SqvfrMod::qvfr_set_regulator, "qvfr_set_regulator")) {
+    if (auto fn = ext(adapterQvfr_, &SqvfrModExtAdapterQvfr::set_regulator, "adapter_qvfr.set_regulator")) {
         const SqvfrRegulatorSettings c = {sizeof(SqvfrRegulatorSettings), to_c(s.focus), to_c(s.periphery),
                                           s.decreaseAbove, s.increaseBelow, s.lowerFrames, s.raiseFrames};
-        fn(mod_->self, &c, density);
+        fn(adapterQvfr_->self, &c, density);
     }
 }
 
 void PluginAdapter::qvfr_set_density(double peripheryScale, double focusWidth, double focusHeight) {
-    if (auto fn = entry(&SqvfrMod::qvfr_set_density, "qvfr_set_density"))
-        fn(mod_->self, peripheryScale, focusWidth, focusHeight);
+    if (auto fn = ext(adapterQvfr_, &SqvfrModExtAdapterQvfr::set_density, "adapter_qvfr.set_density"))
+        fn(adapterQvfr_->self, peripheryScale, focusWidth, focusHeight);
 }
 
 void PluginAdapter::qvfr_set_focus_look(double feather, double cornerRadius, bool outline, const float (&color)[4],
                                         double offsetDegrees) {
-    if (auto fn = entry(&SqvfrMod::qvfr_set_focus_look, "qvfr_set_focus_look"))
-        fn(mod_->self, feather, cornerRadius, to_c(outline), color, offsetDegrees);
+    if (auto fn = ext(adapterQvfr_, &SqvfrModExtAdapterQvfr::set_focus_look, "adapter_qvfr.set_focus_look"))
+        fn(adapterQvfr_->self, feather, cornerRadius, to_c(outline), color, offsetDegrees);
 }
 
 games::QvfrRegulatorStatus PluginAdapter::qvfr_regulator_status() const {
-    auto fn = entry(&SqvfrMod::qvfr_regulator_status, "qvfr_regulator_status");
+    auto fn = ext(adapterQvfr_, &SqvfrModExtAdapterQvfr::regulator_status, "adapter_qvfr.regulator_status");
     if (!fn)
         return GameAdapter::qvfr_regulator_status();
     SqvfrRegulatorStatus c = sqvfr::sized<SqvfrRegulatorStatus>();
     games::QvfrRegulatorStatus r;
-    if (fn(mod_->self, &c) == 0)
+    if (fn(adapterQvfr_->self, &c) == 0)
         return r;
     r.active = c.active != 0;
     r.periphery = c.periphery != 0;

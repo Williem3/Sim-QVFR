@@ -9,6 +9,7 @@
 
 #include "../games/adapter.h"
 #include "mod_api.h"
+#include "mod_ext.h"
 #include "mod_guard.h"
 
 namespace simqvfr::mod_api {
@@ -106,6 +107,11 @@ private:
         : game_(game), mod_(mod), guard_(std::make_unique<ModGuard>()) {
         guard_->id = game && game->id ? game->id : "?";
     }
+    // The mod's one-game features (mod_ext.h), asked for once by name; null: the mod has none (GameAdapter's default).
+    void find_extensions();
+    template <class T> const T* find(const char* name, uint32_t version);
+    // Entry `field` of extension table `t` (named `name` in the log), guarded; false where `t` is null or too short.
+    template <class T, class Fn> GuardedEntry<Fn> ext(const T* t, Fn T::* field, const char* name) const;
     // The mod's entry `field` (named `name` in the log), guarded; false when its table is too short for it, it left it
     // null, or a fault turned the mod off.
     template <class Fn> GuardedEntry<Fn> entry(Fn SqvfrMod::* field, const char* name) const;
@@ -116,6 +122,14 @@ private:
     std::unique_ptr<ModGuard> guard_;   // fail-soft (mod_guard.h)
     std::unique_ptr<FocusImages> images_;  // the mod's focus_images table as the core's FocusImages (first asked)
     bool imagesAsked_ = false;
+    const SqvfrModExtRoadFocus* roadFocus_ = nullptr;
+    const SqvfrModExtObjectDetail* objectDetail_ = nullptr;
+    const SqvfrModExtCarLighting* carLighting_ = nullptr;
+    const SqvfrModExtCopiesLayout* copiesLayout_ = nullptr;
+    const SqvfrModExtGameImage* gameImage_ = nullptr;
+    const SqvfrModExtDlssNr* dlssNr_ = nullptr;
+    const SqvfrModExtUpscaler* upscaler_ = nullptr;
+    const SqvfrModExtAdapterQvfr* adapterQvfr_ = nullptr;
 };
 
 }  // namespace simqvfr::mod_api

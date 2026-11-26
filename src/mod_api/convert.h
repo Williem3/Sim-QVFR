@@ -14,6 +14,7 @@
 #include "../quad/focus_mask.h"
 #include "../quad/views4_layout.h"
 #include "mod.hpp"
+#include "mod_ext.h"
 
 namespace simqvfr::mod_api {
 

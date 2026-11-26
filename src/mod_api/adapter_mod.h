@@ -4,12 +4,14 @@
 // directly. The step before a game moves into its own DLL (docs/architecture/mod-manager-plan.md, phase 1).
 #pragma once
 
+#include <cstring>
 #include <memory>
 
 #include "../games/adapter.h"
 #include "../quad/regulator_settings.h"
 #include "convert.h"
 #include "mod.hpp"
+#include "mod_ext.h"
 
 namespace simqvfr::mod_api {
 
@@ -54,7 +56,9 @@ private:
 
 class AdapterMod final : public sqvfr::Mod {
 public:
-    explicit AdapterMod(games::GameAdapter& adapter) : a_(adapter) {}
+    explicit AdapterMod(games::GameAdapter& adapter) : a_(adapter) { make_extensions(); }
+    AdapterMod(const AdapterMod&) = delete;  // its extension tables point at it
+    AdapterMod& operator=(const AdapterMod&) = delete;
 
     int32_t has_qvfr() override { return to_c(a_.has_qvfr()); }
     void views_offered(uint32_t w, uint32_t h) override { a_.views_offered(w, h); }
@@ -98,12 +102,7 @@ public:
         a_.qvfr_set_focus_mask(on, from_c(area), margin);
     }
     void qvfr_set_focus_visible(const float (&visible)[4]) override { a_.qvfr_set_focus_visible(visible); }
-    void qvfr_set_focus_corridor(bool on, int32_t w, int32_t h, int32_t spread, int32_t blend, bool show) override {
-        a_.qvfr_set_focus_corridor(on, w, h, spread, blend, show);
-    }
-    void qvfr_set_object_detail(int32_t percent) override { a_.qvfr_set_object_detail(percent); }
     void qvfr_set_dlss(const SqvfrDlssSettings& d) override { a_.qvfr_set_dlss(from_c(d)); }
-    void qvfr_set_nr(const SqvfrNrSettings& n) override { a_.qvfr_set_nr(from_c(n)); }
     bool qvfr_dlss_held() override { return a_.qvfr_dlss_held(); }
     void qvfr_target_sizes(int32_t (&render)[2], int32_t (&output)[2]) override {
         int r[2] = {}, o[2] = {};
@@ -127,16 +126,7 @@ public:
         c = to_c(f);
         return true;
     }
-    int32_t qvfr_copies_layout(const wchar_t* ini) override { return to_c(a_.qvfr_copies_layout(ini)); }
     double qvfr_fixation_m() override { return a_.qvfr_fixation_m(); }
-    int32_t qvfr_wants_game_image() override { return to_c(a_.qvfr_wants_game_image()); }
-    void qvfr_game_image(void* image, const int32_t (&rects)[4][4]) override {
-        int r[4][4];
-        for (int v = 0; v < 4; ++v)
-            for (int i = 0; i < 4; ++i)
-                r[v][i] = rects[v][i];
-        a_.qvfr_game_image(static_cast<ID3D11Texture2D*>(image), r);
-    }
     void qvfr_note_views(const SqvfrView* views, uint32_t count) override {
         XrView x[kViewsMax];
         const uint32_t n = views ? (count < kViewsMax ? count : kViewsMax) : 0;
@@ -165,39 +155,6 @@ public:
             case games::QvfrMultiView::eyesOnly: return SQVFR_MULTI_VIEW_EYES_ONLY;
             default: return SQVFR_MULTI_VIEW_NONE;
         }
-    }
-    bool qvfr_car_light_costs(double& gpu, double& cpu) override { return a_.qvfr_car_light_costs(gpu, cpu); }
-    bool qvfr_upscaler(const wchar_t*& badge, unsigned long long& evaluations) override {
-        return a_.qvfr_upscaler(badge, evaluations);
-    }
-    int32_t adapter_qvfr() override { return to_c(a_.adapter_qvfr()); }
-    void qvfr_set_regulator(const SqvfrRegulatorSettings& c, double density) override {
-        GpuRegulatorSettings s;
-        s.focus = c.focus != 0;
-        s.periphery = c.periphery != 0;
-        s.decreaseAbove = c.decreaseAbove;
-        s.increaseBelow = c.increaseBelow;
-        s.lowerFrames = c.lowerFrames;
-        s.raiseFrames = c.raiseFrames;
-        a_.qvfr_set_regulator(s, density);
-    }
-    void qvfr_set_density(double periphery, double width, double height) override {
-        a_.qvfr_set_density(periphery, width, height);
-    }
-    void qvfr_set_focus_look(double feather, double radius, bool outline, const float (&color)[4], double offset) override {
-        a_.qvfr_set_focus_look(feather, radius, outline, color, offset);
-    }
-    bool qvfr_regulator_status(SqvfrRegulatorStatus& out) override {
-        const games::QvfrRegulatorStatus r = a_.qvfr_regulator_status();
-        out = sqvfr::sized<SqvfrRegulatorStatus>();
-        out.active = to_c(r.active);
-        out.periphery = to_c(r.periphery);
-        out.focus = to_c(r.focus);
-        out.peripheryPercent = r.peripheryPercent;
-        out.densityPercent = r.densityPercent;
-        out.cutPeriphery = r.cutPeriphery;
-        out.cutDensity = r.cutDensity;
-        return true;
     }
 
     void early_start(const wchar_t* ini) override { a_.early_start(ini); }
@@ -235,9 +192,133 @@ public:
         return &imagesTable_;
     }
 
+    // The adapter's one-game features (mod_ext.h), each a table the core asks for by name. Every adapter has them all:
+    // GameAdapter's defaults answer for a game that hasn't the feature, as they did when it was built in.
+    const void* extension(const char* name, uint32_t version) override {
+        const auto is = [&](const char* n, uint32_t v) { return std::strcmp(name, n) == 0 && version == v; };
+        if (is(SQVFR_MOD_EXT_ROAD_FOCUS, SQVFR_MOD_EXT_ROAD_FOCUS_VERSION))
+            return &roadFocus_;
+        if (is(SQVFR_MOD_EXT_OBJECT_DETAIL, SQVFR_MOD_EXT_OBJECT_DETAIL_VERSION))
+            return &objectDetail_;
+        if (is(SQVFR_MOD_EXT_CAR_LIGHTING, SQVFR_MOD_EXT_CAR_LIGHTING_VERSION))
+            return &carLighting_;
+        if (is(SQVFR_MOD_EXT_COPIES_LAYOUT, SQVFR_MOD_EXT_COPIES_LAYOUT_VERSION))
+            return &copiesLayout_;
+        if (is(SQVFR_MOD_EXT_GAME_IMAGE, SQVFR_MOD_EXT_GAME_IMAGE_VERSION))
+            return &gameImage_;
+        if (is(SQVFR_MOD_EXT_DLSS_NR, SQVFR_MOD_EXT_DLSS_NR_VERSION))
+            return &dlssNr_;
+        if (is(SQVFR_MOD_EXT_UPSCALER, SQVFR_MOD_EXT_UPSCALER_VERSION))
+            return &upscaler_;
+        if (is(SQVFR_MOD_EXT_ADAPTER_QVFR, SQVFR_MOD_EXT_ADAPTER_QVFR_VERSION))
+            return &adapterQvfr_;
+        return nullptr;
+    }
+
 private:
+    static games::GameAdapter& game(void* self) { return static_cast<AdapterMod*>(self)->a_; }
+
+    void make_extensions() {
+        roadFocus_ = sqvfr::sized<SqvfrModExtRoadFocus>();
+        roadFocus_.self = this;
+        roadFocus_.set = [](void* s, int32_t on, int32_t w, int32_t h, int32_t spread, int32_t blend, int32_t show) {
+            game(s).qvfr_set_focus_corridor(on != 0, w, h, spread, blend, show != 0);
+        };
+        objectDetail_ = sqvfr::sized<SqvfrModExtObjectDetail>();
+        objectDetail_.self = this;
+        objectDetail_.set = [](void* s, int32_t percent) { game(s).qvfr_set_object_detail(percent); };
+        carLighting_ = sqvfr::sized<SqvfrModExtCarLighting>();
+        carLighting_.self = this;
+        carLighting_.costs = [](void* s, double* gpu, double* cpu) {
+            double g = 0, c = 0;
+            const bool ok = game(s).qvfr_car_light_costs(g, c);
+            if (gpu)
+                *gpu = g;
+            if (cpu)
+                *cpu = c;
+            return to_c(ok);
+        };
+        copiesLayout_ = sqvfr::sized<SqvfrModExtCopiesLayout>();
+        copiesLayout_.self = this;
+        copiesLayout_.copies_layout = [](void* s, const wchar_t* ini) { return to_c(game(s).qvfr_copies_layout(ini)); };
+        gameImage_ = sqvfr::sized<SqvfrModExtGameImage>();
+        gameImage_.self = this;
+        gameImage_.wants = [](void* s) { return to_c(game(s).qvfr_wants_game_image()); };
+        gameImage_.image = [](void* s, void* image, const int32_t rects[4][4]) {
+            int r[4][4];
+            for (int v = 0; v < 4; ++v)
+                for (int i = 0; i < 4; ++i)
+                    r[v][i] = rects[v][i];
+            game(s).qvfr_game_image(static_cast<ID3D11Texture2D*>(image), r);
+        };
+        dlssNr_ = sqvfr::sized<SqvfrModExtDlssNr>();
+        dlssNr_.self = this;
+        dlssNr_.set = [](void* s, const SqvfrNrSettings* n) {
+            if (n)
+                game(s).qvfr_set_nr(from_c(sqvfr::read_sized(n)));
+        };
+        upscaler_ = sqvfr::sized<SqvfrModExtUpscaler>();
+        upscaler_.self = this;
+        upscaler_.badge = [](void* s, const wchar_t** badge, uint64_t* evaluations) {
+            const wchar_t* b = nullptr;
+            unsigned long long n = 0;
+            const bool ok = game(s).qvfr_upscaler(b, n);
+            if (badge)
+                *badge = ok ? b : nullptr;
+            if (evaluations)
+                *evaluations = ok ? n : 0;
+            return to_c(ok);
+        };
+        adapterQvfr_ = sqvfr::sized<SqvfrModExtAdapterQvfr>();
+        adapterQvfr_.self = this;
+        adapterQvfr_.adapter_qvfr = [](void* s) { return to_c(game(s).adapter_qvfr()); };
+        adapterQvfr_.set_regulator = [](void* s, const SqvfrRegulatorSettings* in, double density) {
+            if (!in)
+                return;
+            const SqvfrRegulatorSettings c = sqvfr::read_sized(in);
+            GpuRegulatorSettings r;
+            r.focus = c.focus != 0;
+            r.periphery = c.periphery != 0;
+            r.decreaseAbove = c.decreaseAbove;
+            r.increaseBelow = c.increaseBelow;
+            r.lowerFrames = c.lowerFrames;
+            r.raiseFrames = c.raiseFrames;
+            game(s).qvfr_set_regulator(r, density);
+        };
+        adapterQvfr_.set_density = [](void* s, double periphery, double width, double height) {
+            game(s).qvfr_set_density(periphery, width, height);
+        };
+        adapterQvfr_.set_focus_look = [](void* s, double feather, double radius, int32_t outline, const float color[4],
+                                         double offset) {
+            static const float none[4] = {0, 0, 0, 0};
+            game(s).qvfr_set_focus_look(feather, radius, outline != 0,
+                                        *reinterpret_cast<const float(*)[4]>(color ? color : none), offset);
+        };
+        adapterQvfr_.regulator_status = [](void* s, SqvfrRegulatorStatus* out) {
+            const games::QvfrRegulatorStatus r = game(s).qvfr_regulator_status();
+            SqvfrRegulatorStatus c = sqvfr::sized<SqvfrRegulatorStatus>();
+            c.active = to_c(r.active);
+            c.periphery = to_c(r.periphery);
+            c.focus = to_c(r.focus);
+            c.peripheryPercent = r.peripheryPercent;
+            c.densityPercent = r.densityPercent;
+            c.cutPeriphery = r.cutPeriphery;
+            c.cutDensity = r.cutDensity;
+            sqvfr::write_sized(out, c);
+            return int32_t{1};
+        };
+    }
+
     static constexpr uint32_t kViewsMax = 16;
     games::GameAdapter& a_;
+    SqvfrModExtRoadFocus roadFocus_ = {};
+    SqvfrModExtObjectDetail objectDetail_ = {};
+    SqvfrModExtCarLighting carLighting_ = {};
+    SqvfrModExtCopiesLayout copiesLayout_ = {};
+    SqvfrModExtGameImage gameImage_ = {};
+    SqvfrModExtDlssNr dlssNr_ = {};
+    SqvfrModExtUpscaler upscaler_ = {};
+    SqvfrModExtAdapterQvfr adapterQvfr_ = {};
     std::unique_ptr<FocusImagesMod> images_;
     SqvfrFocusImages imagesTable_ = {};
 };

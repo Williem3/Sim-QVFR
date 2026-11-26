@@ -140,7 +140,7 @@ contract. Any method you don't override answers "the core's default".
 | **Live periphery and focus resolution** | Resolution changes while driving, from the headset menu or Auto-fit | Turn on `liveResolution` (section 7). Answer `qvfr_live_resolution` with 1, then apply `qvfr_set_live_layout` each time it's called. The game keeps the size it launched with; you draw into the part the new size needs. Only lowering works live; raising above the launch size waits for the next start. |
 | **Focus area size and position** | The sharp box's size and offset, changed live | Apply `qvfr_set_live` (the focus box's share of the eye, width and height). |
 | **Eye tracking** | The focus box follows the player's eyes | Answer `wants_gaze` with 1 and aim the focus views from `qvfr_set_gaze`. The core reads the tracker, applies the dead-zone, and makes both eyes' boxes meet where the eyes converge. |
-| **Foveated DLAA / DLSS (and FSR, DLSS-NR)** | DLAA on the periphery, DLAA or upscaling on the focus views | Your views need what the upscaler needs: colour, depth and motion vectors per view, and sub-pixel jitter. Apply `qvfr_jitter_views` to the cameras you draw with, and `qvfr_set_dlss` / `qvfr_set_nr` for the settings. `qvfr_target_sizes` reports render and output sizes. |
+| **Foveated DLAA / DLSS (and FSR)** | DLAA on the periphery, DLAA or upscaling on the focus views | Your views need what the upscaler needs: colour, depth and motion vectors per view, and sub-pixel jitter. Apply `qvfr_jitter_views` to the cameras you draw with, and `qvfr_set_dlss` for the settings. `qvfr_target_sizes` reports render and output sizes. |
 | **Focus mask and corner radius** | The focus views skip pixels outside the focus shape (a rounded box, or a free-form outline) | Turn on `focusMask` (section 7). Apply `qvfr_set_focus_mask` (the focus area and a margin): keep the focus views from rendering outside the area, for example with a depth mask drawn before the scene so its draws skip those pixels (early depth). Stay a margin outside the shape, so nothing that is shown, or that DLSS, sharpening or ambient occlusion read next to it, is lost. The rounding and the feather come with `qvfr_set_look`. |
 | **View crop** | The game stops drawing the edges a helmet would hide | Turn on `fovCrop` (section 7). Nothing else when the game renders the field of view OpenXR gives it: the core narrows it. A game with fixed cameras has to apply the layout's `cropWidth` / `cropHeight`. |
 | **Helmet overlay** (racing-style games) | A visor round the view, lit by the scene | Nothing: the core draws it over the composed eyes. Turn on `helmet` in your game's `features` (section 7) so the launcher offers it. |
@@ -162,6 +162,9 @@ The less your mod does, the more of this works without extra code. The order to 
   table from a class. Don't pass C++ types, STL containers or exceptions through the table.
 - **One export:** `sqvfr_mod_entry(const SqvfrHost* host)`. Check `host->abi == SQVFR_ABI_VERSION`. Pick the game
   from `host->gameId` and return a table whose `gameId` is that game. Return null to refuse; log why first.
+- **What's in the tables is for every mod.** Both tables also have an `extension` entry (a further table by name and
+  version). Sim-QVFR's own mods use it for one game's features and Sim-QVFR's internals; those aren't in the SDK and
+  aren't promised to anyone else. A community mod leaves the mod's `extension` at null (`sqvfr::Mod`'s default).
 - **Append-only.** Both tables start with their own `size`. Read a host entry only when `host->size` covers it
   (`mod.hpp`'s helpers do this). The core does the same with yours. A breaking change is a new `SQVFR_ABI_VERSION`,
   and the core refuses a table of another version.

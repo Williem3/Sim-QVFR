@@ -280,9 +280,16 @@ uint64_t host_mvs_count(int32_t what) {
         case SQVFR_MVS_COUNT_LAYOUT_GENERATION: return mvs::mvr_probe_layout_generation();
         case SQVFR_MVS_COUNT_SHADER_GENERATION: return mvs::mvr_shader_generation();
         case SQVFR_MVS_COUNT_PIXEL_SHADER_GENERATION: return mvs::mvr_pixel_shader_generation();
-        case SQVFR_MVS_COUNT_YEBIS_COPIES: return mvs::mvr_probe_yebis_copies();
-        case SQVFR_MVS_COUNT_YEBIS_COMPOSITES: return mvs::mvr_probe_stats().yebisComposites;
-        case SQVFR_MVS_COUNT_FINAL_BLITS: return mvs::mvr_probe_final_blits();
+        default: return 0;
+    }
+}
+
+uint64_t host_mvc_count(int32_t what) {
+    namespace mvs = simqvfr::mvs;
+    switch (what) {
+        case SQVFR_MVC_YEBIS_COPIES: return mvs::mvr_probe_yebis_copies();
+        case SQVFR_MVC_YEBIS_COMPOSITES: return mvs::mvr_probe_stats().yebisComposites;
+        case SQVFR_MVC_FINAL_BLITS: return mvs::mvr_probe_final_blits();
         default: return 0;
     }
 }
@@ -382,6 +389,66 @@ int32_t host_probe_set_observer(const char* name, void (*fn)(void* self)) { retu
 
 // ---- Extensions by name (mod_ext.h) ----
 
+const SqvfrExtAftermath& aftermath_table() {
+    static const SqvfrExtAftermath t = [] {
+        SqvfrExtAftermath c = sqvfr::sized<SqvfrExtAftermath>();
+        c.built = host_aftermath_built;
+        c.enable_dumps = host_aftermath_enable_dumps;
+        c.attach = host_aftermath_attach;
+        c.mark = host_aftermath_mark;
+        c.marking = host_aftermath_marking;
+        c.set_marker_names = host_aftermath_set_marker_names;
+        c.after_removal = host_aftermath_after_removal;
+        c.detach = host_aftermath_detach;
+        return c;
+    }();
+    return t;
+}
+
+const SqvfrExtPassCensus& pass_census_table() {
+    static const SqvfrExtPassCensus t = [] {
+        SqvfrExtPassCensus c = sqvfr::sized<SqvfrExtPassCensus>();
+        c.installed = host_pass_census_installed;
+        c.barrier_after_next_dispatch = host_pass_census_barrier;
+        c.set_view_columns = host_pass_census_set_view_columns;
+        return c;
+    }();
+    return t;
+}
+
+const SqvfrExtDiagnostics& diagnostics_table() {
+    static const SqvfrExtDiagnostics t = [] {
+        SqvfrExtDiagnostics c = sqvfr::sized<SqvfrExtDiagnostics>();
+        c.probe_set_observer = host_probe_set_observer;
+        c.frame_part_add = host_frame_part_add;
+        c.d3d11_capture_armed = host_d3d11_capture_armed;
+        c.request_game_exit = host_request_game_exit;
+        return c;
+    }();
+    return t;
+}
+
+const SqvfrExtSwitches& switches_table() {
+    static const SqvfrExtSwitches t = [] {
+        SqvfrExtSwitches c = sqvfr::sized<SqvfrExtSwitches>();
+        c.stock_wanted = host_stock_wanted;
+        c.set_stock_active = host_set_stock_active;
+        c.note_scene_frame = host_note_scene_frame;
+        c.car_lighting_bits = host_car_lighting_bits;
+        return c;
+    }();
+    return t;
+}
+
+const SqvfrExtMultiViewCounters& multi_view_counters_table() {
+    static const SqvfrExtMultiViewCounters t = [] {
+        SqvfrExtMultiViewCounters c = sqvfr::sized<SqvfrExtMultiViewCounters>();
+        c.count = host_mvc_count;
+        return c;
+    }();
+    return t;
+}
+
 // The first-party mods' host tables (one mod per process; a few for the tests).
 std::atomic<const SqvfrHost*> firstPartyHosts[8] = {};
 
@@ -393,6 +460,14 @@ struct Extension {
 };
 const Extension kExtensions[] = {
     {SQVFR_EXT_GAME_CODE, SQVFR_EXT_GAME_CODE_VERSION, true, [] { return static_cast<const void*>(&game_code_table()); }},
+    {SQVFR_EXT_AFTERMATH, SQVFR_EXT_AFTERMATH_VERSION, true, [] { return static_cast<const void*>(&aftermath_table()); }},
+    {SQVFR_EXT_PASS_CENSUS, SQVFR_EXT_PASS_CENSUS_VERSION, true,
+     [] { return static_cast<const void*>(&pass_census_table()); }},
+    {SQVFR_EXT_DIAGNOSTICS, SQVFR_EXT_DIAGNOSTICS_VERSION, true,
+     [] { return static_cast<const void*>(&diagnostics_table()); }},
+    {SQVFR_EXT_SWITCHES, SQVFR_EXT_SWITCHES_VERSION, true, [] { return static_cast<const void*>(&switches_table()); }},
+    {SQVFR_EXT_MULTI_VIEW_COUNTERS, SQVFR_EXT_MULTI_VIEW_COUNTERS_VERSION, true,
+     [] { return static_cast<const void*>(&multi_view_counters_table()); }},
 };
 
 // Once per mod and name, so a mod asking every frame doesn't fill the log.
@@ -422,8 +497,12 @@ const void* host_extension(const SqvfrHost* host, const char* name, uint32_t ver
             return nullptr;
         }
         if (e.firstPartyOnly && !first_party_host(host)) {
-            log_once(host, name, "refused: only Sim-QVFR's own mods have it (a community mod works at the API level and "
-                                 "never patches or hooks a game's code)");
+            log_once(host, name,
+                     std::strcmp(name, SQVFR_EXT_GAME_CODE) == 0
+                         ? "refused: only Sim-QVFR's own mods have it (a community mod works at the API level and never "
+                           "patches or hooks a game's code)"
+                         : "refused: only Sim-QVFR's own mods have it (an internal of Sim-QVFR's, no promise to "
+                           "community mods)");
             return nullptr;
         }
         return e.table();
@@ -471,7 +550,6 @@ const SqvfrHost& host_table() {
         h.log = host_log;
         h.ini_path = host_ini_path;
         h.captures_dir = host_captures_dir;
-        h.request_game_exit = host_request_game_exit;
         h.log_debug_on = host_log_debug_on;
         h.log_dir = host_log_dir;
         h.d3d11_hooks_install = host_d3d11_hooks_install;
@@ -487,28 +565,10 @@ const SqvfrHost& host_table() {
         h.nvapi_query = host_nvapi_query;
         h.nvapi_set_two_views = host_nvapi_set_two_views;
         h.nvapi_status_name = host_nvapi_status_name;
-        h.aftermath_built = host_aftermath_built;
-        h.aftermath_enable_dumps = host_aftermath_enable_dumps;
-        h.aftermath_attach = host_aftermath_attach;
-        h.aftermath_mark = host_aftermath_mark;
-        h.aftermath_marking = host_aftermath_marking;
-        h.aftermath_set_marker_names = host_aftermath_set_marker_names;
-        h.aftermath_after_removal = host_aftermath_after_removal;
-        h.aftermath_detach = host_aftermath_detach;
         h.hang_watch_on_fire = host_hang_watch_on_fire;
-        h.stock_wanted = host_stock_wanted;
-        h.set_stock_active = host_set_stock_active;
-        h.note_scene_frame = host_note_scene_frame;
         h.eye_off = host_eye_off;
-        h.car_lighting_bits = host_car_lighting_bits;
         h.modId = "";  // PluginAdapter::load names the mod in its own copy
         h.mod_setting = host_mod_setting;
-        h.pass_census_installed = host_pass_census_installed;
-        h.pass_census_barrier_after_next_dispatch = host_pass_census_barrier;
-        h.pass_census_set_view_columns = host_pass_census_set_view_columns;
-        h.probe_set_observer = host_probe_set_observer;
-        h.frame_part_add = host_frame_part_add;
-        h.d3d11_capture_armed = host_d3d11_capture_armed;
         h.multi_view_shaders_count = host_mvs_count;
         h.core_dir = host_core_dir;
         h.d3d11_hooks_retarget = host_d3d11_hooks_retarget;

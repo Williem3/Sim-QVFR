@@ -43,17 +43,33 @@ template <class Fn> Fn entry(Fn SqvfrHost::* field) {
     return offset + sizeof(Fn) <= host->size ? host->*field : nullptr;
 }
 
-// The first-party patching services (mod_ext.h sqvfr.game_code), asked for once, when first used.
-const SqvfrExtGameCode* game_code() {
-    static const SqvfrExtGameCode* code = [] {
-        auto fn = entry(&SqvfrHost::extension);
-        const auto* t = fn ? static_cast<const SqvfrExtGameCode*>(fn(host, SQVFR_EXT_GAME_CODE, SQVFR_EXT_GAME_CODE_VERSION))
-                           : nullptr;
-        return t && t->size >= sizeof(SqvfrExtGameCode) ? t : nullptr;
-    }();
-    return code;
+// A first-party extension of the core's (mod_ext.h), asked for once, when first used; null when the core has none (an
+// older core, or this mod taken for a community one): the shim's services then answer as unavailable.
+template <class T> const T* find_extension(const char* name, uint32_t version) {
+    auto fn = entry(&SqvfrHost::extension);
+    const auto* t = fn ? static_cast<const T*>(fn(host, name, version)) : nullptr;
+    return t && t->size >= sizeof(T) ? t : nullptr;
 }
-#define SQVFR_CODE(field, fallback, ...) (game_code() ? game_code()->field(__VA_ARGS__) : (fallback))
+#define SQVFR_EXTENSION(fn, T, name)                                                \
+    const T* fn() {                                                                 \
+        static const T* t = find_extension<T>(name, name##_VERSION);                \
+        return t;                                                                   \
+    }
+SQVFR_EXTENSION(game_code, SqvfrExtGameCode, SQVFR_EXT_GAME_CODE)
+SQVFR_EXTENSION(aftermath_ext, SqvfrExtAftermath, SQVFR_EXT_AFTERMATH)
+SQVFR_EXTENSION(pass_census_ext, SqvfrExtPassCensus, SQVFR_EXT_PASS_CENSUS)
+SQVFR_EXTENSION(diagnostics_ext, SqvfrExtDiagnostics, SQVFR_EXT_DIAGNOSTICS)
+SQVFR_EXTENSION(switches_ext, SqvfrExtSwitches, SQVFR_EXT_SWITCHES)
+SQVFR_EXTENSION(counters_ext, SqvfrExtMultiViewCounters, SQVFR_EXT_MULTI_VIEW_COUNTERS)
+#undef SQVFR_EXTENSION
+// `table()->field(...)`, or `fallback` without the extension.
+#define SQVFR_EXT(table, field, fallback, ...) (table() ? table()->field(__VA_ARGS__) : (fallback))
+#define SQVFR_EXT_DO(table, field, ...) \
+    do {                                \
+        if (table())                    \
+            table()->field(__VA_ARGS__); \
+    } while (0)
+#define SQVFR_CODE(field, fallback, ...) SQVFR_EXT(game_code, field, fallback, __VA_ARGS__)
 
 #define SQVFR_CALL(field, fallback, ...) \
     (entry(&SqvfrHost::field) ? entry(&SqvfrHost::field)(__VA_ARGS__) : (fallback))
@@ -119,9 +135,11 @@ std::wstring core_directory() {
     return dir ? dir : L"";
 }
 
-void frame_part_add(FramePart part, uint64_t ticks) { SQVFR_DO(frame_part_add, static_cast<int32_t>(part), ticks); }
+void frame_part_add(FramePart part, uint64_t ticks) {
+    SQVFR_EXT_DO(diagnostics_ext, frame_part_add, static_cast<int32_t>(part), ticks);
+}
 
-uint64_t d3d11_capture_armed() { return SQVFR_CALL(d3d11_capture_armed, uint64_t{0}); }
+uint64_t d3d11_capture_armed() { return SQVFR_EXT(diagnostics_ext, d3d11_capture_armed, uint64_t{0}); }
 
 // ---- engine/context_hooks.h: the mod's observers behind the host's C ones ----
 
@@ -248,16 +266,18 @@ const char* status_name(int status) { return SQVFR_CALL(nvapi_status_name, "unkn
 
 namespace aftermath {
 
-bool built() { return SQVFR_CALL(aftermath_built, 0) != 0; }
-bool enable_dumps() { return SQVFR_CALL(aftermath_enable_dumps, 0) != 0; }
+bool built() { return SQVFR_EXT(aftermath_ext, built, 0) != 0; }
+bool enable_dumps() { return SQVFR_EXT(aftermath_ext, enable_dumps, 0) != 0; }
 bool attach(ID3D11Device* device, ID3D11DeviceContext* context, bool shaderErrors) {
-    return SQVFR_CALL(aftermath_attach, 0, device, context, shaderErrors ? 1 : 0) != 0;
+    return SQVFR_EXT(aftermath_ext, attach, 0, device, context, shaderErrors ? 1 : 0) != 0;
 }
-void mark(uint64_t code) { SQVFR_DO(aftermath_mark, code); }
-bool marking() { return SQVFR_CALL(aftermath_marking, 0) != 0; }
-void set_marker_names(void (*name)(uint64_t code, char* out, unsigned size)) { SQVFR_DO(aftermath_set_marker_names, name); }
-void after_removal(unsigned waitMs) { SQVFR_DO(aftermath_after_removal, waitMs); }
-void detach() { SQVFR_DO(aftermath_detach); }
+void mark(uint64_t code) { SQVFR_EXT_DO(aftermath_ext, mark, code); }
+bool marking() { return SQVFR_EXT(aftermath_ext, marking, 0) != 0; }
+void set_marker_names(void (*name)(uint64_t code, char* out, unsigned size)) {
+    SQVFR_EXT_DO(aftermath_ext, set_marker_names, name);
+}
+void after_removal(unsigned waitMs) { SQVFR_EXT_DO(aftermath_ext, after_removal, waitMs); }
+void detach() { SQVFR_EXT_DO(aftermath_ext, detach); }
 
 }  // namespace aftermath
 
@@ -277,11 +297,13 @@ GpuLoad gpu_load_latest() {
 
 // ---- The layer's switches (quad/showcase.h, eye_off.h, car_lighting.h): the core's copy, read through the host ----
 
-bool stock_wanted() { return SQVFR_CALL(stock_wanted, 0) != 0; }
-void set_stock_active(bool on) { SQVFR_DO(set_stock_active, on ? 1 : 0); }
-void note_scene_frame() { SQVFR_DO(note_scene_frame); }
+bool stock_wanted() { return SQVFR_EXT(switches_ext, stock_wanted, 0) != 0; }
+void set_stock_active(bool on) { SQVFR_EXT_DO(switches_ext, set_stock_active, on ? 1 : 0); }
+void note_scene_frame() { SQVFR_EXT_DO(switches_ext, note_scene_frame); }
 int eye_off() { return SQVFR_CALL(eye_off, kEyeOffNone); }
-uint64_t car_lighting_current_bits() { return SQVFR_CALL(car_lighting_bits, car_lighting_bits(CarLighting{})); }
+uint64_t car_lighting_current_bits() {
+    return SQVFR_EXT(switches_ext, car_lighting_bits, car_lighting_bits(CarLighting{}));
+}
 
 // ---- games/identity_adapter.h: its one out-of-line method (adapters.cpp in the core; no local analysis in a mod) ----
 
@@ -321,14 +343,17 @@ bool mvr_probe_layouts_to_check() { return mvs_count(SQVFR_MVS_COUNT_LAYOUTS_TO_
 uint64_t mvr_probe_layout_generation() { return mvs_count(SQVFR_MVS_COUNT_LAYOUT_GENERATION); }
 uint64_t mvr_shader_generation() { return mvs_count(SQVFR_MVS_COUNT_SHADER_GENERATION); }
 uint64_t mvr_pixel_shader_generation() { return mvs_count(SQVFR_MVS_COUNT_PIXEL_SHADER_GENERATION); }
-uint64_t mvr_probe_yebis_copies() { return mvs_count(SQVFR_MVS_COUNT_YEBIS_COPIES); }
-uint64_t mvr_probe_final_blits() { return mvs_count(SQVFR_MVS_COUNT_FINAL_BLITS); }
+namespace {
+uint64_t mvc_count(int32_t what) { return SQVFR_EXT(counters_ext, count, uint64_t{0}, what); }
+}  // namespace
+uint64_t mvr_probe_yebis_copies() { return mvc_count(SQVFR_MVC_YEBIS_COPIES); }
+uint64_t mvr_probe_final_blits() { return mvc_count(SQVFR_MVC_FINAL_BLITS); }
 // A mod's copy of the stats: the counters a game mod logs (the rest stay the core's, in its own log lines).
 MvrProbeStats mvr_probe_stats() {
     MvrProbeStats s;
-    s.yebisCopies = mvs_count(SQVFR_MVS_COUNT_YEBIS_COPIES);
-    s.yebisComposites = mvs_count(SQVFR_MVS_COUNT_YEBIS_COMPOSITES);
-    s.finalBlits = mvs_count(SQVFR_MVS_COUNT_FINAL_BLITS);
+    s.yebisCopies = mvc_count(SQVFR_MVC_YEBIS_COPIES);
+    s.yebisComposites = mvc_count(SQVFR_MVC_YEBIS_COMPOSITES);
+    s.finalBlits = mvc_count(SQVFR_MVC_FINAL_BLITS);
     return s;
 }
 const char* mvr_backend_name(MvrBackend backend) {
@@ -389,11 +414,13 @@ const char* hook_status_name(int status) { return SQVFR_CODE(hook_status_name, "
 
 namespace simqvfr {
 
-bool pass_census_installed() { return SQVFR_CALL(pass_census_installed, 0) != 0; }
-void pass_census_barrier_after_next_dispatch() { SQVFR_DO(pass_census_barrier_after_next_dispatch); }
+bool pass_census_installed() { return SQVFR_EXT(pass_census_ext, installed, 0) != 0; }
+void pass_census_barrier_after_next_dispatch() { SQVFR_EXT_DO(pass_census_ext, barrier_after_next_dispatch); }
 void pass_census_set_view_columns(const int (&left)[4], const int (&width)[4]) {
-    SQVFR_DO(pass_census_set_view_columns, left, width);
+    SQVFR_EXT_DO(pass_census_ext, set_view_columns, left, width);
 }
-bool probe_set_observer(const char* name, void (*fn)(void* self)) { return SQVFR_CALL(probe_set_observer, 0, name, fn) != 0; }
+bool probe_set_observer(const char* name, void (*fn)(void* self)) {
+    return SQVFR_EXT(diagnostics_ext, probe_set_observer, 0, name, fn) != 0;
+}
 
 }  // namespace simqvfr

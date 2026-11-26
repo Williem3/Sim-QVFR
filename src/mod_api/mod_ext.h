@@ -1,10 +1,12 @@
-/* Sim-QVFR's own extensions of the mod ABI (mod_api.h): services and entries only Sim-QVFR's first-party game mods
- * use, looked up by name (SqvfrHost::extension) rather than frozen into the public tables. Not part of the SDK: an
- * extension is no promise to community mods, and one can go away (the lookup then answers null) without breaking ABI 1.
+/* Sim-QVFR's own extensions of the mod ABI (mod_api.h): services and entries only Sim-QVFR's own game mods use,
+ * looked up by name (SqvfrHost::extension, SqvfrMod::extension) rather than frozen into the public tables. Not part of
+ * the SDK: an extension is no promise to community mods, and one can go away (the lookup then answers null) without
+ * breaking ABI 1.
  *
- * Each extension is a table that starts with its own size, read and grown like the ABI's tables, under a name and a
- * version: a change that can't be an append is the same name at the next version. The host answers a name only at the
- * version it has.
+ * Each extension is a table that starts with its own size (a mod's extension then its `self`), read and grown like the
+ * ABI's tables, under a name and a version: a change that can't be an append is the same name at the next version.
+ * Each side answers a name only at the version it has. Every host extension here is for first-party mods only: a
+ * community mod asking for one gets null, and the log says so.
  */
 #ifndef SIM_QVFR_MOD_EXT_H
 #define SIM_QVFR_MOD_EXT_H
@@ -15,10 +17,10 @@
 extern "C" {
 #endif
 
-/* ---- core -> mod (SqvfrHost::extension) ---- */
+/* ==== core -> mod (SqvfrHost::extension) ==== */
 
-/* Patching and hooking the game's own code (engine/code_patch.h): first-party mods only. A community mod asking for it
- * gets null, and the log says so (AGENTS.md section 2: a mod works at the API layer, never on the game's code). */
+/* Patching and hooking the game's own code (engine/code_patch.h). AGENTS.md section 2: a community mod works at the API
+ * layer, never on the game's code. */
 #define SQVFR_EXT_GAME_CODE "sqvfr.game_code"
 #define SQVFR_EXT_GAME_CODE_VERSION 1u
 typedef struct SqvfrExtGameCode {
@@ -48,6 +50,179 @@ typedef struct SqvfrExtGameCode {
     /* `size` bytes at `address` are committed and readable. */
     int32_t (*readable)(const void* address, size_t size);
 } SqvfrExtGameCode;
+
+/* NVIDIA Nsight Aftermath GPU crash dumps (probe/aftermath.h; dev builds with the SDK, else they do nothing). */
+#define SQVFR_EXT_AFTERMATH "sqvfr.aftermath"
+#define SQVFR_EXT_AFTERMATH_VERSION 1u
+typedef struct SqvfrExtAftermath {
+    uint32_t size;
+    int32_t (*built)(void);
+    int32_t (*enable_dumps)(void);
+    int32_t (*attach)(void* device, void* context, int32_t shaderErrors);
+    void (*mark)(uint64_t code);
+    int32_t (*marking)(void);
+    void (*set_marker_names)(void (*name)(uint64_t code, char* out, unsigned size));
+    void (*after_removal)(unsigned waitMs);
+    void (*detach)(void);
+} SqvfrExtAftermath;
+
+/* The core's D3D12 pass census (probe/pass_census.h): whether it runs, a barrier after the next dispatch, and the four
+ * views' columns (left edge and width each). */
+#define SQVFR_EXT_PASS_CENSUS "sqvfr.pass_census"
+#define SQVFR_EXT_PASS_CENSUS_VERSION 1u
+typedef struct SqvfrExtPassCensus {
+    uint32_t size;
+    int32_t (*installed)(void);
+    void (*barrier_after_next_dispatch)(void);
+    void (*set_view_columns)(const int32_t left[4], const int32_t width[4]);
+} SqvfrExtPassCensus;
+
+/* Diagnostics of the core's that a game's code feeds. */
+#define SQVFR_EXT_DIAGNOSTICS "sqvfr.diagnostics"
+#define SQVFR_EXT_DIAGNOSTICS_VERSION 1u
+typedef struct SqvfrExtDiagnostics {
+    uint32_t size;
+    /* Developer probes on the game's exe (probe/probe.h): `fn(self)` at each entry to the named target. */
+    int32_t (*probe_set_observer)(const char* name, void (*fn)(void* self));
+    /* The layer's own work inside the game's xrEndFrame, by part (probe/frame_parts.h FramePart): `ticks` of
+     * QueryPerformanceCounter added to `part`, one call counted. */
+    void (*frame_part_add)(int32_t part, uint64_t ticks);
+    /* The D3D11 frame capture hotkey's arm (probe/d3d11_capture.h d3d11_capture_armed): 0 none. */
+    uint64_t (*d3d11_capture_armed)(void);
+    /* Asks the game to close as its window's close button does (diagnostic runs); how many windows were asked. */
+    int32_t (*request_game_exit)(const char* why);
+} SqvfrExtDiagnostics;
+
+/* The layer's switches a game's code shares (quad/showcase.h, car_lighting.h). */
+#define SQVFR_EXT_SWITCHES "sqvfr.switches"
+#define SQVFR_EXT_SWITCHES_VERSION 1u
+typedef struct SqvfrExtSwitches {
+    uint32_t size;
+    int32_t (*stock_wanted)(void);
+    void (*set_stock_active)(int32_t on);
+    void (*note_scene_frame)(void);
+    uint64_t (*car_lighting_bits)(void); /* quad/car_lighting.h's packed settings */
+} SqvfrExtSwitches;
+
+/* The multi-view shader service's counters of one game's post chain (engine/multi_view_shaders.h MvrProbeStats). */
+#define SQVFR_EXT_MULTI_VIEW_COUNTERS "sqvfr.multi_view_counters"
+#define SQVFR_EXT_MULTI_VIEW_COUNTERS_VERSION 1u
+enum { SQVFR_MVC_YEBIS_COPIES = 0, SQVFR_MVC_YEBIS_COMPOSITES = 1, SQVFR_MVC_FINAL_BLITS = 2 };
+typedef struct SqvfrExtMultiViewCounters {
+    uint32_t size;
+    uint64_t (*count)(int32_t what); /* SQVFR_MVC_*; 0 for one it doesn't know */
+} SqvfrExtMultiViewCounters;
+
+/* ==== mod -> core (SqvfrMod::extension): one game's features, each a table with the mod's `self` ==== */
+
+/* games/adapter.h qvfr_set_focus_corridor: "Road focus" (LMU). */
+#define SQVFR_MOD_EXT_ROAD_FOCUS "sqvfr.road_focus"
+#define SQVFR_MOD_EXT_ROAD_FOCUS_VERSION 1u
+typedef struct SqvfrModExtRoadFocus {
+    uint32_t size;
+    void* self;
+    void (*set)(void* self, int32_t on, int32_t widthM, int32_t heightDm, int32_t spreadDeg, int32_t blendDm,
+                int32_t show);
+} SqvfrModExtRoadFocus;
+
+/* games/adapter.h qvfr_set_object_detail (LMU). */
+#define SQVFR_MOD_EXT_OBJECT_DETAIL "sqvfr.object_detail"
+#define SQVFR_MOD_EXT_OBJECT_DETAIL_VERSION 1u
+typedef struct SqvfrModExtObjectDetail {
+    uint32_t size;
+    void* self;
+    void (*set)(void* self, int32_t percent);
+} SqvfrModExtObjectDetail;
+
+/* games/adapter.h qvfr_car_light_costs: what the car lighting costs (LMU). 0: not measured. */
+#define SQVFR_MOD_EXT_CAR_LIGHTING "sqvfr.car_lighting"
+#define SQVFR_MOD_EXT_CAR_LIGHTING_VERSION 1u
+typedef struct SqvfrModExtCarLighting {
+    uint32_t size;
+    void* self;
+    int32_t (*costs)(void* self, double* gpuMs, double* cpuMs);
+} SqvfrModExtCarLighting;
+
+/* games/adapter.h qvfr_copies_layout (ACC's gates). */
+#define SQVFR_MOD_EXT_COPIES_LAYOUT "sqvfr.copies_layout"
+#define SQVFR_MOD_EXT_COPIES_LAYOUT_VERSION 1u
+typedef struct SqvfrModExtCopiesLayout {
+    uint32_t size;
+    void* self;
+    int32_t (*copies_layout)(void* self, const wchar_t* ini); /* (query) */
+} SqvfrModExtCopiesLayout;
+
+/* games/adapter.h qvfr_wants_game_image, qvfr_game_image: the game's own image of the views. `texture` an
+ * ID3D11Texture2D*. */
+#define SQVFR_MOD_EXT_GAME_IMAGE "sqvfr.game_image"
+#define SQVFR_MOD_EXT_GAME_IMAGE_VERSION 1u
+typedef struct SqvfrModExtGameImage {
+    uint32_t size;
+    void* self;
+    int32_t (*wants)(void* self); /* (query) */
+    void (*image)(void* self, void* texture, const int32_t rects[4][4]);
+} SqvfrModExtGameImage;
+
+/* engine/nr_settings.h NrSettings: DLSS-NR on Sim-QVFR's own DLSS views (LMU). */
+typedef struct SqvfrNrSettings {
+    uint32_t size;
+    int32_t on;
+    const wchar_t* folder;
+    int32_t preset, style, intensity, localTone, localStructure;
+    int32_t autoMask, periphery;
+    int32_t focusScale, peripheryScale, workingLimit, peripheryCoverage, edgeBlend;
+    int32_t beforeDlss;
+    int32_t exposure;
+    int32_t inputGamma, autoExposure;
+    int32_t maxGain;
+    int32_t saveFrames;
+} SqvfrNrSettings;
+#define SQVFR_MOD_EXT_DLSS_NR "sqvfr.dlss_nr"
+#define SQVFR_MOD_EXT_DLSS_NR_VERSION 1u
+typedef struct SqvfrModExtDlssNr {
+    uint32_t size;
+    void* self;
+    void (*set)(void* self, const SqvfrNrSettings* settings);
+} SqvfrModExtDlssNr;
+
+/* games/adapter.h qvfr_upscaler: the overlay's name for the game's upscaler of the core's engine (lives for the
+ * process) and the views it has evaluated this session. 0: none. */
+#define SQVFR_MOD_EXT_UPSCALER "sqvfr.upscaler"
+#define SQVFR_MOD_EXT_UPSCALER_VERSION 1u
+typedef struct SqvfrModExtUpscaler {
+    uint32_t size;
+    void* self;
+    int32_t (*badge)(void* self, const wchar_t** badge, uint64_t* evaluations);
+} SqvfrModExtUpscaler;
+
+/* A game whose mod makes QVFR itself at the D3D11 level (rFactor 2's; games/adapter.h adapter_qvfr and what it takes). */
+/* quad/regulator_settings.h GpuRegulatorSettings (booleans as int32_t; milliseconds in tenths). */
+typedef struct SqvfrRegulatorSettings {
+    uint32_t size;
+    int32_t focus, periphery;
+    int32_t decreaseAbove, increaseBelow;
+    int32_t lowerFrames, raiseFrames;
+} SqvfrRegulatorSettings;
+/* games/adapter.h QvfrRegulatorStatus (booleans as int32_t). */
+typedef struct SqvfrRegulatorStatus {
+    uint32_t size;
+    int32_t active, periphery, focus;
+    double peripheryPercent, densityPercent;
+    int32_t cutPeriphery, cutDensity;
+} SqvfrRegulatorStatus;
+#define SQVFR_MOD_EXT_ADAPTER_QVFR "sqvfr.adapter_qvfr"
+#define SQVFR_MOD_EXT_ADAPTER_QVFR_VERSION 1u
+typedef struct SqvfrModExtAdapterQvfr {
+    uint32_t size;
+    void* self;
+    int32_t (*adapter_qvfr)(void* self); /* (query) */
+    void (*set_regulator)(void* self, const SqvfrRegulatorSettings* settings, double density);
+    void (*set_density)(void* self, double peripheryScale, double focusWidth, double focusHeight);
+    void (*set_focus_look)(void* self, double feather, double cornerRadius, int32_t outline, const float outlineColor[4],
+                           double offsetDegrees);
+    /* 0: not regulating (`out`, an out struct, untouched). */
+    int32_t (*regulator_status)(void* self, SqvfrRegulatorStatus* out);
+} SqvfrModExtAdapterQvfr;
 
 #ifdef __cplusplus
 }  /* extern "C" */
