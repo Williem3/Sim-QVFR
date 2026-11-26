@@ -8223,6 +8223,34 @@ ComPtr<ID3D11RasterizerState> tolerant_raster(ID3D11RasterizerState* r) {
     tolerantRs[r] = out;
     return out;
 }
+// The other way: a prepass draw drawn again for the focus views alone (no twin: MVR can't draw it) pushed back a little,
+// so MVR's base pass draw of the same mesh (its twin's position, a hair apart) still passes its depth test in the focus
+// views. The eyes' own depth is never biased (2026-11-26: MVR's base pass drawn biased toward the viewer in both views
+// hid the road's white lines in the distance and swapped the sand's and the grass's layers, in the periphery too).
+std::unordered_map<ID3D11RasterizerState*, ComPtr<ID3D11RasterizerState>> recedingRs;
+ComPtr<ID3D11RasterizerState> receding_raster(ID3D11RasterizerState* r) {
+    if (const auto it = recedingRs.find(r); it != recedingRs.end())
+        return it->second;
+    D3D11_RASTERIZER_DESC rd{};
+    if (r) {
+        r->GetDesc(&rd);
+    } else {
+        rd.FillMode = D3D11_FILL_SOLID;
+        rd.CullMode = D3D11_CULL_BACK;
+        rd.DepthClipEnable = TRUE;
+    }
+    ComPtr<ID3D11RasterizerState> out = r;
+    if (rd.DepthBias == 0 && rd.SlopeScaledDepthBias == 0) {
+        rd.DepthBias = -64;  // away from the viewer (reversed Z)
+        rd.SlopeScaledDepthBias = -0.5f;
+        rd.DepthBiasClamp = -0.0005f;
+        ComPtr<ID3D11RasterizerState> made;
+        if (SUCCEEDED(device->CreateRasterizerState(&rd, &made)))
+            out = made;
+    }
+    recedingRs[r] = out;
+    return out;
+}
 
 bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtTop, ID3D11RenderTargetView* const* gameRtvs,
                     ID3D11DepthStencilView* gameDsv, ID3D11RenderTargetView* const* rtvTwin, ID3D11DepthStencilView* dsvTwin,
@@ -8455,8 +8483,8 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
         ComPtr<ID3D11DepthStencilState> gameDss;
         UINT gameRef = 0;
         c->OMGetDepthStencilState(&gameDss, &gameRef);
-        if (mvrActive && !depth_writes(gameDss.Get()))
-            rs = tolerant_raster(rs.Get());
+        if (mvrActive)
+            rs = depth_writes(gameDss.Get()) ? receding_raster(rs.Get()) : tolerant_raster(rs.Get());
         if (first || rs.Get() != L.rs) {
             dc->RSSetState(rs.Get());
             L.rs = rs.Get();
@@ -10490,16 +10518,8 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
                                   rs ? rd.ScissorEnable : -1, rs ? rd.DepthClipEnable : -1);
                 }
             }
-            {
-                ComPtr<ID3D11DepthStencilState> gameDss;
-                UINT gameRef = 0;
-                context->OMGetDepthStencilState(&gameDss, &gameRef);
-                if (!depth_writes(gameDss.Get())) {  // the base pass's test against a prepass partly redrawn: biased
-                    context->RSGetState(&f.mvrRs);
-                    f.mvrRsSet = true;
-                    context->RSSetState(tolerant_raster(f.mvrRs.Get()).Get());
-                }
-            }
+            // (no depth bias here: this draw is the eye's too. The prepass draws drawn again for the focus views alone
+            // are pushed back instead: receding_raster.)
             f.mvr = true;
             f.mvrVs = vs;
             f.active = true;
@@ -11413,8 +11433,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         context->OMGetDepthStencilState(&keptDss, &keptRef);
         context->RSGetState(&keptRs);
         context->OMSetDepthStencilState(tolerant_depth(keptDss.Get()).Get(), keptRef);
-        if (!depth_writes(keptDss.Get()))
-            context->RSSetState(tolerant_raster(keptRs.Get()).Get());
+        context->RSSetState((depth_writes(keptDss.Get()) ? receding_raster(keptRs.Get()) : tolerant_raster(keptRs.Get())).Get());
     }
     if (bindTargets)
         context->OMSetRenderTargets(static_cast<UINT>(rtTop), rtvTwin, dsvTwin);
