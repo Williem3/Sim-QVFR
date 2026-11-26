@@ -1821,6 +1821,11 @@ std::wstring captures_path(const std::wstring& name) {
 // images and the atlas, as DDS (logs\captures\acc-dump-<frame>-<name>.dds, rows packed: tools\dds_read.py), and each
 // focus view's jitter and box in the log. Nothing is ever saved without the key.
 bool dumpArmed = false, dumpNow = false, dumpKeyDown = false;
+// Development A/B (Ctrl+Alt+T): the reflections' tracing pass recognised by the eye's HZB alone, without the taller
+// previous-colour texture (2026-11-26 dumps 2586/2738: no resample in the frame, the focus views' reflections half the
+// eye's and lost on the grandstand glass: was the pass not recognised?)
+bool traceNoTall = false;
+unsigned traceSeenLogged = 0;
 unsigned dumpsTaken = 0;
 uint64_t dumpFrame = 0;  // the frame being dumped
 
@@ -4874,6 +4879,7 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
     }
     if (ownFloatTarget) {
         bool hzb = false, tall = false;
+        UINT tallest[2] = {};
         for (int i = 0; i < kSrvSlots; ++i) {
             if (!srvs[i])
                 continue;
@@ -4888,10 +4894,21 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
                     D3D11_TEXTURE2D_DESC td{};
                     static_cast<ID3D11Texture2D*>(r.Get())->GetDesc(&td);
                     tall = td.Height > eyeBuffer[1] + 0.5f && td.Width >= eyeBuffer[0] * 0.5f;
+                    if (td.Height > tallest[1]) {
+                        tallest[0] = td.Width;
+                        tallest[1] = td.Height;
+                    }
                 }
             }
         }
-        traces = hzb && tall;
+        traces = hzb && (tall || traceNoTall);
+        if (hzb && (traceSeenLogged < 6 || dumpNow)) {  // which float-target passes with the eye's HZB were taken
+            ++traceSeenLogged;
+            simqvfr::logf("acc api focus: eye %d frame %llu: a float pass reading the eye's HZB (%u vertices): %s (tallest "
+                          "input %ux%u, the eye buffer %.0fx%.0f%s)", e, static_cast<unsigned long long>(fs.frame), call.count,
+                          traces ? "the reflections' tracing pass" : "NOT taken for the tracing pass", tallest[0],
+                          tallest[1], eyeBuffer[0], eyeBuffer[1], traceNoTall ? "; Ctrl+Alt+T on" : "");
+        }
     }
     totals.traceDraws += traces ? 1 : 0;
     // The screen-space ambient occlusion pass: a full-screen draw into one 8-bit single-channel target of the eye pair's
@@ -11940,6 +11957,20 @@ void api_focus_frame_end() {
                 std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
             }
             gDown = held;
+        }
+        {  // Ctrl+Alt+T: the tracing pass recognised by the HZB alone (traceNoTall)
+            static bool tDown = false;
+            const bool held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
+                              (GetAsyncKeyState('T') & 0x8000);
+            if (held && !tDown) {
+                traceNoTall = !traceNoTall;
+                simqvfr::logf("acc api focus: switch T (frame %llu): the reflections' tracing pass recognised by the HZB "
+                              "alone: %s", static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)),
+                              traceNoTall ? "ON" : "off");
+                const int tone = traceNoTall ? 1320 : 440;
+                std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
+            }
+            tDown = held;
         }
         {  // Ctrl+Alt+M: NVIDIA's multi-view rendering on / off (from the next frame): the focus views' A/B
             static bool mDown = false;
