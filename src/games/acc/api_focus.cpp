@@ -11843,6 +11843,7 @@ void api_focus_frame_end() {
         if (down && !dumpKeyDown && !dumpArmed && dumpsTaken < 20) {
             dumpArmed = true;
             ++dumpsTaken;
+            std::thread([] { Beep(1760, 120); }).detach();  // heard: the dump is taken
             print_frame_notes();
             ring_write();
             periphery_dlaa_capture_arm();  // ACC's DLSS inputs and outputs, now and ~240 frames on
