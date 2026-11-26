@@ -18,7 +18,7 @@
 // the target) and, when kKnownBuilds lists any, the exe's SHA-256. Never an address.
 #include <windows.h>
 #include <bcrypt.h>
-#include <d3d11.h>
+#include <d3d11_1.h>
 
 #include <cmath>
 #include <cstdio>
@@ -36,22 +36,30 @@ constexpr const char* kKnownBuilds[] = {""};
 // ---- Settings (settings.json): one toggle, one choice, one slider ----
 struct Settings {
     bool qvfr = true;               // "qvfr": QVFR on
-    bool drawFocus = true;          // "focus_views": "drawn", or "empty" (the focus views left blank: shows the seam)
+    bool drawFocus = true;          // "focus_views": "drawn" or "marked" (drawn), or "empty" (left blank: shows the seam)
+    bool markFocus = true;          // ... "marked": a magenta frame round each focus view, to see it in the headset
     double logEvery = 10;           // "log_every": seconds between the mod's counts in the log (0: never)
 };
+constexpr int kMarkPixels = 6;      // the frame's width
 
 class DemoMod final : public sqvfr::Mod {
 public:
     explicit DemoMod(const SqvfrHost* host) : host_(host) {
         s_.qvfr = sqvfr::setting_on(host, "qvfr", true);
-        s_.drawFocus = sqvfr::setting_choice(host, "focus_views", "drawn") != "empty";
+        const std::string focusViews = sqvfr::setting_choice(host, "focus_views", "marked");
+        s_.drawFocus = focusViews != "empty";
+        s_.markFocus = focusViews == "marked";
         s_.logEvery = sqvfr::setting_float(host, "log_every", 10);
     }
 
     // ---- What the mod tells the core ----
     int32_t has_qvfr() override { return s_.qvfr ? 1 : 0; }
     int32_t qvfr_eye_columns() override { return 1; }    // outer views over focus views, as step 1 says
-    int32_t qvfr_compose_d3d11() override { return 1; }  // Sim-QVFR's D3D11 compositor composes them
+    // Who composes the four views into the two eyes: not the D3D12 compositor (qvfr_composable, for D3D12 games), but
+    // Sim-QVFR's D3D11 one. Both answers are needed for a D3D11 game: with qvfr_composable left at its default (yes)
+    // nothing composes a D3D11 game, and the headset shows the views uncomposed.
+    int32_t qvfr_composable() override { return 0; }
+    int32_t qvfr_compose_d3d11() override { return 1; }
     int32_t observes_d3d11() override { return 1; }      // d3d11_session: the game's device
     int32_t wants_gaze() override { return 0; }          // a fixed box (eye tracking is a later rung)
     int32_t qvfr_live_resolution() override { return 0; }
@@ -70,6 +78,9 @@ public:
     void views_offered(uint32_t width, uint32_t height) override {
         eyeW_ = static_cast<int>(width);  // the eye image Sim-QVFR offered (eye columns: taller than the headset's)
         eyeH_ = static_cast<int>(height);
+        log("demo mod: Sim-QVFR offers each eye %d x %d; outer view %d x %d at (%d, %d), focus view %d x %d at (%d, %d)",
+            eyeW_, eyeH_, view_rect(0).width, view_rect(0).height, view_rect(0).left, view_rect(0).top, view_rect(2).width,
+            view_rect(2).height, view_rect(2).left, view_rect(2).top);
     }
     void qvfr_note_views(const SqvfrView* views, uint32_t count) override {
         for (uint32_t e = 0; e < 2 && e < count && views; ++e)  // each eye's FOV, as the game renders with it
@@ -152,9 +163,18 @@ private:
         DemoMod& m = *self;
         const auto* vp = static_cast<const D3D11_VIEWPORT*>(in);
         m.eye_ = -1;
-        if (count != 1 || m.eyeW_ <= 0 || std::fabs(vp->Width - m.eyeW_) > 0.5f || std::fabs(vp->Height - m.eyeH_) > 0.5f)
+        if (count != 1 || m.eyeW_ <= 0 || std::fabs(vp->Width - m.eyeW_) > 0.5f || std::fabs(vp->Height - m.eyeH_) > 0.5f) {
+            if (m.misses_ < 5) {  // why a viewport isn't an eye pass, the first few times
+                ++m.misses_;
+                m.log("demo mod: not an eye pass: %u viewport(s), the first %.0f x %.0f at (%.0f, %.0f); an eye pass is one "
+                      "viewport of %d x %d",
+                      count, count ? vp->Width : 0.f, count ? vp->Height : 0.f, count ? vp->TopLeftX : 0.f,
+                      count ? vp->TopLeftY : 0.f, m.eyeW_, m.eyeH_);
+            }
             return 0;  // not an eye pass: as the game set it
+        }
         const int eye = vp->TopLeftX < m.eyeW_ / 2.f ? 0 : 1;
+        m.marked_ = false;  // this pass's focus view not framed yet
         if (!m.recognised_) {
             m.recognised_ = true;
             m.log("demo mod: eye passes recognised (one viewport per eye, each eye's half): QVFR drawing");
@@ -189,7 +209,13 @@ private:
         zoom.TopLeftX = f.left - (x0 + 1) / 2 * zoom.Width;
         zoom.Height = f.height * 2 / (y0 - y1);
         zoom.TopLeftY = f.top - (1 - y0) / 2 * zoom.Height;
-        const D3D11_RECT scissor = {f.left, f.top, f.left + f.width, f.top + f.height};
+        // "marked": a frame round the focus view, drawn once per eye pass, and the scene kept inside it (the scissor).
+        const int inset = m.s_.markFocus ? kMarkPixels : 0;
+        if (m.s_.markFocus && !m.marked_) {
+            m.marked_ = true;
+            mark(c, f);
+        }
+        const D3D11_RECT scissor = {f.left + inset, f.top + inset, f.left + f.width - inset, f.top + f.height - inset};
         // The game's rasterizer state, with the scissor on (made once per state the game uses).
         ID3D11RasterizerState* gameState = nullptr;
         c->RSGetState(&gameState);
@@ -204,6 +230,25 @@ private:
             gameState->Release();
         ++m.focusDraws_;
         return 1;  // drawn in the game's place
+    }
+
+    // The focus view's frame: its four edges cleared magenta (ID3D11DeviceContext1::ClearView, on the bound target).
+    static void mark(ID3D11DeviceContext* c, const Rect& f) {
+        ID3D11DeviceContext1* c1 = nullptr;
+        ID3D11RenderTargetView* rtv = nullptr;
+        c->OMGetRenderTargets(1, &rtv, nullptr);
+        if (rtv && SUCCEEDED(c->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&c1)))) {
+            const float magenta[4] = {1, 0, 1, 1};
+            const LONG k = kMarkPixels;
+            const D3D11_RECT edges[4] = {{f.left, f.top, f.left + f.width, f.top + k},
+                                         {f.left, f.top + f.height - k, f.left + f.width, f.top + f.height},
+                                         {f.left, f.top, f.left + k, f.top + f.height},
+                                         {f.left + f.width - k, f.top, f.left + f.width, f.top + f.height}};
+            c1->ClearView(rtv, magenta, edges, 4);
+            c1->Release();
+        }
+        if (rtv)
+            rtv->Release();
     }
 
     static void draw(ID3D11DeviceContext* c, int32_t entry, const SqvfrDrawCall& d) {
@@ -283,6 +328,8 @@ private:
     float tan_[2][4] = {{-1, 1, 1, -1}, {-1, 1, 1, -1}};
     bool hooked_ = false, recognised_ = false;
     int eye_ = -1;              // the eye pass being drawn, -1: none
+    bool marked_ = false;       // its focus view framed ("marked")
+    int misses_ = 0;            // viewports logged as not an eye pass
     D3D11_VIEWPORT outer_ = {}; // its outer view's viewport
     ID3D11RasterizerState* lastGame_ = nullptr;
     ID3D11RasterizerState* lastScissored_ = nullptr;

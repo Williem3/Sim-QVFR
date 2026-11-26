@@ -11,9 +11,10 @@
       "key": "focus_views",
       "type": "choice",
       "label": "Focus views",
-      "help": "Empty leaves the focus views blank, to see where the composition puts them.",
-      "default": "drawn",
+      "help": "Marked draws a magenta frame round each focus view, to see it in the headset; Empty leaves them blank.",
+      "default": "marked",
       "options": [
+        { "value": "marked", "label": "Marked" },
         { "value": "drawn", "label": "Drawn" },
         { "value": "empty", "label": "Empty" }
       ]

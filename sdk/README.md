@@ -58,11 +58,14 @@ cmake --build build-mod --config Release --target sqvfr_mod_zip_demo
 3. The rail now has **DEMO** (its teal colour and icon come from `mod.json`). Its Game tab opens with the mod's card:
    "Mod by Sim-QVFR SDK, v0.1.0" and the source link. **Launch checks** says the game isn't found (Steam doesn't know
    it): **Choose folder…** and pick the folder from step 1.
-4. Press **Launch DEMO** with the headset on: rows of coloured cubes, a sharp box in the middle of each eye and a
-   softer periphery around it. The game's log (**Game › Get help › Open logs folder**) has the mod's lines
-   (`demo mod: eye passes recognised...`).
-5. On the Game tab's **Mod settings** card: set **Focus views** to **Empty** and launch again: the box shows where the
-   focus views go, blank. That card is the mod's `settings.json`: a toggle, a choice and a slider.
+4. Press **Launch DEMO** with the headset on: rows of coloured cubes in front of you on a grey floor, a sharp box with a
+   magenta frame in the middle of each eye (the focus view) and a softer periphery around it. **R** puts the scene in
+   front of you again; **Ctrl+Alt+Q** quits (both work from any window: the game has no window of its own). The game's
+   log (**Game › Get help › Open logs folder**) has the mod's lines (`demo mod: eye passes recognised...`), and
+   `SqvfrDemoGame.log` beside the exe the game's own (its views, FOVs and swapchain).
+5. On the Game tab's **Mod settings** card: set **Focus views** to **Drawn** (no frame) or **Empty** (the focus views
+   left blank, to see where they go) and launch again. That card is the mod's `settings.json`: a toggle, a choice and a
+   slider.
 
 Read `examples/demo-mod/demo_mod.cpp` next: about 300 lines, every step commented.
 

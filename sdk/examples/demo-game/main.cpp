@@ -6,7 +6,10 @@
 //     vertex constant buffer slot b0, and one indexed draw per object (its world matrix and colour in b1);
 //   - the projection built from the FOV xrLocateViews gives, so the eye's image covers exactly that FOV.
 // Run it from the Sim-QVFR launcher once the demo mod is added (it adds this game), or on its own (no Sim-QVFR).
-// Ctrl+C, or the runtime ending the session, quits.
+// The scene is placed in front of you where you look when it starts. R recentres it there again; Ctrl+Alt+Q (or the
+// runtime ending the session, or Ctrl+C in its console) quits. Both keys work from any window: the launcher starts the
+// game without a console of its own.
+// What it saw (the views, their FOVs, the swapchain) goes to SqvfrDemoGame.log beside the exe every few seconds.
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -15,6 +18,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -31,14 +35,39 @@ BOOL WINAPI on_console(DWORD) {
     return TRUE;
 }
 
-#define CHECK(x)                                                                    \
-    do {                                                                            \
-        const XrResult r_ = (x);                                                    \
-        if (XR_FAILED(r_)) {                                                        \
-            std::printf("demo game: %s failed (%d)\n", #x, static_cast<int>(r_));    \
-            return 1;                                                               \
-        }                                                                           \
+// The log: SqvfrDemoGame.log beside the exe (and the console, when there is one).
+FILE* logFile = nullptr;
+void say(const char* format, ...) {
+    char line[512];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    std::printf("%s\n", line);
+    if (logFile) {
+        std::fprintf(logFile, "%s\n", line);
+        std::fflush(logFile);
+    }
+}
+void open_log() {
+    wchar_t path[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (wchar_t* dot = wcsrchr(path, L'.'))
+        wcscpy_s(dot, MAX_PATH - (dot - path), L".log");
+    logFile = _wfopen(path, L"w");
+}
+
+#define CHECK(x)                                                    \
+    do {                                                            \
+        const XrResult r_ = (x);                                    \
+        if (XR_FAILED(r_)) {                                        \
+            say("demo game: %s failed (%d)", #x, static_cast<int>(r_)); \
+            return 1;                                               \
+        }                                                           \
     } while (0)
+
+// A key pressed since the last look, from any window (GetAsyncKeyState).
+bool pressed(int key) { return (GetAsyncKeyState(key) & 1) != 0; }
 
 // ---- A little maths: row-major 4x4 matrices for column vectors (HLSL reads them row_major) ----
 struct Mat {
@@ -82,6 +111,26 @@ Mat view_of(const XrPosef& pose) {
     }
     v.m[3][3] = 1;
     return v;
+}
+// The scene's anchor: where the head was (its position and its heading, yaw only) at the start or the last recentre.
+// The scene is built around the anchor; this takes it into the LOCAL space the views are located in.
+Mat anchor_of(const XrPosef& head) {
+    const XrQuaternionf q = head.orientation;
+    // The heading: the head's forward (-z) projected on the floor.
+    const float fx = -(2 * (q.x * q.z + q.y * q.w)), fz = -(1 - 2 * (q.x * q.x + q.y * q.y));
+    const float yaw = std::atan2(-fx, -fz);  // 0: looking down -z
+    const float c = std::cos(yaw), s = std::sin(yaw);
+    Mat a;
+    a.m[0][0] = c;
+    a.m[0][2] = s;
+    a.m[1][1] = 1;
+    a.m[2][0] = -s;
+    a.m[2][2] = c;
+    a.m[3][3] = 1;
+    a.m[0][3] = head.position.x;
+    a.m[1][3] = head.position.y;
+    a.m[2][3] = head.position.z;
+    return a;
 }
 Mat place(float x, float y, float z, float sx, float sy, float sz) {
     Mat m;
@@ -128,17 +177,21 @@ float4 ps(VsOut i) : SV_Target {
 
 int main() {
     SetConsoleCtrlHandler(on_console, TRUE);
-    std::printf("Sim-QVFR SDK demo game: Ctrl+C quits.\n");
+    setvbuf(stdout, nullptr, _IONBF, 0);  // every line out at once, even when the launcher captures it
+    open_log();
+    say("Sim-QVFR SDK demo game: R recentres, Ctrl+Alt+Q quits.");
 
     // OpenXR: the loader, the instance (with D3D11), the system.
     mini_loader::Loader loader;
     std::string why;
     if (!loader.load(why)) {
-        std::printf("demo game: %s\n", why.c_str());
+        say("demo game: %s", why.c_str());
         return 1;
     }
     for (const mini_loader::Layer& layer : loader.layers())
-        std::printf("demo game: API layer %s\n", layer.name.c_str());
+        say("demo game: API layer %s", layer.name.c_str());
+    if (loader.layers().empty())
+        say("demo game: no API layer (not started from the Sim-QVFR launcher): the game runs without Sim-QVFR");
     const char* extensions[] = {XR_KHR_D3D11_ENABLE_EXTENSION_NAME};
     XrInstanceCreateInfo ici{XR_TYPE_INSTANCE_CREATE_INFO};
     std::strcpy(ici.applicationInfo.applicationName, "Sim-QVFR SDK demo game");
@@ -165,6 +218,7 @@ int main() {
     XR(xrBeginFrame);
     XR(xrEndFrame);
     XR(xrLocateViews);
+    XR(xrLocateSpace);
     XR(xrAcquireSwapchainImage);
     XR(xrWaitSwapchainImage);
     XR(xrReleaseSwapchainImage);
@@ -197,7 +251,7 @@ int main() {
                                                                                          : D3D_FEATURE_LEVEL_11_0;
     if (FAILED(D3D11CreateDevice(adapter.Get(), adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
                                  &level, 1, D3D11_SDK_VERSION, &device, nullptr, &context))) {
-        std::printf("demo game: no D3D11 device\n");
+        say("demo game: no D3D11 device");
         return 1;
     }
 
@@ -214,13 +268,17 @@ int main() {
     rsci.poseInReferenceSpace.orientation.w = 1;
     XrSpace space = XR_NULL_HANDLE;
     CHECK(xrCreateReferenceSpace(session, &rsci, &space));
+    rsci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;  // the head, for the anchor
+    XrSpace head = XR_NULL_HANDLE;
+    CHECK(xrCreateReferenceSpace(session, &rsci, &head));
     uint32_t viewCount = 0;
     XrViewConfigurationView configViews[2] = {{XR_TYPE_VIEW_CONFIGURATION_VIEW}, {XR_TYPE_VIEW_CONFIGURATION_VIEW}};
     CHECK(xrEnumerateViewConfigurationViews(instance, system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &viewCount,
                                             configViews));
     const int eyeW = static_cast<int>(configViews[0].recommendedImageRectWidth);
     const int eyeH = static_cast<int>(configViews[0].recommendedImageRectHeight);
-    std::printf("demo game: each eye %d x %d, one double-wide swapchain %d x %d\n", eyeW, eyeH, 2 * eyeW, eyeH);
+    say("demo game: each eye %d x %d (recommended; the headset's own may differ: Sim-QVFR changes it), one double-wide "
+        "swapchain %d x %d", eyeW, eyeH, 2 * eyeW, eyeH);
 
     // One double-wide swapchain, sRGB when the runtime has it.
     uint32_t formatCount = 0;
@@ -263,7 +321,7 @@ int main() {
     ComPtr<ID3DBlob> vsCode, psCode, errors;
     if (FAILED(D3DCompile(kShaders, std::strlen(kShaders), "demo", nullptr, nullptr, "vs", "vs_5_0", 0, 0, &vsCode, &errors)) ||
         FAILED(D3DCompile(kShaders, std::strlen(kShaders), "demo", nullptr, nullptr, "ps", "ps_5_0", 0, 0, &psCode, &errors))) {
-        std::printf("demo game: shader: %s\n", errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?");
+        say("demo game: shader: %s", errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?");
         return 1;
     }
     ComPtr<ID3D11VertexShader> vs;
@@ -313,21 +371,32 @@ int main() {
     ComPtr<ID3D11DepthStencilState> depthState;
     device->CreateDepthStencilState(&dsd, &depthState);
 
+    // Around the anchor (the head at the start): a floor 1.6 m below, rows of cubes from 2 m to 9 m ahead, a little
+    // left and right, so a few are always in the middle of the view (where the focus box sits).
     std::vector<Object> scene;
-    scene.push_back({place(0, -1.6f, -10, 40, 0.1f, 40), {0.35f, 0.38f, 0.42f, 1}});  // the floor
-    for (int row = 0; row < 12; ++row)
-        for (int col = -5; col <= 5; ++col) {
+    scene.push_back({place(0, -1.65f, -6, 20, 0.1f, 20), {0.35f, 0.38f, 0.42f, 1}});  // the floor
+    for (int row = 0; row < 8; ++row)
+        for (int col = -3; col <= 3; ++col) {
             const float hue = static_cast<float>((row * 3 + col + 30) % 6) / 6.f;
             const float color[4] = {0.5f + 0.5f * std::cos(6.283f * hue), 0.5f + 0.5f * std::cos(6.283f * (hue - 0.33f)),
                                     0.5f + 0.5f * std::cos(6.283f * (hue - 0.67f)), 1};
-            Object o{place(col * 1.2f, -1.1f + 0.15f * (row % 3), -2.5f - row * 1.5f, 0.6f, 0.9f, 0.6f)};
+            Object o{place(col * 1.1f, -1.2f + 0.35f * (row % 3), -2.0f - row * 1.0f, 0.5f, 0.8f, 0.5f)};
             std::memcpy(o.color, color, sizeof(color));
             scene.push_back(o);
         }
 
     // The frame loop.
-    bool running = false;
+    bool running = false, anchored = false;
+    Mat anchor = place(0, 0, 0, 1, 1, 1);  // the scene's frame in LOCAL space (anchor_of); none yet: LOCAL's own
+    unsigned long long frames = 0;
+    ULONGLONG lastReport = 0;
     while (!quit) {
+        if (pressed('R')) {
+            anchored = false;  // recentred at the next frame's head pose
+            say("demo game: recentring");
+        }
+        if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) && pressed('Q'))
+            quit = true;
         XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
         while (xrPollEvent(instance, &event) == XR_SUCCESS) {
             if (event.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
@@ -345,6 +414,9 @@ int main() {
                 }
             } else if (event.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
                 quit = true;
+            } else if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
+                anchored = false;  // the runtime recentred (its own button): the scene follows
+                say("demo game: the runtime moved the reference space: recentring");
             }
             event = {XR_TYPE_EVENT_DATA_BUFFER};
         }
@@ -364,6 +436,29 @@ int main() {
         uint32_t located = 0;
         const bool visible = frame.shouldRender && XR_SUCCEEDED(xrLocateViews(session, &vli, &viewState, 2, &located, views)) &&
                              (viewState.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT);
+        if (visible && !anchored) {  // the scene placed where the head is and looks, now
+            XrSpaceLocation where{XR_TYPE_SPACE_LOCATION};
+            if (XR_SUCCEEDED(xrLocateSpace(head, space, frame.predictedDisplayTime, &where)) &&
+                (where.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
+                anchor = anchor_of(where.pose);
+                anchored = true;
+                say("demo game: scene placed at the head (%.2f, %.2f, %.2f), facing where it looks",
+                    where.pose.position.x, where.pose.position.y, where.pose.position.z);
+            }
+        }
+        ++frames;
+        const ULONGLONG now = GetTickCount64();
+        if (visible && now - lastReport >= 5000) {  // what the game renders with, for the log
+            lastReport = now;
+            const float d = 57.2958f;
+            say("demo game: frame %llu: %u views located; swapchain %d x %d, eye rects %d x %d at x=0 and x=%d", frames,
+                located, 2 * eyeW, eyeH, eyeW, eyeH, eyeW);
+            for (int e = 0; e < 2; ++e)
+                say("demo game:   eye %d FOV left %.1f right %.1f up %.1f down %.1f deg, at (%.3f, %.3f, %.3f)", e,
+                    views[e].fov.angleLeft * d, views[e].fov.angleRight * d, views[e].fov.angleUp * d,
+                    views[e].fov.angleDown * d, views[e].pose.position.x, views[e].pose.position.y,
+                    views[e].pose.position.z);
+        }
         XrCompositionLayerProjectionView projected[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
                                                          {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
         if (visible) {
@@ -395,7 +490,7 @@ int main() {
                 const D3D11_VIEWPORT viewport{static_cast<float>(eye * eyeW), 0, static_cast<float>(eyeW),
                                               static_cast<float>(eyeH), 0, 1};
                 context->RSSetViewports(1, &viewport);
-                const Mat viewProj = mul(projection(views[eye].fov, 0.05f, 100), view_of(views[eye].pose));
+                const Mat viewProj = mul(mul(projection(views[eye].fov, 0.05f, 100), view_of(views[eye].pose)), anchor);
                 D3D11_MAPPED_SUBRESOURCE mapped{};
                 context->Map(camera.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
                 std::memcpy(mapped.pData, &viewProj, sizeof(viewProj));
@@ -428,9 +523,10 @@ int main() {
         CHECK(xrEndFrame(session, &fei));
     }
     xrDestroySwapchain(swapchain);
+    xrDestroySpace(head);
     xrDestroySpace(space);
     xrDestroySession(session);
     xrDestroyInstance(instance);
-    std::printf("demo game: bye\n");
+    say("demo game: bye");
     return 0;
 }
