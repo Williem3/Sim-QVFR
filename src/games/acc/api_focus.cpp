@@ -8673,6 +8673,139 @@ RWBuffer<uint> Counts : register(u0);
 // geometry while the prepass depth matched the eye): its own shader's SV_Position streamed out with the cut's bindings
 // (what MVR remaps), with the focus Views (the redraw, known right), and the twin's view 1, plus every bound vertex
 // constant buffer both ways and the shader's code, in captures\mvrso-<frame>-<n>.bin. Read by the analysis script.
+// ---- MVR pass probe (Ctrl+Alt+D with MVR on; capture only) ----
+// 2026-11-26: with each focus view clipped to its own rectangle, MVR's base-pass draws left nothing in the focus views'
+// colour and surface targets while their depth (the prepass, positions bit-identical to the base pass's) was complete.
+// Per MVR base-pass draw of the dump frame: the live state kept at the draw (twin, remap, viewports, scissors, the cut's
+// vertex buffers), then after it view 1 alone drawn twice with every write off, with the game's depth-stencil test and
+// with none, samples counted by occlusion queries; the depth-stencil, blend and raster states logged.
+struct MvrPassKept {
+    bool valid = false;
+    ComPtr<ID3D11VertexShader> twin;
+    ComPtr<ID3D11Buffer> rcb;
+    D3D11_VIEWPORT vp[3] = {};
+    D3D11_RECT sc[3] = {};
+    ID3D11Buffer* cb[kSlots] = {};
+    UINT first[kSlots] = {}, num[kSlots] = {};
+} mvrPassKept;
+unsigned mvrPassProbes = 0;
+void mvr_pass_keep(ID3D11DeviceContext* context, ID3D11VertexShader* twin, ID3D11Buffer* rcb, const D3D11_VIEWPORT* vp,
+                   const D3D11_RECT* sc) {
+    (void)context;
+    MvrPassKept& k = mvrPassKept;
+    release_buffers(k.cb, kSlots);
+    k.twin = twin;
+    k.rcb = rcb;
+    std::copy(vp, vp + 3, k.vp);
+    std::copy(sc, sc + 3, k.sc);
+    context1->VSGetConstantBuffers1(0, kSlots, k.cb, k.first, k.num);
+    k.valid = true;
+}
+void mvr_pass_probe(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
+    MvrPassKept& k = mvrPassKept;
+    if (!k.valid || mvrPassProbes >= 160 ||
+        !(call.entry == hooks::kDrawIndexedInstanced || call.entry == hooks::kDrawInstanced))
+        return;
+    k.valid = false;
+    const unsigned n = mvrPassProbes++;
+    hooks::Bypass through;
+    simqvfr::StateGuard guard(context1.Get());
+    ComPtr<ID3D11DepthStencilState> dss;
+    UINT ref = 0;
+    context->OMGetDepthStencilState(&dss, &ref);
+    ComPtr<ID3D11BlendState> bs;
+    FLOAT bf[4] = {};
+    UINT sm = 0;
+    context->OMGetBlendState(&bs, bf, &sm);
+    ComPtr<ID3D11RasterizerState> rs;
+    context->RSGetState(&rs);
+    ComPtr<ID3D11PixelShader> ps;
+    context->PSGetShader(&ps, nullptr, nullptr);
+    D3D11_DEPTH_STENCIL_DESC dd{};
+    if (dss) {
+        dss->GetDesc(&dd);
+    } else {
+        dd.DepthEnable = TRUE;
+        dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+        dd.DepthFunc = D3D11_COMPARISON_LESS;
+    }
+    D3D11_BLEND_DESC bd{};
+    if (bs)
+        bs->GetDesc(&bd);
+    else
+        bd.RenderTarget[0].RenderTargetWriteMask = 0xf;
+    D3D11_RASTERIZER_DESC rd{};
+    if (rs)
+        rs->GetDesc(&rd);
+    // the measuring states: the game's test with no writes, and no test
+    D3D11_DEPTH_STENCIL_DESC tested = dd, none = dd;
+    tested.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    tested.StencilWriteMask = 0;
+    none.DepthEnable = FALSE;
+    none.StencilEnable = FALSE;
+    none.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    D3D11_BLEND_DESC noWrite{};
+    noWrite.IndependentBlendEnable = TRUE;
+    for (auto& t : noWrite.RenderTarget)
+        t.RenderTargetWriteMask = 0;
+    ComPtr<ID3D11DepthStencilState> sTested, sNone;
+    ComPtr<ID3D11BlendState> sNoWrite;
+    if (FAILED(device->CreateDepthStencilState(&tested, &sTested)) || FAILED(device->CreateDepthStencilState(&none, &sNone)) ||
+        FAILED(device->CreateBlendState(&noWrite, &sNoWrite))) {
+        release_buffers(k.cb, kSlots);
+        return;
+    }
+    context->VSSetShader(k.twin.Get(), nullptr, 0);
+    context1->VSSetConstantBuffers1(0, kSlots, k.cb, k.first, k.num);
+    ID3D11Buffer* rcb = k.rcb.Get();
+    context->VSSetConstantBuffers(13, 1, &rcb);
+    context->RSSetViewports(3, k.vp);
+    const D3D11_RECT sc[3] = {{0, 0, 0, 0}, k.sc[1], k.sc[2]};  // view 0 scissored away: view 1 alone
+    context->RSSetScissorRects(3, sc);
+    context->OMSetBlendState(sNoWrite.Get(), bf, sm);
+    UINT64 samples[2] = {};
+    for (int m = 0; m < 2; ++m) {
+        context->OMSetDepthStencilState(m == 0 ? sTested.Get() : sNone.Get(), ref);
+        const D3D11_QUERY_DESC qd = {D3D11_QUERY_OCCLUSION, 0};
+        ComPtr<ID3D11Query> q;
+        if (FAILED(device->CreateQuery(&qd, &q)))
+            break;
+        context->Begin(q.Get());
+        simqvfr::nvapi::set_two_views(context, true);
+        if (call.entry == hooks::kDrawIndexedInstanced)
+            context->DrawIndexedInstanced(call.count, call.instances, call.start, call.baseVertex, call.startInstance);
+        else
+            context->DrawInstanced(call.count, call.instances, call.start, call.startInstance);
+        simqvfr::nvapi::set_two_views(context, false);
+        context->End(q.Get());
+        for (int spin = 0; spin < 2000000; ++spin)
+            if (context->GetData(q.Get(), &samples[m], sizeof(UINT64), 0) == S_OK)
+                break;
+    }
+    release_buffers(k.cb, kSlots);
+    ID3D11RenderTargetView* rt[8] = {};
+    ID3D11DepthStencilView* ds = nullptr;
+    context->OMGetRenderTargets(8, rt, &ds);
+    int nRt = 0;
+    for (auto* v : rt)
+        if (v)
+            ++nRt;
+    release_all(reinterpret_cast<ID3D11View* const*>(rt), 8);
+    if (ds)
+        ds->Release();
+    simqvfr::logf("acc api focus: MVR pass probe %u: draw %u x %u (game draw %llu), ps %p, %d targets: view 1 samples passing "
+                  "%llu of %llu covered (%.1f%%); depth %d func %d write %d, stencil %d read %02x write %02x ref %u front "
+                  "func %d pass %d, back func %d; blend rt0 mask %x enable %d; raster cull %d depth bias %d clip %d",
+                  n, call.count, call.instances, static_cast<unsigned long long>(gameDrawsNow), static_cast<void*>(ps.Get()),
+                  nRt, static_cast<unsigned long long>(samples[0]), static_cast<unsigned long long>(samples[1]),
+                  samples[1] ? 100.0 * static_cast<double>(samples[0]) / static_cast<double>(samples[1]) : 0.0,
+                  dd.DepthEnable, static_cast<int>(dd.DepthFunc), static_cast<int>(dd.DepthWriteMask), dd.StencilEnable,
+                  dd.StencilReadMask, dd.StencilWriteMask, ref, static_cast<int>(dd.FrontFace.StencilFunc),
+                  static_cast<int>(dd.FrontFace.StencilPassOp), static_cast<int>(dd.BackFace.StencilFunc),
+                  bd.RenderTarget[0].RenderTargetWriteMask, bd.RenderTarget[0].BlendEnable, static_cast<int>(rd.CullMode),
+                  rd.DepthBias, rd.DepthClipEnable);
+}
+
 unsigned mvrSoDumps = 0;
 void mvr_so_dump(ID3D11DeviceContext* context, const hooks::DrawCall& call, ID3D11VertexShader* gameVs, UINT instN,
                  const double* iou) {
@@ -8989,6 +9122,13 @@ void room_clear(ID3D11RenderTargetView* rtv) {
         if (c.Get() == rtv)
             return;
     roomCleared.emplace_back(rtv);
+    if (dumpNow) {
+        ComPtr<ID3D11Resource> res;
+        rtv->GetResource(&res);
+        simqvfr::logf("acc api focus: MVR pass probe: room cleared: rtv %p of %p at game draw %llu (MVR draws so far %llu)",
+                      static_cast<void*>(rtv), static_cast<void*>(res.Get()), static_cast<unsigned long long>(gameDrawsNow),
+                      mvrDraws);
+    }
     const FLOAT zero[4] = {};
     const D3D11_RECT r = room_rect();
     context1->ClearView(rtv, zero, &r, 1);
@@ -9433,6 +9573,8 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
                                   rs ? rd.ScissorEnable : -1, rs ? rd.DepthClipEnable : -1);
                 }
             }
+            if (dumpNow && gbRtCount >= 3)
+                mvr_pass_keep(context, twin, rcb, two, sc);
             f.mvr = true;
             f.mvrVs = vs;
             f.active = true;
@@ -9931,6 +10073,8 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     const bool pairPassDraw = call.instances >= 2 && gbDsv && (gbRtCount == 0 || gbRtCount >= 3);
     if (mvrActive && !pairPassDraw)
         room_to_twins();  // MVR's passes are over (for now): the focus views' work reads the twins from here
+    if (thisMvr && dumpNow && gbRtCount >= 3)
+        mvr_pass_probe(context, call);
     if (thisMvr && dumpNow) {
         mvr_probe(context, call);
         ComPtr<ID3D11VertexShader> gvs;
