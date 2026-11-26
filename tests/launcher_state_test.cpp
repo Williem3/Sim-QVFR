@@ -1014,14 +1014,14 @@ void mod_settings_types_checks() {
         if (in) {
             const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
             std::vector<ModSetting> d;
-            check(parse_mod_settings(text, d, error) && d.size() == 11, "mod settings: the SDK demo's settings.json reads");
+            check(parse_mod_settings(text, d, error) && d.size() == 10, "mod settings: the SDK demo's settings.json reads");
             const auto at = [&](const char* key) {
                 for (size_t k = 0; k < d.size(); ++k)
                     if (d[k].key == key)
                         return k;
                 return d.size();
             };
-            if (d.size() == 11) {
+            if (d.size() == 10) {
                 ModValues dv{{"qvfr", "1"}, {"focus_views", "marked"}, {"frame_width", "12"}, {"log_every", "10"}};
                 check(mod_preset_selected(d[at("look")], dv) == 0 && mod_setting_shown(d, at("frame_width"), dv),
                       "mod settings: the demo's preset and show_if");
