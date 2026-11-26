@@ -59,6 +59,10 @@ LiveSettings read_live(const wchar_t* ini) {
         l.sharpen = ini_int(ini, kSharpenPercent);
     if (features.peripheryTextureMatch)
         l.textureMatch = ini_int(ini, kPeripheryTextureMatch);
+    if (features.leafEdges) {
+        l.leafTrees = ini_int(ini, kLeafEdgesTrees);
+        l.leafFences = ini_int(ini, kLeafEdgesFences);
+    }
     if (features.sharpening)  // every game whose compositor runs (as sharpening)
         l.color = read_color_grade(ini);
     if (features.carLighting)  // night car lighting (the game reads it each frame: quad/car_lighting.h)
@@ -560,6 +564,8 @@ void load_experiment() {
     logf("experiment: focus shape %ls", focus_shape_text(settings.shape).c_str());
     if (game_features().peripheryTextureMatch)
         logf("experiment: periphery texture match %d%%%s", settings.textureMatch, settings.textureMatch ? "" : " (off)");
+    if (game_features().leafEdges)
+        logf("experiment: leaf edges: trees %d%%, fences %d%%", settings.leafTrees, settings.leafFences);
     if (game_features().sharpening)
         logf("experiment: sharpening %d%%%s", settings.sharpen, settings.sharpen ? " (CAS on the focus views as they are composed)" : " (off)");
     if (game_features().sharpening)

@@ -116,6 +116,10 @@ public:
         if (apiPath_)
             api_focus_set_dlss(s.focusScale, s.focusPreset);
     }
+    void qvfr_set_leaf_edges(int trees, int fences) override {
+        if (apiPath_)
+            api_focus_set_leaf_edges(trees, fences);
+    }
     bool qvfr_separate_views() const override { return apiPath_; }
     bool qvfr_focus_own_targets() const override { return apiPath_; }
     double qvfr_offer_scale(const Views4Layout& l) const override {

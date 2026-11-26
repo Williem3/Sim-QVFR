@@ -224,6 +224,8 @@ void api_focus_set_layout(int width, int height, double boxX, double boxY);
 // their size each way and upscaled to it by our DLSS (100: DLAA), with NGX preset `preset` (0: its default). Drawn at
 // the size shown while ACC's own DLSS is off or ours can't run. Taken at a frame's start (a new mode: every twin again).
 void api_focus_set_dlss(int focusScalePercent, int preset);
+// The focus views' leaf edges, percent of the way to the eyes' coarser cut: trees (instanced foliage), fences (the rest).
+void api_focus_set_leaf_edges(int trees, int fences);
 // R2 (docs/recon-acc.md): the periphery at `scale` (<= 1) of the size ACC was launched with, live: the eyes drawn into
 // their targets' corner up to ACC's DLSS, which upscales them to their output. 1: as launched.
 void api_focus_set_cut(double scale);

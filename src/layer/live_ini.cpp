@@ -129,6 +129,8 @@ void live_apply(const LiveSettings& l) {
     }
     if (experiment.views4 && game_features().objectDetail)
         game->qvfr_set_object_detail(l.objectDetail);  // the adapter logs a change
+    if (experiment.views4 && game_features().leafEdges)
+        game->qvfr_set_leaf_edges(l.leafTrees, l.leafFences);  // the game logs a change
     if (experiment.views4 && !experiment.views4EyeCamera)
         game->qvfr_set_live(experiment.box_x(l.focusFraction),
                         experiment.box_y(l.focusFractionY > 0 ? l.focusFractionY : l.focusFraction),

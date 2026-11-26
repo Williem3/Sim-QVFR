@@ -83,6 +83,8 @@ enum Ctl {
     kSharpen,
     // Periphery texture match ([quad] periphery_texture_match, Resolution pane; ACE).
     kTextureMatch,
+    // Leaf edges ([quad] leaf_edges_trees, leaf_edges_fences, Resolution pane; ACC).
+    kLeafTrees, kLeafFences,
     // Colour correction ([quad] color_correction and its values, the Picture tab's Color card).
     kGradeOn, kGradeExposure, kGradeBrightness, kGradeContrast, kGradeSaturation,
     // Night car lighting ([quad] car_light and its values, the Picture tab's Night cars card; LMU).

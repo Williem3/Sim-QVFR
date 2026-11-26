@@ -52,6 +52,9 @@ struct GameFeatures {
     // Periphery texture match ([quad] periphery_texture_match, live; ACE's replay_probe_set_eye_texture_match): the
     // periphery's textures sampled as sharp as the focus views', so see-through surfaces look the same in both.
     bool peripheryTextureMatch = false;
+    // Leaf edges ([quad] leaf_edges_trees, leaf_edges_fences, live; GameAdapter::qvfr_set_leaf_edges): the focus views'
+    // alpha-tested edges (leaves, wires) cut at the periphery's coarser texture level, trees and fences apart (ACC).
+    bool leafEdges = false;
 };
 
 // How the layer offers the game its QVFR views (GameAdapter::qvfr_eye_columns, qvfr_one_view_size, qvfr_separate_views,

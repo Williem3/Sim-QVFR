@@ -11273,6 +11273,18 @@ void api_focus_set_cut(double scale) {
     wantCut = scale;
 }
 
+void api_focus_set_leaf_edges(int trees, int fences) {
+    std::lock_guard guard(mutex);
+    trees = std::clamp(trees, 0, 200);
+    fences = std::clamp(fences, 0, 200);
+    if (trees == leafMipPercent[0] && fences == leafMipPercent[1])
+        return;
+    simqvfr::logf("acc api focus: leaf edges: trees %d%%, fences %d%% of the way to the eyes' cut", trees, fences);
+    leafMipPercent[0] = trees;
+    leafMipPercent[1] = fences;
+    leafCbFrame = ~0ull;
+}
+
 void api_focus_set_dlss(int focusScalePercent, int preset) {
     std::lock_guard guard(mutex);
     if (focusScalePercent != wantScale || preset != wantPreset)
@@ -11692,9 +11704,9 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     c.lightEyeLayout = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_light_eye", 1, ini) != 0;
     c.lightEyeMarch = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_light_eye_march", 1, ini) != 0;
     // The focus views' leaf edges: percent of the eye's coarseness (100: the periphery's, 0: as sharp as before)
-    leafMipPercent[0] = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_leaf_edges", 100, ini)), 0, 200);
-    leafMipPercent[1] =
-        std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_leaf_edges_other", 100, ini)), 0, 200);
+    // ([quad] leaf_edges_trees / leaf_edges_fences: quad/qvfr_settings.h; live through api_focus_set_leaf_edges)
+    leafMipPercent[0] = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"quad", L"leaf_edges_trees", 50, ini)), 0, 200);
+    leafMipPercent[1] = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"quad", L"leaf_edges_fences", 50, ini)), 0, 200);
     c.traceInEye = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_trace_eye", 1, ini) != 0;
     c.traceUpscale = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_trace_upscale", 1, ini) != 0;
     c.traceHybrid = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_trace_hybrid", 1, ini) != 0;
