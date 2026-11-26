@@ -289,6 +289,8 @@ double cutScale = 1;    // as taken at a frame's start
 int cutGap = 2;
 constexpr double kMinCut = 0.5;  // NGX's lowest render size for ACC's DLSS feature, of its output
 int cutW = 0, cutH = 0;  // each eye's drawn size while cut (its corner: eye 0 at 0,0, eye 1 at cutW + 2, 0)
+int cutW_() { return cutW; }
+int cutH_() { return cutH; }
 int cut_buffer_dim(int axis);  // the game's eye targets (cutPhase: the pair's "buffer" is the game's own)
 bool batch_reads(ID3D11Resource* r);     // a batched draw reads it as the game's own
 bool ab_no_targets();     // this frame leaves out our target switches (render targets, depth, UAVs)
@@ -760,8 +762,86 @@ struct FogVolume {
     ComPtr<ID3D11ShaderResourceView> twinSrv;
     ComPtr<ID3D11UnorderedAccessView> twinUav;
     uint64_t resampled = ~0ull;  // the frame the twin was last filled in
+    // The cut's (R2, 2026-11-26): the eye's fog computed at the cut's grid (ceil(cut / 8) froxels) in a volume of that
+    // size, which ACC's fog passes write and its readers read while the cut runs. UE's fog grid follows the View's size
+    // (455x365 for the room's 3633x2918 eyes: 2.9x the froxels of the 2076x1667 output), and a partial grid in ACC's own
+    // volume can't work: its history is reprojected in 0-1 UV over the whole volume (the earlier black band).
+    ComPtr<ID3D11Texture3D> cut;
+    ComPtr<ID3D11ShaderResourceView> cutSrv;
+    ComPtr<ID3D11UnorderedAccessView> cutUav;
+    uint64_t cutWritten = ~0ull;  // the frame ACC's fog last wrote it
 };
 std::unordered_map<ID3D11Resource*, FogVolume> fogVolumes;
+bool cutFogOn = true;      // [experiment] acc_cut_fog (default 1): the fog follows the cut
+UINT fogGrid[2] = {0, 0};  // ACC's grid (its volumes' size), and the cut's
+UINT cutFogGrid[2] = {0, 0};
+int cutW_(), cutH_();
+// The cut's volume of ACC's fog volume `game` (made at the cut's grid), or null.
+FogVolume* cut_fog(ID3D11Resource* game) {
+    const auto it = fogVolumes.find(game);
+    if (it == fogVolumes.end() || !cutFogOn || cutW_() <= 16)
+        return nullptr;
+    FogVolume& f = it->second;
+    const UINT tw = static_cast<UINT>((cutW_() + 7) / 8), th = static_cast<UINT>((cutH_() + 7) / 8);
+    if (f.cut) {
+        D3D11_TEXTURE3D_DESC cur{};
+        f.cut->GetDesc(&cur);
+        if (cur.Width != tw || cur.Height != th || cur.Depth != f.game.Depth || cur.Format != f.game.Format) {
+            f.cut.Reset();
+            f.cutSrv.Reset();
+            f.cutUav.Reset();
+        }
+    }
+    if (!f.cut) {
+        D3D11_TEXTURE3D_DESC td = f.game;
+        td.Width = tw;
+        td.Height = th;
+        td.MipLevels = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+        td.CPUAccessFlags = 0;
+        td.MiscFlags = 0;
+        if (FAILED(device->CreateTexture3D(&td, nullptr, &f.cut)) ||
+            FAILED(device->CreateShaderResourceView(f.cut.Get(), nullptr, &f.cutSrv)) ||
+            FAILED(device->CreateUnorderedAccessView(f.cut.Get(), nullptr, &f.cutUav))) {
+            f.cut.Reset();
+            f.cutSrv.Reset();
+            f.cutUav.Reset();
+            return nullptr;
+        }
+        f.cutWritten = ~0ull;
+        static unsigned made = 0;
+        if (made++ < 4)
+            simqvfr::logf("acc api focus: the cut's fog volume %ux%ux%u for eye %d's %ux%ux%u (format %d)", tw, th, td.Depth,
+                          f.eye, f.game.Width, f.game.Height, f.game.Depth, static_cast<int>(td.Format));
+    }
+    fogGrid[0] = f.game.Width;
+    fogGrid[1] = f.game.Height;
+    cutFogGrid[0] = tw;
+    cutFogGrid[1] = th;
+    return &f;
+}
+// A view of ACC's: its fog volume's cut twin view (SRV or UAV), or null.
+ID3D11Resource* view_resource(ID3D11View* v) {
+    ComPtr<ID3D11Resource> r;
+    v->GetResource(&r);
+    return r.Get();  // (ACC's views hold their resources; not held here)
+}
+ID3D11ShaderResourceView* cut_fog_srv(ID3D11ShaderResourceView* v) {
+    if (!v || fogVolumes.empty())
+        return nullptr;
+    FogVolume* f = cut_fog(view_resource(v));
+    return f ? f->cutSrv.Get() : nullptr;
+}
+ID3D11UnorderedAccessView* cut_fog_uav(ID3D11UnorderedAccessView* v) {
+    if (!v || fogVolumes.empty())
+        return nullptr;
+    FogVolume* f = cut_fog(view_resource(v));
+    if (!f)
+        return nullptr;
+    f->cutWritten = frame.load(std::memory_order_relaxed);
+    return f->cutUav.Get();
+}
 int fogFactorIndex = -1;  // the View's float holding VolumetricFogSVPosToVolumeUV.x, once found
 bool fogFactorLogged = false;
 
@@ -793,6 +873,10 @@ void patch_fog_factors(const float* eye, float* out, size_t floats) {
     if (fogFactorIndex >= 0) {
         out[fogFactorIndex] = 1.0f / static_cast<float>(focusW);
         out[fogFactorIndex + 1] = 1.0f / static_cast<float>(focusH);
+        if (cutPhase && cutFogOn && focusW > 16) {  // the cut's own volume: UE's own form, over its grid
+            out[fogFactorIndex] = 1.0f / static_cast<float>(8 * ((focusW + 7) / 8));
+            out[fogFactorIndex + 1] = 1.0f / static_cast<float>(8 * ((focusH + 7) / 8));
+        }
     }
 }
 std::unordered_map<ID3D11Buffer*, TwinView> twinViews;
@@ -1176,9 +1260,11 @@ cbuffer Box : register(b0) { float4 UvScaleBias; float4 SizeAndInvSize; };  // e
     // froxels cover (froxels x 8) pixels, a little more than the view.
     // (R2's cut: the cut Views' fog factors are 1 / the cut's size, so the eye's volume spans the cut eye: 1 each way)
     // (d5619f6 leaves the fog whole under the cut: its volume follows the full eye again)
-    const bool cutFog = false;
-    const double ex = cutFog ? 1.0 : ef.eyeSize[0] / (f.game.Width * 8.0),
-                 ey = cutFog ? 1.0 : ef.eyeSize[1] / (f.game.Height * 8.0);
+    // (2026-11-26: with the fog following the cut, ACC's volume isn't written: the cut's volume is the eye's fog, over the
+    // cut eye's pixels at its own grid)
+    const bool cutFog = f.cut && f.cutWritten == frame.load(std::memory_order_relaxed);
+    const double ex = cutFog ? cutW_() / (cutFogGrid[0] * 8.0) : ef.eyeSize[0] / (f.game.Width * 8.0),
+                 ey = cutFog ? cutH_() / (cutFogGrid[1] * 8.0) : ef.eyeSize[1] / (f.game.Height * 8.0);
     const float params[8] = {static_cast<float>(ex / ef.now.a), static_cast<float>(ey / ef.now.c),
                              static_cast<float>(ex * (0.5 - (1 + ef.now.b) / (2 * ef.now.a))),
                              static_cast<float>(ey * (0.5 - (1 - ef.now.d) / (2 * ef.now.c))),
@@ -1199,7 +1285,7 @@ cbuffer Box : register(b0) { float4 UvScaleBias; float4 SizeAndInvSize; };  // e
     context1->CSGetConstantBuffers(0, 1, &oldCb);
     context1->CSGetSamplers(0, 1, &oldSampler);
     ID3D11UnorderedAccessView* uavs[8] = {f.twinUav.Get()};
-    ID3D11ShaderResourceView* s0 = f.gameSrv.Get();
+    ID3D11ShaderResourceView* s0 = cutFog ? f.cutSrv.Get() : f.gameSrv.Get();
     ID3D11Buffer* b0 = fogResampleParams.Get();
     ID3D11SamplerState* sm = fogSampler.Get();
     context1->CSSetShader(fogResample.Get(), nullptr, 0);
@@ -2937,6 +3023,7 @@ struct ValueMap {
     double remapA = 0;
     float eyeGeom[3] = {};  // eye 0's size, eye 1's x: what the map was built for (the room's post geometry differs)
     bool post = false;      // built for the room's post chain (the output's geometry)
+    UINT fog[2] = {};       // the cut's fog grid it was built with
     uint64_t stamp = 0;  // which build: rewrites cached for one build hold for it alone
 } valueMap;
 uint64_t valueMapBuilds = 0;
@@ -2961,7 +3048,8 @@ void build_value_map() {
         valueMap.eyeBuffer[1] == eyeBuffer[1] && valueMap.hzb[0] == hzbSize[0] && valueMap.hzb[1] == hzbSize[1] &&
         valueMap.projX == eyes[0].proj[0] && valueMap.remapA == (cutPhase ? 1.0 : eyes[0].now.a) &&
         valueMap.eyeGeom[0] == mapGeom[0] && valueMap.eyeGeom[1] == mapGeom[1] && valueMap.eyeGeom[2] == mapGeom[2] &&
-        valueMap.post == mapPost)
+        valueMap.post == mapPost && valueMap.fog[0] == (cutPhase ? cutFogGrid[0] : 0u) &&
+        valueMap.fog[1] == (cutPhase ? cutFogGrid[1] : 0u))
         return;
     valueMap = ValueMap{};
     valueMap.stamp = ++valueMapBuilds;
@@ -2977,6 +3065,8 @@ void build_value_map() {
     valueMap.eyeGeom[1] = mapGeom[1];
     valueMap.eyeGeom[2] = mapGeom[2];
     valueMap.post = mapPost;
+    valueMap.fog[0] = cutPhase ? cutFogGrid[0] : 0u;
+    valueMap.fog[1] = cutPhase ? cutFogGrid[1] : 0u;
     const auto up2 = [](double v) { return std::ceil(v / 2); };  // UE's DivideAndRoundUp(x, 2)
     const double w = mapGeom[0], h = mapGeom[1], x1 = mapGeom[2], bw = eyeBuffer[0],
                  bh = eyeBuffer[1];
@@ -2993,8 +3083,20 @@ void build_value_map() {
     if (mapPost)  // the post chain's own targets: the two outputs side by side (the DLSS output it reads is bw)
         px.push_back({2 * w, fbw});
     // bwh (3464) is x1 (3464) in UE's layout and fbwh is fx1 in ours: one entry.
+    // (the cut with the fog following it: ACC's fog grid onto the cut's, and its UV factor 1 / (froxels x 8))
+    const bool fogPairs = cutPhase && cutFogOn && fogGrid[0] && cutFogGrid[0];
+    if (fogPairs) {
+        px.push_back({static_cast<double>(fogGrid[0]), static_cast<double>(cutFogGrid[0])});
+        px.push_back({static_cast<double>(fogGrid[1]), static_cast<double>(cutFogGrid[1])});
+    }
     std::vector<std::pair<double, double>> all = px;
     const auto add = [&](double e, double f) { all.push_back({e, f}); };
+    if (fogPairs) {
+        for (int k = 0; k < 2; ++k) {
+            add(1.0 / fogGrid[k], 1.0 / cutFogGrid[k]);
+            add(1.0 / (8.0 * fogGrid[k]), 1.0 / (8.0 * cutFogGrid[k]));
+        }
+    }
     for (const auto& [e, f] : std::vector<std::pair<double, double>>{{w, fw}, {h, fh}, {bw, fbw}, {bh, fbh}, {wh, fwh},
                                                                      {hh, fhh}, {bwh, fbwh}, {bhh, fbhh}}) {
         add(1 / e, 1 / f);
@@ -7577,6 +7679,10 @@ void on_map_before(ID3D11DeviceContext*, ID3D11Resource* r, UINT, D3D11_MAP) {
 // through the cut's value map), viewports and scissors (or compute groups) are the cut's; after it, the game's again.
 struct CutSaved {
     bool active = false, compute = false;
+    // the fog views swapped for the cut's volumes (compute: UAV and SRV slots; draws: none here)
+    ID3D11UnorderedAccessView* uav[8] = {};
+    ID3D11ShaderResourceView* srv[32] = {};
+    bool uavSwapped = false, srvSwapped = false;
     ID3D11Buffer* vs[kSlots] = {};
     ID3D11Buffer* ps[kSlots] = {};
     ID3D11Buffer* cs[kSlots] = {};
@@ -7661,7 +7767,9 @@ bool lastOutputReads = false;
 struct FastCut {
     bool active = false;
     UINT lo[2] = {}, hi[2] = {};  // the slots set per stage: [lo, hi)
+    uint32_t fogSrvSlots = 0;     // pixel shader slots given the cut's fog volume
 } fastCut;
+std::unordered_map<ID3D11ShaderResourceView*, bool> srvIsFog;  // ACC's views: on a fog volume (cut twins swapped in)
 double cutFastMs = 0, cutLegacyMs = 0;  // this window, per path (the A/B)
 uint64_t cutFastDraws = 0, cutLegacyDraws = 0, cutSlotsWorked = 0, cutSlotsSet = 0;
 uint64_t cutChecks = 0, cutChecked = 0, cutCheckMismatches = 0;
@@ -7897,6 +8005,26 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
         else
             context1->PSSetConstantBuffers1(lo, hi - lo, &out[st][lo], &gb.first[st][lo], &gb.num[st][lo]);
     }
+    // The fog's volumes the pixel shaders read: the cut's own (the fog follows the cut)
+    if (cutFogOn && !fogVolumes.empty()) {
+        for (int i = 0; i < GameBindings::kSrvs; ++i) {
+            ID3D11ShaderResourceView* v = gb.psSrv[i];
+            if (!v)
+                continue;
+            auto it = srvIsFog.find(v);
+            if (it == srvIsFog.end()) {
+                if (srvIsFog.size() > 65536)
+                    srvIsFog.clear();
+                it = srvIsFog.emplace(v, fogVolumes.count(view_resource(v)) != 0).first;
+            }
+            if (!it->second)
+                continue;
+            if (ID3D11ShaderResourceView* t = cut_fog_srv(v)) {
+                context1->PSSetShaderResources(static_cast<UINT>(i), 1, &t);
+                f.fogSrvSlots |= 1u << i;
+            }
+        }
+    }
     D3D11_VIEWPORT cv[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
     for (UINT i = 0; i < gb.nVp; ++i)
         cv[i] = cut_viewport(vps[i], pair ? -1 : e, level);
@@ -7935,6 +8063,10 @@ void restore_cut_bound(ID3D11DeviceContext* context) {
     context->RSSetViewports(gb.nVp, gb.vp);
     if (gb.nSc)
         context->RSSetScissorRects(gb.nSc, gb.sc);
+    for (int i = 0; f.fogSrvSlots && i < GameBindings::kSrvs; ++i)
+        if (f.fogSrvSlots & (1u << i))
+            context1->PSSetShaderResources(static_cast<UINT>(i), 1, &gb.psSrv[i]);
+    f.fogSrvSlots = 0;
 }
 
 void on_draw_before(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT instances) {
@@ -8033,6 +8165,25 @@ void on_draw_before(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT insta
     context1->VSSetConstantBuffers1(0, kSlots, vsC, c.vsFirst, c.vsNum);
     context1->PSSetConstantBuffers1(0, kSlots, psC, c.psFirst, c.psNum);
     context->RSSetViewports(nVp, cv);
+    if (cutFogOn && !fogVolumes.empty()) {  // the fog's volumes the pixel shaders read: the cut's own
+        context->PSGetShaderResources(0, 32, c.srv);
+        ID3D11ShaderResourceView* sw[32];
+        bool any = false;
+        for (int i = 0; i < 32; ++i) {
+            sw[i] = c.srv[i];
+            if (ID3D11ShaderResourceView* t = cut_fog_srv(c.srv[i])) {
+                sw[i] = t;
+                any = true;
+            }
+        }
+        if (any) {
+            context->PSSetShaderResources(0, 32, sw);
+            c.srvSwapped = true;
+        } else {
+            release_all(reinterpret_cast<ID3D11View* const*>(c.srv), 32);
+            std::fill(std::begin(c.srv), std::end(c.srv), nullptr);
+        }
+    }
     if (c.nSc) {  // the scissor: the cut viewport's rectangle (UE's scissors follow its viewports)
         D3D11_RECT r = {static_cast<LONG>(cv[0].TopLeftX), static_cast<LONG>(cv[0].TopLeftY),
                         static_cast<LONG>(cv[0].TopLeftX + cv[0].Width), static_cast<LONG>(cv[0].TopLeftY + cv[0].Height)};
@@ -8064,6 +8215,16 @@ void restore_cut(ID3D11DeviceContext* context) {
     if (c.compute) {
         context1->CSSetConstantBuffers1(0, kSlots, c.cs, c.csFirst, c.csNum);
         release_buffers(c.cs, kSlots);
+        if (c.uavSwapped) {
+            const UINT keep[8] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
+            context1->CSSetUnorderedAccessViews(0, 8, c.uav, keep);
+            release_all(reinterpret_cast<ID3D11View* const*>(c.uav), 8);
+        }
+        if (c.srvSwapped) {
+            context1->CSSetShaderResources(0, 32, c.srv);
+            release_all(reinterpret_cast<ID3D11View* const*>(c.srv), 32);
+        }
+        c.uavSwapped = c.srvSwapped = false;
         return;
     }
     context1->VSSetConstantBuffers1(0, kSlots, c.vs, c.vsFirst, c.vsNum);
@@ -8071,6 +8232,11 @@ void restore_cut(ID3D11DeviceContext* context) {
     context->RSSetViewports(c.nVp, c.vp);
     if (c.nSc)
         context->RSSetScissorRects(c.nSc, c.sc);
+    if (c.srvSwapped) {
+        context->PSSetShaderResources(0, 32, c.srv);
+        release_all(reinterpret_cast<ID3D11View* const*>(c.srv), 32);
+        c.srvSwapped = false;
+    }
     release_buffers(c.vs, kSlots);
     release_buffers(c.ps, kSlots);
 }
@@ -8095,6 +8261,9 @@ void on_draw_after_cut(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT, U
 
 // A compute pass of an eye (it binds that eye's View): its parameters the cut's, and its groups (when they cover the
 // eye's pixels in groups of 4 to 32) cut to the cut's share, one more each way.
+bool cutVolume = false;  // the dispatch being cut writes a 3D volume (the fog)
+unsigned long long cutFogDispatches = 0;
+unsigned cutFogLogged = 0;
 bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
     if (periphery_dlaa_in_eval())
         return false;
@@ -8107,6 +8276,7 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
     }
     if (!cut_now())
         return false;
+    cutVolume = false;
     {
         // UE's volumetric fog (froxel volumes, 3D UAVs) is left as ACC issued it: its grid covers the eye's frustum,
         // which the cut keeps, and the cut eye reads that whole grid. Cut, the grid was rewritten to the cut's share
@@ -8122,11 +8292,12 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
                 volume = volume || d.ViewDimension == D3D11_UAV_DIMENSION_TEXTURE3D;
             }
         release_all(reinterpret_cast<ID3D11View* const*>(uavs), 8);
-        if (volume) {
+        if (volume && !cutFogOn) {
             if (trace_frame())
                 census.text += "    > cut no (a 3D volume: the fog, left whole)\n";
             return false;
         }
+        cutVolume = volume;
     }
     CutSaved& c = cutSaved;
     c = CutSaved{};
@@ -8154,6 +8325,30 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
         if (e >= 0 && trace_frame())
             census.text += "    > an HZB build of eye " + std::to_string(e) + "\n";
     }
+    if (e < 0 && static_cast<uint64_t>(x) * y >= 100000) {  // a large dispatch the cut can't place (which pass is it?)
+        static std::vector<uint64_t> seen;
+        const uint64_t key = (static_cast<uint64_t>(x) << 32) | (static_cast<uint64_t>(y) << 12) | z;
+        if (seen.size() < 8 && std::find(seen.begin(), seen.end(), key) == seen.end()) {
+            seen.push_back(key);
+            std::string what;
+            ID3D11UnorderedAccessView* uavs[8] = {};
+            ID3D11ShaderResourceView* srvs[16] = {};
+            context->CSGetUnorderedAccessViews(0, 8, uavs);
+            context->CSGetShaderResources(0, 16, srvs);
+            for (int i = 0; i < 8; ++i)
+                if (uavs[i])
+                    what += " u" + std::to_string(i) + ":" + target_label(uavs[i]);
+            for (int i = 0; i < 16; ++i)
+                if (srvs[i])
+                    what += " t" + std::to_string(i) + ":" + target_label(srvs[i]);
+            for (int i = 0; i < kSlots; ++i)
+                if (c.cs[i])
+                    what += " cb" + std::to_string(i) + ":" + std::to_string(buffer_bytes(c.cs[i])) + "B";
+            release_all(reinterpret_cast<ID3D11View* const*>(uavs), 8);
+            release_all(reinterpret_cast<ID3D11View* const*>(srvs), 16);
+            simqvfr::logf("acc api focus: the cut: a dispatch %ux%ux%u with no eye's View (not cut):%s", x, y, z, what.c_str());
+        }
+    }
     if (e < 0 || !cut_for(e)) {
         release_buffers(c.cs, kSlots);
         if (trace_frame())
@@ -8161,6 +8356,37 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
         return false;
     }
     note_last_output(context, true);
+    // The fog's volumes (written or read): the cut's own, before the value map (its grid pairs come from them)
+    ID3D11UnorderedAccessView* fogUav[8] = {};
+    ID3D11ShaderResourceView* fogSrv[32] = {};
+    bool anyUav = false, anySrv = false;
+    if (cutFogOn && !fogVolumes.empty()) {
+        context->CSGetUnorderedAccessViews(0, 8, c.uav);
+        context->CSGetShaderResources(0, 32, c.srv);
+        for (int i = 0; i < 8; ++i) {
+            fogUav[i] = c.uav[i];
+            if (ID3D11UnorderedAccessView* t = cut_fog_uav(c.uav[i])) {
+                fogUav[i] = t;
+                anyUav = true;
+            }
+        }
+        for (int i = 0; i < 32; ++i) {
+            fogSrv[i] = c.srv[i];
+            if (ID3D11ShaderResourceView* t = cut_fog_srv(c.srv[i])) {
+                fogSrv[i] = t;
+                anySrv = true;
+            }
+        }
+    }
+    if (cutVolume && !anyUav) {  // a 3D volume that isn't one of the fog's known ones: left whole as before
+        release_all(reinterpret_cast<ID3D11View* const*>(c.uav), 8);
+        release_all(reinterpret_cast<ID3D11View* const*>(c.srv), 32);
+        release_buffers(c.cs, kSlots);
+        c = CutSaved{};
+        if (trace_frame())
+            census.text += "    > cut no (a 3D volume not among the fog's: left whole)\n";
+        return false;
+    }
     enter_cut();
     mapEye = -1;
     build_value_map();
@@ -8168,8 +8394,44 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
     focus_cbs(c.cs, csC, e);
     leave_cut();
     context1->CSSetConstantBuffers1(0, kSlots, csC, c.csFirst, c.csNum);
+    if (anyUav) {
+        const UINT keep[8] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
+        context1->CSSetUnorderedAccessViews(0, 8, fogUav, keep);
+        c.uavSwapped = true;
+    }
+    if (anySrv) {
+        context1->CSSetShaderResources(0, 32, fogSrv);
+        c.srvSwapped = true;
+    }
+    if (!c.uavSwapped)
+        release_all(reinterpret_cast<ID3D11View* const*>(c.uav), 8), std::fill(std::begin(c.uav), std::end(c.uav), nullptr);
+    if (!c.srvSwapped)
+        release_all(reinterpret_cast<ID3D11View* const*>(c.srv), 32), std::fill(std::begin(c.srv), std::end(c.srv), nullptr);
     c.compute = true;
     c.active = true;
+    if (cutVolume) {  // the fog's own dispatch: its groups over the cut's grid (each its tile of froxels)
+        UINT gx = x, gy = y;
+        if (fogGrid[0] && cutFogGrid[0] && x && y) {
+            const UINT tx = std::max<UINT>(1, static_cast<UINT>(std::lround(static_cast<double>(fogGrid[0]) / x)));
+            const UINT ty = std::max<UINT>(1, static_cast<UINT>(std::lround(static_cast<double>(fogGrid[1]) / y)));
+            gx = std::min(x, (cutFogGrid[0] + tx - 1) / tx);
+            gy = std::min(y, (cutFogGrid[1] + ty - 1) / ty);
+        }
+        ++cutDispatches;
+        ++cutFogDispatches;
+        if (trace_frame()) {
+            char t[120];
+            std::snprintf(t, sizeof(t), "    > cut eye %d (fog): groups %ux%ux%u -> %ux%ux%u\n", e, x, y, z, gx, gy, z);
+            census.text += t;
+        }
+        if (cutFogLogged < 4) {
+            ++cutFogLogged;
+            simqvfr::logf("acc api focus: the cut: eye %d's fog dispatch %ux%ux%u drawn at %ux%ux%u over the cut's %ux%u grid "
+                          "(ACC's %ux%u)", e, x, y, z, gx, gy, z, cutFogGrid[0], cutFogGrid[1], fogGrid[0], fogGrid[1]);
+        }
+        context->Dispatch(gx, gy, z);
+        return true;
+    }
     // Groups over the eye's pixels (or its half, quarter: UE's lower levels) in tiles of 4 to 64 a side, each axis its
     // own (the exposure histogram: 13x20 groups of 64x32 over the half-size eye, 2026-11-24 17:08 census): cut to the
     // cut's share, one more each way.
@@ -9067,6 +9329,7 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     c.gateSamples = GetPrivateProfileIntW(L"experiment", L"acc_api_gate_samples", 8, ini);
     c.gpuTimingEvery = GetPrivateProfileIntW(L"experiment", L"acc_api_gpu_timing", 8, ini);
     c.gpuGame = GetPrivateProfileIntW(L"experiment", L"acc_api_gpu_game", 0, ini) != 0;
+    cutFogOn = GetPrivateProfileIntW(L"experiment", L"acc_cut_fog", 1, ini) != 0;
     c.gateImages = GetPrivateProfileIntW(L"experiment", L"acc_api_gate_images", 0, ini) != 0;
     c.batch = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_batch", 1, ini) != 0;
     c.abFrames = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_ab", 0, ini);
