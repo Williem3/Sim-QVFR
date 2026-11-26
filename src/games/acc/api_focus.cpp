@@ -1824,7 +1824,7 @@ bool dumpArmed = false, dumpNow = false, dumpKeyDown = false;
 // Development A/B (Ctrl+Alt+R): the reflections' tracing pass recognised by the eye's HZB alone, without the taller
 // previous-colour texture (2026-11-26 dumps 2586/2738: no resample in the frame, the focus views' reflections half the
 // eye's and lost on the grandstand glass: was the pass not recognised?)
-bool traceNoTall = false;
+bool traceNoTall = true;  // (on since 2026-11-26: with ACC's DLSS off no taller texture is bound)
 unsigned traceSeenLogged = 0;
 unsigned dumpsTaken = 0;
 uint64_t dumpFrame = 0;  // the frame being dumped
@@ -5549,6 +5549,9 @@ int hzb_eye(ID3D11Buffer* const (&cs)[kSlots], ID3D11ShaderResourceView* const* 
     return e;
 }
 
+void dump_dispatch(ID3D11DeviceContext* context, int e, UINT x, UINT y, ID3D11Buffer* const* game, ID3D11Buffer* const* focus,
+                   ID3D11ShaderResourceView* const* srvs, ID3D11ShaderResourceView* const* srvTwin);  // (below)
+
 void reissue_eye_dispatch(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
     ObserverClock clock(windowEyeCpuMs);
     // From the prepass on: UE builds the HZB between the prepass and the base pass.
@@ -5652,6 +5655,8 @@ void reissue_eye_dispatch(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) 
         }
     }
     swap_light_grid(srvs, srvTwin, kCsSrvSlots, e);
+    if (dumpNow)  // Ctrl+Alt+D: the compute shader and its parameters, the game's and the focus view's (offline look)
+        dump_dispatch(context, e, x, y, cs, csF, srvs, srvTwin);
     // A texture bound for writing reads as unbound: the game's UAVs off first, its SRVs back after.
     ID3D11UnorderedAccessView* none[kCsUavSlots] = {};
     const bool bindTargets = !ab_no_targets(), bindRest = !ab_no_binds();  // the A/B's levels
@@ -6532,8 +6537,9 @@ void dlaa_gate(ID3D11DeviceContext* context, const D3D11_VIEWPORT& vp, ID3D11Ren
 // pass whose parameters can't be read from their values (the tone mapper's vignette) can be read as code. Shaders made
 // before the session aren't seen.
 using CreateShaderFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*, void**);
-constexpr int kCreateVertexShaderSlot = 12, kCreatePixelShaderSlot = 15, kCreateInputLayoutSlot = 11;
-CreateShaderFn originalCreateVs = nullptr, originalCreatePs = nullptr;
+constexpr int kCreateVertexShaderSlot = 12, kCreatePixelShaderSlot = 15, kCreateInputLayoutSlot = 11,
+              kCreateComputeShaderSlot = 18;
+CreateShaderFn originalCreateVs = nullptr, originalCreatePs = nullptr, originalCreateCs = nullptr;
 // Input layouts with their elements and the signature they were made against: Sim-QVFR's own multi-view (SMVR) draws
 // each instance twice, so a layout with per-instance data needs a twin with every per-instance step rate doubled.
 using CreateInputLayoutFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const D3D11_INPUT_ELEMENT_DESC*, UINT, const void*,
@@ -6595,6 +6601,97 @@ HRESULT STDMETHODCALLTYPE create_ps(ID3D11Device* dev, const void* code, SIZE_T 
     return hr;
 }
 
+// A dump frame's dispatch: logs\acc-dump-<frame>-cs<n>-eye<e>.txt with the compute shader's disassembly, each bound
+// parameter buffer's floats as the game wrote them and as the focus view gets them (differences marked), and each
+// shader input's size, the game's and the focus view's.
+unsigned dumpDispatchN = 0;
+uint64_t dumpDispatchFrame = ~0ull;
+void dump_dispatch(ID3D11DeviceContext* context, int e, UINT x, UINT y, ID3D11Buffer* const* game, ID3D11Buffer* const* focus,
+                   ID3D11ShaderResourceView* const* srvs, ID3D11ShaderResourceView* const* srvTwin) {
+    if (dumpDispatchFrame != fs.frame) {
+        dumpDispatchFrame = fs.frame;
+        dumpDispatchN = 0;
+    }
+    if (dumpDispatchN >= 40)
+        return;
+    const unsigned n = dumpDispatchN++;
+    const std::wstring path = std::wstring(simqvfr::log_directory()) + L"\\acc-dump-" + std::to_wstring(fs.frame) + L"-cs" +
+                              std::to_wstring(n) + L"-eye" + std::to_wstring(e) + L".txt";
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"wb") != 0 || !f)
+        return;
+    std::fprintf(f, "dispatch %u x %u groups, eye %d, frame %llu\n", x, y, e, static_cast<unsigned long long>(fs.frame));
+    for (int i = 0; i < kCsSrvSlots; ++i) {
+        if (!srvs[i])
+            continue;
+        auto size_of = [](ID3D11ShaderResourceView* v, char* out, size_t cap) {
+            ComPtr<ID3D11Resource> r;
+            v->GetResource(&r);
+            D3D11_RESOURCE_DIMENSION dim{};
+            r->GetType(&dim);
+            if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+                D3D11_TEXTURE2D_DESC d{};
+                static_cast<ID3D11Texture2D*>(r.Get())->GetDesc(&d);
+                std::snprintf(out, cap, "2d %ux%u f%d", d.Width, d.Height, static_cast<int>(d.Format));
+            } else if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE3D) {
+                D3D11_TEXTURE3D_DESC d{};
+                static_cast<ID3D11Texture3D*>(r.Get())->GetDesc(&d);
+                std::snprintf(out, cap, "3d %ux%ux%u f%d", d.Width, d.Height, d.Depth, static_cast<int>(d.Format));
+            } else {
+                std::snprintf(out, cap, "dim %d", static_cast<int>(dim));
+            }
+        };
+        char a[64], b[64];
+        size_of(srvs[i], a, sizeof(a));
+        size_of(srvTwin[i] ? srvTwin[i] : srvs[i], b, sizeof(b));
+        std::fprintf(f, "t%d game %s | focus %s%s\n", i, a, b, srvTwin[i] && srvTwin[i] != srvs[i] ? "" : " (the game's)");
+    }
+    for (int i = 0; i < kSlots; ++i) {
+        if (!game[i])
+            continue;
+        const auto gs = shadows.find(game[i]);
+        const std::vector<float>* fv = nullptr;
+        for (const auto& [h, pc] : cbPool)
+            if (pc.buffer.Get() == focus[i]) {
+                fv = &pc.data;
+                break;
+            }
+        std::fprintf(f, "cb%d: game %s, focus %s\n", i, gs != shadows.end() ? "known" : "NOT known",
+                     focus[i] == game[i] ? "the game's" : fv ? "rewritten" : "another buffer");
+        if (gs == shadows.end())
+            continue;
+        const std::vector<float>& g = gs->second.floats;
+        for (size_t k = 0; k + 4 <= g.size(); k += 4) {
+            const bool differs = fv && fv->size() >= k + 4 && std::memcmp(&g[k], &(*fv)[k], 16) != 0;
+            std::fprintf(f, "  [%3zu] %14.7g %14.7g %14.7g %14.7g", k / 4, g[k], g[k + 1], g[k + 2], g[k + 3]);
+            if (differs)
+                std::fprintf(f, "  ->  %14.7g %14.7g %14.7g %14.7g  *", (*fv)[k], (*fv)[k + 1], (*fv)[k + 2], (*fv)[k + 3]);
+            std::fprintf(f, "\n");
+        }
+    }
+    ComPtr<ID3D11ComputeShader> shader;
+    context->CSGetShader(&shader, nullptr, nullptr);
+    std::vector<uint8_t> code;
+    {
+        std::lock_guard guard(shaderMutex);
+        if (const auto it = shaderCode.find(shader.Get()); it != shaderCode.end())
+            code = it->second;
+    }
+    ComPtr<ID3DBlob> text;
+    if (!code.empty() && SUCCEEDED(D3DDisassemble(code.data(), code.size(), 0, nullptr, &text)) && text)
+        std::fwrite(text->GetBufferPointer(), 1, text->GetBufferSize() ? text->GetBufferSize() - 1 : 0, f);
+    else
+        std::fprintf(f, "(no disassembly: %s)\n", code.empty() ? "its code not kept" : "D3DDisassemble failed");
+    std::fclose(f);
+}
+
+HRESULT STDMETHODCALLTYPE create_cs(ID3D11Device* dev, const void* code, SIZE_T size, ID3D11ClassLinkage* linkage, void** shader) {
+    const HRESULT hr = originalCreateCs(dev, code, size, linkage, shader);
+    if (SUCCEEDED(hr) && shader)
+        keep_shader(code, size, *shader);  // (the dump frame's dispatches: dump_dispatch)
+    return hr;
+}
+
 void keep_shaders_of(ID3D11Device* dev) {
     if (!dev || shaderDevice == dev)
         return;
@@ -6602,6 +6699,7 @@ void keep_shaders_of(ID3D11Device* dev) {
     const bool ok = vtable->install(dev, simqvfr::kD3D11DeviceSlots,
                                     {{kCreateVertexShaderSlot, reinterpret_cast<void*>(&create_vs), reinterpret_cast<void**>(&originalCreateVs)},
                                      {kCreatePixelShaderSlot, reinterpret_cast<void*>(&create_ps), reinterpret_cast<void**>(&originalCreatePs)},
+                                     {kCreateComputeShaderSlot, reinterpret_cast<void*>(&create_cs), reinterpret_cast<void**>(&originalCreateCs)},
                                      {kCreateInputLayoutSlot, reinterpret_cast<void*>(&create_layout), reinterpret_cast<void**>(&originalCreateLayout)}});
     shaderVtable = vtable;
     shaderDevice = dev;
