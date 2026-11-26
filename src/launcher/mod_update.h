@@ -52,8 +52,11 @@ StagedMod stage_mod_zip(const std::wstring& modsFolder, const std::wstring& zip)
 // Step 2: the staged mod into mods\<id> (one in place goes to mods\.backup, as an update's does).
 InstallResult add_staged_mod(const std::wstring& modsFolder, const StagedMod& staged, const std::wstring& oldVersion);
 
+// `requireSigned` (a nightly launcher): every DLL of the mod must carry Sim-QVFR's own signature (install.h
+// unofficial_binary), or nothing is installed.
 InstallResult install_mod_release(const std::wstring& modsFolder, const std::wstring& id, const ModRelease& release,
-                                  const std::wstring& oldVersion, const std::function<void(const InstallProgress&)>& progress);
+                                  const std::wstring& oldVersion, const std::function<void(const InstallProgress&)>& progress,
+                                  bool requireSigned = false);
 // After an install or Go back of Sim-QVFR's own mod `id` (first_party_mod): each DLL in mods\<id> that its
 // SHA256.txt lists with that very hash (a release's, already checked against GitHub's) recorded as first-party in
 // `ini` (mod_trust.h record_first_party_update), so an unsigned build doesn't ask for it as a community mod's. Never

@@ -96,7 +96,8 @@ void start_mod_install(size_t i, bool back) {
         w->kind = back ? ModWork::Kind::Restore : ModWork::Kind::Install;
         w->id = id;
         w->result = back ? restore_mod_backup(folder, id, version)
-                         : install_mod_release(folder, id, release, version, [](const InstallProgress&) {});
+                         : install_mod_release(folder, id, release, version, [](const InstallProgress&) {},
+                                               channel_named(SIM_QVFR_CHANNEL) == Channel::Nightly);
         // Sim-QVFR's own mod from its own release: first-party on an unsigned build too (no approval asked).
         if (w->result.ok)
             record_mod_update(ini, folder, id);

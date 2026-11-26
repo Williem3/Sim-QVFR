@@ -121,7 +121,7 @@ void run_install(bool toStable = false) {
                                                                                reinterpret_cast<LPARAM>(copy)))
                                                                  delete copy;
                                                          },
-                                                         toStable));
+                                                         toStable, channel_named(SIM_QVFR_CHANNEL) == Channel::Nightly));
         if (toStable && result->ok)
             carry_game_settings_to_legacy(ini, result->backup);
         if (!PostMessageW(hwnd, kInstallDoneMessage, 0, reinterpret_cast<LPARAM>(result)))

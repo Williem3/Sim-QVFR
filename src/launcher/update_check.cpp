@@ -44,8 +44,17 @@ std::vector<int> numbers(const std::wstring& version) {
         const size_t start = j;
         while (j < version.size() && std::iswdigit(version[j]) && j - start < 9)
             n = n * 10 + (version[j++] - L'0');
-        if (j > start)
+        if (j > start) {
             out.push_back(n);
+            // A second nightly of the same day ("1.3.0-nightly.20261124.2"): its count as one more number.
+            if (j + 1 < version.size() && version[j] == L'.' && std::iswdigit(version[j + 1])) {
+                int count = 0;
+                const size_t from = ++j;
+                while (j < version.size() && std::iswdigit(version[j]) && j - from < 4)
+                    count = count * 10 + (version[j++] - L'0');
+                out.push_back(count);
+            }
+        }
     }
     return out;
 }
@@ -120,6 +129,10 @@ bool newest_release(const std::string& text, Release& release, Channel channel) 
     for (const json::Value& r : root.items) {
         const json::Value* draft = r.find("draft");
         if (r.type != json::Value::Type::Object || (draft && draft->boolean) || r.string_at("tag_name").empty())
+            continue;
+        // The rolling unsigned build (CI's nightly-unsigned pre-release) is for downloading by hand only: never offered,
+        // whatever its assets are named.
+        if (r.string_at("tag_name") == kUnsignedNightlyTag)
             continue;
         const json::Value* zip = package_zip(r, channel);
         if (zip && (!best || compare_versions(widen(r.string_at("tag_name")), widen(best->string_at("tag_name"))) > 0)) {

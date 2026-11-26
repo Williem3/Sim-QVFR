@@ -1,3 +1,4 @@
+#include "../mod_api/mod_trust.h"
 #include "install.h"
 
 #include <algorithm>
@@ -209,7 +210,8 @@ bool packaged_install(const std::wstring& folder) {
 
 InstallResult install_release(const std::wstring& folderText, const std::string& url, const std::string& sha256,
                               unsigned long long size, const std::wstring& oldVersion,
-                              const std::function<void(const InstallProgress&)>& progress, bool dropOld) {
+                              const std::function<void(const InstallProgress&)>& progress, bool dropOld,
+                              bool requireSigned) {
     InstallResult r;
     const fs::path folder = folderText, update = folder / L"update", staged = update / L"staged";
     std::error_code ec;
@@ -234,7 +236,16 @@ InstallResult install_release(const std::wstring& folderText, const std::string&
     progress({tr(L"Unpacking"), 0});
     if (!unpack_zip(zip.wstring(), staged.wstring(), r.error))
         return r;
-    return install_staged(folder.wstring(), staged.wstring(), oldVersion, progress, dropOld);
+    return install_staged(folder.wstring(), staged.wstring(), oldVersion, progress, dropOld, requireSigned);
+}
+
+std::wstring unofficial_binary(const std::wstring& staged, const std::vector<std::wstring>& relative) {
+    for (const std::wstring& path : relative) {
+        const mod_api::ModFacts facts = mod_api::read_mod_facts((fs::path(staged) / path).wstring());
+        if (!facts.signatureTrusted || !mod_api::official_thumbprint(facts.thumbprint))
+            return path;
+    }
+    return {};
 }
 
 std::vector<std::wstring> plan_drop(const std::map<std::wstring, std::string>& release,
@@ -252,7 +263,8 @@ std::vector<std::wstring> plan_drop(const std::map<std::wstring, std::string>& r
 }
 
 InstallResult install_staged(const std::wstring& folderText, const std::wstring& stagedText, const std::wstring& oldVersion,
-                             const std::function<void(const InstallProgress&)>& progress, bool dropOld) {
+                             const std::function<void(const InstallProgress&)>& progress, bool dropOld,
+                             bool requireSigned) {
     InstallResult r;
     const fs::path folder = folderText, staged = stagedText;
     const fs::path backup = folder / L"update" / (L"backup-" + version_folder(oldVersion));
@@ -268,6 +280,22 @@ InstallResult install_staged(const std::wstring& folderText, const std::wstring&
         progress({tr(L"Checking the files"), static_cast<double>(++checked) / release.size()});
         if (lower(sha256_file((staged / path).c_str())) != hash) {
             r.error = trf(L"{file} in the release doesn't match its SHA256.txt", {{L"file", path}});
+            return r;
+        }
+    }
+    // A nightly launcher's: only a package Sim-QVFR signed (the launcher, the layer, every mod DLL it lists).
+    if (requireSigned) {
+        std::vector<std::wstring> binaries;
+        for (const auto& [path, hash] : release) {
+            (void)hash;
+            if (_wcsicmp(path.c_str(), L"sim-qvfr-launcher.exe") == 0 || _wcsicmp(path.c_str(), L"layer\\sim-qvfr.dll") == 0 ||
+                (path.rfind(L"mods\\", 0) == 0 && _wcsicmp(fs::path(path).extension().c_str(), L".dll") == 0))
+                binaries.push_back(path);
+        }
+        const std::wstring bad = unofficial_binary(staged.wstring(), binaries);
+        if (!bad.empty()) {
+            r.error = trf(L"{file} in the release isn’t signed by Sim-QVFR: this launcher installs only signed releases",
+                          {{L"file", bad}});
             return r;
         }
     }

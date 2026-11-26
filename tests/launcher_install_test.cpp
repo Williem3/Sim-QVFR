@@ -74,6 +74,28 @@ int SIM_QVFR_TEST_MAIN() {
               "update: a nightly launcher picks the newest nightly and never a stable package");
         check(!newest_release(releases, nightly, Channel::Nightly),
               "update: a nightly launcher finds nothing in a list of stable packages only");
+        // A second nightly of a day comes after the first; the next day's after both.
+        check(compare_versions(L"v1.3.0-nightly.20261125.2", L"1.3.0-nightly.20261125 (abc)") > 0 &&
+                  compare_versions(L"v1.3.0-nightly.20261125.3", L"v1.3.0-nightly.20261125.2") > 0 &&
+                  compare_versions(L"v1.3.0-nightly.20261126", L"v1.3.0-nightly.20261125.9") > 0,
+              "update: a same-day nightly's count orders it after that day's earlier ones");
+        // The rolling unsigned build (tag nightly-unsigned) is never offered, even with an asset named like a nightly.
+        const std::string rolling = std::string("[") +
+            R"({"tag_name": "nightly-unsigned", "html_url": "u", "draft": false, "prerelease": true, )" +
+            zip("sqvfr-nightly-9.9.9.20991231.zip") + "}," +
+            R"({"tag_name": "v1.3.0-nightly.20261124", "html_url": "n1", "draft": false, "prerelease": true, )" +
+            zip("sqvfr-nightly-1.3.0.20261124.zip") + "}]";
+        check(newest_release(rolling, nightly, Channel::Nightly) && nightly.tag == L"v1.3.0-nightly.20261124",
+              "update: the rolling unsigned build is never an update");
+        // A nightly launcher installs only what Sim-QVFR signed: this test program isn't.
+        wchar_t self[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, self, MAX_PATH);
+        const fs::path selfPath(self);
+        check(unofficial_binary(selfPath.parent_path().wstring(), {selfPath.filename().wstring()}) ==
+                      selfPath.filename().wstring() &&
+                  unofficial_binary(selfPath.parent_path().wstring(), {L"no-such-file.dll"}) == L"no-such-file.dll" &&
+                  unofficial_binary(selfPath.parent_path().wstring(), {}).empty(),
+              "update: an unsigned (or missing) binary is refused by a launcher that installs only signed releases");
     }
 
     // Install (install.h): the hash lists, what to replace and keep, the downloads trusted, a staged release

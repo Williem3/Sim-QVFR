@@ -26,6 +26,9 @@ enum class Channel { Stable, Nightly };
 Channel channel_named(const char* name);
 // The package asset's name prefix for `channel` ("sim-qvfr-", "sqvfr-nightly-").
 const char* package_prefix(Channel channel);
+// The rolling unsigned build every push to the nightly line publishes (.github/workflows/nightly-package.yml): its
+// tag, never an update; its assets are named sqvfr-unsigned-*, which no channel's prefix or mod release matches.
+inline constexpr char kUnsignedNightlyTag[] = "nightly-unsigned";
 
 struct Release {
     std::wstring tag, url;  // "v2026.11.3.3-alpha", its page

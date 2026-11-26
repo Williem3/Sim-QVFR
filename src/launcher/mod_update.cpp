@@ -236,7 +236,8 @@ int record_mod_update(const std::wstring& ini, const std::wstring& modsFolder, c
 }
 
 InstallResult install_mod_release(const std::wstring& modsFolder, const std::wstring& id, const ModRelease& release,
-                                  const std::wstring& oldVersion, const std::function<void(const InstallProgress&)>& progress) {
+                                  const std::wstring& oldVersion, const std::function<void(const InstallProgress&)>& progress,
+                                  bool requireSigned) {
     InstallResult r;
     const fs::path mods = modsFolder, work = mods / L".update", zip = work / (id + L".zip"), staged = work / (id + L"-staged");
     if (!trusted_download(release.zipUrl) || release.zipSha256.size() != 64 || release.zipSize == 0 ||
@@ -261,6 +262,19 @@ InstallResult install_mod_release(const std::wstring& modsFolder, const std::wst
     r.error = check_staged_mod(staged.wstring(), id);
     if (!r.error.empty())
         return r;
+    if (requireSigned) {  // a nightly launcher: only a mod Sim-QVFR signed
+        std::vector<std::wstring> dlls;
+        std::error_code e;
+        for (fs::directory_iterator it(staged, e), end; !e && it != end; it.increment(e))
+            if (_wcsicmp(it->path().extension().c_str(), L".dll") == 0)
+                dlls.push_back(it->path().filename().wstring());
+        const std::wstring bad = unofficial_binary(staged.wstring(), dlls);
+        if (dlls.empty() || !bad.empty()) {
+            r.error = trf(L"{file} in the mod’s release isn’t signed by Sim-QVFR: this launcher installs only signed releases",
+                          {{L"file", bad.empty() ? std::wstring(L"its DLL") : bad}});
+            return r;
+        }
+    }
     progress({tr(L"Installing"), 1});
     r = swap_in(mods, id, staged, oldVersion);
     fs::remove(zip, ec);

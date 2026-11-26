@@ -71,14 +71,21 @@ struct InstallResult {
 };
 // Downloads, checks and installs `url` (its SHA-256 `sha256`, lowercase hex, and `size` bytes) into `folder`
 // (the launcher's), the old files into update\backup-<oldVersion>. `progress` is called from this thread.
+// A file of `staged` (relative) that isn't Authenticode-signed with Sim-QVFR's own certificate (mod_trust.h
+// official_thumbprint), among the launcher, the layer and every mod DLL its SHA256.txt lists; empty when all are.
+// A nightly launcher installs only such packages and mods (requireSigned): never the unsigned rolling build.
+std::wstring unofficial_binary(const std::wstring& staged, const std::vector<std::wstring>& relative);
+
 // `dropOld`: another channel's release, the old release's own files it lacks moved into the backup too (plan_drop).
+// `requireSigned`: the launcher, the layer and the mods' DLLs must carry Sim-QVFR's own signature (unofficial_binary).
 InstallResult install_release(const std::wstring& folder, const std::string& url, const std::string& sha256, unsigned long long size,
                               const std::wstring& oldVersion, const std::function<void(const InstallProgress&)>& progress,
-                              bool dropOld = false);
+                              bool dropOld = false, bool requireSigned = false);
 
 // Steps 2 to 4 for a release already unpacked into `staged`: its files checked, then installed into `folder`.
 InstallResult install_staged(const std::wstring& folder, const std::wstring& staged, const std::wstring& oldVersion,
-                             const std::function<void(const InstallProgress&)>& progress, bool dropOld = false);
+                             const std::function<void(const InstallProgress&)>& progress, bool dropOld = false,
+                             bool requireSigned = false);
 
 // At a start: update\ cleared but the newest backup.
 void clean_update_folder(const std::wstring& folder);
