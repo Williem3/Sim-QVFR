@@ -1252,6 +1252,59 @@ void mip_bias_cases(Gpu& g) {
 
 // A game's pixel shaders (PS_*.dxbc, e.g. tools/rdc/view_census.py RDC_PS_BYTECODE; local only): each converted or
 // refused for a reason, and every converted one created by the device.
+// ACC's leaf-edge twins (logs\shaders\leaf-<n>.dxbc of a dev run, local only): each original through the discard-only
+// bias, created on this device, its biased copies counted.
+void leaf_pixel_shaders(Gpu& g, const char* folder) {
+    namespace fs = std::filesystem;
+    unsigned files = 0, converted = 0, created = 0, samples = 0;
+    std::map<std::string, unsigned> refused;
+    for (const auto& entry : fs::directory_iterator(folder)) {
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("leaf-", 0) != 0 || name.find("-twin") != std::string::npos || entry.path().extension() != ".dxbc")
+            continue;
+        ++files;
+        std::vector<uint8_t> code;
+        if (FILE* f = nullptr; _wfopen_s(&f, entry.path().c_str(), L"rb") == 0 && f) {
+            std::fseek(f, 0, SEEK_END);
+            code.resize(static_cast<size_t>(std::ftell(f)));
+            std::fseek(f, 0, SEEK_SET);
+            code.resize(std::fread(code.data(), 1, code.size(), f));
+            std::fclose(f);
+        }
+        dxbc::FocusMipBiasOptions o;
+        o.discardOnly = true;
+        dxbc::FocusMipBias b;
+        for (uint32_t cb = 13; cb >= 8; --cb) {
+            o.cbSlot = cb;
+            b = dxbc::add_focus_mip_bias(code.data(), code.size(), o);
+            if (b.error != "the bias's constant buffer slot is in use")
+                break;
+        }
+        if (b.bytecode.empty()) {
+            ++refused[b.error];
+            continue;
+        }
+        ++converted;
+        samples += static_cast<unsigned>(b.samples);
+        const std::wstring out = entry.path().wstring() + L".new";
+        if (FILE* f = nullptr; _wfopen_s(&f, out.c_str(), L"wb") == 0 && f) {
+            std::fwrite(b.bytecode.data(), 1, b.bytecode.size(), f);
+            std::fclose(f);
+        }
+        ComPtr<ID3D11PixelShader> ps;
+        if (SUCCEEDED(g.device->CreatePixelShader(b.bytecode.data(), b.bytecode.size(), nullptr, &ps)))
+            ++created;
+        else
+            std::printf("     not created: %s\n", name.c_str());
+    }
+    if (!files)
+        return;
+    std::printf("     leaf shaders: %u, converted %u (%u samples biased), created %u\n", files, converted, samples, created);
+    for (const auto& [why, n] : refused)
+        std::printf("     refused %u: %s\n", n, why.c_str());
+    check(converted > 0 && created == converted, "leaf edges: every converted game pixel shader is created");
+}
+
 void real_pixel_shaders(Gpu& g, const char* folder) {
     namespace fs = std::filesystem;
     unsigned files = 0, converted = 0, created = 0, samples = 0;
@@ -1735,6 +1788,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     if (argc > 1) {  // a game's shaders: vertex ones (logs\shaders of a probe run with lmu_mvr_dump=1) both ways, pixel
         real_shaders(g, argv[1]);  // ones through the focus mip bias
         real_pixel_shaders(g, argv[1]);
+        leaf_pixel_shaders(g, argv[1]);
     }
 
     std::printf("%s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);

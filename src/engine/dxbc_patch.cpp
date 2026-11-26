@@ -934,6 +934,46 @@ InstancedView add_instanced_view(const uint8_t* data, size_t size, const Instanc
     return r;
 }
 
+namespace {
+// One instruction's operands: where each starts (token offset in the instruction), its length, what it is.
+struct Op {
+    size_t at = 0, len = 0;
+    Operand o;
+    uint32_t token = 0;
+};
+bool operands_of(const uint32_t* t, size_t n, std::vector<Op>& ops) {
+    ops.clear();
+    size_t at = operands_at(t, n);
+    if (!at)
+        return false;
+    while (at < n) {
+        Op op;
+        op.at = at;
+        op.token = t[at];
+        op.len = read_operand(t + at, n - at, op.o);
+        if (!op.len)
+            return false;
+        ops.push_back(op);
+        at += op.len;
+    }
+    return true;
+}
+// A plain temp or input operand: one immediate index, no extended (modifier) token.
+bool plain(const Op& op, uint32_t type) {
+    return op.o.type == type && op.o.dims == 1 && op.o.index0Immediate && (op.token >> 31) == 0 && op.len == 2;
+}
+uint32_t mask_of(const Op& op) { return ((op.token >> 2) & 3) == 0 ? (op.token >> 4) & 0xf : 0; }
+// A source's swizzle (selection mode 1) as four components; false for a mask or select-1 operand.
+bool swizzle_of(const Op& op, int (&c)[4]) {
+    if (((op.token >> 2) & 3) != 1)
+        return false;
+    const uint32_t s = (op.token >> 4) & 0xff;
+    for (int k = 0; k < 4; ++k)
+        c[k] = (s >> (2 * k)) & 3;
+    return true;
+}
+}  // namespace
+
 FocusMipBias add_focus_mip_bias(const uint8_t* data, size_t size, const FocusMipBiasOptions& options) {
     FocusMipBias r;
     std::vector<Chunk> chunks;
@@ -995,7 +1035,8 @@ FocusMipBias add_focus_mip_bias(const uint8_t* data, size_t size, const FocusMip
             r.error = "malformed declaration";
             return r;
         }
-        if (op == kOpSample && n + 2 > kMaxInstructionLength) {  // its sample_b's length wouldn't fit the opcode token
+        if ((op == kOpSample || (options.discardOnly && op == kOpSampleB)) && n + 2 > kMaxInstructionLength) {
+            // (its sample_b's length wouldn't fit the opcode token)
             r.error = "a sample too long to bias";
             return r;
         }
@@ -1026,8 +1067,8 @@ FocusMipBias add_focus_mip_bias(const uint8_t* data, size_t size, const FocusMip
                 r.error = "SV_Position in an index range";
                 return r;
             }
-        } else if (op == kOpSample) {
-            ++r.samples;
+        } else if (op == kOpSample || (options.discardOnly && op == kOpSampleB)) {
+            ++r.samples;  // (UE's material textures: sample_b with View.MaterialTextureMipBias)
         } else if (op == kOpSampleC || op == kOpSampleCLz || op == kOpSampleL || op == kOpSampleD || op == kOpSampleB) {
             ++r.leftAlone;
         }
@@ -1037,65 +1078,90 @@ FocusMipBias add_focus_mip_bias(const uint8_t* data, size_t size, const FocusMip
         r.error = firstInstruction ? "no plain samples" : "no instructions";
         return r;
     }
-    // discardOnly: the plain samples whose results reach a discard (UE's opacity mask: clip()), traced backwards through
-    // the temps each instruction writes and reads; control flow ignored (any write before the discard counts).
-    std::vector<size_t> fedSamples;
+    // discardOnly: the samples (plain or sample_b) whose results reach a discard (UE's opacity mask: clip()), traced
+    // backwards per temp component; control flow ignored (any write before the discard counts). Each one is drawn
+    // twice: biased into a temp of ours, then as it was, and only the components that reach the discard are taken from
+    // the biased copy (colour and normals from the same texture stay sharp).
+    struct Fed {
+        size_t at;
+        uint32_t components;  // of its destination, that reach a discard
+    };
+    std::vector<Fed> fedSamples;
     if (options.discardOnly) {
+        struct Src {
+            uint32_t temp;
+            int c[4];  // the component read for each destination component
+            bool all;  // reads every component it names whatever is written (dp*, sampling addresses)
+        };
         struct Ins {
             size_t at;
-            uint32_t n, op;
-            std::vector<uint32_t> temps;  // temp registers read (sources)
-            int dest = -1;                // temp register written (first operand), -1 none
+            uint32_t op;
+            int dest = -1;          // temp register written (first operand), -1 none
+            uint32_t destMask = 0;  // its components
+            std::vector<Src> srcs;
         };
         std::vector<Ins> list;
+        std::vector<Op> ops;
         for (size_t i = 2; i < length;) {
             const uint32_t n = length_of(tokens + i, length - i);
             const uint32_t op = opcode_of(tokens[i]);
-            Ins in{i, n, op, {}, -1};
-            if (!is_declaration(op)) {
-                size_t at = operands_at(tokens + i, n);
-                const bool hasDest = op != kOpDiscard && op != kOpRet && op != kOpRetc && at;
-                for (int k = 0; at && at < n; ++k) {
-                    Operand o;
-                    const size_t len = read_operand(tokens + i + at, n - at, o);
-                    if (!len)
-                        break;
-                    if (o.type == kTemp && o.index0Immediate) {
-                        if (k == 0 && hasDest)
-                            in.dest = static_cast<int>(o.index0);
-                        else
-                            in.temps.push_back(o.index0);
+            Ins in{i, op};
+            if (!is_declaration(op) && operands_of(tokens + i, n, ops)) {
+                const bool hasDest = op != kOpDiscard && op != kOpRet && op != kOpRetc && !ops.empty();
+                const bool all = op == 15 || op == 16 || op == 17 || (op >= kOpSample && op <= kOpSampleB) || op == 45;
+                for (size_t k = 0; k < ops.size(); ++k) {
+                    const Op& o = ops[k];
+                    if (o.o.type != kTemp || !o.o.index0Immediate)
+                        continue;
+                    if (k == 0 && hasDest) {
+                        in.dest = static_cast<int>(o.o.index0);
+                        in.destMask = ((o.token >> 2) & 3) == 0 ? (o.token >> 4) & 0xf : 0xf;
+                        continue;
                     }
-                    at += len;
+                    Src src{o.o.index0, {0, 1, 2, 3}, all};
+                    const uint32_t mode = (o.token >> 2) & 3;
+                    if (mode == 1)
+                        swizzle_of(o, src.c);
+                    else if (mode == 2)
+                        for (int& c : src.c)
+                            c = static_cast<int>((o.token >> 4) & 3);
+                    in.srcs.push_back(src);
                 }
             }
-            list.push_back(in);
+            list.push_back(std::move(in));
             i += n;
         }
-        std::vector<bool> marked(list.size(), false);
+        std::vector<uint32_t> fedMask(list.size(), 0);
         for (size_t d = 0; d < list.size(); ++d) {
             if (list[d].op != kOpDiscard)
                 continue;
-            std::vector<bool> needed(temps + 1, false);
-            for (uint32_t t : list[d].temps)
-                if (t < needed.size())
-                    needed[t] = true;
+            std::vector<uint32_t> needed(temps + 1, 0);
+            for (const Src& src : list[d].srcs)
+                if (src.temp < needed.size())
+                    needed[src.temp] |= 1u << src.c[0];  // discard reads one component
             for (size_t j = d; j-- > 0;) {
                 const Ins& in = list[j];
-                if (in.dest < 0 || static_cast<size_t>(in.dest) >= needed.size() || !needed[in.dest])
+                if (in.dest < 0 || static_cast<size_t>(in.dest) >= needed.size())
                     continue;
-                if (in.op == kOpSample) {
-                    marked[j] = true;  // the sample itself is biased; its coordinates aren't followed
+                const uint32_t hit = needed[in.dest] & in.destMask;
+                if (!hit)
+                    continue;
+                if (in.op == kOpSample || in.op == kOpSampleB) {
+                    fedMask[j] |= hit;  // the sample itself is biased; its coordinates aren't followed
                     continue;
                 }
-                for (uint32_t t : in.temps)
-                    if (t < needed.size())
-                        needed[t] = true;
+                for (const Src& src : in.srcs) {
+                    if (src.temp >= needed.size())
+                        continue;
+                    for (int c = 0; c < 4; ++c)
+                        if (src.all || (hit & (1u << c)))
+                            needed[src.temp] |= 1u << src.c[c];
+                }
             }
         }
         for (size_t j = 0; j < list.size(); ++j)
-            if (marked[j])
-                fedSamples.push_back(list[j].at);
+            if (fedMask[j])
+                fedSamples.push_back({list[j].at, fedMask[j]});
         r.samples = static_cast<int>(fedSamples.size());
         if (fedSamples.empty()) {
             r.error = "no samples feed a discard";
@@ -1103,7 +1169,8 @@ FocusMipBias add_focus_mip_bias(const uint8_t* data, size_t size, const FocusMip
         }
     }
     r.positionRead = positionDclAt != 0;
-    const uint32_t tempB = temps;
+    const uint32_t tempB = temps, tempC = temps + 1;  // B: the bias (x; y a sample_b's sum), C: the biased copies
+    const uint32_t newTemps = options.discardOnly ? 2 : 1;
 
     // The new declarations: the constant buffer, and SV_Position when the shader didn't read it.
     const std::vector<uint32_t> cbDcl = {instruction(kOpDclConstantBuffer, 4),
@@ -1153,19 +1220,53 @@ FocusMipBias add_focus_mip_bias(const uint8_t* data, size_t size, const FocusMip
             out.insert(out.end(), positionDcl.begin(), positionDcl.end());
         if (i == firstInstruction) {
             if (!tempsAt)
-                out.insert(out.end(), {instruction(kOpDclTemps, 2), 1u});
+                out.insert(out.end(), {instruction(kOpDclTemps, 2), newTemps});
             out.insert(out.end(), prologue.begin(), prologue.end());
         }
         const uint32_t n = length_of(tokens + i, length - i);
         const uint32_t op = opcode_of(tokens[i]);
+        if (options.discardOnly && (op == kOpSample || op == kOpSampleB)) {
+            const auto fed = std::find_if(fedSamples.begin(), fedSamples.end(), [&](const Fed& f) { return f.at == i; });
+            std::vector<Op> ops;
+            if (fed != fedSamples.end() && operands_of(tokens + i, n, ops) && ops.size() >= 4 && plain(ops[0], kTemp) &&
+                (op == kOpSample || ops.size() >= 5)) {
+                // the biased copy into C: sample -> sample_b C, ..., B.x; sample_b -> B.y = its bias + B.x first
+                std::vector<uint32_t> copy(tokens + i, tokens + i + ops[0].at);
+                dst(copy, kTemp, tempC, mask_of(ops[0]));
+                const size_t restEnd = op == kOpSample ? n : ops[4].at;
+                copy.insert(copy.end(), tokens + i + ops[1].at, tokens + i + restEnd);
+                if (op == kOpSampleB) {
+                    std::vector<uint32_t> sum = {0};
+                    dst(sum, kTemp, tempB, 0x2);
+                    sum.insert(sum.end(), tokens + i + ops[4].at, tokens + i + ops[4].at + ops[4].len);
+                    src_temp(sum, tempB, swizzle(0, 0, 0, 0));
+                    sum[0] = instruction(0 /* add */, static_cast<uint32_t>(sum.size()));
+                    out.insert(out.end(), sum.begin(), sum.end());
+                    copy.push_back(operand(2, 2, 1, kTemp, 1));  // B.y
+                    copy.push_back(tempB);
+                    copy.insert(copy.end(), tokens + i + ops[4].at + ops[4].len, tokens + i + n);
+                } else {
+                    copy.insert(copy.end(), bias, bias + 2);
+                }
+                copy[0] = (copy[0] & ~(0x7ffu | (0x7fu << 24))) | kOpSampleB | (static_cast<uint32_t>(copy.size()) << 24);
+                out.insert(out.end(), copy.begin(), copy.end());
+                out.insert(out.end(), tokens + i, tokens + i + n);  // as it was
+                std::vector<uint32_t> take;  // its components that reach the discard, from C
+                take.push_back(instruction(kOpMov, 5));
+                dst(take, kTemp, ops[0].o.index0, fed->components);
+                src_temp(take, tempC, swizzle(0, 1, 2, 3));
+                out.insert(out.end(), take.begin(), take.end());
+                i += n;
+                continue;
+            }
+        }
         const size_t start = out.size();
         out.insert(out.end(), tokens + i, tokens + i + n);
         if (i == tempsAt)
-            out[start + 1] = temps + 1;
+            out[start + 1] = temps + newTemps;
         if (i == positionDclAt && ((tokens[i + 1] >> 2) & 3) == 0)
             out[start + 1] |= 0x3u << 4;  // its mask gains x and y
-        if (op == kOpSample &&
-            (!options.discardOnly || std::find(fedSamples.begin(), fedSamples.end(), i) != fedSamples.end())) {
+        if (op == kOpSample && !options.discardOnly) {
             // (the opcode and length change; extended tokens (offsets, resource kind) stay)
             out[start] = (out[start] & ~(0x7ffu | (0x7fu << 24))) | kOpSampleB | ((n + 2) << 24);
             out.insert(out.end(), bias, bias + 2);
@@ -1186,43 +1287,6 @@ FocusMipBias add_focus_mip_bias(const uint8_t* data, size_t size, const FocusMip
 
 namespace {
 
-// One instruction's operands: where each starts (token offset in the instruction), its length, what it is.
-struct Op {
-    size_t at = 0, len = 0;
-    Operand o;
-    uint32_t token = 0;
-};
-bool operands_of(const uint32_t* t, size_t n, std::vector<Op>& ops) {
-    ops.clear();
-    size_t at = operands_at(t, n);
-    if (!at)
-        return false;
-    while (at < n) {
-        Op op;
-        op.at = at;
-        op.token = t[at];
-        op.len = read_operand(t + at, n - at, op.o);
-        if (!op.len)
-            return false;
-        ops.push_back(op);
-        at += op.len;
-    }
-    return true;
-}
-// A plain temp or input operand: one immediate index, no extended (modifier) token.
-bool plain(const Op& op, uint32_t type) {
-    return op.o.type == type && op.o.dims == 1 && op.o.index0Immediate && (op.token >> 31) == 0 && op.len == 2;
-}
-uint32_t mask_of(const Op& op) { return ((op.token >> 2) & 3) == 0 ? (op.token >> 4) & 0xf : 0; }
-// A source's swizzle (selection mode 1) as four components; false for a mask or select-1 operand.
-bool swizzle_of(const Op& op, int (&c)[4]) {
-    if (((op.token >> 2) & 3) != 1)
-        return false;
-    const uint32_t s = (op.token >> 4) & 0xff;
-    for (int k = 0; k < 4; ++k)
-        c[k] = (s >> (2 * k)) & 3;
-    return true;
-}
 // The components a source reads into a destination mask, in the mask's order (up to 4).
 std::vector<int> read_into(const Op& src, uint32_t mask) {
     std::vector<int> r;
