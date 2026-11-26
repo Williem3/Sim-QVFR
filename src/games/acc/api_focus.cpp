@@ -9360,15 +9360,21 @@ bool room_fits_in(ID3D11Resource* r) {
         return false;
     D3D11_TEXTURE2D_DESC d{};
     t->GetDesc(&d);
-    return mvr_room_x() + pair_width() <= static_cast<int>(d.Width) && focusH <= static_cast<int>(d.Height);
+    return accDlssRunning && mvr_room_x() + pair_width() <= static_cast<int>(d.Width) && focusH <= static_cast<int>(d.Height);
 }
 bool room_fits() {
-    const bool fits = mvr_room_x() + pair_width() <= static_cast<int>(eyeBuffer[0]) && focusH <= static_cast<int>(eyeBuffer[1]);
+    // ... and only while the cut draws the eyes in their corner, which it does only while ACC's DLSS runs (cut_now). ACC
+    // without DLSS at Resolution scale 175% (2026-11-26 capture 2355): targets big enough, but the eyes drawn whole
+    // (3633 wide), so the room at x 4176 lay inside the right eye: its periphery showed the focus views, and the focus
+    // views took the eye's pixels.
+    const bool fits = accDlssRunning && mvr_room_x() + pair_width() <= static_cast<int>(eyeBuffer[0]) &&
+                      focusH <= static_cast<int>(eyeBuffer[1]);
     static int logged = -1;
     if (logged != static_cast<int>(fits)) {
         logged = static_cast<int>(fits);
         simqvfr::logf("acc api focus: the room %s (ACC's targets %gx%g, the room at x %d, %dx%d)",
-                      fits ? "fits: MVR and the room's work on" : "doesn't fit (ACC's DLSS off?): MVR and the room's work off",
+                      fits ? "fits: MVR and the room's work on"
+                           : "doesn't fit or the eyes aren't cut (ACC's DLSS off?): MVR and the room's work off",
                       eyeBuffer[0], eyeBuffer[1], mvr_room_x(), pair_width(), focusH);
     }
     return fits;
