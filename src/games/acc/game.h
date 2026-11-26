@@ -8,7 +8,7 @@
 
 namespace acc {
 
-// 1.10.4, Steam build 21257365.
+// Tested on 1.10.4, Steam build 21257365.
 inline constexpr const char* kBuilds[] = {"2b2679c269ad710f61ac5c0fe84439799f770c79535378bc98983268c1f937e0"};
 
 inline constexpr simqvfr::games::GameInfo kGame = {
@@ -26,8 +26,11 @@ inline constexpr simqvfr::games::GameInfo kGame = {
     kBuilds, std::size(kBuilds),
     false,
     L"AC2\\Saved\\Crashes",  // UE4CC-Windows-<id>_0000\: UE4Minidump.dmp, CrashContext.runtime-xml, AC2.log
-    nullptr, nullptr, {}, false,  // no anti-cheat, the launcher's default sizes, its builds only
-    simqvfr::games::QvfrImage::EyeColumns,  // adapter.cpp qvfr_eye_columns
+    // No anti-cheat, the launcher's default sizes. Any build: the API path reads no game memory and patches no game code
+    // (Direct3D, OpenXR and NGX only; its passes recognised by what they bind and draw), so an ACC update keeps QVFR
+    // (the launcher says the build is untested). kBuilds: the builds it was tested on.
+    nullptr, nullptr, {}, true,
+    simqvfr::games::QvfrImage::SeparateViews,  // adapter.cpp qvfr_separate_views
 };
 
 }  // namespace acc

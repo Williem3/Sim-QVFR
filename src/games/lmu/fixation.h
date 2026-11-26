@@ -1,5 +1,5 @@
 // Where the eyes look, how far: LMU's scene depth at the left eye's box centre, so the layer converges both eyes' focus
-// boxes there (quad/focus_converge.h), as ACC's (games/acc/fixation.h). At the left eye pass's post (the scene drawn,
+// boxes there (quad/focus_converge.h), as ACC's old path did. At the left eye pass's post (the scene drawn,
 // its depth target the one DLSS reads: mvr_pass_binds.h post_begins) a few texels round the box centre are read without
 // stalling (quad/d3d11_fixation.h), turned into metres through the pass camera's depth terms (dlss_inputs.h; reversed
 // as DLSS takes it, lmu_dlss_depth_reversed) and smoothed. [experiment] views4_converge=0 turns the convergence off in
