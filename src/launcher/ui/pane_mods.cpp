@@ -1038,7 +1038,8 @@ void mods_work_done(ModWork* raw) {
         return;
     }
     if (w->kind == ModWork::Kind::Check) {
-        if (!w->error.empty()) {
+        // Sim-QVFR's own releases unread (offline, GitHub down): the community mods' own may still have come.
+        if (!w->error.empty() && w->community.empty()) {
             app.modsMessage = w->error;
             app.modsTone = 2;
             return;
@@ -1066,6 +1067,10 @@ void mods_work_done(ModWork* raw) {
                                           {{L"count", std::to_wstring(available)}})
                                     : std::wstring(tr(L"Your mods are up to date"));
         app.modsTone = available ? 1 : 0;
+        if (!w->error.empty()) {  // only the community mods were checked
+            app.modsMessage += L" (" + std::wstring(tr(L"Sim-QVFR’s own mods couldn’t be checked")) + L": " + w->error + L")";
+            app.modsTone = 2;
+        }
         return;
     }
     if (w->result.ok) {
