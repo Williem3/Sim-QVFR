@@ -5507,6 +5507,10 @@ std::unordered_map<int, int> stageImages;  // per format and eye
 // panels (focus | eye | where they differ), the pass's inputs and its shaders' disassembly are saved. Nothing without
 // the key.
 void dump_bound_shaders(ID3D11DeviceContext* context, const wchar_t* name);
+// MVR's census (MV1, acc_api_focus_shaders): the vertex shaders of ACC's two-eye scene draws, how many of them were
+// made after the session (their code kept: a twin can be made), each one's code written once to logs\shaders (local
+// only: the game's code) for the offline twin tests (sim_qvfr_tests nvapi_stereo_check / dxbc_patch_test <folder>).
+void mvr_census_draw(ID3D11DeviceContext* context, int kind);
 struct DumpTarget {
     double agree[2] = {-1, -1};  // as the last pass left it, per eye (-1: not compared yet)
     int id = 0;
@@ -6367,6 +6371,61 @@ void keep_shaders_of(ID3D11Device* dev) {
     shaderDevice = dev;
     simqvfr::logf("acc api focus: shader creation %s on the game's device (a vtable copy), for the pass disassemblies",
                   ok ? "kept" : "NOT kept");
+}
+
+struct MvrCensus {
+    std::unordered_map<void*, bool> shaders;  // seen: code kept or not
+    uint64_t draws[4] = {}, drawsKnown[4] = {};
+    unsigned written = 0;
+} mvrCensus;
+const char* const kMvrKind[4] = {"prepass", "base pass", "velocity", "translucency"};
+void mvr_census_draw(ID3D11DeviceContext* context, int kind) {
+    ComPtr<ID3D11VertexShader> vs;
+    context->VSGetShader(&vs, nullptr, nullptr);
+    if (!vs)
+        return;
+    auto it = mvrCensus.shaders.find(vs.Get());
+    if (it == mvrCensus.shaders.end()) {
+        std::vector<uint8_t> code;
+        {
+            std::lock_guard guard(shaderMutex);
+            if (const auto k = shaderCode.find(vs.Get()); k != shaderCode.end())
+                code = k->second;
+        }
+        it = mvrCensus.shaders.emplace(vs.Get(), !code.empty()).first;
+        if (!code.empty() && mvrCensus.written < 4000) {
+            const uint64_t h = hash_words(code.data(), static_cast<unsigned>(code.size() & ~3u), 0x4d5652ull);
+            wchar_t name[64];
+            swprintf(name, 64, L"acc-vs-%016llx.dxbc", static_cast<unsigned long long>(h));
+            const std::wstring dir = std::wstring(simqvfr::log_directory()) + L"\shaders";
+            CreateDirectoryW(dir.c_str(), nullptr);
+            if (FILE* f = _wfopen((dir + L"\\" + name).c_str(), L"wb")) {
+                fwrite(code.data(), 1, code.size(), f);
+                fclose(f);
+                ++mvrCensus.written;
+            }
+        }
+    }
+    ++mvrCensus.draws[kind];
+    if (it->second)
+        ++mvrCensus.drawsKnown[kind];
+}
+void mvr_census_log() {
+    if (mvrCensus.shaders.empty())
+        return;
+    size_t known = 0;
+    for (const auto& [k, v] : mvrCensus.shaders)
+        known += v ? 1 : 0;
+    std::string t;
+    char one[96];
+    for (int k = 0; k < 4; ++k) {
+        std::snprintf(one, sizeof(one), "%s%s %llu of %llu", k ? ", " : "", kMvrKind[k],
+                      static_cast<unsigned long long>(mvrCensus.drawsKnown[k]), static_cast<unsigned long long>(mvrCensus.draws[k]));
+        t += one;
+    }
+    simqvfr::logf("acc api focus: MVR census: %zu vertex shaders in ACC's two-eye scene draws, %zu with their code kept (made "
+                  "after the session; %u written to logs\shaders); draws with a known shader: %s", mvrCensus.shaders.size(),
+                  known, mvrCensus.written, t.c_str());
 }
 
 // The bound vertex and pixel shaders' disassembly into logs\<name>-vs.txt and -ps.txt, once per name.
@@ -8555,6 +8614,8 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     }
     const bool prepassDraw = pair && rtCount == 0 && dsv;
     const bool baseDraw = config.base && pair && rtCount >= 3 && dsv;
+    if (config.shaders && (prepassDraw || baseDraw || velocityDraw || translucentDraw))
+        mvr_census_draw(context, prepassDraw ? 0 : baseDraw ? 1 : velocityDraw ? 2 : 3);
     if (fs.gateDue && !fs.lightDone)
         light_gate_if_due(rtvs[0]);
     if (config.dlaa && !pair && fs.base > 0 && fs.eyeDraws + fs.eyeDispatches >= 2) {
@@ -9558,6 +9619,7 @@ void api_focus_frame_end() {
                           cutW, cutH, cutDraws, cutDispatches, windowFrames, cutHookMs / std::max<double>(1, windowFrames),
                           static_cast<unsigned long long>(totals.cutBufferKept),
                           static_cast<unsigned long long>(totals.cutRulesKept));
+        mvr_census_log();
         if (cutFastDraws || cutLegacyDraws)
             simqvfr::logf("acc api focus: the cut's per-draw cost: bound state %.3f ms a frame over %llu draws (%.2f us a draw; "
                           "%llu slot copies worked out, %llu slots set; bindings checked %llu times, %llu differed), read back each draw %.3f ms a frame over %llu "
