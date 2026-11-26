@@ -40,20 +40,20 @@ function Invoke-Native([string]$What, [scriptblock]$Command) {
     }
     return $output
 }
-function Git {
+function Invoke-Git {  # not "Git": PowerShell names are case-insensitive, git would call itself
     $gitArgs = @($args | ForEach-Object { $_ })  # nested arrays flattened
-    Invoke-Native "git $($gitArgs -join ' ')" { git -C $repo @gitArgs }
+    Invoke-Native "git $($gitArgs -join ' ')" { git.exe -C $repo @gitArgs }
 }
 
 # 1. A clean tree, the branch's commit, on GitHub.
-$dirty = Git status --porcelain --untracked-files=no
+$dirty = Invoke-Git status --porcelain --untracked-files=no
 if ($dirty) { throw "The working tree has uncommitted changes; commit or set them aside first:`n$($dirty -join "`n")" }
-$commit = (Git rev-parse --verify "$Branch^{commit}" | Select-Object -Last 1).ToString().Trim()
+$commit = (Invoke-Git rev-parse --verify "$Branch^{commit}" | Select-Object -Last 1).ToString().Trim()
 $short = $commit.Substring(0, 7)
-Git fetch --quiet --tags origin $Branch | Out-Null
+Invoke-Git fetch --quiet --tags origin | Out-Null
 $onGitHub = $true
 $previousEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-git -C $repo merge-base --is-ancestor $commit "origin/$Branch" 2>$null
+git.exe -C $repo merge-base --is-ancestor $commit "origin/$Branch" 2>$null
 $onGitHub = $LASTEXITCODE -eq 0
 $ErrorActionPreference = $previousEap
 if (-not $onGitHub) {
@@ -62,7 +62,7 @@ if (-not $onGitHub) {
 }
 
 # The last signed nightly (tags v<release>-nightly.<date>[.<n>]) and today's count.
-$tags = @(Git tag --list 'v*-nightly.*' --sort=-version:refname | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ })
+$tags = @(Invoke-Git tag --list 'v*-nightly.*' --sort=-version:refname | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ })
 $day = [DateTime]::UtcNow.ToString('yyyyMMdd')
 $today = @($tags | Where-Object { $_ -match "-nightly\.$day(\.\d+)?$" })
 $count = $today.Count + 1
@@ -103,7 +103,7 @@ $signatures = foreach ($rel in $ours) {
 
 # 4. Release notes and the mods changed since the last nightly.
 $range = if ($lastTag) { "$lastTag..$commit" } else { $commit }
-$log = @(Git log --no-merges --format='- %s (%h)' $(if ($lastTag) { $range } else { @('-n', '40', $commit) }))
+$log = @(Invoke-Git log --no-merges --format='- %s (%h)' $(if ($lastTag) { $range } else { @('-n', '40', $commit) }))
 $modSources = @{
     scs    = @('src/games/scssoftware/')
     xplane = @('src/games/xplane/')
@@ -112,7 +112,7 @@ $modSources = @{
     rf2    = @('src/games/rf2/')
 }
 $shared = @('src/mod_api/', 'src/engine/')  # what every mod links or is built against
-$changed = @(Git diff --name-only $(if ($lastTag) { $range } else { "$commit~1..$commit" }) |
+$changed = @(Invoke-Git diff --name-only $(if ($lastTag) { $range } else { "$commit~1..$commit" }) |
              ForEach-Object { $_.ToString().Trim() })
 $modsChanged = foreach ($id in $modSources.Keys | Sort-Object) {
     if (-not $lastTag) { $id; continue }
@@ -161,8 +161,8 @@ Invoke-Native 'gh auth status' { gh auth status } | Out-Null
 $answer = Read-Host "Publish $tag and $(@($modReleases).Count) mod release(s) to GitHub? Type yes to publish"
 if ($answer -cne 'yes') { Write-Host 'Not published.'; return }
 $allTags = @($tag) + @($modReleases | ForEach-Object { $_.Tag })
-foreach ($t in $allTags) { Git tag -a $t $commit -m "Sim-QVFR $t" | Out-Null }
-Git push origin @allTags | Out-Null
+foreach ($t in $allTags) { Invoke-Git tag -a $t $commit -m "Sim-QVFR $t" | Out-Null }
+Invoke-Git push origin @allTags | Out-Null
 Invoke-Native "gh release create $tag" {
     gh release create $tag @($mainAssets | ForEach-Object { $_.Path }) --prerelease --verify-tag `
         --title "Sim-QVFR $version (nightly)" --notes-file $notesFile
