@@ -122,9 +122,10 @@ $modsChanged = foreach ($id in $modSources.Keys | Sort-Object) {
     $paths = $modSources[$id] + $shared
     if ($changed | Where-Object { $p = $_; $paths | Where-Object { $p.StartsWith($_) } }) { $id }
 }
-$notes = @("Signed nightly $version (commit $short) of the nightly line: mods, the SDK and the newest work, tested less " +
-           'than a stable release. Nightly launchers offer it in Check for Updates; Settings > Release channel goes back ' +
-           'to stable.', '', $(if ($lastTag) { "Changes since $($lastTag):" } else { 'Changes:' })) + $log
+$intro = "Signed nightly $version (commit $short) of the nightly line: mods, the SDK and the newest work, tested less " +
+         'than a stable release. Nightly launchers offer it in Check for Updates; Settings > Release channel goes back ' +
+         'to stable.'
+$notes = @($intro, '', $(if ($lastTag) { "Changes since $($lastTag):" } else { 'Changes (the last 40 commits):' })) + $log
 $notesFile = Join-Path $OutputDirectory 'release-notes.md'
 Set-Content -LiteralPath $notesFile -Value ($notes -join "`r`n") -Encoding UTF8
 
