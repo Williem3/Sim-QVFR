@@ -30,6 +30,7 @@ param([string]$Version = '',
       [string[]]$SkipTest = @(),  # test builds only: ctest names left out of the run (VERSION.txt says so)
       [switch]$Sign,
       [switch]$Nightly,
+      [int]$NightlyCount = 1,  # a nightly's number that day: 2 and up add ".<n>" after the date (1.3.0-nightly.20261124.2)
       [switch]$NoScan,  # local builds only: skips the Windows Defender scan before zipping
       [string]$CertificateThumbprint = '4683DA63C881A76D5A1E803751B481F621ADF9C1',  # Certum, until 2027-11-04
       [string]$TimestampUrl = 'http://time.certum.pl')
@@ -152,6 +153,8 @@ if ($Nightly) {
     if ($Version -notmatch '^([0-9]+(\.[0-9]+)*)') { throw "Version '$Version' has no release numbers for a nightly" }
     $release = $Matches[1]
     $day = [DateTime]::UtcNow.ToString('yyyyMMdd')
+    if ($NightlyCount -lt 1 -or $NightlyCount -gt 99) { throw "-NightlyCount must be 1 to 99" }
+    if ($NightlyCount -gt 1) { $day += ".$NightlyCount" }  # the same day's second nightly sorts after its first
     $Version = "$release-nightly.$day"
     $name = "sqvfr-nightly-$release.$day"  # never sim-qvfr-*: launchers out there take those as stable updates
     $channel = 'nightly'

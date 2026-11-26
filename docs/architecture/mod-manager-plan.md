@@ -56,6 +56,29 @@ against the SDK. The stable releases (1.2.x and on) don't change.
 - **Signing.** Nightly builds are signed like releases, by hand, or left unsigned. An unsigned nightly can't start
   a Run with anti-cheat launch (the launcher refuses one, and EAC refuses the DLL). That keeps nightly testers out
   of anti-cheat games unless a build is signed.
+- **Semi-automatic publishing (the user, 2026-11-26).** Two kinds of nightly:
+  - **Unsigned, automatic.** Every push to `feature/mod-manager` builds the nightly on GitHub's runner
+    (`.github/workflows/nightly-package.yml`: `-NoDlss`, every offline test) and replaces the one rolling
+    pre-release tagged `nightly-unsigned`, its assets named `sqvfr-unsigned-*`; the 14-day artifact too. For
+    downloading by hand only: no launcher offers it (the update check skips that tag and matches neither prefix, a
+    mod release needs a `mod-<id>-v` tag), and a nightly launcher installs only what Sim-QVFR signed.
+  - **Signed, by hand: cutting a nightly.** On the maintainer's PC, SimplySign Desktop logged in, the change pushed:
+
+    ```
+    powershell -ExecutionPolicy Bypass -File tools\publish-nightly.ps1 -NgxSdk <DLSS SDK folder> [-DryRun]
+    ```
+
+    It refuses a dirty tree; builds the local `feature/mod-manager` commit (which must be on GitHub) in the stable
+    configuration (tests) and as the nightly package (tests, Defender, `-Sign`): version
+    `<release>-nightly.<yyyyMMdd>`, `.<n>` for the day's second and later. It checks every signature (valid,
+    the pinned thumbprint), writes release notes from the commits since the last `v*-nightly.*` tag, picks the mods
+    whose sources (or `src/mod_api/`, `src/engine/`) changed since it, prints the tags, assets and SHA-256s, and waits
+    for `yes` typed in full. Then it pushes the tags and makes the pre-releases: `v<version>` (the package and the
+    SDK zip) and `mod-<id>-v<version>` per changed mod. `-DryRun` stops before publishing (`-NoSign` with it skips
+    signing). Nightly launchers' Check for Updates and Settings > Mods offer only these.
+  - **What a nightly launcher installs** (`install.h` `unofficial_binary`): the launcher, the layer and every mod DLL
+    of a package, or a mod release's DLLs, must carry Sim-QVFR's own signature, or nothing is installed. Going back
+    to stable is checked the same way (stable releases are signed).
 - **SDK on nightly.** The ABI is `SQVFR_ABI_VERSION` 1 and may still change while it is nightly-only. Every
   breaking change bumps the version, so an old mod is refused with a reason instead of crashing. The SDK zip on a
   nightly says which ABI it builds. ABI 1 is frozen when the first stable release with mods ships.

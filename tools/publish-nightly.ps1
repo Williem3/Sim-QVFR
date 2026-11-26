@@ -1,0 +1,176 @@
+# A signed nightly release, made by hand on the maintainer's PC (docs/architecture/mod-manager-plan.md "Cutting a signed
+# nightly"). The automatic builds on every push stay unsigned (.github/workflows/nightly-package.yml): only this makes
+# what nightly launchers' update checks offer.
+#
+#   powershell -ExecutionPolicy Bypass -File tools\publish-nightly.ps1 -NgxSdk <DLSS SDK folder> [-FfxSdk <folder>] [-DryRun]
+#
+# 1. Refuses a dirty working tree; builds the commit of the local feature/mod-manager (which must be on GitHub to be
+#    published), from clean checkouts (package.ps1).
+# 2. The stable configuration of the same commit is built and its tests run (package.ps1, output thrown away), then the
+#    nightly package itself: version <release>-nightly.<yyyyMMdd>[.<n>] (n: the day's second nightly and on), every
+#    test, Windows Defender's scan, the launcher, the layer and every mod DLL signed (package.ps1 -Sign: SimplySign
+#    Desktop logged in), the package, the SDK zip and one zip per mod with their SHA256 lists.
+# 3. Each signature checked: valid and Sim-QVFR's own certificate (the pinned thumbprint).
+# 4. Release notes from the commit log since the last nightly tag; the mods changed since it (their sources, or the
+#    core's mod ABI and engine) get a mod-<id>-v<version> release of their own.
+# 5. Prints the tags, assets, sizes and SHA-256s it would publish, then waits for "yes" typed in full. Only then: the
+#    tags pushed and the GitHub pre-releases made (gh). -DryRun stops before that; -NoSign (dry runs only) skips signing.
+param([string]$NgxSdk = '',
+      [string]$FfxSdk = '',
+      [string]$Branch = 'feature/mod-manager',
+      [string]$OutputDirectory = '',
+      [switch]$DryRun,
+      [switch]$NoSign,
+      [string]$CertificateThumbprint = '4683DA63C881A76D5A1E803751B481F621ADF9C1')
+$ErrorActionPreference = 'Stop'
+if ($NoSign -and -not $DryRun) { throw '-NoSign is for dry runs only: a published nightly is always signed' }
+if (-not $NgxSdk) { throw 'Pass -NgxSdk <folder>: a signed nightly ships with DLSS (package.ps1 explains the folder)' }
+
+$repo = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+if (-not $OutputDirectory) { $OutputDirectory = Join-Path $repo 'dist\nightly-release' }
+$OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
+
+function Invoke-Native([string]$What, [scriptblock]$Command) {
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $output = & $Command 2>&1 } finally { $ErrorActionPreference = $previous }
+    if ($LASTEXITCODE -ne 0) {
+        $output | ForEach-Object { Write-Host $_ }
+        throw "$What failed (exit $LASTEXITCODE)"
+    }
+    return $output
+}
+function Git {
+    $gitArgs = @($args | ForEach-Object { $_ })  # nested arrays flattened
+    Invoke-Native "git $($gitArgs -join ' ')" { git -C $repo @gitArgs }
+}
+
+# 1. A clean tree, the branch's commit, on GitHub.
+$dirty = Git status --porcelain --untracked-files=no
+if ($dirty) { throw "The working tree has uncommitted changes; commit or set them aside first:`n$($dirty -join "`n")" }
+$commit = (Git rev-parse --verify "$Branch^{commit}" | Select-Object -Last 1).ToString().Trim()
+$short = $commit.Substring(0, 7)
+Git fetch --quiet --tags origin $Branch | Out-Null
+$onGitHub = $true
+$previousEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+git -C $repo merge-base --is-ancestor $commit "origin/$Branch" 2>$null
+$onGitHub = $LASTEXITCODE -eq 0
+$ErrorActionPreference = $previousEap
+if (-not $onGitHub) {
+    if (-not $DryRun) { throw "$short ($Branch) isn't on GitHub's $Branch yet: push it first, then publish" }
+    Write-Warning "$short isn't on GitHub's $Branch yet: a real run would refuse until it is pushed"
+}
+
+# The last signed nightly (tags v<release>-nightly.<date>[.<n>]) and today's count.
+$tags = @(Git tag --list 'v*-nightly.*' --sort=-version:refname | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ })
+$day = [DateTime]::UtcNow.ToString('yyyyMMdd')
+$today = @($tags | Where-Object { $_ -match "-nightly\.$day(\.\d+)?$" })
+$count = $today.Count + 1
+$lastTag = if ($tags.Count) { $tags[0] } else { '' }
+
+# 2. The stable configuration, then the nightly package (signed).
+$package = Join-Path $repo 'package.ps1'
+$common = @('-Commit', $commit, '-NgxSdk', $NgxSdk)
+if ($FfxSdk) { $common += @('-FfxSdk', $FfxSdk) }
+Write-Host "== Stable configuration of ${short}: build and tests"
+$stableOut = Join-Path ([IO.Path]::GetTempPath()) "sqvfr-publish-stable-check-$short"
+& powershell -ExecutionPolicy Bypass -File $package @common -OutputDirectory $stableOut
+if ($LASTEXITCODE -ne 0) { throw 'The stable configuration failed to build or test: nothing is published' }
+Remove-Item -LiteralPath $stableOut -Recurse -Force -ErrorAction SilentlyContinue
+
+Write-Host "== Nightly package of $short (number $count of $day)"
+if (Test-Path -LiteralPath $OutputDirectory) { Remove-Item -LiteralPath $OutputDirectory -Recurse -Force }
+$nightlyArgs = $common + @('-Nightly', '-NightlyCount', $count, '-OutputDirectory', $OutputDirectory)
+if (-not $NoSign) { $nightlyArgs += '-Sign' }
+& powershell -ExecutionPolicy Bypass -File $package @nightlyArgs
+if ($LASTEXITCODE -ne 0) { throw 'The nightly package failed (build, tests, scan or signing): nothing is published' }
+
+$stage = Get-ChildItem -LiteralPath $OutputDirectory -Directory -Filter 'sqvfr-nightly-*' | Select-Object -First 1
+if (-not $stage) { throw "No sqvfr-nightly-* folder in $OutputDirectory" }
+$version = ((Get-Content -LiteralPath (Join-Path $stage.FullName 'VERSION.txt') -TotalCount 1) -replace '^Sim-QVFR\s+', '').Trim()
+$tag = "v$version"
+
+# 3. Every binary of ours signed with Sim-QVFR's own certificate.
+$ours = @('sim-qvfr-launcher.exe', 'layer\sim-qvfr.dll') +
+        @(Get-ChildItem -LiteralPath (Join-Path $stage.FullName 'mods') -Recurse -Filter '*.dll' |
+          ForEach-Object { $_.FullName.Substring($stage.FullName.Length + 1) })
+$signatures = foreach ($rel in $ours) {
+    $s = Get-AuthenticodeSignature -LiteralPath (Join-Path $stage.FullName $rel)
+    $ok = $s.Status -eq 'Valid' -and $s.SignerCertificate -and $s.SignerCertificate.Thumbprint -eq $CertificateThumbprint
+    if (-not $ok -and -not $NoSign) { throw "$rel isn't signed with Sim-QVFR's certificate ($($s.Status)): nothing is published" }
+    [pscustomobject]@{ File = $rel; Signature = if ($ok) { 'signed' } else { "UNSIGNED ($($s.Status))" } }
+}
+
+# 4. Release notes and the mods changed since the last nightly.
+$range = if ($lastTag) { "$lastTag..$commit" } else { $commit }
+$log = @(Git log --no-merges --format='- %s (%h)' $(if ($lastTag) { $range } else { @('-n', '40', $commit) }))
+$modSources = @{
+    scs    = @('src/games/scssoftware/')
+    xplane = @('src/games/xplane/')
+    ace    = @('src/games/ace/', 'src/probe/focus_ngx.cpp')
+    lmu    = @('src/games/lmu/')
+    rf2    = @('src/games/rf2/')
+}
+$shared = @('src/mod_api/', 'src/engine/')  # what every mod links or is built against
+$changed = @(Git diff --name-only $(if ($lastTag) { $range } else { "$commit~1..$commit" }) |
+             ForEach-Object { $_.ToString().Trim() })
+$modsChanged = foreach ($id in $modSources.Keys | Sort-Object) {
+    if (-not $lastTag) { $id; continue }
+    $paths = $modSources[$id] + $shared
+    if ($changed | Where-Object { $p = $_; $paths | Where-Object { $p.StartsWith($_) } }) { $id }
+}
+$notes = @("Signed nightly $version (commit $short) of the nightly line: mods, the SDK and the newest work, tested less " +
+           'than a stable release. Nightly launchers offer it in Check for Updates; Settings > Release channel goes back ' +
+           'to stable.', '', $(if ($lastTag) { "Changes since $($lastTag):" } else { 'Changes:' })) + $log
+$notesFile = Join-Path $OutputDirectory 'release-notes.md'
+Set-Content -LiteralPath $notesFile -Value ($notes -join "`r`n") -Encoding UTF8
+
+# 5. What would be published.
+function Asset([string]$file) {
+    $item = Get-Item -LiteralPath $file
+    [pscustomobject]@{ Asset = $item.Name; MB = [math]::Round($item.Length / 1MB, 1)
+                       SHA256 = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant(); Path = $file }
+}
+$mainAssets = @(Asset (Join-Path $OutputDirectory "$($stage.Name).zip")) +
+              @(Get-ChildItem -LiteralPath $OutputDirectory -Filter "sqvfr-sdk-$version.zip" | ForEach-Object { Asset $_.FullName })
+$modReleases = foreach ($id in $modsChanged) {
+    $zip = Join-Path $OutputDirectory "sqvfr-mod-$id-$version.zip"
+    if (-not (Test-Path -LiteralPath $zip)) { throw "No $zip for the changed mod $id" }
+    [pscustomobject]@{ Tag = "mod-$id-v$version"; Asset = Asset $zip }
+}
+Write-Host ''
+Write-Host "==== Would publish (commit $short, $Branch) ===="
+Write-Host "Pre-release $tag"
+$mainAssets | Format-Table Asset, MB, SHA256 -AutoSize | Out-String -Width 200 | Write-Host
+foreach ($m in $modReleases) { Write-Host "Pre-release $($m.Tag): $($m.Asset.Asset)  $($m.Asset.MB) MB  $($m.Asset.SHA256)" }
+if (-not $modReleases) { Write-Host 'No mod changed since the last nightly: no mod releases' }
+Write-Host ''
+$signatures | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+Write-Host "Release notes ($notesFile):"
+$notes | Select-Object -First 25 | ForEach-Object { Write-Host "  $_" }
+if ($notes.Count -gt 25) { Write-Host "  ... ($($notes.Count - 25) more lines)" }
+
+if ($DryRun) {
+    Write-Host ''
+    Write-Host "Dry run: nothing tagged, pushed or published.$(if ($NoSign) { ' Built UNSIGNED (-NoSign).' })"
+    return
+}
+
+# 6. Published only on an explicit yes.
+Invoke-Native 'gh auth status' { gh auth status } | Out-Null
+$answer = Read-Host "Publish $tag and $(@($modReleases).Count) mod release(s) to GitHub? Type yes to publish"
+if ($answer -cne 'yes') { Write-Host 'Not published.'; return }
+$allTags = @($tag) + @($modReleases | ForEach-Object { $_.Tag })
+foreach ($t in $allTags) { Git tag -a $t $commit -m "Sim-QVFR $t" | Out-Null }
+Git push origin @allTags | Out-Null
+Invoke-Native "gh release create $tag" {
+    gh release create $tag @($mainAssets | ForEach-Object { $_.Path }) --prerelease --verify-tag `
+        --title "Sim-QVFR $version (nightly)" --notes-file $notesFile
+} | Out-Null
+foreach ($m in $modReleases) {
+    Invoke-Native "gh release create $($m.Tag)" {
+        gh release create $m.Tag $m.Asset.Path --prerelease --verify-tag --title "Sim-QVFR mod $($m.Tag)" `
+            --notes "The $($m.Tag.Split('-')[1]) mod of Sim-QVFR $version (nightly), signed. Nightly launchers update it from Settings > Mods."
+    } | Out-Null
+}
+Write-Host "Published $tag$(if ($modReleases) { ' and ' + (($modReleases | ForEach-Object { $_.Tag }) -join ', ') })."
