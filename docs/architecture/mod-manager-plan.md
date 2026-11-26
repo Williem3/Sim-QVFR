@@ -83,6 +83,33 @@ against the SDK. The stable releases (1.2.x and on) don't change.
   below): from here it only grows by appending (the rule is at the top of `mod_api.h`), and a breaking change would be
   `SQVFR_ABI_VERSION` 2, an old mod then refused with a reason instead of crashing.
 
+## Releasing one mod on its own (Willie, 2026-11-26; feature/mod-updates)
+
+Five changes to LMU and one to ACC in development: ship only a new `sim-qvfr-lmu.dll`, offered by the Update button
+of that mod; community mods the same, from their own repositories.
+
+- **Each mod has its own version** (`src/games/<game>/mod.json` "version", 1.0.0 to start) and the oldest Sim-QVFR
+  it needs ("minSimQvfr", the ABI 1 freeze nightly to start). The package keeps both (it stamps only "sdk") and names
+  each mod's zip by its version; it refuses a first-party mod.json without them. The launcher won't add a mod, or
+  update to a release, whose floor is newer than itself, and says which Sim-QVFR it needs.
+- **`tools\publish-mod.ps1 -Mod <id>`** releases one first-party mod: the version must be new (raise it, commit, push
+  first), the full nightly package is built and tested with DLSS, the mod's DLLs signed and checked, and after a typed
+  yes the tag `mod-<id>-v<version>` and a pre-release with `sqvfr-mod-<id>-<version>.zip` are published. Notes: the
+  commits since the mod's last tag that touched its sources, then the shared code built into every mod. The launcher
+  side was there already (`src/launcher/mod_update.h`). `publish-nightly.ps1` tags a changed mod by its own version
+  and leaves out one whose version is released already.
+- **Community mods**: mod.json "updates" { repo (owner/name), asset (a zip's name with one * for the version),
+  prerelease }. Check for Updates reads that repository's releases; Install downloads only from them, checks GitHub's
+  SHA-256 and the zip's SHA256.txt (one of them must be there), reads it as Add a mod does, and keeps a backup for Go
+  back. Never first-party.
+- **Re-approval** (Willie deciding; `mod_trust.h kSignedUpdatesKeepApproval`, one constant to switch): an approval
+  records the approved file's signer ([mods] <id>_signer); a changed file signed and trusted with the same
+  certificate keeps the approval, Allow online included. Anything else is approved again; unsigned never runs online.
+- **Trying an update without publishing**: developer mode's `[mods] developer_releases=<folder>` (nightly only)
+  stands in for GitHub: `<folder>\<owner>\<name>\releases.json` (GitHub's JSON) and the assets under
+  `<folder>\<owner>\<name>\<tag>\`. The SDK's `tools\make-dev-release.ps1` writes them. The demo mod names a
+  repository, so its update flow can be shown with two of its own zips.
+
 ## Decisions
 
 1. **Plugin ABI: a versioned C function table, wrapped in a header-only C++ class for mod authors.** We don't

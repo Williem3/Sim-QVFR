@@ -23,6 +23,7 @@ finish.
 | `examples/hello/` | The smallest mod: it names two games, reads its settings and logs a line |
 | `examples/demo-game/` | A small open VR "game" of our own (OpenXR + D3D11), to try a whole mod on |
 | `examples/demo-mod/` | A whole mod for it: the game added, recognised, and given QVFR at a fixed size |
+| `tools/make-dev-release.ps1` | Puts a release zip into a local stand-in for your GitHub releases, to try an update first (section 8) |
 | `symbols/` | The debug symbols of the nightly this SDK came with (the layer, the launcher, Sim-QVFR's own mods) |
 
 In the Sim-QVFR repository the headers are in `src/mod_api/` and `third_party/openxr/`; the examples find them there.
@@ -161,7 +162,44 @@ What Sim-QVFR does about it (and what your players see):
 - **Publish the zip** as a release of your repository. Players drop it on the launcher, then approve it.
 - Optional: put a `SHA256.txt` in the zip (`<sha256>  <file>` per line), so a damaged download is refused.
 
-## 8. Online play and signing
+## 8. Publishing updates
+
+Players update your mod from **Settings > Mods**: **Check for Updates**, then **Install** on your mod's Updates row
+(the version it replaces is kept: **Go back**). For that, your `mod.json` names where your releases are:
+
+```json
+"version": "0.2.0",
+"updates": { "repo": "you/mymod", "asset": "mymod-beta-*.zip", "prerelease": false }
+```
+
+- `repo`: your GitHub repository (`owner/name`). The launcher reads its releases and downloads only from them.
+- `asset`: your release zip's name, with one `*` for the version: `mymod-beta-*.zip` matches `mymod-beta-0.2.0.zip`,
+  version 0.2.0. Always the zip `sqvfr_mod_zip_<name>` makes (your mod's folder), never a bare DLL.
+- `prerelease`: true if your GitHub pre-releases count too.
+- `minSimQvfr` (optional): the oldest Sim-QVFR your mod needs, when it uses a service added after ABI 1 froze. An
+  older Sim-QVFR won't install the update, and tells the player to update Sim-QVFR first.
+
+To release: raise `version` in `mod.json`, build the zip, and publish a GitHub release of that repository with the zip
+as an asset, named by your pattern. The launcher compares versions by their numbers, so 0.10.0 is newer than 0.9.0.
+
+What players see: the update is checked against GitHub's SHA-256 of the zip and against your zip's `SHA256.txt` when
+it has one (put one in). An updated DLL needs their approval again, unless you sign it with the same certificate as
+the version they approved: then it keeps their approval, Allow online included. Unsigned, it is approved again each
+time, and never runs online.
+
+**Try an update before publishing it** (a nightly, developer mode). This SDK's `tools\make-dev-release.ps1` puts your
+zip into a local stand-in for your GitHub releases:
+
+```
+powershell -ExecutionPolicy Bypass -File tools\make-dev-release.ps1 -Zip build\mymod-beta-0.2.0.zip -Repo you/mymod -Folder C:\sqvfr-dev-releases
+```
+
+Then in `sim-qvfr.ini`, under `[mods]`: `developer_mode=1` and `developer_releases=C:\sqvfr-dev-releases`. Add your
+previous version's zip to the launcher (Add a mod…) and approve it: **Check for Updates** now finds 0.2.0 in that
+folder, and **Install** takes it from there, checked as a real update is. The demo mod names a repository too, so you
+can try it with the demo's own zip.
+
+## 9. Online play and signing
 
 - A mod never runs while a game's anti-cheat is active, unless **both**: the DLL carries a valid Authenticode signature
   of **your own** code-signing certificate, **and** the player turns on **Allow online** for it in **Settings > Mods**.

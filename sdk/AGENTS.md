@@ -266,13 +266,15 @@ it:
   mod.json, and the launcher's mods list shows them. Don't set them yourself.
 - The repository holds everything needed to build the DLL you ship. The link is a promise the launcher can't check, so
   keep it true: players and reviewers rely on it.
-- Later, the launcher will check mods' own releases for updates. Publish yours as releases in that repository, each
-  with the zip.
+- **Updates:** add an `updates` block (your repository and your release zip's name with a `*` for the version) and
+  publish each version as a GitHub release of that repository with that zip. Players then update from Settings > Mods.
+  README.md, "Publishing updates", has the steps and how to try one before publishing.
 
 ## 9. Trust: what players see
 
-- A mod not made by Sim-QVFR runs **only after the player approves** that exact file in Settings > Mods. A rebuilt
-  DLL needs approving again, except on the author's own machine in **developer mode** (nightly builds only;
+- A mod not made by Sim-QVFR runs **only after the player approves** that exact file in Settings > Mods. A rebuilt or
+  updated DLL needs approving again, except when you sign it with the same certificate as the version the player
+  approved (the approval follows your signature), and on your own machine in **developer mode** (nightly builds only;
   `README.md`): mods in the developer folder load without approval, offline only.
 - It runs **in an online, anti-cheat-protected launch** only when the player also turns on **Allow online** for it,
   **and** the DLL carries a valid Authenticode signature of **your own**. Unsigned mods never run online.

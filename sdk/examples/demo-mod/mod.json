@@ -6,6 +6,7 @@
   "source": "https://github.com/Williem3/Sim-QVFR/tree/feature/mod-manager/sdk/examples/demo-mod",
   "license": "PolyForm-Noncommercial-1.0.0",
   "dll": "sim-qvfr-sqvfr-demo.dll",
+  "updates": { "repo": "Williem3/Sim-QVFR", "asset": "sqvfr-mod-sqvfr-demo-*.zip", "prerelease": true },
   "games": [{
     "id": "sqvfr-demo",
     "name": "Sim-QVFR demo game",
