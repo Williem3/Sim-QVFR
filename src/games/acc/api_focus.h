@@ -228,6 +228,10 @@ void api_focus_set_cut(double scale);
 // R2's room (option B): ACC renders `scale` times its output on both axes before its DLSS; the eyes are cut to their
 // output size (times the live periphery's share) in the corner. 1: none.
 void api_focus_set_room(double scale);
+// The room without ACC's DLSS: the layer offered ACC `scale` times the periphery's size, so its targets hold the room;
+// the cut draws the eyes at the periphery's size in their corner through ACC's whole post chain, and the eyes' images
+// handed to the compositor are taken from that corner (api_focus_atlas).
+void api_focus_set_room_no_dlss(bool on);
 // Tests: a development switch flipped (1 the AO resample, 2 the reflections' resample, 3 the filter from the unfiltered
 // tracing image), as Ctrl+Alt+1 / 2 / 3 do in development builds.
 void api_focus_test_switch(int which);

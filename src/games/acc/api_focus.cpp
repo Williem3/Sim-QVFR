@@ -553,6 +553,10 @@ uint64_t askedScaleFrames = 0;
 constexpr uint64_t kScaleSettleFrames = 45;
 uint64_t accEvalSeen = 0;  // ACC's DLSS evaluations counted at the last frame's start (periphery_dlaa.h)
 bool accDlssRunning = false;  // ... and whether it evaluated in the frame before
+// ACC without its DLSS, launched with room in its targets (the layer offered it more than the periphery's size,
+// api_focus_set_room_no_dlss): the cut draws its eyes in their corner through its whole post chain, to its final image.
+bool roomNoDlss = false;
+bool cut_runs() { return accDlssRunning || roomNoDlss; }
 // The mode the focus views are drawn at: the one asked for when our DLSS can upscale them (it runs: NGX started or not
 // tried yet, the inputs made) and ACC's own DLSS runs (its eyes' post chain then takes an output-size image; without
 // it the focus views are tone-mapped at their drawn size, so they're drawn at the size shown).
@@ -3861,7 +3865,7 @@ unsigned long long cutDraws = 0, cutDispatches = 0, cutSkipped = 0;
 int gap_now() { return cutPhase ? cutGap : kGap; }
 bool cut_now() {
     return config.composed && (cutScale < 0.999 || roomScale > 1.001) && cutW > 16 && cutH > 16 && eyes[0].valid && eyes[1].valid &&
-           eyeBuffer[0] > 0 && accDlssRunning && !postPhase && !cutSuppressed && !cutHeldOff &&
+           eyeBuffer[0] > 0 && cut_runs() && !postPhase && !cutSuppressed && !cutHeldOff &&
            !(acc_dlss_done(0) && acc_dlss_done(1));
 }
 // The cut for one eye's pass (-1: a two-eye draw): until that eye's own DLSS (both eyes': until the first).
@@ -3883,7 +3887,7 @@ void leave_cut() {
 // Where eye `e`'s image is in its targets this frame (the cut's corner, or the eye's own rectangle): what resamples
 // of the eye's images read from.
 void drawn_eye(int e, float (&min)[2], float (&size)[2]) {
-    if (config.composed && (cutScale < 0.999 || roomScale > 1.001) && cutW > 16 && accDlssRunning && !cutSuppressed &&
+    if (config.composed && (cutScale < 0.999 || roomScale > 1.001) && cutW > 16 && cut_runs() && !cutSuppressed &&
         !cutHeldOff) {
         min[0] = static_cast<float>(e == 0 ? 0 : cutW + cutGap);
         min[1] = 0;
@@ -9360,14 +9364,14 @@ bool room_fits_in(ID3D11Resource* r) {
         return false;
     D3D11_TEXTURE2D_DESC d{};
     t->GetDesc(&d);
-    return accDlssRunning && mvr_room_x() + pair_width() <= static_cast<int>(d.Width) && focusH <= static_cast<int>(d.Height);
+    return cut_runs() && mvr_room_x() + pair_width() <= static_cast<int>(d.Width) && focusH <= static_cast<int>(d.Height);
 }
 bool room_fits() {
     // ... and only while the cut draws the eyes in their corner, which it does only while ACC's DLSS runs (cut_now). ACC
     // without DLSS at Resolution scale 175% (2026-11-26 capture 2355): targets big enough, but the eyes drawn whole
     // (3633 wide), so the room at x 4176 lay inside the right eye: its periphery showed the focus views, and the focus
     // views took the eye's pixels.
-    const bool fits = accDlssRunning && mvr_room_x() + pair_width() <= static_cast<int>(eyeBuffer[0]) &&
+    const bool fits = cut_runs() && mvr_room_x() + pair_width() <= static_cast<int>(eyeBuffer[0]) &&
                       focusH <= static_cast<int>(eyeBuffer[1]);
     static int logged = -1;
     if (logged != static_cast<int>(fits)) {
@@ -10917,6 +10921,11 @@ void api_focus_set_room(double scale) {
     roomScale = std::max(1.0, scale);
 }
 
+void api_focus_set_room_no_dlss(bool on) {
+    std::lock_guard guard(mutex);
+    roomNoDlss = on;
+}
+
 void api_focus_set_cut(double scale) {
     std::lock_guard guard(mutex);
     if (std::fabs(scale - wantCut) > 1e-4)
@@ -11220,6 +11229,12 @@ void ring_write_one(int k) {
                   static_cast<unsigned long long>(count), kRingNames[k], kRingScale, path.c_str());
 }
 
+unsigned atlasCornerLogged = 0;
+// The cut drew this frame's eyes in their corner (as cut_now's frame-wide conditions; not its per-draw phase)
+bool cut_now_for_atlas() {
+    return config.composed && (cutScale < 0.999 || roomScale > 1.001) && cutW > 16 && cutH > 16 && cut_runs() &&
+           !cutSuppressed && !cutHeldOff;
+}
 ID3D11Texture2D* api_focus_atlas(ID3D11Texture2D* const (&eyesIn)[2], const XrRect2Di (&rects)[2], float (&uv)[4][4]) {
     std::lock_guard guard(mutex);
     if (!config.composed || !device || !context1)
@@ -11235,10 +11250,26 @@ ID3D11Texture2D* api_focus_atlas(ID3D11Texture2D* const (&eyesIn)[2], const XrRe
     focusSource[0]->GetDesc(&fd);
     if (typeless_of(ed.Format) != typeless_of(fd.Format) || ed.SampleDesc.Count != 1)
         return refuse_atlas("the eyes' and the focus views' images don't copy into one texture");
+    // Without ACC's DLSS but with the room (api_focus_set_room_no_dlss): its final image holds each eye at the
+    // periphery's size in its corner (the cut ran to the end), eye 1 at cutW + the gap; the rest is the room.
+    XrRect2Di eyeRect[2] = {rects[0], rects[1]};
+    if (roomNoDlss && cut_now_for_atlas()) {
+        for (int e = 0; e < 2; ++e) {
+            eyeRect[e].offset.x = e == 0 ? 0 : cutW + cutGap;
+            eyeRect[e].offset.y = 0;
+            eyeRect[e].extent.width = cutW;
+            eyeRect[e].extent.height = cutH;
+        }
+        if (atlasCornerLogged++ == 0)
+            simqvfr::logf("acc api focus: the eyes taken from their final image's corner (%dx%d, eye 1 at %d; ACC submitted "
+                          "%dx%d at %d and %dx%d at %d)", cutW, cutH, cutW + cutGap, rects[0].extent.width,
+                          rects[0].extent.height, rects[0].offset.x, rects[1].extent.width, rects[1].extent.height,
+                          rects[1].offset.x);
+    }
     int eyeW = 0, eyeH = 0;
     for (int e = 0; e < 2; ++e) {
-        eyeW = std::max(eyeW, static_cast<int>(rects[e].extent.width));
-        eyeH = std::max(eyeH, static_cast<int>(rects[e].extent.height));
+        eyeW = std::max(eyeW, static_cast<int>(eyeRect[e].extent.width));
+        eyeH = std::max(eyeH, static_cast<int>(eyeRect[e].extent.height));
     }
     const int cw = std::max(eyeW, outW), ch = std::max(eyeH, outH);
     D3D11_TEXTURE2D_DESC have{};
@@ -11263,7 +11294,7 @@ ID3D11Texture2D* api_focus_atlas(ID3D11Texture2D* const (&eyesIn)[2], const XrRe
                       td.Width, td.Height, static_cast<int>(td.Format), eyeW, eyeH, outW, outH);
     }
     for (int e = 0; e < 2; ++e) {
-        const XrRect2Di& r = rects[e];
+        const XrRect2Di& r = eyeRect[e];
         const D3D11_BOX eyeBox = {static_cast<UINT>(r.offset.x), static_cast<UINT>(r.offset.y), 0,
                                   static_cast<UINT>(r.offset.x + r.extent.width), static_cast<UINT>(r.offset.y + r.extent.height), 1};
         context1->CopySubresourceRegion(atlas.Get(), 0, static_cast<UINT>(e * cw), 0, 0, eyesIn[e], 0, &eyeBox);

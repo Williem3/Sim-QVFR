@@ -2,8 +2,13 @@
 
 #include <windows.h>
 
+#include <shlobj.h>
+
 #include <atomic>
 #include <cmath>
+#include <fstream>
+#include <sstream>
+#include <string>
 
 #include "../../log.h"
 #include "../diag_switches.h"
@@ -22,6 +27,50 @@ namespace {
 
 using simqvfr::Views4Frame;
 using simqvfr::Views4Layout;
+
+// ACC's own video setting, read only (Documents\Assetto Corsa Competizione\Config\menuSettings.json, "dLSSEnable"):
+// whether its DLSS will run this launch. -1: unknown.
+int acc_dlss_setting() {
+    PWSTR docs = nullptr;
+    std::wstring path;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &docs)) && docs)
+        path = std::wstring(docs) + L"\\Assetto Corsa Competizione\\Config\\menuSettings.json";
+    if (docs)
+        CoTaskMemFree(docs);
+    if (path.empty())
+        return -1;
+    std::ifstream f(path, std::ios::binary);
+    if (!f)
+        return -1;
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string t = ss.str();
+    const size_t k = t.find("\"dLSSEnable\"");
+    if (k == std::string::npos)
+        return -1;
+    const size_t colon = t.find(':', k);
+    if (colon == std::string::npos)
+        return -1;
+    const size_t v = t.find_first_not_of(" \t\r\n", colon + 1);
+    if (v == std::string::npos)
+        return -1;
+    if (t.compare(v, 4, "true") == 0)
+        return 1;
+    if (t.compare(v, 5, "false") == 0)
+        return 0;
+    return -1;
+}
+
+// R2's room factor for a layout: room beside the eye pair for the focus pair (both focus views and a few pixels of
+// gap, 5% more for the box or density raised live) and the focus view's height. 0: none (above 200%).
+double room_factor(const Views4Layout& l, int setting) {
+    if (!(l.outer_width() > 0) || !(l.outer_height() > 0))
+        return 0;
+    double f = setting > 100 ? setting / 100.0
+                             : std::max(1.0 + 1.05 * l.focus / l.outer_width() + 0.01, 1.05 * l.focusHeight / l.outer_height());
+    f = std::ceil(f * 100) / 100;
+    return f > 2.0 ? 0 : f;
+}
 
 class AccAdapter final : public simqvfr::games::GameAdapter {
 public:
@@ -46,6 +95,12 @@ public:
             periphery_dlaa_mode(dlaaMode);
             // R2's room (acc_room: 1 worked out from the layout at the session's start, 0 off, > 100 that percent)
             roomSetting_ = static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_room", 0, ini));
+            // Without ACC's DLSS the room comes from the layer: ACC offered more than the periphery's size
+            // (qvfr_offer_scale), its eyes cut to the periphery's size in their corner to its final image.
+            const int dlssSetting = acc_dlss_setting();
+            noDlssRoom_ = roomSetting_ != 0 && dlssSetting == 0;
+            simqvfr::logf("acc: ACC's DLSS %s in its settings%s", dlssSetting == 1 ? "on" : dlssSetting == 0 ? "off" : "unknown",
+                          noDlssRoom_ ? ": the room offered by the layer (ACC's targets larger than its eyes)" : "");
             periphery_dlaa_watch(peripheryDlaa_);
             const simqvfr::DlssSettings dlss = simqvfr::read_dlss_settings(ini);
             api_focus_set_dlss(dlss.focusScale, dlss.focusPreset);
@@ -63,6 +118,13 @@ public:
     }
     bool qvfr_separate_views() const override { return apiPath_; }
     bool qvfr_focus_own_targets() const override { return apiPath_; }
+    double qvfr_offer_scale(const Views4Layout& l) const override {
+        if (!apiPath_ || !noDlssRoom_)
+            return 1.0;
+        const double f = room_factor(l, roomSetting_);
+        offerScale_ = f > 1.0 ? f : 1.0;
+        return offerScale_;
+    }
     void views_offered(uint32_t width, uint32_t height) override {
         offered_[0] = width;
         offered_[1] = height;
@@ -252,7 +314,8 @@ private:
         if (!apiPath_ || !offered_[0] || !offered_[1] || !(layout_.outer_width() > 0) || !(layout_.outer_height() > 0) ||
             !(box_[0] > 0))
             return;
-        const double nativeW = offered_[0] / layout_.outer_width(), nativeH = offered_[1] / layout_.outer_height();
+        const double nativeW = offered_[0] / (layout_.outer_width() * offerScale_),
+                     nativeH = offered_[1] / (layout_.outer_height() * offerScale_);
         const int w = static_cast<int>(std::lround(layout_.focus * nativeW));
         const int h = static_cast<int>(std::lround(layout_.focusHeight * nativeH));
         api_focus_set_layout(w, h, box_[0], box_[1]);
@@ -261,6 +324,15 @@ private:
     // (both focus views and a few pixels of gap, 5% more for the box or density raised live) and the focus view's
     // height; UE scales its targets on both axes. Above 200% none (UE's upscalers stop at 2x).
     void set_room(const Views4Layout& l) {
+        if (noDlssRoom_) {  // the layer offered the room (qvfr_offer_scale)
+            if (offerScale_ > 1.0) {
+                api_focus_set_room(offerScale_);
+                api_focus_set_room_no_dlss(true);
+                simqvfr::logf("acc: room without ACC's DLSS: offered %.0f%% of the periphery's size; the eyes drawn at the "
+                              "periphery's size in its targets' corner to its final image", offerScale_ * 100);
+            }
+            return;
+        }
         if (!peripheryDlaa_ || roomSetting_ == 0 || !(l.outer_width() > 0) || !(l.outer_height() > 0))
             return;
         double f = roomSetting_ > 100 ? roomSetting_ / 100.0
@@ -278,6 +350,8 @@ private:
                       l.outer_width(), l.outer_height());
     }
     int roomSetting_ = 0;
+    bool noDlssRoom_ = false;          // ACC's DLSS off in its settings at launch: the room offered by the layer
+    mutable double offerScale_ = 1.0;  // qvfr_offer_scale's answer
     bool apiPath_ = false;      // acc_api_focus=1 with QVFR: the layer composes (configure)
     Views4Layout layout_;       // the focus views' share of the native eye (launch, then live)
     double launchOuter_ = 0;    // the periphery's share at launch (R2's cut scales down from it)

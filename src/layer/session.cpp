@@ -62,13 +62,17 @@ XrResult XRAPI_CALL layerEnumerateViewConfigurationViews(XrInstance instance, Xr
     const double viewHeight = layout.layer_height();
     // Focus views in the adapter's own images (qvfr_focus_own_targets, ACC's API path): the game draws the periphery alone.
     const bool ownFocus = separate && game->qvfr_focus_own_targets();
-    const double widthScale = experiment.views4 ? (ownFocus ? layout.outer_width() : separate || oneSize ? viewWidth
+    const double offerScale = ownFocus ? game->qvfr_offer_scale(layout) : 1.0;
+    const double widthScale = experiment.views4 ? (ownFocus ? layout.outer_width() * offerScale : separate || oneSize ? viewWidth
                                                    : columns ? layout.column_eye_width() : layout.eye_width())
                                                 : experiment.eyeScale * (experiment.replayCompose ? experiment.crop().kept_width() : 1.0);
     const double heightScale = experiment.views4
-                                   ? (ownFocus ? layout.outer_height() : separate ? viewHeight : oneSize ? 2 * viewHeight
+                                   ? (ownFocus ? layout.outer_height() * offerScale : separate ? viewHeight : oneSize ? 2 * viewHeight
                                                             : columns ? layout.column_eye_height() : layout.eye_height())
                                    : experiment.eyeScale * (experiment.replayCompose ? experiment.crop().kept_height() : 1.0);
+    if (ownFocus && stereo && offerScale != 1.0)
+        logf("views4: the game offered %.0f%% of the periphery's size: room in its targets beside its eyes, which it draws at "
+             "the periphery's size in their corner", offerScale * 100);
     if (ownFocus && stereo)
         logf("views4: the game draws its two eyes alone at the periphery's %.2f x %.2f of the native eye; the focus views "
              "(%.2f x %.2f) are the adapter's own images", layout.outer_width(), layout.outer_height(), layout.focus,

@@ -120,6 +120,13 @@ public:
     // With qvfr_separate_views: the focus views are images of the adapter's own (ACC's API path draws them into
     // textures of ours), so the game is offered the outer view's size alone and its two eye images hold the periphery.
     virtual bool qvfr_focus_own_targets() const { return false; }
+    // With qvfr_focus_own_targets: the outer view's size offered to the game times this (each axis). ACC without its
+    // DLSS: its targets made larger than the eyes it draws, room beside them for the focus views (its eyes drawn at
+    // the periphery's size in their corner, the cut). 1: as asked.
+    virtual double qvfr_offer_scale(const Views4Layout& layout) const {
+        (void)layout;
+        return 1.0;
+    }
     // At load_experiment's start, before the layer reads any of this class's QVFR flags: the adapter's own launch keys
     // from the experiment ini (which path its QVFR takes). instance_created comes later.
     virtual void configure(const wchar_t* ini) { (void)ini; }
