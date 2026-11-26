@@ -164,6 +164,10 @@ The less your mod does, the more of this works without extra code. The order to 
 - **Append-only.** Both tables start with their own `size`. Read a host entry only when `host->size` covers it
   (`mod.hpp`'s helpers do this). The core does the same with yours. A breaking change is a new `SQVFR_ABI_VERSION`,
   and the core refuses a table of another version.
+- **Sized structs.** Every struct passed by pointer starts with its own `size` too (the D3D11 observers, the frame
+  record, the settings). Set it when you fill one (`sqvfr::sized<T>()`), read one only as far as its `size` covers
+  (`sqvfr::read_sized`), and write into one the core hands you only as far as its `size` (`sqvfr::write_sized`).
+  `mod.hpp`'s methods already hand you whole structs of your own build.
 - **ABI 1 is not frozen yet** while the mod manager is on the nightly channel. Expect appends.
 - **Threads:** table entries are called on the game's threads (frame end, the render thread). Don't block in them.
   Anything that observes D3D11 calls runs on the game's thread before its call goes on, and must not call the hooked

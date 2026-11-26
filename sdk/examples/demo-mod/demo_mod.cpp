@@ -65,7 +65,7 @@ public:
     int32_t qvfr_live_resolution() override { return 0; }
 
     bool qvfr_start(const SqvfrQvfrStart& start) override {
-        layout_ = start.layout;
+        layout_ = *start.layout;
         focusX_ = start.focusFraction;
         focusY_ = start.focusFractionY > 0 ? start.focusFractionY : start.focusFraction;
         log("demo mod: QVFR at a fixed size, focus box %.0f%% x %.0f%% of the eye", 100 * focusX_, 100 * focusY_);
@@ -108,7 +108,7 @@ public:
         auto* d = static_cast<ID3D11Device*>(device);
         ID3D11DeviceContext* context = nullptr;
         d->GetImmediateContext(&context);
-        SqvfrD3D11Observers o = {};
+        SqvfrD3D11Observers o = sqvfr::sized<SqvfrD3D11Observers>();  // starts with its size (mod_api.h)
         o.viewports = &DemoMod::on_viewports;
         o.draw_replace = &DemoMod::on_draw_replace;
         const uint32_t wanted = (1u << SQVFR_D3D11_RS_SET_VIEWPORTS) | (1u << SQVFR_D3D11_DRAW_INDEXED) |

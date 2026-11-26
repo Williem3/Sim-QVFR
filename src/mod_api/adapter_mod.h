@@ -189,6 +189,7 @@ public:
     }
     bool qvfr_regulator_status(SqvfrRegulatorStatus& out) override {
         const games::QvfrRegulatorStatus r = a_.qvfr_regulator_status();
+        out = sqvfr::sized<SqvfrRegulatorStatus>();
         out.active = to_c(r.active);
         out.periphery = to_c(r.periphery);
         out.focus = to_c(r.focus);

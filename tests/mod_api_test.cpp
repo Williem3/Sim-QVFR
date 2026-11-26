@@ -423,6 +423,69 @@ void structs_round_trip() {
     check(a->adjust_frame_end(&fe, nullptr) == &fe && rec.frameEndIn == &fe, "adjust_frame_end passes the frame");
 }
 
+// The sized-struct rules (mod_api.h): a struct read as far as its size, an out struct written as far as its, an array
+// walked by its first element's size; and a mod built with an older, shorter struct still reads the fields it has.
+void sized_structs() {
+    SqvfrLiveView older = sqvfr::sized<SqvfrLiveView>();
+    older.periphery = 0.5;
+    older.focusX = 0.3;
+    older.border = 1;
+    older.size = static_cast<uint32_t>(offsetof(SqvfrLiveView, feather));  // a struct of a build before `feather`
+    const SqvfrLiveView read = sqvfr::read_sized(&older);
+    check(read.size == sizeof(SqvfrLiveView) && read.periphery == 0.5 && read.focusX == 0.3 && read.border == 0,
+          "read_sized: the fields the size covers, zero past it");
+    SqvfrLiveView none = sqvfr::read_sized(static_cast<const SqvfrLiveView*>(nullptr));
+    check(none.size == sizeof(SqvfrLiveView) && none.periphery == 0, "read_sized of nothing: a zeroed struct");
+
+    SqvfrViews4Frame full = sqvfr::sized<SqvfrViews4Frame>();
+    full.live = 1;
+    full.eyesOnly = 1;
+    SqvfrViews4Frame out = {};
+    out.size = static_cast<uint32_t>(offsetof(SqvfrViews4Frame, eyesOnly));
+    sqvfr::write_sized(&out, full);
+    check(out.live == 1 && out.eyesOnly == 0 && out.size == offsetof(SqvfrViews4Frame, eyesOnly),
+          "write_sized: as far as the out struct's size, which stays");
+
+    // An array whose elements are larger than this build's (a newer side): walked by the first's size.
+    struct Wider {
+        SqvfrView view;
+        float extra;
+    } wide[2] = {};
+    for (int i = 0; i < 2; ++i) {
+        wide[i].view.size = sizeof(Wider);
+        wide[i].view.fov[0] = -0.5f - i;
+        wide[i].extra = 99;
+    }
+    const SqvfrView* second = sqvfr::sized_at(&wide[0].view, 1);
+    check(second == &wide[1].view && sqvfr::read_sized(second).fov[0] == -1.5f, "sized_at: the first element's stride");
+
+    // The core's views reach a mod as its own array, and the jitter comes back into the core's elements.
+    struct JitterMod final : sqvfr::Mod {
+        float seen = 0;
+        void qvfr_jitter_views(SqvfrView* v, uint32_t n) override {
+            seen = n == 2 ? v[1].fov[0] : 0;
+            for (uint32_t i = 0; i < n; ++i)
+                v[i].fov[1] += 1;
+        }
+    } jm;
+    const SqvfrMod t = sqvfr::mod_table(jm, "testgame");
+    t.qvfr_jitter_views(t.self, &wide[0].view, 2);
+    check(jm.seen == -1.5f && wide[1].view.fov[1] == 1 && wide[1].extra == 99 && wide[1].view.size == sizeof(Wider),
+          "jitter through mod.hpp: read by the stride, written back as far as each element's size");
+
+    // A start whose layout pointer is null still reaches the mod with a layout.
+    struct StartMod final : sqvfr::Mod {
+        bool layout = false;
+        bool qvfr_start(const SqvfrQvfrStart& s) override {
+            layout = s.layout && s.layout->size == sizeof(SqvfrLayout);
+            return true;
+        }
+    } sm;
+    const SqvfrMod st = sqvfr::mod_table(sm, "testgame");
+    SqvfrQvfrStart start = sqvfr::sized<SqvfrQvfrStart>();
+    check(st.qvfr_start(st.self, &start) == 1 && sm.layout, "a start without a layout: the mod gets a zeroed one");
+}
+
 // What a mod's entry was told: the game the core named in the host table.
 std::string toldGame;
 
@@ -762,7 +825,7 @@ void host_d3d11_hooks_on_warp() {
     }
     const SqvfrHost& h = simqvfr::mod_api::host_table();
     hookContext = context.Get();
-    SqvfrD3D11Observers o = {};
+    SqvfrD3D11Observers o = sqvfr::sized<SqvfrD3D11Observers>();
     o.draw = [](void* c, int32_t, uint32_t, uint32_t) {
         if (c == hookContext)
             ++hookDraws;
@@ -794,9 +857,16 @@ void host_d3d11_hooks_on_warp() {
     h.d3d11_hooks_uninstall();
     context->Draw(3, 0);
     check(hookDraws == 2 && h.d3d11_hooks_installed() == 0, "nothing observed after uninstall");
-    SqvfrNvapiSupport nv = {-1, -1, -1, -1, -1};
+    SqvfrNvapiSupport nv = {sizeof(SqvfrNvapiSupport), -1, -1, -1, -1, -1};
     h.nvapi_query(device.Get(), &nv);
-    check(nv.loaded == 0 || nv.loaded == 1, "nvapi_query answers (WARP: whatever the PC has)");
+    check((nv.loaded == 0 || nv.loaded == 1) && nv.size == sizeof(SqvfrNvapiSupport),
+          "nvapi_query answers (WARP: whatever the PC has), the out struct's size kept");
+    // An out struct from an older mod (shorter): the host writes only as far as its size.
+    SqvfrNvapiSupport shorter = {offsetof(SqvfrNvapiSupport, xyzw), -1, -1, -1, -1, -1};
+    h.nvapi_query(device.Get(), &shorter);
+    check(shorter.xyzw == -1 && shorter.multiView == -1 && shorter.status == -1 &&
+              shorter.size == offsetof(SqvfrNvapiSupport, xyzw),
+          "an out struct is written only as far as its size");
     check(h.nvapi_status_name(0) != nullptr, "nvapi_status_name");
 }
 
@@ -1300,6 +1370,7 @@ int SIM_QVFR_TEST_MAIN() {
     refuses_other_tables();
     defaults_beyond_the_table();
     structs_round_trip();
+    sized_structs();
     focus_images_through_the_tables();
     host_names_the_game();
     scs_through_the_tables();

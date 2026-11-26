@@ -22,6 +22,39 @@
 
 namespace sqvfr {
 
+// ---- Sized structs (mod_api.h): every struct passed by pointer starts with its own size ----
+
+// A struct of this build: zeroed, its size set.
+template <class T> T sized() {
+    T v = {};
+    v.size = sizeof(T);
+    return v;
+}
+// What the other side passed in, as this build's struct: the fields its `size` covers, the rest zero.
+template <class T> T read_sized(const T* in) {
+    T v = sized<T>();
+    if (in && in->size >= sizeof(uint32_t)) {
+        std::memcpy(&v, in, in->size < sizeof(T) ? in->size : sizeof(T));
+        v.size = sizeof(T);
+    }
+    return v;
+}
+// `v` into the other side's out struct `out`: as far as the `size` it set, which stays as it was.
+template <class T> void write_sized(T* out, const T& v) {
+    if (!out || out->size < sizeof(uint32_t))
+        return;
+    const uint32_t size = out->size;
+    std::memcpy(out, &v, size < sizeof(T) ? size : sizeof(T));
+    out->size = size;
+}
+// Element `i` of an array of a sized struct: the first element's `size` is the stride.
+template <class T> const T* sized_at(const T* array, uint32_t i) {
+    return reinterpret_cast<const T*>(reinterpret_cast<const char*>(array) + static_cast<std::size_t>(i) * array->size);
+}
+template <class T> T* sized_at(T* array, uint32_t i) {
+    return reinterpret_cast<T*>(reinterpret_cast<char*>(array) + static_cast<std::size_t>(i) * array->size);
+}
+
 // The mod's own setting `key` (settings.json, set on the launcher's Game tab), as text: false when it isn't set (use
 // your default) or the core is older than this service.
 inline bool setting(const SqvfrHost* host, const char* key, std::string& value) {
@@ -75,7 +108,8 @@ public:
     virtual int32_t attaches_action_sets() { return kDefault; }
     virtual uint32_t hang_watch_s() { return 0; }
 
-    // QVFR. qvfr_start's default refuses: a mod without QVFR leaves the game as it is.
+    // QVFR. qvfr_start's default refuses: a mod without QVFR leaves the game as it is. The start's `layout` is never
+    // null here (a zeroed layout when the core sent none). Every struct a method gets or fills is this build's.
     virtual bool qvfr_start(const SqvfrQvfrStart&) { return false; }
     virtual void qvfr_set_gaze(const float (&)[2][2], const int32_t (&)[2], bool) {}
     virtual void qvfr_set_live_layout(const SqvfrLayout&) {}
@@ -97,6 +131,7 @@ public:
     virtual double qvfr_fixation_m() { return 0; }
     virtual int32_t qvfr_wants_game_image() { return kDefault; }
     virtual void qvfr_game_image(void*, const int32_t (&)[4][4]) {}
+    // The views as an array of this build's SqvfrView (at most 16).
     virtual void qvfr_note_views(const SqvfrView*, uint32_t) {}
     virtual void qvfr_jitter_views(SqvfrView*, uint32_t) {}
     virtual void visibility_mask_taken(uint32_t) {}
@@ -164,14 +199,16 @@ namespace detail {
 inline Mod& as_mod(void* self) { return *static_cast<Mod*>(self); }
 inline FocusImages& as_images(void* self) { return *static_cast<FocusImages*>(self); }
 // A start from an older core, its missing fields zero.
-inline SqvfrFocusImagesStart full_start(const SqvfrFocusImagesStart* s) {
-    SqvfrFocusImagesStart full = {};
-    if (s)
-        std::memcpy(&full, s, s->size < sizeof(full) ? s->size : sizeof(full));
-    full.size = sizeof(full);
-    return full;
-}
+inline SqvfrFocusImagesStart full_start(const SqvfrFocusImagesStart* s) { return read_sized(s); }
 inline int32_t b(bool v) { return v ? 1 : 0; }
+constexpr uint32_t kViewsMax = 16;  // OpenXR's view configurations have 1, 2 or 4 views; anything more is cut
+// The core's array of views as this build's, `n` of them.
+inline uint32_t read_views(const SqvfrView* in, uint32_t count, SqvfrView (&out)[kViewsMax]) {
+    const uint32_t n = in && in->size >= sizeof(uint32_t) ? (count < kViewsMax ? count : kViewsMax) : 0;
+    for (uint32_t i = 0; i < n; ++i)
+        out[i] = read_sized(sized_at(in, i));
+    return n;
+}
 
 }  // namespace detail
 
@@ -203,14 +240,21 @@ inline SqvfrMod mod_table(Mod& mod, const char* gameId) {
     t.attaches_action_sets = [](void* s) { return as_mod(s).attaches_action_sets(); };
     t.hang_watch_s = [](void* s) { return as_mod(s).hang_watch_s(); };
 
-    t.qvfr_start = [](void* s, const SqvfrQvfrStart* start) { return b(start && as_mod(s).qvfr_start(*start)); };
+    t.qvfr_start = [](void* s, const SqvfrQvfrStart* start) {
+        if (!start)
+            return int32_t{0};
+        SqvfrQvfrStart st = read_sized(start);
+        const SqvfrLayout layout = read_sized(st.layout);
+        st.layout = &layout;
+        return b(as_mod(s).qvfr_start(st));
+    };
     t.qvfr_set_gaze = [](void* s, const float tan[2][2], const int32_t valid[2], int32_t gazeSample) {
         as_mod(s).qvfr_set_gaze(*reinterpret_cast<const float(*)[2][2]>(tan),
                                 *reinterpret_cast<const int32_t(*)[2]>(valid), gazeSample != 0);
     };
     t.qvfr_set_live_layout = [](void* s, const SqvfrLayout* live) {
         if (live)
-            as_mod(s).qvfr_set_live_layout(*live);
+            as_mod(s).qvfr_set_live_layout(read_sized(live));
     };
     t.qvfr_live_resolution = [](void* s) { return as_mod(s).qvfr_live_resolution(); };
     t.qvfr_set_live = [](void* s, double fx, double fy, double cull, int32_t gaze) {
@@ -218,7 +262,7 @@ inline SqvfrMod mod_table(Mod& mod, const char* gameId) {
     };
     t.qvfr_set_focus_mask = [](void* s, int32_t on, const SqvfrFocusArea* area, int32_t margin) {
         if (area)
-            as_mod(s).qvfr_set_focus_mask(on != 0, *area, margin);
+            as_mod(s).qvfr_set_focus_mask(on != 0, read_sized(area), margin);
     };
     t.qvfr_set_focus_visible = [](void* s, const float visible[4]) {
         as_mod(s).qvfr_set_focus_visible(*reinterpret_cast<const float(*)[4]>(visible));
@@ -230,26 +274,50 @@ inline SqvfrMod mod_table(Mod& mod, const char* gameId) {
     t.qvfr_set_object_detail = [](void* s, int32_t percent) { as_mod(s).qvfr_set_object_detail(percent); };
     t.qvfr_set_dlss = [](void* s, const SqvfrDlssSettings* d) {
         if (d)
-            as_mod(s).qvfr_set_dlss(*d);
+            as_mod(s).qvfr_set_dlss(read_sized(d));
     };
     t.qvfr_set_nr = [](void* s, const SqvfrNrSettings* n) {
         if (n)
-            as_mod(s).qvfr_set_nr(*n);
+            as_mod(s).qvfr_set_nr(read_sized(n));
     };
     t.qvfr_dlss_held = [](void* s) { return b(as_mod(s).qvfr_dlss_held()); };
     t.qvfr_target_sizes = [](void* s, int32_t render[2], int32_t output[2]) {
         as_mod(s).qvfr_target_sizes(*reinterpret_cast<int32_t(*)[2]>(render), *reinterpret_cast<int32_t(*)[2]>(output));
     };
-    t.qvfr_take_frame = [](void* s, SqvfrViews4Frame* f) { return b(f && as_mod(s).qvfr_take_frame(*f)); };
-    t.qvfr_latest_frame = [](void* s, SqvfrViews4Frame* f) { return b(f && as_mod(s).qvfr_latest_frame(*f)); };
+    t.qvfr_take_frame = [](void* s, SqvfrViews4Frame* f) {
+        SqvfrViews4Frame frame = read_sized(f);
+        if (!f || !as_mod(s).qvfr_take_frame(frame))
+            return int32_t{0};
+        write_sized(f, frame);
+        return int32_t{1};
+    };
+    t.qvfr_latest_frame = [](void* s, SqvfrViews4Frame* f) {
+        SqvfrViews4Frame frame = read_sized(f);
+        if (!f || !as_mod(s).qvfr_latest_frame(frame))
+            return int32_t{0};
+        write_sized(f, frame);
+        return int32_t{1};
+    };
     t.qvfr_copies_layout = [](void* s, const wchar_t* ini) { return as_mod(s).qvfr_copies_layout(ini); };
     t.qvfr_fixation_m = [](void* s) { return as_mod(s).qvfr_fixation_m(); };
     t.qvfr_wants_game_image = [](void* s) { return as_mod(s).qvfr_wants_game_image(); };
     t.qvfr_game_image = [](void* s, void* image, const int32_t rects[4][4]) {
         as_mod(s).qvfr_game_image(image, *reinterpret_cast<const int32_t(*)[4][4]>(rects));
     };
-    t.qvfr_note_views = [](void* s, const SqvfrView* v, uint32_t n) { as_mod(s).qvfr_note_views(v, n); };
-    t.qvfr_jitter_views = [](void* s, SqvfrView* v, uint32_t n) { as_mod(s).qvfr_jitter_views(v, n); };
+    t.qvfr_note_views = [](void* s, const SqvfrView* v, uint32_t count) {
+        SqvfrView views[detail::kViewsMax];
+        const uint32_t n = detail::read_views(v, count, views);
+        as_mod(s).qvfr_note_views(n ? views : nullptr, n);
+    };
+    t.qvfr_jitter_views = [](void* s, SqvfrView* v, uint32_t count) {
+        SqvfrView views[detail::kViewsMax];
+        const uint32_t n = detail::read_views(v, count, views);
+        if (!n)
+            return;
+        as_mod(s).qvfr_jitter_views(views, n);
+        for (uint32_t i = 0; i < n; ++i)
+            write_sized(sized_at(v, i), views[i]);
+    };
     t.visibility_mask_taken = [](void* s, uint32_t view) { as_mod(s).visibility_mask_taken(view); };
     t.qvfr_frame_end = [](void* s) { as_mod(s).qvfr_frame_end(); };
     t.qvfr_multi_view = [](void* s) { return as_mod(s).qvfr_multi_view(); };
@@ -272,7 +340,7 @@ inline SqvfrMod mod_table(Mod& mod, const char* gameId) {
     t.shows_overlay = [](void* s) { return as_mod(s).shows_overlay(); };
     t.live_view = [](void* s, const SqvfrLiveView* v) {
         if (v)
-            as_mod(s).live_view(*v);
+            as_mod(s).live_view(read_sized(v));
     };
     t.qvfr_set_look = [](void* s, double feather, double radius, int32_t border, const float color[4]) {
         as_mod(s).qvfr_set_look(feather, radius, border != 0, *reinterpret_cast<const float(*)[4]>(color));
@@ -302,7 +370,7 @@ inline SqvfrMod mod_table(Mod& mod, const char* gameId) {
     t.adapter_qvfr = [](void* s) { return as_mod(s).adapter_qvfr(); };
     t.qvfr_set_regulator = [](void* s, const SqvfrRegulatorSettings* settings, double density) {
         if (settings)
-            as_mod(s).qvfr_set_regulator(*settings, density);
+            as_mod(s).qvfr_set_regulator(read_sized(settings), density);
     };
     t.qvfr_set_density = [](void* s, double periphery, double width, double height) {
         as_mod(s).qvfr_set_density(periphery, width, height);
@@ -314,10 +382,10 @@ inline SqvfrMod mod_table(Mod& mod, const char* gameId) {
                                       *reinterpret_cast<const float(*)[4]>(color ? color : none), offset);
     };
     t.qvfr_regulator_status = [](void* s, SqvfrRegulatorStatus* out) {
-        SqvfrRegulatorStatus r = {};
+        SqvfrRegulatorStatus r = sized<SqvfrRegulatorStatus>();
         const bool ok = as_mod(s).qvfr_regulator_status(r);
-        if (ok && out)
-            *out = r;
+        if (ok)
+            write_sized(out, r);
         return ok ? int32_t{1} : int32_t{0};
     };
     return t;
@@ -344,7 +412,13 @@ inline SqvfrFocusImages focus_images_table(FocusImages& images) {
     t.set_eye_scale = [](void* s, double scale) { as_images(s).set_eye_scale(scale); };
     t.set_stock = [](void* s, int32_t on) { as_images(s).set_stock(on != 0); };
     t.set_eye_texture_match = [](void* s, double share, double mips) { as_images(s).set_eye_texture_match(share, mips); };
-    t.focus_image = [](void* s, SqvfrFocusImage* out) { return b(out && as_images(s).focus_image(*out)); };
+    t.focus_image = [](void* s, SqvfrFocusImage* out) {
+        SqvfrFocusImage image = sized<SqvfrFocusImage>();
+        if (!out || !as_images(s).focus_image(image))
+            return int32_t{0};
+        write_sized(out, image);
+        return int32_t{1};
+    };
     t.eye_region = [](void* s, float* fx, float* fy) {
         float x = 1, y = 1;
         const bool ok = as_images(s).eye_region(x, y);
@@ -359,7 +433,13 @@ inline SqvfrFocusImages focus_images_table(FocusImages& images) {
     t.census = [](void* s, uint32_t frames) { return b(as_images(s).census(frames)); };
     t.set_live_diag = [](void* s, uint32_t bits) { as_images(s).set_live_diag(bits); };
     t.set_dlss_presets = [](void* s, int32_t eye, int32_t focus) { as_images(s).set_dlss_presets(eye, focus); };
-    t.dlss_state = [](void* s, SqvfrFocusDlssState* out) { return b(out && as_images(s).dlss_state(*out)); };
+    t.dlss_state = [](void* s, SqvfrFocusDlssState* out) {
+        SqvfrFocusDlssState state = sized<SqvfrFocusDlssState>();
+        if (!out || !as_images(s).dlss_state(state))
+            return int32_t{0};
+        write_sized(out, state);
+        return int32_t{1};
+    };
     return t;
 }
 

@@ -13,7 +13,7 @@
 #include "../quad/focus_images.h"
 #include "../quad/focus_mask.h"
 #include "../quad/views4_layout.h"
-#include "mod_api.h"
+#include "mod.hpp"
 
 namespace simqvfr::mod_api {
 
@@ -22,7 +22,7 @@ static_assert(SQVFR_FOCUS_POINTS_MAX == kFocusPointsMax, "mod_api.h's focus poin
 inline int32_t to_c(bool v) { return v ? 1 : 0; }
 
 inline SqvfrLayout to_c(const Views4Layout& l) {
-    SqvfrLayout c = {};
+    SqvfrLayout c = sqvfr::sized<SqvfrLayout>();
     c.outer = l.outer;
     c.focus = l.focus;
     c.focusHeight = l.focusHeight;
@@ -59,9 +59,10 @@ inline Views4Layout from_c(const SqvfrLayout& c) {
     return l;
 }
 
-inline SqvfrQvfrStart to_c(const games::QvfrStart& s) {
-    SqvfrQvfrStart c = {};
-    c.layout = to_c(s.layout);
+// `layout`: the start's layout as to_c gave it, which the caller keeps alive while the start is.
+inline SqvfrQvfrStart to_c(const games::QvfrStart& s, const SqvfrLayout* layout) {
+    SqvfrQvfrStart c = sqvfr::sized<SqvfrQvfrStart>();
+    c.layout = layout;
     c.focusFraction = s.focusFraction;
     c.focusFractionY = s.focusFractionY;
     c.dlssLive = to_c(s.dlssLive);
@@ -74,7 +75,8 @@ inline SqvfrQvfrStart to_c(const games::QvfrStart& s) {
 
 inline games::QvfrStart from_c(const SqvfrQvfrStart& c) {
     games::QvfrStart s;
-    s.layout = from_c(c.layout);
+    if (c.layout)
+        s.layout = from_c(*c.layout);
     s.focusFraction = c.focusFraction;
     s.focusFractionY = c.focusFractionY;
     s.dlssLive = c.dlssLive != 0;
@@ -86,7 +88,7 @@ inline games::QvfrStart from_c(const SqvfrQvfrStart& c) {
 }
 
 inline SqvfrViews4Frame to_c(const Views4Frame& f) {
-    SqvfrViews4Frame c = {};
+    SqvfrViews4Frame c = sqvfr::sized<SqvfrViews4Frame>();
     for (int e = 0; e < 2; ++e) {
         for (int i = 0; i < 4; ++i) {
             c.outerTan[e][i] = f.outerTan[e][i];
@@ -129,7 +131,7 @@ inline Views4Frame from_c(const SqvfrViews4Frame& c) {
 }
 
 inline SqvfrFocusArea to_c(const FocusArea& a) {
-    SqvfrFocusArea c = {};
+    SqvfrFocusArea c = sqvfr::sized<SqvfrFocusArea>();
     for (int i = 0; i < 2 * kFocusPointsMax; ++i)
         c.point[i] = a.point[i];
     c.points = a.points;
@@ -154,7 +156,7 @@ inline FocusArea from_c(const SqvfrFocusArea& c) {
 
 // The folder string stays the caller's: valid while `d` is.
 inline SqvfrDlssSettings to_c(const DlssSettings& d) {
-    SqvfrDlssSettings c = {};
+    SqvfrDlssSettings c = sqvfr::sized<SqvfrDlssSettings>();
     c.on = to_c(d.on);
     c.folder = d.folder.c_str();
     c.focusScale = d.focusScale;
@@ -180,7 +182,7 @@ inline DlssSettings from_c(const SqvfrDlssSettings& c) {
 }
 
 inline SqvfrNrSettings to_c(const NrSettings& n) {
-    SqvfrNrSettings c = {};
+    SqvfrNrSettings c = sqvfr::sized<SqvfrNrSettings>();
     c.on = to_c(n.on);
     c.folder = n.folder.c_str();
     c.preset = n.preset;
@@ -230,7 +232,7 @@ inline NrSettings from_c(const SqvfrNrSettings& c) {
 }
 
 inline SqvfrLiveView to_c(const games::GameAdapter::LiveView& v) {
-    SqvfrLiveView c = {};
+    SqvfrLiveView c = sqvfr::sized<SqvfrLiveView>();
     c.periphery = v.periphery;
     c.focusX = v.focusX;
     c.focusY = v.focusY;
@@ -261,7 +263,7 @@ inline games::GameAdapter::LiveView from_c(const SqvfrLiveView& c) {
 
 // The pose and FOV of an XrView; its type and next are the caller's to keep.
 inline SqvfrView to_c(const XrView& x) {
-    SqvfrView c = {};
+    SqvfrView c = sqvfr::sized<SqvfrView>();
     c.orientation[0] = x.pose.orientation.x;
     c.orientation[1] = x.pose.orientation.y;
     c.orientation[2] = x.pose.orientation.z;
@@ -289,8 +291,7 @@ inline XrView xr_view_from_c(const SqvfrView& c) {
 }
 
 inline SqvfrFocusImagesStart to_c(const FocusImagesStart& s) {
-    SqvfrFocusImagesStart c = {};
-    c.size = sizeof(SqvfrFocusImagesStart);
+    SqvfrFocusImagesStart c = sqvfr::sized<SqvfrFocusImagesStart>();
     c.device = s.device;
     c.queue = s.queue;
     c.ini = s.ini;
@@ -329,7 +330,7 @@ inline FocusImagesStart from_c(const SqvfrFocusImagesStart& c) {
 }
 
 inline SqvfrFocusImage to_c(const FocusImage& f) {
-    SqvfrFocusImage c = {};
+    SqvfrFocusImage c = sqvfr::sized<SqvfrFocusImage>();
     c.image = f.image;
     c.state = f.state;
     c.box = f.box;
@@ -349,7 +350,7 @@ inline FocusImage from_c(const SqvfrFocusImage& c) {
 }
 
 inline SqvfrFocusDlssState to_c(const FocusDlssState& d) {
-    SqvfrFocusDlssState c = {};
+    SqvfrFocusDlssState c = sqvfr::sized<SqvfrFocusDlssState>();
     c.seen = to_c(d.seen);
     c.forcedDlaa = to_c(d.forcedDlaa);
     c.gameQuality = d.gameQuality;

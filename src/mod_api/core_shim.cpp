@@ -179,12 +179,11 @@ void c_other_targets(void* c, uint32_t n, void* const* rtvs, void* dsv) {
 
 bool install(ID3D11DeviceContext* context, uint32_t wanted, const Observers& observers) {
     auto fn = entry(&SqvfrHost::d3d11_hooks_install);
-    auto more = entry(&SqvfrHost::d3d11_hooks_install_more);
-    const bool wantsMore = observers.resolve || observers.resolved || observers.other_targets;
-    if (!fn || (wantsMore && !more))
-        return false;  // a core too old for the later observers: nothing hooked, as if unavailable
+    if (!fn)
+        return false;
     modObservers = observers;
     SqvfrD3D11Observers o = {};
+    o.size = sizeof o;
     o.targets = observers.targets ? c_targets : nullptr;
     o.draw = observers.draw ? c_draw : nullptr;
     o.execute = observers.execute ? c_execute : nullptr;
@@ -194,14 +193,10 @@ bool install(ID3D11DeviceContext* context, uint32_t wanted, const Observers& obs
     o.scissors = observers.scissors ? c_scissors : nullptr;
     o.constant_buffers = observers.constant_buffers ? c_constant_buffers : nullptr;
     o.unmap = observers.unmap ? c_unmap : nullptr;
-    if (!wantsMore)
-        return fn(context, wanted, &o) != 0;
-    SqvfrD3D11ObserversMore m = {};
-    m.size = sizeof m;
-    m.resolve = observers.resolve ? c_resolve : nullptr;
-    m.resolved = observers.resolved ? c_resolved : nullptr;
-    m.other_targets = observers.other_targets ? c_other_targets : nullptr;
-    return more(context, wanted, &o, &m) != 0;
+    o.resolve = observers.resolve ? c_resolve : nullptr;
+    o.resolved = observers.resolved ? c_resolved : nullptr;
+    o.other_targets = observers.other_targets ? c_other_targets : nullptr;
+    return fn(context, wanted, &o) != 0;
 }
 bool retarget(ID3D11DeviceContext* context) { return SQVFR_CALL(d3d11_hooks_retarget, 0, context) != 0; }
 void rescan() { SQVFR_DO(d3d11_hooks_rescan); }
@@ -219,6 +214,7 @@ namespace nvapi {
 
 Support query(ID3D11Device* device) {
     SqvfrNvapiSupport s = {};
+    s.size = sizeof s;
     SQVFR_DO(nvapi_query, device, &s);
     Support out;
     out.loaded = s.loaded != 0;
@@ -256,6 +252,7 @@ void hang_watch_on_fire(void (*fn)()) { SQVFR_DO(hang_watch_on_fire, fn); }
 
 GpuLoad gpu_load_latest() {
     SqvfrGpuLoad c = {};
+    c.size = sizeof c;
     GpuLoad g;
     if (SQVFR_CALL(gpu_load_latest, 0, &c) != 0) {
         g.valid = c.valid != 0;

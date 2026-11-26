@@ -29,6 +29,7 @@
 #include "../quad/car_lighting.h"
 #include "../quad/eye_off.h"
 #include "../quad/showcase.h"
+#include "mod.hpp"
 #include "mod_guard.h"
 
 namespace simqvfr::mod_api {
@@ -105,7 +106,6 @@ static_assert(int{SQVFR_D3D11_UNMAP} == int{ch::kUnmap} &&
                   int{SQVFR_D3D11_DRAW_INSTANCED} == int{ch::kDrawInstanced} &&
                   int{SQVFR_D3D11_PS_SET_CONSTANT_BUFFERS1} == int{ch::kPSSetConstantBuffers1},
               "mod_api.h's D3D11 entries follow context_hooks.h's");
-static_assert(sizeof(SqvfrDrawCall) == sizeof(ch::DrawCall), "SqvfrDrawCall mirrors context_hooks::DrawCall");
 
 SqvfrD3D11Observers modObservers = {};
 
@@ -127,7 +127,8 @@ void t_execute(ID3D11DeviceContext* c, ID3D11CommandList* list) {
     mod_call("d3d11.execute", modObservers.execute, static_cast<void*>(c), static_cast<void*>(list));
 }
 bool t_draw_replace(ID3D11DeviceContext* c, ch::Entry e, const ch::DrawCall& call) {
-    const SqvfrDrawCall d = {call.count, call.instances, call.start, call.startInstance, call.baseVertex};
+    const SqvfrDrawCall d = {sizeof(SqvfrDrawCall), call.count, call.instances, call.start, call.startInstance,
+                             call.baseVertex};
     return mod_call("d3d11.draw_replace", modObservers.draw_replace, static_cast<void*>(c), static_cast<int32_t>(e),
                     &d) != 0;
 }
@@ -149,40 +150,27 @@ bool t_constant_buffers(ID3D11DeviceContext* c, bool pixel, UINT start, UINT n, 
                     static_cast<uint32_t>(start), static_cast<uint32_t>(n), reinterpret_cast<void* const*>(in),
                     reinterpret_cast<void**>(out)) != 0;
 }
-SqvfrD3D11ObserversMore modMore = {};
 void t_resolve(ID3D11DeviceContext* c, ID3D11Resource* dst, UINT dstSub, ID3D11Resource* src, UINT srcSub, DXGI_FORMAT f) {
-    mod_call("d3d11.resolve", modMore.resolve, static_cast<void*>(c), static_cast<void*>(dst), static_cast<uint32_t>(dstSub),
+    mod_call("d3d11.resolve", modObservers.resolve, static_cast<void*>(c), static_cast<void*>(dst), static_cast<uint32_t>(dstSub),
              static_cast<void*>(src), static_cast<uint32_t>(srcSub), static_cast<uint32_t>(f));
 }
 void t_resolved(ID3D11DeviceContext* c, ID3D11Resource* dst, UINT dstSub, ID3D11Resource* src, UINT srcSub, DXGI_FORMAT f) {
-    mod_call("d3d11.resolved", modMore.resolved, static_cast<void*>(c), static_cast<void*>(dst), static_cast<uint32_t>(dstSub),
+    mod_call("d3d11.resolved", modObservers.resolved, static_cast<void*>(c), static_cast<void*>(dst), static_cast<uint32_t>(dstSub),
              static_cast<void*>(src), static_cast<uint32_t>(srcSub), static_cast<uint32_t>(f));
 }
 void t_other_targets(ID3D11DeviceContext* c, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv) {
-    mod_call("d3d11.other_targets", modMore.other_targets, static_cast<void*>(c), static_cast<uint32_t>(n),
+    mod_call("d3d11.other_targets", modObservers.other_targets, static_cast<void*>(c), static_cast<uint32_t>(n),
              reinterpret_cast<void* const*>(rtvs), static_cast<void*>(dsv));
 }
 void t_unmap(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub) {
     mod_call("d3d11.unmap", modObservers.unmap, static_cast<void*>(c), static_cast<void*>(r), static_cast<uint32_t>(sub));
 }
 
-int32_t host_d3d11_hooks_install_more(void* context, uint32_t wanted, const SqvfrD3D11Observers* observers,
-                                      const SqvfrD3D11ObserversMore* more);
 int32_t host_d3d11_hooks_install(void* context, uint32_t wanted, const SqvfrD3D11Observers* observers) {
-    return host_d3d11_hooks_install_more(context, wanted, observers, nullptr);
-}
-int32_t host_d3d11_hooks_install_more(void* context, uint32_t wanted, const SqvfrD3D11Observers* observers,
-                                      const SqvfrD3D11ObserversMore* more) {
     if (!context || !observers || ch::installed())
         return 0;
-    modObservers = *observers;
-    // The later observers, read up to the mod's own size of them (an older mod's is shorter).
-    modMore = {};
-    if (more) {
-        const size_t n = more->size < sizeof(modMore) ? more->size : sizeof(modMore);
-        std::memcpy(&modMore, more, n);
-        modMore.size = static_cast<uint32_t>(n);
-    }
+    // Read up to the mod's own size of them (an older mod's is shorter: the observers it doesn't have stay null).
+    modObservers = sqvfr::read_sized(observers);
     ch::Observers o;
     o.targets = modObservers.targets ? t_targets : nullptr;
     o.draw = modObservers.draw ? t_draw : nullptr;
@@ -193,9 +181,9 @@ int32_t host_d3d11_hooks_install_more(void* context, uint32_t wanted, const Sqvf
     o.scissors = modObservers.scissors ? t_scissors : nullptr;
     o.constant_buffers = modObservers.constant_buffers ? t_constant_buffers : nullptr;
     o.unmap = modObservers.unmap ? t_unmap : nullptr;
-    o.resolve = modMore.resolve ? t_resolve : nullptr;
-    o.resolved = modMore.resolved ? t_resolved : nullptr;
-    o.other_targets = modMore.other_targets ? t_other_targets : nullptr;
+    o.resolve = modObservers.resolve ? t_resolve : nullptr;
+    o.resolved = modObservers.resolved ? t_resolved : nullptr;
+    o.other_targets = modObservers.other_targets ? t_other_targets : nullptr;
     return b(ch::install(static_cast<ID3D11DeviceContext*>(context), wanted, o));
 }
 int32_t host_d3d11_hooks_retarget(void* context) {
@@ -205,8 +193,8 @@ int32_t host_gpu_load_latest(SqvfrGpuLoad* out) {
     if (!out)
         return 0;
     const GpuLoad g = gpu_load_latest();
-    *out = {b(g.valid), g.busy, g.game};
-    return out->valid;
+    sqvfr::write_sized(out, SqvfrGpuLoad{sizeof(SqvfrGpuLoad), b(g.valid), g.busy, g.game});
+    return b(g.valid);
 }
 void host_d3d11_hooks_rescan() { ch::rescan(); }
 void host_d3d11_hooks_uninstall() { ch::uninstall(); }
@@ -275,7 +263,8 @@ void host_nvapi_query(void* device, SqvfrNvapiSupport* out) {
     if (!out)
         return;
     const nvapi::Support s = nvapi::query(static_cast<ID3D11Device*>(device));
-    *out = {b(s.loaded), b(s.singlePassStereo), b(s.xyzw), b(s.multiView), s.status};
+    sqvfr::write_sized(out, SqvfrNvapiSupport{sizeof(SqvfrNvapiSupport), b(s.loaded), b(s.singlePassStereo), b(s.xyzw),
+                                              b(s.multiView), s.status});
 }
 int32_t host_nvapi_set_two_views(void* context, int32_t on, int32_t independentMasks, uint32_t targetOffset) {
     return nvapi::set_two_views(static_cast<ID3D11DeviceContext*>(context), on != 0, independentMasks != 0, targetOffset);
@@ -437,7 +426,6 @@ const SqvfrHost& host_table() {
         h.d3d11_capture_armed = host_d3d11_capture_armed;
         h.multi_view_shaders_count = host_mvs_count;
         h.core_dir = host_core_dir;
-        h.d3d11_hooks_install_more = host_d3d11_hooks_install_more;
         h.d3d11_hooks_retarget = host_d3d11_hooks_retarget;
         h.gpu_load_latest = host_gpu_load_latest;
         return h;

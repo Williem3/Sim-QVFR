@@ -153,7 +153,8 @@ bool PluginAdapter::qvfr_start(const games::QvfrStart& start) {
     auto fn = entry(&SqvfrMod::qvfr_start, "qvfr_start");
     if (!fn)
         return false;  // no QVFR: the game runs as it is
-    const SqvfrQvfrStart c = to_c(start);
+    const SqvfrLayout layout = to_c(start.layout);
+    const SqvfrQvfrStart c = to_c(start, &layout);
     return fn(mod_->self, &c) != 0;
 }
 
@@ -338,8 +339,8 @@ bool PluginAdapter::adapter_qvfr() const {
 
 void PluginAdapter::qvfr_set_regulator(const GpuRegulatorSettings& s, double density) {
     if (auto fn = entry(&SqvfrMod::qvfr_set_regulator, "qvfr_set_regulator")) {
-        const SqvfrRegulatorSettings c = {to_c(s.focus), to_c(s.periphery), s.decreaseAbove, s.increaseBelow,
-                                          s.lowerFrames,  s.raiseFrames};
+        const SqvfrRegulatorSettings c = {sizeof(SqvfrRegulatorSettings), to_c(s.focus), to_c(s.periphery),
+                                          s.decreaseAbove, s.increaseBelow, s.lowerFrames, s.raiseFrames};
         fn(mod_->self, &c, density);
     }
 }
@@ -359,7 +360,7 @@ games::QvfrRegulatorStatus PluginAdapter::qvfr_regulator_status() const {
     auto fn = entry(&SqvfrMod::qvfr_regulator_status, "qvfr_regulator_status");
     if (!fn)
         return GameAdapter::qvfr_regulator_status();
-    SqvfrRegulatorStatus c = {};
+    SqvfrRegulatorStatus c = sqvfr::sized<SqvfrRegulatorStatus>();
     games::QvfrRegulatorStatus r;
     if (fn(mod_->self, &c) == 0)
         return r;
@@ -492,7 +493,7 @@ public:
     }
     bool focus_image(FocusImage& out) override {
         auto fn = entry(&SqvfrFocusImages::focus_image, "focus_images.focus_image");
-        SqvfrFocusImage c = {};
+        SqvfrFocusImage c = sqvfr::sized<SqvfrFocusImage>();
         if (!fn || !fn(t_->self, &c))
             return false;
         out = from_c(c);
@@ -528,7 +529,7 @@ public:
     }
     bool dlss_state(FocusDlssState& out) override {
         auto fn = entry(&SqvfrFocusImages::dlss_state, "focus_images.dlss_state");
-        SqvfrFocusDlssState c = {};
+        SqvfrFocusDlssState c = sqvfr::sized<SqvfrFocusDlssState>();
         if (!fn || !fn(t_->self, &c))
             return false;
         out = from_c(c);
