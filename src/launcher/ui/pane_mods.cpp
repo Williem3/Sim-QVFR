@@ -1223,10 +1223,14 @@ void tip_hits(Ctl id, const std::wstring& tip) {
             h.tip = tip;
 }
 
-// A setting greyed out by its enable_if: its label and value, and what it waits for.
+// A setting greyed out by its enable_if: its label and its value dimmed, and what it waits for.
 void disabled_row(Body& b, const ModSetting& s, const std::wstring& value, const std::wstring& why) {
     const std::wstring desc = why.empty() ? s.help : (s.help.empty() ? why : s.help + L" " + why);
-    b.row(s.label, desc, value);
+    const float vw = std::ceil(app.canvas.measure(value, t::kValue)) + 2;
+    b.trailing(
+        s.label, desc, vw, 20,
+        [value](const Rect& r) { app.canvas.text(value, t::kValue, r, col(app.c->label_muted), Align::Trailing); },
+        s.label + L": " + value + L". " + desc);
 }
 
 // A mod's settings (its settings.json), on the Game tab of a game it covers: its sections (collapsible), presets,
@@ -1237,6 +1241,7 @@ void settings_rows(Body& b, size_t i) {
         b.note(m.settingsError);
     const ModValues values = mod_values(app.ini, m.id, m.settings);
     const bool running = game_running();
+    const OwnHelpOnly ownHelp;  // no Sim-QVFR help icon on a label of theirs
     for (size_t k = 0; k < m.settings.size() && k < static_cast<size_t>(kModSettingsMax); ++k) {
         const ModSetting& s = m.settings[k];
         if (!mod_setting_shown(m.settings, k, values))

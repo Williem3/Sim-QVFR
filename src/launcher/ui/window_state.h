@@ -694,6 +694,14 @@ void restore_done(InstallResult* r);
 extern const Help kHelp[];
 // kHelp by a label as drawn (current language or English): its index (-1 none) and its text in the current language.
 int help_index(const std::wstring& label);
+// While one is alive, no label finds Sim-QVFR's own help (a mod's settings: a label such as "Focus views" is theirs, and
+// they bring their own tooltip).
+struct OwnHelpOnly {
+    OwnHelpOnly();
+    ~OwnHelpOnly();
+    OwnHelpOnly(const OwnHelpOnly&) = delete;
+    OwnHelpOnly& operator=(const OwnHelpOnly&) = delete;
+};
 const wchar_t* help_for(const std::wstring& label);
 // shell.cpp: `text` cut to `w` in `style` with an ellipsis when it doesn't fit.
 std::wstring fit(const std::wstring& text, const t::TypeStyle& style, float w);

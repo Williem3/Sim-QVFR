@@ -239,7 +239,7 @@ bool info_of(const Key& k, Info& out) {
                                       ? L" "
                                       : L". ") +
                app.sheet.text;
-    else if (more.empty() && !counted(h->id))
+    else if (more.empty() && !counted(h->id) && !(h->id >= kModSetting0 && h->id <= kModSettingLast))  // a mod's: its own
         if (const wchar_t* text = help_for(row_label(*h)))
             more = text;
     if (!more.empty() && more != out.name)

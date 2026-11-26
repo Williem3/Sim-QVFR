@@ -435,8 +435,17 @@ constexpr Help kHelp[] = {
      L"(degrees of view, and above straight ahead).")},
 };
 
+namespace {
+int ownHelpOnly = 0;  // OwnHelpOnly's alive
+}  // namespace
+
+OwnHelpOnly::OwnHelpOnly() { ++ownHelpOnly; }
+OwnHelpOnly::~OwnHelpOnly() { --ownHelpOnly; }
+
 // kHelp's index for a label as drawn (in the current language, or English), -1 without help.
 int help_index(const std::wstring& label) {
+    if (ownHelpOnly > 0)  // a mod's settings: their labels are their own
+        return -1;
     for (int i = 0; i < static_cast<int>(std::size(kHelp)); ++i)
         if (label == kHelp[i].label || label == tr(kHelp[i].label))
             return i;
