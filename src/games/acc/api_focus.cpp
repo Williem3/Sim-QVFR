@@ -3812,7 +3812,11 @@ struct EyeLayoutView {
     int eye = -1;
 };
 std::unordered_map<ID3D11Buffer*, EyeLayoutView> eyeLayoutViews;
+bool depth_format(DXGI_FORMAT f);
 std::vector<float> eyeLayoutScratch;
+std::unordered_set<ID3D11Resource*> maskTextures;  // this frame's mask passes' targets (the shadow mask)
+uint64_t maskTexturesFrame = ~0ull;
+unsigned screenLightLogged = 0;
 
 // The focus views' DLSS below DLAA on the eye-size path (periphery DLAA, or ACC without DLSS upscaling): the scene is
 // drawn into twins at the drawn size (focusW x focusH), our DLSS upscales each view to the shown size (outW x outH), and
@@ -4814,6 +4818,15 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
                md.Format == DXGI_FORMAT_R8G8B8A8_UNORM || md.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     }
     totals.maskDraws += mask ? 1 : 0;
+    if (mask) {
+        ComPtr<ID3D11Resource> mr;
+        rtvs[0]->GetResource(&mr);
+        if (maskTexturesFrame != fs.frame) {
+            maskTexturesFrame = fs.frame;
+            maskTextures.clear();
+        }
+        maskTextures.insert(mr.Get());
+    }
     ID3D11ShaderResourceView* srvs[kSrvSlots] = {};
     ID3D11ShaderResourceView* srvTwin[kSrvSlots] = {};
     context->PSGetShaderResources(0, kSrvSlots, srvs);
@@ -5000,8 +5013,43 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
         }
         totals.toneEyeScreens += eyeScreen ? 1 : 0;
     }
+    // UE's deferred directional light (2026-11-26 captures 11184/11975/12469, pass 49): a full-screen draw into scene
+    // colour that reads the eye's depth and this frame's shadow mask, and ray-marches its contact shadows in screen space
+    // from the eye's depth: their length is scene depth x the View's ClipToView y (cb0[37].y), so with the focus View
+    // (5x the zoom) they were a fifth of the eye's (the dash's shadow shallower), and marched in the focus screen alone
+    // (the grandstand's "moving" shadows). The shadow mask itself matched. So, as the mask passes: the pixel shader gets
+    // the eye's View laid out around the focus view, every screen-space step the eye's.
+    bool screenLight = false;
+    if (config.lightEyeLayout && level == 0 && dsv && rtTop == 1 && rtvs[0] && !half && !mask && call.count == 3 &&
+        call.instances == 1 && maskTexturesFrame == fs.frame && !maskTextures.empty()) {
+        D3D11_RENDER_TARGET_VIEW_DESC ld{};
+        rtvs[0]->GetDesc(&ld);
+        if (ld.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+            bool depthIn = false, maskIn = false;
+            for (int i = 0; i < kSrvSlots; ++i) {
+                if (!srvs[i])
+                    continue;
+                ComPtr<ID3D11Resource> r;
+                srvs[i]->GetResource(&r);
+                maskIn = maskIn || maskTextures.count(r.Get()) != 0;
+                if (ComPtr<ID3D11Texture2D> t; SUCCEEDED(r.As(&t))) {
+                    D3D11_TEXTURE2D_DESC td{};
+                    t->GetDesc(&td);
+                    depthIn = depthIn || (depth_format(td.Format) && *size_class(td.Width, td.Height) == 'E');
+                }
+            }
+            screenLight = depthIn && maskIn;
+        }
+    }
+    if (screenLight) {
+        ++totals.screenLights;
+        if (screenLightLogged++ == 0)
+            simqvfr::logf("acc api focus: eye %d: the deferred light (full-screen into scene colour, reading depth and the "
+                          "shadow mask) drawn with the eye's View laid out around the focus view (its contact shadows the "
+                          "eye's)", e);
+    }
     int rewritten = focus_cbs(vs, vsF, e, false, toneEyeVs && toneLike) +
-                    focus_cbs(ps, psF, e, mask || traces, traces);
+                    focus_cbs(ps, psF, e, mask || traces || screenLight, traces);
     if (call.count == 36 && call.instances == 1) {
         ++note36;
         if (drawBox.toClipAt >= 0 || drawBox.fromSvAt >= 0)
@@ -11359,6 +11407,7 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     c.shaders = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_shaders", simqvfr::kDevBuild ? 1 : 0, ini) != 0;
     c.censusFrame = GetPrivateProfileIntW(L"experiment", L"acc_api_census_frame", 0, ini);
     c.maskEyeLayout = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_mask_eye", 1, ini) != 0;
+    c.lightEyeLayout = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_light_eye", 1, ini) != 0;
     c.traceInEye = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_trace_eye", 1, ini) != 0;
     c.traceUpscale = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_trace_upscale", 1, ini) != 0;
     c.traceHybrid = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_trace_hybrid", 1, ini) != 0;
