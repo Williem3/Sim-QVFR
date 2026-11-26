@@ -3824,7 +3824,7 @@ unsigned eyeMarchLogged = 0;
 ID3D11PixelShader* eye_march_ps(ID3D11PixelShader* ps);
 // The focus views' leaf edges, percent of the eye's coarseness (leaf_twin below), by kind of draw: [0] instanced
 // foliage (ACC's trees: many copies a draw), [1] the rest (fences, grilles: single meshes)
-int leafMipPercent[2] = {100, 100};
+int leafMipPercent[2] = {110, 0};
 inline int leaf_class(UINT instances, UINT count, bool pair) {  // indirect draws (count 0): foliage
     return count == 0 || instances > (pair ? 2u : 1u) ? 0 : 1;
 }
@@ -11705,8 +11705,8 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     c.lightEyeMarch = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_light_eye_march", 1, ini) != 0;
     // The focus views' leaf edges: percent of the eye's coarseness (100: the periphery's, 0: as sharp as before)
     // ([quad] leaf_edges_trees / leaf_edges_fences: quad/qvfr_settings.h; live through api_focus_set_leaf_edges)
-    leafMipPercent[0] = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"quad", L"leaf_edges_trees", 50, ini)), 0, 200);
-    leafMipPercent[1] = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"quad", L"leaf_edges_fences", 50, ini)), 0, 200);
+    leafMipPercent[0] = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"quad", L"leaf_edges_trees", 110, ini)), 0, 200);
+    leafMipPercent[1] = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"quad", L"leaf_edges_fences", 0, ini)), 0, 200);
     c.traceInEye = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_trace_eye", 1, ini) != 0;
     c.traceUpscale = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_trace_upscale", 1, ini) != 0;
     c.traceHybrid = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_trace_hybrid", 1, ini) != 0;
