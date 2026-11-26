@@ -1,0 +1,18 @@
+# The SDK's demo mod (demo_mod.cpp): QVFR at a fixed size for the demo game (examples/demo-game).
+#   cmake -S examples/demo-mod -B build-mod -A x64
+#   cmake --build build-mod --config Release --target sqvfr_mod_zip_demo
+# The zip (build-mod/sqvfr-mod-sqvfr-demo-0.1.0.zip) is what you drop on the launcher; or point developer mode at
+# build-mod/mods/Release (README.md).
+cmake_minimum_required(VERSION 3.21)
+project(sqvfr_demo_mod CXX)
+
+include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/SqvfrMod.cmake)
+
+sqvfr_add_mod(demo
+  ID sqvfr-demo
+  VERSION 0.1.0
+  SOURCES demo_mod.cpp
+  MANIFEST ${CMAKE_CURRENT_LIST_DIR}/mod.json
+  SETTINGS ${CMAKE_CURRENT_LIST_DIR}/settings.json
+  FILES ${CMAKE_CURRENT_LIST_DIR}/icon.png)
+target_link_libraries(sqvfr_mod_demo PRIVATE d3d11 bcrypt)

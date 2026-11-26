@@ -1,0 +1,19 @@
+{
+  "id": "sqvfr-demo",
+  "name": "Demo game mod (SDK example)",
+  "author": "Sim-QVFR SDK",
+  "version": "0.1.0",
+  "source": "https://github.com/Williem3/Sim-QVFR/tree/feature/mod-manager/sdk/examples/demo-mod",
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "dll": "sim-qvfr-sqvfr-demo.dll",
+  "games": [{
+    "id": "sqvfr-demo",
+    "name": "Sim-QVFR demo game",
+    "short": "DEMO",
+    "exe": "SqvfrDemoGame.exe",
+    "image": "eyeColumns",
+    "accent": "#2a9d8f",
+    "icon": "icon.png",
+    "features": {}
+  }]
+}

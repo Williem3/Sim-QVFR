@@ -378,6 +378,15 @@ try {
         foreach ($header in 'mod_api.h', 'mod.hpp') {
             Copy-Item -LiteralPath (Join-Path $work "src\mod_api\$header") -Destination (Join-Path $sdkStage 'include')
         }
+        # OpenXR's headers (Khronos, Apache-2.0 OR MIT) for the demo game (examples\demo-game), with their licences.
+        Copy-Item -LiteralPath (Join-Path $work 'third_party\openxr\include\openxr') -Destination (Join-Path $sdkStage 'include') -Recurse
+        New-Item -ItemType Directory -Force -Path (Join-Path $sdkStage 'licenses') | Out-Null
+        Copy-Item -LiteralPath (Join-Path $work 'third_party\openxr\LICENSE') -Destination (Join-Path $sdkStage 'licenses\OpenXR-LICENSE.txt')
+        if (Test-Path -LiteralPath (Join-Path $work 'third_party\openxr\LICENSES')) {
+            Get-ChildItem -LiteralPath (Join-Path $work 'third_party\openxr\LICENSES') -File | ForEach-Object {
+                Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $sdkStage "licenses\OpenXR-$($_.Name)")
+            }
+        }
         Set-Content -LiteralPath (Join-Path $sdkStage 'VERSION') -Value $Version -Encoding ASCII  # stamped into each mod.json
         # The debug symbols of what this package ships (public symbols: CMakeLists.txt sim_qvfr_public_pdb), so an
         # author's debugger or crash dump names Sim-QVFR's frames: sdk\symbols\<the binary's own path in the package>.
@@ -419,6 +428,17 @@ try {
             $built = Get-ChildItem -LiteralPath $exampleBuild -Filter 'sqvfr-mod-hello-*.zip' -File
             if (-not $built) { throw 'SDK self-test: the example built no sqvfr-mod-hello-*.zip' }
             Write-Host "  SDK self-test: examples\hello built from the SDK zip alone ($($built[0].Name))"
+            # The demo game and its mod (the new-game walkthrough), from the zip alone too.
+            $demoGame = Join-Path $selfTest 'build-game'
+            Invoke-Native 'SDK self-test configure (demo game)' { cmake -S (Join-Path $sdkRoot 'examples\demo-game') -B $demoGame -A x64 } | Out-Null
+            Invoke-Native 'SDK self-test build (demo game)' { cmake --build $demoGame --config Release } | Out-Null
+            if (-not (Test-Path -LiteralPath (Join-Path $demoGame 'Release\SqvfrDemoGame.exe'))) { throw 'SDK self-test: no SqvfrDemoGame.exe' }
+            $demoMod = Join-Path $selfTest 'build-mod'
+            Invoke-Native 'SDK self-test configure (demo mod)' { cmake -S (Join-Path $sdkRoot 'examples\demo-mod') -B $demoMod -A x64 } | Out-Null
+            Invoke-Native 'SDK self-test build (demo mod)' { cmake --build $demoMod --config Release --target sqvfr_mod_zip_demo } | Out-Null
+            $demoZip = Get-ChildItem -LiteralPath $demoMod -Filter 'sqvfr-mod-sqvfr-demo-*.zip' -File
+            if (-not $demoZip) { throw 'SDK self-test: the demo mod built no sqvfr-mod-sqvfr-demo-*.zip' }
+            Write-Host "  SDK self-test: examples\demo-game and examples\demo-mod built from the SDK zip alone ($($demoZip[0].Name))"
         } finally {
             Remove-Item -LiteralPath $selfTest -Recurse -Force -ErrorAction SilentlyContinue
         }

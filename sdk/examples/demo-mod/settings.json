@@ -1,0 +1,33 @@
+{
+  "settings": [
+    {
+      "key": "qvfr",
+      "type": "toggle",
+      "label": "Quad views",
+      "help": "Off: the demo game renders as it would without Sim-QVFR.",
+      "default": true
+    },
+    {
+      "key": "focus_views",
+      "type": "choice",
+      "label": "Focus views",
+      "help": "Empty leaves the focus views blank, to see where the composition puts them.",
+      "default": "drawn",
+      "options": [
+        { "value": "drawn", "label": "Drawn" },
+        { "value": "empty", "label": "Empty" }
+      ]
+    },
+    {
+      "key": "log_every",
+      "type": "slider",
+      "label": "Log the counts every",
+      "help": "How often the mod writes its frame and draw counts to the game's log (0: never).",
+      "min": 0,
+      "max": 60,
+      "step": 5,
+      "default": 10,
+      "unit": " s"
+    }
+  ]
+}
