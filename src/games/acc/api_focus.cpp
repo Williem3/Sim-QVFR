@@ -4949,6 +4949,7 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
     // twins where the focus view is (its UV rule set here, everything else by the value map as before).
     bool eyeScreen = false;
     double eyeScreenView[4] = {};  // the viewport: left, top, width, height
+    double eyeScreenRect[2] = {};  // the game's DrawRectangle origin (0, or the eye's place)
     if (toneLike && config.toneEyeScreen) {
         double sx, sy, bx, by;
         focus_to_eye_uv(e, sx, sy, bx, by);
@@ -4976,6 +4977,8 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
                     (std::fabs(r[7] - Y) < 0.5f || std::fabs(r[7]) < 0.5f) &&
                     is(r[8], 1.0 / W) && is(r[9], 1.0 / H)) {
                     const bool placed = std::fabs(r[6]) >= 0.5f;
+                    eyeScreenRect[0] = r[6];
+                    eyeScreenRect[1] = r[7];
                     drawBox.rect = b;
                     drawBox.rectAt = 4;
                     drawBox.rectUv[0] = static_cast<float>(vw);
@@ -5076,7 +5079,12 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
             const auto is = [](float f, double v) { return std::fabs(f - v) <= 1e-5 * std::fabs(v); };
             size_t at = 0;
             for (size_t k = 5; k + 3 < src.size() && !at; ++k)
-                if (is(src[k], hw) && is(src[k + 1], -hh) && is(src[k + 2], hw) && is(src[k + 3], hh) &&
+                // (the bias the eye's own pixels: hw, or hw + the rectangle's origin when ACC drew the right eye at its
+                // View's place, 2182.5 = 726.5 + 1456 for eyes 1453 wide: its focus view went without the eye's
+                // vignette, darker with a border of its own, 2026-11-26 dumps 1232/5393)
+                if (is(src[k], hw) && is(src[k + 1], -hh) &&
+                    (is(src[k + 2], hw) || std::fabs(src[k + 2] - (hw + eyeScreenRect[0])) < 0.5) &&
+                    (is(src[k + 3], hh) || std::fabs(src[k + 3] - (hh + eyeScreenRect[1])) < 0.5) &&
                     src[k - 5] > 16 && src[k - 4] > 16 && is(src[k - 2], 1.0 / src[k - 5]) && is(src[k - 1], 1.0 / src[k - 4]))
                     at = k;
             if (!at)
@@ -5105,8 +5113,8 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
             if (toneVsFixed[e]) {
                 context->UpdateSubresource(toneVsFixed[e].Get(), 0, nullptr, f.data(), 0, 0);
                 vsF[i] = toneVsFixed[e].Get();
-                static unsigned vigLogged = 0;
-                if (vigLogged++ < 2)
+                static unsigned vigLogged[2] = {};
+                if (vigLogged[e]++ < 2)
                     simqvfr::logf("acc api focus: the tone pass's vignette for focus view %d: VS%d [%zu..%zu] extent %gx%g, rule "
                                   "%g %g %g %g (the eye's %g %g)", e, i, at - 5, at + 3, tw, th, f[at], f[at + 1],
                                   f[at + 2], f[at + 3], hw, -hh);
