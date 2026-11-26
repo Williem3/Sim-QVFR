@@ -6358,8 +6358,20 @@ void dlaa_gate(ID3D11DeviceContext* context, const D3D11_VIEWPORT& vp, ID3D11Ren
 // pass whose parameters can't be read from their values (the tone mapper's vignette) can be read as code. Shaders made
 // before the session aren't seen.
 using CreateShaderFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*, void**);
-constexpr int kCreateVertexShaderSlot = 12, kCreatePixelShaderSlot = 15;
+constexpr int kCreateVertexShaderSlot = 12, kCreatePixelShaderSlot = 15, kCreateInputLayoutSlot = 11;
 CreateShaderFn originalCreateVs = nullptr, originalCreatePs = nullptr;
+// Input layouts with their elements and the signature they were made against: Sim-QVFR's own multi-view (SMVR) draws
+// each instance twice, so a layout with per-instance data needs a twin with every per-instance step rate doubled.
+using CreateInputLayoutFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const D3D11_INPUT_ELEMENT_DESC*, UINT, const void*,
+                                                        SIZE_T, ID3D11InputLayout**);
+CreateInputLayoutFn originalCreateLayout = nullptr;
+struct KeptLayout {
+    std::vector<D3D11_INPUT_ELEMENT_DESC> elements;
+    std::vector<std::string> names;  // the semantic names the elements point at
+    std::vector<uint8_t> signature;
+    bool perInstance = false;
+};
+std::unordered_map<void*, KeptLayout> layoutsKept;
 std::mutex shaderMutex;
 std::unordered_map<void*, std::vector<uint8_t>> shaderCode;
 size_t shaderCodeBytes = 0;
@@ -6384,6 +6396,24 @@ HRESULT STDMETHODCALLTYPE create_vs(ID3D11Device* dev, const void* code, SIZE_T 
     return hr;
 }
 
+HRESULT STDMETHODCALLTYPE create_layout(ID3D11Device* dev, const D3D11_INPUT_ELEMENT_DESC* el, UINT n, const void* sig,
+                                        SIZE_T sigSize, ID3D11InputLayout** layout) {
+    const HRESULT hr = originalCreateLayout(dev, el, n, sig, sigSize, layout);
+    if (SUCCEEDED(hr) && layout && *layout && el && n && sig && sigSize) {
+        KeptLayout k;
+        k.elements.assign(el, el + n);
+        for (UINT i = 0; i < n; ++i) {
+            k.names.emplace_back(el[i].SemanticName ? el[i].SemanticName : "");
+            k.perInstance = k.perInstance || el[i].InputSlotClass == D3D11_INPUT_PER_INSTANCE_DATA;
+        }
+        k.signature.assign(static_cast<const uint8_t*>(sig), static_cast<const uint8_t*>(sig) + sigSize);
+        std::lock_guard guard(shaderMutex);
+        if (layoutsKept.size() < 65536)
+            layoutsKept[*layout] = std::move(k);
+    }
+    return hr;
+}
+
 HRESULT STDMETHODCALLTYPE create_ps(ID3D11Device* dev, const void* code, SIZE_T size, ID3D11ClassLinkage* linkage, void** shader) {
     const HRESULT hr = originalCreatePs(dev, code, size, linkage, shader);
     if (SUCCEEDED(hr) && shader)
@@ -6397,7 +6427,8 @@ void keep_shaders_of(ID3D11Device* dev) {
     auto* vtable = new simqvfr::ObjectVtable;  // never put back: the device may outlive us (object_vtable.h)
     const bool ok = vtable->install(dev, simqvfr::kD3D11DeviceSlots,
                                     {{kCreateVertexShaderSlot, reinterpret_cast<void*>(&create_vs), reinterpret_cast<void**>(&originalCreateVs)},
-                                     {kCreatePixelShaderSlot, reinterpret_cast<void*>(&create_ps), reinterpret_cast<void**>(&originalCreatePs)}});
+                                     {kCreatePixelShaderSlot, reinterpret_cast<void*>(&create_ps), reinterpret_cast<void**>(&originalCreatePs)},
+                                     {kCreateInputLayoutSlot, reinterpret_cast<void*>(&create_layout), reinterpret_cast<void**>(&originalCreateLayout)}});
     shaderVtable = vtable;
     shaderDevice = dev;
     simqvfr::logf("acc api focus: shader creation %s on the game's device (a vtable copy), for the pass disassemblies",
@@ -7962,6 +7993,9 @@ struct FastCut {
     ComPtr<ID3D11VertexShader> mvrVs;
     bool mvrRsSet = false;        // its rasterizer state biased (a depth-testing draw): the game's put back after
     ComPtr<ID3D11RasterizerState> mvrRs;
+    bool smvr = false;            // SMVR: the draw doubled in the game's place (draw_replace)
+    bool smvrLayoutSet = false;   // the layout twin bound: the game's put back after
+    ComPtr<ID3D11InputLayout> smvrLayout;
 } fastCut;
 std::unordered_map<ID3D11ShaderResourceView*, bool> srvIsFog;  // ACC's views: on a fog volume (cut twins swapped in)
 double cutFastMs = 0, cutLegacyMs = 0;  // this window, per path (the A/B)
@@ -8098,6 +8132,17 @@ void note_last_output_bound() {
 // Stage 1 draws it beside the focus views' redraws (which still feed the focus views), so one run compares the two
 // (Ctrl+Alt+D dumps both); [experiment] acc_mvr=1, development switch Ctrl+Alt+M.
 bool mvrTried = false, mvrReady = false;
+// The way the focus views are drawn in the eyes' passes: NVIDIA's multi-view rendering (NVAPI's two views, RTX 20 and
+// newer) or Sim-QVFR's own (SMVR: each instance drawn twice, the vertex shader's twin picking the viewport; any D3D11.3
+// GPU with D3D11_OPTIONS3 VPAndRTArrayIndexFromAnyShaderFeedingRasterizer). NVIDIA's first; [experiment]
+// acc_mvr_software=1 forces SMVR (its test on NVIDIA).
+bool mvrInstancing = false, mvrForceSoftware = false;
+unsigned long long smvrDraws = 0, smvrNoLayout = 0, smvrLayoutTwins = 0;
+struct SmvrLayout {
+    bool ok = false;                   // the draw can be doubled with it
+    ComPtr<ID3D11InputLayout> twin;    // null: the game's serves as is
+};
+std::unordered_map<ID3D11InputLayout*, SmvrLayout> smvrLayoutTwin;
 ComPtr<ID3D11Buffer> mvrRemapCb;
 ComPtr<ID3D11Buffer> mvrVariantCb[4];  // the remap variants the pixel probe tries (0: mvrRemapCb's own)
 std::unordered_map<ID3D11VertexShader*, int> mvrVariant;  // a shader's variant the pixel probe chose (1-3), or -1: off
@@ -8161,11 +8206,20 @@ bool mvr_ready() {
         return mvrReady;
     mvrTried = true;
     const simqvfr::nvapi::Support sup = simqvfr::nvapi::query(device.Get());
+    D3D11_FEATURE_DATA_D3D11_OPTIONS3 o3{};
+    const bool options3 = SUCCEEDED(device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS3, &o3, sizeof(o3))) &&
+                          o3.VPAndRTArrayIndexFromAnyShaderFeedingRasterizer;
     const D3D11_BUFFER_DESC bd = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
-    mvrReady = sup.xyzw && SUCCEEDED(device->CreateBuffer(&bd, nullptr, &mvrRemapCb));
-    simqvfr::logf("acc api focus: MVR: NVAPI loaded %d, two views with an own position (XYZW) %d (status %d %s): %s",
-                  sup.loaded, sup.xyzw, sup.status, simqvfr::nvapi::status_name(sup.status),
-                  mvrReady ? "on" : "NOT available (the focus views' redraws stay)");
+    const bool nvidia = sup.xyzw && !mvrForceSoftware;
+    mvrInstancing = !nvidia && options3;
+    mvrReady = (nvidia || mvrInstancing) && SUCCEEDED(device->CreateBuffer(&bd, nullptr, &mvrRemapCb));
+    simqvfr::logf("acc api focus: MVR: NVAPI loaded %d, two views with an own position (XYZW) %d (status %d %s); the "
+                  "viewport from any shader (D3D11_OPTIONS3) %d%s: %s",
+                  sup.loaded, sup.xyzw, sup.status, simqvfr::nvapi::status_name(sup.status), options3 ? 1 : 0,
+                  mvrForceSoftware ? ", Sim-QVFR's own forced (acc_mvr_software=1)" : "",
+                  !mvrReady ? "NOT available (the focus views' redraws stay)"
+                  : mvrInstancing ? "on: multi-view rendering by instancing (SMVR, Sim-QVFR's own)"
+                                  : "on: NVIDIA's multi-view rendering (MVR)");
     return mvrReady;
 }
 
@@ -8186,7 +8240,8 @@ ID3D11VertexShader* mvr_twin(ID3D11VertexShader* vs) {
         ++mvrNoCode;
         return nullptr;
     }
-    const uint64_t h = hash_words(code.data(), static_cast<unsigned>(code.size() & ~size_t{3}), 0x4d56523ull);
+    const uint64_t h = hash_words(code.data(), static_cast<unsigned>(code.size() & ~size_t{3}),
+                                  mvrInstancing ? 0x534d5652ull : 0x4d56523ull);
     if (const auto c = mvrTwinByCode.find(h); c != mvrTwinByCode.end()) {
         slot = c->second;
         if (slot) {  // the converted code too (the probe)
@@ -8197,6 +8252,25 @@ ID3D11VertexShader* mvr_twin(ID3D11VertexShader* vs) {
             mvrTwinCode[vs] = sv2.bytecode;
             mvrTwinInfo[vs] = twin_info(sv2, 0);
         }
+        return slot.Get();
+    }
+    if (mvrInstancing) {  // Sim-QVFR's own: the instanced twin, made by D3D11
+        simqvfr::dxbc::InstancedViewOptions io;
+        io.remapByInstance = true;
+        const simqvfr::dxbc::InstancedView iv = simqvfr::dxbc::add_instanced_view(code.data(), code.size(), io);
+        ComPtr<ID3D11VertexShader> twin;
+        if (iv.bytecode.empty() || !originalCreateVs ||
+            FAILED(originalCreateVs(device.Get(), iv.bytecode.data(), iv.bytecode.size(), nullptr,
+                                    reinterpret_cast<void**>(twin.GetAddressOf())))) {
+            ++mvrRefused;
+            static unsigned loggedI = 0;
+            if (loggedI++ < 6)
+                simqvfr::logf("acc api focus: SMVR: a vertex shader's instanced twin not made: %s",
+                              iv.error.empty() ? "D3D11 refused it" : iv.error.c_str());
+            twin.Reset();
+        }
+        mvrTwinByCode[h] = twin;
+        slot = twin;
         return slot.Get();
     }
     simqvfr::dxbc::SecondViewOptions o;
@@ -8219,6 +8293,42 @@ ID3D11VertexShader* mvr_twin(ID3D11VertexShader* vs) {
     mvrTwinInfo[vs] = twin_info(sv, status);
     slot = twin;
     return slot.Get();
+}
+
+// SMVR: the bound input layout's twin with every per-instance step rate doubled (each pair of instances the game's
+// one). Returns false when the layout has per-instance data and no twin can be made (made before the session: its
+// elements unknown): that draw stays the redraws'. `twin` null: the game's layout serves as is.
+bool smvr_layout(ID3D11InputLayout* layout, ID3D11InputLayout** twin) {
+    *twin = nullptr;
+    if (!layout)
+        return true;
+    if (const auto it = smvrLayoutTwin.find(layout); it != smvrLayoutTwin.end()) {
+        *twin = it->second.twin.Get();
+        return it->second.ok;
+    }
+    KeptLayout k;
+    {
+        std::lock_guard guard(shaderMutex);
+        if (const auto it = layoutsKept.find(layout); it != layoutsKept.end())
+            k = it->second;
+    }
+    SmvrLayout& slot = smvrLayoutTwin[layout];
+    if (k.elements.empty())
+        return slot.ok = false;  // unknown (made before the session): a per-instance stream may be in it
+    if (!k.perInstance)
+        return slot.ok = true;
+    std::vector<D3D11_INPUT_ELEMENT_DESC> el = k.elements;
+    for (size_t i = 0; i < el.size(); ++i) {
+        el[i].SemanticName = k.names[i].c_str();
+        if (el[i].InputSlotClass == D3D11_INPUT_PER_INSTANCE_DATA)
+            el[i].InstanceDataStepRate *= 2;
+    }
+    if (originalCreateLayout && SUCCEEDED(originalCreateLayout(device.Get(), el.data(), static_cast<UINT>(el.size()),
+                                                               k.signature.data(), k.signature.size(), &slot.twin)))
+        ++smvrLayoutTwins;
+    slot.ok = slot.twin != nullptr;
+    *twin = slot.twin.Get();
+    return slot.ok;
 }
 
 // The room: the focus pair beside the cut eye pair (aligned to 16 pixels).
@@ -9644,6 +9754,15 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
             vs.Reset();
         }
         ID3D11VertexShader* twin = vs ? mvr_twin(vs.Get()) : nullptr;
+        ComPtr<ID3D11InputLayout> gameLayout;
+        ID3D11InputLayout* layoutTwin = nullptr;
+        if (twin && mvrInstancing) {
+            context->IAGetInputLayout(&gameLayout);
+            if (!smvr_layout(gameLayout.Get(), &layoutTwin)) {  // per-instance data we can't double: the redraws'
+                ++smvrNoLayout;
+                twin = nullptr;
+            }
+        }
         ID3D11Buffer* variantCb = nullptr;
         if (twin && room_fits()) {
             mvr_remap_update();
@@ -9673,7 +9792,16 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
             context->VSSetShader(twin, nullptr, 0);
             ID3D11Buffer* rcb = variantCb ? variantCb : mvrRemapCb.Get();
             context->VSSetConstantBuffers(13, 1, &rcb);
-            simqvfr::nvapi::set_two_views(context, true);
+            if (mvrInstancing) {
+                f.smvr = true;
+                if (layoutTwin) {
+                    f.smvrLayout = gameLayout;
+                    f.smvrLayoutSet = true;
+                    context->IASetInputLayout(layoutTwin);
+                }
+            } else {
+                simqvfr::nvapi::set_two_views(context, true);
+            }
             D3D11_VIEWPORT two[3] = {cv[0], cv[0], cv[0]};
             two[1].TopLeftX = static_cast<float>(mvr_room_x());
             two[1].TopLeftY = 0;
@@ -9774,7 +9902,15 @@ void restore_cut_bound(ID3D11DeviceContext* context) {
             context1->PSSetShaderResources(static_cast<UINT>(i), 1, &gb.psSrv[i]);
     f.fogSrvSlots = 0;
     if (f.mvr) {
-        simqvfr::nvapi::set_two_views(context, false);
+        if (f.smvr) {
+            if (f.smvrLayoutSet)
+                context->IASetInputLayout(f.smvrLayout.Get());
+            f.smvr = false;
+            f.smvrLayoutSet = false;
+            f.smvrLayout.Reset();
+        } else {
+            simqvfr::nvapi::set_two_views(context, false);
+        }
         context->VSSetShader(f.mvrVs.Get(), nullptr, 0);
         ID3D11Buffer* none = nullptr;
         context->VSSetConstantBuffers(13, 1, &none);
@@ -9785,6 +9921,21 @@ void restore_cut_bound(ID3D11DeviceContext* context) {
         f.mvrRsSet = false;
         f.mvrRs.Reset();
     }
+}
+
+// SMVR: a two-eye draw cut for its focus views is drawn with twice its instances (each the game's own, its view the
+// instance's lowest bit); the game's call isn't passed on.
+bool on_draw_replace(ID3D11DeviceContext* context, hooks::Entry entry, const hooks::DrawCall& call) {
+    if (!fastCut.active || !fastCut.smvr)
+        return false;
+    if (entry == hooks::kDrawIndexedInstanced)
+        context->DrawIndexedInstanced(call.count, call.instances * 2, call.start, call.baseVertex, call.startInstance);
+    else if (entry == hooks::kDrawInstanced)
+        context->DrawInstanced(call.count, call.instances * 2, call.start, call.startInstance);
+    else
+        return false;  // (not reached: two-eye draws are instanced)
+    ++smvrDraws;
+    return true;
 }
 
 void on_draw_before(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT instances) {
@@ -10214,7 +10365,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     const bool pairPassDraw = call.instances >= 2 && gbDsv && (gbRtCount == 0 || gbRtCount >= 3);
     if (mvrActive && !pairPassDraw)
         room_to_twins();  // MVR's passes are over (for now): the focus views' work reads the twins from here
-    if (thisMvr && dumpNow) {
+    if (thisMvr && dumpNow && !mvrInstancing) {  // (the probes are NVAPI's)
         mvr_probe(context, call);
         ComPtr<ID3D11VertexShader> gvs;
         context->VSGetShader(&gvs, nullptr, nullptr);
@@ -11161,6 +11312,7 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     c.gpuGame = GetPrivateProfileIntW(L"experiment", L"acc_api_gpu_game", 0, ini) != 0;
     cutFogOn = GetPrivateProfileIntW(L"experiment", L"acc_cut_fog", 1, ini) != 0;
     mvrOn = GetPrivateProfileIntW(L"experiment", L"acc_mvr", 0, ini) != 0;
+    mvrForceSoftware = GetPrivateProfileIntW(L"experiment", L"acc_mvr_software", 0, ini) != 0;
     if (mvrOn)
         c.shaders = true;  // the vertex shaders' code kept at creation (their twins)
     c.gateImages = GetPrivateProfileIntW(L"experiment", L"acc_api_gate_images", 0, ini) != 0;
@@ -11196,6 +11348,7 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
     o.update = &on_update;
     o.draw_call_after = &on_draw_call;
     o.draw = &on_draw_before;
+    o.draw_replace = &on_draw_replace;
     o.draw_after = &on_draw_after_cut;
     o.dispatch_replace = &on_dispatch_cut;
     o.dispatch_after = &on_dispatch_after_cut;
@@ -11410,6 +11563,11 @@ void api_focus_frame_end() {
                           "twin (%llu shaders without code, %llu refused); left to the room's redraws: %llu tessellated, %llu "
                           "with a geometry shader", mvrDraws, mvrDraws / std::max<double>(1, windowFrames),
                           mvrNoTwin, mvrNoCode, mvrRefused, mvrTessellated, mvrGeometry);
+        if (mvrOn && mvrInstancing)
+            simqvfr::logf("acc api focus: SMVR (instancing): %llu draws doubled; %llu left to the redraws (an input layout "
+                          "with per-instance data made before the session), %llu layout twins made",
+                          smvrDraws, smvrNoLayout, smvrLayoutTwins);
+        smvrDraws = smvrNoLayout = 0;
         mvrTessellated = mvrGeometry = 0;
         if (bboxDraws)
             simqvfr::logf("acc api focus: MVR raster probe: %u draws replayed, %u with view 1 misplaced", bboxDraws, bboxUnzoomed);

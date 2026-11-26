@@ -64,7 +64,7 @@ void md5_block(uint32_t (&s)[4], const uint8_t* block) {
 
 enum : uint32_t {
     kOpLd = 45, kOpDclResource = 88,
-    kOpAnd = 1, kOpDiv = 14, kOpGe = 29, kOpLt = 49, kOpMad = 50, kOpCustomData = 53, kOpMov = 54, kOpMovc = 55, kOpMul = 56,
+    kOpAnd = 1, kOpIAdd = 30, kOpDiv = 14, kOpGe = 29, kOpLt = 49, kOpMad = 50, kOpCustomData = 53, kOpMov = 54, kOpMovc = 55, kOpMul = 56,
     kOpRet = 62, kOpRetc = 63, kOpSample = 69, kOpSampleC = 70, kOpSampleCLz = 71, kOpSampleL = 72, kOpSampleD = 73,
     kOpSampleB = 74, kOpUshr = 85, kOpDclConstantBuffer = 89, kOpDclIndexRange = 91, kOpDclInput = 95,
     kOpDclInputSgv = 96, kOpDclInputSiv = 97, kOpDclInputPs = 98, kOpDclInputPsSgv = 99, kOpDclInputPsSiv = 100,
@@ -777,6 +777,8 @@ InstancedView add_instanced_view(const uint8_t* data, size_t size, const Instanc
         return r;
     }
     const uint32_t tempT = temps, tempU = temps + 1, tempI = temps + 2;  // the position; its remap; instance and view
+    const uint32_t tempV = temps + 3;  // remapByInstance: the eye's remap
+    const uint32_t newTemps = options.remapByInstance ? 4u : 3u;
 
     // The new declarations.
     std::vector<uint32_t> inputDcl;
@@ -786,7 +788,8 @@ InstancedView add_instanced_view(const uint8_t* data, size_t size, const Instanc
     const std::vector<uint32_t> outputDcl = {instruction(kOpDclOutputSiv, 4), operand(2, 0, 0x1, kOutput, 1),
                                              r.viewportRegister, kNameViewportArrayIndex};
     const std::vector<uint32_t> cbDcl = {instruction(kOpDclConstantBuffer, 4),
-                                         operand(2, 1, swizzle(0, 1, 2, 3), kConstantBuffer, 2), options.cbSlot, 1};
+                                         operand(2, 1, swizzle(0, 1, 2, 3), kConstantBuffer, 2), options.cbSlot,
+                                         options.remapByInstance ? 2u : 1u};
     // At the start: I.x = instance >> 1 (the game's own instance), I.y = instance & 1 (the view).
     std::vector<uint32_t> prologue;
     const auto instance_and_one = [&] {
@@ -800,17 +803,46 @@ InstancedView add_instanced_view(const uint8_t* data, size_t size, const Instanc
     prologue.push_back(instruction(kOpAnd, 7));
     dst(prologue, kTemp, tempI, 0x2);
     instance_and_one();
+    if (options.remapByInstance) {
+        // The game's own instanced stereo: its eye = its instance & 1. I.z = eye; V = eye ? cb[1] : cb[0];
+        // I.w = 1 + eye (view 1's viewport), then I.w = view ? I.w : 0.
+        prologue.push_back(instruction(kOpAnd, 7));
+        dst(prologue, kTemp, tempI, 0x4);
+        src_temp(prologue, tempI, swizzle(0, 0, 0, 0));
+        prologue.insert(prologue.end(), {operand(1, 0, 0, kImm32, 0), 1u});
+        prologue.push_back(instruction(kOpMovc, 11));
+        dst(prologue, kTemp, tempV, 0xf);
+        src_temp(prologue, tempI, swizzle(2, 2, 2, 2));
+        src_cb(prologue, options.cbSlot, 1, swizzle(0, 1, 2, 3));
+        src_cb(prologue, options.cbSlot, 0, swizzle(0, 1, 2, 3));
+        prologue.push_back(instruction(kOpIAdd, 7));
+        dst(prologue, kTemp, tempI, 0x8);
+        src_temp(prologue, tempI, swizzle(2, 2, 2, 2));
+        prologue.insert(prologue.end(), {operand(1, 0, 0, kImm32, 0), 1u});
+        prologue.push_back(instruction(kOpMovc, 9));
+        dst(prologue, kTemp, tempI, 0x8);
+        src_temp(prologue, tempI, swizzle(1, 1, 1, 1));
+        src_temp(prologue, tempI, swizzle(3, 3, 3, 3));
+        prologue.insert(prologue.end(), {operand(1, 0, 0, kImm32, 0), 0u});
+    }
     // Before each ret: U.xy = T.ww * (b, d); U.xy = T.xy * (a, c) + U.xy; U.zw = T.zw; position = view ? U : T;
     // viewport index = view.
     std::vector<uint32_t> epilogue;
-    epilogue.push_back(instruction(kOpMul, 8));
+    const auto remap_src = [&](uint32_t swz) {
+        if (options.remapByInstance)
+            src_temp(epilogue, tempV, swz);
+        else
+            src_cb(epilogue, options.cbSlot, 0, swz);
+    };
+    const uint32_t byV = options.remapByInstance ? 1u : 0u;
+    epilogue.push_back(instruction(kOpMul, 8 - byV));
     dst(epilogue, kTemp, tempU, 0x3);
     src_temp(epilogue, tempT, swizzle(3, 3, 3, 3));
-    src_cb(epilogue, options.cbSlot, 0, swizzle(1, 3, 1, 1));
-    epilogue.push_back(instruction(kOpMad, 10));
+    remap_src(swizzle(1, 3, 1, 1));
+    epilogue.push_back(instruction(kOpMad, 10 - byV));
     dst(epilogue, kTemp, tempU, 0x3);
     src_temp(epilogue, tempT, swizzle(0, 1, 0, 0));
-    src_cb(epilogue, options.cbSlot, 0, swizzle(0, 2, 0, 0));
+    remap_src(swizzle(0, 2, 0, 0));
     src_temp(epilogue, tempU, swizzle(0, 1, 0, 0));
     epilogue.push_back(instruction(kOpMov, 5));
     dst(epilogue, kTemp, tempU, 0xc);
@@ -822,7 +854,7 @@ InstancedView add_instanced_view(const uint8_t* data, size_t size, const Instanc
     src_temp(epilogue, tempT, swizzle(0, 1, 2, 3));
     epilogue.push_back(instruction(kOpMov, 5));
     dst(epilogue, kOutput, r.viewportRegister, 0x1);
-    src_temp(epilogue, tempI, swizzle(1, 1, 1, 1));
+    src_temp(epilogue, tempI, options.remapByInstance ? swizzle(3, 3, 3, 3) : swizzle(1, 1, 1, 1));
 
     // Second pass: copy, inserting the declarations, the prologue and the epilogues; the position's writes go to T and
     // the instance's reads come from I.x.
@@ -847,7 +879,7 @@ InstancedView add_instanced_view(const uint8_t* data, size_t size, const Instanc
         if (i == outputsAt2) {
             out.insert(out.end(), outputDcl.begin(), outputDcl.end());
             if (!tempsAt)
-                out.insert(out.end(), {instruction(kOpDclTemps, 2), 3u});
+                out.insert(out.end(), {instruction(kOpDclTemps, 2), newTemps});
         }
         if (i == firstInstruction)
             out.insert(out.end(), prologue.begin(), prologue.end());
@@ -858,7 +890,7 @@ InstancedView add_instanced_view(const uint8_t* data, size_t size, const Instanc
         const size_t start = out.size();
         out.insert(out.end(), tokens + i, tokens + i + n);
         if (i == tempsAt)
-            out[start + 1] = temps + 3;
+            out[start + 1] = temps + newTemps;
         if (!is_declaration(op)) {
             size_t at = operands_at(tokens + i, n);
             if (!at)

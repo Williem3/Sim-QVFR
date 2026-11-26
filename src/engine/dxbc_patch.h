@@ -77,6 +77,10 @@ inline constexpr uint64_t kRequiresViewportIndexFromAnyShader = 0x2000;  // SFI0
 
 struct InstancedViewOptions {
     uint32_t cbSlot = 13;  // the remap's constant buffer: its first vector is (a, b, c, d)
+    // A game whose draws already hold both eyes as instances (UE's instanced stereo, ACC): its eye = its own instance
+    // (SV_InstanceID >> 1) & 1; view 1's remap is the constant buffer's vector [eye] and its viewport 1 + eye (each
+    // focus view its own viewport and scissor, as NVIDIA's twins with SecondViewOptions::maskOdd).
+    bool remapByInstance = false;
 };
 
 struct InstancedView {

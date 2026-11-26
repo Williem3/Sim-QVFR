@@ -526,6 +526,98 @@ void instanced_case(Gpu& g, const char* name, const std::vector<uint8_t>& origin
     check(again.bytecode.empty() && !again.error.empty(), what);
 }
 
+// ACC's instanced stereo under Sim-QVFR's own multi-view: the game's eye = its instance & 1; each instance drawn twice
+// (view = SV_InstanceID & 1, the game's instance = SV_InstanceID >> 1); view 1 takes its eye's remap (cb13[eye]) and
+// viewport 1 + eye (each focus view its own viewport and scissor).
+void instanced_by_eye_case(Gpu& g) {
+    static const char kEyes[] = R"(
+cbuffer C : register(b0) { float4 Shift; };
+struct In { float4 p : POSITION; uint id : SV_InstanceID; };
+float4 main(In i) : SV_Position { return i.p + float4(Shift.x * (float)(i.id & 1), Shift.y * (float)(i.id >> 1), 0, 0); }
+)";
+    const std::vector<uint8_t> original = compile(kEyes, "vs_5_0");
+    dxbc::InstancedViewOptions o;
+    o.remapByInstance = true;
+    const dxbc::InstancedView iv = original.empty() ? dxbc::InstancedView{} : dxbc::add_instanced_view(original.data(), original.size(), o);
+    char what[200];
+    std::snprintf(what, sizeof(what), "instanced by eye: converted%s%s", iv.error.empty() ? "" : ": ", iv.error.c_str());
+    check(!iv.bytecode.empty(), what);
+    if (iv.bytecode.empty())
+        return;
+    check(dxbc::checksum_ok(iv.bytecode.data(), iv.bytecode.size()), "instanced by eye: the container's checksum");
+    const D3D11_SO_DECLARATION_ENTRY decl[] = {{0, "SV_POSITION", 0, 0, 4, 0}, {0, dxbc::kViewportIndexSemantic, 0, 0, 1, 0}};
+    UINT stride = 20;
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11GeometryShader> so;
+    ComPtr<ID3D11InputLayout> layout;
+    const D3D11_INPUT_ELEMENT_DESC element = {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0};
+    if (FAILED(g.device->CreateVertexShader(iv.bytecode.data(), iv.bytecode.size(), nullptr, &vs)) ||
+        FAILED(g.device->CreateGeometryShaderWithStreamOutput(iv.bytecode.data(), iv.bytecode.size(), decl, 2, &stride, 1,
+                                                               D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &so)) ||
+        FAILED(g.device->CreateInputLayout(&element, 1, original.data(), original.size(), &layout))) {
+        check(false, "instanced by eye: created with stream output");
+        return;
+    }
+    const float points[3][4] = {{0.1f, 0.2f, 0.9f, 1}, {-0.7f, 0.4f, 2.5f, 2}, {0.3f, -0.6f, 7.0f, 0.5f}};
+    const float shift[4] = {0.25f, 0.5f, 0, 0};
+    const float remap[8] = {2.5f, -0.5f, 3.0f, 0.75f, 1.5f, 0.25f, 2.0f, -0.125f};  // eye 0's (a, b, c, d), eye 1's
+    constexpr UINT kGameInstances = 4, kInstances = 2 * kGameInstances;
+    ComPtr<ID3D11Buffer> vb, cb, rcb, out, staging;
+    const D3D11_BUFFER_DESC bd = {sizeof(points), D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0};
+    const D3D11_BUFFER_DESC cd = {16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    const D3D11_BUFFER_DESC rd = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    const D3D11_BUFFER_DESC od = {stride * 3 * kInstances, D3D11_USAGE_DEFAULT, D3D11_BIND_STREAM_OUTPUT, 0, 0, 0};
+    const D3D11_BUFFER_DESC sd = {stride * 3 * kInstances, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+    const D3D11_SUBRESOURCE_DATA vi = {points, 0, 0}, ci = {shift, 0, 0}, ri = {remap, 0, 0};
+    if (FAILED(g.device->CreateBuffer(&bd, &vi, &vb)) || FAILED(g.device->CreateBuffer(&cd, &ci, &cb)) ||
+        FAILED(g.device->CreateBuffer(&rd, &ri, &rcb)) || FAILED(g.device->CreateBuffer(&od, nullptr, &out)) ||
+        FAILED(g.device->CreateBuffer(&sd, nullptr, &staging))) {
+        check(false, "instanced by eye: buffers");
+        return;
+    }
+    const UINT vbStride = 16, offset = 0;
+    g.context->IASetInputLayout(layout.Get());
+    g.context->IASetVertexBuffers(0, 1, vb.GetAddressOf(), &vbStride, &offset);
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+    g.context->VSSetShader(vs.Get(), nullptr, 0);
+    g.context->VSSetConstantBuffers(0, 1, cb.GetAddressOf());
+    g.context->VSSetConstantBuffers(13, 1, rcb.GetAddressOf());
+    g.context->GSSetShader(so.Get(), nullptr, 0);
+    g.context->PSSetShader(nullptr, nullptr, 0);
+    g.context->SOSetTargets(1, out.GetAddressOf(), &offset);
+    g.context->DrawInstanced(3, kInstances, 0, 0);
+    ID3D11Buffer* noneBuffer = nullptr;
+    g.context->SOSetTargets(1, &noneBuffer, &offset);
+    g.context->GSSetShader(nullptr, nullptr, 0);
+    g.context->CopyResource(staging.Get(), out.Get());
+    D3D11_MAPPED_SUBRESOURCE map;
+    if (FAILED(g.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) {
+        check(false, "instanced by eye: read back");
+        return;
+    }
+    bool posOk = true, vpOk = true;
+    for (UINT inst = 0; inst < kInstances; ++inst)
+        for (int v = 0; v < 3; ++v) {
+            const auto* row = reinterpret_cast<const uint8_t*>(map.pData) + (inst * 3 + v) * stride;
+            float pos[4];
+            uint32_t vp = 0;
+            std::memcpy(pos, row, 16);
+            std::memcpy(&vp, row + 16, 4);
+            const UINT view = inst & 1, game = inst >> 1, eye = game & 1;
+            const float want0[4] = {points[v][0] + shift[0] * static_cast<float>(eye),
+                                    points[v][1] + shift[1] * static_cast<float>(game >> 1), points[v][2], points[v][3]};
+            const float* r = remap + 4 * eye;
+            const float want1[4] = {r[0] * want0[0] + r[1] * want0[3], r[2] * want0[1] + r[3] * want0[3], want0[2], want0[3]};
+            const float* want = view ? want1 : want0;
+            for (int c = 0; c < 4; ++c)
+                posOk = posOk && close(pos[c], want[c]);
+            vpOk = vpOk && vp == (view ? 1 + eye : 0);
+        }
+    g.context->Unmap(staging.Get(), 0);
+    check(posOk, "instanced by eye: view 0 the game's position (its own instance), view 1 its eye's remap (cb13[eye])");
+    check(vpOk, "instanced by eye: viewport 0 for view 0, 1 + eye for view 1");
+}
+
 void instanced_cases(Gpu& g, const std::vector<uint8_t>& plain, const std::vector<uint8_t>& pixel) {
     char what[200];
     D3D11_FEATURE_DATA_D3D11_OPTIONS3 o3{};
@@ -734,7 +826,7 @@ O main(float4 p : POSITION) { O o; o.pos = p; o.colour = float4(1, 0.5, 0.25, 1)
 // its input signature and pseudo-random vertex and constant data; view 0 must be its own position bit for bit.
 void real_shaders(Gpu& g, const char* folder) {
     namespace fs = std::filesystem;
-    unsigned files = 0, converted = 0, created = 0, matched = 0, skipped = 0;
+    unsigned files = 0, converted = 0, created = 0, matched = 0, skipped = 0, byEyeCreated = 0;
     std::map<std::string, unsigned> refused;
     std::vector<std::string> mismatches;
     uint32_t seed = 12345;
@@ -770,6 +862,17 @@ void real_shaders(Gpu& g, const char* folder) {
                         made ? "" : ", NOT CREATED");
             if (!made)
                 mismatches.push_back(name + ": position remap not created");
+        }
+        {  // ACC's way (the game's own instanced stereo): each eye's remap and viewport by its instance
+            dxbc::InstancedViewOptions byEye;
+            byEye.remapByInstance = true;
+            const dxbc::InstancedView ive = dxbc::add_instanced_view(code.data(), code.size(), byEye);
+            ComPtr<ID3D11VertexShader> made;
+            if (!ive.bytecode.empty() &&
+                SUCCEEDED(g.device->CreateVertexShader(ive.bytecode.data(), ive.bytecode.size(), nullptr, &made)))
+                ++byEyeCreated;
+            else
+                mismatches.push_back(name + ": instanced by eye " + (ive.bytecode.empty() ? ive.error : "not created"));
         }
         const dxbc::InstancedView iv = dxbc::add_instanced_view(code.data(), code.size());
         if (iv.bytecode.empty()) {
@@ -843,6 +946,9 @@ void real_shaders(Gpu& g, const char* folder) {
     for (const std::string& m : mismatches)
         std::printf("     %s\n", m.c_str());
     check(files > 0 && created == converted && matched + skipped == created, what);
+    std::snprintf(what, sizeof(what), "the folder's %u vertex shaders: %u instanced by eye (ACC's instanced stereo) and created",
+                  files, byEyeCreated);
+    check(byEyeCreated == files, what);
 }
 
 // ---- add_focus_mip_bias: a pixel shader's samples biased inside a rectangle ----
@@ -1495,6 +1601,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     check(ps.bytecode.empty() && !ps.error.empty(), "a pixel shader is refused");
 
     instanced_cases(g, plain, pixel);
+    instanced_by_eye_case(g);
     mip_bias_cases(g);
     position_remap_cases(g);
     own_pixel_loads_cases(g);
