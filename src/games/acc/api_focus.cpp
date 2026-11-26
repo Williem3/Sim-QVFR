@@ -3477,6 +3477,10 @@ std::unordered_map<ID3D11Resource*, FocusGrid> focusGrids[2];  // per eye, by th
 ComPtr<ID3D11ComputeShader> gridCs;
 ComPtr<ID3D11Buffer> gridParams;
 unsigned long long gridRemaps = 0;
+// Development A/B (Ctrl+Alt+G): the focus grid made again at every use, not once a frame per eye and buffer (the left
+// focus view's glass reflections, dump 4363: is a grid buffer refilled between our first use and the reflection pass?)
+bool gridEveryUse = false;
+unsigned gridUseLogged = 0;
 LightGrid lastGrid;  // the last grid remapped (tests)
 
 void focus_to_eye_uv(int e, double& sx, double& sy, double& bx, double& by);
@@ -3580,7 +3584,12 @@ ID3D11ShaderResourceView* focus_grid_srv(ID3D11ShaderResourceView* eyeGrid, int 
         }
     }
     const uint64_t now = frame.load(std::memory_order_relaxed);
-    if (fg.frame == now)
+    if (gridUseLogged < 24) {  // which buffer each eye's passes read, in order, the first frames: shared or not
+        ++gridUseLogged;
+        simqvfr::logf("acc api focus: grid use: frame %llu eye %d buffer %p%s", static_cast<unsigned long long>(now), e,
+                      static_cast<void*>(res.Get()), fg.frame == now ? " (made already this frame)" : "");
+    }
+    if (fg.frame == now && !gridEveryUse)
         return fg.srv.Get();
     if (!gridCs) {
         static const char kCs[] = R"(
@@ -11917,6 +11926,20 @@ void api_focus_frame_end() {
                 std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
             }
             leafKeyDown[k] = held;
+        }
+        {  // Ctrl+Alt+G: the focus views' light grid made again at every use (the A/B above gridEveryUse)
+            static bool gDown = false;
+            const bool held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
+                              (GetAsyncKeyState('G') & 0x8000);
+            if (held && !gDown) {
+                gridEveryUse = !gridEveryUse;
+                simqvfr::logf("acc api focus: switch G (frame %llu): the focus views' light grid made again at every use: %s",
+                              static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)),
+                              gridEveryUse ? "ON" : "off");
+                const int tone = gridEveryUse ? 1320 : 440;
+                std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
+            }
+            gDown = held;
         }
         {  // Ctrl+Alt+M: NVIDIA's multi-view rendering on / off (from the next frame): the focus views' A/B
             static bool mDown = false;
