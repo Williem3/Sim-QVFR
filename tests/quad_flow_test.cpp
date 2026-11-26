@@ -495,7 +495,7 @@ int SIM_QVFR_TEST_MAIN() {
     {
         std::string why;
         static std::unique_ptr<mod_api::PluginAdapter> aceMod =
-            mod_api::PluginAdapter::load(&ace::kGame, &ace::mod_entry, why, "ace");
+            mod_api::PluginAdapter::load(&ace::kGame, &ace::mod_entry, why, "ace", true);
         if (!aceMod) {
             std::printf("FAIL ACE's mod table refused: %s\n", why.c_str());
             return 1;

@@ -2,12 +2,20 @@
 // log, ini, hooks and code patches, so a mod shares the process's single copy of each (one log file, one MinHook).
 #pragma once
 
+#include <string>
+
 #include "mod_api.h"
 
 namespace simqvfr::mod_api {
 
 // Lives for the process.
 const SqvfrHost& host_table();
+
+// `host` (a mod's own copy of the host table, which lives for the process) is a first-party mod's: its lookups get
+// Sim-QVFR's first-party extensions (mod_ext.h). Only the core marks a table, before it calls the mod's entry; a copy
+// a mod makes of its table is never a first-party one.
+void mark_first_party(const SqvfrHost* host);
+bool first_party_host(const SqvfrHost* host);
 
 // The ini mods' approvals and settings are in: SIM_QVFR_INI (the launcher sets it), else sim-qvfr.ini beside the core.
 std::wstring mods_ini();

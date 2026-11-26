@@ -6,9 +6,12 @@
 
 #include <d3d11.h>
 
+#include <atomic>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <new>
+#include <set>
 #include <string>
 
 #include "../dev_build.h"
@@ -30,6 +33,7 @@
 #include "../quad/eye_off.h"
 #include "../quad/showcase.h"
 #include "mod.hpp"
+#include "mod_ext.h"
 #include "mod_guard.h"
 
 namespace simqvfr::mod_api {
@@ -64,6 +68,8 @@ const wchar_t* host_captures_dir() {
     return dir.c_str();
 }
 
+// ---- sqvfr.game_code (mod_ext.h): first-party mods only ----
+
 int32_t host_hook(void* target, void* detour, void** original) { return b(hook_function(target, detour, original)); }
 
 int32_t host_unhook(void* target) { return b(unhook_function(target)); }
@@ -87,6 +93,38 @@ int32_t host_vtable_slot_replace(uintptr_t slotRva, uintptr_t expectedRva, const
 }
 
 int32_t host_readable(const void* address, size_t size) { return b(address && readable(address, size)); }
+
+int32_t host_hook_create(void* target, void* detour, void** original) { return hook_create(target, detour, original); }
+int32_t host_hook_enable(void* target) { return hook_enable(target); }
+int32_t host_hook_disable(void* target) { return hook_disable(target); }
+int32_t host_hook_remove(void* target) { return hook_remove(target); }
+int32_t host_hook_queue_enable(void* target) { return hook_queue_enable(target); }
+int32_t host_hook_apply_queued() { return hook_apply_queued(); }
+const char* host_hook_status_name(int32_t status) { return hook_status_name(status); }
+
+const SqvfrExtGameCode& game_code_table() {
+    static const SqvfrExtGameCode t = [] {
+        SqvfrExtGameCode c = sqvfr::sized<SqvfrExtGameCode>();
+        c.hook = host_hook;
+        c.unhook = host_unhook;
+        c.hook_create = host_hook_create;
+        c.hook_enable = host_hook_enable;
+        c.hook_disable = host_hook_disable;
+        c.hook_remove = host_hook_remove;
+        c.hook_queue_enable = host_hook_queue_enable;
+        c.hook_apply_queued = host_hook_apply_queued;
+        c.hook_status_name = host_hook_status_name;
+        c.module_base = host_module_base;
+        c.code_matches = host_code_matches;
+        c.code_write = host_code_write;
+        c.code_redirect = host_code_redirect;
+        c.vtable_slot = host_vtable_slot;
+        c.vtable_slot_replace = host_vtable_slot_replace;
+        c.readable = host_readable;
+        return c;
+    }();
+    return t;
+}
 
 int32_t host_request_game_exit(const char* why) { return request_game_exit(why ? why : "a mod asked"); }
 
@@ -332,14 +370,6 @@ int32_t host_mod_setting(const SqvfrHost* host, const char* key, char* out, uint
 }
 
 
-int32_t host_hook_create(void* target, void* detour, void** original) { return hook_create(target, detour, original); }
-int32_t host_hook_enable(void* target) { return hook_enable(target); }
-int32_t host_hook_disable(void* target) { return hook_disable(target); }
-int32_t host_hook_remove(void* target) { return hook_remove(target); }
-int32_t host_hook_queue_enable(void* target) { return hook_queue_enable(target); }
-int32_t host_hook_apply_queued() { return hook_apply_queued(); }
-const char* host_hook_status_name(int32_t status) { return hook_status_name(status); }
-
 int32_t host_pass_census_installed() { return b(pass_census_installed()); }
 void host_pass_census_barrier() { pass_census_barrier_after_next_dispatch(); }
 void host_pass_census_set_view_columns(const int32_t left[4], const int32_t width[4]) {
@@ -350,7 +380,78 @@ void host_pass_census_set_view_columns(const int32_t left[4], const int32_t widt
 }
 int32_t host_probe_set_observer(const char* name, void (*fn)(void* self)) { return b(name && probe_set_observer(name, fn)); }
 
+// ---- Extensions by name (mod_ext.h) ----
+
+// The first-party mods' host tables (one mod per process; a few for the tests).
+std::atomic<const SqvfrHost*> firstPartyHosts[8] = {};
+
+struct Extension {
+    const char* name;
+    uint32_t version;
+    bool firstPartyOnly;
+    const void* (*table)();
+};
+const Extension kExtensions[] = {
+    {SQVFR_EXT_GAME_CODE, SQVFR_EXT_GAME_CODE_VERSION, true, [] { return static_cast<const void*>(&game_code_table()); }},
+};
+
+// Once per mod and name, so a mod asking every frame doesn't fill the log.
+void log_once(const SqvfrHost* host, const std::string& name, const char* what) {
+    static std::mutex m;
+    static std::set<std::string> said;
+    const std::string mod = host && host->modId && *host->modId ? host->modId
+                            : host && host->gameId && *host->gameId ? host->gameId
+                                                                     : "?";
+    {
+        std::lock_guard<std::mutex> lock(m);
+        if (!said.insert(mod + "/" + name).second)
+            return;
+    }
+    logf("mod: %s asked for %s: %s", mod.c_str(), name.c_str(), what);
+}
+
+const void* host_extension(const SqvfrHost* host, const char* name, uint32_t version) {
+    if (!name)
+        return nullptr;
+    for (const Extension& e : kExtensions) {
+        if (std::strcmp(name, e.name) != 0)
+            continue;
+        if (version != e.version) {
+            log_once(host, std::string(name) + " v" + std::to_string(version),
+                     ("this Sim-QVFR has it at version " + std::to_string(e.version) + " only: none").c_str());
+            return nullptr;
+        }
+        if (e.firstPartyOnly && !first_party_host(host)) {
+            log_once(host, name, "refused: only Sim-QVFR's own mods have it (a community mod works at the API level and "
+                                 "never patches or hooks a game's code)");
+            return nullptr;
+        }
+        return e.table();
+    }
+    log_once(host, std::string(name) + " v" + std::to_string(version), "this Sim-QVFR has no such service: none");
+    return nullptr;
+}
+
 }  // namespace
+
+void mark_first_party(const SqvfrHost* host) {
+    if (!host || first_party_host(host))
+        return;
+    for (auto& slot : firstPartyHosts) {
+        const SqvfrHost* none = nullptr;
+        if (slot.compare_exchange_strong(none, host))
+            return;
+    }
+}
+
+bool first_party_host(const SqvfrHost* host) {
+    if (!host)
+        return false;
+    for (const auto& slot : firstPartyHosts)
+        if (slot.load() == host)
+            return true;
+    return false;
+}
 
 std::wstring mods_ini() {
     wchar_t env[MAX_PATH] = {};
@@ -370,15 +471,6 @@ const SqvfrHost& host_table() {
         h.log = host_log;
         h.ini_path = host_ini_path;
         h.captures_dir = host_captures_dir;
-        h.hook = host_hook;
-        h.unhook = host_unhook;
-        h.module_base = host_module_base;
-        h.code_matches = host_code_matches;
-        h.code_write = host_code_write;
-        h.code_redirect = host_code_redirect;
-        h.vtable_slot = host_vtable_slot;
-        h.vtable_slot_replace = host_vtable_slot_replace;
-        h.readable = host_readable;
         h.request_game_exit = host_request_game_exit;
         h.log_debug_on = host_log_debug_on;
         h.log_dir = host_log_dir;
@@ -411,13 +503,6 @@ const SqvfrHost& host_table() {
         h.car_lighting_bits = host_car_lighting_bits;
         h.modId = "";  // PluginAdapter::load names the mod in its own copy
         h.mod_setting = host_mod_setting;
-        h.hook_create = host_hook_create;
-        h.hook_enable = host_hook_enable;
-        h.hook_disable = host_hook_disable;
-        h.hook_remove = host_hook_remove;
-        h.hook_queue_enable = host_hook_queue_enable;
-        h.hook_apply_queued = host_hook_apply_queued;
-        h.hook_status_name = host_hook_status_name;
         h.pass_census_installed = host_pass_census_installed;
         h.pass_census_barrier_after_next_dispatch = host_pass_census_barrier;
         h.pass_census_set_view_columns = host_pass_census_set_view_columns;
@@ -428,6 +513,7 @@ const SqvfrHost& host_table() {
         h.core_dir = host_core_dir;
         h.d3d11_hooks_retarget = host_d3d11_hooks_retarget;
         h.gpu_load_latest = host_gpu_load_latest;
+        h.extension = host_extension;
         return h;
     }();
     return host;

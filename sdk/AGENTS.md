@@ -45,8 +45,9 @@ The core owns everything that isn't game-specific. A mod supplies only what only
    the whole process), `multi_view_shaders_*` (every vertex shader gets a twin that draws the focus view in the same
    pass) and `nvapi_*` (NVIDIA multi-view). Each eye's pass then also draws its focus view, so the game's CPU cost
    stays the same.
-3. **The game's own code** (`code_*`, `vtable_slot_*`, `hook` on game functions): **only when 1 and 2 can't work,**
-   and only after the maintainer agrees.
+3. **The game's own code: not for a community mod.** Sim-QVFR's services for patching or hooking a game's code are
+   its own mods' alone: a community mod asking for them (`extension("sqvfr.game_code", 1)`) gets null, and the
+   game's log says so. If 1 and 2 truly can't work for your game, raise it with the maintainer.
 
 **Why this order:**
 
@@ -59,7 +60,7 @@ The core owns everything that isn't game-specific. A mod supplies only what only
 
 **Never:**
 
-- write to the game's memory or exe without a hash check (`code_matches` before `code_write`);
+- write to the game's memory or exe, or hook its functions (your own code doing it is no better than the core's);
 - inject into other processes, or load code from outside your mod's folder;
 - disable, bypass or hide from an anti-cheat;
 - put the game's code or data addresses (RVAs), offsets into its memory, or anything about its anti-cheat in public

@@ -41,7 +41,7 @@ std::unique_ptr<PluginAdapter> PluginAdapter::create(const games::GameInfo* game
 }
 
 std::unique_ptr<PluginAdapter> PluginAdapter::load(const games::GameInfo* game, SqvfrModEntry entry,
-                                                   std::string& why, const std::string& modId) {
+                                                   std::string& why, const std::string& modId, bool firstParty) {
     if (!entry) {
         why = "the mod has no entry point";
         return nullptr;
@@ -50,6 +50,8 @@ std::unique_ptr<PluginAdapter> PluginAdapter::load(const games::GameInfo* game, 
     host->gameId = game ? game->id : "";
     // Its own copy of the id, for the process (the table is, a refused mod's too).
     host->modId = modId.empty() ? "" : (new std::string(modId))->c_str();
+    if (firstParty)
+        mark_first_party(host.get());
     // The entry point is the first of the mod's code the core calls: guarded like the rest (mod_guard.h).
     auto guard = std::make_unique<ModGuard>();
     guard->id = !modId.empty() ? modId : std::string(game ? game->id : "?");

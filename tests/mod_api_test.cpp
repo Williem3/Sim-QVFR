@@ -26,6 +26,7 @@
 #include "quad/showcase.h"
 #include "mod_api/adapter_mod.h"
 #include "mod_api/host_services.h"
+#include "mod_api/mod_ext.h"
 #include "mod_api/mod_loader.h"
 #include "mod_api/mod_trust.h"
 #include "sha256_file.h"
@@ -751,7 +752,7 @@ void scs_dll_through_the_loader() {
     const std::wstring path = simqvfr::mod_api::mod_dll_path(L"scs", L"sim-qvfr-scs.dll");
     const GameInfo* games[2] = {&::ats::kGame, &::ets2::kGame};
     for (const GameInfo* game : games) {
-        auto a = simqvfr::mod_api::load_mod_dll(path, game, why);
+        auto a = simqvfr::mod_api::load_mod_dll(path, game, why, "scs", true);
         check(a != nullptr, "the SCS mod DLL loads");
         if (!a) {
             std::printf("  why: %s\n", why.c_str());
@@ -873,10 +874,7 @@ void host_d3d11_hooks_on_warp() {
 void host_table_filled() {
     const SqvfrHost& h = simqvfr::mod_api::host_table();
     check(h.size == sizeof(SqvfrHost) && h.abi == SQVFR_ABI_VERSION, "the host table's header");
-    check(h.log && h.ini_path && h.captures_dir && h.hook && h.unhook && h.module_base && h.code_matches &&
-              h.code_write && h.code_redirect && h.vtable_slot && h.vtable_slot_replace && h.readable &&
-              h.request_game_exit,
-          "every host entry is filled");
+    check(h.log && h.ini_path && h.captures_dir && h.request_game_exit && h.extension, "every host entry is filled");
     check(h.log_debug_on && h.log_dir && h.d3d11_hooks_install && h.d3d11_hooks_rescan && h.d3d11_hooks_uninstall &&
               h.d3d11_hooks_installed && h.d3d11_hooks_bypass && h.multi_view_shaders_install &&
               h.multi_view_shaders_device && h.multi_view_shaders_option && h.multi_view_shaders_frame_end &&
@@ -886,8 +884,7 @@ void host_table_filled() {
               h.hang_watch_on_fire && h.stock_wanted && h.set_stock_active && h.note_scene_frame && h.eye_off &&
               h.car_lighting_bits && h.mod_setting,
           "every appended host entry is filled");
-    check(h.hook_create && h.hook_enable && h.hook_disable && h.hook_remove && h.hook_queue_enable &&
-              h.hook_apply_queued && h.hook_status_name && h.pass_census_installed &&
+    check(h.pass_census_installed &&
               h.pass_census_barrier_after_next_dispatch && h.pass_census_set_view_columns && h.probe_set_observer,
           "the D3D12 mods' host entries are filled");
     check(h.frame_part_add && h.d3d11_capture_armed && h.multi_view_shaders_count && h.core_dir,
@@ -900,7 +897,6 @@ void host_table_filled() {
     }
     check(h.multi_view_shaders_count(SQVFR_MVS_COUNT_USABLE) == 0 && h.multi_view_shaders_count(99) == 0,
           "the multi-view shader service's counts (not installed: none; an unknown one: 0)");
-    check(std::strcmp(h.hook_status_name(0), "MH_OK") == 0, "hook statuses are MinHook's");
     // The shared switches are the core's one copy.
     simqvfr::set_stock_wanted(true);
     check(h.stock_wanted() == 1, "stock_wanted through the host is the core's");
@@ -920,10 +916,39 @@ void host_table_filled() {
     h.d3d11_hooks_bypass(0);
     h.d3d11_hooks_bypass(0);
     check(h.d3d11_hooks_installed() == 0, "no D3D11 hooks without an install");
-    check(h.ini_path() != nullptr && h.module_base() != 0, "host entries answer");
-    int local = 0;
-    check(h.readable(&local, sizeof(local)) == 1 && h.readable(nullptr, 4) == 0, "readable");
+    check(h.ini_path() != nullptr, "host entries answer");
     h.log(SQVFR_LOG_INFO, "mod_api_test: a line through the host table");
+}
+
+// The patching services (mod_ext.h sqvfr.game_code) only for a table the core marked first-party: a community mod's
+// table, or a copy a mod made of a first-party one, gets null; a name or version the core hasn't, null too.
+void game_code_first_party_only() {
+    using simqvfr::mod_api::first_party_host;
+    using simqvfr::mod_api::mark_first_party;
+    static SqvfrHost community = simqvfr::mod_api::host_table();
+    community.modId = "community";
+    check(!first_party_host(&community) &&
+              !community.extension(&community, SQVFR_EXT_GAME_CODE, SQVFR_EXT_GAME_CODE_VERSION),
+          "a community mod gets no game-code services");
+    static SqvfrHost own = simqvfr::mod_api::host_table();
+    own.modId = "own";
+    mark_first_party(&own);
+    const auto* code =
+        static_cast<const SqvfrExtGameCode*>(own.extension(&own, SQVFR_EXT_GAME_CODE, SQVFR_EXT_GAME_CODE_VERSION));
+    check(code && code->size == sizeof(SqvfrExtGameCode) && code->hook && code->code_write && code->vtable_slot &&
+              code->hook_create && code->readable,
+          "a first-party mod gets them");
+    if (code) {
+        check(code->module_base() != 0 && std::strcmp(code->hook_status_name(0), "MH_OK") == 0, "they answer");
+        int local = 0;
+        check(code->readable(&local, sizeof(local)) == 1 && code->readable(nullptr, 4) == 0, "readable");
+    }
+    SqvfrHost forged = own;  // a mod's own copy of a first-party table
+    check(!forged.extension(&forged, SQVFR_EXT_GAME_CODE, SQVFR_EXT_GAME_CODE_VERSION),
+          "a copy of a first-party table isn't first-party");
+    check(!own.extension(&own, SQVFR_EXT_GAME_CODE, SQVFR_EXT_GAME_CODE_VERSION + 1) &&
+              !own.extension(&own, "sqvfr.nothing", 1) && !own.extension(&own, nullptr, 1),
+          "another version, an unknown name: none");
 }
 
 // The SDK's example mod (sdk/examples/hello), built by sdk/cmake/SqvfrMod.cmake: it loads through the loader under its
@@ -1378,6 +1403,7 @@ int SIM_QVFR_TEST_MAIN() {
     scs_dll_through_the_loader();
     host_d3d11_hooks_on_warp();
     host_table_filled();
+    game_code_first_party_only();
     mod_reads_its_settings();
     sdk_example_loads();
     mod_adds_a_game();

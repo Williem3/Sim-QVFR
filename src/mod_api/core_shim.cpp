@@ -28,6 +28,7 @@
 #include "../quad/eye_off.h"
 #include "../quad/showcase.h"
 #include "core_shim.h"
+#include "mod_ext.h"
 
 namespace {
 
@@ -41,6 +42,18 @@ template <class Fn> Fn entry(Fn SqvfrHost::* field) {
         static_cast<std::size_t>(reinterpret_cast<const char*>(&(host->*field)) - reinterpret_cast<const char*>(host));
     return offset + sizeof(Fn) <= host->size ? host->*field : nullptr;
 }
+
+// The first-party patching services (mod_ext.h sqvfr.game_code), asked for once, when first used.
+const SqvfrExtGameCode* game_code() {
+    static const SqvfrExtGameCode* code = [] {
+        auto fn = entry(&SqvfrHost::extension);
+        const auto* t = fn ? static_cast<const SqvfrExtGameCode*>(fn(host, SQVFR_EXT_GAME_CODE, SQVFR_EXT_GAME_CODE_VERSION))
+                           : nullptr;
+        return t && t->size >= sizeof(SqvfrExtGameCode) ? t : nullptr;
+    }();
+    return code;
+}
+#define SQVFR_CODE(field, fallback, ...) (game_code() ? game_code()->field(__VA_ARGS__) : (fallback))
 
 #define SQVFR_CALL(field, fallback, ...) \
     (entry(&SqvfrHost::field) ? entry(&SqvfrHost::field)(__VA_ARGS__) : (fallback))
@@ -339,36 +352,36 @@ MvrBackend mvr_probe_backend() {
 
 namespace simqvfr {
 
-std::uintptr_t module_base() { return SQVFR_CALL(module_base, 0); }
+std::uintptr_t module_base() { return SQVFR_CODE(module_base, 0); }
 bool code_matches(std::uintptr_t rva, const std::uint8_t* anchor, std::size_t size) {
-    return SQVFR_CALL(code_matches, 0, rva, anchor, size) != 0;
+    return SQVFR_CODE(code_matches, 0, rva, anchor, size) != 0;
 }
 bool code_write(std::uintptr_t rva, const void* bytes, std::size_t size) {
-    return SQVFR_CALL(code_write, 0, rva, bytes, size) != 0;
+    return SQVFR_CODE(code_write, 0, rva, bytes, size) != 0;
 }
 bool code_redirect(std::uintptr_t rva, const std::uint8_t* anchor, std::size_t size, const std::uint8_t* stub,
                    std::size_t stubSize) {
-    return SQVFR_CALL(code_redirect, 0, rva, anchor, size, stub, stubSize) != 0;
+    return SQVFR_CODE(code_redirect, 0, rva, anchor, size, stub, stubSize) != 0;
 }
-std::uintptr_t vtable_slot(std::uintptr_t slotRva) { return SQVFR_CALL(vtable_slot, 0, slotRva); }
+std::uintptr_t vtable_slot(std::uintptr_t slotRva) { return SQVFR_CODE(vtable_slot, 0, slotRva); }
 bool vtable_slot_replace(std::uintptr_t slotRva, std::uintptr_t expectedRva, const void* replacement) {
-    return SQVFR_CALL(vtable_slot_replace, 0, slotRva, expectedRva, replacement) != 0;
+    return SQVFR_CODE(vtable_slot_replace, 0, slotRva, expectedRva, replacement) != 0;
 }
-bool readable(const void* address, std::size_t size) { return SQVFR_CALL(readable, 0, address, size) != 0; }
-bool hook_function(void* target, void* detour, void** original) { return SQVFR_CALL(hook, 0, target, detour, original) != 0; }
-bool unhook_function(void* target) { return SQVFR_CALL(unhook, 0, target) != 0; }
+bool readable(const void* address, std::size_t size) { return SQVFR_CODE(readable, 0, address, size) != 0; }
+bool hook_function(void* target, void* detour, void** original) { return SQVFR_CODE(hook, 0, target, detour, original) != 0; }
+bool unhook_function(void* target) { return SQVFR_CODE(unhook, 0, target) != 0; }
 // MinHook's own "not initialized" when the core can't be reached.
 constexpr int kHookUnreached = 2;
-bool minhook_ready(const char*, const char*) { return entry(&SqvfrHost::hook_create) != nullptr; }
+bool minhook_ready(const char*, const char*) { return game_code() != nullptr; }
 int hook_create(void* target, void* detour, void** original) {
-    return SQVFR_CALL(hook_create, kHookUnreached, target, detour, original);
+    return SQVFR_CODE(hook_create, kHookUnreached, target, detour, original);
 }
-int hook_enable(void* target) { return SQVFR_CALL(hook_enable, kHookUnreached, target); }
-int hook_disable(void* target) { return SQVFR_CALL(hook_disable, kHookUnreached, target); }
-int hook_remove(void* target) { return SQVFR_CALL(hook_remove, kHookUnreached, target); }
-int hook_queue_enable(void* target) { return SQVFR_CALL(hook_queue_enable, kHookUnreached, target); }
-int hook_apply_queued() { return SQVFR_CALL(hook_apply_queued, kHookUnreached); }
-const char* hook_status_name(int status) { return SQVFR_CALL(hook_status_name, "MH_ERROR_NOT_INITIALIZED", status); }
+int hook_enable(void* target) { return SQVFR_CODE(hook_enable, kHookUnreached, target); }
+int hook_disable(void* target) { return SQVFR_CODE(hook_disable, kHookUnreached, target); }
+int hook_remove(void* target) { return SQVFR_CODE(hook_remove, kHookUnreached, target); }
+int hook_queue_enable(void* target) { return SQVFR_CODE(hook_queue_enable, kHookUnreached, target); }
+int hook_apply_queued() { return SQVFR_CODE(hook_apply_queued, kHookUnreached); }
+const char* hook_status_name(int status) { return SQVFR_CODE(hook_status_name, "MH_ERROR_NOT_INITIALIZED", status); }
 
 }  // namespace simqvfr
 

@@ -22,9 +22,10 @@ public:
     // Null, with the reason in `why`, when table_problem refuses the table.
     static std::unique_ptr<PluginAdapter> create(const games::GameInfo* game, const SqvfrMod* mod, std::string& why);
     // Calls `entry` with the core's host table (host_services.h) naming `game`, then create. The adapter keeps that
-    // table for the mod (a refused mod's is kept too: it may hold on to it).
+    // table for the mod (a refused mod's is kept too: it may hold on to it). `firstParty`: one of Sim-QVFR's own mods
+    // (built in, or a file the trust check took for the package's): its table gets the first-party extensions.
     static std::unique_ptr<PluginAdapter> load(const games::GameInfo* game, SqvfrModEntry entry, std::string& why,
-                                               const std::string& modId = {});
+                                               const std::string& modId = {}, bool firstParty = false);
 
     // The host table's callbacks stop naming its guard (mod_guard.h current_guard) once it is gone.
     ~PluginAdapter() override;

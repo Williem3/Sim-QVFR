@@ -54,7 +54,7 @@ namespace {
 // the game known by its identity alone (the layer only logs there), saying why. Built in: the entry is in the core.
 [[maybe_unused]] GameAdapter& through_mod(const GameInfo* game, SqvfrModEntry entry) {
     std::string why;
-    if (std::unique_ptr<mod_api::PluginAdapter> mod = mod_api::PluginAdapter::load(game, entry, why))
+    if (std::unique_ptr<mod_api::PluginAdapter> mod = mod_api::PluginAdapter::load(game, entry, why, {}, true))
         return *mod.release();
     logf("game: %ls's mod refused (%s): Sim-QVFR only logs in this launch.", game->name, why.c_str());
     return *new IdentityAdapter(game);

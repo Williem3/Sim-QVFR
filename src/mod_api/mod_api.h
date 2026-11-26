@@ -5,7 +5,7 @@
  * runtime library talks to any core of the same ABI. Two tables cross the boundary, each starting with its own size
  * and the ABI version it was built against:
  *
- *   SqvfrHost  core -> mod: the services a mod may use (log, its ini, hooks, code patches)
+ *   SqvfrHost  core -> mod: the services a mod may use (log, its ini and settings, the D3D11 hooks)
  *   SqvfrMod   mod -> core: what the core asks of a game (src/games/adapter.h GameAdapter, entry for entry)
  *
  * The one export of a mod DLL is sqvfr_mod_entry (SqvfrModEntry): the core calls it once, with its host table, and the
@@ -336,23 +336,6 @@ typedef struct SqvfrHost {
     /* The folder for the game's captures (diagnostic images); never null. */
     const wchar_t* (*captures_dir)(void);
 
-    /* Function hooks, shared with the core's (one hook library per process): `detour` replaces `target`, and
-     * `*original` receives the trampoline that calls the target as it was. 1 on success (also when the target was
-     * already hooked by this caller). */
-    int32_t (*hook)(void* target, void* detour, void** original);
-    /* Turns a hook from `hook` off again (the detour stays allocated: a thread may still be inside it). */
-    int32_t (*unhook)(void* target);
-
-    /* Code patches on the game's exe (engine/code_patch.h), by RVA from its base. */
-    uintptr_t (*module_base)(void);
-    int32_t (*code_matches)(uintptr_t rva, const uint8_t* anchor, size_t size);
-    int32_t (*code_write)(uintptr_t rva, const void* bytes, size_t size);
-    int32_t (*code_redirect)(uintptr_t rva, const uint8_t* anchor, size_t size, const uint8_t* stub, size_t stubSize);
-    uintptr_t (*vtable_slot)(uintptr_t slotRva);
-    int32_t (*vtable_slot_replace)(uintptr_t slotRva, uintptr_t expectedRva, const void* replacement);
-    /* `size` bytes at `address` are committed and readable. */
-    int32_t (*readable)(const void* address, size_t size);
-
     /* Asks the game to close as its window's close button does (diagnostic runs); how many windows were asked. */
     int32_t (*request_game_exit)(const char* why);
 
@@ -416,15 +399,6 @@ typedef struct SqvfrHost {
      * table. sqvfr::setting (mod.hpp) wraps it. */
     int32_t (*mod_setting)(const struct SqvfrHost* host, const char* key, char* out, uint32_t size);
     /* ---- Appended for game mods drawing at the D3D12 level (ACE's) ---- */
-    /* The core's MinHook in its own steps, for hooks made first and turned on together (engine/code_patch.h
-     * hook_create ... hook_apply_queued). Each answers MinHook's status, 0 when done. */
-    int32_t (*hook_create)(void* target, void* detour, void** original);
-    int32_t (*hook_enable)(void* target);
-    int32_t (*hook_disable)(void* target);
-    int32_t (*hook_remove)(void* target);
-    int32_t (*hook_queue_enable)(void* target);
-    int32_t (*hook_apply_queued)(void);
-    const char* (*hook_status_name)(int32_t status);
     /* The core's D3D12 pass census (probe/pass_census.h): whether it runs, a barrier after the next dispatch, and the
      * four views' columns (left edge and width each). */
     int32_t (*pass_census_installed)(void);
@@ -447,6 +421,12 @@ typedef struct SqvfrHost {
     int32_t (*d3d11_hooks_retarget)(void* context);
     /* probe/gpu_load.h gpu_load_latest: the last sample of the GPU's load (`out` an out struct). 0: none (`out` cleared). */
     int32_t (*gpu_load_latest)(SqvfrGpuLoad* out);
+
+    /* A service of the core's by name, at exactly `version` (a table that starts with its own size), or null when the
+     * core has none by that name and version. `host` is this table. Sim-QVFR's own mods find services here that are
+     * no promise to community mods (src/mod_api/mod_ext.h, not in the SDK); some are theirs alone, among them every
+     * way to patch or hook a game's code: a community mod asking for one gets null, and the game's log says so. */
+    const void* (*extension)(const struct SqvfrHost* host, const char* name, uint32_t version);
 } SqvfrHost;
 
 /* ---- mod -> core ---- */
