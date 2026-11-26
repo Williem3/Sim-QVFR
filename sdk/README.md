@@ -7,8 +7,8 @@ so the core can give it quad-view foveated rendering (QVFR) and everything built
 fill in for each feature. It is written for coding agents and people alike. This README is the workflow, start to
 finish.
 
-> The mod manager is on Sim-QVFR's **nightly** channel. The ABI (version 1) can still grow, so rebuild your mod when a
-> nightly's notes say it changed.
+> The mod manager is on Sim-QVFR's **nightly** channel. Its ABI, version 1, is frozen: a mod you build now keeps loading
+> in later Sim-QVFR builds. New services are only ever added at the end; rebuild to use them.
 
 ## What's here
 

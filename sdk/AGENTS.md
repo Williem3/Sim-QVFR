@@ -173,7 +173,11 @@ The less your mod does, the more of this works without extra code. The order to 
   record, the settings). Set it when you fill one (`sqvfr::sized<T>()`), read one only as far as its `size` covers
   (`sqvfr::read_sized`), and write into one the core hands you only as far as its `size` (`sqvfr::write_sized`).
   `mod.hpp`'s methods already hand you whole structs of your own build.
-- **ABI 1 is not frozen yet** while the mod manager is on the nightly channel. Expect appends.
+- **ABI 1 is frozen** (2026-11-25). What's in `mod_api.h` stays as it is: entries and fields only ever appended, none
+  removed, moved or given a new meaning (the rule is at the top of `mod_api.h`). A mod built against ABI 1 keeps
+  loading in every later Sim-QVFR that has ABI 1; a newer core's appends are there for you once you rebuild.
+- **One mod per game, one game per process.** The callbacks you give the host (D3D11 observers, the hang watch) are
+  the one mod's.
 - **Threads:** table entries are called on the game's threads (frame end, the render thread). Don't block in them.
   Anything that observes D3D11 calls runs on the game's thread before its call goes on, and must not call the hooked
   functions itself.

@@ -1,4 +1,4 @@
-// The C++ side of a game mod (mod_api.h), header-only: derive from sqvfr::Mod, override what the game does, and
+// The C++ side of a game mod (mod_api.h, ABI 1, frozen), header-only: derive from sqvfr::Mod, override what the game does, and
 // export the table sqvfr::mod_table builds. Every method's default is GameAdapter's (src/games/adapter.h): a query
 // answers kDefault (the core decides), everything else does nothing. Nothing here crosses the DLL boundary but the
 // C table, so a mod may use any compiler and runtime library.

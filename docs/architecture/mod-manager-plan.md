@@ -79,9 +79,9 @@ against the SDK. The stable releases (1.2.x and on) don't change.
   - **What a nightly launcher installs** (`install.h` `unofficial_binary`): the launcher, the layer and every mod DLL
     of a package, or a mod release's DLLs, must carry Sim-QVFR's own signature, or nothing is installed. Going back
     to stable is checked the same way (stable releases are signed).
-- **SDK on nightly.** The ABI is `SQVFR_ABI_VERSION` 1 and may still change while it is nightly-only. Every
-  breaking change bumps the version, so an old mod is refused with a reason instead of crashing. The SDK zip on a
-  nightly says which ABI it builds. ABI 1 is frozen when the first stable release with mods ships.
+- **SDK on nightly.** The ABI is `SQVFR_ABI_VERSION` 1, **frozen on 2026-11-25** (Willie's call, after the review
+  below): from here it only grows by appending (the rule is at the top of `mod_api.h`), and a breaking change would be
+  `SQVFR_ABI_VERSION` 2, an old mod then refused with a reason instead of crashing.
 
 ## Decisions
 
@@ -149,7 +149,35 @@ Layout on disk:
 - `games/<id>/`: user data that no update touches. It holds `sim-qvfr-<id>.ini` and `logs/`.
 - `sim-qvfr.ini`: global keys only.
 
-## ABI 1 review before the freeze (2026-11-26; not frozen: Willie decides)
+## ABI 1 review before the freeze (2026-11-25; frozen the same day)
+
+**Outcome.** Willie chose to fix the four breaking items (1, 2, 3 with 4, and 5), then freeze ABI 1. Done on
+`feature/sdk-finish`, one commit each, then the freeze:
+
+- **Item 1 (sized structs):** every struct passed by pointer leads with `size`; one `d3d11_hooks_install` takes
+  every observer (`SqvfrD3D11ObserversMore` and `d3d11_hooks_install_more` are gone); `SqvfrQvfrStart` points at its
+  layout instead of embedding it; an array of `SqvfrView` is walked by its first element's size. `mod.hpp`'s
+  `sqvfr::sized`, `read_sized`, `write_sized` and `sized_at` do the reading and writing.
+- **Item 2 (patching first-party only):** `hook`, `unhook`, the `hook_*` steps, `module_base`, `code_*`,
+  `vtable_slot*` and `readable` are a first-party host extension, `sqvfr.game_code` v1. The core marks a mod's own
+  host table first-party before its entry runs (built-in games, and files the trust check took for the package's);
+  a community mod, a developer-folder build or a mod's copy of a first-party table gets null, and one log line.
+- **Items 3 and 4 (internals and one-game entries by name):** `SqvfrHost::extension` and `SqvfrMod::extension`
+  (`mod_ext.h`, not in the SDK). Host side, first-party only: `sqvfr.aftermath`, `sqvfr.pass_census`,
+  `sqvfr.diagnostics` (probes, frame parts, the capture arm, `request_game_exit`), `sqvfr.switches` (stock and car
+  lighting), `sqvfr.multi_view_counters` (YEBIS, final blits). Mod side, asked for once at load: `sqvfr.road_focus`,
+  `sqvfr.object_detail`, `sqvfr.car_lighting`, `sqvfr.copies_layout`, `sqvfr.game_image`, `sqvfr.dlss_nr`,
+  `sqvfr.upscaler`, `sqvfr.adapter_qvfr`. `eye_off` stayed public (the `eyeOff` feature is for any game). Both
+  tables were regrouped while they could still move.
+- **Item 5 (layout maths):** `SqvfrHost::view_rect(host, view, targetWidth, targetHeight, out)` answers the
+  compositor's own rect (the start layout, then each live one; eye columns or side by side); `sqvfr::view_rect` wraps
+  it and the demo mod uses it. Not done, on purpose: `focus_tangents` (the box an unrecorded frame composes is
+  `focusFraction` of the eye's tangent span, a definition rather than layout maths; it can be appended later) and
+  trimming `SqvfrLayout` (Sim-QVFR's own mods convert it back to `Views4Layout` whole).
+- **Item 12 (the rule)** is written at the top of `mod_api.h`, with item 9 (one mod per game) and item 6 (UTF-16
+  paths, UTF-8 the rest). Items 7, 8, 10 and 11 remain documentation to do; none needs a break.
+
+The review as written before the decision:
 
 What in the mod interface (`mod_api.h`'s `SqvfrHost` and `SqvfrMod`, `mod.hpp`, `mod.json`, `settings.json`) looks
 wrong, awkward or risky to keep forever, each with a recommendation. Breaking changes are cheap now (only Sim-QVFR's
@@ -317,9 +345,11 @@ Willie chose option A (2026-11-24): community mods may run online, but only sign
 All new code is in `src/mod_api/`:
 
 - **`mod_api.h`**: the C ABI. Its version is `SQVFR_ABI_VERSION` 1. It has two tables:
-  - `SqvfrHost` (core to mod): the game this process is (`gameId`), log, the launch's ini, the captures folder,
-    hooks through the core's one MinHook, code patches, `readable`, and `request_game_exit`.
-  - `SqvfrMod` (mod to core): `GameAdapter` entry for entry. Each entry takes `void* self`.
+  - `SqvfrHost` (core to mod): the game this process is (`gameId`, `modId`), logs, folders and the mod's
+    settings, the D3D11 hooks, multi-view, the GPU's load, the hang watch, `eye_off`, `view_rect` and `extension`
+    (since the freeze, see the ABI 1 review above; patching and Sim-QVFR's internals are first-party extensions).
+  - `SqvfrMod` (mod to core): `GameAdapter`'s generic methods, then `extension` for one game's. Each entry takes
+    `void* self`.
 
   Both tables start with `size` and `abi`. New entries are only ever appended. An entry beyond the table's size, a
   null entry, or a query answered below 0 means the core uses `GameAdapter`'s default. A table of another ABI
@@ -400,14 +430,12 @@ Left for later:
 
 rF2 (experimental, from development's 1.2.4) makes QVFR itself at the D3D11 level (`adapter_qvfr`). Its renderer is
 header-only; `SIM_QVFR_RF2_AS_MOD` (on for nightly packages) builds `mods\rf2\sim-qvfr-rf2.dll` from `rf2/adapter.cpp`
-and `rf2/mod_entry.cpp`. Fingerprints only: no game code, memory or addresses. ABI 1 appends it needed:
+and `rf2/mod_entry.cpp`. Fingerprints only: no game code, memory or addresses. What it needed of ABI 1 (as frozen):
 
-- `SqvfrMod`: `adapter_qvfr`, `qvfr_set_regulator`, `qvfr_set_density`, `qvfr_set_focus_look`, `qvfr_regulator_status`.
-  An older table gets GameAdapter's defaults.
-- `SqvfrHost`: `d3d11_hooks_install_more` (the later observers `resolve`, `resolved` and `other_targets`, in their own
-  sized `SqvfrD3D11ObserversMore`, since `SqvfrD3D11Observers` has no size), `d3d11_hooks_retarget`, and
-  `gpu_load_latest` (the GPU regulator's load feed). With a core too old for the later observers, the mod's install
-  fails and rF2 runs without QVFR.
+- The mod extension `sqvfr.adapter_qvfr` (`mod_ext.h`): `adapter_qvfr`, `set_regulator`, `set_density`,
+  `set_focus_look`, `regulator_status`. A mod without it gets GameAdapter's defaults.
+- `SqvfrHost`: the observers `resolve`, `resolved` and `other_targets` (in the sized `SqvfrD3D11Observers`),
+  `d3d11_hooks_retarget`, and `gpu_load_latest` (the GPU regulator's load feed).
 - `SQVFR_D3D11_RESOLVE_SUBRESOURCE` (14).
 
 No settings.json: rF2's player settings (the GPU regulator) are the core's, on its Game tab.

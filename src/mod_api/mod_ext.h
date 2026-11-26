@@ -3,6 +3,9 @@
  * the SDK: an extension is no promise to community mods, and one can go away (the lookup then answers null) without
  * breaking ABI 1.
  *
+ * mod_api.h's freeze rule holds here too, per name and version: a table only grows at its end; anything else is the
+ * same name at the next version, and the old version may then stop being answered.
+ *
  * Each extension is a table that starts with its own size (a mod's extension then its `self`), read and grown like the
  * ABI's tables, under a name and a version: a change that can't be an append is the same name at the next version.
  * Each side answers a name only at the version it has. Every host extension here is for first-party mods only: a

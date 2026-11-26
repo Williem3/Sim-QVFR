@@ -1,6 +1,15 @@
 /* Sim-QVFR's game-mod ABI (docs/architecture/mod-manager-plan.md): the one contract between the core (sim-qvfr.dll,
  * the OpenXR layer) and a game mod (sim-qvfr-<game>.dll), first-party or not.
  *
+ * ABI 1 IS FROZEN (2026-11-25). From here on:
+ *   - the tables (SqvfrHost, SqvfrMod, SqvfrFocusImages) and every sized struct only grow at their end;
+ *   - an entry or field is never removed, moved or reordered: a retired one stays where it is, the core no longer
+ *     calling or filling it (a mod reading it gets its default);
+ *   - an entry's or field's meaning never changes: a new meaning is a new entry;
+ *   - SQVFR_ABI_VERSION 2 only for what can't be done by appending, and the core then refuses ABI 1 mods by name;
+ *   - one mod per game, one game per process: everything the host calls back (observers, the hang watch) belongs to
+ *     the one mod loaded. A second mod in a game (an add-on beside a game mod) is an ABI 2 change.
+ *
  * Plain C on purpose: no C++ types, no STL, no OpenXR or Direct3D headers, so a mod built with any compiler and any
  * runtime library talks to any core of the same ABI. Two tables cross the boundary, each starting with its own size
  * and the ABI version it was built against:
@@ -26,9 +35,11 @@
  * set by the caller) writes only as far as that `size`, and leaves `size` as it is. An array of a sized struct
  * (SqvfrView) has every element's `size` the same, and the first's is the array's stride. mod.hpp's sqvfr::read_sized,
  * write_sized and sized_at do this for a C++ mod.
+ *
  * Booleans cross as int32_t (0 false, 1 true). A query's int32_t result below 0 means "the core's default" (what
- * GameAdapter's own implementation answers), so a mod answers only what it knows. Strings are UTF-16 (wchar_t on
- * Windows) or UTF-8 (char), owned by the side that passes them and valid only during the call.
+ * GameAdapter's own implementation answers), so a mod answers only what it knows. Strings: paths are UTF-16 (wchar_t
+ * on Windows), everything else UTF-8 (char); owned by the side that passes them and valid only during the call, but
+ * for those the host returns (they live for the process).
  */
 #ifndef SIM_QVFR_MOD_API_H
 #define SIM_QVFR_MOD_API_H
