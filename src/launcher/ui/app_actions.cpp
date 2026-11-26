@@ -493,7 +493,7 @@ namespace {
 // hits: each once, a card's menu once per card. What a disclosure hides was not drawn, so it isn't in the order.
 // In a panel only its own hits were drawn, and its Ko-fi button (About) is one of them.
 std::vector<FocusStop> drawn_order(bool panel = false) {
-    static const Ctl kNotStops[] = {kNone, kPage, kGameTab, kTopTab, kSearch, kProfileMenu, kVersion, kSettings, kThemeToggle,
+    static const Ctl kNotStops[] = {kNone, kPage, kGameTab, kTopTab, kTabMenu, kSearch, kProfileMenu, kVersion, kSettings, kThemeToggle,
                                     kLaunch, kSupport, kDiscord, kHelpIcon, kSearchResult, kSearchField, kSheetButton, kSheetField,
                                     kChecksBadge, kLaunchBadge, kUndoBadge, kUpdateBadge, kColorWheel, kDiagZip, kText};
     std::vector<FocusStop> out;
@@ -524,7 +524,9 @@ std::vector<FocusStop> focus_order() {
             order.push_back({kDiagZip});  // Return shows it in Explorer
         return order;
     }
-    std::vector<FocusStop> order = {{kGameTab}, {kTopTab}, {kPage}};
+    // The tabs, or their select when they don't fit.
+    const bool tabSelect = std::any_of(app.hits.begin(), app.hits.end(), [](const Hit& h) { return h.id == kTabMenu; });
+    std::vector<FocusStop> order = {{kGameTab}, {tabSelect ? kTabMenu : kTopTab}, {kPage}};
     if (tab_pages(tab_of(app.pane)).size() < 2)
         order.pop_back();  // no page strip
     switch (app.pane) {

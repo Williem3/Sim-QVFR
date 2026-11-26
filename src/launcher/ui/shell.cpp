@@ -504,7 +504,8 @@ void rail(float H) {
 
 // The top bar: the tabs at the left; the theme button, Find a setting, the profile menu, the status and Launch at the
 // right. Narrow windows (or a language with longer words) drop the profile button's "Profile:", then tighten the tabs,
-// then drop the game's name from Launch, then shorten the status, and last shorten the tabs' names (never a tab).
+// then drop the game's name from Launch, then shorten the status; still too narrow for every tab at its full name, the
+// tabs become one select (the current tab, its mark and name, and a chevron; open, every tab): names are never cut.
 void topbar(float W) {
     Canvas& cv = app.canvas;
     const float x0 = rail_width(), H = t::kTopbarHeight, pad = t::kSpace4;
@@ -627,17 +628,33 @@ void topbar(float W) {
         theme_glyph({r.x + 8, r.y + 8, 16, 16}, col(app.c->label));
     }
     // The tabs: a shape and the name; the selected one in full colour with a rule under it in the tab's colour. Still
-    // too wide, each name is cut to an equal share of the room ("…"; the full name as its tip and accessible name).
+    // too wide: one select, the current tab's mark and name and a chevron, its menu every tab.
     const Tab current = tab_of(app.pane);
     const float tabsRoom = x - 16 - (x0 + pad);
-    const float labelMax = tabs_width(tabPad) > tabsRoom ? std::max(24.0f, tabsRoom / tab_count() - (2 * tabPad + 18)) : 1e9f;
     float tx = x0 + pad;
+    if (tabs_width(tabPad) > tabsRoom) {
+        const std::wstring name = tab_label(current);
+        const float lw = std::ceil(cv.measure(name, t::kTabLabel));
+        const Rect r{tx, (H - 40) / 2, std::min(tabsRoom, 14 + 10 + 8 + lw + 12 + 8 + 12), 40};
+        const bool open = app.popup.open && app.popup.owner == kTabMenu;
+        if (open || pointer_in(r))
+            cv.fill(r, col(app.c->control_hover), t::kRadiusControl);
+        cv.stroke(r.inset(0.5f, 0.5f), col(app.c->control_border), 1, t::kRadiusControl);
+        tab_shape(current, r.x + 14 + 5, H / 2, 10);
+        cv.text(name, t::kTabLabel, {r.x + 14 + 18, 0, lw + 4, H}, col(app.c->text));
+        cv.path("M1.5 4.25L4 1.75l2.5 2.5M1.5 7.75L4 10.25l2.5-2.5", {r.right() - 20, (H - 12) / 2, 8, 12}, 8,
+                col(app.c->label_secondary), 1.5f);
+        cv.fill({r.x + 10, H - 3, r.w - 20, 3}, col(tab_color(current)));  // as a selected tab's rule
+        if (focused(kTabMenu))
+            focus_ring(r, t::kRadiusControl);
+        app.hits.push_back({kTabMenu, r, -1, tr(L"Tabs"), name, 1});
+        return;
+    }
     for (int i = 0; i < tab_count(); ++i) {
         const Tab tab = static_cast<Tab>(i);
         if (!tab_shown(tab))
             continue;
-        const std::wstring full = tab_label(tab);
-        const std::wstring label = std::ceil(cv.measure(full, t::kTabLabel)) > labelMax ? fit(full, t::kTabLabel, labelMax) : full;
+        const std::wstring full = tab_label(tab), label = full;
         const float lw = std::ceil(cv.measure(label, t::kTabLabel));
         const Rect r{tx, 0, tabPad + 10 + 8 + lw + tabPad, H};
         const bool selected = tab == current, over = pointer_in(r);
@@ -651,6 +668,27 @@ void topbar(float W) {
         app.hits.push_back({kTopTab, r, i, label != full ? full : std::wstring(), full, selected ? 1 : 0});
         tx = r.right();
     }
+}
+
+void open_tab_menu() {
+    Popup& p = app.popup;
+    p = {};
+    p.owner = kTabMenu;
+    for (const Hit& h : app.hits)
+        if (h.id == kTabMenu)
+            p.anchor = h.r;
+    const Tab current = tab_of(app.pane);
+    for (int i = 0; i < tab_count(); ++i)
+        if (tab_shown(static_cast<Tab>(i))) {
+            if (static_cast<Tab>(i) == current)
+                p.selected = static_cast<int>(p.items.size());
+            p.items.push_back(tab_label(static_cast<Tab>(i)));
+            p.actions.push_back(i);
+            p.swatches.push_back(tab_color(static_cast<Tab>(i)));
+        }
+    p.hover = p.selected;
+    p.open = true;
+    InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
 // ---- Page strip --------------------------------------------------------------------------------

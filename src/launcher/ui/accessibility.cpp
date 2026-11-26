@@ -120,6 +120,7 @@ bool popup_ctl(Ctl id) {
     if (lmu_game_choice(id))
         return true;
     switch (id) {
+    case kTabMenu:
     case kCheekyOuterPreset:
     case kCheekyFocusPreset:
     case kCheekyNrPreset:

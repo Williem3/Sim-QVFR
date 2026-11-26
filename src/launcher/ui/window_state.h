@@ -148,7 +148,7 @@ enum Ctl {
     // The theme button: following Windows, light or dark ([launcher] ui_theme).
     kThemeToggle,
     // The top bar: a tab (option: its Tab), Find a setting, the profile menu; the rail's version (it opens About).
-    kTopTab, kSearch, kProfileMenu, kVersion,
+    kTopTab, kTabMenu, kSearch, kProfileMenu, kVersion,
     // Find a setting's results (option: the result's index) and its field.
     kSearchResult, kSearchField,
     // A card's ⋯ menu (option: the card's index this frame), a card's More (option: its index in app.moreKeys), and the
@@ -932,6 +932,8 @@ void shape_remove(int option);
 // A slider of the whole shape (kShapePointY, kShapePointX with Whole shape picked) was set: its points follow.
 void shape_slider_set(Ctl id);
 void open_popup(Ctl owner);
+// The top bar's tabs as one select (kTabMenu: they don't fit at their full names): its list of every tab shown.
+void open_tab_menu();
 // The profile menu, under `from`: the top bar's button, or the Overview's Custom segment (kOverviewProfile).
 void open_profile_menu(Ctl from = kProfileMenu);
 void open_card_menu(int card);

@@ -177,6 +177,7 @@ void activate(Ctl id, int option) {
     }
     case kDiagKind:
     case kLanguage: open_popup(id); return;
+    case kTabMenu: open_tab_menu(); return;
     case kDiagDescription:
         if (app.panel != PanelKind::Report)
             return;
@@ -542,7 +543,7 @@ bool push_button(Ctl id) {
 
 // A switch or a pop-up button: Space toggles or opens it; Return, as on Windows, presses Launch.
 bool space_control(Ctl id) {
-    if (lmu_game_ctl(id))  // LMU's switches and pop-ups
+    if (lmu_game_ctl(id) || id == kTabMenu)  // LMU's switches and pop-ups; the tabs' select
         return true;
     if (id == kDevStock || id == kDevAbTable || (id >= kDevSwitch0 && id <= kDevSwitchLast))
         return true;  // the Developer tab's switches

@@ -3,8 +3,8 @@
     {
       "type": "section",
       "id": "look",
-      "label": "Quad views",
-      "help": "What the demo game draws, and where."
+      "label": "Demo: debug drawing",
+      "help": "An example of a mod's own settings: what the demo mod draws in the demo game. Sim-QVFR's own Foveation and Preview are their cards, beside it."
     },
     {
       "key": "qvfr",
@@ -54,7 +54,7 @@
     {
       "type": "image",
       "file": "views.png",
-      "caption": "Eye columns: the two outer views along the top of the eye image, the two focus views (framed when Marked) under them."
+      "caption": "Example diagram (a PNG of the mod's folder): the demo's eye image in eye columns, the two outer views along its top, the two focus views (framed when Marked) under them."
     },
     {
       "type": "section",

@@ -439,6 +439,11 @@ void choose(Ctl owner, int option) {
             reset_card(app.popup.actions[static_cast<size_t>(option)]);
         return;
     }
+    if (owner == kTabMenu) {  // the tabs' select: a tab
+        if (option >= 0 && option < static_cast<int>(app.popup.actions.size()))
+            show_tab(static_cast<Tab>(app.popup.actions[static_cast<size_t>(option)]));
+        return;
+    }
     if (owner == kColorGame) {  // a game's colour, as its swatches and Custom… did
         choose_color_menu(option);
         return;
