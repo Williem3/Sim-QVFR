@@ -3465,6 +3465,21 @@ struct BoxDraw {
     float rectUv[4] = {};
 };
 BoxDraw drawBox;  // the draw being made again (reissue_eye_draw sets it, focus_cb reads it)
+// The DrawRectangle's UV rule at `at` (UVScaleBias) written into `dst`, and its position scale (PosScaleBias.xy, at - 4)
+// and InvTargetSize.xy (at + 4) put back as ACC wrote them, so the rectangle covers the viewport we set, whole. The
+// value map took the eye's width (2076) to the focus view's (1454) in one and, as half the eye-pair buffer (4152 / 2),
+// to half the focus pair's (2912 / 2 = 1456) in the other: the rectangle covered 1454/1456 of the viewport, the colour
+// was read 1456/1454 too far along it, 4-7 px at the focus views (2026-11-25 dump 5583, measured against the tone
+// pass's input), and their right edge showed the gap and the next view's left edge: the thin line of another picture.
+void set_rect_rule(const float* src, float* dst, int at) {
+    std::memcpy(&dst[at], drawBox.rectUv, sizeof(drawBox.rectUv));
+    if (at >= 4) {
+        dst[at - 4] = src[at - 4];
+        dst[at - 3] = src[at - 3];
+        dst[at + 4] = src[at + 4];
+        dst[at + 5] = src[at + 5];
+    }
+}
 unsigned boxLogged = 0;
 int eyeScreenLogged = -1;  // -1: not yet; else what was last logged
 
@@ -3732,7 +3747,7 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
     const int toClipAt = boxEye && drawBox.toClip == b ? drawBox.toClipAt : -1;
     const int fromSvAt = boxEye && drawBox.fromSv == b ? drawBox.fromSvAt : -1;
     const int rectAt = boxEye && drawBox.rect == b && drawBox.rectAt >= 0 &&
-                               static_cast<size_t>(drawBox.rectAt) + 4 <= s->second.floats.size()
+                               static_cast<size_t>(drawBox.rectAt) + 6 <= s->second.floats.size()
                            ? drawBox.rectAt
                            : -1;
     const bool inBox = toClipAt >= 0 || fromSvAt >= 0 || rectAt >= 0;
@@ -3781,7 +3796,7 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
         if (inBox) {  // made again each time, like the screen rules: they follow the box and the jitter
             apply_box_matrices(src.data(), cbScratch.data(), eye, toClipAt, fromSvAt);
             if (rectAt >= 0)
-                std::memcpy(&cbScratch[rectAt], drawBox.rectUv, sizeof(drawBox.rectUv));
+                set_rect_rule(src.data(), cbScratch.data(), rectAt);
         }
         windowRewriteMs += qpc_ms() - rewriteT0;
         t.rewritten = inBox || !hit->second.sets.empty() || !hit->second.screens.empty();
@@ -3939,7 +3954,7 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
     if (inBox) {
         apply_box_matrices(src.data(), cbScratch.data(), eye, toClipAt, fromSvAt);
         if (rectAt >= 0)
-            std::memcpy(&cbScratch[rectAt], drawBox.rectUv, sizeof(drawBox.rectUv));
+            set_rect_rule(src.data(), cbScratch.data(), rectAt);
         changed += 16;
     }
     windowRewriteMs += qpc_ms() - rewriteT0;
