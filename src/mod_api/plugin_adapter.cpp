@@ -189,6 +189,7 @@ bool PluginAdapter::qvfr_start(const games::QvfrStart& start) {
     auto fn = entry(&SqvfrMod::qvfr_start, "qvfr_start");
     if (!fn)
         return false;  // no QVFR: the game runs as it is
+    note_view_layout(start.layout, qvfr_eye_columns());  // before the mod's start, which may ask for its rects
     const SqvfrLayout layout = to_c(start.layout);
     const SqvfrQvfrStart c = to_c(start, &layout);
     return fn(mod_->self, &c) != 0;
@@ -202,6 +203,7 @@ void PluginAdapter::qvfr_set_gaze(const float (&tan)[2][2], const bool (&valid)[
 }
 
 void PluginAdapter::qvfr_set_live_layout(const Views4Layout& live) {
+    note_view_layout(live, qvfr_eye_columns());
     if (auto fn = entry(&SqvfrMod::qvfr_set_live_layout, "qvfr_set_live_layout")) {
         const SqvfrLayout c = to_c(live);
         fn(mod_->self, &c);

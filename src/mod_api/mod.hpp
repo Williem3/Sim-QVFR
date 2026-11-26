@@ -87,6 +87,17 @@ inline double setting_float(const SqvfrHost* host, const char* key, double def) 
     return end && *end == '\0' && n == n ? n : def;
 }
 
+// Where view `view` (0, 1 the outer views; 2, 3 the focus views) sits in a game target of that size, as the core's
+// compositor reads it (SqvfrHost::view_rect): false before qvfr_start, for a view outside 0-3, or from a core without
+// the service.
+inline bool view_rect(const SqvfrHost* host, int32_t view, uint32_t targetWidth, uint32_t targetHeight,
+                      SqvfrRect& out) {
+    out = sized<SqvfrRect>();
+    if (!host || host->size < offsetof(SqvfrHost, view_rect) + sizeof(host->view_rect) || !host->view_rect)
+        return false;
+    return host->view_rect(host, view, targetWidth, targetHeight, &out) != 0;
+}
+
 class Mod {
 public:
     // A query's "the core's default" (mod_api.h).

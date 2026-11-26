@@ -387,6 +387,30 @@ void host_pass_census_set_view_columns(const int32_t left[4], const int32_t widt
 }
 int32_t host_probe_set_observer(const char* name, void (*fn)(void* self)) { return b(name && probe_set_observer(name, fn)); }
 
+// ---- QVFR: where the views sit (SqvfrHost::view_rect) ----
+
+std::mutex viewLayoutMutex;
+Views4Layout viewLayout;
+bool viewLayoutKnown = false, viewEyeColumns = false;
+
+int32_t host_view_rect(const SqvfrHost*, int32_t view, uint32_t targetWidth, uint32_t targetHeight, SqvfrRect* out) {
+    if (!out || view < 0 || view > 3 || targetWidth == 0 || targetHeight == 0)
+        return 0;
+    Views4Layout layout;
+    bool columns = false;
+    {
+        std::lock_guard<std::mutex> lock(viewLayoutMutex);
+        if (!viewLayoutKnown)
+            return 0;
+        layout = viewLayout;
+        columns = viewEyeColumns;
+    }
+    const int w = static_cast<int>(targetWidth), h = static_cast<int>(targetHeight);
+    const ViewRect r = columns ? views4_rect_eye_columns(layout, view, w, h) : views4_rect(layout, view, w, h);
+    sqvfr::write_sized(out, SqvfrRect{sizeof(SqvfrRect), r.left, r.top, r.width, r.height});
+    return 1;
+}
+
 // ---- Extensions by name (mod_ext.h) ----
 
 const SqvfrExtAftermath& aftermath_table() {
@@ -513,6 +537,13 @@ const void* host_extension(const SqvfrHost* host, const char* name, uint32_t ver
 
 }  // namespace
 
+void note_view_layout(const Views4Layout& layout, bool eyeColumns) {
+    std::lock_guard<std::mutex> lock(viewLayoutMutex);
+    viewLayout = layout;
+    viewLayoutKnown = true;
+    viewEyeColumns = eyeColumns;
+}
+
 void mark_first_party(const SqvfrHost* host) {
     if (!host || first_party_host(host))
         return;
@@ -573,6 +604,7 @@ const SqvfrHost& host_table() {
         h.core_dir = host_core_dir;
         h.d3d11_hooks_retarget = host_d3d11_hooks_retarget;
         h.gpu_load_latest = host_gpu_load_latest;
+        h.view_rect = host_view_rect;
         h.extension = host_extension;
         return h;
     }();

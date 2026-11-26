@@ -4,6 +4,7 @@
 
 #include <string>
 
+#include "../quad/views4_layout.h"
 #include "mod_api.h"
 
 namespace simqvfr::mod_api {
@@ -16,6 +17,10 @@ const SqvfrHost& host_table();
 // a mod makes of its table is never a first-party one.
 void mark_first_party(const SqvfrHost* host);
 bool first_party_host(const SqvfrHost* host);
+
+// The layout SqvfrHost::view_rect answers from: the mod's (one per process) launch layout at its qvfr_start, then
+// each live layout, and whether its image is in eye columns.
+void note_view_layout(const Views4Layout& layout, bool eyeColumns);
 
 // The ini mods' approvals and settings are in: SIM_QVFR_INI (the launcher sets it), else sim-qvfr.ini beside the core.
 std::wstring mods_ini();

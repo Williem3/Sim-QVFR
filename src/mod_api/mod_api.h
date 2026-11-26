@@ -188,6 +188,12 @@ typedef struct SqvfrD3D11Observers {
     void (*other_targets)(void* context, uint32_t count, void* const* rtvs, void* dsv);
 } SqvfrD3D11Observers;
 
+/* quad/views4_layout.h ViewRect: a view's pixel rect in the game's target (SqvfrHost::view_rect). */
+typedef struct SqvfrRect {
+    uint32_t size;
+    int32_t left, top, width, height;
+} SqvfrRect;
+
 /* probe/gpu_load.h GpuLoad: the adapter's busiest 3D or compute engine (`busy`) and this process on it (`game`), in
  * percent. `valid` 0 before the second sample or without the counters. */
 typedef struct SqvfrGpuLoad {
@@ -353,6 +359,17 @@ typedef struct SqvfrHost {
     void (*nvapi_query)(void* device, struct SqvfrNvapiSupport* support);
     int32_t (*nvapi_set_two_views)(void* context, int32_t on, int32_t independentMasks, uint32_t targetOffset);
     const char* (*nvapi_status_name)(int32_t status);
+
+    /* ---- QVFR ---- */
+
+    /* Where view `view` (0 and 1 the left and right outer views, 2 and 3 their focus views) sits in a game target of
+     * `targetWidth` x `targetHeight` (the whole image the game draws its eyes into: for a double-wide target both
+     * eyes), as Sim-QVFR's compositor reads it: the layout of qvfr_start, or the last qvfr_set_live_layout, in the
+     * image the mod asked for (qvfr_eye_columns: outer views over focus views; else side by side). `out` an out
+     * struct. 1, or 0 (`out` untouched) before qvfr_start or for a view outside 0-3. `host` is this table. So a mod
+     * draws its views where the core will look for them without doing the core's layout maths. */
+    int32_t (*view_rect)(const struct SqvfrHost* host, int32_t view, uint32_t targetWidth, uint32_t targetHeight,
+                         SqvfrRect* out);
 
     /* ---- The machine and the player ---- */
 

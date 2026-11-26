@@ -7,7 +7,7 @@
 //      outer (periphery) views side by side along its top, the two focus views under them.
 //   2. Through the core's D3D11 context hooks it filters the game's RSSetViewports: an eye pass's viewport (the eye's
 //      half of the target) becomes that eye's outer view's rect, so the game draws its eye there, at the periphery's
-//      size.
+//      size. Where each view goes, the core says (host->view_rect): the mod does none of the layout's maths.
 //   3. Every draw of an eye pass is drawn a second time into the focus view's rect, with a "zoomed" viewport: as large
 //      as the eye's view would be at the focus view's density, placed so the focus box's part of the eye lands on the
 //      focus rect, and a scissor to that rect. Same shaders, same constants, same camera: only the viewport differs,
@@ -65,7 +65,6 @@ public:
     int32_t qvfr_live_resolution() override { return 0; }
 
     bool qvfr_start(const SqvfrQvfrStart& start) override {
-        layout_ = *start.layout;
         focusX_ = start.focusFraction;
         focusY_ = start.focusFractionY > 0 ? start.focusFractionY : start.focusFraction;
         log("demo mod: QVFR at a fixed size, focus box %.0f%% x %.0f%% of the eye", 100 * focusX_, 100 * focusY_);
@@ -78,9 +77,15 @@ public:
     void views_offered(uint32_t width, uint32_t height) override {
         eyeW_ = static_cast<int>(width);  // the eye image Sim-QVFR offered (eye columns: taller than the headset's)
         eyeH_ = static_cast<int>(height);
-        log("demo mod: Sim-QVFR offers each eye %d x %d; outer view %d x %d at (%d, %d), focus view %d x %d at (%d, %d)",
-            eyeW_, eyeH_, view_rect(0).width, view_rect(0).height, view_rect(0).left, view_rect(0).top, view_rect(2).width,
-            view_rect(2).height, view_rect(2).left, view_rect(2).top);
+        // The game draws both eyes into one target twice that wide: where the four views go in it, from the core.
+        bool all = true;
+        for (int v = 0; v < 4; ++v)
+            all = sqvfr::view_rect(host_, v, 2 * width, height, rects_[v]) && all;
+        log("demo mod: Sim-QVFR offers each eye %d x %d; outer view %d x %d at (%d, %d), focus view %d x %d at (%d, %d)%s",
+            eyeW_, eyeH_, rects_[0].width, rects_[0].height, rects_[0].left, rects_[0].top, rects_[2].width,
+            rects_[2].height, rects_[2].left, rects_[2].top, all ? "" : " (the core has no layout: no QVFR)");
+        if (!all)
+            s_.qvfr = false;
     }
     void qvfr_note_views(const SqvfrView* views, uint32_t count) override {
         for (uint32_t e = 0; e < 2 && e < count && views; ++e)  // each eye's FOV, as the game renders with it
@@ -140,30 +145,12 @@ public:
     }
 
 private:
-    // A view's rect in the target, eye columns, the launch layout (Sim-QVFR's views4_rect_eye_columns).
-    struct Rect {
-        int left = 0, top = 0, width = 0, height = 0;
-    };
-    Rect view_rect(int view) const {
-        const int targetW = 2 * eyeW_, targetH = eyeH_, half = targetW / 2;
-        const double outerW = layout_.outer * layout_.cropWidth, outerH = layout_.outer * layout_.cropHeight;
-        const double column = outerW > layout_.focus ? outerW : layout_.focus;
-        const double share = (view < 2 ? outerW : layout_.focus) / column;
-        const int outerRows = static_cast<int>(std::floor(outerH / (outerH + layout_.focusHeight) * targetH + 1e-6));
-        Rect r;
-        r.width = static_cast<int>(std::floor(share * half + 1e-6));
-        r.left = (view & 1) * r.width;
-        r.top = view < 2 ? 0 : outerRows;
-        r.height = view < 2 ? outerRows : targetH - outerRows;
-        return r;
-    }
-
     // RSSetViewports: an eye pass's viewport (one, the eye's half of the target) becomes its outer view's rect.
     static int32_t on_viewports(void*, uint32_t count, const void* in, void* out) {
         DemoMod& m = *self;
         const auto* vp = static_cast<const D3D11_VIEWPORT*>(in);
         m.eye_ = -1;
-        if (count != 1 || m.eyeW_ <= 0 || std::fabs(vp->Width - m.eyeW_) > 0.5f || std::fabs(vp->Height - m.eyeH_) > 0.5f) {
+        if (count != 1 || m.eyeW_ <= 0 || !m.s_.qvfr || std::fabs(vp->Width - m.eyeW_) > 0.5f || std::fabs(vp->Height - m.eyeH_) > 0.5f) {
             if (m.misses_ < 5) {  // why a viewport isn't an eye pass, the first few times
                 ++m.misses_;
                 m.log("demo mod: not an eye pass: %u viewport(s), the first %.0f x %.0f at (%.0f, %.0f); an eye pass is one "
@@ -179,7 +166,7 @@ private:
             m.recognised_ = true;
             m.log("demo mod: eye passes recognised (one viewport per eye, each eye's half): QVFR drawing");
         }
-        const Rect r = m.view_rect(eye);
+        const SqvfrRect& r = m.rects_[eye];
         auto* o = static_cast<D3D11_VIEWPORT*>(out);
         *o = {static_cast<float>(r.left), static_cast<float>(r.top), static_cast<float>(r.width), static_cast<float>(r.height),
               vp->MinDepth, vp->MaxDepth};
@@ -199,7 +186,7 @@ private:
             return 1;
         // The focus view's rect, and the viewport that puts the focus box's part of the eye on it: the eye's NDC of the
         // box's edges (tangents -hw..hw and -hh..hh about the view's axis), stretched over the rect.
-        const Rect f = m.view_rect(m.eye_ + 2);
+        const SqvfrRect& f = m.rects_[m.eye_ + 2];
         const float* t = m.tan_[m.eye_];  // left, right, up, down
         const float hw = (t[1] - t[0]) * static_cast<float>(m.focusX_) / 2, hh = (t[2] - t[3]) * static_cast<float>(m.focusY_) / 2;
         const float x0 = (2 * -hw - (t[1] + t[0])) / (t[1] - t[0]), x1 = (2 * hw - (t[1] + t[0])) / (t[1] - t[0]);
@@ -233,7 +220,7 @@ private:
     }
 
     // The focus view's frame: its four edges cleared magenta (ID3D11DeviceContext1::ClearView, on the bound target).
-    static void mark(ID3D11DeviceContext* c, const Rect& f) {
+    static void mark(ID3D11DeviceContext* c, const SqvfrRect& f) {
         ID3D11DeviceContext1* c1 = nullptr;
         ID3D11RenderTargetView* rtv = nullptr;
         c->OMGetRenderTargets(1, &rtv, nullptr);
@@ -322,7 +309,7 @@ public:
 private:
     const SqvfrHost* host_;
     Settings s_;
-    SqvfrLayout layout_ = {};
+    SqvfrRect rects_[4] = {};  // where the core puts the four views in the game's target (view_rect)
     double focusX_ = 0.35, focusY_ = 0.35;
     int eyeW_ = 0, eyeH_ = 0;
     float tan_[2][4] = {{-1, 1, 1, -1}, {-1, 1, 1, -1}};

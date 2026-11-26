@@ -115,7 +115,8 @@ Climb one rung at a time. Each rung ends with a launch, and the log or the human
    The launcher lists the game and starts it.
 2. **The core loads you in the game.** The game's log says your mod loaded, and your `instance_created` logs a line.
    `has_qvfr` still answers 0.
-3. **Quad views running.** `has_qvfr` 1, `qvfr_start`, and the four views drawn where the layout puts them. Expect a
+3. **Quad views running.** `has_qvfr` 1, `qvfr_start`, and the four views drawn where the layout puts them
+   (`host->view_rect` says where each view goes in your target: don't redo the layout's maths). Expect a
    fixed focus box in the middle. `examples/demo-mod` is this rung: with no frames recorded (`qvfr_take_frame` false),
    the core composes a box of the set size centred on each eye's view axis, so the mod only has to draw that part of
    the eye into the focus view.

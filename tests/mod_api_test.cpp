@@ -875,6 +875,7 @@ void host_table_filled() {
     const SqvfrHost& h = simqvfr::mod_api::host_table();
     check(h.size == sizeof(SqvfrHost) && h.abi == SQVFR_ABI_VERSION, "the host table's header");
     check(h.log && h.log_debug_on && h.ini_path && h.log_dir && h.captures_dir && h.core_dir && h.mod_setting &&
+              h.view_rect &&
               h.d3d11_hooks_install && h.d3d11_hooks_retarget && h.d3d11_hooks_rescan && h.d3d11_hooks_uninstall &&
               h.d3d11_hooks_installed && h.d3d11_hooks_bypass && h.multi_view_shaders_install &&
               h.multi_view_shaders_device && h.multi_view_shaders_option && h.multi_view_shaders_frame_end &&
@@ -945,6 +946,60 @@ void host_table_filled() {
     check(h.d3d11_hooks_installed() == 0, "no D3D11 hooks without an install");
     check(h.ini_path() != nullptr, "host entries answer");
     h.log(SQVFR_LOG_INFO, "mod_api_test: a line through the host table");
+}
+
+// SqvfrHost::view_rect: the compositor's rect for each view from the mod's start layout, then the live one; none before
+// a start or for a view outside 0-3; an out struct written only as far as its size.
+void host_view_rects() {
+    const SqvfrHost& h = simqvfr::mod_api::host_table();
+    Recorder rec;  // eye columns
+    simqvfr::mod_api::AdapterMod mod(rec);
+    const SqvfrMod t = sqvfr::mod_table(mod, "testgame");
+    std::string why;
+    auto a = PluginAdapter::create(&test_game(), &t, why);
+    if (!a) {
+        check(false, "view_rect: the table is taken");
+        return;
+    }
+    QvfrStart s;
+    s.layout = simqvfr::views4_layout(0.6, 1.0, 1.0);
+    check(a->qvfr_start(s), "view_rect: QVFR started");
+    const int W = 4000, H = 3000;
+    bool same = true;
+    for (int v = 0; v < 4; ++v) {
+        SqvfrRect r = sqvfr::sized<SqvfrRect>();
+        const simqvfr::ViewRect want = simqvfr::views4_rect_eye_columns(s.layout, v, W, H);
+        same = same && h.view_rect(&h, v, W, H, &r) == 1 && r.left == want.left && r.top == want.top &&
+               r.width == want.width && r.height == want.height;
+    }
+    check(same, "view_rect: the eye-columns rects of the start's layout");
+    SqvfrRect viaHelper;
+    const simqvfr::ViewRect focus = simqvfr::views4_rect_eye_columns(s.layout, 2, W, H);
+    check(sqvfr::view_rect(&h, 2, W, H, viaHelper) && viaHelper.top == focus.top && viaHelper.height == focus.height,
+          "view_rect: mod.hpp's helper");
+    SqvfrHost oldCore = h;
+    oldCore.size = static_cast<uint32_t>(offsetof(SqvfrHost, view_rect));
+    check(!sqvfr::view_rect(&oldCore, 2, W, H, viaHelper), "view_rect: a core without it, the helper says so");
+    SqvfrRect r = sqvfr::sized<SqvfrRect>();
+    r.left = 77;
+    check(h.view_rect(&h, 4, W, H, &r) == 0 && h.view_rect(&h, -1, W, H, &r) == 0 && r.left == 77 &&
+              h.view_rect(&h, 0, W, H, nullptr) == 0,
+          "view_rect: no rect for a view outside 0-3");
+    Views4Layout live = s.layout;
+    live.live = true;
+    live.width[0] = live.width[1] = live.width[2] = live.width[3] = 0.2;
+    live.height[0] = 0.4;
+    live.height[2] = live.height[3] = 0.5;
+    a->qvfr_set_live_layout(live);
+    const simqvfr::ViewRect want = simqvfr::views4_rect_eye_columns(live, 3, W, H);
+    check(h.view_rect(&h, 3, W, H, &r) == 1 && r.left == want.left && r.top == want.top && r.width == want.width &&
+              r.height == want.height,
+          "view_rect: the live layout's rect after qvfr_set_live_layout");
+    SqvfrRect older = {};
+    older.size = static_cast<uint32_t>(offsetof(SqvfrRect, width));
+    older.width = -5;
+    check(h.view_rect(&h, 3, W, H, &older) == 1 && older.left == want.left && older.width == -5,
+          "view_rect: an older out struct written only as far as its size");
 }
 
 // The patching services (mod_ext.h sqvfr.game_code) only for a table the core marked first-party: a community mod's
@@ -1447,6 +1502,7 @@ int SIM_QVFR_TEST_MAIN() {
     host_d3d11_hooks_on_warp();
     host_table_filled();
     game_code_first_party_only();
+    host_view_rects();
     mod_reads_its_settings();
     sdk_example_loads();
     mod_adds_a_game();
