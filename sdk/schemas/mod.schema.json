@@ -35,9 +35,14 @@
       "maxLength": 60
     },
     "version": {
-      "description": "Shown in Settings > Mods, and compared on update (up to 24 characters).",
+      "description": "Shown in Settings > Mods, and compared on update (up to 24 characters): numbers, \"1.2.0\"; raise it for every release.",
       "type": "string",
       "maxLength": 24
+    },
+    "minSimQvfr": {
+      "description": "Optional: the oldest Sim-QVFR this mod needs (\"1.2.4-nightly.20261126\"), when it uses a host service appended after ABI 1 froze. The launcher won't add it, or update to it, on an older Sim-QVFR, and says why.",
+      "type": "string",
+      "pattern": "^[0-9][0-9A-Za-z.-]{0,31}$"
     },
     "dll": {
       "description": "The mod's DLL, a file name in the mod's folder.",

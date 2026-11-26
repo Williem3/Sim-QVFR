@@ -460,6 +460,16 @@ int SIM_QVFR_TEST_MAIN() {
                   find_mod_backup(mods.wstring(), L"scs", backupFolder, backupVersion) && backupVersion == L"1.2.0",
               "mod update: Go back puts 1.1.0 in place and keeps 1.2.0 as the backup");
 
+        // A mod's floor (mod.json minSimQvfr): none, a development core, or a core at least that new runs it.
+        check(needs_newer_core(L"", L"1.0.0").empty() && needs_newer_core(L"1.2.4-nightly.20261126", L"dev").empty() &&
+                  needs_newer_core(L"1.2.4-nightly.20261126", L"1.2.4-nightly.20261126 (05923e0)").empty() &&
+                  needs_newer_core(L"1.2.4-nightly.20261126", L"1.2.5-nightly.20261201").empty(),
+              "mod floor: met");
+        check(needs_newer_core(L"1.2.4-nightly.20261126", L"1.2.4-nightly.20261125").find(L"1.2.4-nightly.20261126") !=
+                  std::wstring::npos &&
+                  !needs_newer_core(L"1.3.0", L"1.2.4-nightly.20261126").empty(),
+              "mod floor: an older Sim-QVFR says which it needs");
+
         // Adding a mod from a zip (Settings > Mods: Add a mod…, or a zip dropped on the window).
         const fs::path source = folder / "zips" / "cool-mod";
         put(source / "mod.json", R"({"id":"cool","name":"Cool mod","author":"Someone","version":"0.3","dll":"cool.dll","source":"https://github.com/someone/demo","license":"MIT"})");
@@ -477,6 +487,19 @@ int SIM_QVFR_TEST_MAIN() {
         add = stage_mod_zip(mods.wstring(), zip.wstring());
         check(add.error.empty() && add.replaces, "mod add: the same mod again says it replaces the one in place");
         check(!stage_mod_zip(mods.wstring(), (source / "mod.json").wstring()).error.empty(), "mod add: not a .zip is refused");
+        {  // a mod that needs a newer Sim-QVFR than this one: not added, and the reason names the version
+            const fs::path newer = folder / "zips" / "newer-mod";
+            put(newer / "mod.json", R"({"id":"newer","version":"2.0.0","minSimQvfr":"9.0.0","dll":"newer.dll","source":"https://github.com/someone/newer","license":"MIT"})");
+            put(newer / "newer.dll", "a dll");
+            const fs::path newerZip = folder / "zips" / "newer-mod.zip";
+            const std::wstring packNewer = L"tar.exe -a -c -f \"" + newerZip.wstring() + L"\" -C \"" + (folder / "zips").wstring() + L"\" newer-mod";
+            check(_wsystem(packNewer.c_str()) == 0, "mod add: the newer mod's zip is made");
+            const StagedMod tooNew = stage_mod_zip(mods.wstring(), newerZip.wstring(), L"1.2.4-nightly.20261126");
+            check(tooNew.error.find(L"9.0.0") != std::wstring::npos && tooNew.folder.empty(),
+                  "mod add: a mod that needs a newer Sim-QVFR is refused");
+            const StagedMod ok = stage_mod_zip(mods.wstring(), newerZip.wstring(), L"9.1.0");
+            check(ok.error.empty() && ok.minSimQvfr == L"9.0.0", "mod add: on a new enough Sim-QVFR it is taken");
+        }
         fs::remove(source / "cool.dll", ec);
         const fs::path noDll = folder / "zips" / "no-dll.zip";
         const std::wstring packNoDll = L"tar.exe -a -c -f \"" + noDll.wstring() + L"\" -C \"" + (folder / "zips").wstring() + L"\" cool-mod";

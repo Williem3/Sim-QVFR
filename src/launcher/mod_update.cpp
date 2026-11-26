@@ -158,6 +158,12 @@ bool newest_mod_release(const std::string& text, const std::wstring& id, bool pr
     return found;
 }
 
+std::wstring needs_newer_core(const std::wstring& minSimQvfr, const std::wstring& core) {
+    if (minSimQvfr.empty() || !known_version(minSimQvfr) || !known_version(core) || compare_versions(core, minSimQvfr) >= 0)
+        return {};
+    return trf(L"it needs Sim-QVFR {version} or newer: update Sim-QVFR first", {{L"version", minSimQvfr}});
+}
+
 int compare_mod_versions(const std::wstring& installed, const std::wstring& release) {
     const bool a = known_version(installed), b = known_version(release);
     if (!a || !b)
@@ -237,7 +243,7 @@ int record_mod_update(const std::wstring& ini, const std::wstring& modsFolder, c
 
 InstallResult install_mod_release(const std::wstring& modsFolder, const std::wstring& id, const ModRelease& release,
                                   const std::wstring& oldVersion, const std::function<void(const InstallProgress&)>& progress,
-                                  bool requireSigned) {
+                                  bool requireSigned, const std::wstring& core) {
     InstallResult r;
     const fs::path mods = modsFolder, work = mods / L".update", zip = work / (id + L".zip"), staged = work / (id + L"-staged");
     if (!trusted_download(release.zipUrl) || release.zipSha256.size() != 64 || release.zipSize == 0 ||
@@ -262,6 +268,16 @@ InstallResult install_mod_release(const std::wstring& modsFolder, const std::wst
     r.error = check_staged_mod(staged.wstring(), id);
     if (!r.error.empty())
         return r;
+    {  // the release's own floor (its mod.json): never a mod this Sim-QVFR is too old for
+        std::string text;
+        ModEntry m;
+        m.id = id;
+        std::wstring error;
+        if (read_text(staged / L"mod.json", text) && parse_mod_manifest(text, m, error))
+            r.error = needs_newer_core(m.minSimQvfr, core);
+        if (!r.error.empty())
+            return r;
+    }
     if (requireSigned) {  // a nightly launcher: only a mod Sim-QVFR signed
         std::vector<std::wstring> dlls;
         std::error_code e;
@@ -281,7 +297,7 @@ InstallResult install_mod_release(const std::wstring& modsFolder, const std::wst
     return r;
 }
 
-StagedMod stage_mod_zip(const std::wstring& modsFolder, const std::wstring& zipText) {
+StagedMod stage_mod_zip(const std::wstring& modsFolder, const std::wstring& zipText, const std::wstring& core) {
     StagedMod s;
     const fs::path mods = modsFolder, zip = zipText, work = mods / L".update" / L"add";
     std::error_code ec;
@@ -324,6 +340,9 @@ StagedMod stage_mod_zip(const std::wstring& modsFolder, const std::wstring& zipT
         s.error = trf(L"the zip has no {dll}, which its mod.json names", {{L"dll", m.dll}});
         return s;
     }
+    s.error = needs_newer_core(m.minSimQvfr, core);
+    if (!s.error.empty())
+        return s;
     // A zip that claims the id of a mod Sim-QVFR ships would replace it, and be taken for it: only the maintainer's
     // signed DLL may (mod_api/mod_trust.h). A community mod picks its own id.
     if (mod_api::first_party_mod(m.id)) {
@@ -346,6 +365,7 @@ StagedMod stage_mod_zip(const std::wstring& modsFolder, const std::wstring& zipT
     s.version = m.version;
     s.source = m.source;
     s.license = m.license;
+    s.minSimQvfr = m.minSimQvfr;
     s.replaces = fs::exists(mods / m.id, ec);
     return s;
 }

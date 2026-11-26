@@ -38,6 +38,10 @@ bool find_mod_backup(const std::wstring& modsFolder, const std::wstring& id, std
 // its mod.json the mod `id`. Empty when it is good, else why not.
 std::wstring check_staged_mod(const std::wstring& staged, const std::wstring& id);
 
+// Why a mod that needs Sim-QVFR `minSimQvfr` (mod.json) can't run on Sim-QVFR `core` (this launcher's version), or
+// empty when it can: no floor, a core of no known version (a development build), or one at least that new.
+std::wstring needs_newer_core(const std::wstring& minSimQvfr, const std::wstring& core);
+
 // Adding a mod from a zip the user chose or dropped on the window (Settings > Mods: Add a mod…). Step 1, on a worker:
 // unpacked by Windows' tar.exe into mods\.update\add, the mod's folder found (the zip's root, or its one folder),
 // its mod.json read (an id a folder can have, a DLL that is there) and, when it has a SHA256.txt, every file checked.
@@ -46,17 +50,20 @@ struct StagedMod {
     std::wstring folder;  // where it is unpacked
     std::wstring id, name, author, version, source, license;
     bool replaces = false;     // mods\<id> is there already (it is kept as mods\.backup\<id>-<its version>)
+    std::wstring minSimQvfr;   // the oldest Sim-QVFR it needs (mod.json), empty: any
     std::wstring error;        // why it can't be added; empty: it can
 };
-StagedMod stage_mod_zip(const std::wstring& modsFolder, const std::wstring& zip);
+// `core`: this launcher's version (needs_newer_core): a mod that needs a newer Sim-QVFR isn't added.
+StagedMod stage_mod_zip(const std::wstring& modsFolder, const std::wstring& zip, const std::wstring& core = {});
 // Step 2: the staged mod into mods\<id> (one in place goes to mods\.backup, as an update's does).
 InstallResult add_staged_mod(const std::wstring& modsFolder, const StagedMod& staged, const std::wstring& oldVersion);
 
 // `requireSigned` (a nightly launcher): every DLL of the mod must carry Sim-QVFR's own signature (install.h
-// unofficial_binary), or nothing is installed.
+// unofficial_binary), or nothing is installed. `core`: this launcher's version: a release that needs a newer Sim-QVFR
+// (its mod.json minSimQvfr) isn't installed, and the error says which.
 InstallResult install_mod_release(const std::wstring& modsFolder, const std::wstring& id, const ModRelease& release,
                                   const std::wstring& oldVersion, const std::function<void(const InstallProgress&)>& progress,
-                                  bool requireSigned = false);
+                                  bool requireSigned = false, const std::wstring& core = {});
 // After an install or Go back of Sim-QVFR's own mod `id` (first_party_mod): each DLL in mods\<id> that its
 // SHA256.txt lists with that very hash (a release's, already checked against GitHub's) recorded as first-party in
 // `ini` (mod_trust.h record_first_party_update), so an unsigned build doesn't ask for it as a community mod's. Never

@@ -49,6 +49,9 @@ struct ModEntry {
     std::wstring license;  // its source's licence (an SPDX id: "MIT", "GPL-3.0-only"; required with source)
     std::wstring dllPath;  // <folder>\<dll>
     std::wstring sdk;      // the SDK it was built with (mod.json "sdk", stamped by SqvfrMod.cmake); empty: unknown
+    // The oldest Sim-QVFR it needs (mod.json "minSimQvfr", a version such as "1.2.4-nightly.20261126"); empty: any
+    // with its ABI. The launcher won't add or update to a mod that needs a newer Sim-QVFR than it is.
+    std::wstring minSimQvfr;
     int abi = 0;           // the mod ABI it says it uses (mod.json "abi"); 0: unknown
     std::vector<std::wstring> games;  // the games it covers (their ids)
     std::vector<ModSetting> settings;

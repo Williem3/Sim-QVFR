@@ -257,10 +257,15 @@ try {
             New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
             Copy-Item -LiteralPath (Join-Path $work "build\Release\$file") -Destination $target
         }
-        # Each mod's version is this package's (the launcher's Settings > Mods compares it with a mod release's).
+        # Each mod keeps its own version (its mod.json in src/games/<game>/: bumped when that mod is released on its own,
+        # tools/publish-mod.ps1); the package stamps the SDK it was built with. A first-party mod.json must have a
+        # version and the oldest Sim-QVFR it needs (minSimQvfr), or the package stops.
         foreach ($manifest in ($firstPartyMods | Where-Object { $_ -like '*mod.json' })) {
             $path = Join-Path $stage $manifest
-            $text = [IO.File]::ReadAllText($path) -replace '"version"\s*:\s*"[^"]*"', ('"version": "' + $Version + '", "sdk": "' + $Version + '"')
+            $text = [IO.File]::ReadAllText($path)
+            if ($text -notmatch '"version"\s*:\s*"\d+\.\d+\.\d+[^"]*"') { throw "$manifest has no version of its own (""version"": ""1.0.0"")" }
+            if ($text -notmatch '"minSimQvfr"\s*:\s*"\d[^"]*"') { throw "$manifest has no minSimQvfr (the oldest Sim-QVFR it needs)" }
+            $text = $text -replace '("version"\s*:\s*"[^"]*")', ('$1, "sdk": "' + $Version + '"')
             [IO.File]::WriteAllText($path, $text)
         }
     }
@@ -365,7 +370,8 @@ try {
                     $relative = $_.FullName.Substring($modFolder.Length).TrimStart('\', '/').Replace('\', '/')
                     '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash, $relative
                 } | Set-Content -LiteralPath (Join-Path $modFolder 'SHA256.txt') -Encoding ASCII
-            $modArchive = Join-Path (Split-Path -Parent $archive) "sqvfr-mod-$id-$Version.zip"
+            $modVersion = (Get-Content -LiteralPath (Join-Path $modFolder 'mod.json') -Raw | ConvertFrom-Json).version
+            $modArchive = Join-Path (Split-Path -Parent $archive) "sqvfr-mod-$id-$modVersion.zip"
             Compress-Archive -Path (Join-Path $modFolder '*') -DestinationPath $modArchive
             Remove-Item -LiteralPath (Join-Path $modFolder 'SHA256.txt')
             Write-Output "Mod archive:     $modArchive"

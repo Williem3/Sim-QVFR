@@ -51,6 +51,12 @@ std::wstring mods_folder_path() {
     return ((inLayer ? layer.parent_path() : layer) / L"mods").wstring();
 }
 
+// This launcher's version (launcher_version.h), which a mod's minSimQvfr is compared with.
+std::wstring core_version() {
+    const std::string v = SIM_QVFR_VERSION;
+    return std::wstring(v.begin(), v.end());
+}
+
 std::wstring short_hash(const std::string& sha) { return std::wstring(sha.begin(), sha.begin() + std::min<size_t>(12, sha.size())); }
 
 std::wstring widen_reason(const std::string& why) { return std::wstring(why.begin(), why.end()); }
@@ -97,7 +103,7 @@ void start_mod_install(size_t i, bool back) {
         w->id = id;
         w->result = back ? restore_mod_backup(folder, id, version)
                          : install_mod_release(folder, id, release, version, [](const InstallProgress&) {},
-                                               channel_named(SIM_QVFR_CHANNEL) == Channel::Nightly);
+                                               channel_named(SIM_QVFR_CHANNEL) == Channel::Nightly, core_version());
         // Sim-QVFR's own mod from its own release: first-party on an unsigned build too (no approval asked).
         if (w->result.ok)
             record_mod_update(ini, folder, id);
@@ -1047,7 +1053,7 @@ void start_mod_add(const std::wstring& zip) {
         w->kind = ModWork::Kind::Stage;
         std::error_code ec;
         std::filesystem::create_directories(folder, ec);
-        w->staged = stage_mod_zip(folder, zip);
+        w->staged = stage_mod_zip(folder, zip, core_version());
         if (!PostMessageW(hwnd, kModWorkMessage, 0, reinterpret_cast<LPARAM>(w)))
             delete w;
     }).detach();

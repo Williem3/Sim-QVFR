@@ -1,5 +1,7 @@
 #include "mod_catalog.h"
 
+#include "update_check.h"
+
 #include <cstdio>
 #include <cmath>
 #include <algorithm>
@@ -104,6 +106,11 @@ bool parse_mod_manifest(const std::string& text, ModEntry& mod, std::wstring& er
     mod.source = valid_source_link(source) ? ascii_wide(source) : std::wstring();
     mod.license = shown(root.string_at("license"), 40);
     mod.sdk = shown(root.string_at("sdk"), 32);
+    mod.minSimQvfr = shown(root.string_at("minSimQvfr"), 32);
+    if (!mod.minSimQvfr.empty() && !known_version(mod.minSimQvfr)) {
+        error = L"mod.json's minSimQvfr isn't a version (\"1.2.4\", \"1.2.4-nightly.20261126\")";
+        return false;
+    }
     mod.abi = 0;
     if (const json::Value* abi = root.find("abi"); abi && abi->type == json::Value::Type::Number &&
                                                    abi->text.size() <= 4 && abi->text.find_first_not_of("0123456789") == std::string::npos)
