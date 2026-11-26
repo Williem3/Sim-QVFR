@@ -84,6 +84,8 @@ std::unique_ptr<PluginAdapter> load_checked_mod(const std::wstring& path, const 
     in.firstPartyPath = firstPartyPath && (shipped_by_package(path, in.mod.sha256) ||
                                            recorded_first_party_update(ini, id, in.mod.sha256));
     in.onlineLaunch = onlineLaunch;
+    // Its tier, from the mod.json beside it: one that patches game code never runs while an anti-cheat runs.
+    in.patchesGameCode = manifest_patches_game_code(std::filesystem::path(path).parent_path().wstring());
     // (never a file of the package's own mods folder, whatever folder the user named)
     in.developerFolder = in_developer_folder(path, developer_folder(ini)) && !in_developer_folder(path, mods_folder());
     if (in.developerFolder)

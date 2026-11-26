@@ -110,6 +110,9 @@ struct ModEntry {
     std::wstring updatesRepo, updatesAsset, updatesProblem;
     bool updatesPrerelease = false;
     int abi = 0;           // the mod ABI it says it uses (mod.json "abi"); 0: unknown
+    // mod.json "patchesGameCode": true: it changes the game's own code or memory, not only what the game asks of the
+    // API. It never runs while a game's anti-cheat runs (no Allow online), and is never curated (mod_trust.h).
+    bool patchesGameCode = false;
     std::vector<std::wstring> games;  // the games it covers (their ids)
     std::vector<ModSetting> settings;
     std::wstring error;    // why the mod is unusable (mod.json missing or wrong); settings.json errors go to settingsError

@@ -1542,6 +1542,59 @@ void mod_faults_turn_it_off() {
 
 }  // namespace
 
+// The "patches game code" tier (mod.json "patchesGameCode"): never while an anti-cheat runs, whatever else the mod is;
+// offline it loads as its tier says, the log saying it patches game code; never curated.
+void patches_game_code_tier() {
+    using simqvfr::mod_api::decide_mod_trust;
+    using simqvfr::mod_api::ModTrust;
+    using simqvfr::mod_api::TrustInput;
+    const std::string hash(64, 'a');
+    TrustInput c;
+    c.mod.sha256 = hash;
+    c.mod.signatureTrusted = true;
+    c.mod.thumbprint = L"0123456789ABCDEF0123456789ABCDEF01234567";
+    c.mod.signer = L"Some Author";
+    c.approval.sha256 = hash;
+    c.approval.online = true;
+    c.patchesGameCode = true;
+    const auto offline = decide_mod_trust(c);
+    check(offline.trust == ModTrust::Community && offline.why.find("patches game code") != std::string::npos,
+          "tier: approved, a mod that patches game code loads offline, and the log says it patches game code");
+    c.onlineLaunch = true;
+    const auto online = decide_mod_trust(c);
+    check(online.trust == ModTrust::Refused && online.why.find("patches game code") != std::string::npos,
+          "tier: never while an anti-cheat runs, even signed and allowed online");
+    TrustInput official = c;
+    official.mod.thumbprint = L"4683DA63C881A76D5A1E803751B481F621ADF9C1";
+    official.coreOfficial = true;
+    check(decide_mod_trust(official).trust == ModTrust::Refused, "tier: not even an official one");
+    TrustInput developer = c;
+    developer.developerFolder = true;
+    developer.onlineLaunch = false;
+    check(decide_mod_trust(developer).trust == ModTrust::Community, "tier: a developer's own build, offline: as before");
+    c.patchesGameCode = false;
+    check(decide_mod_trust(c).trust == ModTrust::Community && decide_mod_trust(c).why.find("patches") == std::string::npos,
+          "tier: the same mod without the flag runs online as allowed");
+    check(!simqvfr::mod_api::may_be_curated(true) && simqvfr::mod_api::may_be_curated(false),
+          "tier: never curated");
+
+    // mod.json's flag, as the core reads it beside the DLL.
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / L"sqvfr-tier-test";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir);
+    const auto manifest = [&](const char* text) {
+        std::ofstream(dir / L"mod.json", std::ios::binary) << text;
+        return simqvfr::mod_api::manifest_patches_game_code(dir.wstring());
+    };
+    check(manifest(R"({"id":"x","patchesGameCode":true})"), "tier: the core reads patchesGameCode");
+    check(!manifest(R"({"id":"x","patchesGameCode":false})") && !manifest(R"({"id":"x"})") &&
+              !manifest(R"({"id":"x","patchesGameCode":"yes"})") && !manifest("not json"),
+          "tier: false, absent, not a bool or no JSON: not that tier");
+    std::filesystem::remove_all(dir, ec);
+    check(!simqvfr::mod_api::manifest_patches_game_code(dir.wstring()), "tier: no mod.json: not that tier");
+}
+
 int SIM_QVFR_TEST_MAIN() {
     refuses_other_tables();
     defaults_beyond_the_table();
@@ -1551,6 +1604,7 @@ int SIM_QVFR_TEST_MAIN() {
     host_names_the_game();
     scs_through_the_tables();
     trust_rules();
+    patches_game_code_tier();
     scs_dll_through_the_loader();
     host_d3d11_hooks_on_warp();
     host_table_filled();

@@ -367,6 +367,7 @@ StagedMod stage_mod_zip(const std::wstring& modsFolder, const std::wstring& zipT
     s.source = m.source;
     s.license = m.license;
     s.minSimQvfr = m.minSimQvfr;
+    s.patchesGameCode = m.patchesGameCode;
     s.replaces = fs::exists(mods / m.id, ec);
     return s;
 }

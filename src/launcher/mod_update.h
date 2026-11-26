@@ -52,6 +52,7 @@ struct StagedMod {
     bool replaces = false;     // mods\<id> is there already (it is kept as mods\.backup\<id>-<its version>)
     std::wstring minSimQvfr;   // the oldest Sim-QVFR it needs (mod.json), empty: any
     bool hashList = false;     // its zip has a SHA256.txt (every file checked against it)
+    bool patchesGameCode = false;  // mod.json "patchesGameCode": the Add sheet says it
     std::wstring error;        // why it can't be added; empty: it can
 };
 // `core`: this launcher's version (needs_newer_core): a mod that needs a newer Sim-QVFR isn't added.

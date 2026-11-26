@@ -16,6 +16,7 @@
 #include <iterator>
 #include <vector>
 
+#include "../json.h"
 #include "../sha256_file.h"
 
 namespace simqvfr::mod_api {
@@ -105,12 +106,49 @@ bool shipped_by_package(const std::wstring& dllPath, const std::string& sha256) 
     return false;  // the package lists no such file: it isn't ours
 }
 
+bool manifest_patches_game_code(const std::wstring& modFolder) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path manifest = fs::path(modFolder) / L"mod.json";
+    if (modFolder.empty() || !fs::is_regular_file(manifest, ec) || fs::file_size(manifest, ec) > 256 * 1024)
+        return false;
+    std::ifstream in(manifest, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    json::Value root;
+    if (!json::parse(text, root) || root.type != json::Value::Type::Object)
+        return false;
+    const json::Value* flag = root.find("patchesGameCode");
+    return flag && flag->type == json::Value::Type::Bool && flag->boolean;
+}
+
+namespace {
+
+TrustVerdict decide_tier_blind(const TrustInput& in);
+
+}  // namespace
+
 TrustVerdict decide_mod_trust(const TrustInput& in) {
     TrustVerdict v;
     if (in.mod.sha256.empty()) {
         v.why = "the file can't be read";
         return v;
     }
+    // A mod that patches the game's code never runs while an anti-cheat runs: no tier, signature or Allow online
+    // changes that.
+    if (in.patchesGameCode && in.onlineLaunch) {
+        v.why = "it patches game code (mod.json patchesGameCode): it never runs while the anti-cheat runs";
+        return v;
+    }
+    v = decide_tier_blind(in);
+    if (in.patchesGameCode && v.trust != ModTrust::Refused)
+        v.why += "; patches game code (mod.json patchesGameCode): offline only";
+    return v;
+}
+
+namespace {
+
+TrustVerdict decide_tier_blind(const TrustInput& in) {
+    TrustVerdict v;
     if (in.mod.signatureTrusted && official_thumbprint(in.mod.thumbprint)) {
         v.trust = ModTrust::Official;
         v.why = "signed by Sim-QVFR's maintainer";
@@ -163,6 +201,8 @@ TrustVerdict decide_mod_trust(const TrustInput& in) {
             (signer.empty() ? std::string(", unsigned") : ", signed by its author " + signer);
     return v;
 }
+
+}  // namespace
 
 const char* trust_label(ModTrust trust) {
     switch (trust) {

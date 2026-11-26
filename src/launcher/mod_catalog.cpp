@@ -111,6 +111,12 @@ bool parse_mod_manifest(const std::string& text, ModEntry& mod, std::wstring& er
         error = L"mod.json's minSimQvfr isn't a version (\"1.2.4\", \"1.2.4-nightly.20261126\")";
         return false;
     }
+    const json::Value* patches = root.find("patchesGameCode");
+    mod.patchesGameCode = patches && patches->type == json::Value::Type::Bool && patches->boolean;
+    if (patches && patches->type != json::Value::Type::Bool) {
+        error = L"mod.json's patchesGameCode isn't true or false";
+        return false;
+    }
     mod.abi = 0;
     if (const json::Value* abi = root.find("abi"); abi && abi->type == json::Value::Type::Number &&
                                                    abi->text.size() <= 4 && abi->text.find_first_not_of("0123456789") == std::string::npos)
@@ -512,6 +518,7 @@ ModStatus mod_status(const ModEntry& mod, const std::wstring& ini, bool coreOffi
                         (mod_api::shipped_by_package(mod.dllPath, st.facts.sha256) ||
                          mod_api::recorded_first_party_update(ini, mod.id, st.facts.sha256));
     in.developerFolder = mod.developer;
+    in.patchesGameCode = mod.patchesGameCode;
     st.offline = mod_api::decide_mod_trust(in);
     in.onlineLaunch = true;
     st.online = mod_api::decide_mod_trust(in);

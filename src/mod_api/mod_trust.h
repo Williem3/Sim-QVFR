@@ -17,6 +17,10 @@
 //     project's build\mods\Release>) loads straight from there without its file's approval, so each rebuild runs at the
 //     next launch. Offline only, whatever its signature and "Allow online"; still labelled third-party.
 //   - Refused: anything else; the game then runs with its identity alone (the layer only logs).
+// A mod whose mod.json says "patchesGameCode": true (it changes the game's own code or memory, beyond the API calls
+// the core's services observe) is refused in every launch an anti-cheat protects, whatever its tier, signature or
+// "Allow online": nothing overrides it. It is never curated (may_be_curated). The core's own hooking services stay
+// first-party only, as before (host_services.cpp): the tier says what the mod does by its own means.
 #pragma once
 
 #include <string>
@@ -69,6 +73,7 @@ struct TrustInput {
     bool firstPartyPath = false; // a first-party id and the package's own file (shipped_by_package)
     bool onlineLaunch = false;   // the game's anti-cheat protects this launch
     bool developerFolder = false; // developer mode: the file is in the user's developer folder (developer_folder)
+    bool patchesGameCode = false; // its mod.json's "patchesGameCode" (manifest_patches_game_code)
 };
 
 enum class ModTrust { Official, FirstPartyUnsignedBuild, Community, Refused };
@@ -79,6 +84,13 @@ struct TrustVerdict {
 };
 
 TrustVerdict decide_mod_trust(const TrustInput& in);
+
+// Whether the mod.json in `modFolder` says "patchesGameCode": true. False when it doesn't, or can't be read.
+bool manifest_patches_game_code(const std::wstring& modFolder);
+// Whether a mod may ever be listed as Verified / curated by Sim-QVFR: never one that patches game code.
+inline bool may_be_curated(bool patchesGameCode) { return !patchesGameCode; }
+// "patches game code" for the log and reports, or "".
+inline const char* tier_label(bool patchesGameCode) { return patchesGameCode ? "patches game code" : ""; }
 
 // The label the log and the report use ("official", "first-party, unsigned build", "third-party", "refused").
 const char* trust_label(ModTrust trust);

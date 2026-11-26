@@ -151,6 +151,8 @@ void confirm_add(const StagedMod& staged) {
         text += L" " + std::wstring(tr(L"It replaces the one installed, which is kept so you can go back."));
     if (!mod_api::first_party_mod(staged.id))
         text += L"\n\n" + std::wstring(tr(L"It wasn’t made by Sim-QVFR: it won’t run until you approve it in Settings > Mods."));
+    if (staged.patchesGameCode)
+        text += L"\n\n" + std::wstring(tr(L"It patches the game’s code. It never runs while a game’s anti-cheat is active."));
     s.text = text;
     s.buttons = {tr(L"Cancel"), tr(L"Add")};
     s.focus = 1;
@@ -248,6 +250,15 @@ void approve(size_t i) {
                  L"author signs the update with the same certificate.",
                  {{L"mod", m.name}, {L"signed", signed_line(st)}});
     s.buttons = {tr(L"Cancel"), tr(L"Approve")};
+    // A mod that patches game code: said first, and approving it confirms that.
+    if (m.patchesGameCode) {
+        s.text = trf(L"{mod} patches the game’s code: it changes the game itself, not only what the game asks of "
+                     L"Windows and the GPU. A game update can break it, and it can crash the game or change how it "
+                     L"plays. It never runs while a game’s anti-cheat is active, and can’t be allowed online.",
+                     {{L"mod", m.name}}) +
+                 L"\n\n" + s.text;
+        s.buttons = {tr(L"Cancel"), tr(L"I Understand, Approve")};
+    }
     s.focus = 0;
     s.danger = true;
     const std::wstring id = m.id;
@@ -271,6 +282,11 @@ void allow_online(size_t i) {
     const ModStatus& st = app.modStatus[i];
     if (st.offline.trust != ModTrust::Community)
         return;
+    if (m.patchesGameCode) {
+        notify(tr(L"Offline only"), trf(L"{mod} patches the game’s code, so it never runs while a game’s anti-cheat runs.",
+                                        {{L"mod", m.name}}));
+        return;
+    }
     if (!st.facts.signatureTrusted) {
         notify(tr(L"Offline only"), trf(L"{mod} isn’t signed by its author, so it can’t run while a game’s anti-cheat runs. "
                                         L"Its author can sign it to make that possible.",
@@ -422,6 +438,8 @@ std::vector<PillSpec> row_pills(size_t i) {
         p.push_back({2, tr(L"Won’t load"), nullptr, false});
         return p;
     }
+    if (m.patchesGameCode)  // whatever else it is: said first
+        p.push_back({1, tr(L"Patches game code"), kIconWarn, false});
     if (m.developer) {
         p.push_back({1, tr(L"Developer folder · offline only"), nullptr, false});
         return p;
@@ -664,6 +682,21 @@ float details_content(size_t i, float x, float y, float w, bool draw) {
                                 }
                                 return cy + 20;
                             }});
+        if (m.error.empty() && m.patchesGameCode)
+            rows.push_back({tr(L"Game code"), [](float vx, float vy, float vw, bool d) {
+                                const std::wstring text =
+                                    tr(L"It changes the game’s own code, beyond what Sim-QVFR’s services do. It never runs "
+                                       L"while a game’s anti-cheat is active (it can’t be allowed online), and is never "
+                                       L"listed as verified.");
+                                const float th = app.canvas.measure_height(text, t::kCallout, vw);
+                                if (d) {
+                                    const float pw = pill(vx, vy - 1, 1, tr(L"Patches game code"), kIconWarn, false, true);
+                                    reader_text({vx, vy - 1, std::min(pw, vw), 22}, tr(L"Patches game code"));
+                                    app.canvas.text(text, t::kCallout, {vx, vy + 28, vw, th + 2}, col(app.c->label_secondary),
+                                                    Align::Leading, false, true);
+                                }
+                                return 28 + th;
+                            }});
         if (m.error.empty() && st.approvable) {
             rows.push_back({tr(L"Approval"), [&st](float vx, float vy, float vw, bool d) {
                                 const bool approved = st.offline.trust == ModTrust::Community;
@@ -690,12 +723,13 @@ float details_content(size_t i, float x, float y, float w, bool draw) {
                             }});
             const int n = static_cast<int>(i);
             if (!(st.offline.trust == ModTrust::Community && !st.facts.signatureTrusted))  // else the banner says it
-            rows.push_back({tr(L"Online"), [&st, n](float vx, float vy, float vw, bool d) {
+            rows.push_back({tr(L"Online"), [&st, &m, n](float vx, float vy, float vw, bool d) {
                                 const bool approved = st.offline.trust == ModTrust::Community;
-                                if (!st.facts.signatureTrusted || !approved) {
-                                    const std::wstring text = !st.facts.signatureTrusted
-                                                                  ? tr(L"Never runs while a game’s anti-cheat is active")
-                                                                  : tr(L"Approve it first.");
+                                if (!st.facts.signatureTrusted || !approved || m.patchesGameCode) {
+                                    const std::wstring text =
+                                        m.patchesGameCode ? tr(L"Never runs while a game’s anti-cheat is active: it patches game code")
+                                        : !st.facts.signatureTrusted ? tr(L"Never runs while a game’s anti-cheat is active")
+                                                                     : tr(L"Approve it first.");
                                     const float th = app.canvas.measure_height(text, t::kBodyMedium, vw);
                                     if (d)
                                         app.canvas.text(text, t::kBodyMedium, {vx, vy, vw, th + 2}, col(app.c->label),
@@ -1088,6 +1122,7 @@ std::vector<BlameMod> blame_mods() {
         b.source = m.source;
         b.folder = m.folder;
         b.developer = m.developer;
+        b.patchesGameCode = m.patchesGameCode;
         // the core's own decision: a mod it takes for third-party is a community mod (its author's)
         b.thirdParty = m.developer || (i < app.modStatus.size() && app.modStatus[i].offline.trust == ModTrust::Community);
         out.push_back(std::move(b));
@@ -1720,6 +1755,8 @@ bool mod_game_card(Card& card) {
         const ModStatus* st = index < app.modStatus.size() ? &app.modStatus[index] : nullptr;
         if (st && st->offline.trust == mod_api::ModTrust::Refused)
             b.note(tr(L"It doesn’t run until you approve it in Settings > Mods."));
+        if (m.patchesGameCode)
+            b.chip(1, tr(L"Patches game code: offline only, never while an anti-cheat runs"));
         if (!m.source.empty())
             b.action(tr(L"Source code"), m.source + (m.license.empty() ? L"" : L" (" + m.license + L")"),
                      static_cast<Ctl>(kModSource0 + static_cast<int>(index)), tr(L"View Source"));

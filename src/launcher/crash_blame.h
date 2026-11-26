@@ -54,6 +54,7 @@ struct BlameMod {
     std::wstring folder;                              // where its DLL is
     bool thirdParty = false;                          // not Sim-QVFR's: its author's (a developer folder's too)
     bool developer = false;                           // from developer mode's developer folder
+    bool patchesGameCode = false;                     // its mod.json's "patchesGameCode" (mod_catalog.h)
     bool operator==(const BlameMod&) const = default;
 };
 

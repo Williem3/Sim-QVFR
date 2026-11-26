@@ -70,6 +70,13 @@ void crash_blame_checks() {
     CrashBlame b = blame_fault(f, mods);
     check(b.owner == CrashOwner::TheirMod && b.mod.id == L"hello" && b.moduleName == L"sqvfr-mod-hello.dll",
           "crash blame: a fault in a community mod's DLL is its author's");
+    {
+        CrashBlame patched = b;
+        patched.mod.patchesGameCode = true;
+        check(blame_text(patched).find(L"which patches game code") != std::wstring::npos &&
+                  blame_text(b).find(L"patches") == std::wstring::npos,
+              "crash blame: the report says a mod patches game code");
+    }
     check(blame_text(b).find(L"community mod Hello v0.1.0 by Ann") != std::wstring::npos &&
               blame_text(b).find(L"https://example.org/hello") != std::wstring::npos,
           "crash blame: the report line names the mod, its version, author and link");
@@ -1048,6 +1055,17 @@ void mod_catalog_checks() {
           "mods: a good mod.json is read (a game with a bad id left out)");
     check(m.source == L"https://github.com/someone/demo" && m.license == L"MIT", "mods: its source link and licence");
     check(m.sdk.empty() && m.abi == 0, "mods: no sdk or abi: unknown");
+    check(!m.patchesGameCode, "mods: a mod.json without patchesGameCode doesn't patch game code");
+    {
+        ModEntry p;
+        check(parse_mod_manifest(R"({"id":"demo","dll":"demo.dll","source":"https://github.com/someone/demo","license":"MIT",
+                                    "patchesGameCode":true})", p, error) && p.patchesGameCode,
+              "mods: patchesGameCode is read");
+        ModEntry q;
+        check(!parse_mod_manifest(R"({"id":"demo","dll":"demo.dll","source":"https://github.com/someone/demo","license":"MIT",
+                                     "patchesGameCode":"yes"})", q, error),
+              "mods: a patchesGameCode that isn't true or false refuses the mod.json");
+    }
     ModEntry stamped;
     check(parse_mod_manifest(R"({"sdk":"1.2.3-nightly.20261124","abi":1,"id":"demo","dll":"demo.dll",
                                 "source":"https://github.com/someone/demo","license":"MIT"})",
@@ -1160,6 +1178,18 @@ void mod_catalog_checks() {
     put(dir / L"mods" / L"demo" / L"demo.dll", "an update");
     st = mod_status(demo, ini, false);
     check(st.offline.trust == mod_api::ModTrust::Refused && st.approvable, "mods: a changed DLL needs approving again");
+    {
+        ModEntry patching = demo;
+        patching.patchesGameCode = true;
+        mod_api::ModApproval again;
+        again.sha256 = mod_status(patching, ini, false).facts.sha256;
+        again.online = true;
+        mod_api::write_mod_approval(ini, L"demo", again);
+        const ModStatus ps = mod_status(patching, ini, false);
+        check(ps.offline.trust == mod_api::ModTrust::Community && ps.online.trust == mod_api::ModTrust::Refused &&
+                  ps.online.why.find("patches game code") != std::string::npos,
+              "mods: a mod that patches game code, approved: offline yes, online never");
+    }
     fs::remove_all(dir, ec);
 }
 

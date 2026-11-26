@@ -335,8 +335,10 @@ std::wstring blame_text(const CrashBlame& b) {
     switch (b.owner) {
     case CrashOwner::TheirMod:
         return where + L": the community mod " + mod() + (b.mod.developer ? L", from the developer folder" : L"") +
+               (b.mod.patchesGameCode ? L", which patches game code" : L"") +
                (b.mod.source.empty() ? L"" : L"; report it at " + b.mod.source);
-    case CrashOwner::OurMod: return where + L": Sim-QVFR's own mod " + mod();
+    case CrashOwner::OurMod:
+        return where + L": Sim-QVFR's own mod " + mod() + (b.mod.patchesGameCode ? L", which patches game code" : L"");
     case CrashOwner::Core:
         return where + L": Sim-QVFR's core" +
                (b.fault.from == CrashFault::From::Guard && !b.fault.modId.empty()
