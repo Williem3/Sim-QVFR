@@ -1213,6 +1213,10 @@ void note_fog_volume(ID3D11UnorderedAccessView* uav, int eye) {
         f = FogVolume{};
     f.eye = eye;
     f.game = d;
+    if (!cutPhase) {  // ACC's grid (the value map's fog pairs; the cut's are set by cut_fog)
+        fogGrid[0] = d.Width;
+        fogGrid[1] = d.Height;
+    }
     if (first)
         simqvfr::logf("acc api focus: fog volumes %ux%ux%u (format %d): each focus view's a twin resampled from its eye's",
                       d.Width, d.Height, d.Depth, static_cast<int>(d.Format));
@@ -3095,8 +3099,8 @@ void build_value_map() {
         valueMap.eyeBuffer[1] == eyeBuffer[1] && valueMap.hzb[0] == hzbSize[0] && valueMap.hzb[1] == hzbSize[1] &&
         valueMap.projX == eyes[0].proj[0] && valueMap.remapA == (cutPhase ? 1.0 : eyes[0].now.a) &&
         valueMap.eyeGeom[0] == mapGeom[0] && valueMap.eyeGeom[1] == mapGeom[1] && valueMap.eyeGeom[2] == mapGeom[2] &&
-        valueMap.post == mapPost && valueMap.fog[0] == (cutPhase ? cutFogGrid[0] : 0u) &&
-        valueMap.fog[1] == (cutPhase ? cutFogGrid[1] : 0u))
+        valueMap.post == mapPost && valueMap.fog[0] == (cutPhase ? cutFogGrid[0] : fogGrid[0]) &&
+        valueMap.fog[1] == (cutPhase ? cutFogGrid[1] : fogGrid[1]))
         return;
     valueMap = ValueMap{};
     valueMap.stamp = ++valueMapBuilds;
@@ -3112,8 +3116,8 @@ void build_value_map() {
     valueMap.eyeGeom[1] = mapGeom[1];
     valueMap.eyeGeom[2] = mapGeom[2];
     valueMap.post = mapPost;
-    valueMap.fog[0] = cutPhase ? cutFogGrid[0] : 0u;
-    valueMap.fog[1] = cutPhase ? cutFogGrid[1] : 0u;
+    valueMap.fog[0] = cutPhase ? cutFogGrid[0] : fogGrid[0];
+    valueMap.fog[1] = cutPhase ? cutFogGrid[1] : fogGrid[1];
     const auto up2 = [](double v) { return std::ceil(v / 2); };  // UE's DivideAndRoundUp(x, 2)
     const double w = mapGeom[0], h = mapGeom[1], x1 = mapGeom[2], bw = eyeBuffer[0],
                  bh = eyeBuffer[1];
@@ -3143,6 +3147,13 @@ void build_value_map() {
             add(1.0 / fogGrid[k], 1.0 / cutFogGrid[k]);
             add(1.0 / (8.0 * fogGrid[k]), 1.0 / (8.0 * cutFogGrid[k]));
         }
+    } else if (!cutPhase && fogGrid[0] && fogGrid[1]) {
+        // The fog's own parameters (VolumetricFog's SVPosToVolumeUV = 1 / (froxels x 8), outside the View: ACC's
+        // compute pass after the reflections, cb2/cb4 [3].xy; 2026-11-26 dump 1494): the focus view's pixels onto its
+        // twin volume's whole extent, as the View's (patch_fog_factors). Left as the eye's they read the first 70% of
+        // the twin volume: the fog's light shifted in the focus views (the grandstand glass).
+        add(1.0 / (8.0 * fogGrid[0]), 1.0 / fw);
+        add(1.0 / (8.0 * fogGrid[1]), 1.0 / fh);
     }
     for (const auto& [e, f] : std::vector<std::pair<double, double>>{{w, fw}, {h, fh}, {bw, fbw}, {bh, fbh}, {wh, fwh},
                                                                      {hh, fhh}, {bwh, fbwh}, {bhh, fbhh}}) {
