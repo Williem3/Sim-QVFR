@@ -256,7 +256,6 @@ double cutScale = 1;    // as taken at a frame's start
 // the cut's width and its right eye's x and every such value was mapped to one of them (2026-11-25 08:20 log).
 int cutGap = 2;
 constexpr double kMinCut = 0.5;  // NGX's lowest render size for ACC's DLSS feature, of its output
-double roomScale = 1;  // R2's room: ACC's eyes rendered this many times their output size (the cut keeps the output)
 int cutW = 0, cutH = 0;  // each eye's drawn size while cut (its corner: eye 0 at 0,0, eye 1 at cutW + 2, 0)
 int cut_buffer_dim(int axis);  // the game's eye targets (cutPhase: the pair's "buffer" is the game's own)
 bool batch_reads(ID3D11Resource* r);     // a batched draw reads it as the game's own
@@ -510,6 +509,52 @@ bool acc_dlss_now() { return periphery_dlaa_sequence() != accEvalSeen; }
 // the right eye smeared and went black).
 uint64_t accEyeSeen[2] = {0, 0};
 bool acc_dlss_done(int e) { return periphery_dlaa_eye_sequence(e) != accEyeSeen[e ? 1 : 0]; }
+// R2's room (option B): before an eye's DLSS its passes work at its View's size (the output times the room, the cut
+// keeping the output's share in the corner); after it, ACC's post chain works at the output: the eye's geometry is
+// the output's from its DLSS evaluation on (2026-11-26 run 18:51: the tone pass at 0,0 2076x1667 into 4152x1667 for
+// an eye of 3633x2918 was no eye's, no focus view was composed). Put back at the next frame's start.
+double roomScale = 1;
+int mapEye = -1;  // the eye a per-eye redraw is for (build_value_map's geometry), -1 none (two-eye draws: pre-DLSS)
+struct EyeGeometry {
+    float size[2] = {}, rectMin[2] = {};
+    bool post = false;
+} preGeometry[2];
+unsigned roomPostLogged = 0;
+void room_post_geometry() {
+    if (roomScale <= 1.001)
+        return;
+    for (int e = 0; e < 2; ++e) {
+        EyeGeometry& g = preGeometry[e];
+        if (g.post || !eyes[e].valid || !acc_dlss_done(e))
+            continue;
+        const PeripheryDlaaEval ev = periphery_dlaa_last_eval();
+        if (!ev.eyeOutput[0] || !ev.eyeOutput[1])
+            continue;
+        std::memcpy(g.size, eyes[e].eyeSize, sizeof(g.size));
+        std::memcpy(g.rectMin, eyes[e].eyeRectMin, sizeof(g.rectMin));
+        g.post = true;
+        eyes[e].eyeSize[0] = static_cast<float>(ev.eyeOutput[0]);
+        eyes[e].eyeSize[1] = static_cast<float>(ev.eyeOutput[1]);
+        eyes[e].eyeRectMin[0] = e == 0 ? 0.0f : static_cast<float>(ev.eyeOutput[0]);
+        eyes[e].eyeRectMin[1] = 0;
+        if (roomPostLogged < 2) {
+            ++roomPostLogged;
+            simqvfr::logf("acc api focus: the room: eye %d's passes after its DLSS at its output %ux%u at %.0f,0 (its View %gx%g "
+                          "at %g)", e, ev.eyeOutput[0], ev.eyeOutput[1], eyes[e].eyeRectMin[0], g.size[0], g.size[1],
+                          g.rectMin[0]);
+        }
+    }
+}
+void room_pre_geometry() {
+    for (int e = 0; e < 2; ++e) {
+        EyeGeometry& g = preGeometry[e];
+        if (!g.post)
+            continue;
+        g.post = false;
+        std::memcpy(eyes[e].eyeSize, g.size, sizeof(g.size));
+        std::memcpy(eyes[e].eyeRectMin, g.rectMin, sizeof(g.rectMin));
+    }
+}
 int out_x0(int e) { return e == 0 ? 0 : outW + 2; }
 int out_pair_width() { return 2 * outW + 2; }
 // The gaze (R1 step 7): as last handed over at xrLocateViews (another thread: under `mutex`), and this frame's copy,
@@ -2770,6 +2815,7 @@ void on_dispatch(ID3D11DeviceContext* c, UINT x, UINT y, UINT z) {
     std::lock_guard guard(mutex);
     ObserverClock clock(windowObserverMs);
     new_frame_if_needed();
+    room_post_geometry();
     flush_batch(3);
     if (fs.abOff)
         return;
@@ -2843,14 +2889,33 @@ struct ValueMap {
     UINT hzb[2] = {};
     float projX = 0;
     double remapA = 0;
+    float eyeGeom[3] = {};  // eye 0's size, eye 1's x: what the map was built for (the room's post geometry differs)
+    bool post = false;      // built for the room's post chain (the output's geometry)
     uint64_t stamp = 0;  // which build: rewrites cached for one build hold for it alone
 } valueMap;
 uint64_t valueMapBuilds = 0;
 
 void build_value_map() {
+    // The eye geometry the map is for (R2's room: the Views' before an eye's DLSS and in the cut; the output's for a
+    // redraw of an eye's pass after its DLSS, whichever eye's DLSS has run then: ACC runs each eye's MV, DLSS and post
+    // chain in turn, so the right eye's pre-DLSS passes come after the left eye's post chain)
+    const bool mapPost = roomScale > 1.001 && !cutPhase && mapEye >= 0 && acc_dlss_done(mapEye) && preGeometry[mapEye].post;
+    float mapGeom[3];
+    if (mapPost) {
+        const PeripheryDlaaEval ev = periphery_dlaa_last_eval();
+        mapGeom[0] = static_cast<float>(ev.eyeOutput[0]);
+        mapGeom[1] = static_cast<float>(ev.eyeOutput[1]);
+        mapGeom[2] = static_cast<float>(ev.eyeOutput[0]);  // the output pair: the right eye right after the left
+    } else {
+        mapGeom[0] = preGeometry[0].post ? preGeometry[0].size[0] : eyes[0].eyeSize[0];
+        mapGeom[1] = preGeometry[0].post ? preGeometry[0].size[1] : eyes[0].eyeSize[1];
+        mapGeom[2] = preGeometry[1].post ? preGeometry[1].rectMin[0] : eyes[1].eyeRectMin[0];
+    }
     if (valueMap.focusW == focusW && valueMap.focusH == focusH && valueMap.eyeBuffer[0] == eyeBuffer[0] &&
         valueMap.eyeBuffer[1] == eyeBuffer[1] && valueMap.hzb[0] == hzbSize[0] && valueMap.hzb[1] == hzbSize[1] &&
-        valueMap.projX == eyes[0].proj[0] && valueMap.remapA == (cutPhase ? 1.0 : eyes[0].now.a))
+        valueMap.projX == eyes[0].proj[0] && valueMap.remapA == (cutPhase ? 1.0 : eyes[0].now.a) &&
+        valueMap.eyeGeom[0] == mapGeom[0] && valueMap.eyeGeom[1] == mapGeom[1] && valueMap.eyeGeom[2] == mapGeom[2] &&
+        valueMap.post == mapPost)
         return;
     valueMap = ValueMap{};
     valueMap.stamp = ++valueMapBuilds;
@@ -2862,8 +2927,12 @@ void build_value_map() {
     valueMap.hzb[1] = hzbSize[1];
     valueMap.projX = eyes[0].proj[0];
     valueMap.remapA = cutPhase ? 1.0 : eyes[0].now.a;
+    valueMap.eyeGeom[0] = mapGeom[0];
+    valueMap.eyeGeom[1] = mapGeom[1];
+    valueMap.eyeGeom[2] = mapGeom[2];
+    valueMap.post = mapPost;
     const auto up2 = [](double v) { return std::ceil(v / 2); };  // UE's DivideAndRoundUp(x, 2)
-    const double w = eyes[0].eyeSize[0], h = eyes[0].eyeSize[1], x1 = eyes[1].eyeRectMin[0], bw = eyeBuffer[0],
+    const double w = mapGeom[0], h = mapGeom[1], x1 = mapGeom[2], bw = eyeBuffer[0],
                  bh = eyeBuffer[1];
     const double fw = focusW, fh = focusH, fx1 = focusW + gap_now(), fbw = pair_buffer_width(), fbh = pair_buffer_height();
     const double wh = up2(w), hh = up2(h), x1h = up2(x1), bwh = bw / 2, bhh = bh / 2;
@@ -2875,6 +2944,8 @@ void build_value_map() {
                                                  // integers: i3116 i1249 for the right eye at 1560, 1557x1250 in the
                                                  // 2026-11-23 20:02 census, CS0 floats 86-87).
                                                  {w - 1, fw - 1}, {h - 1, fh - 1}, {x1 + w - 1, fx1 + fw - 1}};
+    if (mapPost)  // the post chain's own targets: the two outputs side by side (the DLSS output it reads is bw)
+        px.push_back({2 * w, fbw});
     // bwh (3464) is x1 (3464) in UE's layout and fbwh is fx1 in ours: one entry.
     std::vector<std::pair<double, double>> all = px;
     const auto add = [&](double e, double f) { all.push_back({e, f}); };
@@ -4523,6 +4594,7 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
     if (e < 0 || (rtTop == 0 && !dsv))
         return false;
     flush_batch(4);
+    mapEye = e;  // (the room: its post geometry after its DLSS)
     build_value_map();
     ID3D11RenderTargetView* rtvTwin[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
     for (int i = 0; i < rtTop; ++i)
@@ -5180,6 +5252,7 @@ void reissue_eye_dispatch(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) 
         return;
     }
     flush_batch(4);
+    mapEye = e;  // (the room: its post geometry after its DLSS)
     build_value_map();
     ID3D11Buffer* csF[kSlots];
     drawGrid = LightGrid{};
@@ -6869,6 +6942,7 @@ void new_frame_if_needed() {
         return;
     flush_batch(5);
     leave_post_phase();  // the scene's twins again
+    room_pre_geometry();
     previousPrepass = fs.prepass;
     previousBase = fs.base;
     previousVelocity = fs.velocity;
@@ -7734,6 +7808,7 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
             if (c.game != b || c.stale || c.key != key || c.frame != fs.frame) {
                 if (!entered) {
                     enter_cut();
+                    mapEye = -1;
                     build_value_map();
                     entered = true;
                 }
@@ -7873,6 +7948,7 @@ void on_draw_before(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT insta
     else
         cutReadsLastOutput = false;
     enter_cut();
+    mapEye = -1;
     build_value_map();
     ID3D11Buffer* vsC[kSlots];
     ID3D11Buffer* psC[kSlots];
@@ -8014,6 +8090,7 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
     }
     note_last_output(context, true);
     enter_cut();
+    mapEye = -1;
     build_value_map();
     ID3D11Buffer* csC[kSlots];
     focus_cbs(c.cs, csC, e);
@@ -8075,6 +8152,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     ObserverClock clock(windowObserverMs);
     renderThread = GetCurrentThreadId();
     new_frame_if_needed();
+    room_post_geometry();
     if (fs.abOff)
         return;
     copy_dlaa_into_outputs(context);  // after ACC's DLSS for the right eye
