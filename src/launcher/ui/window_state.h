@@ -584,9 +584,11 @@ struct App {
     bool modsRead = false;
     std::wstring modsDeveloperFolder;  // developer mode's folder as last read (mod_trust.h developer_folder); empty: off
     bool coreOfficial = false;
-    // Their updates: the newest release of each of Sim-QVFR's own mods (by id) as last checked; a check or an
+    // Their updates: the newest release of each of Sim-QVFR's own mods, and of each community mod that names its own
+    // releases (by id), as last checked; a check or an
     // install running; what the last one said (tone 2: an error).
     std::map<std::wstring, ModRelease> modReleases;
+    std::map<std::wstring, std::wstring> modUpdateErrors;  // a community mod's releases that couldn't be read, and why
     bool modsChecked = false, modsBusy = false;
     int modDetail = -1;           // the mod whose Details are open over the Settings panel (pane_mods.cpp); -1 none
     bool modDetailTech = false;   // its Technical details shown

@@ -1,6 +1,7 @@
 // Offline check of the launcher's update check (update_check.h) and install (install.h): versions compared, the
 // newest release, the hash lists, a staged release installed into a folder and put back on a failure.
 #include "launcher_test_kit.h"
+#include "launcher/mod_catalog.h"
 #include "launcher/mod_update.h"
 #include "mod_api/mod_trust.h"
 #include "sha256_file.h"
@@ -515,6 +516,115 @@ int SIM_QVFR_TEST_MAIN() {
         const StagedMod claimed = _wsystem(packFake.c_str()) == 0 ? stage_mod_zip(mods.wstring(), fakeZip.wstring()) : StagedMod{};
         check(claimed.error.find(L"scs") != std::wstring::npos && claimed.folder.empty(),
               "mod add: an unsigned zip that claims a first-party id is refused");
+    }
+
+    {  // A community mod's own releases (mod.json "updates"), from its repository; here from a local copy of it, as
+       // developer mode's developer_releases folder serves them.
+        using simqvfr::launcher::community_download;
+        using simqvfr::launcher::install_community_release;
+        using simqvfr::launcher::newest_community_release;
+        using simqvfr::launcher::updates_repo;
+        using simqvfr::launcher::valid_updates_asset;
+        const auto put = [](const fs::path& p, const std::string& text) {
+            fs::create_directories(p.parent_path());
+            write_file(p.wstring(), text);
+        };
+        check(updates_repo("someone/demo-mod") == L"someone/demo-mod" &&
+                  updates_repo("https://github.com/someone/demo-mod/") == L"someone/demo-mod" &&
+                  updates_repo("someone").empty() && updates_repo("a/b/c").empty() && updates_repo("some one/x").empty() &&
+                  updates_repo("someone/..").empty() && updates_repo("http://github.com/someone/x").empty(),
+              "community updates: a repository is GitHub's owner/name");
+        check(valid_updates_asset("community-demo-beta-*.zip") && !valid_updates_asset("demo-*.dll") &&
+                  !valid_updates_asset("demo.zip") && !valid_updates_asset("demo-*-*.zip") && !valid_updates_asset("../*.zip"),
+              "community updates: an asset is a zip's name with one * for the version");
+        simqvfr::launcher::ModEntry m;
+        std::wstring error;
+        check(simqvfr::launcher::parse_mod_manifest(R"({"id":"demo","version":"0.1.0","dll":"demo.dll","source":"https://github.com/someone/demo-mod","license":"MIT",
+                                     "updates":{"repo":"someone/demo-mod","asset":"community-demo-beta-*.zip","prerelease":true}})", m, error) &&
+                  m.updatesRepo == L"someone/demo-mod" && m.updatesAsset == L"community-demo-beta-*.zip" && m.updatesPrerelease &&
+                  m.updatesProblem.empty(),
+              "community updates: mod.json's block is read");
+        check(simqvfr::launcher::parse_mod_manifest(R"({"id":"demo","version":"0.1.0","dll":"demo.dll","source":"https://github.com/someone/demo-mod","license":"MIT",
+                                     "updates":{"repo":"someone/demo-mod","asset":"demo.dll"}})", m, error) &&
+                  m.updatesRepo.empty() && !m.updatesProblem.empty(),
+              "community updates: a bad block is left out and said, the mod still reads");
+        m = {};
+        check(simqvfr::launcher::parse_mod_manifest(R"({"id":"scs","version":"1.0.0","dll":"sim-qvfr-scs.dll","updates":{"repo":"someone/x","asset":"x-*.zip"}})",
+                                 m, error) && m.updatesRepo.empty(),
+              "community updates: a first-party mod's come from Sim-QVFR's releases only");
+
+        const std::string dl = "https://github.com/someone/demo-mod/releases/download/";
+        check(community_download(dl + "v0.2.0/community-demo-beta-0.2.0.zip", L"someone/demo-mod") &&
+                  !community_download(dl + "v0.2.0/../x.zip", L"someone/demo-mod") &&
+                  !community_download("https://github.com/other/demo-mod/releases/download/v1/x.zip", L"someone/demo-mod") &&
+                  !community_download(dl + "a/b/c.zip", L"someone/demo-mod"),
+              "community updates: downloads only from the mod's own repository's releases");
+
+        // The release zip of version 0.2.0: the mod with a SHA256.txt.
+        const fs::path repoFolder = folder / "dev-releases" / "someone" / "demo-mod";
+        const fs::path build = folder / "community-build";
+        put(build / "mod.json", R"({"id":"demo","name":"Demo","version":"0.2.0","dll":"demo.dll","source":"https://github.com/someone/demo-mod","license":"MIT","updates":{"repo":"someone/demo-mod","asset":"community-demo-beta-*.zip"}})");
+        put(build / "demo.dll", "the 0.2.0 dll");
+        put(build / "SHA256.txt", simqvfr::sha256_file((build / "mod.json").c_str()) + "  mod.json\r\n" +
+                                      simqvfr::sha256_file((build / "demo.dll").c_str()) + "  demo.dll\r\n");
+        const fs::path asset = repoFolder / "v0.2.0" / "community-demo-beta-0.2.0.zip";
+        fs::create_directories(asset.parent_path(), ec);
+        const std::wstring packRelease = L"tar.exe -a -c -f \"" + asset.wstring() + L"\" -C \"" + build.wstring() + L"\" mod.json demo.dll SHA256.txt";
+        check(_wsystem(packRelease.c_str()) == 0, "community updates: the release zip is made");
+        const std::string zipSha = simqvfr::sha256_file(asset.c_str());
+        const std::string zipSize = std::to_string(fs::file_size(asset, ec));
+        const auto rel = [&](const std::string& tag, const std::string& name, const std::string& extra) {
+            return R"({"tag_name": ")" + tag + R"(", )" + extra + R"("assets": [{"name": ")" + name +
+                   R"(", "size": )" + zipSize + R"(, "digest": "sha256:)" + zipSha + R"(", "browser_download_url": ")" +
+                   dl + tag + "/" + name + R"("}]})";
+        };
+        const std::string releases = "[" + rel("v0.3.0-beta", "community-demo-beta-0.3.0.zip", R"("prerelease": true, )") + "," +
+                                     rel("v0.2.0", "community-demo-beta-0.2.0.zip", "") + "," +
+                                     rel("v0.9.0", "community-demo-beta-0.9.0.zip", R"("draft": true, )") + "," +
+                                     rel("v0.8.0", "other-mod-0.8.0.zip", "") + "]";
+        put(repoFolder / "releases.json", releases);
+        ModRelease r;
+        check(newest_community_release(releases, L"someone/demo-mod", L"community-demo-beta-*.zip", false, r) &&
+                  r.version == L"0.2.0" && r.zipSha256 == zipSha && r.tag == L"v0.2.0",
+              "community updates: the newest release with a matching asset (no draft, no pre-release, no other name)");
+        ModRelease pre;
+        check(newest_community_release(releases, L"someone/demo-mod", L"community-demo-beta-*.zip", true, pre) &&
+                  pre.version == L"0.3.0",
+              "community updates: pre-releases when the mod asks for them");
+        std::string body;
+        std::wstring fetchError;
+        check(simqvfr::launcher::fetch_community_releases(L"someone/demo-mod", (folder / "dev-releases").wstring(), body,
+                                                         fetchError) && body == releases,
+              "community updates: the local copy's releases.json stands in for GitHub");
+
+        // Installed over 0.1.0: the old one kept for Go back; never recorded as first-party.
+        const fs::path cmods = folder / "community-mods";
+        put(cmods / "demo" / "mod.json", R"({"id":"demo","name":"Demo","version":"0.1.0","dll":"demo.dll","source":"https://github.com/someone/demo-mod","license":"MIT"})");
+        put(cmods / "demo" / "demo.dll", "the 0.1.0 dll");
+        const InstallResult got = install_community_release(cmods.wstring(), L"demo", L"someone/demo-mod", r,
+                                                            (folder / "dev-releases").wstring(), L"0.1.0",
+                                                            [](const InstallProgress&) {}, L"1.2.4-nightly.20261126");
+        std::string text;
+        std::wstring backupFolder, backupVersion;
+        check(got.ok && read_file((cmods / "demo" / "demo.dll").wstring(), text) && text == "the 0.2.0 dll" &&
+                  find_mod_backup(cmods.wstring(), L"demo", backupFolder, backupVersion) && backupVersion == L"0.1.0",
+              "community updates: installed, 0.1.0 kept for Go back");
+        ModRelease wrong = r;
+        wrong.zipSha256 = std::string(64, 'b');
+        check(!install_community_release(cmods.wstring(), L"demo", L"someone/demo-mod", wrong, (folder / "dev-releases").wstring(),
+                                         L"0.2.0", [](const InstallProgress&) {}).ok,
+              "community updates: a zip that doesn't match GitHub's SHA-256 is refused");
+        check(!install_community_release(cmods.wstring(), L"other", L"someone/demo-mod", r, (folder / "dev-releases").wstring(),
+                                         L"0.2.0", [](const InstallProgress&) {}).ok,
+              "community updates: a release of another mod isn't installed in its place");
+        check(!install_community_release(cmods.wstring(), L"scs", L"someone/demo-mod", r, (folder / "dev-releases").wstring(),
+                                         L"1.0.0", [](const InstallProgress&) {}).ok,
+              "community updates: never over one of Sim-QVFR's own mods");
+        ModRelease elsewhere = r;
+        elsewhere.zipUrl = "https://evil.example/community-demo-beta-0.2.0.zip";
+        check(!install_community_release(cmods.wstring(), L"demo", L"someone/demo-mod", elsewhere, (folder / "dev-releases").wstring(),
+                                         L"0.2.0", [](const InstallProgress&) {}).ok,
+              "community updates: a download from anywhere else is refused");
     }
 
     fs::remove_all(folder, ec);

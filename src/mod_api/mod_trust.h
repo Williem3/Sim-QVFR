@@ -52,7 +52,15 @@ struct ModFacts {
 struct ModApproval {
     std::string sha256;   // the approved file's SHA-256; empty: never approved
     bool online = false;  // "Allow online": it may load in a launch an anti-cheat protects
+    // The certificate the approved file was signed with (its SHA-1 thumbprint, uppercase hex; [mods] <id>_signer);
+    // empty: it wasn't signed. See kSignedUpdatesKeepApproval.
+    std::wstring signer;
 };
+
+// The re-approval rule for a changed (updated) community mod: false, every changed file needs the user's approval
+// again; true (the recommendation, until Willie decides), a file signed (Windows trusting the signature) with the
+// same certificate as the approved one keeps the approval, Allow online included. An unsigned mod always asks again.
+inline constexpr bool kSignedUpdatesKeepApproval = true;
 
 struct TrustInput {
     ModFacts mod;

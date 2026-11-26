@@ -39,6 +39,28 @@
       "type": "string",
       "maxLength": 24
     },
+    "updates": {
+      "description": "Optional: where your releases are, so players update your mod from Settings > Mods (Check for Updates, then Install). Sim-QVFR reads that repository's GitHub releases, takes the newest one with an asset named by your pattern (the * is the version, compared with this file's version), checks it against GitHub's SHA-256 and your zip's SHA256.txt, and keeps the version it replaces for Go back. An updated DLL needs the player's approval again, unless you signed it with the same certificate as the version they approved.",
+      "type": "object",
+      "required": ["repo", "asset"],
+      "properties": {
+        "repo": {
+          "description": "Your GitHub repository: \"owner/name\" (or https://github.com/owner/name).",
+          "type": "string",
+          "pattern": "^(https://github\\.com/)?[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}/?$"
+        },
+        "asset": {
+          "description": "Your release zip's name, with one * for the version: \"community-demo-beta-*.zip\" matches community-demo-beta-0.2.0.zip (version 0.2.0). Always a zip (your mod's folder: its DLL, mod.json, settings and SHA256.txt), never a bare DLL.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]*\\*[A-Za-z0-9._-]*\\.[zZ][iI][pP]$"
+        },
+        "prerelease": {
+          "description": "Your pre-releases count too (default false: only full releases).",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
     "minSimQvfr": {
       "description": "Optional: the oldest Sim-QVFR this mod needs (\"1.2.4-nightly.20261126\"), when it uses a host service appended after ABI 1 froze. The launcher won't add it, or update to it, on an older Sim-QVFR, and says why.",
       "type": "string",

@@ -52,6 +52,12 @@ struct ModEntry {
     // The oldest Sim-QVFR it needs (mod.json "minSimQvfr", a version such as "1.2.4-nightly.20261126"); empty: any
     // with its ABI. The launcher won't add or update to a mod that needs a newer Sim-QVFR than it is.
     std::wstring minSimQvfr;
+    // A community mod's own releases (mod.json "updates"): its GitHub repository ("owner/name") and the name of its
+    // release asset with one "*" for the version ("community-demo-beta-*.zip"); `updatesPrerelease`: pre-releases
+    // count too. Empty repo: none (a first-party mod's come from Sim-QVFR's own releases). `updatesProblem`: why the
+    // block in its mod.json was left out.
+    std::wstring updatesRepo, updatesAsset, updatesProblem;
+    bool updatesPrerelease = false;
     int abi = 0;           // the mod ABI it says it uses (mod.json "abi"); 0: unknown
     std::vector<std::wstring> games;  // the games it covers (their ids)
     std::vector<ModSetting> settings;
@@ -67,6 +73,10 @@ bool valid_mod_name(const std::string& name, bool dash);
 // can't be used: a mod not made by Sim-QVFR must link its source code and name its licence.
 bool valid_source_link(const std::string& url);
 bool parse_mod_manifest(const std::string& text, ModEntry& mod, std::wstring& error);
+// mod.json's "updates" parts: a GitHub repository ("owner/name", or its https://github.com/owner/name link) as
+// "owner/name", and an asset pattern (a file name ending ".zip" with exactly one "*"). Empty when not one.
+std::wstring updates_repo(const std::string& text);
+bool valid_updates_asset(const std::string& pattern);
 // settings.json's text. False, with `error`, when it can't be used (then no settings show).
 bool parse_mod_settings(const std::string& text, std::vector<ModSetting>& settings, std::wstring& error);
 

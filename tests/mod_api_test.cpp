@@ -608,6 +608,53 @@ void trust_rules() {
     c.onlineLaunch = false;
     check(decide_mod_trust(c).trust == ModTrust::Community, "trust: unsigned but approved loads offline");
 
+    // An update (a changed file) of an approved community mod: approved again only by the user, unless its author signed
+    // it with the certificate of the approved file (kSignedUpdatesKeepApproval).
+    {
+        TrustInput u;
+        u.mod.sha256 = other;  // the update
+        u.mod.signatureTrusted = true;
+        u.mod.thumbprint = author;
+        u.mod.signer = L"Some Author";
+        u.approval.sha256 = hash;  // the approved file
+        u.approval.signer = author;
+        const auto kept = decide_mod_trust(u);
+        check(kept.trust == (simqvfr::mod_api::kSignedUpdatesKeepApproval ? ModTrust::Community : ModTrust::Refused),
+              "trust: an update signed by the approved file's author keeps the approval (the rule as set)");
+        if (simqvfr::mod_api::kSignedUpdatesKeepApproval)
+            check(kept.why.find("an update signed by the author") != std::string::npos, "trust: and the log says why");
+        u.mod.thumbprint = L"1111111111111111111111111111111111111111";
+        check(decide_mod_trust(u).trust == ModTrust::Refused, "trust: an update signed by someone else: approve it again");
+        u.mod.thumbprint = author;
+        u.mod.signatureTrusted = false;  // Windows doesn't trust the signature (or it is unsigned)
+        check(decide_mod_trust(u).trust == ModTrust::Refused, "trust: an untrusted signature never keeps the approval");
+        u.mod.signatureTrusted = true;
+        u.approval.signer.clear();  // the approved file was unsigned
+        check(decide_mod_trust(u).trust == ModTrust::Refused, "trust: an approval of an unsigned file never follows a signer");
+        u.approval.signer = author;
+        u.onlineLaunch = true;
+        check(decide_mod_trust(u).trust == ModTrust::Refused, "trust: a kept approval still needs Allow online online");
+        u.approval.online = true;
+        check(decide_mod_trust(u).trust ==
+                  (simqvfr::mod_api::kSignedUpdatesKeepApproval ? ModTrust::Community : ModTrust::Refused),
+              "trust: and with it, the signed update runs online");
+    }
+    {  // the approval's signer is kept in the ini, and taken away with the approval
+        wchar_t temp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, temp);
+        const std::wstring ini = std::wstring(temp) + L"sqvfr-approval-signer-test.ini";
+        DeleteFileW(ini.c_str());
+        simqvfr::mod_api::ModApproval a;
+        a.sha256 = hash;
+        a.signer = author;
+        check(simqvfr::mod_api::write_mod_approval(ini, L"cool", a) &&
+                  simqvfr::mod_api::read_mod_approval(ini, L"cool").signer == author,
+              "trust: the approved file's signer is saved and read");
+        simqvfr::mod_api::write_mod_approval(ini, L"cool", {});
+        check(simqvfr::mod_api::read_mod_approval(ini, L"cool").signer.empty(), "trust: taking the approval back clears it");
+        DeleteFileW(ini.c_str());
+    }
+
     // An unsigned build (development, nightly): the package's own mods, offline only.
     TrustInput dev;
     dev.mod.sha256 = hash;

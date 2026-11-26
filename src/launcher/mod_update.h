@@ -51,12 +51,43 @@ struct StagedMod {
     std::wstring id, name, author, version, source, license;
     bool replaces = false;     // mods\<id> is there already (it is kept as mods\.backup\<id>-<its version>)
     std::wstring minSimQvfr;   // the oldest Sim-QVFR it needs (mod.json), empty: any
+    bool hashList = false;     // its zip has a SHA256.txt (every file checked against it)
     std::wstring error;        // why it can't be added; empty: it can
 };
 // `core`: this launcher's version (needs_newer_core): a mod that needs a newer Sim-QVFR isn't added.
 StagedMod stage_mod_zip(const std::wstring& modsFolder, const std::wstring& zip, const std::wstring& core = {});
 // Step 2: the staged mod into mods\<id> (one in place goes to mods\.backup, as an update's does).
 InstallResult add_staged_mod(const std::wstring& modsFolder, const StagedMod& staged, const std::wstring& oldVersion);
+
+// ---- A community mod's own releases (mod.json "updates": its repository and asset pattern) ----
+
+// The GitHub API path of `repo`'s ("owner/name") releases.
+std::wstring community_releases_path(const std::wstring& repo);
+// The newest release in `repo`'s releases JSON with an asset named by `pattern` ("demo-beta-*.zip", the "*" a
+// version), downloaded from that repository's own releases; pre-releases only with `prereleases`, never a draft.
+// `release.zipSha256` is GitHub's digest of it, empty when GitHub gives none (then the zip's SHA256.txt must vouch).
+bool newest_community_release(const std::string& json, const std::wstring& repo, const std::wstring& pattern,
+                              bool prereleases, ModRelease& release);
+// `url` is a download from `repo`'s own releases (https://github.com/<repo>/releases/download/...).
+bool community_download(const std::string& url, const std::wstring& repo);
+// Developer mode's stand-in for GitHub (a nightly, [mods] developer_mode=1 and developer_releases=<folder>): the
+// releases of <owner>/<name> are <folder>\<owner>\<name>\releases.json (GitHub's own JSON), and each asset's
+// download https://github.com/<owner>/<name>/releases/download/<tag>/<file> is <folder>\<owner>\<name>\<tag>\<file>.
+// So a mod's author can try a release, and its update in the launcher, before publishing it. Empty: GitHub.
+std::wstring developer_releases_folder(const std::wstring& ini);
+// `repo`'s releases JSON: from `localFolder` when set, else GitHub. False with `error`.
+bool fetch_community_releases(const std::wstring& repo, const std::wstring& localFolder, std::string& body,
+                              std::wstring& error);
+// Installs `release` of community mod `id` (from `repo`): downloaded (or copied from `localFolder`), checked against
+// GitHub's SHA-256 when there is one and against its SHA256.txt when it has one (one of the two at least), unpacked
+// and read as Add a mod does (stage_mod_zip: the same mod id, its DLL, no first-party id, `core` new enough), then
+// swapped in with a backup (Go back). Never recorded as first-party: whether it runs is the approval's (mod_trust.h
+// kSignedUpdatesKeepApproval).
+InstallResult install_community_release(const std::wstring& modsFolder, const std::wstring& id, const std::wstring& repo,
+                                        const ModRelease& release, const std::wstring& localFolder,
+                                        const std::wstring& oldVersion,
+                                        const std::function<void(const InstallProgress&)>& progress,
+                                        const std::wstring& core = {});
 
 // `requireSigned` (a nightly launcher): every DLL of the mod must carry Sim-QVFR's own signature (install.h
 // unofficial_binary), or nothing is installed. `core`: this launcher's version: a release that needs a newer Sim-QVFR

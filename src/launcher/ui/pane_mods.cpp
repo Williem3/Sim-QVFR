@@ -36,7 +36,10 @@ using mod_api::ModTrust;
 struct ModWork {
     enum class Kind { Check, Install, Restore, Stage } kind = Kind::Check;
     std::wstring id, error;
-    std::string body;  // Check: the releases JSON
+    std::string body;  // Check: Sim-QVFR's releases JSON
+    // Check: each community mod's own releases (mod.json "updates"), by mod id: its JSON, or why it couldn't be read.
+    std::map<std::wstring, std::string> community;
+    std::map<std::wstring, std::wstring> communityErrors;
     InstallResult result;
     StagedMod staged;  // Stage: the mod unpacked from a zip
 };
@@ -72,10 +75,23 @@ void start_mods_check() {
         return;
     app.modsBusy = true;
     app.modsMessage.clear();
-    std::thread([hwnd = app.hwnd] {
+    // The community mods that name their own releases (mod.json "updates"): their repositories, read on the worker too.
+    std::vector<std::pair<std::wstring, std::wstring>> repos;
+    for (const ModEntry& m : app.mods)
+        if (!m.updatesRepo.empty() && m.error.empty() && !mod_api::first_party_mod(m.id))
+            repos.emplace_back(m.id, m.updatesRepo);
+    std::thread([hwnd = app.hwnd, repos, local = developer_releases_folder(app.ini)] {
         auto* w = new ModWork;
         w->kind = ModWork::Kind::Check;
         fetch_releases(w->body, w->error, kModReleasesApiPath);
+        for (const auto& [id, repo] : repos) {
+            std::string body;
+            std::wstring error;
+            if (fetch_community_releases(repo, local, body, error))
+                w->community[id] = std::move(body);
+            else
+                w->communityErrors[id] = error;
+        }
         if (!PostMessageW(hwnd, kModWorkMessage, 0, reinterpret_cast<LPARAM>(w)))
             delete w;
     }).detach();
@@ -97,15 +113,20 @@ void start_mod_install(size_t i, bool back) {
     app.modsBusy = true;
     app.modsMessage.clear();
     const ModRelease release = back ? ModRelease{} : it->second;
-    std::thread([hwnd = app.hwnd, folder = mods_folder_path(), id = m.id, version = m.version, release, back, ini = app.ini] {
+    const bool community = !mod_api::first_party_mod(m.id);
+    std::thread([hwnd = app.hwnd, folder = mods_folder_path(), id = m.id, version = m.version, release, back, ini = app.ini,
+                 community, repo = m.updatesRepo, local = developer_releases_folder(app.ini)] {
         auto* w = new ModWork;
         w->kind = back ? ModWork::Kind::Restore : ModWork::Kind::Install;
         w->id = id;
-        w->result = back ? restore_mod_backup(folder, id, version)
-                         : install_mod_release(folder, id, release, version, [](const InstallProgress&) {},
-                                               channel_named(SIM_QVFR_CHANNEL) == Channel::Nightly, core_version());
-        // Sim-QVFR's own mod from its own release: first-party on an unsigned build too (no approval asked).
-        if (w->result.ok)
+        w->result = back        ? restore_mod_backup(folder, id, version)
+                    : community ? install_community_release(folder, id, repo, release, local, version,
+                                                            [](const InstallProgress&) {}, core_version())
+                                : install_mod_release(folder, id, release, version, [](const InstallProgress&) {},
+                                                      channel_named(SIM_QVFR_CHANNEL) == Channel::Nightly, core_version());
+        // Sim-QVFR's own mod from its own release: first-party on an unsigned build too (no approval asked). A
+        // community mod's never: whether it runs is its approval's (mod_trust.h kSignedUpdatesKeepApproval).
+        if (w->result.ok && !community)
             record_mod_update(ini, folder, id);
         if (!PostMessageW(hwnd, kModWorkMessage, 0, reinterpret_cast<LPARAM>(w)))
             delete w;
@@ -168,10 +189,10 @@ std::wstring signed_line(const ModStatus& st) {
     return trf(L"Signed by {signer}.", {{L"signer", st.facts.signer}});
 }
 
-// A newer release of one of Sim-QVFR's own mods, as last checked.
+// A newer release of one of Sim-QVFR's own mods, or of a community mod from its own repository, as last checked.
 bool update_available(size_t i) {
     const ModEntry& m = app.mods[i];
-    if (!mod_api::first_party_mod(m.id) || !m.error.empty())
+    if (!m.error.empty() || (!mod_api::first_party_mod(m.id) && m.updatesRepo.empty()))
         return false;
     const auto it = app.modReleases.find(m.id);
     return it != app.modReleases.end() && compare_mod_versions(m.version, it->second.version) < 0;
@@ -266,18 +287,23 @@ void approve(size_t i) {
     s.title = trf(L"Approve {mod}?", {{L"mod", m.name}});
     s.text = trf(L"{mod} wasn’t made by Sim-QVFR. {signed} It runs inside the game with the same access as the game "
                  L"itself.\n\nApprove it only if you trust who made it. Sim-QVFR and its developer aren’t responsible "
-                 L"for what it does. You approve this exact file: an update to it needs your approval again.",
+                 L"for what it does. You approve this exact file: an update to it needs your approval again, unless its "
+                 L"author signs the update with the same certificate.",
                  {{L"mod", m.name}, {L"signed", signed_line(st)}});
     s.buttons = {tr(L"Cancel"), tr(L"Approve")};
     s.focus = 0;
     s.danger = true;
     const std::wstring id = m.id;
     const std::string sha = st.facts.sha256;
-    s.done = [id, sha](int button, const std::wstring&) {
+    // Its author's certificate, when Windows trusts the signature: an update they sign keeps this approval
+    // (mod_trust.h kSignedUpdatesKeepApproval).
+    const std::wstring signer = st.facts.signatureTrusted ? st.facts.thumbprint : std::wstring();
+    s.done = [id, sha, signer](int button, const std::wstring&) {
         if (button != 1)
             return;
         mod_api::ModApproval a;
         a.sha256 = sha;
+        a.signer = signer;
         write_mod_approval_now(id, a);
     };
     open_sheet(std::move(s));
@@ -733,17 +759,22 @@ float details_content(size_t i, float x, float y, float w, bool draw) {
                                 return std::max(th, kSwitchH - 4);
                             }});
         }
-        if (own && m.error.empty()) {
+        if (m.error.empty() && (own || !m.updatesRepo.empty() || !m.updatesProblem.empty())) {
             const int n = static_cast<int>(i);
-            rows.push_back({tr(L"Updates"), [&m, n](float vx, float vy, float vw, bool d) {
+            rows.push_back({tr(L"Updates"), [&m, n, own](float vx, float vy, float vw, bool d) {
                                 const auto it = app.modReleases.find(m.id);
+                                const auto failed = app.modUpdateErrors.find(m.id);
                                 const bool newer = update_available(static_cast<size_t>(n));
                                 std::wstring folder, backupVersion;
                                 const bool backup = find_mod_backup(mods_folder_path(), m.id, folder, backupVersion);
-                                const std::wstring text = newer ? trf(L"Version {version} is available.", {{L"version", it->second.version}})
-                                                          : !app.modsChecked ? tr(L"Not checked yet: Check for Updates.")
-                                                          : it != app.modReleases.end() ? tr(L"Up to date.")
-                                                                                        : tr(L"None released yet.");
+                                const std::wstring from = own ? std::wstring() : L" " + trf(L"(from {repo})", {{L"repo", m.updatesRepo}});
+                                const std::wstring text =
+                                    !m.updatesProblem.empty()             ? trf(L"None offered: {why}.", {{L"why", m.updatesProblem}})
+                                    : newer                               ? trf(L"Version {version} is available.", {{L"version", it->second.version}}) + from
+                                    : !app.modsChecked                    ? tr(L"Not checked yet: Check for Updates.")
+                                    : failed != app.modUpdateErrors.end() ? trf(L"Couldn’t check: {why}.", {{L"why", failed->second}})
+                                    : it != app.modReleases.end()         ? tr(L"Up to date.") + from
+                                                                          : tr(L"None released yet.") + from;
                                 if (d) {
                                     app.canvas.text(text, t::kCallout, {vx, vy, vw, 20}, col(app.c->label));
                                     float right = vx + vw;
@@ -1015,9 +1046,16 @@ void mods_work_done(ModWork* raw) {
         app.modReleases.clear();
         const bool nightly = channel_named(SIM_QVFR_CHANNEL) == Channel::Nightly;
         int available = 0;
+        app.modUpdateErrors = w->communityErrors;
         for (const ModEntry& m : app.mods) {
             ModRelease r;
-            if (!mod_api::first_party_mod(m.id) || !newest_mod_release(w->body, m.id, nightly, r))
+            const bool own = mod_api::first_party_mod(m.id);
+            const auto c = w->community.find(m.id);
+            const bool found = own ? newest_mod_release(w->body, m.id, nightly, r)
+                                   : c != w->community.end() &&
+                                         newest_community_release(c->second, m.updatesRepo, m.updatesAsset,
+                                                                  m.updatesPrerelease, r);
+            if (!found)
                 continue;
             if (compare_mod_versions(m.version, r.version) < 0)
                 ++available;
@@ -1026,7 +1064,7 @@ void mods_work_done(ModWork* raw) {
         app.modsChecked = true;
         app.modsMessage = available ? trn(available, L"{count} update available", L"{count} updates available",
                                           {{L"count", std::to_wstring(available)}})
-                                    : std::wstring(tr(L"Sim-QVFR’s mods are up to date"));
+                                    : std::wstring(tr(L"Your mods are up to date"));
         app.modsTone = available ? 1 : 0;
         return;
     }
@@ -1039,6 +1077,14 @@ void mods_work_done(ModWork* raw) {
         app.modsTone = 2;
     }
     mods_refresh();
+    // A community mod's new file: still approved (its author signed it as the approved one), or to approve again.
+    if (w->result.ok && !mod_api::first_party_mod(w->id))
+        for (size_t k = 0; k < app.mods.size() && k < app.modStatus.size(); ++k)
+            if (app.mods[k].id == w->id && app.modStatus[k].approvable &&
+                app.modStatus[k].offline.trust != ModTrust::Community) {
+                app.modsMessage = tr(L"Installed. It changed, so it won’t run until you approve it again.");
+                app.modsTone = 1;
+            }
 }
 
 void start_mod_add(const std::wstring& zip) {

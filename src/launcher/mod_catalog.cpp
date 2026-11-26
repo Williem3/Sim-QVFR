@@ -120,11 +120,66 @@ bool parse_mod_manifest(const std::string& text, ModEntry& mod, std::wstring& er
                                    : L"mod.json has no \"license\" for its source code";
         return false;
     }
+    // Its own releases (a community mod): a bad block is left out, said in the Updates row, and the mod still loads.
+    mod.updatesRepo.clear();
+    mod.updatesAsset.clear();
+    mod.updatesProblem.clear();
+    mod.updatesPrerelease = false;
+    if (const json::Value* updates = root.find("updates"); updates && !mod_api::first_party_mod(mod.id)) {
+        if (updates->type != json::Value::Type::Object) {
+            mod.updatesProblem = L"its mod.json's \"updates\" isn't an object";
+        } else {
+            const std::wstring repo = updates_repo(updates->string_at("repo"));
+            const std::string asset = updates->string_at("asset");
+            if (repo.empty())
+                mod.updatesProblem = L"its mod.json's updates.repo isn't a GitHub repository (\"owner/name\")";
+            else if (!valid_updates_asset(asset))
+                mod.updatesProblem = L"its mod.json's updates.asset isn't a zip's name with one * for the version";
+            else {
+                mod.updatesRepo = repo;
+                mod.updatesAsset = ascii_wide(asset);
+                const json::Value* pre = updates->find("prerelease");
+                mod.updatesPrerelease = pre && pre->boolean;
+            }
+        }
+    }
     mod.games.clear();
     if (const json::Value* games = root.find("games"); games && games->type == json::Value::Type::Array)
         for (const json::Value& g : games->items)
             if (g.type == json::Value::Type::Object && valid_mod_name(g.string_at("id"), true))
                 mod.games.push_back(ascii_wide(g.string_at("id")));
+    return true;
+}
+
+std::wstring updates_repo(const std::string& textIn) {
+    std::string text = textIn;
+    const std::string prefix = "https://github.com/";
+    if (text.size() > prefix.size() && _strnicmp(text.c_str(), prefix.c_str(), prefix.size()) == 0)
+        text = text.substr(prefix.size());
+    while (!text.empty() && text.back() == '/')
+        text.pop_back();
+    const size_t slash = text.find('/');
+    if (slash == std::string::npos || slash == 0 || slash > 39 || text.size() - slash - 1 == 0 ||
+        text.size() - slash - 1 > 100 || text.find('/', slash + 1) != std::string::npos || text.find("..") != std::string::npos)
+        return {};
+    for (size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' ||
+                        (i > slash && (c == '.' || c == '_')) || i == slash;
+        if (!ok)
+            return {};
+    }
+    return ascii_wide(text);
+}
+
+bool valid_updates_asset(const std::string& p) {
+    if (p.size() < 6 || p.size() > 100 || std::count(p.begin(), p.end(), '*') != 1 ||
+        _stricmp(p.c_str() + p.size() - 4, ".zip") != 0 || p.find("..") != std::string::npos)
+        return false;
+    for (char c : p)
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+              c == '.' || c == '*'))
+            return false;
     return true;
 }
 

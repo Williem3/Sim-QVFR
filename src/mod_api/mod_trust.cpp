@@ -136,8 +136,14 @@ TrustVerdict decide_mod_trust(const TrustInput& in) {
         v.why = "third-party and not approved: approve it in the launcher ([mods] <id>_sha256)";
         return v;
     }
-    if (_stricmp(in.approval.sha256.c_str(), in.mod.sha256.c_str()) != 0) {
-        v.why = "third-party and changed since it was approved: approve it again";
+    const bool sameFile = _stricmp(in.approval.sha256.c_str(), in.mod.sha256.c_str()) == 0;
+    // An update its author signed with the certificate of the approved file (kSignedUpdatesKeepApproval).
+    const bool sameSigner = kSignedUpdatesKeepApproval && !sameFile && !in.approval.signer.empty() &&
+                            in.mod.signatureTrusted && _wcsicmp(in.approval.signer.c_str(), in.mod.thumbprint.c_str()) == 0;
+    if (!sameFile && !sameSigner) {
+        v.why = in.approval.signer.empty() || !kSignedUpdatesKeepApproval
+                    ? "third-party and changed since it was approved: approve it again"
+                    : "third-party and changed since it was approved, not signed by the same author: approve it again";
         return v;
     }
     if (in.onlineLaunch) {
@@ -152,6 +158,7 @@ TrustVerdict decide_mod_trust(const TrustInput& in) {
     }
     v.trust = ModTrust::Community;
     v.why = "third-party, not made by Sim-QVFR; approved by the user" +
+            std::string(sameSigner ? " (an update signed by the author of the approved file)" : "") +
             std::string(in.onlineLaunch ? ", allowed online by the user" : "") +
             (signer.empty() ? std::string(", unsigned") : ", signed by its author " + signer);
     return v;
@@ -181,6 +188,15 @@ ModApproval read_mod_approval(const std::wstring& ini, const std::wstring& id) {
     if (hex)
         a.sha256 = narrow(h);
     a.online = GetPrivateProfileIntW(L"mods", (id + L"_online").c_str(), 0, ini.c_str()) == 1;
+    wchar_t signer[64] = {};
+    GetPrivateProfileStringW(L"mods", (id + L"_signer").c_str(), L"", signer, static_cast<DWORD>(std::size(signer)),
+                             ini.c_str());
+    const std::wstring s = signer;
+    bool thumb = s.size() == 40 && !a.sha256.empty();
+    for (wchar_t c : s)
+        thumb &= iswxdigit(c) != 0;
+    if (thumb)
+        a.signer = s;
     return a;
 }
 
@@ -192,6 +208,9 @@ bool write_mod_approval(const std::wstring& ini, const std::wstring& id, const M
                                          ini.c_str()) != 0;
     ok &= WritePrivateProfileStringW(L"mods", (id + L"_online").c_str(),
                                      !hash.empty() && approval.online ? L"1" : nullptr, ini.c_str()) != 0;
+    ok &= WritePrivateProfileStringW(L"mods", (id + L"_signer").c_str(),
+                                     !hash.empty() && !approval.signer.empty() ? approval.signer.c_str() : nullptr,
+                                     ini.c_str()) != 0;
     return ok;
 }
 

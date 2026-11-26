@@ -357,6 +357,7 @@ StagedMod stage_mod_zip(const std::wstring& modsFolder, const std::wstring& zipT
         s.error = check_staged_mod(root.wstring(), m.id);
         if (!s.error.empty())
             return s;
+        s.hashList = true;
     }
     s.folder = root.wstring();
     s.id = m.id;
@@ -387,6 +388,170 @@ InstallResult add_staged_mod(const std::wstring& modsFolder, const StagedMod& st
     r = swap_in(mods, staged.id, incoming, oldVersion);
     fs::remove_all(mods / L".update" / L"add", ec);
     return r;
+}
+
+// ---- A community mod's own releases ----
+
+namespace {
+
+// `pattern` ("demo-beta-*.zip") names `name`: the part for its "*", or empty.
+std::string pattern_version(const std::string& pattern, const std::string& name) {
+    const size_t star = pattern.find('*');
+    if (star == std::string::npos || name.size() <= pattern.size() - 1)
+        return {};
+    const std::string head = pattern.substr(0, star), tail = pattern.substr(star + 1);
+    if (_strnicmp(name.c_str(), head.c_str(), head.size()) != 0 ||
+        _stricmp(name.c_str() + name.size() - tail.size(), tail.c_str()) != 0)
+        return {};
+    return name.substr(head.size(), name.size() - head.size() - tail.size());
+}
+
+std::string download_prefix(const std::wstring& repo) { return "https://github.com/" + narrow(repo) + "/releases/download/"; }
+
+// A download of `repo`'s in developer mode's local copy: <folder>\<owner>\<name>\<tag>\<file>.
+fs::path local_asset(const std::string& url, const std::wstring& repo, const std::wstring& folder) {
+    std::string rest = url.substr(download_prefix(repo).size());
+    std::replace(rest.begin(), rest.end(), '/', '\\');
+    std::wstring r = repo;
+    std::replace(r.begin(), r.end(), L'/', L'\\');
+    return fs::path(folder) / r / ascii_wide(rest);
+}
+
+}  // namespace
+
+std::wstring community_releases_path(const std::wstring& repo) { return L"/repos/" + repo + L"/releases?per_page=30"; }
+
+bool community_download(const std::string& url, const std::wstring& repo) {
+    const std::string prefix = download_prefix(repo);
+    if (repo.empty() || url.size() <= prefix.size() || url.size() >= 1024 || url.find("..") != std::string::npos ||
+        _strnicmp(url.c_str(), prefix.c_str(), prefix.size()) != 0)
+        return false;
+    for (char c : url.substr(prefix.size()))
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+              c == '.' || c == '/' || c == '+'))
+            return false;
+    return std::count(url.begin() + static_cast<std::ptrdiff_t>(prefix.size()), url.end(), '/') == 1;  // <tag>/<file>
+}
+
+bool newest_community_release(const std::string& text, const std::wstring& repo, const std::wstring& patternW,
+                              bool prereleases, ModRelease& release) {
+    json::Value root;
+    if (!json::parse(text, root) || root.type != json::Value::Type::Array || repo.empty())
+        return false;
+    const std::string pattern = narrow(patternW);
+    if (!valid_updates_asset(pattern))
+        return false;
+    bool found = false;
+    for (const json::Value& r : root.items) {
+        if (r.type != json::Value::Type::Object)
+            continue;
+        const json::Value* draft = r.find("draft");
+        const json::Value* pre = r.find("prerelease");
+        if ((draft && draft->boolean) || (!prereleases && pre && pre->boolean))
+            continue;
+        const json::Value* assets = r.find("assets");
+        if (!assets || assets->type != json::Value::Type::Array)
+            continue;
+        for (const json::Value& a : assets->items) {
+            const std::string name = a.string_at("name"), url = a.string_at("browser_download_url");
+            const std::string version = pattern_version(pattern, name);
+            const json::Value* size = a.find("size");
+            if (version.empty() || !known_version(ascii_wide(version)) || !size ||
+                size->type != json::Value::Type::Number || !community_download(url, repo))
+                continue;
+            if (found && compare_versions(ascii_wide(version), release.version) <= 0)
+                continue;
+            const std::string digest = a.string_at("digest");
+            release.tag = ascii_wide(r.string_at("tag_name"));
+            release.version = ascii_wide(version);
+            release.zipUrl = url;
+            release.zipSha256 = digest.rfind("sha256:", 0) == 0 && digest.size() == 7 + 64 ? lower(digest.substr(7)) : "";
+            release.zipSize = std::strtoull(size->text.c_str(), nullptr, 10);
+            found = true;
+        }
+    }
+    return found;
+}
+
+std::wstring developer_releases_folder(const std::wstring& ini) {
+    if (!mod_api::developer_mode_built() || ini.empty() ||
+        GetPrivateProfileIntW(L"mods", L"developer_mode", 0, ini.c_str()) != 1)
+        return {};
+    wchar_t folder[MAX_PATH] = {};
+    GetPrivateProfileStringW(L"mods", L"developer_releases", L"", folder, MAX_PATH, ini.c_str());
+    std::error_code ec;
+    const fs::path p = folder;
+    return p.is_absolute() && fs::is_directory(p, ec) ? p.wstring() : std::wstring();
+}
+
+bool fetch_community_releases(const std::wstring& repo, const std::wstring& localFolder, std::string& body,
+                              std::wstring& error) {
+    if (repo.empty()) {
+        error = tr(L"the mod names no repository for its updates");
+        return false;
+    }
+    if (!localFolder.empty()) {
+        std::wstring r = repo;
+        std::replace(r.begin(), r.end(), L'/', L'\\');
+        if (read_text(fs::path(localFolder) / r / L"releases.json", body))
+            return true;
+        error = trf(L"developer mode: no releases.json for {repo} in {folder}", {{L"repo", repo}, {L"folder", localFolder}});
+        return false;
+    }
+    const std::wstring path = community_releases_path(repo);
+    return fetch_releases(body, error, path.c_str());
+}
+
+InstallResult install_community_release(const std::wstring& modsFolder, const std::wstring& id, const std::wstring& repo,
+                                        const ModRelease& release, const std::wstring& localFolder,
+                                        const std::wstring& oldVersion,
+                                        const std::function<void(const InstallProgress&)>& progress,
+                                        const std::wstring& core) {
+    InstallResult r;
+    if (mod_api::first_party_mod(id) || !community_download(release.zipUrl, repo) || release.zipSize == 0 ||
+        release.zipSize > kMaxModDownload || (!release.zipSha256.empty() && release.zipSha256.size() != 64)) {
+        r.error = tr(L"the mod’s download isn’t one to trust");
+        return r;
+    }
+    const fs::path mods = modsFolder, work = mods / L".update", zip = work / (id + L"-release.zip");
+    std::error_code ec;
+    fs::create_directories(work, ec);
+    progress({tr(L"Downloading"), 0});
+    if (!localFolder.empty()) {
+        const fs::path from = local_asset(release.zipUrl, repo, localFolder);
+        if (!fs::copy_file(from, zip, fs::copy_options::overwrite_existing, ec)) {
+            r.error = trf(L"developer mode: {file} couldn’t be read", {{L"file", from.wstring()}});
+            return r;
+        }
+        if (fs::file_size(zip, ec) != release.zipSize) {
+            r.error = tr(L"the download isn’t the size its release says");
+            return r;
+        }
+    } else if (!download_asset(release.zipUrl, zip.wstring(), release.zipSize, progress, r.error)) {
+        return r;
+    }
+    progress({tr(L"Checking the download"), 1});
+    if (!release.zipSha256.empty() && lower(sha256_file(zip.c_str())) != release.zipSha256) {
+        r.error = tr(L"the download doesn’t match the release (its SHA-256 differs)");
+        return r;
+    }
+    progress({tr(L"Unpacking"), 0});
+    const StagedMod staged = stage_mod_zip(modsFolder, zip.wstring(), core);
+    fs::remove(zip, ec);
+    if (!staged.error.empty()) {
+        r.error = staged.error;
+        return r;
+    }
+    if (_wcsicmp(staged.id.c_str(), id.c_str()) != 0) {
+        r.error = trf(L"the release is the mod “{other}”, not this one", {{L"other", staged.id}});
+        return r;
+    }
+    if (release.zipSha256.empty() && !staged.hashList) {
+        r.error = tr(L"the release gives no SHA-256 for its zip and the zip has no SHA256.txt: nothing vouches for it");
+        return r;
+    }
+    progress({tr(L"Installing"), 1});
+    return add_staged_mod(modsFolder, staged, oldVersion);
 }
 
 InstallResult restore_mod_backup(const std::wstring& modsFolder, const std::wstring& id, const std::wstring& currentVersion) {
