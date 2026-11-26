@@ -7184,7 +7184,7 @@ void new_frame_if_needed() {
     mvrActive = mvrOn;
     mvrIsolate = 0;
     for (int k = 0; k < 3; ++k)
-        if (fs.frame == mvrIsolateAt[k]) {
+        if (mvrIsolateAt[k] != ~0ull && fs.frame == mvrIsolateAt[k]) {
             mvrIsolate = k + 1;
             mvrActive = k < 2;
             simqvfr::logf("acc api focus: MVR isolate frame %llu: %s", static_cast<unsigned long long>(fs.frame),
@@ -8027,6 +8027,7 @@ bool mvrTried = false, mvrReady = false;
 ComPtr<ID3D11Buffer> mvrRemapCb;
 std::unordered_map<ID3D11VertexShader*, ComPtr<ID3D11VertexShader>> mvrTwins;  // null: none can be made
 std::unordered_map<uint64_t, ComPtr<ID3D11VertexShader>> mvrTwinByCode;
+std::unordered_map<ID3D11VertexShader*, std::vector<uint8_t>> mvrTwinCode;  // the game shader's converted code
 uint64_t mvrRemapFrame = ~0ull;
 unsigned long long mvrDraws = 0, mvrNoTwin = 0, mvrNoCode = 0, mvrRefused = 0;
 
@@ -8061,6 +8062,11 @@ ID3D11VertexShader* mvr_twin(ID3D11VertexShader* vs) {
     const uint64_t h = hash_words(code.data(), static_cast<unsigned>(code.size() & ~size_t{3}), 0x4d56523ull);
     if (const auto c = mvrTwinByCode.find(h); c != mvrTwinByCode.end()) {
         slot = c->second;
+        if (slot) {  // the converted code too (the probe)
+            simqvfr::dxbc::SecondViewOptions o2;
+            o2.remapByInstance = true;
+            mvrTwinCode[vs] = simqvfr::dxbc::add_second_view(code.data(), code.size(), o2).bytecode;
+        }
         return slot.Get();
     }
     simqvfr::dxbc::SecondViewOptions o;
@@ -8077,6 +8083,8 @@ ID3D11VertexShader* mvr_twin(ID3D11VertexShader* vs) {
         twin.Reset();
     }
     mvrTwinByCode[h] = twin;
+    if (twin)
+        mvrTwinCode[vs] = sv.bytecode;
     slot = twin;
     return slot.Get();
 }
@@ -8109,6 +8117,108 @@ void mvr_remap_update() {
         simqvfr::logf("acc api focus: MVR: remaps (p %.5f, pf %.5f): left %g %g %g %g, right %g %g %g %g; room at x %d, "
                       "focus pair %dx%d", p, pf, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], mvr_room_x(), pair_width(),
                       focusH);
+}
+
+// ---- MVR probe (Ctrl+Alt+D with MVR on): each shader's second position read back ----
+// An MVR draw drawn once more through its twin's plain code with stream output (no rasterizing): per vertex its
+// SV_Position and NV_XYZW_RIGHT, against the remap the twin should apply ((A x + B w, C y + D w) of the instance's eye).
+// The double image of run 20:33 (the whole eye's view in the focus views for some draws) is in one set of shaders.
+std::unordered_map<ID3D11VertexShader*, bool> mvrProbed;
+unsigned mvrProbeCount = 0;
+void mvr_probe(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
+    if (mvrProbeCount >= 48 || !(call.entry == hooks::kDrawIndexedInstanced || call.entry == hooks::kDrawInstanced))
+        return;
+    ComPtr<ID3D11VertexShader> vs;
+    context->VSGetShader(&vs, nullptr, nullptr);
+    if (!vs || mvrProbed.count(vs.Get()))
+        return;
+    mvrProbed[vs.Get()] = true;
+    const auto code = mvrTwinCode.find(vs.Get());
+    if (code == mvrTwinCode.end() || code->second.empty())
+        return;
+    ++mvrProbeCount;
+    const std::vector<uint8_t>& bc = code->second;
+    const D3D11_SO_DECLARATION_ENTRY decl[] = {{0, "SV_POSITION", 0, 0, 4, 0}, {0, simqvfr::dxbc::kRightSemantic, 0, 0, 4, 0}};
+    UINT stride = 32;
+    ComPtr<ID3D11VertexShader> plain;
+    ComPtr<ID3D11GeometryShader> so;
+    if (FAILED(device->CreateVertexShader(bc.data(), bc.size(), nullptr, &plain)) ||
+        FAILED(device->CreateGeometryShaderWithStreamOutput(bc.data(), bc.size(), decl, 2, &stride, 1,
+                                                           D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &so))) {
+        simqvfr::logf("acc api focus: MVR probe: shader %p: the stream output not made", static_cast<void*>(vs.Get()));
+        return;
+    }
+    const UINT per = std::min<UINT>(call.count, 24) / 3 * 3;
+    if (!per)
+        return;
+    const UINT instances = std::min<UINT>(call.instances, 4);
+    const UINT bytes = stride * per * instances;
+    ComPtr<ID3D11Buffer> out, staging;
+    const D3D11_BUFFER_DESC od = {bytes, D3D11_USAGE_DEFAULT, D3D11_BIND_STREAM_OUTPUT, 0, 0, 0};
+    const D3D11_BUFFER_DESC sd = {bytes, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+    if (FAILED(device->CreateBuffer(&od, nullptr, &out)) || FAILED(device->CreateBuffer(&sd, nullptr, &staging)))
+        return;
+    hooks::Bypass through;
+    simqvfr::StateGuard guard(context1.Get());
+    ID3D11Buffer* rcb = mvrRemapCb.Get();
+    context->VSSetShader(plain.Get(), nullptr, 0);
+    context->VSSetConstantBuffers(13, 1, &rcb);
+    context->GSSetShader(so.Get(), nullptr, 0);
+    const UINT offset = 0;
+    context->SOSetTargets(1, out.GetAddressOf(), &offset);
+    if (call.entry == hooks::kDrawIndexedInstanced)
+        context->DrawIndexedInstanced(per, instances, call.start, call.baseVertex, call.startInstance);
+    else
+        context->DrawInstanced(per, instances, call.start, call.startInstance);
+    ID3D11Buffer* none = nullptr;
+    context->SOSetTargets(1, &none, &offset);
+    context->GSSetShader(nullptr, nullptr, 0);
+    ID3D11Buffer* noCb = nullptr;
+    context->VSSetConstantBuffers(13, 1, &noCb);
+    context->CopyResource(staging.Get(), out.Get());
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m)))
+        return;
+    // the remap in the buffer (what the twins read)
+    float r[8] = {};
+    {
+        const double p = 2.0 * cutW / (2.0 * cutW + kGap), pf = 2.0 * focusW / (2.0 * focusW + kGap);
+        for (int e = 0; e < 2; ++e) {
+            const simqvfr::ClipRemap& mm = eyes[e].now;
+            const double sgn = e == 0 ? -1.0 : 1.0;
+            r[4 * e + 0] = static_cast<float>(pf / p * mm.a);
+            r[4 * e + 1] = static_cast<float>(0.5 * pf * mm.b + sgn * (1 - pf / 2) - pf / p * mm.a * sgn * (1 - p / 2));
+            r[4 * e + 2] = static_cast<float>(mm.c);
+            r[4 * e + 3] = static_cast<float>(mm.d);
+        }
+    }
+    double worst = 0, worstOther = 0;
+    std::string sample;
+    const float* f = static_cast<const float*>(m.pData);
+    for (UINT i = 0; i < instances; ++i)
+        for (UINT v = 0; v < per; ++v) {
+            const float* row = f + (i * per + v) * 8;
+            const float* pos = row;
+            const float* right = row + 4;
+            const int e = static_cast<int>(i & 1);
+            const float* k = r + 4 * e;
+            const float* ko = r + 4 * (1 - e);
+            const double ex = k[0] * pos[0] + k[1] * pos[3], ey = k[2] * pos[1] + k[3] * pos[3];
+            const double ox = ko[0] * pos[0] + ko[1] * pos[3], oy = ko[2] * pos[1] + ko[3] * pos[3];
+            const double scale = std::fabs(pos[3]) + 1e-6;
+            worst = std::max({worst, std::fabs(right[0] - ex) / scale, std::fabs(right[1] - ey) / scale});
+            worstOther = std::max({worstOther, std::fabs(right[0] - ox) / scale, std::fabs(right[1] - oy) / scale});
+            if (v == 0 && i < 2) {
+                char t[200];
+                std::snprintf(t, sizeof(t), " [inst %u pos %.3f %.3f %.3f %.3f right %.3f %.3f %.3f %.3f]", i, pos[0], pos[1],
+                              pos[2], pos[3], right[0], right[1], right[2], right[3]);
+                sample += t;
+            }
+        }
+    context->Unmap(staging.Get(), 0);
+    simqvfr::logf("acc api focus: MVR probe %u: shader %p (%zu B twin), draw %u x %u: worst error against its eye's remap %.4f "
+                  "(the other eye's %.4f)%s", mvrProbeCount, static_cast<void*>(vs.Get()), bc.size(), call.count,
+                  call.instances, worst, worstOther, sample.c_str());
 }
 
 // ---- MVR stage 2: the room feeds the focus views ----
@@ -9026,6 +9136,8 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     const bool pairPassDraw = call.instances >= 2 && gbDsv && (gbRtCount == 0 || gbRtCount >= 3);
     if (mvrActive && !pairPassDraw)
         room_to_twins();  // MVR's passes are over (for now): the focus views' work reads the twins from here
+    if (thisMvr && dumpNow)
+        mvr_probe(context, call);
     if (thisMvr) {  // drawn with its focus views: no redraw; the frame's bookkeeping as a redraw would have kept it
         const bool base = gbRtCount >= 3;
         ++(base ? fs.base : fs.prepass);
