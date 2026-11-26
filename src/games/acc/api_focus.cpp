@@ -1821,7 +1821,7 @@ std::wstring captures_path(const std::wstring& name) {
 // images and the atlas, as DDS (logs\captures\acc-dump-<frame>-<name>.dds, rows packed: tools\dds_read.py), and each
 // focus view's jitter and box in the log. Nothing is ever saved without the key.
 bool dumpArmed = false, dumpNow = false, dumpKeyDown = false;
-// Development A/B (Ctrl+Alt+T): the reflections' tracing pass recognised by the eye's HZB alone, without the taller
+// Development A/B (Ctrl+Alt+R): the reflections' tracing pass recognised by the eye's HZB alone, without the taller
 // previous-colour texture (2026-11-26 dumps 2586/2738: no resample in the frame, the focus views' reflections half the
 // eye's and lost on the grandstand glass: was the pass not recognised?)
 bool traceNoTall = false;
@@ -4907,7 +4907,7 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
             simqvfr::logf("acc api focus: eye %d frame %llu: a float pass reading the eye's HZB (%u vertices): %s (tallest "
                           "input %ux%u, the eye buffer %.0fx%.0f%s)", e, static_cast<unsigned long long>(fs.frame), call.count,
                           traces ? "the reflections' tracing pass" : "NOT taken for the tracing pass", tallest[0],
-                          tallest[1], eyeBuffer[0], eyeBuffer[1], traceNoTall ? "; Ctrl+Alt+T on" : "");
+                          tallest[1], eyeBuffer[0], eyeBuffer[1], traceNoTall ? "; Ctrl+Alt+R on" : "");
         }
     }
     totals.traceDraws += traces ? 1 : 0;
@@ -11958,13 +11958,13 @@ void api_focus_frame_end() {
             }
             gDown = held;
         }
-        {  // Ctrl+Alt+T: the tracing pass recognised by the HZB alone (traceNoTall)
+        {  // Ctrl+Alt+R: the tracing pass recognised by the HZB alone (traceNoTall)
             static bool tDown = false;
             const bool held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
-                              (GetAsyncKeyState('T') & 0x8000);
+                              (GetAsyncKeyState('R') & 0x8000);
             if (held && !tDown) {
                 traceNoTall = !traceNoTall;
-                simqvfr::logf("acc api focus: switch T (frame %llu): the reflections' tracing pass recognised by the HZB "
+                simqvfr::logf("acc api focus: switch R (frame %llu): the reflections' tracing pass recognised by the HZB "
                               "alone: %s", static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)),
                               traceNoTall ? "ON" : "off");
                 const int tone = traceNoTall ? 1320 : 440;
