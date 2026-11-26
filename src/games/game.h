@@ -138,6 +138,11 @@ struct ModGame {
     std::wstring modId, dll;  // its mods\<modId>\<dll>
     std::wstring folder;      // that mod's folder, in full (the package's mods\, or developer mode's developer folder)
     const GameInfo* game = nullptr;
+    // Its look in the launcher (mod.json's game entry): "accent" "#rrggbb" (its tab's colour until the player picks
+    // one), "icon" a PNG in the mod's folder (its Game tab's card; full path, empty: none).
+    bool hasAccent = false;
+    uint32_t accent = 0;  // 0xRRGGBB
+    std::wstring icon;
 };
 // The mod that adds `game`; null for one of Sim-QVFR's own.
 const ModGame* mod_game(const GameInfo* game);

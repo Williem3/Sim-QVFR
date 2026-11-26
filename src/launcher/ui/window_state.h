@@ -769,6 +769,10 @@ float game_page(float x, float y, float w, bool draw);
 
 // pane_mods.cpp: the Mods card on the Game tab; the mods read again; a control of its own used (true: handled).
 void mods_refresh();
+// The Game tab's card of a game a mod adds: its icon, "Mod by <author>, v<version>", its source link (pane_mods.cpp).
+// False (no card) for one of Sim-QVFR's own games.
+struct Card;
+bool mod_game_card(Card& card);
 // The installed mods as the crash attribution knows them (crash_blame.h): read first if they weren't.
 std::vector<BlameMod> blame_mods();
 // app_actions.cpp: a finished launch's crash streak and attribution kept, once it settled (safe_mode.h, crash_blame.h);

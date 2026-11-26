@@ -145,6 +145,11 @@ t::Accent builtin_accent(const games::GameInfo& game) {
     for (const t::GamePalette& p : t::kGamePalettes)
         if (_stricmp(p.id, game.id) == 0)
             return app.dark ? p.dark : p.light;
+    // A mod's game: the accent its mod.json gives it (games.h ModGame::accent).
+    if (const games::ModGame* m = games::mod_game(&game); m && m->hasAccent) {
+        const AccentColors a = accent_from(m->accent, app.dark);
+        return {a.accent, a.fill, a.onAccent, a.ring};
+    }
     const t::Colors& base = app.dark ? t::kDark : t::kLight;
     return {base.accent, base.accent_fill, base.on_accent, base.focus_ring};
 }

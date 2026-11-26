@@ -180,6 +180,10 @@ The less your mod does, the more of this works without extra code. The order to 
 }
 ```
 
+Two keys give your game its look in the launcher: `accent` (`"#rrggbb"`, its tab's colour until the player picks one)
+and `icon` (a PNG in your mod's folder, up to 1024 x 1024 and 1 MB). Its Game tab then opens with your mod's card:
+the icon, "Mod by <author>, v<version>" and your `source` link.
+
 The `features` flags (all false unless you set them) decide what the launcher, the headset menu and the core offer
 for your game. Turn one on only once your mod supports it:
 

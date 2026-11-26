@@ -892,14 +892,17 @@ void mod_adds_a_game() {
     const std::string manifest = R"({"id":"newgame","dll":"sim-qvfr-newgame.dll","source":"https://github.com/someone/demo","license":"MIT","games":[
         {"id":"spacesim","name":"Space Sim","short":"SPC","exe":"SpaceSim.exe","steamFolder":"Space Sim","steamAppId":"123456",
          "launchArgs":"-openxr","features":{"liveResolution":true,"helmet":true,"carLighting":true},"image":"separateViews",
-         "antiCheat":["EasyAntiCheat.exe"]},
+         "antiCheat":["EasyAntiCheat.exe"],"accent":"#12ab34","icon":"space.png"},
         {"id":"ats"},
         {"id":"lmu2","exe":"Le Mans Ultimate.exe"},
         {"id":"evil","exe":"..\\x.exe"},
-        {"id":"farm","exe":"Farm.exe","steamFolder":"C:\\Windows","steamAppId":"12ab"}]})";
+        {"id":"farm","exe":"Farm.exe","steamFolder":"C:\\Windows","steamAppId":"12ab","accent":"green","icon":"..\\x.png"}]})";
     HANDLE f = CreateFileW((folder + L"\\mod.json").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
     DWORD written = 0;
     WriteFile(f, manifest.data(), static_cast<DWORD>(manifest.size()), &written, nullptr);
+    CloseHandle(f);
+    f = CreateFileW((folder + L"\\space.png").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    WriteFile(f, "png", 3, &written, nullptr);
     CloseHandle(f);
 
     std::size_t before = 0;
@@ -917,13 +920,18 @@ void mod_adds_a_game() {
           "the game's entry as mod.json gives it (a feature of one game's own code isn't offered)");
     const games::ModGame* m = games::mod_game(g);
     check(m && m->modId == L"newgame" && m->dll == L"sim-qvfr-newgame.dll", "the game is tied to its mod");
+    check(m && m->hasAccent && m->accent == 0x12ab34 && m->icon == folder + L"\\space.png",
+          "its accent and icon as mod.json gives them");
     check(!games::mod_game(&::ats::kGame) && games::game_for_exe(L"amtrucks.exe") == &::ats::kGame,
           "Sim-QVFR's own games stay its own");
     const games::GameInfo* farm = games::game_by_id("farm");
     check(farm && std::wcslen(farm->steamFolder) == 0 && std::wcslen(farm->steamAppId) == 0,
           "an absolute folder or an app id that isn't a number is dropped");
+    const games::ModGame* fm = games::mod_game(farm);
+    check(fm && !fm->hasAccent && fm->icon.empty(), "an accent that isn't #rrggbb, an icon outside the mod's folder: dropped");
 
     DeleteFileW((folder + L"\\mod.json").c_str());
+    DeleteFileW((folder + L"\\space.png").c_str());
     RemoveDirectoryW(folder.c_str());
     RemoveDirectoryW(mods.c_str());
 }

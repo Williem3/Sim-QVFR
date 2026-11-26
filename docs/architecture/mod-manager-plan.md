@@ -80,7 +80,9 @@ against the SDK. The stable releases (1.2.x and on) don't change.
      trust, a rebranded one is how a malicious mod would pass itself off as ours, and it keeps support and the
      licence clear. A mod brings its game's identity inside it instead (mod.json): the game's name, short name, art
      and accent colour, and on its Game tab "Mod by <author>, v<version>" with the mod's source / support link and
-     its settings.
+     its settings. Built (2026-11-26): a game entry's `accent` ("#rrggbb") colours its tab until the player picks a
+     colour, its `icon` (a PNG in the mod's folder) and "Mod by <author>, v<version>" with its source link open its
+     Game tab as the first card (pane_mods.cpp mod_game_card).
    - **Developer mode.** Local and explicit, never online, never in a stable build, always shown as on: a build
      folder trusted so each rebuild needn't be approved again. Built (feature/mod-dev-mode): `[mods] developer_mode=1`
      and `developer_folder=<a folder of mod folders>` in sim-qvfr.ini (mod_trust.h `developer_folder`); compiled into

@@ -93,6 +93,16 @@
             "maxLength": 200,
             "description": "The command line that starts it in VR (\"-vr\")."
           },
+          "accent": {
+            "type": "string",
+            "pattern": "^#[0-9a-fA-F]{6}$",
+            "description": "Its colour in the launcher (its tab and rail marker) until the player picks one: \"#rrggbb\"."
+          },
+          "icon": {
+            "type": "string",
+            "pattern": "^[^\\\\/:*?\"<>|]{1,60}\\.[pP][nN][gG]$",
+            "description": "A PNG in the mod's folder (a file name, at most 1 MB, up to 1024 x 1024), shown on its Game tab's card."
+          },
           "image": {
             "enum": [
               "doubleWide",

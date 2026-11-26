@@ -406,8 +406,10 @@ Card cpu_card() {
 // The Game tab's cards, in order: what everyone needs first (the checks, racing online, getting help), the game's CPU,
 // then the last sessions and the games, the OpenXR layers (for troubleshooting) last.
 float game_page(float x, float y, float w, bool draw) {
-    const std::vector<Card> cards = {checks_card(), online_card(), help_card(), cpu_card(),
-                                     diagnostics_card(), games_card(), mods_card(), layers_card()};
+    std::vector<Card> cards = {checks_card(), online_card(), help_card(), cpu_card(),
+                               diagnostics_card(), games_card(), mods_card(), layers_card()};
+    if (Card own; mod_game_card(own))  // a game a mod adds: its mod first
+        cards.insert(cards.begin(), std::move(own));
     return card_grid(cards, x, y, w, draw);
 }
 

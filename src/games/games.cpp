@@ -1,5 +1,6 @@
 #include "game.h"
 
+#include <cstdlib>
 #include <windows.h>
 #include <tlhelp32.h>
 
@@ -229,6 +230,20 @@ int add_games_of(const std::filesystem::path& modFolder) {
         o.mod.modId = folderName;
         o.mod.dll = dll;
         o.mod.folder = modFolder.wstring();
+        // Its look: an accent "#rrggbb", an icon PNG of the mod's own folder (a plain file name, at most 1 MB).
+        const std::string accent = g.string_at("accent");
+        if (accent.size() == 7 && accent[0] == '#' &&
+            accent.find_first_not_of("0123456789abcdefABCDEF", 1) == std::string::npos) {
+            o.mod.hasAccent = true;
+            o.mod.accent = static_cast<uint32_t>(std::strtoul(accent.c_str() + 1, nullptr, 16));
+        }
+        const std::wstring icon = clean(g.string_at("icon"), 64);
+        std::error_code iconError;
+        if (icon.size() > 4 && icon.find_first_of(L"\\/:") == std::wstring::npos && icon.find(L"..") == std::wstring::npos &&
+            _wcsicmp(icon.c_str() + icon.size() - 4, L".png") == 0 &&
+            std::filesystem::is_regular_file(modFolder / icon, iconError) &&
+            std::filesystem::file_size(modFolder / icon, iconError) <= 1024 * 1024)
+            o.mod.icon = (modFolder / icon).wstring();
         o.mod.game = &o.info;
         listed.push_back(&o.info);
         ++added;

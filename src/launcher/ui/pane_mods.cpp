@@ -4,6 +4,7 @@
 // (mod_api/mod_trust.h). The launcher only reads the mods' files and hashes their DLLs; it never loads one.
 #include <algorithm>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -12,6 +13,8 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <commdlg.h>
+#include <wrl/client.h>
+#include <wincodec.h>
 
 #include "../launcher.h"
 #include "../mod_catalog.h"
@@ -1365,6 +1368,94 @@ float settings_pane(float x, float y, float w, bool draw) {
 }
 
 // The Game tab's card: the settings of the mods that cover the shown game (none: no rows, a pointer to the Mods tab).
+namespace {
+
+// A mod's icon PNG decoded once (WIC) into premultiplied BGRA for Canvas::image; empty when it can't be.
+struct Icon {
+    std::vector<uint32_t> pixels;
+    int w = 0, h = 0;
+};
+const Icon& mod_icon(const std::wstring& path) {
+    static std::map<std::wstring, Icon> cache;
+    const auto it = cache.find(path);
+    if (it != cache.end())
+        return it->second;
+    Icon& icon = cache[path];
+    static const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);  // the window's thread, once
+    (void)com;
+    Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
+    Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
+    Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+    Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+    UINT w = 0, h = 0;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand,
+                                                  &decoder)) ||
+        FAILED(decoder->GetFrame(0, &frame)) || FAILED(frame->GetSize(&w, &h)) || w == 0 || h == 0 || w > 1024 ||
+        h > 1024 || FAILED(factory->CreateFormatConverter(&converter)) ||
+        FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0,
+                                     WICBitmapPaletteTypeCustom)))
+        return icon;
+    std::vector<uint32_t> pixels(static_cast<size_t>(w) * h);
+    if (FAILED(converter->CopyPixels(nullptr, w * 4, static_cast<UINT>(pixels.size() * 4),
+                                     reinterpret_cast<BYTE*>(pixels.data()))))
+        return icon;
+    icon.pixels = std::move(pixels);
+    icon.w = static_cast<int>(w);
+    icon.h = static_cast<int>(h);
+    return icon;
+}
+
+}  // namespace
+
+bool mod_game_card(Card& card) {
+    const games::GameInfo& game = games::launcher_game();
+    const games::ModGame* mg = games::mod_game(&game);
+    if (!mg)
+        return false;
+    ensure_read();
+    size_t index = app.mods.size();
+    for (size_t i = 0; i < app.mods.size(); ++i)
+        if (_wcsicmp(app.mods[i].id.c_str(), mg->modId.c_str()) == 0 &&
+            _wcsicmp(app.mods[i].folder.c_str(), mg->folder.c_str()) == 0)
+            index = i;
+    card = Card{Tab::Game, game.name};
+    const std::wstring icon = mg->icon;
+    card.body = [index, icon, name = std::wstring(game.name)](Body& b) {
+        if (index >= app.mods.size()) {
+            b.note(tr(L"Its mod isn’t in the mods list any more: Rescan in Settings."));
+            return;
+        }
+        const ModEntry& m = app.mods[index];
+        std::wstring by = trf(L"Mod by {author}", {{L"author", m.author.empty() ? std::wstring(tr(L"an unknown author")) : m.author}});
+        if (!m.version.empty())
+            by += L", v" + m.version;
+        const std::wstring what = trf(L"{game} comes to Sim-QVFR through the mod {mod}. Problems with it go to its author.",
+                                      {{L"game", name}, {L"mod", m.name}});
+        const Icon* ic = icon.empty() ? nullptr : &mod_icon(icon);
+        const float iconS = ic && ic->w > 0 ? 56.0f : 0.0f;
+        const float textW = b.width() - (iconS > 0 ? iconS + 14 : 0);
+        const float whatH = app.canvas.measure_height(what, t::kCallout, textW);
+        const float h = std::max(iconS, 22 + 6 + whatH);
+        b.custom(h, [ic, iconS, by, what, whatH, textW](const Rect& r) {
+            if (iconS > 0)
+                app.canvas.image({r.x, r.y, iconS, iconS}, ic->pixels, ic->w, ic->h, std::hash<const void*>{}(ic));
+            const float tx = r.x + (iconS > 0 ? iconS + 14 : 0);
+            app.canvas.text(by, t::kBodyStrong, {tx, r.y, textW, 22}, col(app.c->label));
+            app.canvas.text(what, t::kCallout, {tx, r.y + 28, textW, whatH + 2}, col(app.c->label_secondary), Align::Leading,
+                            false, true);
+            reader_text(r, by + L". " + what);
+        });
+        const ModStatus* st = index < app.modStatus.size() ? &app.modStatus[index] : nullptr;
+        if (st && st->offline.trust == mod_api::ModTrust::Refused)
+            b.note(tr(L"It doesn’t run until you approve it in Settings > Mods."));
+        if (!m.source.empty())
+            b.action(tr(L"Source code"), m.source + (m.license.empty() ? L"" : L" (" + m.license + L")"),
+                     static_cast<Ctl>(kModSource0 + static_cast<int>(index)), tr(L"View Source"));
+    };
+    return true;
+}
+
 Card mods_card() {
     ensure_read();
     Card c{Tab::Game, tr(L"Mod settings")};
