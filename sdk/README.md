@@ -17,6 +17,7 @@ finish.
 | `AGENTS.md` | The rules and the feature guide (`CLAUDE.md` points to it) |
 | `include/mod_api.h` | The C contract between the core and a mod |
 | `include/mod.hpp` | A header-only C++ wrapper: derive from `sqvfr::Mod`, override what your game does |
+| `include/mod_status.hpp` | Optional, header-only: live status lines on your Mod settings card (`sqvfr::Status`) |
 | `include/openxr/` | Khronos' OpenXR headers (`licenses\`), for the demo game |
 | `cmake/SqvfrMod.cmake` | `sqvfr_add_mod()`: builds the DLL and the zip players add |
 | `schemas/` | JSON schemas for `mod.json` and `settings.json` |
@@ -110,11 +111,17 @@ still labelled third-party in the logs and reports. Set `developer_mode=0` when 
 
 ## 5. Settings and your game's look
 
-- **Settings** (`settings.json`, schema `schemas/settings.schema.json`): up to 16, each a **toggle**, a **choice** of 2
-  to 4 options, or a **slider** (`min`, `max`, `step`, `default`, an optional `unit`; at most 1000 steps). They show on
-  your games' Game tab (**Mod settings**), are saved in `[mod_<id>]` of `sim-qvfr.ini`, and your mod reads them at the
-  game's start with `sqvfr::setting_on`, `sqvfr::setting_choice` and `sqvfr::setting_float` (`mod.hpp`). A mod sees only
-  its own.
+- **Settings** (`settings.json`, schema `schemas/settings.schema.json`): up to 32 entries. Values: a **toggle**, a
+  **choice** of 2 to 4 options, a **slider** (`min`, `max`, `step`, `default`, an optional `unit`; at most 1000 steps)
+  or a **number** typed in exactly (`min`, `max`, an optional `step`, `unit` and `"integer": true`; no step limit).
+  Around them: a **section** (a heading and description over the entries after it, collapsible), a **preset** (2 to 4
+  options that each set several settings at once; the card shows Custom when the values match none), a **text**
+  (static words, or with `"status": true` a live line your mod writes: `mod_status.hpp`) and an **image** (a PNG of
+  your mod's folder, up to 512 KB and 1024 x 1024, with a caption). Any entry can have a `tooltip`, and `show_if` /
+  `enable_if` on another setting's value (`equals`, `not_equals`, `in`, `above`, `below`). They show on your games'
+  Game tab (**Mod settings**), are saved in `[mod_<id>]` of `sim-qvfr.ini`, and your mod reads them at the game's start
+  with `sqvfr::setting_on`, `sqvfr::setting_choice`, `sqvfr::setting_float` and `sqvfr::setting_int` (`mod.hpp`). A mod
+  sees only its own. A preset isn't stored: read the settings it sets. The demo mod's `settings.json` uses every type.
 - **Your game's look** (`mod.json`'s game entry): `name` and `short` (the rail), `accent` (`"#rrggbb"`, its colour
   until the player picks one) and `icon` (a PNG in your mod's folder, up to 1024 x 1024 and 1 MB). Once your mod is
   approved, your game is in the rail even when Steam doesn't find it; its Game tab opens with your mod's card (the icon,
@@ -205,5 +212,9 @@ can try it with the demo's own zip.
   of **your own** code-signing certificate, **and** the player turns on **Allow online** for it in **Settings > Mods**.
   Unsigned mods, and mods from the developer folder, never run online.
 - Sim-QVFR's own signature never covers your mod: logs and reports label it "third-party".
+- **A mod that patches game code says so**: `"patchesGameCode": true` in `mod.json` (AGENTS.md section 2). Players
+  see a **Patches game code** pill and confirm it when they approve the mod; it **never** runs while a game's
+  anti-cheat is active, signed or not, and can't be allowed online; it is never listed as verified. Leaving the flag
+  out of a mod that does patch the game's code misleads players: don't.
 - Online play with any mod is at the player's own risk: anti-cheats may act on any tool in the game's process. Say so
   on your mod's page.

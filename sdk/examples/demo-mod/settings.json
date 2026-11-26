@@ -1,11 +1,29 @@
 {
   "settings": [
     {
+      "type": "section",
+      "label": "Quad views",
+      "help": "What the demo game draws, and where."
+    },
+    {
       "key": "qvfr",
       "type": "toggle",
       "label": "Quad views",
       "help": "Off: the demo game renders as it would without Sim-QVFR.",
+      "tooltip": "The mod's has_qvfr: on, the game draws four views instead of two.",
       "default": true
+    },
+    {
+      "key": "look",
+      "type": "preset",
+      "label": "Look",
+      "help": "Sets Focus views and Frame width at once; Custom when you change either.",
+      "enable_if": { "key": "qvfr", "equals": true },
+      "options": [
+        { "value": "see", "label": "See them", "set": { "focus_views": "marked", "frame_width": 12 } },
+        { "value": "subtle", "label": "Subtle", "set": { "focus_views": "marked", "frame_width": 2 } },
+        { "value": "clean", "label": "Clean", "set": { "focus_views": "drawn" } }
+      ]
     },
     {
       "key": "focus_views",
@@ -13,11 +31,42 @@
       "label": "Focus views",
       "help": "Marked draws a magenta frame round each focus view, to see it in the headset; Empty leaves them blank.",
       "default": "marked",
+      "enable_if": { "key": "qvfr", "equals": true },
       "options": [
         { "value": "marked", "label": "Marked" },
         { "value": "drawn", "label": "Drawn" },
         { "value": "empty", "label": "Empty" }
       ]
+    },
+    {
+      "key": "frame_width",
+      "type": "number",
+      "label": "Frame width",
+      "help": "The magenta frame's width, in pixels of the focus view.",
+      "min": 1,
+      "max": 32,
+      "integer": true,
+      "default": 6,
+      "unit": " px",
+      "show_if": { "key": "focus_views", "equals": "marked" }
+    },
+    {
+      "type": "image",
+      "file": "views.png",
+      "caption": "Eye columns: the two outer views along the top of the eye image, the two focus views (framed when Marked) under them."
+    },
+    {
+      "type": "section",
+      "label": "Diagnostics",
+      "help": "What the mod reports.",
+      "collapsed": true
+    },
+    {
+      "key": "counts",
+      "type": "text",
+      "label": "Right now",
+      "status": true,
+      "text": "The mod's own line, written once a second while the game runs (mod_status.hpp)."
     },
     {
       "key": "log_every",
@@ -29,6 +78,10 @@
       "step": 5,
       "default": 10,
       "unit": " s"
+    },
+    {
+      "type": "text",
+      "text": "The counts go to the game's session log, in the launcher's logs folder."
     }
   ]
 }

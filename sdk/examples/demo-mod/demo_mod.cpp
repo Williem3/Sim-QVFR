@@ -26,6 +26,7 @@
 #include <string>
 
 #include "mod.hpp"
+#include "mod_status.hpp"
 
 namespace {
 
@@ -33,14 +34,18 @@ namespace {
 // A real mod lists the game's builds it has checked, and runs on others only by its pass check.
 constexpr const char* kKnownBuilds[] = {""};
 
-// ---- Settings (settings.json): one toggle, one choice, one slider ----
+// ---- Settings (settings.json: every type the Mod settings card has; the "look" preset sets focus_views and
+// frame_width, so it needs no code) ----
 struct Settings {
     bool qvfr = true;               // "qvfr": QVFR on
     bool drawFocus = true;          // "focus_views": "drawn" or "marked" (drawn), or "empty" (left blank: shows the seam)
     bool markFocus = true;          // ... "marked": a magenta frame round each focus view, to see it in the headset
+    int markPixels = 6;             // "frame_width": the frame's width (a number, shown only while "marked")
     double logEvery = 10;           // "log_every": seconds between the mod's counts in the log (0: never)
 };
-constexpr int kMarkPixels = 6;      // the frame's width
+
+// The card's live line ("text" with "status": true, key "counts"): mod_status.hpp writes status.json beside the DLL.
+sqvfr::Status status;
 
 class DemoMod final : public sqvfr::Mod {
 public:
@@ -50,6 +55,10 @@ public:
         s_.drawFocus = focusViews != "empty";
         s_.markFocus = focusViews == "marked";
         s_.logEvery = sqvfr::setting_float(host, "log_every", 10);
+        s_.markPixels = static_cast<int>(sqvfr::setting_int(host, "frame_width", 6));
+        if (s_.markPixels < 1 || s_.markPixels > 32)
+            s_.markPixels = 6;
+        status.set("counts", s_.qvfr ? "Starting: waiting for the game's first eye pass" : "QVFR off (the Quad views switch)");
     }
 
     // ---- What the mod tells the core ----
@@ -137,6 +146,13 @@ public:
             lastLog_ = now;
             log("demo mod: %llu frames, %llu focus draws so far", frames_, focusDraws_);
         }
+        if (now - lastStatus_ >= 1000) {  // the card's line, once a second
+            lastStatus_ = now;
+            char line[160];
+            std::snprintf(line, sizeof line, recognised_ ? "%llu frames, %llu focus draws" : "%llu frames, no eye pass seen yet",
+                          frames_, focusDraws_);
+            status.set("counts", line);
+        }
     }
     void session_destroyed() override {
         if (hooked_)
@@ -197,7 +213,7 @@ private:
         zoom.Height = f.height * 2 / (y0 - y1);
         zoom.TopLeftY = f.top - (1 - y0) / 2 * zoom.Height;
         // "marked": a frame round the focus view, drawn once per eye pass, and the scene kept inside it (the scissor).
-        const int inset = m.s_.markFocus ? kMarkPixels : 0;
+        const int inset = m.s_.markFocus ? m.s_.markPixels : 0;
         if (m.s_.markFocus && !m.marked_) {
             m.marked_ = true;
             mark(c, f);
@@ -226,7 +242,7 @@ private:
         c->OMGetRenderTargets(1, &rtv, nullptr);
         if (rtv && SUCCEEDED(c->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&c1)))) {
             const float magenta[4] = {1, 0, 1, 1};
-            const LONG k = kMarkPixels;
+            const LONG k = self->s_.markPixels;
             const D3D11_RECT edges[4] = {{f.left, f.top, f.left + f.width, f.top + k},
                                          {f.left, f.top + f.height - k, f.left + f.width, f.top + f.height},
                                          {f.left, f.top, f.left + k, f.top + f.height},
@@ -321,7 +337,7 @@ private:
     ID3D11RasterizerState* lastGame_ = nullptr;
     ID3D11RasterizerState* lastScissored_ = nullptr;
     unsigned long long frames_ = 0, focusDraws_ = 0;
-    ULONGLONG lastLog_ = 0;
+    ULONGLONG lastLog_ = 0, lastStatus_ = 0;
 };
 
 DemoMod* DemoMod::self = nullptr;

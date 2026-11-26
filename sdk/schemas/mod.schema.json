@@ -14,6 +14,10 @@
       "type": "string",
       "maxLength": 32
     },
+    "patchesGameCode": {
+      "description": "true when the mod changes the game's own code or memory (writes to it, hooks its functions), beyond the API calls Sim-QVFR's services observe. Required honesty, not a permission: the launcher shows a Patches game code pill and asks the player to confirm it on approval, the core never loads the mod while a game's anti-cheat runs (no Allow online), and it is never curated. Default false.",
+      "type": "boolean"
+    },
     "abi": {
       "description": "The mod ABI (SQVFR_ABI_VERSION) of the SDK it was built with. Written by sqvfr_add_mod; don't set it.",
       "type": "integer",

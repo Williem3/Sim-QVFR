@@ -1007,6 +1007,32 @@ void mod_settings_types_checks() {
               !s[0].showIf.any() && s[0].tooltip.empty(),
           "mod settings: a version 1 file reads as it did");
 
+    // The SDK demo mod's settings.json (every type) reads, its preset and conditions as the README says.
+    {
+        const fs::path demo = fs::path(__FILE__).parent_path().parent_path() / L"sdk" / L"examples" / L"demo-mod" / L"settings.json";
+        std::ifstream in(demo, std::ios::binary);
+        if (in) {
+            const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            std::vector<ModSetting> d;
+            check(parse_mod_settings(text, d, error) && d.size() == 11, "mod settings: the SDK demo's settings.json reads");
+            const auto at = [&](const char* key) {
+                for (size_t k = 0; k < d.size(); ++k)
+                    if (d[k].key == key)
+                        return k;
+                return d.size();
+            };
+            if (d.size() == 11) {
+                ModValues dv{{"qvfr", "1"}, {"focus_views", "marked"}, {"frame_width", "12"}, {"log_every", "10"}};
+                check(mod_preset_selected(d[at("look")], dv) == 0 && mod_setting_shown(d, at("frame_width"), dv),
+                      "mod settings: the demo's preset and show_if");
+                dv["focus_views"] = "drawn";
+                check(mod_preset_selected(d[at("look")], dv) == 2 && !mod_setting_shown(d, at("frame_width"), dv),
+                      "mod settings: the demo's Clean preset hides the frame width");
+                dv["qvfr"] = "0";
+                check(!mod_setting_enabled(d, at("focus_views"), dv), "mod settings: the demo's enable_if");
+            }
+        }
+    }
     // The status file the mod writes (mod_status.hpp).
     std::map<std::string, std::wstring> lines;
     check(parse_mod_status(R"({"status":{"fps":"90 fps","Bad Key":"x","n":3}})", lines) && lines.size() == 1 &&

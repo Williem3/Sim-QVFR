@@ -14,5 +14,5 @@ sqvfr_add_mod(demo
   SOURCES demo_mod.cpp
   MANIFEST ${CMAKE_CURRENT_LIST_DIR}/mod.json
   SETTINGS ${CMAKE_CURRENT_LIST_DIR}/settings.json
-  FILES ${CMAKE_CURRENT_LIST_DIR}/icon.png)
+  FILES ${CMAKE_CURRENT_LIST_DIR}/icon.png ${CMAKE_CURRENT_LIST_DIR}/views.png)
 target_link_libraries(sqvfr_mod_demo PRIVATE d3d11 bcrypt)

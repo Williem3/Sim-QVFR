@@ -49,6 +49,20 @@ The core owns everything that isn't game-specific. A mod supplies only what only
    its own mods' alone: a community mod asking for them (`extension("sqvfr.game_code", 1)`) gets null, and the
    game's log says so. If 1 and 2 truly can't work for your game, raise it with the maintainer.
 
+**If your mod patches the game's code anyway** (its own code writing to the game's memory or exe, or hooking the
+game's functions), it must say so in `mod.json`: `"patchesGameCode": true`. That is its tier, and it costs:
+
+- the launcher shows a **Patches game code** pill in the Mods list and in Details, and the player must confirm a
+  warning when approving the mod (the button reads *I Understand, Approve*);
+- the core **never loads it while a game's anti-cheat runs**, whatever its signature or Allow online (there is no
+  override), and offline the log and crash reports name the tier;
+- it is never listed as verified or curated by Sim-QVFR;
+- the core's own code services (`sqvfr.game_code`) stay Sim-QVFR's alone: the flag doesn't unlock them.
+
+The "Never" list below still holds for public files, and the flag is no reason to reach for a patch: an API-level
+mod keeps working across game updates and online. Leaving the flag out of a mod that patches game code misleads
+players: don't.
+
 **Why this order:**
 
 - **Game updates.** An API-level mod keeps working when the game updates. A code patch breaks on every update, and the
@@ -228,15 +242,37 @@ player approves it). Turn a feature on in `features` only once your mod supports
 offer it from there. A mod can't take a game Sim-QVFR already has (its id or its exe), nor another mod's. An entry
 with only an `id` (`{"id": "ats"}`) names a game Sim-QVFR has: your settings show on its tab.
 
-**Your settings.** List them in `settings.json` (schema: `schemas/settings.schema.json`). It allows up to 16 settings, each a
-toggle, a choice of 2 to 4 options, or a slider (`min`, `max`, `step`, a `default` and an optional `unit` such as
-`"%"`; at most 1000 steps). The launcher keeps a slider's number on its step and within its range. They show on the Game tab's **Mod settings** card for the games in your
-`mod.json`, and are saved in `[mod_<id>]` of `sim-qvfr.ini`.
+**Your settings.** List them in `settings.json` (schema: `schemas/settings.schema.json`, every type in the demo mod's
+`settings.json`). Up to 32 entries, shown in order on the Game tab's **Mod settings** card for the games in your
+`mod.json`; values are saved in `[mod_<id>]` of `sim-qvfr.ini`. A bad entry refuses the whole file, and the card says
+why.
 
-Read them in the mod with `sqvfr::setting_on(host, "key", default)`,
-`sqvfr::setting_choice(host, "key", "default")` and `sqvfr::setting_float(host, "key", default)`. A mod sees only its own section. You get your default when the player
-never changed a setting, or when the core is too old to have this service. Settings are read when the game starts, so
-a change applies at the next launch.
+| `type` | What it is | Its own keys |
+| --- | --- | --- |
+| `toggle` | a switch | `default` (true/false) |
+| `choice` | 2 to 4 options in a segmented control | `options` (`value`, `label`), `default` |
+| `slider` | a number dragged along a track, kept on its step and in its range (at most 1000 steps) | `min`, `max`, `step`, `default`, `unit` |
+| `number` | an exact number typed in (no step limit) | `min`, `max`, `step` (default 1, or 0.01), `integer`, `default`, `unit` |
+| `preset` | 2 to 4 options, each setting several other settings at once; shows **Custom** when the values match none. Not stored itself | `options` (`value`, `label`, `set`: `{ "key": value, ... }`) |
+| `section` | a heading and a description over the entries after it, up to the next section; the player can close it | `label`, `help`, `collapsed` |
+| `text` | static words, or with `"status": true` and a `key` a live line your mod writes (below) | `text`, `status` |
+| `image` | a PNG of your mod's folder (512 KB and 1024 x 1024 at most), shown up to 200 px high | `file`, `caption` |
+
+Every entry can also have `label`, `help` (the line under it), `tooltip` (shown on hover), and `show_if` / `enable_if`
+naming another toggle, choice, slider or number with one of `equals`, `not_equals`, `in` (a list), `above`, `below`:
+`"show_if": { "key": "mode", "equals": "fine" }`. A hidden entry isn't shown; a disabled one is greyed out with what
+it waits for. A section's condition applies to every entry in it. Keys are a-z, 0-9 and `_`, up to 32; a section, a
+static text and an image need none.
+
+Read them in the mod with `sqvfr::setting_on(host, "key", default)`, `sqvfr::setting_choice(host, "key", "default")`,
+`sqvfr::setting_float(host, "key", default)` and `sqvfr::setting_int(host, "key", default)`. A mod sees only its own
+section. You get your default when the player never changed a setting, or when the core is too old to have this
+service. Settings are read when the game starts, so a change applies at the next launch.
+
+**Live status lines** (`mod_status.hpp`, optional and header-only, outside the ABI): `static sqvfr::Status status;`
+then `status.set("frames", "QVFR on, 90 fps")` writes `status.json` beside your DLL, and a `text` entry with
+`"key": "frames", "status": true` shows that line while the launcher is open (from the last run once the game has
+closed). Call it when something changes, at most a few times a second, never per draw.
 
 ## 8. Packaging: what "Add a mod" accepts
 
@@ -279,6 +315,8 @@ it:
 - It runs **in an online, anti-cheat-protected launch** only when the player also turns on **Allow online** for it,
   **and** the DLL carries a valid Authenticode signature of **your own**. Unsigned mods never run online.
 - Sim-QVFR's own signature never covers your mod. Logs and reports label it "third-party".
+- A mod with `"patchesGameCode": true` (section 2) never runs online at all, shows a **Patches game code** pill, and
+  is approved only after the player confirms a warning.
 - **Pick your own id.** The ids of mods Sim-QVFR ships (`scs`, `xplane`, `ace`, `lmu`, `rf2`) are reserved: Add a mod refuses a zip that
   uses one, and a file that isn't the package's own is never taken for first-party.
 
