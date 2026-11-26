@@ -228,6 +228,107 @@ void run_case(Gpu& g, const char* name, const std::vector<uint8_t>& original, ui
     check(again.bytecode.empty() && again.error == "already converted", what);
 }
 
+// add_second_view's remap by instance (UE's instanced stereo, ACC: both eyes in one draw, eye = SV_InstanceID & 1):
+// each instance's NV_XYZW_RIGHT from its own eye's remap (cb13[0] even, cb13[1] odd), SV_Position untouched.
+void remap_by_instance_case(Gpu& g) {
+    static const char kEyes[] = R"(
+cbuffer C : register(b0) { float4 Shift; };
+struct In { float4 p : POSITION; uint id : SV_InstanceID; };
+float4 main(In i) : SV_Position { return i.p + float4(Shift.x * (float)(i.id & 1), Shift.y * (float)(i.id >> 1), 0, 0); }
+)";
+    const std::vector<uint8_t> original = compile(kEyes, "vs_5_0");
+    dxbc::SecondViewOptions o;
+    o.remapByInstance = true;
+    const dxbc::SecondView sv = original.empty() ? dxbc::SecondView{} : dxbc::add_second_view(original.data(), original.size(), o);
+    char what[200];
+    std::snprintf(what, sizeof(what), "remap by instance: converted (SV_InstanceID v%u)%s%s", sv.instanceRegister,
+                  sv.error.empty() ? "" : ": ", sv.error.c_str());
+    check(!sv.bytecode.empty(), what);
+    if (sv.bytecode.empty())
+        return;
+    check(dxbc::checksum_ok(sv.bytecode.data(), sv.bytecode.size()), "remap by instance: the container's checksum");
+    // A shader without SV_InstanceID is refused for it
+    const std::vector<uint8_t> passThrough = compile(kPassThrough, "vs_4_0");
+    const dxbc::SecondView none = dxbc::add_second_view(passThrough.data(), passThrough.size(), o);
+    check(none.bytecode.empty() && !none.error.empty(), "remap by instance: a shader without SV_InstanceID is refused");
+
+    ComPtr<ID3D11VertexShader> vs;
+    const D3D11_SO_DECLARATION_ENTRY decl[] = {{0, "SV_POSITION", 0, 0, 4, 0}, {0, dxbc::kRightSemantic, 0, 0, 4, 0},
+                                               {0, dxbc::kMaskSemantic, 0, 0, 1, 0}};
+    UINT stride = 36;
+    ComPtr<ID3D11GeometryShader> so;
+    ComPtr<ID3D11InputLayout> layout;
+    const D3D11_INPUT_ELEMENT_DESC element = {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0};
+    if (FAILED(g.device->CreateVertexShader(sv.bytecode.data(), sv.bytecode.size(), nullptr, &vs)) ||
+        FAILED(g.device->CreateGeometryShaderWithStreamOutput(sv.bytecode.data(), sv.bytecode.size(), decl, 3, &stride, 1,
+                                                               D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &so)) ||
+        FAILED(g.device->CreateInputLayout(&element, 1, sv.bytecode.data(), sv.bytecode.size(), &layout))) {
+        check(false, "remap by instance: created with stream output");
+        return;
+    }
+    const float points[3][4] = {{0.1f, 0.2f, 0.9f, 1}, {-0.7f, 0.4f, 2.5f, 2}, {0.3f, -0.6f, 7.0f, 0.5f}};
+    const float shift[4] = {0.25f, 0.5f, 0, 0};
+    const float remap[8] = {2.5f, -0.5f, 3.0f, 0.75f, 1.5f, 0.25f, 2.0f, -0.125f};  // eye 0's (a, b, c, d), eye 1's
+    constexpr UINT kInstances = 4;
+    ComPtr<ID3D11Buffer> vb, cb, rcb, out, staging;
+    const D3D11_BUFFER_DESC bd = {sizeof(points), D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0};
+    const D3D11_BUFFER_DESC cd = {16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    const D3D11_BUFFER_DESC rd = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    const D3D11_BUFFER_DESC od = {stride * 3 * kInstances, D3D11_USAGE_DEFAULT, D3D11_BIND_STREAM_OUTPUT, 0, 0, 0};
+    const D3D11_BUFFER_DESC sd = {stride * 3 * kInstances, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+    const D3D11_SUBRESOURCE_DATA vi = {points, 0, 0}, ci = {shift, 0, 0}, ri = {remap, 0, 0};
+    if (FAILED(g.device->CreateBuffer(&bd, &vi, &vb)) || FAILED(g.device->CreateBuffer(&cd, &ci, &cb)) ||
+        FAILED(g.device->CreateBuffer(&rd, &ri, &rcb)) || FAILED(g.device->CreateBuffer(&od, nullptr, &out)) ||
+        FAILED(g.device->CreateBuffer(&sd, nullptr, &staging))) {
+        check(false, "remap by instance: buffers");
+        return;
+    }
+    const UINT vbStride = 16, offset = 0;
+    g.context->IASetInputLayout(layout.Get());
+    g.context->IASetVertexBuffers(0, 1, vb.GetAddressOf(), &vbStride, &offset);
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+    g.context->VSSetShader(vs.Get(), nullptr, 0);
+    g.context->VSSetConstantBuffers(0, 1, cb.GetAddressOf());
+    g.context->VSSetConstantBuffers(13, 1, rcb.GetAddressOf());
+    g.context->GSSetShader(so.Get(), nullptr, 0);
+    g.context->PSSetShader(nullptr, nullptr, 0);
+    g.context->SOSetTargets(1, out.GetAddressOf(), &offset);
+    g.context->DrawInstanced(3, kInstances, 0, 0);
+    ID3D11Buffer* noneBuffer = nullptr;
+    g.context->SOSetTargets(1, &noneBuffer, &offset);
+    g.context->GSSetShader(nullptr, nullptr, 0);
+    g.context->CopyResource(staging.Get(), out.Get());
+    D3D11_MAPPED_SUBRESOURCE map;
+    if (FAILED(g.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) {
+        check(false, "remap by instance: read back");
+        return;
+    }
+    bool posOk = true, rightOk = true;
+    float sample[4] = {};
+    for (UINT inst = 0; inst < kInstances; ++inst)
+        for (int v = 0; v < 3; ++v) {
+            const auto* row = reinterpret_cast<const uint8_t*>(map.pData) + (inst * 3 + v) * stride;
+            float pos[4], right[4];
+            std::memcpy(pos, row, 16);
+            std::memcpy(right, row + 16, 16);
+            const float want[4] = {points[v][0] + shift[0] * static_cast<float>(inst & 1),
+                                   points[v][1] + shift[1] * static_cast<float>(inst >> 1), points[v][2], points[v][3]};
+            const float* r = remap + 4 * (inst & 1);
+            for (int c = 0; c < 4; ++c)
+                posOk = posOk && close(pos[c], want[c]);
+            const float expect[4] = {r[0] * pos[0] + r[1] * pos[3], r[2] * pos[1] + r[3] * pos[3], pos[2], pos[3]};
+            for (int c = 0; c < 4; ++c)
+                rightOk = rightOk && close(right[c], expect[c]);
+            if (inst == 3 && v == 1)
+                std::memcpy(sample, right, 16);
+        }
+    g.context->Unmap(staging.Get(), 0);
+    check(posOk, "remap by instance: SV_Position as the original's (each instance its own)");
+    std::snprintf(what, sizeof(what), "remap by instance: NV_XYZW_RIGHT from cb13[instance & 1] (instance 3: %.4f %.4f %.4f %.4f)",
+                  sample[0], sample[1], sample[2], sample[3]);
+    check(rightOk, what);
+}
+
 // ---- add_instanced_view: the vendor-neutral two views (instancing and SV_ViewportArrayIndex) ----
 
 // What a draw streamed out: per vertex in draw order (instance by instance) its SV_Position, its viewport index (a
@@ -1372,6 +1473,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     check(!broken.empty() && !dxbc::checksum_ok(broken.data(), broken.size()), "checksum: a changed byte fails");
 
     run_case(g, "vs_4_0", plain, 0);
+    remap_by_instance_case(g);
     run_case(g, "vs_5_0", compile(with_defines("").c_str(), "vs_5_0"), 0);
     run_case(g, "vs_4_0 position in o1", compile(with_defines("#define LATE\n").c_str(), "vs_4_0"), 1);
     run_case(g, "vs_4_0 position written in pieces", compile(with_defines("#define PIECES\n").c_str(), "vs_4_0"), 0);

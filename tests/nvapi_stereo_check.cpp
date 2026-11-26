@@ -60,6 +60,7 @@ std::vector<uint8_t> compile(const char* source, const char* profile) {
 
 void shaders(ID3D11Device* device, const std::filesystem::path& folder) {
     int total = 0, sumOk = 0, converted = 0, convertedSum = 0, created = 0, nvCreated = 0;
+    int byInstance = 0, byInstanceNoId = 0, byInstanceNv = 0;  // the remap by instance (UE's instanced stereo: ACC)
     for (const auto& entry : std::filesystem::directory_iterator(folder)) {
         if (entry.path().extension() != ".dxbc")
             continue;
@@ -67,6 +68,22 @@ void shaders(ID3D11Device* device, const std::filesystem::path& folder) {
         const std::vector<uint8_t> code((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         ++total;
         sumOk += dxbc::checksum_ok(code.data(), code.size()) ? 1 : 0;
+        {
+            dxbc::SecondViewOptions o;
+            o.remapByInstance = true;
+            const dxbc::SecondView bi = dxbc::add_second_view(code.data(), code.size(), o);
+            if (bi.bytecode.empty()) {
+                if (bi.error.find("SV_InstanceID") != std::string::npos)
+                    ++byInstanceNoId;
+                else
+                    std::printf("     %s: by instance not converted: %s\n", entry.path().filename().string().c_str(),
+                                bi.error.c_str());
+            } else {
+                ++byInstance;
+                ComPtr<ID3D11VertexShader> nvb;
+                byInstanceNv += nvapi::create_second_view_shader(device, bi, &nvb) == 0 && nvb ? 1 : 0;
+            }
+        }
         const dxbc::SecondView sv = dxbc::add_second_view(code.data(), code.size());
         if (sv.bytecode.empty()) {
             std::printf("     %s: not converted: %s\n", entry.path().filename().string().c_str(), sv.error.c_str());
@@ -88,6 +105,9 @@ void shaders(ID3D11Device* device, const std::filesystem::path& folder) {
                   "%d by NVAPI", total, sumOk, converted, convertedSum, created, nvCreated);
     check(total > 0 && sumOk == total && converted == total && convertedSum == total && created == total &&
               nvCreated == total, what);
+    std::snprintf(what, sizeof(what), "the remap by instance: %d converted, %d created by NVAPI (%d without SV_InstanceID)",
+                  byInstance, byInstanceNv, byInstanceNoId);
+    check(byInstance + byInstanceNoId == total && byInstanceNv == byInstance, what);
 }
 
 // What one half of one slice holds after a draw: lit pixels and their bounds.

@@ -357,11 +357,14 @@ SecondView add_second_view(const uint8_t* data, size_t size, const SecondViewOpt
     }
     Chunk* program = nullptr;
     Chunk* signature = nullptr;
+    Chunk* inputSignature = nullptr;
     for (Chunk& c : chunks) {
         if (c.fourcc == fourcc("SHDR") || c.fourcc == fourcc("SHEX"))
             program = &c;
         else if (c.fourcc == fourcc("OSGN"))
             signature = &c;
+        else if (c.fourcc == fourcc("ISGN"))
+            inputSignature = &c;
     }
     if (!program || !signature || program->data.size() < 8) {
         r.error = !program ? "no SHDR/SHEX" : "no OSGN (OSG5/OSG1 not handled)";
@@ -371,6 +374,20 @@ SecondView add_second_view(const uint8_t* data, size_t size, const SecondViewOpt
     if (!read_signature(signature->data, outputs)) {
         r.error = "unreadable output signature";
         return r;
+    }
+    if (options.remapByInstance) {  // each eye's remap by its instance: the shader's own SV_InstanceID
+        std::vector<Element> inputs;
+        bool found = false;
+        if (inputSignature && read_signature(inputSignature->data, inputs))
+            for (const Element& el : inputs)
+                if (el.systemValue == kNameInstanceId) {
+                    r.instanceRegister = el.reg;
+                    found = true;
+                }
+        if (!found) {
+            r.error = "no SV_InstanceID (the remap by instance)";
+            return r;
+        }
     }
     bool havePosition = false;
     uint32_t nextReg = 0;
@@ -476,7 +493,8 @@ SecondView add_second_view(const uint8_t* data, size_t size, const SecondViewOpt
         r.error = r.positionWrites ? "no instructions" : "SV_Position never written";
         return r;
     }
-    const uint32_t tempT = temps, tempU = temps + 1;
+    const uint32_t tempT = temps, tempU = temps + 1, tempV = temps + 2;
+    const uint32_t newTemps = options.remapByInstance ? 3 : 2;
 
     // The new declarations.
     std::vector<uint32_t> outputDcls;
@@ -488,17 +506,35 @@ SecondView add_second_view(const uint8_t* data, size_t size, const SecondViewOpt
     if (r.hasMask)
         declare(r.maskRegister, 0x1);
     std::vector<uint32_t> cbDcl = {instruction(kOpDclConstantBuffer, 4), operand(2, 1, swizzle(0, 1, 2, 3), kConstantBuffer, 2),
-                                   options.cbSlot, 1};
+                                   options.cbSlot, options.remapByInstance ? 2u : 1u};
     // Before each ret: U.xy = T.ww * (b, d); right.xy = T.xy * (a, c) + U.xy; right.zw = T.zw; mask = its value.
+    // (By instance: V = (instance & 1) ? cb[1] : cb[0] first, and V in place of cb[0].)
     std::vector<uint32_t> epilogue;
-    epilogue.push_back(instruction(kOpMul, 8));
+    if (options.remapByInstance) {
+        epilogue.push_back(instruction(kOpAnd, 7));
+        dst(epilogue, kTemp, tempU, 0x1);
+        src_input(epilogue, r.instanceRegister, swizzle(0, 0, 0, 0));
+        epilogue.insert(epilogue.end(), {operand(1, 0, 0, kImm32, 0), 1u});
+        epilogue.push_back(instruction(kOpMovc, 11));
+        dst(epilogue, kTemp, tempV, 0xf);
+        src_temp(epilogue, tempU, swizzle(0, 0, 0, 0));
+        src_cb(epilogue, options.cbSlot, 1, swizzle(0, 1, 2, 3));
+        src_cb(epilogue, options.cbSlot, 0, swizzle(0, 1, 2, 3));
+    }
+    const auto src_remap = [&](uint32_t swz) {
+        if (options.remapByInstance)
+            src_temp(epilogue, tempV, swz);
+        else
+            src_cb(epilogue, options.cbSlot, 0, swz);
+    };
+    epilogue.push_back(instruction(kOpMul, options.remapByInstance ? 7 : 8));
     dst(epilogue, kTemp, tempU, 0x3);
     src_temp(epilogue, tempT, swizzle(3, 3, 3, 3));
-    src_cb(epilogue, options.cbSlot, 0, swizzle(1, 3, 1, 1));
-    epilogue.push_back(instruction(kOpMad, 10));
+    src_remap(swizzle(1, 3, 1, 1));
+    epilogue.push_back(instruction(kOpMad, options.remapByInstance ? 9 : 10));
     dst(epilogue, kOutput, r.rightRegister, 0x3);
     src_temp(epilogue, tempT, swizzle(0, 1, 0, 0));
-    src_cb(epilogue, options.cbSlot, 0, swizzle(0, 2, 0, 0));
+    src_remap(swizzle(0, 2, 0, 0));
     src_temp(epilogue, tempU, swizzle(0, 1, 0, 0));
     epilogue.push_back(instruction(kOpMov, 5));
     dst(epilogue, kOutput, r.rightRegister, 0xc);
@@ -519,7 +555,7 @@ SecondView add_second_view(const uint8_t* data, size_t size, const SecondViewOpt
         if (i == outputsAt) {
             out.insert(out.end(), outputDcls.begin(), outputDcls.end());
             if (!tempsAt)
-                out.insert(out.end(), {instruction(kOpDclTemps, 2), 2u});
+                out.insert(out.end(), {instruction(kOpDclTemps, 2), newTemps});
         }
         const uint32_t n = length_of(tokens + i, length - i);
         const uint32_t op = opcode_of(tokens[i]);
@@ -528,7 +564,7 @@ SecondView add_second_view(const uint8_t* data, size_t size, const SecondViewOpt
         const size_t start = out.size();
         out.insert(out.end(), tokens + i, tokens + i + n);
         if (i == tempsAt)
-            out[start + 1] = temps + 2;
+            out[start + 1] = temps + newTemps;
         if (!is_declaration(op)) {
             size_t at = operands_at(tokens + i, n);
             if (!at)

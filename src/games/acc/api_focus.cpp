@@ -6397,7 +6397,7 @@ void mvr_census_draw(ID3D11DeviceContext* context, int kind) {
             const uint64_t h = hash_words(code.data(), static_cast<unsigned>(code.size() & ~3u), 0x4d5652ull);
             wchar_t name[64];
             swprintf(name, 64, L"acc-vs-%016llx.dxbc", static_cast<unsigned long long>(h));
-            const std::wstring dir = std::wstring(simqvfr::log_directory()) + L"\shaders";
+            const std::wstring dir = std::wstring(simqvfr::log_directory()) + L"\\shaders";
             CreateDirectoryW(dir.c_str(), nullptr);
             if (FILE* f = _wfopen((dir + L"\\" + name).c_str(), L"wb")) {
                 fwrite(code.data(), 1, code.size(), f);
@@ -6424,7 +6424,7 @@ void mvr_census_log() {
         t += one;
     }
     simqvfr::logf("acc api focus: MVR census: %zu vertex shaders in ACC's two-eye scene draws, %zu with their code kept (made "
-                  "after the session; %u written to logs\shaders); draws with a known shader: %s", mvrCensus.shaders.size(),
+                  "after the session; %u written to logs\\shaders); draws with a known shader: %s", mvrCensus.shaders.size(),
                   known, mvrCensus.written, t.c_str());
 }
 

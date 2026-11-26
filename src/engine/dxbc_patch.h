@@ -35,6 +35,10 @@ struct SecondViewOptions {
     uint32_t cbSlot = 13;          // the remap's constant buffer: its first vector is (a, b, c, d)
     bool viewportMask = true;      // write NV_VIEWPORT_MASK
     uint32_t mask = 0x00020001;    // its value: view 0's viewports in bits 0-15, view 1's in bits 16-31
+    // A game whose draws already hold both eyes as instances (UE's instanced stereo, ACC: eye = SV_InstanceID's lowest
+    // bit): the remap is the constant buffer's first vector for even instances and its second for odd ones, each eye's
+    // own (its focus view's projection). The shader must read SV_InstanceID (refused otherwise).
+    bool remapByInstance = false;
 };
 
 struct SecondView {
@@ -45,6 +49,7 @@ struct SecondView {
     uint32_t maskRegister = 0;      // NV_VIEWPORT_MASK's output register (.x)
     uint32_t positionRegister = 0;  // the shader's own SV_Position register
     int positionWrites = 0;         // instructions that write it (each cloned)
+    uint32_t instanceRegister = 0;  // remapByInstance: SV_InstanceID's input register
 };
 
 SecondView add_second_view(const uint8_t* data, size_t size, const SecondViewOptions& options = {});
