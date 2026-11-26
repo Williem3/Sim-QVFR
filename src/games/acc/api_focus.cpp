@@ -34,6 +34,8 @@
 #include "../../probe/d3d11_capture.h"
 #include "focus_dlaa.h"
 #include "periphery_dlaa.h"
+#include "engine/dxbc_patch.h"
+#include "engine/nvapi_stereo.h"
 #include "focus_view.h"
 
 namespace acc {
@@ -115,6 +117,10 @@ const char* const kAbGroupName[kAbGroups] = {"ON", "without the scene draws", "w
                                              "interleaved (the two-eye draws not batched)"};
 void flush_batch(int why);               // the batched two-eye draws executed (why: kFlushWhy)
 bool postPhase = false;                  // ACC's post chain's twins swapped in (swap_phase)
+UINT gbRtCount = 0;  // the game's bound targets (on_targets): which pass a two-eye draw is
+bool gbDsv = false;
+ComPtr<ID3D11Resource> mvrBaseTarget, mvrDepthTarget;  // what the MVR base pass drew into this frame (the dump)
+bool mvrDumped = false;
 // R2, the cut (docs/recon-acc.md "R2: room in ACC's targets"): the eyes drawn at the live periphery's share of their
 // size, into the top left of ACC's own targets laid out as the focus pair is (eye 1 at cutW + 2), up to ACC's DLSS,
 // which upscales them to their output. cutPhase: the cut's set swapped in around one of ACC's own draws.
@@ -7151,6 +7157,11 @@ void new_frame_if_needed() {
     flush_batch(5);
     leave_post_phase();  // the scene's twins again
     room_pre_geometry();
+    if (!dumpNow) {
+        mvrDumped = false;
+        mvrBaseTarget.Reset();
+        mvrDepthTarget.Reset();
+    }
     previousPrepass = fs.prepass;
     previousBase = fs.base;
     previousVelocity = fs.velocity;
@@ -7719,6 +7730,10 @@ void on_targets(ID3D11DeviceContext*, UINT count, ID3D11RenderTargetView* const*
         return;  // NGX's own calls inside ACC's DLSS
     std::lock_guard guard(mutex);
     end_game_piece(context1.Get());
+    gbRtCount = 0;
+    for (UINT i = 0; rtvs && i < count; ++i)
+        gbRtCount += rtvs[i] ? 1 : 0;
+    gbDsv = dsv != nullptr;
     if (!batch.draws)
         return;
     bool same = dsv == batch.dsv;
@@ -7827,6 +7842,8 @@ struct FastCut {
     bool active = false;
     UINT lo[2] = {}, hi[2] = {};  // the slots set per stage: [lo, hi)
     uint32_t fogSrvSlots = 0;     // pixel shader slots given the cut's fog volume
+    bool mvr = false;             // drawn with its focus views (NVIDIA's two views): put back after
+    ComPtr<ID3D11VertexShader> mvrVs;
 } fastCut;
 std::unordered_map<ID3D11ShaderResourceView*, bool> srvIsFog;  // ACC's views: on a fog volume (cut twins swapped in)
 double cutFastMs = 0, cutLegacyMs = 0;  // this window, per path (the A/B)
@@ -7954,6 +7971,101 @@ void note_last_output_bound() {
     for (auto& stage : slotCut)  // the rules a copy keeps follow it
         for (SlotCut& c : stage)
             c.stale = true;
+}
+
+// ---- NVIDIA's multi-view rendering (R2 step 3; stage 1, 2026-11-26) -------------------------------------------------
+// ACC's two-eye prepass and base pass draws drawn with their focus views in the same draw: each vertex shader's twin
+// (dxbc::add_second_view, the remap by instance: each eye's focus projection) writes a second position that NVAPI's
+// two views route to viewport 1, the focus pair laid out in the room beside the cut eyes (the room: option B).
+// Stage 1 draws it beside the focus views' redraws (which still feed the focus views), so one run compares the two
+// (Ctrl+Alt+D dumps both); [experiment] acc_mvr=1, development switch Ctrl+Alt+M.
+bool mvrOn = false;
+bool mvrTried = false, mvrReady = false;
+ComPtr<ID3D11Buffer> mvrRemapCb;
+std::unordered_map<ID3D11VertexShader*, ComPtr<ID3D11VertexShader>> mvrTwins;  // null: none can be made
+std::unordered_map<uint64_t, ComPtr<ID3D11VertexShader>> mvrTwinByCode;
+uint64_t mvrRemapFrame = ~0ull;
+unsigned long long mvrDraws = 0, mvrNoTwin = 0, mvrNoCode = 0, mvrRefused = 0;
+
+bool mvr_ready() {
+    if (mvrTried)
+        return mvrReady;
+    mvrTried = true;
+    const simqvfr::nvapi::Support sup = simqvfr::nvapi::query(device.Get());
+    const D3D11_BUFFER_DESC bd = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    mvrReady = sup.xyzw && SUCCEEDED(device->CreateBuffer(&bd, nullptr, &mvrRemapCb));
+    simqvfr::logf("acc api focus: MVR: NVAPI loaded %d, two views with an own position (XYZW) %d (status %d %s): %s",
+                  sup.loaded, sup.xyzw, sup.status, simqvfr::nvapi::status_name(sup.status),
+                  mvrReady ? "on" : "NOT available (the focus views' redraws stay)");
+    return mvrReady;
+}
+
+// The twin of vertex shader `vs`, made at its first use from the code kept at its creation. Null: none.
+ID3D11VertexShader* mvr_twin(ID3D11VertexShader* vs) {
+    if (const auto it = mvrTwins.find(vs); it != mvrTwins.end())
+        return it->second.Get();
+    ComPtr<ID3D11VertexShader>& slot = mvrTwins[vs];
+    std::vector<uint8_t> code;
+    {
+        std::lock_guard guard(shaderMutex);
+        if (const auto k = shaderCode.find(vs); k != shaderCode.end())
+            code = k->second;
+    }
+    if (code.empty()) {
+        ++mvrNoCode;
+        return nullptr;
+    }
+    const uint64_t h = hash_words(code.data(), static_cast<unsigned>(code.size() & ~size_t{3}), 0x4d56523ull);
+    if (const auto c = mvrTwinByCode.find(h); c != mvrTwinByCode.end()) {
+        slot = c->second;
+        return slot.Get();
+    }
+    simqvfr::dxbc::SecondViewOptions o;
+    o.remapByInstance = true;
+    const simqvfr::dxbc::SecondView sv = simqvfr::dxbc::add_second_view(code.data(), code.size(), o);
+    ComPtr<ID3D11VertexShader> twin;
+    const int status = sv.bytecode.empty() ? -1 : simqvfr::nvapi::create_second_view_shader(device.Get(), sv, &twin);
+    if (status != 0 || !twin) {
+        ++mvrRefused;
+        static unsigned logged = 0;
+        if (logged++ < 6)
+            simqvfr::logf("acc api focus: MVR: a vertex shader's twin not made: %s (NVAPI %d)",
+                          sv.error.empty() ? "created" : sv.error.c_str(), status);
+        twin.Reset();
+    }
+    mvrTwinByCode[h] = twin;
+    slot = twin;
+    return slot.Get();
+}
+
+// The room: the focus pair beside the cut eye pair (aligned to 16 pixels).
+int mvr_room_x() { return (2 * cutW + cutGap + 16 + 15) / 16 * 16; }
+
+// Each eye's remap for its instances, once a frame: UE's instanced stereo squeezes each eye into its share of the pair
+// viewport (x_sq = p/2 x + s (1 - p/2) w, s = -1 left, +1 right, p = 2 W / (2 W + gap): the View's width share), and
+// so does view 1 into the focus pair's (pf); with the focus remap x_f = a x + b w of the unsqueezed eye clip:
+// x_f_sq = (pf/p) a x_sq + (0.5 pf b + s (1 - pf/2) - (pf/p) a s (1 - p/2)) w; y as the focus remap (c, d).
+void mvr_remap_update() {
+    const uint64_t now = frame.load(std::memory_order_relaxed);
+    if (mvrRemapFrame == now)
+        return;
+    mvrRemapFrame = now;
+    const double p = 2.0 * cutW / (2.0 * cutW + kGap), pf = 2.0 * focusW / (2.0 * focusW + kGap);
+    float r[8];
+    for (int e = 0; e < 2; ++e) {
+        const simqvfr::ClipRemap& m = eyes[e].now;
+        const double sgn = e == 0 ? -1.0 : 1.0;
+        r[4 * e + 0] = static_cast<float>(pf / p * m.a);
+        r[4 * e + 1] = static_cast<float>(0.5 * pf * m.b + sgn * (1 - pf / 2) - pf / p * m.a * sgn * (1 - p / 2));
+        r[4 * e + 2] = static_cast<float>(m.c);
+        r[4 * e + 3] = static_cast<float>(m.d);
+    }
+    context1->UpdateSubresource(mvrRemapCb.Get(), 0, nullptr, r, 0, 0);
+    static unsigned logged = 0;
+    if (logged++ < 2)
+        simqvfr::logf("acc api focus: MVR: remaps (p %.5f, pf %.5f): left %g %g %g %g, right %g %g %g %g; room at x %d, "
+                      "focus pair %dx%d", p, pf, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], mvr_room_x(), pair_width(),
+                      focusH);
 }
 
 // The cut from the bindings the game made: true when this draw was cut (fastCut holds what to put back).
@@ -8087,6 +8199,53 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
     D3D11_VIEWPORT cv[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
     for (UINT i = 0; i < gb.nVp; ++i)
         cv[i] = cut_viewport(vps[i], pair ? -1 : e, level);
+    // MVR: a two-eye prepass or base pass draw with its focus views, into the room (viewport 1)
+    const bool mvrKind = pair && level == 0 && gbDsv && (gbRtCount == 0 || gbRtCount >= 3);
+    if (mvrOn && mvrKind && roomScale > 1.001 && focusW > 16 && gb.nVp == 1 && mvr_ready()) {
+        ComPtr<ID3D11VertexShader> vs;
+        context->VSGetShader(&vs, nullptr, nullptr);
+        ID3D11VertexShader* twin = vs ? mvr_twin(vs.Get()) : nullptr;
+        if (twin && mvr_room_x() + pair_width() <= static_cast<int>(eyeBuffer[0]) &&
+            focusH <= static_cast<int>(eyeBuffer[1])) {
+            mvr_remap_update();
+            context->VSSetShader(twin, nullptr, 0);
+            ID3D11Buffer* rcb = mvrRemapCb.Get();
+            context->VSSetConstantBuffers(13, 1, &rcb);
+            simqvfr::nvapi::set_two_views(context, true);
+            D3D11_VIEWPORT two[2] = {cv[0], cv[0]};
+            two[1].TopLeftX = static_cast<float>(mvr_room_x());
+            two[1].TopLeftY = 0;
+            two[1].Width = static_cast<float>(pair_width());
+            two[1].Height = static_cast<float>(focusH);
+            context->RSSetViewports(2, two);
+            const D3D11_RECT sc[2] = {
+                {static_cast<LONG>(two[0].TopLeftX), static_cast<LONG>(two[0].TopLeftY),
+                 static_cast<LONG>(two[0].TopLeftX + two[0].Width), static_cast<LONG>(two[0].TopLeftY + two[0].Height)},
+                {static_cast<LONG>(two[1].TopLeftX), 0, static_cast<LONG>(two[1].TopLeftX + two[1].Width),
+                 static_cast<LONG>(two[1].Height)}};
+            context->RSSetScissorRects(2, sc);
+            f.mvr = true;
+            f.mvrVs = vs;
+            f.active = true;
+            ++mvrDraws;
+            ++cutDraws;
+            ++cutFastDraws;
+            if (dumpNow && gbRtCount >= 3) {  // the base pass's first target and depth: dumped after it (the gate)
+                ComPtr<ID3D11RenderTargetView> rt;
+                ComPtr<ID3D11DepthStencilView> ds;
+                context->OMGetRenderTargets(1, &rt, &ds);
+                mvrBaseTarget.Reset();
+                mvrDepthTarget.Reset();
+                if (rt)
+                    rt->GetResource(&mvrBaseTarget);
+                if (ds)
+                    ds->GetResource(&mvrDepthTarget);
+            }
+            return true;
+        }
+        if (!twin)
+            ++mvrNoTwin;
+    }
     context->RSSetViewports(gb.nVp, cv);
     if (gb.nSc) {
         const D3D11_RECT r = {static_cast<LONG>(cv[0].TopLeftX), static_cast<LONG>(cv[0].TopLeftY),
@@ -8126,6 +8285,14 @@ void restore_cut_bound(ID3D11DeviceContext* context) {
         if (f.fogSrvSlots & (1u << i))
             context1->PSSetShaderResources(static_cast<UINT>(i), 1, &gb.psSrv[i]);
     f.fogSrvSlots = 0;
+    if (f.mvr) {
+        simqvfr::nvapi::set_two_views(context, false);
+        context->VSSetShader(f.mvrVs.Get(), nullptr, 0);
+        ID3D11Buffer* none = nullptr;
+        context->VSSetConstantBuffers(13, 1, &none);
+        f.mvr = false;
+        f.mvrVs.Reset();
+    }
 }
 
 void on_draw_before(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT instances) {
@@ -8550,6 +8717,18 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     renderThread = GetCurrentThreadId();
     new_frame_if_needed();
     room_post_geometry();
+    if (dumpNow && mvrBaseTarget && !mvrDumped && call.instances < 2 && fs.base > 0) {
+        mvrDumped = true;
+        flush_batch(4);
+        ComPtr<ID3D11Texture2D> t;
+        if (SUCCEEDED(mvrBaseTarget.As(&t))) {
+            dump_texture(t.Get(), "mvr-base0-game");
+            if (ID3D11Texture2D* tw = twin_texture(mvrBaseTarget.Get()))
+                dump_texture(tw, "mvr-base0-twin");
+        }
+        simqvfr::logf("acc api focus: MVR dump: the base pass's first target with the room (x %d, focus pair %dx%d) and its "
+                      "twin", mvr_room_x(), pair_width(), focusH);
+    }
     if (fs.abOff)
         return;
     copy_dlaa_into_outputs(context);  // after ACC's DLSS for the right eye
@@ -9391,6 +9570,9 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     c.gpuTimingEvery = GetPrivateProfileIntW(L"experiment", L"acc_api_gpu_timing", 8, ini);
     c.gpuGame = GetPrivateProfileIntW(L"experiment", L"acc_api_gpu_game", 0, ini) != 0;
     cutFogOn = GetPrivateProfileIntW(L"experiment", L"acc_cut_fog", 1, ini) != 0;
+    mvrOn = GetPrivateProfileIntW(L"experiment", L"acc_mvr", 0, ini) != 0;
+    if (mvrOn)
+        c.shaders = true;  // the vertex shaders' code kept at creation (their twins)
     c.gateImages = GetPrivateProfileIntW(L"experiment", L"acc_api_gate_images", 0, ini) != 0;
     c.batch = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_batch", 1, ini) != 0;
     c.abFrames = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_ab", 0, ini);
@@ -9620,6 +9802,11 @@ void api_focus_frame_end() {
                           static_cast<unsigned long long>(totals.cutBufferKept),
                           static_cast<unsigned long long>(totals.cutRulesKept));
         mvr_census_log();
+        if (mvrOn && (mvrDraws || mvrNoTwin))
+            simqvfr::logf("acc api focus: MVR: %llu two-eye draws drawn with their focus views (%.1f a frame); %llu without a "
+                          "twin (%llu shaders without code, %llu refused)", mvrDraws, mvrDraws / std::max<double>(1, windowFrames),
+                          mvrNoTwin, mvrNoCode, mvrRefused);
+        mvrDraws = mvrNoTwin = 0;
         if (cutFastDraws || cutLegacyDraws)
             simqvfr::logf("acc api focus: the cut's per-draw cost: bound state %.3f ms a frame over %llu draws (%.2f us a draw; "
                           "%llu slot copies worked out, %llu slots set; bindings checked %llu times, %llu differed), read back each draw %.3f ms a frame over %llu "
