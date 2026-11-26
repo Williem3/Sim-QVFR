@@ -4961,6 +4961,26 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
                     eyeScreen = true;
                 }
             }
+        // Why not (2026-11-26: with ACC's DLSS off one eye's tone pass went unrecognised every frame, its focus view
+        // darker): each candidate buffer's first ten floats against what the rule wants, a few times per eye.
+        static int whyLogged[2] = {};
+        if (!eyeScreen && e >= 0 && e < 2 && whyLogged[e] < 3) {
+            ++whyLogged[e];
+            simqvfr::logf("acc api focus: tone pass eye %d not recognised: want W %g H %g X %g Y %g (viewports %u)", e, W, H,
+                          X, Y, nVp);
+            for (int stage = 0; stage < 2; ++stage)
+                for (int k = 0; k < kSlots; ++k) {
+                    ID3D11Buffer* b = (stage == 0 ? vs : ps)[k];
+                    const auto sh = b ? shadows.find(b) : shadows.end();
+                    if (sh == shadows.end() || sh->second.floats.size() < 12)
+                        continue;
+                    const float* r = sh->second.floats.data();
+                    simqvfr::logf("acc api focus:   %s cb%d (%zu floats%s): %g %g %g %g | %g %g %g %g | %g %g", stage ? "PS" : "VS",
+                                  k, sh->second.floats.size(),
+                                  sh->second.floats.size() * 4 != buffer_bytes(b) ? ", shadow size differs" : "", r[0], r[1],
+                                  r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9]);
+                }
+        }
         if (static_cast<int>(eyeScreen) != eyeScreenLogged) {
             eyeScreenLogged = eyeScreen;
             simqvfr::logf("acc api focus: the eye-size tone mapping pass's DrawRectangle %s", eyeScreen
