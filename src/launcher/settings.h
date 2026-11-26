@@ -212,6 +212,10 @@ bool switch_game_settings(const std::wstring& ini, const std::wstring& fromId, c
 // `gameId`'s per-game settings (its copy, or the first one switch_game_settings would make) and [launcher] game=<gameId>.
 // Nothing else is written. False if a step failed.
 bool launch_game_settings(const std::wstring& ini, const std::wstring& gameId, const std::wstring& into);
+// Going back to stable (a stable release reads each game's copy from games\<id>.ini, the nightly from
+// games\<id>\sim-qvfr-<id>.ini): every game's nightly copy written over its older one, each older one moved into
+// `backupFolder`\games\ first. Returns how many were carried.
+int carry_game_settings_to_legacy(const std::wstring& ini, const std::wstring& backupFolder);
 // A profile as text to share: only its keys that differ from the defaults' profile.
 std::string share_profile(const Profile& profile);
 // A shared profile back: the defaults' profile with the text's keys over it, only keys a profile has (and the

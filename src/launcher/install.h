@@ -38,6 +38,13 @@ std::vector<InstallStep> plan_install(const std::map<std::wstring, std::string>&
                                       const std::map<std::wstring, std::string>& oldRelease,
                                       const std::function<std::string(const std::wstring&)>& current);
 
+// Another channel's release (going back to stable from a nightly): the files the release in place has (its SHA256.txt)
+// that the new one doesn't and that are still as it had them (the nightly's own mods\, the SDK's leftovers): they move
+// into the backup with the rest, so Go back brings them again. A file the user changed or added stays.
+std::vector<std::wstring> plan_drop(const std::map<std::wstring, std::string>& release,
+                                    const std::map<std::wstring, std::string>& oldRelease,
+                                    const std::function<std::string(const std::wstring&)>& current);
+
 // Downloads `url` (HTTPS) into `file`: exactly `size` bytes, or it fails. `progress` is called as it goes.
 struct InstallProgress;
 bool download_asset(const std::string& url, const std::wstring& file, unsigned long long size,
@@ -64,12 +71,14 @@ struct InstallResult {
 };
 // Downloads, checks and installs `url` (its SHA-256 `sha256`, lowercase hex, and `size` bytes) into `folder`
 // (the launcher's), the old files into update\backup-<oldVersion>. `progress` is called from this thread.
+// `dropOld`: another channel's release, the old release's own files it lacks moved into the backup too (plan_drop).
 InstallResult install_release(const std::wstring& folder, const std::string& url, const std::string& sha256, unsigned long long size,
-                              const std::wstring& oldVersion, const std::function<void(const InstallProgress&)>& progress);
+                              const std::wstring& oldVersion, const std::function<void(const InstallProgress&)>& progress,
+                              bool dropOld = false);
 
 // Steps 2 to 4 for a release already unpacked into `staged`: its files checked, then installed into `folder`.
 InstallResult install_staged(const std::wstring& folder, const std::wstring& staged, const std::wstring& oldVersion,
-                             const std::function<void(const InstallProgress&)>& progress);
+                             const std::function<void(const InstallProgress&)>& progress, bool dropOld = false);
 
 // At a start: update\ cleared but the newest backup.
 void clean_update_folder(const std::wstring& folder);

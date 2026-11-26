@@ -1152,6 +1152,10 @@ bool mods_press(Ctl id, int option) {
         mods_refresh();
         return true;
     }
+    if (id == kGoStable) {
+        start_go_stable();
+        return true;
+    }
     if (id == kModsOpenFolder) {
         const std::wstring folder = mods_folder_path();
         std::error_code ec;
@@ -1323,6 +1327,15 @@ float settings_pane(float x, float y, float w, bool draw) {
         });
         mod_group(b, tr(L"Developer folder"), tr(L"Your own builds"), developer);
     }
+#if defined(SIM_QVFR_NIGHTLY)
+    // The release channel: this is a nightly; the way back to stable (update_install.cpp start_go_stable).
+    b.group(tr(L"Release channel"));
+    b.action(tr(L"Nightly"),
+             app.installing ? app.installProgress.step
+                            : tr(L"Mods and the newest work, tested less. Going back installs the newest stable release "
+                                 L"over this one; About’s Go back undoes it."),
+             kGoStable, tr(L"Go Back to Stable…"));
+#endif
     // The drop zone: a zip dropped anywhere on the window adds it; a click chooses one.
     b.custom(56, [](const Rect& r) {
         const bool over = pointer_in(r);

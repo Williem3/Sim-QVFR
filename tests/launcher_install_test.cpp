@@ -119,6 +119,41 @@ int SIM_QVFR_TEST_MAIN() {
         }
         check(helmetKept && exeReplaced, "install: without the old release's list, helmet images stay and program files go");
 
+        // Going back to stable (install.h plan_drop): the nightly's own files stable lacks go into the backup, unless
+        // the user changed them; the settings never.
+        {
+            const std::map<std::wstring, std::string> stable = {{L"sim-qvfr-launcher.exe", hexA}};
+            const std::map<std::wstring, std::string> nightly = {{L"sim-qvfr-launcher.exe", hexC},
+                                                                 {L"mods\\lmu\\sim-qvfr-lmu.dll", hexC},
+                                                                 {L"mods\\lmu\\mod.json", hexB},
+                                                                 {L"sim-qvfr.ini", hexC}};
+            const std::map<std::wstring, std::string> now = {{L"sim-qvfr-launcher.exe", hexC},
+                                                             {L"mods\\lmu\\sim-qvfr-lmu.dll", hexC},
+                                                             {L"mods\\lmu\\mod.json", hexA},  // the user changed it
+                                                             {L"sim-qvfr.ini", hexC}};
+            const auto drop = plan_drop(stable, nightly, [&](const std::wstring& p) {
+                const auto it = now.find(p);
+                return it == now.end() ? std::string() : it->second;
+            });
+            check(drop.size() == 1 && drop[0] == L"mods\\lmu\\sim-qvfr-lmu.dll",
+                  "back to stable: the nightly's own files stable lacks are dropped, a changed one and the settings stay");
+        }
+        // Each game's nightly copy carried to the place stable reads (settings_per_game carry_game_settings_to_legacy).
+        {
+            const fs::path pkg = folder / L"carry";
+            fs::create_directories(pkg / L"games" / L"ats");
+            const std::wstring ini = (pkg / L"sim-qvfr.ini").wstring();
+            std::ofstream(ini) << "[launcher]\n";
+            std::ofstream(pkg / L"games" / L"ats" / L"sim-qvfr-ats.ini") << "[quad]\nfocus_percent=31\n";
+            std::ofstream(pkg / L"games" / L"ats.ini") << "[quad]\nfocus_percent=20\n";
+            const fs::path backup = pkg / L"update" / L"backup-nightly";
+            const int carried = carry_game_settings_to_legacy(ini, backup.wstring());
+            check(carried == 1 &&
+                      GetPrivateProfileIntW(L"quad", L"focus_percent", 0, (pkg / L"games" / L"ats.ini").c_str()) == 31 &&
+                      GetPrivateProfileIntW(L"quad", L"focus_percent", 0, (backup / L"games" / L"ats.ini").c_str()) == 20,
+                  "back to stable: each game's settings carried to games\\<id>.ini, the older copy kept in the backup");
+        }
+
         check(trusted_download("https://github.com/Williem3/Sim-QVFR/releases/download/v2026.11.4.1-alpha/sim-qvfr-2026.11.4.1-alpha.zip") &&
                   !trusted_download("http://github.com/Williem3/Sim-QVFR/releases/download/v1/a.zip") &&
                   !trusted_download("https://github.com/someone/else/releases/download/v1/a.zip") &&

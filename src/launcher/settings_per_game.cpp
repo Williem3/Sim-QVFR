@@ -168,6 +168,30 @@ int seed_game_settings(const std::wstring& ini) {
     return made;
 }
 
+int carry_game_settings_to_legacy(const std::wstring& ini, const std::wstring& backupFolder) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path games = game_settings_folder(ini);
+    int carried = 0;
+    for (fs::directory_iterator it(games, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code e;
+        if (!it->is_directory(e) || it->is_symlink(e))
+            continue;
+        const std::wstring id = it->path().filename().wstring();
+        const std::wstring copy = game_settings_file(ini, id), legacy = legacy_game_settings_file(ini, id);
+        if (!fs::is_regular_file(copy, e))
+            continue;
+        if (fs::exists(legacy, e) && !backupFolder.empty()) {
+            const fs::path kept = fs::path(backupFolder) / L"games" / fs::path(legacy).filename();
+            fs::create_directories(kept.parent_path(), e);
+            MoveFileExW(legacy.c_str(), kept.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+        if (CopyFileW(copy.c_str(), legacy.c_str(), FALSE))
+            ++carried;
+    }
+    return carried;
+}
+
 bool switch_game_settings(const std::wstring& ini, const std::wstring& fromId, const std::wstring& toId) {
     bool ok = store_game_settings(ini, fromId);
     if (GetFileAttributesW(game_settings_file(ini, toId).c_str()) == INVALID_FILE_ATTRIBUTES)  // none yet: it starts from

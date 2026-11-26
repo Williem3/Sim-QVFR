@@ -131,6 +131,10 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
         mods_work_done(reinterpret_cast<ModWork*>(lParam));
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
+    case kStableFoundMessage:
+        go_stable_found(reinterpret_cast<UpdateResult*>(lParam));
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
     case kRestoreDoneMessage:
         restore_done(reinterpret_cast<InstallResult*>(lParam));
         InvalidateRect(hwnd, nullptr, FALSE);

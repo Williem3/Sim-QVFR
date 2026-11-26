@@ -34,7 +34,14 @@ against the SDK. The stable releases (1.2.x and on) don't change.
   - this matters for launchers already out there, so it can't be fixed in their code. It is a rule for how nightly
     builds are published.
 - **The nightly launcher's own updater** follows the nightly channel only. It looks for `sqvfr-nightly-*.zip`, and
-  offers going back to stable as an explicit choice (not built yet).
+  offers going back to stable as an explicit choice. Built (2026-11-26): Settings > Release channel > Go Back to
+  Stable… (nightly builds only) finds the newest `sim-qvfr-*.zip` release, checks it as the updater does
+  (`trusted_download`, GitHub's SHA-256, each file against its SHA256.txt) and installs it with `dropOld`
+  (install.h `plan_drop`): the nightly's own files stable lacks (its `mods\`) go into `update\backup-<nightly>\` with
+  the files it replaces, so About's Go back (stable has it since 1.2.2) returns to the nightly. sim-qvfr.ini, profiles,
+  logs and files the user changed stay; each game's `games\<id>\sim-qvfr-<id>.ini` is copied to the
+  `games\<id>.ini` stable reads (the older one into the backup). A confirm sheet says Sim-QVFR's mods go and added
+  mods stay unloaded.
 - **Built (2026-11-24, cloud; not yet compiled on Windows):**
   - CMake `SIM_QVFR_CHANNEL` (`stable` default, or `nightly`), in `launcher_version.h` as `SIM_QVFR_CHANNEL`.
   - `update_check.h` `Channel`: `newest_release` takes the channel and matches only that channel's asset prefix
@@ -284,7 +291,6 @@ Left for later:
 
 - `lmu/mvr_probe` stays where it is. It is reached as a service through the host, but it still lives in LMU's folder
   and includes LMU's YEBIS shaders.
-- Going back from nightly to stable from inside the launcher (today: install a stable zip by hand).
 - The mod-side context-hook trampolines are exercised only in a game. First headset run: ATS with
   `SIM_QVFR_SCS_AS_MOD=ON`, 2026-11-24, ran fine for the user. The log shows the DLL loaded, the context hooks
   installed through the host (44 d3d11 functions), the multi-view shaders through the host (93 converted, none

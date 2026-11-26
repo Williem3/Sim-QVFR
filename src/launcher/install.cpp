@@ -209,7 +209,7 @@ bool packaged_install(const std::wstring& folder) {
 
 InstallResult install_release(const std::wstring& folderText, const std::string& url, const std::string& sha256,
                               unsigned long long size, const std::wstring& oldVersion,
-                              const std::function<void(const InstallProgress&)>& progress) {
+                              const std::function<void(const InstallProgress&)>& progress, bool dropOld) {
     InstallResult r;
     const fs::path folder = folderText, update = folder / L"update", staged = update / L"staged";
     std::error_code ec;
@@ -234,11 +234,25 @@ InstallResult install_release(const std::wstring& folderText, const std::string&
     progress({tr(L"Unpacking"), 0});
     if (!unpack_zip(zip.wstring(), staged.wstring(), r.error))
         return r;
-    return install_staged(folder.wstring(), staged.wstring(), oldVersion, progress);
+    return install_staged(folder.wstring(), staged.wstring(), oldVersion, progress, dropOld);
+}
+
+std::vector<std::wstring> plan_drop(const std::map<std::wstring, std::string>& release,
+                                    const std::map<std::wstring, std::string>& oldRelease,
+                                    const std::function<std::string(const std::wstring&)>& current) {
+    std::vector<std::wstring> out;
+    for (const auto& [path, hash] : oldRelease) {
+        if (release.count(path) || _wcsicmp(path.c_str(), L"sim-qvfr.ini") == 0)
+            continue;
+        const std::string now = current(path);
+        if (!now.empty() && now == hash)  // still the old release's: not the user's
+            out.push_back(path);
+    }
+    return out;
 }
 
 InstallResult install_staged(const std::wstring& folderText, const std::wstring& stagedText, const std::wstring& oldVersion,
-                             const std::function<void(const InstallProgress&)>& progress) {
+                             const std::function<void(const InstallProgress&)>& progress, bool dropOld) {
     InstallResult r;
     const fs::path folder = folderText, staged = stagedText;
     const fs::path backup = folder / L"update" / (L"backup-" + version_folder(oldVersion));
@@ -263,6 +277,12 @@ InstallResult install_staged(const std::wstring& folderText, const std::wstring&
         return fs::exists(folder / path, ec) ? sha256_file((folder / path).c_str()) : std::string();
     });
     plan.push_back({kHashList, fs::exists(folder / kHashList, ec) ? InstallAction::Replace : InstallAction::Add});  // last: the new list
+    const std::vector<std::wstring> drop =
+        dropOld ? plan_drop(release, oldRelease,
+                            [&](const std::wstring& path) {
+                                return fs::exists(folder / path, ec) ? lower(sha256_file((folder / path).c_str())) : std::string();
+                            })
+                : std::vector<std::wstring>{};
 
     // 4. Old files into the backup, new ones in place; on a failure, everything back as it was.
     progress({tr(L"Installing"), 0});
@@ -300,6 +320,17 @@ InstallResult install_staged(const std::wstring& folderText, const std::wstring&
         (s.action == InstallAction::Replace ? r.replaced : r.added) += 1;
         if (s.action == InstallAction::Add)
             added.push_back(s.path);
+    }
+    // Another channel's: the old release's own files it lacks, into the backup too (plan_drop).
+    for (size_t i = 0; i < drop.size() && ok; ++i) {
+        fs::create_directories((backup / drop[i]).parent_path(), ec);
+        if (!MoveFileExW((folder / drop[i]).c_str(), (backup / drop[i]).c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            r.error = trf(L"couldn't move {file} aside (error {code}): is it in use?",
+                          {{L"file", drop[i]}, {L"code", std::to_wstring(GetLastError())}});
+            ok = false;
+            break;
+        }
+        moved.push_back(drop[i]);
     }
     if (!ok) {
         for (const std::wstring& path : added)

@@ -98,12 +98,14 @@ bool game_running() {
 
 namespace {
 
-// The install itself, on a worker (install.h): its progress and outcome come back as messages.
-void run_install() {
+// The install itself, on a worker (install.h): its progress and outcome come back as messages. `toStable`: a nightly
+// going back to stable (the nightly's own files into the backup too, each game's settings carried to stable's place).
+void run_install(bool toStable = false) {
     app.installing = true;
     app.installError.clear();
     app.installProgress = {tr(L"Starting"), 0};  // About shows its step
-    std::thread([hwnd = app.hwnd, folder = launcher_folder(), release = app.release, version = widen(SIM_QVFR_VERSION)] {
+    std::thread([hwnd = app.hwnd, folder = launcher_folder(), release = app.release, version = widen(SIM_QVFR_VERSION),
+                 ini = app.ini, toStable] {
         // Progress as messages, at most one per percent or step.
         std::wstring lastStep;
         int lastPercent = -1;
@@ -118,7 +120,10 @@ void run_install() {
                                                              if (!PostMessageW(hwnd, kInstallProgressMessage, 0,
                                                                                reinterpret_cast<LPARAM>(copy)))
                                                                  delete copy;
-                                                         }));
+                                                         },
+                                                         toStable));
+        if (toStable && result->ok)
+            carry_game_settings_to_legacy(ini, result->backup);
         if (!PostMessageW(hwnd, kInstallDoneMessage, 0, reinterpret_cast<LPARAM>(result)))
             delete result;
     }).detach();
@@ -147,6 +152,71 @@ void start_install() {
     s.done = [](int button, const std::wstring&) {
         if (button == 1)
             run_install();
+    };
+    open_sheet(std::move(s));
+}
+
+// Go back to stable (nightly builds only): the newest stable release looked up on a worker.
+void start_go_stable() {
+#if defined(SIM_QVFR_NIGHTLY)
+    if (app.installing)
+        return;
+    if (!packaged_install(launcher_folder())) {
+        notify(tr(L"Not an installed package"), tr(L"Going back to stable works from an installed Sim-QVFR package."));
+        return;
+    }
+    app.installProgress = {tr(L"Looking for the stable release"), 0};
+    std::thread([hwnd = app.hwnd] {
+        auto* result = new UpdateResult;
+        std::string body;
+        if (fetch_releases(body, result->error)) {
+            result->ok = newest_release(body, result->release, Channel::Stable);
+            if (!result->ok)
+                result->error = tr(L"GitHub lists no stable release");
+        }
+        if (!PostMessageW(hwnd, kStableFoundMessage, 0, reinterpret_cast<LPARAM>(result)))
+            delete result;
+    }).detach();
+#endif
+}
+
+void go_stable_found(UpdateResult* r) {
+    const std::unique_ptr<UpdateResult> result(r);
+    app.installProgress = {};
+    if (!result->ok) {
+        notify(tr(L"Couldn’t find the stable release"), result->error);
+        return;
+    }
+    const Release stable = result->release;
+    if (stable.zipSha256.empty() || !trusted_download(stable.zipUrl)) {
+        notify(tr(L"Couldn’t find the stable release"),
+               trf(L"{version} has no package with a checksum to install from here. Download it from GitHub instead.",
+                   {{L"version", stable.tag}}));
+        return;
+    }
+    refresh_checks();
+    if (game_running()) {
+        notify(trf(L"Close {game} first", {{L"game", game_name()}}),
+               tr(L"Sim-QVFR’s layer is in use while the game runs, so it can’t be replaced yet."));
+        return;
+    }
+    const std::wstring mb = std::to_wstring((stable.zipSize + (1 << 19)) >> 20);
+    Sheet s;
+    s.width = 520;
+    s.title = trf(L"Go back to Sim-QVFR {version} (stable)?", {{L"version", stable.tag}});
+    s.text = trf(L"The launcher downloads the stable release from GitHub ({size} MB), checks it, installs it over this "
+                 L"nightly and restarts.\n\nSim-QVFR’s own game mods are removed: the stable release has its games "
+                 L"built in. Mods you added stay in the mods folder, but the stable release doesn’t load them.\n\nYour "
+                 L"settings, each game’s settings, profiles and logs stay. The nightly is kept in the update folder: "
+                 L"About’s Go back returns to it.",
+                 {{L"size", mb}});
+    s.buttons = {tr(L"Cancel"), tr(L"Go Back to Stable")};
+    s.focus = 0;
+    s.done = [stable](int button, const std::wstring&) {
+        if (button != 1)
+            return;
+        app.release = stable;  // the install's sheet names it
+        run_install(true);
     };
     open_sheet(std::move(s));
 }

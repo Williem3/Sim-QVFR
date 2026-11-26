@@ -183,7 +183,7 @@ enum Ctl {
     // (kModRemove0 + its index).
     kSettings, kModsOpenFolder, kModRemove0, kModRemoveLast = kModRemove0 + 7,
     // Sim-QVFR's own mods' updates (mod_update.h): check them all, a mod's Install and Go back (+ its index).
-    kModsCheck, kModsAdd, kModSource0, kModSourceLast = kModSource0 + 7, kModInstall0, kModInstallLast = kModInstall0 + 7, kModRestore0, kModRestoreLast = kModRestore0 + 7,
+    kModsCheck, kModsAdd, kGoStable, kModSource0, kModSourceLast = kModSource0 + 7, kModInstall0, kModInstallLast = kModInstall0 + 7, kModRestore0, kModRestoreLast = kModRestore0 + 7,
     // A mod's Details… (its window over the Settings panel: pane_mods.cpp show_details).
     kModDetails0, kModDetailsLast = kModDetails0 + 7,
     // The Details window's own: close (and Done), Technical details, Copy the hash, Show in Explorer, View Source,
@@ -258,6 +258,10 @@ inline constexpr UINT kRestoreDoneMessage = WM_APP + 9;
 // The mods' update check and a mod's install or Go back (mod_update.h), done on a worker: each message a new
 // ModWork (pane_mods.cpp mods_work_done).
 inline constexpr UINT kModWorkMessage = WM_APP + 10;
+
+// Going back to stable (a nightly's Settings panel): the newest stable release looked up on a worker, its message a new
+// UpdateResult.
+inline constexpr UINT kStableFoundMessage = WM_APP + 11;
 struct ModWork;
 void mods_work_done(ModWork* work);
 // A mod's zip to add (Settings > Mods: Add a mod…, or dropped on the window): unpacked and checked on a worker, then
@@ -672,6 +676,10 @@ void install_done(InstallResult* r);
 void refresh_backup();
 void skip_release(bool skip);
 void start_restore();
+// A nightly's Go back to stable: the newest stable release looked up, asked first, then installed over the nightly
+// (install.h dropOld: the nightly's own mods into the backup; each game's settings carried, settings_per_game).
+void start_go_stable();
+void go_stable_found(UpdateResult* r);
 void restore_done(InstallResult* r);
 
 // help.cpp
