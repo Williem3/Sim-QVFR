@@ -4969,9 +4969,13 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
                     // The rectangle at the eye's own place, or at 0 with the right eye's offset added in the pixel shader
                     // (X1 in its parameters, mapped to the focus pair's by the value map): then the UV rule leaves the
                     // offset out, or the right eye's colour is read past its slot (2026-11-24 11:32 / 12:04)
-                    (std::fabs(r[6] - X) < 0.5f || std::fabs(r[6]) < 0.5f) && (std::fabs(r[7] - Y) < 0.5f || std::fabs(r[7]) < 0.5f) &&
+                    // (the right eye's place in ACC's own final image can be a few pixels off its View's: an eye drawn
+                    // 1453 wide lies at 1453 in a 2907-wide final image while its View says 1456, the scene targets
+                    // being 2912 wide; 2026-11-26, the right focus view darker with a vignette border of its own)
+                    (std::fabs(r[6] - X) < 3.5f || std::fabs(r[6]) < 0.5f || (e == 1 && std::fabs(r[6] - W) < 2.5f)) &&
+                    (std::fabs(r[7] - Y) < 0.5f || std::fabs(r[7]) < 0.5f) &&
                     is(r[8], 1.0 / W) && is(r[9], 1.0 / H)) {
-                    const bool placed = std::fabs(r[6] - X) < 0.5f;
+                    const bool placed = std::fabs(r[6]) >= 0.5f;
                     drawBox.rect = b;
                     drawBox.rectAt = 4;
                     drawBox.rectUv[0] = static_cast<float>(vw);
@@ -6805,9 +6809,10 @@ int output_pass_eye(const D3D11_VIEWPORT& vp, ID3D11RenderTargetView* rtv, D3D11
     if (!t)
         return -1;
     t->GetDesc(&target);
-    if (std::fabs(2 * vp.Width - target.Width) > 0.5f || std::fabs(vp.Height - target.Height) > 0.5f)
+    // (a few pixels of slack: ACC's final image for eyes 1453 wide is 2907 wide, the right eye at 1453)
+    if (std::fabs(2 * vp.Width - target.Width) > 2.5f || std::fabs(vp.Height - target.Height) > 1.5f)
         return -1;
-    return vp.TopLeftX < 0.5f ? 0 : std::fabs(vp.TopLeftX - vp.Width) < 0.5f ? 1 : -1;
+    return vp.TopLeftX < 0.5f ? 0 : std::fabs(vp.TopLeftX - vp.Width) < 2.5f ? 1 : -1;
 }
 
 // The tone mapper's draw, again for eye `e`'s focus view. True: drawn.
