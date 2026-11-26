@@ -880,6 +880,156 @@ void per_game_folder_checks() {
 
 // The Mods card's catalog (mod_catalog.h): mod.json and settings.json read strictly, the mods folder scanned, settings
 // in [mod_<id>], and what the core will decide shown before any launch (a third-party mod needs an approval).
+// settings.json's richer types (sections, presets, numbers, texts, images, conditions, tooltips): read, refused when
+// wrong, and what the card's conditions and presets make of the values.
+void mod_settings_types_checks() {
+    const fs::path dir = fs::temp_directory_path() / L"sim-qvfr-mod-settings-test";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir);
+    std::vector<ModSetting> s;
+    std::wstring error;
+    const char* rich = R"({"settings":[
+        {"type":"section","label":"Look","help":"How it looks.","collapsed":true},
+        {"key":"quality","type":"preset","label":"Quality","options":[
+            {"value":"fast","label":"Fast","set":{"glare":false,"samples":2,"mode":"fast"}},
+            {"value":"fine","label":"Fine","set":{"glare":true,"samples":8,"mode":"fine"}}]},
+        {"key":"glare","type":"toggle","label":"Glare","default":true,"tooltip":"Light bloom round bright things."},
+        {"key":"mode","type":"choice","label":"Mode","default":"fine","options":[{"value":"fast"},{"value":"fine"}]},
+        {"key":"samples","type":"number","label":"Samples","min":1,"max":64,"integer":true,"default":4},
+        {"key":"delay","type":"number","label":"Delay","min":0,"max":250,"step":0.5,"unit":" ms","default":12.3,
+         "enable_if":{"key":"glare","equals":true}},
+        {"key":"strength","type":"slider","label":"Strength","min":0,"max":1,"step":0.1,"default":0.5,
+         "show_if":{"key":"mode","in":["fine"]}},
+        {"type":"section","label":"About","show_if":{"key":"strength","above":0.2}},
+        {"type":"text","text":"Static words."},
+        {"key":"fps","type":"text","label":"Now","status":true},
+        {"type":"image","file":"diagram.png","caption":"Where the views go."}]})";
+    check(parse_mod_settings(rich, s, error) && s.size() == 11, "mod settings: every new type is read");
+    check(s[0].kind == ModSetting::Kind::Section && s[0].collapsed && s[0].help == L"How it looks." && s[0].section == -1 &&
+              s[2].section == 0 && s[8].section == 7,
+          "mod settings: a section's heading and description, and the entries after it are in it");
+    check(s[1].kind == ModSetting::Kind::Preset && s[1].options.size() == 2 && s[1].options[1].set.size() == 3 &&
+              s[1].options[0].set[0] == std::pair<std::string, std::string>{"glare", "0"} &&
+              s[1].options[0].set[1] == std::pair<std::string, std::string>{"samples", "2"},
+          "mod settings: a preset's options and the values they set, as the ini holds them");
+    check(s[2].tooltip == L"Light bloom round bright things.", "mod settings: a tooltip");
+    check(s[4].kind == ModSetting::Kind::Number && s[4].integer && s[4].step == 1 && s[4].def == "4",
+          "mod settings: an integer number (step 1)");
+    check(s[5].def == "12.5" && s[5].unit == L" ms" && s[5].step_count() == 500, "mod settings: a number on its step");
+    check(s[9].kind == ModSetting::Kind::Text && s[9].status && s[8].text == L"Static words." && !s[8].status,
+          "mod settings: a static text and a status line");
+    check(s[10].kind == ModSetting::Kind::Image && s[10].image == L"diagram.png" && s[10].help == L"Where the views go.",
+          "mod settings: an image and its caption");
+    check(s[5].enableIf.op == ModCondition::Op::In && s[5].enableIf.values == std::vector<std::string>{"1"} &&
+              s[6].showIf.values == std::vector<std::string>{"fine"} && s[7].showIf.op == ModCondition::Op::Above,
+          "mod settings: conditions read into the ini's values");
+
+    // Conditions and presets against values.
+    ModValues v{{"glare", "1"}, {"mode", "fine"}, {"samples", "8"}, {"delay", "12.5"}, {"strength", "0.5"}};
+    check(mod_setting_shown(s, 6, v) && mod_setting_enabled(s, 5, v), "mod settings: conditions met");
+    check(mod_setting_shown(s, 8, v), "mod settings: a section's show_if met shows its entries");
+    check(mod_preset_selected(s[1], v) == 1, "mod settings: the preset whose values all match is chosen");
+    v["samples"] = "6";
+    check(mod_preset_selected(s[1], v) == -1, "mod settings: a value off every preset is Custom");
+    v["glare"] = "0";
+    check(!mod_setting_enabled(s, 5, v) && mod_setting_shown(s, 5, v), "mod settings: enable_if not met greys it out");
+    v["mode"] = "fast";
+    check(!mod_setting_shown(s, 6, v), "mod settings: show_if not met hides it");
+    v["strength"] = "0.1";
+    check(!mod_setting_shown(s, 7, v) && !mod_setting_shown(s, 8, v) && !mod_setting_shown(s, 10, v),
+          "mod settings: a hidden section hides its entries");
+    check(mod_condition_text(s[5].enableIf, s) == L"Glare is On" && mod_condition_text(s[7].showIf, s) == L"Strength is above 0.2",
+          "mod settings: what a condition asks, for players");
+    check(mod_value_text(s[5], "12.5") == L"12.5 ms" && mod_value_text(s[3], "fine") == L"fine",
+          "mod settings: a value as players read it");
+
+    // In the ini: a preset writes its settings, a number is kept on its step and range.
+    const std::wstring ini = (dir / L"sim-qvfr.ini").wstring();
+    check(apply_mod_preset(ini, L"demo", s, s[1], 0), "mod settings: a preset is written");
+    const ModValues written = mod_values(ini, L"demo", s);
+    check(written.at("glare") == "0" && written.at("samples") == "2" && written.at("mode") == "fast" &&
+              mod_preset_selected(s[1], written) == 0 && written.count("quality") == 0,
+          "mod settings: a preset's settings written, the preset itself not stored");
+    check(!apply_mod_preset(ini, L"demo", s, s[1], 2), "mod settings: no such preset option");
+    check(write_mod_setting(ini, L"demo", s[5], "100.26") && mod_setting_value(ini, L"demo", s[5]) == "100.5" &&
+              write_mod_setting(ini, L"demo", s[5], "9999") && mod_setting_value(ini, L"demo", s[5]) == "250.0",
+          "mod settings: a number written on its step, within its range");
+    check(write_mod_setting(ini, L"demo", s[4], "33.6") && mod_setting_value(ini, L"demo", s[4]) == "34" &&
+              !write_mod_setting(ini, L"demo", s[4], "lots"),
+          "mod settings: an integer number rounds; text isn't a number");
+    check(!write_mod_setting(ini, L"demo", s[0], "1") && !write_mod_setting(ini, L"demo", s[1], "fast"),
+          "mod settings: a section or preset has no value of its own");
+
+    // A number with a wide range: no step limit.
+    check(parse_mod_settings(R"({"settings":[{"key":"n","type":"number","min":0,"max":1000000,"step":0.01}]})", s, error) &&
+              s[0].step_count() == 100000000,
+          "mod settings: a number may have far more steps than a slider");
+
+    // Bad input refuses the file.
+    for (const char* bad : {
+             R"({"settings":[{"type":"section"}]})",                                             // no label
+             R"({"settings":[{"key":"p","type":"preset","options":[{"value":"a","set":{"x":true}},{"value":"b","set":{"x":false}}]}]})",
+             R"({"settings":[{"key":"t","type":"toggle"},{"key":"p","type":"preset","options":[{"value":"a","set":{"t":3}},{"value":"b","set":{"t":false}}]}]})",
+             R"({"settings":[{"key":"t","type":"toggle"},{"key":"p","type":"preset","options":[{"value":"a","set":{}},{"value":"b","set":{"t":false}}]}]})",
+             R"({"settings":[{"key":"n","type":"number","min":5,"max":5}]})",
+             R"({"settings":[{"key":"n","type":"number","min":0,"max":10,"step":0.5,"integer":true}]})",
+             R"({"settings":[{"key":"n","type":"number","min":0,"max":1e12,"step":0.0001}]})",
+             R"({"settings":[{"type":"text"}]})",
+             R"({"settings":[{"type":"text","status":true}]})",
+             R"({"settings":[{"type":"image","file":"..\\x.png"}]})",
+             R"({"settings":[{"type":"image","file":"x.jpg"}]})",
+             R"({"settings":[{"key":"a","type":"toggle","show_if":{"key":"b","equals":true}}]})",
+             R"({"settings":[{"key":"a","type":"toggle","show_if":{"key":"a","equals":true}}]})",
+             R"({"settings":[{"key":"a","type":"toggle"},{"key":"b","type":"toggle","show_if":{"key":"a","equals":"yes"}}]})",
+             R"({"settings":[{"key":"a","type":"toggle"},{"key":"b","type":"toggle","show_if":{"key":"a","above":1}}]})",
+             R"({"settings":[{"key":"a","type":"toggle"},{"key":"b","type":"toggle","show_if":{"key":"a","equals":true,"in":[false]}}]})",
+             R"({"settings":[{"key":"a","type":"toggle"},{"key":"b","type":"toggle","enable_if":{"key":"a"}}]})",
+             R"({"settings":["toggle"]})"}) {
+        check(!parse_mod_settings(bad, s, error) && s.empty() && !error.empty(), "mod settings: bad input refuses the file");
+    }
+    {
+        std::string many = R"({"settings":[)";
+        for (int k = 0; k <= kModSettingsMax; ++k)
+            many += std::string(k ? "," : "") + R"({"type":"text","text":"x"})";
+        many += "]}";
+        check(!parse_mod_settings(many, s, error), "mod settings: more entries than the card takes refuse the file");
+    }
+    // The old three types read as before (schema version 1 unchanged).
+    check(parse_mod_settings(R"({"settings":[{"key":"glare","type":"toggle","default":true}]})", s, error) && s[0].section == -1 &&
+              !s[0].showIf.any() && s[0].tooltip.empty(),
+          "mod settings: a version 1 file reads as it did");
+
+    // The status file the mod writes (mod_status.hpp).
+    std::map<std::string, std::wstring> lines;
+    check(parse_mod_status(R"({"status":{"fps":"90 fps","Bad Key":"x","n":3}})", lines) && lines.size() == 1 &&
+              lines["fps"] == L"90 fps",
+          "mod settings: status lines read, a bad key or a non-text value left out");
+    check(!parse_mod_status("[]", lines) && !parse_mod_status(R"({"fps":"x"})", lines),
+          "mod settings: a status.json that isn't one");
+    check(parse_mod_status(R"({"status":{"long":")" + std::string(500, 'a') + R"("}})", lines) &&
+              lines["long"].size() == kModStatusLine,
+          "mod settings: a long status line is cut");
+    fs::create_directories(dir / L"mods" / L"demo");
+    ModEntry m;
+    m.id = L"demo";
+    m.folder = (dir / L"mods" / L"demo").wstring();
+    parse_mod_settings(rich, m.settings, error);
+    check(m.wants_status() && !refresh_mod_status(m), "mod settings: no status.json yet: nothing to show");
+    std::ofstream(dir / L"mods" / L"demo" / L"status.json", std::ios::binary) << R"({"status":{"fps":"QVFR on"}})";
+    check(refresh_mod_status(m) && m.status["fps"] == L"QVFR on" && !refresh_mod_status(m),
+          "mod settings: status.json read when it changes, not again when it hasn't");
+
+    // Images: a plain PNG name in the mod's folder, small enough.
+    std::ofstream(dir / L"mods" / L"demo" / L"diagram.png", std::ios::binary) << "png";
+    check(!mod_image_path(m.folder, L"diagram.png").empty() && mod_image_path(m.folder, L"..\\diagram.png").empty() &&
+              mod_image_path(m.folder, L"missing.png").empty() && mod_image_path(m.folder, L"diagram.bmp").empty(),
+          "mod settings: an image is a PNG of the mod's own folder");
+    std::ofstream(dir / L"mods" / L"demo" / L"big.png", std::ios::binary) << std::string(kModImageBytes + 1, 'x');
+    check(mod_image_path(m.folder, L"big.png").empty(), "mod settings: an image over 512 KB isn't shown");
+    fs::remove_all(dir, ec);
+}
+
 void mod_catalog_checks() {
     const fs::path dir = fs::temp_directory_path() / L"sim-qvfr-mod-catalog-test";
     std::error_code ec;
@@ -1315,6 +1465,7 @@ int SIM_QVFR_TEST_MAIN() {
     per_game_settings_checks();
     per_game_folder_checks();
     mod_catalog_checks();
+    mod_settings_types_checks();
     game_tabs_checks();
     launch_status_checks();
     crash_blame_checks();

@@ -381,7 +381,7 @@ try {
         if (Test-Path -LiteralPath $sdkStage) { Remove-Item -LiteralPath $sdkStage -Recurse -Force }
         Copy-Item -LiteralPath (Join-Path $work 'sdk') -Destination $sdkStage -Recurse
         New-Item -ItemType Directory -Force -Path (Join-Path $sdkStage 'include') | Out-Null
-        foreach ($header in 'mod_api.h', 'mod.hpp') {
+        foreach ($header in 'mod_api.h', 'mod.hpp', 'mod_status.hpp') {
             Copy-Item -LiteralPath (Join-Path $work "src\mod_api\$header") -Destination (Join-Path $sdkStage 'include')
         }
         # OpenXR's headers (Khronos, Apache-2.0 OR MIT) for the demo game (examples\demo-game), with their licences.

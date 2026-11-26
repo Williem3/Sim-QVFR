@@ -9,10 +9,28 @@
 //                   { "key": "strength", "type": "slider", "label": "Strength", "default": 0.5,
 //                     "min": 0, "max": 1, "step": 0.05, "unit": "" } ] }
 // Values go to [mod_<id>] <key> of sim-qvfr.ini (toggle: 1 or 0; choice: the option's value; slider: the number, on its
-// step), which every launch passes to the game. Up to kModSettingsMax settings; a choice has 2 to 4 options; a slider
+// step), which every launch passes to the game. Up to kModSettingsMax entries; a choice has 2 to 4 options; a slider
 // min < max, a step > 0 and at most kModSliderSteps steps, a unit of up to 8 characters.
+//
+// Added to version 1 (a file using only the three types above reads as before):
+//   { "type": "section", "label": "Look", "help": "what the group is for", "collapsed": false }
+//       a heading over the entries after it, up to the next section; collapsible (closed at first with "collapsed").
+//   { "type": "preset", "key": "quality", "label": "Quality", "options": [ { "value": "low", "label": "Low",
+//         "set": { "samples": 4, "glare": false } }, ... ] }
+//       2 to 4 options, each setting other entries at once; shows Custom when the values match none. Not stored.
+//   { "type": "number", "key": "delay", "label": "Delay", "min": 0, "max": 250, "step": 0.5, "unit": " ms",
+//     "integer": false, "default": 12.5 }  an exact value typed in (no step limit; step defaults to 1, or 0.01).
+//   { "type": "text", "label": "About", "text": "static words" }  or, with "status": true and a "key", the line the
+//       mod writes to its status.json (mod_status.hpp) under that key, re-read while the launcher runs.
+//   { "type": "image", "file": "diagram.png", "caption": "..." }  a PNG of the mod's folder (kModImageBytes,
+//       kModImageSide), shown at most kModImageShownH high.
+//   Any entry: "tooltip" (shown on hover), "show_if" / "enable_if": { "key": "<a toggle, choice, slider or number>",
+//       and one of "equals": v, "not_equals": v, "in": [v, ...], "above": n, "below": n } (a section's applies to its
+//       entries too).
 #pragma once
 
+#include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -21,24 +39,57 @@
 namespace simqvfr::launcher {
 
 inline constexpr int kModsMax = 8;
-inline constexpr int kModSettingsMax = 16;
+inline constexpr int kModSettingsMax = 32;  // entries of every type
 inline constexpr int kModSliderSteps = 1000;
+inline constexpr long long kModNumberSteps = 1000000000;  // a number's (max - min) / step at most
+inline constexpr int kModPresetSets = 16;                 // the settings one preset option sets, at most
+inline constexpr unsigned kModImageBytes = 512 * 1024;
+inline constexpr unsigned kModImageSide = 1024;
+inline constexpr float kModImageShownH = 200;
+inline constexpr size_t kModStatusBytes = 16 * 1024;
+inline constexpr size_t kModStatusLine = 160;
 
 struct ModOption {
     std::string value;
     std::wstring label;
+    // A preset's: the settings it sets (their keys) and their values, as the ini holds them.
+    std::vector<std::pair<std::string, std::string>> set;
+};
+
+// show_if / enable_if: met when setting `key`'s value (as the ini holds it) is one of `values` (equals, in), none of
+// them (not_equals), or above / below `bound` (a slider's or number's).
+struct ModCondition {
+    enum class Op { None, In, NotIn, Above, Below } op = Op::None;
+    std::string key;
+    std::vector<std::string> values;
+    double bound = 0;
+    bool any() const { return op != Op::None; }
 };
 
 struct ModSetting {
-    enum class Kind { Toggle, Choice, Slider } kind = Kind::Toggle;
-    std::string key;  // [a-z0-9_], 1..32
-    std::wstring label, help;
-    std::string def;  // toggle: "1" or "0"; choice: an option's value; slider: the number (mod_number_text)
-    std::vector<ModOption> options;
-    double min = 0, max = 1, step = 0.1;  // a slider's
-    std::wstring unit;                    // a slider's, after its value ("%", " m"); may be empty
+    enum class Kind { Toggle, Choice, Slider, Number, Section, Preset, Text, Image } kind = Kind::Toggle;
+    std::string key;  // [a-z0-9_], 1..32; may be empty for a section, a static text or an image
+    std::wstring label, help;  // help: the line under it (a section's description, an image's caption)
+    std::wstring tooltip;      // shown while the pointer is over it; may be empty
+    std::string def;  // toggle: "1" or "0"; choice: an option's value; slider, number: the number (mod_number_text)
+    std::vector<ModOption> options;       // a choice's, a preset's
+    double min = 0, max = 1, step = 0.1;  // a slider's, a number's
+    std::wstring unit;                    // a slider's or number's, after its value ("%", " m"); may be empty
+    bool integer = false;                 // a number's: whole numbers only
+    bool collapsed = false;               // a section's: closed at first
+    std::wstring text;                    // a static text's
+    bool status = false;                  // a text: the mod's live status line `key` (status.json)
+    std::wstring image;                   // an image's file name (in the mod's folder)
+    ModCondition showIf, enableIf;
+    int section = -1;                     // the section it is in (its index), -1: none
     int steps() const;                    // a slider's: (max - min) / step
+    long long step_count() const;         // a slider's or number's: (max - min) / step
+    bool has_value() const { return kind == Kind::Toggle || kind == Kind::Choice || kind == Kind::Slider || kind == Kind::Number; }
+    bool numeric() const { return kind == Kind::Slider || kind == Kind::Number; }
 };
+
+// The settings' values, by key (mod_setting_value of each that has one).
+using ModValues = std::map<std::string, std::string>;
 
 struct ModEntry {
     std::wstring id;       // its folder's name, and mod.json's id
@@ -64,6 +115,10 @@ struct ModEntry {
     std::wstring error;    // why the mod is unusable (mod.json missing or wrong); settings.json errors go to settingsError
     std::wstring settingsError;
     bool developer = false;  // from developer mode's developer folder (mod_trust.h developer_folder), not the package's
+    // Its live status lines (status.json, which the mod writes), as last read, and that file's write time (0: none).
+    std::map<std::string, std::wstring> status;
+    uint64_t statusStamp = 0;
+    bool wants_status() const;  // a text entry shows a status line
 };
 
 // A name a mod or a setting key may have: 1..32 of a-z, 0-9, '_' and (`dash`) '-'.
@@ -94,13 +149,41 @@ struct ModStatus {
 // `coreOfficial`: the layer DLL is officially signed.
 ModStatus mod_status(const ModEntry& mod, const std::wstring& ini, bool coreOfficial);
 
-// A slider's number as the ini and the mod see it: on its step, as few decimals as the step has ("0.35", "12").
+// A slider's (or number's) number as the ini and the mod see it: on its step, as few decimals as the step has ("0.35",
+// "12").
 std::string mod_number_text(double value, const ModSetting& slider);
-// A slider's value from text: on its step, within its range. False when it isn't a number.
+// A slider's (or number's) value from text: on its step, within its range. False when it isn't a number.
 bool mod_slider_value(const std::string& text, const ModSetting& slider, double& value);
 
 // A setting's value in `ini` ([mod_<id>] <key>), its default when unset or not one of its values.
 std::string mod_setting_value(const std::wstring& ini, const std::wstring& id, const ModSetting& setting);
 bool write_mod_setting(const std::wstring& ini, const std::wstring& id, const ModSetting& setting, const std::string& value);
+// Every setting's value in `ini`, by key.
+ModValues mod_values(const std::wstring& ini, const std::wstring& id, const std::vector<ModSetting>& settings);
+
+// Conditions: whether `c` holds for `values` (none: it does).
+bool mod_condition_met(const ModCondition& c, const ModValues& values);
+// Entry `k` shown (its show_if and its section's) / usable (its enable_if and its section's).
+bool mod_setting_shown(const std::vector<ModSetting>& settings, size_t k, const ModValues& values);
+bool mod_setting_enabled(const std::vector<ModSetting>& settings, size_t k, const ModValues& values);
+// What a condition asks, for players: "Glare is On", "Mode is Fine or Sharp", "Strength is above 0.5".
+std::wstring mod_condition_text(const ModCondition& c, const std::vector<ModSetting>& settings);
+// A value as players read it: On/Off, a choice's label, a number with its unit.
+std::wstring mod_value_text(const ModSetting& s, const std::string& value);
+
+// Presets: the option whose every value `values` has, or -1 (Custom). Writing one sets each of its settings.
+int mod_preset_selected(const ModSetting& preset, const ModValues& values);
+bool apply_mod_preset(const std::wstring& ini, const std::wstring& id, const std::vector<ModSetting>& settings,
+                      const ModSetting& preset, size_t option);
+
+// A mod's status.json (written by the mod, mod_status.hpp): { "status": { "<key>": "<line>" } }. Lines trimmed to
+// kModStatusLine, control characters dropped; a key that isn't a setting name left out. False when it isn't such a file.
+bool parse_mod_status(const std::string& text, std::map<std::string, std::wstring>& lines);
+// The mod's status.json read again when it changed since `mod.statusStamp`; true when its lines changed.
+bool refresh_mod_status(ModEntry& mod);
+
+// A PNG a settings.json "image" may name: a plain file name ending .png, in `folder`, at most kModImageBytes. Its full
+// path, or empty.
+std::wstring mod_image_path(const std::wstring& folder, const std::wstring& file);
 
 }  // namespace simqvfr::launcher

@@ -86,6 +86,14 @@ inline double setting_float(const SqvfrHost* host, const char* key, double def) 
     const double n = std::strtod(v.c_str(), &end);
     return end && *end == '\0' && n == n ? n : def;
 }
+// A "number" setting (or a slider's) as a whole number: an "integer" number's value, a fractional one rounded; `def`
+// when it isn't set or isn't a number. A "preset" isn't stored: read the settings it sets.
+inline long long setting_int(const SqvfrHost* host, const char* key, long long def) {
+    const double n = setting_float(host, key, static_cast<double>(def));
+    if (!(n > -9.2e18 && n < 9.2e18))
+        return def;
+    return static_cast<long long>(n < 0 ? n - 0.5 : n + 0.5);
+}
 
 // Where view `view` (0, 1 the outer views; 2, 3 the focus views) sits in a game target of that size, as the core's
 // compositor reads it (SqvfrHost::view_rect): false before qvfr_start, for a view outside 0-3, or from a core without

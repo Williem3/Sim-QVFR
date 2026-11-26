@@ -175,10 +175,10 @@ enum Ctl {
     // switch per dev_switches.h entry (kDevSwitch0 + its index).
     kDevStock, kDevAbTable, kDevSwitch0, kDevSwitchLast = kDevSwitch0 + 31,
     // The Mods card (pane_mods.cpp): a mod's Approve / Take back approval and its Allow online (kModApprove0 /
-    // kModOnline0 + the mod's index in app.mods), and a mod's setting (kModSetting0 + the mod's index * 16 + the
+    // kModOnline0 + the mod's index in app.mods), and a mod's setting (kModSetting0 + the mod's index * kModSettingsMax + the
     // setting's; option: a choice's item), then the list read again.
     kModApprove0, kModApproveLast = kModApprove0 + 7, kModOnline0, kModOnlineLast = kModOnline0 + 7,
-    kModSetting0, kModSettingLast = kModSetting0 + 8 * 16 - 1, kModsReload,
+    kModSetting0, kModSettingLast = kModSetting0 + kModsMax * kModSettingsMax - 1, kModsReload,
     // The Settings panel (the rail's Settings button, kSettings): the mods folder opened, a mod's Remove
     // (kModRemove0 + its index).
     kSettings, kModsOpenFolder, kModRemove0, kModRemoveLast = kModRemove0 + 7,
@@ -582,8 +582,8 @@ struct App {
     std::vector<ModStatus> modStatus;
     // A mod slider's position (steps from its min), by kModSetting0's offset (mod * kModSettingsMax + setting), as the
     // Mods card last drew it; -1: not a slider shown. slider_value points here; changed() writes a moved one (mods_sliders_flush).
-    std::vector<int> modSliders = std::vector<int>(8 * 16, -1);
-    std::vector<int> modSlidersWritten = std::vector<int>(8 * 16, -1);
+    std::vector<int> modSliders = std::vector<int>(kModsMax * kModSettingsMax, -1);
+    std::vector<int> modSlidersWritten = std::vector<int>(kModsMax * kModSettingsMax, -1);
     bool modsRead = false;
     std::wstring modsDeveloperFolder;  // developer mode's folder as last read (mod_trust.h developer_folder); empty: off
     bool coreOfficial = false;
@@ -598,6 +598,9 @@ struct App {
     float modDetailScroll = 0, modDetailScrollMax = 0;
     std::wstring modsMessage;
     int modsTone = 3;
+    // The Mod settings card's sections opened or closed by the user (by "<mod id>/<entry index>"); others as their
+    // settings.json says ("collapsed").
+    std::map<std::wstring, bool> modSectionsOpen;
     bool lmuGameRead = false;
     std::wstring lmuGameMessage;
     int lmuGameTone = 3;
@@ -774,6 +777,8 @@ float game_page(float x, float y, float w, bool draw);
 
 // pane_mods.cpp: the Mods card on the Game tab; the mods read again; a control of its own used (true: handled).
 void mods_refresh();
+// The mods' status.json read again where it changed (the window's 500 ms timer): repaints when a line did.
+void mods_status_poll();
 // The Game tab's card of a game a mod adds: its icon, "Mod by <author>, v<version>", its source link (pane_mods.cpp).
 // False (no card) for one of Sim-QVFR's own games.
 struct Card;

@@ -195,6 +195,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
         }
         if (wParam == kFollowTimer) {
             follow_ini();
+            mods_status_poll();  // the Mod settings card's live status lines
             if (app.watch.poll()) {  // the launched game's status changed: the checks follow it (running, starting)
                 refresh_checks();
                 InvalidateRect(hwnd, nullptr, FALSE);

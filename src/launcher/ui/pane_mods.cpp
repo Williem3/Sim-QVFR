@@ -3,6 +3,7 @@
 // card with the settings each mod's settings.json declares. The core's trust check decides what loads
 // (mod_api/mod_trust.h). The launcher only reads the mods' files and hashes their DLLs; it never loads one.
 #include <algorithm>
+#include <cstdio>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -196,50 +197,6 @@ bool update_available(size_t i) {
         return false;
     const auto it = app.modReleases.find(m.id);
     return it != app.modReleases.end() && compare_mod_versions(m.version, it->second.version) < 0;
-}
-
-// A mod's settings (its settings.json), on the Game tab of a game it covers.
-void settings_rows(Body& b, size_t i) {
-    const ModEntry& m = app.mods[i];
-    if (!m.settingsError.empty())
-        b.note(m.settingsError);
-    for (size_t k = 0; k < m.settings.size() && k < static_cast<size_t>(kModSettingsMax); ++k) {
-        const ModSetting& s = m.settings[k];
-        const Ctl id = static_cast<Ctl>(kModSetting0 + static_cast<int>(i) * kModSettingsMax + static_cast<int>(k));
-        const std::string value = mod_setting_value(app.ini, m.id, s);
-        if (s.kind == ModSetting::Kind::Toggle) {
-            b.toggle(id, s.label, value == "1", s.help, false, Applies::NextLaunch);
-            continue;
-        }
-        if (s.kind == ModSetting::Kind::Slider) {
-            const size_t n = i * kModSettingsMax + k;
-            double v = 0;
-            mod_slider_value(value, s, v);
-            const int pos = std::clamp(static_cast<int>(std::llround((v - s.min) / s.step)), 0, s.steps());
-            // Being dragged: the drag's position stands (it is written as it moves).
-            if (n < app.modSliders.size() && !(app.dragging == id && app.modSliders[n] >= 0)) {
-                app.modSliders[n] = pos;
-                app.modSlidersWritten[n] = pos;
-            }
-            const int shownPos = n < app.modSliders.size() ? app.modSliders[n] : pos;
-            SliderSpec spec{id, s.label, shownPos, L""};
-            spec.text = widen(mod_number_text(s.min + shownPos * s.step, s)) + s.unit;
-            b.slider(spec);
-            if (!s.help.empty())
-                b.note(s.help);
-            continue;
-        }
-        std::vector<std::wstring> items;
-        int selected = 0;
-        for (size_t o = 0; o < s.options.size(); ++o) {
-            items.push_back(s.options[o].label);
-            if (s.options[o].value == value)
-                selected = static_cast<int>(o);
-        }
-        b.segments(id, s.label, items, selected);
-        if (!s.help.empty())
-            b.note(s.help);
-    }
 }
 
 // The mod's folder to the Recycle Bin, after asking (Windows asks too on a drive without one).
@@ -1164,7 +1121,268 @@ void mods_refresh() {
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
+void mods_status_poll() {
+    bool changed = false;
+    for (ModEntry& m : app.mods)
+        changed |= refresh_mod_status(m);
+    if (changed)
+        InvalidateRect(app.hwnd, nullptr, FALSE);
+}
+
 namespace {
+
+// A PNG of a mod's folder (its game's icon, a settings image) decoded once (WIC) into premultiplied BGRA for
+// Canvas::image; empty when it can't be (or is larger than kModImageSide).
+struct Icon {
+    std::vector<uint32_t> pixels;
+    int w = 0, h = 0;
+};
+const Icon& mod_icon(const std::wstring& path) {
+    static std::map<std::wstring, Icon> cache;
+    const auto it = cache.find(path);
+    if (it != cache.end())
+        return it->second;
+    Icon& icon = cache[path];
+    static const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);  // the window's thread, once
+    (void)com;
+    Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
+    Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
+    Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+    Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+    UINT w = 0, h = 0;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand,
+                                                  &decoder)) ||
+        FAILED(decoder->GetFrame(0, &frame)) || FAILED(frame->GetSize(&w, &h)) || w == 0 || h == 0 || w > kModImageSide ||
+        h > kModImageSide || FAILED(factory->CreateFormatConverter(&converter)) ||
+        FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0,
+                                     WICBitmapPaletteTypeCustom)))
+        return icon;
+    std::vector<uint32_t> pixels(static_cast<size_t>(w) * h);
+    if (FAILED(converter->CopyPixels(nullptr, w * 4, static_cast<UINT>(pixels.size() * 4),
+                                     reinterpret_cast<BYTE*>(pixels.data()))))
+        return icon;
+    icon.pixels = std::move(pixels);
+    icon.w = static_cast<int>(w);
+    icon.h = static_cast<int>(h);
+    return icon;
+}
+
+Ctl setting_ctl(size_t mod, size_t k) {
+    return static_cast<Ctl>(kModSetting0 + static_cast<int>(mod) * kModSettingsMax + static_cast<int>(k));
+}
+
+// Section `k` of mod `m` open: as the user left it, else as its settings.json says.
+std::wstring section_key(const ModEntry& m, size_t k) { return m.id + L"/" + std::to_wstring(k); }
+bool section_open(const ModEntry& m, size_t k) {
+    const auto it = app.modSectionsOpen.find(section_key(m, k));
+    return it != app.modSectionsOpen.end() ? it->second : !m.settings[k].collapsed;
+}
+
+// The hits a control just pushed (`id`'s) show its tooltip.
+void tip_hits(Ctl id, const std::wstring& tip) {
+    if (tip.empty())
+        return;
+    for (Hit& h : app.hits)
+        if (h.id == id && h.tip.empty())
+            h.tip = tip;
+}
+
+// A setting greyed out by its enable_if: its label and value, and what it waits for.
+void disabled_row(Body& b, const ModSetting& s, const std::wstring& value, const std::wstring& why) {
+    const std::wstring desc = why.empty() ? s.help : (s.help.empty() ? why : s.help + L" " + why);
+    b.row(s.label, desc, value);
+}
+
+// A mod's settings (its settings.json), on the Game tab of a game it covers: its sections (collapsible), presets,
+// switches, choices, sliders, numbers, texts and images, each shown and usable as its show_if and enable_if say.
+void settings_rows(Body& b, size_t i) {
+    const ModEntry& m = app.mods[i];
+    if (!m.settingsError.empty())
+        b.note(m.settingsError);
+    const ModValues values = mod_values(app.ini, m.id, m.settings);
+    const bool running = game_running();
+    for (size_t k = 0; k < m.settings.size() && k < static_cast<size_t>(kModSettingsMax); ++k) {
+        const ModSetting& s = m.settings[k];
+        if (!mod_setting_shown(m.settings, k, values))
+            continue;
+        // In a closed section: only its heading shows.
+        if (s.section >= 0 && static_cast<size_t>(s.section) < m.settings.size() && !section_open(m, static_cast<size_t>(s.section)))
+            continue;
+        const Ctl id = setting_ctl(i, k);
+        const bool enabled = mod_setting_enabled(m.settings, k, values);
+        const std::wstring why = enabled ? std::wstring()
+                                         : trf(L"Available when {condition}.",
+                                               {{L"condition", mod_condition_text(s.enableIf.any() || s.section < 0
+                                                                                      ? s.enableIf
+                                                                                      : m.settings[static_cast<size_t>(s.section)].enableIf,
+                                                                                  m.settings)}});
+        const std::string value = s.has_value() ? values.at(s.key) : std::string();
+        switch (s.kind) {
+        case ModSetting::Kind::Section: {
+            // A heading with a chevron, its description under it; a click opens or closes it.
+            const bool open = section_open(m, k);
+            const float dh = s.help.empty() ? 0 : app.canvas.measure_height(s.help, t::kCallout, b.width());
+            const float h = 24 + (dh > 0 ? 2 + dh : 0);
+            if (k > 0)
+                b.divider();
+            b.custom(h, [&s, open, dh, id](const Rect& r) {
+                app.canvas.path(open ? kIconChevronDown : kIconChevronRight, {r.x, r.y + 6, 12, 12}, 16,
+                                col(app.c->label_secondary), 1.6f);
+                app.canvas.text(s.label, t::kBodyStrong, {r.x + 18, r.y, r.w - 18, 24}, col(app.c->label));
+                if (dh > 0)
+                    app.canvas.text(s.help, t::kCallout, {r.x, r.y + 26, r.w, dh + 2}, col(app.c->label_secondary),
+                                    Align::Leading, false, true);
+                const Rect hit{r.x, r.y, std::min(r.w, 18 + std::ceil(app.canvas.measure(s.label, t::kBodyStrong)) + 4), 24};
+                app.hits.push_back({id, hit, -1, s.tooltip, s.label, open ? 1 : 0, s.help});
+                if (focused(id))
+                    focus_ring(hit.inset(-2, 0), t::kRadiusControl);
+            });
+            continue;
+        }
+        case ModSetting::Kind::Toggle:
+            b.toggle(id, s.label, value == "1", enabled ? s.help : (s.help.empty() ? why : s.help + L" " + why), !enabled,
+                     Applies::NextLaunch);
+            break;
+        case ModSetting::Kind::Choice:
+        case ModSetting::Kind::Preset: {
+            int selected = 0;
+            std::vector<std::wstring> items;
+            for (const ModOption& o : s.options)
+                items.push_back(o.label);
+            if (s.kind == ModSetting::Kind::Preset) {
+                // Its options, then Custom: chosen when the values match none of them (as Overview's profiles).
+                const int chosen = mod_preset_selected(s, values);
+                items.push_back(tr(L"Custom"));
+                selected = chosen >= 0 ? chosen : static_cast<int>(s.options.size());
+            } else {
+                for (size_t o = 0; o < s.options.size(); ++o)
+                    if (s.options[o].value == value)
+                        selected = static_cast<int>(o);
+            }
+            if (!enabled) {
+                disabled_row(b, s, items[static_cast<size_t>(selected)], why);
+                break;
+            }
+            b.segments(id, s.label, items, selected);
+            if (!s.help.empty())
+                b.note(s.help);
+            break;
+        }
+        case ModSetting::Kind::Slider: {
+            const size_t n = i * kModSettingsMax + k;
+            double v = 0;
+            mod_slider_value(value, s, v);
+            const int pos = std::clamp(static_cast<int>(std::llround((v - s.min) / s.step)), 0, s.steps());
+            if (!enabled) {
+                disabled_row(b, s, widen(value) + s.unit, why);
+                break;
+            }
+            // Being dragged: the drag's position stands (it is written as it moves).
+            if (n < app.modSliders.size() && !(app.dragging == id && app.modSliders[n] >= 0)) {
+                app.modSliders[n] = pos;
+                app.modSlidersWritten[n] = pos;
+            }
+            const int shownPos = n < app.modSliders.size() ? app.modSliders[n] : pos;
+            SliderSpec spec{id, s.label, shownPos, L""};
+            spec.text = widen(mod_number_text(s.min + shownPos * s.step, s)) + s.unit;
+            b.slider(spec);
+            if (!s.help.empty())
+                b.note(s.help);
+            break;
+        }
+        case ModSetting::Kind::Number:
+            // Its value on a button: a click opens a field to type the exact number in.
+            if (!enabled) {
+                disabled_row(b, s, widen(value) + s.unit, why);
+                break;
+            }
+            b.action(s.label, s.help, id, widen(value) + s.unit);
+            break;
+        case ModSetting::Kind::Text:
+            if (s.status) {
+                // The mod's live line (status.json), read again while the launcher runs; from the last run when the
+                // game isn't running.
+                const auto it = m.status.find(s.key);
+                std::wstring line = it != m.status.end() && !it->second.empty() ? it->second : std::wstring();
+                if (line.empty())
+                    line = running ? tr(L"Waiting for the mod…") : tr(L"Shows while the game runs");
+                else if (!running)
+                    line += L" " + std::wstring(tr(L"(last run)"));
+                b.row(s.label, s.text.empty() ? s.help : s.text, line);
+            } else if (!s.label.empty()) {
+                b.row(s.label, s.text, L"");
+            } else {
+                b.note(s.text);
+            }
+            break;
+        case ModSetting::Kind::Image: {
+            const std::wstring path = mod_image_path(m.folder, s.image);
+            const Icon* ic = path.empty() ? nullptr : &mod_icon(path);
+            if (!ic || ic->w <= 0) {
+                b.note(trf(L"{file} can’t be shown (a PNG of up to 512 KB and 1024 × 1024 in the mod’s folder).",
+                           {{L"file", s.image}}));
+                break;
+            }
+            // At its own size or smaller: the card's width, kModImageShownH high.
+            const float scale = std::min({1.0f, b.width() / static_cast<float>(ic->w), kModImageShownH / static_cast<float>(ic->h)});
+            const float w = std::floor(ic->w * scale), h = std::floor(ic->h * scale);
+            const std::wstring spoken = s.help.empty() ? s.label : s.label + L". " + s.help;
+            b.custom(h, [ic, w, h, spoken](const Rect& r) {
+                app.canvas.image({r.x, r.y, w, h}, ic->pixels, ic->w, ic->h, std::hash<const void*>{}(ic));
+                reader_text({r.x, r.y, w, h}, spoken);
+            });
+            if (!s.help.empty())
+                b.note(s.help);
+            break;
+        }
+        }
+        if (b.drawing())
+            tip_hits(id, s.tooltip);
+    }
+}
+
+// The number of mod `i`'s entry `k`: a field for the exact value (the main button writes it, on its step and range).
+void edit_number(size_t i, size_t k) {
+    const ModEntry& m = app.mods[i];
+    const ModSetting& s = m.settings[k];
+    Sheet sh;
+    sh.title = s.label;
+    char step[32];
+    std::snprintf(step, sizeof step, "%g", s.step);
+    sh.text = (s.help.empty() ? L"" : s.help + L"\n\n") +
+              trf(L"From {min} to {max}, in steps of {step}.",
+                  {{L"min", widen(mod_number_text(s.min, s)) + s.unit},
+                   {L"max", widen(mod_number_text(s.max, s)) + s.unit},
+                   {L"step", widen(step) + s.unit}});
+    sh.field = true;
+    sh.fieldLabel = s.label;
+    sh.fieldText = widen(mod_setting_value(app.ini, m.id, s));
+    sh.buttons = {tr(L"Cancel"), tr(L"Set")};
+    const std::wstring id = m.id;
+    const std::string key = s.key;
+    sh.done = [id, key](int button, const std::wstring& text) {
+        if (button != 1)
+            return;
+        for (const ModEntry& mod : app.mods) {
+            if (mod.id != id)
+                continue;
+            for (const ModSetting& setting : mod.settings) {
+                if (setting.key != key || setting.kind != ModSetting::Kind::Number)
+                    continue;
+                std::string narrow;
+                for (wchar_t c : text)
+                    if (c != L' ')
+                        narrow += c == L',' ? '.' : c < 0x80 ? static_cast<char>(c) : '?';
+                if (!write_mod_setting(app.ini, id, setting, narrow))
+                    notify(tr(L"Not set"), trf(L"“{text}” isn’t a number.", {{L"text", text}}));
+                InvalidateRect(app.hwnd, nullptr, FALSE);
+                return;
+            }
+        }
+    };
+    open_sheet(std::move(sh));
+}
 
 // The slider a mod setting control is, or null.
 const ModSetting* slider_of(Ctl id, size_t& mod, size_t& n) {
@@ -1303,15 +1521,32 @@ bool mods_press(Ctl id, int option) {
             return true;
         const ModEntry& m = app.mods[i];
         const ModSetting& s = m.settings[k];
-        std::string value;
-        if (s.kind == ModSetting::Kind::Slider)
-            return true;  // dragged or keyed: slider_value and changed() write it
-        if (s.kind == ModSetting::Kind::Toggle)
-            value = mod_setting_value(app.ini, m.id, s) == "1" ? "0" : "1";
-        else if (option >= 0 && option < static_cast<int>(s.options.size()))
-            value = s.options[static_cast<size_t>(option)].value;
-        else
+        if (s.kind == ModSetting::Kind::Section) {  // opened or closed, for this launcher's run
+            app.modSectionsOpen[section_key(m, k)] = !section_open(m, k);
+            InvalidateRect(app.hwnd, nullptr, FALSE);
             return true;
+        }
+        // Hidden or greyed out by its conditions: nothing to do.
+        const ModValues values = mod_values(app.ini, m.id, m.settings);
+        if (!mod_setting_shown(m.settings, k, values) || !mod_setting_enabled(m.settings, k, values))
+            return true;
+        std::string value;
+        switch (s.kind) {
+        case ModSetting::Kind::Slider: return true;  // dragged or keyed: slider_value and changed() write it
+        case ModSetting::Kind::Number: edit_number(i, k); return true;
+        case ModSetting::Kind::Preset:
+            if (option >= 0 && option < static_cast<int>(s.options.size()))  // Custom (after them) sets nothing
+                apply_mod_preset(app.ini, m.id, m.settings, s, static_cast<size_t>(option));
+            InvalidateRect(app.hwnd, nullptr, FALSE);
+            return true;
+        case ModSetting::Kind::Toggle: value = values.at(s.key) == "1" ? "0" : "1"; break;
+        case ModSetting::Kind::Choice:
+            if (option < 0 || option >= static_cast<int>(s.options.size()))
+                return true;
+            value = s.options[static_cast<size_t>(option)].value;
+            break;
+        default: return true;
+        }
         write_mod_setting(app.ini, m.id, s, value);
         InvalidateRect(app.hwnd, nullptr, FALSE);
         return true;
@@ -1431,46 +1666,6 @@ float settings_pane(float x, float y, float w, bool draw) {
     return b.height();
 }
 
-// The Game tab's card: the settings of the mods that cover the shown game (none: no rows, a pointer to the Mods tab).
-namespace {
-
-// A mod's icon PNG decoded once (WIC) into premultiplied BGRA for Canvas::image; empty when it can't be.
-struct Icon {
-    std::vector<uint32_t> pixels;
-    int w = 0, h = 0;
-};
-const Icon& mod_icon(const std::wstring& path) {
-    static std::map<std::wstring, Icon> cache;
-    const auto it = cache.find(path);
-    if (it != cache.end())
-        return it->second;
-    Icon& icon = cache[path];
-    static const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);  // the window's thread, once
-    (void)com;
-    Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
-    Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
-    Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
-    Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
-    UINT w = 0, h = 0;
-    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) ||
-        FAILED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand,
-                                                  &decoder)) ||
-        FAILED(decoder->GetFrame(0, &frame)) || FAILED(frame->GetSize(&w, &h)) || w == 0 || h == 0 || w > 1024 ||
-        h > 1024 || FAILED(factory->CreateFormatConverter(&converter)) ||
-        FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0,
-                                     WICBitmapPaletteTypeCustom)))
-        return icon;
-    std::vector<uint32_t> pixels(static_cast<size_t>(w) * h);
-    if (FAILED(converter->CopyPixels(nullptr, w * 4, static_cast<UINT>(pixels.size() * 4),
-                                     reinterpret_cast<BYTE*>(pixels.data()))))
-        return icon;
-    icon.pixels = std::move(pixels);
-    icon.w = static_cast<int>(w);
-    icon.h = static_cast<int>(h);
-    return icon;
-}
-
-}  // namespace
 
 bool mod_game_approved(const games::GameInfo& game) {
     const games::ModGame* mg = games::mod_game(&game);
