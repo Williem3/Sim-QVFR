@@ -124,6 +124,11 @@ bool roomPhase = false;
 int mvr_room_x();
 bool mvrOn = false;
 bool mvrActive = false;   // this frame (taken from mvrOn at its start: Ctrl+Alt+M flips mvrOn)
+// Ctrl+Alt+D with MVR on (2026-11-26, the broken focus views of run 20:24): three frames after the dump, each with
+// one source of the focus views' prepass and base pass, the base pass's first target (room and twin) dumped:
+// 1 MVR's draws alone (no redraws into the room), 2 the redraws into the room alone (no MVR), 3 MVR off (the twins).
+int mvrIsolate = 0;            // this frame's (0: none)
+uint64_t mvrIsolateAt[3] = {~0ull, ~0ull, ~0ull};
 bool drawWasMvr = false;  // the draw being observed was drawn with its focus views (its redraw not needed)
 bool mvrRoomDirty = false;
 std::vector<ComPtr<ID3D11RenderTargetView>> roomCleared;  // targets whose room was cleared this frame
@@ -7177,6 +7182,14 @@ void new_frame_if_needed() {
     if (mvrActive)
         room_to_twins();  // (a frame that ended inside MVR's passes)
     mvrActive = mvrOn;
+    mvrIsolate = 0;
+    for (int k = 0; k < 3; ++k)
+        if (fs.frame == mvrIsolateAt[k]) {
+            mvrIsolate = k + 1;
+            mvrActive = k < 2;
+            simqvfr::logf("acc api focus: MVR isolate frame %llu: %s", static_cast<unsigned long long>(fs.frame),
+                          k == 0 ? "MVR's draws alone" : k == 1 ? "the redraws into the room alone" : "MVR off");
+        }
     roomCleared.clear();
     roomTargets.clear();
     roomTargetsSerial = roomInputsSerial = 0;
@@ -7301,6 +7314,9 @@ void new_frame_if_needed() {
     dumpArmed = false;
     if (dumpNow)
         dumpFrame = f;
+    if (dumpNow && mvrOn)
+        for (int k = 0; k < 3; ++k)
+            mvrIsolateAt[k] = f + 6 + 4 * static_cast<uint64_t>(k);
     if (dumpNow)
         simqvfr::logf("acc api focus: dump: frame %llu (Ctrl+Alt+D)", static_cast<unsigned long long>(f));
     if (config.abFrames && f < 1200)
@@ -8468,7 +8484,7 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
         cv[i] = cut_viewport(vps[i], pair ? -1 : e, level);
     // MVR: a two-eye prepass or base pass draw with its focus views, into the room (viewport 1)
     const bool mvrKind = pair && level == 0 && gbDsv && (gbRtCount == 0 || gbRtCount >= 3);
-    if (mvrActive && mvrKind && roomScale > 1.001 && focusW > 16 && gb.nVp == 1 && mvr_ready()) {
+    if (mvrActive && mvrIsolate != 2 && mvrKind && roomScale > 1.001 && focusW > 16 && gb.nVp == 1 && mvr_ready()) {
         ComPtr<ID3D11VertexShader> vs;
         context->VSGetShader(&vs, nullptr, nullptr);
         ID3D11VertexShader* twin = vs ? mvr_twin(vs.Get()) : nullptr;
@@ -9041,6 +9057,30 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         }
         return;
     }
+    if (mvrIsolate && !mvrDumped && call.instances < 2 && fs.base > 0 && eyeDepth) {
+        mvrDumped = true;
+        const bool was = dumpNow;
+        dumpNow = true;
+        const std::string tag = "mvr-isolate" + std::to_string(mvrIsolate) + "-";
+        for (int k = 0; k < 2; ++k) {
+            ComPtr<ID3D11Resource> r;
+            if (k == 0 && frameColourTwin) {
+                // the base pass's first target: scene colour (its twin is frameColourTwin)
+                for (const auto& [game, tw] : twinTextures)
+                    if (tw.texture.Get() == frameColourTwin.Get())
+                        r = game;
+            } else if (k == 1) {
+                r = eyeDepth;
+            }
+            ComPtr<ID3D11Texture2D> t;
+            if (r && SUCCEEDED(r.As(&t))) {
+                dump_texture(t.Get(), tag + (k ? "depth-game" : "colour-game"));
+                if (ID3D11Texture2D* tw = twin_texture(r.Get()))
+                    dump_texture(tw, tag + (k ? "depth-twin" : "colour-twin"));
+            }
+        }
+        dumpNow = was;
+    }
     if (dumpNow && mvrBaseTarget && !mvrDumped && call.instances < 2 && fs.base > 0) {
         mvrDumped = true;
         flush_batch(4);
@@ -9258,6 +9298,16 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     };
     // MVR on: a prepass or base pass draw whose shader has no twin goes into the room with the rest
     const bool intoRoom = mvrActive && roomScale > 1.001 && (prepassDraw || baseDraw);
+    if (intoRoom && mvrIsolate == 1) {  // isolate: MVR's draws alone
+        for (ID3D11Buffer* b : vs)
+            if (b)
+                b->Release();
+        for (ID3D11Buffer* b : ps)
+            if (b)
+                b->Release();
+        done();
+        return;
+    }
     if (intoRoom)
         enter_room();
     swap(vs, vsTwin);
