@@ -8029,7 +8029,7 @@ std::unordered_map<ID3D11VertexShader*, ComPtr<ID3D11VertexShader>> mvrTwins;  /
 std::unordered_map<uint64_t, ComPtr<ID3D11VertexShader>> mvrTwinByCode;
 std::unordered_map<ID3D11VertexShader*, std::vector<uint8_t>> mvrTwinCode;  // the game shader's converted code
 uint64_t mvrRemapFrame = ~0ull;
-unsigned long long mvrDraws = 0, mvrNoTwin = 0, mvrNoCode = 0, mvrRefused = 0;
+unsigned long long mvrDraws = 0, mvrNoTwin = 0, mvrNoCode = 0, mvrRefused = 0, mvrTessellated = 0, mvrGeometry = 0;
 
 bool mvr_ready() {
     if (mvrTried)
@@ -8597,6 +8597,20 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
     if (mvrActive && mvrIsolate != 2 && mvrKind && roomScale > 1.001 && focusW > 16 && gb.nVp == 1 && mvr_ready()) {
         ComPtr<ID3D11VertexShader> vs;
         context->VSGetShader(&vs, nullptr, nullptr);
+        // A draw with a geometry or tessellation stage: its position comes from there, not from the vertex shader's
+        // twin, and NVAPI's view 1 then repeats view 0 (the whole eye in the focus views: the double image of run
+        // 20:33; the probe of run 20:44 found every twin's second position exact): redrawn into the room instead.
+        ComPtr<ID3D11GeometryShader> gs;
+        ComPtr<ID3D11HullShader> hs;
+        ComPtr<ID3D11DomainShader> ds;
+        context->GSGetShader(&gs, nullptr, nullptr);
+        context->HSGetShader(&hs, nullptr, nullptr);
+        context->DSGetShader(&ds, nullptr, nullptr);
+        const bool stages = gs || hs || ds;
+        if (stages) {
+            ++(ds || hs ? mvrTessellated : mvrGeometry);
+            vs.Reset();
+        }
         ID3D11VertexShader* twin = vs ? mvr_twin(vs.Get()) : nullptr;
         if (twin && mvr_room_x() + pair_width() <= static_cast<int>(eyeBuffer[0]) &&
             focusH <= static_cast<int>(eyeBuffer[1])) {
@@ -8638,13 +8652,29 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
                 {static_cast<LONG>(two[1].TopLeftX), 0, static_cast<LONG>(two[1].TopLeftX + two[1].Width),
                  static_cast<LONG>(two[1].Height)}};
             context->RSSetScissorRects(2, sc);
+            if (dumpNow) {
+                static unsigned listed = 0;
+                if (listed++ < 400) {
+                    D3D11_PRIMITIVE_TOPOLOGY topo{};
+                    context->IAGetPrimitiveTopology(&topo);
+                    ComPtr<ID3D11RasterizerState> rs;
+                    context->RSGetState(&rs);
+                    D3D11_RASTERIZER_DESC rd{};
+                    if (rs)
+                        rs->GetDesc(&rd);
+                    simqvfr::logf("acc api focus: MVR draw (dump frame): vs %p twin %p, %s, topology %d, instances %u, "
+                                  "scissor %d, depth clip %d", static_cast<void*>(vs.Get()), static_cast<void*>(twin),
+                                  gbRtCount >= 3 ? "base pass" : "prepass", static_cast<int>(topo), instances,
+                                  rs ? rd.ScissorEnable : -1, rs ? rd.DepthClipEnable : -1);
+                }
+            }
             f.mvr = true;
             f.mvrVs = vs;
             f.active = true;
             ++mvrDraws;
             ++cutDraws;
             ++cutFastDraws;
-            if (dumpNow && gbRtCount >= 3) {  // the base pass's first target and depth: dumped after it (the gate)
+            if ((dumpNow || mvrIsolate) && gbRtCount >= 3) {  // the base pass's first target and depth: dumped after it
                 ComPtr<ID3D11RenderTargetView> rt;
                 ComPtr<ID3D11DepthStencilView> ds;
                 context->OMGetRenderTargets(1, &rt, &ds);
@@ -8657,7 +8687,7 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
             }
             return true;
         }
-        if (!twin)
+        if (!twin && !stages)
             ++mvrNoTwin;
     }
     context->RSSetViewports(gb.nVp, cv);
@@ -9176,7 +9206,9 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         const std::string tag = "mvr-isolate" + std::to_string(mvrIsolate) + "-";
         for (int k = 0; k < 2; ++k) {
             ComPtr<ID3D11Resource> r;
-            if (k == 0 && frameColourTwin) {
+            if (k == 0 && mvrBaseTarget) {
+                r = mvrBaseTarget;
+            } else if (k == 0 && frameColourTwin) {
                 // the base pass's first target: scene colour (its twin is frameColourTwin)
                 for (const auto& [game, tw] : twinTextures)
                     if (tw.texture.Get() == frameColourTwin.Get())
@@ -10330,8 +10362,10 @@ void api_focus_frame_end() {
         mvr_census_log();
         if (mvrOn && (mvrDraws || mvrNoTwin))
             simqvfr::logf("acc api focus: MVR: %llu two-eye draws drawn with their focus views (%.1f a frame); %llu without a "
-                          "twin (%llu shaders without code, %llu refused)", mvrDraws, mvrDraws / std::max<double>(1, windowFrames),
-                          mvrNoTwin, mvrNoCode, mvrRefused);
+                          "twin (%llu shaders without code, %llu refused); left to the room's redraws: %llu tessellated, %llu "
+                          "with a geometry shader", mvrDraws, mvrDraws / std::max<double>(1, windowFrames),
+                          mvrNoTwin, mvrNoCode, mvrRefused, mvrTessellated, mvrGeometry);
+        mvrTessellated = mvrGeometry = 0;
         if (mvrOn || roomRedraws)
             simqvfr::logf("acc api focus: MVR's room: %llu prepass/base draws redrawn into it (no twin), %llu targets copied "
                           "into the twins, %llu depth copies, %llu inputs copied into it (%.1f / %.1f / %.1f / %.1f a frame)",
