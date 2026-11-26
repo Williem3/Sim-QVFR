@@ -137,6 +137,9 @@ uint64_t gbTargetsSerial = 1, roomTargetsSerial = 0, roomInputsSerial = 0;
 std::vector<ComPtr<ID3D11Resource>> roomInputs;            // twins copied into the room this frame (DBuffer)
 ComPtr<ID3D11Resource> roomDepth;
 void room_to_twins();
+void mvr_pixel_verdicts();
+void enter_room();
+void leave_room();
 UINT gbRtCount = 0;  // the game's bound targets (on_targets): which pass a two-eye draw is
 bool gbDsv = false;
 ComPtr<ID3D11Resource> mvrBaseTarget, mvrDepthTarget;  // what the MVR base pass drew into this frame (the dump)
@@ -7181,6 +7184,8 @@ void new_frame_if_needed() {
     room_pre_geometry();
     if (mvrActive)
         room_to_twins();  // (a frame that ended inside MVR's passes)
+    if (!dumpNow)
+        mvr_pixel_verdicts();
     mvrActive = mvrOn;
     mvrIsolate = 0;
     for (int k = 0; k < 3; ++k)
@@ -8025,6 +8030,8 @@ void note_last_output_bound() {
 // (Ctrl+Alt+D dumps both); [experiment] acc_mvr=1, development switch Ctrl+Alt+M.
 bool mvrTried = false, mvrReady = false;
 ComPtr<ID3D11Buffer> mvrRemapCb;
+ComPtr<ID3D11Buffer> mvrVariantCb[4];  // the remap variants the pixel probe tries (0: mvrRemapCb's own)
+std::unordered_map<ID3D11VertexShader*, int> mvrVariant;  // a shader's variant the pixel probe chose (1-3), or -1: off
 std::unordered_map<ID3D11VertexShader*, ComPtr<ID3D11VertexShader>> mvrTwins;  // null: none can be made
 std::unordered_map<uint64_t, ComPtr<ID3D11VertexShader>> mvrTwinByCode;
 std::unordered_map<ID3D11VertexShader*, std::vector<uint8_t>> mvrTwinCode;  // the game shader's converted code
@@ -8156,6 +8163,33 @@ void mvr_remap_update() {
         r[4 * e + 3] = static_cast<float>(m.d);
     }
     context1->UpdateSubresource(mvrRemapCb.Get(), 0, nullptr, r, 0, 0);
+    {  // the variants: 1 eyes swapped, 2 the position taken as unsqueezed (A = pf/2 a, B = pf/2 b + s (1 - pf/2)), 3 both
+        float v[4][8];
+        std::memcpy(v[0], r, sizeof(r));
+        for (int e = 0; e < 2; ++e) {
+            const simqvfr::ClipRemap& m = eyes[e].now;
+            const double sgn = e == 0 ? -1.0 : 1.0;
+            v[2][4 * e + 0] = static_cast<float>(pf / 2 * m.a);
+            v[2][4 * e + 1] = static_cast<float>(pf / 2 * m.b + sgn * (1 - pf / 2));
+            v[2][4 * e + 2] = static_cast<float>(m.c);
+            v[2][4 * e + 3] = static_cast<float>(m.d);
+        }
+        for (int k = 0; k < 4; ++k) {
+            v[1][k] = r[4 + k];
+            v[1][4 + k] = r[k];
+            v[3][k] = v[2][4 + k];
+            v[3][4 + k] = v[2][k];
+        }
+        for (int k = 1; k < 4; ++k) {
+            if (!mvrVariantCb[k]) {
+                const D3D11_BUFFER_DESC bd = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+                device->CreateBuffer(&bd, nullptr, &mvrVariantCb[k]);
+            }
+            if (mvrVariantCb[k])
+                context1->UpdateSubresource(mvrVariantCb[k].Get(), 0, nullptr, v[k], 0, 0);
+        }
+        mvrVariantCb[0] = mvrRemapCb;
+    }
     static unsigned logged = 0;
     if (logged++ < 2)
         simqvfr::logf("acc api focus: MVR: remaps (p %.5f, pf %.5f): left %g %g %g %g, right %g %g %g %g; room at x %d, "
@@ -8477,6 +8511,215 @@ void main(float4 pos : SV_Position) {
             }
         }
     }
+}
+
+// ---- MVR pixel probe (Ctrl+Alt+D with MVR on) ----
+// Each MVR draw of the dump frame drawn into scratch images: its focus view through MVR (four remap variants) and through
+// the focus Views' redraw (the room's redraw, known right): coverage compared per pixel on the GPU. A draw whose MVR
+// focus view doesn't cover what the redraw does (run 21:10: near cockpit objects copied, shifted by about the eyes'
+// parallax) gets its shader the variant that matches best, or MVR off if none does, from then on (checked in the run).
+ComPtr<ID3D11Texture2D> pixTex[5];
+ComPtr<ID3D11RenderTargetView> pixRtv[5];
+ComPtr<ID3D11ShaderResourceView> pixSrv[5];
+ComPtr<ID3D11PixelShader> pixOnePs;
+ComPtr<ID3D11ComputeShader> pixCountCs;
+ComPtr<ID3D11Buffer> pixCounts, pixCountsStg;
+ComPtr<ID3D11UnorderedAccessView> pixCountsUav;
+unsigned pixDraws = 0, pixBad = 0, pixFixed[4] = {};
+std::unordered_map<ID3D11VertexShader*, std::array<double, 4>> pixBest;  // per shader: summed IoU per variant
+std::unordered_map<ID3D11VertexShader*, unsigned> pixCount;               // and its draws judged (the redraw covering 50+ px)
+bool pix_setup(UINT w, UINT h) {
+    if (pixOnePs)
+        return true;
+    for (int k = 0; k < 5; ++k) {
+        const D3D11_TEXTURE2D_DESC td = {w, h, 1, 1, DXGI_FORMAT_R8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
+                                         D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        if (FAILED(device->CreateTexture2D(&td, nullptr, &pixTex[k])) ||
+            FAILED(device->CreateRenderTargetView(pixTex[k].Get(), nullptr, &pixRtv[k])) ||
+            FAILED(device->CreateShaderResourceView(pixTex[k].Get(), nullptr, &pixSrv[k])))
+            return false;
+    }
+    static const char kPs[] = "float4 main(float4 p : SV_Position) : SV_Target { return 1; }";
+    static const char kCs[] = R"(
+Texture2D<float> R : register(t0);
+Texture2D<float> V0 : register(t1);
+Texture2D<float> V1 : register(t2);
+Texture2D<float> V2 : register(t3);
+Texture2D<float> V3 : register(t4);
+RWBuffer<uint> Counts : register(u0);
+[numthreads(16, 16, 1)] void main(uint3 id : SV_DispatchThreadID) {
+    uint w, h;
+    R.GetDimensions(w, h);
+    if (id.x >= w || id.y >= h) return;
+    bool r = R[id.xy] > 0.5;
+    bool v[4] = {V0[id.xy] > 0.5, V1[id.xy] > 0.5, V2[id.xy] > 0.5, V3[id.xy] > 0.5};
+    if (r) InterlockedAdd(Counts[0], 1);
+    [unroll] for (int k = 0; k < 4; ++k) {
+        if (v[k]) InterlockedAdd(Counts[1 + 2 * k], 1);
+        if (v[k] && r) InterlockedAdd(Counts[2 + 2 * k], 1);
+    }
+}
+)";
+    ComPtr<ID3DBlob> a, b, err;
+    const D3D11_BUFFER_DESC bd = {64, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, 0, 0};
+    const D3D11_BUFFER_DESC sd = {64, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+    ud.Format = DXGI_FORMAT_R32_UINT;
+    ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    ud.Buffer.NumElements = 16;
+    if (FAILED(D3DCompile(kPs, sizeof(kPs) - 1, "pix_one", nullptr, nullptr, "main", "ps_5_0", 0, 0, &a, &err)) ||
+        FAILED(D3DCompile(kCs, sizeof(kCs) - 1, "pix_count", nullptr, nullptr, "main", "cs_5_0", 0, 0, &b, &err)) ||
+        FAILED(device->CreatePixelShader(a->GetBufferPointer(), a->GetBufferSize(), nullptr, &pixOnePs)) ||
+        FAILED(device->CreateComputeShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &pixCountCs)) ||
+        FAILED(device->CreateBuffer(&bd, nullptr, &pixCounts)) || FAILED(device->CreateBuffer(&sd, nullptr, &pixCountsStg)) ||
+        FAILED(device->CreateUnorderedAccessView(pixCounts.Get(), &ud, &pixCountsUav))) {
+        pixOnePs.Reset();
+        return false;
+    }
+    return true;
+}
+void mvr_pixel_probe(ID3D11DeviceContext* context, const hooks::DrawCall& call, ID3D11VertexShader* gameVs) {
+    if (pixDraws >= 400 || !(call.entry == hooks::kDrawIndexedInstanced || call.entry == hooks::kDrawInstanced))
+        return;
+    ID3D11VertexShader* twin = mvr_twin(gameVs);
+    const UINT pw = static_cast<UINT>(pair_width()), ph = static_cast<UINT>(focusH);
+    if (!twin || !pw || !ph || !pix_setup(pw, ph + 8))
+        return;
+    ++pixDraws;
+    hooks::Bypass through;
+    simqvfr::StateGuard guard(context1.Get());
+    mvr_remap_update();
+    const UINT instN = std::min<UINT>(call.instances, 4);
+    const auto draw = [&] {
+        if (call.entry == hooks::kDrawIndexedInstanced)
+            context->DrawIndexedInstanced(call.count, instN, call.start, call.baseVertex, call.startInstance);
+        else
+            context->DrawInstanced(call.count, instN, call.start, call.startInstance);
+    };
+    const FLOAT zero[4] = {};
+    for (int k = 0; k < 5; ++k)
+        context1->ClearRenderTargetView(pixRtv[k].Get(), zero);
+    context->OMSetDepthStencilState(nullptr, 0);
+    context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+    context->PSSetShader(pixOnePs.Get(), nullptr, 0);
+    // the reference: the focus Views' redraw (the game's shader, its View buffers the focus views' in the room's phase)
+    {
+        ID3D11Buffer* vs[kSlots] = {};
+        UINT f[kSlots] = {}, n[kSlots] = {};
+        context1->VSGetConstantBuffers1(0, kSlots, vs, f, n);
+        ID3D11Buffer* tw[kSlots];
+        enter_room();
+        for (int i = 0; i < kSlots; ++i) {
+            tw[i] = vs[i];
+            if (vs[i])
+                if (ID3D11Buffer* t = twin_view(vs[i]))
+                    tw[i] = t;
+        }
+        leave_room();
+        context1->VSSetConstantBuffers1(0, kSlots, tw, f, n);
+        const D3D11_VIEWPORT vp = {0, 0, static_cast<float>(pw), static_cast<float>(ph), 0, 1};
+        const D3D11_RECT sc = {0, 0, static_cast<LONG>(pw), static_cast<LONG>(ph)};
+        context->RSSetViewports(1, &vp);
+        context->RSSetScissorRects(1, &sc);
+        ID3D11RenderTargetView* rt = pixRtv[0].Get();
+        context->OMSetRenderTargets(1, &rt, nullptr);
+        draw();
+        context1->VSSetConstantBuffers1(0, kSlots, vs, f, n);
+        release_buffers(vs, kSlots);
+    }
+    // MVR's, each variant: view 0 scissored away, view 1 into the scratch image
+    context->VSSetShader(twin, nullptr, 0);
+    for (int k = 0; k < 4; ++k) {
+        ID3D11Buffer* rcb = mvrVariantCb[k] ? mvrVariantCb[k].Get() : mvrRemapCb.Get();
+        context->VSSetConstantBuffers(13, 1, &rcb);
+        const D3D11_VIEWPORT two[2] = {{0, 0, static_cast<float>(2 * cutW + cutGap), static_cast<float>(cutH), 0, 1},
+                                       {0, 0, static_cast<float>(pw), static_cast<float>(ph), 0, 1}};
+        const D3D11_RECT sc[2] = {{0, 0, 0, 0}, {0, 0, static_cast<LONG>(pw), static_cast<LONG>(ph)}};
+        context->RSSetViewports(2, two);
+        context->RSSetScissorRects(2, sc);
+        ID3D11RenderTargetView* rt = pixRtv[1 + k].Get();
+        context->OMSetRenderTargets(1, &rt, nullptr);
+        simqvfr::nvapi::set_two_views(context, true);
+        draw();
+        simqvfr::nvapi::set_two_views(context, false);
+    }
+    ID3D11Buffer* noCb = nullptr;
+    context->VSSetConstantBuffers(13, 1, &noCb);
+    ID3D11RenderTargetView* noRt = nullptr;
+    context->OMSetRenderTargets(1, &noRt, nullptr);
+    // the coverage counted
+    const UINT clear[4] = {};
+    context1->ClearUnorderedAccessViewUint(pixCountsUav.Get(), clear);
+    ID3D11ShaderResourceView* in[5] = {pixSrv[0].Get(), pixSrv[1].Get(), pixSrv[2].Get(), pixSrv[3].Get(), pixSrv[4].Get()};
+    context1->CSSetShader(pixCountCs.Get(), nullptr, 0);
+    context1->CSSetShaderResources(0, 5, in);
+    ID3D11UnorderedAccessView* u = pixCountsUav.Get();
+    context1->CSSetUnorderedAccessViews(0, 1, &u, nullptr);
+    context1->Dispatch((pw + 15) / 16, (ph + 8 + 15) / 16, 1);
+    ID3D11ShaderResourceView* noSrv[5] = {};
+    context1->CSSetShaderResources(0, 5, noSrv);
+    ID3D11UnorderedAccessView* noU = nullptr;
+    context1->CSSetUnorderedAccessViews(0, 1, &noU, nullptr);
+    context1->CopyResource(pixCountsStg.Get(), pixCounts.Get());
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (FAILED(context1->Map(pixCountsStg.Get(), 0, D3D11_MAP_READ, 0, &m)))
+        return;
+    UINT c[16];
+    std::memcpy(c, m.pData, sizeof(c));
+    context1->Unmap(pixCountsStg.Get(), 0);
+    const double R = c[0];
+    double iou[4];
+    for (int k = 0; k < 4; ++k) {
+        const double V = c[1 + 2 * k], I = c[2 + 2 * k];
+        iou[k] = (R + V - I) > 0 ? I / (R + V - I) : 1.0;
+    }
+    if (R >= 50) {
+        auto& best = pixBest[gameVs];
+        for (int k = 0; k < 4; ++k)
+            best[k] += iou[k];
+        ++pixCount[gameVs];
+    }
+    const bool bad = R >= 50 && iou[0] < 0.85;
+    if (bad) {
+        ++pixBad;
+        int k = 0;
+        for (int j = 1; j < 4; ++j)
+            if (iou[j] > iou[k])
+                k = j;
+        if (iou[k] >= 0.85)
+            ++pixFixed[k];
+    }
+    if (bad || pixDraws <= 30) {
+        simqvfr::logf("acc api focus: MVR pixel probe %u%s: vs %p, draw %u x %u: the redraw covers %u px; MVR as designed IoU "
+                      "%.3f, eyes swapped %.3f, unsqueezed %.3f, both %.3f", pixDraws, bad ? " DIFFERS" : "",
+                      static_cast<void*>(gameVs), call.count, call.instances, c[0], iou[0], iou[1], iou[2], iou[3]);
+    }
+}
+// At the dump frame's end: each probed shader its best variant (or MVR off when none covers the redraw)
+void mvr_pixel_verdicts() {
+    if (pixBest.empty())
+        return;
+    unsigned changed[5] = {};
+    for (const auto& [vs, sum] : pixBest) {
+        int k = 0;
+        for (int j = 1; j < 4; ++j)
+            if (sum[j] > sum[k] + 1e-9)
+                k = j;
+        const double mean = sum[k] / std::max(1u, pixCount[vs]);
+        if (mean < 0.85) {  // no variant covers what the redraw does: MVR off for it (the room's redraw draws it)
+            mvrShunned.insert(vs);
+            ++changed[4];
+        } else if (k > 0) {
+            mvrVariant[vs] = k;
+            ++changed[k];
+        }
+    }
+    simqvfr::logf("acc api focus: MVR pixel probe: %u draws, %u differing from the redraw (%u fixed by eyes swapped, %u by "
+                  "unsqueezed, %u by both); shaders given a variant: swapped %u, unsqueezed %u, both %u, MVR off %u (of %zu)",
+                  pixDraws, pixBad, pixFixed[1], pixFixed[2], pixFixed[3], changed[1], changed[2], changed[3], changed[4],
+                  pixBest.size());
+    pixBest.clear();
+    pixCount.clear();
 }
 
 // ---- MVR stage 2: the room feeds the focus views ----
@@ -8902,9 +9145,12 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
             vs.Reset();
         }
         ID3D11VertexShader* twin = vs ? mvr_twin(vs.Get()) : nullptr;
+        ID3D11Buffer* variantCb = nullptr;
         if (twin && mvr_room_x() + pair_width() <= static_cast<int>(eyeBuffer[0]) &&
             focusH <= static_cast<int>(eyeBuffer[1])) {
             mvr_remap_update();
+            if (const auto v = mvrVariant.find(vs.Get()); v != mvrVariant.end() && v->second > 0 && mvrVariantCb[v->second])
+                variantCb = mvrVariantCb[v->second].Get();
             if (roomTargetsSerial != gbTargetsSerial) {  // the room: cleared once a frame per target, targets noted
                 roomTargetsSerial = gbTargetsSerial;
                 ID3D11RenderTargetView* rt[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
@@ -8927,7 +9173,7 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
             mvrRoomDirty = true;
             drawWasMvr = true;
             context->VSSetShader(twin, nullptr, 0);
-            ID3D11Buffer* rcb = mvrRemapCb.Get();
+            ID3D11Buffer* rcb = variantCb ? variantCb : mvrRemapCb.Get();
             context->VSSetConstantBuffers(13, 1, &rcb);
             simqvfr::nvapi::set_two_views(context, true);
             D3D11_VIEWPORT two[2] = {cv[0], cv[0]};
@@ -9461,7 +9707,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         ComPtr<ID3D11VertexShader> gvs;
         context->VSGetShader(&gvs, nullptr, nullptr);
         if (gvs)
-            mvr_raster_probe(context, call, gvs.Get());
+            mvr_pixel_probe(context, call, gvs.Get());
     }
     if (thisMvr) {  // drawn with its focus views: no redraw; the frame's bookkeeping as a redraw would have kept it
         const bool base = gbRtCount >= 3;
