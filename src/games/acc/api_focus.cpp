@@ -8028,6 +8028,45 @@ ComPtr<ID3D11Buffer> mvrRemapCb;
 std::unordered_map<ID3D11VertexShader*, ComPtr<ID3D11VertexShader>> mvrTwins;  // null: none can be made
 std::unordered_map<uint64_t, ComPtr<ID3D11VertexShader>> mvrTwinByCode;
 std::unordered_map<ID3D11VertexShader*, std::vector<uint8_t>> mvrTwinCode;  // the game shader's converted code
+struct TwinInfo {
+    uint32_t position = 0, right = 0, mask = 0, instance = 0, version = 0, outputs = 0;
+    int writes = 0;
+    bool clipDistance = false;
+    int nvStatus = 0;
+};
+std::unordered_map<ID3D11VertexShader*, TwinInfo> mvrTwinInfo;
+std::unordered_set<ID3D11VertexShader*> mvrShunned;  // shaders whose view 1 the raster probe found unzoomed
+TwinInfo twin_info(const simqvfr::dxbc::SecondView& sv, int nvStatus) {
+    TwinInfo t;
+    t.position = sv.positionRegister;
+    t.right = sv.rightRegister;
+    t.mask = sv.maskRegister;
+    t.instance = sv.instanceRegister;
+    t.writes = sv.positionWrites;
+    t.nvStatus = nvStatus;
+    if (sv.bytecode.size() > 64) {  // the program's version token and the output signature's element count
+        const uint8_t* d = sv.bytecode.data();
+        const uint32_t chunks = *reinterpret_cast<const uint32_t*>(d + 28);
+        for (uint32_t c = 0; c < chunks; ++c) {
+            const uint32_t off = *reinterpret_cast<const uint32_t*>(d + 32 + 4 * c);
+            if (off + 16 > sv.bytecode.size())
+                break;
+            const uint32_t cc = *reinterpret_cast<const uint32_t*>(d + off);
+            if (cc == 0x52444853u || cc == 0x58454853u)  // SHDR / SHEX
+                t.version = *reinterpret_cast<const uint32_t*>(d + off + 8);
+            if (cc == 0x4e47534fu) {  // OSGN
+                t.outputs = *reinterpret_cast<const uint32_t*>(d + off + 8);
+                const uint32_t n = t.outputs;
+                for (uint32_t k = 0; k < n && off + 8 + 8 + 24 * (k + 1) <= sv.bytecode.size(); ++k) {
+                    const uint8_t* e = d + off + 8 + 8 + 24 * k;
+                    const uint32_t sysValue = *reinterpret_cast<const uint32_t*>(e + 8);
+                    t.clipDistance = t.clipDistance || sysValue == 2;  // D3D_NAME_CLIP_DISTANCE
+                }
+            }
+        }
+    }
+    return t;
+}
 uint64_t mvrRemapFrame = ~0ull;
 unsigned long long mvrDraws = 0, mvrNoTwin = 0, mvrNoCode = 0, mvrRefused = 0, mvrTessellated = 0, mvrGeometry = 0;
 
@@ -8046,6 +8085,8 @@ bool mvr_ready() {
 
 // The twin of vertex shader `vs`, made at its first use from the code kept at its creation. Null: none.
 ID3D11VertexShader* mvr_twin(ID3D11VertexShader* vs) {
+    if (mvrShunned.count(vs))
+        return nullptr;
     if (const auto it = mvrTwins.find(vs); it != mvrTwins.end())
         return it->second.Get();
     ComPtr<ID3D11VertexShader>& slot = mvrTwins[vs];
@@ -8065,7 +8106,9 @@ ID3D11VertexShader* mvr_twin(ID3D11VertexShader* vs) {
         if (slot) {  // the converted code too (the probe)
             simqvfr::dxbc::SecondViewOptions o2;
             o2.remapByInstance = true;
-            mvrTwinCode[vs] = simqvfr::dxbc::add_second_view(code.data(), code.size(), o2).bytecode;
+            const simqvfr::dxbc::SecondView sv2 = simqvfr::dxbc::add_second_view(code.data(), code.size(), o2);
+            mvrTwinCode[vs] = sv2.bytecode;
+            mvrTwinInfo[vs] = twin_info(sv2, 0);
         }
         return slot.Get();
     }
@@ -8085,6 +8128,7 @@ ID3D11VertexShader* mvr_twin(ID3D11VertexShader* vs) {
     mvrTwinByCode[h] = twin;
     if (twin)
         mvrTwinCode[vs] = sv.bytecode;
+    mvrTwinInfo[vs] = twin_info(sv, status);
     slot = twin;
     return slot.Get();
 }
@@ -8219,6 +8263,155 @@ void mvr_probe(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     simqvfr::logf("acc api focus: MVR probe %u: shader %p (%zu B twin), draw %u x %u: worst error against its eye's remap %.4f "
                   "(the other eye's %.4f)%s", mvrProbeCount, static_cast<void*>(vs.Get()), bc.size(), call.count,
                   call.instances, worst, worstOther, sample.c_str());
+}
+
+// ---- MVR raster probe (Ctrl+Alt+D with MVR on) ----
+// Each MVR draw of the dump frame drawn once more through its NVAPI twin in two-view mode, with a pixel shader that
+// only records the bounds of its pixels in viewport 0 (the cut eyes) and viewport 1 (the room): where NVAPI actually
+// put view 1. A draw whose view 1 isn't zoomed (its room bounds as wide as its eye bounds squeezed, not ~5x) is named
+// with its shader (run 20:53: the roll cage and the RaceLogic timer appeared in the focus views unzoomed while every
+// twin's second position read back exact).
+ComPtr<ID3D11PixelShader> bboxPs;
+ComPtr<ID3D11Buffer> bboxBuf, bboxStaging;
+ComPtr<ID3D11UnorderedAccessView> bboxUav;
+ComPtr<ID3D11Buffer> bboxCb;
+unsigned bboxDraws = 0, bboxUnzoomed = 0;
+void mvr_raster_probe(ID3D11DeviceContext* context, const hooks::DrawCall& call, ID3D11VertexShader* gameVs) {
+    if (bboxDraws >= 600 || !(call.entry == hooks::kDrawIndexedInstanced || call.entry == hooks::kDrawInstanced))
+        return;
+    ID3D11VertexShader* twin = mvr_twin(gameVs);
+    if (!twin)
+        return;
+    if (!bboxPs) {
+        static const char kPs[] = R"(
+RWBuffer<uint> Bounds : register(u1);
+cbuffer P : register(b0) { uint4 Split; };
+void main(float4 pos : SV_Position) {
+    uint x = (uint)pos.x, y = (uint)pos.y, o = x >= Split.x ? 4 : 0;
+    InterlockedMin(Bounds[o + 0], x);
+    InterlockedMin(Bounds[o + 1], y);
+    InterlockedMin(Bounds[o + 2], 0xffffffffu - x);
+    InterlockedMin(Bounds[o + 3], 0xffffffffu - y);
+}
+)";
+        ComPtr<ID3DBlob> code, err;
+        const D3D11_BUFFER_DESC bd = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0, 0, 0};
+        const D3D11_BUFFER_DESC sd = {32, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+        const D3D11_BUFFER_DESC cd = {16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+        ud.Format = DXGI_FORMAT_R32_UINT;
+        ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+        ud.Buffer.NumElements = 8;
+        if (FAILED(D3DCompile(kPs, sizeof(kPs) - 1, "mvr_bbox", nullptr, nullptr, "main", "ps_5_0", 0, 0, &code, &err)) ||
+            FAILED(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &bboxPs)) ||
+            FAILED(device->CreateBuffer(&bd, nullptr, &bboxBuf)) || FAILED(device->CreateBuffer(&sd, nullptr, &bboxStaging)) ||
+            FAILED(device->CreateBuffer(&cd, nullptr, &bboxCb)) ||
+            FAILED(device->CreateUnorderedAccessView(bboxBuf.Get(), &ud, &bboxUav))) {
+            bboxPs.Reset();
+            return;
+        }
+    }
+    ++bboxDraws;
+    hooks::Bypass through;
+    simqvfr::StateGuard guard(context1.Get());
+    const UINT clear[4] = {0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
+    context1->ClearUnorderedAccessViewUint(bboxUav.Get(), clear);
+    const UINT split[4] = {static_cast<UINT>(mvr_room_x()), 0, 0, 0};
+    context1->UpdateSubresource(bboxCb.Get(), 0, nullptr, split, 0, 0);
+    // the draw's own state, as MVR drew it: twin, remap, two views, viewports; our pixel shader, no targets
+    mvr_remap_update();
+    context->VSSetShader(twin, nullptr, 0);
+    ID3D11Buffer* rcb = mvrRemapCb.Get();
+    context->VSSetConstantBuffers(13, 1, &rcb);
+    D3D11_VIEWPORT two[2] = {};
+    two[0].Width = static_cast<float>(2 * cutW + cutGap);
+    two[0].Height = static_cast<float>(cutH);
+    two[0].MaxDepth = 1;
+    two[1].TopLeftX = static_cast<float>(mvr_room_x());
+    two[1].Width = static_cast<float>(pair_width());
+    two[1].Height = static_cast<float>(focusH);
+    two[1].MaxDepth = 1;
+    context->RSSetViewports(2, two);
+    const D3D11_RECT sc[2] = {{0, 0, static_cast<LONG>(two[0].Width), static_cast<LONG>(two[0].Height)},
+                              {mvr_room_x(), 0, mvr_room_x() + pair_width(), focusH}};
+    context->RSSetScissorRects(2, sc);
+    context->PSSetShader(bboxPs.Get(), nullptr, 0);
+    ID3D11Buffer* pcb = bboxCb.Get();
+    context->PSSetConstantBuffers(0, 1, &pcb);
+    ID3D11UnorderedAccessView* uav = bboxUav.Get();
+    context1->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 1, 1, &uav, nullptr);
+    context->OMSetDepthStencilState(nullptr, 0);
+    const int nvOn = simqvfr::nvapi::set_two_views(context, true);
+    if (call.entry == hooks::kDrawIndexedInstanced)
+        context->DrawIndexedInstanced(call.count, call.instances, call.start, call.baseVertex, call.startInstance);
+    else
+        context->DrawInstanced(call.count, call.instances, call.start, call.startInstance);
+    simqvfr::nvapi::set_two_views(context, false);
+    ID3D11Buffer* noCb = nullptr;
+    context->VSSetConstantBuffers(13, 1, &noCb);
+    context1->CopyResource(bboxStaging.Get(), bboxBuf.Get());
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (FAILED(context1->Map(bboxStaging.Get(), 0, D3D11_MAP_READ, 0, &m)))
+        return;
+    UINT b[8];
+    std::memcpy(b, m.pData, sizeof(b));
+    context1->Unmap(bboxStaging.Get(), 0);
+    const bool has0 = b[0] != 0xffffffffu, has1 = b[4] != 0xffffffffu;
+    const double w0 = has0 ? (0xffffffffu - b[2]) - b[0] + 1.0 : 0, h0 = has0 ? (0xffffffffu - b[3]) - b[1] + 1.0 : 0;
+    const double w1 = has1 ? (0xffffffffu - b[6]) - b[4] + 1.0 : 0, h1 = has1 ? (0xffffffffu - b[7]) - b[5] + 1.0 : 0;
+    // a view 1 that's zoomed: wider or taller than its eye pixels (the box is ~5x); unzoomed: about the squeeze's 0.54
+    const bool unzoomed = has0 && has1 && w1 < 1.5 * w0 && h1 < 1.5 * h0 && w0 > 8 && h0 > 8;
+    bboxUnzoomed += unzoomed ? 1 : 0;
+    if (unzoomed) {  // that shader's draws go to the room's redraws from now on (the capture's fix, checked in the same run)
+        mvrTwins[gameVs].Reset();
+        mvrShunned.insert(gameVs);
+    }
+    {
+        static std::unordered_map<ID3D11VertexShader*, std::pair<unsigned, unsigned>> tally;  // zoomed, unzoomed
+        auto& t = tally[gameVs];
+        ++(unzoomed ? t.second : t.first);
+    }
+    {
+        D3D11_PRIMITIVE_TOPOLOGY topo{};
+        context->IAGetPrimitiveTopology(&topo);
+        const TwinInfo ti = mvrTwinInfo.count(gameVs) ? mvrTwinInfo[gameVs] : TwinInfo{};
+        ComPtr<ID3D11InputLayout> il;
+        context->IAGetInputLayout(&il);
+        simqvfr::logf("acc api focus: MVR raster probe %u%s: vs %p (twin: model %u.%u, %u outputs%s, position o%u in %d writes, "
+                      "right o%u, mask o%u, instance v%u, NVAPI create %d, two views %d), draw %u x %u from %u (instance %u), "
+                      "layout %p: eye pixels x %u..%u y %u..%u, room pixels %s%u..%u y %u..%u (topology %d)",
+                      bboxDraws, unzoomed ? " UNZOOMED" : "", static_cast<void*>(gameVs), (ti.version >> 4) & 0xf,
+                      ti.version & 0xf, ti.outputs, ti.clipDistance ? " with clip distances" : "", ti.position, ti.writes,
+                      ti.right, ti.mask, ti.instance, ti.nvStatus, nvOn, call.count, call.instances, call.start,
+                      call.startInstance, static_cast<void*>(il.Get()), has0 ? b[0] : 0, has0 ? 0xffffffffu - b[2] : 0,
+                      has0 ? b[1] : 0, has0 ? 0xffffffffu - b[3] : 0, has1 ? "x " : "none ", has1 ? b[4] : 0,
+                      has1 ? 0xffffffffu - b[6] : 0, has1 ? b[5] : 0, has1 ? 0xffffffffu - b[7] : 0, static_cast<int>(topo));
+        static unsigned dumped = 0;
+        if (unzoomed && dumped < 12) {  // the shader's code (local only), for the offline look
+            ++dumped;
+            std::vector<uint8_t> code;
+            {
+                std::lock_guard g2(shaderMutex);
+                if (const auto k = shaderCode.find(gameVs); k != shaderCode.end())
+                    code = k->second;
+            }
+            const std::wstring dir = std::wstring(simqvfr::log_directory()) + L"\\shaders";
+            CreateDirectoryW(dir.c_str(), nullptr);
+            wchar_t name[64];
+            swprintf(name, 64, L"\\unzoomed-%u.dxbc", bboxDraws);
+            if (FILE* f = _wfopen((dir + name).c_str(), L"wb")) {
+                fwrite(code.data(), 1, code.size(), f);
+                fclose(f);
+            }
+            if (const auto tc = mvrTwinCode.find(gameVs); tc != mvrTwinCode.end()) {
+                swprintf(name, 64, L"\\unzoomed-%u-twin.dxbc", bboxDraws);
+                if (FILE* f = _wfopen((dir + name).c_str(), L"wb")) {
+                    fwrite(tc->second.data(), 1, tc->second.size(), f);
+                    fclose(f);
+                }
+            }
+        }
+    }
 }
 
 // ---- MVR stage 2: the room feeds the focus views ----
@@ -9166,8 +9359,13 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     const bool pairPassDraw = call.instances >= 2 && gbDsv && (gbRtCount == 0 || gbRtCount >= 3);
     if (mvrActive && !pairPassDraw)
         room_to_twins();  // MVR's passes are over (for now): the focus views' work reads the twins from here
-    if (thisMvr && dumpNow)
+    if (thisMvr && dumpNow) {
         mvr_probe(context, call);
+        ComPtr<ID3D11VertexShader> gvs;
+        context->VSGetShader(&gvs, nullptr, nullptr);
+        if (gvs)
+            mvr_raster_probe(context, call, gvs.Get());
+    }
     if (thisMvr) {  // drawn with its focus views: no redraw; the frame's bookkeeping as a redraw would have kept it
         const bool base = gbRtCount >= 3;
         ++(base ? fs.base : fs.prepass);
@@ -10366,6 +10564,8 @@ void api_focus_frame_end() {
                           "with a geometry shader", mvrDraws, mvrDraws / std::max<double>(1, windowFrames),
                           mvrNoTwin, mvrNoCode, mvrRefused, mvrTessellated, mvrGeometry);
         mvrTessellated = mvrGeometry = 0;
+        if (bboxDraws)
+            simqvfr::logf("acc api focus: MVR raster probe: %u draws replayed, %u with view 1 unzoomed", bboxDraws, bboxUnzoomed);
         if (mvrOn || roomRedraws)
             simqvfr::logf("acc api focus: MVR's room: %llu prepass/base draws redrawn into it (no twin), %llu targets copied "
                           "into the twins, %llu depth copies, %llu inputs copied into it (%.1f / %.1f / %.1f / %.1f a frame)",
