@@ -16,9 +16,12 @@
 # 5. Prints the tags, assets, sizes and SHA-256s it would publish, then waits for "yes" typed in full. Only then: the
 #    tags pushed and the GitHub pre-releases made (gh). -DryRun stops before that and never signs (no SimplySign
 #    needed; -SignDryRun signs it anyway, to try the signing too).
+# Notes: the commits since the last nightly tag; the first nightly's are the nightly line's own (not in development).
+# -NotesFile <file.md> publishes a hand-written summary instead.
 param([string]$NgxSdk = '',
       [string]$FfxSdk = '',
       [string]$Branch = 'feature/mod-manager',
+      [string]$NotesFile = '',  # a hand-written summary, in place of the generated notes (Markdown)
       [string]$OutputDirectory = '',
       [switch]$DryRun,
       [switch]$SignDryRun,
@@ -106,7 +109,20 @@ $signatures = foreach ($rel in $ours) {
 
 # 4. Release notes and the mods changed since the last nightly.
 $range = if ($lastTag) { "$lastTag..$commit" } else { $commit }
-$log = @(Invoke-Git log --no-merges --format='- %s (%h)' $(if ($lastTag) { $range } else { @('-n', '40', $commit) }))
+# The first nightly (no tag yet): the nightly line's own commits, those development doesn't have (the mod manager
+# work), not development's history merged in.
+$base = ''
+if (-not $lastTag) {
+    foreach ($candidate in 'development', 'origin/development') {  # the local one first: it is what the nightly merged
+        $previousEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        git.exe -C $repo rev-parse --verify --quiet "$candidate^{commit}" *> $null
+        $found = $LASTEXITCODE -eq 0
+        $ErrorActionPreference = $previousEap
+        if ($found) { $base = $candidate; break }
+    }
+}
+$logRange = if ($lastTag) { $range } elseif ($base) { "$base..$commit" } else { @('-n', '40', $commit) }
+$log = @(Invoke-Git log --no-merges --format='- %s (%h)' $logRange)
 $modSources = @{
     scs    = @('src/games/scssoftware/')
     xplane = @('src/games/xplane/')
@@ -125,7 +141,12 @@ $modsChanged = foreach ($id in $modSources.Keys | Sort-Object) {
 $intro = "Signed nightly $version (commit $short) of the nightly line: mods, the SDK and the newest work, tested less " +
          'than a stable release. Nightly launchers offer it in Check for Updates; Settings > Release channel goes back ' +
          'to stable.'
-$notes = @($intro, '', $(if ($lastTag) { "Changes since $($lastTag):" } else { 'Changes (the last 40 commits):' })) + $log
+$heading = if ($lastTag) { "Changes since $($lastTag):" } elseif ($base) { 'Changes on the nightly line (not in development):' } else { 'Changes (the last 40 commits):' }
+$notes = @($intro, '', $heading) + $log
+if ($NotesFile) {  # the maintainer's own summary instead
+    if (-not (Test-Path -LiteralPath $NotesFile)) { throw "No notes file $NotesFile" }
+    $notes = @(Get-Content -LiteralPath $NotesFile -Encoding UTF8)
+}
 $notesFile = Join-Path $OutputDirectory 'release-notes.md'
 Set-Content -LiteralPath $notesFile -Value ($notes -join "`r`n") -Encoding UTF8
 
