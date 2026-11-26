@@ -226,6 +226,9 @@ void api_focus_set_layout(int width, int height, double boxX, double boxY);
 void api_focus_set_dlss(int focusScalePercent, int preset);
 // The focus views' leaf edges, percent of the way to the eyes' coarser cut: trees (instanced foliage), fences (the rest).
 void api_focus_set_leaf_edges(int trees, int fences);
+// How the last frame drew the focus views: 0 multi-view off, 1 NVIDIA's multi-view rendering, 2 Sim-QVFR's own
+// (instancing), 3 on but in passes of their own (the overlay's Fallback).
+int api_focus_multi_view_way();
 // R2 (docs/recon-acc.md): the periphery at `scale` (<= 1) of the size ACC was launched with, live: the eyes drawn into
 // their targets' corner up to ACC's DLSS, which upscales them to their output. 1: as launched.
 void api_focus_set_cut(double scale);

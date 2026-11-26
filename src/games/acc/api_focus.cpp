@@ -123,6 +123,9 @@ bool postPhase = false;                  // ACC's post chain's twins swapped in 
 bool roomPhase = false;
 int mvr_room_x();
 bool mvrOn = false;
+// The last frame's way, for the overlay's badge: 0 none (multi-view off), 1 NVIDIA's, 2 instancing (SMVR), 3 on but not
+// drawn (the focus views in passes of their own: the room didn't fit, or no twins).
+std::atomic<int> multiViewWay{0};
 bool mvrActive = false;   // this frame (taken from mvrOn at its start: Ctrl+Alt+M flips mvrOn)
 // Ctrl+Alt+D with MVR on (2026-11-26, the broken focus views of run 20:24): three frames after the dump, each with
 // one source of the focus views' prepass and base pass, the base pass's first target (room and twin) dumped:
@@ -11511,6 +11514,8 @@ void api_focus_set_cut(double scale) {
     wantCut = scale;
 }
 
+int api_focus_multi_view_way() { return multiViewWay.load(std::memory_order_relaxed); }
+
 void api_focus_set_leaf_edges(int trees, int fences) {
     std::lock_guard guard(mutex);
     trees = std::clamp(trees, 0, 200);
@@ -11971,7 +11976,8 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     c.gpuTimingEvery = GetPrivateProfileIntW(L"experiment", L"acc_api_gpu_timing", 8, ini);
     c.gpuGame = GetPrivateProfileIntW(L"experiment", L"acc_api_gpu_game", 0, ini) != 0;
     cutFogOn = GetPrivateProfileIntW(L"experiment", L"acc_cut_fog", 1, ini) != 0;
-    mvrOn = GetPrivateProfileIntW(L"experiment", L"acc_mvr", 0, ini) != 0;
+    // The player's switch ([quad] multi_view); [experiment] acc_mvr overrides it (development)
+    mvrOn = GetPrivateProfileIntW(L"experiment", L"acc_mvr", GetPrivateProfileIntW(L"quad", L"multi_view", 0, ini), ini) != 0;
     mvrForceSoftware = GetPrivateProfileIntW(L"experiment", L"acc_mvr_software", 0, ini) != 0;
     if (mvrOn)
         c.shaders = true;  // the vertex shaders' code kept at creation (their twins)
@@ -12074,6 +12080,12 @@ void api_focus_frame_end() {
         frameNoteSeq = seq;
         frameNoteLast = now;
         note_prepass_frame(fs.frame);
+    }
+    {  // the overlay's badge: how this frame drew the focus views (api_focus_multi_view_way)
+        static unsigned long long mvrDrawsSeen = 0;
+        const unsigned long long drawn = mvrDraws >= mvrDrawsSeen ? mvrDraws - mvrDrawsSeen : mvrDraws;
+        mvrDrawsSeen = mvrDraws;
+        multiViewWay.store(!mvrActive ? 0 : drawn ? (mvrInstancing ? 2 : 1) : 3, std::memory_order_relaxed);
     }
     if constexpr (simqvfr::kDevBuild) {  // a diagnostic hotkey: never in a player's build (dev_build.h)
         const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&

@@ -94,7 +94,9 @@ public:
             peripheryDlaa_ = dlaaMode != 0;
             periphery_dlaa_mode(dlaaMode);
             // R2's room (acc_room: 1 worked out from the layout at the session's start, 0 off, > 100 that percent)
-            roomSetting_ = static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_room", 0, ini));
+            // (the player's switch, [quad] multi_view, gives the room; [experiment] acc_room overrides it)
+            const int multiView = static_cast<int>(GetPrivateProfileIntW(L"quad", L"multi_view", 0, ini)) != 0 ? 1 : 0;
+            roomSetting_ = static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_room", multiView, ini));
             // Without ACC's DLSS the room comes from the layer: ACC offered more than the periphery's size
             // (qvfr_offer_scale), its eyes cut to the periphery's size in their corner to its final image.
             const int dlssSetting = acc_dlss_setting();
@@ -115,6 +117,18 @@ public:
     void qvfr_set_dlss(const simqvfr::DlssSettings& s) override {
         if (apiPath_)
             api_focus_set_dlss(s.focusScale, s.focusPreset);
+    }
+    // The overlay's badge: MVR, SMVR, or Fallback, as the last frame drew the focus views.
+    simqvfr::games::QvfrMultiView qvfr_multi_view() const override {
+        using simqvfr::games::QvfrMultiView;
+        if (!apiPath_)
+            return QvfrMultiView::none;
+        switch (api_focus_multi_view_way()) {
+            case 1: return QvfrMultiView::nvidia;
+            case 2: return QvfrMultiView::software;
+            case 3: return QvfrMultiView::fallback;
+            default: return QvfrMultiView::none;
+        }
     }
     void qvfr_set_leaf_edges(int trees, int fences) override {
         if (apiPath_)

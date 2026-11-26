@@ -307,6 +307,12 @@ void activate(Ctl id, int option) {
     case kOsdOn: app.s.osd.enabled = !app.s.osd.enabled; changed(); return;
     case kClockOn: app.s.clock.enabled = !app.s.clock.enabled; changed(); return;
     case kHotkeyFooter: app.s.hotkeyFooter = !app.s.hotkeyFooter; changed(); return;
+    case kMultiViewOn:
+        if (game_has(&games::GameFeatures::multiViewSwitch)) {
+            app.s.multiView = !app.s.multiView;
+            changed();
+        }
+        return;
     case kCpuIsolateMain: app.s.cpuIsolateMain = !app.s.cpuIsolateMain; changed(); return;
     case kUpdateCheck:
         app.s.updateCheck = !app.s.updateCheck;
@@ -572,6 +578,7 @@ bool space_control(Ctl id) {
     case kOsdOn:
     case kClockOn:
     case kHotkeyFooter:
+    case kMultiViewOn:
     case kCpuIsolateMain:
     case kUpdateCheck:
     case kCropOn:

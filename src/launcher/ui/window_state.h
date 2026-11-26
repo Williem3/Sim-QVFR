@@ -85,6 +85,8 @@ enum Ctl {
     kTextureMatch,
     // Leaf edges ([quad] leaf_edges_trees, leaf_edges_fences, Resolution pane; ACC).
     kLeafTrees, kLeafFences,
+    // Multi-view rendering's switch ([quad] multi_view, Rendering card; ACC).
+    kMultiViewOn,
     // Colour correction ([quad] color_correction and its values, the Picture tab's Color card).
     kGradeOn, kGradeExposure, kGradeBrightness, kGradeContrast, kGradeSaturation,
     // Night car lighting ([quad] car_light and its values, the Picture tab's Night cars card; LMU).

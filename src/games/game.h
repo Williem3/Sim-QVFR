@@ -55,6 +55,10 @@ struct GameFeatures {
     // Leaf edges ([quad] leaf_edges_trees, leaf_edges_fences, live; GameAdapter::qvfr_set_leaf_edges): the focus views'
     // alpha-tested edges (leaves, wires) cut at the periphery's coarser texture level, trees and fences apart (ACC).
     bool leafEdges = false;
+    // Multi-view rendering as the player's switch ([quad] multi_view, the next launch; off by default while experimental):
+    // the launcher's Rendering card offers it, the overlay's badge shows what each frame drew (ACC's API path). Not
+    // multiView (always on, the layer's layout: LMU).
+    bool multiViewSwitch = false;
 };
 
 // How the layer offers the game its QVFR views (GameAdapter::qvfr_eye_columns, qvfr_one_view_size, qvfr_separate_views,
