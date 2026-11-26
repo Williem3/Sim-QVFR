@@ -55,6 +55,10 @@ bool game_hidden(const std::wstring& hidden, const std::wstring& id) {
     return std::find(ids.begin(), ids.end(), lower) != ids.end();
 }
 
+bool rail_shows(bool shownByDefault, const std::wstring& hidden, const std::wstring& shown, const std::wstring& id) {
+    return shownByDefault ? !game_hidden(hidden, id) : game_hidden(shown, id);
+}
+
 std::wstring with_game_hidden(const std::wstring& hidden, const std::wstring& id, bool hide) {
     std::vector<std::wstring> ids = ids_of(hidden);
     const std::vector<std::wstring> one = ids_of(id);

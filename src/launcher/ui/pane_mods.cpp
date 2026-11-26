@@ -1408,6 +1408,18 @@ const Icon& mod_icon(const std::wstring& path) {
 
 }  // namespace
 
+bool mod_game_approved(const games::GameInfo& game) {
+    const games::ModGame* mg = games::mod_game(&game);
+    if (!mg)
+        return false;
+    ensure_read();
+    for (size_t i = 0; i < app.mods.size() && i < app.modStatus.size(); ++i)
+        if (_wcsicmp(app.mods[i].id.c_str(), mg->modId.c_str()) == 0 &&
+            _wcsicmp(app.mods[i].folder.c_str(), mg->folder.c_str()) == 0)
+            return app.mods[i].error.empty() && app.modStatus[i].offline.trust != mod_api::ModTrust::Refused;
+    return false;
+}
+
 bool mod_game_card(Card& card) {
     const games::GameInfo& game = games::launcher_game();
     const games::ModGame* mg = games::mod_game(&game);

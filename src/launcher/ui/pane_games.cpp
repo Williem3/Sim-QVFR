@@ -34,10 +34,14 @@ bool installed(const games::GameInfo& game) {
     return it == app.installed.end() || it->second;
 }
 
-// A game has a tab when it is installed and not hidden, or when the user gave it one (one Steam doesn't find, installed
-// elsewhere: its folder is chosen in Launch checks).
+// A tab by default: installed, or added by a mod the core takes (Sim-QVFR's own, an approved community mod, or one of
+// developer mode's): a game a mod brings may be one Steam doesn't list. An unapproved community mod's game: no tab.
+bool shown_by_default(const games::GameInfo& game) { return installed(game) || mod_game_approved(game); }
+
+// A game has a tab when it is shown by default and not hidden, or when the user gave it one (one Steam doesn't find,
+// installed elsewhere: its folder is chosen in Launch checks).
 bool game_shown(const games::GameInfo& game) {
-    return installed(game) ? !game_hidden(app.s.hiddenGames, games::wide_id(game)) : game_hidden(app.s.shownGames, games::wide_id(game));
+    return rail_shows(shown_by_default(game), app.s.hiddenGames, app.s.shownGames, games::wide_id(game));
 }
 
 int shown_game_count() {

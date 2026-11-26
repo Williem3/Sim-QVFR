@@ -12,6 +12,9 @@ namespace simqvfr::launcher {
 bool game_hidden(const std::wstring& hidden, const std::wstring& id);
 // The list with `id` hidden or shown, ids in the order given, no duplicates.
 std::wstring with_game_hidden(const std::wstring& hidden, const std::wstring& id, bool hide);
+// Whether game `id` has a tab in the rail: one shown by default (installed, or added by an approved mod) unless
+// [launcher] hidden_games lists it; any other only when [launcher] shown_games lists it.
+bool rail_shows(bool shownByDefault, const std::wstring& hidden, const std::wstring& shown, const std::wstring& id);
 
 // A colour as [launcher] color_<id> holds it: six hex digits, RRGGBB ("#" optional). False: not one.
 bool parse_color(const std::wstring& text, uint32_t& rgb);

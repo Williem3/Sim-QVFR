@@ -640,6 +640,11 @@ void session_history_checks() {
 }
 
 void game_tabs_checks() {
+    // The rail: a game shown by default (installed, or an approved mod's) unless hidden; any other only when shown.
+    check(rail_shows(true, L"", L"", L"idgame") && !rail_shows(true, L"idgame", L"", L"idgame") &&
+              !rail_shows(false, L"", L"", L"idgame") && rail_shows(false, L"", L"idgame", L"idgame") &&
+              !rail_shows(false, L"idgame", L"", L"idgame"),
+          "game tabs: an approved mod's game is in the rail unless hidden; an unapproved one only when shown");
     check(!game_hidden(L"", L"ace") && game_hidden(L"acc, xplane", L"xplane") && game_hidden(L"ACC", L"acc") &&
               !game_hidden(L"acc", L"ace"),
           "game tabs: the hidden list (commas, spaces, any case)");

@@ -773,6 +773,10 @@ void mods_refresh();
 // False (no card) for one of Sim-QVFR's own games.
 struct Card;
 bool mod_game_card(Card& card);
+// A game a mod adds whose mod the core takes (its offline verdict isn't refused): it gets a tab by default.
+bool mod_game_approved(const games::GameInfo& game);
+// A game with a tab unless hidden: installed, or mod_game_approved (pane_games.cpp).
+bool shown_by_default(const games::GameInfo& game);
 // The installed mods as the crash attribution knows them (crash_blame.h): read first if they weren't.
 std::vector<BlameMod> blame_mods();
 // app_actions.cpp: a finished launch's crash streak and attribution kept, once it settled (safe_mode.h, crash_blame.h);

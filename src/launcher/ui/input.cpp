@@ -345,8 +345,9 @@ void activate(Ctl id, int option) {
         const bool hide = game_shown(*all[option]);
         if (hide && shown_game_count() <= 1)
             return;  // the last tab stays
-        // An installed game is hidden by its listing in hidden_games; one Steam doesn't find is shown by shown_games.
-        if (installed(*all[option]))
+        // A game shown by default (installed, or an approved mod's) is hidden by its listing in hidden_games; any
+        // other is shown by shown_games.
+        if (shown_by_default(*all[option]))
             app.s.hiddenGames = with_game_hidden(app.s.hiddenGames, games::wide_id(*all[option]), hide);
         else
             app.s.shownGames = with_game_hidden(app.s.shownGames, games::wide_id(*all[option]), !hide);
