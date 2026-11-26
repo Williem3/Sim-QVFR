@@ -292,7 +292,8 @@ void Body::actions(const std::vector<ButtonSpec>& list) {
     if (draw_)
         for (size_t i = 0; i < list.size(); ++i) {
             button(list[i].id, rects[i], list[i].label, list[i].style, list[i].icon, list[i].option);
-            if (list[i].style == Btn::Secondary)  // its edge as popup_button's: the fill alone is too close to the card
+            // its edge as popup_button's: the fill alone is too close to the card (a clear hover draws its own)
+            if (list[i].style == Btn::Secondary && !(app.strongHover && pointer_in(rects[i])))
                 app.canvas.stroke(rects[i].inset(0.5f, 0.5f), col(app.c->control_border), 1, t::kRadiusControl);
             record(list[i].label, rects[i]);  // Find a setting finds a button (Report an issue…)
         }

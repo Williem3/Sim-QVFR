@@ -53,6 +53,24 @@ float button_width(const std::wstring& label, const t::TypeStyle& style) {
     return std::ceil(app.canvas.measure(label, style)) + 2 * t::kSpace4;
 }
 
+StrongHover::StrongHover() : was(app.strongHover) { app.strongHover = true; }
+StrongHover::~StrongHover() { app.strongHover = was; }
+
+bool strong_hover(const Rect& r, float radius, bool danger, Color& bg, Color& fg) {
+    if (!app.strongHover)
+        return false;
+    const uint32_t tone = danger ? app.c->danger : app.c->accent_fill;
+    bg = col(mix(app.c->control_bg, tone, app.dark ? 0.28f : 0.16f));
+    fg = col(danger ? app.c->danger : app.c->heading);
+    app.canvas.fill(r, bg, radius);
+    app.canvas.stroke(r.inset(0.75f, 0.75f), col(tone), 1.5f, radius);
+    return true;
+}
+
+Color link_colour(bool over) {
+    return col(over && app.strongHover ? mix(app.c->accent, app.dark ? 0xffffff : 0, 0.3f) : app.c->accent);
+}
+
 // A button; `icon`: a 16-box stroke path drawn before the label.
 void button(Ctl id, const Rect& r, const std::wstring& label, Btn style, const char* icon, int option) {
     const bool down = app.pressed == id && r.contains(app.mouseX, app.mouseY), over = pointer_in(r);
@@ -84,7 +102,19 @@ void button(Ctl id, const Rect& r, const std::wstring& label, Btn style, const c
         fg = col(app.c->danger);
         break;
     }
-    if (bg.alpha > 0)
+    // The Settings panel's clear hover (StrongHover): a primary button clearly lighter, any other an accent (danger: red)
+    // tint with its border and brighter text.
+    bool drawn = false;
+    if (app.strongHover && over && !down) {
+        if (style == Btn::Primary || style == Btn::Launch) {
+            bg = col(mix(style == Btn::Primary ? app.c->accent_fill : app.c->red, 0xffffff, 0.28f));
+        } else {
+            drawn = strong_hover(r, radius, style == Btn::Danger, bg, fg);
+            if (style == Btn::Tint)
+                fg = col(app.c->accent);
+        }
+    }
+    if (bg.alpha > 0 && !drawn)
         app.canvas.fill(r, bg, radius);
     const t::TypeStyle textStyle = style == Btn::Launch ? kPrimaryLabel : kButtonLabel;
     // A label wider than the button (a longer language in a fixed-width button) is cut; the hit keeps it whole.

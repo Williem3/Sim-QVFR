@@ -525,6 +525,9 @@ struct App {
     Rect sheetEditRect;
     bool sheetFocusField = false;
     bool drawingSheet = false;  // paint is drawing the sheet: its controls show hover
+    // The Settings panel and a mod's Details are being drawn: their buttons and links show a clear hover (controls.h
+    // StrongHover), not the launcher's usual slight one.
+    bool strongHover = false;
     // The labels drawn this frame (Find a setting), and the section being drawn (form.cpp).
     std::vector<DrawnLabel> drawnLabels;
     std::wstring drawingSection;

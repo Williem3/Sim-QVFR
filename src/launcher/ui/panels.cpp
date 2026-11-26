@@ -8,6 +8,8 @@
 
 #include <windows.h>
 
+#include <optional>
+
 #include "../../games/game.h"
 #include "controls.h"
 #include "window_state.h"
@@ -88,6 +90,10 @@ void close_panel() {
 void panel_overlay() {
     if (app.panel == PanelKind::None)
         return;
+    // The Settings panel (Settings, its Mods): buttons and links with a clear hover (controls.h StrongHover).
+    std::optional<StrongHover> clearHover;
+    if (app.panel == PanelKind::Settings)
+        clearHover.emplace();
     Canvas& cv = app.canvas;
     const float W = cv.width(), H = cv.height();
     cv.fill({0, 0, W, H}, {0, app.dark ? 0.55f : 0.32f});

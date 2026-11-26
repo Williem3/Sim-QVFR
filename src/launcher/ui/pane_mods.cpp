@@ -618,9 +618,12 @@ float small_button(Ctl id, float right, float y, const std::wstring& label, bool
     if (draw) {
         const Rect r{right - w, y - 2, w, 24};
         const bool over = pointer_in(r);
-        app.canvas.fill(r, col(over ? app.c->control_hover : app.c->control_bg), t::kRadiusControl);
-        app.canvas.stroke(r.inset(0.5f, 0.5f), col(app.c->control_border), 1, t::kRadiusControl);
-        app.canvas.text(label, t::kSubheadline, r, col(app.c->label), Align::Center);
+        Color bg = col(over ? app.c->control_hover : app.c->control_bg), fg = col(app.c->label);
+        if (!(over && strong_hover(r, t::kRadiusControl, false, bg, fg))) {
+            app.canvas.fill(r, bg, t::kRadiusControl);
+            app.canvas.stroke(r.inset(0.5f, 0.5f), col(app.c->control_border), 1, t::kRadiusControl);
+        }
+        app.canvas.text(label, t::kSubheadline, r, fg, Align::Center);
         app.hits.push_back({id, r, -1, {}, label});
         if (focused(id))
             focus_ring(r, t::kRadiusControl);
@@ -634,9 +637,10 @@ float link_text(Ctl id, float x, float y, float w, const std::wstring& text, boo
     const float tw = std::min(w, std::ceil(app.canvas.measure(shown, t::kCallout)));
     if (draw) {
         const Rect r{x, y, tw, 20};
-        app.canvas.text(shown, t::kCallout, r, col(app.c->accent));
-        if (pointer_in(r))
-            app.canvas.line(x, y + 17.5f, x + tw, y + 17.5f, col(app.c->accent), 1);
+        const bool over = pointer_in(r);
+        app.canvas.text(shown, t::kCallout, r, link_colour(over));
+        if (over)
+            app.canvas.line(x, y + 17.5f, x + tw, y + 17.5f, link_colour(over), 1);
         app.hits.push_back({id, r, -1, {}, text});
         if (focused(id))
             focus_ring(r.inset(-2, -1), t::kRadiusControl);
@@ -890,6 +894,7 @@ float details_content(size_t i, float x, float y, float w, bool draw) {
 void mod_details_overlay() {
     if (app.panel != PanelKind::Settings || app.modDetail < 0)
         return;
+    const StrongHover clearHover;  // its buttons and links show a clear hover
     const size_t i = static_cast<size_t>(app.modDetail);
     if (i >= app.mods.size() || i >= app.modStatus.size()) {
         app.modDetail = -1;
@@ -951,7 +956,8 @@ void mod_details_overlay() {
         bx -= bw + 8;
         const Rect r{bx, by, bw, t::kControlHeight};
         button(kModDetailSource, r, label, Btn::Secondary);
-        cv.stroke(r.inset(0.5f, 0.5f), col(app.c->control_border), 1, t::kRadiusControl);
+        if (!pointer_in(r))  // the clear hover draws its own edge
+            cv.stroke(r.inset(0.5f, 0.5f), col(app.c->control_border), 1, t::kRadiusControl);
     }
 }
 
@@ -1342,7 +1348,7 @@ float settings_pane(float x, float y, float w, bool draw) {
             const float bw = button_width(s.label) + (s.icon ? 24.0f : 0.0f);
             const Rect br{bx, by, bw, t::kControlHeight};
             button(s.id, br, s.label, s.style, s.icon);
-            if (s.style == Btn::Secondary)
+            if (s.style == Btn::Secondary && !pointer_in(br))  // the clear hover draws its own edge
                 app.canvas.stroke(br.inset(0.5f, 0.5f), col(app.c->control_border), 1, t::kRadiusControl);
             bx += bw + 6;
         }
