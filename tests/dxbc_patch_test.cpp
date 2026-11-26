@@ -526,6 +526,99 @@ void instanced_case(Gpu& g, const char* name, const std::vector<uint8_t>& origin
     check(again.bytecode.empty() && !again.error.empty(), what);
 }
 
+
+// add_eye_march: a light pass's march reads (computed positions) move to t20-22 and its ScreenPositionScaleBias to
+// cb12; its reads at its own pixel stay. Drawn on WARP with 1x1 textures of distinct values in each slot.
+void eye_march_case(Gpu& g) {
+    static const char kPs[] = R"(
+cbuffer V : register(b0) { float4 Pad[66]; float4 Spsb; };
+Texture2D D : register(t2); Texture2D A : register(t3); Texture2D B : register(t4);
+SamplerState S : register(s0);
+float4 main(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float own = D.SampleLevel(S, uv, 0).x;
+    float2 q = uv * Spsb.xy + Spsb.wz;
+    float sum = 0;
+    [unroll] for (int i = 1; i <= 4; ++i) sum += D.SampleLevel(S, q * (0.1 * i), 0).x;
+    return float4(own, sum, A.SampleLevel(S, q, 0).x, B.SampleLevel(S, uv, 0).x);
+}
+)";
+    static const char kVs[] = R"(
+struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+O main(uint id : SV_VertexID) { O o; float2 t = float2((id << 1) & 2, id & 2); o.uv = t; o.p = float4(t * float2(2, -2) + float2(-1, 1), 0, 1); return o; }
+)";
+    const std::vector<uint8_t> ps = compile(kPs, "ps_5_0"), vs = compile(kVs, "vs_5_0");
+    const dxbc::EyeMarch m = ps.empty() ? dxbc::EyeMarch{} : dxbc::add_eye_march(ps.data(), ps.size());
+    char what[200];
+    std::snprintf(what, sizeof(what), "eye march: converted (%d march reads, %d bias reads)%s%s", m.marchReads, m.biasReads,
+                  m.error.empty() ? "" : ": ", m.error.c_str());
+    check(!m.bytecode.empty() && m.marchReads == 5 && m.biasReads >= 1, what);
+    if (m.bytecode.empty())
+        return;
+    check(dxbc::checksum_ok(m.bytecode.data(), m.bytecode.size()), "eye march: the container's checksum");
+    ComPtr<ID3D11PixelShader> p;
+    ComPtr<ID3D11VertexShader> v;
+    if (FAILED(g.device->CreatePixelShader(m.bytecode.data(), m.bytecode.size(), nullptr, &p)) ||
+        FAILED(g.device->CreateVertexShader(vs.data(), vs.size(), nullptr, &v))) {
+        check(false, "eye march: created");
+        return;
+    }
+    // 1x1 textures: t2 0.25, t3 0.125, t4 0.0625 (the focus twins), t20 0.5, t21 0.75 (the eye's)
+    const float values[5] = {0.25f, 0.125f, 0.0625f, 0.5f, 0.75f};
+    ComPtr<ID3D11ShaderResourceView> srv[5];
+    for (int k = 0; k < 5; ++k) {
+        ComPtr<ID3D11Texture2D> t;
+        const D3D11_TEXTURE2D_DESC td = {1, 1, 1, 1, DXGI_FORMAT_R32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        const D3D11_SUBRESOURCE_DATA init = {&values[k], 4, 4};
+        g.device->CreateTexture2D(&td, &init, &t);
+        g.device->CreateShaderResourceView(t.Get(), nullptr, &srv[k]);
+    }
+    std::vector<float> cb(67 * 4, 0.0f);
+    cb[66 * 4 + 0] = 1, cb[66 * 4 + 1] = 1;  // the bias's scale (any: 1x1 textures)
+    ComPtr<ID3D11Buffer> cb0 = constant_buffer(g, cb.data(), static_cast<UINT>(cb.size() * 4)),
+                         cb12 = constant_buffer(g, cb.data(), static_cast<UINT>(cb.size() * 4));
+    ComPtr<ID3D11Texture2D> target, staging;
+    D3D11_TEXTURE2D_DESC td = {4, 4, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+    g.device->CreateTexture2D(&td, nullptr, &target);
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    g.device->CreateTexture2D(&td, nullptr, &staging);
+    ComPtr<ID3D11RenderTargetView> rtv;
+    g.device->CreateRenderTargetView(target.Get(), nullptr, &rtv);
+    ComPtr<ID3D11SamplerState> sampler;
+    D3D11_SAMPLER_DESC sd{};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    g.device->CreateSamplerState(&sd, &sampler);
+    const D3D11_VIEWPORT vp = {0, 0, 4, 4, 0, 1};
+    g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+    g.context->RSSetViewports(1, &vp);
+    g.context->IASetInputLayout(nullptr);
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.context->VSSetShader(v.Get(), nullptr, 0);
+    g.context->PSSetShader(p.Get(), nullptr, 0);
+    g.context->PSSetConstantBuffers(0, 1, cb0.GetAddressOf());
+    g.context->PSSetConstantBuffers(12, 1, cb12.GetAddressOf());
+    ID3D11ShaderResourceView* low[3] = {srv[0].Get(), srv[1].Get(), srv[2].Get()};
+    ID3D11ShaderResourceView* high[3] = {srv[3].Get(), srv[4].Get(), nullptr};
+    g.context->PSSetShaderResources(2, 3, low);
+    g.context->PSSetShaderResources(20, 3, high);
+    g.context->PSSetSamplers(0, 1, sampler.GetAddressOf());
+    g.context->Draw(3, 0);
+    g.context->CopyResource(staging.Get(), target.Get());
+    D3D11_MAPPED_SUBRESOURCE map{};
+    if (FAILED(g.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) {
+        check(false, "eye march: read back");
+        return;
+    }
+    float px[4];
+    std::memcpy(px, map.pData, 16);
+    g.context->Unmap(staging.Get(), 0);
+    std::snprintf(what, sizeof(what), "eye march: own pixel from t2 (%.4f), march from t20 (%.4f = 4 x 0.5), the hit's GBuffer "
+                  "from t21 (%.4f), own GBuffer from t4 (%.4f)", px[0], px[1], px[2], px[3]);
+    check(close(px[0], 0.25f) && close(px[1], 2.0f) && close(px[2], 0.75f) && close(px[3], 0.0625f), what);
+}
+
 // ACC's instanced stereo under Sim-QVFR's own multi-view: the game's eye = its instance & 1; each instance drawn twice
 // (view = SV_InstanceID & 1, the game's instance = SV_InstanceID >> 1); view 1 takes its eye's remap (cb13[eye]) and
 // viewport 1 + eye (each focus view its own viewport and scissor).
@@ -1602,6 +1695,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
 
     instanced_cases(g, plain, pixel);
     instanced_by_eye_case(g);
+    eye_march_case(g);
     mip_bias_cases(g);
     position_remap_cases(g);
     own_pixel_loads_cases(g);

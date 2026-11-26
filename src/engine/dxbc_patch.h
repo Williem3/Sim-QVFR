@@ -108,6 +108,24 @@ InstancedView add_instanced_view(const uint8_t* data, size_t size, const Instanc
 // declaration is added then). How: before the first instruction the bias goes into a new temp (ge and lt against the
 // rectangle, and-ed together, then a movc of the two biases); each sample's opcode becomes sample_b with that temp's x
 // as its last operand. Checked on a WARP device and on LMU's 133 scene pixel shaders (tests/dxbc_patch_test.cpp).
+// add_eye_march: UE's deferred light pixel shader ray-marches its contact shadows in screen space. For a focus view
+// drawn with the eye's View laid out around it, the march's reads (sample_l at a computed position from the depth and
+// GBuffer slots `from`) move to the slots `to`, where the caller binds the EYE's own textures, and its screen-position
+// bias (cb`cbFrom`[`cbRegister`], UE's ScreenPositionScaleBias) is read from cb`cbTo`, the eye's own View: the focus
+// pixel's contact shadows marched over the eye's whole depth, as the periphery's (ACC, 2026-11-26).
+struct EyeMarchOptions {
+    uint32_t from[3] = {2, 3, 4};
+    uint32_t to[3] = {20, 21, 22};
+    uint32_t cbFrom = 0, cbRegister = 66, cbTo = 12;
+};
+struct EyeMarch {
+    std::vector<uint8_t> bytecode;  // empty when not converted (`error` says why)
+    std::string error;
+    int marchReads = 0;  // sample_l reads moved to the eye's textures
+    int biasReads = 0;   // screen-position bias reads moved to the eye's View
+};
+EyeMarch add_eye_march(const uint8_t* data, size_t size, const EyeMarchOptions& options = {});
+
 struct FocusMipBiasOptions {
     uint32_t cbSlot = 13;  // (x0, y0, x1, y1), then (focus view's bias, eye view's bias, -, -)
 };

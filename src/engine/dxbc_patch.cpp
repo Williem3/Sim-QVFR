@@ -1170,6 +1170,126 @@ std::vector<int> read_into(const Op& src, uint32_t mask) {
 
 }  // namespace
 
+EyeMarch add_eye_march(const uint8_t* data, size_t size, const EyeMarchOptions& options) {
+    EyeMarch r;
+    std::vector<Chunk> chunks;
+    if (!read_chunks(data, size, chunks)) {
+        r.error = "not a DXBC container";
+        return r;
+    }
+    Chunk* program = nullptr;
+    for (Chunk& c : chunks)
+        if (c.fourcc == fourcc("SHDR") || c.fourcc == fourcc("SHEX"))
+            program = &c;
+    if (!program || program->data.size() < 8) {
+        r.error = "no SHDR/SHEX";
+        return r;
+    }
+    const auto* tokens = reinterpret_cast<const uint32_t*>(program->data.data());
+    const uint32_t version = tokens[0], length = tokens[1];
+    if ((version >> 16) != 0) {
+        r.error = "not a pixel shader";
+        return r;
+    }
+    if (size_t{length} * 4 > program->data.size() || length < 2) {
+        r.error = "program length";
+        return r;
+    }
+    const auto moved = [&](uint32_t slot) -> int {
+        for (int k = 0; k < 3; ++k)
+            if (options.from[k] == slot)
+                return k;
+        return -1;
+    };
+    // The first index token of the operand at `at` (past any extended operand tokens).
+    const auto index_at = [](const uint32_t* t, size_t at) {
+        size_t i = at + 1;
+        for (bool extended = (t[at] >> 31) != 0; extended; ++i)
+            extended = (t[i] >> 31) != 0;
+        return i;
+    };
+    // First pass: the declarations (the moved slots' own, none of the new slots taken), and what the march reads.
+    size_t lastCbDcl = 0, globalFlagsEnd = 2;
+    std::vector<std::pair<size_t, uint32_t>> resourceDcls;  // where, its length
+    std::vector<Op> ops;
+    for (size_t i = 2; i < length;) {
+        const uint32_t n = length_of(tokens + i, length - i);
+        if (n == 0 || i + n > length) {
+            r.error = "instruction walk";
+            return r;
+        }
+        const uint32_t op = opcode_of(tokens[i]);
+        if (op == kOpDclConstantBuffer) {
+            lastCbDcl = i + n;
+            if (n >= 3 && tokens[i + 2] == options.cbTo) {
+                r.error = "the eye View's constant buffer slot is in use";
+                return r;
+            }
+        } else if (op == kOpDclGlobalFlags) {
+            globalFlagsEnd = i + n;
+        } else if (op == kOpDclResource && n >= 3) {
+            for (int k = 0; k < 3; ++k)
+                if (tokens[i + 2] == options.to[k]) {
+                    r.error = "a resource slot for the eye's textures is in use";
+                    return r;
+                }
+            if (moved(tokens[i + 2]) >= 0)
+                resourceDcls.push_back({i, n});
+        } else if (op == kOpSampleL && operands_of(tokens + i, n, ops) && ops.size() >= 4) {
+            if (ops[1].o.type == kTemp && ops[2].o.type == kResource && ops[2].o.index0Immediate && moved(ops[2].o.index0) >= 0)
+                ++r.marchReads;
+        } else if (!is_declaration(op) && operands_of(tokens + i, n, ops)) {
+            for (const Op& o : ops)
+                if (o.o.type == kConstantBuffer && o.o.index0Immediate && o.o.index0 == options.cbFrom &&
+                    o.o.dims >= 2 && (o.o.index1Representation == 0) && o.o.index1 == options.cbRegister)
+                    ++r.biasReads;
+        }
+        i += n;
+    }
+    if (resourceDcls.size() != 3 || r.marchReads == 0 || r.biasReads == 0) {
+        r.error = r.marchReads == 0 ? "no march reads (sample_l at a computed position)" : r.biasReads == 0 ? "no screen-position bias read"
+                                                                                                         : "the moved resources undeclared";
+        return r;
+    }
+    // Second pass: copy; each moved slot's declaration repeated for its new slot, the eye View's buffer declared, the
+    // march's reads moved to the eye's textures, the screen-position bias read from the eye's View.
+    const size_t cbAt = lastCbDcl ? lastCbDcl : globalFlagsEnd;
+    const std::vector<uint32_t> cbDcl = {instruction(kOpDclConstantBuffer, 4),
+                                         operand(2, 1, swizzle(0, 1, 2, 3), kConstantBuffer, 2), options.cbTo,
+                                         options.cbRegister + 1};
+    std::vector<uint32_t> out(tokens, tokens + 2);
+    for (size_t i = 2; i < length;) {
+        if (i == cbAt)
+            out.insert(out.end(), cbDcl.begin(), cbDcl.end());
+        const uint32_t n = length_of(tokens + i, length - i);
+        const uint32_t op = opcode_of(tokens[i]);
+        const size_t start = out.size();
+        out.insert(out.end(), tokens + i, tokens + i + n);
+        if (op == kOpDclResource && n >= 3 && moved(tokens[i + 2]) >= 0) {
+            const int k = moved(tokens[i + 2]);
+            const size_t copy = out.size();
+            out.insert(out.end(), tokens + i, tokens + i + n);
+            out[copy + 2] = options.to[k];
+        } else if (op == kOpSampleL && operands_of(tokens + i, n, ops) && ops.size() >= 4 && ops[1].o.type == kTemp &&
+                   ops[2].o.type == kResource && ops[2].o.index0Immediate && moved(ops[2].o.index0) >= 0) {
+            out[start + index_at(tokens + i, ops[2].at)] = options.to[moved(ops[2].o.index0)];
+        } else if (!is_declaration(op) && operands_of(tokens + i, n, ops)) {
+            for (const Op& o : ops)
+                if (o.o.type == kConstantBuffer && o.o.index0Immediate && o.o.index0 == options.cbFrom && o.o.dims >= 2 &&
+                    o.o.index1Representation == 0 && o.o.index1 == options.cbRegister)
+                    out[start + index_at(tokens + i, o.at)] = options.cbTo;
+        }
+        i += n;
+    }
+    if (cbAt >= length)
+        out.insert(out.end(), cbDcl.begin(), cbDcl.end());
+    out[1] = static_cast<uint32_t>(out.size());
+    program->data.assign(reinterpret_cast<const uint8_t*>(out.data()),
+                         reinterpret_cast<const uint8_t*>(out.data()) + out.size() * 4);
+    r.bytecode = write_chunks(chunks);
+    return r;
+}
+
 OwnPixelLoads add_own_pixel_loads(const uint8_t* data, size_t size) {
     OwnPixelLoads r;
     std::vector<Chunk> chunks;

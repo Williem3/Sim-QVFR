@@ -91,6 +91,7 @@ struct ApiFocusConfig {
     bool dlaa = true;       // step 5, each focus view through DLAA at the scene's end (acc_api_focus_dlaa, with step 4)
     bool dlaaEvaluate = true;  // false: its inputs only, no NGX (checks on any GPU)
     bool tone = true;       // step 5b, the tone mapping pass drawn again per focus view (acc_api_focus_tone, with dlaa)
+    bool lightEyeMarch = true;   // ... and its contact shadows marched over the eye's own depth (add_eye_march)
     bool lightEyeLayout = true;  // the deferred directional light: the eye's View laid out (its contact shadows the eye's)
     bool maskEyeLayout = true;  // mask passes (shadow projection): the pixel shader gets the eye's View laid out around
                                 // the focus view (acc_api_focus_mask_eye)
@@ -179,7 +180,7 @@ struct ApiFocusTotals {
                        syntheses = 0, viewWrites = 0, gates = 0, gbufferGates = 0, twinTextures = 0, srvsSwapped = 0,
                        velocityReissued = 0, translucentReissued = 0, velocityGates = 0, censusRecords = 0,
                        censusWithRect = 0, eyeDrawsReissued = 0, eyeDispatchesReissued = 0, cbsRewritten = 0,
-                       lightGates = 0, screenRules = 0, fogTwins = 0, fogResamples = 0, dlaaRuns = 0, dlaaGates = 0, toneReissued = 0, toneCbsRewritten = 0, toneGates = 0, pastes = 0, maskDraws = 0, screenLights = 0, eyeLayoutViews = 0, traceDraws = 0, gazeSets = 0, boxMoves = 0, cutBufferKept = 0, cutRulesKept = 0, cutPairsMapped = 0;  // screenRules: screen-to-UV rules taken through the clip remap
+                       lightGates = 0, screenRules = 0, fogTwins = 0, fogResamples = 0, dlaaRuns = 0, dlaaGates = 0, toneReissued = 0, toneCbsRewritten = 0, toneGates = 0, pastes = 0, maskDraws = 0, screenLights = 0, eyeMarches = 0, eyeLayoutViews = 0, traceDraws = 0, gazeSets = 0, boxMoves = 0, cutBufferKept = 0, cutRulesKept = 0, cutPairsMapped = 0;  // screenRules: screen-to-UV rules taken through the clip remap
     int focusSize[2] = {0, 0};
     double lastComposeSame[2] = {0, 0};  // the last compose gate's share of equal texels per eye (0-1)
     double lastDlaaBlockAgree[2] = {0, 0};  // the last DLAA gate's block-mean agreement per eye (0-1)

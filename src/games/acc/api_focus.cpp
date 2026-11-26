@@ -3815,6 +3815,13 @@ std::unordered_map<ID3D11Buffer*, EyeLayoutView> eyeLayoutViews;
 bool depth_format(DXGI_FORMAT f);
 std::vector<float> eyeLayoutScratch;
 std::unordered_set<ID3D11Resource*> maskTextures;  // this frame's mask passes' targets (the shadow mask)
+// The deferred light's twin whose contact-shadow march reads the EYE's depth and GBuffer through the eye's own View
+// (dxbc::add_eye_march; 2026-11-26 dumps 5393/5761: inside the focus twin the march could not reach occluders outside
+// the box, the roof header over the dash, and crossed into the other focus view's depth). Null: none (code not kept,
+// or the patch refused).
+std::unordered_map<ID3D11PixelShader*, ComPtr<ID3D11PixelShader>> eyeMarchPs;
+unsigned eyeMarchLogged = 0;
+ID3D11PixelShader* eye_march_ps(ID3D11PixelShader* ps);
 uint64_t maskTexturesFrame = ~0ull;
 unsigned screenLightLogged = 0;
 
@@ -5204,6 +5211,27 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
         context1->PSSetConstantBuffers1(0, kSlots, psF, psFirst, psNum);
         context->PSSetShaderResources(0, kSrvSlots, srvTwin);
     }
+    // The deferred light's march over the eye's own depth and GBuffer (t20-22 the game's t2-4, cb12 the game's View)
+    ComPtr<ID3D11PixelShader> marchGamePs;
+    bool marching = false;
+    if (screenLight && bindRest && config.lightEyeMarch) {
+        context->PSGetShader(&marchGamePs, nullptr, nullptr);
+        ID3D11Buffer* view = nullptr;
+        for (int i = 0; i < kSlots && !view; ++i)
+            if (ps[i]) {
+                const auto sh = shadows.find(ps[i]);
+                if (sh != shadows.end() && looks_like_view(sh->second.floats))
+                    view = ps[i];
+            }
+        if (ID3D11PixelShader* twinPs = view ? eye_march_ps(marchGamePs.Get()) : nullptr) {
+            context->PSSetShader(twinPs, nullptr, 0);
+            context->PSSetConstantBuffers(12, 1, &view);
+            ID3D11ShaderResourceView* eyeTex[3] = {srvs[2], srvs[3], srvs[4]};
+            context->PSSetShaderResources(20, 3, eyeTex);
+            marching = true;
+            ++totals.eyeMarches;
+        }
+    }
     {
         std::string label;
         if (gpuTimer.sampling()) {
@@ -5224,6 +5252,13 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
                 break;
             default: context->DrawInstanced(call.count, call.instances, call.start, call.startInstance); break;
         }
+    }
+    if (marching) {
+        context->PSSetShader(marchGamePs.Get(), nullptr, 0);
+        ID3D11Buffer* none = nullptr;
+        context->PSSetConstantBuffers(12, 1, &none);
+        ID3D11ShaderResourceView* noTex[3] = {};
+        context->PSSetShaderResources(20, 3, noTex);
     }
     if (bindRest) {
         context->PSSetShaderResources(0, kSrvSlots, srvs);
@@ -6524,6 +6559,28 @@ void keep_shaders_of(ID3D11Device* dev) {
     shaderDevice = dev;
     simqvfr::logf("acc api focus: shader creation %s on the game's device (a vtable copy), for the pass disassemblies",
                   ok ? "kept" : "NOT kept");
+}
+
+ID3D11PixelShader* eye_march_ps(ID3D11PixelShader* ps) {
+    if (!ps)
+        return nullptr;
+    if (const auto it = eyeMarchPs.find(ps); it != eyeMarchPs.end())
+        return it->second.Get();
+    ComPtr<ID3D11PixelShader>& slot = eyeMarchPs[ps];
+    std::vector<uint8_t> code;
+    {
+        std::lock_guard guard(shaderMutex);
+        if (const auto k = shaderCode.find(ps); k != shaderCode.end())
+            code = k->second;
+    }
+    const simqvfr::dxbc::EyeMarch m = code.empty() ? simqvfr::dxbc::EyeMarch{} : simqvfr::dxbc::add_eye_march(code.data(), code.size());
+    if (!m.bytecode.empty() && originalCreatePs)
+        originalCreatePs(device.Get(), m.bytecode.data(), m.bytecode.size(), nullptr, reinterpret_cast<void**>(slot.GetAddressOf()));
+    if (eyeMarchLogged++ < 4)
+        simqvfr::logf("acc api focus: the deferred light's eye-march twin %s (%d march reads, %d bias reads%s%s)",
+                      slot ? "made" : "NOT made", m.marchReads, m.biasReads, m.error.empty() ? "" : ": ",
+                      code.empty() ? "its code not kept (made before the session)" : m.error.c_str());
+    return slot.Get();
 }
 
 struct MvrCensus {
@@ -11421,6 +11478,7 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     c.censusFrame = GetPrivateProfileIntW(L"experiment", L"acc_api_census_frame", 0, ini);
     c.maskEyeLayout = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_mask_eye", 1, ini) != 0;
     c.lightEyeLayout = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_light_eye", 1, ini) != 0;
+    c.lightEyeMarch = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_light_eye_march", 1, ini) != 0;
     c.traceInEye = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_trace_eye", 1, ini) != 0;
     c.traceUpscale = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_trace_upscale", 1, ini) != 0;
     c.traceHybrid = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_trace_hybrid", 1, ini) != 0;
