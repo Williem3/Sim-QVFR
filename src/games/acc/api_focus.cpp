@@ -8656,6 +8656,143 @@ RWBuffer<uint> Counts : register(u0);
     }
     return true;
 }
+// A differing draw's vertices for the offline analysis (2026-11-26: the base pass's focus colour held misplaced
+// geometry while the prepass depth matched the eye): its own shader's SV_Position streamed out with the cut's bindings
+// (what MVR remaps), with the focus Views (the redraw, known right), and the twin's view 1, plus every bound vertex
+// constant buffer both ways and the shader's code, in captures\mvrso-<frame>-<n>.bin. Read by the analysis script.
+unsigned mvrSoDumps = 0;
+void mvr_so_dump(ID3D11DeviceContext* context, const hooks::DrawCall& call, ID3D11VertexShader* gameVs, UINT instN,
+                 const double* iou) {
+    if (mvrSoDumps >= 48)
+        return;
+    std::vector<uint8_t> code, twinCode;
+    {
+        std::lock_guard guard(shaderMutex);
+        if (const auto k = shaderCode.find(gameVs); k != shaderCode.end())
+            code = k->second;
+    }
+    if (const auto k = mvrTwinCode.find(gameVs); k != mvrTwinCode.end())
+        twinCode = k->second;
+    const UINT verts = call.count * instN;
+    if (code.empty() || twinCode.empty() || !verts || verts > 300000)
+        return;
+    const UINT n = mvrSoDumps++;
+    ID3D11Buffer* cut[kSlots] = {};
+    UINT f[kSlots] = {}, num[kSlots] = {};
+    context1->VSGetConstantBuffers1(0, kSlots, cut, f, num);
+    ID3D11Buffer* tw[kSlots];
+    enter_room();
+    for (int i = 0; i < kSlots; ++i) {
+        tw[i] = cut[i];
+        if (cut[i])
+            if (ID3D11Buffer* t = twin_view(cut[i]))
+                tw[i] = t;
+    }
+    leave_room();
+    // positions: 0 the game's with the cut's buffers, 1 the game's with the focus Views', 2 the twin's view 1 (remap)
+    std::vector<float> pos[3];
+    const auto stream = [&](const std::vector<uint8_t>& bytes, const char* semantic, ID3D11Buffer* const* cbs, std::vector<float>& out) {
+        const D3D11_SO_DECLARATION_ENTRY decl[] = {{0, semantic, 0, 0, 4, 0}};
+        UINT stride = 16;
+        ComPtr<ID3D11VertexShader> vs;
+        ComPtr<ID3D11GeometryShader> so;
+        ComPtr<ID3D11Buffer> ob, stg;
+        const D3D11_BUFFER_DESC od = {stride * verts, D3D11_USAGE_DEFAULT, D3D11_BIND_STREAM_OUTPUT, 0, 0, 0};
+        const D3D11_BUFFER_DESC sd = {stride * verts, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+        if (FAILED(device->CreateVertexShader(bytes.data(), bytes.size(), nullptr, &vs)) ||
+            FAILED(device->CreateGeometryShaderWithStreamOutput(bytes.data(), bytes.size(), decl, 1, &stride, 1,
+                                                                D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &so)) ||
+            FAILED(device->CreateBuffer(&od, nullptr, &ob)) || FAILED(device->CreateBuffer(&sd, nullptr, &stg)))
+            return;
+        context->VSSetShader(vs.Get(), nullptr, 0);
+        context1->VSSetConstantBuffers1(0, kSlots, cbs, f, num);
+        ID3D11Buffer* rcb = mvrRemapCb.Get();
+        context->VSSetConstantBuffers(13, 1, &rcb);
+        context->GSSetShader(so.Get(), nullptr, 0);
+        const UINT zero = 0;
+        context->SOSetTargets(1, ob.GetAddressOf(), &zero);
+        if (call.entry == hooks::kDrawIndexedInstanced)
+            context->DrawIndexedInstanced(call.count, instN, call.start, call.baseVertex, call.startInstance);
+        else
+            context->DrawInstanced(call.count, instN, call.start, call.startInstance);
+        ID3D11Buffer* none = nullptr;
+        context->SOSetTargets(1, &none, &zero);
+        context->GSSetShader(nullptr, nullptr, 0);
+        context1->CopyResource(stg.Get(), ob.Get());
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (SUCCEEDED(context1->Map(stg.Get(), 0, D3D11_MAP_READ, 0, &m))) {
+            out.assign(static_cast<const float*>(m.pData), static_cast<const float*>(m.pData) + 4 * verts);
+            context1->Unmap(stg.Get(), 0);
+        }
+    };
+    stream(code, "SV_POSITION", cut, pos[0]);
+    stream(code, "SV_POSITION", tw, pos[1]);
+    stream(twinCode, simqvfr::dxbc::kRightSemantic, cut, pos[2]);
+    context1->VSSetConstantBuffers1(0, kSlots, cut, f, num);
+    // the buffers' contents (cut, then the focus Views'), each as slot, first, count, bytes, data
+    const auto read_cb = [&](ID3D11Buffer* b, std::vector<uint8_t>& out) {
+        out.clear();
+        if (!b)
+            return;
+        D3D11_BUFFER_DESC d{};
+        b->GetDesc(&d);
+        const D3D11_BUFFER_DESC sd = {d.ByteWidth, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+        ComPtr<ID3D11Buffer> s;
+        if (FAILED(device->CreateBuffer(&sd, nullptr, &s)))
+            return;
+        context1->CopyResource(s.Get(), b);
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (SUCCEEDED(context1->Map(s.Get(), 0, D3D11_MAP_READ, 0, &m))) {
+            out.assign(static_cast<const uint8_t*>(m.pData), static_cast<const uint8_t*>(m.pData) + d.ByteWidth);
+            context1->Unmap(s.Get(), 0);
+        }
+    };
+    const std::wstring path = captures_path(L"mvrso-" + std::to_wstring(dumpFrame) + L"-" + std::to_wstring(n) + L".bin");
+    FILE* file = nullptr;
+    if (!_wfopen_s(&file, path.c_str(), L"wb") && file) {
+
+        const uint32_t head[12] = {0x4f53564du, 1u, verts, call.count, instN, call.instances, static_cast<uint32_t>(call.entry),
+                                   static_cast<uint32_t>(code.size()), static_cast<uint32_t>(twinCode.size()),
+                                   static_cast<uint32_t>(kSlots), gbRtCount >= 3 ? 1u : 0u, 0u};
+        std::fwrite(head, sizeof(head), 1, file);
+        float iouf[4];
+        for (int k = 0; k < 4; ++k)
+            iouf[k] = static_cast<float>(iou[k]);
+        std::fwrite(iouf, sizeof(iouf), 1, file);
+        // the layout the remap was made for: cut eye, focus, room, the remaps (left, right)
+        const float layout[8] = {static_cast<float>(cutW), static_cast<float>(cutH), static_cast<float>(cutGap),
+                                 static_cast<float>(focusW), static_cast<float>(focusH), static_cast<float>(mvr_room_x()),
+                                 static_cast<float>(pair_width()), 0.0f};
+        std::fwrite(layout, sizeof(layout), 1, file);
+
+        std::vector<uint8_t> remap;
+        read_cb(mvrRemapCb.Get(), remap);
+        remap.resize(32);
+        std::fwrite(remap.data(), 1, 32, file);
+        std::fwrite(code.data(), 1, code.size(), file);
+        std::fwrite(twinCode.data(), 1, twinCode.size(), file);
+        for (int k = 0; k < 3; ++k) {
+            const uint32_t c = static_cast<uint32_t>(pos[k].size());
+            std::fwrite(&c, 4, 1, file);
+            std::fwrite(pos[k].data(), 4, pos[k].size(), file);
+        }
+        std::vector<uint8_t> data;
+        for (int set = 0; set < 2; ++set)
+            for (int i = 0; i < kSlots; ++i) {
+                ID3D11Buffer* b = set ? tw[i] : cut[i];
+                read_cb(b, data);
+                const uint32_t rec[5] = {static_cast<uint32_t>(set), static_cast<uint32_t>(i), f[i], num[i],
+                                         static_cast<uint32_t>(data.size())};
+                std::fwrite(rec, sizeof(rec), 1, file);
+                std::fwrite(data.data(), 1, data.size(), file);
+            }
+        std::fclose(file);
+        simqvfr::logf("acc api focus: MVR vertex dump %u: %u vertices, positions %zu/%zu/%zu, in %ls", n, verts,
+                      pos[0].size() / 4, pos[1].size() / 4, pos[2].size() / 4, path.c_str());
+    }
+    release_buffers(cut, kSlots);
+}
+
 void mvr_pixel_probe(ID3D11DeviceContext* context, const hooks::DrawCall& call, ID3D11VertexShader* gameVs) {
     if (pixDraws >= 400 || !(call.entry == hooks::kDrawIndexedInstanced || call.entry == hooks::kDrawInstanced))
         return;
@@ -8758,6 +8895,8 @@ void mvr_pixel_probe(ID3D11DeviceContext* context, const hooks::DrawCall& call, 
         ++pixCount[gameVs];
     }
     const bool bad = R >= 50 && iou[0] < 0.85;
+    if (bad || (R >= 50 && pixDraws % 16 == 0))  // the differing draws, and a few matching ones as the control
+        mvr_so_dump(context, call, gameVs, instN, iou);
     if (bad) {
         ++pixBad;
         int k = 0;
