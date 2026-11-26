@@ -7301,6 +7301,16 @@ void new_frame_if_needed() {
     {
         const uint64_t seq = periphery_dlaa_sequence();
         accDlssRunning = seq != accEvalSeen;
+        // A session launched without ACC's DLSS (the room offered by the layer) in which the player turned it on: its
+        // targets follow DLSS's render size now, not the room the layer offered (2026-11-26: the cut went to 0x0 and the
+        // focus views vanished). The room and the cut off for the rest of the session: the focus views drawn again as
+        // without a room; MVR back when ACC is launched with the setting it runs.
+        if (roomNoDlss && accDlssRunning) {
+            roomNoDlss = false;
+            roomScale = 1;
+            simqvfr::log_line("acc api focus: ACC's DLSS turned on in a session launched without it: the room and the cut "
+                              "off until ACC is restarted (MVR needs the room)");
+        }
         accEvalSeen = seq;
         accEyeSeen[0] = periphery_dlaa_eye_sequence(0);
         accEyeSeen[1] = periphery_dlaa_eye_sequence(1);
