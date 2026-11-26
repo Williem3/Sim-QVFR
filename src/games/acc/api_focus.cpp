@@ -3707,6 +3707,107 @@ void swap_light_grid(ID3D11ShaderResourceView* const* srvs, ID3D11ShaderResource
             if (ID3D11ShaderResourceView* t = focus_grid_srv(srvs[i], e, drawGrid))
                 out[i] = t;
 }
+// The two-eye draws (UE's instanced stereo: the translucency, lit forward) bind both eyes' ForwardLightData and grids;
+// only their Views were made the focus views' (2026-11-26: the grandstand glass, translucent, black and changing in the
+// focus views alone, whatever the reflections' mode). Each parameter buffer holding a grid gets the focus views' grid
+// (both eyes' focus views are the same size) and each eye's grid buffer the focus grid made from it.
+struct PairGridCb {
+    ComPtr<ID3D11Buffer> buffer;
+    uint64_t generation = ~0ull;
+    bool grid = false;  // the buffer holds a grid (else the game's stays)
+    LightGrid g;
+};
+std::unordered_map<ID3D11Buffer*, PairGridCb> pairGridCbs;
+bool pairGridOn = true;  // Ctrl+Alt+Y (development builds): off for the A/B
+unsigned long long pairGridSwaps = 0;
+unsigned pairGridLogged = 0;
+// The focus views' copy of parameter buffer `b` when it holds a light grid (its grid in `g`), else `b`.
+ID3D11Buffer* pair_grid_cb(ID3D11Buffer* b, LightGrid* g) {
+    if (!pairGridOn || cutPhase || !b)
+        return b;
+    const auto sh = shadows.find(b);
+    if (sh == shadows.end())
+        return b;
+    PairGridCb& t = pairGridCbs[b];
+    if (t.generation != sh->second.generation) {
+        t.generation = sh->second.generation;
+        std::vector<float> f = sh->second.floats;
+        t.grid = patch_light_grid(sh->second.floats, f, 0, t.g);
+        if (t.grid) {
+            const UINT bytes = static_cast<UINT>(f.size() * 4);
+            D3D11_BUFFER_DESC have{};
+            if (t.buffer)
+                t.buffer->GetDesc(&have);
+            if (!t.buffer || have.ByteWidth != bytes) {
+                t.buffer.Reset();
+                const D3D11_BUFFER_DESC d = {bytes, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+                if (FAILED(device->CreateBuffer(&d, nullptr, &t.buffer)))
+                    t.grid = false;
+            }
+            if (t.buffer)
+                context1->UpdateSubresource(t.buffer.Get(), 0, nullptr, f.data(), 0, 0);
+        }
+    }
+    if (!t.grid || !t.buffer)
+        return b;
+    if (g)
+        *g = t.g;
+    return t.buffer.Get();
+}
+int pairGridSlot = -1;  // the slot the last two-eye draw's grid parameters were in (logged)
+void pair_light_grid(ID3D11Buffer* const* game, ID3D11Buffer** out, int nCb, ID3D11ShaderResourceView* const* srvs,
+                     ID3D11ShaderResourceView** srvOut, int nSrv) {
+    if (!pairGridOn || cutPhase)
+        return;
+    LightGrid found;
+    {  // slots 8-13 (the batched draws bind them from the game's context: stage_cbs swaps them by pair_grid_cb)
+        ID3D11Buffer* rest[6] = {};
+        context1->PSGetConstantBuffers(8, 6, rest);
+        for (int i = 0; i < 6; ++i)
+            if (rest[i]) {
+                LightGrid g;
+                if (pair_grid_cb(rest[i], &g) != rest[i]) {
+                    found = g;
+                    pairGridSlot = 8 + i;
+                }
+                rest[i]->Release();
+            }
+    }
+    for (int i = 0; i < nCb; ++i) {
+        if (!game[i] || out[i] != game[i])  // (a View already twinned)
+            continue;
+        LightGrid g;
+        if (ID3D11Buffer* t = pair_grid_cb(game[i], &g); t != game[i]) {
+            out[i] = t;
+            found = g;
+            pairGridSlot = i;
+        }
+    }
+    if (!found.found)
+        return;
+    int swapped = 0;
+    for (int i = 0; i < nSrv; ++i) {
+        if (!srvs[i] || srvOut[i] != srvs[i])
+            continue;
+        ComPtr<ID3D11Resource> r;
+        srvs[i]->GetResource(&r);
+        for (int e = 0; e < 2; ++e)
+            if (focusGrids[e].count(r.Get()))  // this eye's grid, as its per-eye passes bound it
+                if (ID3D11ShaderResourceView* t = focus_grid_srv(srvs[i], e, found)) {
+                    srvOut[i] = t;
+                    ++swapped;
+                    break;
+                }
+    }
+    pairGridSwaps += swapped;
+    if (pairGridLogged < 3) {
+        ++pairGridLogged;
+        simqvfr::logf("acc api focus: a two-eye draw binding a light grid (%ux%u, cells of %u px; parameters in b%d): the "
+                      "focus views' %ux%u, %d grid buffer%s given the focus grid", found.eye[0], found.eye[1],
+                      1u << found.shift, pairGridSlot, found.focus[0], found.focus[1], swapped, swapped == 1 ? "" : "s");
+    }
+}
+
 std::unordered_map<uint64_t, RewriteOps> rewriteCache;
 // The rewritten buffers themselves, by content: one already holding it is bound again, nothing uploaded.
 struct PooledCb {
@@ -8208,7 +8309,7 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
         ID3D11Buffer* out[kBatchCbs] = {};
         UINT firsts[kBatchCbs] = {}, nums[kBatchCbs] = {};
         for (int i = 0; i < kBatchCbs; ++i) {
-            ID3D11Buffer* b = i < kSlots ? first8[i] : rest[i];
+            ID3D11Buffer* b = i < kSlots ? first8[i] : pixel ? pair_grid_cb(rest[i], nullptr) : rest[i];
             firsts[i] = i < kSlots ? f8[i] : restFirst[i];
             nums[i] = i < kSlots ? n8[i] : restNum[i];
             if (!nums[i] && b)
@@ -11229,6 +11330,8 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
                     ++srvSwapped;
                 }
         }
+        if (!intoRoom)  // the forward-lit draws' light grids (the translucency)
+            pair_light_grid(ps, psTwin, kSlots, srvs, srvTwin, kSrvSlots);
     }
     D3D11_VIEWPORT oldVp[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
     UINT nVp = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
@@ -12080,6 +12183,20 @@ void api_focus_frame_end() {
                 std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
             }
             tDown = held;
+        }
+        {  // Ctrl+Alt+Y: the two-eye draws' light grids made the focus views' (pairGridOn) on / off
+            static bool yDown = false;
+            const bool held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
+                              (GetAsyncKeyState('Y') & 0x8000);
+            if (held && !yDown) {
+                pairGridOn = !pairGridOn;
+                simqvfr::logf("acc api focus: switch Y (frame %llu): the two-eye draws' light grids the focus views': %s "
+                              "(%llu grid buffers given so far)", static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)),
+                              pairGridOn ? "ON" : "off", pairGridSwaps);
+                const int tone = pairGridOn ? 1320 : 440;
+                std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
+            }
+            yDown = held;
         }
         {  // Ctrl+Alt+M: NVIDIA's multi-view rendering on / off (from the next frame): the focus views' A/B
             static bool mDown = false;
