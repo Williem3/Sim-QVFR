@@ -231,7 +231,8 @@ can try it with the demo's own zip.
   repository (mod.json `"issues"`: `repo`, default your source's; `template`, your form; `fields`, your form's ids for
   ours), its fields filled in, and saves the logs as a zip for the player to drag in. Copy
   `templates/.github/ISSUE_TEMPLATE/sqvfr-report.yml` into your repository's `.github/ISSUE_TEMPLATE/` and set
-  `"issues": { "template": "sqvfr-report.yml" }`; without a form, the issue's body is filled in instead. A crash the
+  `"issues": { "template": "sqvfr-report.yml" }` (the form must be on your default branch: the launcher checks, and
+falls back to a plain issue); without a form, the issue's body is filled in instead. A crash the
   launcher finds in Sim-QVFR's own core goes to Sim-QVFR, and the player is told why.
 - Online play with any mod is at the player's own risk: anti-cheats may act on any tool in the game's process. Say so
   on your mod's page.

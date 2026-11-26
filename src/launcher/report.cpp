@@ -1144,6 +1144,20 @@ std::vector<IssueField> mod_issue_fields(const IssueReport& r, const ModIssueTar
     return out;
 }
 
+std::wstring issue_form_api_path(const std::wstring& repo, const std::string& form) {
+    const std::string path = "/repos/" + utf8(repo) + "/contents/.github/ISSUE_TEMPLATE/" + url_encode(std::wstring(form.begin(), form.end()));
+    return std::wstring(path.begin(), path.end());
+}
+
+bool issue_form_found(bool fetched, const std::string& body) {
+    if (!fetched)
+        return false;
+    json::Value root;
+    return json::parse(body, root) && root.type == json::Value::Type::Object && root.string_at("type") == "file";
+}
+
+std::string usable_issue_form(const std::string& form, bool found) { return found ? form : std::string(); }
+
 std::string mod_issue_url(const IssueReport& r, const ModIssueTarget& t, size_t max) {
     const std::wstring title = issue_title(r);
     std::vector<IssueField> fields = mod_issue_fields(r, t);

@@ -1204,6 +1204,23 @@ void mod_layout_checks() {
     const std::string longPlain = mod_issue_url(r, t, 2000);
     check(longPlain.size() <= 2000, "report: a long plain issue fits too");
 
+    // The author's form, checked before a link names it: there, its link; missing or not checkable, the plain issue.
+    check(issue_form_api_path(L"oxhype/ams2-qvfr", "sqvfr-report.yml") ==
+              L"/repos/oxhype/ams2-qvfr/contents/.github/ISSUE_TEMPLATE/sqvfr-report.yml",
+          "report: the form's place on the repository's default branch");
+    check(issue_form_found(true, R"({"type":"file","name":"sqvfr-report.yml"})") &&
+              !issue_form_found(false, R"({"message":"Not Found"})") && !issue_form_found(true, R"({"type":"dir"})") &&
+              !issue_form_found(true, "not json") && !issue_form_found(false, ""),
+          "report: the form found only when GitHub answers with its file");
+    r.description = L"The focus view flickers";
+    t.form = usable_issue_form("sqvfr-report.yml", true);
+    check(mod_issue_url(r, t).find("template=sqvfr-report.yml") != std::string::npos,
+          "report: a form that is there: the link names it");
+    t.form = usable_issue_form("sqvfr-report.yml", false);
+    const std::string fallback = mod_issue_url(r, t);
+    check(t.form.empty() && fallback.find("template=") == std::string::npos && fallback.find("&body=") != std::string::npos,
+          "report: a form that isn't there (or no answer): the plain issue, every field in its body");
+
     // The last crash's owner, kept for the routing.
     const fs::path dir = fs::temp_directory_path() / L"sim-qvfr-layout-test";
     std::error_code ec;

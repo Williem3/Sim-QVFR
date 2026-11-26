@@ -190,6 +190,14 @@ struct ModIssueTarget {
     std::wstring modId, modName, modVersion, game;
     std::wstring source;  // its source page (ModderNoRepo opens it)
 };
+// Whether the author's form is there before a link names it (GitHub opens its own new-issue page for a form the
+// repository's default branch hasn't): the contents API path of .github/ISSUE_TEMPLATE/<form> on `repo`; whether
+// that answer (`fetched`: GitHub answered 200) is the form's file; the form to name: `form` when it is there, else
+// none (a plain issue, every field in its body), also when the check couldn't be made.
+std::wstring issue_form_api_path(const std::wstring& repo, const std::string& form);
+bool issue_form_found(bool fetched, const std::string& body);
+std::string usable_issue_form(const std::string& form, bool found);
+
 // Our keys' values for the report (each key once, in kModIssueKeys' order), under the target's field ids.
 std::vector<IssueField> mod_issue_fields(const IssueReport& report, const ModIssueTarget& target);
 // The new-issue link on the author's repository: their form with its fields prefilled, or (no form) a plain issue

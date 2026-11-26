@@ -54,6 +54,7 @@ bool skipped_release(const std::wstring& tag, const std::wstring& skip);
 
 // GETs the releases JSON (WinHTTP). False with `error` set on failure.
 // `path`: another page of the same repository's releases (the mods' updates read more of them).
-bool fetch_releases(std::string& body, std::wstring& error, const wchar_t* path = kReleasesApiPath);
+// `timeoutMs`: each step's (resolving, connecting, sending, receiving).
+bool fetch_releases(std::string& body, std::wstring& error, const wchar_t* path = kReleasesApiPath, int timeoutMs = 5000);
 
 }  // namespace simqvfr::launcher

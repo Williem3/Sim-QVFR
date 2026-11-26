@@ -149,7 +149,7 @@ bool newest_release(const std::string& text, Release& release, Channel channel) 
     return true;
 }
 
-bool fetch_releases(std::string& body, std::wstring& error, const wchar_t* path) {
+bool fetch_releases(std::string& body, std::wstring& error, const wchar_t* path, int timeoutMs) {
     body.clear();
     HINTERNET session = WinHttpOpen(L"sim-qvfr-launcher", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
                                     WINHTTP_NO_PROXY_BYPASS, 0);
@@ -159,7 +159,7 @@ bool fetch_releases(std::string& body, std::wstring& error, const wchar_t* path)
                                 : nullptr;
     bool ok = false;
     if (request) {
-        WinHttpSetTimeouts(request, 5000, 5000, 5000, 10000);
+        WinHttpSetTimeouts(request, timeoutMs, timeoutMs, timeoutMs, timeoutMs * 2);
         const wchar_t* headers = L"Accept: application/vnd.github+json\r\n";
         DWORD status = 0, size = sizeof(status);
         if (WinHttpSendRequest(request, headers, static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&

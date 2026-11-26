@@ -1,6 +1,7 @@
 // Report an issue (its panel), the report's zip (and dragging it into the issue), exporting the logs, the Get help card,
 // and the description box (a native edit over the canvas).
 #include <algorithm>
+#include <map>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -13,6 +14,7 @@
 #include "../launch_plan.h"
 #include "../crash_blame.h"
 #include "../report.h"
+#include "../update_check.h"
 #include "../../games/game.h"
 #include "../../log_prefix.h"
 #include "launcher_version.h"
@@ -113,6 +115,20 @@ void report_issue() {
     const bool modderRepo = shown_game_issue_target(target, community);
     const IssueRoute route = issue_route(community, modderRepo, last_crash_in_core(runtime_info_path(), games::launcher_game().name));
     if (route == IssueRoute::Modder) {
+        // Their form only when GitHub shows it's on their default branch (asked once a session, briefly); else, or
+        // when GitHub can't be asked, a plain issue with every field in its body.
+        if (!target.form.empty()) {
+            static std::map<std::wstring, bool> checked;
+            const std::wstring key = target.repo + L"/" + std::wstring(target.form.begin(), target.form.end());
+            auto it = checked.find(key);
+            if (it == checked.end()) {
+                std::string body;
+                std::wstring why;
+                const bool fetched = fetch_releases(body, why, issue_form_api_path(target.repo, target.form).c_str(), 2500);
+                it = checked.emplace(key, issue_form_found(fetched, body)).first;
+            }
+            target.form = usable_issue_form(target.form, it->second);
+        }
         const std::string url = mod_issue_url(report, target);
         ShellExecuteA(app.hwnd, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return;

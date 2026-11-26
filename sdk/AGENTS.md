@@ -307,7 +307,9 @@ issue in **your** repository, never Sim-QVFR's, and saves the logs as a zip for 
 `repo` defaults to your `source` link's GitHub repository. `template` is your issue form (copy
 `templates/.github/ISSUE_TEMPLATE/sqvfr-report.yml`, which uses our keys as its ids: `what`, `files`, `version`,
 `mod`, `game`, `headset`, `runtime`, `gpu`, `settings`, `crash`); `fields` maps our keys to your own form's ids. With no
-form, the issue's body holds every field. Long reports are trimmed to fit GitHub's link and say so; the zip has
+form, the issue's body holds every field. Before naming your form, the launcher asks GitHub whether it is on your
+repository's default branch (once a session); if it isn't, or GitHub can't be asked, the player gets the plain issue
+instead of GitHub's own new-issue page. Long reports are trimmed to fit GitHub's link and say so; the zip has
 everything. When the launcher found the last crash in Sim-QVFR's own core, the report goes to Sim-QVFR instead and
 says why.
 
