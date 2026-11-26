@@ -2,6 +2,8 @@
 // newest release, the hash lists, a staged release installed into a folder and put back on a failure.
 #include "launcher_test_kit.h"
 #include "launcher/mod_update.h"
+#include "mod_api/mod_trust.h"
+#include "sha256_file.h"
 #include <cstdlib>
 
 int SIM_QVFR_TEST_MAIN() {
@@ -119,6 +121,35 @@ int SIM_QVFR_TEST_MAIN() {
         }
         check(helmetKept && exeReplaced, "install: without the old release's list, helmet images stay and program files go");
 
+        // Sim-QVFR's own mod updated from its release on an unsigned build (mod_update.h record_mod_update): its DLL,
+        // as the release's SHA256.txt lists it, recorded as first-party; a community mod's never.
+        {
+            const fs::path mods = folder / L"fp-mods";
+            fs::create_directories(mods / L"scs");
+            fs::create_directories(mods / L"hello");
+            const std::wstring ini = (folder / L"fp.ini").wstring();
+            const std::string dll = "an updated SCS mod";
+            for (const wchar_t* id : {L"scs", L"hello"}) {
+                std::ofstream(mods / id / L"sim-qvfr-mod.dll", std::ios::binary) << dll;
+                const std::string hash = sha256_file((mods / id / L"sim-qvfr-mod.dll").c_str());
+                std::ofstream(mods / id / L"SHA256.txt", std::ios::binary) << hash << "  sim-qvfr-mod.dll\r\n";
+            }
+            const std::string hash = sha256_file((mods / L"scs" / L"sim-qvfr-mod.dll").c_str());
+            check(record_mod_update(ini, mods.wstring(), L"scs") == 1 &&
+                      mod_api::recorded_first_party_update(ini, L"scs", hash),
+                  "mod update: our own mod's update recorded as first-party");
+            check(record_mod_update(ini, mods.wstring(), L"hello") == 0 &&
+                      !mod_api::recorded_first_party_update(ini, L"hello", hash),
+                  "mod update: never a community mod's");
+            std::ofstream(mods / L"scs" / L"sim-qvfr-mod.dll", std::ios::binary) << "changed after the check";
+            check(record_mod_update(ini, mods.wstring(), L"scs") == 0, "mod update: a DLL not as its SHA256.txt lists isn't recorded");
+            for (int i = 0; i < 6; ++i)
+                mod_api::record_first_party_update(ini, L"scs", std::string(63, 'a') + static_cast<char>('0' + i));
+            check(!mod_api::recorded_first_party_update(ini, L"scs", hash) &&
+                      mod_api::recorded_first_party_update(ini, L"scs", std::string(63, 'a') + '5') &&
+                      !mod_api::recorded_first_party_update(ini, L"scs", std::string(63, 'a') + '1'),
+                  "mod update: only the newest few are kept");
+        }
         // Going back to stable (install.h plan_drop): the nightly's own files stable lacks go into the backup, unless
         // the user changed them; the settings never.
         {

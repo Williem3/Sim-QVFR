@@ -204,8 +204,11 @@ Willie chose option A (2026-11-24): community mods may run online, but only sign
   - Add a mod refuses a zip that uses a first-party id (`scs`, `xplane`, `ace`, `lmu`, `rf2`) unless its DLL carries the maintainer's
     signature. Before this (found 2026-11-24), a zip saying `"id": "scs"` replaced the shipped mod and loaded on an
     unsigned nightly with no approval.
-  - Still open: a first-party mod updated from a release on an unsigned build no longer matches the package's
-    `SHA256.txt`, so it needs the user's approval like a third-party one. Signed releases are not affected.
+  - A first-party mod updated from its own release on an unsigned build no longer matches the package's
+    `SHA256.txt`. Built (2026-11-26): after an install or Go back of one of Sim-QVFR's own mods, the launcher records
+    each of its DLLs whose hash its folder's `SHA256.txt` (the release's, already checked against GitHub's digest)
+    lists, in `[mods] <id>_update_sha256` (the newest 4); the core and the Mods screen take a recorded hash as the
+    package's. Only for a first-party id: a community mod's is never recorded. Signed releases need none of it.
 - **Third-party:** needs the user's approval of that exact file (`[mods] <id>_sha256`).
   - Online (an anti-cheat running), it also needs the author's own trusted signature and `[mods] <id>_online=1`.
   - Unsigned never loads online.

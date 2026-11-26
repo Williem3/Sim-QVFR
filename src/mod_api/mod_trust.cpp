@@ -5,6 +5,8 @@
 #include <softpub.h>
 #include <wintrust.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -12,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <vector>
 
 #include "../sha256_file.h"
 
@@ -225,6 +228,56 @@ std::wstring developer_folder() {
     if (here.empty())
         return {};
     return developer_folder((std::filesystem::path(here).parent_path() / L"sim-qvfr.ini").wstring());
+}
+
+namespace {
+
+std::vector<std::string> update_hashes(const std::wstring& ini, const std::wstring& id) {
+    wchar_t buffer[(64 + 1) * kFirstPartyUpdatesKept + 8] = {};
+    GetPrivateProfileStringW(L"mods", (id + L"_update_sha256").c_str(), L"", buffer, static_cast<DWORD>(std::size(buffer)),
+                             ini.c_str());
+    std::vector<std::string> out;
+    std::string cur;
+    for (const wchar_t* c = buffer;; ++c) {
+        if (*c == L',' || *c == 0) {
+            if (cur.size() == 64)
+                out.push_back(cur);
+            cur.clear();
+            if (*c == 0)
+                break;
+        } else if (iswxdigit(*c)) {
+            cur += static_cast<char>(towlower(*c));
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+bool recorded_first_party_update(const std::wstring& ini, const std::wstring& id, const std::string& sha256) {
+    if (!first_party_mod(id) || sha256.size() != 64 || ini.empty())
+        return false;
+    for (const std::string& h : update_hashes(ini, id))
+        if (_stricmp(h.c_str(), sha256.c_str()) == 0)
+            return true;
+    return false;
+}
+
+bool record_first_party_update(const std::wstring& ini, const std::wstring& id, const std::string& sha256) {
+    if (!first_party_mod(id) || sha256.size() != 64 || ini.empty())
+        return false;
+    std::vector<std::string> list = update_hashes(ini, id);
+    std::string lowered;
+    for (char c : sha256)
+        lowered += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    list.erase(std::remove(list.begin(), list.end(), lowered), list.end());
+    list.push_back(lowered);
+    while (list.size() > static_cast<size_t>(kFirstPartyUpdatesKept))
+        list.erase(list.begin());
+    std::wstring value;
+    for (const std::string& h : list)
+        value += (value.empty() ? L"" : L",") + std::wstring(h.begin(), h.end());
+    return WritePrivateProfileStringW(L"mods", (id + L"_update_sha256").c_str(), value.c_str(), ini.c_str()) != 0;
 }
 
 bool safe_mode_names(const std::wstring& value, const wchar_t* id, bool firstParty) {

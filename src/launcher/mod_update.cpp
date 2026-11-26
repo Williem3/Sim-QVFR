@@ -216,6 +216,25 @@ std::wstring check_staged_mod(const std::wstring& stagedText, const std::wstring
     return {};
 }
 
+int record_mod_update(const std::wstring& ini, const std::wstring& modsFolder, const std::wstring& id) {
+    if (!mod_api::first_party_mod(id))
+        return 0;
+    const fs::path folder = fs::path(modsFolder) / id;
+    std::string text;
+    if (!read_text(folder / L"SHA256.txt", text))
+        return 0;
+    int recorded = 0;
+    for (const auto& [path, hash] : parse_sha256_list(text)) {
+        if (path.find(L'\\') != std::wstring::npos || path.find(L'/') != std::wstring::npos ||
+            _wcsicmp(fs::path(path).extension().c_str(), L".dll") != 0)
+            continue;  // the mod's own DLLs, at its folder's root
+        const std::string now = lower(sha256_file((folder / path).c_str()));
+        if (now == hash && mod_api::record_first_party_update(ini, id, now))
+            ++recorded;
+    }
+    return recorded;
+}
+
 InstallResult install_mod_release(const std::wstring& modsFolder, const std::wstring& id, const ModRelease& release,
                                   const std::wstring& oldVersion, const std::function<void(const InstallProgress&)>& progress) {
     InstallResult r;

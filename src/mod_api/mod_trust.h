@@ -91,6 +91,14 @@ bool developer_mode_built();
 // Whether the file at `path` lies in `folder` (developer_folder's; empty: no).
 bool in_developer_folder(const std::wstring& path, const std::wstring& folder);
 
+// Sim-QVFR's own mods updated from its own releases (launcher/mod_update.h) on a build that isn't signed: the update
+// is no longer the file the package's SHA256.txt lists, so the updater records its hash ([mods] <id>_update_sha256, up
+// to kFirstPartyUpdatesKept, comma-separated, newest last) after checking it against the release's own SHA256.txt; the
+// core then takes it as the package's. Only for a first-party id (first_party_mod): never a community mod's.
+inline constexpr int kFirstPartyUpdatesKept = 4;
+bool recorded_first_party_update(const std::wstring& ini, const std::wstring& id, const std::string& sha256);
+bool record_first_party_update(const std::wstring& ini, const std::wstring& id, const std::string& sha256);
+
 // Safe mode (launcher/safe_mode.h): the environment variable naming the community mods (their ids, comma-separated)
 // the launcher leaves out of one launch, after two crashes in a row with them.
 inline constexpr wchar_t kSafeModeEnv[] = L"SIM_QVFR_SAFE_MODE";

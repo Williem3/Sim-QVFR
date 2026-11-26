@@ -88,12 +88,15 @@ void start_mod_install(size_t i, bool back) {
     app.modsBusy = true;
     app.modsMessage.clear();
     const ModRelease release = back ? ModRelease{} : it->second;
-    std::thread([hwnd = app.hwnd, folder = mods_folder_path(), id = m.id, version = m.version, release, back] {
+    std::thread([hwnd = app.hwnd, folder = mods_folder_path(), id = m.id, version = m.version, release, back, ini = app.ini] {
         auto* w = new ModWork;
         w->kind = back ? ModWork::Kind::Restore : ModWork::Kind::Install;
         w->id = id;
         w->result = back ? restore_mod_backup(folder, id, version)
                          : install_mod_release(folder, id, release, version, [](const InstallProgress&) {});
+        // Sim-QVFR's own mod from its own release: first-party on an unsigned build too (no approval asked).
+        if (w->result.ok)
+            record_mod_update(ini, folder, id);
         if (!PostMessageW(hwnd, kModWorkMessage, 0, reinterpret_cast<LPARAM>(w)))
             delete w;
     }).detach();

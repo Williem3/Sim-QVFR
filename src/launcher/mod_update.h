@@ -54,6 +54,12 @@ InstallResult add_staged_mod(const std::wstring& modsFolder, const StagedMod& st
 
 InstallResult install_mod_release(const std::wstring& modsFolder, const std::wstring& id, const ModRelease& release,
                                   const std::wstring& oldVersion, const std::function<void(const InstallProgress&)>& progress);
+// After an install or Go back of Sim-QVFR's own mod `id` (first_party_mod): each DLL in mods\<id> that its
+// SHA256.txt lists with that very hash (a release's, already checked against GitHub's) recorded as first-party in
+// `ini` (mod_trust.h record_first_party_update), so an unsigned build doesn't ask for it as a community mod's. Never
+// for another id. Returns how many were recorded.
+int record_mod_update(const std::wstring& ini, const std::wstring& modsFolder, const std::wstring& id);
+
 // Go back: the backup in place again, the mod in place to mods\.backup\<id>-<currentVersion>.
 InstallResult restore_mod_backup(const std::wstring& modsFolder, const std::wstring& id, const std::wstring& currentVersion);
 

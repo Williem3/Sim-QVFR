@@ -80,7 +80,9 @@ std::unique_ptr<PluginAdapter> load_checked_mod(const std::wstring& path, const 
     in.approval = read_mod_approval(ini, id);
     in.coreOfficial = coreOfficial;
     // A first-party id with a file the package didn't ship (a zip that claims "scs") is judged as third-party.
-    in.firstPartyPath = firstPartyPath && shipped_by_package(path, in.mod.sha256);
+    // (or one of its own updates, recorded by the launcher's mod updater on an unsigned build: record_first_party_update)
+    in.firstPartyPath = firstPartyPath && (shipped_by_package(path, in.mod.sha256) ||
+                                           recorded_first_party_update(ini, id, in.mod.sha256));
     in.onlineLaunch = onlineLaunch;
     // (never a file of the package's own mods folder, whatever folder the user named)
     in.developerFolder = in_developer_folder(path, developer_folder(ini)) && !in_developer_folder(path, mods_folder());
