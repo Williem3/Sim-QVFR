@@ -1,0 +1,25 @@
+{
+  "pages": [
+    {
+      "id": "look",
+      "label": "Look",
+      "icon": "square",
+      "cards": [
+        { "mod": "look" },
+        { "core": "resolution" },
+        { "core": "foveation" },
+        { "core": "preview" }
+      ]
+    },
+    {
+      "id": "diagnostics",
+      "label": "Diagnostics",
+      "icon": "circle",
+      "cards": [
+        { "mod": "diagnostics" },
+        { "core": "overlay" },
+        { "core": "headset_menu" }
+      ]
+    }
+  ]
+}

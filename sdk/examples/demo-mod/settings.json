@@ -2,6 +2,7 @@
   "settings": [
     {
       "type": "section",
+      "id": "look",
       "label": "Quad views",
       "help": "What the demo game draws, and where."
     },
@@ -57,9 +58,9 @@
     },
     {
       "type": "section",
+      "id": "diagnostics",
       "label": "Diagnostics",
-      "help": "What the mod reports.",
-      "collapsed": true
+      "help": "What the mod reports."
     },
     {
       "key": "counts",

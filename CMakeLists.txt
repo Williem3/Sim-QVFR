@@ -311,7 +311,9 @@ if(SIM_QVFR_SCS_AS_MOD)
   sim_qvfr_public_pdb(sim_qvfr_scs)
   add_custom_command(TARGET sim_qvfr_scs POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/scssoftware/mod.json
-            $<TARGET_FILE_DIR:sim_qvfr_scs>/mod.json)
+            $<TARGET_FILE_DIR:sim_qvfr_scs>/mod.json
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/scssoftware/layout.json
+            $<TARGET_FILE_DIR:sim_qvfr_scs>/layout.json)
   add_dependencies(sim_qvfr sim_qvfr_scs)
   # The same sources linked straight into the test program, for the tests of the SCS code itself.
   add_library(sim_qvfr_scs_inproc STATIC ${SIM_QVFR_SCS_SOURCES})
@@ -335,7 +337,9 @@ if(SIM_QVFR_XPLANE_AS_MOD)
   sim_qvfr_public_pdb(sim_qvfr_xplane)
   add_custom_command(TARGET sim_qvfr_xplane POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/xplane/mod.json
-            $<TARGET_FILE_DIR:sim_qvfr_xplane>/mod.json)
+            $<TARGET_FILE_DIR:sim_qvfr_xplane>/mod.json
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/xplane/layout.json
+            $<TARGET_FILE_DIR:sim_qvfr_xplane>/layout.json)
   add_dependencies(sim_qvfr sim_qvfr_xplane)
 endif()
 
@@ -358,7 +362,9 @@ if(SIM_QVFR_ACE_AS_MOD)
   sim_qvfr_public_pdb(sim_qvfr_ace)
   add_custom_command(TARGET sim_qvfr_ace POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/ace/mod.json
-            $<TARGET_FILE_DIR:sim_qvfr_ace>/mod.json)
+            $<TARGET_FILE_DIR:sim_qvfr_ace>/mod.json
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/ace/layout.json
+            $<TARGET_FILE_DIR:sim_qvfr_ace>/layout.json)
   add_dependencies(sim_qvfr sim_qvfr_ace)
   # The same sources linked straight into the test program, for the tests of ACE's code itself.
   add_library(sim_qvfr_ace_inproc STATIC ${SIM_QVFR_ACE_SOURCES})
@@ -396,7 +402,9 @@ if(SIM_QVFR_LMU_AS_MOD)
   sim_qvfr_public_pdb(sim_qvfr_lmu)
   add_custom_command(TARGET sim_qvfr_lmu POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/lmu/mod.json
-            $<TARGET_FILE_DIR:sim_qvfr_lmu>/mod.json)
+            $<TARGET_FILE_DIR:sim_qvfr_lmu>/mod.json
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/lmu/layout.json
+            $<TARGET_FILE_DIR:sim_qvfr_lmu>/layout.json)
   add_dependencies(sim_qvfr sim_qvfr_lmu)
   # The same sources linked straight into the test program, for the tests of LMU's code itself.
   add_library(sim_qvfr_lmu_inproc STATIC ${SIM_QVFR_LMU_SOURCES})
@@ -424,7 +432,9 @@ if(SIM_QVFR_RF2_AS_MOD)
   sim_qvfr_public_pdb(sim_qvfr_rf2)
   add_custom_command(TARGET sim_qvfr_rf2 POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/rf2/mod.json
-            $<TARGET_FILE_DIR:sim_qvfr_rf2>/mod.json)
+            $<TARGET_FILE_DIR:sim_qvfr_rf2>/mod.json
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/rf2/layout.json
+            $<TARGET_FILE_DIR:sim_qvfr_rf2>/layout.json)
   add_dependencies(sim_qvfr sim_qvfr_rf2)
 endif()
 

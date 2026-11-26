@@ -64,7 +64,9 @@
             "maxItems": 4,
             "items": { "$ref": "#/$defs/option" }
           },
-          "collapsed": { "description": "A section: closed at first (the player opens it).", "type": "boolean" },
+          "collapsed": { "description": "A section: its entries behind a More at first (the player opens it).", "type": "boolean" },
+          "id": { "description": "A section: the name layout.json places it by ({ \"mod\": \"<id>\" }).", "type": "string", "pattern": "^[a-z0-9_]{1,32}$" },
+          "tab": { "description": "A section, on a game your mod doesn't add (or one without a layout.json): the tab its card shows on, headed From <your mod>. Default game.", "enum": ["picture", "headset", "game"] },
           "text": { "description": "A text's static words (up to 600 characters); with status, shown under the live line.", "type": "string", "maxLength": 600 },
           "status": { "description": "A text: the live line under its key in the status.json the mod writes beside its DLL (mod_status.hpp).", "type": "boolean" },
           "file": { "description": "An image: a PNG of the mod's folder (a plain file name; 512 KB and 1024 x 1024 at most).", "type": "string", "pattern": "^[^\\\\/:]{1,60}\\.[pP][nN][gG]$" },

@@ -246,11 +246,11 @@ try {
         Copy-Item -LiteralPath (Join-Path $work $source) -Destination (Join-Path $stage $files[$source])
     }
     # The nightly's game mods: first-party only, each from this build (mods\<id>\, src/mod_api). A stable package has none.
-    $firstPartyMods = @('mods\scs\sim-qvfr-scs.dll', 'mods\scs\mod.json',
-                        'mods\xplane\sim-qvfr-xplane.dll', 'mods\xplane\mod.json',
-                        'mods\ace\sim-qvfr-ace.dll', 'mods\ace\mod.json',
-                        'mods\lmu\sim-qvfr-lmu.dll', 'mods\lmu\mod.json',
-                        'mods\rf2\sim-qvfr-rf2.dll', 'mods\rf2\mod.json')
+    $firstPartyMods = @('mods\scs\sim-qvfr-scs.dll', 'mods\scs\mod.json', 'mods\scs\layout.json',
+                        'mods\xplane\sim-qvfr-xplane.dll', 'mods\xplane\mod.json', 'mods\xplane\layout.json',
+                        'mods\ace\sim-qvfr-ace.dll', 'mods\ace\mod.json', 'mods\ace\layout.json',
+                        'mods\lmu\sim-qvfr-lmu.dll', 'mods\lmu\mod.json', 'mods\lmu\layout.json',
+                        'mods\rf2\sim-qvfr-rf2.dll', 'mods\rf2\mod.json', 'mods\rf2\layout.json')
     if ($Nightly) {
         foreach ($file in $firstPartyMods) {
             $target = Join-Path $stage $file

@@ -14,6 +14,20 @@
       "type": "string",
       "maxLength": 32
     },
+    "issues": {
+      "description": "Where players' reports about the game your mod adds go (Get help > Report an issue… on its Game tab). Without it: a plain issue on your source's GitHub repository, its body filled in. A crash in Sim-QVFR's own core still goes to Sim-QVFR. Sim-QVFR's own form for you to copy: templates/.github/ISSUE_TEMPLATE/sqvfr-report.yml.",
+      "type": "object",
+      "properties": {
+        "repo": { "description": "\"owner/name\" on GitHub; default: your source link's.", "type": "string", "pattern": "^(https://github\\.com/)?[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}/?$" },
+        "template": { "description": "Your issue form's file name in .github/ISSUE_TEMPLATE (\"sqvfr-report.yml\"); without it, a plain issue.", "type": "string", "pattern": "^[^/\\\\:?&#%]{1,60}\\.(yml|yaml|md)$" },
+        "fields": {
+          "description": "Your form's field ids for Sim-QVFR's keys, where they differ (sqvfr-report.yml uses the keys themselves).",
+          "type": "object",
+          "propertyNames": { "enum": ["what", "files", "version", "mod", "game", "headset", "runtime", "gpu", "settings", "crash"] },
+          "additionalProperties": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" }
+        }
+      }
+    },
     "patchesGameCode": {
       "description": "true when the mod changes the game's own code or memory (writes to it, hooks its functions), beyond the API calls Sim-QVFR's services observe. Required honesty, not a permission: the launcher shows a Patches game code pill and asks the player to confirm it on approval, the core never loads the mod while a game's anti-cheat runs (no Allow online), and it is never curated. Default false.",
       "type": "boolean"

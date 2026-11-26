@@ -20,7 +20,8 @@ finish.
 | `include/mod_status.hpp` | Optional, header-only: live status lines on your Mod settings card (`sqvfr::Status`) |
 | `include/openxr/` | Khronos' OpenXR headers (`licenses\`), for the demo game |
 | `cmake/SqvfrMod.cmake` | `sqvfr_add_mod()`: builds the DLL and the zip players add |
-| `schemas/` | JSON schemas for `mod.json` and `settings.json` |
+| `schemas/` | JSON schemas for `mod.json`, `settings.json` and `layout.json` |
+| `templates/.github/ISSUE_TEMPLATE/sqvfr-report.yml` | The issue form for your repository: players' reports from the launcher arrive filled in (section 9) |
 | `examples/hello/` | The smallest mod: it names two games, reads its settings and logs a line |
 | `examples/demo-game/` | A small open VR "game" of our own (OpenXR + D3D11), to try a whole mod on |
 | `examples/demo-mod/` | A whole mod for it: the game added, recognised, and given QVFR at a fixed size |
@@ -122,6 +123,16 @@ still labelled third-party in the logs and reports. Set `developer_mode=0` when 
   Game tab (**Mod settings**), are saved in `[mod_<id>]` of `sim-qvfr.ini`, and your mod reads them at the game's start
   with `sqvfr::setting_on`, `sqvfr::setting_choice`, `sqvfr::setting_float` and `sqvfr::setting_int` (`mod.hpp`). A mod
   sees only its own. A preset isn't stored: read the settings it sets. The demo mod's `settings.json` uses every type.
+- **Your game's own tabs** (`layout.json`, schema `schemas/layout.schema.json`; only for a game your mod adds): up to
+  two tabs between Overview and Game, each named and marked by you, each a list of cards: Sim-QVFR's own by id
+  (`{"core": "resolution"}`, shown only where your `features` offer them) and your `settings.json` sections by their
+  `id` (`{"mod": "look"}`). Overview and the Game tab (launch checks, racing online, getting help, CPU, diagnostics,
+  layers) stay Sim-QVFR's on every game, and a community mod's "Mod by" card leads your first tab. The demo mod's
+  `layout.json` makes Look and Diagnostics; Sim-QVFR's own mods' `layout.json` reproduce the standard Picture and
+  Headset tabs. A card the launcher can't place is left out, and your mod's Details > Technical details say why.
+- **Settings for a game you don't add** (ATS, LMU...): each `section` names its `"tab"` (`picture`, `headset` or
+  `game`, the default) and shows there as a card of its own, headed **From <your mod>**. It can't change or hide
+  Sim-QVFR's own settings.
 - **Your game's look** (`mod.json`'s game entry): `name` and `short` (the rail), `accent` (`"#rrggbb"`, its colour
   until the player picks one) and `icon` (a PNG in your mod's folder, up to 1024 x 1024 and 1 MB). Once your mod is
   approved, your game is in the rail even when Steam doesn't find it; its Game tab opens with your mod's card (the icon,
@@ -216,5 +227,11 @@ can try it with the demo's own zip.
   see a **Patches game code** pill and confirm it when they approve the mod; it **never** runs while a game's
   anti-cheat is active, signed or not, and can't be allowed online; it is never listed as verified. Leaving the flag
   out of a mod that does patch the game's code misleads players: don't.
+- **Players' reports go to you.** On the game your mod adds, Get help > Report an issue… opens a new issue in your
+  repository (mod.json `"issues"`: `repo`, default your source's; `template`, your form; `fields`, your form's ids for
+  ours), its fields filled in, and saves the logs as a zip for the player to drag in. Copy
+  `templates/.github/ISSUE_TEMPLATE/sqvfr-report.yml` into your repository's `.github/ISSUE_TEMPLATE/` and set
+  `"issues": { "template": "sqvfr-report.yml" }`; without a form, the issue's body is filled in instead. A crash the
+  launcher finds in Sim-QVFR's own core goes to Sim-QVFR, and the player is told why.
 - Online play with any mod is at the player's own risk: anti-cheats may act on any tool in the game's process. Say so
   on your mod's page.

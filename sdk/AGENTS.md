@@ -269,6 +269,48 @@ Read them in the mod with `sqvfr::setting_on(host, "key", default)`, `sqvfr::set
 section. You get your default when the player never changed a setting, or when the core is too old to have this
 service. Settings are read when the game starts, so a change applies at the next launch.
 
+**Your game's tabs** (`layout.json`, schema `schemas/layout.schema.json`): for the game your mod adds (a `games` entry
+with an `exe`), you design the tabs between Overview and Game, up to two, in the Picture and Headset tabs' places:
+
+```json
+{ "pages": [
+    { "id": "look", "label": "Look", "icon": "square",
+      "cards": [ { "mod": "look" }, { "core": "resolution" }, { "core": "foveation" } ] },
+    { "id": "diagnostics", "label": "Diagnostics", "icon": "circle",
+      "cards": [ { "mod": "diagnostics" }, { "core": "overlay" } ] } ] }
+```
+
+- `{"core": "<id>"}` is one of Sim-QVFR's cards, exactly as on its own tabs (it still needs your `features`):
+  `resolution`, `foveation`, `preview`, `gpu_regulator`, `color`, `game_lighting`, `view_helmet`, `rendering`, `fsr`,
+  `dlss`, `dlss_nr`, `foveated_dlss`, `frame_generation`, `headset_menu`, `overlay`, `clock`, `vision`, `placement`,
+  `hotkeys`. Sim-QVFR's own mods' `layout.json` (in their `mods\<id>\` folders) list them all: today's tabs.
+- `{"mod": "<id>"}` is a `section` of your `settings.json` with that `"id"`: a card titled with its label.
+- **What you can't change:** Overview, the top bar (Launch, the status, the crash badge), and the Game tab (launch
+  checks, racing online, getting help, CPU, diagnostics, layers) are Sim-QVFR's on every game. A community mod's
+  "Mod by" card, with its approval and "Patches game code" warnings, leads your first tab and the Game tab. A card that
+  can't be placed (an unknown id, a Game tab card, a missing section, twice) is left out and named in your mod's
+  Details > Technical details. Without `layout.json`, your game has Sim-QVFR's Picture and Headset tabs.
+
+**Settings on a game you don't add** (`{"id": "ats"}` in your `games`): your sections can't go into a layout there.
+Each `section` names its `"tab"` (`picture`, `headset`, `game`: the default) and shows on that tab as a card of its own,
+headed **From <your mod>**; entries before your first section go on the Game tab. You can't change or hide Sim-QVFR's
+settings.
+
+**Reports from players** (`mod.json` `"issues"`): on your game's Game tab, Get help > Report an issue… opens a new
+issue in **your** repository, never Sim-QVFR's, and saves the logs as a zip for the player to attach:
+
+```json
+"issues": { "repo": "you/your-mod", "template": "sqvfr-report.yml",
+            "fields": { "what": "description" } }
+```
+
+`repo` defaults to your `source` link's GitHub repository. `template` is your issue form (copy
+`templates/.github/ISSUE_TEMPLATE/sqvfr-report.yml`, which uses our keys as its ids: `what`, `files`, `version`,
+`mod`, `game`, `headset`, `runtime`, `gpu`, `settings`, `crash`); `fields` maps our keys to your own form's ids. With no
+form, the issue's body holds every field. Long reports are trimmed to fit GitHub's link and say so; the zip has
+everything. When the launcher found the last crash in Sim-QVFR's own core, the report goes to Sim-QVFR instead and
+says why.
+
 **Live status lines** (`mod_status.hpp`, optional and header-only, outside the ABI): `static sqvfr::Status status;`
 then `status.set("frames", "QVFR on, 90 fps")` writes `status.json` beside your DLL, and a `text` entry with
 `"key": "frames", "status": true` shows that line while the launcher is open (from the last run once the game has

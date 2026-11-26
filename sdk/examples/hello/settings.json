@@ -16,6 +16,19 @@
         { "value": "cheerful", "label": "Cheerful" }
       ],
       "default": "calm"
+    },
+    {
+      "type": "section",
+      "id": "picture",
+      "label": "Hello's look",
+      "help": "A section with \"tab\": \"picture\": on a game the mod doesn't add, a card of its own on the Picture tab.",
+      "tab": "picture"
+    },
+    {
+      "key": "wave",
+      "type": "toggle",
+      "label": "Wave in the log too",
+      "default": false
     }
   ]
 }
