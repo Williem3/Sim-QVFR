@@ -5,9 +5,12 @@
 // settings.json (schema version 1):
 //   { "settings": [ { "key": "glare", "type": "toggle", "label": "Glare", "help": "...", "default": true },
 //                   { "key": "mode", "type": "choice", "label": "Mode", "default": "fast",
-//                     "options": [ { "value": "fast", "label": "Fast" }, { "value": "fine", "label": "Fine" } ] } ] }
-// Values go to [mod_<id>] <key> of sim-qvfr.ini (toggle: 1 or 0; choice: the option's value), which every launch
-// passes to the game. Up to kModSettingsMax settings; a choice has 2 to 4 options.
+//                     "options": [ { "value": "fast", "label": "Fast" }, { "value": "fine", "label": "Fine" } ] },
+//                   { "key": "strength", "type": "slider", "label": "Strength", "default": 0.5,
+//                     "min": 0, "max": 1, "step": 0.05, "unit": "" } ] }
+// Values go to [mod_<id>] <key> of sim-qvfr.ini (toggle: 1 or 0; choice: the option's value; slider: the number, on its
+// step), which every launch passes to the game. Up to kModSettingsMax settings; a choice has 2 to 4 options; a slider
+// min < max, a step > 0 and at most kModSliderSteps steps, a unit of up to 8 characters.
 #pragma once
 
 #include <string>
@@ -19,6 +22,7 @@ namespace simqvfr::launcher {
 
 inline constexpr int kModsMax = 8;
 inline constexpr int kModSettingsMax = 16;
+inline constexpr int kModSliderSteps = 1000;
 
 struct ModOption {
     std::string value;
@@ -26,11 +30,14 @@ struct ModOption {
 };
 
 struct ModSetting {
-    enum class Kind { Toggle, Choice } kind = Kind::Toggle;
+    enum class Kind { Toggle, Choice, Slider } kind = Kind::Toggle;
     std::string key;  // [a-z0-9_], 1..32
     std::wstring label, help;
-    std::string def;  // toggle: "1" or "0"; choice: an option's value
+    std::string def;  // toggle: "1" or "0"; choice: an option's value; slider: the number (mod_number_text)
     std::vector<ModOption> options;
+    double min = 0, max = 1, step = 0.1;  // a slider's
+    std::wstring unit;                    // a slider's, after its value ("%", " m"); may be empty
+    int steps() const;                    // a slider's: (max - min) / step
 };
 
 struct ModEntry {
@@ -73,6 +80,11 @@ struct ModStatus {
 };
 // `coreOfficial`: the layer DLL is officially signed.
 ModStatus mod_status(const ModEntry& mod, const std::wstring& ini, bool coreOfficial);
+
+// A slider's number as the ini and the mod see it: on its step, as few decimals as the step has ("0.35", "12").
+std::string mod_number_text(double value, const ModSetting& slider);
+// A slider's value from text: on its step, within its range. False when it isn't a number.
+bool mod_slider_value(const std::string& text, const ModSetting& slider, double& value);
 
 // A setting's value in `ini` ([mod_<id>] <key>), its default when unset or not one of its values.
 std::string mod_setting_value(const std::wstring& ini, const std::wstring& id, const ModSetting& setting);

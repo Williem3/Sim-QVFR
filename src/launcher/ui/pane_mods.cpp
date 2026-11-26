@@ -177,6 +177,24 @@ void settings_rows(Body& b, size_t i) {
             b.toggle(id, s.label, value == "1", s.help, false, Applies::NextLaunch);
             continue;
         }
+        if (s.kind == ModSetting::Kind::Slider) {
+            const size_t n = i * kModSettingsMax + k;
+            double v = 0;
+            mod_slider_value(value, s, v);
+            const int pos = std::clamp(static_cast<int>(std::llround((v - s.min) / s.step)), 0, s.steps());
+            // Being dragged: the drag's position stands (it is written as it moves).
+            if (n < app.modSliders.size() && !(app.dragging == id && app.modSliders[n] >= 0)) {
+                app.modSliders[n] = pos;
+                app.modSlidersWritten[n] = pos;
+            }
+            const int shownPos = n < app.modSliders.size() ? app.modSliders[n] : pos;
+            SliderSpec spec{id, s.label, shownPos, L""};
+            spec.text = widen(mod_number_text(s.min + shownPos * s.step, s)) + s.unit;
+            b.slider(spec);
+            if (!s.help.empty())
+                b.note(s.help);
+            continue;
+        }
         std::vector<std::wstring> items;
         int selected = 0;
         for (size_t o = 0; o < s.options.size(); ++o) {
@@ -1076,6 +1094,57 @@ void mods_refresh() {
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
+namespace {
+
+// The slider a mod setting control is, or null.
+const ModSetting* slider_of(Ctl id, size_t& mod, size_t& n) {
+    if (id < kModSetting0 || id > kModSettingLast)
+        return nullptr;
+    n = static_cast<size_t>(id - kModSetting0);
+    mod = n / kModSettingsMax;
+    const size_t k = n % kModSettingsMax;
+    if (mod >= app.mods.size() || k >= app.mods[mod].settings.size() || n >= app.modSliders.size())
+        return nullptr;
+    const ModSetting& s = app.mods[mod].settings[k];
+    return s.kind == ModSetting::Kind::Slider ? &s : nullptr;
+}
+
+}  // namespace
+
+int* mod_slider_value(Ctl id) {
+    size_t mod = 0, n = 0;
+    const ModSetting* s = slider_of(id, mod, n);
+    if (!s)
+        return nullptr;
+    if (app.modSliders[n] < 0) {  // not drawn yet: from the ini
+        double v = 0;
+        mod_slider_value(mod_setting_value(app.ini, app.mods[mod].id, *s), *s, v);
+        app.modSliders[n] = app.modSlidersWritten[n] =
+            std::clamp(static_cast<int>(std::llround((v - s->min) / s->step)), 0, s->steps());
+    }
+    return &app.modSliders[n];
+}
+
+Range mod_slider_range(Ctl id) {
+    size_t mod = 0, n = 0;
+    const ModSetting* s = slider_of(id, mod, n);
+    return {0, s ? s->steps() : 0};
+}
+
+void mods_sliders_flush() {
+    for (size_t mod = 0; mod < app.mods.size(); ++mod)
+        for (size_t k = 0; k < app.mods[mod].settings.size() && k < static_cast<size_t>(kModSettingsMax); ++k) {
+            const ModSetting& s = app.mods[mod].settings[k];
+            const size_t n = mod * kModSettingsMax + k;
+            if (s.kind != ModSetting::Kind::Slider || n >= app.modSliders.size() || app.modSliders[n] < 0 ||
+                app.modSliders[n] == app.modSlidersWritten[n])
+                continue;
+            const int pos = std::clamp(app.modSliders[n], 0, s.steps());
+            if (write_mod_setting(app.ini, app.mods[mod].id, s, mod_number_text(s.min + pos * s.step, s)))
+                app.modSlidersWritten[n] = pos;
+        }
+}
+
 bool mods_press(Ctl id, int option) {
     if (details_press(id))
         return true;
@@ -1161,6 +1230,8 @@ bool mods_press(Ctl id, int option) {
         const ModEntry& m = app.mods[i];
         const ModSetting& s = m.settings[k];
         std::string value;
+        if (s.kind == ModSetting::Kind::Slider)
+            return true;  // dragged or keyed: slider_value and changed() write it
         if (s.kind == ModSetting::Kind::Toggle)
             value = mod_setting_value(app.ini, m.id, s) == "1" ? "0" : "1";
         else if (option >= 0 && option < static_cast<int>(s.options.size()))

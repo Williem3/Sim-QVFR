@@ -924,8 +924,35 @@ void mod_catalog_checks() {
                              settings, error) &&
               settings.size() == 2 && settings[0].def == "1" && settings[1].def == "fine" && settings[1].options.size() == 2,
           "mods: settings.json's toggle and choice are read");
-    check(!parse_mod_settings(R"({"settings":[{"key":"a","type":"slider"}]})", settings, error) && settings.empty(),
+    check(!parse_mod_settings(R"({"settings":[{"key":"a","type":"dial"}]})", settings, error) && settings.empty(),
           "mods: an unknown setting type refuses the file");
+    // Sliders: a range, a step, a unit; the number kept on the step and within the range.
+    check(parse_mod_settings(R"({"settings":[{"key":"gain","type":"slider","label":"Gain","min":0,"max":2,"step":0.05,
+        "default":0.5,"unit":" x"}]})",
+                             settings, error) &&
+              settings.size() == 1 && settings[0].kind == ModSetting::Kind::Slider && settings[0].steps() == 40 &&
+              settings[0].def == "0.50" && settings[0].unit == L" x",
+          "mods: a slider is read, its default on its step");
+    check(!parse_mod_settings(R"({"settings":[{"key":"a","type":"slider","min":1,"max":1,"step":0.1}]})", settings, error),
+          "mods: a slider with no range refuses the file");
+    check(!parse_mod_settings(R"({"settings":[{"key":"a","type":"slider","min":0,"max":100,"step":0.01}]})", settings, error),
+          "mods: a slider with more than 1000 steps refuses the file");
+    check(!parse_mod_settings(R"({"settings":[{"key":"a","type":"slider","min":0,"max":1}]})", settings, error),
+          "mods: a slider without a step refuses the file");
+    {
+        ModSetting sl;
+        sl.kind = ModSetting::Kind::Slider;
+        sl.min = -10;
+        sl.max = 10;
+        sl.step = 2.5;
+        double v = 0;
+        check(mod_number_text(3.6, sl) == "2.5" && mod_number_text(99, sl) == "10.0" && mod_number_text(-0.4, sl) == "0.0",
+              "mods: a slider's number on its step, within its range, never -0");
+        check(mod_slider_value("7.4", sl, v) && v == 7.5 && !mod_slider_value("loud", sl, v) && !mod_slider_value("", sl, v),
+              "mods: a slider's value from text");
+        sl.step = 1;
+        check(mod_number_text(4.4, sl) == "4", "mods: a whole-number step has no decimals");
+    }
     check(!parse_mod_settings(R"({"settings":[{"key":"a","type":"toggle"},{"key":"a","type":"toggle"}]})", settings, error),
           "mods: two settings with one key refuse the file");
     check(!parse_mod_settings(R"({"settings":[{"key":"m","type":"choice","options":[{"value":"x"}]}]})", settings, error),
@@ -937,11 +964,12 @@ void mod_catalog_checks() {
     put(dir / L"mods" / L"demo" / L"mod.json", R"({"id":"demo","name":"Demo","author":"Someone","dll":"demo.dll","source":"https://github.com/someone/demo","license":"MIT"})");
     put(dir / L"mods" / L"demo" / L"demo.dll", "not really a dll");
     put(dir / L"mods" / L"demo" / L"settings.json",
-        R"({"settings":[{"key":"glare","type":"toggle","label":"Glare","default":true}]})");
+        R"({"settings":[{"key":"glare","type":"toggle","label":"Glare","default":true},
+            {"key":"gain","type":"slider","label":"Gain","min":0,"max":1,"step":0.1,"default":0.3}]})");
     put(dir / L"mods" / L"broken" / L"mod.json", R"({"id":"broken"})");
     const std::vector<ModEntry> mods = scan_mods((dir / L"mods").wstring());
     check(mods.size() == 2 && mods[0].id == L"broken" && !mods[0].error.empty() && mods[1].id == L"demo" &&
-              mods[1].error.empty() && mods[1].settings.size() == 1,
+              mods[1].error.empty() && mods[1].settings.size() == 2,
           "mods: the folder's mods are found by id, a broken one says why");
 
     const std::wstring ini = (dir / L"sim-qvfr.ini").wstring();
@@ -952,6 +980,15 @@ void mod_catalog_checks() {
     check(write_mod_setting(ini, L"demo", glare, "0") && mod_setting_value(ini, L"demo", glare) == "0",
           "mods: a setting is written to [mod_<id>]");
     check(!write_mod_setting(ini, L"demo", glare, "maybe"), "mods: a value the setting doesn't have isn't written");
+    const ModSetting& gain = demo.settings[1];
+    check(mod_setting_value(ini, L"demo", gain) == "0.3", "mods: an unset slider is its default");
+    check(write_mod_setting(ini, L"demo", gain, "0.66") && mod_setting_value(ini, L"demo", gain) == "0.7",
+          "mods: a slider is written on its step");
+    check(write_mod_setting(ini, L"demo", gain, "5") && mod_setting_value(ini, L"demo", gain) == "1.0",
+          "mods: a slider is written within its range");
+    check(!write_mod_setting(ini, L"demo", gain, "loud"), "mods: a slider's text that isn't a number isn't written");
+    WritePrivateProfileStringW(L"mod_demo", L"gain", L"nonsense", ini.c_str());
+    check(mod_setting_value(ini, L"demo", gain) == "0.3", "mods: a slider's bad ini value reads as its default");
     check(!per_game_key(L"mod_demo", L"glare") && !per_game_key(L"mods", L"demo_sha256"),
           "mods: mods' settings and approvals are shared, not per game");
 

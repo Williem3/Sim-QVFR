@@ -204,11 +204,12 @@ offer it from there. A mod can't take a game Sim-QVFR already has (its id or its
 with only an `id` (`{"id": "ats"}`) names a game Sim-QVFR has: your settings show on its tab.
 
 **Your settings.** List them in `settings.json` (schema: `schemas/settings.schema.json`). It allows up to 16 settings, each a
-toggle or a choice of 2 to 4 options. They show on the Game tab's **Mod settings** card for the games in your
+toggle, a choice of 2 to 4 options, or a slider (`min`, `max`, `step`, a `default` and an optional `unit` such as
+`"%"`; at most 1000 steps). The launcher keeps a slider's number on its step and within its range. They show on the Game tab's **Mod settings** card for the games in your
 `mod.json`, and are saved in `[mod_<id>]` of `sim-qvfr.ini`.
 
-Read them in the mod with `sqvfr::setting_on(host, "key", default)` and
-`sqvfr::setting_choice(host, "key", "default")`. A mod sees only its own section. You get your default when the player
+Read them in the mod with `sqvfr::setting_on(host, "key", default)`,
+`sqvfr::setting_choice(host, "key", "default")` and `sqvfr::setting_float(host, "key", default)`. A mod sees only its own section. You get your default when the player
 never changed a setting, or when the core is too old to have this service. Settings are read when the game starts, so
 a change applies at the next launch.
 

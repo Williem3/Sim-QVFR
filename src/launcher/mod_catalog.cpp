@@ -1,5 +1,7 @@
 #include "mod_catalog.h"
 
+#include <cstdio>
+#include <cmath>
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -179,8 +181,29 @@ bool parse_mod_settings(const std::string& text, std::vector<ModSetting>& settin
                 for (const ModOption& o : s.options)
                     if (o.value == def->text)
                         s.def = o.value;
+        } else if (type == "slider") {
+            s.kind = ModSetting::Kind::Slider;
+            const auto number = [&](const char* name, double& out) {
+                const json::Value* n = v.find(name);
+                if (!n || n->type != json::Value::Type::Number)
+                    return false;
+                out = std::strtod(n->text.c_str(), nullptr);
+                return true;
+            };
+            const bool ranged = number("min", s.min) && number("max", s.max) && number("step", s.step);
+            if (!ranged || !(s.min < s.max) || !(s.step > 0) || (s.max - s.min) / s.step > kModSliderSteps + 0.5) {
+                error = L"the slider " + ascii_wide(s.key) + L" needs a min below its max and a step (at most " +
+                        std::to_wstring(kModSliderSteps) + L" steps)";
+                settings.clear();
+                return false;
+            }
+            s.unit = shown(v.string_at("unit"), 8);
+            double d = s.min;
+            if (def && def->type == json::Value::Type::Number)
+                d = std::strtod(def->text.c_str(), nullptr);
+            s.def = mod_number_text(d, s);
         } else {
-            error = L"the setting " + ascii_wide(s.key) + L" has a type other than toggle or choice";
+            error = L"the setting " + ascii_wide(s.key) + L" has a type other than toggle, choice or slider";
             settings.clear();
             return false;
         }
@@ -247,6 +270,44 @@ ModStatus mod_status(const ModEntry& mod, const std::wstring& ini, bool coreOffi
     return st;
 }
 
+int ModSetting::steps() const {
+    return kind != Kind::Slider || !(step > 0) ? 0 : static_cast<int>(std::llround((max - min) / step));
+}
+
+namespace {
+
+// The slider's value on its step and within its range.
+double snapped(double value, const ModSetting& s) {
+    const int n = std::clamp(static_cast<int>(std::llround((value - s.min) / s.step)), 0, s.steps());
+    return std::min(s.max, s.min + n * s.step);
+}
+
+}  // namespace
+
+std::string mod_number_text(double value, const ModSetting& s) {
+    const double v = snapped(value, s) + 0.0;  // never "-0"
+    int decimals = 0;  // the step's own decimals (0.05: 2), at most 4
+    for (double st = s.step; decimals < 4 && std::fabs(st - std::round(st)) > 1e-9; st *= 10)
+        ++decimals;
+    char text[48];
+    std::snprintf(text, sizeof text, "%.*f", decimals, v);
+    std::string out = text;
+    if (out[0] == '-' && out.find_first_not_of("-0.") == std::string::npos)
+        out.erase(0, 1);  // a tiny negative rounded to zero
+    return out;
+}
+
+bool mod_slider_value(const std::string& text, const ModSetting& s, double& value) {
+    if (text.empty() || text.size() > 32)
+        return false;
+    char* end = nullptr;
+    const double v = std::strtod(text.c_str(), &end);
+    if (!end || *end != '\0' || !std::isfinite(v))
+        return false;
+    value = snapped(v, s);
+    return true;
+}
+
 std::string mod_setting_value(const std::wstring& ini, const std::wstring& id, const ModSetting& setting) {
     wchar_t buffer[64] = {};
     GetPrivateProfileStringW(section_of(id).c_str(), ascii_wide(setting.key).c_str(), L"", buffer,
@@ -257,6 +318,10 @@ std::string mod_setting_value(const std::wstring& ini, const std::wstring& id, c
         v += c < 0x80 ? static_cast<char>(c) : '?';
     if (setting.kind == ModSetting::Kind::Toggle)
         return v == "1" || v == "0" ? v : setting.def;
+    if (setting.kind == ModSetting::Kind::Slider) {
+        double n = 0;
+        return mod_slider_value(v, setting, n) ? mod_number_text(n, setting) : setting.def;
+    }
     for (const ModOption& o : setting.options)
         if (o.value == v)
             return v;
@@ -267,9 +332,16 @@ bool write_mod_setting(const std::wstring& ini, const std::wstring& id, const Mo
     bool known = setting.kind == ModSetting::Kind::Toggle ? (value == "1" || value == "0") : false;
     for (const ModOption& o : setting.options)
         known |= o.value == value;
+    std::string text = value;
+    if (setting.kind == ModSetting::Kind::Slider) {
+        double n = 0;
+        known = mod_slider_value(value, setting, n);
+        if (known)
+            text = mod_number_text(n, setting);
+    }
     if (!known || ini.empty())
         return false;
-    return WritePrivateProfileStringW(section_of(id).c_str(), ascii_wide(setting.key).c_str(), ascii_wide(value).c_str(),
+    return WritePrivateProfileStringW(section_of(id).c_str(), ascii_wide(setting.key).c_str(), ascii_wide(text).c_str(),
                                       ini.c_str()) != 0;
 }
 

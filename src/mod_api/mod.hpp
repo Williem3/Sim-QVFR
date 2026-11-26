@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -41,6 +42,16 @@ inline bool setting_on(const SqvfrHost* host, const char* key, bool def) {
 inline std::string setting_choice(const SqvfrHost* host, const char* key, const char* def) {
     std::string v;
     return setting(host, key, v) ? v : std::string(def);
+}
+// A "slider" setting: its number (the launcher keeps it on the slider's step and range), `def` when it isn't set or
+// isn't a number.
+inline double setting_float(const SqvfrHost* host, const char* key, double def) {
+    std::string v;
+    if (!setting(host, key, v) || v.empty())
+        return def;
+    char* end = nullptr;
+    const double n = std::strtod(v.c_str(), &end);
+    return end && *end == '\0' && n == n ? n : def;
 }
 
 class Mod {

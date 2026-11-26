@@ -573,6 +573,10 @@ struct App {
     // (mods_refresh); whether the layer DLL is officially signed.
     std::vector<ModEntry> mods;
     std::vector<ModStatus> modStatus;
+    // A mod slider's position (steps from its min), by kModSetting0's offset (mod * kModSettingsMax + setting), as the
+    // Mods card last drew it; -1: not a slider shown. slider_value points here; changed() writes a moved one (mods_sliders_flush).
+    std::vector<int> modSliders = std::vector<int>(8 * 16, -1);
+    std::vector<int> modSlidersWritten = std::vector<int>(8 * 16, -1);
     bool modsRead = false;
     std::wstring modsDeveloperFolder;  // developer mode's folder as last read (mod_trust.h developer_folder); empty: off
     bool coreOfficial = false;
@@ -765,6 +769,11 @@ std::vector<BlameMod> blame_mods();
 void record_launch(bool exited = false);  // exited: the game exited, even before it settled
 void open_mod_crash_sheet();
 bool mods_press(Ctl id, int option);
+// A mod's slider (kModSetting0..kModSettingLast): its position and range, or null when that setting isn't a slider.
+int* mod_slider_value(Ctl id);
+Range mod_slider_range(Ctl id);
+// The mod sliders moved since they were last written, into [mod_<id>] (changed() calls it).
+void mods_sliders_flush();
 float settings_pane(float x, float y, float w, bool draw);  // the Settings panel: the Mods section
 
 // pane_lmu_game.cpp: Le Mans Ultimate's own graphics settings (lmu_game_settings.h). The page; its files read again (the

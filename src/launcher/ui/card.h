@@ -22,6 +22,7 @@ struct SliderSpec {
     const wchar_t* unit = L"%";
     std::wstring detail;
     bool tenths = false;  // the value is in tenths ("1.5°")
+    std::wstring text;    // shown in place of the value and unit when set (a mod's slider: its number)
 };
 
 class Body {

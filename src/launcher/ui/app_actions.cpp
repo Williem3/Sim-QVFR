@@ -202,6 +202,7 @@ std::string ini_text() {
 
 void changed(bool save) {
     app.status = Status::Idle;
+    mods_sliders_flush();
     if (save)
         app.undoRestore.reset();  // Undo is for Restore Defaults alone: a change since makes it the user's
     if (save && app.iniFound) {
@@ -334,6 +335,8 @@ void refresh_checks() {
 }
 
 int* slider_value(Ctl id) {
+    if (id >= kModSetting0 && id <= kModSettingLast)
+        return mod_slider_value(id);
     switch (id) {
     case kOuter: return &app.s.outer;
     case kInner: return &app.s.inner;
@@ -412,6 +415,8 @@ int* slider_value(Ctl id) {
 }
 
 Range slider_range(Ctl id) {
+    if (id >= kModSetting0 && id <= kModSettingLast)
+        return mod_slider_range(id);
     switch (id) {
     case kOuter: return kOuterRange;
     case kInner: return kInnerRange;

@@ -937,6 +937,8 @@ void mod_reads_its_settings() {
     DeleteFileW(ini.c_str());
     WritePrivateProfileStringW(L"mod_cool", L"sharp", L"1", ini.c_str());
     WritePrivateProfileStringW(L"mod_cool", L"look", L"warm", ini.c_str());
+    WritePrivateProfileStringW(L"mod_cool", L"gain", L"0.35", ini.c_str());
+    WritePrivateProfileStringW(L"mod_cool", L"bad", L"loud", ini.c_str());
     WritePrivateProfileStringW(L"mods", L"cool_sha256", L"abc", ini.c_str());
     SetEnvironmentVariableW(L"SIM_QVFR_INI", ini.c_str());
 
@@ -949,6 +951,9 @@ void mod_reads_its_settings() {
           "mod.hpp's helpers read the toggle and the choice");
     check(!sqvfr::setting_on(&host, "missing", false) && sqvfr::setting_choice(&host, "missing", "def") == "def",
           "a setting not set gives the mod's default");
+    check(sqvfr::setting_float(&host, "gain", 1.0) == 0.35 && sqvfr::setting_float(&host, "missing", 1.5) == 1.5 &&
+              sqvfr::setting_float(&host, "bad", 2.0) == 2.0,
+          "mod.hpp's setting_float reads a slider, its default when unset or not a number");
     check(host.mod_setting(&host, "cool_sha256", out, sizeof(out)) == -1, "a mod can't read the approvals");
     check(host.mod_setting(&host, "../x", out, sizeof(out)) == -1, "a key that isn't a setting name is refused");
     check(host.mod_setting(&host, "look", out, 3) == -1, "a buffer too small is refused");

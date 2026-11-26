@@ -24,6 +24,8 @@ constexpr float kHeaderH = 50;     // a card's header, to its rule
 constexpr float kPad = 16;         // a card's padding
 
 std::wstring value_text(const SliderSpec& s) {
+    if (!s.text.empty())
+        return s.text;
     return (s.tenths ? tenths_text(s.value) : std::to_wstring(s.value)) + s.unit;
 }
 
