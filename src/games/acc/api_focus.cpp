@@ -41,6 +41,12 @@
 namespace acc {
 namespace {
 
+// fopen for writing a dump file (null when it can't be opened).
+FILE* open_write(const wchar_t* path, const wchar_t* mode) {
+    FILE* f = nullptr;
+    return _wfopen_s(&f, path, mode) == 0 ? f : nullptr;
+}
+
 namespace hooks = simqvfr::context_hooks;
 namespace fv = focus_view;
 using Microsoft::WRL::ComPtr;
@@ -3740,7 +3746,7 @@ ID3D11ShaderResourceView* focus_grid_srv(ID3D11ShaderResourceView* eyeGrid, int 
             if (SUCCEEDED(context1->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) {
                 const std::wstring path = captures_path(L"acc-dump-" + std::to_wstring(fs.frame) + L"-grid-eye" +
                                                         std::to_wstring(e) + L".bin");
-                if (FILE* f = _wfopen(path.c_str(), L"wb")) {
+                if (FILE* f = open_write(path.c_str(), L"wb")) {
                     fwrite(m.pData, 1, bd.ByteWidth, f);
                     fclose(f);
                 }
@@ -4849,14 +4855,14 @@ float depth_at(int2 p) { return Depth.Load(int3(clamp(p, Rect.xy, Rect.xy + Rect
         if (FAILED(device->CreateTexture2D(&nd, nullptr, &reflectionBlurScratch)))
             return false;
     }
-    ID3D11Texture2D* const scratch = reflectionBlurScratch.Get();
-    if (!depth_resample_view(from, false) || !depth_resample_view(twinDepth.Get(), false) || !depth_resample_view(scratch, false) ||
-        !depth_resample_view(scratch, true) || !depth_resample_view(to, true))
+    ID3D11Texture2D* const blurMid = reflectionBlurScratch.Get();
+    if (!depth_resample_view(from, false) || !depth_resample_view(twinDepth.Get(), false) || !depth_resample_view(blurMid, false) ||
+        !depth_resample_view(blurMid, true) || !depth_resample_view(to, true))
         return false;
     ID3D11ShaderResourceView* const source = depthResampleViews[from].srv.Get();
     ID3D11ShaderResourceView* const depth = depthResampleViews[twinDepth.Get()].srv.Get();
-    ID3D11ShaderResourceView* const mid = depthResampleViews[scratch].srv.Get();
-    ID3D11UnorderedAccessView* const midOut = depthResampleViews[scratch].uav.Get();
+    ID3D11ShaderResourceView* const mid = depthResampleViews[blurMid].srv.Get();
+    ID3D11UnorderedAccessView* const midOut = depthResampleViews[blurMid].uav.Get();
     ID3D11UnorderedAccessView* const out = depthResampleViews[to].uav.Get();
     if (!source || !depth || !mid || !midOut || !out)
         return false;
@@ -7285,7 +7291,7 @@ ID3D11PixelShader* leaf_twin(ID3D11PixelShader* ps, UINT* cbSlot = nullptr) {
                 CreateDirectoryW(dir.c_str(), nullptr);
                 wchar_t name[64];
                 swprintf(name, 64, L"\\leaf-refused-%u.dxbc", leafTwinsRefused);
-                if (FILE* f = _wfopen((dir + name).c_str(), L"wb")) {
+                if (FILE* f = open_write((dir + name).c_str(), L"wb")) {
                     fwrite(code.data(), 1, code.size(), f);
                     fclose(f);
                 }
@@ -7302,7 +7308,7 @@ ID3D11PixelShader* leaf_twin(ID3D11PixelShader* ps, UINT* cbSlot = nullptr) {
             for (int k = 0; k < 2; ++k) {
                 swprintf(name, 64, k ? L"\\leaf-%u-twin.dxbc" : L"\\leaf-%u.dxbc", leafTwinsMade);
                 const std::vector<uint8_t>& c = k ? b.bytecode : code;
-                if (FILE* f = _wfopen((dir + name).c_str(), L"wb")) {
+                if (FILE* f = open_write((dir + name).c_str(), L"wb")) {
                     fwrite(c.data(), 1, c.size(), f);
                     fflush(f);
                     fclose(f);
@@ -7504,7 +7510,7 @@ void mvr_census_draw(ID3D11DeviceContext* context, int kind) {
             swprintf(name, 64, L"acc-vs-%016llx.dxbc", static_cast<unsigned long long>(h));
             const std::wstring dir = std::wstring(simqvfr::log_directory()) + L"\\shaders";
             CreateDirectoryW(dir.c_str(), nullptr);
-            if (FILE* f = _wfopen((dir + L"\\" + name).c_str(), L"wb")) {
+            if (FILE* f = open_write((dir + L"\\" + name).c_str(), L"wb")) {
                 fwrite(code.data(), 1, code.size(), f);
                 fclose(f);
                 ++mvrCensus.written;
@@ -9859,13 +9865,13 @@ void main(float4 pos : SV_Position) {
             CreateDirectoryW(dir.c_str(), nullptr);
             wchar_t name[64];
             swprintf(name, 64, L"\\unzoomed-%u.dxbc", bboxDraws);
-            if (FILE* f = _wfopen((dir + name).c_str(), L"wb")) {
+            if (FILE* f = open_write((dir + name).c_str(), L"wb")) {
                 fwrite(code.data(), 1, code.size(), f);
                 fclose(f);
             }
             if (const auto tc = mvrTwinCode.find(gameVs); tc != mvrTwinCode.end()) {
                 swprintf(name, 64, L"\\unzoomed-%u-twin.dxbc", bboxDraws);
-                if (FILE* f = _wfopen((dir + name).c_str(), L"wb")) {
+                if (FILE* f = open_write((dir + name).c_str(), L"wb")) {
                     fwrite(tc->second.data(), 1, tc->second.size(), f);
                     fclose(f);
                 }
@@ -10926,17 +10932,17 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
             if (roomTargetsSerial != gbTargetsSerial) {  // the room: cleared once a frame per target, targets noted
                 roomTargetsSerial = gbTargetsSerial;
                 ID3D11RenderTargetView* rt[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
-                ID3D11DepthStencilView* ds = nullptr;
-                context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rt, &ds);
+                ID3D11DepthStencilView* roomDs = nullptr;
+                context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rt, &roomDs);
                 for (ID3D11RenderTargetView* v : rt)
                     if (v) {
                         room_clear(v);
                         room_note_target(v);
                     }
-                room_note_target(ds);
+                room_note_target(roomDs);
                 release_all(reinterpret_cast<ID3D11View* const*>(rt), D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT);
-                if (ds)
-                    ds->Release();
+                if (roomDs)
+                    roomDs->Release();
             }
             if (gbRtCount >= 3 && roomInputsSerial != gb.psSrvSerial) {  // the pass's twinned inputs in the room
                 roomInputsSerial = gb.psSrvSerial;
@@ -11033,14 +11039,14 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
             ++cutFastDraws;
             if ((dumpNow || mvrIsolate) && gbRtCount >= 3) {  // the base pass's first target and depth: dumped after it
                 ComPtr<ID3D11RenderTargetView> rt;
-                ComPtr<ID3D11DepthStencilView> ds;
-                context->OMGetRenderTargets(1, &rt, &ds);
+                ComPtr<ID3D11DepthStencilView> baseDs;
+                context->OMGetRenderTargets(1, &rt, &baseDs);
                 mvrBaseTarget.Reset();
                 mvrDepthTarget.Reset();
                 if (rt)
                     rt->GetResource(&mvrBaseTarget);
-                if (ds)
-                    ds->GetResource(&mvrDepthTarget);
+                if (baseDs)
+                    baseDs->GetResource(&mvrDepthTarget);
             }
             return true;
         }
@@ -12613,8 +12619,8 @@ void ring_write_one(int k) {
         return;
     const uint32_t head[4] = {0x41525651u, ringW, ringH, static_cast<uint32_t>(count)};
     std::fwrite(head, sizeof(head), 1, f);
-    for (uint64_t k = ringPushed - count; k < ringPushed; ++k) {
-        const UINT slice = static_cast<UINT>(k % kRingFrames);
+    for (uint64_t ringAt = ringPushed - count; ringAt < ringPushed; ++ringAt) {
+        const UINT slice = static_cast<UINT>(ringAt % kRingFrames);
         const uint64_t frameOf = ringFrameOf[slice];
         std::fwrite(&frameOf, sizeof(frameOf), 1, f);
         D3D11_MAPPED_SUBRESOURCE m{};
@@ -13182,14 +13188,14 @@ void api_focus_frame_end() {
             simqvfr::logf("acc api focus: the cut (%dx%d): %llu draws and %llu dispatches of ACC's drawn in the eyes' corner "
                           "over %u frames, the cut's own hooks %.3f ms a frame; since the start %llu ambiguous values "
                           "kept as the targets' (their partner was), %llu last-frame rules kept",
-                          cutW, cutH, cutDraws, cutDispatches, windowFrames, cutHookMs / std::max<double>(1, windowFrames),
+                          cutW, cutH, cutDraws, cutDispatches, windowFrames, cutHookMs / std::max(1.0, static_cast<double>(windowFrames)),
                           static_cast<unsigned long long>(totals.cutBufferKept),
                           static_cast<unsigned long long>(totals.cutRulesKept));
         mvr_census_log();
         if (mvrOn && (mvrDraws || mvrNoTwin))
             simqvfr::logf("acc api focus: MVR: %llu two-eye draws drawn with their focus views (%.1f a frame); %llu without a "
                           "twin (%llu shaders without code, %llu refused); left to the room's redraws: %llu tessellated, %llu "
-                          "with a geometry shader", mvrDraws, mvrDraws / std::max<double>(1, windowFrames),
+                          "with a geometry shader", mvrDraws, mvrDraws / std::max(1.0, static_cast<double>(windowFrames)),
                           mvrNoTwin, mvrNoCode, mvrRefused, mvrTessellated, mvrGeometry);
         if (mvrOn && mvrInstancing)
             simqvfr::logf("acc api focus: SMVR (instancing): %llu draws doubled; %llu left to the redraws (an input layout "
@@ -13203,19 +13209,19 @@ void api_focus_frame_end() {
             simqvfr::logf("acc api focus: MVR's room: %llu prepass/base draws redrawn into it (no twin), %llu targets copied "
                           "into the twins, %llu depth copies, %llu inputs copied into it (%.1f / %.1f / %.1f / %.1f a frame)",
                           roomRedraws, roomCopies, roomDepthCopies, roomInputCopies,
-                          roomRedraws / std::max<double>(1, windowFrames), roomCopies / std::max<double>(1, windowFrames),
-                          roomDepthCopies / std::max<double>(1, windowFrames), roomInputCopies / std::max<double>(1, windowFrames));
+                          roomRedraws / std::max(1.0, static_cast<double>(windowFrames)), roomCopies / std::max(1.0, static_cast<double>(windowFrames)),
+                          roomDepthCopies / std::max(1.0, static_cast<double>(windowFrames)), roomInputCopies / std::max(1.0, static_cast<double>(windowFrames)));
         roomRedraws = roomCopies = roomDepthCopies = roomInputCopies = 0;
         mvrDraws = mvrNoTwin = 0;
         if (cutFastDraws || cutLegacyDraws)
             simqvfr::logf("acc api focus: the cut's per-draw cost: bound state %.3f ms a frame over %llu draws (%.2f us a draw; "
                           "%llu slot copies worked out, %llu slots set; bindings checked %llu times, %llu differed), read back each draw %.3f ms a frame over %llu "
                           "draws (%.2f us a draw)",
-                          cutFastMs / std::max<double>(1, windowFrames), static_cast<unsigned long long>(cutFastDraws),
+                          cutFastMs / std::max(1.0, static_cast<double>(windowFrames)), static_cast<unsigned long long>(cutFastDraws),
                           cutFastDraws ? cutFastMs * 1000 / cutFastDraws : 0.0,
                           static_cast<unsigned long long>(cutSlotsWorked), static_cast<unsigned long long>(cutSlotsSet),
                           static_cast<unsigned long long>(cutChecked), static_cast<unsigned long long>(cutCheckMismatches),
-                          cutLegacyMs / std::max<double>(1, windowFrames), static_cast<unsigned long long>(cutLegacyDraws),
+                          cutLegacyMs / std::max(1.0, static_cast<double>(windowFrames)), static_cast<unsigned long long>(cutLegacyDraws),
                           cutLegacyDraws ? cutLegacyMs * 1000 / cutLegacyDraws : 0.0);
         cutFastMs = cutLegacyMs = 0;
         cutFastDraws = cutLegacyDraws = cutSlotsWorked = cutSlotsSet = 0;
