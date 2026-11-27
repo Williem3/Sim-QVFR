@@ -3417,7 +3417,7 @@ bool map_value(const std::vector<std::pair<double, double>>& m, double v, double
 // two vectors through the value map (the current set's: the focus pair's or the cut's). `b` itself when it holds none.
 struct PairParams {
     ComPtr<ID3D11Buffer> buffer;
-    uint64_t generation = ~0ull, stamp = ~0ull;
+    uint64_t generation = ~0ull, stamp = ~0ull, prevKey = 0;
     bool patched = false;
 };
 std::unordered_map<ID3D11Buffer*, PairParams> pairParams[2];  // [0] the focus pair's, [1] the cut's
@@ -3425,6 +3425,11 @@ unsigned long long pairParamsSwaps[2] = {0, 0};
 unsigned pairParamsLogged = 0;
 bool pairParamsOn = true;  // Ctrl+Alt+B (development builds): off for the A/B
 std::vector<float> pairParamsScratch;
+// `prev` (the focus pair): PrevScreenPositionScaleBias as given (the focus views' place in last frame's colour twin),
+// not through the value map (2026-11-27 07:29 run: ACC's is the cut's, 2076 px of 7272, which the map doesn't hold:
+// "0 of 4 mapped", the focus glass "frosted" where the eyes' is glossy).
+float pairPrev[4] = {};
+bool pairPrevSet = false;
 ID3D11Buffer* pair_params_cb(ID3D11Buffer* b) {
     if (!pairParamsOn || !b || !hzbSize[0] || !hzbSize[1] || valueMap.entries.empty())
         return b;
@@ -3432,9 +3437,12 @@ ID3D11Buffer* pair_params_cb(ID3D11Buffer* b) {
     if (s == shadows.end() || s->second.floats.size() * 4 != buffer_bytes(b) || looks_like_view(s->second.floats))
         return b;
     PairParams& t = pairParams[cutPhase ? 1 : 0][b];
-    if (t.generation != s->second.generation || t.stamp != valueMap.stamp) {
+    // (the prev rule's own key: the box's place moves with the room)
+    const uint64_t prevKey = pairPrevSet && !cutPhase ? static_cast<uint64_t>(std::lround(pairPrev[2] * 1e7)) : 0;
+    if (t.generation != s->second.generation || t.stamp != valueMap.stamp || t.prevKey != prevKey) {
         t.generation = s->second.generation;
         t.stamp = valueMap.stamp;
+        t.prevKey = prevKey;
         t.patched = false;
         const std::vector<float>& src = s->second.floats;
         std::vector<float>& f = pairParamsScratch;
@@ -3455,11 +3463,17 @@ ID3D11Buffer* pair_params_cb(ID3D11Buffer* b) {
             f[i + 3] = static_cast<float>(1 / my);
             // PrevScreenPositionScaleBias right after it: screen position to last frame's buffer UV
             int mapped = 0;
-            for (size_t k = i + 4; k < i + 8; ++k) {
-                double m = 0;
-                if (src[k] != 0 && map_value(valueMap.entries, src[k], m, 2e-6)) {
-                    f[k] = static_cast<float>(m);
-                    ++mapped;
+            if (pairPrevSet && !cutPhase) {
+                for (int k = 0; k < 4; ++k)
+                    f[i + 4 + k] = src[i + 4 + k] < 0 ? -std::fabs(pairPrev[k]) : std::fabs(pairPrev[k]);
+                mapped = 4;
+            } else {
+                for (size_t k = i + 4; k < i + 8; ++k) {
+                    double m = 0;
+                    if (src[k] != 0 && map_value(valueMap.entries, src[k], m, 2e-6)) {
+                        f[k] = static_cast<float>(m);
+                        ++mapped;
+                    }
                 }
             }
             t.patched = true;
@@ -11660,12 +11674,26 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         finish();
         return;
     }
+    bool pairParamsNow = false;
     if (pairParamsOn) {  // the glass's reflection march: the focus pair's scale (pair_params_cb)
         mapEye = -1;
         build_value_map();
+        // last frame's colour as the focus views read it: their twin (the pair from 0), or the room in the game's own
+        const double fbw = intoRoom ? eyeBuffer[0] : pair_buffer_width(), fbh = intoRoom ? eyeBuffer[1] : pair_buffer_height();
+        const double x0 = intoRoom ? mvr_room_x() : 0;
+        if (fbw > 0 && fbh > 0 && focusW && focusH) {
+            pairPrev[0] = static_cast<float>(focusW / (2 * fbw));
+            pairPrev[1] = static_cast<float>(focusH / (2 * fbh));
+            pairPrev[2] = static_cast<float>((x0 + focusW / 2.0) / fbw);
+            pairPrev[3] = static_cast<float>(focusH / (2 * fbh));
+            pairPrevSet = true;
+        }
         for (int i = 0; i < kSlots; ++i)
-            if (ps[i] && psTwin[i] == ps[i])
+            if (ps[i] && psTwin[i] == ps[i]) {
                 psTwin[i] = pair_params_cb(ps[i]);
+                pairParamsNow = pairParamsNow || psTwin[i] != ps[i];
+            }
+        pairPrevSet = false;
     }
     // Only into the eye pair's depth target (the Views' BufferSize): UE's shadow depth passes draw two-eye too.
     ID3D11DepthStencilView* dsvTwin = intoRoom ? dsv : twin_dsv(dsv);
@@ -11719,6 +11747,20 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         }
         if (!intoRoom)  // the forward-lit draws' light grids (the translucency)
             pair_light_grid(ps, psTwin, kSlots, srvs, srvTwin, kSrvSlots);
+        static unsigned pairInputsLogged = 0;
+        if (pairParamsNow && pairInputsLogged < 2) {  // the glass's inputs: which the focus views read as twins
+            ++pairInputsLogged;
+            std::string list;
+            for (int i = 0; i < kSrvSlots; ++i)
+                if (srvs[i]) {
+                    std::string one;
+                    describe_resource(srvTwin[i] ? srvTwin[i] : srvs[i], one);
+                    list += " t" + std::to_string(i) + " " + one + (srvTwin[i] != srvs[i] ? " (twin)" : intoRoom ? " (room)" : "") + ";";
+                }
+            simqvfr::logf("acc api focus: the focus pair's glass draw (%u vertices, room %s): previous screen %.6f %.6f %.6f %.6f; "
+                          "inputs:%s", call.count, intoRoom ? "yes" : "no", pairPrev[0], pairPrev[1], pairPrev[2], pairPrev[3],
+                          list.c_str());
+        }
     }
     D3D11_VIEWPORT oldVp[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
     UINT nVp = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
