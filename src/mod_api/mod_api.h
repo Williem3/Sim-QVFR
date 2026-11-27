@@ -303,6 +303,12 @@ typedef struct SqvfrFocusImages {
     /* DLSS: the eyes' and the focus views' presets (0: the game's own), at launch before `early` and live. */
     void (*set_dlss_presets)(void* self, int32_t eye, int32_t focus);
     int32_t (*dlss_state)(void* self, SqvfrFocusDlssState* out);  /* 0: nothing to report */
+    /* Appended (ACE's fingerprints, 2026-11-27): at xrCreateInstance, before the eyes' sizes and `early`, whether the
+     * mod's path may run on the game build in use: 0 leaves the launch as mode=off, `why` (UTF-8, `whyBytes` with its
+     * terminator) naming what failed. Not offered: it may. */
+    int32_t (*allowed)(void* self, const wchar_t* ini, char* why, uint32_t whyBytes);
+    /* 1 once after the mod's path turned itself off while running (the core shows its notice). Not offered: never. */
+    int32_t (*take_off_notice)(void* self);
 } SqvfrFocusImages;
 
 /* ---- core -> mod ---- */

@@ -59,21 +59,32 @@ int SIM_QVFR_TEST_MAIN() {
                     launcher_elevated() ? "as administrator" : "with normal rights", parent_process_name().c_str());
 
         in.build = BuildState::Unsupported;
+        simqvfr::games::set_launcher_game(xplane::kGame);  // a game whose QVFR is pinned to its builds
         checks = preflight_checks(in);
         const Check* build = find(checks, "build");
-        check(build && build->tone == CheckTone::Bad && build->confirm && build->fix == CheckFix::OpenReleases &&
-                  worst_tone(checks) == CheckTone::Bad && first_with(checks, CheckTone::Bad) == build,
+        check(!xplane::kGame.anyBuild && build && build->tone == CheckTone::Bad && build->confirm &&
+                  build->fix == CheckFix::OpenReleases && worst_tone(checks) == CheckTone::Bad &&
+                  first_with(checks, CheckTone::Bad) == build,
               "preflight: an updated game holds the launch back and points at the releases");
         in.mode = LaunchMode::Off;
         checks = preflight_checks(in);
         build = find(checks, "build");
         check(build && build->tone == CheckTone::Warn && !build->confirm, "preflight: mode=off patches nothing: only a warning");
         in.mode = LaunchMode::Qvfr;
+        simqvfr::games::set_launcher_game(ace::kGame);
+        {  // ACE: its fingerprints decide at the start (games/ace/fingerprint.h): a note that says so, not a hold.
+            checks = preflight_checks(in);
+            build = find(checks, "build");
+            check(ace::kGame.anyBuild && ace::kGame.fingerprinted && build && build->tone == CheckTone::Warn &&
+                      !build->confirm && build->fix == CheckFix::OpenReleases &&
+                      build->detail.find(L"checks the game when it starts") != std::wstring::npos,
+                  "preflight: ACE on a build Sim-QVFR wasn't tested on: a warning that its start decides, not held back");
+        }
         {  // A game whose QVFR runs on any build (LMU): an update or a beta branch is a note, not a hold.
             simqvfr::games::set_launcher_game(lmu::kGame);
             checks = preflight_checks(in);
             build = find(checks, "build");
-            check(lmu::kGame.anyBuild && !ace::kGame.anyBuild && build && build->tone == CheckTone::Warn &&
+            check(lmu::kGame.anyBuild && !lmu::kGame.fingerprinted && build && build->tone == CheckTone::Warn &&
                       !build->confirm && build->fix == CheckFix::OpenReleases &&
                       build->detail.find(L"Foveated rendering, DLSS and FSR still run") != std::wstring::npos,
                   "preflight: LMU on a build Sim-QVFR wasn't made for: a warning, the launch not held back");

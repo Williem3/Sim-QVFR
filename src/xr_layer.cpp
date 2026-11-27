@@ -292,6 +292,9 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
     nativeQuad.foveated = foveatedAdded;
     game = &games::adapter_for(thisGame);
     load_experiment();
+    // A game's QVFR its own start refused (ACE's fingerprints, games/ace/fingerprint.h): the game as without Sim-QVFR.
+    if (experiment.aceFingerprintOff)
+        notice_unsupported_build();
     if (experiment.logCppExceptions)
         cpp_exceptions_log_start();
     // A game whose adapter draws the focus views at the D3D12 level (ACE's API path): its early steps, before the game
@@ -396,12 +399,7 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
         start.ini = live.ini.c_str();
         if (!game->qvfr_start(start)) {
             experiment.views4 = false;  // no doubled eye width or rect rewrite without the engine side
-            notice_set(lang::tr(L"Sim-QVFR is off"),
-                       {lang::trf(L"This {game} build isn’t one Sim-QVFR supports, so the game runs as normal, "
-                                  L"without foveated rendering. The game has probably been updated.",
-                                  {{L"game", thisGame->name}}),
-                        lang::tr(L"Look for a Sim-QVFR release for the new build. The launcher’s Launch checks say the "
-                                 L"same before a launch.")});
+            notice_unsupported_build();
         }
     }
     Dispatch d;

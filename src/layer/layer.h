@@ -199,6 +199,9 @@ void ab_values_changed(const MenuValues& values);
 void log_vram(const char* when);
 IDXGIAdapter3* vram_adapter();
 void notice_set(std::wstring title, std::vector<std::wstring> lines);
+// The notice for a game build Sim-QVFR can't run on (QVFR off, the game as without it): its start refused, or ACE's
+// fingerprints (games/ace/fingerprint_gate.h).
+void notice_unsupported_build();
 bool notice_pending();
 void osd_waited(XrDuration period);
 bool frame_generation_on();

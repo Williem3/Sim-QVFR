@@ -419,8 +419,5 @@ void pass_census_barrier_after_next_dispatch() { SQVFR_EXT_DO(pass_census_ext, b
 void pass_census_set_view_columns(const int (&left)[4], const int (&width)[4]) {
     SQVFR_EXT_DO(pass_census_ext, set_view_columns, left, width);
 }
-bool probe_set_observer(const char* name, void (*fn)(void* self)) {
-    return SQVFR_EXT(diagnostics_ext, probe_set_observer, 0, name, fn) != 0;
-}
 
 }  // namespace simqvfr
