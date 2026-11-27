@@ -3423,7 +3423,7 @@ struct PairParams {
 std::unordered_map<ID3D11Buffer*, PairParams> pairParams[2];  // [0] the focus pair's, [1] the cut's
 unsigned long long pairParamsSwaps[2] = {0, 0};
 unsigned pairParamsLogged = 0;
-bool pairParamsOn = true;  // Ctrl+Alt+T (development builds): off for the A/B
+bool pairParamsOn = true;  // Ctrl+Alt+B (development builds): off for the A/B
 std::vector<float> pairParamsScratch;
 ID3D11Buffer* pair_params_cb(ID3D11Buffer* b) {
     if (!pairParamsOn || !b || !hzbSize[0] || !hzbSize[1] || valueMap.entries.empty())
@@ -12609,15 +12609,15 @@ void api_focus_frame_end() {
             }
             uDown = held;
         }
-        {  // Ctrl+Alt+T: the translucency parameters of two-eye draws (pair_params_cb) on / off
+        {  // Ctrl+Alt+B: the translucency parameters of two-eye draws (pair_params_cb) on / off
             static bool tDown = false;
             const bool held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
-                              (GetAsyncKeyState('T') & 0x8000);
+                              (GetAsyncKeyState('B') & 0x8000);
             if (held && !tDown) {
                 pairParamsOn = !pairParamsOn;
                 for (auto& m : pairParams)
                     m.clear();
-                simqvfr::logf("acc api focus: switch T (frame %llu): two-eye draws' translucency parameters converted: %s "
+                simqvfr::logf("acc api focus: switch B (frame %llu): two-eye draws' translucency parameters converted: %s "
                               "(swaps so far: focus pair %llu, cut %llu)",
                               static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)), pairParamsOn ? "ON" : "off",
                               pairParamsSwaps[0], pairParamsSwaps[1]);
