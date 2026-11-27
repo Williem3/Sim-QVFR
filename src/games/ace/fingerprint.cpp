@@ -205,7 +205,9 @@ bool ace_fingerprints_start(const wchar_t* ini, std::string* why) {
         if (was[0] && swscanf_s(was, L"%d %63ls", &revision, which, static_cast<unsigned>(std::size(which))) == 2 &&
             revision == ace_fp::kRevision) {
             const int id = ace_fp::parse_forced(which);
-            const std::string name(which, which + wcslen(which));
+            std::string name;  // a fingerprint's name (ASCII): each wide character narrowed on its own
+            for (const wchar_t* c = which; *c; ++c)
+                name.push_back(*c < 0x80 ? static_cast<char>(*c) : '?');
             record(id >= 0 ? id : ace_fp::kSceneRootSignature, false,
                    "failed in an earlier launch of this exe: " + name + "; ace-fingerprints.ini next to the layer", false);
         }
