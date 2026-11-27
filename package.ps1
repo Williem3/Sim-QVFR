@@ -252,7 +252,8 @@ try {
                         'mods\ace\sim-qvfr-ace.dll', 'mods\ace\mod.json', 'mods\ace\layout.json',
                         'mods\lmu\sim-qvfr-lmu.dll', 'mods\lmu\mod.json', 'mods\lmu\layout.json',
                         'mods\rf2\sim-qvfr-rf2.dll', 'mods\rf2\mod.json', 'mods\rf2\layout.json',
-                        'mods\acc\sim-qvfr-acc.dll', 'mods\acc\mod.json', 'mods\acc\layout.json')
+                        'mods\acc\sim-qvfr-acc.dll', 'mods\acc\mod.json', 'mods\acc\layout.json',
+                        'mods\acc\settings.json')
     if ($Nightly) {
         foreach ($file in $firstPartyMods) {
             $target = Join-Path $stage $file

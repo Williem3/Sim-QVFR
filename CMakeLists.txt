@@ -456,6 +456,9 @@ if(SIM_QVFR_ACC_AS_MOD)
             $<TARGET_FILE_DIR:sim_qvfr_acc>/mod.json
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/acc/layout.json
             $<TARGET_FILE_DIR:sim_qvfr_acc>/layout.json)
+  add_custom_command(TARGET sim_qvfr_acc POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/src/games/acc/settings.json
+            $<TARGET_FILE_DIR:sim_qvfr_acc>/settings.json)
   add_dependencies(sim_qvfr sim_qvfr_acc)
   # The same sources linked straight into the test program, for the tests of ACC's code itself.
   add_library(sim_qvfr_acc_inproc STATIC ${SIM_QVFR_ACC_SOURCES})

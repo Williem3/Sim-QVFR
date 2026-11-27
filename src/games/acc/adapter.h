@@ -11,5 +11,7 @@ namespace acc {
 simqvfr::games::GameAdapter& adapter();
 // Its game-mod table (mod_entry.cpp): the core calls it built in, or the mod DLL exports it (SIM_QVFR_ACC_AS_MOD).
 const SqvfrMod* mod_entry(const SqvfrHost* host);
+// ACC's own settings (settings.json: leaf edges) read from the host again, applied when they changed.
+void read_mod_settings();
 
 }  // namespace acc

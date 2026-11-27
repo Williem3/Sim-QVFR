@@ -20,10 +20,10 @@ inline constexpr simqvfr::games::GameInfo kGame = {
     // runtime on the session's D3D11 device; its quad roles need a Cheeky build that registers D3D11 game views).
     // Not frame generation: Cheeky's layer can't capture our D3D11 frames for it (native passthrough), so ACC was
     // never paced to the generated rate (docs/recon-acc.md). Sharpening (the D3D11 compositor's CAS).
-    // Leaf edges (the API path's focus views: api_focus.cpp leaf_twin).
+    // Leaf edges: ACC's own setting on the mod line (settings.json, read by mod_entry.cpp), not the core's slider.
     // Multi-view rendering, always on (api_focus.cpp: NVIDIA's or instancing, beside the cut eyes). No showcase, no GPU
     // regulator.
-    {true, true, true, true, false, false, false, false, true, false, false, false, false, false, false, false, false, false, true, true},
+    {true, true, true, true, false, false, false, false, true, false, false, false, false, false, false, false, false, false, false, true},
     kBuilds, std::size(kBuilds),
     false,
     L"AC2\\Saved\\Crashes",  // UE4CC-Windows-<id>_0000\: UE4Minidump.dmp, CrashContext.runtime-xml, AC2.log
