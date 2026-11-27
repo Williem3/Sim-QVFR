@@ -211,7 +211,7 @@ add_library(sim_qvfr_core STATIC
   src/probe/probe.cpp src/probe/hang_watch.cpp src/probe/aftermath.cpp
   src/probe/d3d11_capture.cpp src/probe/d3d12_trace.cpp src/probe/dred.cpp src/probe/pass_census.cpp src/probe/pix_capture.cpp src/probe/cpp_exceptions.cpp src/probe/gpu_frame_timer.cpp src/probe/d3d11_compose_timer.cpp src/probe/gpu_load.cpp src/probe/cpu_load.cpp src/probe/cpu_placement.cpp src/probe/cpu_isolation.cpp src/probe/cpu_profile.cpp src/probe/vram_census.cpp src/probe/run_exit.cpp
   src/probe/d3d12_vtable_index.c
-  src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp
+  src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp
   src/quad/compositor.cpp src/quad/helmet_pieces.cpp src/quad/d3d11_compositor.cpp src/quad/d3d11_view_resample.cpp src/quad/d3d11_depth_probe.cpp src/quad/d3d11_fixation.cpp src/quad/focus_outline.cpp src/quad/settings_menu.cpp src/quad/menu_panel.cpp
   src/quad/osd.cpp src/quad/osd_panel.cpp src/quad/showcase.cpp src/quad/shared_state.cpp src/quad/qvfr_optimizer.cpp src/cheeky/cheeky_host.cpp
   src/input/hotkeys.cpp src/profile/profiles.cpp src/input/pad_input.cpp)
@@ -923,6 +923,14 @@ target_include_directories(settings_menu_test PRIVATE src ${THIRD_PARTY}/openxr/
 target_compile_definitions(settings_menu_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 # The documented ini, for timing a menu step on a file of its size (each ini write rewrites it).
 target_compile_definitions(settings_menu_test PRIVATE SIM_QVFR_DOCUMENTED_INI="${CMAKE_CURRENT_SOURCE_DIR}/manifest/sim-qvfr.ini")
+
+# Offline check of a mod's own settings in the headset menu: settings.json read by the core, its page, its ini round
+# trip with the launcher's card (tests/mod_settings_menu_test.cpp).
+sim_qvfr_test(mod_settings_menu_test tests/mod_settings_menu_test.cpp)
+target_include_directories(mod_settings_menu_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(mod_settings_menu_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
+  SIM_QVFR_ACC_SETTINGS="${CMAKE_CURRENT_SOURCE_DIR}/src/games/acc/settings.json")
+target_compile_options(mod_settings_menu_test PRIVATE /utf-8)
 target_compile_options(settings_menu_test PRIVATE /utf-8)
 target_link_libraries(settings_menu_test PRIVATE sim_qvfr_core)
 
@@ -1006,7 +1014,7 @@ add_library(sim_qvfr_launcher_shared OBJECT src/games/games.cpp src/launcher/set
   src/launcher/game_tabs.cpp src/launcher/lmu_game_settings.cpp src/launcher/game_settings_snapshot.cpp src/launcher/report.cpp src/launcher/launch_plan.cpp src/launcher/layer_order.cpp
   src/launcher/explicit_layers.cpp src/launcher/session_history.cpp src/launcher/preflight.cpp src/input/hotkeys.cpp
   src/launcher/leftovers.cpp
-  src/launcher/log_retention.cpp src/launcher/signature_check.cpp src/launcher/mod_catalog.cpp src/launcher/mod_update.cpp src/launcher/crash_blame.cpp src/launcher/safe_mode.cpp src/mod_api/mod_trust.cpp
+  src/launcher/log_retention.cpp src/launcher/signature_check.cpp src/launcher/mod_catalog.cpp src/launcher/mod_update.cpp src/launcher/crash_blame.cpp src/launcher/safe_mode.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp
   src/profile/profiles.cpp src/launcher/update_check.cpp src/launcher/install.cpp src/quad/osd.cpp)
 target_include_directories(sim_qvfr_launcher_shared PRIVATE src)
 target_compile_definitions(sim_qvfr_launcher_shared PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)

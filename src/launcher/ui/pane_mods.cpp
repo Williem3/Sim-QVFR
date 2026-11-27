@@ -22,6 +22,7 @@
 #include "../core_cards.h"
 #include "../mod_update.h"
 #include "../report.h"
+#include "../settings.h"
 #include "../update_check.h"
 #include "launcher_version.h"
 #include "../../games/game.h"
@@ -1181,6 +1182,18 @@ void mods_status_poll() {
 
 namespace {
 
+// A running game reads its mods' settings from its launch's copy of the ini (runtime.ini's live_ini), not the
+// launcher's: mod `id`'s values (as the launcher's ini now holds them) copied there, so a change on the card reaches the
+// drive, as the headset menu's does (it writes both). Only the values that differ; nothing while no game runs.
+void push_mod_live(const std::wstring& id) {
+    const std::wstring running = running_live_ini(runtime_info_path());
+    if (running.empty() || _wcsicmp(running.c_str(), app.ini.c_str()) == 0)
+        return;
+    for (const ModEntry& m : app.mods)
+        if (m.id == id && !m.settings.empty())
+            mod_api::write_mod_values(running, m.id, m.settings, mod_values(app.ini, m.id, m.settings));
+}
+
 // A PNG of a mod's folder (its game's icon, a settings image) decoded once (WIC) into premultiplied BGRA for
 // Canvas::image; empty when it can't be (or is larger than kModImageSide).
 struct Icon {
@@ -1419,6 +1432,8 @@ void edit_number(size_t i, size_t k) {
                         narrow += c == L',' ? '.' : c < 0x80 ? static_cast<char>(c) : '?';
                 if (!write_mod_setting(app.ini, id, setting, narrow))
                     notify(tr(L"Not set"), trf(L"“{text}” isn’t a number.", {{L"text", text}}));
+                else
+                    push_mod_live(id);
                 InvalidateRect(app.hwnd, nullptr, FALSE);
                 return;
             }
@@ -1471,8 +1486,10 @@ void mods_sliders_flush() {
                 app.modSliders[n] == app.modSlidersWritten[n])
                 continue;
             const int pos = std::clamp(app.modSliders[n], 0, s.steps());
-            if (write_mod_setting(app.ini, app.mods[mod].id, s, mod_number_text(s.min + pos * s.step, s)))
+            if (write_mod_setting(app.ini, app.mods[mod].id, s, mod_number_text(s.min + pos * s.step, s))) {
                 app.modSlidersWritten[n] = pos;
+                push_mod_live(app.mods[mod].id);
+            }
         }
 }
 
@@ -1576,7 +1593,8 @@ bool mods_press(Ctl id, int option) {
         case ModSetting::Kind::Number: edit_number(i, k); return true;
         case ModSetting::Kind::Preset:
             if (option >= 0 && option < static_cast<int>(s.options.size()))  // Custom (after them) sets nothing
-                apply_mod_preset(app.ini, m.id, m.settings, s, static_cast<size_t>(option));
+                if (apply_mod_preset(app.ini, m.id, m.settings, s, static_cast<size_t>(option)))
+                    push_mod_live(m.id);
             InvalidateRect(app.hwnd, nullptr, FALSE);
             return true;
         case ModSetting::Kind::Toggle: value = values.at(s.key) == "1" ? "0" : "1"; break;
@@ -1587,7 +1605,8 @@ bool mods_press(Ctl id, int option) {
             break;
         default: return true;
         }
-        write_mod_setting(app.ini, m.id, s, value);
+        if (write_mod_setting(app.ini, m.id, s, value))
+            push_mod_live(m.id);
         InvalidateRect(app.hwnd, nullptr, FALSE);
         return true;
     }

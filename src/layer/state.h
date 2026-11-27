@@ -669,6 +669,8 @@ struct IniSnapshot {
     ClockPlacement clock;
     Hotkeys hotkeys;
     std::wstring restartKeys;
+    // The loaded mods' own settings (mod_api/mod_loader.h loaded_mod_settings), by mod id: the headset menu's mod pages.
+    std::vector<std::pair<std::wstring, mod_api::ModValues>> mods;
     uint64_t writesBefore = 0;  // ini_write_later's writes done before it was read (menu_values_changed)
 };
 

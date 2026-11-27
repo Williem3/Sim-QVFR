@@ -22,6 +22,7 @@
 #include "input/hotkeys.h"
 #include "lang.h"
 #include "log.h"
+#include "mod_api/mod_loader.h"
 #include "profile/profiles.h"
 #include "quad/focus_turn.h"
 #include "quad/menu_panel.h"
@@ -145,6 +146,10 @@ void menu_values_changed(const IniSnapshot& s) {
         return;
     menu.model.values = s.menu;
     menu.model.cheeky.values = s.cheeky;
+    for (MenuMod& m : menu.model.mods)  // the launcher's Mod settings card changed one
+        for (const auto& [id, values] : s.mods)
+            if (id == m.id)
+                m.values = values;
     menu.dirty = true;
 }
 
@@ -271,6 +276,15 @@ void menu_open(int64_t now) {
         }
         if (!stepPending)
             menu.model.values = read_menu_values(live.ini.c_str());
+        // The mods the game runs with that have settings of their own (settings.json, read when each loaded): a page
+        // each, their values as [mod_<id>] of the ini holds them.
+        if (menu.model.mods.empty())
+            for (const mod_api::LoadedModSettings& m : mod_api::loaded_mod_settings())
+                if (!m.settings.empty())
+                    menu.model.mods.push_back({m.id, m.name, m.settings, {}});
+        if (!stepPending)
+            for (MenuMod& m : menu.model.mods)
+                m.values = mod_api::mod_values(live.ini, m.id, m.settings);
         menu.model.cheeky = {cheeky_running(), cheeky_version(),
                              stepPending ? menu.model.cheeky.values : read_cheeky_settings(live.ini.c_str())};
         menu.model.launch = menu_launch_sizes();
@@ -356,10 +370,13 @@ void menu_press(MenuKey key, int64_t now) {
         menu_profile_use();
         return;
     }
-    menu.model.profileChanged = menu.model.profile >= 0;
-    if (optimize.optimizer.running()) {  // a value changed by hand: the optimizer's measurements no longer hold
-        optimize.optimizer.cancel();
-        log_line("optimize: stopped (a setting was changed)");
+    const int mod = std::exchange(menu.model.modChanged, -1);
+    if (mod < 0) {
+        menu.model.profileChanged = menu.model.profile >= 0;
+        if (optimize.optimizer.running()) {  // a value changed by hand: the optimizer's measurements no longer hold
+            optimize.optimizer.cancel();
+            log_line("optimize: stopped (a setting was changed)");
+        }
     }
     {  // what was set, to check against what applies ("live:", "cheeky: settings applied"); English in any language
         const std::vector<MenuLine> lines = menu_lines(menu.model, false);
@@ -373,6 +390,20 @@ void menu_press(MenuKey key, int64_t now) {
             logf("settings menu: %ls%ls: %ls -> %ls", menu_page_name(menu.model, false).c_str(), section.c_str(),
                  lines[i].label.c_str(), lines[i].value.c_str());
         }
+    }
+    if (mod >= 0 && mod < static_cast<int>(menu.model.mods.size())) {
+        // A mod's own setting: [mod_<id>] of the ini the mod reads (this launch's copy, mod_api mods_ini) and of the
+        // launcher's (SIM_QVFR_SETTINGS: every game's, as its Mod settings card writes it, never a game's own copy),
+        // in the card's format, only the values that differ. The mod takes it when it next reads its settings.
+        const MenuMod& m = menu.model.mods[static_cast<size_t>(mod)];
+        menu.lastWrite = ini_write_later([ini = live.ini, settings = menu.settingsIni, id = m.id, entries = m.settings,
+                                          values = m.values] {
+            if (!ini.empty())
+                mod_api::write_mod_values(ini, id, entries, values);
+            if (!settings.empty() && settings != ini)
+                mod_api::write_mod_values(settings, id, entries, values);
+        });
+        return;
     }
     // Written on the ini worker (off the render thread), to the ini the layer reloads and the launcher's
     // (the next launch starts from them); the live reload follows within a frame or two. Steps quicker than the

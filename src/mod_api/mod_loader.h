@@ -4,7 +4,9 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
+#include "mod_settings.h"
 #include "mod_trust.h"
 #include "plugin_adapter.h"
 
@@ -32,5 +34,20 @@ std::unique_ptr<PluginAdapter> load_mod_dll(const std::wstring& path, const game
 std::unique_ptr<PluginAdapter> load_checked_mod(const std::wstring& path, const std::wstring& id, const std::wstring& ini,
                                                 const games::GameInfo* game, bool firstPartyPath, bool onlineLaunch,
                                                 TrustVerdict& verdict, std::string& why);
+
+// A loaded mod's own settings, for the headset menu (quad/settings_menu.h MenuMod): its id (its mods\<id> folder, its
+// ini section [mod_<id>]), its name (mod.json "name"; its id without one) and settings.json's entries (none: no file,
+// or one that can't be used, said in `error`).
+struct LoadedModSettings {
+    std::wstring id, name;
+    std::vector<ModSetting> settings;
+    std::wstring error;
+};
+// Mod `id`'s settings.json and mod.json in `folder` (the folder its DLL is in), as the launcher reads them
+// (mod_settings.h parse_mod_settings).
+LoadedModSettings read_loaded_mod_settings(const std::wstring& id, const std::wstring& folder);
+// Mods that loaded into this process (load_checked_mod notes each), in load order, for the headset menu.
+void note_loaded_mod(LoadedModSettings mod);
+std::vector<LoadedModSettings> loaded_mod_settings();
 
 }  // namespace simqvfr::mod_api

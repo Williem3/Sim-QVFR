@@ -3,7 +3,12 @@
 #include <windows.h>
 
 #include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <sstream>
 
+#include "../json.h"
+#include "../log.h"
 #include "../module_path.h"
 
 namespace simqvfr::mod_api {
@@ -98,7 +103,84 @@ std::unique_ptr<PluginAdapter> load_checked_mod(const std::wstring& path, const 
         mod = load_mod_dll(path, game, why, narrow(id),
                            verdict.trust == ModTrust::Official || verdict.trust == ModTrust::FirstPartyUnsignedBuild);
     CloseHandle(hold);
+    if (mod) {  // its own settings, for the headset menu
+        LoadedModSettings settings = read_loaded_mod_settings(id, std::filesystem::path(path).parent_path().wstring());
+        if (!settings.error.empty())
+            logf("mod %ls: settings.json not used (%ls): no headset menu page", id.c_str(), settings.error.c_str());
+        else if (!settings.settings.empty())
+            logf("mod %ls: %zu settings in settings.json, its own page in the headset menu (%ls)", id.c_str(),
+                 settings.settings.size(), settings.name.c_str());
+        note_loaded_mod(std::move(settings));
+    }
     return mod;
+}
+
+namespace {
+
+// A small text file (at most 256 KB, as the launcher reads them), or false.
+bool read_small(const std::filesystem::path& path, std::string& text) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || std::filesystem::file_size(path, ec) > 256 * 1024)
+        return false;
+    std::ifstream in(path, std::ios::binary);
+    if (!in)
+        return false;
+    std::ostringstream s;
+    s << in.rdbuf();
+    text = s.str();
+    return true;
+}
+
+std::wstring utf8_wide(const std::string& s) {
+    if (s.empty())
+        return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring w(static_cast<size_t>(n > 0 ? n : 0), L'\0');
+    if (n > 0)
+        MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
+
+std::mutex loadedMutex;
+std::vector<LoadedModSettings> loaded;
+
+}  // namespace
+
+LoadedModSettings read_loaded_mod_settings(const std::wstring& id, const std::wstring& folder) {
+    LoadedModSettings m;
+    m.id = id;
+    m.name = id;
+    std::string text;
+    json::Value root;
+    if (read_small(std::filesystem::path(folder) / L"mod.json", text) && json::parse(text, root) &&
+        root.type == json::Value::Type::Object) {
+        std::wstring name = utf8_wide(root.string_at("name"));
+        name.erase(std::remove_if(name.begin(), name.end(), [](wchar_t c) { return c < 0x20; }), name.end());
+        if (name.size() > 60)
+            name.resize(60);
+        if (!name.empty())
+            m.name = name;
+    }
+    text.clear();
+    if (read_small(std::filesystem::path(folder) / L"settings.json", text) &&
+        !parse_mod_settings(text, m.settings, m.error))
+        m.settings.clear();
+    return m;
+}
+
+void note_loaded_mod(LoadedModSettings mod) {
+    std::lock_guard guard(loadedMutex);
+    for (LoadedModSettings& m : loaded)
+        if (m.id == mod.id) {
+            m = std::move(mod);
+            return;
+        }
+    loaded.push_back(std::move(mod));
+}
+
+std::vector<LoadedModSettings> loaded_mod_settings() {
+    std::lock_guard guard(loadedMutex);
+    return loaded;
 }
 
 }  // namespace simqvfr::mod_api

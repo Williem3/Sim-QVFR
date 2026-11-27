@@ -218,8 +218,10 @@ std::vector<uint32_t> draw_menu_panel(const std::wstring& title, const MenuResol
         // The value whole, right-aligned, as far left as it needs (a longer language; the label is cut shorter), to 120
         // px from the margin at most.
         const int valueLeft = std::max(kMargin + 120, kPanelWidth - kMargin - valueWidth);
-        text(dc, lineFont, line.label, kMargin, top, valueLeft - 16, top + kLineHeight, kLabel, DT_LEFT | DT_END_ELLIPSIS);
-        text(dc, lineFont, value, valueLeft - 24, top, kPanelWidth - kMargin, top + kLineHeight, line.capped ? kCapped : kLabel,
+        // A mod's entry its enable_if turns off: dim, as the launcher greys it.
+        const auto ink = line.disabled ? kDim : kLabel;
+        text(dc, lineFont, line.label, kMargin, top, valueLeft - 16, top + kLineHeight, ink, DT_LEFT | DT_END_ELLIPSIS);
+        text(dc, lineFont, value, valueLeft - 24, top, kPanelWidth - kMargin, top + kLineHeight, line.capped ? kCapped : ink,
              DT_RIGHT);
     };
     std::vector<std::wstring> red;
