@@ -24,38 +24,6 @@ constexpr size_t kStackCopy = 64 * 1024;  // the top of a stack copied per sampl
 constexpr int kMaxFrames = 48;
 constexpr size_t kTop = 25;
 
-// Games' functions mapped so far (static analysis, docs/recon-ace.md and games/ace/abi.h), by RVA of their start, per
-// game module. Other games' functions show as module+offset: their names stay in the local recon notes.
-struct Label {
-    uint32_t rva;
-    const char* name;
-};
-constexpr Label kAceLabels[] = {
-    {0x1d43090, "renderer init"},
-    {0x1d6bfd0, "instance visibility batch merge"},
-    {0x1d84a80, "frame builder"},
-    {0x1d922b0, "view viewport"},
-    {0x1d92f50, "view record"},
-    {0x1d96c80, "tile culling setup"},
-    {0x1da1e20, "volumetrics setup"},
-    {0x1db19c0, "pass executor"},
-    {0x1dc4b70, "per-view pass setup"},
-    {0x1dc68e0, "per-view pass setup (2)"},
-    {0x1dc7f50, "viewCount"},
-    {0x1f7a6e0, "final pass"},
-    {0x1f8fa40, "DLSS parameters"},
-    {0x1f90430, "DLSS feature create"},
-    {0x1f920f0, "DLSS evaluate"},
-};
-struct GameLabels {
-    const wchar_t* module;
-    const Label* labels;
-    size_t count;
-};
-constexpr GameLabels kGameLabels[] = {
-    {L"AssettoCorsaEVO.exe", kAceLabels, std::size(kAceLabels)},
-};
-
 // Frame ends (cpu_profile_mark_frame), QPC ticks, while a capture runs: a quarter million is over 45 minutes at 90 fps.
 constexpr size_t kMaxMarks = size_t{1} << 18;
 // Plain words, read and written through std::atomic_ref (mark): an array of std::atomic this size cost MSVC 4.6 s of
@@ -266,22 +234,11 @@ const Exports& exports_of(uint64_t base) {
     return e;
 }
 
-// "module!symbol", "AssettoCorsaEVO.exe+0x1d84a80 (frame builder)" or "module+0xRVA".
+// "module!symbol" or "module+0xRVA".
 std::wstring function_name(Symbols& symbols, uint64_t start) {
     uint64_t base = 0;
     const std::wstring module = module_name(start, base);
     wchar_t text[512];
-    for (const GameLabels& game : kGameLabels) {
-        if (_wcsicmp(module.c_str(), game.module) != 0)
-            continue;
-        const uint64_t rva = start - base;
-        for (size_t i = 0; i < game.count; ++i)
-            if (game.labels[i].rva == rva) {
-                _snwprintf_s(text, _TRUNCATE, L"%ls+0x%llx (%hs)", module.c_str(), static_cast<unsigned long long>(rva),
-                             game.labels[i].name);
-                return text;
-            }
-    }
     if (symbols.ready) {
         alignas(SYMBOL_INFOW) uint8_t buffer[sizeof(SYMBOL_INFOW) + 256 * sizeof(wchar_t)] = {};
         auto* info = reinterpret_cast<SYMBOL_INFOW*>(buffer);

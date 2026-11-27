@@ -8,9 +8,13 @@
 #include <vector>
 
 #include "../../log.h"
+#include "fingerprint.h"
 #include "replay_shaders.h"
 
 namespace simqvfr::replay_detail {
+
+// Our descriptors at the top of ACE's bindless range: the range scene_root_signature checks is the one assumed here.
+static_assert(kBindlessRange == ace_fp::kBindlessDescriptors, "fingerprint.h's bindless range is replay_shaders.h's");
 
 // ---- R2b: the focus views' light tiles ------------------------------------------------------------------------------
 

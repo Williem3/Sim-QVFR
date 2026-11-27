@@ -30,21 +30,13 @@ ACEvoPerf and Sim-QVFR work together, with one setting to check: **in `acevo_per
 `single_pass_stereo = false`.** Leave the line out or set it to `true`. Set to `false`, it turns off what Sim-QVFR
 needs, and the sharp area won't appear.
 
-## If something looks wrong: the earlier method
+## After a game update
 
-Sim-QVFR's earlier way of running in Assetto Corsa EVO is still there for a while. Try it only if you see a problem
-with Sim-QVFR on (a wrong picture, a crash) that doesn't happen without it, and tell us about it with **Report an
-issue…** (**Game › Get help**): it will be removed in a later release, so we need to know what it fixes for you.
-
-To use it, pick Assetto Corsa EVO in the launcher and close the launcher. Then open `sim-qvfr.ini` (next to
-`sim-qvfr-launcher.exe`) with Notepad and add these two lines at the end (or the second
-line under an existing `[experiment]` line):
-
-```
-[experiment]
-ace_legacy_views4=1
-```
-
-Delete the line again to go back.
+At every start Sim-QVFR checks that the game still has what it draws the focus views with: the single-pass stereo
+setting and the shape of the game's drawing work. It doesn't go by the exe's version, so it keeps working through
+updates that leave those alone. If an update changed them, Sim-QVFR stays off for that build and the game runs as
+normal, without foveated rendering: the headset shows a message, and the launcher's **Launch checks** say so before
+the next launch. Look for a Sim-QVFR release for the new build then, and if something looks wrong with Sim-QVFR on
+that doesn't happen without it, tell us with **Report an issue…** (**Game › Get help**).
 
 How Sim-QVFR works in Assetto Corsa EVO: [How it works](how-it-works.md#assetto-corsa-evo).

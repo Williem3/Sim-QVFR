@@ -323,9 +323,12 @@ sets Focus views (full resolution, or drawn smaller and upscaled) and Focus pres
 default unless you're curious).
 ACEvoPerf users: in acevo_perf.ini, don't set single_pass_stereo = false (leave the line out or set it
 to true); false turns off what Sim-QVFR needs and the sharp area won't appear.
-The earlier method is still there for a while: if you see a problem with Sim-QVFR on that doesn't
-happen without it, add the line ace_legacy_views4=1 under [experiment] in sim-qvfr.ini (the launcher
-closed), and tell us with Report an issue...: it will be removed in a later release.
+After a game update: at every start Sim-QVFR checks that the game still has what it draws the focus
+views with (the single-pass stereo setting and the shape of the game's drawing work), not the exe's
+version, so it keeps working through updates that don't change those. If an update did change them,
+Sim-QVFR stays off for that build and the game runs as normal, without foveated rendering; the headset
+shows a message, and the launcher's Launch checks say so before the next launch. Look for a Sim-QVFR
+release for the new build then.
 Finding the game's single-pass stereo setting by name follows ACEvoPerf's approach (by ecstra, MIT
 licence: licenses\ACEvoPerf-LICENSE.txt).
 

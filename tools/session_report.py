@@ -175,7 +175,7 @@ def report(path, all_problems):
             if out not in periphery:
                 eye = re.search(r"eye (\w+)", m).group(1)
                 note = (f"cheeky: {eye} periphery view composed at {out}, its rect is {'/'.join(sorted(periphery))}: "
-                        f"the periphery won't match the focus box (stale NGX OutWidth; views4_dlss_extent)")
+                        f"the periphery won't match the focus box (stale NGX OutWidth)")
                 probs.setdefault(f"cheeky periphery {eye} {out}", [s, note, 0])[2] += 1
     if probs:
         items = list(probs.values())

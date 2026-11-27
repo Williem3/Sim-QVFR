@@ -77,6 +77,16 @@ void notice_set(std::wstring title, std::vector<std::wstring> lines) {
 
 bool notice_pending() { return !notice.title.empty(); }
 
+void notice_unsupported_build() {
+    const games::GameInfo* g = games::current_game();
+    notice_set(lang::tr(L"Sim-QVFR is off"),
+               {lang::trf(L"This {game} build isn’t one Sim-QVFR supports, so the game runs as normal, "
+                          L"without foveated rendering. The game has probably been updated.",
+                          {{L"game", g ? g->name : L""}}),
+                lang::tr(L"Look for a Sim-QVFR release for the new build. The launcher’s Launch checks say the "
+                         L"same before a launch.")});
+}
+
 namespace {
 
 constexpr size_t kOsdHistory = 150;

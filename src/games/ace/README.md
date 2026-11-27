@@ -1,36 +1,40 @@
 # Assetto Corsa EVO
 
-Kunos's own engine, D3D12, OpenXR VR with `-vr`. Pinned to one `AssettoCorsaEVO.exe` build (`game.h`);
-every address in `abi.h` comes from that build, with how it was found.
+Kunos's own engine, D3D12, OpenXR VR with `-vr`. QVFR is the API path: ACE renders its own two eyes with its own
+single-pass stereo (the one flag the layer writes, found by name), and the focus views are replayed from ACE's command
+lists at the Direct3D 12 level. No address of any one build is used: whether the API path runs on the build in use is
+decided at run time by its fingerprints (`fingerprint.h`), so a game update that leaves those alone changes nothing.
 
 | File | What it does |
 | --- | --- |
-| `game.h` | Identity: exe, Steam app id 3058630, the supported build's SHA-256 |
-| `abi.h` | Renderer offsets, function RVAs and anchor bytes, with notes from static analysis and test runs |
-| `adapter.cpp` | ACE's `GameAdapter`: forwards QVFR to views4 and reads ACE's own diagnostics from the ini |
-| `views4.cpp` | QVFR: the renderer draws 4 views per VR frame (see below) |
-| `stubs.h` | A tiny x64 assembler for the code stubs views4 patches in |
-| `views3.cpp`, `double_render.cpp` | Early research experiments (`mode=views3`, `mode=double_render`, which crashes ACE) |
-| `batch_watch.cpp` | Log-only watch on the instance visibility batch against ACE's limits |
-| `dlss_extent.cpp`, `ngx_extent.h` | Each DLSS feature's own output size in NGX's parameters at its evaluation (views4) |
+| `game.h` | Identity: exe, Steam app id 3058630, the SHA-256 of the build Sim-QVFR was tested on (a log label) |
+| `adapter.cpp` | ACE's `GameAdapter`: the focus mask and the fixation distance of the API path |
+| `fingerprint.h` | The fingerprints, pure: root signature layouts, the scene and pass expectations, the gate |
+| `fingerprint.cpp`, `fingerprint_gate.h` | The gate at run time: the facts, the log lines, a failure remembered per exe |
+| `stereo_flag.cpp` | ACE's `single_pass_stereo` flag: found by its name and bool registration, then turned on |
+| `replay_*.cpp` | The API path (`replay_internal.h` has the file map) |
 
-## How QVFR works in ACE (views4)
+## The fingerprints
 
-ACE's VR path keeps its stereo view mode (mode 1); only the view count grows to 4 where it counts:
+Each is checked before anything that depends on it is written, hooked into or bound, and any that fails turns the API
+path off with an `ace fingerprint: <name> FAILED (<why>)` line; the game then renders as without Sim-QVFR and the
+headset shows the "Sim-QVFR is off" notice.
 
-- `viewCount()` returns 4 to an allowlist of call sites (`views4_callers` picks them).
-- The viewport function lays the four views out in ACE's target (`quad/views4_layout.h`).
-- Per-view records, the 3-slot camera block and the history slots fold views 2–3 onto the eyes'
-  slots, or point at "phantom renderers" in layer memory for the focus views' own cameras.
-- Tiled light culling, fog, the lighting loops and DLSS get per-view state for all four views.
-- The layer doubles the eye width ACE sees, so its double-wide target holds four eye-sized views.
+- `exe`, `stereo_flag`: at instance creation (`layer/config.cpp`), before ACE gets its eyes' sizes. A failure here is a
+  launch as `mode=off`.
+- `scene_root_signature`: every root signature ACE makes is read (an early `CreateRootSignature` hook); until the scene
+  one is seen and matches, the replay hooks pass every call straight through. None within 900 frames of the replay's
+  start: failed.
+- `pass_layout`: each named pass's root signature at its first dispatch or draw, before it is captured or patched.
 
-The comments in `abi.h` and `views4.h` explain each patch and the run that called for it.
+A failure that is about the build (not a test, not "never seen") is remembered for that exe in `ace-fingerprints.ini`
+next to the layer, so its next launches start as `mode=off` until a Sim-QVFR with other fingerprints
+(`ace_fp::kRevision`). On the build in `game.h` a mismatch of `scene_root_signature` or `pass_layout` is logged as the
+expectation's mistake and the path runs as tested. `[experiment] ace_fingerprint_fail=<name>` (a test) acts as if that
+fingerprint failed, on any build, and is never remembered.
 
-## ACE-only ini keys
-
-`[experiment]` `views4_callers`, `views4_borrow`, `views4_eyes_only_advance`,
-`views4_shadow_view1_plain`, `views4_screen_size_legacy`, `views4_dlss_extent` and `batch_watch` are read by `adapter.cpp`,
-not the layer. `manifest/sim-qvfr.ini` documents them.
+The old 4views path (ACE's renderer patched at one build's addresses: `abi.h`, `views4.cpp`, `views3.cpp`,
+`double_render.cpp`, `batch_watch.cpp`, `dlss_extent.cpp`, the engine probes) is on the branch
+`deprecate/ace-abi-addresses`.
 
 The static-analysis notes (`docs/recon-ace.md`) are kept out of the repository.
