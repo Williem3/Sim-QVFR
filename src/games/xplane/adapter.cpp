@@ -9,6 +9,7 @@
 #include "../../log.h"
 #include "../../quad/qvfr_settings.h"
 #include "../diag_switches.h"
+#include "../qvfr_off.h"
 #include "abi.h"
 #include "four_views.h"
 #include "game.h"
@@ -257,9 +258,20 @@ public:
     void early_start(const wchar_t* ini) override {
         simqvfr::logf("xplane: layer loaded early (at X-Plane's Vulkan start): patching now");
         patched_ = true;
+        simqvfr::games::qvfr_off_test_load(ini);  // (before load_experiment: the patches go in now)
+        if (qvfr_wanted(ini) && simqvfr::games::qvfr_off_test_start()) {
+            // [experiment] qvfr_off_test=1 (development builds): nothing patched, as on a build whose code doesn't match.
+            simqvfr::log_line("xplane: QVFR not patched in: [experiment] qvfr_off_test=1");
+            simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::GameBuild, "forced by [experiment] qvfr_off_test");
+            fourViews_ = apply_all(ini);
+            return;
+        }
         if (qvfr_wanted(ini)) {
             bool fourLayers = false;
             qvfr_ = apply_qvfr(ini, fourLayers);
+            if (!qvfr_)  // (the lines above name the code that isn't this build's)
+                simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::GameBuild,
+                                         "xplane: QVFR's code anchors aren't this X-Plane build's");
             // Diagnostic switches (xplane_diag=1): SSR, AO and the sun's shadow (four_views_set_diagnostics).
             if (diag_.start(ini, L"xplane", {L"ssr", L"ao", L"shadow"}))
                 simqvfr::logf("xplane: diagnostic switches read from %ls", diag_.ini().c_str());
