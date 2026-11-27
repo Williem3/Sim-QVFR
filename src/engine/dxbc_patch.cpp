@@ -1583,6 +1583,163 @@ EyeMarch add_eye_march(const uint8_t* data, size_t size, const EyeMarchOptions& 
     return r;
 }
 
+EyeTrace add_eye_trace(const uint8_t* data, size_t size, const EyeTraceOptions& options) {
+    EyeTrace r;
+    std::vector<Chunk> chunks;
+    if (!read_chunks(data, size, chunks)) {
+        r.error = "not a DXBC container";
+        return r;
+    }
+    Chunk* program = nullptr;
+    for (Chunk& ch : chunks)
+        if (ch.fourcc == fourcc("SHDR") || ch.fourcc == fourcc("SHEX"))
+            program = &ch;
+    if (!program || program->data.size() < 8) {
+        r.error = "no SHDR/SHEX";
+        return r;
+    }
+    const auto* tokens = reinterpret_cast<const uint32_t*>(program->data.data());
+    const uint32_t version = tokens[0], length = tokens[1];
+    if ((version >> 16) != 0) {
+        r.error = "not a pixel shader";
+        return r;
+    }
+    if (size_t{length} * 4 > program->data.size() || length < 2) {
+        r.error = "program length";
+        return r;
+    }
+    constexpr uint32_t kOpIf = 31, kOpElse = 18, kOpEndIf = 21;
+    const auto index_at = [](const uint32_t* t, size_t at) {
+        size_t i = at + 1;
+        for (bool extended = (t[at] >> 31) != 0; extended; ++i)
+            extended = (t[i] >> 31) != 0;
+        return i;
+    };
+    // First pass: declarations, the block (the innermost `if` around the first read of the parameters' register).
+    std::map<uint32_t, size_t> cbDcl, resDcl;  // slot -> where its declaration is
+    std::vector<size_t> ifStack;
+    size_t blockStart = 0, blockEnd = 0;
+    std::vector<Op> ops;
+    for (size_t i = 2; i < length;) {
+        const uint32_t n = length_of(tokens + i, length - i);
+        if (n == 0 || i + n > length) {
+            r.error = "instruction walk";
+            return r;
+        }
+        const uint32_t op = opcode_of(tokens[i]);
+        if (op == kOpDclConstantBuffer && n >= 4) {
+            cbDcl[tokens[i + 2]] = i;
+        } else if (op == kOpDclResource && n >= 3) {
+            resDcl[tokens[i + 2]] = i;
+        } else if (op == kOpIf) {
+            ifStack.push_back(i);
+        } else if (op == kOpEndIf) {
+            if (ifStack.empty()) {
+                r.error = "unbalanced if";
+                return r;
+            }
+            if (blockStart && ifStack.back() == blockStart && !blockEnd)
+                blockEnd = i + n;
+            ifStack.pop_back();
+        } else if (!blockStart && !is_declaration(op) && operands_of(tokens + i, n, ops)) {
+            for (const Op& o : ops)
+                if (o.o.type == kConstantBuffer && o.o.index0Immediate && o.o.index0 == options.paramsSlot && o.o.dims >= 2 &&
+                    o.o.index1Representation == 0 && o.o.index1 == options.paramsRegister) {
+                    if (ifStack.empty()) {
+                        r.error = "the trace's parameters read outside an if block";
+                        return r;
+                    }
+                    blockStart = ifStack.back();
+                }
+        }
+        i += n;
+    }
+    if (!blockStart || !blockEnd) {
+        r.error = blockStart ? "the trace's block never closes" : "no read of the trace's parameters";
+        return r;
+    }
+    // The block's slots, each given a free one.
+    std::set<uint32_t> usedCb, usedRes;
+    for (size_t i = blockStart; i < blockEnd;) {
+        const uint32_t n = length_of(tokens + i, length - i);
+        const uint32_t op = opcode_of(tokens[i]);
+        if (op != kOpElse && !is_declaration(op) && operands_of(tokens + i, n, ops))
+            for (const Op& o : ops) {
+                if (o.o.type == kConstantBuffer && o.o.index0Immediate)
+                    usedCb.insert(o.o.index0);
+                else if (o.o.type == kResource && o.o.index0Immediate)
+                    usedRes.insert(o.o.index0);
+            }
+        ++r.blockInstructions;
+        i += n;
+    }
+    std::map<uint32_t, uint32_t> cbTo, resTo;
+    uint32_t nextCb = options.firstFreeCb, nextRes = options.firstFreeResource;
+    for (const uint32_t s : usedCb) {
+        if (!cbDcl.count(s)) {
+            r.error = "a constant buffer read without a declaration";
+            return r;
+        }
+        while (nextCb <= 13 && cbDcl.count(nextCb))
+            ++nextCb;
+        if (nextCb > 13) {
+            r.error = "no free constant buffer slots for the trace";
+            return r;
+        }
+        cbTo[s] = nextCb++;
+    }
+    for (const uint32_t s : usedRes) {
+        if (!resDcl.count(s)) {
+            r.error = "a texture read without a declaration";
+            return r;
+        }
+        while (nextRes <= 127 && resDcl.count(nextRes))
+            ++nextRes;
+        if (nextRes > 127) {
+            r.error = "no free texture slots for the trace";
+            return r;
+        }
+        resTo[s] = nextRes++;
+    }
+    for (const auto& kv : cbTo)
+        r.cbs.push_back(kv);
+    for (const auto& kv : resTo)
+        r.resources.push_back(kv);
+    // Second pass: each moved slot's declaration repeated for its new slot; the block's operands moved.
+    std::vector<uint32_t> out(tokens, tokens + 2);
+    for (size_t i = 2; i < length;) {
+        const uint32_t n = length_of(tokens + i, length - i);
+        const uint32_t op = opcode_of(tokens[i]);
+        const size_t start = out.size();
+        out.insert(out.end(), tokens + i, tokens + i + n);
+        if (op == kOpDclConstantBuffer && n >= 4 && cbTo.count(tokens[i + 2])) {
+            const size_t copy = out.size();
+            out.insert(out.end(), tokens + i, tokens + i + n);
+            out[copy + 2] = cbTo[tokens[i + 2]];
+        } else if (op == kOpDclResource && n >= 3 && resTo.count(tokens[i + 2])) {
+            const size_t copy = out.size();
+            out.insert(out.end(), tokens + i, tokens + i + n);
+            out[copy + 2] = resTo[tokens[i + 2]];
+        } else if (i >= blockStart && i < blockEnd && op != kOpElse && !is_declaration(op) && operands_of(tokens + i, n, ops)) {
+            for (const Op& o : ops) {
+                if (o.o.type == kConstantBuffer && o.o.index0Immediate && cbTo.count(o.o.index0)) {
+                    out[start + index_at(tokens + i, o.at)] = cbTo[o.o.index0];
+                    ++r.operandsMoved;
+                } else if (o.o.type == kResource && o.o.index0Immediate && resTo.count(o.o.index0)) {
+                    out[start + index_at(tokens + i, o.at)] = resTo[o.o.index0];
+                    ++r.operandsMoved;
+                }
+            }
+        }
+        i += n;
+    }
+    out[1] = static_cast<uint32_t>(out.size());
+    program->data.assign(reinterpret_cast<const uint8_t*>(out.data()),
+                         reinterpret_cast<const uint8_t*>(out.data()) + out.size() * 4);
+    r.bytecode = write_chunks(chunks);
+    return r;
+}
+
 OwnPixelLoads add_own_pixel_loads(const uint8_t* data, size_t size) {
     OwnPixelLoads r;
     std::vector<Chunk> chunks;

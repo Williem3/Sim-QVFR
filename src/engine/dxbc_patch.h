@@ -174,6 +174,30 @@ PixelPositionRemap add_pixel_position_remap(const uint8_t* data, size_t size, co
 // `mul`s of rA.ab by other values, then `ftoi rB.xy, rA.ab` whose rB is an `ld`'s coordinate before rB is written again.
 // Anything else touching rA.ab first (an add: a refraction offset) drops the match. Needs SV_Position in the input
 // signature (declared when the shader didn't read it). Everything else stays as the shader had it.
+// add_eye_trace: UE's translucency (TranslucentBasePass) traces its own screen-space reflections: the pixel's world
+// position and reflected end point projected by the View (TranslatedWorldToClip), marched over the HZB through
+// HZBUvFactorAndInvFactor, the hit reprojected (ClipToPrevClip) into last frame's colour through
+// PrevScreenPositionScaleBias, faded at the screen's edges. In a focus view that trace stays inside the focus box: rays
+// leave it before reaching what the glass reflects, which then falls back to the reflection probes ("frosted" glass in
+// the focus views, glossy in the periphery: ACC, 2026-11-27). This twin runs that trace block (the `if` block holding
+// the first read of cb`paramsSlot`[`paramsRegister`]) on other slots: every constant buffer and texture it reads moves
+// to a free slot, where the caller binds the EYE's own (its View, its translucency parameters, its HZB and history), so
+// the focus pixel's reflection is traced over the eye's whole image, as the periphery's. Its result (a colour mixed
+// into the shading) and everything outside the block stay the focus view's.
+struct EyeTraceOptions {
+    uint32_t paramsSlot = 3, paramsRegister = 135;
+    uint32_t firstFreeCb = 8;        // the moved constant buffers go to the free slots from here (up to 13)
+    uint32_t firstFreeResource = 64;  // and the moved textures from here (up to 127)
+};
+struct EyeTrace {
+    std::vector<uint8_t> bytecode;  // empty when not converted (`error` says why)
+    std::string error;
+    std::vector<std::pair<uint32_t, uint32_t>> cbs;        // constant buffer slot -> its slot in the block
+    std::vector<std::pair<uint32_t, uint32_t>> resources;  // texture slot -> its slot in the block
+    int blockInstructions = 0, operandsMoved = 0;
+};
+EyeTrace add_eye_trace(const uint8_t* data, size_t size, const EyeTraceOptions& options = {});
+
 struct OwnPixelLoads {
     std::vector<uint8_t> bytecode;  // empty when not converted (`error` says why)
     std::string error;

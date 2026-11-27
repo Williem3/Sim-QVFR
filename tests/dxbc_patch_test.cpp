@@ -561,6 +561,104 @@ float4 main(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return 
 
 // add_eye_march: a light pass's march reads (computed positions) move to t20-22 and its ScreenPositionScaleBias to
 // cb12; its reads at its own pixel stay. Drawn on WARP with 1x1 textures of distinct values in each slot.
+// add_eye_trace: the `if` block reading cb3[135] runs on moved slots (b0 -> b8, b3 -> b9, t2 -> t64), the rest on the
+// shader's own. Drawn on WARP: outside the block a = (1, 0, 0, 0) from b0; inside, b9's factor x t64 + b8's a.
+void eye_trace_case(Gpu& g) {
+    static const char kPs[] = R"(
+cbuffer V : register(b0) { float4 A; float4 Sel; float4 B; };
+cbuffer P : register(b3) { float4 Pad[135]; float4 Factor; };
+Texture2D T : register(t2);
+SamplerState S : register(s0);
+float4 main(float4 p : SV_Position) : SV_Target {
+    float4 r = A;
+    [branch] if (Sel.x > 0) { r += Factor * T.SampleLevel(S, float2(0.5, 0.5), 0).x + B; }
+    return r;
+}
+)";
+    static const char kVs[] = R"(
+float4 main(uint id : SV_VertexID) : SV_Position { float2 t = float2((id << 1) & 2, id & 2); return float4(t * float2(2, -2) + float2(-1, 1), 0, 1); }
+)";
+    const std::vector<uint8_t> ps = compile(kPs, "ps_5_0"), vs = compile(kVs, "vs_5_0");
+    const dxbc::EyeTrace m = ps.empty() ? dxbc::EyeTrace{} : dxbc::add_eye_trace(ps.data(), ps.size());
+    char what[240];
+    std::snprintf(what, sizeof(what), "eye trace: converted (%d instructions in the block, %d operands moved, %zu buffers, %zu textures)%s%s",
+                  m.blockInstructions, m.operandsMoved, m.cbs.size(), m.resources.size(), m.error.empty() ? "" : ": ", m.error.c_str());
+    check(!m.bytecode.empty() && m.cbs.size() == 2 && m.resources.size() == 1, what);
+    if (m.bytecode.empty())
+        return;
+    check(dxbc::checksum_ok(m.bytecode.data(), m.bytecode.size()), "eye trace: the container's checksum");
+    check(m.cbs[0] == std::make_pair(0u, 8u) && m.cbs[1] == std::make_pair(3u, 9u) && m.resources[0] == std::make_pair(2u, 64u),
+          "eye trace: b0 -> b8, b3 -> b9, t2 -> t64");
+    ComPtr<ID3D11PixelShader> p;
+    ComPtr<ID3D11VertexShader> v;
+    if (FAILED(g.device->CreatePixelShader(m.bytecode.data(), m.bytecode.size(), nullptr, &p)) ||
+        FAILED(g.device->CreateVertexShader(vs.data(), vs.size(), nullptr, &v))) {
+        check(false, "eye trace: created");
+        return;
+    }
+    const float values[2] = {1.0f, 2.0f};  // t2 (the focus view's), t64 (the eye's)
+    ComPtr<ID3D11ShaderResourceView> srv[2];
+    for (int k = 0; k < 2; ++k) {
+        ComPtr<ID3D11Texture2D> t;
+        const D3D11_TEXTURE2D_DESC td = {1, 1, 1, 1, DXGI_FORMAT_R32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        const D3D11_SUBRESOURCE_DATA init = {&values[k], 4, 4};
+        g.device->CreateTexture2D(&td, &init, &t);
+        g.device->CreateShaderResourceView(t.Get(), nullptr, &srv[k]);
+    }
+    const float v0[12] = {1, 0, 0, 0, 1, 0, 0, 0, 0, 5000, 0, 0}, v8[12] = {1, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0};  // (A as b0's: the compiler may read it again inside)
+    std::vector<float> p3(136 * 4, 0.0f), p9(136 * 4, 0.0f);
+    p3[135 * 4 + 3] = 1000;  // the focus view's factor (w): must not be read
+    p9[135 * 4 + 2] = 100;   // the eye's (z)
+    ComPtr<ID3D11Buffer> cb0 = constant_buffer(g, v0, sizeof(v0)), cb8 = constant_buffer(g, v8, sizeof(v8)),
+                         cb3 = constant_buffer(g, p3.data(), static_cast<UINT>(p3.size() * 4)),
+                         cb9 = constant_buffer(g, p9.data(), static_cast<UINT>(p9.size() * 4));
+    ComPtr<ID3D11Texture2D> target, staging;
+    D3D11_TEXTURE2D_DESC td = {4, 4, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+    g.device->CreateTexture2D(&td, nullptr, &target);
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    g.device->CreateTexture2D(&td, nullptr, &staging);
+    ComPtr<ID3D11RenderTargetView> rtv;
+    g.device->CreateRenderTargetView(target.Get(), nullptr, &rtv);
+    ComPtr<ID3D11SamplerState> sampler;
+    D3D11_SAMPLER_DESC sd{};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    g.device->CreateSamplerState(&sd, &sampler);
+    const D3D11_VIEWPORT vp = {0, 0, 4, 4, 0, 1};
+    g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+    g.context->RSSetViewports(1, &vp);
+    g.context->IASetInputLayout(nullptr);
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.context->VSSetShader(v.Get(), nullptr, 0);
+    g.context->PSSetShader(p.Get(), nullptr, 0);
+    g.context->PSSetConstantBuffers(0, 1, cb0.GetAddressOf());
+    g.context->PSSetConstantBuffers(3, 1, cb3.GetAddressOf());
+    g.context->PSSetConstantBuffers(8, 1, cb8.GetAddressOf());
+    g.context->PSSetConstantBuffers(9, 1, cb9.GetAddressOf());
+    g.context->PSSetShaderResources(2, 1, srv[0].GetAddressOf());
+    g.context->PSSetShaderResources(64, 1, srv[1].GetAddressOf());
+    g.context->PSSetSamplers(0, 1, sampler.GetAddressOf());
+    g.context->Draw(3, 0);
+    g.context->CopyResource(staging.Get(), target.Get());
+    D3D11_MAPPED_SUBRESOURCE map{};
+    if (FAILED(g.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) {
+        check(false, "eye trace: read back");
+        return;
+    }
+    float px[4];
+    std::memcpy(px, map.pData, 16);
+    g.context->Unmap(staging.Get(), 0);
+    std::snprintf(what, sizeof(what), "eye trace: outside the block b0, inside b8/b9/t64 (%.1f %.1f %.1f %.1f, want 1 10 200 0)",
+                  px[0], px[1], px[2], px[3]);
+    check(close(px[0], 1.0f) && close(px[1], 10.0f) && close(px[2], 200.0f) && close(px[3], 0.0f), what);
+    // refused: no read of the parameters' register
+    static const char kNone[] = R"(float4 main(float4 p : SV_Position) : SV_Target { return p; })";
+    const std::vector<uint8_t> np = compile(kNone, "ps_5_0");
+    check(!np.empty() && dxbc::add_eye_trace(np.data(), np.size()).bytecode.empty(), "eye trace: a shader without the trace refused");
+}
+
 void eye_march_case(Gpu& g) {
     static const char kPs[] = R"(
 cbuffer V : register(b0) { float4 Pad[66]; float4 Spsb; };
@@ -1893,6 +1991,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     instanced_cases(g, plain, pixel);
     instanced_by_eye_case(g);
     eye_march_case(g);
+    eye_trace_case(g);
     pixel_position_remap_case(g);
     discard_bias_case(g);
     mip_bias_cases(g);

@@ -7145,6 +7145,66 @@ void keep_shaders_of(ID3D11Device* dev) {
                   ok ? "kept" : "NOT kept");
 }
 
+
+// ---- The glass's own reflection trace over the eye's image (dxbc::add_eye_trace) ----
+// 2026-11-27: inside the focus box the glass's screen-space reflections found nothing to hit (the trees and stands the
+// pit building's glass reflects are outside the box) and fell back to the probes: "frosted" glass in the focus views,
+// glossy in the periphery. The twin runs the trace block on the EYE's View, translucency parameters, HZB and last
+// frame's image (as the eye's own draw had them, the cut's where the cut runs): the periphery's reflection, at the
+// focus view's pixels.
+struct GlassTwin {
+    ComPtr<ID3D11PixelShader> ps;
+    std::vector<std::pair<uint32_t, uint32_t>> cbs, resources;
+};
+std::unordered_map<ID3D11PixelShader*, GlassTwin> glassTwins;  // by the game's shader (an empty twin: refused)
+std::map<std::string, unsigned> glassRefusals;
+unsigned glassTwinsMade = 0, glassLogged = 0;
+unsigned long long glassDraws = 0;
+bool glassTraceOn = true;  // Ctrl+Alt+O (development builds): off for the A/B
+const GlassTwin* glass_twin(ID3D11PixelShader* game, uint32_t paramsSlot) {
+    if (!game)
+        return nullptr;
+    if (const auto it = glassTwins.find(game); it != glassTwins.end())
+        return it->second.ps ? &it->second : nullptr;
+    GlassTwin& t = glassTwins[game];
+    std::vector<uint8_t> code;
+    {
+        std::lock_guard guard(shaderMutex);
+        if (const auto k = shaderCode.find(game); k != shaderCode.end())
+            code = k->second;
+    }
+    if (code.empty()) {
+        ++glassRefusals["its code not kept"];
+        return nullptr;
+    }
+    simqvfr::dxbc::EyeTraceOptions o;
+    o.paramsSlot = paramsSlot;
+    const simqvfr::dxbc::EyeTrace r = simqvfr::dxbc::add_eye_trace(code.data(), code.size(), o);
+    if (r.bytecode.empty()) {
+        ++glassRefusals[r.error];
+        return nullptr;
+    }
+    if (originalCreatePs)
+        originalCreatePs(device.Get(), r.bytecode.data(), r.bytecode.size(), nullptr, reinterpret_cast<void**>(t.ps.GetAddressOf()));
+    if (!t.ps) {
+        ++glassRefusals["not created"];
+        return nullptr;
+    }
+    t.cbs = r.cbs;
+    t.resources = r.resources;
+    ++glassTwinsMade;
+    if (glassLogged++ < 6) {
+        std::string m;
+        for (const auto& [a, b] : r.cbs)
+            m += " b" + std::to_string(a) + "->b" + std::to_string(b);
+        for (const auto& [a, b] : r.resources)
+            m += " t" + std::to_string(a) + "->t" + std::to_string(b);
+        simqvfr::logf("acc api focus: the glass's reflection trace over the eye's image: a twin (%d instructions in its "
+                      "block, %d operands moved:%s)", r.blockInstructions, r.operandsMoved, m.c_str());
+    }
+    return &t;
+}
+
 ID3D11PixelShader* eye_march_ps(ID3D11PixelShader* ps) {
     if (!ps)
         return nullptr;
@@ -11828,6 +11888,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         return;
     }
     bool pairParamsNow = false;
+    int pairParamsSlot = -1;
     if (pairParamsOn) {  // the glass's reflection march: the focus pair's scale (pair_params_cb)
         mapEye = -1;
         build_value_map();
@@ -11873,7 +11934,10 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         for (int i = 0; i < kSlots; ++i)
             if (ps[i] && psTwin[i] == ps[i]) {
                 psTwin[i] = pair_params_cb(ps[i]);
-                pairParamsNow = pairParamsNow || psTwin[i] != ps[i];
+                if (psTwin[i] != ps[i]) {
+                    pairParamsNow = true;
+                    pairParamsSlot = i;
+                }
             }
         pairPrevSet = false;
     }
@@ -11988,8 +12052,56 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         vp.TopLeftX = static_cast<float>(mvr_room_x());
         sc = room_rect();
     }
+    // The glass's trace over the eye's image: drawn now (the batch executed first, the translucency's order kept).
+    const GlassTwin* glass = nullptr;
+    ComPtr<ID3D11Buffer> glassEyeCb[14];
+    ComPtr<ID3D11ShaderResourceView> glassEyeSrv[8];
+    if (glassTraceOn && pairParamsNow && pairParamsSlot >= 0 && !intoRoom && !prepassDraw) {
+        ComPtr<ID3D11PixelShader> gamePs;
+        context->PSGetShader(&gamePs, nullptr, nullptr);
+        glass = glass_twin(gamePs.Get(), static_cast<uint32_t>(pairParamsSlot));
+        if (glass && glass->resources.size() > 8)
+            glass = nullptr;
+        if (glass) {
+            // the eye's own: its draw's buffers as the cut gives them (its View and parameters at the cut's size)
+            const bool cut = cut_now() && cut_for(-1);
+            if (cut) {
+                enter_cut();
+                mapEye = -1;
+                build_value_map();
+            }
+            for (const auto& [from, to] : glass->cbs) {
+                ComPtr<ID3D11Buffer> g;
+                if (from < static_cast<uint32_t>(kSlots))
+                    g = ps[from];
+                else
+                    context->PSGetConstantBuffers(from, 1, &g);
+                ID3D11Buffer* e = g.Get();
+                if (cut && e) {
+                    ID3D11Buffer* v = twin_view(e);
+                    e = v && v != e ? v : pair_params_cb(e);
+                }
+                glassEyeCb[to] = e;
+            }
+            if (cut) {
+                leave_cut();
+                mapEye = -1;
+                build_value_map();
+            }
+            int k = 0;
+            for (const auto& [from, to] : glass->resources) {
+                if (from < static_cast<uint32_t>(kSrvSlots))
+                    glassEyeSrv[k] = srvs[from];
+                else
+                    context->PSGetShaderResources(from, 1, glassEyeSrv[k].ReleaseAndGetAddressOf());
+                ++k;
+            }
+            flush_batch(4);
+            ++glassDraws;
+        }
+    }
     // Batched (the A/B's interleaved window and its draw-less levels aside): recorded, executed at the pass's end.
-    const bool recorded = config.batch && fs.abSkip == 0 &&  // 9: interleaved
+    const bool recorded = !glass && config.batch && fs.abSkip == 0 &&  // 9: interleaved
                           record_two_eye(context, call, rtTop, rtvs, dsv, rtvTwin, dsvTwin, vsTwin, vsFirst, vsNum, psTwin,
                                          psFirst, psNum, prepassDraw ? nullptr : srvTwin, vp, sc);
     const bool bindTargets = !recorded && !ab_no_targets(), bindRest = !recorded && !ab_no_binds();  // the A/B's levels
@@ -12028,6 +12140,25 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
             }
         }
     }
+    ComPtr<ID3D11PixelShader> glassGamePs;
+    ComPtr<ID3D11Buffer> glassGameCb[14];
+    ComPtr<ID3D11ShaderResourceView> glassGameSrv[8];
+    if (glass && bindRest) {
+        context->PSGetShader(&glassGamePs, nullptr, nullptr);
+        context->PSSetShader(glass->ps.Get(), nullptr, 0);
+        for (const auto& [from, to] : glass->cbs) {
+            context->PSGetConstantBuffers(to, 1, glassGameCb[to].ReleaseAndGetAddressOf());
+            ID3D11Buffer* b = glassEyeCb[to].Get();
+            context->PSSetConstantBuffers(to, 1, &b);
+        }
+        int k = 0;
+        for (const auto& [from, to] : glass->resources) {
+            context->PSGetShaderResources(to, 1, glassGameSrv[k].ReleaseAndGetAddressOf());
+            ID3D11ShaderResourceView* v = glassEyeSrv[k].Get();
+            context->PSSetShaderResources(to, 1, &v);
+            ++k;
+        }
+    }
     {
         simqvfr::D3D11SectionTimer::Scope timed(gpuTimer, context, baseDraw          ? kGpuBase
                                                                    : velocityDraw    ? kGpuVelocity
@@ -12042,6 +12173,19 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     if (!recorded && mvrActive) {
         context->OMSetDepthStencilState(keptDss.Get(), keptRef);
         context->RSSetState(keptRs.Get());
+    }
+    if (glass && bindRest) {
+        context->PSSetShader(glassGamePs.Get(), nullptr, 0);
+        for (const auto& [from, to] : glass->cbs) {
+            ID3D11Buffer* b = glassGameCb[to].Get();
+            context->PSSetConstantBuffers(to, 1, &b);
+        }
+        int k = 0;
+        for (const auto& [from, to] : glass->resources) {
+            ID3D11ShaderResourceView* v = glassGameSrv[k].Get();
+            context->PSSetShaderResources(to, 1, &v);
+            ++k;
+        }
     }
     if (highAny)
         context->PSSetShaderResources(kSrvSlots, 8, highGame);
@@ -12886,6 +13030,24 @@ void api_focus_frame_end() {
                 std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
             }
             uDown = held;
+        }
+        {  // Ctrl+Alt+O: the glass's reflection trace over the eye's image (glass_twin) on / off
+            static bool oDown = false;
+            const bool held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
+                              (GetAsyncKeyState('O') & 0x8000);
+            if (held && !oDown) {
+                glassTraceOn = !glassTraceOn;
+                std::string why;
+                for (const auto& [reason, n] : glassRefusals)
+                    why += (why.empty() ? "" : ", ") + std::to_string(n) + " " + reason;
+                simqvfr::logf("acc api focus: switch O (frame %llu): the glass's reflection trace over the eye's image: %s "
+                              "(%u twins, %llu draws; refused: %s)",
+                              static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)), glassTraceOn ? "ON" : "off",
+                              glassTwinsMade, glassDraws, why.empty() ? "none" : why.c_str());
+                const int tone = glassTraceOn ? 1320 : 440;
+                std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
+            }
+            oDown = held;
         }
         {  // Ctrl+Alt+B: the translucency parameters of two-eye draws (pair_params_cb) on / off
             static bool tDown = false;
