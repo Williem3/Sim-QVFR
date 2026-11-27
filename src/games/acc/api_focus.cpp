@@ -5010,6 +5010,21 @@ bool trace_mapping(int e, simqvfr::ViewMapping& m, simqvfr::ViewRegion& src, sim
 // A compute pass fed by a tracing pass's image (UE's reflection filter over time: 2026-11-23 19:21 dumps, a hard-edged
 // block and streaks in the focus view's output alone, 80% of points agreeing): its outputs for eye `e`'s focus view
 // are the eye's own too, resampled. False: not done (dispatched again as before).
+// A filter pass fed by the reflections whose output is resampled after ACC's dispatch (on_dispatch_after_cut).
+struct PendingFilter {
+    bool active = false;
+    int e = -1;
+    UINT x = 0, y = 0;
+    ComPtr<ID3D11UnorderedAccessView> game[8], twin[8];
+    ComPtr<ID3D11Texture2D> unfiltered;
+} pendingFilter;
+unsigned long long pendingFilterFailed = 0;
+bool trace_mapping(int e, simqvfr::ViewMapping& m, simqvfr::ViewRegion& src, simqvfr::ViewRegion& dst);
+bool trace_ready_for(int e) {
+    simqvfr::ViewMapping m{};
+    simqvfr::ViewRegion src, dst;
+    return traceResample.ready() && trace_mapping(e, m, src, dst);
+}
 bool resample_traced_compute(int e, ID3D11UnorderedAccessView* const* game, ID3D11UnorderedAccessView* const* twin, int n,
                              ID3D11Texture2D* unfiltered) {
     simqvfr::ViewMapping m{};
@@ -6012,6 +6027,35 @@ void reissue_eye_dispatch(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) 
                 if (fed)
                     r.As(&unfiltered);
             }
+        // The eye's own output is read after ACC's dispatch has written it (pendingFilter, on_dispatch_after_cut):
+        // resampled here, before it, the focus views got an older frame's filter image from ACC's pool, displaced by
+        // the head's motion since (2026-11-27 dump 6006: the ambulance's reflection jumping with the head, left and
+        // right focus views apart). This frame's own inputs (the trace, the hybrid) are ready now.
+        const bool readsOutput = !config.traceHybrid && !config.filterFromTrace;
+        if (fed && readsOutput && trace_ready_for(e)) {
+            PendingFilter& pf = pendingFilter;
+            pf = PendingFilter{};
+            pf.active = true;
+            pf.e = e;
+            pf.x = x;
+            pf.y = y;
+            pf.unfiltered = unfiltered;
+            for (int i = 0; i < kCsUavSlots; ++i) {
+                pf.game[i] = uavs[i];
+                pf.twin[i] = uavTwin[i];
+            }
+            if (traceComputeLogged < 2) {
+                ++traceComputeLogged;
+                simqvfr::logf("acc api focus: eye %d: a compute pass fed by the reflections (%u x %u groups) not dispatched again: "
+                              "the eye's output resampled into the focus view's once ACC has written it", e, x, y);
+            }
+            release_all(reinterpret_cast<ID3D11View* const*>(srvs), kCsSrvSlots);
+            release_all(reinterpret_cast<ID3D11View* const*>(uavs), kCsUavSlots);
+            release_buffers(cs, kSlots);
+            ++fs.eyeDispatches;
+            ++totals.eyeDispatchesReissued;
+            return;
+        }
         if (fed && resample_traced_compute(e, uavs, uavTwin, kCsUavSlots, unfiltered.Get())) {
             if (traceComputeLogged < 2) {
                 ++traceComputeLogged;
@@ -11443,10 +11487,29 @@ void on_dispatch_after_cut(ID3D11DeviceContext* context) {
         std::lock_guard guard(mutex);
         end_game_piece(context);
     }
-    if (!cutSaved.active)
-        return;
-    std::lock_guard guard(mutex);
-    restore_cut(context);
+    if (cutSaved.active) {
+        std::lock_guard guard(mutex);
+        restore_cut(context);
+    }
+    if (pendingFilter.active) {  // ACC's filter has written its output: the focus views' from it now
+        std::lock_guard guard(mutex);
+        PendingFilter pf = std::move(pendingFilter);
+        pendingFilter = PendingFilter{};
+        ID3D11UnorderedAccessView* g[8] = {}, * t[8] = {};
+        for (int i = 0; i < 8; ++i) {
+            g[i] = pf.game[i].Get();
+            t[i] = pf.twin[i].Get();
+        }
+        if (resample_traced_compute(pf.e, g, t, 8, pf.unfiltered.Get())) {
+            for (int i = 0; i < 8; ++i) {
+                note_stage_target(g[i], t[i], "compute", pf.x, pf.y);
+                dump_pass(pf.e, g[i], t[i], "resample", pf.x, pf.y);
+            }
+        } else if (pendingFilterFailed++ < 4) {
+            simqvfr::logf("acc api focus: eye %d: the reflections' filter output not resampled after ACC's dispatch (the "
+                          "focus view keeps its last)", pf.e);
+        }
+    }
 }
 
 void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
