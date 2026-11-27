@@ -41,6 +41,20 @@ int SIM_QVFR_TEST_MAIN() {
     check(output_eye_max_width(16384) == 8192 && output_eye_max_width(0) == 8192 && output_eye_max_width(40000) == 8192 &&
               output_eye_max_height(0) == 16384,
           "the chain's eye: half the largest width, at most the texture limit");
+    // 2026-11-27, Varjo (LMU, a 4148 x 3556 eye, the runtime's largest image 4148 x 4148): side by side each eye got
+    // 2074 px, half its width, and the headset showed it stretched. Two eyes don't fit across: one slice each.
+    check(output_eyes_in_slices(4148, 4148) && output_eye_max_width(4148, true) == 4148 &&
+              output_eye_max_width(4148) == 2074,
+          "Varjo: two eyes don't fit across, so a slice each at the whole width");
+    check(near_(output_density_cap(4148, 3556, 4148, 4148, 400, true), 1.0) &&
+              std::lround(4148 * output_density_cap(4148, 3556, 4148, 4148, 400, true)) == 4148,
+          "Varjo: in slices the eye is the native width");
+    check(near_(output_density_cap(2000, 2000, 10000, 8000, 400, true), 4.0),
+          "cap: in slices, the runtime's whole width per eye");
+    check(!output_eyes_in_slices(5190, 16384) && !output_eyes_in_slices(3172, 6344) &&
+              !output_eyes_in_slices(2000, 0) && !output_eyes_in_slices(0, 4148),
+          "slices: not where two native eyes fit (SteamVR, WMR, no limit), nor with the eye unknown");
+    check(output_eyes_in_slices(8200, 0), "slices: an eye over half the texture limit");
     check(kOutputDensityMax.def == 400 && kOutputDensityMax.min == 100 && kOutputDensityMax.clamp(50) == 100,
           "the ini key: default 400, at least 100");
 

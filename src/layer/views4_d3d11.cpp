@@ -58,7 +58,7 @@ bool v4d3d11_resources(XrSession session, int64_t format) {
         device = sessionGraphics.d3d11;
         density = v4d3d11.outDensity;
         if (nativeW && nativeH)
-            views4_output_chain(density);
+            views4_output_chain(density, true);
     }
     if (!device || !nativeW || !nativeH) {
         log_line("views4 d3d11: no D3D11 device or native eye size; the headset shows views 0-1");
@@ -71,8 +71,11 @@ bool v4d3d11_resources(XrSession session, int64_t format) {
     XrSwapchainCreateInfo out{XR_TYPE_SWAPCHAIN_CREATE_INFO};
     out.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
     out.format = format;
-    out.sampleCount = out.faceCount = out.arraySize = out.mipCount = 1;
-    out.width = 2 * density.eyeW;
+    out.sampleCount = out.faceCount = out.mipCount = 1;
+    // Both eyes side by side, or (density.slices: two don't fit across the runtime's largest image, Varjo) each in a
+    // slice of its own at the whole width.
+    out.arraySize = density.slices ? 2 : 1;
+    out.width = density.slices ? density.eyeW : 2 * density.eyeW;
     out.height = density.eyeH;
     XrSwapchain chain = XR_NULL_HANDLE;
     XrResult r = next.CreateSwapchain(session, &out, &chain);
@@ -86,12 +89,13 @@ bool v4d3d11_resources(XrSession session, int64_t format) {
         if (chain)
             next.DestroySwapchain(chain);
         if (growing) {  // the chain it has stays, at its own size
-            logf("views4 d3d11: a larger output chain %ux%u failed (%d); the output stays %ux%u", out.width, out.height,
-                 r, 2 * v4d3d11.outW, v4d3d11.outH);
+            logf("views4 d3d11: a larger output chain %ux%u (%u slices) failed (%d); the output stays %ux%u per eye",
+                 out.width, out.height, out.arraySize, r, v4d3d11.outW, v4d3d11.outH);
             v4d3d11.growFailed = true;
             return true;
         }
-        logf("views4 d3d11: output swapchain %ux%u failed (%d); the headset shows views 0-1", out.width, out.height, r);
+        logf("views4 d3d11: output swapchain %ux%u (%u slices) failed (%d); the headset shows views 0-1", out.width,
+             out.height, out.arraySize, r);
         v4d3d11.compositor.shutdown();
         return false;
     }
@@ -113,10 +117,11 @@ bool v4d3d11_resources(XrSession session, int64_t format) {
     v4d3d11.outW = density.eyeW;
     v4d3d11.outH = density.eyeH;
     v4d3d11.failed = false;
-    logf("views4 d3d11: %soutput chain %p %ux%u (%u images, format %lld, ~%.0f MB at 4 bytes a pixel; %.0f%% of the %ux%u "
-         "native eye, up to %.0f%%), focus box %.0f%% x %.0f%%, feather %.0f%%",
-         growing ? "larger " : "", static_cast<void*>(chain), out.width, out.height, count,
-         static_cast<long long>(format), 4.0 * out.width * out.height * count / (1024.0 * 1024.0),
+    logf("views4 d3d11: %soutput chain %p %ux%u%s (%u images, format %lld, ~%.0f MB at 4 bytes a pixel; %.0f%% of the "
+         "%ux%u native eye, up to %.0f%%), focus box %.0f%% x %.0f%%, feather %.0f%%",
+         growing ? "larger " : "", static_cast<void*>(chain), out.width, out.height,
+         density.slices ? ", one slice per eye (two eyes don't fit across the runtime's largest image)" : "", count,
+         static_cast<long long>(format), 4.0 * out.width * out.height * out.arraySize * count / (1024.0 * 1024.0),
          density.chainScale * 100, nativeW, nativeH, density.cap * 100,
          experiment.box_x() * 100, experiment.box_y() * 100, experiment.feather * 100);
     return true;
@@ -889,9 +894,11 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
         // helmet's pieces in the scene the uncropped eye), which the runtime must display it with.
         copy[v].fov = submitFov[v];
         copy[v].next = nullptr;  // depth info would describe the game's views, not the output
+        // Side by side, eye v from v x the eye's width; in slices (Varjo), eye v in slice v from its left.
+        const bool slices = v4d3d11.outDensity.slices;
         copy[v].subImage.swapchain = v4d3d11.outChain;
-        copy[v].subImage.imageRect = {{static_cast<int32_t>(v * v4d3d11.outW), 0}, extent[v]};
-        copy[v].subImage.imageArrayIndex = 0;
+        copy[v].subImage.imageRect = {{slices ? 0 : static_cast<int32_t>(v * v4d3d11.outW), 0}, extent[v]};
+        copy[v].subImage.imageArrayIndex = slices ? v : 0;
     }
     return true;
 }

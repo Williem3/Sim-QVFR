@@ -94,12 +94,18 @@ ID3D11ShaderResourceView* D3D11Compositor::source(ID3D11Texture2D* texture) {
     return view.Get();
 }
 
-ID3D11RenderTargetView* D3D11Compositor::target(ID3D11Texture2D* texture, DXGI_FORMAT typelessAs) {
-    auto& view = targets_[{texture, typelessAs}];
+ID3D11RenderTargetView* D3D11Compositor::target(ID3D11Texture2D* texture, DXGI_FORMAT typelessAs, UINT slice) {
+    auto& view = targets_[{texture, typelessAs, slice}];
     if (!view) {
         D3D11_TEXTURE2D_DESC d;
         texture->GetDesc(&d);
         D3D11_RENDER_TARGET_VIEW_DESC v{is_typeless_colour(d.Format) ? typelessAs : d.Format, D3D11_RTV_DIMENSION_TEXTURE2D};
+        if (d.ArraySize > 1) {  // one slice of an array image (the output's eyes in slices)
+            v.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+            v.Texture2DArray.MipSlice = 0;
+            v.Texture2DArray.FirstArraySlice = slice;
+            v.Texture2DArray.ArraySize = 1;
+        }
         if (FAILED(device_->CreateRenderTargetView(texture, &v, &view)))
             view.Reset();
     }
@@ -169,12 +175,14 @@ bool D3D11Compositor::record_light(ID3D11ShaderResourceView* views, const float 
 bool D3D11Compositor::compose(ID3D11Texture2D* views, ID3D11Texture2D* output, const EyeComposition (&eyes)[2]) {
     if (!ready_ || !views || !output)
         return false;
-    ID3D11ShaderResourceView* srv = source(views);
-    ID3D11RenderTargetView* rtv = target(output, viewFormat_);
-    if (!srv || !rtv)
-        return false;
     D3D11_TEXTURE2D_DESC outDesc;
     output->GetDesc(&outDesc);
+    // Side by side (eye e into its half), or an array image of two slices (eye e into slice e, the whole width).
+    const bool slices = outDesc.ArraySize >= 2;
+    ID3D11ShaderResourceView* srv = source(views);
+    ID3D11RenderTargetView* rtvs[2] = {target(output, viewFormat_, 0), slices ? target(output, viewFormat_, 1) : nullptr};
+    if (!srv || !rtvs[0] || (slices && !rtvs[1]))
+        return false;
     ID3D11DeviceContext* c = deferred_.Get();
     ID3D11SamplerState* sampler = sampler_.Get();
     c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -183,21 +191,23 @@ bool D3D11Compositor::compose(ID3D11Texture2D* views, ID3D11Texture2D* output, c
     if ((eyes[0].helmet > 0 || eyes[1].helmet > 0) && !record_light(srv, eyes[0].outerSource, eyes[1].outerSource))
         return discard();
     c->PSSetShader(ps_.Get(), nullptr, 0);
-    c->OMSetRenderTargets(1, &rtv, nullptr);
+    c->OMSetRenderTargets(1, &rtvs[0], nullptr);
     bind_sources(srv);  // t0 outer, t1 focus: both views are in the one image
-    const float eyeWidth = static_cast<float>(outDesc.Width) / 2.0f;
+    const float eyeWidth = static_cast<float>(outDesc.Width) / (slices ? 1.0f : 2.0f);
     const unsigned pieceMask = helmet_piece_mask();
     for (int eye = 0; eye < 2; ++eye) {
+        if (slices)
+            c->OMSetRenderTargets(1, &rtvs[eye], nullptr);
         const EyeComposition& e = eyes[eye];
         float constants[kComposeConstants] = {};
         compose_constants(e, eye, constants);
         helmet_constants(e, pieceMask, visor_tints(e.visorBlend), visor_white_point(), constants);
         if (!set_constants(eye, constants))
             return discard();
-        // The FOV crop draws the eye into the top left of its half, at the same density (as the D3D12 compositor).
+        // The FOV crop draws the eye into the top left of its half (slice), at the same density (as the D3D12 compositor).
         const float w = eyeWidth * (e.outputSize[0] > 0 ? e.outputSize[0] : 1.0f),
                     h = static_cast<float>(outDesc.Height) * (e.outputSize[1] > 0 ? e.outputSize[1] : 1.0f);
-        const D3D11_VIEWPORT viewport{eye * eyeWidth, 0, w, h, 0, 1};
+        const D3D11_VIEWPORT viewport{slices ? 0.0f : eye * eyeWidth, 0, w, h, 0, 1};
         c->RSSetViewports(1, &viewport);
         c->Draw(3, 0);
     }
