@@ -3510,6 +3510,54 @@ ID3D11Buffer* pair_params_cb(ID3D11Buffer* b) {
     return t.buffer.Get();
 }
 
+// The focus pair's glass history: a copy of the focus views' scene colour (frameColourTwin), made once a frame at the
+// first two-eye draw reading ACC's previous DLSS output, laid out as pairPrev assumes (the pair from 0).
+ComPtr<ID3D11Texture2D> pairHistory;
+ComPtr<ID3D11ShaderResourceView> pairHistorySrv;
+uint64_t pairHistoryFrame = ~0ull;
+unsigned long long pairHistoryUses = 0;
+unsigned pairHistoryLogged = 0;
+ID3D11ShaderResourceView* pair_history_srv() {
+    if (!frameColourTwin)
+        return nullptr;
+    D3D11_TEXTURE2D_DESC d{};
+    frameColourTwin->GetDesc(&d);
+    D3D11_TEXTURE2D_DESC have{};
+    if (pairHistory)
+        pairHistory->GetDesc(&have);
+    if (!pairHistory || have.Width != d.Width || have.Height != d.Height || have.Format != d.Format) {
+        pairHistory.Reset();
+        pairHistorySrv.Reset();
+        D3D11_TEXTURE2D_DESC td = d;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.SampleDesc = {1, 0};
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        td.CPUAccessFlags = 0;
+        td.MiscFlags = 0;
+        if (d.SampleDesc.Count != 1 || FAILED(device->CreateTexture2D(&td, nullptr, &pairHistory)) ||
+            FAILED(device->CreateShaderResourceView(pairHistory.Get(), nullptr, &pairHistorySrv))) {
+            pairHistory.Reset();
+            pairHistorySrv.Reset();
+            return nullptr;
+        }
+        pairHistoryFrame = ~0ull;
+    }
+    const uint64_t now = frame.load(std::memory_order_relaxed);
+    if (pairHistoryFrame != now) {
+        pairHistoryFrame = now;
+        flush_batch(4);  // the focus views' recorded draws into it first
+        hooks::Bypass through;
+        context1->CopySubresourceRegion(pairHistory.Get(), 0, 0, 0, 0, frameColourTwin.Get(), 0, nullptr);
+        if (pairHistoryLogged++ < 2)
+            simqvfr::logf("acc api focus: the focus pair's glass history: the focus views' scene colour %ux%u (format %d) "
+                          "in place of ACC's previous DLSS output's twin", d.Width, d.Height, static_cast<int>(d.Format));
+    }
+    ++pairHistoryUses;
+    return pairHistorySrv.Get();
+}
+
 struct TwinCb {
     ComPtr<ID3D11Buffer> buffer;
     uint64_t generation = ~0ull, frame = ~0ull;
@@ -11763,11 +11811,25 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
             room_inputs(srvs, kSrvSlots);
         for (int i = 0; i < kSrvSlots; ++i) {
             srvTwin[i] = srvs[i];
-            if (srvs[i] && !intoRoom)
+            if (srvs[i] && !intoRoom) {
+                // The glass's history (ACC's previous DLSS output): its twin in the scene's set holds nothing (the
+                // focus views' post set has the real one), so every reflection hit fetched black: the focus glass's
+                // band (2026-11-27 analysis). The focus views' own scene colour of this frame instead, copied once.
+                if (pairParamsOn && frameColourTwin) {
+                    ComPtr<ID3D11Resource> r;
+                    srvs[i]->GetResource(&r);
+                    if (periphery_dlaa_is_output(r.Get()))
+                        if (ID3D11ShaderResourceView* h = pair_history_srv()) {
+                            srvTwin[i] = h;
+                            ++srvSwapped;
+                            continue;
+                        }
+                }
                 if (ID3D11ShaderResourceView* t = twin_srv(srvs[i])) {
                     srvTwin[i] = t;
                     ++srvSwapped;
                 }
+            }
         }
         if (!intoRoom)  // the forward-lit draws' light grids (the translucency)
             pair_light_grid(ps, psTwin, kSlots, srvs, srvTwin, kSrvSlots);
@@ -12725,9 +12787,9 @@ void api_focus_frame_end() {
                 for (auto& m : pairParams)
                     m.clear();
                 simqvfr::logf("acc api focus: switch B (frame %llu): two-eye draws' translucency parameters converted: %s "
-                              "(swaps so far: focus pair %llu, cut %llu; inputs past t23 %llu)",
+                              "(swaps so far: focus pair %llu, cut %llu; inputs past t23 %llu; glass history %llu)",
                               static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)), pairParamsOn ? "ON" : "off",
-                              pairParamsSwaps[0], pairParamsSwaps[1], highSrvSwaps);
+                              pairParamsSwaps[0], pairParamsSwaps[1], highSrvSwaps, pairHistoryUses);
                 const int tone = pairParamsOn ? 1320 : 440;
                 std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
             }
