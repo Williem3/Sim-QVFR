@@ -97,8 +97,11 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* frameInfo) {
     if (experiment.passCensus)
         pass_census_frame_end();
     if (experiment.replayProbe)
-        if (FocusImages* images = focus_images())
+        if (FocusImages* images = focus_images()) {
             images->frame_end();
+            if (experiment.apiPath && images->take_off_notice())  // the game's QVFR turned itself off (ACE's fingerprints)
+                notice_unsupported_build();
+        }
     {
         FramePartTimer part(FramePart::gameEnd);
         game->frame_end();

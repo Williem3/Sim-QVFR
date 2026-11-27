@@ -131,7 +131,7 @@ Profiles live in the profiles folder next to the ini (`profile/profiles.h`). The
 | Current page | Control label | Type | Config key | Applies | Depends on | Per-game? | New location |
 |---|---|---|---|---|---|---|---|
 | Foveation | "Eye tracker not detected. The focus region stays centered…" | info | runtime.ini `eye_tracking` = 0 | — | Eye tracked on | — | Picture › Foveation (warning chip) |
-| Foveation | Rendering method: QVFR / Two-loop Foveated Interlaced (legacy) | select | `[experiment] mode` (`views4`/`quad`); with QVFR also writes `views4_callers`, `views4_compose`, `views4_show_copies` | Next launch | Shown only while Two-loop is chosen (`method_shown`) | Yes | Picture › Rendering (only in Two-loop, with the legacy note) |
+| Foveation | Rendering method: QVFR / Two-loop Foveated Interlaced (legacy) | select | `[experiment] mode` (`views4`/`quad`); with QVFR also writes `views4_compose`, `views4_show_copies` | Next launch | Shown only while Two-loop is chosen (`method_shown`) | Yes | Picture › Rendering (only in Two-loop, with the legacy note) |
 | Foveation | Foveated mode: Eye tracked / Fixed | select | `[quad] gaze` | Live | — | Yes | Picture › Foveation (segmented) |
 | Foveation | Mode footer (legacy Two-loop note) | info | — | — | Two-loop | — | Picture › Rendering |
 | Foveation | Foveated width (10–100 %) | slider | `[experiment] focus_percent` | Live | — | Yes | Picture › Foveation (Width and Height on one row) |
@@ -369,7 +369,7 @@ These keys are read or written elsewhere (the headset menu, by hand, or for test
 - `[cheeky] config_dir`
 - `[experiment] multi_view_software` (the launcher's console output reads it); the old `[experiment] lmu_dlss*` keys (read as fallbacks)
 - `[launcher] issue_repo`, `game_dir`, `game_dir_<id>` (set by Choose folder…)
-- The fixed QVFR keys `[experiment] views4_callers`, `views4_compose`, `views4_show_copies` (written with the method)
+- The fixed QVFR keys `[experiment] views4_compose`, `views4_show_copies` (written with the method)
 - `[profiles] current` (written by profile actions)
 
 Multi-view rendering has no launcher option on `development` (it was removed; multi-view is LMU's only QVFR path). The mockup's "Multi-view on" can only be a status line from the last session.

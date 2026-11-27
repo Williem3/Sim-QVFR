@@ -11,6 +11,7 @@
 
 #include "../../log.h"
 #include "../../probe/focus_ngx.h"
+#include "fingerprint_gate.h"
 #include "replay_probe.h"
 #include "stereo_flag.h"
 
@@ -74,8 +75,13 @@ public:
     void early(const FocusImagesStart& s) override {
         const wchar_t* ini = s.ini ? s.ini : L"";
         const UINT api = s.apiPath ? 1u : 0u;
+        // ACE's fingerprints (fingerprint_gate.h): already started by `allowed` on the API path, here for the replay
+        // probes on their own (a research mode); ACE's root signatures read as it makes them, from before its device.
+        if (!s.apiPath)
+            simqvfr::ace_fingerprints_start(ini);
+        simqvfr::ace_fingerprints_early_hooks();
         // ACE's API path draws its focus views from ACE's single-pass stereo lists: on before ACE makes its renderer.
-        if (s.compose)
+        if (s.compose && !simqvfr::ace_fingerprints_closed())
             simqvfr::ace_single_pass_stereo_on();
         if (s.mode == 3)
             simqvfr::replay_probe_early_swap_chain();  // before the game makes its window swap chain
@@ -154,6 +160,8 @@ public:
         out.focusRunning = d.focusRunning;
         return true;
     }
+    bool allowed(const wchar_t* ini, std::string& why) override { return simqvfr::ace_fingerprints_start(ini, &why); }
+    bool take_off_notice() override { return simqvfr::ace_fingerprints_take_notice(); }
 };
 
 }  // namespace

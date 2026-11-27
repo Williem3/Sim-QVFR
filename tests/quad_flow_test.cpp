@@ -5,10 +5,9 @@
 #include "layer/layer.h"
 #include "quad/output_density.h"
 #include "quad/focus_turn.h"
-#include "../src/games/ace/adapter.h"
+#include "../src/games/adapter.h"
 #include "../src/games/ace/game.h"
-#include "../src/mod_api/plugin_adapter.h"
-#include "../src/games/ace/views4.h"
+#include "../src/quad/frame_records.h"
 
 #include <atomic>
 #include <chrono>
@@ -23,6 +22,26 @@
 namespace {
 
 using Microsoft::WRL::ComPtr;
+
+// The game under test: a D3D12 game whose engine side of views4 is this frame-record queue alone (as ACE's 4views path
+// was, before ACE's QVFR became the API path): the fake frames below push their records, the composition takes them.
+simqvfr::FrameRecords<simqvfr::Views4Frame> records{0, 3};  // none in flight, a backlog of 3 at most
+void views4_push_frame(const simqvfr::Views4Frame& frame) { records.push(frame); }
+class FakeViews4Game final : public simqvfr::games::GameAdapter {
+public:
+    const simqvfr::games::GameInfo* info() const override { return &ace::kGame; }
+    bool qvfr_start(const simqvfr::games::QvfrStart&) override { return true; }
+    void qvfr_set_gaze(const float (&)[2][2], const bool (&)[2], bool) override {}
+    bool qvfr_take_frame(simqvfr::Views4Frame& frame) override { return records.take(frame); }
+    bool qvfr_latest_frame(simqvfr::Views4Frame& frame) override { return records.latest(frame); }
+    void qvfr_set_live_layout(const simqvfr::Views4Layout&) override {}
+    void qvfr_set_live(double, double, double, bool) override {}
+    bool qvfr_dlss_held() override { return false; }
+    void qvfr_target_sizes(int (&render)[2], int (&output)[2]) override { render[0] = render[1] = output[0] = output[1] = 0; }
+    void qvfr_note_views(const XrView*, uint32_t) override {}
+    void qvfr_frame_end() override {}
+};
+FakeViews4Game fakeGame;
 
 constexpr uint32_t kNativeW = 160, kNativeH = 144;  // runtime's recommended eye size (eye_scale floor is 64)
 constexpr int64_t kFormat = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
@@ -490,18 +509,7 @@ std::vector<uint8_t> read_back(ID3D12Resource* image, UINT& pitch) {
 int SIM_QVFR_TEST_MAIN() {
     using namespace simqvfr;
     using namespace simqvfr::layer;
-    // views4 below is ACE's: its adapter through its mod table in this process (the nightly builds ACE as a DLL the
-    // core would load from mods\ace\, which a test has none of).
-    {
-        std::string why;
-        static std::unique_ptr<mod_api::PluginAdapter> aceMod =
-            mod_api::PluginAdapter::load(&ace::kGame, &ace::mod_entry, why, "ace", true);
-        if (!aceMod) {
-            std::printf("FAIL ACE's mod table refused: %s\n", why.c_str());
-            return 1;
-        }
-        game = aceMod.get();
-    }
+    game = &fakeGame;  // views4 below is the fake game's
     testThread = GetCurrentThreadId();
     // The log goes to a file of the test's own (opened at its first line); the pacing check reads it back.
     wchar_t logDir[MAX_PATH] = {};
@@ -972,14 +980,14 @@ int SIM_QVFR_TEST_MAIN() {
         Views4Frame taken{};
         for (int i = 0; i < 200; ++i) {  // whatever earlier checks left: until a composition gets its own record
             views4_push_frame(marked(-1.0f - i));
-            views4_take_frame(taken);
+            fakeGame.qvfr_take_frame(taken);
             if (taken.outerTan[0][0] == -1.0f - i)
                 break;
         }
         bool lockstep = true;
         for (int i = 0; i < 200; ++i) {
             views4_push_frame(marked(1000.0f + i));
-            views4_take_frame(taken);
+            fakeGame.qvfr_take_frame(taken);
             lockstep &= taken.outerTan[0][0] == 1000.0f + i;
         }
         check(lockstep, "frame records: filled and composed in lockstep, every composition gets its own frame's");
@@ -988,7 +996,7 @@ int SIM_QVFR_TEST_MAIN() {
         int behindFrames = 0, firstOwn = -1;
         for (int i = 0; i < 200; ++i) {
             views4_push_frame(marked(5000.0f + i));
-            views4_take_frame(taken);
+            fakeGame.qvfr_take_frame(taken);
             if (taken.outerTan[0][0] == 5000.0f + i) {
                 if (firstOwn < 0)
                     firstOwn = i;
@@ -1002,7 +1010,7 @@ int SIM_QVFR_TEST_MAIN() {
         bool stays = true;
         for (int i = 0; i < 200; ++i) {
             views4_push_frame(marked(9000.0f + i));
-            views4_take_frame(taken);
+            fakeGame.qvfr_take_frame(taken);
             stays &= taken.outerTan[0][0] == 9000.0f + i;
         }
         check(stays, "frame records: in lockstep again afterwards");

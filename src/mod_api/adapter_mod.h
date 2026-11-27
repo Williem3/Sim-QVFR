@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstring>
+#include <string>
 #include <memory>
 
 #include "../games/adapter.h"
@@ -49,6 +50,17 @@ public:
         out = to_c(d);
         return true;
     }
+    bool allowed(const wchar_t* ini, char* why, uint32_t whyBytes) override {
+        std::string text;
+        const bool ok = i_.allowed(ini, text);
+        if (why && whyBytes) {
+            const size_t n = text.size() < whyBytes - 1 ? text.size() : whyBytes - 1;
+            std::memcpy(why, text.data(), n);
+            why[n] = 0;
+        }
+        return ok;
+    }
+    bool take_off_notice() override { return i_.take_off_notice(); }
 
 private:
     simqvfr::FocusImages& i_;

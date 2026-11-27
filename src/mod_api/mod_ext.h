@@ -85,7 +85,8 @@ typedef struct SqvfrExtPassCensus {
 #define SQVFR_EXT_DIAGNOSTICS_VERSION 1u
 typedef struct SqvfrExtDiagnostics {
     uint32_t size;
-    /* Developer probes on the game's exe (probe/probe.h): `fn(self)` at each entry to the named target. */
+    /* Developer probes on the game's exe: `fn(self)` at each entry to the named target. None since 2026-11-27 (the
+     * engine probes went with ACE's addresses): always 0. Kept: the table's layout is frozen. */
     int32_t (*probe_set_observer)(const char* name, void (*fn)(void* self));
     /* The layer's own work inside the game's xrEndFrame, by part (probe/frame_parts.h FramePart): `ticks` of
      * QueryPerformanceCounter added to `part`, one call counted. */

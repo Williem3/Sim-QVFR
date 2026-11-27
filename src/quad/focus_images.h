@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 #include "focus_mask.h"
 
@@ -80,6 +81,15 @@ public:
     // `early` and live from the headset menu; and what runs.
     virtual void set_dlss_presets(int eye, int focus) = 0;
     virtual bool dlss_state(FocusDlssState& out) = 0;
+    // At xrCreateInstance, before the eyes' sizes and `early`: whether this path may run on the game build in use (ACE's
+    // fingerprints, games/ace/fingerprint.h); false: the layer launches as mode=off, `why` naming what failed.
+    virtual bool allowed(const wchar_t* ini, std::string& why) {
+        (void)ini;
+        (void)why;
+        return true;
+    }
+    // True once after the path turned itself off while running (a fingerprint failed): the layer's notice.
+    virtual bool take_off_notice() { return false; }
 };
 
 }  // namespace simqvfr

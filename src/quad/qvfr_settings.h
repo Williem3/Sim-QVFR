@@ -150,8 +150,8 @@ inline BorderColor read_border_color(const wchar_t* ini) {
 }
 
 // [experiment] mode as the layer reads it: views4 QVFR, off or missing nothing, quad or two_loops the removed Two-Loop
-// (Deprecated: the layer and the launcher run it as QVFR), the research modes (focus_only, double_render, views3) and
-// anything else Other.
+// (Deprecated: the layer and the launcher run it as QVFR), the research mode focus_only and anything
+// else (an old double_render or views3 among them) Other.
 enum class IniRenderMode { Off, Qvfr, Deprecated, Other };
 inline IniRenderMode parse_render_mode(const wchar_t* mode) {
     if (!mode || !*mode || _wcsicmp(mode, L"off") == 0)

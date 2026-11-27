@@ -177,10 +177,10 @@ set(SIM_QVFR_XPLANE_SOURCES
 # Assetto Corsa EVO: built into the core (stable), or as its own game mod (nightly, SIM_QVFR_ACE_AS_MOD), mods/ace/sim-qvfr-ace.dll.
 # Its focus views reach the core through the mod ABI's focus images (quad/focus_images.h, mod_api.h SqvfrFocusImages).
 set(SIM_QVFR_ACE_SOURCES
-  src/games/ace/double_render.cpp src/games/ace/views3.cpp src/games/ace/views4.cpp src/games/ace/replay_probe.cpp
+  src/games/ace/replay_probe.cpp
   src/games/ace/replay_focus.cpp src/games/ace/replay_lighting.cpp src/games/ace/replay_transparents.cpp src/games/ace/replay_post.cpp
   src/games/ace/replay_eye_live.cpp src/games/ace/replay_fixation.cpp src/games/ace/replay_samples.cpp src/games/ace/replay_cull.cpp
-  src/games/ace/batch_watch.cpp src/games/ace/dlss_extent.cpp src/games/ace/stereo_flag.cpp src/games/ace/adapter.cpp
+  src/games/ace/stereo_flag.cpp src/games/ace/fingerprint.cpp src/games/ace/adapter.cpp
   src/games/ace/focus_images.cpp
   src/games/ace/mod_entry.cpp src/probe/focus_ngx.cpp)
 
@@ -500,12 +500,6 @@ target_compile_options(layer_chain_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(layer_chain_test PRIVATE sim_qvfr_core)
 add_dependencies(layer_chain_test sim_qvfr)
 
-# Offline check of the hand-assembled probe stub (tests/stub_test.cpp).
-sim_qvfr_test(stub_test tests/stub_test.cpp)
-target_include_directories(stub_test PRIVATE src ${THIRD_PARTY}/openxr/include)
-target_compile_definitions(stub_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(stub_test PRIVATE sim_qvfr_core)
-
 # Offline check of the D3D12 swapchain-write trace on a WARP device (tests/d3d12_trace_test.cpp).
 sim_qvfr_test(d3d12_trace_test tests/d3d12_trace_test.cpp)
 target_include_directories(d3d12_trace_test PRIVATE src ${THIRD_PARTY}/openxr/include)
@@ -517,6 +511,13 @@ sim_qvfr_test(replay_probe_test tests/replay_probe_test.cpp)
 target_include_directories(replay_probe_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(replay_probe_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(replay_probe_test PRIVATE sim_qvfr_core)
+
+# Offline check of ACE's fingerprints: the root signature matcher and the gate (tests/ace_fingerprint_test.cpp).
+sim_qvfr_test(ace_fingerprint_test tests/ace_fingerprint_test.cpp)
+target_include_directories(ace_fingerprint_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(ace_fingerprint_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ace_fingerprint_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ace_fingerprint_test PRIVATE sim_qvfr_core)
 
 # Offline check of the focus depth replay (API-level QVFR step R1) on a WARP device (tests/replay_focus_test.cpp).
 sim_qvfr_test(replay_focus_test tests/replay_focus_test.cpp)
@@ -857,16 +858,6 @@ target_include_directories(lmu_glare_test PRIVATE src ${THIRD_PARTY}/openxr/incl
 target_compile_definitions(lmu_glare_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(lmu_glare_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(lmu_glare_test PRIVATE sim_qvfr_core d3d11)
-
-# ACE's DLSS output-extent fix (games/ace/ngx_extent.h) against a parameter bag laid out as NGX's.
-sim_qvfr_test(ace_ngx_extent_test tests/ace_ngx_extent_test.cpp)
-target_include_directories(ace_ngx_extent_test PRIVATE src)
-
-# Offline check of the views4 index-folding trampolines (tests/code_patch_test.cpp).
-sim_qvfr_test(code_patch_test tests/code_patch_test.cpp)
-target_include_directories(code_patch_test PRIVATE src ${THIRD_PARTY}/openxr/include)
-target_compile_definitions(code_patch_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(code_patch_test PRIVATE sim_qvfr_core)
 
 # Offline check of the DRED device-removal report on WARP (tests/dred_test.cpp).
 sim_qvfr_test(dred_test tests/dred_test.cpp)
