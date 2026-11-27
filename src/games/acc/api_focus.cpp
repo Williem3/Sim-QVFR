@@ -6927,7 +6927,7 @@ void dump_dispatch(ID3D11DeviceContext* context, int e, UINT x, UINT y, ID3D11Bu
         dumpDispatchFrame = fs.frame;
         dumpDispatchN = 0;
     }
-    if (dumpDispatchN >= 90)
+    if (dumpDispatchN >= 120)
         return;
     const unsigned n = dumpDispatchN++;
     const std::wstring path = std::wstring(simqvfr::log_directory()) + L"\\acc-dump-" + std::to_wstring(fs.frame) +
@@ -6976,6 +6976,9 @@ void dump_dispatch(ID3D11DeviceContext* context, int e, UINT x, UINT y, ID3D11Bu
             for (const auto& [h, pp] : m)
                 if (!fv && pp.buffer.Get() == focus[i] && !pp.data.empty())
                     fv = &pp.data;
+        for (const auto& [h, tv] : twinViews)  // a View twin: its synthesized floats (2026-11-27, the ambulance)
+            if (!fv && tv.buffer.Get() == focus[i] && !tv.data.empty())
+                fv = &tv.data;
         std::fprintf(f, "cb%d: game %s, focus %s\n", i, gs != shadows.end() ? "known" : "NOT known",
                      focus[i] == game[i] ? "the game's" : fv ? "rewritten" : "another buffer");
         if (gs == shadows.end())
@@ -11770,7 +11773,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
             pair_light_grid(ps, psTwin, kSlots, srvs, srvTwin, kSrvSlots);
         static uint64_t pairGlassDumped = ~0ull;
         static int pairGlassDumps = 0;
-        if (pairParamsNow && dumpNow && (pairGlassDumped != fs.frame || pairGlassDumps < 3)) {
+        if (pairParamsNow && dumpNow && (pairGlassDumped != fs.frame || pairGlassDumps < 16)) {
             if (pairGlassDumped != fs.frame)
                 pairGlassDumps = 0;
             pairGlassDumped = fs.frame;
