@@ -11,6 +11,7 @@
 #include "../../quad/regulator_settings.h"
 #include "../identity_adapter.h"
 #include "../lmu/mvr_probe.h"
+#include "../qvfr_off.h"
 #include "game.h"
 #include "renderer.h"
 
@@ -88,8 +89,16 @@ public:
         IdentityAdapter::instance_created(ini, mode);
         if (!analysis())
             return;
+        // [experiment] qvfr_off_test=1 (development builds; games/qvfr_off.h): refused at the start, nothing installed.
+        if (simqvfr::games::qvfr_off_test_start()) {
+            simqvfr::log_line("rf2: QVFR not started: [experiment] qvfr_off_test=1");
+            simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::GameBuild, "forced by [experiment] qvfr_off_test");
+            return;
+        }
         shaderProbe_ = lmu::mvr_probe_install(ini, true);  // the game shaders' NVAPI and instanced twins
         simqvfr::logf("rf2: shader twins %s", shaderProbe_ ? "on" : "unavailable: QVFR off");
+        if (!shaderProbe_)
+            simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::Rendering, "rf2: the shader twins couldn't be installed");
         renderer.set_gpu_timing(ini ? static_cast<int>(GetPrivateProfileIntW(L"experiment", L"gpu_timing", 0, ini)) : 0);
         renderer.set_census(ini && GetPrivateProfileIntW(L"experiment", L"rf2_census", 0, ini) != 0);
     }
@@ -106,8 +115,11 @@ public:
                                 o3.VPAndRTArrayIndexFromAnyShaderFeedingRasterizer;
         const bool nvidia = support.xyzw && lmu::mvr_probe_backend() == lmu::MvrBackend::nvapi;
         renderer.set_backend(nvidia ? MultiView::nvidia : instancing ? MultiView::instancing : MultiView::none, instancing);
-        if (!nvidia && !instancing)
+        if (!nvidia && !instancing) {
+            simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::Rendering,
+                                     "rf2: neither NVIDIA's multi-view rendering nor instancing on this device");
             return;
+        }
         Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
         device->GetImmediateContext(&context);
         ch::Observers o;
@@ -127,6 +139,8 @@ public:
         hooked_ = context && ch::install(context.Get(), wanted, o);
         simqvfr::logf("rf2: D3D11 hooks %s (session device %p)", hooked_ ? "on" : "FAILED: QVFR off",
                       static_cast<void*>(device));
+        if (!hooked_)
+            simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::Rendering, "rf2: the D3D11 hooks couldn't be installed");
     }
     void frame_end() override {
         if (shaderProbe_)
