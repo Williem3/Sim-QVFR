@@ -12588,7 +12588,8 @@ void api_focus_frame_end() {
         // Once, on track: what of ACC's frame was recognised (its fingerprints: no address is read), so a log after an ACC
         // update shows at a glance whether every piece still matches. "no" lines name what fell back.
         static bool fingerprintsLogged = false;
-        if (!fingerprintsLogged && totals.toneReissued > 0 && fs.base > 0) {
+        static int fingerprintWindows = 0;
+        if (!fingerprintsLogged && fs.base > 0 && ++fingerprintWindows >= 2) {  // (the second window on track)
             fingerprintsLogged = true;
             const auto yn = [](bool v) { return v ? "yes" : "NO"; };
             simqvfr::logf("acc fingerprints: eye Views %s; tone pass %s (%llu drawn again); light grid %s (%llu focus grids); "
