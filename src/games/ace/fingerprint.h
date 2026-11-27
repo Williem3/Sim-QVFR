@@ -8,9 +8,8 @@
 //                         without it ACE draws no stereo lists for the focus replays to take. Checked at instance
 //                         creation, before the flag is written and before the eyes' sizes are given to ACE.
 //   scene_root_signature  ACE's scene root signature (the one whose table 18 holds the bindless range the tile lists and
-//                         our own descriptors live in) as the replays bind it: root 0, 1 and 5 constant buffer views (the
-//                         frame data, the 2 KB pass constants, the deferred shadows' constants), root 4 a table (the
-//                         sky's), root 18 a table whose first range is 131,072 SRVs in space 45 (replay_shaders.h
+//                         our own descriptors live in) as the replays bind it: root 0 and 1 constant buffer views (the
+//                         frame data, the 2 KB pass constants), root 4 a table (the sky's), root 18 a table whose first range is 131,072 SRVs in space 45 (replay_shaders.h
 //                         kBindlessRange: our descriptors take the top of it). Read from each root signature ACE makes
 //                         (ID3D12Device::CreateRootSignature, its serialized blob), before any of ACE's lists is recorded.
 //   pass_layout           each of ACE's passes the replays recognise by pipeline name (replay_probe.cpp pso_kind) and
@@ -62,7 +61,7 @@ inline int parse_forced(const wchar_t* text) {
 
 // Bump when the expectations below change: a failure remembered for an exe (fingerprint.cpp) holds only for the
 // revision that found it.
-inline constexpr int kRevision = 1;
+inline constexpr int kRevision = 2;  // 2: root 5 is not the scene's (a table there; deferredShadows' root 5 is pass_layout's)
 
 // ---- Root signature layouts -----------------------------------------------------------------------------------------
 
@@ -174,7 +173,7 @@ inline bool scene_candidate(const RootLayout& l) {
 
 // "" when `l` is ACE's scene root signature as the replays bind it, else what differs.
 inline std::string scene_mismatch(const RootLayout& l) {
-    static const Expect kScene[] = {{0, Kind::Cbv}, {1, Kind::Cbv}, {4, Kind::Table}, {5, Kind::Cbv}, {kBindlessRoot, Kind::Table}};
+    static const Expect kScene[] = {{0, Kind::Cbv}, {1, Kind::Cbv}, {4, Kind::Table}, {kBindlessRoot, Kind::Table}};
     for (const Expect& e : kScene)
         if (std::string why = param_mismatch(l, e); !why.empty())
             return why;

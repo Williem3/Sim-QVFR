@@ -267,7 +267,7 @@ void ace_fingerprint_root_created(ID3D12RootSignature* root, const void* blob, s
         remember_scene(root, matches);
         if (matches) {
             char text[160];
-            std::snprintf(text, sizeof(text), "root signature %p: %zu parameters, root 0/1/5 CBVs, root 4 a table, root 18 "
+            std::snprintf(text, sizeof(text), "root signature %p: %zu parameters, root 0/1 CBVs, root 4 a table, root 18 "
                           "%u SRVs in space %u",
                           static_cast<void*>(root), layout.params.size(), ace_fp::kBindlessDescriptors, ace_fp::kBindlessSpace);
             record(ace_fp::kSceneRootSignature, true, text, false);

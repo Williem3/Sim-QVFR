@@ -70,11 +70,11 @@ struct RootDesc {
     }
 };
 
-// ACE's scene root signature as the replays bind it: root 0/1 CBVs, 2-3 tables, 4 the sky's table, 5 a CBV, more tables
-// to 17, root 18 the bindless range (131,072 SRVs in space 45) and a UAV range after it, then one more.
+// ACE's scene root signature as the replays bind it (its 2026-11-27 layout: 22 parameters, root 5 a table): root 0/1
+// CBVs, 2-3 tables, 4 the sky's table, more tables to 17, root 18 the bindless range (131,072 SRVs in space 45) and a UAV range after it, then one more.
 RootDesc scene() {
     RootDesc r;
-    r.cbv(0).cbv(1).srv_table(0).srv_table(1).table(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 10, 3, 0).cbv(2);
+    r.cbv(0).cbv(1).srv_table(0).srv_table(1).table(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 10, 3, 0).srv_table(5);
     for (UINT i = 6; i < 18; ++i)
         r.srv_table(i);
     r.table(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, ace_fp::kBindlessDescriptors, 0, ace_fp::kBindlessSpace, 0);
