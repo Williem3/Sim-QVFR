@@ -3439,7 +3439,7 @@ ID3D11Buffer* pair_params_cb(ID3D11Buffer* b) {
         return b;
     PairParams& t = pairParams[cutPhase ? 1 : 0][b];
     // (the prev rule's own key: the box's place moves with the room)
-    const uint64_t prevKey = pairPrevSet && !cutPhase ? static_cast<uint64_t>(std::lround(pairPrev[2] * 1e7)) : 0;
+    const uint64_t prevKey = pairPrevSet && !cutPhase ? static_cast<uint64_t>(std::lround(pairPrev[2] * 1e7)) * 131 + static_cast<uint64_t>(std::lround(pairPrev[0] * 1e7)) : 0;
     if (t.generation != s->second.generation || t.stamp != valueMap.stamp || t.prevKey != prevKey) {
         t.generation = s->second.generation;
         t.stamp = valueMap.stamp;
@@ -3517,6 +3517,24 @@ ComPtr<ID3D11ShaderResourceView> pairHistorySrv;
 uint64_t pairHistoryFrame = ~0ull;
 unsigned long long pairHistoryUses = 0;
 unsigned pairHistoryLogged = 0;
+ID3D11Texture2D* pairPostHistory = nullptr;  // this two-eye draw's: the post set's twin of ACC's DLSS output
+std::unordered_map<ID3D11Texture2D*, ComPtr<ID3D11ShaderResourceView>> postHistorySrvs;
+unsigned long long postHistoryUses = 0;
+ID3D11ShaderResourceView* post_history_srv(ID3D11Texture2D* t) {
+    ComPtr<ID3D11ShaderResourceView>& v = postHistorySrvs[t];
+    if (!v) {
+        D3D11_TEXTURE2D_DESC d{};
+        t->GetDesc(&d);
+        if (!(d.BindFlags & D3D11_BIND_SHADER_RESOURCE) || FAILED(device->CreateShaderResourceView(t, nullptr, &v)))
+            return nullptr;
+        static unsigned logged = 0;
+        if (logged++ < 2)
+            simqvfr::logf("acc api focus: the focus pair's glass history: the focus views' previous DLSS output %ux%u "
+                          "(format %d), the shown size %dx%d from 0", d.Width, d.Height, static_cast<int>(d.Format), outW, outH);
+    }
+    ++postHistoryUses;
+    return v.Get();
+}
 ID3D11ShaderResourceView* pair_history_srv() {
     if (!frameColourTwin)
         return nullptr;
@@ -11750,14 +11768,43 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     if (pairParamsOn) {  // the glass's reflection march: the focus pair's scale (pair_params_cb)
         mapEye = -1;
         build_value_map();
-        // last frame's colour as the focus views read it: their twin (the pair from 0), or the room in the game's own
-        const double fbw = intoRoom ? eyeBuffer[0] : pair_buffer_width(), fbh = intoRoom ? eyeBuffer[1] : pair_buffer_height();
+        // Last frame's colour as the focus views read it. ACC's history is its previous DLSS output; the focus views'
+        // own is that texture's twin in the post set (our DLSS output at the shown size, outW x outH from 0): stable
+        // and anti-aliased as the eye's (2026-11-27 16:10 run: this frame's scene colour instead took the band away
+        // but flickered between frosted and glossy). Without it: this frame's scene colour (pair_history_srv).
+        pairPostHistory = nullptr;
+        if (!intoRoom && !postPhase && outW && outH) {
+            ID3D11ShaderResourceView* in[kSrvSlots] = {};
+            context->PSGetShaderResources(0, kSrvSlots, in);
+            for (ID3D11ShaderResourceView* v : in)
+                if (v) {
+                    if (!pairPostHistory) {
+                        ComPtr<ID3D11Resource> r;
+                        v->GetResource(&r);
+                        if (periphery_dlaa_is_output(r.Get()))
+                            if (const auto it = otherPhase.twinTextures.find(r.Get());
+                                it != otherPhase.twinTextures.end() && it->second.texture)
+                                pairPostHistory = it->second.texture.Get();
+                    }
+                    v->Release();
+                }
+        }
+        double fbw = intoRoom ? eyeBuffer[0] : pair_buffer_width(), fbh = intoRoom ? eyeBuffer[1] : pair_buffer_height();
+        double fw = focusW, fh = focusH;
         const double x0 = intoRoom ? mvr_room_x() : 0;
-        if (fbw > 0 && fbh > 0 && focusW && focusH) {
-            pairPrev[0] = static_cast<float>(focusW / (2 * fbw));
-            pairPrev[1] = static_cast<float>(focusH / (2 * fbh));
-            pairPrev[2] = static_cast<float>((x0 + focusW / 2.0) / fbw);
-            pairPrev[3] = static_cast<float>(focusH / (2 * fbh));
+        if (pairPostHistory) {
+            D3D11_TEXTURE2D_DESC hd{};
+            pairPostHistory->GetDesc(&hd);
+            fbw = hd.Width;
+            fbh = hd.Height;
+            fw = outW;
+            fh = outH;
+        }
+        if (fbw > 0 && fbh > 0 && fw > 0 && fh > 0) {
+            pairPrev[0] = static_cast<float>(fw / (2 * fbw));
+            pairPrev[1] = static_cast<float>(fh / (2 * fbh));
+            pairPrev[2] = static_cast<float>((x0 + fw / 2.0) / fbw);
+            pairPrev[3] = static_cast<float>(fh / (2 * fbh));
             pairPrevSet = true;
         }
         for (int i = 0; i < kSlots; ++i)
@@ -11815,11 +11862,11 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
                 // The glass's history (ACC's previous DLSS output): its twin in the scene's set holds nothing (the
                 // focus views' post set has the real one), so every reflection hit fetched black: the focus glass's
                 // band (2026-11-27 analysis). The focus views' own scene colour of this frame instead, copied once.
-                if (pairParamsOn && frameColourTwin) {
+                if (pairParamsOn && (frameColourTwin || pairPostHistory)) {
                     ComPtr<ID3D11Resource> r;
                     srvs[i]->GetResource(&r);
                     if (periphery_dlaa_is_output(r.Get()))
-                        if (ID3D11ShaderResourceView* h = pair_history_srv()) {
+                        if (ID3D11ShaderResourceView* h = pairPostHistory ? post_history_srv(pairPostHistory) : pair_history_srv()) {
                             srvTwin[i] = h;
                             ++srvSwapped;
                             continue;
@@ -12787,9 +12834,9 @@ void api_focus_frame_end() {
                 for (auto& m : pairParams)
                     m.clear();
                 simqvfr::logf("acc api focus: switch B (frame %llu): two-eye draws' translucency parameters converted: %s "
-                              "(swaps so far: focus pair %llu, cut %llu; inputs past t23 %llu; glass history %llu)",
+                              "(swaps so far: focus pair %llu, cut %llu; inputs past t23 %llu; glass history %llu, from the focus DLSS output %llu)",
                               static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)), pairParamsOn ? "ON" : "off",
-                              pairParamsSwaps[0], pairParamsSwaps[1], highSrvSwaps, pairHistoryUses);
+                              pairParamsSwaps[0], pairParamsSwaps[1], highSrvSwaps, pairHistoryUses, postHistoryUses);
                 const int tone = pairParamsOn ? 1320 : 440;
                 std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
             }
