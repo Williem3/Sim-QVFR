@@ -228,6 +228,112 @@ void run_case(Gpu& g, const char* name, const std::vector<uint8_t>& original, ui
     check(again.bytecode.empty() && again.error == "already converted", what);
 }
 
+// add_second_view's remap by instance (UE's instanced stereo, ACC: both eyes in one draw, eye = SV_InstanceID & 1):
+// each instance's NV_XYZW_RIGHT from its own eye's remap (cb13[0] even, cb13[1] odd), SV_Position untouched.
+void remap_by_instance_case(Gpu& g) {
+    static const char kEyes[] = R"(
+cbuffer C : register(b0) { float4 Shift; };
+struct In { float4 p : POSITION; uint id : SV_InstanceID; };
+float4 main(In i) : SV_Position { return i.p + float4(Shift.x * (float)(i.id & 1), Shift.y * (float)(i.id >> 1), 0, 0); }
+)";
+    const std::vector<uint8_t> original = compile(kEyes, "vs_5_0");
+    dxbc::SecondViewOptions o;
+    o.remapByInstance = true;
+    o.maskOdd = 0x00040001;  // the right eye's view 1 to viewport 2 (ACC)
+    const dxbc::SecondView sv = original.empty() ? dxbc::SecondView{} : dxbc::add_second_view(original.data(), original.size(), o);
+    char what[200];
+    std::snprintf(what, sizeof(what), "remap by instance: converted (SV_InstanceID v%u)%s%s", sv.instanceRegister,
+                  sv.error.empty() ? "" : ": ", sv.error.c_str());
+    check(!sv.bytecode.empty(), what);
+    if (sv.bytecode.empty())
+        return;
+    check(dxbc::checksum_ok(sv.bytecode.data(), sv.bytecode.size()), "remap by instance: the container's checksum");
+    // A shader without SV_InstanceID is refused for it
+    const std::vector<uint8_t> passThrough = compile(kPassThrough, "vs_4_0");
+    const dxbc::SecondView none = dxbc::add_second_view(passThrough.data(), passThrough.size(), o);
+    check(none.bytecode.empty() && !none.error.empty(), "remap by instance: a shader without SV_InstanceID is refused");
+
+    ComPtr<ID3D11VertexShader> vs;
+    const D3D11_SO_DECLARATION_ENTRY decl[] = {{0, "SV_POSITION", 0, 0, 4, 0}, {0, dxbc::kRightSemantic, 0, 0, 4, 0},
+                                               {0, dxbc::kMaskSemantic, 0, 0, 1, 0}};
+    UINT stride = 36;
+    ComPtr<ID3D11GeometryShader> so;
+    ComPtr<ID3D11InputLayout> layout;
+    const D3D11_INPUT_ELEMENT_DESC element = {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0};
+    if (FAILED(g.device->CreateVertexShader(sv.bytecode.data(), sv.bytecode.size(), nullptr, &vs)) ||
+        FAILED(g.device->CreateGeometryShaderWithStreamOutput(sv.bytecode.data(), sv.bytecode.size(), decl, 3, &stride, 1,
+                                                               D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &so)) ||
+        FAILED(g.device->CreateInputLayout(&element, 1, sv.bytecode.data(), sv.bytecode.size(), &layout))) {
+        check(false, "remap by instance: created with stream output");
+        return;
+    }
+    const float points[3][4] = {{0.1f, 0.2f, 0.9f, 1}, {-0.7f, 0.4f, 2.5f, 2}, {0.3f, -0.6f, 7.0f, 0.5f}};
+    const float shift[4] = {0.25f, 0.5f, 0, 0};
+    const float remap[8] = {2.5f, -0.5f, 3.0f, 0.75f, 1.5f, 0.25f, 2.0f, -0.125f};  // eye 0's (a, b, c, d), eye 1's
+    constexpr UINT kInstances = 4;
+    ComPtr<ID3D11Buffer> vb, cb, rcb, out, staging;
+    const D3D11_BUFFER_DESC bd = {sizeof(points), D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0};
+    const D3D11_BUFFER_DESC cd = {16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    const D3D11_BUFFER_DESC rd = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    const D3D11_BUFFER_DESC od = {stride * 3 * kInstances, D3D11_USAGE_DEFAULT, D3D11_BIND_STREAM_OUTPUT, 0, 0, 0};
+    const D3D11_BUFFER_DESC sd = {stride * 3 * kInstances, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+    const D3D11_SUBRESOURCE_DATA vi = {points, 0, 0}, ci = {shift, 0, 0}, ri = {remap, 0, 0};
+    if (FAILED(g.device->CreateBuffer(&bd, &vi, &vb)) || FAILED(g.device->CreateBuffer(&cd, &ci, &cb)) ||
+        FAILED(g.device->CreateBuffer(&rd, &ri, &rcb)) || FAILED(g.device->CreateBuffer(&od, nullptr, &out)) ||
+        FAILED(g.device->CreateBuffer(&sd, nullptr, &staging))) {
+        check(false, "remap by instance: buffers");
+        return;
+    }
+    const UINT vbStride = 16, offset = 0;
+    g.context->IASetInputLayout(layout.Get());
+    g.context->IASetVertexBuffers(0, 1, vb.GetAddressOf(), &vbStride, &offset);
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+    g.context->VSSetShader(vs.Get(), nullptr, 0);
+    g.context->VSSetConstantBuffers(0, 1, cb.GetAddressOf());
+    g.context->VSSetConstantBuffers(13, 1, rcb.GetAddressOf());
+    g.context->GSSetShader(so.Get(), nullptr, 0);
+    g.context->PSSetShader(nullptr, nullptr, 0);
+    g.context->SOSetTargets(1, out.GetAddressOf(), &offset);
+    g.context->DrawInstanced(3, kInstances, 0, 0);
+    ID3D11Buffer* noneBuffer = nullptr;
+    g.context->SOSetTargets(1, &noneBuffer, &offset);
+    g.context->GSSetShader(nullptr, nullptr, 0);
+    g.context->CopyResource(staging.Get(), out.Get());
+    D3D11_MAPPED_SUBRESOURCE map;
+    if (FAILED(g.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) {
+        check(false, "remap by instance: read back");
+        return;
+    }
+    bool posOk = true, rightOk = true, maskOk = true;
+    float sample[4] = {};
+    for (UINT inst = 0; inst < kInstances; ++inst)
+        for (int v = 0; v < 3; ++v) {
+            const auto* row = reinterpret_cast<const uint8_t*>(map.pData) + (inst * 3 + v) * stride;
+            float pos[4], right[4];
+            std::memcpy(pos, row, 16);
+            std::memcpy(right, row + 16, 16);
+            uint32_t mask = 0;
+            std::memcpy(&mask, row + 32, 4);
+            maskOk = maskOk && mask == ((inst & 1) ? 0x00040001u : 0x00020001u);
+            const float want[4] = {points[v][0] + shift[0] * static_cast<float>(inst & 1),
+                                   points[v][1] + shift[1] * static_cast<float>(inst >> 1), points[v][2], points[v][3]};
+            const float* r = remap + 4 * (inst & 1);
+            for (int c = 0; c < 4; ++c)
+                posOk = posOk && close(pos[c], want[c]);
+            const float expect[4] = {r[0] * pos[0] + r[1] * pos[3], r[2] * pos[1] + r[3] * pos[3], pos[2], pos[3]};
+            for (int c = 0; c < 4; ++c)
+                rightOk = rightOk && close(right[c], expect[c]);
+            if (inst == 3 && v == 1)
+                std::memcpy(sample, right, 16);
+        }
+    g.context->Unmap(staging.Get(), 0);
+    check(posOk, "remap by instance: SV_Position as the original's (each instance its own)");
+    std::snprintf(what, sizeof(what), "remap by instance: NV_XYZW_RIGHT from cb13[instance & 1] (instance 3: %.4f %.4f %.4f %.4f)",
+                  sample[0], sample[1], sample[2], sample[3]);
+    check(rightOk, what);
+    check(maskOk, "remap by instance: NV_VIEWPORT_MASK by eye (even 0x00020001, odd 0x00040001)");
+}
+
 // ---- add_instanced_view: the vendor-neutral two views (instancing and SV_ViewportArrayIndex) ----
 
 // What a draw streamed out: per vertex in draw order (instance by instance) its SV_Position, its viewport index (a
@@ -418,6 +524,396 @@ void instanced_case(Gpu& g, const char* name, const std::vector<uint8_t>& origin
     const dxbc::InstancedView again = dxbc::add_instanced_view(iv.bytecode.data(), iv.bytecode.size());
     std::snprintf(what, sizeof(what), "instanced %s: a converted shader isn't converted again", name);
     check(again.bytecode.empty() && !again.error.empty(), what);
+}
+
+
+
+// The focus mip bias on the opacity mask alone (ACC's leaves): of two plain samples only the one feeding clip() biased.
+void discard_bias_case(Gpu& g) {
+    static const char kPs[] = R"(
+Texture2D C : register(t0); Texture2D M : register(t1); SamplerState S : register(s0);
+float4 main(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float4 c = C.Sample(S, uv);
+    float a = M.Sample(S, uv * 2).w;
+    clip(a - 0.333);
+    return c;
+}
+)";
+    const std::vector<uint8_t> ps = compile(kPs, "ps_5_0");
+    dxbc::FocusMipBiasOptions o;
+    o.discardOnly = true;
+    const dxbc::FocusMipBias b = ps.empty() ? dxbc::FocusMipBias{} : dxbc::add_focus_mip_bias(ps.data(), ps.size(), o);
+    char what[160];
+    std::snprintf(what, sizeof(what), "discard-only mip bias: %d of 2 samples biased%s%s", b.samples,
+                  b.error.empty() ? "" : ": ", b.error.c_str());
+    check(!b.bytecode.empty() && b.samples == 1, what);
+    ComPtr<ID3D11PixelShader> made;
+    check(!b.bytecode.empty() && SUCCEEDED(g.device->CreatePixelShader(b.bytecode.data(), b.bytecode.size(), nullptr, &made)),
+          "discard-only mip bias: created");
+    static const char kNoClip[] = R"(
+Texture2D C : register(t0); SamplerState S : register(s0);
+float4 main(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return C.Sample(S, uv); }
+)";
+    const std::vector<uint8_t> plainPs = compile(kNoClip, "ps_5_0");
+    const dxbc::FocusMipBias none = dxbc::add_focus_mip_bias(plainPs.data(), plainPs.size(), o);
+    check(none.bytecode.empty() && none.error == "no samples feed a discard", "discard-only mip bias: a shader without clip() refused");
+}
+
+// add_eye_march: a light pass's march reads (computed positions) move to t20-22 and its ScreenPositionScaleBias to
+// cb12; its reads at its own pixel stay. Drawn on WARP with 1x1 textures of distinct values in each slot.
+// add_eye_trace: the `if` block reading cb3[135] runs on moved slots (b0 -> b8, b3 -> b9, t2 -> t64), the rest on the
+// shader's own. Drawn on WARP: outside the block a = (1, 0, 0, 0) from b0; inside, b9's factor x t64 + b8's a.
+void eye_trace_case(Gpu& g) {
+    static const char kPs[] = R"(
+cbuffer V : register(b0) { float4 A; float4 Sel; float4 B; };
+cbuffer P : register(b3) { float4 Pad[135]; float4 Factor; };
+Texture2D T : register(t2);
+SamplerState S : register(s0);
+float4 main(float4 p : SV_Position) : SV_Target {
+    float4 r = A;
+    [branch] if (Sel.x > 0) { r += Factor * T.SampleLevel(S, float2(0.5, 0.5), 0).x + B; }
+    return r;
+}
+)";
+    static const char kVs[] = R"(
+float4 main(uint id : SV_VertexID) : SV_Position { float2 t = float2((id << 1) & 2, id & 2); return float4(t * float2(2, -2) + float2(-1, 1), 0, 1); }
+)";
+    const std::vector<uint8_t> ps = compile(kPs, "ps_5_0"), vs = compile(kVs, "vs_5_0");
+    const dxbc::EyeTrace m = ps.empty() ? dxbc::EyeTrace{} : dxbc::add_eye_trace(ps.data(), ps.size());
+    char what[240];
+    std::snprintf(what, sizeof(what), "eye trace: converted (%d instructions in the block, %d operands moved, %zu buffers, %zu textures)%s%s",
+                  m.blockInstructions, m.operandsMoved, m.cbs.size(), m.resources.size(), m.error.empty() ? "" : ": ", m.error.c_str());
+    check(!m.bytecode.empty() && m.cbs.size() == 2 && m.resources.size() == 1, what);
+    if (m.bytecode.empty())
+        return;
+    check(dxbc::checksum_ok(m.bytecode.data(), m.bytecode.size()), "eye trace: the container's checksum");
+    check(m.cbs[0] == std::make_pair(0u, 8u) && m.cbs[1] == std::make_pair(3u, 9u) && m.resources[0] == std::make_pair(2u, 64u),
+          "eye trace: b0 -> b8, b3 -> b9, t2 -> t64");
+    ComPtr<ID3D11PixelShader> p;
+    ComPtr<ID3D11VertexShader> v;
+    if (FAILED(g.device->CreatePixelShader(m.bytecode.data(), m.bytecode.size(), nullptr, &p)) ||
+        FAILED(g.device->CreateVertexShader(vs.data(), vs.size(), nullptr, &v))) {
+        check(false, "eye trace: created");
+        return;
+    }
+    const float values[2] = {1.0f, 2.0f};  // t2 (the focus view's), t64 (the eye's)
+    ComPtr<ID3D11ShaderResourceView> srv[2];
+    for (int k = 0; k < 2; ++k) {
+        ComPtr<ID3D11Texture2D> t;
+        const D3D11_TEXTURE2D_DESC td = {1, 1, 1, 1, DXGI_FORMAT_R32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        const D3D11_SUBRESOURCE_DATA init = {&values[k], 4, 4};
+        g.device->CreateTexture2D(&td, &init, &t);
+        g.device->CreateShaderResourceView(t.Get(), nullptr, &srv[k]);
+    }
+    const float v0[12] = {1, 0, 0, 0, 1, 0, 0, 0, 0, 5000, 0, 0}, v8[12] = {1, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0};  // (A as b0's: the compiler may read it again inside)
+    std::vector<float> p3(136 * 4, 0.0f), p9(136 * 4, 0.0f);
+    p3[135 * 4 + 3] = 1000;  // the focus view's factor (w): must not be read
+    p9[135 * 4 + 2] = 100;   // the eye's (z)
+    ComPtr<ID3D11Buffer> cb0 = constant_buffer(g, v0, sizeof(v0)), cb8 = constant_buffer(g, v8, sizeof(v8)),
+                         cb3 = constant_buffer(g, p3.data(), static_cast<UINT>(p3.size() * 4)),
+                         cb9 = constant_buffer(g, p9.data(), static_cast<UINT>(p9.size() * 4));
+    ComPtr<ID3D11Texture2D> target, staging;
+    D3D11_TEXTURE2D_DESC td = {4, 4, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+    g.device->CreateTexture2D(&td, nullptr, &target);
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    g.device->CreateTexture2D(&td, nullptr, &staging);
+    ComPtr<ID3D11RenderTargetView> rtv;
+    g.device->CreateRenderTargetView(target.Get(), nullptr, &rtv);
+    ComPtr<ID3D11SamplerState> sampler;
+    D3D11_SAMPLER_DESC sd{};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    g.device->CreateSamplerState(&sd, &sampler);
+    const D3D11_VIEWPORT vp = {0, 0, 4, 4, 0, 1};
+    g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+    g.context->RSSetViewports(1, &vp);
+    g.context->IASetInputLayout(nullptr);
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.context->VSSetShader(v.Get(), nullptr, 0);
+    g.context->PSSetShader(p.Get(), nullptr, 0);
+    g.context->PSSetConstantBuffers(0, 1, cb0.GetAddressOf());
+    g.context->PSSetConstantBuffers(3, 1, cb3.GetAddressOf());
+    g.context->PSSetConstantBuffers(8, 1, cb8.GetAddressOf());
+    g.context->PSSetConstantBuffers(9, 1, cb9.GetAddressOf());
+    g.context->PSSetShaderResources(2, 1, srv[0].GetAddressOf());
+    g.context->PSSetShaderResources(64, 1, srv[1].GetAddressOf());
+    g.context->PSSetSamplers(0, 1, sampler.GetAddressOf());
+    g.context->Draw(3, 0);
+    g.context->CopyResource(staging.Get(), target.Get());
+    D3D11_MAPPED_SUBRESOURCE map{};
+    if (FAILED(g.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) {
+        check(false, "eye trace: read back");
+        return;
+    }
+    float px[4];
+    std::memcpy(px, map.pData, 16);
+    g.context->Unmap(staging.Get(), 0);
+    std::snprintf(what, sizeof(what), "eye trace: outside the block b0, inside b8/b9/t64 (%.1f %.1f %.1f %.1f, want 1 10 200 0)",
+                  px[0], px[1], px[2], px[3]);
+    check(close(px[0], 1.0f) && close(px[1], 10.0f) && close(px[2], 200.0f) && close(px[3], 0.0f), what);
+    // refused: no read of the parameters' register
+    static const char kNone[] = R"(float4 main(float4 p : SV_Position) : SV_Target { return p; })";
+    const std::vector<uint8_t> np = compile(kNone, "ps_5_0");
+    check(!np.empty() && dxbc::add_eye_trace(np.data(), np.size()).bytecode.empty(), "eye trace: a shader without the trace refused");
+}
+
+void eye_march_case(Gpu& g) {
+    static const char kPs[] = R"(
+cbuffer V : register(b0) { float4 Pad[66]; float4 Spsb; };
+Texture2D D : register(t2); Texture2D A : register(t3); Texture2D B : register(t4);
+SamplerState S : register(s0);
+float4 main(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float own = D.SampleLevel(S, uv, 0).x;
+    float2 q = uv * Spsb.xy + Spsb.wz;
+    float sum = 0;
+    [unroll] for (int i = 1; i <= 4; ++i) sum += D.SampleLevel(S, q * (0.1 * i), 0).x;
+    return float4(own, sum, A.SampleLevel(S, q, 0).x, B.SampleLevel(S, uv, 0).x);
+}
+)";
+    static const char kVs[] = R"(
+struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+O main(uint id : SV_VertexID) { O o; float2 t = float2((id << 1) & 2, id & 2); o.uv = t; o.p = float4(t * float2(2, -2) + float2(-1, 1), 0, 1); return o; }
+)";
+    const std::vector<uint8_t> ps = compile(kPs, "ps_5_0"), vs = compile(kVs, "vs_5_0");
+    const dxbc::EyeMarch m = ps.empty() ? dxbc::EyeMarch{} : dxbc::add_eye_march(ps.data(), ps.size());
+    char what[200];
+    std::snprintf(what, sizeof(what), "eye march: converted (%d march reads, %d bias reads)%s%s", m.marchReads, m.biasReads,
+                  m.error.empty() ? "" : ": ", m.error.c_str());
+    check(!m.bytecode.empty() && m.marchReads == 5 && m.biasReads >= 1, what);
+    if (m.bytecode.empty())
+        return;
+    check(dxbc::checksum_ok(m.bytecode.data(), m.bytecode.size()), "eye march: the container's checksum");
+    ComPtr<ID3D11PixelShader> p;
+    ComPtr<ID3D11VertexShader> v;
+    if (FAILED(g.device->CreatePixelShader(m.bytecode.data(), m.bytecode.size(), nullptr, &p)) ||
+        FAILED(g.device->CreateVertexShader(vs.data(), vs.size(), nullptr, &v))) {
+        check(false, "eye march: created");
+        return;
+    }
+    // 1x1 textures: t2 0.25, t3 0.125, t4 0.0625 (the focus twins), t20 0.5, t21 0.75 (the eye's)
+    const float values[5] = {0.25f, 0.125f, 0.0625f, 0.5f, 0.75f};
+    ComPtr<ID3D11ShaderResourceView> srv[5];
+    for (int k = 0; k < 5; ++k) {
+        ComPtr<ID3D11Texture2D> t;
+        const D3D11_TEXTURE2D_DESC td = {1, 1, 1, 1, DXGI_FORMAT_R32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        const D3D11_SUBRESOURCE_DATA init = {&values[k], 4, 4};
+        g.device->CreateTexture2D(&td, &init, &t);
+        g.device->CreateShaderResourceView(t.Get(), nullptr, &srv[k]);
+    }
+    std::vector<float> cb(67 * 4, 0.0f);
+    cb[66 * 4 + 0] = 1, cb[66 * 4 + 1] = 1;  // the bias's scale (any: 1x1 textures)
+    ComPtr<ID3D11Buffer> cb0 = constant_buffer(g, cb.data(), static_cast<UINT>(cb.size() * 4)),
+                         cb12 = constant_buffer(g, cb.data(), static_cast<UINT>(cb.size() * 4));
+    ComPtr<ID3D11Texture2D> target, staging;
+    D3D11_TEXTURE2D_DESC td = {4, 4, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+    g.device->CreateTexture2D(&td, nullptr, &target);
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    g.device->CreateTexture2D(&td, nullptr, &staging);
+    ComPtr<ID3D11RenderTargetView> rtv;
+    g.device->CreateRenderTargetView(target.Get(), nullptr, &rtv);
+    ComPtr<ID3D11SamplerState> sampler;
+    D3D11_SAMPLER_DESC sd{};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    g.device->CreateSamplerState(&sd, &sampler);
+    const D3D11_VIEWPORT vp = {0, 0, 4, 4, 0, 1};
+    g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+    g.context->RSSetViewports(1, &vp);
+    g.context->IASetInputLayout(nullptr);
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.context->VSSetShader(v.Get(), nullptr, 0);
+    g.context->PSSetShader(p.Get(), nullptr, 0);
+    g.context->PSSetConstantBuffers(0, 1, cb0.GetAddressOf());
+    g.context->PSSetConstantBuffers(12, 1, cb12.GetAddressOf());
+    ID3D11ShaderResourceView* low[3] = {srv[0].Get(), srv[1].Get(), srv[2].Get()};
+    ID3D11ShaderResourceView* high[3] = {srv[3].Get(), srv[4].Get(), nullptr};
+    g.context->PSSetShaderResources(2, 3, low);
+    g.context->PSSetShaderResources(20, 3, high);
+    g.context->PSSetSamplers(0, 1, sampler.GetAddressOf());
+    g.context->Draw(3, 0);
+    g.context->CopyResource(staging.Get(), target.Get());
+    D3D11_MAPPED_SUBRESOURCE map{};
+    if (FAILED(g.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) {
+        check(false, "eye march: read back");
+        return;
+    }
+    float px[4];
+    std::memcpy(px, map.pData, 16);
+    g.context->Unmap(staging.Get(), 0);
+    std::snprintf(what, sizeof(what), "eye march: own pixel from t2 (%.4f), march from t20 (%.4f = 4 x 0.5), the hit's GBuffer "
+                  "from t21 (%.4f), own GBuffer from t4 (%.4f)", px[0], px[1], px[2], px[3]);
+    check(close(px[0], 0.25f) && close(px[1], 2.0f) && close(px[2], 0.75f) && close(px[3], 0.0625f), what);
+}
+
+
+// add_pixel_position_remap: a pixel shader writing SV_Position.xy; inside rectangle 0 (x 2..4) its xy become
+// xy * (2, 1) + (10, 0), rectangle 1 empty, elsewhere as it was. Drawn on WARP into a 4x4 target.
+void pixel_position_remap_case(Gpu& g) {
+    static const char kPs[] = R"(
+float4 main(float4 p : SV_Position) : SV_Target { return float4(p.xy, p.z, 1); }
+)";
+    static const char kVs[] = R"(
+float4 main(uint id : SV_VertexID) : SV_Position { float2 t = float2((id << 1) & 2, id & 2); return float4(t * float2(2, -2) + float2(-1, 1), 0.25, 1); }
+)";
+    const std::vector<uint8_t> ps = compile(kPs, "ps_5_0"), vs = compile(kVs, "vs_5_0");
+    const dxbc::PixelPositionRemap m = ps.empty() ? dxbc::PixelPositionRemap{} : dxbc::add_pixel_position_remap(ps.data(), ps.size());
+    char what[200];
+    std::snprintf(what, sizeof(what), "pixel position remap: converted (%d reads)%s%s", m.reads, m.error.empty() ? "" : ": ",
+                  m.error.c_str());
+    check(!m.bytecode.empty() && m.reads >= 1, what);
+    if (m.bytecode.empty())
+        return;
+    check(dxbc::checksum_ok(m.bytecode.data(), m.bytecode.size()), "pixel position remap: the container's checksum");
+    ComPtr<ID3D11PixelShader> p;
+    ComPtr<ID3D11VertexShader> v;
+    if (FAILED(g.device->CreatePixelShader(m.bytecode.data(), m.bytecode.size(), nullptr, &p)) ||
+        FAILED(g.device->CreateVertexShader(vs.data(), vs.size(), nullptr, &v))) {
+        check(false, "pixel position remap: created");
+        return;
+    }
+    const float cb[16] = {2, -1e9f, 1e9f, 1e9f, 2, 1, 10, 0, 0, 0, 0, 0, 1, 1, 0, 0};  // rect 0 x 2.., S, O; rect 1 empty
+    ComPtr<ID3D11Buffer> cb12 = constant_buffer(g, cb, sizeof(cb));
+    ComPtr<ID3D11Texture2D> target, staging;
+    D3D11_TEXTURE2D_DESC td = {4, 4, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+    g.device->CreateTexture2D(&td, nullptr, &target);
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    g.device->CreateTexture2D(&td, nullptr, &staging);
+    ComPtr<ID3D11RenderTargetView> rtv;
+    g.device->CreateRenderTargetView(target.Get(), nullptr, &rtv);
+    const D3D11_VIEWPORT vp = {0, 0, 4, 4, 0, 1};
+    g.context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+    g.context->RSSetViewports(1, &vp);
+    g.context->IASetInputLayout(nullptr);
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.context->VSSetShader(v.Get(), nullptr, 0);
+    g.context->PSSetShader(p.Get(), nullptr, 0);
+    g.context->PSSetConstantBuffers(12, 1, cb12.GetAddressOf());
+    g.context->Draw(3, 0);
+    g.context->CopyResource(staging.Get(), target.Get());
+    D3D11_MAPPED_SUBRESOURCE map{};
+    if (FAILED(g.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) {
+        check(false, "pixel position remap: read back");
+        return;
+    }
+    bool ok = true;
+    float bad[4] = {};
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x) {
+            const float* px = reinterpret_cast<const float*>(static_cast<const uint8_t*>(map.pData) + y * map.RowPitch) + 4 * x;
+            const float cx = x + 0.5f, cy = y + 0.5f;
+            const float wantX = cx >= 2 ? 2 * cx + 10 : cx, wantY = cy;
+            if (!close(px[0], wantX) || !close(px[1], wantY) || !close(px[2], 0.25f)) {
+                ok = false;
+                std::memcpy(bad, px, sizeof(bad));
+            }
+        }
+    g.context->Unmap(staging.Get(), 0);
+    std::snprintf(what, sizeof(what), "pixel position remap: inside the rectangle xy*S+O, outside as it was, z kept (bad %.2f %.2f %.2f)",
+                  bad[0], bad[1], bad[2]);
+    check(ok, what);
+    // refused: a shader that doesn't read SV_Position
+    static const char kNoPos[] = R"(float4 main(float2 uv : TEXCOORD0) : SV_Target { return float4(uv, 0, 1); })";
+    const std::vector<uint8_t> np = compile(kNoPos, "ps_5_0");
+    check(!np.empty() && dxbc::add_pixel_position_remap(np.data(), np.size()).bytecode.empty(),
+          "pixel position remap: a shader without SV_Position refused");
+}
+
+// ACC's instanced stereo under Sim-QVFR's own multi-view: the game's eye = its instance & 1; each instance drawn twice
+// (view = SV_InstanceID & 1, the game's instance = SV_InstanceID >> 1); view 1 takes its eye's remap (cb13[eye]) and
+// viewport 1 + eye (each focus view its own viewport and scissor).
+void instanced_by_eye_case(Gpu& g) {
+    static const char kEyes[] = R"(
+cbuffer C : register(b0) { float4 Shift; };
+struct In { float4 p : POSITION; uint id : SV_InstanceID; };
+float4 main(In i) : SV_Position { return i.p + float4(Shift.x * (float)(i.id & 1), Shift.y * (float)(i.id >> 1), 0, 0); }
+)";
+    const std::vector<uint8_t> original = compile(kEyes, "vs_5_0");
+    dxbc::InstancedViewOptions o;
+    o.remapByInstance = true;
+    const dxbc::InstancedView iv = original.empty() ? dxbc::InstancedView{} : dxbc::add_instanced_view(original.data(), original.size(), o);
+    char what[200];
+    std::snprintf(what, sizeof(what), "instanced by eye: converted%s%s", iv.error.empty() ? "" : ": ", iv.error.c_str());
+    check(!iv.bytecode.empty(), what);
+    if (iv.bytecode.empty())
+        return;
+    check(dxbc::checksum_ok(iv.bytecode.data(), iv.bytecode.size()), "instanced by eye: the container's checksum");
+    const D3D11_SO_DECLARATION_ENTRY decl[] = {{0, "SV_POSITION", 0, 0, 4, 0}, {0, dxbc::kViewportIndexSemantic, 0, 0, 1, 0}};
+    UINT stride = 20;
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11GeometryShader> so;
+    ComPtr<ID3D11InputLayout> layout;
+    const D3D11_INPUT_ELEMENT_DESC element = {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0};
+    if (FAILED(g.device->CreateVertexShader(iv.bytecode.data(), iv.bytecode.size(), nullptr, &vs)) ||
+        FAILED(g.device->CreateGeometryShaderWithStreamOutput(iv.bytecode.data(), iv.bytecode.size(), decl, 2, &stride, 1,
+                                                               D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &so)) ||
+        FAILED(g.device->CreateInputLayout(&element, 1, original.data(), original.size(), &layout))) {
+        check(false, "instanced by eye: created with stream output");
+        return;
+    }
+    const float points[3][4] = {{0.1f, 0.2f, 0.9f, 1}, {-0.7f, 0.4f, 2.5f, 2}, {0.3f, -0.6f, 7.0f, 0.5f}};
+    const float shift[4] = {0.25f, 0.5f, 0, 0};
+    const float remap[8] = {2.5f, -0.5f, 3.0f, 0.75f, 1.5f, 0.25f, 2.0f, -0.125f};  // eye 0's (a, b, c, d), eye 1's
+    constexpr UINT kGameInstances = 4, kInstances = 2 * kGameInstances;
+    ComPtr<ID3D11Buffer> vb, cb, rcb, out, staging;
+    const D3D11_BUFFER_DESC bd = {sizeof(points), D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0, 0, 0};
+    const D3D11_BUFFER_DESC cd = {16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    const D3D11_BUFFER_DESC rd = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    const D3D11_BUFFER_DESC od = {stride * 3 * kInstances, D3D11_USAGE_DEFAULT, D3D11_BIND_STREAM_OUTPUT, 0, 0, 0};
+    const D3D11_BUFFER_DESC sd = {stride * 3 * kInstances, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+    const D3D11_SUBRESOURCE_DATA vi = {points, 0, 0}, ci = {shift, 0, 0}, ri = {remap, 0, 0};
+    if (FAILED(g.device->CreateBuffer(&bd, &vi, &vb)) || FAILED(g.device->CreateBuffer(&cd, &ci, &cb)) ||
+        FAILED(g.device->CreateBuffer(&rd, &ri, &rcb)) || FAILED(g.device->CreateBuffer(&od, nullptr, &out)) ||
+        FAILED(g.device->CreateBuffer(&sd, nullptr, &staging))) {
+        check(false, "instanced by eye: buffers");
+        return;
+    }
+    const UINT vbStride = 16, offset = 0;
+    g.context->IASetInputLayout(layout.Get());
+    g.context->IASetVertexBuffers(0, 1, vb.GetAddressOf(), &vbStride, &offset);
+    g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+    g.context->VSSetShader(vs.Get(), nullptr, 0);
+    g.context->VSSetConstantBuffers(0, 1, cb.GetAddressOf());
+    g.context->VSSetConstantBuffers(13, 1, rcb.GetAddressOf());
+    g.context->GSSetShader(so.Get(), nullptr, 0);
+    g.context->PSSetShader(nullptr, nullptr, 0);
+    g.context->SOSetTargets(1, out.GetAddressOf(), &offset);
+    g.context->DrawInstanced(3, kInstances, 0, 0);
+    ID3D11Buffer* noneBuffer = nullptr;
+    g.context->SOSetTargets(1, &noneBuffer, &offset);
+    g.context->GSSetShader(nullptr, nullptr, 0);
+    g.context->CopyResource(staging.Get(), out.Get());
+    D3D11_MAPPED_SUBRESOURCE map;
+    if (FAILED(g.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) {
+        check(false, "instanced by eye: read back");
+        return;
+    }
+    bool posOk = true, vpOk = true;
+    for (UINT inst = 0; inst < kInstances; ++inst)
+        for (int v = 0; v < 3; ++v) {
+            const auto* row = reinterpret_cast<const uint8_t*>(map.pData) + (inst * 3 + v) * stride;
+            float pos[4];
+            uint32_t vp = 0;
+            std::memcpy(pos, row, 16);
+            std::memcpy(&vp, row + 16, 4);
+            const UINT view = inst & 1, game = inst >> 1, eye = game & 1;
+            const float want0[4] = {points[v][0] + shift[0] * static_cast<float>(eye),
+                                    points[v][1] + shift[1] * static_cast<float>(game >> 1), points[v][2], points[v][3]};
+            const float* r = remap + 4 * eye;
+            const float want1[4] = {r[0] * want0[0] + r[1] * want0[3], r[2] * want0[1] + r[3] * want0[3], want0[2], want0[3]};
+            const float* want = view ? want1 : want0;
+            for (int c = 0; c < 4; ++c)
+                posOk = posOk && close(pos[c], want[c]);
+            vpOk = vpOk && vp == (view ? 1 + eye : 0);
+        }
+    g.context->Unmap(staging.Get(), 0);
+    check(posOk, "instanced by eye: view 0 the game's position (its own instance), view 1 its eye's remap (cb13[eye])");
+    check(vpOk, "instanced by eye: viewport 0 for view 0, 1 + eye for view 1");
 }
 
 void instanced_cases(Gpu& g, const std::vector<uint8_t>& plain, const std::vector<uint8_t>& pixel) {
@@ -628,7 +1124,7 @@ O main(float4 p : POSITION) { O o; o.pos = p; o.colour = float4(1, 0.5, 0.25, 1)
 // its input signature and pseudo-random vertex and constant data; view 0 must be its own position bit for bit.
 void real_shaders(Gpu& g, const char* folder) {
     namespace fs = std::filesystem;
-    unsigned files = 0, converted = 0, created = 0, matched = 0, skipped = 0;
+    unsigned files = 0, converted = 0, created = 0, matched = 0, skipped = 0, byEyeCreated = 0;
     std::map<std::string, unsigned> refused;
     std::vector<std::string> mismatches;
     uint32_t seed = 12345;
@@ -664,6 +1160,17 @@ void real_shaders(Gpu& g, const char* folder) {
                         made ? "" : ", NOT CREATED");
             if (!made)
                 mismatches.push_back(name + ": position remap not created");
+        }
+        {  // ACC's way (the game's own instanced stereo): each eye's remap and viewport by its instance
+            dxbc::InstancedViewOptions byEye;
+            byEye.remapByInstance = true;
+            const dxbc::InstancedView ive = dxbc::add_instanced_view(code.data(), code.size(), byEye);
+            ComPtr<ID3D11VertexShader> made;
+            if (!ive.bytecode.empty() &&
+                SUCCEEDED(g.device->CreateVertexShader(ive.bytecode.data(), ive.bytecode.size(), nullptr, &made)))
+                ++byEyeCreated;
+            else
+                mismatches.push_back(name + ": instanced by eye " + (ive.bytecode.empty() ? ive.error : "not created"));
         }
         const dxbc::InstancedView iv = dxbc::add_instanced_view(code.data(), code.size());
         if (iv.bytecode.empty()) {
@@ -737,6 +1244,9 @@ void real_shaders(Gpu& g, const char* folder) {
     for (const std::string& m : mismatches)
         std::printf("     %s\n", m.c_str());
     check(files > 0 && created == converted && matched + skipped == created, what);
+    std::snprintf(what, sizeof(what), "the folder's %u vertex shaders: %u instanced by eye (ACC's instanced stereo) and created",
+                  files, byEyeCreated);
+    check(byEyeCreated == files, what);
 }
 
 // ---- add_focus_mip_bias: a pixel shader's samples biased inside a rectangle ----
@@ -915,6 +1425,96 @@ void mip_bias_cases(Gpu& g) {
 
 // A game's pixel shaders (PS_*.dxbc, e.g. tools/rdc/view_census.py RDC_PS_BYTECODE; local only): each converted or
 // refused for a reason, and every converted one created by the device.
+// ACC's leaf-edge twins (logs\shaders\leaf-<n>.dxbc of a dev run, local only): each original through the discard-only
+// bias, created on this device, its biased copies counted.
+void leaf_pixel_shaders(Gpu& g, const char* folder) {
+    namespace fs = std::filesystem;
+    unsigned files = 0, converted = 0, created = 0, samples = 0;
+    std::map<std::string, unsigned> refused;
+    for (const auto& entry : fs::directory_iterator(folder)) {
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("leaf-", 0) != 0 || name.find("-twin") != std::string::npos || entry.path().extension() != ".dxbc")
+            continue;
+        ++files;
+        std::vector<uint8_t> code;
+        if (FILE* f = nullptr; _wfopen_s(&f, entry.path().c_str(), L"rb") == 0 && f) {
+            std::fseek(f, 0, SEEK_END);
+            code.resize(static_cast<size_t>(std::ftell(f)));
+            std::fseek(f, 0, SEEK_SET);
+            code.resize(std::fread(code.data(), 1, code.size(), f));
+            std::fclose(f);
+        }
+        dxbc::FocusMipBiasOptions o;
+        o.discardOnly = true;
+        dxbc::FocusMipBias b;
+        for (uint32_t cb = 13; cb >= 8; --cb) {
+            o.cbSlot = cb;
+            b = dxbc::add_focus_mip_bias(code.data(), code.size(), o);
+            if (b.error != "the bias's constant buffer slot is in use")
+                break;
+        }
+        if (b.bytecode.empty()) {
+            ++refused[b.error];
+            continue;
+        }
+        ++converted;
+        samples += static_cast<unsigned>(b.samples);
+        const std::wstring out = entry.path().wstring() + L".new";
+        if (FILE* f = nullptr; _wfopen_s(&f, out.c_str(), L"wb") == 0 && f) {
+            std::fwrite(b.bytecode.data(), 1, b.bytecode.size(), f);
+            std::fclose(f);
+        }
+        ComPtr<ID3D11PixelShader> ps;
+        if (SUCCEEDED(g.device->CreatePixelShader(b.bytecode.data(), b.bytecode.size(), nullptr, &ps)))
+            ++created;
+        else
+            std::printf("     not created: %s\n", name.c_str());
+    }
+    if (!files)
+        return;
+    std::printf("     leaf shaders: %u, converted %u (%u samples biased), created %u\n", files, converted, samples, created);
+    {  // the same shaders through add_pixel_position_remap (ACC's MVR: the focus pixels at the eye's screen position)
+        unsigned pc = 0, pcreated = 0;
+        std::map<std::string, unsigned> prefused;
+        for (const auto& entry : fs::directory_iterator(folder)) {
+            const std::string name = entry.path().filename().string();
+            if (name.rfind("leaf-", 0) != 0 || name.find("-twin") != std::string::npos || entry.path().extension() != ".dxbc")
+                continue;
+            std::vector<uint8_t> code;
+            if (FILE* f = nullptr; _wfopen_s(&f, entry.path().c_str(), L"rb") == 0 && f) {
+                std::fseek(f, 0, SEEK_END);
+                code.resize(static_cast<size_t>(std::ftell(f)));
+                std::fseek(f, 0, SEEK_SET);
+                code.resize(std::fread(code.data(), 1, code.size(), f));
+                std::fclose(f);
+            }
+            dxbc::PixelPositionRemap pr;
+            for (uint32_t cb = 12; cb >= 8; --cb) {
+                dxbc::PixelPositionRemapOptions po;
+                po.cbSlot = cb;
+                pr = dxbc::add_pixel_position_remap(code.data(), code.size(), po);
+                if (pr.error != "the remap's constant buffer slot is in use")
+                    break;
+            }
+            if (pr.bytecode.empty()) {
+                ++prefused[pr.error];
+                continue;
+            }
+            ++pc;
+            ComPtr<ID3D11PixelShader> ps;
+            if (SUCCEEDED(g.device->CreatePixelShader(pr.bytecode.data(), pr.bytecode.size(), nullptr, &ps)))
+                ++pcreated;
+        }
+        std::printf("     position remap: converted %u, created %u\n", pc, pcreated);
+        for (const auto& [why, n] : prefused)
+            std::printf("     position remap refused %u: %s\n", n, why.c_str());
+        check(pc == pcreated, "position remap: every converted game pixel shader is created");
+    }
+    for (const auto& [why, n] : refused)
+        std::printf("     refused %u: %s\n", n, why.c_str());
+    check(converted > 0 && created == converted, "leaf edges: every converted game pixel shader is created");
+}
+
 void real_pixel_shaders(Gpu& g, const char* folder) {
     namespace fs = std::filesystem;
     unsigned files = 0, converted = 0, created = 0, samples = 0;
@@ -1372,6 +1972,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     check(!broken.empty() && !dxbc::checksum_ok(broken.data(), broken.size()), "checksum: a changed byte fails");
 
     run_case(g, "vs_4_0", plain, 0);
+    remap_by_instance_case(g);
     run_case(g, "vs_5_0", compile(with_defines("").c_str(), "vs_5_0"), 0);
     run_case(g, "vs_4_0 position in o1", compile(with_defines("#define LATE\n").c_str(), "vs_4_0"), 1);
     run_case(g, "vs_4_0 position written in pieces", compile(with_defines("#define PIECES\n").c_str(), "vs_4_0"), 0);
@@ -1388,12 +1989,18 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     check(ps.bytecode.empty() && !ps.error.empty(), "a pixel shader is refused");
 
     instanced_cases(g, plain, pixel);
+    instanced_by_eye_case(g);
+    eye_march_case(g);
+    eye_trace_case(g);
+    pixel_position_remap_case(g);
+    discard_bias_case(g);
     mip_bias_cases(g);
     position_remap_cases(g);
     own_pixel_loads_cases(g);
     if (argc > 1) {  // a game's shaders: vertex ones (logs\shaders of a probe run with lmu_mvr_dump=1) both ways, pixel
         real_shaders(g, argv[1]);  // ones through the focus mip bias
         real_pixel_shaders(g, argv[1]);
+        leaf_pixel_shaders(g, argv[1]);
     }
 
     std::printf("%s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);

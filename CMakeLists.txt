@@ -204,14 +204,14 @@ add_library(sim_qvfr_core STATIC
   src/probe/probe.cpp src/probe/hang_watch.cpp src/probe/aftermath.cpp
   src/probe/d3d11_capture.cpp src/probe/d3d12_trace.cpp src/probe/dred.cpp src/probe/pass_census.cpp src/probe/pix_capture.cpp src/probe/cpp_exceptions.cpp src/probe/gpu_frame_timer.cpp src/probe/d3d11_compose_timer.cpp src/probe/gpu_load.cpp src/probe/cpu_load.cpp src/probe/cpu_placement.cpp src/probe/cpu_isolation.cpp src/probe/cpu_profile.cpp src/probe/vram_census.cpp src/probe/run_exit.cpp
   src/probe/d3d12_vtable_index.c
-  src/games/acc/adapter.cpp src/games/acc/views.cpp src/games/acc/view_share.cpp src/games/acc/mesh_passes.cpp src/games/acc/gates.cpp src/games/acc/fixation.cpp src/engine/multi_view_shaders.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp
+  src/games/acc/adapter.cpp src/games/acc/api_focus.cpp src/games/acc/focus_dlaa.cpp src/games/acc/periphery_dlaa.cpp src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp
   src/quad/compositor.cpp src/quad/helmet_pieces.cpp src/quad/d3d11_compositor.cpp src/quad/d3d11_view_resample.cpp src/quad/d3d11_depth_probe.cpp src/quad/d3d11_fixation.cpp src/quad/focus_outline.cpp src/quad/settings_menu.cpp src/quad/menu_panel.cpp
   src/quad/osd.cpp src/quad/osd_panel.cpp src/quad/showcase.cpp src/quad/shared_state.cpp src/quad/qvfr_optimizer.cpp src/cheeky/cheeky_host.cpp
   src/input/hotkeys.cpp src/profile/profiles.cpp src/input/pad_input.cpp)
 target_include_directories(sim_qvfr_core PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(sim_qvfr_core PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(sim_qvfr_core PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(sim_qvfr_core PUBLIC minhook bcrypt wintrust crypt32 d3d12 dxgi d3dcompiler windowscodecs ole32 pdh dinput8 dxguid)
+target_link_libraries(sim_qvfr_core PUBLIC minhook bcrypt wintrust crypt32 d3d12 dxgi d3dcompiler windowscodecs ole32 shell32 pdh dinput8 dxguid)
 target_precompile_headers(sim_qvfr_core PRIVATE ${SIM_QVFR_PCH})
 if(SIM_QVFR_SCS_AS_MOD)
   target_compile_definitions(sim_qvfr_core PRIVATE SIM_QVFR_SCS_AS_MOD)
@@ -476,7 +476,7 @@ target_include_directories(compositor_test PRIVATE src ${THIRD_PARTY}/openxr/inc
 target_compile_definitions(compositor_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(compositor_test PRIVATE sim_qvfr_core)
 
-# Offline check of the SSR resample on a WARP device, and ACC's viewport matching (tests/view_resample_test.cpp).
+# Offline check of the SSR resample on a WARP device (tests/view_resample_test.cpp).
 sim_qvfr_test(view_resample_test tests/view_resample_test.cpp)
 target_include_directories(view_resample_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(view_resample_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -1121,16 +1121,20 @@ target_include_directories(xplane_spirv_test PRIVATE src)
 target_compile_definitions(xplane_spirv_test PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_compile_options(xplane_spirv_test PRIVATE /W4 /permissive- /utf-8)
 
-# Offline check of ACC's four-view mapping onto UE 4.26's stereo passes (tests/acc_views_test.cpp).
-sim_qvfr_test(acc_views_test tests/acc_views_test.cpp)
-target_include_directories(acc_views_test PRIVATE src ${THIRD_PARTY}/openxr/include)
-target_compile_definitions(acc_views_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(acc_views_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of ACC's focus View synthesis (tests/acc_focus_view_test.cpp); with a folder, the API probe's saved View
+# buffers through the identity remap (the game's data: local).
+sim_qvfr_test(acc_focus_view_test tests/acc_focus_view_test.cpp)
+target_include_directories(acc_focus_view_test PRIVATE src)
+target_compile_definitions(acc_focus_view_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_focus_view_test PRIVATE /W4 /permissive- /utf-8)
 
-# Offline check of ACC's gate comparisons (tests/acc_gates_test.cpp).
-sim_qvfr_test(acc_gates_test tests/acc_gates_test.cpp)
-target_include_directories(acc_gates_test PRIVATE src)
-target_compile_options(acc_gates_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of ACC's API-level QVFR, R1 step 1 (the depth prepass drawn again for the focus views) on a WARP device
+# (tests/acc_api_focus_test.cpp).
+sim_qvfr_test(acc_api_focus_test tests/acc_api_focus_test.cpp)
+target_include_directories(acc_api_focus_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(acc_api_focus_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_api_focus_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(acc_api_focus_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
 
 # The one test program: every test and check above (sim_qvfr_test), run by name (tests/tests_main.cpp.in).
 get_property(_tests GLOBAL PROPERTY SIM_QVFR_TESTS)

@@ -8,6 +8,7 @@
 
 #include <dxgi1_4.h>
 
+#include "engine/context_hooks.h"
 #include "games/adapter.h"
 #include "log.h"
 #include "probe/d3d11_compose_timer.h"
@@ -363,8 +364,14 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
         if (experiment.views4ComposeD3D11 && proj->viewCount == 2 && game->qvfr_separate_views()) {
             bool layered = false;
             d3d11_compose_timer_begin();  // the overlay's layer GPU time (probe/d3d11_compose_timer.h)
-            const bool composed = v4d3d11_compose(session, proj, copy, focusAfter < 0 ? &focusViews : nullptr, &layered,
-                                                  info->displayTime);
+            bool composed;
+            {
+                // The layer's own draws on the game's context: never seen by a game's context hooks (ACC's API path
+                // would take the compositor's passes for its own).
+                const context_hooks::Bypass ours;
+                composed = v4d3d11_compose(session, proj, copy, focusAfter < 0 ? &focusViews : nullptr, &layered,
+                                           info->displayTime);
+            }
             d3d11_compose_timer_end();
             if (composed) {
                 // A quad view session (native_quad.cpp): the focus views are this layer's views 2-3, which the runtime

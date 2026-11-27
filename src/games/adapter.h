@@ -155,6 +155,26 @@ public:
         (void)uv;
         return nullptr;
     }
+    // The same with each eye's region of its image as submitted (`rects`: a game whose eyes are halves of one
+    // double-wide image in each swapchain, ACC through OpenComposite). By default qvfr_views_atlas.
+    virtual ID3D11Texture2D* qvfr_views_atlas_rects(ID3D11Texture2D* const (&eyes)[2], const XrRect2Di (&rects)[2],
+                                                    float (&uv)[4][4]) {
+        (void)rects;
+        return qvfr_views_atlas(eyes, uv);
+    }
+    // With qvfr_separate_views: the focus views are images of the adapter's own (ACC's API path draws them into
+    // textures of ours), so the game is offered the outer view's size alone and its two eye images hold the periphery.
+    virtual bool qvfr_focus_own_targets() const { return false; }
+    // With qvfr_focus_own_targets: the outer view's size offered to the game times this (each axis). ACC without its
+    // DLSS: its targets made larger than the eyes it draws, room beside them for the focus views (its eyes drawn at
+    // the periphery's size in their corner, the cut). 1: as asked.
+    virtual double qvfr_offer_scale(const Views4Layout& layout) const {
+        (void)layout;
+        return 1.0;
+    }
+    // At load_experiment's start, before the layer reads any of this class's QVFR flags: the adapter's own launch keys
+    // from the experiment ini (which path its QVFR takes). instance_created comes later.
+    virtual void configure(const wchar_t* ini) { (void)ini; }
     // False: the game uses no OpenXR input (no xrAttachSessionActionSets, LMU), so the layer attaches its own gaze and
     // menu actions alone at xrBeginSession; otherwise they ride along with the game's (one attach per session).
     virtual bool attaches_action_sets() const { return true; }
@@ -204,9 +224,18 @@ public:
     // QVFR: object and tree detail, percent (GameFeatures::objectDetail; [experiment] object_detail), at launch and
     // live. 100: the LOD the focus views' pixel density needs, 0: the game's own for its render size.
     virtual void qvfr_set_object_detail(int percent) { (void)percent; }
+    // QVFR: leaf edges, percent of the way to the periphery's coarser cut (GameFeatures::leafEdges; [quad]
+    // leaf_edges_trees, leaf_edges_fences), at launch and live.
+    virtual void qvfr_set_leaf_edges(int trees, int fences) {
+        (void)trees;
+        (void)fences;
+    }
     // QVFR: Sim-QVFR's own DLSS ([dlss], GameFeatures::sideLoadedDlss; engine/dlss_settings.h), live: called with the
     // ini's at every reload; the adapter applies what changed (the DLL's folder at the next launch).
     virtual void qvfr_set_dlss(const DlssSettings& settings) { (void)settings; }
+    // QVFR: the game's own DLSS runs the eyes and ours the focus views (ACC's API path): the headset menu's DLSS page
+    // offers the focus views' mode and preset ([dlss] focus_scale, focus_preset), handed over by qvfr_set_dlss, live.
+    virtual bool qvfr_focus_dlss() const { return false; }
     // QVFR: DLSS-NR on Sim-QVFR's own DLSS views ([dlss_nr], engine/nr_settings.h), live: called as qvfr_set_dlss is.
     virtual void qvfr_set_nr(const NrSettings& settings) { (void)settings; }
     // The game upscales with DLSS and the views keep their launch sizes (live resolution: next launch).
@@ -330,6 +359,10 @@ public:
     // xrDestroySwapchain for one of the game's swapchains, before it goes on (any thread the game destroys it on):
     // whatever the adapter keeps for `chain` (its images' raw pointers) must go now; the handle may come back for another.
     virtual void swapchain_destroyed(XrSwapchain chain) { (void)chain; }
+    // A swapchain the game destroys on another thread than the one that ends its frames goes to the runtime at the next
+    // xrEndFrame, on that thread (ACC: the runtime's destroy used the game's D3D11 immediate context from ACC's game
+    // thread while its render thread used it, unprotected: the driver crashed at track loads).
+    virtual bool defer_swapchain_destroy() const { return false; }
     // `enumerate`: the next layer's xrEnumerateSwapchainImages (the swapchains' images, if the adapter draws into them).
     virtual const XrFrameEndInfo* adjust_frame_end(const XrFrameEndInfo* info, PFN_xrEnumerateSwapchainImages enumerate) {
         (void)enumerate;

@@ -204,6 +204,8 @@ std::vector<std::wstring> setting_changes(const Settings& a, const Settings& b) 
     values(L"Object detail", percent(a.objectDetail), percent(b.objectDetail));
     values(L"Sharpening", percent(a.sharpen), percent(b.sharpen));
     values(L"Periphery texture match", percent(a.textureMatch), percent(b.textureMatch));
+    values(L"Leaf edges: trees", percent(a.leafTrees), percent(b.leafTrees));
+    values(L"Leaf edges: fences", percent(a.leafFences), percent(b.leafFences));
     {
         const auto grade = [](const ColorGrade& g) {
             if (!g.on)

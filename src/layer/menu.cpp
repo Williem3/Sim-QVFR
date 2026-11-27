@@ -80,6 +80,7 @@ MenuLaunch menu_launch_sizes() {
     m.objectDetail = features.objectDetail;  // X-Plane only
     m.sharpening = features.sharpening;
     m.textureMatch = features.peripheryTextureMatch && experiment.replayCompose;  // ACE's API path
+    m.leafEdges = features.leafEdges && experiment.views4;  // ACC's focus views
     m.eyeOff = features.eyeOff;
     m.showcase = features.showcase;
     if (const char* why = m.showcase ? stock_refusal() : nullptr)
@@ -276,6 +277,10 @@ void menu_open(int64_t now) {
         menu.model.launch.apiPath = experiment.replayCompose;
         menu.model.launch.apiDlss = experiment.replayCompose && experiment.replayDlss != 0;
         menu.model.launch.apiFocusScale = experiment.replayDlssFocusScale;
+        if (experiment.views4 && game->qvfr_focus_dlss()) {  // ACC's API path: its DLSS on the eyes, ours on the focus
+            menu.model.launch.apiDlss = true;
+            menu.model.launch.apiFocusScale = menu.model.values.dlss.focusScale;
+        }
         menu.model.dlssState.clear();
         menu.model.colorState = v4d3d11.gradeState.load(std::memory_order_relaxed);  // the Color page's note
         if (experiment.replayCompose) {  // what DLSS runs, read each time the menu is drawn
@@ -377,9 +382,9 @@ void menu_press(MenuKey key, int64_t now) {
                      quads = menu.model.launch.focusQuads, sharpening = menu.model.launch.sharpening,
                      eyeOff = menu.model.launch.eyeOff, carLighting = menu.model.launch.carLighting,
                      corridor = menu.model.launch.focusCorridor, match = menu.model.launch.textureMatch,
-                     showcase = menu.model.launch.showcase,
+                     showcase = menu.model.launch.showcase, leaf = menu.model.launch.leafEdges,
                      ownDlss = menu.model.launch.ownDlss || menu.model.launch.apiDlss, ownNr = menu.model.launch.ownNr] {
-        write_menu_values(ini.c_str(), values, detail, quads, sharpening, eyeOff, carLighting, corridor, match, showcase);
+        write_menu_values(ini.c_str(), values, detail, quads, sharpening, eyeOff, carLighting, corridor, match, showcase, leaf);
         if (cheeky.available)
             write_cheeky_settings(ini.c_str(), cheeky.values, false);
         if (ownDlss)
@@ -388,7 +393,8 @@ void menu_press(MenuKey key, int64_t now) {
             write_nr_settings(ini.c_str(), values.nr);
         if (!settings.empty()) {
             const std::wstring target = game_settings_ini(settings);
-            write_menu_values(target.c_str(), values, detail, quads, sharpening, eyeOff, carLighting, corridor, match);
+            write_menu_values(target.c_str(), values, detail, quads, sharpening, eyeOff, carLighting, corridor, match, false,
+                              leaf);
             if (cheeky.available)
                 write_cheeky_settings(target.c_str(), cheeky.values, false);
             if (ownDlss)

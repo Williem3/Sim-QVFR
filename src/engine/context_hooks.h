@@ -36,6 +36,24 @@ enum Entry : int {
     kPSSetConstantBuffers1,
     kUnmap,
     kResolveSubresource,
+    // ACC's API-level focus views (games/acc/api_focus.h): how its constant buffers are filled, its compute passes, the
+    // draws with no instance count, its targets' twins cleared with them.
+    kMap,
+    kUpdateSubresource,
+    kDispatch,
+    kDispatchIndirect,
+    kDrawAuto,
+    kClearRenderTargetView,
+    kClearDepthStencilView,
+    // The bindings the game makes, for an observer that keeps its own copy of them (ACC's cut: no state read back per
+    // draw): the constant buffers of the stages without a filter, the shader resources, and ClearState.
+    kVSSetConstantBuffers,
+    kPSSetConstantBuffers,
+    kCSSetConstantBuffers,
+    kCSSetConstantBuffers1,
+    kPSSetShaderResources,
+    kCSSetShaderResources,
+    kClearState,
     kEntries
 };
 
@@ -43,6 +61,10 @@ enum Entry : int {
 struct DrawCall {
     UINT count = 0, instances = 1, start = 0, startInstance = 0;
     INT baseVertex = 0;
+    // For `draw_call_after`: which draw, and the indirect forms' buffer and offset (their counts 0).
+    Entry entry = kDraw;
+    ID3D11Buffer* indirect = nullptr;
+    UINT indirectOffset = 0;
 };
 
 struct Observers {
@@ -82,6 +104,33 @@ struct Observers {
     // contexts aren't reported.
     void (*other_targets)(ID3D11DeviceContext* context, UINT count, ID3D11RenderTargetView* const* rtvs,
                           ID3D11DepthStencilView* dsv) = nullptr;
+    // Map, before it goes on (to finish work that reads the resource first).
+    void (*map_before)(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT subresource, D3D11_MAP type) = nullptr;
+    // Map, after it succeeded: where the game will write (`mapped`).
+    void (*map)(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT subresource, D3D11_MAP type,
+                const D3D11_MAPPED_SUBRESOURCE& mapped) = nullptr;
+    // UpdateSubresource, before it goes on.
+    void (*update)(ID3D11DeviceContext* context, ID3D11Resource* resource, UINT subresource, const D3D11_BOX* box,
+                   const void* data, UINT rowPitch, UINT depthPitch) = nullptr;
+    // Dispatch (its group counts) and DispatchIndirect (counts 0), before they go on.
+    void (*dispatch)(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) = nullptr;
+    // Dispatch, after `dispatch`: return true when the observer dispatched in the game's place (with other group counts);
+    // the game's call is then not passed on.
+    bool (*dispatch_replace)(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) = nullptr;
+    // After a Dispatch or DispatchIndirect went on (or was replaced): to put back what the observer changed before it.
+    void (*dispatch_after)(ID3D11DeviceContext* context) = nullptr;
+    // After any draw went on (DrawAuto included), with all its arguments (to make it again; calls from the observer go
+    // straight on).
+    void (*draw_call_after)(ID3D11DeviceContext* context, const DrawCall& call) = nullptr;
+    // ClearRenderTargetView / ClearDepthStencilView, before they go on.
+    void (*clear_target)(ID3D11DeviceContext* context, ID3D11RenderTargetView* rtv, const FLOAT* color) = nullptr;
+    void (*clear_depth)(ID3D11DeviceContext* context, ID3D11DepthStencilView* dsv, UINT flags, FLOAT depth,
+                        UINT8 stencil) = nullptr;
+    // A binding, before it goes on: the constant buffers of any stage (VS/PS/CS, with or without ranges: `first` and
+    // `num` null without), the PS/CS shader resources (`items` the views), and ClearState (count 0, items null).
+    // VS/PS SetConstantBuffers1 reach it before the `constant_buffers` filter, with the game's buffers.
+    void (*bind)(ID3D11DeviceContext* context, Entry entry, UINT start, UINT count, void* const* items,
+                 const UINT* first, const UINT* num) = nullptr;
 };
 
 struct Stats {

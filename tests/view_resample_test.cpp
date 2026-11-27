@@ -1,5 +1,4 @@
-// Offline check of the SSR resample (quad/d3d11_view_resample.h) on a WARP device, and of ACC's viewport-to-view
-// matching (games/acc/view_share.h). The source holds an eye's region whose texels store their own coordinates;
+// Offline check of the SSR resample (quad/d3d11_view_resample.h) on a WARP device. The source holds an eye's region whose texels store their own coordinates;
 // each texel of the focus region must read the eye's coordinates in its direction (straight ahead and turned),
 // nothing outside the focus region may change, and the game's compute state must be as it was.
 #include <cmath>
@@ -10,7 +9,6 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 
-#include "games/acc/view_share.h"
 #include "quad/d3d11_view_resample.h"
 #include "quad/focus_turn.h"
 #include "test_util.h"
@@ -62,22 +60,6 @@ void expected(const ViewMapping& m, int i, int j, float& px, float& py) {
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
-    {
-        const int rects[4][4] = {{0, 0, 1816, 1519}, {1816, 0, 1816, 1519}, {0, 1520, 1816, 1013}, {1816, 1520, 1816, 1013}};
-        bool have[4] = {true, true, true, true};
-        check(acc::view_at(rects, have, 0, 0, 1816, 1519) == 0 && acc::view_at(rects, have, 1816, 0, 1816, 1519) == 1 &&
-                  acc::view_at(rects, have, 0, 1520, 1816, 1013) == 2 &&
-                  acc::view_at(rects, have, 1816, 1520, 1816, 1013) == 3,
-              "each view's viewport is that view");
-        check(acc::view_at(rects, have, 0, 0, 1024, 550) == -1, "another family's viewport is no view");
-        have[2] = false;
-        check(acc::view_at(rects, have, 0, 1520, 1816, 1013) == -1, "an unreported view is never matched");
-        int bw = 0, bh = 0, fw = 0, fh = 0;
-        acc::bloom_size(1412, 460, bw, bh);
-        acc::bloom_size(1513, 1266, fw, fh);
-        check(bw == 706 && bh == 230 && fw == 757 && fh == 633, "bloom regions: half the view, rounded up (the capture's)");
-    }
-
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device,

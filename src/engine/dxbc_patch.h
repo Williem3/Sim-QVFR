@@ -35,6 +35,14 @@ struct SecondViewOptions {
     uint32_t cbSlot = 13;          // the remap's constant buffer: its first vector is (a, b, c, d)
     bool viewportMask = true;      // write NV_VIEWPORT_MASK
     uint32_t mask = 0x00020001;    // its value: view 0's viewports in bits 0-15, view 1's in bits 16-31
+    // A game whose draws already hold both eyes as instances (UE's instanced stereo, ACC: eye = SV_InstanceID's lowest
+    // bit): the remap is the constant buffer's first vector for even instances and its second for odd ones, each eye's
+    // own (its focus view's projection). The shader must read SV_InstanceID (refused otherwise).
+    bool remapByInstance = false;
+    // With remapByInstance: the mask for odd instances (the right eye), 0 = `mask` for both. ACC gives each focus view
+    // its own viewport (0x00020001 left, 0x00040001 right), so a scissor per view keeps an eye's geometry out of the
+    // other eye's focus view (2026-11-26: big cockpit meshes past their box spilled into the neighbour).
+    uint32_t maskOdd = 0;
 };
 
 struct SecondView {
@@ -45,6 +53,7 @@ struct SecondView {
     uint32_t maskRegister = 0;      // NV_VIEWPORT_MASK's output register (.x)
     uint32_t positionRegister = 0;  // the shader's own SV_Position register
     int positionWrites = 0;         // instructions that write it (each cloned)
+    uint32_t instanceRegister = 0;  // remapByInstance: SV_InstanceID's input register
 };
 
 SecondView add_second_view(const uint8_t* data, size_t size, const SecondViewOptions& options = {});
@@ -68,6 +77,10 @@ inline constexpr uint64_t kRequiresViewportIndexFromAnyShader = 0x2000;  // SFI0
 
 struct InstancedViewOptions {
     uint32_t cbSlot = 13;  // the remap's constant buffer: its first vector is (a, b, c, d)
+    // A game whose draws already hold both eyes as instances (UE's instanced stereo, ACC): its eye = its own instance
+    // (SV_InstanceID >> 1) & 1; view 1's remap is the constant buffer's vector [eye] and its viewport 1 + eye (each
+    // focus view its own viewport and scissor, as NVIDIA's twins with SecondViewOptions::maskOdd).
+    bool remapByInstance = false;
 };
 
 struct InstancedView {
@@ -95,8 +108,29 @@ InstancedView add_instanced_view(const uint8_t* data, size_t size, const Instanc
 // declaration is added then). How: before the first instruction the bias goes into a new temp (ge and lt against the
 // rectangle, and-ed together, then a movc of the two biases); each sample's opcode becomes sample_b with that temp's x
 // as its last operand. Checked on a WARP device and on LMU's 133 scene pixel shaders (tests/dxbc_patch_test.cpp).
+// add_eye_march: UE's deferred light pixel shader ray-marches its contact shadows in screen space. For a focus view
+// drawn with the eye's View laid out around it, the march's reads (sample_l at a computed position from the depth and
+// GBuffer slots `from`) move to the slots `to`, where the caller binds the EYE's own textures, and its screen-position
+// bias (cb`cbFrom`[`cbRegister`], UE's ScreenPositionScaleBias) is read from cb`cbTo`, the eye's own View: the focus
+// pixel's contact shadows marched over the eye's whole depth, as the periphery's (ACC, 2026-11-26).
+struct EyeMarchOptions {
+    uint32_t from[3] = {2, 3, 4};
+    uint32_t to[3] = {20, 21, 22};
+    uint32_t cbFrom = 0, cbRegister = 66, cbTo = 12;
+};
+struct EyeMarch {
+    std::vector<uint8_t> bytecode;  // empty when not converted (`error` says why)
+    std::string error;
+    int marchReads = 0;  // sample_l reads moved to the eye's textures
+    int biasReads = 0;   // screen-position bias reads moved to the eye's View
+};
+EyeMarch add_eye_march(const uint8_t* data, size_t size, const EyeMarchOptions& options = {});
+
 struct FocusMipBiasOptions {
     uint32_t cbSlot = 13;  // (x0, y0, x1, y1), then (focus view's bias, eye view's bias, -, -)
+    // Only the samples whose results reach a discard (UE's opacity mask, clip()): alpha-tested leaves and fences cut at
+    // the eye's mip level in the focus view, their colour and normals left sharp (ACC, 2026-11-26).
+    bool discardOnly = false;
 };
 
 struct FocusMipBias {
@@ -109,6 +143,22 @@ struct FocusMipBias {
 };
 
 FocusMipBias add_focus_mip_bias(const uint8_t* data, size_t size, const FocusMipBiasOptions& options = {});
+
+// add_pixel_position_remap is for a scene draw's focus view drawn in its eye's pass (ACC's MVR, 2026-11-26): a pixel
+// shader that works out its world position from SV_Position with its View's SvPositionToTranslatedWorld (UE's landscape
+// and others) gets the eye's matrix, so for the focus view's pixels SV_Position must say where that point is on the
+// EYE's screen. The twin reads SV_Position through a temp: inside rectangle k (cb[cbSlot][2k] = x0, y0, x1, y1) its x
+// and y become xy * cb[2k+1].xy + cb[2k+1].zw (z and w, the same in both views, stay); elsewhere as it was. Two
+// rectangles: the two focus views beside each other.
+struct PixelPositionRemapOptions {
+    uint32_t cbSlot = 12;
+};
+struct PixelPositionRemap {
+    std::vector<uint8_t> bytecode;  // empty when not converted (`error` says why)
+    std::string error;
+    int reads = 0;  // SV_Position reads now from the remapped temp
+};
+PixelPositionRemap add_pixel_position_remap(const uint8_t* data, size_t size, const PixelPositionRemapOptions& options = {});
 
 // add_own_pixel_loads is for a scene draw's focus view in its eye's pass (the SCS games, 2026-11-22): a pixel shader that
 // reads the target's own lit image and G-buffer at its pixel through a texel it computes from an interpolant: the
@@ -124,6 +174,30 @@ FocusMipBias add_focus_mip_bias(const uint8_t* data, size_t size, const FocusMip
 // `mul`s of rA.ab by other values, then `ftoi rB.xy, rA.ab` whose rB is an `ld`'s coordinate before rB is written again.
 // Anything else touching rA.ab first (an add: a refraction offset) drops the match. Needs SV_Position in the input
 // signature (declared when the shader didn't read it). Everything else stays as the shader had it.
+// add_eye_trace: UE's translucency (TranslucentBasePass) traces its own screen-space reflections: the pixel's world
+// position and reflected end point projected by the View (TranslatedWorldToClip), marched over the HZB through
+// HZBUvFactorAndInvFactor, the hit reprojected (ClipToPrevClip) into last frame's colour through
+// PrevScreenPositionScaleBias, faded at the screen's edges. In a focus view that trace stays inside the focus box: rays
+// leave it before reaching what the glass reflects, which then falls back to the reflection probes ("frosted" glass in
+// the focus views, glossy in the periphery: ACC, 2026-11-27). This twin runs that trace block (the `if` block holding
+// the first read of cb`paramsSlot`[`paramsRegister`]) on other slots: every constant buffer and texture it reads moves
+// to a free slot, where the caller binds the EYE's own (its View, its translucency parameters, its HZB and history), so
+// the focus pixel's reflection is traced over the eye's whole image, as the periphery's. Its result (a colour mixed
+// into the shading) and everything outside the block stay the focus view's.
+struct EyeTraceOptions {
+    uint32_t paramsSlot = 3, paramsRegister = 135;
+    uint32_t firstFreeCb = 8;        // the moved constant buffers go to the free slots from here (up to 13)
+    uint32_t firstFreeResource = 64;  // and the moved textures from here (up to 127)
+};
+struct EyeTrace {
+    std::vector<uint8_t> bytecode;  // empty when not converted (`error` says why)
+    std::string error;
+    std::vector<std::pair<uint32_t, uint32_t>> cbs;        // constant buffer slot -> its slot in the block
+    std::vector<std::pair<uint32_t, uint32_t>> resources;  // texture slot -> its slot in the block
+    int blockInstructions = 0, operandsMoved = 0;
+};
+EyeTrace add_eye_trace(const uint8_t* data, size_t size, const EyeTraceOptions& options = {});
+
 struct OwnPixelLoads {
     std::vector<uint8_t> bytecode;  // empty when not converted (`error` says why)
     std::string error;

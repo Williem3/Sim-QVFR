@@ -59,7 +59,8 @@ bool own_dlss_available(std::wstring* why) {
 }
 
 bool multi_view_game() {
-    return game_has(&games::GameFeatures::multiView) || game_has(&games::GameFeatures::layerMultiView);
+    return game_has(&games::GameFeatures::multiView) || game_has(&games::GameFeatures::layerMultiView) ||
+           game_has(&games::GameFeatures::multiViewSwitch);
 }
 
 std::wstring multi_view_way(bool full) {
@@ -140,6 +141,11 @@ Card resolution_card() {
         if (game_has(&games::GameFeatures::peripheryTextureMatch))
             b.slider({kTextureMatch, tr(L"Periphery texture match"), app.s.textureMatch, L"%",
                       app.s.textureMatch == 0 ? tr(L"Off") : L""});
+        if (game_has(&games::GameFeatures::leafEdges)) {
+            b.slider({kLeafTrees, tr(L"Leaf edges: trees"), app.s.leafTrees, L"%", app.s.leafTrees == 0 ? tr(L"Off") : L""});
+            b.slider({kLeafFences, tr(L"Leaf edges: fences"), app.s.leafFences, L"%",
+                      app.s.leafFences == 0 ? tr(L"Off") : L""});
+        }
         if (game_has(&games::GameFeatures::objectDetail))
             b.slider({kObjectDetail, tr(L"Object detail"), app.s.objectDetail});
         b.note(known ? trf(L"Percent of the headset’s {width} × {height} per eye; the periphery and the focus are set "
@@ -178,6 +184,8 @@ Card resolution_card() {
         s.inner = d.inner;
         s.sharpen = d.sharpen;
         s.textureMatch = d.textureMatch;
+        s.leafTrees = d.leafTrees;
+        s.leafFences = d.leafFences;
         s.objectDetail = d.objectDetail;
     };
     return c;
