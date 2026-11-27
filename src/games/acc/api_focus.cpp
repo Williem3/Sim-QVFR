@@ -2466,6 +2466,9 @@ void new_frame_if_needed();
 void reissue_eye_dispatch(ID3D11DeviceContext* context, UINT x, UINT y, UINT z);
 void light_gate_if_due(ID3D11View* output);
 void dump_pass(int e, ID3D11View* game, ID3D11View* twin, const char* kind, UINT a, UINT b);
+void dump_dispatch(ID3D11DeviceContext* context, int e, UINT x, UINT y, ID3D11Buffer* const* game, ID3D11Buffer* const* focus,
+                   ID3D11ShaderResourceView* const* srvs, ID3D11ShaderResourceView* const* srvTwin, int nSrv = 32,
+                   bool pixel = false);  // (below)
 
 // A development switch flipped (under `mutex`): 1 the AO resample, 2 the reflections' resample, 3 the reflection filter
 // from the unfiltered tracing image.
@@ -3403,6 +3406,91 @@ bool map_value(const std::vector<std::pair<double, double>>& m, double v, double
         return false;
     out = v < 0 ? -it->second : it->second;
     return true;
+}
+
+// UE's translucency parameters in a two-eye draw (TranslucentBasePass: HZBUvFactorAndInvFactor, then
+// PrevScreenPositionScaleBias): the glass's own screen-space reflection marches the HZB and reads last frame's scene
+// colour through them. A two-eye draw swapped only its Views, so these stayed the eye's: the focus views' glass marched
+// the focus HZB with the eye's UV scale (dark streaks moving with the head, focus only), and in the cut the eyes' glass
+// marched the cut's HZB and colour with the full eye's scale (a hard dark band when looking low, both views; stock ACC
+// smooth: 2026-11-27, dump 4516's separate translucency composite and the stock capture). The buffer's copy with those
+// two vectors through the value map (the current set's: the focus pair's or the cut's). `b` itself when it holds none.
+struct PairParams {
+    ComPtr<ID3D11Buffer> buffer;
+    uint64_t generation = ~0ull, stamp = ~0ull;
+    bool patched = false;
+};
+std::unordered_map<ID3D11Buffer*, PairParams> pairParams[2];  // [0] the focus pair's, [1] the cut's
+unsigned long long pairParamsSwaps[2] = {0, 0};
+unsigned pairParamsLogged = 0;
+bool pairParamsOn = true;  // Ctrl+Alt+T (development builds): off for the A/B
+std::vector<float> pairParamsScratch;
+ID3D11Buffer* pair_params_cb(ID3D11Buffer* b) {
+    if (!pairParamsOn || !b || !hzbSize[0] || !hzbSize[1] || valueMap.entries.empty())
+        return b;
+    const auto s = shadows.find(b);
+    if (s == shadows.end() || s->second.floats.size() * 4 != buffer_bytes(b) || looks_like_view(s->second.floats))
+        return b;
+    PairParams& t = pairParams[cutPhase ? 1 : 0][b];
+    if (t.generation != s->second.generation || t.stamp != valueMap.stamp) {
+        t.generation = s->second.generation;
+        t.stamp = valueMap.stamp;
+        t.patched = false;
+        const std::vector<float>& src = s->second.floats;
+        std::vector<float>& f = pairParamsScratch;
+        f = src;
+        const double hw = 2.0 * hzbSize[0], hh = 2.0 * hzbSize[1];
+        for (size_t i = 0; i + 8 <= src.size(); i += 4) {
+            // HZBUvFactorAndInvFactor: the eye's view size over twice the HZB's (a whole number of pixels), inverses
+            if (!(src[i] > 0 && src[i + 1] > 0) || std::fabs(src[i] * src[i + 2] - 1) > 1e-4f ||
+                std::fabs(src[i + 1] * src[i + 3] - 1) > 1e-4f)
+                continue;
+            double mx = 0, my = 0;
+            if (std::fabs(src[i] * hw - std::round(src[i] * hw)) > 0.02 || std::fabs(src[i + 1] * hh - std::round(src[i + 1] * hh)) > 0.02 ||
+                !map_value(valueMap.entries, src[i], mx, 2e-6) || !map_value(valueMap.entries, src[i + 1], my, 2e-6))
+                continue;
+            f[i] = static_cast<float>(mx);
+            f[i + 1] = static_cast<float>(my);
+            f[i + 2] = static_cast<float>(1 / mx);
+            f[i + 3] = static_cast<float>(1 / my);
+            // PrevScreenPositionScaleBias right after it: screen position to last frame's buffer UV
+            int mapped = 0;
+            for (size_t k = i + 4; k < i + 8; ++k) {
+                double m = 0;
+                if (src[k] != 0 && map_value(valueMap.entries, src[k], m, 2e-6)) {
+                    f[k] = static_cast<float>(m);
+                    ++mapped;
+                }
+            }
+            t.patched = true;
+            if (pairParamsLogged < 4) {
+                ++pairParamsLogged;
+                simqvfr::logf("acc api focus: %s: translucency parameters at [%zu]: HZB UV factors %.6f %.6f -> %.6f %.6f; "
+                              "previous screen %.6f %.6f %.6f %.6f -> %.6f %.6f %.6f %.6f (%d of 4 mapped)",
+                              cutPhase ? "the cut" : "the focus pair", i / 4, src[i], src[i + 1], f[i], f[i + 1], src[i + 4],
+                              src[i + 5], src[i + 6], src[i + 7], f[i + 4], f[i + 5], f[i + 6], f[i + 7], mapped);
+            }
+            break;
+        }
+        if (t.patched) {
+            const UINT bytes = static_cast<UINT>(f.size() * 4);
+            D3D11_BUFFER_DESC have{};
+            if (t.buffer)
+                t.buffer->GetDesc(&have);
+            if (!t.buffer || have.ByteWidth != bytes) {
+                t.buffer.Reset();
+                const D3D11_BUFFER_DESC d = {bytes, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+                if (FAILED(device->CreateBuffer(&d, nullptr, &t.buffer)))
+                    t.patched = false;
+            }
+            if (t.buffer && t.patched)
+                context1->UpdateSubresource(t.buffer.Get(), 0, nullptr, f.data(), 0, 0);
+        }
+    }
+    if (!t.patched || !t.buffer)
+        return b;
+    ++pairParamsSwaps[cutPhase ? 1 : 0];
+    return t.buffer.Get();
 }
 
 struct TwinCb {
@@ -5633,6 +5721,8 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
                 ++noteMaskClear;
         }
     }
+    if (dumpNow && call.count <= 4 && call.instances == 1)  // full-screen passes: their parameters, the game's and the focus view's
+        dump_dispatch(context, e, call.count, call.instances, ps, psF, srvs, srvTwin, kSrvSlots, true);
     release_all(reinterpret_cast<ID3D11View* const*>(srvs), kSrvSlots);
     release_buffers(vs, kSlots);
     release_buffers(ps, kSlots);
@@ -5754,8 +5844,6 @@ int hzb_eye(ID3D11Buffer* const (&cs)[kSlots], ID3D11ShaderResourceView* const* 
     return e;
 }
 
-void dump_dispatch(ID3D11DeviceContext* context, int e, UINT x, UINT y, ID3D11Buffer* const* game, ID3D11Buffer* const* focus,
-                   ID3D11ShaderResourceView* const* srvs, ID3D11ShaderResourceView* const* srvTwin);  // (below)
 
 void reissue_eye_dispatch(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
     ObserverClock clock(windowEyeCpuMs);
@@ -6017,10 +6105,13 @@ void dump_pass(int e, ID3D11View* game, ID3D11View* twin, const char* kind, UINT
                   "| eye %.4f | %.4f; the block that differs most %d,%d of %dx%d (%.0f%% of its points)%s",
                   pass, kind, a, b, e, target.id, static_cast<int>(d.Format), share * 100, was, sumF / static_cast<double>(n),
                   sumE / static_cast<double>(n), wx, wy, kBlocks, kBlocks, worst * 100, marked ? "  <-- MARKED" : "");
-    if (!marked)
+    // (images also of the resampled passes that differ at all: 2026-11-27, the reflections' filtered image under the
+    // reflection pass, 98% overall but the place that matters unseen)
+    if (!marked && !(kind[0] == 'r' && share < 0.995))
         return;
-    ++totals.dumpPassesMarked;
-    if (dumpMarked++ >= 24)
+    if (marked)
+        ++totals.dumpPassesMarked;
+    if (dumpMarked++ >= 40)
         return;
     const std::wstring name = L"acc-dump-" + std::to_wstring(dumpFrame) + L"-pass" + std::to_wstring(pass) + L"-eye" +
                               std::to_wstring(e);
@@ -6812,7 +6903,9 @@ HRESULT STDMETHODCALLTYPE create_ps(ID3D11Device* dev, const void* code, SIZE_T 
 unsigned dumpDispatchN = 0;
 uint64_t dumpDispatchFrame = ~0ull;
 void dump_dispatch(ID3D11DeviceContext* context, int e, UINT x, UINT y, ID3D11Buffer* const* game, ID3D11Buffer* const* focus,
-                   ID3D11ShaderResourceView* const* srvs, ID3D11ShaderResourceView* const* srvTwin) {
+                   ID3D11ShaderResourceView* const* srvs, ID3D11ShaderResourceView* const* srvTwin, int nSrv, bool pixel) {
+    // (pixel: a full-screen draw's pixel shader instead, logs\acc-dump-<frame>-ps<n>-eye<e>.txt, x and y its vertex count
+    // and instances; 2026-11-27, the reflection pass's parameters for the focus view and the eye side by side)
     if (dumpDispatchFrame != fs.frame) {
         dumpDispatchFrame = fs.frame;
         dumpDispatchN = 0;
@@ -6820,13 +6913,14 @@ void dump_dispatch(ID3D11DeviceContext* context, int e, UINT x, UINT y, ID3D11Bu
     if (dumpDispatchN >= 40)
         return;
     const unsigned n = dumpDispatchN++;
-    const std::wstring path = std::wstring(simqvfr::log_directory()) + L"\\acc-dump-" + std::to_wstring(fs.frame) + L"-cs" +
-                              std::to_wstring(n) + L"-eye" + std::to_wstring(e) + L".txt";
+    const std::wstring path = std::wstring(simqvfr::log_directory()) + L"\\acc-dump-" + std::to_wstring(fs.frame) +
+                              (pixel ? L"-ps" : L"-cs") + std::to_wstring(n) + L"-eye" + std::to_wstring(e) + L".txt";
     FILE* f = nullptr;
     if (_wfopen_s(&f, path.c_str(), L"wb") != 0 || !f)
         return;
-    std::fprintf(f, "dispatch %u x %u groups, eye %d, frame %llu\n", x, y, e, static_cast<unsigned long long>(fs.frame));
-    for (int i = 0; i < kCsSrvSlots; ++i) {
+    std::fprintf(f, pixel ? "draw %u vertices x %u instances, eye %d, frame %llu\n" : "dispatch %u x %u groups, eye %d, frame %llu\n",
+                 x, y, e, static_cast<unsigned long long>(fs.frame));
+    for (int i = 0; i < nSrv; ++i) {
         if (!srvs[i])
             continue;
         auto size_of = [](ID3D11ShaderResourceView* v, char* out, size_t cap) {
@@ -6875,11 +6969,16 @@ void dump_dispatch(ID3D11DeviceContext* context, int e, UINT x, UINT y, ID3D11Bu
         }
     }
     ComPtr<ID3D11ComputeShader> shader;
-    context->CSGetShader(&shader, nullptr, nullptr);
+    ComPtr<ID3D11PixelShader> pshader;
+    if (pixel)
+        context->PSGetShader(&pshader, nullptr, nullptr);
+    else
+        context->CSGetShader(&shader, nullptr, nullptr);
     std::vector<uint8_t> code;
     {
         std::lock_guard guard(shaderMutex);
-        if (const auto it = shaderCode.find(shader.Get()); it != shaderCode.end())
+        void* key = pixel ? static_cast<void*>(pshader.Get()) : static_cast<void*>(shader.Get());
+        if (const auto it = shaderCode.find(key); it != shaderCode.end())
             code = it->second;
     }
     ComPtr<ID3DBlob> text;
@@ -10519,6 +10618,8 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
                 ID3D11Buffer* o = nullptr;
                 if (pair) {
                     o = twin_view(b);
+                    if (!o || o == b)
+                        o = st == 1 ? pair_params_cb(b) : b;  // (the glass's reflection march: the cut's scale)
                 } else {
                     bool r = false;
                     o = focus_cb(b, r, e);
@@ -11559,6 +11660,13 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         finish();
         return;
     }
+    if (pairParamsOn) {  // the glass's reflection march: the focus pair's scale (pair_params_cb)
+        mapEye = -1;
+        build_value_map();
+        for (int i = 0; i < kSlots; ++i)
+            if (ps[i] && psTwin[i] == ps[i])
+                psTwin[i] = pair_params_cb(ps[i]);
+    }
     // Only into the eye pair's depth target (the Views' BufferSize): UE's shadow depth passes draw two-eye too.
     ID3D11DepthStencilView* dsvTwin = intoRoom ? dsv : twin_dsv(dsv);
     if (intoRoom) {
@@ -12500,6 +12608,23 @@ void api_focus_frame_end() {
                 std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
             }
             uDown = held;
+        }
+        {  // Ctrl+Alt+T: the translucency parameters of two-eye draws (pair_params_cb) on / off
+            static bool tDown = false;
+            const bool held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
+                              (GetAsyncKeyState('T') & 0x8000);
+            if (held && !tDown) {
+                pairParamsOn = !pairParamsOn;
+                for (auto& m : pairParams)
+                    m.clear();
+                simqvfr::logf("acc api focus: switch T (frame %llu): two-eye draws' translucency parameters converted: %s "
+                              "(swaps so far: focus pair %llu, cut %llu)",
+                              static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)), pairParamsOn ? "ON" : "off",
+                              pairParamsSwaps[0], pairParamsSwaps[1]);
+                const int tone = pairParamsOn ? 1320 : 440;
+                std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
+            }
+            tDown = held;
         }
         {  // Ctrl+Alt+P: MVR's focus pixels at the eye's screen position (posRemapOn) on / off
             static bool pDown = false;
