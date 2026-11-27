@@ -8305,6 +8305,8 @@ void release_all(ID3D11View* const* v, int n) {
 // the game rewriting its pooled buffers for the next draw, or us a View twin, doesn't reach a recorded draw.
 constexpr int kBatchCbs = D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;  // 14
 constexpr int kBatchSrvs = 32, kBatchSamplers = 16, kBatchVbs = 16;
+bool highSrvTwins = true;  // two-eye draws' inputs at t24-31 from their twins too (Ctrl+Alt+B with the parameters)
+unsigned long long highSrvSwaps = 0;
 struct CbMirror {
     ComPtr<ID3D11Buffer> buffer;
     uint64_t version = ~0ull, batch = ~0ull;  // the contents mapped, in which list
@@ -8687,7 +8689,7 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
             c->PSGetShaderResources(0, kBatchSrvs, srvs);
         else
             c->VSGetShaderResources(0, kBatchSrvs, srvs);
-        if (pixel && psSrvs)
+        if (pixel && psSrvs) {
             for (int i = 0; i < kSrvSlots; ++i) {  // twins in place of the game's
                 if (srvs[i])
                     srvs[i]->Release();
@@ -8695,6 +8697,18 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
                 if (srvs[i])
                     srvs[i]->AddRef();
             }
+            // and past them (2026-11-27: the glass's HZB and last frame's colour sit at t24+ in its larger shaders: the
+            // focus views read the EYE's through their own scale, the band flickering in the focus box)
+            if (!roomPhase && highSrvTwins)
+                for (int i = kSrvSlots; i < kBatchSrvs; ++i)
+                    if (srvs[i])
+                        if (ID3D11ShaderResourceView* t = twin_srv(srvs[i])) {
+                            srvs[i]->Release();
+                            srvs[i] = t;
+                            t->AddRef();
+                            ++highSrvSwaps;
+                        }
+        }
         ID3D11ShaderResourceView** last = pixel ? L.psSrvs : L.vsSrvs;
         if (first || std::memcmp(srvs, last, sizeof(srvs))) {
             if (pixel)
@@ -11789,6 +11803,9 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         context->OMSetDepthStencilState(tolerant_depth(keptDss.Get()).Get(), keptRef);
         context->RSSetState((depth_writes(keptDss.Get()) ? receding_raster(keptRs.Get()) : tolerant_raster(keptRs.Get())).Get());
     }
+    ID3D11ShaderResourceView* highGame[8] = {};
+    ID3D11ShaderResourceView* highTwin[8] = {};
+    bool highAny = false;
     if (bindTargets)
         context->OMSetRenderTargets(static_cast<UINT>(rtTop), rtvTwin, dsvTwin);
     if (bindRest) {
@@ -11798,6 +11815,19 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         context1->PSSetConstantBuffers1(0, kSlots, psTwin, psFirst, psNum);
         if (srvSwapped)
             context->PSSetShaderResources(0, kSrvSlots, srvTwin);
+        if (!intoRoom && !prepassDraw && highSrvTwins) {  // t24-31 as well (the glass's HZB and last frame's colour)
+            context->PSGetShaderResources(kSrvSlots, 8, highGame);
+            for (int i = 0; i < 8; ++i) {
+                highTwin[i] = highGame[i] ? twin_srv(highGame[i]) : nullptr;
+                highAny = highAny || highTwin[i];
+                if (!highTwin[i])
+                    highTwin[i] = highGame[i];
+            }
+            if (highAny) {
+                context->PSSetShaderResources(kSrvSlots, 8, highTwin);
+                highSrvSwaps += 1;
+            }
+        }
     }
     {
         simqvfr::D3D11SectionTimer::Scope timed(gpuTimer, context, baseDraw          ? kGpuBase
@@ -11814,6 +11844,13 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         context->OMSetDepthStencilState(keptDss.Get(), keptRef);
         context->RSSetState(keptRs.Get());
     }
+    if (highAny)
+        context->PSSetShaderResources(kSrvSlots, 8, highGame);
+    for (ID3D11ShaderResourceView*& v : highGame)
+        if (v) {
+            v->Release();
+            v = nullptr;
+        }
     if (bindRest) {
         if (srvSwapped)
             context->PSSetShaderResources(0, kSrvSlots, srvs);
@@ -12657,12 +12694,13 @@ void api_focus_frame_end() {
                               (GetAsyncKeyState('B') & 0x8000);
             if (held && !tDown) {
                 pairParamsOn = !pairParamsOn;
+                highSrvTwins = pairParamsOn;
                 for (auto& m : pairParams)
                     m.clear();
                 simqvfr::logf("acc api focus: switch B (frame %llu): two-eye draws' translucency parameters converted: %s "
-                              "(swaps so far: focus pair %llu, cut %llu)",
+                              "(swaps so far: focus pair %llu, cut %llu; inputs past t23 %llu)",
                               static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)), pairParamsOn ? "ON" : "off",
-                              pairParamsSwaps[0], pairParamsSwaps[1]);
+                              pairParamsSwaps[0], pairParamsSwaps[1], highSrvSwaps);
                 const int tone = pairParamsOn ? 1320 : 440;
                 std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
             }
