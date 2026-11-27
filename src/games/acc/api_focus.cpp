@@ -1977,6 +1977,7 @@ bool is_gate_frame(uint64_t f) {
 // (a double image inside the fovea that settles: 2026-11-23, "the focus area or the periphery lags behind").
 uint64_t poseCheckFrame = ~0ull;
 
+void drawn_eye(int e, float (&min)[2], float (&size)[2]);
 void dump_pose_check() {
     Readback focusR;
     if (!eyeDepth || !twinDepth || !read_back(twinDepth.Get(), nullptr, focusR)) {
@@ -1990,12 +1991,14 @@ void dump_pose_check() {
         D3D11_TEXTURE2D_DESC d{};
         eyeDepth->GetDesc(&d);
         const EyeFocus& ef = eyes[e];
+        float dmin[2], dsize[2];  // the eye where it is drawn (R2's cut: its corner, not its View's rectangle)
+        drawn_eye(e, dmin, dsize);
         D3D11_BOX box{};
-        box.left = static_cast<UINT>(std::clamp(static_cast<int>(ef.eyeRectMin[0]), 0, static_cast<int>(d.Width) - 1));
-        box.top = static_cast<UINT>(std::clamp(static_cast<int>(ef.eyeRectMin[1]), 0, static_cast<int>(d.Height) - 1));
-        box.right = static_cast<UINT>(std::clamp(static_cast<int>(ef.eyeRectMin[0] + ef.eyeSize[0]), static_cast<int>(box.left) + 1,
+        box.left = static_cast<UINT>(std::clamp(static_cast<int>(dmin[0]), 0, static_cast<int>(d.Width) - 1));
+        box.top = static_cast<UINT>(std::clamp(static_cast<int>(dmin[1]), 0, static_cast<int>(d.Height) - 1));
+        box.right = static_cast<UINT>(std::clamp(static_cast<int>(dmin[0] + dsize[0]), static_cast<int>(box.left) + 1,
                                                  static_cast<int>(d.Width)));
-        box.bottom = static_cast<UINT>(std::clamp(static_cast<int>(ef.eyeRectMin[1] + ef.eyeSize[1]), static_cast<int>(box.top) + 1,
+        box.bottom = static_cast<UINT>(std::clamp(static_cast<int>(dmin[1] + dsize[1]), static_cast<int>(box.top) + 1,
                                                   static_cast<int>(d.Height)));
         box.front = 0;
         box.back = 1;
@@ -9131,6 +9134,29 @@ int mvr_room_x() { return (2 * cutW + cutGap + 16 + 15) / 16 * 16; }
 // viewport (x_sq = p/2 x + s (1 - p/2) w, s = -1 left, +1 right, p = 2 W / (2 W + gap): the View's width share), and
 // so does view 1 into the focus pair's (pf); with the focus remap x_f = a x + b w of the unsqueezed eye clip:
 // x_f_sq = (pf/p) a x_sq + (0.5 pf b + s (1 - pf/2) - (pf/p) a s (1 - p/2)) w; y as the focus remap (c, d).
+// This frame's focus boxes decided from a two-eye draw's own Views before MVR draws with them (2026-11-27, gaze on:
+// MVR's remap was locked at the frame's first MVR draw, before any redraw had called focus_for, so every MVR draw used
+// the PREVIOUS frame's box while the redraws, the per-eye passes, our DLSS and the layer used this frame's: the base
+// pass failed its depth test against prepass redraws a box-move apart, surfaces vanished while the box slid). True when
+// both eyes' boxes are this frame's.
+bool decide_boxes(ID3D11Buffer* const* cbs, int n) {
+    const uint64_t now = frame.load(std::memory_order_relaxed);
+    for (int i = 0; i < n; ++i) {
+        const auto s = cbs[i] ? shadows.find(cbs[i]) : shadows.end();
+        if (s == shadows.end() || !looks_like_view(s->second.floats))
+            continue;
+        const float* bufferSize = vec(s->second.floats, fv::kBufferSizeAndInvSize);
+        const float* viewSize = vec(s->second.floats, fv::kViewSizeAndInvSize);
+        // the eye pair's own Views (as the redraws' swap takes them): the eye targets' size, two views across
+        if (std::fabs(bufferSize[0] - eyeBuffer[0]) > 0.5f || std::fabs(bufferSize[1] - eyeBuffer[1]) > 0.5f ||
+            2 * viewSize[0] + kGap > bufferSize[0] + 4.5f || viewSize[1] > bufferSize[1] + 0.5f)
+            continue;
+        focus_for(s->second.floats);
+    }
+    return eyes[0].valid && eyes[1].valid && eyes[0].frame == now && eyes[1].frame == now;
+}
+unsigned long long mvrBoxesNotReady = 0;
+
 void mvr_remap_update() {
     const uint64_t now = frame.load(std::memory_order_relaxed);
     if (mvrRemapFrame == now)
@@ -10563,6 +10589,10 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
             }
         }
         ID3D11Buffer* variantCb = nullptr;
+        if (twin && !decide_boxes(gb.cb[0], kSlots)) {  // this frame's boxes first (else: the room's redraw sets them)
+            ++mvrBoxesNotReady;
+            twin = nullptr;
+        }
         if (twin && room_fits()) {
             mvr_remap_update();
             if (const auto v = mvrVariant.find(vs.Get()); v != mvrVariant.end() && v->second > 0 && mvrVariantCb[v->second])
