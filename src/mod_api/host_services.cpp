@@ -203,6 +203,51 @@ void t_other_targets(ID3D11DeviceContext* c, UINT n, ID3D11RenderTargetView* con
 void t_unmap(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub) {
     mod_call("d3d11.unmap", modObservers.unmap, static_cast<void*>(c), static_cast<void*>(r), static_cast<uint32_t>(sub));
 }
+SqvfrDrawCall c_call(const ch::DrawCall& call) {
+    return {sizeof(SqvfrDrawCall), call.count, call.instances, call.start, call.startInstance, call.baseVertex,
+            static_cast<int32_t>(call.entry), static_cast<void*>(call.indirect), call.indirectOffset};
+}
+void t_map_before(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, D3D11_MAP type) {
+    mod_call("d3d11.map_before", modObservers.map_before, static_cast<void*>(c), static_cast<void*>(r),
+             static_cast<uint32_t>(sub), static_cast<uint32_t>(type));
+}
+void t_map(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, D3D11_MAP type, const D3D11_MAPPED_SUBRESOURCE& m) {
+    mod_call("d3d11.map", modObservers.map, static_cast<void*>(c), static_cast<void*>(r), static_cast<uint32_t>(sub),
+             static_cast<uint32_t>(type), static_cast<const void*>(&m));
+}
+void t_update(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, const D3D11_BOX* box, const void* data, UINT row,
+              UINT depth) {
+    mod_call("d3d11.update", modObservers.update, static_cast<void*>(c), static_cast<void*>(r), static_cast<uint32_t>(sub),
+             static_cast<const void*>(box), data, static_cast<uint32_t>(row), static_cast<uint32_t>(depth));
+}
+void t_dispatch(ID3D11DeviceContext* c, UINT x, UINT y, UINT z) {
+    mod_call("d3d11.dispatch", modObservers.dispatch, static_cast<void*>(c), static_cast<uint32_t>(x),
+             static_cast<uint32_t>(y), static_cast<uint32_t>(z));
+}
+bool t_dispatch_replace(ID3D11DeviceContext* c, UINT x, UINT y, UINT z) {
+    return mod_call("d3d11.dispatch_replace", modObservers.dispatch_replace, static_cast<void*>(c),
+                    static_cast<uint32_t>(x), static_cast<uint32_t>(y), static_cast<uint32_t>(z)) != 0;
+}
+void t_dispatch_after(ID3D11DeviceContext* c) {
+    mod_call("d3d11.dispatch_after", modObservers.dispatch_after, static_cast<void*>(c));
+}
+void t_draw_call_after(ID3D11DeviceContext* c, const ch::DrawCall& call) {
+    const SqvfrDrawCall d = c_call(call);
+    mod_call("d3d11.draw_call_after", modObservers.draw_call_after, static_cast<void*>(c), &d);
+}
+void t_clear_target(ID3D11DeviceContext* c, ID3D11RenderTargetView* rtv, const FLOAT* color) {
+    mod_call("d3d11.clear_target", modObservers.clear_target, static_cast<void*>(c), static_cast<void*>(rtv), color);
+}
+void t_clear_depth(ID3D11DeviceContext* c, ID3D11DepthStencilView* dsv, UINT flags, FLOAT depth, UINT8 stencil) {
+    mod_call("d3d11.clear_depth", modObservers.clear_depth, static_cast<void*>(c), static_cast<void*>(dsv),
+             static_cast<uint32_t>(flags), static_cast<float>(depth), static_cast<uint32_t>(stencil));
+}
+void t_bind(ID3D11DeviceContext* c, ch::Entry e, UINT start, UINT count, void* const* items, const UINT* first,
+            const UINT* num) {
+    mod_call("d3d11.bind", modObservers.bind, static_cast<void*>(c), static_cast<int32_t>(e), static_cast<uint32_t>(start),
+             static_cast<uint32_t>(count), items, reinterpret_cast<const uint32_t*>(first),
+             reinterpret_cast<const uint32_t*>(num));
+}
 
 int32_t host_d3d11_hooks_install(void* context, uint32_t wanted, const SqvfrD3D11Observers* observers) {
     if (!context || !observers || ch::installed())
@@ -222,6 +267,16 @@ int32_t host_d3d11_hooks_install(void* context, uint32_t wanted, const SqvfrD3D1
     o.resolve = modObservers.resolve ? t_resolve : nullptr;
     o.resolved = modObservers.resolved ? t_resolved : nullptr;
     o.other_targets = modObservers.other_targets ? t_other_targets : nullptr;
+    o.map_before = modObservers.map_before ? t_map_before : nullptr;
+    o.map = modObservers.map ? t_map : nullptr;
+    o.update = modObservers.update ? t_update : nullptr;
+    o.dispatch = modObservers.dispatch ? t_dispatch : nullptr;
+    o.dispatch_replace = modObservers.dispatch_replace ? t_dispatch_replace : nullptr;
+    o.dispatch_after = modObservers.dispatch_after ? t_dispatch_after : nullptr;
+    o.draw_call_after = modObservers.draw_call_after ? t_draw_call_after : nullptr;
+    o.clear_target = modObservers.clear_target ? t_clear_target : nullptr;
+    o.clear_depth = modObservers.clear_depth ? t_clear_depth : nullptr;
+    o.bind = modObservers.bind ? t_bind : nullptr;
     return b(ch::install(static_cast<ID3D11DeviceContext*>(context), wanted, o));
 }
 int32_t host_d3d11_hooks_retarget(void* context) {
@@ -464,6 +519,27 @@ const SqvfrExtSwitches& switches_table() {
     return t;
 }
 
+int32_t host_nvapi_create_second_view_shader(void* device, const void* bytecode, size_t size, uint32_t rightRegister,
+                                              int32_t hasMask, uint32_t maskRegister, void** shader) {
+    if (!device || !bytecode || !size || !shader)
+        return -1;
+    dxbc::SecondView v;
+    v.bytecode.assign(static_cast<const uint8_t*>(bytecode), static_cast<const uint8_t*>(bytecode) + size);
+    v.rightRegister = rightRegister;
+    v.hasMask = hasMask != 0;
+    v.maskRegister = maskRegister;
+    return nvapi::create_second_view_shader(static_cast<ID3D11Device*>(device), v,
+                                            reinterpret_cast<ID3D11VertexShader**>(shader));
+}
+const SqvfrExtNvapiShaders& nvapi_shaders_table() {
+    static const SqvfrExtNvapiShaders t = [] {
+        SqvfrExtNvapiShaders c = sqvfr::sized<SqvfrExtNvapiShaders>();
+        c.create_second_view_shader = host_nvapi_create_second_view_shader;
+        return c;
+    }();
+    return t;
+}
+
 const SqvfrExtMultiViewCounters& multi_view_counters_table() {
     static const SqvfrExtMultiViewCounters t = [] {
         SqvfrExtMultiViewCounters c = sqvfr::sized<SqvfrExtMultiViewCounters>();
@@ -492,6 +568,8 @@ const Extension kExtensions[] = {
     {SQVFR_EXT_SWITCHES, SQVFR_EXT_SWITCHES_VERSION, true, [] { return static_cast<const void*>(&switches_table()); }},
     {SQVFR_EXT_MULTI_VIEW_COUNTERS, SQVFR_EXT_MULTI_VIEW_COUNTERS_VERSION, true,
      [] { return static_cast<const void*>(&multi_view_counters_table()); }},
+    {SQVFR_EXT_NVAPI_SHADERS, SQVFR_EXT_NVAPI_SHADERS_VERSION, true,
+     [] { return static_cast<const void*>(&nvapi_shaders_table()); }},
 };
 
 // Once per mod and name, so a mod asking every frame doesn't fill the log.

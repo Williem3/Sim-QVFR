@@ -212,6 +212,8 @@ public:
             return &upscaler_;
         if (is(SQVFR_MOD_EXT_ADAPTER_QVFR, SQVFR_MOD_EXT_ADAPTER_QVFR_VERSION))
             return &adapterQvfr_;
+        if (is(SQVFR_MOD_EXT_FOCUS_VIEWS, SQVFR_MOD_EXT_FOCUS_VIEWS_VERSION))
+            return &focusViews_;
         return nullptr;
     }
 
@@ -269,6 +271,15 @@ private:
                 *evaluations = ok ? n : 0;
             return to_c(ok);
         };
+        focusViews_ = sqvfr::sized<SqvfrModExtFocusViews>();
+        focusViews_.self = this;
+        focusViews_.focus_dlss = [](void* s) { return to_c(game(s).qvfr_focus_dlss()); };
+        focusViews_.focus_own_targets = [](void* s) { return to_c(game(s).qvfr_focus_own_targets()); };
+        focusViews_.defer_swapchain_destroy = [](void* s) { return to_c(game(s).defer_swapchain_destroy()); };
+        focusViews_.offer_scale = [](void* s, const SqvfrLayout* l) {
+            return l ? game(s).qvfr_offer_scale(from_c(sqvfr::read_sized(l))) : 1.0;
+        };
+        focusViews_.configure = [](void* s, const wchar_t* ini) { game(s).configure(ini); };
         adapterQvfr_ = sqvfr::sized<SqvfrModExtAdapterQvfr>();
         adapterQvfr_.self = this;
         adapterQvfr_.adapter_qvfr = [](void* s) { return to_c(game(s).adapter_qvfr()); };
@@ -319,6 +330,7 @@ private:
     SqvfrModExtDlssNr dlssNr_ = {};
     SqvfrModExtUpscaler upscaler_ = {};
     SqvfrModExtAdapterQvfr adapterQvfr_ = {};
+    SqvfrModExtFocusViews focusViews_ = {};
     std::unique_ptr<FocusImagesMod> images_;
     SqvfrFocusImages imagesTable_ = {};
 };

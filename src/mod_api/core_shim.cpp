@@ -61,6 +61,7 @@ SQVFR_EXTENSION(pass_census_ext, SqvfrExtPassCensus, SQVFR_EXT_PASS_CENSUS)
 SQVFR_EXTENSION(diagnostics_ext, SqvfrExtDiagnostics, SQVFR_EXT_DIAGNOSTICS)
 SQVFR_EXTENSION(switches_ext, SqvfrExtSwitches, SQVFR_EXT_SWITCHES)
 SQVFR_EXTENSION(counters_ext, SqvfrExtMultiViewCounters, SQVFR_EXT_MULTI_VIEW_COUNTERS)
+SQVFR_EXTENSION(nvapi_shaders_ext, SqvfrExtNvapiShaders, SQVFR_EXT_NVAPI_SHADERS)
 #undef SQVFR_EXTENSION
 // `table()->field(...)`, or `fallback` without the extension.
 #define SQVFR_EXT(table, field, fallback, ...) (table() ? table()->field(__VA_ARGS__) : (fallback))
@@ -205,6 +206,51 @@ void c_other_targets(void* c, uint32_t n, void* const* rtvs, void* dsv) {
                                reinterpret_cast<ID3D11RenderTargetView* const*>(rtvs),
                                static_cast<ID3D11DepthStencilView*>(dsv));
 }
+void c_map_before(void* c, void* r, uint32_t sub, uint32_t type) {
+    modObservers.map_before(static_cast<ID3D11DeviceContext*>(c), static_cast<ID3D11Resource*>(r), sub,
+                            static_cast<D3D11_MAP>(type));
+}
+void c_map(void* c, void* r, uint32_t sub, uint32_t type, const void* mapped) {
+    modObservers.map(static_cast<ID3D11DeviceContext*>(c), static_cast<ID3D11Resource*>(r), sub, static_cast<D3D11_MAP>(type),
+                     *static_cast<const D3D11_MAPPED_SUBRESOURCE*>(mapped));
+}
+void c_update(void* c, void* r, uint32_t sub, const void* box, const void* data, uint32_t row, uint32_t depth) {
+    modObservers.update(static_cast<ID3D11DeviceContext*>(c), static_cast<ID3D11Resource*>(r), sub,
+                        static_cast<const D3D11_BOX*>(box), data, row, depth);
+}
+void c_dispatch(void* c, uint32_t x, uint32_t y, uint32_t z) {
+    modObservers.dispatch(static_cast<ID3D11DeviceContext*>(c), x, y, z);
+}
+int32_t c_dispatch_replace(void* c, uint32_t x, uint32_t y, uint32_t z) {
+    return modObservers.dispatch_replace(static_cast<ID3D11DeviceContext*>(c), x, y, z) ? 1 : 0;
+}
+void c_dispatch_after(void* c) { modObservers.dispatch_after(static_cast<ID3D11DeviceContext*>(c)); }
+void c_draw_call_after(void* c, const SqvfrDrawCall* call) {
+    SqvfrDrawCall s = {};  // (as far as the core's own size reaches: an older core's has no entry or indirect)
+    std::memcpy(&s, call, call->size < sizeof s ? call->size : sizeof s);
+    DrawCall d;
+    d.count = s.count;
+    d.instances = s.instances;
+    d.start = s.start;
+    d.startInstance = s.startInstance;
+    d.baseVertex = s.baseVertex;
+    d.entry = static_cast<Entry>(s.entry);
+    d.indirect = static_cast<ID3D11Buffer*>(s.indirect);
+    d.indirectOffset = s.indirectOffset;
+    modObservers.draw_call_after(static_cast<ID3D11DeviceContext*>(c), d);
+}
+void c_clear_target(void* c, void* rtv, const float color[4]) {
+    modObservers.clear_target(static_cast<ID3D11DeviceContext*>(c), static_cast<ID3D11RenderTargetView*>(rtv), color);
+}
+void c_clear_depth(void* c, void* dsv, uint32_t flags, float depth, uint32_t stencil) {
+    modObservers.clear_depth(static_cast<ID3D11DeviceContext*>(c), static_cast<ID3D11DepthStencilView*>(dsv), flags, depth,
+                             static_cast<UINT8>(stencil));
+}
+void c_bind(void* c, int32_t e, uint32_t start, uint32_t count, void* const* items, const uint32_t* first,
+            const uint32_t* num) {
+    modObservers.bind(static_cast<ID3D11DeviceContext*>(c), static_cast<Entry>(e), start, count, items,
+                      reinterpret_cast<const UINT*>(first), reinterpret_cast<const UINT*>(num));
+}
 
 }  // namespace
 
@@ -227,6 +273,16 @@ bool install(ID3D11DeviceContext* context, uint32_t wanted, const Observers& obs
     o.resolve = observers.resolve ? c_resolve : nullptr;
     o.resolved = observers.resolved ? c_resolved : nullptr;
     o.other_targets = observers.other_targets ? c_other_targets : nullptr;
+    o.map_before = observers.map_before ? c_map_before : nullptr;
+    o.map = observers.map ? c_map : nullptr;
+    o.update = observers.update ? c_update : nullptr;
+    o.dispatch = observers.dispatch ? c_dispatch : nullptr;
+    o.dispatch_replace = observers.dispatch_replace ? c_dispatch_replace : nullptr;
+    o.dispatch_after = observers.dispatch_after ? c_dispatch_after : nullptr;
+    o.draw_call_after = observers.draw_call_after ? c_draw_call_after : nullptr;
+    o.clear_target = observers.clear_target ? c_clear_target : nullptr;
+    o.clear_depth = observers.clear_depth ? c_clear_depth : nullptr;
+    o.bind = observers.bind ? c_bind : nullptr;
     return fn(context, wanted, &o) != 0;
 }
 bool retarget(ID3D11DeviceContext* context) { return SQVFR_CALL(d3d11_hooks_retarget, 0, context) != 0; }
@@ -259,6 +315,11 @@ int set_two_views(ID3D11DeviceContext* context, bool on, bool independentMasks, 
     return SQVFR_CALL(nvapi_set_two_views, -1, context, on ? 1 : 0, independentMasks ? 1 : 0, targetOffset);
 }
 const char* status_name(int status) { return SQVFR_CALL(nvapi_status_name, "unknown", status); }
+int create_second_view_shader(ID3D11Device* device, const dxbc::SecondView& converted, ID3D11VertexShader** shader) {
+    return SQVFR_EXT(nvapi_shaders_ext, create_second_view_shader, -1, device, converted.bytecode.data(),
+                     converted.bytecode.size(), converted.rightRegister, converted.hasMask ? 1 : 0, converted.maskRegister,
+                     reinterpret_cast<void**>(shader));
+}
 
 }  // namespace nvapi
 

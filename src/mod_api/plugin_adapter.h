@@ -78,6 +78,11 @@ public:
     void qvfr_set_focus_look(double feather, double cornerRadius, bool outline, const float (&outlineColor)[4],
                              double offsetDegrees) override;
     games::QvfrRegulatorStatus qvfr_regulator_status() const override;
+    void configure(const wchar_t* ini) override;
+    bool qvfr_focus_dlss() const override;
+    bool qvfr_focus_own_targets() const override;
+    bool defer_swapchain_destroy() const override;
+    double qvfr_offer_scale(const Views4Layout& layout) const override;
 
     void early_start(const wchar_t* ini) override;
     void instance_created(const wchar_t* ini, const wchar_t* mode) override;
@@ -130,6 +135,7 @@ private:
     const SqvfrModExtDlssNr* dlssNr_ = nullptr;
     const SqvfrModExtUpscaler* upscaler_ = nullptr;
     const SqvfrModExtAdapterQvfr* adapterQvfr_ = nullptr;
+    const SqvfrModExtFocusViews* focusViews_ = nullptr;
 };
 
 }  // namespace simqvfr::mod_api

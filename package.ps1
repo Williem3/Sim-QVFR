@@ -19,7 +19,8 @@
 # -Nightly packages the nightly line (docs/architecture/mod-manager-plan.md "Nightly channel"): the version becomes
 # <release>-nightly.<yyyyMMdd> (the release from -Version, else SIM_QVFR_RELEASE's numbers; the date in UTC), the
 # launcher's update channel nightly (it looks only at sqvfr-nightly-*.zip, and stable launchers never at those), the
-# SCS games, X-Plane, ACE, LMU and rF2 their own mods (mods\scs\, mods\xplane\, mods\ace\, mods\lmu\, mods\rf2\), and the zip
+# SCS games, X-Plane, ACE, LMU, rF2 and ACC their own mods (mods\scs\, mods\xplane\, mods\ace\, mods\lmu\, mods\rf2\,
+# mods\acc\), and the zip
 # dist\sqvfr-nightly-<release>.<yyyyMMdd>.zip.
 param([string]$Version = '',
       [string]$Commit = 'HEAD',
@@ -250,7 +251,8 @@ try {
                         'mods\xplane\sim-qvfr-xplane.dll', 'mods\xplane\mod.json', 'mods\xplane\layout.json',
                         'mods\ace\sim-qvfr-ace.dll', 'mods\ace\mod.json', 'mods\ace\layout.json',
                         'mods\lmu\sim-qvfr-lmu.dll', 'mods\lmu\mod.json', 'mods\lmu\layout.json',
-                        'mods\rf2\sim-qvfr-rf2.dll', 'mods\rf2\mod.json', 'mods\rf2\layout.json')
+                        'mods\rf2\sim-qvfr-rf2.dll', 'mods\rf2\mod.json', 'mods\rf2\layout.json',
+                        'mods\acc\sim-qvfr-acc.dll', 'mods\acc\mod.json', 'mods\acc\layout.json')
     if ($Nightly) {
         foreach ($file in $firstPartyMods) {
             $target = Join-Path $stage $file
@@ -291,6 +293,8 @@ try {
     $upscalerBytes = $layerBytes
     $lmuMod = Join-Path $stage 'mods\lmu\sim-qvfr-lmu.dll'
     if (Test-Path -LiteralPath $lmuMod) { $upscalerBytes = $layerBytes + [IO.File]::ReadAllBytes($lmuMod) }
+    $accMod = Join-Path $stage 'mods\acc\sim-qvfr-acc.dll'  # (ACC's DLSS views moved with it too)
+    if (Test-Path -LiteralPath $accMod) { $upscalerBytes = $upscalerBytes + [IO.File]::ReadAllBytes($accMod) }
     $hasNgx = [Text.Encoding]::ASCII.GetString($upscalerBytes).Contains('NVSDK_NGX_D3D11_Init')
     # No local analysis tool in a release: the layer has none of their log text, and the launcher removes what older
     # versions left in the logs folder (leftovers.h; compiled out in a build with the tools).

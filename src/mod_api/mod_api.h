@@ -167,7 +167,22 @@ enum {
     SQVFR_D3D11_VS_SET_CONSTANT_BUFFERS1 = 11,
     SQVFR_D3D11_PS_SET_CONSTANT_BUFFERS1 = 12,
     SQVFR_D3D11_UNMAP = 13,
-    SQVFR_D3D11_RESOLVE_SUBRESOURCE = 14  /* SqvfrD3D11Observers' resolve / resolved */
+    SQVFR_D3D11_RESOLVE_SUBRESOURCE = 14, /* SqvfrD3D11Observers' resolve / resolved */
+    /* Appended (ACC's API-level focus views): the observers after other_targets. */
+    SQVFR_D3D11_MAP = 15,                    /* map_before / map */
+    SQVFR_D3D11_UPDATE_SUBRESOURCE = 16,     /* update */
+    SQVFR_D3D11_DISPATCH = 17,               /* dispatch / dispatch_replace / dispatch_after */
+    SQVFR_D3D11_DISPATCH_INDIRECT = 18,      /* dispatch (counts 0) / dispatch_after */
+    SQVFR_D3D11_DRAW_AUTO = 19,              /* draw_call_after */
+    SQVFR_D3D11_CLEAR_RENDER_TARGET_VIEW = 20, /* clear_target */
+    SQVFR_D3D11_CLEAR_DEPTH_STENCIL_VIEW = 21, /* clear_depth */
+    SQVFR_D3D11_VS_SET_CONSTANT_BUFFERS = 22,  /* bind */
+    SQVFR_D3D11_PS_SET_CONSTANT_BUFFERS = 23,  /* bind */
+    SQVFR_D3D11_CS_SET_CONSTANT_BUFFERS = 24,  /* bind */
+    SQVFR_D3D11_CS_SET_CONSTANT_BUFFERS1 = 25, /* bind (with first / num) */
+    SQVFR_D3D11_PS_SET_SHADER_RESOURCES = 26,  /* bind */
+    SQVFR_D3D11_CS_SET_SHADER_RESOURCES = 27,  /* bind */
+    SQVFR_D3D11_CLEAR_STATE = 28               /* bind (count 0, items null) */
 };
 
 /* context_hooks.h DrawCall. */
@@ -175,6 +190,10 @@ typedef struct SqvfrDrawCall {
     uint32_t size;
     uint32_t count, instances, start, startInstance;
     int32_t baseVertex;
+    /* Appended (draw_call_after): which draw (SQVFR_D3D11_*), the indirect forms' buffer (ID3D11Buffer*) and offset. */
+    int32_t entry;
+    void* indirect;
+    uint32_t indirectOffset;
 } SqvfrDrawCall;
 
 /* context_hooks.h Observers, each null or a function of the mod's. D3D11 objects as opaque pointers (`context` an
@@ -197,6 +216,25 @@ typedef struct SqvfrD3D11Observers {
     void (*resolve)(void* context, void* dst, uint32_t dstSub, void* src, uint32_t srcSub, uint32_t format);
     void (*resolved)(void* context, void* dst, uint32_t dstSub, void* src, uint32_t srcSub, uint32_t format);
     void (*other_targets)(void* context, uint32_t count, void* const* rtvs, void* dsv);
+    /* Appended (ACC's API-level focus views; each with its SQVFR_D3D11_* bit). `type` a D3D11_MAP, `mapped` a
+     * D3D11_MAPPED_SUBRESOURCE (after it succeeded), `box` a D3D11_BOX or null. dispatch: before Dispatch (and
+     * DispatchIndirect, counts 0); dispatch_replace: 1 when the mod dispatched in the game's place; dispatch_after: after
+     * either went on. draw_call_after: after any draw went on, all its arguments. clear_target / clear_depth: before
+     * they go on (`rtv` / `dsv` the views). bind: a binding before it goes on (`entry` SQVFR_D3D11_*: the constant
+     * buffers of a stage, `first` and `num` null without ranges; the PS/CS shader resources; ClearState with count 0
+     * and items null). */
+    void (*map_before)(void* context, void* resource, uint32_t subresource, uint32_t type);
+    void (*map)(void* context, void* resource, uint32_t subresource, uint32_t type, const void* mapped);
+    void (*update)(void* context, void* resource, uint32_t subresource, const void* box, const void* data,
+                   uint32_t rowPitch, uint32_t depthPitch);
+    void (*dispatch)(void* context, uint32_t x, uint32_t y, uint32_t z);
+    int32_t (*dispatch_replace)(void* context, uint32_t x, uint32_t y, uint32_t z);
+    void (*dispatch_after)(void* context);
+    void (*draw_call_after)(void* context, const SqvfrDrawCall* call);
+    void (*clear_target)(void* context, void* rtv, const float color[4]);
+    void (*clear_depth)(void* context, void* dsv, uint32_t flags, float depth, uint32_t stencil);
+    void (*bind)(void* context, int32_t entry, uint32_t start, uint32_t count, void* const* items, const uint32_t* first,
+                 const uint32_t* num);
 } SqvfrD3D11Observers;
 
 /* quad/views4_layout.h ViewRect: a view's pixel rect in the game's target (SqvfrHost::view_rect). */

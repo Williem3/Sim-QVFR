@@ -11,12 +11,12 @@
 #include <string_view>
 #include <winternl.h>
 
+#include "../../engine/code_patch.h"
 #include "../../engine/context_hooks.h"
 #include "../../engine/ngx_common.h"
 #include "../../log.h"
 
 #if defined(SIM_QVFR_NGX)
-#include <MinHook.h>
 #include <nvsdk_ngx_params.h>
 #endif
 
@@ -208,12 +208,14 @@ void hook_callback(Bag* bag) {
         return;
     if (callbackHooked.exchange(true))
         return;
-    MH_STATUS s = MH_CreateHook(callback, reinterpret_cast<void*>(&optimalHook), reinterpret_cast<void**>(&optimalOriginal));
-    if (s == MH_OK)
-        s = MH_EnableHook(callback);
-    if (s != MH_OK)
+    // (the process's one MinHook, engine/code_patch.h: in the mod DLL the core's, through its host table)
+    int s = simqvfr::hook_create(callback, reinterpret_cast<void*>(&optimalHook), reinterpret_cast<void**>(&optimalOriginal));
+    if (s == simqvfr::kHookOk)
+        s = simqvfr::hook_enable(callback);
+    if (s != simqvfr::kHookOk)
         callbackHooked = false;
-    simqvfr::logf("acc periphery dlaa: NGX's DLSS optimal-settings query %s", s == MH_OK ? "detoured" : MH_StatusToString(s));
+    simqvfr::logf("acc periphery dlaa: NGX's DLSS optimal-settings query %s",
+                  s == simqvfr::kHookOk ? "detoured" : simqvfr::hook_status_name(s));
 }
 
 NVSDK_NGX_Result capabilityHook(Bag** out) {
@@ -616,28 +618,26 @@ bool hook_exports(HMODULE ngx, bool atLoad) {
                           "DLSS keeps its own render size");
         return false;
     }
-    if (const MH_STATUS init = MH_Initialize(); init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED) {
-        simqvfr::logf("acc periphery dlaa: MinHook: %s", MH_StatusToString(init));
-        return false;
-    }
-    bool good = MH_CreateHook(capability, reinterpret_cast<void*>(&capabilityHook),
-                              reinterpret_cast<void**>(&capabilityOriginal)) == MH_OK &&
-                MH_QueueEnableHook(capability) == MH_OK;
+    using simqvfr::kHookOk;  // the process's one MinHook (engine/code_patch.h)
+    bool good = simqvfr::hook_create(capability, reinterpret_cast<void*>(&capabilityHook),
+                                     reinterpret_cast<void**>(&capabilityOriginal)) == kHookOk &&
+                simqvfr::hook_queue_enable(capability) == kHookOk;
     if (good && allocate &&
-        MH_CreateHook(allocate, reinterpret_cast<void*>(&allocateHook), reinterpret_cast<void**>(&allocateOriginal)) == MH_OK)
-        MH_QueueEnableHook(allocate);
+        simqvfr::hook_create(allocate, reinterpret_cast<void*>(&allocateHook), reinterpret_cast<void**>(&allocateOriginal)) == kHookOk)
+        simqvfr::hook_queue_enable(allocate);
     if (good && evaluate &&
-        MH_CreateHook(evaluate, reinterpret_cast<void*>(&evaluateHook), reinterpret_cast<void**>(&evaluateOriginal)) == MH_OK)
-        MH_QueueEnableHook(evaluate);
-    good = good && MH_CreateHook(create, reinterpret_cast<void*>(&createHook), reinterpret_cast<void**>(&createOriginal)) == MH_OK &&
-           MH_QueueEnableHook(create) == MH_OK && MH_ApplyQueued() == MH_OK;
+        simqvfr::hook_create(evaluate, reinterpret_cast<void*>(&evaluateHook), reinterpret_cast<void**>(&evaluateOriginal)) == kHookOk)
+        simqvfr::hook_queue_enable(evaluate);
+    good = good &&
+           simqvfr::hook_create(create, reinterpret_cast<void*>(&createHook), reinterpret_cast<void**>(&createOriginal)) == kHookOk &&
+           simqvfr::hook_queue_enable(create) == kHookOk && simqvfr::hook_apply_queued() == kHookOk;
     if (!good) {
-        MH_RemoveHook(capability);
-        MH_RemoveHook(create);
+        simqvfr::hook_remove(capability);
+        simqvfr::hook_remove(create);
         if (allocate)
-            MH_RemoveHook(allocate);
+            simqvfr::hook_remove(allocate);
         if (evaluate)
-            MH_RemoveHook(evaluate);
+            simqvfr::hook_remove(evaluate);
         simqvfr::log_line("acc periphery dlaa: could not detour NGX's D3D11 exports; ACC's DLSS keeps its own render size");
         return false;
     }

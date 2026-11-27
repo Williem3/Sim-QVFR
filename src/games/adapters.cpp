@@ -141,8 +141,17 @@ GameAdapter& adapter_for(const GameInfo* game) {
 #endif
         return ace;
     }
-    if (game == &::acc::kGame)
-        return ::acc::adapter();
+    // ACC: QVFR at the D3D11 and OpenXR level (acc/api_focus.h), through the game-mod ABI (acc/mod_entry.cpp): built
+    // in, or with SIM_QVFR_ACC_AS_MOD its own DLL, mods\acc\sim-qvfr-acc.dll.
+    if (game == &::acc::kGame) {
+#ifdef SIM_QVFR_ACC_AS_MOD
+        static GameAdapter& acc = through_mod_dll(game, L"acc", L"sim-qvfr-acc.dll", mod_api::first_party_mod(L"acc"),
+                                                  protectedLaunch);
+#else
+        static GameAdapter& acc = through_mod(game, &::acc::mod_entry);
+#endif
+        return acc;
+    }
     // X-Plane: QVFR through the early load (docs/recon-xplane.md), through the game-mod ABI (xplane/mod_entry.cpp): built
     // in, or with SIM_QVFR_XPLANE_AS_MOD its own DLL, mods\xplane\sim-qvfr-xplane.dll.
     if (game == &::xplane::kGame) {

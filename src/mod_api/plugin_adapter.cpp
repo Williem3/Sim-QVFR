@@ -102,6 +102,7 @@ void PluginAdapter::find_extensions() {
     dlssNr_ = find<SqvfrModExtDlssNr>(SQVFR_MOD_EXT_DLSS_NR, SQVFR_MOD_EXT_DLSS_NR_VERSION);
     upscaler_ = find<SqvfrModExtUpscaler>(SQVFR_MOD_EXT_UPSCALER, SQVFR_MOD_EXT_UPSCALER_VERSION);
     adapterQvfr_ = find<SqvfrModExtAdapterQvfr>(SQVFR_MOD_EXT_ADAPTER_QVFR, SQVFR_MOD_EXT_ADAPTER_QVFR_VERSION);
+    focusViews_ = find<SqvfrModExtFocusViews>(SQVFR_MOD_EXT_FOCUS_VIEWS, SQVFR_MOD_EXT_FOCUS_VIEWS_VERSION);
 }
 
 template <class T, class Fn> GuardedEntry<Fn> PluginAdapter::ext(const T* t, Fn T::* field, const char* name) const {
@@ -368,6 +369,35 @@ bool PluginAdapter::qvfr_upscaler(const wchar_t*& badge, unsigned long long& eva
     badge = b;
     evaluations = n;
     return true;
+}
+
+void PluginAdapter::configure(const wchar_t* ini) {
+    if (auto fn = ext(focusViews_, &SqvfrModExtFocusViews::configure, "focus_views.configure"))
+        fn(focusViews_->self, ini);
+}
+
+bool PluginAdapter::qvfr_focus_dlss() const {
+    auto fn = ext(focusViews_, &SqvfrModExtFocusViews::focus_dlss, "focus_views.focus_dlss");
+    return fn ? answer(fn(focusViews_->self), GameAdapter::qvfr_focus_dlss()) : GameAdapter::qvfr_focus_dlss();
+}
+
+bool PluginAdapter::qvfr_focus_own_targets() const {
+    auto fn = ext(focusViews_, &SqvfrModExtFocusViews::focus_own_targets, "focus_views.focus_own_targets");
+    return fn ? answer(fn(focusViews_->self), GameAdapter::qvfr_focus_own_targets()) : GameAdapter::qvfr_focus_own_targets();
+}
+
+bool PluginAdapter::defer_swapchain_destroy() const {
+    auto fn = ext(focusViews_, &SqvfrModExtFocusViews::defer_swapchain_destroy, "focus_views.defer_swapchain_destroy");
+    return fn ? answer(fn(focusViews_->self), GameAdapter::defer_swapchain_destroy()) : GameAdapter::defer_swapchain_destroy();
+}
+
+double PluginAdapter::qvfr_offer_scale(const Views4Layout& layout) const {
+    auto fn = ext(focusViews_, &SqvfrModExtFocusViews::offer_scale, "focus_views.offer_scale");
+    if (!fn)
+        return GameAdapter::qvfr_offer_scale(layout);
+    const SqvfrLayout c = to_c(layout);
+    const double s = fn(focusViews_->self, &c);
+    return s > 0 && s < 16 ? s : 1.0;
 }
 
 bool PluginAdapter::adapter_qvfr() const {

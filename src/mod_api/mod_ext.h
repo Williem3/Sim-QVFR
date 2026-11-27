@@ -118,6 +118,17 @@ typedef struct SqvfrExtMultiViewCounters {
 
 /* ==== mod -> core (SqvfrMod::extension): one game's features, each a table with the mod's `self` ==== */
 
+/* NVIDIA's multi-view vertex shaders a mod converts itself (engine/nvapi_stereo.h create_second_view_shader: ACC's
+ * twins of UE's instanced-stereo shaders). `bytecode` the converted shader (dxbc_patch.h add_second_view), the registers
+ * its custom semantics are in; `shader` receives an ID3D11VertexShader*. NvAPI_Status (0: OK). */
+#define SQVFR_EXT_NVAPI_SHADERS "sqvfr.nvapi_shaders"
+#define SQVFR_EXT_NVAPI_SHADERS_VERSION 1u
+typedef struct SqvfrExtNvapiShaders {
+    uint32_t size;
+    int32_t (*create_second_view_shader)(void* device, const void* bytecode, size_t size, uint32_t rightRegister,
+                                         int32_t hasMask, uint32_t maskRegister, void** shader);
+} SqvfrExtNvapiShaders;
+
 /* games/adapter.h qvfr_set_focus_corridor: "Road focus" (LMU). */
 #define SQVFR_MOD_EXT_ROAD_FOCUS "sqvfr.road_focus"
 #define SQVFR_MOD_EXT_ROAD_FOCUS_VERSION 1u
@@ -226,6 +237,20 @@ typedef struct SqvfrModExtAdapterQvfr {
     /* 0: not regulating (`out`, an out struct, untouched). */
     int32_t (*regulator_status)(void* self, SqvfrRegulatorStatus* out);
 } SqvfrModExtAdapterQvfr;
+
+/* A game whose mod draws the focus views into textures of its own (ACC's API path; games/adapter.h): the four questions
+ * the core asks it. Each a query (0/1, or the scale); a mod without the table answers GameAdapter's defaults. */
+#define SQVFR_MOD_EXT_FOCUS_VIEWS "sqvfr.focus_views"
+#define SQVFR_MOD_EXT_FOCUS_VIEWS_VERSION 1u
+typedef struct SqvfrModExtFocusViews {
+    uint32_t size;
+    void* self;
+    int32_t (*focus_dlss)(void* self);              /* qvfr_focus_dlss: the mod runs the focus views' DLSS */
+    int32_t (*focus_own_targets)(void* self);       /* qvfr_focus_own_targets: the focus views in their own textures */
+    int32_t (*defer_swapchain_destroy)(void* self); /* defer_swapchain_destroy: wait for the mod's work first */
+    double (*offer_scale)(void* self, const SqvfrLayout* layout); /* qvfr_offer_scale: the size offered, times this */
+    void (*configure)(void* self, const wchar_t* ini);  /* configure: the adapter's launch keys, before its flags are read */
+} SqvfrModExtFocusViews;
 
 #ifdef __cplusplus
 }  /* extern "C" */
