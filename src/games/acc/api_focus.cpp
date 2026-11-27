@@ -3427,6 +3427,7 @@ struct LightGrid {
     bool found = false;
     uint32_t shift = 0, eye[3] = {}, focus[2] = {};  // cells across the eye and the focus view; depth slices in eye[2]
     uint32_t focusShift = 0;  // the focus view's own cells: 2^focusShift focus pixels
+    int blocks = 0;           // ForwardLightData copies patched in the buffer (instanced stereo: the eyes' two)
 };
 struct RewriteOps {
     std::vector<std::pair<uint32_t, uint32_t>> sets;  // index, the float's new bits
@@ -3450,6 +3451,10 @@ bool patch_light_grid(const std::vector<float>& src, std::vector<float>& f, int 
     if (cutPhase || e < 0 || e > 1 || !focusW || !focusH || src.size() != f.size())
         return false;
     const double ew = eyes[e].eyeSize[0], eh = eyes[e].eyeSize[1];
+    // Every copy: a two-eye (instanced) draw holds both eyes' (UE's Shared.Forward at float 0, ForwardISR at 160, each
+    // eye's shader picking its own: 2026-11-27, the right focus view read the eye's grid sizes against our focus grid,
+    // the glass's reflection-capture lists from the wrong cells).
+    g.blocks = 0;
     for (size_t i = 0; i + 12 <= src.size(); i += 4) {
         uint32_t u[12];
         std::memcpy(u, &src[i], sizeof(u));
@@ -3481,9 +3486,10 @@ bool patch_light_grid(const std::vector<float>& src, std::vector<float>& f, int 
         o[5] = g.focus[1];
         o[8] = focusBits;
         std::memcpy(&f[i], o, sizeof(o));
-        return true;
+        ++g.blocks;
+        i += 8;  // (past this copy's three vectors)
     }
-    return false;
+    return g.blocks > 0;
 }
 
 struct FocusGrid {
@@ -3808,9 +3814,10 @@ void pair_light_grid(ID3D11Buffer* const* game, ID3D11Buffer** out, int nCb, ID3
     pairGridSwaps += swapped;
     if (pairGridLogged < 3) {
         ++pairGridLogged;
-        simqvfr::logf("acc api focus: a two-eye draw binding a light grid (%ux%u, cells of %u px; parameters in b%d): the "
-                      "focus views' %ux%u, %d grid buffer%s given the focus grid", found.eye[0], found.eye[1],
-                      1u << found.shift, pairGridSlot, found.focus[0], found.focus[1], swapped, swapped == 1 ? "" : "s");
+        simqvfr::logf("acc api focus: a two-eye draw binding a light grid (%ux%u, cells of %u px; parameters in b%d, %d "
+                      "copies): the focus views' %ux%u, %d grid buffer%s given the focus grid", found.eye[0], found.eye[1],
+                      1u << found.shift, pairGridSlot, found.blocks, found.focus[0], found.focus[1], swapped,
+                      swapped == 1 ? "" : "s");
     }
 }
 
