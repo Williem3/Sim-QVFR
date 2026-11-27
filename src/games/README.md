@@ -81,8 +81,8 @@ without knowing which:
 
 ## Still tied to ACE
 
-The log-only engine probes (`src/probe/probe.cpp`) hook ACE's `kProbeTargets`, and the CPU profiler
-(`src/probe/cpu_profile.cpp`) names ACE's functions. Both check the game first and stay off anywhere
-else. Moving their targets and labels into the adapter is the next step for them.
+Nothing outside `src/games/ace/` any more: the log-only engine probes on ACE's functions and the CPU profiler's names
+for them went with ACE's addresses (branch `deprecate/ace-abi-addresses`); `src/probe/probe.cpp` is now only the D3D12
+trace's sampling window.
 
 The launcher starts the game chosen under **Game** (`launcher_game()`, `[launcher] game`).

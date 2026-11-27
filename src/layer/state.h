@@ -90,8 +90,6 @@ struct Dispatch {
 // centred focus box. ACE builds its eye cameras and its submitted projection views from these FOVs.
 struct Experiment {
     bool focusOnly = false;
-    bool doubleRender = false;    // round 6: render_frame runs twice per frame, identical cameras
-    bool views3 = false;          // single-frame quad views step 1: VR runs the renderer's 3-view mode
     bool views4 = false;          // QVFR: 4 views in one game frame (the game's adapter, games/adapter.h)
     wchar_t mode[32] = L"off";    // [experiment] mode in effect (baseline=1: off), for the game's adapter
     // The layer may change the game's CPU scheduling ([cpu], probe/cpu_isolation.h): not in a baseline or a log-only run.
@@ -192,9 +190,12 @@ struct Experiment {
     // images (P3, the API-level path), at native size, through the views4 compositor and output chain.
     bool replayCompose = false;
     // ACE's QVFR is the API path (2026-11-14): mode=views4 (what the launcher writes for QVFR) runs ACE's own two eyes
-    // with the focus views replayed at the D3D12 level, no game code hooked; the replay_* keys default to that set.
-    // [experiment] ace_legacy_views4=1 keeps the old 4views path (deprecated, to be removed).
+    // with the focus views replayed at the D3D12 level, no game code hooked; the replay_* keys default to that set. Its
+    // fingerprints (games/ace/fingerprint.h) decide whether it runs on this build of ACE.
     bool apiPath = false;
+    // ACE's QVFR asked for, but one of its fingerprints failed at the start (games/ace/fingerprint_gate.h): mode=off, the
+    // headset's notice says why.
+    bool aceFingerprintOff = false;
     // QVFR runs on the game's own path below the layer (ACE's API path, the SCS games' D3D11 corner; GameAdapter::own_qvfr)
     // with the layer at mode=off: the reports say QVFR, and the CPU settings apply.
     bool ownQvfr = false;

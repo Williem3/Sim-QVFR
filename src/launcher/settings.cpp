@@ -22,13 +22,6 @@ using settings_ini::read_signed;
 using settings_ini::read_string;
 using settings_ini::write;
 
-namespace {
-
-// The views4 call sites of the tested QVFR configuration (recon "Darkness fixed").
-constexpr wchar_t kQvfrCallers[] = L"init,draw,tiles,slots,cameras,fog,consts,final,oitpass,dlss";
-
-}  // namespace
-
 const wchar_t* color_name(OutlineColor color) {
     switch (color) {
     case OutlineColor::Magenta: return L"magenta";
@@ -164,7 +157,6 @@ bool save_settings(const std::wstring& ini, const Settings& in) {
     const auto n = [](int v) { return std::to_wstring(v); };
     bool ok = true;
     ok &= write(ini, L"experiment", L"mode", L"views4");
-    ok &= write(ini, L"experiment", L"views4_callers", kQvfrCallers);
     ok &= write(ini, L"experiment", L"views4_compose", L"1");
     ok &= write(ini, L"experiment", L"views4_show_copies", L"0");
     ok &= write(ini, kPeripheryScale, n(s.outer));

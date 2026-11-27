@@ -603,6 +603,20 @@ public:
         out = from_c(c);
         return true;
     }
+    bool allowed(const wchar_t* ini, std::string& why) override {
+        auto fn = entry(&SqvfrFocusImages::allowed, "focus_images.allowed");
+        if (!fn)
+            return true;  // (a mod built before the entry)
+        char text[512] = {};
+        const bool ok = fn(t_->self, ini ? ini : L"", text, static_cast<uint32_t>(sizeof(text))) != 0;
+        text[sizeof(text) - 1] = 0;
+        why = text;
+        return ok;
+    }
+    bool take_off_notice() override {
+        auto fn = entry(&SqvfrFocusImages::take_off_notice, "focus_images.take_off_notice");
+        return fn && fn(t_->self) != 0;
+    }
 
 private:
     template <class Fn> GuardedEntry<Fn> entry(Fn SqvfrFocusImages::* field, const char* name) const {

@@ -440,7 +440,8 @@ void host_pass_census_set_view_columns(const int32_t left[4], const int32_t widt
     const int l[4] = {left[0], left[1], left[2], left[3]}, w[4] = {width[0], width[1], width[2], width[3]};
     pass_census_set_view_columns(l, w);
 }
-int32_t host_probe_set_observer(const char* name, void (*fn)(void* self)) { return b(name && probe_set_observer(name, fn)); }
+// The engine probes on ACE's functions went with ACE's addresses (deprecate/ace-abi-addresses): no target to observe.
+int32_t host_probe_set_observer(const char*, void (*)(void*)) { return 0; }
 
 // ---- QVFR: where the views sit (SqvfrHost::view_rect) ----
 

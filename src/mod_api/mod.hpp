@@ -197,6 +197,9 @@ public:
     virtual void set_live_diag(uint32_t) {}
     virtual void set_dlss_presets(int32_t, int32_t) {}
     virtual bool dlss_state(SqvfrFocusDlssState&) { return false; }
+    // Whether the mod's path may run on this game build (`why`: a short UTF-8 reason when not); and its notice.
+    virtual bool allowed(const wchar_t*, char* /*why*/, uint32_t /*whyBytes*/) { return true; }
+    virtual bool take_off_notice() { return false; }
 };
 
 namespace detail {
@@ -394,6 +397,12 @@ inline SqvfrFocusImages focus_images_table(FocusImages& images) {
         write_sized(out, state);
         return int32_t{1};
     };
+    t.allowed = [](void* s, const wchar_t* ini, char* why, uint32_t whyBytes) {
+        if (why && whyBytes)
+            why[0] = 0;
+        return b(as_images(s).allowed(ini ? ini : L"", why, why ? whyBytes : 0));
+    };
+    t.take_off_notice = [](void* s) { return b(as_images(s).take_off_notice()); };
     return t;
 }
 

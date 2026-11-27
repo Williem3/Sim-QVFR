@@ -463,7 +463,7 @@ NVSDK_NGX_Result evaluateHook(ID3D11DeviceContext* c, const NVSDK_NGX_Handle* h,
     // R2's cut: the eye is in its targets' corner at the cut size (the right eye's at its own x), NGX told so.
     if (const unsigned w = cutW.load(); w && bag && !ownDepth) {
         Bag* b = const_cast<Bag*>(bag);
-        const unsigned h = cutH.load();
+        const unsigned cutHeight = cutH.load();
         const bool right = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X) > 0;
         // Motion vectors in the render's pixels (UE's DLSS: its UV velocity times the render size): the cut's render is
         // smaller, so its scale too (2026-11-24 16:38: dark trails over the periphery at 87%). The history is dropped
@@ -476,16 +476,16 @@ NVSDK_NGX_Result evaluateHook(ID3D11DeviceContext* c, const NVSDK_NGX_Handle* h,
         const bool pixelScaled = std::fabs(sx) > 2 && fullW && fullH;
         if (pixelScaled) {
             b->Set(NVSDK_NGX_Parameter_MV_Scale_X, sx * static_cast<float>(w) / static_cast<float>(fullW));
-            b->Set(NVSDK_NGX_Parameter_MV_Scale_Y, sy * static_cast<float>(h) / static_cast<float>(fullH));
+            b->Set(NVSDK_NGX_Parameter_MV_Scale_Y, sy * static_cast<float>(cutHeight) / static_cast<float>(fullH));
         }
-        const unsigned key = w * 65536u + h;
+        const unsigned key = w * 65536u + cutHeight;
         if (cutResetKey[right ? 1 : 0].exchange(key) != key)
             b->Set(NVSDK_NGX_Parameter_Reset, 1);
         if (cutMvLogged.fetch_add(1) < 4)
             simqvfr::logf("acc periphery dlaa: the cut: ACC's motion-vector scale %.1f %.1f for %ux%u%s", sx, sy, fullW, fullH,
                           pixelScaled ? ", scaled to the cut" : " (not in pixels: kept)");
         b->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, w);
-        b->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, h);
+        b->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, cutHeight);
         if (right) {  // each input moved only where ACC had it at the right eye's x (its motion vectors: a texture
                       // of the eye's own size at 0,0, 2026-11-24 17:08 census)
             const unsigned x = cutRightX.load();
@@ -505,7 +505,7 @@ NVSDK_NGX_Result evaluateHook(ID3D11DeviceContext* c, const NVSDK_NGX_Handle* h,
         }
         if (cutLogged.fetch_add(1) < 4)
             simqvfr::logf("acc periphery dlaa: the cut: ACC's DLSS for the %s eye reads %ux%u%s", right ? "right" : "left", w,
-                          h, right ? " from its corner" : "");
+                          cutHeight, right ? " from its corner" : "");
     }
     const uint64_t capSeq = sequenceNow.load(std::memory_order_relaxed);
     if (!ownDepth && bag)
