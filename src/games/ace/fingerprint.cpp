@@ -44,6 +44,9 @@ bool testing = false;   // offline tests, or a verified build run as unverified:
 int forced = -1;        // [experiment] ace_fingerprint_fail
 bool hotkey = false;    // [experiment] ace_fingerprint_hotkey=1 (development builds): Ctrl+Alt+Shift+X fails pass_layout
 bool hotkeyDown = false;
+// [experiment] ace_fingerprint_fail_after_s=N (a test, development builds): pass_layout fails N seconds after the gate
+// opened, with no key to press (a headset run where the keyboard doesn't reach the game).
+ULONGLONG failAfterMs = 0, openedAt = 0;
 std::string exeSha;
 std::unordered_map<ID3D12RootSignature*, RootLayout> layouts;  // every root signature made since the hook
 size_t rootsSeen = 0, candidates = 0;
@@ -79,6 +82,8 @@ void settle() {
     if (now == before)
         return;
     gateState.store(now);
+    if (now == 1)
+        openedAt = GetTickCount64();
     if (now == 1)
         logf("ace fingerprint: all OK (%s build): the API path runs", verified ? "verified" : "unverified");
     if (now == 2 && before == 1)
@@ -165,6 +170,12 @@ bool ace_fingerprints_start(const wchar_t* ini, std::string* why) {
     hotkeyDown = false;
     if (hotkey)
         log_line("ace fingerprint: ace_fingerprint_hotkey=1 (a test): Ctrl+Alt+Shift+X fails pass_layout while running");
+    failAfterMs = kDevBuild ? 1000ull * GetPrivateProfileIntW(L"experiment", L"ace_fingerprint_fail_after_s", 0, ini ? ini : L"")
+                            : 0;
+    openedAt = 0;
+    if (failAfterMs)
+        logf("ace fingerprint: ace_fingerprint_fail_after_s=%llu (a test): pass_layout fails that long after the gate opens",
+             failAfterMs / 1000);
     ReleaseSRWLockExclusive(&lock);
     std::string sha;
     const bool isAce = games::current_game() == &ace::kGame;
@@ -339,14 +350,19 @@ bool ace_fingerprint_pass(int kind, ID3D12RootSignature* root) {
 }
 
 void ace_fingerprints_frame_end(uint64_t framesSinceStart) {
-    if (hotkey && gateState.load(std::memory_order_relaxed) == 1) {
-        const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
+    if ((hotkey || failAfterMs) && gateState.load(std::memory_order_relaxed) == 1) {
+        const bool keys = hotkey && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
                           (GetAsyncKeyState(VK_SHIFT) & 0x8000) && (GetAsyncKeyState('X') & 0x8000);
+        const bool timed = failAfterMs && openedAt && GetTickCount64() - openedAt >= failAfterMs;
+        const bool down = keys || timed;
         if (down && !hotkeyDown) {
             AcquireSRWLockExclusive(&lock);
             const int was = forced;
             forced = ace_fp::kPassLayout;  // (a forced failure: never remembered)
-            record(ace_fp::kPassLayout, false, "Ctrl+Alt+Shift+X, frame " + std::to_string(framesSinceStart), false);
+            record(ace_fp::kPassLayout, false,
+                   std::string(keys ? "Ctrl+Alt+Shift+X" : "ace_fingerprint_fail_after_s") + ", frame " +
+                       std::to_string(framesSinceStart),
+                   false);
             forced = was;
             ReleaseSRWLockExclusive(&lock);
         }
