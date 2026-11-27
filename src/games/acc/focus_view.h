@@ -60,6 +60,9 @@ struct Params {
     float rectMin[2] = {0, 0};  // the focus view's pixels in its target
     float size[2] = {0, 0};
     float buffer[2] = {0, 0};   // its target's size
+    // The size the eye's jitter is a share of a pixel of (0: `size`, the focus view's own pixels). A View laid out for
+    // reading the EYE's own textures gives the eye's drawn size, so its matrices carry the jitter the eye's depth had.
+    float jitterSize[2] = {0, 0};
 };
 
 namespace detail {
@@ -223,8 +226,9 @@ inline bool synthesize(const float* eye, std::size_t floats, const Params& p, fl
     const float* eyeSize = eye + kViewSizeAndInvSize * 4;
     const float* jit = eye + kTemporalAAJitter * 4;
     // The jitter in the focus view's own pixels: the eye's sub-pixel offset, the same fraction of a focus pixel.
-    const double jx = jit[0] * eyeSize[0] / p.size[0], jy = jit[1] * eyeSize[1] / p.size[1];
-    const double pjx = jit[2] * eyeSize[0] / p.size[0], pjy = jit[3] * eyeSize[1] / p.size[1];
+    const double jw = p.jitterSize[0] > 0 ? p.jitterSize[0] : p.size[0], jh = p.jitterSize[1] > 0 ? p.jitterSize[1] : p.size[1];
+    const double jx = jit[0] * eyeSize[0] / jw, jy = jit[1] * eyeSize[1] / jh;
+    const double pjx = jit[2] * eyeSize[0] / jw, pjy = jit[3] * eyeSize[1] / jh;
 
     const M4 r = remap_matrix(p.now), rp = remap_matrix(p.prev);
     M4 noAAf = mul(noAAe, r), aaF = noAAf;

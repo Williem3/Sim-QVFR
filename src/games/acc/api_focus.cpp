@@ -4133,6 +4133,10 @@ ID3D11Buffer* eye_drawn_view(ID3D11Buffer* b, int e) {
     return t.buffer.Get();
 }
 
+// Development A/Bs for the shadows rendering in and wobbling with the head (2026-11-27 analysis: the contact-shadow
+// march's jitter misregistration, and the march itself): Ctrl+Alt+J the eye-layout View's jitter as drawn (default on),
+// Ctrl+Alt+H the march twin off (the light pass as ACC drew it, over the focus view's own depth).
+bool eyeLayoutJitterDrawn = true;
 ID3D11Buffer* eye_layout_view(ID3D11Buffer* b, int e) {
     const auto s = shadows.find(b);
     if (s == shadows.end() || !looks_like_view(s->second.floats) || (e != 0 && e != 1) || !eyes[e].valid)
@@ -4151,6 +4155,12 @@ ID3D11Buffer* eye_layout_view(ID3D11Buffer* b, int e) {
     const double wv = focusW * r.a, hv = focusH * r.c;  // the eye at the focus view's density
     const double left = (0.5 - (1 + r.b) / (2 * r.a)) * wv, top = (0.5 - (1 - r.d) / (2 * r.c)) * hv;  // the focus view in it
     fv::Params p;  // no remap: the eye's own projection
+    if (eyeLayoutJitterDrawn) {  // its matrices' jitter the eye's as drawn (the march reads the eye's depth: 2026-11-27)
+        float dmin[2], dsize[2];
+        drawn_eye(e, dmin, dsize);
+        p.jitterSize[0] = dsize[0];
+        p.jitterSize[1] = dsize[1];
+    }
     p.rectMin[0] = static_cast<float>(focus_x0(e) - left);
     p.rectMin[1] = static_cast<float>(-top);
     p.size[0] = static_cast<float>(wv);
@@ -12503,6 +12513,30 @@ void api_focus_frame_end() {
                 std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
             }
             pDown = held;
+        }
+        {  // Ctrl+Alt+J / Ctrl+Alt+H: the eye-layout View's jitter as drawn; the contact-shadow march twin
+            static bool jDown = false, hDown = false;
+            const bool ctrlAlt = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000);
+            const bool jHeld = ctrlAlt && (GetAsyncKeyState('J') & 0x8000), hHeld = ctrlAlt && (GetAsyncKeyState('H') & 0x8000);
+            if (jHeld && !jDown) {
+                eyeLayoutJitterDrawn = !eyeLayoutJitterDrawn;
+                eyeLayoutViews.clear();  // made again with the switch
+                simqvfr::logf("acc api focus: switch J (frame %llu): the eye-layout View's jitter as the eye is drawn: %s",
+                              static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)),
+                              eyeLayoutJitterDrawn ? "ON" : "off");
+                const int tone = eyeLayoutJitterDrawn ? 1320 : 440;
+                std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
+            }
+            if (hHeld && !hDown) {
+                config.lightEyeMarch = !config.lightEyeMarch;
+                simqvfr::logf("acc api focus: switch H (frame %llu): the contact-shadow march over the eye's depth: %s",
+                              static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)),
+                              config.lightEyeMarch ? "ON" : "off");
+                const int tone = config.lightEyeMarch ? 1320 : 440;
+                std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
+            }
+            jDown = jHeld;
+            hDown = hHeld;
         }
         {  // Ctrl+Alt+M: NVIDIA's multi-view rendering on / off (from the next frame): the focus views' A/B
             static bool mDown = false;
