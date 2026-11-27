@@ -477,9 +477,9 @@ int SIM_QVFR_TEST_MAIN() {
             return 1;
         device->CreateVertexShader(a->GetBufferPointer(), a->GetBufferSize(), nullptr, &boxVs);
         device->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &boxPs);
-        const D3D11_BUFFER_DESC bd = {256, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
-        device->CreateBuffer(&bd, nullptr, &boxVsParams);
-        device->CreateBuffer(&bd, nullptr, &boxPsParams);
+        const D3D11_BUFFER_DESC boxBd = {256, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
+        device->CreateBuffer(&boxBd, nullptr, &boxVsParams);
+        device->CreateBuffer(&boxBd, nullptr, &boxPsParams);
     }
     // Each eye's fog volume: one froxel per 8x8 pixels, 4 slices.
     ComPtr<ID3D11ComputeShader> fogCs;
