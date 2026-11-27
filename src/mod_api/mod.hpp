@@ -106,6 +106,26 @@ inline bool view_rect(const SqvfrHost* host, int32_t view, uint32_t targetWidth,
     return host->view_rect(host, view, targetWidth, targetHeight, &out) != 0;
 }
 
+// "Sim-QVFR is off" (SqvfrHost::qvfr_off): your QVFR gave up for this launch and the game renders as without it (you do
+// the pass-through; this shows the headset's notice once and logs `detail`). `reason` SQVFR_QVFR_OFF_GAME_BUILD (the
+// game updated: a build you don't know) or SQVFR_QVFR_OFF_RENDERING (the build was fine, the frames aren't what you
+// follow). True for the process's first report; false for a later one, or from a core without the service (an older
+// core: nothing shown, nothing logged).
+inline bool qvfr_off(const SqvfrHost* host, int32_t reason, const char* detail) {
+    if (!host || host->size < offsetof(SqvfrHost, qvfr_off) + sizeof(host->qvfr_off) || !host->qvfr_off)
+        return false;
+    return host->qvfr_off(host, reason, detail) != 0;
+}
+// [experiment] qvfr_off_test (development cores only), to check your pass-through and its notice without a game update:
+// qvfr_off_test(host, SQVFR_QVFR_OFF_TEST_START) at your start (true: refuse as on an unknown build), or
+// qvfr_off_test(host, SQVFR_QVFR_OFF_TEST_RUNNING) once a frame (true from N seconds on: pass through from then). False
+// in a release, or from a core without the service.
+inline bool qvfr_off_test(const SqvfrHost* host, int32_t when) {
+    if (!host || host->size < offsetof(SqvfrHost, qvfr_off_test) + sizeof(host->qvfr_off_test) || !host->qvfr_off_test)
+        return false;
+    return host->qvfr_off_test(when) != 0;
+}
+
 class Mod {
 public:
     // A query's "the core's default" (mod_api.h).

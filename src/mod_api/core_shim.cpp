@@ -15,6 +15,7 @@
 #include "../engine/context_hooks.h"
 #include "../engine/nvapi_stereo.h"
 #include "../games/identity_adapter.h"
+#include "../games/qvfr_off.h"
 #include "../engine/multi_view_shaders.h"
 #include "../log.h"
 #include "../probe/aftermath.h"
@@ -119,6 +120,27 @@ void logd(const char* format, ...) {
     va_end(args);
     SQVFR_DO(log, SQVFR_LOG_DEBUG, text);
 }
+
+}  // namespace simqvfr
+
+// ---- games/qvfr_off.h: "Sim-QVFR is off", the core's one notice ----
+
+namespace simqvfr::games {
+
+bool qvfr_off(QvfrOffReason reason, const char* detail) {
+    return SQVFR_CALL(qvfr_off, 0, host, static_cast<int32_t>(reason), detail) != 0;
+}
+
+// (The core reads the switch, from the launch's ini, when first asked: a mod's early start comes before the layer's.)
+void qvfr_off_test_load(const wchar_t*) {}
+
+bool qvfr_off_test_start() { return SQVFR_CALL(qvfr_off_test, 0, SQVFR_QVFR_OFF_TEST_START) != 0; }
+
+bool qvfr_off_test_due() { return SQVFR_CALL(qvfr_off_test, 0, SQVFR_QVFR_OFF_TEST_RUNNING) != 0; }
+
+}  // namespace simqvfr::games
+
+namespace simqvfr {
 
 std::wstring log_directory() {
     const wchar_t* dir = SQVFR_CALL(log_dir, static_cast<const wchar_t*>(nullptr));

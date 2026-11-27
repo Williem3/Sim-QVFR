@@ -16,6 +16,11 @@ public:
     int32_t has_qvfr() override { return 0; }
 
     void instance_created(const wchar_t*, const wchar_t*) override {
+        // "Sim-QVFR is off": a mod whose QVFR gives up for the launch (a game build it doesn't know, frames it can't
+        // follow) passes through and says so once; the core shows the headset's notice. [experiment] qvfr_off_test=1 in
+        // a development core forces it here, to see the notice without a game update.
+        if (sqvfr::qvfr_off_test(host_, SQVFR_QVFR_OFF_TEST_START))
+            sqvfr::qvfr_off(host_, SQVFR_QVFR_OFF_GAME_BUILD, "hello: forced by [experiment] qvfr_off_test");
         if (!sqvfr::setting_on(host_, "greet", true))
             return;
         const std::string mood = sqvfr::setting_choice(host_, "mood", "calm");
