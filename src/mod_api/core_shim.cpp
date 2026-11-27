@@ -138,6 +138,8 @@ bool qvfr_off_test_start() { return SQVFR_CALL(qvfr_off_test, 0, SQVFR_QVFR_OFF_
 
 bool qvfr_off_test_due() { return SQVFR_CALL(qvfr_off_test, 0, SQVFR_QVFR_OFF_TEST_RUNNING) != 0; }
 
+int qvfr_off_test_value() { return SQVFR_CALL(qvfr_off_test, 0, SQVFR_QVFR_OFF_TEST_VALUE); }
+
 }  // namespace simqvfr::games
 
 namespace simqvfr {

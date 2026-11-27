@@ -154,6 +154,7 @@ enum { SQVFR_LOG_INFO = 0, SQVFR_LOG_DEBUG = 1 };
 /* SqvfrHost::qvfr_off_test's `when` */
 #define SQVFR_QVFR_OFF_TEST_START 0
 #define SQVFR_QVFR_OFF_TEST_RUNNING 1
+#define SQVFR_QVFR_OFF_TEST_VALUE 2 /* the switch's value itself (0 off, 1 at the start, N seconds) */
 
 /* SqvfrHost::flags */
 #define SQVFR_HOST_DEV_BUILD 0x1u /* a development build of the core (diagnostic switches allowed) */
@@ -427,7 +428,8 @@ typedef struct SqvfrHost {
      * only; 0 in a release). `when` SQVFR_QVFR_OFF_TEST_START: 1 when the mod's start should refuse QVFR as on a build
      * it doesn't know (qvfr_off_test=1). SQVFR_QVFR_OFF_TEST_RUNNING: 1 once qvfr_off_test=N has run N seconds since
      * the first such call (ask it once a frame from the mod's per-frame gate; the clock starts at the first call). The
-     * mod then passes through and reports with qvfr_off, as when its own check fails. sqvfr::qvfr_off_test wraps it. */
+     * mod then passes through and reports with qvfr_off, as when its own check fails. SQVFR_QVFR_OFF_TEST_VALUE: the value
+     * itself, for a mod whose own timed test takes the N. sqvfr::qvfr_off_test wraps it. */
     int32_t (*qvfr_off_test)(int32_t when);
 } SqvfrHost;
 

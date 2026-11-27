@@ -364,6 +364,8 @@ int32_t host_qvfr_off_test(int32_t when) {
         const wchar_t* ini = host_ini_path();
         games::qvfr_off_test_load(ini && *ini ? ini : mods_ini().c_str());
     });
+    if (when == SQVFR_QVFR_OFF_TEST_VALUE)
+        return games::qvfr_off_test_value();
     return b(when == SQVFR_QVFR_OFF_TEST_START ? games::qvfr_off_test_start() : games::qvfr_off_test_due());
 }
 

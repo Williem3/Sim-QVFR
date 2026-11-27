@@ -957,7 +957,8 @@ void host_table_filled() {
               "qvfr_off from a core without it: nothing");
         simqvfr::games::qvfr_off_test_set_for_tests(1);
         check(sqvfr::qvfr_off_test(&mine, SQVFR_QVFR_OFF_TEST_START) &&
-                  !sqvfr::qvfr_off_test(&mine, SQVFR_QVFR_OFF_TEST_RUNNING),
+                  !sqvfr::qvfr_off_test(&mine, SQVFR_QVFR_OFF_TEST_RUNNING) &&
+                  mine.qvfr_off_test(SQVFR_QVFR_OFF_TEST_VALUE) == 1,
               "qvfr_off_test through the host: the core's switch");
         simqvfr::games::qvfr_off_reset_for_tests();
     }
