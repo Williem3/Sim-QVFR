@@ -147,6 +147,8 @@ void live_apply(const LiveSettings& l) {
     }
     if (experiment.views4 && game_features().objectDetail)
         game->qvfr_set_object_detail(l.objectDetail);  // the adapter logs a change
+    if (experiment.views4 && game_features().leafEdges)
+        game->qvfr_set_leaf_edges(l.leafTrees, l.leafFences);  // the game logs a change
     if (experiment.views4 && !experiment.views4EyeCamera)
         game->qvfr_set_live(experiment.box_x(l.focusFraction),
                         experiment.box_y(l.focusFractionY > 0 ? l.focusFractionY : l.focusFraction),
@@ -429,7 +431,7 @@ void live_reload() {
     cheeky_apply_settings(s->cheeky, s->live.gaze);
     if (const bool fg = cheeky_fg_set(s->cheeky); experiment.fgSet.exchange(fg) != fg)
         logf("live: Cheeky's frame generation %s", fg ? "set to run (turbo stays off)" : "off");
-    if (experiment.views4 && game_features().sideLoadedDlss) {
+    if (experiment.views4 && (game_features().sideLoadedDlss || game->qvfr_focus_dlss())) {
         game->qvfr_set_dlss(s->menu.dlss);  // [dlss], read with the menu's values: the adapter applies a change
         game->qvfr_set_nr(s->menu.nr);      // [dlss_nr] likewise
     }

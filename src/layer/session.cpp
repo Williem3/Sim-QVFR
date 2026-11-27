@@ -2,6 +2,7 @@
 // create, enumerate and acquire hooks.
 #include <algorithm>
 #include <cmath>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -75,14 +76,24 @@ XrResult XRAPI_CALL layerEnumerateViewConfigurationViews(XrInstance instance, Xr
     // (With separate views at least the layer floor: the game's menus fill the layer, its scene passes render inside it.)
     const double viewWidth = layout.layer_width();
     const double viewHeight = layout.layer_height();
-    const double widthScale = experiment.views4 ? (separate || oneSize ? viewWidth
+    // Focus views in the adapter's own images (qvfr_focus_own_targets, ACC's API path): the game draws the periphery alone.
+    const bool ownFocus = separate && game->qvfr_focus_own_targets();
+    const double offerScale = ownFocus ? game->qvfr_offer_scale(layout) : 1.0;
+    const double widthScale = experiment.views4 ? (ownFocus ? layout.outer_width() * offerScale : separate || oneSize ? viewWidth
                                                    : columns ? layout.column_eye_width() : layout.eye_width())
                                                 : experiment.eyeScale * (experiment.replayCompose ? experiment.crop().kept_width() : 1.0);
     const double heightScale = experiment.views4
-                                   ? (separate ? viewHeight : oneSize ? 2 * viewHeight
+                                   ? (ownFocus ? layout.outer_height() * offerScale : separate ? viewHeight : oneSize ? 2 * viewHeight
                                                             : columns ? layout.column_eye_height() : layout.eye_height())
                                    : experiment.eyeScale * (experiment.replayCompose ? experiment.crop().kept_height() : 1.0);
-    if ((oneSize || separate) && stereo &&
+    if (ownFocus && stereo && offerScale != 1.0)
+        logf("views4: the game offered %.0f%% of the periphery's size: room in its targets beside its eyes, which it draws at "
+             "the periphery's size in their corner", offerScale * 100);
+    if (ownFocus && stereo)
+        logf("views4: the game draws its two eyes alone at the periphery's %.2f x %.2f of the native eye; the focus views "
+             "(%.2f x %.2f) are the adapter's own images", layout.outer_width(), layout.outer_height(), layout.focus,
+             layout.focusHeight);
+    else if ((oneSize || separate) && stereo &&
         (layout.outer_width() != layout.focus || layout.outer_height() != layout.focusHeight || layout.layerFloor > 0 ||
          layout.secondViewRoom))
         logf("views4: the game draws every view at one size: %.2f x %.2f of the native eye (outer asked %.2f x %.2f, "
@@ -246,6 +257,8 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
 }
 
 XrResult XRAPI_CALL layerDestroySession(XrSession session) {
+    deferred_destroys_flush("before the session goes");
+    deferred_destroys_frame_thread(0);
     game->session_running(false);
     turboWait.stop();  // no runtime wait of the session's left on the worker
     // First: the gaze thread locates spaces in the runtime; nothing of the session may go while it still runs (it crashed
@@ -649,6 +662,28 @@ XrResult XRAPI_CALL layerAcquireSwapchainImage(XrSwapchain swapchain, const XrSw
 // may hand the handle value out again): its size, the outline's and the D3D11 compositor's images, the game adapter's
 // (ATS's corner), and, for the eye chain the quad pipeline adopted, the adoption with its output chain, so a chain
 // made again (a game's settings change) is adopted afresh.
+namespace {
+std::mutex deferredMutex;
+std::vector<XrSwapchain> deferredDestroys;
+std::atomic<DWORD> frameThread{0};
+}  // namespace
+
+void deferred_destroys_frame_thread(DWORD thread) { frameThread.store(thread, std::memory_order_relaxed); }
+
+void deferred_destroys_flush(const char* where) {
+    std::vector<XrSwapchain> list;
+    {
+        std::lock_guard guard(deferredMutex);
+        if (deferredDestroys.empty())
+            return;
+        list.swap(deferredDestroys);
+    }
+    for (XrSwapchain s : list) {
+        const XrResult r = next.DestroySwapchain(s);
+        logf("xrDestroySwapchain handle=%p: destroyed now, %s (result %d)", static_cast<void*>(s), where, static_cast<int>(r));
+    }
+}
+
 XrResult XRAPI_CALL layerDestroySwapchain(XrSwapchain swapchain) {
     logf("xrDestroySwapchain handle=%p", static_cast<void*>(swapchain));
     {
@@ -693,6 +728,14 @@ XrResult XRAPI_CALL layerDestroySwapchain(XrSwapchain swapchain) {
     XrSwapchain measured = swapchain;
     measuredEyeChain.compare_exchange_strong(measured, XR_NULL_HANDLE);
     game->swapchain_destroyed(swapchain);
+    if (const DWORD ft = frameThread.load(std::memory_order_relaxed);
+        game->defer_swapchain_destroy() && ft && ft != GetCurrentThreadId()) {
+        std::lock_guard guard(deferredMutex);
+        deferredDestroys.push_back(swapchain);
+        logf("xrDestroySwapchain handle=%p: on thread %lu, not the frame thread %lu: destroyed at the next xrEndFrame",
+             static_cast<void*>(swapchain), GetCurrentThreadId(), ft);
+        return XR_SUCCESS;
+    }
     return next.DestroySwapchain(swapchain);
 }
 

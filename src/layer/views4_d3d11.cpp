@@ -734,7 +734,8 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
         ID3D11Texture2D* const eyeImages[2] = {views, right->second.images[right->second.acquired]};
         {
             FramePartTimer part(FramePart::atlas);
-            views = game->qvfr_views_atlas(eyeImages, atlasUv);
+            const XrRect2Di rects[2] = {proj->views[0].subImage.imageRect, proj->views[1].subImage.imageRect};
+            views = game->qvfr_views_atlas_rects(eyeImages, rects, atlasUv);
         }
         if (!views) {
             if (stock_active() && ++stockIdleFrames >= kStockIdleFrames && (v4d3d11.outChain || v4d3d11.retiredChain))

@@ -46,6 +46,13 @@ constexpr Help kHelp[] = {
      L"At the periphery’s lower resolution the game blends them into a light solid shade, so the focus area looked "
      L"darker behind them. At 100% the periphery reads its textures at the same detail level as the focus area; lower "
      L"it if distant textures shimmer in your side vision. 0% is off (the game’s own); it changes while you drive.")},
+    {I18N(L"Leaf edges: trees"),
+     I18N(L"Fuller tree canopies in the focus area. The focus area’s sharper textures cut leaf edges thinner than your "
+     L"side vision does, so trees looked see-through there. 100% cuts them at the periphery’s level, 0% is off (the "
+     L"sharpest, the game’s own); colour and lighting stay sharp either way. It changes while you drive.")},
+    {I18N(L"Leaf edges: fences"),
+     I18N(L"The same for fences, grilles and other cut-out surfaces that aren’t trees: higher fills their wires in, "
+     L"lower keeps them thin and crisp. 100% matches the periphery, 0% is off. It changes while you drive.")},
     {I18N(L"Game Lighting Enhancement"),
      I18N(L"Adds highlights and shading to the cars at night. "
      L"Sim-QVFR relights each car after the game draws it, before the game's own post-processing: highlights where the "

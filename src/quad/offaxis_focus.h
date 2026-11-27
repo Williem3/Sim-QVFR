@@ -5,7 +5,7 @@
 // spans x tangents [(-1 - m[8]) / m[0], (1 - m[8]) / m[0]] and likewise y. A focus view looks the same way with a
 // narrower window: a box of half-extents (hw, hh) around tangents (cx, cy) is m[0] = 1 / hw, m[8] = -cx / hw,
 // m[5] = 1 / hh, m[9] = -cy / hh, depth and w unchanged. Header-only, for tests/lmu_focus_test.cpp and
-// tests/acc_views_test.cpp.
+// tests/acc_api_focus_test.cpp.
 #pragma once
 
 #include <cmath>

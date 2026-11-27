@@ -1,7 +1,7 @@
 // Fills a focus view's region of a texture from its eye's region, through the focus camera's geometry: each
 // focus texel takes the eye's value in the same direction (the focus view's tangents, its turn in the eye's
 // frame, the eye's tangents). For a D3D11 game whose screen-space effects are computed per view, so the focus
-// view can reuse its eye's (ACC's reflections and ambient occlusion: src/games/acc/view_share.h).
+// view can reuse its eye's (ACC's reflections and ambient occlusion: games/acc/api_focus.cpp).
 //
 // Two paths: `resample`, a compute shader writing the destination through a UAV (for compute outputs, as SSR's
 // denoiser writes); `resample_target`, a draw into a render target (for draws' outputs, as ACC's AO), which may
