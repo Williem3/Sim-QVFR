@@ -3419,6 +3419,7 @@ struct PairParams {
     ComPtr<ID3D11Buffer> buffer;
     uint64_t generation = ~0ull, stamp = ~0ull, prevKey = 0;
     bool patched = false;
+    std::vector<float> data;  // as converted (dump_dispatch)
 };
 std::unordered_map<ID3D11Buffer*, PairParams> pairParams[2];  // [0] the focus pair's, [1] the cut's
 unsigned long long pairParamsSwaps[2] = {0, 0};
@@ -3497,8 +3498,10 @@ ID3D11Buffer* pair_params_cb(ID3D11Buffer* b) {
                 if (FAILED(device->CreateBuffer(&d, nullptr, &t.buffer)))
                     t.patched = false;
             }
-            if (t.buffer && t.patched)
+            if (t.buffer && t.patched) {
                 context1->UpdateSubresource(t.buffer.Get(), 0, nullptr, f.data(), 0, 0);
+                t.data = f;
+            }
         }
     }
     if (!t.patched || !t.buffer)
@@ -6924,7 +6927,7 @@ void dump_dispatch(ID3D11DeviceContext* context, int e, UINT x, UINT y, ID3D11Bu
         dumpDispatchFrame = fs.frame;
         dumpDispatchN = 0;
     }
-    if (dumpDispatchN >= 40)
+    if (dumpDispatchN >= 90)
         return;
     const unsigned n = dumpDispatchN++;
     const std::wstring path = std::wstring(simqvfr::log_directory()) + L"\\acc-dump-" + std::to_wstring(fs.frame) +
@@ -6969,6 +6972,10 @@ void dump_dispatch(ID3D11DeviceContext* context, int e, UINT x, UINT y, ID3D11Bu
                 fv = &pc.data;
                 break;
             }
+        for (const auto& m : pairParams)
+            for (const auto& [h, pp] : m)
+                if (!fv && pp.buffer.Get() == focus[i] && !pp.data.empty())
+                    fv = &pp.data;
         std::fprintf(f, "cb%d: game %s, focus %s\n", i, gs != shadows.end() ? "known" : "NOT known",
                      focus[i] == game[i] ? "the game's" : fv ? "rewritten" : "another buffer");
         if (gs == shadows.end())
@@ -11761,6 +11768,23 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         }
         if (!intoRoom)  // the forward-lit draws' light grids (the translucency)
             pair_light_grid(ps, psTwin, kSlots, srvs, srvTwin, kSrvSlots);
+        static uint64_t pairGlassDumped = ~0ull;
+        static int pairGlassDumps = 0;
+        if (pairParamsNow && dumpNow && (pairGlassDumped != fs.frame || pairGlassDumps < 3)) {
+            if (pairGlassDumped != fs.frame)
+                pairGlassDumps = 0;
+            pairGlassDumped = fs.frame;
+            ++pairGlassDumps;
+            ID3D11ShaderResourceView* all[32] = {};
+            ID3D11ShaderResourceView* allTwin[32] = {};
+            context->PSGetShaderResources(0, 32, all);
+            for (int i = 0; i < 32; ++i)
+                allTwin[i] = i < kSrvSlots ? srvTwin[i] : (all[i] && !intoRoom && highSrvTwins ? twin_srv(all[i]) : nullptr);
+            dump_dispatch(context, -1, call.count, call.instances, ps, psTwin, all, allTwin, 32, true);
+            for (ID3D11ShaderResourceView* v : all)
+                if (v)
+                    v->Release();
+        }
         static unsigned pairInputsLogged = 0;
         if (pairParamsNow && pairInputsLogged < 2) {  // the glass's inputs: which the focus views read as twins
             ++pairInputsLogged;
