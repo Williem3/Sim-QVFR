@@ -12,6 +12,7 @@
 #include "probe/d3d12_trace.h"
 #include "probe/hang_watch.h"
 #include "probe/pass_census.h"
+#include "games/ace/fingerprint_gate.h"
 #include "games/ace/replay_probe.h"
 #include "probe/pix_capture.h"
 #include "probe/probe.h"
@@ -97,8 +98,11 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* frameInfo) {
     }
     if (experiment.passCensus)
         pass_census_frame_end();
-    if (experiment.replayProbe)
+    if (experiment.replayProbe) {
         replay_probe_frame_end();
+        if (experiment.apiPath && ace_fingerprints_take_notice())  // an ACE fingerprint failed while running
+            notice_unsupported_build();
+    }
     {
         FramePartTimer part(FramePart::gameEnd);
         game->frame_end();

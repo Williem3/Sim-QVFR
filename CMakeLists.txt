@@ -128,7 +128,7 @@ add_library(sim_qvfr_core STATIC
   src/probe/probe.cpp src/probe/hang_watch.cpp src/probe/aftermath.cpp
   src/probe/d3d11_capture.cpp src/probe/d3d12_trace.cpp src/probe/dred.cpp src/probe/pass_census.cpp src/probe/focus_ngx.cpp src/probe/pix_capture.cpp src/probe/cpp_exceptions.cpp src/probe/gpu_frame_timer.cpp src/probe/d3d11_compose_timer.cpp src/probe/gpu_load.cpp src/probe/cpu_load.cpp src/probe/cpu_placement.cpp src/probe/cpu_isolation.cpp src/probe/cpu_profile.cpp src/probe/vram_census.cpp src/probe/run_exit.cpp
   src/probe/d3d12_vtable_index.c
-  src/games/ace/double_render.cpp src/games/ace/views3.cpp src/games/ace/views4.cpp src/games/ace/replay_probe.cpp src/games/ace/replay_focus.cpp src/games/ace/replay_lighting.cpp src/games/ace/replay_transparents.cpp src/games/ace/replay_post.cpp src/games/ace/replay_eye_live.cpp src/games/ace/replay_fixation.cpp src/games/ace/replay_samples.cpp src/games/ace/replay_cull.cpp src/games/ace/batch_watch.cpp src/games/ace/dlss_extent.cpp src/games/ace/stereo_flag.cpp src/games/ace/adapter.cpp src/games/acc/adapter.cpp src/games/xplane/adapter.cpp src/games/xplane/four_views.cpp src/games/xplane/four_views_shaders.cpp src/games/xplane/four_views_frame.cpp src/games/xplane/focus_projection.cpp src/games/xplane/spirv_patch.cpp src/games/xplane/spirv_module.cpp src/games/xplane/spirv_patch_eyes.cpp src/games/xplane/spirv_patch_focus.cpp src/games/xplane/spirv_patch_rays.cpp src/games/xplane/spirv_patch_view_rects.cpp src/games/xplane/spirv_patch_diag.cpp src/games/lmu/adapter.cpp src/games/rf2/adapter.cpp src/games/lmu/qvfr_frame.cpp src/games/lmu/pass_costs.cpp src/games/lmu/native_menus.cpp src/games/lmu/mvr_probe.cpp src/games/lmu/mvr_pass.cpp src/games/lmu/mvr_pass_trace.cpp src/games/lmu/mvr_pass_census.cpp src/games/lmu/mvr_pass_samples.cpp src/games/lmu/focus_post.cpp src/games/lmu/dlss_inputs.cpp src/games/lmu/fixation.cpp src/games/lmu/car_motion.cpp src/games/lmu/car_light.cpp src/games/scssoftware/adapter.cpp src/games/scssoftware/pass_probe.cpp src/games/scssoftware/corner.cpp src/games/scssoftware/corner_math.cpp src/games/scssoftware/corner_mirrors.cpp src/games/scssoftware/corner_eye_order.cpp src/games/scssoftware/corner_focus.cpp src/games/scssoftware/corner_present.cpp src/games/scssoftware/corner_burst.cpp src/games/scssoftware/corner_diag.cpp src/games/scssoftware/corner_mirror_diag.cpp src/games/scssoftware/corner_anomaly.cpp src/games/scssoftware/fixation.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/engine/code_patch.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/games/acc/api_focus.cpp src/games/acc/focus_dlaa.cpp src/games/acc/periphery_dlaa.cpp src/engine/d3d11_section_timer.cpp
+  src/games/ace/replay_probe.cpp src/games/ace/replay_focus.cpp src/games/ace/replay_lighting.cpp src/games/ace/replay_transparents.cpp src/games/ace/replay_post.cpp src/games/ace/replay_eye_live.cpp src/games/ace/replay_fixation.cpp src/games/ace/replay_samples.cpp src/games/ace/replay_cull.cpp src/games/ace/stereo_flag.cpp src/games/ace/fingerprint.cpp src/games/ace/adapter.cpp src/games/acc/adapter.cpp src/games/xplane/adapter.cpp src/games/xplane/four_views.cpp src/games/xplane/four_views_shaders.cpp src/games/xplane/four_views_frame.cpp src/games/xplane/focus_projection.cpp src/games/xplane/spirv_patch.cpp src/games/xplane/spirv_module.cpp src/games/xplane/spirv_patch_eyes.cpp src/games/xplane/spirv_patch_focus.cpp src/games/xplane/spirv_patch_rays.cpp src/games/xplane/spirv_patch_view_rects.cpp src/games/xplane/spirv_patch_diag.cpp src/games/lmu/adapter.cpp src/games/rf2/adapter.cpp src/games/lmu/qvfr_frame.cpp src/games/lmu/pass_costs.cpp src/games/lmu/native_menus.cpp src/games/lmu/mvr_probe.cpp src/games/lmu/mvr_pass.cpp src/games/lmu/mvr_pass_trace.cpp src/games/lmu/mvr_pass_census.cpp src/games/lmu/mvr_pass_samples.cpp src/games/lmu/focus_post.cpp src/games/lmu/dlss_inputs.cpp src/games/lmu/fixation.cpp src/games/lmu/car_motion.cpp src/games/lmu/car_light.cpp src/games/scssoftware/adapter.cpp src/games/scssoftware/pass_probe.cpp src/games/scssoftware/corner.cpp src/games/scssoftware/corner_math.cpp src/games/scssoftware/corner_mirrors.cpp src/games/scssoftware/corner_eye_order.cpp src/games/scssoftware/corner_focus.cpp src/games/scssoftware/corner_present.cpp src/games/scssoftware/corner_burst.cpp src/games/scssoftware/corner_diag.cpp src/games/scssoftware/corner_mirror_diag.cpp src/games/scssoftware/corner_anomaly.cpp src/games/scssoftware/fixation.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/engine/code_patch.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/games/acc/api_focus.cpp src/games/acc/focus_dlaa.cpp src/games/acc/periphery_dlaa.cpp src/engine/d3d11_section_timer.cpp
   src/quad/compositor.cpp src/quad/helmet_pieces.cpp src/quad/d3d11_compositor.cpp src/quad/d3d11_view_resample.cpp src/quad/d3d11_depth_probe.cpp src/quad/d3d11_fixation.cpp src/quad/focus_outline.cpp src/quad/settings_menu.cpp src/quad/menu_panel.cpp
   src/quad/osd.cpp src/quad/osd_panel.cpp src/quad/showcase.cpp src/quad/qvfr_optimizer.cpp src/cheeky/cheeky_host.cpp
   src/input/hotkeys.cpp src/profile/profiles.cpp src/input/pad_input.cpp)
@@ -202,12 +202,6 @@ target_compile_options(layer_chain_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(layer_chain_test PRIVATE sim_qvfr_core)
 add_dependencies(layer_chain_test sim_qvfr)
 
-# Offline check of the hand-assembled probe stub (tests/stub_test.cpp).
-sim_qvfr_test(stub_test tests/stub_test.cpp)
-target_include_directories(stub_test PRIVATE src ${THIRD_PARTY}/openxr/include)
-target_compile_definitions(stub_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(stub_test PRIVATE sim_qvfr_core)
-
 # Offline check of the D3D12 swapchain-write trace on a WARP device (tests/d3d12_trace_test.cpp).
 sim_qvfr_test(d3d12_trace_test tests/d3d12_trace_test.cpp)
 target_include_directories(d3d12_trace_test PRIVATE src ${THIRD_PARTY}/openxr/include)
@@ -219,6 +213,13 @@ sim_qvfr_test(replay_probe_test tests/replay_probe_test.cpp)
 target_include_directories(replay_probe_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(replay_probe_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(replay_probe_test PRIVATE sim_qvfr_core)
+
+# Offline check of ACE's fingerprints: the root signature matcher and the gate (tests/ace_fingerprint_test.cpp).
+sim_qvfr_test(ace_fingerprint_test tests/ace_fingerprint_test.cpp)
+target_include_directories(ace_fingerprint_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(ace_fingerprint_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ace_fingerprint_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ace_fingerprint_test PRIVATE sim_qvfr_core)
 
 # Offline check of the focus depth replay (API-level QVFR step R1) on a WARP device (tests/replay_focus_test.cpp).
 sim_qvfr_test(replay_focus_test tests/replay_focus_test.cpp)
@@ -537,16 +538,6 @@ target_include_directories(lmu_glare_test PRIVATE src ${THIRD_PARTY}/openxr/incl
 target_compile_definitions(lmu_glare_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(lmu_glare_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(lmu_glare_test PRIVATE sim_qvfr_core d3d11)
-
-# ACE's DLSS output-extent fix (games/ace/ngx_extent.h) against a parameter bag laid out as NGX's.
-sim_qvfr_test(ace_ngx_extent_test tests/ace_ngx_extent_test.cpp)
-target_include_directories(ace_ngx_extent_test PRIVATE src)
-
-# Offline check of the views4 index-folding trampolines (tests/code_patch_test.cpp).
-sim_qvfr_test(code_patch_test tests/code_patch_test.cpp)
-target_include_directories(code_patch_test PRIVATE src ${THIRD_PARTY}/openxr/include)
-target_compile_definitions(code_patch_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(code_patch_test PRIVATE sim_qvfr_core)
 
 # Offline check of the DRED device-removal report on WARP (tests/dred_test.cpp).
 sim_qvfr_test(dred_test tests/dred_test.cpp)

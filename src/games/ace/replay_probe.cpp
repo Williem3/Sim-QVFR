@@ -30,7 +30,7 @@
 #include "../../quad/showcase.h"
 #include "replay_internal.h"
 #include "replay_shaders.h"
-#include "stereo_flag.h"
+#include "fingerprint_gate.h"
 
 extern "C" size_t simqvfr_slot_SetPipelineState(void);
 extern "C" size_t simqvfr_slot_CreateConstantBufferView(void);
@@ -1247,6 +1247,10 @@ HRESULT STDMETHODCALLTYPE resetHook(List* list, ID3D12CommandAllocator* allocato
     ReleaseSRWLockExclusive(&streamsLock);
     current = {list, s};
     s->begin(now_ticks());
+    if (!ace_fingerprints_open()) {
+        s->active = false;  // ACE's fingerprints not all OK (pending, or one failed): the hooks pass straight through
+        return hr;
+    }
     s->census = focus.frame.load(std::memory_order_relaxed) < censusUntil.load(std::memory_order_relaxed);
     if (probeMode == 3) {
         s->eyeState = eyeLive.state.load(std::memory_order_relaxed);
@@ -1583,6 +1587,8 @@ HRESULT STDMETHODCALLTYPE closeHook(List* list) {
     hookCycles.fetch_add(s->hookCycles, std::memory_order_relaxed);
     if (!s->eyePatches.empty())  // (whatever Close returned: the list's bindings name our copies)
         eye_record(list, *s);
+    if (!ace_fingerprints_open())
+        return hr;  // a fingerprint failed while this list was recorded: nothing of ours for it
     if (SUCCEEDED(hr) && probeMode == 3 && s->replayable(focus.settings.allTargets))
         sceneThisFrame.store(true, std::memory_order_relaxed);  // the track drawn (menus tonemap without a scene)
     if (probeMode == 3 && stockOn.load(std::memory_order_relaxed))
@@ -1718,7 +1724,8 @@ void STDMETHODCALLTYPE tableHook(List* l, UINT i, D3D12_GPU_DESCRIPTOR_HANDLE h)
         s->op(kTable);
         s->put(i);
         s->put(h);
-        if (i == 18) {  // ACE's scene root signature: space 45, the bindless uint buffers (tile lists)
+        if (i == 18 && ace_fingerprint_scene_root(s->gfxRoot)) {  // ACE's scene root signature (fingerprint.h): space 45,
+                                                                  // the bindless uint buffers (tile lists)
             s->bindlessUint = h;
             s->sceneRoot = s->gfxRoot;
             s->eyeDirty = true;
@@ -1976,6 +1983,11 @@ void STDMETHODCALLTYPE computeTableHook(List* l, UINT i, D3D12_GPU_DESCRIPTOR_HA
     computeTableOriginal(l, i, h);
 }
 void STDMETHODCALLTYPE dispatchHook(List* l, UINT x, UINT y, UINT z) {
+    // A pass the replays know by name: its root signature checked (pass_layout) before anything is captured or patched.
+    if (Stream* s = stream_of(l); s && s->psoKind && !ace_fingerprint_pass(s->psoKind, s->computeRoot)) {
+        dispatchOriginal(l, x, y, z);
+        return;
+    }
     if (Stream* s = stream_of(l); s && s->dispatchPsos.size() < 64)
         s->dispatchPsos.push_back(s->pso);
     if (Stream* s = stream_of(l); s && s->psoKind) {
@@ -2250,18 +2262,20 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT a, UINT b, UINT c, UINT d) {
         ++s->draws;
         census_draw(s, 0, a, b, false);
         note_sky_draw(s);
-        if (s->psoKind == 9 || s->psoKind == 10) {  // P1: tonemap, fxaa
+        // A pass the replays know by name: its root signature checked (pass_layout) before it is captured.
+        const bool fits = !s->psoKind || ace_fingerprint_pass(s->psoKind, s->gfxRoot);
+        if (fits && (s->psoKind == 9 || s->psoKind == 10)) {  // P1: tonemap, fxaa
             Stream::PostDraw& pd = s->psoKind == 9 ? s->tonemapDraw : s->fxaaDraw;
             pd = {s->pso, s->gfxRoot, {}, s->gfxCbvs[6], {}, s->lastRtv};
             std::memcpy(pd.tables, s->gfxTables, sizeof(pd.tables));
             std::memcpy(pd.consts, s->gfxConsts, sizeof(pd.consts));
             (s->psoKind == 9 ? s->hasTonemap : s->hasFxaa) = true;
         }
-        if (s->psoKind == 7) {
+        if (fits && s->psoKind == 7) {
             s->oitDraw = true;
             std::memcpy(s->oitTables, s->gfxTables, sizeof(s->oitTables));
         }
-        if (s->psoKind == 6) {
+        if (fits && s->psoKind == 6) {
             Stream::ShadowDraw sd{s->pso, s->gfxRoot, {}, s->gfxCbvs[5]};
             std::memcpy(sd.tables, s->gfxTables, sizeof(sd.tables));
             s->shadowDraws.push_back(sd);
@@ -2485,7 +2499,7 @@ namespace {
 }
 
 void replay_probe_early_sky() {
-    if (skyHooksEarly || !ace_known_build())
+    if (skyHooksEarly)
         return;
     // The loaded one, else only System32's (never a d3d12.dll planted beside the game or on the search path).
     HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
@@ -2516,8 +2530,10 @@ void replay_probe_early_sky() {
 bool replay_probe_start(ID3D12Device* d, int mode, ID3D12CommandQueue* queue, const ReplayFocusSettings& settings) {
     if (installed || !d)
         return installed;
-    if (!ace_known_build()) {  // ACE's root signatures are bound with one build's layouts
-        log_line("replay probe: not started (not a known ACE build, see \"ace build:\"): the game renders as it is");
+    // Nothing of ACE's is recorded or bound until its fingerprints are all OK (fingerprint_gate.h: the hooks pass
+    // straight through while it is pending or closed; "ace fingerprint:" lines).
+    if (ace_fingerprints_closed()) {
+        log_line("replay probe: not started (an ACE fingerprint failed, see \"ace fingerprint:\"): the game renders as it is");
         return false;
     }
     if (startPatched) {
@@ -2798,7 +2814,7 @@ ReplayFocusCompare replay_probe_focus_compare() {
 void replay_probe_frame_end() {
     if (!installed)
         return;
-    frames.fetch_add(1, std::memory_order_relaxed);
+    ace_fingerprints_frame_end(frames.fetch_add(1, std::memory_order_relaxed) + 1);
     if (probeMode == 3 && focus.settings.dlss && !focus_ngx::installed() && frames.load() % 90 == 0)
         focus_ngx::install();
     if (probeMode == 3) {
@@ -2920,8 +2936,8 @@ void replay_probe_frame_end() {
             const uint64_t before = eyeLive.state.load(std::memory_order_relaxed);
             uint64_t next = before;
             int why = 0;
-            if (held >= 0.995f || stockOn.load(std::memory_order_relaxed))  // (Stock: the launch size)
-                next = 0;
+            if (held >= 0.995f || stockOn.load(std::memory_order_relaxed) || !ace_fingerprints_open())
+                next = 0;  // (Stock: the launch size; no fingerprint gate open: ACE's lists as ACE made them)
             else if (!eyeLive.allowed.load(std::memory_order_relaxed))
                 next = 0, why = 1;
             else if (!eye_ready())

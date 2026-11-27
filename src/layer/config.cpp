@@ -9,6 +9,7 @@
 #include "engine/dlss_math.h"
 #include "probe/cpu_isolation.h"
 #include "engine/dlss_settings.h"
+#include "games/ace/fingerprint_gate.h"
 #include "games/game.h"
 #include "games/multi_view.h"
 #include "ini_put.h"
@@ -233,27 +234,32 @@ void load_experiment() {
              game->info()->name, mode);
         wcscpy_s(mode, L"off");
     }
-    // ACE's QVFR: the API path (state.h apiPath) unless the deprecated 4views path is asked for. It runs as mode=off
-    // underneath (ACE renders its own two eyes; nothing of views4's), with the replay keys defaulting on below.
+    // ACE's QVFR: the API path (state.h apiPath), whatever else the ini asks for. It runs as mode=off underneath (ACE
+    // renders its own two eyes; nothing of views4's), with the replay keys defaulting on below.
     {
         const bool ace = std::strcmp(game->info()->id, "ace") == 0;
         const bool qvfr = !baseline && !logOnly && parse_render_mode(mode) == IniRenderMode::Qvfr;
-        const bool legacy = GetPrivateProfileIntW(L"experiment", L"ace_legacy_views4", 0, ini.c_str()) != 0;
-        experiment.apiPath = ace && qvfr && !legacy;
+        experiment.apiPath = ace && qvfr;
+        // ACE's fingerprints of this build (games/ace/fingerprint.h), the first ones here: before ACE is given its eyes'
+        // sizes and before its single-pass stereo is written. One that fails: mode=off (the game as without Sim-QVFR).
+        if (experiment.apiPath) {
+            std::string why;
+            if (!ace_fingerprints_start(ini.c_str(), &why)) {
+                logf("experiment: ACE's QVFR off for this launch (fingerprint %s): running as mode=off (ini mode=%ls)",
+                     why.c_str(), mode);
+                experiment.apiPath = false;
+                experiment.aceFingerprintOff = true;
+                wcscpy_s(mode, L"off");
+            }
+        }
         experiment.ownQvfr = ownPath || experiment.apiPath;
         experiment.cpuSettings = !baseline && (!logOnly || ownPath);  // a baseline measures the game as it runs without us
         if (experiment.apiPath) {
-            log_line("experiment: ACE's QVFR: the API path (its own two eyes, the focus views replayed at the D3D12 level; "
-                     "ace_legacy_views4=1 for the old 4views path)");
+            log_line("experiment: ACE's QVFR: the API path (its own two eyes, the focus views replayed at the D3D12 level)");
             wcscpy_s(mode, L"off");
-        } else if (ace && qvfr) {
-            log_line("experiment: ACE's QVFR: the legacy 4views path (ace_legacy_views4=1); DEPRECATED, to be removed in a "
-                     "later release: the API path is the default");
         }
     }
     experiment.focusOnly = _wcsicmp(mode, L"focus_only") == 0;
-    experiment.doubleRender = _wcsicmp(mode, L"double_render") == 0;
-    experiment.views3 = _wcsicmp(mode, L"views3") == 0;
     experiment.views4 = parse_render_mode(mode) == IniRenderMode::Qvfr;
     wcscpy_s(experiment.mode, mode);
     experiment.views4ShowCopies = GetPrivateProfileIntW(L"experiment", L"views4_show_copies", 0, ini.c_str()) != 0;
@@ -511,8 +517,7 @@ void load_experiment() {
     // mode=off (baseline=1 too) ACE gets the runtime's own size, the resolution the user set before launch (the launcher
     // writes eye_scale for QVFR's fallback, so a baseline run got 30% of it, 2026-11-03).
     const int eyePercent = ini_int(ini.c_str(), kEyeScale);
-    const bool scaledMode = experiment.views4 || experiment.focusOnly || experiment.doubleRender ||
-                            experiment.views3;
+    const bool scaledMode = experiment.views4 || experiment.focusOnly;
     experiment.eyeScale = scaledMode ? eyePercent / 100.0 : 1.0;
     // baseline_eye_scale=N (measurement only, baseline=1): the game's own two views at N% of the runtime's eye size,
     // for a baseline the native size can't run (ACE at a Pimax's native size runs out of VRAM).

@@ -298,7 +298,7 @@ public:
         (void)ini;
         (void)mode;
     }
-    // xrCreateSession; `probed`: the engine probes started (probe.h).
+    // xrCreateSession; `probed`: [experiment] probes is on (the log-only probes and the D3D12 trace).
     virtual void session_created(bool probed) { (void)probed; }
     // xrCreateSession with a D3D11 binding: the game's device. Called when the layer composes D3D11 views, or when
     // observes_d3d11() asks for it (a game's log-only D3D11 probes, ATS).

@@ -96,40 +96,18 @@ bool writable(const void* p) {
 }  // namespace
 
 namespace {
-std::atomic<int> knownForTests{-1};
-}
+std::atomic<int> verifiedForTests{-1};
 
-void ace_known_build_for_tests(bool known) { knownForTests.store(known ? 1 : 0); }
+// The flag's registration as found in the running exe (found once: the image does not change).
+struct Found {
+    bool ok = false;
+    std::string why;  // when not
+    uint8_t* storage[2] = {};
+    ULONGLONG ms = 0;
+};
 
-bool ace_known_build() {
-    if (const int t = knownForTests.load(); t >= 0)
-        return t != 0;
-    static const bool known = [] {
-        if (games::current_game() != &ace::kGame) {
-            log_line("ace build: not AssettoCorsaEVO.exe: no API path");
-            return false;
-        }
-        const ULONGLONG t0 = GetTickCount64();
-        std::vector<wchar_t> path(32768);
-        const DWORD n = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
-        const std::string sha = n && n < path.size() ? sha256_file(path.data()) : std::string();
-        if (!games::supported_build(ace::kGame, sha)) {
-            logf("ace build: AssettoCorsaEVO.exe sha256=%s is not a known build (expected %s): no API path, the game "
-                 "renders as it is",
-                 sha.empty() ? "(unreadable)" : sha.c_str(), ace::kGame.builds[0]);
-            return false;
-        }
-        logf("ace build: AssettoCorsaEVO.exe verified (%llu ms)", GetTickCount64() - t0);
-        return true;
-    }();
-    return known;
-}
-
-bool ace_single_pass_stereo_on() {
-    if (!ace_known_build()) {
-        log_line("ace stereo: ACE's single-pass stereo NOT turned on (not a known build): no focus views on the API path");
-        return false;
-    }
+Found find_flag() {
+    Found f;
     const ULONGLONG t0 = GetTickCount64();
     auto* base = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
@@ -144,8 +122,9 @@ bool ace_single_pass_stereo_on() {
             rdata = r;
     }
     const auto refuse = [&](const char* why) {
-        logf("ace stereo: ACE's single-pass stereo NOT turned on (%s): no focus views on the API path", why);
-        return false;
+        f.why = why;
+        f.ms = GetTickCount64() - t0;
+        return f;
     };
     if (!text.lo || !rdata.lo)
         return refuse("the exe's sections were not found");
@@ -158,20 +137,84 @@ bool ace_single_pass_stereo_on() {
         return refuse("its registration was not found");
     if (flag.constructor != boolean.constructor)
         return refuse("it is not registered as a bool in this build");
+    int usable = 0;
+    for (int i = 0; i < 2; ++i)
+        if (flag.storage[i] && writable(flag.storage[i]) && *flag.storage[i] <= 1) {
+            f.storage[i] = flag.storage[i];
+            ++usable;
+        }
+    if (!usable)
+        return refuse("its value is not writable");
+    f.ok = true;
+    f.ms = GetTickCount64() - t0;
+    return f;
+}
+
+const Found& found() {
+    static const Found f = find_flag();
+    return f;
+}
+
+}  // namespace
+
+void ace_verified_build_for_tests(bool verified) { verifiedForTests.store(verified ? 1 : 0); }
+
+bool ace_verified_build(std::string* sha256) {
+    if (const int t = verifiedForTests.load(); t >= 0) {
+        if (sha256)
+            *sha256 = "(test)";
+        return t != 0;
+    }
+    static std::string sha;
+    static const bool verified = [] {
+        if (games::current_game() != &ace::kGame)
+            return false;
+        const ULONGLONG t0 = GetTickCount64();
+        std::vector<wchar_t> path(32768);
+        const DWORD n = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+        sha = n && n < path.size() ? sha256_file(path.data()) : std::string();
+        const bool v = games::supported_build(ace::kGame, sha);
+        logf("ace build: AssettoCorsaEVO.exe sha256=%s: %s (%llu ms)", sha.empty() ? "(unreadable)" : sha.c_str(),
+             v ? "verified build (one Sim-QVFR was tested on)"
+               : "unverified build (not one Sim-QVFR was tested on): the API path runs on its fingerprints",
+             GetTickCount64() - t0);
+        return v;
+    }();
+    if (sha256)
+        *sha256 = sha;
+    return verified;
+}
+
+bool ace_stereo_flag_found(std::string* why) {
+    const Found& f = found();
+    if (why)
+        *why = f.ok ? "single_pass_stereo found by its name, registered as a bool, its value writable" : f.why;
+    return f.ok;
+}
+
+bool ace_single_pass_stereo_on() {
+    const Found& f = found();
+    if (!f.ok) {
+        logf("ace stereo: ACE's single-pass stereo NOT turned on (%s): no focus views on the API path", f.why.c_str());
+        return false;
+    }
     int written = 0;
     bool was = false;
-    for (uint8_t* storage : flag.storage) {
+    for (uint8_t* storage : f.storage) {
         if (!storage || !writable(storage) || *storage > 1)
             continue;
-        if (storage == flag.storage[0])
+        if (storage == f.storage[0])
             was = *storage != 0;
         *storage = 1;
         ++written;
     }
-    if (!written)
-        return refuse("its value is not writable");
+    if (!written) {
+        log_line("ace stereo: ACE's single-pass stereo NOT turned on (its value is no longer writable): no focus views on "
+                 "the API path");
+        return false;
+    }
     logf("ace stereo: ACE's single-pass stereo turned on (was %s; %d value(s) written, found in %llu ms)",
-         was ? "already on" : "off", written, GetTickCount64() - t0);
+         was ? "already on" : "off", written, f.ms);
     return true;
 }
 

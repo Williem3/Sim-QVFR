@@ -7,7 +7,8 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
-#include "games/ace/stereo_flag.h"
+#include "games/ace/fingerprint.h"
+#include "games/ace/fingerprint_gate.h"
 #include "games/ace/replay_probe.h"
 #include "test_util.h"
 #include "xr.h"
@@ -64,9 +65,9 @@ int SIM_QVFR_TEST_MAIN() {
               "pipeline stream: an unknown subobject type ends the walk (nothing after it guessed)");
     }
     simqvfr::replay_probe_set_thresholds(4, 256.0f);
-    simqvfr::ace_known_build_for_tests(false);
-    check(!simqvfr::replay_probe_start(device.Get(), 1), "not a known ACE build: the probe is refused");
-    simqvfr::ace_known_build_for_tests(true);  // (this test exe is not ACE)
+    simqvfr::ace_fingerprints_reset_for_tests(false, simqvfr::ace_fp::kExe);  // a failed fingerprint (the exe)
+    check(!simqvfr::replay_probe_start(device.Get(), 1), "a failed ACE fingerprint: the probe is refused");
+    simqvfr::ace_fingerprints_open_for_tests();  // (this test exe is not ACE: its fingerprints as if all OK)
     check(simqvfr::replay_probe_start(device.Get(), 1), "probe installs");
 
     // A root signature with one root CBV and 4 root constants. Draws are recorded without a pipeline (nothing validates

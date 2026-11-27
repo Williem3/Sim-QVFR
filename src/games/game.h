@@ -123,6 +123,9 @@ struct GameInfo {
     // The launcher leaves the game's stdout and stderr alone (no openxr-loader.log in the run folder, no XR_LOADER_DEBUG):
     // a game whose own output there grows by tens of MB a launch (rF2). [launcher] capture_game_output=1 captures anyway.
     bool quietGameOutput = false;
+    // With anyBuild: whether QVFR runs on another build is decided at its start by the game's fingerprints (ACE:
+    // games/ace/fingerprint.h), not known before the launch: the launcher's note says so.
+    bool fingerprinted = false;
 };
 
 // The game's id as the ini and the launcher's maps hold it (ids are ASCII: widened char by char).

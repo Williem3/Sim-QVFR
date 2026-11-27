@@ -18,6 +18,7 @@
 #include "probe/cpp_exceptions.h"
 #include "probe/pix_capture.h"
 #include "games/ace/replay_probe.h"
+#include "games/ace/fingerprint_gate.h"
 #include "games/ace/stereo_flag.h"
 #include "probe/focus_ngx.h"
 #include "xr.h"
@@ -295,8 +296,17 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
     nativeQuad.foveated = foveatedAdded;
     game = &games::adapter_for(thisGame);
     load_experiment();
+    // ACE's fingerprints (games/ace/fingerprint_gate.h): one failed at the start, the game as without Sim-QVFR and a
+    // notice; otherwise ACE's root signatures read as it makes them, from before it makes its device.
+    if (experiment.aceFingerprintOff)
+        notice_unsupported_build();
+    if (std::strcmp(thisGame->id, "ace") == 0 && experiment.replayProbe) {
+        if (!experiment.apiPath)  // (the replay probes run on their own, a research mode: their fingerprints too)
+            ace_fingerprints_start(live.ini.c_str());
+        ace_fingerprints_early_hooks();
+    }
     // ACE's API path draws its focus views from ACE's single-pass stereo lists: on before ACE makes its renderer.
-    if (experiment.replayCompose && std::strcmp(thisGame->id, "ace") == 0)
+    if (experiment.replayCompose && std::strcmp(thisGame->id, "ace") == 0 && !ace_fingerprints_closed())
         ace_single_pass_stereo_on();
     if (experiment.logCppExceptions)
         cpp_exceptions_log_start();
@@ -407,12 +417,7 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
         start.ini = live.ini.c_str();
         if (!game->qvfr_start(start)) {
             experiment.views4 = false;  // no doubled eye width or rect rewrite without the engine side
-            notice_set(lang::tr(L"Sim-QVFR is off"),
-                       {lang::trf(L"This {game} build isn’t one Sim-QVFR supports, so the game runs as normal, "
-                                  L"without foveated rendering. The game has probably been updated.",
-                                  {{L"game", thisGame->name}}),
-                        lang::tr(L"Look for a Sim-QVFR release for the new build. The launcher’s Launch checks say the "
-                                 L"same before a launch.")});
+            notice_unsupported_build();
         }
     }
     Dispatch d;

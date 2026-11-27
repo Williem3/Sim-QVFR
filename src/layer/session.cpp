@@ -24,7 +24,6 @@
 #include "probe/hang_watch.h"
 #include "probe/pass_census.h"
 #include "games/ace/replay_probe.h"
-#include "probe/probe.h"
 #include "probe/vram_census.h"
 #include "quad/session_graphics.h"
 #include "xr.h"
@@ -149,10 +148,9 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
         }
         hang_watch_arm(experiment.hangWatchSeconds);
         log_async(true);  // while the session runs, the game's threads don't wait on the log's disk writes
-        game->session_created(experiment.probes && probe_start());
+        game->session_created(experiment.probes);
         if (!experiment.probes)
-            log_line(experiment.views3 ? "engine probes and D3D12 trace off (probes=0); views3 cannot report the view mode"
-                                       : "engine probes and D3D12 trace off (probes=0)");
+            log_line("log-only probes and D3D12 trace off (probes=0)");
         if (binding && binding->type == XR_TYPE_GRAPHICS_BINDING_D3D11_KHR) {
             ID3D11Device* device = reinterpret_cast<const XrGraphicsBindingD3D11KHR*>(binding)->device;
             d3d11_capture_start(device, experiment.d3d11CaptureFrame);
@@ -272,7 +270,6 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
     clock_shutdown();
     eye_off_session_ended();
     submit_trace_session_ended();
-    probe_stop();
     game->session_destroyed();
     dred_stop();
     d3d11_capture_stop();

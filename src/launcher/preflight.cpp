@@ -161,6 +161,16 @@ std::vector<Check> preflight_checks(const PreflightInput& in) {
                 trf(L"{exe} could not be read: {path}", {{L"exe", exe}, {L"path", in.gameExe}}));
             break;
         case BuildState::Unsupported: {
+            if (game.anyBuild && game.fingerprinted) {  // QVFR runs on it if its fingerprints match (ACE)
+                Check& c = add("build", CheckTone::Warn, trf(L"{game} build not tested yet", {{L"game", name}}),
+                               trf(L"Its {exe} is newer than this version of Sim-QVFR, or from a beta branch. Sim-QVFR "
+                                   L"checks the game when it starts: if the update changed what Sim-QVFR needs, it stays "
+                                   L"off and the game runs as normal, and the headset says so. Look for a Sim-QVFR update.",
+                                   {{L"exe", exe}}));
+                c.fix = CheckFix::OpenReleases;
+                c.fixLabel = tr(L"Check for an update");
+                break;
+            }
             if (game.anyBuild) {  // QVFR runs on it, from what OpenXR and Direct3D show
                 Check& c = add("build", CheckTone::Warn, trf(L"{game} build not tested yet", {{L"game", name}}),
                                trf(L"Its {exe} is newer than this version of Sim-QVFR, or from a beta branch. "
