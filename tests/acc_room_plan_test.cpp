@@ -203,6 +203,20 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
         const acc::FocusSizing up = plan({0.30, 3.0, 0.25, 0.20}, &cap);
         check(!up.withinCapacity, "a box past the launch's: made again (the twins grow)");
     }
+    {  // The glass's last-frame colour rule in the cut (2026-11-28: frosted focus glass below the launch periphery). The
+       // run's own values: ACC's View 3114 wide, its output 1557; at the cut's 100% (the launch periphery) the map gave
+       // 0.12492 -0.5 0.12492 0.5 and the glass was right; at any lower periphery the rule must stay that (the output
+       // doesn't shrink with the cut), where the cut's map took it to the cut's width (0.0627 at 50%).
+        const float src[4] = {0.249840f, -0.5f, 0.249840f, 0.5f};
+        float rule[4];
+        acc::cut_prev_screen_rule(src, 1557, 3114, rule);
+        const bool same = std::fabs(rule[0] - 0.12492f) < 1e-5f && rule[1] == -0.5f && std::fabs(rule[2] - 0.12492f) < 1e-5f &&
+                          rule[3] == 0.5f;
+        char line[200];
+        std::snprintf(line, sizeof(line), "the cut's last-frame colour rule: %.5f %.2f %.5f %.2f at every periphery (the "
+                      "launch periphery's, where the glass was right)", rule[0], rule[1], rule[2], rule[3]);
+        check(same, line);
+    }
     std::printf("%s\n", failures ? "RESULT: FAIL" : "RESULT: PASS");
     return failures ? 1 : 0;
 }

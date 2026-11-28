@@ -3646,6 +3646,14 @@ ID3D11Buffer* pair_params_cb(ID3D11Buffer* b) {
                 for (int k = 0; k < 4; ++k)
                     f[i + 4 + k] = src[i + 4 + k] < 0 ? -std::fabs(pairPrev[k]) : std::fabs(pairPrev[k]);
                 mapped = 4;
+            } else if (cutPhase && outputSize[0] > 0 && eyes[0].valid && eyes[0].eyeSize[0] > 0) {
+                // the cut: last frame's colour is ACC's DLSS output, at the output size whatever the cut (room_plan.h)
+                const float prev[4] = {src[i + 4], src[i + 5], src[i + 6], src[i + 7]};
+                float rule[4];
+                cut_prev_screen_rule(prev, outputSize[0], eyes[0].eyeSize[0], rule);
+                for (int k = 0; k < 4; ++k)
+                    f[i + 4 + k] = rule[k];
+                mapped = 4;
             } else {
                 for (size_t k = i + 4; k < i + 8; ++k) {
                     double m = 0;
