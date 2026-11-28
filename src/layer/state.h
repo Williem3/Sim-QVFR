@@ -440,6 +440,7 @@ struct OutputDensity {
     double wanting = 0;     // the most an eye wants this composition (views4_helmet_eye), taken by views4_output_density
     double wanted = 0;      // ... at the last composition; 0 none yet
     double cap = 1;         // output_density_cap: the runtime's largest image and [quad] output_density_max
+    double vramCap = 0;     // the scale the video memory left allows (output_vram_scale), 0 none: a lower cap
     uint32_t eyeW = 0, eyeH = 0;  // the chain's eye, pixels
     double logged = 0;      // the scale last logged
 };

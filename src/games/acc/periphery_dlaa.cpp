@@ -1,4 +1,5 @@
 #include "periphery_dlaa.h"
+#include "engine/d3d11_copy_guard.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -314,7 +315,7 @@ void capture_copy(ID3D11DeviceContext* c, CapturePoint& p, void* res, const char
         ID3D11Texture2D* s = nullptr;
         if (SUCCEEDED(dev->CreateTexture2D(&sd, nullptr, &s))) {
             simqvfr::context_hooks::Bypass bypass;
-            c->CopySubresourceRegion(s, 0, 0, 0, 0, t, 0, nullptr);
+            simqvfr::copy_region(c, s, 0, 0, 0, 0, t, 0, nullptr, "periphery_dlaa.cpp:317");
             p.textures.push_back({s, std::string(right ? "right-" : "left-") + what, d.Width, d.Height,
                                   static_cast<unsigned>(d.Format)});
         }

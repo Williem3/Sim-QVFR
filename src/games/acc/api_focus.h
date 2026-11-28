@@ -154,6 +154,11 @@ struct ApiFocusConfig {
     unsigned gateFirst = 300, gateEvery = 90, gateSamples = 8;
     bool gateImages = false;  // diagnostics: the gates save images to logs\captures (acc_api_gate_images; off: numbers only)
     unsigned gpuTimingEvery = 8;
+    // [experiment] acc_gpu_marks=1 (development): GPU progress marks (engine/gpu_marks.h) for the session's first 600
+    // frames and 300 after every new focus size; a stall or a removed device logs the draw the GPU stopped at.
+    bool gpuMarks = false;
+    // [experiment] acc_fixation (default 1): the focus boxes converge at ACC's depth where the eyes look (0: parallel)
+    bool fixation = true;
     bool gpuGame = false;  // diagnostics: ACC's own draws, dispatches and clears timed too, by size (acc_api_gpu_game)
     bool batch = true;        // step 8: the two-eye re-issues recorded and executed once per pass (acc_api_focus_batch)
     unsigned abFrames = 0;    // step 8 diagnostics: from frame 1200, the focus views' work off and on every this many frames
@@ -173,6 +178,9 @@ void api_focus_frame_end();
 // eye's frame; `tracked` false: no gaze sample (straight ahead, with the menu's offset).
 void api_focus_set_gaze(const float (&tan)[2][2], const bool (&valid)[2], bool tracked);
 void api_focus_stop();
+// The distance in metres to where the eyes look (ACC's scene depth at the left focus box's centre), smoothed; 0: none
+// (off, or no read yet). Any thread.
+double api_focus_fixation_m();
 
 // For tests.
 struct ApiFocusTotals {
@@ -180,9 +188,9 @@ struct ApiFocusTotals {
                        syntheses = 0, viewWrites = 0, gates = 0, gbufferGates = 0, twinTextures = 0, srvsSwapped = 0,
                        velocityReissued = 0, translucentReissued = 0, velocityGates = 0, censusRecords = 0,
                        censusWithRect = 0, eyeDrawsReissued = 0, eyeDispatchesReissued = 0, cbsRewritten = 0,
-                       lightGates = 0, screenRules = 0, fogTwins = 0, fogResamples = 0, dlaaRuns = 0, dlaaGates = 0, toneReissued = 0, toneCbsRewritten = 0, toneGates = 0, pastes = 0, maskDraws = 0, screenLights = 0, eyeMarches = 0, eyeLayoutViews = 0, traceDraws = 0, gazeSets = 0, boxMoves = 0, cutBufferKept = 0, cutRulesKept = 0, cutPairsMapped = 0;  // screenRules: screen-to-UV rules taken through the clip remap
+                       lightGates = 0, screenRules = 0, fogTwins = 0, fogResamples = 0, dlaaRuns = 0, dlaaGates = 0, toneReissued = 0, toneCbsRewritten = 0, toneGates = 0, pastes = 0, maskDraws = 0, screenLights = 0, eyeMarches = 0, eyeLayoutViews = 0, traceDraws = 0, gazeSets = 0, boxMoves = 0, cutBufferKept = 0, cutRulesKept = 0, cutPairsMapped = 0, roundPairsMapped = 0;  // screenRules: screen-to-UV rules taken through the clip remap
     int focusSize[2] = {0, 0};
-    unsigned long long focusRemakes = 0;  // the focus views made again at a new size (live changes, the HZB, the DLSS mode)
+    unsigned long long focusResizes = 0, focusRemakes = 0;  // the focus views made again at a new size (live changes, the HZB, the DLSS mode)
     double focusDensityLimited = 1;  // the shown focus size / the chosen one, the room limiting it (1: as chosen)
     double lastComposeSame[2] = {0, 0};  // the last compose gate's share of equal texels per eye (0-1)
     double lastDlaaBlockAgree[2] = {0, 0};  // the last DLAA gate's block-mean agreement per eye (0-1)
@@ -244,6 +252,10 @@ void api_focus_set_room_no_dlss(bool on);
 // Tests: a development switch flipped (1 the AO resample, 2 the reflections' resample, 3 the filter from the unfiltered
 // tracing image), as Ctrl+Alt+1 / 2 / 3 do in development builds.
 void api_focus_test_switch(int which);
+// Tests: `n` more gate frames, from the next frame on.
+void api_focus_test_more_gates(unsigned n);
+// Tests: everything made again at the next frame (as a new size past the twins would), at the same sizes.
+void api_focus_test_remake();
 // Tests: the next frame is a dump frame (development builds: Ctrl+Alt+D).
 void api_focus_test_dump();
 // Tests: the composed path switched on after the start (a QVFR launch sets it through the adapter).
@@ -251,6 +263,21 @@ void api_focus_test_set_composed(bool on);
 // Tests: eye `e`'s focus light grid as last made (2 uints a cell) and its sizes: focus cells x, y, depth slices, the focus
 // cells' shift, the eye's cells across, the eye's shift. False: none made.
 bool api_focus_test_grid(int e, std::vector<uint32_t>& values, uint32_t (&dims)[6]);
+// Tests: the value map built for this geometry (a pass after the eye's DLSS, outside the cut: the eyes `eyeW` x `eyeH`,
+// the right one at `eyeX1`, in targets `bufferW` x `bufferH`; the focus views `focusW` x `focusH` in their twins) and
+// the eye float2 (x, y) taken through it as a cb rewrite does; false: either value left as the eye's.
+// `cut`: the cut instead (the eyes ACC's Views, `focusW` x `focusH` the cut's size in the same targets).
+struct ApiFocusTestGeometry {
+    int eyeW = 0, eyeH = 0, eyeX1 = 0, bufferW = 0, bufferH = 0, focusW = 0, focusH = 0;
+    bool cut = false;
+};
+bool api_focus_test_map_float2(const ApiFocusTestGeometry& g, float x, float y, float& ox, float& oy);
+// Tests: the map api_focus_test_map_float2 last built (eye value -> focus value; pixel counts; values standing for two).
+struct ApiFocusTestMap {
+    std::vector<std::pair<double, double>> entries, pixels;
+    std::vector<double> ambiguous;
+};
+const ApiFocusTestMap& api_focus_test_last_map();
 // The atlas's cell: every view's region fits one (GameAdapter::qvfr_target_sizes).
 void api_focus_cell(int (&cell)[2]);
 // This frame's record for the layer's composition (Views4Frame: tangents left, right, up, down; the focus views
