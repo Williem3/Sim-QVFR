@@ -1296,6 +1296,9 @@ int SIM_QVFR_TEST_MAIN() {
                   std::fabs(lastUv[3][2] - 78 / aw) < 1e-5f && std::fabs(lastUv[3][3] - 60 / ah) < 1e-5f &&
                   std::fabs(lastUv[1][0] - 192 / aw) < 1e-5f && std::fabs(lastUv[1][2] - 192 / aw) < 1e-5f,
               what);
+        std::snprintf(what, sizeof(what), "the focus views made at their size once, not again every frame (%llu remakes over "
+                      "the composed frames)", t1.focusRemakes - t.focusRemakes);
+        check(t1.focusRemakes - t.focusRemakes <= 2, what);
         {  // the focus view's light grid: each focus cell holds the eye cell under its centre (from the record's box)
             std::vector<uint32_t> values;
             uint32_t dims[6] = {};
