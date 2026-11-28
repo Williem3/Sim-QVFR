@@ -382,7 +382,7 @@ float2 ps(float4 pos : SV_Position) : SV_Target {
 }
 )";
 
-// The glow's highlight knee (DlssRun::glowMethod 1): each texel's brightest channel above the knee (extra.x) compressed
+// The lights' glow's highlight knee (DlssRun::kneeLevel): each texel's brightest channel above the knee (extra.x) compressed
 // (extra.z 0: before DLSS) or expanded back (1: after it), log-like with strength extra.y (1: K (1 + ln(m / K))), its
 // hue kept. Below the knee nothing changes, so DLSS sees the scene at its own exposure and only the lights squeezed.
 inline constexpr char kKneeShader[] = R"(
@@ -404,7 +404,7 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
 }
 )";
 
-// The glow trail's mask (DlssRun::glowMethod 2, and the trail's measure): 1 on a texel of the world (no object slot)
+// The glow cycle's mask (DlssRun::glowTrailCycle, for its measure): 1 on a texel of the world (no object slot)
 // that another car covered in the frame before, near where its vector says it was (extra.x texels about it), and not a
 // light (its brightest channel under extra.y); the car coverage now beside it (for the next frame). extra.z: the frame
 // before's coverage is there. origin.xy: the view's top-left in the slots' texture; js.zw the view's size. MS: the
@@ -459,7 +459,8 @@ Out ps(float4 pos : SV_Position) {
 // eight words at extra.x bytes. On the mask's texels (road another car uncovered): [0] texels, [1] where the final is no
 // light (its brightest channel under extra.y) the error (|final - drawn| over |drawn| + 0.1, at most 4) x 256, [2] where
 // it is a light the view didn't draw there (a lamp's smear). On other cars' texels (the coverage now, t3), no lights:
-// [3] texels, [4] their error x 256 (ghosting on the cars themselves).
+// [3] texels, [4] their error x 256 (ghosting on the cars themselves). extra.z > 0 (the eyes): the bloom, every texel's
+// brightest channel above extra.z (at most 1,000 over), x 4, summed into u1's words 2 (as drawn) and 3 (the output).
 inline constexpr char kTrailMeasureShader[] = R"(
 cbuffer C : register(b0) {
     row_major float4x4 R, R2;
@@ -470,15 +471,24 @@ Texture2D<float4> drawnIn : register(t1);
 Texture2D<float4> finalIn : register(t2);
 Texture2D<float> coverIn : register(t3);
 RWByteAddressBuffer sums : register(u0);
+RWByteAddressBuffer meter : register(u1);
 void ps(float4 pos : SV_Position) {
     int3 p = int3(pos.xy, 0);
+    float3 a = drawnIn.Load(p).rgb, b = finalIn.Load(p).rgb;
+    uint was;
+    if (extra.z > 0) {
+        float da = max(a.r, max(a.g, a.b)) - extra.z, db = max(b.r, max(b.g, b.b)) - extra.z;
+        if (da > 0)
+            meter.InterlockedAdd(8, (uint)(min(da, 1000) * 4), was);
+        if (db > 0)
+            meter.InterlockedAdd(12, (uint)(min(db, 1000) * 4), was);
+    }
     bool road = maskIn.Load(p) >= 0.5, car = coverIn.Load(p) >= 0.5;
     if (!road && !car)
         return;
-    float3 a = drawnIn.Load(p).rgb, b = finalIn.Load(p).rgb;
     bool light = max(b.r, max(b.g, b.b)) >= extra.y;
     float e = min(length(b - a) / (length(a) + 0.1), 4);
-    uint base = (uint)extra.x, was;
+    uint base = (uint)extra.x;
     if (road) {
         sums.InterlockedAdd(base, 1, was);
         if (light)
@@ -492,8 +502,9 @@ void ps(float4 pos : SV_Position) {
 }
 )";
 
-// The glow study's meter: every extra.x-th texel of the view as drawn (each way), its log2 luminance (+24, x 64, 0..48)
-// and a count summed into two words: the scene's brightness for the adaptive glow.
+// The lights' glow's meter: every extra.x-th texel of the view as drawn (each way), but those brighter than the knee
+// (extra.y: the lights, so a car's headlights passing don't move it), its log2 luminance (+24, x 64, 0..48) and a count
+// summed into two words: the scene's brightness for Low / High.
 inline constexpr char kSceneMeterShader[] = R"(
 cbuffer C : register(b0) {
     row_major float4x4 R, R2;
@@ -504,6 +515,8 @@ RWByteAddressBuffer sums : register(u0);
 void ps(float4 pos : SV_Position) {
     int step = max(1, (int)extra.x);
     float3 c = drawnIn.Load(int3(int2(pos.xy) * step + step / 2, 0)).rgb;
+    if (extra.y > 0 && max(c.r, max(c.g, c.b)) > extra.y)
+        return;
     float l = dot(max(c, 0), float3(0.2126, 0.7152, 0.0722));
     float v = clamp(log2(max(l, 1e-7)) + 24, 0, 48);
     uint was;

@@ -89,7 +89,7 @@ struct Slot {  // a view: eye 0, eye 1, focus 0, focus 1; focus 0 and 1 over a b
     DXGI_FORMAT hlFormat = DXGI_FORMAT_UNKNOWN;
     ID3D11Texture2D* hlFor = nullptr;  // the output hlOutputSrv views (raw, compared only)
     bool hlRefused = false;
-    // The glow trail's study (DlssRun::glowMethod, glowTrailCycle; ensure_glow_study): the view as drawn (w x h), the
+    // The lights' glow (DlssRun::lightGlow, glowTrailCycle; ensure_glow_study): the view as drawn (w x h), the
     // knee's input (w x h) and output (ow x oh), the mask (w x h, R8) and the car coverage, now and the frame before.
     ComPtr<ID3D11Texture2D> gtDrawn, gtKneeIn, gtKneeOut, gtMask, gtCover[2];
     ComPtr<ID3D11ShaderResourceView> gtDrawnSrv, gtOutputSrv, gtKneeOutSrv, gtMaskSrv, gtCoverSrv[2];
@@ -165,6 +165,13 @@ struct State {
     double gtWindowLogMean = 0, gtWindowScale = 0, gtWindowKnee = 0;
     unsigned long long gtWindowFrames = 0;
     double gtReadLogMean[3] = {}, gtReadScale[3] = {}, gtReadKnee[3] = {};
+    // The bloom measure (the eyes' light above highlightFloor, per frame through the meter's words 2, 3): the drawn
+    // light kept after the upscaler (output / drawn) and its frame-to-frame change (over its mean), summed per window.
+    double gtWindowBloomDrawn = 0, gtWindowBloomFinal = 0, gtWindowBloomChange = 0, gtLastBloomFinal = -1;
+    unsigned long long gtWindowBloomFrames = 0;
+    double gtReadBloomKept[3] = {}, gtReadBloomChange[3] = {};
+    double gtStepBloomKept[5] = {}, gtStepBloomChange[5] = {};
+    unsigned long long gtStepBloomWindows[5] = {};
     unsigned long long gtStepCar[5] = {}, gtStepCarError[5] = {}, gtStepWindows[5] = {};
     double gtStepLogMean[5] = {};
     // The vectors with our single-sample depth copy beside multisample object slots; the copy's and the measurement's.
@@ -328,9 +335,10 @@ bool initialize(ID3D11DeviceContext* context) {
             "its own; floor %.2f, ratio %.2f, strength %.2f)",
             d.cfg.highlightFloor, d.cfg.highlightRatio, d.cfg.highlightStrength);
     else
-        say("the lights' glow: %d%% (DLSS's exposure x%.4f; low x%.4f, high x%.4f)", d.cfg.lightGlow,
-            dlss_light_glow_scale(d.cfg.lightGlow, d.cfg.glowScaleLow, d.cfg.glowScaleHigh), d.cfg.glowScaleLow,
-            d.cfg.glowScaleHigh);
+        say("the lights' glow: %d%% (at night DLSS's exposure x%.4f and the knee; low x%.4f, high x%.4f; night at a "
+            "brightness of %.4f or less, none from %.4f; the knee %.2f or %.0f times the brightness)",
+            d.cfg.lightGlow, dlss_light_glow_scale(d.cfg.lightGlow, d.cfg.glowScaleLow, d.cfg.glowScaleHigh),
+            d.cfg.glowScaleLow, d.cfg.glowScaleHigh, d.cfg.adaptNight, d.cfg.adaptDay, d.cfg.kneeLevel, d.cfg.kneeRelative);
     const D3D_SHADER_MACRO bothMs[] = {{"MS", "1"}, {"DEPTH_MS", "1"}, {nullptr, nullptr}};
     const auto psBoth = compile(kVectorsShader, "ps", "ps_5_0", bothMs);
     const auto copyMs = compile(kDepthCopyShader, "ps", "ps_5_0", ms);
@@ -904,77 +912,54 @@ bool keep_highlights(ID3D11DeviceContext* context, Slot& s, ID3D11Resource* reso
     return true;
 }
 
-// ---- The glow trail's study (DlssRun::glowMethod, glowTrailCycle, glowTrailSteps) ----
+// ---- The lights' glow at Low / High (DlssRun::lightGlow) and its study (glowTrailCycle) ----
 
-// What this frame's views go through: DLSS's exposure scale, the method (0 the exposure alone, 1 the knee, 2 the bias
-// mask), the knee, whether other cars' motion goes into the vectors, the cycle's step (-1: no cycle) and whether the
-// scene's brightness chose them (the adaptive glow, glowMethod 3).
+// What this frame's views go through: DLSS's exposure scale, the knee (method 1) or none (0), the cycle's step (-1: no
+// cycle), and whether the meter runs (Low / High: the scene's brightness decides).
 struct GlowStep {
     double scale = 1;
     int method = 0;
-    double knee = 1;
-    bool objects = true;
+    double knee = 1e6;
     int step = -1;
-    bool adaptive = false;
+    bool meter = false;
 };
-constexpr const char* kGlowStepNames5[5] = {"High as released", "Off", "the knee", "High + bias mask",
-                                            "High without other cars' motion"};
-constexpr const char* kGlowStepNames3[3] = {"A: OFF", "B: KNEE", "C: ADAPTIVE"};
-int glow_steps() { return d.cfg.glowTrailSteps == 5 ? 5 : 3; }
-const char* glow_step_name(int k) {
-    return k < 0 ? "as set" : glow_steps() == 5 ? kGlowStepNames5[k % 5] : kGlowStepNames3[k % 3];
-}
+constexpr const char* kGlowStepNames[2] = {"A: OFF", "B: HIGH"};
+const char* glow_step_name(int k) { return k < 0 ? "as set" : kGlowStepNames[k % 2]; }
 
-// The adaptive glow (glowMethod 3, the cycle's C): from the scene's brightness (the meter's smoothed mean luminance of
-// the eyes as drawn), DLSS's exposure lowered fully at or under adaptNight (adaptExposure), not at all at or over
-// adaptDay (log-linear between), and the knee at kneeRelative times the mean (above the scene's own surfaces: the
-// lights alone squeezed). Before the meter's first reading: as Off.
-void adaptive_glow(GlowStep& g) {
-    g.adaptive = true;
-    g.method = 1;
-    if (!d.gtMeterHave) {
-        g.scale = 1;
-        g.knee = 1e6;
+// Low / High (DlssRun::lightGlow 50 / 100): from the scene's brightness (the meter: the eyes' mean luminance as drawn,
+// lights left out, smoothed over ~2 s), DLSS's exposure lowered to the night's scale (glowScaleLow / glowScaleHigh) at
+// adaptNight or darker, not at all from adaptDay (log-linear between), with the knee at kneeLevel or kneeRelative times
+// the brightness, whichever is higher (above the scene's own surfaces: only the lights squeezed). In daylight nothing:
+// as Off. Before the meter's first reading: as Off.
+void adaptive_glow(GlowStep& g, double night) {
+    g.meter = true;
+    if (!d.gtMeterHave)
         return;
-    }
     const double lm = d.gtLogMean, ln = std::log2((std::max)(1e-6, d.cfg.adaptNight)),
                  ld = std::log2((std::max)(d.cfg.adaptNight * 1.01, d.cfg.adaptDay));
     const double t = std::clamp((lm - ln) / (ld - ln), 0.0, 1.0);  // 0 night, 1 day
-    g.scale = std::exp2((1 - t) * std::log2(std::clamp(d.cfg.adaptExposure, 1e-4, 1.0)));
-    g.knee = (std::max)(0.01, d.cfg.kneeRelative * std::exp2(lm));
+    g.knee = (std::max)(d.cfg.kneeLevel, d.cfg.kneeRelative * std::exp2(lm));
+    if (t >= 1)
+        return;  // daylight: as Off (the meter still runs)
+    g.method = 1;
+    g.scale = std::exp2((1 - t) * std::log2(std::clamp(night, 1e-4, 1.0)));
 }
 
-// Frames the cycle has counted (glowTrailCycle): only those a view went through the study (on track, not the menus).
+// The cycle (glowTrailCycle > 0, a test): its frames counted only while views go through the glow (on track), A Off
+// and B High as it ships in turn, whatever light_glow says.
 GlowStep glow_step() {
     GlowStep g;
-    g.knee = d.cfg.kneeLevel;
+    int glow = d.cfg.lightGlow;
     if (d.cfg.glowTrailCycle > 0) {
-        const int n = glow_steps();
-        g.step = static_cast<int>((d.gtStudyFrames / static_cast<unsigned long long>(d.cfg.glowTrailCycle)) % n);
-        if (n == 5) {
-            g.scale = g.step == 1 ? 1 : g.step == 2 ? d.cfg.kneeExposure : d.cfg.glowScaleHigh;
-            g.method = g.step == 2 ? 1 : g.step == 3 ? 2 : 0;
-            g.objects = g.step != 4;
-        } else if (g.step == 1) {  // B: the knee at a fixed level and exposure
-            g.scale = d.cfg.kneeExposure;
-            g.method = 1;
-        } else if (g.step == 2) {  // C: the adaptive glow
-            adaptive_glow(g);
-        }
-        return g;
+        g.step = static_cast<int>((d.gtStudyFrames / static_cast<unsigned long long>(d.cfg.glowTrailCycle)) % 2);
+        glow = g.step == 0 ? 0 : 100;
+        g.meter = true;  // both steps (A's brightness logged too)
     }
-    g.scale = dlss_light_glow_scale(d.cfg.lightGlow, d.cfg.glowScaleLow, d.cfg.glowScaleHigh);
-    if (g.scale == 1)
-        return g;  // Off, or Bright lights
-    if (d.cfg.glowMethod == 3) {
-        adaptive_glow(g);
-        return g;
-    }
-    g.method = d.cfg.glowMethod == 1 || d.cfg.glowMethod == 2 ? d.cfg.glowMethod : 0;
-    if (g.method == 1) {
-        g.scale = d.cfg.kneeExposure;
-        g.knee = d.cfg.lightGlow >= 100 ? d.cfg.kneeLevel : 4 * d.cfg.kneeLevel;  // Low: a higher knee
-    }
+    const double night = dlss_light_glow_scale(glow, d.cfg.glowScaleLow, d.cfg.glowScaleHigh);
+    if (night != 1)
+        adaptive_glow(g, night);
+    else if (g.meter && d.gtMeterHave)
+        g.knee = (std::max)(d.cfg.kneeLevel, d.cfg.kneeRelative * std::exp2(d.gtLogMean));  // the meter's (A)
     return g;
 }
 
@@ -1011,13 +996,11 @@ bool glow_study_ready() {
         return k;
     };
     ok = ok && raw(sizeof(uint32_t) * kGtWords * 4, d.gtSums, d.gtSumsUav, d.gtSumsRead, 3) &&
-         raw(8, d.gtMeter, d.gtMeterUav, d.gtMeterRead, kGtMeterReads);
+         raw(16, d.gtMeter, d.gtMeterUav, d.gtMeterRead, kGtMeterReads);
     d.gtShadersOk = ok;
-    say(ok ? "glow trail study: on (%s)" : "glow trail study: its shaders or buffers couldn't be made (%s): as released",
-        d.cfg.glowTrailCycle > 0 ? "the cycle"
-        : d.cfg.glowMethod == 1  ? "the knee"
-        : d.cfg.glowMethod == 3  ? "the adaptive glow"
-                                 : "the bias mask");
+    say(ok ? "the lights' glow: its meter and knee on%s"
+           : "the lights' glow: its meter's or knee's shaders or buffers couldn't be made%s: as Off",
+        d.cfg.glowTrailCycle > 0 ? " (the A/B cycle)" : "");
     if (ok) {
         ComPtr<ID3D11DeviceContext> context;
         d.device->GetImmediateContext(&context);
@@ -1063,7 +1046,8 @@ bool ensure_glow_study(Slot& s, unsigned w, unsigned h, unsigned ow, unsigned oh
 // extra = e0..e2 and the view's top-left and size.
 void glow_pass(ID3D11DeviceContext* context, ID3D11PixelShader* ps, UINT nRtv, ID3D11RenderTargetView* const* rtvs,
                UINT nSrv, ID3D11ShaderResourceView* const* srvs, float e0, float e1, float e2, unsigned x, unsigned y,
-               unsigned w, unsigned h, ID3D11UnorderedAccessView* uav = nullptr) {
+               unsigned w, unsigned h, ID3D11UnorderedAccessView* uav = nullptr,
+               ID3D11UnorderedAccessView* uav2 = nullptr) {
     Constants c{};
     c.js[2] = static_cast<float>(w);
     c.js[3] = static_cast<float>(h);
@@ -1080,8 +1064,8 @@ void glow_pass(ID3D11DeviceContext* context, ID3D11PixelShader* ps, UINT nRtv, I
     if (nRtv) {
         context->OMSetRenderTargets(nRtv, rtvs, nullptr);
     } else {
-        ID3D11UnorderedAccessView* u = uav ? uav : d.gtSumsUav.Get();
-        context->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, 1, &u, nullptr);
+        ID3D11UnorderedAccessView* u[2] = {uav ? uav : d.gtSumsUav.Get(), uav2};
+        context->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, uav2 ? 2 : 1, u, nullptr);
     }
     context->PSSetShaderResources(0, nSrv, srvs);
     draw_triangle(context, ps, w, h);
@@ -1098,37 +1082,28 @@ std::wstring gtLabelTitle, gtLabelLine;
 void glow_label(int step) {
     if (step < 0)
         return;
-    wchar_t title[64], line[160];
-    if (glow_steps() == 3) {
-        static const wchar_t* const titles[3] = {L"A: OFF", L"B: KNEE", L"C: ADAPTIVE"};
-        std::swprintf(title, std::size(title), L"%ls", titles[step % 3]);
-        if (step % 3 == 0)
-            std::swprintf(line, std::size(line), L"DLSS as without the light glow, %d s", d.cfg.glowTrailCycle / 90);
-        else if (step % 3 == 1)
-            std::swprintf(line, std::size(line), L"Knee %.1f, DLSS exposure x%.3f, %d s", d.cfg.kneeLevel,
-                          d.cfg.kneeExposure, d.cfg.glowTrailCycle / 90);
-        else
-            std::swprintf(line, std::size(line), L"Exposure and knee from the scene's brightness, %d s",
-                          d.cfg.glowTrailCycle / 90);
-    } else {
-        std::swprintf(title, std::size(title), L"Step %d", step + 1);
-        std::swprintf(line, std::size(line), L"%hs", kGlowStepNames5[step % 5]);
-    }
+    wchar_t line[160];
+    if (step % 2 == 0)
+        std::swprintf(line, std::size(line), L"Light glow Off, %d s", d.cfg.glowTrailCycle / 90);
+    else
+        std::swprintf(line, std::size(line), L"Light glow High as it would ship (at night DLSS x%.3f, knee %.1f), %d s",
+                      d.cfg.glowScaleHigh, d.cfg.kneeLevel, d.cfg.glowTrailCycle / 90);
     std::lock_guard guard(gtLabelMutex);
     ++gtLabelSeq;
-    gtLabelTitle = title;
+    gtLabelTitle = step % 2 == 0 ? L"A: OFF" : L"B: HIGH";
     gtLabelLine = line;
 }
 
-// After every frame a view went through the study (dlss_frame_end): the meter's sums of three frames before read (the
-// scene's brightness, smoothed); the cycle's frame counted; every 90 counted frames the measure's sums copied out and
-// cleared, those of two windows before read and logged, their step's totals kept; at each step's change the headset's
-// label, and after a whole cycle the session's table so far.
+// After every frame a view went through the glow (dlss_frame_end): the meter's sums of three frames before read (the
+// scene's brightness, smoothed over ~2 s of the frames' own time; under the cycle the eyes' bloom, drawn and kept); the
+// cycle's frame counted; every 90 counted frames the measure's sums copied out and cleared, those of two windows
+// before read and logged, their step's totals kept; at each step's change the headset's label, and after a whole
+// cycle the session's table so far.
 void glow_study_frame_end(ID3D11DeviceContext* context) {
     if (!d.gtShadersOk || !d.gtSums || !d.gtFrameRan)
         return;
     d.gtFrameRan = false;
-    {  // the meter (the eyes as drawn this frame; read three frames on, without waiting)
+    {  // the meter (this frame's; read three frames on, without waiting)
         const unsigned at = d.gtMeterAt % kGtMeterReads;
         context->CopyResource(d.gtMeterRead[at].Get(), d.gtMeter.Get());
         d.gtMeterPending[at] = true;
@@ -1139,53 +1114,73 @@ void glow_study_frame_end(ID3D11DeviceContext* context) {
         D3D11_MAPPED_SUBRESOURCE m;
         if (d.gtMeterPending[old] &&
             SUCCEEDED(context->Map(d.gtMeterRead[old].Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m))) {
-            uint32_t w[2];
+            uint32_t w[4];
             std::memcpy(w, m.pData, sizeof(w));
             context->Unmap(d.gtMeterRead[old].Get(), 0);
             d.gtMeterPending[old] = false;
             if (w[1]) {
-                const double lm = w[0] / 64.0 / w[1] - 24;  // the mean of log2 luminance
-                d.gtLogMean = d.gtMeterHave ? d.gtLogMean + 0.05 * (lm - d.gtLogMean) : lm;
+                const double lm = w[0] / 64.0 / w[1] - 24;  // the mean of log2 luminance (lights left out)
+                const double a = std::clamp(d.frameMs / 2000.0, 0.002, 0.25);  // ~2 s
+                d.gtLogMean = d.gtMeterHave ? d.gtLogMean + a * (lm - d.gtLogMean) : lm;
                 d.gtMeterHave = true;
+            }
+            if (d.cfg.glowTrailCycle > 0 && w[2]) {  // the bloom: the eyes' light above the floor, drawn and output
+                const double drawn = w[2] / 4.0, kept = w[3] / 4.0;
+                d.gtWindowBloomDrawn += drawn;
+                d.gtWindowBloomFinal += kept;
+                if (d.gtLastBloomFinal >= 0)
+                    d.gtWindowBloomChange += std::abs(kept - d.gtLastBloomFinal);
+                d.gtLastBloomFinal = kept;
+                ++d.gtWindowBloomFrames;
             }
         }
     }
-    const int step = glow_step().step;
-    {  // what this frame ran with, for the window's line (the scene's brightness; C's choice)
-        const GlowStep g = glow_step();
-        d.gtWindowLogMean += d.gtMeterHave ? d.gtLogMean : 0;
-        d.gtWindowScale += std::log2(g.scale);
-        d.gtWindowKnee += g.method == 1 ? std::log2(g.knee) : 0;
-        ++d.gtWindowFrames;
-        if (step >= 0 && d.gtWindowFrames == 1)
-            d.gtWindowStep = step;
-    }
+    const GlowStep g = glow_step();
+    const int step = g.step;
+    d.gtWindowLogMean += d.gtMeterHave ? d.gtLogMean : 0;
+    d.gtWindowScale += std::log2(g.scale);
+    d.gtWindowKnee += std::log2((std::min)(g.knee, 1e6));
+    ++d.gtWindowFrames;
+    if (step >= 0 && d.gtWindowFrames == 1)
+        d.gtWindowStep = step;
     ++d.gtStudyFrames;
-    if (d.cfg.glowTrailCycle > 0) {
+    if (d.cfg.glowTrailCycle <= 0) {
+        if (d.gtStudyFrames % 900 == 0) {  // Low / High without the cycle: what the meter chose, now and then
+            say("the lights' glow: brightness %.4f, DLSS exposure x%.4f%s, knee %.2f", std::exp2(d.gtWindowLogMean / d.gtWindowFrames),
+                std::exp2(d.gtWindowScale / d.gtWindowFrames), g.method ? "" : " (daylight: as Off)",
+                std::exp2(d.gtWindowKnee / d.gtWindowFrames));
+            d.gtWindowLogMean = d.gtWindowScale = d.gtWindowKnee = 0;
+            d.gtWindowFrames = 0;
+        }
+        return;
+    }
+    {
         const int next = glow_step().step;  // the next frame's
         if (next != d.gtLastStep) {
             say("glow trail: study frame %llu (frame %llu): step %d, %s", d.gtStudyFrames, d.frame, next,
                 glow_step_name(next));
             glow_label(next);
-            const int n = glow_steps();
             if (d.gtLastStep >= 0 && next == 0) {  // a whole cycle behind: the table so far
-                for (int k = 0; k < n; ++k) {
+                for (int k = 0; k < 2; ++k) {
                     const unsigned long long road = d.gtStepTexels[k] - (std::min)(d.gtStepTexels[k], d.gtStepOff[k]);
-                    say("glow trail so far: %-32s %llu view-frames, road uncovered %.1f texels a view, error %.3f, "
-                        "%.2f%% a lamp's smear; cars %.0f texels a view, error %.3f; brightness %.4f",
+                    const double windows = static_cast<double>((std::max)(1ull, d.gtStepBloomWindows[k]));
+                    say("glow trail so far: %-8s %llu view-frames, road uncovered %.1f texels a view, error %.3f, %.2f%% a "
+                        "lamp's smear; cars %.0f texels a view, error %.3f; bloom kept %.0f%%, frame to frame %.1f%%; "
+                        "brightness %.4f",
                         glow_step_name(k), d.gtStepViews[k],
                         d.gtStepViews[k] ? static_cast<double>(d.gtStepTexels[k]) / d.gtStepViews[k] : 0.0,
                         road ? d.gtStepError[k] / 256.0 / road : 0.0,
                         d.gtStepTexels[k] ? 100.0 * d.gtStepOff[k] / d.gtStepTexels[k] : 0.0,
                         d.gtStepViews[k] ? static_cast<double>(d.gtStepCar[k]) / d.gtStepViews[k] : 0.0,
                         d.gtStepCar[k] ? d.gtStepCarError[k] / 256.0 / d.gtStepCar[k] : 0.0,
+                        100 * d.gtStepBloomKept[k] / windows, 100 * d.gtStepBloomChange[k] / windows,
                         d.gtStepWindows[k] ? std::exp2(d.gtStepLogMean[k] / d.gtStepWindows[k]) : 0.0);
                 }
             }
             d.gtLastStep = next;
         }
     }
-    if (d.gtStudyFrames % 90 != 0 || d.cfg.glowTrailCycle <= 0)
+    if (d.gtStudyFrames % 90 != 0)
         return;
     const unsigned at = d.gtWindow % 3;
     context->CopyResource(d.gtSumsRead[at].Get(), d.gtSums.Get());
@@ -1196,8 +1191,16 @@ void glow_study_frame_end(ID3D11DeviceContext* context) {
     d.gtReadLogMean[at] = d.gtWindowLogMean / frames;
     d.gtReadScale[at] = std::exp2(d.gtWindowScale / frames);
     d.gtReadKnee[at] = std::exp2(d.gtWindowKnee / frames);
+    // The bloom: the light kept over the light drawn; its frame-to-frame change over its mean (the window's frames).
+    d.gtReadBloomKept[at] = d.gtWindowBloomDrawn > 0 ? d.gtWindowBloomFinal / d.gtWindowBloomDrawn : 0;
+    d.gtReadBloomChange[at] = d.gtWindowBloomFinal > 0 && d.gtWindowBloomFrames > 1
+                                  ? d.gtWindowBloomChange / (d.gtWindowBloomFrames - 1) /
+                                        (d.gtWindowBloomFinal / d.gtWindowBloomFrames)
+                                  : 0;
     d.gtWindowLogMean = d.gtWindowScale = d.gtWindowKnee = 0;
     d.gtWindowFrames = 0;
+    d.gtWindowBloomDrawn = d.gtWindowBloomFinal = d.gtWindowBloomChange = 0;
+    d.gtWindowBloomFrames = 0;
     const UINT zero[4] = {};
     context->ClearUnorderedAccessViewUint(d.gtSumsUav.Get(), zero);
     d.gtWindowViews = 0;
@@ -1226,11 +1229,12 @@ void glow_study_frame_end(ID3D11DeviceContext* context) {
     };
     const auto car_error = [&](int v) { return car[v] ? carError[v] / 256.0 / car[v] : 0.0; };
     say("glow trail: %s: eyes road %llu uncovered texels, error %.3f, %.2f%% a lamp's smear, cars %llu texels, error "
-        "%.3f; focus views road %llu, error %.3f, cars %llu, error %.3f; brightness %.4f, DLSS exposure x%.4f%s",
+        "%.3f; focus views road %llu, error %.3f, cars %llu, error %.3f; bloom kept %.0f%%, frame to frame %.1f%%; "
+        "brightness %.4f, DLSS exposure x%.4f, knee %.2f",
         glow_step_name(k), texels[0], road_error(0), texels[0] ? 100.0 * off[0] / texels[0] : 0.0, car[0], car_error(0),
-        texels[1], road_error(1), car[1], car_error(1), std::exp2(d.gtReadLogMean[old]), d.gtReadScale[old],
-        d.gtReadKnee[old] > 1 && d.gtReadKnee[old] < 1e5 ? (", knee " + std::to_string(d.gtReadKnee[old])).c_str() : "");
-    if (k >= 0 && k < 5) {
+        texels[1], road_error(1), car[1], car_error(1), 100 * d.gtReadBloomKept[old], 100 * d.gtReadBloomChange[old],
+        std::exp2(d.gtReadLogMean[old]), d.gtReadScale[old], d.gtReadKnee[old]);
+    if (k >= 0 && k < 2) {
         d.gtStepTexels[k] += texels[0] + texels[1];
         d.gtStepError[k] += error[0] + error[1];
         d.gtStepOff[k] += off[0] + off[1];
@@ -1239,6 +1243,9 @@ void glow_study_frame_end(ID3D11DeviceContext* context) {
         d.gtStepViews[k] += d.gtReadViews[old];
         d.gtStepLogMean[k] += d.gtReadLogMean[old];
         ++d.gtStepWindows[k];
+        d.gtStepBloomKept[k] += d.gtReadBloomKept[old];
+        d.gtStepBloomChange[k] += d.gtReadBloomChange[old];
+        ++d.gtStepBloomWindows[k];
     }
 }
 
@@ -1249,7 +1256,7 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
               const Jitter& jitter, double shiftX, double shiftY, bool inverted, const double depthTerms[2], CarTest car,
               const DlssPass& pass, const Camera& camera, unsigned bandHeightOfView = 0) {
     Slot& s = d.slots[index];
-    const GlowStep step = glow_step();  // the lights' glow this frame (the trail's study: DlssRun::glowMethod, cycle)
+    const GlowStep step = glow_step();  // the lights' glow this frame (DlssRun::lightGlow, the cycle)
     if (!ensure(context, s, index, w, h, ow, oh, format, inverted)) {
         if (!s.waiting)  // a size settling isn't a failure (counted as resizeWaits)
             ++d.failures;
@@ -1292,7 +1299,7 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
     c.boxMax[2] = static_cast<float>(d.cfg.carBox[5]);
     // Moving objects: with the frame before's view, each object surface's point goes back with its object's motion.
     M4 inv = dlss::identity();
-    const bool objects = ok && step.objects && pass.objectSlots && pass.objectMotion && pass.objectCount &&
+    const bool objects = ok && pass.objectSlots && pass.objectMotion && pass.objectCount &&
                          dlss::invert(rendered[use], inv);
     to_floats(inv, c.inv);
     to_floats(objects ? s.beforeUnjittered[use] : dlss::identity(), c.before);
@@ -1357,38 +1364,36 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
     if (nr_view_wanted(index) && nr_before_dlss())
         neural(w, h);
 
-    // The glow trail's study (DLSS only): the view as drawn kept, the mask of texels another car uncovered (and the car
-    // coverage for the next frame), the knee's compressed input.
-    const bool study = !s.fsrView && s.feature && (step.method != 0 || d.cfg.glowTrailCycle > 0) && glow_study_ready() &&
+    // The lights' glow (DLSS only): the view as drawn kept, the meter (the eyes' brightness, lights left out), the
+    // knee's compressed input; under the cycle the mask of texels another car uncovered (and the car coverage for the
+    // next frame) for its measure.
+    const bool study = !s.fsrView && s.feature && (step.meter || step.method != 0) && glow_study_ready() &&
                        ensure_glow_study(s, w, h, ow, oh, format);
     bool maskMade = false;
     if (study) {
         const D3D11_BOX box{x, y, 0, x + w, y + h, 1};
         context->CopySubresourceRegion(s.gtDrawn.Get(), 0, 0, 0, 0, resolved, 0, &box);
         d.gtFrameRan = true;
-        if (index < 2 && w >= 8 && h >= 8) {  // the meter: the eyes' brightness as drawn, every 8th texel each way
+        if (index < 2 && w >= 8 && h >= 8) {  // the meter: every 8th texel each way, those above the knee left out
             ID3D11ShaderResourceView* in[1] = {s.gtDrawnSrv.Get()};
-            glow_pass(context, d.sceneMeter.Get(), 0, nullptr, 1, in, 8, 0, 0, 0, 0, w / 8, h / 8, d.gtMeterUav.Get());
+            glow_pass(context, d.sceneMeter.Get(), 0, nullptr, 1, in, 8, static_cast<float>((std::min)(step.knee, 6e4)), 0,
+                      0, 0, w / 8, h / 8, d.gtMeterUav.Get());
         }
         const int cur = 1 - s.gtCoverAt;
-        if (d.cfg.biasDilate < 0) {  // checks: the whole view masked (does NGX take the mask at all?)
-            const float one[4] = {1, 1, 1, 1};
-            context->ClearRenderTargetView(s.gtMaskRtv.Get(), one);
-            maskMade = true;
-        } else if (pass.objectSlots) {
+        if (d.cfg.glowTrailCycle > 0 && pass.objectSlots) {
             const bool before = history && s.gtCoverFrame && s.gtCoverFrame + 1 == d.frame;
             ID3D11RenderTargetView* rt[2] = {s.gtMaskRtv.Get(), s.gtCoverRtv[cur].Get()};
             ID3D11ShaderResourceView* in[4] = {pass.objectSlots, s.vectorsSrv.Get(), s.gtCoverSrv[s.gtCoverAt].Get(),
                                                s.gtDrawnSrv.Get()};
-            glow_pass(context, d.depthInMs || d.depthMs ? d.trailMaskMs.Get() : d.trailMaskSs.Get(), 2, rt, 4, in,
-                      static_cast<float>((std::clamp)(d.cfg.biasDilate, 0, 3)), static_cast<float>(d.cfg.highlightFloor),
-                      before ? 1.0f : 0.0f, x, y, w, h);
+            glow_pass(context, d.depthInMs || d.depthMs ? d.trailMaskMs.Get() : d.trailMaskSs.Get(), 2, rt, 4, in, 1,
+                      static_cast<float>(d.cfg.highlightFloor), before ? 1.0f : 0.0f, x, y, w, h);
             s.gtCoverAt = cur;
             s.gtCoverFrame = d.frame;
             maskMade = true;
-        } else {
+        } else if (d.cfg.glowTrailCycle > 0) {
             const float zero[4] = {};
             context->ClearRenderTargetView(s.gtMaskRtv.Get(), zero);
+            context->ClearRenderTargetView(s.gtCoverRtv[s.gtCoverAt].Get(), zero);
         }
         if (step.method == 1) {
             ID3D11RenderTargetView* rt[1] = {s.gtKneeInRtv.Get()};
@@ -1431,7 +1436,6 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
         e.colour = knee ? static_cast<ID3D11Resource*>(s.gtKneeIn.Get()) : resolved;  // the knee's: its own texture
         e.colourX = knee ? 0 : x;
         e.colourY = knee ? 0 : y;
-        e.biasMask = study && step.method == 2 && maskMade ? s.gtMask.Get() : nullptr;
         e.depth = s.depth.Get();
         e.vectors = s.vectors.Get();
         e.output = s.output.Get();
@@ -1456,14 +1460,17 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
                       static_cast<float>(d.cfg.kneeSlope), 1, x, y, ow, oh);
             context->CopySubresourceRegion(resolved, 0, x, y, 0, s.gtKneeOut.Get(), 0, nullptr);
             finalSrv = s.gtKneeOutSrv.Get();
-        } else if (d.cfg.glowTrailCycle > 0 || !keep_highlights(context, s, resolved, format, x, y, w, h, ow, oh)) {
+        } else if (!keep_highlights(context, s, resolved, format, x, y, w, h, ow, oh)) {
             context->CopySubresourceRegion(resolved, 0, x, y, 0, s.output.Get(), 0, nullptr);  // ow x oh, from (x, y)
         }
-        if (study && maskMade && d.cfg.glowTrailCycle > 0 && ow == w && oh == h && index >= 0 && index < 4) {
+        if (study && d.cfg.glowTrailCycle > 0 && ow == w && oh == h && index >= 0 && index < 4) {
+            // The cycle's measure: the trail and the cars' own error, and (the eyes) the bloom, per frame.
             ID3D11ShaderResourceView* in[4] = {s.gtMaskSrv.Get(), s.gtDrawnSrv.Get(), finalSrv,
                                                s.gtCoverSrv[s.gtCoverAt].Get()};
             glow_pass(context, d.trailMeasure.Get(), 0, nullptr, 4, in, static_cast<float>(index * kGtWords * 4),
-                      static_cast<float>(d.cfg.highlightFloor), 0, x, y, w, h);
+                      static_cast<float>(d.cfg.highlightFloor), index < 2 ? static_cast<float>(d.cfg.kneeLevel) : 0.0f,
+                      x, y, w, h, nullptr,
+                      d.gtMeterUav.Get());
             ++d.gtWindowViews;
         }
         if (nr_view_wanted(index) && !nr_before_dlss())
@@ -1803,21 +1810,8 @@ void dlss_start(const DlssRun& run) {
     if (d.cfg.glowTrailCycle > 0)
         d.cfg.glowTrailCycle = (std::max)(90, (d.cfg.glowTrailCycle + 89) / 90 * 90);
     if (run.views && d.cfg.glowTrailCycle > 0)
-        say(d.cfg.glowTrailSteps == 5
-                ? "glow trail cycle: %d frames a step (counted on track), in turn: High as released (x%.4f), Off, the knee "
-                  "(%.2f, strength %.2f), High + bias mask, High without other cars' motion; whatever light_glow says"
-                : "glow trail cycle: %d frames a step (counted on track), in turn: A Off, B the knee (%.2f, strength %.2f, "
-                  "DLSS exposure x%.4f), C the adaptive glow (exposure down to x%.4f at a brightness of %.4f or less, none "
-                  "from %.4f; the knee %.0f times the brightness); whatever light_glow says",
-            d.cfg.glowTrailCycle,
-            d.cfg.glowTrailSteps == 5 ? d.cfg.glowScaleHigh : d.cfg.kneeLevel,
-            d.cfg.glowTrailSteps == 5 ? d.cfg.kneeLevel : d.cfg.kneeSlope,
-            d.cfg.glowTrailSteps == 5 ? d.cfg.kneeSlope : d.cfg.kneeExposure, d.cfg.adaptExposure, d.cfg.adaptNight,
-            d.cfg.adaptDay, d.cfg.kneeRelative);
-    else if (run.views && run.glowMethod != 0)
-        say("the lights' glow at Low / High by %s", run.glowMethod == 1   ? "the knee"
-                                                     : run.glowMethod == 3 ? "the adaptive glow (the scene's brightness)"
-                                                                           : "the lowered exposure + the bias mask");
+        say("glow A/B cycle: %d frames a step (counted on track): A Off, B High as it ships; whatever light_glow says",
+            d.cfg.glowTrailCycle);
     d.cfg.focusScale = (std::max)(33, (std::min)(100, run.focusScale));
     // The jitter's sequence: as long as the smallest render asks (the eyes and the focus views share its phase).
     d.phases = d.cfg.views >= 2 ? dlss::jitter_phases(d.cfg.focusScale / 100.0) : dlss::kJitterPhases;
@@ -2297,6 +2291,9 @@ void dlss_shutdown() {
     d.gtFrameRan = false;
     d.gtWindowLogMean = d.gtWindowScale = d.gtWindowKnee = 0;
     d.gtWindowFrames = 0;
+    d.gtWindowBloomDrawn = d.gtWindowBloomFinal = d.gtWindowBloomChange = 0;
+    d.gtLastBloomFinal = -1;
+    d.gtWindowBloomFrames = 0;
     d.gtShadersTried = d.gtShadersOk = false;
     d.gtSums.Reset();
     d.gtSumsUav.Reset();

@@ -214,37 +214,26 @@ public:
             // lmu_dlss_glass_near_cm (300): DLSS's depth from before the transparents only where they lie nearer than
             // this (the player's car's glass); 0 everywhere (DlssRun::depthCopyNear).
             dlss.depthCopyNear = std::clamp(key(L"lmu_dlss_glass_near_cm", 300), 0, 100000) / 100.0;
-            // The lights' glow (engine/dlss_views.h DlssRun::lightGlow): the player's [dlss] light_glow (live). DLSS's
-            // exposure scale at Low and High, tuning for tests: lmu_dlss_glow_low_x10000 (100: x0.01),
-            // lmu_dlss_glow_high_x10000 (30: x0.003). Bright lights (200, PR 41's merge): lmu_dlss_highlight_floor_x100
-            // (2000: luminance 20.0), lmu_dlss_highlight_ratio_x100 (400: four times the upscaler's),
-            // lmu_dlss_highlight_strength (100 percent).
+            // The lights' glow (engine/dlss_views.h DlssRun::lightGlow): the player's [dlss] light_glow (live). At night
+            // DLSS's exposure at Low and High, tuning for tests: lmu_dlss_glow_low_x10000 (500: x0.05),
+            // lmu_dlss_glow_high_x10000 (100: x0.01); night at a scene brightness of lmu_glow_adapt_night_x10000 (100:
+            // 0.01) or less, none from lmu_glow_adapt_day_x10000 (1000: 0.1); the knee lmu_glow_knee_x100 (300: 3.0) or
+            // lmu_glow_knee_relative (100) times the brightness, its strength lmu_glow_knee_slope_x100 (100: 1);
+            // lmu_glow_trail_cycle=N (frames a step) the A/B cycle (Off, High) with its measure. Bright lights (200,
+            // PR 41's merge): lmu_dlss_highlight_floor_x100 (2000: luminance 20.0), lmu_dlss_highlight_ratio_x100 (400:
+            // four times the upscaler's), lmu_dlss_highlight_strength (100 percent).
             dlss.lightGlow = player.lightGlow == simqvfr::kLightGlowBrightLights ? player.lightGlow
                                                                                  : std::clamp(player.lightGlow, 0, 100);
             dlss.highlightFloor = std::clamp(key(L"lmu_dlss_highlight_floor_x100", 2000), 0, 1000000) / 100.0;
             dlss.highlightRatio = std::clamp(key(L"lmu_dlss_highlight_ratio_x100", 400), 100, 10000) / 100.0;
             dlss.highlightStrength = std::clamp(key(L"lmu_dlss_highlight_strength", 100), 0, 100) / 100.0;
-            dlss.glowScaleLow = std::clamp(key(L"lmu_dlss_glow_low_x10000", 100), 1, 10000) / 10000.0;
-            dlss.glowScaleHigh = std::clamp(key(L"lmu_dlss_glow_high_x10000", 30), 1, 10000) / 10000.0;
-            // The glow trail's study (DlssRun::glowMethod, glowTrailCycle; tests): lmu_glow_method 0 the lowered exposure
-            // (as released), 1 the highlight knee, 2 the lowered exposure + the bias mask; the knee at
-            // lmu_glow_knee_x100 (300: 3.0), its strength lmu_glow_knee_slope_x100 (100: 1), DLSS's exposure with it
-            // lmu_glow_knee_exposure_x10000 (50: x0.005); the mask's reach lmu_glow_bias_dilate (1 texel);
-            // lmu_glow_trail_cycle=N (frames a step) the cycle through all of them with the trail measured.
-            // lmu_glow_method=3 the adaptive glow: DLSS's exposure down to lmu_glow_adapt_exposure_x10000 (100: x0.01)
-            // at a scene brightness of lmu_glow_adapt_night_x10000 (500: 0.05) or less, none from
-            // lmu_glow_adapt_day_x10000 (5000: 0.5), the knee lmu_glow_knee_relative times the brightness (100).
-            // lmu_glow_trail_steps 3 (A Off, B the knee, C adaptive; default) or 5 (the first study's steps).
-            dlss.glowMethod = std::clamp(key(L"lmu_glow_method", 0), 0, 3);
-            dlss.adaptExposure = std::clamp(key(L"lmu_glow_adapt_exposure_x10000", 100), 1, 10000) / 10000.0;
-            dlss.adaptNight = std::clamp(key(L"lmu_glow_adapt_night_x10000", 500), 1, 10000000) / 10000.0;
-            dlss.adaptDay = std::clamp(key(L"lmu_glow_adapt_day_x10000", 5000), 2, 100000000) / 10000.0;
-            dlss.kneeRelative = std::clamp(key(L"lmu_glow_knee_relative", 100), 1, 100000);
-            dlss.glowTrailSteps = key(L"lmu_glow_trail_steps", 3) == 5 ? 5 : 3;
+            dlss.glowScaleLow = std::clamp(key(L"lmu_dlss_glow_low_x10000", 500), 1, 10000) / 10000.0;
+            dlss.glowScaleHigh = std::clamp(key(L"lmu_dlss_glow_high_x10000", 100), 1, 10000) / 10000.0;
+            dlss.adaptNight = std::clamp(key(L"lmu_glow_adapt_night_x10000", 100), 1, 10000000) / 10000.0;
+            dlss.adaptDay = std::clamp(key(L"lmu_glow_adapt_day_x10000", 1000), 2, 100000000) / 10000.0;
             dlss.kneeLevel = std::clamp(key(L"lmu_glow_knee_x100", 300), 1, 100000) / 100.0;
             dlss.kneeSlope = std::clamp(key(L"lmu_glow_knee_slope_x100", 100), 10, 10000) / 100.0;
-            dlss.kneeExposure = std::clamp(key(L"lmu_glow_knee_exposure_x10000", 50), 1, 10000) / 10000.0;
-            dlss.biasDilate = std::clamp(key(L"lmu_glow_bias_dilate", 1), -1, 3);
+            dlss.kneeRelative = std::clamp(key(L"lmu_glow_knee_relative", 100), 1, 100000);
             dlss.glowTrailCycle = std::clamp(key(L"lmu_glow_trail_cycle", 0), 0, 100000);
             // AMD FSR in DLSS's place (engine/fsr_upscale.h; experimental): wherever DLSS can't run (not an NVIDIA GPU,
             // or NGX refuses to start), the launcher's FSR card. On an RTX card, lmu_fsr=1 (a test) lets [dlss]

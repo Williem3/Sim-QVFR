@@ -1,5 +1,5 @@
 // Hardware check of the lights' glow's trail behind other cars ([dlss] light_glow Low / High; engine/dlss_views.h
-// DlssRun::glowMethod): a car driving past over a dark road at night, its tail lights on, DLAA after it as in LMU with
+// DlssRun::kneeLevel, adaptNight): a car driving past over a dark road at night, its tail lights on, DLAA after it as in LMU with
 // MSAA off. Not part of the suite (no _test suffix): it needs an NVIDIA RTX GPU, a build with the NGX SDK and a folder
 // holding nvngx_dlss.dll.
 //
@@ -131,7 +131,7 @@ bool matrices(int, float (&v)[16], float (&p)[16]) {
 struct Mode {
     const char* name;
     int glow;          // [dlss] light_glow: 0, 50, 100
-    int method;        // DlssRun::glowMethod
+    int method;        // 9: 1.2.4's exposure alone, everywhere
     double knee = 1, slope = 4;
     double speed = 3;  // texels a frame
     double tone = 1;   // 1 night; above: dusk, day
@@ -229,78 +229,21 @@ int SIM_QVFR_TEST_MAIN(int argc, wchar_t** argv) {
 
     const XrFovf fov{-0.9512f, 0.8814f, 0.8290f, -0.8290f};
     const double tl = std::tan(fov.angleLeft), tr = std::tan(fov.angleRight), tu = std::tan(fov.angleUp);
+    // The bench's scene is ~7x LMU's brightness (night 0.029 against LMU's 0.003-0.005, day 1.76 against Fuji's
+    // 0.22-0.39), so Low / High's day gate is set 7x higher here (night 0.07, day 0.7).
     std::vector<Mode> modes = {
-        {"x0.1", 100, 0, 1, 4, 3, 1, true, 0.1},
-        {"x0.03", 100, 0, 1, 4, 3, 1, true, 0.03},
-        {"A K0.1 s1", 100, 1, 0.1, 1},
-        {"A K0.05 s1", 100, 1, 0.05, 1},
-        {"A K0.1 s4", 100, 1, 0.1, 4},
-        {"A K1 s4 x0.1", 100, 1, 1, 4, 3, 1, true, 0.1},
-        {"A K1 s4 x0.03", 100, 1, 1, 4, 3, 1, true, 0.03},
-        {"B mask everywhere", 100, 2, 1, 4, 3, 1, true, 0, -1},
-        {"A K1 s4 x0.01", 100, 1, 1, 4, 3, 1, true, 0.01},
-        {"A K1 s4 x0.003", 100, 1, 1, 4, 3, 1, true, 0.003},
-        {"A K3 s4 x0.003", 100, 1, 3, 4, 3, 1, true, 0.003},
-        {"A K10 s2 x0.003", 100, 1, 10, 2, 3, 1, true, 0.003},
-        {"A K1 s1 x0.003", 100, 1, 1, 1, 3, 1, true, 0.003},
-        {"A K3 s1 x0.01", 100, 1, 3, 1, 3, 1, true, 0.01},
-        {"A K3 s1 x0.005", 100, 1, 3, 1, 3, 1, true, 0.005},
-        // C, the adaptive glow (method 3, its defaults): night, dusk, day, fast.
-        {"C adaptive", 100, 3},
-        {"C adaptive fast", 100, 3, 1, 4, 7},
-        {"C adaptive dusk", 100, 3, 1, 4, 3, 10},
-        {"day: C adaptive", 100, 3, 1, 4, 3, 60},
-        {"day: C adaptive fast", 100, 3, 1, 4, 7, 60},
-        {"x1 (Off) dusk", 0, 0, 1, 4, 3, 10},
-        // Daylight (everything but the lights x60: the road ~1.8, the livery 30-36, as LMU's sunlit HDR scene).
-        {"day: x1 (Off)", 0, 0, 1, 4, 3, 60},
-        {"day: x0.003 (High)", 100, 0, 1, 4, 3, 60},
-        {"day: x0.01 (Low)", 50, 0, 1, 4, 3, 60},
-        {"day: A K3 s1 x0.005", 100, 1, 3, 1, 3, 60, true, 0.005},
-        {"day: A K3 s1 x0.05", 100, 1, 3, 1, 3, 60, true, 0.05},
-        {"day: A K3 s1 x0.2", 100, 1, 3, 1, 3, 60, true, 0.2},
-        {"day: A K3 s1 x1", 100, 1, 3, 1, 3, 60, true, 1},
-        {"day: A K3 s1 x0.005 fast", 100, 1, 3, 1, 7, 60, true, 0.005},
-        {"day: x0.003 (High) fast", 100, 0, 1, 4, 7, 60},
-        {"day: x1 (Off) fast", 0, 0, 1, 4, 7, 60},
-        {"A K3 s1 x0.05", 100, 1, 3, 1, 3, 1, true, 0.05},
-        {"A K3 s1 x0.2", 100, 1, 3, 1, 3, 1, true, 0.2},
-        {"A K10 s1 x0.005", 100, 1, 10, 1, 3, 1, true, 0.005},
-        {"A K10 s1 x0.01", 100, 1, 10, 1, 3, 1, true, 0.01},
-        {"A K3 s1 x0.01 fast", 100, 1, 3, 1, 7, 1, true, 0.01},
-        {"A K3 s1 x0.01 dusk", 100, 1, 3, 1, 3, 10, true, 0.01},
-        {"A K10 s1 x0.01 fast", 100, 1, 10, 1, 7, 1, true, 0.01},
-        {"A K1 s4 x0.003 fast", 100, 1, 1, 4, 7, 1, true, 0.003},
-        {"A K3 s4 x0.003 fast", 100, 1, 3, 4, 7, 1, true, 0.003},
-        {"A K0.3 s4 x0.03", 100, 1, 0.3, 4, 3, 1, true, 0.03},
-        {"A K1 s16 x0.03", 100, 1, 1, 16, 3, 1, true, 0.03},
-        {"A K0.5 s8 x0.03", 100, 1, 0.5, 8, 3, 1, true, 0.03},
-        {"A K2 s16 x0.02", 100, 1, 2, 16, 3, 1, true, 0.02},
-        {"A K1 s4 x0.03 fast", 100, 1, 1, 4, 7, 1, true, 0.03},
-        {"A K1 s4 x0.03 dusk", 100, 1, 1, 4, 3, 10, true, 0.03},
-        {"A K1 s4 x0.01 fast", 100, 1, 1, 4, 7, 1, true, 0.01},
-        {"x0.03 fast", 100, 0, 1, 4, 7, 1, true, 0.03},
-        {"x0.01 fast", 100, 0, 1, 4, 7, 1, true, 0.01},
-        {"B mask dilate 3", 100, 2, 1, 4, 3, 1, true, 0, 3},
-        {"x1 (Off)", 0, 0},
-        {"x0.01 (Low)", 50, 0},
-        {"x0.003 (High)", 100, 0},
-        {"High, no car motion", 100, 0, 1, 4, 3, 1, false},
-        {"A knee 1 s4", 100, 1, 1, 4},
-        {"A knee 0.5 s4", 100, 1, 0.5, 4},
-        {"A knee 1 s16", 100, 1, 1, 16},
-        {"A knee 0.25 s16", 100, 1, 0.25, 16},
-        {"B High + mask", 100, 2},
-        {"x1 (Off) fast", 0, 0, 1, 4, 7},
-        {"x0.003 (High) fast", 100, 0, 1, 4, 7},
-        {"A knee 1 s4 fast", 100, 1, 1, 4, 7},
-        {"A knee 0.5 s4 fast", 100, 1, 0.5, 4, 7},
-        {"B High + mask fast", 100, 2, 1, 4, 7},
-        {"x1 (Off) dusk", 0, 0, 1, 4, 3, 10},
-        {"x0.003 (High) dusk", 100, 0, 1, 4, 3, 10},
-        {"A knee 1 s4 dusk", 100, 1, 1, 4, 3, 10},
-        {"A knee 0.5 s4 dusk", 100, 1, 0.5, 4, 3, 10},
-        {"B High + mask dusk", 100, 2, 1, 4, 3, 10},
+        {"night: Off", 0, 0},
+        {"night: Low", 50, 0},
+        {"night: High", 100, 0},
+        {"night: Off fast", 0, 0, 1, 4, 7},
+        {"night: High fast", 100, 0, 1, 4, 7},
+        {"dusk: Off", 0, 0, 1, 4, 3, 10},
+        {"dusk: High", 100, 0, 1, 4, 3, 10},
+        {"day: Off", 0, 0, 1, 4, 3, 60},
+        {"day: Low", 50, 0, 1, 4, 3, 60},
+        {"day: High", 100, 0, 1, 4, 3, 60},
+        {"day: High fast", 100, 0, 1, 4, 7, 60},
+        {"night: High, x0.003 everywhere (1.2.4)", 100, 9, 1, 4, 3, 1},
     };
     char only[512] = {};
     GetEnvironmentVariableA("SIM_QVFR_GLOW_MODES", only, sizeof(only));
@@ -324,17 +267,16 @@ int SIM_QVFR_TEST_MAIN(int argc, wchar_t** argv) {
         run.dllFolder = folder;
         run.car = false;
         run.lightGlow = mode.glow;
-        run.glowMethod = mode.method;
-        run.kneeLevel = mode.knee;
-        run.kneeSlope = mode.slope;
-        run.biasDilate = mode.dilate;
+        run.adaptNight = 0.07, run.adaptDay = 0.7;  // the bench's scale (above)
+        if (mode.method == 9) {  // 1.2.4's: the exposure alone, everywhere (no day gate, no knee)
+            run.adaptNight = run.adaptDay = 1e6;
+            run.glowScaleHigh = 0.003;
+            run.kneeLevel = 1e6;
+        }
         // SIM_QVFR_TRAIL_CYCLE=N: the in-game cycle instead (DlssRun::glowTrailCycle; its "glow trail:" lines in the log).
         if (char cycle[16] = {}; GetEnvironmentVariableA("SIM_QVFR_TRAIL_CYCLE", cycle, sizeof(cycle)))
             run.glowTrailCycle = std::atoi(cycle);
-        if (mode.exposure > 0 && mode.method == 1)
-            run.kneeExposure = mode.exposure;
-        else if (mode.exposure > 0)
-            run.glowScaleHigh = mode.exposure;
+
         // The car's motion in the world: right by `speed` texels a frame at its depth (where a point was: that far left).
         const double carStepM = mode.speed * (tr - tl) / kW * kCarM;
         {
@@ -505,7 +447,7 @@ int SIM_QVFR_TEST_MAIN(int argc, wchar_t** argv) {
         const double truth = 2 * 3.14159265 * kLightR * kLightR * (kLightBright - kThreshold);
         r.bloom = 100 * mean / truth;
         r.bloomSpread = mean > 0 ? std::sqrt(var) / mean : 0;
-        if (mode.method == 3)
+        if (mode.glow > 0)
             std::printf("     (the meter's brightness %.4f at the end)\n", lastBrightness);
         std::printf("     %-22s trail %6.1f%% (tyres' rows %5.1f%%, body's %5.1f%%, tail lights' %6.1f%%), road never "
                     "covered %4.1f%%, the car %5.1f%%, tail lights' bloom %4.0f%% / strobe %4.2f\n",
@@ -521,8 +463,14 @@ int SIM_QVFR_TEST_MAIN(int argc, wchar_t** argv) {
         return nullptr;
     };
     if (!only[0]) {
-        const Result *off = by("x1 (Off)"), *high = by("x0.003 (High)");
-        check(off && high && high->trail > off->trail, "High leaves more of a trail behind the car than Off (the report)");
+        const Result *dayOff = by("day: Off"), *dayHigh = by("day: High"), *nightOff = by("night: Off"),
+                     *nightHigh = by("night: High"), *old = by("night: High, x0.003 everywhere (1.2.4)");
+        check(old && nightOff && old->trail > nightOff->trail + 3, "1.2.4's High trails behind the car (the report)");
+        check(nightHigh && nightOff && nightHigh->trail <= nightOff->trail + 1,
+              "High at night: no trail behind the car (within a point of Off)");
+        check(nightHigh && nightHigh->bloom >= 15, "High at night: the tail lights keep some of their bloom");
+        check(dayHigh && dayOff && std::abs(dayHigh->trail - dayOff->trail) <= 0.5 && std::abs(dayHigh->car - dayOff->car) <= 1,
+              "High by day: as Off (the trail and the car's own error)");
     }
     return test_result();
 }

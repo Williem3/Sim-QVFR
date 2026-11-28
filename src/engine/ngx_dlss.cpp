@@ -195,8 +195,6 @@ bool evaluate(ID3D11DeviceContext* context, Feature* feature, const Evaluation& 
     e.InMVScaleX = e.InMVScaleY = 1;
     e.InPreExposure = 1;
     e.InExposureScale = v.exposureScale > 0 ? v.exposureScale : 1;
-    e.pInBiasCurrentColorMask = v.biasMask;
-    e.InBiasCurrentColorSubrectBase = {0, 0};
     const NVSDK_NGX_Result r = NGX_D3D11_EVALUATE_DLSS_EXT(context, feature->handle, params, &e);
     result = static_cast<unsigned>(r);
     return NVSDK_NGX_SUCCEED(r);
