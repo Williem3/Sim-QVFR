@@ -26,6 +26,7 @@ struct Mark {
 Mark ring[kRing];
 ComPtr<ID3D11Fence> fence;
 ComPtr<ID3D11DeviceContext4> context4;
+ComPtr<ID3D11Device> markedDevice;  // for its removed reason
 std::atomic<uint64_t> issued{0};
 std::atomic<unsigned> armedFrames{0};
 std::string tagText = "gpu marks";
@@ -82,8 +83,12 @@ void watch() {
             continue;
         const uint64_t done = fence->GetCompletedValue();
         if (done == UINT64_MAX) {  // the device is removed
-            if (!removedLogged)
-                log_around(lastCompleted, top, "the device was removed");
+            if (!removedLogged) {
+                const HRESULT why = markedDevice ? markedDevice->GetDeviceRemovedReason() : S_OK;
+                char text[96];
+                std::snprintf(text, sizeof(text), "the device was removed (reason 0x%08lx)", static_cast<unsigned long>(why));
+                log_around(lastCompleted, top, text);
+            }
             removedLogged = true;
             continue;
         }
@@ -122,6 +127,7 @@ bool start(ID3D11Device* device, const char* tag) {
     }
     if (tag)
         tagText = tag;
+    markedDevice = device;
     quit = false;
     watcher = std::thread(watch);
     logf("%s: on (a fence signalled at labelled points while armed; a stall over 1.5 s or a removed device logs where the "
@@ -142,11 +148,12 @@ void stop() {
         watcher.join();
     fence.Reset();
     context4.Reset();
+    markedDevice.Reset();
 }
 
 void arm(unsigned frames) {
-    if (fence)
-        armedFrames.store(frames, std::memory_order_relaxed);
+    if (fence && armedFrames.exchange(frames, std::memory_order_relaxed) == 0)
+        logf("%s: armed for %u frames", tagText.c_str(), frames);
 }
 bool armed() { return fence && armedFrames.load(std::memory_order_relaxed) > 0; }
 
@@ -166,6 +173,9 @@ void mark(ID3D11DeviceContext* context, const char* label, uint64_t detail) {
     if (SUCCEEDED(context4->Signal(fence.Get(), v)))
         issued.store(v, std::memory_order_release);
 }
+
+uint64_t issued_count() { return issued.load(std::memory_order_acquire); }
+uint64_t completed_count() { return fence ? fence->GetCompletedValue() : 0; }
 
 void frame_end(ID3D11DeviceContext* context, uint64_t frame) {
     if (!armed())

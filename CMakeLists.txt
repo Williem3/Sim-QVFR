@@ -244,6 +244,13 @@ target_compile_definitions(depth_probe_test PRIVATE UNICODE _UNICODE WIN32_LEAN_
 target_link_libraries(depth_probe_test PRIVATE sim_qvfr_core d3d11)
 
 # Offline check of the second-view vertex shader edit on a WARP device (tests/dxbc_patch_test.cpp).
+# Offline check of the GPU progress marks on WARP (tests/gpu_marks_test.cpp).
+sim_qvfr_test(gpu_marks_test tests/gpu_marks_test.cpp)
+target_include_directories(gpu_marks_test PRIVATE src)
+target_compile_definitions(gpu_marks_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(gpu_marks_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(gpu_marks_test PRIVATE sim_qvfr_core d3d11)
+
 sim_qvfr_test(dxbc_patch_test tests/dxbc_patch_test.cpp)
 target_include_directories(dxbc_patch_test PRIVATE src)
 target_compile_definitions(dxbc_patch_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)

@@ -10658,6 +10658,7 @@ bool room_fits() {
     static int logged = -1;
     if (logged != static_cast<int>(fits)) {
         logged = static_cast<int>(fits);
+        simqvfr::gpu_marks::arm(600);  // MVR and the room on or off: the frames after are watched
         simqvfr::logf("acc api focus: the room %s (ACC's targets %gx%g, the room at x %d, %dx%d)",
                       fits ? "fits: MVR and the room's work on"
                            : "doesn't fit or the eyes aren't cut (ACC's DLSS off?): MVR and the room's work off",
@@ -12964,9 +12965,11 @@ ID3D11Texture2D* api_focus_atlas(ID3D11Texture2D* const (&eyesIn)[2], const XrRe
     if constexpr (simqvfr::kDevBuild)
         ring_push(atlas.Get(), ed.Format);
     dump_texture(atlas.Get(), "atlas");
-    if (atlasFrames++ == 0)
+    if (atlasFrames++ == 0) {
         simqvfr::logf("acc api focus: frame %llu: the first four views handed to the layer's compositor",
                       static_cast<unsigned long long>(recordFrame));
+        simqvfr::gpu_marks::arm(600);  // the first composed frames
+    }
     atlasRefusal = nullptr;
     return atlas.Get();
 }
@@ -13061,8 +13064,9 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
     {
         std::lock_guard guard(mutex);
         config = c;
-        if (c.gpuMarks && simqvfr::gpu_marks::start(d, "acc gpu marks"))
-            simqvfr::gpu_marks::arm(600);  // the session's first frames
+        if (c.gpuMarks)
+            simqvfr::gpu_marks::start(d, "acc gpu marks");  // (armed where the room fits, at the first composed frames
+                                                            // and after each new focus size: the menus' frames aren't)
         device = d;
         context1 = ctx1;
         if (c.shaders)

@@ -25,5 +25,8 @@ bool armed();
 void mark(ID3D11DeviceContext* context, const char* label, uint64_t detail = 0);
 // A frame's end: counts the armed frames down and marks it.
 void frame_end(ID3D11DeviceContext* context, uint64_t frame);
+// Tests: marks issued, and the last the GPU passed.
+uint64_t issued_count();
+uint64_t completed_count();
 
 }  // namespace simqvfr::gpu_marks
