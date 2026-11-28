@@ -200,7 +200,7 @@ set(SIM_QVFR_RF2_SOURCES src/games/rf2/adapter.cpp src/games/rf2/mod_entry.cpp)
 # Every source the layer shares with its tests except the layer itself (sim_qvfr_layer below), compiled once.
 # A test links this and takes only the objects it references.
 add_library(sim_qvfr_core STATIC
-  src/games/games.cpp src/games/multi_view.cpp src/log.cpp src/layer_chain.cpp
+  src/games/games.cpp src/games/multi_view.cpp src/games/qvfr_off.cpp src/log.cpp src/layer_chain.cpp
   src/probe/probe.cpp src/probe/hang_watch.cpp src/probe/aftermath.cpp
   src/probe/d3d11_capture.cpp src/probe/d3d12_trace.cpp src/probe/dred.cpp src/probe/pass_census.cpp src/probe/pix_capture.cpp src/probe/cpp_exceptions.cpp src/probe/gpu_frame_timer.cpp src/probe/d3d11_compose_timer.cpp src/probe/gpu_load.cpp src/probe/cpu_load.cpp src/probe/cpu_placement.cpp src/probe/cpu_isolation.cpp src/probe/cpu_profile.cpp src/probe/vram_census.cpp src/probe/run_exit.cpp
   src/probe/d3d12_vtable_index.c
@@ -832,6 +832,12 @@ target_compile_definitions(focus_turn_test PRIVATE UNICODE _UNICODE WIN32_LEAN_A
 sim_qvfr_test(rf2_test tests/rf2_test.cpp)
 target_include_directories(rf2_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(rf2_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+
+# Offline check of "Sim-QVFR is off": one notice for the first report, from any thread; the test switch (tests/qvfr_off_test.cpp).
+sim_qvfr_test(qvfr_off_test tests/qvfr_off_test.cpp)
+target_include_directories(qvfr_off_test PRIVATE src)
+target_compile_definitions(qvfr_off_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(qvfr_off_test PRIVATE sim_qvfr_core)
 
 # Offline check of the focus mask's mesh against the compositor's focus shape (tests/focus_mask_test.cpp).
 sim_qvfr_test(focus_mask_test tests/focus_mask_test.cpp)

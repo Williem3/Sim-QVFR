@@ -199,10 +199,10 @@ void ab_values_changed(const MenuValues& values);
 void log_vram(const char* when);
 IDXGIAdapter3* vram_adapter();
 void notice_set(std::wstring title, std::vector<std::wstring> lines);
-// The notice for a game build Sim-QVFR can't run on (QVFR off, the game as without it): its start refused, or ACE's
-// fingerprints (games/ace/fingerprint_gate.h).
-void notice_unsupported_build();
+
 bool notice_pending();
+// A game's "Sim-QVFR is off" (games/qvfr_off.h): its notice set once, from the frame thread (menu_frame).
+void notice_qvfr_off_poll();
 void osd_waited(XrDuration period);
 bool frame_generation_on();
 bool frame_generation_set();  // turbo's guard: Cheeky's frame generation on, or set to run

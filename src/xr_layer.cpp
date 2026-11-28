@@ -11,6 +11,7 @@
 #include "cheeky/cheeky_host.h"
 #include "games/adapter.h"
 #include "games/game.h"
+#include "games/qvfr_off.h"
 #include "lang.h"
 #include "layer_chain.h"
 #include "log.h"
@@ -292,9 +293,7 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
     nativeQuad.foveated = foveatedAdded;
     game = &games::adapter_for(thisGame);
     load_experiment();
-    // A game's QVFR its own start refused (ACE's fingerprints, games/ace/fingerprint.h): the game as without Sim-QVFR.
-    if (experiment.aceFingerprintOff)
-        notice_unsupported_build();
+    // (A game's QVFR its own start refused, ACE's fingerprints: load_experiment reported it, games/qvfr_off.h.)
     if (experiment.logCppExceptions)
         cpp_exceptions_log_start();
     // A game whose adapter draws the focus views at the D3D12 level (ACE's API path): its early steps, before the game
@@ -397,9 +396,17 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
         start.focusCullScale = 1.0 + experiment.feather + experiment.views4FocusCullMargin;
         start.focusCullGaze = experiment.gaze && experiment.composing();  // gaze turns only when composing
         start.ini = live.ini.c_str();
-        if (!game->qvfr_start(start)) {
+        // [experiment] qvfr_off_test=1 (development builds; games/qvfr_off.h): refused as on a build the game's start
+        // doesn't know, so its notice can be checked without a game update.
+        const bool forcedOff = games::qvfr_off_test_start() && !games::qvfr_off_reported();
+        if (forcedOff) {
+            log_line("experiment: QVFR's start skipped: [experiment] qvfr_off_test=1");
+            games::qvfr_off(games::QvfrOffReason::GameBuild, "forced by [experiment] qvfr_off_test");
+        }
+        if (forcedOff || !game->qvfr_start(start)) {
             experiment.views4 = false;  // no doubled eye width or rect rewrite without the engine side
-            notice_unsupported_build();
+            if (!games::qvfr_off_reported())  // (the game's start said why itself)
+                games::qvfr_off(games::QvfrOffReason::GameBuild, "the game's QVFR start refused this build");
         }
     }
     Dispatch d;

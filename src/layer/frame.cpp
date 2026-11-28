@@ -3,6 +3,7 @@
 #include <vector>
 
 #include "cheeky/cheeky_host.h"
+#include "games/qvfr_off.h"
 #include "log.h"
 #include "probe/cpu_load.h"
 #include "probe/cpu_placement.h"
@@ -100,7 +101,8 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* frameInfo) {
         if (FocusImages* images = focus_images()) {
             images->frame_end();
             if (experiment.apiPath && images->take_off_notice())  // the game's QVFR turned itself off (ACE's fingerprints)
-                notice_unsupported_build();
+                games::qvfr_off(games::QvfrOffReason::GameBuild,
+                                "an ACE fingerprint failed while running (the log's 'ace fingerprint:' line names it)");
         }
     {
         FramePartTimer part(FramePart::gameEnd);

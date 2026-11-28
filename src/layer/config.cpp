@@ -10,6 +10,7 @@
 #include "probe/cpu_isolation.h"
 #include "engine/dlss_settings.h"
 #include "games/game.h"
+#include "games/qvfr_off.h"
 #include "games/multi_view.h"
 #include "ini_put.h"
 #include "input/hotkeys.h"
@@ -196,6 +197,8 @@ bool native_quad_wanted(std::string* why) {
 
 void load_experiment() {
     const std::wstring ini = experiment_ini();
+    // [experiment] qvfr_off_test (games/qvfr_off.h, development builds): before the game's start asks it.
+    games::qvfr_off_test_load(ini.c_str());
     game->configure(ini.c_str());  // the adapter's own launch keys, before any of its flags is read below
     wchar_t mode[32] = {};
     GetPrivateProfileStringW(L"experiment", L"mode", L"off", mode, 32, ini.c_str());
@@ -250,6 +253,7 @@ void load_experiment() {
                      why.c_str(), mode);
                 experiment.apiPath = false;
                 experiment.aceFingerprintOff = true;
+                games::qvfr_off(games::QvfrOffReason::GameBuild, ("ACE fingerprint " + why).c_str());  // the notice
                 wcscpy_s(mode, L"off");
             }
         }

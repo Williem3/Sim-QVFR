@@ -12,6 +12,7 @@
 #include "../../dev_build.h"
 #include "../../engine/nvapi_stereo.h"
 #include "../../engine/multi_view_shaders.h"
+#include "../qvfr_off.h"
 #include "../../log.h"
 #include "../../probe/aftermath.h"
 #include "../../probe/hang_watch.h"
@@ -146,7 +147,14 @@ void take_frame_end() {
     release_orphans();    // every frame: what the game let go since the last
     // The showcase (quad/showcase.h): Stock from the next frame on, as a Scaling mismatch's frames are (the game's eyes
     // at the headset's size, no corner, no focus view, its frame submitted as it made it).
-    if (const bool stock = simqvfr::stock_wanted(); stock != g.stock) {
+    // [experiment] qvfr_off_test=N (development builds; games/qvfr_off.h): N seconds into the corner's frames, the
+    // game's frames as Stock's for the rest of the session, and the headset's "Sim-QVFR is off".
+    static bool forcedOff = false;
+    if (!forcedOff && simqvfr::games::qvfr_off_test_due()) {
+        forcedOff = true;
+        simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::Rendering, "forced by [experiment] qvfr_off_test");
+    }
+    if (const bool stock = simqvfr::stock_wanted() || forcedOff; stock != g.stock) {
         g.stock = stock;
         simqvfr::logf("scs corner: showcase: %s from frame %llu", stock ? "Stock" : "QVFR",
                       static_cast<unsigned long long>(g.stats.frames));
@@ -921,8 +929,18 @@ void detail::service_lifecycle() {
         end_now();
         simqvfr::logf("scs corner: the session's end done on thread %lu, at its first xrEndFrame after", GetCurrentThreadId());
     }
-    if (install && device && !g.context && install_now(device.Get(), percent, focusPercent))
-        simqvfr::logf("scs corner: installed on thread %lu, at the session's first xrEndFrame", GetCurrentThreadId());
+    if (install && device && !g.context) {
+        // [experiment] qvfr_off_test=1 (development builds): refused as on a build the corner can't run on.
+        if (simqvfr::games::qvfr_off_test_start()) {
+            simqvfr::log_line("scs corner: not installed: [experiment] qvfr_off_test=1");
+            simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::GameBuild, "forced by [experiment] qvfr_off_test");
+        } else if (install_now(device.Get(), percent, focusPercent)) {
+            simqvfr::logf("scs corner: installed on thread %lu, at the session's first xrEndFrame", GetCurrentThreadId());
+        } else {  // (the line above says why): the game draws as without Sim-QVFR
+            simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::Rendering,
+                                     "the SCS corner couldn't start on this device (the line above says why)");
+        }
+    }
 }
 
 bool corner_install(ID3D11Device* device, int percent, int focusPercent) {

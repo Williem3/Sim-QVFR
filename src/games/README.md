@@ -61,6 +61,18 @@ A new game supports QVFR or nothing.
 
 `ace/` is the worked example.
 
+## When QVFR can't run: "Sim-QVFR is off"
+
+A game whose QVFR gives up for the launch (its start refuses the build, a fingerprint or code anchor doesn't match,
+the passes it needs aren't found, a driver refuses multi-view rendering for good) lets the game render as without
+Sim-QVFR and calls `games::qvfr_off(reason, detail)` (`qvfr_off.h`) from wherever it decided, any thread. The first
+call logs `qvfr off: <game>: <reason> (<detail>)` and the headset shows the "Sim-QVFR is off" notice once (the layer's
+`notice_qvfr_off_poll`); the reason picks its text (`GameBuild`: the game was probably updated; `Rendering`: the
+game draws its frames in a way Sim-QVFR doesn't follow). Only for the whole launch: a frame or a stretch that falls
+back and comes back (LMU's recovery, ACC's uncomposed frames) is not one. `[experiment] qvfr_off_test` (development
+builds) forces it: 1 at the game's start, N >= 2 after N seconds of frames (a game's per-frame gate asks
+`qvfr_off_test_due`). A game mod reaches the same through its host table (`SqvfrHost::qvfr_off`, `qvfr_off_test`; the shim forwards these functions).
+
 ## Graphics APIs
 
 The layer's own drawing works on the game's API, D3D12 (ACE) or D3D11 (ACC). `SessionGraphics`

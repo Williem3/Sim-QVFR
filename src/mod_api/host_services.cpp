@@ -19,6 +19,7 @@
 #include "../engine/context_hooks.h"
 #include "../engine/nvapi_stereo.h"
 #include "../engine/multi_view_shaders.h"
+#include "../games/qvfr_off.h"
 #include "../log.h"
 #include "../module_path.h"
 #include "../probe/aftermath.h"
@@ -345,6 +346,29 @@ int32_t host_stock_wanted() { return b(stock_wanted()); }
 void host_set_stock_active(int32_t on) { set_stock_active(on != 0); }
 void host_note_scene_frame() { note_scene_frame(); }
 int32_t host_eye_off() { return eye_off(); }
+
+// "Sim-QVFR is off" (games/qvfr_off.h), the mod's detail after its id in the log.
+int32_t host_qvfr_off(const SqvfrHost* h, int32_t reason, const char* detail) {
+    std::string d = h && h->modId && *h->modId ? std::string(h->modId) + ": " : std::string();
+    d += detail && *detail ? detail : "no detail";
+    if (d.size() > 400)
+        d.resize(400);
+    return b(games::qvfr_off(games::qvfr_off_reason_from(reason), d.c_str()));
+}
+
+// [experiment] qvfr_off_test from the launch's ini, read at the first ask (a mod's early start, X-Plane's, comes before
+// the layer's load_experiment; reading it again there changes nothing).
+int32_t host_qvfr_off_test(int32_t when) {
+    static std::once_flag loaded;
+    std::call_once(loaded, [] {
+        const wchar_t* ini = host_ini_path();
+        games::qvfr_off_test_load(ini && *ini ? ini : mods_ini().c_str());
+    });
+    if (when == SQVFR_QVFR_OFF_TEST_VALUE)
+        return games::qvfr_off_test_value();
+    return b(when == SQVFR_QVFR_OFF_TEST_START ? games::qvfr_off_test_start() : games::qvfr_off_test_due());
+}
+
 uint64_t host_car_lighting_bits() { return car_lighting_current_bits(); }
 
 // A mod or setting name: a-z, 0-9, _ (and - in a mod id), up to 32 (launcher/mod_catalog.h valid_mod_name).
@@ -607,6 +631,8 @@ const SqvfrHost& host_table() {
         h.gpu_load_latest = host_gpu_load_latest;
         h.view_rect = host_view_rect;
         h.extension = host_extension;
+        h.qvfr_off = host_qvfr_off;
+        h.qvfr_off_test = host_qvfr_off_test;
         return h;
     }();
     return host;
