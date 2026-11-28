@@ -754,52 +754,52 @@ EyeFocus* focus_for(const std::vector<float>& f) {
                           chosenOut[0], chosenOut[1], outW, outH);
         }
         focusScale = effective_focus_scale();
-        focusW = focusScale >= 100 ? outW
-                                   : std::max(16, 4 * static_cast<int>(std::lround((outW * focusScale / 100.0 - 2) / 4.0)) + 2);
-        focusH = focusScale >= 100 ? outH : std::max(16, static_cast<int>(std::lround(outH * focusScale / 100.0)));
         // The room (room_plan.h): ACC's targets beside its eyes hold the pair as drawn, or the pair is drawn smaller to
         // fit, the focus views' DLSS (when it runs: ACC's DLSS on) bringing it back up to 3x; past that, or without our
         // DLSS, the shown size comes down with it (the focus density limited: the compositor scales the views to the
         // box). Every setting keeps the room and multi-view rendering (2026-11-28: past a fixed 200% the room was
         // dropped at a low periphery or a big box; densities go to 400%).
         roomFit = 1;
-        const bool room = roomScale > 1.001 && eyeBuffer[0] > 0 && eyeBuffer[1] > 0;
-        if (room || (mainHzb[0] && mainHzb[1])) {
+        {
+            FocusSizingIn in;
+            in.outW = outW;
+            in.outH = outH;
+            in.focusScale = focusScale;
+            in.room = roomScale > 1.001 && eyeBuffer[0] > 0 && eyeBuffer[1] > 0;
+            in.bufferW = eyeBuffer[0];
+            in.bufferH = eyeBuffer[1];
             // The eyes' output width (the cut's): from the eye's View once known; before it (the first sizing, at the
             // session's first frames) ACC's output or its targets' share, not 0 (2026-11-28 run: the first focus views
             // made 3090 wide for a room that held 1542, made again a frame later at the heaviest moment).
-            int eyeOut = static_cast<int>(eyes[0].eyeSize[0] / roomScale + 0.5);
-            if (eyeOut < 16)
-                eyeOut = outputSize[0] > 0 ? static_cast<int>(std::lround(outputSize[0]))
-                                           : static_cast<int>(std::lround((eyeBuffer[0] / roomScale - 4) / 2));
-            const int eyeGap = eyes[1].valid ? std::max(2, static_cast<int>(std::lround(eyes[1].eyeRectMin[0] - eyes[0].eyeSize[0]))) : 2;
-            // (16 pixels kept spare: the cut's own rounding of the eyes' size)
-            double fit = room ? room_fit_scale(eyeBuffer[0], eyeBuffer[1], eyeOut, eyeGap + 16, focusW, focusH, kGap) : 1.0;
-            // ... and the focus pair's HZB at half its size within the HZB's twin (the game's HZB size)
-            if (mainHzb[0] && mainHzb[1])
-                fit = std::min({fit, (static_cast<double>(mainHzb[0]) - 2) / focusW, 2.0 * mainHzb[1] / focusH});
-            // ... and what the room really held when room_fits measured it (the cut's own sizes)
-            if (room && roomMaxFocus[0] > 0 && roomMaxFocus[1] > 0)
-                fit = std::min({fit, static_cast<double>(roomMaxFocus[0]) / focusW, static_cast<double>(roomMaxFocus[1]) / focusH});
-            if (fit < 0.999 && fit > 0) {
-                const int shrunkW = std::max(16, 4 * static_cast<int>(std::floor((focusW * fit - 2) / 4.0)) + 2);
-                const int shrunkH = std::max(16, static_cast<int>(std::floor(focusH * fit)));
-                const bool upscaler = !roomNoDlss && accDlssRunning && config.dlaa;
-                const int maxUp = upscaler ? 3 : 1;  // (DLSS's ultra performance ratio)
-                const int chosenW = outW, chosenH = outH;
-                if (maxUp * shrunkW < outW || maxUp * shrunkH < outH) {
-                    outW = std::min(outW, std::max(16, 4 * static_cast<int>(std::floor((maxUp * shrunkW - 2) / 4.0)) + 2));
-                    outH = std::min(outH, maxUp * shrunkH);
-                }
-                roomFit = fit;
-                focusW = shrunkW;
-                focusH = shrunkH;
+            in.eyeOut = static_cast<int>(eyes[0].eyeSize[0] / roomScale + 0.5);
+            if (in.eyeOut < 16)
+                in.eyeOut = outputSize[0] > 0 ? static_cast<int>(std::lround(outputSize[0]))
+                                              : static_cast<int>(std::lround((eyeBuffer[0] / roomScale - 4) / 2));
+            in.eyeGap = eyes[1].valid ? std::max(2, static_cast<int>(std::lround(eyes[1].eyeRectMin[0] - eyes[0].eyeSize[0]))) : 2;
+            in.hzbW = mainHzb[0];
+            in.hzbH = mainHzb[1];
+            in.roomMaxW = roomMaxFocus[0];
+            in.roomMaxH = roomMaxFocus[1];
+            in.capW = capW;
+            in.capH = capH;
+            in.capOutW = capOutW;
+            in.capOutH = capOutH;
+            in.upscaler = !roomNoDlss && accDlssRunning && config.dlaa;
+            // The room, the HZB and the twins (room_plan.h plan_focus_size; tests/acc_room_plan_test.cpp replays the runs'
+            // live steps through it)
+            const FocusSizing z = plan_focus_size(in, kGap);
+            const int chosenW = outW;
+            focusW = z.focusW;
+            focusH = z.focusH;
+            outW = z.outW;
+            outH = z.outH;
+            if (z.fit < 0.999) {
+                roomFit = z.fit;
                 simqvfr::logf("acc api focus: the room: each focus view drawn at %dx%d to fit beside the eyes in ACC's %gx%g "
                               "targets%s, shown at %dx%d%s", focusW, focusH, eyeBuffer[0], eyeBuffer[1],
-                              upscaler ? " (Sim-QVFR's DLSS bringing it up)" : "", outW, outH,
+                              in.upscaler ? " (Sim-QVFR's DLSS bringing it up)" : "", outW, outH,
                               outW < chosenW ? " (the focus density limited by the room)" : "");
                 totals.focusDensityLimited = outW < chosenW ? static_cast<double>(outW) / chosenW : 1.0;
-                (void)chosenH;
             }
         }
         totals.focusSize[0] = focusW;

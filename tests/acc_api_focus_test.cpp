@@ -790,22 +790,28 @@ int SIM_QVFR_TEST_MAIN() {
     // Round 3's frames: 0-4 at round 1's size; 5 the live change (within the twins), gates on 6-8; 10 everything made
     // again at the same size (as before this change), gates on 11-13 under the same still gaze: every gate value must be
     // the same both ways (what the live change keeps is exactly what remaking gives); 15 back to round 1's size.
-    for (int frame = 0; frame < (round == 3 ? 17 : 5); ++frame) {
-        if (round == 3 && frame == 5) {
+    for (int frame = 0; frame < (round == 3 ? 19 : 5); ++frame) {
+        // a run of live steps as a player makes them (the box narrowed, then the density down), each a frame apart
+        if (round == 3 && frame == 5)
             tSoft = acc::api_focus_totals();
+        if (round == 3 && frame == 5)
+            acc::api_focus_set_layout(70, 60, 0.36, 0.45);
+        if (round == 3 && frame == 6)
+            acc::api_focus_set_layout(70, 52, 0.36, 0.36);
+        if (round == 3 && frame == 7) {
             acc::api_focus_set_layout(62, 46, 0.32, 0.32);  // (the density as round 1: about 1 focus pixel per eye pixel)
             acc::api_focus_test_more_gates(3);
         }
-        if (round == 3 && frame == 9)
+        if (round == 3 && frame == 11)
             tSoftEnd = acc::api_focus_totals();
-        if (round == 3 && frame == 10) {
+        if (round == 3 && frame == 12) {
             tHard = acc::api_focus_totals();
             acc::api_focus_test_remake();
             acc::api_focus_test_more_gates(3);
         }
-        if (round == 3 && frame == 14)
+        if (round == 3 && frame == 16)
             tHardEnd = acc::api_focus_totals();
-        if (round == 3 && frame == 15)
+        if (round == 3 && frame == 17)
             acc::api_focus_set_layout(78, 60, 0.4, 0.45);  // back to round 1's (within the twins: resized, not made again)
         if (round == 2 && frame == 0) {  // the reflections' switch twice: traced again, then the hybrid;
             acc::api_focus_test_switch(2);
@@ -1219,7 +1225,7 @@ int SIM_QVFR_TEST_MAIN() {
                 if (round == 1) {
                     ++atlases;
                     std::memcpy(lastUv, uv, sizeof(uv));
-                } else if (frame > 5 && frame <= 9) {
+                } else if (frame > 7 && frame <= 11) {
                     ++atlases3;
                     std::memcpy(lastUv3, uv, sizeof(uv));
                 }
@@ -1591,13 +1597,13 @@ int SIM_QVFR_TEST_MAIN() {
         check(inside, what);
     }
     {  // round 3: a live change within the twins' capacity
-        std::snprintf(what, sizeof(what), "a live change to smaller focus views and box: %llu resized within their twins, "
+        std::snprintf(what, sizeof(what), "three live steps to smaller focus views and box: %llu resized within their twins, "
                       "%llu made again (none), the focus views now %dx%d (62x46 asked), the atlas in %d of 4 frames after it: "
                       "the right focus view %.4f x %.4f of it",
                       tSoftEnd.focusResizes - tSoft.focusResizes, tSoftEnd.focusRemakes - tSoft.focusRemakes,
                       tSoftEnd.focusSize[0], tSoftEnd.focusSize[1], atlases3, lastUv3[3][2], lastUv3[3][3]);
         const float aw = 2 * std::max(192.0f, 62.0f), ah = 2 * std::max(144.0f, 46.0f);
-        check(tSoftEnd.focusResizes - tSoft.focusResizes == 1 && tSoftEnd.focusRemakes == tSoft.focusRemakes &&
+        check(tSoftEnd.focusResizes - tSoft.focusResizes == 3 && tSoftEnd.focusRemakes == tSoft.focusRemakes &&
                   tSoftEnd.focusSize[0] == 62 && tSoftEnd.focusSize[1] == 46 && atlases3 >= 3 &&
                   std::fabs(lastUv3[3][2] - 62 / aw) < 1e-5f && std::fabs(lastUv3[3][3] - 46 / ah) < 1e-5f,
               what);
