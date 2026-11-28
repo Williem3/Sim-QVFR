@@ -84,10 +84,25 @@ struct DlssRun {
     // DLSS keeps the lights itself, with its own motion and history: nothing of ours to strobe or smear. NVIDIA DLSS
     // only (FSR's auto exposure has no scale). Earlier, PR 41 put the drawn peaks back over DLSS's output: they strobed
     // with the jitter, and every hold tried left trails (headset runs 2026-11-22).
+    //
+    // kLightGlowBrightLights (200, "Bright lights", experimental): PR 41's own method (fabz011) instead, for the lights
+    // the lowered exposure can't keep (under a texel: DLSS drops them at any exposure). DLSS's exposure stays its own;
+    // after the upscaler (DLSS or AMD FSR) each view's output is merged with the view as drawn: where a drawn texel is
+    // brighter than `highlightFloor` (the HDR scene's luminance), `highlightRatio` times brighter than the output and
+    // its 3x3 neighbourhood's peak, it comes back over the output (by `highlightStrength`, 0..1), so the bloom sees the
+    // light's peak again. Its per-view textures are made from the views' own sizes only while it is chosen (released
+    // when it isn't, at a new size, another upscaler and the end). It may strobe on distant lights with the jitter.
     int lightGlow = 0;
     double glowScaleLow = 0.01;
     double glowScaleHigh = 0.003;
+    // Bright lights' thresholds (PR 41's, tested in LMU on SteamVR, day and night: 20 and 4 keep the night lights'
+    // bloom without sparkle in daylight; 1 and 2 caught sunlit paint and edges too).
+    double highlightFloor = 20.0;
+    double highlightRatio = 4.0;
+    double highlightStrength = 1.0;
 };
+// DlssRun::lightGlow's Bright lights (engine/dlss_settings.h kDlssLightGlowBright).
+inline constexpr int kLightGlowBrightLights = 200;
 
 // The game's side: eye `eye`'s pass's view matrix (world -> view, row vectors) and projection as rendered (jitter
 // included, the ordinary depth convention; see DlssRun::depthReversed), each 4x4 row-major. False: not available.
@@ -108,14 +123,20 @@ struct DlssLive {
     int eyePreset = -1;   // DlssRun::eyePreset
     int textureSharpening = 0;  // DlssRun::textureSharpening (no new feature: taken at once)
     int upscaler = 0;           // DlssRun::upscaler (every view's feature made again by the other)
-    int lightGlow = 0;          // DlssRun::lightGlow (no new feature: taken at once)
+    int lightGlow = 0;          // DlssRun::lightGlow (no new feature: taken at once; Bright lights' textures made at the
+                                // next pass, let go of when it's left)
 };
 void dlss_live(const DlssLive& live);
 // Checks: how long the settings must hold before a change that makes features again is taken (500 ms in the game).
 void dlss_live_settle_for_tests(int ms);
 // Checks: the views evaluated at a lowered exposure (DlssRun::lightGlow) since the module started.
 unsigned long long dlss_light_glow_views_total();
-// DLSS's exposure scale for a light glow in percent (DlssRun::lightGlow, glowScaleLow, glowScaleHigh): 1 at 0.
+// Checks: the views merged with their drawn peaks (Bright lights, DlssRun::lightGlow 200) since the module started, and
+// the views holding Bright lights' textures now.
+unsigned long long dlss_bright_lights_views_total();
+int dlss_bright_lights_views_held();
+// DLSS's exposure scale for a light glow in percent (DlssRun::lightGlow, glowScaleLow, glowScaleHigh): 1 at 0 and for
+// Bright lights (above 100: kLightGlowBrightLights).
 double dlss_light_glow_scale(int percent, double low, double high);
 // The end of xrLocateViews for the game's stereo views: this frame's jitter put into their FOV.
 void dlss_jitter_views(XrView* views, uint32_t count);

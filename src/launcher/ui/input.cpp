@@ -221,7 +221,6 @@ void activate(Ctl id, int option) {
     case kCorridorPreset:
     case kDlssFocusPreset:
     case kDlssEyePreset:
-    case kDlssGlow:
     case kNrOrder:
     case kFgMultiplier:
     case kFgScale:
@@ -257,6 +256,7 @@ void activate(Ctl id, int option) {
     case kFgRelease:
     case kDlssFocusMode:
     case kDlssSharpening:
+    case kDlssGlow:
     case kNrStyle:
     case kNrPreset:
     case kShapePointPick: open_popup(id); return;

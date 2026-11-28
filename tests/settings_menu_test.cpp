@@ -1398,9 +1398,12 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
               "DLSS card: Light glow after texture sharpening, off by default, Left from Off stays there");
         check(menu_key(dm, MenuKey::Right) && dm.values.dlss.lightGlow == 50 &&
                   line_of(dm, MenuItem::DlssLightGlow).value == L"Low" && menu_key(dm, MenuKey::Right) &&
-                  dm.values.dlss.lightGlow == 100 && line_of(dm, MenuItem::DlssLightGlow).value == L"High" &&
-                  !menu_key(dm, MenuKey::Right),
-              "DLSS card: Light glow steps to Low (50), then High (100), the last");
+                  dm.values.dlss.lightGlow == 100 && line_of(dm, MenuItem::DlssLightGlow).value == L"High",
+              "DLSS card: Light glow steps to Low (50), then High (100)");
+        check(menu_key(dm, MenuKey::Right) && dm.values.dlss.lightGlow == 200 &&
+                  line_of(dm, MenuItem::DlssLightGlow).value == L"Bright lights (experimental)" &&
+                  !menu_key(dm, MenuKey::Right) && menu_key(dm, MenuKey::Left) && dm.values.dlss.lightGlow == 100,
+              "DLSS card: Light glow's last step Bright lights (200), no wrap; Left back to High");
         dm.values.dlss.lightGlow = 0;
         const auto has_note = [&](const wchar_t* start) {
             for (const std::wstring& n : menu_notes(dm))
@@ -1427,6 +1430,20 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                       !has(fm, MenuItem::DlssEyePreset) && line_of(fm, MenuItem::DlssFocusMode).value == L"Native AA" &&
                       line_of(fm, MenuItem::HeadDlss).label == L"FSR",
                   "Right takes AMD FSR: the focus views (DLAA named Native AA) and texture sharpening; the card is FSR's");
+            {  // Light glow under FSR: Off and Bright lights only (Low and High lower DLSS's exposure)
+                SettingsMenu gm = fm;
+                pick(gm, MenuItem::DlssLightGlow);
+                gm.values.dlss.lightGlow = 0;
+                check(line_of(gm, MenuItem::DlssLightGlow).value == L"Off" && menu_key(gm, MenuKey::Right) &&
+                          gm.values.dlss.lightGlow == 200 &&
+                          line_of(gm, MenuItem::DlssLightGlow).value == L"Bright lights (experimental)" &&
+                          !menu_key(gm, MenuKey::Right) && menu_key(gm, MenuKey::Left) && gm.values.dlss.lightGlow == 0,
+                      "FSR: Light glow steps Off, Bright lights (200), the last; Left back to Off");
+                gm.values.dlss.lightGlow = 100;
+                check(line_of(gm, MenuItem::DlssLightGlow).value == L"Off" && menu_key(gm, MenuKey::Right) &&
+                          gm.values.dlss.lightGlow == 200,
+                      "FSR: High (DLSS's) reads Off under FSR; Right takes Bright lights");
+            }
             check(menu_key(fm, MenuKey::Left) && fm.values.dlss.upscaler == 0 && has(fm, MenuItem::DlssFocusPreset),
                   "back to NVIDIA DLSS, its presets again");
             check(!has(dm, MenuItem::DlssUpscaler), "DLSS card without the experiment: no Upscaler row");
@@ -1484,6 +1501,20 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         WritePrivateProfileStringW(L"dlss", L"light_glow", L"80", ini.c_str());
         const DlssSettings odd = read_dlss_settings(ini.c_str());
         check(odd.lightGlow == 100, "[dlss]: a light glow between the steps snaps to the nearest (80: High)");
+        {  // light_glow: the old values as before, Bright lights (200), each written back (a file of its own)
+            const std::wstring glowIni = temp_path(L"simqvfr-menu-glow.ini");
+            for (const auto& [text, value] : {std::pair{L"0", 0}, std::pair{L"50", 50}, std::pair{L"100", 100},
+                                             std::pair{L"200", 200}, std::pair{L"190", 200}}) {
+                DeleteFileW(glowIni.c_str());
+                WritePrivateProfileStringW(L"dlss", L"light_glow", text, glowIni.c_str());
+                const DlssSettings g = read_dlss_settings(glowIni.c_str());
+                check(g.lightGlow == value && write_dlss_settings(glowIni.c_str(), g) &&
+                          read_dlss_settings(glowIni.c_str()).lightGlow == value,
+                      "[dlss]: light_glow 0 / 50 / 100 read as before, 200 Bright lights (190 snaps to it), written back");
+            }
+            DeleteFileW(glowIni.c_str());
+        }
+
         check(odd.focusScale == 58 && odd.focusPreset == 0 && odd.textureSharpening == 2,
               "[dlss]: a scale between modes snaps to the nearest; a preset not offered reads as NGX's default; a "
               "sharpening past the last reads as the last");

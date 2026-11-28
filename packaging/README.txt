@@ -433,8 +433,10 @@ DLSS works; the gain is subtle, most in the periphery. On at launch it changes w
 a stutter; turned on from Off it starts at the next launch (off, it costs nothing). If fine patterns
 shimmer, a step lower.
 Light glow (DLSS card, or the headset menu's DLSS page; Off by default, Low or High; NVIDIA DLSS only)
-lowers the exposure DLSS works at, so headlights and floodlights at night keep their bloom. It changes
-while you drive, without a stutter.
+lowers the exposure DLSS works at, so headlights and floodlights at night keep their bloom. Bright lights
+(experimental, also under FSR) instead puts the lights' brightest pixels as the game drew them back over
+the upscaled picture, so even small distant streetlights keep their bloom; distant lights may flicker.
+It changes while you drive, without a stutter.
 With DLSS on, LMU's MSAA can go off. Other cars' motion (on by default, the DLSS card's advanced
 options) gives DLSS each other car's motion, so passing cars don't smear; in a full field about 0.5 ms
 of CPU and 0.2-0.5 ms of GPU a frame. Applies at the next launch.
