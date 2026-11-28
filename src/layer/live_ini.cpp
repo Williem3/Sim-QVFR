@@ -48,10 +48,13 @@ void live_resolution(const LiveSettings& l) {
     // the height.
     const bool columns = game->qvfr_eye_columns(),
                oneSize = (columns && game->qvfr_one_view_size()) || game->qvfr_separate_views();
-    game->qvfr_set_live_layout(
-        oneSize   ? views4_live_one_size(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch)
+    Views4Layout liveLayout =
+        game->qvfr_focus_own_targets() ? views4_live_own_focus(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch)
+        : oneSize ? views4_live_one_size(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch)
         : columns ? views4_live_eye_columns(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch)
-                  : views4_live(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch));
+                  : views4_live(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch);
+    // (focus views in the adapter's own images, ACC's API path: views4_live_own_focus, the sizes asked)
+    game->qvfr_set_live_layout(liveLayout);
     const Views4Fit fit = oneSize   ? views4_fit_one_size(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch)
                           : columns ? views4_fit_eye_columns(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch)
                                     : views4_fit(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch);

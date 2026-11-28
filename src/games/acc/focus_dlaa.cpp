@@ -1,6 +1,7 @@
 // See focus_dlaa.h.
 #include "focus_dlaa.h"
 #include "periphery_dlaa.h"
+#include "engine/gpu_marks.h"
 
 #include <windows.h>
 #include <d3d11_1.h>
@@ -273,7 +274,10 @@ bool focus_dlaa_run(ID3D11Device* device, ID3D11DeviceContext* context, const Fo
         ev.jitterY = -v.jitter[1] * f.height / 2;
         ev.reset = !s.evaluated || f.reset;
         unsigned result = 0;
-        if (ngx::evaluate(context, s.feature, ev, result)) {
+        simqvfr::gpu_marks::mark(context, "before our focus DLSS (view)", static_cast<uint64_t>(e));
+        const bool evaluated = ngx::evaluate(context, s.feature, ev, result);
+        simqvfr::gpu_marks::mark(context, "after our focus DLSS (view)", static_cast<uint64_t>(e));
+        if (evaluated) {
             s.evaluated = true;
             ++d.totals.evaluations;
         } else {

@@ -15,6 +15,7 @@
 #include "game.h"
 #include "periphery_dlaa.h"
 #include "room_plan.h"
+#include "../../engine/d3d11_debug.h"
 
 namespace acc {
 namespace {
@@ -80,6 +81,10 @@ public:
     // atlas (built-in compositor or the runtime's). The old 4views path (game memory, instanced stereo pairs each its own
     // width) went on 2026-11-26: branch deprecate/acc-views4-path. [experiment] acc_api_focus=0 or baseline=1: ACC as is.
     void configure(const wchar_t* ini) override {
+        // [experiment] acc_d3d11_debug=1 (development diagnostics): ACC's device made with Direct3D's debug layer, its
+        // messages in the log (engine/d3d11_debug.h). Costs frame time.
+        if (GetPrivateProfileIntW(L"experiment", L"acc_d3d11_debug", 0, ini) != 0)
+            simqvfr::d3d11_debug::install("acc d3d11 debug");
         wchar_t mode[32] = {};
         GetPrivateProfileStringW(L"experiment", L"mode", L"off", mode, 32, ini);
         const bool baseline = GetPrivateProfileIntW(L"experiment", L"baseline", 0, ini) != 0;
@@ -168,11 +173,34 @@ public:
             api_focus_set_gaze(tan, valid, tracked);
     }
     bool wants_gaze() const override { return apiPath_ && apiFocusConfig_.gaze; }
+    // The focus boxes converge where the eyes look (api_focus_fixation_m), as on the old QVFR route
+    double qvfr_fixation_m() const override { return apiPath_ ? api_focus_fixation_m() : 0.0; }
     // The focus views' sizes live (the periphery stays at ACC's launch size).
     bool qvfr_live_resolution() const override { return apiPath_; }
+    // Live sizes and the box wait until the menu settles (kLiveSettleMs, 1 s, without a change: menu steps come ~0.4 s apart): a run of steps (300% down to
+    // 150%, a box 40% down to 20%) makes the focus views and the cut once, at the size chosen, not at every step on the
+    // way (2026-11-28: each step remade the twins and our DLSS's features). The layer composes with the box each
+    // recorded frame carries (Views4Frame focusTan), so the picture keeps the old box whole until the new one comes.
+    static constexpr ULONGLONG kLiveSettleMs = 1000;
     void qvfr_set_live_layout(const Views4Layout& live) override {
         if (!apiPath_)
             return;
+        pendingLayout_ = live;
+        livePending_ = true;
+        liveChangedAt_ = GetTickCount64();
+    }
+    void apply_live_layout() {
+        if (boxPending_) {
+            boxPending_ = false;
+            box_[0] = pendingBox_[0];
+            box_[1] = pendingBox_[1];
+            if (!livePending_)
+                send_focus_size();
+        }
+        if (!livePending_)
+            return;
+        livePending_ = false;
+        const Views4Layout& live = pendingLayout_;
         layout_.focus = live.focus;
         layout_.focusHeight = live.focusHeight;
         send_focus_size();
@@ -186,9 +214,20 @@ public:
     void qvfr_set_live(double focus, double focusY, double, bool) override {
         if (!apiPath_)
             return;
-        box_[0] = focus;
-        box_[1] = focusY > 0 ? focusY : focus;
-        send_focus_size();
+        const double y = focusY > 0 ? focusY : focus;
+        if (pendingBox_[0] == focus && pendingBox_[1] == y)
+            return;  // (called at every live change: the box itself unchanged)
+        pendingBox_[0] = focus;
+        pendingBox_[1] = y;
+        if (!(box_[0] > 0) || !boxSet_) {  // the first one (the launch box): at once
+            boxSet_ = true;
+            box_[0] = focus;
+            box_[1] = y;
+            send_focus_size();
+            return;
+        }
+        boxPending_ = true;
+        liveChangedAt_ = GetTickCount64();
     }
     bool qvfr_dlss_held() override { return false; }
     void qvfr_target_sizes(int (&render)[2], int (&output)[2]) override {
@@ -207,6 +246,8 @@ public:
     bool observes_d3d11() const override { return apiPath_; }
     void frame_end() override {
         if (apiPath_) {
+            if ((livePending_ || boxPending_) && GetTickCount64() - liveChangedAt_ >= kLiveSettleMs)
+                apply_live_layout();
             api_focus_frame_end();
             if (peripheryDlaaTry_ && ++peripheryDlaaFrames_ % 90 == 0 && periphery_dlaa_install(peripheryDlaa_))
                 peripheryDlaaTry_ = false;  // _nvngx.dll loaded later than the session (ACC's DLSS switched on)
@@ -278,6 +319,11 @@ private:
     Views4Layout layout_;       // the focus views' share of the native eye (launch, then live)
     double launchOuter_ = 0;    // the periphery's share at launch (R2's cut scales down from it)
     double box_[2] = {0.3, 0.3};
+    Views4Layout pendingLayout_;       // the last live layout asked, waiting for the menu to settle
+    bool livePending_ = false;
+    double pendingBox_[2] = {0, 0};    // the last box asked (qvfr_set_live), waiting likewise
+    bool boxPending_ = false, boxSet_ = false;
+    ULONGLONG liveChangedAt_ = 0;
     uint32_t offered_[2] = {0, 0};
     ApiFocusConfig apiFocusConfig_;
 };
