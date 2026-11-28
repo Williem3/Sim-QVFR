@@ -6,6 +6,9 @@
 #include <mutex>
 #include <vector>
 
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+
 #include "probe/frame_parts.h"
 #include "games/adapter.h"
 #include "log.h"
@@ -32,10 +35,18 @@ bool v4d3d11_resources(XrSession session, int64_t format) {
         v4d3d11.retiredChain = XR_NULL_HANDLE;
     }
     const bool growing = v4d3d11.outChain != XR_NULL_HANDLE;
+    static unsigned vramRetry = 0;
+    static double vramLogged = 0;
     if (growing) {
         bool grow;
         {
             std::lock_guard guard(quad.mutex);
+            // A chain capped by the video memory left: memory is looked at again every 900 compositions (a remake's
+            // twins gone, the runtime's own memory back), the chain grown when it now fits.
+            if (v4d3d11.outDensity.vramCap >= 1 && ++vramRetry >= 900) {
+                vramRetry = 0;
+                v4d3d11.outDensity.vramCap = 0;  // (the next composition's views4_output_density lifts the cap)
+            }
             const OutputDensity& d = v4d3d11.outDensity;
             grow = !v4d3d11.growFailed && d.target > d.chainScale + 1e-9 && d.cap > d.chainScale + 1e-9;
         }
@@ -62,6 +73,45 @@ bool v4d3d11_resources(XrSession session, int64_t format) {
     if (!device || !nativeW || !nativeH) {
         log_line("views4 d3d11: no D3D11 device or native eye size; the headset shows views 0-1");
         return growing;
+    }
+    // Within the video memory left (output_vram_scale): a chain the game's memory can't take is made smaller, and the
+    // output density stays capped there for the session (no larger chain asked for every frame).
+    if (density.chainScale > 1) {
+        Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
+        Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+        Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter3;
+        DXGI_QUERY_VIDEO_MEMORY_INFO m{};
+        if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi))) && SUCCEEDED(dxgi->GetAdapter(&adapter)) &&
+            SUCCEEDED(adapter.As(&adapter3)) &&
+            SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &m)) && m.Budget) {
+            // (a larger chain replaces the one held: its memory comes back)
+            const double held = growing ? 2.0 * 4.0 * 2.0 * v4d3d11.outW * v4d3d11.outH * 3 : 0.0;
+            const double headroom = static_cast<double>(m.Budget) - static_cast<double>(m.CurrentUsage) + held;
+            const double reserve = 1024.0 * 1024.0 * 1024.0;
+            const double fits = output_vram_scale(density.chainScale, nativeW, nativeH, 3, headroom, reserve);
+            const bool capped = fits < density.chainScale - 1e-9;
+            if (!capped || std::fabs(fits - vramLogged) > 1e-9)
+                logf("views4 d3d11: video memory %llu MB used of a %llu MB budget before the output chain at %.0f%% of the "
+                     "native eye%s",
+                     static_cast<unsigned long long>(m.CurrentUsage >> 20), static_cast<unsigned long long>(m.Budget >> 20),
+                     density.chainScale * 100, capped ? "" : " (it fits)");
+            if (capped) {
+                std::lock_guard guard(quad.mutex);
+                const double was = density.chainScale;
+                v4d3d11.outDensity.vramCap = fits;
+                density.vramCap = fits;
+                views4_output_chain(density);
+                if (std::fabs(fits - vramLogged) > 1e-9)
+                    logf("views4 d3d11: the output chain at %.0f%% of the native eye, not %.0f%%: the video memory left (%.0f "
+                         "MB, 1024 MB kept for the game) takes no more; looked at again every 900 compositions",
+                         density.chainScale * 100, was * 100, headroom / (1024.0 * 1024.0));
+                vramLogged = fits;
+                if (growing && density.chainScale <= v4d3d11.outDensity.chainScale + 1e-9) {
+                    v4d3d11.outDensity.cap = std::min(v4d3d11.outDensity.cap, fits);
+                    return true;  // the chain it has is as large as memory allows
+                }
+            }
+        }
     }
     if (!v4d3d11.compositor.ready() && !v4d3d11.compositor.initialize(device, static_cast<DXGI_FORMAT>(format))) {
         log_line("views4 d3d11: compositor unavailable; the headset shows views 0-1");

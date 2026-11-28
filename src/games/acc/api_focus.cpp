@@ -3125,6 +3125,10 @@ struct ValueMap {
     // level's eye size is the buffer's quarter: 1/(H/4) = 4/BH at every launch size, 2026-11-25 root-cause analysis):
     // focus_cb decides by its float2 partner.
     std::vector<double> buffers;
+    // Eye values standing for two focus values (clean, below): outside the cut, a float2 holding one is mapped as a pair
+    // (eyePairMaps) when it is one. ACC's room at exactly 200% makes the eye's H the targets' BH/2 (1250 of 2500), so a
+    // single value can't tell the eye's height (the focus view's 1237) from the half target's (624), sorted.
+    std::vector<double> ambiguous;
     // The cut only: width/height pairs (as UE stores them, x then y) of the targets' sizes at each level and of the
     // eye's, each as is, inverse, twice inverse and half inverse. A pair matching the targets' alone is the targets'
     // even where each of its values alone is also an eye value (2076, 834 at a 40% launch).
@@ -3308,13 +3312,20 @@ void build_value_map() {
     add((hh - 0.5) / bhh, (fhh - 0.5) / fbhh);
     add((x1h + 0.5) / bwh, (fx1h + 0.5) / fbwh);
     add((x1h + wh - 0.5) / bwh, (fx1h + fwh - 0.5) / fbwh);
+    valueMap.ambiguous.clear();
     const auto clean = [](std::vector<std::pair<double, double>>& v) {
-        v.erase(std::remove_if(v.begin(), v.end(), [](const auto& e) { return !(e.first > 0) || e.first == e.second; }),
-                v.end());
+        // (ambiguity first: an eye value that is also one the focus view keeps, its own, still stands for two)
+        v.erase(std::remove_if(v.begin(), v.end(), [](const auto& e) { return !(e.first > 0); }), v.end());
         std::sort(v.begin(), v.end());
+        for (size_t k = 1; k < v.size(); ++k)
+            if (std::fabs(v[k].first - v[k - 1].first) <= 1e-7 * v[k].first &&
+                std::fabs(v[k].second - v[k - 1].second) > 1e-6 * std::fabs(v[k].second))
+                valueMap.ambiguous.push_back(v[k].first);
+        v.erase(std::remove_if(v.begin(), v.end(), [](const auto& e) { return e.first == e.second; }), v.end());
         v.erase(std::unique(v.begin(), v.end(), [](const auto& a, const auto& b) {
                     const bool same = std::fabs(a.first - b.first) <= 1e-7 * a.first;
-                    // Two of the eye's values equal with different focus values: only the first is mapped.
+                    // Two of the eye's values equal with different focus values: only the first is mapped alone (a
+                    // float2 holding it outside the cut by its pair: map_round_pair).
                     if (same && std::fabs(a.second - b.second) > 1e-6 * std::fabs(a.second))
                         simqvfr::logf("acc api focus: value map: the eye's %.7g stands for two values (focus %.7g and "
                                       "%.7g); the first is used",
@@ -3341,19 +3352,40 @@ void build_value_map() {
     valueMap.bufferPairs.clear();
     valueMap.eyePairs.clear();
     valueMap.eyePairMaps.clear();
-    if (cutPhase) {
+    {
+        // The eye's float2s (sizes, inverse sizes, eye-over-target UV scales) as pairs. In the cut the targets keep
+        // their size; outside it the focus view's twins have their own. Outside the cut a pair maps only where one of
+        // its values is too round to map alone (focus_cb): ACC's room at exactly 200% makes the post chain's H/BH 0.5
+        // and its screen rule's H/2BH 0.25, which single values never map (2026-11-28 run at 250% x 30%: the focus
+        // view's tonemap read the top half of its input, the image stretched 2x down).
+        auto& m = valueMap.eyePairMaps;
         for (int k = 0; k <= 3; ++k) {
             const double ex = halved(w, k), ey = halved(h, k), cx = halved(fw, k), cy = halved(fh, k);
             const double bx = bw / (1 << k), by = bh / (1 << k);
-            auto& m = valueMap.eyePairMaps;
+            const double fbx = cutPhase ? bx : (k == 0 ? fbw : std::ceil(fbw / (1 << k))),
+                         fby = cutPhase ? by : (k == 0 ? fbh : std::ceil(fbh / (1 << k)));
             m.push_back({ex, ey, cx, cy});
             for (const double s2 : {1.0, 2.0, 0.5})
                 m.push_back({s2 / ex, s2 / ey, s2 / cx, s2 / cy});
-            m.push_back({ex / bx, ey / by, cx / bx, cy / by});
-            m.push_back({bx / ex, by / ey, bx / cx, by / cy});
+            m.push_back({ex / bx, ey / by, cx / fbx, cy / fby});
+            m.push_back({bx / ex, by / ey, fbx / cx, fby / cy});
         }
-        for (const auto& e : valueMap.eyePairMaps)
-            valueMap.eyePairs.push_back({e[0], e[1]});
+        if (!cutPhase) {  // UE's ScreenPositionScaleBias (W/2BW, -H/2BH, offset x, H/2BH): scale and offset pairs
+            m.push_back({w / (2 * bw), h / (2 * bh), fw / (2 * fbw), fh / (2 * fbh)});
+            m.push_back({(x1 + w / 2) / bw, h / (2 * bh), (fx1 + fw / 2) / fbw, fh / (2 * fbh)});
+            // and the targets' own pairs at each level (sizes, inverse sizes): the other reading of an ambiguous value
+            for (int k = 0; k <= 4; ++k)
+                for (const bool up : {false, true}) {
+                    const double bx = up ? std::ceil(bw / (1 << k)) : bw / (1 << k), by = up ? std::ceil(bh / (1 << k)) : bh / (1 << k);
+                    const double fbx = k == 0 ? fbw : std::ceil(fbw / (1 << k)), fby = k == 0 ? fbh : std::ceil(fbh / (1 << k));
+                    m.push_back({bx, by, fbx, fby});
+                    for (const double s2 : {1.0, 2.0, 0.5})
+                        m.push_back({s2 / bx, s2 / by, s2 / fbx, s2 / fby});
+                }
+        }
+        if (cutPhase)
+            for (const auto& e : valueMap.eyePairMaps)
+                valueMap.eyePairs.push_back({e[0], e[1]});
     }
     if (cutPhase) {
         const auto forms = [](std::vector<std::array<double, 2>>& out, double x, double y) {
@@ -3397,6 +3429,7 @@ void build_value_map() {
     }
     clean(all);
     clean(px);
+    std::sort(valueMap.ambiguous.begin(), valueMap.ambiguous.end());
     valueMap.entries = std::move(all);
     valueMap.pixels = std::move(px);
 }
@@ -3424,15 +3457,17 @@ int pair_class(float fx, float fy) {
     const bool b = in(valueMap.bufferPairs), e = in(valueMap.eyePairs);
     return b && !e ? 1 : e && !b ? 2 : 0;
 }
-// The cut value of an eye pair (x, y) (valueMap.eyePairMaps), false: none.
+// Too round to map alone (build_value_map): small integers, 0.5, 0.25, 0.125.
+bool round_value(double v) {
+    v = std::fabs(v);
+    return (v <= 16 && std::fabs(v - std::round(v)) < 1e-7 * std::max(1.0, v)) || std::fabs(v - 0.5) < 1e-9 ||
+           std::fabs(v - 0.25) < 1e-9 || std::fabs(v - 0.125) < 1e-9;
+}
+// The focus value of an eye pair (x, y) (valueMap.eyePairMaps), false: none.
 bool eye_pair_map(float fx, float fy, double& mx, double& my) {
     const double x = std::fabs(as_number(fx)), y = std::fabs(as_number(fy));
     // Round pairs ((0.5, 1), (2, 1): weights and settings in many passes, 2026-11-25 offline check) are never the
     // eye's, even where the quarter level's W/BW is exactly 0.5 and H/BH exactly 1.
-    const auto round_value = [](double v) {
-        return (v <= 16 && std::fabs(v - std::round(v)) < 1e-7 * std::max(1.0, v)) || std::fabs(v - 0.5) < 1e-9 ||
-               std::fabs(v - 0.25) < 1e-9 || std::fabs(v - 0.125) < 1e-9;
-    };
     if (round_value(x) && round_value(y))
         return false;
     for (const auto& e : valueMap.eyePairMaps)
@@ -3453,6 +3488,27 @@ void set_like(float like, double v, float& out) {
         return;
     }
     out = static_cast<float>(like < 0 ? -v : v);
+}
+bool is_ambiguous(double v) {
+    const double a = std::fabs(v);
+    if (!(a > 0))
+        return false;
+    const auto it = std::lower_bound(valueMap.ambiguous.begin(), valueMap.ambiguous.end(), a * (1 - 1e-6));
+    return it != valueMap.ambiguous.end() && std::fabs(*it - a) <= 1e-6 * a;
+}
+// Outside the cut: an eye float2 (x, y) that single values can't map right (one value too round to map alone and the
+// other not, or either standing for two focus values), mapped as a pair into (ox, oy); false: not one of the eye's pairs
+// (left to the single values).
+bool map_round_pair(float x, float y, float& ox, float& oy) {
+    const double nx = as_number(x), ny = as_number(y);
+    if (round_value(nx) == round_value(ny) && !is_ambiguous(nx) && !is_ambiguous(ny))
+        return false;
+    double mx, my;
+    if (!eye_pair_map(x, y, mx, my))
+        return false;
+    set_like(x, mx, ox);
+    set_like(y, my, oy);
+    return true;
 }
 bool is_buffer_value(double v) {
     const double a = std::fabs(v);
@@ -4581,6 +4637,13 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
                 ++i;
                 continue;
             }
+        }
+        // Outside the cut: an eye float2 with one value too round to map alone (H/BH 0.5 in ACC's room at 200%), both.
+        if (!cutPhase && (i & 1) == 0 && i + 1 < src.size() && map_round_pair(src[i], src[i + 1], cbScratch[i], cbScratch[i + 1])) {
+            changed += 2;
+            ++totals.roundPairsMapped;
+            ++i;
+            continue;
         }
         // The cut: a width/height pair that is the targets' alone (pair_class) is left as ACC wrote it, both values.
         if (cutPhase && (i & 1) == 0 && i + 1 < src.size()) {
@@ -12444,6 +12507,58 @@ void api_focus_set_layout(int width, int height, double boxX, double boxY) {
     layoutWanted = true;
 }
 
+bool api_focus_test_map_float2(const ApiFocusTestGeometry& g, float x, float y, float& ox, float& oy) {
+    std::lock_guard guard(mutex);
+    // The geometry set for one build of the map outside the cut (as a per-eye redraw after the eye's DLSS sees it),
+    // the run's own restored after.
+    const ValueMap savedMap = valueMap;
+    const EyeGeometry savedGeom[2] = {preGeometry[0], preGeometry[1]};
+    const float savedBuffer[2] = {eyeBuffer[0], eyeBuffer[1]};
+    const int savedW = focusW, savedH = focusH, savedMapEye = mapEye;
+    const bool savedCut = cutPhase, savedRoom = roomPhase;
+    const double savedScale = roomScale;
+    const UINT savedHzb[2] = {hzbSize[0], hzbSize[1]}, savedFog[2] = {fogGrid[0], fogGrid[1]};
+    preGeometry[0].post = preGeometry[1].post = true;
+    preGeometry[0].size[0] = preGeometry[1].size[0] = static_cast<float>(g.eyeW);
+    preGeometry[0].size[1] = preGeometry[1].size[1] = static_cast<float>(g.eyeH);
+    preGeometry[1].rectMin[0] = static_cast<float>(g.eyeX1);
+    eyeBuffer[0] = static_cast<float>(g.bufferW);
+    eyeBuffer[1] = static_cast<float>(g.bufferH);
+    focusW = g.focusW;
+    focusH = g.focusH;
+    mapEye = -1;
+    cutPhase = roomPhase = false;
+    roomScale = 1;
+    hzbSize[0] = hzbSize[1] = 0;
+    fogGrid[0] = fogGrid[1] = 0;
+    valueMap = ValueMap{};
+    build_value_map();
+    bool mapped = map_round_pair(x, y, ox, oy);
+    if (!mapped) {
+        double mx, my;
+        const bool hx = map_value(valueMap.entries, x, mx, 2e-6), hy = map_value(valueMap.entries, y, my, 2e-6);
+        ox = hx ? static_cast<float>(mx) : x;
+        oy = hy ? static_cast<float>(my) : y;
+        mapped = hx && hy;
+    }
+    valueMap = savedMap;
+    preGeometry[0] = savedGeom[0];
+    preGeometry[1] = savedGeom[1];
+    eyeBuffer[0] = savedBuffer[0];
+    eyeBuffer[1] = savedBuffer[1];
+    focusW = savedW;
+    focusH = savedH;
+    mapEye = savedMapEye;
+    cutPhase = savedCut;
+    roomPhase = savedRoom;
+    roomScale = savedScale;
+    hzbSize[0] = savedHzb[0];
+    hzbSize[1] = savedHzb[1];
+    fogGrid[0] = savedFog[0];
+    fogGrid[1] = savedFog[1];
+    return mapped;
+}
+
 bool api_focus_test_grid(int e, std::vector<uint32_t>& values, uint32_t (&dims)[6]) {
     hooks::Bypass through;  // our Map below is no game's: our observers (which take `mutex`) stay out of it
     std::lock_guard guard(mutex);
@@ -13276,6 +13391,10 @@ void api_focus_frame_end() {
                           cutW, cutH, cutDraws, cutDispatches, windowFrames, cutHookMs / std::max(1.0, static_cast<double>(windowFrames)),
                           static_cast<unsigned long long>(totals.cutBufferKept),
                           static_cast<unsigned long long>(totals.cutRulesKept));
+        if (totals.roundPairsMapped)
+            simqvfr::logf("acc api focus: %llu eye float2s with one value too round to map alone mapped as pairs since "
+                          "the start (the room's UV scales at 0.5 / 0.25)",
+                          static_cast<unsigned long long>(totals.roundPairsMapped));
         mvr_census_log();
         if (mvrOn && (mvrDraws || mvrNoTwin))
             simqvfr::logf("acc api focus: MVR: %llu two-eye draws drawn with their focus views (%.1f a frame); %llu without a "

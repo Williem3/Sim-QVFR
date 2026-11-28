@@ -8,6 +8,7 @@
 #include <cstdio>
 
 #include "games/acc/room_plan.h"
+#include "quad/views4_layout.h"
 
 namespace {
 
@@ -76,6 +77,31 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
     // the room itself: no fixed 200% refusal
     const acc::RoomFactor big = acc::plan_room_factor(0.2, 0.2, 0.52, 0.52, 2.0);
     check(big.factor == 2.0 && big.capped, "a room past ACC's DLSS limit is capped, not dropped");
+    // Live focus density (2026-11-28: ACC never followed it): the live layout an own-targets game gets carries the
+    // focus size asked, below and above the launch's, for every preset; the room planned from it fits.
+    {
+        simqvfr::Views4Layout launch;
+        launch.outer = 0.40;
+        launch.focus = launch.focusHeight = 0.20 * 1.29;
+        const struct { double density, box; } presets[] = {{2.0, 0.25}, {2.5, 0.40}, {1.5, 0.80}, {3.0, 0.30}, {4.0, 0.31}, {1.0, 0.10}};
+        int followed = 0, roomed = 0;
+        for (const auto& pr : presets) {
+            const double f = pr.density * pr.box;
+            const simqvfr::Views4Layout live = simqvfr::views4_live_own_focus(launch, 0.40, f, f);
+            const bool same = std::fabs(live.focus - f) < 1e-9 && std::fabs(live.focusHeight - f) < 1e-9;
+            followed += same ? 1 : 0;
+            const acc::RoomFactor plan = acc::plan_room_factor(live.outer, live.outer, live.focus, live.focusHeight, 4.0);
+            roomed += plan.factor > 1.0 ? 1 : 0;
+            if (!same)
+                std::printf("FAIL density %.0f%% x box %.0f%%: live focus %.3f, asked %.3f\n", pr.density * 100, pr.box * 100,
+                            live.focus, f);
+        }
+        check(followed == 6, "the live layout carries the focus size asked (own-target focus views, ACC)");
+        check(roomed == 6, "every live preset plans a room beside the eyes");
+        // the one-size layout keeps the launch's (why ACC needs its own): a guard on the difference
+        const simqvfr::Views4Layout oneSize = simqvfr::views4_live_one_size(launch, 0.40, 0.90, 0.90);
+        check(std::fabs(oneSize.focus - 0.90) > 1e-6, "views4_live_one_size keeps the launch size (not ACC's live path)");
+    }
     std::printf("%s\n", failures ? "RESULT: FAIL" : "RESULT: PASS");
     return failures ? 1 : 0;
 }

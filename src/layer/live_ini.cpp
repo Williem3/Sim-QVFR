@@ -47,17 +47,11 @@ void live_resolution(const LiveSettings& l) {
     const bool columns = game->qvfr_eye_columns(),
                oneSize = (columns && game->qvfr_one_view_size()) || game->qvfr_separate_views();
     Views4Layout liveLayout =
-        oneSize   ? views4_live_one_size(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch)
+        game->qvfr_focus_own_targets() ? views4_live_own_focus(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch)
+        : oneSize ? views4_live_one_size(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch)
         : columns ? views4_live_eye_columns(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch)
                   : views4_live(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch);
-    // Focus views in the adapter's own images (ACC's API path): no launch layer holds them, so the live focus size is
-    // the one asked, above the launch size too (the adapter fits it to its room). views4_live_one_size keeps the
-    // launch's `focus` and puts the live share in width[2]: the adapter read the launch size and never followed a
-    // density change (2026-11-28).
-    if (game->qvfr_focus_own_targets()) {
-        liveLayout.focus = wanted.focus;
-        liveLayout.focusHeight = wanted.focusHeight;
-    }
+    // (focus views in the adapter's own images, ACC's API path: views4_live_own_focus, the sizes asked)
     game->qvfr_set_live_layout(liveLayout);
     const Views4Fit fit = oneSize   ? views4_fit_one_size(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch)
                           : columns ? views4_fit_eye_columns(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch)

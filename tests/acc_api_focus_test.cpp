@@ -280,6 +280,54 @@ int SIM_QVFR_TEST_MAIN() {
         acc::periphery_dlaa_answer(true, 1557, 1250, rw, rh);
         check(rw == 0 && rh == 0, "periphery DLAA: a mode NGX doesn't offer stays unoffered");
     }
+    {  // The value map at every room size a player's settings make (2026-11-28 run at 250% x 30%: ACC's room at exactly
+       // 200% made the post chain's H/BH 0.5 and H/2BH 0.25, which single values never map; the focus view's tonemap read
+       // the top half of its input). Each eye float2 UE writes (UV scale, screen rule, inverse size, size) must reach the
+       // focus view's value at every periphery, box, density and room, ACC's DLSS on (room at most 2x) and off (4x).
+        const int nativeW = 2900, nativeH = 2800;
+        int cases = 0, bad = 0;
+        char line[256];
+        for (const double maxFactor : {2.0, 4.0})
+            for (const double p : {0.20, 0.25, 0.30, 0.40, 0.50, 0.70, 1.00})
+                for (const double box : {0.10, 0.25, 0.31, 0.40, 0.80})
+                    for (const double d : {1.0, 1.5, 2.0, 2.5, 3.0, 4.0}) {
+                        acc::ApiFocusTestGeometry g;
+                        g.eyeW = static_cast<int>(std::lround(nativeW * p));
+                        g.eyeH = static_cast<int>(std::lround(nativeH * p));
+                        g.eyeX1 = g.eyeW;
+                        const double f = std::min(maxFactor, std::max(1.0, std::ceil(std::max(1.0 + 1.05 * box * d / p + 0.01,
+                                                                                              1.05 * box * d / p) * 100) / 100));
+                        g.bufferW = static_cast<int>(std::floor((2.0 * g.eyeW + 2) * f));
+                        g.bufferH = static_cast<int>(std::floor(g.eyeH * f));
+                        g.focusW = std::min(8190, 4 * static_cast<int>(std::lround((nativeW * box * d - 2) / 4.0)) + 2);
+                        g.focusH = std::min(8190, static_cast<int>(std::lround(nativeH * box * d)));
+                        const double w = g.eyeW, h = g.eyeH, bw = g.bufferW, bh = g.bufferH, fw = g.focusW, fh = g.focusH;
+                        const double fbw = 2 * fw + 4, fbh = (g.focusH + 15) / 16 * 16;  // (the pair, its gap, 2 px: pair_buffer_width)
+                        const struct { const char* name; double ex, ey, fx, fy; } forms[] = {
+                            {"UV scale", w / bw, h / bh, fw / fbw, fh / fbh},
+                            {"screen rule", w / (2 * bw), -h / (2 * bh), fw / (2 * fbw), -fh / (2 * fbh)},
+                            {"inverse size", 1 / w, 1 / h, 1 / fw, 1 / fh},
+                            {"size", w, h, fw, fh},
+                        };
+                        for (const auto& fm : forms) {
+                            ++cases;
+                            float ox = 0, oy = 0;
+                            const bool mapped = acc::api_focus_test_map_float2(g, static_cast<float>(fm.ex), static_cast<float>(fm.ey), ox, oy);
+                            (void)mapped;  // (a value the focus view shares with the eye stays as it is: right too)
+                            const bool right = std::fabs(ox - fm.fx) <= 1e-4 * std::fabs(fm.fx) &&
+                                               std::fabs(oy - fm.fy) <= 1e-4 * std::fabs(fm.fy);
+                            if (!right && bad++ < 12) {
+                                std::snprintf(line, sizeof(line), "periphery %.0f%%, box %.0f%%, density %.0f%%, room %.2f: %s "
+                                              "(%.6g, %.6g) -> (%.6g, %.6g), want (%.6g, %.6g)", p * 100, box * 100, d * 100, f,
+                                              fm.name, fm.ex, fm.ey, ox, oy, fm.fx, fm.fy);
+                                std::printf("     %s\n", line);
+                            }
+                        }
+                    }
+        std::snprintf(line, sizeof(line), "the value map takes every eye UV scale, screen rule, inverse size and size to the "
+                      "focus view's at every setting and room (%d of %d)", cases - bad, cases);
+        check(bad == 0, line);
+    }
     std::setvbuf(stdout, nullptr, _IONBF, 0);  // every line out before anything that could stop the program
     const std::filesystem::file_time_type testStart = std::filesystem::file_time_type::clock::now();
     ComPtr<ID3D11Device> device;

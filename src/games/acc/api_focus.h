@@ -180,7 +180,7 @@ struct ApiFocusTotals {
                        syntheses = 0, viewWrites = 0, gates = 0, gbufferGates = 0, twinTextures = 0, srvsSwapped = 0,
                        velocityReissued = 0, translucentReissued = 0, velocityGates = 0, censusRecords = 0,
                        censusWithRect = 0, eyeDrawsReissued = 0, eyeDispatchesReissued = 0, cbsRewritten = 0,
-                       lightGates = 0, screenRules = 0, fogTwins = 0, fogResamples = 0, dlaaRuns = 0, dlaaGates = 0, toneReissued = 0, toneCbsRewritten = 0, toneGates = 0, pastes = 0, maskDraws = 0, screenLights = 0, eyeMarches = 0, eyeLayoutViews = 0, traceDraws = 0, gazeSets = 0, boxMoves = 0, cutBufferKept = 0, cutRulesKept = 0, cutPairsMapped = 0;  // screenRules: screen-to-UV rules taken through the clip remap
+                       lightGates = 0, screenRules = 0, fogTwins = 0, fogResamples = 0, dlaaRuns = 0, dlaaGates = 0, toneReissued = 0, toneCbsRewritten = 0, toneGates = 0, pastes = 0, maskDraws = 0, screenLights = 0, eyeMarches = 0, eyeLayoutViews = 0, traceDraws = 0, gazeSets = 0, boxMoves = 0, cutBufferKept = 0, cutRulesKept = 0, cutPairsMapped = 0, roundPairsMapped = 0;  // screenRules: screen-to-UV rules taken through the clip remap
     int focusSize[2] = {0, 0};
     unsigned long long focusRemakes = 0;  // the focus views made again at a new size (live changes, the HZB, the DLSS mode)
     double focusDensityLimited = 1;  // the shown focus size / the chosen one, the room limiting it (1: as chosen)
@@ -251,6 +251,13 @@ void api_focus_test_set_composed(bool on);
 // Tests: eye `e`'s focus light grid as last made (2 uints a cell) and its sizes: focus cells x, y, depth slices, the focus
 // cells' shift, the eye's cells across, the eye's shift. False: none made.
 bool api_focus_test_grid(int e, std::vector<uint32_t>& values, uint32_t (&dims)[6]);
+// Tests: the value map built for this geometry (a pass after the eye's DLSS, outside the cut: the eyes `eyeW` x `eyeH`,
+// the right one at `eyeX1`, in targets `bufferW` x `bufferH`; the focus views `focusW` x `focusH` in their twins) and
+// the eye float2 (x, y) taken through it as a cb rewrite does; false: either value left as the eye's.
+struct ApiFocusTestGeometry {
+    int eyeW = 0, eyeH = 0, eyeX1 = 0, bufferW = 0, bufferH = 0, focusW = 0, focusH = 0;
+};
+bool api_focus_test_map_float2(const ApiFocusTestGeometry& g, float x, float y, float& ox, float& oy);
 // The atlas's cell: every view's region fits one (GameAdapter::qvfr_target_sizes).
 void api_focus_cell(int (&cell)[2]);
 // This frame's record for the layer's composition (Views4Frame: tangents left, right, up, down; the focus views

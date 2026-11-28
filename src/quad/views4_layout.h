@@ -263,6 +263,18 @@ inline Views4Layout views4_live_one_size(const Views4Layout& launch, double oute
     return l;
 }
 
+// A game whose focus views are images of its own adapter's (ACC's API path: qvfr_focus_own_targets): the live layout as
+// views4_live_one_size makes it, with `focus` / `focusHeight` the sizes asked (no launch layer holds them, so they go
+// above the launch size too; the adapter fits them to its room). views4_live_one_size keeps the launch's and puts the
+// live share in width[2], which such an adapter doesn't read (2026-11-28: ACC never followed a density change).
+inline Views4Layout views4_live_own_focus(const Views4Layout& launch, double outer, double focus, double focusHeight,
+                                         double cropWidth = -1, double cropHeight = -1) {
+    Views4Layout l = views4_live_one_size(launch, outer, focus, focusHeight, cropWidth, cropHeight);
+    l.focus = focus;
+    l.focusHeight = focusHeight;
+    return l;
+}
+
 // `l` with a frame's recorded view layout (`live`: recorded; otherwise `l` as it is).
 inline Views4Layout views4_with_live(Views4Layout l, bool live, const double (&width)[4], const double (&height)[4]) {
     if (live) {
