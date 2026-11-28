@@ -20,6 +20,7 @@
 
 #include "engine/d3d11_section_timer.h"
 #include "games/acc/api_focus.h"
+#include "engine/gpu_marks.h"
 #include "log.h"
 #include "games/acc/focus_dlaa.h"
 #include "games/acc/focus_view.h"
@@ -412,6 +413,7 @@ int SIM_QVFR_TEST_MAIN() {
     config.gateEvery = 1;
     config.gateSamples = 2;
     config.dlaaEvaluate = false;
+    config.gpuMarks = true;  // (the marks through the real hooks: checked after the composed frames)
     config.gaze = true;  // the focus views' DLAA inputs only: NGX needs an RTX GPU
     config.traceHybrid = false;  // rounds 0 and 1: the eye's image alone (the test's tracing pass has no coverage channel)
     check(acc::api_focus_start(device.Get(), config), "started on the device's immediate context");
@@ -1413,6 +1415,17 @@ int SIM_QVFR_TEST_MAIN() {
         std::snprintf(what, sizeof(what), "the focus views made at their size once, not again every frame (%llu remakes over "
                       "the composed frames)", t1.focusRemakes - t.focusRemakes);
         check(t1.focusRemakes - t.focusRemakes <= 2, what);
+        {  // GPU progress marks through the hooked calls (the game's draws on its immediate context, our batches, the
+           // tone pass), armed at the first composed frame, and passed by the GPU
+            context->Flush();
+            const uint64_t issued = simqvfr::gpu_marks::issued_count();
+            uint64_t passed = 0;
+            for (int k = 0; k < 200 && (passed = simqvfr::gpu_marks::completed_count()) < issued; ++k)
+                Sleep(10);
+            std::snprintf(what, sizeof(what), "GPU progress marks through the hooks: %llu issued after the first composed "
+                          "frame, %llu passed", static_cast<unsigned long long>(issued), static_cast<unsigned long long>(passed));
+            check(issued >= 10 && passed == issued, what);
+        }
         {  // the focus view's light grid: each focus cell holds the eye cell under its centre (from the record's box)
             std::vector<uint32_t> values;
             uint32_t dims[6] = {};

@@ -14,6 +14,7 @@
 #include "game.h"
 #include "periphery_dlaa.h"
 #include "room_plan.h"
+#include "../../engine/d3d11_debug.h"
 
 namespace acc {
 namespace {
@@ -79,6 +80,10 @@ public:
     // atlas (built-in compositor or the runtime's). The old 4views path (game memory, instanced stereo pairs each its own
     // width) went on 2026-11-26: branch deprecate/acc-views4-path. [experiment] acc_api_focus=0 or baseline=1: ACC as is.
     void configure(const wchar_t* ini) override {
+        // [experiment] acc_d3d11_debug=1 (development diagnostics): ACC's device made with Direct3D's debug layer, its
+        // messages in the log (engine/d3d11_debug.h). Costs frame time.
+        if (GetPrivateProfileIntW(L"experiment", L"acc_d3d11_debug", 0, ini) != 0)
+            simqvfr::d3d11_debug::install("acc d3d11 debug");
         wchar_t mode[32] = {};
         GetPrivateProfileStringW(L"experiment", L"mode", L"off", mode, 32, ini);
         const bool baseline = GetPrivateProfileIntW(L"experiment", L"baseline", 0, ini) != 0;

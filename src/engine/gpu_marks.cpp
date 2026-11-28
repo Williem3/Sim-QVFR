@@ -11,6 +11,7 @@
 #include <d3d11_4.h>
 #include <wrl/client.h>
 
+#include "engine/d3d11_debug.h"
 #include "log.h"
 
 namespace simqvfr::gpu_marks {
@@ -30,10 +31,9 @@ ComPtr<ID3D11Device> markedDevice;  // for its removed reason
 std::atomic<uint64_t> issued{0};
 std::atomic<unsigned> armedFrames{0};
 std::string tagText = "gpu marks";
-std::thread watcher;
 std::mutex waitMutex;
 std::condition_variable waitCv;
-bool quit = false;
+unsigned generation = 0;  // (under waitMutex) a watcher leaves once it isn't its own
 
 const char* label_of(uint64_t v, uint64_t& detail) {
     const Mark& m = ring[v % kRing];
@@ -68,23 +68,31 @@ void log_around(uint64_t completed, uint64_t top, const char* why) {
          static_cast<unsigned long long>(completed), static_cast<unsigned long long>(top), text.c_str());
 }
 
-void watch() {
+void watch(ComPtr<ID3D11Fence> watched, ComPtr<ID3D11Device> watchedDevice, unsigned mine) {  // (its own references: stop may go first)
     uint64_t lastCompleted = 0, stalledSince = 0, reportedAt = ~0ull;
     auto stallStart = std::chrono::steady_clock::now();
     bool removedLogged = false;
     for (;;) {
         {
             std::unique_lock lock(waitMutex);
-            if (waitCv.wait_for(lock, std::chrono::milliseconds(200), [] { return quit; }))
+            if (waitCv.wait_for(lock, std::chrono::milliseconds(200), [mine] { return generation != mine; }))
                 return;
         }
+        d3d11_debug::drain();  // (the debug layer's messages, when it's on)
         const uint64_t top = issued.load(std::memory_order_acquire);
-        if (!top)
+        const HRESULT removed = watchedDevice ? watchedDevice->GetDeviceRemovedReason() : S_OK;
+        if (!top) {
+            if (removed != S_OK && !removedLogged) {
+                logf("%s: the device was removed (reason 0x%08lx) before any mark was issued", tagText.c_str(),
+                     static_cast<unsigned long>(removed));
+                removedLogged = true;
+            }
             continue;
-        const uint64_t done = fence->GetCompletedValue();
-        if (done == UINT64_MAX) {  // the device is removed
+        }
+        const uint64_t done = watched->GetCompletedValue();
+        if (done == UINT64_MAX || removed != S_OK) {  // the device is removed
             if (!removedLogged) {
-                const HRESULT why = markedDevice ? markedDevice->GetDeviceRemovedReason() : S_OK;
+                const HRESULT why = removed;
                 char text[96];
                 std::snprintf(text, sizeof(text), "the device was removed (reason 0x%08lx)", static_cast<unsigned long>(why));
                 log_around(lastCompleted, top, text);
@@ -128,8 +136,14 @@ bool start(ID3D11Device* device, const char* tag) {
     if (tag)
         tagText = tag;
     markedDevice = device;
-    quit = false;
-    watcher = std::thread(watch);
+    unsigned mine;
+    {
+        std::lock_guard lock(waitMutex);
+        mine = ++generation;
+    }
+    // Detached (a process ending with it running is fine; a joinable thread at exit isn't): it holds its own
+    // references and leaves at stop's quit.
+    std::thread(watch, fence, markedDevice, mine).detach();
     logf("%s: on (a fence signalled at labelled points while armed; a stall over 1.5 s or a removed device logs where the "
          "GPU stopped)",
          tagText.c_str());
@@ -141,11 +155,9 @@ void stop() {
         return;
     {
         std::lock_guard lock(waitMutex);
-        quit = true;
+        ++generation;
     }
     waitCv.notify_all();
-    if (watcher.joinable())
-        watcher.join();
     fence.Reset();
     context4.Reset();
     markedDevice.Reset();
@@ -157,21 +169,37 @@ void arm(unsigned frames) {
 }
 bool armed() { return fence && armedFrames.load(std::memory_order_relaxed) > 0; }
 
+unsigned signalFailures = 0;
+bool firstLogged = false;
 void mark(ID3D11DeviceContext* context, const char* label, uint64_t detail) {
     if (!armed() || !context)
         return;
+    // Only an immediate context (a deferred one's order isn't the GPU's); its own D3D11.4 interface signals (a hooked
+    // call's context may be another interface pointer of the same object).
+    if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+        return;
+    ID3D11DeviceContext4* signaller = context4.Get();
     ComPtr<ID3D11DeviceContext4> c4;
-    if (context != context4.Get()) {  // only the immediate context (a deferred one's order isn't the GPU's)
-        if (FAILED(context->QueryInterface(IID_PPV_ARGS(&c4))) || c4.Get() != context4.Get())
+    if (static_cast<ID3D11DeviceContext*>(signaller) != context) {
+        if (FAILED(context->QueryInterface(IID_PPV_ARGS(&c4))))
             return;
+        signaller = c4.Get();
     }
     const uint64_t v = issued.load(std::memory_order_relaxed) + 1;
     Mark& m = ring[v % kRing];
     m.label.store(label, std::memory_order_relaxed);
     m.detail.store(detail, std::memory_order_relaxed);
     m.value.store(v, std::memory_order_release);
-    if (SUCCEEDED(context4->Signal(fence.Get(), v)))
+    const HRESULT hr = signaller->Signal(fence.Get(), v);
+    if (SUCCEEDED(hr)) {
         issued.store(v, std::memory_order_release);
+        if (!firstLogged) {
+            firstLogged = true;
+            logf("%s: the first mark issued (%s %llu)", tagText.c_str(), label, static_cast<unsigned long long>(detail));
+        }
+    } else if (signalFailures++ < 3) {
+        logf("%s: a mark's signal failed (0x%08lx, %s)", tagText.c_str(), static_cast<unsigned long>(hr), label);
+    }
 }
 
 uint64_t issued_count() { return issued.load(std::memory_order_acquire); }
@@ -181,6 +209,10 @@ void frame_end(ID3D11DeviceContext* context, uint64_t frame) {
     if (!armed())
         return;
     mark(context, "frame end", frame);
+    if (armedFrames.load(std::memory_order_relaxed) % 120 == 1)
+        logf("%s: frame %llu: %llu marks issued, the GPU past %llu", tagText.c_str(), static_cast<unsigned long long>(frame),
+             static_cast<unsigned long long>(issued.load(std::memory_order_acquire)),
+             static_cast<unsigned long long>(fence->GetCompletedValue()));
     armedFrames.fetch_sub(1, std::memory_order_relaxed);
 }
 
