@@ -2079,7 +2079,10 @@ struct StageTarget {
 };
 std::vector<StageTarget> stageTargets;
 
+uint64_t extraGates[2] = {~0ull, ~0ull};  // development builds: gates after a new size (new_frame's remake)
 bool is_gate_frame(uint64_t f) {
+    if (simqvfr::kDevBuild && (f == extraGates[0] || f == extraGates[1]))
+        return true;
     return gatesTaken < config.gateSamples && f >= config.gateFirst && (f - config.gateFirst) % config.gateEvery == 0;
 }
 
@@ -8595,6 +8598,12 @@ void new_frame_if_needed() {
         outputSizeChanged = false;
         const bool soft = softRemake && capW > 0;
         softRemake = false;
+        // Development builds: two gates a second after every new size (the log's gate lines say whether the focus views
+        // still agree with the eyes there, without anyone looking for artefacts)
+        if constexpr (simqvfr::kDevBuild) {
+            extraGates[0] = f + 90;
+            extraGates[1] = f + 180;
+        }
         simqvfr::gpu_marks::arm(300);  // the frames after a new size: where the GPU stops is logged
         leave_post_phase();
         outW = outH = 0;
