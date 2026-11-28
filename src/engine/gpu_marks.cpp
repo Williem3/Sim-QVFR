@@ -30,6 +30,7 @@ ComPtr<ID3D11DeviceContext4> context4;
 ComPtr<ID3D11Device> markedDevice;  // for its removed reason
 std::atomic<uint64_t> issued{0};
 std::atomic<unsigned> armedFrames{0};
+std::atomic<bool> disabled{false};  // a signal was refused: no marks this session
 std::string tagText = "gpu marks";
 std::mutex waitMutex;
 std::condition_variable waitCv;
@@ -164,12 +165,11 @@ void stop() {
 }
 
 void arm(unsigned frames) {
-    if (fence && armedFrames.exchange(frames, std::memory_order_relaxed) == 0)
+    if (fence && !disabled && armedFrames.exchange(frames, std::memory_order_relaxed) == 0)
         logf("%s: armed for %u frames", tagText.c_str(), frames);
 }
 bool armed() { return fence && armedFrames.load(std::memory_order_relaxed) > 0; }
 
-unsigned signalFailures = 0;
 bool firstLogged = false;
 void mark(ID3D11DeviceContext* context, const char* label, uint64_t detail) {
     if (!armed() || !context)
@@ -197,8 +197,13 @@ void mark(ID3D11DeviceContext* context, const char* label, uint64_t detail) {
             firstLogged = true;
             logf("%s: the first mark issued (%s %llu)", tagText.c_str(), label, static_cast<unsigned long long>(detail));
         }
-    } else if (signalFailures++ < 3) {
-        logf("%s: a mark's signal failed (0x%08lx, %s)", tagText.c_str(), static_cast<unsigned long>(hr), label);
+    } else {
+        // A refused signal stops the marks for good: a failing call costs far more than a mark (2026-11-28: ~30 ms a
+        // frame of refused signals at ACC's draw count).
+        logf("%s: a mark's signal failed (0x%08lx, %s): marks off for this session", tagText.c_str(),
+             static_cast<unsigned long>(hr), label);
+        armedFrames.store(0, std::memory_order_relaxed);
+        disabled = true;
     }
 }
 

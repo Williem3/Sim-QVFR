@@ -3338,7 +3338,9 @@ void build_value_map() {
                     const bool same = std::fabs(a.first - b.first) <= 1e-7 * a.first;
                     // Two of the eye's values equal with different focus values: only the first is mapped alone (a
                     // float2 holding it outside the cut by its pair: map_round_pair).
-                    if (same && std::fabs(a.second - b.second) > 1e-6 * std::fabs(a.second))
+                    // (logged for the first builds only: the map is built again at every geometry change, several a
+                    // frame with the room's per-eye post geometry; 24,000 lines a run before)
+                    if (same && std::fabs(a.second - b.second) > 1e-6 * std::fabs(a.second) && valueMapBuilds <= 4)
                         simqvfr::logf("acc api focus: value map: the eye's %.7g stands for two values (focus %.7g and "
                                       "%.7g); the first is used",
                                       a.first, a.second, b.second);
