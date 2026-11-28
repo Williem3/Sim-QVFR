@@ -566,7 +566,8 @@ unsigned long long atlasFrames = 0, atlasRefused = 0;
 const char* atlasRefusal = nullptr;
 int focusW = 0, focusH = 0;  // each focus view as drawn (the twins), fixed at the first one
 // The twins' capacity: each focus view's largest size their textures hold (the scene's drawn size; in the post set the
-// shown size), the size they were made at. A live change within it keeps every twin and only moves what is drawn
+// shown size: capOutW), the size they were made at; never swapped with the phases' sets (the cut's twins are the eyes'
+// targets' size, and a cut's set swapped in must not hide the capacity from focus_for's sizing). A live change within it keeps every twin and only moves what is drawn
 // (focus views smaller in the corner of the same textures, as UE's views in its rounded-up targets); past it, or for any
 // other new size (the HZB, ACC's output, our DLSS mode), everything is made again. 2026-11-28: each live step remade
 // ~2 GB of twins near the memory budget, a 0.1-0.6 s hitch.
@@ -883,11 +884,13 @@ EyeFocus* focus_for(const std::vector<float>& f) {
 int gap_now();
 int pair_width() { return 2 * focusW + kGap; }
 int pair_buffer_width() {
-    return cutPhase || roomPhase ? cut_buffer_dim(0) : 2 * std::max(focusW, capW) + 2 * kGap;  // (pair_width() + kGap at capacity)
+    return cutPhase || roomPhase ? cut_buffer_dim(0) : 2 * std::max(focusW, postPhase ? capOutW : capW) + 2 * kGap;  // (pair_width() + kGap at capacity)
 }  // UE's eye targets are 2 px wider than their viewport
 // UE's targets are their views' extent rounded up to 16 (2781 -> 2784); the focus pair's the same (1251 -> 1264), so
 // the half-size targets (UE's 3464x1392) halve exactly too.
-int pair_buffer_height() { return cutPhase || roomPhase ? cut_buffer_dim(1) : (std::max(focusH, capH) + 15) / 16 * 16; }
+int pair_buffer_height() {
+    return cutPhase || roomPhase ? cut_buffer_dim(1) : (std::max(focusH, postPhase ? capOutH : capH) + 15) / 16 * 16;
+}
 
 // ---- Focus twins of the View buffers -------------------------------------------------------------------------------
 
@@ -4336,7 +4339,6 @@ struct PhaseSet {
     std::unordered_map<ID3D11Buffer*, TwinCb> twinCbs;
     ValueMap valueMap;
     int w = 0, h = 0;
-    int capW = 0, capH = 0;  // its twins' capacity (the scene's capW / capOutW while swapped out)
 } otherPhase;
 unsigned postPhaseLogged = 0;
 
@@ -4356,8 +4358,6 @@ void swap_set(PhaseSet& o, bool flush = true) {
     std::swap(valueMap, o.valueMap);
     std::swap(focusW, o.w);
     std::swap(focusH, o.h);
-    std::swap(capW, o.capW);  // (the post set's capacity is the shown size's: capOutW)
-    std::swap(capH, o.capH);
 }
 void swap_phase() {
     swap_set(otherPhase);
@@ -4414,8 +4414,6 @@ void enter_post_phase() {
         return;
     otherPhase.w = outW;
     otherPhase.h = outH;
-    otherPhase.capW = capOutW;
-    otherPhase.capH = capOutH;
     swap_phase();
     if (postPhaseLogged++ < 2)
         simqvfr::logf("acc api focus: the focus views drawn at %dx%d, upscaled to %dx%d by our DLSS; ACC's post chain "

@@ -86,12 +86,18 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
         launch.outer = 0.40;
         launch.focus = launch.focusHeight = 0.20 * 1.29;
         const struct { double density, box; } presets[] = {{2.0, 0.25}, {2.5, 0.40}, {1.5, 0.80}, {3.0, 0.30}, {4.0, 0.31}, {1.0, 0.10}};
-        int followed = 0, roomed = 0;
+        int followed = 0, roomed = 0, peripheryKept = 0;
         for (const auto& pr : presets) {
             const double f = pr.density * pr.box;
             const simqvfr::Views4Layout live = simqvfr::views4_live_own_focus(launch, 0.40, f, f);
             const bool same = std::fabs(live.focus - f) < 1e-9 && std::fabs(live.focusHeight - f) < 1e-9;
             followed += same ? 1 : 0;
+            // the periphery the adapter reads back from it (adapter.cpp apply_live_layout): as asked, whatever the focus
+            const double liveOuter = 2 * live.width[0] * live.layer_width();
+            peripheryKept += std::fabs(liveOuter - 0.40) < 1e-6 ? 1 : 0;
+            if (std::fabs(liveOuter - 0.40) >= 1e-6)
+                std::printf("FAIL density %.0f%% x box %.0f%%: the periphery read back %.4f, asked 0.40\n", pr.density * 100,
+                            pr.box * 100, liveOuter);
             const acc::RoomFactor plan = acc::plan_room_factor(live.outer, live.outer, live.focus, live.focusHeight, 4.0);
             roomed += plan.factor > 1.0 ? 1 : 0;
             if (!same)
@@ -100,6 +106,7 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
         }
         check(followed == 6, "the live layout carries the focus size asked (own-target focus views, ACC)");
         check(roomed == 6, "every live preset plans a room beside the eyes");
+        check(peripheryKept == 6, "every live preset keeps the periphery the adapter reads back (40% asked: 40%)");
         // the one-size layout keeps the launch's (why ACC needs its own): a guard on the difference
         const simqvfr::Views4Layout oneSize = simqvfr::views4_live_one_size(launch, 0.40, 0.90, 0.90);
         check(std::fabs(oneSize.focus - 0.90) > 1e-6, "views4_live_one_size keeps the launch size (not ACC's live path)");
