@@ -144,13 +144,23 @@ XrResult XRAPI_CALL layerEnumerateViewConfigurationViews(XrInstance instance, Xr
             const uint32_t maxWidth = views[i].maxImageRectWidth / (separate ? 1 : 2);
             const uint32_t maxW = views[i].maxImageRectWidth ? std::max(64u, maxWidth) : UINT32_MAX;
             const uint32_t maxH = views[i].maxImageRectHeight ? std::max(64u, views[i].maxImageRectHeight) : UINT32_MAX;
-            const auto wanted = static_cast<uint32_t>(views[i].recommendedImageRectWidth * widthScale);
+            auto wanted = static_cast<uint32_t>(views[i].recommendedImageRectWidth * widthScale);
+            auto wantedH = static_cast<uint32_t>(views[i].recommendedImageRectHeight * heightScale);
+            // A game drawing both eyes side by side in its own targets (ACC's API path, its room offered): the pair within
+            // a texture's 16384 pixels, both axes scaled down together (its eyes keep their shape; the adapter's room then
+            // draws its focus views smaller to fit).
+            if (ownFocus && offerScale > 1.0 && wanted > 8190) {
+                const double down = 8190.0 / wanted;
+                logf("views4: the game's room offered at %u px per eye is past the GPU's texture limit for its pair: "
+                     "%.0f%% of it offered", wanted, down * 100);
+                wanted = 8190;
+                wantedH = static_cast<uint32_t>(wantedH * down);
+            }
             if (experiment.views4 && wanted > maxW)
                 logf("views4: eye width %u exceeds the runtime maximum %u; every view loses resolution, lower "
                      "periphery_scale or focus_density", wanted, maxW);
             views[i].recommendedImageRectWidth = std::clamp(wanted, 64u, maxW);
-            views[i].recommendedImageRectHeight = std::clamp(
-                static_cast<uint32_t>(views[i].recommendedImageRectHeight * heightScale), 64u, maxH);
+            views[i].recommendedImageRectHeight = std::clamp(wantedH, 64u, maxH);
         }
     if (stereo) {
         std::lock_guard guard(quad.mutex);

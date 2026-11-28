@@ -1120,6 +1120,10 @@ target_compile_options(xplane_spirv_test PRIVATE /W4 /permissive- /utf-8)
 
 # Offline check of ACC's focus View synthesis (tests/acc_focus_view_test.cpp); with a folder, the API probe's saved View
 # buffers through the identity remap (the game's data: local).
+# Offline check of ACC's room over the settings a player can pick (tests/acc_room_plan_test.cpp).
+sim_qvfr_test(acc_room_plan_test tests/acc_room_plan_test.cpp)
+target_include_directories(acc_room_plan_test PRIVATE src)
+target_compile_options(acc_room_plan_test PRIVATE /W4 /permissive- /utf-8)
 sim_qvfr_test(acc_focus_view_test tests/acc_focus_view_test.cpp)
 target_include_directories(acc_focus_view_test PRIVATE src)
 target_compile_definitions(acc_focus_view_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
