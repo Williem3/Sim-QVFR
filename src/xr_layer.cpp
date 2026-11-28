@@ -11,6 +11,7 @@
 #include "cheeky/cheeky_host.h"
 #include "games/adapter.h"
 #include "games/game.h"
+#include "games/qvfr_off.h"
 #include "lang.h"
 #include "layer_chain.h"
 #include "log.h"
@@ -296,10 +297,9 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
     nativeQuad.foveated = foveatedAdded;
     game = &games::adapter_for(thisGame);
     load_experiment();
-    // ACE's fingerprints (games/ace/fingerprint_gate.h): one failed at the start, the game as without Sim-QVFR and a
-    // notice; otherwise ACE's root signatures read as it makes them, from before it makes its device.
-    if (experiment.aceFingerprintOff)
-        notice_unsupported_build();
+    // ACE's fingerprints (games/ace/fingerprint_gate.h): one failed at the start (load_experiment reported it: the game
+    // as without Sim-QVFR and the notice); otherwise ACE's root signatures read as it makes them, from before it makes
+    // its device.
     if (std::strcmp(thisGame->id, "ace") == 0 && experiment.replayProbe) {
         if (!experiment.apiPath)  // (the replay probes run on their own, a research mode: their fingerprints too)
             ace_fingerprints_start(live.ini.c_str());
@@ -415,9 +415,17 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
         start.focusCullScale = 1.0 + experiment.feather + experiment.views4FocusCullMargin;
         start.focusCullGaze = experiment.gaze && experiment.composing();  // gaze turns only when composing
         start.ini = live.ini.c_str();
-        if (!game->qvfr_start(start)) {
+        // [experiment] qvfr_off_test=1 (development builds; games/qvfr_off.h): refused as on a build the game's start
+        // doesn't know, so its notice can be checked without a game update.
+        const bool forcedOff = games::qvfr_off_test_start() && !games::qvfr_off_reported();
+        if (forcedOff) {
+            log_line("experiment: QVFR's start skipped: [experiment] qvfr_off_test=1");
+            games::qvfr_off(games::QvfrOffReason::GameBuild, "forced by [experiment] qvfr_off_test");
+        }
+        if (forcedOff || !game->qvfr_start(start)) {
             experiment.views4 = false;  // no doubled eye width or rect rewrite without the engine side
-            notice_unsupported_build();
+            if (!games::qvfr_off_reported())  // (the game's start said why itself)
+                games::qvfr_off(games::QvfrOffReason::GameBuild, "the game's QVFR start refused this build");
         }
     }
     Dispatch d;

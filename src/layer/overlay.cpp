@@ -14,6 +14,7 @@
 #include "cheeky/cheeky_host.h"
 #include "cheeky/cheeky_settings.h"
 #include "engine/dlss_views.h"
+#include "games/qvfr_off.h"
 #include "input/hotkeys.h"
 #include "lang.h"
 #include "log.h"
@@ -77,14 +78,27 @@ void notice_set(std::wstring title, std::vector<std::wstring> lines) {
 
 bool notice_pending() { return !notice.title.empty(); }
 
-void notice_unsupported_build() {
-    const games::GameInfo* g = games::current_game();
-    notice_set(lang::tr(L"Sim-QVFR is off"),
-               {lang::trf(L"This {game} build isn’t one Sim-QVFR supports, so the game runs as normal, "
-                          L"without foveated rendering. The game has probably been updated.",
-                          {{L"game", g ? g->name : L""}}),
-                lang::tr(L"Look for a Sim-QVFR release for the new build. The launcher’s Launch checks say the "
-                         L"same before a launch.")});
+void notice_qvfr_off_poll() {
+    games::QvfrOffNotice off;
+    if (!games::qvfr_off_take_notice(&off))
+        return;
+    const games::GameInfo* g = game ? game->info() : nullptr;
+    const std::wstring name = g && g->name ? g->name : L"";
+    if (off.reason == games::QvfrOffReason::Rendering)
+        notice_set(lang::tr(L"Sim-QVFR is off"),
+                   {lang::trf(L"Sim-QVFR doesn’t recognise how {game} draws its frames, so the game runs as normal, "
+                              L"without foveated rendering. A game update or one of the game’s settings can do this.",
+                              {{L"game", name}}),
+                    lang::tr(L"Look for a Sim-QVFR update, or report an issue from the launcher with this session’s "
+                             L"logs.")});
+    else
+        notice_set(lang::tr(L"Sim-QVFR is off"),
+                   {lang::trf(L"This {game} build isn’t one Sim-QVFR supports, so the game runs as normal, "
+                              L"without foveated rendering. The game has probably been updated.",
+                              {{L"game", name}}),
+                    lang::tr(L"Look for a Sim-QVFR release for the new build. The launcher’s Launch checks say the "
+                             L"same before a launch.")});
+    logf("notice: Sim-QVFR is off (%s)%s", games::qvfr_off_reason_name(off.reason), off.forced ? ", a forced test" : "");
 }
 
 namespace {

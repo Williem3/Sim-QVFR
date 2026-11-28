@@ -25,6 +25,7 @@
 #include "../../log.h"
 #include "../../probe/gpu_load.h"
 #include "../lmu/mvr_probe.h"
+#include "../qvfr_off.h"
 #include "backend_stats.h"
 #include "census.h"
 #include "compositor.h"
@@ -222,6 +223,8 @@ public:
                 } else {
                     backend_ = MultiView::none;
                     simqvfr::log_line("rf2 multi-view: NVIDIA's two views refused by the driver and no instancing: QVFR off");
+                    simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::Rendering,
+                                             "rf2: NVIDIA's two views refused by the driver and no instancing");
                 }
             }
         }
@@ -348,6 +351,7 @@ public:
         pass_.frame_end();
         stats_.log_frame(frame, compositor_.frames(0), compositor_.frames(1));
         census_.frame_end(frame);
+        // (No "Sim-QVFR is off" here: the target is still looked for, and a long stay in the menus looks the same.)
         if (!target_.valid() && frame == 900 && eyeW_.load())
             simqvfr::logf("rf2: no multisampled scene target of the eye's %ux%u (or its aspect) was bound in 900 frames: "
                           "QVFR stays off. It needs the game's anti-aliasing (MSAA) on.",

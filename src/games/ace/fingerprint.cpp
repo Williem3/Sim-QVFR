@@ -21,6 +21,7 @@
 #include "../../engine/code_patch.h"
 #include "../../log.h"
 #include "../../module_path.h"
+#include "../qvfr_off.h"
 #include "fingerprint.h"
 #include "game.h"
 #include "stereo_flag.h"
@@ -172,6 +173,14 @@ bool ace_fingerprints_start(const wchar_t* ini, std::string* why) {
         log_line("ace fingerprint: ace_fingerprint_hotkey=1 (a test): Ctrl+Alt+Shift+X fails pass_layout while running");
     failAfterMs = kDevBuild ? 1000ull * GetPrivateProfileIntW(L"experiment", L"ace_fingerprint_fail_after_s", 0, ini ? ini : L"")
                             : 0;
+    // [experiment] qvfr_off_test, every game's forced pass-through (games/qvfr_off.h; development builds): 1 as
+    // ace_fingerprint_fail=stereo_flag (at the start), N >= 2 as ace_fingerprint_fail_after_s=N, unless those are set.
+    if (forced < 0 && !text[0] && games::qvfr_off_test_start()) {
+        forced = ace_fp::kStereoFlag;
+        log_line("ace fingerprint: qvfr_off_test=1 (a test): stereo_flag acts as failed");
+    }
+    if (!failAfterMs && games::qvfr_off_test_value() >= 2)
+        failAfterMs = 1000ull * static_cast<unsigned>(games::qvfr_off_test_value());
     openedAt = 0;
     if (failAfterMs)
         logf("ace fingerprint: ace_fingerprint_fail_after_s=%llu (a test): pass_layout fails that long after the gate opens",

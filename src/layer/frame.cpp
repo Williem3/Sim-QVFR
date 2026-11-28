@@ -14,6 +14,7 @@
 #include "probe/pass_census.h"
 #include "games/ace/fingerprint_gate.h"
 #include "games/ace/replay_probe.h"
+#include "games/qvfr_off.h"
 #include "probe/pix_capture.h"
 #include "probe/probe.h"
 #include "xr.h"
@@ -101,7 +102,8 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* frameInfo) {
     if (experiment.replayProbe) {
         replay_probe_frame_end();
         if (experiment.apiPath && ace_fingerprints_take_notice())  // an ACE fingerprint failed while running
-            notice_unsupported_build();
+            games::qvfr_off(games::QvfrOffReason::GameBuild,
+                            "an ACE fingerprint failed while running (the log's 'ace fingerprint:' line names it)");
     }
     {
         FramePartTimer part(FramePart::gameEnd);

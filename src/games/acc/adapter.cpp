@@ -10,6 +10,7 @@
 #include <string>
 
 #include "../../log.h"
+#include "../qvfr_off.h"
 #include "api_focus.h"
 #include "game.h"
 #include "periphery_dlaa.h"
@@ -79,6 +80,12 @@ public:
         const bool baseline = GetPrivateProfileIntW(L"experiment", L"baseline", 0, ini) != 0;
         const ApiFocusConfig focus = api_focus_config(ini);
         apiPath_ = focus.on && !baseline && _wcsicmp(mode, L"views4") == 0;
+        // [experiment] qvfr_off_test=1 (development builds; games/qvfr_off.h): ACC as is, its start refused (the layer
+        // reports it).
+        if (apiPath_ && simqvfr::games::qvfr_off_test_start()) {
+            simqvfr::log_line("acc: the API path off: [experiment] qvfr_off_test=1");
+            apiPath_ = false;
+        }
         if (apiPath_) {
             apiFocusConfig_ = focus;
             apiFocusConfig_.composed = true;
@@ -207,7 +214,9 @@ public:
         peripheryDlaaTry_ = !periphery_dlaa_install(peripheryDlaa_);
         if (peripheryDlaaTry_)
             simqvfr::log_line("acc periphery dlaa: NGX not loaded yet (ACC's DLSS off?); tried again while ACC runs");
-        api_focus_start(device, apiFocusConfig_);
+        if (!api_focus_start(device, apiFocusConfig_))  // (its line says why): ACC's own eyes, no focus views
+            simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::Rendering,
+                                     "acc api focus couldn't start (no D3D11.1 context, or its hooks)");
     }
     void session_destroyed() override {
         if (apiPath_)
