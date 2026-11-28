@@ -37,6 +37,7 @@
 #include "engine/dxbc_patch.h"
 #include "engine/nvapi_stereo.h"
 #include "focus_view.h"
+#include "room_plan.h"
 
 namespace acc {
 namespace {
@@ -590,6 +591,8 @@ bool acc_dlss_done(int e) { return periphery_dlaa_eye_sequence(e) != accEyeSeen[
 // the output's from its DLSS evaluation on (2026-11-26 run 18:51: the tone pass at 0,0 2076x1667 into 4152x1667 for
 // an eye of 3633x2918 was no eye's, no focus view was composed). Put back at the next frame's start.
 double roomScale = 1;
+double roomFit = 1;
+extern float eyeBuffer[2];  // (below: the eye pair's targets)  // the focus views' drawn size shrunk to fit the room (room_plan.h room_fit_scale), else 1
 int mapEye = -1;  // the eye a per-eye redraw is for (build_value_map's geometry), -1 none (two-eye draws: pre-DLSS)
 struct EyeGeometry {
     float size[2] = {}, rectMin[2] = {};
@@ -716,6 +719,30 @@ EyeFocus* focus_for(const std::vector<float>& f) {
         focusW = focusScale >= 100 ? outW
                                    : std::max(16, 4 * static_cast<int>(std::lround((outW * focusScale / 100.0 - 2) / 4.0)) + 2);
         focusH = focusScale >= 100 ? outH : std::max(16, static_cast<int>(std::lround(outH * focusScale / 100.0)));
+        // The room (room_plan.h): ACC's targets beside its eyes hold the pair as drawn, or the pair is drawn smaller to
+        // fit and the focus views' DLSS brings it to its shown size (2026-11-28: past a fixed 200% the room was dropped,
+        // and multi-view rendering with it, at a low periphery or a big focus box). With the room offered by the
+        // layer (no ACC DLSS: ours doesn't run) it's sized to fit, so nothing shrinks there.
+        roomFit = 1;
+        if (roomScale > 1.001 && !roomNoDlss && accDlssRunning && eyeBuffer[0] > 0 && eyeBuffer[1] > 0 && config.dlaa) {
+            const int eyeOut = static_cast<int>(eyes[0].eyeSize[0] / roomScale + 0.5);
+            const int eyeGap = eyes[1].valid ? std::max(2, static_cast<int>(std::lround(eyes[1].eyeRectMin[0] - eyes[0].eyeSize[0]))) : 2;
+            // (16 pixels kept spare: the cut's own rounding of the eyes' size)
+            const double fit = room_fit_scale(eyeBuffer[0], eyeBuffer[1], eyeOut, eyeGap + 16, focusW, focusH, kGap);
+            if (fit < 0.999 && fit > 0) {
+                const int shrunkW = std::max(16, 4 * static_cast<int>(std::floor((focusW * fit - 2) / 4.0)) + 2);
+                const int shrunkH = std::max(16, static_cast<int>(std::floor(focusH * fit)));
+                // (at most DLSS's ultra performance ratio, a third of the shown size)
+                if (3 * shrunkW >= outW && 3 * shrunkH >= outH) {
+                    roomFit = fit;
+                    simqvfr::logf("acc api focus: the room: each focus view drawn at %dx%d, not %dx%d, to fit beside the eyes "
+                                  "in ACC's %gx%g targets; Sim-QVFR's DLSS brings it to %dx%d", shrunkW, shrunkH, focusW,
+                                  focusH, eyeBuffer[0], eyeBuffer[1], outW, outH);
+                    focusW = shrunkW;
+                    focusH = shrunkH;
+                }
+            }
+        }
         totals.focusSize[0] = focusW;
         totals.focusSize[1] = focusH;
         simqvfr::logf("acc api focus: each focus view %dx%d (box %.0f%% x %.0f%% of the eye's tangent span, at the focus "
@@ -9458,7 +9485,7 @@ bool smvr_layout(ID3D11InputLayout* layout, ID3D11InputLayout** twin) {
 }
 
 // The room: the focus pair beside the cut eye pair (aligned to 16 pixels).
-int mvr_room_x() { return (2 * cutW + cutGap + 16 + 15) / 16 * 16; }
+int mvr_room_x() { return room_x(cutW, cutGap); }  // (room_plan.h)
 
 // Each eye's remap for its instances, once a frame: UE's instanced stereo squeezes each eye into its share of the pair
 // viewport (x_sq = p/2 x + s (1 - p/2) w, s = -1 left, +1 right, p = 2 W / (2 W + gap): the View's width share), and

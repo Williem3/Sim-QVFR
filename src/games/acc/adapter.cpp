@@ -13,6 +13,7 @@
 #include "api_focus.h"
 #include "game.h"
 #include "periphery_dlaa.h"
+#include "room_plan.h"
 
 namespace acc {
 namespace {
@@ -55,13 +56,17 @@ int acc_dlss_setting() {
 
 // R2's room factor for a layout: room beside the eye pair for the focus pair (both focus views and a few pixels of
 // gap, 5% more for the box or density raised live) and the focus view's height. 0: none (above 200%).
-double room_factor(const Views4Layout& l, int setting) {
+// The room's largest size, as a multiple of ACC's eyes: with ACC's DLSS its render size at most twice its output (UE's
+// upscalers stop at 2x); without it the size the layer offers, at most four times the periphery (the targets' memory).
+// Past either the focus views are drawn smaller to fit and Sim-QVFR's DLSS on them brings them to their size
+// (api_focus.cpp, room_plan.h): every setting keeps the room and multi-view rendering.
+constexpr double kRoomMaxWithDlss = 2.0, kRoomMaxOffered = 4.0;
+double room_factor(const Views4Layout& l, int setting, double maxFactor) {
     if (!(l.outer_width() > 0) || !(l.outer_height() > 0))
         return 0;
-    double f = setting > 100 ? setting / 100.0
-                             : std::max(1.0 + 1.05 * l.focus / l.outer_width() + 0.01, 1.05 * l.focusHeight / l.outer_height());
-    f = std::ceil(f * 100) / 100;
-    return f > 2.0 ? 0 : f;
+    if (setting > 100)
+        return std::min(setting / 100.0, maxFactor);
+    return plan_room_factor(l.outer_width(), l.outer_height(), l.focus, l.focusHeight, maxFactor).factor;
 }
 
 class AccAdapter final : public simqvfr::games::GameAdapter {
@@ -129,7 +134,7 @@ public:
     double qvfr_offer_scale(const Views4Layout& l) const override {
         if (!apiPath_ || !noDlssRoom_)
             return 1.0;
-        const double f = room_factor(l, roomSetting_);
+        const double f = room_factor(l, roomSetting_, kRoomMaxOffered);
         offerScale_ = f > 1.0 ? f : 1.0;
         return offerScale_;
     }
@@ -244,14 +249,13 @@ private:
         }
         if (!peripheryDlaa_ || roomSetting_ == 0 || !(l.outer_width() > 0) || !(l.outer_height() > 0))
             return;
-        double f = roomSetting_ > 100 ? roomSetting_ / 100.0
-                                      : std::max(1.0 + 1.05 * l.focus / l.outer_width() + 0.01, 1.05 * l.focusHeight / l.outer_height());
-        f = std::ceil(f * 100) / 100;
-        if (f > 2.0) {
-            simqvfr::logf("acc: room: %.0f%% asked (focus %.2f beside a %.2f periphery): above 200%%, none: the focus views in "
-                          "their own textures", f * 100, l.focus, l.outer_width());
-            return;
-        }
+        const RoomFactor plan = plan_room_factor(l.outer_width(), l.outer_height(), l.focus, l.focusHeight, kRoomMaxWithDlss);
+        const double f = roomSetting_ > 100 ? std::min(roomSetting_ / 100.0, kRoomMaxWithDlss) : plan.factor;
+        if (plan.capped && roomSetting_ <= 100)
+            simqvfr::logf("acc: room: %.0f%% asked (focus %.2f x %.2f beside a %.2f x %.2f periphery), %.0f%% made (ACC's "
+                          "DLSS stops at twice its output): the focus views drawn smaller to fit beside the eyes, Sim-QVFR's "
+                          "DLSS bringing them to their size", plan.asked * 100, l.focus, l.focusHeight, l.outer_width(),
+                          l.outer_height(), f * 100);
         periphery_dlaa_room_probe(static_cast<int>(std::lround(f * 100)));
         api_focus_set_room(f);
         simqvfr::logf("acc: room: ACC's render size asked at %.0f%% of its output (focus %.2f x %.2f beside a %.2f x %.2f "
