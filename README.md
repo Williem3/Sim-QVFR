@@ -158,7 +158,8 @@ Thanks to [danoveb](https://github.com/danoveb) (Dan-Ove Brantholm), who built t
 support and contributed the launcher's game switch (`-<game id>`, which starts that game with its own settings).
 
 Thanks to [fabz011](https://github.com/fabz011), who found that Sim-QVFR's DLSS took the bloom off Le Mans
-Ultimate's lights at night and made the first fix, which led to the Light glow setting.
+Ultimate's lights at night and made the first fix, which led to the Light glow setting; his method is its
+Bright lights choice.
 
 Thanks to ecstra for [ACEvoPerf](https://github.com/Williem3/ACEvoPerf), open source under the MIT licence.
 Its way of finding Assetto Corsa EVO's engine settings by name solved the problem of turning on the game's own

@@ -35,6 +35,8 @@ struct DlssSettings {
     int upscaler = 0;
     // light_glow: DLSS's exposure lowered so it keeps very bright lights for the game's bloom, percent (kDlssLightGlow;
     // live; engine/dlss_views.h DlssRun::lightGlow): 0 off. Night headlights and floodlights keep their glow.
+    // kDlssLightGlowBright (200): Bright lights instead, the drawn view's peaks merged over the upscaler's output
+    // (fabz011's PR 41; DLSS's exposure left as it is; under AMD FSR too).
     int lightGlow = 0;
     bool operator==(const DlssSettings&) const = default;
 };
@@ -60,7 +62,16 @@ inline constexpr DlssChoice kDlssEyePresets[] = {{11, I18N(L"K (steadier)")}, {6
 inline constexpr DlssChoice kDlssTextureSharpening[] = {
     {0, I18N(L"Off")}, {1, I18N(L"Focus only")}, {2, I18N(L"Focus and periphery")}};
 // The lights' glow kept under DLSS (light_glow): off, DLSS's exposure lowered some (low) or more (high).
-inline constexpr DlssChoice kDlssLightGlow[] = {{0, I18N(L"Off")}, {50, I18N(L"Low")}, {100, I18N(L"High")}};
+// Bright lights (200, experimental): the drawn view's brightest texels put back over the upscaler's output before the
+// game's bloom (engine/dlss_views.h DlssRun::lightGlow), DLSS's exposure as it is.
+inline constexpr int kDlssLightGlowBright = 200;
+inline constexpr DlssChoice kDlssLightGlow[] = {{0, I18N(L"Off")},
+                                                {50, I18N(L"Low")},
+                                                {100, I18N(L"High")},
+                                                {kDlssLightGlowBright, I18N(L"Bright lights (experimental)")}};
+// The same under AMD FSR: its auto exposure has no scale, so only Bright lights (FSR card, headset menu under FSR).
+inline constexpr DlssChoice kFsrLightGlow[] = {{0, I18N(L"Off")},
+                                               {kDlssLightGlowBright, I18N(L"Bright lights (experimental)")}};
 
 // `value`'s place in `list`: the exact one, else (`nearest`) the closest value, else the first.
 template <size_t N>

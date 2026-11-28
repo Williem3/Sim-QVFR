@@ -555,8 +555,8 @@ void dlss_rows(Body& b) {
         b.popup(kDlssSharpening, tr(L"Texture sharpening"),
                 tr(kDlssTextureSharpening[dlss_choice_index(kDlssTextureSharpening, d.textureSharpening, true)].name),
                 names_of(kDlssTextureSharpening));
-        b.segments(kDlssGlow, tr(L"Light glow"), names_of(kDlssLightGlow),
-                   dlss_choice_index(kDlssLightGlow, d.lightGlow, true));
+        b.popup(kDlssGlow, tr(L"Light glow"), tr(kDlssLightGlow[dlss_choice_index(kDlssLightGlow, d.lightGlow, true)].name),
+                names_of(kDlssLightGlow));  // a pop-up: four choices, one long, don't fit a narrow card's segments
         b.more(tr(L"advanced options"), {tr(L"Other cars’ motion")}, [](Body& m) {
             m.toggle(kDlssCarVectors, tr(L"Other cars’ motion"), app.s.dlss.carVectors,
                      tr(L"Keeps passing cars clean; turn off for headroom."), false, Applies::NextLaunch);
@@ -677,6 +677,9 @@ void fsr_rows(Body& b) {
     b.popup(kDlssSharpening, tr(L"Texture sharpening"),
             tr(kDlssTextureSharpening[dlss_choice_index(kDlssTextureSharpening, d.textureSharpening, true)].name),
             names_of(kDlssTextureSharpening));
+    // The lights' glow under FSR: Bright lights only (Low and High lower DLSS's exposure; FSR's has no scale).
+    b.popup(kDlssGlow, tr(L"Light glow"), tr(kFsrLightGlow[dlss_choice_index(kFsrLightGlow, d.lightGlow, true)].name),
+            names_of(kFsrLightGlow));
     b.more(tr(L"advanced options"), {tr(L"Other cars’ motion")}, [](Body& m) {
         m.toggle(kDlssCarVectors, tr(L"Other cars’ motion"), app.s.dlss.carVectors,
                  tr(L"Keeps passing cars clean; turn off for headroom."), false, Applies::NextLaunch);
@@ -699,7 +702,7 @@ Card fsr_card() {
         b.toggle(kDlssOn, tr(L"Use FSR"), on,
                  on ? tr(L"Native AA on the periphery, native AA or an upscale on the focus.") : tr(L"Off"));
         b.reveal(kDlssOn, on, tr(L"Use FSR"),
-                 {tr(L"Focus views"), tr(L"Texture sharpening"), tr(L"Other cars’ motion")},
+                 {tr(L"Focus views"), tr(L"Texture sharpening"), tr(L"Light glow"), tr(L"Other cars’ motion")},
                  fsr_rows);
     };
     c.reset = [](Settings& s) {  // its switch and options; DLSS's own DLL choice kept

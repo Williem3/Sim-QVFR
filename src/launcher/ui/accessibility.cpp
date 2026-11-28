@@ -127,6 +127,7 @@ bool popup_ctl(Ctl id) {
     case kFgRelease:
     case kDlssFocusMode:
     case kDlssSharpening:
+    case kDlssGlow:
     case kNrStyle:
     case kNrPreset:
     case kDiagKind:
