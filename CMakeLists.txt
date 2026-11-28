@@ -642,6 +642,12 @@ target_include_directories(qvfr_off_test PRIVATE src)
 target_compile_definitions(qvfr_off_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(qvfr_off_test PRIVATE sim_qvfr_core)
 
+# Offline check of rFactor 2's compositor and HDR CAS shader on a WARP device.
+sim_qvfr_test(rf2_compositor_test tests/rf2_compositor_test.cpp)
+target_include_directories(rf2_compositor_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(rf2_compositor_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(rf2_compositor_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
 # Offline check of the focus mask's mesh against the compositor's focus shape (tests/focus_mask_test.cpp).
 sim_qvfr_test(focus_mask_test tests/focus_mask_test.cpp)
 target_include_directories(focus_mask_test PRIVATE src)

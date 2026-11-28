@@ -23,8 +23,8 @@ inline constexpr simqvfr::games::GameInfo kGame = {
     L"+path=\"..\" +VR",
     L"Bin64\\openvr_api.dll",
     nullptr,
-    // The launcher offers what the adapter has: the GPU regulator (no crop, helmet, focus shape or eye tracking yet).
-    {.gpuRegulator = true},
+    // The launcher offers what the adapter has: sharpening and the GPU regulator (no crop, helmet, focus shape or eye tracking yet).
+    {.sharpening = true, .gpuRegulator = true},
     kBuilds,
     std::size(kBuilds),
     false,    // earlyLoad

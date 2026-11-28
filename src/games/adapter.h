@@ -99,12 +99,13 @@ public:
     // colour, and the box's vertical offset in degrees, up positive; the ini's fixed_offset_y or gaze_offset_y by gaze),
     // at the start and live.
     virtual void qvfr_set_focus_look(double feather, double cornerRadius, bool outline,
-                                     const float (&outlineColor)[4], double offsetDegrees) {
+                                     const float (&outlineColor)[4], double offsetDegrees, double sharpness) {
         (void)feather;
         (void)cornerRadius;
         (void)outline;
         (void)outlineColor;
         (void)offsetDegrees;
+        (void)sharpness;
     }
     // xrEnumerateViewConfigurationViews (stereo): the size each eye's view was offered to the game, after the layer's
     // own change to it (LMU: its eye targets' size, on any game build).

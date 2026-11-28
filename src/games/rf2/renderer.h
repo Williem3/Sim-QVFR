@@ -125,8 +125,8 @@ public:
     // radius and outline are the composition's; `offsetDegrees` moves the focus box up (+) or down (-) from the eye's
     // forward axis (the ini's fixed_offset_y).
     void set_focus_look(double feather, double cornerRadius, bool outline, const float (&outlineColor)[4],
-                        double offsetDegrees) {
-        compositor_.set_look(feather, cornerRadius, outline, outlineColor);
+                        double offsetDegrees, double sharpness) {
+        compositor_.set_look(feather, cornerRadius, outline, outlineColor, sharpness);
         offsetDegrees = std::clamp(offsetDegrees, -80.0, 80.0);
         std::lock_guard<std::mutex> lock(focusMutex_);
         if (offsetSet_ && offsetDegrees == offsetY_)

@@ -402,7 +402,8 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
         game->qvfr_set_regulator(read_regulator(live.ini.c_str()), sizes.density);
         game->qvfr_set_focus_look(experiment.feather.load(), experiment.cornerRadius.load(), experiment.border.load(),
                                   experiment.borderColor,
-                                  experiment.gaze.load() ? experiment.gazeOffsetY.load() : experiment.fixedOffsetY.load());
+                                  experiment.gaze.load() ? experiment.gazeOffsetY.load() : experiment.fixedOffsetY.load(),
+                                  experiment.sharpen.load() / 100.0);
     }
     if (experiment.views4) {
         games::QvfrStart start;

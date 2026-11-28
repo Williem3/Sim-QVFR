@@ -79,9 +79,9 @@ public:
     }
     // The ini's feather, corner radius, outline and the focus box's vertical offset (at the start and live).
     void qvfr_set_focus_look(double feather, double cornerRadius, bool outline, const float (&outlineColor)[4],
-                             double offsetDegrees) override {
+                             double offsetDegrees, double sharpness) override {
         if (analysis())
-            renderer.set_focus_look(feather, cornerRadius, outline, outlineColor, offsetDegrees);
+            renderer.set_focus_look(feather, cornerRadius, outline, outlineColor, offsetDegrees, sharpness);
     }
     void views_offered(uint32_t width, uint32_t height) override { renderer.set_eye_size(width, height); }
 
