@@ -439,7 +439,7 @@ if(SIM_QVFR_ACC_AS_MOD)
     src/engine/ngx_dlss.cpp src/engine/dxbc_patch.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp
     src/engine/d3d11_section_timer.cpp src/engine/nvapi_gpus.cpp src/probe/d3d11_capture.cpp
     src/quad/d3d11_view_resample.cpp src/games/multi_view.cpp
-    src/engine/gpu_marks.cpp src/engine/d3d11_copy_guard.cpp src/quad/d3d11_fixation.cpp src/quad/d3d11_depth_probe.cpp)
+    src/engine/gpu_marks.cpp src/engine/d3d11_copy_guard.cpp)
   target_include_directories(sim_qvfr_acc PRIVATE src ${THIRD_PARTY}/openxr/include ${THIRD_PARTY}/minhook/include)
   target_compile_definitions(sim_qvfr_acc PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX SIM_QVFR_MOD_BUILD)
   target_compile_options(sim_qvfr_acc PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4 /permissive- /utf-8>)

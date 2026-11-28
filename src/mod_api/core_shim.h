@@ -8,5 +8,7 @@ namespace sqvfr_shim {
 
 // False: no table, another ABI, or a core whose table is shorter than this mod needs (the mod then refuses the core).
 bool bind(const SqvfrHost* host);
+// The table bound (null before bind): for a service a mod uses through mod.hpp (sqvfr::Fixation).
+const SqvfrHost* bound_host();
 
 }  // namespace sqvfr_shim

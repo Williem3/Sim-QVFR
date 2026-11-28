@@ -92,6 +92,8 @@ bool bind(const SqvfrHost* h) {
     return true;
 }
 
+const SqvfrHost* bound_host() { return host; }
+
 }  // namespace sqvfr_shim
 
 // ---- log.h ----

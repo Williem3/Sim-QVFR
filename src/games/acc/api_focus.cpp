@@ -41,6 +41,10 @@
 #include "room_plan.h"
 #include "engine/gpu_marks.h"
 #include "../../quad/d3d11_fixation.h"
+#ifdef SIM_QVFR_MOD_BUILD
+#include "../../mod_api/core_shim.h"
+#include "../../mod_api/mod.hpp"
+#endif
 
 // GPU progress marks (engine/gpu_marks.h): counters for their details
 static uint64_t marksDraws = 0, marksDispatches = 0, marksBatches = 0;
@@ -164,7 +168,11 @@ bool gbDsv = false;
 // when the room runs), UE's reversed infinite depth (view z = near / depth, near = the projection's m[14] in cm). The
 // layer aims both eyes' focus boxes at that point (GameAdapter::qvfr_fixation_m): what the old QVFR route did for ACC
 // (2026-11-19), back on the API path (2026-11-28). [experiment] acc_fixation=0: parallel boxes.
+#ifdef SIM_QVFR_MOD_BUILD
+sqvfr::Fixation fixation;  // ACC's mod: the core's service (host->fixation_*), as any SDK mod
+#else
 simqvfr::D3D11Fixation fixation;
+#endif
 Microsoft::WRL::ComPtr<ID3D11Texture2D> fixationDepth;
 bool fixationOn = false;
 ComPtr<ID3D11Resource> mvrBaseTarget, mvrDepthTarget;  // what the MVR base pass drew into this frame (the dump)
@@ -13254,7 +13262,12 @@ void fixation_request() {
     const double xn = m[0] * tx + m[8], yn = m[5] * ty + m[9];  // UE's NDC (y up)
     const int px = rect[0] + static_cast<int>((xn + 1) / 2 * rect[2]);
     const int py = rect[1] + static_cast<int>((1 - yn) / 2 * rect[3]);
+#ifdef SIM_QVFR_MOD_BUILD
+    const int32_t r[4] = {rect[0], rect[1], rect[2], rect[3]};
+    fixation.request(fixationDepth.Get(), r, px, py, std::max(2, rect[2] / 150), tx, ty, 0.0, m[14] / 100.0);
+#else
     fixation.request(fixationDepth.Get(), rect, px, py, std::max(2, rect[2] / 150), tx, ty, 0.0, m[14] / 100.0);
+#endif
 }
 double api_focus_fixation_m() { return fixationOn ? fixation.metres() : 0.0; }
 
@@ -13339,7 +13352,11 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
                                                             // and after each new focus size: the menus' frames aren't)
         device = d;
         context1 = ctx1;
+#ifdef SIM_QVFR_MOD_BUILD
+        fixationOn = c.fixation && fixation.start(sqvfr_shim::bound_host(), d, "acc fixation");
+#else
         fixationOn = c.fixation && fixation.start(d, "acc fixation");
+#endif
         fixationDepth.Reset();
         if (c.shaders)
             keep_shaders_of(d);
