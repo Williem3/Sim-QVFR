@@ -63,5 +63,17 @@ int SIM_QVFR_TEST_MAIN() {
     check(output_density_pixels(2000, 1.7, 0.8, 4000) == 2720, "pixels: the FOV crop's kept share");
     check(output_density_pixels(2000, 2.5, 1.0, 4000) == 4000, "pixels: never past the chain's eye");
     check(output_density_pixels(2000, 0, 1.0, 0) == 1, "pixels: at least one");
+
+    // The video memory left (2026-11-28: a 5190x4168 eye at 158%, 1.2 GB, beside ACC at 11.5 of 12.75 GB)
+    const double mb = 1024.0 * 1024.0, gb = 1024.0 * mb;
+    const double tight = output_vram_scale(1.58, 5190, 4168, 3, 12752 * mb - 11472 * mb, gb);
+    check(near_(tight, 1.0), "video memory: 1.3 GB left, 1 GB kept: the native chain");
+    const double roomy = output_vram_scale(1.58, 5190, 4168, 3, 15227 * mb - 6535 * mb, gb);
+    check(near_(roomy, 1.58), "video memory: 8.5 GB left: the chain as wanted");
+    const double between = output_vram_scale(1.58, 5190, 4168, 3, 3.0 * gb, gb);
+    const double used = 2.0 * 4.0 * 2.0 * 5190 * 4168 * 3 * between * between;
+    check(between > 1.0 && between < 1.58 && used <= 2.0 * gb && std::fabs(between / 0.05 - std::round(between / 0.05)) < 1e-9,
+          "video memory: 3 GB left: the largest step whose chain (both copies) fits 2 GB");
+    check(near_(output_vram_scale(1.0, 5190, 4168, 3, 0, gb), 1.0), "video memory: native stays native");
     return test_result();
 }

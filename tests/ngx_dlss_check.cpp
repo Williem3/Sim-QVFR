@@ -344,6 +344,26 @@ int SIM_QVFR_TEST_MAIN(int argc, wchar_t** argv) {
     }
 
     if (available) {
+        // ACC's focus views at the settings that stopped the GPU (2026-11-28: 300% x 30% and 300% x 10% on a 5190 px eye,
+        // the room drawing them at about half or a third): Performance and Ultra Performance against a Balanced control.
+        const NVSDK_NGX_PerfQuality_Value accPerf = NVSDK_NGX_PerfQuality_Value_MaxPerf,
+                                          ultraPerf = NVSDK_NGX_PerfQuality_Value_UltraPerformance,
+                                          balanced = NVSDK_NGX_PerfQuality_Value_Balanced;
+        Case accCases[] = {
+            {"ACC Balanced 1542x1237 -> 2594x2083 (250% x 30%: ran)", balanced, NVSDK_NGX_DLSS_Hint_Render_Preset_Default,
+             {{1557, 1250, 1557, 1250}, {1557, 1250, 1557, 1250}, {1542, 1237, 2594, 2083}, {1542, 1237, 2594, 2083}}},
+            {"ACC Performance 1538x1235 -> 3114x2500 (300% x 30%)", accPerf, NVSDK_NGX_DLSS_Hint_Render_Preset_Default,
+             {{1557, 1250, 1557, 1250}, {1557, 1250, 1557, 1250}, {1538, 1235, 3114, 2500}, {1538, 1235, 3114, 2500}}},
+            {"ACC Ultra Performance 1014x813 -> 3042x2439 (300% x 10%)", ultraPerf, NVSDK_NGX_DLSS_Hint_Render_Preset_Default,
+             {{519, 416, 519, 416}, {519, 416, 519, 416}, {1014, 813, 3042, 2439}, {1014, 813, 3042, 2439}}},
+        };
+        for (Case& k : accCases) run_case(k, params, frames);
+        char* only = nullptr;
+        size_t onlyLen = 0;
+        const bool accOnly = _dupenv_s(&only, &onlyLen, "NGX_ACC_ONLY") == 0 && only;
+        std::free(only);
+        if (accOnly)  // (these alone)
+            return failures ? 1 : 0;
         // Sizes as QVFR runs LMU on this machine's headset: periphery views ~1600x1280, focus views ~1280x1300.
         const NVSDK_NGX_PerfQuality_Value dlaa = NVSDK_NGX_PerfQuality_Value_DLAA, quality = NVSDK_NGX_PerfQuality_Value_MaxQuality;
         Case cases[] = {

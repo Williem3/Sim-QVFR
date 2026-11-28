@@ -63,6 +63,23 @@ inline double output_chain_scale(double scale, double cap) {
     return std::clamp(std::ceil(scale / kOutputChainStep - 1e-9) * kOutputChainStep, 1.0, cap);
 }
 
+// The largest output scale whose chain fits the video memory left: a chain of `images` images of a double-wide eye at
+// `scale` x (`nativeW` x `nativeH`), 4 bytes a pixel, counted twice (the runtime's copy of what it is handed), within
+// `headroom` bytes less `reserve` (the game's own growth, a focus view made again). In kOutputDensityStep steps, at least
+// 1 (the native chain is made whatever is left); `scale` itself when it fits. 2026-11-28: a 5190 px eye at 158% (a
+// 1.2 GB chain) beside ACC at 11.5 of 12.75 GB stopped the game for 30 s at its first composition.
+inline double output_vram_scale(double scale, uint32_t nativeW, uint32_t nativeH, uint32_t images, double headroom,
+                                double reserve) {
+    if (!(scale > 1) || !nativeW || !nativeH || !images)
+        return std::max(1.0, scale);
+    const double perScale2 = 2.0 * 4.0 * 2.0 * nativeW * nativeH * images;  // bytes at scale 1, both copies
+    const double room = headroom - reserve;
+    if (perScale2 * scale * scale <= room)
+        return scale;
+    const double fit = room > 0 ? std::sqrt(room / perScale2) : 1.0;
+    return std::clamp(std::floor(fit / kOutputDensityStep + 1e-9) * kOutputDensityStep, 1.0, scale);
+}
+
 // `native` pixels at `scale`, times `share` (the FOV crop's kept share), within [1, limit] (the chain's eye; 0: none).
 inline int32_t output_density_pixels(uint32_t native, double scale, double share, uint32_t limit) {
     long n = std::lround(native * scale * share);

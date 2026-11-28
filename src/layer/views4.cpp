@@ -39,6 +39,8 @@ XrExtent2Di views4_output_extent(const OutputDensity& d) {
 void views4_output_chain(OutputDensity& d) {
     d.cap = output_density_cap(quad.nativeW, quad.nativeH, quad.maxW, quad.maxH,
                                experiment.outputDensityMax.load(std::memory_order_relaxed));
+    if (d.vramCap >= 1)
+        d.cap = std::min(d.cap, d.vramCap);
     // The launch focus density: the focus views' size against the native eye over the box's share of the FOV.
     const Views4Layout& launch = experiment.views4Layout;
     double density = 1;
@@ -61,6 +63,8 @@ void views4_output_chain(OutputDensity& d) {
 void views4_output_density(OutputDensity& d, const char* who) {
     d.cap = output_density_cap(quad.nativeW, quad.nativeH, quad.maxW, quad.maxH,
                                experiment.outputDensityMax.load(std::memory_order_relaxed));
+    if (d.vramCap >= 1)
+        d.cap = std::min(d.cap, d.vramCap);
     d.wanted = d.wanting;
     d.wanting = 0;
     if (d.wanted > 0)
