@@ -226,6 +226,17 @@ public:
             dlss.highlightStrength = std::clamp(key(L"lmu_dlss_highlight_strength", 100), 0, 100) / 100.0;
             dlss.glowScaleLow = std::clamp(key(L"lmu_dlss_glow_low_x10000", 100), 1, 10000) / 10000.0;
             dlss.glowScaleHigh = std::clamp(key(L"lmu_dlss_glow_high_x10000", 30), 1, 10000) / 10000.0;
+            // The glow trail's study (DlssRun::glowMethod, glowTrailCycle; tests): lmu_glow_method 0 the lowered exposure
+            // (as released), 1 the highlight knee, 2 the lowered exposure + the bias mask; the knee at
+            // lmu_glow_knee_x100 (300: 3.0), its strength lmu_glow_knee_slope_x100 (100: 1), DLSS's exposure with it
+            // lmu_glow_knee_exposure_x10000 (50: x0.005); the mask's reach lmu_glow_bias_dilate (1 texel);
+            // lmu_glow_trail_cycle=N (frames a step) the cycle through all of them with the trail measured.
+            dlss.glowMethod = std::clamp(key(L"lmu_glow_method", 0), 0, 2);
+            dlss.kneeLevel = std::clamp(key(L"lmu_glow_knee_x100", 300), 1, 100000) / 100.0;
+            dlss.kneeSlope = std::clamp(key(L"lmu_glow_knee_slope_x100", 100), 10, 10000) / 100.0;
+            dlss.kneeExposure = std::clamp(key(L"lmu_glow_knee_exposure_x10000", 50), 1, 10000) / 10000.0;
+            dlss.biasDilate = std::clamp(key(L"lmu_glow_bias_dilate", 1), -1, 3);
+            dlss.glowTrailCycle = std::clamp(key(L"lmu_glow_trail_cycle", 0), 0, 100000);
             // AMD FSR in DLSS's place (engine/fsr_upscale.h; experimental): wherever DLSS can't run (not an NVIDIA GPU,
             // or NGX refuses to start), the launcher's FSR card. On an RTX card, lmu_fsr=1 (a test) lets [dlss]
             // upscaler=fsr choose it, live. lmu_fsr_provider=3 the newest FSR 3.x even where FSR 4 is offered;

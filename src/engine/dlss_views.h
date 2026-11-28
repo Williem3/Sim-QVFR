@@ -100,6 +100,24 @@ struct DlssRun {
     double highlightFloor = 20.0;
     double highlightRatio = 4.0;
     double highlightStrength = 1.0;
+    // How Low and High keep the lights (the glow trail's study, 2026-11-28: at x0.003 DLSS sees the scene ~300x
+    // darker, so road another car uncovers keeps the car's history, a livery-coloured trail behind its tyres):
+    //   0 DLSS's exposure lowered (as released),
+    //   1 the highlight knee: DLSS's exposure its own; before DLSS each texel's brightest channel above the knee
+    //     (`kneeLevel` at High, 4x it at Low) compressed (log, `kneeSlope` its strength), after DLSS expanded back,
+    //   2 the lowered exposure plus NGX's bias-current-colour mask on texels another car uncovered this frame (the frame
+    //     before's car coverage, `biasDilate` texels about where each texel was; texels above highlightFloor left out).
+    int glowMethod = 0;
+    // The knee's defaults: tests/lmu_glow_trail_check 2026-11-28 (night, a car passing at 3-7 texels a frame): knee 3,
+    // strength 1, DLSS's exposure x0.005: no trail (as Off), the tail lights' bloom 39% (High 63% with a 31% trail, Low
+    // 27% with a 14% one); the knee alone at DLSS's own exposure kept no more than 1-20%.
+    double kneeLevel = 3.0, kneeSlope = 1.0;
+    double kneeExposure = 0.005;  // DLSS's exposure scale with the knee (1: its own)
+    int biasDilate = 1;
+    // The diagnostic cycle (> 0: frames per step, a multiple of 90): whatever light_glow says, the views go through
+    // High as released, Off, the knee, High + the bias mask, High without other cars' motion, in turn; every 90 frames
+    // a log line measures the trail (on texels another car uncovered: the output against the view as drawn).
+    int glowTrailCycle = 0;
 };
 // DlssRun::lightGlow's Bright lights (engine/dlss_settings.h kDlssLightGlowBright).
 inline constexpr int kLightGlowBrightLights = 200;

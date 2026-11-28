@@ -297,8 +297,8 @@ if(SIM_QVFR_NGX)
   target_compile_options(lmu_dlss_check PRIVATE /W4 /permissive- /utf-8)
   target_link_libraries(lmu_dlss_check PRIVATE sim_qvfr_core d3d11)
   # The lights' glow under DLSS: bloom kept, strobe, spread (tests/lmu_glow_check.cpp), and what its lower exposure
-  # costs the rest of the picture (tests/dlss_exposure_check.cpp).
-  foreach(glow_check lmu_glow_check dlss_exposure_check)
+  # costs the rest of the picture (tests/dlss_exposure_check.cpp); its trail behind other cars (tests/lmu_glow_trail_check.cpp).
+  foreach(glow_check lmu_glow_check dlss_exposure_check lmu_glow_trail_check)
     sim_qvfr_test(${glow_check} tests/${glow_check}.cpp)
     target_include_directories(${glow_check} PRIVATE src ${THIRD_PARTY}/openxr/include)
     target_compile_definitions(${glow_check} PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)

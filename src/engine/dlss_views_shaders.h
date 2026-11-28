@@ -382,4 +382,106 @@ float2 ps(float4 pos : SV_Position) : SV_Target {
 }
 )";
 
+// The glow's highlight knee (DlssRun::glowMethod 1): each texel's brightest channel above the knee (extra.x) compressed
+// (extra.z 0: before DLSS) or expanded back (1: after it), log-like with strength extra.y (1: K (1 + ln(m / K))), its
+// hue kept. Below the knee nothing changes, so DLSS sees the scene at its own exposure and only the lights squeezed.
+inline constexpr char kKneeShader[] = R"(
+cbuffer C : register(b0) {
+    row_major float4x4 R, R2;
+    float4 js, origin, extra;
+};
+Texture2D<float4> src : register(t0);
+float4 ps(float4 pos : SV_Position) : SV_Target {
+    float4 c = src.Load(int3(pos.xy, 0));
+    float m = max(c.r, max(c.g, c.b));
+    float K = extra.x, s = max(extra.y, 1e-3);
+    if (K > 0 && m > K) {
+        float n = extra.z < 0.5 ? K * (1 + log(1 + s * (m / K - 1)) / s)
+                                : K * (1 + (exp(min(s * (m / K - 1), 20)) - 1) / s);
+        c.rgb *= min(n, 60000) / m;
+    }
+    return c;
+}
+)";
+
+// The glow trail's mask (DlssRun::glowMethod 2, and the trail's measure): 1 on a texel of the world (no object slot)
+// that another car covered in the frame before, near where its vector says it was (extra.x texels about it), and not a
+// light (its brightest channel under extra.y); the car coverage now beside it (for the next frame). extra.z: the frame
+// before's coverage is there. origin.xy: the view's top-left in the slots' texture; js.zw the view's size. MS: the
+// slots multisample (their first sample).
+inline constexpr char kTrailMaskShader[] = R"(
+cbuffer C : register(b0) {
+    row_major float4x4 R, R2;
+    float4 js, origin, extra;
+};
+#ifdef MS
+Texture2DMS<uint> slotsIn : register(t0);
+#else
+Texture2D<uint> slotsIn : register(t0);
+#endif
+Texture2D<float2> vectorsIn : register(t1);
+Texture2D<float> coverBefore : register(t2);
+Texture2D<float4> colourIn : register(t3);
+struct Out {
+    float mask : SV_Target0;
+    float cover : SV_Target1;
+};
+Out ps(float4 pos : SV_Position) {
+    int2 p = int2(pos.xy);
+    int2 sp = p + int2(origin.xy);
+#ifdef MS
+    uint word = slotsIn.Load(sp, 0);
+#else
+    uint word = slotsIn.Load(int3(sp, 0));
+#endif
+    Out o;
+    o.cover = word > 0 ? 1 : 0;
+    o.mask = 0;
+    if (word == 0 && extra.z > 0) {
+        float2 v = vectorsIn.Load(int3(p, 0));
+        int2 q = int2(floor(pos.xy + v));
+        int r = (int)extra.x;
+        int2 hi = int2(js.zw) - 1;
+        float was = 0;
+        [loop] for (int dy = -3; dy <= 3; ++dy)
+            [loop] for (int dx = -3; dx <= 3; ++dx)
+                if (abs(dx) <= r && abs(dy) <= r)
+                    was = max(was, coverBefore.Load(int3(clamp(q + int2(dx, dy), int2(0, 0), hi), 0)));
+        float4 c = colourIn.Load(int3(p, 0));
+        if (was > 0 && max(c.r, max(c.g, c.b)) < extra.y)
+            o.mask = 1;
+    }
+    return o;
+}
+)";
+
+// The glow trail's measure (DlssRun::glowTrailCycle): on the mask's texels, the final image against the view as drawn,
+// summed into the view's four words at extra.x bytes: texels; where the final is no light (its brightest channel under
+// extra.y) the error (|final - drawn| over |drawn| + 0.1, at most 4) x 256; texels where the final is a light the view
+// didn't draw there (a light's smear: the trail of a car's lamps).
+inline constexpr char kTrailMeasureShader[] = R"(
+cbuffer C : register(b0) {
+    row_major float4x4 R, R2;
+    float4 js, origin, extra;
+};
+Texture2D<float> maskIn : register(t0);
+Texture2D<float4> drawnIn : register(t1);
+Texture2D<float4> finalIn : register(t2);
+RWByteAddressBuffer sums : register(u0);
+void ps(float4 pos : SV_Position) {
+    int3 p = int3(pos.xy, 0);
+    if (maskIn.Load(p) < 0.5)
+        return;
+    float3 a = drawnIn.Load(p).rgb, b = finalIn.Load(p).rgb;
+    uint base = (uint)extra.x, was;
+    sums.InterlockedAdd(base, 1, was);
+    if (max(b.r, max(b.g, b.b)) >= extra.y) {
+        sums.InterlockedAdd(base + 8, 1, was);
+    } else {
+        float e = min(length(b - a) / (length(a) + 0.1), 4);
+        sums.InterlockedAdd(base + 4, (uint)(e * 256), was);
+    }
+}
+)";
+
 }  // namespace simqvfr

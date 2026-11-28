@@ -49,6 +49,9 @@ struct Evaluation {
     // light far brighter than the scene around it saturates there and is filtered away (the lights' glow:
     // engine/dlss_views.h DlssRun::lightGlow). 1: DLSS's own.
     float exposureScale = 1;
+    // NGX's bias-current-colour mask (the view's own, width x height, R8: 1 the current colour over the history), or
+    // none.
+    ID3D11Resource* biasMask = nullptr;
 };
 bool evaluate(ID3D11DeviceContext* context, Feature* feature, const Evaluation& e, unsigned& result);
 // Every feature must be released first.
