@@ -593,7 +593,8 @@ bool acc_dlss_done(int e) { return periphery_dlaa_eye_sequence(e) != accEyeSeen[
 // an eye of 3633x2918 was no eye's, no focus view was composed). Put back at the next frame's start.
 double roomScale = 1;
 double roomFit = 1;
-int chosenOut[2] = {0, 0};  // the focus views' shown size as asked (outW x outH, unless the room limits them)
+int chosenOut[2] = {0, 0};
+int roomMaxFocus[2] = {0, 0};  // the largest focus view the room holds, as room_fits measured it (0: not measured)  // the focus views' shown size as asked (outW x outH, unless the room limits them)
 extern float eyeBuffer[2];  // (below: the eye pair's targets)
 UINT mainHzb[2] = {0, 0};    // the largest HZB chain seen (the main one), for the focus views' sizing  // the focus views' drawn size shrunk to fit the room (room_plan.h room_fit_scale), else 1
 int mapEye = -1;  // the eye a per-eye redraw is for (build_value_map's geometry), -1 none (two-eye draws: pre-DLSS)
@@ -747,6 +748,9 @@ EyeFocus* focus_for(const std::vector<float>& f) {
             // ... and the focus pair's HZB at half its size within the HZB's twin (the game's HZB size)
             if (mainHzb[0] && mainHzb[1])
                 fit = std::min({fit, (static_cast<double>(mainHzb[0]) - 2) / focusW, 2.0 * mainHzb[1] / focusH});
+            // ... and what the room really held when room_fits measured it (the cut's own sizes)
+            if (room && roomMaxFocus[0] > 0 && roomMaxFocus[1] > 0)
+                fit = std::min({fit, static_cast<double>(roomMaxFocus[0]) / focusW, static_cast<double>(roomMaxFocus[1]) / focusH});
             if (fit < 0.999 && fit > 0) {
                 const int shrunkW = std::max(16, 4 * static_cast<int>(std::floor((focusW * fit - 2) / 4.0)) + 2);
                 const int shrunkH = std::max(16, static_cast<int>(std::floor(focusH * fit)));
@@ -10557,6 +10561,20 @@ bool room_fits() {
     // views took the eye's pixels.
     const bool fits = cut_runs() && mvr_room_x() + pair_width() <= static_cast<int>(eyeBuffer[0]) &&
                       focusH <= static_cast<int>(eyeBuffer[1]);
+    // The room there but the pair too big for it (the estimate before the cut's sizes were known was off): the largest
+    // focus view it holds noted, the focus views made again within it (2026-11-28 run: 2046 wide drawn into room for
+    // 1538, the room refused and the views drawn without multi-view rendering).
+    if (!fits && cut_runs() && cutW > 16 && focusW && eyeBuffer[0] > 0 && roomScale > 1.001) {
+        const int maxW = 4 * ((static_cast<int>(eyeBuffer[0]) - mvr_room_x() - kGap) / 2 / 4) - 2;
+        const int maxH = static_cast<int>(eyeBuffer[1]);
+        if (maxW >= 16 && (maxW != roomMaxFocus[0] || maxH != roomMaxFocus[1]) && (focusW > maxW || focusH > maxH)) {
+            roomMaxFocus[0] = maxW;
+            roomMaxFocus[1] = maxH;
+            simqvfr::logf("acc api focus: the room holds focus views up to %dx%d (the pair %dx%d at x %d in %gx%g): made again "
+                          "within it", maxW, maxH, 2 * focusW + kGap, focusH, mvr_room_x(), eyeBuffer[0], eyeBuffer[1]);
+            outputSizeChanged = true;
+        }
+    }
     static int logged = -1;
     if (logged != static_cast<int>(fits)) {
         logged = static_cast<int>(fits);
@@ -11889,6 +11907,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
                 for (EyeFocus& ef : eyes)
                     ef = EyeFocus{};  // this frame's boxes again, from the eye pair's own Views
                 focusW = focusH = outW = outH = 0;  // and the focus size from them; twins made for a smaller pair go
+                roomMaxFocus[0] = roomMaxFocus[1] = 0;  // (the room measured again in these targets)
                 clear_post_set();
                 clear_twin_views();
                 rtvTwins.clear();
