@@ -773,13 +773,40 @@ int SIM_QVFR_TEST_MAIN() {
     int atlases2 = 0;
     float lastUv2[4][4] = {};
     ID3D11Texture2D* lastAtlas2 = nullptr;
-    for (int round = 0; round < 3; ++round) {
+    // Round 3: composed again (ACC's DLSS on), and at its 5th frame a live change to smaller focus views and a smaller
+    // box: within the twins' capacity, so nothing is made again (2026-11-28: every live step remade ~2 GB of twins, a
+    // hitch); every gate after it must agree as before.
+    acc::ApiFocusTotals t1{}, tSoft{}, tSoftEnd{}, tHard{}, tHardEnd{};
+    int atlases3 = 0;
+    float lastUv3[4][4] = {};
+    // (round 3 runs before round 2, and ends back at round 1's size: round 2's checks are as before)
+    const int roundOrder[4] = {0, 1, 3, 2};
+    for (const int round : roundOrder) {
     if (round == 1) {
         t0 = acc::api_focus_totals();
         acc::api_focus_test_set_composed(true);
         acc::api_focus_set_layout(78, 60, 0.4, 0.45);
     }
-    for (int frame = 0; frame < 5; ++frame) {
+    // Round 3's frames: 0-4 at round 1's size; 5 the live change (within the twins), gates on 6-8; 10 everything made
+    // again at the same size (as before this change), gates on 11-13 under the same still gaze: every gate value must be
+    // the same both ways (what the live change keeps is exactly what remaking gives); 15 back to round 1's size.
+    for (int frame = 0; frame < (round == 3 ? 17 : 5); ++frame) {
+        if (round == 3 && frame == 5) {
+            tSoft = acc::api_focus_totals();
+            acc::api_focus_set_layout(62, 46, 0.32, 0.32);  // (the density as round 1: about 1 focus pixel per eye pixel)
+            acc::api_focus_test_more_gates(3);
+        }
+        if (round == 3 && frame == 9)
+            tSoftEnd = acc::api_focus_totals();
+        if (round == 3 && frame == 10) {
+            tHard = acc::api_focus_totals();
+            acc::api_focus_test_remake();
+            acc::api_focus_test_more_gates(3);
+        }
+        if (round == 3 && frame == 14)
+            tHardEnd = acc::api_focus_totals();
+        if (round == 3 && frame == 15)
+            acc::api_focus_set_layout(78, 60, 0.4, 0.45);  // back to round 1's (within the twins: resized, not made again)
         if (round == 2 && frame == 0) {  // the reflections' switch twice: traced again, then the hybrid;
             acc::api_focus_test_switch(2);
             acc::api_focus_test_switch(2);
@@ -792,7 +819,8 @@ int SIM_QVFR_TEST_MAIN() {
         if (round == 0 && frame == 3)  // a dump frame (the development key): every per-eye pass compared, focus against eye
             acc::api_focus_test_dump();
         {  // the gaze moves every frame: the focus boxes follow it (step 7)
-            const float g[2][2] = {{0.04f * frame, -0.03f * frame}, {0.04f * frame, -0.03f * frame}};
+            const int gf = round == 3 ? (frame < 5 ? frame : 2) : frame;  // (round 3: still after the live change)
+            const float g[2][2] = {{0.04f * gf, -0.03f * gf}, {0.04f * gf, -0.03f * gf}};
             const bool gv[2] = {true, true};
             acc::api_focus_set_gaze(g, gv, true);
         }
@@ -1169,7 +1197,7 @@ int SIM_QVFR_TEST_MAIN() {
         }
         if (round == 2)  // ... and the game uses the left eye's target again before the frame ends (2026-11-23 16:26:
             context->ClearRenderTargetView(eyeToneRtv[0].Get(), zero);  // the left focus view black in the atlas)
-        for (int e = 0; e < 2 && round < 2; ++e) {
+        for (int e = 0; e < 2 && (round < 2 || round == 3); ++e) {
             ID3D11Buffer* postCbs[2] = {toneParams.Get(), postRect.Get()};
             context->VSSetConstantBuffers(0, 2, postCbs);
             context->PSSetConstantBuffers(0, 2, postCbs);
@@ -1182,16 +1210,26 @@ int SIM_QVFR_TEST_MAIN() {
         }
         ID3D11ShaderResourceView* none2[2] = {};
         context->PSSetShaderResources(0, 2, none2);
-        if (round == 1) {  // xrEndFrame: the layer takes the four views
+        if (round == 1 || round == 3) {  // xrEndFrame: the layer takes the four views
             ID3D11Texture2D* const eyeImages[2] = {finalTex.Get(), finalTex.Get()};
             const XrRect2Di rects[2] = {{{0, 0}, {static_cast<int32_t>(wout), static_cast<int32_t>(houtPx)}},
                                         {{static_cast<int32_t>(wout), 0}, {static_cast<int32_t>(wout), static_cast<int32_t>(houtPx)}}};
             float uv[4][4] = {};
             if (acc::api_focus_atlas(eyeImages, rects, uv)) {
-                ++atlases;
-                std::memcpy(lastUv, uv, sizeof(uv));
+                if (round == 1) {
+                    ++atlases;
+                    std::memcpy(lastUv, uv, sizeof(uv));
+                } else if (frame > 5 && frame <= 9) {
+                    ++atlases3;
+                    std::memcpy(lastUv3, uv, sizeof(uv));
+                }
             }
-            recorded = acc::api_focus_record(lastRecord);
+            if (round == 1)
+                recorded = acc::api_focus_record(lastRecord);
+            else {
+                simqvfr::Views4Frame r3{};
+                acc::api_focus_record(r3);
+            }
         }
         if (round == 2) {  // xrEndFrame without DLSS: the eyes' final images are eye-size
             ID3D11Texture2D* const eyeImages[2] = {eyeToneTex[0].Get(), eyeToneTex[1].Get()};
@@ -1207,8 +1245,9 @@ int SIM_QVFR_TEST_MAIN() {
         }
         acc::api_focus_frame_end();
     }
+    if (round == 1)
+        t1 = acc::api_focus_totals();  // (round 1's checks below; round 3 has its own)
     }
-    const acc::ApiFocusTotals t1 = acc::api_focus_totals();
     const acc::ApiFocusTotals& t = t0;
     char what[400];
     std::snprintf(what, sizeof(what), "every prepass, base pass, velocity and translucency draw drawn again (%llu of 170, +1 of the half-size pair in frame 0 before the eyes' "
@@ -1550,6 +1589,58 @@ int SIM_QVFR_TEST_MAIN() {
                       "%.3f..%.3f), the box 40%% wide", lastRecord.focusTan[0][0], lastRecord.focusTan[0][1],
                       lastRecord.outerTan[0][0], lastRecord.outerTan[0][1]);
         check(inside, what);
+    }
+    {  // round 3: a live change within the twins' capacity
+        std::snprintf(what, sizeof(what), "a live change to smaller focus views and box: %llu resized within their twins, "
+                      "%llu made again (none), the focus views now %dx%d (62x46 asked), the atlas in %d of 4 frames after it: "
+                      "the right focus view %.4f x %.4f of it",
+                      tSoftEnd.focusResizes - tSoft.focusResizes, tSoftEnd.focusRemakes - tSoft.focusRemakes,
+                      tSoftEnd.focusSize[0], tSoftEnd.focusSize[1], atlases3, lastUv3[3][2], lastUv3[3][3]);
+        const float aw = 2 * std::max(192.0f, 62.0f), ah = 2 * std::max(144.0f, 46.0f);
+        check(tSoftEnd.focusResizes - tSoft.focusResizes == 1 && tSoftEnd.focusRemakes == tSoft.focusRemakes &&
+                  tSoftEnd.focusSize[0] == 62 && tSoftEnd.focusSize[1] == 46 && atlases3 >= 3 &&
+                  std::fabs(lastUv3[3][2] - 62 / aw) < 1e-5f && std::fabs(lastUv3[3][3] - 46 / ah) < 1e-5f,
+              what);
+        // Every gate after it exactly as after making everything again at the same sizes (the way before): depth,
+        // G-buffer, velocity, light, stage, tone and the composition. What the live change keeps is what remaking gives.
+        const acc::ApiFocusTotals& a = tSoftEnd;
+        const acc::ApiFocusTotals& b = tHardEnd;
+        int differ = 0;
+        const auto same = [&](double x, double y) {
+            if (std::fabs(x - y) > 1e-9)
+                ++differ;
+        };
+        for (int e = 0; e < 2; ++e) {
+            same(a.lastAgree[e], b.lastAgree[e]);
+            same(a.lastBest[e][0], b.lastBest[e][0]);
+            same(a.lastBest[e][1], b.lastBest[e][1]);
+            same(a.lastVelocityAgree[e], b.lastVelocityAgree[e]);
+            same(a.lastVelocityRatio[e][0], b.lastVelocityRatio[e][0]);
+            same(a.lastVelocityRatio[e][1], b.lastVelocityRatio[e][1]);
+            same(a.lastLightAgree[e], b.lastLightAgree[e]);
+            same(a.lastLightRatio[e], b.lastLightRatio[e]);
+            same(a.lastTonePointAgree[e], b.lastTonePointAgree[e]);
+            same(a.lastToneRatio[e], b.lastToneRatio[e]);
+            same(a.lastComposeSame[e], b.lastComposeSame[e]);
+            for (int k = 0; k < 8; ++k)
+                same(a.lastTargetAgree[k][e], b.lastTargetAgree[k][e]);
+        }
+        same(a.lastStageWorst, b.lastStageWorst);
+        same(a.gbufferTargets, b.gbufferTargets);
+        same(a.stageTargets, b.stageTargets);
+        std::snprintf(what, sizeof(what), "after the live change every gate is as after remaking everything at the same size "
+                      "(%llu and %llu gates; %d values differ): depth %.2f%% / %.2f%% (remade %.2f%% / %.2f%%), light %.2f%% / "
+                      "%.2f%% (%.2f%% / %.2f%%), tone %.2f%% / %.2f%% (%.2f%% / %.2f%%), compose %.2f%% / %.2f%% (%.2f%% / "
+                      "%.2f%%); remade once (%llu)",
+                      a.gates - tSoft.gates, b.gates - tHard.gates, differ, a.lastAgree[0] * 100, a.lastAgree[1] * 100,
+                      b.lastAgree[0] * 100, b.lastAgree[1] * 100, a.lastLightAgree[0] * 100, a.lastLightAgree[1] * 100,
+                      b.lastLightAgree[0] * 100, b.lastLightAgree[1] * 100, a.lastTonePointAgree[0] * 100,
+                      a.lastTonePointAgree[1] * 100, b.lastTonePointAgree[0] * 100, b.lastTonePointAgree[1] * 100,
+                      a.lastComposeSame[0] * 100, a.lastComposeSame[1] * 100, b.lastComposeSame[0] * 100,
+                      b.lastComposeSame[1] * 100, b.focusRemakes - tHard.focusRemakes);
+        check(a.gates >= tSoft.gates + 3 && b.gates >= tHard.gates + 3 && b.focusRemakes == tHard.focusRemakes + 1 &&
+                  differ == 0 && a.lastComposeSame[0] > 0.99 && a.lastComposeSame[1] > 0.99,
+              what);
     }
     acc::api_focus_stop();
     {  // step 8's GPU timer on its own: sections timed in sampled frames, the frame's period in every frame

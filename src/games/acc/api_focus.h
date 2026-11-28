@@ -190,7 +190,7 @@ struct ApiFocusTotals {
                        censusWithRect = 0, eyeDrawsReissued = 0, eyeDispatchesReissued = 0, cbsRewritten = 0,
                        lightGates = 0, screenRules = 0, fogTwins = 0, fogResamples = 0, dlaaRuns = 0, dlaaGates = 0, toneReissued = 0, toneCbsRewritten = 0, toneGates = 0, pastes = 0, maskDraws = 0, screenLights = 0, eyeMarches = 0, eyeLayoutViews = 0, traceDraws = 0, gazeSets = 0, boxMoves = 0, cutBufferKept = 0, cutRulesKept = 0, cutPairsMapped = 0, roundPairsMapped = 0;  // screenRules: screen-to-UV rules taken through the clip remap
     int focusSize[2] = {0, 0};
-    unsigned long long focusRemakes = 0;  // the focus views made again at a new size (live changes, the HZB, the DLSS mode)
+    unsigned long long focusResizes = 0, focusRemakes = 0;  // the focus views made again at a new size (live changes, the HZB, the DLSS mode)
     double focusDensityLimited = 1;  // the shown focus size / the chosen one, the room limiting it (1: as chosen)
     double lastComposeSame[2] = {0, 0};  // the last compose gate's share of equal texels per eye (0-1)
     double lastDlaaBlockAgree[2] = {0, 0};  // the last DLAA gate's block-mean agreement per eye (0-1)
@@ -252,6 +252,10 @@ void api_focus_set_room_no_dlss(bool on);
 // Tests: a development switch flipped (1 the AO resample, 2 the reflections' resample, 3 the filter from the unfiltered
 // tracing image), as Ctrl+Alt+1 / 2 / 3 do in development builds.
 void api_focus_test_switch(int which);
+// Tests: `n` more gate frames, from the next frame on.
+void api_focus_test_more_gates(unsigned n);
+// Tests: everything made again at the next frame (as a new size past the twins would), at the same sizes.
+void api_focus_test_remake();
 // Tests: the next frame is a dump frame (development builds: Ctrl+Alt+D).
 void api_focus_test_dump();
 // Tests: the composed path switched on after the start (a QVFR launch sets it through the adapter).

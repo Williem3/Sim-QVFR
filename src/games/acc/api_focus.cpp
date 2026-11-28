@@ -565,6 +565,16 @@ int cell[2] = {0, 0};
 unsigned long long atlasFrames = 0, atlasRefused = 0;
 const char* atlasRefusal = nullptr;
 int focusW = 0, focusH = 0;  // each focus view as drawn (the twins), fixed at the first one
+// The twins' capacity: each focus view's largest size their textures hold (the scene's drawn size; in the post set the
+// shown size), the size they were made at. A live change within it keeps every twin and only moves what is drawn
+// (focus views smaller in the corner of the same textures, as UE's views in its rounded-up targets); past it, or for any
+// other new size (the HZB, ACC's output, our DLSS mode), everything is made again. 2026-11-28: each live step remade
+// ~2 GB of twins near the memory budget, a 0.1-0.6 s hitch.
+int capW = 0, capH = 0;
+int capOutW = 0, capOutH = 0;  // the post set's (shown size)
+bool softRemake = false;       // this remake is a live size change: kept within the capacity (see capW)
+void drop_twins();
+void log_vram(const char* when);
 // Each focus view as shown: our DLSS's output, what the tone pass, the layer's atlas and every gate after the scene see.
 // The same as focusW x focusH at DLAA; with the focus views' DLSS mode below 100% the twins are drawn at that share.
 int outW = 0, outH = 0;
@@ -794,6 +804,25 @@ EyeFocus* focus_for(const std::vector<float>& f) {
         }
         totals.focusSize[0] = focusW;
         totals.focusSize[1] = focusH;
+        // The twins' capacity: these sizes inside the twins as made (a live change: nothing made again), else every twin
+        // made again for them
+        if (capW > 0 && focusW <= capW && focusH <= capH && outW <= capOutW && outH <= capOutH) {
+            simqvfr::logf("acc api focus: the focus views now %dx%d drawn, %dx%d shown, within their twins (made for %dx%d, "
+                          "%dx%d): nothing made again", focusW, focusH, outW, outH, capW, capH, capOutW, capOutH);
+        } else {
+            if (capW > 0) {
+                ++totals.focusRemakes;
+                log_vram("before the focus views are made again (past their twins' size)");
+                const int w = focusW, h = focusH;
+                drop_twins();
+                focusW = w;
+                focusH = h;
+            }
+            capW = focusW;
+            capH = focusH;
+            capOutW = outW;
+            capOutH = outH;
+        }
         simqvfr::logf("acc api focus: each focus view %dx%d (box %.0f%% x %.0f%% of the eye's tangent span, at the focus "
                       "density of the native eye; the eye drawn at %gx%g); the pair %dx%d; composed by the layer; drawn at "
                       "%dx%d (the focus views' DLSS mode %d%%: %s)",
@@ -853,10 +882,12 @@ EyeFocus* focus_for(const std::vector<float>& f) {
 
 int gap_now();
 int pair_width() { return 2 * focusW + kGap; }
-int pair_buffer_width() { return cutPhase || roomPhase ? cut_buffer_dim(0) : pair_width() + kGap; }  // UE's eye targets are 2 px wider than their viewport
+int pair_buffer_width() {
+    return cutPhase || roomPhase ? cut_buffer_dim(0) : 2 * std::max(focusW, capW) + 2 * kGap;  // (pair_width() + kGap at capacity)
+}  // UE's eye targets are 2 px wider than their viewport
 // UE's targets are their views' extent rounded up to 16 (2781 -> 2784); the focus pair's the same (1251 -> 1264), so
 // the half-size targets (UE's 3464x1392) halve exactly too.
-int pair_buffer_height() { return cutPhase || roomPhase ? cut_buffer_dim(1) : (focusH + 15) / 16 * 16; }
+int pair_buffer_height() { return cutPhase || roomPhase ? cut_buffer_dim(1) : (std::max(focusH, capH) + 15) / 16 * 16; }
 
 // ---- Focus twins of the View buffers -------------------------------------------------------------------------------
 
@@ -4302,6 +4333,7 @@ struct PhaseSet {
     std::unordered_map<ID3D11Buffer*, TwinCb> twinCbs;
     ValueMap valueMap;
     int w = 0, h = 0;
+    int capW = 0, capH = 0;  // its twins' capacity (the scene's capW / capOutW while swapped out)
 } otherPhase;
 unsigned postPhaseLogged = 0;
 
@@ -4321,6 +4353,8 @@ void swap_set(PhaseSet& o, bool flush = true) {
     std::swap(valueMap, o.valueMap);
     std::swap(focusW, o.w);
     std::swap(focusH, o.h);
+    std::swap(capW, o.capW);  // (the post set's capacity is the shown size's: capOutW)
+    std::swap(capH, o.capH);
 }
 void swap_phase() {
     swap_set(otherPhase);
@@ -4377,6 +4411,8 @@ void enter_post_phase() {
         return;
     otherPhase.w = outW;
     otherPhase.h = outH;
+    otherPhase.capW = capOutW;
+    otherPhase.capH = capOutH;
     swap_phase();
     if (postPhaseLogged++ < 2)
         simqvfr::logf("acc api focus: the focus views drawn at %dx%d, upscaled to %dx%d by our DLSS; ACC's post chain "
@@ -4392,6 +4428,22 @@ void leave_post_phase() {
 // Every twin of both sets gone (a new layout, the session's end).
 void clear_post_set() {
     otherPhase = PhaseSet{};
+}
+
+// Every texture twin and the views on them gone (made again at the next sizes), the capacity with them.
+void drop_twins() {
+    clear_post_set();
+    rtvTwins.clear();
+    dsvTwins.clear();
+    srvTwins.clear();
+    uavTwins.clear();
+    twinTextures.clear();
+    mipTwinEye.clear();
+    fogVolumes.clear();
+    eyeDepth.Reset();
+    twinDepth.Reset();
+    valueMap = ValueMap{};
+    capW = capH = capOutW = capOutH = 0;
 }
 
 // Eye `e`'s View as the eye is actually drawn (R2's cut and the room: in its targets' corner at the cut's size, not
@@ -8469,8 +8521,10 @@ void new_frame_if_needed() {
         if (rw != chosenOut[0] || rh != chosenOut[1] || wantBox[0] != config.box || wantBox[1] != config.boxY) {
             config.box = wantBox[0];
             config.boxY = wantBox[1];
-            if (focusW)
+            if (focusW) {
                 outputSizeChanged = true;
+                softRemake = true;  // within the twins' capacity when it fits (capW)
+            }
             simqvfr::logf("acc api focus: the focus views asked at %dx%d, box %.0f%% x %.0f%% (from the next frames)",
                           wantFocus[0], wantFocus[1], wantBox[0] * 100, wantBox[1] * 100);
         }
@@ -8539,26 +8593,32 @@ void new_frame_if_needed() {
     }
     if (outputSizeChanged) {
         outputSizeChanged = false;
-        ++totals.focusRemakes;  // (the tests: a settled session remakes nothing)
+        const bool soft = softRemake && capW > 0;
+        softRemake = false;
         simqvfr::gpu_marks::arm(300);  // the frames after a new size: where the GPU stops is logged
+        leave_post_phase();
         outW = outH = 0;
-        clear_post_set();
         clear_resample_views();  // they hold views of the old twins (up to 48)
-        log_vram("before the focus views are made again");
         for (EyeFocus& ef : eyes)
             ef = EyeFocus{};
         focusW = focusH = 0;
         clear_twin_views();
         eyeLayoutViews.clear();
-        rtvTwins.clear();
-        dsvTwins.clear();
-        srvTwins.clear();
-        uavTwins.clear();
-        twinTextures.clear();
-        mipTwinEye.clear();
-        fogVolumes.clear();
-        eyeDepth.Reset();
-        twinDepth.Reset();
+        if (soft) {
+            ++totals.focusResizes;
+            // The twins stay (focus_for's sizing keeps them when the new sizes fit their capacity, else makes them again);
+            // what was worked out for the old sizes goes, the post set's too (it is swapped out here)
+            otherPhase.twinViews.clear();
+            otherPhase.twinViewOf.clear();
+            otherPhase.eyeLayoutViews.clear();
+            otherPhase.twinCbs.clear();
+            otherPhase.valueMap = ValueMap{};
+            valueMap = ValueMap{};
+        } else {
+            ++totals.focusRemakes;  // (the tests: a settled session remakes nothing)
+            log_vram("before the focus views are made again");
+            drop_twins();
+        }
     }
     stageTargets.clear();
     tracedTextures.clear();
@@ -12649,6 +12709,19 @@ bool api_focus_test_grid(int e, std::vector<uint32_t>& values, uint32_t (&dims)[
                            lastGrid.shift};
     std::memcpy(dims, d, sizeof(d));
     return true;
+}
+
+void api_focus_test_remake() {
+    std::lock_guard guard(mutex);
+    outputSizeChanged = true;
+    softRemake = false;
+}
+
+void api_focus_test_more_gates(unsigned n) {
+    std::lock_guard guard(mutex);
+    config.gateSamples = gatesTaken + n;
+    config.gateFirst = 0;
+    config.gateEvery = 1;
 }
 
 void api_focus_test_switch(int which) {
