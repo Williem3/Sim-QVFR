@@ -1415,6 +1415,10 @@ int SIM_QVFR_TEST_MAIN() {
         std::snprintf(what, sizeof(what), "the focus views made at their size once, not again every frame (%llu remakes over "
                       "the composed frames)", t1.focusRemakes - t.focusRemakes);
         check(t1.focusRemakes - t.focusRemakes <= 2, what);
+        // The focus boxes' convergence: the scene depth read round the left box's centre and turned into metres
+        std::snprintf(what, sizeof(what), "the fixation distance read from the scene depth at the left box's centre "
+                      "(%.3f m: the boxes converge there)", acc::api_focus_fixation_m());
+        check(acc::api_focus_fixation_m() > 0, what);
         {  // GPU progress marks through the hooked calls (the game's draws on its immediate context, our batches, the
            // tone pass), armed at the first composed frame, and passed by the GPU
             context->Flush();

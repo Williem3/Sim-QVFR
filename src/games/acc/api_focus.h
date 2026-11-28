@@ -157,6 +157,8 @@ struct ApiFocusConfig {
     // [experiment] acc_gpu_marks=1 (development): GPU progress marks (engine/gpu_marks.h) for the session's first 600
     // frames and 300 after every new focus size; a stall or a removed device logs the draw the GPU stopped at.
     bool gpuMarks = false;
+    // [experiment] acc_fixation (default 1): the focus boxes converge at ACC's depth where the eyes look (0: parallel)
+    bool fixation = true;
     bool gpuGame = false;  // diagnostics: ACC's own draws, dispatches and clears timed too, by size (acc_api_gpu_game)
     bool batch = true;        // step 8: the two-eye re-issues recorded and executed once per pass (acc_api_focus_batch)
     unsigned abFrames = 0;    // step 8 diagnostics: from frame 1200, the focus views' work off and on every this many frames
@@ -176,6 +178,9 @@ void api_focus_frame_end();
 // eye's frame; `tracked` false: no gaze sample (straight ahead, with the menu's offset).
 void api_focus_set_gaze(const float (&tan)[2][2], const bool (&valid)[2], bool tracked);
 void api_focus_stop();
+// The distance in metres to where the eyes look (ACC's scene depth at the left focus box's centre), smoothed; 0: none
+// (off, or no read yet). Any thread.
+double api_focus_fixation_m();
 
 // For tests.
 struct ApiFocusTotals {

@@ -40,6 +40,7 @@
 #include "focus_view.h"
 #include "room_plan.h"
 #include "engine/gpu_marks.h"
+#include "../../quad/d3d11_fixation.h"
 
 // GPU progress marks (engine/gpu_marks.h): counters for their details
 static uint64_t marksDraws = 0, marksDispatches = 0, marksBatches = 0;
@@ -158,6 +159,14 @@ void enter_room();
 void leave_room();
 UINT gbRtCount = 0;  // the game's bound targets (on_targets): which pass a two-eye draw is
 bool gbDsv = false;
+// Where the eyes look, how far (quad/d3d11_fixation.h): ACC's scene depth (the base pass's depth target, bound beside
+// three or more colour targets) read round the left focus box's centre in the left eye's rectangle (the cut's corner
+// when the room runs), UE's reversed infinite depth (view z = near / depth, near = the projection's m[14] in cm). The
+// layer aims both eyes' focus boxes at that point (GameAdapter::qvfr_fixation_m): what the old QVFR route did for ACC
+// (2026-11-19), back on the API path (2026-11-28). [experiment] acc_fixation=0: parallel boxes.
+simqvfr::D3D11Fixation fixation;
+Microsoft::WRL::ComPtr<ID3D11Texture2D> fixationDepth;
+bool fixationOn = false;
 ComPtr<ID3D11Resource> mvrBaseTarget, mvrDepthTarget;  // what the MVR base pass drew into this frame (the dump)
 bool mvrDumped = false;
 // R2, the cut (docs/recon-acc.md "R2: room in ACC's targets"): the eyes drawn at the live periphery's share of their
@@ -9152,6 +9161,13 @@ void on_targets(ID3D11DeviceContext*, UINT count, ID3D11RenderTargetView* const*
         gbRtCount += rtvs[i] ? 1 : 0;
     gbDsv = dsv != nullptr;
     ++gbTargetsSerial;
+    if (fixationOn && dsv && gbRtCount >= 3) {  // the base pass: the scene depth
+        ComPtr<ID3D11Resource> r;
+        dsv->GetResource(&r);
+        ComPtr<ID3D11Texture2D> t;
+        if (r && SUCCEEDED(r.As(&t)) && t.Get() != fixationDepth.Get())
+            fixationDepth = t;
+    }
     if (!batch.draws)
         return;
     bool same = dsv == batch.dsv;
@@ -13001,6 +13017,29 @@ void api_focus_set_gaze(const float (&tan)[2][2], const bool (&valid)[2], bool t
     }
 }
 
+// This frame's fixation read (and a finished one taken in): the left focus box's centre in the left eye's rectangle.
+void fixation_request() {
+    if (!fixationOn)
+        return;
+    fixation.frame_end();
+    const EyeFocus& eye = eyes[0];
+    const float* m = eye.proj;
+    if (!fixationDepth || !eye.valid || !eye.box.valid || !(m[0] > 0) || !(m[5] > 0) || !(m[14] > 0))
+        return;
+    float dmin[2], dsize[2];
+    drawn_eye(0, dmin, dsize);
+    const int rect[4] = {static_cast<int>(dmin[0]), static_cast<int>(dmin[1]), static_cast<int>(dsize[0]),
+                         static_cast<int>(dsize[1])};
+    if (rect[2] < 16 || rect[3] < 16)
+        return;
+    const double tx = 0.5 * (eye.box.focusTan[0] + eye.box.focusTan[1]), ty = 0.5 * (eye.box.focusTan[2] + eye.box.focusTan[3]);
+    const double xn = m[0] * tx + m[8], yn = m[5] * ty + m[9];  // UE's NDC (y up)
+    const int px = rect[0] + static_cast<int>((xn + 1) / 2 * rect[2]);
+    const int py = rect[1] + static_cast<int>((1 - yn) / 2 * rect[3]);
+    fixation.request(fixationDepth.Get(), rect, px, py, std::max(2, rect[2] / 150), tx, ty, 0.0, m[14] / 100.0);
+}
+double api_focus_fixation_m() { return fixationOn ? fixation.metres() : 0.0; }
+
 ApiFocusConfig api_focus_config(const wchar_t* ini) {
     ApiFocusConfig c;
     if (!ini)
@@ -13049,6 +13088,7 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     c.gateSamples = GetPrivateProfileIntW(L"experiment", L"acc_api_gate_samples", 8, ini);
     c.gpuTimingEvery = GetPrivateProfileIntW(L"experiment", L"acc_api_gpu_timing", 8, ini);
     c.gpuMarks = GetPrivateProfileIntW(L"experiment", L"acc_gpu_marks", 0, ini) != 0;
+    c.fixation = GetPrivateProfileIntW(L"experiment", L"acc_fixation", 1, ini) != 0;
     c.gpuGame = GetPrivateProfileIntW(L"experiment", L"acc_api_gpu_game", 0, ini) != 0;
     cutFogOn = GetPrivateProfileIntW(L"experiment", L"acc_cut_fog", 1, ini) != 0;
     // Always on (MVR on an RTX 20 series or newer, SMVR elsewhere); [experiment] acc_mvr=0 turns it off (development)
@@ -13081,6 +13121,8 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
                                                             // and after each new focus size: the menus' frames aren't)
         device = d;
         context1 = ctx1;
+        fixationOn = c.fixation && fixation.start(d, "acc fixation");
+        fixationDepth.Reset();
         if (c.shaders)
             keep_shaders_of(d);
         if (c.gpuTimingEvery && !gpuTimer.start(d, c.gpuTimingEvery, 4096))
@@ -13141,6 +13183,7 @@ void api_focus_frame_end() {
         hooks::Bypass through;
         end_game_piece(context1.Get());  // (a clear's piece ends before the layer's own work at the frame's end)
         simqvfr::gpu_marks::frame_end(context1.Get(), fs.frame);
+        fixation_request();
     }
     if constexpr (simqvfr::kDevBuild) {
         const double now = qpc_ms();
@@ -13655,6 +13698,9 @@ void api_focus_frame_end() {
 void api_focus_stop() {
     hooks::uninstall();
     std::lock_guard guard(mutex);
+    fixationOn = false;
+    fixationDepth.Reset();
+    fixation.stop();
     batch = Batch{};  // not executed: the session ends (and this may not be the game's thread)
     leave_post_phase();
     clear_post_set();
