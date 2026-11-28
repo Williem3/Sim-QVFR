@@ -55,6 +55,7 @@ using Microsoft::WRL::ComPtr;
 constexpr int kSlots = 8;            // constant buffer slots looked at per stage
 constexpr UINT kViewBytes = 8192;    // UE's View pool size in ACC (2026-11-15 census)
 constexpr UINT kInstancedBytes = 4096;  // InstancedView's
+constexpr int kMaxView = 8190;  // a focus view at most (the atlas holds two across: 16384 pixels)
 constexpr int kGap = 2;              // between the pair's two views, as UE lays out its eyes
 
 ApiFocusConfig config;
@@ -592,7 +593,9 @@ bool acc_dlss_done(int e) { return periphery_dlaa_eye_sequence(e) != accEyeSeen[
 // an eye of 3633x2918 was no eye's, no focus view was composed). Put back at the next frame's start.
 double roomScale = 1;
 double roomFit = 1;
-extern float eyeBuffer[2];  // (below: the eye pair's targets)  // the focus views' drawn size shrunk to fit the room (room_plan.h room_fit_scale), else 1
+int chosenOut[2] = {0, 0};  // the focus views' shown size as asked (outW x outH, unless the room limits them)
+extern float eyeBuffer[2];  // (below: the eye pair's targets)
+extern UINT hzbSize[2];      // (below: the HZB's size)  // the focus views' drawn size shrunk to fit the room (room_plan.h room_fit_scale), else 1
 int mapEye = -1;  // the eye a per-eye redraw is for (build_value_map's geometry), -1 none (two-eye draws: pre-DLSS)
 struct EyeGeometry {
     float size[2] = {}, rectMin[2] = {};
@@ -715,6 +718,16 @@ EyeFocus* focus_for(const std::vector<float>& f) {
         // Composed by the layer: the box at the focus density of the native eye, whatever ACC renders or outputs.
         outW = std::max(16, 4 * static_cast<int>(std::lround((wantFocus[0] - 2) / 4.0)) + 2);
         outH = std::max(16, wantFocus[1]);
+        chosenOut[0] = outW;
+        chosenOut[1] = outH;
+        // The atlas the layer composes from holds two of each view across: each at most half a texture's 16384 pixels.
+        if (outW > kMaxView || outH > kMaxView) {
+            const double down = std::min(static_cast<double>(kMaxView) / outW, static_cast<double>(kMaxView) / outH);
+            outW = std::max(16, 4 * static_cast<int>(std::floor((outW * down - 2) / 4.0)) + 2);
+            outH = std::max(16, static_cast<int>(std::floor(outH * down)));
+            simqvfr::logf("acc api focus: the focus views asked at %dx%d, past a texture's limit for the atlas: %dx%d",
+                          chosenOut[0], chosenOut[1], outW, outH);
+        }
         focusScale = effective_focus_scale();
         focusW = focusScale >= 100 ? outW
                                    : std::max(16, 4 * static_cast<int>(std::lround((outW * focusScale / 100.0 - 2) / 4.0)) + 2);
@@ -725,11 +738,15 @@ EyeFocus* focus_for(const std::vector<float>& f) {
         // box). Every setting keeps the room and multi-view rendering (2026-11-28: past a fixed 200% the room was
         // dropped at a low periphery or a big box; densities go to 400%).
         roomFit = 1;
-        if (roomScale > 1.001 && eyeBuffer[0] > 0 && eyeBuffer[1] > 0) {
+        const bool room = roomScale > 1.001 && eyeBuffer[0] > 0 && eyeBuffer[1] > 0;
+        if (room || (hzbSize[0] && hzbSize[1])) {
             const int eyeOut = static_cast<int>(eyes[0].eyeSize[0] / roomScale + 0.5);
             const int eyeGap = eyes[1].valid ? std::max(2, static_cast<int>(std::lround(eyes[1].eyeRectMin[0] - eyes[0].eyeSize[0]))) : 2;
             // (16 pixels kept spare: the cut's own rounding of the eyes' size)
-            const double fit = room_fit_scale(eyeBuffer[0], eyeBuffer[1], eyeOut, eyeGap + 16, focusW, focusH, kGap);
+            double fit = room ? room_fit_scale(eyeBuffer[0], eyeBuffer[1], eyeOut, eyeGap + 16, focusW, focusH, kGap) : 1.0;
+            // ... and the focus pair's HZB at half its size within the HZB's twin (the game's HZB size)
+            if (hzbSize[0] && hzbSize[1])
+                fit = std::min({fit, (static_cast<double>(hzbSize[0]) - 2) / focusW, 2.0 * hzbSize[1] / focusH});
             if (fit < 0.999 && fit > 0) {
                 const int shrunkW = std::max(16, 4 * static_cast<int>(std::floor((focusW * fit - 2) / 4.0)) + 2);
                 const int shrunkH = std::max(16, static_cast<int>(std::floor(focusH * fit)));
@@ -5979,6 +5996,15 @@ int hzb_eye(ID3D11Buffer* const (&cs)[kSlots], ID3D11ShaderResourceView* const* 
             }
             hzbSize[0] = d.Width;
             hzbSize[1] = d.Height;
+            // The focus pair's HZB sits in its twin at half its size: a pair too big for it (a big box at a high
+            // density) is made again within it (focus_for's sizing).
+            if (focusW && (focusW > static_cast<int>(hzbSize[0]) - 2 || focusH > 2 * static_cast<int>(hzbSize[1]))) {
+                static unsigned hzbRefits = 0;
+                if (hzbRefits++ < 4)
+                    simqvfr::logf("acc api focus: the focus views (%dx%d) past the HZB's %ux%u: made again within it", focusW,
+                                  focusH, hzbSize[0], hzbSize[1]);
+                outputSizeChanged = true;
+            }
         }
     return e;
 }
@@ -8343,7 +8369,7 @@ void new_frame_if_needed() {
         // (2026-11-23: every live read made the twins again, every ~12 s).
         const int rw = std::max(16, 4 * static_cast<int>(std::lround((wantFocus[0] - 2) / 4.0)) + 2);
         const int rh = std::max(16, wantFocus[1]);
-        if (rw != outW || rh != outH || wantBox[0] != config.box || wantBox[1] != config.boxY) {
+        if (rw != chosenOut[0] || rh != chosenOut[1] || wantBox[0] != config.box || wantBox[1] != config.boxY) {
             config.box = wantBox[0];
             config.boxY = wantBox[1];
             if (focusW)
