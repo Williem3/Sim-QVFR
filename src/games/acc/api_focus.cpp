@@ -1,4 +1,5 @@
 // ACC's API-level QVFR, route R1 (api_focus.h).
+#include "engine/d3d11_copy_guard.h"
 #include "api_focus.h"
 
 #include <windows.h>
@@ -1517,7 +1518,7 @@ bool read_back(ID3D11Texture2D* tex, const D3D11_BOX* box, Readback& out) {
     ComPtr<ID3D11Texture2D> staging;
     if (FAILED(device->CreateTexture2D(&sd, nullptr, &staging)))
         return false;
-    context1->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, tex, 0, box);
+    simqvfr::copy_region(context1, staging.Get(), 0, 0, 0, 0, tex, 0, box, "api_focus.cpp:1520");
     D3D11_MAPPED_SUBRESOURCE m{};
     if (FAILED(context1->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m)))
         return false;
@@ -2849,7 +2850,7 @@ void trace_copy(ID3D11DeviceContext* c) {
         sd.MipLevels = 1;
         sd.ArraySize = 1;
         if (SUCCEEDED(device->CreateTexture2D(&sd, nullptr, &x.staging)))
-            c->CopySubresourceRegion(x.staging.Get(), 0, 0, 0, 0, x.texture.Get(), 0, nullptr);
+            simqvfr::copy_region(c, x.staging.Get(), 0, 0, 0, 0, x.texture.Get(), 0, nullptr, "api_focus.cpp:2852");
     }
 }
 // At the trace frame's end: written out.
@@ -3696,7 +3697,7 @@ ID3D11ShaderResourceView* pair_history_srv() {
         pairHistoryFrame = now;
         flush_batch(4);  // the focus views' recorded draws into it first
         hooks::Bypass through;
-        context1->CopySubresourceRegion(pairHistory.Get(), 0, 0, 0, 0, frameColourTwin.Get(), 0, nullptr);
+        simqvfr::copy_region(context1, pairHistory.Get(), 0, 0, 0, 0, frameColourTwin.Get(), 0, nullptr, "api_focus.cpp:3699");
         if (pairHistoryLogged++ < 2)
             simqvfr::logf("acc api focus: the focus pair's glass history: the focus views' scene colour %ux%u (format %d) "
                           "in place of ACC's previous DLSS output's twin", d.Width, d.Height, static_cast<int>(d.Format));
@@ -5195,7 +5196,7 @@ bool resample_traced_compute(int e, ID3D11UnorderedAccessView* const* game, ID3D
                     const D3D11_BOX region = {static_cast<UINT>(focus_x0(e)), 0, 0, static_cast<UINT>(focus_x0(e) + focusW),
                                               static_cast<UINT>(focusH), 1};
                     if (!blur_reflections(e, traceTwin->second.texture.Get(), tt.Get())) {
-                        context1->CopySubresourceRegion(tt.Get(), 0, region.left, 0, 0, traceTwin->second.texture.Get(), 0, &region);
+                        simqvfr::copy_region(context1, tt.Get(), 0, region.left, 0, 0, traceTwin->second.texture.Get(), 0, &region, "api_focus.cpp:5198");
                         ++totals.filterCopies;
                     }
                     ++done;
@@ -5945,7 +5946,7 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
             }
             if (afterLights) {
             hooks::Bypass through;
-            context1->CopySubresourceRegion(afterLights.Get(), 0, 0, 0, 0, afterLightsNow.Get(), 0, nullptr);
+            simqvfr::copy_region(context1, afterLights.Get(), 0, 0, 0, 0, afterLightsNow.Get(), 0, nullptr, "api_focus.cpp:5948");
             }
             afterLightsNow.Reset();
         }
@@ -6800,10 +6801,10 @@ void copy_dlaa_into_outputs(ID3D11DeviceContext* context) {
         // a stale picture while its slot alone was filled). Both slots take it: the pass's own UV decides which it reads.
         const D3D11_BOX box = {0, 0, 0, static_cast<UINT>(focusW), static_cast<UINT>(focusH), 1};
         if (two[0].output == two[1].output)  // one texture for both eyes: each its own slot
-            context->CopySubresourceRegion(twin, 0, static_cast<UINT>(focus_x0(e)), 0, 0, out, 0, &box);
+            simqvfr::copy_region(context, twin, 0, static_cast<UINT>(focus_x0(e)), 0, 0, out, 0, &box, "api_focus.cpp:6803");
         else
             for (int slot = 0; slot < 2; ++slot)
-                context->CopySubresourceRegion(twin, 0, static_cast<UINT>(focus_x0(slot)), 0, 0, out, 0, &box);
+                simqvfr::copy_region(context, twin, 0, static_cast<UINT>(focus_x0(slot)), 0, 0, out, 0, &box, "api_focus.cpp:6806");
         if (dlssTwinLogged < 4) {
             ++dlssTwinLogged;
             simqvfr::logf("acc api focus: periphery DLAA: eye %d's DLSS evaluation %llu (colour subrect at %u) wrote %p "
@@ -6871,7 +6872,7 @@ void run_focus_dlaa(ID3D11DeviceContext* context) {
                         out->GetDesc(&od);
                         const D3D11_BOX box = {0, 0, 0, static_cast<UINT>(focusW), static_cast<UINT>(focusH), 1};
                         if (od.Format == td.Format || typeless_family(od.Format) == typeless_family(td.Format))
-                            context->CopySubresourceRegion(twin, 0, static_cast<UINT>(focus_x0(e)), 0, 0, out, 0, &box);
+                            simqvfr::copy_region(context, twin, 0, static_cast<UINT>(focus_x0(e)), 0, 0, out, 0, &box, "api_focus.cpp:6874");
                         else if (dlssTwinLogged++ < 2)
                             simqvfr::logf("acc api focus: ACC's DLSS output twin (format %d) can't take the focus DLAA "
                                           "image (format %d)", static_cast<int>(td.Format), static_cast<int>(od.Format));
@@ -7991,7 +7992,7 @@ void eye_size_tone_made(int e, ID3D11RenderTargetView* twin) {
     }
     const D3D11_BOX region = {static_cast<UINT>(focus_x0(e)), 0, 0, static_cast<UINT>(focus_x0(e) + focusW),
                               static_cast<UINT>(focusH), 1};
-    context1->CopySubresourceRegion(eyeSizeFinal.Get(), 0, region.left, 0, 0, t.Get(), 0, &region);
+    simqvfr::copy_region(context1, eyeSizeFinal.Get(), 0, region.left, 0, 0, t.Get(), 0, &region, "api_focus.cpp:7994");
     if (focusSource[e].Get() != eyeSizeFinal.Get()) {
         focusSource[e] = eyeSizeFinal;
         if (eyeSizeToneLogged++ < 4)
@@ -8149,7 +8150,7 @@ bool reissue_tone(ID3D11DeviceContext* context, const hooks::DrawCall& call, int
     context->OMSetRenderTargets(0, nullptr, nullptr);
     {
         simqvfr::D3D11SectionTimer::Scope timed(gpuTimer, context, kGpuVirtualCopy);
-        context->CopySubresourceRegion(virtualColour.Get(), 0, ox, oy, 0, focusIn, 0, &from);
+        simqvfr::copy_region(context, virtualColour.Get(), 0, ox, oy, 0, focusIn, 0, &from, "api_focus.cpp:8152");
     }
     // Our target: the focus pair's final image, in the game's target's format.
     D3D11_RENDER_TARGET_VIEW_DESC rd{};
@@ -10247,7 +10248,7 @@ void mvr_pass_probe(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
             rcb->GetDesc(&rdsc);
         if (rcb && rdsc.ByteWidth >= 32 && SUCCEEDED(device->CreateBuffer(&bd, nullptr, &s))) {
             const D3D11_BOX b1 = {0, 0, 0, 32, 1, 1};
-            context1->CopySubresourceRegion(s.Get(), 0, 0, 0, 0, rcb, 0, &b1);
+            simqvfr::copy_region(context1, s.Get(), 0, 0, 0, 0, rcb, 0, &b1, "api_focus.cpp:10250");
             D3D11_MAPPED_SUBRESOURCE m{};
             if (SUCCEEDED(context1->Map(s.Get(), 0, D3D11_MAP_READ, 0, &m))) {
                 std::memcpy(remap, m.pData, 32);
@@ -10256,11 +10257,11 @@ void mvr_pass_probe(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         }
     }
     const D3D11_BOX box = {static_cast<UINT>(room.left), 0, 0, static_cast<UINT>(room.right), static_cast<UINT>(room.bottom), 1};
-    context1->CopySubresourceRegion(passZStg.Get(), 0, 0, 0, 0, passZ.Get(), 0, &box);
+    simqvfr::copy_region(context1, passZStg.Get(), 0, 0, 0, 0, passZ.Get(), 0, &box, "api_focus.cpp:10259");
     const UINT bpp = format_bytes(dd.Format);
     const bool d32 = dd.Format == DXGI_FORMAT_R32G8X24_TYPELESS || dd.Format == DXGI_FORMAT_R32_TYPELESS ||
                      dd.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT || dd.Format == DXGI_FORMAT_D32_FLOAT;
-    context1->CopySubresourceRegion(passDStg.Get(), 0, 0, 0, 0, dtex.Get(), 0, nullptr);
+    simqvfr::copy_region(context1, passDStg.Get(), 0, 0, 0, 0, dtex.Get(), 0, nullptr, "api_focus.cpp:10263");
     D3D11_MAPPED_SUBRESOURCE mz{}, md{};
     unsigned covered = 0, equal = 0, nearer = 0, farther = 0, inSky = 0;
     std::vector<double> nearBy, farBy;
@@ -10727,7 +10728,7 @@ void room_inputs(ID3D11ShaderResourceView* const* srvs, int n) {
             continue;
         const D3D11_BOX box = {0, 0, 0, static_cast<UINT>(pair_width()), static_cast<UINT>(focusH), 1};
         hooks::Bypass through;
-        context1->CopySubresourceRegion(r.Get(), 0, static_cast<UINT>(mvr_room_x()), 0, 0, it->second.texture.Get(), 0, &box);
+        simqvfr::copy_region(context1, r.Get(), 0, static_cast<UINT>(mvr_room_x()), 0, 0, it->second.texture.Get(), 0, &box, "api_focus.cpp:10730");
         ++roomInputCopies;
     }
 }
@@ -10918,7 +10919,7 @@ void room_to_twins() {
         if (it == twinTextures.end() || !it->second.texture)
             continue;
         hooks::Bypass through;
-        context1->CopySubresourceRegion(it->second.texture.Get(), 0, 0, 0, 0, r.Get(), 0, &box);
+        simqvfr::copy_region(context1, it->second.texture.Get(), 0, 0, 0, 0, r.Get(), 0, &box, "api_focus.cpp:10921");
         ++roomCopies;
     }
 }
@@ -12946,15 +12947,24 @@ ID3D11Texture2D* api_focus_atlas(ID3D11Texture2D* const (&eyesIn)[2], const XrRe
         simqvfr::logf("acc api focus: the layer composes from an atlas %ux%u (format %d): eyes %dx%d, focus views %dx%d",
                       td.Width, td.Height, static_cast<int>(td.Format), eyeW, eyeH, outW, outH);
     }
+    // Each focus view's image holds it at its shown size: not on a frame where it is still at the drawn size (our DLSS
+    // not run yet: the first frames, a new size). 2026-11-28: at 300% the shown 3114x2500 box was copied out of a
+    // 3080x1248 drawn-size image (undefined, the device lost); no composition that frame.
+    for (int e = 0; e < 2; ++e) {
+        D3D11_TEXTURE2D_DESC sd{};
+        focusSource[e]->GetDesc(&sd);
+        if (static_cast<UINT>(out_x0(e) + outW) > sd.Width || static_cast<UINT>(outH) > sd.Height)
+            return refuse_atlas("the focus views' images aren't at their shown size this frame (our DLSS not run yet)");
+    }
     for (int e = 0; e < 2; ++e) {
         const XrRect2Di& r = eyeRect[e];
         const D3D11_BOX eyeBox = {static_cast<UINT>(r.offset.x), static_cast<UINT>(r.offset.y), 0,
                                   static_cast<UINT>(r.offset.x + r.extent.width), static_cast<UINT>(r.offset.y + r.extent.height), 1};
-        context1->CopySubresourceRegion(atlas.Get(), 0, static_cast<UINT>(e * cw), 0, 0, eyesIn[e], 0, &eyeBox);
+        simqvfr::copy_region(context1, atlas.Get(), 0, static_cast<UINT>(e * cw), 0, 0, eyesIn[e], 0, &eyeBox, "api_focus.cpp:12953");
         const D3D11_BOX focusBox = {static_cast<UINT>(out_x0(e)), 0, 0, static_cast<UINT>(out_x0(e) + outW),
                                     static_cast<UINT>(outH), 1};
-        context1->CopySubresourceRegion(atlas.Get(), 0, static_cast<UINT>(e * cw), static_cast<UINT>(ch), 0, focusSource[e].Get(), 0,
-                                        &focusBox);
+        simqvfr::copy_region(context1, atlas.Get(), 0, static_cast<UINT>(e * cw), static_cast<UINT>(ch), 0, focusSource[e].Get(), 0,
+                                        &focusBox, "api_focus.cpp:12956");
         const float aw = 2.0f * cw, ah = 2.0f * ch;
         const float outer[4] = {e * cw / aw, 0.0f, r.extent.width / aw, r.extent.height / ah};
         const float focus[4] = {e * cw / aw, ch / ah, outW / aw, outH / ah};

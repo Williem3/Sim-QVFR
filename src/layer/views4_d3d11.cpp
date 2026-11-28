@@ -9,6 +9,7 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
+#include "engine/d3d11_copy_guard.h"
 #include "probe/frame_parts.h"
 #include "games/adapter.h"
 #include "log.h"
@@ -508,9 +509,9 @@ bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<Xr
         const D3D11_BOX box{static_cast<UINT>(rect.offset.x), static_cast<UINT>(rect.offset.y), 0,
                             static_cast<UINT>(rect.offset.x + rect.extent.width),
                             static_cast<UINT>(rect.offset.y + rect.extent.height), 1};
-        context->CopySubresourceRegion(target, 0, static_cast<UINT>(e * v4d3d11.padW + pad[e].boxX),
+        simqvfr::copy_region(context, target, 0, static_cast<UINT>(e * v4d3d11.padW + pad[e].boxX),
                                        static_cast<UINT>(pad[e].boxY), 0, source[e],
-                                       D3D11CalcSubresource(0, copy[e].subImage.imageArrayIndex, d.MipLevels), &box);
+                                       D3D11CalcSubresource(0, copy[e].subImage.imageArrayIndex, d.MipLevels), &box, "views4_d3d11.cpp:511");
     }
     context->Release();
     next.ReleaseSwapchainImage(v4d3d11.padChain, &release);

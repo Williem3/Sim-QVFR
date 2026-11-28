@@ -1,4 +1,5 @@
 #include "d3d11_view_resample.h"
+#include "engine/d3d11_copy_guard.h"
 
 #include <cstring>
 
@@ -266,7 +267,7 @@ bool D3D11ViewResample::resample_target(ID3D11Texture2D* src, const ViewRegion& 
         return false;
     const D3D11_BOX box{UINT(srcRegion.x), UINT(srcRegion.y), 0, UINT(srcRegion.x + srcRegion.width),
                         UINT(srcRegion.y + srcRegion.height), 1};
-    deferred_->CopySubresourceRegion(copy, 0, 0, 0, 0, src, 0, &box);
+    simqvfr::copy_region(deferred_, copy, 0, 0, 0, 0, src, 0, &box, "d3d11_view_resample.cpp:269");
     draw(scratchView_.Get(), rtv, dstRegion);
     return execute();
 }
