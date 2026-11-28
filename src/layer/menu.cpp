@@ -644,6 +644,7 @@ const XrFrameEndInfo* menu_frame(XrSession session, const XrFrameEndInfo* info, 
     // menu only with a method of the layer's (its settings would change nothing in mode=off).
     const bool method = experiment.views4 || experiment.replayCompose || game->shows_overlay();
     notice_qvfr_off_poll();  // a game's "Sim-QVFR is off" (games/qvfr_off.h), from whichever thread reported it
+    notice_glow_study_poll();  // the glow study's step (a test build's [experiment] lmu_glow_trail_cycle)
     if (live.ini.empty() || (!method && !experiment.measure && !notice_pending()))
         return info;
     // For the launcher's Center PPD: once, when ACE has rendered.

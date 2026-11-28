@@ -101,6 +101,26 @@ void notice_qvfr_off_poll() {
     logf("notice: Sim-QVFR is off (%s)%s", games::qvfr_off_reason_name(off.reason), off.forced ? ", a forced test" : "");
 }
 
+// The glow study's cycle (engine/dlss_views.h DlssRun::glowTrailCycle, a test): each step's name for a few seconds, big,
+// so the tester knows which one the headset shows (not over Sim-QVFR's own notice).
+constexpr int64_t kGlowStudyLabelMs = 4000;
+
+void notice_glow_study_poll() {
+    static unsigned seen = 0;
+    static bool ours = false;  // the notice shown is the study's label
+    std::wstring title, line;
+    const unsigned seq = dlss_glow_study_label(title, line);
+    if (!seq || seq == seen || (notice_pending() && !ours))
+        return;
+    seen = seq;
+    notice = {};
+    osd.uploaded = false;
+    notice.durationMs = kGlowStudyLabelMs;
+    notice_set(title, {line});
+    ours = true;
+    logf("notice: glow study step %ls", title.c_str());
+}
+
 namespace {
 
 constexpr size_t kOsdHistory = 150;
@@ -535,7 +555,7 @@ const XrCompositionLayerBaseHeader* notice_frame(XrSession session, int64_t now)
     if (!notice_pending())
         return nullptr;
     if (!notice.until)
-        notice.until = now + qpc_ms(kNoticeMs);
+        notice.until = now + qpc_ms(notice.durationMs > 0 ? notice.durationMs : kNoticeMs);
     if (now >= notice.until || !osd_resources(session)) {
         notice = {};
         osd.uploaded = false;  // the card holds the notice's pixels

@@ -455,10 +455,11 @@ Out ps(float4 pos : SV_Position) {
 }
 )";
 
-// The glow trail's measure (DlssRun::glowTrailCycle): on the mask's texels, the final image against the view as drawn,
-// summed into the view's four words at extra.x bytes: texels; where the final is no light (its brightest channel under
-// extra.y) the error (|final - drawn| over |drawn| + 0.1, at most 4) x 256; texels where the final is a light the view
-// didn't draw there (a light's smear: the trail of a car's lamps).
+// The glow trail's measure (DlssRun::glowTrailCycle): the final image against the view as drawn, summed into the view's
+// eight words at extra.x bytes. On the mask's texels (road another car uncovered): [0] texels, [1] where the final is no
+// light (its brightest channel under extra.y) the error (|final - drawn| over |drawn| + 0.1, at most 4) x 256, [2] where
+// it is a light the view didn't draw there (a lamp's smear). On other cars' texels (the coverage now, t3), no lights:
+// [3] texels, [4] their error x 256 (ghosting on the cars themselves).
 inline constexpr char kTrailMeasureShader[] = R"(
 cbuffer C : register(b0) {
     row_major float4x4 R, R2;
@@ -467,20 +468,47 @@ cbuffer C : register(b0) {
 Texture2D<float> maskIn : register(t0);
 Texture2D<float4> drawnIn : register(t1);
 Texture2D<float4> finalIn : register(t2);
+Texture2D<float> coverIn : register(t3);
 RWByteAddressBuffer sums : register(u0);
 void ps(float4 pos : SV_Position) {
     int3 p = int3(pos.xy, 0);
-    if (maskIn.Load(p) < 0.5)
+    bool road = maskIn.Load(p) >= 0.5, car = coverIn.Load(p) >= 0.5;
+    if (!road && !car)
         return;
     float3 a = drawnIn.Load(p).rgb, b = finalIn.Load(p).rgb;
+    bool light = max(b.r, max(b.g, b.b)) >= extra.y;
+    float e = min(length(b - a) / (length(a) + 0.1), 4);
     uint base = (uint)extra.x, was;
-    sums.InterlockedAdd(base, 1, was);
-    if (max(b.r, max(b.g, b.b)) >= extra.y) {
-        sums.InterlockedAdd(base + 8, 1, was);
-    } else {
-        float e = min(length(b - a) / (length(a) + 0.1), 4);
-        sums.InterlockedAdd(base + 4, (uint)(e * 256), was);
+    if (road) {
+        sums.InterlockedAdd(base, 1, was);
+        if (light)
+            sums.InterlockedAdd(base + 8, 1, was);
+        else
+            sums.InterlockedAdd(base + 4, (uint)(e * 256), was);
+    } else if (!light && max(a.r, max(a.g, a.b)) < extra.y) {
+        sums.InterlockedAdd(base + 12, 1, was);
+        sums.InterlockedAdd(base + 16, (uint)(e * 256), was);
     }
+}
+)";
+
+// The glow study's meter: every extra.x-th texel of the view as drawn (each way), its log2 luminance (+24, x 64, 0..48)
+// and a count summed into two words: the scene's brightness for the adaptive glow.
+inline constexpr char kSceneMeterShader[] = R"(
+cbuffer C : register(b0) {
+    row_major float4x4 R, R2;
+    float4 js, origin, extra;
+};
+Texture2D<float4> drawnIn : register(t0);
+RWByteAddressBuffer sums : register(u0);
+void ps(float4 pos : SV_Position) {
+    int step = max(1, (int)extra.x);
+    float3 c = drawnIn.Load(int3(int2(pos.xy) * step + step / 2, 0)).rgb;
+    float l = dot(max(c, 0), float3(0.2126, 0.7152, 0.0722));
+    float v = clamp(log2(max(l, 1e-7)) + 24, 0, 48);
+    uint was;
+    sums.InterlockedAdd(0, (uint)(v * 64), was);
+    sums.InterlockedAdd(4, 1, was);
 }
 )";
 

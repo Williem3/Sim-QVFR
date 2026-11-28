@@ -231,7 +231,16 @@ public:
             // lmu_glow_knee_x100 (300: 3.0), its strength lmu_glow_knee_slope_x100 (100: 1), DLSS's exposure with it
             // lmu_glow_knee_exposure_x10000 (50: x0.005); the mask's reach lmu_glow_bias_dilate (1 texel);
             // lmu_glow_trail_cycle=N (frames a step) the cycle through all of them with the trail measured.
-            dlss.glowMethod = std::clamp(key(L"lmu_glow_method", 0), 0, 2);
+            // lmu_glow_method=3 the adaptive glow: DLSS's exposure down to lmu_glow_adapt_exposure_x10000 (100: x0.01)
+            // at a scene brightness of lmu_glow_adapt_night_x10000 (500: 0.05) or less, none from
+            // lmu_glow_adapt_day_x10000 (5000: 0.5), the knee lmu_glow_knee_relative times the brightness (100).
+            // lmu_glow_trail_steps 3 (A Off, B the knee, C adaptive; default) or 5 (the first study's steps).
+            dlss.glowMethod = std::clamp(key(L"lmu_glow_method", 0), 0, 3);
+            dlss.adaptExposure = std::clamp(key(L"lmu_glow_adapt_exposure_x10000", 100), 1, 10000) / 10000.0;
+            dlss.adaptNight = std::clamp(key(L"lmu_glow_adapt_night_x10000", 500), 1, 10000000) / 10000.0;
+            dlss.adaptDay = std::clamp(key(L"lmu_glow_adapt_day_x10000", 5000), 2, 100000000) / 10000.0;
+            dlss.kneeRelative = std::clamp(key(L"lmu_glow_knee_relative", 100), 1, 100000);
+            dlss.glowTrailSteps = key(L"lmu_glow_trail_steps", 3) == 5 ? 5 : 3;
             dlss.kneeLevel = std::clamp(key(L"lmu_glow_knee_x100", 300), 1, 100000) / 100.0;
             dlss.kneeSlope = std::clamp(key(L"lmu_glow_knee_slope_x100", 100), 10, 10000) / 100.0;
             dlss.kneeExposure = std::clamp(key(L"lmu_glow_knee_exposure_x10000", 50), 1, 10000) / 10000.0;

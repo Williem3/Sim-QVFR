@@ -114,10 +114,17 @@ struct DlssRun {
     double kneeLevel = 3.0, kneeSlope = 1.0;
     double kneeExposure = 0.005;  // DLSS's exposure scale with the knee (1: its own)
     int biasDilate = 1;
-    // The diagnostic cycle (> 0: frames per step, a multiple of 90): whatever light_glow says, the views go through
-    // High as released, Off, the knee, High + the bias mask, High without other cars' motion, in turn; every 90 frames
-    // a log line measures the trail (on texels another car uncovered: the output against the view as drawn).
+    //   3 the adaptive glow: from the scene's brightness (our meter: the eyes' mean luminance as drawn, smoothed),
+    //     DLSS's exposure lowered to `adaptExposure` at `adaptNight` or darker, not at all from `adaptDay` (log-linear
+    //     between), and the knee at `kneeRelative` times the brightness: night keeps the glow, daylight is as Off.
+    double adaptNight = 0.05, adaptDay = 0.5, adaptExposure = 0.01, kneeRelative = 100;
+    // The diagnostic cycle (> 0: frames per step, a multiple of 90, counted only while views go through it: on track):
+    // whatever light_glow says, `glowTrailSteps` 3: A Off, B the knee (kneeLevel, kneeExposure), C the adaptive glow,
+    // with the step's name in the headset at each change (dlss_glow_study_label); 5: High as released, Off, the knee,
+    // High + the bias mask, High without other cars' motion. Every 90 frames a log line measures the trail (on texels
+    // another car uncovered: the output against the view as drawn), the cars' own error and the scene's brightness.
     int glowTrailCycle = 0;
+    int glowTrailSteps = 3;
 };
 // DlssRun::lightGlow's Bright lights (engine/dlss_settings.h kDlssLightGlowBright).
 inline constexpr int kLightGlowBrightLights = 200;
@@ -147,6 +154,11 @@ struct DlssLive {
 void dlss_live(const DlssLive& live);
 // Checks: how long the settings must hold before a change that makes features again is taken (500 ms in the game).
 void dlss_live_settle_for_tests(int ms);
+// The glow study's cycle (DlssRun::glowTrailCycle): its step's headset label and line, and a number that changes with
+// each step (0: none yet). Any thread.
+unsigned dlss_glow_study_label(std::wstring& title, std::wstring& line);
+// The scene's brightness the glow study's meter reads (the eyes' mean luminance as drawn, smoothed; 0: none yet).
+double dlss_glow_scene_brightness();
 // Checks: the views evaluated at a lowered exposure (DlssRun::lightGlow) since the module started.
 unsigned long long dlss_light_glow_views_total();
 // Checks: the views merged with their drawn peaks (Bright lights, DlssRun::lightGlow 200) since the module started, and

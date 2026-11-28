@@ -203,6 +203,8 @@ void notice_set(std::wstring title, std::vector<std::wstring> lines);
 bool notice_pending();
 // A game's "Sim-QVFR is off" (games/qvfr_off.h): its notice set once, from the frame thread (menu_frame).
 void notice_qvfr_off_poll();
+// The glow study's step label (engine/dlss_views.h dlss_glow_study_label), when it changed.
+void notice_glow_study_poll();
 void osd_waited(XrDuration period);
 bool frame_generation_on();
 bool frame_generation_set();  // turbo's guard: Cheeky's frame generation on, or set to run

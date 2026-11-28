@@ -245,6 +245,13 @@ int SIM_QVFR_TEST_MAIN(int argc, wchar_t** argv) {
         {"A K1 s1 x0.003", 100, 1, 1, 1, 3, 1, true, 0.003},
         {"A K3 s1 x0.01", 100, 1, 3, 1, 3, 1, true, 0.01},
         {"A K3 s1 x0.005", 100, 1, 3, 1, 3, 1, true, 0.005},
+        // C, the adaptive glow (method 3, its defaults): night, dusk, day, fast.
+        {"C adaptive", 100, 3},
+        {"C adaptive fast", 100, 3, 1, 4, 7},
+        {"C adaptive dusk", 100, 3, 1, 4, 3, 10},
+        {"day: C adaptive", 100, 3, 1, 4, 3, 60},
+        {"day: C adaptive fast", 100, 3, 1, 4, 7, 60},
+        {"x1 (Off) dusk", 0, 0, 1, 4, 3, 10},
         // Daylight (everything but the lights x60: the road ~1.8, the livery 30-36, as LMU's sunlit HDR scene).
         {"day: x1 (Off)", 0, 0, 1, 4, 3, 60},
         {"day: x0.003 (High)", 100, 0, 1, 4, 3, 60},
@@ -478,6 +485,7 @@ int SIM_QVFR_TEST_MAIN(int argc, wchar_t** argv) {
             if (spent < 11)
                 Sleep(static_cast<DWORD>(11 - spent));
         }
+        const double lastBrightness = simqvfr::dlss_glow_scene_brightness();
         simqvfr::dlss_shutdown();
         Result& r = results[mi];
         r.trail = trailN ? 100 * trailSum / trailN : 0;
@@ -497,6 +505,8 @@ int SIM_QVFR_TEST_MAIN(int argc, wchar_t** argv) {
         const double truth = 2 * 3.14159265 * kLightR * kLightR * (kLightBright - kThreshold);
         r.bloom = 100 * mean / truth;
         r.bloomSpread = mean > 0 ? std::sqrt(var) / mean : 0;
+        if (mode.method == 3)
+            std::printf("     (the meter's brightness %.4f at the end)\n", lastBrightness);
         std::printf("     %-22s trail %6.1f%% (tyres' rows %5.1f%%, body's %5.1f%%, tail lights' %6.1f%%), road never "
                     "covered %4.1f%%, the car %5.1f%%, tail lights' bloom %4.0f%% / strobe %4.2f\n",
                     mode.name, r.trail, r.tyres, r.body, r.lights, r.control, r.car, r.bloom, r.bloomSpread);
