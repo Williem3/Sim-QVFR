@@ -60,6 +60,13 @@ public:
     // A draw with world matrix `m` (row-major). The static world (identity): -1. A part: its slot, and `moved` true when
     // the frame before had it too (then previous() is that frame's matrix). -1 too when no slot is free.
     int draw(const CarDrawKey& key, const float (&m)[16], bool& moved);
+    // The same with the identity test's answer for `m` given (car_matrix_identity(m), worked out once by the caller).
+    int draw(const CarDrawKey& key, const float (&m)[16], bool identity, bool& moved);
+    // An identity draw counted as draw() counts it, without its key (the static world: never a slot).
+    void count_identity() {
+        ++stats_.draws;
+        ++stats_.identityDraws;
+    }
     const float* current(int slot) const;
     const float* previous(int slot) const;  // null when the frame before didn't draw it
     CarMotionStats stats() const;

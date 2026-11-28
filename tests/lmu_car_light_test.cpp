@@ -1499,5 +1499,85 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     math_checks();
     normal_checks(hardware);
     pass_checks(hardware);
+    // The second eye's draws (and any draw of a slot a pass packed already) skip reading their spotlights for
+    // add_spots when takes_spots says it would take none (mvr_pass_cars.h car_light_record): the table's lists, its
+    // packed words, the frame's spotlights and the counts are the same as with every call made.
+    {
+        std::vector<float> spotBuf(16 * 8, 0.0f);
+        for (int k = 0; k < 8; ++k) {
+            float* d = spotBuf.data() + 16 * k;
+            d[0] = 0.5f * k;
+            d[2] = 4;
+            d[3] = 30;
+            d[6] = -1;
+            d[7] = 0.8f;
+            d[8] = 1;
+            d[11] = 0.95f;
+            d[12] = d[13] = d[14] = 1.0f + (k * 5 % 8);
+            d[15] = 2;
+        }
+        const auto* spotBytes = reinterpret_cast<const uint8_t*>(spotBuf.data());
+        const size_t spotSize = spotBuf.size() * 4;
+        std::vector<float> omni(160, 0.0f);  // 640 bytes: positions and radii at 0, colours at 320
+        for (int i = 0; i < 6; ++i) {
+            omni[4 * i] = 3.0f * i;
+            omni[4 * i + 2] = 2;
+            omni[4 * i + 3] = 20;
+            omni[80 + 4 * i] = omni[80 + 4 * i + 1] = omni[80 + 4 * i + 2] = 2;
+        }
+        const auto* omniBytes = reinterpret_cast<const uint8_t*>(omni.data());
+        lmu::CarLightTable all(16), skip(16);
+        uint64_t generation = 0;
+        bool same = true;
+        unsigned skipped = 0;
+        for (int frame = 0; frame < 3; ++frame) {
+            all.begin_frame();
+            skip.begin_frame();
+            for (int pass = 0; pass < 2; ++pass) {
+                // Pass 0 draws slots 0-5 (slot 2 twice); pass 1 leaves 5 out and draws 6 (its own), each part's
+                // shader flags changing mid-pass; the indices the second eye hands differ from the first's.
+                const int slotsDrawn[] = {0, 1, 2, 2, 3, 4, 5, 6};
+                for (const int slot : slotsDrawn) {
+                    if ((pass == 0 && slot == 6) || (pass == 1 && slot == 5))
+                        continue;
+                    const float at[3] = {1.0f * slot, 0, 1};
+                    const bool normal = (slot + pass + frame) % 3 != 0, ao = slot % 2 == 0, detail = pass == 0;
+                    ++generation;
+                    all.draw(static_cast<unsigned>(slot), at, omniBytes, 640, lmu::OmniLayout{0, 320, 20}, generation,
+                             slot % 2 == 1, normal, ao, detail);
+                    skip.draw(static_cast<unsigned>(slot), at, omniBytes, 640, lmu::OmniLayout{0, 320, 20}, generation,
+                              slot % 2 == 1, normal, ao, detail);
+                    const uint32_t count = static_cast<uint32_t>(2 + (slot + pass) % 5);
+                    uint32_t packedIdx[10] = {};
+                    for (uint32_t k = 0; k < count; ++k)
+                        packedIdx[k / 2] |= static_cast<uint32_t>((k * 3 + slot + pass) % 8) << (16 * (k & 1));
+                    all.add_spots(static_cast<unsigned>(slot), count, packedIdx, 8, at, spotBytes, spotSize);
+                    if (skip.takes_spots(static_cast<unsigned>(slot)))
+                        skip.add_spots(static_cast<unsigned>(slot), count, packedIdx, 8, at, spotBytes, spotSize);
+                    else
+                        ++skipped;
+                }
+                // The pass's relight packs the slots it drew (freezing them for the frame).
+                for (unsigned slot = 0; slot < 8; ++slot) {
+                    uint32_t a[4], b[4];
+                    all.packed(slot, a);
+                    skip.packed(slot, b);
+                    same = same && std::memcmp(a, b, sizeof(a)) == 0;
+                }
+                same = same && all.spots() == skip.spots();
+                int ta[4], tb[4];
+                all.top_lights(ta);
+                skip.top_lights(tb);
+                same = same && std::memcmp(ta, tb, sizeof(ta)) == 0;
+            }
+        }
+        unsigned long long outA = 0, keptA = 0, outB = 0, keptB = 0;
+        all.take_spot_counts(outA, keptA);
+        skip.take_spot_counts(outB, keptB);
+        check(same && outA == outB && keptA == keptB && skipped > 0 && keptA > 0,
+              "headlights: add_spots left out where takes_spots says no: the same packed words, frame spotlights and "
+              "counts as with every call");
+    }
+
     return test_result();
 }

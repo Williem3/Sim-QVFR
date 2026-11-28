@@ -13,6 +13,21 @@
 // them for long stretches, run 22), less the two timestamp reads' own ticks inside the section (timedEmptyTicks).
 uint32_t carSampleRead = 0, carSampleDraw = 0, carSampleHook = 0;
 uint64_t timedEmptyTicks = 0;  // the least a section with nothing in it measures (mvr_time_hooks)
+// car_draw's parts timed apart (lmu_mvr_timing): on 1 in 16 draws, others than the ones carDraws times (its counter's 8,
+// not its 0), so the stamps between the parts don't land in carDraws; each part counted 16 times.
+bool carSplit = false;
+struct SplitLap {
+    const bool on;
+    uint64_t t;
+    SplitLap() : on(carSplit), t(carSplit ? __rdtsc() : 0) {}
+    void lap(uint64_t& sum) {
+        if (!on)
+            return;
+        const uint64_t now = __rdtsc(), d = now - t;
+        sum += (d > timedEmptyTicks ? d - timedEmptyTicks : 0) * 16;
+        t = now;
+    }
+};
 struct SampledTimed {
     uint64_t* const sum;
     const uint64_t t0;
@@ -564,17 +579,22 @@ bool vb_dynamic(ID3D11Buffer* vb) {
 // shader's worldMatrix slot); the draw that teaches it has no matrix yet.
 // View tracking: the pair last written into the per-draw buffer, kept for this eye pass when not one it has already (an
 // eye pass draws its own camera and the mirrors' and side targets': view_pair.h tells them apart later).
-void keep_view_pair() {
+// `identity`: the draw's matrix is the identity (1), not (0), not worked out yet (-1: worked out here, if needed).
+void keep_view_pair(int& identity) {
+    g.viewPairKept = false;
     if (!g.viewTrack || !g.viewPairRead || g.pass < 0 || g.pass > 1 || g.vsViewOffset != g.viewCbOffset ||
         g.vsViewProjOffset != g.viewProjCbOffset)
         return;
+    g.viewPairKept = true;  // every way on: p.last is this draw's pair
     State::PassPairs& p = g.passPairs[g.pass];
     if (p.frame != g.carFrame) {
         p.frame = g.carFrame;
         p.count = p.next = 0;
         p.last = -1;
     }
-    const uint32_t world = car_matrix_identity(g.matrix) ? 1u : 0u;  // a static world draw
+    if (identity < 0)
+        identity = car_matrix_identity(g.matrix) ? 1 : 0;
+    const uint32_t world = identity ? 1u : 0u;  // a static world draw
     // Most draws repeat the draw before's camera: that one first, the rest only when it changed.
     if (p.last >= 0 && std::memcmp(p.pair[p.last], g.viewPair, sizeof(g.viewPair)) == 0) {
         p.worldDraws[p.last] += world;
@@ -602,8 +622,10 @@ void car_light_record(unsigned slot) {
         return;
     if (g.pass >= 0 && g.pass < 2) {  // the camera this car part was drawn with (keep_view_pair, this draw's)
         State::PassPairs& pp = g.passPairs[g.pass];
-        if (pp.frame == g.carFrame && pp.last >= 0 && pp.last < pp.count &&
-            std::memcmp(pp.pair[pp.last], g.viewPair, sizeof(g.viewPair)) == 0)
+        // keep_view_pair kept this draw's pair: it is pp.last (no compare); else as before, compared.
+        if (g.viewPairKept ? pp.frame == g.carFrame && pp.last >= 0 && pp.last < pp.count
+                           : pp.frame == g.carFrame && pp.last >= 0 && pp.last < pp.count &&
+                                 std::memcmp(pp.pair[pp.last], g.viewPair, sizeof(g.viewPair)) == 0)
             ++pp.carDraws[pp.last];
     }
     const bool timed = (++carLightSampleCounter & 15) == 0;
@@ -711,13 +733,17 @@ void car_light_record(unsigned slot) {
                 g.spotHi = (std::max)(g.spotHi, hi);
             } else if (sameBuffer && g.spotBoundOk && g.spotValid && g.drawSpotsRead && lo >= g.spotLo && hi <= g.spotHi &&
                        g.drawSpotBytes.size() >= g.spotHi - g.spotLo) {
-                uint32_t count = 0, packed[10] = {};
+                uint32_t count = 0;
                 std::memcpy(&count, g.drawSpotBytes.data() + (pe->spotCountOffset - g.spotLo), 4);
-                std::memcpy(packed, g.drawSpotBytes.data() + (pe->spotIndexOffset - g.spotLo), 40);
                 ++g.spotWhy.given;
                 g.spotWhy.listed += count <= 20 ? count : 0;
-                g.carLights.add_spots(slot, count, packed, g.spotCapacity, origin, g.spotShadow.data(),
-                                      g.spotShadow.size());
+                if (g.carLights.takes_spots(slot)) {  // (a slot a pass packed already, the second eye's: add_spots
+                                                      // would do nothing with them)
+                    uint32_t packed[10] = {};
+                    std::memcpy(packed, g.drawSpotBytes.data() + (pe->spotIndexOffset - g.spotLo), 40);
+                    g.carLights.add_spots(slot, count, packed, g.spotCapacity, origin, g.spotShadow.data(),
+                                          g.spotShadow.size());
+                }
             }
         }
         ++g.carLightRecords;
@@ -780,7 +806,10 @@ int car_draw(UINT count, UINT start, INT base) {
         ++g.stats.carOtherOffset;
         return -1;
     }
-    keep_view_pair();
+    SplitLap split;  // (lmu_mvr_timing: car_draw's parts timed apart, 1 in 16 draws)
+    int identity = -1;  // worked out once a draw, when first needed: the camera's count and the table share it
+    keep_view_pair(identity);
+    split.lap(g.time.carCamera);
     if (!g.carTrack || !g.carActive)  // view tracking alone (or the cars' A/B side without them): no car table
         return -1;
     // A dynamic vertex buffer is a ring the game refills each frame (lmu-ai_frame11731.rdc: a 1.4 MB one, mapped 246
@@ -791,15 +820,27 @@ int car_draw(UINT count, UINT start, INT base) {
         g.vbChecked = g.iaVb;
         g.vbDynamic = vb_dynamic(g.iaVb);
     }
+    if (g.vbDynamic)
+        ++g.stats.carDynamicVb;
+    if (identity < 0)
+        identity = car_matrix_identity(g.matrix) ? 1 : 0;
+    if (identity) {  // the static world: counted as the table counts it, no key, no slot
+        g.cars.count_identity();
+        split.lap(g.time.carKey);
+        return -1;
+    }
     CarDrawKey key{g.iaVb, g.iaIb, g.iaVbOffset, g.iaIbOffset, start, count, base};
     if (g.vbDynamic) {
         key.vbOffset = 0;
         key.base = 0;
-        ++g.stats.carDynamicVb;
     }
+    split.lap(g.time.carKey);
     bool moved = false;
-    const int slot = g.cars.draw(key, g.matrix, moved);
-    if (moved && g.carLightOn)
+    const int slot = g.cars.draw(key, g.matrix, false, moved);
+    split.lap(g.time.carTable);
+    if (moved && g.carLightOn) {
         car_light_record(static_cast<unsigned>(slot));
+        split.lap(g.time.carLightRecord);
+    }
     return moved ? slot : -1;  // the slot to bind (car slots): a part with a frame before
 }
