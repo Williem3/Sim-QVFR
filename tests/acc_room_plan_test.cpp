@@ -1,5 +1,5 @@
 // Offline check of ACC's room (games/acc/room_plan.h) over the settings a player can pick: periphery 20-100% of the
-// native eye, focus box 10-80%, focus density 100-250%, ACC's DLSS on (the room at most twice the eyes, the focus views
+// native eye, focus box 10-80%, focus density 100-400%, ACC's DLSS on (the room at most twice the eyes, the focus views
 // drawn smaller past it and brought to size by Sim-QVFR's DLSS, at most 3x) and off (the room offered by the layer, at
 // most four times the periphery). Each case: the planned room, the eyes cut to their size in the corner, the focus pair
 // beside them as drawn; it must fit ACC's targets. Cases past both limits are listed (multi-view rendering can't keep
@@ -24,8 +24,9 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
     const int nativeW = 2900, nativeH = 2800;  // a high-resolution headset's eye
     const double peripheries[] = {0.20, 0.25, 0.30, 0.40, 0.50, 0.70, 1.00};
     const double boxes[] = {0.10, 0.20, 0.25, 0.31, 0.40, 0.60, 0.80};
-    const double densities[] = {1.00, 1.29, 1.50, 2.00, 2.50};
+    const double densities[] = {1.00, 1.29, 1.50, 2.00, 2.50, 3.00, 4.00};
     int cases = 0, fitted = 0, shrunk = 0, beyond = 0, overTexture = 0;
+    double worstLimit = 1;
     for (int dlss = 0; dlss < 2; ++dlss)
         for (const double p : peripheries)
             for (const double b : boxes)
@@ -49,27 +50,28 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
                         fw = 4 * static_cast<int>(std::floor((fw * s - 2) / 4.0)) + 2;
                         fh = static_cast<int>(std::floor(fh * s));
                     }
-                    const bool upscalable = 3 * fw >= outW && 3 * fh >= outH && (s >= 0.999 || dlss);
-                    const bool fits = acc::room_x(eyeW, gap) + 2 * fw + 2 <= bufferW && fh <= bufferH;
-                    if (!upscalable) {
+                    // past 3x (ACC's DLSS on: ours brings them up) or 1x (off) the shown size comes down with them
+                    const int maxUp = dlss ? 3 : 1;
+                    const int shownW = std::min(outW, maxUp * fw), shownH = std::min(outH, maxUp * fh);
+                    const double limit = static_cast<double>(shownW) / outW;
+                    if (limit < 0.999) {
                         ++beyond;
-                        std::printf("     beyond: periphery %.0f%%, box %.0f%%, density %.0f%%, ACC's DLSS %s: room %.0f%% asked, "
-                                    "the focus views at %.0f%% of their size\n",
-                                    p * 100, b * 100, d * 100, dlss ? "on" : "off", plan.asked * 100, s * 100);
-                        continue;
+                        worstLimit = std::min(worstLimit, limit);
                     }
+                    const bool fits = acc::room_x(eyeW, gap) + 2 * fw + 2 <= bufferW && fh <= bufferH && fw >= 16 && fh >= 16;
                     if (fits)
                         ++fitted;
                     else
                         std::printf("FAIL periphery %.0f%%, box %.0f%%, density %.0f%%, DLSS %s: pair %dx%d at x %d in %gx%g\n",
                                     p * 100, b * 100, d * 100, dlss ? "on" : "off", 2 * fw + 2, fh, acc::room_x(eyeW, gap),
                                     bufferW, bufferH);
+                    (void)shownH;
                     shrunk += s < 0.999 ? 1 : 0;
                 }
-    std::printf("     %d cases: %d keep the room (%d of them with the focus views drawn smaller), %d beyond the room's "
-                "limits, %d with targets over 16384 px\n",
-                cases, fitted, shrunk, beyond, overTexture);
-    check(fitted + beyond == cases, "every case within the limits fits the room");
+    std::printf("     %d cases: %d keep the room and multi-view rendering (%d with the focus views drawn smaller, %d of them "
+                "with the focus density limited, down to %.0f%% of the chosen), %d with targets over 16384 px\n",
+                cases, fitted, shrunk, beyond, worstLimit * 100, overTexture);
+    check(fitted == cases, "every setting keeps the room (multi-view rendering)");
     check(overTexture == 0, "no targets over the GPU's 16384-pixel limit");
     // the room itself: no fixed 200% refusal
     const acc::RoomFactor big = acc::plan_room_factor(0.2, 0.2, 0.52, 0.52, 2.0);
