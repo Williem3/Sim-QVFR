@@ -148,6 +148,14 @@ enum {
 
 enum { SQVFR_LOG_INFO = 0, SQVFR_LOG_DEBUG = 1 };
 
+/* SqvfrHost::qvfr_off's reason (the core's games/qvfr_off.h QvfrOffReason) */
+#define SQVFR_QVFR_OFF_GAME_BUILD 0 /* the game's build isn't one the mod runs on (an update) */
+#define SQVFR_QVFR_OFF_RENDERING 1  /* the build was accepted, but the game draws in a way the mod doesn't follow */
+/* SqvfrHost::qvfr_off_test's `when` */
+#define SQVFR_QVFR_OFF_TEST_START 0
+#define SQVFR_QVFR_OFF_TEST_RUNNING 1
+#define SQVFR_QVFR_OFF_TEST_VALUE 2 /* the switch's value itself (0 off, 1 at the start, N seconds) */
+
 /* SqvfrHost::flags */
 #define SQVFR_HOST_DEV_BUILD 0x1u /* a development build of the core (diagnostic switches allowed) */
 
@@ -443,6 +451,24 @@ typedef struct SqvfrHost {
      * no promise to community mods (src/mod_api/mod_ext.h, not in the SDK); some are theirs alone, among them every
      * way to patch or hook a game's code: a community mod asking for one gets null, and the game's log says so. */
     const void* (*extension)(const struct SqvfrHost* host, const char* name, uint32_t version);
+
+    /* ---- Appended to ABI 1 (2026-11-27): a core older than these has a `size` that doesn't reach them ---- */
+
+    /* "Sim-QVFR is off": the mod's QVFR gave up for this launch, and the game renders as without Sim-QVFR (the mod
+     * does its own pass-through: this only says so). `reason`: SQVFR_QVFR_OFF_*, which picks the headset notice's
+     * text (an unknown one is SQVFR_QVFR_OFF_GAME_BUILD's); `detail`: what failed, short, English, UTF-8, for the log
+     * only (may be null). The first report in the process logs "qvfr off: <game>: <reason> (<modId>: <detail>)" and
+     * shows the headset's "Sim-QVFR is off" notice once; later ones only log. Any thread, never blocks. 1 for the
+     * first report, 0 for a later one. Only for the whole launch: a frame or a stretch that falls back and comes back
+     * is not one. `host` is this table. sqvfr::qvfr_off (mod.hpp) wraps it. */
+    int32_t (*qvfr_off)(const struct SqvfrHost* host, int32_t reason, const char* detail);
+    /* [experiment] qvfr_off_test: a forced pass-through, to check the notice without a game update (development cores
+     * only; 0 in a release). `when` SQVFR_QVFR_OFF_TEST_START: 1 when the mod's start should refuse QVFR as on a build
+     * it doesn't know (qvfr_off_test=1). SQVFR_QVFR_OFF_TEST_RUNNING: 1 once qvfr_off_test=N has run N seconds since
+     * the first such call (ask it once a frame from the mod's per-frame gate; the clock starts at the first call). The
+     * mod then passes through and reports with qvfr_off, as when its own check fails. SQVFR_QVFR_OFF_TEST_VALUE: the value
+     * itself, for a mod whose own timed test takes the N. sqvfr::qvfr_off_test wraps it. */
+    int32_t (*qvfr_off_test)(int32_t when);
 } SqvfrHost;
 
 /* ---- mod -> core ---- */

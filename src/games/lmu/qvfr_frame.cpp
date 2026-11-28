@@ -23,6 +23,7 @@
 #include "../../dev_build.h"
 #include "../../quad/showcase.h"
 #include "../../sha256_file.h"
+#include "../qvfr_off.h"
 #include "car_light.h"
 #include "../../engine/dlss_math.h"
 #include "../../engine/dlss_views.h"
@@ -1359,6 +1360,8 @@ void stop_multi_view(const char* why) {
     simqvfr::logf("lmu mvr: frame %llu: multi-view rendering stopped (%s): the eyes alone at full resolution, without "
                   "focus views, for the rest of the session",
                   frames, why);
+    // The eyes alone for the rest of the session: as without Sim-QVFR, and the headset says so (games/qvfr_off.h).
+    simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::Rendering, why);
 }
 
 bool qvfr_frame_start(const QvfrFrameRun& run) {
@@ -1463,6 +1466,9 @@ void qvfr_frame_frame_end() {
         const char* why = mvr_broken()           ? "the driver refused NVIDIA's multi-view rendering (and instancing "
                                                    "couldn't take over)"
                                                  : nullptr;
+        // [experiment] qvfr_off_test=N (development builds): the same stop N seconds into the session's frames.
+        if (!why && simqvfr::games::qvfr_off_test_due())
+            why = "forced by [experiment] qvfr_off_test";
         if (cfg.loseAt > 0 && cfg.focusReplay && !why) {  // the recovery's test: the focus post off for a while
             const unsigned long long from = static_cast<unsigned long long>(cfg.loseAt);
             const bool lose = sceneFrames >= from && sceneFrames < from + 1800;

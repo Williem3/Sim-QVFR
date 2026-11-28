@@ -20,6 +20,7 @@
 #include "games/scssoftware/ets2/game.h"
 #include "games/adapter.h"
 #include "games/identity_adapter.h"
+#include "games/qvfr_off.h"
 #include "log.h"
 #include "probe/frame_parts.h"
 #include "quad/eye_off.h"
@@ -927,7 +928,8 @@ void host_table_filled() {
               h.d3d11_hooks_installed && h.d3d11_hooks_bypass && h.multi_view_shaders_install &&
               h.multi_view_shaders_device && h.multi_view_shaders_option && h.multi_view_shaders_frame_end &&
               h.multi_view_shaders_backend && h.multi_view_shaders_count && h.nvapi_query && h.nvapi_set_two_views &&
-              h.nvapi_status_name && h.gpu_load_latest && h.hang_watch_on_fire && h.eye_off && h.extension,
+              h.nvapi_status_name && h.gpu_load_latest && h.hang_watch_on_fire && h.eye_off && h.extension &&
+              h.qvfr_off && h.qvfr_off_test,
           "every host entry is filled");
     check(h.core_dir()[0] != 0 && simqvfr::core_directory() == h.core_dir(), "the host's folder is the core's");
     check(h.multi_view_shaders_count(SQVFR_MVS_COUNT_USABLE) == 0 && h.multi_view_shaders_count(99) == 0,
@@ -935,6 +937,31 @@ void host_table_filled() {
     simqvfr::set_eye_off(1);
     check(h.eye_off() == 1, "eye_off through the host is the core's");
     simqvfr::set_eye_off(-1);
+
+    // "Sim-QVFR is off" through the host: the core's one report and notice, the mod's id before its detail; a mod's
+    // reason the core doesn't know is a game build's; sqvfr::qvfr_off reports, and answers false from an older core.
+    {
+        simqvfr::games::qvfr_off_reset_for_tests();
+        SqvfrHost mine = h;
+        mine.modId = "demo";
+        simqvfr::games::QvfrOffNotice n;
+        check(sqvfr::qvfr_off(&mine, 42, "no eye pass") && !sqvfr::qvfr_off(&mine, SQVFR_QVFR_OFF_RENDERING, "again") &&
+                  simqvfr::games::qvfr_off_take_notice(&n) && n.reason == simqvfr::games::QvfrOffReason::GameBuild &&
+                  n.detail == "demo: no eye pass",
+              "qvfr_off through the host: one report, the mod's id in its detail");
+        SqvfrHost older = h;
+        older.size = static_cast<uint32_t>(offsetof(SqvfrHost, qvfr_off));
+        simqvfr::games::qvfr_off_reset_for_tests();
+        check(!sqvfr::qvfr_off(&older, SQVFR_QVFR_OFF_RENDERING, "x") && !simqvfr::games::qvfr_off_reported() &&
+                  !sqvfr::qvfr_off_test(&older, SQVFR_QVFR_OFF_TEST_START),
+              "qvfr_off from a core without it: nothing");
+        simqvfr::games::qvfr_off_test_set_for_tests(1);
+        check(sqvfr::qvfr_off_test(&mine, SQVFR_QVFR_OFF_TEST_START) &&
+                  !sqvfr::qvfr_off_test(&mine, SQVFR_QVFR_OFF_TEST_RUNNING) &&
+                  mine.qvfr_off_test(SQVFR_QVFR_OFF_TEST_VALUE) == 1,
+              "qvfr_off_test through the host: the core's switch");
+        simqvfr::games::qvfr_off_reset_for_tests();
+    }
 
     // Sim-QVFR's internals: first-party extensions only, each the core's one copy.
     static SqvfrHost own = simqvfr::mod_api::host_table();
