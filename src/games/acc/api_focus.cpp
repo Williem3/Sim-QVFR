@@ -595,7 +595,7 @@ double roomScale = 1;
 double roomFit = 1;
 int chosenOut[2] = {0, 0};  // the focus views' shown size as asked (outW x outH, unless the room limits them)
 extern float eyeBuffer[2];  // (below: the eye pair's targets)
-extern UINT hzbSize[2];      // (below: the HZB's size)  // the focus views' drawn size shrunk to fit the room (room_plan.h room_fit_scale), else 1
+UINT mainHzb[2] = {0, 0};    // the largest HZB chain seen (the main one), for the focus views' sizing  // the focus views' drawn size shrunk to fit the room (room_plan.h room_fit_scale), else 1
 int mapEye = -1;  // the eye a per-eye redraw is for (build_value_map's geometry), -1 none (two-eye draws: pre-DLSS)
 struct EyeGeometry {
     float size[2] = {}, rectMin[2] = {};
@@ -739,14 +739,14 @@ EyeFocus* focus_for(const std::vector<float>& f) {
         // dropped at a low periphery or a big box; densities go to 400%).
         roomFit = 1;
         const bool room = roomScale > 1.001 && eyeBuffer[0] > 0 && eyeBuffer[1] > 0;
-        if (room || (hzbSize[0] && hzbSize[1])) {
+        if (room || (mainHzb[0] && mainHzb[1])) {
             const int eyeOut = static_cast<int>(eyes[0].eyeSize[0] / roomScale + 0.5);
             const int eyeGap = eyes[1].valid ? std::max(2, static_cast<int>(std::lround(eyes[1].eyeRectMin[0] - eyes[0].eyeSize[0]))) : 2;
             // (16 pixels kept spare: the cut's own rounding of the eyes' size)
             double fit = room ? room_fit_scale(eyeBuffer[0], eyeBuffer[1], eyeOut, eyeGap + 16, focusW, focusH, kGap) : 1.0;
             // ... and the focus pair's HZB at half its size within the HZB's twin (the game's HZB size)
-            if (hzbSize[0] && hzbSize[1])
-                fit = std::min({fit, (static_cast<double>(hzbSize[0]) - 2) / focusW, 2.0 * hzbSize[1] / focusH});
+            if (mainHzb[0] && mainHzb[1])
+                fit = std::min({fit, (static_cast<double>(mainHzb[0]) - 2) / focusW, 2.0 * mainHzb[1] / focusH});
             if (fit < 0.999 && fit > 0) {
                 const int shrunkW = std::max(16, 4 * static_cast<int>(std::floor((focusW * fit - 2) / 4.0)) + 2);
                 const int shrunkH = std::max(16, static_cast<int>(std::floor(focusH * fit)));
@@ -5996,14 +5996,18 @@ int hzb_eye(ID3D11Buffer* const (&cs)[kSlots], ID3D11ShaderResourceView* const* 
             }
             hzbSize[0] = d.Width;
             hzbSize[1] = d.Height;
-            // The focus pair's HZB sits in its twin at half its size: a pair too big for it (a big box at a high
-            // density) is made again within it (focus_for's sizing).
-            if (focusW && (focusW > static_cast<int>(hzbSize[0]) - 2 || focusH > 2 * static_cast<int>(hzbSize[1]))) {
-                static unsigned hzbRefits = 0;
-                if (hzbRefits++ < 4)
+            // The focus pair's HZB sits in its twin at half its size: a pair too big for the main HZB (the largest
+            // chain: ACC has smaller ones too, 512x512, whose consumers work at their own scale) is made again within
+            // it, once per size of it (focus_for's sizing). (2026-11-28: the small chain taken for it remade the focus
+            // views every frame.)
+            if (d.Width * d.Height > mainHzb[0] * mainHzb[1]) {
+                mainHzb[0] = d.Width;
+                mainHzb[1] = d.Height;
+                if (focusW && (focusW > static_cast<int>(mainHzb[0]) - 2 || focusH > 2 * static_cast<int>(mainHzb[1]))) {
                     simqvfr::logf("acc api focus: the focus views (%dx%d) past the HZB's %ux%u: made again within it", focusW,
-                                  focusH, hzbSize[0], hzbSize[1]);
-                outputSizeChanged = true;
+                                  focusH, mainHzb[0], mainHzb[1]);
+                    outputSizeChanged = true;
+                }
             }
         }
     return e;
@@ -8442,6 +8446,7 @@ void new_frame_if_needed() {
     }
     if (outputSizeChanged) {
         outputSizeChanged = false;
+        ++totals.focusRemakes;  // (the tests: a settled session remakes nothing)
         outW = outH = 0;
         clear_post_set();
         clear_resample_views();  // they hold views of the old twins (up to 48)
@@ -13461,6 +13466,7 @@ void api_focus_stop() {
     fogFactorIndex = -1;
     fogFactorLogged = false;
     hzbSize[0] = hzbSize[1] = 0;
+    mainHzb[0] = mainHzb[1] = 0;
     shadows.clear();
     eyeBuffer[0] = eyeBuffer[1] = 0;
     for (EyeFocus& ef : eyes)
