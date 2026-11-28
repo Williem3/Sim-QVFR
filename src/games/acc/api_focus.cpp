@@ -741,7 +741,13 @@ EyeFocus* focus_for(const std::vector<float>& f) {
         roomFit = 1;
         const bool room = roomScale > 1.001 && eyeBuffer[0] > 0 && eyeBuffer[1] > 0;
         if (room || (mainHzb[0] && mainHzb[1])) {
-            const int eyeOut = static_cast<int>(eyes[0].eyeSize[0] / roomScale + 0.5);
+            // The eyes' output width (the cut's): from the eye's View once known; before it (the first sizing, at the
+            // session's first frames) ACC's output or its targets' share, not 0 (2026-11-28 run: the first focus views
+            // made 3090 wide for a room that held 1542, made again a frame later at the heaviest moment).
+            int eyeOut = static_cast<int>(eyes[0].eyeSize[0] / roomScale + 0.5);
+            if (eyeOut < 16)
+                eyeOut = outputSize[0] > 0 ? static_cast<int>(std::lround(outputSize[0]))
+                                           : static_cast<int>(std::lround((eyeBuffer[0] / roomScale - 4) / 2));
             const int eyeGap = eyes[1].valid ? std::max(2, static_cast<int>(std::lround(eyes[1].eyeRectMin[0] - eyes[0].eyeSize[0]))) : 2;
             // (16 pixels kept spare: the cut's own rounding of the eyes' size)
             double fit = room ? room_fit_scale(eyeBuffer[0], eyeBuffer[1], eyeOut, eyeGap + 16, focusW, focusH, kGap) : 1.0;
