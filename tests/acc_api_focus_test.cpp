@@ -327,6 +327,44 @@ int SIM_QVFR_TEST_MAIN() {
         std::snprintf(line, sizeof(line), "the value map takes every eye UV scale, screen rule, inverse size and size to the "
                       "focus view's at every setting and room (%d of %d)", cases - bad, cases);
         check(bad == 0, line);
+        // The cut at every room: ACC's View (the output x the room) drawn at the output's size in the same targets. The
+        // eye's float2s go to the cut's, the targets' own stay.
+        cases = 0;
+        bad = 0;
+        for (const double p : {0.20, 0.25, 0.30, 0.40, 0.50, 0.70, 1.00})
+            for (const double f : {1.10, 1.33, 1.50, 1.80, 2.00, 2.50, 3.00, 4.00}) {
+                acc::ApiFocusTestGeometry g;
+                g.cut = true;
+                g.focusW = static_cast<int>(std::lround(nativeW * p));
+                g.focusH = static_cast<int>(std::lround(nativeH * p));
+                g.eyeW = static_cast<int>(std::lround(g.focusW * f));
+                g.eyeH = static_cast<int>(std::lround(g.focusH * f));
+                g.eyeX1 = g.eyeW + 2;
+                g.bufferW = 2 * g.eyeW + 4;
+                g.bufferH = (g.eyeH + 7) / 8 * 8;
+                const double w = g.eyeW, h = g.eyeH, bw = g.bufferW, bh = g.bufferH, cw = g.focusW, ch = g.focusH;
+                const struct { const char* name; double ex, ey, fx, fy; } forms[] = {
+                    {"UV scale", w / bw, h / bh, cw / bw, ch / bh},
+                    {"inverse size", 1 / w, 1 / h, 1 / cw, 1 / ch},
+                    {"size", w, h, cw, ch},
+                    {"targets' size (kept)", bw, bh, bw, bh},
+                    {"targets' inverse size (kept)", 1 / bw, 1 / bh, 1 / bw, 1 / bh},
+                };
+                for (const auto& fm : forms) {
+                    ++cases;
+                    float ox = 0, oy = 0;
+                    acc::api_focus_test_map_float2(g, static_cast<float>(fm.ex), static_cast<float>(fm.ey), ox, oy);
+                    const bool right = std::fabs(ox - fm.fx) <= 1e-4 * std::fabs(fm.fx) && std::fabs(oy - fm.fy) <= 1e-4 * std::fabs(fm.fy);
+                    if (!right && bad++ < 12) {
+                        std::snprintf(line, sizeof(line), "the cut, periphery %.0f%%, room %.2f: %s (%.6g, %.6g) -> (%.6g, %.6g), "
+                                      "want (%.6g, %.6g)", p * 100, f, fm.name, fm.ex, fm.ey, ox, oy, fm.fx, fm.fy);
+                        std::printf("     %s\n", line);
+                    }
+                }
+            }
+        std::snprintf(line, sizeof(line), "the cut's value map: the eye's float2s to the cut's, the targets' kept, at every "
+                      "periphery and room (%d of %d)", cases - bad, cases);
+        check(bad == 0, line);
     }
     std::setvbuf(stdout, nullptr, _IONBF, 0);  // every line out before anything that could stop the program
     const std::filesystem::file_time_type testStart = std::filesystem::file_time_type::clock::now();

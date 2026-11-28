@@ -12518,7 +12518,12 @@ bool api_focus_test_map_float2(const ApiFocusTestGeometry& g, float x, float y, 
     const bool savedCut = cutPhase, savedRoom = roomPhase;
     const double savedScale = roomScale;
     const UINT savedHzb[2] = {hzbSize[0], hzbSize[1]}, savedFog[2] = {fogGrid[0], fogGrid[1]};
-    preGeometry[0].post = preGeometry[1].post = true;
+    preGeometry[0].post = preGeometry[1].post = !g.cut;
+    const EyeFocus savedEyes[2] = {eyes[0], eyes[1]};
+    eyes[0].eyeSize[0] = eyes[1].eyeSize[0] = static_cast<float>(g.eyeW);
+    eyes[0].eyeSize[1] = eyes[1].eyeSize[1] = static_cast<float>(g.eyeH);
+    eyes[1].eyeRectMin[0] = static_cast<float>(g.eyeX1);
+    eyes[0].now.a = 1;
     preGeometry[0].size[0] = preGeometry[1].size[0] = static_cast<float>(g.eyeW);
     preGeometry[0].size[1] = preGeometry[1].size[1] = static_cast<float>(g.eyeH);
     preGeometry[1].rectMin[0] = static_cast<float>(g.eyeX1);
@@ -12527,13 +12532,29 @@ bool api_focus_test_map_float2(const ApiFocusTestGeometry& g, float x, float y, 
     focusW = g.focusW;
     focusH = g.focusH;
     mapEye = -1;
-    cutPhase = roomPhase = false;
+    cutPhase = g.cut;
+    roomPhase = false;
     roomScale = 1;
     hzbSize[0] = hzbSize[1] = 0;
     fogGrid[0] = fogGrid[1] = 0;
     valueMap = ValueMap{};
     build_value_map();
-    bool mapped = map_round_pair(x, y, ox, oy);
+    bool mapped = false;
+    if (g.cut) {  // as focus_cb's cut branches: the targets' own pair kept, the eye's mapped as a pair
+        const int cls = pair_class(x, y);
+        double mx, my;
+        if (cls == 1) {
+            ox = x;
+            oy = y;
+            mapped = true;
+        } else if (cls == 2 && eye_pair_map(x, y, mx, my)) {
+            set_like(x, mx, ox);
+            set_like(y, my, oy);
+            mapped = true;
+        }
+    } else {
+        mapped = map_round_pair(x, y, ox, oy);
+    }
     if (!mapped) {
         double mx, my;
         const bool hx = map_value(valueMap.entries, x, mx, 2e-6), hy = map_value(valueMap.entries, y, my, 2e-6);
@@ -12542,6 +12563,8 @@ bool api_focus_test_map_float2(const ApiFocusTestGeometry& g, float x, float y, 
         mapped = hx && hy;
     }
     valueMap = savedMap;
+    eyes[0] = savedEyes[0];
+    eyes[1] = savedEyes[1];
     preGeometry[0] = savedGeom[0];
     preGeometry[1] = savedGeom[1];
     eyeBuffer[0] = savedBuffer[0];

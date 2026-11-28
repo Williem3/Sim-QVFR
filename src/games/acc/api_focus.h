@@ -254,8 +254,10 @@ bool api_focus_test_grid(int e, std::vector<uint32_t>& values, uint32_t (&dims)[
 // Tests: the value map built for this geometry (a pass after the eye's DLSS, outside the cut: the eyes `eyeW` x `eyeH`,
 // the right one at `eyeX1`, in targets `bufferW` x `bufferH`; the focus views `focusW` x `focusH` in their twins) and
 // the eye float2 (x, y) taken through it as a cb rewrite does; false: either value left as the eye's.
+// `cut`: the cut instead (the eyes ACC's Views, `focusW` x `focusH` the cut's size in the same targets).
 struct ApiFocusTestGeometry {
     int eyeW = 0, eyeH = 0, eyeX1 = 0, bufferW = 0, bufferH = 0, focusW = 0, focusH = 0;
+    bool cut = false;
 };
 bool api_focus_test_map_float2(const ApiFocusTestGeometry& g, float x, float y, float& ox, float& oy);
 // The atlas's cell: every view's region fits one (GameAdapter::qvfr_target_sizes).
