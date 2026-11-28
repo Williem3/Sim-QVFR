@@ -15,6 +15,7 @@
 #include "../identity_adapter.h"
 #include "../lmu/mvr_probe.h"
 #include "corner.h"
+#include "dlss_probe.h"
 #include "fixation.h"
 #include "ats/game.h"
 #include "ets2/game.h"
@@ -87,6 +88,17 @@ public:
         if (focusPercent_ > 0 && GetPrivateProfileIntW(L"experiment", L"scs_focus_position", 1, ini) != 0) {
             lmu::mvr_probe_position_twins(true);
             simqvfr::log_line("scs focus: full-screen passes that use screen pixels are replayed at the box's place on the eye's screen");
+        }
+        // The DLSS probe (dlss_probe.h; dev builds, log only): the shaders' reflection through the shader probe, the
+        // D3D11 calls through the corner's hooks, or the pass probe's when the corner is off.
+        const bool dlssProbe = simqvfr::kDevBuild && analysis() && ini &&
+                               GetPrivateProfileIntW(L"experiment", L"scs_dlss_probe", 0, ini) != 0;
+        dlss_probe_wanted(dlssProbe, dlssProbe && GetPrivateProfileIntW(L"experiment", L"scs_dlss_probe_nudge", 0, ini) != 0);
+        if (dlssProbe) {
+            shaderProbe_ = true;
+            lmu::mvr_probe_shader_observer(&dlss_probe_shader);
+            if (!cornerPercent_)
+                passProbe_ = true;
         }
         if (shaderProbe_)  // with the focus view on, each shader keeps its twin (the scene draws bind it)
             shaderProbe_ = lmu::mvr_probe_install(ini, focusPercent_ > 0);
@@ -187,9 +199,17 @@ public:
     void swapchain_releasing(XrSwapchain chain) override { corner_releasing(chain); }
     void swapchain_destroyed(XrSwapchain chain) override { corner_swapchain_destroyed(chain); }
     const XrFrameEndInfo* adjust_frame_end(const XrFrameEndInfo* info, PFN_xrEnumerateSwapchainImages enumerate) override {
+        dlss_probe_submitted(info);  // the game's own submission, before the corner's cut (log only)
         return corner_frame_end(info, enumerate);
     }
+    void views_located(const XrViewLocateInfo* info, XrView* views, uint32_t count) override {
+        dlss_probe_located(info, views, count, 0);
+    }
+    void reference_space_created(XrSpace space, XrReferenceSpaceType type) override {
+        dlss_probe_space(space, static_cast<int>(type));
+    }
     void frame_end() override {
+        dlss_probe_frame_end();
         if (passProbe_)
             pass_probe_frame_end();
         if (shaderProbe_)

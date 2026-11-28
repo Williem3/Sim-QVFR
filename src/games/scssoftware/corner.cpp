@@ -19,6 +19,7 @@
 #include "../../quad/corner_fit.h"
 #include "../../quad/showcase.h"
 #include "corner_rules.h"
+#include "dlss_probe.h"
 #include "fixation.h"
 #include "pass_probe.h"
 
@@ -220,6 +221,7 @@ void take_frame_end() {
 }
 
 void on_targets(ID3D11DeviceContext*, UINT count, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv) {
+    dlss_probe_targets(count, rtvs, dsv);  // [experiment] scs_dlss_probe (log only, dev builds)
     if (session_ending())
         return;
     const DWORD self = GetCurrentThreadId();
@@ -374,7 +376,8 @@ bool on_scissors(ID3D11DeviceContext*, UINT count, const D3D11_RECT* in, D3D11_R
     return true;
 }
 
-void on_draw(ID3D11DeviceContext*, ch::Entry entry, UINT count, UINT) {
+void on_draw(ID3D11DeviceContext*, ch::Entry entry, UINT count, UINT instances) {
+    dlss_probe_draw(entry, count, instances);  // (log only)
     g.instancedDraw = false;
     if (session_ending() || !g.active || GetCurrentThreadId() != g.thread)
         return;
@@ -811,6 +814,7 @@ void end_now() {
     for (int i = 0; i < 500 && g.restore.load(std::memory_order_acquire) == 2; ++i)
         Sleep(1);
     ch::uninstall();  // (again: a no-op unless that wait ran out)
+    dlss_probe_stop();
     simqvfr::logf("scs corner: at session end: %llu frames, %llu with the eyes in the corner",
                   static_cast<unsigned long long>(g.stats.frames), static_cast<unsigned long long>(g.stats.cornerFrames));
     release_all();  // the session's swapchains go with it (ATS makes new ones when its AA setting changes)
@@ -896,11 +900,14 @@ bool install_now(ID3D11Device* device, int percent, int focusPercent) {
     } else if (focusPercent > 0) {
         simqvfr::logf("scs focus: off: %d%% doesn't fit beside a %d%% corner", focusPercent, percent);
     }
+    wanted |= dlss_probe_entries();  // [experiment] scs_dlss_probe: Map, UpdateSubresource, command lists, indexed draws
+    dlss_probe_observers(o);
     if (!ch::install(g.context.Get(), wanted, o)) {
         simqvfr::log_line("scs corner: the context couldn't be hooked: off");
         release_all();
         return false;
     }
+    dlss_probe_start(device);
     simqvfr::logf("scs corner: on: each eye drawn into the top-left %d%% of its targets on each axis (log of the first "
                   "rewritten draws follows; a summary every 900 frames)",
                   percent);

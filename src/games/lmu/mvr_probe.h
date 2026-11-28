@@ -24,6 +24,7 @@
 #include <string>
 
 struct ID3D11Device;
+struct ID3D11DeviceChild;
 struct ID3D11VertexShader;
 
 namespace lmu {
@@ -141,6 +142,10 @@ void mvr_probe_tint_rows(bool on);
 // The SCS mirror diagnostic (dev builds): every shader tagged with its id (kShaderIdGuid, DXBC checksum words 0-1)
 // and the rows of constant buffer slots 0-3 it reads by a fixed index (kCbRows4Guid: 4 x 64 uint64).
 void mvr_probe_cb_rows(bool on);
+// Called at every game vertex and pixel shader's creation on a hooked device (any thread), after the probe's own work on
+// it: the SCS games' DLSS probe reads its reflection there. Set before mvr_probe_install; null: none.
+using MvrShaderObserver = void (*)(bool pixel, const void* code, size_t size, ID3D11DeviceChild* shader);
+void mvr_probe_shader_observer(MvrShaderObserver observer);
 // Every xrEndFrame: a summary when the counts changed (at most every 5 s).
 void mvr_probe_frame_end();
 MvrProbeStats mvr_probe_stats();

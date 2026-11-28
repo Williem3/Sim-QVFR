@@ -864,17 +864,24 @@ HRESULT STDMETHODCALLTYPE input_layout_entry(ID3D11Device* device, const D3D11_I
     HookScope scope(I);
     return create_input_layout(device, elements, count, code, size, layout);
 }
+std::atomic<MvrShaderObserver> shaderObserver{nullptr};  // mvr_probe_shader_observer
 template <int I>
 HRESULT STDMETHODCALLTYPE vertex_shader_entry(ID3D11Device* device, const void* code, SIZE_T size,
                                               ID3D11ClassLinkage* linkage, ID3D11VertexShader** shader) {
     HookScope scope(I);
-    return create_vertex_shader(device, code, size, linkage, shader);
+    const HRESULT hr = create_vertex_shader(device, code, size, linkage, shader);
+    if (const MvrShaderObserver o = shaderObserver.load(std::memory_order_acquire); o && SUCCEEDED(hr) && shader && *shader)
+        o(false, code, size, *shader);
+    return hr;
 }
 template <int I>
 HRESULT STDMETHODCALLTYPE pixel_shader_entry(ID3D11Device* device, const void* code, SIZE_T size,
                                              ID3D11ClassLinkage* linkage, ID3D11PixelShader** shader) {
     HookScope scope(I);
-    return create_pixel_shader(device, code, size, linkage, shader);
+    const HRESULT hr = create_pixel_shader(device, code, size, linkage, shader);
+    if (const MvrShaderObserver o = shaderObserver.load(std::memory_order_acquire); o && SUCCEEDED(hr) && shader && *shader)
+        o(true, code, size, *shader);
+    return hr;
 }
 #define SIM_QVFR_ENTRIES(fn)                                                                                                {reinterpret_cast<void*>(&fn<0>), reinterpret_cast<void*>(&fn<1>), reinterpret_cast<void*>(&fn<2>),                     reinterpret_cast<void*>(&fn<3>), reinterpret_cast<void*>(&fn<4>), reinterpret_cast<void*>(&fn<5>),                     reinterpret_cast<void*>(&fn<6>), reinterpret_cast<void*>(&fn<7>)}
 void* const kLayoutEntries[kMaxHookedDevices] = SIM_QVFR_ENTRIES(input_layout_entry);
@@ -952,6 +959,7 @@ void mvr_probe_position_twins(bool on) { positionTwins.store(on, std::memory_ord
 void mvr_probe_own_pixel_loads(bool on) { ownLoadsTwins.store(on, std::memory_order_relaxed); }
 void mvr_probe_tint_rows(bool on) { tintRows.store(on, std::memory_order_relaxed); }
 void mvr_probe_cb_rows(bool on) { cbRows.store(on, std::memory_order_relaxed); }
+void mvr_probe_shader_observer(MvrShaderObserver observer) { shaderObserver.store(observer, std::memory_order_release); }
 
 bool mvr_probe_install(const wchar_t* ini, bool attachTwins, bool nameShaders) {
     dump = ini && GetPrivateProfileIntW(L"experiment", L"lmu_mvr_dump", 0, ini) != 0;

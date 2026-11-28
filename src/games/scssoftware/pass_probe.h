@@ -58,6 +58,10 @@ public:
     Frame end_frame(double seconds);
     unsigned eye_width() const { return eyeWidth_; }
     unsigned eye_height() const { return eyeHeight_; }
+    // The segment open now: -1 the shared work, 0..kMaxPasses-1 an eye pass, kMaxPasses the post (and the rest).
+    int segment() const {
+        return phase_ == Phase::pass && frame_.passes > 0 ? frame_.passes - 1 : phase_ == Phase::post ? kMaxPasses : -1;
+    }
 
 private:
     enum class Phase { shared, pass, post };

@@ -271,6 +271,18 @@ public:
         (void)views;
         (void)count;
     }
+    // The game's stereo views as it is about to get them, every stereo xrLocateViews, after everything else the layer
+    // does to them (any game; diagnostics: the SCS DLSS probe notes them and may move the FOV a hair).
+    virtual void views_located(const XrViewLocateInfo* info, XrView* views, uint32_t count) {
+        (void)info;
+        (void)views;
+        (void)count;
+    }
+    // The game created a reference space (xrCreateReferenceSpace succeeded): which kind its handle is.
+    virtual void reference_space_created(XrSpace space, XrReferenceSpaceType type) {
+        (void)space;
+        (void)type;
+    }
     // The game fetched view `viewIndex`'s hidden-area mesh (xrGetVisibilityMaskKHR with room for it): a game that turns
     // it into screen space with the FOV it just located (LMU) has a mask for that FOV only.
     virtual void visibility_mask_taken(uint32_t viewIndex) { (void)viewIndex; }
