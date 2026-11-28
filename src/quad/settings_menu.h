@@ -9,6 +9,7 @@
 #include "../cheeky/cheeky_settings.h"
 #include "../engine/dlss_settings.h"
 #include "../engine/nr_settings.h"
+#include "../mod_api/mod_settings.h"
 #include "car_lighting.h"
 #include "road_focus_shape.h"
 #include "color_grade.h"
@@ -93,10 +94,28 @@ enum class MenuItem {
     HeadResolution, HeadFoveation, HeadView, HeadDlss, HeadNr, HeadCheeky, HeadFg, HeadMenu, HeadOverlay, HeadClock,
     HeadVision, HeadShowcase, HeadCpu, HeadColor, HeadCarLight
 };
-// A section header (HeadResolution .. HeadCarLight): drawn as a heading, skipped by Up and Down.
+// A loaded mod's own settings (its settings.json, mod_api/mod_settings.h) on a page of its own: entry k of the page's
+// mod is the line kMenuModItem0 + k (a toggle, choice, slider, number or preset), section k's heading kMenuModHead0 + k,
+// and kMenuModHead0 + kModSettingsMax the mod's own heading over the entries before its first section. Data-driven:
+// no mod's code in the menu.
+inline constexpr int kMenuModItem0 = 0x1000, kMenuModHead0 = 0x2000;
+inline MenuItem menu_mod_item(int k) { return static_cast<MenuItem>(kMenuModItem0 + k); }
+inline MenuItem menu_mod_head(int k) { return static_cast<MenuItem>(kMenuModHead0 + k); }
+// The mod entry a line is (its index in settings.json), or -1: not a mod's line (its headings included).
+inline int menu_mod_entry(MenuItem item) {
+    const int i = static_cast<int>(item) - kMenuModItem0;
+    return i >= 0 && i < mod_api::kModSettingsMax ? i : -1;
+}
+inline bool menu_mod_heading(MenuItem item) {
+    const int i = static_cast<int>(item) - kMenuModHead0;
+    return i >= 0 && i <= mod_api::kModSettingsMax;
+}
+
+// A section header (HeadResolution .. HeadCarLight, or a mod's): drawn as a heading, skipped by Up and Down.
 inline bool menu_item_is_header(MenuItem item) {
-    return static_cast<int>(item) >= static_cast<int>(MenuItem::HeadResolution) &&
-           static_cast<int>(item) <= static_cast<int>(MenuItem::HeadCarLight);
+    return (static_cast<int>(item) >= static_cast<int>(MenuItem::HeadResolution) &&
+            static_cast<int>(item) <= static_cast<int>(MenuItem::HeadCarLight)) ||
+           menu_mod_heading(item);
 }
 
 // Where the panel floats ([menu], set in the launcher's Headset menu pane or from the menu itself,
@@ -238,10 +257,23 @@ struct MenuCheeky {
     CheekySettings values;
 };
 
+// A mod the game runs with that has settings of its own (the core read its settings.json beside its DLL at load): a
+// page named after it, its entries as the launcher's Mod settings card has them, its values as [mod_<id>] holds them.
+struct MenuMod {
+    std::wstring id, name;
+    std::vector<mod_api::ModSetting> settings;
+    mod_api::ModValues values;  // by key (mod_api::mod_values)
+};
+// Whether a mod gets a page: it has a toggle, choice, slider, number or preset.
+bool menu_mod_has_page(const MenuMod& mod);
+
 struct SettingsMenu {
     MenuLaunch launch;
     MenuValues values;
     MenuCheeky cheeky;
+    std::vector<MenuMod> mods;
+    // Set by menu_key when it changed a mod's values (its index in `mods`): the layer writes that mod's [mod_<id>].
+    int modChanged = -1;
     int page = 0;  // index into menu_pages
     int selected = 0;
     // What Adjust point picks (ShapePoint): kFocusWholeShape (its points moved together), or a point; its place:
@@ -273,9 +305,12 @@ struct SettingsMenu {
 // game with it: colour correction), View (View & helmet; a game without either, no page), Headset (Headset menu,
 // Performance overlay, Clock) and Game (CPU). The user's layout (2026-11-16); before it ten pages of their own names,
 // some of one line, the page shown only by its title. Colour: its own page after Foveation at the user's ask (2026-11-18).
-enum class MenuPage { Picture, Foveation, Color, View, Headset, Game };
+// Then a page per mod with settings of its own (MenuMod), last, named after the mod.
+enum class MenuPage { Picture, Foveation, Color, View, Headset, Game, Mod };
 std::vector<MenuPage> menu_pages(const SettingsMenu& menu);
 MenuPage menu_page(const SettingsMenu& menu);
+// The mod whose page is shown (its index in menu.mods), or -1: not a mod's page.
+int menu_page_mod(const SettingsMenu& menu);
 // The pages' names for the tab strip under the title, in order (menu_pages'); the current one is menu.page.
 std::vector<std::wstring> menu_tabs(const SettingsMenu& menu);
 // The section the selected line is in: its header (MenuItem::Head*), or the page's first one for the page switch and
@@ -327,6 +362,7 @@ struct MenuLine {
     bool selected = false;
     bool capped = false;  // asked above the launch size: `value` also says what is in effect
     bool header = false;  // a section's heading (the launcher's card name): no value, never selected
+    bool disabled = false;  // a mod's entry its enable_if turns off: drawn dim, its value unchanged by the keys
 };
 // The page's lines, labels and values in the player's language (lang.h); `shown` false: in English, for the log
 // (layer/menu.cpp's "settings menu: <page> / <section>: <label> -> <value>" stays English).

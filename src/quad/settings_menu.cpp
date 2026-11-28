@@ -314,6 +314,9 @@ std::vector<MenuPage> menu_pages(const SettingsMenu& menu) {
         pages.push_back(MenuPage::View);
     pages.push_back(MenuPage::Headset);
     pages.push_back(MenuPage::Game);  // every game and method: the CPU card
+    for (const MenuMod& m : menu.mods)  // the mods' own settings, a page each, after Sim-QVFR's
+        if (menu_mod_has_page(m))
+            pages.push_back(MenuPage::Mod);
     return pages;
 }
 
@@ -322,13 +325,115 @@ MenuPage menu_page(const SettingsMenu& menu) {
     return pages[std::clamp(menu.page, 0, static_cast<int>(pages.size()) - 1)];
 }
 
+namespace {
+
+// A mod's entry the menu shows: a value of its own, or a preset (texts and images are the launcher's card's only).
+bool mod_line_kind(const mod_api::ModSetting& s) { return s.has_value() || s.kind == mod_api::ModSetting::Kind::Preset; }
+
+}  // namespace
+
+bool menu_mod_has_page(const MenuMod& mod) {
+    return std::any_of(mod.settings.begin(), mod.settings.end(), mod_line_kind);
+}
+
+namespace {
+
+// The mod of page `index` (menu_pages' order: the mods' pages last, in menu.mods' order), or -1.
+int mod_of_page(const SettingsMenu& menu, int index) {
+    const std::vector<MenuPage> pages = menu_pages(menu);
+    if (index < 0 || index >= static_cast<int>(pages.size()) || pages[index] != MenuPage::Mod)
+        return -1;
+    int nth = 0;  // which of the mods' pages
+    for (int i = 0; i < index; ++i)
+        nth += pages[i] == MenuPage::Mod;
+    for (size_t m = 0; m < menu.mods.size(); ++m)
+        if (menu_mod_has_page(menu.mods[m]) && nth-- == 0)
+            return static_cast<int>(m);
+    return -1;
+}
+
+// The mod's page: its entries in settings.json's order, each section's heading over its own (a section with nothing
+// shown left out), what its show_if hides left out.
+void mod_page_items(const MenuMod& m, std::vector<MenuItem>& items) {
+    const size_t n = std::min(m.settings.size(), static_cast<size_t>(mod_api::kModSettingsMax));
+    int heading = -2;  // the section whose heading is in: -1 the mod's own (entries before any section)
+    for (size_t k = 0; k < n; ++k) {
+        const mod_api::ModSetting& s = m.settings[k];
+        if (!mod_line_kind(s) || !mod_api::mod_setting_shown(m.settings, k, m.values))
+            continue;
+        if (s.section != heading) {
+            heading = s.section;
+            items.push_back(menu_mod_head(heading < 0 ? mod_api::kModSettingsMax : heading));
+        }
+        items.push_back(menu_mod_item(static_cast<int>(k)));
+    }
+}
+
+// One key on mod entry `k`: a toggle flips; a choice and a preset step through their options (the ends hold; a preset
+// from Custom to its first or last, setting what it sets); a slider and a number step by their step, a number with
+// more than kModNumberKeySteps steps by a whole multiple of its step, so its range takes at most that many presses.
+constexpr long long kModNumberKeySteps = 200;
+bool mod_key(MenuMod& m, size_t k, int step) {
+    using Kind = mod_api::ModSetting::Kind;
+    const mod_api::ModSetting& s = m.settings[k];
+    if (!mod_api::mod_setting_enabled(m.settings, k, m.values))
+        return false;
+    if (s.kind == Kind::Preset) {
+        const int count = static_cast<int>(s.options.size());
+        const int at = mod_api::mod_preset_selected(s, m.values);
+        const int next = at < 0 ? (step > 0 ? 0 : count - 1) : std::clamp(at + step, 0, count - 1);
+        if (next == at || count == 0)
+            return false;
+        for (const auto& [key, value] : s.options[static_cast<size_t>(next)].set)
+            m.values[key] = value;
+        return true;
+    }
+    if (!s.has_value())
+        return false;
+    std::string& value = m.values[s.key];
+    if (value.empty())
+        value = s.def;
+    const std::string before = value;
+    if (s.kind == Kind::Toggle) {
+        value = value == "1" ? "0" : "1";
+    } else if (s.kind == Kind::Choice) {
+        int at = 0;
+        for (size_t o = 0; o < s.options.size(); ++o)
+            if (s.options[o].value == value)
+                at = static_cast<int>(o);
+        value = s.options[static_cast<size_t>(std::clamp(at + step, 0, static_cast<int>(s.options.size()) - 1))].value;
+    } else {
+        double v = 0;
+        if (!mod_api::mod_slider_value(value, s, v))
+            mod_api::mod_slider_value(s.def, s, v);
+        const long long count = s.step_count();
+        const long long per = s.kind == Kind::Number && count > kModNumberKeySteps
+                                  ? (count + kModNumberKeySteps - 1) / kModNumberKeySteps
+                                  : 1;
+        v = std::clamp(v + static_cast<double>(step * per) * s.step, s.min, s.max);
+        value = mod_api::mod_number_text(v, s);
+    }
+    return value != before;
+}
+
+}  // namespace
+
+int menu_page_mod(const SettingsMenu& menu) {
+    const int pages = static_cast<int>(menu_pages(menu).size());
+    return mod_of_page(menu, std::clamp(menu.page, 0, pages - 1));
+}
+
 std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
     std::vector<MenuItem> items = {MenuItem::Page};
     const auto add = [&items](std::initializer_list<MenuItem> more) { items.insert(items.end(), more); };
     const MenuLaunch& l = menu.launch;
     const MenuValues& v = menu.values;
     const MenuPage page = menu_page(menu);
-    if (page == MenuPage::Headset) {  // the launcher's Headset tab: its cards in its order
+    if (page == MenuPage::Mod) {  // a mod's own settings, as its settings.json lists them
+        const int mod = menu_page_mod(menu);
+        if (mod >= 0)
+            mod_page_items(menu.mods[static_cast<size_t>(mod)], items);
+    } else if (page == MenuPage::Headset) {  // the launcher's Headset tab: its cards in its order
         add({MenuItem::HeadMenu, MenuItem::MenuYaw, MenuItem::MenuPitch, MenuItem::MenuWidth, MenuItem::HotkeyFooter,
              MenuItem::HeadOverlay, MenuItem::Overlay});
         if (v.overlay.enabled)  // its place while it shows, as the launcher reveals it
@@ -463,7 +568,11 @@ MenuItem menu_section(const SettingsMenu& menu) {
 
 namespace {
 
-std::wstring page_name(const SettingsMenu&, MenuPage page, const Words& w) {
+std::wstring page_name(const SettingsMenu& menu, MenuPage page, const Words& w, int index) {
+    if (page == MenuPage::Mod) {  // the mod's own name, as its mod.json gives it (not translated: the mod's words)
+        const int mod = mod_of_page(menu, index);
+        return mod >= 0 ? menu.mods[static_cast<size_t>(mod)].name : std::wstring(L"Mod");
+    }
     switch (page) {
     case MenuPage::Foveation: return w.t(I18N(L"Foveation"));
     case MenuPage::Color: return w.t(I18N(L"Color"));
@@ -478,8 +587,9 @@ std::wstring page_name(const SettingsMenu&, MenuPage page, const Words& w) {
 
 std::vector<std::wstring> menu_tabs(const SettingsMenu& menu) {
     std::vector<std::wstring> tabs;
-    for (const MenuPage p : menu_pages(menu))
-        tabs.push_back(page_name(menu, p, Words{}));
+    const std::vector<MenuPage> pages = menu_pages(menu);
+    for (size_t i = 0; i < pages.size(); ++i)
+        tabs.push_back(page_name(menu, pages[i], Words{}, static_cast<int>(i)));
     return tabs;
 }
 
@@ -489,13 +599,31 @@ std::wstring menu_title(const SettingsMenu& menu) {
 }
 
 std::wstring menu_page_name(const SettingsMenu& menu, bool shown) {
-    return page_name(menu, menu_page(menu), Words{shown});
+    const int pages = static_cast<int>(menu_pages(menu).size());
+    return page_name(menu, menu_page(menu), Words{shown}, std::clamp(menu.page, 0, pages - 1));
 }
 
 std::wstring menu_subtitle(const SettingsMenu& menu) {
     if (!menu.notice.empty())
         return menu.notice;
     const MenuPage page = menu_page(menu);
+    if (page == MenuPage::Mod) {  // the selected entry's help (its section's, for the page switch), as the mod words it
+        const int mod = menu_page_mod(menu);
+        if (mod < 0)
+            return L"";
+        const MenuMod& m = menu.mods[static_cast<size_t>(mod)];
+        const std::vector<MenuItem> items = menu_page_items(menu);
+        const int at = std::clamp(menu.selected, 0, static_cast<int>(items.size()) - 1);
+        const int k = menu_mod_entry(items[at]);
+        if (k >= 0 && k < static_cast<int>(m.settings.size())) {
+            const mod_api::ModSetting& s = m.settings[static_cast<size_t>(k)];
+            if (!s.help.empty())
+                return s.help;
+            if (s.section >= 0)
+                return m.settings[static_cast<size_t>(s.section)].help;
+        }
+        return lang::trf(L"{mod}'s own settings: they change as the mod reads them", {{L"mod", m.name}});
+    }
     const MenuItem section = menu_section(menu);
     // The optimizer's detail on the Resolution card (it sets the focus size too, but it is started there).
     if (section == MenuItem::HeadResolution && !menu.optimizeDetail.empty())
@@ -549,6 +677,15 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
     }
     if (menu_item_is_header(item))  // never selected by the keys; a stale index lands here at most
         return false;
+    if (const int k = menu_mod_entry(item); k >= 0) {  // a mod's own setting: its values, written by the layer
+        const int mod = menu_page_mod(menu);
+        if (mod < 0 || k >= static_cast<int>(menu.mods[static_cast<size_t>(mod)].settings.size()))
+            return false;
+        if (!mod_key(menu.mods[static_cast<size_t>(mod)], static_cast<size_t>(k), key == MenuKey::Right ? 1 : -1))
+            return false;
+        menu.modChanged = mod;
+        return true;
+    }
     CheekySettings& c = menu.cheeky.values;
     const int step = key == MenuKey::Right ? 1 : -1;
     DlssSettings& dl = menu.values.dlss;
@@ -1013,6 +1150,24 @@ MenuStats menu_stats(const SettingsMenu& menu) {
 std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
     std::vector<std::wstring> notes;
     const MenuPage page = menu_page(menu);
+    if (page == MenuPage::Mod) {  // what turns the selected entry back on, as the launcher's card says it
+        const int mod = menu_page_mod(menu);
+        if (mod < 0)
+            return notes;
+        const MenuMod& m = menu.mods[static_cast<size_t>(mod)];
+        const std::vector<MenuItem> items = menu_page_items(menu);
+        const int k = menu_mod_entry(items[std::clamp(menu.selected, 0, static_cast<int>(items.size()) - 1)]);
+        if (k < 0 || k >= static_cast<int>(m.settings.size()) ||
+            mod_api::mod_setting_enabled(m.settings, static_cast<size_t>(k), m.values))
+            return notes;
+        const mod_api::ModSetting& s = m.settings[static_cast<size_t>(k)];
+        std::wstring why = mod_api::mod_condition_text(s.enableIf, m.settings);
+        if (why.empty() && s.section >= 0)
+            why = mod_api::mod_condition_text(m.settings[static_cast<size_t>(s.section)].enableIf, m.settings);
+        if (!why.empty())
+            notes.push_back(lang::trf(L"Available when {condition}.", {{L"condition", why}}));
+        return notes;
+    }
     const MenuItem section = menu_section(menu);
     if (section == MenuItem::HeadShowcase) {
         if (menu.values.stock && !menu.launch.stockBlocked.empty())
@@ -1164,8 +1319,41 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
     const MenuFit fit = menu_fit(menu);
     const Words w{shown};  // the panel's language, or English for the log (layer/menu.cpp)
     const auto on_off = [&w](bool on) { return std::wstring(w.t(on ? I18N(L"On") : I18N(L"Off"))); };
+    const int mod = menu_page_mod(menu);
     for (size_t i = 0; i < items.size(); ++i) {
         MenuLine line;
+        if (mod >= 0 && (menu_mod_heading(items[i]) || menu_mod_entry(items[i]) >= 0)) {
+            // A mod's line: its label and value as the launcher's card shows them (the mod's own words).
+            const MenuMod& m = menu.mods[static_cast<size_t>(mod)];
+            line.selected = static_cast<int>(i) == menu.selected;
+            if (menu_mod_heading(items[i])) {
+                const int k = static_cast<int>(items[i]) - kMenuModHead0;
+                line.header = true;
+                line.selected = false;
+                line.label = k < static_cast<int>(m.settings.size()) ? m.settings[static_cast<size_t>(k)].label : m.name;
+                lines.push_back(line);
+                continue;
+            }
+            const size_t k = static_cast<size_t>(menu_mod_entry(items[i]));
+            if (k >= m.settings.size()) {
+                lines.push_back(line);
+                continue;
+            }
+            const mod_api::ModSetting& s = m.settings[k];
+            line.label = s.label;
+            if (s.kind == mod_api::ModSetting::Kind::Preset) {
+                const int at = mod_api::mod_preset_selected(s, m.values);
+                line.value = at >= 0 ? s.options[static_cast<size_t>(at)].label : std::wstring(w.t(I18N(L"Custom")));
+            } else {
+                const auto it = m.values.find(s.key);
+                const std::string value = it != m.values.end() && !it->second.empty() ? it->second : s.def;
+                line.value = s.kind == mod_api::ModSetting::Kind::Toggle ? on_off(value == "1")
+                                                                         : mod_api::mod_value_text(s, value);
+            }
+            line.disabled = !mod_api::mod_setting_enabled(m.settings, k, m.values);
+            lines.push_back(line);
+            continue;
+        }
         line.label = items[i] == MenuItem::DlssOn && fsr_runs(menu)        ? w.t(I18N(L"Use FSR"))
                      : items[i] == MenuItem::HeadDlss && fsr_runs(menu)    ? L"FSR"
                      : items[i] == MenuItem::FocusOffset && !v.eyeTracking ? w.t(I18N(L"Vertical position"))
@@ -1181,7 +1369,7 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
         if (items[i] == MenuItem::Page) {
             const int pages = static_cast<int>(menu_pages(menu).size());
             line.value = w.f(I18N(L"{page}  {number} of {count}"),
-                             {{L"page", page_name(menu, menu_page(menu), w)},
+                             {{L"page", page_name(menu, menu_page(menu), w, std::clamp(menu.page, 0, pages - 1))},
                               {L"number", std::to_wstring(std::clamp(menu.page, 0, pages - 1) + 1)},
                               {L"count", std::to_wstring(pages)}});
         } else if (items[i] == MenuItem::Optimize)

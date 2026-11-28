@@ -18,6 +18,7 @@
 #include "ini.h"
 #include "lang.h"
 #include "log.h"
+#include "mod_api/mod_loader.h"
 #include "quad/focus_shape.h"
 #include "quad/fov_crop.h"
 #include "quad/helmet.h"
@@ -289,6 +290,9 @@ IniSnapshot read_snapshot(const wchar_t* ini) {
     s.clock = read_clock_placement(ini);
     s.hotkeys = read_hotkeys(ini);
     s.restartKeys = restart_keys(ini, experiment.views4);
+    for (const mod_api::LoadedModSettings& m : mod_api::loaded_mod_settings())
+        if (!m.settings.empty())
+            s.mods.emplace_back(m.id, mod_api::mod_values(ini, m.id, m.settings));
     return s;
 }
 
