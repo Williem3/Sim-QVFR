@@ -14,6 +14,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "games/scssoftware/adapter.h"
 #include "games/scssoftware/ats/game.h"
@@ -929,8 +930,48 @@ void host_table_filled() {
               h.multi_view_shaders_device && h.multi_view_shaders_option && h.multi_view_shaders_frame_end &&
               h.multi_view_shaders_backend && h.multi_view_shaders_count && h.nvapi_query && h.nvapi_set_two_views &&
               h.nvapi_status_name && h.gpu_load_latest && h.hang_watch_on_fire && h.eye_off && h.extension &&
-              h.qvfr_off && h.qvfr_off_test,
+              h.qvfr_off && h.qvfr_off_test && h.fixation_create && h.fixation_destroy && h.fixation_request &&
+              h.fixation_frame_end && h.fixation_metres,
           "every host entry is filled");
+    // Convergence through the host (sqvfr::Fixation): on WARP, a depth texture with a near plane 1 m in front at the box's
+    // centre (reversed infinite: depth = near / z, so 0.5 at 2 m), read without stalling a few frames later: the distance
+    // comes back; from a core without the service, nothing and 0.
+    {
+        Microsoft::WRL::ComPtr<ID3D11Device> dev;
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
+        const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+        bool made = SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &level, 1, D3D11_SDK_VERSION, &dev,
+                                                nullptr, &ctx));
+        double metres = 0;
+        bool olderNone = false;
+        if (made) {
+            std::vector<float> texels(64 * 64, 0.5f);
+            D3D11_TEXTURE2D_DESC td = {64, 64, 1, 1, DXGI_FORMAT_R32_TYPELESS, {1, 0}, D3D11_USAGE_DEFAULT,
+                                       D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_DEPTH_STENCIL, 0, 0};
+            const D3D11_SUBRESOURCE_DATA init = {texels.data(), 64 * 4, 0};
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> depth;
+            made = SUCCEEDED(dev->CreateTexture2D(&td, &init, &depth));
+            sqvfr::Fixation fixation;
+            made = made && fixation.start(&h, dev.Get(), "mod api test fixation");
+            const int32_t rect[4] = {0, 0, 64, 64};
+            for (int f = 0; made && f < 30 && !(metres > 0); ++f) {
+                fixation.request(depth.Get(), rect, 32, 32, 2, 0.0, 0.0, 0.0, 1.0);
+                ctx->Flush();
+                Sleep(5);
+                fixation.frame_end();
+                metres = fixation.metres();
+            }
+            fixation.stop();
+            SqvfrHost older = h;
+            older.size = static_cast<uint32_t>(offsetof(SqvfrHost, fixation_create));
+            sqvfr::Fixation none;
+            olderNone = !none.start(&older, dev.Get(), "x") && none.metres() == 0;
+        }
+        char what[160];
+        std::snprintf(what, sizeof(what), "convergence through the host: %.3f m read back (2 m: depth 0.5, near 1 m); a core "
+                      "without it gives nothing", metres);
+        check(made && std::fabs(metres - 2.0) < 0.05 && olderNone, what);
+    }
     check(h.core_dir()[0] != 0 && simqvfr::core_directory() == h.core_dir(), "the host's folder is the core's");
     check(h.multi_view_shaders_count(SQVFR_MVS_COUNT_USABLE) == 0 && h.multi_view_shaders_count(99) == 0,
           "the multi-view shader service's counts (not installed: none; an unknown one: 0)");

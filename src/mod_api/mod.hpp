@@ -126,6 +126,54 @@ inline bool qvfr_off_test(const SqvfrHost* host, int32_t when) {
     return host->qvfr_off_test(when) != 0;
 }
 
+// Convergence (mod_api.h fixation_*): the core reads how far away the player looks from your game's scene depth; answer
+// qvfr_fixation_m with metres(). On a core without the service every call does nothing and metres() is 0 (the boxes stay
+// parallel).
+//
+//   sqvfr::Fixation fixation;
+//   // the session's start:  fixation.start(host, device, "mygame fixation");
+//   // each frame, on the render thread, once the scene depth is drawn:
+//   //   fixation.request(depth, leftEyeRect, boxCentrePx, boxCentrePy, step, tanX, tanY, 0.0, nearPlaneMetres);
+//   //   fixation.frame_end();
+//   // qvfr_fixation_m():     return fixation.metres();
+//   // the session's end:     fixation.stop();
+class Fixation {
+public:
+    Fixation() = default;
+    Fixation(const Fixation&) = delete;
+    Fixation& operator=(const Fixation&) = delete;
+    ~Fixation() { stop(); }
+    bool start(const SqvfrHost* host, void* d3d11Device, const char* tag) {
+        stop();
+        if (!host || host->size < offsetof(SqvfrHost, fixation_metres) + sizeof(host->fixation_metres) ||
+            !host->fixation_create)
+            return false;
+        host_ = host;
+        handle_ = host->fixation_create(d3d11Device, tag);
+        return handle_ != nullptr;
+    }
+    void stop() {
+        if (handle_ && host_)
+            host_->fixation_destroy(handle_);
+        handle_ = nullptr;
+    }
+    // `rect`: the left eye's x, y, width, height in `depth`; (px, py) the focus box's centre pixel in it; `step` the grid's
+    // spacing (about rect width / 150); (tanX, tanY) that centre's tangents; depth = a + b / z (z in metres).
+    bool request(void* depth, const int32_t (&rect)[4], int32_t px, int32_t py, int32_t step, double tanX, double tanY,
+                 double a, double b) {
+        return handle_ && host_->fixation_request(handle_, depth, rect, px, py, step, tanX, tanY, a, b) != 0;
+    }
+    void frame_end() {
+        if (handle_)
+            host_->fixation_frame_end(handle_);
+    }
+    double metres() const { return handle_ ? host_->fixation_metres(handle_) : 0.0; }
+
+private:
+    const SqvfrHost* host_ = nullptr;
+    void* handle_ = nullptr;
+};
+
 class Mod {
 public:
     // A query's "the core's default" (mod_api.h).

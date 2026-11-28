@@ -31,6 +31,7 @@
 #include "../probe/probe.h"
 #include "../probe/run_exit.h"
 #include "../quad/car_lighting.h"
+#include "../quad/d3d11_fixation.h"
 #include "../quad/eye_off.h"
 #include "../quad/showcase.h"
 #include "mod.hpp"
@@ -674,6 +675,49 @@ std::wstring mods_ini() {
     return (std::filesystem::path(module_folder(reinterpret_cast<const void*>(&mods_ini))) / L"sim-qvfr.ini").wstring();
 }
 
+// Convergence's depth reader (quad/d3d11_fixation.h) for a mod: one per call to create.
+void* host_fixation_create(void* device, const char* tag) {
+    if (!device)
+        return nullptr;
+    auto* f = new (std::nothrow) simqvfr::D3D11Fixation();
+    if (!f)
+        return nullptr;
+    static std::mutex tagsMutex;
+    static std::set<std::string> tags;  // the tracker keeps the pointer: the names live for the process
+    const char* name = "mod fixation";
+    if (tag && *tag) {
+        std::lock_guard guard(tagsMutex);
+        name = tags.insert(tag).first->c_str();
+    }
+    if (!f->start(static_cast<ID3D11Device*>(device), name)) {
+        delete f;
+        return nullptr;
+    }
+    return f;
+}
+void host_fixation_destroy(void* f) {
+    if (auto* t = static_cast<simqvfr::D3D11Fixation*>(f)) {
+        t->stop();
+        delete t;
+    }
+}
+int32_t host_fixation_request(void* f, void* depth, const int32_t rect[4], int32_t px, int32_t py, int32_t step, double tx,
+                              double ty, double a, double b) {
+    auto* t = static_cast<simqvfr::D3D11Fixation*>(f);
+    if (!t || !depth || !rect)
+        return 0;
+    const int r[4] = {rect[0], rect[1], rect[2], rect[3]};
+    return t->request(static_cast<ID3D11Texture2D*>(depth), r, px, py, step, tx, ty, a, b) ? 1 : 0;
+}
+void host_fixation_frame_end(void* f) {
+    if (auto* t = static_cast<simqvfr::D3D11Fixation*>(f))
+        t->frame_end();
+}
+double host_fixation_metres(void* f) {
+    const auto* t = static_cast<const simqvfr::D3D11Fixation*>(f);
+    return t ? t->metres() : 0.0;
+}
+
 const SqvfrHost& host_table() {
     static const SqvfrHost host = [] {
         SqvfrHost h = {};
@@ -710,6 +754,11 @@ const SqvfrHost& host_table() {
         h.view_rect = host_view_rect;
         h.extension = host_extension;
         h.qvfr_off = host_qvfr_off;
+        h.fixation_create = host_fixation_create;
+        h.fixation_destroy = host_fixation_destroy;
+        h.fixation_request = host_fixation_request;
+        h.fixation_frame_end = host_fixation_frame_end;
+        h.fixation_metres = host_fixation_metres;
         h.qvfr_off_test = host_qvfr_off_test;
         return h;
     }();

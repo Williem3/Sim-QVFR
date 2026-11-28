@@ -469,6 +469,27 @@ typedef struct SqvfrHost {
      * mod then passes through and reports with qvfr_off, as when its own check fails. SQVFR_QVFR_OFF_TEST_VALUE: the value
      * itself, for a mod whose own timed test takes the N. sqvfr::qvfr_off_test wraps it. */
     int32_t (*qvfr_off_test)(int32_t when);
+
+    /* ---- Appended to ABI 1 (2026-11-28) ---- */
+
+    /* Convergence: the core aims both eyes' focus boxes at the point the eyes look at, as far away as the mod's
+     * qvfr_fixation_m says (0: parallel boxes, and near things, a dashboard, fall in one eye's box but not the other's).
+     * This is the core's reader of that distance from a D3D11 game's scene depth, so a mod only says where its depth is:
+     * fixation_create on the game's ID3D11Device (`tag` the log's prefix, e.g. "mygame fixation"; null when the device
+     * can't, logged); each frame, on the thread that draws with the device's immediate context, fixation_request with
+     * the scene depth (an ID3D11Texture2D, typeless or depth format, read without stalling a frame or two later), the
+     * left eye's rectangle in it (x, y, width, height), the pixel at the focus box's centre and the step of the 3x3
+     * grid read round it, the box centre's tangents in the eye (x right, y up) and the depth terms (the depth sample
+     * = a + b / z, z in metres: a reversed infinite projection is a = 0, b = its near plane in metres), then
+     * fixation_frame_end once (a read that came back is taken into the smoothed distance; a line in the log now and
+     * then). fixation_metres from any thread is the distance to answer qvfr_fixation_m with (0 before the first read).
+     * fixation_destroy at the session's end. sqvfr::Fixation (mod.hpp) wraps it. */
+    void* (*fixation_create)(void* d3d11Device, const char* tag);
+    void (*fixation_destroy)(void* fixation);
+    int32_t (*fixation_request)(void* fixation, void* depthTexture, const int32_t rect[4], int32_t px, int32_t py,
+                                int32_t step, double tanX, double tanY, double depthA, double depthB);
+    void (*fixation_frame_end)(void* fixation);
+    double (*fixation_metres)(void* fixation);
 } SqvfrHost;
 
 /* ---- mod -> core ---- */
@@ -534,6 +555,8 @@ typedef struct SqvfrMod {
     void* (*qvfr_views_atlas)(void* self, void* const eyes[2], float uv[4][4]);
     int32_t (*qvfr_take_frame)(void* self, SqvfrViews4Frame* frame);
     int32_t (*qvfr_latest_frame)(void* self, SqvfrViews4Frame* frame);
+    /* Convergence: how far away the player looks, in metres (the depth at the focus box's centre); 0: the boxes stay
+     * parallel. The core's reader does the work: host->fixation_* (sqvfr::Fixation). */
     double (*qvfr_fixation_m)(void* self);
     void (*qvfr_note_views)(void* self, const SqvfrView* views, uint32_t count);
     void (*qvfr_jitter_views)(void* self, SqvfrView* views, uint32_t count);
