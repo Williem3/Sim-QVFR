@@ -292,6 +292,13 @@ private:
             return l ? game(s).qvfr_offer_scale(from_c(sqvfr::read_sized(l))) : 1.0;
         };
         focusViews_.configure = [](void* s, const wchar_t* ini) { game(s).configure(ini); };
+        focusViews_.views_atlas_rects = [](void* s, void* const eyes[2], const int32_t rects[2][4], float uv[4][4]) -> void* {
+            ID3D11Texture2D* const e[2] = {static_cast<ID3D11Texture2D*>(eyes[0]), static_cast<ID3D11Texture2D*>(eyes[1])};
+            XrRect2Di r[2] = {};
+            for (int i = 0; i < 2; ++i)
+                r[i] = {{rects[i][0], rects[i][1]}, {rects[i][2], rects[i][3]}};
+            return game(s).qvfr_views_atlas_rects(e, r, *reinterpret_cast<float(*)[4][4]>(uv));
+        };
         adapterQvfr_ = sqvfr::sized<SqvfrModExtAdapterQvfr>();
         adapterQvfr_.self = this;
         adapterQvfr_.adapter_qvfr = [](void* s) { return to_c(game(s).adapter_qvfr()); };

@@ -371,6 +371,18 @@ bool PluginAdapter::qvfr_upscaler(const wchar_t*& badge, unsigned long long& eva
     return true;
 }
 
+// (2026-11-28: without it a mod's adapter that has only the rects form, ACC's, answered nothing: no focus area)
+ID3D11Texture2D* PluginAdapter::qvfr_views_atlas_rects(ID3D11Texture2D* const (&eyes)[2], const XrRect2Di (&rects)[2],
+                                                       float (&uv)[4][4]) {
+    auto fn = ext(focusViews_, &SqvfrModExtFocusViews::views_atlas_rects, "focus_views.views_atlas_rects");
+    if (!fn)
+        return qvfr_views_atlas(eyes, uv);
+    void* const e[2] = {eyes[0], eyes[1]};
+    const int32_t r[2][4] = {{rects[0].offset.x, rects[0].offset.y, rects[0].extent.width, rects[0].extent.height},
+                             {rects[1].offset.x, rects[1].offset.y, rects[1].extent.width, rects[1].extent.height}};
+    return static_cast<ID3D11Texture2D*>(fn(focusViews_->self, e, r, uv));
+}
+
 void PluginAdapter::configure(const wchar_t* ini) {
     if (auto fn = ext(focusViews_, &SqvfrModExtFocusViews::configure, "focus_views.configure"))
         fn(focusViews_->self, ini);

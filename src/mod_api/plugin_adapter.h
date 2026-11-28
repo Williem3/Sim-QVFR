@@ -79,6 +79,8 @@ public:
                              double offsetDegrees) override;
     games::QvfrRegulatorStatus qvfr_regulator_status() const override;
     void configure(const wchar_t* ini) override;
+    ID3D11Texture2D* qvfr_views_atlas_rects(ID3D11Texture2D* const (&eyes)[2], const XrRect2Di (&rects)[2],
+                                            float (&uv)[4][4]) override;
     bool qvfr_focus_dlss() const override;
     bool qvfr_focus_own_targets() const override;
     bool defer_swapchain_destroy() const override;

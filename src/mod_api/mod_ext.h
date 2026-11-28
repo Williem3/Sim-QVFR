@@ -251,6 +251,9 @@ typedef struct SqvfrModExtFocusViews {
     int32_t (*defer_swapchain_destroy)(void* self); /* defer_swapchain_destroy: wait for the mod's work first */
     double (*offer_scale)(void* self, const SqvfrLayout* layout); /* qvfr_offer_scale: the size offered, times this */
     void (*configure)(void* self, const wchar_t* ini);  /* configure: the adapter's launch keys, before its flags are read */
+    /* qvfr_views_atlas_rects: SqvfrMod::qvfr_views_atlas with each eye's region of its submitted image (`rects`: x, y,
+     * width, height per eye; ACC's eyes are halves of one double-wide image). Null texture: nothing this frame. */
+    void* (*views_atlas_rects)(void* self, void* const eyes[2], const int32_t rects[2][4], float uv[4][4]);
 } SqvfrModExtFocusViews;
 
 #ifdef __cplusplus
