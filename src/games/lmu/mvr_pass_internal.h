@@ -153,6 +153,10 @@ struct HookTime {
 };
 constexpr int kGpuFrames = 4;
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)  // padded to car_draw's state's alignment: meant
+#endif
 struct State {
     ID3D11DeviceContext* context = nullptr;  // the game's immediate context (not referenced: the device keeps it)
     ComPtr<ID3D11Multithread> multithread;   // its multithread protection (logged when it changes)
@@ -668,6 +672,9 @@ struct State {
     // No destructor gives the held game objects back: g lives until the process ends, and calling into d3d11 from
     // DLL_PROCESS_DETACH risks its locks (held by threads ExitProcess already ended); the references go with the process.
 };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 extern State g;
 
 // The per-draw buffer read (car tracking, or view tracking alone).
