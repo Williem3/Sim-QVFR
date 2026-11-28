@@ -170,11 +170,11 @@ public:
     double qvfr_fixation_m() const override { return apiPath_ ? api_focus_fixation_m() : 0.0; }
     // The focus views' sizes live (the periphery stays at ACC's launch size).
     bool qvfr_live_resolution() const override { return apiPath_; }
-    // Live sizes and the box wait until the menu settles (kLiveSettleMs without a change): a run of steps (300% down to
+    // Live sizes and the box wait until the menu settles (kLiveSettleMs, 1 s, without a change: menu steps come ~0.4 s apart): a run of steps (300% down to
     // 150%, a box 40% down to 20%) makes the focus views and the cut once, at the size chosen, not at every step on the
     // way (2026-11-28: each step remade the twins and our DLSS's features). The layer composes with the box each
     // recorded frame carries (Views4Frame focusTan), so the picture keeps the old box whole until the new one comes.
-    static constexpr ULONGLONG kLiveSettleMs = 400;
+    static constexpr ULONGLONG kLiveSettleMs = 1000;
     void qvfr_set_live_layout(const Views4Layout& live) override {
         if (!apiPath_)
             return;
