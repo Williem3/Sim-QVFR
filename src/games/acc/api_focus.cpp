@@ -7385,6 +7385,44 @@ std::map<std::string, unsigned> glassRefusals;
 unsigned glassTwinsMade = 0, glassLogged = 0;
 unsigned long long glassDraws = 0;
 bool glassTraceOn = true;  // Ctrl+Alt+O (development builds): off for the A/B
+// A constant buffer's contents read back (a dump frame: the stall is fine), empty when it can't be.
+std::vector<float> buffer_floats(ID3D11Buffer* b) {
+    std::vector<float> out;
+    if (!b)
+        return out;
+    D3D11_BUFFER_DESC d{};
+    b->GetDesc(&d);
+    D3D11_BUFFER_DESC sd = {d.ByteWidth, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+    ComPtr<ID3D11Buffer> st;
+    if (FAILED(device->CreateBuffer(&sd, nullptr, &st)))
+        return out;
+    context1->CopyResource(st.Get(), b);
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (FAILED(context1->Map(st.Get(), 0, D3D11_MAP_READ, 0, &m)))
+        return out;
+    out.assign(static_cast<const float*>(m.pData), static_cast<const float*>(m.pData) + d.ByteWidth / 4);
+    context1->Unmap(st.Get(), 0);
+    return out;
+}
+void write_floats(const std::string& name, const std::vector<float>& v) {
+    const std::wstring path = captures_path(L"acc-dump-" + std::to_wstring(dumpFrame) + L"-" + std::wstring(name.begin(), name.end()) + L".bin");
+    if (FILE* f = open_write(path.c_str(), L"wb")) {
+        std::fwrite(v.data(), 4, v.size(), f);
+        std::fclose(f);
+    }
+}
+ID3D11Texture2D* view_texture(ID3D11View* v, ComPtr<ID3D11Resource>& hold) {
+    if (!v)
+        return nullptr;
+    v->GetResource(&hold);
+    D3D11_RESOURCE_DIMENSION dim{};
+    if (hold)
+        hold->GetType(&dim);
+    return dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D ? static_cast<ID3D11Texture2D*>(hold.Get()) : nullptr;
+}
+unsigned glassDumpsThisFrame = 0;
+uint64_t glassDumpFrame = ~0ull;
+
 const GlassTwin* glass_twin(ID3D11PixelShader* game, uint32_t paramsSlot) {
     if (!game)
         return nullptr;
@@ -12367,6 +12405,93 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
             ++glassDraws;
         }
     }
+    // A dump frame (Ctrl+Alt+D): the glass draws' inputs saved for an offline replay of the trace (2026-11-28: the focus
+    // glass frosted below the launch periphery): the game's pixel shader, every constant buffer as the game bound it,
+    // as the focus pair gets it and as the trace gets the eye's, the textures (the game's, the focus pair's twins, the
+    // eye's for the trace), the sizes in play, and the target before and after.
+    int glassDump = -1;
+    if (glass && dumpNow) {
+        if (glassDumpFrame != fs.frame) {
+            glassDumpFrame = fs.frame;
+            glassDumpsThisFrame = 0;
+        }
+        if (glassDumpsThisFrame < 4) {
+            glassDump = static_cast<int>(glassDumpsThisFrame++);
+            const std::string tag = "glass" + std::to_string(glassDump);
+            ComPtr<ID3D11PixelShader> gps;
+            context->PSGetShader(&gps, nullptr, nullptr);
+            {
+                std::vector<uint8_t> code;
+                {
+                    std::lock_guard sguard(shaderMutex);
+                    if (const auto k = shaderCode.find(gps.Get()); k != shaderCode.end())
+                        code = k->second;
+                }
+                const std::wstring path = captures_path(L"acc-dump-" + std::to_wstring(dumpFrame) + L"-" +
+                                                        std::wstring(tag.begin(), tag.end()) + L"-ps.dxbc");
+                if (FILE* f = open_write(path.c_str(), L"wb")) {
+                    std::fwrite(code.data(), 1, code.size(), f);
+                    std::fclose(f);
+                }
+            }
+            std::string meta = "draw count " + std::to_string(call.count) + " instances " + std::to_string(call.instances) +
+                               "\ncut " + std::to_string(cutW) + "x" + std::to_string(cutH) + " scale " + std::to_string(cutScale) +
+                               " gap " + std::to_string(cutGap) + "\nfocus " + std::to_string(focusW) + "x" + std::to_string(focusH) +
+                               " out " + std::to_string(outW) + "x" + std::to_string(outH) + " pairbuffer " +
+                               std::to_string(pair_buffer_width()) + "x" + std::to_string(pair_buffer_height()) +
+                               "\neyebuffer " + std::to_string(eyeBuffer[0]) + "x" + std::to_string(eyeBuffer[1]) + " output " +
+                               std::to_string(outputSize[0]) + "x" + std::to_string(outputSize[1]) + " roomscale " +
+                               std::to_string(roomScale) + " hzb " + std::to_string(hzbSize[0]) + "x" + std::to_string(hzbSize[1]) +
+                               "\nvp " + std::to_string(vp.TopLeftX) + "," + std::to_string(vp.TopLeftY) + " " +
+                               std::to_string(vp.Width) + "x" + std::to_string(vp.Height);
+            for (int e = 0; e < 2; ++e)
+                meta += "\neye" + std::to_string(e) + " rect " + std::to_string(eyes[e].eyeRectMin[0]) + "," +
+                        std::to_string(eyes[e].eyeRectMin[1]) + " size " + std::to_string(eyes[e].eyeSize[0]) + "x" +
+                        std::to_string(eyes[e].eyeSize[1]);
+            for (const auto& [from, to] : glass->cbs)
+                meta += "\ncb " + std::to_string(from) + " -> " + std::to_string(to);
+            for (const auto& [from, to] : glass->resources)
+                meta += "\nt " + std::to_string(from) + " -> " + std::to_string(to);
+            for (int i = 0; i < kSlots; ++i) {
+                if (ps[i])
+                    write_floats(tag + "-cb" + std::to_string(i) + "-game", buffer_floats(ps[i]));
+                if (psTwin[i] && psTwin[i] != ps[i])
+                    write_floats(tag + "-cb" + std::to_string(i) + "-focus", buffer_floats(psTwin[i]));
+            }
+            for (const auto& [from, to] : glass->cbs)
+                if (glassEyeCb[to])
+                    write_floats(tag + "-cb" + std::to_string(from) + "-eye", buffer_floats(glassEyeCb[to].Get()));
+            {
+                int k = 0;
+                for (const auto& [from, to] : glass->resources) {
+                    ComPtr<ID3D11Resource> h1, h2;
+                    if (ID3D11Texture2D* t = view_texture(glassEyeSrv[k].Get(), h1))
+                        dump_texture(t, tag + "-t" + std::to_string(from) + "-eye");
+                    if (from < static_cast<uint32_t>(kSrvSlots))
+                        if (ID3D11Texture2D* t = view_texture(srvTwin[from], h2))
+                            dump_texture(t, tag + "-t" + std::to_string(from) + "-focus");
+                    D3D11_SHADER_RESOURCE_VIEW_DESC vd{};
+                    if (glassEyeSrv[k])
+                        glassEyeSrv[k]->GetDesc(&vd);
+                    meta += "\nt" + std::to_string(from) + " eye view dim " + std::to_string(vd.ViewDimension) + " mips " +
+                            std::to_string(vd.Texture2D.MostDetailedMip) + "+" + std::to_string(vd.Texture2D.MipLevels);
+                    ++k;
+                }
+            }
+            {
+                ComPtr<ID3D11Resource> h;
+                if (ID3D11Texture2D* t = view_texture(rtvTwin[0], h))
+                    dump_texture(t, tag + "-target-before");
+            }
+            const std::wstring path = captures_path(L"acc-dump-" + std::to_wstring(dumpFrame) + L"-" +
+                                                    std::wstring(tag.begin(), tag.end()) + L".txt");
+            if (FILE* f = open_write(path.c_str(), L"wb")) {
+                std::fwrite(meta.data(), 1, meta.size(), f);
+                std::fclose(f);
+            }
+            simqvfr::logf("acc api focus: dump: %s saved (the glass draw's inputs for an offline replay)", tag.c_str());
+        }
+    }
     // Batched (the A/B's interleaved window and its draw-less levels aside): recorded, executed at the pass's end.
     const bool recorded = !glass && config.batch && fs.abSkip == 0 &&  // 9: interleaved
                           record_two_eye(context, call, rtTop, rtvs, dsv, rtvTwin, dsvTwin, vsTwin, vsFirst, vsNum, psTwin,
@@ -12440,6 +12565,11 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     if (!recorded && mvrActive) {
         context->OMSetDepthStencilState(keptDss.Get(), keptRef);
         context->RSSetState(keptRs.Get());
+    }
+    if (glassDump >= 0) {
+        ComPtr<ID3D11Resource> h;
+        if (ID3D11Texture2D* t = view_texture(rtvTwin[0], h))
+            dump_texture(t, "glass" + std::to_string(glassDump) + "-target-after");
     }
     if (glass && bindRest) {
         context->PSSetShader(glassGamePs.Get(), nullptr, 0);
