@@ -25,11 +25,12 @@ public:
     // live from the layer's thread; compose() uses the latest on the render thread. `feather`: the blend band inside
     // the box's edge, a share of the box (0..0.5). `cornerRadius`: a share of half the box's shorter side (0 square).
     // `outline`: a thin line in `color` (linear RGBA) at the box's edge.
-    void set_look(double feather, double cornerRadius, bool outline, const float (&color)[4]) {
+    void set_look(double feather, double cornerRadius, bool outline, const float (&color)[4], double sharpness) {
         Look next;
         next.feather = static_cast<float>(std::clamp(feather, 0.0, 0.5));
         next.corner = static_cast<float>(std::clamp(cornerRadius, 0.0, 1.0));
         next.outline = outline ? 0.008f : 0.0f;
+        next.sharpness = static_cast<float>(std::clamp(sharpness, 0.0, 1.0));
         std::memcpy(next.color, color, sizeof(next.color));
         std::lock_guard<std::mutex> lock(lookMutex_);
         if (lookSet_ && std::memcmp(&next, &look_, sizeof(Look)) == 0)
@@ -93,7 +94,7 @@ public:
                                      static_cast<float>(layout.focus_x()) / w, 0.0f, static_cast<float>(layout.focusW) / w,
                                      static_cast<float>(layout.focusH) / h,
                                      static_cast<float>(layout.outerW) / w, static_cast<float>(layout.outerH) / h, 0.0f, 0.0f,
-                                     look.feather, look.outline, look.corner, 0.0f,
+                                     look.feather, look.outline, look.corner, look.sharpness,
                                      look.color[0], look.color[1], look.color[2], look.color[3],
                                      1.0f / w, 1.0f / h, w, h};
         c->UpdateSubresource(focusBoxCb_.Get(), 0, nullptr, constants, 0, 0);
@@ -214,6 +215,42 @@ float inside_box(float2 f, float2 size) {
  float d=length(max(q,0))+min(max(q.x,q.y),0)-r;
  return -d/min(size.x,size.y);
 }
+float cas_peak(float sharpness, float fade) {
+ return sharpness>0 ? -fade/lerp(8.0,5.0,saturate(sharpness)) : 0;
+}
+float4 cas_load(int2 p,int4 box) {
+ float4 v=Atlas.Load(int3(clamp(p,box.xy,box.zw),0)); v.rgb=max(v.rgb,0); return float4(v.rgb/(1+v.rgb),v.a);
+}
+float4 cas_sample(float2 uv,float4 src,float2 size,float peak) {
+ int4 box=int4(int2(floor(src.xy*size+0.5)),int2(floor((src.xy+src.zw)*size+0.5))-1);
+ float2 pp=uv*size-0.5,fp=floor(pp); pp-=fp; int2 sp=int2(fp);
+ float3 b=cas_load(sp+int2(0,-1),box).rgb,c=cas_load(sp+int2(1,-1),box).rgb;
+ float3 e=cas_load(sp+int2(-1,0),box).rgb,h=cas_load(sp+int2(2,0),box).rgb;
+ float3 ii=cas_load(sp+int2(-1,1),box).rgb,l=cas_load(sp+int2(2,1),box).rgb;
+ float3 n=cas_load(sp+int2(0,2),box).rgb,o=cas_load(sp+int2(1,2),box).rgb;
+ float4 f4=cas_load(sp,box),g4=cas_load(sp+int2(1,0),box);
+ float4 j4=cas_load(sp+int2(0,1),box),k4=cas_load(sp+int2(1,1),box);
+ float3 f=f4.rgb,g=g4.rgb,j=j4.rgb,k=k4.rgb;
+ float3 mnf=min(min(min(b,e),min(f,g)),j),mxf=max(max(max(b,e),max(f,g)),j);
+ float3 mng=min(min(min(c,f),min(g,h)),k),mxg=max(max(max(c,f),max(g,h)),k);
+ float3 mnj=min(min(min(f,ii),min(j,k)),n),mxj=max(max(max(f,ii),max(j,k)),n);
+ float3 mnk=min(min(min(g,j),min(k,l)),o),mxk=max(max(max(g,j),max(k,l)),o);
+ float3 wf=peak*sqrt(saturate(min(mnf,1-mxf)/max(mxf,1e-5)));
+ float3 wg=peak*sqrt(saturate(min(mng,1-mxg)/max(mxg,1e-5)));
+ float3 wj=peak*sqrt(saturate(min(mnj,1-mxj)/max(mxj,1e-5)));
+ float3 wk=peak*sqrt(saturate(min(mnk,1-mxk)/max(mxk,1e-5)));
+ float thin=1.0/32;
+ float ss=(1-pp.x)*(1-pp.y)/(thin+mxf.g-mnf.g);
+ float q=pp.x*(1-pp.y)/(thin+mxg.g-mng.g);
+ float u=(1-pp.x)*pp.y/(thin+mxj.g-mnj.g);
+ float ww=pp.x*pp.y/(thin+mxk.g-mnk.g);
+ float3 qbe=wf*ss,qch=wg*q,qin=wj*u,qlo=wk*ww;
+ float3 qf=wg*q+wj*u+ss,qg=wf*ss+wk*ww+q,qj=wf*ss+wk*ww+u,qk=wg*q+wj*u+ww;
+ float3 sum=(b+e)*qbe+(c+h)*qch+(ii+n)*qin+(l+o)*qlo+f*qf+g*qg+j*qj+k*qk;
+ float3 weight=2*(qbe+qch+qin+qlo)+qf+qg+qj+qk;
+ float alpha=lerp(lerp(f4.a,g4.a,pp.x),lerp(j4.a,k4.a,pp.x),pp.y);
+ float3 t=min(saturate(sum/weight),0.9995); return float4(t/(1-t),alpha);
+}
 float4 PS(VOut i) : SV_Target {
  float2 texel=Target.xy;
  float2 ouv=clamp(i.uv*OuterTile.xy,texel*0.5,OuterTile.xy-texel*0.5);
@@ -226,7 +263,8 @@ float4 PS(VOut i) : SV_Target {
   float w=saturate(e/max(Look.x,1e-4)); w=w*w*(3-2*w);
   float2 uv=float2(FocusTile.x+local.x*FocusTile.z,local.y*FocusTile.w);
   uv=clamp(uv,float2(FocusTile.x,0)+texel*0.5,float2(FocusTile.x+FocusTile.z,FocusTile.w)-texel*0.5);
-  float4 color=lerp(outer,Atlas.SampleLevel(LinearClamp,uv,0),w);
+  float4 base=Atlas.SampleLevel(LinearClamp,uv,0); float4 focus=base; if(Look.w>0&&w>0){ float4 cs=cas_sample(uv,FocusTile,Target.zw,cas_peak(Look.w,w)); focus=float4(max(base.rgb+(1+5*Look.w)*(cs.rgb-base.rgb),0),base.a); }
+  float4 color=lerp(outer,focus,w);
   if(e<Look.y) color=LookColor;
   return color; }
  return outer;
@@ -309,7 +347,7 @@ float4 PS(VOut i) : SV_Target {
     uint64_t frames_[2]{};
 
     struct Look {
-        float feather = 0.0f, outline = 0.0f, corner = 0.0f;
+        float feather = 0.0f, outline = 0.0f, corner = 0.0f, sharpness = 0.0f;
         float color[4] = {0.0f, 1.0f, 0.0f, 1.0f};
     };
     std::mutex lookMutex_;

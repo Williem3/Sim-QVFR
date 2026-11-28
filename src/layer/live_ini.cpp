@@ -159,7 +159,8 @@ void live_apply(const LiveSettings& l) {
         game->qvfr_set_density(sizes.outer, sizes.focus, sizes.focusHeight);
         game->qvfr_set_regulator(read_regulator(live.ini.c_str()), sizes.density);  // [regulator], from the set sizes down
         // The look, and the offset of the mode the menu edits (focus_offset.h: eye tracked or fixed).
-        game->qvfr_set_focus_look(l.feather, l.cornerRadius, l.border, l.borderColor, l.offset.for_mode(l.gaze));
+        game->qvfr_set_focus_look(l.feather, l.cornerRadius, l.border, l.borderColor, l.offset.for_mode(l.gaze),
+                                  l.sharpen / 100.0);
     }
     if (experiment.views4 && !experiment.views4EyeCamera) {  // the focus mask: the shape as the compositor has it
         game->qvfr_set_focus_mask(l.focusMask, focus_area_from(focus_shape_words(l.shape), l.cornerRadius),
