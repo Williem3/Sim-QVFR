@@ -154,6 +154,9 @@ struct ApiFocusConfig {
     unsigned gateFirst = 300, gateEvery = 90, gateSamples = 8;
     bool gateImages = false;  // diagnostics: the gates save images to logs\captures (acc_api_gate_images; off: numbers only)
     unsigned gpuTimingEvery = 8;
+    // [experiment] acc_gpu_marks=1 (development): GPU progress marks (engine/gpu_marks.h) for the session's first 600
+    // frames and 300 after every new focus size; a stall or a removed device logs the draw the GPU stopped at.
+    bool gpuMarks = false;
     bool gpuGame = false;  // diagnostics: ACC's own draws, dispatches and clears timed too, by size (acc_api_gpu_game)
     bool batch = true;        // step 8: the two-eye re-issues recorded and executed once per pass (acc_api_focus_batch)
     unsigned abFrames = 0;    // step 8 diagnostics: from frame 1200, the focus views' work off and on every this many frames
@@ -260,6 +263,12 @@ struct ApiFocusTestGeometry {
     bool cut = false;
 };
 bool api_focus_test_map_float2(const ApiFocusTestGeometry& g, float x, float y, float& ox, float& oy);
+// Tests: the map api_focus_test_map_float2 last built (eye value -> focus value; pixel counts; values standing for two).
+struct ApiFocusTestMap {
+    std::vector<std::pair<double, double>> entries, pixels;
+    std::vector<double> ambiguous;
+};
+const ApiFocusTestMap& api_focus_test_last_map();
 // The atlas's cell: every view's region fits one (GameAdapter::qvfr_target_sizes).
 void api_focus_cell(int (&cell)[2]);
 // This frame's record for the layer's composition (Views4Frame: tangents left, right, up, down; the focus views

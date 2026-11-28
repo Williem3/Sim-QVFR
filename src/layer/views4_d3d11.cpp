@@ -18,6 +18,7 @@
 #include "quad/helmet.h"
 #include "quad/native_quad.h"
 #include "quad/output_density.h"
+#include "engine/gpu_marks.h"
 #include "xr.h"
 #include "layer/layer.h"
 #include "layer/views4_internal.h"
@@ -879,7 +880,12 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
     bool ok;
     {
         FramePartTimer part(FramePart::compose);
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> marked;
+        if (gpu_marks::armed() && sessionGraphics.d3d11)
+            sessionGraphics.d3d11->GetImmediateContext(&marked);
+        gpu_marks::mark(marked.Get(), "before the layer's composition", outIndex);
         ok = v4d3d11.compositor.compose(views, v4d3d11.outImages[outIndex], eyes);
+        gpu_marks::mark(marked.Get(), "after the layer's composition", outIndex);
     }
     if (ok && experiment.d3d11CaptureFrame) {
         d3d11_capture_acquired(v4d3d11.outChain, outIndex);

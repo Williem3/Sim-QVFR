@@ -38,6 +38,10 @@
 #include "engine/nvapi_stereo.h"
 #include "focus_view.h"
 #include "room_plan.h"
+#include "engine/gpu_marks.h"
+
+// GPU progress marks (engine/gpu_marks.h): counters for their details
+static uint64_t marksDraws = 0, marksDispatches = 0, marksBatches = 0;
 
 namespace acc {
 namespace {
@@ -3068,6 +3072,7 @@ void census_write() {
 }
 
 void on_dispatch(ID3D11DeviceContext* c, UINT x, UINT y, UINT z) {
+    simqvfr::gpu_marks::mark(c, "before game dispatch", ++marksDispatches);
     if (periphery_dlaa_in_eval())
         return;  // NGX's own calls inside ACC's DLSS
     std::lock_guard guard(mutex);
@@ -5326,6 +5331,7 @@ void resample_bloom(int e, ID3D11ShaderResourceView* game, ID3D11ShaderResourceV
 bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call, ID3D11RenderTargetView* const* rtvs,
                       int rtTop, ID3D11DepthStencilView* dsv) {
     ObserverClock clock(windowEyeCpuMs);
+    simqvfr::gpu_marks::mark(context, "before our eye draw (frame's eye draws)", fs.eyeDraws);
     // After the base pass started: UE's occlusion boxes (per-eye depth-only draws before it) stay the eye's alone.
     if (!config.eyePasses || !focusW || !eyes[0].valid || !eyes[1].valid || fs.base == 0)
         return false;
@@ -6088,6 +6094,7 @@ int hzb_eye(ID3D11Buffer* const (&cs)[kSlots], ID3D11ShaderResourceView* const* 
 
 
 void reissue_eye_dispatch(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
+    simqvfr::gpu_marks::mark(context, "before our eye dispatch (groups x)", x);
     ObserverClock clock(windowEyeCpuMs);
     // From the prepass on: UE builds the HZB between the prepass and the base pass.
     if (!config.eyePasses || !focusW || !eyes[0].valid || !eyes[1].valid || !x || !y || (fs.base == 0 && fs.prepass == 0))
@@ -8028,6 +8035,7 @@ ComPtr<ID3D11ShaderResourceView> virtualColourSrv;
 bool reissue_tone(ID3D11DeviceContext* context, const hooks::DrawCall& call, int e, const D3D11_VIEWPORT& gvp,
                   ID3D11RenderTargetView* gameRtv) {
     ObserverClock clock(windowToneCpuMs);  // with the paste (and on gate frames the gates)
+    simqvfr::gpu_marks::mark(context, "before our tone pass (eye)", static_cast<uint64_t>(e));
     flush_batch(4);
     if (ab_skips(3))
         return false;  // the A/B: DLAA, tone mapping and paste left out
@@ -8520,6 +8528,7 @@ void new_frame_if_needed() {
     if (outputSizeChanged) {
         outputSizeChanged = false;
         ++totals.focusRemakes;  // (the tests: a settled session remakes nothing)
+        simqvfr::gpu_marks::arm(300);  // the frames after a new size: where the GPU stops is logged
         outW = outH = 0;
         clear_post_set();
         clear_resample_views();  // they hold views of the old twins (up to 48)
@@ -8688,7 +8697,9 @@ void flush_batch(int why) {
     ComPtr<ID3D11CommandList> list;
     if (SUCCEEDED(batch.dc->FinishCommandList(FALSE, &list))) {
         simqvfr::D3D11SectionTimer::Scope timed(gpuTimer, context1.Get(), kGpuBatch);
+        simqvfr::gpu_marks::mark(context1.Get(), "before our batch", ++marksBatches);
         context1->ExecuteCommandList(list.Get(), TRUE);  // the immediate context's state as it was
+        simqvfr::gpu_marks::mark(context1.Get(), "after our batch", marksBatches);
     }
     ++windowBatches;
     ++totals.batches;
@@ -11738,6 +11749,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     ObserverClock clock(windowObserverMs);
     renderThread = GetCurrentThreadId();
     new_frame_if_needed();
+    simqvfr::gpu_marks::mark(context, "before game draw", ++marksDraws);
     room_post_geometry();
     const bool thisMvr = drawWasMvr;
     drawWasMvr = false;
@@ -12513,6 +12525,8 @@ void api_focus_set_layout(int width, int height, double boxX, double boxY) {
     layoutWanted = true;
 }
 
+ApiFocusTestMap lastTestMap;
+const ApiFocusTestMap& api_focus_test_last_map() { return lastTestMap; }
 bool api_focus_test_map_float2(const ApiFocusTestGeometry& g, float x, float y, float& ox, float& oy) {
     std::lock_guard guard(mutex);
     // The geometry set for one build of the map outside the cut (as a per-eye redraw after the eye's DLSS sees it),
@@ -12568,6 +12582,9 @@ bool api_focus_test_map_float2(const ApiFocusTestGeometry& g, float x, float y, 
         oy = hy ? static_cast<float>(my) : y;
         mapped = hx && hy;
     }
+    lastTestMap.entries = valueMap.entries;
+    lastTestMap.pixels = valueMap.pixels;
+    lastTestMap.ambiguous = valueMap.ambiguous;
     valueMap = savedMap;
     eyes[0] = savedEyes[0];
     eyes[1] = savedEyes[1];
@@ -13016,6 +13033,7 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     c.gateEvery = std::max(1u, static_cast<unsigned>(GetPrivateProfileIntW(L"experiment", L"acc_api_gate_every", 90, ini)));
     c.gateSamples = GetPrivateProfileIntW(L"experiment", L"acc_api_gate_samples", 8, ini);
     c.gpuTimingEvery = GetPrivateProfileIntW(L"experiment", L"acc_api_gpu_timing", 8, ini);
+    c.gpuMarks = GetPrivateProfileIntW(L"experiment", L"acc_gpu_marks", 0, ini) != 0;
     c.gpuGame = GetPrivateProfileIntW(L"experiment", L"acc_api_gpu_game", 0, ini) != 0;
     cutFogOn = GetPrivateProfileIntW(L"experiment", L"acc_cut_fog", 1, ini) != 0;
     // Always on (MVR on an RTX 20 series or newer, SMVR elsewhere); [experiment] acc_mvr=0 turns it off (development)
@@ -13043,6 +13061,8 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
     {
         std::lock_guard guard(mutex);
         config = c;
+        if (c.gpuMarks && simqvfr::gpu_marks::start(d, "acc gpu marks"))
+            simqvfr::gpu_marks::arm(600);  // the session's first frames
         device = d;
         context1 = ctx1;
         if (c.shaders)
@@ -13104,6 +13124,7 @@ void api_focus_frame_end() {
     {
         hooks::Bypass through;
         end_game_piece(context1.Get());  // (a clear's piece ends before the layer's own work at the frame's end)
+        simqvfr::gpu_marks::frame_end(context1.Get(), fs.frame);
     }
     if constexpr (simqvfr::kDevBuild) {
         const double now = qpc_ms();

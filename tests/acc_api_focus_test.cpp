@@ -366,6 +366,34 @@ int SIM_QVFR_TEST_MAIN() {
                       "periphery and room (%d of %d)", cases - bad, cases);
         check(bad == 0, line);
     }
+    {  // ACC_MAP_DUMP=1: the post chain's value maps at the 250% x 30% (ran) and 300% x 30% (GPU stopped) runs' sizes
+        char* dumpEnv = nullptr;
+        size_t dumpLen = 0;
+        const bool dumpMaps = _dupenv_s(&dumpEnv, &dumpLen, "ACC_MAP_DUMP") == 0 && dumpEnv;
+        std::free(dumpEnv);
+        if (dumpMaps)
+            for (const int fw : {2594, 3114}) {
+                acc::ApiFocusTestGeometry g;
+                g.eyeW = 1557;
+                g.eyeH = 1250;
+                g.eyeX1 = 1557;
+                g.bufferW = 6232;
+                g.bufferH = 2500;
+                g.focusW = fw;
+                g.focusH = fw == 2594 ? 2083 : 2500;
+                float ox, oy;
+                acc::api_focus_test_map_float2(g, 1557, 1250, ox, oy);
+                const acc::ApiFocusTestMap& m = acc::api_focus_test_last_map();
+                std::printf("MAP focus %dx%d: %zu entries, %zu pixels, %zu ambiguous\n", g.focusW, g.focusH, m.entries.size(),
+                            m.pixels.size(), m.ambiguous.size());
+                for (const auto& [e, f] : m.entries)
+                    std::printf("MAP %d E %.9g -> %.9g (x%.4f)\n", fw, e, f, f / e);
+                for (const auto& [e, f] : m.pixels)
+                    std::printf("MAP %d P %.9g -> %.9g (x%.4f)\n", fw, e, f, f / e);
+                for (const double v : m.ambiguous)
+                    std::printf("MAP %d A %.9g\n", fw, v);
+            }
+    }
     std::setvbuf(stdout, nullptr, _IONBF, 0);  // every line out before anything that could stop the program
     const std::filesystem::file_time_type testStart = std::filesystem::file_time_type::clock::now();
     ComPtr<ID3D11Device> device;
