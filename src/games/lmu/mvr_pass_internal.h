@@ -135,6 +135,10 @@ struct HookTime {
     uint64_t hooks = 0, lookups = 0, switches = 0, calls = 0;
     uint64_t cars = 0, carCalls = 0;  // car tracking's own work (not the calls passed on); its hooks' calls
     uint64_t carReads = 0, carDraws = 0;  // of `cars`: the matrix reads at Unmap, the draws (keys, the table)
+    // Of carDraws (the same 1 in 16 draws, each less the timing's own ticks): the camera (keep_view_pair), the key and
+    // the vertex buffer's check, the table (CarMotion::draw), night car lighting's record (car_light_record); the rest
+    // is car_draw's checks before them.
+    uint64_t carCamera = 0, carKey = 0, carTable = 0, carLightRecord = 0;
     // Car slots' (the calls they make included): the slot views bound per draw (1 in 16 timed), the target's binds and
     // the blend states' twins, the motions computed and uploaded.
     uint64_t slotViews = 0, slotState = 0, motion = 0;
@@ -149,6 +153,10 @@ struct HookTime {
 };
 constexpr int kGpuFrames = 4;
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)  // padded to car_draw's state's alignment: meant
+#endif
 struct State {
     ID3D11DeviceContext* context = nullptr;  // the game's immediate context (not referenced: the device keeps it)
     ComPtr<ID3D11Multithread> multithread;   // its multithread protection (logged when it changes)
@@ -248,7 +256,14 @@ struct State {
     // Car tracking (mvr_car_track; car_motion.h): the vertex shader's constant buffers and the input assembler's buffers
     // as the game bound them (raw, compared and used as keys only), the bound vertex shader's worldMatrix place, the
     // per-draw buffer (learned from a draw), its mapped memory while mapped, the matrix last written into it.
-    bool carTrack = false, carMatrix = false;
+    // What car_draw reads per draw kept together (a few cache lines from here to `matrix`): the flags, then the
+    // buffers and offsets; the vertex buffers' usage table after them.
+    alignas(64) bool carTrack = false, carMatrix = false;
+    bool carActive = true;  // mvr_car_active (an A/B's side)
+    bool viewTrack = false, viewPairRead = false;
+    bool viewPairKept = false;  // keep_view_pair found this draw's pair (its pass's `last`): car_light_record trusts it
+    UINT vsViewOffset = ~0u, vsViewProjOffset = ~0u;
+    UINT viewCbOffset = ~0u, viewProjCbOffset = ~0u;
     ID3D11Buffer* vsCb[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] = {};
     ID3D11Buffer* iaVb = nullptr;
     ID3D11Buffer* iaIb = nullptr;
@@ -262,12 +277,6 @@ struct State {
     UINT worldCbOffset = 0;
     ID3D11Buffer* vbChecked = nullptr;  // the vertex buffer last checked for dynamic usage (reset each frame)
     bool vbDynamic = false;
-    struct VbSeen {  // a vertex buffer's usage as D3D gave it this frame (vb_dynamic)
-        ID3D11Buffer* vb = nullptr;
-        uint64_t frame = 0;
-        bool dynamic = false;
-    };
-    std::array<VbSeen, 512> vbSeen{};
     void* worldMapped = nullptr;
     // The per-draw buffer's writes go into our copy (ordinary, cached memory) and on to the driver's at the Unmap,
     // so its matrix and the bytes beside it are read from ours: the driver's memory for a discarded map is
@@ -278,6 +287,12 @@ struct State {
     ID3D11Resource* worldShadowRes = nullptr;
     void* worldReal = nullptr;
     float matrix[16] = {};
+    struct VbSeen {  // a vertex buffer's usage as D3D gave it this frame (vb_dynamic)
+        ID3D11Buffer* vb = nullptr;
+        uint64_t frame = 0;
+        bool dynamic = false;
+    };
+    std::array<VbSeen, 512> vbSeen{};
     // Night car lighting (mvr_car_light; car_light.h): installed (on at launch), on this frame (the live switch), its
     // settings this frame. The bound vertex shader's floodlights' place; the floodlights' buffer (learned from a car
     // part's draw), our copy the game writes into while it's mapped (handed out at its Map: the driver's memory is
@@ -341,6 +356,7 @@ struct State {
     CarLightTable carLights{kCarSlots};
     CarLightPass carLightPass;
     uint64_t carLightTicks = 0;
+    uint64_t carLightTicksLogged = 0;  // carLightTicks summed since the last log line (its own figure there)
     uint32_t carLightSample = 0;
     uint64_t carLightRuns = 0, carLightRecords = 0, carLightMisses = 0;
     double tscPerMs = 0;  // the time-stamp counter's rate (calibrated against QPC at frame ends)
@@ -349,9 +365,7 @@ struct State {
     // View tracking (mvr_view_track; DLSS's camera on any build, view_pair.h): car tracking's buffer reads without its
     // table. The bound shader's viewMatrix and viewProjMatrix places, the learned buffer's (from the draw that taught
     // it), the pair last written into it, and each eye pass's distinct pairs as drawn (the eye's own among the mirrors').
-    bool viewTrack = false, viewPairRead = false;
-    UINT vsViewOffset = ~0u, vsViewProjOffset = ~0u;
-    UINT viewCbOffset = ~0u, viewProjCbOffset = ~0u;
+    // (viewTrack, viewPairRead and the offsets: beside car tracking's per-draw state, above)
     float viewPair[32] = {};  // view, then viewProj (row-major, as the buffer holds them)
     // Room for the shadow cascades' and cube maps' cameras that pass 0 draws before its scene (the eye's own comes
     // after them: when full, the oldest goes).
@@ -375,7 +389,7 @@ struct State {
     // pass's views cleared; the game's blend state as bound (its factor and mask), whether a twin is bound in its place,
     // the depth state's writing; the default blend state's twins ([0] target 1 kept, [1] written); each slot's motion.
     int slotsLevel = 0;
-    bool carActive = true;  // mvr_car_active (an A/B's side)
+    // (carActive: beside car tracking's per-draw state, above)
     int eyeOff = -1;        // mvr_eye_off: the eye pass (0-1) whose DLSS is left out; -1 none
     bool stock = false;     // mvr_stock: the showcase's Stock, no DLSS
     bool slotsOn = false, slotsBound = false, slotsCleared = false;
@@ -658,6 +672,9 @@ struct State {
     // No destructor gives the held game objects back: g lives until the process ends, and calling into d3d11 from
     // DLL_PROCESS_DETACH risks its locks (held by threads ExitProcess already ended); the references go with the process.
 };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 extern State g;
 
 // The per-draw buffer read (car tracking, or view tracking alone).

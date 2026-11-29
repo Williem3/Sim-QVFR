@@ -74,6 +74,11 @@ public:
     // than kSpotsPerSlot keeps the strongest at it (colour x attenuation x range falloff), not LMU's first.
     void add_spots(unsigned slot, uint32_t count, const uint32_t* packed, unsigned capacity, const float (&origin)[3],
                    const uint8_t* spotBuffer, size_t spotBytes);
+    // Would add_spots take spotlights for slot `slot` now (drawn this frame and not yet packed by a pass)? Its own
+    // test: false, add_spots does nothing for the slot (the caller may skip reading what it would hand it).
+    bool takes_spots(unsigned slot) const {
+        return slot < slotLights_.size() && slotFrame_[slot] == frame_ && slotFrozen_[slot] != frame_;
+    }
     // Spotlights add_spots left out as out of reach or unreadable, and kept, since the last call (diagnostics).
     void take_spot_counts(unsigned long long& outOfReach, unsigned long long& kept) {
         outOfReach = spotOutOfReach_;

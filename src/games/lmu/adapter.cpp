@@ -217,8 +217,14 @@ public:
             dlss.depthCopyNear = std::clamp(key(L"lmu_dlss_glass_near_cm", 300), 0, 100000) / 100.0;
             // The lights' glow (engine/dlss_views.h DlssRun::lightGlow): the player's [dlss] light_glow (live). DLSS's
             // exposure scale at Low and High, tuning for tests: lmu_dlss_glow_low_x10000 (100: x0.01),
-            // lmu_dlss_glow_high_x10000 (30: x0.003).
-            dlss.lightGlow = std::clamp(player.lightGlow, 0, 100);
+            // lmu_dlss_glow_high_x10000 (30: x0.003). Bright lights (200, PR 41's merge): lmu_dlss_highlight_floor_x100
+            // (2000: luminance 20.0), lmu_dlss_highlight_ratio_x100 (400: four times the upscaler's),
+            // lmu_dlss_highlight_strength (100 percent).
+            dlss.lightGlow = player.lightGlow == simqvfr::kLightGlowBrightLights ? player.lightGlow
+                                                                                 : std::clamp(player.lightGlow, 0, 100);
+            dlss.highlightFloor = std::clamp(key(L"lmu_dlss_highlight_floor_x100", 2000), 0, 1000000) / 100.0;
+            dlss.highlightRatio = std::clamp(key(L"lmu_dlss_highlight_ratio_x100", 400), 100, 10000) / 100.0;
+            dlss.highlightStrength = std::clamp(key(L"lmu_dlss_highlight_strength", 100), 0, 100) / 100.0;
             dlss.glowScaleLow = std::clamp(key(L"lmu_dlss_glow_low_x10000", 100), 1, 10000) / 10000.0;
             dlss.glowScaleHigh = std::clamp(key(L"lmu_dlss_glow_high_x10000", 30), 1, 10000) / 10000.0;
             // AMD FSR in DLSS's place (engine/fsr_upscale.h; experimental): wherever DLSS can't run (not an NVIDIA GPU,
@@ -236,6 +242,7 @@ public:
                 simqvfr::log_line("lmu dlss: asked for, but this run has no multi-view path: off");
                 dlss.views = 0;
             }
+            bright_lights_unused(player.lightGlow, dlss.views > 0);
         }
         dlss_use_lmu_inputs();  // the pass's matrices from the game's renderer
         simqvfr::dlss_start(dlss);
@@ -332,8 +339,10 @@ public:
                 simqvfr::log_line("lmu dlss: turned on, but this run has no multi-view path: off");
             dlssRefusedLogged_ = true;
             dlssSettings_ = settings;
+            bright_lights_unused(settings.lightGlow, false);
             return;
         }
+        bright_lights_unused(settings.lightGlow, settings.on);
         if (settings.folder != dlssSettings_.folder)
             simqvfr::log_line("lmu dlss: the nvngx_dlss.dll folder changed: it applies at the next launch");
         dlssSettings_ = settings;
@@ -434,6 +443,16 @@ private:
     simqvfr::NrSettings nrSettings_;
     simqvfr::games::DiagSwitches diag_;  // lmu_diag=1
     bool dlssPossible_ = false, dlssRefusedLogged_ = false;
+    bool brightUnusedLogged_ = false;  // bright_lights_unused said its line
+    // Bright lights chosen ([dlss] light_glow 200) with none of Sim-QVFR's upscalers running the views (the game's own
+    // MSAA or FSR 1, or none): the loss it makes up for comes from our upscaler, so nothing runs; said once.
+    void bright_lights_unused(int lightGlow, bool upscalerRuns) {
+        if (lightGlow != simqvfr::kLightGlowBrightLights || upscalerRuns || brightUnusedLogged_)
+            return;
+        brightUnusedLogged_ = true;
+        simqvfr::log_line("lmu dlss: the lights' glow Bright lights chosen, but none of Sim-QVFR's upscalers (DLSS or "
+                          "AMD FSR) runs the views: nothing to merge (the loss comes from our upscaler)");
+    }
 };
 
 }  // namespace

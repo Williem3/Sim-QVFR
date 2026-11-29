@@ -142,9 +142,13 @@ int CarMotion::look_up(const CarDrawKey& key) {
 }
 
 int CarMotion::draw(const CarDrawKey& key, const float (&m)[16], bool& moved) {
+    return draw(key, m, car_matrix_identity(m), moved);
+}
+
+int CarMotion::draw(const CarDrawKey& key, const float (&m)[16], bool identity, bool& moved) {
     moved = false;
     ++stats_.draws;
-    if (car_matrix_identity(m)) {
+    if (identity) {
         ++stats_.identityDraws;
         return -1;
     }

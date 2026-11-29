@@ -334,7 +334,9 @@ constexpr Help kHelp[] = {
      I18N(L"At night DLSS takes very bright lights (distant headlights, floodlights) for noise and smooths them away, so "
      L"the game’s bloom fades. Light glow lowers the exposure DLSS works at, so it keeps them: some at Low, more at High. "
      L"Nothing is added to the picture, so the lights don’t flicker or smear. Very bright edges may get a faint halo: "
-     L"then Low or Off. NVIDIA DLSS only. Experimental.")},
+     L"then Low or Off. NVIDIA DLSS only. Experimental. Bright lights (experimental, with DLSS or FSR) instead puts the "
+     L"lights’ brightest pixels as the game drew them back over the upscaled picture, so even small distant streetlights "
+     L"keep their glow; distant lights may flicker.")},
     {I18N(L"Updates"),
      I18N(L"Install downloads the release from GitHub, checks it against the SHA-256 GitHub gives, replaces the program files "
      L"and restarts the launcher; your settings, profiles and changed files stay, and the version you had is kept in the "

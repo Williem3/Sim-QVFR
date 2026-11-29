@@ -3,6 +3,11 @@
 // with the NGX SDK and a folder holding nvngx_dlss.dll.
 //
 //   sim_qvfr_tests lmu_dlss_check <folder with nvngx_dlss.dll> [frames] [fsr=<folder with AMD's two FSR DLLs>] [glow]
+//                  [bright]
+//
+// With bright: the first part with Bright lights ([dlss] light_glow 200, the drawn peaks merged over the upscaler's
+// output, DLSS's exposure its own; with fsr= over FSR's): every view merged, turned off live halfway (its textures let
+// go of), on again at three quarters, none held after the end.
 //
 // With glow: the first part with the lights' glow on ([dlss] light_glow at High: DLSS's exposure lowered): the same
 // checks, and every evaluated view at the lowered exposure.
@@ -378,13 +383,15 @@ int SIM_QVFR_TEST_MAIN(int argc, wchar_t** argv) {
         return 2;
     }
     std::wstring fsrFolder;
-    bool fsrMode = false, flip = false, glow = false;
+    bool fsrMode = false, flip = false, glow = false, bright = false;
     int frames = 400;
     for (int i = 2; i < argc; ++i) {
         if (std::wcsncmp(argv[i], L"fsr=", 4) == 0)
             fsrMode = true, fsrFolder = argv[i] + 4;
         else if (std::wcscmp(argv[i], L"flip") == 0)  // a control: the jitter handed to the upscaler negated both ways
             flip = true;
+        else if (std::wcscmp(argv[i], L"bright") == 0)  // Bright lights ([dlss] light_glow 200)
+            bright = true;
         else if (std::wcscmp(argv[i], L"glow") == 0)  // the lights' glow on ([dlss] light_glow High), the noise its lights
             glow = true;
         else
@@ -457,6 +464,10 @@ int SIM_QVFR_TEST_MAIN(int argc, wchar_t** argv) {
         std::printf("     the lights' glow on (High: DLSS's exposure x%.4f)\n",
                     simqvfr::dlss_light_glow_scale(100, run.glowScaleLow, run.glowScaleHigh));
     }
+    if (bright) {
+        run.lightGlow = simqvfr::kLightGlowBrightLights;
+        std::printf("     Bright lights on (the drawn peaks merged over the upscaler's output)\n");
+    }
     // The live part's changes taken at their frame's end, as the check expects (the game waits 500 ms for the player to
     // stop stepping through the modes).
     simqvfr::dlss_live_settle_for_tests(0);
@@ -467,7 +478,30 @@ int SIM_QVFR_TEST_MAIN(int argc, wchar_t** argv) {
     simqvfr::dlss_set_matrices(&check_matrices);
     bool stateKept = true, rewritten = true, restLeft = true;
     int stateLost = 0;
+    int brightHeldOn = -1, brightHeldOff = -1;  // Bright lights' textures held before it's turned off, and after
+    unsigned long long brightBeforeOff = 0, brightWhileOff = 0;
+    const auto bright_live = [&](int glowValue) {  // the run's settings with another light glow, as the menu sends them
+        simqvfr::DlssLive l;
+        l.on = true;
+        l.focusScale = run.focusScale;
+        l.preset = run.preset;
+        l.eyePreset = run.eyePreset;
+        l.textureSharpening = run.textureSharpening;
+        l.upscaler = run.upscaler;
+        l.lightGlow = glowValue;
+        simqvfr::dlss_live(l);
+    };
     for (int f = 0; f < frames; ++f) {
+        if (bright && f == frames / 2) {
+            brightHeldOn = simqvfr::dlss_bright_lights_views_held();
+            bright_live(0);  // taken at this frame's end
+        } else if (bright && f == frames / 2 + 1) {
+            brightHeldOff = simqvfr::dlss_bright_lights_views_held();
+            brightBeforeOff = simqvfr::dlss_bright_lights_views_total();
+        } else if (bright && f == frames * 3 / 4) {
+            brightWhileOff = simqvfr::dlss_bright_lights_views_total() - brightBeforeOff;
+            bright_live(simqvfr::kLightGlowBrightLights);
+        }
         XrView views[2]{};
         for (XrView& v : views) {
             v.fov = {-0.9512f, 0.8814f, 0.8290f, -0.8290f};
@@ -554,7 +588,22 @@ int SIM_QVFR_TEST_MAIN(int argc, wchar_t** argv) {
         check(simqvfr::dlss_light_glow_views_total() == simqvfr::dlss_evaluations_total(),
               "the lights' glow: every evaluated view at the lowered exposure");
     }
+    if (bright) {
+        const unsigned long long merged = simqvfr::dlss_bright_lights_views_total();
+        const int heldAtEnd = simqvfr::dlss_bright_lights_views_held();
+        std::printf("     Bright lights: %llu views merged of %llu evaluated; textures held by %d views before it was turned "
+                    "off, %d after, %d at the end; %llu merged while off\n",
+                    merged, simqvfr::dlss_evaluations_total(), brightHeldOn, brightHeldOff, heldAtEnd, brightWhileOff);
+        check(brightHeldOn == 4 && brightBeforeOff == static_cast<unsigned long long>(frames / 2 + 1) * 4,
+              "Bright lights: every view merged until it's turned off, each holding its textures");
+        check(brightHeldOff == 0 && brightWhileOff == 0, "Bright lights off live: its textures let go of, nothing merged");
+        check(heldAtEnd == 4 && merged > brightBeforeOff && merged < simqvfr::dlss_evaluations_total(),
+              "Bright lights on again live: the views merged again");
+        check(simqvfr::dlss_light_glow_views_total() == 0, "Bright lights: DLSS's exposure left as it is");
+    }
     simqvfr::dlss_shutdown();
+    if (bright)
+        check(simqvfr::dlss_bright_lights_views_held() == 0, "Bright lights: no view holds its textures after the end");
 
     // The second part: the scene that moves with the camera. A small eye (as the game's periphery at 10-20% of native)
     // and a large focus view; the car's box off, so every point takes the world's vectors (the gate's classes then split

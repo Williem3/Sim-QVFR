@@ -739,9 +739,10 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
         dl.textureSharpening = dlss_choice_step(kDlssTextureSharpening, dl.textureSharpening, step);
         return dl.textureSharpening != before;
     }
-    case MenuItem::DlssLightGlow: {  // off, low, high (no wrap)
+    case MenuItem::DlssLightGlow: {  // off, low, high, bright lights (no wrap); under AMD FSR off and bright lights
         const int before = dl.lightGlow;
-        dl.lightGlow = dlss_choice_step(kDlssLightGlow, dl.lightGlow, step);
+        dl.lightGlow = fsr_runs(menu) ? dlss_choice_step(kFsrLightGlow, dl.lightGlow, step)
+                                      : dlss_choice_step(kDlssLightGlow, dl.lightGlow, step);
         return dl.lightGlow != before;
     }
     case MenuItem::CheekyProcessing: c.processing = !c.processing; return true;
@@ -1415,8 +1416,9 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
             line.value = w.t(dlss_choice_name(kDlssEyePresets, v.dlss.eyePreset));
         else if (items[i] == MenuItem::DlssSharpening)
             line.value = w.t(dlss_choice_name(kDlssTextureSharpening, v.dlss.textureSharpening));
-        else if (items[i] == MenuItem::DlssLightGlow)
-            line.value = w.t(dlss_choice_name(kDlssLightGlow, v.dlss.lightGlow));
+        else if (items[i] == MenuItem::DlssLightGlow)  // under AMD FSR Low and High read as Off (they don't run there)
+            line.value = w.t(fsr_runs(menu) ? dlss_choice_name(kFsrLightGlow, v.dlss.lightGlow)
+                                            : dlss_choice_name(kDlssLightGlow, v.dlss.lightGlow));
         else if (items[i] == MenuItem::FgOn)
             line.value = on_off(c.fg);
         else if (items[i] == MenuItem::FgMultiplier)

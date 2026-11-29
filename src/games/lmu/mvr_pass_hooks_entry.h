@@ -37,6 +37,7 @@ void STDMETHODCALLTYPE draw_indexed(ID3D11DeviceContext* context, UINT count, UI
         int slot = -1;
         {
             SampledTimed timed(g.time.carDraws, carSampleDraw);
+            carSplit = timeHooks && (carSampleDraw & 15) == 8;  // car_draw's parts: other draws than carDraws times
             slot = car_draw(count, start, base);
         }
         if (g.slotsBound && g.carTrack && g.carActive)

@@ -26,6 +26,7 @@ void car_light_frame_end() {
     g.qpcMark = now;
     if (g.tscPerMs > 0)
         g.carLightPass.add_collect_ms(static_cast<double>(g.carLightTicks) / g.tscPerMs);
+    g.carLightTicksLogged += g.carLightTicks;  // (its own figure in the 900-frame CPU lines, lmu_mvr_timing)
     g.carLightTicks = 0;
     const unsigned long long before = g.carLightPass.windows();
     g.carLightPass.frame_end(g.context);
@@ -191,7 +192,20 @@ void mvr_frame_end(unsigned long long frame) {
                               "16 timed), the target's binds and the blend states' twins %.3f, the motions computed and "
                               "uploaded %.3f",
                               per(g.time.slotViews), per(g.time.slotState), per(g.time.motion));
+            if (g.carTrack)
+                simqvfr::logf("lmu mvr: car tracking's draws by part (1 in 16 of them timed, other draws than its draws' "
+                              "figure above, each less the timing's own ticks): the camera %.3f ms per frame, the key and "
+                              "the vertex buffer's check %.3f, the table %.3f, night car lighting's record %.3f (%.3f in "
+                              "all; its draws' figure above holds the checks before them too)",
+                              per(g.time.carCamera), per(g.time.carKey), per(g.time.carTable), per(g.time.carLightRecord),
+                              per(g.time.carCamera + g.time.carKey + g.time.carTable + g.time.carLightRecord));
+            if (g.carLight)
+                simqvfr::logf("lmu mvr: night car lighting's record per car part draw %.3f ms per frame by its own count "
+                              "(1 in 16 timed, over all %.0f frames; inside both \"lmu car light\"'s CPU figure and car "
+                              "tracking's draws)",
+                              static_cast<double>(g.carLightTicksLogged) / perMs / frames, frames);
         }
+        g.carLightTicksLogged = 0;
         g.time = HookTime{};
         g.timedFrames = 0;
         g.loggedRolesByBind = g.stats.rolesByBind;

@@ -198,6 +198,8 @@ int choice_items(Ctl owner, std::vector<std::wstring>& items) {
             fill(kDlssFocusPresets, app.s.dlss.focusPreset);
         else if (owner == kDlssEyePreset)
             fill(kDlssEyePresets, app.s.dlss.eyePreset);
+        else if (owner == kDlssGlow && fsr_pc())  // the FSR card: Off and Bright lights
+            fill(kFsrLightGlow, app.s.dlss.lightGlow);
         else if (owner == kDlssGlow)
             fill(kDlssLightGlow, app.s.dlss.lightGlow);
         else
@@ -280,7 +282,6 @@ bool segmented_ctl(Ctl id) {
     case kNightQuality:
     case kDlssFocusPreset:
     case kDlssEyePreset:
-    case kDlssGlow:
     case kNrOrder:
     case kFgMultiplier:
     case kFgScale:
@@ -482,6 +483,8 @@ void choose(Ctl owner, int option) {
         app.s.dlss.focusPreset = kDlssFocusPresets[std::clamp(option, 0, static_cast<int>(std::size(kDlssFocusPresets)) - 1)].value;
     else if (owner == kDlssEyePreset)
         app.s.dlss.eyePreset = kDlssEyePresets[std::clamp(option, 0, static_cast<int>(std::size(kDlssEyePresets)) - 1)].value;
+    else if (owner == kDlssGlow && fsr_pc())  // the FSR card: Off and Bright lights
+        app.s.dlss.lightGlow = kFsrLightGlow[std::clamp(option, 0, static_cast<int>(std::size(kFsrLightGlow)) - 1)].value;
     else if (owner == kDlssGlow)
         app.s.dlss.lightGlow = kDlssLightGlow[std::clamp(option, 0, static_cast<int>(std::size(kDlssLightGlow)) - 1)].value;
     else if (owner == kDlssSharpening)
