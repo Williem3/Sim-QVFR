@@ -87,6 +87,19 @@ struct DlssRun {
     int lightGlow = 0;
     double glowScaleLow = 0.01;
     double glowScaleHigh = 0.003;
+    // NVIDIA's optical flow engine beside the reprojection (engine/nvof_flow.h; an experiment, LMU: [experiment]
+    // lmu_dlss_flow): 0 off; 1 hybrid, the reprojection everywhere and the flow where something moves on its own (the
+    // other cars, in place of the CPU's tracking of them); 2 every vector the flow's (a comparison). The eyes get a flow
+    // of their own, the focus views their eye's through the remap. Needs a build with the Optical Flow SDK (CMake:
+    // NVOF_SDK_DIR) and a GPU whose driver offers NVOFA.
+    int flow = 0;
+    int flowDownscale = 2;       // the flow's input at 1/n of the eye each way (1, 2, 4)
+    int flowPerf = 2;            // NVOFA's preset: 0 slow, 1 medium, 2 fast
+    int flowGrid = 4;            // its output grid (4; 2 and 1 on Ampere and later)
+    bool flowHints = true;       // the reprojection as NVOFA's external hints
+    double flowNearM = 2.5;      // hybrid: nearer than this, the reprojection (the cockpit)
+    double flowThresholdPx = 1.5;  // hybrid: the flow where it differs from the reprojection by more (view pixels)
+    int flowMaxCost = 160;       // hybrid: blocks NVOFA matched worse than this (0-255) keep the reprojection
 };
 
 // The game's side: eye `eye`'s pass's view matrix (world -> view, row vectors) and projection as rendered (jitter
