@@ -13,6 +13,7 @@
 #include "../../engine/dlss_views.h"
 #include "../../engine/nr_views.h"
 #include "../../quad/qvfr_settings.h"
+#include "dlss_flow_key.h"
 #include "dlss_inputs.h"
 #include "fixation.h"
 #include "qvfr_frame.h"
@@ -93,7 +94,8 @@ public:
             // ini's): as the player's.
             {
                 const simqvfr::DlssSettings player = s.ini ? simqvfr::read_dlss_settings(s.ini) : simqvfr::DlssSettings{};
-                const bool playerCars = player.on && player.carVectors;
+                // With NVIDIA's optical flow taking the cars' motion (dlss_flow_key.h), no tracking for DLSS.
+                const bool playerCars = player.on && player.carVectors && !dlss_flow_replaces_cars(s.ini);
                 const int track = s.ini ? static_cast<int>(GetPrivateProfileIntW(L"experiment", L"lmu_car_track", 0, s.ini))
                                         : 0;
                 const int slots =
@@ -104,6 +106,11 @@ public:
                 run.carLight = s.ini && simqvfr::read_car_lighting(s.ini).on;
                 run.carTrack = track > 0 || slots > 0 || playerCars || run.carLight;
                 run.carSlots = slots > 0 ? slots : playerCars ? 2 : run.carLight ? 1 : 0;
+                // The optical flow saves the tracking's CPU only where nothing else needs it (dlss_flow_key.h).
+                if (dlss_flow_replaces_cars(s.ini) && run.carLight)
+                    simqvfr::log_line("lmu dlss flow: night car lighting keeps the car tracking installed: the flow takes "
+                                      "the cars' motion for DLSS but saves no CPU here (lmu_dlss_flow=0 keeps the "
+                                      "tracked motion, exact and already paid for)");
                 // lmu_car_vectors_ab=N (with them, a measurement): N frames with the cars' motion, N without, in turn.
                 run.carAb = s.ini ? (std::max)(0, static_cast<int>(GetPrivateProfileIntW(L"experiment",
                                                                                          L"lmu_car_vectors_ab", 0, s.ini)))
@@ -235,6 +242,17 @@ public:
             dlss.kneeSlope = std::clamp(key(L"lmu_glow_knee_slope_x100", 100), 10, 10000) / 100.0;
             dlss.kneeRelative = std::clamp(key(L"lmu_glow_knee_relative", 100), 1, 100000);
             dlss.glowTrailCycle = std::clamp(key(L"lmu_glow_trail_cycle", 0), 0, 100000);
+            // NVIDIA's optical flow beside the reprojection (engine/nvof_flow.h, dlss_flow_key.h; an experiment).
+            dlss.flow = dlss_flow_mode(s.ini);
+            flowReplacesCars_ = dlss_flow_replaces_cars(s.ini);
+            dlss.flowDownscale = key(L"lmu_dlss_flow_downscale", 2);
+            dlss.flowPerf = key(L"lmu_dlss_flow_perf", 2);
+            dlss.flowGrid = key(L"lmu_dlss_flow_grid", 4);
+            // Hints by default in hybrid; the flow alone takes none unless asked (it is the flow's own comparison).
+            dlss.flowHints = key(L"lmu_dlss_flow_hints", dlss.flow == 2 ? 0 : 1) != 0;
+            dlss.flowNearM = std::clamp(key(L"lmu_dlss_flow_near_cm", 250), 0, 100000) / 100.0;
+            dlss.flowThresholdPx = std::clamp(key(L"lmu_dlss_flow_threshold_x10", 15), 1, 1000) / 10.0;
+            dlss.flowMaxCost = std::clamp(key(L"lmu_dlss_flow_max_cost", 160), 0, 255);
             // AMD FSR in DLSS's place (engine/fsr_upscale.h; experimental): wherever DLSS can't run (not an NVIDIA GPU,
             // or NGX refuses to start), the launcher's FSR card. On an RTX card, lmu_fsr=1 (a test) lets [dlss]
             // upscaler=fsr choose it, live. lmu_fsr_provider=3 the newest FSR 3.x even where FSR 4 is offered;
@@ -363,7 +381,8 @@ public:
         live.lightGlow = settings.lightGlow;
         live.upscaler = fsrAllowed_ ? settings.upscaler : 0;
         simqvfr::dlss_live(live);
-        qvfr_frame_cars_wanted(settings.on && settings.carVectors);  // the cars' tracking only for an upscaler using it
+        // The cars' tracking only for an upscaler using it (not with the optical flow in its place).
+        qvfr_frame_cars_wanted(settings.on && settings.carVectors && !flowReplacesCars_);
     }
     // The player's DLSS-NR settings changed: the module takes them between frames (another folder: the next launch).
     void qvfr_set_nr(const simqvfr::NrSettings& settings) override {
@@ -443,6 +462,7 @@ private:
     // The player's DLSS settings as last applied, and whether this run can run DLSS at all (the multi-view path).
     simqvfr::DlssSettings dlssSettings_;
     bool fsrAllowed_ = false;  // [experiment] lmu_fsr: AMD FSR may run the views
+    bool flowReplacesCars_ = false;  // [experiment] lmu_dlss_flow: the optical flow takes the cars' motion (dlss_flow_key.h)
     simqvfr::NrSettings nrSettings_;
     simqvfr::games::DiagSwitches diag_;  // lmu_diag=1
     bool dlssPossible_ = false, dlssRefusedLogged_ = false;
