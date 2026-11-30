@@ -448,13 +448,13 @@ int SIM_QVFR_TEST_MAIN() {
             read_file((app2 / "mods/lmu/mod.json").wstring(), json);
             read_file((app2 / "sim-qvfr-launcher.exe").wstring(), launcher);
             read_file((app2 / "SHA256.txt").wstring(), listText);
-            const auto list = parse_sha256_list(listText);
+            const auto upList = parse_sha256_list(listText);
             check(up.ok && launcher == "new launcher" && lmu == "lmu 1.1" && json == "{\"version\": \"1.0.0\"}",
                   "install, mod line: a mod that differs from the package's copy is untouched");
             check(!fs::exists(app2 / "mods/scs") && !fs::exists(app2 / "mods/acc") && !fs::exists(app2 / "update/backup-1/mods"),
                   "install, mod line: a mod the user removed isn't brought back, a new one isn't added, none goes to the backup");
-            check(list.count(L"mods\\lmu\\sim-qvfr-lmu.dll") && list.at(L"mods\\lmu\\sim-qvfr-lmu.dll") == lmuPackaged &&
-                      !list.count(L"mods\\acc\\sim-qvfr-acc.dll") && list.at(L"VERSION.txt") == hash_of(staged2 / "VERSION.txt") &&
+            check(upList.count(L"mods\\lmu\\sim-qvfr-lmu.dll") && upList.at(L"mods\\lmu\\sim-qvfr-lmu.dll") == lmuPackaged &&
+                      !upList.count(L"mods\\acc\\sim-qvfr-acc.dll") && upList.at(L"VERSION.txt") == hash_of(staged2 / "VERSION.txt") &&
                       listText.find("mods/lmu/sim-qvfr-lmu.dll") != std::string::npos &&
                       !fs::exists(app2 / "update/SHA256.next.txt"),
                   "install, mod line: the new SHA256.txt keeps the old one's mods lines as written");
