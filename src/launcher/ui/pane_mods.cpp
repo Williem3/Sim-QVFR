@@ -241,7 +241,7 @@ void remove_mod(size_t i) {
             if (button != 1)
                 return;
             const InstallResult r = remove_first_party_mod(mods_folder_path(), id, version);
-            app.modsMessage = r.ok ? tr(L"Removed. Its games are gone from the launcher; More games can bring it back.") : r.error;
+            app.modsMessage = r.ok ? tr(L"Removed. More games from Sim-QVFR can bring it back.") : r.error;
             app.modsTone = r.ok ? 0 : 2;
             mods_refresh();
             refresh_game_rows();  // More games lists it again

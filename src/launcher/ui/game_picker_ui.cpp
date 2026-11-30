@@ -180,12 +180,18 @@ void game_tile(const PickerEntry& e, const Rect& r) {
     const games::GameInfo* g = e.games.empty() ? nullptr : game_of(e.games.front());
     const t::Accent a = g ? game_accent(*g) : t::Accent{app.c->accent, app.c->accent, app.c->on_accent, app.c->accent};
     app.canvas.fill(r, col(a.accent), 8);
-    std::wstring shortName = g && g->shortName ? g->shortName : e.id;
-    if (e.games.size() > 1)  // SCS: both games
-        for (size_t k = 1; k < e.games.size(); ++k)
-            if (const games::GameInfo* other = game_of(e.games[k]))
-                shortName += L"\n" + std::wstring(other->shortName);
-    app.canvas.text(shortName, t::kFootnote, r, col(a.on_accent), Align::Center, false, true);
+    // Its short name (both, for SCS), centred, in the rail's face.
+    std::vector<std::wstring> names;
+    for (const std::wstring& id : e.games)
+        if (const games::GameInfo* gi = game_of(id))
+            names.push_back(rail_abbreviation(*gi));
+    if (names.empty())
+        names.push_back(e.id);
+    const t::TypeStyle& style = names.size() > 1 ? t::kTabLabel : t::kTitle2;
+    const float lineH = style.lineHeight, top = r.y + (r.h - lineH * static_cast<float>(names.size())) / 2;
+    for (size_t k = 0; k < names.size(); ++k)
+        app.canvas.text(fit(names[k], style, r.w - 4), style, {r.x + 2, top + lineH * static_cast<float>(k), r.w - 4, lineH},
+                        col(a.on_accent), Align::Center);
 }
 
 // The row's description and the text a screen reader hears for it.
@@ -271,7 +277,7 @@ void games_work_done(GamesWork* raw) {
                 close_game_picker(false);
         } else {
             app.modsMessage = failed ? tr(L"A game couldn’t be installed: its row says why.")
-                                     : tr(L"Installed. It’s in the rail now and used from the next launch.");
+                                     : tr(L"Installed. It’s used from the next launch.");
             app.modsTone = failed ? 2 : 0;
             refresh_game_rows();
         }
@@ -312,6 +318,8 @@ void close_game_picker(bool skipped) {
     app.focusOption = -1;
     refresh_game_rows();
     InvalidateRect(app.hwnd, nullptr, FALSE);
+    if (app.iniFound && !app.s.updateCheck && !app.s.updateAsked)
+        ask_update_check();  // the first start's other question, one at a time
 }
 
 void game_picker_overlay() {
@@ -482,7 +490,7 @@ bool game_picker_press(Ctl id, int) {
                 const InstallResult r = restore_mod_backup(launcher_mods_folder(), app.gameRows[i].entry.id, L"");
                 if (r.ok)
                     record_mod_update(app.ini, launcher_mods_folder(), app.gameRows[i].entry.id);
-                app.modsMessage = r.ok ? tr(L"Went back. It’s in the rail now and used from the next launch.") : r.error;
+                app.modsMessage = r.ok ? tr(L"Went back. It’s used from the next launch.") : r.error;
                 app.modsTone = r.ok ? 0 : 2;
                 mods_refresh();
                 refresh_game_rows();

@@ -99,11 +99,11 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
         show_tab(Tab::Overview);
         if (fsr_pc())  // which AMD FSR this PC gets, for the FSR card
             start_fsr_probe();
+        start_game_picker_if_needed();  // a nightly's first start: which games (game_picker_ui.cpp)
         if (app.s.updateCheck)
             start_update_check();
-        else if (app.iniFound && !app.s.updateAsked)
-            ask_update_check();  // the first start, once
-        start_game_picker_if_needed();  // a nightly's first start: which games (game_picker_ui.cpp)
+        else if (app.iniFound && !app.s.updateAsked && !app.pickerOpen)
+            ask_update_check();  // the first start, once (after the game picker, when it shows: close_game_picker)
         return 0;
     case kUpdateMessage:
         update_done(reinterpret_cast<UpdateResult*>(lParam));
