@@ -315,6 +315,20 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
             }
             return 0;
         }
+        // A click outside a mod's Details closes it (the panel stays); outside a panel closes the panel. Never the game
+        // picker (an answer is asked for), nor while an install runs.
+        if (!app.pickerOpen && !app.installing && !app.gamesInstalling) {
+            if (app.panel != PanelKind::None && app.modDetail >= 0 && !app.modDetailCard.contains(x, y)) {
+                close_mod_details();
+                return 0;
+            }
+            // (not Report an issue: what's typed there would go)
+            if (app.panel != PanelKind::None && app.panel != PanelKind::Report && app.modDetail < 0 &&
+                !app.panelCard.contains(x, y)) {
+                close_panel();
+                return 0;
+            }
+        }
         if (!h || h->id == kNone)  // nothing there, or something with a tip only
             return 0;
         app.focus = h->id;  // as Windows does: Return now presses it, if it's a button

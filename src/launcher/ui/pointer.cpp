@@ -26,6 +26,20 @@ namespace simqvfr::launcher::ui::win {
 
 // ---- Input -------------------------------------------------------------------------------------
 
+void clip_hits_since(size_t from, const Rect& clip) {
+    std::vector<Hit> kept(app.hits.begin(), app.hits.begin() + static_cast<std::ptrdiff_t>(std::min(from, app.hits.size())));
+    for (size_t i = from; i < app.hits.size(); ++i) {
+        Hit h = app.hits[i];
+        const float x0 = std::max(h.r.x, clip.x), y0 = std::max(h.r.y, clip.y);
+        const float x1 = std::min(h.r.right(), clip.right()), y1 = std::min(h.r.bottom(), clip.bottom());
+        if (x1 <= x0 || y1 <= y0)
+            continue;  // wholly outside what shows
+        h.r = {x0, y0, x1 - x0, y1 - y0};
+        kept.push_back(std::move(h));
+    }
+    app.hits = std::move(kept);
+}
+
 const Hit* hit_at(float x, float y) {
     for (auto it = app.hits.rbegin(); it != app.hits.rend(); ++it)
         if (it->id != kText && it->r.contains(x, y))

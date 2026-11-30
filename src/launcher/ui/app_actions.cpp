@@ -555,6 +555,19 @@ void start_launch();
 }  // namespace
 
 void launch() {
+    if (!game_available(games::launcher_game())) {  // a nightly with no game mod installed yet
+        Sheet s;
+        s.title = tr(L"No games yet");
+        s.text = tr(L"Sim-QVFR adds each game as a mod of its own, and none is installed. Choose the games you play: they "
+                    L"come into the rail, ready to launch.");
+        s.buttons = {tr(L"Not Now"), tr(L"Choose Games…")};
+        s.done = [](int button, const std::wstring&) {
+            if (button == 1)
+                open_game_picker();
+        };
+        open_sheet(std::move(s));
+        return;
+    }
     if (!app.iniFound) {
         app.status = Status::Error;
         app.error = tr(L"sim-qvfr.ini not found next to the launcher.");

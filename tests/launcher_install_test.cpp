@@ -753,6 +753,21 @@ int SIM_QVFR_TEST_MAIN() {
             check(select_found(rows) == 1 && row(L"scs")->ticked && !row(L"lmu")->ticked && !row(L"rf2")->ticked,
                   "picker: Select found games ticks the found ones it can install");
 
+            // A nightly's rail (game_has_installed_mod): only the games whose mod is installed, SCS's two with its one.
+            const std::set<std::wstring> four = {L"ace", L"acc", L"lmu", L"scs"};
+            check(game_has_installed_mod(L"ace", four) && game_has_installed_mod(L"acc", four) &&
+                      game_has_installed_mod(L"lmu", four) && game_has_installed_mod(L"ats", four) &&
+                      game_has_installed_mod(L"ets2", four) && !game_has_installed_mod(L"xplane", four) &&
+                      !game_has_installed_mod(L"rf2", four),
+                  "rail: ACE, ACC, LMU, ATS and ETS2 with those four mods; not X-Plane or rF2");
+            check(!game_has_installed_mod(L"lmu", {L"ace", L"acc", L"scs"}) && !game_has_installed_mod(L"ats", {L"lmu"}) &&
+                      !game_has_installed_mod(L"lmu", {}),
+                  "rail: a removed mod's games go (LMU without its mod; ATS without SCS's)");
+            // A community mod's game keeps its own path (games::mod_game, approved: pane_games.cpp game_available), and
+            // the set only ever holds first-party ids (installed_first_party_mods leaves "hello" out, checked above).
+            check(!game_has_installed_mod(L"demo", installed_first_party_mods(pmods.wstring())),
+                  "rail: a community mod in mods\\ brings no first-party game");
+
             // Remove (Settings > Mods): Sim-QVFR's own mod into mods\.backup, its games' settings kept, Go back brings it.
             fs::create_directories(pmods / "lmu");
             write_file((pmods / "lmu" / "mod.json").wstring(), R"({"id":"lmu","version":"1.0.0"})");

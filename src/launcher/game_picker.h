@@ -17,6 +17,10 @@ namespace simqvfr::launcher {
 // The game ids a first-party mod covers ("scs": ats and ets2; the others: their own id).
 std::vector<std::wstring> first_party_mod_games(const std::wstring& modId);
 
+// Whether game `gameId` (one of Sim-QVFR's own games) has its mod among `installed` (first-party mod ids): a nightly's
+// rail shows a game only then (SCS's mod brings ATS and ETS2).
+bool game_has_installed_mod(const std::wstring& gameId, const std::set<std::wstring>& installed);
+
 // The first-party mods in `modsFolder` (a folder named by a first-party id, with its mod.json).
 std::set<std::wstring> installed_first_party_mods(const std::wstring& modsFolder);
 

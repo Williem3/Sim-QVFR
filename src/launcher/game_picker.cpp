@@ -24,6 +24,14 @@ std::vector<std::wstring> first_party_mod_games(const std::wstring& modId) {
     return {modId};
 }
 
+bool game_has_installed_mod(const std::wstring& gameId, const std::set<std::wstring>& installed) {
+    for (const std::wstring& id : installed)
+        for (const std::wstring& g : first_party_mod_games(id))
+            if (_wcsicmp(g.c_str(), gameId.c_str()) == 0)
+                return true;
+    return false;
+}
+
 std::set<std::wstring> installed_first_party_mods(const std::wstring& modsFolder) {
     std::set<std::wstring> out;
     std::error_code ec;

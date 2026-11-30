@@ -658,10 +658,8 @@ void on_key(WPARAM key) {
         open_search();
         return;
     }
-    if (key == VK_ESCAPE && app.pickerOpen) {  // the game picker: Esc skips it (not while it installs)
-        close_game_picker(true);
+    if (key == VK_ESCAPE && app.pickerOpen)  // the game picker asks for an answer: Esc does nothing, as a click outside
         return;
-    }
     if (key == VK_ESCAPE && app.searchOpen) {
         close_search();
         return;

@@ -71,6 +71,16 @@ std::wstring core_version() {
 
 std::wstring launcher_mods_folder() { return mods_folder_path(); }
 
+std::set<std::wstring> installed_own_mods() {
+    if (!app.modsRead)
+        mods_refresh();
+    std::set<std::wstring> out;
+    for (const ModEntry& m : app.mods)
+        if (mod_api::first_party_mod(m.id) && m.error.empty() && !m.developer)
+            out.insert(m.id);
+    return out;
+}
+
 namespace {
 
 std::wstring short_hash(const std::string& sha) { return std::wstring(sha.begin(), sha.begin() + std::min<size_t>(12, sha.size())); }
@@ -232,8 +242,8 @@ void remove_mod(size_t i) {
         }
         Sheet s;
         s.title = trf(L"Remove {mod}?", {{L"mod", m.name}});
-        s.text = tr(L"Its files go to the mods folder’s backup: Settings > Mods, More games from Sim-QVFR can bring it "
-                    L"back, or install it again. Your settings for its games stay.");
+        s.text = tr(L"Its games leave the rail, and its files go to the mods folder’s backup: More games from Sim-QVFR "
+                    L"can bring it back, or install it again. Your settings for its games stay.");
         s.buttons = {tr(L"Cancel"), tr(L"Remove")};
         s.focus = 0;
         s.danger = true;
@@ -241,7 +251,7 @@ void remove_mod(size_t i) {
             if (button != 1)
                 return;
             const InstallResult r = remove_first_party_mod(mods_folder_path(), id, version);
-            app.modsMessage = r.ok ? tr(L"Removed. More games from Sim-QVFR can bring it back.") : r.error;
+            app.modsMessage = r.ok ? tr(L"Removed: its games left the rail. More games from Sim-QVFR can bring it back.") : r.error;
             app.modsTone = r.ok ? 0 : 2;
             mods_refresh();
             refresh_game_rows();  // More games lists it again
@@ -514,7 +524,7 @@ std::vector<PillSpec> row_pills(size_t i) {
 
 constexpr float kModRowH = 56;
 
-// One group of the list ("Built in", "Third-party"): its heading and caption, then its rows in a rounded card; each row
+// One group of the list ("Sim-QVFR's own", "Third-party"): its heading and caption, then its rows in a rounded card; each row
 // opens the mod's Details.
 void mod_group(Body& b, const std::wstring& title, const std::wstring& caption, const std::vector<size_t>& rows) {
     if (rows.empty())
@@ -582,11 +592,10 @@ Banner banner_of(const ModEntry& m, const ModStatus& st) {
                    L"only: it never runs while a game’s anti-cheat is active. Still a third-party mod in logs and "
                    L"reports.")};
     switch (st.offline.trust) {
-    case ModTrust::Official: return {0, tr(L"Official mod"), tr(L"Made and signed by Sim-QVFR. It runs in every launch.")};
+    case ModTrust::Official: return {0, tr(L"Sim-QVFR’s own mod, signed by Williem3"), tr(L"It runs in every launch.")};
     case ModTrust::FirstPartyUnsignedBuild:
-        return {3, tr(L"Built in, unsigned test build"),
-                tr(L"Comes with this test build of Sim-QVFR. This build isn’t signed, so the mod stays off while a game’s "
-                   L"anti-cheat is active.")};
+        return {3, tr(L"Sim-QVFR’s own mod, unsigned test build"),
+                tr(L"This build isn’t signed, so the mod stays off while a game’s anti-cheat is active.")};
     case ModTrust::Community:
         if (!st.facts.signatureTrusted)
             return {1, tr(L"Third-party mod, not signed"),
@@ -981,8 +990,11 @@ void mod_details_overlay() {
     const Rect body{card.x + pad, card.y + headerH, inner, h - headerH - footerH - 8};
     app.modDetailScrollMax = std::max(0.0f, contentH - body.h);
     app.modDetailScroll = std::clamp(app.modDetailScroll, 0.0f, app.modDetailScrollMax);
+    app.modDetailCard = card;
     cv.push_clip(body);
+    const size_t firstHit = app.hits.size();
     details_content(i, body.x, body.y - app.modDetailScroll, body.w, true);
+    clip_hits_since(firstHit, body);
     cv.pop_clip();
     // Footer: Remove Mod… leading; View Source and the main button trailing.
     const float fy = card.bottom() - footerH;
@@ -1222,6 +1234,7 @@ void mods_refresh() {
     app.modStatus.clear();
     for (const ModEntry& m : app.mods)
         app.modStatus.push_back(mod_status(m, app.ini, app.coreOfficial));
+    keep_selected_game_shown();  // a nightly's rail follows the installed mods: the selected one's mod may have gone
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
@@ -1734,7 +1747,7 @@ float settings_pane(float x, float y, float w, bool draw) {
         if (!first.sdk.empty())
             ownCaption += (ownCaption.empty() ? L"" : L" · ") + trf(L"SDK {version}", {{L"version", first.sdk}});
     }
-    mod_group(b, tr(L"Built in"), ownCaption, own);
+    mod_group(b, tr(L"Sim-QVFR’s own"), ownCaption, own);
     mod_group(b, tr(L"Third-party"), tr(L"Not made by Sim-QVFR"), others);
 #if defined(SIM_QVFR_NIGHTLY)
     more_games_group(b);  // Sim-QVFR's own mods not installed (game_picker_ui.cpp)

@@ -277,7 +277,7 @@ void games_work_done(GamesWork* raw) {
                 close_game_picker(false);
         } else {
             app.modsMessage = failed ? tr(L"A game couldn’t be installed: its row says why.")
-                                     : tr(L"Installed. It’s used from the next launch.");
+                                     : tr(L"Installed: its games are in the rail.");
             app.modsTone = failed ? 2 : 0;
             refresh_game_rows();
         }
@@ -306,6 +306,20 @@ void start_game_picker_if_needed() {
     app.focusOption = -1;
     read_games_index();
 #endif
+}
+
+void open_game_picker() {
+    if (app.pickerOpen || app.gamesInstalling)
+        return;
+    app.pickerOpen = true;
+    app.pickerScroll = 0;
+    app.focus = kPickerSkip;
+    app.focusOption = -1;
+    if (app.gamesIndex == 2)
+        refresh_game_rows();
+    else
+        read_games_index();
+    InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
 void close_game_picker(bool skipped) {
@@ -365,6 +379,7 @@ void game_picker_overlay() {
     app.pickerScrollMax = std::max(0.0f, listH - list.h);
     app.pickerScroll = std::clamp(app.pickerScroll, 0.0f, app.pickerScrollMax);
     cv.push_clip(list);
+    const size_t firstHit = app.hits.size();
     float ry = list.y - app.pickerScroll;
     if (app.gamesIndex == 0 || app.gamesIndex == 1) {
         const std::wstring text = tr(L"Reading the list of Sim-QVFR’s games…");
@@ -416,6 +431,7 @@ void game_picker_overlay() {
             }
         }
     }
+    clip_hits_since(firstHit, list);
     cv.pop_clip();
     // Footer: where games are changed later; Select found games leading; Skip for now and Install trailing.
     const float fy = card.bottom() - footerH;
@@ -490,7 +506,7 @@ bool game_picker_press(Ctl id, int) {
                 const InstallResult r = restore_mod_backup(launcher_mods_folder(), app.gameRows[i].entry.id, L"");
                 if (r.ok)
                     record_mod_update(app.ini, launcher_mods_folder(), app.gameRows[i].entry.id);
-                app.modsMessage = r.ok ? tr(L"Went back. It’s used from the next launch.") : r.error;
+                app.modsMessage = r.ok ? tr(L"Went back: its games are in the rail again.") : r.error;
                 app.modsTone = r.ok ? 0 : 2;
                 mods_refresh();
                 refresh_game_rows();

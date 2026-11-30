@@ -122,8 +122,11 @@ void panel_overlay() {
     app.panelBody = body;
     app.panelScrollMax = std::max(0.0f, contentH - body.h);
     app.panelScroll = std::clamp(app.panelScroll, 0.0f, app.panelScrollMax);
+    app.panelCard = card;
     cv.push_clip(body);
+    const size_t firstHit = app.hits.size();
     panel_content(app.panel, body.x, body.y - app.panelScroll, body.w, true);
+    clip_hits_since(firstHit, body);  // a row scrolled under the header never takes the close button's click
     cv.pop_clip();
     mod_details_overlay();  // over the Settings panel; only it answers while open
 }

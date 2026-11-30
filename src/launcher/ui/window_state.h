@@ -628,6 +628,8 @@ struct App {
     bool pickerOpen = false, gamesInstalling = false;
     InstallProgress gamesProgress;
     float pickerScroll = 0, pickerScrollMax = 0;
+    // Where the Settings-type panel and a mod's Details were last drawn: a click outside one closes it.
+    Rect panelCard, modDetailCard;
     bool modsChecked = false, modsBusy = false;
     int modDetail = -1;           // the mod whose Details are open over the Settings panel (pane_mods.cpp); -1 none
     bool modDetailTech = false;   // its Technical details shown
@@ -800,6 +802,12 @@ void turn_off_for(const Check& c);
 void refresh_installed();
 bool installed(const games::GameInfo& game);
 bool game_shown(const games::GameInfo& game);
+// Whether `game` can have a tab at all: a nightly's own game only while its mod is installed (pane_games.cpp).
+bool game_available(const games::GameInfo& game);
+// The selected game moved to the first one shown, when it isn't (its mod removed); after the mods list is read again.
+void keep_selected_game_shown();
+// Sim-QVFR's own mods installed, by id (pane_mods.cpp, from the mods list).
+std::set<std::wstring> installed_own_mods();
 int shown_game_count();
 const games::GameInfo& color_game();
 void load_color_edit();
@@ -866,12 +874,17 @@ void open_panel(PanelKind kind);
 void close_panel();
 void panel_overlay();
 void mod_details_overlay();
+// The hits pushed since `from` cut to `clip` (a scrolled list's visible part), those wholly outside it dropped, so a
+// row scrolled under a header or footer never takes a click meant for what is drawn there (pointer.cpp).
+void clip_hits_since(size_t from, const Rect& clip);
 // The nightly's first-start game picker (game_picker_ui.cpp): shown when [mods] picked isn't set and no first-party mod
 // is installed; over everything, only it answers while open.
 void start_game_picker_if_needed();
 void game_picker_overlay();
 bool game_picker_press(Ctl id, int option);
 void close_game_picker(bool skipped);
+// The picker opened again on request (Launch with no game yet): the same window, picked already set.
+void open_game_picker();
 // Settings > Mods' "More games from Sim-QVFR": the mods index read once a session (or again on Check for Updates), the
 // group drawn into the Settings panel.
 void read_games_index();
