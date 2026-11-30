@@ -34,7 +34,8 @@ if (-not $NgxSdk) { throw 'Pass -NgxSdk <folder>: Sim-QVFR''s mods are built wit
 $modSources = @{
     scs    = @{ Folder = 'scssoftware'; Paths = @('src/games/scssoftware/') }
     xplane = @{ Folder = 'xplane'; Paths = @('src/games/xplane/') }
-    ace    = @{ Folder = 'ace'; Paths = @('src/games/ace/', 'src/probe/focus_ngx.cpp') }
+    ace    = @{ Folder = 'ace'; Paths = @('src/games/ace/', 'src/probe/focus_ngx.cpp', 'src/probe/d3d11_capture.cpp',
+                                       'src/probe/d3d11_capture.h') }
     lmu    = @{ Folder = 'lmu'; Paths = @('src/games/lmu/') }
     rf2    = @{ Folder = 'rf2'; Paths = @('src/games/rf2/') }
     acc    = @{ Folder = 'acc'; Paths = @('src/games/acc/', 'src/quad/d3d11_view_resample.cpp', 'src/quad/d3d11_view_resample.h',
