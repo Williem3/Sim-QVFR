@@ -20,9 +20,12 @@
 # <release>-nightly (the release's numbers from -Version, else SIM_QVFR_RELEASE's; set by hand, no date: raise the
 # release for the next signed nightly, tools\publish-nightly.ps1 refuses one already tagged), the
 # launcher's update channel nightly (it looks only at sqvfr-nightly-*.zip, and stable launchers never at those), the
-# SCS games, X-Plane, ACE, LMU, rF2 and ACC their own mods (mods\scs\, mods\xplane\, mods\ace\, mods\lmu\, mods\rf2\,
-# mods\acc\), and the zip
-# dist\sqvfr-nightly-<release>.zip.
+# SCS games, X-Plane, ACE, LMU, rF2 and ACC their own mods, and the zip dist\sqvfr-nightly-<release>.zip: the core only
+# (no mods\, none in its SHA256.txt). Players pick their games from the mods index at the first start; each mod is
+# built, signed (with -Sign) and zipped on its own, dist\sqvfr-mod-<id>-<version>.zip, for its release.
+# -IncludeMods (local test packages only; publish-nightly.ps1 refuses it): mods\ in the package too, as before.
+# -TestBuild (local test packages only, never with -Sign): CMake SIM_QVFR_TEST_BUILD, so the launcher may take the
+# game picker's mods from a local stand-in ([mods] test_releases, src/launcher/mod_update.h) and says TEST BUILD.
 param([string]$Version = '',
       [string]$Commit = 'HEAD',
       [string]$OutputDirectory = '',
@@ -32,10 +35,14 @@ param([string]$Version = '',
       [string[]]$SkipTest = @(),  # test builds only: ctest names left out of the run (VERSION.txt says so)
       [switch]$Sign,
       [switch]$Nightly,
+      [switch]$IncludeMods,  # local test packages only: mods\ inside the nightly package too
+      [switch]$TestBuild,    # local test packages only: SIM_QVFR_TEST_BUILD (the game picker's local stand-in)
       [switch]$NoScan,  # local builds only: skips the Windows Defender scan before zipping
       [string]$CertificateThumbprint = '4683DA63C881A76D5A1E803751B481F621ADF9C1',  # Certum, until 2027-11-04
       [string]$TimestampUrl = 'http://time.certum.pl')
 $ErrorActionPreference = 'Stop'
+if ($IncludeMods -and -not $Nightly) { throw '-IncludeMods is for nightly test packages (-Nightly)' }
+if ($TestBuild -and $Sign) { throw '-TestBuild is never signed: a test package is for trying things on this PC' }
 
 # DLSS: the SDK checked before anything is built.
 if ($NgxSdk -and $NoDlss) { throw 'Pass -NgxSdk or -NoDlss, not both' }
@@ -195,6 +202,7 @@ try {
         $configure = @('-S', $src, '-B', (Join-Path $src 'build'), '-G', 'Ninja Multi-Config', "-DSIM_QVFR_VERSION=$Version ($short)",
                        '-DSIM_QVFR_LOCAL_DIR=', "-DSIM_QVFR_CHANNEL=$channel")  # nightly: every game its own mod DLL
         if ($NgxSdk) { $configure += "-DNGX_SDK_DIR=$NgxSdk" }
+        $configure += "-DSIM_QVFR_TEST_BUILD=$(if ($TestBuild) { 'ON' } else { 'OFF' })"
         $configure += "-DFFX_SDK_DIR=$FfxSdk"  # empty: no FSR (a local FFX_SDK_DIR never leaks in)
         Invoke-Native 'cmake configure' { cmake @configure } | Out-Null
         $build = Invoke-Native 'cmake build' { cmake --build (Join-Path $src 'build') --config Release }
@@ -346,10 +354,23 @@ try {
     }
     $dlssLine = if ($NgxSdk) { "DLSS: built with NVIDIA's DLSS SDK $dlssSdk, its nvngx_dlss.dll $dlssVersion included" } else { 'DLSS: not built in' }
     $versionText = "Sim-QVFR $Version`r`ncommit $hash`r`n$dlssLine"
-    if ($Nightly) { $versionText += "`r`nchannel: nightly (game mods: $(($firstPartyMods | Where-Object { $_ -like '*.dll' }) -join ', '))" }
+    if ($Nightly) {
+        $versionText += "`r`nchannel: nightly (game mods: $(($firstPartyMods | Where-Object { $_ -like '*.dll' }) -join ', '))"
+        $versionText += $(if ($IncludeMods) { "`r`nmods: in this package (a test package, -IncludeMods)" } else { "`r`nmods: none (core only; each from its own release)" })
+    }
+    if ($TestBuild) { $versionText += "`r`ntest build: the game picker may read a local stand-in ([mods] test_releases); never published" }
     if ($FfxSdk) { $versionText += "`r`nFSR (experiment): AMD's $($fsrVersions -join ', ') included" }
     if ($SkipTest) { $versionText += "`r`ntests skipped: $($SkipTest -join ', ')" }
     Set-Content -LiteralPath (Join-Path $stage 'VERSION.txt') -Value $versionText -Encoding ASCII
+    # The nightly's mods out of the package (core only) unless -IncludeMods: built, checked and signed above, then kept
+    # beside it for their own zips below. The package's SHA256.txt then lists no mods\.
+    $modsRoot = $stage
+    if ($Nightly -and -not $IncludeMods) {
+        $modsRoot = "$stage.mods"  # beside it (the same drive: a move), removed once the mods are zipped
+        New-Item -ItemType Directory -Force -Path $modsRoot | Out-Null
+        Move-Item -LiteralPath (Join-Path $stage 'mods') -Destination (Join-Path $modsRoot 'mods')
+        if (Test-Path -LiteralPath (Join-Path $stage 'mods')) { throw 'mods\ is still in the core-only package' }
+    }
     Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullName | ForEach-Object {
         $relative = $_.FullName.Substring($stage.Length).TrimStart('\', '/').Replace('\', '/')
         '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash, $relative
@@ -357,7 +378,7 @@ try {
     # Windows Defender's verdict on what ships and on the build the suite ran (this repository's
     # tools\defender_scan.ps1, whichever commit is packaged): a flagged file stops the package, false positive or not.
     $scanner = Join-Path $PSScriptRoot 'tools\defender_scan.ps1'
-    foreach ($scanned in $(if ($NoScan) { @() } else { @($stage, (Join-Path $work 'build\Release')) })) {
+    foreach ($scanned in $(if ($NoScan) { @() } else { @($stage, (Join-Path $work 'build\Release')) + @($modsRoot | Where-Object { $_ -ne $stage }) })) {
         & $scanner -Folder $scanned
         if ($LASTEXITCODE -ne 0) { throw "Windows Defender flagged a file under $scanned (defender_scan above)" }
     }
@@ -367,7 +388,7 @@ try {
     if ($Nightly) {
         $modIds = $firstPartyMods | ForEach-Object { ($_ -split '\\')[1] } | Sort-Object -Unique
         foreach ($id in $modIds) {
-            $modFolder = Join-Path $stage "mods\$id"
+            $modFolder = Join-Path $modsRoot "mods\$id"
             Get-ChildItem -LiteralPath $modFolder -Recurse -File | Where-Object { $_.Name -ne 'SHA256.txt' } |
                 Sort-Object FullName | ForEach-Object {
                     $relative = $_.FullName.Substring($modFolder.Length).TrimStart('\', '/').Replace('\', '/')
@@ -379,6 +400,7 @@ try {
             Remove-Item -LiteralPath (Join-Path $modFolder 'SHA256.txt')
             Write-Output "Mod archive:     $modArchive"
         }
+        if ($modsRoot -ne $stage) { Remove-Item -LiteralPath $modsRoot -Recurse -Force }
         # The mod SDK (sdk/README.md): sdk\ as committed, with the core's ABI headers in its include\.
         $sdkStage = Join-Path ([System.IO.Path]::GetTempPath()) "sqvfr-sdk-$Version"
         if (Test-Path -LiteralPath $sdkStage) { Remove-Item -LiteralPath $sdkStage -Recurse -Force }

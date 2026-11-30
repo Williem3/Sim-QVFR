@@ -29,9 +29,11 @@ param([string]$NgxSdk = '',
       [string]$OutputDirectory = '',
       [switch]$DryRun,
       [switch]$SignDryRun,
+      [switch]$IncludeMods,  # refused: a published nightly is core only (package.ps1 -IncludeMods is for test packages)
       [string]$CertificateThumbprint = '4683DA63C881A76D5A1E803751B481F621ADF9C1')
 $ErrorActionPreference = 'Stop'
 if ($SignDryRun -and -not $DryRun) { throw '-SignDryRun is for dry runs: a published nightly is always signed' }
+if ($IncludeMods) { throw '-IncludeMods is for local test packages only: a published nightly is core only, its mods released on their own' }
 # A dry run builds unsigned unless asked: it needs no SimplySign login. A real run always signs.
 $NoSign = $DryRun -and -not $SignDryRun
 if (-not $NgxSdk) { throw 'Pass -NgxSdk <folder>: a signed nightly ships with DLSS (package.ps1 explains the folder)' }
@@ -110,12 +112,20 @@ if (-not $stage) { throw "No sqvfr-nightly-* folder in $OutputDirectory" }
 $packaged = ((Get-Content -LiteralPath (Join-Path $stage.FullName 'VERSION.txt') -TotalCount 1) -replace '^Sim-QVFR\s+', '' -replace '\s*\(.*$', '').Trim()
 if ($packaged -ne $version) { throw "The package says $packaged, not $version" }
 
+if (Test-Path -LiteralPath (Join-Path $stage.FullName 'mods')) { throw 'The nightly package has mods\ in it: it must be core only' }
+# The mods from their own zips (sqvfr-mod-<id>-<version>.zip), unpacked to be checked: <modsRoot>\mods\<id>.
+$modsRoot = Join-Path $OutputDirectory 'mods-unpacked'
+foreach ($modZip in Get-ChildItem -LiteralPath $OutputDirectory -Filter 'sqvfr-mod-*.zip') {
+    if ($modZip.Name -notmatch '^sqvfr-mod-([a-z0-9]+)-(.+)\.zip$') { continue }
+    Expand-Archive -LiteralPath $modZip.FullName -DestinationPath (Join-Path $modsRoot "mods\$($Matches[1])")
+}
+
 # 3. Every binary of ours signed with Sim-QVFR's own certificate.
 $ours = @('sim-qvfr-launcher.exe', 'layer\sim-qvfr.dll') +
-        @(Get-ChildItem -LiteralPath (Join-Path $stage.FullName 'mods') -Recurse -Filter '*.dll' |
-          ForEach-Object { $_.FullName.Substring($stage.FullName.Length + 1) })
+        @(Get-ChildItem -LiteralPath (Join-Path $modsRoot 'mods') -Recurse -Filter '*.dll' |
+          ForEach-Object { $_.FullName.Substring($modsRoot.Length + 1) })
 $signatures = foreach ($rel in $ours) {
-    $s = Get-AuthenticodeSignature -LiteralPath (Join-Path $stage.FullName $rel)
+    $s = Get-AuthenticodeSignature -LiteralPath (Join-Path $(if ($rel -like 'mods\*') { $modsRoot } else { $stage.FullName }) $rel)
     $ok = $s.Status -eq 'Valid' -and $s.SignerCertificate -and $s.SignerCertificate.Thumbprint -eq $CertificateThumbprint
     if (-not $ok -and -not $NoSign) { throw "$rel isn't signed with Sim-QVFR's certificate ($($s.Status)): nothing is published" }
     [pscustomobject]@{ File = $rel; Signature = if ($ok) { 'signed' } else { "UNSIGNED ($($s.Status))" } }
@@ -177,7 +187,7 @@ $mainAssets = @(Asset (Join-Path $OutputDirectory "$($stage.Name).zip")) +
 $modReleased = @(Invoke-Git tag --list 'mod-*-v*' | ForEach-Object { $_.ToString().Trim() })
 $modUnchanged = @()
 $modReleases = foreach ($id in $modsChanged) {
-    $modVersion = (Get-Content -LiteralPath (Join-Path $stage.FullName "mods\$id\mod.json") -Raw | ConvertFrom-Json).version
+    $modVersion = (Get-Content -LiteralPath (Join-Path $modsRoot "mods\$id\mod.json") -Raw | ConvertFrom-Json).version
     if ($modReleased -contains "mod-$id-v$modVersion") { $modUnchanged += "$id $modVersion"; continue }
     $zip = Join-Path $OutputDirectory "sqvfr-mod-$id-$modVersion.zip"
     if (-not (Test-Path -LiteralPath $zip)) { throw "No $zip for the changed mod $id" }
@@ -192,7 +202,7 @@ if ($modReleases) {
     $index = Get-ModsIndex -Folder (Join-Path $OutputDirectory 'mods-index-github') -AllowMissing:$DryRun
     foreach ($m in $modReleases) {
         $id = $m.Tag -replace '^mod-([^-]+)-v.*$', '$1'
-        $modJson = Get-Content -LiteralPath (Join-Path $stage.FullName "mods\$id\mod.json") -Raw | ConvertFrom-Json
+        $modJson = Get-Content -LiteralPath (Join-Path $modsRoot "mods\$id\mod.json") -Raw | ConvertFrom-Json
         $indexChanges += Update-ModsIndex -Index $index -ModJson $modJson -Zip $m.Asset.Path -Version ([string]$modJson.version)
     }
     Save-ModsIndex -Index $index -Path $indexPath

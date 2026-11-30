@@ -166,7 +166,9 @@ if (-not $FromCI) {
     $coreVersion = ((Get-Content -LiteralPath (Join-Path $stage.FullName 'VERSION.txt') -TotalCount 1) -replace '^Sim-QVFR\s+', '').Trim()
     $zip = Join-Path $OutputDirectory "sqvfr-mod-$Mod-$version.zip"
     if (-not (Test-Path -LiteralPath $zip)) { throw "No ${zip}: the package didn't make this mod's zip" }
-    $modDir = Join-Path $stage.FullName "mods\$Mod"
+    $modDir = Join-Path $OutputDirectory "mod\$Mod"  # the mod's zip unpacked (the package is core only)
+    Expand-Archive -LiteralPath $zip -DestinationPath $modDir
+    Remove-Item -LiteralPath (Join-Path $modDir 'SHA256.txt') -ErrorAction SilentlyContinue
 } else {
     # 2 (-FromCI). GitHub's build of this commit (mod-build.yml), checked, then signed here.
     if (Test-Path -LiteralPath $OutputDirectory) { Remove-Item -LiteralPath $OutputDirectory -Recurse -Force }

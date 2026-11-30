@@ -15,15 +15,26 @@ if ($Mod -notmatch '^(scs|xplane|ace|lmu|rf2|acc)$') { throw "Not a first-party 
 if ($Commit -notmatch '^[0-9a-f]{40}$') { throw "Not a full commit hash: $Commit" }
 $stage = Get-ChildItem -LiteralPath $Dist -Directory -Filter 'sqvfr-nightly-*' | Select-Object -First 1
 if (-not $stage) { throw "No sqvfr-nightly-* folder in ${Dist}: the package made none" }
-$modJson = Get-Content -LiteralPath (Join-Path $stage.FullName "mods\$Mod\mod.json") -Raw | ConvertFrom-Json
+# The mod's own zip (the nightly package is core only): exactly one sqvfr-mod-<id>-<version>.zip, its mod.json read
+# from it.
+$zips = @(Get-ChildItem -LiteralPath $Dist -Filter "sqvfr-mod-$Mod-*.zip")
+if ($zips.Count -ne 1) { throw "Not one sqvfr-mod-$Mod-*.zip in ${Dist}: $($zips.Count)" }
+$zip = $zips[0].FullName
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$read = [IO.Compression.ZipFile]::OpenRead($zip)
+try {
+    $manifest = $read.Entries | Where-Object { $_.FullName -eq 'mod.json' } | Select-Object -First 1
+    if (-not $manifest) { throw "$zip has no mod.json" }
+    $reader = New-Object IO.StreamReader($manifest.Open())
+    $modJson = $reader.ReadToEnd() | ConvertFrom-Json
+    $reader.Dispose()
+} finally { $read.Dispose() }
 $version = [string]$modJson.version
-$zip = Join-Path $Dist "sqvfr-mod-$Mod-$version.zip"
-if (-not (Test-Path -LiteralPath $zip)) { throw "No $zip" }
+if ((Split-Path -Leaf $zip) -ne "sqvfr-mod-$Mod-$version.zip") { throw "$zip says version $version in its mod.json" }
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $name = "sqvfr-unsigned-mod-$Mod-$version"
 $kept = Join-Path $Out "$name.zip"
 Copy-Item -LiteralPath $zip -Destination $kept
-Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archive = [IO.Compression.ZipFile]::OpenRead($kept)
 try {
     $entry = $archive.Entries | Where-Object { $_.FullName -eq 'SHA256.txt' } | Select-Object -First 1
