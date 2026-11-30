@@ -174,6 +174,29 @@ std::map<std::wstring, std::string> parse_sha256_list(const std::string& text) {
 
 bool mod_path(const std::wstring& path) { return _wcsnicmp(path.c_str(), L"mods\\", 5) == 0; }
 
+std::vector<std::wstring> first_party_mod_files(const std::wstring& folderText) {
+    std::vector<std::wstring> out;
+    const fs::path mods = fs::path(folderText) / L"mods";
+    std::error_code ec;
+    for (fs::directory_iterator it(mods, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code e;
+        const std::wstring id = it->path().filename().wstring();
+        if (!it->is_directory(e) || it->is_symlink(e) || !mod_api::first_party_mod(id))
+            continue;
+        for (fs::recursive_directory_iterator f(it->path(), e), fend; !e && f != fend; f.increment(e)) {
+            std::error_code fe;
+            if (f->is_regular_file(fe) && !f->is_symlink(fe)) {
+                // Plain ASCII names only (Sim-QVFR's own files): a SHA256.txt line holds the path as bytes.
+                const std::wstring name = f->path().lexically_relative(mods).wstring();
+                if (!name.empty() && std::all_of(name.begin(), name.end(), [](wchar_t c) { return c >= 0x20 && c < 0x7f; }))
+                    out.push_back(L"mods\\" + name);
+            }
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 bool lists_mods(const std::map<std::wstring, std::string>& release) {
     for (const auto& [path, hash] : release)
         if (mod_path(path))
@@ -354,12 +377,22 @@ InstallResult install_staged(const std::wstring& folderText, const std::wstring&
             return r;
         }
     }
-    const std::vector<std::wstring> drop =
+    std::vector<std::wstring> drop =
         dropOld ? plan_drop(release, oldRelease,
                             [&](const std::wstring& path) {
                                 return fs::exists(folder / path, ec) ? lower(sha256_file((folder / path).c_str())) : std::string();
                             })
                 : std::vector<std::wstring>{};
+    // Going back to stable: Sim-QVFR's own mods as installed (a core-only nightly's list names none: each came from its
+    // own release) go into the backup too, every file of mods\<id>, and the backup's list gets their lines, so About's
+    // Go back (restore_backup) brings them back as they were. Community mods stay where they are.
+    std::vector<std::wstring> ownMods;
+    if (dropOld)
+        for (const std::wstring& path : first_party_mod_files(folder.wstring()))
+            if (std::find(drop.begin(), drop.end(), path) == drop.end()) {
+                drop.push_back(path);
+                ownMods.push_back(path);
+            }
 
     // 4. Old files into the backup, new ones in place; on a failure, everything back as it was.
     progress({tr(L"Installing"), 0});
@@ -423,6 +456,27 @@ InstallResult install_staged(const std::wstring& folderText, const std::wstring&
     }
     if (keepMods)
         fs::remove(listSource, ec);
+    if (!ownMods.empty()) {  // the mods moved into the backup on its list, as package.ps1 writes one
+        std::string lines;
+        for (const std::wstring& path : ownMods) {
+            std::string slashed;  // ASCII (first_party_mod_files), forward slashes
+            for (const wchar_t c : path)
+                slashed += c == L'\\' ? '/' : static_cast<char>(c);
+            lines += lower(sha256_file((backup / path).c_str())) + "  " + slashed + "\r\n";
+        }
+        std::string text;
+        read_file((backup / kHashList).wstring(), text);
+        if (!text.empty() && text.back() != '\n')
+            text += "\r\n";
+        write_file((backup / kHashList).wstring(), text + lines);
+        // Their folders, now empty, go too (stable starts with no trace of them; Go back makes them again).
+        for (const std::wstring& path : ownMods) {
+            const fs::path id = folder / fs::path(path).parent_path();
+            for (fs::path dir = id; dir != folder / L"mods" && dir.has_parent_path(); dir = dir.parent_path())
+                if (!fs::remove(dir, ec))  // only an empty folder is removed
+                    break;
+        }
+    }
     r.ok = true;
     return r;
 }

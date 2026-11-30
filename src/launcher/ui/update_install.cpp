@@ -205,10 +205,10 @@ void go_stable_found(UpdateResult* r) {
     s.width = 520;
     s.title = trf(L"Go back to Sim-QVFR {version} (stable)?", {{L"version", stable.tag}});
     s.text = trf(L"The launcher downloads the stable release from GitHub ({size} MB), checks it, installs it over this "
-                 L"nightly and restarts.\n\nSim-QVFR’s own game mods are removed: the stable release has its games "
-                 L"built in. Mods you added stay in the mods folder, but the stable release doesn’t load them.\n\nYour "
-                 L"settings, each game’s settings, profiles and logs stay. The nightly is kept in the update folder: "
-                 L"About’s Go back returns to it.",
+                 L"nightly and restarts.\n\nSim-QVFR’s own game mods go into the update folder with the nightly: the "
+                 L"stable release has its games built in. Mods you added from others stay in the mods folder, and the "
+                 L"stable release doesn’t load them.\n\nYour settings, each game’s settings, profiles and logs stay. "
+                 L"About’s Go back returns to the nightly, its game mods as they were.",
                  {{L"size", mb}});
     s.buttons = {tr(L"Cancel"), tr(L"Go Back to Stable")};
     s.focus = 0;

@@ -489,6 +489,51 @@ int SIM_QVFR_TEST_MAIN() {
                       !lists_mods(parse_sha256_list(listText)),
                   "back to stable: the nightly's mods still move into the backup");
         }
+
+        // A core-only nightly (its list names no mods: each came from its own release) going back to stable: Sim-QVFR's
+        // own mods as installed go into the backup and onto its list, so Go back brings them back; community mods stay.
+        {
+            const fs::path app4 = root / "app-core-only", stable4 = root / "staged-stable4";
+            put(app4 / "sim-qvfr-launcher.exe", "nightly launcher");
+            put(app4 / "layer/sim-qvfr.dll", "nightly layer");
+            put(app4 / "VERSION.txt", "Sim-QVFR 2.0.0-nightly");
+            list_of(app4, {"sim-qvfr-launcher.exe", "layer/sim-qvfr.dll", "VERSION.txt"});
+            put(app4 / "mods/lmu/sim-qvfr-lmu.dll", "lmu from its release");
+            put(app4 / "mods/lmu/mod.json", "{\"id\": \"lmu\"}");
+            put(app4 / "mods/scs/sim-qvfr-scs.dll", "scs from its release");
+            put(app4 / "mods/hello/hello.dll", "a community mod");
+            put(app4 / "mods/.backup/lmu-0.9.0/mod.json", "an older lmu");
+            check(first_party_mod_files(app4.wstring()) ==
+                      std::vector<std::wstring>{L"mods\\lmu\\mod.json", L"mods\\lmu\\sim-qvfr-lmu.dll", L"mods\\scs\\sim-qvfr-scs.dll"},
+                  "back to stable: Sim-QVFR's own mods' files found, not a community mod's or a backup's");
+            put(stable4 / "sim-qvfr-launcher.exe", "stable launcher");
+            put(stable4 / "layer/sim-qvfr.dll", "stable layer");
+            put(stable4 / "VERSION.txt", "Sim-QVFR 1.2.5-beta");
+            list_of(stable4, {"sim-qvfr-launcher.exe", "layer/sim-qvfr.dll", "VERSION.txt"});
+            const InstallResult toStable4 =
+                install_staged(app4.wstring(), stable4.wstring(), L"2.0.0-nightly", [](const InstallProgress&) {}, true);
+            const fs::path backup4 = app4 / "update" / "backup-2.0.0-nightly";
+            std::string listText4;
+            read_file((backup4 / "SHA256.txt").wstring(), listText4);
+            const auto backupList4 = parse_sha256_list(listText4);
+            check(toStable4.ok && fs::exists(backup4 / "mods/lmu/sim-qvfr-lmu.dll") &&
+                      fs::exists(backup4 / "mods/scs/sim-qvfr-scs.dll") && !fs::exists(app4 / "mods/lmu") &&
+                      !fs::exists(app4 / "mods/scs"),
+                  "back to stable: Sim-QVFR's own mods into the backup, their folders gone");
+            check(backupList4.count(L"mods\\lmu\\sim-qvfr-lmu.dll") &&
+                      backupList4.at(L"mods\\lmu\\sim-qvfr-lmu.dll") == hash_of(backup4 / "mods/lmu/sim-qvfr-lmu.dll"),
+                  "back to stable: the moved mods on the backup's SHA256.txt");
+            check(fs::exists(app4 / "mods/hello/hello.dll") && fs::exists(app4 / "mods/.backup/lmu-0.9.0/mod.json"),
+                  "back to stable: a community mod and the mods' own backups stay");
+            Backup nightly4;
+            check(find_backup(app4.wstring(), nightly4), "back to stable: the nightly is the backup");
+            const InstallResult again4 = restore_backup(app4.wstring(), nightly4, L"1.2.5-beta", [](const InstallProgress&) {});
+            std::string lmu4;
+            read_file((app4 / "mods/lmu/sim-qvfr-lmu.dll").wstring(), lmu4);
+            check(again4.ok && lmu4 == "lmu from its release" && fs::exists(app4 / "mods/scs/sim-qvfr-scs.dll") &&
+                      fs::exists(app4 / "mods/lmu/mod.json") && fs::exists(app4 / "mods/hello/hello.dll"),
+                  "back to stable, then Go back: the nightly's own mods back as they were, the community mod untouched");
+        }
     }
 
     // Sim-QVFR's own mods' updates (mod_update.h): their releases among the app's, a staged mod checked, Go back.

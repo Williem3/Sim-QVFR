@@ -31,6 +31,9 @@ std::map<std::wstring, std::string> parse_sha256_list(const std::string& text);
 
 // Whether `path` (relative, backslashes) lies under mods\.
 bool mod_path(const std::wstring& path);
+// Every file of Sim-QVFR's own mods installed in `folder` (mods\<id>\..., a first-party id, relative, backslashes): what
+// going back to stable moves into the backup with the nightly, so About's Go back brings them back.
+std::vector<std::wstring> first_party_mod_files(const std::wstring& folder);
 // Whether a release's SHA256.txt lists any file under mods\: an install of the mod line, whose mods an install or Go
 // back leaves alone.
 bool lists_mods(const std::map<std::wstring, std::string>& release);
