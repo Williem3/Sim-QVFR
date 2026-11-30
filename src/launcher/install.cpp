@@ -265,6 +265,39 @@ bool packaged_install(const std::wstring& folder) {
     return fs::exists(fs::path(folder) / L"VERSION.txt", ec) && fs::exists(fs::path(folder) / kHashList, ec);
 }
 
+bool sync_apps_version(const std::wstring& folder, const std::wstring& version, const wchar_t* key) {
+    const std::wstring shown = version.substr(0, version.find(L" ("));  // "2.0.0-nightly (abc1234)" -> "2.0.0-nightly"
+    if (shown.empty() || shown == L"dev" || folder.empty())
+        return false;
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &k) != ERROR_SUCCESS)
+        return false;  // not installed (a portable copy)
+    const auto read = [k](const wchar_t* name) {
+        wchar_t buffer[1024] = {};
+        DWORD size = sizeof(buffer) - sizeof(wchar_t), type = 0;
+        if (RegQueryValueExW(k, name, nullptr, &type, reinterpret_cast<BYTE*>(buffer), &size) != ERROR_SUCCESS ||
+            (type != REG_SZ && type != REG_EXPAND_SZ))
+            return std::wstring();
+        return std::wstring(buffer);
+    };
+    const auto bare = [](std::wstring path) {  // "C:\...\Sim-QVFR\" and "c:/.../sim-qvfr" name the same folder
+        std::replace(path.begin(), path.end(), L'/', L'\\');
+        while (path.size() > 3 && path.back() == L'\\')
+            path.pop_back();
+        return path;
+    };
+    const std::wstring location = bare(read(L"InstallLocation")), mine = bare(folder);
+    bool wrote = false;
+    if (!location.empty() &&
+        CompareStringOrdinal(location.c_str(), -1, mine.c_str(), -1, TRUE) == CSTR_EQUAL &&  // this install's entry
+        read(L"DisplayVersion") != shown) {
+        wrote = RegSetValueExW(k, L"DisplayVersion", 0, REG_SZ, reinterpret_cast<const BYTE*>(shown.c_str()),
+                               static_cast<DWORD>((shown.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+    }
+    RegCloseKey(k);
+    return wrote;
+}
+
 InstallResult install_release(const std::wstring& folderText, const std::string& url, const std::string& sha256,
                               unsigned long long size, const std::wstring& oldVersion,
                               const std::function<void(const InstallProgress&)>& progress, bool dropOld,

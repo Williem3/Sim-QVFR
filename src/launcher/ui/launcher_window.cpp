@@ -20,6 +20,7 @@
 #include "../session_history.h"
 #include "../install.h"
 #include "../../games/game.h"
+#include "launcher_version.h"
 #include "window_state.h"
 #include "card.h"
 
@@ -542,6 +543,12 @@ int run_window(HINSTANCE instance, int show) {
     read_language();  // before anything is drawn or measured
     clean_update_folder(std::filesystem::path(app.ini).parent_path().wstring());  // what an install left but its backup
     refresh_backup();                                                               // About's Go back
+    {  // updated or gone back in an installed copy: Settings > Apps shows the version now in place
+        const std::string built = SIM_QVFR_VERSION;
+        const std::wstring folder = std::filesystem::path(app.ini).parent_path().wstring();
+        if (packaged_install(folder))
+            sync_apps_version(folder, std::wstring(built.begin(), built.end()));
+    }
     if (app.iniFound) {
         // Per-game settings: a game without its own copy yet (the first start after the update, or a new game)
         // starts from the settings in use, so updating changes nothing until a game's settings are changed.

@@ -200,6 +200,25 @@ float game_panel(float x, float y, float w, bool draw) {
     }
     const games::GameInfo& game = games::launcher_game();
     const float inner = w - 2 * kPad;
+    if (!game_available(game)) {  // a nightly with no game mod installed: no game to show, only the way to choose them
+        const std::wstring title = tr(L"No game yet");
+        const std::wstring text = tr(L"Sim-QVFR adds each game as a mod of its own. Choose the games you play: they come "
+                                     L"into the rail, ready to launch.");
+        const std::wstring choose = tr(L"Choose Games");
+        const float titleH = cv.measure_height(title, kGameTitle, inner);
+        const float textH = cv.measure_height(text, t::kCallout, inner);
+        const float h = kPad + titleH + 10 + textH + 16 + t::kControlHeight + kPad;
+        if (draw) {
+            cv.text(title, kGameTitle, {x + kPad, y + kPad, inner, titleH + 2}, col(app.c->label), Align::Leading, false, true);
+            reader_text({x + kPad, y + kPad, inner, titleH}, title, 1);
+            const float ty = y + kPad + titleH + 10;
+            cv.text(text, t::kCallout, {x + kPad, ty, inner, textH + 2}, col(app.c->label_secondary), Align::Leading, false, true);
+            reader_text({x + kPad, ty, inner, textH}, text);
+            button(kLaunch, {x + kPad, ty + textH + 16, button_width(choose) + 24, t::kControlHeight}, choose, Btn::Primary,
+                   kIconPlus);
+        }
+        return h;
+    }
     // The header.
     const std::wstring name = game.name;
     const float nameH = cv.measure_height(name, kGameTitle, inner);

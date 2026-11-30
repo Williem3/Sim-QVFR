@@ -942,6 +942,43 @@ int SIM_QVFR_TEST_MAIN() {
               "community updates: a download from anywhere else is refused");
     }
 
+    // The Apps entry's version after a self-update or Go back (install.h sync_apps_version), on a key of the test's own
+    // (never the installer's real one).
+    {
+        const std::wstring key = L"Software\\Sim-QVFR-tests\\apps-entry-" + std::to_wstring(GetCurrentProcessId());
+        const auto value = [&key](const wchar_t* name) {
+            wchar_t buffer[512] = {};
+            DWORD size = sizeof(buffer);
+            return RegGetValueW(HKEY_CURRENT_USER, key.c_str(), name, RRF_RT_REG_SZ, nullptr, buffer, &size) == ERROR_SUCCESS
+                       ? std::wstring(buffer)
+                       : std::wstring();
+        };
+        const auto put_value = [&key](const wchar_t* name, const std::wstring& text) {
+            RegSetKeyValueW(HKEY_CURRENT_USER, key.c_str(), name, REG_SZ, text.c_str(),
+                            static_cast<DWORD>((text.size() + 1) * sizeof(wchar_t)));
+        };
+        const std::wstring app = L"C:\\Users\\someone\\AppData\\Local\\Programs\\Sim-QVFR";
+        check(!sync_apps_version(app, L"2.0.1-nightly (abc1234)", key.c_str()) && value(L"DisplayVersion").empty(),
+              "apps entry: no entry (a portable copy): nothing written, no key made");
+        put_value(L"InstallLocation", app + L"\\");
+        put_value(L"DisplayVersion", L"2.0.0-nightly");
+        check(sync_apps_version(app, L"2.0.1-nightly (abc1234)", key.c_str()) && value(L"DisplayVersion") == L"2.0.1-nightly",
+              "apps entry: an update in the installed folder shows its version, without the commit");
+        check(!sync_apps_version(app, L"2.0.1-nightly (abc1234)", key.c_str()), "apps entry: already shown: not written again");
+        check(sync_apps_version(L"c:/users/someone/appdata/local/programs/sim-qvfr/", L"1.2.4-beta (4aed39b)", key.c_str()) &&
+                  value(L"DisplayVersion") == L"1.2.4-beta",
+              "apps entry: Go back to stable shows the stable version (the same folder, however it is spelled)");
+        check(!sync_apps_version(L"E:\\Games\\sqvfr-portable", L"2.0.2-nightly (def5678)", key.c_str()) &&
+                  value(L"DisplayVersion") == L"1.2.4-beta",
+              "apps entry: a portable copy elsewhere leaves the installed copy's entry alone");
+        check(!sync_apps_version(L"C:\\Users\\someone\\AppData\\Local\\Programs\\Sim-QVFR-old", L"2.0.2-nightly", key.c_str()) &&
+                  value(L"DisplayVersion") == L"1.2.4-beta",
+              "apps entry: a folder that only starts like the installed one is another folder");
+        check(!sync_apps_version(app, L"dev", key.c_str()) && value(L"DisplayVersion") == L"1.2.4-beta",
+              "apps entry: a development build changes nothing");
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Sim-QVFR-tests");
+    }
+
     fs::remove_all(folder, ec);
     return test_result();
 }
