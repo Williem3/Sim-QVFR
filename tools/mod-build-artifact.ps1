@@ -14,7 +14,7 @@ $ErrorActionPreference = 'Stop'
 if ($Mod -notmatch '^(scs|xplane|ace|lmu|rf2|acc)$') { throw "Not a first-party mod: $Mod" }
 if ($Commit -notmatch '^[0-9a-f]{40}$') { throw "Not a full commit hash: $Commit" }
 $stage = Get-ChildItem -LiteralPath $Dist -Directory -Filter 'sqvfr-nightly-*' | Select-Object -First 1
-if (-not $stage) { throw "No sqvfr-nightly-* folder in $Dist: the package made none" }
+if (-not $stage) { throw "No sqvfr-nightly-* folder in ${Dist}: the package made none" }
 $modJson = Get-Content -LiteralPath (Join-Path $stage.FullName "mods\$Mod\mod.json") -Raw | ConvertFrom-Json
 $version = [string]$modJson.version
 $zip = Join-Path $Dist "sqvfr-mod-$Mod-$version.zip"
