@@ -31,7 +31,8 @@ struct Feature;
 // colour in, NGX's own exposure, motion vectors at the render size. `preset`: NGX's render preset number for whichever
 // mode (0: its default). Null with NGX's result in `result`.
 Feature* create(ID3D11DeviceContext* context, unsigned renderWidth, unsigned renderHeight, unsigned outputWidth,
-                unsigned outputHeight, bool depthInverted, int preset, unsigned& result);
+                unsigned outputHeight, bool depthInverted, int preset, unsigned& result,
+                bool hdr = true);  // false: an image already in 0..1 (no HDR flag, no auto exposure)
 void release(Feature* feature);
 // The nvngx_dlss.dll NGX loaded into this process (its full path), empty while none is.
 std::wstring loaded_dll();

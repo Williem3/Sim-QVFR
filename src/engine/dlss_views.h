@@ -67,6 +67,9 @@ struct DlssRun {
     // 0x1002), where NGX can't run, FSR whatever `upscaler` says.
     int upscaler = 0;
     bool fsrWhereNoDlss = false;
+    // The views' colour already in 0..1, not linear HDR (the SCS games: their TAA's compressed image, games/scssoftware/
+    // dlss_chain.h game_compress): NGX's features made without the HDR flag and auto exposure; no lights' glow.
+    bool ldrInput = false;
     std::wstring fsrFolder;  // AMD's two DLLs' folder, looked in first (empty: beside the layer, then the game's exe)
     int fsrProvider = 0;     // 0 the newest AMD's runtime offers on this GPU, 3 the newest FSR 3.x (fsr::Provider)
     // With the depth copied before the transparents (dlss_depth_copy_list): every ~2 s, one eye's copy compared with the

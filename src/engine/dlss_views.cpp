@@ -566,7 +566,7 @@ bool ensure(ID3D11DeviceContext* context, Slot& s, int index, unsigned w, unsign
         ok = make(s.depthBefore, w, h, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE) &&
              SUCCEEDED(d.device->CreateShaderResourceView(s.depthBefore.Get(), nullptr, &s.depthBeforeSrv));
     if (ok && !amd)
-        s.feature = ngx::create(context, w, h, ow, oh, inverted, preset, result);
+        s.feature = ngx::create(context, w, h, ow, oh, inverted, preset, result, !d.cfg.ldrInput);
     QueryPerformanceCounter(&t1);
     QueryPerformanceFrequency(&freq);
     if (amd ? ok : s.feature != nullptr)  // what a live change's stutter is made of: each view's feature made again
@@ -576,7 +576,7 @@ bool ensure(ID3D11DeviceContext* context, Slot& s, int index, unsigned w, unsign
     int madeWith = preset;  // the preset the feature was made with
     if (!amd && !s.feature && ok && preset != 0) {  // a DLL without that preset: NGX's default for the mode instead
         unsigned again = 0;
-        s.feature = ngx::create(context, w, h, ow, oh, inverted, 0, again);
+        s.feature = ngx::create(context, w, h, ow, oh, inverted, 0, again, !d.cfg.ldrInput);
         if (s.feature) {
             say("view %d: NGX refused preset %s (NGX 0x%08x): made with its default for the mode instead", index,
                 dlss::preset_name(preset), result);
@@ -798,7 +798,7 @@ void check_vectors(ID3D11DeviceContext* context, Slot& s, int index, bool car, b
 // as it is).
 bool keep_highlights(ID3D11DeviceContext* context, Slot& s, ID3D11Resource* resolved, DXGI_FORMAT format, unsigned x,
                      unsigned y, unsigned w, unsigned h, unsigned ow, unsigned oh) {
-    if (d.cfg.lightGlow != kLightGlowBrightLights || !s.output || d.cfg.highlightStrength <= 0)
+    if (d.cfg.lightGlow != kLightGlowBrightLights || !s.output || d.cfg.highlightStrength <= 0 || d.cfg.ldrInput)
         return false;
     if (!d.highlights && !d.highlightsRefused) {  // its first use this session
         const auto code = compile(kHighlightShader, "ps", "ps_5_0", nullptr);
@@ -1025,7 +1025,8 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
         e.jitterX = jx;
         e.jitterY = jy;
         e.reset = !history;
-        e.exposureScale = static_cast<float>(dlss_light_glow_scale(d.cfg.lightGlow, d.cfg.glowScaleLow, d.cfg.glowScaleHigh));
+        e.exposureScale = d.cfg.ldrInput ? 1.0f  // colour in 0..1: no exposure of NGX's to scale
+                                         : static_cast<float>(dlss_light_glow_scale(d.cfg.lightGlow, d.cfg.glowScaleLow, d.cfg.glowScaleHigh));
         done = ngx::evaluate(context, s.feature, e, result);
         if (done && e.exposureScale != 1) {
             ++d.glowViews;

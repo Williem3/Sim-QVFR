@@ -121,7 +121,7 @@ bool start(ID3D11Device* device, const wchar_t* dllFolder, const wchar_t* dataFo
 }
 
 Feature* create(ID3D11DeviceContext* context, unsigned renderWidth, unsigned renderHeight, unsigned outputWidth,
-                unsigned outputHeight, bool depthInverted, int preset, unsigned& result) {
+                unsigned outputHeight, bool depthInverted, int preset, unsigned& result, bool hdr) {
     result = static_cast<unsigned>(NVSDK_NGX_Result_Fail);
     if (!started || !params || !renderWidth || !renderHeight || renderWidth > outputWidth || renderHeight > outputHeight)
         return nullptr;
@@ -143,8 +143,8 @@ Feature* create(ID3D11DeviceContext* context, unsigned renderWidth, unsigned ren
                                    : ratio >= 0.54 ? NVSDK_NGX_PerfQuality_Value_Balanced
                                    : ratio >= 0.42 ? NVSDK_NGX_PerfQuality_Value_MaxPerf
                                                    : NVSDK_NGX_PerfQuality_Value_UltraPerformance;
-    c.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
-                             NVSDK_NGX_DLSS_Feature_Flags_AutoExposure |
+    c.InFeatureCreateFlags = (hdr ? NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure : 0) |
+                             NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
                              (depthInverted ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0);
     for (const char* hint : {NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality,
                              NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced,
@@ -226,7 +226,7 @@ bool start(ID3D11Device*, const wchar_t*, const wchar_t*, std::string& why) {
     why = "this build has no NGX SDK (CMake: NGX_SDK_DIR)";
     return false;
 }
-Feature* create(ID3D11DeviceContext*, unsigned, unsigned, unsigned, unsigned, bool, int, unsigned& result) {
+Feature* create(ID3D11DeviceContext*, unsigned, unsigned, unsigned, unsigned, bool, int, unsigned& result, bool) {
     result = 0;
     return nullptr;
 }

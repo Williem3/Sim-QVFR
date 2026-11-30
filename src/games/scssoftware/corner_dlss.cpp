@@ -1251,6 +1251,8 @@ void corner_dlss_configure(const CornerDlss& c) {
     run.textureSharpening = 0;                   // the pixel shaders' twins are LMU's
     run.depthReversed = true;                    // the game's depth: 1 near, 0 far
     run.fsrWhereNoDlss = true;
+    run.ldrInput = true;                         // the TAA's compressed image (0..1): no HDR flag, no auto exposure
+    run.lightGlow = 0;                           // (an HDR exposure scale: not for that image)
     simqvfr::dlss_set_matrices(&engine_matrices);
     simqvfr::dlss_start(run);
     configured.store(true, std::memory_order_release);
@@ -1273,7 +1275,8 @@ void corner_dlss_live(bool on, int eyePreset, int focusPreset, int upscaler, int
     l.eyePreset = eyePreset;
     l.textureSharpening = 0;
     l.upscaler = upscaler;
-    l.lightGlow = lightGlow;
+    l.lightGlow = 0;  // (the image DLSS takes is in 0..1: no exposure scale)
+    (void)lightGlow;
     xs.live = l;
     xs.livePending = true;
 }
