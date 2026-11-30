@@ -355,6 +355,13 @@ int SIM_QVFR_TEST_MAIN() {
         check(close_to(hs.budgetMs, 11.111, 0.01) && hs.cpuThreadOnPath && hs.bound == OsdBound::Cpu &&
                   close_to(hs.cpuFrameMs, 0.55 * 22.222, 0.01) && hs.cpuHeadroom < 0,
               "half rate with a thread needing more than a budget per frame: CPU bound, its time counted, over");
+        // The same half rate with the GPU at 90% (20 ms a frame, past the thread's 12.2): the GPU makes the frames
+        // late, not the thread; under gpuFull's 95%, so pacing, never CPU.
+        OsdInput halfGpu = half;
+        halfGpu.gpuBusyPercent = 90;
+        const OsdSummary hg = osd_summary(halfGpu);
+        check(hg.cpuThreadOnPath && hg.bound != OsdBound::Cpu && hg.bound == OsdBound::Pacing,
+              "half rate with the GPU slower than the thread (90% busy, thread 55%): not CPU bound");
         // The same half rate with every thread well within a budget: the runtime's own half rate, pacing.
         OsdInput halfPaced = half;
         halfPaced.cpuBusiestPercent = 30;

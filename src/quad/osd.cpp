@@ -231,7 +231,11 @@ OsdSummary osd_summary(const OsdInput& in) {
     const bool over = s.frameMs > 1.05 * s.budgetMs;
     if (in.gpuBusyPercent >= 0 && (s.waitMs >= 0 || in.cpuBusiestPercent >= 0)) {
         const bool gpuFull = in.gpuBusyPercent >= 95;
-        const bool threadOver = over && s.cpuThreadOnPath && s.cpuThreadMs > s.budgetMs;
+        // At half rate the late frame is the thread's only when the GPU is not the slower of the two: the GPU's time
+        // per frame (its busy share of the frame) also past a budget, and longer than the thread's, makes the GPU
+        // the one the runtime waits for, even below gpuFull's 95% (a half-rate frame leaves the GPU idle part of it).
+        const double gpuFrameMs = in.gpuBusyPercent / 100 * s.frameMs;
+        const bool threadOver = over && s.cpuThreadOnPath && s.cpuThreadMs > s.budgetMs && s.cpuThreadMs > gpuFrameMs;
         const bool cpuFull = (in.cpuBusiestPercent >= 95 && s.cpuThreadOnPath) || threadOver ||
                              (over && s.waitMs >= 0 && s.waitMs < kHeldMs && !gpuFull);
         // Held in xrWaitFrame and still past the budget, even by a little: something below ACE (the runtime,
