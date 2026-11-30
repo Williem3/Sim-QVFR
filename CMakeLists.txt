@@ -1311,5 +1311,13 @@ foreach(_test IN LISTS _tests)
       TIMEOUT 120)
   endif()
 endforeach()
+# Tests that measure the machine's own timing run alone (ctest waits for the others, then starts nothing beside them).
+# Side by side with the suite, which keeps every logical processor busy, they measure the contention instead:
+# - load_test's live check compares the CPU sampler's share for a spinning thread with what the thread counted itself;
+#   on a saturated machine the two drift apart by 6-9 points (78 vs 85%, 70 vs 79%), past its 5-point tolerance.
+# - turbo_test's frame loop checks the game's xrWaitFrame returns within 3 ms instead of blocking for an 8 ms display
+#   slot; the call takes only a mutex, but a descheduled game thread misses that budget.
+# Both passed every time alone. Run serially, they keep their tolerances and still prove the same things.
+set_tests_properties(load_test turbo_test PROPERTIES RUN_SERIAL TRUE)
 add_test(NAME test_scratch COMMAND ${CMAKE_COMMAND} -E make_directory ${_scratch_folders})
 set_tests_properties(test_scratch PROPERTIES FIXTURES_SETUP test_scratch)
