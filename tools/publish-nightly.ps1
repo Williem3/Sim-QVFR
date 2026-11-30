@@ -7,7 +7,8 @@
 # 1. Refuses a dirty working tree; builds the commit of the local feature/mod-manager (which must be on GitHub to be
 #    published), from clean checkouts (package.ps1).
 # 2. The stable configuration of the same commit is built and its tests run (package.ps1, output thrown away), then the
-#    nightly package itself: version <release>-nightly.<yyyyMMdd>[.<n>] (n: the day's second nightly and on), every
+#    nightly package itself: version <release>-nightly (SIM_QVFR_RELEASE's numbers in CMakeLists.txt, set by hand, no
+#    date; refused when its tag v<release>-nightly exists already, here or on GitHub: raise the release first), every
 #    test, Windows Defender's scan, the launcher, the layer and every mod DLL signed (package.ps1 -Sign: SimplySign
 #    Desktop logged in), the package, the SDK zip and one zip per mod with their SHA256 lists.
 # 3. Each signature checked: valid and Sim-QVFR's own certificate (the pinned thumbprint).
@@ -69,11 +70,21 @@ if (-not $onGitHub) {
     Write-Warning "$short isn't on GitHub's $Branch yet: a real run would refuse until it is pushed"
 }
 
-# The last signed nightly (tags v<release>-nightly.<date>[.<n>]) and today's count.
-$tags = @(Invoke-Git tag --list 'v*-nightly.*' --sort=-version:refname | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ })
-$day = [DateTime]::UtcNow.ToString('yyyyMMdd')
-$today = @($tags | Where-Object { $_ -match "-nightly\.$day(\.\d+)?$" })
-$count = $today.Count + 1
+# This nightly's version, set by hand: SIM_QVFR_RELEASE's numbers + "-nightly" (package.ps1 -Nightly makes the same).
+# Each signed nightly has its own: one already tagged here or on GitHub is refused.
+$cmake = (Invoke-Git show "${commit}:CMakeLists.txt") -join "`n"
+if ($cmake -notmatch 'set\(SIM_QVFR_RELEASE "([0-9]+(\.[0-9]+)*)[^"]*"\)') { throw "No SIM_QVFR_RELEASE numbers in $short's CMakeLists.txt" }
+$version = "$($Matches[1])-nightly"
+$tag = "v$version"
+$localTag = @(Invoke-Git tag --list $tag | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ })
+$remoteTag = @(Invoke-Git ls-remote --tags origin "refs/tags/$tag" | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ })
+if ($localTag -or $remoteTag) {
+    throw ("$tag is released already$(if ($remoteTag) { ' (on GitHub)' } else { ' (a local tag)' }): raise SIM_QVFR_RELEASE in " +
+           "CMakeLists.txt (2.0.0 -> 2.0.1), commit and push, then publish again")
+}
+
+# The last signed nightly (tags v<release>-nightly, and the older dated v<release>-nightly.<date>[.<n>]).
+$tags = @(Invoke-Git tag --list 'v*-nightly*' --sort=-version:refname | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ })
 $lastTag = if ($tags.Count) { $tags[0] } else { '' }
 
 # 2. The stable configuration, then the nightly package (signed).
@@ -86,17 +97,17 @@ $stableOut = Join-Path ([IO.Path]::GetTempPath()) "sqvfr-publish-stable-check-$s
 if ($LASTEXITCODE -ne 0) { throw 'The stable configuration failed to build or test: nothing is published' }
 Remove-Item -LiteralPath $stableOut -Recurse -Force -ErrorAction SilentlyContinue
 
-Write-Host "== Nightly package of $short (number $count of $day)"
+Write-Host "== Nightly package of $short ($version)"
 if (Test-Path -LiteralPath $OutputDirectory) { Remove-Item -LiteralPath $OutputDirectory -Recurse -Force }
-$nightlyArgs = $common + @('-Nightly', '-NightlyCount', $count, '-OutputDirectory', $OutputDirectory)
+$nightlyArgs = $common + @('-Nightly', '-OutputDirectory', $OutputDirectory)
 if (-not $NoSign) { $nightlyArgs += '-Sign' }
 & powershell -ExecutionPolicy Bypass -File $package @nightlyArgs
 if ($LASTEXITCODE -ne 0) { throw 'The nightly package failed (build, tests, scan or signing): nothing is published' }
 
 $stage = Get-ChildItem -LiteralPath $OutputDirectory -Directory -Filter 'sqvfr-nightly-*' | Select-Object -First 1
 if (-not $stage) { throw "No sqvfr-nightly-* folder in $OutputDirectory" }
-$version = ((Get-Content -LiteralPath (Join-Path $stage.FullName 'VERSION.txt') -TotalCount 1) -replace '^Sim-QVFR\s+', '').Trim()
-$tag = "v$version"
+$packaged = ((Get-Content -LiteralPath (Join-Path $stage.FullName 'VERSION.txt') -TotalCount 1) -replace '^Sim-QVFR\s+', '' -replace '\s*\(.*$', '').Trim()
+if ($packaged -ne $version) { throw "The package says $packaged, not $version" }
 
 # 3. Every binary of ours signed with Sim-QVFR's own certificate.
 $ours = @('sim-qvfr-launcher.exe', 'layer\sim-qvfr.dll') +
@@ -128,9 +139,11 @@ $log = @(Invoke-Git log --no-merges --format='- %s (%h)' $logRange)
 $modSources = @{
     scs    = @('src/games/scssoftware/')
     xplane = @('src/games/xplane/')
-    ace    = @('src/games/ace/', 'src/probe/focus_ngx.cpp')
+    ace    = @('src/games/ace/', 'src/probe/focus_ngx.cpp', 'src/probe/d3d11_capture.cpp', 'src/probe/d3d11_capture.h')
     lmu    = @('src/games/lmu/')
     rf2    = @('src/games/rf2/')
+    acc    = @('src/games/acc/', 'src/quad/d3d11_view_resample.cpp', 'src/quad/d3d11_view_resample.h',
+               'src/probe/d3d11_capture.cpp', 'src/probe/d3d11_capture.h', 'src/games/multi_view.cpp', 'src/games/multi_view.h')
 }
 $shared = @('src/mod_api/', 'src/engine/')  # what every mod links or is built against
 $changed = @(Invoke-Git diff --name-only $(if ($lastTag) { $range } else { "$commit~1..$commit" }) |

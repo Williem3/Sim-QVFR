@@ -17,11 +17,12 @@
 # amd_fidelityfx_upscaler_dx12.dll from its bin\ beside the layer (AMD's signatures kept), AMD's licence
 # (Kits\FidelityFX\docs\license.md) in licenses\. Optional: without it the layer has no FSR.
 # -Nightly packages the nightly line (docs/architecture/mod-manager-plan.md "Nightly channel"): the version becomes
-# <release>-nightly.<yyyyMMdd> (the release from -Version, else SIM_QVFR_RELEASE's numbers; the date in UTC), the
+# <release>-nightly (the release's numbers from -Version, else SIM_QVFR_RELEASE's; set by hand, no date: raise the
+# release for the next signed nightly, tools\publish-nightly.ps1 refuses one already tagged), the
 # launcher's update channel nightly (it looks only at sqvfr-nightly-*.zip, and stable launchers never at those), the
 # SCS games, X-Plane, ACE, LMU, rF2 and ACC their own mods (mods\scs\, mods\xplane\, mods\ace\, mods\lmu\, mods\rf2\,
 # mods\acc\), and the zip
-# dist\sqvfr-nightly-<release>.<yyyyMMdd>.zip.
+# dist\sqvfr-nightly-<release>.zip.
 param([string]$Version = '',
       [string]$Commit = 'HEAD',
       [string]$OutputDirectory = '',
@@ -31,7 +32,6 @@ param([string]$Version = '',
       [string[]]$SkipTest = @(),  # test builds only: ctest names left out of the run (VERSION.txt says so)
       [switch]$Sign,
       [switch]$Nightly,
-      [int]$NightlyCount = 1,  # a nightly's number that day: 2 and up add ".<n>" after the date (1.3.0-nightly.20261124.2)
       [switch]$NoScan,  # local builds only: skips the Windows Defender scan before zipping
       [string]$CertificateThumbprint = '4683DA63C881A76D5A1E803751B481F621ADF9C1',  # Certum, until 2027-11-04
       [string]$TimestampUrl = 'http://time.certum.pl')
@@ -150,14 +150,12 @@ if (-not $Version) {
 }
 if ($Version -notmatch '^[0-9A-Za-z.\-]+$') { throw "Version '$Version' may only hold letters, digits, dots and dashes" }
 if ($Nightly) {
-    # The release's numbers ("1.3.0-beta" -> "1.3.0"), then the day: "1.3.0-nightly.20261124".
+    # The release's numbers ("2.0.0-beta" -> "2.0.0"), set by hand: "2.0.0-nightly", no date. The next nightly raises
+    # them (2.0.1-nightly), which the launcher's compare_versions orders after this one.
     if ($Version -notmatch '^([0-9]+(\.[0-9]+)*)') { throw "Version '$Version' has no release numbers for a nightly" }
     $release = $Matches[1]
-    $day = [DateTime]::UtcNow.ToString('yyyyMMdd')
-    if ($NightlyCount -lt 1 -or $NightlyCount -gt 99) { throw "-NightlyCount must be 1 to 99" }
-    if ($NightlyCount -gt 1) { $day += ".$NightlyCount" }  # the same day's second nightly sorts after its first
-    $Version = "$release-nightly.$day"
-    $name = "sqvfr-nightly-$release.$day"  # never sim-qvfr-*: launchers out there take those as stable updates
+    $Version = "$release-nightly"
+    $name = "sqvfr-nightly-$release"  # never sim-qvfr-*: launchers out there take those as stable updates
     $channel = 'nightly'
 } else {
     $name = "sim-qvfr-$Version"

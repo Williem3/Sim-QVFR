@@ -19,7 +19,7 @@ set(SIM_QVFR_PCH <algorithm> <atomic> <cmath> <cstdint> <cstdio> <cstring> <file
   <windows.h>)
 
 # The release this code is headed for: the About pane names it, and package.ps1 uses it when -Version is left out.
-set(SIM_QVFR_RELEASE "1.2.4-beta")
+set(SIM_QVFR_RELEASE "2.0.0")
 set(SIM_QVFR_VERSION "dev" CACHE STRING "Version shown by the launcher (package.ps1 sets it)")
 # The release channel (docs/architecture/mod-manager-plan.md "Nightly channel"): stable, or nightly (package.ps1 -Nightly).
 # A nightly launcher's update check looks only at sqvfr-nightly-*.zip packages, a stable one only at sim-qvfr-*.zip.

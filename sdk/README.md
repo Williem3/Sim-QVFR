@@ -32,8 +32,8 @@ In the Sim-QVFR repository the headers are in `src/mod_api/` and `third_party/op
 
 ## 1. Install a nightly and get the SDK
 
-1. From Sim-QVFR's GitHub releases, take the newest **nightly** (`sqvfr-nightly-<version>.zip`, a pre-release tagged
-   `v<version>-nightly.<date>`) and unzip it to a folder of its own. Keep any stable Sim-QVFR you have elsewhere: a
+1. From Sim-QVFR's GitHub releases, take the newest **nightly** (`sqvfr-nightly-<release>.zip`, a pre-release tagged
+   `v<release>-nightly`, such as `v2.0.0-nightly`) and unzip it to a folder of its own. Keep any stable Sim-QVFR you have elsewhere: a
    nightly never touches it, and its launcher's **Settings > Release channel** goes back to stable when you're done.
    (The `nightly-unsigned` pre-release is an automatic build of the newest commit: fine for trying things, but its files
    aren't signed and it has no DLSS.)

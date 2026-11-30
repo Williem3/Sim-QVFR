@@ -34,8 +34,8 @@ std::vector<int> numbers(const std::wstring& version) {
         else
             break;
     }
-    // A nightly ("1.3.0-nightly.20261124"): its date as one more number. Only right after the numbers, so "-beta" and
-    // the commit in brackets still end them.
+    // An older dated nightly ("1.3.0-nightly.20261124"; now "2.0.0-nightly", numbered by hand): its date as one more
+    // number. Only right after the numbers, so "-beta" and the commit in brackets still end them.
     static constexpr wchar_t kNightly[] = L"-nightly.";
     constexpr size_t kNightlyLength = std::size(kNightly) - 1;
     if (!out.empty() && version.compare(i, kNightlyLength, kNightly) == 0) {

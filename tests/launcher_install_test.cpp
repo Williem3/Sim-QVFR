@@ -55,6 +55,11 @@ int SIM_QVFR_TEST_MAIN() {
                   compare_versions(L"v1.4.0-nightly.20261101", L"1.3.0-nightly.20261124") > 0 &&
                   compare_versions(L"v1.3.0-beta", L"1.3.0") == 0 && compare_versions(L"1.3.0 (abc)-nightly.5", L"1.3.0") == 0,
               "update: a nightly's date counts after the release's numbers; only right after them");
+        check(compare_versions(L"v2.0.1-nightly", L"2.0.0-nightly (abc1234)") > 0 &&
+                  compare_versions(L"v2.0.0-nightly", L"2.0.0-nightly (abc1234)") == 0 &&
+                  compare_versions(L"v2.0.0-nightly", L"1.2.4-nightly.20261129 (abc1234)") > 0 &&
+                  compare_versions(L"v2.0.0-nightly", L"2.0.1-nightly") < 0,
+              "update: nightlies numbered by hand: 2.0.1-nightly after 2.0.0-nightly, which is after the dated ones");
         check(channel_named("nightly") == Channel::Nightly && channel_named("Nightly") == Channel::Nightly &&
                   channel_named("stable") == Channel::Stable && channel_named("") == Channel::Stable &&
                   channel_named(nullptr) == Channel::Stable,

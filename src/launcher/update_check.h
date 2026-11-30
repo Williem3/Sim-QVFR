@@ -43,8 +43,9 @@ struct Release {
 bool newest_release(const std::string& json, Release& release, Channel channel = Channel::Stable);
 
 // The version's numbers in order ("v2026.11.3.3-alpha (1a2b3c4)" -> 2026, 11, 3, 3), compared: <0, 0, >0. A
-// version without numbers ("dev") compares as unknown: 0 from known_version. A nightly's date counts as one more
-// number ("1.3.0-nightly.20261124" -> 1, 3, 0, 20261124), so a later nightly of the same release is newer.
+// version without numbers ("dev") compares as unknown: 0 from known_version. Nightlies are numbered by hand
+// ("2.0.1-nightly" after "2.0.0-nightly"); an older nightly's date still counts as one more number
+// ("1.3.0-nightly.20261124" -> 1, 3, 0, 20261124).
 int compare_versions(const std::wstring& a, const std::wstring& b);
 bool known_version(const std::wstring& version);
 

@@ -24,7 +24,10 @@ against the SDK. The stable releases (1.2.x and on) don't change.
   long-lived `nightly` branch when the first nightly build goes out (the user's call).
 - **Keeping it current.** Merge `development` into nightly regularly, never the other way and never by cherry-pick.
   Stable fixes then reach nightly testers, and nightly never leaks into a release.
-- **Version.** `<next stable>-nightly.<yyyymmdd>`, for example `1.3.0-nightly.20261124 (<short sha>)`. A nightly
+- **Version.** `<release>-nightly`, set by hand with no date (Willie, 2026-11-30): `2.0.0-nightly (<short sha>)`, the
+  release numbers from `SIM_QVFR_RELEASE` in CMakeLists.txt (2.0.0). The next signed nightly raises them
+  (`2.0.1-nightly`); `publish-nightly.ps1` refuses a version whose tag `v<version>` exists already. Older nightlies
+  carried a date (`1.2.4-nightly.20261129`); the launcher still reads those, and `2.0.0-nightly` is newer. A nightly
   build is told apart from a release in the About pane, the log header and the report bundle.
 - **Not offered to stable players.** The shipped launchers' updater takes the highest GitHub release that has a
   `sim-qvfr-*.zip` asset (`update_check.cpp` `package_zip`). Its version compare reads only the leading numbers, and
@@ -45,10 +48,11 @@ against the SDK. The stable releases (1.2.x and on) don't change.
 - **Built (2026-11-24, cloud; not yet compiled on Windows):**
   - CMake `SIM_QVFR_CHANNEL` (`stable` default, or `nightly`), in `launcher_version.h` as `SIM_QVFR_CHANNEL`.
   - `update_check.h` `Channel`: `newest_release` takes the channel and matches only that channel's asset prefix
-    (`sim-qvfr-` or `sqvfr-nightly-`). `compare_versions` counts a nightly's date as one more number, so
-    `1.3.0-nightly.20261125` is newer than `1.3.0-nightly.20261124`. Tests in `launcher_install_test`.
-  - `package.ps1 -Nightly`: version `<release numbers>-nightly.<yyyyMMdd>` (UTC), `SIM_QVFR_CHANNEL=nightly`,
-    `SIM_QVFR_SCS_AS_MOD=ON`, `mods\scs\` staged, zip `dist\sqvfr-nightly-<release>.<yyyyMMdd>.zip`, VERSION.txt
+    (`sim-qvfr-` or `sqvfr-nightly-`). `compare_versions` orders nightlies by their release numbers
+    (`2.0.1-nightly` after `2.0.0-nightly`), and still counts an older nightly's date as one more number. Tests in
+    `launcher_install_test`.
+  - `package.ps1 -Nightly`: version `<release numbers>-nightly` (no date), `SIM_QVFR_CHANNEL=nightly`,
+    `SIM_QVFR_SCS_AS_MOD=ON`, `mods\scs\` staged, zip `dist\sqvfr-nightly-<release>.zip`, VERSION.txt
     says `channel: nightly`. With `-Sign` the mod DLL is signed too. A guard refuses any file under `mods\` that is
     not on the first-party list, in every package. A stable package is built with the switch off and has no `mods\`.
 - **Settings and data.** A nightly install keeps its own folder. Its one-time migration (phase 2) works on a copy and
@@ -70,8 +74,8 @@ against the SDK. The stable releases (1.2.x and on) don't change.
 
     It refuses a dirty tree; builds the local `feature/mod-manager` commit (which must be on GitHub) in the stable
     configuration (tests) and as the nightly package (tests, Defender, `-Sign`): version
-    `<release>-nightly.<yyyyMMdd>`, `.<n>` for the day's second and later. It checks every signature (valid,
-    the pinned thumbprint), writes release notes from the commits since the last `v*-nightly.*` tag, picks the mods
+    `<release>-nightly`, refused when its tag is there already (raise `SIM_QVFR_RELEASE`, commit, push). It checks
+    every signature (valid, the pinned thumbprint), writes release notes from the commits since the last `v*-nightly*` tag, picks the mods
     whose sources (or `src/mod_api/`, `src/engine/`) changed since it, prints the tags, assets and SHA-256s, and waits
     for `yes` typed in full. Then it pushes the tags and makes the pre-releases: `v<version>` (the package and the
     SDK zip) and `mod-<id>-v<version>` per changed mod. `-DryRun` stops before publishing and doesn't sign (no
@@ -89,7 +93,7 @@ Five changes to LMU and one to ACC in development: ship only a new `sim-qvfr-lmu
 of that mod; community mods the same, from their own repositories.
 
 - **Each mod has its own version** (`src/games/<game>/mod.json` "version", 1.0.0 to start) and the oldest Sim-QVFR
-  it needs ("minSimQvfr", the ABI 1 freeze nightly to start). The package keeps both (it stamps only "sdk") and names
+  it needs ("minSimQvfr", 2.0.0 to start). The package keeps both (it stamps only "sdk") and names
   each mod's zip by its version; it refuses a first-party mod.json without them. The launcher won't add a mod, or
   update to a release, whose floor is newer than itself, and says which Sim-QVFR it needs.
 - **`tools\publish-mod.ps1 -Mod <id>`** releases one first-party mod: the version must be new (raise it, commit, push
@@ -120,8 +124,7 @@ of that mod; community mods the same, from their own repositories.
   (`quad/d3d11_view_resample`, `probe/d3d11_capture`, `games/multi_view`).
 - **`minSimQvfr` is plain release numbers** (2.0.0): `publish-mod.ps1` refuses `-nightly`, a date or any suffix.
   Versions compare by their numbers alone, so a nightly's date reads as a fourth number: `1.2.5-nightly.20261201`
-  would refuse the 1.2.5 release itself. The mods' current floors (`1.2.4-nightly.2026112x`) need a release number
-  before their first publish.
+  would refuse the 1.2.5 release itself. Every first-party mod needs 2.0.0 to start (Willie, 2026-11-30).
 
 ## Decisions
 
