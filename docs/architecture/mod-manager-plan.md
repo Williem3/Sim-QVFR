@@ -120,6 +120,19 @@ of that mod; community mods the same, from their own repositories.
   the backup (`dropOld` as before). The signature check (`requireSigned`) still covers every mod DLL the package holds.
   A new first-party mod in a package therefore reaches existing installs through Add a mod / its Update, not the
   package install.
+- **The mods index** (2026-11-30): `sqvfr-mods-index.json`, the only asset of the rolling pre-release `mods-index`
+  (never `sim-qvfr-*`, never GitHub's latest). Schema 1: `{"schema":1,"updated","mods":[{"id","name","game",
+  "description","latest":{"version","tag","asset","url","size","sha256","minSimQvfr"},"history":[up to 5 older]}]}`.
+  `tools\mods-index.ps1` reads GitHub's copy (none yet: an empty one), makes the release the mod's latest (the old one
+  to the front of its history), checks it by the launcher's rules and uploads it with `--clobber`;
+  `publish-mod.ps1` and `publish-nightly.ps1` call it after a real publish, and a dry run only writes the would-be
+  index into the output folder and prints it. The launcher's Check for Updates reads it first (`mod_update.h`
+  `fetch_mods_index`, at most 256 KB, `parse_mods_index`): each of Sim-QVFR's own mods is offered the newest release
+  (latest or history) whose `minSimQvfr` this Sim-QVFR meets, and a newer one it doesn't says "<Mod> <version> needs
+  Sim-QVFR <x>. Update Sim-QVFR first." Missing or unreadable: the releases list as before. The download is checked as
+  before (the index's SHA-256, the zip's SHA256.txt, Sim-QVFR's signature on a nightly). The core refuses a mod whose
+  `mod.json` floor is newer than itself at load (`mod_loader.h` `mod_needs_newer_core`, logged), with the launcher's
+  comparison (`src/version_compare.h`); a development build ("dev") never.
 - **ACC is in `publish-mod.ps1`**: `src/games/acc/` and what its DLL builds from outside the shared code
   (`quad/d3d11_view_resample`, `probe/d3d11_capture`, `games/multi_view`).
 - **`minSimQvfr` is plain release numbers** (2.0.0): `publish-mod.ps1` refuses `-nightly`, a date or any suffix.
