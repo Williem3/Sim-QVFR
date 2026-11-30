@@ -8,6 +8,9 @@
 // 3. Program files are replaced; the user's are kept: sim-qvfr.ini always, anything the release doesn't
 //    have (profiles, logs, Cheeky's folder), and any file of the old release the user changed (their helmet
 //    images): one that differs from the old release's SHA256.txt (plan_install).
+//    Game mods (mods\) are each installed and updated on their own (mod_update.h): over an install that has them
+//    (its SHA256.txt lists files under mods\), nothing under mods\ is added, replaced or removed, and the new
+//    SHA256.txt keeps the old one's mods\ lines (merge_hash_lists). Going back to stable still moves them away (plan_drop).
 // 4. Each file replaced moves into update\backup-<old version>\ first (the running launcher too: a running exe
 //    can be renamed). If a step fails, the files moved go back.
 // 5. The launcher restarts as the new one; the next start clears update\ but the backup.
@@ -26,6 +29,15 @@ inline constexpr char kReleaseDownloadPrefix[] = "https://github.com/Williem3/Si
 // A SHA256.txt ("HEX  relative/path" lines, as package.ps1 writes it): path (backslashes) -> lowercase hex.
 std::map<std::wstring, std::string> parse_sha256_list(const std::string& text);
 
+// Whether `path` (relative, backslashes) lies under mods\.
+bool mod_path(const std::wstring& path);
+// Whether a release's SHA256.txt lists any file under mods\: an install of the mod line, whose mods an install or Go
+// back leaves alone.
+bool lists_mods(const std::map<std::wstring, std::string>& release);
+// A SHA256.txt for the release in place when its mods\ were left alone: `release`'s lines but those under mods\, then
+// `keptMods`'s lines under mods\ (each line as written, so mod_trust.h shipped_by_package still finds the mods).
+std::string merge_hash_lists(const std::string& release, const std::string& keptMods);
+
 enum class InstallAction { Add, Replace, KeepSettings, KeepChanged, Same };
 struct InstallStep {
     std::wstring path;  // relative, backslashes
@@ -34,9 +46,11 @@ struct InstallStep {
 // What each file of the new release does: Add (not there), Replace (there, as the old release had it), Same
 // (there and already the new one), KeepSettings (sim-qvfr.ini), KeepChanged (there but not as the old release
 // had it: the user's own). `current` gives an installed file's hash (lowercase hex; empty: not there).
+// `keepMods`: the release's files under mods\ get no step at all (the install in place has its own, see above).
 std::vector<InstallStep> plan_install(const std::map<std::wstring, std::string>& release,
                                       const std::map<std::wstring, std::string>& oldRelease,
-                                      const std::function<std::string(const std::wstring&)>& current);
+                                      const std::function<std::string(const std::wstring&)>& current,
+                                      bool keepMods = false);
 
 // Another channel's release (going back to stable from a nightly): the files the release in place has (its SHA256.txt)
 // that the new one doesn't and that are still as it had them (the nightly's own mods\, the SDK's leftovers): they move
@@ -111,14 +125,17 @@ struct RestoreStep {
 // and it is still as added), Keep (the user's: changed since, so the backup's or the removal waits). `release` is the
 // release in place's list, `backupRelease` the backup's; `inBackup` whether the backup has a file, `current` an
 // installed file's hash (lowercase hex; empty: not there). Files neither list has are never touched.
+// `keepMods`: nothing under mods\ gets a step (the release in place lists its mods: each is updated on its own).
 std::vector<RestoreStep> plan_restore(const std::map<std::wstring, std::string>& backupRelease,
                                       const std::map<std::wstring, std::string>& release,
                                       const std::function<bool(const std::wstring&)>& inBackup,
-                                      const std::function<std::string(const std::wstring&)>& current);
+                                      const std::function<std::string(const std::wstring&)>& current,
+                                      bool keepMods = false);
 
 // Puts `backup` (find_backup) back into `folder`, the release in place (`currentVersion`) into
 // update\backup-<currentVersion>; the backup's files are checked against its SHA256.txt first, and on a failure
-// everything goes back as it was. `result.backup` is where the release in place went.
+// everything goes back as it was. `result.backup` is where the release in place went. When the release in place lists
+// mods\ files, mods\ stays as it is and the SHA256.txt put back keeps the release in place's mods\ lines.
 InstallResult restore_backup(const std::wstring& folder, const Backup& backup, const std::wstring& currentVersion,
                              const std::function<void(const InstallProgress&)>& progress);
 

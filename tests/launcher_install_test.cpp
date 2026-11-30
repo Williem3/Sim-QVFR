@@ -402,6 +402,87 @@ int SIM_QVFR_TEST_MAIN() {
                   read_file((app / "sim-qvfr-launcher.exe").wstring(), readBack) && readBack == "new launcher" &&
                   read_file((app / "VERSION.txt").wstring(), version) && version == "Sim-QVFR 2",
               "go back: a backup missing its launcher or layer is refused");
+
+        // The mod line: each mod installed and updated on its own (mod_update.h), so a package install over an install
+        // with mods, and Go back, leave mods\ exactly as it is. Going back to stable still moves the mods away.
+        {
+            const fs::path app2 = root / "app-mods", staged2 = root / "staged-mods";
+            put(app2 / "sim-qvfr-launcher.exe", "old launcher");
+            put(app2 / "layer/sim-qvfr.dll", "old layer");
+            put(app2 / "VERSION.txt", "Sim-QVFR 1");
+            put(app2 / "mods/lmu/sim-qvfr-lmu.dll", "lmu 1.0");
+            put(app2 / "mods/lmu/mod.json", "{\"version\": \"1.0.0\"}");
+            put(app2 / "mods/scs/sim-qvfr-scs.dll", "scs 1.0");
+            list_of(app2, {"sim-qvfr-launcher.exe", "layer/sim-qvfr.dll", "VERSION.txt", "mods/lmu/sim-qvfr-lmu.dll",
+                           "mods/lmu/mod.json", "mods/scs/sim-qvfr-scs.dll"});
+            const std::string lmuPackaged = hash_of(app2 / "mods/lmu/sim-qvfr-lmu.dll");
+            put(app2 / "mods/lmu/sim-qvfr-lmu.dll", "lmu 1.1");  // updated on its own since
+            fs::remove_all(app2 / "mods/scs", ec);              // removed by the user
+            put(staged2 / "sim-qvfr-launcher.exe", "new launcher");
+            put(staged2 / "layer/sim-qvfr.dll", "new layer");
+            put(staged2 / "VERSION.txt", "Sim-QVFR 2");
+            put(staged2 / "mods/lmu/sim-qvfr-lmu.dll", "lmu 1.0.1");
+            put(staged2 / "mods/lmu/mod.json", "{\"version\": \"1.0.1\"}");
+            put(staged2 / "mods/scs/sim-qvfr-scs.dll", "scs 1.0.1");
+            put(staged2 / "mods/acc/sim-qvfr-acc.dll", "acc 1.0");
+            list_of(staged2, {"sim-qvfr-launcher.exe", "layer/sim-qvfr.dll", "VERSION.txt", "mods/lmu/sim-qvfr-lmu.dll",
+                              "mods/lmu/mod.json", "mods/scs/sim-qvfr-scs.dll", "mods/acc/sim-qvfr-acc.dll"});
+
+            const auto plan = plan_install(
+                parse_sha256_list((read_file((staged2 / "SHA256.txt").wstring(), readBack), readBack)),
+                parse_sha256_list((read_file((app2 / "SHA256.txt").wstring(), readBack), readBack)),
+                [&](const std::wstring& p) { return fs::exists(app2 / p) ? hash_of(app2 / p) : std::string(); }, true);
+            bool modStep = false;
+            for (const InstallStep& s : plan)
+                modStep |= mod_path(s.path);
+            check(!modStep && plan.size() == 3, "install, mod line: no step for any file under mods\\");
+
+            const InstallResult up = install_staged(app2.wstring(), staged2.wstring(), L"1", [](const InstallProgress&) {});
+            std::string lmu, json, listText;
+            read_file((app2 / "mods/lmu/sim-qvfr-lmu.dll").wstring(), lmu);
+            read_file((app2 / "mods/lmu/mod.json").wstring(), json);
+            read_file((app2 / "sim-qvfr-launcher.exe").wstring(), launcher);
+            read_file((app2 / "SHA256.txt").wstring(), listText);
+            const auto list = parse_sha256_list(listText);
+            check(up.ok && launcher == "new launcher" && lmu == "lmu 1.1" && json == "{\"version\": \"1.0.0\"}",
+                  "install, mod line: a mod that differs from the package's copy is untouched");
+            check(!fs::exists(app2 / "mods/scs") && !fs::exists(app2 / "mods/acc") && !fs::exists(app2 / "update/backup-1/mods"),
+                  "install, mod line: a mod the user removed isn't brought back, a new one isn't added, none goes to the backup");
+            check(list.count(L"mods\\lmu\\sim-qvfr-lmu.dll") && list.at(L"mods\\lmu\\sim-qvfr-lmu.dll") == lmuPackaged &&
+                      !list.count(L"mods\\acc\\sim-qvfr-acc.dll") && list.at(L"VERSION.txt") == hash_of(staged2 / "VERSION.txt") &&
+                      listText.find("mods/lmu/sim-qvfr-lmu.dll") != std::string::npos &&
+                      !fs::exists(app2 / "update/SHA256.next.txt"),
+                  "install, mod line: the new SHA256.txt keeps the old one's mods lines as written");
+
+            put(app2 / "mods/lmu/notes.txt", "mine");  // a file of the user's in a mod
+            Backup previous;
+            check(find_backup(app2.wstring(), previous), "go back, mod line: the backup found");
+            const InstallResult down = restore_backup(app2.wstring(), previous, L"2", [](const InstallProgress&) {});
+            read_file((app2 / "mods/lmu/sim-qvfr-lmu.dll").wstring(), lmu);
+            read_file((app2 / "sim-qvfr-launcher.exe").wstring(), launcher);
+            read_file((app2 / "SHA256.txt").wstring(), listText);
+            const auto backList = parse_sha256_list(listText);
+            check(down.ok && launcher == "old launcher" && lmu == "lmu 1.1" && fs::exists(app2 / "mods/lmu/notes.txt") &&
+                      !fs::exists(app2 / "mods/scs") && !fs::exists(app2 / "mods/acc") &&
+                      !fs::exists(app2 / "update/backup-2/mods") && !fs::exists(app2 / "update/SHA256.next.txt"),
+                  "go back, mod line: mods\\ left as it is");
+            check(backList.at(L"sim-qvfr-launcher.exe") == hash_of(app2 / "sim-qvfr-launcher.exe") &&
+                      backList.count(L"mods\\lmu\\mod.json"),
+                  "go back, mod line: the old SHA256.txt back, the mods lines of the release that was in place kept");
+
+            // Going back to stable (dropOld): the nightly's own mod files, as its list has them, still into the backup.
+            const fs::path stable = root / "staged-stable";
+            put(stable / "sim-qvfr-launcher.exe", "stable launcher");
+            put(stable / "layer/sim-qvfr.dll", "stable layer");
+            put(stable / "VERSION.txt", "Sim-QVFR 1.2.4-beta");
+            list_of(stable, {"sim-qvfr-launcher.exe", "layer/sim-qvfr.dll", "VERSION.txt"});
+            const InstallResult toStable =
+                install_staged(app2.wstring(), stable.wstring(), L"1", [](const InstallProgress&) {}, true);
+            read_file((app2 / "SHA256.txt").wstring(), listText);
+            check(toStable.ok && !fs::exists(app2 / "mods/lmu/mod.json") && fs::exists(app2 / "update/backup-1/mods/lmu/mod.json") &&
+                      !lists_mods(parse_sha256_list(listText)),
+                  "back to stable: the nightly's mods still move into the backup");
+        }
     }
 
     // Sim-QVFR's own mods' updates (mod_update.h): their releases among the app's, a staged mod checked, Go back.

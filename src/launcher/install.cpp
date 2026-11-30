@@ -172,11 +172,45 @@ std::map<std::wstring, std::string> parse_sha256_list(const std::string& text) {
     return out;
 }
 
+bool mod_path(const std::wstring& path) { return _wcsnicmp(path.c_str(), L"mods\\", 5) == 0; }
+
+bool lists_mods(const std::map<std::wstring, std::string>& release) {
+    for (const auto& [path, hash] : release)
+        if (mod_path(path))
+            return true;
+    return false;
+}
+
+std::string merge_hash_lists(const std::string& release, const std::string& keptMods) {
+    // Each line as written, kept or not by its path (the same reading as parse_sha256_list).
+    const auto lines = [](const std::string& text, bool mods) {
+        std::string out;
+        size_t at = 0;
+        while (at < text.size()) {
+            const size_t end = std::min(text.find('\n', at), text.size());
+            std::string line = text.substr(at, end - at);
+            at = end + 1;
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+                line.pop_back();
+            if (line.size() <= 66 || line.compare(64, 2, "  ") != 0)
+                continue;
+            std::wstring path = widen(line.substr(66));
+            std::replace(path.begin(), path.end(), L'/', L'\\');
+            if (mod_path(path) == mods)
+                out += line + "\r\n";
+        }
+        return out;
+    };
+    return lines(release, false) + lines(keptMods, true);
+}
+
 std::vector<InstallStep> plan_install(const std::map<std::wstring, std::string>& release,
                                       const std::map<std::wstring, std::string>& oldRelease,
-                                      const std::function<std::string(const std::wstring&)>& current) {
+                                      const std::function<std::string(const std::wstring&)>& current, bool keepMods) {
     std::vector<InstallStep> out;
     for (const auto& [path, hash] : release) {
+        if (keepMods && mod_path(path))
+            continue;  // each mod is installed and updated on its own (mod_update.h)
         InstallStep step{path, InstallAction::Add};
         const std::string now = lower(current(path));
         if (_wcsicmp(path.c_str(), kSettingsFile) == 0) {
@@ -299,12 +333,27 @@ InstallResult install_staged(const std::wstring& folderText, const std::wstring&
             return r;
         }
     }
-    // 3. What to replace, add and keep.
+    // 3. What to replace, add and keep. Over an install with its own mods, mods\ stays exactly as it is (each mod is
+    // installed and updated on its own) and the new list keeps the old one's mods\ lines. Going back to stable
+    // (dropOld) moves the nightly's mods into the backup as before.
     const std::map<std::wstring, std::string> oldRelease = read_hash_list(folder / kHashList);
-    std::vector<InstallStep> plan = plan_install(release, oldRelease, [&](const std::wstring& path) {
-        return fs::exists(folder / path, ec) ? sha256_file((folder / path).c_str()) : std::string();
-    });
+    const bool keepMods = !dropOld && lists_mods(oldRelease);
+    std::vector<InstallStep> plan = plan_install(
+        release, oldRelease,
+        [&](const std::wstring& path) { return fs::exists(folder / path, ec) ? sha256_file((folder / path).c_str()) : std::string(); },
+        keepMods);
     plan.push_back({kHashList, fs::exists(folder / kHashList, ec) ? InstallAction::Replace : InstallAction::Add});  // last: the new list
+    fs::path listSource = staged / kHashList;
+    if (keepMods) {
+        std::string newText, oldText;
+        listSource = folder / L"update" / L"SHA256.next.txt";
+        fs::create_directories(listSource.parent_path(), ec);
+        if (!read_file((staged / kHashList).wstring(), newText) || !read_file((folder / kHashList).wstring(), oldText) ||
+            !write_file(listSource.wstring(), merge_hash_lists(newText, oldText))) {
+            r.error = tr(L"couldn't write the new SHA256.txt");
+            return r;
+        }
+    }
     const std::vector<std::wstring> drop =
         dropOld ? plan_drop(release, oldRelease,
                             [&](const std::wstring& path) {
@@ -326,7 +375,7 @@ InstallResult install_staged(const std::wstring& folderText, const std::wstring&
         }
         if (s.action == InstallAction::Same)
             continue;
-        const fs::path target = folder / s.path, source = staged / s.path;
+        const fs::path target = folder / s.path, source = s.path == kHashList ? listSource : staged / s.path;
         fs::create_directories(target.parent_path(), ec);
         if (s.action == InstallAction::Replace) {
             fs::create_directories((backup / s.path).parent_path(), ec);
@@ -368,8 +417,12 @@ InstallResult install_staged(const std::wstring& folderText, const std::wstring&
             MoveFileExW((backup / path).c_str(), (folder / path).c_str(), MOVEFILE_REPLACE_EXISTING);
         }
         r.replaced = r.added = r.kept = 0;
+        if (keepMods)
+            fs::remove(listSource, ec);
         return r;
     }
+    if (keepMods)
+        fs::remove(listSource, ec);
     r.ok = true;
     return r;
 }
@@ -428,12 +481,14 @@ bool find_backup(const std::wstring& folderText, Backup& backup) {
 std::vector<RestoreStep> plan_restore(const std::map<std::wstring, std::string>& backupRelease,
                                       const std::map<std::wstring, std::string>& release,
                                       const std::function<bool(const std::wstring&)>& inBackup,
-                                      const std::function<std::string(const std::wstring&)>& current) {
-    std::map<std::wstring, bool> paths;  // both lists' files, once
+                                      const std::function<std::string(const std::wstring&)>& current, bool keepMods) {
+    std::map<std::wstring, bool> paths;  // both lists' files, once (mods\ left alone with keepMods)
     for (const auto& [path, hash] : backupRelease)
-        paths[path] = true;
+        if (!keepMods || !mod_path(path))
+            paths[path] = true;
     for (const auto& [path, hash] : release)
-        paths[path] = true;
+        if (!keepMods || !mod_path(path))
+            paths[path] = true;
     std::vector<RestoreStep> out;
     for (const auto& [path, unused] : paths) {
         if (_wcsicmp(path.c_str(), kSettingsFile) == 0 || _wcsicmp(path.c_str(), kHashList) == 0)
@@ -488,13 +543,26 @@ InstallResult restore_backup(const std::wstring& folderText, const Backup& backu
             return r;
         }
     }
+    // A release in place with its own mods: mods\ stays as it is (each mod is updated and gone back on its own), and the
+    // list put back keeps the release in place's mods\ lines.
     const std::map<std::wstring, std::string> release = read_hash_list(folder / kHashList);
+    const bool keepMods = lists_mods(release);
     std::vector<RestoreStep> plan = plan_restore(
         backupRelease, release, [&](const std::wstring& path) { return fs::is_regular_file(from / path, ec); },
         [&](const std::wstring& path) {
             return fs::exists(folder / path, ec) ? sha256_file((folder / path).c_str()) : std::string();
-        });
+        },
+        keepMods);
     plan.push_back({kHashList, RestoreAction::Restore});  // last: the backup's list
+    const fs::path mergedList = folder / L"update" / L"SHA256.next.txt";
+    if (keepMods) {
+        std::string backupText, releaseText;
+        if (!read_file((from / kHashList).wstring(), backupText) || !read_file((folder / kHashList).wstring(), releaseText) ||
+            !write_file(mergedList.wstring(), merge_hash_lists(backupText, releaseText))) {
+            r.error = tr(L"couldn't write the new SHA256.txt");
+            return r;
+        }
+    }
 
     // The release in place into its own backup, the old files back; on a failure, everything back as it was.
     progress({tr(L"Going back"), 0});
@@ -521,6 +589,16 @@ InstallResult restore_backup(const std::wstring& folderText, const Backup& backu
                 break;
             movedOut.push_back(s.path);
         }
+        if (keepMods && s.path == kHashList) {
+            // The merged list (the backup's keeps its own, removed with the backup below).
+            if (!(ok = MoveFileExW(mergedList.c_str(), (folder / s.path).c_str(), MOVEFILE_REPLACE_EXISTING) != 0)) {
+                r.error = trf(L"couldn't move {file} (error {code}): is it in use?",
+                              {{L"file", s.path}, {L"code", std::to_wstring(GetLastError())}});
+                break;
+            }
+            ++r.replaced;
+            continue;
+        }
         if (s.action == RestoreAction::Restore) {
             if (!(ok = move(from / s.path, folder / s.path, s.path)))
                 break;
@@ -528,6 +606,8 @@ InstallResult restore_backup(const std::wstring& folderText, const Backup& backu
             ++r.replaced;
         }
     }
+    if (keepMods)
+        fs::remove(mergedList, ec);
     if (!ok) {
         for (auto it = movedIn.rbegin(); it != movedIn.rend(); ++it)
             MoveFileExW((folder / *it).c_str(), (from / *it).c_str(), MOVEFILE_REPLACE_EXISTING);
