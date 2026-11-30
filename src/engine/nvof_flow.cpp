@@ -66,6 +66,12 @@ struct NvTex {
     bool copied = false;
 };
 
+// GPU time between two points on the context, read a frame or more later without a stall (one in flight at a time).
+struct GpuTimer {
+    ComPtr<ID3D11Query> disjoint, begin, end;
+    bool pending = false;
+};
+
 struct Eye {
     NvOFHandle of = nullptr;
     unsigned w = 0, h = 0;    // the eye as drawn
@@ -88,9 +94,7 @@ struct Eye {
     bool temporalStale = true;  // NVOFA's own temporal hints are from before a gap: off for the next execution
     bool ready = false;       // mv is this frame's (begin_pass clears it)
     bool outUint = false, hintUint = false, rgba = false;
-    // GPU time of the flow's work (the luma to the decode), a frame or more later without a stall.
-    ComPtr<ID3D11Query> disjoint, begin, end;
-    bool timing = false;
+    GpuTimer timer;  // the flow's work, the luma to the decode
 };
 
 struct Scratch {  // a view's merged vectors before they go back into its own (merge)
@@ -98,6 +102,7 @@ struct Scratch {  // a view's merged vectors before they go back into its own (m
     ComPtr<ID3D11RenderTargetView> rtv;
     unsigned w = 0, h = 0;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    GpuTimer timer;  // the view's merge pass and its copy back
 };
 
 struct State {
@@ -121,6 +126,8 @@ struct State {
     // pass, the hints' pass, NvOFExecute's call alone, the decode (with NVOFA's output copies), the views' merges.
     double cpuLuma = 0, cpuHints = 0, cpuExecute = 0, cpuDecode = 0, cpuMerge = 0;
     unsigned long long gpuSamples = 0;
+    double mergeGpuMs = 0;  // the views' merges (each its pass and the copy back into the view's vectors)
+    unsigned long long mergeGpuSamples = 0;
     unsigned long long nextLog = 900;
     bool firstSaid = false;
 } st;
@@ -444,11 +451,6 @@ bool ensure_eye(int index, unsigned w, unsigned h, DXGI_FORMAT colourFormat) {
          SUCCEEDED(st.device->CreateShaderResourceView(e.mv.Get(), nullptr, &e.mvSrv));
     if (!ok)
         return refuse("its textures couldn't be made or registered");
-    D3D11_QUERY_DESC qd{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
-    st.device->CreateQuery(&qd, &e.disjoint);
-    qd.Query = D3D11_QUERY_TIMESTAMP;
-    st.device->CreateQuery(&qd, &e.begin);
-    st.device->CreateQuery(&qd, &e.end);
     const bool copies = e.luma[0].copied || e.out.copied || e.hint.copied || e.costBuf.copied;
     say("eye %d's flow made: %ux%u from %ux%u (1/%d), grid %d (%ux%u vectors), %s, hints %s, cost %s, input %s%s", index,
         e.lw, e.lh, w, h, n, e.grid, e.gw, e.gh, cfg.perf == 0 ? "slow" : cfg.perf == 1 ? "medium" : "fast",
@@ -476,21 +478,46 @@ void unbind(ID3D11DeviceContext* context) {
     context->PSSetShaderResources(0, 4, none);
 }
 
-// The GPU's time for the eye's flow last measured, when it's in (no wait).
-void read_timing(ID3D11DeviceContext* context, Eye& e) {
-    if (!e.timing)
+// The timer's last measure, when it's in (no wait): added to `ms`, `samples` counted.
+void timer_read(ID3D11DeviceContext* context, GpuTimer& t, double& ms, unsigned long long& samples) {
+    if (!t.pending)
         return;
     D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
     UINT64 t0 = 0, t1 = 0;
-    if (context->GetData(e.disjoint.Get(), &dj, sizeof(dj), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK ||
-        context->GetData(e.begin.Get(), &t0, sizeof(t0), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK ||
-        context->GetData(e.end.Get(), &t1, sizeof(t1), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK)
+    if (context->GetData(t.disjoint.Get(), &dj, sizeof(dj), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK ||
+        context->GetData(t.begin.Get(), &t0, sizeof(t0), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK ||
+        context->GetData(t.end.Get(), &t1, sizeof(t1), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK)
         return;
-    e.timing = false;
+    t.pending = false;
     if (!dj.Disjoint && dj.Frequency && t1 >= t0) {
-        st.gpuMs += 1000.0 * static_cast<double>(t1 - t0) / static_cast<double>(dj.Frequency);
-        ++st.gpuSamples;
+        ms += 1000.0 * static_cast<double>(t1 - t0) / static_cast<double>(dj.Frequency);
+        ++samples;
     }
+}
+
+// Starts a measure (its queries made the first time): false while the last is still in flight, or without queries.
+bool timer_start(ID3D11DeviceContext* context, GpuTimer& t, double& ms, unsigned long long& samples) {
+    timer_read(context, t, ms, samples);
+    if (t.pending)
+        return false;
+    if (!t.disjoint) {
+        D3D11_QUERY_DESC qd{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+        st.device->CreateQuery(&qd, &t.disjoint);
+        qd.Query = D3D11_QUERY_TIMESTAMP;
+        st.device->CreateQuery(&qd, &t.begin);
+        st.device->CreateQuery(&qd, &t.end);
+    }
+    if (!t.disjoint || !t.begin || !t.end)
+        return false;
+    context->Begin(t.disjoint.Get());
+    context->End(t.begin.Get());
+    return true;
+}
+
+void timer_stop(ID3D11DeviceContext* context, GpuTimer& t) {
+    context->End(t.end.Get());
+    context->End(t.disjoint.Get());
+    t.pending = true;
 }
 
 }  // namespace
@@ -522,12 +549,7 @@ bool run_eye(ID3D11DeviceContext* context, const EyeFrame& f) {
     e.ready = false;
     if (!ensure_eye(f.eye, f.w, f.h, f.format))
         return false;
-    read_timing(context, e);
-    const bool timing = !e.timing && e.disjoint && e.begin && e.end;
-    if (timing) {
-        context->Begin(e.disjoint.Get());
-        context->End(e.begin.Get());
-    }
+    const bool timing = timer_start(context, e.timer, st.gpuMs, st.gpuSamples);
     // This frame's input: the eye's colour, as grey, at the flow's size.
     if (!f.history) {
         e.haveBefore = false;
@@ -613,11 +635,8 @@ bool run_eye(ID3D11DeviceContext* context, const EyeFrame& f) {
     } else {
         ++st.firstFrames;
     }
-    if (timing) {
-        context->End(e.end.Get());
-        context->End(e.disjoint.Get());
-        e.timing = true;
-    }
+    if (timing)
+        timer_stop(context, e.timer);
     e.haveBefore = true;
     e.ready = done;
     st.cpuMs += now_ms() - t0;
@@ -677,12 +696,15 @@ bool merge(ID3D11DeviceContext* context, const Merge& m) {
     c.v[10][0] = static_cast<float>(m.beforeShift[0]);
     c.v[10][1] = static_cast<float>(m.beforeShift[1]);
     c.v[10][2] = m.depthBefore ? 1.0f : 0.0f;
+    const bool timing = timer_start(context, sc.timer, st.mergeGpuMs, st.mergeGpuSamples);
     context->OMSetRenderTargets(1, sc.rtv.GetAddressOf(), nullptr);
     ID3D11ShaderResourceView* inputs[4] = {m.vectorsSrv, m.depth, e.mvSrv.Get(), m.depthBefore};
     context->PSSetShaderResources(0, 4, inputs);
     draw(context, st.mergePs.Get(), m.w, m.h, c);
     unbind(context);
     context->CopyResource(m.vectors, sc.texture.Get());
+    if (timing)
+        timer_stop(context, sc.timer);
     ++st.merges;
     const double spent = now_ms() - t0;
     st.cpuMs += spent;
@@ -703,15 +725,18 @@ void frame_end(unsigned long long frame) {
     st.nextLog = frame + 900;
     if (!st.flows && !st.merges && !st.failures)
         return;
+    const double flowGpu = st.gpuSamples ? st.gpuMs / st.gpuSamples : 0.0;
+    const double mergeGpu = st.mergeGpuSamples ? st.mergeGpuMs / st.mergeGpuSamples : 0.0;
     const double rest = (std::max)(0.0, st.cpuMs - st.cpuLuma - st.cpuHints - st.cpuExecute - st.cpuDecode - st.cpuMerge);
     say("over 900 frames: %llu eye flows, %llu views merged, %llu failures; CPU %.3f ms a frame (ours: draws and "
         "NVOFA's submission; copy+luma %.3f, hints %.3f, NvOFExecute %.3f, decode %.3f, merge %.3f, rest %.3f), GPU "
-        "%.3f ms an eye flow (luma to decode, NVOFA's wait included; %llu measured)",
+        "%.3f ms an eye flow (luma to decode, NVOFA's wait included; %llu measured), %.3f ms a view's merge (its pass "
+        "and copy back; %llu measured): about %.3f ms a frame with both",
         st.flows, st.merges, st.failures, st.cpuMs / 900.0, st.cpuLuma / 900.0, st.cpuHints / 900.0,
-        st.cpuExecute / 900.0, st.cpuDecode / 900.0, st.cpuMerge / 900.0, rest / 900.0,
-        st.gpuSamples ? st.gpuMs / st.gpuSamples : 0.0, st.gpuSamples);
-    st.flows = st.merges = st.failures = st.firstFrames = st.gpuSamples = 0;
-    st.cpuMs = st.gpuMs = 0;
+        st.cpuExecute / 900.0, st.cpuDecode / 900.0, st.cpuMerge / 900.0, rest / 900.0, flowGpu, st.gpuSamples,
+        mergeGpu, st.mergeGpuSamples, (flowGpu * st.flows + mergeGpu * st.merges) / 900.0);
+    st.flows = st.merges = st.failures = st.firstFrames = st.gpuSamples = st.mergeGpuSamples = 0;
+    st.cpuMs = st.gpuMs = st.mergeGpuMs = 0;
     st.cpuLuma = st.cpuHints = st.cpuExecute = st.cpuDecode = st.cpuMerge = 0;
 }
 
