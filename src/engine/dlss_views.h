@@ -211,6 +211,9 @@ struct DlssPass {
     // down) in each view's render pixels. Off: the module's own (dlss_jitter_views, dlss_focus_jitter).
     bool jitterGiven = false;
     double eyeJitter[2] = {}, focusJitter[2] = {};
+    // NGX's bias-current-colour mask laid out as the scene (R8_UNORM; null: none): where the game's own TAA would drop
+    // its history (the SCS games: their G-buffer's flag). NVIDIA DLSS only.
+    ID3D11Texture2D* biasMaskScene = nullptr;
 };
 // Transparents that write depth (LMU's car glass: blended, depth written): through them DLSS would see the glass's
 // distance for the world behind it, and every pixel there would get the vector of a point half a metre away (the road

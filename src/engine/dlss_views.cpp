@@ -1025,6 +1025,9 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
         e.jitterX = jx;
         e.jitterY = jy;
         e.reset = !history;
+        e.biasMask = pass.biasMaskScene;
+        e.maskX = x;
+        e.maskY = y;
         e.exposureScale = d.cfg.ldrInput ? 1.0f  // colour in 0..1: no exposure of NGX's to scale
                                          : static_cast<float>(dlss_light_glow_scale(d.cfg.lightGlow, d.cfg.glowScaleLow, d.cfg.glowScaleHigh));
         done = ngx::evaluate(context, s.feature, e, result);

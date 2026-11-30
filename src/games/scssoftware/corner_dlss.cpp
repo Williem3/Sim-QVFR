@@ -47,15 +47,18 @@ cbuffer O : register(b0) {
     float4 sizes;      // the corner's width, height; the focus region's width, height
     float4 remapNow;   // the focus view's clip remap this frame (x' = a x + b w, y' = c y + d w)
     float4 remapPrev;  // and the frame before's
-    float4 flags;      // x: the TAA's row 8 offset added, y: the cab's box, z: the focus view on
+    float4 flags;      // x: the TAA's row 8 offset added, y: the cab's box, z: the focus view on, w: jitter taken out (0
+                       // none, 1 this frame's, 2 this frame's and the frame before's)
     row_major float4x4 toTracking;          // the eye's view space (x right, y up, -z forward) -> the tracking space
     row_major float4x4 trackingToPrevClip;  // the tracking space -> the frame before's clip (its pose and FOV)
     float4 head;       // the head in the tracking space
     float4 boxMin;     // the cab's box about it (x right, y up, z back)
     float4 boxMax;
+    float4 jit;        // the jitter handed to DLSS in the eye's NDC (y up): this frame's xy, the frame before's zw
 };
 cbuffer T : register(b1) { float4 taa[14]; };  // the TAA's own constants as bound for its draw
 Texture2D<float4> gbuffer : register(t0);     // the G-buffer target whose x is the view's -z (the sky: >= 0)
+Texture2D<uint4> gflags : register(t1);       // the G-buffer's flags (the TAA's t15): history dropped where set
 float4 vs(uint id : SV_VertexID) : SV_Position {
     float2 uv = float2((id << 1) & 2, id & 2);
     return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
@@ -84,36 +87,51 @@ float depth_at(int2 p) {
     float z = gbuffer.Load(int3(p, 0)).x;
     return z >= 0 ? 65504.0 : -z;
 }
-float2 ps(float4 pos : SV_Position) : SV_Target {
+float2 juv(float2 n) { return n * float2(0.5, -0.5); }  // a jitter in NDC as a move in uv
+struct Out {
+    float2 motion : SV_Target0;
+    float mask : SV_Target1;  // 1 where the game's TAA would drop its history
+};
+Out ps(float4 pos : SV_Position) {
     int2 p = int2(pos.xy);
+    Out o;
+    o.motion = float2(0, 0);
+    uint2 fl = gflags.Load(int3(p, 0)).xy;
+    o.mask = ((fl.y >> 13) & 1) ? 1.0 : 0.0;
+    float2 cur = flags.w >= 1 ? juv(jit.xy) : float2(0, 0), prev = flags.w >= 2 ? juv(jit.zw) : float2(0, 0);
     if (p.x < (int)sizes.x && p.y < (int)sizes.y) {  // the eye
         float2 uv = (float2(p) + 0.5) / sizes.xy;
         float2 was;
-        if (!before(uv, depth_at(p), was))
-            return float2(0, 0);
-        return (was - uv) * sizes.xy;
+        if (before(uv, depth_at(p), was))
+            o.motion = ((was - prev) - (uv - cur)) * sizes.xy;
+        return o;
     }
     int2 q = p - int2((int)sizes.x, 0);
-    if (flags.z <= 0 || q.x < 0 || q.x >= (int)sizes.z || q.y >= (int)sizes.w)
-        return float2(0, 0);
+    if (flags.z <= 0 || q.x < 0 || q.x >= (int)sizes.z || q.y >= (int)sizes.w) {
+        o.mask = 0;
+        return o;
+    }
     float2 fu = (float2(q) + 0.5) / sizes.zw;
     float2 fn = float2(fu.x * 2 - 1, 1 - fu.y * 2);
     float2 en = float2((fn.x - remapNow.y) / remapNow.x, (fn.y - remapNow.w) / remapNow.z);
     float2 eu = float2(en.x * 0.5 + 0.5, 0.5 - en.y * 0.5);
     float2 was;
     if (!before(eu, depth_at(p), was))
-        return float2(0, 0);
-    float2 wn = float2(was.x * 2 - 1, 1 - was.y * 2);
+        return o;
+    // This frame's point without its jitter, through this frame's remap; the frame before's through its own.
+    float2 un = (eu - cur) * float2(2, -2) + float2(-1, 1);
+    float2 fun = float2(remapNow.x * un.x + remapNow.y, remapNow.z * un.y + remapNow.w);
+    float2 wn = (was - prev) * float2(2, -2) + float2(-1, 1);
     float2 pn = float2(remapPrev.x * wn.x + remapPrev.y, remapPrev.z * wn.y + remapPrev.w);
-    float2 pu = float2(pn.x * 0.5 + 0.5, 0.5 - pn.y * 0.5);
-    return (pu - fu) * sizes.zw;
+    o.motion = ((pn - fun) * float2(0.5, -0.5)) * sizes.zw;
+    return o;
 }
 )";
 
 struct Ours {  // kVectorsShader's b0
     float sizes[4], remapNow[4], remapPrev[4], flags[4];
     float toTracking[16], trackingToPrevClip[16];
-    float head[4], boxMin[4], boxMax[4];
+    float head[4], boxMin[4], boxMax[4], jit[4];
 };
 
 // ---- What the OpenXR side gives (any thread) ----
@@ -161,7 +179,18 @@ struct Render {
     bool on = false;          // the player's [dlss] on (live)
     bool hotOff = false;      // dev builds' Ctrl+Alt+L
     int jitter = 0, vectors = 0, flip = 0;
-    bool keys[4] = {};
+    bool cab = true, mask = true;  // the cab's box (Ctrl+Alt+X), the history mask (Ctrl+Alt+M)
+    int poseLag = 0;               // the located views taken: 0 the first after the last submitted, -1 one before, +1 after
+    bool keys[9] = {};
+    // The jitter handed this frame and the frame before, per eye, in the eye's NDC (y up), as the projection carries it.
+    double curJit[2][2] = {}, prevJit[2][2] = {};
+    bool curJitOk[2] = {}, prevJitOk[2] = {};
+    ComPtr<ID3D11Texture2D> maskTex;
+    ComPtr<ID3D11RenderTargetView> maskRtv;
+    // The one-shot capture (dev builds' Ctrl+Alt+Z): this frame's chains' inputs and outputs saved to logs\captures.
+    bool captureArmed = false;
+    uint64_t captureFrame = 0;
+    int captures = 0;
     uint64_t frame = 0;
     PassTracker tracker;
     // This frame's located views (the ones the game drew it with: the first after the last submitted frame's time) and
@@ -555,6 +584,9 @@ bool jitter_for(int eye, double (&eyePx)[2], double (&focusPx)[2], const float (
     } else if (!rd.jt[eye].predict(rd.frame, nx, ny)) {
         return false;
     }
+    rd.curJit[eye][0] = nx;
+    rd.curJit[eye][1] = ny;
+    rd.curJitOk[eye] = true;
     const double fx = rd.flip & 1 ? -1 : 1, fy = rd.flip & 2 ? -1 : 1;
     eyePx[0] = fx * nx * cw / 2;
     eyePx[1] = -fy * ny * ch / 2;
@@ -669,6 +701,137 @@ void read_probe() {
     rd.nextProbe = rd.frame + 600;
 }
 
+// ---- The one-shot capture (dev builds' Ctrl+Alt+Z) ----
+
+unsigned bytes_per_texel(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return 8;
+        case DXGI_FORMAT_R16G16_FLOAT:
+        case DXGI_FORMAT_R32_FLOAT:
+        case DXGI_FORMAT_R32_TYPELESS:
+        case DXGI_FORMAT_R24G8_TYPELESS:
+        case DXGI_FORMAT_R11G11B10_FLOAT:
+        case DXGI_FORMAT_R8G8B8A8_UNORM: return 4;
+        case DXGI_FORMAT_R8_UNORM: return 1;
+        default: return 0;
+    }
+}
+
+std::wstring capture_path(int chain, const char* name, const wchar_t* ext) {
+    wchar_t file[160];
+    swprintf_s(file, L"\\scs-dlss-f%llu-c%d-%hs.%ls", static_cast<unsigned long long>(rd.captureFrame), chain, name, ext);
+    return simqvfr::captures_directory() + file;
+}
+
+// `box` of `res` saved raw (rows packed, its format's texels) beside a line in the log. Waits for the GPU (a one-shot).
+void save_texture(int chain, const char* name, ID3D11Resource* res, const D3D11_BOX& box) {
+    D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+    if (!res)
+        return;
+    res->GetType(&dim);
+    if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+        return;
+    D3D11_TEXTURE2D_DESC d;
+    static_cast<ID3D11Texture2D*>(res)->GetDesc(&d);
+    const unsigned bpp = bytes_per_texel(d.Format);
+    const UINT w = std::min(box.right, d.Width) - std::min(box.left, d.Width), h = std::min(box.bottom, d.Height) - std::min(box.top, d.Height);
+    if (!bpp || !w || !h || d.SampleDesc.Count != 1) {
+        simqvfr::logf("scs dlss: capture: %s not saved (format %d, %ux%u)", name, static_cast<int>(d.Format), w, h);
+        return;
+    }
+    D3D11_TEXTURE2D_DESC s{};
+    s.Width = w;
+    s.Height = h;
+    s.MipLevels = s.ArraySize = 1;
+    s.Format = d.Format;
+    s.SampleDesc.Count = 1;
+    s.Usage = D3D11_USAGE_STAGING;
+    s.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(detail::g.device->CreateTexture2D(&s, nullptr, &staging)))
+        return;
+    const D3D11_BOX b{box.left, box.top, 0, box.left + w, box.top + h, 1};
+    detail::g.context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, res, 0, &b);
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (FAILED(detail::g.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m)))
+        return;
+    const std::wstring path = capture_path(chain, name, L"raw");
+    FILE* file = nullptr;
+    if (_wfopen_s(&file, path.c_str(), L"wb") == 0 && file) {
+        for (UINT y = 0; y < h; ++y)
+            fwrite(static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch, bpp, w, file);
+        fclose(file);
+    }
+    detail::g.context->Unmap(staging.Get(), 0);
+    simqvfr::logf("scs dlss: capture: %s %ux%u format %d (%u bytes a texel) from %u,%u -> %ls", name, w, h,
+                  static_cast<int>(d.Format), bpp, box.left, box.top, path.c_str());
+}
+
+void save_buffer(int chain, const char* name, ID3D11Buffer* buf, UINT bytes) {
+    if (!buf)
+        return;
+    const D3D11_BUFFER_DESC sd = {bytes, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+    ComPtr<ID3D11Buffer> staging;
+    if (FAILED(detail::g.device->CreateBuffer(&sd, nullptr, &staging)))
+        return;
+    const D3D11_BOX b{0, 0, 0, bytes, 1, 1};
+    detail::g.context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, buf, 0, &b);
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (FAILED(detail::g.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m)))
+        return;
+    const std::wstring path = capture_path(chain, name, L"raw");
+    FILE* file = nullptr;
+    if (_wfopen_s(&file, path.c_str(), L"wb") == 0 && file) {
+        fwrite(m.pData, 1, bytes, file);
+        fclose(file);
+    }
+    detail::g.context->Unmap(staging.Get(), 0);
+}
+
+// What the capture's files are: sizes, the jitter and the settings, the located views.
+void save_json(int chain, int eye, bool dlss, unsigned cw, unsigned ch, unsigned fw, unsigned fh, bool focus,
+               const simqvfr::DlssPass& pass) {
+    const std::wstring path = capture_path(chain, "info", L"json");
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"w") != 0 || !f)
+        return;
+    const auto pose = [&](const char* key, const Located& l, int e) {
+        std::fprintf(f, "  \"%s\": {\"time\": %lld, \"position\": [%.6f, %.6f, %.6f], \"orientation\": [%.7f, %.7f, %.7f, %.7f], "
+                        "\"tan\": [%.6f, %.6f, %.6f, %.6f]},\n",
+                     key, static_cast<long long>(l.time), l.pose[e].position.x, l.pose[e].position.y, l.pose[e].position.z,
+                     l.pose[e].orientation.x, l.pose[e].orientation.y, l.pose[e].orientation.z, l.pose[e].orientation.w,
+                     l.tan[e][0], l.tan[e][1], l.tan[e][2], l.tan[e][3]);
+    };
+    std::fprintf(f, "{\n  \"frame\": %llu, \"chain\": %d, \"eye\": %d, \"dlss\": %s,\n",
+                 static_cast<unsigned long long>(rd.captureFrame), chain, eye, dlss ? "true" : "false");
+    std::fprintf(f, "  \"corner\": [%u, %u], \"focus\": %s, \"focusRect\": [%u, 0, %u, %u],\n", cw, ch, focus ? "true" : "false",
+                 cw, fw, fh);
+    std::fprintf(f, "  \"remapNow\": [%.7f, %.7f, %.7f, %.7f], \"remapPrev\": [%.7f, %.7f, %.7f, %.7f],\n",
+                 rd.remapNow[eye][0], rd.remapNow[eye][1], rd.remapNow[eye][2], rd.remapNow[eye][3], rd.remapPrev[eye][0],
+                 rd.remapPrev[eye][1], rd.remapPrev[eye][2], rd.remapPrev[eye][3]);
+    std::fprintf(f, "  \"jitterNdc\": [%.8f, %.8f], \"jitterNdcBefore\": [%.8f, %.8f], \"jitterGiven\": %s,\n",
+                 rd.curJitOk[eye] ? rd.curJit[eye][0] : 0.0, rd.curJitOk[eye] ? rd.curJit[eye][1] : 0.0,
+                 rd.prevJitOk[eye] ? rd.prevJit[eye][0] : 0.0, rd.prevJitOk[eye] ? rd.prevJit[eye][1] : 0.0,
+                 pass.jitterGiven ? "true" : "false");
+    std::fprintf(f, "  \"eyeJitterPx\": [%.5f, %.5f], \"focusJitterPx\": [%.5f, %.5f],\n", pass.eyeJitter[0], pass.eyeJitter[1],
+                 pass.focusJitter[0], pass.focusJitter[1]);
+    std::fprintf(f, "  \"vectorsMode\": %d, \"flip\": %d, \"cab\": %s, \"mask\": %s, \"poseLag\": %d, \"jitterSource\": %d,\n",
+                 rd.vectors, rd.flip, rd.cab ? "true" : "false", rd.mask ? "true" : "false", rd.poseLag, rd.jitter);
+    std::fprintf(f, "  \"cabBox\": [%.2f, %.2f, %.2f, %.2f, %.2f, %.2f],\n", cfg.cabBox[0], cfg.cabBox[1], cfg.cabBox[2],
+                 cfg.cabBox[3], cfg.cabBox[4], cfg.cabBox[5]);
+    pose("located", rd.loc, eye);
+    pose("locatedBefore", rd.prevLoc, eye);
+    std::fprintf(f, "  \"files\": \"colour_in, colour_out (RGBA16F, the scene's corner and focus region: the TAA's compressed "
+                    "0..1 image), depth (R32G8X24: float depth + stencil, reversed), vectors (RG16F, render pixels to the frame "
+                    "before), mask (R8), taa_rows (14 float4: the TAA's constants), taa_out (the game's TAA output, DLSS off)\"\n}\n");
+    std::fclose(f);
+    simqvfr::logf("scs dlss: capture: chain %d (the %s eye), DLSS %s -> %ls", chain, eye ? "right" : "left", dlss ? "on" : "off",
+                  path.c_str());
+}
+
 // ---- The chain ----
 
 // Why a chain was left to the game: counted, each reason logged the first time (and in the summaries).
@@ -709,11 +872,18 @@ void ensure_vectors(unsigned w, unsigned h) {
         return;
     rd.vec.Reset();
     rd.vecRtv.Reset();
+    rd.maskTex.Reset();
+    rd.maskRtv.Reset();
     if (!simqvfr::make_texture2d(detail::g.device.Get(), rd.vec, w, h, DXGI_FORMAT_R16G16_FLOAT,
                                  D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE) ||
-        FAILED(detail::g.device->CreateRenderTargetView(rd.vec.Get(), nullptr, &rd.vecRtv))) {
+        FAILED(detail::g.device->CreateRenderTargetView(rd.vec.Get(), nullptr, &rd.vecRtv)) ||
+        !simqvfr::make_texture2d(detail::g.device.Get(), rd.maskTex, w, h, DXGI_FORMAT_R8_UNORM,
+                                 D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE) ||
+        FAILED(detail::g.device->CreateRenderTargetView(rd.maskTex.Get(), nullptr, &rd.maskRtv))) {
         rd.vec.Reset();
         rd.vecRtv.Reset();
+        rd.maskTex.Reset();
+        rd.maskRtv.Reset();
         return;
     }
     rd.vecW = w;
@@ -759,8 +929,13 @@ bool draw_vectors(int k, int eye, unsigned cw, unsigned ch, unsigned fw, unsigne
     std::memcpy(o.remapNow, rd.remapNow[eye], sizeof(o.remapNow));
     std::memcpy(o.remapPrev, rd.remapPrev[eye], sizeof(o.remapPrev));
     o.flags[0] = rd.vectors == 0 ? 1.0f : 0.0f;
-    o.flags[1] = cfg.cab ? 1.0f : 0.0f;
+    o.flags[1] = rd.cab ? 1.0f : 0.0f;
     o.flags[2] = focus ? 1.0f : 0.0f;
+    o.flags[3] = rd.vectors == 2 ? 1.0f : rd.vectors == 3 ? 2.0f : 0.0f;
+    for (int a = 0; a < 2; ++a) {
+        o.jit[a] = rd.curJitOk[eye] ? static_cast<float>(rd.curJit[eye][a]) : 0.0f;
+        o.jit[2 + a] = rd.prevJitOk[eye] ? static_cast<float>(rd.prevJit[eye][a]) : 0.0f;
+    }
     to_floats(pose_matrix(rd.loc.pose[eye]), o.toTracking);
     M4 inv;
     if (!simqvfr::dlss::invert(pose_matrix(rd.prevLoc.pose[eye]), inv))
@@ -777,15 +952,18 @@ bool draw_vectors(int k, int eye, unsigned cw, unsigned ch, unsigned fw, unsigne
     o.boxMin[2] = static_cast<float>(-cfg.cabBox[4]);
     o.boxMax[2] = static_cast<float>(cfg.cabBox[5]);
     g.context->UpdateSubresource(rd.ours.Get(), 0, nullptr, &o, 0, 0);
-    if (rd.vectors == 3) {
+    if (rd.vectors == 5) {
         const float zero[4] = {};
         g.context->ClearRenderTargetView(rd.vecRtv.Get(), zero);
+        g.context->ClearRenderTargetView(rd.maskRtv.Get(), zero);
         return true;
     }
+    ID3D11ShaderResourceView* flagsSrv = nullptr;  // the TAA's t15: the G-buffer's flags
+    g.context->PSGetShaderResources(15, 1, &flagsSrv);
     d3s::Spec spec;
     spec.parts = d3s::kAll;
     spec.psCb = {0, 2};
-    spec.psSrv = {0, 1};
+    spec.psSrv = {0, 2};
     spec.instances = false;
     spec.emptyRects = true;
     const simqvfr::D3D11StateGuard guard(g.context.Get(), spec);
@@ -796,7 +974,8 @@ bool draw_vectors(int k, int eye, unsigned cw, unsigned ch, unsigned fw, unsigne
     g.context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
     g.context->OMSetDepthStencilState(nullptr, 0);
     g.context->IASetInputLayout(nullptr);
-    g.context->OMSetRenderTargets(1, rd.vecRtv.GetAddressOf(), nullptr);
+    ID3D11RenderTargetView* rtvs[2] = {rd.vecRtv.Get(), rd.maskRtv.Get()};
+    g.context->OMSetRenderTargets(2, rtvs, nullptr);
     const D3D11_VIEWPORT vp{0, 0, static_cast<float>(rd.vecW), static_cast<float>(rd.vecH), 0, 1};
     g.context->RSSetViewports(1, &vp);
     g.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -804,9 +983,11 @@ bool draw_vectors(int k, int eye, unsigned cw, unsigned ch, unsigned fw, unsigne
     g.context->PSSetShader(rd.ps.Get(), nullptr, 0);
     ID3D11Buffer* cbs[2] = {rd.ours.Get(), rd.taaRows.Get()};
     g.context->PSSetConstantBuffers(0, 2, cbs);
-    ID3D11ShaderResourceView* srv = rd.gbufferDepth[k].Get();
-    g.context->PSSetShaderResources(0, 1, &srv);
+    ID3D11ShaderResourceView* srvs[2] = {rd.gbufferDepth[k].Get(), flagsSrv};
+    g.context->PSSetShaderResources(0, 2, srvs);
     g.context->Draw(3, 0);
+    if (flagsSrv)
+        flagsSrv->Release();
     return true;
 }
 
@@ -826,10 +1007,12 @@ bool run_dlss(int k, ID3D11Resource* scene) {
     }
     if (!rd.depthDsv)
         return false;
-    const bool ownVectors = rd.vectors == 2;
+    simqvfr::DlssPass pass;
+    // The jitter first: the vectors' modes that take it out need it.
+    pass.jitterGiven = jitter_for(eye, pass.eyeJitter, pass.focusJitter, rd.remapNow[eye], cw, ch, fw, fh);
+    const bool ownVectors = rd.vectors == 4;
     if (!ownVectors && !draw_vectors(k, eye, cw, ch, fw, fh, focus))
         return false;
-    simqvfr::DlssPass pass;
     pass.eye = eye;
     pass.eyeWidth = cw;
     pass.eyeHeight = ch;
@@ -838,12 +1021,27 @@ bool run_dlss(int k, ID3D11Resource* scene) {
     pass.focusHeight = fh;
     std::memcpy(pass.remap, rd.remapNow[eye], sizeof(pass.remap));
     pass.vectorsScene = ownVectors ? nullptr : rd.vec.Get();
-    pass.jitterGiven = jitter_for(eye, pass.eyeJitter, pass.focusJitter, rd.remapNow[eye], cw, ch, fw, fh);
+    pass.biasMaskScene = rd.mask && !ownVectors ? rd.maskTex.Get() : nullptr;
     if (!pass.jitterGiven) {  // none to hand: DLSS told there was none (it then only smooths over time)
         pass.jitterGiven = true;
         pass.eyeJitter[0] = pass.eyeJitter[1] = pass.focusJitter[0] = pass.focusJitter[1] = 0;
     }
+    const bool capture = rd.captureArmed && rd.captureFrame == rd.frame;
+    const D3D11_BOX box{0, 0, 0, cw + (focus ? fw : 0), std::max(ch, focus ? fh : 0u), 1};
+    if (capture) {
+        save_texture(k, "colour_in", scene, box);
+        save_texture(k, "depth", rd.depthCopy.Get(), box);
+        if (!ownVectors) {
+            save_texture(k, "vectors", rd.vec.Get(), D3D11_BOX{0, 0, 0, rd.vecW, rd.vecH, 1});
+            save_texture(k, "mask", rd.maskTex.Get(), D3D11_BOX{0, 0, 0, rd.vecW, rd.vecH, 1});
+        }
+        save_buffer(k, "taa_rows", rd.taaRows.Get(), 224);
+    }
     simqvfr::dlss_after_resolve(g.context.Get(), scene, rd.depthDsv.Get(), pass);
+    if (capture) {
+        save_texture(k, "colour_out", scene, box);
+        save_json(k, eye, true, cw, ch, fw, fh, focus, pass);
+    }
     mark_written(scene);
     ++rd.chainsDlss;
     if (!rd.firstRunSaid) {
@@ -864,7 +1062,14 @@ bool hotkey(int i, int key) {
 
 const char* jitter_name(int j) { return j == 0 ? "the game's, measured" : j == 1 ? "ours alone" : "none"; }
 const char* vectors_name(int v) {
-    return v == 0 ? "the TAA's reprojection" : v == 1 ? "the TAA's without its row 8 offset" : v == 2 ? "the engine's own (OpenXR)" : "zero";
+    switch (v) {
+        case 0: return "0: the TAA's reprojection as it does it (its row 8 offset added)";
+        case 1: return "1: the TAA's without its row 8 offset";
+        case 2: return "2: the TAA's without its offset, this frame's jitter taken out";
+        case 3: return "3: the TAA's without its offset, this and the frame before's jitter taken out";
+        case 4: return "4: the engine's own (OpenXR's poses: the world wrong while driving)";
+        default: return "5: zero";
+    }
 }
 
 void summary() {
@@ -934,19 +1139,22 @@ void dlss_targets(UINT count, ID3D11RenderTargetView* const* rtvs, ID3D11DepthSt
             r.As(&rd.passDepth[after]);
         }
         if (after == 0) {  // the views this frame was drawn with: the first located after the last submitted frame
+            // (Ctrl+Alt+P: one before or after it: which the game drew with is the run's question.)
             std::lock_guard lock(xs.mutex);
-            const Located* best = nullptr;
-            const Located* newest = nullptr;
-            for (const Located& l : xs.ring) {
-                if (!l.valid)
-                    continue;
-                if (!newest || l.time > newest->time)
-                    newest = &l;
-                if (l.time > xs.submitted && (!best || l.time < best->time))
-                    best = &l;
-            }
-            if (best || newest)
-                rd.loc = best ? *best : *newest;
+            const Located* sorted[Shared::kRing];
+            int located = 0;
+            for (const Located& l : xs.ring)
+                if (l.valid)
+                    sorted[located++] = &l;
+            std::sort(sorted, sorted + located, [](const Located* a, const Located* b) { return a->time < b->time; });
+            int at = located - 1;  // the newest, where none is after the last submitted
+            for (int i = 0; i < located; ++i)
+                if (sorted[i]->time > xs.submitted) {
+                    at = i;
+                    break;
+                }
+            if (located > 0)
+                rd.loc = *sorted[std::clamp(at + rd.poseLag, 0, located - 1)];
         }
     }
 }
@@ -1053,6 +1261,16 @@ bool dlss_draw(ch::Entry entry, UINT count) {
                 if (v)
                     v->Release();
             }
+            if (k < 2 && !rd.active[k] && rd.captureArmed && rd.captureFrame == rd.frame) {  // the game's TAA: its input
+                ID3D11ShaderResourceView* v = nullptr;
+                g.context->PSGetShaderResources(1, 1, &v);
+                const D3D11_RECT fr = focus_rect();
+                const D3D11_BOX box{0, 0, 0, corner_w() + (focus_on() ? static_cast<UINT>(fr.right - fr.left) : 0),
+                                    std::max<UINT>(corner_h(), focus_on() ? static_cast<UINT>(fr.bottom) : 0), 1};
+                save_texture(k, "colour_in", resource_of(v), box);
+                if (v)
+                    v->Release();
+            }
             if (k > 1 || !rd.active[k])
                 return false;
             ID3D11ShaderResourceView* in = nullptr;
@@ -1093,6 +1311,19 @@ bool dlss_draw(ch::Entry entry, UINT count) {
                 return false;
             rd.endPending = true;
             rd.endChain = k;
+            if (!rd.active[k] && rd.captureArmed && rd.captureFrame == rd.frame) {  // the game's TAA's output
+                ID3D11ShaderResourceView* v = nullptr;
+                g.context->PSGetShaderResources(1, 1, &v);
+                const D3D11_RECT fr = focus_rect();
+                const D3D11_BOX box{0, 0, 0, corner_w() + (focus_on() ? static_cast<UINT>(fr.right - fr.left) : 0),
+                                    std::max<UINT>(corner_h(), focus_on() ? static_cast<UINT>(fr.bottom) : 0), 1};
+                save_texture(k, "taa_out", resource_of(v), box);
+                if (v)
+                    v->Release();
+                simqvfr::DlssPass none;
+                save_json(k, g.passEye[k] & 1, false, corner_w(), corner_h(), static_cast<unsigned>(fr.right - fr.left),
+                          static_cast<unsigned>(fr.bottom), focus_on(), none);
+            }
             if (k == 0 && rd.probePending && rd.probeFrame == rd.frame && !rd.probeFinal) {
                 if (!rd.probeTaken[1]) {  // the game's TAA ran: its output, as the copy back reads it
                     ID3D11ShaderResourceView* t = nullptr;
@@ -1143,6 +1374,14 @@ void dlss_frame() {
         simqvfr::logf("scs dlss: frame %llu: the game's TAA pass is back (%llu frames without it so far)",
                       static_cast<unsigned long long>(rd.frame), static_cast<unsigned long long>(rd.framesWithoutTaa));
     }
+    if (rd.captureArmed && rd.captureFrame == rd.frame)  // its frame is through: the capture's done
+        rd.captureArmed = false;
+    for (int e = 0; e < 2; ++e) {  // the jitter handed: the frame before's for the next frame's vectors
+        rd.prevJit[e][0] = rd.curJit[e][0];
+        rd.prevJit[e][1] = rd.curJit[e][1];
+        rd.prevJitOk[e] = rd.curJitOk[e];
+        rd.curJitOk[e] = false;
+    }
     ++rd.frame;
     read_tracks();
     read_probe();
@@ -1180,9 +1419,32 @@ void dlss_frame() {
                           static_cast<unsigned long long>(rd.frame), jitter_name(rd.jitter));
         }
         if (hotkey(2, 'Y')) {
-            rd.vectors = (rd.vectors + 1) % 4;
+            rd.vectors = (rd.vectors + 1) % 6;
             simqvfr::logf("scs dlss: Ctrl+Alt+Y: frame %llu: the vectors: %s", static_cast<unsigned long long>(rd.frame),
                           vectors_name(rd.vectors));
+        }
+        if (hotkey(4, 'X')) {
+            rd.cab = !rd.cab;
+            simqvfr::logf("scs dlss: Ctrl+Alt+X: frame %llu: the cab's box %s", static_cast<unsigned long long>(rd.frame),
+                          rd.cab ? "ON (the head's motion alone inside it)" : "OFF (the TAA's reprojection everywhere)");
+        }
+        if (hotkey(5, 'M')) {
+            rd.mask = !rd.mask;
+            simqvfr::logf("scs dlss: Ctrl+Alt+M: frame %llu: the history mask %s", static_cast<unsigned long long>(rd.frame),
+                          rd.mask ? "ON (DLSS leans on the current image where the game's TAA drops its history)" : "OFF");
+        }
+        if (hotkey(6, 'P')) {
+            rd.poseLag = rd.poseLag == 0 ? -1 : rd.poseLag == -1 ? 1 : 0;
+            simqvfr::logf("scs dlss: Ctrl+Alt+P: frame %llu: the located views taken: %s",
+                          static_cast<unsigned long long>(rd.frame),
+                          rd.poseLag == 0 ? "the first after the last submitted frame" : rd.poseLag < 0 ? "one before that" : "one after that");
+        }
+        if (hotkey(7, 'Z')) {
+            rd.captureArmed = true;
+            rd.captureFrame = rd.frame;
+            ++rd.captures;
+            simqvfr::logf("scs dlss: Ctrl+Alt+Z: frame %llu: capturing this frame's chains (DLSS %s, vectors %s)",
+                          static_cast<unsigned long long>(rd.frame), rd.hotOff ? "off" : "on", vectors_name(rd.vectors));
         }
         if (hotkey(3, 'O')) {
             rd.flip = (rd.flip + 1) % 4;
@@ -1208,7 +1470,10 @@ void dlss_release() {
     rd.stampAt = 0;
     rd.vec.Reset();
     rd.vecRtv.Reset();
+    rd.maskTex.Reset();
+    rd.maskRtv.Reset();
     rd.vecW = rd.vecH = 0;
+    rd.captureArmed = false;
     rd.vs.Reset();
     rd.ps.Reset();
     rd.ours.Reset();
@@ -1241,6 +1506,7 @@ void corner_dlss_configure(const CornerDlss& c) {
     rd.on = c.run.views > 0;
     rd.jitter = c.jitter;
     rd.vectors = c.vectors;
+    rd.cab = c.cab;
     rd.flip = c.flip;
     ourJitterNow.store(c.ourJitter || c.jitter == 1, std::memory_order_relaxed);
     simqvfr::DlssRun run = c.run;
@@ -1261,7 +1527,8 @@ void corner_dlss_configure(const CornerDlss& c) {
                   rd.on ? "ON" : "off", jitter_name(c.jitter), c.ourJitter ? " (and ours through the located FOV)" : "",
                   vectors_name(c.vectors), c.flip, c.cab ? "on" : "off", c.cabBox[0], c.cabBox[1], c.cabBox[2], c.cabBox[3],
                   c.cabBox[4], c.cabBox[5],
-                  simqvfr::kDevBuild ? "; Ctrl+Alt+L DLSS off/on, U the jitter, Y the vectors, O the jitter's signs" : "");
+                  simqvfr::kDevBuild ? "; Ctrl+Alt+L DLSS off/on, U the jitter, Y the vectors, O the jitter's signs, X the cab's box, M the history "
+                                     "mask, P the located views, Z a capture" : "");
 }
 
 void corner_dlss_live(bool on, int eyePreset, int focusPreset, int upscaler, int lightGlow) {

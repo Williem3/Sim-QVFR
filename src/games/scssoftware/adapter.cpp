@@ -341,7 +341,7 @@ private:
         c.run.gate = key(L"scs_dlss_gate", 0) != 0;
         c.jitter = std::clamp(key(L"scs_dlss_jitter", 0), 0, 2);
         c.ourJitter = key(L"scs_dlss_our_jitter", 0) != 0;
-        c.vectors = std::clamp(key(L"scs_dlss_vectors", 0), 0, 3);
+        c.vectors = std::clamp(key(L"scs_dlss_vectors", 0), 0, 5);
         c.flip = std::clamp(key(L"scs_dlss_flip", 0), 0, 3);
         c.cab = key(L"scs_dlss_cab", 1) != 0;
         wchar_t box[128] = L"";  // left,right,down,up,front,back in metres
