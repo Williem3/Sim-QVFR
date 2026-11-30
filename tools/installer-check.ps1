@@ -26,7 +26,11 @@ function Wait-Gone([scriptblock]$still, [int]$seconds = 60) {
     for ($i = 0; $i -lt $seconds * 4 -and (& $still); ++$i) { Start-Sleep -Milliseconds 250 }
 }
 
+# Windows keeps one uninstall entry per AppId: a test install takes it over, and its uninstall removes it, leaving a
+# real install without its Apps entry. So never beside one, registered or not.
 if (Test-Path -LiteralPath $uninstallKey) { throw "Sim-QVFR is installed for this user ($uninstallKey): uninstall it first, or test on another account" }
+$defaultInstall = Join-Path $env:LOCALAPPDATA 'Programs\Sim-QVFR\unins000.exe'
+if (Test-Path -LiteralPath $defaultInstall) { throw "Sim-QVFR is installed in $(Split-Path -Parent $defaultInstall): uninstall it first, or test on another account" }
 $Setup = (Resolve-Path -LiteralPath $Setup).Path
 $Stage = (Resolve-Path -LiteralPath $Stage).Path
 
