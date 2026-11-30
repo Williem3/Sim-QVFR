@@ -171,6 +171,18 @@ of that mod; community mods the same, from their own repositories.
   the first-party mods not installed under "More games from Sim-QVFR" (Install, and Go back when a backup is there),
   and Sim-QVFR's own mods now have Remove: `remove_first_party_mod` moves the folder into `mods\.backup` (Go back
   brings it), leaving `games\<id>\`; never while a game runs.
+- **The installer** (step 6, 2026-11-30): `packaging\installer\sim-qvfr.iss` (Inno Setup 6), built by `package.ps1
+  -Nightly -Installer` beside the zip as `sim-qvfr-setup-<release>.exe` (never `sim-qvfr-*.zip`: no update check takes
+  it) and attached by `publish-nightly.ps1`; with `-Sign` the setup and its uninstaller are signed with the same
+  certificate. A per-user install, no admin (`PrivilegesRequired=lowest`), into `%LOCALAPPDATA%\Programs\Sim-QVFR`,
+  fixed AppId, Start menu shortcut, optional desktop one, uninstall entry in Apps (HKCU). It installs exactly the
+  core-only package's files (its `sim-qvfr.ini` only where there is none), so the first start shows the game picker.
+  An opt-in page copies a portable folder's settings (`sim-qvfr.ini`, `profiles\`, `games\`; never program files,
+  mods or logs; the folder must hold `sim-qvfr-launcher.exe` or `sim-qvfr.ini`; `/COPYFROM=` for silent installs).
+  Updates stay the launcher's (the folder is the user's own). The uninstaller removes everything in the install folder
+  but, when kept (asked; the default, and silent; `/KEEPDATA=0|1`), `sim-qvfr.ini`, `profiles\`, `games\` and `logs\`:
+  what an update added and `update\` and `mods\` go too. It never touches another folder. `tools\installer-check.ps1`
+  checks it (file list = the package, silent install, use and update, uninstall, portable copy).
 - **Test packages** (`package.ps1 -TestBuild`, never with `-Sign`, never published): CMake `SIM_QVFR_TEST_BUILD`
   compiles in a local stand-in for the index and mod releases, `[mods] test_releases=<folder>` (its
   `sqvfr-mods-index.json` and `<tag>\<asset>`). Its installs skip GitHub's digest and the signature rule (a test

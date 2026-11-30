@@ -24,6 +24,9 @@
 # (no mods\, none in its SHA256.txt). Players pick their games from the mods index at the first start; each mod is
 # built, signed (with -Sign) and zipped on its own, dist\sqvfr-mod-<id>-<version>.zip, for its release.
 # -IncludeMods (local test packages only; publish-nightly.ps1 refuses it): mods\ in the package too, as before.
+# -Installer (with -Nightly): also sim-qvfr-setup-<release>.exe, the package's files as a per-user install (Inno Setup 6,
+# packaging\installer\sim-qvfr.iss; its ISCC.exe must be installed: https://jrsoftware.org/isdl.php). Signed with -Sign,
+# its uninstaller too. Never named sim-qvfr-*.zip: no launcher's update check takes it.
 # -TestBuild (local test packages only, never with -Sign): CMake SIM_QVFR_TEST_BUILD, so the launcher may take the
 # game picker's mods from a local stand-in ([mods] test_releases, src/launcher/mod_update.h) and says TEST BUILD.
 param([string]$Version = '',
@@ -37,12 +40,23 @@ param([string]$Version = '',
       [switch]$Nightly,
       [switch]$IncludeMods,  # local test packages only: mods\ inside the nightly package too
       [switch]$TestBuild,    # local test packages only: SIM_QVFR_TEST_BUILD (the game picker's local stand-in)
+      [switch]$Installer,    # with -Nightly: also sim-qvfr-setup-<release>.exe (Inno Setup 6)
       [switch]$NoScan,  # local builds only: skips the Windows Defender scan before zipping
       [string]$CertificateThumbprint = '4683DA63C881A76D5A1E803751B481F621ADF9C1',  # Certum, until 2027-11-04
       [string]$TimestampUrl = 'http://time.certum.pl')
 $ErrorActionPreference = 'Stop'
 if ($IncludeMods -and -not $Nightly) { throw '-IncludeMods is for nightly test packages (-Nightly)' }
 if ($TestBuild -and $Sign) { throw '-TestBuild is never signed: a test package is for trying things on this PC' }
+if ($Installer -and -not $Nightly) { throw '-Installer is for the nightly (-Nightly): the core-only package it installs' }
+if ($Installer -and $IncludeMods) { throw '-Installer installs the core only: not with -IncludeMods' }
+# Inno Setup 6's compiler, checked before anything is built.
+$iscc = ''
+if ($Installer) {
+    $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+              "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") + @((Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source) |
+            Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    if (-not $iscc) { throw 'Inno Setup 6 is not installed (no ISCC.exe): get it from https://jrsoftware.org/isdl.php, then run this again' }
+}
 
 # DLSS: the SDK checked before anything is built.
 if ($NgxSdk -and $NoDlss) { throw 'Pass -NgxSdk or -NoDlss, not both' }
@@ -383,6 +397,31 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "Windows Defender flagged a file under $scanned (defender_scan above)" }
     }
     Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $archive
+    # The installer: the package folder's files (core only) as a per-user install, beside the zip.
+    if ($Installer) {
+        $setupVersion = $Version -replace '-nightly$', ''  # sim-qvfr-setup-2.0.0.exe for 2.0.0-nightly
+        $isccArgs = @('/Q', "/DAppVersion=$Version", "/DSetupVersion=$setupVersion", "/DStageDir=$stage",
+                      "/DOutputDir=$(Split-Path -Parent $archive)")
+        if ($Sign) {
+            $isccArgs += @('/DSignSetup=1',
+                           "/Ssqvfrsign=`$q$signtool`$q sign /sha1 $CertificateThumbprint /fd sha256 /tr $TimestampUrl /td sha256 /d `$qSim-QVFR`$q `$f")
+        }
+        Invoke-Native 'ISCC' { & $iscc @isccArgs (Join-Path $work 'packaging\installer\sim-qvfr.iss') } | Out-Null
+        $setup = Join-Path (Split-Path -Parent $archive) "sim-qvfr-setup-$setupVersion.exe"
+        if (-not (Test-Path -LiteralPath $setup)) { throw "ISCC made no $setup" }
+        if ($Sign) {
+            $s = Get-AuthenticodeSignature -LiteralPath $setup
+            if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Thumbprint -ne $CertificateThumbprint) { throw "$setup isn't signed ($($s.Status))" }
+        }
+        if (-not $NoScan) {  # Windows Defender's verdict on the setup too
+            $setupScan = Join-Path $work 'setup-scan'
+            New-Item -ItemType Directory -Force -Path $setupScan | Out-Null
+            Copy-Item -LiteralPath $setup -Destination $setupScan
+            & $scanner -Folder $setupScan
+            if ($LASTEXITCODE -ne 0) { throw "Windows Defender flagged $setup (defender_scan above)" }
+        }
+        Write-Output "Installer:       $setup"
+    }
     # Each first-party mod on its own too (src/launcher/mod_update.h): sqvfr-mod-<id>-<version>.zip, the mod folder's
     # (signed) files and their SHA256.txt, for a release tagged mod-<id>-v<version>.
     if ($Nightly) {

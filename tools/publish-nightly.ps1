@@ -10,7 +10,8 @@
 #    nightly package itself: version <release>-nightly (SIM_QVFR_RELEASE's numbers in CMakeLists.txt, set by hand, no
 #    date; refused when its tag v<release>-nightly exists already, here or on GitHub: raise the release first), every
 #    test, Windows Defender's scan, the launcher, the layer and every mod DLL signed (package.ps1 -Sign: SimplySign
-#    Desktop logged in), the package, the SDK zip and one zip per mod with their SHA256 lists.
+#    Desktop logged in), the package, the installer (sim-qvfr-setup-<release>.exe, Inno Setup 6), the SDK zip and one
+#    zip per mod with their SHA256 lists.
 # 3. Each signature checked: valid and Sim-QVFR's own certificate (the pinned thumbprint).
 # 4. Release notes from the commit log since the last nightly tag; the mods changed since it (their sources, or the
 #    core's mod ABI and engine) get a mod-<id>-v<version> release of their own, <version> the mod's own (its
@@ -102,7 +103,7 @@ Remove-Item -LiteralPath $stableOut -Recurse -Force -ErrorAction SilentlyContinu
 
 Write-Host "== Nightly package of $short ($version)"
 if (Test-Path -LiteralPath $OutputDirectory) { Remove-Item -LiteralPath $OutputDirectory -Recurse -Force }
-$nightlyArgs = $common + @('-Nightly', '-OutputDirectory', $OutputDirectory)
+$nightlyArgs = $common + @('-Nightly', '-Installer', '-OutputDirectory', $OutputDirectory)  # the setup too (Inno Setup 6)
 if (-not $NoSign) { $nightlyArgs += '-Sign' }
 & powershell -ExecutionPolicy Bypass -File $package @nightlyArgs
 if ($LASTEXITCODE -ne 0) { throw 'The nightly package failed (build, tests, scan or signing): nothing is published' }
@@ -183,7 +184,8 @@ function Asset([string]$file) {
                        SHA256 = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant(); Path = $file }
 }
 $mainAssets = @(Asset (Join-Path $OutputDirectory "$($stage.Name).zip")) +
-              @(Get-ChildItem -LiteralPath $OutputDirectory -Filter "sqvfr-sdk-$version.zip" | ForEach-Object { Asset $_.FullName })
+              @(Get-ChildItem -LiteralPath $OutputDirectory -Filter "sqvfr-sdk-$version.zip" | ForEach-Object { Asset $_.FullName }) +
+              @(Get-ChildItem -LiteralPath $OutputDirectory -Filter "sim-qvfr-setup-$($version -replace '-nightly$', '').exe" | ForEach-Object { Asset $_.FullName })
 $modReleased = @(Invoke-Git tag --list 'mod-*-v*' | ForEach-Object { $_.ToString().Trim() })
 $modUnchanged = @()
 $modReleases = foreach ($id in $modsChanged) {
