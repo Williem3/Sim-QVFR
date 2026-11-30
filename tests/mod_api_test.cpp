@@ -1663,6 +1663,35 @@ void patches_game_code_tier() {
     check(!simqvfr::mod_api::manifest_patches_game_code(dir.wstring()), "tier: no mod.json: not that tier");
 }
 
+// A mod made for a newer Sim-QVFR (mod.json minSimQvfr): the core refuses it at load, before the trust check, with the
+// launcher's comparison (version_compare.h); a development core ("dev") and a mod without a floor load as before.
+void core_refuses_newer_mods() {
+    namespace fs = std::filesystem;
+    using simqvfr::mod_api::mod_needs_newer_core;
+    const fs::path dir = fs::temp_directory_path() / L"sqvfr-floor-test" / L"later";
+    std::error_code ec;
+    fs::remove_all(dir.parent_path(), ec);
+    fs::create_directories(dir);
+    std::ofstream(dir / L"mod.json", std::ios::binary) << R"({"id":"later","version":"1.0.0","minSimQvfr":"2.1.0","dll":"later.dll"})";
+    std::ofstream(dir / L"later.dll", std::ios::binary) << "not loaded";
+    const std::string why = mod_needs_newer_core(dir.wstring(), L"2.0.0-nightly (abc1234)");
+    check(why.find("2.1.0") != std::string::npos && why.find("2.0.0-nightly") != std::string::npos,
+          "floor: a mod that needs 2.1.0 on a 2.0.0-nightly core: refused, both versions said");
+    check(mod_needs_newer_core(dir.wstring(), L"2.1.0").empty() && mod_needs_newer_core(dir.wstring(), L"2.1.1-nightly").empty() &&
+              mod_needs_newer_core(dir.wstring(), L"dev").empty(),
+          "floor: a core as new or newer, or a development core: loads");
+    simqvfr::mod_api::TrustVerdict verdict;
+    std::string loadWhy;
+    const auto refused = simqvfr::mod_api::load_checked_mod((dir / L"later.dll").wstring(), L"later",
+                                                            (dir.parent_path() / L"sim-qvfr.ini").wstring(), nullptr, false,
+                                                            false, verdict, loadWhy, L"2.0.0-nightly (abc1234)");
+    check(!refused && loadWhy.find("needs Sim-QVFR 2.1.0") != std::string::npos && verdict.why == loadWhy,
+          "floor: load_checked_mod refuses it before the trust check, the reason for the log");
+    std::ofstream(dir / L"mod.json", std::ios::binary) << R"({"id":"later","version":"1.0.0","dll":"later.dll"})";
+    check(mod_needs_newer_core(dir.wstring(), L"2.0.0").empty(), "floor: none in mod.json: any core");
+    fs::remove_all(dir.parent_path(), ec);
+}
+
 int SIM_QVFR_TEST_MAIN() {
     refuses_other_tables();
     defaults_beyond_the_table();
@@ -1673,6 +1702,7 @@ int SIM_QVFR_TEST_MAIN() {
     scs_through_the_tables();
     trust_rules();
     patches_game_code_tier();
+    core_refuses_newer_mods();
     scs_dll_through_the_loader();
     host_d3d11_hooks_on_warp();
     host_table_filled();

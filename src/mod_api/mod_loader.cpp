@@ -10,6 +10,8 @@
 #include "../json.h"
 #include "../log.h"
 #include "../module_path.h"
+#include "../version_compare.h"
+#include "launcher_version.h"
 
 namespace simqvfr::mod_api {
 
@@ -61,7 +63,7 @@ std::unique_ptr<PluginAdapter> load_mod_dll(const std::wstring& path, const game
 
 std::unique_ptr<PluginAdapter> load_checked_mod(const std::wstring& path, const std::wstring& id, const std::wstring& ini,
                                                 const games::GameInfo* game, bool firstPartyPath, bool onlineLaunch,
-                                                TrustVerdict& verdict, std::string& why) {
+                                                TrustVerdict& verdict, std::string& why, const std::wstring& core) {
     verdict = {};
     if (!std::filesystem::path(path).is_absolute()) {
         why = "not a full path: " + narrow(path);
@@ -76,6 +78,14 @@ std::unique_ptr<PluginAdapter> load_checked_mod(const std::wstring& path, const 
         why = (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND ? "no mod at "
                                                                                                  : "the mod can't be opened: ") +
               narrow(path);
+        verdict.why = why;
+        return nullptr;
+    }
+    // A mod made for a newer Sim-QVFR may call host services this core doesn't have: never loaded.
+    const std::string tooOld = mod_needs_newer_core(std::filesystem::path(path).parent_path().wstring(), core);
+    if (!tooOld.empty()) {
+        CloseHandle(hold);
+        why = tooOld;
         verdict.why = why;
         return nullptr;
     }
@@ -145,6 +155,24 @@ std::mutex loadedMutex;
 std::vector<LoadedModSettings> loaded;
 
 }  // namespace
+
+std::wstring core_version() {
+    const std::string v = SIM_QVFR_VERSION;
+    return std::wstring(v.begin(), v.end());
+}
+
+std::string mod_needs_newer_core(const std::wstring& modFolder, const std::wstring& core) {
+    std::string text;
+    json::Value root;
+    if (modFolder.empty() || !read_small(std::filesystem::path(modFolder) / L"mod.json", text) || !json::parse(text, root) ||
+        root.type != json::Value::Type::Object)
+        return {};
+    const std::string floor = root.string_at("minSimQvfr");
+    if (floor.size() > 40 || !core_older_than(utf8_wide(floor), core))
+        return {};
+    return "it needs Sim-QVFR " + floor + " or newer (its mod.json minSimQvfr), this is " + narrow(core) +
+           ": update Sim-QVFR first";
+}
 
 LoadedModSettings read_loaded_mod_settings(const std::wstring& id, const std::wstring& folder) {
     LoadedModSettings m;

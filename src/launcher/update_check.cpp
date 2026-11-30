@@ -12,52 +12,15 @@
 #include <winhttp.h>
 
 #include "../json.h"
+#include "../version_compare.h"
 #include "../lang.h"
 #include "launch_plan.h"
 
 namespace simqvfr::launcher {
 namespace {
 
-// The version's leading numbers: up to the first character that is neither a digit nor a dot (after a "v").
-std::vector<int> numbers(const std::wstring& version) {
-    std::vector<int> out;
-    size_t i = 0;
-    while (i < version.size() && (std::iswspace(version[i]) || version[i] == L'v' || version[i] == L'V'))
-        ++i;
-    while (i < version.size() && std::iswdigit(version[i])) {  // none for "dev" and the like
-        int n = 0;
-        while (i < version.size() && std::iswdigit(version[i]))
-            n = n * 10 + (version[i++] - L'0');
-        out.push_back(n);
-        if (i < version.size() && version[i] == L'.')
-            ++i;
-        else
-            break;
-    }
-    // An older dated nightly ("1.3.0-nightly.20261124"; now "2.0.0-nightly", numbered by hand): its date as one more
-    // number. Only right after the numbers, so "-beta" and the commit in brackets still end them.
-    static constexpr wchar_t kNightly[] = L"-nightly.";
-    constexpr size_t kNightlyLength = std::size(kNightly) - 1;
-    if (!out.empty() && version.compare(i, kNightlyLength, kNightly) == 0) {
-        size_t j = i + kNightlyLength;
-        int n = 0;
-        const size_t start = j;
-        while (j < version.size() && std::iswdigit(version[j]) && j - start < 9)
-            n = n * 10 + (version[j++] - L'0');
-        if (j > start) {
-            out.push_back(n);
-            // A second nightly of the same day ("1.3.0-nightly.20261124.2"): its count as one more number.
-            if (j + 1 < version.size() && version[j] == L'.' && std::iswdigit(version[j + 1])) {
-                int count = 0;
-                const size_t from = ++j;
-                while (j < version.size() && std::iswdigit(version[j]) && j - from < 4)
-                    count = count * 10 + (version[j++] - L'0');
-                out.push_back(count);
-            }
-        }
-    }
-    return out;
-}
+// The version's numbers (version_compare.h, shared with the core's mod loader).
+std::vector<int> numbers(const std::wstring& version) { return version_numbers(version); }
 
 }  // namespace
 
@@ -73,17 +36,7 @@ bool skipped_release(const std::wstring& tag, const std::wstring& skip) {
     return known_version(tag) && known_version(skip) && compare_versions(tag, skip) == 0;
 }
 
-int compare_versions(const std::wstring& a, const std::wstring& b) {
-    const std::vector<int> x = numbers(a), y = numbers(b);
-    if (x.empty() || y.empty())
-        return 0;
-    for (size_t i = 0; i < std::max(x.size(), y.size()); ++i) {
-        const int p = i < x.size() ? x[i] : 0, q = i < y.size() ? y[i] : 0;
-        if (p != q)
-            return p < q ? -1 : 1;
-    }
-    return 0;
-}
+int compare_versions(const std::wstring& a, const std::wstring& b) { return compare_version_numbers(a, b); }
 
 namespace {
 
