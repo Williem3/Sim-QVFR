@@ -16,6 +16,26 @@ namespace {
 
 namespace fs = std::filesystem;
 
+// The quoted tokens of one VDF line, with Steam's backslash escapes removed.
+std::vector<std::string> quoted_tokens(const std::string& line) {
+    std::vector<std::string> out;
+    for (size_t i = 0; i < line.size();) {
+        const size_t open = line.find('"', i);
+        if (open == std::string::npos)
+            break;
+        std::string token;
+        size_t j = open + 1;
+        for (; j < line.size() && line[j] != '"'; ++j) {
+            if (line[j] == '\\' && j + 1 < line.size())
+                ++j;
+            token += line[j];
+        }
+        out.push_back(token);
+        i = j + 1;
+    }
+    return out;
+}
+
 bool is_variable_name(const std::string& s) {
     if (s.empty() || !(isalpha(static_cast<unsigned char>(s[0])) || s[0] == '_'))
         return false;
@@ -346,23 +366,66 @@ std::vector<std::wstring> steam_libraries(const std::string& vdf) {
     std::string line;
     while (std::getline(lines, line)) {
         // "path"		"D:\\SteamLibrary"
-        std::vector<std::string> quoted;
-        for (size_t i = 0; i < line.size();) {
-            const size_t open = line.find('"', i);
-            if (open == std::string::npos)
-                break;
-            std::string token;
-            size_t j = open + 1;
-            for (; j < line.size() && line[j] != '"'; ++j) {
-                if (line[j] == '\\' && j + 1 < line.size())
-                    ++j;
-                token += line[j];
-            }
-            quoted.push_back(token);
-            i = j + 1;
-        }
+        const std::vector<std::string> quoted = quoted_tokens(line);
         if (quoted.size() == 2 && _stricmp(quoted[0].c_str(), "path") == 0 && !quoted[1].empty())
             out.push_back(widen(quoted[1]));
+    }
+    return out;
+}
+
+std::vector<std::wstring> steam_libraries_for_app(const std::string& vdf, const std::wstring& appId) {
+    const std::string id = narrow(appId);
+    if (id.empty())
+        return {};
+    std::vector<std::wstring> out;
+    std::istringstream lines(vdf);
+    std::string line;
+    std::wstring library;
+    int depth = 0;
+    int appsDepth = 0;
+    bool pendingApps = false;
+    bool matched = false;
+    while (std::getline(lines, line)) {
+        const std::vector<std::string> quoted = quoted_tokens(line);
+        // Collect a whole library object before deciding: VDF objects are unordered, so "apps" can precede
+        // "path", and nothing after a library's closing brace belongs to it.
+        if (depth == 2 && quoted.size() == 2 && _stricmp(quoted[0].c_str(), "path") == 0 && !quoted[1].empty())
+            library = widen(quoted[1]);
+        if (depth == 2 && quoted.size() == 1 && _stricmp(quoted[0].c_str(), "apps") == 0)
+            pendingApps = true;
+        // An installed game is listed by its app id in its library's "apps" object. Reading that list costs no
+        // filesystem access, so a library on an empty card reader is never touched for a game Steam says isn't there.
+        if (appsDepth > 0 && depth == appsDepth && quoted.size() >= 2 && _stricmp(quoted[0].c_str(), id.c_str()) == 0)
+            matched = true;
+        bool inQuote = false, escaped = false;
+        for (const char c : line) {
+            if (escaped) {
+                escaped = false;
+            } else if (inQuote && c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                inQuote = !inQuote;
+            } else if (!inQuote) {
+                if (c == '{') {
+                    ++depth;
+                    if (pendingApps) {
+                        appsDepth = depth;
+                        pendingApps = false;
+                    }
+                } else if (c == '}' && depth > 0) {
+                    --depth;
+                    if (appsDepth > 0 && depth < appsDepth)
+                        appsDepth = 0;  // the apps object closed
+                    if (depth <= 1) {  // the library object closed
+                        if (matched && !library.empty() && std::find(out.begin(), out.end(), library) == out.end())
+                            out.push_back(library);
+                        library.clear();
+                        matched = appsDepth = 0;
+                        pendingApps = false;
+                    }
+                }
+            }
+        }
     }
     return out;
 }

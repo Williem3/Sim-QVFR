@@ -108,6 +108,10 @@ std::wstring environment_block(const std::vector<std::wstring>& current,
 // Steam library folders from libraryfolders.vdf ("path" entries, unescaped).
 std::vector<std::wstring> steam_libraries(const std::string& vdf);
 
+// Steam libraries whose "apps" object lists `appId` (Steam's own record of where a game is installed). Reading the
+// VDF avoids touching library folders on unavailable drives for games that aren't installed there.
+std::vector<std::wstring> steam_libraries_for_app(const std::string& vdf, const std::wstring& appId);
+
 // UTF-8 <-> UTF-16 (text.h), by the names the launcher has always called them.
 using simqvfr::narrow;
 using simqvfr::widen;

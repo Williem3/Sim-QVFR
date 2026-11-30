@@ -316,12 +316,88 @@ int SIM_QVFR_TEST_MAIN() {
     check(entries == wantEnv && block.size() >= 2 && block[block.size() - 1] == L'\0' && block[block.size() - 2] == L'\0',
           "environment block: inherited SIM_QVFR_* dropped, names case-insensitive, sorted, double NUL");
 
-    // Steam libraries.
+    // Steam libraries, and which of them Steam says holds a game.
     const std::string vdf = "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"C:\\\\Program Files (x86)\\\\Steam\"\n"
-                            "\t\t\"label\"\t\t\"\"\n\t}\n\t\"1\"\n\t{\n\t\t\"path\"\t\t\"K:\\\\SteamLibrary\"\n\t}\n}\n";
+                            "\t\t\"label\"\t\t\"\"\n\t\t\"apps\"\n\t\t{\n\t\t\t\"3058630\"\t\t\"1\"\n\t\t}\n\t}\n"
+                            "\t\"1\"\n\t{\n\t\t\"path\"\t\t\"K:\\\\SteamLibrary\"\n\t\t\"apps\"\n\t\t{\n"
+                            "\t\t\t\"805550\"\t\t\"2\"\n\t\t}\n\t}\n}\n";
     const auto libraries = steam_libraries(vdf);
     check(libraries.size() == 2 && libraries[0] == L"C:\\Program Files (x86)\\Steam" && libraries[1] == L"K:\\SteamLibrary",
           "Steam library paths read from libraryfolders.vdf");
+    check(steam_libraries_for_app(vdf, L"3058630") == std::vector<std::wstring>{L"C:\\Program Files (x86)\\Steam"} &&
+              steam_libraries_for_app(vdf, L"805550") == std::vector<std::wstring>{L"K:\\SteamLibrary"} &&
+              steam_libraries_for_app(vdf, L"999999").empty(),
+          "a game is looked for only in the libraries that list its app id");
+
+    // A key with the same id outside the "apps" object is not an installation; "apps" can precede "path", and a
+    // library without a "path" must not inherit the previous one's, and braces/quotes in a label are not structure.
+    const std::string nested = R"("libraryfolders"
+{
+	"0"
+	{
+		"path"		"C:\\Steam"
+		"apps"
+		{
+			"805550"		"1"
+		}
+		"other"
+		{
+			"3058630"		"2"
+		}
+	}
+}
+)";
+    check(steam_libraries_for_app(nested, L"3058630").empty() &&
+              steam_libraries_for_app(nested, L"805550") == std::vector<std::wstring>{L"C:\\Steam"},
+          "only keys inside a library's apps object count as installed");
+
+    const std::string reordered = R"("libraryfolders"
+{
+	"0"
+	{
+		"apps"
+		{
+			"3058630"		"1"
+		}
+		"path"		"C:\\Steam"
+	}
+	"1"
+	{
+		"apps"
+		{
+			"3058630"		"2"
+		}
+	}
+}
+)";
+    check(steam_libraries_for_app(reordered, L"3058630") == std::vector<std::wstring>{L"C:\\Steam"},
+          "apps before path still matches, and a library without a path is skipped");
+
+    const std::string tricky = R"("libraryfolders"
+{
+	"0"
+	{
+		"path"		"C:\\Program Files (x86)\\Steam"
+		"label"		"a { brace } and \"quote\""
+		"apps"
+		{
+			"3058630"		"1"
+		}
+	}
+	"1"
+	{
+		"path"		"K:\\SteamLibrary"
+		"apps"
+		{
+			"3058630"		"2"
+		}
+	}
+}
+)";
+    check(steam_libraries_for_app(tricky, L"3058630") ==
+              std::vector<std::wstring>{L"C:\\Program Files (x86)\\Steam", L"K:\\SteamLibrary"} &&
+              steam_libraries_for_app(tricky, L"").empty(),
+          "escaped braces and quotes in a label are not structure; one app can be in several libraries");
 
     // JSON round trip, escapes included.
     simqvfr::json::Value v, back;
