@@ -192,6 +192,9 @@ public:
     // without a twin is the game's own.
     void draw(ID3D11DeviceContext* c, ch::Entry entry) {
         census_.note_draw();
+        pass_.note_draw();
+        if (pass_.fullSceneOpen)
+            ++passDraws_[pass_.fullScenePassInFrame < 15 ? pass_.fullScenePassInFrame : 15];
         restore_ = Restore::none;
         if (!pass_.real_eye_pass() || !atlas_.valid() || backend_ == MultiView::none)
             return;
@@ -348,6 +351,7 @@ public:
     // Every xrEndFrame (the layer's frame_end).
     void end_frame() {
         const unsigned long long frame = frame_.fetch_add(1) + 1;
+        log_marks(frame);
         pass_.frame_end();
         stats_.log_frame(frame, compositor_.frames(0), compositor_.frames(1));
         census_.frame_end(frame);
@@ -548,6 +552,34 @@ private:
     AtlasLayout atlas_;
     FocusMapping mapping_ = centred_focus_mapping(kDefaultFocusFraction, kDefaultFocusFraction);
     int remapEye_ = -1;
+    // Diagnostics (rf2 passes): which scene passes drew in the frame.
+    unsigned passDraws_[16]{};
+    unsigned lastPassDraws_[16]{};
+    unsigned lastPasses_ = 0;
+    void pass_summary(char* out, size_t n, unsigned passes) const {
+        int len = snprintf(out, n, "passes=%u draws:", passes);
+        for (int i = 1; i < 16 && len > 0 && static_cast<size_t>(len) < n; ++i)
+            if (passDraws_[i])
+                len += snprintf(out + len, n - static_cast<size_t>(len), " %d=%u", i, passDraws_[i]);
+    }
+    void log_marks(unsigned long long frame) {
+        const unsigned passes = pass_.fullScenePassInFrame;
+        bool changed = passes != lastPasses_;
+        for (int i = 0; i < 16; ++i)
+            if ((passDraws_[i] != 0) != (lastPassDraws_[i] != 0))
+                changed = true;
+        char s[256];
+        pass_summary(s, sizeof s, passes);
+        if (changed && passes)
+            simqvfr::logf("rf2 passes: frame %llu %s", frame, s);
+        if (passes) {
+            lastPasses_ = passes;
+            for (int i = 0; i < 16; ++i)
+                lastPassDraws_[i] = passDraws_[i];
+        }
+        for (int i = 0; i < 16; ++i)
+            passDraws_[i] = 0;
+    }
     Saved saved_;
     Restore restore_ = Restore::none;
     bool instancedDraw_ = false;

@@ -114,25 +114,34 @@ void regulator_checks() {
 }
 
 void pass_checks() {
-    PassState p;
-    int doubled[2] = {}, composed = -1;
-    for (unsigned pass = 1; pass <= 8; ++pass) {
-        p.note_full_scene_bind(true);
-        if (p.real_eye_pass())
-            ++doubled[p.eye_for_current_pass()];
-        p.note_full_scene_bind(false);
-        if (pass == 3 || pass == 6) {
+    // The eye passes are the scene passes that draw: the 1st-3rd drawing pass is the left eye, the 4th and 5th the right one.
+    const auto run = [](PassState& p, unsigned passes, unsigned drawMask, int& left, int& right, int& composed) {
+        left = right = 0;
+        composed = -1;
+        for (unsigned pass = 1; pass <= passes; ++pass) {
+            p.note_full_scene_bind(true);
+            if (drawMask & (1u << pass))
+                p.note_draw();
+            if (p.real_eye_pass())
+                ++(p.eye_for_current_pass() == 0 ? left : right);
+            p.note_full_scene_bind(false);
             const int eye = p.consume_composite_eye(1);
-            composed = composed < 0 ? eye : composed * 10 + eye;
+            if (eye >= 0)
+                composed = composed < 0 ? eye : composed * 10 + eye;
         }
-    }
-    check(doubled[0] == 3 && doubled[1] == 2 && composed == 1, "passes: 2, 3, 5 draw the left eye, 6 and 8 the right one; "
-                                                               "left composed after 3, right after 6");
+    };
+    int left = 0, right = 0, composed = -1;
+    PassState p;
+    run(p, 8, (1u << 2) | (1u << 3) | (1u << 5) | (1u << 6) | (1u << 8), left, right, composed);
+    check(left == 3 && right == 2 && composed == 1, "passes: drawing passes 2, 3, 5 draw the left eye, 6 and 8 the right one; "
+                                                   "left composed after the 2nd, right after the 4th");
     check(p.consume_composite_eye(1) == -1, "passes: an eye is composed once a frame");
     p.frame_end();
-    check(!p.real_eye_pass() && p.fullScenePassInFrame == 0, "passes: a frame end starts the count again");
+    check(!p.real_eye_pass() && p.fullScenePassInFrame == 0 && p.drawPassInFrame == 0, "passes: a frame end starts the count again");
+    PassState q;
+    run(q, 10, (1u << 2) | (1u << 3) | (1u << 5) | (1u << 7) | (1u << 9), left, right, composed);
+    check(left == 3 && right == 2 && composed == 1, "passes: an empty pass before the right eye (drawing 2, 3, 5, 7, 9) changes nothing");
 }
-
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
