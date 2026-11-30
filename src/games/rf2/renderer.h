@@ -52,6 +52,7 @@ public:
 
     // The backend the device offers (lmu::mvr_probe_backend; [experiment] multi_view_software=1 asks for instancing),
     // and whether instancing can take over if NVIDIA's two views are refused at a draw.
+    MultiView multi_view_backend() const { return backend_.load(); }  // the overlay badge reads it
     void set_backend(MultiView backend, bool canInstance) {
         backend_ = backend;
         canInstance_ = canInstance;

@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <d3d11_4.h>
 
+#include <atomic>
 #include <cmath>
 
 #include "../../engine/context_hooks.h"
@@ -82,6 +83,17 @@ public:
         if (analysis())
             renderer.set_focus_look(feather, cornerRadius, outline, outlineColor, offsetDegrees);
     }
+    // The overlay badge: how the focus views are drawn. NVIDIA's multi-view is MVR; instancing is the software one (as in LMU).
+    simqvfr::games::QvfrMultiView qvfr_multi_view() const override {
+        using simqvfr::games::QvfrMultiView;
+        if (!analysis() || !hooked_)
+            return QvfrMultiView::none;
+        switch (renderer.multi_view_backend()) {
+            case MultiView::nvidia: return QvfrMultiView::nvidia;
+            case MultiView::instancing: return QvfrMultiView::software;
+            default: return QvfrMultiView::none;
+        }
+    }
     void views_offered(uint32_t width, uint32_t height) override { renderer.set_eye_size(width, height); }
 
     void instance_created(const wchar_t* ini, const wchar_t* mode) override {
@@ -158,7 +170,8 @@ public:
     }
 
 private:
-    bool shaderProbe_ = false, hooked_ = false;
+    bool shaderProbe_ = false;
+    std::atomic<bool> hooked_{false};  // read by the overlay thread (qvfr_multi_view)
 };
 
 Rf2Adapter g_adapter;
