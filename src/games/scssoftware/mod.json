@@ -2,6 +2,7 @@
   "abi": 1,
   "id": "scs",
   "name": "SCS Software's truck simulators",
+  "description": "Williem3's (Honest) own mod for American Truck Simulator and Euro Truck Simulator 2",
   "author": "Sim-QVFR",
   "version": "1.0.0",
   "minSimQvfr": "2.0.0",

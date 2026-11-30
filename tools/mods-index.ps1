@@ -70,7 +70,8 @@ function Update-ModsIndex($Index, $ModJson, [string]$Zip, [string]$Version) {
         size = (Get-Item -LiteralPath $Zip).Length; sha256 = (Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash
         minSimQvfr = [string]$ModJson.minSimQvfr })
     $game = @($ModJson.games | ForEach-Object { [string]$_.id } | Where-Object { $_ }) | Select-Object -First 1
-    $description = if ($ModJson.description) { [string]$ModJson.description } else { "Sim-QVFR's own mod for $($ModJson.name)" }
+    # Sim-QVFR's own mods carry it in mod.json; one without falls back to the same wording, by its name.
+    $description = if ($ModJson.description) { [string]$ModJson.description } else { "Williem3's (Honest) own mod for $($ModJson.name)" }
     $mods = @($Index.mods | Where-Object { $_ })
     $entry = $mods | Where-Object { $_.id -eq $id } | Select-Object -First 1
     if (-not $entry) {

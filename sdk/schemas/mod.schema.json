@@ -47,6 +47,11 @@
       "type": "string",
       "maxLength": 60
     },
+    "description": {
+      "description": "Optional: a line about the mod (up to 300 characters), shown with it where Sim-QVFR lists mods.",
+      "type": "string",
+      "maxLength": 300
+    },
     "author": {
       "description": "Shown in Settings > Mods (up to 60 characters).",
       "type": "string",
