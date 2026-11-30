@@ -26,6 +26,8 @@ void activate(Ctl id, int option) {
     }
     if (developer_press(id))  // the Developer tab's switches (developer.cpp)
         return;
+    if (game_picker_press(id, option))  // the game picker and More games (game_picker_ui.cpp)
+        return;
     if (mods_press(id, option))  // the Mods card (pane_mods.cpp)
         return;
     switch (id) {
@@ -654,6 +656,10 @@ void on_key(WPARAM key) {
     }
     if (key == 'K' && GetKeyState(VK_CONTROL) < 0) {  // Ctrl+K: Find a setting
         open_search();
+        return;
+    }
+    if (key == VK_ESCAPE && app.pickerOpen) {  // the game picker: Esc skips it (not while it installs)
+        close_game_picker(true);
         return;
     }
     if (key == VK_ESCAPE && app.searchOpen) {

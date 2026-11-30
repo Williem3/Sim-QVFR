@@ -17,6 +17,7 @@
 #include "../launch_watch.h"
 #include "../lmu_game_settings.h"
 #include "../mod_catalog.h"
+#include "../game_picker.h"
 #include "../mod_update.h"
 #include "../layer_order.h"
 #include "../preflight.h"
@@ -194,7 +195,13 @@ enum Ctl {
     // The Details window's own: close (and Done), Technical details, Copy the hash, Show in Explorer, View Source,
     // Remove Mod…, Approve…, Open on the Game tab.
     kModDetailClose, kModDetailTech, kModDetailCopy, kModDetailFolder, kModDetailSource, kModDetailRemove, kModDetailApprove,
-    kModDetailSettings
+    kModDetailSettings,
+    // The game picker (game_picker_ui.cpp, a nightly's first start): a mod's tick and its Retry (+ its row), Select found
+    // games, Skip for now, Install, Retry reading the index. Settings > Mods' More games from Sim-QVFR: a mod's Install
+    // and Go back (+ its row).
+    kPickerTick0, kPickerTickLast = kPickerTick0 + 15, kPickerRetry0, kPickerRetryLast = kPickerRetry0 + 15,
+    kPickerSelectFound, kPickerSkip, kPickerInstall, kPickerRetryIndex,
+    kMoreInstall0, kMoreInstallLast = kMoreInstall0 + 15, kMoreRestore0, kMoreRestoreLast = kMoreRestore0 + 15
 };
 
 // A panel (panels.cpp): a modal card over the dimmed window for what doesn't fit a card.
@@ -267,6 +274,12 @@ inline constexpr UINT kModWorkMessage = WM_APP + 10;
 // Going back to stable (a nightly's Settings panel): the newest stable release looked up on a worker, its message a new
 // UpdateResult.
 inline constexpr UINT kStableFoundMessage = WM_APP + 11;
+
+// The mods index read, and the game picker's or More games' installs (game_picker_ui.cpp), done on a worker: each
+// message a new GamesWork.
+inline constexpr UINT kGamesWorkMessage = WM_APP + 12;
+struct GamesWork;
+void games_work_done(GamesWork* work);
 struct ModWork;
 void mods_work_done(ModWork* work);
 // A mod's zip to add (Settings > Mods: Add a mod…, or dropped on the window): unpacked and checked on a worker, then
@@ -600,6 +613,21 @@ struct App {
     std::map<std::wstring, std::wstring> modUpdateErrors;  // a community mod's releases that couldn't be read, and why
     // Sim-QVFR's own mods with a newer release (the mods index) this Sim-QVFR is too old for: what to say, by id.
     std::map<std::wstring, std::wstring> modNeedsNewerCore;
+    // Sim-QVFR's own mods not installed, from the mods index (game_picker_ui.cpp): the first start's picker (open over
+    // everything while `pickerOpen`) and Settings > Mods' More games. Each row's install state: 0 none, 1 waiting,
+    // 2 installing, 3 done, 4 failed (its error).
+    struct GameRow {
+        PickerEntry entry;
+        int state = 0;
+        std::wstring error;
+    };
+    std::vector<GameRow> gameRows;
+    int gamesIndex = 0;          // 0 not read, 1 reading, 2 read, 3 couldn't be read (gamesIndexError)
+    std::wstring gamesIndexError;
+    ModsIndex gamesIndexData;  // as last read
+    bool pickerOpen = false, gamesInstalling = false;
+    InstallProgress gamesProgress;
+    float pickerScroll = 0, pickerScrollMax = 0;
     bool modsChecked = false, modsBusy = false;
     int modDetail = -1;           // the mod whose Details are open over the Settings panel (pane_mods.cpp); -1 none
     bool modDetailTech = false;   // its Technical details shown
@@ -837,7 +865,22 @@ float panel_content(PanelKind kind, float x, float y, float w, bool draw);
 void open_panel(PanelKind kind);
 void close_panel();
 void panel_overlay();
-void mod_details_overlay();  // a mod's Details over the Settings panel (pane_mods.cpp)
+void mod_details_overlay();
+// The nightly's first-start game picker (game_picker_ui.cpp): shown when [mods] picked isn't set and no first-party mod
+// is installed; over everything, only it answers while open.
+void start_game_picker_if_needed();
+void game_picker_overlay();
+bool game_picker_press(Ctl id, int option);
+void close_game_picker(bool skipped);
+// Settings > Mods' "More games from Sim-QVFR": the mods index read once a session (or again on Check for Updates), the
+// group drawn into the Settings panel.
+void read_games_index();
+// The rows again from the index last read (a mod installed, removed or gone back), without reading it again.
+void refresh_game_rows();
+class Body;
+void more_games_group(Body& b);
+// The package's mods folder (pane_mods.cpp).
+std::wstring launcher_mods_folder();  // a mod's Details over the Settings panel (pane_mods.cpp)
 void close_mod_details();
 
 // accessibility.cpp: UI Automation (screen readers): the window's provider (WM_GETOBJECT), the focus and state events

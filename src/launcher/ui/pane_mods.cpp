@@ -67,6 +67,12 @@ std::wstring core_version() {
     return std::wstring(v.begin(), v.end());
 }
 
+}  // namespace
+
+std::wstring launcher_mods_folder() { return mods_folder_path(); }
+
+namespace {
+
 std::wstring short_hash(const std::string& sha) { return std::wstring(sha.begin(), sha.begin() + std::min<size_t>(12, sha.size())); }
 
 std::wstring widen_reason(const std::string& why) { return std::wstring(why.begin(), why.end()); }
@@ -217,6 +223,30 @@ void remove_mod(size_t i) {
     const ModEntry& m = app.mods[i];
     if (m.developer) {  // the developer's own build folder: theirs to change, never the Recycle Bin's
         notify(tr(L"Not removed"), tr(L"This mod is in your developer folder: remove it there, or turn developer mode off."));
+        return;
+    }
+    if (mod_api::first_party_mod(m.id)) {  // Sim-QVFR's own: into mods\.backup, so More games can bring it back
+        if (game_running()) {
+            notify(tr(L"Not removed"), tr(L"Close the game first: the mod’s DLL is in use."));
+            return;
+        }
+        Sheet s;
+        s.title = trf(L"Remove {mod}?", {{L"mod", m.name}});
+        s.text = tr(L"Its files go to the mods folder’s backup: Settings > Mods, More games from Sim-QVFR can bring it "
+                    L"back, or install it again. Your settings for its games stay.");
+        s.buttons = {tr(L"Cancel"), tr(L"Remove")};
+        s.focus = 0;
+        s.danger = true;
+        s.done = [id = m.id, version = m.version](int button, const std::wstring&) {
+            if (button != 1)
+                return;
+            const InstallResult r = remove_first_party_mod(mods_folder_path(), id, version);
+            app.modsMessage = r.ok ? tr(L"Removed. Its games are gone from the launcher; More games can bring it back.") : r.error;
+            app.modsTone = r.ok ? 0 : 2;
+            mods_refresh();
+            refresh_game_rows();  // More games lists it again
+        };
+        open_sheet(std::move(s));
         return;
     }
     Sheet s;
@@ -919,7 +949,6 @@ void mod_details_overlay() {
     }
     const ModEntry& m = app.mods[i];
     const ModStatus& st = app.modStatus[i];
-    const bool own = mod_api::first_party_mod(m.id);
     Canvas& cv = app.canvas;
     const float W = cv.width(), H = cv.height();
     cv.fill({0, 0, W, H}, {0, app.dark ? 0.45f : 0.25f});
@@ -955,11 +984,11 @@ void mod_details_overlay() {
     cv.push_clip(body);
     details_content(i, body.x, body.y - app.modDetailScroll, body.w, true);
     cv.pop_clip();
-    // Footer: Remove Mod… (not Sim-QVFR's own) leading; View Source and the main button trailing.
+    // Footer: Remove Mod… leading; View Source and the main button trailing.
     const float fy = card.bottom() - footerH;
     cv.line(card.x, fy + 0.5f, card.right(), fy + 0.5f, col(app.c->separator), 1);
     const float by = fy + (footerH - t::kControlHeight) / 2;
-    if (!own) {
+    {  // Sim-QVFR's own too: into mods\.backup (remove_mod)
         const std::wstring label = tr(L"Remove Mod…");
         button(kModDetailRemove, {card.x + pad - 8, by, button_width(label), t::kControlHeight}, label, Btn::Danger);
     }
@@ -1115,6 +1144,10 @@ void mods_work_done(ModWork* raw) {
         app.modsTone = 2;
     }
     mods_refresh();
+#if defined(SIM_QVFR_NIGHTLY)
+    if (w->result.ok)
+        refresh_game_rows();  // More games: a mod gone back to may be listed again, or no longer
+#endif
     // A community mod's new file: still approved (its author signed it as the approved one), or to approve again.
     if (w->result.ok && !mod_api::first_party_mod(w->id))
         for (size_t k = 0; k < app.mods.size() && k < app.modStatus.size(); ++k)
@@ -1399,7 +1432,7 @@ void settings_rows_of(Body& b, size_t i, int section) {
             tip_hits(id, s.tooltip);
     }
 }
-
+
 void settings_rows(Body& b, size_t i, int section) {
     const ModEntry& m = app.mods[i];
     if (section >= 0 && static_cast<size_t>(section) < m.settings.size()) {
@@ -1546,6 +1579,9 @@ bool mods_press(Ctl id, int option) {
     }
     if (id == kModsCheck) {
         start_mods_check();
+#if defined(SIM_QVFR_NIGHTLY)
+        read_games_index();  // More games from Sim-QVFR too
+#endif
         return true;
     }
     if (id >= kModInstall0 && id <= kModInstallLast) {
@@ -1700,6 +1736,9 @@ float settings_pane(float x, float y, float w, bool draw) {
     }
     mod_group(b, tr(L"Built in"), ownCaption, own);
     mod_group(b, tr(L"Third-party"), tr(L"Not made by Sim-QVFR"), others);
+#if defined(SIM_QVFR_NIGHTLY)
+    more_games_group(b);  // Sim-QVFR's own mods not installed (game_picker_ui.cpp)
+#endif
     if (!app.modsDeveloperFolder.empty()) {  // developer mode on: always said, even with no mod in the folder yet
         const std::wstring label = trf(L"Developer mode is on: mods in {folder} load without approval, offline only.",
                                        {{L"folder", app.modsDeveloperFolder}});

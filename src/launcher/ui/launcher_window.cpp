@@ -103,6 +103,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
             start_update_check();
         else if (app.iniFound && !app.s.updateAsked)
             ask_update_check();  // the first start, once
+        start_game_picker_if_needed();  // a nightly's first start: which games (game_picker_ui.cpp)
         return 0;
     case kUpdateMessage:
         update_done(reinterpret_cast<UpdateResult*>(lParam));
@@ -130,6 +131,9 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
     case kModWorkMessage:
         mods_work_done(reinterpret_cast<ModWork*>(lParam));
         InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case kGamesWorkMessage:
+        games_work_done(reinterpret_cast<GamesWork*>(lParam));
         return 0;
     case kStableFoundMessage:
         go_stable_found(reinterpret_cast<UpdateResult*>(lParam));
@@ -436,6 +440,14 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
             return 0;
         }
         app.tip = -1;  // its ⓘ moves away
+        if (app.pickerOpen) {  // the game picker over everything scrolls its list
+            if (app.pickerScrollMax > 0) {
+                app.pickerScroll = std::clamp(app.pickerScroll - GET_WHEEL_DELTA_WPARAM(wParam) / 120.0f * 40, 0.0f,
+                                              app.pickerScrollMax);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
         if (app.panel != PanelKind::None && app.modDetail >= 0) {  // a mod's Details over the panel scrolls
             if (app.modDetailScrollMax > 0) {
                 app.modDetailScroll = std::clamp(app.modDetailScroll - GET_WHEEL_DELTA_WPARAM(wParam) / 120.0f * 40, 0.0f,
