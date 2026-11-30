@@ -16,7 +16,8 @@ Requirements
 - One of the games: Le Mans Ultimate (1.4.2.0, Steam), Assetto Corsa EVO (Steam, its current build
   when this release came out), Assetto Corsa Competizione (1.10.4, Steam, its VR through
   OpenComposite: see below), X-Plane 12 (12.4.3-r2, from Steam or elsewhere), American Truck
-  Simulator (1.62.2.2, Steam) or Euro Truck Simulator 2 (1.62.3.3, Steam).
+  Simulator (1.62.2.2, Steam), Euro Truck Simulator 2 (1.62.3.3, Steam) or rFactor 2 (Steam, its
+  VR through OpenComposite; experimental).
 - A PC VR headset with an OpenXR runtime. Steam running for the Steam games.
 - Eye tracking (XR_EXT_eye_gaze_interaction) for the focus area to follow your eyes; without it
   the focus area stays in the centre.
@@ -84,17 +85,37 @@ Picture
   looks too dark, washed out or dull in your headset. The periphery and the focus area change alike;
   menus and loading screens show as the game draws them, and the truck sims aren't corrected yet. It
   applies live, also from the headset menu's Color page.
+  Game Lighting Enhancement (experimental; LMU only, off by default; called Night cars before): an
+  optional extra lighting pass for the cars at night. With it on, the cars get highlights from the floodlights and other cars' headlights
+  on their paint, shading in their creases and under the body, reflections in the lacquer and shadows
+  on the track around them. Quality is Low, Medium or High (High costs the most GPU time, Low about a
+  third less). The switch takes effect at the next launch; its values apply live, also from the
+  headset menu's Color page.
   Object detail (X-Plane only): how much detail trees and objects get. 100% (the default) is the
   detail the sharp focus area needs; lower costs X-Plane's main thread less, which often limits the
   frame rate with QVFR; 0% is X-Plane's own detail for the render size. It applies live.
 - Foveation: Eye tracked (the focus area follows your gaze) or Fixed (it stays at the centre of each
   lens). Focus width and Focus height, each a share of the periphery, Corner radius (0 = square, 100%
-  = fully round ends) and Feather (softens its edge). Vertical position (fixed) or Gaze offset (eye
-  tracked) moves the area up or down; Gaze dead-zone is how far your eyes move before it follows (it
-  keeps still against eye-tracker noise). The shape is Rectangle, or Custom corners, each corner pulled
-  in on its own (a trapezoid, say, for more of the dash and less of the sky). In LMU and ACE the corners
-  cut off this way, and rounded ones, aren't rendered at all, which saves GPU time. Show focus outline
-  and its colour (teal, magenta, green).
+  = fully round ends) and Feather (softens its edge). Vertical position and Horizontal position (fixed)
+  or Gaze offset (eye tracked) move the area; Gaze dead-zone is how far your eyes move before it
+  follows (it keeps still against eye-tracker noise). The shape is Rectangle, or Custom shape: an
+  outline of up to 10 points (click the preview's focus area to add a point, drag one to move it,
+  right-click to remove it; Whole shape, or Shift+drag, moves them all together), to trace your
+  windscreen, say. In LMU and ACE what the shape cuts off, and rounded corners, isn't rendered at all,
+  which saves GPU time. Show focus outline and its colour (teal, magenta, green).
+  Road focus (LMU only, fixed foveation, off by default): the focus area renders in full detail only
+  along the road ahead (Road width either side of it, 5 to 20 m, and Road height above it, 2 to 8 m),
+  following its hills and bends, and in your own car; the trees, grandstands and sky beside and above
+  the road come from the periphery. It saves the most with a large focus area. Preset A or B sets a
+  focus shape, size and position made for it when you switch it on (switching it off puts yours back),
+  Road edge blend sets how softly it fades at its edges, Road widening (10 to 25 degrees either side)
+  lets it widen with distance so bends stay inside, and Show Road focus area tints blue what comes
+  from the periphery. Past a crest it keeps the road and the cars beyond in full detail. It's off while the focus follows your eyes. Turn it off if something beside the
+  road looks softer than you want. All of it applies live, also from the headset menu.
+  The two eyes' focus areas meet at the depth of what you look at (the dash, or the road), so near
+  things fall inside both; in X-Plane they stay parallel. When the headset composes the views itself
+  (Pimax or Varjo with their Quad-Views Foveated Rendering on) it places the focus area: the position
+  and gaze offset sliders do nothing then and aren't offered; the shape and Feather still apply.
 - Preview: the focus area and the resulting view sizes, for the left eye, the right eye or both.
   Pixel sizes appear after the first launch, once the headset has reported its recommended resolution
   (runtime.ini).
@@ -114,9 +135,7 @@ Picture
   Closed, Half or Open (its hotkey, Ctrl+Alt+V). The headset menu's Helmet page has them all. The log
   suggests the crop that matches their opening.
 - Rendering: how the focus views are drawn in this game (in LMU and the truck sims, multi-view
-  rendering: NVIDIA's or Sim-QVFR's own). A profile still on the legacy Two-loop method shows
-  Rendering method here too; once you switch to Quad View Foveated Rendering, Two-loop isn't offered
-  again.
+  rendering: NVIDIA's or Sim-QVFR's own).
   Runtime composition (LMU, automatic, no switch): on a Pimax or Varjo OpenXR runtime with Quad-Views
   Foveated Rendering enabled in Pimax Play or Varjo Base, Sim-QVFR hands the runtime the four views,
   and the focus area reaches the display at its full resolution. Its focus area is drawn inside the
@@ -180,6 +199,11 @@ Game
   more cores and two threads per core, and stays off if another tool (such as Process Lasso) already
   set the game's CPU sets or affinity. Try it on and watch your frames; it applies live, also from the
   headset menu's Game tab.
+  Turbo mode (off by default): the game doesn't wait for the headset at the start of each frame; it
+  starts its next frame's work while the headset runtime waits for the display slot, for more frames
+  when the CPU limits them, perhaps with a little more latency. Like OpenXR Toolkit's Turbo mode: turn
+  Toolkit's off with it (the Launch checks say so). It stays off while Cheeky's or VectorXR's frame generation is on.
+  Live, also from the headset menu's Game tab.
 - Diagnostics: the last session's numbers (frame rate against the headset's, slow frames against the
   frame's budget, CPU and GPU time, what limited the frame, the game's busiest threads, and how much
   of the session the headset runtime ran the game at half rate, as Varjo's motion smoothing does), to
@@ -299,9 +323,12 @@ sets Focus views (full resolution, or drawn smaller and upscaled) and Focus pres
 default unless you're curious).
 ACEvoPerf users: in acevo_perf.ini, don't set single_pass_stereo = false (leave the line out or set it
 to true); false turns off what Sim-QVFR needs and the sharp area won't appear.
-The earlier method is still there for a while: if you see a problem with Sim-QVFR on that doesn't
-happen without it, add the line ace_legacy_views4=1 under [experiment] in sim-qvfr.ini (the launcher
-closed), and tell us with Report an issue...: it will be removed in a later release.
+After a game update: at every start Sim-QVFR checks that the game still has what it draws the focus
+views with (the single-pass stereo setting and the shape of the game's drawing work), not the exe's
+version, so it keeps working through updates that don't change those. If an update did change them,
+Sim-QVFR stays off for that build and the game runs as normal, without foveated rendering; the headset
+shows a message, and the launcher's Launch checks say so before the next launch. Look for a Sim-QVFR
+release for the new build then.
 Finding the game's single-pass stereo setting by name follows ACEvoPerf's approach (by ecstra, MIT
 licence: licenses\ACEvoPerf-LICENSE.txt).
 
@@ -345,10 +372,24 @@ What works: the sharp area (following your eyes with eye tracking), the headset 
 overlay and sharpening. Not yet: the field of view crop, the helmet overlay and Auto-fit. Mods from
 the game's mod manager are the game's own business. Online (TruckersMP, Convoy): at your own risk.
 
+rFactor 2 (experimental)
+------------------------
+New in this release, built on a community contribution and not yet tested on our own headsets.
+rFactor 2's VR has to run through OpenComposite (the same one-time setup as ACC: put OpenComposite's
+openvr_api.dll in rFactor 2's Bin64 folder). Pick rFactor 2 in the game list, then Launch. The focus
+area stays in the centre (no eye tracking yet), and there is no field of view crop, helmet overlay or
+focus shape. The GPU regulator (Picture > GPU regulator) can lower the periphery and focus density while
+frames run over a GPU time you set, and raise them again. If something looks wrong, send a report
+(Report an issue in the launcher): its logs are what a fix is made from.
+
 Le Mans Ultimate
 ----------------
 More frames in LMU: LMU-OPTIMIZATION-GUIDE.md, in this folder, explains which settings cost CPU and GPU
 time (DLSS, other cars' motion, MSAA, resolution) and what to turn down first.
+Game > In-game settings edits LMU's own graphics settings (its settings files) from the launcher, with
+LMU closed: post effects, MSAA, detail, reflections, shadows and more, and its VR FOV scale (keep it at
+100%: Set to 100% puts it back). Changes apply at LMU's next start; the first change keeps a backup of
+each file. A report includes LMU's graphics settings from each launch.
 Pick LMU in the game list, then Launch. Started from Steam, LMU runs without QVFR. Sim-QVFR is made for LMU
 1.4.2.0 (the Steam build of 23 October 2026), and also runs on other builds (a game update, a beta or
 alpha branch) from what OpenXR and Direct3D show, DLSS and FSR included. Launch checks then say the
@@ -371,8 +412,8 @@ A yellow Eyes only there means the focus views aren't being made: both eyes rend
 a correct, sharp picture that costs more. Sim-QVFR tries again by itself, at once after you change a
 graphics setting in LMU and otherwise every 20 seconds at most (a failed try shows as a brief soft
 blink); on a card that can't do multi-view rendering it stays that way. The log says why.
-Sim-QVFR doesn't change, hook or call LMU's own code: it works through OpenXR and Direct3D 11, reads a
-few values in LMU's memory (the cameras, the eye being drawn, the render scale) and writes nothing.
+Sim-QVFR doesn't change, hook or call LMU's own code, and reads and writes nothing in LMU's memory: it
+works through OpenXR and Direct3D 11 alone (the cameras, the eye being drawn and the render scale too).
 Each view's resolution, and its live changes, are set in the Direct3D 11 calls: LMU renders at its own
 size and Sim-QVFR draws the eye into the part of its image the periphery's resolution needs.
 LMU's own render scale and FSR (its VR graphics settings) work with QVFR: they lower every view's
@@ -391,6 +432,11 @@ Texture sharpening (off by default; Focus only, or Focus and periphery) samples 
 DLSS works; the gain is subtle, most in the periphery. On at launch it changes while you drive, without
 a stutter; turned on from Off it starts at the next launch (off, it costs nothing). If fine patterns
 shimmer, a step lower.
+Light glow (DLSS card, or the headset menu's DLSS page; Off by default, Low or High; NVIDIA DLSS only)
+lowers the exposure DLSS works at, so headlights and floodlights at night keep their bloom. Bright lights
+(experimental, also under FSR) instead puts the lights' brightest pixels as the game drew them back over
+the upscaled picture, so even small distant streetlights keep their bloom; distant lights may flicker.
+It changes while you drive, without a stutter.
 With DLSS on, LMU's MSAA can go off. Other cars' motion (on by default, the DLSS card's advanced
 options) gives DLSS each other car's motion, so passing cars don't smear; in a full field about 0.5 ms
 of CPU and 0.2-0.5 ms of GPU a frame. Applies at the next launch.
@@ -412,8 +458,8 @@ DLSS are trademarks of NVIDIA Corporation; Sim-QVFR is not sponsored or endorsed
 Anti-cheat: by default the launcher starts LMU without Easy Anti-Cheat, so offline only. Run with
 anti-cheat (Game > Online racing) starts LMU through Easy Anti-Cheat with Sim-QVFR running, at the next
 launch; it asks you to accept the risk first. AT YOUR OWN RISK: Sim-QVFR works inside LMU while it
-runs. LMU's code stays unchanged, but Sim-QVFR sits between LMU and its graphics calls and reads LMU's
-memory. The anti-cheat may kick you or ban your account for that. Turning it on, you knowingly take
+runs. LMU's code stays unchanged, but Sim-QVFR sits between LMU and its graphics calls. The anti-cheat
+may kick you or ban your account for that. Turning it on, you knowingly take
 responsibility for that. Sim-QVFR doesn't hide from, bypass or change the anti-cheat. Cheeky stays off
 with it on.
 Before each Run with anti-cheat launch the launcher checks that Windows trusts Sim-QVFR's signature

@@ -13,6 +13,7 @@
 #include <wrl/client.h>
 
 #include "../xr.h"
+#include "focus_shape.h"
 #include "helmet.h"
 #include "helmet_pieces.h"
 
@@ -31,10 +32,9 @@ struct EyeComposition {
     float border;         // debug: width of an outline at the box edge, as a fraction of the box (0 = off)
     float borderColor[4]; // its colour (linear RGBA)
     float cornerRadius;   // rounded box corners: radius as a share of half the box's shorter side (0 = square)
-    // The focus area's corners pulled in (focus_shape.h): top left, top right, bottom right, bottom left, each
-    // across then up or down, as shares of the box (0..0.45). Any nonzero: that quadrilateral, without
-    // cornerRadius; all 0: the box.
-    float cornerInset[8];
+    // The focus area's free-form outline (focus_shape.h's words): any: that outline, without cornerRadius; none: the
+    // box.
+    FocusShapeWords shape;
     float outputSize[2];  // the share of the eye's half of the output drawn, from its top left (FOV crop); 0 = all
     // The helmet overlay (helmet.h). viewTan: the tangents the eye's output covers (left, right, up, down;
     // all 0 = outerTan); with the helmet on, the uncropped eye, and what ACE did not render is the shell.
@@ -109,6 +109,9 @@ public:
     // Debug, views4: saves the whole four-view image as <prefix>-views.png and the output's left eye
     // as <prefix>-output.png (both in RENDER_TARGET state). Stalls the GPU.
     bool save_views4_captures(ID3D12Resource* views, ID3D12Resource* output, const std::wstring& prefix);
+    // Development builds' census capture: all of each image (both eyes): -views, -focus, -output.
+    bool save_census_captures(ID3D12Resource* views, ID3D12Resource* focus, D3D12_RESOURCE_STATES focusState,
+                              ID3D12Resource* output, const std::wstring& prefix);
     void shutdown();
 
 protected:

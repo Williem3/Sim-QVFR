@@ -8,6 +8,7 @@
 
 #include <dxgi1_4.h>
 
+#include "engine/context_hooks.h"
 #include "games/adapter.h"
 #include "log.h"
 #include "probe/d3d11_compose_timer.h"
@@ -39,6 +40,8 @@ XrExtent2Di views4_output_extent(const OutputDensity& d) {
 void views4_output_chain(OutputDensity& d) {
     d.cap = output_density_cap(quad.nativeW, quad.nativeH, quad.maxW, quad.maxH,
                                experiment.outputDensityMax.load(std::memory_order_relaxed));
+    if (d.vramCap >= 1)
+        d.cap = std::min(d.cap, d.vramCap);
     // The launch focus density: the focus views' size against the native eye over the box's share of the FOV.
     const Views4Layout& launch = experiment.views4Layout;
     double density = 1;
@@ -61,6 +64,8 @@ void views4_output_chain(OutputDensity& d) {
 void views4_output_density(OutputDensity& d, const char* who) {
     d.cap = output_density_cap(quad.nativeW, quad.nativeH, quad.maxW, quad.maxH,
                                experiment.outputDensityMax.load(std::memory_order_relaxed));
+    if (d.vramCap >= 1)
+        d.cap = std::min(d.cap, d.vramCap);
     d.wanted = d.wanting;
     d.wanting = 0;
     if (d.wanted > 0)
@@ -137,7 +142,6 @@ void views4_compose() {
         return;
     }
     quad.v4Composed = true;
-    quad.fallbackRun = 0;
     views4_helmet_layer(helmet, helmetFrame, eyes, nullptr);
     if (quad.composed++ == 0)
         logf("views4: first composed frame: eye 0 outer tangents %.3f/%.3f/%.3f/%.3f, focus +-%.3f x +-%.3f, output "
@@ -192,7 +196,7 @@ void replay_compose() {
         c.border = experiment.border ? 0.008f : 0.0f;
         std::memcpy(c.borderColor, experiment.borderColor, sizeof(c.borderColor));
         c.cornerRadius = static_cast<float>(experiment.cornerRadius);
-        focus_shape_insets(experiment.focusShape.load(std::memory_order_relaxed), c.cornerInset);
+        c.shape = experiment.focusShape.load();
         c.sharpness = static_cast<float>(experiment.sharpen.load(std::memory_order_relaxed)) / 100.0f;
         color_grade_constants(color_grade_from_bits(experiment.colorGrade.load(std::memory_order_relaxed)), c.color);
         quad.v4Extent[e] = extent;
@@ -219,6 +223,9 @@ void replay_compose() {
     replay_probe_gpu_scope(true);
     const bool ok = quad.compositor.capture_outer(app) && quad.compositor.compose(focusImage, out, eyes, focusState);
     replay_probe_gpu_scope(false);
+    int burstIndex = 0;
+    if (frame_census_take_capture(burstIndex) && ok)  // the draw census hotkey: ACE's eyes, the focus views, the output
+        views4_census_capture(app, focusImage, focusState, out, burstIndex);
     if (experiment.replayEyeCapture) {  // diagnostic: ACE's whole eye image and the composed left eye, about two seconds
                                         // after each change of the live periphery (up to 12 a session)
         static float lastX = -1;
@@ -239,7 +246,6 @@ void replay_compose() {
         return;
     }
     quad.v4Composed = true;
-    quad.fallbackRun = 0;
     replay_probe_eye_allow(true);
     views4_helmet_layer(helmet, helmetFrame, eyes, nullptr);
     if (quad.composed++ == 0)
@@ -251,8 +257,7 @@ void replay_compose() {
 
 }  // namespace
 
-// Frame A's image is copied before the runtime gets it back; frame B's stays acquired (so this
-// layer may still read it) until B's xrEndFrame has composed it.
+// The game's eye image is composed (views4_compose, replay_compose) before the runtime gets it back.
 XrResult XRAPI_CALL layerReleaseSwapchainImage(XrSwapchain swapchain, const XrSwapchainImageReleaseInfo* info) {
     game->swapchain_releasing(swapchain);  // the game's last change before the runtime reads the image (ATS's corner)
     if (experiment.d3d11CaptureFrame)
@@ -274,21 +279,6 @@ XrResult XRAPI_CALL layerReleaseSwapchainImage(XrSwapchain swapchain, const XrSw
             views4_compose();  // reads the image on ACE's queue before the runtime gets it back
             cpu.compose.add(qpc_now() - t0);
             gpu_frame_timer_mark(GpuMark::kComposed);
-        }
-    }
-    if (experiment.quad) {
-        bool active;
-        {
-            std::lock_guard guard(loops.mutex);
-            active = loops.active;
-        }
-        std::lock_guard guard(quad.mutex);
-        if (active && swapchain == quad.appChain && quad.appAcquired < quad.appImages.size()) {
-            if (loops.inB) {
-                quad.releaseHeld = true;
-                return XR_SUCCESS;
-            }
-            quad.outerCaptured = quad.compositor.capture_outer(quad.appImages[quad.appAcquired]);
         }
     }
     return next.ReleaseSwapchainImage(swapchain, info);
@@ -376,8 +366,14 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
         if (experiment.views4ComposeD3D11 && proj->viewCount == 2 && game->qvfr_separate_views()) {
             bool layered = false;
             d3d11_compose_timer_begin();  // the overlay's layer GPU time (probe/d3d11_compose_timer.h)
-            const bool composed = v4d3d11_compose(session, proj, copy, focusAfter < 0 ? &focusViews : nullptr, &layered,
-                                                  info->displayTime);
+            bool composed;
+            {
+                // The layer's own draws on the game's context: never seen by a game's context hooks (ACC's API path
+                // would take the compositor's passes for its own).
+                const context_hooks::Bypass ours;
+                composed = v4d3d11_compose(session, proj, copy, focusAfter < 0 ? &focusViews : nullptr, &layered,
+                                           info->displayTime);
+            }
             d3d11_compose_timer_end();
             if (composed) {
                 // A quad view session (native_quad.cpp): the focus views are this layer's views 2-3, which the runtime

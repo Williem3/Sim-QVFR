@@ -95,7 +95,6 @@ LaunchSizes load_launch_sizes(const std::wstring& runtimeInfo) {
     LaunchSizes l;
     const std::wstring mode = read_string(runtimeInfo, L"runtime", L"launch_mode");
     l.known = !mode.empty();
-    l.mode = parse_render_mode(mode.c_str()) == IniRenderMode::TwoLoop ? RenderMode::TwoLoop : RenderMode::Qvfr;
     l.outer = read_int(runtimeInfo, L"runtime", L"launch_outer", 0);
     l.focusWidth = read_int(runtimeInfo, L"runtime", L"launch_focus_width", 0);
     l.focusHeight = read_int(runtimeInfo, L"runtime", L"launch_focus_height", 0);
@@ -106,10 +105,8 @@ LaunchSizes load_launch_sizes(const std::wstring& runtimeInfo) {
 }
 
 bool fits_launch(const Settings& s, const LaunchSizes& launch) {
-    if (!launch.known || s.mode != launch.mode)
+    if (!launch.known)
         return false;
-    if (s.mode == RenderMode::TwoLoop)
-        return s.outer == launch.outer;
     // The focus views' size against the native eye, as the layer computes it (percent, rounded there).
     const double focusWidth = s.inner * s.width / 100.0, focusHeight = s.inner * s.height / 100.0;
     // The outer views (periphery density over the crop's share) no larger than at launch.
@@ -131,6 +128,8 @@ RuntimeInfo load_runtime_info(const std::wstring& path) {
     r.centerPpd = _wtof(read_string(path, L"runtime", L"native_center_ppd").c_str());
     const int eye = read_int(path, L"runtime", L"eye_tracking", -1);
     r.eyeTracker = eye == 1 ? EyeTracker::Detected : eye == 0 ? EyeTracker::Missing : EyeTracker::Unknown;
+    const std::wstring focus = read_string(path, L"runtime", L"session_focus");  // empty: not known (GetPrivateProfileInt reads 0)
+    r.sessionFocus = focus == L"1" ? 1 : focus == L"0" ? 0 : -1;
     r.cheekyStatus = read_string(path, L"runtime", L"cheeky_status");
     r.cheekyVersion = read_string(path, L"runtime", L"cheeky_version");
     r.quadViews = read_string(path, L"runtime", L"quad_views");

@@ -6,6 +6,10 @@
 #include <mutex>
 #include <vector>
 
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+
+#include "engine/d3d11_copy_guard.h"
 #include "probe/frame_parts.h"
 #include "games/adapter.h"
 #include "log.h"
@@ -15,6 +19,8 @@
 #include "quad/helmet.h"
 #include "quad/native_quad.h"
 #include "quad/output_density.h"
+#include "quad/showcase.h"
+#include "engine/gpu_marks.h"
 #include "xr.h"
 #include "layer/layer.h"
 #include "layer/views4_internal.h"
@@ -32,10 +38,18 @@ bool v4d3d11_resources(XrSession session, int64_t format) {
         v4d3d11.retiredChain = XR_NULL_HANDLE;
     }
     const bool growing = v4d3d11.outChain != XR_NULL_HANDLE;
+    static unsigned vramRetry = 0;
+    static double vramLogged = 0;
     if (growing) {
         bool grow;
         {
             std::lock_guard guard(quad.mutex);
+            // A chain capped by the video memory left: memory is looked at again every 900 compositions (a remake's
+            // twins gone, the runtime's own memory back), the chain grown when it now fits.
+            if (v4d3d11.outDensity.vramCap >= 1 && ++vramRetry >= 900) {
+                vramRetry = 0;
+                v4d3d11.outDensity.vramCap = 0;  // (the next composition's views4_output_density lifts the cap)
+            }
             const OutputDensity& d = v4d3d11.outDensity;
             grow = !v4d3d11.growFailed && d.target > d.chainScale + 1e-9 && d.cap > d.chainScale + 1e-9;
         }
@@ -62,6 +76,45 @@ bool v4d3d11_resources(XrSession session, int64_t format) {
     if (!device || !nativeW || !nativeH) {
         log_line("views4 d3d11: no D3D11 device or native eye size; the headset shows views 0-1");
         return growing;
+    }
+    // Within the video memory left (output_vram_scale): a chain the game's memory can't take is made smaller, and the
+    // output density stays capped there for the session (no larger chain asked for every frame).
+    if (density.chainScale > 1) {
+        Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
+        Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+        Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter3;
+        DXGI_QUERY_VIDEO_MEMORY_INFO m{};
+        if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi))) && SUCCEEDED(dxgi->GetAdapter(&adapter)) &&
+            SUCCEEDED(adapter.As(&adapter3)) &&
+            SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &m)) && m.Budget) {
+            // (a larger chain replaces the one held: its memory comes back)
+            const double held = growing ? 2.0 * 4.0 * 2.0 * v4d3d11.outW * v4d3d11.outH * 3 : 0.0;
+            const double headroom = static_cast<double>(m.Budget) - static_cast<double>(m.CurrentUsage) + held;
+            const double reserve = 1024.0 * 1024.0 * 1024.0;
+            const double fits = output_vram_scale(density.chainScale, nativeW, nativeH, 3, headroom, reserve);
+            const bool capped = fits < density.chainScale - 1e-9;
+            if (!capped || std::fabs(fits - vramLogged) > 1e-9)
+                logf("views4 d3d11: video memory %llu MB used of a %llu MB budget before the output chain at %.0f%% of the "
+                     "native eye%s",
+                     static_cast<unsigned long long>(m.CurrentUsage >> 20), static_cast<unsigned long long>(m.Budget >> 20),
+                     density.chainScale * 100, capped ? "" : " (it fits)");
+            if (capped) {
+                std::lock_guard guard(quad.mutex);
+                const double was = density.chainScale;
+                v4d3d11.outDensity.vramCap = fits;
+                density.vramCap = fits;
+                views4_output_chain(density);
+                if (std::fabs(fits - vramLogged) > 1e-9)
+                    logf("views4 d3d11: the output chain at %.0f%% of the native eye, not %.0f%%: the video memory left (%.0f "
+                         "MB, 1024 MB kept for the game) takes no more; looked at again every 900 compositions",
+                         density.chainScale * 100, was * 100, headroom / (1024.0 * 1024.0));
+                vramLogged = fits;
+                if (growing && density.chainScale <= v4d3d11.outDensity.chainScale + 1e-9) {
+                    v4d3d11.outDensity.cap = std::min(v4d3d11.outDensity.cap, fits);
+                    return true;  // the chain it has is as large as memory allows
+                }
+            }
+        }
     }
     if (!v4d3d11.compositor.ready() && !v4d3d11.compositor.initialize(device, static_cast<DXGI_FORMAT>(format))) {
         log_line("views4 d3d11: compositor unavailable; the headset shows views 0-1");
@@ -119,6 +172,31 @@ bool v4d3d11_resources(XrSession session, int64_t format) {
          density.chainScale * 100, nativeW, nativeH, density.cap * 100,
          experiment.box_x() * 100, experiment.box_y() * 100, experiment.feather * 100);
     return true;
+}
+
+// The showcase's Stock (quad/showcase.h): after kStockIdleFrames frames of the eyes submitted as they are, the output
+// chain is let go, and v4d3d11_resources makes it again at the first composition back. Left alone while Stock shows,
+// Windows pages it out to make room for the native-size eyes and back in at the switch: a 5 s freeze on a 16 GB card at
+// native-size targets (2026-11-17).
+constexpr int kStockIdleFrames = 8;  // the runtime is surely done with the chain's last image
+int stockIdleFrames = 0;
+void v4d3d11_release_for_stock() {
+    if (v4d3d11.retiredChain) {
+        next.DestroySwapchain(v4d3d11.retiredChain);
+        v4d3d11.retiredChain = XR_NULL_HANDLE;
+        v4d3d11.retiredFrames = 0;
+    }
+    if (!v4d3d11.outChain || v4d3d11.outPending.acquired)
+        return;
+    const double mb = 4.0 * 2 * v4d3d11.outW * v4d3d11.outH * static_cast<double>(v4d3d11.outImages.size()) /
+                      (1024.0 * 1024.0);
+    next.DestroySwapchain(v4d3d11.outChain);
+    v4d3d11.outChain = XR_NULL_HANDLE;
+    v4d3d11.outImages.clear();
+    v4d3d11.outW = v4d3d11.outH = 0;
+    v4d3d11.growFailed = false;
+    logf("views4 d3d11: showcase: Stock: the output chain let go (~%.0f MB), made again at the switch back", mb);
+    log_vram("Stock, the output chain let go");
 }
 
 // focus_layer: the compositor (no output chain: nothing is composed at native size). False: v4d3d11.failed.
@@ -457,9 +535,9 @@ bool v4d3d11_pad_periphery(XrSession session, XrTime displayTime, std::vector<Xr
         const D3D11_BOX box{static_cast<UINT>(rect.offset.x), static_cast<UINT>(rect.offset.y), 0,
                             static_cast<UINT>(rect.offset.x + rect.extent.width),
                             static_cast<UINT>(rect.offset.y + rect.extent.height), 1};
-        context->CopySubresourceRegion(target, 0, static_cast<UINT>(e * v4d3d11.padW + pad[e].boxX),
+        simqvfr::copy_region(context, target, 0, static_cast<UINT>(e * v4d3d11.padW + pad[e].boxX),
                                        static_cast<UINT>(pad[e].boxY), 0, source[e],
-                                       D3D11CalcSubresource(0, copy[e].subImage.imageArrayIndex, d.MipLevels), &box);
+                                       D3D11CalcSubresource(0, copy[e].subImage.imageArrayIndex, d.MipLevels), &box, "views4_d3d11.cpp:511");
     }
     context->Release();
     next.ReleaseSwapchainImage(v4d3d11.padChain, &release);
@@ -708,11 +786,16 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
         ID3D11Texture2D* const eyeImages[2] = {views, right->second.images[right->second.acquired]};
         {
             FramePartTimer part(FramePart::atlas);
-            views = game->qvfr_views_atlas(eyeImages, atlasUv);
+            const XrRect2Di rects[2] = {proj->views[0].subImage.imageRect, proj->views[1].subImage.imageRect};
+            views = game->qvfr_views_atlas_rects(eyeImages, rects, atlasUv);
         }
-        if (!views)
+        if (!views) {
+            if (stock_active() && ++stockIdleFrames >= kStockIdleFrames && (v4d3d11.outChain || v4d3d11.retiredChain))
+                v4d3d11_release_for_stock();
             return fallback("no four views this frame");
+        }
     }
+    stockIdleFrames = 0;
     D3D11_TEXTURE2D_DESC desc;
     views->GetDesc(&desc);
     const float texW = static_cast<float>(desc.Width), texH = static_cast<float>(desc.Height);
@@ -828,7 +911,12 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
     bool ok;
     {
         FramePartTimer part(FramePart::compose);
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> marked;
+        if (gpu_marks::armed() && sessionGraphics.d3d11)
+            sessionGraphics.d3d11->GetImmediateContext(&marked);
+        gpu_marks::mark(marked.Get(), "before the layer's composition", outIndex);
         ok = v4d3d11.compositor.compose(views, v4d3d11.outImages[outIndex], eyes);
+        gpu_marks::mark(marked.Get(), "after the layer's composition", outIndex);
     }
     if (ok && experiment.d3d11CaptureFrame) {
         d3d11_capture_acquired(v4d3d11.outChain, outIndex);

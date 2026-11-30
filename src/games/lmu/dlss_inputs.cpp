@@ -1,17 +1,17 @@
 // LMU's inputs to the engine's DLAA (dlss_inputs.h).
 #include "dlss_inputs.h"
 
+#include <windows.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 
-#include "../../engine/code_patch.h"
 #include "../../engine/dlss_math.h"
 #include "../../engine/dlss_views.h"
 #include "../../log.h"
-#include "abi.h"
 #include "mvr_pass.h"
 #include "qvfr_frame.h"
 #include "view_pair.h"
@@ -24,38 +24,13 @@ namespace dlss = simqvfr::dlss;
 bool logged = false;
 bool drawnLogged = false;
 int drawnMisses = 0;
-// The comparison of the two sources on a known build (the log): passes compared, those that differ, the first said.
-unsigned long long compared = 0, differ = 0, noPair = 0;
-int differSaid = 0;
-
-// The pass's view and projection as the game's renderer holds them (its view parameters: a read). The projection
-// there isn't one in every build: the eye's projection slot then. A build abi.h's addresses are from only.
-bool renderer_matrices(int eye, float (&view)[16], float (&projection)[16], bool& fromSlot) {
-    const std::uintptr_t base = simqvfr::module_base();
-    const auto* renderer = *reinterpret_cast<const std::uint8_t* const*>(base + kRenderer);
-    if (!renderer)
-        return false;
-    const std::uint8_t* params = renderer + kRendererViewEye;
-    std::memcpy(view, params + kParamsView, sizeof(view));
-    std::memcpy(projection, params + kParamsProjection, sizeof(projection));
-    fromSlot = false;
-    if (!dlss::projection(dlss::from_floats(projection))) {
-        std::memcpy(projection,
-                    reinterpret_cast<const void*>(base + kEyeProjection + static_cast<std::size_t>(eye) * kEyeSlotStride +
-                                                  kSlotMatrix),
-                    sizeof(projection));
-        fromSlot = true;
-    }
-    return true;
-}
-
 int choiceSaid = 0;  // passes with more than one pair of the eye's FOV said (the first few)
 
 // The pass's view and projection from what its draws uploaded (view_pair.h): of this frame's pairs in the pass with the
 // eye's FOV, the one most of the static world's draws (identity worldMatrix) used: the world's camera, not another
 // space's drawn with the same FOV (the cockpit, the sky). Any build. `why` (when false): none drawn yet, or none of
 // them the eye's.
-bool drawn_matrices(int eye, float (&view)[16], float (&projection)[16], const char** why = nullptr) {
+bool drawn_matrices(int eye, float (&view)[16], float (&projection)[16], const char** why = nullptr, bool strict = false) {
     float pairs[16][32];
     unsigned world[16] = {};
     const int n = mvr_view_pairs(eye, pairs, world, 16);
@@ -84,7 +59,13 @@ bool drawn_matrices(int eye, float (&view)[16], float (&projection)[16], const c
             *why = "none of the pass's pairs is the eye's";
         return false;
     }
-    if (matching > 1 && choiceSaid < 3) {  // which spaces share the eye's FOV (the log)
+    if (strict && matching > 1 && world[best] == 0) {  // night car lighting's: several with the eye's FOV, none the
+                                                       // world's: no telling which (DLSS keeps its own choice)
+        if (why)
+            *why = "several pairs with the eye's FOV, none with static-world draws";
+        return false;
+    }
+    if (matching > 1 && !strict && choiceSaid < 3) {  // which spaces share the eye's FOV (the log: DLSS's calls only)
         ++choiceSaid;
         char text[768];
         int len = std::snprintf(text, sizeof(text), "lmu dlss: build-free camera: pass %d: %d cameras with the eye's FOV, "
@@ -142,99 +123,85 @@ void log_once(const float (&view)[16], const float (&projection)[16], bool rigid
                   projection[5], projection[8], projection[9], projection[10], projection[14]);
 }
 
-// A known build: the drawn camera against the renderer's, every pass (the log: the first three that differ, a count
-// every 5400 passes). Nothing changes with it.
-void compare(int eye, const float (&v)[16], const float (&p)[16], const float (&view)[16], const float (&projection)[16]) {
-    ++compared;
-    float worstView = 0, worstProj = 0;
-    for (int i = 0; i < 16; ++i) {
-        // The translation in metres, the rest unitless: both against a scale of their own.
-        const float scale = (i >= 12 && i < 15) ? (std::max)(1.0f, std::fabs(view[i])) : 1.0f;
-        worstView = (std::max)(worstView, std::fabs(v[i] - view[i]) / scale);
-    }
-    const int at[] = {0, 5, 8, 9, 10, 14};
-    for (int i : at)
-        worstProj = (std::max)(worstProj, std::fabs(p[i] - projection[i]) / (std::max)(1e-3f, std::fabs(projection[i])));
-    if (worstView > 1e-4f || worstProj > 1e-3f) {
-        ++differ;
-        if (differSaid < 3) {
-            ++differSaid;
-            simqvfr::logf("lmu dlss: build-free camera: pass %d's drawn camera differs from the renderer's (view %.2g, "
-                          "projection %.2g relative; translation %.2f %.2f %.2f / %.2f %.2f %.2f, m10 %.6f/%.6f m14 "
-                          "%.6f/%.6f drawn/renderer)",
-                          eye, worstView, worstProj, v[12], v[13], v[14], view[12], view[13], view[14], p[10],
-                          projection[10], p[14], projection[14]);
-        }
-    }
-    if ((compared + noPair) % 5400 == 0)
-        simqvfr::logf("lmu dlss: build-free camera: the drawn camera agrees with the renderer's in %llu of %llu passes "
-                      "(%llu without a drawn one)",
-                      compared - differ, compared, noPair);
-}
-
 bool pass_matrices(int eye, float (&view)[16], float (&projection)[16]) {
-    if (qvfr_frame_build_free()) {  // any build: what the pass's draws uploaded
-        const int e = eye & 1;
-        const char* why = "";
-        ++drawnPasses;
-        if (drawn_matrices(eye, view, projection, &why)) {
-            std::memcpy(lastView[e], view, sizeof(view));
-            std::memcpy(lastProjection[e], projection, sizeof(projection));
-            lastFound[e] = drawnPasses;
-            haveLast[e] = true;
-            drawnMisses = 0;
+    // What the pass's draws uploaded, on every build.
+    const int e = eye & 1;
+    const char* why = "";
+    ++drawnPasses;
+    if (drawn_matrices(eye, view, projection, &why)) {
+        std::memcpy(lastView[e], view, sizeof(view));
+        std::memcpy(lastProjection[e], projection, sizeof(projection));
+        lastFound[e] = drawnPasses;
+        haveLast[e] = true;
+        drawnMisses = 0;
+    } else {
+        say_miss(eye, why);
+        // The eye's camera from a few frames before (up to 8 passes back): a frame's vectors a little off, where
+        // DLSS would otherwise leave the view as drawn.
+        if (haveLast[e] && drawnPasses - lastFound[e] <= 8) {
+            std::memcpy(view, lastView[e], sizeof(view));
+            std::memcpy(projection, lastProjection[e], sizeof(projection));
+            ++heldPasses;
         } else {
-            say_miss(eye, why);
-            // The eye's camera from a few frames before (up to 8 passes back): a frame's vectors a little off, where
-            // DLSS would otherwise leave the view as drawn.
-            if (haveLast[e] && drawnPasses - lastFound[e] <= 8) {
-                std::memcpy(view, lastView[e], sizeof(view));
-                std::memcpy(projection, lastProjection[e], sizeof(projection));
-                ++heldPasses;
-            } else {
-                ++missedPasses;
-                if (!drawnLogged && ++drawnMisses == 90) {
-                    drawnLogged = true;
-                    simqvfr::log_line("lmu dlss: build-free camera: no pass camera found in the draws' constant buffers "
-                                      "for 90 passes (DLSS leaves those views as drawn)");
-                }
-                return false;
+            ++missedPasses;
+            if (!drawnLogged && ++drawnMisses == 90) {
+                drawnLogged = true;
+                simqvfr::log_line("lmu dlss: build-free camera: no pass camera found in the draws' constant buffers "
+                                  "for 90 passes (DLSS leaves those views as drawn)");
             }
+            return false;
         }
-        if (drawnPasses % 5400 == 0)
-            simqvfr::logf("lmu dlss: build-free camera: %llu passes, %llu with the camera of a frame before, %llu without "
-                          "one",
-                          drawnPasses, heldPasses, missedPasses);
-        const bool rigid = dlss::rigid(dlss::from_floats(view)), shaped = dlss::projection(dlss::from_floats(projection));
-        log_once(view, projection, rigid, shaped, "drawn (the per-draw buffer's)");
-        float rv[16], rp[16];
-        bool fromSlot = false;
-        if (rigid && shaped && qvfr_frame_known_build() && renderer_matrices(eye, rv, rp, fromSlot))
-            compare(eye, view, projection, rv, rp);  // lmu_build_free=1 on a known build: against the game's
-        return rigid && shaped;
     }
-    bool fromSlot = false;
-    if (!renderer_matrices(eye, view, projection, fromSlot))
-        return false;
+    if (drawnPasses % 5400 == 0)
+        simqvfr::logf("lmu dlss: build-free camera: %llu passes, %llu with the camera of a frame before, %llu without "
+                      "one",
+                      drawnPasses, heldPasses, missedPasses);
     const bool rigid = dlss::rigid(dlss::from_floats(view)), shaped = dlss::projection(dlss::from_floats(projection));
-    log_once(view, projection, rigid, shaped, fromSlot ? "renderer's (projection from the eye's slot)" : "renderer's");
-    float dv[16], dp[16];
-    if (rigid && shaped) {
-        if (drawn_matrices(eye, dv, dp))
-            compare(eye, dv, dp, view, projection);
-        else
-            ++noPair;
-    }
+    log_once(view, projection, rigid, shaped, "drawn (the per-draw buffer's)");
     return rigid && shaped;
 }
 
 }  // namespace
+
+namespace {
+// lmu_pass_camera's: the last camera found per eye and when (ms, GetTickCount64).
+float camLastView[2][16], camLastViewProj[2][16];
+unsigned long long camFoundAt[2] = {};
+bool camHave[2] = {};
+}  // namespace
+
+bool lmu_pass_camera(int eye, float (&view)[16], float (&viewProj)[16]) {
+    const int e = eye & 1;
+    float projection[16];
+    const unsigned long long now = GetTickCount64();
+    if (drawn_matrices(eye, view, projection, nullptr, true)) {
+        view_proj_of_pair(view, projection, viewProj);  // as the draws upload it: reversed depth (view_pair.h)
+        std::memcpy(camLastView[e], view, sizeof(view));
+        std::memcpy(camLastViewProj[e], viewProj, sizeof(viewProj));
+        camFoundAt[e] = now;
+        camHave[e] = true;
+        return true;
+    }
+    // None this pass: the eye's last within 50 ms (~4 frames: a head turn in that time moves its lights a little; a
+    // pause, the garage or a session change in between is longer, and an old pose isn't taken).
+    if (camHave[e] && now - camFoundAt[e] <= 50) {
+        std::memcpy(view, camLastView[e], sizeof(view));
+        std::memcpy(viewProj, camLastViewProj[e], sizeof(viewProj));
+        return true;
+    }
+    return false;
+}
 
 void dlss_use_lmu_inputs() {
     logged = drawnLogged = false;
     drawnMisses = 0;
     haveLast[0] = haveLast[1] = false;
     simqvfr::dlss_set_matrices(&pass_matrices);
+}
+
+bool lmu_pass_projection(int eye, float (&projection)[16]) {
+    float view[16];
+    return pass_matrices(eye, view, projection);
 }
 
 }  // namespace lmu

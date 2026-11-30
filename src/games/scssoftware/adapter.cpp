@@ -15,6 +15,7 @@
 #include "../identity_adapter.h"
 #include "../lmu/mvr_probe.h"
 #include "corner.h"
+#include "fixation.h"
 #include "ats/game.h"
 #include "ets2/game.h"
 #include "pass_probe.h"
@@ -63,7 +64,26 @@ public:
         // The focus replays' full-screen shaders that turn their vertex into screen pixels (the light list's tiles) get
         // a twin placing the vertex at the box: [experiment] scs_focus_position=0 for the replays as before (A/B).
         if (simqvfr::kDevBuild && GetPrivateProfileIntW(L"experiment", L"scs_mirror_diag", 0, ini) != 0)
-            corner_mirror_diag(true);  // which shaders read the pairs the mirrors rewrite (dev builds)
+            corner_mirror_diag(true);
+        // Materials that read a constant row as a colour (a white tint before the viewport size, which our copies took for
+        // a pair: the violet flash): their draws rewritten per draw with that row left alone. [experiment] scs_tint_rows=0:
+        // as before (an A/B).
+        if (GetPrivateProfileIntW(L"experiment", L"scs_tint_rows", 1, ini) != 0) {
+            lmu::mvr_probe_tint_rows(true);
+            corner_tint_rows(true);
+            simqvfr::log_line("scs corner: shaders that read a constant row as a colour keep it out of the pair rule");
+        }
+        // The violet flash's anomaly log (dev builds): every pair the copies rewrite against the draws that read it.
+        if (simqvfr::kDevBuild && GetPrivateProfileIntW(L"experiment", L"scs_violet_log", 0, ini) != 0)
+            corner_violet_log(true);  // which shaders read the pairs the mirrors rewrite (dev builds)
+        // The scene draws whose pixel shader reads the targets at its own pixel through the eye's projected position (the
+        // signs' forward pass): their focus view reads its own region, not the eye's corner. [experiment]
+        // scs_own_pixel_loads=0: as before (an A/B).
+        if (focusPercent_ > 0 && GetPrivateProfileIntW(L"experiment", L"scs_own_pixel_loads", 1, ini) != 0) {
+            lmu::mvr_probe_own_pixel_loads(true);
+            corner_own_pixel_loads(true);
+            simqvfr::log_line("scs focus: scene pixel shaders that load at a projected screen position read their own pixel");
+        }
         if (focusPercent_ > 0 && GetPrivateProfileIntW(L"experiment", L"scs_focus_position", 1, ini) != 0) {
             lmu::mvr_probe_position_twins(true);
             simqvfr::log_line("scs focus: full-screen passes that use screen pixels are replayed at the box's place on the eye's screen");
@@ -74,6 +94,10 @@ public:
             passProbe_ = false;
         if (focusPercent_ > 0)
             read_diag(ini);
+        // scs_fixation=0: no depth read for the focus boxes' convergence (fixation.h); scs_fixation_converge=0: read,
+        // the boxes left parallel.
+        fixation_wanted(focusPercent_ > 0 && GetPrivateProfileIntW(L"experiment", L"scs_fixation", 1, ini) != 0,
+                        GetPrivateProfileIntW(L"experiment", L"scs_fixation_converge", 1, ini) != 0);
         simqvfr::logf("scs: QVFR at the D3D11 level %s (mode=%ls, scs_qvfr): corner %d%%, focus box %d%%; probes: pass %s, "
                       "shader %s",
                       cornerPercent_ ? "on" : "off", iniMode, cornerPercent_, focusPercent_, passProbe_ ? "on" : "off",
@@ -129,7 +153,11 @@ public:
             fov_[e][2] = std::tan(views[e].fov.angleDown);
             fov_[e][3] = std::tan(views[e].fov.angleUp);
         }
+        if (count >= 2)
+            fixation_note_fov(fov_);
     }
+    // How far the eyes look (fixation.h): the layer converges both eyes' focus boxes there.
+    double qvfr_fixation_m() const override { return focusPercent_ > 0 ? fixation_m() : 0.0; }
     void qvfr_set_gaze(const float (&tan)[2][2], const bool (&valid)[2], bool) override {
         float screen[2][2];
         for (int e = 0; e < 2; ++e) {

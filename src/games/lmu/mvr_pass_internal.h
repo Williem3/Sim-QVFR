@@ -39,6 +39,7 @@
 
 #include "../../engine/d3d11_state.h"
 #include "../../quad/focus_mask.h"
+#include "car_light.h"
 #include "car_motion.h"
 #include "focus_post.h"
 #include "mvr_pass.h"
@@ -55,9 +56,15 @@ int nvapi_two_views(ID3D11DeviceContext* context, bool on);
 
 // GPU time per pass, split at its multisample resolve: the scene (pass start to resolve) and the post-processing (resolve
 // to pass end). Timestamps in a ring of frames, read back a few frames later without waiting.
+constexpr int kCorridorStamps = 11;
 struct GpuFrame {
     ComPtr<ID3D11Query> disjoint, stamp[4][3];  // pass start, resolve, pass end
     bool stamped[4][3] = {};
+    // The focus corridor's own work in eye passes 0-1 (mvr_pass_corridor.h): before the depth copy, after it, after the
+    // road pass; before the mask, after it; before the fill, after it; and inside the fill's list: on entry, after the
+    // colour copy, after the outside draw, after the edge draw.
+    ComPtr<ID3D11Query> corridor[2][kCorridorStamps];
+    bool corridorStamped[2][kCorridorStamps] = {};
     bool pending = false;
     int mode = 0;  // mvr_frame_mode: 0 MVR, 1 the four passes alone (an A/B run)
 };
@@ -76,6 +83,11 @@ struct TwinEntry {
     int worldSlot = -1;          // where it reads its worldMatrix (car tracking; mvr_probe.h kVsWorldMatrixGuid)
     UINT worldOffset = 0;
     UINT viewOffset = ~0u, viewProjOffset = ~0u;  // its viewMatrix and viewProjMatrix there (kVsViewMatricesGuid)
+    // Night car lighting: where it reads its floodlights (kVsOmniLightsGuid): slot (-1 none), the two arrays' offsets
+    // and their length.
+    int omniSlot = -1;
+    UINT omniPos = 0, omniColour = 0, omniCount = 0;
+    bool gameNormal = false;  // it hands on the normal in TEXCOORD2-4's z (kVsGameNormalGuid)
 };
 struct TwinSet {
     TwinEntry entry[2];
@@ -90,6 +102,15 @@ struct PsTwinEntry {
     ID3D11PixelShader* slot = nullptr;  // its slot twin, and the slot twin of its mip bias twin (car slots)
     ID3D11PixelShader* slotBias = nullptr;
     uint32_t epoch = 0;
+    bool paint = false;       // night car lighting: a car body's lacquer shader (kPsPaintGuid)
+    bool slotNormal = false;  // its slot twin writes the game's normal to target 2 (kPsSlotNormalGuid)
+    bool slotAo = false;      // and its baked ambient occlusion in that target's w (kPsSlotAoGuid)
+    bool slotDetail = false;  // and the normal its normal maps bent to target 3 (kPsSlotDetailGuid)
+    // Its spotlights (kPsSpotsGuid): their slot (-1 none), their count in the array, and in the per-draw buffer the
+    // draw's count's and indices' offsets.
+    int spotSlot = -1;
+    UINT spotCapacity = 0, spotCountOffset = 0, spotIndexOffset = 0;
+    UINT spotDrawSlot = ~0u;  // the slot of the buffer holding the draw's count and indices (~0u: unknown)
 };
 struct PsTwinSet {
     PsTwinEntry entry[2];
@@ -114,6 +135,10 @@ struct HookTime {
     uint64_t hooks = 0, lookups = 0, switches = 0, calls = 0;
     uint64_t cars = 0, carCalls = 0;  // car tracking's own work (not the calls passed on); its hooks' calls
     uint64_t carReads = 0, carDraws = 0;  // of `cars`: the matrix reads at Unmap, the draws (keys, the table)
+    // Of carDraws (the same 1 in 16 draws, each less the timing's own ticks): the camera (keep_view_pair), the key and
+    // the vertex buffer's check, the table (CarMotion::draw), night car lighting's record (car_light_record); the rest
+    // is car_draw's checks before them.
+    uint64_t carCamera = 0, carKey = 0, carTable = 0, carLightRecord = 0;
     // Car slots' (the calls they make included): the slot views bound per draw (1 in 16 timed), the target's binds and
     // the blend states' twins, the motions computed and uploaded.
     uint64_t slotViews = 0, slotState = 0, motion = 0;
@@ -128,6 +153,10 @@ struct HookTime {
 };
 constexpr int kGpuFrames = 4;
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)  // padded to car_draw's state's alignment: meant
+#endif
 struct State {
     ID3D11DeviceContext* context = nullptr;  // the game's immediate context (not referenced: the device keeps it)
     ComPtr<ID3D11Multithread> multithread;   // its multithread protection (logged when it changes)
@@ -138,6 +167,14 @@ struct State {
     int mode = 0;                // this frame's (mvr_frame_mode)
     double sceneMs[2][4] = {}, postMs[2][4] = {};
     unsigned gpuCounts[2][4] = {};
+    // The focus corridor's GPU time per A/B side and eye pass: its depth copy, its road pass, its mask, its fill; and the frames
+    // each was timed in.
+    double corridorMs[2][2][4] = {};
+    unsigned corridorCounts[2][2][4] = {};
+    // The fill's parts per A/B side and eye pass: its list's entry, the colour copy, the outside draw, the edge draw, its
+    // list's exit (the game's state restored); and the frames each was timed in.
+    double fillMs[2][2][5] = {};
+    unsigned fillCounts[2][2][5] = {};
     TwinSet twins[kTwinSets];
     uint32_t twinEpoch = 1;
     uint64_t twinGeneration = 0;
@@ -219,7 +256,14 @@ struct State {
     // Car tracking (mvr_car_track; car_motion.h): the vertex shader's constant buffers and the input assembler's buffers
     // as the game bound them (raw, compared and used as keys only), the bound vertex shader's worldMatrix place, the
     // per-draw buffer (learned from a draw), its mapped memory while mapped, the matrix last written into it.
-    bool carTrack = false, carMatrix = false;
+    // What car_draw reads per draw kept together (a few cache lines from here to `matrix`): the flags, then the
+    // buffers and offsets; the vertex buffers' usage table after them.
+    alignas(64) bool carTrack = false, carMatrix = false;
+    bool carActive = true;  // mvr_car_active (an A/B's side)
+    bool viewTrack = false, viewPairRead = false;
+    bool viewPairKept = false;  // keep_view_pair found this draw's pair (its pass's `last`): car_light_record trusts it
+    UINT vsViewOffset = ~0u, vsViewProjOffset = ~0u;
+    UINT viewCbOffset = ~0u, viewProjCbOffset = ~0u;
     ID3D11Buffer* vsCb[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] = {};
     ID3D11Buffer* iaVb = nullptr;
     ID3D11Buffer* iaIb = nullptr;
@@ -229,23 +273,99 @@ struct State {
     ID3D11Buffer* worldCb = nullptr;
     ID3D11Resource* worldRes = nullptr;  // the same, as Map and Unmap name it (compared with every one of theirs)
     ComPtr<ID3D11Buffer> worldCbHeld;
+    UINT worldBytes = 0;  // its size (what a read beside the matrix may reach)
     UINT worldCbOffset = 0;
     ID3D11Buffer* vbChecked = nullptr;  // the vertex buffer last checked for dynamic usage (reset each frame)
     bool vbDynamic = false;
+    void* worldMapped = nullptr;
+    // The per-draw buffer's writes go into our copy (ordinary, cached memory) and on to the driver's at the Unmap,
+    // so its matrix and the bytes beside it are read from ours: the driver's memory for a discarded map is
+    // write-combined on some drivers (AMD's), where reading it back took ~77% of the main thread (a tester's CPU
+    // capture, 2026-11-20). worldShadowRes: the buffer the pending write is for (the Unmap it ends may come after
+    // another buffer was learned); worldReal: the driver's memory, until that Unmap.
+    std::vector<uint8_t> worldShadow;
+    ID3D11Resource* worldShadowRes = nullptr;
+    void* worldReal = nullptr;
+    float matrix[16] = {};
     struct VbSeen {  // a vertex buffer's usage as D3D gave it this frame (vb_dynamic)
         ID3D11Buffer* vb = nullptr;
         uint64_t frame = 0;
         bool dynamic = false;
     };
     std::array<VbSeen, 512> vbSeen{};
-    void* worldMapped = nullptr;
-    float matrix[16] = {};
+    // Night car lighting (mvr_car_light; car_light.h): installed (on at launch), on this frame (the live switch), its
+    // settings this frame. The bound vertex shader's floodlights' place; the floodlights' buffer (learned from a car
+    // part's draw), our copy the game writes into while it's mapped (handed out at its Map: the driver's memory is
+    // write-combined, slow to read), the driver's memory then, the writes so far; the frame's lights per car slot, the
+    // pass, the collection's ticks (1 in 16 timed).
+    bool carLight = false, carLightOn = false;
+    simqvfr::CarLighting carLightSettings{};
+    int vsOmniSlot = -1;
+    UINT vsOmniPos = 0, vsOmniColour = 0, vsOmniCount = 0;
+    bool vsGameNormal = false;  // the bound vertex shader hands on the normal the slot twins write (kVsGameNormalGuid)
+    // The game's normals beside the slots (render target 2, RGBA16 UNORM: xyz * 0.5 + 0.5, w the baked occlusion), the
+    // scene target's size and
+    // samples; made with the slot target while night car lighting is installed. False: none (the depth's directions).
+    bool normalsOn = false;
+    ComPtr<ID3D11Texture2D> normalTex;
+    ComPtr<ID3D11RenderTargetView> normalRtv;
+    ComPtr<ID3D11ShaderResourceView> normalSrv;
+    // The bent normals (render target 3, RGBA16F: the normal maps' detail as the shader looked its cube map up with
+    // it, any length), made with the normals.
+    bool detailOn = false;
+    ComPtr<ID3D11Texture2D> detailTex;
+    ComPtr<ID3D11RenderTargetView> detailRtv;
+    ComPtr<ID3D11ShaderResourceView> detailSrv;
+    // The headlights: the spotlights' buffer (learned from a car part's draw, PSGetConstantBuffers), our copy of it
+    // the game writes into (handed out at its Map, as the floodlights'), whether it holds this frame's write; the
+    // per-draw buffer's spotlight count and indices as last written (read with the matrix at its Unmap).
+    ID3D11Resource* spotRes = nullptr;
+    ComPtr<ID3D11Buffer> spotHeld;
+    UINT spotBytes = 0;
+    std::vector<uint8_t> spotShadow;
+    void* spotReal = nullptr;
+    bool spotValid = false;
+    UINT spotCapacity = 0;
+    // The per-draw buffer's bytes [spotLo, spotHi) as last written (copied at its Unmap, with the matrix): the draw's
+    // spotlight count and indices are read from it at the record with the draw's own shader's offsets. The range
+    // covers every offset a shader has asked for so far (a new one widens it from the next write). drawSpotsRead: the
+    // last write was copied (none while the relight was off then).
+    UINT spotLo = ~0u, spotHi = 0;
+    std::vector<uint8_t> drawSpotBytes;
+    bool drawSpotsRead = false;
+    bool carLightsBegun = false;  // the table began this frame at pass 0 (pass 1 begins it otherwise)
+    unsigned long long spotCheckedFrame = 0;  // the frame the spotlights' buffer was last checked to be still the one bound
+    unsigned spotOtherFrames = 0;             // frames in a row no check found ours bound (30: learned again)
+    ID3D11PixelShader* spotCheckedPs = nullptr;  // the pixel shader the bound buffer was last checked for (compared only)
+    bool spotBoundOk = false;                 // that check found ours bound
+    bool spotDrawOk = false;                  // and the draw's count's buffer is the per-draw one the matrix is read from
+    bool spotFrameChecked = false, spotFrameMatched = false;  // this frame: a check made, one found ours
+    unsigned long long spotLearnFrame = 0;    // the frame a buffer was last tried for learning (once a frame)
+    bool spotRefusalSaid = false;
+    struct SpotWhy {  // the headlights' reads since the last log line (diagnostics)
+        unsigned long long seen = 0, notBound = 0, otherLayout = 0, notValid = 0, notRead = 0, given = 0, listed = 0;
+    } spotWhy;
+    unsigned spotRelearned = 0;               // times learned again (the log: the first few)
+    ID3D11Resource* omniRes = nullptr;  // raw, compared only (held by omniHeld)
+    ComPtr<ID3D11Buffer> omniHeld;
+    UINT omniBytes = 0;
+    std::vector<uint8_t> omniShadow;
+    void* omniReal = nullptr;
+    uint64_t omniWrites = 0;
+    bool omniValid = false;  // our copy holds the buffer's content (a write since it was learned)
+    CarLightTable carLights{kCarSlots};
+    CarLightPass carLightPass;
+    uint64_t carLightTicks = 0;
+    uint64_t carLightTicksLogged = 0;  // carLightTicks summed since the last log line (its own figure there)
+    uint32_t carLightSample = 0;
+    uint64_t carLightRuns = 0, carLightRecords = 0, carLightMisses = 0;
+    double tscPerMs = 0;  // the time-stamp counter's rate (calibrated against QPC at frame ends)
+    uint64_t tscMark = 0;
+    LARGE_INTEGER qpcMark{};
     // View tracking (mvr_view_track; DLSS's camera on any build, view_pair.h): car tracking's buffer reads without its
     // table. The bound shader's viewMatrix and viewProjMatrix places, the learned buffer's (from the draw that taught
     // it), the pair last written into it, and each eye pass's distinct pairs as drawn (the eye's own among the mirrors').
-    bool viewTrack = false, viewPairRead = false;
-    UINT vsViewOffset = ~0u, vsViewProjOffset = ~0u;
-    UINT viewCbOffset = ~0u, viewProjCbOffset = ~0u;
+    // (viewTrack, viewPairRead and the offsets: beside car tracking's per-draw state, above)
     float viewPair[32] = {};  // view, then viewProj (row-major, as the buffer holds them)
     // Room for the shadow cascades' and cube maps' cameras that pass 0 draws before its scene (the eye's own comes
     // after them: when full, the oldest goes).
@@ -255,6 +375,9 @@ struct State {
         // Per pair, its draws with an identity worldMatrix (the static world's: its camera is the world's; the cockpit
         // and the sky may be drawn with the same FOV from another space).
         uint32_t worldDraws[kViewPairs] = {};
+        // Per pair, the car part draws night car lighting recorded with it: the cars' own camera, the relight's fallback
+        // when the world's camera isn't found (mvr_pass_binds.h car_light_camera).
+        uint32_t carDraws[kViewPairs] = {};
         int count = 0, next = 0, last = -1;  // pairs held, the one to replace when full, the one kept last
         uint64_t frame = 0;                  // carFrame they were drawn in
     } passPairs[2];
@@ -266,8 +389,9 @@ struct State {
     // pass's views cleared; the game's blend state as bound (its factor and mask), whether a twin is bound in its place,
     // the depth state's writing; the default blend state's twins ([0] target 1 kept, [1] written); each slot's motion.
     int slotsLevel = 0;
-    bool carActive = true;  // mvr_car_active (an A/B's side)
+    // (carActive: beside car tracking's per-draw state, above)
     int eyeOff = -1;        // mvr_eye_off: the eye pass (0-1) whose DLSS is left out; -1 none
+    bool stock = false;     // mvr_stock: the showcase's Stock, no DLSS
     bool slotsOn = false, slotsBound = false, slotsCleared = false;
     ComPtr<ID3D11DeviceContext1> context1;
     ComPtr<ID3D11Texture2D> slotTex;
@@ -452,10 +576,105 @@ struct State {
         bool done[2] = {};                     // drawn (or decided against) in this eye pass
         bool otherTestLogged = false;
     } mask;
+    // The focus corridor's measurement (mvr_corridor, mvr_pass_corridor.h).
+    struct Corridor {
+        bool on = false;
+        bool abOff = false;  // the A/B's side without it this frame (and always in show mode)
+        bool show = false;   // lmu_corridor_show: what's outside it tinted in the focus view, at the copy (this frame)
+        float halfM = 10, tallM = 3.5f, startM = 3, farM = 0, eyeHeightM = 1.3f;
+        float roadSlopeDeg = 35, centreReachM = 6;  // the steepest surface taken as road; how far the centre may move
+        float featherM = 1;  // the fill's blend at the corridor's edge, metres inside it (near)
+        bool coverage = false;  // Show Road focus area: what it takes from the periphery tinted (mvr_corridor_coverage)
+        float featherGrowth = 0.03f;  // and its growth with distance: metres more a metre away (mvr_corridor_feather_growth)
+        float carM = 3;      // the car kept sharp: whatever lies nearer than this, metres (0: none; mvr_corridor_car)
+        // The corridor's widening with distance, degrees either side (mvr_corridor_spread; -1: not set yet, logged when set).
+        float spreadDeg = -1;
+        // The steepest grade the road may fall by out of sight past a crest (mvr_corridor_drop; a metre down a metre on;
+        // -1: not set yet, logged when set).
+        float dropTan = -1;
+        // DLSS over a band of the focus view's rows (mvr_corridor_band): its height and the margin kept about the
+        // corridor's rows, percent of the view's height (0: off); since the last log line: bands placed, those whose
+        // corridor (with the margin) was taller than the band, its rows' share summed; each pass's band top as last set.
+        int bandPct = 0, bandPadPct = 6;
+        uint64_t bands = 0, bandsClipped = 0, bandsNoRows = 0;
+        double bandNeeded = 0;
+        unsigned bandTop[2] = {};
+        bool bandPlaced[2] = {};
+        ComPtr<ID3D11VertexShader> vs;
+        ComPtr<ID3D11PixelShader> copyMs, copySs, mask, tint;
+        // The fill: the eye's colour copied (multisampled or not), then its colour and depth into the focus view outside
+        // the corridor (written as they are), and its colour blended in at the corridor's edge.
+        ComPtr<ID3D11PixelShader> copyColourMs, copyColourSs, fillOutside, fillEdge;
+        ComPtr<ID3D11BlendState> fillBlend;   // src x alpha + dest x (1 - alpha): alpha the eye's share
+        ComPtr<ID3D11BlendState> fillOpaque;  // no blend, colour only (the target's alpha left as it was)
+        ComPtr<ID3D11SamplerState> linear;
+        ID3D11Resource* colourFor = nullptr;  // the game's colour target the view below reads (raw, compared only)
+        ComPtr<ID3D11ShaderResourceView> colourSrv;
+        bool colourMs = false, colourUnreadableLogged = false;
+        uint32_t stamp[2] = {};  // each pass's mask stamp (the number its texels get; the fill finds them by it)
+        bool maskedThisPass[2] = {};
+        // The fill ran in this pass, with this stamp (DLSS then composes the same pixels from the eye's finished image:
+        // corridor_keep).
+        bool filledThisPass[2] = {};
+        uint32_t fillStamp[2] = {};
+        ComPtr<ID3D11ComputeShader> classify, columns, centre;  // road or not; the road under each texel; its centre
+        ComPtr<ID3D11ComputeShader> margin;  // how far inside the corridor each copy texel lies (the map the rest reads)
+        ComPtr<ID3D11BlendState> blend;  // show mode's tint, alpha over the focus view
+        ComPtr<ID3D11DepthStencilState> depth, noDepth;
+        ComPtr<ID3D11RasterizerState> raster;
+        ComPtr<ID3D11Buffer> cb;
+        ComPtr<ID3D11DeviceContext> deferred;
+        ID3D11Resource* depthFor = nullptr;  // the game's depth target the view below reads (raw, compared only)
+        ComPtr<ID3D11ShaderResourceView> depthSrv;
+        bool depthMs = false;
+        struct Copy {
+            ComPtr<ID3D11Texture2D> texture;
+            ComPtr<ID3D11RenderTargetView> rtv;
+            ComPtr<ID3D11ShaderResourceView> srv;
+            unsigned w = 0, h = 0;
+            bool valid = false;  // copied at least once
+            // The road beneath each texel (R32F, the copy's size), each column's sums, the road's centre (1 float, kept
+            // from pass to pass: smoothed).
+            ComPtr<ID3D11Texture2D> ground;
+            ComPtr<ID3D11UnorderedAccessView> groundUav, sumsUav, centreUav, roadUav;
+            ComPtr<ID3D11ShaderResourceView> groundSrv, centreSrv, roadSrv;
+            ComPtr<ID3D11Texture2D> road;  // the grid's road texels (RGBA32F: height, centre share, area)
+            // The margin map (R16F, the copy's size): how far inside the corridor each texel's point lies.
+            ComPtr<ID3D11Texture2D> marginMap;
+            ComPtr<ID3D11UnorderedAccessView> marginUav;
+            ComPtr<ID3D11ShaderResourceView> marginSrv;
+            // The corridor's rows (margin_main's u5: the height less the top row, the bottom row + 1), copied to a
+            // ring of staging buffers read a frame or two later (never waited for).
+            ComPtr<ID3D11Buffer> rows, rowsRead[3];
+            ComPtr<ID3D11UnorderedAccessView> rowsUav;
+            uint64_t rowsWritten[3] = {};  // the serial each holds (0: none waiting)
+            uint64_t rowsSerial = 0;
+            unsigned rowsTop = 0, rowsBottom = 0;  // the newest read: the corridor's rows [top, bottom) of the copy
+            bool rowsHave = false;
+            // The fill's: the eye's colour over the box (the copy's size); the mask's stamps (R32_UINT, the focus
+            // viewport's size: fw x fh).
+            ComPtr<ID3D11Texture2D> colour, stamps;
+            ComPtr<ID3D11RenderTargetView> colourRtv;
+            ComPtr<ID3D11ShaderResourceView> colourSrv, stampsSrv;
+            ComPtr<ID3D11UnorderedAccessView> stampsUav;
+            unsigned fw = 0, fh = 0;
+            unsigned colourW = 0, colourH = 0;  // the colour copy's size: the box's own texels in the eye
+            unsigned gw = 0, gh = 0;       // the road grid: half the copy each way, rounded up
+            ComPtr<ID3D11Buffer> sums, centre;
+            bool groundValid = false;
+        } copy[2];
+        float copyBox[2][4] = {};  // each pass's box region as last copied (texels: x0, y0, width, height)
+        bool copiedThisPass[2] = {}, done[2] = {};
+        bool failed = false, unreadableLogged = false;
+        uint64_t geometrySaid[2] = {};  // passes since each pass's geometry line (logged every kCorridorSayEvery)
+    } corridor;
     MvrPassStats stats;
     // No destructor gives the held game objects back: g lives until the process ends, and calling into d3d11 from
     // DLL_PROCESS_DETACH risks its locks (held by threads ExitProcess already ended); the references go with the process.
 };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 extern State g;
 
 // The per-draw buffer read (car tracking, or view tracking alone).

@@ -3,6 +3,7 @@
 #include <chrono>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -13,6 +14,7 @@
 #include "cheeky/cheeky_host.h"
 #include "cheeky/cheeky_settings.h"
 #include "engine/dlss_views.h"
+#include "games/qvfr_off.h"
 #include "input/hotkeys.h"
 #include "lang.h"
 #include "log.h"
@@ -26,8 +28,12 @@
 #include "quad/osd.h"
 #include "quad/session_graphics.h"
 #include "quad/settings_menu.h"
+#include "quad/showcase.h"
+#include "quad/qvfr_settings.h"
+#include "ini_put.h"
 #include "xr.h"
 #include "layer/layer.h"
+#include "layer/config.h"
 
 namespace simqvfr::layer {
 
@@ -42,7 +48,28 @@ constexpr int64_t kNoticeMs = 30000;
 
 constexpr OsdPlacement kNoticePlacement{true, 0, -6, 34};
 
+// The showcase (quad/showcase.h): the overlay's card as the A/B table, its pixel rows from the menu's values of the
+// latest live reload, and the Stock / QVFR hotkey. On the frame thread.
+constexpr int kShowcaseVramFrames = 180;  // about 2 s at 90 Hz
+
+struct Showcase {
+    AbTable table;
+    std::optional<MenuValues> values;  // the latest live reload's
+    bool pixelsDirty = true;
+    AbPixels pixels;
+    std::wstring qvfrName = L"QVFR";  // with the multi-view badge QVFR last showed ("QVFR · MVR")
+    bool hotkeyHeld = false;
+    int activeLogged = -1;  // stock_active as last logged
+    int vramLogIn = 0;      // frames until VRAM is logged again after a switch
+    uint64_t sceneFrames = 0;  // scene_frames() at the last window
+} showcase;
+
 }  // namespace
+
+void ab_values_changed(const MenuValues& values) {
+    showcase.values = values;
+    showcase.pixelsDirty = true;
+}
 
 void notice_set(std::wstring title, std::vector<std::wstring> lines) {
     notice.title = std::move(title);
@@ -50,6 +77,49 @@ void notice_set(std::wstring title, std::vector<std::wstring> lines) {
 }
 
 bool notice_pending() { return !notice.title.empty(); }
+
+void notice_qvfr_off_poll() {
+    games::QvfrOffNotice off;
+    if (!games::qvfr_off_take_notice(&off))
+        return;
+    const games::GameInfo* g = game ? game->info() : nullptr;
+    const std::wstring name = g && g->name ? g->name : L"";
+    if (off.reason == games::QvfrOffReason::Rendering)
+        notice_set(lang::tr(L"Sim-QVFR is off"),
+                   {lang::trf(L"Sim-QVFR doesn’t recognise how {game} draws its frames, so the game runs as normal, "
+                              L"without foveated rendering. A game update or one of the game’s settings can do this.",
+                              {{L"game", name}}),
+                    lang::tr(L"Look for a Sim-QVFR update, or report an issue from the launcher with this session’s "
+                             L"logs.")});
+    else
+        notice_set(lang::tr(L"Sim-QVFR is off"),
+                   {lang::trf(L"This {game} build isn’t one Sim-QVFR supports, so the game runs as normal, "
+                              L"without foveated rendering. The game has probably been updated.",
+                              {{L"game", name}}),
+                    lang::tr(L"Look for a Sim-QVFR release for the new build. The launcher’s Launch checks say the "
+                             L"same before a launch.")});
+    logf("notice: Sim-QVFR is off (%s)%s", games::qvfr_off_reason_name(off.reason), off.forced ? ", a forced test" : "");
+}
+
+// The glow study's cycle (engine/dlss_views.h DlssRun::glowTrailCycle, a test): each step's name for a few seconds, big,
+// so the tester knows which one the headset shows (not over Sim-QVFR's own notice).
+constexpr int64_t kGlowStudyLabelMs = 4000;
+
+void notice_glow_study_poll() {
+    static unsigned seen = 0;
+    static bool ours = false;  // the notice shown is the study's label
+    std::wstring title, line;
+    const unsigned seq = dlss_glow_study_label(title, line);
+    if (!seq || seq == seen || (notice_pending() && !ours))
+        return;
+    seen = seq;
+    notice = {};
+    osd.uploaded = false;
+    notice.durationMs = kGlowStudyLabelMs;
+    notice_set(title, {line});
+    ours = true;
+    logf("notice: glow study step %ls", title.c_str());
+}
 
 namespace {
 
@@ -60,6 +130,12 @@ constexpr size_t kOsdHistory = 150;
 void osd_waited(XrDuration period) { osd.periodNs.store(period, std::memory_order_relaxed); }
 
 bool frame_generation_on() { return cheeky_running() && osd.cheeky.processing && osd.cheeky.fg; }
+
+// Turbo's guard (layer/turbo.h): Cheeky's frame generation set to run (the ini's, kept by config.cpp and live_ini.cpp),
+// or running.
+bool cheeky_fg_set(const CheekySettings& c) { return game_features().frameGeneration && c.load && c.processing && c.fg; }
+
+bool frame_generation_set() { return experiment.fgSet.load(std::memory_order_relaxed) || frame_generation_on(); }
 
 int64_t menu_hide_ms() { return osd.placement.enabled ? kMenuHideOverlayMs : kMenuHideMs; }
 
@@ -103,15 +179,21 @@ void osd_wait_returned(double waitMs) {
     osd.waitMs = waitMs;
 }
 
+void osd_wait_held(double heldMs, int64_t heldTicks) {
+    if (!osd.placement.enabled && !optimize.optimizer.running())
+        return;
+    // The hold moved from xrWaitFrame to xrBeginFrame: it is the frame's wait, not its work.
+    osd.waitReturnQpc += heldTicks;
+    osd.waitMs = heldMs;
+}
+
 void osd_measure(XrTime displayTime) {
     if (!osd.placement.enabled && !optimize.optimizer.running())
         return;
     // The refreshes since the previous frame, from the display times the runtime gave (the period: the steady one,
-    // pacing_waited). Not with two loops: their two frames share a display time, at half the period.
+    // pacing_waited).
     const XrTime lastDisplay = std::exchange(osd.lastDisplay, displayTime);
-    const int refreshes = experiment.twoLoops ? 0
-                                              : osd_refreshes_between(lastDisplay, displayTime,
-                                                                      osd.periodNs.load(std::memory_order_relaxed));
+    const int refreshes = osd_refreshes_between(lastDisplay, displayTime, osd.periodNs.load(std::memory_order_relaxed));
     const int64_t now = qpc_now();
     const DWORD thread = GetCurrentThreadId();
     ULONG64 cycles = 0;
@@ -184,6 +266,19 @@ void osd_placement_changed(const OsdPlacement& placement, const CheekySettings& 
         osd.lastDisplay = 0;
         osd.nextDraw = 0;
     }
+    // The A/B table (quad/showcase.h): counted afresh each time it shows; its pixel rows want the menu's values, which
+    // a write-less pass of the ini worker reads (the snapshot reaches ab_values_changed).
+    const bool tableNow = placement.enabled && placement.abTable, tableBefore = osd.placement.enabled && osd.placement.abTable;
+    if (tableNow && !tableBefore) {
+        showcase.table.reset();
+        showcase.sceneFrames = scene_frames();
+        osd.nextDraw = 0;
+        if (!showcase.values)
+            ini_write_later([] {});
+        logf("showcase: A/B table on (now %s)", stock_active() ? "Stock" : "QVFR");
+    } else if (!tableNow && tableBefore) {
+        log_line("showcase: A/B table off");
+    }
     osd.placement = placement;
     osd.read = true;
     osd_place();
@@ -232,6 +327,33 @@ void osd_hotkey() {
         osd_placement_changed(placement, osd.cheeky);  // at once; the ini on the worker
     }
     osd.hotkeyHeld = held;
+}
+
+// The Stock / QVFR hotkey (Ctrl+Alt+S by default; quad/showcase.h): [quad] stock flipped in the ini the layer reloads
+// (not the launcher's: each launch starts in QVFR), applied by the live reload as the menu's step is. Logs the game's
+// side when it changes, whatever changed it.
+void showcase_hotkey() {
+    if (!game_features().showcase)
+        return;
+    const bool held = hotkey_held(HotkeyAction::ShowcaseStock);
+    if (held && !showcase.hotkeyHeld) {
+        const bool stock = !stock_wanted();
+        ini_write_later([ini = live.ini, stock] { ini_put(ini.c_str(), kStock.section, kStock.key, stock ? 1 : 0); });
+        logf("showcase: hotkey: %s", stock ? "Stock" : "QVFR");
+    }
+    showcase.hotkeyHeld = held;
+    const int active = stock_active() ? 1 : 0;
+    if (active != showcase.activeLogged) {
+        if (showcase.activeLogged >= 0 || active)
+            logf("showcase: the game renders %s", active ? "Stock" : "QVFR");
+        if (showcase.activeLogged >= 0) {
+            log_vram(active ? "the switch to Stock" : "the switch to QVFR");
+            showcase.vramLogIn = kShowcaseVramFrames;  // and again once the other side settled
+        }
+        showcase.activeLogged = active;
+    }
+    if (showcase.vramLogIn > 0 && --showcase.vramLogIn == 0)
+        log_vram(active ? "Stock, 2 s after the switch" : "QVFR, 2 s after the switch");
 }
 
 bool osd_resources(XrSession session) {
@@ -380,6 +502,14 @@ OsdInput osd_input(int64_t now) {
         in.cpuBusiestName = threads.busiestName;
         in.cpuBusiestIsRender = threads.busiestThread == osd.thread;
     }
+    // Night car lighting's cost (LMU), while it runs.
+    if (game) {
+        double lightGpu = 0, lightCpu = 0;
+        if (game->qvfr_car_light_costs(lightGpu, lightCpu)) {
+            in.carLightGpuMs = lightGpu;
+            in.carLightCpuMs = lightCpu;
+        }
+    }
     // The game's way of drawing its focus views (LMU: NVIDIA's multi-view rendering, the software one, or the fallback).
     if (game) {
         switch (game->qvfr_multi_view()) {
@@ -389,6 +519,25 @@ OsdInput osd_input(int64_t now) {
         case games::QvfrMultiView::fallback: in.multiView = OsdMultiView::Fallback; break;
         case games::QvfrMultiView::eyesOnly: in.multiView = OsdMultiView::EyesOnly; break;
         }
+    }
+    if (!stock_active()) {  // QVFR's name in the A/B table, with its multi-view badge
+        const std::wstring badge = osd_badge(in).value;
+        const std::wstring mv = badge.substr(0, badge.find(L" + "));  // without the upscaler
+        showcase.qvfrName = mv.empty() || in.multiView == OsdMultiView::EyesOnly || in.multiView == OsdMultiView::Fallback
+                                ? std::wstring(L"QVFR")
+                                : L"QVFR · " + mv;
+    } else {
+        in.multiView = OsdMultiView::Stock;  // the showcase (quad/showcase.h)
+    }
+    if (game) {  // The GPU regulator (RF2): the views' sizes it has brought the set ones down to
+        const games::QvfrRegulatorStatus r = game->qvfr_regulator_status();
+        in.regulatorOn = r.active;
+        in.regulatorPeriphery = r.periphery;
+        in.regulatorFocus = r.focus;
+        in.regulatorPeripheryPercent = r.peripheryPercent;
+        in.regulatorDensityPercent = r.densityPercent;
+        in.regulatorCutPeriphery = r.cutPeriphery;
+        in.regulatorCutDensity = r.cutDensity;
     }
     {  // DLSS: views evaluated since the card's last drawing
         static unsigned long long seen = 0;
@@ -406,7 +555,7 @@ const XrCompositionLayerBaseHeader* notice_frame(XrSession session, int64_t now)
     if (!notice_pending())
         return nullptr;
     if (!notice.until)
-        notice.until = now + qpc_ms(kNoticeMs);
+        notice.until = now + qpc_ms(notice.durationMs > 0 ? notice.durationMs : kNoticeMs);
     if (now >= notice.until || !osd_resources(session)) {
         notice = {};
         osd.uploaded = false;  // the card holds the notice's pixels
@@ -439,6 +588,7 @@ const XrCompositionLayerBaseHeader* osd_frame(XrSession session, int64_t now) {
         osd_placement_changed();
     osd_hotkey();
     visor_hotkey();
+    showcase_hotkey();
     if (!osd.placement.enabled || !osd_resources(session))
         return nullptr;
     if (now >= osd.nextDraw && !osd.drawing.valid()) {
@@ -448,13 +598,36 @@ const XrCompositionLayerBaseHeader* osd_frame(XrSession session, int64_t now) {
         osd.shownValid = true;
         if (menu.visible)
             menu_frame_line();
-        SYSTEMTIME local{};
-        GetLocalTime(&local);  // the card's clock (redrawn every kOsdDrawMs: the minute turns over in time)
-        osd.drawing = std::async(std::launch::async, [in = std::move(in), summary = osd.shown,
-                                                      history = std::vector<OsdFrame>(osd.history.begin(), osd.history.end()),
-                                                      clock = osd_clock(local.wHour, local.wMinute)] {
-            return draw_osd_panel(summary, history, osd_tiles(in, summary), osd_rows(in, summary), osd_badge(in), clock);
-        });
+        if (osd.placement.abTable) {  // the showcase's A/B table in the card's place (quad/showcase.h)
+            const int64_t nowMs = now * 1000 / qpc_ms(1000);
+            const bool stock = stock_active();
+            std::vector<double> frameMs;
+            frameMs.reserve(in.frames.size());
+            for (const OsdFrame& f : in.frames)
+                frameMs.push_back(f.intervalMs);
+            const uint64_t scenes = scene_frames();
+            showcase.table.add(stock, frameMs, osd.shown.cpuMs, osd.shown.gpuMs, nowMs, scenes - showcase.sceneFrames);
+            showcase.sceneFrames = scenes;
+            // The pixel rows: again after a reload, and until the native sharpness is known (after the first frames).
+            if (showcase.values && (showcase.pixelsDirty || showcase.pixels.stockPpd <= 0)) {
+                showcase.pixels = ab_pixels(*showcase.values);
+                showcase.pixelsDirty = false;
+            }
+            const AbStats s = ab_stats(showcase.table.side(true)), q = ab_stats(showcase.table.side(false));
+            const AbHeading heading{stock, showcase.table.settling(nowMs), showcase.qvfrName, s.seconds, q.seconds};
+            osd.drawing = std::async(std::launch::async, [heading, lines = ab_lines(s, q, showcase.pixels)] {
+                return draw_ab_panel(heading, lines);
+            });
+        } else {
+            SYSTEMTIME local{};
+            GetLocalTime(&local);  // the card's clock (redrawn every kOsdDrawMs: the minute turns over in time)
+            osd.drawing = std::async(std::launch::async, [in = std::move(in), summary = osd.shown,
+                                                          history = std::vector<OsdFrame>(osd.history.begin(), osd.history.end()),
+                                                          clock = osd_clock(local.wHour, local.wMinute,
+                                                                            clockCard.placement.hour24)] {
+                return draw_osd_panel(summary, history, osd_tiles(in, summary), osd_rows(in, summary), osd_badge(in), clock);
+            });
+        }
     }
     if (osd.drawing.valid() && osd.drawing.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         const std::vector<uint32_t> pixels = osd.drawing.get();
@@ -556,14 +729,35 @@ bool clock_resources(XrSession session) {
     return true;
 }
 
+// The clock hotkey (Ctrl+Alt+T by default) shows or hides the clock's card: [clock] enabled, written to the ini the layer
+// reloads from and to the launcher's (the next launch starts with it), as the overlay's hotkey writes [osd].
+void clock_hotkey() {
+    const bool held = hotkey_held(HotkeyAction::Clock);
+    if (held && !clockCard.hotkeyHeld) {
+        ClockPlacement placement = clockCard.placement;
+        placement.enabled = !placement.enabled;
+        wchar_t path[MAX_PATH] = {};
+        const DWORD n = GetEnvironmentVariableW(L"SIM_QVFR_SETTINGS", path, MAX_PATH);
+        const std::wstring settings = n > 0 && n < MAX_PATH ? std::wstring(path) : std::wstring();
+        ini_write_later([ini = live.ini, settings, placement] {
+            write_clock_placement(ini.c_str(), placement);
+            if (!settings.empty())
+                write_clock_placement(settings.c_str(), placement);
+        });
+        logf("clock: hotkey: %s", placement.enabled ? "on" : "off");
+        clock_placement_changed(placement);  // at once; the ini on the worker
+    }
+    clockCard.hotkeyHeld = held;
+}
+
 }  // namespace
 
 void clock_placement_changed(const ClockPlacement& placement) {
     if (clockCard.read && placement == clockCard.placement)
         return;
     if (clockCard.read || placement.enabled)
-        logf("clock: %s, %d deg right, %d deg up, %d deg wide", placement.enabled ? "on" : "off", placement.yaw,
-             placement.pitch, placement.width);
+        logf("clock: %s, %d deg right, %d deg up, %d deg wide, %d-hour", placement.enabled ? "on" : "off", placement.yaw,
+             placement.pitch, placement.width, placement.hour24 ? 24 : 12);
     clockCard.placement = placement;
     clockCard.read = true;
     clock_place();
@@ -572,12 +766,13 @@ void clock_placement_changed(const ClockPlacement& placement) {
 const XrCompositionLayerBaseHeader* clock_frame(XrSession session) {
     if (!clockCard.read)
         clock_placement_changed(read_clock_placement(live.ini.c_str()));
+    clock_hotkey();  // each frame, the card on or off
     if (!clockCard.placement.enabled || !clock_resources(session))
         return nullptr;
     // Redrawn when the minute turns over: GetLocalTime is cheap, the drawing (GDI) goes to a worker.
     SYSTEMTIME local{};
     GetLocalTime(&local);
-    std::wstring time = osd_clock(local.wHour, local.wMinute);
+    std::wstring time = osd_clock(local.wHour, local.wMinute, clockCard.placement.hour24);
     if (time != clockCard.shown && !clockCard.drawing.valid()) {
         clockCard.shown = time;
         clockCard.drawing = std::async(std::launch::async, [time = std::move(time)] { return draw_clock_panel(time); });

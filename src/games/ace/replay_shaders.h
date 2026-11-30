@@ -17,7 +17,7 @@ namespace simqvfr::replay_detail {
 // (the eye's NDC jitter x eye size / focus size), not the box's magnification of it: DLSS takes sub-pixel jitter.
 constexpr char kPatchShader[] = R"(
 cbuffer Source : register(b0) { float4 src[128]; };
-cbuffer Params : register(b1) { float2 halfExtent; float2 focusSize; uint4 from0; uint4 from1; uint4 to0; uint4 to1; uint fogSrv; uint shadowSrv; uint4 atmo0; uint4 atmo1; uint blurSrv; uint fogSrv1; uint eyeMode; float4 gaze; float4 gazePrev; };
+cbuffer Params : register(b1) { float2 halfExtent; float2 focusSize; uint4 from0; uint4 from1; uint4 to0; uint4 to1; uint fogSrv; uint shadowSrv; uint4 atmo0; uint4 atmo1; uint blurSrv; uint fogSrv1; uint eyeMode; float mipBias; float4 gaze; float4 gazePrev; };
 RWByteAddressBuffer dst : register(u0);
 bool is_in(uint r, uint a, uint b, uint c, uint d) { return r == a || r == b || r == c || r == d; }
 [numthreads(64, 1, 1)] void main(uint i : SV_DispatchThreadID) {
@@ -54,6 +54,7 @@ bool is_in(uint r, uint a, uint b, uint c, uint d) { return r == a || r == b || 
         v = ay * v + (ay * oy - own * (ay - sy)) * src[i + 2];    // y' = c y + d w
     }
     if (i == 85) v.xy = jitter * float2(sx, sy);
+    if (i == 90) v.x += mipBias;  // globalMaterialMipBias (the periphery texture bias: ACE's own eyes; 0 otherwise)
     if (i == 38 && remap) v.xy = float2(focusSize.x * 2, focusSize.y);  // (the eye stays in ACE's own target)
     if (i == 84) v = float4(v.x > 0 ? focusSize.x : 0, 0, focusSize.x, focusSize.y);  // a right-eye list: its offset
     if (i >= 29 && i <= 32)  // inverseViewProjection: inverse(R VP) = inverse(VP) inverse(R)
@@ -92,7 +93,7 @@ bool is_in(uint r, uint a, uint b, uint c, uint d) { return r == a || r == b || 
 
 // kPatchShader's Params as 32-bit values, at HLSL's packing (a vector never straddles a 16-byte register): 0-3 the
 // floats, 4-11 from, 12-19 to, 20 fogSrv, 21 shadowSrv, (22-23 padding), 24-27 atmo0, 28-31 atmo1, 32 blurSrv, 33
-// fogSrv1, 34 eyeMode, (35 padding), 36-39 gaze, 40-43 gazePrev.
+// fogSrv1, 34 eyeMode, 35 mipBias, 36-39 gaze, 40-43 gazePrev.
 constexpr UINT kPatchParams = 44;
 // ACE's tyre shaders have no single-pass-stereo variant (the vertex shader takes no instance id and writes no viewport
 // index; 16:43 capture): the pass constants copied with the right eye's matrices in the left eye's rows, for a second
@@ -120,14 +121,19 @@ constexpr UINT kTyreSlots = 64, kTyreSlotBytes = 2048;
 // frameData (root 0, 1136 B) for the focus replays: tileCount (uint2 at 0, the lighting's tile-list stride) is the
 // focus views' own grid. The game's grid is its eye's; a focus view with more pixels than the eye has more tiles, and
 // with the game's stride its lists wrapped and ran out (18:39 capture: a dark band and blocks in the focus image).
+// depthBindlessIndex (int at 1024, row 64.x): the scene depth ACE's particles sample at their own screen position for
+// their depth fade (water spray, smoke: Material DepthFade_Enable). The game's names its eye's depth; read at a focus
+// view's coordinates the spray compared against another part of the scene and faded out or flickered (2026-11-20, a
+// wet race). Ours is the focus views' resolved scene depth (0: left as the game's).
 constexpr char kFrameShader[] = R"(
 cbuffer Src : register(b0) { float4 src[72]; };
-cbuffer P : register(b1) { uint tx; uint ty; };
+cbuffer P : register(b1) { uint tx; uint ty; uint depthSrv; };
 RWByteAddressBuffer dst : register(u0);
 [numthreads(64, 1, 1)] void main(uint i : SV_DispatchThreadID) {
     if (i >= 72) return;
     uint4 v = asuint(src[i]);
     if (i == 0) { v.x = tx; v.y = ty; }
+    if (i == 64 && depthSrv != 0) v.x = depthSrv;
     dst.Store4(i * 16, v);
 }
 )";

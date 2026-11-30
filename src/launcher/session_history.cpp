@@ -197,16 +197,15 @@ std::vector<std::wstring> setting_changes(const Settings& a, const Settings& b) 
         if (x != y)
             out.push_back(label + (y ? L" on" : L" off"));
     };
-    const bool qvfr = b.mode == RenderMode::Qvfr;
-    if (a.mode != b.mode)
-        values(L"Method", a.mode == RenderMode::Qvfr ? L"QVFR" : L"Two-loop", qvfr ? L"QVFR" : L"Two-loop");
     if (a.eyeTracking != b.eyeTracking)
         values(L"Foveated mode", a.eyeTracking ? L"Eye tracked" : L"Fixed", b.eyeTracking ? L"Eye tracked" : L"Fixed");
     values(L"Periphery", percent(a.outer), percent(b.outer));
-    if (qvfr && a.mode == RenderMode::Qvfr)  // Two-loop's follows from the outer resolution and the foveated size
-        values(L"Focus density", percent(a.inner), percent(b.inner));
+    values(L"Focus density", percent(a.inner), percent(b.inner));
     values(L"Object detail", percent(a.objectDetail), percent(b.objectDetail));
     values(L"Sharpening", percent(a.sharpen), percent(b.sharpen));
+    values(L"Periphery texture match", percent(a.textureMatch), percent(b.textureMatch));
+    values(L"Leaf edges: trees", percent(a.leafTrees), percent(b.leafTrees));
+    values(L"Leaf edges: fences", percent(a.leafFences), percent(b.leafFences));
     {
         const auto grade = [](const ColorGrade& g) {
             if (!g.on)
@@ -239,19 +238,21 @@ std::vector<std::wstring> setting_changes(const Settings& a, const Settings& b) 
     }
     values(L"Focus width", percent(a.width), percent(b.width));
     values(L"Focus height", percent(a.height), percent(b.height));
-    if (!a.shape.corners && !b.shape.corners)
+    if (!a.shape.custom && !b.shape.custom)
         values(L"Corner radius", percent(a.corner), percent(b.corner));
     values(L"Feather", percent(a.feather), percent(b.feather));
     if (a.eyeTracking && b.eyeTracking) {
         values(L"Gaze offset", degrees(a.offset.gaze), degrees(b.offset.gaze));
+        values(L"Horizontal gaze offset", degrees(a.offset.gazeX), degrees(b.offset.gazeX));
         values(L"Gaze dead-zone", gaze_deadzone_text(a.gazeDeadzone) + L"°", gaze_deadzone_text(b.gazeDeadzone) + L"°");
     } else if (!a.eyeTracking && !b.eyeTracking) {
         values(L"Vertical position", degrees(a.offset.fixed), degrees(b.offset.fixed));
+        values(L"Horizontal position", degrees(a.offset.fixedX), degrees(b.offset.fixedX));
     }
-    if (a.shape.corners != b.shape.corners)
-        values(L"Focus shape", a.shape.corners ? L"Custom corners" : L"Rectangle", b.shape.corners ? L"Custom corners" : L"Rectangle");
-    else if (a.shape.corners && !(a.shape == b.shape))
-        out.push_back(L"Focus shape corners");
+    if (a.shape.custom != b.shape.custom)
+        values(L"Focus shape", a.shape.custom ? L"Custom shape" : L"Rectangle", b.shape.custom ? L"Custom shape" : L"Rectangle");
+    else if (a.shape.custom && !(a.shape == b.shape))
+        out.push_back(L"Focus shape points");
     on_off(L"Focus outline", a.outline, b.outline);
     const CheekySettings &c = a.cheeky, &d = b.cheeky;
     on_off(L"Cheeky Foveated DLSS", c.load, d.load);
@@ -300,6 +301,8 @@ std::vector<std::wstring> setting_changes(const Settings& a, const Settings& b) 
                kDlssTextureSharpening[dlss_choice_index(kDlssTextureSharpening, e.textureSharpening, true)].name,
                kDlssTextureSharpening[dlss_choice_index(kDlssTextureSharpening, f.textureSharpening, true)].name);
         on_off(L"Other cars’ motion", e.carVectors, f.carVectors);
+        values(L"Light glow", kDlssLightGlow[dlss_choice_index(kDlssLightGlow, e.lightGlow, true)].name,
+               kDlssLightGlow[dlss_choice_index(kDlssLightGlow, f.lightGlow, true)].name);
     }
     // DLSS-NR on those views: the switch, and one line for its options (preset, style, the sliders, the periphery).
     on_off(L"Use DLSS-NR", a.nr.on, b.nr.on);
@@ -310,6 +313,7 @@ std::vector<std::wstring> setting_changes(const Settings& a, const Settings& b) 
             out.push_back(L"DLSS-NR options");
     }
     on_off(L"Main thread’s own core", a.cpuIsolateMain, b.cpuIsolateMain);  // CPU boost: the main thread's frame time
+    on_off(L"Turbo mode", a.turbo, b.turbo);
     return out;
 }
 

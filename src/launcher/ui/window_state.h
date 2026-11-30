@@ -15,6 +15,7 @@
 #include "../install.h"
 #include "../launch_plan.h"
 #include "../launch_watch.h"
+#include "../lmu_game_settings.h"
 #include "../layer_order.h"
 #include "../preflight.h"
 #include "../session_history.h"
@@ -39,34 +40,39 @@ using lang::trn;
 
 // The pages, one per tab: the Overview hub (overview.cpp) and the Picture, Headset and Game tabs' cards (picture.cpp,
 // headset.cpp, pane_games.cpp game_page). Manage profiles and About are panels (panels.cpp).
-enum class Pane { Overview, Picture, Headset, Game };
+// LmuGame: Le Mans Ultimate's own graphics settings (pane_lmu_game.cpp), a second page of the Game tab, LMU only.
+// Developer: the Developer tab's ([launcher] developer=1; developer.cpp).
+enum class Pane { Overview, Picture, Headset, Game, LmuGame, Developer };
 
-inline constexpr int kPanes = 4;
+inline constexpr int kPanes = 6;
 
 // The top bar's tabs (docs/ui/OVERHAUL_PLAN.md). Until each tab has its cards, the old panes are its pages, picked in a
 // strip under the top bar (shell.cpp kTabPages).
-enum class Tab { Overview, Picture, Headset, Game };
+// The Developer tab, last, shows only with [launcher] developer=1 (tab_count).
+enum class Tab { Overview, Picture, Headset, Game, Developer };
 
-inline constexpr int kTabs = 4;
+inline constexpr int kTabs = 5;
 
 enum Ctl {
     // kPage: a page (option: its Pane) in the strip under the top bar; kGameTab: a game on the rail (option: its index in
     // games::all_games).
-    kNone, kPage, kGameTab, kMethod, kMode, kOuter, kInner, kObjectDetail, kWidth, kHeight, kCorner, kFocusOffset, kGazeDeadzone, kOutline, kColor, kFeather, kMenuYaw,
-    kMenuPitch, kMenuWidth, kMenuPanel, kSupport, kRestore, kLaunch,
-    // The focus area's shape ([quad] focus_shape, Foveation pane): box or corners, then each corner's insets
-    // (FocusCorner's order, across then up or down).
-    kShape, kShapeTopLeftIn, kShapeTopLeftDown, kShapeTopRightIn, kShapeTopRightDown, kShapeBottomRightIn,
-    kShapeBottomRightUp, kShapeBottomLeftIn, kShapeBottomLeftUp,
+    kNone, kPage, kGameTab, kMode, kOuter, kInner, kObjectDetail, kWidth, kHeight, kCorner, kFocusOffset, kGazeDeadzone, kOutline, kColor, kFeather, kMenuYaw,
+    kMenuPitch, kMenuWidth, kMenuPanel, kSupport, kDiscord, kRestore, kLaunch,
+    // The focus area's shape ([quad] focus_shape, Foveation pane): box or custom, then the point to adjust (a pop-up,
+    // app.shapePoint) and its place, starting the shape again, removing the point; kShapeCanvas the preview's focus
+    // area with a custom shape (option: kShapeCanvasEye x the eye drawn + the point, kShapeCanvasBox for the area
+    // itself: a click there adds a point). kFocusOffsetX: the focus's horizontal place ([quad] fixed_offset_x,
+    // gaze_offset_x), as kFocusOffset its vertical.
+    kShape, kShapePointPick, kShapePointY, kShapePointX, kShapeReset, kShapeRemove, kShapeCanvas, kFocusOffsetX,
     // Foveated DLSS (Cheeky Foveated DLSS, [cheeky]).
     kCheekyUse, kCheekyRuntime, kCheekyOn, kCheekyOuter, kCheekyScale, kCheekyOuterPreset, kCheekyFocusPreset,
     kCheekySupersampling, kCheekyMotionFix, kCheekyNr, kCheekyNrPreset, kCheekyNrPasses,
     kFgOn, kFgMultiplier, kFgSize, kFgScale, kFgPeriphery, kFgRelease, kFgBorder,
     // Sim-QVFR's own DLSS ([dlss], DLSS pane; a game with GameFeatures::sideLoadedDlss): on, another nvngx_dlss.dll's
     // folder (Choose…, Use included), the focus views' mode and preset, the eyes' preset, texture sharpening, the other
-    // cars' motion.
+    // cars' motion, the lights' glow.
     kDlssOn, kDlssFolder, kDlssIncluded, kDlssFocusMode, kDlssFocusPreset, kDlssEyePreset, kDlssSharpening,
-    kDlssCarVectors,
+    kDlssCarVectors, kDlssGlow,
     // DLSS-NR on those views ([dlss_nr], DLSS pane): on, the player's nvngx_dlssnr.dll (Choose…), the model's settings,
     // where it runs relative to DLSS, the working sizes, the edge blend, the periphery and how much of it.
     kNrOn, kNrFolder, kNrIntensity, kNrStyle, kNrPreset, kNrLocalTone, kNrLocalStructure, kNrAutoMask, kNrOrder,
@@ -74,15 +80,27 @@ enum Ctl {
     // The performance overlay ([osd], Headset menu pane).
     kOsdOn, kOsdYaw, kOsdPitch, kOsdSize, kOsdPanel,
     // The clock ([clock], Headset pane).
-    kClockOn, kClockYaw, kClockPitch, kClockSize, kClockPanel,
+    kClockOn, kClockYaw, kClockPitch, kClockSize, kClockPanel, kClock24,
     // Sharpening ([quad] sharpen_percent, Resolution pane).
     kSharpen,
+    // Periphery texture match ([quad] periphery_texture_match, Resolution pane; ACE).
+    kTextureMatch,
+    // The GPU regulator ([regulator], Foveation card; a game with GameFeatures::gpuRegulator): the two switches (Focus
+    // density, Periphery), the GPU time over which it lowers them and under which it raises them, the frames before a 1% step down and before a 1% step up.
+    kRegFocus, kRegPeriphery, kRegDecrease, kRegIncrease, kRegLowerFrames, kRegRaiseFrames,
+    // Leaf edges ([quad] leaf_edges_trees, leaf_edges_fences, Resolution pane; ACC).
+    kLeafTrees, kLeafFences,
     // Colour correction ([quad] color_correction and its values, the Picture tab's Color card).
     kGradeOn, kGradeExposure, kGradeBrightness, kGradeContrast, kGradeSaturation,
+    // Night car lighting ([quad] car_light and its values, the Picture tab's Night cars card; LMU).
+    kNightOn, kNightQuality, kNightFill, kNightOcclusion, kNightHighlights, kNightGloss, kNightSmooth, kNightShadows,
+    kNightDetail, kNightReflections, kNightHeadlights, kNightGround, kNightVision,
     // One eye off ([quad] eye_off, Headset tab's Vision card; a game with GameFeatures::eyeOff).
     kEyeOff,
     // The FOV crop ([crop], Resolution pane).
     kCropOn, kCropTop, kCropBottom, kCropOuter, kCropInner,
+    // Road focus ([quad] focus_corridor, focus_corridor_width; the Foveation card, a game with it, fixed foveation).
+    kCorridorOn, kCorridorWidth, kCorridorHeight, kCorridorPreset, kCorridorBlend, kCorridorShow, kCorridorSpread,
     // The helmet overlay ([helmet], Resolution pane).
     kHelmetOn, kHelmetRim, kHelmetCorners, kHelmetLight, kVisor, kHelmetSize, kHelmetHeight, kHelmetDepth, kHelmetDetail,
     // The OpenXR layers pane (layer_order.h): the profile, the list (keyboard), each row's switch and moves.
@@ -104,6 +122,8 @@ enum Ctl {
     kHotkeyFooter,
     // The Game tab's CPU card: the game's main thread on a core of its own ([cpu] isolate_main_thread).
     kCpuIsolateMain,
+    // The same card's Turbo mode ([cpu] turbo, layer/turbo.h).
+    kTurbo,
     // The About pane's update check (update_check.h): the start-up switch, Check now, Download, and the action bar's badge.
     kUpdateCheck, kUpdateNow, kUpdateDownload, kUpdateBadge, kUpdateInstall,
     // The About pane's language ([launcher] language; lang.h): a pop-up of Windows' language, English and lang\*.ini.
@@ -145,7 +165,15 @@ enum Ctl {
     // Text a screen reader reads (reader_text): never a click target or a Tab stop.
     kText,
     // The undo bar's Undo (the last change).
-    kUndoChange
+    kUndoChange,
+    // The In-game settings page (pane_lmu_game.cpp): its files read again, their folder opened, the originals put back,
+    // the game's VR FOV scale set to 100%; then one control per LMU setting (kLmuSetting + its index in
+    // lmu_settings::defs(), up to kLmuSettingEnd).
+    kLmuReload, kLmuOpenFolder, kLmuRestore, kLmuFovReset,
+    kLmuSetting, kLmuSettingEnd = kLmuSetting + 64,
+    // The Developer tab (developer.cpp): the showcase's Stock/QVFR in the running game and its A/B table, then one
+    // switch per dev_switches.h entry (kDevSwitch0 + its index).
+    kDevStock, kDevAbTable, kDevSwitch0, kDevSwitchLast = kDevSwitch0 + 31
 };
 
 // A panel (panels.cpp): a modal card over the dimmed window for what doesn't fit a card.
@@ -168,6 +196,8 @@ inline constexpr wchar_t kFgMultipliers[3][4] = {L"2x", L"3x", L"4x"};
 inline constexpr wchar_t kFgQuarters[4][8] = {L"25%", L"50%", L"75%", L"100%"};
 
 inline constexpr wchar_t kSupportUrl[] = L"https://ko-fi.com/williem3";
+// The community's Discord server (the rail's Discord button, above Ko-fi).
+inline constexpr wchar_t kDiscordUrl[] = L"https://discord.gg/FXsXbJvskk";
 
 // The OpenXR layers card's More (its list, for troubleshooting): Launch checks' Open OpenXR layers opens it.
 inline constexpr wchar_t kLayersMore[] = I18N(L"the add-ons and their order");
@@ -217,7 +247,8 @@ inline constexpr UINT kCaptureMs = 30;
 // The hotkeys' names, in HotkeyAction's order.
 inline constexpr const wchar_t* kHotkeyLabels[kHotkeyActions] = {
     I18N(L"Open or close"), I18N(L"Up"),          I18N(L"Down"),        I18N(L"Left"),         I18N(L"Right"),
-    I18N(L"Overlay"),       I18N(L"Helmet visor"), I18N(L"CPU capture"), I18N(L"Frame capture")};
+    I18N(L"Overlay"),       I18N(L"Helmet visor"), I18N(L"CPU capture"), I18N(L"Frame capture"), I18N(L"Stock / QVFR"),
+    I18N(L"Clock")};
 
 struct Hit {
     Ctl id;
@@ -268,6 +299,8 @@ struct Popup {
     std::vector<std::wstring> items;
     std::vector<PopupRow> kinds;  // per item; empty: all are items
     std::vector<int> actions;     // per item, what it does (the profile menu's: pointer.cpp profile_menu_action)
+    std::vector<uint32_t> swatches;  // per item, a colour dot before its name (kNoSwatch: none); empty: none
+    Ctl opener = kNone;              // the control drawn open while it shows (kNone: the owner)
     int selected = 0, hover = -1;
 };
 
@@ -291,14 +324,13 @@ void open_sheet(Sheet sheet);
 // A notice with OK; `then` once it's closed.
 void notify(const std::wstring& title, const std::wstring& text, std::function<void()> then = nullptr);
 
-inline constexpr wchar_t kMethodNames[2][40] = {I18N(L"Quad View Foveated Rendering"),
-                                                I18N(L"Two-loop Foveated Interlaced (legacy)")};
-
 inline constexpr wchar_t kModeNames[2][16] = {I18N(L"Eye tracked"), I18N(L"Fixed")};
 
 inline constexpr wchar_t kColorNames[3][8] = {I18N(L"Teal"), I18N(L"Magenta"), I18N(L"Green")};
 
-inline constexpr wchar_t kShapeNames[2][16] = {I18N(L"Rectangle"), I18N(L"Custom corners")};
+inline constexpr wchar_t kShapeNames[2][16] = {I18N(L"Rectangle"), I18N(L"Custom shape")};
+// kShapeCanvas's option: eye * kShapeCanvasEye + the point, or + kShapeCanvasBox for the focus area itself.
+inline constexpr int kShapeCanvasEye = 16, kShapeCanvasBox = 15;
 
 inline constexpr float kMinWidth = 880, kMinHeight = 600, kDefaultWidth = 1280, kDefaultHeight = 838;  // a 1280 x 800 page
 
@@ -347,7 +379,10 @@ struct App {
     bool iniFound = false;
     std::string iniText;  // the ini's bytes when last read or saved here (follow_ini)
     Pane pane = Pane::Overview;
-    Pane tabPage[kTabs] = {Pane::Overview, Pane::Picture, Pane::Headset, Pane::Game};  // each tab's page
+    Pane tabPage[kTabs] = {Pane::Overview, Pane::Picture, Pane::Headset, Pane::Game, Pane::Developer};  // each tab's page
+    // The Developer tab's Stock/QVFR: the running game's [quad] stock as last read (devStockAt, GetTickCount64) or set.
+    bool devStock = false;
+    uint64_t devStockAt = 0;
     // The control with the keyboard focus (Tab, or the last one clicked) and, for one of many (a profile's Delete, a
     // check's fix), which (its hit's option; -1 from Tab).
     Ctl focus = kNone;
@@ -358,6 +393,13 @@ struct App {
     Range dragRange{0, 100};
     Rect placeFrame;                   // the placement preview's reference view, as last drawn
     float grabYaw = 0, grabPitch = 0;  // dragging the panel: its centre less the pointer, degrees
+    // The custom focus shape's point picked (its sliders, the one dragged), and each previewed eye's focus box as last
+    // drawn (the left, the right) that its points are dragged in.
+    int shapePoint = kFocusWholeShape;  // kFocusWholeShape: the whole shape (its points moved together)
+    Rect shapeBox[2];
+    int shapeDragEye = 0;
+    FocusPoint shapeGrab;    // Shift+drag: where the whole shape was held, as a point
+    int shapeCentre[2] = {};  // the whole shape's middle as its Up/Down, Left/Right sliders show it (x, y)
     Popup popup;
     Status status = Status::Idle;
     Live live = Live::Off;
@@ -474,6 +516,10 @@ struct App {
     // The cards' Mores: those open (by key: card title / its label), and this frame's keys (kMore's options).
     std::set<std::wstring> moreOpen;
     std::vector<std::wstring> moreKeys;
+    // The card grid's columns (card.cpp card_grid): each card's (by title) while the page, the game and the column count
+    // (cardGridKey) stay the same, so a card growing or appearing moves only the cards under it in its column.
+    std::wstring cardGridKey;
+    std::map<std::wstring, int> cardColumns;
     // Disclosures: when each parent (by Ctl) turned on, while its rows slide open, and its state as last drawn.
     std::map<int, unsigned long long> revealStart;
     std::map<int, bool> revealLast;
@@ -492,6 +538,12 @@ struct App {
     std::wstring undoText;
     unsigned long long undoUntil = 0;
     bool undoing = false;
+    // The In-game settings page: LMU's files as last read (lmu_game_refresh), and what the last change said (an error:
+    // tone 2).
+    lmu_settings::Snapshot lmuGame;
+    bool lmuGameRead = false;
+    std::wstring lmuGameMessage;
+    int lmuGameTone = 3;
 };
 
 // The window (window_state.cpp).
@@ -508,6 +560,8 @@ struct Help {
 
 // A pop-up menu item's height (chrome.cpp's popup_menu_rect).
 inline constexpr float kMenuItemH = 32;
+// A pop-up row without a colour dot (Popup::swatches).
+inline constexpr uint32_t kNoSwatch = 0xffffffffu;
 
 // window_state.cpp
 std::wstring game_name();
@@ -556,7 +610,6 @@ void follow_ini();
 void refresh_checks();
 int* slider_value(Ctl id);
 Range slider_range(Ctl id);
-bool method_shown();
 std::vector<FocusStop> focus_order();
 void launch();
 
@@ -651,9 +704,24 @@ int color_game_index();
 // Whether the selected game can be raced online with Sim-QVFR (the Online racing card's, the Overview's); `tone`: badge's.
 std::wstring online_status(int& tone);
 void use_color_preset(int preset);
+// A game's colour button on the Games card: its drop-down (own colour, the presets, Custom…), and an item chosen there.
+void open_color_menu(int game);
+void choose_color_menu(int option);
 // The colour panel's content (Custom… on the Games card), and the Game tab's cards.
 float color_panel(float x, float y, float w, bool draw);
 float game_page(float x, float y, float w, bool draw);
+
+// pane_lmu_game.cpp: Le Mans Ultimate's own graphics settings (lmu_game_settings.h). The page; its files read again (the
+// page opened, the window back in front); whether a control is one of its own, a choice's items and the one chosen, a
+// choice made, a control used.
+float lmu_game_page(float x, float y, float w, bool draw);
+bool lmu_game_shown();
+void lmu_game_refresh();
+bool lmu_game_ctl(Ctl id);
+bool lmu_game_choice(Ctl id);
+int lmu_game_items(Ctl id, std::vector<std::wstring>& items);
+void lmu_game_choose(Ctl id, int option);
+void lmu_game_activate(Ctl id, int option);
 
 // panels.cpp: a panel over the window (Report an issue, a game's colour, Manage profiles, About); Escape or its ✕ closes
 // it. Its title and content are Find a setting's too.
@@ -694,6 +762,11 @@ float placement_readouts(float x, float y, float w, bool draw);
 // headset.cpp: the Headset tab's cards.
 float headset_page(float x, float y, float w, bool draw);
 
+// developer.cpp: the Developer tab's cards; its switches pressed.
+float developer_page(float x, float y, float w, bool draw);
+bool developer_press(Ctl id);
+
+
 // pane_about.cpp: the About panel's content.
 float about_pane(float x, float y, float w, bool draw);
 
@@ -708,6 +781,8 @@ void edit_font();
 void paint();
 
 // shell.cpp: the tabs and their pages, the rail, the top bar and the page strip.
+// The tabs shown: the Developer tab only with [launcher] developer=1 (the last of kTabs).
+int tab_count();
 Tab tab_of(Pane pane);
 const wchar_t* tab_label(Tab tab);
 uint32_t section_color(Tab tab);
@@ -738,8 +813,16 @@ const Hit* hit_at(float x, float y);
 void set_slider_from_x(float x);
 std::pair<int*, int*> placement_of(Ctl id);
 void set_panel_from(float x, float y);
+// The custom focus shape in the preview (kShapeCanvas): pressed at (x, y) (on a point: it is picked to drag; on the
+// area: a point is added there, then dragged), dragged to (x, y), and a point's right click (removed).
+void shape_press(int option, float x, float y);
+void set_shape_point_from(float x, float y);
+void shape_remove(int option);
+// A slider of the whole shape (kShapePointY, kShapePointX with Whole shape picked) was set: its points follow.
+void shape_slider_set(Ctl id);
 void open_popup(Ctl owner);
-void open_profile_menu();
+// The profile menu, under `from`: the top bar's button, or the Overview's Custom segment (kOverviewProfile).
+void open_profile_menu(Ctl from = kProfileMenu);
 void open_card_menu(int card);
 // A choice's items and the one chosen (a pop-up's, a segmented control's), and choosing one.
 int choice_items(Ctl owner, std::vector<std::wstring>& items);

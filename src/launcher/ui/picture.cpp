@@ -42,8 +42,6 @@ bool own_upscaler_available(std::wstring* why) {
     std::wstring reason;
     if (!game_has(&games::GameFeatures::sideLoadedDlss))
         reason = not_yet();
-    else if (app.s.mode != RenderMode::Qvfr)
-        reason = tr(L"Available in Quad View Foveated Rendering.");
     if (why)
         *why = reason;
     return reason.empty();
@@ -61,7 +59,8 @@ bool own_dlss_available(std::wstring* why) {
 }
 
 bool multi_view_game() {
-    return game_has(&games::GameFeatures::multiView) || game_has(&games::GameFeatures::layerMultiView);
+    return game_has(&games::GameFeatures::multiView) || game_has(&games::GameFeatures::layerMultiView) ||
+           game_has(&games::GameFeatures::multiViewSwitch);
 }
 
 std::wstring multi_view_way(bool full) {
@@ -95,17 +94,13 @@ bool own_nr_available(std::wstring* why) {
 
 namespace {
 
-bool qvfr() { return app.s.mode == RenderMode::Qvfr; }
-
-std::wstring percent(double v) { return std::to_wstring(static_cast<int>(std::lround(v * 100))) + L"%"; }
-
 // What the running game started with in QVFR: live resolution goes down from it and back up to it, not above (its
 // periphery and focus view sizes, percent of the native eye). False without a QVFR game running with Sim-QVFR.
 bool running_launch(LaunchSizes& launch) {
     if (running_live_ini(runtime_info_path()).empty())
         return false;
     launch = load_launch_sizes(runtime_info_path());
-    return launch.known && launch.mode == RenderMode::Qvfr && launch.outer > 0 && launch.focusWidth > 0 &&
+    return launch.known && launch.outer > 0 && launch.focusWidth > 0 &&
            launch.focusHeight > 0;
 }
 
@@ -135,36 +130,36 @@ Card resolution_card() {
     // The truck simulators' QVFR (the D3D11 layer's, GameFeatures::layerMultiView): every size live, inside the game's
     // own render size (scssoftware/corner.h corner_set_live), no launch ceiling.
     const bool layerSizes = game_has(&games::GameFeatures::layerMultiView);
-    Card c{Tab::Picture, tr(L"Resolution"), !qvfr() ? Applies::NextLaunch : layerSizes ? Applies::Live : Applies::LiveLowered};
+    Card c{Tab::Picture, tr(L"Resolution"), layerSizes ? Applies::Live : Applies::LiveLowered};
     c.body = [](Body& b) {
         const Readouts ro = readouts(app.s, app.runtime);
         const bool known = app.runtime.known();
         b.slider({kOuter, tr(L"Periphery resolution"), app.s.outer, L"%", known ? px(ro.outer) : L""});
-        if (qvfr()) {
-            b.slider({kInner, tr(L"Focus density"), app.s.inner, L"%", known ? px(ro.focus) : L""});
-            if (game_has(&games::GameFeatures::sharpening))
-                b.slider({kSharpen, tr(L"Sharpening"), app.s.sharpen, L"%", app.s.sharpen == 0 ? tr(L"Off") : L""});
-            if (game_has(&games::GameFeatures::objectDetail))
-                b.slider({kObjectDetail, tr(L"Object detail"), app.s.objectDetail});
-        } else {
-            b.note(trf(L"In Two-loop the focus density ({density}) follows from Periphery resolution and the focus "
-                       L"size. Focus density, sharpening and object detail are set in Quad View Foveated Rendering.",
-                       {{L"density", percent(ro.focusDensity)}}));
-            b.hidden(tr(L"Periphery resolution"), tr(L"Quad View Foveated Rendering"),
-                     {tr(L"Focus density"), tr(L"Sharpening"), tr(L"Object detail")});
+        b.slider({kInner, tr(L"Focus density"), app.s.inner, L"%", known ? px(ro.focus) : L""});
+        if (game_has(&games::GameFeatures::sharpening))
+            b.slider({kSharpen, tr(L"Sharpening"), app.s.sharpen, L"%", app.s.sharpen == 0 ? tr(L"Off") : L""});
+        if (game_has(&games::GameFeatures::peripheryTextureMatch))
+            b.slider({kTextureMatch, tr(L"Periphery texture match"), app.s.textureMatch, L"%",
+                      app.s.textureMatch == 0 ? tr(L"Off") : L""});
+        if (game_has(&games::GameFeatures::leafEdges)) {
+            b.slider({kLeafTrees, tr(L"Leaf edges: trees"), app.s.leafTrees, L"%", app.s.leafTrees == 0 ? tr(L"Off") : L""});
+            b.slider({kLeafFences, tr(L"Leaf edges: fences"), app.s.leafFences, L"%",
+                      app.s.leafFences == 0 ? tr(L"Off") : L""});
         }
+        if (game_has(&games::GameFeatures::objectDetail))
+            b.slider({kObjectDetail, tr(L"Object detail"), app.s.objectDetail});
         b.note(known ? trf(L"Percent of the headset’s {width} × {height} per eye; the periphery and the focus are set "
                            L"apart.",
                            {{L"width", std::to_wstring(app.runtime.width)},
                             {L"height", std::to_wstring(app.runtime.height)}})
                      : std::wstring(tr(L"Percent of the headset’s resolution; pixel sizes appear after the first "
                                        L"launch.")));
-        if (qvfr() && game_has(&games::GameFeatures::layerMultiView)) {
+        if (game_has(&games::GameFeatures::layerMultiView)) {
             b.note(tr(L"Changes apply while you drive, inside the game’s own render size: the focus and the periphery "
                       L"share it, so a large focus at a high Focus density leaves less room for the periphery."));
             return;
         }
-        if (!qvfr() || !game_has(&games::GameFeatures::liveResolution))
+        if (!game_has(&games::GameFeatures::liveResolution))
             return;
         // The live ceiling (its badge's "Now when lowered"): said before the launch, with numbers while it runs.
         LaunchSizes launch;
@@ -188,6 +183,9 @@ Card resolution_card() {
         s.outer = d.outer;
         s.inner = d.inner;
         s.sharpen = d.sharpen;
+        s.textureMatch = d.textureMatch;
+        s.leafTrees = d.leafTrees;
+        s.leafFences = d.leafFences;
         s.objectDetail = d.objectDetail;
     };
     return c;
@@ -200,10 +198,6 @@ Card resolution_card() {
 Card color_card() {
     Card c{Tab::Picture, tr(L"Color"), Applies::Live};
     c.body = [](Body& b) {
-        if (!qvfr()) {
-            b.note(tr(L"Color correction is available in Quad View Foveated Rendering."));
-            return;
-        }
         const ColorGrade& g = app.s.grade;
         b.toggle(kGradeOn, tr(L"Color correction"), g.on,
                  g.on ? tr(L"The headset image’s exposure, brightness, contrast and saturation.") : tr(L"Off"));
@@ -223,14 +217,64 @@ Card color_card() {
     return c;
 }
 
+// ---- Game Lighting Enhancement -----------------------------------------------------------------
+
+// Game Lighting Enhancement (quad/car_lighting.h; "Night cars" before 2026-11-23, its ini keys still car_light*): LMU's
+// cars relit at night; the headset menu's Color page, Game Lighting Enhancement, holds
+// the same. The switch takes effect at the next launch (it hooks the game's shaders as they're made); the rest changes
+// while you drive.
+Card night_cars_card() {
+    Card c{Tab::Picture, tr(L"Game Lighting Enhancement (experimental)"), Applies::Live};
+    c.body = [](Body& b) {
+        const CarLighting& l = app.s.carLight;
+        b.toggle(kNightOn, tr(L"Game Lighting Enhancement"), l.on,
+                 l.on ? tr(L"Relights the cars at night: highlights from the floodlights and headlights, shading in the "
+                           L"creases.")
+                      : tr(L"Off"));
+        b.reveal(kNightOn, l.on, tr(L"Game Lighting Enhancement"),
+                 {tr(L"Quality"), tr(L"Fill light"), tr(L"Ambient occlusion"), tr(L"Highlights"), tr(L"Paint gloss"),
+                  tr(L"Smoothing"), tr(L"Floodlight shadows"), tr(L"Paint detail"), tr(L"Lacquer reflections"),
+                  tr(L"Headlight highlights"), tr(L"Shadows on the ground"), tr(L"Night vision color")},
+                 [](Body& r) {
+            const CarLighting& cl = app.s.carLight;
+            std::vector<std::wstring> items;
+            const int selected = choice_items(kNightQuality, items);
+            r.segments(kNightQuality, tr(L"Quality"), items, selected);
+            r.sliders({kNightFill, tr(L"Fill light"), cl.fill, L"%"}, {kNightOcclusion, tr(L"Ambient occlusion"), cl.occlusion, L"%"});
+            r.sliders({kNightHighlights, tr(L"Highlights"), cl.highlights, L"%"}, {kNightGloss, tr(L"Paint gloss"), cl.gloss, L"%"});
+            r.slider({kNightSmooth, tr(L"Smoothing"), cl.smooth, L" cm", cl.smooth == 0 ? tr(L"Off") : L""});
+            r.toggle(kNightShadows, tr(L"Floodlight shadows"), cl.shadows,
+                     tr(L"Parts of a car hidden from a floodlight lose its light and highlight."));
+            r.toggle(kNightDetail, tr(L"Paint detail"), cl.detail,
+                     tr(L"The paint’s orange peel and the carbon’s weave in the highlights."));
+            r.toggle(kNightReflections, tr(L"Lacquer reflections"), cl.reflections,
+                     tr(L"What’s around the car mirrored in its paint, where both eyes can see it."));
+            r.toggle(kNightHeadlights, tr(L"Headlight highlights"), cl.headlights,
+                     tr(L"Other cars’ headlights shine on the paint as the floodlights do."));
+            r.toggle(kNightGround, tr(L"Shadows on the ground"), cl.ground,
+                     tr(L"The cars’ shadows on the track and walls around them."));
+            r.toggle(kNightVision, tr(L"Night vision color"), cl.nightVision,
+                     tr(L"The dark loses its colour and turns a little blue, as eyes see at night."));
+            r.note(tr(L"Quality sets how finely each effect is worked out, not which are on: Low takes a quarter to a "
+                      L"third less GPU time than High. Game Lighting Enhancement itself starts at the next launch; "
+                      L"everything else changes while you drive."));
+        });
+    };
+    c.reset = [](Settings& s) { s.carLight = Settings{}.carLight; };
+    return c;
+}
+
 // ---- Foveation ---------------------------------------------------------------------------------
 
 void outline_color_row(Body& b) {
     b.custom(32, [](const Rect& r) {
         const std::wstring label = tr(L"Outline color");
-        app.canvas.text(label, t::kBody, {r.x, r.y + 6, r.w / 2, 20}, col(app.c->label));
-        help_icon(label, r.x + std::ceil(app.canvas.measure(label, t::kBody)) + 6, r.y + 6);
         const float sw = segmented_width();
+        // Cut with an ellipsis before the help icon and the segments (help, hits and labels keep the full text).
+        const float labelW = std::max(0.0f, std::min(r.w / 2, r.w - sw - 30));
+        const std::wstring shown = fit(label, t::kBody, labelW);
+        app.canvas.text(shown, t::kBody, {r.x, r.y + 6, r.w / 2, 20}, col(app.c->label));
+        help_icon(label, r.x + std::ceil(app.canvas.measure(shown, t::kBody)) + 6, r.y + 6);
         segmented(kColor, {r.right() - sw, r.y, sw, 32}, static_cast<int>(app.s.color), false);
         app.drawnLabels.push_back({label, app.drawingSection, r});
     });
@@ -247,34 +291,80 @@ Card foveation_card() {
             b.note(tr(L"The focus region stays centred until a tracker connects."));
         b.sliders({kWidth, tr(L"Focus width"), s.width}, {kHeight, tr(L"Focus height"), s.height});
         // A focus larger than the running game's launch renders at a lower density until the next launch.
-        if (LaunchSizes launch; qvfr() && game_has(&games::GameFeatures::liveResolution) && running_launch(launch) &&
+        if (LaunchSizes launch; game_has(&games::GameFeatures::liveResolution) && running_launch(launch) &&
                                 (s.inner * s.width > launch.focusWidth * 100 + 50 ||
                                  s.inner * s.height > launch.focusHeight * 100 + 50))
             b.note(tr(L"Larger than this launch allows at your Focus density: it renders less dense until the next "
                       L"launch."));
-        b.segments(kShape, tr(L"Shape"), items_of(kShape), s.shape.corners ? 1 : 0);
-        if (!s.shape.corners) {
+        b.segments(kShape, tr(L"Shape"), items_of(kShape), s.shape.custom ? 1 : 0);
+        if (!s.shape.custom) {
             b.slider({kCorner, tr(L"Corner radius"), s.corner});
-            b.hidden(tr(L"Shape"), tr(L"Custom corners"),
-                     {tr(L"Top left in"), tr(L"Top right in"), tr(L"Bottom left in"), tr(L"Bottom right in")});
-        } else {  // each corner's two insets, in the corners' order on the box
-            const auto corner = [](Ctl id, const wchar_t* label) { return SliderSpec{id, label, *slider_value(id)}; };
-            b.sliders(corner(kShapeTopLeftIn, tr(L"Top left in")), corner(kShapeTopLeftDown, tr(L"Top left down")));
-            b.sliders(corner(kShapeTopRightIn, tr(L"Top right in")), corner(kShapeTopRightDown, tr(L"Top right down")));
-            b.sliders(corner(kShapeBottomLeftIn, tr(L"Bottom left in")),
-                      corner(kShapeBottomLeftUp, tr(L"Bottom left up")));
-            b.sliders(corner(kShapeBottomRightIn, tr(L"Bottom right in")),
-                      corner(kShapeBottomRightUp, tr(L"Bottom right up")));
+            b.hidden(tr(L"Shape"), tr(L"Custom shape"), {tr(L"Adjust point"), tr(L"Up/Down"), tr(L"Left/Right")});
+        } else {  // the outline's points: drawn on the preview, the picked one's place here (as the headset menu)
+            b.note(trf(L"Click inside the focus area in the preview to add a point (up to {max}), drag a point to move "
+                       L"it, right-click it to remove it, Shift+drag to move the whole shape. Trace your windscreen, then "
+                       L"move it with Whole shape below, or the focus area with the position sliders.",
+                       {{L"max", std::to_wstring(kFocusPointsMax)}}));
+            std::vector<std::wstring> names;
+            const int picked = choice_items(kShapePointPick, names);
+            b.popup(kShapePointPick, tr(L"Adjust point"), names[static_cast<size_t>(picked)], names);
+            b.sliders({kShapePointY, tr(L"Up/Down"), *slider_value(kShapePointY), L""},
+                      {kShapePointX, tr(L"Left/Right"), *slider_value(kShapePointX), L""});
+            b.actions({{kShapeRemove, tr(L"Remove point")},
+                       {kShapeReset, tr(L"Start again")}});
             b.hidden(tr(L"Shape"), tr(L"Rectangle"), {tr(L"Corner radius")});
         }
         b.slider({kFeather, tr(L"Feather"), s.feather});
         b.note(tr(L"See the edge of the sharp area? Raise Feather, or make the focus larger."));
+        // The headset's runtime composed the views at the last launch (Pimax, Varjo; native quad views): it places the
+        // focus area in its own focus region, so the position sliders would do nothing. The custom shape still shows.
+        const bool runtimePlaces = game_has(&games::GameFeatures::nativeQuadViews) && app.runtime.quadViewsUsed;
+        if (runtimePlaces)
+            b.note(tr(L"Your headset’s software composes the views (Quad-Views Foveated Rendering in Pimax Play or Varjo "
+                      L"Base) and places the focus area itself, so the position sliders aren’t offered. The shape and "
+                      L"Feather still apply."));
         if (s.eyeTracking) {
-            b.slider({kFocusOffset, tr(L"Gaze offset"), s.offset.gaze, L"°"});
+            if (!runtimePlaces)
+                b.sliders({kFocusOffset, tr(L"Gaze offset"), s.offset.gaze, L"°"},
+                          {kFocusOffsetX, tr(L"Horizontal gaze offset"), s.offset.gazeX, L"°"});
             b.slider({kGazeDeadzone, tr(L"Gaze dead-zone"), s.gazeDeadzone, L"°", L"", true});
+            b.hidden(tr(L"Foveated mode"), tr(L"Fixed"), {tr(L"Vertical position"), tr(L"Horizontal position")});
         } else {
-            b.slider({kFocusOffset, tr(L"Vertical position"), s.offset.fixed, L"°"});
-            b.hidden(tr(L"Foveated mode"), tr(L"Eye tracked"), {tr(L"Gaze dead-zone"), tr(L"Gaze offset")});
+            if (!runtimePlaces)
+                b.sliders({kFocusOffset, tr(L"Vertical position"), s.offset.fixed, L"°"},
+                          {kFocusOffsetX, tr(L"Horizontal position"), s.offset.fixedX, L"°"});
+            b.hidden(tr(L"Foveated mode"), tr(L"Eye tracked"),
+                     {tr(L"Gaze dead-zone"), tr(L"Gaze offset"), tr(L"Horizontal gaze offset")});
+        }
+        if (game_has(&games::GameFeatures::focusCorridor)) {  // road focus (LMU), fixed foveation only
+            b.divider();
+            if (s.eyeTracking) {
+                b.note(tr(L"Road focus is for fixed foveation: it’s off while the focus follows your eyes."));
+                b.hidden(tr(L"Foveated mode"), tr(L"Fixed"), {tr(L"Road focus"), tr(L"Road width")});
+            } else {
+                b.toggle(kCorridorOn, tr(L"Road focus"), s.corridor,
+                         s.corridor ? tr(L"Full detail along the road ahead and in your car; the scenery beside and above "
+                                         L"the road from the periphery.")
+                                    : tr(L"Off"));
+                b.reveal(kCorridorOn, s.corridor, tr(L"Road focus"),
+                         {tr(L"Cockpit preset"), tr(L"Road width"), tr(L"Road height"), tr(L"Road widening"),
+                          tr(L"Road edge blend"),
+                          tr(L"Show Road focus area")},
+                         [](Body& r) {
+                    std::vector<std::wstring> presets;
+                    const int preset = choice_items(kCorridorPreset, presets);
+                    r.segments(kCorridorPreset, tr(L"Cockpit preset"), presets, preset);
+                    r.sliders({kCorridorWidth, tr(L"Road width"), app.s.corridorWidth, L" m"},
+                              {kCorridorHeight, tr(L"Road height"), app.s.corridorHeight, L" m", L"", true});
+                    r.sliders({kCorridorSpread, tr(L"Road widening"), app.s.corridorSpread, L"\u00b0"},
+                              {kCorridorBlend, tr(L"Road edge blend"), app.s.corridorBlend, L" m",
+                               app.s.corridorBlend == 0 ? tr(L"Off") : L"", true});
+                    const bool show = app.s.corridorShow;
+                    r.toggle(kCorridorShow, tr(L"Show Road focus area"), show,
+                             show ? tr(L"What Road focus takes from the periphery tinted blue in the headset.")
+                                  : tr(L"Off"));
+                });
+            }
         }
         b.divider();
         b.toggle(kOutline, tr(L"Show focus outline"), s.outline,
@@ -293,7 +383,40 @@ Card foveation_card() {
         s.gazeDeadzone = d.gazeDeadzone;
         s.outline = d.outline;
         s.color = d.color;
+        s.corridor = d.corridor;
+        s.corridorWidth = d.corridorWidth;
+        s.corridorHeight = d.corridorHeight;
+        s.corridorPreset = d.corridorPreset;
+        s.corridorSpread = d.corridorSpread;
+        s.corridorBlend = d.corridorBlend;
+        s.corridorShow = d.corridorShow;
     };
+    return c;
+}
+
+// ---- GPU regulator -----------------------------------------------------------------------------
+
+// A game whose adapter makes QVFR and times its eye passes (GameFeatures::gpuRegulator: rFactor 2). The set
+// Periphery resolution and Focus density are the most it uses; it lowers them 1% at a time while the GPU time per frame runs
+// over the first limit and raises them again while it runs under the second.
+Card regulator_card() {
+    Card c{Tab::Picture, tr(L"GPU regulator"), Applies::Live};
+    c.body = [](Body& b) {
+        const GpuRegulatorSettings& r = app.s.regulator;
+        b.toggle(kRegFocus, tr(L"Regulate focus density"), r.focus,
+                 r.focus ? tr(L"Lowered and raised 1% at a time, never above the set density.") : tr(L"Off"));
+        b.toggle(kRegPeriphery, tr(L"Regulate periphery resolution"), r.periphery,
+                 r.periphery ? tr(L"Lowered and raised 1% at a time, never above the set resolution.") : tr(L"Off"));
+        b.sliders({kRegDecrease, tr(L"Lower above"), r.decreaseAbove, L" ms", L"", true},
+                  {kRegIncrease, tr(L"Raise below"), r.increaseBelow, L" ms", L"", true});
+        b.sliders({kRegLowerFrames, tr(L"Frames before lowering"), r.lowerFrames, L" frames"},
+                  {kRegRaiseFrames, tr(L"Frames before raising"), r.raiseFrames, L" frames"});
+        b.note(r.increaseBelow > r.decreaseAbove
+                   ? tr(L"Raise below is held at Lower above: nothing is raised while the frames are over the limit.")
+                   : r.on() ? tr(L"GPU time of the eye passes per frame, as the log’s scene span. Between the two limits nothing changes.")
+                            : tr(L"Switch on what to regulate: the sliders below act once one is on."));
+    };
+    c.reset = [](Settings& s) { s.regulator = GpuRegulatorSettings{}; };
     return c;
 }
 
@@ -335,10 +458,6 @@ Card view_card() {
     Card c{Tab::Picture, tr(L"View & helmet"), Applies::Live};
     c.body = [](Body& b) {
         const bool crop = game_has(&games::GameFeatures::fovCrop), helmet = game_has(&games::GameFeatures::helmet);
-        if (!qvfr()) {
-            b.note(tr(L"The crop and the helmet are available in Quad View Foveated Rendering."));
-            return;
-        }
         if (crop) {
             const Settings& s = app.s;
             b.toggle(kCropOn, tr(L"Crop the view"), s.crop,
@@ -387,37 +506,18 @@ Card view_card() {
 
 // ---- Rendering ---------------------------------------------------------------------------------
 
-// The method (Two-loop only) and how a multi-view game (LMU, ATS, ETS2) draws its focus views; DLSS and Foveated DLSS
-// are their own cards, each with its switch. The runtime composing the views (Pimax, Varjo) has no switch: it is
-// automatic ([experiment] native_quad_views, the report bundle says what the last launch did).
-bool rendering_shown() {
-    return method_shown() || multi_view_game();
-}
+// How a multi-view game (LMU, ATS, ETS2) draws its focus views; DLSS and Foveated DLSS are their own cards, each with
+// its switch. The runtime composing the views (Pimax, Varjo) has no switch: it is automatic ([experiment]
+// native_quad_views, the report bundle says what the last launch did).
+bool rendering_shown() { return multi_view_game(); }
 
 Card rendering_card() {
     Card c{Tab::Picture, tr(L"Rendering")};
     c.body = [](Body& b) {
-        if (method_shown()) {  // Two-loop is legacy: the method shows only to leave it
-            b.popup(kMethod, tr(L"Rendering method"), tr(kMethodNames[qvfr() ? 0 : 1]), items_of(kMethod),
-                    Applies::NextLaunch);
-            b.note(tr(L"Two-loop renders each headset frame twice. Switch to Quad View Foveated Rendering; Two-loop "
-                      L"won’t be offered again."));
-        }
-        if (multi_view_game()) {
-            if (!qvfr()) {
-                b.note(tr(L"The focus view is drawn in Quad View Foveated Rendering."));
-            } else {
-                b.note(trf(L"Each eye’s pass also draws its focus view, by {way}.",
-                           {{L"way", multi_view_way(true)}}));
-                if (game_has(&games::GameFeatures::layerMultiView))  // ATS, ETS2: the path starts with the first eye pass
-                    b.note(tr(L"The menus and the garage show as without Sim-QVFR: the focus view starts with the "
-                              L"first frame that draws the world for each eye."));
-            }
-        }
-    };
-    c.reset = [](Settings& s) {
-        const Settings d;
-        s.mode = d.mode;
+        b.note(trf(L"Each eye’s pass also draws its focus view, by {way}.", {{L"way", multi_view_way(true)}}));
+        if (game_has(&games::GameFeatures::layerMultiView))  // ATS, ETS2: the path starts with the first eye pass
+            b.note(tr(L"The menus and the garage show as without Sim-QVFR: the focus view starts with the first frame "
+                      L"that draws the world for each eye."));
     };
     return c;
 }
@@ -455,6 +555,8 @@ void dlss_rows(Body& b) {
         b.popup(kDlssSharpening, tr(L"Texture sharpening"),
                 tr(kDlssTextureSharpening[dlss_choice_index(kDlssTextureSharpening, d.textureSharpening, true)].name),
                 names_of(kDlssTextureSharpening));
+        b.popup(kDlssGlow, tr(L"Light glow"), tr(kDlssLightGlow[dlss_choice_index(kDlssLightGlow, d.lightGlow, true)].name),
+                names_of(kDlssLightGlow));  // a pop-up: four choices, one long, don't fit a narrow card's segments
         b.more(tr(L"advanced options"), {tr(L"Other cars’ motion")}, [](Body& m) {
             m.toggle(kDlssCarVectors, tr(L"Other cars’ motion"), app.s.dlss.carVectors,
                      tr(L"Keeps passing cars clean; turn off for headroom."), false, Applies::NextLaunch);
@@ -575,6 +677,9 @@ void fsr_rows(Body& b) {
     b.popup(kDlssSharpening, tr(L"Texture sharpening"),
             tr(kDlssTextureSharpening[dlss_choice_index(kDlssTextureSharpening, d.textureSharpening, true)].name),
             names_of(kDlssTextureSharpening));
+    // The lights' glow under FSR: Bright lights only (Low and High lower DLSS's exposure; FSR's has no scale).
+    b.popup(kDlssGlow, tr(L"Light glow"), tr(kFsrLightGlow[dlss_choice_index(kFsrLightGlow, d.lightGlow, true)].name),
+            names_of(kFsrLightGlow));
     b.more(tr(L"advanced options"), {tr(L"Other cars’ motion")}, [](Body& m) {
         m.toggle(kDlssCarVectors, tr(L"Other cars’ motion"), app.s.dlss.carVectors,
                  tr(L"Keeps passing cars clean; turn off for headroom."), false, Applies::NextLaunch);
@@ -597,7 +702,8 @@ Card fsr_card() {
         b.toggle(kDlssOn, tr(L"Use FSR"), on,
                  on ? tr(L"Native AA on the periphery, native AA or an upscale on the focus.") : tr(L"Off"));
         b.reveal(kDlssOn, on, tr(L"Use FSR"),
-                 {tr(L"Focus views"), tr(L"Texture sharpening"), tr(L"Other cars’ motion")}, fsr_rows);
+                 {tr(L"Focus views"), tr(L"Texture sharpening"), tr(L"Light glow"), tr(L"Other cars’ motion")},
+                 fsr_rows);
     };
     c.reset = [](Settings& s) {  // its switch and options; DLSS's own DLL choice kept
         const std::wstring folder = s.dlss.folder;
@@ -759,8 +865,12 @@ Card frame_generation_card() {
 // The cards this game and these settings show, in reading order.
 std::vector<Card> picture_cards() {
     std::vector<Card> cards = {resolution_card(), foveation_card(), preview_card()};
+    if (game_has(&games::GameFeatures::gpuRegulator))
+        cards.push_back(regulator_card());
     if (game_has(&games::GameFeatures::sharpening))  // every game whose compositor runs; after Foveation, as in the headset
         cards.push_back(color_card());
+    if (game_has(&games::GameFeatures::carLighting))  // LMU: after Color, as in the headset menu's Color page
+        cards.push_back(night_cars_card());
     if (game_has(&games::GameFeatures::fovCrop) || game_has(&games::GameFeatures::helmet))
         cards.push_back(view_card());
     if (rendering_shown())

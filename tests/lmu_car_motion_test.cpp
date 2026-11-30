@@ -20,6 +20,10 @@ struct M {
 };
 
 bool same(const float* a, const M& b) { return a && std::memcmp(a, b.m, sizeof(b.m)) == 0; }
+// Both null, or both n floats bit for bit the same.
+bool same12(const float* a, const float* b, size_t n) {
+    return (!a && !b) || (a && b && std::memcmp(a, b, n * sizeof(float)) == 0);
+}
 
 }  // namespace
 
@@ -282,6 +286,83 @@ int SIM_QVFR_TEST_MAIN() {
                       static_cast<unsigned long long>(full));
         check(wrong == 0 && os.full == full && inOrder > 90.0 && os.outOfOrder > 0 && os.noOrder > 0 && os.evicted > 0,
               what);
+    }
+
+    // car_draw's identity test worked out once a draw (mvr_pass_cars.h): identity draws counted by count_identity, the
+    // parts drawn with the answer given. Against every draw through draw(key, m, moved): the same slots, motions,
+    // frames before, motion tables and counts, over draws out of order, new keys (a level of detail's), and a second
+    // pass that leaves draws out and adds its own.
+    {
+        CarMotion old(256), now(256);
+        uint32_t rng = 12345;
+        const auto next = [&rng]() {
+            rng = rng * 1664525u + 1013904223u;
+            return rng >> 8;
+        };
+        std::vector<int> vbs(64);
+        int ibAll = 0;
+        bool same = true;
+        size_t parts = 0, identities = 0, moves = 0;
+        std::vector<float> tableOld(256 * 12, 0.0f), tableNew(256 * 12, 0.0f);
+        for (uint64_t frame = 1; frame <= 120; ++frame) {
+            old.frame_begin(frame);
+            now.frame_begin(frame);
+            std::vector<int> order(48);
+            for (int i = 0; i < 48; ++i)
+                order[i] = i;
+            for (int pass = 0; pass < 2; ++pass) {
+                old.pass_begin(pass);
+                now.pass_begin(pass);
+                std::vector<int> drawn = order;
+                if (next() % 4 == 0)  // a few draws out of order
+                    std::swap(drawn[next() % 48], drawn[next() % 48]);
+                for (size_t d = 0; d < drawn.size(); ++d) {
+                    const int part = drawn[d];
+                    if (pass == 1 && next() % 10 == 0)  // the second pass leaves it out
+                        continue;
+                    const bool identity = part % 5 == 0;
+                    M m(identity ? 0.0f : 1.0f * part + 0.01f * static_cast<float>(frame));
+                    if (identity)
+                        m = M();
+                    // A level of detail switch now and then: the part's key changes for a while.
+                    const uint32_t lod = (frame / 30 + (part % 3 == 0 ? 1 : 0)) % 2;
+                    const CarDrawKey key{&vbs[static_cast<size_t>(part)], &ibAll, 0, 0, 100u * lod, 50, 0};
+                    bool movedOld = true, movedNew = true;
+                    const int sOld = old.draw(key, m.m, movedOld);
+                    int sNew = -1;
+                    movedNew = false;
+                    if (lmu::car_matrix_identity(m.m))
+                        now.count_identity();
+                    else
+                        sNew = now.draw(key, m.m, false, movedNew);
+                    same = same && sOld == sNew && movedOld == movedNew;
+                    if (sOld >= 0)
+                        same = same && same12(old.current(sOld), now.current(sNew), 16) &&
+                               same12(old.previous(sOld), now.previous(sNew), 16);
+                    identities += identity ? 1 : 0;
+                    parts += identity ? 0 : 1;
+                    moves += movedOld ? 1 : 0;
+                    if (pass == 1 && d == 20 && next() % 3 == 0) {  // the second pass's own draw (not in pass 0's)
+                        const CarDrawKey extra{&vbs[60], &ibAll, 0, 0, 7, 9, 0};
+                        const M e(77.0f);
+                        bool a = false, b = false;
+                        same = same && old.draw(extra, e.m, a) == now.draw(extra, e.m, false, b) && a == b;
+                    }
+                }
+                size_t f1 = 0, l1 = 0, f2 = 0, l2 = 0;
+                same = same && old.update_motions(tableOld, f1, l1) == now.update_motions(tableNew, f2, l2) && f1 == f2 &&
+                       l1 == l2 && tableOld == tableNew;
+            }
+            std::vector<float> mo, mn;
+            same = same && old.motion_matrices(mo) == now.motion_matrices(mn) && mo == mn;
+        }
+        const lmu::CarMotionStats a = old.stats(), b = now.stats();
+        same = same && a.frames == b.frames && a.draws == b.draws && a.identityDraws == b.identityDraws &&
+               a.partDraws == b.partDraws && a.newKeys == b.newKeys && a.matched == b.matched && a.evicted == b.evicted &&
+               a.full == b.full && a.inOrder == b.inOrder && a.outOfOrder == b.outOfOrder && a.noOrder == b.noOrder &&
+               a.live == b.live;
+        check(same && parts > 1000 && identities > 100 && moves > 1000 && a.outOfOrder > 0 && a.newKeys > 48,
+              "identity worked out once a draw: the same slots, motions, tables and counts as draw(key, m, moved)");
     }
 
     return test_result();

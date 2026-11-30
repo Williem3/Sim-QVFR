@@ -1,4 +1,5 @@
-// Assetto Corsa EVO's identity (../game.h). Its addresses are in abi.h, taken from the build below.
+// Assetto Corsa EVO's identity (../game.h). The build below is the one Sim-QVFR was tested on: a label in the log and the
+// launcher's checks. Whether QVFR runs on another build is decided by its fingerprints at the start (fingerprint.h).
 #pragma once
 
 #include <iterator>
@@ -17,8 +18,18 @@ inline constexpr simqvfr::games::GameInfo kGame = {
     // Foveated DLSS or its frame generation since QVFR is the API path (2026-11-14: its own focus DLSS; Cheeky untried
     // there). The focus mask on the API path's focus views (replay_focus.cpp: drawn after their clear; 2026-11-16 A/B
     // about -0.2 to -0.3 ms GPU for a 30% trapezoid).
-    {false, true, true, true, false, false, false, false, true, false, false, false, true},
+    // Periphery texture match (replay_eye_live.cpp: the eyes' pass constants with a mip bias).
+    {false, true, true, true, false, false, false, false, true, false, false, false, true, false, false, true, true},  // ..., the showcase
     kBuilds, std::size(kBuilds),
+    false,    // earlyLoad
+    nullptr,  // crashReports
+    nullptr,  // antiCheat
+    nullptr,  // antiCheatStart
+    {},       // defaults
+    true,     // anyBuild: nothing at one build's addresses (its stereo flag is found by name) ...
+    simqvfr::games::QvfrImage::DoubleWide,
+    false,  // quietGameOutput
+    true,   // fingerprinted: ... and runs on any build whose fingerprints match (fingerprint.h)
 };
 
 }  // namespace ace

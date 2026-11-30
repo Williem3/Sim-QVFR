@@ -76,9 +76,15 @@ struct ReplayFocusSettings {
                                   // fed by ACE's velocity packing replayed with focus constants (needs `post`)
     bool sky = false;             // the sky draw's screen-space clouds: its cbSky (a CBV table entry) patched to name our
                                   // resampled clouds in the focus replay (needs `tiles`)
+    bool depthFade = true;        // the focus replays' frame constants name our resolved focus scene depth
+                                  // (depthBindlessIndex), which ACE's particles (water spray, smoke) fade against
+    bool flagsWidth = true;       // ACE's `flags` pass under single-pass stereo draws into viewports half the eye's
+                                  // width: widened to the eye's, in ACE's own list (its OIT composite reads them)
     bool tyres = false;           // ACE's tyre pipeline has no single-pass-stereo variant (one instance, viewport 0: the left
                                   // eye only): each tyre draw in a stereo list drawn again for the right eye, in ACE's own
                                   // lists and in the focus replays
+    bool fixation = true;         // replay_fixation: the left focus view's depth at its centre read (replay_fixation.cpp),
+                                  // the layer converging both eyes' boxes at that distance (qvfr_fixation_m)
     int cull = 0;                 // replay_cull: ACE's instance visibility pass replayed with the focus frustums, the focus
                                   // replays' indirect draws from its results: 1 computed only, 2 used, 3 used in alternate
                                   // 900-frame windows (an A/B)
@@ -108,6 +114,13 @@ struct ReplayFocusSettings {
 bool replay_focus_inverse_projection(const float (&eye)[16], double box, float (&focus)[16], double gazeX = 0,
                                      double gazeY = 0, double boxY = 0);
 
+// The depth terms (depth = a + b / w, w the view distance) and the centre ray's tangents (tx, ty) of a focus view from
+// its inverse projection as the tile culling takes it (q[i][k] = inverse[k * 4 + i], view = q . clip). False: not a
+// perspective view's. Pure, for tests/ace_fixation_test.cpp.
+bool replay_fixation_terms(const float (&inverse)[16], double& a, double& b, double& tx, double& ty);
+// How far the eyes look (the left focus view's depth at its centre, smoothed), metres; 0 before the first read or off.
+double replay_probe_fixation_m();
+
 // mode 1/2: re-emission cost (never executed); mode 3: focus depth replay (executed on `queue`).
 bool replay_probe_start(ID3D12Device* device, int mode, ID3D12CommandQueue* queue = nullptr,
                         const ReplayFocusSettings& focus = {});
@@ -116,7 +129,16 @@ void replay_probe_frame_end();
 // pipeline-library loads, constant-buffer views) on D3D12's shared device vtable, through a throwaway device. The game's
 // pipelines come from its PSO cache before the session; hooks installed at the session see none of them.
 void replay_probe_early_sky();
+// At instance creation too: the game's window swap chain is watched from its creation, so its back buffers never enter
+// the view records (they hold references, and DXGI refuses to resize a swap chain whose buffers are still held).
+void replay_probe_early_swap_chain();
 bool replay_probe_installed();
+// The draw census (a development build's capture hotkey, [experiment] replay_census_hotkey=1): every list the game
+// begins in the rest of this frame and the next `frames` logs, at its Close, its targets, viewports, how the replay
+// takes it and its draws by pipeline (name, instance counts, our right-eye draws). False when the API path isn't running.
+bool replay_probe_census(unsigned frames);
+// Development builds: live diagnostic switches for the focus replays' stages (replay_internal.h liveDiag has the bits).
+void replay_probe_set_live_diag(unsigned bits);
 // P3: the focus views' final image (both eyes side by side, after the post: the swapchain's format, typeless), its
 // rest state, and the focus box (half extent in each eye's NDC, centred on its forward axis). False before the first
 // post replay.
@@ -140,7 +162,15 @@ void replay_probe_set_focus_mask(bool on, const FocusArea& area, unsigned margin
 // launch-size targets (1: off). Taken at a frame's end once the value has settled; only while the compositor reads the
 // region in use (replay_probe_eye_allow, each frame: whether the frame was composed).
 void replay_probe_set_eye_scale(double scale);
+// The showcase's Stock (quad/showcase.h): no focus replays from the next frame's end, ACE's eyes at their launch size and
+// uncomposed. The layer asks only when that size is the native eye (periphery 100%, no crop at launch).
+void replay_probe_set_stock(bool on);
 void replay_probe_eye_allow(bool composed);
+// Periphery texture match ([quad] periphery_texture_match), live: ACE's own eye passes sample their material textures
+// sharper by `share` (0..1; 0 off) of the mip levels the focus views are sharper by, so see-through surfaces (fences,
+// lattices) look the same in the periphery as in the focus views. One value for every material texture of the
+// periphery: sharper also means more shimmer. `mips` other than 0 (a diagnostic) sets the levels instead.
+void replay_probe_set_eye_texture_match(double share, double mips);
 // GPU time by step: the batches this thread executes from now on are our compositor's (true) or the game's (false).
 void replay_probe_gpu_scope(bool compositor);
 // The share of each eye's launch-size image in use, each way (true while the live periphery is in effect).

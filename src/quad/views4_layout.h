@@ -263,6 +263,32 @@ inline Views4Layout views4_live_one_size(const Views4Layout& launch, double oute
     return l;
 }
 
+// A game whose focus views are images of its own adapter's (ACC's API path: qvfr_focus_own_targets): the live layout as
+// views4_live_one_size makes it, with `focus` / `focusHeight` the sizes asked (no launch layer holds them, so they go
+// above the launch size too; the adapter fits them to its room). views4_live_one_size keeps the launch's and puts the
+// live share in width[2], which such an adapter doesn't read (2026-11-28: ACC never followed a density change).
+inline Views4Layout views4_live_own_focus(const Views4Layout& launch, double outer, double focus, double focusHeight,
+                                         double cropWidth = -1, double cropHeight = -1) {
+    Views4Layout l = views4_live_one_size(launch, outer, focus, focusHeight, cropWidth, cropHeight);
+    // Each view's share as a fraction of the native eye (the launch layer's), kept across the new focus size: the layer's
+    // size follows `focus` (layer_width), so the shares are taken to it again (2026-11-28: left as they were, a live
+    // focus size halved the periphery the adapter read back, 30% asked, 15% drawn).
+    double absW[4], absH[4];
+    for (int v = 0; v < 4; ++v) {
+        absW[v] = 2 * l.width[v] * launch.layer_width();
+        absH[v] = 2 * l.height[v] * launch.layer_height();
+    }
+    l.focus = focus;
+    l.focusHeight = focusHeight;
+    const double layerW = l.layer_width(), layerH = l.layer_height();
+    for (int v = 0; v < 4; ++v) {
+        const double w = v < 2 ? absW[v] : focus, h = v < 2 ? absH[v] : focusHeight;
+        l.width[v] = layerW > 0 ? 0.5 * std::min(1.0, w / layerW) : l.width[v];
+        l.height[v] = layerH > 0 ? 0.5 * std::min(1.0, h / layerH) : l.height[v];
+    }
+    return l;
+}
+
 // `l` with a frame's recorded view layout (`live`: recorded; otherwise `l` as it is).
 inline Views4Layout views4_with_live(Views4Layout l, bool live, const double (&width)[4], const double (&height)[4]) {
     if (live) {

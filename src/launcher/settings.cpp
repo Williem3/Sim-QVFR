@@ -22,13 +22,6 @@ using settings_ini::read_signed;
 using settings_ini::read_string;
 using settings_ini::write;
 
-namespace {
-
-// The views4 call sites of the tested QVFR configuration (recon "Darkness fixed").
-constexpr wchar_t kQvfrCallers[] = L"init,draw,tiles,slots,cameras,fog,consts,final,oitpass,dlss";
-
-}  // namespace
-
 const wchar_t* color_name(OutlineColor color) {
     switch (color) {
     case OutlineColor::Magenta: return L"magenta";
@@ -40,19 +33,25 @@ const wchar_t* color_name(OutlineColor color) {
 Settings load_settings(const std::wstring& ini) {
     Settings s;
     const wchar_t* const f = ini.c_str();
-    s.mode = parse_render_mode(read_string(ini, L"experiment", L"mode").c_str()) == IniRenderMode::TwoLoop ? RenderMode::TwoLoop
-                                                                                                          : RenderMode::Qvfr;
+    // Any mode reads as QVFR, written as views4 (the layer runs an ini still set to the removed Two-Loop as QVFR).
     s.width = ini_int(f, kFocusPercent);
     s.height = ini_int(f, kFocusHeightPercent, s.width);
     const int eyeScale = ini_raw(f, kEyeScale, kEyeScale.def);
     const int periphery = ini_raw(f, kPeripheryScale, 0);
-    s.outer = kPeripheryScale.clamp(s.mode == RenderMode::Qvfr && periphery ? periphery : eyeScale);
+    s.outer = kPeripheryScale.clamp(periphery ? periphery : eyeScale);
     // Unset, the layer derives the density from eye_scale (equal quarters); show that value.
     const int density = ini_raw(f, kFocusDensity, 0);
     s.inner = kFocusDensity.clamp(density ? density : static_cast<int>(std::lround(100.0 * kEyeScale.clamp(eyeScale) / s.width)));
     s.objectDetail = ini_int(f, kObjectDetail);
     s.sharpen = ini_int(f, kSharpenPercent);
+    s.textureMatch = ini_int(f, kPeripheryTextureMatch);
+    s.leafTrees = ini_int(f, kLeafEdgesTrees);
+    s.leafFences = ini_int(f, kLeafEdgesFences);
     s.grade = read_color_grade(f);
+    s.carLight = read_car_lighting(f);
+    s.developer = GetPrivateProfileIntW(L"launcher", L"developer", 0, f) != 0;
+    for (int i = 0; i < kDevSwitchCount; ++i)
+        s.dev[i] = static_cast<int>(GetPrivateProfileIntW(kDevSwitches[i].section, kDevSwitches[i].key, 0, f));
     s.eyeOff = ini_int(f, kEyeOff);
     s.nativeQuad = std::clamp(read_int(ini, L"experiment", L"native_quad_views", 1), 0, 2);
     if (read_int(ini, L"launcher", L"native_quad_reset", 0) == 0)  // its card is gone: an off it saved goes back to auto
@@ -61,10 +60,19 @@ Settings load_settings(const std::wstring& ini) {
     s.corner = ini_int(f, kCornerRadiusPercent);
     s.focusMask = ini_flag(f, kFocusMask);
     s.focusMaskMargin = ini_int(f, kFocusMaskMargin);
+    s.corridor = ini_flag(f, kFocusCorridor);
+    s.roadSaved = read_road_focus_saved(f);
+    s.corridorWidth = ini_int(f, kFocusCorridorWidth);
+    s.corridorHeight = ini_int(f, kFocusCorridorHeight);
+    s.corridorPreset = ini_int(f, kFocusCorridorPreset);
+    s.corridorSpread = ini_int(f, kFocusCorridorSpread);
+    s.corridorBlend = ini_int(f, kFocusCorridorBlend);
+    s.corridorShow = ini_flag(f, kFocusCorridorShow);
     s.eyeTracking = ini_flag(f, kGaze);
     s.offset = read_focus_offset(f);
     s.gazeDeadzone = read_gaze_deadzone(f);
     s.shape = read_focus_shape(f);
+    s.regulator = read_regulator(ini.c_str());
     s.outline = ini_flag(f, kDebugBorder);
     s.cpuProfile = read_int(ini, L"experiment", L"cpu_profile", 0) != 0;
     s.frameCapture = read_int(ini, L"experiment", L"d3d11_capture_hotkey", 0) != 0;
@@ -93,6 +101,7 @@ Settings load_settings(const std::wstring& ini) {
     s.menuWidth = clamp_to(read_signed(ini, L"menu", L"width", s.menuWidth), kMenuWidthRange);
     s.hotkeyFooter = ini_flag(f, kHotkeyFooter);
     s.cpuIsolateMain = ini_flag(f, kCpuIsolateMain);
+    s.turbo = ini_flag(f, kTurbo);
     s.cheeky = read_cheeky_settings(ini.c_str());
     s.dlss = read_dlss_settings(ini.c_str());
     s.nr = read_nr_settings(ini.c_str());
@@ -109,15 +118,15 @@ Settings load_settings(const std::wstring& ini) {
 }
 
 double Settings::crop_width() const {
-    return mode == RenderMode::Qvfr && crop ? 1 - (clamp_to(cropOuter, kCropRange) + clamp_to(cropInner, kCropRange)) / 100.0 : 1;
+    return crop ? 1 - (clamp_to(cropOuter, kCropRange) + clamp_to(cropInner, kCropRange)) / 100.0 : 1;
 }
 
 double Settings::crop_height() const {
-    return mode == RenderMode::Qvfr && crop ? 1 - (clamp_to(cropTop, kCropRange) + clamp_to(cropBottom, kCropRange)) / 100.0 : 1;
+    return crop ? 1 - (clamp_to(cropTop, kCropRange) + clamp_to(cropBottom, kCropRange)) / 100.0 : 1;
 }
 
 std::wstring crop_key(const Settings& s) {
-    if (s.mode != RenderMode::Qvfr || !s.crop)
+    if (!s.crop)
         return L"0,0,0,0";
     const auto n = [](int v) { return std::to_wstring(clamp_to(v, kCropRange)); };
     return n(s.cropTop) + L"," + n(s.cropBottom) + L"," + n(s.cropOuter) + L"," + n(s.cropInner);
@@ -132,6 +141,7 @@ Settings restored_defaults(const Settings& current) {
     s.hiddenGames = current.hiddenGames;
     s.shownGames = current.shownGames;
     s.gameColors = current.gameColors;
+    s.developer = current.developer;  // the Developer tab stays (its switches go back to off)
     s.nr.folder = current.nr.folder;  // where the player's nvngx_dlssnr.dll is: not a setting to lose (Sim-QVFR has none)
     return s;  // [dlss] folder too: back to the nvngx_dlss.dll Sim-QVFR includes
 }
@@ -146,17 +156,12 @@ bool save_settings(const std::wstring& ini, const Settings& in) {
     s.corner = clamp_to(s.corner, kCornerRange);
     const auto n = [](int v) { return std::to_wstring(v); };
     bool ok = true;
-    if (s.mode == RenderMode::Qvfr) {
-        ok &= write(ini, L"experiment", L"mode", L"views4");
-        ok &= write(ini, L"experiment", L"views4_callers", kQvfrCallers);
-        ok &= write(ini, L"experiment", L"views4_compose", L"1");
-        ok &= write(ini, L"experiment", L"views4_show_copies", L"0");
-        ok &= write(ini, kPeripheryScale, n(s.outer));
-        ok &= write(ini, kFocusDensity, n(s.inner));
-    } else {
-        ok &= write(ini, L"experiment", L"mode", L"quad");
-    }
-    ok &= write(ini, kEyeScale, n(s.outer));  // Two-loop's resolution; QVFR's fallback
+    ok &= write(ini, L"experiment", L"mode", L"views4");
+    ok &= write(ini, L"experiment", L"views4_compose", L"1");
+    ok &= write(ini, L"experiment", L"views4_show_copies", L"0");
+    ok &= write(ini, kPeripheryScale, n(s.outer));
+    ok &= write(ini, kFocusDensity, n(s.inner));
+    ok &= write(ini, kEyeScale, n(s.outer));  // QVFR's fallback
     ok &= write(ini, L"experiment", L"native_quad_views", n(s.nativeQuad));    // LMU's, at the next launch
     ok &= write(ini, L"launcher", L"native_quad_reset", L"1");  // the card's old off reset once (load_settings)
     ok &= write(ini, L"experiment", L"cpu_profile", s.cpuProfile ? L"1" : L"0");
@@ -179,6 +184,8 @@ bool save_settings(const std::wstring& ini, const Settings& in) {
                                              ini.c_str()) != 0 || it == s.gameColors.end();  // no colour: the key goes
         }
     }
+    for (int i = 0; i < kDevSwitchCount; ++i)  // the Developer tab's (at the next launch; [launcher] developer is the user's)
+        ok &= write(ini, kDevSwitches[i].section, kDevSwitches[i].key, n(s.dev[i]));
     ok &= write_cheeky_settings(ini.c_str(), s.cheeky, true);
     return save_live_settings(ini, s) && ok;
 }
@@ -191,19 +198,29 @@ bool save_live_settings(const std::wstring& ini, const Settings& in) {
     s.corner = clamp_to(s.corner, kCornerRange);
     const auto n = [](int v) { return std::to_wstring(v); };
     bool ok = true;
-    if (s.mode == RenderMode::Qvfr) {  // QVFR resizes its views live, up to their launch size
-        ok &= write(ini, kPeripheryScale, n(clamp_to(s.outer, kOuterRange)));
-        ok &= write(ini, kFocusDensity, n(clamp_to(s.inner, kInnerRange)));
-        ok &= write(ini, kCropEnabled, s.crop ? L"1" : L"0");  // and the FOV crop
-        ok &= write(ini, kCropTop, n(clamp_to(s.cropTop, kCropRange)));
-        ok &= write(ini, kCropBottom, n(clamp_to(s.cropBottom, kCropRange)));
-        ok &= write(ini, kCropOuter, n(clamp_to(s.cropOuter, kCropRange)));
-        ok &= write(ini, kCropInner, n(clamp_to(s.cropInner, kCropRange)));
-        ok &= write_helmet_settings(ini.c_str(), s.helmet);
-        ok &= write(ini, kObjectDetail, n(clamp_to(s.objectDetail, kObjectDetailRange)));  // X-Plane's
-        ok &= write(ini, kSharpenPercent, n(clamp_to(s.sharpen, kSharpenRange)));
-        ok &= write_color_grade(ini.c_str(), s.grade);
-    }
+    ok &= write(ini, kPeripheryScale, n(clamp_to(s.outer, kOuterRange)));  // QVFR resizes its views live, up to their
+    ok &= write(ini, kFocusDensity, n(clamp_to(s.inner, kInnerRange)));    // launch size
+    ok &= write(ini, kCropEnabled, s.crop ? L"1" : L"0");  // and the FOV crop
+    ok &= write(ini, kCropTop, n(clamp_to(s.cropTop, kCropRange)));
+    ok &= write(ini, kCropBottom, n(clamp_to(s.cropBottom, kCropRange)));
+    ok &= write(ini, kCropOuter, n(clamp_to(s.cropOuter, kCropRange)));
+    ok &= write(ini, kCropInner, n(clamp_to(s.cropInner, kCropRange)));
+    ok &= write_helmet_settings(ini.c_str(), s.helmet);
+    ok &= write(ini, kObjectDetail, n(clamp_to(s.objectDetail, kObjectDetailRange)));  // X-Plane's
+    ok &= write(ini, kSharpenPercent, n(clamp_to(s.sharpen, kSharpenRange)));
+    ok &= write(ini, kPeripheryTextureMatch, n(clamp_to(s.textureMatch, kTextureMatchRange)));
+    ok &= write(ini, kLeafEdgesTrees, n(clamp_to(s.leafTrees, kLeafEdgesRange)));
+    ok &= write(ini, kLeafEdgesFences, n(clamp_to(s.leafFences, kLeafEdgesRange)));
+    ok &= write_color_grade(ini.c_str(), s.grade);
+    ok &= write_car_lighting(ini.c_str(), s.carLight);
+    ok &= write(ini, kFocusCorridor, s.corridor ? L"1" : L"0");  // road focus (a game without it ignores them)
+    ok &= write_road_focus_saved(ini.c_str(), s.roadSaved);
+    ok &= write(ini, kFocusCorridorWidth, n(kFocusCorridorWidth.clamp(s.corridorWidth)));
+    ok &= write(ini, kFocusCorridorHeight, n(kFocusCorridorHeight.clamp(s.corridorHeight)));
+    ok &= write(ini, kFocusCorridorPreset, n(kFocusCorridorPreset.clamp(s.corridorPreset)));
+    ok &= write(ini, kFocusCorridorSpread, n(kFocusCorridorSpread.clamp(s.corridorSpread)));
+    ok &= write(ini, kFocusCorridorBlend, n(kFocusCorridorBlend.clamp(s.corridorBlend)));
+    ok &= write(ini, kFocusCorridorShow, s.corridorShow ? L"1" : L"0");
     ok &= write(ini, kFocusPercent, n(s.width));
     ok &= write(ini, kFocusHeightPercent, n(s.height));
     ok &= write(ini, kFeatherPercent, n(s.feather));
@@ -213,6 +230,7 @@ bool save_live_settings(const std::wstring& ini, const Settings& in) {
     ok &= write_focus_offset(ini.c_str(), s.offset);
     ok &= write_gaze_deadzone(ini.c_str(), s.gazeDeadzone);
     ok &= write_focus_shape(ini.c_str(), s.shape);
+    ok &= write_regulator(ini.c_str(), s.regulator);
     ok &= write(ini, kDebugBorder, s.outline ? L"1" : L"0");
     ok &= write(ini, kBorderColorSection, kBorderColorKey, color_name(s.color));
     ok &= write(ini, L"menu", L"yaw", n(clamp_to(s.menuYaw, kMenuYawRange)));
@@ -220,6 +238,7 @@ bool save_live_settings(const std::wstring& ini, const Settings& in) {
     ok &= write(ini, L"menu", L"width", n(clamp_to(s.menuWidth, kMenuWidthRange)));
     ok &= write(ini, kHotkeyFooter, s.hotkeyFooter ? L"1" : L"0");
     ok &= write(ini, kCpuIsolateMain, s.cpuIsolateMain ? L"1" : L"0");
+    ok &= write(ini, kTurbo, s.turbo ? L"1" : L"0");
     ok &= write_cheeky_settings(ini.c_str(), s.cheeky, false);  // the layer applies them to Cheeky live
     ok &= write_dlss_settings(ini.c_str(), s.dlss);  // and Sim-QVFR's own DLSS to the game (but the folder: next launch)
     ok &= write_nr_settings(ini.c_str(), s.nr);      // and DLSS-NR on its views (the folder likewise)
@@ -250,6 +269,9 @@ Profile settings_profile(const Settings& settings, const std::wstring& name) {
 }
 
 bool per_game_key(const std::wstring& section, const std::wstring& key) {
+    for (const DevSwitch& d : kDevSwitches)  // the Developer tab's: every game's, in no profile
+        if (section == d.section && key == d.key)
+            return false;
     return !(section == L"menu" || section == L"osd" || section == L"clock" || section == L"hotkeys" || section == L"launcher" ||
              section == L"profiles" || (section == L"experiment" && (key == L"cpu_profile" || key == L"d3d11_capture_hotkey")) ||
              (section == L"cheeky" && (key == L"runtime" || key == L"config_dir")) ||
@@ -274,7 +296,7 @@ bool shared_profile(const std::string& text, Profile& profile) {
         return false;
     Profile p = settings_profile(Settings{}, in.name);
     for (const ProfileKey& k : in.keys) {
-        if (k.section == L"experiment" && k.key == L"mode" && k.value != L"views4")  // Two-loop (quad) is legacy: not shared
+        if (k.section == L"experiment" && k.key == L"mode" && k.value != L"views4")  // only QVFR is shared
             continue;
         for (ProfileKey& mine : p.keys)
             if (_wcsicmp(mine.section.c_str(), k.section.c_str()) == 0 && _wcsicmp(mine.key.c_str(), k.key.c_str()) == 0)

@@ -6,6 +6,7 @@
 #include <iterator>
 #include <cstring>
 #include <map>
+#include <set>
 
 namespace simqvfr::dxbc {
 
@@ -63,7 +64,7 @@ void md5_block(uint32_t (&s)[4], const uint8_t* block) {
 
 enum : uint32_t {
     kOpLd = 45, kOpDclResource = 88,
-    kOpAnd = 1, kOpDiv = 14, kOpGe = 29, kOpLt = 49, kOpMad = 50, kOpCustomData = 53, kOpMov = 54, kOpMovc = 55, kOpMul = 56,
+    kOpAnd = 1, kOpDiscard = 13, kOpIAdd = 30, kOpDiv = 14, kOpGe = 29, kOpLt = 49, kOpMad = 50, kOpCustomData = 53, kOpMov = 54, kOpMovc = 55, kOpMul = 56,
     kOpRet = 62, kOpRetc = 63, kOpSample = 69, kOpSampleC = 70, kOpSampleCLz = 71, kOpSampleL = 72, kOpSampleD = 73,
     kOpSampleB = 74, kOpUshr = 85, kOpDclConstantBuffer = 89, kOpDclIndexRange = 91, kOpDclInput = 95,
     kOpDclInputSgv = 96, kOpDclInputSiv = 97, kOpDclInputPs = 98, kOpDclInputPsSgv = 99, kOpDclInputPsSiv = 100,
@@ -74,7 +75,7 @@ enum : uint32_t { kTemp = 0, kInput = 1, kOutput = 2, kImm32 = 4, kImm64 = 5, kR
 enum : uint32_t { kResourceDimensionBuffer = 1, kReturnTypeUint = 4, kNameTarget = 64 };
 // System value names (declarations' name tokens and the signatures' system values share them).
 enum : uint32_t { kNamePosition = 1, kNameRenderTargetArrayIndex = 4, kNameViewportArrayIndex = 5, kNameInstanceId = 8 };
-enum : uint32_t { kComponentUint32 = 1 };
+enum : uint32_t { kComponentUint32 = 1, kComponentFloat32 = 3 };
 
 uint32_t opcode_of(uint32_t token) { return token & 0x7ff; }
 // The instruction's length at t with `left` tokens remaining (0: unreadable). A customdata block keeps its length in
@@ -356,11 +357,14 @@ SecondView add_second_view(const uint8_t* data, size_t size, const SecondViewOpt
     }
     Chunk* program = nullptr;
     Chunk* signature = nullptr;
+    Chunk* inputSignature = nullptr;
     for (Chunk& c : chunks) {
         if (c.fourcc == fourcc("SHDR") || c.fourcc == fourcc("SHEX"))
             program = &c;
         else if (c.fourcc == fourcc("OSGN"))
             signature = &c;
+        else if (c.fourcc == fourcc("ISGN"))
+            inputSignature = &c;
     }
     if (!program || !signature || program->data.size() < 8) {
         r.error = !program ? "no SHDR/SHEX" : "no OSGN (OSG5/OSG1 not handled)";
@@ -370,6 +374,20 @@ SecondView add_second_view(const uint8_t* data, size_t size, const SecondViewOpt
     if (!read_signature(signature->data, outputs)) {
         r.error = "unreadable output signature";
         return r;
+    }
+    if (options.remapByInstance) {  // each eye's remap by its instance: the shader's own SV_InstanceID
+        std::vector<Element> inputs;
+        bool found = false;
+        if (inputSignature && read_signature(inputSignature->data, inputs))
+            for (const Element& el : inputs)
+                if (el.systemValue == kNameInstanceId) {
+                    r.instanceRegister = el.reg;
+                    found = true;
+                }
+        if (!found) {
+            r.error = "no SV_InstanceID (the remap by instance)";
+            return r;
+        }
     }
     bool havePosition = false;
     uint32_t nextReg = 0;
@@ -475,7 +493,8 @@ SecondView add_second_view(const uint8_t* data, size_t size, const SecondViewOpt
         r.error = r.positionWrites ? "no instructions" : "SV_Position never written";
         return r;
     }
-    const uint32_t tempT = temps, tempU = temps + 1;
+    const uint32_t tempT = temps, tempU = temps + 1, tempV = temps + 2;
+    const uint32_t newTemps = options.remapByInstance ? 3 : 2;
 
     // The new declarations.
     std::vector<uint32_t> outputDcls;
@@ -487,22 +506,51 @@ SecondView add_second_view(const uint8_t* data, size_t size, const SecondViewOpt
     if (r.hasMask)
         declare(r.maskRegister, 0x1);
     std::vector<uint32_t> cbDcl = {instruction(kOpDclConstantBuffer, 4), operand(2, 1, swizzle(0, 1, 2, 3), kConstantBuffer, 2),
-                                   options.cbSlot, 1};
+                                   options.cbSlot, options.remapByInstance ? 2u : 1u};
     // Before each ret: U.xy = T.ww * (b, d); right.xy = T.xy * (a, c) + U.xy; right.zw = T.zw; mask = its value.
+    // (By instance: V = (instance & 1) ? cb[1] : cb[0] first, and V in place of cb[0].)
     std::vector<uint32_t> epilogue;
-    epilogue.push_back(instruction(kOpMul, 8));
+    if (options.remapByInstance) {
+        epilogue.push_back(instruction(kOpAnd, 7));
+        dst(epilogue, kTemp, tempU, 0x1);
+        src_input(epilogue, r.instanceRegister, swizzle(0, 0, 0, 0));
+        epilogue.insert(epilogue.end(), {operand(1, 0, 0, kImm32, 0), 1u});
+        epilogue.push_back(instruction(kOpMovc, 11));
+        dst(epilogue, kTemp, tempV, 0xf);
+        src_temp(epilogue, tempU, swizzle(0, 0, 0, 0));
+        src_cb(epilogue, options.cbSlot, 1, swizzle(0, 1, 2, 3));
+        src_cb(epilogue, options.cbSlot, 0, swizzle(0, 1, 2, 3));
+    }
+    const auto src_remap = [&](uint32_t swz) {
+        if (options.remapByInstance)
+            src_temp(epilogue, tempV, swz);
+        else
+            src_cb(epilogue, options.cbSlot, 0, swz);
+    };
+    epilogue.push_back(instruction(kOpMul, options.remapByInstance ? 7 : 8));
     dst(epilogue, kTemp, tempU, 0x3);
     src_temp(epilogue, tempT, swizzle(3, 3, 3, 3));
-    src_cb(epilogue, options.cbSlot, 0, swizzle(1, 3, 1, 1));
-    epilogue.push_back(instruction(kOpMad, 10));
+    src_remap(swizzle(1, 3, 1, 1));
+    epilogue.push_back(instruction(kOpMad, options.remapByInstance ? 9 : 10));
     dst(epilogue, kOutput, r.rightRegister, 0x3);
     src_temp(epilogue, tempT, swizzle(0, 1, 0, 0));
-    src_cb(epilogue, options.cbSlot, 0, swizzle(0, 2, 0, 0));
+    src_remap(swizzle(0, 2, 0, 0));
     src_temp(epilogue, tempU, swizzle(0, 1, 0, 0));
     epilogue.push_back(instruction(kOpMov, 5));
     dst(epilogue, kOutput, r.rightRegister, 0xc);
     src_temp(epilogue, tempT, swizzle(2, 2, 2, 3));
-    if (r.hasMask) {  // mov o<mask>.x, l(mask)
+    if (r.hasMask && options.remapByInstance && options.maskOdd) {
+        // each eye's own viewport for view 1: and U.x, instance, 1; movc o<mask>.x, U.x, l(maskOdd), l(mask)
+        epilogue.push_back(instruction(kOpAnd, 7));
+        dst(epilogue, kTemp, tempU, 0x1);
+        src_input(epilogue, r.instanceRegister, swizzle(0, 0, 0, 0));
+        epilogue.insert(epilogue.end(), {operand(1, 0, 0, kImm32, 0), 1u});
+        epilogue.push_back(instruction(kOpMovc, 9));
+        dst(epilogue, kOutput, r.maskRegister, 0x1);
+        src_temp(epilogue, tempU, swizzle(0, 0, 0, 0));
+        epilogue.insert(epilogue.end(), {operand(1, 0, 0, kImm32, 0), options.maskOdd});
+        epilogue.insert(epilogue.end(), {operand(1, 0, 0, kImm32, 0), options.mask});
+    } else if (r.hasMask) {  // mov o<mask>.x, l(mask)
         epilogue.push_back(instruction(kOpMov, 5));
         dst(epilogue, kOutput, r.maskRegister, 0x1);
         epilogue.insert(epilogue.end(), {operand(1, 0, 0, kImm32, 0), options.mask});
@@ -518,7 +566,7 @@ SecondView add_second_view(const uint8_t* data, size_t size, const SecondViewOpt
         if (i == outputsAt) {
             out.insert(out.end(), outputDcls.begin(), outputDcls.end());
             if (!tempsAt)
-                out.insert(out.end(), {instruction(kOpDclTemps, 2), 2u});
+                out.insert(out.end(), {instruction(kOpDclTemps, 2), newTemps});
         }
         const uint32_t n = length_of(tokens + i, length - i);
         const uint32_t op = opcode_of(tokens[i]);
@@ -527,7 +575,7 @@ SecondView add_second_view(const uint8_t* data, size_t size, const SecondViewOpt
         const size_t start = out.size();
         out.insert(out.end(), tokens + i, tokens + i + n);
         if (i == tempsAt)
-            out[start + 1] = temps + 2;
+            out[start + 1] = temps + newTemps;
         if (!is_declaration(op)) {
             size_t at = operands_at(tokens + i, n);
             if (!at)
@@ -729,6 +777,8 @@ InstancedView add_instanced_view(const uint8_t* data, size_t size, const Instanc
         return r;
     }
     const uint32_t tempT = temps, tempU = temps + 1, tempI = temps + 2;  // the position; its remap; instance and view
+    const uint32_t tempV = temps + 3;  // remapByInstance: the eye's remap
+    const uint32_t newTemps = options.remapByInstance ? 4u : 3u;
 
     // The new declarations.
     std::vector<uint32_t> inputDcl;
@@ -738,7 +788,8 @@ InstancedView add_instanced_view(const uint8_t* data, size_t size, const Instanc
     const std::vector<uint32_t> outputDcl = {instruction(kOpDclOutputSiv, 4), operand(2, 0, 0x1, kOutput, 1),
                                              r.viewportRegister, kNameViewportArrayIndex};
     const std::vector<uint32_t> cbDcl = {instruction(kOpDclConstantBuffer, 4),
-                                         operand(2, 1, swizzle(0, 1, 2, 3), kConstantBuffer, 2), options.cbSlot, 1};
+                                         operand(2, 1, swizzle(0, 1, 2, 3), kConstantBuffer, 2), options.cbSlot,
+                                         options.remapByInstance ? 2u : 1u};
     // At the start: I.x = instance >> 1 (the game's own instance), I.y = instance & 1 (the view).
     std::vector<uint32_t> prologue;
     const auto instance_and_one = [&] {
@@ -752,17 +803,46 @@ InstancedView add_instanced_view(const uint8_t* data, size_t size, const Instanc
     prologue.push_back(instruction(kOpAnd, 7));
     dst(prologue, kTemp, tempI, 0x2);
     instance_and_one();
+    if (options.remapByInstance) {
+        // The game's own instanced stereo: its eye = its instance & 1. I.z = eye; V = eye ? cb[1] : cb[0];
+        // I.w = 1 + eye (view 1's viewport), then I.w = view ? I.w : 0.
+        prologue.push_back(instruction(kOpAnd, 7));
+        dst(prologue, kTemp, tempI, 0x4);
+        src_temp(prologue, tempI, swizzle(0, 0, 0, 0));
+        prologue.insert(prologue.end(), {operand(1, 0, 0, kImm32, 0), 1u});
+        prologue.push_back(instruction(kOpMovc, 11));
+        dst(prologue, kTemp, tempV, 0xf);
+        src_temp(prologue, tempI, swizzle(2, 2, 2, 2));
+        src_cb(prologue, options.cbSlot, 1, swizzle(0, 1, 2, 3));
+        src_cb(prologue, options.cbSlot, 0, swizzle(0, 1, 2, 3));
+        prologue.push_back(instruction(kOpIAdd, 7));
+        dst(prologue, kTemp, tempI, 0x8);
+        src_temp(prologue, tempI, swizzle(2, 2, 2, 2));
+        prologue.insert(prologue.end(), {operand(1, 0, 0, kImm32, 0), 1u});
+        prologue.push_back(instruction(kOpMovc, 9));
+        dst(prologue, kTemp, tempI, 0x8);
+        src_temp(prologue, tempI, swizzle(1, 1, 1, 1));
+        src_temp(prologue, tempI, swizzle(3, 3, 3, 3));
+        prologue.insert(prologue.end(), {operand(1, 0, 0, kImm32, 0), 0u});
+    }
     // Before each ret: U.xy = T.ww * (b, d); U.xy = T.xy * (a, c) + U.xy; U.zw = T.zw; position = view ? U : T;
     // viewport index = view.
     std::vector<uint32_t> epilogue;
-    epilogue.push_back(instruction(kOpMul, 8));
+    const auto remap_src = [&](uint32_t swz) {
+        if (options.remapByInstance)
+            src_temp(epilogue, tempV, swz);
+        else
+            src_cb(epilogue, options.cbSlot, 0, swz);
+    };
+    const uint32_t byV = options.remapByInstance ? 1u : 0u;
+    epilogue.push_back(instruction(kOpMul, 8 - byV));
     dst(epilogue, kTemp, tempU, 0x3);
     src_temp(epilogue, tempT, swizzle(3, 3, 3, 3));
-    src_cb(epilogue, options.cbSlot, 0, swizzle(1, 3, 1, 1));
-    epilogue.push_back(instruction(kOpMad, 10));
+    remap_src(swizzle(1, 3, 1, 1));
+    epilogue.push_back(instruction(kOpMad, 10 - byV));
     dst(epilogue, kTemp, tempU, 0x3);
     src_temp(epilogue, tempT, swizzle(0, 1, 0, 0));
-    src_cb(epilogue, options.cbSlot, 0, swizzle(0, 2, 0, 0));
+    remap_src(swizzle(0, 2, 0, 0));
     src_temp(epilogue, tempU, swizzle(0, 1, 0, 0));
     epilogue.push_back(instruction(kOpMov, 5));
     dst(epilogue, kTemp, tempU, 0xc);
@@ -774,7 +854,7 @@ InstancedView add_instanced_view(const uint8_t* data, size_t size, const Instanc
     src_temp(epilogue, tempT, swizzle(0, 1, 2, 3));
     epilogue.push_back(instruction(kOpMov, 5));
     dst(epilogue, kOutput, r.viewportRegister, 0x1);
-    src_temp(epilogue, tempI, swizzle(1, 1, 1, 1));
+    src_temp(epilogue, tempI, options.remapByInstance ? swizzle(3, 3, 3, 3) : swizzle(1, 1, 1, 1));
 
     // Second pass: copy, inserting the declarations, the prologue and the epilogues; the position's writes go to T and
     // the instance's reads come from I.x.
@@ -799,7 +879,7 @@ InstancedView add_instanced_view(const uint8_t* data, size_t size, const Instanc
         if (i == outputsAt2) {
             out.insert(out.end(), outputDcl.begin(), outputDcl.end());
             if (!tempsAt)
-                out.insert(out.end(), {instruction(kOpDclTemps, 2), 3u});
+                out.insert(out.end(), {instruction(kOpDclTemps, 2), newTemps});
         }
         if (i == firstInstruction)
             out.insert(out.end(), prologue.begin(), prologue.end());
@@ -810,7 +890,7 @@ InstancedView add_instanced_view(const uint8_t* data, size_t size, const Instanc
         const size_t start = out.size();
         out.insert(out.end(), tokens + i, tokens + i + n);
         if (i == tempsAt)
-            out[start + 1] = temps + 3;
+            out[start + 1] = temps + newTemps;
         if (!is_declaration(op)) {
             size_t at = operands_at(tokens + i, n);
             if (!at)
@@ -853,6 +933,46 @@ InstancedView add_instanced_view(const uint8_t* data, size_t size, const Instanc
     r.bytecode = write_chunks(chunks);
     return r;
 }
+
+namespace {
+// One instruction's operands: where each starts (token offset in the instruction), its length, what it is.
+struct Op {
+    size_t at = 0, len = 0;
+    Operand o;
+    uint32_t token = 0;
+};
+bool operands_of(const uint32_t* t, size_t n, std::vector<Op>& ops) {
+    ops.clear();
+    size_t at = operands_at(t, n);
+    if (!at)
+        return false;
+    while (at < n) {
+        Op op;
+        op.at = at;
+        op.token = t[at];
+        op.len = read_operand(t + at, n - at, op.o);
+        if (!op.len)
+            return false;
+        ops.push_back(op);
+        at += op.len;
+    }
+    return true;
+}
+// A plain temp or input operand: one immediate index, no extended (modifier) token.
+bool plain(const Op& op, uint32_t type) {
+    return op.o.type == type && op.o.dims == 1 && op.o.index0Immediate && (op.token >> 31) == 0 && op.len == 2;
+}
+uint32_t mask_of(const Op& op) { return ((op.token >> 2) & 3) == 0 ? (op.token >> 4) & 0xf : 0; }
+// A source's swizzle (selection mode 1) as four components; false for a mask or select-1 operand.
+bool swizzle_of(const Op& op, int (&c)[4]) {
+    if (((op.token >> 2) & 3) != 1)
+        return false;
+    const uint32_t s = (op.token >> 4) & 0xff;
+    for (int k = 0; k < 4; ++k)
+        c[k] = (s >> (2 * k)) & 3;
+    return true;
+}
+}  // namespace
 
 FocusMipBias add_focus_mip_bias(const uint8_t* data, size_t size, const FocusMipBiasOptions& options) {
     FocusMipBias r;
@@ -915,7 +1035,8 @@ FocusMipBias add_focus_mip_bias(const uint8_t* data, size_t size, const FocusMip
             r.error = "malformed declaration";
             return r;
         }
-        if (op == kOpSample && n + 2 > kMaxInstructionLength) {  // its sample_b's length wouldn't fit the opcode token
+        if ((op == kOpSample || (options.discardOnly && op == kOpSampleB)) && n + 2 > kMaxInstructionLength) {
+            // (its sample_b's length wouldn't fit the opcode token)
             r.error = "a sample too long to bias";
             return r;
         }
@@ -946,8 +1067,8 @@ FocusMipBias add_focus_mip_bias(const uint8_t* data, size_t size, const FocusMip
                 r.error = "SV_Position in an index range";
                 return r;
             }
-        } else if (op == kOpSample) {
-            ++r.samples;
+        } else if (op == kOpSample || (options.discardOnly && op == kOpSampleB)) {
+            ++r.samples;  // (UE's material textures: sample_b with View.MaterialTextureMipBias)
         } else if (op == kOpSampleC || op == kOpSampleCLz || op == kOpSampleL || op == kOpSampleD || op == kOpSampleB) {
             ++r.leftAlone;
         }
@@ -957,8 +1078,99 @@ FocusMipBias add_focus_mip_bias(const uint8_t* data, size_t size, const FocusMip
         r.error = firstInstruction ? "no plain samples" : "no instructions";
         return r;
     }
+    // discardOnly: the samples (plain or sample_b) whose results reach a discard (UE's opacity mask: clip()), traced
+    // backwards per temp component; control flow ignored (any write before the discard counts). Each one is drawn
+    // twice: biased into a temp of ours, then as it was, and only the components that reach the discard are taken from
+    // the biased copy (colour and normals from the same texture stay sharp).
+    struct Fed {
+        size_t at;
+        uint32_t components;  // of its destination, that reach a discard
+    };
+    std::vector<Fed> fedSamples;
+    if (options.discardOnly) {
+        struct Src {
+            uint32_t temp;
+            int c[4];  // the component read for each destination component
+            bool all;  // reads every component it names whatever is written (dp*, sampling addresses)
+        };
+        struct Ins {
+            size_t at;
+            uint32_t op;
+            int dest = -1;          // temp register written (first operand), -1 none
+            uint32_t destMask = 0;  // its components
+            std::vector<Src> srcs;
+        };
+        std::vector<Ins> list;
+        std::vector<Op> ops;
+        for (size_t i = 2; i < length;) {
+            const uint32_t n = length_of(tokens + i, length - i);
+            const uint32_t op = opcode_of(tokens[i]);
+            Ins in{i, op};
+            if (!is_declaration(op) && operands_of(tokens + i, n, ops)) {
+                const bool hasDest = op != kOpDiscard && op != kOpRet && op != kOpRetc && !ops.empty();
+                const bool all = op == 15 || op == 16 || op == 17 || (op >= kOpSample && op <= kOpSampleB) || op == 45;
+                for (size_t k = 0; k < ops.size(); ++k) {
+                    const Op& o = ops[k];
+                    if (o.o.type != kTemp || !o.o.index0Immediate)
+                        continue;
+                    if (k == 0 && hasDest) {
+                        in.dest = static_cast<int>(o.o.index0);
+                        in.destMask = ((o.token >> 2) & 3) == 0 ? (o.token >> 4) & 0xf : 0xf;
+                        continue;
+                    }
+                    Src src{o.o.index0, {0, 1, 2, 3}, all};
+                    const uint32_t mode = (o.token >> 2) & 3;
+                    if (mode == 1)
+                        swizzle_of(o, src.c);
+                    else if (mode == 2)
+                        for (int& c : src.c)
+                            c = static_cast<int>((o.token >> 4) & 3);
+                    in.srcs.push_back(src);
+                }
+            }
+            list.push_back(std::move(in));
+            i += n;
+        }
+        std::vector<uint32_t> fedMask(list.size(), 0);
+        for (size_t d = 0; d < list.size(); ++d) {
+            if (list[d].op != kOpDiscard)
+                continue;
+            std::vector<uint32_t> needed(temps + 1, 0);
+            for (const Src& src : list[d].srcs)
+                if (src.temp < needed.size())
+                    needed[src.temp] |= 1u << src.c[0];  // discard reads one component
+            for (size_t j = d; j-- > 0;) {
+                const Ins& in = list[j];
+                if (in.dest < 0 || static_cast<size_t>(in.dest) >= needed.size())
+                    continue;
+                const uint32_t hit = needed[in.dest] & in.destMask;
+                if (!hit)
+                    continue;
+                if (in.op == kOpSample || in.op == kOpSampleB) {
+                    fedMask[j] |= hit;  // the sample itself is biased; its coordinates aren't followed
+                    continue;
+                }
+                for (const Src& src : in.srcs) {
+                    if (src.temp >= needed.size())
+                        continue;
+                    for (int c = 0; c < 4; ++c)
+                        if (src.all || (hit & (1u << c)))
+                            needed[src.temp] |= 1u << src.c[c];
+                }
+            }
+        }
+        for (size_t j = 0; j < list.size(); ++j)
+            if (fedMask[j])
+                fedSamples.push_back({list[j].at, fedMask[j]});
+        r.samples = static_cast<int>(fedSamples.size());
+        if (fedSamples.empty()) {
+            r.error = "no samples feed a discard";
+            return r;
+        }
+    }
     r.positionRead = positionDclAt != 0;
-    const uint32_t tempB = temps;
+    const uint32_t tempB = temps, tempC = temps + 1;  // B: the bias (x; y a sample_b's sum), C: the biased copies
+    const uint32_t newTemps = options.discardOnly ? 2 : 1;
 
     // The new declarations: the constant buffer, and SV_Position when the shader didn't read it.
     const std::vector<uint32_t> cbDcl = {instruction(kOpDclConstantBuffer, 4),
@@ -1008,18 +1220,54 @@ FocusMipBias add_focus_mip_bias(const uint8_t* data, size_t size, const FocusMip
             out.insert(out.end(), positionDcl.begin(), positionDcl.end());
         if (i == firstInstruction) {
             if (!tempsAt)
-                out.insert(out.end(), {instruction(kOpDclTemps, 2), 1u});
+                out.insert(out.end(), {instruction(kOpDclTemps, 2), newTemps});
             out.insert(out.end(), prologue.begin(), prologue.end());
         }
         const uint32_t n = length_of(tokens + i, length - i);
         const uint32_t op = opcode_of(tokens[i]);
+        if (options.discardOnly && (op == kOpSample || op == kOpSampleB)) {
+            const auto fed = std::find_if(fedSamples.begin(), fedSamples.end(), [&](const Fed& f) { return f.at == i; });
+            std::vector<Op> ops;
+            if (fed != fedSamples.end() && operands_of(tokens + i, n, ops) && ops.size() >= 4 && plain(ops[0], kTemp) &&
+                (op == kOpSample || ops.size() >= 5)) {
+                // the biased copy into C: sample -> sample_b C, ..., B.x; sample_b -> B.y = its bias + B.x first
+                std::vector<uint32_t> copy(tokens + i, tokens + i + ops[0].at);
+                dst(copy, kTemp, tempC, mask_of(ops[0]));
+                const size_t restEnd = op == kOpSample ? n : ops[4].at;
+                copy.insert(copy.end(), tokens + i + ops[1].at, tokens + i + restEnd);
+                if (op == kOpSampleB) {
+                    std::vector<uint32_t> sum = {0};
+                    dst(sum, kTemp, tempB, 0x2);
+                    sum.insert(sum.end(), tokens + i + ops[4].at, tokens + i + ops[4].at + ops[4].len);
+                    src_temp(sum, tempB, swizzle(0, 0, 0, 0));
+                    sum[0] = instruction(0 /* add */, static_cast<uint32_t>(sum.size()));
+                    out.insert(out.end(), sum.begin(), sum.end());
+                    copy.push_back(operand(2, 2, 1, kTemp, 1));  // B.y
+                    copy.push_back(tempB);
+                    copy.insert(copy.end(), tokens + i + ops[4].at + ops[4].len, tokens + i + n);
+                } else {
+                    copy.insert(copy.end(), bias, bias + 2);
+                }
+                copy[0] = (copy[0] & ~(0x7ffu | (0x7fu << 24))) | kOpSampleB | (static_cast<uint32_t>(copy.size()) << 24);
+                out.insert(out.end(), copy.begin(), copy.end());
+                out.insert(out.end(), tokens + i, tokens + i + n);  // as it was
+                std::vector<uint32_t> take;  // its components that reach the discard, from C
+                take.push_back(instruction(kOpMov, 5));
+                dst(take, kTemp, ops[0].o.index0, fed->components);
+                src_temp(take, tempC, swizzle(0, 1, 2, 3));
+                out.insert(out.end(), take.begin(), take.end());
+                i += n;
+                continue;
+            }
+        }
         const size_t start = out.size();
         out.insert(out.end(), tokens + i, tokens + i + n);
         if (i == tempsAt)
-            out[start + 1] = temps + 1;
+            out[start + 1] = temps + newTemps;
         if (i == positionDclAt && ((tokens[i + 1] >> 2) & 3) == 0)
             out[start + 1] |= 0x3u << 4;  // its mask gains x and y
-        if (op == kOpSample) {  // the opcode and length change; extended tokens (offsets, resource kind) stay
+        if (op == kOpSample && !options.discardOnly) {
+            // (the opcode and length change; extended tokens (offsets, resource kind) stay)
             out[start] = (out[start] & ~(0x7ffu | (0x7fu << 24))) | kOpSampleB | ((n + 2) << 24);
             out.insert(out.end(), bias, bias + 2);
         }
@@ -1030,6 +1278,679 @@ FocusMipBias add_focus_mip_bias(const uint8_t* data, size_t size, const FocusMip
     out[1] = static_cast<uint32_t>(out.size());
 
     position->neverWritten |= 0x3;  // in an input signature: the components read
+    program->data.assign(reinterpret_cast<const uint8_t*>(out.data()),
+                         reinterpret_cast<const uint8_t*>(out.data()) + out.size() * 4);
+    signature->data = write_signature(inputs);
+    r.bytecode = write_chunks(chunks);
+    return r;
+}
+
+PixelPositionRemap add_pixel_position_remap(const uint8_t* data, size_t size, const PixelPositionRemapOptions& options) {
+    PixelPositionRemap r;
+    std::vector<Chunk> chunks;
+    if (!read_chunks(data, size, chunks)) {
+        r.error = "not a DXBC container";
+        return r;
+    }
+    Chunk* program = nullptr;
+    Chunk* signature = nullptr;
+    for (Chunk& c : chunks) {
+        if (c.fourcc == fourcc("SHDR") || c.fourcc == fourcc("SHEX"))
+            program = &c;
+        else if (c.fourcc == fourcc("ISGN"))
+            signature = &c;
+    }
+    if (!program || !signature || program->data.size() < 8) {
+        r.error = !program ? "no SHDR/SHEX" : "no ISGN (ISG1 not handled)";
+        return r;
+    }
+    std::vector<Element> inputs;
+    if (!read_signature(signature->data, inputs)) {
+        r.error = "unreadable input signature";
+        return r;
+    }
+    const Element* position = nullptr;
+    for (const Element& el : inputs)
+        if (el.systemValue == kNamePosition)
+            position = &el;
+    if (!position) {
+        r.error = "no SV_Position input";
+        return r;
+    }
+    const uint32_t posReg = position->reg;
+    const auto* tokens = reinterpret_cast<const uint32_t*>(program->data.data());
+    const uint32_t version = tokens[0], length = tokens[1];
+    if ((version >> 16) != 0) {
+        r.error = "not a pixel shader";
+        return r;
+    }
+    if (size_t{length} * 4 > program->data.size() || length < 2) {
+        r.error = "program length";
+        return r;
+    }
+    // First pass: declarations, and every read of SV_Position's register (a plain input operand).
+    uint32_t temps = 0;
+    size_t tempsAt = 0, lastCbDcl = 0, firstInstruction = 0, globalFlagsEnd = 2;
+    std::vector<size_t> reads;  // token offsets of the operands to turn into the temp
+    std::vector<Op> ops;
+    for (size_t i = 2; i < length;) {
+        const uint32_t n = length_of(tokens + i, length - i);
+        if (n == 0 || i + n > length) {
+            r.error = "instruction walk";
+            return r;
+        }
+        const uint32_t op = opcode_of(tokens[i]);
+        if (op == kOpDclTemps) {
+            temps = tokens[i + 1];
+            tempsAt = i;
+        } else if (op == kOpDclConstantBuffer) {
+            lastCbDcl = i + n;
+            if (tokens[i + 2] == options.cbSlot) {
+                r.error = "the remap's constant buffer slot is in use";
+                return r;
+            }
+        } else if (op == kOpDclGlobalFlags) {
+            globalFlagsEnd = i + n;
+        } else if (op == kOpDclIndexRange) {
+            Operand o;
+            if (read_operand(tokens + i + 1, n - 1, o) && o.type == kInput && o.index0 <= posReg &&
+                posReg < o.index0 + tokens[i + n - 1]) {
+                r.error = "SV_Position in an index range";
+                return r;
+            }
+        } else if (!is_declaration(op)) {
+            if (!firstInstruction)
+                firstInstruction = i;
+            if (operands_of(tokens + i, n, ops))
+                for (const Op& o : ops)
+                    if (o.o.type == kInput && o.o.dims == 1 && o.o.index0Immediate && o.o.index0 == posReg) {
+                        if (o.len != 2) {  // a modifier (extended operand token): not handled
+                            r.error = "SV_Position read with a modifier";
+                            return r;
+                        }
+                        reads.push_back(i + o.at);
+                    }
+        }
+        i += n;
+    }
+    if (!firstInstruction || reads.empty()) {
+        r.error = firstInstruction ? "SV_Position not read" : "no instructions";
+        return r;
+    }
+    r.reads = static_cast<int>(reads.size());
+    const uint32_t tempP = temps, tempB = temps + 1;
+    const std::vector<uint32_t> cbDcl = {instruction(kOpDclConstantBuffer, 4),
+                                         operand(2, 1, swizzle(0, 1, 2, 3), kConstantBuffer, 2), options.cbSlot, 4};
+    // P = v_pos; for k in 0, 1: B.xy = P.xy >= R.xy; B.zw = P.xy < R.zw; B.x = all; B.yz = P.xy * S.xy + S.zw;
+    // P.xy = B.x ? B.yz : P.xy
+    std::vector<uint32_t> prologue;
+    prologue.push_back(instruction(kOpMov, 5));
+    dst(prologue, kTemp, tempP, 0xf);
+    src_input(prologue, posReg, swizzle(0, 1, 2, 3));
+    for (uint32_t k = 0; k < 2; ++k) {
+        prologue.push_back(instruction(kOpGe, 8));
+        dst(prologue, kTemp, tempB, 0x3);
+        src_temp(prologue, tempP, swizzle(0, 1, 0, 0));
+        src_cb(prologue, options.cbSlot, 2 * k, swizzle(0, 1, 0, 0));
+        prologue.push_back(instruction(kOpLt, 8));
+        dst(prologue, kTemp, tempB, 0xc);
+        src_temp(prologue, tempP, swizzle(0, 0, 0, 1));
+        src_cb(prologue, options.cbSlot, 2 * k, swizzle(0, 0, 2, 3));
+        prologue.push_back(instruction(kOpAnd, 7));
+        dst(prologue, kTemp, tempB, 0x3);
+        src_temp(prologue, tempB, swizzle(0, 1, 0, 0));
+        src_temp(prologue, tempB, swizzle(2, 3, 2, 2));
+        prologue.push_back(instruction(kOpAnd, 7));
+        dst(prologue, kTemp, tempB, 0x1);
+        src_temp(prologue, tempB, swizzle(0, 0, 0, 0));
+        src_temp(prologue, tempB, swizzle(1, 1, 1, 1));
+        prologue.push_back(instruction(kOpMad, 11));  // B.yz = P.xy * S.xy + S.zw
+        dst(prologue, kTemp, tempB, 0x6);
+        src_temp(prologue, tempP, swizzle(0, 0, 1, 0));
+        src_cb(prologue, options.cbSlot, 2 * k + 1, swizzle(0, 0, 1, 0));
+        src_cb(prologue, options.cbSlot, 2 * k + 1, swizzle(0, 2, 3, 0));
+        prologue.push_back(instruction(kOpMovc, 9));  // P.xy = B.x ? B.yz : P.xy
+        dst(prologue, kTemp, tempP, 0x3);
+        src_temp(prologue, tempB, swizzle(0, 0, 0, 0));
+        src_temp(prologue, tempB, swizzle(1, 2, 1, 1));
+        src_temp(prologue, tempP, swizzle(0, 1, 0, 0));
+    }
+    const size_t cbAt = lastCbDcl ? lastCbDcl : globalFlagsEnd;
+    std::vector<uint32_t> out(tokens, tokens + 2);
+    for (size_t i = 2; i < length;) {
+        if (i == cbAt)
+            out.insert(out.end(), cbDcl.begin(), cbDcl.end());
+        if (i == firstInstruction) {
+            if (!tempsAt)
+                out.insert(out.end(), {instruction(kOpDclTemps, 2), 2u});
+            out.insert(out.end(), prologue.begin(), prologue.end());
+        }
+        const uint32_t n = length_of(tokens + i, length - i);
+        const size_t start = out.size();
+        out.insert(out.end(), tokens + i, tokens + i + n);
+        if (i == tempsAt)
+            out[start + 1] = temps + 2;
+        for (size_t at : reads)
+            if (at >= i && at < i + n) {  // input -> temp, the index the temp's
+                out[start + (at - i)] = (out[start + (at - i)] & ~(0xffu << 12)) | (kTemp << 12);
+                out[start + (at - i) + 1] = tempP;
+            }
+        i += n;
+    }
+    if (cbAt >= length)
+        out.insert(out.end(), cbDcl.begin(), cbDcl.end());
+    out[1] = static_cast<uint32_t>(out.size());
+    program->data.assign(reinterpret_cast<const uint8_t*>(out.data()),
+                         reinterpret_cast<const uint8_t*>(out.data()) + out.size() * 4);
+    r.bytecode = write_chunks(chunks);
+    return r;
+}
+
+
+namespace {
+
+// The components a source reads into a destination mask, in the mask's order (up to 4).
+std::vector<int> read_into(const Op& src, uint32_t mask) {
+    std::vector<int> r;
+    int c[4];
+    if (!swizzle_of(src, c))
+        return r;
+    for (int k = 0; k < 4; ++k)
+        if (mask & (1u << k))
+            r.push_back(c[k]);
+    return r;
+}
+
+}  // namespace
+
+EyeMarch add_eye_march(const uint8_t* data, size_t size, const EyeMarchOptions& options) {
+    EyeMarch r;
+    std::vector<Chunk> chunks;
+    if (!read_chunks(data, size, chunks)) {
+        r.error = "not a DXBC container";
+        return r;
+    }
+    Chunk* program = nullptr;
+    for (Chunk& c : chunks)
+        if (c.fourcc == fourcc("SHDR") || c.fourcc == fourcc("SHEX"))
+            program = &c;
+    if (!program || program->data.size() < 8) {
+        r.error = "no SHDR/SHEX";
+        return r;
+    }
+    const auto* tokens = reinterpret_cast<const uint32_t*>(program->data.data());
+    const uint32_t version = tokens[0], length = tokens[1];
+    if ((version >> 16) != 0) {
+        r.error = "not a pixel shader";
+        return r;
+    }
+    if (size_t{length} * 4 > program->data.size() || length < 2) {
+        r.error = "program length";
+        return r;
+    }
+    const auto moved = [&](uint32_t slot) -> int {
+        for (int k = 0; k < 3; ++k)
+            if (options.from[k] == slot)
+                return k;
+        return -1;
+    };
+    // The first index token of the operand at `at` (past any extended operand tokens).
+    const auto index_at = [](const uint32_t* t, size_t at) {
+        size_t i = at + 1;
+        for (bool extended = (t[at] >> 31) != 0; extended; ++i)
+            extended = (t[i] >> 31) != 0;
+        return i;
+    };
+    // First pass: the declarations (the moved slots' own, none of the new slots taken), and what the march reads.
+    size_t lastCbDcl = 0, globalFlagsEnd = 2;
+    std::vector<std::pair<size_t, uint32_t>> resourceDcls;  // where, its length
+    std::vector<Op> ops;
+    for (size_t i = 2; i < length;) {
+        const uint32_t n = length_of(tokens + i, length - i);
+        if (n == 0 || i + n > length) {
+            r.error = "instruction walk";
+            return r;
+        }
+        const uint32_t op = opcode_of(tokens[i]);
+        if (op == kOpDclConstantBuffer) {
+            lastCbDcl = i + n;
+            if (n >= 3 && tokens[i + 2] == options.cbTo) {
+                r.error = "the eye View's constant buffer slot is in use";
+                return r;
+            }
+        } else if (op == kOpDclGlobalFlags) {
+            globalFlagsEnd = i + n;
+        } else if (op == kOpDclResource && n >= 3) {
+            for (int k = 0; k < 3; ++k)
+                if (tokens[i + 2] == options.to[k]) {
+                    r.error = "a resource slot for the eye's textures is in use";
+                    return r;
+                }
+            if (moved(tokens[i + 2]) >= 0)
+                resourceDcls.push_back({i, n});
+        } else if (op == kOpSampleL && operands_of(tokens + i, n, ops) && ops.size() >= 4) {
+            if (ops[1].o.type == kTemp && ops[2].o.type == kResource && ops[2].o.index0Immediate && moved(ops[2].o.index0) >= 0)
+                ++r.marchReads;
+        } else if (!is_declaration(op) && operands_of(tokens + i, n, ops)) {
+            for (const Op& o : ops)
+                if (o.o.type == kConstantBuffer && o.o.index0Immediate && o.o.index0 == options.cbFrom &&
+                    o.o.dims >= 2 && (o.o.index1Representation == 0) && o.o.index1 == options.cbRegister)
+                    ++r.biasReads;
+        }
+        i += n;
+    }
+    if (resourceDcls.size() != 3 || r.marchReads == 0 || r.biasReads == 0) {
+        r.error = r.marchReads == 0 ? "no march reads (sample_l at a computed position)" : r.biasReads == 0 ? "no screen-position bias read"
+                                                                                                         : "the moved resources undeclared";
+        return r;
+    }
+    // Second pass: copy; each moved slot's declaration repeated for its new slot, the eye View's buffer declared, the
+    // march's reads moved to the eye's textures, the screen-position bias read from the eye's View.
+    const size_t cbAt = lastCbDcl ? lastCbDcl : globalFlagsEnd;
+    const std::vector<uint32_t> cbDcl = {instruction(kOpDclConstantBuffer, 4),
+                                         operand(2, 1, swizzle(0, 1, 2, 3), kConstantBuffer, 2), options.cbTo,
+                                         options.cbRegister + 1};
+    std::vector<uint32_t> out(tokens, tokens + 2);
+    for (size_t i = 2; i < length;) {
+        if (i == cbAt)
+            out.insert(out.end(), cbDcl.begin(), cbDcl.end());
+        const uint32_t n = length_of(tokens + i, length - i);
+        const uint32_t op = opcode_of(tokens[i]);
+        const size_t start = out.size();
+        out.insert(out.end(), tokens + i, tokens + i + n);
+        if (op == kOpDclResource && n >= 3 && moved(tokens[i + 2]) >= 0) {
+            const int k = moved(tokens[i + 2]);
+            const size_t copy = out.size();
+            out.insert(out.end(), tokens + i, tokens + i + n);
+            out[copy + 2] = options.to[k];
+        } else if (op == kOpSampleL && operands_of(tokens + i, n, ops) && ops.size() >= 4 && ops[1].o.type == kTemp &&
+                   ops[2].o.type == kResource && ops[2].o.index0Immediate && moved(ops[2].o.index0) >= 0) {
+            out[start + index_at(tokens + i, ops[2].at)] = options.to[moved(ops[2].o.index0)];
+        } else if (!is_declaration(op) && operands_of(tokens + i, n, ops)) {
+            for (const Op& o : ops)
+                if (o.o.type == kConstantBuffer && o.o.index0Immediate && o.o.index0 == options.cbFrom && o.o.dims >= 2 &&
+                    o.o.index1Representation == 0 && o.o.index1 == options.cbRegister)
+                    out[start + index_at(tokens + i, o.at)] = options.cbTo;
+        }
+        i += n;
+    }
+    if (cbAt >= length)
+        out.insert(out.end(), cbDcl.begin(), cbDcl.end());
+    out[1] = static_cast<uint32_t>(out.size());
+    program->data.assign(reinterpret_cast<const uint8_t*>(out.data()),
+                         reinterpret_cast<const uint8_t*>(out.data()) + out.size() * 4);
+    r.bytecode = write_chunks(chunks);
+    return r;
+}
+
+EyeTrace add_eye_trace(const uint8_t* data, size_t size, const EyeTraceOptions& options) {
+    EyeTrace r;
+    std::vector<Chunk> chunks;
+    if (!read_chunks(data, size, chunks)) {
+        r.error = "not a DXBC container";
+        return r;
+    }
+    Chunk* program = nullptr;
+    for (Chunk& ch : chunks)
+        if (ch.fourcc == fourcc("SHDR") || ch.fourcc == fourcc("SHEX"))
+            program = &ch;
+    if (!program || program->data.size() < 8) {
+        r.error = "no SHDR/SHEX";
+        return r;
+    }
+    const auto* tokens = reinterpret_cast<const uint32_t*>(program->data.data());
+    const uint32_t version = tokens[0], length = tokens[1];
+    if ((version >> 16) != 0) {
+        r.error = "not a pixel shader";
+        return r;
+    }
+    if (size_t{length} * 4 > program->data.size() || length < 2) {
+        r.error = "program length";
+        return r;
+    }
+    constexpr uint32_t kOpIf = 31, kOpElse = 18, kOpEndIf = 21;
+    const auto index_at = [](const uint32_t* t, size_t at) {
+        size_t i = at + 1;
+        for (bool extended = (t[at] >> 31) != 0; extended; ++i)
+            extended = (t[i] >> 31) != 0;
+        return i;
+    };
+    // First pass: declarations, the block (the innermost `if` around the first read of the parameters' register).
+    std::map<uint32_t, size_t> cbDcl, resDcl;  // slot -> where its declaration is
+    std::vector<size_t> ifStack;
+    size_t blockStart = 0, blockEnd = 0;
+    std::vector<Op> ops;
+    for (size_t i = 2; i < length;) {
+        const uint32_t n = length_of(tokens + i, length - i);
+        if (n == 0 || i + n > length) {
+            r.error = "instruction walk";
+            return r;
+        }
+        const uint32_t op = opcode_of(tokens[i]);
+        if (op == kOpDclConstantBuffer && n >= 4) {
+            cbDcl[tokens[i + 2]] = i;
+        } else if (op == kOpDclResource && n >= 3) {
+            resDcl[tokens[i + 2]] = i;
+        } else if (op == kOpIf) {
+            ifStack.push_back(i);
+        } else if (op == kOpEndIf) {
+            if (ifStack.empty()) {
+                r.error = "unbalanced if";
+                return r;
+            }
+            if (blockStart && ifStack.back() == blockStart && !blockEnd)
+                blockEnd = i + n;
+            ifStack.pop_back();
+        } else if (!blockStart && !is_declaration(op) && operands_of(tokens + i, n, ops)) {
+            for (const Op& o : ops)
+                if (o.o.type == kConstantBuffer && o.o.index0Immediate && o.o.index0 == options.paramsSlot && o.o.dims >= 2 &&
+                    o.o.index1Representation == 0 && o.o.index1 == options.paramsRegister) {
+                    if (ifStack.empty()) {
+                        r.error = "the trace's parameters read outside an if block";
+                        return r;
+                    }
+                    blockStart = ifStack.back();
+                }
+        }
+        i += n;
+    }
+    if (!blockStart || !blockEnd) {
+        r.error = blockStart ? "the trace's block never closes" : "no read of the trace's parameters";
+        return r;
+    }
+    // The block's slots, each given a free one.
+    std::set<uint32_t> usedCb, usedRes;
+    for (size_t i = blockStart; i < blockEnd;) {
+        const uint32_t n = length_of(tokens + i, length - i);
+        const uint32_t op = opcode_of(tokens[i]);
+        if (op != kOpElse && !is_declaration(op) && operands_of(tokens + i, n, ops))
+            for (const Op& o : ops) {
+                if (o.o.type == kConstantBuffer && o.o.index0Immediate)
+                    usedCb.insert(o.o.index0);
+                else if (o.o.type == kResource && o.o.index0Immediate)
+                    usedRes.insert(o.o.index0);
+            }
+        ++r.blockInstructions;
+        i += n;
+    }
+    std::map<uint32_t, uint32_t> cbTo, resTo;
+    uint32_t nextCb = options.firstFreeCb, nextRes = options.firstFreeResource;
+    for (const uint32_t s : usedCb) {
+        if (!cbDcl.count(s)) {
+            r.error = "a constant buffer read without a declaration";
+            return r;
+        }
+        while (nextCb <= 13 && cbDcl.count(nextCb))
+            ++nextCb;
+        if (nextCb > 13) {
+            r.error = "no free constant buffer slots for the trace";
+            return r;
+        }
+        cbTo[s] = nextCb++;
+    }
+    for (const uint32_t s : usedRes) {
+        if (!resDcl.count(s)) {
+            r.error = "a texture read without a declaration";
+            return r;
+        }
+        while (nextRes <= 127 && resDcl.count(nextRes))
+            ++nextRes;
+        if (nextRes > 127) {
+            r.error = "no free texture slots for the trace";
+            return r;
+        }
+        resTo[s] = nextRes++;
+    }
+    for (const auto& kv : cbTo)
+        r.cbs.push_back(kv);
+    for (const auto& kv : resTo)
+        r.resources.push_back(kv);
+    // Second pass: each moved slot's declaration repeated for its new slot; the block's operands moved.
+    std::vector<uint32_t> out(tokens, tokens + 2);
+    for (size_t i = 2; i < length;) {
+        const uint32_t n = length_of(tokens + i, length - i);
+        const uint32_t op = opcode_of(tokens[i]);
+        const size_t start = out.size();
+        out.insert(out.end(), tokens + i, tokens + i + n);
+        if (op == kOpDclConstantBuffer && n >= 4 && cbTo.count(tokens[i + 2])) {
+            const size_t copy = out.size();
+            out.insert(out.end(), tokens + i, tokens + i + n);
+            out[copy + 2] = cbTo[tokens[i + 2]];
+        } else if (op == kOpDclResource && n >= 3 && resTo.count(tokens[i + 2])) {
+            const size_t copy = out.size();
+            out.insert(out.end(), tokens + i, tokens + i + n);
+            out[copy + 2] = resTo[tokens[i + 2]];
+        } else if (i >= blockStart && i < blockEnd && op != kOpElse && !is_declaration(op) && operands_of(tokens + i, n, ops)) {
+            for (const Op& o : ops) {
+                if (o.o.type == kConstantBuffer && o.o.index0Immediate && cbTo.count(o.o.index0)) {
+                    out[start + index_at(tokens + i, o.at)] = cbTo[o.o.index0];
+                    ++r.operandsMoved;
+                } else if (o.o.type == kResource && o.o.index0Immediate && resTo.count(o.o.index0)) {
+                    out[start + index_at(tokens + i, o.at)] = resTo[o.o.index0];
+                    ++r.operandsMoved;
+                }
+            }
+        }
+        i += n;
+    }
+    out[1] = static_cast<uint32_t>(out.size());
+    program->data.assign(reinterpret_cast<const uint8_t*>(out.data()),
+                         reinterpret_cast<const uint8_t*>(out.data()) + out.size() * 4);
+    r.bytecode = write_chunks(chunks);
+    return r;
+}
+
+OwnPixelLoads add_own_pixel_loads(const uint8_t* data, size_t size) {
+    OwnPixelLoads r;
+    std::vector<Chunk> chunks;
+    if (!read_chunks(data, size, chunks)) {
+        r.error = "not a DXBC container";
+        return r;
+    }
+    Chunk* program = nullptr;
+    Chunk* signature = nullptr;
+    for (Chunk& c : chunks) {
+        if (c.fourcc == fourcc("SHDR") || c.fourcc == fourcc("SHEX"))
+            program = &c;
+        else if (c.fourcc == fourcc("ISGN"))
+            signature = &c;
+    }
+    if (!program || !signature || program->data.size() < 8) {
+        r.error = !program ? "no SHDR/SHEX" : "no ISGN";
+        return r;
+    }
+    std::vector<Element> inputs;
+    if (!read_signature(signature->data, inputs)) {
+        r.error = "unreadable input signature";
+        return r;
+    }
+    Element* position = nullptr;
+    for (Element& el : inputs)
+        if (el.systemValue == kNamePosition)
+            position = &el;
+    if (!position) {
+        r.error = "no SV_Position input";
+        return r;
+    }
+    const uint32_t posReg = position->reg;
+    const auto* tokens = reinterpret_cast<const uint32_t*>(program->data.data());
+    const uint32_t version = tokens[0], length = tokens[1];
+    if ((version >> 16) != 0) {
+        r.error = "not a pixel shader";
+        return r;
+    }
+    if (size_t{length} * 4 > program->data.size() || length < 2) {
+        r.error = "program length";
+        return r;
+    }
+    constexpr uint32_t kOpFtoi = 27;
+    struct Chain {
+        uint32_t mask = 0;   // rA's components holding the screen texel
+        int comps[2] = {};   // in the mask's order
+    };
+    struct Site {
+        size_t srcAt = 0;    // the ftoi's source operand, in program tokens
+        uint32_t dstReg = 0, dstMask = 0;
+        bool confirmed = false;
+    };
+    std::map<uint32_t, Chain> chains;  // temp -> its chain
+    std::vector<Site> sites, done;
+    size_t lastInputDcl = 0, firstOutputDcl = 0, tempsAt = 0, firstInstruction = 0, positionDclAt = 0;
+    std::vector<Op> ops;
+    for (size_t i = 2; i < length;) {
+        const uint32_t n = length_of(tokens + i, length - i);
+        if (n == 0 || i + n > length) {
+            r.error = "instruction walk";
+            return r;
+        }
+        const uint32_t op = opcode_of(tokens[i]);
+        if (is_declaration(op)) {
+            if (op == kOpDclInputPs || op == kOpDclInputPsSgv || op == kOpDclInputPsSiv) {
+                lastInputDcl = i + n;
+                Operand o;
+                if (read_operand(tokens + i + 1, n - 1, o) && o.type == kInput && o.index0Immediate && o.index0 == posReg)
+                    positionDclAt = i;
+            } else if ((op == kOpDclOutput || op == kOpDclOutputSgv || op == kOpDclOutputSiv) && !firstOutputDcl) {
+                firstOutputDcl = i;
+            } else if (op == kOpDclTemps) {
+                tempsAt = i;
+            } else if (op == kOpDclIndexRange) {
+                Operand o;
+                if (read_operand(tokens + i + 1, n - 1, o) && o.type == kInput && o.index0 <= posReg &&
+                    posReg < o.index0 + tokens[i + n - 1]) {
+                    r.error = "SV_Position in an index range";
+                    return r;
+                }
+            }
+            i += n;
+            continue;
+        }
+        if (!firstInstruction)
+            firstInstruction = i;
+        const bool parsed = operands_of(tokens + i, n, ops);
+        // An ld reading a pending site's register confirms it (the coordinate is its first source).
+        if (parsed && op == kOpLd && ops.size() >= 2 && plain(ops[1], kTemp))
+            for (Site& s : sites)
+                if (s.dstReg == ops[1].o.index0)
+                    s.confirmed = true;
+        // What this instruction writes (its first operand, a temp): chains and pending sites it breaks.
+        uint32_t wReg = ~0u, wMask = 0;
+        if (parsed && !ops.empty() && ops[0].o.type == kTemp && ops[0].o.index0Immediate) {
+            wReg = ops[0].o.index0;
+            wMask = mask_of(ops[0]);
+        }
+        bool keep = false;
+        if (parsed && op == kOpDiv && ops.size() == 3 && plain(ops[0], kTemp) && plain(ops[1], kInput) &&
+            plain(ops[2], kInput) && ops[1].o.index0 == ops[2].o.index0 && ops[1].o.index0 != posReg) {
+            const uint32_t m = mask_of(ops[0]);
+            const std::vector<int> num = read_into(ops[1], m), den = read_into(ops[2], m);
+            if (num.size() == 2 && den.size() == 2 && den[0] == den[1] && num[0] != den[0] && num[1] != den[0] &&
+                num[0] != num[1]) {
+                Chain c;
+                c.mask = m;
+                int k = 0;
+                for (int b = 0; b < 4; ++b)
+                    if (m & (1u << b))
+                        c.comps[k++] = b;
+                chains[wReg] = c;
+                keep = true;
+            }
+        } else if (parsed && op == kOpMul && ops.size() == 3 && wReg != ~0u && chains.count(wReg) &&
+                   wMask == chains[wReg].mask) {
+            // rA.ab = rA.ab * x (either order): the chain goes on.
+            for (int s = 1; s <= 2; ++s)
+                if (plain(ops[s], kTemp) && ops[s].o.index0 == wReg) {
+                    const std::vector<int> in = read_into(ops[s], wMask);
+                    const Chain& c = chains[wReg];
+                    if (in.size() == 2 && in[0] == c.comps[0] && in[1] == c.comps[1])
+                        keep = true;
+                }
+        } else if (parsed && op == kOpFtoi && ops.size() == 2 && plain(ops[0], kTemp) && plain(ops[1], kTemp) &&
+                   chains.count(ops[1].o.index0)) {
+            const Chain& c = chains[ops[1].o.index0];
+            const uint32_t m = mask_of(ops[0]);
+            const std::vector<int> in = read_into(ops[1], m);
+            if (in.size() == 2 && in[0] == c.comps[0] && in[1] == c.comps[1]) {
+                Site s;
+                s.srcAt = i + ops[1].at;
+                s.dstReg = wReg;
+                s.dstMask = m;
+                // A site on the same register replaced: the older one stands or falls as it is.
+                for (auto it = sites.begin(); it != sites.end();)
+                    if (it->dstReg == wReg) {
+                        if (it->confirmed)
+                            done.push_back(*it);
+                        it = sites.erase(it);
+                    } else {
+                        ++it;
+                    }
+                sites.push_back(s);
+                wReg = ~0u;  // the new site's own write
+            }
+        }
+        if (!keep && wReg != ~0u) {
+            if (auto it = chains.find(wReg); it != chains.end() && (it->second.mask & wMask))
+                chains.erase(it);
+            for (auto it = sites.begin(); it != sites.end();)
+                if (it->dstReg == wReg && (it->dstMask & wMask)) {
+                    if (it->confirmed)
+                        done.push_back(*it);
+                    it = sites.erase(it);
+                } else {
+                    ++it;
+                }
+        }
+        // Control flow ends a straight run: keep it simple (only what one block shows).
+        if (op == kOpRet || op == kOpRetc)
+            for (const Site& s : sites)
+                if (s.confirmed)
+                    done.push_back(s);
+        if (op == kOpRet || op == kOpRetc)
+            sites.clear();
+        i += n;
+    }
+    for (const Site& s : sites)
+        if (s.confirmed)
+            done.push_back(s);
+    if (done.empty()) {
+        r.error = "no ld at a projected screen position";
+        return r;
+    }
+    std::vector<uint32_t> prog(tokens, tokens + length);
+    std::set<size_t> patched;
+    for (const Site& s : done) {
+        if (!patched.insert(s.srcAt).second)
+            continue;
+        int sw[4] = {0, 0, 0, 0};
+        int k = 0;
+        for (int b = 0; b < 4; ++b)
+            if (s.dstMask & (1u << b))
+                sw[b] = k++;  // the mask's first component takes x, its second y
+        prog[s.srcAt] = operand(2, 1, swizzle(sw[0], sw[1], sw[2], sw[3]), kInput, 1);
+        prog[s.srcAt + 1] = posReg;
+        ++r.loads;
+    }
+    // SV_Position declared where the shader didn't (its mask gains x and y where it had none).
+    std::vector<uint32_t> positionDcl;
+    if (!positionDclAt) {
+        positionDcl.push_back(instruction(kOpDclInputPsSiv, 4) | (kInterpolationLinearNoPerspective << 11));
+        dst(positionDcl, kInput, posReg, 0x3);
+        positionDcl.push_back(kNamePosition);
+    }
+    const size_t positionAt = lastInputDcl ? lastInputDcl : firstOutputDcl ? firstOutputDcl : tempsAt ? tempsAt : firstInstruction;
+    std::vector<uint32_t> out(prog.begin(), prog.begin() + 2);
+    for (size_t i = 2; i < length;) {
+        if (i == positionAt)
+            out.insert(out.end(), positionDcl.begin(), positionDcl.end());
+        const uint32_t n = length_of(prog.data() + i, length - i);
+        const size_t start = out.size();
+        out.insert(out.end(), prog.begin() + i, prog.begin() + i + n);
+        if (i == positionDclAt && ((prog[i + 1] >> 2) & 3) == 0)
+            out[start + 1] |= 0x3u << 4;
+        i += n;
+    }
+    out[1] = static_cast<uint32_t>(out.size());
+    position->neverWritten |= 0x3;
     program->data.assign(reinterpret_cast<const uint8_t*>(out.data()),
                          reinterpret_cast<const uint8_t*>(out.data()) + out.size() * 4);
     signature->data = write_signature(inputs);
@@ -1062,14 +1983,38 @@ SlotOutput add_slot_output(const uint8_t* data, size_t size, const SlotOutputOpt
         return r;
     }
     uint32_t targetName = kNameTarget;
+    bool normalTaken = false, detailTaken = false;
     for (const Element& el : outputs) {
         if (el.reg == options.reg || (el.name == "SV_Target" && el.index == options.reg)) {
             r.error = "the slot's render target is written already";
             return r;
         }
+        if (options.normalReg != ~0u &&
+            (el.reg == options.normalReg || (el.name == "SV_Target" && el.index == options.normalReg)))
+            normalTaken = true;
+        if (options.detailReg != ~0u &&
+            (el.reg == options.detailReg || (el.name == "SV_Target" && el.index == options.detailReg)))
+            detailTaken = true;
         if (el.name == "SV_Target")
             targetName = el.systemValue;  // as the compiler records it
     }
+    // The normal's inputs: TEXCOORD<first..first+2> with z in the input signature.
+    uint32_t normalInputs[3] = {~0u, ~0u, ~0u};
+    bool wantNormal = options.normalReg != ~0u && !normalTaken;
+    if (wantNormal) {
+        std::vector<Element> inputs;
+        const Chunk* isgn = nullptr;
+        for (const Chunk& c : chunks)
+            if (c.fourcc == fourcc("ISGN"))
+                isgn = &c;
+        if (isgn && read_signature(isgn->data, inputs))
+            for (const Element& el : inputs)
+                if (el.name == "TEXCOORD" && el.index >= options.normalFirst && el.index < options.normalFirst + 3 &&
+                    (el.mask & 0x4))
+                    normalInputs[el.index - options.normalFirst] = el.reg;
+        wantNormal = normalInputs[0] != ~0u && normalInputs[1] != ~0u && normalInputs[2] != ~0u;
+    }
+    bool normalDeclared[3] = {};
     const auto* tokens = reinterpret_cast<const uint32_t*>(program->data.data());
     const uint32_t version = tokens[0], length = tokens[1];
     if ((version >> 16) != 0) {
@@ -1105,6 +2050,13 @@ SlotOutput add_slot_output(const uint8_t* data, size_t size, const SlotOutputOpt
             lastOutputDcl = i + n;
         } else if (op == kOpDclTemps) {
             tempsAt = i;
+        } else if (wantNormal && (op == kOpDclInputPs || op == kOpDclInputPsSgv || op == kOpDclInputPsSiv) && n >= 3) {
+            // The normal's inputs declared with their z (the shader reads them): the z is interpolated for us too.
+            const uint32_t token = tokens[i + 1];
+            const uint32_t mask = ((token >> 2) & 3) == 0 ? (token >> 4) & 0xf : 0;
+            for (int k = 0; k < 3; ++k)
+                if (((token >> 12) & 0xff) == kInput && tokens[i + 2] == normalInputs[k] && (mask & 0x4))
+                    normalDeclared[k] = true;
         }
         i += n;
     }
@@ -1112,6 +2064,70 @@ SlotOutput add_slot_output(const uint8_t* data, size_t size, const SlotOutputOpt
         r.error = "no instructions";
         return r;
     }
+    wantNormal = wantNormal && normalDeclared[0] && normalDeclared[1] && normalDeclared[2];
+    // The baked ambient occlusion: the first sample of `aoResource` into a temp whose mask has the component, copied to
+    // the normal's w right after it.
+    size_t aoAfter = 0;
+    uint32_t aoTemp = 0, aoComp = 0;
+    if (wantNormal && options.aoResource != ~0u && options.aoComponent < 4) {
+        for (size_t i = firstInstruction; i < length && !aoAfter;) {
+            const uint32_t n = length_of(tokens + i, length - i);
+            if (!n || i + n > length)
+                break;
+            const uint32_t op = opcode_of(tokens[i]);
+            if (op >= kOpSample && op <= kOpSampleB) {
+                const size_t first = operands_at(tokens + i, n);
+                Operand dst0, coord, res;
+                const size_t l0 = first ? read_operand(tokens + i + first, n - first, dst0) : 0;
+                const size_t l1 = l0 ? read_operand(tokens + i + first + l0, n - first - l0, coord) : 0;
+                const size_t l2 = l1 ? read_operand(tokens + i + first + l0 + l1, n - first - l0 - l1, res) : 0;
+                const uint32_t dtok = first ? tokens[i + first] : 0;
+                const uint32_t rtok = l2 ? tokens[i + first + l0 + l1] : 0;
+                if (l2 && res.type == kResource && res.index0Immediate && res.index0 == options.aoResource &&
+                    dst0.type == kTemp && dst0.index0Immediate && ((dtok >> 2) & 3) == 0) {
+                    // The destination component the texture's component lands in (the resource operand's swizzle
+                    // picks the texel's component for each: `sample r0.x, ..., t0.yxzw` puts its .y in r0.x).
+                    const uint32_t mask = (dtok >> 4) & 0xf;
+                    const bool swizzled = ((rtok >> 2) & 3) == 1;
+                    for (uint32_t c = 0; c < 4 && !aoAfter; ++c)
+                        if ((mask & (1u << c)) &&
+                            (swizzled ? ((rtok >> (4 + 2 * c)) & 3) : c) == options.aoComponent) {
+                            aoAfter = i + n;
+                            aoTemp = dst0.index0;
+                            aoComp = c;
+                        }
+                }
+            }
+            i += n;
+        }
+    }
+    // The bent normal: the coordinate operand of the first sample of `detailResource` (copied as it is: its register,
+    // swizzle and any modifier), written right before that sample (its result may go to the coordinate's register).
+    size_t detailAt = 0;
+    std::vector<uint32_t> detailCoord;
+    if (wantNormal && !detailTaken && options.detailReg != ~0u && options.detailResource != ~0u) {
+        for (size_t i = firstInstruction; i < length && !detailAt;) {
+            const uint32_t n = length_of(tokens + i, length - i);
+            if (!n || i + n > length)
+                break;
+            const uint32_t op = opcode_of(tokens[i]);
+            if (op >= kOpSample && op <= kOpSampleB) {
+                const size_t first = operands_at(tokens + i, n);
+                Operand dst0, coord, res;
+                const size_t l0 = first ? read_operand(tokens + i + first, n - first, dst0) : 0;
+                const size_t l1 = l0 ? read_operand(tokens + i + first + l0, n - first - l0, coord) : 0;
+                const size_t l2 = l1 ? read_operand(tokens + i + first + l0 + l1, n - first - l0 - l1, res) : 0;
+                const uint32_t ctok = l1 ? tokens[i + first + l0] : 0;
+                if (l2 && res.type == kResource && res.index0Immediate && res.index0 == options.detailResource &&
+                    (coord.type == kTemp || coord.type == kInput) && (ctok & 3) == 2 && ((ctok >> 2) & 3) == 1) {
+                    detailAt = i;
+                    detailCoord.assign(tokens + i + first + l0, tokens + i + first + l0 + l1);
+                }
+            }
+            i += n;
+        }
+    }
+    const bool wantDetail = !detailCoord.empty();
     const std::vector<uint32_t> resourceDcl = {instruction(kOpDclResource, 4) | (kResourceDimensionBuffer << 11),
                                                operand(0, 0, 0, kResource, 1), options.srvSlot,
                                                kReturnTypeUint | (kReturnTypeUint << 4) | (kReturnTypeUint << 8) |
@@ -1122,16 +2138,64 @@ SlotOutput add_slot_output(const uint8_t* data, size_t size, const SlotOutputOpt
                                         operand(2, 0, 0x1, kOutput, 1), options.reg,
                                         operand(2, 0, 0, kImm32, 0), 0u, 0u, 0u, 0u,
                                         operand(2, 1, swizzle(0, 0, 0, 0), kResource, 1), options.srvSlot};
+    std::vector<uint32_t> normalDcl, normalCode;
+    if (wantNormal) {
+        normalDcl = {instruction(kOpDclOutput, 3), operand(2, 0, 0xf, kOutput, 1), options.normalReg};
+        constexpr uint32_t kHalf = 0x3f000000u, kOne = 0x3f800000u;
+        // mad o<n>.<c>, v<row c>.z, l(0.5), l(0.5) for c = x, y, z; mov o<n>.w, l(1)
+        for (uint32_t k = 0; k < 3; ++k) {
+            normalCode.push_back(instruction(kOpMad, 15));
+            dst(normalCode, kOutput, options.normalReg, 1u << k);
+            normalCode.push_back(operand(2, 2, 2, kInput, 1));  // select-1: .z
+            normalCode.push_back(normalInputs[k]);
+            normalCode.insert(normalCode.end(), {operand(2, 0, 0, kImm32, 0), kHalf, kHalf, kHalf, kHalf});
+            normalCode.insert(normalCode.end(), {operand(2, 0, 0, kImm32, 0), kHalf, kHalf, kHalf, kHalf});
+        }
+        normalCode.push_back(instruction(kOpMov, 8));
+        dst(normalCode, kOutput, options.normalReg, 0x8);
+        normalCode.insert(normalCode.end(), {operand(2, 0, 0, kImm32, 0), kOne, kOne, kOne, kOne});
+        if (wantDetail) {  // the bent normal's target (a float target: as it is): the vertex shader's normal until the sample
+            normalDcl.insert(normalDcl.end(), {instruction(kOpDclOutput, 3), operand(2, 0, 0xf, kOutput, 1), options.detailReg});
+            for (uint32_t k = 0; k < 3; ++k) {
+                normalCode.push_back(instruction(kOpMov, 5));
+                dst(normalCode, kOutput, options.detailReg, 1u << k);
+                normalCode.push_back(operand(2, 2, 2, kInput, 1));
+                normalCode.push_back(normalInputs[k]);
+            }
+            normalCode.push_back(instruction(kOpMov, 8));
+            dst(normalCode, kOutput, options.detailReg, 0x8);
+            normalCode.insert(normalCode.end(), {operand(2, 0, 0, kImm32, 0), kOne, kOne, kOne, kOne});
+        }
+    }
+    std::vector<uint32_t> detailCode;
+    if (wantDetail) {  // mov o<detail>.xyz, <the sample's coordinate>: as it is (a cube map's needn't be unit length; a
+                       // UNORM target's x 0.5 + 0.5 clamped one past 1 and bent its direction: review, 2026-11-19)
+        detailCode.push_back(instruction(kOpMov, static_cast<uint32_t>(1 + 2 + detailCoord.size())));
+        dst(detailCode, kOutput, options.detailReg, 0x7);
+        detailCode.insert(detailCode.end(), detailCoord.begin(), detailCoord.end());
+    }
     const size_t resourceAt = lastResourceDcl ? lastResourceDcl : globalFlagsEnd;
     const size_t outputAt = lastOutputDcl ? lastOutputDcl : tempsAt ? tempsAt : firstInstruction;
     std::vector<uint32_t> out(tokens, tokens + 2);
     for (size_t i = 2; i < length;) {
         if (i == resourceAt)
             out.insert(out.end(), resourceDcl.begin(), resourceDcl.end());
-        if (i == outputAt)
+        if (i == outputAt) {
             out.insert(out.end(), outputDcl.begin(), outputDcl.end());
-        if (i == firstInstruction)
+            out.insert(out.end(), normalDcl.begin(), normalDcl.end());
+        }
+        if (i == firstInstruction) {
             out.insert(out.end(), load.begin(), load.end());
+            out.insert(out.end(), normalCode.begin(), normalCode.end());
+        }
+        if (detailAt && i == detailAt)
+            out.insert(out.end(), detailCode.begin(), detailCode.end());
+        if (aoAfter && i == aoAfter) {  // mov o<n>.w, r<ao>.<component>
+            const uint32_t c = aoComp;
+            out.push_back(instruction(kOpMov, 5));
+            dst(out, kOutput, options.normalReg, 0x8);
+            src_temp(out, aoTemp, swizzle(static_cast<int>(c), static_cast<int>(c), static_cast<int>(c), static_cast<int>(c)));
+        }
         const uint32_t n = length_of(tokens + i, length - i);
         out.insert(out.end(), tokens + i, tokens + i + n);
         i += n;
@@ -1143,11 +2207,86 @@ SlotOutput add_slot_output(const uint8_t* data, size_t size, const SlotOutputOpt
         ++at;
     outputs.insert(outputs.begin() + static_cast<std::ptrdiff_t>(at),
                    Element{"SV_Target", options.reg, targetName, kComponentUint32, options.reg, 0x1, 0xe});
+    if (wantNormal) {
+        size_t nat = 0;
+        while (nat < outputs.size() && outputs[nat].reg < options.normalReg)
+            ++nat;
+        outputs.insert(outputs.begin() + static_cast<std::ptrdiff_t>(nat),
+                       Element{"SV_Target", options.normalReg, targetName, kComponentFloat32, options.normalReg, 0xf, 0x0});
+        r.normal = true;
+        r.ao = aoAfter != 0;
+        if (wantDetail) {
+            size_t dat = 0;
+            while (dat < outputs.size() && outputs[dat].reg < options.detailReg)
+                ++dat;
+            outputs.insert(outputs.begin() + static_cast<std::ptrdiff_t>(dat),
+                           Element{"SV_Target", options.detailReg, targetName, kComponentFloat32, options.detailReg, 0xf, 0x0});
+            r.detail = true;
+        }
+    }
     program->data.assign(reinterpret_cast<const uint8_t*>(out.data()),
                          reinterpret_cast<const uint8_t*>(out.data()) + out.size() * 4);
     signature->data = write_signature(outputs);
     r.bytecode = write_chunks(chunks);
     return r;
+}
+
+bool vertex_normal_rows(const uint8_t* data, size_t size, uint32_t first) {
+    std::vector<Chunk> chunks;
+    if (!read_chunks(data, size, chunks))
+        return false;
+    const Chunk* program = nullptr;
+    const Chunk* signature = nullptr;
+    for (const Chunk& c : chunks) {
+        if (c.fourcc == fourcc("SHDR") || c.fourcc == fourcc("SHEX"))
+            program = &c;
+        else if (c.fourcc == fourcc("OSGN"))
+            signature = &c;
+    }
+    std::vector<Element> outputs;
+    if (!program || !signature || program->data.size() < 8 || !read_signature(signature->data, outputs))
+        return false;
+    uint32_t rows[3] = {~0u, ~0u, ~0u};
+    for (const Element& el : outputs)
+        if (el.name == "TEXCOORD" && el.index >= first && el.index < first + 3)
+            rows[el.index - first] = el.reg;
+    if (rows[0] == ~0u || rows[1] == ~0u || rows[2] == ~0u)
+        return false;
+    const size_t words = program->data.size() / 4;
+    std::vector<uint32_t> t(words);
+    std::memcpy(t.data(), program->data.data(), words * 4);
+    if ((t[0] >> 16) != 1 || t[1] > words)  // a vertex shader
+        return false;
+    // Per row: the temp register whose component k (x, y, z for the rows) a `mov o<row>.z, r<T>.<k>` copies.
+    int temp[3] = {-1, -1, -1};
+    bool clash = false;
+    for (size_t i = 2; i < t[1];) {
+        const uint32_t n = length_of(&t[i], t[1] - i);
+        if (!n || i + n > t[1])
+            return false;
+        if (opcode_of(t[i]) == kOpMov && !(t[i] >> 31) && n >= 5) {
+            Operand d, s;
+            const size_t dl = read_operand(&t[i + 1], n - 1, d);
+            const size_t sl = dl ? read_operand(&t[i + 1 + dl], n - 1 - dl, s) : 0;
+            const uint32_t dtok = t[i + 1], stok = dl ? t[i + 1 + dl] : 0;
+            if (dl && sl && d.type == kOutput && d.index0Immediate && ((dtok >> 2) & 3) == 0) {
+                const uint32_t mask = (dtok >> 4) & 0xf;
+                for (int k = 0; k < 3; ++k) {
+                    if (d.index0 != rows[k] || !(mask & 0x4))
+                        continue;
+                    // The z of this row: from one temp's component k (the swizzle's z slot picks k, or select-1 k).
+                    const uint32_t mode = (stok >> 2) & 3;
+                    const uint32_t comp = mode == 1 ? (stok >> (4 + 2 * 2)) & 3 : mode == 2 ? (stok >> 4) & 3 : 9;
+                    if (s.type == kTemp && s.index0Immediate && comp == static_cast<uint32_t>(k))
+                        temp[k] = temp[k] < 0 || temp[k] == static_cast<int>(s.index0) ? static_cast<int>(s.index0) : -2;
+                    else
+                        clash = true;  // the row's z from anything else
+                }
+            }
+        }
+        i += n;
+    }
+    return !clash && temp[0] >= 0 && temp[0] == temp[1] && temp[1] == temp[2];
 }
 
 bool constant_buffer_static_rows(const uint8_t* data, size_t size, uint32_t slot, uint64_t (&rows)[64]) {
@@ -1180,6 +2319,53 @@ bool constant_buffer_static_rows(const uint8_t* data, size_t size, uint32_t slot
                     if (o.type == kConstantBuffer && o.dims == 2 && o.index0Immediate && o.index0 == slot &&
                         o.index1Representation == 0 && o.index1 < 4096)
                         rows[o.index1 / 64] |= 1ull << (o.index1 % 64);
+                    at += len;
+                }
+            }
+            i += n;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool constant_buffer_colour_rows(const uint8_t* data, size_t size, uint32_t slot, uint64_t (&rows)[64]) {
+    std::fill(std::begin(rows), std::end(rows), 0ull);
+    std::vector<Chunk> chunks;
+    if (!read_chunks(data, size, chunks))
+        return false;
+    for (const Chunk& c : chunks) {
+        if (c.fourcc != fourcc("SHDR") && c.fourcc != fourcc("SHEX"))
+            continue;
+        const size_t words = c.data.size() / 4;
+        if (words < 2)
+            return false;
+        std::vector<uint32_t> t(words);
+        std::memcpy(t.data(), c.data.data(), words * 4);
+        for (size_t i = 2; i < words;) {
+            const uint32_t n = length_of(&t[i], words - i);
+            if (!n || i + n > words)
+                return false;
+            const uint32_t op = opcode_of(t[i]);
+            if (!is_declaration(op)) {
+                const size_t first = operands_at(&t[i], n);
+                if (!first)
+                    return false;
+                for (size_t at = i + first; at < i + n;) {
+                    Operand o;
+                    const size_t len = read_operand(&t[at], i + n - at, o);
+                    if (!len)
+                        return false;
+                    const uint32_t token = t[at];
+                    if (o.type == kConstantBuffer && o.dims == 2 && o.index0Immediate && o.index0 == slot &&
+                        o.index1Representation == 0 && o.index1 < 4096 && (token & 3) == 2 && ((token >> 2) & 3) == 1) {
+                        const uint32_t s = (token >> 4) & 0xff;
+                        unsigned seen = 0;
+                        for (int k = 0; k < 4; ++k)
+                            seen |= 1u << ((s >> (2 * k)) & 3);
+                        if (((seen & 1) + ((seen >> 1) & 1) + ((seen >> 2) & 1) + ((seen >> 3) & 1)) >= 3)
+                            rows[o.index1 / 64] |= 1ull << (o.index1 % 64);
+                    }
                     at += len;
                 }
             }

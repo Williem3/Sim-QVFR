@@ -47,13 +47,11 @@ void settings_round_trip_checks() {
     s.color = OutlineColor::Magenta;
     s.feather = 17;
     s.corner = 12;
-    s.shape.corners = true;
-    for (int i = 0; i < kFocusCorners; ++i) {
-        s.shape.in[i] = 5 + i;
-        s.shape.vertical[i] = 20 - i;
-    }
+    s.shape = simqvfr::focus_shape_of({{-45, 30}, {0, 50}, {45, 30}, {40, -50}, {-40, -50}});
     s.offset.fixed = 3;
     s.offset.gaze = -2;
+    s.offset.fixedX = -4;
+    s.offset.gazeX = 5;
     s.gazeDeadzone = 22;
     s.menuYaw = -9;
     s.menuPitch = 5;
@@ -112,6 +110,8 @@ void settings_round_trip_checks() {
     s.hiddenGames = L"xplane";
     s.shownGames = L"lmu";
     s.gameColors[L"ace"] = 0x123456;
+    for (int i = 0; i < kDevSwitchCount; ++i)  // the Developer tab's switches, each on (an A/B at its own frames)
+        s.dev[i] = std::wstring(kDevSwitches[i].key) == L"lmu_car_vectors_ab" ? 300 : kDevSwitches[i].on;
     const std::wstring a = (dir / L"a.ini").wstring(), b = (dir / L"b.ini").wstring();
     check(save_settings(a, s), "round trip: a user's settings, none at its default, save");
     const auto keysA = ini_keys(a);
@@ -122,7 +122,8 @@ void settings_round_trip_checks() {
     check(read_text(a) == before, "round trip: saving what was loaded leaves the file byte for byte as it was");
     bool spotted = keysA.at(L"quad/gaze") == L"0" && keysA.at(L"experiment/focus_density") == L"155" &&
                    keysA.at(L"helmet/visor") == L"half" && keysA.at(L"cheeky/fg_release") == L"3" &&
-                   keysA.at(L"dlss_nr/max_gain") == L"200" && keysA.at(L"launcher/color_ace") == L"123456";
+                   keysA.at(L"dlss_nr/max_gain") == L"200" && keysA.at(L"launcher/color_ace") == L"123456" &&
+                   keysA.at(L"experiment/lmu_car_vectors_ab") == L"300" && keysA.at(L"experiment/views4_menu_scale") == L"100";
     check(spotted, "round trip: the values are the ones set (not defaults)");
 
     // A profile of them: saved, read back and applied to another ini, it holds the same keys.
@@ -136,6 +137,18 @@ void settings_round_trip_checks() {
     check(apply_profile(c.c_str(), q) && settings_profile(load_settings(c), L"Mine").keys == p.keys,
           "round trip: applied to fresh settings, a profile gives back the same picture");
 
+    // The Developer tab's switches are in no profile, and [launcher] developer is the user's: a save never writes it.
+    check(std::none_of(p.keys.begin(), p.keys.end(),
+                       [](const ProfileKey& k) {
+                           return std::any_of(std::begin(kDevSwitches), std::end(kDevSwitches),
+                                              [&](const DevSwitch& d) { return k.key == d.key; });
+                       }) &&
+              !keysA.count(L"launcher/developer"),
+          "round trip: the Developer tab's switches stay out of profiles; [launcher] developer isn't written");
+    WritePrivateProfileStringW(L"launcher", L"developer", L"1", a.c_str());
+    check(load_settings(a).developer && restored_defaults(load_settings(a)).developer &&
+              restored_defaults(load_settings(a)).dev == DevValues{},
+          "round trip: [launcher] developer=1 shows the tab, kept by Restore Defaults, which turns its switches off");
     // The theme button's key: one for every game, kept by a save.
     WritePrivateProfileStringW(L"launcher", L"ui_theme", L"dark", a.c_str());
     save_settings(a, load_settings(a));
@@ -161,7 +174,7 @@ int SIM_QVFR_TEST_MAIN() {
         write_file(ini, "; comment kept\r\n[experiment]\r\nmode=views4\r\ndred=1\r\nfocus_percent=31\r\neye_scale=40\r\n"
                         "[quad]\r\nfeather_percent=20\r\ndebug_border=0\r\ndebug_border_color=magenta\r\ngaze=1\r\n");
         const Settings shipped = load_settings(ini);
-        check(shipped.mode == RenderMode::Qvfr && shipped.outer == 40 && shipped.width == 31 && shipped.height == 31 &&
+        check(shipped.outer == 40 && shipped.width == 31 && shipped.height == 31 &&
                   shipped.inner == 129 && shipped.feather == 20 && shipped.eyeTracking && !shipped.outline &&
                   shipped.color == OutlineColor::Magenta,
               "settings: the shipped ini reads as QVFR outer 40%, 31% x 31%, inner 129% (from eye_scale)");
@@ -194,22 +207,46 @@ int SIM_QVFR_TEST_MAIN() {
                   iniText.find("gaze_offset_y=3") != std::string::npos,
               "settings: both vertical offsets are written (negative too) and read back");
         {
-            // The focus shape: a box by default (the shipped ini has no shape keys); corners round-trip.
+            Settings across = reread;
+            across.offset.fixedX = -7;
+            across.offset.gazeX = 4;
+            save_live_settings(ini, across);
+            std::string acrossText;
+            read_file(ini, acrossText);
+            const Settings back = load_settings(ini);
+            check(back.offset.fixedX == -7 && back.offset.gazeX == 4 && back.offset.fixed == -6 &&
+                      acrossText.find("fixed_offset_x=-7") != std::string::npos &&
+                      acrossText.find("gaze_offset_x=4") != std::string::npos,
+                  "settings: both horizontal offsets are written live and read back");
+            save_settings(ini, reread);
+        }
+        {
+            // The focus shape: a box by default (the shipped ini has no shape keys); a custom outline round-trips.
             Settings f = reread;
-            check(!f.shape.corners && f.shape == simqvfr::FocusShape{}, "settings: the focus shape is a box by default");
-            f.shape.corners = true;
-            f.shape.in[static_cast<int>(simqvfr::FocusCorner::TopLeft)] = 25;
-            f.shape.in[static_cast<int>(simqvfr::FocusCorner::TopRight)] = 25;
-            f.shape.vertical[static_cast<int>(simqvfr::FocusCorner::BottomLeft)] = 60;  // clamps to kFocusCornerMax
+            check(!f.shape.custom && f.shape == simqvfr::FocusShape{}, "settings: the focus shape is a box by default");
+            f.shape = simqvfr::focus_shape_of({{-25, 50}, {25, 50}, {50, -50}, {-50, -50}, {-60, 0}});  // clamps to -50
             save_live_settings(ini, f);
             std::string shapeText;
             read_file(ini, shapeText);
             const Settings shape = load_settings(ini);
-            check(shape.shape.corners && shape.shape.in[0] == 25 && shape.shape.in[1] == 25 &&
-                      shape.shape.vertical[static_cast<int>(simqvfr::FocusCorner::BottomLeft)] == simqvfr::kFocusCornerMax &&
-                      shapeText.find("focus_shape=corners") != std::string::npos &&
-                      shapeText.find("shape_top_left_in=25") != std::string::npos,
-                  "settings: the corner shape is written live and read back, its insets clamped");
+            check(shape.shape.custom && shape.shape.count == 5 && shape.shape.points[0] == simqvfr::FocusPoint{-25, 50} &&
+                      shape.shape.points[4] == simqvfr::FocusPoint{-50, 0} &&
+                      shapeText.find("focus_shape=points") != std::string::npos &&
+                      shapeText.find("shape_points=-25,50 25,50 50,-50 -50,-50 -50,0") != std::string::npos,
+                  "settings: the custom shape is written live and read back, its points clamped to the box");
+            // An ini from before the outline (focus_shape=corners and the corners' insets) reads as their four points.
+            save_settings(ini, reread);
+            WritePrivateProfileStringW(L"quad", L"focus_shape", L"corners", ini.c_str());
+            WritePrivateProfileStringW(L"quad", L"shape_points", nullptr, ini.c_str());
+            WritePrivateProfileStringW(L"quad", L"shape_top_left_in", L"30", ini.c_str());
+            WritePrivateProfileStringW(L"quad", L"shape_bottom_right_up", L"10", ini.c_str());
+            const Settings legacy = load_settings(ini);
+            check(legacy.shape.custom && legacy.shape.count == 4 && legacy.shape.points[0] == simqvfr::FocusPoint{-20, 50} &&
+                      legacy.shape.points[1] == simqvfr::FocusPoint{50, 50} &&
+                      legacy.shape.points[2] == simqvfr::FocusPoint{50, -40},
+                  "settings: the old corner shape reads as its four points");
+            WritePrivateProfileStringW(L"quad", L"shape_top_left_in", nullptr, ini.c_str());
+            WritePrivateProfileStringW(L"quad", L"shape_bottom_right_up", nullptr, ini.c_str());
             save_settings(ini, reread);
         }
         {
@@ -230,13 +267,12 @@ int SIM_QVFR_TEST_MAIN() {
             check(!off.cpuProfile && !off.baselineNext, "settings: and both turn off again");
         }
 
-        s.mode = RenderMode::TwoLoop;
-        save_settings(ini, s);
-        const Settings loop = load_settings(ini);
+        // Two-Loop is gone: an ini still set to it reads as QVFR, and is saved back as views4.
+        WritePrivateProfileStringW(L"experiment", L"mode", L"quad", ini.c_str());
+        save_settings(ini, load_settings(ini));
         read_file(ini, iniText);
-        check(loop.mode == RenderMode::TwoLoop && loop.outer == 30 && iniText.find("mode=quad") != std::string::npos &&
-                  iniText.find("eye_scale=30") != std::string::npos,
-              "settings: Two-loop writes mode=quad with the outer resolution as eye_scale");
+        check(iniText.find("mode=views4") != std::string::npos && iniText.find("mode=quad") == std::string::npos,
+              "settings: an ini set to Two-loop (removed) reads as QVFR, saved as views4");
 
         Settings big;
         big.outer = 200;
@@ -318,7 +354,6 @@ int SIM_QVFR_TEST_MAIN() {
                   Settings{}.menuWidth == layerMenu.width,
               "settings: the launcher's default menu place is the layer's");
         Settings cropSave = load_settings(ini);
-        cropSave.mode = RenderMode::Qvfr;
         cropSave.crop = true;
         cropSave.cropTop = 30;
         cropSave.cropBottom = 55;  // above kCropRange: clamped on its own
@@ -357,6 +392,14 @@ int SIM_QVFR_TEST_MAIN() {
                 check(restored_defaults(sharp).sharpen == 0, "settings: Restore Defaults turns sharpening off");
             }
             detail.sharpen = 0;
+            save_settings(ini, detail);
+            check(detail.textureMatch == 100, "settings: periphery texture match defaults to 100%");
+            detail.textureMatch = 30;
+            save_live_settings(ini, detail);
+            check(load_settings(ini).textureMatch == 30 && ini_int(ini, L"quad", L"periphery_texture_match") == 30,
+                  "settings: periphery texture match round-trips, live ([quad] periphery_texture_match)");
+            check(per_game_key(L"quad", L"periphery_texture_match"), "settings: periphery_texture_match is a per-game key");
+            detail.textureMatch = 100;
             save_settings(ini, detail);
             check(!detail.grade.on, "settings: colour correction defaults to off");
             detail.grade = {true, -5, 10, -20, 40};
@@ -409,6 +452,13 @@ int SIM_QVFR_TEST_MAIN() {
         const RuntimeInfo rt = load_runtime_info(runtimeIni);
         check(rt.known() && rt.width == 2584 && rt.height == 2160 && rt.maxWidth == 8192 && rt.eyeTracker == EyeTracker::Missing,
               "runtime report: recommended size, maximum and a missing eye tracker");
+        check(rt.sessionFocus == -1, "runtime report: input focus not known without session_focus");
+        write_file(runtimeIni, "[runtime]\r\nrecommended_width=2584\r\nrecommended_height=2160\r\nsession_focus=\r\n");
+        check(load_runtime_info(runtimeIni).sessionFocus == -1, "runtime report: an empty session_focus is not known (not 0)");
+        write_file(runtimeIni, "[runtime]\r\nrecommended_width=2584\r\nrecommended_height=2160\r\nsession_focus=0\r\n");
+        check(load_runtime_info(runtimeIni).sessionFocus == 0, "runtime report: a session that never got input focus");
+        write_file(runtimeIni, "[runtime]\r\nrecommended_width=2584\r\nrecommended_height=2160\r\nsession_focus=1\r\n");
+        check(load_runtime_info(runtimeIni).sessionFocus == 1, "runtime report: a session with input focus");
         const Readouts r = readouts(Settings{}, rt);
         check(r.centerPpd == 0, "readouts: no Center PPD before the layer reports it");
         RuntimeInfo withPpd = rt;
@@ -467,9 +517,6 @@ int SIM_QVFR_TEST_MAIN() {
                   summaryText.find(L"VRAM: 12.2 GB of 12.7 GB") != std::wstring::npos &&
                   summaryText.find(L"frame generation off") != std::wstring::npos,
               "session: the summary has the frame times, threads, VRAM and frame generation");
-        Settings twoLoop;
-        twoLoop.mode = RenderMode::TwoLoop;
-        check(vram_estimate(twoLoop, r, withVram).mb == 0, "vram estimate: QVFR only");
         Settings wide;
         wide.outer = 100;
         wide.inner = 200;
@@ -487,6 +534,39 @@ int SIM_QVFR_TEST_MAIN() {
                                              static_cast<double>(w.focus.width) * w.focus.height)) < 1 &&
                   w.saved < 0,
               "readouts: views shrink with the clamped eye; more pixels than the runtime shows as negative saved");
+        // A Varjo XR-4 (2026-11-19 report): the maximum is the native width, 4148. ACE's double-wide target halves it, so
+        // a 30% periphery and a 20% box at 100% fill it exactly and anything more is too large; LMU offers each view as an
+        // image of its own (the focus view beside its eye), so the same settings leave room up to about a 50% periphery.
+        {
+            RuntimeInfo varjo = rt;
+            varjo.width = 4148;
+            varjo.height = 3556;
+            varjo.maxWidth = varjo.maxHeight = 4148;
+            Settings at;
+            at.outer = 30;
+            at.inner = 100;
+            at.width = at.height = 20;
+            at.crop = false;
+            Settings more = at;
+            more.outer = 40;
+            Settings nearHalf = at;
+            nearHalf.outer = 49;
+            Settings over = at;
+            over.outer = 60;
+            using games::QvfrImage;
+            check(!readouts(at, varjo, false).overRuntimeLimit && readouts(more, varjo, false).overRuntimeLimit,
+                  "readouts: Varjo, ACE's double-wide target: 30% + 20% fits, 40% is too large");
+            check(!readouts(at, varjo, true, QvfrImage::SeparateViews, true).overRuntimeLimit &&
+                      !readouts(more, varjo, true, QvfrImage::SeparateViews, true).overRuntimeLimit &&
+                      !readouts(nearHalf, varjo, true, QvfrImage::SeparateViews, true).overRuntimeLimit &&
+                      readouts(over, varjo, true, QvfrImage::SeparateViews, true).overRuntimeLimit,
+                  "readouts: Varjo, LMU's separate views with the focus beside the eye: 30-49% fit, 60% is too large");
+            Settings tall = at;
+            tall.outer = 100;
+            check(readouts(tall, varjo, false, QvfrImage::EyeColumns).overRuntimeLimit &&
+                      !readouts(at, varjo, false, QvfrImage::EyeColumns).overRuntimeLimit,
+                  "readouts: ACC's eye columns: the wider view against half the maximum");
+        }
         // FOV crop: the outer views keep their density over the kept share; the focus views are unchanged.
         Settings cropped;
         cropped.crop = true;
@@ -500,19 +580,12 @@ int SIM_QVFR_TEST_MAIN() {
         cropOff.crop = false;
         check(readouts(cropOff, rt).outer.width == 1292 && crop_key(cropOff) == L"0,0,0,0" && crop_key(cropped) == L"15,5,10,0",
               "readouts: a crop that is off changes nothing");
-        Settings loopDefaults;
-        loopDefaults.mode = RenderMode::TwoLoop;
-        const Readouts l = readouts(loopDefaults, rt);
-        check(l.focus.width == 1292 && l.target.width == 2584 && std::abs(l.pixels - 4.0 * 1292 * 1080) < 1 &&
-                  std::abs(l.focusDensity - 50.0 / 35) < 1e-9,
-              "readouts: Two-loop renders two outer-size frames; focus density = outer / width");
 
         // The focus mask: in a game that masks its focus views (GameFeatures::focusMask), the pixels it skips outside
         // the focus shape leave the count; nothing for the plain box, the mask off or another game.
         {
             Settings trap;
-            trap.shape.corners = true;
-            trap.shape.in[0] = trap.shape.in[1] = 30;  // the top corners 30% in: a trapezoid
+            trap.shape = simqvfr::focus_shape_of({{-20, 50}, {20, 50}, {50, -50}, {-50, -50}});  // the top corners 30% in
             const Readouts other = readouts(trap, rt, false), lmu = readouts(trap, rt, true);
             const double share = focus_mask_share(focus_area_of(trap.shape, 0), static_cast<unsigned>(lmu.focus.width),
                                                   static_cast<unsigned>(lmu.focus.height), 16);
@@ -532,9 +605,6 @@ int SIM_QVFR_TEST_MAIN() {
             check(readouts(Settings{}, rt, true).focusMasked == 0 && readouts(maskOff, rt, true).focusMasked == 0 &&
                       round.focusMasked > 0.1 && round.focusMasked < share && round.pixels < r.pixels,
                   "readouts: the plain box or focus_mask=0 mask nothing; full rounding masks less than the trapezoid");
-            Settings loopTrap = trap;
-            loopTrap.mode = RenderMode::TwoLoop;
-            check(readouts(loopTrap, rt, true).focusMasked == 0, "readouts: Two-loop has no focus views to mask");
         }
 
         // Live settings: only the reloadable keys go to the running game's ini, and only while that
@@ -553,19 +623,13 @@ int SIM_QVFR_TEST_MAIN() {
                   iniText.find("focus_density=100") != std::string::npos && iniText.find("eye_scale") == std::string::npos &&
                   iniText.find("mode=views4") != std::string::npos,
               "live: QVFR sends foveation and resolution, never the method or eye_scale");
-        write_file(liveIni, "[experiment]\r\nmode=quad\r\neye_scale=50\r\n");
-        changedLive.mode = RenderMode::TwoLoop;
-        save_live_settings(liveIni, changedLive);
-        read_file(liveIni, iniText);
-        check(iniText.find("periphery_scale") == std::string::npos && iniText.find("eye_scale=50") != std::string::npos,
-              "live: Two-loop sends no resolution");
 
-        // Live resolution fits the launch: QVFR up to its launch sizes, Two-loop only unchanged.
+        // Live resolution fits the launch: up to its launch sizes.
         write_file(runtimeIni, "[runtime]\r\nlaunch_mode=views4\r\nlaunch_outer=50\r\nlaunch_focus_width=39\r\n"
                                "launch_focus_height=39\r\n");
         const LaunchSizes qvfrLaunch = load_launch_sizes(runtimeIni);
         Settings lower = Settings{};  // outer 50, inner 100 x 35%: inside the launch's 39%
-        check(qvfrLaunch.known && qvfrLaunch.mode == RenderMode::Qvfr && fits_launch(lower, qvfrLaunch),
+        check(qvfrLaunch.known && fits_launch(lower, qvfrLaunch),
               "live fit: the launch settings fit");
         lower.outer = 30;
         lower.inner = 80;
@@ -577,17 +641,10 @@ int SIM_QVFR_TEST_MAIN() {
         wider.width = 50;  // the same density over a larger box needs more pixels
         Settings sharper = Settings{};
         sharper.outer = 60;
-        Settings loopMode = Settings{};
-        loopMode.mode = RenderMode::TwoLoop;
-        check(!fits_launch(higher, qvfrLaunch) && !fits_launch(wider, qvfrLaunch) && !fits_launch(sharper, qvfrLaunch) &&
-                  !fits_launch(loopMode, qvfrLaunch),
-              "live fit: more density, a larger box at the same density, more periphery or another method do not");
-        write_file(runtimeIni, "[runtime]\r\nlaunch_mode=quad\r\nlaunch_outer=50\r\n");
-        const LaunchSizes loopLaunch = load_launch_sizes(runtimeIni);
-        Settings loopLower = loopMode;
-        loopLower.outer = 40;
-        check(fits_launch(loopMode, loopLaunch) && !fits_launch(loopLower, loopLaunch) && !load_launch_sizes(liveIni).known,
-              "live fit: Two-loop resolution is fixed; no launch report, no fit");
+        check(!fits_launch(higher, qvfrLaunch) && !fits_launch(wider, qvfrLaunch) && !fits_launch(sharper, qvfrLaunch),
+              "live fit: more density, a larger box at the same density or more periphery do not");
+        check(!load_launch_sizes(liveIni).known && !fits_launch(Settings{}, load_launch_sizes(liveIni)),
+              "live fit: no launch report, no fit");
         write_file(runtimeIni, "[runtime]\r\nlive_ini=" + narrow(liveIni) + "\r\nlive_pid=" +
                                    std::to_string(GetCurrentProcessId()) + "\r\n");
         check(running_live_ini(runtimeIni).empty(), "live: a live_pid that is not ACE is ignored");

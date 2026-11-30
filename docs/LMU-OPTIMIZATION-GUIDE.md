@@ -94,6 +94,15 @@ height times density. A small area can take a high density cheaply.
 - **Fixed focus:** larger (35-42% wide, 30-38% tall), as your eyes leave the centre.
 - **Feather** (how the sharp area blends into the periphery) and **Corner radius** cost nothing: raise them to hide
   the edge instead of making the area bigger.
+- **Road focus** (off by default, fixed foveation only) renders the sharp area in full detail only along the road
+  ahead, 10 m either side of it by default (**Road width**, 5 to 20 m: wider keeps the run-off and barriers sharp but
+  saves less) and 3.5 m above it by default (**Road height**, 2 to 8 m), following its hills and bends, widening
+  with distance so bends far ahead stay sharp (**Road widening**, 10 to 25 degrees either side, 15 by default: lower
+  saves more but a far bend can go soft), and in your
+  own car (the wheel, dash, displays and mirrors inside the sharp area); the trees, grandstands, hills and sky beside
+  and above the road come from the periphery. It saves the most with a large focus area, so with it on a larger area
+  costs less than before. It's off while the focus follows your eyes. Turn it off if something beside the road looks
+  softer than you want.
 
 ### 3.3 Focus density (Picture tab, Resolution)
 
@@ -138,6 +147,26 @@ LMU's render scale lowers the focus area too.
 
 Shadows, reflections, post-processing and MSAA in LMU's own menus all cost GPU time as they do without Sim-QVFR.
 Change them in LMU as you normally would. With Sim-QVFR's DLSS on, keep MSAA off (3.4).
+
+You can also change them outside the headset: the launcher's **Game** tab has an **In-game settings** page for LMU
+(post effects, MSAA, circuit, car and opponent detail, shadows, reflections, the mirrors and their draw distance, and an Advanced performance card with LMU's automatic detail drop,
+opponents' cockpits and the interface refresh rate). It edits LMU's own
+files while LMU is closed and applies at LMU's next start. Only the settings you change are rewritten, and a copy of
+each file is kept first, so **Put back the originals** undoes everything.
+
+### 3.8 Game Lighting Enhancement (Picture tab)
+
+**Game Lighting Enhancement** (experimental, off by default; called Night cars before) relights the other cars at
+night. It costs GPU time only while it is on: about 1 ms with everything on at High in a quiet scene, 2 to 3.7 ms in
+race traffic. To keep it cheaper:
+
+- **Quality Low** takes a quarter to a third less than High and looks a little grainier.
+- **Shadows on the ground** and **Floodlight shadows** are its two dearest switches (about 0.2 to 0.55 ms each);
+  **Lacquer reflections**, **Paint detail**, **Headlight highlights** and **Night vision color** cost 0.15 ms or less.
+- **Fill light**, **Ambient occlusion**, **Highlights** and **Paint gloss** cost the same at any value.
+
+The switch itself starts at the next launch; everything else changes while you drive. Hover each setting's ⓘ in the
+launcher for its measured cost.
 
 ---
 
@@ -198,13 +227,14 @@ short stutter, unless the table says otherwise. Costs are from an RTX 5070 Ti; s
 | **Periphery preset** | K, F | K is steadier; F flickers a little more on edges. | **F costs about half** of K. Fine with eye tracking; keep K with a fixed focus. |
 | **Texture sharpening** | Off, Focus only, Focus and periphery | Samples textures a little sharper where DLSS works. The gain is small, most in the periphery. | Almost nothing. Turned on from Off, it starts at the next launch. If fine patterns shimmer, go a step lower. |
 | **Other cars' motion** | On / Off | Keeps passing cars clean under DLSS. | About **0.5 ms CPU + 0.2-0.5 ms GPU** in a full field. Next launch. |
+| **Light glow** | Off, Low, High, Bright lights | At night DLSS smooths very bright lights (headlights, floodlights) away and the game's bloom fades. Light glow keeps their glow at night. It works only in the dark: in daylight it does nothing, and the picture is as with Off. Lights a pixel or more across get their glow back; the tiniest distant points mostly don't. Experimental. Low and High: DLSS only (not FSR). **Bright lights** (experimental, DLSS or FSR) puts the lights' brightest pixels as the game drew them back over the upscaled picture instead, so even the tiniest distant streetlights keep their glow; distant lights may flicker. | None (Bright lights: a little GPU time). Changes without a stutter. |
 | **DLSS-NR** | On / Off (own card) | NVIDIA's neural rendering: reworks lighting and materials. Experimental. Needs your own `nvngx_dlssnr.dll`. | **Heavy:** about 2 ms of GPU time and 130 MB of video memory per million pixels it works on, per view. **Periphery too** adds at least 2 ms per eye. |
 
 **Cheapest DLSS that still looks good:** DLSS on, LMU's MSAA off, **Focus views: Quality**, **Periphery preset: F**
 (with eye tracking), **Focus preset: Default**, **Other cars' motion** on unless you're CPU-limited.
 
 **Best-looking DLSS:** DLSS on, LMU's MSAA off, **Focus views: DLAA**, **Periphery preset: K**, **Texture sharpening:
-Focus and periphery**, **Other cars' motion** on.
+Focus and periphery**, **Other cars' motion** on, and at night **Light glow: High**.
 
 ---
 
@@ -219,6 +249,7 @@ Use these freely to make the picture look better:
 | **Sharpening** | Picture tab, Resolution | A little GPU time. Crisper edges in the focus area; too much makes it shimmer. |
 | **Show a helmet** | Picture tab, View & helmet | Nothing for the game; the headset composites one extra layer. |
 | **Show focus outline** | Picture tab, Foveation | None, but turn it off to drive. |
+| **Light glow** | Picture tab, DLSS | None. Night lights keep their glow under DLSS (section 5). |
 
 ---
 
@@ -253,6 +284,7 @@ and the session; use them to compare settings, not as promises.
 | Periphery resolution | In line with its pixels: the biggest saving | None | Live when lowered |
 | Focus density × focus size | In line with the focus area's pixels | None | Live when lowered |
 | Crop the view | In line with the pixels cut (saving) | None | Live |
+| Road focus (fixed foveation) | A saving, larger with a larger focus area | Small | Live |
 | DLSS on (four views, DLAA, preset K) | About +2 ms | Small | Live |
 | LMU's MSAA off with DLSS on | About −1.5 ms against 8x MSAA | — | LMU's settings |
 | DLSS Focus views below DLAA | Less, the lower the mode | None | Live |
@@ -260,9 +292,12 @@ and the session; use them to compare settings, not as promises.
 | DLSS Periphery preset F | About half of K | None | Live |
 | Texture sharpening | Almost nothing | About 0.03 ms | Live (from Off: next launch) |
 | Other cars' motion | +0.2 to 0.5 ms in a full field | About +0.5 ms | Next launch |
+| Light glow | None | None | Live |
 | DLSS-NR | About +2 ms per million pixels, per view | Small | Live |
 | Sim-QVFR's multi-view (SMVR) instead of NVIDIA's (MVR) | About +0.4 ms | About +0.1 ms | Automatic |
 | Sharpening | A little | None | Live |
+| Game Lighting Enhancement (everything on, High) | About 1 ms, 2 to 3.7 ms in race traffic | About 0.4 to 0.9 ms | Next launch (its values live) |
+| Game Lighting Enhancement Quality Low | A quarter to a third less than High | — | Live |
 | Performance overlay | — | A little while it shows | Live |
 | Run with anti-cheat | — | Up to about 2.5-3 times LMU's CPU time (one tester) | Next launch |
 

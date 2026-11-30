@@ -19,7 +19,7 @@ set(SIM_QVFR_PCH <algorithm> <atomic> <cmath> <cstdint> <cstdio> <cstring> <file
   <windows.h>)
 
 # The release this code is headed for: the About pane names it, and package.ps1 uses it when -Version is left out.
-set(SIM_QVFR_RELEASE "1.2.2-beta")
+set(SIM_QVFR_RELEASE "1.2.4-beta")
 set(SIM_QVFR_VERSION "dev" CACHE STRING "Version shown by the launcher (package.ps1 sets it)")
 # A development build (version "dev") or a release: diagnostic hotkeys and switches exist in development builds only
 # (src/dev_build.h).
@@ -124,18 +124,18 @@ endif()
 # Every source the layer shares with its tests except the layer itself (sim_qvfr_layer below), compiled once.
 # A test links this and takes only the objects it references.
 add_library(sim_qvfr_core STATIC
-  src/games/games.cpp src/games/multi_view.cpp src/log.cpp src/layer_chain.cpp
+  src/games/games.cpp src/games/multi_view.cpp src/games/qvfr_off.cpp src/log.cpp src/layer_chain.cpp
   src/probe/probe.cpp src/probe/hang_watch.cpp src/probe/aftermath.cpp
-  src/probe/d3d11_capture.cpp src/probe/d3d12_trace.cpp src/probe/dred.cpp src/probe/pass_census.cpp src/probe/focus_ngx.cpp src/probe/pix_capture.cpp src/probe/gpu_frame_timer.cpp src/probe/d3d11_compose_timer.cpp src/probe/gpu_load.cpp src/probe/cpu_load.cpp src/probe/cpu_placement.cpp src/probe/cpu_isolation.cpp src/probe/cpu_profile.cpp src/probe/vram_census.cpp src/probe/run_exit.cpp
+  src/probe/d3d11_capture.cpp src/probe/d3d12_trace.cpp src/probe/dred.cpp src/probe/pass_census.cpp src/probe/focus_ngx.cpp src/probe/pix_capture.cpp src/probe/cpp_exceptions.cpp src/probe/gpu_frame_timer.cpp src/probe/d3d11_compose_timer.cpp src/probe/gpu_load.cpp src/probe/cpu_load.cpp src/probe/cpu_placement.cpp src/probe/cpu_isolation.cpp src/probe/cpu_profile.cpp src/probe/vram_census.cpp src/probe/run_exit.cpp
   src/probe/d3d12_vtable_index.c
-  src/games/ace/double_render.cpp src/games/ace/views3.cpp src/games/ace/views4.cpp src/games/ace/replay_probe.cpp src/games/ace/replay_focus.cpp src/games/ace/replay_lighting.cpp src/games/ace/replay_transparents.cpp src/games/ace/replay_post.cpp src/games/ace/replay_eye_live.cpp src/games/ace/replay_samples.cpp src/games/ace/replay_cull.cpp src/games/ace/batch_watch.cpp src/games/ace/dlss_extent.cpp src/games/ace/stereo_flag.cpp src/games/ace/adapter.cpp src/games/acc/adapter.cpp src/games/acc/views.cpp src/games/acc/view_share.cpp src/games/acc/mesh_passes.cpp src/games/acc/gates.cpp src/games/acc/fixation.cpp src/games/xplane/adapter.cpp src/games/xplane/four_views.cpp src/games/xplane/four_views_shaders.cpp src/games/xplane/four_views_frame.cpp src/games/xplane/focus_projection.cpp src/games/xplane/spirv_patch.cpp src/games/xplane/spirv_module.cpp src/games/xplane/spirv_patch_eyes.cpp src/games/xplane/spirv_patch_focus.cpp src/games/xplane/spirv_patch_rays.cpp src/games/xplane/spirv_patch_view_rects.cpp src/games/xplane/spirv_patch_diag.cpp src/games/lmu/adapter.cpp src/games/lmu/view_probe.cpp src/games/lmu/qvfr_frame.cpp src/games/lmu/pass_costs.cpp src/games/lmu/native_menus.cpp src/games/lmu/mvr_probe.cpp src/games/lmu/mvr_pass.cpp src/games/lmu/mvr_pass_trace.cpp src/games/lmu/mvr_pass_census.cpp src/games/lmu/mvr_pass_samples.cpp src/games/lmu/focus_post.cpp src/games/lmu/dlss_inputs.cpp src/games/lmu/car_motion.cpp src/games/scssoftware/adapter.cpp src/games/scssoftware/pass_probe.cpp src/games/scssoftware/corner.cpp src/games/scssoftware/corner_math.cpp src/games/scssoftware/corner_mirrors.cpp src/games/scssoftware/corner_eye_order.cpp src/games/scssoftware/corner_focus.cpp src/games/scssoftware/corner_present.cpp src/games/scssoftware/corner_burst.cpp src/games/scssoftware/corner_diag.cpp src/games/scssoftware/corner_mirror_diag.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/engine/code_patch.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp
-  src/quad/compositor.cpp src/quad/helmet_pieces.cpp src/quad/d3d11_compositor.cpp src/quad/d3d11_view_resample.cpp src/quad/d3d11_depth_probe.cpp src/quad/focus_outline.cpp src/quad/settings_menu.cpp src/quad/menu_panel.cpp
-  src/quad/osd.cpp src/quad/osd_panel.cpp src/quad/qvfr_optimizer.cpp src/cheeky/cheeky_host.cpp
+  src/games/ace/replay_probe.cpp src/games/ace/replay_focus.cpp src/games/ace/replay_lighting.cpp src/games/ace/replay_transparents.cpp src/games/ace/replay_post.cpp src/games/ace/replay_eye_live.cpp src/games/ace/replay_fixation.cpp src/games/ace/replay_samples.cpp src/games/ace/replay_cull.cpp src/games/ace/stereo_flag.cpp src/games/ace/fingerprint.cpp src/games/ace/adapter.cpp src/games/acc/adapter.cpp src/games/xplane/adapter.cpp src/games/xplane/four_views.cpp src/games/xplane/four_views_shaders.cpp src/games/xplane/four_views_frame.cpp src/games/xplane/focus_projection.cpp src/games/xplane/spirv_patch.cpp src/games/xplane/spirv_module.cpp src/games/xplane/spirv_patch_eyes.cpp src/games/xplane/spirv_patch_focus.cpp src/games/xplane/spirv_patch_rays.cpp src/games/xplane/spirv_patch_view_rects.cpp src/games/xplane/spirv_patch_diag.cpp src/games/lmu/adapter.cpp src/games/rf2/adapter.cpp src/games/lmu/qvfr_frame.cpp src/games/lmu/pass_costs.cpp src/games/lmu/native_menus.cpp src/games/lmu/mvr_probe.cpp src/games/lmu/mvr_pass.cpp src/games/lmu/mvr_pass_trace.cpp src/games/lmu/mvr_pass_census.cpp src/games/lmu/mvr_pass_samples.cpp src/games/lmu/focus_post.cpp src/games/lmu/dlss_inputs.cpp src/games/lmu/fixation.cpp src/games/lmu/car_motion.cpp src/games/lmu/car_light.cpp src/games/scssoftware/adapter.cpp src/games/scssoftware/pass_probe.cpp src/games/scssoftware/corner.cpp src/games/scssoftware/corner_math.cpp src/games/scssoftware/corner_mirrors.cpp src/games/scssoftware/corner_eye_order.cpp src/games/scssoftware/corner_focus.cpp src/games/scssoftware/corner_present.cpp src/games/scssoftware/corner_burst.cpp src/games/scssoftware/corner_diag.cpp src/games/scssoftware/corner_mirror_diag.cpp src/games/scssoftware/corner_anomaly.cpp src/games/scssoftware/fixation.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/engine/code_patch.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/games/acc/api_focus.cpp src/games/acc/focus_dlaa.cpp src/games/acc/periphery_dlaa.cpp src/engine/d3d11_section_timer.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp
+  src/quad/compositor.cpp src/quad/helmet_pieces.cpp src/quad/d3d11_compositor.cpp src/quad/d3d11_view_resample.cpp src/quad/d3d11_depth_probe.cpp src/quad/d3d11_fixation.cpp src/quad/focus_outline.cpp src/quad/settings_menu.cpp src/quad/menu_panel.cpp
+  src/quad/osd.cpp src/quad/osd_panel.cpp src/quad/showcase.cpp src/quad/qvfr_optimizer.cpp src/cheeky/cheeky_host.cpp
   src/input/hotkeys.cpp src/profile/profiles.cpp src/input/pad_input.cpp)
 target_include_directories(sim_qvfr_core PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(sim_qvfr_core PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(sim_qvfr_core PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(sim_qvfr_core PUBLIC minhook bcrypt d3d12 dxgi d3dcompiler windowscodecs ole32 pdh dinput8 dxguid)
+target_link_libraries(sim_qvfr_core PUBLIC minhook bcrypt d3d12 dxgi d3dcompiler windowscodecs ole32 shell32 pdh dinput8 dxguid)
 target_precompile_headers(sim_qvfr_core PRIVATE ${SIM_QVFR_PCH})
 if(SIM_QVFR_AFTERMATH)
   set_property(SOURCE src/probe/aftermath.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${AFTERMATH_SDK_DIR}/include")
@@ -157,14 +157,15 @@ endif()
 set_source_files_properties(src/probe/d3d12_vtable_index.c src/engine/d3d11_vtables.cpp
   PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 
-# The layer (src/xr_layer.cpp and src/layer/), for the DLL and for two_loops_test and quad_flow_test. An OBJECT
-# library, not a static one: every object is linked in, including xr_layer.cpp's exported
-# xrNegotiateLoaderApiLayerInterface, which nothing in the DLL references.
+# The layer (src/xr_layer.cpp and src/layer/), for the DLL and for the tests that link it (layer_hooks_test,
+# quad_flow_test and others). An OBJECT library, not a static one: every object is linked in, including xr_layer.cpp's
+# exported xrNegotiateLoaderApiLayerInterface, which nothing in the DLL references.
 add_library(sim_qvfr_layer OBJECT src/xr_layer.cpp src/layer/globals.cpp src/layer/config.cpp
   src/layer/gaze_actions.cpp src/layer/gaze.cpp src/layer/quad_state.cpp src/layer/reports.cpp src/layer/session.cpp
-  src/layer/helmet_layer.cpp src/layer/views4.cpp src/layer/views4_d3d11.cpp src/layer/two_loops.cpp src/layer/views.cpp src/layer/live_ini.cpp
+  src/layer/helmet_layer.cpp src/layer/views4.cpp src/layer/views4_d3d11.cpp src/layer/captures.cpp src/layer/visibility_mask.cpp
+  src/layer/views.cpp src/layer/live_ini.cpp
   src/layer/hotkey_watch.cpp src/layer/menu.cpp src/layer/overlay.cpp src/layer/optimizer.cpp src/layer/frame.cpp src/layer/native_quad.cpp
-  src/layer/eye_off.cpp)
+  src/layer/eye_off.cpp src/layer/submit_trace.cpp)
 target_include_directories(sim_qvfr_layer PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(sim_qvfr_layer PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(sim_qvfr_layer PRIVATE /W4 /permissive- /utf-8)
@@ -201,12 +202,6 @@ target_compile_options(layer_chain_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(layer_chain_test PRIVATE sim_qvfr_core)
 add_dependencies(layer_chain_test sim_qvfr)
 
-# Offline check of the hand-assembled probe stub (tests/stub_test.cpp).
-sim_qvfr_test(stub_test tests/stub_test.cpp)
-target_include_directories(stub_test PRIVATE src ${THIRD_PARTY}/openxr/include)
-target_compile_definitions(stub_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(stub_test PRIVATE sim_qvfr_core)
-
 # Offline check of the D3D12 swapchain-write trace on a WARP device (tests/d3d12_trace_test.cpp).
 sim_qvfr_test(d3d12_trace_test tests/d3d12_trace_test.cpp)
 target_include_directories(d3d12_trace_test PRIVATE src ${THIRD_PARTY}/openxr/include)
@@ -218,6 +213,13 @@ sim_qvfr_test(replay_probe_test tests/replay_probe_test.cpp)
 target_include_directories(replay_probe_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(replay_probe_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(replay_probe_test PRIVATE sim_qvfr_core)
+
+# Offline check of ACE's fingerprints: the root signature matcher and the gate (tests/ace_fingerprint_test.cpp).
+sim_qvfr_test(ace_fingerprint_test tests/ace_fingerprint_test.cpp)
+target_include_directories(ace_fingerprint_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(ace_fingerprint_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ace_fingerprint_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ace_fingerprint_test PRIVATE sim_qvfr_core)
 
 # Offline check of the focus depth replay (API-level QVFR step R1) on a WARP device (tests/replay_focus_test.cpp).
 sim_qvfr_test(replay_focus_test tests/replay_focus_test.cpp)
@@ -231,7 +233,7 @@ target_include_directories(compositor_test PRIVATE src ${THIRD_PARTY}/openxr/inc
 target_compile_definitions(compositor_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(compositor_test PRIVATE sim_qvfr_core)
 
-# Offline check of the SSR resample on a WARP device, and ACC's viewport matching (tests/view_resample_test.cpp).
+# Offline check of the SSR resample on a WARP device (tests/view_resample_test.cpp).
 sim_qvfr_test(view_resample_test tests/view_resample_test.cpp)
 target_include_directories(view_resample_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(view_resample_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -244,6 +246,27 @@ target_compile_definitions(depth_probe_test PRIVATE UNICODE _UNICODE WIN32_LEAN_
 target_link_libraries(depth_probe_test PRIVATE sim_qvfr_core d3d11)
 
 # Offline check of the second-view vertex shader edit on a WARP device (tests/dxbc_patch_test.cpp).
+# Offline check of the copy guard (tests/d3d11_copy_guard_test.cpp).
+sim_qvfr_test(d3d11_copy_guard_test tests/d3d11_copy_guard_test.cpp)
+target_include_directories(d3d11_copy_guard_test PRIVATE src)
+target_compile_definitions(d3d11_copy_guard_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(d3d11_copy_guard_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(d3d11_copy_guard_test PRIVATE sim_qvfr_core d3d11)
+
+# Offline check of Direct3D's debug layer on a game's device (tests/d3d11_debug_test.cpp).
+sim_qvfr_test(d3d11_debug_test tests/d3d11_debug_test.cpp)
+target_include_directories(d3d11_debug_test PRIVATE src)
+target_compile_definitions(d3d11_debug_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(d3d11_debug_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(d3d11_debug_test PRIVATE sim_qvfr_core d3d11)
+
+# Offline check of the GPU progress marks on WARP (tests/gpu_marks_test.cpp).
+sim_qvfr_test(gpu_marks_test tests/gpu_marks_test.cpp)
+target_include_directories(gpu_marks_test PRIVATE src)
+target_compile_definitions(gpu_marks_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(gpu_marks_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(gpu_marks_test PRIVATE sim_qvfr_core d3d11)
+
 sim_qvfr_test(dxbc_patch_test tests/dxbc_patch_test.cpp)
 target_include_directories(dxbc_patch_test PRIVATE src)
 target_compile_definitions(dxbc_patch_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -273,6 +296,15 @@ if(SIM_QVFR_NGX)
   target_compile_definitions(lmu_dlss_check PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(lmu_dlss_check PRIVATE /W4 /permissive- /utf-8)
   target_link_libraries(lmu_dlss_check PRIVATE sim_qvfr_core d3d11)
+  # The lights' glow under DLSS: bloom kept, strobe, spread (tests/lmu_glow_check.cpp), and what its lower exposure
+  # costs the rest of the picture (tests/dlss_exposure_check.cpp); its trail behind other cars (tests/lmu_glow_trail_check.cpp).
+  foreach(glow_check lmu_glow_check dlss_exposure_check lmu_glow_trail_check)
+    sim_qvfr_test(${glow_check} tests/${glow_check}.cpp)
+    target_include_directories(${glow_check} PRIVATE src ${THIRD_PARTY}/openxr/include)
+    target_compile_definitions(${glow_check} PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(${glow_check} PRIVATE /W4 /permissive- /utf-8)
+    target_link_libraries(${glow_check} PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+  endforeach()
 endif()
 
 # Hardware check of DLSS-NR on the views (tests/nr_views_check.cpp): not in the suite, NGX SDK builds only; needs the
@@ -335,6 +367,20 @@ target_compile_definitions(scs_corner_test PRIVATE UNICODE _UNICODE WIN32_LEAN_A
 target_compile_options(scs_corner_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(scs_corner_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
 
+# Offline check of the SCS games' depth terms from a scene matrix (tests/scs_fixation_test.cpp).
+sim_qvfr_test(scs_fixation_test tests/scs_fixation_test.cpp)
+target_include_directories(scs_fixation_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(scs_fixation_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(scs_fixation_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(scs_fixation_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
+# Offline check of the API path's depth terms from a focus view's inverse projection (tests/ace_fixation_test.cpp).
+sim_qvfr_test(ace_fixation_test tests/ace_fixation_test.cpp)
+target_include_directories(ace_fixation_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(ace_fixation_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ace_fixation_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(ace_fixation_test PRIVATE sim_qvfr_core)
+
 # Offline check of LMU's multi-view rendering in the eye passes on a WARP device (tests/lmu_mvr_pass_test.cpp).
 sim_qvfr_test(lmu_mvr_pass_test tests/lmu_mvr_pass_test.cpp)
 target_include_directories(lmu_mvr_pass_test PRIVATE src)
@@ -378,6 +424,14 @@ target_include_directories(d3d11_compositor_test PRIVATE src ${THIRD_PARTY}/open
 target_compile_definitions(d3d11_compositor_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(d3d11_compositor_test PRIVATE sim_qvfr_core d3d11)
 
+# Night car lighting (LMU, games/lmu/car_light.h): the light table, the shading's math and the pass on a WARP
+# device (tests/lmu_car_light_test.cpp).
+sim_qvfr_test(lmu_car_light_test tests/lmu_car_light_test.cpp)
+target_include_directories(lmu_car_light_test PRIVATE src)
+target_compile_definitions(lmu_car_light_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(lmu_car_light_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(lmu_car_light_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
 # Offline check of the compositor's sharpening (CAS) on a WARP device (tests/cas_sharpen_test.cpp).
 sim_qvfr_test(cas_sharpen_test tests/cas_sharpen_test.cpp)
 target_include_directories(cas_sharpen_test PRIVATE src ${THIRD_PARTY}/openxr/include)
@@ -402,11 +456,19 @@ sim_qvfr_test(frame_records_test tests/frame_records_test.cpp)
 target_include_directories(frame_records_test PRIVATE src)
 target_compile_options(frame_records_test PRIVATE /W4 /permissive- /utf-8)
 
-# Offline check of the two_loops frame pairing against a fake runtime (tests/two_loops_test.cpp).
-sim_qvfr_test(two_loops_test tests/two_loops_test.cpp)
-target_include_directories(two_loops_test PRIVATE src ${THIRD_PARTY}/openxr/include)
-target_compile_definitions(two_loops_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(two_loops_test PRIVATE sim_qvfr_layer)
+# Offline checks of the layer's hooks against fake runtime calls: its own swapchain images' waits, the game's swapchains
+# and spaces going, live settings and the settings menu's ini writes (tests/layer_hooks_test.cpp).
+sim_qvfr_test(layer_hooks_test tests/layer_hooks_test.cpp)
+target_include_directories(layer_hooks_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(layer_hooks_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(layer_hooks_test PRIVATE sim_qvfr_layer)
+
+# Offline check of turbo mode's frame loop (layer/turbo.h) against fake runtimes, alone and through the layer's
+# xrWaitFrame and xrBeginFrame (tests/turbo_test.cpp).
+sim_qvfr_test(turbo_test tests/turbo_test.cpp)
+target_include_directories(turbo_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(turbo_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(turbo_test PRIVATE sim_qvfr_layer)
 
 # Offline check of the quad pipeline's frame flow on a WARP device against a fake runtime (tests/quad_flow_test.cpp).
 sim_qvfr_test(quad_flow_test tests/quad_flow_test.cpp)
@@ -427,6 +489,13 @@ target_include_directories(eye_off_test PRIVATE src ${THIRD_PARTY}/openxr/includ
 target_compile_definitions(eye_off_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(eye_off_test PRIVATE /utf-8)
 target_link_libraries(eye_off_test PRIVATE sim_qvfr_core)
+
+# The submission's trace: layer lines, frame shapes, motion compensator names (tests/submit_trace_test.cpp).
+sim_qvfr_test(submit_trace_test tests/submit_trace_test.cpp)
+target_include_directories(submit_trace_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(submit_trace_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(submit_trace_test PRIVATE /utf-8)
+target_link_libraries(submit_trace_test PRIVATE sim_qvfr_core)
 
 # Offline check of native quad views (quad/native_quad.h, layer/native_quad.cpp) against a fake runtime offering
 # PRIMARY_QUAD_VARJO (tests/native_quad_test.cpp).
@@ -464,6 +533,13 @@ target_compile_definitions(lmu_car_slot_test PRIVATE UNICODE _UNICODE WIN32_LEAN
 target_compile_options(lmu_car_slot_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(lmu_car_slot_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
 
+# The focus corridor's shaders (lmu_corridor_ab) on a WARP device (tests/lmu_corridor_test.cpp).
+sim_qvfr_test(lmu_corridor_test tests/lmu_corridor_test.cpp)
+target_include_directories(lmu_corridor_test PRIVATE src)
+target_compile_definitions(lmu_corridor_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(lmu_corridor_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(lmu_corridor_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
 # The car slots in the eye passes on a WARP device (tests/lmu_car_slots_pass_test.cpp): target, twins, blend states.
 sim_qvfr_test(lmu_car_slots_pass_test tests/lmu_car_slots_pass_test.cpp)
 target_include_directories(lmu_car_slots_pass_test PRIVATE src)
@@ -483,16 +559,6 @@ target_include_directories(lmu_glare_test PRIVATE src ${THIRD_PARTY}/openxr/incl
 target_compile_definitions(lmu_glare_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(lmu_glare_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(lmu_glare_test PRIVATE sim_qvfr_core d3d11)
-
-# ACE's DLSS output-extent fix (games/ace/ngx_extent.h) against a parameter bag laid out as NGX's.
-sim_qvfr_test(ace_ngx_extent_test tests/ace_ngx_extent_test.cpp)
-target_include_directories(ace_ngx_extent_test PRIVATE src)
-
-# Offline check of the views4 index-folding trampolines (tests/code_patch_test.cpp).
-sim_qvfr_test(code_patch_test tests/code_patch_test.cpp)
-target_include_directories(code_patch_test PRIVATE src ${THIRD_PARTY}/openxr/include)
-target_compile_definitions(code_patch_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(code_patch_test PRIVATE sim_qvfr_core)
 
 # Offline check of the DRED device-removal report on WARP (tests/dred_test.cpp).
 sim_qvfr_test(dred_test tests/dred_test.cpp)
@@ -516,6 +582,17 @@ target_link_libraries(pass_census_test PRIVATE sim_qvfr_core)
 sim_qvfr_test(focus_turn_test tests/focus_turn_test.cpp)
 target_include_directories(focus_turn_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(focus_turn_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+
+# Offline check of rFactor 2's QVFR pieces: atlas rule, layout, focus mapping, GPU regulator, eye passes (tests/rf2_test.cpp).
+sim_qvfr_test(rf2_test tests/rf2_test.cpp)
+target_include_directories(rf2_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(rf2_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+
+# Offline check of "Sim-QVFR is off": one notice for the first report, from any thread; the test switch (tests/qvfr_off_test.cpp).
+sim_qvfr_test(qvfr_off_test tests/qvfr_off_test.cpp)
+target_include_directories(qvfr_off_test PRIVATE src)
+target_compile_definitions(qvfr_off_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(qvfr_off_test PRIVATE sim_qvfr_core)
 
 # Offline check of the focus mask's mesh against the compositor's focus shape (tests/focus_mask_test.cpp).
 sim_qvfr_test(focus_mask_test tests/focus_mask_test.cpp)
@@ -560,6 +637,13 @@ target_include_directories(osd_test PRIVATE src)
 target_compile_definitions(osd_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(osd_test PRIVATE /utf-8)
 target_link_libraries(osd_test PRIVATE sim_qvfr_core)
+
+# Offline check of the showcase: the A/B table's sums and rows, its card, the menu's Showcase section (tests/showcase_test.cpp).
+sim_qvfr_test(showcase_test tests/showcase_test.cpp)
+target_include_directories(showcase_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(showcase_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(showcase_test PRIVATE /utf-8)
+target_link_libraries(showcase_test PRIVATE sim_qvfr_core)
 
 # Offline check of the settings menu's QVFR optimizer against a simulated GPU (tests/qvfr_optimizer_test.cpp).
 sim_qvfr_test(qvfr_optimizer_test tests/qvfr_optimizer_test.cpp)
@@ -617,7 +701,7 @@ configure_file(src/launcher/version.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/l
 # object as it did when they were its own sources (none has a static initializer, so their order doesn't matter).
 add_library(sim_qvfr_launcher_shared OBJECT src/games/games.cpp src/launcher/settings.cpp
   src/launcher/settings_per_game.cpp src/launcher/settings_runtime.cpp src/launcher/settings_readouts.cpp src/launcher/launch_watch.cpp
-  src/launcher/game_tabs.cpp src/launcher/report.cpp src/launcher/launch_plan.cpp src/launcher/layer_order.cpp
+  src/launcher/game_tabs.cpp src/launcher/lmu_game_settings.cpp src/launcher/game_settings_snapshot.cpp src/launcher/report.cpp src/launcher/launch_plan.cpp src/launcher/layer_order.cpp
   src/launcher/explicit_layers.cpp src/launcher/session_history.cpp src/launcher/preflight.cpp src/input/hotkeys.cpp
   src/launcher/leftovers.cpp
   src/launcher/log_retention.cpp src/launcher/signature_check.cpp
@@ -656,9 +740,9 @@ add_executable(sim_qvfr_launcher WIN32 src/launcher/main.cpp src/input/pad_input
   src/launcher/ui/launcher_window.cpp src/launcher/ui/canvas.cpp src/probe/hang_dump.cpp src/launcher/launcher.rc
   src/launcher/ui/window_state.cpp src/launcher/ui/app_actions.cpp src/launcher/ui/update_install.cpp
   src/launcher/ui/controls.cpp src/launcher/ui/help.cpp src/launcher/ui/sheet.cpp src/launcher/ui/form.cpp
-  src/launcher/ui/pane_checks.cpp src/launcher/ui/pane_profiles.cpp src/launcher/ui/picture.cpp src/launcher/ui/headset.cpp src/launcher/ui/card.cpp
+  src/launcher/ui/pane_checks.cpp src/launcher/ui/pane_profiles.cpp src/launcher/ui/picture.cpp src/launcher/ui/headset.cpp src/launcher/ui/developer.cpp src/launcher/ui/card.cpp
   src/launcher/ui/pane_foveation.cpp src/launcher/ui/pane_menu.cpp
-  src/launcher/ui/pane_hotkeys.cpp src/launcher/ui/pane_games.cpp src/launcher/ui/pane_layers.cpp
+  src/launcher/ui/pane_hotkeys.cpp src/launcher/ui/pane_games.cpp src/launcher/ui/pane_lmu_game.cpp src/launcher/ui/pane_layers.cpp
   src/launcher/ui/pane_diagnostics.cpp src/launcher/ui/pane_report.cpp src/launcher/ui/pane_about.cpp
   src/launcher/ui/panels.cpp src/launcher/ui/overview.cpp src/launcher/ui/accessibility.cpp src/launcher/ui/chrome.cpp src/launcher/ui/shell.cpp src/launcher/ui/search.cpp src/launcher/ui/pointer.cpp
   src/launcher/ui/input.cpp)
@@ -738,6 +822,16 @@ target_include_directories(launcher_profiles_test PRIVATE src)
 target_compile_definitions(launcher_profiles_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(launcher_profiles_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(launcher_profiles_test PRIVATE sim_qvfr_launcher_shared)
+sim_qvfr_test(lmu_game_settings_test tests/lmu_game_settings_test.cpp)
+target_include_directories(lmu_game_settings_test PRIVATE src)
+target_compile_definitions(lmu_game_settings_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(lmu_game_settings_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(lmu_game_settings_test PRIVATE sim_qvfr_launcher_shared)
+sim_qvfr_test(game_settings_snapshot_test tests/game_settings_snapshot_test.cpp)
+target_include_directories(game_settings_snapshot_test PRIVATE src)
+target_compile_definitions(game_settings_snapshot_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(game_settings_snapshot_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(game_settings_snapshot_test PRIVATE sim_qvfr_launcher_shared)
 sim_qvfr_test(launcher_install_test tests/launcher_install_test.cpp)
 target_include_directories(launcher_install_test PRIVATE src)
 target_compile_definitions(launcher_install_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -778,16 +872,24 @@ target_include_directories(xplane_spirv_test PRIVATE src)
 target_compile_definitions(xplane_spirv_test PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_compile_options(xplane_spirv_test PRIVATE /W4 /permissive- /utf-8)
 
-# Offline check of ACC's four-view mapping onto UE 4.26's stereo passes (tests/acc_views_test.cpp).
-sim_qvfr_test(acc_views_test tests/acc_views_test.cpp)
-target_include_directories(acc_views_test PRIVATE src ${THIRD_PARTY}/openxr/include)
-target_compile_definitions(acc_views_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(acc_views_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of ACC's focus View synthesis (tests/acc_focus_view_test.cpp); with a folder, the API probe's saved View
+# buffers through the identity remap (the game's data: local).
+# Offline check of ACC's room over the settings a player can pick (tests/acc_room_plan_test.cpp).
+sim_qvfr_test(acc_room_plan_test tests/acc_room_plan_test.cpp)
+target_include_directories(acc_room_plan_test PRIVATE src)
+target_compile_options(acc_room_plan_test PRIVATE /W4 /permissive- /utf-8)
+sim_qvfr_test(acc_focus_view_test tests/acc_focus_view_test.cpp)
+target_include_directories(acc_focus_view_test PRIVATE src)
+target_compile_definitions(acc_focus_view_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_focus_view_test PRIVATE /W4 /permissive- /utf-8)
 
-# Offline check of ACC's gate comparisons (tests/acc_gates_test.cpp).
-sim_qvfr_test(acc_gates_test tests/acc_gates_test.cpp)
-target_include_directories(acc_gates_test PRIVATE src)
-target_compile_options(acc_gates_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of ACC's API-level QVFR, R1 step 1 (the depth prepass drawn again for the focus views) on a WARP device
+# (tests/acc_api_focus_test.cpp).
+sim_qvfr_test(acc_api_focus_test tests/acc_api_focus_test.cpp)
+target_include_directories(acc_api_focus_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(acc_api_focus_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_api_focus_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(acc_api_focus_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
 
 # The one test program: every test and check above (sim_qvfr_test), run by name (tests/tests_main.cpp.in).
 get_property(_tests GLOBAL PROPERTY SIM_QVFR_TESTS)
@@ -866,5 +968,13 @@ foreach(_test IN LISTS _tests)
       TIMEOUT 120)
   endif()
 endforeach()
+# Tests that measure the machine's own timing run alone (ctest waits for the others, then starts nothing beside them).
+# Side by side with the suite, which keeps every logical processor busy, they measure the contention instead:
+# - load_test's live check compares the CPU sampler's share for a spinning thread with what the thread counted itself;
+#   on a saturated machine the two drift apart by 6-9 points (78 vs 85%, 70 vs 79%), past its 5-point tolerance.
+# - turbo_test's frame loop checks the game's xrWaitFrame returns within 3 ms instead of blocking for an 8 ms display
+#   slot; the call takes only a mutex, but a descheduled game thread misses that budget.
+# Both passed every time alone. Run serially, they keep their tolerances and still prove the same things.
+set_tests_properties(load_test turbo_test PROPERTIES RUN_SERIAL TRUE)
 add_test(NAME test_scratch COMMAND ${CMAKE_COMMAND} -E make_directory ${_scratch_folders})
 set_tests_properties(test_scratch PROPERTIES FIXTURES_SETUP test_scratch)

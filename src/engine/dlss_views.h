@@ -75,7 +75,52 @@ struct DlssRun {
     // The copy taken only where what was drawn over it lies nearer than this (metres; 0: everywhere): the player's car's
     // glass, not another car drawn blended with its depth written (whose surface the depth is).
     double depthCopyNear = 3.0;
+    // The lights' glow ([dlss] light_glow, percent: 0 off, 50 low, 100 high; live: DlssLive::lightGlow). DLSS tonemaps
+    // its input by its auto exposure before it filters: at night a headlight or floodlight thousands of times brighter
+    // than the scene saturates there and is filtered away as a firefly, and the game's bloom, made from the brightest
+    // texels after DLSS, loses its glow (lmu_glow_check: DLSS alone kept none of the bloom of lights up to a texel
+    // across, a steady 300-bright 3-texel light came out at 0.6). The glow lowers DLSS's exposure (NGX's
+    // InExposureScale, per evaluation) at night to `glowScaleLow` at 50 and `glowScaleHigh` at 100 (log-linear
+    // between), with the knee and the day gate below, so DLSS keeps the lights itself, with its own motion and history:
+    // nothing of ours to strobe or smear. NVIDIA DLSS only (FSR's auto exposure has no scale). Earlier, PR 41 put the drawn peaks back over DLSS's output: they strobed
+    // with the jitter, and every hold tried left trails (headset runs 2026-11-22).
+    //
+    // kLightGlowBrightLights (200, "Bright lights", experimental): PR 41's own method (fabz011) instead, for the lights
+    // the lowered exposure can't keep (under a texel: DLSS drops them at any exposure). DLSS's exposure stays its own;
+    // after the upscaler (DLSS or AMD FSR) each view's output is merged with the view as drawn: where a drawn texel is
+    // brighter than `highlightFloor` (the HDR scene's luminance), `highlightRatio` times brighter than the output and
+    // its 3x3 neighbourhood's peak, it comes back over the output (by `highlightStrength`, 0..1), so the bloom sees the
+    // light's peak again. Its per-view textures are made from the views' own sizes only while it is chosen (released
+    // when it isn't, at a new size, another upscaler and the end). It may strobe on distant lights with the jitter.
+    int lightGlow = 0;
+    double glowScaleLow = 0.05;   // at night (the meter's: see kneeLevel below)
+    double glowScaleHigh = 0.01;
+    // Bright lights' thresholds (PR 41's, tested in LMU on SteamVR, day and night: 20 and 4 keep the night lights'
+    // bloom without sparkle in daylight; 1 and 2 caught sunlit paint and edges too).
+    double highlightFloor = 20.0;
+    double highlightRatio = 4.0;
+    double highlightStrength = 1.0;
+    // How Low and High keep the lights (2026-11-28; headset runs and tests/lmu_glow_trail_check): the exposure alone
+    // (x0.003 everywhere, as 1.2.4) left a livery-coloured trail behind other cars, the tail lights' smear and some of
+    // the body's (DLSS saw the scene ~300x darker and kept stale history), and lowering it by day ghosted the cars. So:
+    //   - our meter reads the scene's brightness (the eyes' mean luminance as drawn, every 8th texel, texels above the
+    //     knee left out, smoothed over ~2 s): at `adaptNight` or darker the glow is full, from `adaptDay` none (as Off),
+    //     log-linear between (LMU: night 0.003-0.005, Fuji by day 0.22-0.39);
+    //   - at night DLSS's exposure is lowered to glowScaleLow (Low) / glowScaleHigh (High), and the knee (kKneeShader:
+    //     each texel's brightest channel above it squeezed before DLSS, `kneeSlope` its strength, expanded back after it)
+    //     at `kneeLevel` or `kneeRelative` times the brightness, whichever is higher: the lights alone, never a car.
+    // Bench: no trail (as Off) by day, dusk and night; at night the tail lights keep ~30% of their bloom at High.
+    double kneeLevel = 3.0, kneeSlope = 1.0, kneeRelative = 100;
+    double adaptNight = 0.01, adaptDay = 0.1;
+    // The A/B cycle (> 0: frames per step, a multiple of 90, counted only while views go through it: on track; a
+    // test): whatever light_glow says, A Off and B High in turn, the step's name in the headset at each change
+    // (dlss_glow_study_label); every 90 frames a log line measures the trail (on texels another car uncovered: the
+    // output against the view as drawn), the cars' own error, the bloom kept and its steadiness, the brightness and
+    // the knee.
+    int glowTrailCycle = 0;
 };
+// DlssRun::lightGlow's Bright lights (engine/dlss_settings.h kDlssLightGlowBright).
+inline constexpr int kLightGlowBrightLights = 200;
 
 // The game's side: eye `eye`'s pass's view matrix (world -> view, row vectors) and projection as rendered (jitter
 // included, the ordinary depth convention; see DlssRun::depthReversed), each 4x4 row-major. False: not available.
@@ -96,10 +141,26 @@ struct DlssLive {
     int eyePreset = -1;   // DlssRun::eyePreset
     int textureSharpening = 0;  // DlssRun::textureSharpening (no new feature: taken at once)
     int upscaler = 0;           // DlssRun::upscaler (every view's feature made again by the other)
+    int lightGlow = 0;          // DlssRun::lightGlow (no new feature: taken at once; Bright lights' textures made at the
+                                // next pass, let go of when it's left)
 };
 void dlss_live(const DlssLive& live);
 // Checks: how long the settings must hold before a change that makes features again is taken (500 ms in the game).
 void dlss_live_settle_for_tests(int ms);
+// The glow study's cycle (DlssRun::glowTrailCycle): its step's headset label and line, and a number that changes with
+// each step (0: none yet). Any thread.
+unsigned dlss_glow_study_label(std::wstring& title, std::wstring& line);
+// The scene's brightness the glow study's meter reads (the eyes' mean luminance as drawn, smoothed; 0: none yet).
+double dlss_glow_scene_brightness();
+// Checks: the views evaluated at a lowered exposure (DlssRun::lightGlow) since the module started.
+unsigned long long dlss_light_glow_views_total();
+// Checks: the views merged with their drawn peaks (Bright lights, DlssRun::lightGlow 200) since the module started, and
+// the views holding Bright lights' textures now.
+unsigned long long dlss_bright_lights_views_total();
+int dlss_bright_lights_views_held();
+// DLSS's exposure scale for a light glow in percent (DlssRun::lightGlow, glowScaleLow, glowScaleHigh): 1 at 0 and for
+// Bright lights (above 100: kLightGlowBrightLights).
+double dlss_light_glow_scale(int percent, double low, double high);
 // The end of xrLocateViews for the game's stereo views: this frame's jitter put into their FOV.
 void dlss_jitter_views(XrView* views, uint32_t count);
 // The focus views' render scale for the frame being set up: a focus view w x h is drawn at dlss::render_size(w, s) x
@@ -141,6 +202,23 @@ struct DlssPass {
     // glass, not the glass); without, it is only measured (DlssRun::depthMeasure; an A/B's other side).
     bool depthCopied = false;
     bool depthCopyRead = true;
+    // DLAA on the focus view over a band of its rows alone (focusBandHeight rows from focusBandTop; 0: all of it), a
+    // feature of its own at that size; the rows outside it take the eye's image as DLSS made it, resampled (a game that
+    // draws only part of its focus view at full quality: LMU's corridor). DLAA alone (not super resolution), NGX alone.
+    // The band may move from frame to frame (its vectors carry the move); its height should hold (a new height makes
+    // its feature again).
+    unsigned focusBandTop = 0, focusBandHeight = 0;
+    // What of the focus view the game drew at full quality (LMU's corridor; null: all of it): after DLSS, the rest
+    // takes the eye's image as DLSS made it, so what the game filled in from the eye before DLSS (its raw, jittered
+    // image) never reaches the headset. focusKeep: a texture over the focus view (its texel nearest each pixel) whose
+    // value above 0 is kept, blended to the eye's image across focusKeepFeather of its units (0: a hard edge);
+    // focusStamps: a uint texture the focus view's size whose texels equal to focusStamp take the eye's image too.
+    ID3D11ShaderResourceView* focusKeep = nullptr;
+    unsigned focusKeepWidth = 0, focusKeepHeight = 0;
+    float focusKeepFeather = 0;
+    ID3D11ShaderResourceView* focusStamps = nullptr;
+    uint32_t focusStamp = 0;
+    bool focusKeepTint = false;  // what takes the eye's image tinted blue (the game's coverage view)
 };
 // Transparents that write depth (LMU's car glass: blended, depth written): through them DLSS would see the glass's
 // distance for the world behind it, and every pixel there would get the vector of a point half a metre away (the road
@@ -161,6 +239,9 @@ void dlss_frame_end(unsigned long long frame);
 // pixels per texel, row by row. False: none yet.
 bool dlss_vectors_for_checks(ID3D11DeviceContext* context, int index, std::vector<float>& xy, unsigned& width,
                              unsigned& height);
+// Every view's feature and its textures released, NGX (or FSR) left started: made again at each view's next pass (the
+// showcase's Stock, which runs none). On the render thread, between frames. The features released.
+int dlss_release_views();
 // The session's end (or a check's): every feature released, NGX shut down, nothing of the device held. A later pass
 // starts it again.
 void dlss_shutdown();

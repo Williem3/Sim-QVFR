@@ -61,6 +61,74 @@ namespace {
 
 double native_center_ppd();  // below
 
+// What the running game launched with, as the menu's pages, notes and pixel counts take it (MenuLaunch): the views'
+// launch sizes, the native eye, the crop, what the game has, the output cap. No file access: the A/B table's pixel
+// rows (ab_pixels) take it on the frame thread too.
+MenuLaunch menu_launch_sizes() {
+    MenuLaunch m;
+    const Views4Layout& l = experiment.views4Layout;
+    {
+        std::lock_guard guard(quad.mutex);  // the native eye, for the notes' pixel sizes
+        m = {l.outer * 100, l.focus * 100, l.focusHeight * 100, static_cast<int>(quad.nativeW),
+             static_cast<int>(quad.nativeH)};
+    }
+    m.cropWidth = l.cropWidth * 100;  // the launch crop
+    m.cropHeight = l.cropHeight * 100;
+    const games::GameFeatures features = game_features();  // what the game has: the rest is left out
+    m.cropPage = features.fovCrop;
+    m.helmetPage = features.helmet;
+    m.fgPage = features.frameGeneration;
+    m.objectDetail = features.objectDetail;  // X-Plane only
+    m.sharpening = features.sharpening;
+    m.textureMatch = features.peripheryTextureMatch && experiment.replayCompose;  // ACE's API path
+    m.leafEdges = features.leafEdges && experiment.views4;  // ACC's focus views
+    m.eyeOff = features.eyeOff;
+    m.showcase = features.showcase;
+    if (const char* why = m.showcase ? stock_refusal() : nullptr)
+        m.stockBlocked.assign(why, why + std::strlen(why));
+    m.carLighting = features.carLighting && experiment.views4;  // night cars: QVFR's multi-view path
+    m.carLightReady = m.carLighting && experiment.carLightAtLaunch;
+    m.focusMask = features.focusMask;  // the pixels saved leave out what it skips (LMU)
+    m.focusCorridor = features.focusCorridor && experiment.views4;  // road focus: QVFR's (LMU)
+    m.focusQuads = experiment.focusLayer == 2 && !nativeQuad.active;  // its test: the quads' distance
+    m.runtimeComposes = nativeQuad.active;  // Pimax / Varjo: the box inside their focus region
+    m.runtimeFocusWidth = nativeQuad.active ? static_cast<int>(nativeQuad.regionShareX * 100) : 0;
+    m.runtimeFocusHeight = nativeQuad.active ? static_cast<int>(nativeQuad.regionShareY * 100) : 0;
+    m.liveResolution = features.liveResolution;
+    if (experiment.replayCompose)
+        m.liveResolution = false;  // periphery and density: the next launch
+    if (game->shows_overlay()) {  // QVFR at the D3D11 level (ATS): the settings page, its sizes live
+        m.liveResolution = true;
+        m.cropPage = false;  // no view crop, helmet, focus shape or optimizer on this path
+        m.helmetPage = false;
+        m.shapePage = false;
+        m.optimize = false;
+        m.cornerFit = true;  // the sizes in effect by the SCS corner's rule (quad/corner_fit.h)
+    }
+    m.adapterQvfr = game && game->adapter_qvfr();  // RF2: its adapter makes QVFR, the menu steers it
+    if (m.adapterQvfr) {  // no view crop, helmet, focus shape or optimizer on this path
+        m.cropPage = false;
+        m.helmetPage = false;
+        m.shapePage = false;
+        m.optimize = false;
+    }
+    {
+        std::lock_guard guard(quad.mutex);
+        m.helmetPieces = quad.helmetPiecesLoaded;
+        // The output's largest size (quad/output_density.h): the D3D12 chain is made once at launch.
+        double cap = 0;
+        if (experiment.composing() && !nativeQuad.active && experiment.focusLayer == 0) {
+            cap = output_density_cap(quad.nativeW, quad.nativeH, quad.maxW, quad.maxH,
+                                     experiment.outputDensityMax.load(std::memory_order_relaxed));
+            if (!experiment.views4ComposeD3D11 && quad.outChain)
+                cap = std::min(cap, quad.outDensity.chainScale);
+        }
+        m.outputCap = cap * 100;
+    }
+    m.nativePpd = native_center_ppd();  // takes quad.mutex itself
+    return m;
+}
+
 void menu_place(const MenuPlacement& placement) {
     const MenuPose pose = menu_pose(placement, static_cast<float>(kPanelHeight) / kPanelWidth);
     menu.layer.pose.position = {pose.position[0], pose.position[1], pose.position[2]};
@@ -81,6 +149,40 @@ void menu_values_changed(const IniSnapshot& s) {
     menu.dirty = true;
 }
 
+void road_focus_region_known(int regionWidth, int regionHeight) {
+    if (!game_features().focusCorridor || !experiment.views4 || regionWidth <= 0 || regionHeight <= 0)
+        return;
+    // The launcher's ini, where the next launch reads them (menu.settingsIni is only filled when the menu first
+    // opens, on the render thread: read the environment here).
+    std::wstring settings;
+    {
+        wchar_t path[MAX_PATH] = {};
+        const DWORD n = GetEnvironmentVariableW(L"SIM_QVFR_SETTINGS", path, MAX_PATH);
+        if (n > 0 && n < MAX_PATH)
+            settings = path;
+    }
+    ini_write_later([ini = live.ini, settings = std::move(settings), regionWidth, regionHeight] {
+        const auto cap = [regionWidth, regionHeight](const std::wstring& path) {
+            const wchar_t* f = path.c_str();
+            if (path.empty() || !ini_flag(f, kFocusCorridor) || ini_flag(f, kGaze))  // Road focus: fixed foveation
+                return;
+            int width = ini_int(f, kFocusPercent), height = ini_int(f, kFocusHeightPercent, width);
+            const int wasWidth = width, wasHeight = height;
+            if (!road_focus_capped(ini_int(f, kFocusCorridorPreset), read_focus_shape(f), width, height, regionWidth,
+                                   regionHeight))
+                return;
+            ini_put(f, kFocusPercent.section, kFocusPercent.key, width);
+            ini_put(f, kFocusHeightPercent.section, kFocusHeightPercent.key, height);
+            logf("road focus: its preset (%d%% x %d%%, set before the runtime's focus region was known) capped to the "
+                 "region: %d%% x %d%% (%ls)",
+                 wasWidth, wasHeight, width, height, f);
+        };
+        cap(ini);
+        if (!settings.empty())
+            cap(game_settings_ini(settings));
+    });
+}
+
 // Moved from the launcher (its Headset menu pane): the panel goes there and shows, so you can see it.
 void menu_placement_changed(const MenuPlacement& placement) {
     if (placement == live.menuPlacement)
@@ -88,7 +190,7 @@ void menu_placement_changed(const MenuPlacement& placement) {
     live.menuPlacement = placement;
     menu_place(placement);
     logf("settings menu: moved to %d deg right, %d deg up, %d deg wide", placement.yaw, placement.pitch, placement.width);
-    if (experiment.views4 || experiment.quad || experiment.replayCompose || game->shows_overlay())
+    if (experiment.views4 || experiment.replayCompose || game->shows_overlay())
         menu_open(qpc_now());
 }
 
@@ -172,16 +274,14 @@ void menu_open(int64_t now) {
             menu.model.values = read_menu_values(live.ini.c_str());
         menu.model.cheeky = {cheeky_running(), cheeky_version(),
                              stepPending ? menu.model.cheeky.values : read_cheeky_settings(live.ini.c_str())};
-        const Views4Layout& l = experiment.views4Layout;
-        {
-            std::lock_guard guard(quad.mutex);  // the native eye, for the notes' pixel sizes
-            menu.model.launch = {experiment.views4, l.outer * 100, l.focus * 100, l.focusHeight * 100,
-                                 static_cast<int>(quad.nativeW), static_cast<int>(quad.nativeH), 0,
-                                 experiment.eyeScale * 100};
-        }
+        menu.model.launch = menu_launch_sizes();
         menu.model.launch.apiPath = experiment.replayCompose;
         menu.model.launch.apiDlss = experiment.replayCompose && experiment.replayDlss != 0;
         menu.model.launch.apiFocusScale = experiment.replayDlssFocusScale;
+        if (experiment.views4 && game->qvfr_focus_dlss()) {  // ACC's API path: its DLSS on the eyes, ours on the focus
+            menu.model.launch.apiDlss = true;
+            menu.model.launch.apiFocusScale = menu.model.values.dlss.focusScale;
+        }
         menu.model.dlssState.clear();
         menu.model.colorState = v4d3d11.gradeState.load(std::memory_order_relaxed);  // the Color page's note
         if (experiment.replayCompose) {  // what DLSS runs, read each time the menu is drawn
@@ -214,31 +314,7 @@ void menu_open(int64_t now) {
                                                      {{L"eye", letter(d.eyePreset)}});
             }
         }
-        if (experiment.replayCompose)  // QVFR's own pages and items: the same [quad] keys drive this path
-            menu.model.launch.qvfr = true;
-        menu.model.launch.cropWidth = l.cropWidth * 100;  // the launch crop
-        menu.model.launch.cropHeight = l.cropHeight * 100;
-        const games::GameFeatures features = game_features();  // what the game has: the rest is left out
-        menu.model.launch.cropPage = features.fovCrop;
-        menu.model.launch.helmetPage = features.helmet;
-        menu.model.launch.fgPage = features.frameGeneration;
-        menu.model.launch.objectDetail = features.objectDetail;  // X-Plane only
-        menu.model.launch.sharpening = features.sharpening;
-        menu.model.launch.eyeOff = features.eyeOff;
-        menu.model.launch.focusMask = features.focusMask;  // the pixels saved leave out what it skips (LMU)
-        menu.model.launch.focusQuads = experiment.focusLayer == 2 && !nativeQuad.active;  // its test: the quads' distance
-        menu.model.launch.runtimeComposes = nativeQuad.active;  // Pimax / Varjo: the box inside their focus region
-        menu.model.launch.liveResolution = features.liveResolution;
-        if (experiment.replayCompose)
-            menu.model.launch.liveResolution = false;  // periphery and density: the next launch
-        if (game->shows_overlay()) {  // QVFR at the D3D11 level (ATS): the settings page, its sizes live
-            menu.model.launch.qvfr = true;
-            menu.model.launch.liveResolution = true;
-            menu.model.launch.cropPage = false;  // no view crop, helmet, focus shape or optimizer on this path
-            menu.model.launch.helmetPage = false;
-            menu.model.launch.shapePage = false;
-            menu.model.launch.optimize = false;
-        }
+        const games::GameFeatures features = game_features();
         // Sim-QVFR's own DLSS: a game with it, in QVFR on the multi-view path (the room beside each eye), in a build
         // with the NGX SDK.
         menu.model.launch.ownDlss = features.sideLoadedDlss && experiment.views4 &&
@@ -256,20 +332,6 @@ void menu_open(int64_t now) {
                 menu.model.launch.ownDlss && !menu.model.launch.fsrPc && !folder.empty() &&
                 GetFileAttributesW((folder + L"\\nvngx_dlssnr.dll").c_str()) != INVALID_FILE_ATTRIBUTES;
         }
-        {
-            std::lock_guard guard(quad.mutex);
-            menu.model.launch.helmetPieces = quad.helmetPiecesLoaded;
-            // The output's largest size (quad/output_density.h): the D3D12 chain is made once at launch.
-            double cap = 0;
-            if (experiment.composing() && !nativeQuad.active && experiment.focusLayer == 0) {
-                cap = output_density_cap(quad.nativeW, quad.nativeH, quad.maxW, quad.maxH,
-                                         experiment.outputDensityMax.load(std::memory_order_relaxed));
-                if (!experiment.views4ComposeD3D11 && quad.outChain)
-                    cap = std::min(cap, quad.outDensity.chainScale);
-            }
-            menu.model.launch.outputCap = cap * 100;
-        }
-        menu.model.launch.nativePpd = native_center_ppd();  // takes quad.mutex itself
         if (!optimize.optimizer.running()) {  // a finished run's detail is not kept over a reopen
             optimize.shown = false;
             optimize.note.clear();
@@ -315,11 +377,13 @@ void menu_press(MenuKey key, int64_t now) {
     // (the next launch starts from them); the live reload follows within a frame or two. Steps quicker than the
     // worker are written as one (IniWrite::MenuStep).
     menu.lastWrite = ini_write_later([ini = live.ini, settings = menu.settingsIni, values = menu.model.values,
-                     cheeky = menu.model.cheeky, qvfr = menu.model.launch.qvfr, detail = menu.model.launch.objectDetail,
+                     cheeky = menu.model.cheeky, detail = menu.model.launch.objectDetail,
                      quads = menu.model.launch.focusQuads, sharpening = menu.model.launch.sharpening,
-                     eyeOff = menu.model.launch.eyeOff,
+                     eyeOff = menu.model.launch.eyeOff, carLighting = menu.model.launch.carLighting,
+                     corridor = menu.model.launch.focusCorridor, match = menu.model.launch.textureMatch,
+                     showcase = menu.model.launch.showcase, leaf = menu.model.launch.leafEdges,
                      ownDlss = menu.model.launch.ownDlss || menu.model.launch.apiDlss, ownNr = menu.model.launch.ownNr] {
-        write_menu_values(ini.c_str(), values, qvfr, detail, quads, sharpening, eyeOff);
+        write_menu_values(ini.c_str(), values, detail, quads, sharpening, eyeOff, carLighting, corridor, match, showcase, leaf);
         if (cheeky.available)
             write_cheeky_settings(ini.c_str(), cheeky.values, false);
         if (ownDlss)
@@ -328,7 +392,8 @@ void menu_press(MenuKey key, int64_t now) {
             write_nr_settings(ini.c_str(), values.nr);
         if (!settings.empty()) {
             const std::wstring target = game_settings_ini(settings);
-            write_menu_values(target.c_str(), values, qvfr, detail, quads, sharpening, eyeOff);
+            write_menu_values(target.c_str(), values, detail, quads, sharpening, eyeOff, carLighting, corridor, match, false,
+                              leaf);
             if (cheeky.available)
                 write_cheeky_settings(target.c_str(), cheeky.values, false);
             if (ownDlss)
@@ -509,7 +574,7 @@ bool menu_resources(XrSession session) {
 
 // Pixels per degree at the centre of the view at the runtime's recommended size (100% density), over
 // the FOV ACE renders with: views4 reads it back from ACE's projection (the focus density is against
-// it), Two-loop uses frame A's. 0 until known.
+// it). 0 until known.
 double native_center_ppd() {
     float tan[4] = {};
     Views4Frame frame{};
@@ -519,8 +584,6 @@ double native_center_ppd() {
     if (!(tan[1] > tan[0])) {
         if (experiment.views4 && quad.v4FovValid)
             fov_tangents(quad.v4Fov[0], tan);
-        else if (quad.aViewsValid)
-            fov_tangents(quad.aViews[0].fov, tan);
     }
     // The native size spans the uncropped FOV (the crop keeps the density).
     const double width = (static_cast<double>(tan[1]) - tan[0]) / experiment.crop().kept_width();
@@ -579,7 +642,9 @@ const XrFrameEndInfo* menu_frame(XrSession session, const XrFrameEndInfo* info, 
                                  std::vector<const XrCompositionLayerBaseHeader*>& layers) {
     // The performance overlay also while measuring without QVFR (baseline=1), to compare the two; the settings
     // menu only with a method of the layer's (its settings would change nothing in mode=off).
-    const bool method = experiment.views4 || experiment.quad || experiment.replayCompose || game->shows_overlay();
+    const bool method = experiment.views4 || experiment.replayCompose || game->shows_overlay();
+    notice_qvfr_off_poll();  // a game's "Sim-QVFR is off" (games/qvfr_off.h), from whichever thread reported it
+    notice_glow_study_poll();  // the glow study's step (a test build's [experiment] lmu_glow_trail_cycle)
     if (live.ini.empty() || (!method && !experiment.measure && !notice_pending()))
         return info;
     // For the launcher's Center PPD: once, when ACE has rendered.
@@ -653,6 +718,20 @@ void menu_shutdown() {
     menu.pending = {};
     menu.visible = menu.uploaded = menu.failed = false;
     menu.dirty = true;
+}
+
+AbPixels ab_pixels(const MenuValues& values) {
+    SettingsMenu m;
+    m.launch = menu_launch_sizes();
+    m.values = values;
+    const MenuStats s = menu_stats(m);
+    AbPixels p;
+    p.stockPixels = s.nativePixels;  // Stock: both eyes at the native size
+    p.qvfrPixels = s.renderedPixels;
+    p.stockPpd = m.launch.nativePpd;
+    p.focusPpd = s.centerPpd;
+    p.peripheryPpd = s.peripheryPpd;
+    return p;
 }
 
 }  // namespace simqvfr::layer

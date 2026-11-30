@@ -117,8 +117,9 @@ std::wstring row_label(const Hit& h) {
 
 // The pop-ups (input.cpp opens these with open_popup): a value and a menu of the others.
 bool popup_ctl(Ctl id) {
+    if (lmu_game_choice(id))
+        return true;
     switch (id) {
-    case kMethod:
     case kCheekyOuterPreset:
     case kCheekyFocusPreset:
     case kCheekyNrPreset:
@@ -126,6 +127,7 @@ bool popup_ctl(Ctl id) {
     case kFgRelease:
     case kDlssFocusMode:
     case kDlssSharpening:
+    case kDlssGlow:
     case kNrStyle:
     case kNrPreset:
     case kDiagKind:
@@ -150,6 +152,7 @@ std::wstring own_name(const Hit& h) {
     case kLaunch: return trf(L"Launch {game}", {{L"game", game_name()}});
     case kVersion: return tr(L"About Sim-QVFR");
     case kSupport: return tr(L"Support Sim-QVFR on Ko-fi");
+    case kDiscord: return tr(L"Sim-QVFR’s Discord server");
     case kPanelClose: return tr(L"Close");
     case kCardMenu:
         return h.option >= 0 && h.option < static_cast<int>(app.cardTitles.size())

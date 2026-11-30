@@ -1,9 +1,11 @@
 // Locating views: the focus views' FOV, the submitted FOV's log, and the LocateViews hook.
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <mutex>
 
+#include "dev_build.h"
 #include "log.h"
 #include "quad/focus_converge.h"
 #include "quad/focus_offset.h"
@@ -16,6 +18,16 @@
 namespace simqvfr::layer {
 
 namespace {
+
+// Narrows [lo, hi] (angles) to `fraction` of its tangent-space width, centred straight ahead and shifted inwards
+// where the view ends (focus_only).
+void narrow(float& loAngle, float& hiAngle, double fraction) {
+    const double lo = std::tan(loAngle), hi = std::tan(hiAngle);
+    const double half = (hi - lo) * fraction / 2;
+    const double centre = std::clamp(0.0, lo + half, hi - half);
+    loAngle = static_cast<float>(std::atan(centre - half));
+    hiAngle = static_cast<float>(std::atan(centre + half));
+}
 
 // The convergence now and then in the log: the distance, where from, and the boxes' horizontal tangents.
 void convergence_note(double distance, bool fromGame, const float (&tan)[2][2]) {
@@ -32,9 +44,88 @@ void convergence_note(double distance, bool fromGame, const float (&tan)[2][2]) 
     maxD = 0;
 }
 
+// Each eye's box centre as tangents in that eye's frame (x right, y up). The gaze ray turned into each eye, or with the
+// gaze off nothing (`valid` false: the caller's default). `distance` > 0: both boxes on the point that far along the gaze
+// (or the head's forward axis), as each eye sees it (focus_converge.h), so they cover the same thing in both eyes.
+void aim_boxes(const XrView* views, bool gazing, const XrVector3f& direction, double distance, float (&tan)[2][2],
+               bool (&valid)[2]) {
+    for (int e = 0; e < 2; ++e) {
+        valid[e] = false;
+        if (!gazing)
+            continue;
+        const XrVector3f d = rotate(qconj(views[e].pose.orientation), direction);
+        valid[e] = d.z < -0.1f;
+        if (valid[e]) {
+            tan[e][0] = d.x / -d.z;
+            tan[e][1] = d.y / -d.z;
+        }
+    }
+    if (distance > 0) {
+        const XrVector3f eyePos[2] = {views[0].pose.position, views[1].pose.position};
+        const XrQuaternionf eyeOri[2] = {views[0].pose.orientation, views[1].pose.orientation};
+        const XrVector3f aim = gazing ? direction : rotate_by(eyes_middle(eyeOri), XrVector3f{0, 0, -1});
+        converged_tangents(eyePos, eyeOri, eyes_middle(eyePos), aim, distance, tan, valid);
+    }
+}
+
+// How far to converge the boxes: the game's fixation distance (its depth where the eyes look; [experiment]
+// views4_converge=0 turns it off), else [quad] converge_m; 0: parallel. `fromGame`: the game's.
+double converge_distance(bool& fromGame) {
+    const double fixation = experiment.views4Converge ? game->qvfr_fixation_m() : 0.0;
+    fromGame = fixation > 0;
+    return fromGame ? fixation : experiment.convergeM;
+}
+
+// Development builds: the self-test's fixed head ([experiment] dev_pose, dev_pose_yaw, dev_pose_pitch, live). An unworn
+// headset points anywhere (at the roof on its stand); the eyes keep their offsets and turns against the head, the head
+// is held at the first position seen and faces yaw/pitch (degrees) in the game's space.
+std::atomic<bool> devPoseOn{false};
+std::atomic<float> devPoseYaw{0}, devPosePitch{0};
+bool devPoseHeld = false;
+XrVector3f devPoseCentre{};
+
+void dev_pose_apply(XrView* views) {
+    if (!kDevBuild || !devPoseOn.load(std::memory_order_relaxed)) {
+        devPoseHeld = false;
+        return;
+    }
+    XrQuaternionf a = views[0].pose.orientation, b = views[1].pose.orientation;
+    if (a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w < 0)
+        b = {-b.x, -b.y, -b.z, -b.w};
+    XrQuaternionf head{a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w};
+    const float n = std::sqrt(head.x * head.x + head.y * head.y + head.z * head.z + head.w * head.w);
+    if (n < 1e-6f)
+        return;
+    head = {head.x / n, head.y / n, head.z / n, head.w / n};
+    const XrVector3f& p0 = views[0].pose.position;
+    const XrVector3f& p1 = views[1].pose.position;
+    const XrVector3f centre{(p0.x + p1.x) / 2, (p0.y + p1.y) / 2, (p0.z + p1.z) / 2};
+    if (!devPoseHeld) {
+        devPoseHeld = true;
+        devPoseCentre = centre;
+        logf("dev pose: the head held at %.3f,%.3f,%.3f facing yaw %.1f pitch %.1f deg (self-test)", centre.x, centre.y,
+             centre.z, devPoseYaw.load(), devPosePitch.load());
+    }
+    constexpr float kRad = 3.14159265f / 180.0f;
+    const float yaw = devPoseYaw.load(std::memory_order_relaxed) * kRad * 0.5f;
+    const float pitch = devPosePitch.load(std::memory_order_relaxed) * kRad * 0.5f;
+    const XrQuaternionf qYaw{0, std::sin(yaw), 0, std::cos(yaw)}, qPitch{std::sin(pitch), 0, 0, std::cos(pitch)};
+    const XrQuaternionf fixed = qmul(qYaw, qPitch);
+    for (int e = 0; e < 2; ++e) {
+        const XrVector3f& p = views[e].pose.position;
+        const XrVector3f local = rotate(qconj(head), {p.x - centre.x, p.y - centre.y, p.z - centre.z});
+        const XrVector3f turned = rotate(fixed, local);
+        views[e].pose.position = {devPoseCentre.x + turned.x, devPoseCentre.y + turned.y, devPoseCentre.z + turned.z};
+        views[e].pose.orientation = qmul(fixed, qmul(qconj(head), views[e].pose.orientation));
+    }
+}
+
 XrResult locate_views(XrSession session, const XrViewLocateInfo* info, XrViewState* state, uint32_t capacity,
                       uint32_t* countOutput, XrView* views) {
     XrResult r = next.LocateViews(session, info, state, capacity, countOutput, views);
+    if (kDevBuild && XR_SUCCEEDED(r) && views && countOutput && std::min(*countOutput, capacity) >= 2 &&
+        info->viewConfigurationType == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO)
+        dev_pose_apply(views);
     // The FOV crop: ACE renders, and submits, the cropped FOV (everything below follows it).
     const FovCrop crop = experiment.crop();
     const bool stereo = XR_SUCCEEDED(r) && views && countOutput && std::min(*countOutput, capacity) >= 2 &&
@@ -44,33 +135,36 @@ XrResult locate_views(XrSession session, const XrViewLocateInfo* info, XrViewSta
             views[i].fov = crop_fov(views[i].fov, crop, i);
     if (!experiment.views4 && stereo && game->wants_gaze() &&
         !(experiment.gaze && gaze_skips_space(info->space, info->displayTime))) {
-        // The gaze as tangents in each eye's frame (as for views4 below, without its convergence and offsets).
+        // The gaze as tangents in each eye's frame, converged as for views4 below.
         game->qvfr_note_views(views, std::min(*countOutput, capacity));
         float tan[2][2] = {};
         bool valid[2] = {};
         XrVector3f direction{0, 0, -1};
         const bool gazing = experiment.gaze && gaze_now(session, info->space, info->displayTime, direction);
         steady_gaze(gazing, direction);
-        for (int e = 0; e < 2 && gazing; ++e) {
-            const XrVector3f d = rotate(qconj(views[e].pose.orientation), direction);
-            valid[e] = d.z < -0.1f;
-            if (valid[e]) {
-                tan[e][0] = d.x / -d.z;
-                tan[e][1] = d.y / -d.z;
-            }
-        }
-        // The menu's vertical offset: on the gaze when tracked, on straight ahead otherwise (focus_offset.h).
+        bool fromGame = false;
+        const double distance = converge_distance(fromGame);
+        aim_boxes(views, gazing, direction, distance, tan, valid);
+        if (distance > 0)
+            convergence_note(distance, fromGame, tan);
+        // The menu's offset: on the gaze when tracked, on straight ahead otherwise (focus_offset.h).
         for (int e = 0; e < 2; ++e) {
             const bool tracked = gazing && valid[e];
-            tan[e][0] = tracked ? tan[e][0] : 0;
-            tan[e][1] = static_cast<float>(offset_tan_y(tracked ? tan[e][1] : 0,
-                                                        tracked ? experiment.gazeOffsetY : experiment.fixedOffsetY));
+            if (!valid[e])
+                tan[e][0] = tan[e][1] = 0;
+            tan[e][0] = static_cast<float>(
+                offset_tan_x(tan[e][0], tracked ? experiment.gazeOffsetX : experiment.fixedOffsetX));
+            tan[e][1] = static_cast<float>(
+                offset_tan_y(tan[e][1], tracked ? experiment.gazeOffsetY : experiment.fixedOffsetY));
             valid[e] = true;
         }
         game->qvfr_set_gaze(tan, valid, gazing);
     }
-    if (experiment.views4 && XR_SUCCEEDED(r) && views && countOutput) {
+    // RF2 (QVFR in its adapter, no views4) needs the real stereo OpenXR FOV too; every other game as before.
+    if ((experiment.views4 && XR_SUCCEEDED(r) && views && countOutput) || (stereo && game->adapter_qvfr()))
         game->qvfr_note_views(views, std::min(*countOutput, capacity));
+
+    if (experiment.views4 && XR_SUCCEEDED(r) && views && countOutput) {
         if (views4_outline_on() && *countOutput >= 2 && capacity >= 2) {
             std::lock_guard guard(v4outline.mutex);
             v4outline.fov[0] = views[0].fov;
@@ -106,7 +200,7 @@ XrResult locate_views(XrSession session, const XrViewLocateInfo* info, XrViewSta
             }
             // Gaze: where the gaze ray points in each eye's frame (canted displays rotate each eye), as
             // tangents; the focus cameras turn towards it, clamped against the FOV ACE renders with
-            // (fill_focus_cameras). Untracked gaze recentres after kGazeHoldNs. The vertical offset
+            // (fill_focus_cameras). Untracked gaze recentres after kGazeHoldNs. The offset
             // (focus_offset.h) moves the tracked gaze, or the fixed box off each eye's forward axis.
             // A head-locked call (OpenComposite's eyes-to-head query) leaves the gaze to the scene-space one
             // (gaze_skips_space).
@@ -142,32 +236,22 @@ XrResult locate_views(XrSession session, const XrViewLocateInfo* info, XrViewSta
                                                         runtime_gaze(info->space, info->displayTime, direction));
                 steady_gaze(gazing, direction);
                 const int offset = gazing ? experiment.gazeOffsetY : experiment.fixedOffsetY;
-                for (int e = 0; e < 2; ++e) {
-                    if (gazing) {
-                        const XrVector3f d = rotate(qconj(views[e].pose.orientation), direction);
-                        valid[e] = d.z < -0.1f;
-                        if (valid[e]) {
-                            tan[e][0] = d.x / -d.z;
-                            tan[e][1] = d.y / -d.z;
-                        }
-                    } else {
-                        valid[e] = offset != 0;
-                    }
-                }
+                const int offsetX = gazing ? experiment.gazeOffsetX : experiment.fixedOffsetX;
                 // Converging (focus_converge.h): both boxes on the point the eyes look at, the gaze (or the head's
                 // forward axis) out to the fixation distance, each as its eye sees it. Without a distance, parallel.
-                const double fixation = experiment.views4Converge ? game->qvfr_fixation_m() : 0.0;
-                const double distance = fixation > 0 ? fixation : experiment.convergeM;
-                if (distance > 0) {
-                    const XrVector3f eyePos[2] = {views[0].pose.position, views[1].pose.position};
-                    const XrQuaternionf eyeOri[2] = {views[0].pose.orientation, views[1].pose.orientation};
-                    const XrVector3f aim = gazing ? direction : rotate_by(eyes_middle(eyeOri), XrVector3f{0, 0, -1});
-                    converged_tangents(eyePos, eyeOri, eyes_middle(eyePos), aim, distance, tan, valid);
-                    convergence_note(distance, fixation > 0, tan);
-                }
+                bool fromGame = false;
+                const double distance = converge_distance(fromGame);
+                aim_boxes(views, gazing, direction, distance, tan, valid);
+                if (distance > 0)
+                    convergence_note(distance, fromGame, tan);
                 for (int e = 0; e < 2; ++e)
-                    if (valid[e] && offset != 0)
-                        tan[e][1] = static_cast<float>(offset_tan_y(tan[e][1], offset));
+                    if (!gazing && !valid[e] && (offset != 0 || offsetX != 0)) {  // the fixed box, moved off ahead
+                        tan[e][0] = tan[e][1] = 0;
+                        valid[e] = true;
+                    }
+                for (int e = 0; e < 2; ++e)
+                    if (valid[e])
+                        offset_tan(tan[e], offsetX, offset);
                 game->qvfr_set_gaze(tan, valid, gazing);
             }
         }
@@ -206,30 +290,22 @@ XrResult locate_views(XrSession session, const XrViewLocateInfo* info, XrViewSta
                                                     runtime_gaze(info->space, info->displayTime, direction));
             steady_gaze(gazing, direction);
             const int offset = gazing ? experiment.gazeOffsetY : experiment.fixedOffsetY;
-            for (int e = 0; e < 2; ++e) {
-                if (gazing) {
-                    const XrVector3f d = rotate(qconj(views[e].pose.orientation), direction);
-                    valid[e] = d.z < -0.1f;
-                    if (valid[e]) {
-                        tan[e][0] = d.x / -d.z;
-                        tan[e][1] = d.y / -d.z;
-                    }
-                } else {
-                    valid[e] = offset != 0;
+            const int offsetX = gazing ? experiment.gazeOffsetX : experiment.fixedOffsetX;
+            bool fromGame = false;
+            const double distance = converge_distance(fromGame);
+            aim_boxes(views, gazing, direction, distance, tan, valid);
+            if (distance > 0)
+                convergence_note(distance, fromGame, tan);
+            for (int e = 0; e < 2; ++e)
+                if (!gazing && !valid[e] && (offset != 0 || offsetX != 0)) {  // the fixed box, moved off ahead
+                    tan[e][0] = tan[e][1] = 0;
+                    valid[e] = true;
                 }
-            }
-            if (experiment.convergeM > 0) {
-                const XrVector3f eyePos[2] = {views[0].pose.position, views[1].pose.position};
-                const XrQuaternionf eyeOri[2] = {views[0].pose.orientation, views[1].pose.orientation};
-                const XrVector3f aim = gazing ? direction : rotate_by(eyes_middle(eyeOri), XrVector3f{0, 0, -1});
-                converged_tangents(eyePos, eyeOri, eyes_middle(eyePos), aim, experiment.convergeM, tan, valid);
-            }
             float ndc[2][2] = {};
             for (int e = 0; e < 2; ++e) {
                 if (!valid[e])
                     continue;
-                if (offset != 0)
-                    tan[e][1] = static_cast<float>(offset_tan_y(tan[e][1], offset));
+                offset_tan(tan[e], offsetX, offset);
                 const XrFovf& f = views[e].fov;
                 const float halfW = 0.5f * (std::tan(f.angleRight) - std::tan(f.angleLeft));
                 const float halfH = 0.5f * (std::tan(f.angleUp) - std::tan(f.angleDown));
@@ -241,32 +317,11 @@ XrResult locate_views(XrSession session, const XrViewLocateInfo* info, XrViewSta
             replay_probe_set_gaze(ndc);
         }
     }
-    const bool narrowThisFrame = experiment.focusOnly || (experiment.twoLoops && experiment.focusInB && loops.inB);
-    if (narrowThisFrame && capacity > 0 && XR_SUCCEEDED(r)) {
-        XrVector3f direction{0, 0, -1};
-        const bool gazing = experiment.quad && experiment.gaze &&
-                            gaze_direction(session, info->space, info->displayTime, direction);
-        if (experiment.quad)
-            steady_gaze(gazing, direction);
+    if (experiment.focusOnly && capacity > 0 && XR_SUCCEEDED(r)) {  // each eye's view narrowed straight ahead
         for (uint32_t i = 0; i < *countOutput && i < capacity; ++i) {
             const XrFovf before = views[i].fov;
-            double tanX = 0, tanY = 0;
-            if (gazing) {  // gaze ray direction in this eye's frame (canted displays rotate each eye)
-                const XrQuaternionf& q = views[i].pose.orientation;
-                const XrVector3f d = rotate({-q.x, -q.y, -q.z, q.w}, direction);
-                if (d.z < -0.1f) {
-                    tanX = d.x / -d.z;
-                    tanY = d.y / -d.z;
-                }
-            }
-            if (experiment.quad)  // the vertical offset (focus_offset.h), on the gaze or the fixed box
-                tanY = offset_tan_y(tanY, gazing ? experiment.gazeOffsetY : experiment.fixedOffsetY);
-            if (experiment.quad) {
-                turn_view(views[i], experiment.focusFraction, experiment.focus_y(), tanX, tanY);
-            } else {
-                narrow(views[i].fov.angleLeft, views[i].fov.angleRight, experiment.focusFraction, tanX);
-                narrow(views[i].fov.angleDown, views[i].fov.angleUp, experiment.focus_y(), tanY);
-            }
+            narrow(views[i].fov.angleLeft, views[i].fov.angleRight, experiment.focusFraction);
+            narrow(views[i].fov.angleDown, views[i].fov.angleUp, experiment.focus_y());
             if (!focusLogged)
                 logf("experiment focus_only view=%u fov %.4f/%.4f/%.4f/%.4f -> %.4f/%.4f/%.4f/%.4f", i,
                      before.angleLeft, before.angleRight, before.angleUp, before.angleDown, views[i].fov.angleLeft,
@@ -287,6 +342,15 @@ XrResult locate_views(XrSession session, const XrViewLocateInfo* info, XrViewSta
 }
 
 }  // namespace
+
+void dev_pose_set(bool on, float yawDeg, float pitchDeg) {
+    if (!kDevBuild)
+        return;
+    devPoseYaw = yawDeg;
+    devPosePitch = pitchDeg;
+    if (on != devPoseOn.exchange(on))
+        logf("dev pose: %s (yaw %.1f, pitch %.1f deg)", on ? "on" : "off", yawDeg, pitchDeg);
+}
 
 // views4: ACE's two "eyes" are each an outer plus a focus view wide and hold views 0+1 and 2+3 side
 // by side (views4_layout.h). Submit views 0 and 1, the real eyes, as the projection views.

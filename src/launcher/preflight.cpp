@@ -161,6 +161,16 @@ std::vector<Check> preflight_checks(const PreflightInput& in) {
                 trf(L"{exe} could not be read: {path}", {{L"exe", exe}, {L"path", in.gameExe}}));
             break;
         case BuildState::Unsupported: {
+            if (game.anyBuild && game.fingerprinted) {  // QVFR runs on it if its fingerprints match (ACE)
+                Check& c = add("build", CheckTone::Warn, trf(L"{game} build not tested yet", {{L"game", name}}),
+                               trf(L"Its {exe} is newer than this version of Sim-QVFR, or from a beta branch. Sim-QVFR "
+                                   L"checks the game when it starts: if the update changed what Sim-QVFR needs, it stays "
+                                   L"off and the game runs as normal, and the headset says so. Look for a Sim-QVFR update.",
+                                   {{L"exe", exe}}));
+                c.fix = CheckFix::OpenReleases;
+                c.fixLabel = tr(L"Check for an update");
+                break;
+            }
             if (game.anyBuild) {  // QVFR runs on it, from what OpenXR and Direct3D show
                 Check& c = add("build", CheckTone::Warn, trf(L"{game} build not tested yet", {{L"game", name}}),
                                trf(L"Its {exe} is newer than this version of Sim-QVFR, or from a beta branch. "
@@ -382,11 +392,41 @@ std::vector<Check> preflight_checks(const PreflightInput& in) {
         }
     }
 
+    // Turbo mode: Sim-QVFR's and OpenXR Toolkit's would stack (each takes the game's xrWaitFrame off the runtime's
+    // throttle); with Cheeky's frame generation the layer keeps Sim-QVFR's off (the game crashed with Toolkit's).
+    if (in.turbo) {
+        if (in.cheekyFg && in.cheekyLoad) {
+            add("turbo_fg", CheckTone::Warn, tr(L"Turbo mode stays off with frame generation"),
+                trf(L"{game} can crash with a Turbo mode and Cheeky’s frame generation together, so Sim-QVFR keeps "
+                    L"its Turbo mode off while frame generation is on.",
+                    {{L"game", shortName}}));
+        }
+        if (rank(in.layers, kFrameGenerationLayer) >= 0) {
+            add("turbo_vectorxr", CheckTone::Warn, tr(L"Turbo mode stays off with VectorXR"),
+                tr(L"VectorXR’s frame generation is loaded for this launch, so Sim-QVFR keeps its Turbo mode off. Turn "
+                   L"VectorXR off for the game to use Turbo mode."));
+        }
+        if (rank(in.layers, kToolkitLayer) >= 0 && in.toolkitTurbo == 1) {
+            Check& c = add("turbo_twice", CheckTone::Warn, tr(L"Two Turbo modes are on"),
+                           trf(L"Sim-QVFR’s Turbo mode and OpenXR Toolkit’s both take the frame wait off {game}: one "
+                               L"is enough, and both together can upset the frame pacing. Turning Toolkit’s off "
+                               L"changes its setting for {game} only.",
+                               {{L"game", shortName}}));
+            c.fix = CheckFix::TurboOff;
+            c.fixLabel = tr(L"Turn off");
+        }
+    }
+
     // Eye tracking at the last launch.
+    // The runtime never gave the game input focus: no OpenXR action is active then, so the tracker isn't to blame.
     if (method && in.eyeTracked && in.eyeTracker == EyeTracker::Missing) {
         Check& c = add("eye_tracking", CheckTone::Warn, tr(L"No eye tracking at the last launch"),
-                       tr(L"The focus area stayed in the centre. Check that the headset’s eye tracker is on and "
-                          L"calibrated, or choose Fixed foveation."));
+                       in.sessionFocus == 0
+                           ? tr(L"The headset runtime never gave the game input focus, and OpenXR sends the eye gaze "
+                                L"only to the app in focus: the focus area stayed in the centre. Close the runtime’s "
+                                L"dashboard and any overlay or gaze app before the game.")
+                           : tr(L"The focus area stayed in the centre. Check that the headset’s eye tracker is on and "
+                                L"calibrated, or choose Fixed foveation."));
         c.fix = CheckFix::OpenFoveation;
         c.fixLabel = tr(L"Open Foveation");
     }

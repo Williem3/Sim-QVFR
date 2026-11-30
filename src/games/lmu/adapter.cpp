@@ -5,6 +5,7 @@
 #include <algorithm>
 
 #include "../../log.h"
+#include "../../quad/car_lighting.h"
 #include "../identity_adapter.h"
 #include "../diag_switches.h"
 #include "../multi_view.h"
@@ -13,11 +14,11 @@
 #include "../../engine/nr_views.h"
 #include "../../quad/qvfr_settings.h"
 #include "dlss_inputs.h"
+#include "fixation.h"
 #include "qvfr_frame.h"
 #include "game.h"
 #include "mvr_pass.h"
 #include "mvr_probe.h"
-#include "view_probe.h"
 
 namespace lmu {
 namespace {
@@ -56,12 +57,18 @@ public:
         run.fraction = s.focusFraction > 0 ? s.focusFraction : 0.3;
         run.fractionY = s.focusFractionY;
         if (s.ini) {  // the focus mask at launch (live from then on: qvfr_set_focus_mask)
-            const simqvfr::FocusShape shape = simqvfr::read_focus_shape(s.ini);
-            float inset[2 * simqvfr::kFocusCorners];
-            simqvfr::focus_shape_insets(simqvfr::focus_shape_bits(shape), inset);
-            const double radius = shape.corners ? 0.0 : simqvfr::ini_int(s.ini, simqvfr::kCornerRadiusPercent) / 100.0;
-            qvfr_set_focus_mask_now(simqvfr::ini_flag(s.ini, simqvfr::kFocusMask), inset, radius,
+            const simqvfr::FocusArea area = simqvfr::focus_area_of(simqvfr::read_focus_shape(s.ini),
+                                                                   simqvfr::ini_int(s.ini, simqvfr::kCornerRadiusPercent));
+            qvfr_set_focus_mask_now(simqvfr::ini_flag(s.ini, simqvfr::kFocusMask), area,
                                     simqvfr::ini_int(s.ini, simqvfr::kFocusMaskMargin));
+            // Road focus at launch, fixed foveation only (live from then on: qvfr_set_focus_corridor).
+            qvfr_frame_set_corridor(simqvfr::ini_flag(s.ini, simqvfr::kFocusCorridor) &&
+                                        !simqvfr::ini_flag(s.ini, simqvfr::kGaze),
+                                    simqvfr::ini_int(s.ini, simqvfr::kFocusCorridorWidth),
+                                    simqvfr::ini_int(s.ini, simqvfr::kFocusCorridorHeight),
+                                    simqvfr::ini_int(s.ini, simqvfr::kFocusCorridorSpread),
+                                    simqvfr::ini_int(s.ini, simqvfr::kFocusCorridorBlend),
+                                    simqvfr::ini_flag(s.ini, simqvfr::kFocusCorridorShow));
         }
         // Menus (frames without the eye loop) at the native eye, the UI drawn at that size (qvfr_frame.h).
         run.menuNative = !s.ini || GetPrivateProfileIntW(L"experiment", L"lmu_menu_native", 1, s.ini) != 0;
@@ -92,8 +99,11 @@ public:
                 const int slots =
                     s.ini ? static_cast<int>(GetPrivateProfileIntW(L"experiment", L"lmu_car_vectors", 0, s.ini)) : 0;
                 run.carForced = track > 0 || slots > 0;
-                run.carTrack = track > 0 || slots > 0 || playerCars;
-                run.carSlots = slots > 0 ? slots : playerCars ? 2 : 0;
+                // Night car lighting on at launch: the tracking and the slots for it too (they say which pixels are
+                // cars'), DLSS's motion or not.
+                run.carLight = s.ini && simqvfr::read_car_lighting(s.ini).on;
+                run.carTrack = track > 0 || slots > 0 || playerCars || run.carLight;
+                run.carSlots = slots > 0 ? slots : playerCars ? 2 : run.carLight ? 1 : 0;
                 // lmu_car_vectors_ab=N (with them, a measurement): N frames with the cars' motion, N without, in turn.
                 run.carAb = s.ini ? (std::max)(0, static_cast<int>(GetPrivateProfileIntW(L"experiment",
                                                                                          L"lmu_car_vectors_ab", 0, s.ini)))
@@ -119,6 +129,35 @@ public:
                 run.maskAb = !s.ini ? 0 : (std::max)(0, static_cast<int>(GetPrivateProfileIntW(L"experiment", L"lmu_mask_ab", 0,
                                                                                     s.ini)));
                 run.mvrTiming = run.mvrTiming || run.maskAb > 0;
+                // lmu_corridor_ab=N: N frames with the focus views kept to a corridor ahead, N without (qvfr_frame.h).
+                const auto key = [&s](const wchar_t* name, int def) {
+                    return !s.ini ? def : static_cast<int>(GetPrivateProfileIntW(L"experiment", name, def, s.ini));
+                };
+                run.corridorAb = (std::max)(0, key(L"lmu_corridor_ab", 0));
+                // Missing: the player's [quad] focus_corridor_width (live).
+                const int halfCm = key(L"lmu_corridor_half_cm", -1);
+                run.corridorHalfM = halfCm < 0 ? 0.0f : (std::max)(50, halfCm) / 100.0f;
+                // Missing: the player's [quad] focus_corridor_height (live).
+                const int tallCm = key(L"lmu_corridor_tall_cm", -1);
+                run.corridorTallM = tallCm < 0 ? 0.0f : (std::max)(50, tallCm) / 100.0f;
+                run.corridorStartM = (std::max)(0, key(L"lmu_corridor_start_cm", 300)) / 100.0f;
+                run.corridorFarM = static_cast<float>((std::max)(0, key(L"lmu_corridor_far_m", 0)));
+                run.corridorEyeHeightM = (std::max)(30, key(L"lmu_corridor_eye_height_cm", 130)) / 100.0f;
+                run.corridorShow = key(L"lmu_corridor_show", 0) != 0;
+                run.corridorOn = key(L"lmu_corridor", 0) != 0;
+                // Missing: the player's [quad] focus_corridor_blend (live).
+                const int featherCm = key(L"lmu_corridor_feather_cm", -1);
+                run.corridorFeatherM = featherCm < 0 ? -1.0f : featherCm / 100.0f;
+                run.corridorBandPct = std::clamp(key(L"lmu_corridor_dlss_band_pct", -1), -1, 100);
+                run.corridorBandPadPct = std::clamp(key(L"lmu_corridor_dlss_band_pad_pct", 6), 0, 50);
+                run.corridorCarCm = std::clamp(key(L"lmu_corridor_car_cm", -1), -1, 1000);
+                // Missing: the player's [quad] focus_corridor_spread (live).
+                run.corridorSpreadDeg = std::clamp(key(L"lmu_corridor_spread_deg", -1), -1, 60);
+                run.corridorFeatherGrowthPct = std::clamp(key(L"lmu_corridor_feather_growth_pct", 3), 0, 50);
+                run.corridorDropPct = std::clamp(key(L"lmu_corridor_drop_pct", 15), 0, 100);
+                run.corridorSlopeDeg = static_cast<float>(std::clamp(key(L"lmu_corridor_road_slope_deg", 35), 5, 75));
+                run.corridorCentreM = (std::max)(0, key(L"lmu_corridor_centre_cm", 600)) / 100.0f;
+                run.mvrTiming = run.mvrTiming || run.corridorAb > 0;
                 // lmu_mvr_lose_at=N: the focus views lost from scene frame N for 1800 scene frames (the recovery's test).
                 run.loseAt = !s.ini ? 0 : (std::max)(0, static_cast<int>(GetPrivateProfileIntW(L"experiment", L"lmu_mvr_lose_at", 0,
                                                                                   s.ini)));
@@ -131,16 +170,12 @@ public:
         // keys: lmu_dlss_jitter=0, lmu_dlss_vectors=0: without that input (a comparison); lmu_dlss_view_inverse,
         // lmu_dlss_jitter_flip_x/_y: the inputs' conventions, should the log's gate (lmu_dlss_gate=1) or the picture
         // say they are the other way round.
-        // Any game build (qvfr_frame.h qvfr_frame_known_build): lmu_build_free=1 takes the game's facts from OpenXR and
-        // Direct3D on a known build too, as on any other.
-        run.buildFree = s.ini && GetPrivateProfileIntW(L"experiment", L"lmu_build_free", 0, s.ini) != 0;
         // lmu_viewport_reads=0/1/2 (an A/B; mvr_pass.h mvr_viewport_reads): who is given the game's own viewports.
         run.viewportReads = s.ini ? static_cast<int>(GetPrivateProfileIntW(L"experiment", L"lmu_viewport_reads", 1, s.ini))
                                   : 1;
         simqvfr::DlssRun dlss;
         dlss.tag = "lmu dlss";
-        // Each pass's camera for DLSS (dlss_inputs.cpp): the game's renderer's on a known build, what the pass's draws
-        // upload on any other (view_pair.h).
+        // Each pass's camera for DLSS (dlss_inputs.cpp): what the pass's draws upload (view_pair.h), on every build.
         dlssPossible_ = run.trackerDrives;
         if (s.ini) {
             const auto key = [&](const wchar_t* name, int fallback) {
@@ -158,6 +193,9 @@ public:
             dlss.vectors = key(L"lmu_dlss_vectors", 1) != 0;
             dlss.viewInverse = key(L"lmu_dlss_view_inverse", 0) != 0;
             dlss.depthReversed = key(L"lmu_dlss_depth_reversed", 1) != 0;
+            // lmu_fixation=0: no depth read for the focus boxes' convergence (fixation.h): they stay parallel.
+            fixation_ = key(L"lmu_fixation", 1) != 0;
+            depthReversed_ = dlss.depthReversed;
             // lmu_dlss_car=0: the cockpit treated as the world. lmu_dlss_car_box_cm: the car's box about the head, in
             // centimetres to the left, right, down, up, front and back (engine/dlss_views.h).
             dlss.car = key(L"lmu_dlss_car", 1) != 0;
@@ -176,6 +214,27 @@ public:
             // lmu_dlss_glass_near_cm (300): DLSS's depth from before the transparents only where they lie nearer than
             // this (the player's car's glass); 0 everywhere (DlssRun::depthCopyNear).
             dlss.depthCopyNear = std::clamp(key(L"lmu_dlss_glass_near_cm", 300), 0, 100000) / 100.0;
+            // The lights' glow (engine/dlss_views.h DlssRun::lightGlow): the player's [dlss] light_glow (live). At night
+            // DLSS's exposure at Low and High, tuning for tests: lmu_dlss_glow_low_x10000 (500: x0.05),
+            // lmu_dlss_glow_high_x10000 (100: x0.01); night at a scene brightness of lmu_glow_adapt_night_x10000 (100:
+            // 0.01) or less, none from lmu_glow_adapt_day_x10000 (1000: 0.1); the knee lmu_glow_knee_x100 (300: 3.0) or
+            // lmu_glow_knee_relative (100) times the brightness, its strength lmu_glow_knee_slope_x100 (100: 1);
+            // lmu_glow_trail_cycle=N (frames a step) the A/B cycle (Off, High) with its measure. Bright lights (200,
+            // PR 41's merge): lmu_dlss_highlight_floor_x100 (2000: luminance 20.0), lmu_dlss_highlight_ratio_x100 (400:
+            // four times the upscaler's), lmu_dlss_highlight_strength (100 percent).
+            dlss.lightGlow = player.lightGlow == simqvfr::kLightGlowBrightLights ? player.lightGlow
+                                                                                 : std::clamp(player.lightGlow, 0, 100);
+            dlss.highlightFloor = std::clamp(key(L"lmu_dlss_highlight_floor_x100", 2000), 0, 1000000) / 100.0;
+            dlss.highlightRatio = std::clamp(key(L"lmu_dlss_highlight_ratio_x100", 400), 100, 10000) / 100.0;
+            dlss.highlightStrength = std::clamp(key(L"lmu_dlss_highlight_strength", 100), 0, 100) / 100.0;
+            dlss.glowScaleLow = std::clamp(key(L"lmu_dlss_glow_low_x10000", 500), 1, 10000) / 10000.0;
+            dlss.glowScaleHigh = std::clamp(key(L"lmu_dlss_glow_high_x10000", 100), 1, 10000) / 10000.0;
+            dlss.adaptNight = std::clamp(key(L"lmu_glow_adapt_night_x10000", 100), 1, 10000000) / 10000.0;
+            dlss.adaptDay = std::clamp(key(L"lmu_glow_adapt_day_x10000", 1000), 2, 100000000) / 10000.0;
+            dlss.kneeLevel = std::clamp(key(L"lmu_glow_knee_x100", 300), 1, 100000) / 100.0;
+            dlss.kneeSlope = std::clamp(key(L"lmu_glow_knee_slope_x100", 100), 10, 10000) / 100.0;
+            dlss.kneeRelative = std::clamp(key(L"lmu_glow_knee_relative", 100), 1, 100000);
+            dlss.glowTrailCycle = std::clamp(key(L"lmu_glow_trail_cycle", 0), 0, 100000);
             // AMD FSR in DLSS's place (engine/fsr_upscale.h; experimental): wherever DLSS can't run (not an NVIDIA GPU,
             // or NGX refuses to start), the launcher's FSR card. On an RTX card, lmu_fsr=1 (a test) lets [dlss]
             // upscaler=fsr choose it, live. lmu_fsr_provider=3 the newest FSR 3.x even where FSR 4 is offered;
@@ -191,6 +250,7 @@ public:
                 simqvfr::log_line("lmu dlss: asked for, but this run has no multi-view path: off");
                 dlss.views = 0;
             }
+            bright_lights_unused(player.lightGlow, dlss.views > 0);
         }
         dlss_use_lmu_inputs();  // the pass's matrices from the game's renderer
         simqvfr::dlss_start(dlss);
@@ -219,6 +279,8 @@ public:
             set_scales(simqvfr::views4_live_one_size(s.layout, s.layout.outer, s.layout.focus, s.layout.focusHeight));
         return qvfr_;
     }
+    // How far the eyes look (fixation.h): the layer converges both eyes' focus boxes there.
+    double qvfr_fixation_m() const override { return qvfr_ ? fixation_m() : 0.0; }
     void qvfr_set_gaze(const float (&tan)[2][2], const bool (&valid)[2], bool) override {
         if (qvfr_)
             qvfr_frame_set_gaze(tan, valid);
@@ -227,14 +289,19 @@ public:
         if (qvfr_)
             qvfr_frame_set_box(focus, focusY);
     }
-    void qvfr_set_focus_mask(bool on, const float (&inset)[8], double cornerRadius, int marginTexels) override {
+    void qvfr_set_focus_mask(bool on, const simqvfr::FocusArea& area, int marginTexels) override {
         if (qvfr_)
-            qvfr_set_focus_mask_now(on, inset, cornerRadius, marginTexels);
+            qvfr_set_focus_mask_now(on, area, marginTexels);
     }
-    static void qvfr_set_focus_mask_now(bool on, const float (&inset)[8], double cornerRadius, int marginTexels) {
-        simqvfr::FocusArea area;
-        std::copy(std::begin(inset), std::end(inset), area.inset);
-        area.radius = area.corners() ? 0.0f : static_cast<float>(cornerRadius);
+    void qvfr_set_focus_visible(const float (&visible)[4]) override {
+        if (qvfr_)
+            qvfr_frame_set_focus_visible(visible);
+    }
+    void qvfr_set_focus_corridor(bool on, int widthM, int heightDm, int spreadDeg, int blendDm, bool show) override {
+        if (qvfr_)
+            qvfr_frame_set_corridor(on, widthM, heightDm, spreadDeg, blendDm, show);
+    }
+    static void qvfr_set_focus_mask_now(bool on, const simqvfr::FocusArea& area, int marginTexels) {
         qvfr_frame_set_focus_mask(on, area, marginTexels > 0 ? static_cast<unsigned>(marginTexels) : 0u);
     }
     // Live resolution: each pass at its own render scale inside the launch-size targets (qvfr_frame.h). On for QVFR
@@ -259,6 +326,7 @@ public:
     }
     void session_destroyed() override {
         IdentityAdapter::session_destroyed();
+        fixation_stop();
         simqvfr::dlss_shutdown();  // its features and NGX belong to the session's device
     }
     // DLAA's jitter (engine/dlss_views.h): the last thing done to the FOV the game locates.
@@ -279,8 +347,10 @@ public:
                 simqvfr::log_line("lmu dlss: turned on, but this run has no multi-view path: off");
             dlssRefusedLogged_ = true;
             dlssSettings_ = settings;
+            bright_lights_unused(settings.lightGlow, false);
             return;
         }
+        bright_lights_unused(settings.lightGlow, settings.on);
         if (settings.folder != dlssSettings_.folder)
             simqvfr::log_line("lmu dlss: the nvngx_dlss.dll folder changed: it applies at the next launch");
         dlssSettings_ = settings;
@@ -290,6 +360,7 @@ public:
         live.preset = settings.focusPreset;
         live.eyePreset = settings.eyePreset;
         live.textureSharpening = settings.textureSharpening;
+        live.lightGlow = settings.lightGlow;
         live.upscaler = fsrAllowed_ ? settings.upscaler : 0;
         simqvfr::dlss_live(live);
         qvfr_frame_cars_wanted(settings.on && settings.carVectors);  // the cars' tracking only for an upscaler using it
@@ -310,6 +381,9 @@ public:
             qvfr_frame_mask_taken(viewIndex);
     }
     bool qvfr_take_frame(simqvfr::Views4Frame& frame) override { return qvfr_ && qvfr_frame_record(frame); }
+    bool qvfr_car_light_costs(double& gpuMs, double& cpuMs) const override {
+        return mvr_car_light_costs(gpuMs, cpuMs);
+    }
     simqvfr::games::QvfrMultiView qvfr_multi_view() const override {
         return qvfr_ ? qvfr_frame_multi_view() : simqvfr::games::QvfrMultiView::none;
     }
@@ -336,7 +410,6 @@ public:
         IdentityAdapter::instance_created(ini, mode);
         if (!analysis())
             return;
-        viewProbe_ = GetPrivateProfileIntW(L"experiment", L"lmu_view_probe", 0, ini) != 0 && view_probe_start();
         // Multi-view rendering (with lmu_qvfr): the probe keeps the converted shaders, attached to the game's
         // (mvr_pass.h), its shaders named for the traces. The layer decides the same at xrCreateInstance (config.cpp).
         // lmu_mvr_probe=1 without it: every vertex shader converted and created through NVAPI, log only.
@@ -348,12 +421,12 @@ public:
         if (mvrProbe_)
             mvr_probe_device(device);
         qvfr_frame_device(device);
+        if (qvfr_ && fixation_)
+            fixation_start(device, depthReversed_);
     }
     void frame_end() override {
         if (mvrProbe_)
             mvr_probe_frame_end();
-        if (viewProbe_)
-            view_probe_frame_end();
     }
 
 private:
@@ -363,15 +436,26 @@ private:
         // Per axis (side by side for MVR): each view's share of the target's width and height.
         qvfr_frame_set_live_axes(2 * live.width[0], 2 * live.height[0], 2 * live.width[2], 2 * live.height[2]);
     }
-    bool viewProbe_ = false;
     bool mvrProbe_ = false;
     bool qvfr_ = false;
+    bool fixation_ = true;       // [experiment] lmu_fixation
+    bool depthReversed_ = true;  // lmu_dlss_depth_reversed
     // The player's DLSS settings as last applied, and whether this run can run DLSS at all (the multi-view path).
     simqvfr::DlssSettings dlssSettings_;
     bool fsrAllowed_ = false;  // [experiment] lmu_fsr: AMD FSR may run the views
     simqvfr::NrSettings nrSettings_;
     simqvfr::games::DiagSwitches diag_;  // lmu_diag=1
     bool dlssPossible_ = false, dlssRefusedLogged_ = false;
+    bool brightUnusedLogged_ = false;  // bright_lights_unused said its line
+    // Bright lights chosen ([dlss] light_glow 200) with none of Sim-QVFR's upscalers running the views (the game's own
+    // MSAA or FSR 1, or none): the loss it makes up for comes from our upscaler, so nothing runs; said once.
+    void bright_lights_unused(int lightGlow, bool upscalerRuns) {
+        if (lightGlow != simqvfr::kLightGlowBrightLights || upscalerRuns || brightUnusedLogged_)
+            return;
+        brightUnusedLogged_ = true;
+        simqvfr::log_line("lmu dlss: the lights' glow Bright lights chosen, but none of Sim-QVFR's upscalers (DLSS or "
+                          "AMD FSR) runs the views: nothing to merge (the loss comes from our upscaler)");
+    }
 };
 
 }  // namespace

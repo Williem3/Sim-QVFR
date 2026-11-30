@@ -5,10 +5,13 @@
 #include <filesystem>
 #include <string>
 
+#include "dev_build.h"
 #include "engine/dlss_math.h"
 #include "probe/cpu_isolation.h"
 #include "engine/dlss_settings.h"
+#include "games/ace/fingerprint_gate.h"
 #include "games/game.h"
+#include "games/qvfr_off.h"
 #include "games/multi_view.h"
 #include "ini_put.h"
 #include "input/hotkeys.h"
@@ -45,6 +48,16 @@ games::GameFeatures game_features() {
     return f;
 }
 
+const char* stock_refusal() {
+    if (experiment.crop().on())
+        return "the FOV crop is on: Stock is the whole view (turn the crop off)";
+    const Views4Layout& l = experiment.views4Layout;
+    if (experiment.replayCompose && (experiment.eyeScale < 0.995 || l.cropWidth < 0.999 || l.cropHeight < 0.999))
+        return "ACE launched below the native eye (periphery under 100% or a crop): Stock needs periphery 100% and no "
+               "crop at launch, QVFR then lowers the periphery live";
+    return nullptr;
+}
+
 LiveSettings read_live(const wchar_t* ini) {
     LiveSettings l;
     const games::GameFeatures features = game_features();
@@ -56,13 +69,24 @@ LiveSettings read_live(const wchar_t* ini) {
         l.objectDetail = ini_int(ini, kObjectDetail);
     if (features.sharpening)
         l.sharpen = ini_int(ini, kSharpenPercent);
+    if (features.peripheryTextureMatch)
+        l.textureMatch = ini_int(ini, kPeripheryTextureMatch);
+    if (features.leafEdges) {
+        l.leafTrees = ini_int(ini, kLeafEdgesTrees);
+        l.leafFences = ini_int(ini, kLeafEdgesFences);
+    }
     if (features.sharpening)  // every game whose compositor runs (as sharpening)
         l.color = read_color_grade(ini);
+    if (features.carLighting)  // night car lighting (the game reads it each frame: quad/car_lighting.h)
+        l.carLight = read_car_lighting(ini);
     l.outputDensityMax = ini_int(ini, kOutputDensityMax);
     if (features.eyeOff)
         l.eyeOff = eye_off_from_ini(ini_int(ini, kEyeOff));
+    if (features.showcase)
+        l.stock = ini_flag(ini, kStock);
     const int isolateExperiment = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"cpu_isolate", 0, ini)), 0, 100000);
     l.cpuIsolate = isolateExperiment ? isolateExperiment : ini_flag(ini, kCpuIsolateMain) ? 1 : 0;
+    l.turbo = ini_flag(ini, kTurbo);
     l.focusFraction = ini_int(ini, kFocusPercent) / 100.0;
     // Missing (or 0): focus_percent's, as views4_sizes takes 0.
     const int heightPercent = ini_raw(ini, kFocusHeightPercent, 0);
@@ -70,7 +94,7 @@ LiveSettings read_live(const wchar_t* ini) {
     l.feather = ini_int(ini, kFeatherPercent) / 100.0;
     l.cornerRadius = ini_int(ini, kCornerRadiusPercent) / 100.0;
     l.shape = read_focus_shape(ini);
-    if (l.shape.corners)
+    if (l.shape.custom)
         l.cornerRadius = 0;
     l.border = ini_flag(ini, kDebugBorder);
     // Linear values; teal is #00A0A0 in sRGB. Green (LiveSettings' own) for anything else.
@@ -86,6 +110,14 @@ LiveSettings read_live(const wchar_t* ini) {
     l.focusQuadDistance = read_focus_quad_distance(ini);
     l.focusMask = ini_flag(ini, kFocusMask);
     l.focusMaskMargin = ini_int(ini, kFocusMaskMargin);
+    if (features.focusCorridor) {
+        l.focusCorridor = ini_flag(ini, kFocusCorridor);
+        l.focusCorridorWidth = ini_int(ini, kFocusCorridorWidth);
+        l.focusCorridorHeight = ini_int(ini, kFocusCorridorHeight);
+        l.focusCorridorSpread = ini_int(ini, kFocusCorridorSpread);
+        l.focusCorridorBlend = ini_int(ini, kFocusCorridorBlend);
+        l.focusCorridorShow = ini_flag(ini, kFocusCorridorShow);
+    }
     return l;
 }
 
@@ -166,6 +198,9 @@ bool native_quad_wanted(std::string* why) {
 
 void load_experiment() {
     const std::wstring ini = experiment_ini();
+    // [experiment] qvfr_off_test (games/qvfr_off.h, development builds): before the game's start asks it.
+    games::qvfr_off_test_load(ini.c_str());
+    game->configure(ini.c_str());  // the adapter's own launch keys, before any of its flags is read below
     wchar_t mode[32] = {};
     GetPrivateProfileStringW(L"experiment", L"mode", L"off", mode, 32, ini.c_str());
     // [experiment] baseline=1: mode=off whatever `mode` says (the launcher writes its own mode at every launch),
@@ -174,6 +209,12 @@ void load_experiment() {
     if (baseline) {
         logf("experiment: baseline=1: running as mode=off (ini mode=%ls), measuring", mode);
         wcscpy_s(mode, L"off");
+    }
+    // Two-Loop (mode=quad, the two_loops experiment) is gone. An ini still set to it runs QVFR (the launcher writes
+    // views4 at its next save).
+    if (parse_render_mode(mode) == IniRenderMode::Deprecated) {
+        logf("experiment: mode=%ls is Two-Loop, which is removed: running as QVFR (views4)", mode);
+        wcscpy_s(mode, L"views4");
     }
     // A game known by its identity alone (no QVFR yet, games/adapter.h): log only, whatever the ini says.
     // mode=off, the session and swapchain logging on (probes), and nothing that changes what it renders.
@@ -188,27 +229,41 @@ void load_experiment() {
         logf("experiment: %ls has no QVFR yet: log only, running as mode=off (ini mode=%ls)", game->info()->name, mode);
     if (logOnly)
         wcscpy_s(mode, L"off");
-    // ACE's QVFR: the API path (state.h apiPath) unless the deprecated 4views path is asked for. It runs as mode=off
-    // underneath (ACE renders its own two eyes; nothing of views4's), with the replay keys defaulting on below.
+    // A game whose adapter makes QVFR at the D3D11 level (RF2, adapter.h adapter_qvfr): mode=off whatever the ini says
+    // (views4 would resize the eyes the adapter draws into), the performance overlay and the reports on.
+    const bool adapterQvfr = !logOnly && game->adapter_qvfr();
+    if (adapterQvfr) {
+        logf("experiment: %ls has QVFR at the D3D11 level (its adapter): the layer runs as mode=off (ini mode=%ls)",
+             game->info()->name, mode);
+        wcscpy_s(mode, L"off");
+    }
+    // ACE's QVFR: the API path (state.h apiPath), whatever else the ini asks for. It runs as mode=off underneath (ACE
+    // renders its own two eyes; nothing of views4's), with the replay keys defaulting on below.
     {
         const bool ace = std::strcmp(game->info()->id, "ace") == 0;
         const bool qvfr = !baseline && !logOnly && parse_render_mode(mode) == IniRenderMode::Qvfr;
-        const bool legacy = GetPrivateProfileIntW(L"experiment", L"ace_legacy_views4", 0, ini.c_str()) != 0;
-        experiment.apiPath = ace && qvfr && !legacy;
+        experiment.apiPath = ace && qvfr;
+        // ACE's fingerprints of this build (games/ace/fingerprint.h), the first ones here: before ACE is given its eyes'
+        // sizes and before its single-pass stereo is written. One that fails: mode=off (the game as without Sim-QVFR).
+        if (experiment.apiPath) {
+            std::string why;
+            if (!ace_fingerprints_start(ini.c_str(), &why)) {
+                logf("experiment: ACE's QVFR off for this launch (fingerprint %s): running as mode=off (ini mode=%ls)",
+                     why.c_str(), mode);
+                experiment.apiPath = false;
+                experiment.aceFingerprintOff = true;
+                games::qvfr_off(games::QvfrOffReason::GameBuild, ("ACE fingerprint " + why).c_str());  // the notice
+                wcscpy_s(mode, L"off");
+            }
+        }
         experiment.ownQvfr = ownPath || experiment.apiPath;
         experiment.cpuSettings = !baseline && (!logOnly || ownPath);  // a baseline measures the game as it runs without us
         if (experiment.apiPath) {
-            log_line("experiment: ACE's QVFR: the API path (its own two eyes, the focus views replayed at the D3D12 level; "
-                     "ace_legacy_views4=1 for the old 4views path)");
+            log_line("experiment: ACE's QVFR: the API path (its own two eyes, the focus views replayed at the D3D12 level)");
             wcscpy_s(mode, L"off");
-        } else if (ace && qvfr) {
-            log_line("experiment: ACE's QVFR: the legacy 4views path (ace_legacy_views4=1); DEPRECATED, to be removed in a "
-                     "later release: the API path is the default");
         }
     }
     experiment.focusOnly = _wcsicmp(mode, L"focus_only") == 0;
-    experiment.doubleRender = _wcsicmp(mode, L"double_render") == 0;
-    experiment.views3 = _wcsicmp(mode, L"views3") == 0;
     experiment.views4 = parse_render_mode(mode) == IniRenderMode::Qvfr;
     wcscpy_s(experiment.mode, mode);
     experiment.views4ShowCopies = GetPrivateProfileIntW(L"experiment", L"views4_show_copies", 0, ini.c_str()) != 0;
@@ -280,6 +335,9 @@ void load_experiment() {
         experiment.replayCostAb = GetPrivateProfileIntW(L"experiment", L"replay_cost_ab", 0, ini.c_str()) != 0;
         experiment.replaySky = GetPrivateProfileIntW(L"experiment", L"replay_sky", api, ini.c_str()) != 0;
         experiment.replayTyres = GetPrivateProfileIntW(L"experiment", L"replay_tyres", 1, ini.c_str()) != 0;
+        experiment.replayFlagsWidth = GetPrivateProfileIntW(L"experiment", L"replay_flags_width", 1, ini.c_str()) != 0;
+        experiment.replayDepthFade =GetPrivateProfileIntW(L"experiment", L"replay_depth_fade", 1, ini.c_str()) != 0;
+        experiment.replayFixation = GetPrivateProfileIntW(L"experiment", L"replay_fixation", 1, ini.c_str()) != 0;
         experiment.replayDiagMode = GetPrivateProfileIntW(L"experiment", L"replay_diag", 0, ini.c_str());
         experiment.replayDiag = experiment.replayDiagMode == 1;
         experiment.replayPost = GetPrivateProfileIntW(L"experiment", L"replay_post", api, ini.c_str()) != 0;
@@ -296,19 +354,27 @@ void load_experiment() {
         {  // the API path's DLSS presets, by letter (F the cheaper older model, K, M ...); empty: ACE's own
             // [dlss] eye_preset (K or F) and focus_preset (empty: ACE's own), the headset menu's two items
             const DlssSettings player = read_dlss_settings(ini.c_str());
-            // The periphery (ACE's own eyes): F. K smeared the right eye's periphery in ACE, on the game's own feature too
-            // and with ACE's own jitter (2026-11-13 runs 22:39 and after), F was clean; pinned to F on the API path until
-            // K's smear is explained (2026-11-14, the user: a later release).
-            experiment.replayDlssEyePreset = experiment.apiPath ? 6 : player.eyePreset;
+            // The periphery (ACE's own eyes): the menu's preset (K or F), from ACE's first DLSS feature. K's right-eye
+            // smear was NGX reading the right eye at x past 0 (replay_dlss_right_own_inputs fixes it), and a feature
+            // remade mid-session; a live change now waits for ACE's next feature (replay_dlss_eye_remake=1 remakes).
+            experiment.replayDlssEyePreset = player.eyePreset;
+            experiment.replayDlssEyeRemake = GetPrivateProfileIntW(L"experiment", L"replay_dlss_eye_remake", 0, ini.c_str()) != 0;
             experiment.replayDlssFocusPreset = player.focusPreset;
             experiment.replayDlssFocusScale = player.focusScale;  // the focus views' mode: DLAA 100, 67, 58, 50
             experiment.replayDlssJitterX =
                 std::clamp(GetPrivateProfileIntW(L"experiment", L"replay_dlss_jitter_x_percent", 50, ini.c_str()), 10u, 200u) / 100.0;
             experiment.replayDlssPeripheryDlaa =
                 GetPrivateProfileIntW(L"experiment", L"replay_dlss_periphery_dlaa", 0, ini.c_str()) != 0;
+            // The right eye's DLSS from copies of its inputs at x 0: preset K smeared the right eye read at x past 0 of
+            // ACE's double-wide targets (2026-11-24 headset runs, F didn't).
+            experiment.replayDlssRightOwnInputs =
+                GetPrivateProfileIntW(L"experiment", L"replay_dlss_right_own_inputs", 1, ini.c_str()) != 0;
             if (experiment.replayDlss)
                 logf("experiment: API path DLSS: NGX told %.0f%% of ACE's horizontal jitter; periphery DLAA in every in-game "
-                     "mode %s", experiment.replayDlssJitterX * 100, experiment.replayDlssPeripheryDlaa ? "on" : "off");
+                     "mode %s; the right eye's DLSS %s",
+                     experiment.replayDlssJitterX * 100, experiment.replayDlssPeripheryDlaa ? "on" : "off",
+                     experiment.replayDlssRightOwnInputs ? "from inputs of its own at x 0 (replay_dlss_right_own_inputs=1)"
+                                                         : "from ACE's double-wide inputs at their x offset");
             if (experiment.replayDlss && (experiment.replayDlssEyePreset || experiment.replayDlssFocusPreset))
                 logf("experiment: API path DLSS presets: the eyes (periphery) %d, the focus views %d (0: ACE's own)",
                      experiment.replayDlssEyePreset, experiment.replayDlssFocusPreset);
@@ -327,7 +393,7 @@ void load_experiment() {
         std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"cpu_profile_slow_ms", 0, ini.c_str())), 0, 1000);
     experiment.measure =
         GetPrivateProfileIntW(L"experiment", L"measure", 0, ini.c_str()) != 0 || experiment.cpuProfile || baseline ||
-        experiment.apiPath;  // (the overlay's GPU and thread figures, as views4 has them)
+        adapterQvfr || experiment.apiPath;  // (the overlay's GPU and thread figures, as views4 has them)
     experiment.passCensusFrame = std::max(1u, GetPrivateProfileIntW(L"experiment", L"pass_census_frame", 1500, ini.c_str()));
     experiment.views4FocusCull = GetPrivateProfileIntW(L"experiment", L"views4_focus_cull", 0, ini.c_str()) != 0;
     experiment.views4FocusCullMargin =
@@ -335,6 +401,7 @@ void load_experiment() {
         100.0;
     experiment.uavBarriers = GetPrivateProfileIntW(L"experiment", L"pass_census_uav_barriers", 0, ini.c_str()) != 0;
     experiment.views4DlssLive = GetPrivateProfileIntW(L"experiment", L"views4_dlss_live", 1, ini.c_str()) != 0;
+    experiment.carLightAtLaunch = game_features().carLighting && read_car_lighting(ini.c_str()).on;
     experiment.textureSharpeningAtLaunch = simqvfr::read_dlss_settings(ini.c_str()).textureSharpening != 0;
     {
         wchar_t watch[512] = {};
@@ -346,25 +413,28 @@ void load_experiment() {
     experiment.gpuValidation = GetPrivateProfileIntW(L"experiment", L"d3d12_debug", 0, ini.c_str()) >= 2;
     experiment.pixCaptureFrame = GetPrivateProfileIntW(L"experiment", L"pix_capture_frame", 0, ini.c_str());
     experiment.pixCaptureHotkey = GetPrivateProfileIntW(L"experiment", L"pix_capture_hotkey", 0, ini.c_str()) != 0;
+    // A diagnostic hotkey: development builds only (dev_build.h).
+    experiment.logCppExceptions =
+        simqvfr::kDevBuild && GetPrivateProfileIntW(L"experiment", L"log_cpp_exceptions", 0, ini.c_str()) != 0;
+    experiment.replayCensusHotkey =
+        simqvfr::kDevBuild && GetPrivateProfileIntW(L"experiment", L"replay_census_hotkey", 0, ini.c_str()) != 0;
     experiment.d3d11CaptureFrame = GetPrivateProfileIntW(L"experiment", L"d3d11_capture_frame", 0, ini.c_str());
     // d3d11_capture_hotkey=1: tracked from the start with a frame never reached; the frame capture hotkey arms the next.
     experiment.d3d11CaptureHotkey = GetPrivateProfileIntW(L"experiment", L"d3d11_capture_hotkey", 0, ini.c_str()) == 1;
     if (experiment.d3d11CaptureHotkey && experiment.d3d11CaptureFrame == 0)
         experiment.d3d11CaptureFrame = 0xFFFFFFFFu;
-    experiment.quad = _wcsicmp(mode, L"quad") == 0;
-    experiment.twoLoops = parse_render_mode(mode) == IniRenderMode::TwoLoop;  // quad too (its frame B the focus box)
-    experiment.focusInB = experiment.quad || GetPrivateProfileIntW(L"experiment", L"b_focus", 0, ini.c_str()) != 0;
     const LiveSettings settings = read_live(ini.c_str());
     experiment.focusFraction = settings.focusFraction;
     experiment.focusFractionY = settings.focusFractionY;
     experiment.feather = settings.feather;
     experiment.cornerRadius = settings.cornerRadius;
-    experiment.focusShape = focus_shape_bits(settings.shape);
-    {  // the focus mask at launch (live from then on: live_apply); a game that starts later keeps it until then
-        float inset[2 * kFocusCorners];
-        focus_shape_insets(experiment.focusShape.load(), inset);
-        game->qvfr_set_focus_mask(settings.focusMask, inset, settings.cornerRadius, settings.focusMaskMargin);
-    }
+    experiment.focusShape.store(focus_shape_words(settings.shape));
+    // the focus mask at launch (live from then on: live_apply); a game that starts later keeps it until then
+    game->qvfr_set_focus_mask(settings.focusMask, focus_area_from(focus_shape_words(settings.shape), settings.cornerRadius),
+                              settings.focusMaskMargin);
+    game->qvfr_set_focus_corridor(settings.focusCorridor && !settings.gaze,  // road focus, likewise (fixed foveation)
+                                  settings.focusCorridorWidth, settings.focusCorridorHeight,
+                                  settings.focusCorridorSpread, settings.focusCorridorBlend, settings.focusCorridorShow);
     experiment.border = settings.border;
     experiment.borderAtLaunch = settings.border;
     std::memcpy(experiment.borderColor, settings.borderColor, sizeof(experiment.borderColor));
@@ -377,7 +447,7 @@ void load_experiment() {
         GetPrivateProfileStringW(L"quad", L"converge_m", L"0", text, 32, ini.c_str());
         experiment.convergeM = std::clamp(_wtof(text), 0.0, 1000.0);
     }
-    if (experiment.views4)
+    if (experiment.views4 || experiment.replayCompose || game->wants_gaze())
         logf("experiment: the focus boxes converge %s%s", experiment.views4Converge ? "at the game's fixation distance" : "",
              experiment.convergeM > 0
                  ? (std::string(experiment.views4Converge ? ", else at " : "at ") + std::to_string(experiment.convergeM) +
@@ -387,10 +457,14 @@ void load_experiment() {
         std::clamp(static_cast<int>(GetPrivateProfileIntW(L"quad", L"gaze_poll_hz", 250, ini.c_str())), 30, 1000);
     experiment.fixedOffsetY = settings.offset.fixed;
     experiment.gazeOffsetY = settings.offset.gaze;
+    experiment.fixedOffsetX = settings.offset.fixedX;
+    experiment.gazeOffsetX = settings.offset.gazeX;
     experiment.gazeDeadzone = settings.gazeDeadzone;
     experiment.focusQuadDistance = settings.focusQuadDistance;
     experiment.sharpen = settings.sharpen;
+    experiment.textureMatch = settings.textureMatch;
     experiment.colorGrade = color_grade_bits(settings.color);
+    set_car_lighting(settings.carLight);
     experiment.outputDensityMax = settings.outputDensityMax;
     set_eye_off(settings.eyeOff);
     // Applied on the render thread at its next xrEndFrame; nothing in a baseline or a log-only run.
@@ -401,6 +475,12 @@ void load_experiment() {
              settings.cpuIsolate);
     else if (!experiment.cpuSettings)
         log_line("cpu: the game's CPU scheduling left as it is (a baseline or log-only run)");
+    experiment.turbo = settings.turbo;  // armed per frame (layer/session.cpp): logged there when it arms
+    experiment.fgSet = cheeky_fg_set(read_cheeky_settings(ini.c_str()));
+    logf("experiment: turbo %s ([cpu] turbo)",
+         !settings.turbo              ? "off"
+         : experiment.cpuSettings     ? "asked for"
+                                      : "asked for, stays off (a baseline or log-only run)");
     if (settings.eyeOff != kEyeOffNone)
         logf("experiment: %s ([quad] eye_off: that eye shows black)", eye_off_name(settings.eyeOff));
     live.ini = ini;
@@ -435,15 +515,13 @@ void load_experiment() {
             log_line("experiment: diagnostics set in the ini (automatic captures, GPU step timing, A/B probes) are off: they "
                      "run only in a Detailed logs launch (the launcher's Diagnostics pane)");
     }
-    experiment.probes = logOnly || GetPrivateProfileIntW(L"experiment", L"probes", 0, ini.c_str()) != 0;
+    experiment.probes = logOnly || adapterQvfr || GetPrivateProfileIntW(L"experiment", L"probes", 0, ini.c_str()) != 0;
     experiment.hangWatchSeconds = GetPrivateProfileIntW(L"experiment", L"hang_watch_s", game->hang_watch_s(), ini.c_str());
-    // In quad mode this is the outer view's resolution; at most 100 (the shared table's range). Only the modes that render
-    // through it scale what ACE is offered: with mode=off (baseline=1 too) ACE gets the runtime's own size, the
-    // resolution the user set before launch (the launcher writes eye_scale for Two-loop and QVFR's fallback,
-    // so a baseline run got 30% of it, 2026-11-03).
+    // At most 100 (the shared table's range). Only the modes that render through it scale what ACE is offered: with
+    // mode=off (baseline=1 too) ACE gets the runtime's own size, the resolution the user set before launch (the launcher
+    // writes eye_scale for QVFR's fallback, so a baseline run got 30% of it, 2026-11-03).
     const int eyePercent = ini_int(ini.c_str(), kEyeScale);
-    const bool scaledMode = experiment.views4 || experiment.twoLoops || experiment.focusOnly || experiment.doubleRender ||
-                            experiment.views3;
+    const bool scaledMode = experiment.views4 || experiment.focusOnly;
     experiment.eyeScale = scaledMode ? eyePercent / 100.0 : 1.0;
     // baseline_eye_scale=N (measurement only, baseline=1): the game's own two views at N% of the runtime's eye size,
     // for a baseline the native size can't run (ACE at a Pimax's native size runs out of VRAM).
@@ -523,12 +601,17 @@ void load_experiment() {
         runtime_info(L"launch_crop",
                      percent(c.top) + L"," + percent(c.bottom) + L"," + percent(c.outer) + L"," + percent(c.inner));
     }
-    logf("experiment: mode=%ls focus_percent=%.0f b_focus=%d eye_scale=%d feather_percent=%.0f corner_radius_percent=%.0f "
-         "debug_border=%d gaze=%d fixed_offset_y=%d gaze_offset_y=%d (from %ls)",
-         mode, experiment.focusFraction * 100, experiment.focusInB ? 1 : 0, eyePercent, experiment.feather * 100,
+    logf("experiment: mode=%ls focus_percent=%.0f eye_scale=%d feather_percent=%.0f corner_radius_percent=%.0f "
+         "debug_border=%d gaze=%d fixed_offset_y=%d gaze_offset_y=%d fixed_offset_x=%d gaze_offset_x=%d (from %ls)",
+         mode, experiment.focusFraction * 100, eyePercent, experiment.feather * 100,
          experiment.cornerRadius * 100,
-         experiment.border ? 1 : 0, experiment.gaze ? 1 : 0, settings.offset.fixed, settings.offset.gaze, ini.c_str());
+         experiment.border ? 1 : 0, experiment.gaze ? 1 : 0, settings.offset.fixed, settings.offset.gaze,
+         settings.offset.fixedX, settings.offset.gazeX, ini.c_str());
     logf("experiment: focus shape %ls", focus_shape_text(settings.shape).c_str());
+    if (game_features().peripheryTextureMatch)
+        logf("experiment: periphery texture match %d%%%s", settings.textureMatch, settings.textureMatch ? "" : " (off)");
+    if (game_features().leafEdges)
+        logf("experiment: leaf edges: trees %d%%, fences %d%%", settings.leafTrees, settings.leafFences);
     if (game_features().sharpening)
         logf("experiment: sharpening %d%%%s", settings.sharpen, settings.sharpen ? " (CAS on the focus views as they are composed)" : " (off)");
     if (game_features().sharpening)

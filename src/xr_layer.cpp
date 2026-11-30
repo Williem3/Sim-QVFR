@@ -1,6 +1,6 @@
 // XR_APILAYER_SIM_qvfr: logs what the game asks for (views, swapchains, frame submission) and starts the
 // log-only engine probes (probe/probe.cpp) at xrCreateSession. With mode=off nothing alters rendering; the
-// experiments and the quad pipeline are selected in sim-qvfr.ini. This file has the loader side:
+// experiments and QVFR are selected in sim-qvfr.ini. This file has the loader side:
 // GetInstanceProcAddr, the layer order and gaze extension checks, CreateApiLayerInstance and the exported
 // negotiation; the rest is in src/layer/ (layer.h).
 #include <cstring>
@@ -11,12 +11,15 @@
 #include "cheeky/cheeky_host.h"
 #include "games/adapter.h"
 #include "games/game.h"
+#include "games/qvfr_off.h"
 #include "lang.h"
 #include "layer_chain.h"
 #include "log.h"
 #include "probe/dred.h"
+#include "probe/cpp_exceptions.h"
 #include "probe/pix_capture.h"
 #include "games/ace/replay_probe.h"
+#include "games/ace/fingerprint_gate.h"
 #include "games/ace/stereo_flag.h"
 #include "probe/focus_ngx.h"
 #include "xr.h"
@@ -67,6 +70,7 @@ XrResult XRAPI_CALL layerGetInstanceProcAddr(XrInstance instance, const char* na
         SIMQVFR_INTERCEPT(CreateSession)
         SIMQVFR_INTERCEPT(DestroySession)
         SIMQVFR_INTERCEPT(BeginSession)
+        SIMQVFR_INTERCEPT(EndSession)  // turbo's pending wait joined first (layer/turbo.h)
         SIMQVFR_INTERCEPT(WaitFrame)
         SIMQVFR_INTERCEPT(BeginFrame)
         SIMQVFR_INTERCEPT(CreateSwapchain)
@@ -102,6 +106,7 @@ void log_layer_order(const XrApiLayerNextInfo* below) {
     }
     logf("layers below this one: [%s]", names.c_str());
     layersBelow = names;
+    experiment.vectorXrLoaded = vectorxrBelow || GetModuleHandleW(L"XR_APILAYER_DIENERTECH_VECTORXR.dll") != nullptr;
     if (!vectorxrBelow && GetModuleHandleW(L"XR_APILAYER_DIENERTECH_VECTORXR.dll"))
         log_line("VectorXR is loaded above this layer: its frame generation would see the game's four-view image; move "
                  "this layer above VectorXR (machine-wide registration, then VectorXR's layer order)");
@@ -292,15 +297,30 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
     nativeQuad.foveated = foveatedAdded;
     game = &games::adapter_for(thisGame);
     load_experiment();
+    // ACE's fingerprints (games/ace/fingerprint_gate.h): one failed at the start (load_experiment reported it: the game
+    // as without Sim-QVFR and the notice); otherwise ACE's root signatures read as it makes them, from before it makes
+    // its device.
+    if (std::strcmp(thisGame->id, "ace") == 0 && experiment.replayProbe) {
+        if (!experiment.apiPath)  // (the replay probes run on their own, a research mode: their fingerprints too)
+            ace_fingerprints_start(live.ini.c_str());
+        ace_fingerprints_early_hooks();
+    }
     // ACE's API path draws its focus views from ACE's single-pass stereo lists: on before ACE makes its renderer.
-    if (experiment.replayCompose && std::strcmp(thisGame->id, "ace") == 0)
+    if (experiment.replayCompose && std::strcmp(thisGame->id, "ace") == 0 && !ace_fingerprints_closed())
         ace_single_pass_stereo_on();
+    if (experiment.logCppExceptions)
+        cpp_exceptions_log_start();
+    if (experiment.replayProbe == 3 && std::strcmp(thisGame->id, "ace") == 0)
+        replay_probe_early_swap_chain();  // before the game makes its window swap chain
     if (experiment.replayProbe == 3 && ((experiment.replaySky && experiment.replayTiles) || experiment.replayTyres))
         replay_probe_early_sky();  // before the game makes its device and loads its pipelines
     if (experiment.replayProbe == 3 && experiment.replayDlss)
         focus_ngx::set_presets(experiment.replayDlssEyePreset, experiment.replayDlssFocusPreset);
     if (experiment.replayProbe == 3 && experiment.replayDlss)
-        focus_ngx::set_options(static_cast<float>(experiment.replayDlssJitterX), experiment.replayDlssPeripheryDlaa);
+        focus_ngx::set_options(static_cast<float>(experiment.replayDlssJitterX), experiment.replayDlssPeripheryDlaa,
+                               experiment.replayDlssEyeRemake);
+    if (experiment.replayProbe == 3 && experiment.replayDlss)
+        focus_ngx::set_right_own_inputs(experiment.replayDlssRightOwnInputs);
     if (experiment.replayProbe == 3 && experiment.replayDlss)
         focus_ngx::preload();  // NGX's exports detoured before the game makes its DLSS features
     // Where the launcher writes live settings while this ACE runs (live_reload).
@@ -373,6 +393,17 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
     if (experiment.pixCaptureFrame || experiment.pixCaptureHotkey)  // before ACE creates its D3D12 device
         pix_capture_load(experiment.pixCaptureFrame);
     game->instance_created(live.ini.c_str(), experiment.mode);
+    if (!experiment.views4 && game->adapter_qvfr()) {  // QVFR in the adapter (RF2): its focus box and sizes, at once
+        game->qvfr_set_live(experiment.focusFraction.load(), experiment.focus_y(), 1.0 + experiment.feather.load(),
+                            experiment.gaze.load());
+        const Views4Sizes sizes =
+            views4_sizes(live.ini.c_str(), experiment.focusFraction.load(), experiment.focusFractionY.load());
+        game->qvfr_set_density(sizes.outer, sizes.focus, sizes.focusHeight);
+        game->qvfr_set_regulator(read_regulator(live.ini.c_str()), sizes.density);
+        game->qvfr_set_focus_look(experiment.feather.load(), experiment.cornerRadius.load(), experiment.border.load(),
+                                  experiment.borderColor,
+                                  experiment.gaze.load() ? experiment.gazeOffsetY.load() : experiment.fixedOffsetY.load());
+    }
     if (experiment.views4) {
         games::QvfrStart start;
         start.layout = experiment.views4Layout;
@@ -384,14 +415,17 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
         start.focusCullScale = 1.0 + experiment.feather + experiment.views4FocusCullMargin;
         start.focusCullGaze = experiment.gaze && experiment.composing();  // gaze turns only when composing
         start.ini = live.ini.c_str();
-        if (!game->qvfr_start(start)) {
+        // [experiment] qvfr_off_test=1 (development builds; games/qvfr_off.h): refused as on a build the game's start
+        // doesn't know, so its notice can be checked without a game update.
+        const bool forcedOff = games::qvfr_off_test_start() && !games::qvfr_off_reported();
+        if (forcedOff) {
+            log_line("experiment: QVFR's start skipped: [experiment] qvfr_off_test=1");
+            games::qvfr_off(games::QvfrOffReason::GameBuild, "forced by [experiment] qvfr_off_test");
+        }
+        if (forcedOff || !game->qvfr_start(start)) {
             experiment.views4 = false;  // no doubled eye width or rect rewrite without the engine side
-            notice_set(lang::tr(L"Sim-QVFR is off"),
-                       {lang::trf(L"This {game} build isn’t one Sim-QVFR supports, so the game runs as normal, "
-                                  L"without foveated rendering. The game has probably been updated.",
-                                  {{L"game", thisGame->name}}),
-                        lang::tr(L"Look for a Sim-QVFR release for the new build. The launcher’s Launch checks say the "
-                                 L"same before a launch.")});
+            if (!games::qvfr_off_reported())  // (the game's start said why itself)
+                games::qvfr_off(games::QvfrOffReason::GameBuild, "the game's QVFR start refused this build");
         }
     }
     Dispatch d;
@@ -402,6 +436,7 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
     SIMQVFR_LOAD(CreateSession)
     SIMQVFR_LOAD(DestroySession)
     SIMQVFR_LOAD(BeginSession)
+    SIMQVFR_LOAD(EndSession)
     SIMQVFR_LOAD(WaitFrame)
     SIMQVFR_LOAD(BeginFrame)
     SIMQVFR_LOAD(CreateSwapchain)
@@ -443,7 +478,9 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
     if (!ok)
         log_line("missing downstream functions; pass-through only");
     else
-        gaze_init(*instance);
+        gaze_init(*instance, gazeExtension == GazeExtension::Requested || gazeAdded);
+    if (ok)
+        submit_trace_install();  // the last before whatever is below: the frame as it is handed down
     if (ok)
         eye_off_install();  // right above the runtime: it sees the frame as the runtime will
     if (ok)

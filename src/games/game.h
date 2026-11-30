@@ -41,6 +41,40 @@ struct GameFeatures {
     // The focus mask ([quad] focus_mask, live; quad/focus_mask.h): the focus views skip rendering their pixels outside the
     // focus shape (pulled-in corners, rounding), so the launcher's and the headset menu's pixel counts leave them out.
     bool focusMask = false;
+    // Night car lighting ([quad] car_light, quad/car_lighting.h; LMU's games/lmu/car_light.h): the cars relit after the
+    // game's scene (lacquer highlights from the floodlights, ambient occlusion, the game's flat light scaled), switched on
+    // at launch, its values live. Offered in the headset menu only with this.
+    bool carLighting = false;
+    // Road focus ([quad] focus_corridor and focus_corridor_width, live; GameAdapter::qvfr_set_focus_corridor): the focus
+    // views render only a corridor along the road ahead and the player's car, with fixed foveation. Offered in the
+    // launcher and the headset menu only with this (and fixed foveation).
+    bool focusCorridor = false;
+    // Periphery texture match ([quad] periphery_texture_match, live; ACE's replay_probe_set_eye_texture_match): the
+    // periphery's textures sampled as sharp as the focus views', so see-through surfaces look the same in both.
+    bool peripheryTextureMatch = false;
+    // The showcase ([quad] stock, live; quad/showcase.h): the game switches between Stock and QVFR at a frame boundary,
+    // for recording both in one session, and the overlay's A/B table compares them.
+    bool showcase = false;
+    // The GPU regulator ([regulator], quad/regulator_settings.h, live): the adapter makes QVFR (adapter_qvfr) and times its eye
+    // passes, so it can take Periphery and Focus density down while frames run over a GPU time limit (rFactor 2).
+    bool gpuRegulator = false;
+    // Leaf edges ([quad] leaf_edges_trees, leaf_edges_fences, live; GameAdapter::qvfr_set_leaf_edges): the focus views'
+    // alpha-tested edges (leaves, wires) cut at the periphery's coarser texture level, trees and fences apart (ACC).
+    bool leafEdges = false;
+    // Multi-view rendering in the game's own passes, always on (no player switch, the user's call 2026-11-26: MVR on an
+    // RTX 20 series or newer, SMVR elsewhere): the launcher's Rendering card says how, the overlay's badge shows what each
+    // frame drew (ACC's API path). Not multiView (the layer's layout: LMU).
+    bool multiViewSwitch = false;
+};
+
+// How the layer offers the game its QVFR views (GameAdapter::qvfr_eye_columns, qvfr_one_view_size, qvfr_separate_views,
+// layer/session.cpp), so the launcher checks the same image against the runtime's maximum size.
+enum class QvfrImage {
+    DoubleWide,     // ACE: one double-wide image, each eye an outer and a focus view side by side (half the maximum width)
+    EyeColumns,     // ACC: double-wide, each eye a column of its outer view over its focus view
+    OneViewSize,    // X-Plane: double-wide, each eye a column of two views at one size
+    SeparateViews,  // LMU: each view an image of its own (the whole maximum width); with multi-view the focus view beside
+                    // its eye (Views4Layout::beside_scale)
 };
 
 struct GameInfo {
@@ -85,6 +119,13 @@ struct GameInfo {
     // QVFR runs on builds other than `builds` too (a game update, a beta branch), from what OpenXR and Direct3D show.
     // The launcher then warns instead of saying Sim-QVFR stays off.
     bool anyBuild = false;
+    QvfrImage qvfrImage = QvfrImage::DoubleWide;
+    // The launcher leaves the game's stdout and stderr alone (no openxr-loader.log in the run folder, no XR_LOADER_DEBUG):
+    // a game whose own output there grows by tens of MB a launch (rF2). [launcher] capture_game_output=1 captures anyway.
+    bool quietGameOutput = false;
+    // With anyBuild: whether QVFR runs on another build is decided at its start by the game's fingerprints (ACE:
+    // games/ace/fingerprint.h), not known before the launch: the launcher's note says so.
+    bool fingerprinted = false;
 };
 
 // The game's id as the ini and the launcher's maps hold it (ids are ASCII: widened char by char).

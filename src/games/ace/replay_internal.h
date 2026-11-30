@@ -156,15 +156,31 @@ struct Stream {
     ID3D12RootSignature* sceneRoot = nullptr;  // ACE's scene root signature (its table 18 was set under it)
     uint64_t eyeState = 0;                     // the live size this list records with (0: off), taken at its Reset
     uint64_t eyeOut = 0;                       // and the region after the game's DLSS upscale (eye_out), taken with it
+    float eyeBias = 0;                         // the periphery texture bias this list records with (0: off), taken with it
     struct EyePatch {
         D3D12_GPU_VIRTUAL_ADDRESS from, to;
         int mode;    // 0 pass constants, 1 tile culling, 2 normal reconstruction, 3 deferred shadows, 4 velocity packing
         float w, h;  // mode 0: the list's live view size
     };
     std::vector<EyePatch> eyePatches;
+    // The draw census (replay_probe_census, a development build's capture hotkey): this list's draws by pipeline,
+    // logged at its Close.
+    struct CensusPso {
+        ID3D12PipelineState* pso;
+        uint32_t draws, indexed, indirect, instMin, instMax, oneViewport, twoViewports, again;
+        uint64_t elements;
+    };
+    bool census = false;
+    std::vector<CensusPso> censusPsos;
+    // ACE's flags pass: its half-width viewport pair was widened (widen_half_stereo). The list draws the left eye only
+    // and ACE draws the right eye in a list of its own, so nothing of ours draws its objects again for the right eye.
+    bool halfStereo = false;
 
     void begin(int64_t now) {
         bytes.clear();
+        census = false;
+        halfStereo = false;
+        censusPsos.clear();
         active = true;
         draws = calls = 0;
         maxViewportWidth = 0;
@@ -206,6 +222,7 @@ struct Stream {
         eyeDirty = eyeScaled = eyeCbv1 = eyeCbv5 = eyeClipped = false;
         cbv1Root = cbv5Root = sceneRoot = nullptr;
         eyeState = eyeOut = 0;
+        eyeBias = 0;
         eyePatches.clear();
     }
     template <class T> void put(const T& v) {
@@ -591,6 +608,11 @@ struct EyeLive {
     // with it, when the game's DLSS upscales its eyes (Quality, Balanced, Performance): the region at the output size,
     // as NGX is told it (focus_ngx: the output x fx, rounded), ow | oh << 16 | outW << 32 | outH << 48; 0: no upscale
     std::atomic<uint64_t> out{0};
+    // Periphery texture match (replay_probe_set_eye_texture_match): ACE's own eye passes read a copy of their pass
+    // constants with globalMaterialMipBias moved by this many mip levels (negative: sharper). ACE's alpha-to-coverage
+    // surfaces (fences, lattices) average to a light solid shade at the periphery's low resolution and are see-through
+    // in the sharper focus views; a sharper periphery makes the two agree. `biasNow`: taken at a frame's end.
+    std::atomic<float> match{0}, mipBias{0}, biasNow{0};
     ComPtr<ID3D12Resource> constants;  // our copies: kEyeSlots x kSlotBytes
     ComPtr<ID3D12PipelineState> pso;   // kEyeShader
     std::atomic<uint32_t> nextSlot{0};
@@ -631,6 +653,10 @@ extern RtvFn rtvOriginal;
 extern SrvFn srvViewOriginal;
 extern CbvFn cbvViewOriginal;
 extern std::atomic<uint64_t> listsReplayed, callsReplayed, drawsReplayed, replayTicks, twinsMade, twinsRemade;
+// Development builds: live diagnostic switches ([experiment] replay_live_diag, read with the live settings). Bits:
+// 1 the depth-fade remap off, 2 the OIT composite not replayed, 4 per-eye lists not replayed, 8 per-eye lists of at
+// most 4 draws (the particles' OIT lists) not replayed, 16 the flags pass's viewports not widened.
+extern std::atomic<unsigned> liveDiag;
 extern RecordTiming recordTiming;
 extern thread_local uint64_t skyCheckTicks, emitOps;
 extern std::atomic<int> cullProbePhase;
@@ -703,6 +729,13 @@ void atmo_source_region(List* l, bool eyeImage, bool output = false);
 
 // ---- replay_samples.cpp
 void focus_copy_sample();
+
+// ---- replay_fixation.cpp
+// In the focus tile list, the focus depth a shader resource behind `depthSrv` (both eyes side by side, fw x fh each):
+// once a frame, the left view's centre texels queued for reading.
+void focus_fixation_record(List* l, D3D12_GPU_DESCRIPTOR_HANDLE depthSrv, UINT fw, UINT fh, const float (&inverse)[16]);
+void focus_fixation_frame_end(uint64_t ended);
+double focus_fixation_m();
 
 // ---- replay_cull.cpp
 void focus_cull_record(List* gameList, const Stream& s);

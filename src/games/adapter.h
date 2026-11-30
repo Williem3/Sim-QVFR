@@ -8,6 +8,7 @@
 
 #include "../engine/dlss_settings.h"
 #include "../engine/nr_settings.h"
+#include "../quad/focus_mask.h"
 #include "../quad/views4_layout.h"
 #include "../xr.h"
 #include "game.h"
@@ -17,6 +18,7 @@ struct ID3D11Texture2D;
 
 namespace simqvfr {
 
+struct GpuRegulatorSettings;  // quad/regulator_settings.h
 // What one game frame's views were rendered with, recorded when the game fills the focus cameras: per
 // eye the outer view's tangents (left, right, up, down; read back from the game's own eye projection, so
 // they hold whatever FOV it used), the focus view's tangents, and the focus camera's turn (in the eye's
@@ -54,6 +56,16 @@ struct QvfrStart {
 // eyesOnly: the multi-view path is on but no focus views are being made (the eyes alone, at full resolution).
 enum class QvfrMultiView { none, nvidia, software, fallback, eyesOnly };
 
+// An adapter_qvfr game's GPU regulator as it stands now (the overlay's row): the views' sizes the regulator has brought the
+// set ones down to, as shares of the native eye (periphery) and of its pixel density (focus), and by how many percentage
+// points. `active` false: no regulator running.
+struct QvfrRegulatorStatus {
+    bool active = false;
+    bool periphery = false, focus = false;  // the axes it regulates
+    double peripheryPercent = 0, densityPercent = 0;
+    int cutPeriphery = 0, cutDensity = 0;
+};
+
 class GameAdapter {
 public:
     virtual ~GameAdapter() = default;
@@ -61,6 +73,39 @@ public:
     // False for a game known by its identity alone (being reverse engineered): the layer only logs there,
     // as mode=off, and puts nothing of its own into the game or the headset.
     virtual bool has_qvfr() const { return true; }
+    // True: the adapter makes QVFR itself at the D3D11 level (RF2: each eye's pass draws its outer and focus view into
+    // the eye's own target, composed at the eye's resolve), and the layer runs as mode=off with measure=1 (the overlay
+    // and the reports). The game gets the runtime's own eye size, none of the layer's views4 or quad methods (which
+    // resize the eyes and compose) start, whatever the ini says, and the adapter gets the ini's sizes and focus box below.
+    virtual bool adapter_qvfr() const { return false; }
+
+    // An adapter_qvfr game's GPU regulator ([regulator], quad/regulator_settings.h; at the start and live): it lowers the
+    // periphery and/or the focus density a percent at a time while the GPU time per frame runs over its limit, and back up
+    // while it runs under. `density`: the set focus density as a share (1.0 = 100%).
+    virtual void qvfr_set_regulator(const GpuRegulatorSettings& settings, double density) {
+        (void)settings;
+        (void)density;
+    }
+
+    // An adapter_qvfr game's view sizes as shares of the native eye ([experiment] periphery_scale, focus_density; the
+    // focus box's share applied), at the start and live.
+    virtual void qvfr_set_density(double peripheryScale, double focusWidth, double focusHeight) {
+        (void)peripheryScale;
+        (void)focusWidth;
+        (void)focusHeight;
+    }
+
+    // An adapter_qvfr game's focus area look and place ([quad] feather_percent, corner_radius_percent, debug_border and its
+    // colour, and the box's vertical offset in degrees, up positive; the ini's fixed_offset_y or gaze_offset_y by gaze),
+    // at the start and live.
+    virtual void qvfr_set_focus_look(double feather, double cornerRadius, bool outline,
+                                     const float (&outlineColor)[4], double offsetDegrees) {
+        (void)feather;
+        (void)cornerRadius;
+        (void)outline;
+        (void)outlineColor;
+        (void)offsetDegrees;
+    }
     // xrEnumerateViewConfigurationViews (stereo): the size each eye's view was offered to the game, after the layer's
     // own change to it (LMU: its eye targets' size, on any game build).
     virtual void views_offered(uint32_t width, uint32_t height) {
@@ -109,6 +154,26 @@ public:
         (void)uv;
         return nullptr;
     }
+    // The same with each eye's region of its image as submitted (`rects`: a game whose eyes are halves of one
+    // double-wide image in each swapchain, ACC through OpenComposite). By default qvfr_views_atlas.
+    virtual ID3D11Texture2D* qvfr_views_atlas_rects(ID3D11Texture2D* const (&eyes)[2], const XrRect2Di (&rects)[2],
+                                                    float (&uv)[4][4]) {
+        (void)rects;
+        return qvfr_views_atlas(eyes, uv);
+    }
+    // With qvfr_separate_views: the focus views are images of the adapter's own (ACC's API path draws them into
+    // textures of ours), so the game is offered the outer view's size alone and its two eye images hold the periphery.
+    virtual bool qvfr_focus_own_targets() const { return false; }
+    // With qvfr_focus_own_targets: the outer view's size offered to the game times this (each axis). ACC without its
+    // DLSS: its targets made larger than the eyes it draws, room beside them for the focus views (its eyes drawn at
+    // the periphery's size in their corner, the cut). 1: as asked.
+    virtual double qvfr_offer_scale(const Views4Layout& layout) const {
+        (void)layout;
+        return 1.0;
+    }
+    // At load_experiment's start, before the layer reads any of this class's QVFR flags: the adapter's own launch keys
+    // from the experiment ini (which path its QVFR takes). instance_created comes later.
+    virtual void configure(const wchar_t* ini) { (void)ini; }
     // False: the game uses no OpenXR input (no xrAttachSessionActionSets, LMU), so the layer attaches its own gaze and
     // menu actions alone at xrBeginSession; otherwise they ride along with the game's (one attach per session).
     virtual bool attaches_action_sets() const { return true; }
@@ -131,20 +196,45 @@ public:
     // Live focus box and focus cull, from the next frame the game fills on.
     virtual void qvfr_set_live(double focusFraction, double focusFractionY, double cullScale, bool gaze) = 0;
     // The focus mask ([quad] focus_mask; quad/focus_mask.h), live: the focus shape as the compositor composes it (the
-    // pulled-in corners' insets, focus_shape_insets' order; the corner radius, unused with corners) and the margin in
-    // focus view texels. A game that can mask its focus views skips their texels outside it.
-    virtual void qvfr_set_focus_mask(bool on, const float (&inset)[8], double cornerRadius, int marginTexels) {
+    // free-form outline's points, or the box's corner radius; its aspect is the game's to set per view) and the margin
+    // in focus view texels. A game that can mask its focus views skips their texels outside it.
+    virtual void qvfr_set_focus_mask(bool on, const FocusArea& area, int marginTexels) {
         (void)on;
-        (void)inset;
-        (void)cornerRadius;
+        (void)area;
         (void)marginTexels;
+    }
+    // Road focus ([quad] focus_corridor; GameFeatures::focusCorridor), at launch and live: the focus views kept to a
+    // corridor along the road (widthM metres either side of its centre: focus_corridor_width; heightDm tenths of a metre
+    // above it: focus_corridor_height; opening by spreadDeg degrees either side with distance: focus_corridor_spread)
+    // and the player's car, its edges blended over blendDm tenths of a metre near
+    // (focus_corridor_blend), what it takes from the periphery tinted with `show` (focus_corridor_show). `on`
+    // is the player's switch with fixed foveation (the layer passes off while eye tracking is on).
+    // The part of the focus box the headset shows (shares of the box: left, top, right, bottom; all of it: 0 0 1 1), live:
+    // under native quad views the runtime's own focus region. A game that masks its focus views skips the rest too.
+    virtual void qvfr_set_focus_visible(const float (&visible)[4]) { (void)visible; }
+    virtual void qvfr_set_focus_corridor(bool on, int widthM, int heightDm, int spreadDeg, int blendDm, bool show) {
+        (void)on;
+        (void)widthM;
+        (void)heightDm;
+        (void)spreadDeg;
+        (void)blendDm;
+        (void)show;
     }
     // QVFR: object and tree detail, percent (GameFeatures::objectDetail; [experiment] object_detail), at launch and
     // live. 100: the LOD the focus views' pixel density needs, 0: the game's own for its render size.
     virtual void qvfr_set_object_detail(int percent) { (void)percent; }
+    // QVFR: leaf edges, percent of the way to the periphery's coarser cut (GameFeatures::leafEdges; [quad]
+    // leaf_edges_trees, leaf_edges_fences), at launch and live.
+    virtual void qvfr_set_leaf_edges(int trees, int fences) {
+        (void)trees;
+        (void)fences;
+    }
     // QVFR: Sim-QVFR's own DLSS ([dlss], GameFeatures::sideLoadedDlss; engine/dlss_settings.h), live: called with the
     // ini's at every reload; the adapter applies what changed (the DLL's folder at the next launch).
     virtual void qvfr_set_dlss(const DlssSettings& settings) { (void)settings; }
+    // QVFR: the game's own DLSS runs the eyes and ours the focus views (ACC's API path): the headset menu's DLSS page
+    // offers the focus views' mode and preset ([dlss] focus_scale, focus_preset), handed over by qvfr_set_dlss, live.
+    virtual bool qvfr_focus_dlss() const { return false; }
     // QVFR: DLSS-NR on Sim-QVFR's own DLSS views ([dlss_nr], engine/nr_settings.h), live: called as qvfr_set_dlss is.
     virtual void qvfr_set_nr(const NrSettings& settings) { (void)settings; }
     // The game upscales with DLSS and the views keep their launch sizes (live resolution: next launch).
@@ -188,6 +278,16 @@ public:
     virtual void qvfr_frame_end() = 0;
     // How the focus views were drawn as of the last frame (the overlay's badge). Any thread.
     virtual QvfrMultiView qvfr_multi_view() const { return QvfrMultiView::none; }
+    // Night car lighting's cost per frame (GameFeatures::carLighting; the overlay): GPU and CPU ms, averaged over a short
+    // window. False: not running, or no average yet. Any thread.
+    virtual bool qvfr_car_light_costs(double& gpuMs, double& cpuMs) const {
+        (void)gpuMs;
+        (void)cpuMs;
+        return false;
+    }
+
+    // The GPU regulator's present state (the overlay's row). Any thread.
+    virtual QvfrRegulatorStatus qvfr_regulator_status() const { return {}; }
 
     // ---- The game's own experiments and watches, each reading its own ini keys ----
     // The layer was loaded at the game's first vkCreateInstance (GameInfo::earlyLoad, SIM_QVFR_EARLY=1): from DllMain,
@@ -198,7 +298,7 @@ public:
         (void)ini;
         (void)mode;
     }
-    // xrCreateSession; `probed`: the engine probes started (probe.h).
+    // xrCreateSession; `probed`: [experiment] probes is on (the log-only probes and the D3D12 trace).
     virtual void session_created(bool probed) { (void)probed; }
     // xrCreateSession with a D3D11 binding: the game's device. Called when the layer composes D3D11 views, or when
     // observes_d3d11() asks for it (a game's log-only D3D11 probes, ATS).
@@ -250,6 +350,10 @@ public:
     // xrDestroySwapchain for one of the game's swapchains, before it goes on (any thread the game destroys it on):
     // whatever the adapter keeps for `chain` (its images' raw pointers) must go now; the handle may come back for another.
     virtual void swapchain_destroyed(XrSwapchain chain) { (void)chain; }
+    // A swapchain the game destroys on another thread than the one that ends its frames goes to the runtime at the next
+    // xrEndFrame, on that thread (ACC: the runtime's destroy used the game's D3D11 immediate context from ACC's game
+    // thread while its render thread used it, unprotected: the driver crashed at track loads).
+    virtual bool defer_swapchain_destroy() const { return false; }
     // `enumerate`: the next layer's xrEnumerateSwapchainImages (the swapchains' images, if the adapter draws into them).
     virtual const XrFrameEndInfo* adjust_frame_end(const XrFrameEndInfo* info, PFN_xrEnumerateSwapchainImages enumerate) {
         (void)enumerate;

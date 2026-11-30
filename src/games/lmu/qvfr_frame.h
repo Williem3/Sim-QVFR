@@ -69,6 +69,10 @@ struct QvfrFrameRun {
     // motion, N without (mvr_pass.h mvr_car_active), in turn; each side's CPU per pass logged, GPU per mvr_pass's modes.
     bool carForced = false;
     int carAb = 0;
+    // Night car lighting ([quad] car_light on at launch; car_light.h): the car tracking and slots go in for it on any GPU
+    // the tracker drives (DLSS or not); its settings are live from then on (quad/car_lighting.h). Off at launch: none of
+    // it, at no cost; turned on later, the next launch.
+    bool carLight = false;
     // The recovery's test ([experiment] lmu_mvr_lose_at=N): from scene frame N the focus post is off for 1800 scene
     // frames (no focus finals, as with a pipeline it doesn't handle), then on again. 0: never.
     int loseAt = 0;
@@ -82,20 +86,36 @@ struct QvfrFrameRun {
     // What the lens mask saves ([experiment] lmu_mask_ab=N, a measurement; with views4_test_hidden_mask=2 the mask is the
     // focus box's cut corners): N frames with the game's mask draw, N without, in turn; GPU per pass by mvr_pass's modes.
     int maskAb = 0;
-    // [experiment] lmu_build_free=1: the game's facts (offered size, render scale, FSR, eye projections, eye of a pass)
-    // from OpenXR and Direct3D on a build abi.h knows too, as on any other build (qvfr_frame.cpp "any build").
-    bool buildFree = false;
+    // The focus corridor's cost ([experiment] lmu_corridor_ab=N, a measurement; mvr_pass.h mvr_corridor): N frames with
+    // the focus views kept to a corridor ahead, N without, in turn; GPU per pass by mvr_pass's modes. Its shape:
+    // lmu_corridor_half_cm (missing: corridorHalfM 0, the player's focus_corridor_width), _tall_cm, _start_cm, _far_m
+    // (0 none), _eye_height_cm.
+    int corridorAb = 0;
+    bool corridorShow = false;  // lmu_corridor_show=1: what lies outside the corridor tinted in the focus views
+    // lmu_corridor=1: the corridor every frame (the focus views kept to it, the periphery composed into the rest);
+    // lmu_corridor_feather_cm its blend at the edge.
+    bool corridorOn = false;
+    float corridorFeatherM = -1;  // lmu_corridor_feather_cm; -1 (missing): the player's [quad] focus_corridor_blend
+    // lmu_corridor_dlss_band_pct: DLSS on the focus views over that share of their rows, over the corridor's
+    // (lmu_corridor_dlss_band_pad_pct kept about them); 0 or missing: off (an experiment: with the car kept the rows
+    // that need it nearly fill the box).
+    int corridorBandPct = -1, corridorBandPadPct = 6;
+    // lmu_corridor_car_cm: the car kept sharp, whatever lies nearer than that (0 none); -1 (missing) the corridor's start.
+    int corridorCarCm = -1;
+    // lmu_corridor_spread_deg: the corridor's widening with distance, degrees either side (bends stay inside); -1
+    // (missing): the player's [quad] focus_corridor_spread.
+    int corridorSpreadDeg = -1;
+    // lmu_corridor_feather_growth_pct: the corridor edge's blend grows by that percent of the distance (far edges soft).
+    int corridorFeatherGrowthPct = 3;
+    // lmu_corridor_drop_pct: past a crest, how steeply the road may fall out of sight (percent grade; 0 the old floor).
+    int corridorDropPct = 15;
+    float corridorHalfM = 0, corridorTallM = 0, corridorStartM = 3, corridorFarM = 0, corridorEyeHeightM = 1.3f;
+    float corridorSlopeDeg = 35, corridorCentreM = 6;  // lmu_corridor_road_slope_deg, lmu_corridor_centre_cm
     // [experiment] lmu_viewport_reads (mvr_pass.h mvr_viewport_reads): 1 (default) every caller but Sim-QVFR given the
     // game's own viewports while ours are bound, 2 only the game's exe, 0 not hooked. An A/B.
     int viewportReads = 1;
 };
 
-// The game's exe is a build abi.h's addresses are from (game.h kBuilds; hashed once). Any other build runs QVFR from
-// what OpenXR and Direct3D show, with nothing read in the game (DLSS's camera: dlss_inputs.cpp, view_pair.h).
-bool qvfr_frame_known_build();
-// This run takes the game's facts from OpenXR and Direct3D (an unknown build, or lmu_build_free=1); set by
-// qvfr_frame_start.
-bool qvfr_frame_build_free();
 // Eye `eye`'s projection from the FOV the game was last handed (focus_math.h projection_from_tangents: its x and y
 // terms only). False before the first.
 bool qvfr_frame_eye_projection(int eye, float (&out)[16]);
@@ -125,6 +145,12 @@ void qvfr_frame_set_gaze(const float (&tan)[2][2], const bool (&valid)[2]);
 void qvfr_frame_set_box(double fractionX, double fractionY);
 // The focus mask (mvr_pass.h mvr_focus_mask), from the next frame. Any thread.
 void qvfr_frame_set_focus_mask(bool on, const simqvfr::FocusArea& area, unsigned marginTexels);
+// Road focus ([quad] focus_corridor, focus_corridor_width; off with eye tracking), live: the focus views kept to the
+// corridor along the road and the player's car (mvr_pass.h mvr_corridor). The [experiment] lmu_corridor keys (on, A/B,
+// show mode, the DLSS band) win over it.
+void qvfr_frame_set_corridor(bool on, int widthM, int heightDm, int spreadDeg, int blendDm, bool show);
+// The part of the focus box the headset shows (GameAdapter::qvfr_set_focus_visible), live: the focus mask skips the rest.
+void qvfr_frame_set_focus_visible(const float (&visible)[4]);
 // The latest composed frame's record (the eyes' and focus views' tangents, unturned); false before the first.
 bool qvfr_frame_record(simqvfr::Views4Frame& frame);
 // A frame with eye passes but no four views (the focus views didn't come): the part of each eye's image its pass

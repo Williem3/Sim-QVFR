@@ -4,6 +4,63 @@
 // optimization). No includes of its own: mvr_pass.cpp's.
 #pragma once
 
+// Night car lighting's costs, for the overlay (any thread): GPU and CPU ms per frame, NaN before the first average.
+std::atomic<float> carLightGpu{std::numeric_limits<float>::quiet_NaN()}, carLightCpu{std::numeric_limits<float>::quiet_NaN()};
+
+// Night car lighting's frame end: the collection's time-stamp ticks in ms (the counter's rate taken from QPC frame to
+// frame), the pass's GPU timings read back, its averages for the overlay, a log line every 900 frames.
+void car_light_frame_end() {
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    const uint64_t tsc = __rdtsc();
+    if (g.tscMark && now.QuadPart > g.qpcMark.QuadPart && tsc > g.tscMark) {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        const double ms = 1000.0 * static_cast<double>(now.QuadPart - g.qpcMark.QuadPart) / static_cast<double>(f.QuadPart);
+        if (ms > 1) {
+            const double rate = static_cast<double>(tsc - g.tscMark) / ms;
+            g.tscPerMs = g.tscPerMs > 0 ? g.tscPerMs * 0.95 + rate * 0.05 : rate;
+        }
+    }
+    g.tscMark = tsc;
+    g.qpcMark = now;
+    if (g.tscPerMs > 0)
+        g.carLightPass.add_collect_ms(static_cast<double>(g.carLightTicks) / g.tscPerMs);
+    g.carLightTicksLogged += g.carLightTicks;  // (its own figure in the 900-frame CPU lines, lmu_mvr_timing)
+    g.carLightTicks = 0;
+    const unsigned long long before = g.carLightPass.windows();
+    g.carLightPass.frame_end(g.context);
+    const unsigned long long windows = g.carLightPass.windows();
+    if (windows == before)
+        return;
+    carLightGpu.store(static_cast<float>(g.carLightPass.gpu_ms()), std::memory_order_relaxed);
+    carLightCpu.store(static_cast<float>(g.carLightPass.cpu_ms()), std::memory_order_relaxed);
+    if (windows % 10 == 1) {  // the first average, then every 900 frames (debug logs: why the runs went as they did)
+        const CarLightPass::Reasons r = g.carLightPass.take_reasons();
+        simqvfr::logd("lmu car light: runs: %llu relit, %llu night vision's colour alone (no car part %llu, no camera "
+                      "%llu, no depth view %llu, depth and slots' samples differ %llu, camera singular %llu); the last "
+                      "upload: %u slots drawn, %u with floodlights, %u paint, %u the game's normal, %u spotlights",
+                      r.relit, r.alone, r.noCar, r.noCamera, r.noDepth, r.samples, r.singular, r.slots, r.lit, r.paint,
+                      r.normal, r.spotted);
+        unsigned long long outOfReach = 0, kept = 0;
+        g.carLights.take_spot_counts(outOfReach, kept);
+        const auto& sw = g.spotWhy;
+        simqvfr::logd("lmu car light: headlights: %llu spotlight-reading part draws (buffer not ours %llu, count elsewhere "
+                      "%llu, buffer not written %llu, per-draw bytes not read %llu), %llu read with %llu spotlights listed; "
+                      "%llu kept, %llu out of reach",
+                      sw.seen, sw.notBound, sw.otherLayout, sw.notValid, sw.notRead, sw.given, sw.listed, kept, outOfReach);
+        g.spotWhy = {};
+    }
+    if (windows % 10 == 1)  // the first average, then every 900 frames
+        simqvfr::logf("lmu car light: %s; %.3f ms GPU and %.3f ms CPU per frame (the last 90 frames); %llu passes relit, "
+                      "%zu floodlights this frame, %llu car part draws given lights, %llu without (no light buffer read "
+                      "yet or no camera)%s",
+                      g.carLightOn ? simqvfr::car_lighting_log(g.carLightSettings).c_str() : "paused",
+                      g.carLightPass.gpu_ms(), g.carLightPass.cpu_ms(), static_cast<unsigned long long>(g.carLightRuns),
+                      g.carLights.lights().size(), static_cast<unsigned long long>(g.carLightRecords),
+                      static_cast<unsigned long long>(g.carLightMisses), g.carLightPass.failed() ? "; THE PASS FAILED" : "");
+}
+
 void mvr_frame_end(unsigned long long frame) {
     if (!g.context)
         return;
@@ -86,6 +143,8 @@ void mvr_frame_end(unsigned long long frame) {
         if (!g.keepFocus)
             compare_sample(frame);
     }
+    if (g.carLight)
+        car_light_frame_end();
     if (frame >= g.lastStatsFrame + 900) {
         const double frames = static_cast<double>(frame - g.lastStatsFrame);
         g.lastStatsFrame = frame;
@@ -133,7 +192,20 @@ void mvr_frame_end(unsigned long long frame) {
                               "16 timed), the target's binds and the blend states' twins %.3f, the motions computed and "
                               "uploaded %.3f",
                               per(g.time.slotViews), per(g.time.slotState), per(g.time.motion));
+            if (g.carTrack)
+                simqvfr::logf("lmu mvr: car tracking's draws by part (1 in 16 of them timed, other draws than its draws' "
+                              "figure above, each less the timing's own ticks): the camera %.3f ms per frame, the key and "
+                              "the vertex buffer's check %.3f, the table %.3f, night car lighting's record %.3f (%.3f in "
+                              "all; its draws' figure above holds the checks before them too)",
+                              per(g.time.carCamera), per(g.time.carKey), per(g.time.carTable), per(g.time.carLightRecord),
+                              per(g.time.carCamera + g.time.carKey + g.time.carTable + g.time.carLightRecord));
+            if (g.carLight)
+                simqvfr::logf("lmu mvr: night car lighting's record per car part draw %.3f ms per frame by its own count "
+                              "(1 in 16 timed, over all %.0f frames; inside both \"lmu car light\"'s CPU figure and car "
+                              "tracking's draws)",
+                              static_cast<double>(g.carLightTicksLogged) / perMs / frames, frames);
         }
+        g.carLightTicksLogged = 0;
         g.time = HookTime{};
         g.timedFrames = 0;
         g.loggedRolesByBind = g.stats.rolesByBind;
@@ -171,7 +243,7 @@ void mvr_frame_end(unsigned long long frame) {
             simqvfr::logf("lmu mvr: car tracking: %llu frames; per frame %.1f draws with a world matrix (%.1f the identity, "
                           "%.1f of objects: %.1f matched to the frame before, %.1f first seen or after a gap, %.2f without "
                           "a free slot); %llu keys held, %.1f freed per frame; per frame the per-draw buffer learned %.2f "
-                          "times, matrices read %.1f, draws without one %.2f, at another offset %.2f, from a dynamic vertex "
+                          "times, matrices read %.1f (%.1f through our copy), draws without one %.2f, at another offset %.2f, from a dynamic vertex "
                           "buffer %.1f (keyed without their base vertex); vertex buffers' usage asked %.1f; part draws "
                           "matched by pass 0's order %.1f%% (looked up %.1f out of order, %.1f without an order)",
                           static_cast<unsigned long long>(c.frames - b.frames), pf(c.draws, b.draws),
@@ -179,6 +251,7 @@ void mvr_frame_end(unsigned long long frame) {
                           pf(c.newKeys, b.newKeys), pf(c.full, b.full), static_cast<unsigned long long>(c.live),
                           pf(c.evicted, b.evicted), pf(s.carBufferLearned, g.carStatsLogged.carBufferLearned),
                           pf(s.carMatrixReads, g.carStatsLogged.carMatrixReads),
+                          pf(s.carShadowWrites, g.carStatsLogged.carShadowWrites),
                           pf(s.carNoMatrix, g.carStatsLogged.carNoMatrix),
                           pf(s.carOtherOffset, g.carStatsLogged.carOtherOffset),
                           pf(s.carDynamicVb, g.carStatsLogged.carDynamicVb),
@@ -261,6 +334,30 @@ void mvr_frame_end(unsigned long long frame) {
                           static_cast<unsigned long long>(s.focusMaskAbSkipped),
                           static_cast<unsigned long long>(s.focusMaskOtherTest),
                           static_cast<unsigned long long>(s.focusMaskEmpty));
+        if (g.corridor.on || s.corridorDraws || s.corridorCopies)
+            simqvfr::logf("lmu mvr: corridor: drawn in %llu eye passes, %llu copies of the eye's depth, left out of %llu "
+                          "for the A/B, %llu without its input (no copy yet, no depth terms or an unknown depth test), "
+                          "%llu with the world's up unknown (level), %llu tinted (show mode), %llu road passes, %llu "
+                          "fills (%llu refused)",
+                          static_cast<unsigned long long>(s.corridorDraws),
+                          static_cast<unsigned long long>(s.corridorCopies),
+                          static_cast<unsigned long long>(s.corridorAbSkipped),
+                          static_cast<unsigned long long>(s.corridorNoInput),
+                          static_cast<unsigned long long>(s.corridorLevelUp),
+                          static_cast<unsigned long long>(s.corridorTints),
+                          static_cast<unsigned long long>(s.corridorGrounds),
+                          static_cast<unsigned long long>(s.corridorFills),
+                          static_cast<unsigned long long>(s.corridorFillRefused));
+        if (g.corridor.bands) {
+            auto& c = g.corridor;
+            simqvfr::logf("lmu mvr: corridor DLSS band: %llu focus views over %d%% of their rows; the corridor's rows (with "
+                          "%d%% about them) %.0f%% of the view on average, taller than the band in %llu, none in view in %llu",
+                          static_cast<unsigned long long>(c.bands), c.bandPct, c.bandPadPct,
+                          c.bands > c.bandsNoRows ? 100.0 * c.bandNeeded / static_cast<double>(c.bands - c.bandsNoRows) : 0.0,
+                          static_cast<unsigned long long>(c.bandsClipped), static_cast<unsigned long long>(c.bandsNoRows));
+            c.bands = c.bandsClipped = c.bandsNoRows = 0;
+            c.bandNeeded = 0;
+        }
         if (s.maskDraws || s.maskDropped || s.maskAbDropped || s.panelReplays || s.uiMipFrames)
             simqvfr::logf("lmu mvr: lens mask: %llu draws (%llu with two views), %llu dropped while stale, %llu on the "
                           "A/B's side without it; VR UI panel draws replayed at the menus' native size: %llu; frames whose "
@@ -320,6 +417,41 @@ void mvr_frame_end(unsigned long long frame) {
                 g.sceneMs[m][p] = g.postMs[m][p] = 0;
                 g.gpuCounts[m][p] = 0;
             }
+            // The focus corridor's own work on this side, per eye pass (the scene's time above includes it).
+            const unsigned (&cn)[2][4] = g.corridorCounts[m];
+            if (cn[0][0] || cn[1][0] || cn[0][2] || cn[1][2]) {
+                const double (&cm)[2][4] = g.corridorMs[m];
+                const auto cavg = [&](int p, int k) { return cn[p][k] ? cm[p][k] / cn[p][k] : 0.0; };
+                simqvfr::logf("lmu mvr: corridor GPU%s: pass 0 depth copy %.3f, road pass %.3f, mask %.3f, fill %.3f ms; pass 1 "
+                              "%.3f, %.3f, %.3f, %.3f ms; %.3f ms a frame in all (%u / %u frames with the copy, %u / %u "
+                              "with the mask, %u / %u with the fill)",
+                              m ? " on the A/B's other side" : "", cavg(0, 0), cavg(0, 1), cavg(0, 2), cavg(0, 3),
+                              cavg(1, 0), cavg(1, 1), cavg(1, 2), cavg(1, 3),
+                              cavg(0, 0) + cavg(0, 1) + cavg(0, 2) + cavg(0, 3) + cavg(1, 0) + cavg(1, 1) + cavg(1, 2) +
+                                  cavg(1, 3),
+                              cn[0][0], cn[1][0], cn[0][2], cn[1][2], cn[0][3], cn[1][3]);
+                const unsigned (&fn)[2][5] = g.fillCounts[m];
+                const double (&fm)[2][5] = g.fillMs[m];
+                const auto favg = [&](int p, int k) { return fn[p][k] ? fm[p][k] / fn[p][k] : 0.0; };
+                if (fn[0][1] || fn[1][1])
+                    simqvfr::logf("lmu mvr: corridor fill GPU%s: pass 0 list entry %.3f, colour copy %.3f, outside draw "
+                                  "%.3f, edge draw %.3f, list exit %.3f ms; pass 1 %.3f, %.3f, %.3f, %.3f, %.3f ms (%u / %u "
+                                  "frames)",
+                                  m ? " on the A/B's other side" : "", favg(0, 0), favg(0, 1), favg(0, 2), favg(0, 3),
+                                  favg(0, 4), favg(1, 0), favg(1, 1), favg(1, 2), favg(1, 3), favg(1, 4), fn[0][1], fn[1][1]);
+                for (auto& pass : g.fillMs[m])
+                    for (double& v : pass)
+                        v = 0;
+                for (auto& pass : g.fillCounts[m])
+                    for (unsigned& v : pass)
+                        v = 0;
+                for (auto& pass : g.corridorMs[m])
+                    for (double& v : pass)
+                        v = 0;
+                for (auto& pass : g.corridorCounts[m])
+                    for (unsigned& v : pass)
+                        v = 0;
+            }
         }
     }
 }
@@ -361,6 +493,29 @@ void mvr_time_hooks(bool on) {
 MvrPassStats mvr_pass_stats() { return g.stats; }
 
 CarMotionStats mvr_car_stats() { return g.cars.stats(); }
+
+void mvr_car_light(bool on) {
+    if (!g.context)  // before the install only (with the car slots: they say which pixels are cars')
+        g.carLight = on;
+}
+
+void mvr_car_light_frame(const simqvfr::CarLighting& settings) {
+    g.carLightSettings = settings;
+    g.carLightOn = g.carLight && settings.on && g.slotsOn && g.carActive;
+}
+
+bool mvr_car_light_costs(double& gpuMs, double& cpuMs) {
+    const float gpu = carLightGpu.load(std::memory_order_relaxed), cpu = carLightCpu.load(std::memory_order_relaxed);
+    if (!g.carLight || std::isnan(gpu) || std::isnan(cpu))
+        return false;
+    gpuMs = gpu;
+    cpuMs = cpu;
+    return true;
+}
+
+void mvr_car_light_block(unsigned serial) { g.carLightPass.set_block(serial); }
+
+bool mvr_car_light_block_cost(unsigned serial, CarLightBlock& out) { return g.carLightPass.block(serial, out); }
 
 bool mvr_broken() { return g.context && g.broken; }
 

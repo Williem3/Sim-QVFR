@@ -60,6 +60,7 @@ std::vector<uint8_t> compile(const char* source, const char* profile) {
 
 void shaders(ID3D11Device* device, const std::filesystem::path& folder) {
     int total = 0, sumOk = 0, converted = 0, convertedSum = 0, created = 0, nvCreated = 0;
+    int byInstance = 0, byInstanceNoId = 0, byInstanceNv = 0;  // the remap by instance (UE's instanced stereo: ACC)
     for (const auto& entry : std::filesystem::directory_iterator(folder)) {
         if (entry.path().extension() != ".dxbc")
             continue;
@@ -67,6 +68,22 @@ void shaders(ID3D11Device* device, const std::filesystem::path& folder) {
         const std::vector<uint8_t> code((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         ++total;
         sumOk += dxbc::checksum_ok(code.data(), code.size()) ? 1 : 0;
+        {
+            dxbc::SecondViewOptions o;
+            o.remapByInstance = true;
+            const dxbc::SecondView bi = dxbc::add_second_view(code.data(), code.size(), o);
+            if (bi.bytecode.empty()) {
+                if (bi.error.find("SV_InstanceID") != std::string::npos)
+                    ++byInstanceNoId;
+                else
+                    std::printf("     %s: by instance not converted: %s\n", entry.path().filename().string().c_str(),
+                                bi.error.c_str());
+            } else {
+                ++byInstance;
+                ComPtr<ID3D11VertexShader> nvb;
+                byInstanceNv += nvapi::create_second_view_shader(device, bi, &nvb) == 0 && nvb ? 1 : 0;
+            }
+        }
         const dxbc::SecondView sv = dxbc::add_second_view(code.data(), code.size());
         if (sv.bytecode.empty()) {
             std::printf("     %s: not converted: %s\n", entry.path().filename().string().c_str(), sv.error.c_str());
@@ -88,6 +105,9 @@ void shaders(ID3D11Device* device, const std::filesystem::path& folder) {
                   "%d by NVAPI", total, sumOk, converted, convertedSum, created, nvCreated);
     check(total > 0 && sumOk == total && converted == total && convertedSum == total && created == total &&
               nvCreated == total, what);
+    std::snprintf(what, sizeof(what), "the remap by instance: %d converted, %d created by NVAPI (%d without SV_InstanceID)",
+                  byInstance, byInstanceNv, byInstanceNoId);
+    check(byInstance + byInstanceNoId == total && byInstanceNv == byInstance, what);
 }
 
 // What one half of one slice holds after a draw: lit pixels and their bounds.
@@ -162,10 +182,13 @@ Result draw(ID3D11Device* device, ID3D11DeviceContext* context, const Variant& v
         return r;
     const float clear[4] = {0, 0, 0, 0};
     context->ClearRenderTargetView(rtv.Get(), clear);
-    const D3D11_VIEWPORT viewports[2] = {{0, 0, 128, 128, 0, 1}, {128, 0, 128, 128, 0, 1}};
+    // (mask 0x0004xxxx: view 1 to viewport 2, the right half; viewport 1 then a decoy over the left half)
+    const bool third = (v.mask >> 16) == 0x0004;
+    const D3D11_VIEWPORT viewports[3] = {{0, 0, 128, 128, 0, 1}, {third ? 0.0f : 128.0f, 0, 128, 128, 0, 1},
+                                         {128, 0, 128, 128, 0, 1}};
     const UINT stride = 16, offset = 0;
     context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
-    context->RSSetViewports(2, viewports);
+    context->RSSetViewports(third ? 3 : 2, viewports);
     context->RSSetState(raster.Get());
     context->IASetInputLayout(layout.Get());
     context->IASetVertexBuffers(0, 1, vb.GetAddressOf(), &stride, &offset);
@@ -878,6 +901,12 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     print(swapped, rs);
     check(rs.ok && view1_at(rs.half[0][0], 0, area0) && std::abs(rs.half[0][1].count - area0) <= area0 / 50,
           "the mask's halves route the views: swapped, view 1 left and view 0 right");
+    // ACC's right eye: view 1 to viewport 2 (a focus view's own viewport and scissor, 2026-11-26)
+    const Variant third = {"independent mask 0x00040001 (view 1 to viewport 2)", true, true, 0, 1, true, 0x00040001};
+    const Result r3 = draw(device.Get(), context.Get(), third);
+    print(third, r3);
+    check(r3.ok && std::abs(r3.half[0][0].count - area0) <= area0 / 50 && view1_at(r3.half[0][1], 128, area0),
+          "view 1 routed to viewport 2 by the mask's high bits (viewport 1 a decoy on the left)");
     const Result rl = draw(device.Get(), context.Get(), slices);
     print(slices, rl);
     check(rl.ok && std::abs(rl.half[0][0].count - area0) <= area0 / 50 && view1_at(rl.half[1][0], 0, area0),

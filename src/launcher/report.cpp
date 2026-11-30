@@ -15,6 +15,7 @@
 #include "../lang.h"
 #include "../log_prefix.h"
 #include "../text.h"
+#include "game_settings_snapshot.h"
 
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "shell32.lib")
@@ -159,6 +160,14 @@ uint64_t session_start(const std::wstring& name) {
     if (!TzSpecificLocalTimeToSystemTime(nullptr, &local, &utc) || !SystemTimeToFileTime(&utc, &ft))
         return 0;
     return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+}
+
+// The "<yyyymmdd>-<hhmmss>" of session-<stamp>.log: its launch's run folder is run-<stamp>. Empty for another name.
+std::wstring session_stamp(const std::wstring& name) {
+    constexpr size_t kStamp = 15;  // yyyymmdd-hhmmss
+    if (!session_start(name) || name.size() < 8 + kStamp)
+        return L"";
+    return name.substr(8, kStamp);
 }
 
 // FILETIME ticks as local "<yyyymmdd>-<hhmmss>", the session logs' style.
@@ -443,6 +452,12 @@ std::vector<ReportFile> report_files(const ReportSources& sources, uint64_t now)
             add(logs[i].path, logs[i].path.filename().wstring(), logs[i].size);
             if (const uint64_t start = session_start(logs[i].path.filename().wstring()))
                 sessions.emplace_back(start, logs[i].time);
+            // That launch's copy of the game's graphics settings (game_settings_snapshot.h), from the run folder of the
+            // same time: game-settings-<time>.txt.
+            const std::wstring stamp = session_stamp(logs[i].path.filename().wstring());
+            if (!stamp.empty())
+                add_file((fs::path(sources.logs) / (L"run-" + stamp) / kGameSettingsName).wstring(),
+                         (L"game-settings-" + stamp + L".txt").c_str());
         }
     // The game's crashes during those sessions (one that ended the session leaves the log's last line just before
     // it), redacted: CrashContext and the game's log name the player; the zip goes into a public issue.
@@ -823,7 +838,12 @@ std::vector<Cause> likely_causes(const Settings& s, const RuntimeInfo& rt) {
     };
     const auto percent = [](double v) { return formatted(L"%.0f", v); };
     const SessionInfo& session = rt.session;
-    if (s.eyeTracking && rt.eyeTracker == EyeTracker::Missing)
+    if (s.eyeTracking && rt.eyeTracker == EyeTracker::Missing && rt.sessionFocus == 0)
+        add(I18N(L"Eye tracking is on, but the headset runtime never gave the game input focus"), {},
+            I18N(L"OpenXR sends the eye gaze only to the app in focus, so the focus area stayed in the centre. Close "
+                 L"the runtime's dashboard and any overlay or gaze app (OSC bridges, gaze viewers) before the game; "
+                 L"the session log says \"never FOCUSED\"."));
+    else if (s.eyeTracking && rt.eyeTracker == EyeTracker::Missing)
         add(I18N(L"Eye tracking is on, but the tracker sent nothing last session"), {},
             I18N(L"The focus area stayed in the centre. Start the headset's eye tracking (and calibrate it) "
                  L"before the game, or choose Fixed in Foveation."));
@@ -836,7 +856,7 @@ std::vector<Cause> likely_causes(const Settings& s, const RuntimeInfo& rt) {
         add(I18N(L"The view is larger than the headset runtime allows"), {},
             I18N(L"Lower the outer resolution or the focus density in Resolution."));
     // The runtime composing (Pimax, Varjo): Sim-QVFR's focus area shows only inside the runtime's own focus views.
-    if (s.mode == RenderMode::Qvfr && rt.quadViewsUsed && rt.quadFocusWidth > 0 && rt.quadFocusHeight > 0 &&
+    if (rt.quadViewsUsed && rt.quadFocusWidth > 0 && rt.quadFocusHeight > 0 &&
         (s.width > rt.quadFocusWidth + 1 || s.height > rt.quadFocusHeight + 1))
         add(I18N(L"The focus area ({width}% × {height}%) is larger than the runtime's own focus region "
                  L"({runtime_width}% × {runtime_height}%)"),
@@ -899,7 +919,6 @@ std::wstring issue_title(const IssueReport& r) {
 std::wstring issue_details(const IssueReport& r) {
     const Settings& s = r.settings;
     const RuntimeInfo& rt = r.runtime;
-    const bool qvfr = s.mode == RenderMode::Qvfr;
     const std::wstring unknown = L"not known";
     std::wstring b;
     b += L"- **Version:** Sim-QVFR " + (r.version.empty() ? unknown : r.version) + L" (launcher and layer)\n";
@@ -922,41 +941,56 @@ std::wstring issue_details(const IssueReport& r) {
          std::wstring(rt.eyeTracker == EyeTracker::Detected  ? L"detected"
                       : rt.eyeTracker == EyeTracker::Missing ? L"no samples"
                                                              : L"not known") +
+         (rt.sessionFocus == 0 ? L" (the session never got input focus from the runtime)" : L"") + L"\n";
+    b += L"- **Method:** Quad View Foveated Rendering (QVFR), " + std::wstring(s.eyeTracking ? L"eye tracked" : L"fixed") +
          L"\n";
-    b += L"- **Method:** " + std::wstring(qvfr ? L"Quad View Foveated Rendering (QVFR)" : L"Two-loop Foveated Interlaced") +
-         L", " + (s.eyeTracking ? L"eye tracked" : L"fixed") + L"\n";
-    std::wstring res = qvfr ? L"outer " + number(s.outer) + L"%, focus density " + number(s.inner) + L"%"
-                            : L"eye scale " + number(s.outer) + L"%";
+    std::wstring res = L"outer " + number(s.outer) + L"%, focus density " + number(s.inner) + L"%";
     res += L", focus area " + number(s.width) + L"×" + number(s.height) + L"%";
     if (rt.known()) {
         const Readouts ro = readouts(s, rt);
-        res += L" (outer " + number(ro.outer.width) + L"×" + number(ro.outer.height);
-        if (qvfr)
-            res += L", focus " + number(ro.focus.width) + L"×" + number(ro.focus.height);
-        res += L" px)";
+        res += L" (outer " + number(ro.outer.width) + L"×" + number(ro.outer.height) + L", focus " +
+               number(ro.focus.width) + L"×" + number(ro.focus.height) + L" px)";
     }
     b += L"- **Resolution:** " + res + L"\n";
     b += L"- **Focus area:** feather " + number(s.feather) + L"%, " +
-         (s.shape.corners ? std::wstring(L"corners") : L"corner radius " + number(s.corner) + L"%") +
+         (s.shape.custom ? focus_shape_text(s.shape) : L"corner radius " + number(s.corner) + L"%") +
          formatted(L", gaze dead-zone %.1f°", s.gazeDeadzone / 10.0) + L", offset " +
-         number(s.offset.for_mode(s.eyeTracking)) + L"°\n";
-    if (qvfr)
-        b += L"- **FOV crop:** " + (s.crop ? crop_key(s) + L" % (top, bottom, outer, inner)" : std::wstring(L"off")) + L"\n";
+         number(s.offset.for_mode(s.eyeTracking)) + L"° up, " + number(s.offset.for_mode_x(s.eyeTracking)) + L"° right\n";
+    b += L"- **FOV crop:** " + (s.crop ? crop_key(s) + L" % (top, bottom, outer, inner)" : std::wstring(L"off")) + L"\n";
     std::wstring dlss = s.cheeky.load ? L"on" : L"off";
     if (!rt.cheekyStatus.empty())
         dlss += L" (last launch: " + rt.cheekyStatus + (rt.cheekyVersion.empty() ? L"" : L" " + rt.cheekyVersion) + L")";
     if (s.cheeky.load)
         dlss += s.cheeky.fg ? L", frame generation " + number(s.cheeky.fgMultiplier) + L"x" : L", frame generation off";
     b += L"- **Foveated DLSS:** " + dlss + L"\n";
-    if (qvfr && !rt.quadViews.empty())  // the runtime composing the views (Pimax, Varjo): what the last launch did
+    if (!rt.quadViews.empty())  // the runtime composing the views (Pimax, Varjo): what the last launch did
         b += L"- **Runtime composition:** " + std::wstring(s.nativeQuad ? L"auto" : L"off") + L" (last launch: " +
              (rt.quadViewsUsed               ? L"the runtime composed the views"
               : rt.quadViews == L"offered"   ? L"offered by the runtime, not used"
               : rt.quadViews == L"none"      ? L"not offered by the runtime"
                                              : L"not tried, another OpenXR layer between") +
              L")\n";
+    if (!r.gameSettings.empty())  // as the newest launch read them; game-settings-<time>.txt in the zip has each run's
+        b += L"- **Game graphics (last launch):** " + r.gameSettings + L"\n";
     b += L"\n**Last session**\n```text\n" + without_folders(session_summary_text(rt)) + L"```\n";
     return b;
+}
+
+std::wstring newest_game_settings(const std::wstring& logs) {
+    fs::path newest;
+    std::error_code ec;
+    for (fs::directory_iterator it(logs, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::wstring name = it->path().filename().wstring();
+        if (it->is_directory(ec) && starts_with(name, L"run-") && (newest.empty() || name > newest.filename().wstring()))
+            newest = it->path();
+    }
+    if (newest.empty())
+        return L"";
+    std::ifstream in(newest / kGameSettingsName, std::ios::binary);
+    if (!in)
+        return L"";
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return game_settings_summary(text);
 }
 
 namespace {

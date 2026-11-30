@@ -276,6 +276,34 @@ int SIM_QVFR_TEST_MAIN() {
         if (!ok)
             std::printf("  eye %ux%u focus %ux%u\n", eye[0], eye[1], focus[0], focus[1]);
     }
+    {  // 1.2.4-beta log: periphery 10%, focus 200% of a 54% x 35% box (1.08 x 0.70 native), 3726 x 3651 targets. The eye's
+       // share is 1 / beside_scale() (~8.5%), but qvfr_frame_set_live_scales floored it at 10%: eye 373 + focus 3404 > 3726,
+       // and no focus views until a live change shrank the focus view. The share as set (live_outer_share) fits.
+        simqvfr::Views4Layout l = simqvfr::views4_layout(0.10, 1.08, 0.70);
+        l.secondViewRoom = l.secondViewBeside = true;
+        const simqvfr::Views4Layout live = simqvfr::views4_live_one_size(l, 0.10, 1.08, 0.70);
+        const double asked = std::max(2 * live.width[0], 2 * live.height[0]);
+        const double share = lmu::live_outer_share(asked);
+        check(close_to(share, asked, 1e-12) && close_to(share, 1 / l.beside_scale(), 1e-4) && share < 0.1,
+              "wide focus: the eye's share as the layout asks (~8.5%), not floored at 10%");
+        const auto viewW = static_cast<unsigned>(3151 * l.layer_width());  // 3725-3726, the log's targets
+        const unsigned eyeW = lmu::scaled_size(viewW, static_cast<float>(share));
+        const unsigned focusW = lmu::scaled_size(viewW, static_cast<float>(2 * live.width[2]));
+        check(share * l.layer_width() + 2 * live.width[2] * l.layer_width() <= l.layer_width() + 1e-9 && eyeW + focusW <= viewW,
+              "wide focus: the eye and its focus view fit side by side in the layer's width (rounded passes too)");
+        if (eyeW + focusW > viewW)
+            std::printf("  eye %u focus %u in %u\n", eyeW, focusW, viewW);
+        check(lmu::scaled_size(viewW, 0.1f) + focusW > viewW, "wide focus: the old 10% floor would overflow it");
+        // The layout's extremes: periphery 10% over a 20% crop, focus 4 native widths, live at a tenth of the launch.
+        simqvfr::Views4Layout x = simqvfr::views4_layout(0.10, 4.0, 4.0, 0.2, 0.2);
+        x.secondViewRoom = x.secondViewBeside = true;
+        const simqvfr::Views4Layout low = simqvfr::views4_live_one_size(x, 0.01, 4.0, 4.0);
+        const double lowAsked = std::max(2 * low.width[0], 2 * low.height[0]);
+        check(lowAsked > lmu::kMinLiveOuterShare && close_to(lmu::live_outer_share(lowAsked), lowAsked, 1e-12),
+              "the layout's smallest eye share stays above the floor: set as asked");
+        check(lmu::live_outer_share(0) == lmu::kMinLiveOuterShare && lmu::live_outer_share(1.5) == 1.0,
+              "live_outer_share: off zero, at most the whole target");
+    }
 
     // Driver tags under live resolution (games/lmu/tag_viewport.h): the 2026-11-09 run, 2076 x 1667 targets, the eyes at
     // 75% (1557 x 1251), the focus views at 100%. The eyes' tag draw had the whole target: tags 1.33x out and too large.

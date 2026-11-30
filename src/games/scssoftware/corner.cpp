@@ -7,14 +7,19 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <utility>
 
 #include "../../dev_build.h"
 #include "../../engine/nvapi_stereo.h"
 #include "../lmu/mvr_probe.h"
+#include "../qvfr_off.h"
 #include "../../log.h"
 #include "../../probe/aftermath.h"
 #include "../../probe/hang_watch.h"
+#include "../../quad/corner_fit.h"
+#include "../../quad/showcase.h"
 #include "corner_rules.h"
+#include "fixation.h"
 #include "pass_probe.h"
 
 namespace scs {
@@ -50,6 +55,10 @@ void take_frame_end() {
     g.frameDraw = 0;
     ++g.stats.frames;
     mirror_diag_frame_end();
+    anomaly_frame_end();
+    fixation_frame_end();
+    if (std::exchange(g.sceneThisFrame, false))  // the frame that ended drew the road (quad/showcase.h)
+        simqvfr::note_scene_frame();
     if (g.stats.frames % kEvictFrames == 0)
         evict_unused();
     g.stats.cornerFrames += g.thisFrameCornered ? 1 : 0;
@@ -61,26 +70,28 @@ void take_frame_end() {
     g.finalPasses = 0;
     g.stage = 0;
     g.blits = 0;
+    g.blitEyes = 0;
     g.postPhase = false;
     g.remapEye = -1;
     g.frameImage = -1;
     if (const int want = g.livePercent.load(std::memory_order_relaxed); want > 0 && g.eyeW) {  // the menu's sizes
-        const int wantFocus = g.focusPercent ? std::clamp(g.liveFocusPercent.load(std::memory_order_relaxed), 10, 60) : 0;
-        int wantY = g.liveFocusPercentY.load(std::memory_order_relaxed);
-        wantY = wantFocus ? std::clamp(wantY > 0 ? wantY : wantFocus, 10, 80) : 0;
-        // The focus region is box x density of the targets: it keeps what it asks for first, up to the room beside a
-        // 25% corner and the targets' height; the corner takes what the region leaves.
-        float density = std::clamp(g.liveDensity.load(std::memory_order_relaxed), 25, 400) / 100.0f;
-        if (wantFocus)
-            density = std::min({density, 75.0f / wantFocus, 100.0f / wantY});
-        const int room = wantFocus ? static_cast<int>(std::floor(100 - wantFocus * density)) : 99;
-        const int corner = std::clamp(want, 25, std::max(25, room));
+        // The menu's own rule too (quad/corner_fit.h): what the menu says is in effect is what is drawn.
+        const simqvfr::CornerFit fit = simqvfr::corner_fit(
+            want, g.focusPercent ? g.liveFocusPercent.load(std::memory_order_relaxed) : 0,
+            g.liveFocusPercentY.load(std::memory_order_relaxed), g.liveDensity.load(std::memory_order_relaxed));
+        const int wantFocus = fit.focusX, wantY = fit.focusY, corner = fit.periphery;
+        const float density = static_cast<float>(fit.density);
         if (corner != static_cast<int>(std::lround(g.percent)) || wantFocus != g.focusPercent || wantY != g.focusPercentY ||
             density != g.density) {
+            char why[96] = "";
+            if (fit.peripheryRaised)
+                snprintf(why, sizeof why, ": %d%% asked, raised to this path's least (%d%%)", want, simqvfr::kCornerMinPeriphery);
+            else if (fit.peripheryByRoom)
+                snprintf(why, sizeof why, ": %d%% asked, cut to what fits beside the focus region", want);
             simqvfr::logf("scs corner: live: the eye's corner %d%% (was %.0f%%), the focus box %d%% x %d%% at %.0f%% density "
-                          "(was %d%% x %d%% at %.0f%%)%s",
+                          "(was %d%% x %d%% at %.0f%%)%s%s",
                           corner, g.percent, wantFocus, wantY, density * 100, g.focusPercent, g.focusPercentY, g.density * 100,
-                          corner != want ? ": the corner cut to what fits beside the focus region" : "");
+                          why, fit.densityCapped ? "; the density held to what fits" : "");
             g.percent = static_cast<float>(corner);
             const float oldFx = g.focusPercent ? focus_fx() : 0, oldFy = g.focusPercent ? focus_fy() : 0;
             g.focusPercent = wantFocus;
@@ -134,12 +145,35 @@ void take_frame_end() {
     if (g.stats.frames % kEvictFrames == 0)
         evict_mirrors();  // after our copies were swapped back out (above)
     release_orphans();    // every frame: what the game let go since the last
-    g.way.store(!g.focusPercent || (!g.mvr && !g.instanced) || g.scaleMismatch ? 0
+    // The showcase (quad/showcase.h): Stock from the next frame on, as a Scaling mismatch's frames are (the game's eyes
+    // at the headset's size, no corner, no focus view, its frame submitted as it made it).
+    // [experiment] qvfr_off_test=N (development builds; games/qvfr_off.h): N seconds into the corner's frames, the
+    // game's frames as Stock's for the rest of the session, and the headset's "Sim-QVFR is off".
+    static bool forcedOff = false;
+    if (!forcedOff && simqvfr::games::qvfr_off_test_due()) {
+        forcedOff = true;
+        simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::Rendering, "forced by [experiment] qvfr_off_test");
+    }
+    if (const bool stock = simqvfr::stock_wanted() || forcedOff; stock != g.stock) {
+        g.stock = stock;
+        simqvfr::logf("scs corner: showcase: %s from frame %llu", stock ? "Stock" : "QVFR",
+                      static_cast<unsigned long long>(g.stats.frames));
+    }
+    simqvfr::set_stock_active(g.stock);
+    g.way.store(!g.focusPercent || (!g.mvr && !g.instanced) || g.scaleMismatch || g.stock ? 0
                 : g.focusOff ? 3
                 : g.instanced && (g.preferInstanced || !g.mvr) ? 2 : 1,
                 std::memory_order_relaxed);
     if (g.stats.frames % 450 == 0)
         perf_line();
+    if (g.stats.frames % 900 == 0 && g.tintRows)
+        simqvfr::logf("scs corner: draws on a mirror's tinted copy (a constant row read as a colour, pairs' whites left "
+                      "white): %llu",
+                      static_cast<unsigned long long>(g.tintDraws));
+    if (g.stats.frames % 900 == 0 && g.ownPixelLoads)
+        simqvfr::logf("scs focus: own-pixel loads (the signs' forward pass): %llu draws with the twin, %llu left as they were "
+                      "(a smaller eye-sized input bound)",
+                      static_cast<unsigned long long>(g.ownLoadDraws), static_cast<unsigned long long>(g.ownLoadSkips));
     if (g.stats.frames % 900 == 0 && g.doubled)
         simqvfr::logf("scs focus: instancing: %llu draws doubled so far, %llu of them with a per-instance layout's twin",
                       static_cast<unsigned long long>(g.doubled), static_cast<unsigned long long>(g.doubledLayouts));
@@ -166,10 +200,11 @@ void take_frame_end() {
                 snprintf(table + n, sizeof(table) - n, " %d:%s", i, g.firstEyeByImage[i] ? "R" : "L");
             }
         simqvfr::logf("scs focus: the eye order: from the headset image %llu frames, from the frame before's %llu; first "
-                      "eye by image index%s; conflicts %llu; frames whose first scene was drawn for the other eye %llu",
+                      "eye by image index%s; conflicts %llu; frames whose first scene was drawn for the other eye %llu; "
+                      "full-screen draws over an eye's blit %llu",
                       static_cast<unsigned long long>(g.orderHits), static_cast<unsigned long long>(g.orderMisses),
                       table[0] ? table : " (none yet)", static_cast<unsigned long long>(g.orderConflicts),
-                      static_cast<unsigned long long>(g.orderChanges));
+                      static_cast<unsigned long long>(g.orderChanges), static_cast<unsigned long long>(g.overBlits));
     }
     if (const DWORD w = g.otherWriter.load(std::memory_order_relaxed); w && !g.otherWriterLogged) {
         g.otherWriterLogged = true;
@@ -244,6 +279,10 @@ void on_targets(ID3D11DeviceContext*, UINT count, ID3D11RenderTargetView* const*
                 shoot(g.gbufferTex.Get(), 0, 0, false, false, tag);
             }
             g.gbufferTex.Reset();
+            // The focus boxes' convergence: the left eye's depth read at its box centre before the right eye's pass
+            // clears it (fixation.h).
+            const float centre[2] = {g.box[0][0] + beta_x() / 2, g.box[0][1] + beta_y() / 2};
+            fixation_gbuffer_end(g.context.Get(), centre, g.fx, g.fy, g.eyeW, g.eyeH);
         }
     }
     if (eyeGbuffer && !g.gbufferTex && g.focusPercent) {
@@ -253,6 +292,8 @@ void on_targets(ID3D11DeviceContext*, UINT count, ID3D11RenderTargetView* const*
         ++g.gbufferPasses;
         g.postPhase = false;
         scene_eye();
+        fixation_start(g.device.Get());  // (once a session)
+        fixation_gbuffer_begin(current_eye() == 0 ? dsv : nullptr);
     }
     g.boundMarked = false;
     g.boundSwapchain = false;
@@ -288,7 +329,9 @@ void on_targets(ID3D11DeviceContext*, UINT count, ID3D11RenderTargetView* const*
     if (!(g.depthBound && g.fullSize))
         two_views(false);
     const bool wasCut = g.active && g.cut;
-    if (gbuffer && w == g.eyeW && h == g.eyeH && !g.active && !g.scaleMismatch) {
+    if (gbuffer && w == g.eyeW && h == g.eyeH)
+        g.sceneThisFrame = true;
+    if (gbuffer && w == g.eyeW && h == g.eyeH && !g.active && !g.scaleMismatch && !g.stock) {
         g.active = true;
         g.thisFrameCornered = true;
         g.cornerNow.store(true, std::memory_order_release);
@@ -336,10 +379,14 @@ void on_draw(ID3D11DeviceContext*, ch::Entry entry, UINT count, UINT) {
     if (session_ending() || !g.active || GetCurrentThreadId() != g.thread)
         return;
     mirror_diag_draw();
+    tint_draw();     // a shader that reads a constant row as a colour: the mirror's copy with pairs' whites left white
+    anomaly_draw();  // (dev builds, scs_violet_log=1) which copy and range this draw reads
     if (entry == ch::kDrawIndexed || entry == ch::kDrawIndexedInstanced) {
         const bool focusDraw = focus_on() && !g.diagNoDraws && (g.mvr || g.instanced) && g.depthBound && g.fullSize;
         if (++g.frameDraw % kMarkEveryDraws == 1)  // sparse: one per draw slowed the frame enough to hide the hang (run 5)
             mark(kMarkDraw, (g.frameDraw & 0xFFFFFF) | 1u << 24 | (focusDraw ? 1u << 25 : 0));
+        if (g.depthBound && g.fullSize)
+            fixation_scene_draw(g.context.Get());  // now and then its matrix, for the convergence's depth terms
         if (focusDraw) {
             const Timed t(State::kTimeFocusDraws);
             focus_draw();
@@ -426,6 +473,11 @@ void on_draw(ID3D11DeviceContext*, ch::Entry entry, UINT count, UINT) {
 }
 
 void on_draw_after(ID3D11DeviceContext*, ch::Entry entry, UINT count, UINT, UINT start) {
+    if (g.gamePs) {  // the game's pixel shader again (its own-pixel-loads twin drew)
+        g.context->PSSetShader(g.gamePs, nullptr, 0);
+        g.gamePs->Release();
+        g.gamePs = nullptr;
+    }
     if (g.gameVs) {
         g.context->VSSetShader(g.gameVs, nullptr, 0);
         g.gameVs->Release();
@@ -501,7 +553,16 @@ void on_draw_after(ID3D11DeviceContext*, ch::Entry entry, UINT count, UINT, UINT
                 gpu_replay_end();
         }
     }
-    if (entry == ch::kDraw && count == 3 && g.boundSwapchain && g.active) {
+    // A full-screen draw onto an image whose eye's blit already counted this frame: drawn over it (the tiredness dim),
+    // not the other eye's blit.
+    const bool overBlit = entry == ch::kDraw && count == 3 && g.boundSwapchain && g.active && g.boundChainEye >= 0 &&
+                          (g.blitEyes >> g.boundChainEye & 1u);
+    if (overBlit && g.overBlits++ == 0)
+        simqvfr::logf("scs focus: a full-screen draw over view %d's final blit (the tiredness dim): not counted as the other "
+                      "eye's blit", g.boundChainEye);
+    if (entry == ch::kDraw && count == 3 && g.boundSwapchain && g.active && !overBlit) {
+        if (g.boundChainEye >= 0)
+            g.blitEyes |= 1u << g.boundChainEye;
         if (g.blits < 2 && g.boundChainEye >= 0) {
             // The first scene was drawn for the other eye's box: a frame whose focus view is the wrong one.
             if (g.blits == 0 && g.passEye[0] != g.boundChainEye) {
@@ -621,11 +682,16 @@ bool session_ending() {
 void release_all() {
     if (g.context)
         two_views(false);
+    fixation_stop();
     gpu_times_reset();
     simqvfr::aftermath::detach();
     if (g.gameVs) {
         g.gameVs->Release();
         g.gameVs = nullptr;
+    }
+    if (g.gamePs) {
+        g.gamePs->Release();
+        g.gamePs = nullptr;
     }
     g.gameCb13.Reset();
     g.thread = 0;
@@ -647,6 +713,7 @@ void release_all() {
     std::fill(std::begin(g.boundRt), std::end(g.boundRt), nullptr);
     g.gbufferTex.Reset();
     g.gbufferPasses = g.blits = 0;
+    g.blitEyes = 0;
     g.postPhase = false;
     g.remapEye = -1;
     // The eye order: new swapchains, learned again.
@@ -671,6 +738,7 @@ void release_all() {
     g.mirrors.clear();
     g.bigIn.Reset(), g.bigOut.Reset(), g.bigInView.Reset(), g.bigOutView.Reset();
     g.bigBytes = 0;
+    anomaly_release();
     // The focus view's.
     g.remapCb.Reset();
     g.lookCb.Reset();
@@ -861,8 +929,18 @@ void detail::service_lifecycle() {
         end_now();
         simqvfr::logf("scs corner: the session's end done on thread %lu, at its first xrEndFrame after", GetCurrentThreadId());
     }
-    if (install && device && !g.context && install_now(device.Get(), percent, focusPercent))
-        simqvfr::logf("scs corner: installed on thread %lu, at the session's first xrEndFrame", GetCurrentThreadId());
+    if (install && device && !g.context) {
+        // [experiment] qvfr_off_test=1 (development builds): refused as on a build the corner can't run on.
+        if (simqvfr::games::qvfr_off_test_start()) {
+            simqvfr::log_line("scs corner: not installed: [experiment] qvfr_off_test=1");
+            simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::GameBuild, "forced by [experiment] qvfr_off_test");
+        } else if (install_now(device.Get(), percent, focusPercent)) {
+            simqvfr::logf("scs corner: installed on thread %lu, at the session's first xrEndFrame", GetCurrentThreadId());
+        } else {  // (the line above says why): the game draws as without Sim-QVFR
+            simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::Rendering,
+                                     "the SCS corner couldn't start on this device (the line above says why)");
+        }
+    }
 }
 
 bool corner_install(ID3D11Device* device, int percent, int focusPercent) {
@@ -880,6 +958,12 @@ bool corner_install(ID3D11Device* device, int percent, int focusPercent) {
 void corner_set_force_ui_redraw(bool on) { g.forceUiRedraw = on; }
 
 void corner_mirror_diag(bool on) { mirror_diag_enable(on); }
+
+void corner_violet_log(bool on) { anomaly_enable(on); }
+
+void corner_tint_rows(bool on) { g.tintRows = on; }
+
+void corner_own_pixel_loads(bool on) { g.ownPixelLoads = on; }
 
 void corner_set_diag(bool noDraws, bool noReplays, uint64_t replaySkip, bool gpuTimes, bool skipLarge, bool dumpLarge,
                      bool rewriteRing, const std::vector<uint64_t>& skipPs, const std::vector<uint64_t>& dumpPs) {

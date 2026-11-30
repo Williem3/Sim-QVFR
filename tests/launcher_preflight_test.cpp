@@ -59,21 +59,32 @@ int SIM_QVFR_TEST_MAIN() {
                     launcher_elevated() ? "as administrator" : "with normal rights", parent_process_name().c_str());
 
         in.build = BuildState::Unsupported;
+        simqvfr::games::set_launcher_game(xplane::kGame);  // a game whose QVFR is pinned to its builds
         checks = preflight_checks(in);
         const Check* build = find(checks, "build");
-        check(build && build->tone == CheckTone::Bad && build->confirm && build->fix == CheckFix::OpenReleases &&
-                  worst_tone(checks) == CheckTone::Bad && first_with(checks, CheckTone::Bad) == build,
+        check(!xplane::kGame.anyBuild && build && build->tone == CheckTone::Bad && build->confirm &&
+                  build->fix == CheckFix::OpenReleases && worst_tone(checks) == CheckTone::Bad &&
+                  first_with(checks, CheckTone::Bad) == build,
               "preflight: an updated game holds the launch back and points at the releases");
         in.mode = LaunchMode::Off;
         checks = preflight_checks(in);
         build = find(checks, "build");
         check(build && build->tone == CheckTone::Warn && !build->confirm, "preflight: mode=off patches nothing: only a warning");
         in.mode = LaunchMode::Qvfr;
+        simqvfr::games::set_launcher_game(ace::kGame);
+        {  // ACE: its fingerprints decide at the start (games/ace/fingerprint.h): a note that says so, not a hold.
+            checks = preflight_checks(in);
+            build = find(checks, "build");
+            check(ace::kGame.anyBuild && ace::kGame.fingerprinted && build && build->tone == CheckTone::Warn &&
+                      !build->confirm && build->fix == CheckFix::OpenReleases &&
+                      build->detail.find(L"checks the game when it starts") != std::wstring::npos,
+                  "preflight: ACE on a build Sim-QVFR wasn't tested on: a warning that its start decides, not held back");
+        }
         {  // A game whose QVFR runs on any build (LMU): an update or a beta branch is a note, not a hold.
             simqvfr::games::set_launcher_game(lmu::kGame);
             checks = preflight_checks(in);
             build = find(checks, "build");
-            check(lmu::kGame.anyBuild && !ace::kGame.anyBuild && build && build->tone == CheckTone::Warn &&
+            check(lmu::kGame.anyBuild && !lmu::kGame.fingerprinted && build && build->tone == CheckTone::Warn &&
                       !build->confirm && build->fix == CheckFix::OpenReleases &&
                       build->detail.find(L"Foveated rendering, DLSS and FSR still run") != std::wstring::npos,
                   "preflight: LMU on a build Sim-QVFR wasn't made for: a warning, the launch not held back");
@@ -102,7 +113,7 @@ int SIM_QVFR_TEST_MAIN() {
         // The launcher's game ([launcher] game): by id in any case; ACC's launch and what it has so far.
         std::size_t count = 0;
         const simqvfr::games::GameInfo* const* all = simqvfr::games::all_games(count);
-        check(count == 6 && all[5] == &ets2::kGame && all[0] == &ace::kGame && all[1] == &acc::kGame && all[2] == &xplane::kGame &&
+        check(count == 7 && all[5] == &ets2::kGame && all[6] == simqvfr::games::game_by_id("rf2") && all[0] == &ace::kGame && all[1] == &acc::kGame && all[2] == &xplane::kGame &&
                   all[3] == &lmu::kGame && all[4] == &ats::kGame && simqvfr::games::game_by_id("ATS") == &ats::kGame && simqvfr::games::game_by_id("ACC") == &acc::kGame &&
                   simqvfr::games::game_by_id("XPlane") == &xplane::kGame && simqvfr::games::game_by_id("LMU") == &lmu::kGame &&
                   simqvfr::games::game_by_id("nope") == nullptr,
@@ -317,12 +328,41 @@ int SIM_QVFR_TEST_MAIN() {
         check(turbo && turbo->tone == CheckTone::Bad && turbo->fix == CheckFix::TurboOff, "preflight: Turbo mode with Cheeky's frame generation");
         in.cheekyFg = false;
         check(!find(preflight_checks(in), "toolkit_turbo"), "preflight: Turbo mode without frame generation");
+        // Sim-QVFR's own Turbo mode ([cpu] turbo): Toolkit's as well is two turbos stacked.
+        check(!find(preflight_checks(in), "turbo_twice"), "preflight: Toolkit's Turbo alone is no stack");
+        in.turbo = true;
+        checks = preflight_checks(in);
+        const Check* twice = find(checks, "turbo_twice");
+        check(twice && twice->tone == CheckTone::Warn && twice->fix == CheckFix::TurboOff && !find(checks, "turbo_fg"),
+              "preflight: Sim-QVFR's and Toolkit's Turbo modes both on");
+        in.toolkitTurbo = 0;
+        check(!find(preflight_checks(in), "turbo_twice"), "preflight: Toolkit's Turbo off: one turbo");
+        in.toolkitTurbo = 1;
+        in.layers.below = {moved(kCheekyLayer)};
+        check(!find(preflight_checks(in), "turbo_twice"), "preflight: Toolkit not loaded: one turbo");
+        in.cheekyFg = true;
+        const Check* withFg = find(preflight_checks(in), "turbo_fg");
+        check(withFg && withFg->tone == CheckTone::Warn, "preflight: Sim-QVFR's Turbo with frame generation: it stays off");
+        in.cheekyFg = false;
+        in.layers.below = {moved(kCheekyLayer), moved(kFrameGenerationLayer)};
+        const Check* vxr = find(preflight_checks(in), "turbo_vectorxr");
+        check(vxr && vxr->tone == CheckTone::Warn, "preflight: Sim-QVFR's Turbo with VectorXR: it stays off");
+        in.turbo = false;
+        check(!find(preflight_checks(in), "turbo_vectorxr"), "preflight: VectorXR without Turbo: no note");
+        in.layers.below = {moved(kCheekyLayer)};
         in.cheekyLoad = false;
 
         in.eyeTracker = EyeTracker::Missing;
         checks = preflight_checks(in);
         const Check* eye = find(checks, "eye_tracking");
         check(eye && eye->tone == CheckTone::Warn && worst_tone(checks) == CheckTone::Warn, "preflight: no eye tracking last time");
+        check(eye && eye->detail.find(L"input focus") == std::wstring::npos, "preflight: the tracker blamed while focus is unknown");
+        in.sessionFocus = 0;
+        checks = preflight_checks(in);
+        eye = find(checks, "eye_tracking");
+        check(eye && eye->detail.find(L"never gave the game input focus") != std::wstring::npos,
+              "preflight: no eye tracking with a session that never got input focus names the focus");
+        in.sessionFocus = -1;
         in.eyeTracked = false;
         check(!find(preflight_checks(in), "eye_tracking"), "preflight: fixed foveation needs no eye tracker");
 

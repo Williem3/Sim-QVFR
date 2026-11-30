@@ -46,8 +46,8 @@ Multi-view rendering is always on in LMU and is the only way Sim-QVFR runs there
 by changing LMU's code, has been removed.
 
 **It doesn't patch LMU's code.** Sim-QVFR works through OpenXR and Direct3D 11 only: it doesn't change, hook or call
-any of LMU's own code. In LMU's memory it reads a few values (the cameras, the eye being drawn, the render scale) and
-writes nothing. Each view's resolution, and its live changes while you drive, are set in the Direct3D 11 calls: LMU
+any of LMU's own code, and it reads and writes nothing in LMU's memory: what it needs (the cameras, the eye being
+drawn, the render scale) it takes from what LMU hands OpenXR and Direct3D 11. Each view's resolution, and its live changes while you drive, are set in the Direct3D 11 calls: LMU
 renders at its own size and Sim-QVFR draws the eye into the part of its image the periphery's resolution needs.
 
 **DLSS** runs through NVIDIA's NGX on LMU's views: DLAA on the periphery, DLAA or an upscale on the focus views,
@@ -56,6 +56,7 @@ the same inputs.
 
 Diagrams of every part of LMU, Direct3D 11 and OpenXR involved:
 
+- [Everything in a frame, in order](../architecture/LMU-ARCHITECTURE.svg)
 - [Multi-view rendering with NVIDIA's MVR](../architecture/LMU-MVR-ARCHITECTURE.svg)
 - [Sim-QVFR's own multi-view rendering, on any graphics card](../architecture/LMU-NEUTRAL-MVR-ARCHITECTURE.svg)
 - [DLSS (and FSR)](../architecture/LMU-DLSS-ARCHITECTURE.svg)

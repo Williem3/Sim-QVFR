@@ -1,6 +1,7 @@
 // Each setting's help: the kHelp table, the ⓘ next to a label and the tip it shows under the pointer.
 #include <algorithm>
 #include <cmath>
+#include <cwchar>
 #include <string>
 
 #include <windows.h>
@@ -12,10 +13,6 @@ namespace simqvfr::launcher::ui::win {
 // ---- Help --------------------------------------------------------------------------------------
 // What a setting does and what it costs, by its label: an ⓘ after the label shows it under the pointer.
 constexpr Help kHelp[] = {
-    {I18N(L"Rendering method"),
-     I18N(L"Quad View Foveated Rendering draws the outer and focus views in one game frame: the lightest on the CPU, and the one "
-     L"with every feature. Two-loop (legacy) draws two whole game frames per headset frame: about twice the CPU work per frame, "
-     L"and no frame generation.")},
     {I18N(L"Foveated mode"),
      I18N(L"Eye tracked: the sharp area follows your eyes, so it can be small and dense; it needs a headset with eye tracking. "
      L"Fixed: the area stays in the centre, so make it larger, since your eyes move off it.")},
@@ -44,6 +41,70 @@ constexpr Help kHelp[] = {
      L"other CAS sharpeners show it: any setting above 0% already sharpens. Only the focus area is sharpened, fading out "
      L"across its feather so its edge stays even: your side vision sees shimmer more than detail. 0% is off; it changes "
      L"while you drive.")},
+    {I18N(L"Periphery texture match"),
+     I18N(L"Makes fences, nets and other see-through surfaces look the same in your side vision as in the focus area. "
+     L"At the periphery’s lower resolution the game blends them into a light solid shade, so the focus area looked "
+     L"darker behind them. At 100% the periphery reads its textures at the same detail level as the focus area; lower "
+     L"it if distant textures shimmer in your side vision. 0% is off (the game’s own); it changes while you drive.")},
+    {I18N(L"Leaf edges: trees"),
+     I18N(L"Fuller tree canopies in the focus area. The focus area’s sharper textures cut leaf edges thinner than your "
+     L"side vision does, so trees looked see-through there. 100% cuts them at the periphery’s level, 0% is off (the "
+     L"sharpest, the game’s own); colour and lighting stay sharp either way. It changes while you drive.")},
+    {I18N(L"Leaf edges: fences"),
+     I18N(L"The same for fences, grilles and other cut-out surfaces that aren’t trees: higher fills their wires in, "
+     L"lower keeps them thin and crisp. 100% matches the periphery, 0% is off. It changes while you drive.")},
+    {I18N(L"Game Lighting Enhancement"),
+     I18N(L"Adds highlights and shading to the cars at night. "
+     L"Sim-QVFR relights each car after the game draws it, before the game's own post-processing: highlights where the "
+     L"floodlights and headlights reflect off the paint, shading in creases and under the car, and the effects below. "
+     L"The rest of the scene is untouched. Measured on an RTX 5070 Ti with everything on at High: about 1 ms of GPU "
+     L"time in a quiet scene, 2 to 3.7 ms in race traffic, and 0.4 to 0.9 ms of CPU time; none of the switches below "
+     L"adds measurable CPU time. The switch takes effect at the next launch; the values and effects change while you "
+     L"drive.")},
+    {I18N(L"Quality"),
+     I18N(L"How finely the effects are worked out: fewer samples and steps for the shadows, occlusion and smoothing "
+     L"at Low, all of them at High; the reflections keep all theirs at every tier. The switches below stay as you set "
+     L"them, and the periphery always runs one step below the focus area, where it's least seen. Measured in a night "
+     L"race on an RTX 5070 Ti with everything on: High 1.35 to 1.55 ms of GPU time, Medium 1.10 to 1.30 ms, Low 1.00 "
+     L"to 1.10 ms, a quarter to a third less than High. In testing Low looked a little grainier than High, its "
+     L"floodlight shadows almost unchanged.")},
+    {I18N(L"Fill light"),
+     I18N(L"How much of the game's own floodlight lighting stays on the cars. Lower makes the shading and highlights stand "
+     L"out more; 100% keeps the game's brightness. It is part of the base relight, about 0.4 ms of GPU time in a quiet "
+     L"scene and 1 ms in race traffic (measured at High on an RTX 5070 Ti), and costs the same at any value.")},
+    {I18N(L"Ambient occlusion"),
+     I18N(L"Darkens creases, wheel arches and the underside, where light reaches less. 0% is off. It is part of the base "
+     L"relight, about 0.4 ms of GPU time in a quiet scene and 1 ms in race traffic (measured at High on an RTX 5070 Ti), and costs the same at any value.")},
+    {I18N(L"Highlights"),
+     I18N(L"The strength of the floodlights' and headlights' reflections on the paint. 0% is off; above 100% is brighter "
+     L"than the lights would make it. It is part of the base relight, about 0.4 ms of GPU time in a quiet scene and 1 ms in "
+     L"race traffic (measured at High on an RTX 5070 Ti), and costs the same at any value.")},
+    {I18N(L"Paint gloss"),
+     I18N(L"How glossy the lacquer is: higher gives smaller, sharper highlights, lower broad soft ones. It is part of the "
+     L"base relight, about 0.4 ms of GPU time in a quiet scene and 1 ms in race traffic (measured at High on an RTX 5070 "
+     L"Ti), and costs the same at any value.")},
+    {I18N(L"Smoothing"),
+     I18N(L"Smooths the surface direction over this distance where the game's own normals aren't available, which "
+     L"hides faceted highlights on low-polygon parts. About 15 cm suits most cars; 0 is off.")},
+    {I18N(L"Floodlight shadows"),
+     I18N(L"A part of a car hidden from a floodlight, behind a wing or another car, loses that light and its highlight. "
+     L"Measured at High on an RTX 5070 Ti: about 0.2 ms of GPU time in a quiet scene, 0.5 ms in race traffic.")},
+    {I18N(L"Paint detail"),
+     I18N(L"Uses the paint's fine surface detail, orange peel and the carbon weave, in the highlights. "
+     L"Measured at High on an RTX 5070 Ti: about 0.1 ms of GPU time in race traffic, too little to measure in a quiet scene.")},
+    {I18N(L"Lacquer reflections"),
+     I18N(L"Mirrors what's around a car in its paint, strongest at shallow angles. Only what's on screen can be "
+     L"reflected, and only where both eyes can see it, so both eyes show the same. Measured on an RTX 5070 Ti: about "
+     L"0.02 ms of GPU time in a quiet scene, 0.15 ms in race traffic.")},
+    {I18N(L"Headlight highlights"),
+     I18N(L"Other cars' headlights, and yours in the mirrors, shine on the paint as the floodlights do. Measured on an "
+     L"RTX 5070 Ti: about 0.03 to 0.05 ms of GPU time.")},
+    {I18N(L"Shadows on the ground"),
+     I18N(L"Darkens the track and walls under and beside the cars, and casts soft floodlight shadows, so the cars sit on "
+     L"the ground. Measured at High on an RTX 5070 Ti: about 0.2 ms of GPU time in a quiet scene, 0.55 ms in race traffic.")},
+    {I18N(L"Night vision color"),
+     I18N(L"As eyes do at night, dark areas lose their colour and turn slightly blue while lit areas keep theirs. A "
+     L"matter of taste, off by default. Measured on an RTX 5070 Ti: about 0.03 ms of GPU time.")},
     {I18N(L"Color correction"),
      I18N(L"Adjusts the picture in the headset: exposure, brightness, contrast and saturation, for a game that looks too "
      L"dark, washed out or dull in your headset. Sim-QVFR applies it as it composes the views, the periphery and the "
@@ -77,6 +138,28 @@ constexpr Help kHelp[] = {
     {I18N(L"Corner radius"), I18N(L"Rounds the focus area’s corners, so its edge is harder to spot. No cost: the area renders as a rectangle "
                        L"either way.")},
     {I18N(L"Feather"), I18N(L"The band where the focus area blends into the outer view. Wider hides the edge better; no measurable cost.")},
+    // The GPU regulator card (rFactor 2).
+    {I18N(L"Regulate focus density"),
+     I18N(L"Takes Focus density down 1% at a time while the GPU time per frame stays over Lower above, and back up while it stays "
+     L"under Raise below. The density you set is the most it uses; it is never written over. It stops at 50%.")},
+    {I18N(L"Regulate periphery resolution"),
+     I18N(L"Takes Periphery resolution down 1% at a time while the GPU time per frame stays over Lower above, and back up while it "
+     L"stays under Raise below. The resolution you set is the most it uses; it is never written over. It stops at 20%.")},
+    {I18N(L"Lower above"),
+     I18N(L"The GPU time per frame, in ms, over which the regulator lowers what it regulates. It is the time the layer measures on "
+     L"the GPU for the eye passes (the log’s scene span), not the overlay’s GPU number. At 90 Hz a frame has 11.1 ms; frames "
+     L"start to miss a little under that, so 10 ms is a start.")},
+    {I18N(L"Raise below"),
+     I18N(L"The GPU time per frame, in ms, under which the regulator raises what it regulates again. Keep it a ms or more under "
+     L"Lower above, so it does not go up and down: between the two limits nothing changes.")},
+    {I18N(L"Frames before lowering"),
+     I18N(L"How many frames in a row must run over Lower above before the regulator takes a 1% step down (1-50). Keep it low to "
+     L"react quickly: at 90 Hz, 10 frames is about a tenth of a second per step. A frame under Raise below starts the count "
+     L"again.")},
+    {I18N(L"Frames before raising"),
+     I18N(L"How many frames in a row must run under Raise below before the regulator takes a 1% step back up (50-300). Keep it "
+     L"high to come back slowly: at 90 Hz, 300 frames is about three seconds per step. A frame over Lower above starts the "
+     L"count again.")},
     {I18N(L"Gaze dead-zone"),
      I18N(L"How far your eyes move before the focus area follows. A little keeps it still against eye-tracker noise; too much "
      L"makes it lag when you look around. No GPU cost.")},
@@ -93,6 +176,40 @@ constexpr Help kHelp[] = {
     {I18N(L"Show a helmet"),
      I18N(L"Draws a helmet’s visor opening round the view, lit by the scene, in a layer of its own. It costs the headset a layer "
      L"to composite; nothing for the game.")},
+    {I18N(L"Road focus"),
+     I18N(L"For fixed foveation. The focus area renders in full detail only along the road ahead (Road width either side "
+     L"of it and 3.5 m above it, following its hills and bends) and in your own car: the wheel, dash, displays and "
+     L"mirrors inside the focus area stay sharp. Trees, grandstands, hills and the sky beside and above the road come "
+     L"from the periphery’s image; where you look while you drive you shouldn’t see a difference. It saves GPU time, "
+     L"more with a larger focus area. It’s off while the focus follows your eyes. Turn it off if something beside the "
+     L"road looks softer than you want. Changes while you drive.")},
+    {I18N(L"Road width"),
+     I18N(L"How far either side of the road’s centre stays in full detail with Road focus on. Lower keeps just the track "
+     L"sharp and saves the most; higher brings the kerbs, run-off and barriers into the focus area and saves less. 10 m "
+     L"suits most circuits. Changes while you drive.")},
+    {I18N(L"Cockpit preset"),
+     I18N(L"The focus area’s shape, size and position Road focus sets when you switch it on, or at once when you pick the "
+     L"other one here. A: a large cockpit shape over the windscreen, dash and wheel. B: a smaller one moved down to the "
+     L"road and the dash. Adjust either afterwards as you like; your own shape, size and position come back when you "
+     L"switch Road focus off. When the headset composes the views itself, the size stays inside its own focus region "
+     L"and the position doesn’t apply.")},
+    {I18N(L"Road widening"),
+     I18N(L"How much Road focus’s sharp road widens with distance, in degrees either side, so a bend curving away far "
+     L"ahead (Eau Rouge, a hairpin, the pit exit) stays in full detail. Lower saves more, but a far bend can turn soft; "
+     L"higher catches tighter bends and brings more of the far scenery into "
+     L"the focus area, saving less. 15° suits most circuits. Changes while you drive.")},
+    {I18N(L"Road edge blend"),
+     I18N(L"How softly Road focus’s full detail fades into the periphery at its edges: this many metres near you, wider in "
+     L"proportion far away so distant edges fade too. Raise it if you notice where the sharp area ends; 0 is a hard "
+     L"edge. Changes while you drive.")},
+    {I18N(L"Show Road focus area"),
+     I18N(L"Tints blue, in the headset, everything Road focus takes from the periphery, so you can see exactly what stays "
+     L"in full detail (untinted) as you drive. Road focus works as usual meanwhile. For setting up; turn it off to "
+     L"drive.")},
+    {I18N(L"Road height"),
+     I18N(L"How high above the road stays in full detail with Road focus on. Lower keeps just the road and the cars sharp "
+     L"and saves the most; higher brings signs, gantries and the grandstands’ lower rows into the focus area and saves "
+     L"less. 3.5 m suits most circuits. Changes while you drive.")},
     {I18N(L"Show focus outline"), I18N(L"Draws the focus area’s edge, to see where it is and how it follows your eyes. For setting up; "
                             L"turn it off to drive.")},
     {I18N(L"Use Cheeky Foveated DLSS"),
@@ -213,6 +330,13 @@ constexpr Help kHelp[] = {
      L"runs. Sim-QVFR does that through copies of the game’s shaders, in the focus area alone or in the periphery too. "
      L"Measured gains are modest (most in the periphery and on distant textures). Off at launch, nothing is installed for "
      L"it; turned on then, it starts at the next launch. Fine patterns may shimmer: then a step lower.")},
+    {I18N(L"Light glow"),
+     I18N(L"At night DLSS takes very bright lights (distant headlights, floodlights) for noise and smooths them away, so "
+     L"the game’s bloom fades. Light glow keeps their glow at night: some at Low, more at High. It works only in the "
+     L"dark: in daylight it does nothing, and the picture is as with Off. NVIDIA DLSS only. Experimental. "
+     L"Bright lights (experimental, with DLSS or FSR) instead puts the "
+     L"lights’ brightest pixels as the game drew them back over the upscaled picture, so even small distant streetlights "
+     L"keep their glow; distant lights may flicker.")},
     {I18N(L"Updates"),
      I18N(L"Install downloads the release from GitHub, checks it against the SHA-256 GitHub gives, replaces the program files "
      L"and restarts the launcher; your settings, profiles and changed files stay, and the version you had is kept in the "
@@ -233,8 +357,9 @@ constexpr Help kHelp[] = {
      L"it shows.")},
     // The Picture tab's cards (picture.cpp): what their rows' one line of help leaves out.
     {I18N(L"Shape"),
-     I18N(L"The shape of the sharp area. Rectangle: rounded by Corner radius. Custom corners: each corner moved in on its own; "
-     L"pull the top corners in for a trapezoid, more of the dash sharp at the same cost. To hide the area’s edge, raise "
+     I18N(L"The shape of the sharp area. Rectangle: rounded by Corner radius. Custom shape: an outline of up to 10 points "
+     L"you draw on the preview (click the area to add a point, drag one to move it, right-click one to remove it); trace "
+     L"your windscreen, say, then place it with Vertical and Horizontal position. To hide the area’s edge, raise "
      L"Feather.")},
     {I18N(L"Outline color"), I18N(L"The outline’s colour in the headset. It shows while Show focus outline is on.")},
     {I18N(L"nvngx_dlss.dll"),
@@ -310,6 +435,9 @@ constexpr Help kHelp[] = {
     {I18N(L"Left"), I18N(L"Lowers the selected value in the headset menu.")},
     {I18N(L"Right"), I18N(L"Raises the selected value in the headset menu.")},
     {I18N(L"Overlay"), I18N(L"Turns the performance overlay on or off.")},
+    {I18N(L"Clock"), I18N(L"Shows or hides the clock.")},
+    {I18N(L"24-hour clock"),
+     I18N(L"Shows the time as 21:47 instead of 9:47 PM, on the clock’s card and the performance overlay’s. Changes live.")},
     {I18N(L"Helmet visor"), I18N(L"Steps the helmet’s visor: closed, half, open.")},
     {I18N(L"Helmet images"),
      I18N(L"Your own helmet: top.png, bottom.png and visor.png in the helmet folder next to the layer. Size and Height place them "
@@ -345,6 +473,35 @@ void help_icon(const std::wstring& label, float x, float y) {
         app.tipAnchor = r;
 }
 
+// Road focus's picture in its tip (the help's text under it): the same driver's view with it off and on, the focus area
+// outlined; on, what inside the focus area comes from the periphery is tinted. Drawn (no image file): crisp at any DPI.
+constexpr float kRoadFigureH = 152;
+bool road_focus_tip(int tip) { return tip >= 0 && tip < static_cast<int>(std::size(kHelp)) && std::wcscmp(kHelp[tip].label, L"Road focus") == 0; }
+void road_focus_figure(const Rect& r) {
+    const float gap = 12, pw = (r.w - gap) / 2, ph = 92;
+    for (int i = 0; i < 2; ++i) {
+        const Rect p{r.x + i * (pw + gap), r.y + 20, pw, ph};
+        app.canvas.text(tr(i ? L"On" : L"Off"), t::kCallout, {p.x, r.y, pw, 18}, col(app.c->label_muted));
+        // The view in a 100 x 100 box: sky, hills, a grandstand left, trees right, the road to the horizon, the dash.
+        app.canvas.path("M0 0H100V42H0Z", p, 100, col(0x86b8ea), 0, true);
+        app.canvas.path("M0 42H100V100H0Z", p, 100, col(0x5f9a50), 0, true);
+        app.canvas.path("M0 42V30L12 24L26 32L32 42Z M62 42L70 27L84 22L100 30V42Z", p, 100, col(0x4f8a5e), 0, true);
+        app.canvas.path("M8 41V27L30 31V42Z", p, 100, col(0xa8a8b8), 0, true);
+        app.canvas.path("M64 44L68 30L72 44Z M71 45L76 28L81 45Z M80 47L86 26L92 47Z", p, 100, col(0x2f7a45), 0, true);
+        app.canvas.path("M48 40H52L100 86H0Z", p, 100, col(0x55565c), 0, true);
+        app.canvas.path("M50 46V50 M50 56V62 M50 70V78", p, 100, col(0xf0f0f0), 1.2f, false);
+        app.canvas.path("M45 50H55V56H45Z", p, 100, col(0x2a52c0), 0, true);                 // the car ahead
+        app.canvas.path("M0 82H100V100H0Z", p, 100, col(0x222226), 0, true);                 // the dash
+        app.canvas.path("M43 87H57V96H43Z M70 85H82V93H70Z", p, 100, col(0x2aa0c8), 0, true);  // its displays
+        if (i == 1)  // on: what's above the road inside the focus area, from the periphery
+            app.canvas.path("M20 14H80V64L52 40H48L20 64Z", p, 100, col(app.c->accent, 0.55f), 0, true);
+        app.canvas.path("M20 14H80V94H20Z", p, 100, col(0xffd228), 1.6f, false);           // the focus area
+    }
+    const float ly = r.y + 20 + ph + 8;
+    app.canvas.fill({r.x, ly + 3, 12, 12}, col(app.c->accent, 0.55f), 2);
+    app.canvas.text(tr(L"From the periphery"), t::kCallout, {r.x + 18, ly, r.w - 18, 18}, col(app.c->label_muted));
+}
+
 // The help under the pointer: a card under its ⓘ, kept inside the window, over everything but a pop-up menu.
 void help_tip() {
     const bool own = app.tip == kTipText;  // a hit's own tip (Hit::tip): the top bar's, the rail's
@@ -354,14 +511,18 @@ void help_tip() {
     const std::wstring text = own ? app.tipText : std::wstring(tr(kHelp[app.tip].text));
     const float w = own ? std::min(320.0f, std::ceil(app.canvas.measure(text, t::kCallout)) + 2 * pad + 2) : 320.0f;
     const float th = app.canvas.measure_height(text, t::kCallout, w - 2 * pad);
-    Rect card{app.tipAnchor.x - 12, app.tipAnchor.bottom() + 8, w, th + 2 * pad};
+    const bool figure = !own && road_focus_tip(app.tip);  // a picture above the text
+    const float fh = figure ? kRoadFigureH : 0;
+    Rect card{app.tipAnchor.x - 12, app.tipAnchor.bottom() + 8, w, th + 2 * pad + fh};
     card.x = std::clamp(card.x, 8.0f, app.canvas.width() - w - 8);
     if (card.bottom() > app.canvas.height() - 8)  // no room under it: above
-        card.y = app.tipAnchor.y - 8 - card.h;
+        card.y = std::max(8.0f, app.tipAnchor.y - 8 - card.h);  // nor above the window's top
     app.canvas.fill(card, col(app.dark ? app.c->control_bg : app.c->group_bg), t::kRadiusGroup);
     app.canvas.stroke(card, col(app.dark ? app.c->control_hover : app.c->card_border), 1, t::kRadiusGroup);
-    app.canvas.text(text, t::kCallout, {card.x + pad, card.y + pad, w - 2 * pad, th + 2}, col(app.c->label), Align::Leading, false,
-                    true);
+    if (figure)
+        road_focus_figure({card.x + pad, card.y + pad, w - 2 * pad, fh - pad});
+    app.canvas.text(text, t::kCallout, {card.x + pad, card.y + pad + fh, w - 2 * pad, th + 2}, col(app.c->label),
+                    Align::Leading, false, true);
 }
 
 }  // namespace simqvfr::launcher::ui::win

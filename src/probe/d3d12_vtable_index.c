@@ -26,6 +26,7 @@ size_t simqvfr_slot_DrawInstanced(void) { return SLOT(ID3D12GraphicsCommandListV
 size_t simqvfr_slot_DrawIndexedInstanced(void) { return SLOT(ID3D12GraphicsCommandListVtbl, DrawIndexedInstanced); }
 size_t simqvfr_slot_Dispatch(void) { return SLOT(ID3D12GraphicsCommandListVtbl, Dispatch); }
 size_t simqvfr_slot_CopyBufferRegion(void) { return SLOT(ID3D12GraphicsCommandListVtbl, CopyBufferRegion); }
+size_t simqvfr_slot_ResourceBarrier(void) { return SLOT(ID3D12GraphicsCommandListVtbl, ResourceBarrier); }
 size_t simqvfr_slot_ExecuteIndirect(void) { return SLOT(ID3D12GraphicsCommandListVtbl, ExecuteIndirect); }
 size_t simqvfr_slot_Close(void) { return SLOT(ID3D12GraphicsCommandListVtbl, Close); }
 size_t simqvfr_slot_Reset(void) { return SLOT(ID3D12GraphicsCommandListVtbl, Reset); }
@@ -51,6 +52,7 @@ size_t simqvfr_slot_CreateShaderResourceView(void) { return SLOT(ID3D12DeviceVtb
 size_t simqvfr_slot_CreateUnorderedAccessView(void) { return SLOT(ID3D12DeviceVtbl, CreateUnorderedAccessView); }
 size_t simqvfr_slot_CopyDescriptorsSimple(void) { return SLOT(ID3D12DeviceVtbl, CopyDescriptorsSimple); }
 size_t simqvfr_slot_CreateConstantBufferView(void) { return SLOT(ID3D12DeviceVtbl, CreateConstantBufferView); }
+size_t simqvfr_slot_CreateRootSignature(void) { return SLOT(ID3D12DeviceVtbl, CreateRootSignature); }
 size_t simqvfr_slot_CreateGraphicsPipelineState(void) { return SLOT(ID3D12DeviceVtbl, CreateGraphicsPipelineState); }
 size_t simqvfr_slot_CreatePipelineState(void) { return SLOT(ID3D12Device2Vtbl, CreatePipelineState); }
 size_t simqvfr_slot_CreatePipelineLibrary(void) { return SLOT(ID3D12Device1Vtbl, CreatePipelineLibrary); }

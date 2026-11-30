@@ -3,44 +3,55 @@
 //
 // Quad View Foveated Rendering (mode=views4): one ACE frame renders the outer views at `outer` of the
 // headset's recommended size and the focus views at `inner` density over the foveated size, each
-// independent. Two-loop Foveated Interlaced (mode=quad): two ACE frames per headset frame, both at
-// `outer`; frame B covers the foveated size, so its density follows from the two and is not set.
+// independent.
 #pragma once
 
 #include <cstdint>
 #include <map>
 #include <string>
 
+#include "dev_switches.h"
 #include "../cheeky/cheeky_settings.h"
 #include "../engine/dlss_settings.h"
 #include "../engine/nr_settings.h"
+#include "../games/game.h"
 #include "../input/hotkeys.h"
 #include "../profile/profiles.h"
 #include "../quad/color_grade.h"
+#include "../quad/car_lighting.h"
+#include "../quad/road_focus_shape.h"
 #include "../quad/focus_offset.h"
 #include "../quad/focus_shape.h"
 #include "../quad/gaze_deadzone.h"
 #include "../quad/helmet.h"
 #include "../quad/osd.h"
 #include "../quad/qvfr_settings.h"
+#include "../quad/regulator_settings.h"
 
 namespace simqvfr::launcher {
 
-enum class RenderMode { Qvfr, TwoLoop };
 enum class OutlineColor { Teal, Magenta, Green };
 
 struct Settings {
-    RenderMode mode = RenderMode::Qvfr;
     bool eyeTracking = true;  // [quad] gaze: Eye tracked, or Fixed (centre)
-    int outer = kPeripheryScale.def;  // periphery_scale (QVFR) / eye_scale (Two-loop): percent of recommended
+    int outer = kPeripheryScale.def;  // periphery_scale (QVFR; eye_scale too, its fallback): percent of recommended
     int inner = kFocusDensity.def;    // focus_density (QVFR): focus pixel density, percent of recommended
     int objectDetail = kObjectDetail.def;  // object_detail (QVFR, X-Plane): object and tree LOD, percent of the focus views' (live)
     // [quad] sharpen_percent (QVFR, a game with GameFeatures::sharpening: all four): CAS sharpening of the focus views as
     // they are composed (CAS's own sharpness), 0 off (the default) to 100 the strongest (live).
     int sharpen = kSharpenPercent.def;
+    // [quad] periphery_texture_match (QVFR, a game with GameFeatures::peripheryTextureMatch: ACE): the periphery's
+    // textures as sharp as the focus views', percent of the way; 0 off (live).
+    int textureMatch = kPeripheryTextureMatch.def;
+    // [quad] leaf_edges_trees / leaf_edges_fences (QVFR, a game with GameFeatures::leafEdges: ACC): the focus views'
+    // alpha-tested edges, percent of the way to the periphery's coarser cut; 0 off (live).
+    int leafTrees = kLeafEdgesTrees.def, leafFences = kLeafEdgesFences.def;
     // [quad] color_correction and its values (QVFR, a game with GameFeatures::sharpening; quad/color_grade.h): the
     // headset image's exposure, brightness, contrast and saturation, off (the default) or on (live).
     ColorGrade grade;
+    // [quad] car_light and its values (QVFR, a game with GameFeatures::carLighting: LMU; quad/car_lighting.h): the cars
+    // relit at night. The switch takes effect at the next launch, its values and effects while the game runs.
+    CarLighting carLight;
     // [quad] eye_off (a game with GameFeatures::eyeOff: LMU; quad/eye_off.h): 0 both eyes on (the default), 1 the left
     // eye off, 2 the right. The headset shows that eye black and the game renders little of it (live).
     int eyeOff = 0;
@@ -56,12 +67,22 @@ struct Settings {
     OutlineColor color = OutlineColor::Green;  // [quad] debug_border_color
     int feather = kFeatherPercent.def;      // [quad] feather_percent: blend band, percent of the focus region
     int corner = 0;           // [quad] corner_radius_percent: corner radius, percent of half the shorter side
-    FocusShape shape;         // [quad] focus_shape: the box (rounded by corner), or each corner pulled in on its own
+    FocusShape shape;         // [quad] focus_shape, shape_points: the box (rounded by corner), or a free-form outline
     // [quad] focus_mask and [experiment] focus_mask_margin (quad/focus_mask.h; a game with GameFeatures::focusMask):
     // the focus views skip their pixels outside the shape; the readouts leave them out. Read only (the ini's own).
     bool focusMask = kFocusMask.def != 0;
     int focusMaskMargin = kFocusMaskMargin.def;
-    FocusOffset offset;       // [quad] fixed_offset_y, gaze_offset_y: the focus region's vertical offset, degrees up
+    // [quad] focus_corridor (a game with GameFeatures::focusCorridor: LMU): road focus, with fixed foveation. Live.
+    bool corridor = kFocusCorridor.def != 0;
+    // The player's own focus shape and size while Road focus's cockpit shape is set ([quad] road_focus_saved...).
+    RoadFocusSaved roadSaved;
+    int corridorWidth = kFocusCorridorWidth.def;  // [quad] focus_corridor_width, metres either side of the road
+    int corridorHeight = kFocusCorridorHeight.def;  // [quad] focus_corridor_height, tenths of a metre above it
+    int corridorPreset = kFocusCorridorPreset.def;  // [quad] focus_corridor_preset: the cockpit preset, 0 A, 1 B
+    int corridorSpread = kFocusCorridorSpread.def;  // [quad] focus_corridor_spread: its widening, degrees either side
+    int corridorBlend = kFocusCorridorBlend.def;    // [quad] focus_corridor_blend: its edges' blend, tenths of a metre
+    bool corridorShow = kFocusCorridorShow.def != 0;  // [quad] focus_corridor_show: its coverage tinted in the headset
+    FocusOffset offset;       // [quad] fixed/gaze_offset_y, _x: the focus region's offset, degrees up and right
     int gazeDeadzone = kGazeDeadzoneDefault;  // [quad] gaze_deadzone: tenths of a degree the gaze moves before the region follows
     // The in-headset settings menu's place (the layer's MenuPlacement, src/quad/settings_menu.h): degrees
     // right and up of straight ahead, and the panel's width in degrees.
@@ -71,14 +92,19 @@ struct Settings {
     bool hotkeyFooter = true; // [menu] hotkey_footer: the in-game hotkeys under the headset menu
     // [cpu] isolate_main_thread (probe/cpu_isolation.h): the game's main thread gets a core to itself (live).
     bool cpuIsolateMain = kCpuIsolateMain.def != 0;
+    // [cpu] turbo (layer/turbo.h): the game's xrWaitFrame returns at once, the runtime's wait beside its CPU work (live).
+    bool turbo = kTurbo.def != 0;
     OsdPlacement osd;         // [osd]: the performance overlay, its corner and size (live)
     ClockPlacement clock;     // [clock]: the clock's card, on or off, its place and size (live)
+    // [regulator] (a game with GameFeatures::gpuRegulator: rFactor 2): Periphery and/or Focus density go down 1% at a time
+    // while the GPU time per frame runs over a limit, and back up (never above the set values) while it runs under one (live).
+    GpuRegulatorSettings regulator;
     // [crop] (QVFR): shares of each eye's field of view ACE does not render, each side on its own (the
     // layer's fov_crop.h): outer is the temple side, inner the nose side. Applies at the next launch.
     bool crop = false;        // [crop] enabled
     int cropTop = 0, cropBottom = 0, cropOuter = 0, cropInner = 0;  // [crop] top, bottom, outer, inner: percent
     HelmetSettings helmet;    // [helmet] (QVFR): the helmet overlay round the view (live)
-    // The outer views' kept share of the eye's width and height (1 without a crop or in Two-loop).
+    // The outer views' kept share of the eye's width and height (1 without a crop).
     double crop_width() const;
     double crop_height() const;
     // Cheeky Foveated DLSS ([cheeky], cheeky_settings.h); its keys but `load` apply live.
@@ -114,6 +140,10 @@ struct Settings {
     // user gave it one). [launcher] color_<id>: a game's own colour (RRGGBB) in place of its built-in accent.
     std::wstring hiddenGames, shownGames;
     std::map<std::wstring, uint32_t> gameColors;  // game id -> 0xRRGGBB; a game without one keeps its own
+    // [launcher] developer: the Developer tab shown (read only: the user sets it in the ini). Its switches' values
+    // (dev_switches.h), at the next launch, every game's (not in a game's copy or a profile).
+    bool developer = false;
+    DevValues dev{};
 };
 
 struct Range {
@@ -124,15 +154,29 @@ constexpr Range range_of(const IniInt& k) { return {k.min, k.max}; }
 inline constexpr Range kOuterRange = range_of(kPeripheryScale), kInnerRange = range_of(kFocusDensity),
     kSizeRange = range_of(kFocusPercent), kFeatherRange = range_of(kFeatherPercent), kCornerRange = range_of(kCornerRadiusPercent),
     kCropRange = range_of(kCropTop), kObjectDetailRange = range_of(kObjectDetail), kSharpenRange = range_of(kSharpenPercent),
+    kTextureMatchRange = range_of(kPeripheryTextureMatch), kLeafEdgesRange = range_of(kLeafEdgesTrees),
     kColorExposureRange = range_of(kColorExposure), kColorBrightnessRange = range_of(kColorBrightness),
     kColorContrastRange = range_of(kColorContrast), kColorSaturationRange = range_of(kColorSaturation),
+    kCarFillRange = range_of(kCarLightFill), kCarOcclusionRange = range_of(kCarLightOcclusion),
+    kCarHighlightsRange = range_of(kCarLightHighlights), kCarGlossRange = range_of(kCarLightGloss),
+    kCarSmoothRange = range_of(kCarLightSmooth), kCorridorWidthRange = range_of(kFocusCorridorWidth),
+    kCorridorHeightRange = range_of(kFocusCorridorHeight), kCorridorBlendRange = range_of(kFocusCorridorBlend),
+    kCorridorSpreadRange = range_of(kFocusCorridorSpread),
     kFocusOffsetRange{-kFocusOffsetMax, kFocusOffsetMax}, kGazeDeadzoneRange{0, kGazeDeadzoneMax},
-    kFocusCornerRange{0, kFocusCornerMax};
+    kFocusPointRange{-kFocusPointReach, kFocusPointReach};
 // Dragging Inner resolution moves it in steps of this many percent, as the headset menu's Focus density does: its
 // 350 values span fewer pixels than that, so a plain drag skipped round values such as 100% (99, then 101).
 inline constexpr int kInnerDragStep = kFocusDensity.step;
 // Detailed logs ([launcher] debug_logs): the launches they last once switched on.
 inline constexpr int kDebugLogLaunches = 3;
+// The GPU regulator's sliders (quad/regulator_settings.h): the limits in tenths of a ms, the frames before a step down and before a step up. Dragging a limit
+// moves it in steps of this many tenths (0.5 ms); the arrow keys move it by one (0.1 ms).
+inline constexpr Range kRegulatorMsRange{kRegulatorMsMin, kRegulatorMsMax},
+    kRegulatorLowerFramesRange{kRegulatorLowerFramesMin, kRegulatorLowerFramesMax},
+    kRegulatorRaiseFramesRange{kRegulatorRaiseFramesMin, kRegulatorRaiseFramesMax};
+inline constexpr int kRegulatorMsDragStep = 5;
+// Dragging Frames before raising (50-300) moves it in steps of this many frames; the arrow keys move it by one.
+inline constexpr int kRegulatorRaiseFramesDragStep = 10;
 // A slider's value at `share` (0..1) of its travel: on a grid of `step` from range.min, never past range.max.
 int slider_value_at(Range range, double share, int step = 1);
 // The layer's kMenuYawMax, kMenuPitchMax, kMenuWidthMin and kMenuWidthMax.
@@ -146,8 +190,7 @@ Settings restored_defaults(const Settings& current);
 bool save_settings(const std::wstring& ini, const Settings& settings);
 // The keys a running game reloads (the layer's live_reload): the foveated size, feather, corners,
 // outline, eye tracking, the headset menu's place, the hotkeys and, for QVFR, the resolution (up to its launch size)
-// and the FOV crop. The method and
-// Two-loop's resolution apply at the next launch.
+// and the FOV crop.
 bool save_live_settings(const std::wstring& ini, const Settings& settings);
 // A profile of `settings` (profile/profiles.h): the keys save_settings writes for the picture, without the
 // panels' places ([menu], [osd]), the hotkeys, the launcher's own keys and the CPU capture switch.
@@ -168,29 +211,31 @@ int seed_game_settings(const std::wstring& ini);
 // Leaving `fromId` for `toId`: the ini stored as `fromId`'s copy, then `toId`'s loaded (a copy of the ini first if
 // it has none). False if a step failed.
 bool switch_game_settings(const std::wstring& ini, const std::wstring& fromId, const std::wstring& toId);
+// A launch of `gameId` that leaves the ini as it is (the launcher's -<game id>): `into` made a copy of the ini holding
+// `gameId`'s per-game settings (its copy, or the first one switch_game_settings would make) and [launcher] game=<gameId>.
+// Nothing else is written. False if a step failed.
+bool launch_game_settings(const std::wstring& ini, const std::wstring& gameId, const std::wstring& into);
 // A profile as text to share: only its keys that differ from the defaults' profile.
 std::string share_profile(const Profile& profile);
 // A shared profile back: the defaults' profile with the text's keys over it, only keys a profile has (and the
-// method only as views4 or quad), so a shared text can't set anything else. False if it isn't one.
+// method only as views4), so a shared text can't set anything else. False if it isn't one.
 bool shared_profile(const std::string& text, Profile& profile);
 
 // The ini a running ACE reads (runtime.ini's live_ini, while its live_pid is still ACE), or empty.
 std::wstring running_live_ini(const std::wstring& runtimeInfo);
 
-// What the running game launched with (runtime.ini, written by the layer at launch): its method and
-// view sizes, percent of the native eye (QVFR: the outer and focus views; Two-loop: eye_scale).
+// What the running game launched with (runtime.ini, written by the layer at launch): its view sizes, percent of the
+// native eye (the outer and focus views).
 struct LaunchSizes {
     bool known = false;
-    RenderMode mode = RenderMode::Qvfr;
     int outer = 0, focusWidth = 0, focusHeight = 0;
     std::wstring crop;  // the FOV crop launched with, "top,bottom,outer,inner" percent (crop_key)
 };
 // A crop as the layer reports it at launch: "top,bottom,outer,inner" percent, all 0 without one.
 std::wstring crop_key(const Settings& settings);
 LaunchSizes load_launch_sizes(const std::wstring& runtimeInfo);
-// Whether `settings` applies live in full to a game launched with `launch`: the same method and, for
-// QVFR, no view larger than at launch (live sizes can only shrink; the FOV crop shapes the outer
-// views); Two-loop's resolution unchanged.
+// Whether `settings` applies live in full to a game launched with `launch`: no view larger than at launch (live
+// sizes can only shrink; the FOV crop shapes the outer views).
 bool fits_launch(const Settings& settings, const LaunchSizes& launch);
 
 // A size in pixels.
@@ -221,6 +266,9 @@ struct RuntimeInfo {
     int width = 0, height = 0, maxWidth = 0, maxHeight = 0;
     double centerPpd = 0;  // pixels per degree at the view's centre at 100% density (the layer's native_center_ppd)
     EyeTracker eyeTracker = EyeTracker::Unknown;
+    // Whether the last launch's session got input focus from the runtime (FOCUSED): 1 yes, 0 VISIBLE only, -1 not known.
+    // OpenXR actions, the eye gaze among them, are inactive without it (SteamVR with the Steam Frame, issue 37).
+    int sessionFocus = -1;
     // Cheeky at the last launch: off, missing, refused or running (empty: no launch yet), and its version.
     std::wstring cheekyStatus, cheekyVersion;
     // Quad views at the last launch: the runtime offered them ("offered", "none", "unknown": a layer between; empty: no
@@ -253,7 +301,7 @@ std::wstring dlss_dll_path(const std::wstring& folder, const std::wstring& layer
 RuntimeInfo load_runtime_info(const std::wstring& path);
 
 // The kit's readouts for a recommended per-eye size: view sizes in px, ACE's double-wide target and
-// the pixels rendered per headset frame (Two-loop: both frames) against the runtime's own.
+// the pixels rendered per headset frame against the runtime's own.
 struct Readouts {
     Size runtime;              // the runtime's recommended eye, before the layer changes it
     Size outer, focus, target;
@@ -265,14 +313,16 @@ struct Readouts {
     double centerPpd = 0;      // the focus area's pixels per degree at its centre (0: not known yet)
     bool overRuntimeLimit = false;  // the offered eye is wider or taller than the runtime's maximum
 };
-// The chosen game (games::launcher_game) says whether it masks its focus views (GameFeatures::focusMask); the second
-// form says it outright (tests).
+// The chosen game (games::launcher_game) says whether it masks its focus views (GameFeatures::focusMask), how the layer
+// offers it its views (GameInfo::qvfrImage: which image the runtime's maximum size limits) and whether it has multi-view
+// rendering; the second form says them outright (tests).
 Readouts readouts(const Settings& settings, const RuntimeInfo& runtime);
-Readouts readouts(const Settings& settings, const RuntimeInfo& runtime, bool gameMasksFocus);
+Readouts readouts(const Settings& settings, const RuntimeInfo& runtime, bool gameMasksFocus,
+                  games::QvfrImage image = games::QvfrImage::DoubleWide, bool multiView = false);
 
 // VRAM at `settings` (QVFR), from the last launch's measurement: ACE's render targets that follow its
-// target scale with the target's area, the rest of its use stays. `mb` 0: not known (no QVFR launch yet,
-// or Two-loop). Measured on whatever track and cars that launch loaded, so a heavier one adds to it.
+// target scale with the target's area, the rest of its use stays. `mb` 0: not known (no QVFR launch yet).
+// Measured on whatever track and cars that launch loaded, so a heavier one adds to it.
 struct VramEstimate {
     double mb = 0, budgetMb = 0;
 };

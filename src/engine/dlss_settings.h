@@ -33,6 +33,11 @@ struct DlssSettings {
     // upscaler: what runs the views, 0 NVIDIA DLSS ("dlss"), 1 AMD FSR ("fsr"; live). An experiment: taken only where the
     // game's [experiment] key allows it (LMU: lmu_fsr=1), else DLSS (engine/dlss_views.h DlssRun::upscaler).
     int upscaler = 0;
+    // light_glow: DLSS's exposure lowered so it keeps very bright lights for the game's bloom, percent (kDlssLightGlow;
+    // live; engine/dlss_views.h DlssRun::lightGlow): 0 off. Night headlights and floodlights keep their glow.
+    // kDlssLightGlowBright (200): Bright lights instead, the drawn view's peaks merged over the upscaler's output
+    // (fabz011's PR 41; DLSS's exposure left as it is; under AMD FSR too).
+    int lightGlow = 0;
     bool operator==(const DlssSettings&) const = default;
 };
 
@@ -56,6 +61,17 @@ inline constexpr DlssChoice kDlssEyePresets[] = {{11, I18N(L"K (steadier)")}, {6
 // Textures sampled sharper where DLSS works (NVIDIA's mip bias): off, the focus views only, or the eyes too.
 inline constexpr DlssChoice kDlssTextureSharpening[] = {
     {0, I18N(L"Off")}, {1, I18N(L"Focus only")}, {2, I18N(L"Focus and periphery")}};
+// The lights' glow kept under DLSS (light_glow): off, DLSS's exposure lowered some (low) or more (high).
+// Bright lights (200, experimental): the drawn view's brightest texels put back over the upscaler's output before the
+// game's bloom (engine/dlss_views.h DlssRun::lightGlow), DLSS's exposure as it is.
+inline constexpr int kDlssLightGlowBright = 200;
+inline constexpr DlssChoice kDlssLightGlow[] = {{0, I18N(L"Off")},
+                                                {50, I18N(L"Low")},
+                                                {100, I18N(L"High")},
+                                                {kDlssLightGlowBright, I18N(L"Bright lights (experimental)")}};
+// The same under AMD FSR: its auto exposure has no scale, so only Bright lights (FSR card, headset menu under FSR).
+inline constexpr DlssChoice kFsrLightGlow[] = {{0, I18N(L"Off")},
+                                               {kDlssLightGlowBright, I18N(L"Bright lights (experimental)")}};
 
 // `value`'s place in `list`: the exact one, else (`nearest`) the closest value, else the first.
 template <size_t N>
@@ -138,6 +154,9 @@ inline DlssSettings read_dlss_settings(const wchar_t* ini) {
     s.carVectors = !found || cars.empty() || _wtoi(cars.c_str()) != 0;
     const std::wstring upscaler = dlss_detail::read_text(ini, L"dlss", L"upscaler", found);
     s.upscaler = found && (_wcsicmp(upscaler.c_str(), L"fsr") == 0 || upscaler == L"1") ? 1 : 0;
+    const std::wstring glow = dlss_detail::read_text(ini, L"dlss", L"light_glow", found);
+    if (found && !glow.empty())
+        s.lightGlow = kDlssLightGlow[dlss_choice_index(kDlssLightGlow, _wtoi(glow.c_str()), true)].value;
     return s;
 }
 
@@ -152,6 +171,7 @@ inline bool write_dlss_settings(const wchar_t* ini, const DlssSettings& s) {
                   kDlssTextureSharpening[dlss_choice_index(kDlssTextureSharpening, s.textureSharpening, true)].value);
     ok &= ini_put(ini, L"dlss", L"car_vectors", s.carVectors ? 1 : 0);
     ok &= ini_put(ini, L"dlss", L"upscaler", s.upscaler == 1 ? L"fsr" : L"dlss");
+    ok &= ini_put(ini, L"dlss", L"light_glow", kDlssLightGlow[dlss_choice_index(kDlssLightGlow, s.lightGlow, true)].value);
     return ok;
 }
 

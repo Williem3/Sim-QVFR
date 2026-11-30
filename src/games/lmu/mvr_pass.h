@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "../../quad/focus_mask.h"
+#include "../../quad/car_lighting.h"
 #include "car_motion.h"
 #include "focus_math.h"
 
@@ -30,6 +31,8 @@ struct ID3D11Resource;
 struct ID3D11Texture2D;
 
 namespace lmu {
+
+struct CarLightBlock;  // car_light.h
 
 struct MvrPassView {
     int eye = 0;
@@ -126,6 +129,38 @@ void mvr_glass_read(bool read);
 // GREATER, or LESS), so the scene's draws skip them. Into the focus viewport alone, with its own state from a command
 // list that restores the game's (NVIDIA's single-pass stereo off around it). The eyes are never masked. Between frames.
 void mvr_focus_mask(bool on, const simqvfr::FocusArea& area, unsigned marginTexels);
+// The focus corridor ([experiment] lmu_corridor_ab, a measurement; mvr_pass_corridor.h): in eye passes 0-1 drawing their
+// focus view, at the focus mask's moment, the focus viewport's texels whose point (by the eye's depth over the box last
+// frame) lies outside a corridor ahead get the nearest depth, so the scene skips them. `halfM` its half width, `tallM`
+// its height above the road, `startM`-`farM` (0: no end) its reach ahead along the head's level heading, `eyeHeightM`
+// the eye's height above the road. `off`: the A/B's side without it this frame (no copy, no road pass either). `show` (lmu_corridor_show): what lies
+// outside it tinted blue in the focus views instead, by this frame's depth (with `off`, nothing masked). The corridor
+// follows the terrain (corridor_shader.h): its height above the road beneath each point (surfaces up to `roadSlopeDeg`
+// from level are road), its centre across moved to the road's, at most `centreReachM`. With the mask on (not `off`, not
+// `show`), the eye's colour and depth fill the focus view outside it, blended over `featherM` inside its edge, at the
+// pass's first transparent draw (mvr_pass_corridor.h corridor_fill): the periphery composed in the game's own frame.
+// Between frames.
+void mvr_corridor(bool on, bool off, float halfM, float tallM, float startM, float farM, float eyeHeightM,
+                  bool show = false, float roadSlopeDeg = 35, float centreReachM = 6, float featherM = 1);
+// DLSS on the focus view over a band of its rows (simqvfr::DlssPass::focusBandTop) with the corridor on: `pct` of the
+// view's height (0: off), placed over the corridor's rows as last read back with `padPct` of the height either side;
+// the rows outside it take the eye's image. Between frames.
+void mvr_corridor_band(int pct, int padPct);
+// The player's own car kept in the focus views with the corridor: whatever lies nearer than `metres` (the cockpit,
+// mirrors, displays, the bonnet), blended over the corridor's feather; 0: the car from the eye's image too. Between frames.
+void mvr_corridor_car(float metres);
+// The corridor's widening with distance: past its start its half width grows by tan(`degrees`) a metre ahead, so the road
+// stays inside where it bends away from the head's line far ahead (0: a straight band). Between frames.
+void mvr_corridor_spread(float degrees);
+// Past a crest: what lies further on than the road seen beneath it may lie lower by `percent` of the distance between
+// them (the steepest downhill grade taken), so the road and cars beyond a dip stay inside. Between frames.
+void mvr_corridor_drop(float percent);
+// The corridor edge's blend growing with distance: `percent` of a point's distance added to the near blend (featherM),
+// so the far edge fades over a few degrees instead of a pixel or two. Between frames.
+void mvr_corridor_feather_growth(float percent);
+// Show Road focus area: what the corridor takes from the periphery tinted blue in the focus views (the fill's and, with
+// DLSS, the composition's after it), everything else as ever. Between frames.
+void mvr_corridor_coverage(bool show);
 // R6b: a Draw with the VR UI panel's vertex shader outside the passes in a frame without focus finals (the menus): `fn`
 // right before it (after = false) and right after it (true), the game's state bound; it may draw the panel again
 // elsewhere with mvr_redraw_panel. Null: none.
@@ -206,6 +241,9 @@ void mvr_viewport_reads(int mode);
 // viewProj), up to `max`, and per pair its draws with an identity worldMatrix (the static world's; may be null); how
 // many.
 int mvr_view_pairs(int pass, float (*pairs)[32], unsigned* worldDraws, int max);
+// Night car lighting's fallback camera: the pair this frame's pass drew the most recorded car parts with (used when the
+// world's camera isn't found: mvr_pass_binds.h car_light_camera). False: none recorded with a pair yet.
+bool mvr_car_view_pair(int pass, float (&view)[16], float (&viewProj)[16]);
 // The VR UI panel's canvas (2560x1440 with one mip level, sampled trilinearly: docs/recon-lmu.md "run 8") is drawn
 // about a fifth of its size into a periphery at 20% of native: minified without mips it aliases, and the HUD, menus and
 // MFD shimmer as the panel moves on the pixel grid. On: the panel's doubled draws sample a copy of it with its mips
@@ -239,9 +277,25 @@ void mvr_car_slot_images(bool on);
 // The cars' motion this frame or not (an A/B of its cost, QvfrFrameRun::carAb; between frames): off, no tracking work,
 // no slot target, no motion for DLSS; only the hooks' detours stay. On by default.
 void mvr_car_active(bool on);
+// Night car lighting ([quad] car_light; car_light.h): before the install, with the car slots (they say which pixels
+// are cars'): the floodlights LMU hands each car part's draw are read as it writes them, and after each eye pass's
+// scene the cars are relit (a lacquer highlight per floodlight, ambient occlusion, the game's flat light scaled) before
+// DLSS and the post read it.
+void mvr_car_light(bool on);
+// Between frames: the player's settings (live); off pauses the pass and the light reads (the hooks stay in).
+void mvr_car_light_frame(const simqvfr::CarLighting& settings);
+// Its cost per frame, averaged over 90 frames (any thread): GPU and CPU ms. False: not installed, or no average yet.
+bool mvr_car_light_costs(double& gpuMs, double& cpuMs);
+// The automatic A/B's blocks (dev builds): the relight's costs from now on count to block `serial` (0: none); a past
+// block's sums (false: not one of the last 32, or no pass).
+void mvr_car_light_block(unsigned serial);
+bool mvr_car_light_block_cost(unsigned serial, CarLightBlock& out);
 // One eye off ([quad] eye_off; qvfr_frame.cpp): eye pass `eye` (0-1; -1 none) gets no DLSS (nor DLAA, nor the focus
 // view's upscale: it draws none). Between frames.
 void mvr_eye_off(int eye);
+// The showcase's Stock (quad/showcase.h; qvfr_frame.cpp): no DLSS on either eye pass (its pass view, kept from the last
+// frame with focus views, is not this frame's size), so no jitter the frame after. Between frames.
+void mvr_stock(bool on);
 // Tests: the scene's target as the tracker would learn it (MSAA off; null forgets it), and the slot target (null
 // before its first bind).
 void mvr_test_scene_target(ID3D11Resource* scene);
@@ -312,6 +366,10 @@ struct MvrPassStats {
     // The focus mask (mvr_focus_mask): eye passes it was drawn in; its command list recorded (again); passes it was left
     // out of for the A/B, for a depth test it doesn't know, or for a shape with nothing to mask at that size.
     uint64_t focusMaskDraws = 0, focusMaskRecords = 0, focusMaskAbSkipped = 0, focusMaskOtherTest = 0, focusMaskEmpty = 0;
+    // The focus corridor's measurement (mvr_corridor): masks drawn, copies of the eye's depth, passes left out for the
+    // A/B, passes without what it needs (no copy yet, no depth terms, an unknown depth test), with a level up.
+    uint64_t corridorDraws = 0, corridorCopies = 0, corridorAbSkipped = 0, corridorNoInput = 0, corridorLevelUp = 0,
+             corridorTints = 0, corridorGrounds = 0, corridorFills = 0, corridorFillRefused = 0;
     // Instancing: the game's draws made with twice their instances; those with a per-instance layout's twin bound around
     // them; DrawAuto and indirect draws drawn into the eye alone (no instance count to double); draws into the eye
     // alone for their input layout (per-instance data without its twin, or a layout the probe didn't see made).
@@ -326,6 +384,8 @@ struct MvrPassStats {
     // tracked draws from a dynamic vertex buffer (the game's ring: keyed without their base vertex and offset).
     uint64_t carMatrixReads = 0, carBufferLearned = 0, carNoMatrix = 0, carOtherOffset = 0, carDynamicVb = 0;
     uint64_t carVbAsked = 0;  // vertex buffers' usage asked of D3D (once a frame per buffer)
+    // The per-draw buffer's writes made through our copy (read there, then copied to the driver's memory at the Unmap).
+    uint64_t carShadowWrites = 0;
     // Car slots: passes with the slot target bound, its binds, slot views bound, slot twin binds, binds of shaders
     // without one while it was bound, blend twins made, motion uploads and the slots in them, gate images saved.
     uint64_t slotPasses = 0, slotBinds = 0, slotViews = 0, slotTwinBinds = 0, slotNoTwin = 0, blendTwins = 0;

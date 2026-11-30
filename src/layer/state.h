@@ -24,10 +24,12 @@
 #include "games/adapter.h"
 #include "input/hotkeys.h"
 #include "probe/cpu_load.h"
+#include "quad/car_lighting.h"
 #include "quad/color_grade.h"
 #include "quad/compositor.h"
 #include "quad/d3d11_compositor.h"
 #include "quad/focus_offset.h"
+#include "quad/regulator_settings.h"
 #include "quad/focus_outline.h"
 #include "quad/focus_shape.h"
 #include "quad/fov_crop.h"
@@ -53,6 +55,7 @@ struct Dispatch {
     PFN_xrCreateSession CreateSession = nullptr;
     PFN_xrDestroySession DestroySession = nullptr;
     PFN_xrBeginSession BeginSession = nullptr;
+    PFN_xrEndSession EndSession = nullptr;
     PFN_xrWaitFrame WaitFrame = nullptr;
     PFN_xrBeginFrame BeginFrame = nullptr;
     PFN_xrCreateSwapchain CreateSwapchain = nullptr;
@@ -87,13 +90,16 @@ struct Dispatch {
 // centred focus box. ACE builds its eye cameras and its submitted projection views from these FOVs.
 struct Experiment {
     bool focusOnly = false;
-    bool doubleRender = false;    // round 6: render_frame runs twice per frame, identical cameras
-    bool views3 = false;          // single-frame quad views step 1: VR runs the renderer's 3-view mode
     bool views4 = false;          // QVFR: 4 views in one game frame (the game's adapter, games/adapter.h)
     wchar_t mode[32] = L"off";    // [experiment] mode in effect (baseline=1: off), for the game's adapter
     // The layer may change the game's CPU scheduling ([cpu], probe/cpu_isolation.h): not in a baseline or a log-only run.
     bool cpuSettings = false;
     int cpuIsolate = 0;  // core isolation's mode in effect (LiveSettings::cpuIsolate)
+    std::atomic<bool> turbo{false};  // [cpu] turbo asked for (layer/turbo.h; armed per frame by turbo_block), live
+    // Cheeky's frame generation set to run ([cheeky] enabled, processing and fg, a game with it), live: turbo's guard.
+    std::atomic<bool> fgSet{false};
+    // VectorXR's layer is loaded (below this one, or above it): its frame generation, turbo's guard (xr_layer.cpp).
+    bool vectorXrLoaded = false;
     bool views4ShowCopies = false;         // views4 debug: submit quarters 2-3 (the copies) instead of 0-1
     bool views4Compose = false;            // views4: blend the focus views into the outer views (native-size output)
     bool views4ComposeD3D11 = false;       // views4_compose for a D3D11 game (qvfr_compose_d3d11; V4D3D11 below)
@@ -134,12 +140,17 @@ struct Experiment {
     int replayDlssFocusPreset = 0;         // replay_dlss_focus_preset: our focus features' (empty: ACE's)
     double replayDlssJitterX = 0.5;        // replay_dlss_jitter_x_percent=50: the share of ACE's x jitter NGX is told
     bool replayDlssPeripheryDlaa = true;   // replay_dlss_periphery_dlaa=1: the eyes at DLAA in every in-game DLSS mode
+    bool replayDlssRightOwnInputs = true;  // replay_dlss_right_own_inputs=1: the right eye's DLSS from copies at x 0
+    bool replayDlssEyeRemake = false;      // replay_dlss_eye_remake=1: a live eye preset remakes ACE's feature
     int replayDlssFocusScale = 100;        // [dlss] focus_scale: the focus views' DLSS mode on the API path (launch)
     double replayEyeShareX = 0, replayEyeShareY = 0;  // the API path: ACE's eye size as a share of the native eye (launch)
     int replayDlss = 0;                    // replay_dlss=1: our DLSS per focus view (P2a)
     bool replayPost = false;               // replay_post=1: the focus views' tonemap + fxaa + bloom (P1)
-    bool replayTyres = true;               // replay_tyres=0: ACE's left-eye-only tyres left as they are (single-pass stereo)
+    bool replayFlagsWidth = true;          // replay_flags_width=0: ACE's half-width flags viewports left as they are
+    bool replayDepthFade = true;          // replay_depth_fade=0: the focus views' particles fade against ACE's eye depth
+    bool replayTyres = true;              // replay_tyres=0: ACE's left-eye-only tyres left as they are (single-pass stereo)
     bool replaySky = false;                // replay_sky=1: the sky draw's clouds through the focus box
+    bool replayFixation = true;            // replay_fixation=0: no focus-depth read for the boxes' convergence
     bool replayCostAb = false;
     int replayDiagMode = 0;                // replay_diag=2: MSAA refraction-source A/B by sample
     bool replayDiag = false;               // replay_diag=1: per-sample fog / atmosphere schedule (the haze band)             // replay_cost_ab=1: all focus replays on / off every 1800 frames
@@ -149,6 +160,7 @@ struct Experiment {
     bool views4FocusCull = false;          // views4: focus views skip draws outside their frustum (views4.h)
     double views4FocusCullMargin = 0.25;   // focus cull: extra extent beyond the feather band (gaze latency)
     bool views4DlssLive = true;            // live resolution below DLSS (views4.h); views4_dlss_live=0 holds the sizes
+    bool carLightAtLaunch = false;  // [quad] car_light on at launch (a game with it): its hooks made, its values live
     bool textureSharpeningAtLaunch = false;  // [dlss] texture_sharpening on at launch: its hook made (LMU), its settings live
     bool uavBarriers = false;              // diagnostic: UAV barrier after every dispatch (probe/pass_census.h)
     bool gpuFrameTiming = false;           // views4: timestamps time ACE's frame on its queue (probe/gpu_frame_timer.h)
@@ -169,8 +181,9 @@ struct Experiment {
     bool gpuValidation = false;            // d3d12_debug=2: plus GPU-based validation (very slow)
     UINT pixCaptureFrame = 0;              // PIX GPU capture from this xrEndFrame (probe/pix_capture.h), 0 = off
     bool pixCaptureHotkey = false;         // pix_capture_hotkey=1: the frame capture hotkey takes a PIX capture (D3D12)
-    bool twoLoops = false;        // round 7: two complete ACE frames per display frame
-    bool focusInB = false;        // round 8: two_loops frame B renders the focus FOV (A keeps the full FOV)
+    bool logCppExceptions = false;         // log_cpp_exceptions=1 (development builds): probe/cpp_exceptions.h
+    bool replayCensusHotkey = false;      // replay_census_hotkey=1 (development builds, ACE's API path): the frame capture
+                                           // hotkey logs the next frames' draws by pipeline and saves the eye images
     double eyeScale = 1.0;        // round 8: scales the recommended eye size ACE sees (linear)
     Views4Layout views4Layout;    // views4: outer views at periphery_scale, focus views at focus_density x focus_percent
     // views4: [crop], the FOV ACE renders the eyes with (fov_crop.h); live (set_crop). The launch crop sizes
@@ -201,19 +214,23 @@ struct Experiment {
     // images (P3, the API-level path), at native size, through the views4 compositor and output chain.
     bool replayCompose = false;
     // ACE's QVFR is the API path (2026-11-14): mode=views4 (what the launcher writes for QVFR) runs ACE's own two eyes
-    // with the focus views replayed at the D3D12 level, no game code hooked; the replay_* keys default to that set.
-    // [experiment] ace_legacy_views4=1 keeps the old 4views path (deprecated, to be removed).
+    // with the focus views replayed at the D3D12 level, no game code hooked; the replay_* keys default to that set. Its
+    // fingerprints (games/ace/fingerprint.h) decide whether it runs on this build of ACE.
     bool apiPath = false;
+    // ACE's QVFR asked for, but one of its fingerprints failed at the start (games/ace/fingerprint_gate.h): mode=off, the
+    // headset's notice says why.
+    bool aceFingerprintOff = false;
     // QVFR runs on the game's own path below the layer (ACE's API path, the SCS games' D3D11 corner; GameAdapter::own_qvfr)
     // with the layer at mode=off: the reports say QVFR, and the CPU settings apply.
     bool ownQvfr = false;
-    bool quad = false;           // quad pipeline: two_loops + b_focus, composited into one native-size image
     std::atomic<double> feather = 0.10;    // quad: blend band, as a fraction of the focus box
     std::atomic<double> cornerRadius = 0;  // rounded focus box: radius as a share of half its shorter side (0 = square)
-    std::atomic<uint64_t> focusShape = 0;  // the focus area's pulled-in corners (focus_shape.h's bits; 0 = the box)
+    SharedFocusShape focusShape;  // the focus area's free-form outline (focus_shape.h's words; none: the box)
     // [quad] sharpen_percent (a game with GameFeatures::sharpening): CAS on the focus views as they are composed
     // (EyeComposition::sharpness), percent; 0 off.
     std::atomic<int> sharpen = 0;
+    // [quad] periphery_texture_match (a game with GameFeatures::peripheryTextureMatch), percent; 0 off.
+    std::atomic<int> textureMatch = 0;
     // [quad] color_correction and its values (a game with GameFeatures::sharpening; quad/color_grade.h's bits): the
     // composed image's exposure, brightness, contrast and saturation (EyeComposition::color). Live.
     std::atomic<uint64_t> colorGrade = kColorGradeNone;
@@ -228,17 +245,17 @@ struct Experiment {
     // (a lookup took ~1.5 ms of ACE's render thread every frame on the Pimax runtime, 2026-11-03).
     bool gazeThread = true;
     int gazePollHz = 250;
-    // The focus box's vertical offset, degrees up (focus_offset.h): fixed, and added to a tracked gaze.
-    std::atomic<int> fixedOffsetY = 0, gazeOffsetY = 0;
+    // The focus box's offset, degrees up and right (focus_offset.h): fixed, and added to a tracked gaze.
+    std::atomic<int> fixedOffsetY = 0, gazeOffsetY = 0, fixedOffsetX = 0, gazeOffsetX = 0;
     // [quad] gaze_deadzone: the focus box holds still while the gaze stays this many degrees of where it
     // aims, so tracker noise does not turn the focus cameras every frame (MSAA shimmer in the box).
     std::atomic<double> gazeDeadzone = 1.5;
-    // The focus boxes converge where the eyes look (quad/focus_converge.h): at the game's fixation distance
+    // The focus boxes converge where the eyes look (quad/focus_converge.h), in every QVFR path: at the game's fixation distance
     // (GameAdapter::qvfr_fixation_m; [experiment] views4_converge, default 1), else at [quad] converge_m metres
     // (0: none, the boxes parallel as before).
     bool views4Converge = true;
     double convergeM = 0;
-    UINT captureEverySeconds = 0; // quad debug: saves A, B and the output (left eye) as PNGs, 0 = off
+    UINT captureEverySeconds = 0; // quad debug: saves the views and the output (left eye) as PNGs, 0 = off
     bool probes = true;           // engine probes and D3D12 trace (log-only reverse-engineering aids)
     UINT hangWatchSeconds = 30;   // no frame this long after xrCreateSession: modules and a minidump (probe/hang_watch.h;
                                   // default: the game's hang_watch_s)
@@ -259,14 +276,26 @@ struct LiveSettings {
     HelmetSettings helmet;  // views4 composing only
     int objectDetail = 100;  // [experiment] object_detail, percent (a game with GameFeatures::objectDetail)
     int sharpen = 0;         // [quad] sharpen_percent, percent (a game with GameFeatures::sharpening); 0 off
+    int textureMatch = 0;    // [quad] periphery_texture_match, percent (GameFeatures::peripheryTextureMatch); 0 off
+    int leafTrees = 0, leafFences = 0;  // [quad] leaf_edges_trees / _fences, percent (GameFeatures::leafEdges); 0 off
     ColorGrade color;        // [quad] color_correction and its values (a game with GameFeatures::sharpening)
+    CarLighting carLight;    // [quad] car_light and its values (a game with GameFeatures::carLighting)
     int outputDensityMax = 400;  // [quad] output_density_max, percent of the native eye (100: composed at native size)
+    bool stock = false;      // [quad] stock (a game with GameFeatures::showcase; quad/showcase.h)
     int eyeOff = -1;         // [quad] eye_off (a game with GameFeatures::eyeOff; quad/eye_off.h): -1 none, 0 left, 1 right
     int focusQuadDistance = 100;  // [experiment] focus_quad_distance, metres (focus_layer=2)
     bool focusMask = true;        // [quad] focus_mask (quad/focus_mask.h)
+    // [quad] focus_corridor (a game with GameFeatures::focusCorridor): road focus (applied with fixed foveation only).
+    bool focusCorridor = kFocusCorridor.def != 0;
+    int focusCorridorWidth = kFocusCorridorWidth.def;  // [quad] focus_corridor_width, metres either side
+    int focusCorridorHeight = kFocusCorridorHeight.def;  // [quad] focus_corridor_height, tenths of a metre
+    int focusCorridorSpread = kFocusCorridorSpread.def;  // [quad] focus_corridor_spread, degrees either side
+    int focusCorridorBlend = kFocusCorridorBlend.def;    // [quad] focus_corridor_blend, tenths of a metre
+    bool focusCorridorShow = kFocusCorridorShow.def != 0;  // [quad] focus_corridor_show
     // Core isolation's mode (probe/cpu_isolation.h): [experiment] cpu_isolate when above 0 (1 on, N > 1 an A/B of N frames
     // a side), else [cpu] isolate_main_thread (1 on, 0 off).
     int cpuIsolate = 0;
+    bool turbo = false;  // [cpu] turbo (layer/turbo.h)
     int focusMaskMargin = 16;     // [experiment] focus_mask_margin, focus view texels
 };
 
@@ -284,30 +313,6 @@ struct Live {
     MenuPlacement menuPlacement;  // the settings menu's place ([menu]) when last read
     FILETIME written{};        // the ini's last write time when last read
 };
-
-// Round 7: two complete ACE frames per display frame. ACE's frames are paired A, B by its own
-// xrWaitFrame calls. A gets the real xrWaitFrame/xrBeginFrame and its xrEndFrame is swallowed. B
-// receives A's frame state at once (same display time, same pose), its xrBeginFrame is answered
-// here and its xrEndFrame is the one the runtime sees. The runtime keeps one wait/begin/end per
-// display frame. Arms only after ACE's own wait/begin/end calls ran 1:1:1 for a while (a frame
-// generator above this layer breaks that), and switches on only between frames.
-struct TwoLoops {
-    std::mutex mutex;
-    bool active = false;
-    uint64_t waits = 0, begins = 0, ends = 0;  // app calls since session start
-    uint64_t pairedWaits = 0, pairedBegins = 0, pairedEnds = 0;
-    XrFrameState pendingState{XR_TYPE_FRAME_STATE};
-    LARGE_INTEGER frequency{}, aWaitReturned{}, bWaitReturned{};
-    double aMs = 0, bMs = 0, displayMs = 0;
-    uint64_t pairs = 0;
-    std::atomic<bool> inB{false};  // between B's xrWaitFrame and B's xrEndFrame
-    LARGE_INTEGER lastReport{};
-    bool broken = false;
-};
-
-inline constexpr uint64_t kArmAfterFrames = 30;
-
-inline constexpr uint64_t kMaxFallbackRun = 90;  // ~1-2 s of display frames
 
 // Eye gaze for the quad focus box (XR_EXT_eye_gaze_interaction, which ACE enables itself). The
 // layer has its own action set with one gaze pose action. OpenXR allows one attach per session and
@@ -340,12 +345,26 @@ struct Gaze {
     XrVector3f direction{0, 0, -1};  // last tracked gaze, in the space ACE locates its views in
     XrTime directionTime = 0;
     uint64_t queries = 0, tracked = 0;
+    // This session's lookups while the Foveation was eye tracked (experiment.gaze): the lookups also run in Fixed (for
+    // a live switch), and a Fixed session's untracked ones are no sign of a missing tracker (issue 39).
+    uint64_t wantedQueries = 0;
     bool firstLogged = false;
     // The game's own gaze pose action (from its eye gaze suggestion; X-Plane binds one), and a space of it: the
     // lookups fall back to it while the layer's own action never tracks (its set not synced or not active).
     XrAction gameAction = XR_NULL_HANDLE;
     XrSpace gameSpace = XR_NULL_HANDLE;
     bool syncFailLogged = false, syncLogged = false;
+    // XR_EXT_eye_gaze_interaction on the game's instance (the game's own or added by the layer): only then may the
+    // system's eye gaze properties be asked for (gaze_session_created).
+    bool extensionEnabled = false;
+    // The session's state (layerPollEvent). Actions, the gaze among them, are active only while it is FOCUSED: a
+    // runtime that keeps the game VISIBLE only (SteamVR with the Steam Frame, issue 37) gives no gaze at all.
+    // visibleQpc: when it last became VISIBLE without focus (0: not waiting); focusedQueries: gaze.queries when it
+    // first became FOCUSED (the untracked check runs again kGazeUntrackedLookups after it).
+    XrSessionState sessionState = XR_SESSION_STATE_UNKNOWN;
+    int64_t visibleQpc = 0;
+    bool everFocused = false, unfocusedLogged = false;
+    uint64_t focusedQueries = 0;
 };
 
 // The game's head-locked reference spaces (XR_REFERENCE_SPACE_TYPE_VIEW, from its xrCreateReferenceSpace).
@@ -420,18 +439,6 @@ struct GazeHold {
     std::atomic<uint64_t> samples = 0, moves = 0;  // for the log (gaze_hold_report)
 };
 
-// Quad pipeline (mode=quad), on top of two_loops with b_focus. ACE renders frame A with the full
-// FOV and frame B with the focus FOV into its own (eye_scale-sized) double-wide swapchain, which
-// the runtime never sees. A's image is copied when ACE releases it; B's release is held back until
-// B's xrEndFrame, where the compositor draws the outer view with the focus view blended into its
-// box into this layer's own double-wide swapchain at the runtime's native size. That swapchain
-// replaces ACE's projection layer, using the poses and FOVs ACE rendered frame A with.
-struct EyeView {
-    XrPosef pose{};
-    XrFovf fov{};
-    XrRect2Di rect{};
-};
-
 // The helmet layer's quads: two bands, each once (far depth) or once per eye (near depth).
 inline constexpr int kHelmetQuadsMax = 4;
 
@@ -457,10 +464,14 @@ struct OutputDensity {
     double wanting = 0;     // the most an eye wants this composition (views4_helmet_eye), taken by views4_output_density
     double wanted = 0;      // ... at the last composition; 0 none yet
     double cap = 1;         // output_density_cap: the runtime's largest image and [quad] output_density_max
+    double vramCap = 0;     // the scale the video memory left allows (output_vram_scale), 0 none: a lower cap
     uint32_t eyeW = 0, eyeH = 0;  // the chain's eye, pixels
     double logged = 0;      // the scale last logged
 };
 
+// The D3D12 composition (views4_compose, ACE's API path replay_compose): ACE's double-wide eye swapchain is adopted
+// (appChain) and composed at its release into this layer's own double-wide output (outChain), which replaces ACE's
+// projection layer at xrEndFrame.
 struct Quad {
     std::mutex mutex;
     uint32_t nativeW = 0, nativeH = 0;      // runtime's recommended eye size (before eye_scale)
@@ -471,18 +482,13 @@ struct Quad {
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;  // ACE's eye chain format, also the output's
     std::vector<ID3D12Resource*> appImages;
     uint32_t appAcquired = 0;
-    bool releaseHeld = false;               // B's image, released at B's xrEndFrame
     XrSwapchain outChain = XR_NULL_HANDLE;  // this layer's double-wide output
     std::vector<ID3D12Resource*> outImages;
     PendingImage outPending;  // outChain's image left acquired by a timed-out wait
     ID3D12Device* device = nullptr;
     ID3D12CommandQueue* queue = nullptr;
     QuadCompositor compositor;
-    bool outerCaptured = false;
-    EyeView aViews[2];
-    bool aViewsValid = false;
     uint64_t composed = 0, fallbacks = 0;
-    uint64_t fallbackRun = 0;  // fallbacks in a row; a long run turns the pipeline off
     // views4 composition: done at ACE's image release, submitted at xrEndFrame.
     XrFovf v4Fov[2] = {};
     FovCrop v4Crop;  // the FOV crop ACE last located with (views4_output_extent, the helmet's uncropped eye)
@@ -841,6 +847,7 @@ struct Clock {
     XrCompositionLayerQuad layer{XR_TYPE_COMPOSITION_LAYER_QUAD};
     std::wstring shown;  // the time on the card (or being drawn)
     std::future<std::vector<uint32_t>> drawing;
+    bool hotkeyHeld = false;  // the clock hotkey (HotkeyAction::Clock) held at the last frame
 };
 
 // A notice in the performance overlay's card, for the first kNoticeMs of the session's frames, when the layer
@@ -850,11 +857,12 @@ struct Notice {
     std::wstring title;
     std::vector<std::wstring> lines;
     int64_t until = 0;  // set at its first frame
+    int64_t durationMs = 0;  // how long it shows (0: kNoticeMs)
     bool uploaded = false;
 };
 
 // The capture's start and end in the headset: the settings menu's panel shows for a few seconds with a line
-// under its title (QVFR and Two-loop: the panel is theirs; with mode=off only the log says).
+// under its title (with QVFR; with mode=off only the log says).
 struct ProfileNotice {
     int64_t until = 0;
     bool wasRunning = false;
@@ -867,6 +875,8 @@ struct NativeQuad {
     std::atomic<bool> extension = false;  // XR_VARJO_quad_views enabled on the game's instance
     std::atomic<bool> foveated = false;   // XR_VARJO_foveated_rendering too: the runtime moves views 2-3 with the eyes
     std::atomic<bool> active = false;     // this session was begun as PRIMARY_QUAD_VARJO
+    // The runtime's focus region's share of the left eye's tangent span, across and up/down (0: not located yet).
+    std::atomic<float> regionShareX = 0, regionShareY = 0;
     // The gaze as the runtime's foveated rendering has it (foveated): the direction through the middle of its views 2-3
     // in the space and at the time of the last quad xrLocateViews, a fallback for the eye gaze extension (on Pimax's
     // runtime it can give no samples while the runtime's own foveation tracks: 2026-11-09). Under gazeMutex.
@@ -919,7 +929,6 @@ extern games::GameAdapter* game;
 extern bool focusLogged;
 extern HelmetSettings helmetSettings;
 extern Live live;
-extern TwoLoops loops;
 extern Gaze gaze;
 extern HeadSpaces headSpaces;
 extern GazeThread gazeThread;
@@ -955,6 +964,8 @@ extern Notice notice;
 extern bool visorHotkeyHeld;
 extern bool cpuProfileHotkeyHeld;
 extern bool frameCaptureHotkeyHeld;
+extern int frameCensusCapture;  // frames left whose eye images the draw census hotkey asked for (frame_census_take_capture)
+extern int frameCensusBurst;    // [experiment] replay_census_burst: consecutive frames saved per press (1-8)
 extern ProfileNotice profileNotice;
 extern std::atomic<int> loaderNegotiations;
 extern std::atomic<bool> instanceReachedLayer;

@@ -36,7 +36,7 @@ Phase 1 of the UI overhaul (`OVERHAUL_PLAN.md`). This file lists every control, 
 
 | Current page | Control label | Type | Config key | Applies | Depends on | Per-game? | New location |
 |---|---|---|---|---|---|---|---|
-| Tab strip | Sim-QVFR mark, name, BETA tag | info | — | — | — | — | Rail (top: logo ■●▲); BETA beside the version at the rail bottom |
+| Tab strip | Sim-QVFR mark, name, BETA tag | info | — | — | — | — | Rail (top: SQVFR logo); BETA beside the version at the rail bottom |
 | Tab strip | Game tab (one per game) | nav | `[launcher] game`. Switching swaps the per-game keys (`switch_game_settings`) | Launcher | Shown when installed and not hidden, or added by hand (§12). The selected game always shows. | No | Rail › game block |
 | Tab strip | Game tab colour dot and underline | info | `[launcher] color_<id>` (or the built-in palette) | — | — | No | Rail (see plan, open question 1) |
 | Tab strip | Short names when full names don't fit | info | — | — | Window width | — | Rail collapses to abbreviations under 1024 px |
@@ -109,6 +109,7 @@ Profiles live in the profiles folder next to the ini (`profile/profiles.h`). The
 | Resolution | Footer "Percent of the headset's recommended resolution (W × H px per eye)…" | info | runtime.ini `recommended_width/height` | — | — | — | Picture › Resolution ⓘ |
 | Resolution | Object detail (0–100 %) | slider | `[experiment] object_detail` | Live | X-Plane only (`objectDetail`); greyed in Two-loop | Yes | Picture › Resolution |
 | Resolution | Sharpening (0–100 %, 0 = Off) | slider | `[quad] sharpen_percent` | Live | All four games (`sharpening`); greyed in Two-loop | Yes | Picture › Resolution |
+| Resolution | Periphery texture match (0–100 %, 0 = Off, default 100 %) | slider | `[quad] periphery_texture_match` | Live | ACE only (`peripheryTextureMatch`); QVFR only | Yes | Picture › Resolution |
 | Color | Color correction (On/Off); Exposure (−3.0…+3.0 EV), Brightness and Contrast (−50…+50 %), Saturation (−100…+100 %) revealed while on | toggle + sliders | `[quad] color_correction`, `color_exposure`, `color_brightness`, `color_contrast`, `color_saturation` | Live | Games with `sharpening` (every compositor); QVFR only | Yes | Picture › Color; headset menu Color page |
 | Resolution | Runtime composition: last-launch line ("composed the views, its focus region W % × H %", "offers it but it wasn't used", "doesn't offer it", "another layer sits between") | info | runtime.ini `quad_views`, `quad_views_used`, `quad_runtime_focus` | — | Runtime composition on | — | Picture › Rendering |
 | Resolution | Runtime composition footer (focus area inside the runtime's focus region; off with frame generation) | info | — | — | — | — | Picture › Rendering ⓘ; the frame generation note only when frame generation is on |
@@ -130,7 +131,7 @@ Profiles live in the profiles folder next to the ini (`profile/profiles.h`). The
 | Current page | Control label | Type | Config key | Applies | Depends on | Per-game? | New location |
 |---|---|---|---|---|---|---|---|
 | Foveation | "Eye tracker not detected. The focus region stays centered…" | info | runtime.ini `eye_tracking` = 0 | — | Eye tracked on | — | Picture › Foveation (warning chip) |
-| Foveation | Rendering method: QVFR / Two-loop Foveated Interlaced (legacy) | select | `[experiment] mode` (`views4`/`quad`); with QVFR also writes `views4_callers`, `views4_compose`, `views4_show_copies` | Next launch | Shown only while Two-loop is chosen (`method_shown`) | Yes | Picture › Rendering (only in Two-loop, with the legacy note) |
+| Foveation | Rendering method: QVFR / Two-loop Foveated Interlaced (legacy) | select | `[experiment] mode` (`views4`/`quad`); with QVFR also writes `views4_compose`, `views4_show_copies` | Next launch | Shown only while Two-loop is chosen (`method_shown`) | Yes | Picture › Rendering (only in Two-loop, with the legacy note) |
 | Foveation | Foveated mode: Eye tracked / Fixed | select | `[quad] gaze` | Live | — | Yes | Picture › Foveation (segmented) |
 | Foveation | Mode footer (legacy Two-loop note) | info | — | — | Two-loop | — | Picture › Rendering |
 | Foveation | Foveated width (10–100 %) | slider | `[experiment] focus_percent` | Live | — | Yes | Picture › Foveation (Width and Height on one row) |
@@ -368,7 +369,7 @@ These keys are read or written elsewhere (the headset menu, by hand, or for test
 - `[cheeky] config_dir`
 - `[experiment] multi_view_software` (the launcher's console output reads it); the old `[experiment] lmu_dlss*` keys (read as fallbacks)
 - `[launcher] issue_repo`, `game_dir`, `game_dir_<id>` (set by Choose folder…)
-- The fixed QVFR keys `[experiment] views4_callers`, `views4_compose`, `views4_show_copies` (written with the method)
+- The fixed QVFR keys `[experiment] views4_compose`, `views4_show_copies` (written with the method)
 - `[profiles] current` (written by profile actions)
 
 Multi-view rendering has no launcher option on `development` (it was removed; multi-view is LMU's only QVFR path). The mockup's "Multi-view on" can only be a status line from the last session.
@@ -459,6 +460,7 @@ Multi-view rendering has no launcher option on `development` (it was removed; mu
 |---|---|---|---|---|
 | Object detail | — | — | ✓ | — |
 | Sharpening | ✓ | ✓ | ✓ | ✓ |
+| Periphery texture match | ✓ | — | — | — |
 | Runtime composition (Pimax, Varjo) | — | — | — | ✓ |
 | FOV crop | ✓ | ✓ | — | ✓ |
 | Helmet overlay (+ Visor hotkey) | ✓ | ✓ | — | ✓ |

@@ -178,7 +178,7 @@ void push_live() {
     const std::wstring running = running_live_ini(runtime_info_path());
     if (running.empty() || !save_live_settings(running, app.s))
         return;
-    // QVFR resolution applies live up to the launch size; more, the method or Two-loop's resolution next launch.
+    // QVFR resolution applies live up to the launch size; more at the next launch.
     app.live = fits_launch(app.s, load_launch_sizes(runtime_info_path())) ? Live::Applied : Live::NextLaunch;
 }
 
@@ -337,27 +337,45 @@ int* slider_value(Ctl id) {
     case kInner: return &app.s.inner;
     case kObjectDetail: return &app.s.objectDetail;
     case kSharpen: return &app.s.sharpen;
+    case kTextureMatch: return &app.s.textureMatch;
+    case kLeafTrees: return &app.s.leafTrees;
+    case kLeafFences: return &app.s.leafFences;
     case kGradeExposure: return &app.s.grade.exposure;
     case kGradeBrightness: return &app.s.grade.brightness;
     case kGradeContrast: return &app.s.grade.contrast;
     case kGradeSaturation: return &app.s.grade.saturation;
+    case kNightFill: return &app.s.carLight.fill;
+    case kNightOcclusion: return &app.s.carLight.occlusion;
+    case kNightHighlights: return &app.s.carLight.highlights;
+    case kNightGloss: return &app.s.carLight.gloss;
+    case kNightSmooth: return &app.s.carLight.smooth;
+    case kCorridorWidth: return &app.s.corridorWidth;
+    case kCorridorHeight: return &app.s.corridorHeight;
+    case kCorridorBlend: return &app.s.corridorBlend;
+    case kCorridorSpread: return &app.s.corridorSpread;
     case kColorValue: return &app.colorValue;
     case kWidth: return &app.s.width;
     case kHeight: return &app.s.height;
     case kFeather: return &app.s.feather;
     case kCorner: return &app.s.corner;
     case kFocusOffset: return &app.s.offset.for_mode(app.s.eyeTracking);
+    case kFocusOffsetX: return &app.s.offset.for_mode_x(app.s.eyeTracking);
     case kGazeDeadzone: return &app.s.gazeDeadzone;
-    case kShapeTopLeftIn:
-    case kShapeTopLeftDown:
-    case kShapeTopRightIn:
-    case kShapeTopRightDown:
-    case kShapeBottomRightIn:
-    case kShapeBottomRightUp:
-    case kShapeBottomLeftIn:
-    case kShapeBottomLeftUp: {
-        const int i = id - kShapeTopLeftIn;
-        return i % 2 ? &app.s.shape.vertical[i / 2] : &app.s.shape.in[i / 2];
+    case kRegDecrease: return &app.s.regulator.decreaseAbove;
+    case kRegIncrease: return &app.s.regulator.increaseBelow;
+    case kRegLowerFrames: return &app.s.regulator.lowerFrames;
+    case kRegRaiseFrames: return &app.s.regulator.raiseFrames;
+    case kShapePointY:
+    case kShapePointX: {  // the picked point of the custom shape, or the whole shape's middle (shape_slider_set)
+        app.shapePoint = std::clamp(app.shapePoint, kFocusWholeShape, std::clamp(app.s.shape.count, 1, kFocusPointsMax) - 1);
+        if (app.shapePoint == kFocusWholeShape) {
+            const FocusPoint c = focus_shape_centre(app.s.shape);
+            app.shapeCentre[0] = c.x;
+            app.shapeCentre[1] = c.y;
+            return id == kShapePointY ? &app.shapeCentre[1] : &app.shapeCentre[0];
+        }
+        FocusPoint& p = app.s.shape.points[app.shapePoint];
+        return id == kShapePointY ? &p.y : &p.x;
     }
     case kMenuYaw: return &app.s.menuYaw;
     case kMenuPitch: return &app.s.menuPitch;
@@ -399,23 +417,34 @@ Range slider_range(Ctl id) {
     case kInner: return kInnerRange;
     case kObjectDetail: return kObjectDetailRange;
     case kSharpen: return kSharpenRange;
+    case kTextureMatch: return kTextureMatchRange;
+    case kLeafTrees:
+    case kLeafFences: return kLeafEdgesRange;
     case kGradeExposure: return kColorExposureRange;
     case kGradeBrightness: return kColorBrightnessRange;
     case kGradeContrast: return kColorContrastRange;
     case kGradeSaturation: return kColorSaturationRange;
+    case kNightFill: return kCarFillRange;
+    case kNightOcclusion: return kCarOcclusionRange;
+    case kNightHighlights: return kCarHighlightsRange;
+    case kNightGloss: return kCarGlossRange;
+    case kNightSmooth: return kCarSmoothRange;
+    case kCorridorWidth: return kCorridorWidthRange;
+    case kCorridorHeight: return kCorridorHeightRange;
+    case kCorridorBlend: return kCorridorBlendRange;
+    case kCorridorSpread: return kCorridorSpreadRange;
     case kColorValue: return {0, 100};
     case kFeather: return kFeatherRange;
     case kCorner: return kCornerRange;
-    case kFocusOffset: return kFocusOffsetRange;
+    case kFocusOffset:
+    case kFocusOffsetX: return kFocusOffsetRange;
     case kGazeDeadzone: return kGazeDeadzoneRange;
-    case kShapeTopLeftIn:
-    case kShapeTopLeftDown:
-    case kShapeTopRightIn:
-    case kShapeTopRightDown:
-    case kShapeBottomRightIn:
-    case kShapeBottomRightUp:
-    case kShapeBottomLeftIn:
-    case kShapeBottomLeftUp: return kFocusCornerRange;
+    case kRegDecrease:
+    case kRegIncrease: return kRegulatorMsRange;
+    case kRegLowerFrames: return kRegulatorLowerFramesRange;
+    case kRegRaiseFrames: return kRegulatorRaiseFramesRange;
+    case kShapePointY:
+    case kShapePointX: return kFocusPointRange;
     case kMenuYaw: return kMenuYawRange;
     case kMenuPitch: return kMenuPitchRange;
     case kMenuWidth: return kMenuWidthRange;
@@ -450,9 +479,6 @@ Range slider_range(Ctl id) {
     }
 }
 
-// Two-loop is legacy (ini mode=quad still runs it): the method picker shows only while it is chosen, to leave it.
-bool method_shown() { return app.s.mode == RenderMode::TwoLoop; }
-
 namespace {
 
 // The controls of a page of cards in the order they were drawn (card by card, top to bottom), from the last frame's
@@ -460,7 +486,7 @@ namespace {
 // In a panel only its own hits were drawn, and its Ko-fi button (About) is one of them.
 std::vector<FocusStop> drawn_order(bool panel = false) {
     static const Ctl kNotStops[] = {kNone, kPage, kGameTab, kTopTab, kSearch, kProfileMenu, kVersion, kThemeToggle,
-                                    kLaunch, kSupport, kHelpIcon, kSearchResult, kSearchField, kSheetButton, kSheetField,
+                                    kLaunch, kSupport, kDiscord, kHelpIcon, kSearchResult, kSearchField, kSheetButton, kSheetField,
                                     kChecksBadge, kLaunchBadge, kUndoBadge, kUpdateBadge, kColorWheel, kDiagZip, kText};
     std::vector<FocusStop> out;
     for (const Hit& h : app.hits) {
@@ -497,7 +523,8 @@ std::vector<FocusStop> focus_order() {
     case Pane::Overview:
     case Pane::Picture:
     case Pane::Headset:
-    case Pane::Game: {
+    case Pane::Game:
+    case Pane::LmuGame: {
         const std::vector<FocusStop> drawn = drawn_order();
         order.insert(order.end(), drawn.begin(), drawn.end());
         break;

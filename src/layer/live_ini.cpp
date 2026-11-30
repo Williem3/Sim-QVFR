@@ -22,8 +22,11 @@
 #include "quad/fov_crop.h"
 #include "quad/helmet.h"
 #include "quad/osd.h"
+#include "quad/regulator_settings.h"
 #include "quad/settings_menu.h"
+#include "quad/showcase.h"
 #include "xr.h"
+#include "dev_build.h"
 #include "layer/layer.h"
 #include "layer/config.h"
 #include "probe/focus_ngx.h"
@@ -45,10 +48,13 @@ void live_resolution(const LiveSettings& l) {
     // the height.
     const bool columns = game->qvfr_eye_columns(),
                oneSize = (columns && game->qvfr_one_view_size()) || game->qvfr_separate_views();
-    game->qvfr_set_live_layout(
-        oneSize   ? views4_live_one_size(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch)
+    Views4Layout liveLayout =
+        game->qvfr_focus_own_targets() ? views4_live_own_focus(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch)
+        : oneSize ? views4_live_one_size(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch)
         : columns ? views4_live_eye_columns(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch)
-                  : views4_live(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch));
+                  : views4_live(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch);
+    // (focus views in the adapter's own images, ACC's API path: views4_live_own_focus, the sizes asked)
+    game->qvfr_set_live_layout(liveLayout);
     const Views4Fit fit = oneSize   ? views4_fit_one_size(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch)
                           : columns ? views4_fit_eye_columns(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch)
                                     : views4_fit(launch, wanted.outer, wanted.focus, wanted.focusHeight, cw, ch);
@@ -88,13 +94,17 @@ void live_apply(const LiveSettings& l) {
     experiment.focusFractionY = l.focusFractionY;
     experiment.feather = l.feather;
     experiment.cornerRadius = l.cornerRadius;
-    experiment.focusShape = focus_shape_bits(l.shape);
+    experiment.focusShape.store(focus_shape_words(l.shape));
     std::memcpy(experiment.borderColor, l.borderColor, sizeof(experiment.borderColor));
     experiment.border = l.border;
     experiment.gaze = l.gaze;
     experiment.fixedOffsetY = l.offset.fixed;
     experiment.gazeOffsetY = l.offset.gaze;
+    experiment.fixedOffsetX = l.offset.fixedX;
+    experiment.gazeOffsetX = l.offset.gazeX;
     experiment.gazeDeadzone = l.gazeDeadzone;
+    if (experiment.textureMatch.exchange(l.textureMatch) != l.textureMatch)
+        logf("live: periphery texture match %d%%%s", l.textureMatch, l.textureMatch ? "" : " (off)");
     if (experiment.sharpen.exchange(l.sharpen) != l.sharpen)
         logf("live: sharpening %d%%%s", l.sharpen, l.sharpen ? " (CAS)" : " (off)");
     if (const uint64_t bits = color_grade_bits(l.color); experiment.colorGrade.exchange(bits) != bits)
@@ -107,9 +117,29 @@ void live_apply(const LiveSettings& l) {
         experiment.cpuIsolate = l.cpuIsolate;
         cpu_isolation_mode(l.cpuIsolate);
     }
+    if (experiment.turbo.exchange(l.turbo) != l.turbo)  // armed or disarmed at the game's next xrWaitFrame
+        logf("live: turbo %s", l.turbo ? "asked for" : "off");
+    if (car_lighting() != l.carLight) {
+        set_car_lighting(l.carLight);
+        logf("live: game lighting enhancement %s", car_lighting_log(l.carLight).c_str());
+    }
     if (eye_off() != l.eyeOff) {
         set_eye_off(l.eyeOff);
         logf("live: %s", eye_off_name(l.eyeOff));
+    }
+    {  // the showcase: the game takes it at its next frame boundary (quad/showcase.h)
+        static bool refusedLogged = false;
+        const char* why = l.stock ? stock_refusal() : nullptr;
+        const bool stock = l.stock && !why;
+        if (why && !refusedLogged)
+            logf("live: showcase: Stock asked, but %s: QVFR stays", why);
+        refusedLogged = why != nullptr;
+        if (stock_wanted() != stock) {
+            set_stock_wanted(stock);
+            logf("live: showcase: %s", stock ? "Stock (the eyes at the native size, no focus views)" : "QVFR");
+        }
+        if (experiment.replayCompose)
+            replay_probe_set_stock(stock);
     }
     if (experiment.focusLayer == 2 && experiment.focusQuadDistance.exchange(l.focusQuadDistance) != l.focusQuadDistance)
         logf("live: focus_layer=2: the focus quads %d m out", l.focusQuadDistance);
@@ -120,15 +150,29 @@ void live_apply(const LiveSettings& l) {
     }
     if (experiment.views4 && game_features().objectDetail)
         game->qvfr_set_object_detail(l.objectDetail);  // the adapter logs a change
+    if (experiment.views4 && game_features().leafEdges)
+        game->qvfr_set_leaf_edges(l.leafTrees, l.leafFences);  // the game logs a change
     if (experiment.views4 && !experiment.views4EyeCamera)
         game->qvfr_set_live(experiment.box_x(l.focusFraction),
                         experiment.box_y(l.focusFractionY > 0 ? l.focusFractionY : l.focusFraction),
                         1.0 + l.feather + experiment.views4FocusCullMargin,
                         l.gaze && experiment.composing());
+    else if (!experiment.views4 && game->adapter_qvfr()) {  // QVFR in the adapter (RF2): its focus box and sizes, from the ini
+        const double fy = l.focusFractionY > 0 ? l.focusFractionY : l.focusFraction;
+        game->qvfr_set_live(l.focusFraction, fy, 1.0 + l.feather, l.gaze);
+        const Views4Sizes sizes = views4_sizes(live.ini.c_str(), l.focusFraction, l.focusFractionY);
+        game->qvfr_set_density(sizes.outer, sizes.focus, sizes.focusHeight);
+        game->qvfr_set_regulator(read_regulator(live.ini.c_str()), sizes.density);  // [regulator], from the set sizes down
+        // The look, and the offset of the mode the menu edits (focus_offset.h: eye tracked or fixed).
+        game->qvfr_set_focus_look(l.feather, l.cornerRadius, l.border, l.borderColor, l.offset.for_mode(l.gaze));
+    }
     if (experiment.views4 && !experiment.views4EyeCamera) {  // the focus mask: the shape as the compositor has it
-        float inset[2 * kFocusCorners];
-        focus_shape_insets(focus_shape_bits(l.shape), inset);
-        game->qvfr_set_focus_mask(l.focusMask, inset, l.cornerRadius, l.focusMaskMargin);
+        game->qvfr_set_focus_mask(l.focusMask, focus_area_from(focus_shape_words(l.shape), l.cornerRadius),
+                                  l.focusMaskMargin);
+        native_quad_focus_visible();  // what the runtime shows of the box (its size may have changed)
+        game->qvfr_set_focus_corridor(l.focusCorridor && !l.gaze,  // road focus, fixed foveation (the game logs a change)
+                                      l.focusCorridorWidth, l.focusCorridorHeight, l.focusCorridorSpread,
+                                      l.focusCorridorBlend, l.focusCorridorShow);
     }
     if (game->shows_overlay()) {
         const Views4Sizes wanted = views4_sizes(live.ini.c_str(), l.focusFraction, l.focusFractionY);
@@ -145,9 +189,9 @@ void live_apply(const LiveSettings& l) {
         game->live_view(v);
     }
     logf("live: focus box %.0f%% x %.0f%%, feather %.0f%%, corners %.0f%%, outline %d, gaze %d, offset fixed %d deg, "
-         "gaze %d deg, gaze dead-zone %.1f deg",
+         "gaze %d deg, across fixed %d deg, gaze %d deg, gaze dead-zone %.1f deg",
          l.focusFraction * 100, experiment.focus_y() * 100, l.feather * 100, l.cornerRadius * 100, l.border ? 1 : 0,
-         l.gaze ? 1 : 0, l.offset.fixed, l.offset.gaze, l.gazeDeadzone);
+         l.gaze ? 1 : 0, l.offset.fixed, l.offset.gaze, l.offset.fixedX, l.offset.gazeX, l.gazeDeadzone);
     logf("live: focus shape %ls", focus_shape_text(l.shape).c_str());
     if (experiment.replayCompose) {
         // The API path: the focus views' pixels (focus density x box) and the box's size are live; ACE's eye size (the
@@ -161,6 +205,20 @@ void live_apply(const LiveSettings& l) {
                                   std::clamp(wanted.focusHeight / experiment.replayEyeShareY / by, 0.5, 12.0) * by, 0);
         }
         replay_probe_set_box(boxX, boxY);
+        // Periphery texture match; [experiment] replay_periphery_mip_bias (development builds) sets the mip levels
+        // itself, in hundredths (-130: 1.3 levels sharper).
+        replay_probe_set_eye_texture_match(
+            l.textureMatch / 100.0,
+            simqvfr::kDevBuild ? ini_signed(live.ini.c_str(), L"experiment", L"replay_periphery_mip_bias", 0) / 100.0 : 0.0);
+        if (simqvfr::kDevBuild)  // diagnostic switches: development builds only (dev_build.h)
+            replay_probe_set_live_diag(GetPrivateProfileIntW(L"experiment", L"replay_live_diag", 0, live.ini.c_str()));
+        if (simqvfr::kDevBuild) {  // the self-test's fixed head pose and capture burst (development builds)
+            const wchar_t* ini = live.ini.c_str();
+            dev_pose_set(GetPrivateProfileIntW(L"experiment", L"dev_pose", 0, ini) != 0,
+                         static_cast<float>(GetPrivateProfileIntW(L"experiment", L"dev_pose_yaw", 0, ini)),
+                         static_cast<float>(GetPrivateProfileIntW(L"experiment", L"dev_pose_pitch", 0, ini)));
+            frame_census_set_burst(GetPrivateProfileIntW(L"experiment", L"replay_census_burst", 1, ini));
+        }
         // The periphery: live below its launch size (ACE's eyes drawn into a smaller region of its launch-size targets).
         const double launchOuter = experiment.eyeScale > 0 ? experiment.eyeScale : 1.0;
         const double share = std::clamp(wanted.outer / launchOuter, 0.25, 1.0);
@@ -174,7 +232,7 @@ void live_apply(const LiveSettings& l) {
         live_resolution(l);
     else if (experiment.views4)
         logf("live: %ls resizes its views at the next launch (no live resolution yet)", game->info()->shortName);
-    if (l.gaze && !gazeAvailable && (experiment.quad || experiment.composing()))
+    if (l.gaze && !gazeAvailable && experiment.composing())
         log_line("live: gaze turned on, but eye tracking was off at launch; it starts at the next launch");
     if (l.border && !experiment.borderAtLaunch && experiment.views4 && !experiment.composing())
         log_line("live: debug_border without views4_compose starts at the next launch");
@@ -356,19 +414,13 @@ void ini_worker_sync() {
         log_line("live: the ini worker hadn't finished its writes after 2 s: going on (they finish later)");
 }
 
-// Applies the ini's live keys when the worker read a change. Only between display frames: with
-// two_loops, never between frame A and frame B. No file access here.
+// Applies the ini's live keys when the worker read a change, between display frames. No file access here.
 void live_reload() {
     if (live.ini.empty())
         return;
     {
         std::lock_guard guard(iniWorker.mutex);
         ini_worker_watch(live.ini, live.written);
-    }
-    {
-        std::lock_guard guard(loops.mutex);
-        if (loops.active && loops.pairedEnds % 2 != 0)
-            return;  // A ended, B not yet: apply after B
     }
     std::optional<IniSnapshot> s;
     {
@@ -380,7 +432,9 @@ void live_reload() {
     stint_check(*s);
     live_apply(s->live);
     cheeky_apply_settings(s->cheeky, s->live.gaze);
-    if (experiment.views4 && game_features().sideLoadedDlss) {
+    if (const bool fg = cheeky_fg_set(s->cheeky); experiment.fgSet.exchange(fg) != fg)
+        logf("live: Cheeky's frame generation %s", fg ? "set to run (turbo stays off)" : "off");
+    if (experiment.views4 && (game_features().sideLoadedDlss || game->qvfr_focus_dlss())) {
         game->qvfr_set_dlss(s->menu.dlss);  // [dlss], read with the menu's values: the adapter applies a change
         game->qvfr_set_nr(s->menu.nr);      // [dlss_nr] likewise
     }
@@ -395,12 +449,15 @@ void live_reload() {
         }
     }
     menu_values_changed(*s);
+    ab_values_changed(s->menu);
     menu_placement_changed(s->menuPlacement);
     osd_placement_changed(s->osd, s->cheeky);
     clock_placement_changed(s->clock);
     hotkeys_changed(s->hotkeys);
     if (s->restartKeys != live.restartKeys) {
-        logf("live: %ls-> %ls(applies at the next launch)", live.restartKeys.c_str(), s->restartKeys.c_str());
+        // A game whose adapter makes QVFR (RF2) applies its sizes at once (live_apply above): nothing waits for a launch.
+        if (!game->adapter_qvfr())
+            logf("live: %ls-> %ls(applies at the next launch)", live.restartKeys.c_str(), s->restartKeys.c_str());
         live.restartKeys = s->restartKeys;
     }
 }

@@ -17,6 +17,7 @@
 #include "games/xplane/game.h"
 #include "ini_put.h"
 #include "lang.h"
+#include "quad/corner_fit.h"
 #include "quad/menu_panel.h"
 #include "quad/settings_menu.h"
 #include "test_util.h"
@@ -65,7 +66,7 @@ bool has_page(const SettingsMenu& m, MenuPage page) {
 int render_pages(const char* folder, const char* code, const char* out) {
     lang::select(folder, std::wstring(code, code + std::strlen(code)));  // an ASCII code: de, pl, pt-BR
     SettingsMenu m;
-    m.launch = {true, 50, 39, 39};
+    m.launch = {50, 39, 39};
     std::filesystem::create_directories(out);
     for (int page = 0; page < static_cast<int>(menu_pages(m).size()); ++page) {
         m.page = page;
@@ -101,10 +102,8 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     if (argc >= 5 && std::strcmp(argv[1], "--render") == 0)
         return render_pages(argv[2], argv[3], argv[4]);
     SettingsMenu m;
-    m.launch = {true, 50, 39, 39};
-    check(menu_items(true).size() == 10 && menu_items(false).size() == 8 &&
-              menu_items(false).front() == MenuItem::Width,
-          "QVFR lists resolution; Two-loop starts at the focus width");
+    m.launch = {50, 39, 39};
+    check(menu_items().size() == 10 && menu_items().front() == MenuItem::Periphery, "QVFR lists resolution first");
     // The tabs (the user's layout, 2026-11-16): Picture, Foveation, View, Headset, Game; their sections the launcher's cards.
     check(menu_pages(m) == std::vector<MenuPage>{MenuPage::Picture, MenuPage::Foveation, MenuPage::View, MenuPage::Headset,
                                                  MenuPage::Game} &&
@@ -125,22 +124,12 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         go(f, MenuPage::Foveation);
         check(menu_page_items(f) == std::vector<MenuItem>{MenuItem::Page, MenuItem::HeadFoveation, MenuItem::EyeTracking,
                                                           MenuItem::Width, MenuItem::Height, MenuItem::Shape, MenuItem::Corners,
-                                                          MenuItem::Feather, MenuItem::FocusOffset, MenuItem::GazeDeadzone,
+                                                          MenuItem::Feather, MenuItem::FocusOffset, MenuItem::FocusOffsetX, MenuItem::GazeDeadzone,
                                                           MenuItem::Outline} &&
                   menu_page_name(f) == L"Foveation" && line_of(f, MenuItem::HeadFoveation).label == L"Foveation",
               "Foveation: its own tab, the launcher's Foveation card in its order");
     }
-    {
-        SettingsMenu loop;
-        loop.launch.qvfr = false;
-        go(loop, MenuPage::Foveation);
-        check(menu_page_items(loop).back() == MenuItem::Outline && menu_title(loop) == L"Headset menu · Two-loop (legacy)" &&
-                  menu_pages(loop) == std::vector<MenuPage>{MenuPage::Picture, MenuPage::Foveation, MenuPage::Headset,
-                                                            MenuPage::Game},
-              "Two-loop: no View page; Foveation as in QVFR");
-        go(loop, MenuPage::Picture);
-        check(!has(loop, MenuItem::Optimize) && !has(loop, MenuItem::HeadResolution), "Two-loop: no Resolution card or Auto-fit");
-    }
+    check(menu_title(m) == L"Headset menu", "the title: the panel's name");
 
     // Up and Down skip the headings.
     menu_key(m, MenuKey::Down);
@@ -189,17 +178,15 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
 
     // Launch-size note: periphery or focus pixels above the launch.
     SettingsMenu over;
-    over.launch = {true, 50, 39, 39};
+    over.launch = {50, 39, 39};
     check(!menu_over_launch(over), "the default values fit a launch at the defaults");
     over.values.density = 120;
     check(menu_over_launch(over), "more density than the launch is flagged");
-    over.launch.qvfr = false;
-    check(!menu_over_launch(over), "Two-loop never flags (no live resolution)");
 
     // The 14:19 run: launched at periphery 10%, density 120% over 30% x 25% (focus views 36% x 30% of
     // a 5190x4168 eye); then periphery 30% and density 100% over 43% x 42%.
     SettingsMenu run;
-    run.launch = {true, 10, 36, 30, 5190, 4168};
+    run.launch = {10, 36, 30, 5190, 4168};
     run.values.periphery = 30;
     run.values.density = 100;
     run.values.width = 43;
@@ -242,6 +229,47 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     check(menu_resolution(traded).current == L"4672x1250 (5.8 MP)" && !menu_resolution(traded).capped,
           "and the target now is under the max");
 
+    // The SCS corner path (quad/corner_fit.h), 2026-11-19 tester: the Performance profile asked a 20% periphery, the path
+    // drew 25% (its least) and the menu said 20%. Now the menu says what the path draws.
+    {
+        const CornerFit raised = corner_fit(20, 25, 25, 140);
+        check(raised.periphery == 25 && raised.peripheryRaised && !raised.peripheryByRoom && !raised.densityCapped &&
+                  std::lround(raised.density * 100) == 140,
+              "corner fit: 20% asked is raised to 25%, the 25% box at 140% kept");
+        const CornerFit room = corner_fit(80, 25, 25, 140);
+        check(room.periphery == 65 && room.peripheryByRoom && !room.peripheryRaised,
+              "corner fit: 80% asked is held to the 65% the focus region leaves");
+        const CornerFit dense = corner_fit(40, 60, 60, 200);
+        check(dense.densityCapped && std::lround(dense.density * 100) == 125 && dense.periphery == 25,
+              "corner fit: a 60% box at 200% is held to 125% (room for the least corner)");
+        check(corner_fit(40, 0, 0, 100).periphery == 40 && corner_fit(40, 0, 0, 100).focusX == 0,
+              "corner fit: no focus view, the corner as asked");
+
+        SettingsMenu scs;
+        scs.launch = {40, 35, 35, 6240, 6280};
+        scs.launch.cornerFit = true;
+        scs.values.periphery = 20;
+        scs.values.density = 140;
+        scs.values.width = 25;
+        scs.values.height = 25;
+        const MenuFit f = menu_fit(scs);
+        check(f.peripheryCapped && f.peripheryRaised && std::lround(f.periphery) == 25 && !f.focusCapped &&
+                  std::lround(f.densityX) == 140,
+              "corner path: the menu has the periphery in effect (25%) and the density as asked");
+        pick(scs, MenuItem::Periphery);
+        check(line_of(scs, MenuItem::Periphery).capped && line_of(scs, MenuItem::Periphery).value == L"20%  (25% now)",
+              "corner path: the periphery line shows 20% asked, 25% now");
+        const std::vector<std::wstring> n = menu_notes(scs);
+        check(n.size() == 1 && n[0] == L"Periphery below 25% isn't used in this game: 25% now",
+              "corner path: the note says why");
+        scs.values.periphery = 50;  // room for 65%: as asked, nothing capped
+        check(!menu_fit(scs).peripheryCapped && std::lround(menu_fit(scs).periphery) == 50 && menu_notes(scs).empty(),
+              "corner path: 50% fits beside the focus region");
+        scs.values.periphery = 80;
+        check(menu_fit(scs).peripheryByRoom && std::lround(menu_fit(scs).periphery) == 65,
+              "corner path: 80% held to the room the focus region leaves, not the four views' launch rule");
+    }
+
     // Center PPD and pixels saved, from what is in effect. 45.32 PPD at 100% density.
     SettingsMenu stats = run;
     stats.launch.nativePpd = 45.32;
@@ -252,19 +280,12 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     const MenuStats st = menu_stats(stats);
     check(st.centerPpd == 38 && st.savedPercent == 88,
           "Center PPD follows the density in effect (45.32 x 84% = 38); 88% of the native pixels saved");
-    SettingsMenu loop;
-    loop.launch = {false, 100, 100, 100, 5190, 4168, 45.32, 50};
-    loop.values.width = 39;
-    const MenuStats loopStats = menu_stats(loop);
-    check(loopStats.centerPpd == 58 && loopStats.savedPercent == 50,
-          "Two-loop: density eye_scale / width (128%: 58 PPD); two frames at 50% save 50%");
     SettingsMenu unknownPpd = stats;
     unknownPpd.launch.nativePpd = 0;
     check(menu_stats(unknownPpd).centerPpd == 0, "no PPD before ACE has rendered");
     {  // The focus mask: a game that masks (GameFeatures::focusMask) leaves the cut corners out of the pixels saved.
         SettingsMenu trap = stats;
-        trap.values.shape.corners = true;
-        trap.values.shape.in[0] = trap.values.shape.in[1] = 30;  // the top corners 30% in
+        trap.values.shape = focus_shape_of({{-20, 50}, {20, 50}, {50, -50}, {-50, -50}});  // the top corners 30% in
         SettingsMenu masks = trap;
         masks.launch.focusMask = true;
         SettingsMenu maskOff = masks;
@@ -291,7 +312,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     check(menu_notes(run).size() == 1 && menu_notes(run)[0].find(L"px") == std::wstring::npos,
           "without the native size the note has no pixels");
 
-    // The ini: written keys read back; Two-loop writes no resolution.
+    // The ini: written keys read back.
     wchar_t temp[MAX_PATH] = {};
     GetTempPathW(MAX_PATH, temp);
     const std::wstring ini = std::wstring(temp) + L"sim-qvfr-menu-test.ini";
@@ -311,39 +332,41 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     v.outline = true;
     v.eyeTracking = false;
     v.overlay = {true, -12, 20, 30};
-    check(write_menu_values(ini.c_str(), v, true), "the menu's keys are written");
+    check(write_menu_values(ini.c_str(), v), "the menu's keys are written");
     const MenuValues back = read_menu_values(ini.c_str());
     check(back.periphery == 35 && back.density == 110 && back.width == 30 && back.height == 25 && back.feather == 12 &&
               back.corners == 60 && back.outline && !back.eyeTracking && back.overlay == v.overlay,
           "and read back");
-    const std::wstring loopIni = std::wstring(temp) + L"sim-qvfr-menu-test-loop.ini";
-    DeleteFileW(loopIni.c_str());
-    write_menu_values(loopIni.c_str(), v, false);
-    check(GetPrivateProfileIntW(L"experiment", L"periphery_scale", -1, loopIni.c_str()) == -1 &&
-              GetPrivateProfileIntW(L"experiment", L"focus_percent", -1, loopIni.c_str()) == 30,
-          "Two-loop writes foveation but no resolution");
     check(GetPrivateProfileIntW(L"experiment", L"object_detail", -1, ini.c_str()) == -1,
           "object detail isn't written for a game without it");
     v.objectDetail = 40;
-    write_menu_values(ini.c_str(), v, true, true);
+    write_menu_values(ini.c_str(), v, true);
     check(read_menu_values(ini.c_str()).objectDetail == 40, "object detail is written for a game with it, and read back");
     check(GetPrivateProfileIntW(L"quad", L"sharpen_percent", -1, ini.c_str()) == -1 && read_menu_values(ini.c_str()).sharpen == 0,
           "sharpening: not written for a game without it; unset reads as off");
     v.sharpen = 35;
-    write_menu_values(ini.c_str(), v, true, false, false, true);
+    write_menu_values(ini.c_str(), v, false, false, true);
     check(GetPrivateProfileIntW(L"quad", L"sharpen_percent", -1, ini.c_str()) == 35 && read_menu_values(ini.c_str()).sharpen == 35,
           "sharpening: written for a game with it ([quad] sharpen_percent), and read back");
     v.sharpen = 0;
+    check(GetPrivateProfileIntW(L"quad", L"periphery_texture_match", -1, ini.c_str()) == -1 &&
+              read_menu_values(ini.c_str()).textureMatch == 100,
+          "periphery texture match: not written for a game without it; unset reads as 100%");
+    v.textureMatch = 40;
+    write_menu_values(ini.c_str(), v, false, false, false, false, false, false, true);
+    check(GetPrivateProfileIntW(L"quad", L"periphery_texture_match", -1, ini.c_str()) == 40 &&
+              read_menu_values(ini.c_str()).textureMatch == 40,
+          "periphery texture match: written for a game with it ([quad] periphery_texture_match), and read back");
+    v.textureMatch = 100;
     check(GetPrivateProfileIntW(L"experiment", L"focus_quad_distance", -1, ini.c_str()) == -1 &&
               read_menu_values(ini.c_str()).focusQuadStep == kFocusQuadSteps - 1,
           "focus quad distance: not written without focus_layer=2; unset reads as 100 m");
     v.focusQuadStep = focus_quad_step(5);
-    write_menu_values(ini.c_str(), v, true, false, true);
+    write_menu_values(ini.c_str(), v, false, true);
     check(GetPrivateProfileIntW(L"experiment", L"focus_quad_distance", -1, ini.c_str()) == 5 &&
               focus_quad_metres(read_menu_values(ini.c_str()).focusQuadStep) == 5,
           "focus quad distance: written in metres with focus_layer=2, and read back");
     DeleteFileW(ini.c_str());
-    DeleteFileW(loopIni.c_str());
 
     // Lines and the panel image: the launcher's names and values.
     SettingsMenu shown;
@@ -382,7 +405,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         check(!menu_key(o, MenuKey::Right) && o.values.offset.gaze == kFocusOffsetMax, "clamped at the most");
         const std::wstring offsetIni = std::wstring(temp) + L"sim-qvfr-menu-test-offset.ini";
         DeleteFileW(offsetIni.c_str());
-        check(write_menu_values(offsetIni.c_str(), o.values, true), "offsets written");
+        check(write_menu_values(offsetIni.c_str(), o.values), "offsets written");
         const FocusOffset read = read_menu_values(offsetIni.c_str()).offset;
         check(read.fixed == -2 && read.gaze == kFocusOffsetMax, "negative and positive offsets read back");
         WritePrivateProfileStringW(L"quad", L"fixed_offset_y", L"-99", offsetIni.c_str());
@@ -411,7 +434,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         DeleteFileW(deadzoneIni.c_str());
         check(read_gaze_deadzone(deadzoneIni.c_str()) == kGazeDeadzoneDefault, "unset reads as the default");
         d.values.gazeDeadzone = 25;
-        write_menu_values(deadzoneIni.c_str(), d.values, true);
+        write_menu_values(deadzoneIni.c_str(), d.values);
         wchar_t text[16] = {};
         GetPrivateProfileStringW(L"quad", L"gaze_deadzone", L"", text, 16, deadzoneIni.c_str());
         check(std::wstring(text) == L"2.5" && read_menu_values(deadzoneIni.c_str()).gazeDeadzone == 25,
@@ -428,7 +451,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
               menu_page_items(moving) == std::vector<MenuItem>{MenuItem::Page, MenuItem::HeadMenu, MenuItem::MenuYaw,
                                                                MenuItem::MenuPitch, MenuItem::MenuWidth, MenuItem::HotkeyFooter,
                                                                MenuItem::HeadOverlay, MenuItem::Overlay, MenuItem::HeadClock,
-                                                               MenuItem::Clock},
+                                                               MenuItem::Clock, MenuItem::Clock24},
           "the Headset page: the menu's card, the overlay's and the clock's, their places hidden while they're off");
     check(line_of(moving, MenuItem::MenuYaw).label == L"Horizontal" && line_of(moving, MenuItem::MenuYaw).value == L"22° left" &&
               line_of(moving, MenuItem::MenuPitch).label == L"Vertical" && line_of(moving, MenuItem::MenuPitch).value == L"23° down" &&
@@ -459,13 +482,17 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     menu_key(moving, MenuKey::Right);
     pick(moving, MenuItem::ClockWidth);
     menu_key(moving, MenuKey::Right);
+    check(line_of(moving, MenuItem::Clock24).label == L"24-hour clock" && line_of(moving, MenuItem::Clock24).value == L"Off",
+          "the clock's 24-hour switch: off by default");
+    pick(moving, MenuItem::Clock24);
+    menu_key(moving, MenuKey::Right);
     pick(moving, MenuItem::MenuYaw);
     menu_key(moving, MenuKey::Left);
     menu_key(moving, MenuKey::Left);
     pick(moving, MenuItem::MenuWidth);
     menu_key(moving, MenuKey::Right);
     const auto movingIni = (std::filesystem::temp_directory_path() / L"simqvfr_menu_moving.ini").wstring();
-    write_menu_values(movingIni.c_str(), moving.values, true);
+    write_menu_values(movingIni.c_str(), moving.values);
     const MenuPlacement moved = read_menu_placement(movingIni.c_str());
     const OsdPlacement overlayMoved = read_osd_placement(movingIni.c_str());
     const ClockPlacement clockMoved = read_clock_placement(movingIni.c_str());
@@ -474,9 +501,10 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     check(overlayMoved == OsdPlacement{true, 3, -26, 19} && reread.overlay == overlayMoved &&
               line_of(moving, MenuItem::OverlayYaw).value == L"3° right",
           "the overlay turns on and moves: right 3 degrees and down 1, written to [osd] and read back");
-    check(clockMoved == ClockPlacement{true, 21, -22, 9} && reread.clock == clockMoved &&
-              line_of(moving, MenuItem::Clock).value == L"On" && line_of(moving, MenuItem::ClockYaw).value == L"21° right",
-          "the clock turns on, moves left 1 and up 1 and grows a degree, written to [clock] and read back");
+    check(clockMoved == ClockPlacement{true, 21, -22, 9, true} && reread.clock == clockMoved &&
+              line_of(moving, MenuItem::Clock).value == L"On" && line_of(moving, MenuItem::ClockYaw).value == L"21° right" &&
+              line_of(moving, MenuItem::Clock24).value == L"On",
+          "the clock turns on, moves left 1 and up 1, grows a degree and goes 24-hour, written to [clock] and read back");
     check(moved.yaw == -24 && moved.pitch == -23 && moved.width == 21 && reread.placement == moved &&
               line_of(moving, MenuItem::MenuYaw).value == L"24° left",
           "the menu moves itself: left 2 degrees and 1 degree wider, written to [menu] and read back");
@@ -546,7 +574,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     // Foveated DLSS (Cheeky running): its cards on the View page, with Frame generation's.
     {
         SettingsMenu c;
-        c.launch = {true, 50, 39, 39};
+        c.launch = {50, 39, 39};
         check(menu_pages(c).size() == 5 && menu_subtitle(c).empty(), "without Cheeky: five pages, nothing under the title");
         {
             // A game without the FOV crop, the helmet or live resolution (ACC without Cheeky): no View page, and a note
@@ -604,9 +632,6 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
             for (int i = 0; i < 12; ++i)
                 menu_key(x, MenuKey::Left);
             check(x.values.objectDetail == 0, "Object detail: down to 0%, no lower");
-            SettingsMenu loop = x;
-            loop.launch.qvfr = false;
-            check(!has_detail(loop), "Object detail: QVFR only (not in Two-loop)");
         }
         {
             // Sharpening: a game whose GameFeatures has it (all four), after Focus density (and Object detail).
@@ -640,9 +665,20 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
             for (int i = 0; i < 30; ++i)
                 menu_key(l, MenuKey::Right);
             check(l.values.sharpen == 100, "Sharpening: up to 100%, no higher");
-            SettingsMenu loop = l;
-            loop.launch.qvfr = false;
-            check(!shown(loop), "Sharpening: QVFR only (not in Two-loop)");
+            {  // Periphery texture match: only a game with it (ACE), after Sharpening, 100% down to Off in tens
+                SettingsMenu m = l;
+                check(find(m, MenuItem::TextureMatch) == static_cast<std::ptrdiff_t>(menu_page_items(m).size()), "Periphery texture match: not without the game's feature");
+                m.launch.textureMatch = true;
+                check(find(m, MenuItem::TextureMatch) == find(m, MenuItem::Sharpening) + 1, "Periphery texture match: after Sharpening");
+                m.selected = static_cast<int>(find(m, MenuItem::TextureMatch));
+                check(menu_lines(m)[m.selected].label == L"Periphery texture match" && menu_lines(m)[m.selected].value == L"100%",
+                      "Periphery texture match's line: 100% by default");
+                check(!menu_key(m, MenuKey::Right) && menu_key(m, MenuKey::Left) && m.values.textureMatch == 90,
+                      "Periphery texture match: no higher than 100%, Left steps 10%");
+                for (int i = 0; i < 12; ++i)
+                    menu_key(m, MenuKey::Left);
+                check(m.values.textureMatch == 0 && menu_lines(m)[m.selected].value == L"Off", "Periphery texture match: down to Off");
+            }
         }
         {
             // focus_layer=2's test line: only with launch.focusQuads, right after Gaze dead-zone, in steps of metres.
@@ -672,7 +708,12 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
             SettingsMenu n = c;
             go(n, MenuPage::Foveation);
             check(menu_subtitle(n).empty(), "runtime composition off: no note");
+            check(has(n, MenuItem::FocusOffset) && has(n, MenuItem::FocusOffsetX),
+                  "runtime composition off: the focus area's offsets are offered");
             n.launch.runtimeComposes = true;
+            check(!has(n, MenuItem::FocusOffset) && !has(n, MenuItem::FocusOffsetX) && has(n, MenuItem::Feather) &&
+                      has(n, MenuItem::Outline),
+                  "runtime composing: no offsets (the runtime places the focus area), the feather and outline stay");
             check(menu_subtitle(n).find(L"inside its own focus region") != std::wstring::npos,
                   "runtime composing: Foveation notes the focus area shows inside the runtime's focus region");
             n.optimizeDetail = L"Measuring… keep driving";
@@ -847,7 +888,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     // [crop]; the outer views shrink with it in the fit and the pixels saved. Then the helmet under it.
     {
         SettingsMenu v;
-        v.launch = {true, 50, 39, 39, 2000, 2000};
+        v.launch = {50, 39, 39, 2000, 2000};
         v.values.width = v.values.height = 39;  // the launch's box
         go(v, MenuPage::View);
         check(menu_page_name(v) == L"View" &&
@@ -874,7 +915,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         check(menu_notes(v).front().find(L"DLSS is on") == 0, "the crop with DLSS: the savings wait for the next launch");
         const auto cropIni = (std::filesystem::temp_directory_path() / L"simqvfr_menu_crop.ini").wstring();
         DeleteFileW(cropIni.c_str());
-        write_menu_values(cropIni.c_str(), v.values, true);
+        write_menu_values(cropIni.c_str(), v.values);
         const MenuValues back = read_menu_values(cropIni.c_str());
         DeleteFileW(cropIni.c_str());
         check(back.crop && back.cropTop == 40 && back.cropOuter == 10 && back.cropBottom == 0, "the crop: [crop] round-trips");
@@ -893,7 +934,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         menu_key(v, MenuKey::Left);
         pick(v, MenuItem::HelmetDebug);  // the light diagnostic
         menu_key(v, MenuKey::Right);
-        write_menu_values(cropIni.c_str(), v.values, true);
+        write_menu_values(cropIni.c_str(), v.values);
         const HelmetSettings helmetBack = read_helmet_settings(cropIni.c_str());
         DeleteFileW(cropIni.c_str());
         check(helmetBack.on && helmetBack.rim == kHelmetRimMax && helmetBack.light == 60 && helmetBack.corners == 40 &&
@@ -941,61 +982,145 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     }
 
     // The focus shape (both methods), on the Foveation card as in the launcher: Rectangle by default with its Corner
-    // radius; Custom corners, its eight insets in the radius's place, stepped by 5 up to kFocusCornerMax, written to
-    // [quad] and read back.
+    // radius; Custom shape, three lines in the radius's place for any number of points (Adjust point, Up/Down,
+    // Left/Right), a percent of the box a step, written to [quad] and read back.
     {
         SettingsMenu f;
-        f.launch.qvfr = false;
         go(f, MenuPage::Foveation);
         pick(f, MenuItem::Shape);
-        check(line_of(f, MenuItem::Shape).value == L"Rectangle" && has(f, MenuItem::Corners) && !has(f, MenuItem::ShapeTopLeftIn) &&
-                  !menu_notes(f).empty() && menu_notes(f).front().rfind(L"Custom corners", 0) == 0,
-              "Shape: Rectangle with its corner radius, and on the line a note on what Custom corners does");
-        check(menu_key(f, MenuKey::Right) && f.values.shape.corners && !has(f, MenuItem::Corners) &&
-                  at(f, MenuItem::ShapeTopLeftIn) == at(f, MenuItem::Shape) + 1 &&
-                  line_of(f, MenuItem::Shape).value == L"Custom corners" && line_of(f, MenuItem::ShapeTopLeftIn).label == L"Top left in",
-              "Custom corners: each corner's insets right under it, top left first, the radius gone");
-        pick(f, MenuItem::ShapeTopLeftIn);
-        for (int i = 0; i < 20; ++i)
-            menu_key(f, MenuKey::Right);
-        pick(f, MenuItem::ShapeTopRightIn);
-        for (int i = 0; i < 4; ++i)
-            menu_key(f, MenuKey::Right);
-        pick(f, MenuItem::ShapeBottomRightUp);
-        menu_key(f, MenuKey::Right);
-        const FocusShape& sh = f.values.shape;
-        check(sh.in[static_cast<int>(FocusCorner::TopLeft)] == kFocusCornerMax &&
-                  sh.in[static_cast<int>(FocusCorner::TopRight)] == 20 &&
-                  sh.vertical[static_cast<int>(FocusCorner::BottomRight)] == 5 &&
-                  sh.in[static_cast<int>(FocusCorner::BottomLeft)] == 0 && line_of(f, MenuItem::ShapeTopRightIn).value == L"20%",
-              "Custom corners: step by 5 and stop at 45%; the others stay");
+        check(line_of(f, MenuItem::Shape).value == L"Rectangle" && has(f, MenuItem::Corners) && !has(f, MenuItem::ShapePoint) &&
+                  !menu_notes(f).empty() && menu_notes(f).front().rfind(L"Custom shape", 0) == 0,
+              "Shape: Rectangle with its corner radius, and on the line a note on what Custom shape does");
+        check(menu_key(f, MenuKey::Right) && f.values.shape.custom && !has(f, MenuItem::Corners) &&
+                  at(f, MenuItem::ShapePoint) == at(f, MenuItem::Shape) + 1 &&
+                  at(f, MenuItem::ShapePointY) == at(f, MenuItem::Shape) + 2 &&
+                  at(f, MenuItem::ShapePointX) == at(f, MenuItem::Shape) + 3 &&
+                  line_of(f, MenuItem::Shape).value == L"Custom shape" &&
+                  line_of(f, MenuItem::ShapePoint).label == L"Adjust point" &&
+                  line_of(f, MenuItem::ShapePoint).value == L"Whole shape" &&
+                  line_of(f, MenuItem::ShapePointY).value == L"0" && line_of(f, MenuItem::ShapePointX).value == L"0",
+              "Custom shape: Adjust point (Whole shape first, its middle at the box's), its Up/Down and Left/Right under it");
+        // Point 2 (the top right): 6 down and 25 in; Left wraps the picker to the last point.
+        pick(f, MenuItem::ShapePoint);
+        check(!menu_key(f, MenuKey::Right) && f.shapePoint == 0 && line_of(f, MenuItem::ShapePoint).value == L"Point 1 of 4" &&
+                  line_of(f, MenuItem::ShapePointY).value == L"50" && line_of(f, MenuItem::ShapePointX).value == L"-50",
+              "Adjust point: Right from Whole shape picks point 1 (the box's top left), no value changed");
+        check(!menu_key(f, MenuKey::Right) && f.shapePoint == 1 && line_of(f, MenuItem::ShapePoint).value == L"Point 2 of 4",
+              "Adjust point: Right picks the next point");
+        pick(f, MenuItem::ShapePointY);
+        for (int i = 0; i < 6; ++i)
+            menu_key(f, MenuKey::Left);
+        pick(f, MenuItem::ShapePointX);
+        for (int i = 0; i < 25; ++i)
+            menu_key(f, MenuKey::Left);
+        check(f.values.shape.points[1] == FocusPoint{25, 44} && line_of(f, MenuItem::ShapePointY).value == L"44" &&
+                  line_of(f, MenuItem::ShapePointX).value == L"25" && f.values.shape.points[0] == FocusPoint{-50, 50},
+              "Up/Down, Left/Right: the picked point moves a percent a step; the others stay");
+        pick(f, MenuItem::ShapePointY);
+        f.values.shape.points[1].y = kFocusPointReach;
+        check(!menu_key(f, MenuKey::Right) && f.values.shape.points[1].y == kFocusPointReach, "Up/Down: held at the box's edge");
+        pick(f, MenuItem::ShapePoint);
+        f.shapePoint = 0;
+        check(!menu_key(f, MenuKey::Left) && f.shapePoint == kFocusWholeShape && !menu_key(f, MenuKey::Left) &&
+                  f.shapePoint == 3,
+              "Adjust point: Left from the first point to Whole shape, then wraps to the last");
         const auto shapeIni = (std::filesystem::temp_directory_path() / L"simqvfr_menu_shape.ini").wstring();
         DeleteFileW(shapeIni.c_str());
-        write_menu_values(shapeIni.c_str(), f.values, false);
+        write_menu_values(shapeIni.c_str(), f.values);
         const FocusShape back = read_focus_shape(shapeIni.c_str());
-        wchar_t text[16] = {};
-        GetPrivateProfileStringW(L"quad", L"shape_top_right_in", L"", text, 16, shapeIni.c_str());
-        WritePrivateProfileStringW(L"quad", L"shape_bottom_left_up", L"80", shapeIni.c_str());
+        wchar_t text[64] = {};
+        GetPrivateProfileStringW(L"quad", L"shape_points", L"", text, 64, shapeIni.c_str());
+        WritePrivateProfileStringW(L"quad", L"shape_points", L"-80,0 0,90 30,-10", shapeIni.c_str());
         const FocusShape clamped = read_focus_shape(shapeIni.c_str());
         DeleteFileW(shapeIni.c_str());
-        check(back == sh && std::wstring(text) == L"20" &&
-                  clamped.vertical[static_cast<int>(FocusCorner::BottomLeft)] == kFocusCornerMax,
-              "Focus shape: [quad] focus_shape and its corners round-trip; out of range clamps to 45%");
-        // The bits the layer keeps and the compositor's shares.
-        float inset[2 * kFocusCorners];
-        focus_shape_insets(focus_shape_bits(sh), inset);
-        FocusShape box = sh;
-        box.corners = false;
-        check(inset[0] == 0.45f && inset[1] == 0 && inset[2] == 0.2f && inset[5] == 0.05f && focus_shape_bits(box) == 0,
-              "Focus shape: the compositor gets shares of the box; a box sends none");
-        f.values.shape.corners = false;
+        check(back == f.values.shape && std::wstring(text) == L"-50,50 25,50 50,-50 -50,-50" && clamped.count == 3 &&
+                  clamped.points[0] == FocusPoint{-50, 0} && clamped.points[1] == FocusPoint{0, 50},
+              "Focus shape: [quad] focus_shape and shape_points round-trip; out of range clamps to the box");
+        // The words the layer keeps: a box sends none, as does the outline that is the box itself.
+        FocusShape box = f.values.shape;
+        box.custom = false;
+        FocusShape corners;
+        corners.custom = true;
+        check(focus_shape_words(f.values.shape).any() && !focus_shape_words(box).any() && !focus_shape_words(corners).any(),
+              "Focus shape: the compositor gets the outline; a box (or the box's own corners) sends none");
+        f.values.shape.custom = false;
         pick(f, MenuItem::Shape);
-        check(menu_key(f, MenuKey::Left) && f.values.shape.corners && f.values.shape.in[0] == kFocusCornerMax,
-              "Focus shape: back to Custom corners keeps the corners set before");
+        check(menu_key(f, MenuKey::Left) && f.values.shape.custom && f.values.shape.points[1] == FocusPoint{25, 50},
+              "Focus shape: back to Custom shape keeps the points set before");
+    }
+    // Whole shape: Up/Down and Left/Right move every point together, as far as the box allows, the shape kept.
+    {
+        SettingsMenu w;
+        w.values.shape = focus_shape_of({{-30, 40}, {30, 40}, {40, -20}, {-40, -20}});  // a windscreen, 80 x 60
+        go(w, MenuPage::Foveation);
+        check(line_of(w, MenuItem::ShapePoint).value == L"Whole shape" && line_of(w, MenuItem::ShapePointY).value == L"10" &&
+                  line_of(w, MenuItem::ShapePointX).value == L"0",
+              "Whole shape: its middle 10 up of the box's");
+        pick(w, MenuItem::ShapePointY);
+        for (int i = 0; i < 20; ++i)
+            menu_key(w, MenuKey::Left);
+        pick(w, MenuItem::ShapePointX);
+        for (int i = 0; i < 6; ++i)
+            menu_key(w, MenuKey::Right);
+        check(w.values.shape.points[0] == FocusPoint{-24, 20} && w.values.shape.points[2] == FocusPoint{46, -40} &&
+                  line_of(w, MenuItem::ShapePointY).value == L"-10" && line_of(w, MenuItem::ShapePointX).value == L"6",
+              "Whole shape: 20 down and 6 right, every point with it");
+        for (int i = 0; i < 10; ++i)
+            menu_key(w, MenuKey::Right);
+        check(!menu_key(w, MenuKey::Right) && w.values.shape.points[2] == FocusPoint{50, -40} &&
+                  w.values.shape.points[3] == FocusPoint{-30, -40},
+              "Whole shape: stops at the box's edge without squashing the shape");
+        FocusShape s = focus_shape_of({{-10, 10}, {10, 10}, {0, -10}});
+        check(focus_shape_move_to(s, 30, -35) && focus_shape_centre(s) == FocusPoint{30, -35} &&
+                  s.points[2] == FocusPoint{30, -45},
+              "focus_shape_move_to: the middle where asked");
+    }
+    // Adding and removing points (the launcher's preview): between the neighbours of the nearest edge, at most ten, at
+    // least three.
+    {
+        FocusShape s = focus_shape_of({{-50, 50}, {50, 50}, {50, -50}, {-50, -50}});
+        check(focus_shape_add_point(s, {0, 52}) == 1 && s.count == 5 && s.points[1] == FocusPoint{0, 50} &&
+                  s.points[2] == FocusPoint{50, 50},
+              "a point added on the top edge goes between the top corners (clamped into the box)");
+        check(focus_shape_add_point(s, {-48, 0}) == 5 && s.points[5] == FocusPoint{-48, 0}, "one by the left edge: last");
+        while (s.count < kFocusPointsMax)
+            focus_shape_add_point(s, {10, -10});
+        check(focus_shape_add_point(s, {0, 0}) == -1 && s.count == kFocusPointsMax, "no more than ten points");
+        check(focus_shape_remove_point(s, 1) && s.count == kFocusPointsMax - 1 && s.points[1] == FocusPoint{50, 50},
+              "a point removed: the next takes its place");
+        FocusShape three = focus_shape_of({{0, 50}, {50, -50}, {-50, -50}});
+        check(!focus_shape_remove_point(three, 0) && three.count == 3, "never fewer than three");
+        check(focus_point_near(three, 48, -47, 6) == 1 && focus_point_near(three, 0, 0, 6) == -1, "the point near a click");
+    }
+    // The horizontal offset: on the Foveation page under the vertical one, its label by the mode, right and left.
+    {
+        SettingsMenu h;
+        go(h, MenuPage::Foveation);
+        check(at(h, MenuItem::FocusOffsetX) == at(h, MenuItem::FocusOffset) + 1 &&
+                  line_of(h, MenuItem::FocusOffsetX).label == L"Horizontal gaze offset" &&
+                  line_of(h, MenuItem::FocusOffsetX).value == L"0°",
+              "Horizontal gaze offset: under Gaze offset, 0 to start");
+        pick(h, MenuItem::FocusOffsetX);
+        menu_key(h, MenuKey::Right);
+        menu_key(h, MenuKey::Right);
+        check(h.values.offset.gazeX == 2 && h.values.offset.fixedX == 0 &&
+                  line_of(h, MenuItem::FocusOffsetX).value == L"2° right",
+              "Horizontal gaze offset: Right moves it right, the fixed one stays");
+        h.values.eyeTracking = false;
+        menu_key(h, MenuKey::Left);
+        check(h.values.offset.fixedX == -1 && line_of(h, MenuItem::FocusOffsetX).label == L"Horizontal position" &&
+                  line_of(h, MenuItem::FocusOffsetX).value == L"1° left",
+              "Horizontal position: the fixed box's own, left");
+        const auto offsetIni = (std::filesystem::temp_directory_path() / L"simqvfr_menu_offset_x.ini").wstring();
+        DeleteFileW(offsetIni.c_str());
+        write_menu_values(offsetIni.c_str(), h.values);
+        const FocusOffset read = read_focus_offset(offsetIni.c_str());
+        DeleteFileW(offsetIni.c_str());
+        check(read.fixedX == -1 && read.gazeX == 2, "Horizontal offsets: written to [quad] and read back");
     }
     {  // The Profile line (profile/profiles.h): first on the Picture page, stepping through and asking the layer.
         SettingsMenu p;
-        p.launch = {true, 50, 39, 39};
+        p.launch = {50, 39, 39};
         check(menu_page_items(p)[1] != MenuItem::Profile, "Profile: no line without profiles");
         p.profiles = {L"Performance", L"Balanced", L"Quality", L"Night"};
         p.selected = 1;
@@ -1018,10 +1143,10 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     {  // The longest page scrolls: the page switch pinned, the list from menu_first_visible, three notes, the footer and
        // the hint, none over another.
         SettingsMenu full;
-        full.launch = {true, 50, 39, 39, 4000, 3400};
+        full.launch = {50, 39, 39, 4000, 3400};
         full.launch.sharpening = true;
         full.profiles = {L"Performance", L"Balanced", L"Quality"};
-        full.values.shape.corners = true;  // Custom corners: eight insets in the radius's place
+        full.values.shape.custom = true;  // Custom shape: three lines in the radius's place
         go(full, MenuPage::Foveation);
         const std::vector<std::wstring> notes = {L"note one", L"note two", L"note three"};
         const std::wstring footer = L"Overlay Ctrl+Alt+P  ·  Visor Ctrl+Alt+V";
@@ -1081,7 +1206,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         if (wchar_t path[MAX_PATH] = {}; GetEnvironmentVariableW(L"SIMQVFR_MENU_SAVE", path, MAX_PATH)) {
             save(path, page);
             SettingsMenu lmu;
-            lmu.launch = {true, 40, 40, 40, 5190, 4168, 36.95};
+            lmu.launch = {40, 40, 40, 5190, 4168, 36.95};
             lmu.launch.sharpening = lmu.launch.ownDlss = lmu.launch.ownNr = lmu.launch.eyeOff = true;
             lmu.profiles = {L"Performance", L"Balanced", L"Quality"};
             lmu.values.dlss.on = true;
@@ -1099,7 +1224,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     }
     {  // The hotkeys footer ([menu] hotkey_footer): on by default, on the Headset menu card, read and written.
         SettingsMenu f;
-        f.launch = {true, 50, 39, 39};
+        f.launch = {50, 39, 39};
         go(f, MenuPage::Headset);
         pick(f, MenuItem::HotkeyFooter);
         check(menu_page(f) == MenuPage::Headset && f.values.hotkeyFooter &&
@@ -1110,16 +1235,17 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
               "the hotkeys footer: Right or Left turns it off and on");
         const std::wstring ini = temp_path(L"simqvfr-menu-footer.ini");
         DeleteFileW(ini.c_str());
-        check(read_menu_values(ini.c_str()).hotkeyFooter && write_menu_values(ini.c_str(), f.values, true) &&
+        check(read_menu_values(ini.c_str()).hotkeyFooter && write_menu_values(ini.c_str(), f.values) &&
                   !read_menu_values(ini.c_str()).hotkeyFooter,
               "the hotkeys footer: unset is on; written and read back");
         DeleteFileW(ini.c_str());
     }
     {  // The main thread's core ([cpu] isolate_main_thread): every game, the Game page's CPU card, off by default.
         SettingsMenu f;
-        f.launch = {true, 50, 39, 39};
+        f.launch = {50, 39, 39};
         check(menu_pages(f).back() == MenuPage::Game && go(f, MenuPage::Game) && menu_page_name(f) == L"Game" &&
-                  menu_page_items(f) == std::vector<MenuItem>{MenuItem::Page, MenuItem::HeadCpu, MenuItem::CpuIsolateMain} &&
+                  menu_page_items(f) == std::vector<MenuItem>{MenuItem::Page, MenuItem::HeadCpu, MenuItem::CpuIsolateMain,
+                                                         MenuItem::Turbo} &&
                   line_of(f, MenuItem::HeadCpu).label == L"CPU",
               "Game: the last page, its CPU card");
         pick(f, MenuItem::CpuIsolateMain);
@@ -1130,13 +1256,25 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
               "a step gives it its own core");
         const std::wstring ini = temp_path(L"simqvfr-menu-cpu.ini");
         DeleteFileW(ini.c_str());
-        check(!read_menu_values(ini.c_str()).cpuIsolateMain && write_menu_values(ini.c_str(), f.values, false) &&
+        check(!read_menu_values(ini.c_str()).cpuIsolateMain && write_menu_values(ini.c_str(), f.values) &&
                   read_menu_values(ini.c_str()).cpuIsolateMain,
-              "the main thread's core: unset is off; written (Two-loop too) and read back");
+              "the main thread's core: unset is off; written and read back");
         DeleteFileW(ini.c_str());
         SettingsMenu headset;
         go(headset, MenuPage::Headset);
         check(!has(headset, MenuItem::CpuIsolateMain), "not on the Headset page");
+        // Turbo mode ([cpu] turbo, layer/turbo.h): beside it, off by default, live.
+        pick(f, MenuItem::Turbo);
+        check(!f.values.turbo && line_of(f, MenuItem::Turbo).label == L"Turbo mode" &&
+                  line_of(f, MenuItem::Turbo).value == L"Off",
+              "turbo: the launcher's name, off by default");
+        check(menu_key(f, MenuKey::Right) && f.values.turbo && line_of(f, MenuItem::Turbo).value == L"On",
+              "a step turns turbo on");
+        DeleteFileW(ini.c_str());
+        check(!read_menu_values(ini.c_str()).turbo && write_menu_values(ini.c_str(), f.values) &&
+                  read_menu_values(ini.c_str()).turbo,
+              "turbo: unset is off; written and read back");
+        DeleteFileW(ini.c_str());
     }
 
     // Only what changed is written (ini_put.h): WritePrivateProfileString rewrites the whole ini for every key, even
@@ -1178,11 +1316,11 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         // rewrite keeps a key's own spacing ("focus_percent =32" above).
         DeleteFileW(ini.c_str());
         MenuValues v = read_menu_values(ini.c_str());
-        write_menu_values(ini.c_str(), v, true);
+        write_menu_values(ini.c_str(), v);
         const std::string before = bytes();
-        check(write_menu_values(ini.c_str(), v, true) && bytes() == before, "menu step: the same values again leave the ini as it is");
+        check(write_menu_values(ini.c_str(), v) && bytes() == before, "menu step: the same values again leave the ini as it is");
         v.width = 33;
-        write_menu_values(ini.c_str(), v, true);
+        write_menu_values(ini.c_str(), v);
         std::string expected = before;
         const size_t at = expected.find("focus_percent=35");
         if (at != std::string::npos)
@@ -1197,7 +1335,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         const auto start = std::chrono::steady_clock::now();
         for (int i = 0; i < 20; ++i) {
             d.width = 50 + i;
-            write_menu_values(documented.c_str(), d, true);
+            write_menu_values(documented.c_str(), d);
         }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         std::printf("     20 menu steps on the documented ini: %.0f ms (%.1f ms a step)\n", ms, ms / 20);
@@ -1211,14 +1349,11 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     // its own.
     {
         SettingsMenu dm;
-        dm.launch = {true, 50, 39, 39};
+        dm.launch = {50, 39, 39};
         const auto has_dlss = [](SettingsMenu s) { return go(s, MenuPage::Picture) && has(s, MenuItem::DlssOn); };
         check(!has_dlss(dm), "DLSS card: none without a launch that can run it");
         dm.launch.ownDlss = true;
         check(has_dlss(dm), "DLSS card: shown for the launch, on the Picture page");
-        dm.launch.qvfr = false;
-        check(!has_dlss(dm), "DLSS card: none in Two-loop");
-        dm.launch.qvfr = true;
         go(dm, MenuPage::Picture);
         check(at(dm, MenuItem::HeadDlss) == at(dm, MenuItem::Optimize) + 1 && at(dm, MenuItem::DlssOn) == at(dm, MenuItem::HeadDlss) + 1 &&
                   menu_page_items(dm).back() == MenuItem::DlssOn && line_of(dm, MenuItem::DlssOn).label == L"Use DLSS" &&
@@ -1256,6 +1391,20 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                   dm.values.dlss.textureSharpening == 2 && line_of(dm, MenuItem::DlssSharpening).value == L"Focus and periphery" &&
                   !menu_key(dm, MenuKey::Right),
               "DLSS card: texture sharpening steps to Focus only, then Focus and periphery, the last");
+        pick(dm, MenuItem::DlssLightGlow);  // the lights' glow: off by default, then low, then high
+        check(at(dm, MenuItem::DlssLightGlow) == at(dm, MenuItem::DlssSharpening) + 1 && dm.values.dlss.lightGlow == 0 &&
+                  line_of(dm, MenuItem::DlssLightGlow).label == L"Light glow" &&
+                  line_of(dm, MenuItem::DlssLightGlow).value == L"Off" && !menu_key(dm, MenuKey::Left),
+              "DLSS card: Light glow after texture sharpening, off by default, Left from Off stays there");
+        check(menu_key(dm, MenuKey::Right) && dm.values.dlss.lightGlow == 50 &&
+                  line_of(dm, MenuItem::DlssLightGlow).value == L"Low" && menu_key(dm, MenuKey::Right) &&
+                  dm.values.dlss.lightGlow == 100 && line_of(dm, MenuItem::DlssLightGlow).value == L"High",
+              "DLSS card: Light glow steps to Low (50), then High (100)");
+        check(menu_key(dm, MenuKey::Right) && dm.values.dlss.lightGlow == 200 &&
+                  line_of(dm, MenuItem::DlssLightGlow).value == L"Bright lights (experimental)" &&
+                  !menu_key(dm, MenuKey::Right) && menu_key(dm, MenuKey::Left) && dm.values.dlss.lightGlow == 100,
+              "DLSS card: Light glow's last step Bright lights (200), no wrap; Left back to High");
+        dm.values.dlss.lightGlow = 0;
         const auto has_note = [&](const wchar_t* start) {
             for (const std::wstring& n : menu_notes(dm))
                 if (n.rfind(start, 0) == 0)
@@ -1276,10 +1425,25 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
             fm.values.dlss.focusScale = 100;
             menu_key(fm, MenuKey::Right);
             check(fm.values.dlss.upscaler == 1 && line_of(fm, MenuItem::DlssUpscaler).value == L"AMD FSR" &&
-                      has(fm, MenuItem::DlssFocusMode) && has(fm, MenuItem::DlssSharpening) && !has(fm, MenuItem::DlssFocusPreset) &&
+                      has(fm, MenuItem::DlssFocusMode) && has(fm, MenuItem::DlssSharpening) && has(fm, MenuItem::DlssLightGlow) &&
+                      !has(fm, MenuItem::DlssFocusPreset) &&
                       !has(fm, MenuItem::DlssEyePreset) && line_of(fm, MenuItem::DlssFocusMode).value == L"Native AA" &&
                       line_of(fm, MenuItem::HeadDlss).label == L"FSR",
                   "Right takes AMD FSR: the focus views (DLAA named Native AA) and texture sharpening; the card is FSR's");
+            {  // Light glow under FSR: Off and Bright lights only (Low and High lower DLSS's exposure)
+                SettingsMenu gm = fm;
+                pick(gm, MenuItem::DlssLightGlow);
+                gm.values.dlss.lightGlow = 0;
+                check(line_of(gm, MenuItem::DlssLightGlow).value == L"Off" && menu_key(gm, MenuKey::Right) &&
+                          gm.values.dlss.lightGlow == 200 &&
+                          line_of(gm, MenuItem::DlssLightGlow).value == L"Bright lights (experimental)" &&
+                          !menu_key(gm, MenuKey::Right) && menu_key(gm, MenuKey::Left) && gm.values.dlss.lightGlow == 0,
+                      "FSR: Light glow steps Off, Bright lights (200), the last; Left back to Off");
+                gm.values.dlss.lightGlow = 100;
+                check(line_of(gm, MenuItem::DlssLightGlow).value == L"Off" && menu_key(gm, MenuKey::Right) &&
+                          gm.values.dlss.lightGlow == 200,
+                      "FSR: High (DLSS's) reads Off under FSR; Right takes Bright lights");
+            }
             check(menu_key(fm, MenuKey::Left) && fm.values.dlss.upscaler == 0 && has(fm, MenuItem::DlssFocusPreset),
                   "back to NVIDIA DLSS, its presets again");
             check(!has(dm, MenuItem::DlssUpscaler), "DLSS card without the experiment: no Upscaler row");
@@ -1299,8 +1463,9 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         DeleteFileW(ini.c_str());
         DlssSettings fresh = read_dlss_settings(ini.c_str());
         check(!fresh.on && fresh.folder.empty() && fresh.focusScale == 100 && fresh.focusPreset == 0 && fresh.eyePreset == 11 &&
-                  fresh.textureSharpening == 0 && fresh.carVectors,
-              "[dlss]: an empty file reads off, DLAA, NGX's default, K, no texture sharpening, the other cars' motion on");
+                  fresh.textureSharpening == 0 && fresh.carVectors && fresh.lightGlow == 0,
+              "[dlss]: an empty file reads off, DLAA, NGX's default, K, no texture sharpening, the other cars' motion on, "
+              "no light glow");
         // An older file: [experiment] lmu_dlss=2, its folder, 50%, preset 0, the eyes on F.
         WritePrivateProfileStringW(L"experiment", L"lmu_dlss", L"2", ini.c_str());
         WritePrivateProfileStringW(L"experiment", L"lmu_dlss_folder", L"K:\\Games\\X", ini.c_str());
@@ -1317,6 +1482,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         mine.eyePreset = 11;
         mine.textureSharpening = 2;
         mine.carVectors = false;
+        mine.lightGlow = 50;
         check(fresh.upscaler == 0 && old.upscaler == 0, "[dlss]: upscaler NVIDIA DLSS unless the file says fsr");
         mine.upscaler = 1;
         check(write_dlss_settings(ini.c_str(), mine) && read_dlss_settings(ini.c_str()) == mine,
@@ -1332,7 +1498,23 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         WritePrivateProfileStringW(L"dlss", L"focus_scale", L"60", ini.c_str());
         WritePrivateProfileStringW(L"dlss", L"focus_preset", L"J", ini.c_str());
         WritePrivateProfileStringW(L"dlss", L"texture_sharpening", L"7", ini.c_str());
+        WritePrivateProfileStringW(L"dlss", L"light_glow", L"80", ini.c_str());
         const DlssSettings odd = read_dlss_settings(ini.c_str());
+        check(odd.lightGlow == 100, "[dlss]: a light glow between the steps snaps to the nearest (80: High)");
+        {  // light_glow: the old values as before, Bright lights (200), each written back (a file of its own)
+            const std::wstring glowIni = temp_path(L"simqvfr-menu-glow.ini");
+            for (const auto& [text, value] : {std::pair{L"0", 0}, std::pair{L"50", 50}, std::pair{L"100", 100},
+                                             std::pair{L"200", 200}, std::pair{L"190", 200}}) {
+                DeleteFileW(glowIni.c_str());
+                WritePrivateProfileStringW(L"dlss", L"light_glow", text, glowIni.c_str());
+                const DlssSettings g = read_dlss_settings(glowIni.c_str());
+                check(g.lightGlow == value && write_dlss_settings(glowIni.c_str(), g) &&
+                          read_dlss_settings(glowIni.c_str()).lightGlow == value,
+                      "[dlss]: light_glow 0 / 50 / 100 read as before, 200 Bright lights (190 snaps to it), written back");
+            }
+            DeleteFileW(glowIni.c_str());
+        }
+
         check(odd.focusScale == 58 && odd.focusPreset == 0 && odd.textureSharpening == 2,
               "[dlss]: a scale between modes snaps to the nearest; a preset not offered reads as NGX's default; a "
               "sharpening past the last reads as the last");
@@ -1344,7 +1526,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     // nvngx_dlssnr.dll there), its switches and sliders stepped within their ranges, [dlss_nr] read with the menu's values.
     {
         SettingsMenu nm;
-        nm.launch = {true, 50, 39, 39};
+        nm.launch = {50, 39, 39};
         nm.launch.ownDlss = true;
         const auto has_nr = [](SettingsMenu s) { return go(s, MenuPage::Picture) && has(s, MenuItem::NrOn); };
         check(!has_nr(nm), "DLSS-NR card: none without the player's DLL at launch");
@@ -1413,6 +1595,176 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         DeleteFileW(ini.c_str());
         check(write_nr_settings(ini.c_str(), nm.values.nr) && read_menu_values(ini.c_str()).nr == nm.values.nr,
               "[dlss_nr]: the menu's values read what the page wrote");
+        DeleteFileW(ini.c_str());
+    }
+    {  // Road focus ([quad] focus_corridor): the Foveation page's switch for a game with it, fixed foveation only
+        SettingsMenu r;
+        r.launch = {50, 39, 39};
+        r.values.eyeTracking = false;
+        go(r, MenuPage::Foveation);
+        check(!has(r, MenuItem::FocusCorridor), "road focus: not on the Foveation page of a game without it");
+        r.launch.focusCorridor = true;
+        check(has(r, MenuItem::FocusCorridor) && line_of(r, MenuItem::FocusCorridor).value == L"Off" &&
+                  !has(r, MenuItem::FocusCorridorPreset) && !MenuValues{}.focusCorridor,
+              "road focus: off by default (the player opts in), its lines hidden");
+        r.values.focusCorridor = true;
+        check(has(r, MenuItem::FocusCorridor) && at(r, MenuItem::FocusCorridor) + 1 == at(r, MenuItem::FocusCorridorPreset) &&
+                  at(r, MenuItem::FocusCorridorPreset) + 1 == at(r, MenuItem::FocusCorridorWidth) &&
+                  line_of(r, MenuItem::FocusCorridorPreset).value == L"Preset A" &&
+                  at(r, MenuItem::FocusCorridorWidth) + 1 == at(r, MenuItem::FocusCorridorHeight) &&
+                  at(r, MenuItem::FocusCorridorHeight) + 1 == at(r, MenuItem::FocusCorridorSpread) &&
+                  at(r, MenuItem::FocusCorridorSpread) + 1 == at(r, MenuItem::FocusCorridorBlend) &&
+                  line_of(r, MenuItem::FocusCorridorSpread).label == L"Road widening" &&
+                  line_of(r, MenuItem::FocusCorridorSpread).value == L"15°" &&
+                  at(r, MenuItem::FocusCorridorBlend) + 1 == at(r, MenuItem::FocusCorridorShow) &&
+                  at(r, MenuItem::FocusCorridorShow) + 1 == at(r, MenuItem::Outline) &&
+                  line_of(r, MenuItem::FocusCorridorBlend).value == L"1.0 m" &&
+                  line_of(r, MenuItem::FocusCorridorShow).value == L"Off" &&
+                  line_of(r, MenuItem::FocusCorridorHeight).label == L"Road height" &&
+                  line_of(r, MenuItem::FocusCorridorHeight).value == L"3.5 m" &&
+                  line_of(r, MenuItem::FocusCorridor).label == L"Road focus" &&
+                  line_of(r, MenuItem::FocusCorridor).value == L"On" &&
+                  line_of(r, MenuItem::FocusCorridorWidth).label == L"Road width" &&
+                  line_of(r, MenuItem::FocusCorridorWidth).value == L"10 m",
+              "road focus on: its preset (A), width (10 m) and height (3.5 m) under it, before the outline");
+        r.launch.ownDlss = true;
+        r.values.dlss.on = true;
+        check(at(r, MenuItem::FocusCorridorShow) + 1 == at(r, MenuItem::Outline),
+              "road focus: no DLSS band line, with Sim-QVFR's DLSS on too");
+        pick(r, MenuItem::FocusCorridorBlend);
+        check(menu_key(r, MenuKey::Left) && r.values.focusCorridorBlend == 9 &&
+                  line_of(r, MenuItem::FocusCorridorBlend).value == L"0.9 m",
+              "road edge blend: a tenth of a metre a step");
+        pick(r, MenuItem::FocusCorridorSpread);
+        for (int i = 0; i < 40; ++i)
+            menu_key(r, MenuKey::Right);
+        check(r.values.focusCorridorSpread == 25 && !menu_key(r, MenuKey::Right) &&
+                  line_of(r, MenuItem::FocusCorridorSpread).value == L"25°",
+              "road widening: up to 25 degrees, a degree a step");
+        for (int i = 0; i < 40; ++i)
+            menu_key(r, MenuKey::Left);
+        check(r.values.focusCorridorSpread == 10, "road widening: down to 10 (below it corners fall out)");
+        r.values.focusCorridorSpread = 12;
+        pick(r, MenuItem::FocusCorridorShow);
+        check(menu_key(r, MenuKey::Right) && r.values.focusCorridorShow, "show road focus area: switches on");
+        r.values.focusCorridorBlend = kFocusCorridorBlend.def;
+        r.values.focusCorridorShow = false;
+        r.values.eyeTracking = true;
+        check(!has(r, MenuItem::FocusCorridor) && !has(r, MenuItem::FocusCorridorWidth),
+              "road focus: hidden while the focus follows the eyes");
+        r.values.eyeTracking = false;
+        pick(r, MenuItem::FocusCorridorWidth);
+        for (int i = 0; i < 20; ++i)
+            menu_key(r, MenuKey::Right);
+        check(r.values.focusCorridorWidth == 20 && !menu_key(r, MenuKey::Right), "road width: up to 20 m, a metre a step");
+        for (int i = 0; i < 20; ++i)
+            menu_key(r, MenuKey::Left);
+        check(r.values.focusCorridorWidth == 5, "road width: down to 5 m");
+        pick(r, MenuItem::FocusCorridorHeight);
+        menu_key(r, MenuKey::Right);
+        check(r.values.focusCorridorHeight == 40 && line_of(r, MenuItem::FocusCorridorHeight).value == L"4.0 m",
+              "road height: half a metre a step");
+        for (int i = 0; i < 20; ++i)
+            menu_key(r, MenuKey::Left);
+        check(r.values.focusCorridorHeight == 20, "road height: down to 2 m");
+        pick(r, MenuItem::FocusCorridor);
+        check(menu_key(r, MenuKey::Right) && !r.values.focusCorridor && !has(r, MenuItem::FocusCorridorWidth) &&
+                  !has(r, MenuItem::FocusCorridorHeight) && !has(r, MenuItem::FocusCorridorPreset),
+              "road focus: off, its preset, width and height hidden");
+        {  // On: the cockpit's shape and size, the player's kept; off: theirs back.
+            const FocusShape own = focus_shape_of({{-50, 40}, {50, 40}, {40, -50}, {-40, -50}});
+            r.values.shape = own;
+            r.values.width = 44;
+            r.values.height = 38;
+            pick(r, MenuItem::FocusCorridor);
+            menu_key(r, MenuKey::Right);
+            check(r.values.focusCorridor && r.values.shape == road_focus_cockpit_shape() &&
+                      r.values.width == kRoadFocusCockpitWidth && r.values.height == kRoadFocusCockpitHeight &&
+                      r.values.roadSaved.have && r.values.roadSaved.shape == own && r.values.roadSaved.width == 44,
+                  "road focus on: the cockpit shape at its size, the player's own kept");
+            const std::wstring savedIni = temp_path(L"simqvfr-menu-road-saved.ini");
+            DeleteFileW(savedIni.c_str());
+            write_menu_values(savedIni.c_str(), r.values, false, false, false, false, false, true);
+            check(read_menu_values(savedIni.c_str()).roadSaved == r.values.roadSaved,
+                  "road focus: the player's own shape and size kept in the ini");
+            DeleteFileW(savedIni.c_str());
+            pick(r, MenuItem::FocusCorridor);
+            menu_key(r, MenuKey::Right);
+            check(!r.values.focusCorridor && r.values.shape == own && r.values.width == 44 && r.values.height == 38 &&
+                      !r.values.roadSaved.have,
+                  "road focus off: the player's own shape and size back");
+            {  // Preset B: picked while on, set at once (smaller, 8 degrees down); off, the player's own place back
+                r.values.offset.fixed = 3;
+                pick(r, MenuItem::FocusCorridor);
+                menu_key(r, MenuKey::Right);  // on, preset A
+                pick(r, MenuItem::FocusCorridorPreset);
+                check(menu_key(r, MenuKey::Right) && r.values.focusCorridorPreset == 1 && r.values.width == 46 &&
+                          r.values.height == 43 && r.values.offset.fixed == -8 &&
+                          line_of(r, MenuItem::FocusCorridorPreset).value == L"Preset B",
+                      "road focus preset B: picked while on, its size and place set at once");
+                check(!menu_key(r, MenuKey::Right), "road focus preset: B the last");
+                pick(r, MenuItem::FocusCorridor);
+                menu_key(r, MenuKey::Right);  // off
+                check(r.values.shape == own && r.values.width == 44 && r.values.height == 38 && r.values.offset.fixed == 3,
+                      "road focus off after preset B: the player's own shape, size and place back");
+                r.values.focusCorridorPreset = 0;
+                r.values.offset.fixed = 0;
+            }
+            r.launch.runtimeFocusWidth = 46;  // native quad views: the runtime's focus region
+            r.launch.runtimeFocusHeight = 52;
+            pick(r, MenuItem::FocusCorridor);
+            menu_key(r, MenuKey::Right);
+            check(r.values.width == 46 && r.values.height == 52 && r.values.shape == road_focus_cockpit_shape(),
+                  "road focus on under native quad views: the cockpit shape no larger than the runtime's focus region");
+            pick(r, MenuItem::FocusCorridor);
+            menu_key(r, MenuKey::Right);
+        }
+        {  // a preset set before the runtime's focus region was known, capped once it is (road_focus_capped)
+            FocusShape shape;
+            int width = kFocusPercent.def, height = kFocusHeightPercent.def;
+            FocusOffset offset;
+            road_focus_apply(0, shape, width, height, offset);  // no region known: preset A at its own size
+            check(width == kRoadFocusCockpitWidth && height == kRoadFocusCockpitHeight,
+                  "road focus cap: preset A uncapped with no region known");
+            check(!road_focus_capped(0, shape, width, height, 0, 0) && width == kRoadFocusCockpitWidth,
+                  "road focus cap: nothing while the region is unknown");
+            check(road_focus_capped(0, shape, width, height, 46, 52) && width == 46 && height == 52,
+                  "road focus cap: preset A capped to the runtime's region");
+            check(!road_focus_capped(0, shape, width, height, 46, 52), "road focus cap: once (already inside)");
+            int own = 72, ownH = 60;  // the player's own size on the preset's shape: theirs
+            check(!road_focus_capped(0, shape, own, ownH, 46, 52) && own == 72,
+                  "road focus cap: a size the player changed is left alone");
+            FocusShape rect;  // the player's own shape at preset A's size: theirs too
+            int rw = kRoadFocusCockpitWidth, rh = kRoadFocusCockpitHeight;
+            check(!road_focus_capped(0, rect, rw, rh, 46, 52), "road focus cap: another shape is left alone");
+            road_focus_apply(1, shape, width, height, offset);  // preset B (46 x 43) fits a 46 x 52 region
+            check(!road_focus_capped(1, shape, width, height, 46, 52) && width == 46 && height == 43,
+                  "road focus cap: preset B already inside the region");
+            // Through an ini, as the layer reads it: the preset's shape reads back equal.
+            const std::wstring capIni = temp_path(L"simqvfr-menu-corridor-cap.ini");
+            DeleteFileW(capIni.c_str());
+            MenuValues capValues;
+            road_focus_apply(0, capValues.shape, capValues.width, capValues.height, capValues.offset);
+            capValues.focusCorridor = true;
+            write_menu_values(capIni.c_str(), capValues, false, false, false, false, false, true);
+            int iw = ini_int(capIni.c_str(), kFocusPercent), ih = ini_int(capIni.c_str(), kFocusHeightPercent, iw);
+            check(road_focus_capped(ini_int(capIni.c_str(), kFocusCorridorPreset), read_focus_shape(capIni.c_str()), iw,
+                                    ih, 46, 52) &&
+                      iw == 46 && ih == 52,
+                  "road focus cap: the preset read back from an ini is capped");
+            DeleteFileW(capIni.c_str());
+        }
+        const std::wstring ini = temp_path(L"simqvfr-menu-corridor.ini");
+        DeleteFileW(ini.c_str());
+        write_menu_values(ini.c_str(), r.values, false, false, false, false, false, false);
+        check(GetPrivateProfileIntW(L"quad", L"focus_corridor", -1, ini.c_str()) == -1,
+              "road focus: not written for a game without it");
+        write_menu_values(ini.c_str(), r.values, false, false, false, false, false, true);
+        const MenuValues back = read_menu_values(ini.c_str());
+        check(!back.focusCorridor && back.focusCorridorWidth == 5 && back.focusCorridorHeight == 20 &&
+                  back.focusCorridorSpread == 12 &&
+                  GetPrivateProfileIntW(L"quad", L"focus_corridor", -1, ini.c_str()) == 0,
+              "road focus: written for a game with it, and read back");
         DeleteFileW(ini.c_str());
     }
 

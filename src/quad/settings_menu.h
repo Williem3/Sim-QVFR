@@ -9,6 +9,8 @@
 #include "../cheeky/cheeky_settings.h"
 #include "../engine/dlss_settings.h"
 #include "../engine/nr_settings.h"
+#include "car_lighting.h"
+#include "road_focus_shape.h"
 #include "color_grade.h"
 #include "focus_offset.h"
 #include "focus_quad_distance.h"
@@ -23,11 +25,12 @@ namespace simqvfr {
 enum class MenuKey { Up, Down, Left, Right };
 enum class MenuItem {
     Periphery, Density, Width, Height, Feather, Corners, Outline, EyeTracking,
-    FocusOffset,  // the vertical offset of the mode in use (eye tracked or fixed; focus_offset.h)
+    FocusOffset,   // the vertical offset of the mode in use (eye tracked or fixed; focus_offset.h)
+    FocusOffsetX,  // the horizontal offset of the mode in use
     GazeDeadzone,  // how far the gaze moves before the focus box follows (gaze_deadzone.h)
-    // The Focus shape page (focus_shape.h): box or corners, then each corner's insets.
-    Shape, ShapeTopLeftIn, ShapeTopLeftDown, ShapeTopRightIn, ShapeTopRightDown, ShapeBottomLeftIn, ShapeBottomLeftUp,
-    ShapeBottomRightIn, ShapeBottomRightUp,
+    // The Focus shape (focus_shape.h): box or custom, then which of the outline's points to adjust
+    // (SettingsMenu::shapePoint) and that point's place, up/down and left/right in percent of the box from its centre.
+    Shape, ShapePoint, ShapePointY, ShapePointX,
     // The Headset page: the performance overlay ([osd], osd.h), the clock ([clock]; ClockWidth its size) and the
     // panels' places.
     Overlay, OverlayYaw, OverlayPitch, OverlayWidth, Clock, ClockYaw, ClockPitch, MenuYaw, MenuPitch, MenuWidth,
@@ -51,10 +54,14 @@ enum class MenuItem {
     FocusQuadDistance,
     // The settings page, after Focus density (and Object detail), for a game with it (MenuLaunch::sharpening).
     Sharpening,
+    // The settings page, after Sharpening, for a game with it (MenuLaunch::textureMatch: ACE).
+    TextureMatch,
+    // The settings page, after Texture match, for a game with it (MenuLaunch::leafEdges: ACC): trees, then fences.
+    LeafEdgesTrees, LeafEdgesFences,
     // The DLSS page, Sim-QVFR's own ([dlss], engine/dlss_settings.h), for a game with it (MenuLaunch::ownDlss: LMU): on,
-    // the focus views' mode and preset, the eyes' preset, texture sharpening; with MenuLaunch::fsr the upscaler (DLSS or
-    // AMD FSR, an experiment).
-    DlssOn, DlssUpscaler, DlssFocusMode, DlssFocusPreset, DlssEyePreset, DlssSharpening,
+    // the focus views' mode and preset, the eyes' preset, texture sharpening, the lights' glow; with MenuLaunch::fsr the
+    // upscaler (DLSS or AMD FSR, an experiment).
+    DlssOn, DlssUpscaler, DlssFocusMode, DlssFocusPreset, DlssEyePreset, DlssSharpening, DlssLightGlow,
     // The DLSS-NR page ([dlss_nr], engine/nr_settings.h), for a launch that can run it (MenuLaunch::ownNr): on, the
     // model's settings, where it runs relative to DLSS, the focus views' working size, the edge blend, the periphery
     // and how much of it at what working size.
@@ -63,21 +70,33 @@ enum class MenuItem {
     NrLimit,  // the most a view's model works on (NrSettings::workingLimit), after the focus working size
     // The Picture page's Vision section, for a game with it (MenuLaunch::eyeOff): one eye off ([quad] eye_off).
     EyeOff,
-    // The CPU page: the main thread's core ([cpu] isolate_main_thread, probe/cpu_isolation.h).
-    CpuIsolateMain,
-    // The clock's size ([clock] width, degrees), as the launcher's Clock card.
-    ClockWidth,
+    // The CPU page: the main thread's core ([cpu] isolate_main_thread, probe/cpu_isolation.h), Turbo mode ([cpu] turbo,
+    // layer/turbo.h).
+    CpuIsolateMain, Turbo,
+    // The clock's size ([clock] width, degrees), as the launcher's Clock card; then its 24-hour switch ([clock] hour24,
+    // also the overlay card's clock).
+    ClockWidth, Clock24,
     // The Colour page (quad/color_grade.h; a game with it, MenuLaunch::sharpening): the switch, then its four values.
     ColorOn, ColorExposure, ColorBrightness, ColorContrast, ColorSaturation,
+    // The Colour page's Night cars section (quad/car_lighting.h; a game with it, MenuLaunch::carLighting): the switch,
+    // then the game's light kept, ambient occlusion, the highlights and the gloss.
+    CarLightOn, CarLightQuality, CarLightFill, CarLightOcclusion, CarLightHighlights, CarLightGloss, CarLightSmooth,
+    CarLightShadows, CarLightDetail, CarLightReflections, CarLightHeadlights, CarLightGround, CarLightNightVision,
+    // The Foveation section's road focus ([quad] focus_corridor; MenuLaunch::focusCorridor, fixed foveation), its width.
+    FocusCorridor, FocusCorridorPreset, FocusCorridorWidth, FocusCorridorHeight, FocusCorridorSpread, FocusCorridorBlend,
+    FocusCorridorShow,
+    // The Headset page's Showcase section, for a game with it (MenuLaunch::showcase): Stock or QVFR ([quad] stock), and
+    // the overlay's card as the A/B table ([osd] ab_table; quad/showcase.h).
+    ShowcaseStock, AbTable,
     // The pages' section headers: the launcher's card names, drawn as small headings, never selected (menu_key skips
     // them). Each page is a launcher tab, its sections that tab's cards.
     HeadResolution, HeadFoveation, HeadView, HeadDlss, HeadNr, HeadCheeky, HeadFg, HeadMenu, HeadOverlay, HeadClock,
-    HeadVision, HeadCpu, HeadColor
+    HeadVision, HeadShowcase, HeadCpu, HeadColor, HeadCarLight
 };
-// A section header (HeadResolution .. HeadColor): drawn as a heading, skipped by Up and Down.
+// A section header (HeadResolution .. HeadCarLight): drawn as a heading, skipped by Up and Down.
 inline bool menu_item_is_header(MenuItem item) {
     return static_cast<int>(item) >= static_cast<int>(MenuItem::HeadResolution) &&
-           static_cast<int>(item) <= static_cast<int>(MenuItem::HeadColor);
+           static_cast<int>(item) <= static_cast<int>(MenuItem::HeadCarLight);
 }
 
 // Where the panel floats ([menu], set in the launcher's Headset menu pane or from the menu itself,
@@ -102,23 +121,37 @@ struct MenuValues {
     int corners = kCornerRadiusPercent.def;  // [quad] corner_radius_percent
     bool outline = false;     // [quad] debug_border
     bool eyeTracking = true;  // [quad] gaze
-    FocusOffset offset;       // [quad] fixed_offset_y, gaze_offset_y
+    FocusOffset offset;       // [quad] fixed_offset_y, gaze_offset_y, fixed_offset_x, gaze_offset_x
     int gazeDeadzone = kGazeDeadzoneDefault;  // [quad] gaze_deadzone, tenths of a degree
-    FocusShape shape;         // [quad] focus_shape and its corners
+    FocusShape shape;         // [quad] focus_shape and shape_points
     bool focusMask = kFocusMask.def != 0;        // [quad] focus_mask (read only: the pixels saved)
+    bool focusCorridor = kFocusCorridor.def != 0;          // [quad] focus_corridor (road focus)
+    int focusCorridorWidth = kFocusCorridorWidth.def;      // [quad] focus_corridor_width, metres either side
+    int focusCorridorHeight = kFocusCorridorHeight.def;    // [quad] focus_corridor_height, tenths of a metre
+    int focusCorridorPreset = kFocusCorridorPreset.def;    // [quad] focus_corridor_preset: 0 A, 1 B
+    int focusCorridorSpread = kFocusCorridorSpread.def;    // [quad] focus_corridor_spread, degrees either side
+    int focusCorridorBlend = kFocusCorridorBlend.def;      // [quad] focus_corridor_blend, tenths of a metre
+    bool focusCorridorShow = kFocusCorridorShow.def != 0;  // [quad] focus_corridor_show
+    RoadFocusSaved roadSaved;  // the player's own shape and size while Road focus's cockpit shape is set
     int focusMaskMargin = kFocusMaskMargin.def;  // [experiment] focus_mask_margin (likewise)
     OsdPlacement overlay;     // [osd]: the performance overlay, on or off, and its place
     ClockPlacement clock;     // [clock]: the clock, on or off, and its place
     MenuPlacement placement;  // [menu]
     bool hotkeyFooter = true; // [menu] hotkey_footer: the in-game hotkeys listed under the panel
     bool cpuIsolateMain = kCpuIsolateMain.def != 0;  // [cpu] isolate_main_thread: the main thread's core to itself
+    bool turbo = kTurbo.def != 0;  // [cpu] turbo: the game's xrWaitFrame returns at once (layer/turbo.h)
     bool crop = false;        // [crop] enabled (QVFR)
     int cropTop = 0, cropBottom = 0, cropOuter = 0, cropInner = 0;  // [crop] top, bottom, outer, inner: percent
     HelmetSettings helmet;    // [helmet] (QVFR)
     int objectDetail = kObjectDetail.def;  // [experiment] object_detail (QVFR, a game with it: X-Plane), percent
     int sharpen = 0;          // [quad] sharpen_percent (QVFR, a game with it), percent; 0 off
+    int textureMatch = kPeripheryTextureMatch.def;  // [quad] periphery_texture_match (a game with it), percent; 0 off
+    int leafTrees = kLeafEdgesTrees.def;    // [quad] leaf_edges_trees (a game with it), percent; 0 off
+    int leafFences = kLeafEdgesFences.def;  // [quad] leaf_edges_fences (a game with it), percent; 0 off
     ColorGrade color;         // [quad] color_correction and its values (QVFR, a game with sharpening; the Colour page)
+    CarLighting carLight;     // [quad] car_light and its values (QVFR, a game with it; the Colour page's Night cars)
     int eyeOff = 0;           // [quad] eye_off (a game with it): 0 both eyes on, 1 the left off, 2 the right (eye_off.h)
+    bool stock = false;       // [quad] stock (a game with the showcase): Stock, else QVFR (showcase.h)
     int focusQuadStep = kFocusQuadSteps - 1;  // [experiment] focus_quad_distance, as a step of kFocusQuadDistances
     DlssSettings dlss;        // [dlss]: Sim-QVFR's own DLSS (a game with it: LMU; the DLSS page)
     NrSettings nr;            // [dlss_nr]: DLSS-NR on those views (the DLSS-NR page)
@@ -130,13 +163,10 @@ struct MenuValues {
 
 // What the running game launched with: the outer and focus views' sizes, percent of the native eye
 // (views4_layout.h), which live resolution cannot exceed, and the native eye in pixels (0: unknown).
-// Two-loop: no live resolution.
 struct MenuLaunch {
-    bool qvfr = true;
     double outer = 100, focusWidth = 100, focusHeight = 100;
     int nativeWidth = 0, nativeHeight = 0;
     double nativePpd = 0;       // pixels per degree at the centre at 100% density (0: unknown)
-    double twoLoopScale = 100;  // Two-loop: eye_scale, percent (both frames' resolution, fixed at launch)
     bool dlssHeld = false;      // QVFR with DLSS on: the views keep their launch sizes (resolution: next launch)
     double cropWidth = 100, cropHeight = 100;  // the FOV crop launched with: the outer views' kept share of the eye, percent
     bool helmetPieces = false;  // the helmet draws its images (helmet.h): visor, size and height instead of rim and corners
@@ -146,20 +176,35 @@ struct MenuLaunch {
     bool fgPage = true;  // Cheeky's frame generation page (GameFeatures::frameGeneration)
     // The Focus shape page and the optimizer: off for a game whose path has neither (ATS).
     bool shapePage = true, optimize = true;
+    // The sizes follow the corner path's rule (quad/corner_fit.h: the SCS games), not the four views' fit.
+    bool cornerFit = false;
     // Object detail on the settings page (GameFeatures::objectDetail): off unless the layer says the game has it, so
     // no other game ever shows it.
     bool objectDetail = false;
     // Sharpening on the settings page (GameFeatures::sharpening), as objectDetail; with it (QVFR) the Colour page too:
     // every game whose compositor runs.
     bool sharpening = false;
+    // Periphery texture match on the settings page (GameFeatures::peripheryTextureMatch), as objectDetail.
+    bool textureMatch = false;
+    // Leaf edges on the settings page (GameFeatures::leafEdges), as objectDetail.
+    bool leafEdges = false;
     // One eye off on the Picture page (GameFeatures::eyeOff), as objectDetail.
     bool eyeOff = false;
+    // Night car lighting on the Colour page (GameFeatures::carLighting, QVFR), and whether it was on at launch (its
+    // hooks in: its values live; off at launch, turning it on applies at the next launch, the page says so).
+    bool carLighting = false, carLightReady = false;
+    // The Showcase section on the Headset page (GameFeatures::showcase), as objectDetail; why Stock can't run now, if so.
+    bool showcase = false;
+    std::wstring stockBlocked;
     // The game masks its focus views (GameFeatures::focusMask): the pixels saved leave out what the mask skips.
     bool focusMask = false;
+    // Road focus on the Foveation page (GameFeatures::focusCorridor, QVFR), as objectDetail.
+    bool focusCorridor = false;
     // focus_layer=2 in this run: the focus quads' distance on the settings page (focus_quad_distance.h).
     bool focusQuads = false;
     // The runtime composes the views (native quad views: Pimax, Varjo): the settings page says its own sliders don't apply.
     bool runtimeComposes = false;  // the runtime composes the views: the focus area inside its own focus region
+    int runtimeFocusWidth = 0, runtimeFocusHeight = 0;  // that region, percent of the eye (0: not known yet)
     // Sim-QVFR's own DLSS can run in this launch (GameFeatures::sideLoadedDlss, QVFR with the multi-view path, a build
     // with the NGX SDK): its DLSS page ([dlss]), live.
     bool ownDlss = false;
@@ -180,6 +225,10 @@ struct MenuLaunch {
     // size, quad/output_density.h); above it the density only antialiases. 0: no such cap (the runtime composes).
     double outputCap = 0;
     bool apiDlss = false;  // the API path with DLSS: the two presets on the settings page ([dlss] eye_preset, focus_preset)
+    // The game's adapter makes QVFR at the D3D11 level (GameAdapter::adapter_qvfr: RF2) and the menu steers it: periphery,
+    // focus density, the focus area's size, feather, corners, outline and its up/down place; no eye tracking, shape, crop,
+    // helmet or optimizer (the layer has no views of its own there).
+    bool adapterQvfr = false;
 };
 
 // Cheeky Foveated DLSS, when the layer runs it: its version (for the credit line) and [cheeky]'s live keys.
@@ -195,6 +244,9 @@ struct SettingsMenu {
     MenuCheeky cheeky;
     int page = 0;  // index into menu_pages
     int selected = 0;
+    // What Adjust point picks (ShapePoint): kFocusWholeShape (its points moved together), or a point; its place:
+    // ShapePointY, ShapePointX.
+    int shapePoint = kFocusWholeShape;
     int scroll = 0;  // the first line drawn after the page switch (menu_panel.h menu_first_visible), the panel's to keep
     std::wstring optimizeStatus;  // the optimizer's line, short (empty: not run yet)
     std::wstring optimizeDetail;  // what it measured and did, under the title of the settings page (empty: none)
@@ -230,14 +282,14 @@ std::vector<std::wstring> menu_tabs(const SettingsMenu& menu);
 // the profile. The notes and the line under the title follow it.
 MenuItem menu_section(const SettingsMenu& menu);
 
-// The items for the method: QVFR also resizes its views live (and the settings page ends with Optimize).
-std::vector<MenuItem> menu_items(bool qvfr);
+// QVFR's items: the resolution, then the focus area.
+std::vector<MenuItem> menu_items();
 // The current page's items: the page switch first, then the page's.
 std::vector<MenuItem> menu_page_items(const SettingsMenu& menu);
 // The current page's name, as its tab shows it ("Picture", "View & DLSS", "Headset", "Game"): in the player's language
 // (lang.h), or with `shown` false in English (the log's "settings menu: ..." lines).
 std::wstring menu_page_name(const SettingsMenu& menu, bool shown = true);
-// The panel's title ("Headset menu", the method added for Two-loop and the API path), and its line under it: Cheeky's pages their credit ("CheekyFoveatedDLSS - v0.6.3"),
+// The panel's title ("Headset menu", the method added for the API path), and its line under it: Cheeky's pages their credit ("CheekyFoveatedDLSS - v0.6.3"),
 // the settings page the optimizer's detail while it has one; else empty.
 std::wstring menu_title(const SettingsMenu& menu);
 std::wstring menu_subtitle(const SettingsMenu& menu);
@@ -246,10 +298,13 @@ bool menu_key(SettingsMenu& menu, MenuKey key);
 
 // The values in an ini, read as the launcher reads them (unset periphery and density follow eye_scale).
 MenuValues read_menu_values(const wchar_t* ini);
-// Writes the menu's keys (resolution, the crop and the helmet only for QVFR; object detail only with `objectDetail`,
-// sharpening and colour correction only with `sharpening`, a game that has it). False if the file cannot be written.
-bool write_menu_values(const wchar_t* ini, const MenuValues& values, bool qvfr, bool objectDetail = false,
-                       bool focusQuads = false, bool sharpening = false, bool eyeOff = false);
+// Writes the menu's keys (resolution, the crop and the helmet; object detail only with `objectDetail`,
+// sharpening and colour correction only with `sharpening`, periphery texture match only with `textureMatch`, leaf
+// edges only with `leafEdges`, a game that has it). False if the file cannot be written.
+bool write_menu_values(const wchar_t* ini, const MenuValues& values, bool objectDetail = false,
+                       bool focusQuads = false, bool sharpening = false, bool eyeOff = false, bool carLighting = false,
+                       bool focusCorridor = false, bool textureMatch = false, bool showcase = false,
+                       bool leafEdges = false);
 
 // What the values ask for against the launch (QVFR), by the layer's rule (views4_layout.h's
 // views4_fit): the views share ACE's launch target, so periphery and focus trade width; the focus
@@ -258,6 +313,7 @@ bool write_menu_values(const wchar_t* ini, const MenuValues& values, bool qvfr, 
 struct MenuFit {
     bool peripheryCapped = false, focusCapped = false;
     bool peripheryByRoom = false;  // the periphery is held because the focus views use the width
+    bool peripheryRaised = false;  // asked below the path's least periphery (cornerFit): raised to it
     double periphery = 0, focusWidth = 0, focusHeight = 0;  // in effect
     double densityX = 0, densityY = 0;                      // in effect, percent of native
     double wantFocusWidth = 0, wantFocusHeight = 0;         // density x box
@@ -279,7 +335,7 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown = true);
 std::vector<std::wstring> menu_notes(const SettingsMenu& menu);
 
 // ACE's render target (QVFR): the most the launch allows, what renders now and, when a value did not
-// fit, what the values ask for ("4775x1250 (6.0 MP)"). `shown` false for Two-loop.
+// fit, what the values ask for ("4775x1250 (6.0 MP)"). `shown` false off the pages that show it.
 struct MenuResolution {
     bool shown = false, capped = false;
     std::wstring max, current, asked;
@@ -291,7 +347,10 @@ MenuResolution menu_resolution(const SettingsMenu& menu);
 // (percent; negative: that much more).
 struct MenuStats {
     int centerPpd = 0;
+    int peripheryPpd = 0;  // the outer views' pixels per degree at the centre (QVFR; 0: unknown)
     int savedPercent = 0;
+    // Both eyes' pixels as rendered and at the native size (0: the native size unknown): the A/B table's (showcase.h).
+    double renderedPixels = 0, nativePixels = 0;
 };
 MenuStats menu_stats(const SettingsMenu& menu);
 

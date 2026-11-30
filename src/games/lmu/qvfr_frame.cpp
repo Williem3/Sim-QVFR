@@ -20,12 +20,16 @@
 #include "../../probe/d3d11_capture.h"
 #include "../../probe/frame_parts.h"
 #include "../../quad/eye_off.h"
+#include "../../dev_build.h"
+#include "../../quad/showcase.h"
 #include "../../sha256_file.h"
-#include "abi.h"
+#include "../qvfr_off.h"
+#include "car_light.h"
 #include "../../engine/dlss_math.h"
 #include "../../engine/dlss_views.h"
 #include "../../engine/ngx_dlss.h"
 #include "../../engine/nvapi_gpus.h"
+#include "fixation.h"
 #include "focus_math.h"
 #include "game.h"
 #include "mvr_pass.h"
@@ -55,6 +59,16 @@ double focusFractionY = 0;
 bool focusMaskOn = false;
 simqvfr::FocusArea focusMaskArea{};
 unsigned focusMaskMargin = 16;
+float focusVisible[4] = {0, 0, 1, 1};  // the part of the box the headset shows (qvfr_frame_set_focus_visible)
+// Road focus as last set (qvfr_frame_set_corridor; the player's [quad] focus_corridor with fixed foveation, and its
+// width), and as last logged.
+std::atomic<bool> corridorLive{simqvfr::kFocusCorridor.def != 0};
+std::atomic<int> corridorWidthLive{simqvfr::kFocusCorridorWidth.def};
+std::atomic<int> corridorHeightLive{simqvfr::kFocusCorridorHeight.def};  // tenths of a metre
+std::atomic<int> corridorBlendLive{simqvfr::kFocusCorridorBlend.def};    // tenths of a metre
+std::atomic<int> corridorSpreadLive{simqvfr::kFocusCorridorSpread.def};  // degrees either side
+std::atomic<bool> corridorShowLive{simqvfr::kFocusCorridorShow.def != 0};
+int corridorLogged = -1;
 float gazeTan[2][2] = {};
 bool gazeValid[2] = {};
 
@@ -81,18 +95,12 @@ int passesThisFrame = 0;
 int eyeOfPass[4] = {-1, -1, -1, -1};
 unsigned long long frames = 0;
 
-std::uintptr_t base() { return simqvfr::module_base(); }
-
 // ---- The game's facts on any build ----
-// QVFR reads five facts of the game: the size it was offered, its render scale (its main targets' size), whether its FSR
-// is on, each eye's projection and the eye a pass rendered. On a build abi.h's addresses are from (knownBuild) they are
-// read there, as since the start; on any other build (a game update, the studio's beta or alpha branches) they come from
-// what the layer sees instead (buildFree): the size it offered at xrEnumerateViewConfigurationViews, the scene target a
-// pass binds, FSR's compute writes into the eye's image, the FOV the game was handed at xrLocateViews, and the passes'
-// order. [experiment] lmu_build_free=1 takes them that way on a known build too (the check of this path). On a known
-// build both are taken and compared (check_facts), so a run says whether the layer's agree with the game's.
-bool knownBuild = false;
-bool buildFree = false;
+// QVFR needs five facts of the game: the size it was offered, its render scale (its main targets' size), whether its
+// FSR is on, each eye's projection and the eye a pass rendered. On every build they come from what the layer sees: the
+// size it offered at xrEnumerateViewConfigurationViews, the scene target a pass binds, FSR's compute writes into the
+// eye's image, the FOV the game was handed at xrLocateViews, and the passes' order. Nothing is read in the game's
+// memory; the exe's SHA-256 (game.h kBuilds) only says whether this is a build Sim-QVFR was tested on.
 std::atomic<std::uint32_t> offeredW{0}, offeredH{0};  // the stereo views' size the layer offered the game
 float gameFovTan[2][4] = {};  // the FOV the game was last handed (jitter included), tangents l r d u (under liveMutex)
 bool gameFovValid = false;
@@ -108,40 +116,6 @@ bool exe_known_build() {
         return simqvfr::games::supported_build(kGame, buildSha);
     }();
     return known;
-}
-
-// The comparison of the two sources on a known build (the log): each fact's checks and mismatches, the first of each
-// kind said with its values, a summary every 5400 checked frames (a minute at 90 Hz).
-struct FactCheck {
-    const char* name;
-    unsigned long long checks = 0, mismatches = 0;
-    int said = 0;
-};
-FactCheck factChecks[4] = {{"offered size"}, {"main targets' size"}, {"eye projection"}, {"FSR"}};
-unsigned long long factFrames = 0;
-
-void fact(int k, bool agree, const char* detail) {
-    FactCheck& c = factChecks[k];
-    ++c.checks;
-    if (agree)
-        return;
-    ++c.mismatches;
-    if (c.said < 3) {
-        ++c.said;
-        simqvfr::logf("lmu qvfr: frame %llu: build-free facts: the %s from the layer differs from the game's: %s%s", frames,
-                      c.name, detail, buildFree ? " (the layer's taken)" : " (the game's taken)");
-    }
-}
-
-void log_fact_checks(const char* when) {
-    if (!knownBuild || factFrames == 0)
-        return;
-    char text[256];
-    int n = 0;
-    for (const FactCheck& c : factChecks)
-        n += std::snprintf(text + n, sizeof(text) - n, "%s%s %llu of %llu", n ? ", " : "", c.name, c.checks - c.mismatches,
-                           c.checks);
-    simqvfr::logf("lmu qvfr: build-free facts %s: agree with the game's (%s)", when, text);
 }
 
 // The multi-view path's eye images, without calling the game's code: LMU's submit copies each eye's image into that eye's
@@ -181,14 +155,8 @@ ID3D11Texture2D* game_eye_image(int e) {
 
 // ---- Focus views ----
 
-// The projection slots' 4x4 (focus_math.h): the camera update copies its eye's two into the camera each pass.
-const float* game_slot(int eye, int kind) {
-    return reinterpret_cast<const float*>(base() + (kind ? kEyeProjectionFar : kEyeProjection) + eye * kEyeSlotStride +
-                                          kSlotMatrix);
-}
-
-// The same from the FOV the game was handed (any build): what the focus maths read of it (focus_math.h
-// projection_from_tangents). False before the first.
+// Eye `eye`'s projection from the FOV the game was handed: what the focus maths read of it (focus_math.h
+// projection_from_tangents; the game's own slots have these terms). False before the first.
 bool layer_slot(int eye, float (&out)[16]) {
     float t[4];
     {
@@ -200,14 +168,9 @@ bool layer_slot(int eye, float (&out)[16]) {
     return projection_from_tangents(t, out);
 }
 
-// Eye `eye`'s projection (kind 0; 1 its slot with a fixed far plane: the same tangents): the game's slot on a known
-// build, the layer's on any other (both compared on a known build: kind 0, check_facts). False: none yet.
-bool slot_matrix(int eye, int kind, float (&out)[16]) {
-    if (buildFree)
-        return layer_slot(eye, out);
-    std::memcpy(out, game_slot(eye, kind), sizeof(out));
-    return true;
-}
+// Eye `eye`'s projection (kind 0; 1 the game's slot with a fixed far plane: the same tangents, so the same terms).
+// False: none yet.
+bool slot_matrix(int eye, int /*kind*/, float (&out)[16]) { return layer_slot(eye, out); }
 
 FocusBox boxes[2];
 bool shapeLogged = false;
@@ -234,7 +197,7 @@ bool focus_matrices(int eye, float (&eyeM)[2][16], float (&focusM)[2][16], Focus
         }
     }
     for (int k = 0; k < 2; ++k)
-        if (!slot_matrix(eye, k, eyeM[k])) {  // a build-free run before the game was handed a FOV
+        if (!slot_matrix(eye, k, eyeM[k])) {  // before the game was handed a FOV
             for (int j = 0; j < 2; ++j)
                 box[j] = FocusBox{};
             return false;
@@ -379,42 +342,23 @@ unsigned passW[4] = {}, passH[4] = {};
 unsigned sceneW[4] = {}, sceneH[4] = {};
 double extentW[4] = {}, extentH[4] = {};
 bool liveLogged = false, stretchLogged = false;
-// The runtime's recommended size as the game took it (VR_Init): read in the game on a known build, else the size the
-// layer offered it (the same: the game takes what it is offered).
-void game_recommended(std::uint32_t (&out)[2]) {
-    const auto* rec = reinterpret_cast<const std::uint32_t*>(base() + kRecommendedSize);
-    out[0] = rec[0];
-    out[1] = rec[1];
-}
+// The runtime's recommended size as the game took it: the size the layer offered (the game takes what it is offered).
 void real_recommended(std::uint32_t (&out)[2]) {
-    if (buildFree) {
-        out[0] = offeredW.load(std::memory_order_relaxed);
-        out[1] = offeredH.load(std::memory_order_relaxed);
-        return;
-    }
-    game_recommended(out);
+    out[0] = offeredW.load(std::memory_order_relaxed);
+    out[1] = offeredH.load(std::memory_order_relaxed);
 }
 
-// The main targets' size: the recommended size at the game's own render scale, as cubeDX11_CreateVRMainTargets makes
-// them (build-free: the scene target the last pass began on, which is one of them); 0 x 0 before the game's scale is
-// known.
+// The main targets' size: the scene target the last pass began on (one of them: the recommended size at the game's
+// own render scale); 0 x 0 before the game's scale is known.
 void main_size(unsigned (&out)[2]) {
     out[0] = out[1] = 0;
     if (gameScale <= 0)
         return;
-    if (buildFree) {
-        mvr_scene_size(out[0], out[1]);
-        return;
-    }
-    std::uint32_t rec[2];
-    real_recommended(rec);
-    out[0] = scaled_size(rec[0], gameScale);
-    out[1] = scaled_size(rec[1], gameScale);
+    mvr_scene_size(out[0], out[1]);
 }
 
-// The game's render scale: read on a known build; build-free, from its main targets' size over the recommended size
-// (focus_math.h render_scale_from_sizes). 0: not known yet.
-float game_render_scale() { return *reinterpret_cast<const float*>(base() + kRenderScale); }
+// The game's render scale from its main targets' size over the recommended size (focus_math.h render_scale_from_sizes).
+// 0: not known yet.
 float layer_render_scale() {
     unsigned m[2];
     std::uint32_t rec[2] = {offeredW.load(std::memory_order_relaxed), offeredH.load(std::memory_order_relaxed)};
@@ -422,29 +366,15 @@ float layer_render_scale() {
 }
 
 // LMU's FSR 1 is on (its UpscaleMethod): each view's post-processing ends in FSR's upscale, not in the final blit.
-// Build-free: FSR's compute writes into an eye's image seen (qvfr_frame_frame_end note_fsr), a frame late.
-bool game_fsr_on() {
-    const auto* renderer = *reinterpret_cast<const std::uint8_t* const*>(base() + kRenderer);
-    if (!renderer)
-        return false;
-    const auto* fsr = *reinterpret_cast<const std::uint8_t* const*>(renderer + kRendererFsr);
-    return fsr && *reinterpret_cast<const int*>(fsr + kFsrMethod) != 0;
-}
-bool fsr_on() { return buildFree ? fsrSeen : game_fsr_on(); }
+// From FSR's compute writes into an eye's image seen (qvfr_frame_frame_end note_fsr), a frame late.
+bool fsr_on() { return fsrSeen; }
 
 // A frame end with both eye passes: whether FSR wrote an eye's image this frame; two frames in a row that say otherwise
-// change the build-free answer (one stray frame, a loading screen's, doesn't).
+// change the answer (one stray frame, a loading screen's, doesn't).
 void note_fsr(bool passes) {
     const bool written = mvr_fsr_written();
     if (!passes)
         return;
-    if (knownBuild) {
-        const bool game = game_fsr_on();
-        char detail[96];
-        std::snprintf(detail, sizeof(detail), "the layer saw FSR %s, the game's setting says %s", written ? "on" : "off",
-                      game ? "on" : "off");
-        fact(3, written == game, detail);
-    }
     if (written == fsrSeen) {
         fsrSeenFrames = 0;
         return;
@@ -453,46 +383,8 @@ void note_fsr(bool passes) {
         return;
     fsrSeenFrames = 0;
     fsrSeen = written;
-    if (buildFree)
-        simqvfr::logf("lmu qvfr: frame %llu: FSR %s (its compute writes into the eye's image %s): from the next frame",
-                      frames, written ? "on" : "off", written ? "seen" : "gone");
-}
-
-// Pass 0 on a known build: the layer's facts against the game's (the log; nothing changes with them).
-void check_facts() {
-    if (!knownBuild)
-        return;
-    ++factFrames;
-    std::uint32_t game[2], layer[2] = {offeredW.load(std::memory_order_relaxed), offeredH.load(std::memory_order_relaxed)};
-    game_recommended(game);
-    char detail[160];
-    std::snprintf(detail, sizeof(detail), "layer %ux%u, game %ux%u", layer[0], layer[1], game[0], game[1]);
-    fact(0, layer[0] == game[0] && layer[1] == game[1], detail);
-    unsigned scene[2];
-    const float scale = game_render_scale();
-    if (mvr_scene_size(scene[0], scene[1]) && scale > 0) {
-        const unsigned want[2] = {scaled_size(game[0], scale), scaled_size(game[1], scale)};
-        const float layerScale = render_scale_from_sizes(scene[0], scene[1], layer[0], layer[1]);
-        std::snprintf(detail, sizeof(detail), "scene target %ux%u (scale %.4f), the game's scale %.4f makes %ux%u", scene[0],
-                      scene[1], layerScale, scale, want[0], want[1]);
-        fact(1, scene[0] == want[0] && scene[1] == want[1] && layerScale == scale, detail);
-    }
-    for (int e = 0; e < 2; ++e) {
-        float mine[16];
-        if (!layer_slot(e, mine))
-            continue;
-        const float* theirs = game_slot(e, 0);
-        const int at[4] = {0, 5, 8, 9};
-        float worst = 0;
-        for (int i : at)
-            worst = (std::max)(worst, std::fabs(mine[i] - theirs[i]));
-        std::snprintf(detail, sizeof(detail),
-                      "eye %d: m0 %.5f/%.5f m5 %.5f/%.5f m8 %.5f/%.5f m9 %.5f/%.5f (layer/game; largest gap %.2g)", e,
-                      mine[0], theirs[0], mine[5], theirs[5], mine[8], theirs[8], mine[9], theirs[9], worst);
-        fact(2, worst < 1e-4f, detail);
-    }
-    if (factFrames % 5400 == 0)
-        log_fact_checks("so far");
+    simqvfr::logf("lmu qvfr: frame %llu: FSR %s (its compute writes into the eye's image %s): from the next frame",
+                  frames, written ? "on" : "off", written ? "seen" : "gone");
 }
 
 // Pass p's part of its eye target from what it rendered of the main targets (passW from sceneW), at most the target.
@@ -539,14 +431,48 @@ void eye_off_frame_begin() {
 }
 bool off_pass(int p) { return p < 2 && p == frameEyeOff; }
 
+// ---- The showcase's Stock ([quad] stock, quad/showcase.h; GameFeatures::showcase) ----
+// Taken at each frame's pass 0, as eye_off is: the eyes alone, as recovery's plain frames (no focus views, no twins,
+// no focus post or mask, the layer submits each eye's rendered part), but cut to the native eye at the game's own render
+// scale (the launch targets hold the room beside each eye), no Sim-QVFR DLSS (mvr_stock: nor its jitter, the frame
+// after) and no car tracking; no recovery tries meanwhile. The badge and the A/B table go by set_stock_active.
+bool stockFrame = false;
+bool stockLogged = false;
+void stock_frame_begin() {
+    const bool stock = simqvfr::stock_wanted() && cfg.trackerDrives && cfg.mvr;
+    if (stock != stockFrame || !stockLogged) {
+        if (stockLogged || stock)
+            simqvfr::logf("lmu qvfr: frame %llu: showcase: %s", frames,
+                          stock ? "Stock (the eyes at the native size at the game's render scale, no focus views, no "
+                                  "DLSS of Sim-QVFR's, no car tracking)"
+                                : "QVFR");
+        stockLogged = true;
+    }
+    if (stock && !stockFrame) {
+        // QVFR's own images let go while Stock shows (made again at the first frame back: the atlas at the frame end,
+        // the DLSS features at their passes): left alone, Windows pages them out for the native-size eyes and back in
+        // at the switch, a 5 s freeze on a 16 GB card at native-size targets (2026-11-17).
+        const double atlasMb = atlas ? 4.0 * 4 * viewW * viewH / (1024.0 * 1024.0) : 0;
+        if (atlas) {
+            atlas->Release();
+            atlas = nullptr;  // ensure_atlas makes it again (viewW/viewH kept: the passes' sizes go by them)
+        }
+        const int features = simqvfr::dlss_release_views();
+        simqvfr::logf("lmu qvfr: frame %llu: showcase: Stock: QVFR's own images let go (the atlas ~%.0f MB, %d DLSS "
+                      "feature%s), made again at the switch back",
+                      frames, atlasMb, features, features == 1 ? "" : "s");
+    }
+    stockFrame = stock;
+    mvr_stock(stock);
+    simqvfr::set_stock_active(stock);
+}
+
 // At a pass's start: the game's own scale (first seen, or changed by the game: its video settings) and the size the pass's
 // eye is cut to (the whole of the main targets while recovery shows the eyes alone).
 void qvfr_before_pass(int p) {
     if (p >= 4)
         return;
-    if (p == 0)
-        check_facts();
-    const float scale = buildFree ? layer_render_scale() : game_render_scale();
+    const float scale = layer_render_scale();
     if (scale > 0 && scale != gameScale) {
         if (gameScale > 0)
             simqvfr::logf("lmu qvfr: frame %llu: the game's render scale changed (%.3f -> %.3f): live scales from it",
@@ -558,7 +484,12 @@ void qvfr_before_pass(int p) {
     main_size(m);
     sceneW[p] = m[0] ? m[0] : 1u;
     sceneH[p] = m[1] ? m[1] : 1u;
-    if (gameScale > 0 && m[0] && m[1] && !plain_now()) {
+    if (gameScale > 0 && m[0] && m[1] && stockFrame) {  // the native eye at the game's scale (stock_frame_begin)
+        std::uint32_t rec[2];
+        real_recommended(rec);
+        sceneW[p] = scaled_size(static_cast<std::uint32_t>(std::lround(rec[0] / std::max(layerShare[0], 1.0))), gameScale);
+        sceneH[p] = scaled_size(static_cast<std::uint32_t>(std::lround(rec[1] / std::max(layerShare[1], 1.0))), gameScale);
+    } else if (gameScale > 0 && m[0] && m[1] && !plain_now()) {
         float share;
         {
             std::lock_guard guard(liveMutex);
@@ -590,7 +521,7 @@ void qvfr_before_pass(int p) {
 // The focus views stopped coming (mvr_recovery.h): the eyes at full resolution meanwhile, a try again after a wait. No
 // fallback for the session from it.
 MvrRecovery recovery;
-bool plain_now() { return cfg.trackerDrives && recovery.plain(); }
+bool plain_now() { return cfg.trackerDrives && (recovery.plain() || stockFrame); }
 int recoveryLogged = 0;
 unsigned long long eyesOnlyRun = 0;  // scene frames in a row without focus views (the overlay's badge)
 // A frame with eye passes but no four views: the part of each eye's image its pass rendered (the top-left, at the live
@@ -633,17 +564,19 @@ bool install_mvr(ID3D11Device* device) {
                        cfg.trackerDrives);
     // Other cars' motion: the player's where DLSS can run (as texture sharpening's), the diagnostics' as they say; their
     // hooks only when on (the tracking before the slots: they need it).
-    const bool cars = cfg.carTrack && (cfg.carForced || (simqvfr::ngx::built_in() &&
-                                                         simqvfr::nvapi::two_views_gpu() != nullptr && cfg.trackerDrives));
+    // Night car lighting: on any GPU the tracker drives (its slots need no DLSS).
+    const bool cars = cfg.carTrack && (cfg.carForced || (cfg.carLight && cfg.trackerDrives) ||
+                                       (simqvfr::ngx::built_in() && simqvfr::nvapi::two_views_gpu() != nullptr &&
+                                        cfg.trackerDrives));
     mvr_car_track(cars);
-    mvr_car_slots(cars ? cfg.carSlots : 0);
+    mvr_car_slots(cars ? cfg.carSlots : 0);  // (at least 1 with the lighting: its slots)
     mvr_car_slot_images(cars && cfg.carForced);  // a freeze each: never the player's
-    carsOn = cars && cfg.carSlots >= 2;  // the A/B measures what players get (DLSS taking the motion)
-    // FSR seen at the d3d11 level: build-free runs take it from there, a known build compares it with the game's setting.
+    mvr_car_light(cars && cfg.carLight);
+    carsOn = cars && (cfg.carSlots >= 2 || cfg.carLight);  // the A/B measures what players get (DLSS taking the motion)
+    // FSR seen at the d3d11 level (the only source of it).
     mvr_fsr_watch(cfg.trackerDrives);
-    // DLSS's camera from the per-draw buffer (view_pair.h): where it is the source (build-free), and where the cars'
-    // hooks are in anyway (a known build's comparison with the renderer's, at no cost).
-    mvr_view_track(cfg.trackerDrives && (buildFree || cars));
+    // DLSS's camera (and night car lighting's) from the per-draw buffer (view_pair.h), on every build.
+    mvr_view_track(cfg.trackerDrives);
     mvr_viewport_reads(cfg.viewportReads);  // the game's viewport reads answered with its own (lmu_viewport_reads)
     mvrInstalled = device && mvr_pass_install(device);
     if (!mvrInstalled) {
@@ -676,6 +609,11 @@ bool install_mvr(ID3D11Device* device) {
 }
 
 // Before eye pass p: its focus view's size, this frame's remap (frozen at pass 0) and the room check.
+// Night car lighting's comparison (dev builds' Ctrl+Alt+L; below, with the frame capture).
+void compare_frame_begin(simqvfr::CarLighting& light);
+void compare_views();
+void ab_frame_begin(simqvfr::CarLighting& light);
+
 void mvr_before_pass(int p) {
     if (!mvrInstalled)  // (the tracker's passes come only once its hooks are in: qvfr_frame_frame_end)
         return;
@@ -703,6 +641,17 @@ void mvr_before_pass(int p) {
                     mvr_frame_mode(backendSide);
                 }
             }
+            if (cfg.carLight) {  // night car lighting: its live settings (between frames)
+                simqvfr::CarLighting light = simqvfr::car_lighting();
+                ab_frame_begin(light);       // dev builds' Ctrl+Alt+N: each switch off in turn, costs paired
+                compare_frame_begin(light);  // dev builds' Ctrl+Alt+L: off, then on, whatever the menu says
+                mvr_car_light_frame(light);
+                if (light.on != carLightLogged || !carLightSaid) {
+                    carLightSaid = true;
+                    carLightLogged = light.on;
+                    simqvfr::logf("lmu qvfr: game lighting enhancement %s", simqvfr::car_lighting_log(light).c_str());
+                }
+            }
             if (car_ab_on()) {  // the other cars' motion this frame or not (between frames)
                 if (!carAbLogged) {
                     carAbLogged = true;
@@ -714,7 +663,10 @@ void mvr_before_pass(int p) {
                 mvr_car_active(carSide == 0);
                 mvr_frame_mode(carSide);
             } else if (carsOn) {  // DLSS or the cars' motion turned off while the game runs: no tracking for nothing
-                const bool pause = !carsWanted.load(std::memory_order_relaxed);
+                // (night car lighting on keeps them: it reads the slots)
+                const bool pause = (!carsWanted.load(std::memory_order_relaxed) &&
+                                    !(cfg.carLight && simqvfr::car_lighting().on)) ||
+                                   stockFrame;  // (Stock: none)
                 if (pause != carsPaused) {
                     carsPaused = pause;
                     mvr_car_active(!pause);
@@ -734,9 +686,62 @@ void mvr_before_pass(int p) {
                 mvr_mask_ab_drop(maskSide == 1);
                 mvr_frame_mode(maskSide);
             }
+            // Road focus: the player's switches, unless the [experiment] keys say otherwise (on, an A/B, show mode).
+            const bool roadOn = cfg.corridorOn || corridorLive.load(std::memory_order_relaxed);
+            const float roadHalfM = cfg.corridorHalfM > 0
+                                        ? cfg.corridorHalfM
+                                        : static_cast<float>(corridorWidthLive.load(std::memory_order_relaxed));
+            const float roadTallM = cfg.corridorTallM > 0
+                                        ? cfg.corridorTallM
+                                        : corridorHeightLive.load(std::memory_order_relaxed) / 10.0f;
+            if (const int said = (roadOn ? 1 : 0) | (static_cast<int>(roadHalfM * 10) << 1) |
+                                 (static_cast<int>(roadTallM * 10) << 12);
+                said != corridorLogged) {
+                corridorLogged = said;
+                simqvfr::logf("lmu qvfr: road focus %s, %.1f m either side of the road, %.1f m above it (off with eye "
+                              "tracking)",
+                              roadOn ? "on" : "off", roadHalfM, roadTallM);
+            }
+            // The car kept sharp (the cockpit, mirrors and displays you glance at): out to the corridor's start.
+            mvr_corridor_car(cfg.corridorCarCm >= 0 ? cfg.corridorCarCm / 100.0f : cfg.corridorStartM);
+            // Bends stay inside: the player's Road widening, unless lmu_corridor_spread_deg says otherwise.
+            mvr_corridor_spread(static_cast<float>(cfg.corridorSpreadDeg >= 0
+                                                       ? cfg.corridorSpreadDeg
+                                                       : corridorSpreadLive.load(std::memory_order_relaxed)));
+            // The edges' blend: the player's Road edge blend (near), its growth with distance in proportion (3% of the
+            // distance a metre of blend), so one slider softens near and far edges alike.
+            const float roadBlendM = cfg.corridorFeatherM >= 0
+                                         ? cfg.corridorFeatherM
+                                         : corridorBlendLive.load(std::memory_order_relaxed) / 10.0f;
+            mvr_corridor_feather_growth(static_cast<float>(cfg.corridorFeatherGrowthPct) * roadBlendM);  // far edges soft
+            mvr_corridor_drop(static_cast<float>(cfg.corridorDropPct));  // the road and cars beyond a dip kept
+            mvr_corridor_coverage(corridorShowLive.load(std::memory_order_relaxed));  // Show Road focus area
+            mvr_corridor_band(cfg.corridorBandPct > 0 ? cfg.corridorBandPct : 0, cfg.corridorBandPadPct);  // experiment
+            if (cfg.corridorShow && cfg.corridorAb <= 0)  // show mode alone: tinted, never masked
+                mvr_corridor(true, true, roadHalfM, roadTallM, cfg.corridorStartM, cfg.corridorFarM,
+                             cfg.corridorEyeHeightM, true, cfg.corridorSlopeDeg, cfg.corridorCentreM, roadBlendM);
+            else if (cfg.corridorAb <= 0)  // on every frame (masked, the periphery composed in), or off
+                mvr_corridor(roadOn, false, roadHalfM, roadTallM, cfg.corridorStartM, cfg.corridorFarM,
+                             cfg.corridorEyeHeightM, false, cfg.corridorSlopeDeg, cfg.corridorCentreM, roadBlendM);
+            if (cfg.corridorAb > 0) {  // the focus corridor this frame or not (between frames)
+                if (!corridorAbLogged) {
+                    corridorAbLogged = true;
+                    simqvfr::logf("lmu mvr: corridor A/B: %d frames with the focus views kept to the corridor, then %d "
+                                  "with the corridor off entirely (no depth copy, no road pass), in turn (lmu_corridor_ab; "
+                                  "GPU per pass by side below)",
+                                  cfg.corridorAb, cfg.corridorAb);
+                }
+                corridorSide = static_cast<int>((sceneFrames / static_cast<unsigned long long>(cfg.corridorAb)) % 2);
+                mvr_corridor(true, corridorSide == 1, roadHalfM, roadTallM, cfg.corridorStartM,
+                             cfg.corridorFarM, cfg.corridorEyeHeightM, cfg.corridorShow, cfg.corridorSlopeDeg,
+                             cfg.corridorCentreM, roadBlendM);
+                mvr_frame_mode(corridorSide);
+            }
             {  // the focus mask as last set (live)
                 std::lock_guard guard(liveMutex);
-                mvr_focus_mask(focusMaskOn, focusMaskArea, focusMaskMargin);
+                simqvfr::FocusArea area = focusMaskArea;
+                std::copy(std::begin(focusVisible), std::end(focusVisible), area.visible);
+                mvr_focus_mask(focusMaskOn, area, focusMaskMargin);
             }
         }
         freeze_focus();
@@ -745,7 +750,7 @@ void mvr_before_pass(int p) {
     bool draw = false;
     if (off_pass(p)) {
         // The eye that's off: no focus view (nothing of it is shown).
-    } else if (p < 2 && frozen[p] && gameScale > 0 && !recovery.plain()) {  // (plain: no focus view asked for)
+    } else if (p < 2 && frozen[p] && gameScale > 0 && !plain_now()) {  // (plain, Stock: no focus view asked for)
         const ClipRemap& r = frozenRemap[p];
         v.eye = p;
         v.remap[0] = static_cast<float>(r.a);
@@ -965,6 +970,7 @@ void pass_begin(int p) {
         atlasReady = menuReady = false;  // a new frame: its own four views, or none
         frameFinalsOk = false;
         eye_off_frame_begin();
+        stock_frame_begin();
     }
     unsigned long long hook0 = thread_cycles();
     qvfr_before_pass(p);  // live resolution: the size this pass renders at
@@ -975,7 +981,7 @@ void pass_begin(int p) {
             ++offEyePasses;
             mvr_size_cut(true, m[0], m[1], std::min(kOffEyeSize, m[0]), std::min(kOffEyeSize, m[1]));
         } else {
-            mvr_size_cut(!plain_now(), m[0], m[1], sceneW[p], sceneH[p]);
+            mvr_size_cut(!plain_now() || stockFrame, m[0], m[1], sceneW[p], sceneH[p]);  // Stock: the native eye
         }
         mvr_before_pass(p);
     }
@@ -999,12 +1005,8 @@ void pass_end(int p) {
             ab.cpu[ab_side()][p] += static_cast<double>(cpu1 - cpu0);
     }
     if (p < 4) {
-        // The eye the game rendered: its view params' on a known build; build-free, the passes' order (left first, as
-        // the game's eye loop runs them).
-        void* renderer = buildFree ? nullptr : *reinterpret_cast<void**>(base() + kRenderer);
-        eyeOfPass[p] = buildFree ? p
-                       : renderer ? *reinterpret_cast<const int*>(static_cast<const std::uint8_t*>(renderer) + kRendererViewEye)
-                                  : -1;
+        // The eye the game rendered: the passes' order (left first, as the game's eye loop runs them).
+        eyeOfPass[p] = p;
         if (p < 2 && eyeOfPass[p] != p) {
             ++trackedEyeMismatches;
             if (trackedEyeLogged < 5) {
@@ -1021,6 +1023,256 @@ void pass_end(int p) {
 
 const char* tag() { return "lmu qvfr"; }
 
+// ---- Night car lighting's comparison (dev builds: Ctrl+Alt+L) ----
+// The same view with the relight and without, for before/after images: the frame's four views with it on copied on
+// the GPU (at once when it was on already: settled; else after kCompareSettle frames on), then kCompareSettle frames
+// with it off (DLSS's history lets go of the lit cars in a few frames: it clamps to what the frame shows) and that
+// frame's views copied; both read back and saved (eye 0 and focus view 0: before, after and a labelled side by side)
+// into the captures folder. The copies are kCompareSettle frames apart (~65 ms): hold the head still. Run 1 of it
+// (24 frames each way, ~270 ms apart) caught the head turning. The focus view follows the gaze: its pair is left out
+// when the focus box moved between the two copies.
+constexpr int kCompareSettle = 6;
+int compareState = 0;  // 0 idle; 1 settling on (it was off); 2 the "after" this frame; 3 off, the "before" to come
+int compareFrames = 0;
+bool compareKeyHeld = false;
+ID3D11Texture2D* compareCopies[2] = {};  // the atlas off [0] and on [1] (held)
+unsigned compareW[2][4] = {}, compareH[2][4] = {};
+std::uint64_t compareFrame[2] = {};
+double compareBox[2][4] = {};  // focus box 0 at each copy (normalised in its eye)
+unsigned long long carLightOnFrames = 0;  // frames in a row the relight has been on (settled from kCompareSettle)
+
+void compare_poll() {
+    if constexpr (simqvfr::kDevBuild) {  // a diagnostic hotkey: never in a player's build (dev_build.h)
+        const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
+                          (GetAsyncKeyState('L') & 0x8000);
+        if (down && !compareKeyHeld && compareState == 0 && cfg.carLight) {
+            const bool settled = carLightOnFrames >= kCompareSettle;
+            compareState = settled ? 2 : 1;  // on and settled: this frame's views are the "after"
+            compareFrames = 0;
+            simqvfr::logf("lmu car light: Ctrl+Alt+L: comparison: with the relight%s, then %d frames without (hold still)",
+                          settled ? " (this frame)" : "", kCompareSettle);
+        }
+        compareKeyHeld = down;
+    }
+}
+
+// ---- Night car lighting's automatic A/B (dev builds: Ctrl+Alt+N) ----
+// Each switch that's on, turned off for a second in turn between seconds of the menu's settings (CarLightAb), while
+// the player drives: the switch's cost from the blocks either side, logged every 4 rounds and at the end (Ctrl+Alt+N
+// again, or ~5 minutes). The switches flip on screen as it goes: what changes each second is that switch.
+CarLightAb carAb;
+bool abKeyHeld = false;
+unsigned abRoundsLogged = 0;
+int abKindLogged = -2;
+
+void ab_report(const char* when) {
+    simqvfr::logf("lmu car light A/B: %s, %u rounds (%u frames); each switch's cost is your settings minus it off:",
+                  when, carAb.rounds(), carAb.frames());
+    for (const std::string& line : carAb.report())
+        simqvfr::logf("lmu car light A/B:   %s", line.c_str());
+}
+
+void ab_frame_begin(simqvfr::CarLighting& light) {
+    if constexpr (simqvfr::kDevBuild) {  // a diagnostic hotkey: never in a player's build (dev_build.h)
+        const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
+                          (GetAsyncKeyState('N') & 0x8000);
+        if (down && !abKeyHeld) {
+            if (carAb.active()) {
+                carAb.stop();
+                ab_report("stopped (Ctrl+Alt+N)");
+            } else if (carAb.start(light)) {
+                abRoundsLogged = 0;
+                abKindLogged = -2;
+                std::string names;
+                for (int v = 0; v < carAb.variants(); ++v)
+                    names += std::string(v ? ", " : "") + carAb.variant_name(v);
+                simqvfr::logf("lmu car light A/B: Ctrl+Alt+N: started: %u frames of your settings, then %u with one "
+                              "off, in turn: %s (%s); Ctrl+Alt+N again stops it, else it stops after %u frames",
+                              CarLightAb::kFrames, CarLightAb::kFrames, names.c_str(),
+                              simqvfr::car_lighting_log(light).c_str(), CarLightAb::kMaxFrames);
+            } else {
+                simqvfr::log_line("lmu car light A/B: Ctrl+Alt+N: nothing to vary (night car lighting or every switch "
+                                  "off)");
+            }
+        }
+        abKeyHeld = down;
+        // Ctrl+Alt+K: the debug view (car_light.h car_light_set_debug_view).
+        static bool debugKeyHeld = false;
+        const bool debugDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
+                               (GetAsyncKeyState('K') & 0x8000);
+        if (debugDown && !debugKeyHeld) {
+            car_light_set_debug_view(!car_light_debug_view());
+            simqvfr::logf("lmu car light: Ctrl+Alt+K: the debug view %s (red: lacquer, green: floodlights, blue: the "
+                          "game's normal, white: headlights; the rest dimmed)",
+                          car_light_debug_view() ? "on" : "off");
+        }
+        debugKeyHeld = debugDown;
+        // Ctrl+Alt+J: the reflections' check against the other eye (car_light.h car_light_set_both_eyes).
+        static bool bothKeyHeld = false;
+        const bool bothDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
+                              (GetAsyncKeyState('J') & 0x8000);
+        if (bothDown && !bothKeyHeld) {
+            car_light_set_both_eyes(!car_light_both_eyes());
+            simqvfr::logf("lmu car light: Ctrl+Alt+J: lacquer reflections %s",
+                          car_light_both_eyes() ? "only where both eyes see the reflected point"
+                                                : "as each eye finds them (no check against the other eye)");
+        }
+        bothKeyHeld = bothDown;
+        if (!carAb.active()) {
+            mvr_car_light_block(0);
+            car_light_ab_both_eyes_off(false);
+            return;
+        }
+        unsigned ended = 0;
+        const unsigned serial = carAb.frame(light, ended);
+        if (ended) {
+            CarLightBlock b;
+            if (mvr_car_light_block_cost(ended, b))
+                carAb.add(b);
+        }
+        mvr_car_light_block(serial);
+        car_light_ab_both_eyes_off(carAb.both_eyes_off_now());
+        if (carAb.kind() != abKindLogged && carAb.rounds() == 0) {  // the first round: what each second is
+            abKindLogged = carAb.kind();
+            simqvfr::logf("lmu car light A/B: frame %llu: %s%s", static_cast<unsigned long long>(frames),
+                          carAb.kind() < 0 ? "" : "off: ", carAb.variant_name(carAb.kind()));
+        }
+        if (!carAb.active()) {
+            mvr_car_light_block(0);
+            ab_report("done");
+        } else if (carAb.rounds() != abRoundsLogged && carAb.rounds() % 4 == 0) {
+            abRoundsLogged = carAb.rounds();
+            ab_report("so far");
+        }
+    }
+}
+
+// Before pass 0: the frame's relight as the comparison wants it.
+void compare_frame_begin(simqvfr::CarLighting& light) {
+    compare_poll();
+    if (compareState != 0)
+        carAb.taint();
+    if (compareState == 1 || compareState == 2)
+        light.on = true;
+    else if (compareState == 3)
+        light.on = false;
+    carLightOnFrames = light.on ? carLightOnFrames + 1 : 0;
+}
+
+bool compare_copy(int side) {
+    if (!atlas)
+        return false;
+    D3D11_TEXTURE2D_DESC d{};
+    atlas->GetDesc(&d);
+    ID3D11Texture2D*& copy = compareCopies[side];
+    if (copy) {
+        D3D11_TEXTURE2D_DESC c{};
+        copy->GetDesc(&c);
+        if (c.Width != d.Width || c.Height != d.Height || c.Format != d.Format) {
+            copy->Release();
+            copy = nullptr;
+        }
+    }
+    ID3D11Device* device = nullptr;
+    atlas->GetDevice(&device);
+    if (!device)
+        return false;
+    if (!copy) {
+        D3D11_TEXTURE2D_DESC c = d;
+        c.Usage = D3D11_USAGE_DEFAULT;
+        c.BindFlags = 0;
+        c.CPUAccessFlags = 0;
+        c.MiscFlags = 0;
+        if (FAILED(device->CreateTexture2D(&c, nullptr, &copy))) {
+            copy = nullptr;
+            device->Release();
+            return false;
+        }
+    }
+    ID3D11DeviceContext* context = nullptr;
+    device->GetImmediateContext(&context);
+    context->CopyResource(copy, atlas);
+    context->Release();
+    device->Release();
+    for (int v = 0; v < 4; ++v) {
+        compareW[side][v] = std::clamp(passW[v], 1u, viewW);
+        compareH[side][v] = std::clamp(passH[v], 1u, viewH);
+    }
+    compareFrame[side] = frames;
+    std::memcpy(compareBox[side], boxes[0].rect, sizeof(compareBox[side]));
+    return true;
+}
+
+// One view of a read-back atlas (BGRA, aw wide), its top-left w x h.
+std::vector<std::uint8_t> compare_view(const std::vector<std::uint8_t>& px, unsigned aw, int v, unsigned w, unsigned h) {
+    const unsigned x0 = (v % 2) * viewW, y0 = (v / 2) * viewH;
+    std::vector<std::uint8_t> out(static_cast<std::size_t>(w) * h * 4);
+    for (unsigned y = 0; y < h; ++y)
+        std::memcpy(out.data() + static_cast<std::size_t>(y) * w * 4,
+                    px.data() + (static_cast<std::size_t>(y0 + y) * aw + x0) * 4, static_cast<std::size_t>(w) * 4);
+    return out;
+}
+
+void compare_save() {
+    std::vector<std::uint8_t> px[2];
+    unsigned w[2] = {}, h[2] = {};
+    for (int s = 0; s < 2; ++s)
+        if (!simqvfr::d3d11_read_bgra8(compareCopies[s], px[s], w[s], h[s])) {
+            simqvfr::log_line("lmu car light: comparison: the views couldn't be read back (not 8-bit?)");
+            return;
+        }
+    const std::wstring dir = simqvfr::captures_directory();
+    const struct {
+        int view;
+        const wchar_t* name;
+    } shots[2] = {{0, L"eye0"}, {2, L"focus0"}};
+    double boxMoved = 0;
+    for (int k = 0; k < 4; ++k)
+        boxMoved = (std::max)(boxMoved, std::fabs(compareBox[0][k] - compareBox[1][k]));
+    for (const auto& shot : shots) {
+        if (shot.view == 2 && boxMoved > 0.002) {  // the gaze moved the focus box: not the same view
+            simqvfr::logf("lmu car light: comparison %llu: the focus box moved %.1f%% of the eye between the two (the "
+                          "gaze): focus view not saved, the eye's only",
+                          compareFrame[0], boxMoved * 100);
+            continue;
+        }
+        // Both at the smaller of the two sizes (live resolution may differ between them).
+        const unsigned cw = (std::min)(compareW[0][shot.view], compareW[1][shot.view]);
+        const unsigned ch = (std::min)(compareH[0][shot.view], compareH[1][shot.view]);
+        const std::vector<std::uint8_t> before = compare_view(px[0], w[0], shot.view, cw, ch);
+        const std::vector<std::uint8_t> after = compare_view(px[1], w[1], shot.view, cw, ch);
+        wchar_t name[96];
+        swprintf_s(name, L"lmu-car-light-frame%llu-%ls-before.png", compareFrame[0], shot.name);
+        simqvfr::write_png_bgra((std::filesystem::path(dir) / name).wstring(), before, cw, ch);
+        swprintf_s(name, L"lmu-car-light-frame%llu-%ls-after.png", compareFrame[0], shot.name);
+        simqvfr::write_png_bgra((std::filesystem::path(dir) / name).wstring(), after, cw, ch);
+        swprintf_s(name, L"lmu-car-light-frame%llu-%ls-compare.png", compareFrame[0], shot.name);
+        const std::wstring path = (std::filesystem::path(dir) / name).wstring();
+        const bool ok = car_light_side_by_side(path, before, after, cw, ch, L"Before: LMU night lighting",
+                                               L"After: Sim-QVFR night car lighting");
+        simqvfr::logf("lmu car light: comparison %ls %ls (frames %llu off, %llu on)", ok ? L"saved:" : L"NOT saved:",
+                      path.c_str(), compareFrame[0], compareFrame[1]);
+    }
+}
+
+// After the frame's views are in the atlas: the comparison's copies ("after" first, then "before"), then its save.
+void compare_views() {
+    if (compareState == 0)
+        return;
+    if (compareState == 1 && ++compareFrames < kCompareSettle)  // it was off: on until settled
+        return;
+    if (compareState == 1 || compareState == 2) {  // this frame, on and settled: the "after"
+        compareState = compare_copy(1) ? 3 : 0;
+        compareFrames = 0;
+        return;
+    }
+    if (++compareFrames < kCompareSettle)  // off: the kCompareSettle-th such frame is the "before"
+        return;
+    if (compare_copy(0))
+        compare_save();
+    compareState = 0;
+}
+
 // ---- QVFR: the four views at the frame capture hotkey ----
 // [experiment] d3d11_capture_hotkey=1: each press saves the swapchains' images (probe/d3d11_capture.h); the next composed
 // frame's four views are saved too, each as far as it rendered, and the log gives each focus view's box in its eye:
@@ -1034,7 +1286,7 @@ void capture_views() {
         return;
     std::vector<std::uint8_t> px;
     unsigned w = 0, h = 0;
-    if (!simqvfr::d3d11_read_bgra8(atlas, px, w, h) || w < 2 * viewW || h < 2 * viewH) {
+    if (!atlas || !simqvfr::d3d11_read_bgra8(atlas, px, w, h) || w < 2 * viewW || h < 2 * viewH) {
         simqvfr::logf("lmu qvfr: frame capture: frame %llu's views couldn't be read back", frames);
         return;
     }
@@ -1107,6 +1359,8 @@ void stop_multi_view(const char* why) {
     simqvfr::logf("lmu mvr: frame %llu: multi-view rendering stopped (%s): the eyes alone at full resolution, without "
                   "focus views, for the rest of the session",
                   frames, why);
+    // The eyes alone for the rest of the session: as without Sim-QVFR, and the headset says so (games/qvfr_off.h).
+    simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::Rendering, why);
 }
 
 bool qvfr_frame_start(const QvfrFrameRun& run) {
@@ -1118,23 +1372,16 @@ bool qvfr_frame_start(const QvfrFrameRun& run) {
     layerShare[0] = run.layerWidth;
     layerShare[1] = run.layerHeight;
     qvfr_frame_set_box(run.fraction, run.fractionY);
-    // Any build: on one abi.h's addresses are from the game's facts are read there (and compared with the layer's), on
-    // any other they come from what the layer sees (buildFree, above).
-    knownBuild = exe_known_build();
-    buildFree = !knownBuild || run.buildFree;
-    if (!knownBuild)
+    // Any build: the game's facts from what the layer sees (above); the exe's hash only says if it is a tested build.
+    if (!exe_known_build())
         simqvfr::logf("%s: a game build Sim-QVFR wasn't made for (sha256 %s): the eye size, render scale, FSR and eye "
                       "projections from what OpenXR and Direct3D show, DLSS's camera from the draws' constant buffers, "
                       "nothing read in the game",
                       tag(), buildSha.c_str());
-    else if (buildFree)
-        simqvfr::logf("%s: lmu_build_free=1: the game's facts from what OpenXR and Direct3D show, as on a build Sim-QVFR "
-                      "wasn't made for (compared with the game's in the log)",
-                      tag());
     else
-        simqvfr::logf("%s: a build Sim-QVFR was made for: the game's facts read in it, compared with what OpenXR and "
-                      "Direct3D show (the log's build-free lines)",
-                      tag());
+        simqvfr::logf("%s: a build Sim-QVFR was tested on (sha256 %s): the game's facts from what OpenXR and "
+                      "Direct3D show, DLSS's camera from the draws' constant buffers, nothing read in the game",
+                      tag(), buildSha.c_str());
     // The game's own two eye passes, found at the d3d11 level, and the lens mask and the VR UI from their d3d11 draws:
     // no game code hooked.
     const bool driven = cfg.trackerDrives;
@@ -1189,6 +1436,8 @@ void qvfr_frame_frame_end() {
         simqvfr::FramePartTimer part(simqvfr::FramePart::dlssEnd);
         simqvfr::dlss_frame_end(frames);
     }
+    if (!offThread)
+        fixation_frame_end();  // the convergence's depth read, back
     if (cfg.mvr) {
         if (!offThread) {  // (skipped: the next frame end on the render thread ends the tracker's frame)
             simqvfr::FramePartTimer part(simqvfr::FramePart::mvrEnd);
@@ -1211,11 +1460,14 @@ void qvfr_frame_frame_end() {
         // FSR on: each eye's post-processing ends in FSR's upscale (compute) instead of the final blit; the focus
         // composite goes beside the eye before it, so FSR carries it into the eye's image (mvr_fsr).
         if (!offThread)
-            note_fsr(passes >= 2);  // build-free: FSR as this frame's compute writes showed it
+            note_fsr(passes >= 2);  // FSR as this frame's compute writes showed it
         mvr_fsr(fsr_on(), eyeImage[0], eyeImage[1]);
         const char* why = mvr_broken()           ? "the driver refused NVIDIA's multi-view rendering (and instancing "
                                                    "couldn't take over)"
                                                  : nullptr;
+        // [experiment] qvfr_off_test=N (development builds): the same stop N seconds into the session's frames.
+        if (!why && simqvfr::games::qvfr_off_test_due())
+            why = "forced by [experiment] qvfr_off_test";
         if (cfg.loseAt > 0 && cfg.focusReplay && !why) {  // the recovery's test: the focus post off for a while
             const unsigned long long from = static_cast<unsigned long long>(cfg.loseAt);
             const bool lose = sceneFrames >= from && sceneFrames < from + 1800;
@@ -1237,7 +1489,8 @@ void qvfr_frame_frame_end() {
             if (recovery.plain() && passes >= 2 && !mvr_shape_ready() && frames % 900 == 0)
                 simqvfr::logf("lmu mvr: frame %llu: the eyes alone, no try: eye 0's pass has %s, eye 1's %s", frames,
                               mvr_shape_missing(0), mvr_shape_missing(1));
-            switch (recovery.frame(passes, frameFinalsOk, now_ms(), mvr_shape_ready())) {
+            // Stock: no focus views asked for, so none missing; recovery neither goes plain nor tries meanwhile.
+            switch (stockFrame ? MvrRecovery::Event::none : recovery.frame(passes, frameFinalsOk, now_ms(), mvr_shape_ready())) {
             case MvrRecovery::Event::wentPlain:
                 if (recovery.timesPlain == 1 && twoPassFrames)
                     log_multi_view_summary();  // what the focus views didn't get past, once
@@ -1273,6 +1526,8 @@ void qvfr_frame_frame_end() {
         // The backend's name only while focus views are being made: scene frames without them (plain, or no eye pass
         // found at all, by the frame's draw count) say so.
         const bool scene = passes >= 1 || mvr_track_stats().lastFrameDraws >= 1000;
+        if (passes >= 1)  // eye passes tracked: the track drawn (quad/showcase.h)
+            simqvfr::note_scene_frame();
         if (scene)
             eyesOnlyRun = frameFinalsOk ? 0 : eyesOnlyRun + 1;
         way = recovery.plain() || eyesOnlyRun >= MvrRecovery::kNoFinalsFrames ? QvfrMultiView::eyesOnly
@@ -1339,7 +1594,7 @@ void qvfr_frame_frame_end() {
                               frames, gaze[0][0], gaze[0][1], valid[0] ? "" : " (not valid)", gaze[1][0], gaze[1][1],
                               valid[1] ? "" : " (not valid)", centre(frozenBox[0], 0), centre(frozenBox[0], 1),
                               centre(frozenBox[1], 0), centre(frozenBox[1], 1),
-                              buildFree ? "build-free" : "the game's facts");
+                              "build-free");
             }
             std::uint32_t rec[2];
             real_recommended(rec);
@@ -1426,6 +1681,20 @@ void qvfr_frame_set_focus_mask(bool on, const simqvfr::FocusArea& area, unsigned
     focusMaskOn = on;
     focusMaskArea = area;
     focusMaskMargin = marginTexels;
+}
+
+void qvfr_frame_set_corridor(bool on, int widthM, int heightDm, int spreadDeg, int blendDm, bool show) {
+    corridorSpreadLive.store(simqvfr::kFocusCorridorSpread.clamp(spreadDeg), std::memory_order_relaxed);
+    corridorBlendLive.store(simqvfr::kFocusCorridorBlend.clamp(blendDm), std::memory_order_relaxed);
+    corridorShowLive.store(show, std::memory_order_relaxed);
+    corridorHeightLive.store(simqvfr::kFocusCorridorHeight.clamp(heightDm), std::memory_order_relaxed);
+    corridorLive.store(on, std::memory_order_relaxed);
+    corridorWidthLive.store(simqvfr::kFocusCorridorWidth.clamp(widthM), std::memory_order_relaxed);
+}
+
+void qvfr_frame_set_focus_visible(const float (&visible)[4]) {
+    std::lock_guard guard(liveMutex);
+    std::copy(std::begin(visible), std::end(visible), focusVisible);
 }
 
 simqvfr::games::QvfrMultiView qvfr_frame_multi_view() {
@@ -1520,6 +1789,7 @@ ID3D11Texture2D* qvfr_frame_atlas(ID3D11Texture2D* const (&eyes)[2], float (&uv)
                       passH[0], passW[2], passH[2], viewW, viewH, live ? " (live resolution)" : " (the launch size)");
     }
     capture_views();
+    compare_views();
     return atlas;
 }
 
@@ -1540,8 +1810,6 @@ void qvfr_frame_note_views(const XrView* views, uint32_t count) {
     maskStale.store(stale, std::memory_order_relaxed);
 }
 
-bool qvfr_frame_known_build() { return exe_known_build(); }
-bool qvfr_frame_build_free() { return buildFree; }
 bool qvfr_frame_eye_projection(int eye, float (&out)[16]) { return eye >= 0 && eye < 2 && layer_slot(eye, out); }
 
 void qvfr_frame_offered(std::uint32_t width, std::uint32_t height) {
@@ -1551,7 +1819,7 @@ void qvfr_frame_offered(std::uint32_t width, std::uint32_t height) {
     offeredH.store(height, std::memory_order_relaxed);
     if (changed)
         simqvfr::logf("lmu qvfr: the game offered %ux%u per eye (the eye targets' size%s)", width, height,
-                      buildFree ? "; this run's, nothing read in the game" : "");
+                      "; this run's, nothing read in the game");
 }
 
 void qvfr_frame_game_views(const XrView* views, uint32_t count) {
@@ -1579,7 +1847,8 @@ void qvfr_frame_mask_taken(uint32_t viewIndex) {
 }
 
 void qvfr_frame_set_live_scales(double outer, double focus) {
-    const float o = static_cast<float>(std::clamp(outer, 0.1, 1.0)), f = static_cast<float>(std::clamp(focus, 0.1, 1.0));
+    // The eye as the layout asks (focus_math.h live_outer_share: a 10% floor overflowed the target beside a wide focus).
+    const float o = static_cast<float>(live_outer_share(outer)), f = static_cast<float>(std::clamp(focus, 0.1, 1.0));
     std::lock_guard guard(liveMutex);
     if (o == liveScale[0] && f == liveScale[1])
         return;

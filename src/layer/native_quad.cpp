@@ -72,6 +72,11 @@ void note_regions(XrTime time, const XrView (&four)[kQuadViews]) {
         wchar_t value[32];
         std::swprintf(value, std::size(value), L"%.0fx%.0f", share[0][0] * 100, share[0][1] * 100);
         runtime_info(L"quad_runtime_focus", value);
+        nativeQuad.regionShareX = share[0][0];
+        nativeQuad.regionShareY = share[0][1];
+        native_quad_focus_visible();  // the box past the region: never shown, the game's mask skips it
+        // A Road focus preset set before the region was known: capped to it now (the headset menu's rounding).
+        road_focus_region_known(static_cast<int>(share[0][0] * 100), static_cast<int>(share[0][1] * 100));
     }
 }
 
@@ -340,6 +345,19 @@ QuadOffer extension_offered(PFN_xrGetInstanceProcAddr gipa, bool runtimeBelow, c
         if (std::strcmp(p.extensionName, name) == 0)
             return QuadOffer::Yes;
     return QuadOffer::No;
+}
+
+void native_quad_focus_visible() {
+    float visible[4] = {0, 0, 1, 1};
+    const float rx = nativeQuad.regionShareX, ry = nativeQuad.regionShareY;
+    // Fixed foveation: the box centred in the runtime's region (eye tracked, both move: not known here, all of it kept).
+    if (nativeQuad.active && !experiment.gaze) {
+        // The box as a share of the runtime's whole eye, as the region is (box_x / box_y are of the cropped eye).
+        const FovCrop crop = experiment.crop();
+        focus_visible_in_region(experiment.box_x() * crop.kept_width(), experiment.box_y() * crop.kept_height(), rx, ry,
+                                visible);
+    }
+    game->qvfr_set_focus_visible(visible);
 }
 
 void native_quad_install(XrInstance instance, PFN_xrGetInstanceProcAddr gipa) {

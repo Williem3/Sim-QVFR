@@ -17,7 +17,7 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
-#include "games/ace/stereo_flag.h"
+#include "games/ace/fingerprint_gate.h"
 #include "games/ace/replay_probe.h"
 #include "test_util.h"
 #include "xr.h"
@@ -144,7 +144,7 @@ int SIM_QVFR_TEST_MAIN() {
     settings.saveCount = 2;
     settings.allTargets = true;
     settings.fog = true;  // compiles the fog-constants shader (no fog passes here: nothing else changes)
-    simqvfr::ace_known_build_for_tests(true);  // (this test exe is not ACE)
+    simqvfr::ace_fingerprints_open_for_tests();  // (this test exe is not ACE: its fingerprints as if all OK)
     check(simqvfr::replay_probe_start(device.Get(), 3, queue.Get(), settings), "probe installs in mode 3");
 
     // The "game": root 0 unused, root 1 the pass constants; depth-only, colour and half-width pipelines, reverse-Z.
@@ -326,8 +326,7 @@ int SIM_QVFR_TEST_MAIN() {
             eyeW = 320;
             eyeH = 240;
             // The focus mask from here on (quad/focus_mask.h): the top corners 30% in, a 1-texel margin.
-            simqvfr::FocusArea trapezoid;
-            trapezoid.inset[0] = trapezoid.inset[2] = 0.3f;
+            const simqvfr::FocusArea trapezoid = simqvfr::focus_area_points({{-20, 50}, {20, 50}, {50, -50}, {-50, -50}});
             simqvfr::replay_probe_set_focus_mask(true, trapezoid, 1);
             firstAgree = compare.agree;
             firstColour = compare.colourAgree;
@@ -335,6 +334,7 @@ int SIM_QVFR_TEST_MAIN() {
         }
         frame();
     }
+    check(simqvfr::replay_probe_census(1), "the draw census arms while the API path runs");
     frame();  // frame 4 gets the second sample (frame 2) copied, before its clear
     const simqvfr::ReplayProbeStats stats = simqvfr::replay_probe_take_stats();
     std::printf("lists replayed %llu, executed %llu; twins made %llu, made again %llu\n",
@@ -358,6 +358,15 @@ int SIM_QVFR_TEST_MAIN() {
     {
         const std::string log = read_text(logPath);
         check(log.find("replay mask: on: ") != std::string::npos, "the log says the mask was recorded into the clear list");
+        // The draw census: frame 4's three lists, each with its targets, how the replay took it and its pipeline's draws.
+        size_t lists = 0;
+        for (size_t at = log.find("a stereo scene list (replayed)"); at != std::string::npos;
+             at = log.find("a stereo scene list (replayed)", at + 1))
+            ++lists;
+        check(lists == 3, "the census describes the frame's three stereo lists as replayed");
+        check(log.find("draws 1 (indexed 0, indirect 0), instances 2..2, elements 12, with one viewport 0, with two 1") !=
+                  std::string::npos,
+              "the census counts a list's draws by pipeline, with their instances and viewports");
     }
     check(SUCCEEDED(device->GetDeviceRemovedReason()), "the device is fine");
     {  // the debug layer's errors, if it ran

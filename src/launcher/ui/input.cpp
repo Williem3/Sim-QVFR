@@ -20,6 +20,12 @@ namespace simqvfr::launcher::ui::win {
 
 void activate(Ctl id, int option) {
     end_capture();  // any click ends catching a hotkey (one on a hotkey's button starts again)
+    if (lmu_game_ctl(id) || id == kLmuReload || id == kLmuOpenFolder || id == kLmuRestore || id == kLmuFovReset) {
+        lmu_game_activate(id, option);  // LMU's own files (pane_lmu_game.cpp)
+        return;
+    }
+    if (developer_press(id))  // the Developer tab's switches (developer.cpp)
+        return;
     switch (id) {
     case kPage:
         app.pane = static_cast<Pane>(option);
@@ -30,6 +36,8 @@ void activate(Ctl id, int option) {
         }
         if (app.pane == Pane::Headset)
             open_pads();
+        if (app.pane == Pane::LmuGame)  // the game may have written its files since
+            lmu_game_refresh();
         if (app.pane == Pane::Overview) {  // the profile in use, the last session, the layers below
             refresh_profiles();
             reload_runtime();
@@ -204,11 +212,13 @@ void activate(Ctl id, int option) {
         app.layerMessage.clear();
         break;
     case kGameTab: select_game(option); return;
+    case kNightQuality:
     case kMode:
     case kShape:
     case kVisor:
     case kHelmetDetail:
     case kEyeOff:
+    case kCorridorPreset:
     case kDlssFocusPreset:
     case kDlssEyePreset:
     case kNrOrder:
@@ -239,7 +249,6 @@ void activate(Ctl id, int option) {
         ShellExecuteW(app.hwnd, L"explore", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return;
     }
-    case kMethod:
     case kCheekyOuterPreset:
     case kCheekyFocusPreset:
     case kCheekyNrPreset:
@@ -247,8 +256,21 @@ void activate(Ctl id, int option) {
     case kFgRelease:
     case kDlssFocusMode:
     case kDlssSharpening:
+    case kDlssGlow:
     case kNrStyle:
-    case kNrPreset: open_popup(id); return;
+    case kNrPreset:
+    case kShapePointPick: open_popup(id); return;
+    case kShapeRemove:  // the picked point of the custom shape (not below three; nothing with Whole shape picked)
+        if (!focus_shape_remove_point(app.s.shape, app.shapePoint))
+            return;
+        app.shapePoint = std::clamp(app.shapePoint - 1, 0, app.s.shape.count - 1);
+        changed();
+        return;
+    case kShapeReset:  // the custom shape back to the box's four corners
+        focus_shape_reset(app.s.shape);
+        app.shapePoint = kFocusWholeShape;
+        changed();
+        return;
     case kNrOn:
         if (own_nr_available()) {  // greyed out without DLSS on or the player's nvngx_dlssnr.dll
             app.s.nr.on = !app.s.nr.on;
@@ -286,8 +308,10 @@ void activate(Ctl id, int option) {
         return;
     case kOsdOn: app.s.osd.enabled = !app.s.osd.enabled; changed(); return;
     case kClockOn: app.s.clock.enabled = !app.s.clock.enabled; changed(); return;
+    case kClock24: app.s.clock.hour24 = !app.s.clock.hour24; changed(); return;
     case kHotkeyFooter: app.s.hotkeyFooter = !app.s.hotkeyFooter; changed(); return;
     case kCpuIsolateMain: app.s.cpuIsolateMain = !app.s.cpuIsolateMain; changed(); return;
+    case kTurbo: app.s.turbo = !app.s.turbo; changed(); return;
     case kUpdateCheck:
         app.s.updateCheck = !app.s.updateCheck;
         app.s.updateAsked = true;  // a choice: the first start's question is answered
@@ -328,12 +352,7 @@ void activate(Ctl id, int option) {
                 }
         return;
     }
-    case kColorGame:
-        app.colorGame = option;
-        app.colorLoaded = -2;
-        load_color_edit();
-        InvalidateRect(app.hwnd, nullptr, FALSE);
-        return;
+    case kColorGame: open_color_menu(option); return;
     case kColorReset:
         app.s.gameColors.erase(games::wide_id(color_game()));
         app.colorLoaded = -2;
@@ -342,13 +361,13 @@ void activate(Ctl id, int option) {
         changed();
         return;
     case kCropOn:
-        if (app.s.mode == RenderMode::Qvfr && game_has(&games::GameFeatures::fovCrop)) {
+        if (game_has(&games::GameFeatures::fovCrop)) {
             app.s.crop = !app.s.crop;
             changed();
         }
         return;
     case kHelmetOn:
-        if (app.s.mode == RenderMode::Qvfr && game_has(&games::GameFeatures::helmet)) {
+        if (game_has(&games::GameFeatures::helmet)) {
             app.s.helmet.on = !app.s.helmet.on;
             changed();
         }
@@ -357,12 +376,46 @@ void activate(Ctl id, int option) {
     case kCheekyMotionFix: app.s.cheeky.motionFix = !app.s.cheeky.motionFix; changed(); return;
     case kCheekyNr: app.s.cheeky.nr = !app.s.cheeky.nr; changed(); return;
     case kOutline: app.s.outline = !app.s.outline; changed(); return;
+    case kCorridorShow:
+        if (game_has(&games::GameFeatures::focusCorridor)) {
+            app.s.corridorShow = !app.s.corridorShow;
+            changed();
+        }
+        return;
+    case kCorridorOn:
+        if (game_has(&games::GameFeatures::focusCorridor)) {
+            // On: the cockpit's shape and size (the player's kept); off: the player's back (road_focus_shape.h).
+            // Under native quad views (the last session's), no larger than the runtime's focus region (rounded, a
+            // point under it: inside it).
+            const RuntimeInfo& rt = app.runtime;
+            const bool region = rt.quadViewsUsed && rt.quadFocusWidth > 1 && rt.quadFocusHeight > 1;
+            road_focus_switched(!app.s.corridor, app.s.corridorPreset, app.s.shape, app.s.width, app.s.height,
+                                app.s.offset, app.s.roadSaved, region ? rt.quadFocusWidth - 1 : 0,
+                                region ? rt.quadFocusHeight - 1 : 0);
+            app.s.corridor = !app.s.corridor;
+            changed();
+        }
+        return;
+    case kRegFocus: app.s.regulator.focus = !app.s.regulator.focus; changed(); return;
+    case kRegPeriphery: app.s.regulator.periphery = !app.s.regulator.periphery; changed(); return;
     case kGradeOn:
-        if (app.s.mode == RenderMode::Qvfr && game_has(&games::GameFeatures::sharpening)) {
+        if (game_has(&games::GameFeatures::sharpening)) {
             app.s.grade.on = !app.s.grade.on;
             changed();
         }
         return;
+    case kNightOn:
+        if (game_has(&games::GameFeatures::carLighting)) {
+            app.s.carLight.on = !app.s.carLight.on;
+            changed();
+        }
+        return;
+    case kNightShadows: app.s.carLight.shadows = !app.s.carLight.shadows; changed(); return;
+    case kNightDetail: app.s.carLight.detail = !app.s.carLight.detail; changed(); return;
+    case kNightReflections: app.s.carLight.reflections = !app.s.carLight.reflections; changed(); return;
+    case kNightHeadlights: app.s.carLight.headlights = !app.s.carLight.headlights; changed(); return;
+    case kNightGround: app.s.carLight.ground = !app.s.carLight.ground; changed(); return;
+    case kNightVision: app.s.carLight.nightVision = !app.s.carLight.nightVision; changed(); return;
     case kCheekyUse: app.s.cheeky.load = !app.s.cheeky.load; changed(); return;
     case kCheekyOn: app.s.cheeky.processing = !app.s.cheeky.processing; changed(); return;
     case kCheekyOuter: app.s.cheeky.outerDlaa = !app.s.cheeky.outerDlaa; changed(); return;
@@ -379,6 +432,7 @@ void activate(Ctl id, int option) {
     case kLaunch: launch(); return;
     case kThemeToggle: cycle_theme(); return;
     case kSupport: ShellExecuteW(app.hwnd, L"open", kSupportUrl, nullptr, nullptr, SW_SHOWNORMAL); return;
+    case kDiscord: ShellExecuteW(app.hwnd, L"open", kDiscordUrl, nullptr, nullptr, SW_SHOWNORMAL); return;
     default: break;
     }
     InvalidateRect(app.hwnd, nullptr, FALSE);
@@ -394,6 +448,7 @@ void set_slider(Ctl id, int value) {
     *v = std::clamp(value, r.min, r.max);
     if (id == kColorValue)
         apply_color_edit();
+    shape_slider_set(id);
     changed();
 }
 
@@ -407,6 +462,8 @@ namespace {
 // window's default button. Space presses these too.
 bool push_button(Ctl id) {
     switch (id) {
+    case kShapeRemove:
+    case kShapeReset:
     case kCheekyRuntime:
     case kDlssFolder:
     case kDlssIncluded:
@@ -424,8 +481,10 @@ bool push_button(Ctl id) {
     case kLayerUp:
     case kLayerDown:
     case kSupport:
+    case kDiscord:
     case kRestore:
     case kCardMenu:
+    case kColorGame:
     case kMore:
     case kHelmetFolder:
     case kThemeToggle:
@@ -469,11 +528,27 @@ bool push_button(Ctl id) {
 
 // A switch or a pop-up button: Space toggles or opens it; Return, as on Windows, presses Launch.
 bool space_control(Ctl id) {
+    if (lmu_game_ctl(id))  // LMU's switches and pop-ups
+        return true;
+    if (id == kDevStock || id == kDevAbTable || (id >= kDevSwitch0 && id <= kDevSwitchLast))
+        return true;  // the Developer tab's switches
     switch (id) {
-    case kMethod:
     case kMode:
     case kOutline:
+    case kCorridorOn:
+    case kCorridorPreset:
+    case kCorridorShow:
+    case kRegFocus:
+    case kRegPeriphery:
     case kGradeOn:
+    case kNightOn:
+    case kNightQuality:
+    case kNightShadows:
+    case kNightDetail:
+    case kNightReflections:
+    case kNightHeadlights:
+    case kNightGround:
+    case kNightVision:
     case kCheekyUse:
     case kCheekyOn:
     case kCheekyOuter:
@@ -501,10 +576,13 @@ bool space_control(Ctl id) {
     case kDlssFocusPreset:
     case kDlssEyePreset:
     case kDlssSharpening:
+    case kDlssGlow:
     case kOsdOn:
     case kClockOn:
+    case kClock24:
     case kHotkeyFooter:
     case kCpuIsolateMain:
+    case kTurbo:
     case kUpdateCheck:
     case kCropOn:
     case kHelmetOn:
@@ -523,8 +601,7 @@ bool space_control(Ctl id) {
     case kDiagKind:
     case kLanguage:
     case kGameShown:
-    case kAntiCheat:
-    case kColorGame: return true;
+    case kAntiCheat: return true;
     default: return false;
     }
 }
@@ -692,9 +769,9 @@ void on_key(WPARAM key) {
     case kTopTab: {  // the tabs: Left and Right, Home and End
         const int i = static_cast<int>(tab_of(app.pane));
         if (key == VK_LEFT || key == VK_RIGHT)
-            show_tab(static_cast<Tab>((i + (key == VK_RIGHT ? 1 : kTabs - 1)) % kTabs));
+            show_tab(static_cast<Tab>((i + (key == VK_RIGHT ? 1 : tab_count() - 1)) % tab_count()));
         else if (key == VK_HOME || key == VK_END)
-            show_tab(key == VK_HOME ? Tab::Overview : Tab::Game);
+            show_tab(key == VK_HOME ? Tab::Overview : static_cast<Tab>(tab_count() - 1));
         break;
     }
     case kMenuPanel:
