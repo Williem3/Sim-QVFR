@@ -229,6 +229,11 @@ ID3D11CommandList* dlss_depth_copy_list(ID3D11DepthStencilView* depth, unsigned 
 // A focus view drawn smaller that DLSS couldn't upscale this frame is stretched to its size (soft, but in place).
 void dlss_after_resolve(ID3D11DeviceContext* context, ID3D11Resource* resolved, ID3D11DepthStencilView* depth,
                         const DlssPass& pass);
+// A focus view drawn smaller (w x h at (x, 0) of `resolved`) that won't reach dlss_after_resolve this frame (the game's
+// side left its chain to the game): stretched over its full region (ow x oh from there), as dlss_after_resolve does on
+// its own ways out. Nothing before the module has made its resources (dlss_focus_scale is 1 until then).
+void dlss_stretch_focus(ID3D11DeviceContext* context, ID3D11Resource* resolved, unsigned x, unsigned w, unsigned h,
+                        unsigned ow, unsigned oh);
 void dlss_frame_end(unsigned long long frame);
 // Checks: view `index`'s motion vectors as its last evaluation got them (0-1 the eyes, 2-3 their focus views), x and y in
 // pixels per texel, row by row. False: none yet.

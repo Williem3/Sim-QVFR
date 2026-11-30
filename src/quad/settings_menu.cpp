@@ -419,7 +419,11 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
             const bool fsr = fsr_runs(menu);
             if (v.dlss.on && l.fsr && !l.fsrPc)
                 items.push_back(MenuItem::DlssUpscaler);
-            if (v.dlss.on && fsr)
+            if (v.dlss.on && l.dlssInGameChain && fsr)  // the SCS games: no texture sharpening or light glow
+                items.push_back(MenuItem::DlssFocusMode);
+            else if (v.dlss.on && l.dlssInGameChain)
+                add({MenuItem::DlssFocusMode, MenuItem::DlssFocusPreset, MenuItem::DlssEyePreset});
+            else if (v.dlss.on && fsr)
                 add({MenuItem::DlssFocusMode, MenuItem::DlssSharpening, MenuItem::DlssLightGlow});
             else if (v.dlss.on)
                 add({MenuItem::DlssFocusMode, MenuItem::DlssFocusPreset, MenuItem::DlssEyePreset, MenuItem::DlssSharpening,
@@ -1049,6 +1053,17 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
     if (section == MenuItem::HeadFg) {
         if (menu.cheeky.values.fg)
             notes.push_back(lang::tr(L"Needs OpenXR Toolkit's Turbo mode and other frame generation off"));
+        return notes;
+    }
+    if (section == MenuItem::HeadDlss && menu.launch.ownDlss && menu.launch.dlssInGameChain) {
+        // The SCS games: DLSS in the game's own anti-aliasing chain.
+        if (menu.values.dlss.on && !menu.dlssWaiting.empty())
+            notes.push_back(menu.dlssWaiting);  // in the player's language already (layer/menu.cpp)
+        notes.push_back(lang::tr(L"Needs the game's anti-aliasing on TAA: the launcher sets it before each launch"));
+        if (menu.values.dlss.on && menu.values.dlss.focusScale < 100)
+            notes.push_back(lang::tr(L"Focus view drawn smaller and upscaled by DLSS: less GPU, a little softer"));
+        notes.push_back(lang::tr(fsr_runs(menu) ? I18N(L"Each change rebuilds FSR: a short stutter")
+                                                : I18N(L"Each change rebuilds DLSS: a short stutter")));
         return notes;
     }
     if (section == MenuItem::HeadDlss && menu.launch.ownDlss && fsr_runs(menu)) {

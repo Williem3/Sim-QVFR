@@ -94,11 +94,11 @@ void take_frame_end() {
                           corner, g.percent, wantFocus, wantY, density * 100, g.focusPercent, g.focusPercentY, g.density * 100,
                           why, fit.densityCapped ? "; the density held to what fits" : "");
             g.percent = static_cast<float>(corner);
-            const float oldFx = g.focusPercent ? focus_fx() : 0, oldFy = g.focusPercent ? focus_fy() : 0;
+            const float oldFx = g.focusPercent ? focus_fx_full() : 0, oldFy = g.focusPercent ? focus_fy_full() : 0;
             g.focusPercent = wantFocus;
             g.focusPercentY = wantY;
             g.density = density;
-            if (wantFocus && (focus_fx() != oldFx || focus_fy() != oldFy)) {  // the twins are the old region's size
+            if (wantFocus && (focus_fx_full() != oldFx || focus_fy_full() != oldFy)) {  // the twins are the old region's size
                 g.texes.clear();
                 g.twinViews.clear();
                 g.twinBytes = 0;

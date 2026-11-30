@@ -25,6 +25,7 @@
 #include "../../dev_build.h"
 #include "../../engine/d3d11_kit.h"
 #include "../../engine/dlss_math.h"
+#include "../../i18n.h"
 #include "../../log.h"
 #include "../lmu/mvr_probe.h"
 #include "dlss_chain.h"
@@ -156,6 +157,7 @@ struct Shared {
 } xs;
 
 std::atomic<bool> configured{false};
+std::atomic<const wchar_t*> dlssWaiting{nullptr};  // corner_dlss_waiting (a static string, I18N-marked)
 CornerDlss cfg;
 std::atomic<bool> ourJitterNow{false};
 
@@ -169,11 +171,34 @@ struct Track {  // one eye pass's scene camera copied for the jitter
     Located loc;
 };
 
-struct Stamps {  // one frame's anti-aliasing stretches on the GPU, per chain
-    ComPtr<ID3D11Query> disjoint, start[2], end[2];
+struct Stamps {  // one frame's anti-aliasing stretches on the GPU, per chain, and the eye passes to the frame's end
+    ComPtr<ID3D11Query> disjoint, start[2], end[2], frameStart, frameEnd;
+    // Inside a chain through DLSS (stamp_part): 0 before its depth copy, 1 after it, 2 after the vectors, 3 after DLSS;
+    // and around the first eye's depth copy at its pass's end (early).
+    ComPtr<ID3D11Query> part[2][4], early[2];
     bool open = false, pending = false, began[2] = {}, ended[2] = {}, dlss[2] = {};
+    bool frameBegan = false, frameEnded = false, partDone[2][4] = {}, earlyDone = false;
+    int mode = -1;  // what the frame ran (mode_key): its series by mode; -1 mixed, not counted by mode
     uint64_t frame = 0;
 };
+
+// The frame's mode for the GPU's series: 0 the game's anti-aliasing on both eyes, else DLSS on both with the focus view
+// drawn at this percent (100 DLAA).
+// drawn at this percent (100 DLAA) plus 1000 x the periphery's preset (NGX's number: K 11, F 6; 0 its default).
+int mode_key(int dlssChains, int gameChains, double scale, int eyePreset) {
+    if (gameChains == 2 && dlssChains == 0)
+        return 0;
+    if (dlssChains == 2 && gameChains == 0)
+        return static_cast<int>(std::lround(scale * 100)) + 1000 * std::clamp(eyePreset, 0, 15);
+    return -1;
+}
+
+std::string mode_label(int key) {
+    if (key == 0)
+        return "the game's TAA";
+    return std::string("DLSS, focus view ") + simqvfr::dlss::focus_mode_name(key % 1000) + ", periphery preset " +
+           simqvfr::dlss::preset_name(key / 1000);
+}
 
 struct Render {
     bool on = false;          // the player's [dlss] on (live)
@@ -232,6 +257,15 @@ struct Render {
     bool endPending = false;
     int endChain = 0;
     pm::Series aaDlss[2], aaGame[2];
+    // By mode over the session (mode_key): the eye passes to the frame's end, and both eyes' anti-aliasing stretches.
+    std::map<int, pm::Series> modeFrame, modeAa;
+    std::map<int, pm::Series> modeSteps[3];  // DLSS's steps (both eyes): depth copies, vectors, NGX's evaluation
+    int eyePreset = 0;                       // the periphery's preset now (the modes' key: mode_key)
+    int frameDlss = 0, frameGame = 0;  // this frame's chains each way
+    // The focus view's draw scale per eye pass (DLSS super resolution: below 1 until its chain's DLSS), and the frame's.
+    double drawScale[2] = {1, 1}, frameScale = 1;
+    const char* frameWhy = nullptr;  // the first reason a chain of this frame was left to the game
+    unsigned srSaidAt = 0;           // the focus view's drawn width last logged under super resolution
     uint64_t evaluationsAt = 0;
     std::map<std::string, uint64_t> whys;  // chains left to the game, by reason
     bool firstRunSaid = false;
@@ -423,20 +457,25 @@ bool depth_copy_of(ID3D11Texture2D* game) {
 
 Stamps& stamps_now() { return rd.stamps[rd.stampAt]; }
 
-void stamp_begin(int chain, bool dlss) {
-    if (chain < 0 || chain > 1)
-        return;
+// This frame's set, its disjoint query begun. Null: not timed (its results not read yet, or no queries).
+Stamps* stamps_open() {
     Stamps& s = stamps_now();
     if (s.pending)
-        return;  // its frame's results not read yet: this frame isn't timed
+        return nullptr;  // its frame's results not read yet: this frame isn't timed
     if (!s.disjoint) {
         D3D11_QUERY_DESC q{D3D11_QUERY_TIMESTAMP_DISJOINT, 0}, t{D3D11_QUERY_TIMESTAMP, 0};
-        bool ok = SUCCEEDED(detail::g.device->CreateQuery(&q, &s.disjoint));
-        for (int k = 0; k < 2 && ok; ++k)
-            ok = SUCCEEDED(detail::g.device->CreateQuery(&t, &s.start[k])) && SUCCEEDED(detail::g.device->CreateQuery(&t, &s.end[k]));
+        bool ok = SUCCEEDED(detail::g.device->CreateQuery(&q, &s.disjoint)) &&
+                  SUCCEEDED(detail::g.device->CreateQuery(&t, &s.frameStart)) &&
+                  SUCCEEDED(detail::g.device->CreateQuery(&t, &s.frameEnd));
+        for (int k = 0; k < 2 && ok; ++k) {
+            ok = SUCCEEDED(detail::g.device->CreateQuery(&t, &s.start[k])) && SUCCEEDED(detail::g.device->CreateQuery(&t, &s.end[k])) &&
+                 SUCCEEDED(detail::g.device->CreateQuery(&t, &s.early[k]));
+            for (int i = 0; i < 4 && ok; ++i)
+                ok = SUCCEEDED(detail::g.device->CreateQuery(&t, &s.part[k][i]));
+        }
         if (!ok) {
             s.disjoint.Reset();
-            return;
+            return nullptr;
         }
     }
     if (!s.open) {
@@ -444,9 +483,45 @@ void stamp_begin(int chain, bool dlss) {
         s.open = true;
         s.frame = rd.frame;
     }
-    detail::g.context->End(s.start[chain].Get());
-    s.began[chain] = true;
-    s.dlss[chain] = dlss;
+    return &s;
+}
+
+void stamp_begin(int chain, bool dlss) {
+    if (chain < 0 || chain > 1)
+        return;
+    Stamps* s = stamps_open();
+    if (!s)
+        return;
+    detail::g.context->End(s->start[chain].Get());
+    s->began[chain] = true;
+    s->dlss[chain] = dlss;
+}
+
+// Chain k's DLSS work, step i (Stamps::part); `early` the first eye's depth copy at its pass's end (0 before, 1 after).
+void stamp_part(int chain, int i) {
+    Stamps* s = stamps_open();
+    if (!s || chain < 0 || chain > 1 || i < 0 || i > 3)
+        return;
+    detail::g.context->End(s->part[chain][i].Get());
+    s->partDone[chain][i] = true;
+}
+
+void stamp_early(int i) {
+    Stamps* s = stamps_open();
+    if (!s || i < 0 || i > 1)
+        return;
+    detail::g.context->End(s->early[i].Get());
+    if (i == 1)
+        s->earlyDone = true;
+}
+
+// The first eye pass's start: the frame's GPU time from here to its end (the scene, its post, DLSS or the game's TAA).
+void stamp_frame_begin() {
+    Stamps* s = stamps_open();
+    if (!s || s->frameBegan)
+        return;
+    detail::g.context->End(s->frameStart.Get());
+    s->frameBegan = true;
 }
 
 void stamp_end(int chain) {
@@ -457,9 +532,14 @@ void stamp_end(int chain) {
     s.ended[chain] = true;
 }
 
-void stamps_frame() {
+void stamps_frame(int mode) {
     Stamps& s = stamps_now();
     if (s.open) {
+        if (s.frameBegan) {
+            detail::g.context->End(s.frameEnd.Get());
+            s.frameEnded = true;
+        }
+        s.mode = mode;
         detail::g.context->End(s.disjoint.Get());
         s.open = false;
         s.pending = true;
@@ -472,18 +552,66 @@ void stamps_frame() {
         if (detail::g.context->GetData(p.disjoint.Get(), &dj, sizeof(dj), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK)
             continue;
         bool ready = true;
-        UINT64 t[2][2] = {};
+        UINT64 t[2][2] = {}, ft[2] = {};
         for (int k = 0; k < 2 && ready; ++k)
             if (p.began[k] && p.ended[k])
                 ready = detail::g.context->GetData(p.start[k].Get(), &t[k][0], sizeof(UINT64), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
                         detail::g.context->GetData(p.end[k].Get(), &t[k][1], sizeof(UINT64), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK;
+        if (ready && p.frameBegan && p.frameEnded)
+            ready = detail::g.context->GetData(p.frameStart.Get(), &ft[0], sizeof(UINT64), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
+                    detail::g.context->GetData(p.frameEnd.Get(), &ft[1], sizeof(UINT64), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK;
+        UINT64 pt[2][4] = {}, et[2] = {};
+        const bool parts = p.partDone[0][3] && p.partDone[1][3] && p.partDone[0][0] && p.partDone[1][0];
+        for (int k = 0; k < 2 && ready && parts; ++k)
+            for (int i = 0; i < 4 && ready; ++i)
+                ready = !p.partDone[k][i] ||
+                        detail::g.context->GetData(p.part[k][i].Get(), &pt[k][i], sizeof(UINT64), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK;
+        for (int i = 0; i < 2 && ready && p.earlyDone; ++i)
+            ready = detail::g.context->GetData(p.early[i].Get(), &et[i], sizeof(UINT64), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK;
         if (!ready)
             continue;
-        for (int k = 0; k < 2; ++k)
-            if (!dj.Disjoint && dj.Frequency && p.began[k] && p.ended[k] && t[k][1] >= t[k][0])
-                (p.dlss[k] ? rd.aaDlss[k] : rd.aaGame[k]).add(static_cast<double>(t[k][1] - t[k][0]) * 1000.0 / dj.Frequency);
+        // DLSS's own work by step, both eyes summed: the depth copies, the vectors (and mask), NGX's evaluation (with
+        // the engine's own copies around it).
+        if (!dj.Disjoint && dj.Frequency && p.mode > 0 && parts) {
+            double step[3] = {};
+            bool whole = true;
+            for (int k = 0; k < 2; ++k) {
+                for (int i = 0; i < 4; ++i)
+                    whole = whole && p.partDone[k][i];
+                if (!whole)
+                    break;
+                step[0] += static_cast<double>(pt[k][1] - pt[k][0]);
+                step[1] += static_cast<double>(pt[k][2] - pt[k][1]);
+                step[2] += static_cast<double>(pt[k][3] - pt[k][2]);
+            }
+            if (p.earlyDone && et[1] >= et[0])
+                step[0] += static_cast<double>(et[1] - et[0]);
+            if (whole)
+                for (int i = 0; i < 3; ++i)
+                    rd.modeSteps[i][p.mode].add(step[i] * 1000.0 / dj.Frequency);
+        }
+        const auto ms = [&](UINT64 a, UINT64 b) { return static_cast<double>(b - a) * 1000.0 / dj.Frequency; };
+        if (!dj.Disjoint && dj.Frequency) {
+            double aa = 0;
+            int timed = 0;
+            for (int k = 0; k < 2; ++k)
+                if (p.began[k] && p.ended[k] && t[k][1] >= t[k][0]) {
+                    (p.dlss[k] ? rd.aaDlss[k] : rd.aaGame[k]).add(ms(t[k][0], t[k][1]));
+                    aa += ms(t[k][0], t[k][1]);
+                    ++timed;
+                }
+            if (p.mode >= 0 && timed == 2)
+                rd.modeAa[p.mode].add(aa);
+            if (p.mode >= 0 && p.frameBegan && p.frameEnded && ft[1] >= ft[0])
+                rd.modeFrame[p.mode].add(ms(ft[0], ft[1]));
+        }
         p.pending = false;
         p.began[0] = p.began[1] = p.ended[0] = p.ended[1] = false;
+        p.frameBegan = p.frameEnded = p.earlyDone = false;
+        for (auto& chain : p.partDone)
+            for (bool& done : chain)
+                done = false;
+        p.mode = -1;
     }
 }
 
@@ -590,8 +718,8 @@ bool jitter_for(int eye, double (&eyePx)[2], double (&focusPx)[2], const float (
     const double fx = rd.flip & 1 ? -1 : 1, fy = rd.flip & 2 ? -1 : 1;
     eyePx[0] = fx * nx * cw / 2;
     eyePx[1] = -fy * ny * ch / 2;
-    focusPx[0] = fx * nx * remap[0] * fw / 2;
-    focusPx[1] = -fy * ny * remap[2] * fh / 2;
+    focusPx[0] = fx * dc::focus_jitter_px(nx, remap[0], fw, false);  // fw x fh: the focus view as drawn
+    focusPx[1] = fy * dc::focus_jitter_px(ny, remap[2], fh, true);
     rd.jt[eye].handed(rd.frame, nx, ny);
     return true;
 }
@@ -838,6 +966,8 @@ void save_json(int chain, int eye, bool dlss, unsigned cw, unsigned ch, unsigned
 void note_why(const char* why) {
     if (!why)
         return;
+    if (!rd.frameWhy)
+        rd.frameWhy = why;
     uint64_t& n = rd.whys[why];
     if (n++ == 0)
         simqvfr::logf("scs dlss: frame %llu: a chain left to the game: %s", static_cast<unsigned long long>(rd.frame), why);
@@ -992,14 +1122,50 @@ bool draw_vectors(int k, int eye, unsigned cw, unsigned ch, unsigned fw, unsigne
 }
 
 // False: not done (the game's TAA runs instead, on the scene as copied).
+// The focus region as chain k's pass drew it (smaller under super resolution) and its full size.
+void focus_sizes(int k, unsigned& rw, unsigned& rh, unsigned& fw, unsigned& fh) {
+    detail::State& g = detail::g;
+    rw = rh = fw = fh = 0;
+    if (!detail::focus_on())
+        return;
+    const float now = g.focusDrawScale;
+    g.focusDrawScale = static_cast<float>(rd.drawScale[k & 1]);
+    const D3D11_RECT drawn = detail::focus_rect();
+    g.focusDrawScale = 1;
+    const D3D11_RECT full = detail::focus_rect();
+    g.focusDrawScale = now;
+    rw = static_cast<unsigned>(drawn.right - drawn.left);
+    rh = static_cast<unsigned>(drawn.bottom);
+    fw = static_cast<unsigned>(full.right - full.left);
+    fh = static_cast<unsigned>(full.bottom);
+}
+
+// A focus region chain k's pass drew smaller, left to the game: stretched to its full size in `scene` (soft, in place),
+// so the game's own anti-aliasing and everything after it read the full region.
+void stretch_left(int k, ID3D11Resource* scene) {
+    if (rd.drawScale[k & 1] >= 1 || !scene)
+        return;
+    unsigned rw, rh, fw, fh;
+    focus_sizes(k, rw, rh, fw, fh);
+    if (rw && rh && (rw < fw || rh < fh)) {
+        simqvfr::dlss_stretch_focus(detail::g.context.Get(), scene, corner_w(), rw, rh, fw, fh);
+        mark_written(scene);
+    }
+    rd.drawScale[k & 1] = 1;
+    detail::g.focusDrawScale = 1;
+    detail::g.viewsDual = false;
+}
+
 bool run_dlss(int k, ID3D11Resource* scene) {
     detail::State& g = detail::g;
     const int eye = g.passEye[k] & 1;
     const unsigned cw = corner_w(), ch = corner_h();
     const bool focus = detail::focus_on();
-    const D3D11_RECT f = detail::focus_rect();
-    const unsigned fw = focus ? static_cast<unsigned>(f.right - f.left) : 0, fh = focus ? static_cast<unsigned>(f.bottom) : 0;
+    // The focus view's full size, and what its pass drew (smaller: DLSS super resolution upscales it in place).
+    unsigned rw, rh, fw, fh;
+    focus_sizes(k, rw, rh, fw, fh);
     // The eye's depth: the first eye's copied at its pass's end; the second's is still the game's target now.
+    stamp_part(k, 0);
     if (rd.depthHolds != k) {
         if (k == 0 || !depth_copy_of(rd.passDepth[k].Get()))  // the first eye's is gone from the game's target by now
             return false;
@@ -1007,18 +1173,24 @@ bool run_dlss(int k, ID3D11Resource* scene) {
     }
     if (!rd.depthDsv)
         return false;
+    stamp_part(k, 1);
     simqvfr::DlssPass pass;
     // The jitter first: the vectors' modes that take it out need it.
-    pass.jitterGiven = jitter_for(eye, pass.eyeJitter, pass.focusJitter, rd.remapNow[eye], cw, ch, fw, fh);
+    pass.jitterGiven = jitter_for(eye, pass.eyeJitter, pass.focusJitter, rd.remapNow[eye], cw, ch, rw, rh);
     const bool ownVectors = rd.vectors == 4;
-    if (!ownVectors && !draw_vectors(k, eye, cw, ch, fw, fh, focus))
+    if (!ownVectors && !draw_vectors(k, eye, cw, ch, rw, rh, focus))  // the vectors as drawn (render pixels)
         return false;
+    stamp_part(k, 2);
     pass.eye = eye;
     pass.eyeWidth = cw;
     pass.eyeHeight = ch;
     pass.focus = focus;
     pass.focusWidth = fw;
     pass.focusHeight = fh;
+    if (focus && (rw < fw || rh < fh)) {
+        pass.focusRenderWidth = rw;
+        pass.focusRenderHeight = rh;
+    }
     std::memcpy(pass.remap, rd.remapNow[eye], sizeof(pass.remap));
     pass.vectorsScene = ownVectors ? nullptr : rd.vec.Get();
     pass.biasMaskScene = rd.mask && !ownVectors ? rd.maskTex.Get() : nullptr;
@@ -1038,6 +1210,7 @@ bool run_dlss(int k, ID3D11Resource* scene) {
         save_buffer(k, "taa_rows", rd.taaRows.Get(), 224);
     }
     simqvfr::dlss_after_resolve(g.context.Get(), scene, rd.depthDsv.Get(), pass);
+    stamp_part(k, 3);
     if (capture) {
         save_texture(k, "colour_out", scene, box);
         save_json(k, eye, true, cw, ch, fw, fh, focus, pass);
@@ -1048,6 +1221,12 @@ bool run_dlss(int k, ID3D11Resource* scene) {
         rd.firstRunSaid = true;
         simqvfr::logf("scs dlss: frame %llu: DLSS RUNNING: the %s eye's chain through it (corner %ux%u%s)",
                       static_cast<unsigned long long>(rd.frame), eye ? "right" : "left", cw, ch, focus ? ", focus view beside" : "");
+    }
+    if (focus && rw && (rw < fw || rh < fh) && rd.srSaidAt != rw) {  // each new size of super resolution, once
+        rd.srSaidAt = rw;
+        simqvfr::logf("scs dlss: frame %llu: the focus view drawn at %ux%u, upscaled to %ux%u by DLSS (%s)",
+                      static_cast<unsigned long long>(rd.frame), rw, rh, fw, fh,
+                      simqvfr::dlss::focus_mode_name(static_cast<int>(std::lround(rd.drawScale[k & 1] * 100))));
     }
     return true;
 }
@@ -1073,29 +1252,53 @@ const char* vectors_name(int v) {
 }
 
 void summary() {
-    char eyes[600];
-    std::snprintf(eyes, sizeof(eyes),
-                  "the anti-aliasing stretch on the GPU: chain A with DLSS %s, the game's SMAA+TAA %s; chain B with DLSS %s, "
-                  "the game's %s",
-                  rd.aaDlss[0].line("ms").c_str(), rd.aaGame[0].line("ms").c_str(), rd.aaDlss[1].line("ms").c_str(),
-                  rd.aaGame[1].line("ms").c_str());
-    simqvfr::logf("scs dlss: frame %llu: chains through DLSS %llu, left to the game %llu (waiting for the jitter's lock %llu); "
-                  "frames without the game's TAA %llu; DLSS evaluations %llu; jitter %s (game's: left eye locked %d, %llu checks, "
-                  "%llu misses, worst %.3f px; right %d, %llu, %llu, %.3f px), vectors %s, flip %d; %s",
-                  static_cast<unsigned long long>(rd.frame), static_cast<unsigned long long>(rd.chainsDlss),
-                  static_cast<unsigned long long>(rd.chainsGame), static_cast<unsigned long long>(rd.waitsJitter),
-                  static_cast<unsigned long long>(rd.framesWithoutTaa),
-                  static_cast<unsigned long long>(simqvfr::dlss_evaluations_total()), jitter_name(rd.jitter),
-                  rd.jt[0].locked() ? 1 : 0, static_cast<unsigned long long>(rd.jt[0].checks()),
-                  static_cast<unsigned long long>(rd.jt[0].misses()), rd.jt[0].worst_px(), rd.jt[1].locked() ? 1 : 0,
-                  static_cast<unsigned long long>(rd.jt[1].checks()), static_cast<unsigned long long>(rd.jt[1].misses()),
-                  rd.jt[1].worst_px(), vectors_name(rd.vectors), rd.flip, eyes);
+    // The GPU by mode over the session (the A/B's numbers): the eye passes to the frame's end, and both eyes' anti-aliasing
+    // stretches (DLSS with its vectors and depth copy, or the game's SMAA and TAA), each a frame's sum.
+    // One line a mode (the log's lines hold 1.5 KB).
+    for (const auto& [key, s] : rd.modeFrame) {
+        const auto aa = rd.modeAa.find(key);
+        std::string steps;
+        static const char* const kSteps[3] = {"depth copies", "vectors", "NGX's evaluation"};
+        for (int i = 0; i < 3; ++i)
+            if (const auto st = rd.modeSteps[i].find(key); st != rd.modeSteps[i].end()) {
+                char part[96];
+                std::snprintf(part, sizeof(part), "%s %s %.3f ms", steps.empty() ? "; of it" : ",", kSteps[i], st->second.mean());
+                steps += part;
+            }
+        simqvfr::logf("scs dlss: frame %llu: GPU by mode, this session: %s: the eye passes to the frame's end %s; both eyes' "
+                      "anti-aliasing %s%s",
+                      static_cast<unsigned long long>(rd.frame), mode_label(key).c_str(), s.line("ms").c_str(),
+                      aa != rd.modeAa.end() ? aa->second.line("ms").c_str() : "no samples", steps.c_str());
+    }
     std::string whys;
     for (const auto& [why, n] : rd.whys)
         whys += " " + why + ": " + std::to_string(n) + ";";
-    if (!whys.empty())
-        simqvfr::logf("scs dlss: frame %llu: chains left to the game, by reason:%s", static_cast<unsigned long long>(rd.frame),
-                      whys.c_str());
+    if constexpr (!simqvfr::kDevBuild) {  // a release: the counts and the reasons alone
+        simqvfr::logf("scs dlss: frame %llu: chains through DLSS %llu, left to the game %llu%s%s",
+                      static_cast<unsigned long long>(rd.frame), static_cast<unsigned long long>(rd.chainsDlss),
+                      static_cast<unsigned long long>(rd.chainsGame), whys.empty() ? "" : "; by reason:", whys.c_str());
+    } else {  // dev builds: the jitter, the vectors and each chain's stretch too
+        char eyes[600];
+        std::snprintf(eyes, sizeof(eyes),
+                      "the anti-aliasing stretch on the GPU: chain A with DLSS %s, the game's %s; chain B with DLSS %s, "
+                      "the game's %s",
+                      rd.aaDlss[0].line("ms").c_str(), rd.aaGame[0].line("ms").c_str(), rd.aaDlss[1].line("ms").c_str(),
+                      rd.aaGame[1].line("ms").c_str());
+        simqvfr::logf("scs dlss: frame %llu: chains through DLSS %llu, left to the game %llu (waiting for the jitter's lock %llu); "
+                      "frames without the game's TAA %llu; DLSS evaluations %llu; jitter %s (game's: left eye locked %d, %llu checks, "
+                      "%llu misses, worst %.3f px; right %d, %llu, %llu, %.3f px), vectors %s, flip %d; %s",
+                      static_cast<unsigned long long>(rd.frame), static_cast<unsigned long long>(rd.chainsDlss),
+                      static_cast<unsigned long long>(rd.chainsGame), static_cast<unsigned long long>(rd.waitsJitter),
+                      static_cast<unsigned long long>(rd.framesWithoutTaa),
+                      static_cast<unsigned long long>(simqvfr::dlss_evaluations_total()), jitter_name(rd.jitter),
+                      rd.jt[0].locked() ? 1 : 0, static_cast<unsigned long long>(rd.jt[0].checks()),
+                      static_cast<unsigned long long>(rd.jt[0].misses()), rd.jt[0].worst_px(), rd.jt[1].locked() ? 1 : 0,
+                      static_cast<unsigned long long>(rd.jt[1].checks()), static_cast<unsigned long long>(rd.jt[1].misses()),
+                      rd.jt[1].worst_px(), vectors_name(rd.vectors), rd.flip, eyes);
+        if (!whys.empty())
+            simqvfr::logf("scs dlss: frame %llu: chains left to the game, by reason:%s", static_cast<unsigned long long>(rd.frame),
+                          whys.c_str());
+    }
     for (int e = 0; e < 2; ++e) {
         rd.jt[e].reset_stats();
         rd.aaDlss[e] = rd.aaGame[e] = pm::Series{};
@@ -1126,10 +1329,25 @@ void dlss_targets(UINT count, ID3D11RenderTargetView* const* rtvs, ID3D11DepthSt
         return;
     if (before == 0 && rd.on && !rd.hotOff && simqvfr::dlss_wanted() && rd.passDepth[0]) {
         // The first eye's pass ended: its depth copied now (the second eye's pass clears the shared target).
-        if (depth_copy_of(rd.passDepth[0].Get()))
+        stamp_early(0);
+        const bool copied = depth_copy_of(rd.passDepth[0].Get());
+        stamp_early(1);
+        if (copied)
             rd.depthHolds = 0;
     }
     if (after == 0 || after == 1) {
+        if (after == 0)
+            stamp_frame_begin();
+        // DLSS super resolution: this pass draws its focus view smaller, upscaled at its chain's DLSS (the engine's scale:
+        // 1 until DLSS has run and while it can't upscale). Only where its chain should go through DLSS; one left to the
+        // game after all is stretched back (stretch_left).
+        const bool likely = rd.on && !rd.hotOff && simqvfr::dlss_wanted() && rd.taaLastFrame && focus_on() && g.active &&
+                            !g.stock && !g.scaleMismatch && (rd.jitter != 0 || rd.jt[g.passEye[after] & 1].locked());
+        rd.drawScale[after] = likely ? std::clamp(simqvfr::dlss_focus_scale(), 0.33, 1.0) : 1.0;
+        if (g.focusDrawScale != static_cast<float>(rd.drawScale[after])) {
+            g.focusDrawScale = static_cast<float>(rd.drawScale[after]);
+            g.viewsDual = false;  // the focus viewport at the drawn size from the next scene draw
+        }
         rd.drawInPass = 0;
         rd.tracked = false;
         rd.passDepth[after].Reset();
@@ -1203,9 +1421,32 @@ bool dlss_draw(ch::Entry entry, UINT count) {
                 return false;
             const char* why = nullptr;
             rd.active[k] = can_run(k, why);
+            // This chain's focus region as its pass drew it (the other eye's pass may have come between).
+            if (g.focusDrawScale != static_cast<float>(rd.drawScale[k])) {
+                g.focusDrawScale = static_cast<float>(rd.drawScale[k]);
+                g.viewsDual = false;
+            }
             if (!rd.active[k]) {
                 ++rd.chainsGame;
+                ++rd.frameGame;
                 note_why(why);
+                if (rd.drawScale[k] < 1) {  // drawn smaller for DLSS: the scene the copy in reads stretched back first
+                    ID3D11ShaderResourceView* views[8] = {};
+                    g.context->PSGetShaderResources(0, 8, views);
+                    ID3D11Resource* scene = nullptr;
+                    for (ID3D11ShaderResourceView* v : views) {
+                        unsigned w = 0, h = 0;
+                        size_of(v, w, h);
+                        if (!scene && v && w == g.eyeW && h == g.eyeH)
+                            scene = resource_of(v);
+                    }
+                    stretch_left(k, scene);
+                    rd.drawScale[k] = 1;
+                    g.focusDrawScale = 1;
+                    for (ID3D11ShaderResourceView* v : views)
+                        if (v)
+                            v->Release();
+                }
             }
             stamp_begin(k, rd.active[k]);  // the anti-aliasing stretch, from the copy in (with or without SMAA)
             return false;
@@ -1248,7 +1489,7 @@ bool dlss_draw(ch::Entry entry, UINT count) {
         }
         case dc::Role::taa: {
             const int k = rd.taas++;
-            if (k == 0 && !rd.probePending && rd.frame >= rd.nextProbe) {  // the texel check, either way
+            if (simqvfr::kDevBuild && k == 0 && !rd.probePending && rd.frame >= rd.nextProbe) {  // the texel check (dev builds)
                 ID3D11ShaderResourceView* v = nullptr;
                 g.context->PSGetShaderResources(1, 1, &v);
                 if (ID3D11Resource* r = resource_of(v)) {
@@ -1271,6 +1512,13 @@ bool dlss_draw(ch::Entry entry, UINT count) {
                 if (v)
                     v->Release();
             }
+            if (k < 2 && !rd.active[k] && rd.drawScale[k] < 1) {  // left to the game after its copy in: stretched back
+                ID3D11ShaderResourceView* v = nullptr;
+                g.context->PSGetShaderResources(1, 1, &v);
+                stretch_left(k, resource_of(v));
+                if (v)
+                    v->Release();
+            }
             if (k > 1 || !rd.active[k])
                 return false;
             ID3D11ShaderResourceView* in = nullptr;
@@ -1287,7 +1535,18 @@ bool dlss_draw(ch::Entry entry, UINT count) {
                 note_why("the eye's G-buffer depth not seen before its TAA");
             const bool probe = k == 0 && rd.probePending && rd.probeFrame == rd.frame;
             const bool done = scene && out && scene != out && rd.gbufferDepth[k] && run_dlss(k, scene);
+            if (!done)  // a focus region drawn smaller: stretched for the game's TAA
+                stretch_left(k, scene);
+            // From here on the focus region is its full size (DLSS upscaled it, or it was stretched).
+            if (done)
+                rd.frameScale = rd.drawScale[k];
+            rd.drawScale[k] = 1;
+            if (g.focusDrawScale != 1) {
+                g.focusDrawScale = 1;
+                g.viewsDual = false;
+            }
             if (done) {
+                ++rd.frameDlss;
                 const D3D11_RECT f = focus_rect();
                 const UINT w = std::max<UINT>(corner_w(), focus_on() ? static_cast<UINT>(f.right) : 0);
                 const UINT h = std::max<UINT>(corner_h(), focus_on() ? static_cast<UINT>(f.bottom) : 0);
@@ -1301,8 +1560,10 @@ bool dlss_draw(ch::Entry entry, UINT count) {
                 in->Release();
             if (outView)
                 outView->Release();
-            if (!done)  // the game's TAA runs on the copied scene
+            if (!done) {  // the game's TAA runs on the copied scene
                 rd.active[k] = false;
+                ++rd.frameGame;
+            }
             return done;
         }
         case dc::Role::copyBack: {
@@ -1357,7 +1618,28 @@ void dlss_frame() {
         rd.endPending = false;
         stamp_end(rd.endChain);
     }
-    stamps_frame();
+    stamps_frame(mode_key(rd.frameDlss, rd.frameGame, rd.frameScale, rd.eyePreset));
+    // Why DLSS isn't running, for the headset menu: the game's TAA missing, or a reason of this frame's.
+    {
+        const wchar_t* waiting = nullptr;
+        if (rd.on && !rd.hotOff && rd.frameDlss == 0 && f.passes >= 2) {
+            if (rd.taas == 0)
+                waiting = I18N(L"DLSS waits for the game's anti-aliasing: set it to TAA in the game's graphics options");
+            else if (rd.frameWhy && std::strcmp(rd.frameWhy, "the game's jitter not locked") == 0)
+                waiting = I18N(L"DLSS is starting: following the game's TAA");
+            else if (rd.frameWhy && std::strcmp(rd.frameWhy, "off") != 0 && std::strcmp(rd.frameWhy, "not a cornered frame") != 0)
+                waiting = I18N(L"DLSS isn't running now: the game's own anti-aliasing shows (the log says why)");
+        }
+        dlssWaiting.store(waiting, std::memory_order_relaxed);
+    }
+    rd.frameDlss = rd.frameGame = 0;
+    rd.frameScale = 1;
+    rd.frameWhy = nullptr;
+    if (g.focusDrawScale != 1) {  // the composition and the next frame's first draws see the full region
+        g.focusDrawScale = 1;
+        g.viewsDual = false;
+    }
+    rd.drawScale[0] = rd.drawScale[1] = 1;
     // The game's TAA in this frame (its chain): DLSS needs it.
     const bool stereo = f.passes >= 2;
     rd.taaLastFrame = rd.taas > 0;
@@ -1404,6 +1686,7 @@ void dlss_frame() {
         if (xs.livePending) {
             xs.livePending = false;
             rd.on = xs.live.on;
+            rd.eyePreset = xs.live.eyePreset;
             simqvfr::dlss_live(xs.live);
         }
     }
@@ -1411,7 +1694,7 @@ void dlss_frame() {
         if (hotkey(0, 'L')) {
             rd.hotOff = !rd.hotOff;
             simqvfr::logf("scs dlss: Ctrl+Alt+L: frame %llu: DLSS %s", static_cast<unsigned long long>(rd.frame),
-                          rd.hotOff ? "OFF (the game's SMAA+TAA)" : "on");
+                          rd.hotOff ? "OFF (the game's anti-aliasing)" : "on");
         }
         if (hotkey(1, 'U')) {
             rd.jitter = (rd.jitter + 1) % 3;
@@ -1453,7 +1736,7 @@ void dlss_frame() {
                           rd.flip == 0 ? "neither axis" : rd.flip == 1 ? "x" : rd.flip == 2 ? "y" : "both axes");
         }
     }
-    if (rd.frame % 900 == 0)
+    if (rd.frame % (simqvfr::kDevBuild ? 900 : 2700) == 0)  // a release: every ~30 s at 90 Hz
         summary();
 }
 
@@ -1462,6 +1745,13 @@ void dlss_release() {
         return;
     if (rd.frame)
         summary();
+    rd.modeFrame.clear();
+    rd.modeAa.clear();
+    for (auto& m : rd.modeSteps)
+        m.clear();
+    rd.drawScale[0] = rd.drawScale[1] = rd.frameScale = 1;
+    g.focusDrawScale = 1;
+    dlssWaiting.store(nullptr, std::memory_order_relaxed);
     simqvfr::dlss_shutdown();  // its features and NGX belong to the session's device
     for (Track& t : rd.tracks)
         t = Track{};
@@ -1508,12 +1798,13 @@ void corner_dlss_configure(const CornerDlss& c) {
     rd.vectors = c.vectors;
     rd.cab = c.cab;
     rd.flip = c.flip;
+    rd.eyePreset = c.run.eyePreset;
     ourJitterNow.store(c.ourJitter || c.jitter == 1, std::memory_order_relaxed);
     simqvfr::DlssRun run = c.run;
     run.jitter = c.ourJitter || c.jitter == 1;  // the engine moves the FOV only for ours
     run.flipX = run.flipY = false;               // flipped here (CornerDlss::flip, live)
     run.car = false;                             // the cab is ours (the vectors' shader)
-    run.focusScale = 100;                        // DLAA on the focus view: the corner draws it at its size
+    // run.focusScale: the player's (DLAA, or super resolution: the corner draws the focus view smaller, focus_sizes)
     run.textureSharpening = 0;                   // the pixel shaders' twins are LMU's
     run.depthReversed = true;                    // the game's depth: 1 near, 0 far
     run.fsrWhereNoDlss = true;
@@ -1523,27 +1814,28 @@ void corner_dlss_configure(const CornerDlss& c) {
     simqvfr::dlss_start(run);
     configured.store(true, std::memory_order_release);
     simqvfr::logf("scs dlss: %s at launch; in the game's anti-aliasing chain (SMAA and TAA skipped, DLSS on the corner "
-                  "and the focus view); jitter %s%s, vectors %s, flip %d, the cab's box %s (%.1f %.1f %.1f %.1f %.1f %.1f m)%s",
-                  rd.on ? "ON" : "off", jitter_name(c.jitter), c.ourJitter ? " (and ours through the located FOV)" : "",
+                  "and the focus view, the focus view %s); jitter %s%s, vectors %s, flip %d, the cab's box %s (%.1f %.1f %.1f "
+                  "%.1f %.1f %.1f m)%s",
+                  rd.on ? "ON" : "off", simqvfr::dlss::focus_mode_name(run.focusScale), jitter_name(c.jitter),
+                  c.ourJitter ? " (and ours through the located FOV)" : "",
                   vectors_name(c.vectors), c.flip, c.cab ? "on" : "off", c.cabBox[0], c.cabBox[1], c.cabBox[2], c.cabBox[3],
                   c.cabBox[4], c.cabBox[5],
                   simqvfr::kDevBuild ? "; Ctrl+Alt+L DLSS off/on, U the jitter, Y the vectors, O the jitter's signs, X the cab's box, M the history "
                                      "mask, P the located views, Z a capture" : "");
 }
 
-void corner_dlss_live(bool on, int eyePreset, int focusPreset, int upscaler, int lightGlow) {
+void corner_dlss_live(bool on, int eyePreset, int focusPreset, int upscaler, int focusScale) {
     if (!configured.load(std::memory_order_acquire))
         return;
     std::lock_guard lock(xs.mutex);
     simqvfr::DlssLive l;
     l.on = on;
-    l.focusScale = 100;
+    l.focusScale = focusScale;
     l.preset = focusPreset;
     l.eyePreset = eyePreset;
     l.textureSharpening = 0;
     l.upscaler = upscaler;
     l.lightGlow = 0;  // (the image DLSS takes is in 0..1: no exposure scale)
-    (void)lightGlow;
     xs.live = l;
     xs.livePending = true;
 }
@@ -1580,6 +1872,8 @@ void corner_dlss_located(const XrViewLocateInfo* info, XrView* views, uint32_t c
     xs.ring[xs.next] = l;
     xs.next = (xs.next + 1) % Shared::kRing;
 }
+
+const wchar_t* corner_dlss_waiting() { return dlssWaiting.load(std::memory_order_relaxed); }
 
 void corner_dlss_submitted(XrTime displayTime) {
     if (!configured.load(std::memory_order_acquire))

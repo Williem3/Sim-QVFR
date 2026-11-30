@@ -235,6 +235,9 @@ public:
     // QVFR: the game's own DLSS runs the eyes and ours the focus views (ACC's API path): the headset menu's DLSS page
     // offers the focus views' mode and preset ([dlss] focus_scale, focus_preset), handed over by qvfr_set_dlss, live.
     virtual bool qvfr_focus_dlss() const { return false; }
+    // QVFR: why Sim-QVFR's own DLSS doesn't run now though it is on (the headset menu's DLSS page; an English sentence,
+    // I18N-marked, a static string): null while it runs, or with nothing to say. The SCS games: their TAA missing.
+    virtual const wchar_t* qvfr_dlss_waiting() const { return nullptr; }
     // QVFR: DLSS-NR on Sim-QVFR's own DLSS views ([dlss_nr], engine/nr_settings.h), live: called as qvfr_set_dlss is.
     virtual void qvfr_set_nr(const NrSettings& settings) { (void)settings; }
     // The game upscales with DLSS and the views keep their launch sizes (live resolution: next launch).

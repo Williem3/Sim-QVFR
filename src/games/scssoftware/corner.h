@@ -102,8 +102,10 @@ void corner_session_end();
 
 // Sim-QVFR's own DLSS (or AMD FSR) on the SCS games (corner_dlss.cpp; engine/dlss_views.h): in each eye's anti-aliasing
 // chain after both eyes are drawn, in place of the game's SMAA and TAA, on the corner and the focus view. The game's TAA
-// must run (in-game anti-aliasing on TAA): its reprojection gives the world's vectors, and its jitter stays in the
-// projection. Set at launch (the adapter: [dlss] and [experiment] scs_dlss_*), before the session.
+// must run (in-game anti-aliasing on TAA, r_aa 5 or 6 in the game's config.cfg; the launcher sets it): its
+// reprojection gives the world's vectors, and its jitter stays in the projection. The focus view: DLAA, or drawn smaller
+// and upscaled by DLSS super resolution (run.focusScale, live; dlss_chain.h focus_side_px). Set at launch (the adapter:
+// [dlss] and [experiment] scs_dlss_*), before the session.
 struct CornerDlss {
     simqvfr::DlssRun run;  // the engine's (views 0: off at launch; [dlss] on turns it on live)
     // The jitter handed to DLSS: 0 what the game's projection was measured to carry (its own sequence, predicted from 16
@@ -118,8 +120,12 @@ struct CornerDlss {
     double cabBox[6] = {1.0, 2.0, 1.5, 1.0, 1.5, 2.5};  // metres left, right, down, up, front, back of the head
 };
 void corner_dlss_configure(const CornerDlss& config);
-// The player's [dlss] settings, live (any thread; taken between frames): on, presets, upscaler, the lights' glow.
-void corner_dlss_live(bool on, int eyePreset, int focusPreset, int upscaler, int lightGlow);
+// The player's [dlss] settings, live (any thread; taken between frames): on, presets, upscaler, the focus view's mode
+// (percent of its size each way: 100 DLAA, less super resolution; its features made again, a short hitch).
+void corner_dlss_live(bool on, int eyePreset, int focusPreset, int upscaler, int focusScale);
+// Why DLSS doesn't run now, for the headset menu (an English sentence, I18N-marked; any thread): null while it runs or
+// is off by the player's choice.
+const wchar_t* corner_dlss_waiting();
 // Every stereo xrLocateViews, last (any thread): the views as the game gets them noted (poses and FOV for the vectors
 // and the jitter); with CornerDlss::ourJitter, the FOV moved.
 void corner_dlss_located(const XrViewLocateInfo* info, XrView* views, uint32_t count);

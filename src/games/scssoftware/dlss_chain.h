@@ -78,4 +78,13 @@ double game_decompress(double x, double e);
 void focus_to_eye(const double (&remap)[4], double fu, double fv, double& eu, double& ev);
 void eye_to_focus(const double (&remap)[4], double eu, double ev, double& fu, double& fv);
 
+// Super resolution on the focus view (DlssRun::focusScale, live): from each eye pass's start to its chain's DLSS, the
+// focus region is drawn at `scale` of its full size each way from the same corner (cornerPx, 0); DLSS upscales it in place
+// to the full size before the copy back, and everything after reads the full region. Its side in pixels: the full side
+// (box x density of the eye's targets, whole texels) through dlss::render_size, at least 1.
+unsigned focus_side_px(double share, unsigned eyePx, double scale);
+// The game's jitter (`ndc` of the eye's projection, x right y up) as the focus view carries it, in pixels of the focus
+// view as drawn (x right, y down): through its clip remap's scale (a or c), over its drawn size.
+double focus_jitter_px(double ndc, double remapScale, unsigned drawnPx, bool yAxis);
+
 }  // namespace scs::dlss_chain

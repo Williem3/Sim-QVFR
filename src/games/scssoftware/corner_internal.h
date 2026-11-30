@@ -241,6 +241,10 @@ struct State {
     // region in the targets is box x density of them.
     int focusPercentY = 0;
     float density = 1;
+    // DLSS super resolution on the focus view (corner_dlss.cpp): the scale the focus region is drawn at now, each way (1:
+    // its full size). Below 1 from an eye pass's start to its chain's DLSS (focus_fx, focus_rect: the drawn region), 1
+    // after it and at every frame's end; the twins keep the full size (focus_fx_full).
+    float focusDrawScale = 1;
     // corner_set_look's: the composed box's edge.
     std::atomic<float> lookFeather{0.12f}, lookRadius{0}, lookColor[3] = {0, 1, 0};
     std::atomic<bool> lookBorder{false};
@@ -420,8 +424,10 @@ void exact_fraction();
 void box_remap(const float (&box)[2], float (&out)[4]);
 float beta_x();
 float beta_y();
-float focus_fx();
+float focus_fx();  // the region as drawn now (g.focusDrawScale)
 float focus_fy();
+float focus_fx_full();  // its full size (what DLSS upscales it to; the twins' sizes)
+float focus_fy_full();
 unsigned twin_full(unsigned eye, float focus);
 unsigned twin_w(unsigned w);
 unsigned twin_h(unsigned h);

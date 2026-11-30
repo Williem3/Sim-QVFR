@@ -67,6 +67,12 @@ struct GameFeatures {
     bool multiViewSwitch = false;
 };
 
+// Sim-QVFR's own DLSS inside the game's anti-aliasing chain (the SCS games: sideLoadedDlss with layerMultiView;
+// scssoftware/corner.h CornerDlss): it needs the game's TAA on (the launcher sets it in the game's config before
+// launch), and has no texture sharpening, light glow, other cars' motion or DLSS-NR (the launcher's card and the
+// headset menu leave them out).
+inline bool dlss_in_game_chain(const GameFeatures& f) { return f.sideLoadedDlss && f.layerMultiView; }
+
 // How the layer offers the game its QVFR views (GameAdapter::qvfr_eye_columns, qvfr_one_view_size, qvfr_separate_views,
 // layer/session.cpp), so the launcher checks the same image against the runtime's maximum size.
 enum class QvfrImage {

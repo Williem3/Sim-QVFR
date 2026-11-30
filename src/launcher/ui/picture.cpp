@@ -58,6 +58,9 @@ bool own_dlss_available(std::wstring* why) {
     return reason.empty();
 }
 
+// The game's own DLSS runs inside its TAA chain (ATS, ETS2: games::dlss_in_game_chain): fewer options, a TAA note.
+bool dlss_in_chain() { return games::dlss_in_game_chain(games::launcher_game().features); }
+
 bool multi_view_game() {
     return game_has(&games::GameFeatures::multiView) || game_has(&games::GameFeatures::layerMultiView) ||
            game_has(&games::GameFeatures::multiViewSwitch);
@@ -552,6 +555,12 @@ void dlss_rows(Body& b) {
                    dlss_choice_index(kDlssFocusPresets, d.focusPreset));
         b.segments(kDlssEyePreset, tr(L"Periphery preset"), names_of(kDlssEyePresets),
                    dlss_choice_index(kDlssEyePresets, d.eyePreset));
+        if (dlss_in_chain()) {  // ATS, ETS2: in the game's own TAA chain; no texture sharpening, light glow or cars' motion
+            b.note(tr(L"Runs in place of the game's anti-aliasing, which must be TAA: Sim-QVFR sets it in the game's "
+                      L"config.cfg before each launch (a backup beside it)."));
+            b.note(tr(L"A change rebuilds DLSS in a running game: a short stutter."));
+            return;
+        }
         b.popup(kDlssSharpening, tr(L"Texture sharpening"),
                 tr(kDlssTextureSharpening[dlss_choice_index(kDlssTextureSharpening, d.textureSharpening, true)].name),
                 names_of(kDlssTextureSharpening));
@@ -577,10 +586,14 @@ Card dlss_card() {
         const bool on = app.s.dlss.on;
         b.toggle(kDlssOn, tr(L"Use DLSS"), on,
                  on ? tr(L"DLAA on the periphery, DLAA or an upscale on the focus.") : tr(L"Off"));
-        b.reveal(kDlssOn, on, tr(L"Use DLSS"),
-                 {L"nvngx_dlss.dll", tr(L"Focus views"), tr(L"Focus preset"), tr(L"Periphery preset"),
-                  tr(L"Texture sharpening"), tr(L"Other cars’ motion"), L"nvngx_dlssnr.dll", tr(L"Use DLSS-NR")},
-                 dlss_rows);
+        if (dlss_in_chain())
+            b.reveal(kDlssOn, on, tr(L"Use DLSS"),
+                     {L"nvngx_dlss.dll", tr(L"Focus views"), tr(L"Focus preset"), tr(L"Periphery preset")}, dlss_rows);
+        else
+            b.reveal(kDlssOn, on, tr(L"Use DLSS"),
+                     {L"nvngx_dlss.dll", tr(L"Focus views"), tr(L"Focus preset"), tr(L"Periphery preset"),
+                      tr(L"Texture sharpening"), tr(L"Other cars’ motion"), L"nvngx_dlssnr.dll", tr(L"Use DLSS-NR")},
+                     dlss_rows);
     };
     c.reset = [](Settings& s) { s.dlss = DlssSettings{}; };  // its switch and options; the DLL back to the included one
     return c;
@@ -674,6 +687,12 @@ void fsr_rows(Body& b) {
     b.note(fsr_offer_text());
     b.popup(kDlssFocusMode, tr(L"Focus views"),
             tr(kFsrFocusModes[dlss_choice_index(kFsrFocusModes, d.focusScale, true)].name), names_of(kFsrFocusModes));
+    if (dlss_in_chain()) {  // ATS, ETS2: in the game's own TAA chain
+        b.note(tr(L"Runs in place of the game's anti-aliasing, which must be TAA: Sim-QVFR sets it in the game's "
+                  L"config.cfg before each launch (a backup beside it)."));
+        b.note(tr(L"A change rebuilds FSR in a running game: a short stutter."));
+        return;
+    }
     b.popup(kDlssSharpening, tr(L"Texture sharpening"),
             tr(kDlssTextureSharpening[dlss_choice_index(kDlssTextureSharpening, d.textureSharpening, true)].name),
             names_of(kDlssTextureSharpening));
@@ -701,9 +720,12 @@ Card fsr_card() {
         const bool on = app.s.dlss.on;
         b.toggle(kDlssOn, tr(L"Use FSR"), on,
                  on ? tr(L"Native AA on the periphery, native AA or an upscale on the focus.") : tr(L"Off"));
-        b.reveal(kDlssOn, on, tr(L"Use FSR"),
-                 {tr(L"Focus views"), tr(L"Texture sharpening"), tr(L"Light glow"), tr(L"Other cars’ motion")},
-                 fsr_rows);
+        if (dlss_in_chain())
+            b.reveal(kDlssOn, on, tr(L"Use FSR"), {tr(L"Focus views")}, fsr_rows);
+        else
+            b.reveal(kDlssOn, on, tr(L"Use FSR"),
+                     {tr(L"Focus views"), tr(L"Texture sharpening"), tr(L"Light glow"), tr(L"Other cars’ motion")},
+                     fsr_rows);
     };
     c.reset = [](Settings& s) {  // its switch and options; DLSS's own DLL choice kept
         const std::wstring folder = s.dlss.folder;
@@ -880,7 +902,7 @@ std::vector<Card> picture_cards() {
         cards.push_back(fsr_card());  // no NVIDIA RTX card: AMD FSR, the same settings
     } else if (game_has(&games::GameFeatures::sideLoadedDlss)) {
         cards.push_back(dlss_card());
-        if (own_dlss_available() && app.s.dlss.on)
+        if (own_dlss_available() && app.s.dlss.on && !dlss_in_chain())  // DLSS-NR: not in the SCS games' chain
             cards.push_back(nr_card());
     }
     if (game_has(&games::GameFeatures::foveatedDlss)) {

@@ -218,14 +218,16 @@ public:
         if (!dlssConfigured_ || s == dlssSettings_)
             return;
         dlssSettings_ = s;
-        corner_dlss_live(s.on, s.eyePreset, s.focusPreset, s.upscaler, s.lightGlow);
-        simqvfr::logf("scs dlss: the player's settings: %s, presets: eyes %s, focus view %s, %s, the lights' glow %d%s",
-                      s.on ? "ON" : "off", simqvfr::dlss::preset_name(s.eyePreset), simqvfr::dlss::preset_name(s.focusPreset),
-                      s.upscaler == 1 ? "AMD FSR" : "NVIDIA DLSS", s.lightGlow,
-                      s.focusScale != 100 || s.textureSharpening ? " (the focus view stays DLAA and textures as the game's "
-                                                                   "here: the SCS games' DLSS has neither)"
-                                                                 : "");
+        corner_dlss_live(s.on, s.eyePreset, s.focusPreset, s.upscaler, s.focusScale);
+        simqvfr::logf("scs dlss: the player's settings: %s, focus view %s (%d%%), presets: eyes %s, focus view %s, %s%s",
+                      s.on ? "ON" : "off", simqvfr::dlss::focus_mode_name(s.focusScale), s.focusScale,
+                      simqvfr::dlss::preset_name(s.eyePreset), simqvfr::dlss::preset_name(s.focusPreset),
+                      s.upscaler == 1 ? "AMD FSR" : "NVIDIA DLSS",
+                      s.textureSharpening || s.lightGlow ? " (texture sharpening and the lights' glow stay off here: the SCS "
+                                                           "games' DLSS has neither)"
+                                                         : "");
     }
+    const wchar_t* qvfr_dlss_waiting() const override { return dlssConfigured_ ? corner_dlss_waiting() : nullptr; }
     void reference_space_created(XrSpace space, XrReferenceSpaceType type) override {
         dlss_probe_space(space, static_cast<int>(type));
     }
@@ -337,7 +339,8 @@ private:
         c.run.preset = s.focusPreset;
         c.run.eyePreset = s.eyePreset;
         c.run.upscaler = s.upscaler;
-        c.run.lightGlow = s.lightGlow;
+        c.run.lightGlow = 0;  // (the image DLSS takes is the TAA's 0..1: no exposure scale)
+        c.run.focusScale = s.focusScale;  // DLAA, or super resolution on the focus view (live)
         c.run.gate = key(L"scs_dlss_gate", 0) != 0;
         c.jitter = std::clamp(key(L"scs_dlss_jitter", 0), 0, 2);
         c.ourJitter = key(L"scs_dlss_our_jitter", 0) != 0;

@@ -2034,6 +2034,12 @@ const wchar_t* dlss_upscaler_badge() {
 }
 unsigned long long dlss_stretched_total() { return d.stretchedTotal; }
 
+void dlss_stretch_focus(ID3D11DeviceContext* context, ID3D11Resource* resolved, unsigned x, unsigned w, unsigned h,
+                        unsigned ow, unsigned oh) {
+    if (context && (w < ow || h < oh))
+        stretch_focus(context, resolved, x, w, h, ow, oh);
+}
+
 void dlss_frame_end(unsigned long long frame) {
     DlssLive live;
     bool pending, settled = true;

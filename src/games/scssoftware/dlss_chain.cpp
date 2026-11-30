@@ -1,6 +1,9 @@
 #include "dlss_chain.h"
 
 #include <algorithm>
+#include <cmath>
+
+#include "../../engine/dlss_math.h"
 
 namespace scs::dlss_chain {
 
@@ -149,6 +152,16 @@ void eye_to_focus(const double (&r)[4], double eu, double ev, double& fu, double
     const double nx = r[0] * ex + r[1], ny = r[2] * ey + r[3];
     fu = nx * 0.5 + 0.5;
     fv = 0.5 - ny * 0.5;
+}
+
+unsigned focus_side_px(double share, unsigned eyePx, double scale) {
+    const unsigned full = static_cast<unsigned>((std::max)(1.0, std::round(share * eyePx)));
+    return simqvfr::dlss::render_size(full, scale);
+}
+
+double focus_jitter_px(double ndc, double remapScale, unsigned drawnPx, bool yAxis) {
+    const double px = ndc * remapScale * drawnPx / 2;
+    return yAxis ? -px : px;
 }
 
 }  // namespace scs::dlss_chain

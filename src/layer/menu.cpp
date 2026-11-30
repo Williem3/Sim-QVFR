@@ -322,6 +322,11 @@ void menu_open(int64_t now) {
                                     ((experiment.views4 && experiment.views4Layout.secondViewRoom) ||
                                      features.layerMultiView) &&
                                     ngx::built_in();
+        menu.model.launch.dlssInGameChain = menu.model.launch.ownDlss && games::dlss_in_game_chain(features);
+        {  // why it waits (the SCS games: the game's TAA missing), in the player's language
+            const wchar_t* waiting = menu.model.launch.ownDlss ? game->qvfr_dlss_waiting() : nullptr;
+            menu.model.dlssWaiting = waiting ? lang::tr(waiting) : std::wstring();
+        }
         menu.model.launch.sharpeningReady = menu.model.launch.ownDlss && experiment.textureSharpeningAtLaunch;
         // AMD FSR in DLSS's place, an experiment (LMU's [experiment] lmu_fsr=1, games/lmu/adapter.cpp): the Upscaler row.
         menu.model.launch.fsr = menu.model.launch.ownDlss && !live.ini.empty() &&
@@ -332,7 +337,7 @@ void menu_open(int64_t now) {
         {
             const std::wstring folder = read_nr_settings(live.ini.c_str()).folder;
             menu.model.launch.ownNr =
-                menu.model.launch.ownDlss && !menu.model.launch.fsrPc && !folder.empty() &&
+                menu.model.launch.ownDlss && !menu.model.launch.dlssInGameChain && !menu.model.launch.fsrPc && !folder.empty() &&
                 GetFileAttributesW((folder + L"\\nvngx_dlssnr.dll").c_str()) != INVALID_FILE_ATTRIBUTES;
         }
         if (!optimize.optimizer.running()) {  // a finished run's detail is not kept over a reopen

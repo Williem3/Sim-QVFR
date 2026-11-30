@@ -136,5 +136,22 @@ int SIM_QVFR_TEST_MAIN() {
         check(dc::game_compress(50, 0.02) < 1 && dc::game_compress(1e9, 0.02) < 1, "compressed: always under 1");
         check(dc::game_compress(50, 0.02) / 50 < 0.02, "a mid-grey read compressed as the scene: under 2% of itself (near black)");
     }
+    // Super resolution on the focus view: its drawn size per mode (ATS's 5192 x 4168 eye, a 25% box at 150% density:
+    // 1947 x 1563 full), and the game's jitter in the drawn view's pixels.
+    {
+        const double sx = 0.25 * 1.5, sy = 0.25 * 1.5;
+        check(dc::focus_side_px(sx, 5192, 1.0) == 1947 && dc::focus_side_px(sy, 4168, 1.0) == 1563, "DLAA: the full size");
+        check(dc::focus_side_px(sx, 5192, 0.77) == 1499 && dc::focus_side_px(sy, 4168, 0.77) == 1204, "ultra quality: 77%");
+        check(dc::focus_side_px(sx, 5192, 0.67) == 1304 && dc::focus_side_px(sx, 5192, 0.58) == 1129, "quality, balanced");
+        check(dc::focus_side_px(sx, 5192, 0.5) == 974 && dc::focus_side_px(sy, 4168, 0.5) == 782, "performance: half");
+        check(dc::focus_side_px(0.0001, 100, 0.33) == 1, "at least a pixel");
+        check(dc::focus_side_px(sx, 5192, 1.5) == 1947, "no scale above 1");
+        // ndc 0.001 of the eye through a 25% box's remap (x4) over 974 drawn px: 0.001 * 4 * 974 / 2 = 1.948 px; y down.
+        check(close_to(dc::focus_jitter_px(0.001, 4.0, 974, false), 1.948, 1e-9), "the focus view's jitter: x, drawn pixels");
+        check(close_to(dc::focus_jitter_px(0.001, 4.0, 782, true), -1.564, 1e-9), "and y, down");
+        check(close_to(dc::focus_jitter_px(0.001, 4.0, 1947, false) / dc::focus_jitter_px(0.001, 4.0, 974, false), 1947.0 / 974,
+                       1e-12),
+              "the same jitter in fewer pixels when drawn smaller");
+    }
     return test_result();
 }
