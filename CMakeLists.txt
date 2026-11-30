@@ -44,6 +44,12 @@ foreach(_game SCS XPLANE ACE LMU RF2 ACC)
   unset(SIM_QVFR_${_game}_AS_MOD CACHE)
   set(SIM_QVFR_${_game}_AS_MOD ${SIM_QVFR_GAMES_AS_MODS})
 endforeach()
+# A test package (package.ps1 -TestBuild, never published): the launcher may take the game picker's mods from a local
+# stand-in ([mods] test_releases, mod_update.h) and says TEST BUILD.
+option(SIM_QVFR_TEST_BUILD "A test package: the mods index and mod releases from a local stand-in" OFF)
+if(SIM_QVFR_TEST_BUILD)
+  add_compile_definitions(SIM_QVFR_TEST_BUILD=1)
+endif()
 # A development build (version "dev") or a release: diagnostic hotkeys and switches exist in development builds only
 # (src/dev_build.h).
 if(SIM_QVFR_VERSION STREQUAL "dev")
@@ -1034,7 +1040,7 @@ add_library(sim_qvfr_launcher_shared OBJECT src/games/games.cpp src/launcher/set
   src/launcher/game_tabs.cpp src/launcher/lmu_game_settings.cpp src/launcher/game_settings_snapshot.cpp src/launcher/report.cpp src/launcher/launch_plan.cpp src/launcher/layer_order.cpp
   src/launcher/explicit_layers.cpp src/launcher/session_history.cpp src/launcher/preflight.cpp src/input/hotkeys.cpp
   src/launcher/leftovers.cpp
-  src/launcher/log_retention.cpp src/launcher/signature_check.cpp src/launcher/mod_catalog.cpp src/launcher/mod_update.cpp src/launcher/crash_blame.cpp src/launcher/safe_mode.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp
+  src/launcher/log_retention.cpp src/launcher/signature_check.cpp src/launcher/mod_catalog.cpp src/launcher/mod_update.cpp src/launcher/game_picker.cpp src/launcher/crash_blame.cpp src/launcher/safe_mode.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp
   src/profile/profiles.cpp src/launcher/update_check.cpp src/launcher/install.cpp src/quad/osd.cpp)
 target_include_directories(sim_qvfr_launcher_shared PRIVATE src)
 target_compile_definitions(sim_qvfr_launcher_shared PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -1072,7 +1078,7 @@ add_executable(sim_qvfr_launcher WIN32 src/launcher/main.cpp src/input/pad_input
   src/launcher/ui/controls.cpp src/launcher/ui/help.cpp src/launcher/ui/sheet.cpp src/launcher/ui/form.cpp
   src/launcher/ui/pane_checks.cpp src/launcher/ui/pane_profiles.cpp src/launcher/ui/picture.cpp src/launcher/ui/headset.cpp src/launcher/ui/developer.cpp src/launcher/ui/card.cpp
   src/launcher/ui/pane_foveation.cpp src/launcher/ui/pane_menu.cpp
-  src/launcher/ui/pane_hotkeys.cpp src/launcher/ui/pane_games.cpp src/launcher/ui/pane_mods.cpp src/launcher/ui/pane_lmu_game.cpp src/launcher/ui/pane_layers.cpp
+  src/launcher/ui/pane_hotkeys.cpp src/launcher/ui/pane_games.cpp src/launcher/ui/pane_mods.cpp src/launcher/ui/game_picker_ui.cpp src/launcher/ui/pane_lmu_game.cpp src/launcher/ui/pane_layers.cpp
   src/launcher/ui/pane_diagnostics.cpp src/launcher/ui/pane_report.cpp src/launcher/ui/pane_about.cpp
   src/launcher/ui/panels.cpp src/launcher/ui/overview.cpp src/launcher/ui/accessibility.cpp src/launcher/ui/chrome.cpp src/launcher/ui/shell.cpp src/launcher/ui/search.cpp src/launcher/ui/pointer.cpp
   src/launcher/ui/input.cpp)

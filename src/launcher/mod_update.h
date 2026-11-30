@@ -93,6 +93,20 @@ std::wstring check_against_github(const std::string& releaseJson, const ModRelea
 // kModsIndexMaxBytes. False with `error`: offline, not there yet (404), too large.
 bool fetch_mods_index(std::string& body, std::wstring& error);
 
+// ---- Test packages only: compiled in with CMake SIM_QVFR_TEST_BUILD (package.ps1 -TestBuild), never in a package
+// that is published (publish-nightly.ps1 and publish-mod.ps1 never pass it; the launcher says TEST BUILD) ----
+#if defined(SIM_QVFR_TEST_BUILD)
+// [mods] test_releases=<folder> of `ini`: a stand-in for GitHub's mods index and mod releases, for trying the game
+// picker before anything is published. <folder>\sqvfr-mods-index.json is the index, <folder>\<tag>\<asset> each
+// release's zip. Its installs skip GitHub's digest (there is no GitHub) and the signature rule (a test package's mods
+// aren't signed); the index's SHA-256, the zip's SHA256.txt and every other check stay. Empty: off.
+std::wstring test_releases_folder(const std::wstring& ini);
+// Turns the stand-in on for this process (fetch_mods_index, install_mod_release read it); empty: off.
+void set_test_releases(const std::wstring& folder);
+#endif
+// Whether this launcher takes its mods from a test stand-in (always false outside a test build).
+bool test_releases_on();
+
 // Why a mod that needs Sim-QVFR `minSimQvfr` (mod.json) can't run on Sim-QVFR `core` (this launcher's version), or
 // empty when it can: no floor, a core of no known version (a development build), or one at least that new.
 std::wstring needs_newer_core(const std::wstring& minSimQvfr, const std::wstring& core);
@@ -156,6 +170,11 @@ InstallResult install_mod_release(const std::wstring& modsFolder, const std::wst
 // `ini` (mod_trust.h record_first_party_update), so an unsigned build doesn't ask for it as a community mod's. Never
 // for another id. Returns how many were recorded.
 int record_mod_update(const std::wstring& ini, const std::wstring& modsFolder, const std::wstring& id);
+
+// Takes Sim-QVFR's own mod `id` out (Settings > Mods, Remove): mods\<id> into mods\.backup\<id>-<version> (one backup
+// of it kept), so Go back (restore_mod_backup) puts it back. The game's settings (games\<id>\ beside the ini) aren't
+// touched. Only a first-party mod (first_party_mod); never while its DLL is in use (the move fails, nothing changes).
+InstallResult remove_first_party_mod(const std::wstring& modsFolder, const std::wstring& id, const std::wstring& version);
 
 // Go back: the backup in place again, the mod in place to mods\.backup\<id>-<currentVersion>.
 InstallResult restore_mod_backup(const std::wstring& modsFolder, const std::wstring& id, const std::wstring& currentVersion);

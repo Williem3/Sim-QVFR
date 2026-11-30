@@ -312,6 +312,23 @@ ModIndexPick pick_mod_release(const ModsIndex& index, const std::wstring& id, co
     return pick;
 }
 
+namespace {
+
+std::wstring testReleases;  // set_test_releases (a test build only)
+
+}  // namespace
+
+#if defined(SIM_QVFR_TEST_BUILD)
+std::wstring test_releases_folder(const std::wstring& ini) {
+    wchar_t value[MAX_PATH] = {};
+    GetPrivateProfileStringW(L"mods", L"test_releases", L"", value, MAX_PATH, ini.c_str());
+    std::error_code ec;
+    return value[0] && fs::is_directory(value, ec) ? std::wstring(value) : std::wstring();
+}
+void set_test_releases(const std::wstring& folder) { testReleases = folder; }
+#endif
+bool test_releases_on() { return !testReleases.empty(); }
+
 std::wstring mod_release_api_path(const std::wstring& tag) { return L"/repos/Williem3/Sim-QVFR/releases/tags/" + tag; }
 
 std::wstring check_against_github(const std::string& text, const ModRelease& release) {
@@ -345,6 +362,16 @@ std::wstring needs_newer_core_notice(const std::wstring& name, const std::wstrin
 
 bool fetch_mods_index(std::string& body, std::wstring& error) {
     body.clear();
+    if (test_releases_on()) {  // a test build's stand-in (set_test_releases)
+        std::error_code ec;
+        const fs::path file = fs::path(testReleases) / L"sqvfr-mods-index.json";
+        if (fs::file_size(file, ec) > kModsIndexMaxBytes || ec || !read_text(file, body)) {
+            error = trf(L"the test stand-in has no mods index ({file})", {{L"file", file.wstring()}});
+            body.clear();
+            return false;
+        }
+        return true;
+    }
     const std::wstring url = ascii_wide(kModsIndexUrl);
     URL_COMPONENTS parts{sizeof(parts)};
     wchar_t host[256] = {}, path[1024] = {};
@@ -486,9 +513,13 @@ InstallResult install_mod_release(const std::wstring& modsFolder, const std::wst
         r.error = tr(L"the mod’s download isn’t one to trust");
         return r;
     }
+    // A test build's stand-in (set_test_releases): the zip from its folder, no GitHub, no signature rule.
+    const bool stand_in = test_releases_on() && release.fromIndex;
+    if (stand_in)
+        requireSigned = false;
     // Found through the mods index: GitHub's own release must give the same SHA-256 and size (the zip is then checked
     // against that one SHA-256 below), so the index alone never vouches for a download.
-    if (release.fromIndex) {
+    if (release.fromIndex && !stand_in) {
         progress({tr(L"Checking with GitHub"), 0});
         std::string body;
         std::wstring why;
@@ -506,8 +537,17 @@ InstallResult install_mod_release(const std::wstring& modsFolder, const std::wst
     fs::remove_all(staged, ec);
     fs::create_directories(staged, ec);
     progress({tr(L"Downloading"), 0});
-    if (!download_asset(release.zipUrl, zip.wstring(), release.zipSize, progress, r.error))
+    if (stand_in) {
+        const std::string asset = release.zipUrl.substr(release.zipUrl.find_last_of('/') + 1);
+        const fs::path from = fs::path(testReleases) / release.tag / ascii_wide(asset);
+        fs::create_directories(work, ec);
+        if (!CopyFileW(from.c_str(), zip.c_str(), FALSE)) {
+            r.error = trf(L"the test stand-in has no {file}", {{L"file", from.wstring()}});
+            return r;
+        }
+    } else if (!download_asset(release.zipUrl, zip.wstring(), release.zipSize, progress, r.error)) {
         return r;
+    }
     progress({tr(L"Checking the download"), 1});
     if (lower(sha256_file(zip.c_str())) != release.zipSha256) {
         r.error = tr(L"the download doesn’t match the release (its SHA-256 differs)");
@@ -804,6 +844,31 @@ InstallResult install_community_release(const std::wstring& modsFolder, const st
     }
     progress({tr(L"Installing"), 1});
     return add_staged_mod(modsFolder, staged, oldVersion);
+}
+
+InstallResult remove_first_party_mod(const std::wstring& modsFolder, const std::wstring& id, const std::wstring& version) {
+    InstallResult r;
+    const fs::path mods = modsFolder, target = mods / id, backups = mods / L".backup";
+    std::error_code ec;
+    if (!mod_api::first_party_mod(id) || !fs::is_directory(target, ec)) {
+        r.error = tr(L"that isn’t one of Sim-QVFR’s own mods in the mods folder");
+        return r;
+    }
+    fs::create_directories(backups, ec);
+    fs::path backup = backups / (id + L"-" + version_part(version));
+    for (int n = 2; fs::exists(backup, ec) && n < 100; ++n)
+        backup = backups / (id + L"-" + version_part(version) + L"-" + std::to_wstring(n));
+    if (!move(target, backup)) {
+        r.error = tr(L"the mod’s folder couldn’t be moved aside (is a game running?)");
+        return r;
+    }
+    for (const fs::path& old : backups_of(mods, id))  // one backup kept: this one
+        if (old != backup)
+            fs::remove_all(old, ec);
+    fs::last_write_time(backup, fs::file_time_type::clock::now(), ec);  // the newest, for Go back
+    r.ok = true;
+    r.backup = backup.wstring();
+    return r;
 }
 
 InstallResult restore_mod_backup(const std::wstring& modsFolder, const std::wstring& id, const std::wstring& currentVersion) {

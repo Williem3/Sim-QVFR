@@ -1,6 +1,7 @@
 // Offline check of the launcher's update check (update_check.h) and install (install.h): versions compared, the
 // newest release, the hash lists, a staged release installed into a folder and put back on a failure.
 #include "launcher_test_kit.h"
+#include "launcher/game_picker.h"
 #include "launcher/mod_catalog.h"
 #include "launcher/mod_update.h"
 #include "mod_api/mod_trust.h"
@@ -637,6 +638,92 @@ int SIM_QVFR_TEST_MAIN() {
             check(!check_against_github(R"({"tag_name":"mod-lmu-v1.2.0","assets":[]})", onTwo.release).empty() &&
                       !check_against_github("Not Found", onTwo.release).empty(),
                   "GitHub check: another release, or none: refused");
+        }
+
+        // The game picker (game_picker.h): when it shows, its rows, Select found games; More games' list; Remove.
+        {
+            const fs::path pkg = folder / "picker", pmods = pkg / "mods";
+            fs::create_directories(pmods);
+            const std::wstring pini = (pkg / "sim-qvfr.ini").wstring();
+            write_file(pini, "[launcher]\r\n");
+            check(picker_start(pini, pmods.wstring()) == PickerStart::Show, "picker: a fresh install shows it");
+            fs::create_directories(pmods / ".backup" / "lmu-1.0.0");
+            write_file((pmods / ".backup" / "lmu-1.0.0" / "mod.json").wstring(), "{}");
+            fs::create_directories(pmods / "hello");
+            write_file((pmods / "hello" / "mod.json").wstring(), "{}");
+            check(picker_start(pini, pmods.wstring()) == PickerStart::Show && installed_first_party_mods(pmods.wstring()).empty(),
+                  "picker: a backup or a community mod doesn't count as installed games");
+            fs::create_directories(pmods / "acc");
+            write_file((pmods / "acc" / "mod.json").wstring(), R"({"id":"acc","version":"1.0.0"})");
+            check(picker_start(pini, pmods.wstring()) == PickerStart::Silent && installed_first_party_mods(pmods.wstring()) ==
+                                                                                       std::set<std::wstring>{L"acc"},
+                  "picker: mods already there (an install from before it): not shown, picked set silently");
+            check(mark_picked(pini) && picker_start(pini, pmods.wstring()) == PickerStart::No,
+                  "picker: [mods] picked set: never again");
+            fs::remove_all(pmods / "acc");
+            check(picker_start(pini, pmods.wstring()) == PickerStart::No, "picker: picked stays picked when mods are removed");
+
+            const auto rel = [](const std::string& id, const std::string& version, const std::string& floor) {
+                const std::string tag = "mod-" + id + "-v" + version, asset = "sqvfr-mod-" + id + "-" + version + ".zip";
+                return R"({"version":")" + version + R"(","tag":")" + tag + R"(","asset":")" + asset +
+                       R"(","url":"https://github.com/Williem3/Sim-QVFR/releases/download/)" + tag + "/" + asset +
+                       R"(","size":2097152,"sha256":")" + std::string(64, 'c') + R"(","minSimQvfr":")" + floor + R"("})";
+            };
+            const auto entry = [&](const std::string& id, const std::string& name, const std::string& latest) {
+                return R"({"id":")" + id + R"(","name":")" + name + R"(","game":")" + id +
+                       R"(","description":"Williem3's (Honest) own mod for )" + name + R"(","latest":)" + latest + "}";
+            };
+            ModsIndex games;
+            std::wstring why;
+            check(parse_mods_index(R"({"schema":1,"mods":[)" + entry("lmu", "Le Mans Ultimate", rel("lmu", "1.0.0", "2.0.0")) +
+                                       "," + entry("scs", "Truck simulators", rel("scs", "1.0.0", "2.0.0")) + "," +
+                                       entry("acc", "Assetto Corsa Competizione", rel("acc", "1.0.0", "2.0.0")) + "," +
+                                       entry("rf2", "rFactor 2", rel("rf2", "1.0.0", "9.0.0")) + "]}",
+                                   games, why),
+                  "picker: the test index reads");
+            fs::create_directories(pkg / "games");
+            write_file((pkg / "games" / "lmu.ini").wstring(), "[quad]\r\n");  // the stable release's settings for LMU
+            const auto found = [](const std::wstring& g) { return g == L"ets2" || g == L"rf2"; };
+            std::vector<PickerEntry> rows = picker_entries(games, {L"acc"}, L"2.0.0-nightly (abc)", found, pkg.wstring());
+            const auto row = [&](const wchar_t* id) -> const PickerEntry* {
+                for (const PickerEntry& e : rows)
+                    if (e.id == id)
+                        return &e;
+                return nullptr;
+            };
+            check(rows.size() == 3 && !row(L"acc") && rows[0].id == L"lmu" && rows[1].id == L"scs" && rows[2].id == L"rf2",
+                  "picker: the index's mods in its order, an installed one left out (More games lists the same)");
+            check(row(L"lmu") && row(L"lmu")->used && !row(L"lmu")->found && row(L"scs") && row(L"scs")->found &&
+                      !row(L"scs")->used && row(L"scs")->games == std::vector<std::wstring>{L"ats", L"ets2"},
+                  "picker: You used this from the stable release's games\\<id>.ini; Found on this PC for any of its games");
+            check(row(L"lmu")->release.fromIndex && row(L"lmu")->size == 2097152 && download_size(row(L"lmu")->size) == L"2.0 MB" &&
+                      download_size(1000) == L"1 KB" && row(L"lmu")->description == L"Williem3's (Honest) own mod for Le Mans Ultimate",
+                  "picker: a row's release, size and description");
+            check(row(L"rf2") && row(L"rf2")->release.tag.empty() && !row(L"rf2")->needsNewer.empty() && row(L"rf2")->found,
+                  "picker: a mod only for a newer Sim-QVFR is listed, saying so, with nothing to install");
+            bool noneTicked = true;
+            for (const PickerEntry& e : rows)
+                noneTicked = noneTicked && !e.ticked;
+            check(noneTicked, "picker: nothing ticked at first");
+            check(select_found(rows) == 1 && row(L"scs")->ticked && !row(L"lmu")->ticked && !row(L"rf2")->ticked,
+                  "picker: Select found games ticks the found ones it can install");
+
+            // Remove (Settings > Mods): Sim-QVFR's own mod into mods\.backup, its games' settings kept, Go back brings it.
+            fs::create_directories(pmods / "lmu");
+            write_file((pmods / "lmu" / "mod.json").wstring(), R"({"id":"lmu","version":"1.0.0"})");
+            write_file((pmods / "lmu" / "sim-qvfr-lmu.dll").wstring(), "lmu");
+            fs::create_directories(pkg / "games" / "lmu");
+            write_file((pkg / "games" / "lmu" / "sim-qvfr-lmu.ini").wstring(), "[quad]\r\nfocus_percent=31\r\n");
+            const InstallResult removed = remove_first_party_mod(pmods.wstring(), L"lmu", L"1.0.0");
+            std::wstring lmuBackup, lmuBackupVersion;
+            check(removed.ok && !fs::exists(pmods / "lmu") && fs::exists(pkg / "games" / "lmu" / "sim-qvfr-lmu.ini") &&
+                      find_mod_backup(pmods.wstring(), L"lmu", lmuBackup, lmuBackupVersion) &&
+                      fs::exists(fs::path(lmuBackup) / "sim-qvfr-lmu.dll"),
+                  "remove: the mod into mods\\.backup, games\\lmu\\ kept");
+            check(!remove_first_party_mod(pmods.wstring(), L"hello", L"0.1").ok && fs::exists(pmods / "hello"),
+                  "remove: never a community mod this way");
+            const InstallResult lmuBack = restore_mod_backup(pmods.wstring(), L"lmu", L"");
+            check(lmuBack.ok && fs::exists(pmods / "lmu" / "sim-qvfr-lmu.dll"), "remove: Go back puts it in place again");
         }
 
         // Adding a mod from a zip (Settings > Mods: Add a mod…, or a zip dropped on the window).
