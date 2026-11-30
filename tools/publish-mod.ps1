@@ -3,6 +3,18 @@
 # hand on the maintainer's PC, like a signed nightly (tools\publish-nightly.ps1).
 #
 #   powershell -ExecutionPolicy Bypass -File tools\publish-mod.ps1 -Mod lmu -NgxSdk <DLSS SDK folder> [-FfxSdk <folder>] [-DryRun]
+#   powershell -ExecutionPolicy Bypass -File tools\publish-mod.ps1 -Mod lmu -FromCI [-RunId <n>] [-DryRun]
+#
+# Two ways to build it: -Local (the default) packages it on this PC (step 2 below); -FromCI has GitHub build it
+# (.github/workflows/mod-build.yml, started with gh for the commit, or the run -RunId names) and only signs here:
+#   - the run must have succeeded, be mod-build.yml of this repository, started by Williem3, on this very commit;
+#   - its artifact (sqvfr-unsigned-mod-<id>-<version>.zip + build.json) is checked: build.json names this commit, mod,
+#     version and floor, the zip is as build.json says, and every file in it as its SHA256.txt lists, nothing more;
+#   - the mod's DLLs signed (the pinned thumbprint checked), Windows Defender's scan, SHA256.txt written again, zipped
+#     as sqvfr-mod-<id>-<version>.zip; and a folder to try it in: the newest signed nightly package in dist\ with this
+#     mod in it (its launcher's path printed), or none, said so;
+#   then steps 4 and 5 as below. -ArtifactFolder <folder> (dry runs only) takes the artifact from a folder instead of a
+#   run, to try all of it before the workflow is on GitHub.
 #
 # Before: raise the mod's "version" in its mod.json (src/games/<game>/mod.json), and its "minSimQvfr" if it now needs a
 # newer Sim-QVFR (a host service appended since); commit and push. Then:
@@ -18,6 +30,10 @@
 #    (tools\mods-index.ps1), and waits for "yes" typed in full. Only then: the tag pushed, the GitHub pre-release made
 #    (gh) and the index uploaded over the mods-index release's. -DryRun stops before that and never signs (-SignDryRun signs anyway).
 param([Parameter(Mandatory = $true)][string]$Mod,
+      [switch]$Local,
+      [switch]$FromCI,
+      [long]$RunId = 0,
+      [string]$ArtifactFolder = '',
       [string]$NgxSdk = '',
       [string]$FfxSdk = '',
       [string]$Branch = 'feature/mod-manager',
@@ -29,7 +45,13 @@ param([Parameter(Mandatory = $true)][string]$Mod,
 $ErrorActionPreference = 'Stop'
 if ($SignDryRun -and -not $DryRun) { throw '-SignDryRun is for dry runs: a published mod is always signed' }
 $NoSign = $DryRun -and -not $SignDryRun
-if (-not $NgxSdk) { throw 'Pass -NgxSdk <folder>: Sim-QVFR''s mods are built with DLSS (package.ps1 explains the folder)' }
+if ($Local -and $FromCI) { throw 'Pass -Local or -FromCI, not both' }
+if ($ArtifactFolder -and -not $DryRun) { throw '-ArtifactFolder is for dry runs: a published mod is built by a checked GitHub run' }
+if ($ArtifactFolder -or $RunId) { $FromCI = $true }
+if (-not $FromCI -and -not $NgxSdk) { throw 'Pass -NgxSdk <folder>: Sim-QVFR''s mods are built with DLSS (package.ps1 explains the folder)' }
+$ciRepo = 'Williem3/Sim-QVFR'
+$ciWorkflow = '.github/workflows/mod-build.yml'
+$ciActor = 'Williem3'
 
 # Sim-QVFR's own mods: their sources (what makes a change theirs) beside the code built into every mod.
 $modSources = @{
@@ -127,28 +149,150 @@ if (-not $ownLog -and -not $sharedLog) {
     Write-Warning "Nothing touched the $Mod mod since $($lastTag): a real run would refuse"
 }
 
-# 2. The nightly package of that commit, signed.
-$package = Join-Path $repo 'package.ps1'
-$packageArgs = @('-Commit', $commit, '-NgxSdk', $NgxSdk, '-Nightly', '-OutputDirectory', $OutputDirectory)
-if ($FfxSdk) { $packageArgs += @('-FfxSdk', $FfxSdk) }
-if (-not $NoSign) { $packageArgs += '-Sign' }
-if (Test-Path -LiteralPath $OutputDirectory) { Remove-Item -LiteralPath $OutputDirectory -Recurse -Force }
-Write-Host "== The nightly package of $short (for the $Mod mod $version)"
-& powershell -ExecutionPolicy Bypass -File $package @packageArgs
-if ($LASTEXITCODE -ne 0) { throw 'The package failed (build, tests, scan or signing): nothing is published' }
-$stage = Get-ChildItem -LiteralPath $OutputDirectory -Directory -Filter 'sqvfr-nightly-*' | Select-Object -First 1
-if (-not $stage) { throw "No sqvfr-nightly-* folder in $OutputDirectory" }
-$coreVersion = ((Get-Content -LiteralPath (Join-Path $stage.FullName 'VERSION.txt') -TotalCount 1) -replace '^Sim-QVFR\s+', '').Trim()
+if (-not $FromCI) {
+    # 2. The nightly package of that commit, signed (-Local, the default).
+    $package = Join-Path $repo 'package.ps1'
+    $packageArgs = @('-Commit', $commit, '-NgxSdk', $NgxSdk, '-Nightly', '-OutputDirectory', $OutputDirectory)
+    if ($FfxSdk) { $packageArgs += @('-FfxSdk', $FfxSdk) }
+    if (-not $NoSign) { $packageArgs += '-Sign' }
+    if (Test-Path -LiteralPath $OutputDirectory) { Remove-Item -LiteralPath $OutputDirectory -Recurse -Force }
+    Write-Host "== The nightly package of $short (for the $Mod mod $version)"
+    & powershell -ExecutionPolicy Bypass -File $package @packageArgs
+    if ($LASTEXITCODE -ne 0) { throw 'The package failed (build, tests, scan or signing): nothing is published' }
+    $stage = Get-ChildItem -LiteralPath $OutputDirectory -Directory -Filter 'sqvfr-nightly-*' | Select-Object -First 1
+    if (-not $stage) { throw "No sqvfr-nightly-* folder in $OutputDirectory" }
+    $coreVersion = ((Get-Content -LiteralPath (Join-Path $stage.FullName 'VERSION.txt') -TotalCount 1) -replace '^Sim-QVFR\s+', '').Trim()
+    $zip = Join-Path $OutputDirectory "sqvfr-mod-$Mod-$version.zip"
+    if (-not (Test-Path -LiteralPath $zip)) { throw "No ${zip}: the package didn't make this mod's zip" }
+    $modDir = Join-Path $stage.FullName "mods\$Mod"
+} else {
+    # 2 (-FromCI). GitHub's build of this commit (mod-build.yml), checked, then signed here.
+    if (Test-Path -LiteralPath $OutputDirectory) { Remove-Item -LiteralPath $OutputDirectory -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
+    $artifact = Join-Path $OutputDirectory 'ci-artifact'
+    if ($ArtifactFolder) {
+        Write-Warning "The artifact is taken from $ArtifactFolder, not a GitHub run: no run checked (dry runs only)"
+        Copy-Item -Recurse -LiteralPath ([IO.Path]::GetFullPath($ArtifactFolder)) -Destination $artifact
+    } else {
+        Invoke-Native 'gh auth status' { gh auth status } | Out-Null
+        if (-not $RunId) {
+            # Started for the branch, building this very commit: the branch's tip on GitHub must be it.
+            $tip = (Invoke-Git rev-parse --verify "origin/$Branch^{commit}" | Select-Object -Last 1).ToString().Trim()
+            if ($tip -ne $commit) { throw "GitHub's $Branch is at $($tip.Substring(0, 7)), not $($short): push it (or pass -RunId of a run of $short)" }
+            $started = (Get-Date).ToUniversalTime().AddSeconds(-5)
+            Write-Host "== GitHub's build of $short ($Mod): starting mod-build.yml"
+            Invoke-Native 'gh workflow run' { gh workflow run mod-build.yml -R $ciRepo --ref $Branch -f "mod=$Mod" -f "ref=$commit" } | Out-Null
+            for ($i = 0; $i -lt 30 -and -not $RunId; ++$i) {
+                Start-Sleep -Seconds 4
+                $runs = (Invoke-Native 'gh run list' {
+                    gh run list -R $ciRepo --workflow mod-build.yml --event workflow_dispatch --branch $Branch -L 10 --json databaseId,headSha,createdAt
+                }) -join "`n" | ConvertFrom-Json
+                $mine = @($runs | Where-Object { $_.headSha -eq $commit -and [DateTime]$_.createdAt -ge $started }) | Select-Object -First 1
+                if ($mine) { $RunId = [long]$mine.databaseId }
+            }
+            if (-not $RunId) { throw 'The mod-build.yml run did not show up on GitHub: look at its Actions page, then pass -RunId' }
+        }
+        Write-Host "== Waiting for run $RunId (gh run watch)"
+        & gh run watch $RunId -R $ciRepo --exit-status
+        $run = (Invoke-Native 'gh api run' { gh api "repos/$ciRepo/actions/runs/$RunId" }) -join "`n" | ConvertFrom-Json
+        $problems = @()
+        if ($run.status -ne 'completed' -or $run.conclusion -ne 'success') { $problems += "it ended $($run.status) / $($run.conclusion)" }
+        if ($run.path -ne $ciWorkflow) { $problems += "it ran $($run.path), not $ciWorkflow" }
+        if ($run.repository.full_name -ne $ciRepo -or $run.head_repository.full_name -ne $ciRepo) { $problems += "it ran in $($run.head_repository.full_name), not $ciRepo" }
+        if ($run.triggering_actor.login -ne $ciActor -or $run.actor.login -ne $ciActor) { $problems += "$($run.triggering_actor.login) started it, not $ciActor" }
+        if ($run.head_sha -ne $commit) { $problems += "it ran on $($run.head_sha), not $commit" }
+        if ($run.event -ne 'workflow_dispatch') { $problems += "it was started by $($run.event), not by hand" }
+        if ($problems) { throw "Run $RunId can't be used: $($problems -join '; ')" }
+        Invoke-Native 'gh run download' { gh run download $RunId -R $ciRepo -n "sqvfr-unsigned-mod-$Mod-$version" -D $artifact } | Out-Null
+    }
+
+    # The artifact: build.json names this commit, mod, version and floor; the zip is the one it names; every file in the
+    # zip is as its SHA256.txt lists, and nothing else is there.
+    $build = Get-Content -LiteralPath (Join-Path $artifact 'build.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $expected = @{ commit = $commit; mod = $Mod; version = $version; minSimQvfr = $floor }
+    foreach ($k in $expected.Keys) {
+        if ([string]$build.$k -ne $expected[$k]) { throw "build.json's $k is '$($build.$k)', not '$($expected[$k])'" }
+    }
+    if (-not $ArtifactFolder -and [string]$build.runId -ne [string]$RunId) { throw "build.json is of run $($build.runId), not $RunId" }
+    $unsignedZip = Join-Path $artifact "sqvfr-unsigned-mod-$Mod-$version.zip"
+    if ($build.zip -ne (Split-Path -Leaf $unsignedZip) -or -not (Test-Path -LiteralPath $unsignedZip)) { throw "The artifact has no $(Split-Path -Leaf $unsignedZip)" }
+    if ((Get-FileHash -LiteralPath $unsignedZip -Algorithm SHA256).Hash -ne $build.zipSha256) { throw 'The zip isn''t the one build.json names (its SHA-256 differs)' }
+    $modDir = Join-Path $OutputDirectory "mod\$Mod"
+    New-Item -ItemType Directory -Force -Path $modDir | Out-Null
+    Expand-Archive -LiteralPath $unsignedZip -DestinationPath $modDir
+    $listText = Get-Content -LiteralPath (Join-Path $modDir 'SHA256.txt') -Raw
+    if (($listText -replace "`r", '').Trim() -ne ([string]$build.sha256Txt -replace "`r", '').Trim()) { throw 'The zip''s SHA256.txt isn''t the one build.json holds' }
+    $listed = @{}
+    foreach ($line in ($listText -split "`r?`n" | Where-Object { $_ })) {
+        if ($line -notmatch '^([0-9A-Fa-f]{64})  (.+)$') { throw "SHA256.txt has a line that isn't '<sha256>  <file>': $line" }
+        $listed[$Matches[2].Replace('/', '\')] = $Matches[1].ToUpperInvariant()
+    }
+    $present = Get-ChildItem -LiteralPath $modDir -Recurse -File | Where-Object { $_.Name -ne 'SHA256.txt' -or $_.DirectoryName -ne $modDir }
+    foreach ($f in $present) {
+        $rel = $f.FullName.Substring($modDir.Length + 1)
+        if (-not $listed.ContainsKey($rel)) { throw "$rel is in the zip but not in its SHA256.txt" }
+        if ((Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash -ne $listed[$rel]) { throw "$rel isn't as its SHA256.txt lists" }
+        $listed.Remove($rel)
+    }
+    if ($listed.Count) { throw "SHA256.txt lists what the zip hasn't: $($listed.Keys -join ', ')" }
+    $coreVersion = [string]$build.coreVersion
+    Write-Host "== GitHub's build checked: $($build.zip) of $short (core $coreVersion$(if ($build.runId) { ", run $($build.runId)" }))"
+
+    # Signed here: only the mod's own DLLs, with the pinned certificate.
+    $dlls = @(Get-ChildItem -LiteralPath $modDir -Recurse -Filter '*.dll' | ForEach-Object { $_.FullName })
+    if (-not $dlls) { throw 'The mod has no DLL' }
+    if (-not $NoSign) {
+        $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+        $signtool = Get-ChildItem -LiteralPath $kits -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.Directory.Name -eq 'x64' } | Sort-Object FullName -Descending | Select-Object -First 1
+        if (-not $signtool) { throw "signtool.exe not found under $kits (install the Windows SDK)" }
+        if (-not (Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Thumbprint -eq $CertificateThumbprint })) {
+            throw "Certificate $CertificateThumbprint is not in CurrentUser\My. Log in to SimplySign Desktop (its tray icon) and try again."
+        }
+        foreach ($dll in $dlls) {
+            Invoke-Native "signing $dll" {
+                & $signtool.FullName sign /sha1 $CertificateThumbprint /fd sha256 /tr 'http://time.certum.pl' /td sha256 /d 'Sim-QVFR' $dll
+            } | Out-Null
+            Invoke-Native "verifying $dll" { & $signtool.FullName verify /pa $dll } | Out-Null
+        }
+    }
+    # Windows Defender's verdict on the files as they ship (runners skip it).
+    & (Join-Path $repo 'tools\defender_scan.ps1') -Folder $modDir
+    if ($LASTEXITCODE -ne 0) { throw 'Windows Defender flagged a file of the mod (defender_scan above): nothing is published' }
+    # SHA256.txt again (the signed DLLs' hashes), as package.ps1 writes it, and the zip players get.
+    Get-ChildItem -LiteralPath $modDir -Recurse -File | Where-Object { $_.Name -ne 'SHA256.txt' } | Sort-Object FullName | ForEach-Object {
+        $relative = $_.FullName.Substring($modDir.Length).TrimStart('\', '/').Replace('\', '/')
+        '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash, $relative
+    } | Set-Content -LiteralPath (Join-Path $modDir 'SHA256.txt') -Encoding ASCII
+    $zip = Join-Path $OutputDirectory "sqvfr-mod-$Mod-$version.zip"
+    Compress-Archive -Path (Join-Path $modDir '*') -DestinationPath $zip
+
+    # A folder to try it in before publishing: the newest signed nightly package in dist\ with this mod in its place.
+    $cores = @(Get-ChildItem -LiteralPath (Join-Path $repo 'dist') -Recurse -Directory -Filter 'sqvfr-nightly-*' -ErrorAction SilentlyContinue |
+               Where-Object { $_.FullName -notlike "$OutputDirectory*" -and (Test-Path -LiteralPath (Join-Path $_.FullName 'sim-qvfr-launcher.exe')) } |
+               Where-Object { $s = Get-AuthenticodeSignature -LiteralPath (Join-Path $_.FullName 'sim-qvfr-launcher.exe')
+                              $s.Status -eq 'Valid' -and $s.SignerCertificate.Thumbprint -eq $CertificateThumbprint } |
+               Sort-Object LastWriteTime -Descending)
+    if ($cores) {
+        $tryFolder = Join-Path $OutputDirectory "try-$Mod-$version"
+        Copy-Item -Recurse -LiteralPath $cores[0].FullName -Destination $tryFolder
+        $target = Join-Path $tryFolder "mods\$Mod"
+        if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+        Copy-Item -Recurse -LiteralPath $modDir -Destination $target
+        Write-Host "Ready to test (the signed core $($cores[0].Name) with this mod): $(Join-Path $tryFolder 'sim-qvfr-launcher.exe')"
+        if ($NoSign) { Write-Host '  (the mod is UNSIGNED in a dry run: that core takes it as a community mod, to approve)' }
+    } else {
+        Write-Host "No signed nightly package in $(Join-Path $repo 'dist'): nothing to try it in here. The mod is in $modDir"
+    }
+}
 if ((Compare-Version $floor $coreVersion) -gt 0) {
     throw "$manifestPath's minSimQvfr $floor is newer than the Sim-QVFR it was built with ($coreVersion)"
 }
-$zip = Join-Path $OutputDirectory "sqvfr-mod-$Mod-$version.zip"
-if (-not (Test-Path -LiteralPath $zip)) { throw "No ${zip}: the package didn't make this mod's zip" }
-$staged = Get-Content -LiteralPath (Join-Path $stage.FullName "mods\$Mod\mod.json") -Raw | ConvertFrom-Json
+$staged = Get-Content -LiteralPath (Join-Path $modDir 'mod.json') -Raw | ConvertFrom-Json
 if ($staged.version -ne $version -or $staged.minSimQvfr -ne $floor) { throw "The packaged mod.json says $($staged.version) / $($staged.minSimQvfr), not $version / $floor" }
 
 # 3. The mod's DLLs signed with Sim-QVFR's own certificate.
-$signatures = foreach ($dll in Get-ChildItem -LiteralPath (Join-Path $stage.FullName "mods\$Mod") -Filter '*.dll') {
+$signatures = foreach ($dll in Get-ChildItem -LiteralPath $modDir -Recurse -Filter '*.dll') {
     $s = Get-AuthenticodeSignature -LiteralPath $dll.FullName
     $ok = $s.Status -eq 'Valid' -and $s.SignerCertificate -and $s.SignerCertificate.Thumbprint -eq $CertificateThumbprint
     if (-not $ok -and -not $NoSign) { throw "$($dll.Name) isn't signed with Sim-QVFR's certificate ($($s.Status)): nothing is published" }
