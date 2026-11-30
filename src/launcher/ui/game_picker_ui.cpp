@@ -28,7 +28,7 @@ namespace simqvfr::launcher::ui::win {
 // A worker's message (kGamesWorkMessage): the index read, or an install's progress, one mod's outcome, or the end.
 struct GamesWork {
     enum class Kind { Index, Progress, OneDone, AllDone } kind = Kind::Index;
-    bool indexOk = false;
+    bool indexOk = false, notPublished = false;
     ModsIndex index;
     std::wstring error;
     size_t row = 0;
@@ -233,7 +233,7 @@ void read_games_index() {
         auto* w = new GamesWork;
         w->kind = GamesWork::Kind::Index;
         std::string body;
-        w->indexOk = fetch_mods_index(body, w->error) && parse_mods_index(body, w->index, w->error);
+        w->indexOk = fetch_mods_index(body, w->error, &w->notPublished) && parse_mods_index(body, w->index, w->error);
         post(w, hwnd);
     }).detach();
     InvalidateRect(app.hwnd, nullptr, FALSE);
@@ -245,6 +245,7 @@ void games_work_done(GamesWork* raw) {
     case GamesWork::Kind::Index:
         app.gamesIndex = w->indexOk ? 2 : 3;
         app.gamesIndexError = w->error;
+        app.gamesNotPublished = !w->indexOk && w->notPublished;
         if (w->indexOk) {
             app.gamesIndexData = std::move(w->index);
             refresh_game_rows();
@@ -291,7 +292,7 @@ void games_work_done(GamesWork* raw) {
 void start_game_picker_if_needed() {
 #if defined(SIM_QVFR_NIGHTLY)
 #if defined(SIM_QVFR_TEST_BUILD)
-    set_test_releases(test_releases_folder(app.ini));
+    set_test_releases(test_releases_folder(fs::path(app.ini).parent_path().wstring()));  // test-releases.txt by the exe
 #endif
     if (!app.iniFound)
         return;
@@ -386,14 +387,20 @@ void game_picker_overlay() {
         cv.text(text, t::kCallout, {list.x, ry + 12, inner, 20}, col(app.c->label_secondary));
         reader_text({list.x, ry + 12, inner, 20}, text);
     } else if (app.gamesIndex == 3) {
-        const std::wstring text = trf(L"The list of Sim-QVFR’s games couldn’t be read ({why}). Retry, or skip for now: you "
-                                      L"can add games later in Settings > Mods, or add a mod’s zip with Add Mod….",
-                                      {{L"why", app.gamesIndexError}});
+        // Nothing published yet (GitHub's 404) said plainly; the technical detail on a smaller second line.
+        const std::wstring text =
+            app.gamesNotPublished
+                ? tr(L"No games are published yet. Try again later, or add a mod’s zip with Add Mod… in Settings > Mods.")
+                : tr(L"The list of Sim-QVFR’s games couldn’t be read. Retry, or skip for now: you can add games later in "
+                     L"Settings > Mods, or add a mod’s zip with Add Mod….");
         const float th = cv.measure_height(text, t::kCallout, inner);
         cv.text(text, t::kCallout, {list.x, ry + 8, inner, th + 2}, col(app.c->label), Align::Leading, false, true);
         reader_text({list.x, ry + 8, inner, th}, text);
+        cv.text(fit(app.gamesIndexError, t::kSubheadline, inner), t::kSubheadline, {list.x, ry + 12 + th, inner, 16},
+                col(app.c->label_secondary));
+        reader_text({list.x, ry + 12 + th, inner, 16}, app.gamesIndexError);
         const std::wstring retry = tr(L"Retry");
-        button(kPickerRetryIndex, {list.x, ry + 16 + th, button_width(retry), t::kControlHeight}, retry, Btn::Secondary);
+        button(kPickerRetryIndex, {list.x, ry + 36 + th, button_width(retry), t::kControlHeight}, retry, Btn::Secondary);
     } else if (app.gameRows.empty()) {
         const std::wstring text = tr(L"Every game Sim-QVFR offers is installed already.");
         cv.text(text, t::kCallout, {list.x, ry + 12, inner, 20}, col(app.c->label_secondary));
@@ -532,7 +539,10 @@ void more_games_group(Body& b) {
         return;
     }
     if (app.gamesIndex == 3) {
-        b.action(tr(L"The list couldn’t be read"), app.gamesIndexError, kPickerRetryIndex, tr(L"Retry"));
+        b.action(app.gamesNotPublished ? tr(L"No games are published yet") : tr(L"The list couldn’t be read"),
+                 app.gamesNotPublished ? trf(L"Try again later, or add a mod’s zip with Add Mod…. ({why})", {{L"why", app.gamesIndexError}})
+                                       : app.gamesIndexError,
+                 kPickerRetryIndex, tr(L"Retry"));
         return;
     }
     if (app.gameRows.empty()) {

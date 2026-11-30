@@ -319,11 +319,21 @@ std::wstring testReleases;  // set_test_releases (a test build only)
 }  // namespace
 
 #if defined(SIM_QVFR_TEST_BUILD)
-std::wstring test_releases_folder(const std::wstring& ini) {
-    wchar_t value[MAX_PATH] = {};
-    GetPrivateProfileStringW(L"mods", L"test_releases", L"", value, MAX_PATH, ini.c_str());
+std::wstring test_releases_folder(const std::wstring& launcherFolder) {
+    std::string text;
+    if (!read_text(fs::path(launcherFolder) / L"test-releases.txt", text))
+        return {};
+    std::string line = text.substr(0, text.find_first_of("\r\n"));
+    if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF)  // a UTF-8 BOM
+        line = line.substr(3);
+    while (!line.empty() && (line.back() == ' ' || line.back() == '\t'))
+        line.pop_back();
+    const int n = MultiByteToWideChar(CP_UTF8, 0, line.data(), static_cast<int>(line.size()), nullptr, 0);
+    std::wstring folder(static_cast<size_t>(n > 0 ? n : 0), L'\0');
+    if (n > 0)
+        MultiByteToWideChar(CP_UTF8, 0, line.data(), static_cast<int>(line.size()), folder.data(), n);
     std::error_code ec;
-    return value[0] && fs::is_directory(value, ec) ? std::wstring(value) : std::wstring();
+    return !folder.empty() && fs::is_directory(folder, ec) ? folder : std::wstring();
 }
 void set_test_releases(const std::wstring& folder) { testReleases = folder; }
 #endif
@@ -360,8 +370,10 @@ std::wstring needs_newer_core_notice(const std::wstring& name, const std::wstrin
                {{L"mod", name}, {L"version", version}, {L"needs", needs}});
 }
 
-bool fetch_mods_index(std::string& body, std::wstring& error) {
+bool fetch_mods_index(std::string& body, std::wstring& error, bool* notPublished) {
     body.clear();
+    if (notPublished)
+        *notPublished = false;
     if (test_releases_on()) {  // a test build's stand-in (set_test_releases)
         std::error_code ec;
         const fs::path file = fs::path(testReleases) / L"sqvfr-mods-index.json";
@@ -412,6 +424,8 @@ bool fetch_mods_index(std::string& body, std::wstring& error) {
             }
             if (status != 200)
                 error = trf(L"GitHub answered {status}", {{L"status", std::to_wstring(status)}});
+            if (status == 404 && notPublished)
+                *notPublished = true;
         } else {
             error = tr(L"GitHub could not be reached");
         }

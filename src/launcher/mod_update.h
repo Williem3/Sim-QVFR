@@ -91,16 +91,18 @@ std::wstring check_against_github(const std::string& releaseJson, const ModRelea
 
 // GETs kModsIndexUrl (HTTPS, the repository's release download, following GitHub's redirect), at most
 // kModsIndexMaxBytes. False with `error`: offline, not there yet (404), too large.
-bool fetch_mods_index(std::string& body, std::wstring& error);
+// `notPublished`: GitHub has no mods index (404): nothing is published yet, which the window says plainly.
+bool fetch_mods_index(std::string& body, std::wstring& error, bool* notPublished = nullptr);
 
 // ---- Test packages only: compiled in with CMake SIM_QVFR_TEST_BUILD (package.ps1 -TestBuild), never in a package
 // that is published (publish-nightly.ps1 and publish-mod.ps1 never pass it; the launcher says TEST BUILD) ----
 #if defined(SIM_QVFR_TEST_BUILD)
-// [mods] test_releases=<folder> of `ini`: a stand-in for GitHub's mods index and mod releases, for trying the game
-// picker before anything is published. <folder>\sqvfr-mods-index.json is the index, <folder>\<tag>\<asset> each
+// test-releases.txt in `launcherFolder` (its first line a folder): a stand-in for GitHub's mods index and mod releases,
+// for trying the game picker before anything is published. A file of its own, never sim-qvfr.ini: an install that
+// keeps or copies settings (the installer's portable copy) can't lose it. <folder>\sqvfr-mods-index.json is the index, <folder>\<tag>\<asset> each
 // release's zip. Its installs skip GitHub's digest (there is no GitHub) and the signature rule (a test package's mods
 // aren't signed); the index's SHA-256, the zip's SHA256.txt and every other check stay. Empty: off.
-std::wstring test_releases_folder(const std::wstring& ini);
+std::wstring test_releases_folder(const std::wstring& launcherFolder);
 // Turns the stand-in on for this process (fetch_mods_index, install_mod_release read it); empty: off.
 void set_test_releases(const std::wstring& folder);
 #endif

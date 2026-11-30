@@ -75,6 +75,15 @@ bool trusted_download(const std::string& url);
 // Whether this launcher runs from a packaged install (VERSION.txt next to it).
 bool packaged_install(const std::wstring& folder);
 
+// The installer's entry in Settings > Apps (packaging/installer/sim-qvfr.iss: HKCU, per user, its AppId).
+inline constexpr wchar_t kAppsEntryKey[] =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{A15D5C86-8B48-4FC6-87CF-4C414F94F710}_is1";
+// After the launcher updated itself (or went back) in an installed copy: the Apps entry shows `version` ("2.0.0-nightly
+// (abc1234)" -> "2.0.0-nightly", as the installer writes it). Only when the entry (HKCU `key`) exists and its
+// InstallLocation is `folder`: a portable copy, or another install's entry, is left alone; a "dev" build changes nothing.
+// True when it wrote a new DisplayVersion.
+bool sync_apps_version(const std::wstring& folder, const std::wstring& version, const wchar_t* key = kAppsEntryKey);
+
 // Where an install stands, for the window (step and a share of it, 0..1), and its outcome.
 struct InstallProgress {
     std::wstring step;
