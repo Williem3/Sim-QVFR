@@ -40,7 +40,10 @@ using mod_api::ModTrust;
 struct ModWork {
     enum class Kind { Check, Install, Restore, Stage } kind = Kind::Check;
     std::wstring id, error;
-    std::string body;  // Check: Sim-QVFR's releases JSON
+    std::string body;  // Check: Sim-QVFR's releases JSON (only when the mods index couldn't be read)
+    bool haveIndex = false;  // Check: the mods index read (mod_update.h parse_mods_index)
+    ModsIndex index;
+    std::wstring indexError;  // why it couldn't be, for the log's sake only: the releases list stands in
     // Check: each community mod's own releases (mod.json "updates"), by mod id: its JSON, or why it couldn't be read.
     std::map<std::wstring, std::string> community;
     std::map<std::wstring, std::wstring> communityErrors;
@@ -63,6 +66,22 @@ std::wstring core_version() {
     const std::string v = SIM_QVFR_VERSION;
     return std::wstring(v.begin(), v.end());
 }
+
+}  // namespace
+
+std::wstring launcher_mods_folder() { return mods_folder_path(); }
+
+std::set<std::wstring> installed_own_mods() {
+    if (!app.modsRead)
+        mods_refresh();
+    std::set<std::wstring> out;
+    for (const ModEntry& m : app.mods)
+        if (mod_api::first_party_mod(m.id) && m.error.empty() && !m.developer)
+            out.insert(m.id);
+    return out;
+}
+
+namespace {
 
 std::wstring short_hash(const std::string& sha) { return std::wstring(sha.begin(), sha.begin() + std::min<size_t>(12, sha.size())); }
 
@@ -87,7 +106,12 @@ void start_mods_check() {
     std::thread([hwnd = app.hwnd, repos, local = developer_releases_folder(app.ini)] {
         auto* w = new ModWork;
         w->kind = ModWork::Kind::Check;
-        fetch_releases(w->body, w->error, kModReleasesApiPath);
+        // Sim-QVFR's own mods: the mods index first (the newest release this Sim-QVFR can run); missing or unreadable,
+        // the releases list as before.
+        std::string index;
+        w->haveIndex = fetch_mods_index(index, w->indexError) && parse_mods_index(index, w->index, w->indexError);
+        if (!w->haveIndex)
+            fetch_releases(w->body, w->error, kModReleasesApiPath);
         for (const auto& [id, repo] : repos) {
             std::string body;
             std::wstring error;
@@ -209,6 +233,30 @@ void remove_mod(size_t i) {
     const ModEntry& m = app.mods[i];
     if (m.developer) {  // the developer's own build folder: theirs to change, never the Recycle Bin's
         notify(tr(L"Not removed"), tr(L"This mod is in your developer folder: remove it there, or turn developer mode off."));
+        return;
+    }
+    if (mod_api::first_party_mod(m.id)) {  // Sim-QVFR's own: into mods\.backup, so More games can bring it back
+        if (game_running()) {
+            notify(tr(L"Not removed"), tr(L"Close the game first: the mod’s DLL is in use."));
+            return;
+        }
+        Sheet s;
+        s.title = trf(L"Remove {mod}?", {{L"mod", m.name}});
+        s.text = tr(L"Its games leave the rail, and its files go to the mods folder’s backup: More games from Sim-QVFR "
+                    L"can bring it back, or install it again. Your settings for its games stay.");
+        s.buttons = {tr(L"Cancel"), tr(L"Remove")};
+        s.focus = 0;
+        s.danger = true;
+        s.done = [id = m.id, version = m.version](int button, const std::wstring&) {
+            if (button != 1)
+                return;
+            const InstallResult r = remove_first_party_mod(mods_folder_path(), id, version);
+            app.modsMessage = r.ok ? tr(L"Removed: its games left the rail. More games from Sim-QVFR can bring it back.") : r.error;
+            app.modsTone = r.ok ? 0 : 2;
+            mods_refresh();
+            refresh_game_rows();  // More games lists it again
+        };
+        open_sheet(std::move(s));
         return;
     }
     Sheet s;
@@ -476,7 +524,7 @@ std::vector<PillSpec> row_pills(size_t i) {
 
 constexpr float kModRowH = 56;
 
-// One group of the list ("Built in", "Third-party"): its heading and caption, then its rows in a rounded card; each row
+// One group of the list ("Sim-QVFR's own", "Third-party"): its heading and caption, then its rows in a rounded card; each row
 // opens the mod's Details.
 void mod_group(Body& b, const std::wstring& title, const std::wstring& caption, const std::vector<size_t>& rows) {
     if (rows.empty())
@@ -544,11 +592,10 @@ Banner banner_of(const ModEntry& m, const ModStatus& st) {
                    L"only: it never runs while a game’s anti-cheat is active. Still a third-party mod in logs and "
                    L"reports.")};
     switch (st.offline.trust) {
-    case ModTrust::Official: return {0, tr(L"Official mod"), tr(L"Made and signed by Sim-QVFR. It runs in every launch.")};
+    case ModTrust::Official: return {0, tr(L"Sim-QVFR’s own mod, signed by Williem3"), tr(L"It runs in every launch.")};
     case ModTrust::FirstPartyUnsignedBuild:
-        return {3, tr(L"Built in, unsigned test build"),
-                tr(L"Comes with this test build of Sim-QVFR. This build isn’t signed, so the mod stays off while a game’s "
-                   L"anti-cheat is active.")};
+        return {3, tr(L"Sim-QVFR’s own mod, unsigned test build"),
+                tr(L"This build isn’t signed, so the mod stays off while a game’s anti-cheat is active.")};
     case ModTrust::Community:
         if (!st.facts.signatureTrusted)
             return {1, tr(L"Third-party mod, not signed"),
@@ -762,6 +809,7 @@ float details_content(size_t i, float x, float y, float w, bool draw) {
             rows.push_back({tr(L"Updates"), [&m, n, own](float vx, float vy, float vw, bool d) {
                                 const auto it = app.modReleases.find(m.id);
                                 const auto failed = app.modUpdateErrors.find(m.id);
+                                const auto tooOld = app.modNeedsNewerCore.find(m.id);
                                 const bool newer = update_available(static_cast<size_t>(n));
                                 std::wstring folder, backupVersion;
                                 const bool backup = find_mod_backup(mods_folder_path(), m.id, folder, backupVersion);
@@ -769,6 +817,7 @@ float details_content(size_t i, float x, float y, float w, bool draw) {
                                 const std::wstring text =
                                     !m.updatesProblem.empty()             ? trf(L"None offered: {why}.", {{L"why", m.updatesProblem}})
                                     : newer                               ? trf(L"Version {version} is available.", {{L"version", it->second.version}}) + from
+                                    : tooOld != app.modNeedsNewerCore.end() ? tooOld->second
                                     : !app.modsChecked                    ? tr(L"Not checked yet: Check for Updates.")
                                     : failed != app.modUpdateErrors.end() ? trf(L"Couldn’t check: {why}.", {{L"why", failed->second}})
                                     : it != app.modReleases.end()         ? tr(L"Up to date.") + from
@@ -909,7 +958,6 @@ void mod_details_overlay() {
     }
     const ModEntry& m = app.mods[i];
     const ModStatus& st = app.modStatus[i];
-    const bool own = mod_api::first_party_mod(m.id);
     Canvas& cv = app.canvas;
     const float W = cv.width(), H = cv.height();
     cv.fill({0, 0, W, H}, {0, app.dark ? 0.45f : 0.25f});
@@ -942,14 +990,17 @@ void mod_details_overlay() {
     const Rect body{card.x + pad, card.y + headerH, inner, h - headerH - footerH - 8};
     app.modDetailScrollMax = std::max(0.0f, contentH - body.h);
     app.modDetailScroll = std::clamp(app.modDetailScroll, 0.0f, app.modDetailScrollMax);
+    app.modDetailCard = card;
     cv.push_clip(body);
+    const size_t firstHit = app.hits.size();
     details_content(i, body.x, body.y - app.modDetailScroll, body.w, true);
+    clip_hits_since(firstHit, body);
     cv.pop_clip();
-    // Footer: Remove Mod… (not Sim-QVFR's own) leading; View Source and the main button trailing.
+    // Footer: Remove Mod… leading; View Source and the main button trailing.
     const float fy = card.bottom() - footerH;
     cv.line(card.x, fy + 0.5f, card.right(), fy + 0.5f, col(app.c->separator), 1);
     const float by = fy + (footerH - t::kControlHeight) / 2;
-    if (!own) {
+    {  // Sim-QVFR's own too: into mods\.backup (remove_mod)
         const std::wstring label = tr(L"Remove Mod…");
         button(kModDetailRemove, {card.x + pad - 8, by, button_width(label), t::kControlHeight}, label, Btn::Danger);
     }
@@ -1058,6 +1109,7 @@ void mods_work_done(ModWork* raw) {
             return;
         }
         app.modReleases.clear();
+        app.modNeedsNewerCore.clear();
         const bool nightly = channel_named(SIM_QVFR_CHANNEL) == Channel::Nightly;
         int available = 0;
         app.modUpdateErrors = w->communityErrors;
@@ -1065,10 +1117,19 @@ void mods_work_done(ModWork* raw) {
             ModRelease r;
             const bool own = mod_api::first_party_mod(m.id);
             const auto c = w->community.find(m.id);
-            const bool found = own ? newest_mod_release(w->body, m.id, nightly, r)
-                                   : c != w->community.end() &&
-                                         newest_community_release(c->second, m.updatesRepo, m.updatesAsset,
-                                                                  m.updatesPrerelease, r);
+            bool found = false;
+            if (own && w->haveIndex) {
+                const ModIndexPick pick = pick_mod_release(w->index, m.id, core_version());
+                found = pick.found;
+                r = pick.release;
+                if (pick.blocked && compare_mod_versions(m.version, pick.blockedVersion) < 0)
+                    app.modNeedsNewerCore[m.id] =
+                        needs_newer_core_notice(m.name.empty() ? m.id : m.name, pick.blockedVersion, pick.blockedNeeds);
+            } else {
+                found = own ? newest_mod_release(w->body, m.id, nightly, r)
+                            : c != w->community.end() &&
+                                  newest_community_release(c->second, m.updatesRepo, m.updatesAsset, m.updatesPrerelease, r);
+            }
             if (!found)
                 continue;
             if (compare_mod_versions(m.version, r.version) < 0)
@@ -1095,6 +1156,10 @@ void mods_work_done(ModWork* raw) {
         app.modsTone = 2;
     }
     mods_refresh();
+#if defined(SIM_QVFR_NIGHTLY)
+    if (w->result.ok)
+        refresh_game_rows();  // More games: a mod gone back to may be listed again, or no longer
+#endif
     // A community mod's new file: still approved (its author signed it as the approved one), or to approve again.
     if (w->result.ok && !mod_api::first_party_mod(w->id))
         for (size_t k = 0; k < app.mods.size() && k < app.modStatus.size(); ++k)
@@ -1169,6 +1234,7 @@ void mods_refresh() {
     app.modStatus.clear();
     for (const ModEntry& m : app.mods)
         app.modStatus.push_back(mod_status(m, app.ini, app.coreOfficial));
+    keep_selected_game_shown();  // a nightly's rail follows the installed mods: the selected one's mod may have gone
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
 
@@ -1379,7 +1445,7 @@ void settings_rows_of(Body& b, size_t i, int section) {
             tip_hits(id, s.tooltip);
     }
 }
-
+
 void settings_rows(Body& b, size_t i, int section) {
     const ModEntry& m = app.mods[i];
     if (section >= 0 && static_cast<size_t>(section) < m.settings.size()) {
@@ -1526,6 +1592,9 @@ bool mods_press(Ctl id, int option) {
     }
     if (id == kModsCheck) {
         start_mods_check();
+#if defined(SIM_QVFR_NIGHTLY)
+        read_games_index();  // More games from Sim-QVFR too
+#endif
         return true;
     }
     if (id >= kModInstall0 && id <= kModInstallLast) {
@@ -1678,8 +1747,11 @@ float settings_pane(float x, float y, float w, bool draw) {
         if (!first.sdk.empty())
             ownCaption += (ownCaption.empty() ? L"" : L" · ") + trf(L"SDK {version}", {{L"version", first.sdk}});
     }
-    mod_group(b, tr(L"Built in"), ownCaption, own);
+    mod_group(b, tr(L"Sim-QVFR’s own"), ownCaption, own);
     mod_group(b, tr(L"Third-party"), tr(L"Not made by Sim-QVFR"), others);
+#if defined(SIM_QVFR_NIGHTLY)
+    more_games_group(b);  // Sim-QVFR's own mods not installed (game_picker_ui.cpp)
+#endif
     if (!app.modsDeveloperFolder.empty()) {  // developer mode on: always said, even with no mod in the folder yet
         const std::wstring label = trf(L"Developer mode is on: mods in {folder} load without approval, offline only.",
                                        {{L"folder", app.modsDeveloperFolder}});

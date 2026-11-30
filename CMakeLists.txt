@@ -19,7 +19,7 @@ set(SIM_QVFR_PCH <algorithm> <atomic> <cmath> <cstdint> <cstdio> <cstring> <file
   <windows.h>)
 
 # The release this code is headed for: the About pane names it, and package.ps1 uses it when -Version is left out.
-set(SIM_QVFR_RELEASE "1.2.4-beta")
+set(SIM_QVFR_RELEASE "2.0.0")
 set(SIM_QVFR_VERSION "dev" CACHE STRING "Version shown by the launcher (package.ps1 sets it)")
 # The release channel (docs/architecture/mod-manager-plan.md "Nightly channel"): stable, or nightly (package.ps1 -Nightly).
 # A nightly launcher's update check looks only at sqvfr-nightly-*.zip packages, a stable one only at sim-qvfr-*.zip.
@@ -44,6 +44,12 @@ foreach(_game SCS XPLANE ACE LMU RF2 ACC)
   unset(SIM_QVFR_${_game}_AS_MOD CACHE)
   set(SIM_QVFR_${_game}_AS_MOD ${SIM_QVFR_GAMES_AS_MODS})
 endforeach()
+# A test package (package.ps1 -TestBuild, never published): the launcher may take the game picker's mods from a local
+# stand-in ([mods] test_releases, mod_update.h) and says TEST BUILD.
+option(SIM_QVFR_TEST_BUILD "A test package: the mods index and mod releases from a local stand-in" OFF)
+if(SIM_QVFR_TEST_BUILD)
+  add_compile_definitions(SIM_QVFR_TEST_BUILD=1)
+endif()
 # A development build (version "dev") or a release: diagnostic hotkeys and switches exist in development builds only
 # (src/dev_build.h).
 if(SIM_QVFR_VERSION STREQUAL "dev")
@@ -215,7 +221,7 @@ add_library(sim_qvfr_core STATIC
   src/quad/compositor.cpp src/quad/helmet_pieces.cpp src/quad/d3d11_compositor.cpp src/quad/d3d11_view_resample.cpp src/quad/d3d11_depth_probe.cpp src/quad/d3d11_fixation.cpp src/quad/focus_outline.cpp src/quad/settings_menu.cpp src/quad/menu_panel.cpp
   src/quad/osd.cpp src/quad/osd_panel.cpp src/quad/showcase.cpp src/quad/shared_state.cpp src/quad/qvfr_optimizer.cpp src/cheeky/cheeky_host.cpp
   src/input/hotkeys.cpp src/profile/profiles.cpp src/input/pad_input.cpp)
-target_include_directories(sim_qvfr_core PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_include_directories(sim_qvfr_core PRIVATE src ${THIRD_PARTY}/openxr/include ${CMAKE_CURRENT_BINARY_DIR}/generated)  # launcher_version.h: the core's version (mod_api/mod_loader.cpp)
 target_compile_definitions(sim_qvfr_core PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(sim_qvfr_core PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(sim_qvfr_core PUBLIC minhook bcrypt wintrust crypt32 d3d12 dxgi d3dcompiler windowscodecs ole32 shell32 pdh dinput8 dxguid)
@@ -1034,7 +1040,7 @@ add_library(sim_qvfr_launcher_shared OBJECT src/games/games.cpp src/launcher/set
   src/launcher/game_tabs.cpp src/launcher/lmu_game_settings.cpp src/launcher/game_settings_snapshot.cpp src/launcher/report.cpp src/launcher/launch_plan.cpp src/launcher/layer_order.cpp
   src/launcher/explicit_layers.cpp src/launcher/session_history.cpp src/launcher/preflight.cpp src/input/hotkeys.cpp
   src/launcher/leftovers.cpp
-  src/launcher/log_retention.cpp src/launcher/signature_check.cpp src/launcher/mod_catalog.cpp src/launcher/mod_update.cpp src/launcher/crash_blame.cpp src/launcher/safe_mode.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp
+  src/launcher/log_retention.cpp src/launcher/signature_check.cpp src/launcher/mod_catalog.cpp src/launcher/mod_update.cpp src/launcher/game_picker.cpp src/launcher/crash_blame.cpp src/launcher/safe_mode.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp
   src/profile/profiles.cpp src/launcher/update_check.cpp src/launcher/install.cpp src/quad/osd.cpp)
 target_include_directories(sim_qvfr_launcher_shared PRIVATE src)
 target_compile_definitions(sim_qvfr_launcher_shared PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -1072,7 +1078,7 @@ add_executable(sim_qvfr_launcher WIN32 src/launcher/main.cpp src/input/pad_input
   src/launcher/ui/controls.cpp src/launcher/ui/help.cpp src/launcher/ui/sheet.cpp src/launcher/ui/form.cpp
   src/launcher/ui/pane_checks.cpp src/launcher/ui/pane_profiles.cpp src/launcher/ui/picture.cpp src/launcher/ui/headset.cpp src/launcher/ui/developer.cpp src/launcher/ui/card.cpp
   src/launcher/ui/pane_foveation.cpp src/launcher/ui/pane_menu.cpp
-  src/launcher/ui/pane_hotkeys.cpp src/launcher/ui/pane_games.cpp src/launcher/ui/pane_mods.cpp src/launcher/ui/pane_lmu_game.cpp src/launcher/ui/pane_layers.cpp
+  src/launcher/ui/pane_hotkeys.cpp src/launcher/ui/pane_games.cpp src/launcher/ui/pane_mods.cpp src/launcher/ui/game_picker_ui.cpp src/launcher/ui/pane_lmu_game.cpp src/launcher/ui/pane_layers.cpp
   src/launcher/ui/pane_diagnostics.cpp src/launcher/ui/pane_report.cpp src/launcher/ui/pane_about.cpp
   src/launcher/ui/panels.cpp src/launcher/ui/overview.cpp src/launcher/ui/accessibility.cpp src/launcher/ui/chrome.cpp src/launcher/ui/shell.cpp src/launcher/ui/search.cpp src/launcher/ui/pointer.cpp
   src/launcher/ui/input.cpp)
@@ -1311,5 +1317,13 @@ foreach(_test IN LISTS _tests)
       TIMEOUT 120)
   endif()
 endforeach()
+# Tests that measure the machine's own timing run alone (ctest waits for the others, then starts nothing beside them).
+# Side by side with the suite, which keeps every logical processor busy, they measure the contention instead:
+# - load_test's live check compares the CPU sampler's share for a spinning thread with what the thread counted itself;
+#   on a saturated machine the two drift apart by 6-9 points (78 vs 85%, 70 vs 79%), past its 5-point tolerance.
+# - turbo_test's frame loop checks the game's xrWaitFrame returns within 3 ms instead of blocking for an 8 ms display
+#   slot; the call takes only a mutex, but a descheduled game thread misses that budget.
+# Both passed every time alone. Run serially, they keep their tolerances and still prove the same things.
+set_tests_properties(load_test turbo_test PROPERTIES RUN_SERIAL TRUE)
 add_test(NAME test_scratch COMMAND ${CMAKE_COMMAND} -E make_directory ${_scratch_folders})
 set_tests_properties(test_scratch PROPERTIES FIXTURES_SETUP test_scratch)

@@ -351,7 +351,7 @@ void rail(float H) {
     const games::GameInfo* const* all = games::all_games(count);
     std::vector<int> shown;
     for (std::size_t i = 0; i < count; ++i)
-        if (game_shown(*all[i]) || all[i] == &games::launcher_game())
+        if (game_shown(*all[i]) || (all[i] == &games::launcher_game() && game_available(*all[i])))  // a nightly: only installed
             shown.push_back(static_cast<int>(i));
     const float room = H - top - bottomH;
     const bool names = !compact && !shown.empty() && room / shown.size() >= 64;

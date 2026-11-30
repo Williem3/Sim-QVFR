@@ -231,6 +231,7 @@ void paint() {
     if (app.searchOpen)
         search_card();
     panel_overlay();  // over the page; only it answers while open
+    game_picker_overlay();  // a nightly's first start: over the page and any panel; only it answers while open
     if (app.sheet.open)
         sheet_card();  // over everything: nothing under it answers
     else

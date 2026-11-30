@@ -32,8 +32,8 @@ In the Sim-QVFR repository the headers are in `src/mod_api/` and `third_party/op
 
 ## 1. Install a nightly and get the SDK
 
-1. From Sim-QVFR's GitHub releases, take the newest **nightly** (`sqvfr-nightly-<version>.zip`, a pre-release tagged
-   `v<version>-nightly.<date>`) and unzip it to a folder of its own. Keep any stable Sim-QVFR you have elsewhere: a
+1. From Sim-QVFR's GitHub releases, take the newest **nightly** (`sqvfr-nightly-<release>.zip`, a pre-release tagged
+   `v<release>-nightly`, such as `v2.0.0-nightly`) and unzip it to a folder of its own. Keep any stable Sim-QVFR you have elsewhere: a
    nightly never touches it, and its launcher's **Settings > Release channel** goes back to stable when you're done.
    (The `nightly-unsigned` pre-release is an automatic build of the newest commit: fine for trying things, but its files
    aren't signed and it has no DLSS.)
@@ -194,8 +194,9 @@ Players update your mod from **Settings > Mods**: **Check for Updates**, then **
 - `asset`: your release zip's name, with one `*` for the version: `mymod-beta-*.zip` matches `mymod-beta-0.2.0.zip`,
   version 0.2.0. Always the zip `sqvfr_mod_zip_<name>` makes (your mod's folder), never a bare DLL.
 - `prerelease`: true if your GitHub pre-releases count too.
-- `minSimQvfr` (optional): the oldest Sim-QVFR your mod needs, when it uses a service added after ABI 1 froze. An
-  older Sim-QVFR won't install the update, and tells the player to update Sim-QVFR first.
+- `minSimQvfr` (optional): the oldest Sim-QVFR your mod needs, when it uses a service added after ABI 1 froze, as
+  plain release numbers (`2.0.0`, never a nightly's suffix). An older Sim-QVFR won't install the update, and tells
+  the player to update Sim-QVFR first.
 
 To release: raise `version` in `mod.json`, build the zip, and publish a GitHub release of that repository with the zip
 as an asset, named by your pattern. The launcher compares versions by their numbers, so 0.10.0 is newer than 0.9.0.

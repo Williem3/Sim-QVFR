@@ -520,8 +520,10 @@ std::vector<Tile> game_tiles() {
     if (const double target = target_hz(); !sessions.empty() && target > 0 && sessions.front()->fps < target * 0.97)
         diag.chip = trf(L"Below {fps} fps", {{L"fps", fixed(L"%.0f", target)}});
     out.push_back(diag);
-    std::size_t count = 0;
-    games::all_games(count);
+    std::size_t all = 0, count = 0;
+    const games::GameInfo* const* list = games::all_games(all);
+    for (std::size_t i = 0; i < all; ++i)
+        count += game_available(*list[i]) ? 1 : 0;  // a nightly: the games whose mod is installed
     const games::GameInfo& game = games::launcher_game();
     out.push_back({tr(L"Games"),
                    trn(static_cast<long long>(count), L"{shown} of {count} game shown",
@@ -701,7 +703,9 @@ float overview_page(float x, float y, float w, bool draw) {
     float ry = side ? y : y + ph + 24;
     if (app.sessions.empty()) {  // no race yet with Sim-QVFR: what to do, in one line
         const std::wstring hello =
-            tr(L"You’re set. Pick your game on the left, then press Launch. Changes here save as you make them.");
+            game_available(games::launcher_game())
+                ? tr(L"You’re set. Pick your game on the left, then press Launch. Changes here save as you make them.")
+                : tr(L"No games yet: press Launch to choose the games you play, or add them in Settings > Mods.");
         const float th = app.canvas.measure_height(hello, t::kBody, rw - 2 * kTilePad - 8);
         const Rect r{rx, ry, rw, th + 2 * 12};
         if (draw) {

@@ -28,12 +28,21 @@ std::wstring mod_dll_path(const wchar_t* folder, const wchar_t* dll);
 std::unique_ptr<PluginAdapter> load_mod_dll(const std::wstring& path, const games::GameInfo* game, std::string& why,
                                            const std::string& modId = {}, bool firstParty = false);
 
+// This core's version (SIM_QVFR_VERSION: "2.0.0-nightly (abc1234)" in a package, "dev" in a development build).
+std::wstring core_version();
+// Why the mod in `modFolder` can't run on Sim-QVFR `core`: its mod.json "minSimQvfr" is newer (version_compare.h,
+// the launcher's comparison). Empty when it can: no floor, no mod.json, or a core of no known version (a development
+// build).
+std::string mod_needs_newer_core(const std::wstring& modFolder, const std::wstring& core);
+
 // Mod `id` at `path`, checked first (mod_trust.h decide_mod_trust): its file held open against changes from the check
 // until it is loaded, its approval read from `ini`. `verdict` says what it was taken for, or why it was refused (then
-// null, nothing loaded).
+// null, nothing loaded). A mod that needs a newer Sim-QVFR than `core` (mod_needs_newer_core) is refused before the
+// trust check.
 std::unique_ptr<PluginAdapter> load_checked_mod(const std::wstring& path, const std::wstring& id, const std::wstring& ini,
                                                 const games::GameInfo* game, bool firstPartyPath, bool onlineLaunch,
-                                                TrustVerdict& verdict, std::string& why);
+                                                TrustVerdict& verdict, std::string& why,
+                                                const std::wstring& core = core_version());
 
 // A loaded mod's own settings, for the headset menu (quad/settings_menu.h MenuMod): its id (its mods\<id> folder, its
 // ini section [mod_<id>]), its name (mod.json "name"; its id without one) and settings.json's entries (none: no file,

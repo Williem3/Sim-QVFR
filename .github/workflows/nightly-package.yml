@@ -67,7 +67,7 @@ jobs:
         run: |
           $notes = "UNSIGNED automatic build of the nightly line, commit $env:GITHUB_SHA, for testing by hand. No DLSS. " +
                    "No launcher offers it as an update: Windows and anti-cheats may warn about unsigned files. " +
-                   "Signed nightly releases are the ones tagged v<version>-nightly.<date>."
+                   "Signed nightly releases are the ones tagged v<version>-nightly."
           gh release view nightly-unsigned *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release delete nightly-unsigned --yes --cleanup-tag

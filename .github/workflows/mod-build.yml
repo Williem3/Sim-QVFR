@@ -1,0 +1,183 @@
+# One of Sim-QVFR's own game mods built on GitHub's runner, for tools\publish-mod.ps1 -FromCI (docs/architecture/
+# mod-manager-plan.md "Releasing one mod on its own"). Started by a pushed tag ci-mod-<id>-v<version> (publish-mod.ps1
+# -FromCI pushes it on the commit to build, then deletes it: a trigger only, never a release tag). A push uses this file
+# as that commit has it, so it runs from the nightly line, which never reaches main. workflow_dispatch, which GitHub
+# offers only for a workflow on the default branch (main), stays for the day it is there. The tag's mod must be a
+# first-party one and its version the one that commit's mod.json says. The whole nightly package is built with every
+# offline test (package.ps1 -Nightly), with NVIDIA's DLSS
+# SDK and AMD's FidelityFX SDK fetched at pinned commits and each file checked against its git blob hash; only the
+# chosen mod's zip is kept:
+#   sqvfr-unsigned-mod-<id>-<version>.zip  the mod folder's files and their SHA256.txt, UNSIGNED
+#   build.json                             commit, mod, version, minSimQvfr, core version, run id, the zip's SHA256.txt
+# as an artifact for 30 days. Never a release: the maintainer's PC downloads it, checks it, signs the mod's DLLs and
+# publishes (publish-mod.ps1). The SDKs stay on the runner: package.ps1 ships no SDK file but NVIDIA's nvngx_dlss.dll,
+# AMD's two signed DLLs and their licences, and those only inside the package, which isn't kept here.
+#
+# Defender's scan is skipped (-NoScan: runners don't keep its signatures current; publish-mod.ps1 scans the mod on the
+# maintainer's PC). load_test is left out (-SkipTest), as in nightly-package.yml: its live GPU check needs a real GPU's
+# engine counters, and a runner has only Microsoft's Basic Render Driver.
+name: Mod build
+
+on:
+  push:
+    tags: ['ci-mod-*']
+  workflow_dispatch:
+    inputs:
+      mod:
+        description: The mod to build
+        type: choice
+        options: [scs, xplane, ace, lmu, rf2, acc]
+        required: true
+      ref:
+        description: The branch, tag or commit to build
+        type: string
+        default: feature/mod-manager
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mod-build-${{ github.ref }}-${{ inputs.mod }}-${{ inputs.ref }}
+  cancel-in-progress: false
+
+env:
+  # NVIDIA DLSS SDK 310.9.1 (github.com/NVIDIA/DLSS, 2026-09-08) and AMD FidelityFX SDK v2.4.0
+  # (github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK, tag v2.4.0), and the git blob of every file taken from them.
+  DLSS_COMMIT: 374959484e79a640feaba44c93ac8cfb0a03f5b5
+  FFX_COMMIT: 7539ae8b6568ad29ed78a753404351daf3b5cca7
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - name: Check out Sim-QVFR
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # A ci-mod-* tag: the tagged commit. By hand: the ref asked for.
+          ref: ${{ github.event_name == 'push' && github.sha || inputs.ref }}
+          path: src
+          fetch-depth: 0  # package.ps1 reads the commit and its history
+          persist-credentials: false
+
+      - name: The mod and its version (from the tag, or the inputs)
+        shell: powershell
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.ref_name }}
+          INPUT_MOD: ${{ inputs.mod }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $folders = @{ scs = 'scssoftware'; xplane = 'xplane'; ace = 'ace'; lmu = 'lmu'; rf2 = 'rf2'; acc = 'acc' }
+          if ($env:EVENT -eq 'push') {
+            if ($env:TAG -notmatch '^ci-mod-([a-z0-9]+)-v(\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?)$') { throw "The tag $env:TAG isn't ci-mod-<id>-v<version>" }
+            $mod = $Matches[1]; $tagVersion = $Matches[2]
+          } else {
+            $mod = $env:INPUT_MOD; $tagVersion = ''
+          }
+          if (-not $folders.ContainsKey($mod)) { throw "Not one of Sim-QVFR's own mods: $mod" }
+          $modJson = Get-Content -LiteralPath "src\src\games\$($folders[$mod])\mod.json" -Raw | ConvertFrom-Json
+          if ($modJson.id -ne $mod) { throw "src/games/$($folders[$mod])/mod.json is mod $($modJson.id), not $mod" }
+          if ($tagVersion -and $modJson.version -ne $tagVersion) {
+            throw "The tag says $mod $tagVersion, but that commit's mod.json says $($modJson.version)"
+          }
+          "MOD=$mod" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Building mod $mod $($modJson.version) of $(git -C src rev-parse HEAD)"
+
+      - name: Check out NVIDIA's DLSS SDK (pinned)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: NVIDIA/DLSS
+          ref: ${{ env.DLSS_COMMIT }}
+          path: nvidia-dlss
+          lfs: false
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /include/
+            /LICENSE.txt
+            /lib/Windows_x86_64/x64/nvsdk_ngx_s.lib
+            /lib/Windows_x86_64/x64/nvsdk_ngx_s_dbg.lib
+            /lib/Windows_x86_64/rel/nvngx_dlss.dll
+
+      - name: Check out AMD's FidelityFX SDK (pinned)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: GPUOpen-LibrariesAndSDKs/FidelityFX-SDK
+          ref: ${{ env.FFX_COMMIT }}
+          path: fidelityfx
+          lfs: false
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /Kits/FidelityFX/api/include/
+            /Kits/FidelityFX/upscalers/include/
+            /Kits/FidelityFX/docs/license.md
+            /Kits/FidelityFX/signedbin/amd_fidelityfx_loader_dx12.dll
+            /Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll
+
+      - name: Check the SDK files and lay them out for package.ps1
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Each file as the pinned commits have it: the commit's own blob, and for the binaries (which git never
+          # converts) the very bytes on disk too. Text files (headers, licences) may get Windows line endings here.
+          $pinned = @(
+            @('nvidia-dlss', 'LICENSE.txt', '80756566d773cdac55179c5ae16c4495df7f73b5'),
+            @('nvidia-dlss', 'lib/Windows_x86_64/x64/nvsdk_ngx_s.lib', 'fcd9adc26d111e7013be555d27a4cf60e5753eb5'),
+            @('nvidia-dlss', 'lib/Windows_x86_64/x64/nvsdk_ngx_s_dbg.lib', '3f73215a02142f3db9cc337d5e6868f02601f976'),
+            @('nvidia-dlss', 'lib/Windows_x86_64/rel/nvngx_dlss.dll', '875981984f56e71b4fde6605484ef767dadf9910'),
+            @('fidelityfx', 'Kits/FidelityFX/docs/license.md', 'aef7adddbcf121c1f7f1248fe97de0f7f7a3d719'),
+            @('fidelityfx', 'Kits/FidelityFX/signedbin/amd_fidelityfx_loader_dx12.dll', 'f1afee09dd3bcded005c722b1e94befb3ee3f9e6'),
+            @('fidelityfx', 'Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll', '6d01d9f52c412fc336350f04e948eb1bee196a38'),
+            @('fidelityfx', 'Kits/FidelityFX/upscalers/include/ffx_upscale.h', '9d4a3e5f6c60cf601c42bfb9953c6e1a1a481891'),
+            @('fidelityfx', 'Kits/FidelityFX/api/include/dx12/ffx_api_dx12.h', '1b711807c597630f4a8d2dfa2572a845c069829a'))
+          foreach ($p in $pinned) {
+            $committed = (git -C $p[0] rev-parse "HEAD:$($p[1])").Trim()
+            if ($LASTEXITCODE -ne 0 -or $committed -ne $p[2]) { throw "$($p[0])/$($p[1]) is blob $committed, not the pinned $($p[2])" }
+            if ($p[1] -match '\.(dll|lib)$') {
+              $onDisk = (git hash-object --no-filters (Join-Path $p[0] $p[1])).Trim()
+              if ($onDisk -ne $p[2]) { throw "$($p[0])/$($p[1]) on disk is blob $onDisk, not the pinned $($p[2])" }
+            }
+          }
+          # NVIDIA's flat folder (package.ps1 -NgxSdk): include\, the libraries, the release DLL and the licence.
+          $ngx = Join-Path $env:RUNNER_TEMP 'nvidia-dlss-sdk'
+          New-Item -ItemType Directory -Force -Path $ngx | Out-Null
+          Copy-Item -Recurse -LiteralPath 'nvidia-dlss\include' -Destination (Join-Path $ngx 'include')
+          Copy-Item -LiteralPath 'nvidia-dlss\LICENSE.txt', 'nvidia-dlss\lib\Windows_x86_64\x64\nvsdk_ngx_s.lib',
+                                 'nvidia-dlss\lib\Windows_x86_64\x64\nvsdk_ngx_s_dbg.lib',
+                                 'nvidia-dlss\lib\Windows_x86_64\rel\nvngx_dlss.dll' -Destination $ngx
+          # AMD's folder (package.ps1 -FfxSdk): Kits\FidelityFX as AMD has it, the two signed DLLs in bin\.
+          $ffx = Join-Path $env:RUNNER_TEMP 'amd-fsr-sdk'
+          New-Item -ItemType Directory -Force -Path (Join-Path $ffx 'bin') | Out-Null
+          Copy-Item -Recurse -LiteralPath 'fidelityfx\Kits' -Destination (Join-Path $ffx 'Kits')
+          Copy-Item -LiteralPath 'fidelityfx\Kits\FidelityFX\signedbin\amd_fidelityfx_loader_dx12.dll',
+                                 'fidelityfx\Kits\FidelityFX\signedbin\amd_fidelityfx_upscaler_dx12.dll' -Destination (Join-Path $ffx 'bin')
+          Remove-Item -Recurse -Force -LiteralPath (Join-Path $ffx 'Kits\FidelityFX\signedbin')
+
+      - name: Package (nightly, unsigned, with DLSS and FSR)
+        shell: powershell
+        working-directory: src
+        run: |
+          ./package.ps1 -Nightly -NgxSdk "$env:RUNNER_TEMP\nvidia-dlss-sdk" -FfxSdk "$env:RUNNER_TEMP\amd-fsr-sdk" `
+            -NoScan -SkipTest load_test -OutputDirectory "$env:RUNNER_TEMP\dist"
+          if ($LASTEXITCODE -ne 0) { throw "package.ps1 failed (exit $LASTEXITCODE)" }
+
+      - name: Keep only the mod's zip and build.json
+        id: keep
+        shell: powershell
+        run: |
+          $commit = (git -C src rev-parse HEAD).Trim()
+          $name = & ./src/tools/mod-build-artifact.ps1 -Dist "$env:RUNNER_TEMP\dist" -Mod $env:MOD -Out "$env:RUNNER_TEMP\mod-build" `
+            -Commit $commit -RunId $env:GITHUB_RUN_ID | Select-Object -Last 1
+          if (-not $name) { throw 'mod-build-artifact.ps1 named no artifact' }
+          "name=$name" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload the unsigned mod
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ${{ steps.keep.outputs.name }}
+          path: ${{ runner.temp }}/mod-build/
+          if-no-files-found: error
+          retention-days: 30

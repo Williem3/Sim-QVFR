@@ -26,6 +26,8 @@ void activate(Ctl id, int option) {
     }
     if (developer_press(id))  // the Developer tab's switches (developer.cpp)
         return;
+    if (game_picker_press(id, option))  // the game picker and More games (game_picker_ui.cpp)
+        return;
     if (mods_press(id, option))  // the Mods card (pane_mods.cpp)
         return;
     switch (id) {
@@ -656,6 +658,8 @@ void on_key(WPARAM key) {
         open_search();
         return;
     }
+    if (key == VK_ESCAPE && app.pickerOpen)  // the game picker asks for an answer: Esc does nothing, as a click outside
+        return;
     if (key == VK_ESCAPE && app.searchOpen) {
         close_search();
         return;

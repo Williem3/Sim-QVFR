@@ -11,6 +11,7 @@
 
 #include <functional>
 #include <string>
+#include <vector>
 
 #include "install.h"
 
@@ -20,6 +21,9 @@ struct ModRelease {
     std::wstring tag, version;  // "mod-scs-v1.3.0", "1.3.0"
     std::string zipUrl, zipSha256;
     unsigned long long zipSize = 0;
+    // From the mods index (pick_mod_release): before installing, GitHub's own release of `tag` must give that asset
+    // the same SHA-256 and size (check_against_github), so the index alone never vouches for a download.
+    bool fromIndex = false;
 };
 
 // The newest release of mod `id` in GitHub's releases JSON: not a draft, tagged mod-<id>-v<version>, with its
@@ -37,6 +41,71 @@ bool find_mod_backup(const std::wstring& modsFolder, const std::wstring& id, std
 // Checks a staged mod folder: every file in it listed in its SHA256.txt with that hash (and nothing listed missing),
 // its mod.json the mod `id`. Empty when it is good, else why not.
 std::wstring check_staged_mod(const std::wstring& staged, const std::wstring& id);
+
+// ---- The mods index: Sim-QVFR's own mods' releases in one small file ----
+// sqvfr-mods-index.json, the one asset of the rolling release tagged "mods-index" (tools\mods-index.ps1 writes it at
+// each mod release): {"schema":1,"updated":"<ISO UTC>","mods":[{"id","name","game","description","latest":{...},
+// "history":[up to 5 older, the same shape]}]}, each release {"version","tag","asset","url","size","sha256",
+// "minSimQvfr"}. The update check reads it first, so it can offer the newest release this Sim-QVFR can run, and falls
+// back to the releases list (newest_mod_release) when it is missing or doesn't read. A download is checked as before:
+// the SHA-256 (the index's), its SHA256.txt, Sim-QVFR's signature on a nightly.
+inline constexpr char kModsIndexUrl[] = "https://github.com/Williem3/Sim-QVFR/releases/download/mods-index/sqvfr-mods-index.json";
+inline constexpr size_t kModsIndexMaxBytes = 256 * 1024;
+inline constexpr size_t kModsIndexHistory = 5;
+
+struct ModIndexRelease {
+    std::wstring version, tag, asset, minSimQvfr;
+    std::string url, sha256;
+    unsigned long long size = 0;
+};
+struct ModIndexEntry {
+    std::wstring id, name, game, description;
+    ModIndexRelease latest;
+    std::vector<ModIndexRelease> history;  // older releases, newest first
+};
+struct ModsIndex {
+    std::wstring updated;
+    std::vector<ModIndexEntry> mods;
+};
+// Reads the index: schema 1, at most kModsIndexMaxBytes, every release a first-party mod's (tag mod-<id>-v<version>,
+// asset sqvfr-mod-<id>-<version>.zip, its URL the repository's download of that asset, a SHA-256, a size). False with
+// `error` when any of it isn't so: then the update check falls back to the releases list.
+bool parse_mods_index(const std::string& json, ModsIndex& index, std::wstring& error);
+// What the index offers mod `id` on Sim-QVFR `core`: the newest release (latest or history) whose minSimQvfr `core`
+// meets (`found`), and the newest release it doesn't (`blocked`, when newer than the one found).
+struct ModIndexPick {
+    bool found = false;
+    ModRelease release;
+    bool blocked = false;
+    std::wstring blockedVersion, blockedNeeds;
+};
+ModIndexPick pick_mod_release(const ModsIndex& index, const std::wstring& id, const std::wstring& core);
+// "<name> <version> needs Sim-QVFR <needs>. Update Sim-QVFR first."
+std::wstring needs_newer_core_notice(const std::wstring& name, const std::wstring& version, const std::wstring& needs);
+// The GitHub API path of the release tagged `tag` in Sim-QVFR's repository.
+std::wstring mod_release_api_path(const std::wstring& tag);
+// Why GitHub's own release (its JSON, one release) doesn't vouch for `release` from the mods index, or empty when it
+// does: not a draft, the same tag, its asset sqvfr-mod-<id>-<version>.zip with the same download URL, size and a
+// "sha256:" digest equal to the index's.
+std::wstring check_against_github(const std::string& releaseJson, const ModRelease& release);
+
+// GETs kModsIndexUrl (HTTPS, the repository's release download, following GitHub's redirect), at most
+// kModsIndexMaxBytes. False with `error`: offline, not there yet (404), too large.
+bool fetch_mods_index(std::string& body, std::wstring& error);
+
+// ---- Test packages only: compiled in with CMake SIM_QVFR_TEST_BUILD (package.ps1 -TestBuild), never in a package
+// that is published (publish-nightly.ps1 and publish-mod.ps1 never pass it; the launcher says TEST BUILD) ----
+#if defined(SIM_QVFR_TEST_BUILD)
+// [mods] test_releases=<folder> of `ini`: a stand-in for GitHub's mods index and mod releases, for trying the game
+// picker before anything is published. <folder>\sqvfr-mods-index.json is the index, <folder>\<tag>\<asset> each
+// release's zip. Its installs skip GitHub's digest (there is no GitHub) and the signature rule (a test package's mods
+// aren't signed); the index's SHA-256, the zip's SHA256.txt and every other check stay. Empty: off.
+std::wstring test_releases_folder(const std::wstring& ini);
+// Turns the stand-in on for this process (fetch_mods_index, install_mod_release read it); empty: off.
+void set_test_releases(const std::wstring& folder);
+#endif
+// Whether this launcher takes its mods from a test stand-in (always false outside a test build).
+bool test_releases_on();
 
 // Why a mod that needs Sim-QVFR `minSimQvfr` (mod.json) can't run on Sim-QVFR `core` (this launcher's version), or
 // empty when it can: no floor, a core of no known version (a development build), or one at least that new.
@@ -101,6 +170,11 @@ InstallResult install_mod_release(const std::wstring& modsFolder, const std::wst
 // `ini` (mod_trust.h record_first_party_update), so an unsigned build doesn't ask for it as a community mod's. Never
 // for another id. Returns how many were recorded.
 int record_mod_update(const std::wstring& ini, const std::wstring& modsFolder, const std::wstring& id);
+
+// Takes Sim-QVFR's own mod `id` out (Settings > Mods, Remove): mods\<id> into mods\.backup\<id>-<version> (one backup
+// of it kept), so Go back (restore_mod_backup) puts it back. The game's settings (games\<id>\ beside the ini) aren't
+// touched. Only a first-party mod (first_party_mod); never while its DLL is in use (the move fails, nothing changes).
+InstallResult remove_first_party_mod(const std::wstring& modsFolder, const std::wstring& id, const std::wstring& version);
 
 // Go back: the backup in place again, the mod in place to mods\.backup\<id>-<currentVersion>.
 InstallResult restore_mod_backup(const std::wstring& modsFolder, const std::wstring& id, const std::wstring& currentVersion);

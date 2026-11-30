@@ -99,10 +99,11 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
         show_tab(Tab::Overview);
         if (fsr_pc())  // which AMD FSR this PC gets, for the FSR card
             start_fsr_probe();
+        start_game_picker_if_needed();  // a nightly's first start: which games (game_picker_ui.cpp)
         if (app.s.updateCheck)
             start_update_check();
-        else if (app.iniFound && !app.s.updateAsked)
-            ask_update_check();  // the first start, once
+        else if (app.iniFound && !app.s.updateAsked && !app.pickerOpen)
+            ask_update_check();  // the first start, once (after the game picker, when it shows: close_game_picker)
         return 0;
     case kUpdateMessage:
         update_done(reinterpret_cast<UpdateResult*>(lParam));
@@ -130,6 +131,9 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
     case kModWorkMessage:
         mods_work_done(reinterpret_cast<ModWork*>(lParam));
         InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case kGamesWorkMessage:
+        games_work_done(reinterpret_cast<GamesWork*>(lParam));
         return 0;
     case kStableFoundMessage:
         go_stable_found(reinterpret_cast<UpdateResult*>(lParam));
@@ -311,6 +315,20 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
             }
             return 0;
         }
+        // A click outside a mod's Details closes it (the panel stays); outside a panel closes the panel. Never the game
+        // picker (an answer is asked for), nor while an install runs.
+        if (!app.pickerOpen && !app.installing && !app.gamesInstalling) {
+            if (app.panel != PanelKind::None && app.modDetail >= 0 && !app.modDetailCard.contains(x, y)) {
+                close_mod_details();
+                return 0;
+            }
+            // (not Report an issue: what's typed there would go)
+            if (app.panel != PanelKind::None && app.panel != PanelKind::Report && app.modDetail < 0 &&
+                !app.panelCard.contains(x, y)) {
+                close_panel();
+                return 0;
+            }
+        }
         if (!h || h->id == kNone)  // nothing there, or something with a tip only
             return 0;
         app.focus = h->id;  // as Windows does: Return now presses it, if it's a button
@@ -436,6 +454,14 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
             return 0;
         }
         app.tip = -1;  // its ⓘ moves away
+        if (app.pickerOpen) {  // the game picker over everything scrolls its list
+            if (app.pickerScrollMax > 0) {
+                app.pickerScroll = std::clamp(app.pickerScroll - GET_WHEEL_DELTA_WPARAM(wParam) / 120.0f * 40, 0.0f,
+                                              app.pickerScrollMax);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
         if (app.panel != PanelKind::None && app.modDetail >= 0) {  // a mod's Details over the panel scrolls
             if (app.modDetailScrollMax > 0) {
                 app.modDetailScroll = std::clamp(app.modDetailScroll - GET_WHEEL_DELTA_WPARAM(wParam) / 120.0f * 40, 0.0f,

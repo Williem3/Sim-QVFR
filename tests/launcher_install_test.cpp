@@ -1,6 +1,7 @@
 // Offline check of the launcher's update check (update_check.h) and install (install.h): versions compared, the
 // newest release, the hash lists, a staged release installed into a folder and put back on a failure.
 #include "launcher_test_kit.h"
+#include "launcher/game_picker.h"
 #include "launcher/mod_catalog.h"
 #include "launcher/mod_update.h"
 #include "mod_api/mod_trust.h"
@@ -55,6 +56,11 @@ int SIM_QVFR_TEST_MAIN() {
                   compare_versions(L"v1.4.0-nightly.20261101", L"1.3.0-nightly.20261124") > 0 &&
                   compare_versions(L"v1.3.0-beta", L"1.3.0") == 0 && compare_versions(L"1.3.0 (abc)-nightly.5", L"1.3.0") == 0,
               "update: a nightly's date counts after the release's numbers; only right after them");
+        check(compare_versions(L"v2.0.1-nightly", L"2.0.0-nightly (abc1234)") > 0 &&
+                  compare_versions(L"v2.0.0-nightly", L"2.0.0-nightly (abc1234)") == 0 &&
+                  compare_versions(L"v2.0.0-nightly", L"1.2.4-nightly.20261129 (abc1234)") > 0 &&
+                  compare_versions(L"v2.0.0-nightly", L"2.0.1-nightly") < 0,
+              "update: nightlies numbered by hand: 2.0.1-nightly after 2.0.0-nightly, which is after the dated ones");
         check(channel_named("nightly") == Channel::Nightly && channel_named("Nightly") == Channel::Nightly &&
                   channel_named("stable") == Channel::Stable && channel_named("") == Channel::Stable &&
                   channel_named(nullptr) == Channel::Stable,
@@ -402,6 +408,132 @@ int SIM_QVFR_TEST_MAIN() {
                   read_file((app / "sim-qvfr-launcher.exe").wstring(), readBack) && readBack == "new launcher" &&
                   read_file((app / "VERSION.txt").wstring(), version) && version == "Sim-QVFR 2",
               "go back: a backup missing its launcher or layer is refused");
+
+        // The mod line: each mod installed and updated on its own (mod_update.h), so a package install over an install
+        // with mods, and Go back, leave mods\ exactly as it is. Going back to stable still moves the mods away.
+        {
+            const fs::path app2 = root / "app-mods", staged2 = root / "staged-mods";
+            put(app2 / "sim-qvfr-launcher.exe", "old launcher");
+            put(app2 / "layer/sim-qvfr.dll", "old layer");
+            put(app2 / "VERSION.txt", "Sim-QVFR 1");
+            put(app2 / "mods/lmu/sim-qvfr-lmu.dll", "lmu 1.0");
+            put(app2 / "mods/lmu/mod.json", "{\"version\": \"1.0.0\"}");
+            put(app2 / "mods/scs/sim-qvfr-scs.dll", "scs 1.0");
+            list_of(app2, {"sim-qvfr-launcher.exe", "layer/sim-qvfr.dll", "VERSION.txt", "mods/lmu/sim-qvfr-lmu.dll",
+                           "mods/lmu/mod.json", "mods/scs/sim-qvfr-scs.dll"});
+            const std::string lmuPackaged = hash_of(app2 / "mods/lmu/sim-qvfr-lmu.dll");
+            put(app2 / "mods/lmu/sim-qvfr-lmu.dll", "lmu 1.1");  // updated on its own since
+            fs::remove_all(app2 / "mods/scs", ec);              // removed by the user
+            put(staged2 / "sim-qvfr-launcher.exe", "new launcher");
+            put(staged2 / "layer/sim-qvfr.dll", "new layer");
+            put(staged2 / "VERSION.txt", "Sim-QVFR 2");
+            put(staged2 / "mods/lmu/sim-qvfr-lmu.dll", "lmu 1.0.1");
+            put(staged2 / "mods/lmu/mod.json", "{\"version\": \"1.0.1\"}");
+            put(staged2 / "mods/scs/sim-qvfr-scs.dll", "scs 1.0.1");
+            put(staged2 / "mods/acc/sim-qvfr-acc.dll", "acc 1.0");
+            list_of(staged2, {"sim-qvfr-launcher.exe", "layer/sim-qvfr.dll", "VERSION.txt", "mods/lmu/sim-qvfr-lmu.dll",
+                              "mods/lmu/mod.json", "mods/scs/sim-qvfr-scs.dll", "mods/acc/sim-qvfr-acc.dll"});
+
+            const auto plan = plan_install(
+                parse_sha256_list((read_file((staged2 / "SHA256.txt").wstring(), readBack), readBack)),
+                parse_sha256_list((read_file((app2 / "SHA256.txt").wstring(), readBack), readBack)),
+                [&](const std::wstring& p) { return fs::exists(app2 / p) ? hash_of(app2 / p) : std::string(); }, true);
+            bool modStep = false;
+            for (const InstallStep& s : plan)
+                modStep |= mod_path(s.path);
+            check(!modStep && plan.size() == 3, "install, mod line: no step for any file under mods\\");
+
+            const InstallResult up = install_staged(app2.wstring(), staged2.wstring(), L"1", [](const InstallProgress&) {});
+            std::string lmu, json, listText;
+            read_file((app2 / "mods/lmu/sim-qvfr-lmu.dll").wstring(), lmu);
+            read_file((app2 / "mods/lmu/mod.json").wstring(), json);
+            read_file((app2 / "sim-qvfr-launcher.exe").wstring(), launcher);
+            read_file((app2 / "SHA256.txt").wstring(), listText);
+            const auto upList = parse_sha256_list(listText);
+            check(up.ok && launcher == "new launcher" && lmu == "lmu 1.1" && json == "{\"version\": \"1.0.0\"}",
+                  "install, mod line: a mod that differs from the package's copy is untouched");
+            check(!fs::exists(app2 / "mods/scs") && !fs::exists(app2 / "mods/acc") && !fs::exists(app2 / "update/backup-1/mods"),
+                  "install, mod line: a mod the user removed isn't brought back, a new one isn't added, none goes to the backup");
+            check(upList.count(L"mods\\lmu\\sim-qvfr-lmu.dll") && upList.at(L"mods\\lmu\\sim-qvfr-lmu.dll") == lmuPackaged &&
+                      !upList.count(L"mods\\acc\\sim-qvfr-acc.dll") && upList.at(L"VERSION.txt") == hash_of(staged2 / "VERSION.txt") &&
+                      listText.find("mods/lmu/sim-qvfr-lmu.dll") != std::string::npos &&
+                      !fs::exists(app2 / "update/SHA256.next.txt"),
+                  "install, mod line: the new SHA256.txt keeps the old one's mods lines as written");
+
+            put(app2 / "mods/lmu/notes.txt", "mine");  // a file of the user's in a mod
+            Backup previous;
+            check(find_backup(app2.wstring(), previous), "go back, mod line: the backup found");
+            const InstallResult down = restore_backup(app2.wstring(), previous, L"2", [](const InstallProgress&) {});
+            read_file((app2 / "mods/lmu/sim-qvfr-lmu.dll").wstring(), lmu);
+            read_file((app2 / "sim-qvfr-launcher.exe").wstring(), launcher);
+            read_file((app2 / "SHA256.txt").wstring(), listText);
+            const auto backList = parse_sha256_list(listText);
+            check(down.ok && launcher == "old launcher" && lmu == "lmu 1.1" && fs::exists(app2 / "mods/lmu/notes.txt") &&
+                      !fs::exists(app2 / "mods/scs") && !fs::exists(app2 / "mods/acc") &&
+                      !fs::exists(app2 / "update/backup-2/mods") && !fs::exists(app2 / "update/SHA256.next.txt"),
+                  "go back, mod line: mods\\ left as it is");
+            check(backList.at(L"sim-qvfr-launcher.exe") == hash_of(app2 / "sim-qvfr-launcher.exe") &&
+                      backList.count(L"mods\\lmu\\mod.json"),
+                  "go back, mod line: the old SHA256.txt back, the mods lines of the release that was in place kept");
+
+            // Going back to stable (dropOld): the nightly's own mod files, as its list has them, still into the backup.
+            const fs::path stable = root / "staged-stable";
+            put(stable / "sim-qvfr-launcher.exe", "stable launcher");
+            put(stable / "layer/sim-qvfr.dll", "stable layer");
+            put(stable / "VERSION.txt", "Sim-QVFR 1.2.4-beta");
+            list_of(stable, {"sim-qvfr-launcher.exe", "layer/sim-qvfr.dll", "VERSION.txt"});
+            const InstallResult toStable =
+                install_staged(app2.wstring(), stable.wstring(), L"1", [](const InstallProgress&) {}, true);
+            read_file((app2 / "SHA256.txt").wstring(), listText);
+            check(toStable.ok && !fs::exists(app2 / "mods/lmu/mod.json") && fs::exists(app2 / "update/backup-1/mods/lmu/mod.json") &&
+                      !lists_mods(parse_sha256_list(listText)),
+                  "back to stable: the nightly's mods still move into the backup");
+        }
+
+        // A core-only nightly (its list names no mods: each came from its own release) going back to stable: Sim-QVFR's
+        // own mods as installed go into the backup and onto its list, so Go back brings them back; community mods stay.
+        {
+            const fs::path app4 = root / "app-core-only", stable4 = root / "staged-stable4";
+            put(app4 / "sim-qvfr-launcher.exe", "nightly launcher");
+            put(app4 / "layer/sim-qvfr.dll", "nightly layer");
+            put(app4 / "VERSION.txt", "Sim-QVFR 2.0.0-nightly");
+            list_of(app4, {"sim-qvfr-launcher.exe", "layer/sim-qvfr.dll", "VERSION.txt"});
+            put(app4 / "mods/lmu/sim-qvfr-lmu.dll", "lmu from its release");
+            put(app4 / "mods/lmu/mod.json", "{\"id\": \"lmu\"}");
+            put(app4 / "mods/scs/sim-qvfr-scs.dll", "scs from its release");
+            put(app4 / "mods/hello/hello.dll", "a community mod");
+            put(app4 / "mods/.backup/lmu-0.9.0/mod.json", "an older lmu");
+            check(first_party_mod_files(app4.wstring()) ==
+                      std::vector<std::wstring>{L"mods\\lmu\\mod.json", L"mods\\lmu\\sim-qvfr-lmu.dll", L"mods\\scs\\sim-qvfr-scs.dll"},
+                  "back to stable: Sim-QVFR's own mods' files found, not a community mod's or a backup's");
+            put(stable4 / "sim-qvfr-launcher.exe", "stable launcher");
+            put(stable4 / "layer/sim-qvfr.dll", "stable layer");
+            put(stable4 / "VERSION.txt", "Sim-QVFR 1.2.5-beta");
+            list_of(stable4, {"sim-qvfr-launcher.exe", "layer/sim-qvfr.dll", "VERSION.txt"});
+            const InstallResult toStable4 =
+                install_staged(app4.wstring(), stable4.wstring(), L"2.0.0-nightly", [](const InstallProgress&) {}, true);
+            const fs::path backup4 = app4 / "update" / "backup-2.0.0-nightly";
+            std::string listText4;
+            read_file((backup4 / "SHA256.txt").wstring(), listText4);
+            const auto backupList4 = parse_sha256_list(listText4);
+            check(toStable4.ok && fs::exists(backup4 / "mods/lmu/sim-qvfr-lmu.dll") &&
+                      fs::exists(backup4 / "mods/scs/sim-qvfr-scs.dll") && !fs::exists(app4 / "mods/lmu") &&
+                      !fs::exists(app4 / "mods/scs"),
+                  "back to stable: Sim-QVFR's own mods into the backup, their folders gone");
+            check(backupList4.count(L"mods\\lmu\\sim-qvfr-lmu.dll") &&
+                      backupList4.at(L"mods\\lmu\\sim-qvfr-lmu.dll") == hash_of(backup4 / "mods/lmu/sim-qvfr-lmu.dll"),
+                  "back to stable: the moved mods on the backup's SHA256.txt");
+            check(fs::exists(app4 / "mods/hello/hello.dll") && fs::exists(app4 / "mods/.backup/lmu-0.9.0/mod.json"),
+                  "back to stable: a community mod and the mods' own backups stay");
+            Backup nightly4;
+            check(find_backup(app4.wstring(), nightly4), "back to stable: the nightly is the backup");
+            const InstallResult again4 = restore_backup(app4.wstring(), nightly4, L"1.2.5-beta", [](const InstallProgress&) {});
+            std::string lmu4;
+            read_file((app4 / "mods/lmu/sim-qvfr-lmu.dll").wstring(), lmu4);
+            check(again4.ok && lmu4 == "lmu from its release" && fs::exists(app4 / "mods/scs/sim-qvfr-scs.dll") &&
+                      fs::exists(app4 / "mods/lmu/mod.json") && fs::exists(app4 / "mods/hello/hello.dll"),
+                  "back to stable, then Go back: the nightly's own mods back as they were, the community mod untouched");
+        }
     }
 
     // Sim-QVFR's own mods' updates (mod_update.h): their releases among the app's, a staged mod checked, Go back.
@@ -470,6 +602,189 @@ int SIM_QVFR_TEST_MAIN() {
                   std::wstring::npos &&
                   !needs_newer_core(L"1.3.0", L"1.2.4-nightly.20261126").empty(),
               "mod floor: an older Sim-QVFR says which it needs");
+
+        // The mods index (mod_update.h parse_mods_index, pick_mod_release): Sim-QVFR's own mods' releases in one file.
+        {
+            const auto rel = [](const std::string& id, const std::string& version, const std::string& floor) {
+                const std::string tag = "mod-" + id + "-v" + version, asset = "sqvfr-mod-" + id + "-" + version + ".zip";
+                return R"({"version":")" + version + R"(","tag":")" + tag + R"(","asset":")" + asset +
+                       R"(","url":"https://github.com/Williem3/Sim-QVFR/releases/download/)" + tag + "/" + asset +
+                       R"(","size":524288,"sha256":")" + std::string(64, 'A') + R"(","minSimQvfr":")" + floor + R"("})";
+            };
+            const std::string good = R"({"schema":1,"updated":"2026-11-30T20:00:00Z","mods":[{"id":"lmu","name":"Le Mans Ultimate",)"
+                                     R"("game":"lmu","description":"Sim-QVFR's own LMU mod","latest":)" +
+                                     rel("lmu", "1.2.0", "2.1.0") + R"(,"history":[)" + rel("lmu", "1.1.0", "2.0.0") + "," +
+                                     rel("lmu", "1.0.0", "2.0.0") + "]}]}";
+            ModsIndex index;
+            std::wstring why;
+            check(parse_mods_index(good, index, why) && index.mods.size() == 1 && index.mods[0].name == L"Le Mans Ultimate" &&
+                      index.mods[0].history.size() == 2 && index.mods[0].latest.sha256 == std::string(64, 'a') &&
+                      index.mods[0].latest.size == 524288 && index.updated == L"2026-11-30T20:00:00Z",
+                  "mods index: read, the SHA-256 lowercased");
+            ModsIndex bad;
+            std::wstring badWhy;
+            const std::string otherUrl = R"({"schema":1,"mods":[{"id":"lmu","latest":)" +
+                                         [&] {
+                                             std::string r = rel("lmu", "1.2.0", "2.0.0");
+                                             r.replace(r.find("Williem3/Sim-QVFR"), 17, "someone/elsewhere");
+                                             return r;
+                                         }() + "}]}";
+            check(!parse_mods_index(otherUrl, bad, badWhy) && !badWhy.empty() && bad.mods.empty(),
+                  "mods index: a release downloaded from anywhere but Sim-QVFR's releases is refused");
+            check(!parse_mods_index(R"({"schema":2,"mods":[]})", bad, badWhy) &&
+                      !parse_mods_index(R"({"schema":1,"mods":[{"id":"lmu","latest":)" + rel("scs", "1.0.0", "") + "}]}", bad, badWhy) &&
+                      !parse_mods_index(R"({"schema":1,"mods":[{"id":"lmu","latest":)" + rel("lmu", "dev", "") + "}]}", bad, badWhy) &&
+                      !parse_mods_index(R"({"schema":1,"mods":[{"id":"lmu","latest":)" + rel("lmu", "1.0.0", "next") + "}]}", bad, badWhy) &&
+                      !parse_mods_index("not json", bad, badWhy),
+                  "mods index: another schema, another mod's release, no version, a floor that isn't one, not JSON: refused");
+            std::string oversized = good;
+            oversized.insert(oversized.size() - 1, R"(,"pad":")" + std::string(kModsIndexMaxBytes, 'x') + "\"");
+            check(!parse_mods_index(oversized, bad, badWhy) && badWhy.find(L"KB") != std::wstring::npos,
+                  "mods index: larger than 256 KB is refused");
+            // Missing (GitHub's 404 page, nothing at all): it doesn't read, so the update check takes the releases list.
+            check(!parse_mods_index("", bad, badWhy) && !parse_mods_index("Not Found", bad, badWhy),
+                  "mods index: missing, it doesn't read (the releases list stands in)");
+
+            const ModIndexPick onTwo = pick_mod_release(index, L"lmu", L"2.0.0-nightly (abc1234)");
+            check(onTwo.found && onTwo.release.version == L"1.1.0" && onTwo.release.tag == L"mod-lmu-v1.1.0" &&
+                      onTwo.release.zipSha256 == std::string(64, 'a') && onTwo.release.zipSize == 524288 &&
+                      trusted_download(onTwo.release.zipUrl),
+                  "mods index: the newest release this Sim-QVFR can run (1.1.0 of 1.2.0, 1.1.0, 1.0.0)");
+            check(onTwo.blocked && onTwo.blockedVersion == L"1.2.0" && onTwo.blockedNeeds == L"2.1.0" &&
+                      needs_newer_core_notice(L"Le Mans Ultimate", onTwo.blockedVersion, onTwo.blockedNeeds) ==
+                          L"Le Mans Ultimate 1.2.0 needs Sim-QVFR 2.1.0. Update Sim-QVFR first.",
+                  "mods index: a newer one that needs a newer Sim-QVFR is named, and what it needs");
+            const ModIndexPick onNewer = pick_mod_release(index, L"lmu", L"2.1.0-nightly");
+            check(onNewer.found && onNewer.release.version == L"1.2.0" && !onNewer.blocked,
+                  "mods index: a new enough Sim-QVFR gets the latest");
+            const ModIndexPick onDev = pick_mod_release(index, L"lmu", L"dev");
+            check(onDev.found && onDev.release.version == L"1.2.0" && !onDev.blocked,
+                  "mods index: a development build isn't held back by floors");
+            const ModIndexPick onOld = pick_mod_release(index, L"lmu", L"1.2.4-nightly.20261129");
+            check(!onOld.found && onOld.blocked && onOld.blockedVersion == L"1.2.0",
+                  "mods index: nothing this Sim-QVFR can run: none offered, the newest named");
+            check(!pick_mod_release(index, L"scs", L"2.0.0").found, "mods index: a mod it doesn't list: none");
+
+            // GitHub's own release vouches for an index pick too (check_against_github): match, mismatch, no digest.
+            check(onTwo.release.fromIndex && mod_release_api_path(onTwo.release.tag) ==
+                                                 L"/repos/Williem3/Sim-QVFR/releases/tags/mod-lmu-v1.1.0",
+                  "mods index: a pick is checked with GitHub's release of its tag");
+            const auto github = [&](const std::string& digest, const std::string& size) {
+                return R"({"tag_name":"mod-lmu-v1.1.0","draft":false,"prerelease":true,"assets":[{"name":"sqvfr-mod-lmu-1.1.0.zip",)"
+                       R"("browser_download_url":")" + onTwo.release.zipUrl + R"(","size":)" + size +
+                       (digest.empty() ? std::string() : R"(,"digest":")" + digest + "\"") + "}]}";
+            };
+            check(check_against_github(github("sha256:" + std::string(64, 'A'), "524288"), onTwo.release).empty(),
+                  "GitHub check: the same SHA-256 and size: vouched for");
+            check(!check_against_github(github("sha256:" + std::string(64, 'b'), "524288"), onTwo.release).empty() &&
+                      !check_against_github(github("sha256:" + std::string(64, 'a'), "524289"), onTwo.release).empty(),
+                  "GitHub check: another SHA-256 or size: refused");
+            check(!check_against_github(github("", "524288"), onTwo.release).empty(), "GitHub check: no digest: refused");
+            check(!check_against_github(R"({"tag_name":"mod-lmu-v1.2.0","assets":[]})", onTwo.release).empty() &&
+                      !check_against_github("Not Found", onTwo.release).empty(),
+                  "GitHub check: another release, or none: refused");
+        }
+
+        // The game picker (game_picker.h): when it shows, its rows, Select found games; More games' list; Remove.
+        {
+            const fs::path pkg = folder / "picker", pmods = pkg / "mods";
+            fs::create_directories(pmods);
+            const std::wstring pini = (pkg / "sim-qvfr.ini").wstring();
+            write_file(pini, "[launcher]\r\n");
+            check(picker_start(pini, pmods.wstring()) == PickerStart::Show, "picker: a fresh install shows it");
+            fs::create_directories(pmods / ".backup" / "lmu-1.0.0");
+            write_file((pmods / ".backup" / "lmu-1.0.0" / "mod.json").wstring(), "{}");
+            fs::create_directories(pmods / "hello");
+            write_file((pmods / "hello" / "mod.json").wstring(), "{}");
+            check(picker_start(pini, pmods.wstring()) == PickerStart::Show && installed_first_party_mods(pmods.wstring()).empty(),
+                  "picker: a backup or a community mod doesn't count as installed games");
+            fs::create_directories(pmods / "acc");
+            write_file((pmods / "acc" / "mod.json").wstring(), R"({"id":"acc","version":"1.0.0"})");
+            check(picker_start(pini, pmods.wstring()) == PickerStart::Silent && installed_first_party_mods(pmods.wstring()) ==
+                                                                                       std::set<std::wstring>{L"acc"},
+                  "picker: mods already there (an install from before it): not shown, picked set silently");
+            check(mark_picked(pini) && picker_start(pini, pmods.wstring()) == PickerStart::No,
+                  "picker: [mods] picked set: never again");
+            fs::remove_all(pmods / "acc");
+            check(picker_start(pini, pmods.wstring()) == PickerStart::No, "picker: picked stays picked when mods are removed");
+
+            const auto rel = [](const std::string& id, const std::string& version, const std::string& floor) {
+                const std::string tag = "mod-" + id + "-v" + version, asset = "sqvfr-mod-" + id + "-" + version + ".zip";
+                return R"({"version":")" + version + R"(","tag":")" + tag + R"(","asset":")" + asset +
+                       R"(","url":"https://github.com/Williem3/Sim-QVFR/releases/download/)" + tag + "/" + asset +
+                       R"(","size":2097152,"sha256":")" + std::string(64, 'c') + R"(","minSimQvfr":")" + floor + R"("})";
+            };
+            const auto entry = [&](const std::string& id, const std::string& name, const std::string& latest) {
+                return R"({"id":")" + id + R"(","name":")" + name + R"(","game":")" + id +
+                       R"(","description":"Williem3's (Honest) own mod for )" + name + R"(","latest":)" + latest + "}";
+            };
+            ModsIndex games;
+            std::wstring why;
+            check(parse_mods_index(R"({"schema":1,"mods":[)" + entry("lmu", "Le Mans Ultimate", rel("lmu", "1.0.0", "2.0.0")) +
+                                       "," + entry("scs", "Truck simulators", rel("scs", "1.0.0", "2.0.0")) + "," +
+                                       entry("acc", "Assetto Corsa Competizione", rel("acc", "1.0.0", "2.0.0")) + "," +
+                                       entry("rf2", "rFactor 2", rel("rf2", "1.0.0", "9.0.0")) + "]}",
+                                   games, why),
+                  "picker: the test index reads");
+            fs::create_directories(pkg / "games");
+            write_file((pkg / "games" / "lmu.ini").wstring(), "[quad]\r\n");  // the stable release's settings for LMU
+            const auto found = [](const std::wstring& g) { return g == L"ets2" || g == L"rf2"; };
+            std::vector<PickerEntry> rows = picker_entries(games, {L"acc"}, L"2.0.0-nightly (abc)", found, pkg.wstring());
+            const auto row = [&](const wchar_t* id) -> const PickerEntry* {
+                for (const PickerEntry& e : rows)
+                    if (e.id == id)
+                        return &e;
+                return nullptr;
+            };
+            check(rows.size() == 3 && !row(L"acc") && rows[0].id == L"lmu" && rows[1].id == L"scs" && rows[2].id == L"rf2",
+                  "picker: the index's mods in its order, an installed one left out (More games lists the same)");
+            check(row(L"lmu") && row(L"lmu")->used && !row(L"lmu")->found && row(L"scs") && row(L"scs")->found &&
+                      !row(L"scs")->used && row(L"scs")->games == std::vector<std::wstring>{L"ats", L"ets2"},
+                  "picker: You used this from the stable release's games\\<id>.ini; Found on this PC for any of its games");
+            check(row(L"lmu")->release.fromIndex && row(L"lmu")->size == 2097152 && download_size(row(L"lmu")->size) == L"2.0 MB" &&
+                      download_size(1000) == L"1 KB" && row(L"lmu")->description == L"Williem3's (Honest) own mod for Le Mans Ultimate",
+                  "picker: a row's release, size and description");
+            check(row(L"rf2") && row(L"rf2")->release.tag.empty() && !row(L"rf2")->needsNewer.empty() && row(L"rf2")->found,
+                  "picker: a mod only for a newer Sim-QVFR is listed, saying so, with nothing to install");
+            bool noneTicked = true;
+            for (const PickerEntry& e : rows)
+                noneTicked = noneTicked && !e.ticked;
+            check(noneTicked, "picker: nothing ticked at first");
+            check(select_found(rows) == 1 && row(L"scs")->ticked && !row(L"lmu")->ticked && !row(L"rf2")->ticked,
+                  "picker: Select found games ticks the found ones it can install");
+
+            // A nightly's rail (game_has_installed_mod): only the games whose mod is installed, SCS's two with its one.
+            const std::set<std::wstring> four = {L"ace", L"acc", L"lmu", L"scs"};
+            check(game_has_installed_mod(L"ace", four) && game_has_installed_mod(L"acc", four) &&
+                      game_has_installed_mod(L"lmu", four) && game_has_installed_mod(L"ats", four) &&
+                      game_has_installed_mod(L"ets2", four) && !game_has_installed_mod(L"xplane", four) &&
+                      !game_has_installed_mod(L"rf2", four),
+                  "rail: ACE, ACC, LMU, ATS and ETS2 with those four mods; not X-Plane or rF2");
+            check(!game_has_installed_mod(L"lmu", {L"ace", L"acc", L"scs"}) && !game_has_installed_mod(L"ats", {L"lmu"}) &&
+                      !game_has_installed_mod(L"lmu", {}),
+                  "rail: a removed mod's games go (LMU without its mod; ATS without SCS's)");
+            // A community mod's game keeps its own path (games::mod_game, approved: pane_games.cpp game_available), and
+            // the set only ever holds first-party ids (installed_first_party_mods leaves "hello" out, checked above).
+            check(!game_has_installed_mod(L"demo", installed_first_party_mods(pmods.wstring())),
+                  "rail: a community mod in mods\\ brings no first-party game");
+
+            // Remove (Settings > Mods): Sim-QVFR's own mod into mods\.backup, its games' settings kept, Go back brings it.
+            fs::create_directories(pmods / "lmu");
+            write_file((pmods / "lmu" / "mod.json").wstring(), R"({"id":"lmu","version":"1.0.0"})");
+            write_file((pmods / "lmu" / "sim-qvfr-lmu.dll").wstring(), "lmu");
+            fs::create_directories(pkg / "games" / "lmu");
+            write_file((pkg / "games" / "lmu" / "sim-qvfr-lmu.ini").wstring(), "[quad]\r\nfocus_percent=31\r\n");
+            const InstallResult removed = remove_first_party_mod(pmods.wstring(), L"lmu", L"1.0.0");
+            std::wstring lmuBackup, lmuBackupVersion;
+            check(removed.ok && !fs::exists(pmods / "lmu") && fs::exists(pkg / "games" / "lmu" / "sim-qvfr-lmu.ini") &&
+                      find_mod_backup(pmods.wstring(), L"lmu", lmuBackup, lmuBackupVersion) &&
+                      fs::exists(fs::path(lmuBackup) / "sim-qvfr-lmu.dll"),
+                  "remove: the mod into mods\\.backup, games\\lmu\\ kept");
+            check(!remove_first_party_mod(pmods.wstring(), L"hello", L"0.1").ok && fs::exists(pmods / "hello"),
+                  "remove: never a community mod this way");
+            const InstallResult lmuBack = restore_mod_backup(pmods.wstring(), L"lmu", L"");
+            check(lmuBack.ok && fs::exists(pmods / "lmu" / "sim-qvfr-lmu.dll"), "remove: Go back puts it in place again");
+        }
 
         // Adding a mod from a zip (Settings > Mods: Add a mod…, or a zip dropped on the window).
         const fs::path source = folder / "zips" / "cool-mod";

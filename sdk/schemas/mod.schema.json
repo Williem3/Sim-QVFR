@@ -47,6 +47,11 @@
       "type": "string",
       "maxLength": 60
     },
+    "description": {
+      "description": "Optional: a line about the mod (up to 300 characters), shown with it where Sim-QVFR lists mods.",
+      "type": "string",
+      "maxLength": 300
+    },
     "author": {
       "description": "Shown in Settings > Mods (up to 60 characters).",
       "type": "string",
@@ -80,7 +85,7 @@
       "additionalProperties": false
     },
     "minSimQvfr": {
-      "description": "Optional: the oldest Sim-QVFR this mod needs (\"1.2.4-nightly.20261126\"), when it uses a host service appended after ABI 1 froze. The launcher won't add it, or update to it, on an older Sim-QVFR, and says why.",
+      "description": "Optional: the oldest Sim-QVFR this mod needs, as plain release numbers (\"2.0.0\"), when it uses a host service appended after ABI 1 froze. The launcher won't add it, or update to it, on an older Sim-QVFR, and says why.",
       "type": "string",
       "pattern": "^[0-9][0-9A-Za-z.-]{0,31}$"
     },
