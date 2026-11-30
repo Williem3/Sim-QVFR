@@ -80,9 +80,9 @@ struct DlssRun {
     // than the scene saturates there and is filtered away as a firefly, and the game's bloom, made from the brightest
     // texels after DLSS, loses its glow (lmu_glow_check: DLSS alone kept none of the bloom of lights up to a texel
     // across, a steady 300-bright 3-texel light came out at 0.6). The glow lowers DLSS's exposure (NGX's
-    // InExposureScale, per evaluation) to `glowScaleLow` at 50 and `glowScaleHigh` at 100 (log-linear between), so
-    // DLSS keeps the lights itself, with its own motion and history: nothing of ours to strobe or smear. NVIDIA DLSS
-    // only (FSR's auto exposure has no scale). Earlier, PR 41 put the drawn peaks back over DLSS's output: they strobed
+    // InExposureScale, per evaluation) at night to `glowScaleLow` at 50 and `glowScaleHigh` at 100 (log-linear
+    // between), with the knee and the day gate below, so DLSS keeps the lights itself, with its own motion and history:
+    // nothing of ours to strobe or smear. NVIDIA DLSS only (FSR's auto exposure has no scale). Earlier, PR 41 put the drawn peaks back over DLSS's output: they strobed
     // with the jitter, and every hold tried left trails (headset runs 2026-11-22).
     //
     // kLightGlowBrightLights (200, "Bright lights", experimental): PR 41's own method (fabz011) instead, for the lights
@@ -93,13 +93,31 @@ struct DlssRun {
     // light's peak again. Its per-view textures are made from the views' own sizes only while it is chosen (released
     // when it isn't, at a new size, another upscaler and the end). It may strobe on distant lights with the jitter.
     int lightGlow = 0;
-    double glowScaleLow = 0.01;
-    double glowScaleHigh = 0.003;
+    double glowScaleLow = 0.05;   // at night (the meter's: see kneeLevel below)
+    double glowScaleHigh = 0.01;
     // Bright lights' thresholds (PR 41's, tested in LMU on SteamVR, day and night: 20 and 4 keep the night lights'
     // bloom without sparkle in daylight; 1 and 2 caught sunlit paint and edges too).
     double highlightFloor = 20.0;
     double highlightRatio = 4.0;
     double highlightStrength = 1.0;
+    // How Low and High keep the lights (2026-11-28; headset runs and tests/lmu_glow_trail_check): the exposure alone
+    // (x0.003 everywhere, as 1.2.4) left a livery-coloured trail behind other cars, the tail lights' smear and some of
+    // the body's (DLSS saw the scene ~300x darker and kept stale history), and lowering it by day ghosted the cars. So:
+    //   - our meter reads the scene's brightness (the eyes' mean luminance as drawn, every 8th texel, texels above the
+    //     knee left out, smoothed over ~2 s): at `adaptNight` or darker the glow is full, from `adaptDay` none (as Off),
+    //     log-linear between (LMU: night 0.003-0.005, Fuji by day 0.22-0.39);
+    //   - at night DLSS's exposure is lowered to glowScaleLow (Low) / glowScaleHigh (High), and the knee (kKneeShader:
+    //     each texel's brightest channel above it squeezed before DLSS, `kneeSlope` its strength, expanded back after it)
+    //     at `kneeLevel` or `kneeRelative` times the brightness, whichever is higher: the lights alone, never a car.
+    // Bench: no trail (as Off) by day, dusk and night; at night the tail lights keep ~30% of their bloom at High.
+    double kneeLevel = 3.0, kneeSlope = 1.0, kneeRelative = 100;
+    double adaptNight = 0.01, adaptDay = 0.1;
+    // The A/B cycle (> 0: frames per step, a multiple of 90, counted only while views go through it: on track; a
+    // test): whatever light_glow says, A Off and B High in turn, the step's name in the headset at each change
+    // (dlss_glow_study_label); every 90 frames a log line measures the trail (on texels another car uncovered: the
+    // output against the view as drawn), the cars' own error, the bloom kept and its steadiness, the brightness and
+    // the knee.
+    int glowTrailCycle = 0;
 };
 // DlssRun::lightGlow's Bright lights (engine/dlss_settings.h kDlssLightGlowBright).
 inline constexpr int kLightGlowBrightLights = 200;
@@ -129,6 +147,11 @@ struct DlssLive {
 void dlss_live(const DlssLive& live);
 // Checks: how long the settings must hold before a change that makes features again is taken (500 ms in the game).
 void dlss_live_settle_for_tests(int ms);
+// The glow study's cycle (DlssRun::glowTrailCycle): its step's headset label and line, and a number that changes with
+// each step (0: none yet). Any thread.
+unsigned dlss_glow_study_label(std::wstring& title, std::wstring& line);
+// The scene's brightness the glow study's meter reads (the eyes' mean luminance as drawn, smoothed; 0: none yet).
+double dlss_glow_scene_brightness();
 // Checks: the views evaluated at a lowered exposure (DlssRun::lightGlow) since the module started.
 unsigned long long dlss_light_glow_views_total();
 // Checks: the views merged with their drawn peaks (Bright lights, DlssRun::lightGlow 200) since the module started, and

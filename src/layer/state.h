@@ -857,6 +857,7 @@ struct Notice {
     std::wstring title;
     std::vector<std::wstring> lines;
     int64_t until = 0;  // set at its first frame
+    int64_t durationMs = 0;  // how long it shows (0: kNoticeMs)
     bool uploaded = false;
 };
 

@@ -332,9 +332,9 @@ constexpr Help kHelp[] = {
      L"it; turned on then, it starts at the next launch. Fine patterns may shimmer: then a step lower.")},
     {I18N(L"Light glow"),
      I18N(L"At night DLSS takes very bright lights (distant headlights, floodlights) for noise and smooths them away, so "
-     L"the game’s bloom fades. Light glow lowers the exposure DLSS works at, so it keeps them: some at Low, more at High. "
-     L"Nothing is added to the picture, so the lights don’t flicker or smear. Very bright edges may get a faint halo: "
-     L"then Low or Off. NVIDIA DLSS only. Experimental. Bright lights (experimental, with DLSS or FSR) instead puts the "
+     L"the game’s bloom fades. Light glow keeps their glow at night: some at Low, more at High. It works only in the "
+     L"dark: in daylight it does nothing, and the picture is as with Off. NVIDIA DLSS only. Experimental. "
+     L"Bright lights (experimental, with DLSS or FSR) instead puts the "
      L"lights’ brightest pixels as the game drew them back over the upscaled picture, so even small distant streetlights "
      L"keep their glow; distant lights may flicker.")},
     {I18N(L"Updates"),
