@@ -304,11 +304,38 @@ ModIndexPick pick_mod_release(const ModsIndex& index, const std::wstring& id, co
             pick.release.zipUrl = r->url;
             pick.release.zipSha256 = r->sha256;
             pick.release.zipSize = r->size;
+            pick.release.fromIndex = true;
             break;
         }
         break;
     }
     return pick;
+}
+
+std::wstring mod_release_api_path(const std::wstring& tag) { return L"/repos/Williem3/Sim-QVFR/releases/tags/" + tag; }
+
+std::wstring check_against_github(const std::string& text, const ModRelease& release) {
+    json::Value r;
+    if (!json::parse(text, r) || r.type != json::Value::Type::Object)
+        return tr(L"GitHub’s release couldn’t be read");
+    const json::Value* draft = r.find("draft");
+    if ((draft && draft->boolean) || ascii_wide(r.string_at("tag_name")) != release.tag)
+        return tr(L"GitHub has no such release");
+    const std::string asset = release.zipUrl.substr(release.zipUrl.find_last_of('/') + 1);
+    const json::Value* assets = r.find("assets");
+    if (assets && assets->type == json::Value::Type::Array)
+        for (const json::Value& a : assets->items) {
+            if (a.string_at("name") != asset)
+                continue;
+            const std::string digest = a.string_at("digest");
+            const json::Value* size = a.find("size");
+            if (a.string_at("browser_download_url") != release.zipUrl || digest.rfind("sha256:", 0) != 0 ||
+                lower(digest.substr(7)) != release.zipSha256 || !size || size->type != json::Value::Type::Number ||
+                std::strtoull(size->text.c_str(), nullptr, 10) != release.zipSize)
+                return tr(L"GitHub’s release doesn’t match the mods index (its SHA-256 or size differs)");
+            return {};
+        }
+    return tr(L"GitHub’s release has no such download");
 }
 
 std::wstring needs_newer_core_notice(const std::wstring& name, const std::wstring& version, const std::wstring& needs) {
@@ -458,6 +485,22 @@ InstallResult install_mod_release(const std::wstring& modsFolder, const std::wst
         release.zipSize > kMaxModDownload) {
         r.error = tr(L"the mod’s download isn’t one to trust");
         return r;
+    }
+    // Found through the mods index: GitHub's own release must give the same SHA-256 and size (the zip is then checked
+    // against that one SHA-256 below), so the index alone never vouches for a download.
+    if (release.fromIndex) {
+        progress({tr(L"Checking with GitHub"), 0});
+        std::string body;
+        std::wstring why;
+        if (!fetch_releases(body, why, mod_release_api_path(release.tag).c_str())) {
+            r.error = trf(L"GitHub couldn’t confirm the mod’s download: {why}", {{L"why", why}});
+            return r;
+        }
+        why = check_against_github(body, release);
+        if (!why.empty()) {
+            r.error = trf(L"GitHub couldn’t confirm the mod’s download: {why}", {{L"why", why}});
+            return r;
+        }
     }
     std::error_code ec;
     fs::remove_all(staged, ec);

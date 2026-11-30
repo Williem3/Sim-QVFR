@@ -618,6 +618,25 @@ int SIM_QVFR_TEST_MAIN() {
             check(!onOld.found && onOld.blocked && onOld.blockedVersion == L"1.2.0",
                   "mods index: nothing this Sim-QVFR can run: none offered, the newest named");
             check(!pick_mod_release(index, L"scs", L"2.0.0").found, "mods index: a mod it doesn't list: none");
+
+            // GitHub's own release vouches for an index pick too (check_against_github): match, mismatch, no digest.
+            check(onTwo.release.fromIndex && mod_release_api_path(onTwo.release.tag) ==
+                                                 L"/repos/Williem3/Sim-QVFR/releases/tags/mod-lmu-v1.1.0",
+                  "mods index: a pick is checked with GitHub's release of its tag");
+            const auto github = [&](const std::string& digest, const std::string& size) {
+                return R"({"tag_name":"mod-lmu-v1.1.0","draft":false,"prerelease":true,"assets":[{"name":"sqvfr-mod-lmu-1.1.0.zip",)"
+                       R"("browser_download_url":")" + onTwo.release.zipUrl + R"(","size":)" + size +
+                       (digest.empty() ? std::string() : R"(,"digest":")" + digest + "\"") + "}]}";
+            };
+            check(check_against_github(github("sha256:" + std::string(64, 'A'), "524288"), onTwo.release).empty(),
+                  "GitHub check: the same SHA-256 and size: vouched for");
+            check(!check_against_github(github("sha256:" + std::string(64, 'b'), "524288"), onTwo.release).empty() &&
+                      !check_against_github(github("sha256:" + std::string(64, 'a'), "524289"), onTwo.release).empty(),
+                  "GitHub check: another SHA-256 or size: refused");
+            check(!check_against_github(github("", "524288"), onTwo.release).empty(), "GitHub check: no digest: refused");
+            check(!check_against_github(R"({"tag_name":"mod-lmu-v1.2.0","assets":[]})", onTwo.release).empty() &&
+                      !check_against_github("Not Found", onTwo.release).empty(),
+                  "GitHub check: another release, or none: refused");
         }
 
         // Adding a mod from a zip (Settings > Mods: Add a mod…, or a zip dropped on the window).

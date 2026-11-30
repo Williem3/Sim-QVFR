@@ -21,6 +21,9 @@ struct ModRelease {
     std::wstring tag, version;  // "mod-scs-v1.3.0", "1.3.0"
     std::string zipUrl, zipSha256;
     unsigned long long zipSize = 0;
+    // From the mods index (pick_mod_release): before installing, GitHub's own release of `tag` must give that asset
+    // the same SHA-256 and size (check_against_github), so the index alone never vouches for a download.
+    bool fromIndex = false;
 };
 
 // The newest release of mod `id` in GitHub's releases JSON: not a draft, tagged mod-<id>-v<version>, with its
@@ -79,6 +82,13 @@ struct ModIndexPick {
 ModIndexPick pick_mod_release(const ModsIndex& index, const std::wstring& id, const std::wstring& core);
 // "<name> <version> needs Sim-QVFR <needs>. Update Sim-QVFR first."
 std::wstring needs_newer_core_notice(const std::wstring& name, const std::wstring& version, const std::wstring& needs);
+// The GitHub API path of the release tagged `tag` in Sim-QVFR's repository.
+std::wstring mod_release_api_path(const std::wstring& tag);
+// Why GitHub's own release (its JSON, one release) doesn't vouch for `release` from the mods index, or empty when it
+// does: not a draft, the same tag, its asset sqvfr-mod-<id>-<version>.zip with the same download URL, size and a
+// "sha256:" digest equal to the index's.
+std::wstring check_against_github(const std::string& releaseJson, const ModRelease& release);
+
 // GETs kModsIndexUrl (HTTPS, the repository's release download, following GitHub's redirect), at most
 // kModsIndexMaxBytes. False with `error`: offline, not there yet (404), too large.
 bool fetch_mods_index(std::string& body, std::wstring& error);
