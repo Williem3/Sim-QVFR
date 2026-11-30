@@ -88,6 +88,7 @@ MenuLaunch menu_launch_sizes() {
         m.stockBlocked.assign(why, why + std::strlen(why));
     m.carLighting = features.carLighting && experiment.views4;  // night cars: QVFR's multi-view path
     m.carLightReady = m.carLighting && experiment.carLightAtLaunch;
+    m.carLightFlowOff = m.carLighting && experiment.carLightFlowOff;  // greyed: the optical flow took the cars' motion
     m.focusMask = features.focusMask;  // the pixels saved leave out what it skips (LMU)
     m.focusCorridor = features.focusCorridor && experiment.views4;  // road focus: QVFR's (LMU)
     m.focusQuads = experiment.focusLayer == 2 && !nativeQuad.active;  // its test: the quads' distance
@@ -645,6 +646,7 @@ const XrFrameEndInfo* menu_frame(XrSession session, const XrFrameEndInfo* info, 
     const bool method = experiment.views4 || experiment.replayCompose || game->shows_overlay();
     notice_qvfr_off_poll();  // a game's "Sim-QVFR is off" (games/qvfr_off.h), from whichever thread reported it
     notice_glow_study_poll();  // the glow study's step (a test build's [experiment] lmu_glow_trail_cycle)
+    notice_car_light_flow_poll();  // Game Lighting Enhancement off for the optical flow, once at launch
     if (live.ini.empty() || (!method && !experiment.measure && !notice_pending()))
         return info;
     // For the launcher's Center PPD: once, when ACE has rendered.

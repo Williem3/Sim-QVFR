@@ -227,11 +227,16 @@ Card night_cars_card() {
     Card c{Tab::Picture, tr(L"Game Lighting Enhancement (experimental)"), Applies::Live};
     c.body = [](Body& b) {
         const CarLighting& l = app.s.carLight;
-        b.toggle(kNightOn, tr(L"Game Lighting Enhancement"), l.on,
-                 l.on ? tr(L"Relights the cars at night: highlights from the floodlights and headlights, shading in the "
-                           L"creases.")
-                      : tr(L"Off"));
-        b.reveal(kNightOn, l.on, tr(L"Game Lighting Enhancement"),
+        // The optical flow takes the cars' motion (DLSS card): the lighting needs the tracking it replaces, so it is off
+        // for those runs, greyed here with its saved switch kept (engine/flow_cars.h).
+        const bool flowOff = dlss_flow_chosen(app.s.dlss);
+        b.toggle(kNightOn, tr(L"Game Lighting Enhancement"), l.on && !flowOff,
+                 flowOff ? tr(L"Off while Optical flow is used for DLSS car motion.")
+                 : l.on  ? tr(L"Relights the cars at night: highlights from the floodlights and headlights, shading in "
+                              L"the creases.")
+                         : tr(L"Off"),
+                 flowOff);
+        b.reveal(kNightOn, l.on && !flowOff, tr(L"Game Lighting Enhancement"),
                  {tr(L"Quality"), tr(L"Fill light"), tr(L"Ambient occlusion"), tr(L"Highlights"), tr(L"Paint gloss"),
                   tr(L"Smoothing"), tr(L"Floodlight shadows"), tr(L"Paint detail"), tr(L"Lacquer reflections"),
                   tr(L"Headlight highlights"), tr(L"Shadows on the ground"), tr(L"Night vision color")},
@@ -524,6 +529,17 @@ Card rendering_card() {
 
 // ---- DLSS and DLSS-NR (Sim-QVFR's own: LMU) ----------------------------------------------------
 
+// Where the other cars' motion comes from ([dlss] car_motion, next launch): the CPU's tracking, or NVIDIA's optical
+// flow (experimental; engine/flow_cars.h), which turns Game Lighting Enhancement off for its runs.
+void car_motion_rows(Body& m) {
+    m.segments(kDlssCarMotion, tr(L"Cars’ motion from"), names_of(kDlssCarMotionSources),
+               dlss_choice_index(kDlssCarMotionSources, app.s.dlss.carMotion));
+    m.note(app.s.dlss.carMotion == 1
+               ? tr(L"Optical flow (experimental): the GPU’s optical flow engine finds the cars’ motion, so the CPU no "
+                    L"longer tracks every car. Game Lighting Enhancement is off while it is used. From the next launch.")
+               : tr(L"Tracking: the cars’ exact motion, followed on the CPU. From the next launch."));
+}
+
 void dlss_rows(Body& b) {
     {
         const DlssSettings& d = app.s.dlss;
@@ -557,9 +573,11 @@ void dlss_rows(Body& b) {
                 names_of(kDlssTextureSharpening));
         b.popup(kDlssGlow, tr(L"Light glow"), tr(kDlssLightGlow[dlss_choice_index(kDlssLightGlow, d.lightGlow, true)].name),
                 names_of(kDlssLightGlow));  // a pop-up: four choices, one long, don't fit a narrow card's segments
-        b.more(tr(L"advanced options"), {tr(L"Other cars’ motion")}, [](Body& m) {
+        b.more(tr(L"advanced options"), {tr(L"Other cars’ motion"), tr(L"Cars’ motion from")}, [](Body& m) {
             m.toggle(kDlssCarVectors, tr(L"Other cars’ motion"), app.s.dlss.carVectors,
                      tr(L"Keeps passing cars clean; turn off for headroom."), false, Applies::NextLaunch);
+            if (kOpticalFlowBuilt && app.s.dlss.carVectors)  // a build with NVIDIA's Optical Flow SDK
+                car_motion_rows(m);
         });
         b.note(tr(L"A change rebuilds DLSS in a running game: a short stutter."));
     }

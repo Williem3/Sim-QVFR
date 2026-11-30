@@ -969,8 +969,9 @@ bool mvr_probe_install(const wchar_t* ini, bool attachTwins, bool nameShaders) {
         // game build comes from the same buffer (view_pair.h), and DLSS can be turned on live (one reflection per distinct
         // bytecode, ~70 in a session).
         markWorldMatrix = attach;
-        // Night car lighting on at launch needs the slots too (car_light.h): they say which pixels are cars'.
-        const bool carLight = ini && simqvfr::read_car_lighting(ini).on;
+        // Night car lighting on at launch needs the slots too (car_light.h): they say which pixels are cars'. Off for
+        // the run while the optical flow takes the cars' motion (engine/flow_cars.h).
+        const bool carLight = ini && simqvfr::read_car_lighting_for_run(ini).on;
         makeSlotTwins = attach && ini && (slots > 0 || playerCars || carLight);
         makeSlotNormals = makeSlotTwins && carLight;
         (void)track;

@@ -132,6 +132,10 @@ foreach(candidate "${NVOF_SDK_DIR}" "${NVOF_SDK_DIR}/NvOFInterface")
     set(SIM_QVFR_NVOF_INCLUDE "${candidate}")
   endif()
 endforeach()
+if(SIM_QVFR_NVOF_INCLUDE)
+  # Everywhere (header-only use): engine/dlss_settings.h kOpticalFlowBuilt, the launcher's choice and the run's decision.
+  add_compile_definitions(SIM_QVFR_NVOF_BUILT)
+endif()
 
 # NVIDIA Nsight Aftermath (GPU hang dumps and markers, probe/aftermath.h): a local SDK folder, never committed, and
 # development builds only (a release never has it). Its DLL is loaded at run time from the SDK's own folder.

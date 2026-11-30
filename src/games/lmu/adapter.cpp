@@ -102,15 +102,16 @@ public:
                     s.ini ? static_cast<int>(GetPrivateProfileIntW(L"experiment", L"lmu_car_vectors", 0, s.ini)) : 0;
                 run.carForced = track > 0 || slots > 0;
                 // Night car lighting on at launch: the tracking and the slots for it too (they say which pixels are
-                // cars'), DLSS's motion or not.
-                run.carLight = s.ini && simqvfr::read_car_lighting(s.ini).on;
+                // cars'), DLSS's motion or not. Off for the run while the optical flow takes the cars' motion
+                // (engine/flow_cars.h: the flow wins, so the tracking's CPU is really saved; car_light stays as saved).
+                run.carLight = s.ini && simqvfr::read_car_lighting_for_run(s.ini).on;
+                if (s.ini && !run.carLight && simqvfr::read_car_lighting(s.ini).on && dlss_flow_replaces_cars(s.ini))
+                    simqvfr::log_line("lmu dlss flow: Game Lighting Enhancement off for this run: NVIDIA's optical flow "
+                                      "takes the other cars' motion for DLSS, so the car tracking the lighting needs isn't "
+                                      "installed ([quad] car_light stays on as saved; [dlss] car_motion=tracking brings "
+                                      "it back at the next launch)");
                 run.carTrack = track > 0 || slots > 0 || playerCars || run.carLight;
                 run.carSlots = slots > 0 ? slots : playerCars ? 2 : run.carLight ? 1 : 0;
-                // The optical flow saves the tracking's CPU only where nothing else needs it (dlss_flow_key.h).
-                if (dlss_flow_replaces_cars(s.ini) && run.carLight)
-                    simqvfr::log_line("lmu dlss flow: night car lighting keeps the car tracking installed: the flow takes "
-                                      "the cars' motion for DLSS but saves no CPU here (lmu_dlss_flow=0 keeps the "
-                                      "tracked motion, exact and already paid for)");
                 // lmu_car_vectors_ab=N (with them, a measurement): N frames with the cars' motion, N without, in turn.
                 run.carAb = s.ini ? (std::max)(0, static_cast<int>(GetPrivateProfileIntW(L"experiment",
                                                                                          L"lmu_car_vectors_ab", 0, s.ini)))

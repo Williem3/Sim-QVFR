@@ -80,6 +80,7 @@ void settings_round_trip_checks() {
     s.dlss.eyePreset = 6;
     s.dlss.textureSharpening = 2;
     s.dlss.carVectors = false;
+    s.dlss.carMotion = 1;  // [dlss] car_motion=flow
     s.nr.on = true;
     s.nr.folder = L"C:\\Games\\nr";
     s.nr.preset = 1;
