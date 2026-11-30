@@ -57,7 +57,7 @@ cbuffer O : register(b0) {
     float4 jit;        // the jitter handed to DLSS in the eye's NDC (y up): this frame's xy, the frame before's zw
 };
 cbuffer T : register(b1) { float4 taa[14]; };  // the TAA's own constants as bound for its draw
-Texture2D<float4> gbuffer : register(t0);     // the G-buffer target whose x is the view's -z (the sky: >= 0)
+Texture2D<float4> gbuffer : register(t0);     // the G-buffer target whose w is the view's -z (the sky: >= 0)
 Texture2D<uint4> gflags : register(t1);       // the G-buffer's flags (the TAA's t15): history dropped where set
 float4 vs(uint id : SV_VertexID) : SV_Position {
     float2 uv = float2((id << 1) & 2, id & 2);
@@ -84,7 +84,7 @@ bool before(float2 uv, float d, out float2 was) {
     return true;
 }
 float depth_at(int2 p) {
-    float z = gbuffer.Load(int3(p, 0)).x;
+    float z = gbuffer.Load(int3(p, 0)).w;  // its alpha (the closest-depth pass reads t12.w: ld ... t12.wxyz)
     return z >= 0 ? 65504.0 : -z;
 }
 float2 juv(float2 n) { return n * float2(0.5, -0.5); }  // a jitter in NDC as a move in uv
