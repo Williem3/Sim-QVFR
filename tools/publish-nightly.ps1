@@ -15,7 +15,8 @@
 # 4. Release notes from the commit log since the last nightly tag; the mods changed since it (their sources, or the
 #    core's mod ABI and engine) get a mod-<id>-v<version> release of their own, <version> the mod's own (its
 #    mod.json): one whose version is released already is left out and named (tools\publish-mod.ps1 releases a mod
-#    alone, after its version is raised).
+#    alone, after its version is raised). Each one released becomes its mod's latest in the mods index
+#    (tools\mods-index.ps1), uploaded after the releases; a dry run writes the would-be index into the output folder.
 # 5. Prints the tags, assets, sizes and SHA-256s it would publish, then waits for "yes" typed in full. Only then: the
 #    tags pushed and the GitHub pre-releases made (gh). -DryRun stops before that and never signs (no SimplySign
 #    needed; -SignDryRun signs it anyway, to try the signing too).
@@ -182,6 +183,21 @@ $modReleases = foreach ($id in $modsChanged) {
     if (-not (Test-Path -LiteralPath $zip)) { throw "No $zip for the changed mod $id" }
     [pscustomobject]@{ Tag = "mod-$id-v$modVersion"; Asset = Asset $zip }
 }
+# The mods index (tools\mods-index.ps1): each mod released here becomes its mod's latest. A dry run only writes it into
+# the output folder (an index it can't read from GitHub: it starts from an empty one).
+. (Join-Path $PSScriptRoot 'mods-index.ps1')
+$indexPath = Join-Path $OutputDirectory 'sqvfr-mods-index.json'
+$indexChanges = @()
+if ($modReleases) {
+    $index = Get-ModsIndex -Folder (Join-Path $OutputDirectory 'mods-index-github') -AllowMissing:$DryRun
+    foreach ($m in $modReleases) {
+        $id = $m.Tag -replace '^mod-([^-]+)-v.*$', '$1'
+        $modJson = Get-Content -LiteralPath (Join-Path $stage.FullName "mods\$id\mod.json") -Raw | ConvertFrom-Json
+        $indexChanges += Update-ModsIndex -Index $index -ModJson $modJson -Zip $m.Asset.Path -Version ([string]$modJson.version)
+    }
+    Save-ModsIndex -Index $index -Path $indexPath
+}
+
 Write-Host ''
 Write-Host "==== Would publish (commit $short, $Branch) ===="
 Write-Host "Pre-release $tag"
@@ -189,6 +205,10 @@ $mainAssets | Format-Table Asset, MB, SHA256 -AutoSize | Out-String -Width 200 |
 foreach ($m in $modReleases) { Write-Host "Pre-release $($m.Tag): $($m.Asset.Asset)  $($m.Asset.MB) MB  $($m.Asset.SHA256)" }
 if (-not $modReleases) { Write-Host 'No mod changed since the last nightly: no mod releases' }
 foreach ($u in $modUnchanged) { Write-Host "Changed, but its version ($u) is released already: raise it in its mod.json to release it" }
+if ($indexChanges) {
+    Write-Host "Mods index ($indexPath):"
+    $indexChanges | ForEach-Object { Write-Host "  $_" }
+}
 Write-Host ''
 $signatures | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
 Write-Host "Release notes ($notesFile):"
@@ -218,4 +238,5 @@ foreach ($m in $modReleases) {
             --notes "The $($m.Tag.Split('-')[1]) mod $($m.Tag -replace '^mod-[^-]+-v', '') of Sim-QVFR $version (nightly), signed. Nightly launchers update it from Settings > Mods."
     } | Out-Null
 }
+if ($modReleases) { Publish-ModsIndex -Path $indexPath }
 Write-Host "Published $tag$(if ($modReleases) { ' and ' + (($modReleases | ForEach-Object { $_.Tag }) -join ', ') })."

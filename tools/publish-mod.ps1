@@ -14,8 +14,9 @@
 # 3. Its DLLs' signatures checked: valid and Sim-QVFR's own certificate (the pinned thumbprint).
 # 4. Notes: the commits since the mod's last release that touched its own sources, then those that touched the code
 #    built into every mod (the mod ABI, the engine). -NotesFile <file.md> publishes a hand-written summary instead.
-# 5. Prints the tag, asset, size and SHA-256 it would publish and waits for "yes" typed in full. Only then: the tag
-#    pushed and the GitHub pre-release made (gh). -DryRun stops before that and never signs (-SignDryRun signs anyway).
+# 5. Prints the tag, asset, size and SHA-256 it would publish, and the mods index with this release as the mod's latest
+#    (tools\mods-index.ps1), and waits for "yes" typed in full. Only then: the tag pushed, the GitHub pre-release made
+#    (gh) and the index uploaded over the mods-index release's. -DryRun stops before that and never signs (-SignDryRun signs anyway).
 param([Parameter(Mandatory = $true)][string]$Mod,
       [string]$NgxSdk = '',
       [string]$FfxSdk = '',
@@ -166,6 +167,14 @@ if ($NotesFile) {
 $notesPath = Join-Path $OutputDirectory 'release-notes.md'
 Set-Content -LiteralPath $notesPath -Value ($notes -join "`r`n") -Encoding UTF8
 
+# The mods index (tools\mods-index.ps1): GitHub's copy with this release as the mod's latest. A dry run only writes it
+# into the output folder (an index it can't read from GitHub: it starts from an empty one).
+. (Join-Path $PSScriptRoot 'mods-index.ps1')
+$index = Get-ModsIndex -Folder (Join-Path $OutputDirectory 'mods-index-github') -AllowMissing:$DryRun
+$indexChange = Update-ModsIndex -Index $index -ModJson $staged -Zip $zip -Version $version
+$indexPath = Join-Path $OutputDirectory 'sqvfr-mods-index.json'
+Save-ModsIndex -Index $index -Path $indexPath
+
 # 5. What would be published.
 $item = Get-Item -LiteralPath $zip
 $sha = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -173,6 +182,8 @@ Write-Host ''
 Write-Host "==== Would publish (commit $short, $Branch) ===="
 Write-Host "Pre-release ${tag}: $($item.Name)  $([math]::Round($item.Length / 1MB, 1)) MB  $sha"
 Write-Host "Needs Sim-QVFR $floor or newer (built with $coreVersion)"
+Write-Host "Mods index ($indexPath): $indexChange"
+Get-Content -LiteralPath $indexPath | ForEach-Object { Write-Host "  $_" }
 $signatures | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
 Write-Host "Release notes ($notesPath):"
 $notes | Select-Object -First 30 | ForEach-Object { Write-Host "  $_" }
@@ -192,4 +203,5 @@ Invoke-Git push origin $tag | Out-Null
 Invoke-Native "gh release create $tag" {
     gh release create $tag $zip --prerelease --verify-tag --title "Sim-QVFR mod: $($manifest.name) $version" --notes-file $notesPath
 } | Out-Null
-Write-Host "Published $tag."
+Publish-ModsIndex -Path $indexPath
+Write-Host "Published $tag and the mods index."
