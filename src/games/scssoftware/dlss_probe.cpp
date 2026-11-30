@@ -161,7 +161,8 @@ struct Locate {
     XrTime time = 0;
     float tan[2][4] = {};     // as located (left, right, down, up)
     float nudged[2][4] = {};  // as the game got them
-    int sign = 0;             // the nudge: +1 / -1 a half pixel right and up / left and down, 0 none
+    int sign = 0;             // the nudge: +1 / -1 a half pixel right (up) / left (down), 0 none
+    int axis = 0;             // the axis it moved: 0 x (the test's first half), 1 y (its second)
 };
 
 struct Xr {
@@ -299,7 +300,7 @@ struct Render {
     pm::Series jitter[2][2], widthRatio[2];
     uint64_t eyeMatch[2][3] = {};  // pass A/B matched view 0, view 1, neither
     std::deque<double> recent[2];
-    pm::NudgeStats nudge;
+    pm::NudgeStats nudge, nudgeAxis[2];  // all of it; the half that moved x alone, y alone
     uint64_t nudgeSamples = 0;
     bool nudgeReported = false;
     uint64_t nudgeDoneFrame = 0;
@@ -483,13 +484,16 @@ void process_track(const Copy& c, const float* data) {
     Locate loc;
     bool have = false;
     int signs[pm::NudgeStats::kLags] = {};
+    int axisSigns[2][pm::NudgeStats::kLags] = {};  // the same, by the axis each locate moved
     {
         std::lock_guard lock(xr.mutex);
         have = locate_of(c.seq, loc);
         for (int l = 0; l < pm::NudgeStats::kLags; ++l) {
             Locate old;
-            if (c.seq > static_cast<uint64_t>(l) && locate_of(c.seq - l, old))
+            if (c.seq > static_cast<uint64_t>(l) && locate_of(c.seq - l, old)) {
                 signs[l] = old.sign;
+                axisSigns[old.axis & 1][l] = old.sign;
+            }
         }
     }
     if (!have)
@@ -522,6 +526,8 @@ void process_track(const Copy& c, const float* data) {
         any = any || s != 0;
     if (any) {
         r.nudge.add(signs, px);
+        r.nudgeAxis[0].add(axisSigns[0], px);
+        r.nudgeAxis[1].add(axisSigns[1], px);
         ++r.nudgeSamples;
     }
     // The first frames' terms one by one (the game's own jitter sequence, if any), and every sample of the nudge test.
@@ -1005,19 +1011,29 @@ void summary() {
 }
 
 void nudge_report() {
-    char lags[600] = "";
-    int at = 0;
-    for (int l = 0; l < pm::NudgeStats::kLags && at < static_cast<int>(sizeof(lags)) - 120; ++l)
-        at += std::snprintf(lags + at, sizeof(lags) - at, " lag %d: x %+.4f y %+.4f px over %llu;", l, r.nudge.mean(l, 0),
-                            r.nudge.mean(l, 1), static_cast<unsigned long long>(r.nudge.n[l]));
-    const int best = r.nudge.best_lag();
-    const double x = best >= 0 ? r.nudge.mean(best, 0) : 0, y = best >= 0 ? r.nudge.mean(best, 1) : 0;
-    const bool followed = best >= 0 && std::fabs(x) > 0.2;
-    simqvfr::logf("scs dlss probe: nudge test done (%llu samples): sign x the scene camera's centre per locate lag:%s best lag %d: "
-                  "x %+.4f y %+.4f px against -0.5 expected (a half-pixel shift right and up): %s (scale x %.2f, y %.2f)",
-                  static_cast<unsigned long long>(r.nudgeSamples), lags, best, x, y,
-                  followed ? "the projection FOLLOWS the located FOV every frame" : "the projection did NOT follow",
-                  x / -0.5, y / -0.5);
+    // Each axis's half of the test on its own (the first 60 frames move x alone, the next 60 y alone): the axis moved per
+    // lag, and the other axis (cross-talk: what the run of 2026-11-30 couldn't tell apart, y only ~55% followed).
+    for (int axis = 0; axis < 2; ++axis) {
+        const pm::NudgeStats& s = r.nudgeAxis[axis];
+        char lags[600] = "";
+        int at = 0;
+        for (int l = 0; l < pm::NudgeStats::kLags && at < static_cast<int>(sizeof(lags)) - 120; ++l)
+            at += std::snprintf(lags + at, sizeof(lags) - at, " lag %d: x %+.4f y %+.4f px over %llu;", l, s.mean(l, 0),
+                                s.mean(l, 1), static_cast<unsigned long long>(s.n[l]));
+        double sum = 0;
+        int best = -1;
+        double bestSize = -1;
+        for (int l = 0; l < pm::NudgeStats::kLags; ++l) {
+            sum += s.mean(l, axis);
+            if (s.n[l] && std::fabs(s.mean(l, axis)) > bestSize) {
+                bestSize = std::fabs(s.mean(l, axis));
+                best = l;
+            }
+        }
+        simqvfr::logf("scs dlss probe: nudge test, %s moved alone: sign x the scene camera's centre per locate lag:%s best lag "
+                      "%d (%+.4f px), over lags 0-3 %+.4f px of the -0.5 expected (%.0f%% followed)",
+                      axis ? "y" : "x", lags, best, best >= 0 ? s.mean(best, axis) : 0.0, sum, sum / -0.5 * 100);
+    }
 }
 
 // The render thread takes the frame xrEndFrame closed.
@@ -1701,6 +1717,7 @@ void dlss_probe_located(const XrViewLocateInfo* info, XrView* views, uint32_t co
         }
         if (state == 2) {
             l.sign = pm::nudge_sign(xr.nudgeLfsr);
+            l.axis = kNudgeFrames - xr.nudgeLeft < kNudgeFrames / 2 ? 0 : 1;  // x alone, then y alone
             if (--xr.nudgeLeft <= 0) {
                 nudgeState.store(3);
                 simqvfr::logf("scs dlss probe: nudge test: its %d frames located (last seq %llu)", kNudgeFrames,
@@ -1728,8 +1745,8 @@ void dlss_probe_located(const XrViewLocateInfo* info, XrView* views, uint32_t co
         std::memcpy(t, l.tan[e], sizeof(l.tan[e]));
         if (!l.sign)
             continue;
-        const double dx = 0.5 * (static_cast<double>(t[1]) - t[0]) / w * l.sign;
-        const double dy = 0.5 * (static_cast<double>(t[3]) - t[2]) / h * l.sign;
+        const double dx = l.axis == 0 ? 0.5 * (static_cast<double>(t[1]) - t[0]) / w * l.sign : 0.0;
+        const double dy = l.axis == 1 ? 0.5 * (static_cast<double>(t[3]) - t[2]) / h * l.sign : 0.0;
         t[0] = static_cast<float>(t[0] + dx);
         t[1] = static_cast<float>(t[1] + dx);
         t[2] = static_cast<float>(t[2] + dy);

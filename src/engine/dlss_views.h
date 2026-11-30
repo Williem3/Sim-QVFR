@@ -28,6 +28,7 @@ struct ID3D11DepthStencilView;
 struct ID3D11DeviceContext;
 struct ID3D11Resource;
 struct ID3D11ShaderResourceView;
+struct ID3D11Texture2D;
 
 namespace simqvfr {
 
@@ -196,6 +197,17 @@ struct DlssPass {
     ID3D11ShaderResourceView* focusStamps = nullptr;
     uint32_t focusStamp = 0;
     bool focusKeepTint = false;  // what takes the eye's image tinted blue (the game's coverage view)
+    // Vectors the game's side made from the game's own reprojection (the SCS games: their TAA's matrix,
+    // games/scssoftware/corner_dlss.cpp): an R16G16_FLOAT texture laid out as the scene (the eye's part from the top-left,
+    // the focus view right of it), each texel the motion to the frame before in that view's render pixels, as the
+    // module's own (x right, y down). Copied over the module's own vectors (which still give DLSS its depth); the gate
+    // checks these. Null: the module's own.
+    ID3D11Texture2D* vectorsScene = nullptr;
+    // The jitter the views were drawn with, from the game's side (the SCS games: the game's own sequence, measured, or
+    // the module's through the located FOV as it reached the eye and its focus view): pixels the image moved (x right, y
+    // down) in each view's render pixels. Off: the module's own (dlss_jitter_views, dlss_focus_jitter).
+    bool jitterGiven = false;
+    double eyeJitter[2] = {}, focusJitter[2] = {};
 };
 // Transparents that write depth (LMU's car glass: blended, depth written): through them DLSS would see the glass's
 // distance for the world behind it, and every pixel there would get the vector of a point half a metre away (the road

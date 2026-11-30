@@ -10,6 +10,8 @@
 #include <vector>
 
 #include "../../dev_build.h"
+#include "../../engine/dlss_math.h"
+#include "../../engine/dlss_settings.h"
 #include "../../log.h"
 #include "../../probe/aftermath.h"
 #include "../identity_adapter.h"
@@ -110,6 +112,9 @@ public:
         // the boxes left parallel.
         fixation_wanted(focusPercent_ > 0 && GetPrivateProfileIntW(L"experiment", L"scs_fixation", 1, ini) != 0,
                         GetPrivateProfileIntW(L"experiment", L"scs_fixation_converge", 1, ini) != 0);
+        // Sim-QVFR's own DLSS (corner.h CornerDlss): with the corner, [dlss] (live), unless [experiment] scs_dlss=0.
+        if (cornerPercent_ && shaderProbe_ && GetPrivateProfileIntW(L"experiment", L"scs_dlss", 1, ini) != 0)
+            configure_dlss(ini);
         simqvfr::logf("scs: QVFR at the D3D11 level %s (mode=%ls, scs_qvfr): corner %d%%, focus box %d%%; probes: pass %s, "
                       "shader %s",
                       cornerPercent_ ? "on" : "off", iniMode, cornerPercent_, focusPercent_, passProbe_ ? "on" : "off",
@@ -200,10 +205,26 @@ public:
     void swapchain_destroyed(XrSwapchain chain) override { corner_swapchain_destroyed(chain); }
     const XrFrameEndInfo* adjust_frame_end(const XrFrameEndInfo* info, PFN_xrEnumerateSwapchainImages enumerate) override {
         dlss_probe_submitted(info);  // the game's own submission, before the corner's cut (log only)
+        if (info)
+            corner_dlss_submitted(info->displayTime);
         return corner_frame_end(info, enumerate);
     }
     void views_located(const XrViewLocateInfo* info, XrView* views, uint32_t count) override {
+        corner_dlss_located(info, views, count);  // first: the views as located (then ours jitter, then the probe's nudge)
         dlss_probe_located(info, views, count, 0);
+    }
+    // The player's [dlss] (the launcher's card, the headset menu), live.
+    void qvfr_set_dlss(const simqvfr::DlssSettings& s) override {
+        if (!dlssConfigured_ || s == dlssSettings_)
+            return;
+        dlssSettings_ = s;
+        corner_dlss_live(s.on, s.eyePreset, s.focusPreset, s.upscaler, s.lightGlow);
+        simqvfr::logf("scs dlss: the player's settings: %s, presets: eyes %s, focus view %s, %s, the lights' glow %d%s",
+                      s.on ? "ON" : "off", simqvfr::dlss::preset_name(s.eyePreset), simqvfr::dlss::preset_name(s.focusPreset),
+                      s.upscaler == 1 ? "AMD FSR" : "NVIDIA DLSS", s.lightGlow,
+                      s.focusScale != 100 || s.textureSharpening ? " (the focus view stays DLAA and textures as the game's "
+                                                                   "here: the SCS games' DLSS has neither)"
+                                                                 : "");
     }
     void reference_space_created(XrSpace space, XrReferenceSpaceType type) override {
         dlss_probe_space(space, static_cast<int>(type));
@@ -302,6 +323,39 @@ private:
                           skip ? ", skipping the frame's replays " : "", skip ? list : L"");
     }
 
+    // [dlss] and the launch's [experiment] scs_dlss_* keys into the corner's DLSS (corner.h CornerDlss).
+    void configure_dlss(const wchar_t* ini) {
+        const auto key = [ini](const wchar_t* name, int fallback) {
+            return static_cast<int>(GetPrivateProfileIntW(L"experiment", name, fallback, ini));
+        };
+        dlssSettings_ = simqvfr::read_dlss_settings(ini);
+        const simqvfr::DlssSettings& s = dlssSettings_;
+        CornerDlss c;
+        c.run.tag = "scs dlss";
+        c.run.views = s.on ? 2 : 0;
+        c.run.dllFolder = s.folder;
+        c.run.preset = s.focusPreset;
+        c.run.eyePreset = s.eyePreset;
+        c.run.upscaler = s.upscaler;
+        c.run.lightGlow = s.lightGlow;
+        c.run.gate = key(L"scs_dlss_gate", 0) != 0;
+        c.jitter = std::clamp(key(L"scs_dlss_jitter", 0), 0, 2);
+        c.ourJitter = key(L"scs_dlss_our_jitter", 0) != 0;
+        c.vectors = std::clamp(key(L"scs_dlss_vectors", 0), 0, 3);
+        c.flip = std::clamp(key(L"scs_dlss_flip", 0), 0, 3);
+        c.cab = key(L"scs_dlss_cab", 1) != 0;
+        wchar_t box[128] = L"";  // left,right,down,up,front,back in metres
+        GetPrivateProfileStringW(L"experiment", L"scs_dlss_cab_box", L"", box, 128, ini);
+        double v[6];
+        if (swscanf_s(box, L"%lf,%lf,%lf,%lf,%lf,%lf", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) == 6)
+            for (int i = 0; i < 6; ++i)
+                c.cabBox[i] = std::clamp(v[i], 0.0, 10.0);
+        corner_dlss_configure(c);
+        dlssConfigured_ = true;
+    }
+
+    bool dlssConfigured_ = false;
+    simqvfr::DlssSettings dlssSettings_;
     bool passProbe_ = false, shaderProbe_ = false;
     int cornerPercent_ = 0, focusPercent_ = 0;
     bool liveSeen_ = false;

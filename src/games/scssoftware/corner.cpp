@@ -134,6 +134,7 @@ void take_frame_end() {
                           kBurstFrames, g.jumpBursts);
         }
     }
+    dlss_frame();  // Sim-QVFR's own DLSS (corner_dlss.cpp): the frame before's readbacks, this frame's boxes
     g.gbufferTex.Reset();
     if (g.active) {
         g.active = false;
@@ -244,6 +245,7 @@ void on_targets(ID3D11DeviceContext*, UINT count, ID3D11RenderTargetView* const*
         simqvfr::logf("scs corner: following thread %lu (its first G-buffer bind)", static_cast<unsigned long>(self));
     }
     take_frame_end();
+    dlss_targets(count, rtvs, dsv);  // Sim-QVFR's own DLSS: the passes' bounds and depth
     if (gbuffer && w * h >= g.eyeW * g.eyeH && (w != g.eyeW || h != g.eyeH)) {
         g.eyeW = w;
         g.eyeH = h;
@@ -378,6 +380,8 @@ bool on_scissors(ID3D11DeviceContext*, UINT count, const D3D11_RECT* in, D3D11_R
 
 void on_draw(ID3D11DeviceContext*, ch::Entry entry, UINT count, UINT instances) {
     dlss_probe_draw(entry, count, instances);  // (log only)
+    // Sim-QVFR's own DLSS takes this draw's place (the game's SMAA and TAA): not drawn, nor replayed (on_draw_after).
+    g.dlssSkip = !session_ending() && dlss_draw(entry, count);
     g.instancedDraw = false;
     if (session_ending() || !g.active || GetCurrentThreadId() != g.thread)
         return;
@@ -476,6 +480,7 @@ void on_draw(ID3D11DeviceContext*, ch::Entry entry, UINT count, UINT instances) 
 }
 
 void on_draw_after(ID3D11DeviceContext*, ch::Entry entry, UINT count, UINT, UINT start) {
+    const bool skipped = std::exchange(g.dlssSkip, false);  // DLSS took the game's draw: no replay of it
     if (g.gamePs) {  // the game's pixel shader again (its own-pixel-loads twin drew)
         g.context->PSSetShader(g.gamePs, nullptr, 0);
         g.gamePs->Release();
@@ -509,7 +514,7 @@ void on_draw_after(ID3D11DeviceContext*, ch::Entry entry, UINT count, UINT, UINT
     // with every scene. The full-size upsample that follows is replayed, reading the eye's half-size occlusion and
     // depth through the box (twin_of fills a twin from the eye where the region has no content), against the focus
     // view's own full-size depth. Ctrl+Alt+A: the focus view's own occlusion again, live.
-    if (entry == ch::kDraw && count == 3 && focus_on() && g.active && g.cut &&
+    if (!skipped && entry == ch::kDraw && count == 3 && focus_on() && g.active && g.cut &&
         (g.ownOcclusion ? g.boundW * 2 + 2 >= g.eyeW : g.boundW == g.eyeW) && GetCurrentThreadId() == g.thread) {
         const unsigned n = ++g.frameReplay;
         const bool large = psCount > kLargeRange;
@@ -686,6 +691,7 @@ void release_all() {
     if (g.context)
         two_views(false);
     fixation_stop();
+    dlss_release();  // NGX's features and our textures belong to the session's device
     gpu_times_reset();
     simqvfr::aftermath::detach();
     if (g.gameVs) {

@@ -114,6 +114,7 @@ struct State {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> vectorsMs, vectorsSs, check, stretch, bandOutside;
+    ComPtr<ID3D11PixelShader> checkVec;  // the gate over vectors the game's side gave (DlssPass::vectorsScene)
     // Views evaluated at a lowered exposure (the lights' glow) since the last line, and since the module started.
     unsigned long long glowViews = 0, glowViewsTotal = 0;
     bool glowFsrSaid = false;  // the glow asked for while FSR runs the views (not under FSR), said once
@@ -276,6 +277,8 @@ bool initialize(ID3D11DeviceContext* context) {
     const auto psMs = compile(kVectorsShader, "ps", "ps_5_0", ms);
     const auto psSs = compile(kVectorsShader, "ps", "ps_5_0", nullptr);
     const auto check = compile(kCheckShader, "ps", "ps_5_0", nullptr);
+    const D3D_SHADER_MACRO vec[] = {{"VEC", "1"}, {nullptr, nullptr}};
+    const auto checkVec = compile(kCheckShader, "ps", "ps_5_0", vec);
     const auto stretch = compile(kStretchShader, "ps", "ps_5_0", nullptr);
     const auto bandOutside = compile(kBandOutsideShader, "ps", "ps_5_0", nullptr);
     if (d.cfg.lightGlow == kLightGlowBrightLights)
@@ -299,7 +302,7 @@ bool initialize(ID3D11DeviceContext* context) {
     };
     if (!made(psMs, d.vectorsCopyMs) || !made(copyMs, d.depthCopyMs) || !made(copySs, d.depthCopySs) ||
         !made(measureMs, d.measureMs) || !made(measureSs, d.measureSs) || !made(keepFarMs, d.keepFarMs) ||
-        !made(keepFarSs, d.keepFarSs) || !made(bandOutside, d.bandOutside)) {
+        !made(keepFarSs, d.keepFarSs) || !made(bandOutside, d.bandOutside) || !made(checkVec, d.checkVec)) {
         give_up("its shaders couldn't be made");
         return false;
     }
@@ -722,17 +725,18 @@ void draw_triangle(ID3D11DeviceContext* context, ID3D11PixelShader* ps, unsigned
 
 // The gate: this frame against the one before, where it stood and where the vectors say it was (its depth and its
 // colour), read back and logged.
-void check_vectors(ID3D11DeviceContext* context, Slot& s, int index, bool car) {
+// `given`: the vectors are the game's side's (DlssPass::vectorsScene), read from the view's vectors texture.
+void check_vectors(ID3D11DeviceContext* context, Slot& s, int index, bool car, bool given = false) {
     ID3D11RenderTargetView* rtvs[4] = {d.checkRtv[0].Get(), d.checkRtv[1].Get(), d.checkRtv[2].Get(), d.checkRtv[3].Get()};
     context->OMSetRenderTargets(4, rtvs, nullptr);
-    ID3D11ShaderResourceView* srvs[4] = {s.colourSrv[s.colourAt].Get(), s.colourSrv[1 - s.colourAt].Get(), s.depthSrv.Get(),
-                                         s.depthBeforeSrv.Get()};
-    context->PSSetShaderResources(0, 4, srvs);
+    ID3D11ShaderResourceView* srvs[5] = {s.colourSrv[s.colourAt].Get(), s.colourSrv[1 - s.colourAt].Get(), s.depthSrv.Get(),
+                                         s.depthBeforeSrv.Get(), given ? s.vectorsSrv.Get() : nullptr};
+    context->PSSetShaderResources(0, 5, srvs);
     context->PSSetSamplers(0, 1, d.linearClamp.GetAddressOf());
-    draw_triangle(context, d.check.Get(), 64, 64);
+    draw_triangle(context, given ? d.checkVec.Get() : d.check.Get(), 64, 64);
     context->OMSetRenderTargets(0, nullptr, nullptr);
-    ID3D11ShaderResourceView* none[4] = {};
-    context->PSSetShaderResources(0, 4, none);
+    ID3D11ShaderResourceView* none[5] = {};
+    context->PSSetShaderResources(0, 5, none);
     double sum[4][4] = {};
     for (int t = 0; t < 4; ++t) {
         context->CopyResource(d.checkRead[t].Get(), d.checkTarget[t].Get());
@@ -773,7 +777,10 @@ void check_vectors(ID3D11DeviceContext* context, Slot& s, int index, bool car) {
                       "pixel off them%s",
                       n, length, depth, still, along, off, dlss::gate_verdict(still, along, off));
     }
-    if (car)
+    if (given)
+        say("gate: frame %llu view %d (%ux%u), the game's side's vectors: beyond 8 m: %s; nearer (the cab): %s", d.frame,
+            index, s.width, s.height, text[0], text[1]);
+    else if (car)
         say("gate: frame %llu view %d (%ux%u): the world: %s; the car (its box, moved with the head "
                       "alone): %s",
                       d.frame, index, s.width, s.height, text[0], text[1]);
@@ -934,6 +941,12 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
         const float zero[4] = {};
         context->ClearRenderTargetView(s.vectorsRtv.Get(), zero);
     }
+    // The game's side's vectors over ours (ours still gave DLSS its depth above).
+    const bool given = pass.vectorsScene != nullptr && d.cfg.vectors;
+    if (given) {
+        const D3D11_BOX box{x, y, 0, x + w, y + h, 1};
+        context->CopySubresourceRegion(s.vectors.Get(), 0, 0, 0, 0, pass.vectorsScene, 0, &box);
+    }
     context->OMSetRenderTargets(0, nullptr, nullptr);
     ID3D11ShaderResourceView* none[3] = {};
     context->PSSetShaderResources(0, 3, none);
@@ -946,7 +959,7 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
         // The 60th frame of the view (a second into the scene), then every 300th.
         if (ok && (index == 0 || index == 2) && (s.runs == 60 || (s.runs > 60 && s.runs % 300 == 0)) &&
             s.colourFrame[1 - s.colourAt] + 1 == d.frame && s.depthBeforeFrame + 1 == d.frame) {
-            check_vectors(context, s, index, car.on);
+            check_vectors(context, s, index, car.on, given);
         }
         context->CopyResource(s.depthBefore.Get(), s.depth.Get());  // this frame's depth, for the next frame's check
         s.depthBeforeFrame = d.frame;
@@ -1539,12 +1552,25 @@ void dlss_after_resolve(ID3D11DeviceContext* context, ID3D11Resource* resolved, 
         pose = d.pose[pass.eye];
         poseValid = d.poseValid[pass.eye];
     }
-    note_projection(pass.eye, projection, eyeJitter);
-    // The eye's jitter as it reached the projection (the game's sign for the located FOV; the focus view's is ours).
-    eyeJitter.sx *= d.sign[0];
-    eyeJitter.cx *= d.sign[0];
-    eyeJitter.sy *= d.sign[1];
-    eyeJitter.cy *= d.sign[1];
+    if (pass.jitterGiven) {  // the game's side knows what the views were drawn with (DlssPass::jitterGiven)
+        const auto given = [](const double (&px)[2], unsigned w, unsigned h) {
+            Jitter j;
+            j.on = true;
+            j.sx = px[0];
+            j.sy = px[1];
+            dlss::clip_shift_for(j.sx, j.sy, w ? w : 1, h ? h : 1, j.cx, j.cy);
+            return j;
+        };
+        eyeJitter = given(pass.eyeJitter, pass.eyeWidth, pass.eyeHeight);
+        focusJitter = given(pass.focusJitter, rw, rh);
+    } else {
+        note_projection(pass.eye, projection, eyeJitter);
+        // The eye's jitter as it reached the projection (the game's sign for the located FOV; the focus view's is ours).
+        eyeJitter.sx *= d.sign[0];
+        eyeJitter.cx *= d.sign[0];
+        eyeJitter.sy *= d.sign[1];
+        eyeJitter.cy *= d.sign[1];
+    }
     // The game's matrix is world -> view as given (LMU's: run 3's gate; DlssRun::viewInverse: the camera's world matrix).
     if (d.cfg.viewInverse) {
         M4 viewInverse;

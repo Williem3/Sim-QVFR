@@ -317,8 +317,11 @@ void menu_open(int64_t now) {
         const games::GameFeatures features = game_features();
         // Sim-QVFR's own DLSS: a game with it, in QVFR on the multi-view path (the room beside each eye), in a build
         // with the NGX SDK.
-        menu.model.launch.ownDlss = features.sideLoadedDlss && experiment.views4 &&
-                                    experiment.views4Layout.secondViewRoom && ngx::built_in();
+        // The SCS games: their QVFR in the D3D11 layer (layerMultiView), the focus view beside the corner.
+        menu.model.launch.ownDlss = features.sideLoadedDlss &&
+                                    ((experiment.views4 && experiment.views4Layout.secondViewRoom) ||
+                                     features.layerMultiView) &&
+                                    ngx::built_in();
         menu.model.launch.sharpeningReady = menu.model.launch.ownDlss && experiment.textureSharpeningAtLaunch;
         // AMD FSR in DLSS's place, an experiment (LMU's [experiment] lmu_fsr=1, games/lmu/adapter.cpp): the Upscaler row.
         menu.model.launch.fsr = menu.model.launch.ownDlss && !live.ini.empty() &&

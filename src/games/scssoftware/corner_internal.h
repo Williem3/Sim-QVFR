@@ -327,6 +327,7 @@ struct State {
     // unless [experiment] multi_view_software=1; Ctrl+Alt+I switches between the two, live.
     bool instanced = false, preferInstanced = false, instancingKeyDown = false;
     bool instancedDraw = false;  // focus_draw bound an instanced twin: this draw goes out doubled
+    bool dlssSkip = false;       // DLSS takes this draw's place (corner_dlss.cpp): not drawn, not replayed
     uint64_t doubled = 0, doubledLayouts = 0;
     ID3D11VertexShader* gameVs = nullptr;  // the game's shader while its twin draws (a reference held)
     // The game's pixel shader while its own-pixel-loads twin draws (a reference held; corner_own_pixel_loads): a scene
@@ -508,6 +509,12 @@ void shoot_stage(const D3D11_RECT& f, const char* inputs);
 ID3D11ShaderResourceView* source_view(ID3D11Texture2D* image, const D3D11_TEXTURE2D_DESC& d);
 void shoot(ID3D11Texture2D* image, int chain, uint32_t index, bool after, bool scaled, const wchar_t* tag = nullptr);
 void write_burst();
+
+// corner_dlss.cpp: Sim-QVFR's own DLSS in the game's anti-aliasing chain (corner.h CornerDlss). All on the render thread.
+void dlss_targets(UINT count, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv);  // on_targets
+bool dlss_draw(ch::Entry entry, UINT count);  // on_draw, first: true when DLSS takes this draw's place (g.dlssSkip)
+void dlss_frame();    // take_frame_end, after this frame's boxes are set
+void dlss_release();  // release_all
 
 // corner_diag.cpp
 void perf_line();
