@@ -5,16 +5,19 @@
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <sstream>
 #include <vector>
 
 #include <windows.h>
+#include <winhttp.h>
 
 #include "../json.h"
 #include "../lang.h"
 #include "../mod_api/mod_trust.h"
 #include "../sha256_file.h"
+#include "../version_compare.h"
 #include "mod_catalog.h"
 #include "update_check.h"
 
@@ -159,9 +162,214 @@ bool newest_mod_release(const std::string& text, const std::wstring& id, bool pr
 }
 
 std::wstring needs_newer_core(const std::wstring& minSimQvfr, const std::wstring& core) {
-    if (minSimQvfr.empty() || !known_version(minSimQvfr) || !known_version(core) || compare_versions(core, minSimQvfr) >= 0)
+    if (!core_older_than(minSimQvfr, core))  // version_compare.h, the core's own check at load too
         return {};
     return trf(L"it needs Sim-QVFR {version} or newer: update Sim-QVFR first", {{L"version", minSimQvfr}});
+}
+
+namespace {
+
+// One release of the index, checked: a first-party mod's own tag, asset and download.
+bool read_index_release(const json::Value& v, const std::string& id, ModIndexRelease& r, std::string& why) {
+    if (v.type != json::Value::Type::Object) {
+        why = "a release isn't an object";
+        return false;
+    }
+    const std::string version = v.string_at("version"), tag = v.string_at("tag"), asset = v.string_at("asset"),
+                      url = v.string_at("url"), sha = lower(v.string_at("sha256")), floor = v.string_at("minSimQvfr");
+    const json::Value* size = v.find("size");
+    if (version.empty() || version.size() > 40 || !known_version(ascii_wide(version))) {
+        why = "a release has no version";
+        return false;
+    }
+    if (tag != "mod-" + id + "-v" + version || asset != "sqvfr-mod-" + id + "-" + version + ".zip") {
+        why = "release " + version + " of " + id + " isn't tagged and named as Sim-QVFR's own";
+        return false;
+    }
+    if (url != std::string(kReleaseDownloadPrefix) + tag + "/" + asset || !trusted_download(url)) {
+        why = "release " + version + " of " + id + " isn't downloaded from Sim-QVFR's releases";
+        return false;
+    }
+    if (sha.size() != 64 || sha.find_first_not_of("0123456789abcdef") != std::string::npos) {
+        why = "release " + version + " of " + id + " has no SHA-256";
+        return false;
+    }
+    const unsigned long long bytes =
+        size && size->type == json::Value::Type::Number ? std::strtoull(size->text.c_str(), nullptr, 10) : 0;
+    if (bytes == 0 || bytes > kMaxModDownload) {
+        why = "release " + version + " of " + id + " has no size";
+        return false;
+    }
+    if (!floor.empty() && (floor.size() > 40 || !known_version(ascii_wide(floor)))) {
+        why = "release " + version + " of " + id + " has a minSimQvfr that isn't a version";
+        return false;
+    }
+    r.version = ascii_wide(version);
+    r.tag = ascii_wide(tag);
+    r.asset = ascii_wide(asset);
+    r.minSimQvfr = ascii_wide(floor);
+    r.url = url;
+    r.sha256 = sha;
+    r.size = bytes;
+    return true;
+}
+
+std::wstring index_text(const json::Value& v, const char* key, size_t max) {
+    std::wstring out;
+    for (const char c : v.string_at(key))  // shown in the launcher: printable ASCII only, short
+        if (c >= 0x20 && c < 0x7f && out.size() < max)
+            out += static_cast<wchar_t>(c);
+    return out;
+}
+
+}  // namespace
+
+bool parse_mods_index(const std::string& text, ModsIndex& index, std::wstring& error) {
+    index = {};
+    std::string why;
+    json::Value root;
+    if (text.size() > kModsIndexMaxBytes)
+        why = "it is larger than " + std::to_string(kModsIndexMaxBytes / 1024) + " KB";
+    else if (!json::parse(text, root) || root.type != json::Value::Type::Object)
+        why = "it isn't JSON";
+    else if (const json::Value* schema = root.find("schema"); !schema || schema->type != json::Value::Type::Number ||
+                                                              schema->text != "1")
+        why = "its schema isn't 1";
+    else if (const json::Value* mods = root.find("mods"); !mods || mods->type != json::Value::Type::Array)
+        why = "it has no mods list";
+    else {
+        index.updated = index_text(root, "updated", 40);
+        for (const json::Value& m : mods->items) {
+            ModIndexEntry e;
+            const std::string id = m.type == json::Value::Type::Object ? m.string_at("id") : std::string();
+            if (id.empty() || id.size() > 40 || id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_") != std::string::npos) {
+                why = "a mod has no id";
+                break;
+            }
+            e.id = ascii_wide(id);
+            e.name = index_text(m, "name", 80);
+            e.game = index_text(m, "game", 40);
+            e.description = index_text(m, "description", 300);
+            const json::Value* latest = m.find("latest");
+            if (!latest || !read_index_release(*latest, id, e.latest, why))
+                break;
+            if (const json::Value* history = m.find("history")) {
+                if (history->type != json::Value::Type::Array || history->items.size() > kModsIndexHistory) {
+                    why = "mod " + id + "'s history isn't a list of at most " + std::to_string(kModsIndexHistory);
+                    break;
+                }
+                for (const json::Value& h : history->items) {
+                    ModIndexRelease r;
+                    if (!read_index_release(h, id, r, why))
+                        break;
+                    e.history.push_back(std::move(r));
+                }
+                if (!why.empty())
+                    break;
+            }
+            index.mods.push_back(std::move(e));
+        }
+    }
+    if (!why.empty()) {
+        error = trf(L"the mods index doesn’t read: {why}", {{L"why", ascii_wide(why)}});
+        index = {};
+        return false;
+    }
+    return true;
+}
+
+ModIndexPick pick_mod_release(const ModsIndex& index, const std::wstring& id, const std::wstring& core) {
+    ModIndexPick pick;
+    for (const ModIndexEntry& e : index.mods) {
+        if (e.id != id)
+            continue;
+        std::vector<const ModIndexRelease*> all{&e.latest};
+        for (const ModIndexRelease& h : e.history)
+            all.push_back(&h);
+        std::stable_sort(all.begin(), all.end(), [](const ModIndexRelease* a, const ModIndexRelease* b) {
+            return compare_versions(a->version, b->version) > 0;
+        });
+        for (const ModIndexRelease* r : all) {
+            if (core_older_than(r->minSimQvfr, core)) {
+                if (!pick.blocked && !pick.found) {  // the newest this Sim-QVFR can't run, ahead of what it can
+                    pick.blocked = true;
+                    pick.blockedVersion = r->version;
+                    pick.blockedNeeds = r->minSimQvfr;
+                }
+                continue;
+            }
+            pick.found = true;
+            pick.release.tag = r->tag;
+            pick.release.version = r->version;
+            pick.release.zipUrl = r->url;
+            pick.release.zipSha256 = r->sha256;
+            pick.release.zipSize = r->size;
+            break;
+        }
+        break;
+    }
+    return pick;
+}
+
+std::wstring needs_newer_core_notice(const std::wstring& name, const std::wstring& version, const std::wstring& needs) {
+    return trf(L"{mod} {version} needs Sim-QVFR {needs}. Update Sim-QVFR first.",
+               {{L"mod", name}, {L"version", version}, {L"needs", needs}});
+}
+
+bool fetch_mods_index(std::string& body, std::wstring& error) {
+    body.clear();
+    const std::wstring url = ascii_wide(kModsIndexUrl);
+    URL_COMPONENTS parts{sizeof(parts)};
+    wchar_t host[256] = {}, path[1024] = {};
+    parts.lpszHostName = host;
+    parts.dwHostNameLength = static_cast<DWORD>(std::size(host));
+    parts.lpszUrlPath = path;
+    parts.dwUrlPathLength = static_cast<DWORD>(std::size(path));
+    if (!trusted_download(kModsIndexUrl) || !WinHttpCrackUrl(url.c_str(), 0, 0, &parts) || parts.nScheme != INTERNET_SCHEME_HTTPS) {
+        error = tr(L"the mods index’s address isn’t one to trust");
+        return false;
+    }
+    HINTERNET session = WinHttpOpen(L"sim-qvfr-launcher", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
+                                    WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET connect = session ? WinHttpConnect(session, host, parts.nPort, 0) : nullptr;
+    // GitHub answers with a redirect to its download host; WinHTTP follows it (HTTPS to HTTPS only).
+    HINTERNET request = connect ? WinHttpOpenRequest(connect, L"GET", path, nullptr, WINHTTP_NO_REFERER,
+                                                     WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)
+                                : nullptr;
+    bool ok = false;
+    if (request) {
+        WinHttpSetTimeouts(request, 5000, 5000, 5000, 10000);
+        DWORD status = 0, statusSize = sizeof(status);
+        if (WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+            WinHttpReceiveResponse(request, nullptr) &&
+            WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
+                                &status, &statusSize, WINHTTP_NO_HEADER_INDEX)) {
+            ok = status == 200;
+            for (DWORD available = 0; ok && WinHttpQueryDataAvailable(request, &available) && available > 0;) {
+                std::string chunk(available, '\0');
+                DWORD read = 0;
+                if (!WinHttpReadData(request, chunk.data(), available, &read))
+                    break;
+                body.append(chunk.data(), read);
+                if (body.size() > kModsIndexMaxBytes) {
+                    ok = false;
+                    error = tr(L"the mods index is larger than it may be");
+                }
+            }
+            if (status != 200)
+                error = trf(L"GitHub answered {status}", {{L"status", std::to_wstring(status)}});
+        } else {
+            error = tr(L"GitHub could not be reached");
+        }
+    } else {
+        error = tr(L"GitHub could not be reached");
+    }
+    for (HINTERNET h : {request, connect, session})
+        if (h)
+            WinHttpCloseHandle(h);
+    if (!ok)
+        body.clear();
+    return ok;
 }
 
 int compare_mod_versions(const std::wstring& installed, const std::wstring& release) {

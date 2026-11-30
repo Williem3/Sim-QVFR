@@ -557,6 +557,69 @@ int SIM_QVFR_TEST_MAIN() {
                   !needs_newer_core(L"1.3.0", L"1.2.4-nightly.20261126").empty(),
               "mod floor: an older Sim-QVFR says which it needs");
 
+        // The mods index (mod_update.h parse_mods_index, pick_mod_release): Sim-QVFR's own mods' releases in one file.
+        {
+            const auto rel = [](const std::string& id, const std::string& version, const std::string& floor) {
+                const std::string tag = "mod-" + id + "-v" + version, asset = "sqvfr-mod-" + id + "-" + version + ".zip";
+                return R"({"version":")" + version + R"(","tag":")" + tag + R"(","asset":")" + asset +
+                       R"(","url":"https://github.com/Williem3/Sim-QVFR/releases/download/)" + tag + "/" + asset +
+                       R"(","size":524288,"sha256":")" + std::string(64, 'A') + R"(","minSimQvfr":")" + floor + R"("})";
+            };
+            const std::string good = R"({"schema":1,"updated":"2026-11-30T20:00:00Z","mods":[{"id":"lmu","name":"Le Mans Ultimate",)"
+                                     R"("game":"lmu","description":"Sim-QVFR's own LMU mod","latest":)" +
+                                     rel("lmu", "1.2.0", "2.1.0") + R"(,"history":[)" + rel("lmu", "1.1.0", "2.0.0") + "," +
+                                     rel("lmu", "1.0.0", "2.0.0") + "]}]}";
+            ModsIndex index;
+            std::wstring why;
+            check(parse_mods_index(good, index, why) && index.mods.size() == 1 && index.mods[0].name == L"Le Mans Ultimate" &&
+                      index.mods[0].history.size() == 2 && index.mods[0].latest.sha256 == std::string(64, 'a') &&
+                      index.mods[0].latest.size == 524288 && index.updated == L"2026-11-30T20:00:00Z",
+                  "mods index: read, the SHA-256 lowercased");
+            ModsIndex bad;
+            std::wstring badWhy;
+            const std::string otherUrl = R"({"schema":1,"mods":[{"id":"lmu","latest":)" +
+                                         [&] {
+                                             std::string r = rel("lmu", "1.2.0", "2.0.0");
+                                             r.replace(r.find("Williem3/Sim-QVFR"), 17, "someone/elsewhere");
+                                             return r;
+                                         }() + "}]}";
+            check(!parse_mods_index(otherUrl, bad, badWhy) && !badWhy.empty() && bad.mods.empty(),
+                  "mods index: a release downloaded from anywhere but Sim-QVFR's releases is refused");
+            check(!parse_mods_index(R"({"schema":2,"mods":[]})", bad, badWhy) &&
+                      !parse_mods_index(R"({"schema":1,"mods":[{"id":"lmu","latest":)" + rel("scs", "1.0.0", "") + "}]}", bad, badWhy) &&
+                      !parse_mods_index(R"({"schema":1,"mods":[{"id":"lmu","latest":)" + rel("lmu", "dev", "") + "}]}", bad, badWhy) &&
+                      !parse_mods_index(R"({"schema":1,"mods":[{"id":"lmu","latest":)" + rel("lmu", "1.0.0", "next") + "}]}", bad, badWhy) &&
+                      !parse_mods_index("not json", bad, badWhy),
+                  "mods index: another schema, another mod's release, no version, a floor that isn't one, not JSON: refused");
+            std::string oversized = good;
+            oversized.insert(oversized.size() - 1, R"(,"pad":")" + std::string(kModsIndexMaxBytes, 'x') + "\"");
+            check(!parse_mods_index(oversized, bad, badWhy) && badWhy.find(L"KB") != std::wstring::npos,
+                  "mods index: larger than 256 KB is refused");
+            // Missing (GitHub's 404 page, nothing at all): it doesn't read, so the update check takes the releases list.
+            check(!parse_mods_index("", bad, badWhy) && !parse_mods_index("Not Found", bad, badWhy),
+                  "mods index: missing, it doesn't read (the releases list stands in)");
+
+            const ModIndexPick onTwo = pick_mod_release(index, L"lmu", L"2.0.0-nightly (abc1234)");
+            check(onTwo.found && onTwo.release.version == L"1.1.0" && onTwo.release.tag == L"mod-lmu-v1.1.0" &&
+                      onTwo.release.zipSha256 == std::string(64, 'a') && onTwo.release.zipSize == 524288 &&
+                      trusted_download(onTwo.release.zipUrl),
+                  "mods index: the newest release this Sim-QVFR can run (1.1.0 of 1.2.0, 1.1.0, 1.0.0)");
+            check(onTwo.blocked && onTwo.blockedVersion == L"1.2.0" && onTwo.blockedNeeds == L"2.1.0" &&
+                      needs_newer_core_notice(L"Le Mans Ultimate", onTwo.blockedVersion, onTwo.blockedNeeds) ==
+                          L"Le Mans Ultimate 1.2.0 needs Sim-QVFR 2.1.0. Update Sim-QVFR first.",
+                  "mods index: a newer one that needs a newer Sim-QVFR is named, and what it needs");
+            const ModIndexPick onNewer = pick_mod_release(index, L"lmu", L"2.1.0-nightly");
+            check(onNewer.found && onNewer.release.version == L"1.2.0" && !onNewer.blocked,
+                  "mods index: a new enough Sim-QVFR gets the latest");
+            const ModIndexPick onDev = pick_mod_release(index, L"lmu", L"dev");
+            check(onDev.found && onDev.release.version == L"1.2.0" && !onDev.blocked,
+                  "mods index: a development build isn't held back by floors");
+            const ModIndexPick onOld = pick_mod_release(index, L"lmu", L"1.2.4-nightly.20261129");
+            check(!onOld.found && onOld.blocked && onOld.blockedVersion == L"1.2.0",
+                  "mods index: nothing this Sim-QVFR can run: none offered, the newest named");
+            check(!pick_mod_release(index, L"scs", L"2.0.0").found, "mods index: a mod it doesn't list: none");
+        }
+
         // Adding a mod from a zip (Settings > Mods: Add a mod…, or a zip dropped on the window).
         const fs::path source = folder / "zips" / "cool-mod";
         put(source / "mod.json", R"({"id":"cool","name":"Cool mod","author":"Someone","version":"0.3","dll":"cool.dll","source":"https://github.com/someone/demo","license":"MIT"})");

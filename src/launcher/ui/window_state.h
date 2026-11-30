@@ -598,6 +598,8 @@ struct App {
     // install running; what the last one said (tone 2: an error).
     std::map<std::wstring, ModRelease> modReleases;
     std::map<std::wstring, std::wstring> modUpdateErrors;  // a community mod's releases that couldn't be read, and why
+    // Sim-QVFR's own mods with a newer release (the mods index) this Sim-QVFR is too old for: what to say, by id.
+    std::map<std::wstring, std::wstring> modNeedsNewerCore;
     bool modsChecked = false, modsBusy = false;
     int modDetail = -1;           // the mod whose Details are open over the Settings panel (pane_mods.cpp); -1 none
     bool modDetailTech = false;   // its Technical details shown
