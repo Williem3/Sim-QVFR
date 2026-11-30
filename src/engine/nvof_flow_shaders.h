@@ -13,10 +13,13 @@ float4 vs(uint id : SV_VertexID) : SV_Position {
 
 // The flow's input: the eye's HDR colour as a log luminance on a fixed scale (the same mapping every frame: NVOFA
 // matches brightness, and an adaptive one would move with the exposure), each output pixel the mean of n x n view
-// pixels (2 x 2 bilinear taps a quarter of them). Macro RGBA: NVOFA takes four channels (the grey in each).
+// pixels (2 x 2 bilinear taps a quarter of them). The source is the scene itself (the eye at o.xy in it) or the eye's
+// copy (o.xy 0); the taps fall between two texels of the eye, never beside it. Macro RGBA: NVOFA takes four channels
+// (the grey in each).
 inline constexpr char kLumaPs[] = R"(
 cbuffer L : register(b0) {
     float4 a;  // x: n (1, 2, 4); y, z: the source's width, height
+    float4 o;  // x, y: the eye's top left in the source
 };
 Texture2D<float4> src : register(t0);
 SamplerState lin : register(s0);
@@ -30,7 +33,7 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
 float ps(float4 pos : SV_Position) : SV_Target {
 #endif
     float n = a.x;
-    float2 base = floor(pos.xy) * n;
+    float2 base = floor(pos.xy) * n + o.xy;
     float g;
     if (n < 1.5) {
         g = grey(src.Load(int3(base, 0)).rgb);

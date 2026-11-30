@@ -81,7 +81,14 @@ struct Eye {
     int n = 2, grid = 4;
     bool hints = false, cost = false, refused = false;
     DXGI_FORMAT colourFormat = DXGI_FORMAT_UNKNOWN;
-    ComPtr<ID3D11Texture2D> colour;  // the eye's region of the scene, copied (the scene may not be a shader resource)
+    // The luma pass's source: the scene itself where it is a single-sample shader resource of a format it can sample
+    // (`direct`, held while it is the scene: its view and size), else the eye's region copied into `colour` (made then).
+    ComPtr<ID3D11Resource> direct;
+    ComPtr<ID3D11ShaderResourceView> directSrv;
+    unsigned directW = 0, directH = 0;
+    ID3D11Resource* refusedScene = nullptr;  // the last scene found unusable directly (compared only, not held)
+    int sourceSaid = -1;                // the source last logged: 1 the scene, 0 the copy
+    ComPtr<ID3D11Texture2D> colour;
     ComPtr<ID3D11ShaderResourceView> colourSrv;
     NvTex luma[2], hint, out, costBuf;
     ComPtr<ID3D11RenderTargetView> lumaRtv[2], hintRtv;
@@ -444,9 +451,7 @@ bool ensure_eye(int index, unsigned w, unsigned h, DXGI_FORMAT colourFormat) {
          SUCCEEDED(st.device->CreateShaderResourceView(e.out.work.Get(), nullptr, &e.outSrv)) &&
          (!e.hints || SUCCEEDED(st.device->CreateRenderTargetView(e.hint.work.Get(), nullptr, &e.hintRtv))) &&
          (!e.cost || SUCCEEDED(st.device->CreateShaderResourceView(e.costBuf.work.Get(), nullptr, &e.costSrv)));
-    ok = ok && make_texture2d(st.device.Get(), e.colour, w, h, colourFormat, D3D11_BIND_SHADER_RESOURCE) &&
-         SUCCEEDED(st.device->CreateShaderResourceView(e.colour.Get(), nullptr, &e.colourSrv)) &&
-         make_texture2d(st.device.Get(), e.mv, e.gw, e.gh, DXGI_FORMAT_R16G16B16A16_FLOAT, drawn) &&
+    ok = ok && make_texture2d(st.device.Get(), e.mv, e.gw, e.gh, DXGI_FORMAT_R16G16B16A16_FLOAT, drawn) &&
          SUCCEEDED(st.device->CreateRenderTargetView(e.mv.Get(), nullptr, &e.mvRtv)) &&
          SUCCEEDED(st.device->CreateShaderResourceView(e.mv.Get(), nullptr, &e.mvSrv));
     if (!ok)
@@ -522,6 +527,53 @@ void timer_stop(ID3D11DeviceContext* context, GpuTimer& t) {
 
 }  // namespace
 
+// The scene as the luma pass's source, without a copy: a single-sample 2D texture (one slice) bound as a shader
+// resource, of a format the GPU samples. False: the copy (said once each way, per eye).
+bool direct_source(Eye& e, int eye, ID3D11Resource* scene) {
+    if (e.direct.Get() == scene && e.directSrv)
+        return true;
+    e.direct.Reset();
+    e.directSrv.Reset();
+    bool ok = false;
+    const char* why = "not a 2D texture";
+    if (scene != e.refusedScene) {
+        ComPtr<ID3D11Texture2D> texture;
+        D3D11_TEXTURE2D_DESC td{};
+        UINT support = 0;
+        if (SUCCEEDED(scene->QueryInterface(IID_PPV_ARGS(&texture)))) {
+            texture->GetDesc(&td);
+            why = !(td.BindFlags & D3D11_BIND_SHADER_RESOURCE) ? "not bound as a shader resource"
+                  : td.SampleDesc.Count != 1                   ? "multisampled"
+                  : td.ArraySize != 1                          ? "an array"
+                  : FAILED(st.device->CheckFormatSupport(td.Format, &support)) ||
+                          !(support & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE)
+                      ? "a format that can't be sampled (typeless?)"
+                      : nullptr;
+            if (!why) {
+                ok = SUCCEEDED(st.device->CreateShaderResourceView(scene, nullptr, &e.directSrv));
+                why = ok ? nullptr : "its shader resource view was refused";
+            }
+        }
+        if (ok) {
+            e.direct = scene;
+            e.directW = td.Width;
+            e.directH = td.Height;
+        } else {
+            e.directSrv.Reset();
+            e.refusedScene = scene;
+        }
+    }
+    if (e.sourceSaid != (ok ? 1 : 0)) {
+        e.sourceSaid = ok ? 1 : 0;
+        if (ok)
+            say("eye %d's flow reads the scene directly (no copy of the eye)", eye);
+        else
+            say("eye %d's flow copies the eye from the scene first (the scene is %s)", eye,
+                why ? why : "the one found unusable before");
+    }
+    return ok;
+}
+
 bool built_in() { return true; }
 bool wanted() { return cfg.mode > 0 && !st.off; }
 
@@ -562,14 +614,37 @@ bool run_eye(ID3D11DeviceContext* context, const EyeFrame& f) {
         total += n - t;
         t = n;
     };
-    const D3D11_BOX box{f.x, f.y, 0, f.x + f.w, f.y + f.h, 1};
-    context->CopySubresourceRegion(e.colour.Get(), 0, 0, 0, 0, f.scene, 0, &box);
     Constants c{};
     c.v[0][0] = static_cast<float>(e.n);
-    c.v[0][1] = static_cast<float>(f.w);
-    c.v[0][2] = static_cast<float>(f.h);
+    ID3D11ShaderResourceView* source = nullptr;
+    if (direct_source(e, f.eye, f.scene)) {  // the eye where it is in the scene
+        source = e.directSrv.Get();
+        c.v[0][1] = static_cast<float>(e.directW);
+        c.v[0][2] = static_cast<float>(e.directH);
+        c.v[1][0] = static_cast<float>(f.x);
+        c.v[1][1] = static_cast<float>(f.y);
+    } else {  // the eye's region copied first
+        if (!e.colour &&
+            (!make_texture2d(st.device.Get(), e.colour, e.w, e.h, e.colourFormat, D3D11_BIND_SHADER_RESOURCE) ||
+             FAILED(st.device->CreateShaderResourceView(e.colour.Get(), nullptr, &e.colourSrv)))) {
+            e.colour.Reset();
+            e.colourSrv.Reset();
+            if (st.failures < 5)
+                say("eye %d's copy of the scene (%ux%u) couldn't be made", f.eye, e.w, e.h);
+            ++st.failures;
+            if (timing)
+                timer_stop(context, e.timer);
+            e.at = 1 - e.at;  // this frame's luma wasn't made: the last frame's stays the reference
+            return false;
+        }
+        const D3D11_BOX box{f.x, f.y, 0, f.x + f.w, f.y + f.h, 1};
+        context->CopySubresourceRegion(e.colour.Get(), 0, 0, 0, 0, f.scene, 0, &box);
+        source = e.colourSrv.Get();
+        c.v[0][1] = static_cast<float>(f.w);
+        c.v[0][2] = static_cast<float>(f.h);
+    }
     context->OMSetRenderTargets(1, e.lumaRtv[e.at].GetAddressOf(), nullptr);
-    context->PSSetShaderResources(0, 1, e.colourSrv.GetAddressOf());
+    context->PSSetShaderResources(0, 1, &source);
     draw(context, e.rgba ? st.lumaRgba.Get() : st.lumaR.Get(), e.lw, e.lh, c);
     unbind(context);
     if (e.luma[e.at].copied)
