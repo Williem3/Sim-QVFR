@@ -499,7 +499,11 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
     XrFrameEndInfo submitted = *info;
     submitted.layers = layers.data();
     submitted.layerCount = static_cast<uint32_t>(layers.size());
-    return next.EndFrame(session, &submitted);
+    // Frame generation (layer/framegen.h): what goes to the runtime kept, to fill the slot after it.
+    const bool kept = framegen_keep(&submitted);
+    const XrResult r = next.EndFrame(session, &submitted);
+    framegen_real_ended(r, submitted.displayTime, kept);
+    return r;
 }
 
 }  // namespace simqvfr::layer

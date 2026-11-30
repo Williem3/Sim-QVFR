@@ -85,6 +85,18 @@ XrResult XRAPI_CALL layerBeginFrame(XrSession session, const XrFrameBeginInfo* i
 XrResult XRAPI_CALL layerBeginSession(XrSession session, const XrSessionBeginInfo* info);
 XrResult XRAPI_CALL layerEndSession(XrSession session);
 void turbo_frame_ended();  // the game's xrEndFrame (layerEndFrame): turbo's frame generator count
+// Frame generation 2x (layer/framegen.h, framegen.cpp; [experiment] framegen=1).
+// framegen_keep: the frame views4_submit is about to submit kept, to be shown again (true: kept);
+// framegen_real_ended: the runtime's xrEndFrame for it returned `result`.
+bool framegen_keep(const XrFrameEndInfo* submitted);
+void framegen_real_ended(XrResult result, XrTime displayTime, bool kept);
+// The game's xrWaitFrame, when armed: the slot between filled, then the game's own wait (`result`, held `waitMs` in
+// all). False: not armed, the caller waits as without it.
+bool framegen_wait(XrSession session, const XrFrameWaitInfo* info, XrFrameState* state, bool vectorXr,
+                   XrResult& result, double& waitMs);
+void framegen_session_ended();
+void framegen_session_destroyed();
+void framegen_swapchain_destroyed(XrSwapchain chain);
 XrResult XRAPI_CALL layerCreateSwapchain(XrSession session, const XrSwapchainCreateInfo* info, XrSwapchain* swapchain);
 XrResult XRAPI_CALL layerEnumerateSwapchainImages(XrSwapchain swapchain, uint32_t capacity, uint32_t* countOutput,
                                                   XrSwapchainImageBaseHeader* images);
@@ -144,6 +156,9 @@ void v4d3d11_game_image(const XrCompositionLayerProjection* proj, const Views4La
 // Native quad views with the FOV crop, a frame with the game's own views 0-1: padded out to the runtime's eyes (`copy`
 // pointed at the pad chain). False: `copy` as it was.
 bool v4d3d11_pad_eyes(XrSession session, std::vector<XrCompositionLayerProjectionView>& copy, XrTime displayTime);
+// Frame generation: the image `chain` last showed (the output, focus layer or one of the game's chains) and its chain's
+// format. False: unknown.
+bool v4d3d11_submitted_image(XrSwapchain chain, ID3D11Texture2D** image, int64_t* format);
 bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj,
                      std::vector<XrCompositionLayerProjectionView>& copy,
                      XrCompositionLayerProjectionView (*focus)[2] = nullptr, bool* layered = nullptr,

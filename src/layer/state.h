@@ -96,6 +96,8 @@ struct Experiment {
     bool cpuSettings = false;
     int cpuIsolate = 0;  // core isolation's mode in effect (LiveSettings::cpuIsolate)
     std::atomic<bool> turbo{false};  // [cpu] turbo asked for (layer/turbo.h; armed per frame by turbo_block), live
+    // [experiment] framegen=1: 2x frame generation, phase 1 (layer/framegen.h; armed per frame by framegen_block).
+    bool framegen = false;
     // Cheeky's frame generation set to run ([cheeky] enabled, processing and fg, a game with it), live: turbo's guard.
     std::atomic<bool> fgSet{false};
     // VectorXR's layer is loaded (below this one, or above it): its frame generation, turbo's guard (xr_layer.cpp).
@@ -547,6 +549,10 @@ struct V4D3D11 {
     XrSwapchain outChain = XR_NULL_HANDLE;
     std::vector<ID3D11Texture2D*> outImages;
     PendingImage outPending, focusPending;  // each chain's image left acquired by a timed-out wait
+    // Frame generation (layer/framegen.cpp): the output's and the focus layer's images last released, and the formats
+    // their chains were made with (UINT32_MAX: none since the chain was made).
+    uint32_t outLast = UINT32_MAX, focusLast = UINT32_MAX;
+    int64_t outFormat = 0, focusFormat = 0;
     uint32_t outW = 0, outH = 0;  // one eye's size in it
     OutputDensity outDensity;     // its scale of the native eye; grown live (v4d3d11_resources)
     // A chain replaced by a larger one: destroyed once the runtime is surely done with its last image.

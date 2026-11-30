@@ -269,6 +269,7 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
     deferred_destroys_frame_thread(0);
     game->session_running(false);
     turboWait.stop();  // no runtime wait of the session's left on the worker
+    framegen_session_destroyed();  // its own swapchains, before the session's
     // First: the gaze thread locates spaces in the runtime; nothing of the session may go while it still runs (it crashed
     // inside the runtime at a game exit, 2026-11-10 15:56, with the teardown below under way).
     gaze_thread_stop();
@@ -289,6 +290,7 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
         v4d3d11.chains.clear();
         v4d3d11.outChain = XR_NULL_HANDLE;  // the session's: destroyed with it
         v4d3d11.outImages.clear();
+        v4d3d11.outLast = v4d3d11.focusLast = UINT32_MAX;
         v4d3d11.outDensity = {};
         v4d3d11.retiredChain = XR_NULL_HANDLE;  // also the session's
         v4d3d11.retiredFrames = 0;
@@ -431,10 +433,26 @@ void turbo_frame_ended() { gameEnds.fetch_add(1, std::memory_order_relaxed); }
 XrResult XRAPI_CALL layerEndSession(XrSession session) {
     if (turboWait.drain())  // the runtime's wait in flight finishes before the session ends
         log_line("turbo: a pending wait joined at xrEndSession");
+    framegen_session_ended();
     return next.EndSession(session);
 }
 
 XrResult XRAPI_CALL layerWaitFrame(XrSession session, const XrFrameWaitInfo* info, XrFrameState* state) {
+    // Frame generation (layer/framegen.h) fills the slot before the game's when armed.
+    if (state && experiment.framegen) {
+        const bool vectorXr = experiment.vectorXrLoaded ||
+                              turbo_frames_generated(gameBegins.load(std::memory_order_relaxed),
+                                                     gameEnds.load(std::memory_order_relaxed));
+        XrResult r = XR_SUCCESS;
+        double waitMs = 0;
+        if (framegen_wait(session, info, state, vectorXr, r, waitMs)) {
+            if (XR_SUCCEEDED(r)) {
+                frame_waited(state->predictedDisplayPeriod, waitMs);
+                osd_wait_returned(waitMs);
+            }
+            return r;
+        }
+    }
     // Turbo (layer/turbo.h) takes the frame loop over when armed.
     const bool armed = state && turbo_armed(info, state);
     if (state && (armed || turboWait.active())) {
@@ -693,6 +711,7 @@ void deferred_destroys_flush(const char* where) {
 
 XrResult XRAPI_CALL layerDestroySwapchain(XrSwapchain swapchain) {
     logf("xrDestroySwapchain handle=%p", static_cast<void*>(swapchain));
+    framegen_swapchain_destroyed(swapchain);  // a kept frame showing it isn't shown again
     {
         std::lock_guard guard(chainMutex);
         chainSizes.erase(swapchain);

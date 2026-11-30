@@ -154,6 +154,8 @@ bool v4d3d11_resources(XrSession session, int64_t format) {
         v4d3d11.outImages.clear();
     }
     v4d3d11.outChain = chain;
+    v4d3d11.outLast = UINT32_MAX;
+    v4d3d11.outFormat = out.format;
     for (const auto& image : images)
         v4d3d11.outImages.push_back(image.texture);
     d3d11_capture_images(chain, images.data(), count);  // d3d11_capture_frame saves the composed output too
@@ -250,6 +252,8 @@ bool v4d3d11_focus_resources(XrSession session, uint32_t w, uint32_t h) {
         return false;
     }
     v4d3d11.focusChain = chain;
+    v4d3d11.focusLast = UINT32_MAX;
+    v4d3d11.focusFormat = info.format;
     v4d3d11.focusImages.clear();
     for (const auto& image : images)
         v4d3d11.focusImages.push_back(image.texture);
@@ -666,6 +670,7 @@ bool v4d3d11_layered(XrSession session, const XrCompositionLayerProjection* proj
     }
     const bool ok = v4d3d11.compositor.draw_focus_layer(views, v4d3d11.focusImages[index], drawn, rects);
     next.ReleaseSwapchainImage(v4d3d11.focusChain, &release);
+    v4d3d11.focusLast = index;
     if (!ok)
         return false;
     for (uint32_t v = 0; v < 2; ++v) {
@@ -925,6 +930,7 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
     {
         FramePartTimer part(FramePart::chain);
         next.ReleaseSwapchainImage(v4d3d11.outChain, &release);
+        v4d3d11.outLast = outIndex;
     }
     if (!ok)
         return fallback("compose failed");
@@ -950,6 +956,34 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
         copy[v].subImage.imageRect = {{static_cast<int32_t>(v * v4d3d11.outW), 0}, extent[v]};
         copy[v].subImage.imageArrayIndex = 0;
     }
+    return true;
+}
+
+// Frame generation (layer/framegen.cpp): the image `chain` last showed (the layer's output or focus layer chain, or
+// one of the game's), with the format its chain was made with. False: not a chain known here.
+bool v4d3d11_submitted_image(XrSwapchain chain, ID3D11Texture2D** image, int64_t* format) {
+    std::lock_guard guard(v4d3d11.mutex);
+    if (chain == XR_NULL_HANDLE)
+        return false;
+    if (chain == v4d3d11.outChain) {
+        if (v4d3d11.outLast >= v4d3d11.outImages.size())
+            return false;
+        *image = v4d3d11.outImages[v4d3d11.outLast];
+        *format = v4d3d11.outFormat;
+        return true;
+    }
+    if (chain == v4d3d11.focusChain) {
+        if (v4d3d11.focusLast >= v4d3d11.focusImages.size())
+            return false;
+        *image = v4d3d11.focusImages[v4d3d11.focusLast];
+        *format = v4d3d11.focusFormat;
+        return true;
+    }
+    const auto it = v4d3d11.chains.find(chain);
+    if (it == v4d3d11.chains.end() || it->second.acquired >= it->second.images.size())
+        return false;
+    *image = it->second.images[it->second.acquired];
+    *format = it->second.format;
     return true;
 }
 
