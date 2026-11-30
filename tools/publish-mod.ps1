@@ -322,6 +322,10 @@ if (-not $FromCI) {
                Where-Object { $_.FullName -notlike "$OutputDirectory*" -and (Test-Path -LiteralPath (Join-Path $_.FullName 'sim-qvfr-launcher.exe')) } |
                Where-Object { $s = Get-AuthenticodeSignature -LiteralPath (Join-Path $_.FullName 'sim-qvfr-launcher.exe')
                               $s.Status -eq 'Valid' -and $s.SignerCertificate.Thumbprint -eq $CertificateThumbprint } |
+               # A nightly (VERSION.txt's channel line: a stable package loads no mods) at least as new as the floor.
+               Where-Object { $v = Get-Content -LiteralPath (Join-Path $_.FullName 'VERSION.txt') -ErrorAction SilentlyContinue
+                              $v -and ($v -match '^channel: nightly') -and
+                              (Compare-Version $floor (($v[0] -replace '^Sim-QVFR\s+', '' -replace '\s*\(.*$', '').Trim())) -le 0 } |
                Sort-Object LastWriteTime -Descending)
     if ($cores) {
         $tryFolder = Join-Path $OutputDirectory "try-$Mod-$version"
@@ -332,7 +336,7 @@ if (-not $FromCI) {
         Write-Host "Ready to test (the signed core $($cores[0].Name) with this mod): $(Join-Path $tryFolder 'sim-qvfr-launcher.exe')"
         if ($NoSign) { Write-Host '  (the mod is UNSIGNED in a dry run: that core takes it as a community mod, to approve)' }
     } else {
-        Write-Host "No signed nightly package in $($places -join ', ') or $(Split-Path -Parent $mainCheckout)\sqvfr-nightly-*: nothing to try it in here. The mod is in $modDir"
+        Write-Host "No signed nightly package of Sim-QVFR $floor or newer in $($places -join ', ') or $(Split-Path -Parent $mainCheckout)\sqvfr-nightly-*: nothing to try it in here. The mod is in $modDir"
     }
 }
 if ((Compare-Version $floor $coreVersion) -gt 0) {
