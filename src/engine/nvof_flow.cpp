@@ -117,6 +117,9 @@ struct State {
     // Since the last log line.
     unsigned long long flows = 0, merges = 0, failures = 0, firstFrames = 0;
     double cpuMs = 0, gpuMs = 0;
+    // cpuMs split (the rest: the API's load, the sessions' checks, the timer's reads): the colour's copy and the luma
+    // pass, the hints' pass, NvOFExecute's call alone, the decode (with NVOFA's output copies), the views' merges.
+    double cpuLuma = 0, cpuHints = 0, cpuExecute = 0, cpuDecode = 0, cpuMerge = 0;
     unsigned long long gpuSamples = 0;
     unsigned long long nextLog = 900;
     bool firstSaid = false;
@@ -531,6 +534,12 @@ bool run_eye(ID3D11DeviceContext* context, const EyeFrame& f) {
         e.temporalStale = true;
     }
     e.at = 1 - e.at;
+    double t = now_ms();  // the split's clock (State::cpuLuma...)
+    const auto lap = [&t](double& total) {
+        const double n = now_ms();
+        total += n - t;
+        t = n;
+    };
     const D3D11_BOX box{f.x, f.y, 0, f.x + f.w, f.y + f.h, 1};
     context->CopySubresourceRegion(e.colour.Get(), 0, 0, 0, 0, f.scene, 0, &box);
     Constants c{};
@@ -543,6 +552,7 @@ bool run_eye(ID3D11DeviceContext* context, const EyeFrame& f) {
     unbind(context);
     if (e.luma[e.at].copied)
         context->CopyResource(e.luma[e.at].nv.Get(), e.luma[e.at].work.Get());
+    lap(st.cpuLuma);
     const float shiftX = static_cast<float>(f.jitterBefore[0] - f.jitterNow[0]);
     const float shiftY = static_cast<float>(f.jitterBefore[1] - f.jitterNow[1]);
     bool done = false;
@@ -561,6 +571,7 @@ bool run_eye(ID3D11DeviceContext* context, const EyeFrame& f) {
             unbind(context);
             if (e.hint.copied)
                 context->CopyResource(e.hint.nv.Get(), e.hint.work.Get());
+            lap(st.cpuHints);
         }
         NV_OF_EXECUTE_INPUT_PARAMS in{};
         in.inputFrame = e.luma[e.at].handle;          // this frame
@@ -572,6 +583,7 @@ bool run_eye(ID3D11DeviceContext* context, const EyeFrame& f) {
         out.outputBuffer = e.out.handle;
         out.outputCostBuffer = e.cost ? e.costBuf.handle : nullptr;
         const NV_OF_STATUS s = st.api.nvOFExecute(e.of, &in, &out);
+        lap(st.cpuExecute);
         if (s != NV_OF_SUCCESS) {
             if (st.failures < 5)
                 say_failure(e.of, "NvOFExecute", s);
@@ -594,6 +606,7 @@ bool run_eye(ID3D11DeviceContext* context, const EyeFrame& f) {
             context->PSSetShaderResources(0, 2, inputs);
             draw(context, e.outUint ? st.decodeU.Get() : st.decodeS.Get(), e.gw, e.gh, dc);
             unbind(context);
+            lap(st.cpuDecode);
             done = true;
             ++st.flows;
         }
@@ -671,7 +684,9 @@ bool merge(ID3D11DeviceContext* context, const Merge& m) {
     unbind(context);
     context->CopyResource(m.vectors, sc.texture.Get());
     ++st.merges;
-    st.cpuMs += now_ms() - t0;
+    const double spent = now_ms() - t0;
+    st.cpuMs += spent;
+    st.cpuMerge += spent;
     if (!st.firstSaid) {
         st.firstSaid = true;
         say("first vectors merged with the flow (%s; view %d, %ux%u)",
@@ -688,11 +703,16 @@ void frame_end(unsigned long long frame) {
     st.nextLog = frame + 900;
     if (!st.flows && !st.merges && !st.failures)
         return;
+    const double rest = (std::max)(0.0, st.cpuMs - st.cpuLuma - st.cpuHints - st.cpuExecute - st.cpuDecode - st.cpuMerge);
     say("over 900 frames: %llu eye flows, %llu views merged, %llu failures; CPU %.3f ms a frame (ours: draws and "
-        "NVOFA's submission), GPU %.3f ms an eye flow (luma to decode, NVOFA's wait included; %llu measured)",
-        st.flows, st.merges, st.failures, st.cpuMs / 900.0, st.gpuSamples ? st.gpuMs / st.gpuSamples : 0.0, st.gpuSamples);
+        "NVOFA's submission; copy+luma %.3f, hints %.3f, NvOFExecute %.3f, decode %.3f, merge %.3f, rest %.3f), GPU "
+        "%.3f ms an eye flow (luma to decode, NVOFA's wait included; %llu measured)",
+        st.flows, st.merges, st.failures, st.cpuMs / 900.0, st.cpuLuma / 900.0, st.cpuHints / 900.0,
+        st.cpuExecute / 900.0, st.cpuDecode / 900.0, st.cpuMerge / 900.0, rest / 900.0,
+        st.gpuSamples ? st.gpuMs / st.gpuSamples : 0.0, st.gpuSamples);
     st.flows = st.merges = st.failures = st.firstFrames = st.gpuSamples = 0;
     st.cpuMs = st.gpuMs = 0;
+    st.cpuLuma = st.cpuHints = st.cpuExecute = st.cpuDecode = st.cpuMerge = 0;
 }
 
 void release_views() {
