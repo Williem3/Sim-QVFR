@@ -705,7 +705,7 @@ float overview_page(float x, float y, float w, bool draw) {
         const std::wstring hello =
             game_available(games::launcher_game())
                 ? tr(L"You’re set. Pick your game on the left, then press Launch. Changes here save as you make them.")
-                : tr(L"No games yet: press Launch to choose the games you play, or add them in Settings > Mods.");
+                : tr(L"No games yet: press Choose Games to pick the games you play, or add them in Settings > Mods.");
         const float th = app.canvas.measure_height(hello, t::kBody, rw - 2 * kTilePad - 8);
         const Rect r{rx, ry, rw, th + 2 * 12};
         if (draw) {

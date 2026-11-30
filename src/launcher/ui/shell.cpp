@@ -513,8 +513,11 @@ void topbar(float W) {
     cv.line(x0, H - 0.5f, W, H - 0.5f, col(app.c->line), 1);
     // The right side's parts, from the right.
     const bool running = game_running();
-    const std::wstring launchFull = running ? trf(L"{game} is running", {{L"game", short_name()}})
-                                             : trf(L"Launch {game}", {{L"game", short_name()}});
+    // A nightly with no game mod installed yet: the button chooses games (the picker) instead of launching one.
+    const bool noGames = !running && !game_available(games::launcher_game());
+    const std::wstring launchFull = running   ? trf(L"{game} is running", {{L"game", short_name()}})
+                                    : noGames ? tr(L"Choose Games")
+                                              : trf(L"Launch {game}", {{L"game", short_name()}});
     std::wstring launchLabel = launchFull;  // without the game's name when there's no room (its tip keeps it)
     float launchPad = 20;  // Launch's side padding
     const auto launch_width = [&] {
@@ -552,7 +555,7 @@ void topbar(float W) {
     if (tabs_width(tabPad) + right_width() > room)
         tabPad = 10;
     if (tabs_width(tabPad) + right_width() > room)
-        launchLabel = running ? tr(L"Game running") : tr(L"Launch");
+        launchLabel = running ? tr(L"Game running") : noGames ? tr(L"Games") : tr(L"Launch");
     if (tabs_width(tabPad) + right_width() > room)  // then the status's words (its tip keeps the sentence)
         statusW = std::max(8.0f, room - tabs_width(tabPad) - (right_width() - statusW));
     if (tabs_width(tabPad) + right_width() > room) {  // the narrowest windows (880): all four tabs still fit
@@ -565,7 +568,7 @@ void topbar(float W) {
     if (running)
         button(kLaunch, launchR, launchLabel, Btn::Secondary);
     else
-        button(kLaunch, launchR, launchLabel, Btn::Launch, kIconPlay);
+        button(kLaunch, launchR, launchLabel, Btn::Launch, noGames ? kIconPlus : kIconPlay);
     if (launchLabel != launchFull && !app.hits.empty() && app.hits.back().id == kLaunch)
         app.hits.back().tip = launchFull;
     // The status: a dot and its words in its tone's colour; its sentence as the tip; clicked, what it links to.
