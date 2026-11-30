@@ -28,7 +28,7 @@
 # packaging\installer\sim-qvfr.iss; its ISCC.exe must be installed: https://jrsoftware.org/isdl.php). Signed with -Sign,
 # its uninstaller too. Never named sim-qvfr-*.zip: no launcher's update check takes it.
 # -TestBuild (local test packages only, never with -Sign): CMake SIM_QVFR_TEST_BUILD, so the launcher may take the
-# game picker's mods from a local stand-in ([mods] test_releases, src/launcher/mod_update.h) and says TEST BUILD.
+# game picker's mods from a local stand-in (test-releases.txt beside the launcher, src/launcher/mod_update.h) and says TEST BUILD.
 param([string]$Version = '',
       [string]$Commit = 'HEAD',
       [string]$OutputDirectory = '',
@@ -372,7 +372,7 @@ try {
         $versionText += "`r`nchannel: nightly (game mods: $(($firstPartyMods | Where-Object { $_ -like '*.dll' }) -join ', '))"
         $versionText += $(if ($IncludeMods) { "`r`nmods: in this package (a test package, -IncludeMods)" } else { "`r`nmods: none (core only; each from its own release)" })
     }
-    if ($TestBuild) { $versionText += "`r`ntest build: the game picker may read a local stand-in ([mods] test_releases); never published" }
+    if ($TestBuild) { $versionText += "`r`ntest build: the game picker may read a local stand-in (test-releases.txt beside the launcher); never published" }
     if ($FfxSdk) { $versionText += "`r`nFSR (experiment): AMD's $($fsrVersions -join ', ') included" }
     if ($SkipTest) { $versionText += "`r`ntests skipped: $($SkipTest -join ', ')" }
     Set-Content -LiteralPath (Join-Path $stage 'VERSION.txt') -Value $versionText -Encoding ASCII

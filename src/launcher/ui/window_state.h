@@ -624,6 +624,7 @@ struct App {
     std::vector<GameRow> gameRows;
     int gamesIndex = 0;          // 0 not read, 1 reading, 2 read, 3 couldn't be read (gamesIndexError)
     std::wstring gamesIndexError;
+    bool gamesNotPublished = false;  // the index read failed with GitHub's 404: nothing published yet
     ModsIndex gamesIndexData;  // as last read
     bool pickerOpen = false, gamesInstalling = false;
     InstallProgress gamesProgress;

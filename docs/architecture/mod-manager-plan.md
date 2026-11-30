@@ -184,7 +184,7 @@ of that mod; community mods the same, from their own repositories.
   what an update added and `update\` and `mods\` go too. It never touches another folder. `tools\installer-check.ps1`
   checks it (file list = the package, silent install, use and update, uninstall, portable copy).
 - **Test packages** (`package.ps1 -TestBuild`, never with `-Sign`, never published): CMake `SIM_QVFR_TEST_BUILD`
-  compiles in a local stand-in for the index and mod releases, `[mods] test_releases=<folder>` (its
+  compiles in a local stand-in for the index and mod releases, `test-releases.txt` beside the launcher, its first line a folder (its
   `sqvfr-mods-index.json` and `<tag>\<asset>`). Its installs skip GitHub's digest and the signature rule (a test
   package's mods aren't signed); the index's SHA-256 and SHA256.txt still hold, and the picker and Settings say
   TEST BUILD. Published builds have none of this code.
