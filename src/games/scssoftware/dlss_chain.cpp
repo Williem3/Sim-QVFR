@@ -127,6 +127,16 @@ bool world_before(const float (&t)[14][4], double u, double v, double depth, boo
     return true;
 }
 
+double game_compress(double c, double e) {
+    const double k = std::max(c, 0.0) * e;
+    return k / (1 + k);
+}
+
+double game_decompress(double x, double e) {
+    const double y = std::clamp(x, 0.0, 0.999023);
+    return e > 0 ? y / (e * (1 - y)) : 0.0;
+}
+
 void focus_to_eye(const double (&r)[4], double fu, double fv, double& eu, double& ev) {
     const double nx = fu * 2 - 1, ny = 1 - fv * 2;
     const double ex = (nx - r[1]) / r[0], ey = (ny - r[3]) / r[2];

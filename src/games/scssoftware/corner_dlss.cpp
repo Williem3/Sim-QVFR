@@ -206,6 +206,15 @@ struct Render {
     uint64_t evaluationsAt = 0;
     std::map<std::string, uint64_t> whys;  // chains left to the game, by reason
     bool firstRunSaid = false;
+    // The texel check (chain 0, every ~10 s, DLSS on or off): four points (the corner's middle, its lower left and upper
+    // right quarters, the focus view's middle) at three stages: the copy in's scene, the TAA's output (DLSS's in its
+    // place), the copy back's decoded image the tonemapping reads. Read back a few frames later, logged.
+    ComPtr<ID3D11Texture2D> probeTex[3][4];
+    DXGI_FORMAT probeFormat[3] = {};
+    bool probePending = false, probeDlss = false, probeTaken[3] = {};
+    uint64_t probeFrame = 0, nextProbe = 300;
+    ComPtr<ID3D11Resource> probeFinal;
+    unsigned probeAt[4][2] = {};
 } rd;
 
 uint64_t pixel_id(ID3D11PixelShader* ps) {
@@ -555,6 +564,111 @@ bool jitter_for(int eye, double (&eyePx)[2], double (&focusPx)[2], const float (
     return true;
 }
 
+// ---- The texel check ----
+
+// Stage `stage`'s four texels of `res` copied into staging textures (read back in read_probe).
+void texel_probe(int stage, ID3D11Resource* res) {
+    detail::State& g = detail::g;
+    D3D11_TEXTURE2D_DESC d{};
+    D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+    if (!res || stage < 0 || stage > 2)
+        return;
+    res->GetType(&dim);
+    if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+        return;
+    static_cast<ID3D11Texture2D*>(res)->GetDesc(&d);
+    if (d.SampleDesc.Count != 1)
+        return;
+    const unsigned cw = corner_w(), ch = corner_h();
+    const D3D11_RECT f = detail::focus_rect();
+    const bool focus = detail::focus_on() && f.right > f.left;
+    const unsigned at[4][2] = {{cw / 2, ch / 2},
+                               {cw / 4, ch * 3 / 4},
+                               {cw * 3 / 4, ch / 4},
+                               {focus ? static_cast<unsigned>((f.left + f.right) / 2) : cw / 3,
+                                focus ? static_cast<unsigned>(f.bottom / 2) : ch / 3}};
+    std::memcpy(rd.probeAt, at, sizeof(at));
+    for (int p = 0; p < 4; ++p) {
+        ComPtr<ID3D11Texture2D>& t = rd.probeTex[stage][p];
+        if (t && rd.probeFormat[stage] != d.Format)
+            t.Reset();
+        if (!t) {
+            D3D11_TEXTURE2D_DESC s{};
+            s.Width = s.Height = 1;
+            s.MipLevels = s.ArraySize = 1;
+            s.Format = d.Format;
+            s.SampleDesc.Count = 1;
+            s.Usage = D3D11_USAGE_STAGING;
+            s.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(g.device->CreateTexture2D(&s, nullptr, &t)))
+                return;
+        }
+        if (at[p][0] >= d.Width || at[p][1] >= d.Height)
+            continue;
+        const D3D11_BOX box{at[p][0], at[p][1], 0, at[p][0] + 1, at[p][1] + 1, 1};
+        g.context->CopySubresourceRegion(t.Get(), 0, 0, 0, 0, res, 0, &box);
+    }
+    rd.probeFormat[stage] = d.Format;
+    rd.probeTaken[stage] = true;
+}
+
+float half_to_float(uint16_t h) {
+    const uint32_t s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023;
+    const float v = e == 0 ? std::ldexp(static_cast<float>(m), -24)
+                  : e == 31 ? (m ? NAN : INFINITY)
+                            : std::ldexp(static_cast<float>(m | 1024), static_cast<int>(e) - 25);
+    return s ? -v : v;
+}
+
+void read_probe() {
+    if (!rd.probePending || rd.frame < rd.probeFrame + 3)
+        return;
+    std::string line;
+    bool waiting = false;
+    for (int p = 0; p < 4 && !waiting; ++p) {
+        char head[64];
+        std::snprintf(head, sizeof(head), " | (%u,%u):", rd.probeAt[p][0], rd.probeAt[p][1]);
+        line += head;
+        for (int s = 0; s < 3; ++s) {
+            if (!rd.probeTaken[s] || !rd.probeTex[s][p]) {
+                line += " -";
+                continue;
+            }
+            D3D11_MAPPED_SUBRESOURCE m{};
+            const HRESULT hr = detail::g.context->Map(rd.probeTex[s][p].Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+            if (hr == DXGI_ERROR_WAS_STILL_DRAWING && rd.frame < rd.probeFrame + 60) {
+                waiting = true;
+                break;
+            }
+            char b[96] = " ?";
+            if (SUCCEEDED(hr)) {
+                const DXGI_FORMAT f = rd.probeFormat[s];
+                if (f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R16G16B16A16_TYPELESS) {
+                    uint16_t h[4];
+                    std::memcpy(h, m.pData, sizeof(h));
+                    std::snprintf(b, sizeof(b), " %s %.4g,%.4g,%.4g,%.3g", s == 0 ? "in" : s == 1 ? "aa" : "out",
+                                  half_to_float(h[0]), half_to_float(h[1]), half_to_float(h[2]), half_to_float(h[3]));
+                } else {
+                    uint32_t raw[2];
+                    std::memcpy(raw, m.pData, sizeof(raw));
+                    std::snprintf(b, sizeof(b), " %s format %d raw %08x %08x", s == 0 ? "in" : s == 1 ? "aa" : "out",
+                                  static_cast<int>(f), raw[0], raw[1]);
+                }
+                detail::g.context->Unmap(rd.probeTex[s][p].Get(), 0);
+            }
+            line += b;
+        }
+    }
+    if (waiting)
+        return;
+    simqvfr::logf("scs dlss: texels at frame %llu, DLSS %s (in: the copy in's scene, aa: the TAA's output or DLSS's in its "
+                  "place, out: the copy back's decoded image the tonemapping reads)%s",
+                  static_cast<unsigned long long>(rd.probeFrame), rd.probeDlss ? "ON" : "off (the game's TAA)", line.c_str());
+    rd.probePending = false;
+    rd.probeFinal.Reset();
+    rd.nextProbe = rd.frame + 600;
+}
+
 // ---- The chain ----
 
 // Why a chain was left to the game: counted, each reason logged the first time (and in the summaries).
@@ -843,6 +957,10 @@ bool dlss_draw(ch::Entry entry, UINT count) {
     if (rd.endPending) {  // the draw after a chain's copy back: its stretch ends here
         rd.endPending = false;
         stamp_end(rd.endChain);
+        if (rd.probeFinal) {  // the texel check's last stage: the copy back's decoded image
+            texel_probe(2, rd.probeFinal.Get());
+            rd.probeFinal.Reset();
+        }
     }
     const int seg = rd.tracker.segment();
     const bool indexed = entry == ch::kDrawIndexed || entry == ch::kDrawIndexedInstanced;
@@ -922,17 +1040,50 @@ bool dlss_draw(ch::Entry entry, UINT count) {
         }
         case dc::Role::taa: {
             const int k = rd.taas++;
+            if (k == 0 && !rd.probePending && rd.frame >= rd.nextProbe) {  // the texel check, either way
+                ID3D11ShaderResourceView* v = nullptr;
+                g.context->PSGetShaderResources(1, 1, &v);
+                if (ID3D11Resource* r = resource_of(v)) {
+                    rd.probePending = true;
+                    rd.probeDlss = rd.active[0];
+                    rd.probeFrame = rd.frame;
+                    rd.probeTaken[0] = rd.probeTaken[1] = rd.probeTaken[2] = false;
+                    texel_probe(0, r);  // the scene as the copy in made it
+                }
+                if (v)
+                    v->Release();
+            }
             if (k > 1 || !rd.active[k])
                 return false;
             ID3D11ShaderResourceView* in = nullptr;
             g.context->PSGetShaderResources(1, 1, &in);
             ID3D11Resource* scene = resource_of(in);
+            // The TAA's output T: what the game's copy back reads. The scene here is the copy in's: exposed and
+            // compressed (c e / (1 + c e)); the copy back sharpens it and undoes that into the target the tonemapping
+            // reads. So DLSS's output goes into T and the copy back runs as the game's (the run of 2026-11-30 14:00
+            // skipped it: the tonemapping read the compressed image, nearly black but for the bloom).
+            ID3D11RenderTargetView* outView = nullptr;
+            g.context->OMGetRenderTargets(1, &outView, nullptr);
+            ID3D11Resource* out = resource_of(outView);
             if (!rd.gbufferDepth[k])
                 note_why("the eye's G-buffer depth not seen before its TAA");
-            const bool done = scene && rd.gbufferDepth[k] && run_dlss(k, scene);
+            const bool probe = k == 0 && rd.probePending && rd.probeFrame == rd.frame;
+            const bool done = scene && out && scene != out && rd.gbufferDepth[k] && run_dlss(k, scene);
+            if (done) {
+                const D3D11_RECT f = focus_rect();
+                const UINT w = std::max<UINT>(corner_w(), focus_on() ? static_cast<UINT>(f.right) : 0);
+                const UINT h = std::max<UINT>(corner_h(), focus_on() ? static_cast<UINT>(f.bottom) : 0);
+                const D3D11_BOX box{0, 0, 0, w, h, 1};
+                g.context->CopySubresourceRegion(out, 0, 0, 0, 0, scene, 0, &box);
+                mark_written(out);
+                if (probe)
+                    texel_probe(1, out);  // DLSS's output, in the TAA's place
+            }
             if (in)
                 in->Release();
-            if (!done)  // the game's TAA runs on the copied scene, its copy back too
+            if (outView)
+                outView->Release();
+            if (!done)  // the game's TAA runs on the copied scene
                 rd.active[k] = false;
             return done;
         }
@@ -942,7 +1093,26 @@ bool dlss_draw(ch::Entry entry, UINT count) {
                 return false;
             rd.endPending = true;
             rd.endChain = k;
-            return rd.active[k];
+            if (k == 0 && rd.probePending && rd.probeFrame == rd.frame && !rd.probeFinal) {
+                if (!rd.probeTaken[1]) {  // the game's TAA ran: its output, as the copy back reads it
+                    ID3D11ShaderResourceView* t = nullptr;
+                    g.context->PSGetShaderResources(1, 1, &t);
+                    if (ID3D11Resource* r = resource_of(t))
+                        texel_probe(1, r);
+                    if (t)
+                        t->Release();
+                }
+                // Its target, read at the next draw: what the tonemapping reads.
+                ID3D11RenderTargetView* v = nullptr;
+                g.context->OMGetRenderTargets(1, &v, nullptr);
+                if (v) {
+                    ComPtr<ID3D11Resource> r;
+                    v->GetResource(&r);
+                    rd.probeFinal = r;
+                    v->Release();
+                }
+            }
+            return false;  // runs as the game's: it decodes the TAA's output (DLSS's, with DLSS on)
         }
         default: return false;
     }
@@ -975,6 +1145,7 @@ void dlss_frame() {
     }
     ++rd.frame;
     read_tracks();
+    read_probe();
     simqvfr::dlss_frame_end(rd.frame);
     // This frame's boxes (the corner set them at its start, just before) and the frame before's.
     for (int e = 0; e < 2; ++e) {
@@ -1054,6 +1225,11 @@ void dlss_release() {
     rd.jt[0].clear();
     rd.jt[1].clear();
     rd.lockSaid[0] = rd.lockSaid[1] = false;
+    for (auto& stage : rd.probeTex)
+        for (auto& t : stage)
+            t.Reset();
+    rd.probeFinal.Reset();
+    rd.probePending = false;
 }
 
 }  // namespace detail

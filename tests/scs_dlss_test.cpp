@@ -127,5 +127,14 @@ int SIM_QVFR_TEST_MAIN() {
         dc::eye_to_focus(remap, eu, ev, fu, fv);
         check(std::fabs(fu - 0.37) < 1e-9 && std::fabs(fv - 0.81) < 1e-9, "and back");
     }
+    // The game's encoding around its TAA: round trip, and what skipping its decode did (the run of 2026-11-30 14:00).
+    {
+        bool trip = true;
+        for (double c : {0.0, 0.01, 1.0, 37.5, 400.0})
+            trip = trip && close_to(dc::game_decompress(dc::game_compress(c, 0.02), 0.02), c, 1e-9 * (1 + c));
+        check(trip, "the game's compress / decompress: a round trip");
+        check(dc::game_compress(50, 0.02) < 1 && dc::game_compress(1e9, 0.02) < 1, "compressed: always under 1");
+        check(dc::game_compress(50, 0.02) / 50 < 0.02, "a mid-grey read compressed as the scene: under 2% of itself (near black)");
+    }
     return test_result();
 }

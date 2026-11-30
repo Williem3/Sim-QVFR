@@ -66,6 +66,13 @@ private:
 // TAA adds it. Out: the frame before's uv. False: behind the camera before.
 bool world_before(const float (&taa)[14][4], double u, double v, double depth, bool keepOffset, double& bu, double& bv);
 
+// The game's copy in and copy back around its TAA (a7d091c89f069c86, 62e1d8175f0f9afd): the scene exposed by `e`
+// and compressed into [0, 1), c e / (1 + c e), what the TAA (and DLSS in its place) works on; clamped below 0.999 and
+// undone, x / (e (1 - x)), into the image the tonemapping reads. Reading the compressed image as the scene (the copy
+// back skipped) leaves everything but the brightest near black.
+double game_compress(double c, double e);
+double game_decompress(double x, double e);
+
 // The focus view's pixel `uvFocus` (0..1 in its region) as the eye's uv through its remap (x' = a x + b, y' = c y + d in
 // NDC), and back.
 void focus_to_eye(const double (&remap)[4], double fu, double fv, double& eu, double& ev);
