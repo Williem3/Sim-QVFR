@@ -18,7 +18,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <mutex>
+#include <string>
 
 #include "../../dev_build.h"
 #include "../../engine/d3d11_kit.h"
@@ -202,6 +204,8 @@ struct Render {
     int endChain = 0;
     pm::Series aaDlss[2], aaGame[2];
     uint64_t evaluationsAt = 0;
+    std::map<std::string, uint64_t> whys;  // chains left to the game, by reason
+    bool firstRunSaid = false;
 } rd;
 
 uint64_t pixel_id(ID3D11PixelShader* ps) {
@@ -553,6 +557,15 @@ bool jitter_for(int eye, double (&eyePx)[2], double (&focusPx)[2], const float (
 
 // ---- The chain ----
 
+// Why a chain was left to the game: counted, each reason logged the first time (and in the summaries).
+void note_why(const char* why) {
+    if (!why)
+        return;
+    uint64_t& n = rd.whys[why];
+    if (n++ == 0)
+        simqvfr::logf("scs dlss: frame %llu: a chain left to the game: %s", static_cast<unsigned long long>(rd.frame), why);
+}
+
 // Whether chain k (pass k's eye) goes through DLSS this frame (decided at its first draw).
 bool can_run(int k, const char*& why) {
     why = nullptr;
@@ -563,8 +576,7 @@ bool can_run(int k, const char*& why) {
         return why = "not a cornered frame", false;
     if (!rd.taaLastFrame)
         return why = "the game's TAA not seen in the frame before", false;
-    if (!rd.gbufferDepth[k])
-        return why = "the eye's G-buffer depth not seen", false;
+    // (The eye's G-buffer depth is taken at its closest-depth pass, which may come after this draw: checked at the TAA's.)
     if (k == 0 && rd.depthHolds != 0)
         return why = "the first eye's depth not copied", false;
     if (!rd.loc.valid || !rd.prevLoc.valid)
@@ -720,6 +732,11 @@ bool run_dlss(int k, ID3D11Resource* scene) {
     simqvfr::dlss_after_resolve(g.context.Get(), scene, rd.depthDsv.Get(), pass);
     mark_written(scene);
     ++rd.chainsDlss;
+    if (!rd.firstRunSaid) {
+        rd.firstRunSaid = true;
+        simqvfr::logf("scs dlss: frame %llu: DLSS RUNNING: the %s eye's chain through it (corner %ux%u%s)",
+                      static_cast<unsigned long long>(rd.frame), eye ? "right" : "left", cw, ch, focus ? ", focus view beside" : "");
+    }
     return true;
 }
 
@@ -754,6 +771,12 @@ void summary() {
                   static_cast<unsigned long long>(rd.jt[0].misses()), rd.jt[0].worst_px(), rd.jt[1].locked() ? 1 : 0,
                   static_cast<unsigned long long>(rd.jt[1].checks()), static_cast<unsigned long long>(rd.jt[1].misses()),
                   rd.jt[1].worst_px(), vectors_name(rd.vectors), rd.flip, eyes);
+    std::string whys;
+    for (const auto& [why, n] : rd.whys)
+        whys += " " + why + ": " + std::to_string(n) + ";";
+    if (!whys.empty())
+        simqvfr::logf("scs dlss: frame %llu: chains left to the game, by reason:%s", static_cast<unsigned long long>(rd.frame),
+                      whys.c_str());
     for (int e = 0; e < 2; ++e) {
         rd.jt[e].reset_stats();
         rd.aaDlss[e] = rd.aaGame[e] = pm::Series{};
@@ -854,16 +877,16 @@ bool dlss_draw(ch::Entry entry, UINT count) {
                 return false;
             const char* why = nullptr;
             rd.active[k] = can_run(k, why);
-            if (!rd.active[k])
+            if (!rd.active[k]) {
                 ++rd.chainsGame;
+                note_why(why);
+            }
+            stamp_begin(k, rd.active[k]);  // the anti-aliasing stretch, from the copy in (with or without SMAA)
             return false;
         }
         case dc::Role::smaaEdges: {
             const int k = rd.edges++;
-            if (k > 1)
-                return false;
-            stamp_begin(k, rd.active[k]);
-            return rd.active[k];
+            return k < 2 && rd.active[k];
         }
         case dc::Role::smaaWeights: {
             const int k = rd.weights++;
@@ -904,7 +927,9 @@ bool dlss_draw(ch::Entry entry, UINT count) {
             ID3D11ShaderResourceView* in = nullptr;
             g.context->PSGetShaderResources(1, 1, &in);
             ID3D11Resource* scene = resource_of(in);
-            const bool done = scene && run_dlss(k, scene);
+            if (!rd.gbufferDepth[k])
+                note_why("the eye's G-buffer depth not seen before its TAA");
+            const bool done = scene && rd.gbufferDepth[k] && run_dlss(k, scene);
             if (in)
                 in->Release();
             if (!done)  // the game's TAA runs on the copied scene, its copy back too
