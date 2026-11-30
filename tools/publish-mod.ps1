@@ -209,8 +209,25 @@ if (-not $FromCI) {
                 if (-not $RunId) { throw "No mod-build.yml run for $ciTag showed up on GitHub: look at its Actions page, then pass -RunId" }
             }
             Write-Host "== Waiting for run $RunId (gh run watch)"
+            $resume = "tools\publish-mod.ps1 -Mod $Mod -FromCI -RunId $RunId -Branch $Branch$(if ($DryRun) { ' -DryRun' })"
             & gh run watch $RunId -R $ciRepo --exit-status
-            $run = (Invoke-Native 'gh api run' { gh api "repos/$ciRepo/actions/runs/$RunId" }) -join "`n" | ConvertFrom-Json
+            # gh run watch can return before the run has finished (2026-11-30: it came back while the run was
+            # in_progress): GitHub's own state decides, polled until completed.
+            $deadline = (Get-Date).AddMinutes(90)
+            for (;;) {
+                try {
+                    $run = (Invoke-Native 'gh api run' { gh api "repos/$ciRepo/actions/runs/$RunId" }) -join "`n" | ConvertFrom-Json
+                } catch {
+                    throw "Run $RunId couldn't be read from GitHub ($_). The run goes on there: once it has finished, carry on with: $resume"
+                }
+                if ($run.status -eq 'completed') { break }
+                if ((Get-Date) -gt $deadline) {
+                    throw ("Run $RunId is still $($run.status) after 90 minutes ($($run.html_url)). Once it has finished, " +
+                           "carry on with: $resume")
+                }
+                Write-Host "  run $RunId is $($run.status): checking again in 15 s"
+                Start-Sleep -Seconds 15
+            }
             $problems = @()
             if ($run.status -ne 'completed' -or $run.conclusion -ne 'success') { $problems += "it ended $($run.status) / $($run.conclusion)" }
             if ($run.path -ne $ciWorkflow) { $problems += "it ran $($run.path), not $ciWorkflow" }
