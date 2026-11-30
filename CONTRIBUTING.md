@@ -4,6 +4,9 @@ This is the technical guide for developers working on Sim-QVFR. Players should s
 [README](README.md): everything a player sets is in the launcher, so the ini keys below are for
 development and diagnosis only.
 
+Maintainers: how to build, package, sign and publish the stable releases, the nightly and Sim-QVFR's own game mods
+is in [docs/RELEASING.md](docs/RELEASING.md).
+
 Sim-QVFR is an `lmu_quadview`-style OpenXR layer for **Assetto Corsa EVO** that makes the game
 render a wide low-resolution outer view and a sharp focus view per eye, to cut GPU and VRAM use. In any
 other OpenXR app the DLL does nothing.
@@ -174,6 +177,8 @@ after running every test. It needs the same Visual Studio setup and loads its en
 `packaging/README.txt` is the user guide that ships in the zip. Without
 `-Version` it packages the release planned in `CMakeLists.txt` (`SIM_QVFR_RELEASE`), the one the
 launcher's About pane names in a development build. Update that line when the next release is planned.
+The whole release process, step by step (stable, nightly, mods, signing, the mods index), is
+[docs/RELEASING.md](docs/RELEASING.md).
 
 Every package says whether it has DLSS: `-NgxSdk <folder>` (the SDK folder above) builds with it and ships
 `nvngx_dlss.dll` beside the layer, with NVIDIA's licence in `licenses\`; `-NoDlss` builds without it. The package

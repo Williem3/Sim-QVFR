@@ -4,6 +4,8 @@ The full plan, with the reasoning, is the doc "Sim-QVFR mod manager plan":
 https://claude.ai/artifact/J96YZDxfot26NXZDr3X7PE. This file is its summary in the repo, plus what each phase left in
 the code.
 
+How to release the nightly and the mods, step by step, is [docs/RELEASING.md](../RELEASING.md): this file says why.
+
 ## Goal
 
 Sim-QVFR splits into a signed **core** and one **mod DLL per game**:
