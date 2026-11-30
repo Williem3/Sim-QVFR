@@ -6,8 +6,10 @@
 #   powershell -ExecutionPolicy Bypass -File tools\publish-mod.ps1 -Mod lmu -FromCI [-RunId <n>] [-DryRun]
 #
 # Two ways to build it: -Local (the default) packages it on this PC (step 2 below); -FromCI has GitHub build it
-# (.github/workflows/mod-build.yml, started with gh for the commit, or the run -RunId names) and only signs here:
-#   - the run must have succeeded, be mod-build.yml of this repository, started by Williem3, on this very commit;
+# (.github/workflows/mod-build.yml, started by pushing the tag ci-mod-<id>-v<version> on the commit, deleted again once
+# its artifact is here; or the run -RunId names) and only signs here:
+#   - the run must have succeeded, be mod-build.yml of this repository, started by Williem3's push of that tag (or by
+#     hand), on this very commit;
 #   - its artifact (sqvfr-unsigned-mod-<id>-<version>.zip + build.json) is checked: build.json names this commit, mod,
 #     version and floor, the zip is as build.json says, and every file in it as its SHA256.txt lists, nothing more;
 #   - the mod's DLLs signed (the pinned thumbprint checked), Windows Defender's scan, SHA256.txt written again, zipped
@@ -175,35 +177,61 @@ if (-not $FromCI) {
         Copy-Item -Recurse -LiteralPath ([IO.Path]::GetFullPath($ArtifactFolder)) -Destination $artifact
     } else {
         Invoke-Native 'gh auth status' { gh auth status } | Out-Null
-        if (-not $RunId) {
-            # Started for the branch, building this very commit: the branch's tip on GitHub must be it.
-            $tip = (Invoke-Git rev-parse --verify "origin/$Branch^{commit}" | Select-Object -Last 1).ToString().Trim()
-            if ($tip -ne $commit) { throw "GitHub's $Branch is at $($tip.Substring(0, 7)), not $($short): push it (or pass -RunId of a run of $short)" }
-            $started = (Get-Date).ToUniversalTime().AddSeconds(-5)
-            Write-Host "== GitHub's build of $short ($Mod): starting mod-build.yml"
-            Invoke-Native 'gh workflow run' { gh workflow run mod-build.yml -R $ciRepo --ref $Branch -f "mod=$Mod" -f "ref=$commit" } | Out-Null
-            for ($i = 0; $i -lt 30 -and -not $RunId; ++$i) {
-                Start-Sleep -Seconds 4
-                $runs = (Invoke-Native 'gh run list' {
-                    gh run list -R $ciRepo --workflow mod-build.yml --event workflow_dispatch --branch $Branch -L 10 --json databaseId,headSha,createdAt
-                }) -join "`n" | ConvertFrom-Json
-                $mine = @($runs | Where-Object { $_.headSha -eq $commit -and [DateTime]$_.createdAt -ge $started }) | Select-Object -First 1
-                if ($mine) { $RunId = [long]$mine.databaseId }
+        # The build starts from a pushed tag ci-mod-<id>-v<version> on the commit (mod-build.yml: GitHub starts a
+        # workflow_dispatch only from the default branch, which the nightly line never reaches). The tag is a trigger
+        # only, deleted again once the artifact is here; releases stay mod-<id>-v<version>. A ci-mod-* tag matches no
+        # launcher pattern (mod-<id>-v, v*-nightly, nightly-unsigned), and nightly-package.yml runs on branches only.
+        $ciTag = "ci-mod-$Mod-v$version"
+        $pushedTag = $false
+        if (-not $onGitHub) { throw "$short isn't on GitHub's $Branch yet: push it first (a ci-mod tag would upload it otherwise)" }
+        try {
+            if (-not $RunId) {
+                $remote = @(Invoke-Git ls-remote --tags origin "refs/tags/$ciTag" | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ })
+                if ($remote) {
+                    $remoteSha = ($remote[0] -split '\s+')[0]
+                    if ($remoteSha -ne $commit) { throw "$ciTag is on GitHub already, on $($remoteSha.Substring(0, 7)), not $($short): delete it there first (git push origin :refs/tags/$ciTag)" }
+                    Write-Host "== $ciTag is on GitHub already, on $($short): looking for its run"
+                    $pushedTag = $true  # deleted after, as one this run pushed
+                } else {
+                    Write-Host "== GitHub's build of $short ($Mod $version): pushing the trigger tag $ciTag"
+                    Invoke-Git tag -f $ciTag $commit | Out-Null
+                    Invoke-Git push origin "refs/tags/${ciTag}:refs/tags/$ciTag" | Out-Null
+                    $pushedTag = $true
+                }
+                for ($i = 0; $i -lt 45 -and -not $RunId; ++$i) {
+                    Start-Sleep -Seconds 4
+                    $runs = (Invoke-Native 'gh run list' {
+                        gh run list -R $ciRepo --workflow mod-build.yml --event push --commit $commit -L 10 --json databaseId,headSha,headBranch,event
+                    }) -join "`n" | ConvertFrom-Json
+                    $mine = @($runs | Where-Object { $_.headSha -eq $commit -and $_.headBranch -eq $ciTag -and $_.event -eq 'push' }) | Select-Object -First 1
+                    if ($mine) { $RunId = [long]$mine.databaseId }
+                }
+                if (-not $RunId) { throw "No mod-build.yml run for $ciTag showed up on GitHub: look at its Actions page, then pass -RunId" }
             }
-            if (-not $RunId) { throw 'The mod-build.yml run did not show up on GitHub: look at its Actions page, then pass -RunId' }
+            Write-Host "== Waiting for run $RunId (gh run watch)"
+            & gh run watch $RunId -R $ciRepo --exit-status
+            $run = (Invoke-Native 'gh api run' { gh api "repos/$ciRepo/actions/runs/$RunId" }) -join "`n" | ConvertFrom-Json
+            $problems = @()
+            if ($run.status -ne 'completed' -or $run.conclusion -ne 'success') { $problems += "it ended $($run.status) / $($run.conclusion)" }
+            if ($run.path -ne $ciWorkflow) { $problems += "it ran $($run.path), not $ciWorkflow" }
+            if ($run.repository.full_name -ne $ciRepo -or $run.head_repository.full_name -ne $ciRepo) { $problems += "it ran in $($run.head_repository.full_name), not $ciRepo" }
+            if ($run.triggering_actor.login -ne $ciActor -or $run.actor.login -ne $ciActor) { $problems += "$($run.triggering_actor.login) started it, not $ciActor" }
+            if ($run.head_sha -ne $commit) { $problems += "it ran on $($run.head_sha), not $commit" }
+            if (-not (($run.event -eq 'push' -and $run.head_branch -eq $ciTag) -or $run.event -eq 'workflow_dispatch')) {
+                $problems += "it was started by $($run.event) of $($run.head_branch), not the tag $ciTag"
+            }
+            if ($problems) { throw "Run $RunId can't be used: $($problems -join '; ')" }
+            Invoke-Native 'gh run download' { gh run download $RunId -R $ciRepo -n "sqvfr-unsigned-mod-$Mod-$version" -D $artifact } | Out-Null
+        } finally {
+            # The trigger goes again, here and on GitHub (one this run pushed, or one found on this commit).
+            if ($pushedTag -or (Invoke-Git tag --list $ciTag)) {
+                $previousEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+                git.exe -C $repo push origin ":refs/tags/$ciTag" 2>&1 | Out-Null
+                if ($LASTEXITCODE -ne 0) { Write-Warning "$ciTag couldn't be deleted on GitHub: git push origin :refs/tags/$ciTag" }
+                git.exe -C $repo tag -d $ciTag 2>&1 | Out-Null
+                $ErrorActionPreference = $previousEap
+            }
         }
-        Write-Host "== Waiting for run $RunId (gh run watch)"
-        & gh run watch $RunId -R $ciRepo --exit-status
-        $run = (Invoke-Native 'gh api run' { gh api "repos/$ciRepo/actions/runs/$RunId" }) -join "`n" | ConvertFrom-Json
-        $problems = @()
-        if ($run.status -ne 'completed' -or $run.conclusion -ne 'success') { $problems += "it ended $($run.status) / $($run.conclusion)" }
-        if ($run.path -ne $ciWorkflow) { $problems += "it ran $($run.path), not $ciWorkflow" }
-        if ($run.repository.full_name -ne $ciRepo -or $run.head_repository.full_name -ne $ciRepo) { $problems += "it ran in $($run.head_repository.full_name), not $ciRepo" }
-        if ($run.triggering_actor.login -ne $ciActor -or $run.actor.login -ne $ciActor) { $problems += "$($run.triggering_actor.login) started it, not $ciActor" }
-        if ($run.head_sha -ne $commit) { $problems += "it ran on $($run.head_sha), not $commit" }
-        if ($run.event -ne 'workflow_dispatch') { $problems += "it was started by $($run.event), not by hand" }
-        if ($problems) { throw "Run $RunId can't be used: $($problems -join '; ')" }
-        Invoke-Native 'gh run download' { gh run download $RunId -R $ciRepo -n "sqvfr-unsigned-mod-$Mod-$version" -D $artifact } | Out-Null
     }
 
     # The artifact: build.json names this commit, mod, version and floor; the zip is the one it names; every file in the
@@ -267,8 +295,13 @@ if (-not $FromCI) {
     $zip = Join-Path $OutputDirectory "sqvfr-mod-$Mod-$version.zip"
     Compress-Archive -Path (Join-Path $modDir '*') -DestinationPath $zip
 
-    # A folder to try it in before publishing: the newest signed nightly package in dist\ with this mod in its place.
-    $cores = @(Get-ChildItem -LiteralPath (Join-Path $repo 'dist') -Recurse -Directory -Filter 'sqvfr-nightly-*' -ErrorAction SilentlyContinue |
+    # A folder to try it in before publishing: the newest signed nightly package with this mod in its place, from dist\
+    # (this checkout's and the main checkout's) or a sqvfr-nightly-* folder beside the main checkout.
+    $mainCheckout = Split-Path -Parent ((Invoke-Git rev-parse --path-format=absolute --git-common-dir | Select-Object -Last 1).ToString().Trim())
+    $places = @((Join-Path $repo 'dist'), (Join-Path $mainCheckout 'dist')) | Select-Object -Unique
+    $candidates = @($places | ForEach-Object { Get-ChildItem -LiteralPath $_ -Recurse -Directory -Filter 'sqvfr-nightly-*' -ErrorAction SilentlyContinue }) +
+                  @(Get-ChildItem -LiteralPath (Split-Path -Parent $mainCheckout) -Directory -Filter 'sqvfr-nightly-*' -ErrorAction SilentlyContinue)
+    $cores = @($candidates |
                Where-Object { $_.FullName -notlike "$OutputDirectory*" -and (Test-Path -LiteralPath (Join-Path $_.FullName 'sim-qvfr-launcher.exe')) } |
                Where-Object { $s = Get-AuthenticodeSignature -LiteralPath (Join-Path $_.FullName 'sim-qvfr-launcher.exe')
                               $s.Status -eq 'Valid' -and $s.SignerCertificate.Thumbprint -eq $CertificateThumbprint } |
@@ -282,7 +315,7 @@ if (-not $FromCI) {
         Write-Host "Ready to test (the signed core $($cores[0].Name) with this mod): $(Join-Path $tryFolder 'sim-qvfr-launcher.exe')"
         if ($NoSign) { Write-Host '  (the mod is UNSIGNED in a dry run: that core takes it as a community mod, to approve)' }
     } else {
-        Write-Host "No signed nightly package in $(Join-Path $repo 'dist'): nothing to try it in here. The mod is in $modDir"
+        Write-Host "No signed nightly package in $($places -join ', ') or $(Split-Path -Parent $mainCheckout)\sqvfr-nightly-*: nothing to try it in here. The mod is in $modDir"
     }
 }
 if ((Compare-Version $floor $coreVersion) -gt 0) {

@@ -1,6 +1,10 @@
 # One of Sim-QVFR's own game mods built on GitHub's runner, for tools\publish-mod.ps1 -FromCI (docs/architecture/
-# mod-manager-plan.md "Releasing one mod on its own"). Started by hand only (workflow_dispatch: publish-mod.ps1 starts
-# it with gh). The whole nightly package is built with every offline test (package.ps1 -Nightly), with NVIDIA's DLSS
+# mod-manager-plan.md "Releasing one mod on its own"). Started by a pushed tag ci-mod-<id>-v<version> (publish-mod.ps1
+# -FromCI pushes it on the commit to build, then deletes it: a trigger only, never a release tag). A push uses this file
+# as that commit has it, so it runs from the nightly line, which never reaches main. workflow_dispatch, which GitHub
+# offers only for a workflow on the default branch (main), stays for the day it is there. The tag's mod must be a
+# first-party one and its version the one that commit's mod.json says. The whole nightly package is built with every
+# offline test (package.ps1 -Nightly), with NVIDIA's DLSS
 # SDK and AMD's FidelityFX SDK fetched at pinned commits and each file checked against its git blob hash; only the
 # chosen mod's zip is kept:
 #   sqvfr-unsigned-mod-<id>-<version>.zip  the mod folder's files and their SHA256.txt, UNSIGNED
@@ -15,6 +19,8 @@
 name: Mod build
 
 on:
+  push:
+    tags: ['ci-mod-*']
   workflow_dispatch:
     inputs:
       mod:
@@ -32,7 +38,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: mod-build-${{ inputs.mod }}-${{ inputs.ref }}
+  group: mod-build-${{ github.ref }}-${{ inputs.mod }}-${{ inputs.ref }}
   cancel-in-progress: false
 
 env:
@@ -49,10 +55,35 @@ jobs:
       - name: Check out Sim-QVFR
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
+          # A ci-mod-* tag: the tagged commit. By hand: the ref asked for.
+          ref: ${{ github.event_name == 'push' && github.sha || inputs.ref }}
           path: src
           fetch-depth: 0  # package.ps1 reads the commit and its history
           persist-credentials: false
+
+      - name: The mod and its version (from the tag, or the inputs)
+        shell: powershell
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.ref_name }}
+          INPUT_MOD: ${{ inputs.mod }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $folders = @{ scs = 'scssoftware'; xplane = 'xplane'; ace = 'ace'; lmu = 'lmu'; rf2 = 'rf2'; acc = 'acc' }
+          if ($env:EVENT -eq 'push') {
+            if ($env:TAG -notmatch '^ci-mod-([a-z0-9]+)-v(\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?)$') { throw "The tag $env:TAG isn't ci-mod-<id>-v<version>" }
+            $mod = $Matches[1]; $tagVersion = $Matches[2]
+          } else {
+            $mod = $env:INPUT_MOD; $tagVersion = ''
+          }
+          if (-not $folders.ContainsKey($mod)) { throw "Not one of Sim-QVFR's own mods: $mod" }
+          $modJson = Get-Content -LiteralPath "src\src\games\$($folders[$mod])\mod.json" -Raw | ConvertFrom-Json
+          if ($modJson.id -ne $mod) { throw "src/games/$($folders[$mod])/mod.json is mod $($modJson.id), not $mod" }
+          if ($tagVersion -and $modJson.version -ne $tagVersion) {
+            throw "The tag says $mod $tagVersion, but that commit's mod.json says $($modJson.version)"
+          }
+          "MOD=$mod" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Building mod $mod $($modJson.version) of $(git -C src rev-parse HEAD)"
 
       - name: Check out NVIDIA's DLSS SDK (pinned)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -136,8 +167,6 @@ jobs:
       - name: Keep only the mod's zip and build.json
         id: keep
         shell: powershell
-        env:
-          MOD: ${{ inputs.mod }}
         run: |
           $commit = (git -C src rev-parse HEAD).Trim()
           $name = & ./src/tools/mod-build-artifact.ps1 -Dist "$env:RUNNER_TEMP\dist" -Mod $env:MOD -Out "$env:RUNNER_TEMP\mod-build" `

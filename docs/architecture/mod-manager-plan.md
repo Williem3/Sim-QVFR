@@ -138,16 +138,23 @@ of that mod; community mods the same, from their own repositories.
   no digest or another one refuses the install. The SHA256.txt and signature checks stay.
 - **Descriptions**: each first-party `mod.json` says "Williem3's (Honest) own mod for <game>" (SCS: both truck
   simulators); the index falls back to that wording. The SDK schema has an optional `description`.
-- **Mods built on GitHub** (`.github/workflows/mod-build.yml`, by hand only, `contents: read`, every action pinned by
-  commit): the nightly package of a ref with every offline test (load_test aside, `-NoScan`), NVIDIA's DLSS SDK
+- **Mods built on GitHub** (`.github/workflows/mod-build.yml`, `contents: read`, every action pinned by commit): started
+  by pushing the tag `ci-mod-<id>-v<version>` on the commit to build. GitHub starts a `workflow_dispatch` only for a
+  workflow on the default branch (main), which the nightly line never reaches; a tag push runs the workflow as that
+  commit has it. The workflow refuses a tag whose mod isn't first-party or whose version isn't that commit's mod.json;
+  `workflow_dispatch` stays for if it ever is on main. The tag is a trigger only: `publish-mod.ps1` deletes it here
+  and on GitHub once the artifact is downloaded; it matches no launcher pattern (`mod-<id>-v`, `v*-nightly`,
+  `nightly-unsigned`) and `nightly-package.yml` runs on branch pushes only. It builds the nightly package with every offline test (load_test aside, `-NoScan`), NVIDIA's DLSS SDK
   (310.9.1, NVIDIA/DLSS 3749594) and AMD's FidelityFX SDK (v2.4.0, 7539ae8, its `signedbin` DLLs) checked out at those
   commits, each file checked against its git blob, then laid out for `-NgxSdk` / `-FfxSdk`. Only one mod's zip is
   kept, as `sqvfr-unsigned-mod-<id>-<version>.zip` with `build.json` (`tools\mod-build-artifact.ps1`), an artifact
-  for 30 days, never a release. `publish-mod.ps1 -FromCI [-RunId n]` starts it for the branch's tip (or takes the run),
-  waits, and uses it only if it succeeded, is `mod-build.yml` of Williem3/Sim-QVFR, was started by Williem3 by hand
-  and ran on this very commit; checks build.json and every file against the zip's SHA256.txt; signs the mod's DLLs
+  for 30 days, never a release. `publish-mod.ps1 -FromCI [-RunId n]` pushes the tag (refused when GitHub has it on
+  another commit; the commit must be on GitHub already), finds the push run of `mod-build.yml` on that tag and commit
+  (or takes the run), waits, and uses it only if it succeeded, is `mod-build.yml` of Williem3/Sim-QVFR, was started by
+  Williem3 and ran on this very commit; checks build.json and every file against the zip's SHA256.txt; signs the mod's DLLs
   (the pinned thumbprint), runs Defender's scan, writes SHA256.txt again and zips `sqvfr-mod-<id>-<version>.zip`;
-  puts it into a copy of the newest signed nightly package in `dist\` and prints that launcher's path; then the same
+  puts it into a copy of the newest signed nightly package (in `dist\`, or a `sqvfr-nightly-*` folder beside the
+  checkout) and prints that launcher's path; then the same
   summary, typed yes, publish and index as `-Local` (still the default). `-ArtifactFolder` (dry runs only) takes the
   artifact from a folder, to try the path without a run.
 - **ACC is in `publish-mod.ps1`**: `src/games/acc/` and what its DLL builds from outside the shared code
