@@ -194,8 +194,9 @@ Players update your mod from **Settings > Mods**: **Check for Updates**, then **
 - `asset`: your release zip's name, with one `*` for the version: `mymod-beta-*.zip` matches `mymod-beta-0.2.0.zip`,
   version 0.2.0. Always the zip `sqvfr_mod_zip_<name>` makes (your mod's folder), never a bare DLL.
 - `prerelease`: true if your GitHub pre-releases count too.
-- `minSimQvfr` (optional): the oldest Sim-QVFR your mod needs, when it uses a service added after ABI 1 froze. An
-  older Sim-QVFR won't install the update, and tells the player to update Sim-QVFR first.
+- `minSimQvfr` (optional): the oldest Sim-QVFR your mod needs, when it uses a service added after ABI 1 froze, as
+  plain release numbers (`2.0.0`, never a nightly's suffix). An older Sim-QVFR won't install the update, and tells
+  the player to update Sim-QVFR first.
 
 To release: raise `version` in `mod.json`, build the zip, and publish a GitHub release of that repository with the zip
 as an asset, named by your pattern. The launcher compares versions by their numbers, so 0.10.0 is newer than 0.9.0.

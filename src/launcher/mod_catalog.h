@@ -108,7 +108,7 @@ struct ModEntry {
     std::wstring license;  // its source's licence (an SPDX id: "MIT", "GPL-3.0-only"; required with source)
     std::wstring dllPath;  // <folder>\<dll>
     std::wstring sdk;      // the SDK it was built with (mod.json "sdk", stamped by SqvfrMod.cmake); empty: unknown
-    // The oldest Sim-QVFR it needs (mod.json "minSimQvfr", a version such as "1.2.4-nightly.20261126"); empty: any
+    // The oldest Sim-QVFR it needs (mod.json "minSimQvfr", a version such as "2.0.0"); empty: any
     // with its ABI. The launcher won't add or update to a mod that needs a newer Sim-QVFR than it is.
     std::wstring minSimQvfr;
     // A community mod's own releases (mod.json "updates"): its GitHub repository ("owner/name") and the name of its
