@@ -109,6 +109,19 @@ of that mod; community mods the same, from their own repositories.
   stands in for GitHub: `<folder>\<owner>\<name>\releases.json` (GitHub's JSON) and the assets under
   `<folder>\<owner>\<name>\<tag>\`. The SDK's `tools\make-dev-release.ps1` writes them. The demo mod names a
   repository, so its update flow can be shown with two of its own zips.
+- **A Sim-QVFR install never touches mods\\** (2026-11-30, feature/per-mod-releases): installing a package over an
+  install that has mods (its SHA256.txt lists files under `mods\`), and Go back to the package's backup, add, replace
+  and remove nothing under `mods\`: each mod is installed and updated on its own. The new SHA256.txt keeps the old
+  one's `mods\` lines, so the mods in place still count as the package's and Go Back to Stable still moves them into
+  the backup (`dropOld` as before). The signature check (`requireSigned`) still covers every mod DLL the package holds.
+  A new first-party mod in a package therefore reaches existing installs through Add a mod / its Update, not the
+  package install.
+- **ACC is in `publish-mod.ps1`**: `src/games/acc/` and what its DLL builds from outside the shared code
+  (`quad/d3d11_view_resample`, `probe/d3d11_capture`, `games/multi_view`).
+- **`minSimQvfr` is plain release numbers** (2.0.0): `publish-mod.ps1` refuses `-nightly`, a date or any suffix.
+  Versions compare by their numbers alone, so a nightly's date reads as a fourth number: `1.2.5-nightly.20261201`
+  would refuse the 1.2.5 release itself. The mods' current floors (`1.2.4-nightly.2026112x`) need a release number
+  before their first publish.
 
 ## Decisions
 
