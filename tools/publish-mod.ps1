@@ -6,7 +6,8 @@
 #
 # Before: raise the mod's "version" in its mod.json (src/games/<game>/mod.json), and its "minSimQvfr" if it now needs a
 # newer Sim-QVFR (a host service appended since); commit and push. Then:
-# 1. Refuses a dirty working tree, a mod without a version or minSimQvfr, and a version already released (its tag
+# 1. Refuses a dirty working tree, a mod without a version or minSimQvfr (plain release numbers: 2.0.0, never a
+#    nightly's -nightly.<date>), and a version already released (its tag
 #    mod-<id>-v<version>, here or on GitHub). The commit of the local feature/mod-manager must be on GitHub.
 # 2. The nightly package of that commit (package.ps1 -Nightly): every test, Windows Defender's scan, every DLL signed
 #    (-Sign: SimplySign Desktop logged in), and one zip per mod with its SHA256.txt. Only this mod's zip is published.
@@ -36,6 +37,9 @@ $modSources = @{
     ace    = @{ Folder = 'ace'; Paths = @('src/games/ace/', 'src/probe/focus_ngx.cpp') }
     lmu    = @{ Folder = 'lmu'; Paths = @('src/games/lmu/') }
     rf2    = @{ Folder = 'rf2'; Paths = @('src/games/rf2/') }
+    acc    = @{ Folder = 'acc'; Paths = @('src/games/acc/', 'src/quad/d3d11_view_resample.cpp', 'src/quad/d3d11_view_resample.h',
+                                       'src/probe/d3d11_capture.cpp', 'src/probe/d3d11_capture.h', 'src/games/multi_view.cpp',
+                                       'src/games/multi_view.h') }
 }
 $shared = @('src/mod_api/', 'src/engine/')
 $Mod = $Mod.ToLowerInvariant()
@@ -94,6 +98,14 @@ $version = [string]$manifest.version
 $floor = [string]$manifest.minSimQvfr
 if ($version -notmatch '^\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?$') { throw "$manifestPath has no release version (""version"": ""1.0.1""), it has '$version'" }
 if (-not $floor -or $floor -notmatch '^\d') { throw "$manifestPath has no minSimQvfr (the oldest Sim-QVFR this mod needs)" }
+# A floor names a release by its plain numbers (2.0.0), never a nightly or a date: versions compare by their numbers
+# alone, so a floor of 1.2.5-nightly.20261201 reads as 1.2.5.20261201 and would refuse the 1.2.5 release itself, and a
+# nightly's date says nothing to a stable install.
+if ($floor -notmatch '^\d+\.\d+\.\d+$') {
+    throw ("$manifestPath's minSimQvfr is '$floor': it must be plain release numbers like 2.0.0 (no -nightly, no date). " +
+           "Versions compare by their numbers alone, so a nightly's date counts as a fourth number: a floor like " +
+           "1.2.5-nightly.20261201 would refuse the 1.2.5 release itself. Name the first release with what the mod needs.")
+}
 $tag = "mod-$Mod-v$version"
 $released = @(Invoke-Git tag --list "mod-$Mod-v*" --sort=-version:refname | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ })
 if ($released -contains $tag) {
