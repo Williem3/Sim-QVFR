@@ -157,6 +157,25 @@ of that mod; community mods the same, from their own repositories.
   checkout) and prints that launcher's path; then the same
   summary, typed yes, publish and index as `-Local` (still the default). `-ArtifactFolder` (dry runs only) takes the
   artifact from a folder, to try the path without a run.
+- **Choosing games: a core-only nightly** (step 4, 2026-11-30). `package.ps1 -Nightly` zips the core only: no `mods\`,
+  none in its SHA256.txt; each mod is still built, signed and zipped on its own (`sqvfr-mod-<id>-<version>.zip`).
+  `-IncludeMods` puts them in the package too, for local test packages only (`publish-nightly.ps1` refuses it). An
+  update over an install keeps its mods (step 1). On a nightly's first start, when `[mods] picked` isn't set and no
+  first-party mod is installed, the **game picker** opens over the window (`src/launcher/game_picker.h`,
+  `ui/game_picker_ui.cpp`): Sim-QVFR's own mods from the mods index, each with its game's tile, description, download
+  size and badges (Found on this PC: the launcher's game detection; You used this: the stable release's
+  `games\<id>.ini`). Nothing is ticked; Select Found Games ticks the found ones. Install goes through the index's path
+  (GitHub's digest, SHA256.txt, Sim-QVFR's signature), one mod at a time with progress, a failure on its row with
+  Retry; Skip for Now (or Esc) always; picked=1 after either. An install that already has mods sets picked=1 silently.
+  The index unreadable: said, with Retry and Skip, pointing at Settings > Mods and Add Mod. **Settings > Mods** lists
+  the first-party mods not installed under "More games from Sim-QVFR" (Install, and Go back when a backup is there),
+  and Sim-QVFR's own mods now have Remove: `remove_first_party_mod` moves the folder into `mods\.backup` (Go back
+  brings it), leaving `games\<id>\`; never while a game runs.
+- **Test packages** (`package.ps1 -TestBuild`, never with `-Sign`, never published): CMake `SIM_QVFR_TEST_BUILD`
+  compiles in a local stand-in for the index and mod releases, `[mods] test_releases=<folder>` (its
+  `sqvfr-mods-index.json` and `<tag>\<asset>`). Its installs skip GitHub's digest and the signature rule (a test
+  package's mods aren't signed); the index's SHA-256 and SHA256.txt still hold, and the picker and Settings say
+  TEST BUILD. Published builds have none of this code.
 - **ACC is in `publish-mod.ps1`**: `src/games/acc/` and what its DLL builds from outside the shared code
   (`quad/d3d11_view_resample`, `probe/d3d11_capture`, `games/multi_view`).
 - **`minSimQvfr` is plain release numbers** (2.0.0): `publish-mod.ps1` refuses `-nightly`, a date or any suffix.
