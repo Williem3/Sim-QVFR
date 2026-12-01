@@ -302,6 +302,7 @@ public:
     }
     // How far the eyes look (fixation.h): the layer converges both eyes' focus boxes there.
     double qvfr_fixation_m() const override { return qvfr_ ? fixation_m() : 0.0; }
+    void qvfr_set_fixation_aim(const float (&tan)[2], bool valid) override { fixation_set_aim(tan, valid); }
     void qvfr_set_gaze(const float (&tan)[2][2], const bool (&valid)[2], bool) override {
         if (qvfr_)
             qvfr_frame_set_gaze(tan, valid);

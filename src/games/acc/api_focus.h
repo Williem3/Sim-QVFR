@@ -181,6 +181,9 @@ void api_focus_stop();
 // The distance in metres to where the eyes look (ACC's scene depth at the left focus box's centre), smoothed; 0: none
 // (off, or no read yet). Any thread.
 double api_focus_fixation_m();
+// Where the fixation read looks: the left eye's gaze tangents with no convergence (GameAdapter::qvfr_set_fixation_aim);
+// `valid` false: the left box's centre. Any thread.
+void api_focus_set_fixation_aim(const float (&tan)[2], bool valid);
 
 // For tests.
 struct ApiFocusTotals {

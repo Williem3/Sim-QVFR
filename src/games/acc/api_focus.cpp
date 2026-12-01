@@ -671,6 +671,8 @@ struct Gaze {
     float tan[2][2] = {};
     bool valid[2] = {false, false};
     bool tracked = false;
+    float aim[2] = {};  // the fixation read's aim: the left eye's gaze with no convergence (api_focus_set_fixation_aim)
+    bool aimValid = false;
 } latestGaze, frameGaze;
 unsigned gazeLogged = 0;
 // Each eye's output size (ACC upscales its eyes: 3462x2781 drawn, 5190x4168 shown), from its whole-output pass (the
@@ -13235,7 +13237,16 @@ void api_focus_set_gaze(const float (&tan)[2][2], const bool (&valid)[2], bool t
     }
 }
 
-// This frame's fixation read (and a finished one taken in): the left focus box's centre in the left eye's rectangle.
+void api_focus_set_fixation_aim(const float (&tan)[2], bool valid) {
+    std::lock_guard guard(mutex);
+    latestGaze.aim[0] = tan[0];
+    latestGaze.aim[1] = tan[1];
+    latestGaze.aimValid = valid;
+}
+
+// This frame's fixation read (and a finished one taken in): in the left eye's rectangle along the gaze with no
+// convergence (the frame's aim), else at the left focus box's centre. The box centre moves with the distance found, so
+// read there the distance could chase itself at a depth edge (LMU, gazefix1 run 2026-11-30).
 void fixation_request() {
     if (!fixationOn)
         return;
@@ -13250,10 +13261,12 @@ void fixation_request() {
                          static_cast<int>(dsize[1])};
     if (rect[2] < 16 || rect[3] < 16)
         return;
-    const double tx = 0.5 * (eye.box.focusTan[0] + eye.box.focusTan[1]), ty = 0.5 * (eye.box.focusTan[2] + eye.box.focusTan[3]);
-    const double xn = m[0] * tx + m[8], yn = m[5] * ty + m[9];  // UE's NDC (y up)
-    const int px = rect[0] + static_cast<int>((xn + 1) / 2 * rect[2]);
-    const int py = rect[1] + static_cast<int>((1 - yn) / 2 * rect[3]);
+    const bool aimed = frameGaze.aimValid;
+    const double tx = aimed ? frameGaze.aim[0] : 0.5 * (eye.box.focusTan[0] + eye.box.focusTan[1]);
+    const double ty = aimed ? frameGaze.aim[1] : 0.5 * (eye.box.focusTan[2] + eye.box.focusTan[3]);
+    const double xn = std::clamp(m[0] * tx + m[8], -1.0, 1.0), yn = std::clamp(m[5] * ty + m[9], -1.0, 1.0);  // UE's NDC (y up)
+    const int px = std::clamp(rect[0] + static_cast<int>((xn + 1) / 2 * rect[2]), rect[0], rect[0] + rect[2] - 1);
+    const int py = std::clamp(rect[1] + static_cast<int>((1 - yn) / 2 * rect[3]), rect[1], rect[1] + rect[3] - 1);
     fixation.request(fixationDepth.Get(), rect, px, py, std::max(2, rect[2] / 150), tx, ty, 0.0, m[14] / 100.0);
 }
 double api_focus_fixation_m() { return fixationOn ? fixation.metres() : 0.0; }

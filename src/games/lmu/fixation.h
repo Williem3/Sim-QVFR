@@ -23,6 +23,9 @@ void fixation_stop();
 // turn). On the render thread, inside the hooks (the caller marks the work as ours).
 void fixation_pass(ID3D11DepthStencilView* dsv, const simqvfr::FocusBox& box, unsigned eyeW, unsigned eyeH,
                    bool passEnd);
+// Where to read: the left eye's gaze tangents with no convergence (GameAdapter::qvfr_set_fixation_aim), so the read
+// doesn't move with the distance it finds; `valid` false: the box centre. Any thread.
+void fixation_set_aim(const float (&tan)[2], bool valid);
 // Every xrEndFrame on the render thread: take a finished read.
 void fixation_frame_end();
 // The smoothed fixation distance in metres; 0 before the first read (or off). Any thread.

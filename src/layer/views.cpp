@@ -148,6 +148,23 @@ void aim_boxes(const XrView* views, bool gazing, const XrVector3f& direction, do
     }
 }
 
+// The game's depth read for the fixation distance aimed along the gaze with no convergence (the left eye's tangents of
+// the gaze, or of the head's forward axis, the box's offset applied): independent of the distance, so the read can't
+// chase its own result (GameAdapter::qvfr_set_fixation_aim).
+void aim_fixation(const XrView* views, bool gazing, const XrVector3f& direction, int offsetX, int offsetY) {
+    const XrQuaternionf eyeOri[2] = {views[0].pose.orientation, views[1].pose.orientation};
+    const XrVector3f aim = gazing ? direction : rotate_by(eyes_middle(eyeOri), XrVector3f{0, 0, -1});
+    const XrVector3f d = rotate(qconj(views[0].pose.orientation), aim);
+    float tan[2] = {0, 0};
+    const bool valid = d.z < -0.1f;
+    if (valid) {
+        tan[0] = d.x / -d.z;
+        tan[1] = d.y / -d.z;
+        offset_tan(tan, offsetX, offsetY);
+    }
+    game->qvfr_set_fixation_aim(tan, valid);
+}
+
 // How far to converge the boxes: the game's fixation distance (its depth where the eyes look; [experiment]
 // views4_converge=0 turns it off), else [quad] converge_m; 0: parallel. `fromGame`: the game's.
 double converge_distance(bool& fromGame) {
@@ -225,6 +242,8 @@ XrResult locate_views(XrSession session, const XrViewLocateInfo* info, XrViewSta
         if (tracing)
             trace_begin(trace, 1, info, views);
         const bool gazing = pick_gaze(session, info, views, false, direction, tracing);
+        aim_fixation(views, gazing, direction, gazing ? experiment.gazeOffsetX : experiment.fixedOffsetX,
+                     gazing ? experiment.gazeOffsetY : experiment.fixedOffsetY);
         bool fromGame = false;
         const double distance = converge_distance(fromGame);
         aim_boxes(views, gazing, direction, distance, tan, valid);
@@ -349,6 +368,7 @@ XrResult locate_views(XrSession session, const XrViewLocateInfo* info, XrViewSta
                 const int offsetX = gazing ? experiment.gazeOffsetX : experiment.fixedOffsetX;
                 // Converging (focus_converge.h): both boxes on the point the eyes look at, the gaze (or the head's
                 // forward axis) out to the fixation distance, each as its eye sees it. Without a distance, parallel.
+                aim_fixation(views, gazing, direction, offsetX, offset);
                 bool fromGame = false;
                 const double distance = converge_distance(fromGame);
                 aim_boxes(views, gazing, direction, distance, tan, valid);
@@ -405,6 +425,7 @@ XrResult locate_views(XrSession session, const XrViewLocateInfo* info, XrViewSta
             const bool gazing = pick_gaze(session, info, views, true, direction, tracing);
             const int offset = gazing ? experiment.gazeOffsetY : experiment.fixedOffsetY;
             const int offsetX = gazing ? experiment.gazeOffsetX : experiment.fixedOffsetX;
+            aim_fixation(views, gazing, direction, offsetX, offset);
             bool fromGame = false;
             const double distance = converge_distance(fromGame);
             aim_boxes(views, gazing, direction, distance, tan, valid);
