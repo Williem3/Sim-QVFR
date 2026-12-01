@@ -605,6 +605,56 @@ int SIM_QVFR_TEST_MAIN() {
                   std::fabs(n.frameP50 - 11.111) < 1e-3,
               "stint: a long stint, its percentiles from an even sample");
     }
+    {  // The compact card ([osd] style=compact): frame rate, GPU, CPU from the full card's tiles, toned by the budget
+        const OsdInput in = steady(11.111, 5, 7);
+        const OsdSummary s = osd_summary(in);
+        const std::vector<OsdTile> full = osd_tiles(in, s), compact = osd_compact_tiles(full);
+        check(compact.size() == 3 && compact[0].value == full[0].value && compact[0].unit == full[0].unit &&
+                  compact[1].label == full[3].label && compact[1].value == full[3].value &&
+                  compact[2].label == full[2].label && compact[2].value == full[2].value,
+              "compact: frame rate, GPU, CPU, their values and units the full card's");
+        check(compact[0].tone == OsdTone::Good && compact[1].tone == OsdTone::Good && compact[2].tone == OsdTone::Good,
+              "compact: on budget, all three green");
+        const OsdInput late = steady(22.222, 20, 21);
+        const std::vector<OsdTile> slow = osd_compact_tiles(osd_tiles(late, osd_summary(late)));
+        check(slow.size() == 3 && slow[0].tone == OsdTone::Bad && slow[1].tone == OsdTone::Bad && slow[2].tone == OsdTone::Bad,
+              "compact: half rate, every number red (the frame rate takes the frame time's tone)");
+        // Frame generation's words come from the full card's tile: whatever it says ("total fps" on the framegen branch).
+        std::vector<OsdTile> fg = full;
+        fg[0].unit = L"total fps";
+        fg[0].value = L"72";
+        const std::vector<OsdTile> fgCompact = osd_compact_tiles(fg);
+        check(fgCompact[0].value == L"72" && fgCompact[0].unit == L"total fps", "compact: the frame rate tile's text as given");
+        check(osd_compact_tiles({}).empty() && osd_compact_tiles({full[0]}).size() == 1, "compact: fewer tiles, no crash");
+        const std::vector<uint32_t> px = draw_osd_compact_panel(compact, L"9:47 PM");
+        check(px.size() == static_cast<size_t>(kOsdCompactWidth) * kOsdCompactHeight && (px[0] >> 24) == 0 &&
+                  (px[kOsdCompactWidth / 2 + kOsdCompactWidth * (kOsdCompactHeight / 2)] >> 24) > 0,
+              "compact: its own size, rounded see-through corners, an opaque middle");
+        check((kOsdCompactWidth * 4) % 256 == 0, "compact: its width fits the D3D12 upload's row pitch");
+    }
+    {  // [osd] style and [overlay] look_to_show round trip; defaults are today's card
+        const std::wstring ini = (std::filesystem::temp_directory_path() / L"simqvfr-osd-look.ini").wstring();
+        DeleteFileW(ini.c_str());
+        const OsdPlacement d = read_osd_placement(ini.c_str());
+        check(!d.compact && !d.lookToShow && d.lookDim == 0, "style: defaults full, look to show off, hidden at 0%");
+        OsdPlacement p;
+        p.enabled = true;
+        p.compact = true;
+        p.lookToShow = true;
+        p.lookDim = 20;
+        check(write_osd_placement(ini.c_str(), p) && read_osd_placement(ini.c_str()) == p, "style: written and read back");
+        wchar_t style[16] = {};
+        GetPrivateProfileStringW(L"osd", L"style", L"", style, 16, ini.c_str());
+        check(std::wstring(style) == L"compact" &&
+                  GetPrivateProfileIntW(L"overlay", L"look_to_show", -1, ini.c_str()) == 1 &&
+                  GetPrivateProfileIntW(L"overlay", L"look_to_show_dim", -1, ini.c_str()) == 20,
+              "style: the keys as documented ([osd] style, [overlay] look_to_show, look_to_show_dim)");
+        WritePrivateProfileStringW(L"overlay", L"look_to_show_dim", L"95", ini.c_str());
+        WritePrivateProfileStringW(L"osd", L"style", L"Compact", ini.c_str());
+        const OsdPlacement q = read_osd_placement(ini.c_str());
+        check(q.lookDim == 60 && q.compact, "style: the dim clamped to 60%, the style's case ignored");
+        DeleteFileW(ini.c_str());
+    }
     std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
     return failures ? 1 : 0;
 }

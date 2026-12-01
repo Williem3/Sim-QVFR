@@ -295,6 +295,11 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
         r = own->nextCreateApiLayerInstance(info, &nextLayerInfo, instance);
     nativeQuad.extension = quadAdded;
     nativeQuad.foveated = foveatedAdded;
+    // Look to show's fades (layer/overlay.cpp): as a colour scale on the cards when the game itself enabled the extension
+    // (the layer adds nothing to the instance for it); otherwise re-uploaded in steps.
+    for (uint32_t i = 0; XR_SUCCEEDED(r) && i < info->enabledExtensionCount; ++i)
+        if (std::strcmp(info->enabledExtensionNames[i], XR_KHR_COMPOSITION_LAYER_COLOR_SCALE_BIAS_EXTENSION_NAME) == 0)
+            osd.colorScaleBias = true;
     game = &games::adapter_for(thisGame);
     load_experiment();
     // ACE's fingerprints (games/ace/fingerprint_gate.h): one failed at the start (load_experiment reported it: the game

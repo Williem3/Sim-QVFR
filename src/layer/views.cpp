@@ -70,6 +70,13 @@ bool pick_gaze(XrSession session, const XrViewLocateInfo* info, const XrView* vi
     const XrQuaternionf eyeOriNow[2] = {views[0].pose.orientation, views[1].pose.orientation};
     const double zone = steady_gaze(gazing, direction, eyes_middle(eyeOriNow));
     bool gliding = false;
+    if (gazing) {  // look to show (layer/overlay.cpp): the held gaze in head space, for the head-locked cards
+        const XrVector3f inHead = rotate(qconj(eyes_middle(eyeOriNow)), direction);
+        osd.lookGazeX.store(inHead.x, std::memory_order_relaxed);
+        osd.lookGazeY.store(inHead.y, std::memory_order_relaxed);
+        osd.lookGazeZ.store(inHead.z, std::memory_order_relaxed);
+        osd.lookGazeQpc.store(qpc_now(), std::memory_order_release);
+    }
     if (gazing) {
         recentre.have = true;
         recentre.gliding = false;

@@ -671,6 +671,11 @@ sim_qvfr_test(gaze_steady_test tests/gaze_steady_test.cpp)
 target_include_directories(gaze_steady_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(gaze_steady_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 
+# Offline check of look to show: the gaze against a card, the reveal's hysteresis, hold and fades (tests/look_to_show_test.cpp).
+sim_qvfr_test(look_to_show_test tests/look_to_show_test.cpp)
+target_include_directories(look_to_show_test PRIVATE src)
+target_compile_definitions(look_to_show_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+
 # Offline check of the in-headset settings menu and its panel image (tests/settings_menu_test.cpp).
 sim_qvfr_test(settings_menu_test tests/settings_menu_test.cpp)
 target_include_directories(settings_menu_test PRIVATE src ${THIRD_PARTY}/openxr/include)

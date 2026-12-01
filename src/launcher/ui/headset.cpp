@@ -50,6 +50,17 @@ Card overlay_card() {
                       {kOsdPitch, tr(L"Vertical"), app.s.osd.pitch, L"°"});
             r.slider({kOsdSize, tr(L"Size"), app.s.osd.width, L"°"});
         });
+        b.toggle(kOsdCompact, tr(L"Compact style"), app.s.osd.compact,
+                 app.s.osd.compact ? tr(L"One slim row: frame rate, GPU and CPU time, coloured against the budget.")
+                                   : tr(L"Off: the full card with the frame graph and details."));
+        b.toggle(kLookToShow, tr(L"Look to show"), app.s.osd.lookToShow,
+                 app.s.osd.lookToShow
+                     ? tr(L"The overlay and the clock fade out until you look at them. Needs eye tracking: without it "
+                          L"they stay visible.")
+                     : tr(L"Off: the overlay and the clock always show."));
+        b.reveal(kLookToShow, app.s.osd.lookToShow, tr(L"Look to show"), {tr(L"Hidden opacity")}, [](Body& r) {
+            r.slider({kLookDim, tr(L"Hidden opacity"), app.s.osd.lookDim, L"%"});
+        });
         b.note(tr(L"Ctrl+Alt+P in the game turns it on and off; the headset menu’s Headset page moves it too."));
     };
     c.reset = [](Settings& s) { s.osd = OsdPlacement{}; };

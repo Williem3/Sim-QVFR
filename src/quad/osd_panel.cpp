@@ -260,6 +260,72 @@ std::vector<uint32_t> draw_osd_panel(const OsdSummary& summary, const std::vecto
     return out;
 }
 
+std::vector<uint32_t> draw_osd_compact_panel(const std::vector<OsdTile>& tiles, const std::wstring& clock) {
+    constexpr int kW = kOsdCompactWidth, kH = kOsdCompactHeight, kCompactRadius = 28, kCompactMargin = 28;
+    std::vector<uint32_t> out(static_cast<size_t>(kW) * kH, 0);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = kW;
+    bi.bmiHeader.biHeight = -kH;  // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bitmap = dc ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (!bitmap || !bits) {
+        if (dc)
+            DeleteDC(dc);
+        return out;
+    }
+    HGDIOBJ previous = SelectObject(dc, bitmap);
+    const auto font = [](int height, int weight) {
+        return CreateFontW(-height, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                           CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    };
+    HFONT labelFont = font(21, FW_NORMAL), bigFont = font(58, FW_SEMIBOLD), unitFont = font(24, FW_NORMAL),
+          clockFont = font(25, FW_SEMIBOLD);
+    SetBkMode(dc, TRANSPARENT);
+    fill(dc, 0, 0, kW, kH, kCard);
+    // The clock at the right end, grey, as on the full card's graph row; the tiles share what is left.
+    int right = kW - kCompactMargin;
+    if (!clock.empty()) {
+        SelectObject(dc, clockFont);
+        SIZE size{};
+        GetTextExtentPoint32W(dc, clock.c_str(), static_cast<int>(clock.size()), &size);
+        text(dc, clockFont, clock, right - static_cast<int>(size.cx), 0, right, kH, kSecondary, DT_RIGHT);
+        right -= static_cast<int>(size.cx) + 24;
+        fill(dc, right, 24, right + 1, kH - 24, kSeparator);
+        right -= 20;
+    }
+    const int n = std::max<int>(1, static_cast<int>(tiles.size())), tileWidth = (right - kCompactMargin) / n;
+    for (size_t i = 0; i < tiles.size(); ++i) {
+        const OsdTile& tile = tiles[i];
+        const int left = kCompactMargin + static_cast<int>(i) * tileWidth + (i ? 20 : 0),
+                  tileRight = kCompactMargin + (static_cast<int>(i) + 1) * tileWidth;
+        if (i)
+            fill(dc, left - 20, 24, left - 19, kH - 24, kSeparator);
+        text(dc, labelFont, tile.label, left, 12, tileRight, 38, kSecondary, DT_LEFT);
+        // The number in its tone's colour (white while neutral), as the full card's badges colour a state.
+        const int valueWidth = text(dc, bigFont, tile.value, left, 38, tileRight, 112, tone_colour(tile.tone, true), DT_LEFT);
+        if (!tile.unit.empty())
+            text(dc, unitFont, tile.unit, left + valueWidth + 6, 62, tileRight, 106, kSecondary, DT_LEFT);
+    }
+    GdiFlush();
+    const auto* src = static_cast<const uint32_t*>(bits);
+    for (int py = 0; py < kH; ++py)
+        for (int px = 0; px < kW; ++px) {
+            const size_t i = static_cast<size_t>(py) * kW + px;
+            out[i] = panel_rgba(src[i], card_alpha(px, py, kW, kH, kCompactRadius));
+        }
+    SelectObject(dc, previous);
+    for (HFONT f : {labelFont, bigFont, unitFont, clockFont})
+        DeleteObject(f);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+    return out;
+}
+
 std::vector<uint32_t> draw_ab_panel(const AbHeading& heading, const std::vector<AbLine>& lines) {
     std::vector<uint32_t> out(static_cast<size_t>(kOsdWidth) * kOsdHeight, 0);
     BITMAPINFO bi{};

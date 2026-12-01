@@ -18,6 +18,7 @@
 #include "ini_put.h"
 #include "lang.h"
 #include "quad/corner_fit.h"
+#include "quad/look_to_show.h"
 #include "quad/menu_panel.h"
 #include "quad/settings_menu.h"
 #include "test_util.h"
@@ -508,6 +509,43 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     check(moved.yaw == -24 && moved.pitch == -23 && moved.width == 21 && reread.placement == moved &&
               line_of(moving, MenuItem::MenuYaw).value == L"24° left",
           "the menu moves itself: left 2 degrees and 1 degree wider, written to [menu] and read back");
+    {  // The overlay's style and look to show: on the Headset page while a card shows, written to [osd] and [overlay].
+        SettingsMenu look;
+        go(look, MenuPage::Headset);
+        look.values.overlay.enabled = true;
+        check(has(look, MenuItem::OverlayStyle) && line_of(look, MenuItem::OverlayStyle).value == L"Full" &&
+                  line_of(look, MenuItem::LookToShow).value == L"Off" && !has(look, MenuItem::LookToShowDim),
+              "overlay style Full and look to show Off by default; the opacity hidden while it is off");
+        pick(look, MenuItem::OverlayStyle);
+        menu_key(look, MenuKey::Right);
+        pick(look, MenuItem::LookToShow);
+        menu_key(look, MenuKey::Right);
+        pick(look, MenuItem::LookToShowDim);
+        menu_key(look, MenuKey::Right);
+        menu_key(look, MenuKey::Right);
+        check(line_of(look, MenuItem::OverlayStyle).value == L"Compact" && line_of(look, MenuItem::LookToShow).value == L"On" &&
+                  line_of(look, MenuItem::LookToShowDim).label == L"Hidden opacity" &&
+                  line_of(look, MenuItem::LookToShowDim).value == L"20%",
+              "the style compact, look to show on, hidden opacity stepped 10% at a time");
+        for (int i = 0; i < 10; ++i)
+            menu_key(look, MenuKey::Right);
+        check(look.values.overlay.lookDim == kLookDimMax, "hidden opacity: at most 60%");
+        const auto lookIni = (std::filesystem::temp_directory_path() / L"simqvfr_menu_look.ini").wstring();
+        write_menu_values(lookIni.c_str(), look.values);
+        const OsdPlacement written = read_osd_placement(lookIni.c_str());
+        DeleteFileW(lookIni.c_str());
+        check(written.compact && written.lookToShow && written.lookDim == kLookDimMax,
+              "the menu's style and look to show written as the layer reads them");
+        look.values.eyeTracking = false;  // fixed foveation: nothing reveals the head-locked cards
+        check(line_of(look, MenuItem::LookToShow).capped &&
+                  line_of(look, MenuItem::LookToShow).value.find(L"eye tracking") != std::wstring::npos,
+              "look to show without eye tracking says the cards stay visible");
+        SettingsMenu clockOnly;
+        go(clockOnly, MenuPage::Headset);
+        clockOnly.values.clock.enabled = true;
+        check(has(clockOnly, MenuItem::LookToShow) && !has(clockOnly, MenuItem::OverlayStyle),
+              "the clock alone: look to show, no overlay style");
+    }
     {  // Vision (a game with one eye off, LMU): the Picture page's last card.
         SettingsMenu e;
         e.launch.eyeOff = true;

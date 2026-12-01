@@ -34,6 +34,7 @@
 #include "quad/focus_shape.h"
 #include "quad/fov_crop.h"
 #include "quad/helmet.h"
+#include "quad/look_to_show.h"
 #include "quad/menu_panel.h"
 #include "quad/osd.h"
 #include "quad/qvfr_optimizer.h"
@@ -822,6 +823,20 @@ inline constexpr int64_t kMenuHideOverlayMs = 15000;
 // ACE's frame: xrEndFrame to xrEndFrame; its CPU time: the cycles the thread calling xrEndFrame ran
 // between the two (ACE's render thread; time it spends blocked is not counted); its GPU time: the
 // views4 GPU frame timer (probe/gpu_frame_timer.h), started when the card first shows.
+// Look to show (quad/look_to_show.h): a card's reveal and the pixels its fades upload. On the frame thread; the
+// drawing's pixels kept at full opacity (`full`, shared with the fade's worker), the swapchain's at `uploadedLevel`.
+struct CardLook {
+    LookState state;
+    std::shared_ptr<const std::vector<uint32_t>> full;
+    uint64_t fullGen = 0, uploadedGen = 0;  // the drawing `full` is, and the one the swapchain holds
+    double uploadedLevel = 1;
+    std::future<std::vector<uint32_t>> fading;  // `full` at fadingLevel, on a worker
+    double fadingLevel = 1;
+    uint64_t fadingGen = 0;
+    // With XR_KHR_composition_layer_color_scale_bias on the instance: the opacity as the layer's colour scale instead.
+    XrCompositionLayerColorScaleBiasKHR scaleBias{XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR};
+};
+
 struct Osd {
     OsdPlacement placement;  // [osd] when last read
     bool read = false, failed = false, uploaded = false, hotkeyHeld = false;
@@ -858,6 +873,15 @@ struct Osd {
     double waitMs = -1;
     OsdSummary shown;  // the card's numbers at its last draw (for the log)
     bool shownValid = false;
+    std::unique_ptr<PanelUpload> compactUpload;  // [osd] style=compact: its smaller image, into the same swapchain
+    CardLook look;
+    // Look to show: the latest eye gaze in head space (x right, y up, -z ahead), after the gaze filter and dead-zone,
+    // and its QPC (0: none yet). Written where the focus takes its gaze (views.cpp pick_gaze), read at xrEndFrame.
+    std::atomic<float> lookGazeX{0}, lookGazeY{0}, lookGazeZ{-1};
+    std::atomic<int64_t> lookGazeQpc{0};
+    // The game enabled XR_KHR_composition_layer_color_scale_bias (xrCreateInstance): the fades as the layer's colour scale.
+    bool colorScaleBias = false;
+    bool lookPathLogged = false;
 };
 
 // ---- Clock -----------------------------------------------------------------------------------
@@ -875,6 +899,7 @@ struct Clock {
     std::wstring shown;  // the time on the card (or being drawn)
     std::future<std::vector<uint32_t>> drawing;
     bool hotkeyHeld = false;  // the clock hotkey (HotkeyAction::Clock) held at the last frame
+    CardLook look;
 };
 
 // A notice in the performance overlay's card, for the first kNoticeMs of the session's frames, when the layer

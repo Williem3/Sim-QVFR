@@ -3,6 +3,7 @@
 #include "corner_fit.h"
 #include "focus_mask.h"
 #include "fov_crop.h"
+#include "look_to_show.h"
 #include "views4_layout.h"
 #include "two_view_atlas.h"
 
@@ -103,6 +104,9 @@ constexpr Spec kSpecs[] = {
     {MenuItem::ClockPitch, I18N(L"Vertical"), -kClockPitchMax, kClockPitchMax, 1},
     {MenuItem::ClockWidth, I18N(L"Size"), kClockWidthMin, kClockWidthMax, 1},
     {MenuItem::Clock24, I18N(L"24-hour clock"), 0, 1, 1},
+    {MenuItem::OverlayStyle, I18N(L"Overlay style"), 0, 1, 1},
+    {MenuItem::LookToShow, I18N(L"Look to show"), 0, 1, 1},
+    {MenuItem::LookToShowDim, I18N(L"Hidden opacity"), 0, kLookDimMax, kLookDimStep},  // percent
     // The panel's place, degrees (the launcher's kMenuYawRange, kMenuPitchRange, kMenuWidthRange).
     {MenuItem::MenuYaw, I18N(L"Horizontal"), -kMenuYawMax, kMenuYawMax, 1},
     {MenuItem::MenuPitch, I18N(L"Vertical"), -kMenuPitchMax, kMenuPitchMax, 1},
@@ -265,6 +269,7 @@ int* value_of(MenuValues& v, MenuItem item) {
     case MenuItem::OverlayYaw: return &v.overlay.yaw;
     case MenuItem::OverlayPitch: return &v.overlay.pitch;
     case MenuItem::OverlayWidth: return &v.overlay.width;
+    case MenuItem::LookToShowDim: return &v.overlay.lookDim;
     case MenuItem::ClockYaw: return &v.clock.yaw;
     case MenuItem::ClockPitch: return &v.clock.pitch;
     case MenuItem::ClockWidth: return &v.clock.width;
@@ -331,12 +336,17 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
     if (page == MenuPage::Headset) {  // the launcher's Headset tab: its cards in its order
         add({MenuItem::HeadMenu, MenuItem::MenuYaw, MenuItem::MenuPitch, MenuItem::MenuWidth, MenuItem::HotkeyFooter,
              MenuItem::HeadOverlay, MenuItem::Overlay});
-        if (v.overlay.enabled)  // its place while it shows, as the launcher reveals it
-            add({MenuItem::OverlayYaw, MenuItem::OverlayPitch, MenuItem::OverlayWidth});
+        if (v.overlay.enabled)  // its style and place while it shows, as the launcher reveals it
+            add({MenuItem::OverlayStyle, MenuItem::OverlayYaw, MenuItem::OverlayPitch, MenuItem::OverlayWidth});
         add({MenuItem::HeadClock, MenuItem::Clock});
         if (v.clock.enabled)
             add({MenuItem::ClockYaw, MenuItem::ClockPitch, MenuItem::ClockWidth});
         add({MenuItem::Clock24});  // with the clock off too: the overlay's card shows the time
+        if (v.overlay.enabled || v.clock.enabled) {  // look to show: both cards, after the clock's
+            add({MenuItem::LookToShow});
+            if (v.overlay.lookToShow)
+                add({MenuItem::LookToShowDim});
+        }
         if (l.showcase)  // a game with it: Stock or QVFR, and the overlay's A/B table
             add({MenuItem::HeadShowcase, MenuItem::ShowcaseStock, MenuItem::AbTable});
     } else if (page == MenuPage::Game) {
@@ -709,8 +719,11 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
         item == MenuItem::ColorOn || item == MenuItem::CarLightOn || item == MenuItem::CarLightShadows ||
         item == MenuItem::CarLightDetail || item == MenuItem::CarLightReflections ||
         item == MenuItem::CarLightHeadlights || item == MenuItem::CarLightGround || item == MenuItem::CarLightNightVision ||
-        item == MenuItem::FocusCorridorShow || item == MenuItem::ShowcaseStock || item == MenuItem::AbTable) {
+        item == MenuItem::FocusCorridorShow || item == MenuItem::ShowcaseStock || item == MenuItem::AbTable ||
+        item == MenuItem::OverlayStyle || item == MenuItem::LookToShow) {
         bool& flag = item == MenuItem::Outline       ? menu.values.outline
+                     : item == MenuItem::OverlayStyle ? menu.values.overlay.compact
+                     : item == MenuItem::LookToShow  ? menu.values.overlay.lookToShow
                      : item == MenuItem::FocusCorridorShow ? menu.values.focusCorridorShow
                      : item == MenuItem::ShowcaseStock ? menu.values.stock
                      : item == MenuItem::AbTable     ? menu.values.overlay.abTable
@@ -1329,6 +1342,17 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
             line.value = w.t(v.stock ? I18N(L"Stock") : I18N(L"QVFR"));
         else if (items[i] == MenuItem::AbTable)
             line.value = on_off(v.overlay.abTable);
+        else if (items[i] == MenuItem::OverlayStyle)
+            line.value = w.t(v.overlay.compact ? I18N(L"Compact") : I18N(L"Full"));
+        else if (items[i] == MenuItem::LookToShow) {
+            // The cards are head-locked: with the focus fixed (no eye gaze) nothing reveals them, so they stay visible.
+            line.value = v.overlay.lookToShow && !v.eyeTracking
+                             ? std::wstring(w.t(I18N(L"On (needs eye tracking; cards stay visible)")))
+                             : on_off(v.overlay.lookToShow);
+            line.capped = v.overlay.lookToShow && !v.eyeTracking;
+        }
+        else if (items[i] == MenuItem::LookToShowDim)
+            line.value = std::to_wstring(v.overlay.lookDim) + L"%";
         else if (items[i] == MenuItem::Clock)
             line.value = on_off(v.clock.enabled);
         else if (items[i] == MenuItem::Clock24)

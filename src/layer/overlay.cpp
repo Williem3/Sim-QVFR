@@ -1,7 +1,9 @@
 // The performance overlay and the session notice: measuring, placing, hotkeys and drawing them.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -257,12 +259,113 @@ void osd_measure(XrTime displayTime) {
 
 namespace {
 
+// [osd] style=compact, unless the card is the showcase's A/B table (full size).
+bool osd_compact() { return osd.placement.compact && !osd.placement.abTable; }
+
 void osd_place() {
-    const OsdPlacement& p = notice_pending() ? kNoticePlacement : osd.placement;
-    const MenuPose pose = menu_pose({p.yaw, p.pitch, p.width}, static_cast<float>(kOsdHeight) / kOsdWidth);
+    const bool notice = notice_pending(), compact = !notice && osd_compact();
+    const OsdPlacement& p = notice ? kNoticePlacement : osd.placement;
+    const int w = compact ? kOsdCompactWidth : kOsdWidth, h = compact ? kOsdCompactHeight : kOsdHeight;
+    const MenuPose pose = menu_pose({p.yaw, p.pitch, p.width}, static_cast<float>(h) / w);
     osd.layer.pose.position = {pose.position[0], pose.position[1], pose.position[2]};
     osd.layer.pose.orientation = {pose.orientation[0], pose.orientation[1], pose.orientation[2], pose.orientation[3]};
-    osd.layer.size = {pose.width, pose.height};
+    // The compact card at the full card's pixels per degree: its share of the full card's width.
+    const float scale = static_cast<float>(w) / kOsdWidth;
+    osd.layer.size = {pose.width * scale, pose.height * scale};
+    osd.layer.subImage.imageRect = {{0, 0}, {w, h}};
+}
+
+// ---- Look to show (quad/look_to_show.h) ---------------------------------------------------------------------------
+
+// This frame's eye gaze for the cards: the latest held gaze (views.cpp pick_gaze) while it is fresh.
+struct LookNow {
+    bool on = false, gazeValid = false;
+    LookVec gaze;
+    double dim = 0;
+    int64_t nowMs = 0;
+};
+
+LookNow look_now(int64_t now) {
+    LookNow l;
+    l.on = osd.placement.lookToShow;
+    l.dim = std::clamp(osd.placement.lookDim, 0, kLookDimMax) / 100.0;
+    l.nowMs = now * 1000 / qpc_ms(1000);
+    const int64_t at = osd.lookGazeQpc.load(std::memory_order_acquire);
+    l.gazeValid = at != 0 && now - at < qpc_ms(kLookGazeLostMs);
+    l.gaze = {osd.lookGazeX.load(std::memory_order_relaxed), osd.lookGazeY.load(std::memory_order_relaxed),
+              osd.lookGazeZ.load(std::memory_order_relaxed)};
+    if (l.on && !osd.lookPathLogged) {
+        osd.lookPathLogged = true;
+        logf("look to show: on (%d%% when not looked at); fades %s; the cards are head-locked, so without an eye gaze "
+             "sample for %lld ms they stay fully visible",
+             osd.placement.lookDim,
+             osd.colorScaleBias ? "as the layers' colour scale (XR_KHR_composition_layer_color_scale_bias)"
+                                : "re-uploaded in steps (no XR_KHR_composition_layer_color_scale_bias on the instance)",
+             static_cast<long long>(kLookGazeLostMs));
+    }
+    return l;
+}
+
+// A card's opacity this frame: 1 with look to show off.
+double card_opacity(CardLook& look, const XrCompositionLayerQuad& layer, int yaw, int pitch, const LookNow& l) {
+    if (!l.on) {
+        look.state = {};
+        return 1;
+    }
+    LookInput in;
+    in.nowMs = l.nowMs;
+    in.menuOpen = menu.visible;
+    in.gazeValid = l.gazeValid;
+    in.offDeg = l.gazeValid ? look_off_card_deg({static_cast<double>(yaw), static_cast<double>(pitch), layer.size.width,
+                                                  layer.size.height, kMenuDistance},
+                                                 l.gaze)
+                            : 180;
+    in.dim = l.dim;
+    return look_step(look.state, in);
+}
+
+// Keeps a card's swapchain at its opacity: the drawing `look.full` uploaded as it is at full opacity, a fade's level
+// made on a worker from it (look_fade_pixels) and uploaded when ready; with the runtime's colour scale the pixels stay
+// full and the scale is chained to `layer`. False: the card is fully transparent this frame (not submitted).
+template <class Upload>
+bool card_look_frame(CardLook& look, XrCompositionLayerQuad& layer, double opacity, const LookNow& l, Upload upload) {
+    const bool scale = l.on && osd.colorScaleBias;
+    const double level = !l.on ? 1.0 : scale ? (opacity > 0 ? 1.0 : 0.0) : look_upload_level(opacity, l.dim);
+    if (look.fading.valid() && look.fading.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        const std::vector<uint32_t> pixels = look.fading.get();
+        if (look.fadingGen == look.fullGen) {  // not a drawing since replaced
+            upload(pixels);  // a failed upload is dropped, as a drawing's (the next step tries again)
+            look.uploadedLevel = look.fadingLevel;
+            look.uploadedGen = look.fadingGen;
+        }
+    }
+    if (!look.fading.valid() && look.full && level > 0 &&
+        (look.uploadedGen != look.fullGen || look.uploadedLevel != level)) {
+        if (level >= 1) {
+            upload(*look.full);
+            look.uploadedLevel = 1;
+            look.uploadedGen = look.fullGen;
+        } else {
+            look.fadingLevel = level;
+            look.fadingGen = look.fullGen;
+            look.fading = std::async(std::launch::async, [full = look.full, level] { return look_fade_pixels(*full, level); });
+        }
+    }
+    if (scale && opacity < 1) {
+        look.scaleBias.colorScale = {static_cast<float>(opacity), static_cast<float>(opacity), static_cast<float>(opacity),
+                                     static_cast<float>(opacity)};  // premultiplied: alpha with the colours
+        look.scaleBias.colorBias = {0, 0, 0, 0};
+        layer.next = &look.scaleBias;
+    } else {
+        layer.next = nullptr;
+    }
+    return level > 0;
+}
+
+void card_look_reset(CardLook& look) {
+    if (look.fading.valid())
+        look.fading.wait();
+    look = {};
 }
 
 }  // namespace
@@ -298,6 +401,18 @@ void osd_placement_changed(const OsdPlacement& placement, const CheekySettings& 
     } else if (!tableNow && tableBefore) {
         log_line("showcase: A/B table off");
     }
+    if (osd.read && (placement.compact != osd.placement.compact || tableNow != tableBefore)) {
+        // The other card's size: nothing shows until it is drawn (the swapchain still holds the other one).
+        osd.uploaded = false;
+        osd.nextDraw = 0;
+        osd.look.full.reset();
+        ++osd.look.fullGen;
+    }
+    if ((osd.read || placement.compact || placement.lookToShow) &&
+        (!osd.read || placement.compact != osd.placement.compact || placement.lookToShow != osd.placement.lookToShow ||
+         placement.lookDim != osd.placement.lookDim))
+        logf("performance overlay: style %s; look to show %s, %d%% when not looked at", placement.compact ? "compact" : "full",
+             placement.lookToShow ? "on" : "off", placement.lookDim);
     osd.placement = placement;
     osd.read = true;
     osd_place();
@@ -402,9 +517,11 @@ bool osd_resources(XrSession session) {
         r = next.CreateSwapchain(session, &chainInfo, &osd.chain);
     if (XR_SUCCEEDED(r))
         r = swapchain_textures(graphics, next.EnumerateSwapchainImages, osd.chain, osd.images);
-    if (XR_SUCCEEDED(r) && !osd.images.empty())
+    if (XR_SUCCEEDED(r) && !osd.images.empty()) {
         osd.upload = make_panel_upload(graphics, kOsdWidth, kOsdHeight);
-    if (XR_FAILED(r) || osd.images.empty() || !osd.upload) {
+        osd.compactUpload = make_panel_upload(graphics, kOsdCompactWidth, kOsdCompactHeight);
+    }
+    if (XR_FAILED(r) || osd.images.empty() || !osd.upload || !osd.compactUpload) {
         logf("performance overlay: card setup failed (%d, %s)", r, graphics.name());
         osd.failed = true;
         return false;
@@ -414,8 +531,7 @@ bool osd_resources(XrSession session) {
     l.space = osd.view;
     l.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
     l.subImage.swapchain = osd.chain;
-    l.subImage.imageRect = {{0, 0}, {kOsdWidth, kOsdHeight}};
-    osd_place();
+    osd_place();  // with the image's rect: the full card's, or the compact card's corner of it
     if (experiment.views4 && graphics.d3d12)  // the GPU frame timer reads D3D12 timestamps (D3D11: no GPU times)
         gpu_frame_timer_start(graphics.d3d12, graphics.queue);
     // VRAM: this process's use of the adapter's local memory against the budget Windows gives it.
@@ -578,6 +694,7 @@ const XrCompositionLayerBaseHeader* notice_frame(XrSession session, int64_t now)
     if (now >= notice.until || !osd_resources(session)) {
         notice = {};
         osd.uploaded = false;  // the card holds the notice's pixels
+        osd.look.uploadedLevel = -1;  // (look to show: uploaded again)
         osd.nextDraw = 0;
         osd_place();
         log_line("notice: hidden");
@@ -637,6 +754,14 @@ const XrCompositionLayerBaseHeader* osd_frame(XrSession session, int64_t now) {
             osd.drawing = std::async(std::launch::async, [heading, lines = ab_lines(s, q, showcase.pixels)] {
                 return draw_ab_panel(heading, lines);
             });
+        } else if (osd_compact()) {  // one slim row from the full card's tiles
+            SYSTEMTIME local{};
+            GetLocalTime(&local);
+            osd.drawing = std::async(std::launch::async, [in = std::move(in), summary = osd.shown,
+                                                          clock = osd_clock(local.wHour, local.wMinute,
+                                                                            clockCard.placement.hour24)] {
+                return draw_osd_compact_panel(osd_compact_tiles(osd_tiles(in, summary)), clock);
+            });
         } else {
             SYSTEMTIME local{};
             GetLocalTime(&local);  // the card's clock (redrawn every kOsdDrawMs: the minute turns over in time)
@@ -649,30 +774,52 @@ const XrCompositionLayerBaseHeader* osd_frame(XrSession session, int64_t now) {
         }
     }
     if (osd.drawing.valid() && osd.drawing.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-        const std::vector<uint32_t> pixels = osd.drawing.get();
+        std::vector<uint32_t> pixels = osd.drawing.get();
+        // Kept at full opacity for the uploads below (look to show's fades); one of the other style's (switched while
+        // it was drawn) is dropped.
+        const size_t size = osd_compact() ? static_cast<size_t>(kOsdCompactWidth) * kOsdCompactHeight
+                                          : static_cast<size_t>(kOsdWidth) * kOsdHeight;
+        if (pixels.size() == size) {
+            osd.look.full = std::make_shared<const std::vector<uint32_t>>(std::move(pixels));
+            ++osd.look.fullGen;
+        } else {
+            osd.nextDraw = 0;
+        }
+    }
+    const LookNow look = look_now(now);
+    const double opacity = card_opacity(osd.look, osd.layer, osd.placement.yaw, osd.placement.pitch, look);
+    const bool shown = card_look_frame(osd.look, osd.layer, opacity, look, [](const std::vector<uint32_t>& pixels) {
+        PanelUpload* up = pixels.size() == static_cast<size_t>(kOsdCompactWidth) * kOsdCompactHeight
+                              ? osd.compactUpload.get()
+                              : osd.upload.get();
         uint32_t index = 0;
         hang_watch_stage("overlay card: xrAcquireSwapchainImage");
         // A timed-out wait: the image stays acquired (not released), waited on again at the card's next upload; this
         // drawing is dropped (the next one comes kOsdDrawMs later).
+        bool ok = false;
         if (acquire_wait(osd.chain, osd.pending, kImageWaitNs, 1, index, "overlay card: xrWaitSwapchainImage") ==
             XR_SUCCESS) {
-            bool ok = index < osd.images.size() && osd.upload;
+            ok = index < osd.images.size() && up;
             hang_watch_stage("overlay card: the upload");
-            ok = ok && osd.upload->upload(osd.images[index], pixels);
+            ok = ok && up->upload(osd.images[index], pixels);
             hang_watch_stage("overlay card: xrReleaseSwapchainImage");
             next.ReleaseSwapchainImage(osd.chain, nullptr);
             osd.uploaded = osd.uploaded || ok;
         }
         hang_watch_stage("overlay card: done");
-    }
-    return osd.uploaded ? reinterpret_cast<const XrCompositionLayerBaseHeader*>(&osd.layer) : nullptr;
+        return ok;
+    });
+    return osd.uploaded && shown ? reinterpret_cast<const XrCompositionLayerBaseHeader*>(&osd.layer) : nullptr;
 }
 
 void osd_shutdown() {
     if (osd.drawing.valid())
         osd.drawing.wait();
     osd.drawing = {};
+    card_look_reset(osd.look);
+    osd.lookPathLogged = false;
     osd.upload.reset();
+    osd.compactUpload.reset();
     if (osd.chain)
         next.DestroySwapchain(osd.chain);
     if (osd.view)
@@ -797,33 +944,41 @@ const XrCompositionLayerBaseHeader* clock_frame(XrSession session) {
         clockCard.drawing = std::async(std::launch::async, [time = std::move(time)] { return draw_clock_panel(time); });
     }
     if (clockCard.drawing.valid() && clockCard.drawing.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-        const std::vector<uint32_t> pixels = clockCard.drawing.get();
+        // Kept at full opacity for the uploads below (look to show's fades).
+        clockCard.look.full = std::make_shared<const std::vector<uint32_t>>(clockCard.drawing.get());
+        ++clockCard.look.fullGen;
+    }
+    const LookNow look = look_now(qpc_now());
+    const double opacity =
+        card_opacity(clockCard.look, clockCard.layer, clockCard.placement.yaw, clockCard.placement.pitch, look);
+    const bool shown = card_look_frame(clockCard.look, clockCard.layer, opacity, look, [](const std::vector<uint32_t>& pixels) {
         uint32_t index = 0;
         hang_watch_stage("clock card: xrAcquireSwapchainImage");
         // A timed-out wait: the image stays acquired, waited on again at the next upload; this drawing is dropped and
         // drawn again at the next frame.
+        bool ok = false;
         if (acquire_wait(clockCard.chain, clockCard.pending, kImageWaitNs, 1, index, "clock card: xrWaitSwapchainImage") ==
             XR_SUCCESS) {
-            bool ok = index < clockCard.images.size() && clockCard.upload;
+            ok = index < clockCard.images.size() && clockCard.upload;
             hang_watch_stage("clock card: the upload");
             ok = ok && clockCard.upload->upload(clockCard.images[index], pixels);
             hang_watch_stage("clock card: xrReleaseSwapchainImage");
             next.ReleaseSwapchainImage(clockCard.chain, nullptr);
             clockCard.uploaded = clockCard.uploaded || ok;
-            if (!ok)
-                clockCard.shown.clear();
-        } else {
-            clockCard.shown.clear();
         }
+        if (!ok)
+            clockCard.shown.clear();
         hang_watch_stage("clock card: done");
-    }
-    return clockCard.uploaded ? reinterpret_cast<const XrCompositionLayerBaseHeader*>(&clockCard.layer) : nullptr;
+        return ok;
+    });
+    return clockCard.uploaded && shown ? reinterpret_cast<const XrCompositionLayerBaseHeader*>(&clockCard.layer) : nullptr;
 }
 
 void clock_shutdown() {
     if (clockCard.drawing.valid())
         clockCard.drawing.wait();
     clockCard.drawing = {};
+    card_look_reset(clockCard.look);
     clockCard.upload.reset();
     if (clockCard.chain)
         next.DestroySwapchain(clockCard.chain);
