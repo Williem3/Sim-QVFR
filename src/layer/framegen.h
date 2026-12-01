@@ -49,7 +49,7 @@ enum class FramegenBlock {
     None,
     Off,              // [experiment] framegen=0
     BaselineRun,      // a baseline or log-only run: the game's frame pacing left as it is
-    NotLmu,           // phase 1 is Le Mans Ultimate's only
+    NoVectors,        // the game's mod delivers no motion vectors (adapter.h framegen_caps)
     NotComposited,    // not QVFR on the layer-composited path (views4, D3D11 composition, separate views)
     NativeQuad,       // native quad views: the runtime composes the four views itself
     Turbo,            // [cpu] turbo: its own wait on a worker and this pacing can't share the frame loop
@@ -64,7 +64,7 @@ enum class FramegenBlock {
 struct FramegenGuards {
     bool wanted = false;
     bool cpuSettings = false;
-    bool lmu = false;
+    bool vectors = false;  // the game's mod delivers motion vectors (adapter.h FramegenCaps::vectors)
     bool composited = false;
     bool nativeQuad = false;
     bool turbo = false;
@@ -81,8 +81,8 @@ inline FramegenBlock framegen_block(const FramegenGuards& g) {
         return FramegenBlock::Off;
     if (!g.cpuSettings)
         return FramegenBlock::BaselineRun;
-    if (!g.lmu)
-        return FramegenBlock::NotLmu;
+    if (!g.vectors)
+        return FramegenBlock::NoVectors;
     if (!g.composited)
         return FramegenBlock::NotComposited;
     if (g.nativeQuad)
@@ -110,7 +110,7 @@ inline const char* framegen_log_line(FramegenBlock b) {
                                      "with its last frame)";
     case FramegenBlock::Off: return "framegen: off";
     case FramegenBlock::BaselineRun: return "framegen: off (a baseline or log-only run)";
-    case FramegenBlock::NotLmu: return "framegen: off (Le Mans Ultimate only for now)";
+    case FramegenBlock::NoVectors: return "framegen: off (this game's mod delivers no motion vectors yet)";
     case FramegenBlock::NotComposited: return "framegen: off (not QVFR composed by the layer)";
     case FramegenBlock::NativeQuad: return "framegen: off (native quad views: the runtime composes the views)";
     case FramegenBlock::Turbo: return "framegen: off (turbo mode is on)";

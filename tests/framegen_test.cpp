@@ -187,8 +187,8 @@ int SIM_QVFR_TEST_MAIN() {
         g.wanted = true;
         check(framegen_block(g) == FramegenBlock::BaselineRun, "off in a baseline run");
         g.cpuSettings = true;
-        check(framegen_block(g) == FramegenBlock::NotLmu, "off in a game other than LMU");
-        g.lmu = true;
+        check(framegen_block(g) == FramegenBlock::NoVectors, "off in a game whose mod delivers no vectors");
+        g.vectors = true;
         check(framegen_block(g) == FramegenBlock::NotComposited, "off without the layer's composition");
         g.composited = true;
         g.nativeQuad = g.turbo = g.frameGeneration = g.vectorXr = g.chained = g.otherThread = g.failed = true;
