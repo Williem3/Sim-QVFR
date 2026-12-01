@@ -31,7 +31,6 @@
 #include "../../log.h"
 #include "../../probe/d3d11_capture.h"
 #include "../../engine/dlss_views.h"
-#include "../../engine/hook_threads.h"
 #include "car_motion.h"
 #include "corridor_shader.h"
 #include "dlss_inputs.h"

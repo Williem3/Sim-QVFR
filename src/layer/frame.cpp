@@ -134,8 +134,6 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* frameInfo) {
             }
     const XrFrameEndInfo* adjusted = game->adjust_frame_end(info, next.EnumerateSwapchainImages);
     hang_watch_stage("the runtime's xrEndFrame");
-    if (XrResult pr = XR_SUCCESS; framegen_presenter_end(session, adjusted, pr))  // adaptive fill's spike
-        return pr;
     const XrResult result = next.EndFrame(session, adjusted);
     hang_watch_stage("after xrEndFrame");
     return result;

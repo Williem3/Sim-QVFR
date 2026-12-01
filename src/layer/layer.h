@@ -235,13 +235,6 @@ int v4d3d11_out_index(ID3D11Texture2D* image);
 // [experiment] framegen_mode, framegen_motion_limit, framegen_suppression, framegen_debug (layer/framegen_warp.h), read
 // at launch (config.cpp).
 void framegen_configure(const wchar_t* ini);
-// Adaptive fill's spike (layer/framegen_presenter.h, [experiment] framegen_presenter=1): the game's xrWaitFrame,
-// xrBeginFrame and xrEndFrame when it runs (true: handled, `result` the game's), and its stop before xrEndSession and at
-// xrDestroySession.
-bool framegen_presenter_wait(XrSession session, XrFrameState* state, XrResult& result);
-bool framegen_presenter_begin();
-bool framegen_presenter_end(XrSession session, const XrFrameEndInfo* info, XrResult& result);
-void framegen_presenter_stop();
 // The performance overlay's frame generation figures since its last call (layer/overlay.cpp): the real frames and the
 // generated ones the runtime took, per second over that window (measured: a missed slot shows as fewer), the copy and
 // warp's GPU time per generated frame (ms, -1 unknown), the headset's refresh period (ms, from the slots' display
