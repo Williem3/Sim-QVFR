@@ -316,6 +316,8 @@ try {
     if (Test-Path -LiteralPath $lmuMod) { $upscalerBytes = $layerBytes + [IO.File]::ReadAllBytes($lmuMod) }
     $accMod = Join-Path $stage 'mods\acc\sim-qvfr-acc.dll'  # (ACC's DLSS views moved with it too)
     if (Test-Path -LiteralPath $accMod) { $upscalerBytes = $upscalerBytes + [IO.File]::ReadAllBytes($accMod) }
+    $scsMod = Join-Path $stage 'mods\scs\sim-qvfr-scs.dll'  # (the SCS games' DLSS in their own chain, too)
+    if (Test-Path -LiteralPath $scsMod) { $upscalerBytes = $upscalerBytes + [IO.File]::ReadAllBytes($scsMod) }
     $hasNgx = [Text.Encoding]::ASCII.GetString($upscalerBytes).Contains('NVSDK_NGX_D3D11_Init')
     # No local analysis tool in a release: the layer has none of their log text, and the launcher removes what older
     # versions left in the logs folder (leftovers.h; compiled out in a build with the tools).

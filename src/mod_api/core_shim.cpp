@@ -415,6 +415,12 @@ bool mvr_probe_install(const wchar_t* ini, bool attachTwins, bool nameShaders) {
     return SQVFR_CALL(multi_view_shaders_install, 0, ini, attachTwins ? 1 : 0, nameShaders ? 1 : 0) != 0;
 }
 void mvr_probe_device(ID3D11Device* device) { SQVFR_DO(multi_view_shaders_device, device); }
+// The shader observer (the SCS games' DLSS probe: development builds, log only) isn't part of the host's service: a
+// game mod's probe goes without the shaders' reflection, and says so.
+void mvr_probe_shader_observer(MvrShaderObserver observer) {
+    if (observer)
+        simqvfr::log_line("multi-view shaders: no shader observer in a game mod (the probe goes without the shaders' reflection)");
+}
 void mvr_probe_position_twins(bool on) { SQVFR_DO(multi_view_shaders_option, SQVFR_MVS_POSITION_TWINS, on ? 1 : 0); }
 void mvr_probe_own_pixel_loads(bool on) { SQVFR_DO(multi_view_shaders_option, SQVFR_MVS_OWN_PIXEL_LOADS, on ? 1 : 0); }
 void mvr_probe_tint_rows(bool on) { SQVFR_DO(multi_view_shaders_option, SQVFR_MVS_TINT_ROWS, on ? 1 : 0); }

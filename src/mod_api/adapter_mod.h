@@ -226,6 +226,8 @@ public:
             return &adapterQvfr_;
         if (is(SQVFR_MOD_EXT_FOCUS_VIEWS, SQVFR_MOD_EXT_FOCUS_VIEWS_VERSION))
             return &focusViews_;
+        if (is(SQVFR_MOD_EXT_DLSS_CHAIN, SQVFR_MOD_EXT_DLSS_CHAIN_VERSION))
+            return &dlssChain_;
         return nullptr;
     }
 
@@ -299,6 +301,15 @@ private:
                 r[i] = {{rects[i][0], rects[i][1]}, {rects[i][2], rects[i][3]}};
             return game(s).qvfr_views_atlas_rects(e, r, *reinterpret_cast<float(*)[4][4]>(uv));
         };
+        dlssChain_ = sqvfr::sized<SqvfrModExtDlssChain>();
+        dlssChain_.self = this;
+        dlssChain_.views_located = [](void* s, const void* info, void* views, uint32_t count) {
+            game(s).views_located(static_cast<const XrViewLocateInfo*>(info), static_cast<XrView*>(views), count);
+        };
+        dlssChain_.reference_space_created = [](void* s, uint64_t space, int32_t type) {
+            game(s).reference_space_created(reinterpret_cast<XrSpace>(space), static_cast<XrReferenceSpaceType>(type));
+        };
+        dlssChain_.dlss_waiting = [](void* s) { return game(s).qvfr_dlss_waiting(); };
         adapterQvfr_ = sqvfr::sized<SqvfrModExtAdapterQvfr>();
         adapterQvfr_.self = this;
         adapterQvfr_.adapter_qvfr = [](void* s) { return to_c(game(s).adapter_qvfr()); };
@@ -350,6 +361,7 @@ private:
     SqvfrModExtUpscaler upscaler_ = {};
     SqvfrModExtAdapterQvfr adapterQvfr_ = {};
     SqvfrModExtFocusViews focusViews_ = {};
+    SqvfrModExtDlssChain dlssChain_ = {};
     std::unique_ptr<FocusImagesMod> images_;
     SqvfrFocusImages imagesTable_ = {};
 };

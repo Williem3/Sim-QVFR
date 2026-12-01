@@ -236,6 +236,7 @@ void activate(Ctl id, int option) {
     case kCorridorPreset:
     case kDlssFocusPreset:
     case kDlssEyePreset:
+    case kDlssCarMotion:
     case kNrOrder:
     case kFgMultiplier:
     case kFgScale:
@@ -420,8 +421,8 @@ void activate(Ctl id, int option) {
             changed();
         }
         return;
-    case kNightOn:
-        if (game_has(&games::GameFeatures::carLighting)) {
+    case kNightOn:  // greyed out while the optical flow takes the cars' motion (engine/flow_cars.h)
+        if (game_has(&games::GameFeatures::carLighting) && !dlss_flow_chosen(app.s.dlss)) {
             app.s.carLight.on = !app.s.carLight.on;
             changed();
         }
@@ -585,6 +586,7 @@ bool space_control(Ctl id) {
     case kFgRelease:
     case kDlssOn:
     case kDlssCarVectors:
+    case kDlssCarMotion:
     case kNrOn:
     case kNrAutoMask:
     case kNrPeriphery:

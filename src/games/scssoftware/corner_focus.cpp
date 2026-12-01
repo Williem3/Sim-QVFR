@@ -545,6 +545,8 @@ void own_pixel_loads() {
 
 // A draw whose shader focus_draw swapped for its instanced twin: drawn here with twice its instances, in the game's place.
 bool on_draw_replace(ID3D11DeviceContext*, ch::Entry entry, const ch::DrawCall& d) {
+    if (g.dlssSkip)  // Sim-QVFR's own DLSS took the game's SMAA or TAA draw's place (corner_dlss.cpp): not drawn
+        return true;
     if (!g.instancedDraw)
         return false;
     g.instancedDraw = false;

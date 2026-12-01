@@ -5,6 +5,7 @@
 #include <cmath>
 
 #include "../../log.h"
+#include "dlss_chain.h"
 
 namespace scs {
 namespace detail {
@@ -87,9 +88,22 @@ float beta_x() { return g.focusPercent / 100.0f; }
 float beta_y() { return (g.focusPercentY > 0 ? g.focusPercentY : g.focusPercent) / 100.0f; }
 
 // The focus region's shares of a full-size target: the box at the focus view's density, in whole texels.
-float focus_fx() { return std::max(1.0f, std::round(beta_x() * g.density * g.eyeW)) / static_cast<float>(g.eyeW); }
+float focus_fx_full() { return std::max(1.0f, std::round(beta_x() * g.density * g.eyeW)) / static_cast<float>(g.eyeW); }
 
-float focus_fy() { return std::max(1.0f, std::round(beta_y() * g.density * g.eyeH)) / static_cast<float>(g.eyeH); }
+float focus_fy_full() { return std::max(1.0f, std::round(beta_y() * g.density * g.eyeH)) / static_cast<float>(g.eyeH); }
+
+// As drawn now: smaller under DLSS super resolution until the eye's chain upscales it (g.focusDrawScale).
+float focus_fx() {
+    if (g.focusDrawScale >= 1)
+        return focus_fx_full();
+    return dlss_chain::focus_side_px(beta_x() * g.density, g.eyeW, g.focusDrawScale) / static_cast<float>(g.eyeW);
+}
+
+float focus_fy() {
+    if (g.focusDrawScale >= 1)
+        return focus_fy_full();
+    return dlss_chain::focus_side_px(beta_y() * g.density, g.eyeH, g.focusDrawScale) / static_cast<float>(g.eyeH);
+}
 
 // A twin holds the focus region at its origin and a little of the eye's picture around it, no more: 4% past the region
 // on each axis, in multiples of 8 texels at full size so the half- and eighth-size textures' twins keep the same share.
@@ -100,17 +114,17 @@ unsigned twin_full(unsigned eye, float focus) {
 }
 
 unsigned twin_w(unsigned w) {
-    return std::max(1u, static_cast<unsigned>(std::lround(static_cast<double>(twin_full(g.eyeW, focus_fx())) * w / g.eyeW)));
+    return std::max(1u, static_cast<unsigned>(std::lround(static_cast<double>(twin_full(g.eyeW, focus_fx_full())) * w / g.eyeW)));
 }
 
 unsigned twin_h(unsigned h) {
-    return std::max(1u, static_cast<unsigned>(std::lround(static_cast<double>(twin_full(g.eyeH, focus_fy())) * h / g.eyeH)));
+    return std::max(1u, static_cast<unsigned>(std::lround(static_cast<double>(twin_full(g.eyeH, focus_fy_full())) * h / g.eyeH)));
 }
 
 // The focus region's share of a twin (what focus_fx is of a texture of the game's).
-float twin_fx() { return focus_fx() * g.eyeW / twin_full(g.eyeW, focus_fx()); }
+float twin_fx() { return focus_fx() * g.eyeW / twin_full(g.eyeW, focus_fx_full()); }
 
-float twin_fy() { return focus_fy() * g.eyeH / twin_full(g.eyeH, focus_fy()); }
+float twin_fy() { return focus_fy() * g.eyeH / twin_full(g.eyeH, focus_fy_full()); }
 
 // The focus view's rectangle in a w x h texture of the eye's shape.
 D3D11_RECT focus_rect_in(unsigned w, unsigned h) {

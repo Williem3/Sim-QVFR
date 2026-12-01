@@ -24,6 +24,7 @@
 #include "dlss_views_shaders.h"
 #include "fsr_upscale.h"
 #include "ngx_dlss.h"
+#include "nvof_flow.h"
 #include "nr_math.h"
 #include "nr_views.h"
 
@@ -89,6 +90,17 @@ struct Slot {  // a view: eye 0, eye 1, focus 0, focus 1; focus 0 and 1 over a b
     DXGI_FORMAT hlFormat = DXGI_FORMAT_UNKNOWN;
     ID3D11Texture2D* hlFor = nullptr;  // the output hlOutputSrv views (raw, compared only)
     bool hlRefused = false;
+    // The lights' glow (DlssRun::lightGlow, glowTrailCycle; ensure_glow_study): the view as drawn (w x h), the
+    // knee's input (w x h) and output (ow x oh), the mask (w x h, R8) and the car coverage, now and the frame before.
+    ComPtr<ID3D11Texture2D> gtDrawn, gtKneeIn, gtKneeOut, gtMask, gtCover[2];
+    ComPtr<ID3D11ShaderResourceView> gtDrawnSrv, gtOutputSrv, gtKneeOutSrv, gtMaskSrv, gtCoverSrv[2];
+    ComPtr<ID3D11RenderTargetView> gtKneeInRtv, gtKneeOutRtv, gtMaskRtv, gtCoverRtv[2];
+    unsigned gtSize[4] = {};
+    DXGI_FORMAT gtFormat = DXGI_FORMAT_UNKNOWN;
+    ID3D11Texture2D* gtFor = nullptr;
+    bool gtRefused = false;
+    int gtCoverAt = 0;  // the coverage written last
+    unsigned long long gtCoverFrame = 0;
     unsigned long long runs = 0;  // frames this view went through DLAA at this size
     // A live size change waiting to settle (ensure): the size asked and since when (GetTickCount64), and whether this
     // frame's view was left as drawn for it (not a failure).
@@ -106,6 +118,10 @@ constexpr unsigned long long kResizeSettleMs = 500;
 // the other eye's passes don't reset it): one without them is left as drawn.
 constexpr unsigned kMatricesMissingLimit = 180;
 
+// The glow trail's study: the words of a view's measure (kTrailMeasureShader), the meter's staging copies.
+constexpr int kGtWords = 8;
+constexpr int kGtMeterReads = 4;
+
 struct State {
     DlssRun cfg;
     bool off = false;  // gave up for the session (the log says why)
@@ -114,6 +130,7 @@ struct State {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> vectorsMs, vectorsSs, check, stretch, bandOutside;
+    ComPtr<ID3D11PixelShader> checkVec;  // the gate over vectors the game's side gave (DlssPass::vectorsScene)
     // Views evaluated at a lowered exposure (the lights' glow) since the last line, and since the module started.
     unsigned long long glowViews = 0, glowViewsTotal = 0;
     bool glowFsrSaid = false;  // the glow asked for while FSR runs the views (not under FSR), said once
@@ -122,6 +139,43 @@ struct State {
     ComPtr<ID3D11PixelShader> highlights;
     bool highlightsRefused = false;
     unsigned long long brightViews = 0, brightViewsTotal = 0;
+    // The glow trail's study (glow_study_ready): its shaders (made at first use), the measure's sums (four words per
+    // view), read back through three staging copies a window (90 frames) apart; per step the session's totals.
+    ComPtr<ID3D11PixelShader> knee, trailMaskMs, trailMaskSs, trailMeasure, sceneMeter;
+    bool gtShadersTried = false, gtShadersOk = false;
+    ComPtr<ID3D11Buffer> gtSums, gtSumsRead[3];
+    ComPtr<ID3D11UnorderedAccessView> gtSumsUav;
+    int gtReadStep[3] = {-1, -1, -1};  // the step each staging copy's window ran
+    bool gtReadPending[3] = {};
+    unsigned long long gtReadViews[3] = {};  // the views measured in each copy's window
+    unsigned gtWindow = 0;
+    int gtLastStep = -1;
+    unsigned long long gtStepTexels[5] = {}, gtStepError[5] = {}, gtStepOff[5] = {}, gtStepViews[5] = {};
+    unsigned long long gtWindowViews = 0;  // views measured in the current window
+    int gtWindowStep = -1;                 // the step its frames ran
+    // The cycle's frames counted (those a view went through the study: on track) and whether this one did.
+    unsigned long long gtStudyFrames = 0;
+    bool gtFrameRan = false;
+    // The meter (kSceneMeterShader): the eyes' mean log2 luminance as drawn, read back three frames on, smoothed.
+    ComPtr<ID3D11Buffer> gtMeter, gtMeterRead[kGtMeterReads];
+    ComPtr<ID3D11UnorderedAccessView> gtMeterUav;
+    bool gtMeterPending[kGtMeterReads] = {};
+    unsigned gtMeterAt = 0;
+    bool gtMeterHave = false;
+    double gtLogMean = 0;
+    // The current window's frames: their brightness, DLSS exposure and knee (log2 sums); each copy's; per step.
+    double gtWindowLogMean = 0, gtWindowScale = 0, gtWindowKnee = 0;
+    unsigned long long gtWindowFrames = 0;
+    double gtReadLogMean[3] = {}, gtReadScale[3] = {}, gtReadKnee[3] = {};
+    // The bloom measure (the eyes' light above highlightFloor, per frame through the meter's words 2, 3): the drawn
+    // light kept after the upscaler (output / drawn) and its frame-to-frame change (over its mean), summed per window.
+    double gtWindowBloomDrawn = 0, gtWindowBloomFinal = 0, gtWindowBloomChange = 0, gtLastBloomFinal = -1;
+    unsigned long long gtWindowBloomFrames = 0;
+    double gtReadBloomKept[3] = {}, gtReadBloomChange[3] = {};
+    double gtStepBloomKept[5] = {}, gtStepBloomChange[5] = {};
+    unsigned long long gtStepBloomWindows[5] = {};
+    unsigned long long gtStepCar[5] = {}, gtStepCarError[5] = {}, gtStepWindows[5] = {};
+    double gtStepLogMean[5] = {};
     // The vectors with our single-sample depth copy beside multisample object slots; the copy's and the measurement's.
     ComPtr<ID3D11PixelShader> vectorsCopyMs, depthCopyMs, depthCopySs, measureMs, measureSs, keepFarMs, keepFarSs;
     ComPtr<ID3D11Buffer> constants;
@@ -276,6 +330,8 @@ bool initialize(ID3D11DeviceContext* context) {
     const auto psMs = compile(kVectorsShader, "ps", "ps_5_0", ms);
     const auto psSs = compile(kVectorsShader, "ps", "ps_5_0", nullptr);
     const auto check = compile(kCheckShader, "ps", "ps_5_0", nullptr);
+    const D3D_SHADER_MACRO vec[] = {{"VEC", "1"}, {nullptr, nullptr}};
+    const auto checkVec = compile(kCheckShader, "ps", "ps_5_0", vec);
     const auto stretch = compile(kStretchShader, "ps", "ps_5_0", nullptr);
     const auto bandOutside = compile(kBandOutsideShader, "ps", "ps_5_0", nullptr);
     if (d.cfg.lightGlow == kLightGlowBrightLights)
@@ -283,9 +339,10 @@ bool initialize(ID3D11DeviceContext* context) {
             "its own; floor %.2f, ratio %.2f, strength %.2f)",
             d.cfg.highlightFloor, d.cfg.highlightRatio, d.cfg.highlightStrength);
     else
-        say("the lights' glow: %d%% (DLSS's exposure x%.4f; low x%.4f, high x%.4f)", d.cfg.lightGlow,
-            dlss_light_glow_scale(d.cfg.lightGlow, d.cfg.glowScaleLow, d.cfg.glowScaleHigh), d.cfg.glowScaleLow,
-            d.cfg.glowScaleHigh);
+        say("the lights' glow: %d%% (at night DLSS's exposure x%.4f and the knee; low x%.4f, high x%.4f; night at a "
+            "brightness of %.4f or less, none from %.4f; the knee %.2f or %.0f times the brightness)",
+            d.cfg.lightGlow, dlss_light_glow_scale(d.cfg.lightGlow, d.cfg.glowScaleLow, d.cfg.glowScaleHigh),
+            d.cfg.glowScaleLow, d.cfg.glowScaleHigh, d.cfg.adaptNight, d.cfg.adaptDay, d.cfg.kneeLevel, d.cfg.kneeRelative);
     const D3D_SHADER_MACRO bothMs[] = {{"MS", "1"}, {"DEPTH_MS", "1"}, {nullptr, nullptr}};
     const auto psBoth = compile(kVectorsShader, "ps", "ps_5_0", bothMs);
     const auto copyMs = compile(kDepthCopyShader, "ps", "ps_5_0", ms);
@@ -299,7 +356,7 @@ bool initialize(ID3D11DeviceContext* context) {
     };
     if (!made(psMs, d.vectorsCopyMs) || !made(copyMs, d.depthCopyMs) || !made(copySs, d.depthCopySs) ||
         !made(measureMs, d.measureMs) || !made(measureSs, d.measureSs) || !made(keepFarMs, d.keepFarMs) ||
-        !made(keepFarSs, d.keepFarSs) || !made(bandOutside, d.bandOutside)) {
+        !made(keepFarSs, d.keepFarSs) || !made(bandOutside, d.bandOutside) || !made(checkVec, d.checkVec)) {
         give_up("its shaders couldn't be made");
         return false;
     }
@@ -559,11 +616,11 @@ bool ensure(ID3D11DeviceContext* context, Slot& s, int index, unsigned w, unsign
     for (int i = 0; i < 2 && ok && d.cfg.gate; ++i)
         ok = make(s.colour[i], w, h, format, D3D11_BIND_SHADER_RESOURCE) &&
              SUCCEEDED(d.device->CreateShaderResourceView(s.colour[i].Get(), nullptr, &s.colourSrv[i]));
-    if (ok && d.cfg.gate)  // the gate's depth test: the frame before's depth
+    if (ok && (d.cfg.gate || flow::wanted()))  // the gate's and the flow's depth test: the frame before's depth
         ok = make(s.depthBefore, w, h, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE) &&
              SUCCEEDED(d.device->CreateShaderResourceView(s.depthBefore.Get(), nullptr, &s.depthBeforeSrv));
     if (ok && !amd)
-        s.feature = ngx::create(context, w, h, ow, oh, inverted, preset, result);
+        s.feature = ngx::create(context, w, h, ow, oh, inverted, preset, result, !d.cfg.ldrInput);
     QueryPerformanceCounter(&t1);
     QueryPerformanceFrequency(&freq);
     if (amd ? ok : s.feature != nullptr)  // what a live change's stutter is made of: each view's feature made again
@@ -573,7 +630,7 @@ bool ensure(ID3D11DeviceContext* context, Slot& s, int index, unsigned w, unsign
     int madeWith = preset;  // the preset the feature was made with
     if (!amd && !s.feature && ok && preset != 0) {  // a DLL without that preset: NGX's default for the mode instead
         unsigned again = 0;
-        s.feature = ngx::create(context, w, h, ow, oh, inverted, 0, again);
+        s.feature = ngx::create(context, w, h, ow, oh, inverted, 0, again, !d.cfg.ldrInput);
         if (s.feature) {
             say("view %d: NGX refused preset %s (NGX 0x%08x): made with its default for the mode instead", index,
                 dlss::preset_name(preset), result);
@@ -722,17 +779,18 @@ void draw_triangle(ID3D11DeviceContext* context, ID3D11PixelShader* ps, unsigned
 
 // The gate: this frame against the one before, where it stood and where the vectors say it was (its depth and its
 // colour), read back and logged.
-void check_vectors(ID3D11DeviceContext* context, Slot& s, int index, bool car) {
+// `given`: the vectors are the game's side's (DlssPass::vectorsScene), read from the view's vectors texture.
+void check_vectors(ID3D11DeviceContext* context, Slot& s, int index, bool car, bool given = false) {
     ID3D11RenderTargetView* rtvs[4] = {d.checkRtv[0].Get(), d.checkRtv[1].Get(), d.checkRtv[2].Get(), d.checkRtv[3].Get()};
     context->OMSetRenderTargets(4, rtvs, nullptr);
-    ID3D11ShaderResourceView* srvs[4] = {s.colourSrv[s.colourAt].Get(), s.colourSrv[1 - s.colourAt].Get(), s.depthSrv.Get(),
-                                         s.depthBeforeSrv.Get()};
-    context->PSSetShaderResources(0, 4, srvs);
+    ID3D11ShaderResourceView* srvs[5] = {s.colourSrv[s.colourAt].Get(), s.colourSrv[1 - s.colourAt].Get(), s.depthSrv.Get(),
+                                         s.depthBeforeSrv.Get(), given ? s.vectorsSrv.Get() : nullptr};
+    context->PSSetShaderResources(0, 5, srvs);
     context->PSSetSamplers(0, 1, d.linearClamp.GetAddressOf());
-    draw_triangle(context, d.check.Get(), 64, 64);
+    draw_triangle(context, given ? d.checkVec.Get() : d.check.Get(), 64, 64);
     context->OMSetRenderTargets(0, nullptr, nullptr);
-    ID3D11ShaderResourceView* none[4] = {};
-    context->PSSetShaderResources(0, 4, none);
+    ID3D11ShaderResourceView* none[5] = {};
+    context->PSSetShaderResources(0, 5, none);
     double sum[4][4] = {};
     for (int t = 0; t < 4; ++t) {
         context->CopyResource(d.checkRead[t].Get(), d.checkTarget[t].Get());
@@ -773,7 +831,10 @@ void check_vectors(ID3D11DeviceContext* context, Slot& s, int index, bool car) {
                       "pixel off them%s",
                       n, length, depth, still, along, off, dlss::gate_verdict(still, along, off));
     }
-    if (car)
+    if (given)
+        say("gate: frame %llu view %d (%ux%u), the game's side's vectors: beyond 8 m: %s; nearer (the cab): %s", d.frame,
+            index, s.width, s.height, text[0], text[1]);
+    else if (car)
         say("gate: frame %llu view %d (%ux%u): the world: %s; the car (its box, moved with the head "
                       "alone): %s",
                       d.frame, index, s.width, s.height, text[0], text[1]);
@@ -791,7 +852,7 @@ void check_vectors(ID3D11DeviceContext* context, Slot& s, int index, bool car) {
 // as it is).
 bool keep_highlights(ID3D11DeviceContext* context, Slot& s, ID3D11Resource* resolved, DXGI_FORMAT format, unsigned x,
                      unsigned y, unsigned w, unsigned h, unsigned ow, unsigned oh) {
-    if (d.cfg.lightGlow != kLightGlowBrightLights || !s.output || d.cfg.highlightStrength <= 0)
+    if (d.cfg.lightGlow != kLightGlowBrightLights || !s.output || d.cfg.highlightStrength <= 0 || d.cfg.ldrInput)
         return false;
     if (!d.highlights && !d.highlightsRefused) {  // its first use this session
         const auto code = compile(kHighlightShader, "ps", "ps_5_0", nullptr);
@@ -859,13 +920,352 @@ bool keep_highlights(ID3D11DeviceContext* context, Slot& s, ID3D11Resource* reso
     return true;
 }
 
+// ---- The lights' glow at Low / High (DlssRun::lightGlow) and its study (glowTrailCycle) ----
+
+// What this frame's views go through: DLSS's exposure scale, the knee (method 1) or none (0), the cycle's step (-1: no
+// cycle), and whether the meter runs (Low / High: the scene's brightness decides).
+struct GlowStep {
+    double scale = 1;
+    int method = 0;
+    double knee = 1e6;
+    int step = -1;
+    bool meter = false;
+};
+constexpr const char* kGlowStepNames[2] = {"A: OFF", "B: HIGH"};
+const char* glow_step_name(int k) { return k < 0 ? "as set" : kGlowStepNames[k % 2]; }
+
+// Low / High (DlssRun::lightGlow 50 / 100): from the scene's brightness (the meter: the eyes' mean luminance as drawn,
+// lights left out, smoothed over ~2 s), DLSS's exposure lowered to the night's scale (glowScaleLow / glowScaleHigh) at
+// adaptNight or darker, not at all from adaptDay (log-linear between), with the knee at kneeLevel or kneeRelative times
+// the brightness, whichever is higher (above the scene's own surfaces: only the lights squeezed). In daylight nothing:
+// as Off. Before the meter's first reading: as Off.
+void adaptive_glow(GlowStep& g, double night) {
+    g.meter = true;
+    if (!d.gtMeterHave)
+        return;
+    const double lm = d.gtLogMean, ln = std::log2((std::max)(1e-6, d.cfg.adaptNight)),
+                 ld = std::log2((std::max)(d.cfg.adaptNight * 1.01, d.cfg.adaptDay));
+    const double t = std::clamp((lm - ln) / (ld - ln), 0.0, 1.0);  // 0 night, 1 day
+    g.knee = (std::max)(d.cfg.kneeLevel, d.cfg.kneeRelative * std::exp2(lm));
+    if (t >= 1)
+        return;  // daylight: as Off (the meter still runs)
+    g.method = 1;
+    g.scale = std::exp2((1 - t) * std::log2(std::clamp(night, 1e-4, 1.0)));
+}
+
+// The cycle (glowTrailCycle > 0, a test): its frames counted only while views go through the glow (on track), A Off
+// and B High as it ships in turn, whatever light_glow says.
+GlowStep glow_step() {
+    GlowStep g;
+    int glow = d.cfg.lightGlow;
+    if (d.cfg.glowTrailCycle > 0) {
+        g.step = static_cast<int>((d.gtStudyFrames / static_cast<unsigned long long>(d.cfg.glowTrailCycle)) % 2);
+        glow = g.step == 0 ? 0 : 100;
+        g.meter = true;  // both steps (A's brightness logged too)
+    }
+    const double night = dlss_light_glow_scale(glow, d.cfg.glowScaleLow, d.cfg.glowScaleHigh);
+    if (night != 1)
+        adaptive_glow(g, night);
+    else if (g.meter && d.gtMeterHave)
+        g.knee = (std::max)(d.cfg.kneeLevel, d.cfg.kneeRelative * std::exp2(d.gtLogMean));  // the meter's (A)
+    return g;
+}
+
+// The study's shaders, the measure's sums and the meter's, made at first use (false: they couldn't be, said once).
+bool glow_study_ready() {
+    if (d.gtShadersTried)
+        return d.gtShadersOk;
+    d.gtShadersTried = true;
+    const D3D_SHADER_MACRO ms[] = {{"MS", "1"}, {nullptr, nullptr}};
+    const auto knee = compile(kKneeShader, "ps", "ps_5_0", nullptr);
+    const auto maskMs = compile(kTrailMaskShader, "ps", "ps_5_0", ms);
+    const auto maskSs = compile(kTrailMaskShader, "ps", "ps_5_0", nullptr);
+    const auto measure = compile(kTrailMeasureShader, "ps", "ps_5_0", nullptr);
+    const auto meter = compile(kSceneMeterShader, "ps", "ps_5_0", nullptr);
+    const auto made = [&](const ComPtr<ID3DBlob>& code, ComPtr<ID3D11PixelShader>& ps) {
+        return code && SUCCEEDED(d.device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &ps));
+    };
+    bool ok = made(knee, d.knee) && made(maskMs, d.trailMaskMs) && made(maskSs, d.trailMaskSs) &&
+              made(measure, d.trailMeasure) && made(meter, d.sceneMeter);
+    const auto raw = [&](UINT bytes, ComPtr<ID3D11Buffer>& b, ComPtr<ID3D11UnorderedAccessView>& u, ComPtr<ID3D11Buffer>* read,
+                         int reads) {
+        D3D11_BUFFER_DESC bd{bytes, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0,
+                             D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0};
+        bool k = SUCCEEDED(d.device->CreateBuffer(&bd, nullptr, &b));
+        D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+        ud.Format = DXGI_FORMAT_R32_TYPELESS;
+        ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+        ud.Buffer.NumElements = bytes / 4;
+        ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+        k = k && SUCCEEDED(d.device->CreateUnorderedAccessView(b.Get(), &ud, &u));
+        D3D11_BUFFER_DESC sd{bytes, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+        for (int i = 0; i < reads; ++i)
+            k = k && SUCCEEDED(d.device->CreateBuffer(&sd, nullptr, &read[i]));
+        return k;
+    };
+    ok = ok && raw(sizeof(uint32_t) * kGtWords * 4, d.gtSums, d.gtSumsUav, d.gtSumsRead, 3) &&
+         raw(16, d.gtMeter, d.gtMeterUav, d.gtMeterRead, kGtMeterReads);
+    d.gtShadersOk = ok;
+    say(ok ? "the lights' glow: its meter and knee on%s"
+           : "the lights' glow: its meter's or knee's shaders or buffers couldn't be made%s: as Off",
+        d.cfg.glowTrailCycle > 0 ? " (the A/B cycle)" : "");
+    if (ok) {
+        ComPtr<ID3D11DeviceContext> context;
+        d.device->GetImmediateContext(&context);
+        const UINT zero[4] = {};
+        context->ClearUnorderedAccessViewUint(d.gtSumsUav.Get(), zero);
+        context->ClearUnorderedAccessViewUint(d.gtMeterUav.Get(), zero);
+    }
+    return ok;
+}
+
+// A view's study textures for this size and format (made again when they change; false: couldn't be, said once).
+bool ensure_glow_study(Slot& s, unsigned w, unsigned h, unsigned ow, unsigned oh, DXGI_FORMAT format) {
+    const unsigned size[4] = {w, h, ow, oh};
+    if (std::memcmp(size, s.gtSize, sizeof(size)) == 0 && s.gtFormat == format && s.gtFor == s.output.Get())
+        return !s.gtRefused;
+    std::memcpy(s.gtSize, size, sizeof(size));
+    s.gtFormat = format;
+    s.gtFor = s.output.Get();
+    s.gtCoverFrame = 0;
+    const UINT rs = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    bool ok = s.output && make(s.gtDrawn, w, h, format, D3D11_BIND_SHADER_RESOURCE) && make(s.gtKneeIn, w, h, format, rs) &&
+              make(s.gtKneeOut, ow, oh, format, rs) && make(s.gtMask, w, h, DXGI_FORMAT_R8_UNORM, rs) &&
+              make(s.gtCover[0], w, h, DXGI_FORMAT_R8_UNORM, rs) && make(s.gtCover[1], w, h, DXGI_FORMAT_R8_UNORM, rs);
+    const auto srv = [&](ID3D11Resource* r, ComPtr<ID3D11ShaderResourceView>& v) {
+        return SUCCEEDED(d.device->CreateShaderResourceView(r, nullptr, &v));
+    };
+    const auto rtv = [&](ID3D11Resource* r, ComPtr<ID3D11RenderTargetView>& v) {
+        return SUCCEEDED(d.device->CreateRenderTargetView(r, nullptr, &v));
+    };
+    ok = ok && srv(s.gtDrawn.Get(), s.gtDrawnSrv) && srv(s.output.Get(), s.gtOutputSrv) &&
+         srv(s.gtKneeOut.Get(), s.gtKneeOutSrv) && srv(s.gtMask.Get(), s.gtMaskSrv) &&
+         srv(s.gtCover[0].Get(), s.gtCoverSrv[0]) && srv(s.gtCover[1].Get(), s.gtCoverSrv[1]) &&
+         rtv(s.gtKneeIn.Get(), s.gtKneeInRtv) && rtv(s.gtKneeOut.Get(), s.gtKneeOutRtv) && rtv(s.gtMask.Get(), s.gtMaskRtv) &&
+         rtv(s.gtCover[0].Get(), s.gtCoverRtv[0]) && rtv(s.gtCover[1].Get(), s.gtCoverRtv[1]);
+    s.gtRefused = !ok;
+    if (!ok)
+        say("glow trail study: a view's textures (%ux%u to %ux%u, format %d) couldn't be made: as released", w, h, ow, oh,
+            static_cast<int>(format));
+    return ok;
+}
+
+// A full-view pass of the study: `ps` into `rtvs` (none: into `uav`, the measure's sums by default) from `srvs`, with
+// extra = e0..e2 and the view's top-left and size.
+void glow_pass(ID3D11DeviceContext* context, ID3D11PixelShader* ps, UINT nRtv, ID3D11RenderTargetView* const* rtvs,
+               UINT nSrv, ID3D11ShaderResourceView* const* srvs, float e0, float e1, float e2, unsigned x, unsigned y,
+               unsigned w, unsigned h, ID3D11UnorderedAccessView* uav = nullptr,
+               ID3D11UnorderedAccessView* uav2 = nullptr) {
+    Constants c{};
+    c.js[2] = static_cast<float>(w);
+    c.js[3] = static_cast<float>(h);
+    c.origin[0] = static_cast<float>(x);
+    c.origin[1] = static_cast<float>(y);
+    c.extra[0] = e0, c.extra[1] = e1, c.extra[2] = e2;
+    context->UpdateSubresource(d.constants.Get(), 0, nullptr, &c, 0, 0);
+    context->RSSetState(nullptr);
+    context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+    context->OMSetDepthStencilState(nullptr, 0);
+    context->GSSetShader(nullptr, nullptr, 0);
+    context->HSSetShader(nullptr, nullptr, 0);
+    context->DSSetShader(nullptr, nullptr, 0);
+    if (nRtv) {
+        context->OMSetRenderTargets(nRtv, rtvs, nullptr);
+    } else {
+        ID3D11UnorderedAccessView* u[2] = {uav ? uav : d.gtSumsUav.Get(), uav2};
+        context->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, uav2 ? 2 : 1, u, nullptr);
+    }
+    context->PSSetShaderResources(0, nSrv, srvs);
+    draw_triangle(context, ps, w, h);
+    context->OMSetRenderTargets(0, nullptr, nullptr);
+    ID3D11ShaderResourceView* none[4] = {};
+    context->PSSetShaderResources(0, 4, none);
+}
+
+// The headset's label for the cycle's step (dlss_glow_study_label): set by the render thread, read by the layer's.
+std::mutex gtLabelMutex;
+unsigned gtLabelSeq = 0;
+std::wstring gtLabelTitle, gtLabelLine;
+
+void glow_label(int step) {
+    if (step < 0)
+        return;
+    wchar_t line[160];
+    if (step % 2 == 0)
+        std::swprintf(line, std::size(line), L"Light glow Off, %d s", d.cfg.glowTrailCycle / 90);
+    else
+        std::swprintf(line, std::size(line), L"Light glow High as it would ship (at night DLSS x%.3f, knee %.1f), %d s",
+                      d.cfg.glowScaleHigh, d.cfg.kneeLevel, d.cfg.glowTrailCycle / 90);
+    std::lock_guard guard(gtLabelMutex);
+    ++gtLabelSeq;
+    gtLabelTitle = step % 2 == 0 ? L"A: OFF" : L"B: HIGH";
+    gtLabelLine = line;
+}
+
+// After every frame a view went through the glow (dlss_frame_end): the meter's sums of three frames before read (the
+// scene's brightness, smoothed over ~2 s of the frames' own time; under the cycle the eyes' bloom, drawn and kept); the
+// cycle's frame counted; every 90 counted frames the measure's sums copied out and cleared, those of two windows
+// before read and logged, their step's totals kept; at each step's change the headset's label, and after a whole
+// cycle the session's table so far.
+void glow_study_frame_end(ID3D11DeviceContext* context) {
+    if (!d.gtShadersOk || !d.gtSums || !d.gtFrameRan)
+        return;
+    d.gtFrameRan = false;
+    {  // the meter (this frame's; read three frames on, without waiting)
+        const unsigned at = d.gtMeterAt % kGtMeterReads;
+        context->CopyResource(d.gtMeterRead[at].Get(), d.gtMeter.Get());
+        d.gtMeterPending[at] = true;
+        const UINT zero[4] = {};
+        context->ClearUnorderedAccessViewUint(d.gtMeterUav.Get(), zero);
+        const unsigned old = (d.gtMeterAt + 1) % kGtMeterReads;
+        ++d.gtMeterAt;
+        D3D11_MAPPED_SUBRESOURCE m;
+        if (d.gtMeterPending[old] &&
+            SUCCEEDED(context->Map(d.gtMeterRead[old].Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m))) {
+            uint32_t w[4];
+            std::memcpy(w, m.pData, sizeof(w));
+            context->Unmap(d.gtMeterRead[old].Get(), 0);
+            d.gtMeterPending[old] = false;
+            if (w[1]) {
+                const double lm = w[0] / 64.0 / w[1] - 24;  // the mean of log2 luminance (lights left out)
+                const double a = std::clamp(d.frameMs / 2000.0, 0.002, 0.25);  // ~2 s
+                d.gtLogMean = d.gtMeterHave ? d.gtLogMean + a * (lm - d.gtLogMean) : lm;
+                d.gtMeterHave = true;
+            }
+            if (d.cfg.glowTrailCycle > 0 && w[2]) {  // the bloom: the eyes' light above the floor, drawn and output
+                const double drawn = w[2] / 4.0, kept = w[3] / 4.0;
+                d.gtWindowBloomDrawn += drawn;
+                d.gtWindowBloomFinal += kept;
+                if (d.gtLastBloomFinal >= 0)
+                    d.gtWindowBloomChange += std::abs(kept - d.gtLastBloomFinal);
+                d.gtLastBloomFinal = kept;
+                ++d.gtWindowBloomFrames;
+            }
+        }
+    }
+    const GlowStep g = glow_step();
+    const int step = g.step;
+    d.gtWindowLogMean += d.gtMeterHave ? d.gtLogMean : 0;
+    d.gtWindowScale += std::log2(g.scale);
+    d.gtWindowKnee += std::log2((std::min)(g.knee, 1e6));
+    ++d.gtWindowFrames;
+    if (step >= 0 && d.gtWindowFrames == 1)
+        d.gtWindowStep = step;
+    ++d.gtStudyFrames;
+    if (d.cfg.glowTrailCycle <= 0) {
+        if (d.gtStudyFrames % 900 == 0) {  // Low / High without the cycle: what the meter chose, now and then
+            say("the lights' glow: brightness %.4f, DLSS exposure x%.4f%s, knee %.2f", std::exp2(d.gtWindowLogMean / d.gtWindowFrames),
+                std::exp2(d.gtWindowScale / d.gtWindowFrames), g.method ? "" : " (daylight: as Off)",
+                std::exp2(d.gtWindowKnee / d.gtWindowFrames));
+            d.gtWindowLogMean = d.gtWindowScale = d.gtWindowKnee = 0;
+            d.gtWindowFrames = 0;
+        }
+        return;
+    }
+    {
+        const int next = glow_step().step;  // the next frame's
+        if (next != d.gtLastStep) {
+            say("glow trail: study frame %llu (frame %llu): step %d, %s", d.gtStudyFrames, d.frame, next,
+                glow_step_name(next));
+            glow_label(next);
+            if (d.gtLastStep >= 0 && next == 0) {  // a whole cycle behind: the table so far
+                for (int k = 0; k < 2; ++k) {
+                    const unsigned long long road = d.gtStepTexels[k] - (std::min)(d.gtStepTexels[k], d.gtStepOff[k]);
+                    const double windows = static_cast<double>((std::max)(1ull, d.gtStepBloomWindows[k]));
+                    say("glow trail so far: %-8s %llu view-frames, road uncovered %.1f texels a view, error %.3f, %.2f%% a "
+                        "lamp's smear; cars %.0f texels a view, error %.3f; bloom kept %.0f%%, frame to frame %.1f%%; "
+                        "brightness %.4f",
+                        glow_step_name(k), d.gtStepViews[k],
+                        d.gtStepViews[k] ? static_cast<double>(d.gtStepTexels[k]) / d.gtStepViews[k] : 0.0,
+                        road ? d.gtStepError[k] / 256.0 / road : 0.0,
+                        d.gtStepTexels[k] ? 100.0 * d.gtStepOff[k] / d.gtStepTexels[k] : 0.0,
+                        d.gtStepViews[k] ? static_cast<double>(d.gtStepCar[k]) / d.gtStepViews[k] : 0.0,
+                        d.gtStepCar[k] ? d.gtStepCarError[k] / 256.0 / d.gtStepCar[k] : 0.0,
+                        100 * d.gtStepBloomKept[k] / windows, 100 * d.gtStepBloomChange[k] / windows,
+                        d.gtStepWindows[k] ? std::exp2(d.gtStepLogMean[k] / d.gtStepWindows[k]) : 0.0);
+                }
+            }
+            d.gtLastStep = next;
+        }
+    }
+    if (d.gtStudyFrames % 90 != 0)
+        return;
+    const unsigned at = d.gtWindow % 3;
+    context->CopyResource(d.gtSumsRead[at].Get(), d.gtSums.Get());
+    d.gtReadStep[at] = d.gtWindowStep;
+    d.gtReadPending[at] = true;
+    d.gtReadViews[at] = d.gtWindowViews;
+    const double frames = static_cast<double>((std::max)(1ull, d.gtWindowFrames));
+    d.gtReadLogMean[at] = d.gtWindowLogMean / frames;
+    d.gtReadScale[at] = std::exp2(d.gtWindowScale / frames);
+    d.gtReadKnee[at] = std::exp2(d.gtWindowKnee / frames);
+    // The bloom: the light kept over the light drawn; its frame-to-frame change over its mean (the window's frames).
+    d.gtReadBloomKept[at] = d.gtWindowBloomDrawn > 0 ? d.gtWindowBloomFinal / d.gtWindowBloomDrawn : 0;
+    d.gtReadBloomChange[at] = d.gtWindowBloomFinal > 0 && d.gtWindowBloomFrames > 1
+                                  ? d.gtWindowBloomChange / (d.gtWindowBloomFrames - 1) /
+                                        (d.gtWindowBloomFinal / d.gtWindowBloomFrames)
+                                  : 0;
+    d.gtWindowLogMean = d.gtWindowScale = d.gtWindowKnee = 0;
+    d.gtWindowFrames = 0;
+    d.gtWindowBloomDrawn = d.gtWindowBloomFinal = d.gtWindowBloomChange = 0;
+    d.gtWindowBloomFrames = 0;
+    const UINT zero[4] = {};
+    context->ClearUnorderedAccessViewUint(d.gtSumsUav.Get(), zero);
+    d.gtWindowViews = 0;
+    const unsigned old = (d.gtWindow + 1) % 3;  // copied two windows ago
+    ++d.gtWindow;
+    if (!d.gtReadPending[old])
+        return;
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (FAILED(context->Map(d.gtSumsRead[old].Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m)))
+        return;  // not there yet: read next window (its numbers then lost: counted as none)
+    uint32_t w[kGtWords * 4];
+    std::memcpy(w, m.pData, sizeof(w));
+    context->Unmap(d.gtSumsRead[old].Get(), 0);
+    d.gtReadPending[old] = false;
+    const int k = d.gtReadStep[old];
+    // [0] the eyes (views 0, 1), [1] the focus views (2, 3).
+    unsigned long long texels[2], error[2], off[2], car[2], carError[2];
+    for (int v = 0; v < 2; ++v) {
+        const uint32_t* a = w + (2 * v) * kGtWords;
+        const uint32_t* b = w + (2 * v + 1) * kGtWords;
+        texels[v] = a[0] + b[0], error[v] = a[1] + b[1], off[v] = a[2] + b[2], car[v] = a[3] + b[3];
+        carError[v] = a[4] + b[4];
+    }
+    const auto road_error = [&](int v) {
+        return texels[v] > off[v] ? error[v] / 256.0 / (texels[v] - off[v]) : 0.0;
+    };
+    const auto car_error = [&](int v) { return car[v] ? carError[v] / 256.0 / car[v] : 0.0; };
+    say("glow trail: %s: eyes road %llu uncovered texels, error %.3f, %.2f%% a lamp's smear, cars %llu texels, error "
+        "%.3f; focus views road %llu, error %.3f, cars %llu, error %.3f; bloom kept %.0f%%, frame to frame %.1f%%; "
+        "brightness %.4f, DLSS exposure x%.4f, knee %.2f",
+        glow_step_name(k), texels[0], road_error(0), texels[0] ? 100.0 * off[0] / texels[0] : 0.0, car[0], car_error(0),
+        texels[1], road_error(1), car[1], car_error(1), 100 * d.gtReadBloomKept[old], 100 * d.gtReadBloomChange[old],
+        std::exp2(d.gtReadLogMean[old]), d.gtReadScale[old], d.gtReadKnee[old]);
+    if (k >= 0 && k < 2) {
+        d.gtStepTexels[k] += texels[0] + texels[1];
+        d.gtStepError[k] += error[0] + error[1];
+        d.gtStepOff[k] += off[0] + off[1];
+        d.gtStepCar[k] += car[0] + car[1];
+        d.gtStepCarError[k] += carError[0] + carError[1];
+        d.gtStepViews[k] += d.gtReadViews[old];
+        d.gtStepLogMean[k] += d.gtReadLogMean[old];
+        ++d.gtStepWindows[k];
+        d.gtStepBloomKept[k] += d.gtReadBloomKept[old];
+        d.gtStepBloomChange[k] += d.gtReadBloomChange[old];
+        ++d.gtStepBloomWindows[k];
+    }
+}
+
 // One view: its depth and vectors drawn, its part of the resolved scene (w x h at (x, y)) through DLSS and back into
 // place at ow x oh (DLAA: the same). False: not done (the view as it was drawn).
 bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMAT format, int index, unsigned x, unsigned y,
               unsigned w, unsigned h, unsigned ow, unsigned oh, const M4 rendered[2], const M4 unjittered[2],
               const Jitter& jitter, double shiftX, double shiftY, bool inverted, const double depthTerms[2], CarTest car,
-              const DlssPass& pass, const Camera& camera, unsigned bandHeightOfView = 0) {
+              const DlssPass& pass, const Camera& camera, unsigned bandHeightOfView = 0,
+              const float* flowRemap = nullptr) {
     Slot& s = d.slots[index];
+    const GlowStep step = glow_step();  // the lights' glow this frame (DlssRun::lightGlow, the cycle)
     if (!ensure(context, s, index, w, h, ow, oh, format, inverted)) {
         if (!s.waiting)  // a size settling isn't a failure (counted as resizeWaits)
             ++d.failures;
@@ -908,7 +1308,8 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
     c.boxMax[2] = static_cast<float>(d.cfg.carBox[5]);
     // Moving objects: with the frame before's view, each object surface's point goes back with its object's motion.
     M4 inv = dlss::identity();
-    const bool objects = ok && pass.objectSlots && pass.objectMotion && pass.objectCount && dlss::invert(rendered[use], inv);
+    const bool objects = ok && pass.objectSlots && pass.objectMotion && pass.objectCount &&
+                         dlss::invert(rendered[use], inv);
     to_floats(inv, c.inv);
     to_floats(objects ? s.beforeUnjittered[use] : dlss::identity(), c.before);
     c.objects[0] = objects ? static_cast<float>(pass.objectCount) : 0.0f;
@@ -934,9 +1335,64 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
         const float zero[4] = {};
         context->ClearRenderTargetView(s.vectorsRtv.Get(), zero);
     }
+    // The game's side's vectors over ours (ours still gave DLSS its depth above).
+    const bool given = pass.vectorsScene != nullptr && d.cfg.vectors;
+    if (given) {
+        const D3D11_BOX box{x, y, 0, x + w, y + h, 1};
+        context->CopySubresourceRegion(s.vectors.Get(), 0, 0, 0, 0, pass.vectorsScene, 0, &box);
+    }
     context->OMSetRenderTargets(0, nullptr, nullptr);
     ID3D11ShaderResourceView* none[3] = {};
     context->PSSetShaderResources(0, 3, none);
+
+    // NVIDIA's optical flow (nvof_flow.h): an eye's own flow between its image and the last frame's, its vectors as the
+    // hints; every view's vectors (a focus view's through its remap into the eye) merged with its eye's. Before DLSS and
+    // DLSS-NR change the scene's colour.
+    if (ok && d.cfg.vectors && flow::wanted()) {
+        const double nowX = jitter.on ? shiftX : 0, nowY = jitter.on ? shiftY : 0;
+        if (index < 2) {
+            flow::EyeFrame ef;
+            ef.eye = index;
+            ef.scene = resolved;
+            ef.format = format;
+            ef.x = x, ef.y = y, ef.w = w, ef.h = h;
+            ef.vectors = s.vectorsSrv.Get();
+            // The clip shifts as image shifts in pixels (x right, y down), as the vectors' shader takes them.
+            ef.jitterNow[0] = nowX * 0.5 * w;
+            ef.jitterNow[1] = -nowY * 0.5 * h;
+            ef.jitterBefore[0] = s.beforeShift[0] * 0.5 * w;
+            ef.jitterBefore[1] = -s.beforeShift[1] * 0.5 * h;
+            ef.history = history;
+            flow::run_eye(context, ef);
+        }
+        flow::Merge fm;
+        fm.index = index;
+        fm.eye = index & 1;
+        fm.vectors = s.vectors.Get();
+        fm.vectorsSrv = s.vectorsSrv.Get();
+        fm.depth = s.depthSrv.Get();
+        fm.w = w, fm.h = h;
+        if (bandHeightOfView) {
+            fm.bandTop = y;
+            fm.viewHeight = bandHeightOfView;
+            fm.bandMove = c.band[2];
+        }
+        if (flowRemap)
+            for (int i = 0; i < 4; ++i)
+                fm.remap[i] = flowRemap[i];
+        fm.depthTerms[0] = depthTerms[0];
+        fm.depthTerms[1] = depthTerms[1];
+        // What stood still keeps the reprojection: the world's (the cockpit is nearer than the flow's reach).
+        std::memcpy(fm.reprojection, c.r, sizeof(fm.reprojection));
+        fm.beforeShift[0] = s.beforeShift[0];
+        fm.beforeShift[1] = s.beforeShift[1];
+        fm.depthBefore = s.depthBeforeSrv && s.depthBeforeFrame + 1 == d.frame ? s.depthBeforeSrv.Get() : nullptr;
+        flow::merge(context, fm);  // its own line every 900 frames counts them
+        if (!d.cfg.gate && s.depthBefore) {  // this frame's depth for the next frame's test (the gate keeps its own)
+            context->CopyResource(s.depthBefore.Get(), s.depth.Get());
+            s.depthBeforeFrame = d.frame;
+        }
+    }
 
     if (d.cfg.gate) {  // the frame as the game made it, kept for the next frame's check
         s.colourAt = 1 - s.colourAt;
@@ -946,7 +1402,7 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
         // The 60th frame of the view (a second into the scene), then every 300th.
         if (ok && (index == 0 || index == 2) && (s.runs == 60 || (s.runs > 60 && s.runs % 300 == 0)) &&
             s.colourFrame[1 - s.colourAt] + 1 == d.frame && s.depthBeforeFrame + 1 == d.frame) {
-            check_vectors(context, s, index, car.on);
+            check_vectors(context, s, index, car.on, given);
         }
         context->CopyResource(s.depthBefore.Get(), s.depth.Get());  // this frame's depth, for the next frame's check
         s.depthBeforeFrame = d.frame;
@@ -971,6 +1427,45 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
     };
     if (nr_view_wanted(index) && nr_before_dlss())
         neural(w, h);
+
+    // The lights' glow (DLSS only): the view as drawn kept, the meter (the eyes' brightness, lights left out), the
+    // knee's compressed input; under the cycle the mask of texels another car uncovered (and the car coverage for the
+    // next frame) for its measure.
+    const bool study = !s.fsrView && s.feature && (step.meter || step.method != 0) && glow_study_ready() &&
+                       ensure_glow_study(s, w, h, ow, oh, format);
+    bool maskMade = false;
+    if (study) {
+        const D3D11_BOX box{x, y, 0, x + w, y + h, 1};
+        context->CopySubresourceRegion(s.gtDrawn.Get(), 0, 0, 0, 0, resolved, 0, &box);
+        d.gtFrameRan = true;
+        if (index < 2 && w >= 8 && h >= 8) {  // the meter: every 8th texel each way, those above the knee left out
+            ID3D11ShaderResourceView* in[1] = {s.gtDrawnSrv.Get()};
+            glow_pass(context, d.sceneMeter.Get(), 0, nullptr, 1, in, 8, static_cast<float>((std::min)(step.knee, 6e4)), 0,
+                      0, 0, w / 8, h / 8, d.gtMeterUav.Get());
+        }
+        const int cur = 1 - s.gtCoverAt;
+        if (d.cfg.glowTrailCycle > 0 && pass.objectSlots) {
+            const bool before = history && s.gtCoverFrame && s.gtCoverFrame + 1 == d.frame;
+            ID3D11RenderTargetView* rt[2] = {s.gtMaskRtv.Get(), s.gtCoverRtv[cur].Get()};
+            ID3D11ShaderResourceView* in[4] = {pass.objectSlots, s.vectorsSrv.Get(), s.gtCoverSrv[s.gtCoverAt].Get(),
+                                               s.gtDrawnSrv.Get()};
+            glow_pass(context, d.depthInMs || d.depthMs ? d.trailMaskMs.Get() : d.trailMaskSs.Get(), 2, rt, 4, in, 1,
+                      static_cast<float>(d.cfg.highlightFloor), before ? 1.0f : 0.0f, x, y, w, h);
+            s.gtCoverAt = cur;
+            s.gtCoverFrame = d.frame;
+            maskMade = true;
+        } else if (d.cfg.glowTrailCycle > 0) {
+            const float zero[4] = {};
+            context->ClearRenderTargetView(s.gtMaskRtv.Get(), zero);
+            context->ClearRenderTargetView(s.gtCoverRtv[s.gtCoverAt].Get(), zero);
+        }
+        if (step.method == 1) {
+            ID3D11RenderTargetView* rt[1] = {s.gtKneeInRtv.Get()};
+            ID3D11ShaderResourceView* in[1] = {s.gtDrawnSrv.Get()};
+            glow_pass(context, d.knee.Get(), 1, rt, 1, in, static_cast<float>(step.knee),
+                      static_cast<float>(d.cfg.kneeSlope), 0, x, y, w, h);
+        }
+    }
 
     ++s.runs;
     // The jitter in render pixels, as it reached the projection (x right, y down): NGX's and FSR's convention alike
@@ -1001,9 +1496,10 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
         }
     } else {
         ngx::Evaluation e;
-        e.colour = resolved;
-        e.colourX = x;
-        e.colourY = y;
+        const bool knee = study && step.method == 1;
+        e.colour = knee ? static_cast<ID3D11Resource*>(s.gtKneeIn.Get()) : resolved;  // the knee's: its own texture
+        e.colourX = knee ? 0 : x;
+        e.colourY = knee ? 0 : y;
         e.depth = s.depth.Get();
         e.vectors = s.vectors.Get();
         e.output = s.output.Get();
@@ -1012,7 +1508,11 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
         e.jitterX = jx;
         e.jitterY = jy;
         e.reset = !history;
-        e.exposureScale = static_cast<float>(dlss_light_glow_scale(d.cfg.lightGlow, d.cfg.glowScaleLow, d.cfg.glowScaleHigh));
+        e.biasMask = pass.biasMaskScene;
+        e.maskX = x;
+        e.maskY = y;
+        // Colour in 0..1 (the SCS games' TAA image, DlssRun::ldrInput): no exposure of NGX's to scale.
+        e.exposureScale = d.cfg.ldrInput ? 1.0f : static_cast<float>(step.scale);
         done = ngx::evaluate(context, s.feature, e, result);
         if (done && e.exposureScale != 1) {
             ++d.glowViews;
@@ -1020,8 +1520,27 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
         }
     }
     if (done) {
-        if (!keep_highlights(context, s, resolved, format, x, y, w, h, ow, oh))
+        ID3D11ShaderResourceView* finalSrv = study ? s.gtOutputSrv.Get() : nullptr;
+        if (study && step.method == 1) {  // the knee: the output expanded back
+            ID3D11RenderTargetView* rt[1] = {s.gtKneeOutRtv.Get()};
+            ID3D11ShaderResourceView* in[1] = {s.gtOutputSrv.Get()};
+            glow_pass(context, d.knee.Get(), 1, rt, 1, in, static_cast<float>(step.knee),
+                      static_cast<float>(d.cfg.kneeSlope), 1, x, y, ow, oh);
+            context->CopySubresourceRegion(resolved, 0, x, y, 0, s.gtKneeOut.Get(), 0, nullptr);
+            finalSrv = s.gtKneeOutSrv.Get();
+        } else if (!keep_highlights(context, s, resolved, format, x, y, w, h, ow, oh)) {
             context->CopySubresourceRegion(resolved, 0, x, y, 0, s.output.Get(), 0, nullptr);  // ow x oh, from (x, y)
+        }
+        if (study && d.cfg.glowTrailCycle > 0 && ow == w && oh == h && index >= 0 && index < 4) {
+            // The cycle's measure: the trail and the cars' own error, and (the eyes) the bloom, per frame.
+            ID3D11ShaderResourceView* in[4] = {s.gtMaskSrv.Get(), s.gtDrawnSrv.Get(), finalSrv,
+                                               s.gtCoverSrv[s.gtCoverAt].Get()};
+            glow_pass(context, d.trailMeasure.Get(), 0, nullptr, 4, in, static_cast<float>(index * kGtWords * 4),
+                      static_cast<float>(d.cfg.highlightFloor), index < 2 ? static_cast<float>(d.cfg.kneeLevel) : 0.0f,
+                      x, y, w, h, nullptr,
+                      d.gtMeterUav.Get());
+            ++d.gtWindowViews;
+        }
         if (nr_view_wanted(index) && !nr_before_dlss())
             neural(ow, oh);
         ++d.evaluations;
@@ -1355,6 +1874,12 @@ void dlss_start(const DlssRun& run) {
     }
     d.cfg = run;
     d.off = d.focusSrOff = false;
+    // The glow trail's study: the cycle's steps a whole number of its 90-frame windows.
+    if (d.cfg.glowTrailCycle > 0)
+        d.cfg.glowTrailCycle = (std::max)(90, (d.cfg.glowTrailCycle + 89) / 90 * 90);
+    if (run.views && d.cfg.glowTrailCycle > 0)
+        say("glow A/B cycle: %d frames a step (counted on track): A Off, B High as it ships; whatever light_glow says",
+            d.cfg.glowTrailCycle);
     d.cfg.focusScale = (std::max)(33, (std::min)(100, run.focusScale));
     // The jitter's sequence: as long as the smallest render asks (the eyes and the focus views share its phase).
     d.phases = d.cfg.views >= 2 ? dlss::jitter_phases(d.cfg.focusScale / 100.0) : dlss::kJitterPhases;
@@ -1385,6 +1910,32 @@ void dlss_start(const DlssRun& run) {
                       d.cfg.carBox[4], d.cfg.carBox[5], d.cfg.viewInverse ? ", view matrix inverted" : "",
                       d.cfg.gate ? ", gate on" : "",
                       dlss::preset_name(d.cfg.eyePreset >= 0 ? d.cfg.eyePreset : d.cfg.preset), dlss::preset_name(d.cfg.preset));
+    {  // NVIDIA's optical flow beside the reprojection (nvof_flow.h)
+        flow::Config fc;
+        static std::string flowTag;  // the log's prefix, kept for the module ("lmu dlss flow")
+        flowTag = std::string(log_tag()) + " flow";
+        fc.tag = flowTag.c_str();
+        fc.mode = d.cfg.views && d.cfg.vectors ? run.flow : 0;
+        if (fc.mode && !flow::built_in()) {
+            say("the optical flow asked for, but this build has no Optical Flow SDK (CMake: NVOF_SDK_DIR): off");
+            fc.mode = 0;
+        }
+        fc.downscale = run.flowDownscale;
+        fc.perf = run.flowPerf;
+        fc.grid = run.flowGrid;
+        fc.hints = run.flowHints;
+        fc.nearM = run.flowNearM;
+        fc.thresholdPx = run.flowThresholdPx;
+        fc.maxCost = run.flowMaxCost;
+        fc.diag = run.flowDiag;
+        flow::configure(fc);
+        if (fc.mode)
+            say("the vectors with NVIDIA's optical flow: %s (input 1/%d, %s, grid %d, hints %s; hybrid: beyond %.2f m, "
+                "%.1f px apart, cost up to %d)",
+                fc.mode == 2 ? "the flow alone (a comparison)" : "hybrid, the flow where something moves on its own",
+                fc.downscale, fc.perf == 0 ? "slow" : fc.perf == 1 ? "medium" : "fast", fc.grid, fc.hints ? "on" : "off",
+                fc.nearM, fc.thresholdPx, fc.maxCost);
+    }
     if (d.cfg.views && (d.cfg.upscaler == 1 || d.cfg.fsrWhereNoDlss))
         say("the upscaler: %s (AMD's provider: %s)",
             d.cfg.upscaler == 1 ? "AMD FSR" : "NVIDIA DLSS, AMD FSR where DLSS can't run (not an NVIDIA GPU, or NGX refuses)",
@@ -1499,6 +2050,7 @@ void dlss_after_resolve(ID3D11DeviceContext* context, ID3D11Resource* resolved, 
     }};
     if (!dlss_wanted())
         return;
+    flow::begin_pass(pass.eye);  // the eye's flow not made yet this frame (its focus view takes it only once it is)
     if (!d.ready && !initialize(context))
         return;
     if (!start_backend())  // the upscaler asked for (a live change may have switched it)
@@ -1539,12 +2091,25 @@ void dlss_after_resolve(ID3D11DeviceContext* context, ID3D11Resource* resolved, 
         pose = d.pose[pass.eye];
         poseValid = d.poseValid[pass.eye];
     }
-    note_projection(pass.eye, projection, eyeJitter);
-    // The eye's jitter as it reached the projection (the game's sign for the located FOV; the focus view's is ours).
-    eyeJitter.sx *= d.sign[0];
-    eyeJitter.cx *= d.sign[0];
-    eyeJitter.sy *= d.sign[1];
-    eyeJitter.cy *= d.sign[1];
+    if (pass.jitterGiven) {  // the game's side knows what the views were drawn with (DlssPass::jitterGiven)
+        const auto given = [](const double (&px)[2], unsigned w, unsigned h) {
+            Jitter j;
+            j.on = true;
+            j.sx = px[0];
+            j.sy = px[1];
+            dlss::clip_shift_for(j.sx, j.sy, w ? w : 1, h ? h : 1, j.cx, j.cy);
+            return j;
+        };
+        eyeJitter = given(pass.eyeJitter, pass.eyeWidth, pass.eyeHeight);
+        focusJitter = given(pass.focusJitter, rw, rh);
+    } else {
+        note_projection(pass.eye, projection, eyeJitter);
+        // The eye's jitter as it reached the projection (the game's sign for the located FOV; the focus view's is ours).
+        eyeJitter.sx *= d.sign[0];
+        eyeJitter.cx *= d.sign[0];
+        eyeJitter.sy *= d.sign[1];
+        eyeJitter.cy *= d.sign[1];
+    }
     // The game's matrix is world -> view as given (LMU's: run 3's gate; DlssRun::viewInverse: the camera's world matrix).
     if (d.cfg.viewInverse) {
         M4 viewInverse;
@@ -1657,7 +2222,7 @@ void dlss_after_resolve(ID3D11DeviceContext* context, ID3D11Resource* resolved, 
             const unsigned top = (std::min)(pass.focusBandTop, fh - bandH);
             focusDone = run_view(context, resolved, sd.Format, 4 + pass.eye, pass.eyeWidth, top, fw, bandH, fw, bandH,
                                  rendered, unjittered, focusJitter, focusJitter.cx, focusJitter.cy, inverted, depthTerms,
-                                 car, pass, focusCamera, fh);
+                                 car, pass, focusCamera, fh, pass.remap);
             // The other rows: the eye's image as DLSS made it (both unjittered: the focus view's clip from the eye's
             // as rendered is the remap with the eye's jitter and without its own).
             const double plainRemap[4] = {
@@ -1675,7 +2240,7 @@ void dlss_after_resolve(ID3D11DeviceContext* context, ID3D11Resource* resolved, 
         } else {
             focusDone = run_view(context, resolved, sd.Format, 2 + pass.eye, pass.eyeWidth, 0, rw, rh, fw, fh, rendered,
                                  unjittered, focusJitter, focusJitter.cx, focusJitter.cy, inverted, depthTerms, car, pass,
-                                 focusCamera);
+                                 focusCamera, 0, pass.remap);
             // What the game didn't draw at full quality: the eye's image as DLSS made it (DLAA, NGX: as the band).
             if (pass.focusKeep && focusDone && eyeDone && rw == fw && rh == fh && d.backend == 0) {
                 const double plainRemap[4] = {
@@ -1759,6 +2324,7 @@ int dlss_release_views() {
         release_slot(s);
     }
     d.copy = State::DepthCopy{};  // the depth's copy before the transparents, made again at its next pass
+    flow::release_views();        // the optical flow's sessions, made again at the next pass
     std::lock_guard guard(d.mutex);  // the jitter reads these on xrLocateViews' thread
     d.lastFrameOk = false;
     d.focusOk[0] = d.focusOk[1] = false;
@@ -1772,6 +2338,7 @@ void dlss_shutdown() {
         return;
     for (Slot& s : d.slots)
         release_slot(s);
+    flow::shutdown();  // the optical flow's sessions and its views of this device
     if (d.ready) {
         ngx::shutdown(d.device.Get());  // each only if it started
         ComPtr<ID3D11DeviceContext> context;
@@ -1816,6 +2383,40 @@ void dlss_shutdown() {
     d.linearClamp.Reset();
     d.highlights.Reset();
     d.highlightsRefused = false;
+    d.knee.Reset();
+    d.trailMaskMs.Reset();
+    d.trailMaskSs.Reset();
+    d.trailMeasure.Reset();
+    d.sceneMeter.Reset();
+    d.gtMeter.Reset();
+    d.gtMeterUav.Reset();
+    for (int i = 0; i < kGtMeterReads; ++i) {
+        d.gtMeterRead[i].Reset();
+        d.gtMeterPending[i] = false;
+    }
+    d.gtMeterAt = 0;
+    d.gtMeterHave = false;
+    d.gtLogMean = 0;
+    d.gtStudyFrames = 0;
+    d.gtFrameRan = false;
+    d.gtWindowLogMean = d.gtWindowScale = d.gtWindowKnee = 0;
+    d.gtWindowFrames = 0;
+    d.gtWindowBloomDrawn = d.gtWindowBloomFinal = d.gtWindowBloomChange = 0;
+    d.gtLastBloomFinal = -1;
+    d.gtWindowBloomFrames = 0;
+    d.gtShadersTried = d.gtShadersOk = false;
+    d.gtSums.Reset();
+    d.gtSumsUav.Reset();
+    for (int i = 0; i < 3; ++i) {
+        d.gtSumsRead[i].Reset();
+        d.gtReadStep[i] = -1;
+        d.gtReadPending[i] = false;
+        d.gtReadViews[i] = 0;
+    }
+    d.gtWindow = 0;
+    d.gtLastStep = -1;
+    d.gtWindowViews = 0;
+    d.gtWindowStep = -1;
     for (int i = 0; i < 4; ++i) {
         d.checkTarget[i].Reset();
         d.checkRead[i].Reset();
@@ -1976,6 +2577,15 @@ void apply_live(const DlssLive& l, unsigned changes) {
 void dlss_live_settle_for_tests(int ms) { kLiveSettle = std::chrono::milliseconds(ms < 0 ? 0 : ms); }
 unsigned long long dlss_evaluations_total() { return d.evaluationsTotal; }
 unsigned long long dlss_light_glow_views_total() { return d.glowViewsTotal; }
+
+unsigned dlss_glow_study_label(std::wstring& title, std::wstring& line) {
+    std::lock_guard guard(gtLabelMutex);
+    title = gtLabelTitle;
+    line = gtLabelLine;
+    return gtLabelSeq;
+}
+
+double dlss_glow_scene_brightness() { return d.gtMeterHave ? std::exp2(d.gtLogMean) : 0; }
 unsigned long long dlss_bright_lights_views_total() { return d.brightViewsTotal; }
 int dlss_bright_lights_views_held() {
     int held = 0;
@@ -2004,7 +2614,14 @@ const wchar_t* dlss_upscaler_badge() {
 }
 unsigned long long dlss_stretched_total() { return d.stretchedTotal; }
 
+void dlss_stretch_focus(ID3D11DeviceContext* context, ID3D11Resource* resolved, unsigned x, unsigned w, unsigned h,
+                        unsigned ow, unsigned oh) {
+    if (context && (w < ow || h < oh))
+        stretch_focus(context, resolved, x, w, h, ow, oh);
+}
+
 void dlss_frame_end(unsigned long long frame) {
+    flow::frame_end(frame);  // the optical flow's line every 900 frames
     DlssLive live;
     bool pending, settled = true;
     unsigned changes = 0;
@@ -2057,6 +2674,11 @@ void dlss_frame_end(unsigned long long frame) {
         }
         d.jitterHeld = failedNow || settlingNow || (d.jitterHeld && !(d.lastFrameOk && d.focusOk[0] && d.focusOk[1]));
         d.evaluated[0] = d.evaluated[1] = d.focusEvaluated[0] = d.focusEvaluated[1] = false;
+    }
+    if (d.ready && d.gtShadersOk) {  // the glow trail's study: its window's sums
+        ComPtr<ID3D11DeviceContext> context;
+        d.device->GetImmediateContext(&context);
+        glow_study_frame_end(context.Get());
     }
     ++d.frame;
     if (frame - d.statsFrame >= 900) {

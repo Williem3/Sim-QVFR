@@ -236,6 +236,9 @@ public:
     // QVFR: the game's own DLSS runs the eyes and ours the focus views (ACC's API path): the headset menu's DLSS page
     // offers the focus views' mode and preset ([dlss] focus_scale, focus_preset), handed over by qvfr_set_dlss, live.
     virtual bool qvfr_focus_dlss() const { return false; }
+    // QVFR: why Sim-QVFR's own DLSS doesn't run now though it is on (the headset menu's DLSS page; an English sentence,
+    // I18N-marked, a static string): null while it runs, or with nothing to say. The SCS games: their TAA missing.
+    virtual const wchar_t* qvfr_dlss_waiting() const { return nullptr; }
     // QVFR: DLSS-NR on Sim-QVFR's own DLSS views ([dlss_nr], engine/nr_settings.h), live: called as qvfr_set_dlss is.
     virtual void qvfr_set_nr(const NrSettings& settings) { (void)settings; }
     // The game upscales with DLSS and the views keep their launch sizes (live resolution: next launch).
@@ -271,6 +274,18 @@ public:
     virtual void qvfr_jitter_views(XrView* views, uint32_t count) {
         (void)views;
         (void)count;
+    }
+    // The game's stereo views as it is about to get them, every stereo xrLocateViews, after everything else the layer
+    // does to them (any game; diagnostics: the SCS DLSS probe notes them and may move the FOV a hair).
+    virtual void views_located(const XrViewLocateInfo* info, XrView* views, uint32_t count) {
+        (void)info;
+        (void)views;
+        (void)count;
+    }
+    // The game created a reference space (xrCreateReferenceSpace succeeded): which kind its handle is.
+    virtual void reference_space_created(XrSpace space, XrReferenceSpaceType type) {
+        (void)space;
+        (void)type;
     }
     // The game fetched view `viewIndex`'s hidden-area mesh (xrGetVisibilityMaskKHR with room for it): a game that turns
     // it into screen space with the FOV it just located (LMU) has a mask for that FOV only.

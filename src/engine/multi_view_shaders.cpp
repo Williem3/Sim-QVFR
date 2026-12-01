@@ -24,6 +24,7 @@
 #include "object_vtable.h"
 #include "../log.h"
 #include "../quad/car_lighting.h"
+#include "../games/lmu/dlss_flow_key.h"
 #include "MinHook.h"
 #include "../games/lmu/yebis_shaders.h"
 
@@ -865,17 +866,24 @@ HRESULT STDMETHODCALLTYPE input_layout_entry(ID3D11Device* device, const D3D11_I
     HookScope scope(I);
     return create_input_layout(device, elements, count, code, size, layout);
 }
+std::atomic<MvrShaderObserver> shaderObserver{nullptr};  // mvr_probe_shader_observer
 template <int I>
 HRESULT STDMETHODCALLTYPE vertex_shader_entry(ID3D11Device* device, const void* code, SIZE_T size,
                                               ID3D11ClassLinkage* linkage, ID3D11VertexShader** shader) {
     HookScope scope(I);
-    return create_vertex_shader(device, code, size, linkage, shader);
+    const HRESULT hr = create_vertex_shader(device, code, size, linkage, shader);
+    if (const MvrShaderObserver o = shaderObserver.load(std::memory_order_acquire); o && SUCCEEDED(hr) && shader && *shader)
+        o(false, code, size, *shader);
+    return hr;
 }
 template <int I>
 HRESULT STDMETHODCALLTYPE pixel_shader_entry(ID3D11Device* device, const void* code, SIZE_T size,
                                              ID3D11ClassLinkage* linkage, ID3D11PixelShader** shader) {
     HookScope scope(I);
-    return create_pixel_shader(device, code, size, linkage, shader);
+    const HRESULT hr = create_pixel_shader(device, code, size, linkage, shader);
+    if (const MvrShaderObserver o = shaderObserver.load(std::memory_order_acquire); o && SUCCEEDED(hr) && shader && *shader)
+        o(true, code, size, *shader);
+    return hr;
 }
 #define SIM_QVFR_ENTRIES(fn)                                                                                                {reinterpret_cast<void*>(&fn<0>), reinterpret_cast<void*>(&fn<1>), reinterpret_cast<void*>(&fn<2>),                     reinterpret_cast<void*>(&fn<3>), reinterpret_cast<void*>(&fn<4>), reinterpret_cast<void*>(&fn<5>),                     reinterpret_cast<void*>(&fn<6>), reinterpret_cast<void*>(&fn<7>)}
 void* const kLayoutEntries[kMaxHookedDevices] = SIM_QVFR_ENTRIES(input_layout_entry);
@@ -953,6 +961,7 @@ void mvr_probe_position_twins(bool on) { positionTwins.store(on, std::memory_ord
 void mvr_probe_own_pixel_loads(bool on) { ownLoadsTwins.store(on, std::memory_order_relaxed); }
 void mvr_probe_tint_rows(bool on) { tintRows.store(on, std::memory_order_relaxed); }
 void mvr_probe_cb_rows(bool on) { cbRows.store(on, std::memory_order_relaxed); }
+void mvr_probe_shader_observer(MvrShaderObserver observer) { shaderObserver.store(observer, std::memory_order_release); }
 
 bool mvr_probe_install(const wchar_t* ini, bool attachTwins, bool nameShaders) {
     dump = ini && GetPrivateProfileIntW(L"experiment", L"lmu_mvr_dump", 0, ini) != 0;
@@ -962,15 +971,16 @@ bool mvr_probe_install(const wchar_t* ini, bool attachTwins, bool nameShaders) {
     {  // other cars' motion: as the adapter decides it (games/lmu/adapter.cpp): the player's [dlss] car_vectors with
        // DLSS on, or the diagnostics' lmu_car_track / lmu_car_vectors above 0
         const simqvfr::DlssSettings player = ini ? simqvfr::read_dlss_settings(ini) : simqvfr::DlssSettings{};
-        const bool playerCars = player.on && player.carVectors;
+        const bool playerCars = player.on && player.carVectors && !dlss_flow_replaces_cars(ini);  // dlss_flow_key.h
         const int track = ini ? static_cast<int>(GetPrivateProfileIntW(L"experiment", L"lmu_car_track", 0, ini)) : 0;
         const int slots = ini ? static_cast<int>(GetPrivateProfileIntW(L"experiment", L"lmu_car_vectors", 0, ini)) : 0;
         // Every vertex shader's worldMatrix, viewMatrix and viewProjMatrix places, whatever the cars: DLSS's camera on any
         // game build comes from the same buffer (view_pair.h), and DLSS can be turned on live (one reflection per distinct
         // bytecode, ~70 in a session).
         markWorldMatrix = attach;
-        // Night car lighting on at launch needs the slots too (car_light.h): they say which pixels are cars'.
-        const bool carLight = ini && simqvfr::read_car_lighting(ini).on;
+        // Night car lighting on at launch needs the slots too (car_light.h): they say which pixels are cars'. Off for
+        // the run while the optical flow takes the cars' motion (engine/flow_cars.h).
+        const bool carLight = ini && simqvfr::read_car_lighting_for_run(ini).on;
         makeSlotTwins = attach && ini && (slots > 0 || playerCars || carLight);
         makeSlotNormals = makeSlotTwins && carLight;
         (void)track;

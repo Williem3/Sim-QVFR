@@ -9,6 +9,7 @@
 #include "engine/dlss_math.h"
 #include "probe/cpu_isolation.h"
 #include "engine/dlss_settings.h"
+#include "engine/flow_cars.h"
 #include "games/game.h"
 #include "games/qvfr_off.h"
 #include "games/multi_view.h"
@@ -57,6 +58,13 @@ const char* stock_refusal() {
     return nullptr;
 }
 
+// Whether the optical flow takes the cars' motion this run (engine/flow_cars.h): decided once, from the ini at launch
+// (the tracking is installed then or not at all), so a later change waits for the next launch as the game's side does.
+bool flow_takes_cars_this_run(const wchar_t* ini) {
+    static const bool taken = simqvfr::dlss_flow_takes_cars(ini);
+    return taken;
+}
+
 LiveSettings read_live(const wchar_t* ini) {
     LiveSettings l;
     const games::GameFeatures features = game_features();
@@ -76,8 +84,11 @@ LiveSettings read_live(const wchar_t* ini) {
     }
     if (features.sharpening)  // every game whose compositor runs (as sharpening)
         l.color = read_color_grade(ini);
-    if (features.carLighting)  // night car lighting (the game reads it each frame: quad/car_lighting.h)
+    if (features.carLighting) {  // night car lighting (the game reads it each frame: quad/car_lighting.h)
         l.carLight = read_car_lighting(ini);
+        if (flow_takes_cars_this_run(ini))  // off for the run, the saved switch kept (engine/flow_cars.h)
+            l.carLight.on = false;
+    }
     l.outputDensityMax = ini_int(ini, kOutputDensityMax);
     if (features.eyeOff)
         l.eyeOff = eye_off_from_ini(ini_int(ini, kEyeOff));
@@ -360,7 +371,14 @@ void load_experiment() {
         100.0;
     experiment.uavBarriers = GetPrivateProfileIntW(L"experiment", L"pass_census_uav_barriers", 0, ini.c_str()) != 0;
     experiment.views4DlssLive = GetPrivateProfileIntW(L"experiment", L"views4_dlss_live", 1, ini.c_str()) != 0;
-    experiment.carLightAtLaunch = game_features().carLighting && read_car_lighting(ini.c_str()).on;
+    {
+        const bool saved = game_features().carLighting && read_car_lighting(ini.c_str()).on;
+        experiment.carLightFlowOff = saved && flow_takes_cars_this_run(ini.c_str());
+        experiment.carLightAtLaunch = saved && !experiment.carLightFlowOff;
+        if (experiment.carLightFlowOff)
+            log_line("game lighting enhancement: off for this run, NVIDIA's optical flow takes the cars' motion for DLSS "
+                     "([quad] car_light kept as saved)");
+    }
     experiment.textureSharpeningAtLaunch = simqvfr::read_dlss_settings(ini.c_str()).textureSharpening != 0;
     {
         wchar_t watch[512] = {};

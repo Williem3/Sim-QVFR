@@ -137,6 +137,9 @@ struct Experiment {
     double views4FocusCullMargin = 0.25;   // focus cull: extra extent beyond the feather band (gaze latency)
     bool views4DlssLive = true;            // live resolution below DLSS (views4.h); views4_dlss_live=0 holds the sizes
     bool carLightAtLaunch = false;  // [quad] car_light on at launch (a game with it): its hooks made, its values live
+    // [quad] car_light on as saved but off for this run: NVIDIA's optical flow takes the cars' motion for DLSS
+    // (engine/flow_cars.h); the headset menu greys the switch and a notice says so once.
+    bool carLightFlowOff = false;
     bool textureSharpeningAtLaunch = false;  // [dlss] texture_sharpening on at launch: its hook made (LMU), its settings live
     bool uavBarriers = false;              // diagnostic: UAV barrier after every dispatch (probe/pass_census.h)
     bool gpuFrameTiming = false;           // views4: timestamps time ACE's frame on its queue (probe/gpu_frame_timer.h)
@@ -835,6 +838,7 @@ struct Notice {
     std::wstring title;
     std::vector<std::wstring> lines;
     int64_t until = 0;  // set at its first frame
+    int64_t durationMs = 0;  // how long it shows (0: kNoticeMs)
     bool uploaded = false;
 };
 

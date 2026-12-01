@@ -28,6 +28,7 @@ struct ID3D11DepthStencilView;
 struct ID3D11DeviceContext;
 struct ID3D11Resource;
 struct ID3D11ShaderResourceView;
+struct ID3D11Texture2D;
 
 namespace simqvfr {
 
@@ -66,6 +67,9 @@ struct DlssRun {
     // 0x1002), where NGX can't run, FSR whatever `upscaler` says.
     int upscaler = 0;
     bool fsrWhereNoDlss = false;
+    // The views' colour already in 0..1, not linear HDR (the SCS games: their TAA's compressed image, games/scssoftware/
+    // dlss_chain.h game_compress): NGX's features made without the HDR flag and auto exposure; no lights' glow.
+    bool ldrInput = false;
     std::wstring fsrFolder;  // AMD's two DLLs' folder, looked in first (empty: beside the layer, then the game's exe)
     int fsrProvider = 0;     // 0 the newest AMD's runtime offers on this GPU, 3 the newest FSR 3.x (fsr::Provider)
     // With the depth copied before the transparents (dlss_depth_copy_list): every ~2 s, one eye's copy compared with the
@@ -80,9 +84,9 @@ struct DlssRun {
     // than the scene saturates there and is filtered away as a firefly, and the game's bloom, made from the brightest
     // texels after DLSS, loses its glow (lmu_glow_check: DLSS alone kept none of the bloom of lights up to a texel
     // across, a steady 300-bright 3-texel light came out at 0.6). The glow lowers DLSS's exposure (NGX's
-    // InExposureScale, per evaluation) to `glowScaleLow` at 50 and `glowScaleHigh` at 100 (log-linear between), so
-    // DLSS keeps the lights itself, with its own motion and history: nothing of ours to strobe or smear. NVIDIA DLSS
-    // only (FSR's auto exposure has no scale). Earlier, PR 41 put the drawn peaks back over DLSS's output: they strobed
+    // InExposureScale, per evaluation) at night to `glowScaleLow` at 50 and `glowScaleHigh` at 100 (log-linear
+    // between), with the knee and the day gate below, so DLSS keeps the lights itself, with its own motion and history:
+    // nothing of ours to strobe or smear. NVIDIA DLSS only (FSR's auto exposure has no scale). Earlier, PR 41 put the drawn peaks back over DLSS's output: they strobed
     // with the jitter, and every hold tried left trails (headset runs 2026-11-22).
     //
     // kLightGlowBrightLights (200, "Bright lights", experimental): PR 41's own method (fabz011) instead, for the lights
@@ -93,13 +97,45 @@ struct DlssRun {
     // light's peak again. Its per-view textures are made from the views' own sizes only while it is chosen (released
     // when it isn't, at a new size, another upscaler and the end). It may strobe on distant lights with the jitter.
     int lightGlow = 0;
-    double glowScaleLow = 0.01;
-    double glowScaleHigh = 0.003;
+    double glowScaleLow = 0.05;   // at night (the meter's: see kneeLevel below)
+    double glowScaleHigh = 0.01;
     // Bright lights' thresholds (PR 41's, tested in LMU on SteamVR, day and night: 20 and 4 keep the night lights'
     // bloom without sparkle in daylight; 1 and 2 caught sunlit paint and edges too).
     double highlightFloor = 20.0;
     double highlightRatio = 4.0;
     double highlightStrength = 1.0;
+    // How Low and High keep the lights (2026-11-28; headset runs and tests/lmu_glow_trail_check): the exposure alone
+    // (x0.003 everywhere, as 1.2.4) left a livery-coloured trail behind other cars, the tail lights' smear and some of
+    // the body's (DLSS saw the scene ~300x darker and kept stale history), and lowering it by day ghosted the cars. So:
+    //   - our meter reads the scene's brightness (the eyes' mean luminance as drawn, every 8th texel, texels above the
+    //     knee left out, smoothed over ~2 s): at `adaptNight` or darker the glow is full, from `adaptDay` none (as Off),
+    //     log-linear between (LMU: night 0.003-0.005, Fuji by day 0.22-0.39);
+    //   - at night DLSS's exposure is lowered to glowScaleLow (Low) / glowScaleHigh (High), and the knee (kKneeShader:
+    //     each texel's brightest channel above it squeezed before DLSS, `kneeSlope` its strength, expanded back after it)
+    //     at `kneeLevel` or `kneeRelative` times the brightness, whichever is higher: the lights alone, never a car.
+    // Bench: no trail (as Off) by day, dusk and night; at night the tail lights keep ~30% of their bloom at High.
+    double kneeLevel = 3.0, kneeSlope = 1.0, kneeRelative = 100;
+    double adaptNight = 0.01, adaptDay = 0.1;
+    // The A/B cycle (> 0: frames per step, a multiple of 90, counted only while views go through it: on track; a
+    // test): whatever light_glow says, A Off and B High in turn, the step's name in the headset at each change
+    // (dlss_glow_study_label); every 90 frames a log line measures the trail (on texels another car uncovered: the
+    // output against the view as drawn), the cars' own error, the bloom kept and its steadiness, the brightness and
+    // the knee.
+    int glowTrailCycle = 0;
+    // NVIDIA's optical flow engine beside the reprojection (engine/nvof_flow.h; an experiment, LMU: [experiment]
+    // lmu_dlss_flow): 0 off; 1 hybrid, the reprojection everywhere and the flow where something moves on its own (the
+    // other cars, in place of the CPU's tracking of them); 2 every vector the flow's (a comparison). The eyes get a flow
+    // of their own, the focus views their eye's through the remap. Needs a build with the Optical Flow SDK (CMake:
+    // NVOF_SDK_DIR) and a GPU whose driver offers NVOFA.
+    int flow = 0;
+    int flowDownscale = 2;       // the flow's input at 1/n of the eye each way (1, 2, 4)
+    int flowPerf = 2;            // NVOFA's preset: 0 slow, 1 medium, 2 fast
+    int flowGrid = 4;            // its output grid (4; 2 and 1 on Ampere and later)
+    bool flowHints = true;       // the reprojection as NVOFA's external hints
+    double flowNearM = 2.5;      // hybrid: nearer than this, the reprojection (the cockpit)
+    double flowThresholdPx = 1.5;  // hybrid: the flow where it differs from the reprojection by more (view pixels)
+    int flowMaxCost = 160;       // hybrid: blocks NVOFA matched worse than this (0-255) keep the reprojection
+    bool flowDiag = false;       // what NvOFExecute's CPU time is (nvof_flow.h Config::diag)
 };
 // DlssRun::lightGlow's Bright lights (engine/dlss_settings.h kDlssLightGlowBright).
 inline constexpr int kLightGlowBrightLights = 200;
@@ -129,6 +165,11 @@ struct DlssLive {
 void dlss_live(const DlssLive& live);
 // Checks: how long the settings must hold before a change that makes features again is taken (500 ms in the game).
 void dlss_live_settle_for_tests(int ms);
+// The glow study's cycle (DlssRun::glowTrailCycle): its step's headset label and line, and a number that changes with
+// each step (0: none yet). Any thread.
+unsigned dlss_glow_study_label(std::wstring& title, std::wstring& line);
+// The scene's brightness the glow study's meter reads (the eyes' mean luminance as drawn, smoothed; 0: none yet).
+double dlss_glow_scene_brightness();
 // Checks: the views evaluated at a lowered exposure (DlssRun::lightGlow) since the module started.
 unsigned long long dlss_light_glow_views_total();
 // Checks: the views merged with their drawn peaks (Bright lights, DlssRun::lightGlow 200) since the module started, and
@@ -196,6 +237,20 @@ struct DlssPass {
     ID3D11ShaderResourceView* focusStamps = nullptr;
     uint32_t focusStamp = 0;
     bool focusKeepTint = false;  // what takes the eye's image tinted blue (the game's coverage view)
+    // Vectors the game's side made from the game's own reprojection (the SCS games: their TAA's matrix,
+    // games/scssoftware/corner_dlss.cpp): an R16G16_FLOAT texture laid out as the scene (the eye's part from the top-left,
+    // the focus view right of it), each texel the motion to the frame before in that view's render pixels, as the
+    // module's own (x right, y down). Copied over the module's own vectors (which still give DLSS its depth); the gate
+    // checks these. Null: the module's own.
+    ID3D11Texture2D* vectorsScene = nullptr;
+    // The jitter the views were drawn with, from the game's side (the SCS games: the game's own sequence, measured, or
+    // the module's through the located FOV as it reached the eye and its focus view): pixels the image moved (x right, y
+    // down) in each view's render pixels. Off: the module's own (dlss_jitter_views, dlss_focus_jitter).
+    bool jitterGiven = false;
+    double eyeJitter[2] = {}, focusJitter[2] = {};
+    // NGX's bias-current-colour mask laid out as the scene (R8_UNORM; null: none): where the game's own TAA would drop
+    // its history (the SCS games: their G-buffer's flag). NVIDIA DLSS only.
+    ID3D11Texture2D* biasMaskScene = nullptr;
 };
 // Transparents that write depth (LMU's car glass: blended, depth written): through them DLSS would see the glass's
 // distance for the world behind it, and every pixel there would get the vector of a point half a metre away (the road
@@ -211,6 +266,11 @@ ID3D11CommandList* dlss_depth_copy_list(ID3D11DepthStencilView* depth, unsigned 
 // A focus view drawn smaller that DLSS couldn't upscale this frame is stretched to its size (soft, but in place).
 void dlss_after_resolve(ID3D11DeviceContext* context, ID3D11Resource* resolved, ID3D11DepthStencilView* depth,
                         const DlssPass& pass);
+// A focus view drawn smaller (w x h at (x, 0) of `resolved`) that won't reach dlss_after_resolve this frame (the game's
+// side left its chain to the game): stretched over its full region (ow x oh from there), as dlss_after_resolve does on
+// its own ways out. Nothing before the module has made its resources (dlss_focus_scale is 1 until then).
+void dlss_stretch_focus(ID3D11DeviceContext* context, ID3D11Resource* resolved, unsigned x, unsigned w, unsigned h,
+                        unsigned ow, unsigned oh);
 void dlss_frame_end(unsigned long long frame);
 // Checks: view `index`'s motion vectors as its last evaluation got them (0-1 the eyes, 2-3 their focus views), x and y in
 // pixels per texel, row by row. False: none yet.

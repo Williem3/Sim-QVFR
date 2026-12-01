@@ -153,6 +153,34 @@ if(FFX_SDK_DIR AND EXISTS "${FFX_SDK_DIR}/Kits/FidelityFX/upscalers/include/ffx_
   set(SIM_QVFR_FFX ON)
 endif()
 
+# NVIDIA's Optical Flow SDK headers (nvOpticalFlowCommon.h, nvOpticalFlowD3D11.h; SDK 5.x, its NvOFInterface folder), for
+# the optical flow beside DLSS's reprojected vectors (src/engine/nvof_flow.h): not in this repository. Nothing of it is
+# linked: the driver's nvofapi64.dll is loaded at run time. Unset: the code builds without it and the flow is off. Its
+# place inside a checkout, gitignored: third_party/nvidia-optical-flow-sdk (the SDK's folder, or its NvOFInterface), or
+# NVIDIA's download unzipped as it comes (third_party/Optical_Flow_SDK_<version>, its folder once or twice).
+set(SIM_QVFR_NVOF_DEFAULT "")
+file(GLOB SIM_QVFR_NVOF_UNZIPPED LIST_DIRECTORIES true
+     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/Optical_Flow_SDK_*/NvOFInterface"
+     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/Optical_Flow_SDK_*/Optical_Flow_SDK_*/NvOFInterface")
+foreach(candidate "${CMAKE_CURRENT_SOURCE_DIR}/third_party/nvidia-optical-flow-sdk/NvOFInterface"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/nvidia-optical-flow-sdk" ${SIM_QVFR_NVOF_UNZIPPED})
+  if(NOT SIM_QVFR_NVOF_DEFAULT AND EXISTS "${candidate}/nvOpticalFlowD3D11.h")
+    set(SIM_QVFR_NVOF_DEFAULT "${candidate}")
+  endif()
+endforeach()
+set(NVOF_SDK_DIR "${SIM_QVFR_NVOF_DEFAULT}" CACHE PATH "NVIDIA Optical Flow SDK headers (the folder of nvOpticalFlowD3D11.h)")
+set(SIM_QVFR_NVOF_INCLUDE "")
+foreach(candidate "${NVOF_SDK_DIR}" "${NVOF_SDK_DIR}/NvOFInterface")
+  if(NOT SIM_QVFR_NVOF_INCLUDE AND NVOF_SDK_DIR AND EXISTS "${candidate}/nvOpticalFlowD3D11.h"
+     AND EXISTS "${candidate}/nvOpticalFlowCommon.h")
+    set(SIM_QVFR_NVOF_INCLUDE "${candidate}")
+  endif()
+endforeach()
+if(SIM_QVFR_NVOF_INCLUDE)
+  # Everywhere (header-only use): engine/dlss_settings.h kOpticalFlowBuilt, the launcher's choice and the run's decision.
+  add_compile_definitions(SIM_QVFR_NVOF_BUILT)
+endif()
+
 # NVIDIA Nsight Aftermath (GPU hang dumps and markers, probe/aftermath.h): a local SDK folder, never committed, and
 # development builds only (a release never has it). Its DLL is loaded at run time from the SDK's own folder.
 set(AFTERMATH_SDK_DIR "" CACHE PATH "A local NVIDIA Nsight Aftermath SDK (its include/ and lib/x64/)")
@@ -169,7 +197,8 @@ set(SIM_QVFR_SCS_SOURCES
   src/games/scssoftware/corner_eye_order.cpp src/games/scssoftware/corner_focus.cpp
   src/games/scssoftware/corner_present.cpp src/games/scssoftware/corner_burst.cpp src/games/scssoftware/corner_diag.cpp
   src/games/scssoftware/corner_mirror_diag.cpp src/games/scssoftware/corner_anomaly.cpp
-  src/games/scssoftware/fixation.cpp)
+  src/games/scssoftware/fixation.cpp src/games/scssoftware/dlss_probe.cpp src/games/scssoftware/dlss_probe_math.cpp
+  src/games/scssoftware/corner_dlss.cpp src/games/scssoftware/dlss_chain.cpp)
 
 # X-Plane 12: built into the core (stable), or as its own game mod (nightly, SIM_QVFR_XPLANE_AS_MOD), mods/xplane/sim-qvfr-xplane.dll.
 # Its early start then runs from the Vulkan layer's vkCreateInstance (vk_early_layer.cpp), outside the loader lock.
@@ -217,7 +246,7 @@ add_library(sim_qvfr_core STATIC
   src/probe/probe.cpp src/probe/hang_watch.cpp src/probe/aftermath.cpp
   src/probe/d3d11_capture.cpp src/probe/d3d12_trace.cpp src/probe/dred.cpp src/probe/pass_census.cpp src/probe/pix_capture.cpp src/probe/cpp_exceptions.cpp src/probe/gpu_frame_timer.cpp src/probe/d3d11_compose_timer.cpp src/probe/gpu_load.cpp src/probe/cpu_load.cpp src/probe/cpu_placement.cpp src/probe/cpu_isolation.cpp src/probe/cpu_profile.cpp src/probe/vram_census.cpp src/probe/run_exit.cpp
   src/probe/d3d12_vtable_index.c
-  src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp
+  src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp
   src/quad/compositor.cpp src/quad/helmet_pieces.cpp src/quad/d3d11_compositor.cpp src/quad/d3d11_view_resample.cpp src/quad/d3d11_depth_probe.cpp src/quad/d3d11_fixation.cpp src/quad/focus_outline.cpp src/quad/settings_menu.cpp src/quad/menu_panel.cpp
   src/quad/osd.cpp src/quad/osd_panel.cpp src/quad/showcase.cpp src/quad/shared_state.cpp src/quad/qvfr_optimizer.cpp src/cheeky/cheeky_host.cpp
   src/input/hotkeys.cpp src/profile/profiles.cpp src/input/pad_input.cpp)
@@ -272,6 +301,12 @@ if(SIM_QVFR_FFX)
     "${FFX_SDK_DIR}/Kits/FidelityFX/api/include" "${FFX_SDK_DIR}/Kits/FidelityFX/upscalers/include")
   set_property(SOURCE src/engine/fsr_upscale.cpp APPEND PROPERTY COMPILE_DEFINITIONS SIM_QVFR_FFX)
 endif()
+if(SIM_QVFR_NVOF_INCLUDE)
+  # Only nvof_flow.cpp includes NVIDIA's optical flow headers.
+  set_property(SOURCE src/engine/nvof_flow.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${SIM_QVFR_NVOF_INCLUDE}")
+  set_property(SOURCE src/engine/nvof_flow.cpp APPEND PROPERTY COMPILE_DEFINITIONS SIM_QVFR_NVOF)
+  message(STATUS "NVIDIA Optical Flow SDK headers: ${SIM_QVFR_NVOF_INCLUDE}")
+endif()
 # C, and C-style COM declarations (CINTERFACE before its includes).
 set_source_files_properties(src/probe/d3d12_vtable_index.c src/engine/d3d11_vtables.cpp
   PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
@@ -317,12 +352,21 @@ add_custom_command(TARGET sim_qvfr POST_BUILD
 if(SIM_QVFR_SCS_AS_MOD)
   # The SCS games as a game mod: their sources, the core's services through the host table (mod_api/core_shim.cpp)
   # and the stateless helpers they draw with. No core library: everything with process-wide state stays the core's.
+  # With their own DLSS in the game's anti-aliasing chain (corner_dlss.cpp): the engine's DLSS / FSR views, the D3D12
+  # bridge FSR runs on, as LMU's mod has them; NVIDIA's and AMD's DLLs stay beside the layer (found from the core's folder).
   add_library(sim_qvfr_scs SHARED ${SIM_QVFR_SCS_SOURCES} src/games/scssoftware/mod_export.cpp
-    src/mod_api/core_shim.cpp src/quad/d3d11_fixation.cpp src/quad/d3d11_depth_probe.cpp src/probe/d3d11_capture.cpp)
-  target_include_directories(sim_qvfr_scs PRIVATE src ${THIRD_PARTY}/openxr/include)
+    src/mod_api/core_shim.cpp src/quad/d3d11_fixation.cpp src/quad/d3d11_depth_probe.cpp src/probe/d3d11_capture.cpp
+    src/engine/dlss_views.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp
+    src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/engine/nvapi_gpus.cpp src/engine/code_shapes.cpp)
+  target_include_directories(sim_qvfr_scs PRIVATE src ${THIRD_PARTY}/openxr/include ${THIRD_PARTY}/minhook/include)
   target_compile_definitions(sim_qvfr_scs PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX SIM_QVFR_MOD_BUILD)
   target_compile_options(sim_qvfr_scs PRIVATE /W4 /permissive- /utf-8)
-  target_link_libraries(sim_qvfr_scs PRIVATE d3d11 dxgi d3dcompiler windowscodecs ole32 dxguid)
+  if(SIM_QVFR_NGX)
+    target_include_directories(sim_qvfr_scs PRIVATE "${NGX_SDK_DIR}/include")
+    target_compile_definitions(sim_qvfr_scs PRIVATE SIM_QVFR_NGX)
+    target_link_libraries(sim_qvfr_scs PRIVATE debug "${NGX_SDK_DIR}/nvsdk_ngx_s_dbg.lib" optimized "${NGX_SDK_DIR}/nvsdk_ngx_s.lib")
+  endif()
+  target_link_libraries(sim_qvfr_scs PRIVATE d3d12 d3d11 dxgi d3dcompiler windowscodecs ole32 dxguid bcrypt)
   set_target_properties(sim_qvfr_scs PROPERTIES OUTPUT_NAME sim-qvfr-scs
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>/mods/scs)
   sim_qvfr_version_info(sim_qvfr_scs sim-qvfr-scs.dll VFT_DLL "Sim-QVFR game mod: ATS and ETS2")
@@ -401,7 +445,7 @@ if(SIM_QVFR_LMU_AS_MOD)
   # FSR runs on, the DXBC twins it makes), the core's services through the host table (mod_api/core_shim.cpp: logs, code
   # patches, the one MinHook, the D3D11 context hooks, the multi-view shader service, frame parts, the capture hotkey).
   add_library(sim_qvfr_lmu SHARED ${SIM_QVFR_LMU_SOURCES} src/games/lmu/mod_export.cpp src/mod_api/core_shim.cpp
-    src/engine/dlss_views.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp
+    src/engine/dlss_views.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp
     src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/engine/dxbc_patch.cpp src/engine/object_vtable.cpp
     src/engine/d3d11_vtables.cpp src/engine/nvapi_gpus.cpp src/engine/code_shapes.cpp src/probe/d3d11_capture.cpp
     src/quad/d3d11_view_resample.cpp src/quad/d3d11_fixation.cpp src/quad/d3d11_depth_probe.cpp src/games/multi_view.cpp
@@ -603,8 +647,8 @@ if(SIM_QVFR_NGX)
   target_compile_options(lmu_dlss_check PRIVATE /W4 /permissive- /utf-8)
   target_link_libraries(lmu_dlss_check PRIVATE sim_qvfr_core d3d11)
   # The lights' glow under DLSS: bloom kept, strobe, spread (tests/lmu_glow_check.cpp), and what its lower exposure
-  # costs the rest of the picture (tests/dlss_exposure_check.cpp).
-  foreach(glow_check lmu_glow_check dlss_exposure_check)
+  # costs the rest of the picture (tests/dlss_exposure_check.cpp); its trail behind other cars (tests/lmu_glow_trail_check.cpp).
+  foreach(glow_check lmu_glow_check dlss_exposure_check lmu_glow_trail_check)
     sim_qvfr_test(${glow_check} tests/${glow_check}.cpp)
     target_include_directories(${glow_check} PRIVATE src ${THIRD_PARTY}/openxr/include)
     target_compile_definitions(${glow_check} PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -679,6 +723,20 @@ target_include_directories(scs_fixation_test PRIVATE src ${THIRD_PARTY}/openxr/i
 target_compile_definitions(scs_fixation_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(scs_fixation_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(scs_fixation_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
+# Offline check of the SCS games' DLSS probe's matrix reading (tests/scs_dlss_probe_test.cpp).
+sim_qvfr_test(scs_dlss_probe_test tests/scs_dlss_probe_test.cpp)
+target_include_directories(scs_dlss_probe_test PRIVATE src)
+target_compile_definitions(scs_dlss_probe_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(scs_dlss_probe_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(scs_dlss_probe_test PRIVATE sim_qvfr_core)
+
+# Offline check of the SCS games' own DLSS: the chain's fingerprints, the game's jitter tracked, the vectors' maths (tests/scs_dlss_test.cpp).
+sim_qvfr_test(scs_dlss_test tests/scs_dlss_test.cpp)
+target_include_directories(scs_dlss_test PRIVATE src)
+target_compile_definitions(scs_dlss_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(scs_dlss_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(scs_dlss_test PRIVATE sim_qvfr_core)
 
 # Offline check of the API path's depth terms from a focus view's inverse projection (tests/ace_fixation_test.cpp).
 sim_qvfr_test(ace_fixation_test tests/ace_fixation_test.cpp)
@@ -1037,7 +1095,7 @@ configure_file(src/launcher/version.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/l
 # object as it did when they were its own sources (none has a static initializer, so their order doesn't matter).
 add_library(sim_qvfr_launcher_shared OBJECT src/games/games.cpp src/launcher/settings.cpp
   src/launcher/settings_per_game.cpp src/launcher/settings_runtime.cpp src/launcher/settings_readouts.cpp src/launcher/launch_watch.cpp
-  src/launcher/game_tabs.cpp src/launcher/lmu_game_settings.cpp src/launcher/game_settings_snapshot.cpp src/launcher/report.cpp src/launcher/launch_plan.cpp src/launcher/layer_order.cpp
+  src/launcher/game_tabs.cpp src/launcher/lmu_game_settings.cpp src/launcher/game_settings_snapshot.cpp src/launcher/scs_game_config.cpp src/launcher/report.cpp src/launcher/launch_plan.cpp src/launcher/layer_order.cpp
   src/launcher/explicit_layers.cpp src/launcher/session_history.cpp src/launcher/preflight.cpp src/input/hotkeys.cpp
   src/launcher/leftovers.cpp
   src/launcher/log_retention.cpp src/launcher/signature_check.cpp src/launcher/mod_catalog.cpp src/launcher/mod_update.cpp src/launcher/game_picker.cpp src/launcher/crash_blame.cpp src/launcher/safe_mode.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp
@@ -1045,7 +1103,7 @@ add_library(sim_qvfr_launcher_shared OBJECT src/games/games.cpp src/launcher/set
 target_include_directories(sim_qvfr_launcher_shared PRIVATE src)
 target_compile_definitions(sim_qvfr_launcher_shared PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(sim_qvfr_launcher_shared PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(sim_qvfr_launcher_shared PUBLIC bcrypt winhttp version wintrust crypt32 wevtapi)
+target_link_libraries(sim_qvfr_launcher_shared PUBLIC bcrypt winhttp version wintrust crypt32 wevtapi shell32 ole32)
 target_precompile_headers(sim_qvfr_launcher_shared PRIVATE ${SIM_QVFR_PCH})
 
 # Local analysis tools (src/probe/local_analysis.h): the developer's own, in a folder outside the repository, never
@@ -1164,6 +1222,12 @@ target_include_directories(lmu_game_settings_test PRIVATE src)
 target_compile_definitions(lmu_game_settings_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(lmu_game_settings_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(lmu_game_settings_test PRIVATE sim_qvfr_launcher_shared)
+# The SCS games' anti-aliasing set to TAA for their DLSS: config.cfg's r_aa line alone (tests/scs_game_config_test.cpp).
+sim_qvfr_test(scs_game_config_test tests/scs_game_config_test.cpp)
+target_include_directories(scs_game_config_test PRIVATE src)
+target_compile_definitions(scs_game_config_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(scs_game_config_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(scs_game_config_test PRIVATE sim_qvfr_launcher_shared)
 sim_qvfr_test(game_settings_snapshot_test tests/game_settings_snapshot_test.cpp)
 target_include_directories(game_settings_snapshot_test PRIVATE src)
 target_compile_definitions(game_settings_snapshot_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)

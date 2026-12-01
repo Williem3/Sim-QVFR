@@ -78,7 +78,7 @@ enum Ctl {
     // folder (Choose…, Use included), the focus views' mode and preset, the eyes' preset, texture sharpening, the other
     // cars' motion, the lights' glow.
     kDlssOn, kDlssFolder, kDlssIncluded, kDlssFocusMode, kDlssFocusPreset, kDlssEyePreset, kDlssSharpening,
-    kDlssCarVectors, kDlssGlow,
+    kDlssCarVectors, kDlssCarMotion, kDlssGlow,
     // DLSS-NR on those views ([dlss_nr], DLSS pane): on, the player's nvngx_dlssnr.dll (Choose…), the model's settings,
     // where it runs relative to DLSS, the working sizes, the edge blend, the periphery and how much of it.
     kNrOn, kNrFolder, kNrIntensity, kNrStyle, kNrPreset, kNrLocalTone, kNrLocalStructure, kNrAutoMask, kNrOrder,

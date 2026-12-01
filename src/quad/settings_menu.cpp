@@ -452,7 +452,7 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
             add({MenuItem::ColorExposure, MenuItem::ColorBrightness, MenuItem::ColorContrast, MenuItem::ColorSaturation});
         if (menu.launch.carLighting) {  // Game Lighting Enhancement: the switch, its values while it is on
             add({MenuItem::HeadCarLight, MenuItem::CarLightOn});
-            if (v.carLight.on)
+            if (v.carLight.on && !menu.launch.carLightFlowOff)  // its values only while it can run
                 add({MenuItem::CarLightQuality, MenuItem::CarLightFill, MenuItem::CarLightOcclusion,
                      MenuItem::CarLightHighlights,
                      MenuItem::CarLightGloss, MenuItem::CarLightSmooth, MenuItem::CarLightShadows,
@@ -524,7 +524,11 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
             const bool fsr = fsr_runs(menu);
             if (v.dlss.on && l.fsr && !l.fsrPc)
                 items.push_back(MenuItem::DlssUpscaler);
-            if (v.dlss.on && fsr)
+            if (v.dlss.on && l.dlssInGameChain && fsr)  // the SCS games: no texture sharpening or light glow
+                items.push_back(MenuItem::DlssFocusMode);
+            else if (v.dlss.on && l.dlssInGameChain)
+                add({MenuItem::DlssFocusMode, MenuItem::DlssFocusPreset, MenuItem::DlssEyePreset});
+            else if (v.dlss.on && fsr)
                 add({MenuItem::DlssFocusMode, MenuItem::DlssSharpening, MenuItem::DlssLightGlow});
             else if (v.dlss.on)
                 add({MenuItem::DlssFocusMode, MenuItem::DlssFocusPreset, MenuItem::DlssEyePreset, MenuItem::DlssSharpening,
@@ -832,6 +836,8 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
                              menu.launch.runtimeFocusHeight);
         return true;
     }
+    if (item == MenuItem::CarLightOn && menu.launch.carLightFlowOff)  // greyed: off while the optical flow runs
+        return false;
     if (item == MenuItem::Outline || item == MenuItem::EyeTracking || item == MenuItem::Overlay || item == MenuItem::Clock ||
         item == MenuItem::Clock24 || item == MenuItem::Crop ||
         item == MenuItem::Helmet || item == MenuItem::HelmetDebug || item == MenuItem::HelmetDetail ||
@@ -1186,6 +1192,11 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
     if (page == MenuPage::Headset || page == MenuPage::Game)
         return notes;
     if (page == MenuPage::Color && section == MenuItem::HeadCarLight) {
+        if (menu.launch.carLightFlowOff) {
+            notes.push_back(lang::tr(L"Off while Optical flow is used for DLSS car motion"));
+            notes.push_back(lang::tr(L"Choose Tracking for the cars’ motion in the launcher to have it back next launch"));
+            return notes;
+        }
         if (menu.values.carLight.on && !menu.launch.carLightReady)
             notes.push_back(lang::tr(L"Starts at the next launch (it was off when the game started)"));
         if (menu.values.carLight.on)
@@ -1204,6 +1215,17 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
     if (section == MenuItem::HeadFg) {
         if (menu.cheeky.values.fg)
             notes.push_back(lang::tr(L"Needs OpenXR Toolkit's Turbo mode and other frame generation off"));
+        return notes;
+    }
+    if (section == MenuItem::HeadDlss && menu.launch.ownDlss && menu.launch.dlssInGameChain) {
+        // The SCS games: DLSS in the game's own anti-aliasing chain.
+        if (menu.values.dlss.on && !menu.dlssWaiting.empty())
+            notes.push_back(menu.dlssWaiting);  // in the player's language already (layer/menu.cpp)
+        notes.push_back(lang::tr(L"Needs the game's anti-aliasing on TAA: the launcher sets it before each launch"));
+        if (menu.values.dlss.on && menu.values.dlss.focusScale < 100)
+            notes.push_back(lang::tr(L"Focus view drawn smaller and upscaled by DLSS: less GPU, a little softer"));
+        notes.push_back(lang::tr(fsr_runs(menu) ? I18N(L"Each change rebuilds FSR: a short stutter")
+                                                : I18N(L"Each change rebuilds DLSS: a short stutter")));
         return notes;
     }
     if (section == MenuItem::HeadDlss && menu.launch.ownDlss && fsr_runs(menu)) {
@@ -1508,7 +1530,7 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
         else if (items[i] == MenuItem::ColorOn)
             line.value = on_off(v.color.on);
         else if (items[i] == MenuItem::CarLightOn)
-            line.value = on_off(v.carLight.on);
+            line.value = menu.launch.carLightFlowOff ? w.t(I18N(L"Off (optical flow)")) : on_off(v.carLight.on);
         else if (items[i] == MenuItem::CarLightQuality) {
             static const wchar_t* const kNames[kCarLightPresets] = {I18N(L"Low"), I18N(L"Medium"), I18N(L"High")};
             const int p = car_lighting_preset_of(v.carLight);

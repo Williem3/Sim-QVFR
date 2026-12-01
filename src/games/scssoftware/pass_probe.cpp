@@ -11,6 +11,7 @@
 
 #include "../../engine/context_hooks.h"
 #include "../../log.h"
+#include "dlss_probe.h"
 
 namespace scs {
 
@@ -223,6 +224,7 @@ PassTracker::Bind read_bind(UINT count, ID3D11RenderTargetView* const* rtvs, ID3
 }
 
 void on_targets(ID3D11DeviceContext*, UINT count, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv) {
+    dlss_probe_targets(count, rtvs, dsv);  // [experiment] scs_dlss_probe (log only)
     const DWORD self = GetCurrentThreadId();
     if (g.thread && self != g.thread) {
         ++g.otherThreadBinds;
@@ -246,7 +248,8 @@ void on_targets(ID3D11DeviceContext*, UINT count, ID3D11RenderTargetView* const*
     g.tracker.bind(b, t);
 }
 
-void on_draw(ID3D11DeviceContext*, simqvfr::context_hooks::Entry entry, UINT, UINT instances) {
+void on_draw(ID3D11DeviceContext*, simqvfr::context_hooks::Entry entry, UINT count, UINT instances) {
+    dlss_probe_draw(entry, count, instances);
     if (!g.thread || GetCurrentThreadId() != g.thread)
         return;
     const bool instanced = entry == simqvfr::context_hooks::kDrawIndexedInstanced ||
@@ -254,7 +257,10 @@ void on_draw(ID3D11DeviceContext*, simqvfr::context_hooks::Entry entry, UINT, UI
     g.tracker.draw(instanced);
 }
 
-void on_execute(ID3D11DeviceContext*, ID3D11CommandList*) { ++g.lists; }
+void on_execute(ID3D11DeviceContext*, ID3D11CommandList*) {
+    ++g.lists;
+    dlss_probe_command_list();
+}
 
 }  // namespace
 
@@ -286,12 +292,14 @@ bool install_now(ID3D11Device* device) {
     const uint32_t wanted = (1u << ch::kOMSetRenderTargets) | (1u << ch::kOMSetRenderTargetsAndUavs) |
                             (1u << ch::kDrawIndexed) | (1u << ch::kDraw) | (1u << ch::kDrawIndexedInstanced) |
                             (1u << ch::kDrawInstanced) | (1u << ch::kDrawIndexedInstancedIndirect) |
-                            (1u << ch::kDrawInstancedIndirect) | (1u << ch::kExecuteCommandList);
+                            (1u << ch::kDrawInstancedIndirect) | (1u << ch::kExecuteCommandList) | dlss_probe_entries();
+    dlss_probe_observers(o);  // (after ours: the command lists stay this probe's count)
     if (!ch::install(context.Get(), wanted, o)) {
         simqvfr::log_line("scs pass probe: the context couldn't be hooked: off");
         return false;
     }
     g.context = context.Get();
+    dlss_probe_start(device);
     simqvfr::log_line("scs pass probe: on (log only): eye passes found from the D3D11 render-target binds, timed on the "
                       "render thread; a summary every 900 frames");
     return true;
@@ -303,6 +311,7 @@ void end_now() {
     g.summary = PassSummary{};
     g.context = nullptr;
     g.thread = 0;  // the next session's first G-buffer bind names its thread again
+    dlss_probe_stop();
 }
 
 }  // namespace

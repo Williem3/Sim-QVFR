@@ -197,7 +197,7 @@ int choice_items(Ctl owner, std::vector<std::wstring>& items) {
                 items.push_back(tr(p.name));
             }
     } else if (owner == kDlssFocusMode || owner == kDlssFocusPreset || owner == kDlssEyePreset ||
-               owner == kDlssSharpening || owner == kDlssGlow) {  // DLSS in LMU
+               owner == kDlssSharpening || owner == kDlssGlow || owner == kDlssCarMotion) {  // DLSS in LMU
         const auto fill = [&items, &selected](const auto& list, int value) {
             items.clear();
             for (const DlssChoice& c : list)
@@ -212,6 +212,8 @@ int choice_items(Ctl owner, std::vector<std::wstring>& items) {
             fill(kDlssFocusPresets, app.s.dlss.focusPreset);
         else if (owner == kDlssEyePreset)
             fill(kDlssEyePresets, app.s.dlss.eyePreset);
+        else if (owner == kDlssCarMotion)
+            fill(kDlssCarMotionSources, app.s.dlss.carMotion);
         else if (owner == kDlssGlow && fsr_pc())  // the FSR card: Off and Bright lights
             fill(kFsrLightGlow, app.s.dlss.lightGlow);
         else if (owner == kDlssGlow)
@@ -296,6 +298,7 @@ bool segmented_ctl(Ctl id) {
     case kNightQuality:
     case kDlssFocusPreset:
     case kDlssEyePreset:
+    case kDlssCarMotion:
     case kNrOrder:
     case kFgMultiplier:
     case kFgScale:
@@ -497,6 +500,9 @@ void choose(Ctl owner, int option) {
         app.s.dlss.focusPreset = kDlssFocusPresets[std::clamp(option, 0, static_cast<int>(std::size(kDlssFocusPresets)) - 1)].value;
     else if (owner == kDlssEyePreset)
         app.s.dlss.eyePreset = kDlssEyePresets[std::clamp(option, 0, static_cast<int>(std::size(kDlssEyePresets)) - 1)].value;
+    else if (owner == kDlssCarMotion)
+        app.s.dlss.carMotion =
+            kDlssCarMotionSources[std::clamp(option, 0, static_cast<int>(std::size(kDlssCarMotionSources)) - 1)].value;
     else if (owner == kDlssGlow && fsr_pc())  // the FSR card: Off and Bright lights
         app.s.dlss.lightGlow = kFsrLightGlow[std::clamp(option, 0, static_cast<int>(std::size(kFsrLightGlow)) - 1)].value;
     else if (owner == kDlssGlow)

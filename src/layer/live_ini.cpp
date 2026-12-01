@@ -437,7 +437,9 @@ void live_reload() {
     cheeky_apply_settings(s->cheeky, s->live.gaze);
     if (const bool fg = cheeky_fg_set(s->cheeky); experiment.fgSet.exchange(fg) != fg)
         logf("live: Cheeky's frame generation %s", fg ? "set to run (turbo stays off)" : "off");
-    if (experiment.views4 && (game_features().sideLoadedDlss || game->qvfr_focus_dlss())) {
+    // (The SCS games run their QVFR in the D3D11 layer, views4 off: their own DLSS takes the settings too.)
+    if ((experiment.views4 || game_features().layerMultiView) &&
+        (game_features().sideLoadedDlss || game->qvfr_focus_dlss())) {
         game->qvfr_set_dlss(s->menu.dlss);  // [dlss], read with the menu's values: the adapter applies a change
         game->qvfr_set_nr(s->menu.nr);      // [dlss_nr] likewise
     }

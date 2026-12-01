@@ -525,6 +525,13 @@ Left for later:
   installed through the host (44 d3d11 functions), the multi-view shaders through the host (93 converted, none
   failed), and the corner and focus view on.
 
+**Their DLSS in the mod** (2026-11-30, feature/nightly-dev-sync, from development's SCS DLSS): `sim-qvfr-scs.dll` links
+the engine's DLSS / FSR views as LMU's mod does (NVIDIA's and AMD's DLLs stay in `layer\`, found from the core's
+folder). The three GameAdapter methods it needs from the core cross as Sim-QVFR's own mod extension
+`sqvfr.dlss_chain` v1 (`mod_ext.h`: `views_located`, `reference_space_created`, `dlss_waiting`), so ABI 1's tables are
+unchanged and the mod's `minSimQvfr` stays 2.0.0 (no 2.0.0 core without the extension was ever published). The DLSS probe's
+shader observer (development builds only, log only) isn't offered to a mod. Not yet checked in a headset.
+
 ## Phase 4, next: X-Plane as its own DLL
 
 - **The option.** `-DSIM_QVFR_XPLANE_AS_MOD=ON` (nightly: on). X-Plane's sources leave the core and become

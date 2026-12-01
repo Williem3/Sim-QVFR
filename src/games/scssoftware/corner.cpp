@@ -19,6 +19,7 @@
 #include "../../quad/corner_fit.h"
 #include "../../quad/showcase.h"
 #include "corner_rules.h"
+#include "dlss_probe.h"
 #include "fixation.h"
 #include "pass_probe.h"
 
@@ -93,11 +94,11 @@ void take_frame_end() {
                           corner, g.percent, wantFocus, wantY, density * 100, g.focusPercent, g.focusPercentY, g.density * 100,
                           why, fit.densityCapped ? "; the density held to what fits" : "");
             g.percent = static_cast<float>(corner);
-            const float oldFx = g.focusPercent ? focus_fx() : 0, oldFy = g.focusPercent ? focus_fy() : 0;
+            const float oldFx = g.focusPercent ? focus_fx_full() : 0, oldFy = g.focusPercent ? focus_fy_full() : 0;
             g.focusPercent = wantFocus;
             g.focusPercentY = wantY;
             g.density = density;
-            if (wantFocus && (focus_fx() != oldFx || focus_fy() != oldFy)) {  // the twins are the old region's size
+            if (wantFocus && (focus_fx_full() != oldFx || focus_fy_full() != oldFy)) {  // the twins are the old region's size
                 g.texes.clear();
                 g.twinViews.clear();
                 g.twinBytes = 0;
@@ -133,6 +134,7 @@ void take_frame_end() {
                           kBurstFrames, g.jumpBursts);
         }
     }
+    dlss_frame();  // Sim-QVFR's own DLSS (corner_dlss.cpp): the frame before's readbacks, this frame's boxes
     g.gbufferTex.Reset();
     if (g.active) {
         g.active = false;
@@ -220,6 +222,7 @@ void take_frame_end() {
 }
 
 void on_targets(ID3D11DeviceContext*, UINT count, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv) {
+    dlss_probe_targets(count, rtvs, dsv);  // [experiment] scs_dlss_probe (log only, dev builds)
     if (session_ending())
         return;
     const DWORD self = GetCurrentThreadId();
@@ -242,6 +245,7 @@ void on_targets(ID3D11DeviceContext*, UINT count, ID3D11RenderTargetView* const*
         simqvfr::logf("scs corner: following thread %lu (its first G-buffer bind)", static_cast<unsigned long>(self));
     }
     take_frame_end();
+    dlss_targets(count, rtvs, dsv);  // Sim-QVFR's own DLSS: the passes' bounds and depth
     if (gbuffer && w * h >= g.eyeW * g.eyeH && (w != g.eyeW || h != g.eyeH)) {
         g.eyeW = w;
         g.eyeH = h;
@@ -374,7 +378,10 @@ bool on_scissors(ID3D11DeviceContext*, UINT count, const D3D11_RECT* in, D3D11_R
     return true;
 }
 
-void on_draw(ID3D11DeviceContext*, ch::Entry entry, UINT count, UINT) {
+void on_draw(ID3D11DeviceContext*, ch::Entry entry, UINT count, UINT instances) {
+    dlss_probe_draw(entry, count, instances);  // (log only)
+    // Sim-QVFR's own DLSS takes this draw's place (the game's SMAA and TAA): not drawn, nor replayed (on_draw_after).
+    g.dlssSkip = !session_ending() && dlss_draw(entry, count);
     g.instancedDraw = false;
     if (session_ending() || !g.active || GetCurrentThreadId() != g.thread)
         return;
@@ -473,6 +480,7 @@ void on_draw(ID3D11DeviceContext*, ch::Entry entry, UINT count, UINT) {
 }
 
 void on_draw_after(ID3D11DeviceContext*, ch::Entry entry, UINT count, UINT, UINT start) {
+    const bool skipped = std::exchange(g.dlssSkip, false);  // DLSS took the game's draw: no replay of it
     if (g.gamePs) {  // the game's pixel shader again (its own-pixel-loads twin drew)
         g.context->PSSetShader(g.gamePs, nullptr, 0);
         g.gamePs->Release();
@@ -506,7 +514,7 @@ void on_draw_after(ID3D11DeviceContext*, ch::Entry entry, UINT count, UINT, UINT
     // with every scene. The full-size upsample that follows is replayed, reading the eye's half-size occlusion and
     // depth through the box (twin_of fills a twin from the eye where the region has no content), against the focus
     // view's own full-size depth. Ctrl+Alt+A: the focus view's own occlusion again, live.
-    if (entry == ch::kDraw && count == 3 && focus_on() && g.active && g.cut &&
+    if (!skipped && entry == ch::kDraw && count == 3 && focus_on() && g.active && g.cut &&
         (g.ownOcclusion ? g.boundW * 2 + 2 >= g.eyeW : g.boundW == g.eyeW) && GetCurrentThreadId() == g.thread) {
         const unsigned n = ++g.frameReplay;
         const bool large = psCount > kLargeRange;
@@ -683,6 +691,7 @@ void release_all() {
     if (g.context)
         two_views(false);
     fixation_stop();
+    dlss_release();  // NGX's features and our textures belong to the session's device
     gpu_times_reset();
     simqvfr::aftermath::detach();
     if (g.gameVs) {
@@ -811,6 +820,7 @@ void end_now() {
     for (int i = 0; i < 500 && g.restore.load(std::memory_order_acquire) == 2; ++i)
         Sleep(1);
     ch::uninstall();  // (again: a no-op unless that wait ran out)
+    dlss_probe_stop();
     simqvfr::logf("scs corner: at session end: %llu frames, %llu with the eyes in the corner",
                   static_cast<unsigned long long>(g.stats.frames), static_cast<unsigned long long>(g.stats.cornerFrames));
     release_all();  // the session's swapchains go with it (ATS makes new ones when its AA setting changes)
@@ -896,11 +906,14 @@ bool install_now(ID3D11Device* device, int percent, int focusPercent) {
     } else if (focusPercent > 0) {
         simqvfr::logf("scs focus: off: %d%% doesn't fit beside a %d%% corner", focusPercent, percent);
     }
+    wanted |= dlss_probe_entries();  // [experiment] scs_dlss_probe: Map, UpdateSubresource, command lists, indexed draws
+    dlss_probe_observers(o);
     if (!ch::install(g.context.Get(), wanted, o)) {
         simqvfr::log_line("scs corner: the context couldn't be hooked: off");
         release_all();
         return false;
     }
+    dlss_probe_start(device);
     simqvfr::logf("scs corner: on: each eye drawn into the top-left %d%% of its targets on each axis (log of the first "
                   "rewritten draws follows; a summary every 900 frames)",
                   percent);

@@ -20,6 +20,7 @@
 // the fallback when an image can't be found. Frames without an eye pass (the menus) are left as the game drew them.
 #pragma once
 
+#include "../../engine/dlss_views.h"
 #include "../../xr.h"
 
 #include <cstdint>
@@ -98,5 +99,37 @@ int corner_way();
 CornerStats corner_stats();
 // xrDestroySession (the game's main thread): observing stops at once; everything is released at the next xrEndFrame.
 void corner_session_end();
+
+// Sim-QVFR's own DLSS (or AMD FSR) on the SCS games (corner_dlss.cpp; engine/dlss_views.h): in each eye's anti-aliasing
+// chain after both eyes are drawn, in place of the game's SMAA and TAA, on the corner and the focus view. The game's TAA
+// must run (in-game anti-aliasing on TAA, r_aa 5 or 6 in the game's config.cfg; the launcher sets it): its
+// reprojection gives the world's vectors, and its jitter stays in the projection. The focus view: DLAA, or drawn smaller
+// and upscaled by DLSS super resolution (run.focusScale, live; dlss_chain.h focus_side_px). Set at launch (the adapter:
+// [dlss] and [experiment] scs_dlss_*), before the session.
+struct CornerDlss {
+    simqvfr::DlssRun run;  // the engine's (views 0: off at launch; [dlss] on turns it on live)
+    // The jitter handed to DLSS: 0 what the game's projection was measured to carry (its own sequence, predicted from 16
+    // frames before; ours too where ourJitter also moves the FOV), 1 ours alone (the game's taken as none), 2 none.
+    int jitter = 0;
+    bool ourJitter = false;  // the located FOV moved by the engine's sequence (scs_dlss_our_jitter)
+    // The vectors: 0 the TAA's reprojection as the TAA uses it, 1 the same without its row 8 offset, 2 the engine's own
+    // (OpenXR's poses: the world wrong while driving; an A/B), 3 zero.
+    int vectors = 0;
+    int flip = 0;     // the jitter handed to DLSS negated: bit 0 x, bit 1 y
+    bool cab = true;  // the cab's box about the head: moved with the head alone (the located poses)
+    double cabBox[6] = {1.0, 2.0, 1.5, 1.0, 1.5, 2.5};  // metres left, right, down, up, front, back of the head
+};
+void corner_dlss_configure(const CornerDlss& config);
+// The player's [dlss] settings, live (any thread; taken between frames): on, presets, upscaler, the focus view's mode
+// (percent of its size each way: 100 DLAA, less super resolution; its features made again, a short hitch).
+void corner_dlss_live(bool on, int eyePreset, int focusPreset, int upscaler, int focusScale);
+// Why DLSS doesn't run now, for the headset menu (an English sentence, I18N-marked; any thread): null while it runs or
+// is off by the player's choice.
+const wchar_t* corner_dlss_waiting();
+// Every stereo xrLocateViews, last (any thread): the views as the game gets them noted (poses and FOV for the vectors
+// and the jitter); with CornerDlss::ourJitter, the FOV moved.
+void corner_dlss_located(const XrViewLocateInfo* info, XrView* views, uint32_t count);
+// Every xrEndFrame: the frame's display time (which located views the next frame is drawn with).
+void corner_dlss_submitted(XrTime displayTime);
 
 }  // namespace scs

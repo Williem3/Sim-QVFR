@@ -122,6 +122,9 @@ Texture2D<float4> nowIn : register(t0);
 Texture2D<float4> beforeIn : register(t1);
 Texture2D<float> depthIn : register(t2);
 Texture2D<float> depthBeforeIn : register(t3);
+#ifdef VEC
+Texture2D<float2> vecIn : register(t4);  // the view's vectors as given (DlssPass::vectorsScene), render pixels
+#endif
 SamplerState linearClamp : register(s0);
 float4 vs(uint id : SV_VertexID) : SV_Position {
     float2 uv = float2((id << 1) & 2, id & 2);
@@ -193,10 +196,19 @@ Out ps(float4 pos : SV_Position) {
             bool car = extra.x > 0 ? in_car(ndc, d) : metres > 0 && metres < 8;
             bool on;
             float predicted;
+#ifdef VEC
+            // The game's side's vectors (DlssPass::vectorsScene): where they say the point was, the frame before's
+            // colour at its own jitter; its depth taken as unchanged (a small move).
+            float2 v = vecIn.Load(int3(p, 0));
+            a = c + v / js.zw + float2(0.5 * extra.y, -0.5 * extra.z);
+            predicted = d;
+            on = all(a > 0) && all(a < 1);
+#else
             if (car && extra.x > 0)
                 on = where(ndc, d, R2, a, predicted);
             else
                 on = where(ndc, d, R, a, predicted);
+#endif
             if (!on)
                 continue;
             float now = tent(nowIn, c);
@@ -379,6 +391,149 @@ float2 ps(float4 pos : SV_Position) : SV_Target {
     float a = after.Load(int3(p, 0));
 #endif
     return float2(before.Load(int3(p, 0)), a);
+}
+)";
+
+// The lights' glow's highlight knee (DlssRun::kneeLevel): each texel's brightest channel above the knee (extra.x) compressed
+// (extra.z 0: before DLSS) or expanded back (1: after it), log-like with strength extra.y (1: K (1 + ln(m / K))), its
+// hue kept. Below the knee nothing changes, so DLSS sees the scene at its own exposure and only the lights squeezed.
+inline constexpr char kKneeShader[] = R"(
+cbuffer C : register(b0) {
+    row_major float4x4 R, R2;
+    float4 js, origin, extra;
+};
+Texture2D<float4> src : register(t0);
+float4 ps(float4 pos : SV_Position) : SV_Target {
+    float4 c = src.Load(int3(pos.xy, 0));
+    float m = max(c.r, max(c.g, c.b));
+    float K = extra.x, s = max(extra.y, 1e-3);
+    if (K > 0 && m > K) {
+        float n = extra.z < 0.5 ? K * (1 + log(1 + s * (m / K - 1)) / s)
+                                : K * (1 + (exp(min(s * (m / K - 1), 20)) - 1) / s);
+        c.rgb *= min(n, 60000) / m;
+    }
+    return c;
+}
+)";
+
+// The glow cycle's mask (DlssRun::glowTrailCycle, for its measure): 1 on a texel of the world (no object slot)
+// that another car covered in the frame before, near where its vector says it was (extra.x texels about it), and not a
+// light (its brightest channel under extra.y); the car coverage now beside it (for the next frame). extra.z: the frame
+// before's coverage is there. origin.xy: the view's top-left in the slots' texture; js.zw the view's size. MS: the
+// slots multisample (their first sample).
+inline constexpr char kTrailMaskShader[] = R"(
+cbuffer C : register(b0) {
+    row_major float4x4 R, R2;
+    float4 js, origin, extra;
+};
+#ifdef MS
+Texture2DMS<uint> slotsIn : register(t0);
+#else
+Texture2D<uint> slotsIn : register(t0);
+#endif
+Texture2D<float2> vectorsIn : register(t1);
+Texture2D<float> coverBefore : register(t2);
+Texture2D<float4> colourIn : register(t3);
+struct Out {
+    float mask : SV_Target0;
+    float cover : SV_Target1;
+};
+Out ps(float4 pos : SV_Position) {
+    int2 p = int2(pos.xy);
+    int2 sp = p + int2(origin.xy);
+#ifdef MS
+    uint word = slotsIn.Load(sp, 0);
+#else
+    uint word = slotsIn.Load(int3(sp, 0));
+#endif
+    Out o;
+    o.cover = word > 0 ? 1 : 0;
+    o.mask = 0;
+    if (word == 0 && extra.z > 0) {
+        float2 v = vectorsIn.Load(int3(p, 0));
+        int2 q = int2(floor(pos.xy + v));
+        int r = (int)extra.x;
+        int2 hi = int2(js.zw) - 1;
+        float was = 0;
+        [loop] for (int dy = -3; dy <= 3; ++dy)
+            [loop] for (int dx = -3; dx <= 3; ++dx)
+                if (abs(dx) <= r && abs(dy) <= r)
+                    was = max(was, coverBefore.Load(int3(clamp(q + int2(dx, dy), int2(0, 0), hi), 0)));
+        float4 c = colourIn.Load(int3(p, 0));
+        if (was > 0 && max(c.r, max(c.g, c.b)) < extra.y)
+            o.mask = 1;
+    }
+    return o;
+}
+)";
+
+// The glow trail's measure (DlssRun::glowTrailCycle): the final image against the view as drawn, summed into the view's
+// eight words at extra.x bytes. On the mask's texels (road another car uncovered): [0] texels, [1] where the final is no
+// light (its brightest channel under extra.y) the error (|final - drawn| over |drawn| + 0.1, at most 4) x 256, [2] where
+// it is a light the view didn't draw there (a lamp's smear). On other cars' texels (the coverage now, t3), no lights:
+// [3] texels, [4] their error x 256 (ghosting on the cars themselves). extra.z > 0 (the eyes): the bloom, every texel's
+// brightest channel above extra.z (at most 1,000 over), x 4, summed into u1's words 2 (as drawn) and 3 (the output).
+inline constexpr char kTrailMeasureShader[] = R"(
+cbuffer C : register(b0) {
+    row_major float4x4 R, R2;
+    float4 js, origin, extra;
+};
+Texture2D<float> maskIn : register(t0);
+Texture2D<float4> drawnIn : register(t1);
+Texture2D<float4> finalIn : register(t2);
+Texture2D<float> coverIn : register(t3);
+RWByteAddressBuffer sums : register(u0);
+RWByteAddressBuffer meter : register(u1);
+void ps(float4 pos : SV_Position) {
+    int3 p = int3(pos.xy, 0);
+    float3 a = drawnIn.Load(p).rgb, b = finalIn.Load(p).rgb;
+    uint was;
+    if (extra.z > 0) {
+        float da = max(a.r, max(a.g, a.b)) - extra.z, db = max(b.r, max(b.g, b.b)) - extra.z;
+        if (da > 0)
+            meter.InterlockedAdd(8, (uint)(min(da, 1000) * 4), was);
+        if (db > 0)
+            meter.InterlockedAdd(12, (uint)(min(db, 1000) * 4), was);
+    }
+    bool road = maskIn.Load(p) >= 0.5, car = coverIn.Load(p) >= 0.5;
+    if (!road && !car)
+        return;
+    bool light = max(b.r, max(b.g, b.b)) >= extra.y;
+    float e = min(length(b - a) / (length(a) + 0.1), 4);
+    uint base = (uint)extra.x;
+    if (road) {
+        sums.InterlockedAdd(base, 1, was);
+        if (light)
+            sums.InterlockedAdd(base + 8, 1, was);
+        else
+            sums.InterlockedAdd(base + 4, (uint)(e * 256), was);
+    } else if (!light && max(a.r, max(a.g, a.b)) < extra.y) {
+        sums.InterlockedAdd(base + 12, 1, was);
+        sums.InterlockedAdd(base + 16, (uint)(e * 256), was);
+    }
+}
+)";
+
+// The lights' glow's meter: every extra.x-th texel of the view as drawn (each way), but those brighter than the knee
+// (extra.y: the lights, so a car's headlights passing don't move it), its log2 luminance (+24, x 64, 0..48) and a count
+// summed into two words: the scene's brightness for Low / High.
+inline constexpr char kSceneMeterShader[] = R"(
+cbuffer C : register(b0) {
+    row_major float4x4 R, R2;
+    float4 js, origin, extra;
+};
+Texture2D<float4> drawnIn : register(t0);
+RWByteAddressBuffer sums : register(u0);
+void ps(float4 pos : SV_Position) {
+    int step = max(1, (int)extra.x);
+    float3 c = drawnIn.Load(int3(int2(pos.xy) * step + step / 2, 0)).rgb;
+    if (extra.y > 0 && max(c.r, max(c.g, c.b)) > extra.y)
+        return;
+    float l = dot(max(c, 0), float3(0.2126, 0.7152, 0.0722));
+    float v = clamp(log2(max(l, 1e-7)) + 24, 0, 48);
+    uint was;
+    sums.InterlockedAdd(0, (uint)(v * 64), was);
+    sums.InterlockedAdd(4, 1, was);
 }
 )";
 

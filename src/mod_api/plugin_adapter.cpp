@@ -103,6 +103,7 @@ void PluginAdapter::find_extensions() {
     upscaler_ = find<SqvfrModExtUpscaler>(SQVFR_MOD_EXT_UPSCALER, SQVFR_MOD_EXT_UPSCALER_VERSION);
     adapterQvfr_ = find<SqvfrModExtAdapterQvfr>(SQVFR_MOD_EXT_ADAPTER_QVFR, SQVFR_MOD_EXT_ADAPTER_QVFR_VERSION);
     focusViews_ = find<SqvfrModExtFocusViews>(SQVFR_MOD_EXT_FOCUS_VIEWS, SQVFR_MOD_EXT_FOCUS_VIEWS_VERSION);
+    dlssChain_ = find<SqvfrModExtDlssChain>(SQVFR_MOD_EXT_DLSS_CHAIN, SQVFR_MOD_EXT_DLSS_CHAIN_VERSION);
 }
 
 template <class T, class Fn> GuardedEntry<Fn> PluginAdapter::ext(const T* t, Fn T::* field, const char* name) const {
@@ -356,6 +357,21 @@ bool PluginAdapter::qvfr_car_light_costs(double& gpuMs, double& cpuMs) const {
     if (!fn)
         return GameAdapter::qvfr_car_light_costs(gpuMs, cpuMs);
     return fn(carLighting_->self, &gpuMs, &cpuMs) != 0;
+}
+
+void PluginAdapter::views_located(const XrViewLocateInfo* info, XrView* views, uint32_t count) {
+    if (auto fn = ext(dlssChain_, &SqvfrModExtDlssChain::views_located, "dlss_chain.views_located"))
+        fn(dlssChain_->self, info, views, count);
+}
+
+void PluginAdapter::reference_space_created(XrSpace space, XrReferenceSpaceType type) {
+    if (auto fn = ext(dlssChain_, &SqvfrModExtDlssChain::reference_space_created, "dlss_chain.reference_space_created"))
+        fn(dlssChain_->self, reinterpret_cast<uint64_t>(space), static_cast<int32_t>(type));
+}
+
+const wchar_t* PluginAdapter::qvfr_dlss_waiting() const {
+    auto fn = ext(dlssChain_, &SqvfrModExtDlssChain::dlss_waiting, "dlss_chain.dlss_waiting");
+    return fn ? fn(dlssChain_->self) : GameAdapter::qvfr_dlss_waiting();
 }
 
 bool PluginAdapter::qvfr_upscaler(const wchar_t*& badge, unsigned long long& evaluations) const {

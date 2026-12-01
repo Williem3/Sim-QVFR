@@ -256,6 +256,22 @@ typedef struct SqvfrModExtFocusViews {
     void* (*views_atlas_rects)(void* self, void* const eyes[2], const int32_t rects[2][4], float uv[4][4]);
 } SqvfrModExtFocusViews;
 
+/* A game whose mod runs the core engine's DLSS inside the game's own anti-aliasing chain (the SCS games'; games/adapter.h
+ * views_located, reference_space_created, qvfr_dlss_waiting). `info` a const XrViewLocateInfo*, `views` the game's
+ * XrView array (OpenXR's own structs), `space` an XrSpace, `type` an XrReferenceSpaceType. */
+#define SQVFR_MOD_EXT_DLSS_CHAIN "sqvfr.dlss_chain"
+#define SQVFR_MOD_EXT_DLSS_CHAIN_VERSION 1u
+typedef struct SqvfrModExtDlssChain {
+    uint32_t size;
+    void* self;
+    /* The game's stereo views as it is about to get them, after everything else the layer does to them. */
+    void (*views_located)(void* self, const void* info, void* views, uint32_t count);
+    void (*reference_space_created)(void* self, uint64_t space, int32_t type);
+    /* Why the mod's DLSS doesn't run though it is on (an English sentence for the headset menu, translated by the core;
+     * it lives for the process), or null. */
+    const wchar_t* (*dlss_waiting)(void* self);
+} SqvfrModExtDlssChain;
+
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif
