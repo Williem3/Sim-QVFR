@@ -122,9 +122,9 @@ int osd_refreshes_between(int64_t previousNs, int64_t displayNs, int64_t periodN
     return static_cast<int>(std::max<long long>(1, std::llround(static_cast<double>(displayNs - previousNs) / periodNs)));
 }
 
-int osd_refreshes(const OsdFrame& f, double budgetMs) {
+int osd_refreshes(const OsdFrame& f, double budgetMs, int multiplier) {
     if (f.refreshes > 0)
-        return f.refreshes;
+        return std::max(1, (f.refreshes + std::max(1, multiplier) - 1) / std::max(1, multiplier));
     return budgetMs > 0 ? static_cast<int>(std::max<long>(1, std::lround(f.intervalMs / budgetMs))) : 1;
 }
 
@@ -169,6 +169,7 @@ OsdSummary osd_summary(const OsdInput& in) {
     // gives ACE the multiplied period already, so with the refresh known the period is not multiplied again;
     // without it, the period is taken as the refresh's.
     const int multiplier = in.fg == OsdFg::On ? std::max(1, in.fgMultiplier) : 1;
+    s.multiplier = multiplier;
     const double refreshMs = in.refreshMs > 0 ? in.refreshMs : in.periodMs;
     s.budgetMs = in.refreshMs > 0 ? std::max(in.periodMs, in.refreshMs * multiplier)
                  : in.periodMs > 0 ? in.periodMs * multiplier
@@ -178,7 +179,7 @@ OsdSummary osd_summary(const OsdInput& in) {
     if (s.budgetMs > 0 && n) {
         size_t missed = 0;
         for (const OsdFrame& f : in.frames)
-            missed += osd_refreshes(f, s.budgetMs) >= 2;
+            missed += osd_refreshes(f, s.budgetMs, multiplier) >= 2;
         s.missedPercent = 100.0 * static_cast<double>(missed) / static_cast<double>(n);
     }
     s.refreshHz = refreshMs > 0 ? 1000.0 / refreshMs : 0;

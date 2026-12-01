@@ -477,6 +477,15 @@ int SIM_QVFR_TEST_MAIN() {
         check(compiles(simqvfr::kFramegenVectorsShader, sizeof(simqvfr::kFramegenVectorsShader) - 1, "ps", "ps_5_0"),
               "frame generation's vectors' shader compiles");
     }
+    {  // The push's fraction from the game's own frame starts: half at its steady rate, held to 0.35-0.65 (a refresh past N
+       // after two real frames a refresh apart by display is still the game's step of two refreshes: a half).
+        check(close_to(warp_fraction_game(13'888'889, 27'777'778), 0.5, 1e-4), "the game's step: half at half rate");
+        check(close_to(warp_fraction_game(13'888'889, 13'888'889), 0.65, 1e-6) &&
+                  close_to(warp_fraction_game(13'888'889, 100'000'000), 0.35, 1e-6),
+              "held to 0.35-0.65 (a short step can't double the push)");
+        check(close_to(warp_fraction_game(0, 27'777'778), 0.5, 1e-6) && close_to(warp_fraction_game(13'888'889, 0), 0.5, 1e-6),
+              "without both: a half");
+    }
     {  // The push's fraction of the vectors: the slot's time past N over the vectors' span (N-1 -> N).
         check(close_to(warp_fraction(400, 300, 100), 0.5, 1e-6), "half rate: half the vectors");
         check(close_to(warp_fraction(500, 400, 100), 1.0 / 3, 1e-6), "after a frame of three periods: a third");

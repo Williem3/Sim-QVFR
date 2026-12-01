@@ -41,12 +41,29 @@ struct FramegenWarpSettings {
     // The head's motion to the generated slot drawn by the warp itself (its turn, and its move with depth) and the slot's
     // predicted pose submitted; false: frame N's pose submitted, the runtime left to reproject (before framegen12).
     bool head = true;
+    // The push's fraction from the game's own frame timing (its frame starts: what its simulation advanced), held to
+    // kWarpGameFractionMin-Max; false (framegen_fraction=display): from the display times the game submitted, 0.2-1
+    // (framegen8-12: after a hiccup two real frames a refresh apart read 1.0, the vectors two refreshes' motion: the
+    // push doubled for a frame, the framegen12 run's glitches).
+    bool gameFraction = true;
     // Automatic 2x (to come): frame generation only while the game can't hold the full rate. The pacing asks
     // `automatic` through framegen_wanted_now; Fixed is always on.
     bool automatic = false;
 };
 
 inline constexpr float kWarpFraction = 0.5f;  // half a game frame: the generated frame between N and N+1
+
+inline constexpr float kWarpGameFractionMin = 0.35f, kWarpGameFractionMax = 0.65f;
+
+// The push's fraction from the game's own timing: the slot's time past real frame N (display times, ns) over the time
+// between the game's starts of frames N-1 and N (ns, its simulation's step), held to [0.35, 0.65]; 0.5 without both.
+inline float warp_fraction_game(int64_t slotPastN, int64_t gameInterval) {
+    if (slotPastN <= 0 || gameInterval <= 0)
+        return kWarpFraction;
+    const double f = static_cast<double>(slotPastN) / static_cast<double>(gameInterval);
+    return static_cast<float>(std::clamp(f, static_cast<double>(kWarpGameFractionMin),
+                                         static_cast<double>(kWarpGameFractionMax)));
+}
 
 // The push's fraction of the vectors for a generated frame at `slotTime`: its time past real frame N over the time the
 // vectors span (N-1 -> N, their display times). 0.5 at half rate; a third after a frame that took three periods (the

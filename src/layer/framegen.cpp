@@ -267,6 +267,26 @@ struct Framegen {
     XrTime realTime = 0, previousRealTime = 0;  // the last two real frames' display times (the vectors' span)
     // The generated slot's predicted eye poses (FramegenWarpSettings::head), located at its display time in the kept
     // frame's projection space; and how far the head turned and moved from frame N's, summed for the stats line.
+    // The game's own frame starts (its xrBeginFrame, ns): frame N's and N-1's (the push's fraction, gameFraction).
+    int64_t beginNs = 0, previousBeginNs = 0;
+    // The diagnostic ring (framegen_dump on the frame capture hotkey): the last kRing slots between, and the slots logged
+    // on their own for an odd fraction or head turn.
+    struct SlotRecord {
+        int64_t atMs = 0;           // the layer's clock when it went out
+        bool missed = false;        // a missed slot (nothing generated) rather than a generated one
+        XrTime slot = 0, real = 0, previousReal = 0;  // display times: the slot's, frame N's, N-1's
+        int64_t gameIntervalNs = 0;  // the game's frame start N-1 -> N
+        float fraction = 0, displayFraction = 0;  // used, and the display times' (for comparison)
+        float turnDeg = 0, moveMm = 0;            // the head's motion to the slot (the larger eye's)
+        int eyes = 0, focusOwn = 0, uiMask = 0, colourCheck = 0, headed = 0;  // eyes warped and with each
+        double slotGpuMs = 0;       // the last slot's copy and warp GPU (as read back)
+    };
+    static constexpr int kRing = 160;  // about 2 s at 72 Hz
+    SlotRecord ring[kRing];
+    int ringNext = 0;
+    uint64_t ringCount = 0;
+    int oddLogged = 0;
+    SlotRecord current;  // the slot being made (warp_draw fills its per-eye parts)
     XrPosef slotPose[2]{};
     bool slotPoseValid = false;
     bool headLocateLogged = false;
@@ -865,6 +885,9 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
         c.head[3] = 1;
         const float trace = rel[0] + rel[4] + rel[8];
         const double turnDeg = std::acos(std::clamp((trace - 1.0) / 2.0, -1.0, 1.0)) * 57.29577951308232;
+        fg.current.turnDeg = std::max(fg.current.turnDeg, static_cast<float>(turnDeg));
+        fg.current.moveMm = std::max(fg.current.moveMm, static_cast<float>(1000.0 * std::sqrt(
+                                                            static_cast<double>(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]))));
         fg.headTurnSum += turnDeg;
         fg.headTurnMax = std::max(fg.headTurnMax, turnDeg);
         fg.headMoveSum += 1000.0 * std::sqrt(static_cast<double>(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]));
@@ -897,6 +920,11 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
     context->OMSetRenderTargets(0, nullptr, nullptr);
     ++w.warped;
     const_cast<KeptFrame::Source&>(s).headed = c.head[3] > 0;
+    ++fg.current.eyes;
+    fg.current.focusOwn += focus ? 1 : 0;
+    fg.current.uiMask += uiSrv ? 1 : 0;
+    fg.current.colourCheck += histSrv ? 1 : 0;
+    fg.current.headed += c.head[3] > 0 ? 1 : 0;
     // Frame N's luma kept for the next real frame's check, once (its first warp), in the slot the check didn't read.
     bool kept = false;
     for (const WarpPass::Luma& l : w.luma[e])
@@ -1084,8 +1112,49 @@ void copy_kept(XrSession session) {
 }
 
 // The slot between: the kept frame copied and submitted at `displayTime`. Under fg.mutex.
+// One slot's record as a log line.
+void log_slot(const char* why, const Framegen::SlotRecord& r) {
+    const auto ms = [](int64_t ns) { return static_cast<double>(ns) / 1e6; };
+    if (r.missed) {
+        logf("framegen %s: t %lld ms: missed slot (nothing generated); frame N shown at %.2f ms, N-1 %.2f ms before it",
+             why, static_cast<long long>(r.atMs), ms(r.real), ms(r.real - r.previousReal));
+        return;
+    }
+    logf("framegen %s: t %lld ms: slot %.2f ms past frame N (N-1 -> N %.2f ms by display, %.2f ms by the game's frame "
+         "starts); fraction %.3f (by display %.3f); head %.2f deg, %.1f mm; eyes %d (focus's own vectors %d, UI mask %d, "
+         "colour check %d, head drawn %d); slot GPU %.2f ms",
+         why, static_cast<long long>(r.atMs), ms(r.slot - r.real), ms(r.real - r.previousReal), ms(r.gameIntervalNs),
+         r.fraction, r.displayFraction, r.turnDeg, r.moveMm, r.eyes, r.focusOwn, r.uiMask, r.colourCheck, r.headed,
+         r.slotGpuMs);
+}
+
+// Into the ring; an odd one (a fraction 0.1 off a half, by display or used; a head turn over 2 degrees) logged at once,
+// the first kOddLogged of the session.
+void ring_add(const Framegen::SlotRecord& r) {
+    fg.ring[fg.ringNext] = r;
+    fg.ringNext = (fg.ringNext + 1) % Framegen::kRing;
+    ++fg.ringCount;
+    constexpr int kOddLogged = 50;
+    const bool odd = !r.missed && (std::fabs(r.fraction - 0.5f) > 0.1f || std::fabs(r.displayFraction - 0.5f) > 0.1f ||
+                                   r.turnDeg > 2.0f);
+    if (odd && fg.oddLogged < kOddLogged) {
+        ++fg.oddLogged;
+        log_slot("odd slot", r);
+    }
+}
+
 XrResult end_generated(XrSession session, XrTime displayTime) {
-    fg.fraction = warp_fraction(displayTime, fg.realTime, fg.previousRealTime);
+    const float displayFraction = warp_fraction(displayTime, fg.realTime, fg.previousRealTime);
+    const int64_t gameInterval = fg.beginNs > fg.previousBeginNs && fg.previousBeginNs > 0 ? fg.beginNs - fg.previousBeginNs : 0;
+    fg.fraction = warpSettings.gameFraction ? warp_fraction_game(fg.realTime > 0 ? displayTime - fg.realTime : 0, gameInterval)
+                                            : displayFraction;
+    fg.current = Framegen::SlotRecord{};
+    fg.current.slot = displayTime;
+    fg.current.real = fg.realTime;
+    fg.current.previousReal = fg.previousRealTime;
+    fg.current.gameIntervalNs = gameInterval;
+    fg.current.fraction = fg.fraction;
+    fg.current.displayFraction = displayFraction;
     fg.warp.fractionSum += fg.fraction;
     fg.warp.fractionMin = std::min(fg.warp.fractionMin, static_cast<double>(fg.fraction));
     fg.warp.fractionMax = std::max(fg.warp.fractionMax, static_cast<double>(fg.fraction));
@@ -1163,6 +1232,9 @@ XrResult end_generated(XrSession session, XrTime displayTime) {
             ++it;
         }
     }
+    fg.current.atMs = static_cast<int64_t>(static_cast<double>(qpc_now()) * cpu.msPerTick);
+    fg.current.slotGpuMs = fg.gpu.lastMs;
+    ring_add(fg.current);
     if (XR_SUCCEEDED(r)) {
         fg.osdGenerated.fetch_add(1, std::memory_order_relaxed);
         const int64_t period = displayTime - fg.realTime;  // a slot one period past its real frame (2x)
@@ -1362,6 +1434,19 @@ void framegen_real_ended(XrResult result, XrTime displayTime, bool kept) {
     fg.pacer.real_ended(result, displayTime, kept);
 }
 
+bool framegen_dump() {
+    if (!experiment.framegen)
+        return false;
+    std::lock_guard guard(fg.mutex);
+    const int n = static_cast<int>(std::min<uint64_t>(fg.ringCount, Framegen::kRing));
+    logf("framegen: the frame capture hotkey: the last %d slots between, oldest first (fraction from %s)", n,
+         warpSettings.gameFraction ? "the game's frame starts" : "the display times");
+    for (int i = 0; i < n; ++i)
+        log_slot("ring", fg.ring[(fg.ringNext - n + i + Framegen::kRing) % Framegen::kRing]);
+    log_line("framegen: the ring's end (the hotkey pressed)");
+    return true;
+}
+
 bool framegen_osd(double& realFps, double& totalFps, double& slotGpuMs, double& refreshMs) {
     static uint64_t lastReal = 0, lastGenerated = 0;
     static int64_t lastAt = 0;
@@ -1420,8 +1505,15 @@ bool framegen_wait(XrSession session, const XrFrameWaitInfo* info, XrFrameState*
     waitMs = (qpc_now() - t0) * cpu.msPerTick;
     if (w.kind != FramegenPacer::Kind::Real)
         fg.kept = KeptFrame{};  // shown (or skipped): the textures it holds let go
-    if (w.kind == FramegenPacer::Kind::Missed)
+    if (w.kind == FramegenPacer::Kind::Missed) {
         log_miss(w);
+        Framegen::SlotRecord m;
+        m.missed = true;
+        m.atMs = static_cast<int64_t>(static_cast<double>(qpc_now()) * cpu.msPerTick);
+        m.real = fg.realTime;
+        m.previousReal = fg.previousRealTime;
+        ring_add(m);
+    }
     const FramegenPacer::Stats& s = fg.pacer.stats();
     if (s.real + s.generated + s.missed + s.passThrough >= 900)
         log_stats();
@@ -1434,6 +1526,8 @@ void framegen_began(XrSession session) {
     std::lock_guard guard(fg.mutex);
     if (fg.armed)
         frame_gpu_mark(true);
+    fg.previousBeginNs = fg.beginNs;  // the game's frame starts: its simulation's step (gameFraction)
+    fg.beginNs = fg_qpc_ns();
     fg.pacer.began(fg.armed, runtime_for(session));
 }
 
@@ -1508,17 +1602,22 @@ void framegen_configure(const wchar_t* ini) {
     w.debug = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_debug", 0, ini)), 0, 2);
     // framegen_head=0: frame N's pose submitted, the head's motion to the slot left to the runtime (before framegen12).
     w.head = GetPrivateProfileIntW(L"experiment", L"framegen_head", 1, ini) != 0;
+    // framegen_fraction=display: the push's fraction from the display times (framegen8-12), else the game's frame starts.
+    wchar_t fraction[32] = {};
+    GetPrivateProfileStringW(L"experiment", L"framegen_fraction", L"game", fraction, 32, ini);
+    w.gameFraction = _wcsicmp(fraction, L"display") != 0;
     // Automatic 2x is to come (2x only while the game can't hold the full rate): framegen_automatic=1 is Fixed for now.
     w.automatic = GetPrivateProfileIntW(L"experiment", L"framegen_automatic", 0, ini) != 0;
     std::lock_guard guard(fg.mutex);
     warpSettings = w;
     logf("experiment: framegen %s 2x, %s (motion limit %d%% of the view's width, suppression %d, debug %d, the head's "
-         "motion to the slot %s)%s",
+         "motion to the slot %s, the push's fraction %s)%s",
          w.automatic ? "Automatic" : "Fixed",
          w.mode == FramegenMode::Copy ? "the slot between a copy of the last frame"
                                       : "the slot between extrapolated half a game frame on",
          w.motionLimitPercent, w.suppression, w.debug,
          w.head ? "drawn by the warp, the slot's predicted pose submitted" : "left to the runtime (frame N's pose)",
+         w.gameFraction ? "from the game's frame starts (0.35-0.65)" : "from the display times (0.2-1)",
          w.automatic ? " (Automatic isn't built yet: Fixed until it is)" : "");
 }
 

@@ -61,7 +61,9 @@ struct OsdFrame {
 int osd_refreshes_between(int64_t previousNs, int64_t displayNs, int64_t periodNs);
 
 // A frame's refreshes: from the display times when known, else its interval in whole budgets (at least 1).
-int osd_refreshes(const OsdFrame& frame, double budgetMs);
+// With frame generation the game's frame spans `multiplier` refreshes on time (2x: two, the slot between generated):
+// its refreshes counted in game frames' worth (a 2x frame shown two refreshes after the last is on time).
+int osd_refreshes(const OsdFrame& frame, double budgetMs, int multiplier = 1);
 
 // Frame generation as Cheeky reports it (its snapshot's "fg").
 enum class OsdFg { Off, Starting, On };
@@ -131,6 +133,7 @@ struct OsdSummary {
     double shownFps = 0;          // frames the headset shows: with frame generation, generated ones too
     double refreshHz = 0;         // 0: unknown
     double budgetMs = 0;        // 0: unknown
+    int multiplier = 1;         // frame generation's (displayed frames per game frame), 1 without
     double missedPercent = 0;   // frames that missed a refresh (osd_refreshes 2 or more: each costs frame rate)
     double jitterMs = 0;        // standard deviation of the frame times
     double frameP90Ms = 0;      // the 90th percentile frame time

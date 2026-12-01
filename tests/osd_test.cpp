@@ -239,6 +239,15 @@ int SIM_QVFR_TEST_MAIN() {
         const std::vector<OsdTile> tiles = osd_tiles(in, s);
         check(close_to(s.budgetMs, 27.778, 0.05) && s.missedPercent == 0 && s.bound == OsdBound::None,
               "Sim-QVFR's frame generation: the game's half rate is on pace (two refreshes)");
+        OsdInput shown = in;  // each game frame shown two refreshes after the last (display times): on time at 2x
+        for (OsdFrame& f : shown.frames)
+            f.refreshes = 2;
+        shown.frames[3].refreshes = 4;  // one game frame a slot pair late
+        const OsdSummary ss = osd_summary(shown);
+        check(osd_refreshes(shown.frames[0], ss.budgetMs, ss.multiplier) == 1 &&
+                  osd_refreshes(shown.frames[3], ss.budgetMs, ss.multiplier) == 2 &&
+                  close_to(ss.missedPercent, 100.0 / static_cast<double>(shown.frames.size()), 0.01),
+              "at 2x a game frame two refreshes on is on time (green), four late (yellow, missed)");
         check(tiles[0].value == L"72" && tiles[0].unit == L"total fps" && tiles[0].detail.find(L"36 real fps") == 0,
               "its frame rate tile: the total (measured) and the real frames");
     }
