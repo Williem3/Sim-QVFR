@@ -279,13 +279,15 @@ void dlss_stretch_focus(ID3D11DeviceContext* context, ID3D11Resource* resolved, 
 void dlss_frame_end(unsigned long long frame);
 // Frame generation (DlssRun::framegenVectors): eye `eye`'s vectors without the head's motion (R16G16_FLOAT, x right, y
 // down, in its render pixels, towards the frame before) and its depth (R32_FLOAT as the scene's: depth = terms[0] +
-// terms[1] / distance), `width` x `height` from the eye's top-left; `fresh`: made in the frame dlss_frame_end last ended
+// terms[1] / distance), textures of `width` x `height` over the eye's `viewWidth` x `viewHeight` render (vectors only:
+// half the size each way; the vectors still in the render's pixels); `fresh`: made in the frame dlss_frame_end last ended
 // (the frame the layer is submitting), else from an earlier one. The views are the module's (valid until the eye's next
 // pass). False: none (frame generation's vectors not asked for, or no pass made them).
 struct FramegenVectors {
     ID3D11ShaderResourceView* motion = nullptr;
     ID3D11ShaderResourceView* depth = nullptr;
-    unsigned width = 0, height = 0;
+    unsigned width = 0, height = 0;          // the textures'
+    unsigned viewWidth = 0, viewHeight = 0;  // the eye's render (the vectors' pixels)
     double depthTerms[2] = {};
     bool fresh = false;
     bool headRemoved = false;  // the head's motion taken out (the eye's pose known); else the vectors as made

@@ -161,12 +161,14 @@ inline constexpr char kWarpShader[] = R"(
 cbuffer W : register(b0) {
     float4 outTan;      // the output view's tangents: left, right, up, down
     float4 outerTan;    // the outer view's
-    float4 size;        // output width, height; vectors' width, height
+    float4 size;        // output width, height; the push map's (the vectors' textures') width, height
     float4 src;         // the eye's top-left in frame N's image; that image's width, height
     float4 dst;         // the eye's top-left in the target; the push's limit (px); the fraction
     float4 thr;         // suppression: residual px, motion px, depth ratio; on
     float4 misc;        // the vectors' scale x, y (to output pixels); debug mode; depth term 0
     float4 misc2;       // depth term 1; the still threshold (px)
+    float4 dsz;         // the generated eye's size in the target (smaller than the output: drawn at the native eye's
+                        // size, the runtime scales it); its texel counts every 4th each way
 };
 Texture2D<float4> colorIn : register(t0);
 Texture2D<float2> pushIn : register(t1);    // ps: the push map; push_ps: the vectors
@@ -200,8 +202,8 @@ float distance_at(float2 q) {
     float den = depthIn.Load(int3(texel(uv), 0)) - misc.w;
     return den > 1e-12 ? misc2.x / den : 1e30;
 }
-void count(float2 q, bool suppressed, bool moved) {
-    int2 iq = int2(q);
+void count(float2 qd, bool suppressed, bool moved) {
+    int2 iq = int2(qd);
     if (((iq.x | iq.y) & 3) == 0) {
         counts.InterlockedAdd(0, 1);
         if (suppressed)
@@ -211,13 +213,14 @@ void count(float2 q, bool suppressed, bool moved) {
     }
 }
 float4 ps(float4 pos : SV_Position) : SV_Target0 {
-    float2 q = pos.xy - dst.xy;
+    float2 qd = pos.xy - dst.xy;              // the target's pixel (its centre)
+    float2 q = qd * size.xy / dsz.xy;         // the same place in the output's pixels
     float2 fq = push(q);
     if (length(fq) < misc2.y) {  // still: the gather from q stays at q
         float4 still = colorIn.SampleLevel(linearClamp, (src.xy + q) / src.zw, 0);
         if (misc.z == 2)
             still.rgb = float3(0.5, 0.5, 0);
-        count(q, false, false);
+        count(qd, false, false);
         return still;
     }
     float2 p = q - fq;
@@ -243,7 +246,7 @@ float4 ps(float4 pos : SV_Position) : SV_Target0 {
     } else if (misc.z == 2) {
         c.rgb = float3(0.5 + fq.x / 16, 0.5 + fq.y / 16, suppressed ? 1 : 0);
     }
-    count(q, suppressed, moved);
+    count(qd, suppressed, moved);
     return c;
 }
 )";

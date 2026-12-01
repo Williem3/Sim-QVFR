@@ -66,6 +66,9 @@ struct Slot {  // a view: eye 0, eye 1, focus 0, focus 1; focus 0 and 1 over a b
                                    // vectors, output and colourIn
     int backend = -1;              // the upscaler it was made by (State::backend)
     bool plain = false;            // made for frame generation's vectors alone (DlssRun::framegenVectors, DLSS off)
+    // Its depth and vectors at 1/half of the view each way (2: half size, vectors only without the optical flow, which
+    // reads them at the view's size); their texture size.
+    unsigned half = 1, texW = 0, texH = 0;
     // Frame generation's vectors (eyes only): the vectors less the head's motion, and the frame they were made in.
     ComPtr<ID3D11Texture2D> fgVectors;
     ComPtr<ID3D11RenderTargetView> fgVectorsRtv;
@@ -589,14 +592,19 @@ bool ensure_plain(Slot& s, int index, unsigned w, unsigned h, DXGI_FORMAT format
     s.inverted = inverted;
     s.backend = d.backend;
     s.plain = true;
+    // Half size each way unless the optical flow reads them (at the view's size): frame generation's warp takes a
+    // coarse map (a quarter of the memory and of the passes' pixels).
+    s.half = flow::wanted() ? 1 : 2;
+    s.texW = (w + s.half - 1) / s.half;
+    s.texH = (h + s.half - 1) / s.half;
     const UINT targets = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    bool ok = index < 2 && make(s.depth, w, h, DXGI_FORMAT_R32_FLOAT, targets) &&
-              make(s.vectors, w, h, DXGI_FORMAT_R16G16_FLOAT, targets | D3D11_BIND_UNORDERED_ACCESS) &&
+    bool ok = index < 2 && make(s.depth, s.texW, s.texH, DXGI_FORMAT_R32_FLOAT, targets) &&
+              make(s.vectors, s.texW, s.texH, DXGI_FORMAT_R16G16_FLOAT, targets | D3D11_BIND_UNORDERED_ACCESS) &&
               SUCCEEDED(d.device->CreateRenderTargetView(s.depth.Get(), nullptr, &s.depthRtv)) &&
               SUCCEEDED(d.device->CreateRenderTargetView(s.vectors.Get(), nullptr, &s.vectorsRtv)) &&
               SUCCEEDED(d.device->CreateShaderResourceView(s.depth.Get(), nullptr, &s.depthSrv)) &&
               SUCCEEDED(d.device->CreateShaderResourceView(s.vectors.Get(), nullptr, &s.vectorsSrv)) &&
-              make_framegen_vectors(s, w, h);
+              make_framegen_vectors(s, s.texW, s.texH);
     if (ok && flow::wanted())  // the flow's depth test: the frame before's depth
         ok = make(s.depthBefore, w, h, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE) &&
              SUCCEEDED(d.device->CreateShaderResourceView(s.depthBefore.Get(), nullptr, &s.depthBeforeSrv));
@@ -612,7 +620,7 @@ bool ensure_plain(Slot& s, int index, unsigned w, unsigned h, DXGI_FORMAT format
     if (index >= 0 && index < 2 && (d.plainLogged[index][0] != w || d.plainLogged[index][1] != h)) {  // once a size
         d.plainLogged[index][0] = w;
         d.plainLogged[index][1] = h;
-        say("view %d: vectors for frame generation alone at %ux%u (DLSS off)", index, w, h);
+        say("view %d: vectors for frame generation alone at %ux%u, made at %ux%u (DLSS off)", index, w, h, s.texW, s.texH);
     }
     return true;
 }
@@ -1399,6 +1407,8 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
     }
     if (objects)
         ++d.objectViews;
+    c.band[3] = s.plain && s.half > 1 ? static_cast<float>(s.half) : 0.0f;  // vectors only at half size
+    const unsigned drawW = s.plain ? s.texW : w, drawH = s.plain ? s.texH : h;
     context->UpdateSubresource(d.constants.Get(), 0, nullptr, &c, 0, 0);
     ID3D11RenderTargetView* rtvs[2] = {s.depthRtv.Get(), s.vectorsRtv.Get()};
     context->OMSetRenderTargets(2, rtvs, nullptr);
@@ -1407,7 +1417,8 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
     context->PSSetShaderResources(0, 3, inputs);
     // The depth target's own samples with the scene's slots; our copy (single-sample) beside multisample slots; or both
     // single-sample.
-    draw_triangle(context, d.depthInMs ? d.vectorsMs.Get() : d.depthMs ? d.vectorsCopyMs.Get() : d.vectorsSs.Get(), w, h);
+    draw_triangle(context, d.depthInMs ? d.vectorsMs.Get() : d.depthMs ? d.vectorsCopyMs.Get() : d.vectorsSs.Get(), drawW,
+                  drawH);
     if (!ok || !d.cfg.vectors) {
         const float zero[4] = {};
         context->ClearRenderTargetView(s.vectorsRtv.Get(), zero);
@@ -1478,7 +1489,7 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
             context->OMSetRenderTargets(1, s.fgVectorsRtv.GetAddressOf(), nullptr);
             ID3D11ShaderResourceView* fgIn[2] = {s.vectorsSrv.Get(), s.depthSrv.Get()};
             context->PSSetShaderResources(0, 2, fgIn);
-            draw_triangle(context, d.framegenVectors.Get(), w, h);
+            draw_triangle(context, d.framegenVectors.Get(), drawW, drawH);
             ID3D11ShaderResourceView* fgNone[2] = {};
             context->PSSetShaderResources(0, 2, fgNone);
             context->OMSetRenderTargets(0, nullptr, nullptr);
@@ -2766,8 +2777,10 @@ bool dlss_framegen_vectors(int eye, FramegenVectors& out) {
         return false;
     out.motion = s.fgVectorsSrv.Get();
     out.depth = s.depthSrv.Get();
-    out.width = s.width;
-    out.height = s.height;
+    out.width = s.plain ? s.texW : s.width;
+    out.height = s.plain ? s.texH : s.height;
+    out.viewWidth = s.width;
+    out.viewHeight = s.height;
     out.depthTerms[0] = s.fgDepthTerms[0];
     out.depthTerms[1] = s.fgDepthTerms[1];
     out.fresh = s.fgFrame + 1 == d.frame;  // made in the frame dlss_frame_end last ended

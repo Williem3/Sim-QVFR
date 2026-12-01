@@ -20,7 +20,8 @@ cbuffer C : register(b0) {
     row_major float4x4 B;    // the world -> the frame before's clip (without its jitter)
     float4 objects;          // x: how many object slots (0: none)
     float4 band;             // a band of the view's rows (DlssPass::focusBandTop): x its top row, y the view's height
-                             // (0: no band), z the band's move since the frame before (rows, its vectors' y)
+                             // (0: no band), z the band's move since the frame before (rows, its vectors' y); w the
+                             // view's pixels per texel each way (0: 1; 2: frame generation's vectors alone at half size)
 };
 // DEPTH_MS: the depth multisample (its first sample read); MS: the object slots too. MS alone: the depth is our copy
 // (dlss_depth_copy_list, single-sample) while the scene and its slots are multisample.
@@ -58,6 +59,8 @@ struct Out {
     float2 motion : SV_Target1;
 };
 Out ps(float4 pos : SV_Position) {
+    float texelSize = band.w > 0 ? band.w : 1;
+    pos.xy = floor(pos.xy) * texelSize + 0.5;  // the view pixel this texel stands for (its top-left one)
     int2 p = int2(pos.xy) + int2(origin.xy);
 #ifdef DEPTH_MS
     float d = depthIn.Load(p, 0);
@@ -107,6 +110,12 @@ cbuffer C : register(b0) {
     float4 js;               // this frame's clip shift x, y; the view's width, height
     float4 origin;
     float4 extra;            // x: 1 with the head's view (the eye's pose)
+    row_major float4x4 T;
+    float4 head, boxMin, boxMax;
+    row_major float4x4 Inv;
+    row_major float4x4 B;
+    float4 objects;
+    float4 band;             // w: the view's pixels per texel (0: 1)
 };
 Texture2D<float2> vectorsIn : register(t0);
 Texture2D<float> depthIn : register(t1);
@@ -116,7 +125,9 @@ float2 ps(float4 pos : SV_Position) : SV_Target0 {
     if (extra.x <= 0)
         return v;
     float d = depthIn.Load(int3(p, 0));
-    float2 ndc = float2(pos.x / js.z * 2 - 1, 1 - pos.y / js.w * 2);
+    float texelSize = band.w > 0 ? band.w : 1;
+    float2 at = floor(pos.xy) * texelSize + 0.5;  // the view pixel this texel stands for
+    float2 ndc = float2(at.x / js.z * 2 - 1, 1 - at.y / js.w * 2);
     float4 before = mul(float4(ndc, d, 1), R2);
     float2 head = before.w > 1e-6 ? (before.xy / before.w - (ndc - js.xy)) * float2(0.5 * js.z, -0.5 * js.w) : float2(0, 0);
     return v - head;

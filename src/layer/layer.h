@@ -85,6 +85,9 @@ XrResult XRAPI_CALL layerBeginFrame(XrSession session, const XrFrameBeginInfo* i
 XrResult XRAPI_CALL layerBeginSession(XrSession session, const XrSessionBeginInfo* info);
 XrResult XRAPI_CALL layerEndSession(XrSession session);
 void turbo_frame_ended();  // the game's xrEndFrame (layerEndFrame): turbo's frame generator count
+// Every game frame (layerEndFrame): every 30th, video memory against its budget and the GPU's clocks and load, logged
+// every 900 frames with the views4 lines (reports.cpp, "gpu watch:").
+void gpu_watch_frame();
 // Frame generation 2x (layer/framegen.h, framegen.cpp; [experiment] framegen=1).
 // framegen_keep: the frame views4_submit is about to submit kept, to be shown again (true: kept);
 // framegen_real_ended: the runtime's xrEndFrame for it returned `result`.
@@ -165,6 +168,11 @@ bool v4d3d11_submitted_image(XrSwapchain chain, ID3D11Texture2D** image, int64_t
 // Frame generation's extrapolation: `chain` is the composed output and this frame (endFrames) was composed into it: its
 // eyes' outer views' tangents (EyeComposition::outerTan: left, right, up, down). False: not composed this frame.
 bool v4d3d11_composed_eyes(XrSwapchain chain, float (&outerTan)[2][4]);
+// Frame generation warping in place: the composed output chain's next image acquired (its last released, frame N's,
+// is never the next in a round robin of two or more), and released. Null: not that chain, an image already out, a
+// chain of one image, or the wait timed out (the image then stays out for the next composition's wait).
+ID3D11Texture2D* v4d3d11_framegen_acquire(XrSwapchain chain);
+void v4d3d11_framegen_release(XrSwapchain chain);
 // [experiment] framegen_mode, framegen_motion_limit, framegen_suppression, framegen_debug (layer/framegen_warp.h), read
 // at launch (config.cpp).
 void framegen_configure(const wchar_t* ini);

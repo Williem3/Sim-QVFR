@@ -528,7 +528,7 @@ target_link_libraries(framegen_test PRIVATE sim_qvfr_layer)
 sim_qvfr_test(framegen_vectors_test tests/framegen_vectors_test.cpp)
 target_include_directories(framegen_vectors_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(framegen_vectors_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(framegen_vectors_test PRIVATE sim_qvfr_core d3d11)
+target_link_libraries(framegen_vectors_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
 
 # Offline check of the quad pipeline's frame flow on a WARP device against a fake runtime (tests/quad_flow_test.cpp).
 sim_qvfr_test(quad_flow_test tests/quad_flow_test.cpp)

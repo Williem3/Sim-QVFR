@@ -964,6 +964,30 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
 
 // Frame generation (layer/framegen.cpp): the image `chain` last showed (the layer's output or focus layer chain, or
 // one of the game's), with the format its chain was made with. False: not a chain known here.
+ID3D11Texture2D* v4d3d11_framegen_acquire(XrSwapchain chain) {
+    std::lock_guard guard(v4d3d11.mutex);
+    if (chain == XR_NULL_HANDLE || chain != v4d3d11.outChain || v4d3d11.outPending.acquired || v4d3d11.outImages.size() < 2)
+        return nullptr;
+    uint32_t index = 0;
+    if (acquire_wait(v4d3d11.outChain, v4d3d11.outPending, kImageWaitNs, kImageWaitTries, index,
+                     "framegen: output image wait") != XR_SUCCESS)
+        return nullptr;
+    if (index >= v4d3d11.outImages.size() || index == v4d3d11.outLast) {  // (never in a round robin; kept safe)
+        XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        next.ReleaseSwapchainImage(v4d3d11.outChain, &release);
+        return nullptr;
+    }
+    return v4d3d11.outImages[index];
+}
+
+void v4d3d11_framegen_release(XrSwapchain chain) {
+    std::lock_guard guard(v4d3d11.mutex);
+    if (chain != v4d3d11.outChain)
+        return;
+    XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    next.ReleaseSwapchainImage(v4d3d11.outChain, &release);
+}
+
 bool v4d3d11_composed_eyes(XrSwapchain chain, float (&outerTan)[2][4]) {
     std::lock_guard guard(v4d3d11.mutex);
     if (chain == XR_NULL_HANDLE || chain != v4d3d11.outChain || v4d3d11.fgComposedFrame != endFrames)

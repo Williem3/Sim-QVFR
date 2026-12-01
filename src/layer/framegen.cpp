@@ -60,7 +60,11 @@ struct KeptFrame {
         bool warp = false;
         WarpGeometry geometry;
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motion, depth;
+        unsigned texW = 0, texH = 0;  // the vectors' textures (half the render each way with DLSS off)
         float depthTerms[2] = {};
+        // Where the generated eye goes: the native eye's size at most (the runtime scales it to the eye's FOV).
+        int32_t dstW = 0, dstH = 0;
+        bool inPlace = false;  // warped into the output chain's next image (no copy of the layer's own)
     };
     std::vector<Source> sources;
     std::vector<XrSwapchain> chains;  // every swapchain the frame shows (dropped if one of them goes)
@@ -148,6 +152,7 @@ struct OwnChain {
     uint32_t width = 0, height = 0;
     PendingImage pending;
     int smallSlots = 0;  // slots in a row whose views needed less than 60% of it
+    int idleSlots = 0;   // slots in a row it wasn't used (the eyes warped in place): let go of after kIdleSlots
 };
 
 struct Retired {
@@ -189,10 +194,11 @@ struct WarpPass {
     Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler;
     // Since the last stats line: views warped, views copied instead (no vectors this frame), counted pixels.
     uint64_t warped = 0, unwarped = 0, sampled = 0, suppressed = 0, moved = 0;
+    uint64_t inPlace = 0;  // of the warped, drawn into the output chain itself
 };
 
 struct WarpConstants {
-    float outTan[4], outerTan[4], size[4], src[4], dst[4], thr[4], misc[4], misc2[4];
+    float outTan[4], outerTan[4], size[4], src[4], dst[4], thr[4], misc[4], misc2[4], dsz[4];
 };
 
 struct Framegen {
@@ -275,8 +281,21 @@ void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptF
     std::memcpy(g.outerTan, outer[v], sizeof(g.outerTan));
     g.outW = static_cast<float>(view.subImage.imageRect.extent.width);
     g.outH = static_cast<float>(view.subImage.imageRect.extent.height);
-    g.vecW = static_cast<float>(fv.width);
-    g.vecH = static_cast<float>(fv.height);
+    g.vecW = static_cast<float>(fv.viewWidth ? fv.viewWidth : fv.width);    // the vectors' pixels
+    g.vecH = static_cast<float>(fv.viewHeight ? fv.viewHeight : fv.height);
+    s.texW = fv.width;
+    s.texH = fv.height;
+    {  // drawn at the native eye's size at most: the output's density above it isn't the warp's to keep
+        uint32_t nativeW, nativeH;
+        {
+            std::lock_guard guard(quad.mutex);
+            nativeW = quad.nativeW;
+            nativeH = quad.nativeH;
+        }
+        const XrExtent2Di e = view.subImage.imageRect.extent;
+        s.dstW = nativeW ? std::min(e.width, static_cast<int32_t>(nativeW)) : e.width;
+        s.dstH = nativeH ? std::min(e.height, static_cast<int32_t>(nativeH)) : e.height;
+    }
     if (!(g.outTan[1] > g.outTan[0]) || !(g.outTan[2] > g.outTan[3]) || !(g.outerTan[1] > g.outerTan[0]) ||
         !(g.outerTan[2] > g.outerTan[3]))
         return;
@@ -534,7 +553,7 @@ void warp_counts_read(ID3D11DeviceContext* context) {
 // Frame N's composed eye `s` extrapolated into `target` at (x, 0). On the game's immediate context, its state
 // guarded by the caller. False: not drawn (the caller copies).
 bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFrame::Source& s, ID3D11Texture2D* target,
-               int64_t format, int32_t x) {
+               int64_t format, int32_t x, int32_t y) {
     WarpPass& w = fg.warp;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> colour;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
@@ -558,13 +577,15 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
     WarpConstants c{};
     std::memcpy(c.outTan, g.outTan, sizeof(c.outTan));
     std::memcpy(c.outerTan, g.outerTan, sizeof(c.outerTan));
-    c.size[0] = g.outW, c.size[1] = g.outH, c.size[2] = g.vecW, c.size[3] = g.vecH;
+    c.size[0] = g.outW, c.size[1] = g.outH, c.size[2] = static_cast<float>(s.texW), c.size[3] = static_cast<float>(s.texH);
     c.src[0] = static_cast<float>(s.original.imageRect.offset.x);
     c.src[1] = static_cast<float>(s.original.imageRect.offset.y);
     c.src[2] = static_cast<float>(desc.Width);
     c.src[3] = static_cast<float>(desc.Height);
     c.dst[0] = static_cast<float>(x);
-    c.dst[1] = 0;
+    c.dst[1] = static_cast<float>(y);
+    c.dsz[0] = static_cast<float>(s.dstW);
+    c.dsz[1] = static_cast<float>(s.dstH);
     c.dst[2] = g.outW * static_cast<float>(std::clamp(warpSettings.motionLimitPercent, 1, 50)) / 100.0f;
     c.dst[3] = kWarpFraction;
     c.thr[0] = t.residualPx, c.thr[1] = t.motionPx, c.thr[2] = t.depthRatio, c.thr[3] = t.on ? 1.0f : 0.0f;
@@ -579,7 +600,7 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     {  // the eye's push map, at its vectors' size
         const int e = s.view & 1;
-        const unsigned pw = static_cast<unsigned>(g.vecW), ph = static_cast<unsigned>(g.vecH);
+        const unsigned pw = s.texW, ph = s.texH;
         if (!w.push[e] || w.pushW[e] != pw || w.pushH[e] != ph) {
             w.push[e].Reset();
             w.pushRtv[e].Reset();
@@ -598,7 +619,7 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
             }
             w.pushW[e] = pw, w.pushH[e] = ph;
         }
-        const D3D11_VIEWPORT pvp{0, 0, g.vecW, g.vecH, 0, 1};
+        const D3D11_VIEWPORT pvp{0, 0, static_cast<float>(pw), static_cast<float>(ph), 0, 1};
         context->RSSetViewports(1, &pvp);
         context->OMSetRenderTargets(1, w.pushRtv[e].GetAddressOf(), nullptr);
         ID3D11ShaderResourceView* vin[3] = {nullptr, s.motion.Get(), nullptr};
@@ -609,7 +630,8 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
         context->PSSetShaderResources(0, 3, none);
         context->OMSetRenderTargets(0, nullptr, nullptr);
     }
-    const D3D11_VIEWPORT vp{static_cast<float>(x), 0, g.outW, g.outH, 0, 1};
+    const D3D11_VIEWPORT vp{static_cast<float>(x), static_cast<float>(y), static_cast<float>(s.dstW),
+                            static_cast<float>(s.dstH), 0, 1};
     context->RSSetViewports(1, &vp);
     ID3D11UnorderedAccessView* uavs[1] = {w.countsUav.Get()};
     context->OMSetRenderTargetsAndUnorderedAccessViews(1, rtv.GetAddressOf(), nullptr, 1, 1, uavs, nullptr);
@@ -667,16 +689,53 @@ void copy_kept(XrSession session) {
         const uint32_t zero[4] = {};
         context->UpdateSubresource(fg.warp.counts.Get(), 0, nullptr, zero, 0, 0);
     }
+    // The composed eyes warped in place: into the output chain's next image, each at its place there, from the image
+    // frame N composed (the chain's last released: a round robin never hands it out next). No chain of the layer's own
+    // for them (framegen5: ~0.8 GB less at a 130% output).
+    std::vector<KeptFrame::Source*> inPlace;
+    if (anyWarp)
+        for (KeptFrame::Source& s : k.sources)
+            if (s.warp && s.original.imageArrayIndex == 0)
+                inPlace.push_back(&s);
+    if (!inPlace.empty()) {
+        const XrSwapchain out = inPlace[0]->original.swapchain;
+        ID3D11Texture2D* target = nullptr;
+        bool sameChain = true;
+        for (const KeptFrame::Source* s : inPlace)
+            sameChain &= s->original.swapchain == out;
+        if (sameChain && (target = v4d3d11_framegen_acquire(out)) != nullptr) {
+            for (KeptFrame::Source* s : inPlace) {
+                const XrRect2Di& r = s->original.imageRect;
+                if (!warp_draw(device, context.Get(), *s, target, s->format, r.offset.x, r.offset.y)) {
+                    // Frame N's eye copied to its place instead: the chain's next image is what the runtime shows now.
+                    const D3D11_BOX box{static_cast<UINT>(r.offset.x), static_cast<UINT>(r.offset.y), 0,
+                                        static_cast<UINT>(r.offset.x + r.extent.width),
+                                        static_cast<UINT>(r.offset.y + r.extent.height), 1};
+                    context->CopySubresourceRegion(target, 0, static_cast<UINT>(r.offset.x),
+                                                   static_cast<UINT>(r.offset.y), 0, s->image.Get(), 0, &box);
+                    ++fg.warp.unwarped;
+                    s->inPlace = true;  // its view keeps its rect, in the same chain
+                    continue;
+                }
+                auto* proj = reinterpret_cast<XrCompositionLayerProjection*>(const_cast<XrCompositionLayerBaseHeader*>(k.layers[s->layer]));
+                XrSwapchainSubImage& sub = const_cast<XrCompositionLayerProjectionView*>(proj->views)[s->view].subImage;
+                sub.imageRect = {r.offset, {s->dstW, s->dstH}};  // the same chain, its next image
+                s->inPlace = true;
+                ++fg.warp.inPlace;
+            }
+            v4d3d11_framegen_release(out);
+        }
+    }
     // Per format: the views side by side.
     std::vector<int64_t> formats;
     for (const KeptFrame::Source& s : k.sources)
-        if (std::find(formats.begin(), formats.end(), s.format) == formats.end())
+        if (!s.inPlace && std::find(formats.begin(), formats.end(), s.format) == formats.end())
             formats.push_back(s.format);
     for (const int64_t format : formats) {
         uint32_t w = 0, h = 0;
         std::vector<KeptFrame::Source*> group;
         for (KeptFrame::Source& s : k.sources) {
-            if (s.format != format)
+            if (s.format != format || s.inPlace)
                 continue;
             D3D11_TEXTURE2D_DESC desc;
             s.image->GetDesc(&desc);
@@ -690,8 +749,9 @@ void copy_kept(XrSession session) {
                 continue;
             }
             group.push_back(&s);
-            w += static_cast<uint32_t>(r.extent.width);
-            h = std::max(h, static_cast<uint32_t>(r.extent.height));
+            const bool warps = anyWarp && s.warp;  // warped at its native size; else copied as it is
+            w += static_cast<uint32_t>(warps ? s.dstW : r.extent.width);
+            h = std::max(h, static_cast<uint32_t>(warps ? s.dstH : r.extent.height));
         }
         if (group.empty())
             continue;
@@ -716,7 +776,7 @@ void copy_kept(XrSession session) {
             const D3D11_BOX box{static_cast<UINT>(r.offset.x), static_cast<UINT>(r.offset.y), 0,
                                 static_cast<UINT>(r.offset.x + r.extent.width),
                                 static_cast<UINT>(r.offset.y + r.extent.height), 1};
-            const bool warped = anyWarp && s->warp && warp_draw(device, context.Get(), *s, c->images[index], format, x);
+            const bool warped = anyWarp && s->warp && warp_draw(device, context.Get(), *s, c->images[index], format, x, 0);
             if (!warped) {
                 context->CopySubresourceRegion(c->images[index], 0, static_cast<UINT>(x), 0, 0, s->image.Get(),
                                                D3D11CalcSubresource(0, s->original.imageArrayIndex, desc.MipLevels), &box);
@@ -726,9 +786,11 @@ void copy_kept(XrSession session) {
             auto* proj = reinterpret_cast<XrCompositionLayerProjection*>(const_cast<XrCompositionLayerBaseHeader*>(k.layers[s->layer]));
             XrSwapchainSubImage& sub = const_cast<XrCompositionLayerProjectionView*>(proj->views)[s->view].subImage;
             sub.swapchain = c->chain;
-            sub.imageRect = {{x, 0}, r.extent};
+            const XrExtent2Di extent = warped ? XrExtent2Di{s->dstW, s->dstH} : r.extent;
+            sub.imageRect = {{x, 0}, extent};
             sub.imageArrayIndex = 0;
-            x += r.extent.width;
+            x += extent.width;
+            c->idleSlots = 0;
             ++fg.copied;
         }
         next.ReleaseSwapchainImage(c->chain, &release);
@@ -749,6 +811,19 @@ void copy_kept(XrSession session) {
 // The slot between: the kept frame copied and submitted at `displayTime`. Under fg.mutex.
 XrResult end_generated(XrSession session, XrTime displayTime) {
     copy_kept(session);
+    // A chain of the layer's own not used for kIdleSlots slots (the eyes warped in place; the menus' left behind):
+    // retired, its memory back.
+    constexpr int kIdleSlots = 900;
+    for (auto it = fg.own.begin(); it != fg.own.end();) {
+        if (it->chain && ++it->idleSlots > kIdleSlots && !it->pending.acquired) {
+            logf("framegen: swapchain %p %ux%u unused for %d slots: let go of", static_cast<void*>(it->chain), it->width,
+                 it->height, kIdleSlots);
+            fg.retired.push_back({it->chain, 8});
+            it = fg.own.erase(it);
+        } else {
+            ++it;
+        }
+    }
     XrFrameEndInfo info = fg.kept.info;
     info.displayTime = displayTime;
     const XrResult r = next.EndFrame(session, &info);
@@ -798,9 +873,11 @@ void log_stats() {
     WarpPass& w = fg.warp;
     if (w.warped || w.unwarped) {
         const double sampled = static_cast<double>(w.sampled ? w.sampled : 1);
-        logf("framegen: extrapolation: %llu eyes warped, %llu copied (no vectors of their frame); of the pixels counted "
-             "(every 16th) %.1f%% moved, %.1f%% suppressed (the unwarped pixel); copy and warp GPU %.3f ms a slot",
-             static_cast<unsigned long long>(w.warped), static_cast<unsigned long long>(w.unwarped),
+        logf("framegen: extrapolation: %llu eyes warped (%llu in the output chain itself), %llu copied (no vectors of "
+             "their frame); of the pixels counted (every 16th) %.1f%% moved, %.1f%% suppressed (the unwarped pixel); copy "
+             "and warp GPU %.3f ms a slot",
+             static_cast<unsigned long long>(w.warped), static_cast<unsigned long long>(w.inPlace),
+             static_cast<unsigned long long>(w.unwarped),
              100.0 * static_cast<double>(w.moved) / sampled, 100.0 * static_cast<double>(w.suppressed) / sampled, gpuMs);
         // Every pixel still over a whole window of slots: standing still (the pits, a pause), or no vectors made (the
         // framegen3 run: the eyes' slots made again every pass, their vectors zero).
@@ -808,7 +885,7 @@ void log_stats() {
             log_line("framegen: the vectors are zero: no pixel moved over these slots (standing still, or the eyes' "
                      "vectors aren't made: 'lmu dlss: vectors only' lines say how many slots were made)");
     }
-    w.warped = w.unwarped = w.sampled = w.suppressed = w.moved = 0;
+    w.warped = w.unwarped = w.sampled = w.suppressed = w.moved = w.inPlace = 0;
     fg.copyNs = 0;
     fg.copySlots = 0;
     fg.copied = fg.copyFallbacks = 0;
