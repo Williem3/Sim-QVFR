@@ -1,6 +1,7 @@
 // Locating views: the focus views' FOV, the submitted FOV's log, and the LocateViews hook.
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -45,10 +46,19 @@ void convergence_note(double distance, bool fromGame, const float (&tan)[2][2]) 
     maxD = 0;
 }
 
+// A lost gaze glides back ([quad] gaze_recentre_ms): from the last gaze the box followed to the head's forward axis,
+// then the fixed box. Render thread.
+struct Recentre {
+    bool have = false, gliding = false;
+    XrVector3f last{0, 0, -1};
+    std::chrono::steady_clock::time_point start{};
+} recentre;
+
 // The gaze for this xrLocateViews: the eye gaze extension's (gaze_now), else with `runtimeToo` the runtime's (a quad view
-// session with foveated rendering), then held by the dead-zone (steady_gaze). `trace` (gaze_trace on): what was picked.
-bool pick_gaze(XrSession session, const XrViewLocateInfo* info, bool runtimeToo, XrVector3f& direction,
-               GazeTraceFrame* trace) {
+// session with foveated rendering), then held by the dead-zone (steady_gaze); lost, it glides back to straight ahead
+// (Recentre) before the fixed box takes over. `trace` (gaze_trace on): what was picked.
+bool pick_gaze(XrSession session, const XrViewLocateInfo* info, const XrView* views, bool runtimeToo,
+               XrVector3f& direction, GazeTraceFrame* trace) {
     const bool ext = experiment.gaze && gaze_now(session, info->space, info->displayTime, direction);
     const bool fromRuntime = !ext && runtimeToo && experiment.gaze && runtime_gaze(info->space, info->displayTime, direction);
     const bool gazing = ext || fromRuntime;
@@ -58,12 +68,42 @@ bool pick_gaze(XrSession session, const XrViewLocateInfo* info, bool runtimeToo,
         trace->raw = direction;
     }
     steady_gaze(gazing, direction);
+    bool gliding = false;
+    if (gazing) {
+        recentre.have = true;
+        recentre.gliding = false;
+        recentre.last = direction;
+    } else if (experiment.gaze && recentre.have && experiment.gazeRecentreMs > 0) {
+        const auto now = std::chrono::steady_clock::now();
+        if (!recentre.gliding) {
+            recentre.gliding = true;
+            recentre.start = now;
+        }
+        const double t =
+            std::chrono::duration<double, std::milli>(now - recentre.start).count() / experiment.gazeRecentreMs;
+        if (t < 1) {
+            const XrQuaternionf eyeOri[2] = {views[0].pose.orientation, views[1].pose.orientation};
+            const XrVector3f ahead = rotate(eyes_middle(eyeOri), {0, 0, -1});
+            const float w = static_cast<float>(t * t * (3 - 2 * t));  // smoothstep
+            const XrVector3f& a = recentre.last;
+            XrVector3f d{a.x + (ahead.x - a.x) * w, a.y + (ahead.y - a.y) * w, a.z + (ahead.z - a.z) * w};
+            const float n = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+            if (n > 1e-4f) {
+                direction = {d.x / n, d.y / n, d.z / n};
+                gliding = true;
+            }
+        } else {
+            recentre.have = recentre.gliding = false;
+        }
+    }
     if (trace) {
         trace->held = direction;
         trace->holdMoved = gazeHold.moves.load(std::memory_order_relaxed) != moves;
-        trace->gazing = gazing;
+        trace->gazing = gazing || gliding;
+        if (gliding)
+            trace->source = 'G';
     }
-    return gazing;
+    return gazing || gliding;
 }
 
 // The gaze trace's frame record started: where and when this call locates, and the head (the eyes' middle).
@@ -184,7 +224,7 @@ XrResult locate_views(XrSession session, const XrViewLocateInfo* info, XrViewSta
         GazeTraceFrame* const tracing = gaze_trace_on() ? &trace : nullptr;
         if (tracing)
             trace_begin(trace, 1, info, views);
-        const bool gazing = pick_gaze(session, info, false, direction, tracing);
+        const bool gazing = pick_gaze(session, info, views, false, direction, tracing);
         bool fromGame = false;
         const double distance = converge_distance(fromGame);
         aim_boxes(views, gazing, direction, distance, tan, valid);
@@ -304,7 +344,7 @@ XrResult locate_views(XrSession session, const XrViewLocateInfo* info, XrViewSta
                 bool valid[2] = {};
                 XrVector3f direction{0, 0, -1};
                 // The eye gaze extension's gaze, else (a quad view session with foveated rendering) the runtime's.
-                const bool gazing = pick_gaze(session, info, true, direction, tracing);
+                const bool gazing = pick_gaze(session, info, views, true, direction, tracing);
                 const int offset = gazing ? experiment.gazeOffsetY : experiment.fixedOffsetY;
                 const int offsetX = gazing ? experiment.gazeOffsetX : experiment.fixedOffsetX;
                 // Converging (focus_converge.h): both boxes on the point the eyes look at, the gaze (or the head's
@@ -362,7 +402,7 @@ XrResult locate_views(XrSession session, const XrViewLocateInfo* info, XrViewSta
             GazeTraceFrame* const tracing = gaze_trace_on() ? &trace : nullptr;
             if (tracing)
                 trace_begin(trace, 2, info, views);
-            const bool gazing = pick_gaze(session, info, true, direction, tracing);
+            const bool gazing = pick_gaze(session, info, views, true, direction, tracing);
             const int offset = gazing ? experiment.gazeOffsetY : experiment.fixedOffsetY;
             const int offsetX = gazing ? experiment.gazeOffsetX : experiment.fixedOffsetX;
             bool fromGame = false;

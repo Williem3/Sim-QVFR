@@ -97,7 +97,7 @@ void start_writer() {
         "flags,yaw_space,pitch_space,lookup_ms,gap_ms\n"
         "# V rows: the same gaze against VIEW (eye-in-head, the tracker's own): kind,ms,display,result,flags,yaw_head,"
         "pitch_head\n"
-        "# F rows: one xrLocateViews' pick: kind,ms,display,site,space,source(R region/E ext/N runtime/C none),gazing,"
+        "# F rows: one xrLocateViews' pick: kind,ms,display,site,space,source(R region/E ext/N runtime/G gliding back/C none),gazing,"
         "ext_via,ext_ok,ext_space_match,ext_age_ms,raw_yaw_head,raw_pitch_head,held_yaw_head,held_pitch_head,hold_moved,"
         "runtime_ok,runtime_yaw_head,runtime_pitch_head,region_have,region_exact,regionL_x,regionL_y,distance_m,"
         "from_game,boxL_x,boxL_y,boxR_x,boxR_y,validL,validR\n"
@@ -157,7 +157,7 @@ std::atomic<double> maxGapMs{0}, maxLookupMs{0};
 
 // Render thread: the frames' state and counts since the last summary (`s`) and the session (`all`).
 struct Counts {
-    uint64_t frames = 0, bySource[4] = {}, losses = 0, jumps = 0, foreignSpace = 0, stale = 0, holdMoves = 0,
+    uint64_t frames = 0, bySource[5] = {}, losses = 0, jumps = 0, foreignSpace = 0, stale = 0, holdMoves = 0,
              regionMisses = 0, marks = 0;
     double longestLossMs = 0, maxAgeMs = 0;
 };
@@ -174,7 +174,7 @@ struct Prev {
 int eventLines = 0;
 bool markHeld = false;
 
-int source_index(char c) { return c == 'R' ? 0 : c == 'E' ? 1 : c == 'N' ? 2 : 3; }
+int source_index(char c) { return c == 'R' ? 0 : c == 'E' ? 1 : c == 'N' ? 2 : c == 'G' ? 4 : 3; }
 
 void event(double ms, double display, const char* what, const char* detail) {
     emit("E,%.3f,%.3f,%s,%s\n", ms, display, what, detail);
@@ -190,12 +190,12 @@ void log_summary(const Counts& c, const char* when) {
         return;
     const double f = 100.0 / c.frames;
     const uint64_t n = lookups.load();
-    logf("gaze trace %s: %llu frames: runtime region %.1f%%, eye gaze ext %.1f%%, runtime gaze %.1f%%, none %.1f%%; "
+    logf("gaze trace %s: %llu frames: runtime region %.1f%%, eye gaze ext %.1f%%, runtime gaze %.1f%%, none %.1f%%, gliding back %.1f%%; "
          "losses %llu (longest %.0f ms), jumps %llu, gaze from another space %llu, stale (>%.0f ms) %llu (max age "
          "%.0f ms), dead-zone moves %llu, region misses %llu, marks %llu; thread lookups %llu (untracked %llu, "
          "backwards %llu, VIEW untracked %llu), max gap %.1f ms, max lookup %.2f ms",
          when, static_cast<unsigned long long>(c.frames), c.bySource[0] * f, c.bySource[1] * f, c.bySource[2] * f,
-         c.bySource[3] * f, static_cast<unsigned long long>(c.losses), c.longestLossMs,
+         c.bySource[3] * f, c.bySource[4] * f, static_cast<unsigned long long>(c.losses), c.longestLossMs,
          static_cast<unsigned long long>(c.jumps), static_cast<unsigned long long>(c.foreignSpace), kStaleMs,
          static_cast<unsigned long long>(c.stale), c.maxAgeMs, static_cast<unsigned long long>(c.holdMoves),
          static_cast<unsigned long long>(c.regionMisses), static_cast<unsigned long long>(c.marks),
@@ -206,7 +206,7 @@ void log_summary(const Counts& c, const char* when) {
 
 void add(Counts& into, const Counts& c) {
     into.frames += c.frames;
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < 5; ++i)
         into.bySource[i] += c.bySource[i];
     into.losses += c.losses;
     into.jumps += c.jumps;
@@ -375,6 +375,12 @@ void gaze_trace_frame(GazeTraceFrame& f) {
         add(all, s);
         s = Counts{};
     }
+}
+
+void gaze_trace_note(const char* what, const char* detail) {
+    if (!gaze_trace_on())
+        return;
+    emit("E,%.3f,,%s,%s\n", now_ms(), what, detail);  // any thread: not in the log (gaze.cpp logs its own)
 }
 
 void gaze_trace_session_ended() {

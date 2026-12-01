@@ -81,6 +81,8 @@ void gaze_trace_lookup(char path, XrSpace base, XrTime time, XrResult result, Xr
                        const XrQuaternionf& orientation, double ms);
 void gaze_trace_view(XrTime time, XrResult result, XrSpaceLocationFlags flags, const XrQuaternionf& orientation);
 void gaze_trace_session_ended();
+// An event of the gaze filter's (gaze.cpp) in the trace: E rows, and the trace's own log lines.
+void gaze_trace_note(const char* what, const char* detail);
 
 // quad_state.cpp
 SessionGraphics session_graphics_now();

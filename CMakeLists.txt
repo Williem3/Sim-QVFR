@@ -662,6 +662,10 @@ target_compile_options(nr_math_test PRIVATE /W4 /permissive- /utf-8)
 sim_qvfr_test(focus_converge_test tests/focus_converge_test.cpp)
 target_include_directories(focus_converge_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(focus_converge_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+# Offline check of the gaze filter: a frozen tracker and a one-sample glitch (tests/gaze_filter_test.cpp).
+sim_qvfr_test(gaze_filter_test tests/gaze_filter_test.cpp)
+target_include_directories(gaze_filter_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(gaze_filter_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 
 # Offline check of the in-headset settings menu and its panel image (tests/settings_menu_test.cpp).
 sim_qvfr_test(settings_menu_test tests/settings_menu_test.cpp)

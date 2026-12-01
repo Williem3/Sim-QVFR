@@ -460,6 +460,16 @@ void load_experiment() {
     experiment.gaze = settings.gaze;
     experiment.gazeThread = GetPrivateProfileIntW(L"quad", L"gaze_thread", 1, ini.c_str()) != 0;
     experiment.gazeTrace = GetPrivateProfileIntW(L"experiment", L"gaze_trace", 0, ini.c_str()) != 0;
+    experiment.gazeFreezeMs =
+        std::clamp(static_cast<int>(GetPrivateProfileIntW(L"quad", L"gaze_freeze_ms", 150, ini.c_str())), 0, 5000);
+    experiment.gazeJumpDeg =
+        std::clamp(static_cast<int>(GetPrivateProfileIntW(L"quad", L"gaze_jump_deg", 30, ini.c_str())), 0, 180);
+    experiment.gazeRecentreMs =
+        std::clamp(static_cast<int>(GetPrivateProfileIntW(L"quad", L"gaze_recentre_ms", 300, ini.c_str())), 0, 5000);
+    logf("experiment: gaze filter: a gaze frozen for %d ms let go%s, a one-sample jump over %.0f deg confirmed first%s; "
+         "a lost gaze glides back over %d ms",
+         experiment.gazeFreezeMs.load(), experiment.gazeFreezeMs ? "" : " (off)", experiment.gazeJumpDeg.load(),
+         experiment.gazeJumpDeg > 0 ? "" : " (off)", experiment.gazeRecentreMs.load());
     if (experiment.gazeTrace)
         log_line("experiment: gaze trace on ([experiment] gaze_trace=1): every gaze lookup and pick to "
                  "logs/gaze-trace-*.csv, events and summaries here; nothing on screen changes");
