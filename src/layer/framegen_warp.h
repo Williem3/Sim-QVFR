@@ -46,6 +46,9 @@ struct FramegenWarpSettings {
     // (framegen8-12: after a hiccup two real frames a refresh apart read 1.0, the vectors two refreshes' motion: the
     // push doubled for a frame, the framegen12 run's glitches).
     bool gameFraction = true;
+    // Late-frame cover (FramegenPacer::cover): a refresh-late real frame's next slot generated from it too, pushed by
+    // its time past the frame over the game's step, held to kWarpCoverFractionMin-Max. framegen_cover=0: off.
+    bool cover = true;
     // Automatic 2x (to come): frame generation only while the game can't hold the full rate. The pacing asks
     // `automatic` through framegen_wanted_now; Fixed is always on.
     bool automatic = false;
@@ -54,6 +57,17 @@ struct FramegenWarpSettings {
 inline constexpr float kWarpFraction = 0.5f;  // half a game frame: the generated frame between N and N+1
 
 inline constexpr float kWarpGameFractionMin = 0.35f, kWarpGameFractionMax = 0.65f;
+inline constexpr float kWarpCoverFractionMin = 0.5f, kWarpCoverFractionMax = 1.0f;
+
+// A late-frame cover's fraction: the slot's time past real frame N over the game's step, held to [0.5, 1]; 0.75 without
+// the game's step.
+inline float warp_fraction_cover(int64_t slotPastN, int64_t gameInterval) {
+    if (slotPastN <= 0 || gameInterval <= 0)
+        return 0.75f;
+    const double f = static_cast<double>(slotPastN) / static_cast<double>(gameInterval);
+    return static_cast<float>(std::clamp(f, static_cast<double>(kWarpCoverFractionMin),
+                                         static_cast<double>(kWarpCoverFractionMax)));
+}
 
 // The push's fraction from the game's own timing: the slot's time past real frame N (display times, ns) over the time
 // between the game's starts of frames N-1 and N (ns, its simulation's step), held to [0.35, 0.65]; 0.5 without both.
@@ -280,7 +294,7 @@ cbuffer W : register(b0) {
     float4 jit;         // the jitter the outer view (xy) and the focus view (zw) were drawn at, their texels (DLSS)
     float4 hist;        // the colour check: x on; y, z the last real frame's luma's size; w the mismatch's start
     float4 hrot0, hrot1, hrot2;  // frame N's eye -> the last real frame's (rows): the head's turn between them
-    float4 ui;          // the game's UI mask: x on
+    float4 ui;          // the game's UI mask: x on; y: this slot a late-frame cover (debug 2 tints it)
     float4 uiOuter;     // the outer view's region in it (u0, v0, du, dv)
     float4 uiFocus;     // the focus view's
     float4 hrel0, hrel1, hrel2;  // the generated slot's eye -> frame N's (rows): the head's turn to the slot
@@ -527,7 +541,7 @@ float4 ui_shown(float4 c, float u) {
         c.rgb = lerp(c.rgb, float3(1, 1, 0), 0.8 * u);
     return c;
 }
-float4 ps(float4 pos : SV_Position) : SV_Target0 {
+float4 shade(float4 pos) {
     float2 qd = pos.xy - dst.xy;              // the target's pixel (its centre)
     float2 q = headed(qd * size.xy / dsz.xy);  // the same place in the output's pixels, in frame N's eye
     // The game's UI (its own mask): the real frame's pixel, never moved with the world behind it.
@@ -607,6 +621,13 @@ float4 ps(float4 pos : SV_Position) : SV_Target0 {
     }
     count(qd, suppressed, moved, false);
     return uiHere > 0 ? ui_shown(c, uiHere) : c;
+}
+// A late-frame cover (ui.y): violet over everything in debug 2.
+float4 ps(float4 pos : SV_Position) : SV_Target0 {
+    float4 c = shade(pos);
+    if (misc.z == 2 && ui.y > 0)
+        c.rgb = lerp(c.rgb, float3(0.6, 0.2, 1.0), 0.35);
+    return c;
 }
 )";
 

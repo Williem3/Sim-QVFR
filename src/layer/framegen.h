@@ -26,6 +26,10 @@
 //   runtime's own wait would have held it, so its frame starts in its own slot rather than early. The wake-up is the
 //   display time less the runtime's usual lead (the median of display time minus return time over its recent waits
 //   that held: the two clocks' offset is in it too).
+//   Late-frame cover (cover = true): when real frame N came a refresh late, the runtime's next slot is two periods past
+//   N's display time; that slot (up to kCoverPeriods past it) is generated from N too (Waited::cover) and the game gets
+//   the slot after, so the game keeps two periods a frame instead of being handed one period for its next (the misses
+//   came in clusters, framegen13). Further (a stall) the state is the game's as before.
 // - drain(): xrEndSession: a pending early wait joined, nothing kept. drop(): the kept frame forgotten.
 // After kFailLimit generated frames in a row fail at the runtime's xrEndFrame the pacer gives up for the session
 // (gave_up(); FramegenBlock::Failed).
@@ -160,9 +164,11 @@ public:
         double periodsAhead = 0;
         int64_t startAfterGameNs = 0, blockedNs = 0, returnedBeforeWakeNs = 0, throttledNs = 0;
         bool wakeKnown = false;
+        bool cover = false;  // Generated: a late-frame cover (the slot past the one right after the kept frame's)
     };
     struct Stats {
         uint64_t real = 0, generated = 0, missed = 0, passThrough = 0, failed = 0, unkept = 0, early = 0, joined = 0;
+        uint64_t covered = 0;  // of the generated, late-frame covers
         uint64_t intervals = 0;
         int64_t intervalNs = 0, intervalMaxNs = 0;  // the game's xrEndFrame to xrEndFrame
         // Over the slots between submitted (generated or failed): summed, and the longest.
@@ -172,6 +178,8 @@ public:
         int64_t throttledNs = 0, throttledMaxNs = 0;
     };
     static constexpr int64_t kThrottleMinNs = 200'000;  // closer to the wake-up than this: not held
+    static constexpr double kCoverPeriods = 2.5;         // a late-frame cover up to this far past the kept frame's
+    bool cover = false;                                  // late-frame cover on (the layer's framegen_cover)
 
     explicit FramegenPacer(Clock clock) : clock_(std::move(clock)) {}
 
@@ -329,8 +337,16 @@ private:
             copy_state(first, state);
             return XR_SUCCESS;
         }
-        // The slot right after the kept frame's (within half a period); later, the game was too slow for it.
-        if (period > 0 && first.predictedDisplayTime - lastRealTime_ > period + period / 2) {
+        // The slot right after the kept frame's (within half a period); later, the game was too slow for it. A refresh
+        // late (up to kCoverPeriods) with cover on: that slot generated from the kept frame too.
+        const double ahead = period > 0 ? static_cast<double>(first.predictedDisplayTime - lastRealTime_) /
+                                              static_cast<double>(period)
+                                        : 0.0;
+        if (period > 0 && ahead > 1.5 && cover && ahead <= kCoverPeriods) {
+            out.cover = true;
+            out.periodsAhead = ahead;
+            ++stats_.covered;
+        } else if (period > 0 && first.predictedDisplayTime - lastRealTime_ > period + period / 2) {
             ++stats_.missed;
             out.kind = Kind::Missed;
             out.periodsAhead = static_cast<double>(first.predictedDisplayTime - lastRealTime_) / static_cast<double>(period);

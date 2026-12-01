@@ -269,11 +269,18 @@ struct Framegen {
     // frame's projection space; and how far the head turned and moved from frame N's, summed for the stats line.
     // The game's own frame starts (its xrBeginFrame, ns): frame N's and N-1's (the push's fraction, gameFraction).
     int64_t beginNs = 0, previousBeginNs = 0;
+    // Late-frame covers since the stats line: how many, their fractions, and whether the next real frame then came in
+    // the slot right after (on time again) or later.
+    bool cover = false;
+    XrTime coverAt = 0;
+    uint64_t coverSlots = 0, coverThenOnTime = 0, coverThenLate = 0;
+    double coverFractionSum = 0;
     // The diagnostic ring (framegen_dump on the frame capture hotkey): the last kRing slots between, and the slots logged
     // on their own for an odd fraction or head turn.
     struct SlotRecord {
         int64_t atMs = 0;           // the layer's clock when it went out
         bool missed = false;        // a missed slot (nothing generated) rather than a generated one
+        bool cover = false;         // a late-frame cover
         XrTime slot = 0, real = 0, previousReal = 0;  // display times: the slot's, frame N's, N-1's
         int64_t gameIntervalNs = 0;  // the game's frame start N-1 -> N
         float fraction = 0, displayFraction = 0;  // used, and the display times' (for comparison)
@@ -903,6 +910,7 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
         std::memcpy(c.uiFocus, s.uiFocus, sizeof(c.uiFocus));
         ++w.uiMasked;
     }
+    c.ui[1] = fg.cover ? 1.0f : 0.0f;
     context->UpdateSubresource(w.constants.Get(), 0, nullptr, &c, 0, 0);
     const D3D11_VIEWPORT vp{static_cast<float>(x), static_cast<float>(y), static_cast<float>(s.dstW),
                             static_cast<float>(s.dstH), 0, 1};
@@ -1120,10 +1128,11 @@ void log_slot(const char* why, const Framegen::SlotRecord& r) {
              why, static_cast<long long>(r.atMs), ms(r.real), ms(r.real - r.previousReal));
         return;
     }
-    logf("framegen %s: t %lld ms: slot %.2f ms past frame N (N-1 -> N %.2f ms by display, %.2f ms by the game's frame "
+    logf("framegen %s%s: t %lld ms: slot %.2f ms past frame N (N-1 -> N %.2f ms by display, %.2f ms by the game's frame "
          "starts); fraction %.3f (by display %.3f); head %.2f deg, %.1f mm; eyes %d (focus's own vectors %d, UI mask %d, "
          "colour check %d, head drawn %d); slot GPU %.2f ms",
-         why, static_cast<long long>(r.atMs), ms(r.slot - r.real), ms(r.real - r.previousReal), ms(r.gameIntervalNs),
+         why, r.cover ? " (a late-frame cover)" : "", static_cast<long long>(r.atMs), ms(r.slot - r.real),
+         ms(r.real - r.previousReal), ms(r.gameIntervalNs),
          r.fraction, r.displayFraction, r.turnDeg, r.moveMm, r.eyes, r.focusOwn, r.uiMask, r.colourCheck, r.headed,
          r.slotGpuMs);
 }
@@ -1135,8 +1144,8 @@ void ring_add(const Framegen::SlotRecord& r) {
     fg.ringNext = (fg.ringNext + 1) % Framegen::kRing;
     ++fg.ringCount;
     constexpr int kOddLogged = 50;
-    const bool odd = !r.missed && (std::fabs(r.fraction - 0.5f) > 0.1f || std::fabs(r.displayFraction - 0.5f) > 0.1f ||
-                                   r.turnDeg > 2.0f);
+    const bool odd = !r.missed && !r.cover &&
+                     (std::fabs(r.fraction - 0.5f) > 0.1f || std::fabs(r.displayFraction - 0.5f) > 0.1f || r.turnDeg > 2.0f);
     if (odd && fg.oddLogged < kOddLogged) {
         ++fg.oddLogged;
         log_slot("odd slot", r);
@@ -1146,8 +1155,18 @@ void ring_add(const Framegen::SlotRecord& r) {
 XrResult end_generated(XrSession session, XrTime displayTime) {
     const float displayFraction = warp_fraction(displayTime, fg.realTime, fg.previousRealTime);
     const int64_t gameInterval = fg.beginNs > fg.previousBeginNs && fg.previousBeginNs > 0 ? fg.beginNs - fg.previousBeginNs : 0;
-    fg.fraction = warpSettings.gameFraction ? warp_fraction_game(fg.realTime > 0 ? displayTime - fg.realTime : 0, gameInterval)
-                                            : displayFraction;
+    // A late-frame cover (the pacer's): the slot past the one right after frame N's display time.
+    const int64_t period = fg.osdPeriodNs.load(std::memory_order_relaxed);
+    const int64_t slotPast = fg.realTime > 0 ? displayTime - fg.realTime : 0;
+    fg.cover = period > 0 && slotPast > period + period / 2;
+    fg.fraction = fg.cover                    ? warp_fraction_cover(slotPast, gameInterval)
+                  : warpSettings.gameFraction ? warp_fraction_game(slotPast, gameInterval)
+                                              : displayFraction;
+    if (fg.cover) {
+        ++fg.coverSlots;
+        fg.coverFractionSum += fg.fraction;
+        fg.coverAt = displayTime;
+    }
     fg.current = Framegen::SlotRecord{};
     fg.current.slot = displayTime;
     fg.current.real = fg.realTime;
@@ -1155,6 +1174,7 @@ XrResult end_generated(XrSession session, XrTime displayTime) {
     fg.current.gameIntervalNs = gameInterval;
     fg.current.fraction = fg.fraction;
     fg.current.displayFraction = displayFraction;
+    fg.current.cover = fg.cover;
     fg.warp.fractionSum += fg.fraction;
     fg.warp.fractionMin = std::min(fg.warp.fractionMin, static_cast<double>(fg.fraction));
     fg.warp.fractionMax = std::max(fg.warp.fractionMax, static_cast<double>(fg.fraction));
@@ -1237,9 +1257,9 @@ XrResult end_generated(XrSession session, XrTime displayTime) {
     ring_add(fg.current);
     if (XR_SUCCEEDED(r)) {
         fg.osdGenerated.fetch_add(1, std::memory_order_relaxed);
-        const int64_t period = displayTime - fg.realTime;  // a slot one period past its real frame (2x)
-        if (fg.realTime > 0 && period > 2'000'000 && period < 50'000'000)
-            fg.osdPeriodNs.store(period, std::memory_order_relaxed);
+        const int64_t slotPeriod = displayTime - fg.realTime;  // a slot one period past its real frame (2x)
+        if (!fg.cover && fg.realTime > 0 && slotPeriod > 2'000'000 && slotPeriod < 50'000'000)  // (a cover's is two)
+            fg.osdPeriodNs.store(slotPeriod, std::memory_order_relaxed);
         if (fg.gpu.lastMs > 0) {
             const double was = fg.osdSlotGpuMs.load(std::memory_order_relaxed);
             fg.osdSlotGpuMs.store(was < 0 ? fg.gpu.lastMs : 0.9 * was + 0.1 * fg.gpu.lastMs, std::memory_order_relaxed);
@@ -1292,6 +1312,14 @@ void log_stats() {
              100.0 * static_cast<double>(w.edges) / sampled, 100.0 * static_cast<double>(w.held) / sampled,
              static_cast<unsigned long long>(w.checked), 100.0 * static_cast<double>(w.uiHeld) / sampled,
              static_cast<unsigned long long>(w.uiMasked), gpuMs);
+        if (fg.coverSlots || fg.coverThenOnTime || fg.coverThenLate)
+            logf("framegen: late-frame covers: %llu (a real frame a refresh late, its next slot generated from it too), "
+                 "pushed %.2f of a game frame on average; the real frame after them in its slot %llu, later %llu",
+                 static_cast<unsigned long long>(fg.coverSlots),
+                 fg.coverSlots ? fg.coverFractionSum / static_cast<double>(fg.coverSlots) : 0.0,
+                 static_cast<unsigned long long>(fg.coverThenOnTime), static_cast<unsigned long long>(fg.coverThenLate));
+        fg.coverSlots = fg.coverThenOnTime = fg.coverThenLate = 0;
+        fg.coverFractionSum = 0;
         if (fg.headSlots)
             logf("framegen: the head's motion to the slot drawn by the warp: %.2f deg of turn on average (%.2f at most), "
                  "%.1f mm of move, %llu eyes; the slot's predicted pose submitted",
@@ -1427,6 +1455,14 @@ void framegen_real_ended(XrResult result, XrTime displayTime, bool kept) {
     frame_gpu_mark(false);
     if (XR_SUCCEEDED(result))
         fg.osdReal.fetch_add(1, std::memory_order_relaxed);
+    if (XR_SUCCEEDED(result) && fg.coverAt > 0) {  // the real frame after a cover: in the slot right after it, or later
+        const int64_t period = fg.osdPeriodNs.load(std::memory_order_relaxed);
+        if (period > 0 && displayTime - fg.coverAt <= period + period / 2)
+            ++fg.coverThenOnTime;
+        else
+            ++fg.coverThenLate;
+        fg.coverAt = 0;
+    }
     if (XR_SUCCEEDED(result) && displayTime > fg.realTime) {  // the vectors' span: this frame's and the one before
         fg.previousRealTime = fg.realTime;
         fg.realTime = displayTime;
@@ -1606,18 +1642,22 @@ void framegen_configure(const wchar_t* ini) {
     wchar_t fraction[32] = {};
     GetPrivateProfileStringW(L"experiment", L"framegen_fraction", L"game", fraction, 32, ini);
     w.gameFraction = _wcsicmp(fraction, L"display") != 0;
+    // framegen_cover=0: a refresh-late real frame's next slot left to the game (before framegen14).
+    w.cover = GetPrivateProfileIntW(L"experiment", L"framegen_cover", 1, ini) != 0;
     // Automatic 2x is to come (2x only while the game can't hold the full rate): framegen_automatic=1 is Fixed for now.
     w.automatic = GetPrivateProfileIntW(L"experiment", L"framegen_automatic", 0, ini) != 0;
     std::lock_guard guard(fg.mutex);
     warpSettings = w;
+    fg.pacer.cover = w.cover && w.mode == FramegenMode::Extrapolate;
     logf("experiment: framegen %s 2x, %s (motion limit %d%% of the view's width, suppression %d, debug %d, the head's "
-         "motion to the slot %s, the push's fraction %s)%s",
+         "motion to the slot %s, the push's fraction %s, late-frame cover %s)%s",
          w.automatic ? "Automatic" : "Fixed",
          w.mode == FramegenMode::Copy ? "the slot between a copy of the last frame"
                                       : "the slot between extrapolated half a game frame on",
          w.motionLimitPercent, w.suppression, w.debug,
          w.head ? "drawn by the warp, the slot's predicted pose submitted" : "left to the runtime (frame N's pose)",
          w.gameFraction ? "from the game's frame starts (0.35-0.65)" : "from the display times (0.2-1)",
+         w.cover ? "on" : "off",
          w.automatic ? " (Automatic isn't built yet: Fixed until it is)" : "");
 }
 

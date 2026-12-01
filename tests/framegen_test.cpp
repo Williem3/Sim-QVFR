@@ -253,6 +253,40 @@ int SIM_QVFR_TEST_MAIN() {
             increasing &= run.rt.shown[i] > run.rt.shown[i - 1];
         check(increasing, "mixed: display times only move on");
     }
+    {  // Late-frame cover: the runtime that hands a skipped slot's state back at once (the missed slots of the run
+       // below, two periods past the kept frame's): each of those slots generated from the kept frame too.
+        Run run(true);
+        run.rt.skippedReturnsAtCall = true;
+        run.pacer.cover = true;
+        for (int i = 0; i < 200; ++i)
+            run.frame(kPeriod * 3 / 10, true, i >= 10 && i % 10 == 5 ? kPeriod * 16 / 10 : 0);
+        const FramegenPacer::Stats& s = run.pacer.stats();
+        bool increasing = true;
+        for (size_t i = 1; i < run.rt.shown.size(); ++i)
+            increasing &= run.rt.shown[i] > run.rt.shown[i - 1];
+        std::printf("     cover: missed %llu, covered %llu, generated %llu\n", static_cast<unsigned long long>(s.missed),
+                    static_cast<unsigned long long>(s.covered), static_cast<unsigned long long>(s.generated));
+        check(run.rt.violations == 0 && run.gameErrors == 0 && increasing,
+              "cover: the runtime's order kept, no errors, display times only move on");
+        check(s.missed == 0 && s.covered >= 15 && s.generated == 199,
+              "cover: each late frame's next slot generated from it (covered), none missed");
+    }
+    {  // A stall (3.6 periods): past kCoverPeriods, the state the game's as before (missed, not covered).
+        Run run;
+        run.pacer.cover = true;
+        for (int i = 0; i < 50; ++i)
+            run.frame(i % 10 == 5 ? kPeriod * 36 / 10 : kPeriod * 13 / 10);
+        const FramegenPacer::Stats& s = run.pacer.stats();
+        check(run.rt.violations == 0 && run.gameErrors == 0 && s.covered == 0 && s.missed == 5,
+              "cover: a stall past 2.5 periods left to the game (missed)");
+    }
+    {  // The cover's fraction: the slot's time past N over the game's step, held to 0.5-1.
+        check(close_to(warp_fraction_cover(27'777'778, 27'777'778), 1.0, 1e-6) &&
+                  close_to(warp_fraction_cover(27'777'778, 41'666'667), 0.6667, 1e-3) &&
+                  close_to(warp_fraction_cover(27'777'778, 100'000'000), 0.5, 1e-6) &&
+                  close_to(warp_fraction_cover(0, 1), 0.75, 1e-6),
+              "the cover's fraction: past N over the game's step, held to 0.5-1");
+    }
     {  // The runtime's first wait fails: the error to the game; the next frame waits again.
         Run run;
         run.rt.failWait = 4;  // wait 1 real, 2 the slot between, 3 the game's, 4 the next slot between
