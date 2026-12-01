@@ -398,8 +398,11 @@ ModStatus mod_status(const ModEntry& mod, const std::wstring& ini, bool coreOffi
     in.onlineLaunch = true;
     const std::wstring folder = std::filesystem::path(mod.dllPath).parent_path().wstring();
     in.manifestUnreadable = !mod_api::read_manifest_flags(folder).readable;
-    in.foreignCompanion = simqvfr::narrow(
-        mod_api::foreign_companion_dll(mod.dllPath, st.facts.signatureTrusted ? st.facts.thumbprint : std::wstring()));
+    // The other code in its folder, signatures checked: not for a developer-folder mod (never online anyway; its build
+    // folder may hold many files, and this runs on the UI thread at every refresh).
+    if (!mod.developer)
+        in.foreignCompanion = simqvfr::narrow(mod_api::foreign_companion_dll(
+            mod.dllPath, st.facts.signatureTrusted ? st.facts.thumbprint : std::wstring()));
     st.online = mod_api::decide_mod_trust(in);
     // Third-party: neither official nor this build's own (the approval is what decides).
     mod_api::TrustInput bare = in;

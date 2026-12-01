@@ -435,38 +435,64 @@ AntiCheatScan anticheat_scan(const GameInfo& game) {
         s.found = L"(the process list couldn't be read)";
         return s;
     }
-    std::vector<std::pair<DWORD, DWORD>> parents;  // process, its parent
+    struct Proc {
+        DWORD pid, parent;
+        std::wstring name;
+    };
+    std::vector<Proc> procs;
     PROCESSENTRY32W e = {sizeof(e)};
     for (BOOL ok = Process32FirstW(snap, &e); ok; ok = Process32NextW(snap, &e))
-        parents.emplace_back(e.th32ProcessID, e.th32ParentProcessID);
+        procs.push_back({e.th32ProcessID, e.th32ParentProcessID, e.szExeFile});
+    const auto is_anticheat = [&](const std::wstring& name) {
+        if (known_anticheat(name.c_str()))
+            return true;
+        for (const wchar_t* const* a = game.antiCheat; a && *a; ++a)
+            if (_wcsicmp(name.c_str(), *a) == 0)
+                return true;
+        return false;
+    };
+    // The nearest ancestors, for the launcher's direct mark. The walk stops at the game's own exe (a restart of the
+    // game: whatever started that isn't this launch's direct start) and at an anti-cheat (this process is its game's
+    // protected one: its own anti-cheat, `own`).
     DWORD at = GetCurrentProcessId();
-    for (unsigned long& a : s.ancestors) {
-        DWORD up = 0;
-        for (const auto& [pid, parent] : parents)
-            if (pid == at) {
-                up = parent;
+    s.parent = 0;
+    for (std::size_t n = 0; n < std::size(s.ancestors); ++n) {
+        const Proc* up = nullptr;
+        for (const Proc& p : procs)
+            if (p.pid == at) {
+                for (const Proc& q : procs)
+                    if (q.pid == p.parent && q.pid != at)
+                        up = &q;
+                if (n == 0)
+                    s.parent = p.parent;  // (even when the parent itself is no longer in the list)
                 break;
             }
-        if (up == 0 || up == at)
+        if (!up)
             break;
-        a = up;
-        at = up;
+        if (is_anticheat(up->name)) {
+            s.own = true;
+            s.found = up->name + L" (started this game, an anti-cheat)";
+            break;
+        }
+        if (game.exeName && _wcsicmp(up->name.c_str(), game.exeName) == 0)
+            break;  // a restart of the game: not the launcher's direct start
+        s.ancestors[n] = up->pid;
+        at = up->pid;
     }
-    s.parent = s.ancestors[0];
     std::wstring elsewhere;
-    e = {sizeof(e)};
-    for (BOOL ok = Process32FirstW(snap, &e); ok && !s.own; ok = Process32NextW(snap, &e)) {
+    for (const Proc& p : procs) {
+        if (s.own)
+            break;
         bool declared = false;
         for (const wchar_t* const* name = game.antiCheat; !declared && name && *name; ++name)
-            declared = _wcsicmp(e.szExeFile, *name) == 0;
-        const bool known = known_anticheat(e.szExeFile);
-        const bool startedThis = s.parent != 0 && e.th32ProcessID == s.parent;
+            declared = _wcsicmp(p.name.c_str(), *name) == 0;
+        const bool known = known_anticheat(p.name.c_str());
+        const bool startedThis = s.parent != 0 && p.pid == s.parent;
         if (declared || (known && startedThis)) {
             s.own = true;
-            s.found = std::wstring(e.szExeFile) + (startedThis ? L" (started this game)" : L"") +
-                      (declared ? L"" : L" (a known anti-cheat)");
+            s.found = p.name + (startedThis ? L" (started this game)" : L"") + (declared ? L"" : L" (a known anti-cheat)");
         } else if (known && elsewhere.empty()) {
-            elsewhere = std::wstring(e.szExeFile) + L" (a known anti-cheat, not this game's)";
+            elsewhere = p.name + L" (a known anti-cheat, not this game's)";
         }
     }
     CloseHandle(snap);

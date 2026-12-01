@@ -62,6 +62,46 @@ std::unique_ptr<PluginAdapter> load_mod_dll(const std::wstring& path, const game
     return PluginAdapter::load(game, entry, why, modId, firstParty);
 }
 
+namespace {
+
+// What the trust check is given for the mod at `path` (load_checked_mod, recheck_online): everything but the other
+// files in its folder, which load_checked_mod holds open itself.
+TrustInput gather_trust_input(const std::wstring& path, const std::wstring& id, const std::wstring& ini,
+                              const games::GameInfo* game, bool firstPartyPath, bool onlineLaunch) {
+    static const bool coreOfficial = module_officially_signed(reinterpret_cast<const void*>(&mods_folder));
+    TrustInput in;
+    in.mod = read_mod_facts(path);
+    in.approval = read_mod_approval(ini, id);
+    in.coreOfficial = coreOfficial;
+    // A first-party id with a file the package didn't ship (a zip that claims "scs") is judged as third-party.
+    // (or one of its own updates, recorded by the launcher's mod updater on an unsigned build: record_first_party_update)
+    in.firstPartyPath = firstPartyPath && (shipped_by_package(path, in.mod.sha256) ||
+                                           recorded_first_party_update(ini, id, in.mod.sha256));
+    in.onlineLaunch = onlineLaunch;
+    in.firstPartyId = first_party_mod(id);
+    in.modAddedGame = game && games::mod_game(game) != nullptr;
+    // Its tier, from the mod.json beside it: one that patches game code never runs while an anti-cheat runs (and,
+    // online, one whose mod.json can't be read doesn't either).
+    const ManifestFlags manifest = read_manifest_flags(std::filesystem::path(path).parent_path().wstring());
+    in.patchesGameCode = manifest.patchesGameCode;
+    in.manifestUnreadable = !manifest.readable;
+    // (never a file of the package's own mods folder, whatever folder the user named)
+    in.developerFolder = in_developer_folder(path, developer_folder(ini)) && !in_developer_folder(path, mods_folder());
+    if (in.developerFolder)
+        in.firstPartyPath = false;  // a developer's build is theirs, whatever id it gives itself
+    return in;
+}
+
+}  // namespace
+
+TrustVerdict recheck_online(const std::wstring& path, const std::wstring& id, const std::wstring& ini,
+                            const games::GameInfo* game, bool firstPartyPath) {
+    TrustInput in = gather_trust_input(path, id, ini, game, firstPartyPath, true);
+    in.foreignCompanion =
+        narrow(foreign_companion_dll(path, in.mod.signatureTrusted ? in.mod.thumbprint : std::wstring()));
+    return decide_mod_trust(in);
+}
+
 std::unique_ptr<PluginAdapter> load_checked_mod(const std::wstring& path, const std::wstring& id, const std::wstring& ini,
                                                 const games::GameInfo* game, bool firstPartyPath, bool onlineLaunch,
                                                 TrustVerdict& verdict, std::string& why, const std::wstring& core) {
@@ -90,23 +130,7 @@ std::unique_ptr<PluginAdapter> load_checked_mod(const std::wstring& path, const 
         verdict.why = why;
         return nullptr;
     }
-    static const bool coreOfficial = module_officially_signed(reinterpret_cast<const void*>(&mods_folder));
-    TrustInput in;
-    in.mod = read_mod_facts(path);
-    in.approval = read_mod_approval(ini, id);
-    in.coreOfficial = coreOfficial;
-    // A first-party id with a file the package didn't ship (a zip that claims "scs") is judged as third-party.
-    // (or one of its own updates, recorded by the launcher's mod updater on an unsigned build: record_first_party_update)
-    in.firstPartyPath = firstPartyPath && (shipped_by_package(path, in.mod.sha256) ||
-                                           recorded_first_party_update(ini, id, in.mod.sha256));
-    in.onlineLaunch = onlineLaunch;
-    in.firstPartyId = first_party_mod(id);
-    in.modAddedGame = game && games::mod_game(game) != nullptr;
-    // Its tier, from the mod.json beside it: one that patches game code never runs while an anti-cheat runs (and,
-    // online, one whose mod.json can't be read doesn't either).
-    const ManifestFlags manifest = read_manifest_flags(std::filesystem::path(path).parent_path().wstring());
-    in.patchesGameCode = manifest.patchesGameCode;
-    in.manifestUnreadable = !manifest.readable;
+    TrustInput in = gather_trust_input(path, id, ini, game, firstPartyPath, onlineLaunch);
     // Online: every other DLL in its folder is held open (others only reading) until the mod is mapped, and must be
     // signed by the mod's own certificate (Windows loads a mod's imports from its folder).
     std::vector<HANDLE> companions;
@@ -130,10 +154,6 @@ std::unique_ptr<PluginAdapter> load_checked_mod(const std::wstring& path, const 
              in.mod.thumbprint.empty() ? L"unsigned" : in.mod.thumbprint.c_str(),
              in.manifestUnreadable ? ", its mod.json unreadable" : "");
     }
-    // (never a file of the package's own mods folder, whatever folder the user named)
-    in.developerFolder = in_developer_folder(path, developer_folder(ini)) && !in_developer_folder(path, mods_folder());
-    if (in.developerFolder)
-        in.firstPartyPath = false;  // a developer's build is theirs, whatever id it gives itself
     verdict = decide_mod_trust(in);
     std::unique_ptr<PluginAdapter> mod;
     if (verdict.trust == ModTrust::Refused)

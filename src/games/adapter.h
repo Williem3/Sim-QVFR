@@ -399,8 +399,14 @@ GameAdapter& adapter_for(const GameInfo* game);
 // off (its entries and callbacks no longer called), the headset shows "Sim-QVFR is off", and the log says why and that
 // hooks the mod set itself stay until the game restarts.
 void anticheat_session_check();
-// One such look (the check's step, for the tests): true when an anti-cheat runs and `mod` was turned off.
-bool anticheat_drop_if_running(const GameInfo& game, mod_api::PluginAdapter& mod);
+// One such look (the check's step, for the tests): true when an anti-cheat runs and it's settled: `mod` (its DLL at
+// `path`, mod id `id`) passes the online trust check again and stays, or it was turned off. Empty `path`: no trust
+// check, turned off.
+bool anticheat_drop_if_running(const GameInfo& game, mod_api::PluginAdapter& mod, const std::wstring& path = {},
+                               const std::wstring& id = {}, bool firstParty = false);
+// The core's own QVFR was dropped by the session check: the layer stops composing and submits the game's frames as
+// they are (the plain game), from its next frame.
+bool qvfr_dropped();
 
 // The layer DLL was loaded early (SIM_QVFR_EARLY=1): the current game's adapter's early_start. From DllMain.
 void early_load();

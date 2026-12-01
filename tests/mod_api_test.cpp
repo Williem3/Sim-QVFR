@@ -1878,8 +1878,15 @@ void online_path_fails_closed() {
         std::string why;
         auto a = PluginAdapter::create(&test_game(), &t, why);
         simqvfr::games::qvfr_off_reset_for_tests();
-        check(a && games::anticheat_drop_if_running(g, *a) && a->guard().off.load() && games::qvfr_off_reported(),
-              "the session check turns the mod off and shows Sim-QVFR is off when an anti-cheat runs");
+        check(a && games::anticheat_drop_if_running(g, *a) && a->guard().off.load() && games::qvfr_off_reported() &&
+                  games::qvfr_dropped(),
+              "the session check turns the mod off, drops the core's QVFR and shows Sim-QVFR is off");
+        simqvfr::games::qvfr_off_reset_for_tests();
+        // With the mod's file: the online trust check again first; one that fails it (here: no such file) is dropped.
+        auto b = PluginAdapter::create(&test_game(), &t, why);
+        check(b && games::anticheat_drop_if_running(g, *b, L"C:\\nowhere\\sim-qvfr-x.dll", L"x", false) &&
+                  b->guard().off.load(),
+              "a mod that fails the online trust check again is dropped");
         simqvfr::games::qvfr_off_reset_for_tests();
     }
 

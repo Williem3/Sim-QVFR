@@ -35,6 +35,11 @@ std::wstring core_version();
 // build).
 std::string mod_needs_newer_core(const std::wstring& modFolder, const std::wstring& core);
 
+// The trust check for the mod at `path` (already loaded, offline) as if the launch were protected by an anti-cheat:
+// whether it may stay once one shows up (games/adapters.cpp anticheat_drop_if_running). Its files aren't held.
+TrustVerdict recheck_online(const std::wstring& path, const std::wstring& id, const std::wstring& ini,
+                            const games::GameInfo* game, bool firstPartyPath);
+
 // Mod `id` at `path`, checked first (mod_trust.h decide_mod_trust): its file held open against changes from the check
 // until it is loaded, its approval read from `ini`. `verdict` says what it was taken for, or why it was refused (then
 // null, nothing loaded). A mod that needs a newer Sim-QVFR than `core` (mod_needs_newer_core) is refused before the

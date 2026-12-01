@@ -71,8 +71,14 @@ std::wstring approvals_ini() { return mod_api::mods_ini(); }
 struct SessionCheck {
     const GameInfo* game = nullptr;
     mod_api::PluginAdapter* mod = nullptr;
+    std::wstring path, id;  // the mod's DLL and id, for the trust check again (mod_loader.h recheck_online)
+    bool firstParty = false;
 };
 SessionCheck sessionCheck;
+// The core's QVFR dropped for the rest of the session (anticheat_drop_if_running): the layer reads it each frame.
+std::atomic<bool> qvfrDropped{false};
+// What through_mod_dll loaded last, for the session check.
+std::wstring lastModPath;
 
 // `game`'s adapter from the mod DLL <mods>\<folder>\<dll> (mod_api/mod_loader.h), kept for the process, once the trust
 // check (mod_api/mod_trust.h) lets it load; `firstParty`: a mod the package ships. `online`: the game's anti-cheat
@@ -89,6 +95,7 @@ GameAdapter& through_mod_dll(const GameInfo* game, const wchar_t* folder, const 
     }
     const std::wstring path = fullFolder.empty() ? mod_api::mod_dll_path(folder, dll)
                                                  : (std::filesystem::path(fullFolder) / dll).wstring();
+    lastModPath = path;
     std::string why;
     mod_api::TrustVerdict verdict;
     if (std::unique_ptr<mod_api::PluginAdapter> mod =
@@ -121,14 +128,30 @@ std::atomic<bool> sessionWatching{false};
 
 }  // namespace
 
-bool anticheat_drop_if_running(const GameInfo& game, mod_api::PluginAdapter& mod) {
+bool qvfr_dropped() { return qvfrDropped.load(std::memory_order_acquire); }
+
+bool anticheat_drop_if_running(const GameInfo& game, mod_api::PluginAdapter& mod, const std::wstring& path,
+                               const std::wstring& id, bool firstParty) {
     const AntiCheatScan scan = anticheat_scan(game);
     if (!scan.own && !scan.elsewhere)  // (a process list that can't be read once is looked at again next time)
         return false;
-    logf("game: %ls: an anti-cheat is running now (%ls), though the launch was judged offline: its mod is off for the "
-         "rest of this session. Hooks the mod set itself can't be undone: restart the game before playing online.",
+    // A mod that passes the online rules (signed by its author, allowed online, no game-code patching, nothing else in
+    // its folder) stays, as it would have at load.
+    if (!path.empty()) {
+        const mod_api::TrustVerdict v = mod_api::recheck_online(path, id, approvals_ini(), &game, firstParty);
+        if (v.trust != mod_api::ModTrust::Refused) {
+            logf("game: %ls: an anti-cheat is running now (%ls); its mod passes the online rules (%s): it stays",
+                 game.name, scan.found.c_str(), v.why.c_str());
+            return true;
+        }
+        logf("game: %ls: its mod fails the online rules (%s)", game.name, v.why.c_str());
+    }
+    logf("game: %ls: an anti-cheat is running now (%ls), though the launch was judged offline: its mod is off and "
+         "Sim-QVFR's QVFR with it for the rest of this session (the game's frames go to the headset as it submits "
+         "them). Hooks the mod set itself can't be undone: restart the game before playing online.",
          game.name, scan.found.c_str());
     mod.turn_off("an anti-cheat came up after the mod loaded");
+    qvfrDropped.store(true, std::memory_order_release);
     qvfr_off(QvfrOffReason::Rendering, "an anti-cheat came up after the game's mod loaded offline");  // the notice
     return true;
 }
@@ -139,12 +162,15 @@ void anticheat_session_check() {
     // Looked at now, then every few seconds for the rest of the process, off the game's threads (a process list takes a
     // few milliseconds): an anti-cheat may start with the first online connection, minutes in.
     const SessionCheck check = sessionCheck;
-    if (anticheat_drop_if_running(*check.game, *check.mod))
+    const auto step = [check] {
+        return anticheat_drop_if_running(*check.game, *check.mod, check.path, check.id, check.firstParty);
+    };
+    if (step())
         return;
-    std::thread([check] {
+    std::thread([step] {
         for (;;) {
             Sleep(3000);
-            if (anticheat_drop_if_running(*check.game, *check.mod))
+            if (step())
                 return;
         }
     }).detach();
@@ -213,7 +239,7 @@ GameAdapter& adapter_for(const GameInfo* game) {
                                                      mod_api::first_party_mod(m->modId), gate.online, m->folder, &loaded);
         static const bool checkLater = [&] {  // judged offline: looked at again when the session starts
             if (!gate.online && loaded)
-                sessionCheck = {game, loaded};
+                sessionCheck = {game, loaded, lastModPath, m->modId, mod_api::first_party_mod(m->modId)};
             return true;
         }();
         (void)checkLater;

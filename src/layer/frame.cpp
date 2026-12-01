@@ -55,6 +55,13 @@ XrResult XRAPI_CALL layerEndFrame(XrSession session, const XrFrameEndInfo* info)
 }
 
 XrResult end_frame(XrSession session, const XrFrameEndInfo* frameInfo) {
+    // The session check dropped the game's mod mid-session (an anti-cheat came up): QVFR off from this frame, as a
+    // refused start leaves it, so the game's own frames go to the headset as it submits them.
+    if (games::qvfr_dropped() && (experiment.views4 || experiment.replayCompose)) {
+        experiment.views4 = experiment.views4Compose = experiment.views4ComposeD3D11 = experiment.replayCompose = false;
+        log_line("frame: QVFR off for the rest of the session (the game's mod was dropped): the game's frames go to the "
+                 "headset as it submits them");
+    }
     XrFrameEndInfo withMenu{};
     std::vector<const XrCompositionLayerBaseHeader*> menuLayers;
     hang_watch_stage("overlay and menu: before");
