@@ -215,6 +215,7 @@ int SIM_QVFR_TEST_MAIN() {
             float hist[4], hrot0[4], hrot1[4], hrot2[4];
             float ui[4], uiOuter[4], uiFocus[4];
             float hrel0[4], hrel1[4], hrel2[4], head[4];
+            float snap[4];
         };
         const auto texture = [&](unsigned w, unsigned h, DXGI_FORMAT f, const void* data, unsigned pitch) {
             D3D11_TEXTURE2D_DESC t{};
@@ -245,15 +246,18 @@ int SIM_QVFR_TEST_MAIN() {
             }
             return v;
         };
-        ComPtr<ID3DBlob> vsCode, psCode, pushCode, lumaCode;
+        ComPtr<ID3DBlob> vsCode, psCode, pushCode, lumaCode, copyCode;
         const auto compile = [](const char* entry, const char* profile, ComPtr<ID3DBlob>& code) {
             return SUCCEEDED(D3DCompile(simqvfr::layer::kWarpShader, sizeof(simqvfr::layer::kWarpShader) - 1, "warp", nullptr,
                                         nullptr, entry, profile, 0, 0, &code, nullptr));
         };
         ComPtr<ID3D11VertexShader> vs;
-        ComPtr<ID3D11PixelShader> ps, pushPs, lumaPs;
+        ComPtr<ID3D11PixelShader> ps, pushPs, lumaPs, copyPs;
         const bool made = compile("vs", "vs_5_0", vsCode) && compile("ps", "ps_5_0", psCode) &&
                           compile("push_ps", "ps_5_0", pushCode) && compile("luma_ps", "ps_5_0", lumaCode) &&
+                          compile("copy_ps", "ps_5_0", copyCode) &&
+                          SUCCEEDED(device->CreatePixelShader(copyCode->GetBufferPointer(), copyCode->GetBufferSize(), nullptr,
+                                                              &copyPs)) &&
                           SUCCEEDED(device->CreatePixelShader(lumaCode->GetBufferPointer(), lumaCode->GetBufferSize(), nullptr,
                                                               &lumaPs)) &&
                           SUCCEEDED(device->CreateVertexShader(vsCode->GetBufferPointer(), vsCode->GetBufferSize(), nullptr, &vs)) &&
@@ -265,12 +269,12 @@ int SIM_QVFR_TEST_MAIN() {
         ComPtr<ID3D11Buffer> cb, counts;
         device->CreateBuffer(&cbd, nullptr, &cb);
         D3D11_BUFFER_DESC cd{};
-        cd.ByteWidth = 16, cd.Usage = D3D11_USAGE_DEFAULT, cd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+        cd.ByteWidth = 32, cd.Usage = D3D11_USAGE_DEFAULT, cd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
         cd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
         device->CreateBuffer(&cd, nullptr, &counts);
         D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
         ud.Format = DXGI_FORMAT_R32_TYPELESS, ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-        ud.Buffer.NumElements = 4, ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+        ud.Buffer.NumElements = 8, ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
         ComPtr<ID3D11UnorderedAccessView> countsUav;
         device->CreateUnorderedAccessView(counts.Get(), &ud, &countsUav);
         D3D11_SAMPLER_DESC sd{};
@@ -432,7 +436,7 @@ int SIM_QVFR_TEST_MAIN() {
                 half.jit[0] = -0.5f;  // target pixel 12 (counted: every 4th) takes texels 11 and 12
                 const double kh = draw_warp(half, srv_of(cockpit.Get()).Get(), pushSrv.Get(), nearSrv.Get(), nullptr, DH / 2);
                 D3D11_BUFFER_DESC sd2{};
-                sd2.ByteWidth = 16, sd2.Usage = D3D11_USAGE_STAGING, sd2.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                sd2.ByteWidth = 32, sd2.Usage = D3D11_USAGE_STAGING, sd2.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
                 ComPtr<ID3D11Buffer> countsRead;
                 device->CreateBuffer(&sd2, nullptr, &countsRead);
                 context->CopyResource(countsRead.Get(), counts.Get());
@@ -460,7 +464,8 @@ int SIM_QVFR_TEST_MAIN() {
                     const D3D11_VIEWPORT lv{0, 0, OW / 2, OH / 2, 0, 1};
                     context->RSSetViewports(1, &lv);
                     context->OMSetRenderTargets(1, lr.GetAddressOf(), nullptr);
-                    ID3D11ShaderResourceView* lin[1] = {srv_of(frame).Get()};
+                    const ComPtr<ID3D11ShaderResourceView> frameSrv = srv_of(frame);
+                    ID3D11ShaderResourceView* lin[1] = {frameSrv.Get()};
                     context->PSSetShaderResources(0, 1, lin);
                     context->PSSetShader(lumaPs.Get(), nullptr, 0);
                     context->Draw(3, 0);
@@ -530,6 +535,68 @@ int SIM_QVFR_TEST_MAIN() {
                             "(14.40)\n", turned, moved);
                 check(std::fabs(turned - 18.0) < 0.6, "the head's turn to the slot drawn by the warp (the view turns, the bar stays)");
                 check(std::fabs(moved - 14.4) < 0.6, "the head's move to the slot drawn with depth (parallax)");
+            }
+            {  // (9) the glitch capture: the change metric counts the moved bar's pixels; copy_ps puts an eye's part into a
+               // small image (the bar at an eighth of its place).
+                const auto v = halves(VW, VH, -8.0f);
+                ComPtr<ID3D11Texture2D> motion = texture(VW, VH, DXGI_FORMAT_R16G16_FLOAT, v.data(), VW * 4);
+                ComPtr<ID3D11Texture2D> colour = bar(20, 24, 0, OH);
+                const Constants c = base();
+                draw_push(c, srv_of(motion.Get()).Get(), farSrv.Get(), pushRtv.Get(), VW, VH);
+                const uint32_t zero[8] = {};
+                context->UpdateSubresource(counts.Get(), 0, nullptr, zero, 0, 0);
+                draw_warp(c, srv_of(colour.Get()).Get(), pushSrv.Get(), farSrv.Get(), nullptr, DH / 2);
+                D3D11_BUFFER_DESC rd{};
+                rd.ByteWidth = 32, rd.Usage = D3D11_USAGE_STAGING, rd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                ComPtr<ID3D11Buffer> back;
+                device->CreateBuffer(&rd, nullptr, &back);
+                context->CopyResource(back.Get(), counts.Get());
+                uint32_t u[8] = {};
+                D3D11_MAPPED_SUBRESOURCE m{};
+                if (SUCCEEDED(context->Map(back.Get(), 0, D3D11_MAP_READ, 0, &m))) {
+                    std::memcpy(u, m.pData, sizeof(u));
+                    context->Unmap(back.Get(), 0);
+                }
+                std::printf("     the change metric: %u of %u counted pixels changed (periphery %u, focus box %u)\n",
+                            u[6] + u[7], u[0], u[6], u[7]);
+                check(u[0] > 0 && u[6] > 0 && u[7] == 0, "the change metric counts the moved bar's pixels (periphery, no focus box)");
+                // copy_ps: the whole 64x32 eye into an 8x4 image: the bar (output 20-24) at 2.5-3 there.
+                ComPtr<ID3D11Texture2D> tiny = texture(8, 4, DXGI_FORMAT_R8G8B8A8_UNORM, nullptr, 0);
+                ComPtr<ID3D11RenderTargetView> smallRtv = rtv_of(tiny.Get());
+                Constants k = base();
+                k.dst[0] = 0, k.dst[1] = 0, k.dsz[0] = 8, k.dsz[1] = 4;
+                k.snap[2] = 1, k.snap[3] = 1;
+                context->UpdateSubresource(cb.Get(), 0, nullptr, &k, 0, 0);
+                const D3D11_VIEWPORT sv{0, 0, 8, 4, 0, 1};
+                context->RSSetViewports(1, &sv);
+                context->OMSetRenderTargets(1, smallRtv.GetAddressOf(), nullptr);
+                const ComPtr<ID3D11ShaderResourceView> colourSrv = srv_of(colour.Get());
+                ID3D11ShaderResourceView* in[1] = {colourSrv.Get()};
+                context->PSSetShaderResources(0, 1, in);
+                context->PSSetShader(copyPs.Get(), nullptr, 0);
+                context->Draw(3, 0);
+                ID3D11ShaderResourceView* none[1] = {};
+                context->PSSetShaderResources(0, 1, none);
+                context->OMSetRenderTargets(0, nullptr, nullptr);
+                D3D11_TEXTURE2D_DESC sd{};
+                sd.Width = 8, sd.Height = 4, sd.MipLevels = sd.ArraySize = 1, sd.SampleDesc.Count = 1;
+                sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM, sd.Usage = D3D11_USAGE_STAGING, sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                ComPtr<ID3D11Texture2D> sb;
+                device->CreateTexture2D(&sd, nullptr, &sb);
+                context->CopyResource(sb.Get(), tiny.Get());
+                double weight = 0, sum = 0;
+                if (SUCCEEDED(context->Map(sb.Get(), 0, D3D11_MAP_READ, 0, &m))) {
+                    const auto* r = reinterpret_cast<const uint32_t*>(static_cast<const char*>(m.pData) + 2 * m.RowPitch);
+                    for (unsigned x = 0; x < 8; ++x) {
+                        const double val = (r[x] & 0xff) / 255.0;
+                        weight += val;
+                        sum += val * (x + 0.5);
+                    }
+                    context->Unmap(sb.Get(), 0);
+                }
+                const double at = weight > 0 ? sum / weight : -1;
+                std::printf("     copy_ps: the bar at %.2f of 8 (2.75)\n", at);
+                check(std::fabs(at - 2.75) < 0.6, "the glitch capture's copy: an eye's part into a small image");
             }
             {  // (3) the focus box: outer vectors still; the focus view's own moving 8 px; the box the output's middle half
                 const auto still = halves(VW, VH, 0.0f), moving = halves(VW, VH, -8.0f);

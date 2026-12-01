@@ -226,8 +226,9 @@ void frame_capture_poll() {
         profile_notice(L"Draw census: written to the log, eye images to captures", 2500);
     }
     // Frame generation: the last ~2 s of its slots into the log (layer/framegen.cpp framegen_dump), for a glitch just seen.
-    if (pressed && experiment.framegen && framegen_dump())
-        profile_notice(L"Frame generation: the last 2 seconds written to the log", 2500);
+    // (no notice: it opens the settings menu, which the player took for the hotkey opening it)
+    if (pressed && experiment.framegen)
+        framegen_dump();
     if (pressed && experiment.d3d11CaptureHotkey && d3d11_capture_arm(endFrames + 1))
         profile_notice(lang::tr(L"Frame capture: saved to the logs folder (captures)"), 2500);
     // pix_capture_hotkey (D3D12): a PIX GPU capture of the next frames, into the logs folder's pix folder.

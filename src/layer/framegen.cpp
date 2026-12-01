@@ -10,6 +10,8 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <string>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -21,6 +23,7 @@
 #include <wrl/client.h>
 
 #include "engine/context_hooks.h"
+#include "probe/d3d11_capture.h"
 #include "engine/d3d11_state.h"
 #include "engine/dlss_views.h"
 #include "games/adapter.h"
@@ -194,7 +197,7 @@ FramegenWarpSettings warpSettings;  // framegen_configure (launch)
 struct WarpPass {
     bool tried = false, ready = false;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vs;
-    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps, pushPs, lumaPs;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps, pushPs, lumaPs, copyPs;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constants, counts;
     // The push maps (push_ps), at their vectors' size: 0-1 the eyes' outer views, 2-3 their focus views.
     Microsoft::WRL::ComPtr<ID3D11Texture2D> push[4];
@@ -202,9 +205,18 @@ struct WarpPass {
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> pushSrv[4];
     unsigned pushW[4] = {}, pushH[4] = {};
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> countsUav;
-    static constexpr int kReads = 4;
+    static constexpr int kReads = 8;
     Microsoft::WRL::ComPtr<ID3D11Buffer> read[kReads];
     bool pending[kReads] = {};
+    uint64_t readSeq[kReads] = {};  // the ring's slot each read belongs to (Framegen::ringCount when it was made)
+    // The glitch capture (FramegenWarpSettings::capture): an array of kSnapSlots x 4 slices (the generated eyes, their
+    // focus box's middle, frame N's, its middle), both eyes side by side in each, an eighth of the eye each way.
+    static constexpr int kSnapSlots = 144;  // 4 s at 36 slots a second
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> snaps;
+    std::vector<Microsoft::WRL::ComPtr<ID3D11RenderTargetView>> snapRtvs;
+    unsigned snapW = 0, snapH = 0;  // one eye's part
+    DXGI_FORMAT snapFormat = DXGI_FORMAT_UNKNOWN;
+    bool snapFailed = false;
     int next = 0;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler;
     // Since the last stats line: views warped, views copied instead (no vectors this frame), counted pixels.
@@ -247,6 +259,7 @@ struct WarpConstants {
     float hist[4], hrot0[4], hrot1[4], hrot2[4];
     float ui[4], uiOuter[4], uiFocus[4];
     float hrel0[4], hrel1[4], hrel2[4], head[4];
+    float snap[4];
 };
 
 struct Framegen {
@@ -287,6 +300,9 @@ struct Framegen {
         float turnDeg = 0, moveMm = 0;            // the head's motion to the slot (the larger eye's)
         int eyes = 0, focusOwn = 0, uiMask = 0, colourCheck = 0, headed = 0;  // eyes warped and with each
         double slotGpuMs = 0;       // the last slot's copy and warp GPU (as read back)
+        // How much it changed frame N's image (counted pixels, every 16th: both eyes), read back a few slots on; -1 not
+        // read (the readback ring was full).
+        int64_t sampled = -1, changedOuter = 0, changedFocus = 0;
     };
     static constexpr int kRing = 160;  // about 2 s at 72 Hz
     SlotRecord ring[kRing];
@@ -596,7 +612,7 @@ bool warp_ready(ID3D11Device* device) {
     if (w.tried)
         return w.ready;
     w.tried = true;
-    Microsoft::WRL::ComPtr<ID3DBlob> vs, ps, pushPs, lumaPs, errors;
+    Microsoft::WRL::ComPtr<ID3DBlob> vs, ps, pushPs, lumaPs, copyPs, errors;
     const auto compile = [&](const char* entry, const char* profile, Microsoft::WRL::ComPtr<ID3DBlob>& code) {
         errors.Reset();
         if (SUCCEEDED(D3DCompile(kWarpShader, sizeof(kWarpShader) - 1, "framegen-warp", nullptr, nullptr, entry, profile, 0,
@@ -607,7 +623,7 @@ bool warp_ready(ID3D11Device* device) {
         return false;
     };
     if (!compile("vs", "vs_5_0", vs) || !compile("ps", "ps_5_0", ps) || !compile("push_ps", "ps_5_0", pushPs) ||
-        !compile("luma_ps", "ps_5_0", lumaPs))
+        !compile("luma_ps", "ps_5_0", lumaPs) || !compile("copy_ps", "ps_5_0", copyPs))
         return false;
     D3D11_BUFFER_DESC cb{};
     cb.ByteWidth = sizeof(WarpConstants);
@@ -635,6 +651,7 @@ bool warp_ready(ID3D11Device* device) {
               SUCCEEDED(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &w.ps)) &&
               SUCCEEDED(device->CreatePixelShader(pushPs->GetBufferPointer(), pushPs->GetBufferSize(), nullptr, &w.pushPs)) &&
               SUCCEEDED(device->CreatePixelShader(lumaPs->GetBufferPointer(), lumaPs->GetBufferSize(), nullptr, &w.lumaPs)) &&
+              SUCCEEDED(device->CreatePixelShader(copyPs->GetBufferPointer(), copyPs->GetBufferSize(), nullptr, &w.copyPs)) &&
               SUCCEEDED(device->CreateBuffer(&cb, nullptr, &w.constants)) &&
               SUCCEEDED(device->CreateBuffer(&counts, nullptr, &w.counts)) &&
               SUCCEEDED(device->CreateUnorderedAccessView(w.counts.Get(), &uav, &w.countsUav)) &&
@@ -672,6 +689,12 @@ void warp_counts_read(ID3D11DeviceContext* context) {
         w.edges += u[3];
         w.held += u[4];
         w.uiHeld += u[5];
+        if (fg.ringCount - w.readSeq[i] < static_cast<uint64_t>(Framegen::kRing)) {  // still in the ring: its numbers
+            Framegen::SlotRecord& r = fg.ring[w.readSeq[i] % Framegen::kRing];
+            r.sampled = u[0];
+            r.changedOuter = u[6];
+            r.changedFocus = u[7];
+        }
         context->Unmap(w.read[i].Get(), 0);
         w.pending[i] = false;
     }
@@ -764,6 +787,129 @@ void draw_push(ID3D11DeviceContext* context, int slot, const WarpConstants& c, I
     ID3D11ShaderResourceView* none[3] = {};
     context->PSSetShaderResources(0, 3, none);
     context->OMSetRenderTargets(0, nullptr, nullptr);
+}
+
+// The glitch capture's array for eyes of outW x outH (an eighth each way), in `format`: made once (or again for a new size).
+bool snap_ready(ID3D11Device* device, unsigned outW, unsigned outH, DXGI_FORMAT format) {
+    WarpPass& w = fg.warp;
+    const unsigned sw = std::max(1u, (outW + 7) / 8), sh = std::max(1u, (outH + 7) / 8);
+    if (w.snaps && w.snapW == sw && w.snapH == sh && w.snapFormat == format)
+        return true;
+    if (w.snapFailed)
+        return false;
+    w.snaps.Reset();
+    w.snapRtvs.clear();
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = 2 * sw, d.Height = sh, d.MipLevels = 1, d.ArraySize = WarpPass::kSnapSlots * 4;
+    d.Format = format;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    d.BindFlags = D3D11_BIND_RENDER_TARGET;
+    if (FAILED(device->CreateTexture2D(&d, nullptr, &w.snaps))) {
+        w.snapFailed = true;
+        logf("framegen: the glitch capture's images (%ux%u x %u) couldn't be made: numbers only", d.Width, d.Height,
+             d.ArraySize);
+        return false;
+    }
+    w.snapRtvs.resize(d.ArraySize);
+    w.snapW = sw, w.snapH = sh, w.snapFormat = format;
+    logf("framegen: the glitch capture: %u slots' generated eyes and frame N's at %ux%u each (an eighth), their focus box's "
+         "middle at half size, %.0f MB", WarpPass::kSnapSlots, sw, sh,
+         static_cast<double>(d.Width) * d.Height * d.ArraySize * 4 / (1024.0 * 1024.0));
+    return true;
+}
+
+// copy_ps of `part` (u0, v0, du, dv) of an eye (w x h at (x, y) in `texture`) into slice `slice`'s eye `e`.
+void snap_draw(ID3D11Device* device, ID3D11DeviceContext* context, WarpConstants c, ID3D11ShaderResourceView* srv,
+               unsigned textureW, unsigned textureH, float x, float y, float w, float h, const float (&part)[4],
+               unsigned slice, int e) {
+    WarpPass& p = fg.warp;
+    if (!p.snapRtvs[slice]) {
+        D3D11_RENDER_TARGET_VIEW_DESC rv{};
+        rv.Format = p.snapFormat;
+        rv.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+        rv.Texture2DArray.FirstArraySlice = slice;
+        rv.Texture2DArray.ArraySize = 1;
+        if (FAILED(device->CreateRenderTargetView(p.snaps.Get(), &rv, &p.snapRtvs[slice])))
+            return;
+    }
+    c.src[0] = x, c.src[1] = y, c.src[2] = static_cast<float>(textureW), c.src[3] = static_cast<float>(textureH);
+    c.size[0] = w, c.size[1] = h;
+    c.dst[0] = static_cast<float>(e * static_cast<int>(p.snapW)), c.dst[1] = 0;
+    c.dsz[0] = static_cast<float>(p.snapW), c.dsz[1] = static_cast<float>(p.snapH);
+    std::memcpy(c.snap, part, sizeof(c.snap));
+    context->UpdateSubresource(p.constants.Get(), 0, nullptr, &c, 0, 0);
+    const D3D11_VIEWPORT vp{c.dst[0], 0, c.dsz[0], c.dsz[1], 0, 1};
+    context->RSSetViewports(1, &vp);
+    context->OMSetRenderTargets(1, p.snapRtvs[slice].GetAddressOf(), nullptr);
+    context->PSSetShaderResources(0, 1, &srv);
+    context->PSSetShader(p.copyPs.Get(), nullptr, 0);
+    context->Draw(3, 0);
+    ID3D11ShaderResourceView* none = nullptr;
+    context->PSSetShaderResources(0, 1, &none);
+    context->OMSetRenderTargets(0, nullptr, nullptr);
+}
+
+// The glitch capture for eye `s` of this slot: its generated eye (in `target` at (x, y)) and frame N's, whole and the
+// focus box's middle (a quarter of the eye each way around the box's centre), into this slot's four slices.
+void snap_slot(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFrame::Source& s, const WarpConstants& c,
+               ID3D11ShaderResourceView* frameN, ID3D11Texture2D* target, int64_t format, int32_t x, int32_t y) {
+    const WarpGeometry& g = s.geometry;
+    if (!snap_ready(device, static_cast<unsigned>(g.outW), static_cast<unsigned>(g.outH), static_cast<DXGI_FORMAT>(format)))
+        return;
+    const Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> generated = cached_srv(device, target, format);
+    if (!generated)
+        return;
+    D3D11_TEXTURE2D_DESC td, nd;
+    target->GetDesc(&td);
+    s.image->GetDesc(&nd);
+    // The focus box's centre in the eye's uv (its middle direction turned back into the eye's frame), else the eye's.
+    float cx = 0.5f, cy = 0.5f;
+    if (s.focusMotion) {
+        const float fx = 0.5f * (s.focusTan[0] + s.focusTan[1]), fy = 0.5f * (s.focusTan[2] + s.focusTan[3]);
+        const float* r = s.focusRotation;  // rows: the eye's frame -> the focus view's
+        const float d[3] = {r[0] * fx + r[3] * fy - r[6], r[1] * fx + r[4] * fy - r[7], r[2] * fx + r[5] * fy - r[8]};
+        if (d[2] < -1e-6f) {
+            const float tx = d[0] / -d[2], ty = d[1] / -d[2];
+            cx = (tx - g.outTan[0]) / (g.outTan[1] - g.outTan[0]);
+            cy = (g.outTan[2] - ty) / (g.outTan[2] - g.outTan[3]);
+        }
+    }
+    const float whole[4] = {0, 0, 1, 1};
+    const float middle[4] = {std::clamp(cx - 0.125f, 0.0f, 0.75f), std::clamp(cy - 0.125f, 0.0f, 0.75f), 0.25f, 0.25f};
+    const unsigned base = static_cast<unsigned>(fg.ringCount % WarpPass::kSnapSlots) * 4;
+    const int e = static_cast<int>(s.view & 1);
+    const float gw = static_cast<float>(s.dstW), gh = static_cast<float>(s.dstH);
+    snap_draw(device, context, c, generated.Get(), td.Width, td.Height, static_cast<float>(x), static_cast<float>(y), gw, gh,
+              whole, base + 0, e);
+    snap_draw(device, context, c, generated.Get(), td.Width, td.Height, static_cast<float>(x), static_cast<float>(y), gw, gh,
+              middle, base + 1, e);
+    snap_draw(device, context, c, frameN, nd.Width, nd.Height, static_cast<float>(s.original.imageRect.offset.x),
+              static_cast<float>(s.original.imageRect.offset.y), g.outW, g.outH, whole, base + 2, e);
+    snap_draw(device, context, c, frameN, nd.Width, nd.Height, static_cast<float>(s.original.imageRect.offset.x),
+              static_cast<float>(s.original.imageRect.offset.y), g.outW, g.outH, middle, base + 3, e);
+}
+
+// The glitch capture's slice as a PNG in the logs folder's captures.
+bool snap_write(ID3D11Device* device, ID3D11DeviceContext* context, unsigned slice, const std::wstring& name) {
+    WarpPass& w = fg.warp;
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = 2 * w.snapW, d.Height = w.snapH, d.MipLevels = d.ArraySize = 1;
+    d.Format = w.snapFormat;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> one;
+    if (FAILED(device->CreateTexture2D(&d, nullptr, &one)))
+        return false;
+    context->CopySubresourceRegion(one.Get(), 0, 0, 0, 0, w.snaps.Get(), slice, nullptr);
+    std::vector<uint8_t> bgra;
+    unsigned width = 0, height = 0;
+    if (!simqvfr::d3d11_read_bgra8(one.Get(), bgra, width, height))
+        return false;
+    const std::filesystem::path dir = std::filesystem::path(log_directory()) / L"captures";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return simqvfr::write_png_bgra((dir / name).wstring(), bgra, width, height);
 }
 
 // The colour check's luma texture `l` at w x h: made or made again for a new size (its frame forgotten).
@@ -954,6 +1100,8 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
             std::memcpy(l.orientation, s.orientation, sizeof(l.orientation));
         }
     }
+    if (warpSettings.capture)
+        snap_slot(device, context, s, c, colour.Get(), target, format, x, y);
     return true;
 }
 
@@ -1110,6 +1258,7 @@ void copy_kept(XrSession session) {
         WarpPass& w = fg.warp;
         if (!w.pending[w.next]) {
             context->CopyResource(w.read[w.next].Get(), w.counts.Get());
+            w.readSeq[w.next] = fg.ringCount;  // this slot's ring entry (ring_add after the runtime's xrEndFrame)
             w.pending[w.next] = true;
             w.next = (w.next + 1) % WarpPass::kReads;
         }
@@ -1120,6 +1269,18 @@ void copy_kept(XrSession session) {
 }
 
 // The slot between: the kept frame copied and submitted at `displayTime`. Under fg.mutex.
+// A slot's change of frame N's image, as the ring line prints it.
+std::string changed_text(const Framegen::SlotRecord& r) {
+    if (r.sampled <= 0)
+        return "not read";
+    char t[96];
+    std::snprintf(t, sizeof(t), "%.2f%% (periphery %.2f%%, focus box %.2f%% of all counted)",
+                  100.0 * static_cast<double>(r.changedOuter + r.changedFocus) / static_cast<double>(r.sampled),
+                  100.0 * static_cast<double>(r.changedOuter) / static_cast<double>(r.sampled),
+                  100.0 * static_cast<double>(r.changedFocus) / static_cast<double>(r.sampled));
+    return t;
+}
+
 // One slot's record as a log line.
 void log_slot(const char* why, const Framegen::SlotRecord& r) {
     const auto ms = [](int64_t ns) { return static_cast<double>(ns) / 1e6; };
@@ -1130,18 +1291,18 @@ void log_slot(const char* why, const Framegen::SlotRecord& r) {
     }
     logf("framegen %s%s: t %lld ms: slot %.2f ms past frame N (N-1 -> N %.2f ms by display, %.2f ms by the game's frame "
          "starts); fraction %.3f (by display %.3f); head %.2f deg, %.1f mm; eyes %d (focus's own vectors %d, UI mask %d, "
-         "colour check %d, head drawn %d); slot GPU %.2f ms",
+         "colour check %d, head drawn %d); slot GPU %.2f ms; changed %s",
          why, r.cover ? " (a late-frame cover)" : "", static_cast<long long>(r.atMs), ms(r.slot - r.real),
          ms(r.real - r.previousReal), ms(r.gameIntervalNs),
          r.fraction, r.displayFraction, r.turnDeg, r.moveMm, r.eyes, r.focusOwn, r.uiMask, r.colourCheck, r.headed,
-         r.slotGpuMs);
+         r.slotGpuMs, changed_text(r).c_str());
 }
 
 // Into the ring; an odd one (a fraction 0.1 off a half, by display or used; a head turn over 2 degrees) logged at once,
 // the first kOddLogged of the session.
 void ring_add(const Framegen::SlotRecord& r) {
-    fg.ring[fg.ringNext] = r;
-    fg.ringNext = (fg.ringNext + 1) % Framegen::kRing;
+    fg.ring[fg.ringCount % Framegen::kRing] = r;
+    fg.ringNext = static_cast<int>((fg.ringCount + 1) % Framegen::kRing);
     ++fg.ringCount;
     constexpr int kOddLogged = 50;
     const bool odd = !r.missed && !r.cover &&
@@ -1477,9 +1638,61 @@ bool framegen_dump() {
     const int n = static_cast<int>(std::min<uint64_t>(fg.ringCount, Framegen::kRing));
     logf("framegen: the frame capture hotkey: the last %d slots between, oldest first (fraction from %s)", n,
          warpSettings.gameFraction ? "the game's frame starts" : "the display times");
-    for (int i = 0; i < n; ++i)
-        log_slot("ring", fg.ring[(fg.ringNext - n + i + Framegen::kRing) % Framegen::kRing]);
+    const uint64_t first = fg.ringCount - static_cast<uint64_t>(n);
+    for (uint64_t q = first; q < fg.ringCount; ++q)
+        log_slot("ring", fg.ring[q % Framegen::kRing]);
     log_line("framegen: the ring's end (the hotkey pressed)");
+    // The slot that changed frame N's image most (of those read, within the images' window), and its neighbours' images.
+    WarpPass& w = fg.warp;
+    if (!warpSettings.capture || !w.snaps)
+        return true;
+    const uint64_t imagesFrom = fg.ringCount > WarpPass::kSnapSlots ? fg.ringCount - WarpPass::kSnapSlots : 0;
+    uint64_t worst = UINT64_MAX;
+    double worstShare = -1;
+    for (uint64_t q = std::max(first, imagesFrom); q < fg.ringCount; ++q) {
+        const Framegen::SlotRecord& r = fg.ring[q % Framegen::kRing];
+        if (r.missed || r.sampled <= 0)
+            continue;
+        const double share = static_cast<double>(r.changedOuter + r.changedFocus) / static_cast<double>(r.sampled);
+        if (share > worstShare) {
+            worstShare = share;
+            worst = q;
+        }
+    }
+    ID3D11Device* device = session_device();
+    if (worst == UINT64_MAX || !device) {
+        log_line("framegen: the glitch capture: no slot with its numbers read in the images' window");
+        return true;
+    }
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+    device->GetImmediateContext(&context);
+    const context_hooks::Bypass ours;
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    wchar_t stamp[32];
+    std::swprintf(stamp, 32, L"%02u%02u%02u", t.wHour, t.wMinute, t.wSecond);
+    int written = 0;
+    // The worst slot's generated eyes and frame N, the slots either side's generated, the next slot's frame N (N+1).
+    for (int k = -2; k <= 2; ++k) {
+        const int64_t q = static_cast<int64_t>(worst) + k;
+        if (q < static_cast<int64_t>(imagesFrom) || q >= static_cast<int64_t>(fg.ringCount))
+            continue;
+        const unsigned base = static_cast<unsigned>(q % WarpPass::kSnapSlots) * 4;
+        const auto file = [&](const wchar_t* what) {
+            wchar_t n[96];
+            std::swprintf(n, 96, L"framegen-%s-slot%+d-%s.png", stamp, k, what);
+            return std::wstring(n);
+        };
+        written += snap_write(device, context.Get(), base + 0, file(L"generated")) ? 1 : 0;
+        written += snap_write(device, context.Get(), base + 1, file(L"generated-focus")) ? 1 : 0;
+        written += snap_write(device, context.Get(), base + 2, file(L"frameN")) ? 1 : 0;
+        written += snap_write(device, context.Get(), base + 3, file(L"frameN-focus")) ? 1 : 0;
+    }
+    log_slot("worst", fg.ring[worst % Framegen::kRing]);
+    logf("framegen: the glitch capture: %d images around the slot that changed frame N most (%.2f%% of counted pixels; "
+         "slot+0), in the logs folder's captures as framegen-%ls-slot*.png (-2..+2: the generated eyes and that slot's frame "
+         "N, both eyes side by side, an eighth of their size; -focus: the focus box's middle at half)",
+         written, 100.0 * worstShare, stamp);
     return true;
 }
 
@@ -1642,6 +1855,8 @@ void framegen_configure(const wchar_t* ini) {
     wchar_t fraction[32] = {};
     GetPrivateProfileStringW(L"experiment", L"framegen_fraction", L"game", fraction, 32, ini);
     w.gameFraction = _wcsicmp(fraction, L"display") != 0;
+    // framegen_capture=1: the glitch capture (images of the last ~4 s, written on the frame capture hotkey).
+    w.capture = GetPrivateProfileIntW(L"experiment", L"framegen_capture", 0, ini) != 0;
     // framegen_cover=0: a refresh-late real frame's next slot left to the game (before framegen14).
     w.cover = GetPrivateProfileIntW(L"experiment", L"framegen_cover", 1, ini) != 0;
     // Automatic 2x is to come (2x only while the game can't hold the full rate): framegen_automatic=1 is Fixed for now.

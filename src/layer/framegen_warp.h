@@ -49,6 +49,10 @@ struct FramegenWarpSettings {
     // Late-frame cover (FramegenPacer::cover): a refresh-late real frame's next slot generated from it too, pushed by
     // its time past the frame over the game's step, held to kWarpCoverFractionMin-Max. framegen_cover=0: off.
     bool cover = true;
+    // The glitch capture (framegen_capture=1, a diagnostic): each slot's generated eyes and frame N's at an eighth of
+    // their size, and the focus box's middle at half, kept for kSnapSlots slots; written as PNGs around the slot that
+    // changed the image most when the frame capture hotkey is pressed.
+    bool capture = false;
     // Automatic 2x (to come): frame generation only while the game can't hold the full rate. The pacing asks
     // `automatic` through framegen_wanted_now; Fixed is always on.
     bool automatic = false;
@@ -299,6 +303,7 @@ cbuffer W : register(b0) {
     float4 uiFocus;     // the focus view's
     float4 hrel0, hrel1, hrel2;  // the generated slot's eye -> frame N's (rows): the head's turn to the slot
     float4 head;        // xyz: the slot's eye position in frame N's eye frame (m); w: on
+    float4 snap;        // copy_ps: the part of the eye copied (u0, v0, du, dv of its uv)
 };
 Texture2D<float4> colorIn : register(t0);
 Texture2D<float2> pushIn : register(t1);    // ps: the outer push map; push_ps: the view's vectors
@@ -345,7 +350,8 @@ float focus_weight(float2 t, out float2 fuv) {
         return 0;
     return focus.y > 1e-4 ? saturate(edge / focus.y) : 1;
 }
-// A push map read at texel position tp: bilinear within a surface; across a depth edge (its four texels 15% apart) the
+)"
+R"(// A push map read at texel position tp: bilinear within a surface; across a depth edge (its four texels 15% apart) the
 // nearest texel's alone, so no pixel takes a push between a car's and the road's (the gather then found a sliver of the
 // car's edge pushed out past it: the framegen11 run, the cars' quarter panels).
 float2 push_at(Texture2D<float2> pm, Texture2D<float> dm, float2 tp, float2 tsize) {
@@ -471,7 +477,8 @@ bool layered(int view, float2 q, out float4 c, out float2 fNear, out float2 fFar
     c = lerp(read(q - fFar), read(q - fNear), cover);
     return true;
 }
-float luma(float4 c) { return dot(c.rgb, float3(0.2126, 0.7152, 0.0722)); }
+)"
+R"(float luma(float4 c) { return dot(c.rgb, float3(0.2126, 0.7152, 0.0722)); }
 // luma_ps, at half the eye's size: frame N's composed eye's luma (each texel its 2x2 pixels), kept as the next real
 // frame's frame before.
 float luma_ps(float4 pos : SV_Position) : SV_Target0 {
@@ -498,7 +505,8 @@ float mismatch(float2 x, float2 f) {
     float m = abs(now - before) / (max(now, before) + 0.02);
     return smoothstep(hist.w, hist.w * 2, m);
 }
-// The output's pixel of tangents t.
+)"
+R"(// The output's pixel of tangents t.
 float2 pixel_of(float2 t) {
     return float2((t.x - outTan.x) / (outTan.y - outTan.x) * size.x, (outTan.z - t.y) / (outTan.z - outTan.w) * size.y);
 }
@@ -541,7 +549,8 @@ float4 ui_shown(float4 c, float u) {
         c.rgb = lerp(c.rgb, float3(1, 1, 0), 0.8 * u);
     return c;
 }
-float4 shade(float4 pos) {
+)"
+R"(float4 shade(float4 pos) {
     float2 qd = pos.xy - dst.xy;              // the target's pixel (its centre)
     float2 q = headed(qd * size.xy / dsz.xy);  // the same place in the output's pixels, in frame N's eye
     // The game's UI (its own mask): the real frame's pixel, never moved with the world behind it.
@@ -625,9 +634,24 @@ float4 shade(float4 pos) {
 // A late-frame cover (ui.y): violet over everything in debug 2.
 float4 ps(float4 pos : SV_Position) : SV_Target0 {
     float4 c = shade(pos);
+    // How much the slot changed frame N's image: counted pixels whose luma moved more than 0.2 from frame N's at the
+    // same place, in the periphery (24) and in the focus box (28).
+    float2 qd = pos.xy - dst.xy;
+    if (((int(qd.x) | int(qd.y)) & 3) == 0) {
+        float2 q0 = qd * size.xy / dsz.xy;
+        if (abs(luma(c) - luma(read(q0))) > 0.2) {
+            float2 fuv;
+            counts.InterlockedAdd(focus_weight(tangents(q0), fuv) >= 0.5 ? 28 : 24, 1);
+        }
+    }
     if (misc.z == 2 && ui.y > 0)
         c.rgb = lerp(c.rgb, float3(0.6, 0.2, 1.0), 0.35);
     return c;
+}
+// The glitch capture: the part `snap` of the eye (size.xy at src's offset in its texture) into the viewport (dst, dsz).
+float4 copy_ps(float4 pos : SV_Position) : SV_Target0 {
+    float2 t = (pos.xy - dst.xy) / dsz.xy;
+    return float4(read((snap.xy + t * snap.zw) * size.xy).rgb, 1);
 }
 )";
 
