@@ -62,6 +62,9 @@ float jitter_x();
 // The right eye evaluated from copies of its inputs at x 0, its output copied back: NGX's preset K smears the right eye
 // read at a subrect base past 0 of the game's double-wide targets.
 void set_right_own_inputs(bool on);
+// Whether that is on (replay_dlss_right_own_inputs, and not switched off for churning its textures). Our own focus
+// features follow it too.
+bool right_own_inputs();
 // The game's resource transitions (its lists' ResourceBarrier): the right eye's inputs' states, for those copies.
 bool watching();
 void note_transition(ID3D12Resource* r, D3D12_RESOURCE_STATES after);

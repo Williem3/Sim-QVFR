@@ -465,6 +465,9 @@ struct Focus {
     // image copied back: NGX's transformer presets break on a subrect base past 0 of a double-wide target (the same
     // failure the game's own eyes get around with focus_ngx::evaluate_own; our focus features bypass that hook).
     ComPtr<ID3D12Resource> dlssRightColor, dlssRightDepth, dlssRightMotion, dlssRightOut;
+    // A depth input that is a DEPTH_STENCIL resource (the scene depth twin) can only be copied whole: copied into this
+    // first (its full size, made copyable), then its right half into dlssRightDepth. Null when depth is not one.
+    ComPtr<ID3D12Resource> dlssRightDepthWhole;
     ID3D12Resource *dlssRightColorSrc = nullptr, *dlssRightDepthSrc = nullptr, *dlssRightMotionSrc = nullptr;
     UINT dlssRightW = 0, dlssRightH = 0, dlssRightOutW = 0, dlssRightOutH = 0;
     DXGI_FORMAT dlssRightOutFmt = DXGI_FORMAT_UNKNOWN;

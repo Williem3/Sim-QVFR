@@ -920,6 +920,7 @@ void focus_rebuild(const char* why) {
     drop(focus.casOut);
     drop(focus.dlssRightColor);
     drop(focus.dlssRightDepth);
+    drop(focus.dlssRightDepthWhole);
     drop(focus.dlssRightMotion);
     drop(focus.dlssRightOut);
     focus.dlssRightColorSrc = focus.dlssRightDepthSrc = focus.dlssRightMotionSrc = nullptr;

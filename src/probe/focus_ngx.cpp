@@ -60,6 +60,7 @@ uint64_t framegen_copies_made() { return 0; }
 void framegen_focus_after(ID3D12GraphicsCommandList*, const FocusSource&) {}
 uint64_t framegen_focus_copies_made() { return 0; }
 void set_right_own_inputs(bool) {}
+bool right_own_inputs() { return false; }
 bool watching() { return false; }
 void note_transition(ID3D12Resource*, D3D12_RESOURCE_STATES) {}
 void set_eye_live_out(uint64_t) {}
@@ -1807,6 +1808,7 @@ void set_options(float jitter, bool dlaa, bool remakeEyes) {
 
 float jitter_x() { return jitterX.load(); }
 void set_right_own_inputs(bool on) { rightOwnInputs.store(on); }
+bool right_own_inputs() { return rightOwnInputs.load(std::memory_order_relaxed); }
 bool watching() { return watchOn.load(std::memory_order_relaxed); }
 void note_transition(ID3D12Resource* r, D3D12_RESOURCE_STATES after) {
     for (Watch& w : watched)
