@@ -64,6 +64,14 @@ struct KeptFrame {
         float depthTerms[2] = {};
         // Where the generated eye goes: the native eye's size at most (the runtime scales it to the eye's FOV).
         int32_t dstW = 0, dstH = 0;
+        bool depthReversed = true;  // the vectors' depth: 1 near (the depth terms' sign)
+        // The focus view's own vectors inside its box (null: the outer view's there too): its vectors and depth, their
+        // textures' size, their scale to the output's pixels, the focus view's tangents in its own frame, the eye's frame
+        // -> the focus view's turn, the feather.
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> focusMotion, focusDepth;
+        unsigned focusTexW = 0, focusTexH = 0;
+        float focusScale[2] = {}, focusTan[4] = {}, focusRotation[9] = {}, focusFeather = 0;
+        float jitter[4] = {};  // the outer view's jitter (x, y), the focus view's, in their texels (DLSS on)
         bool inPlace = false;  // warped into the output chain's next image (no copy of the layer's own)
     };
     std::vector<Source> sources;
@@ -181,11 +189,11 @@ struct WarpPass {
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vs;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> ps, pushPs;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constants, counts;
-    // Each eye's push map (push_ps), at its vectors' size.
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> push[2];
-    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> pushRtv[2];
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> pushSrv[2];
-    unsigned pushW[2] = {}, pushH[2] = {};
+    // The push maps (push_ps), at their vectors' size: 0-1 the eyes' outer views, 2-3 their focus views.
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> push[4];
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> pushRtv[4];
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> pushSrv[4];
+    unsigned pushW[4] = {}, pushH[4] = {};
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> countsUav;
     static constexpr int kReads = 4;
     Microsoft::WRL::ComPtr<ID3D11Buffer> read[kReads];
@@ -195,10 +203,27 @@ struct WarpPass {
     // Since the last stats line: views warped, views copied instead (no vectors this frame), counted pixels.
     uint64_t warped = 0, unwarped = 0, sampled = 0, suppressed = 0, moved = 0;
     uint64_t inPlace = 0;  // of the warped, drawn into the output chain itself
+    uint64_t focusWarped = 0;  // of the warped, with the focus view's own vectors in its box
+    double fractionSum = 0, fractionMin = 1, fractionMax = 0;  // the push's fraction of the vectors (warp_fraction)
+    uint64_t fractions = 0;
+    // Views of the textures it reads and draws into (frame N's composed eye, the chain's next image), kept: made per eye
+    // per slot before (framegen7). A few kept, the oldest let go (each holds its texture).
+    struct CachedView {
+        ID3D11Texture2D* texture = nullptr;
+        int64_t format = 0;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
+        uint64_t used = 0;
+    };
+    static constexpr size_t kCachedViews = 8;
+    std::vector<CachedView> views;
+    uint64_t viewClock = 0;
 };
 
 struct WarpConstants {
     float outTan[4], outerTan[4], size[4], src[4], dst[4], thr[4], misc[4], misc2[4], dsz[4];
+    float focusTan[4], rot0[4], rot1[4], rot2[4], focus[4];
+    float jit[4];
 };
 
 struct Framegen {
@@ -216,6 +241,8 @@ struct Framegen {
     int missesLogged = 0;  // the first kMissesLogged misses logged in detail
     bool armed = false;  // as the game's last xrWaitFrame found it (framegen_began starts the early wait then)
     std::atomic<DWORD> endThread{0};
+    XrTime realTime = 0, previousRealTime = 0;  // the last two real frames' display times (the vectors' span)
+    float fraction = kWarpFraction;             // this slot's (end_generated)
     FramegenBlock shown = FramegenBlock::Off;
     uint64_t slotsSinceLog = 0;
     uint64_t copied = 0, copyFallbacks = 0;  // projection views copied, and shown from their own chains instead
@@ -271,11 +298,12 @@ bool framegen_automatic_idle() { return false; }
 void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptFrame::Source& s) {
     if (warpSettings.mode != FramegenMode::Extrapolate || v > 1)
         return;
-    float outer[2][4];
+    ComposedEyes eyes;
     simqvfr::FramegenVectors fv;
-    if (!v4d3d11_composed_eyes(view.subImage.swapchain, outer) || !simqvfr::dlss_framegen_vectors(static_cast<int>(v), fv) ||
+    if (!v4d3d11_composed_eyes(view.subImage.swapchain, eyes) || !simqvfr::dlss_framegen_vectors(static_cast<int>(v), fv) ||
         !fv.fresh || !fv.width || !fv.height)
         return;
+    const auto& outer = eyes.outerTan;
     WarpGeometry& g = s.geometry;
     fov_tangents_of(view.fov, g.outTan);
     std::memcpy(g.outerTan, outer[v], sizeof(g.outerTan));
@@ -303,7 +331,30 @@ void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptF
     s.depth = fv.depth;
     s.depthTerms[0] = static_cast<float>(fv.depthTerms[0]);
     s.depthTerms[1] = static_cast<float>(fv.depthTerms[1]);
+    s.depthReversed = fv.depthTerms[1] > 0;  // depth = t0 + t1 / distance: falls with distance (1 near) where t1 > 0
+    s.jitter[0] = fv.jitter[0];
+    s.jitter[1] = fv.jitter[1];
     s.warp = true;
+    // The focus view's own vectors (DLSS's focus slot, or vectors only's), this frame's, with its box in the output.
+    simqvfr::FramegenVectors ff;
+    const float(&ft)[4] = eyes.focusTan[v];
+    if (eyes.focus && simqvfr::dlss_framegen_vectors(2 + static_cast<int>(v), ff) && ff.fresh && ff.width && ff.height &&
+        ft[1] > ft[0] && ft[2] > ft[3]) {
+        const float fw = static_cast<float>(ff.viewWidth ? ff.viewWidth : ff.width);
+        const float fh = static_cast<float>(ff.viewHeight ? ff.viewHeight : ff.height);
+        // Its pixels' tangents (in its own frame; its turn against the eye is small) over the output's pixels'.
+        s.focusScale[0] = ((ft[1] - ft[0]) / fw) * (g.outW / (g.outTan[1] - g.outTan[0]));
+        s.focusScale[1] = ((ft[2] - ft[3]) / fh) * (g.outH / (g.outTan[2] - g.outTan[3]));
+        std::memcpy(s.focusTan, ft, sizeof(s.focusTan));
+        std::memcpy(s.focusRotation, eyes.rotation[v], sizeof(s.focusRotation));
+        s.focusFeather = eyes.feather;
+        s.focusMotion = ff.motion;
+        s.focusDepth = ff.depth;
+        s.focusTexW = ff.width;
+        s.focusTexH = ff.height;
+        s.jitter[2] = ff.jitter[0];
+        s.jitter[3] = ff.jitter[1];
+    }
 }
 
 // `info` deep-copied into `k`; false: a layer of a type it can't copy (the frame isn't shown again).
@@ -550,25 +601,108 @@ void warp_counts_read(ID3D11DeviceContext* context) {
     }
 }
 
-// Frame N's composed eye `s` extrapolated into `target` at (x, 0). On the game's immediate context, its state
+// A kept view of `texture` (a shader resource or a render target, in `format`), made at its first use.
+Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cached_srv(ID3D11Device* device, ID3D11Texture2D* texture, int64_t format);
+Microsoft::WRL::ComPtr<ID3D11RenderTargetView> cached_rtv(ID3D11Device* device, ID3D11Texture2D* texture, int64_t format);
+
+WarpPass::CachedView* cached_view(ID3D11Texture2D* texture, int64_t format) {
+    WarpPass& w = fg.warp;
+    for (WarpPass::CachedView& v : w.views)
+        if (v.texture == texture && v.format == format) {
+            v.used = ++w.viewClock;
+            return &v;
+        }
+    if (w.views.size() >= WarpPass::kCachedViews) {
+        auto oldest = std::min_element(w.views.begin(), w.views.end(),
+                                       [](const auto& a, const auto& b) { return a.used < b.used; });
+        w.views.erase(oldest);
+    }
+    WarpPass::CachedView v;
+    v.texture = texture;
+    v.format = format;
+    v.used = ++w.viewClock;
+    w.views.push_back(v);
+    return &w.views.back();
+}
+
+Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cached_srv(ID3D11Device* device, ID3D11Texture2D* texture, int64_t format) {
+    WarpPass::CachedView* v = cached_view(texture, format);
+    if (!v->srv) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+        sv.Format = static_cast<DXGI_FORMAT>(format);
+        sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sv.Texture2D.MipLevels = 1;
+        device->CreateShaderResourceView(texture, &sv, &v->srv);
+    }
+    return v->srv;
+}
+
+Microsoft::WRL::ComPtr<ID3D11RenderTargetView> cached_rtv(ID3D11Device* device, ID3D11Texture2D* texture, int64_t format) {
+    WarpPass::CachedView* v = cached_view(texture, format);
+    if (!v->rtv) {
+        D3D11_RENDER_TARGET_VIEW_DESC rv{};
+        rv.Format = static_cast<DXGI_FORMAT>(format);
+        rv.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        device->CreateRenderTargetView(texture, &rv, &v->rtv);
+    }
+    return v->rtv;
+}
+
+// A push map (push_ps) for view `slot` (0-1 the eyes' outer views, 2-3 their focus views) at w x h: made or made
+// again for a new size. False: not to be had.
+bool push_map(ID3D11Device* device, int slot, unsigned w, unsigned h) {
+    WarpPass& p = fg.warp;
+    if (p.push[slot] && p.pushW[slot] == w && p.pushH[slot] == h)
+        return true;
+    p.push[slot].Reset();
+    p.pushRtv[slot].Reset();
+    p.pushSrv[slot].Reset();
+    D3D11_TEXTURE2D_DESC pd{};
+    pd.Width = w, pd.Height = h, pd.MipLevels = pd.ArraySize = 1;
+    pd.Format = DXGI_FORMAT_R16G16_FLOAT;
+    pd.SampleDesc.Count = 1;
+    pd.Usage = D3D11_USAGE_DEFAULT;
+    pd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(device->CreateTexture2D(&pd, nullptr, &p.push[slot])) ||
+        FAILED(device->CreateRenderTargetView(p.push[slot].Get(), nullptr, &p.pushRtv[slot])) ||
+        FAILED(device->CreateShaderResourceView(p.push[slot].Get(), nullptr, &p.pushSrv[slot]))) {
+        p.push[slot].Reset();
+        return false;
+    }
+    p.pushW[slot] = w, p.pushH[slot] = h;
+    return true;
+}
+
+// push_ps for one view: its vectors and depth into its push map (`c` its constants: the scale and the map's size).
+void draw_push(ID3D11DeviceContext* context, int slot, const WarpConstants& c, ID3D11ShaderResourceView* vectors,
+               ID3D11ShaderResourceView* depth) {
+    WarpPass& w = fg.warp;
+    context->UpdateSubresource(w.constants.Get(), 0, nullptr, &c, 0, 0);
+    const D3D11_VIEWPORT pvp{0, 0, static_cast<float>(w.pushW[slot]), static_cast<float>(w.pushH[slot]), 0, 1};
+    context->RSSetViewports(1, &pvp);
+    context->OMSetRenderTargets(1, w.pushRtv[slot].GetAddressOf(), nullptr);
+    ID3D11ShaderResourceView* vin[3] = {nullptr, vectors, depth};
+    context->PSSetShaderResources(0, 3, vin);
+    context->PSSetShader(w.pushPs.Get(), nullptr, 0);
+    context->Draw(3, 0);
+    ID3D11ShaderResourceView* none[3] = {};
+    context->PSSetShaderResources(0, 3, none);
+    context->OMSetRenderTargets(0, nullptr, nullptr);
+}
+
+// Frame N's composed eye `s` extrapolated into `target` at (x, y). On the game's immediate context, its state
 // guarded by the caller. False: not drawn (the caller copies).
 bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFrame::Source& s, ID3D11Texture2D* target,
                int64_t format, int32_t x, int32_t y) {
     WarpPass& w = fg.warp;
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> colour;
-    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
     if (s.original.imageArrayIndex != 0)  // (the composed output is never an array)
         return false;
-    D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
-    sv.Format = static_cast<DXGI_FORMAT>(format);
-    sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-    sv.Texture2D.MipLevels = 1;
-    D3D11_RENDER_TARGET_VIEW_DESC rv{};
-    rv.Format = static_cast<DXGI_FORMAT>(format);
-    rv.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-    if (FAILED(device->CreateShaderResourceView(s.image.Get(), &sv, &colour)) ||
-        FAILED(device->CreateRenderTargetView(target, &rv, &rtv)))
+    const Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> colour = cached_srv(device, s.image.Get(), format);
+    const Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv = cached_rtv(device, target, format);
+    const int e = s.view & 1;
+    if (!colour || !rtv || !push_map(device, e, s.texW, s.texH))
         return false;
+    const bool focus = s.focusMotion && push_map(device, 2 + e, s.focusTexW, s.focusTexH);
     D3D11_TEXTURE2D_DESC desc;
     s.image->GetDesc(&desc);
     const WarpGeometry& g = s.geometry;
@@ -587,60 +721,51 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
     c.dsz[0] = static_cast<float>(s.dstW);
     c.dsz[1] = static_cast<float>(s.dstH);
     c.dst[2] = g.outW * static_cast<float>(std::clamp(warpSettings.motionLimitPercent, 1, 50)) / 100.0f;
-    c.dst[3] = kWarpFraction;
+    c.dst[3] = fg.fraction;  // this slot's share of the vectors' span (warp_fraction)
     c.thr[0] = t.residualPx, c.thr[1] = t.motionPx, c.thr[2] = t.depthRatio, c.thr[3] = t.on ? 1.0f : 0.0f;
     c.misc[0] = scale.x, c.misc[1] = scale.y, c.misc[2] = static_cast<float>(warpSettings.debug), c.misc[3] = s.depthTerms[0];
     c.misc2[0] = s.depthTerms[1];
     c.misc2[1] = kWarpStill;
-    context->UpdateSubresource(w.constants.Get(), 0, nullptr, &c, 0, 0);
+    c.misc2[2] = s.depthReversed ? 1.0f : 0.0f;
+    c.jit[0] = s.jitter[0], c.jit[1] = s.jitter[1];  // read where the jittered depth and vectors hold the point
     context->PSSetSamplers(0, 1, w.sampler.GetAddressOf());
     context->PSSetConstantBuffers(0, 1, w.constants.GetAddressOf());
     context->VSSetShader(w.vs.Get(), nullptr, 0);
     context->IASetInputLayout(nullptr);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    {  // the eye's push map, at its vectors' size
-        const int e = s.view & 1;
-        const unsigned pw = s.texW, ph = s.texH;
-        if (!w.push[e] || w.pushW[e] != pw || w.pushH[e] != ph) {
-            w.push[e].Reset();
-            w.pushRtv[e].Reset();
-            w.pushSrv[e].Reset();
-            D3D11_TEXTURE2D_DESC pd{};
-            pd.Width = pw, pd.Height = ph, pd.MipLevels = pd.ArraySize = 1;
-            pd.Format = DXGI_FORMAT_R16G16_FLOAT;
-            pd.SampleDesc.Count = 1;
-            pd.Usage = D3D11_USAGE_DEFAULT;
-            pd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-            if (FAILED(device->CreateTexture2D(&pd, nullptr, &w.push[e])) ||
-                FAILED(device->CreateRenderTargetView(w.push[e].Get(), nullptr, &w.pushRtv[e])) ||
-                FAILED(device->CreateShaderResourceView(w.push[e].Get(), nullptr, &w.pushSrv[e]))) {
-                w.push[e].Reset();
-                return false;
-            }
-            w.pushW[e] = pw, w.pushH[e] = ph;
+    draw_push(context, e, c, s.motion.Get(), s.depth.Get());  // the outer view's push map, at its vectors' size
+    if (focus) {  // the focus view's own, at its vectors' size: its vectors scaled from its pixels to the output's
+        WarpConstants fc = c;
+        fc.size[2] = static_cast<float>(s.focusTexW);
+        fc.size[3] = static_cast<float>(s.focusTexH);
+        fc.misc[0] = s.focusScale[0];
+        fc.misc[1] = s.focusScale[1];
+        draw_push(context, 2 + e, fc, s.focusMotion.Get(), s.focusDepth.Get());
+        std::memcpy(c.focusTan, s.focusTan, sizeof(c.focusTan));
+        for (int r = 0; r < 3; ++r) {
+            float* row = r == 0 ? c.rot0 : r == 1 ? c.rot1 : c.rot2;
+            row[0] = s.focusRotation[r * 3], row[1] = s.focusRotation[r * 3 + 1], row[2] = s.focusRotation[r * 3 + 2];
         }
-        const D3D11_VIEWPORT pvp{0, 0, static_cast<float>(pw), static_cast<float>(ph), 0, 1};
-        context->RSSetViewports(1, &pvp);
-        context->OMSetRenderTargets(1, w.pushRtv[e].GetAddressOf(), nullptr);
-        ID3D11ShaderResourceView* vin[3] = {nullptr, s.motion.Get(), nullptr};
-        context->PSSetShaderResources(0, 3, vin);
-        context->PSSetShader(w.pushPs.Get(), nullptr, 0);
-        context->Draw(3, 0);
-        ID3D11ShaderResourceView* none[3] = {};
-        context->PSSetShaderResources(0, 3, none);
-        context->OMSetRenderTargets(0, nullptr, nullptr);
+        c.focus[0] = 1;
+        c.focus[1] = s.focusFeather;
+        c.focus[2] = static_cast<float>(s.focusTexW);
+        c.focus[3] = static_cast<float>(s.focusTexH);
+        c.jit[2] = s.jitter[2], c.jit[3] = s.jitter[3];
+        ++w.focusWarped;
     }
+    context->UpdateSubresource(w.constants.Get(), 0, nullptr, &c, 0, 0);
     const D3D11_VIEWPORT vp{static_cast<float>(x), static_cast<float>(y), static_cast<float>(s.dstW),
                             static_cast<float>(s.dstH), 0, 1};
     context->RSSetViewports(1, &vp);
     ID3D11UnorderedAccessView* uavs[1] = {w.countsUav.Get()};
     context->OMSetRenderTargetsAndUnorderedAccessViews(1, rtv.GetAddressOf(), nullptr, 1, 1, uavs, nullptr);
-    ID3D11ShaderResourceView* in[3] = {colour.Get(), w.pushSrv[s.view & 1].Get(), s.depth.Get()};
-    context->PSSetShaderResources(0, 3, in);
+    ID3D11ShaderResourceView* in[4] = {colour.Get(), w.pushSrv[e].Get(), s.depth.Get(),
+                                       focus ? w.pushSrv[2 + e].Get() : nullptr};
+    context->PSSetShaderResources(0, 4, in);
     context->PSSetShader(w.ps.Get(), nullptr, 0);
     context->Draw(3, 0);
-    ID3D11ShaderResourceView* none[3] = {};
-    context->PSSetShaderResources(0, 3, none);
+    ID3D11ShaderResourceView* none[4] = {};
+    context->PSSetShaderResources(0, 4, none);
     context->OMSetRenderTargets(0, nullptr, nullptr);
     ++w.warped;
     return true;
@@ -810,6 +935,11 @@ void copy_kept(XrSession session) {
 
 // The slot between: the kept frame copied and submitted at `displayTime`. Under fg.mutex.
 XrResult end_generated(XrSession session, XrTime displayTime) {
+    fg.fraction = warp_fraction(displayTime, fg.realTime, fg.previousRealTime);
+    fg.warp.fractionSum += fg.fraction;
+    fg.warp.fractionMin = std::min(fg.warp.fractionMin, static_cast<double>(fg.fraction));
+    fg.warp.fractionMax = std::max(fg.warp.fractionMax, static_cast<double>(fg.fraction));
+    ++fg.warp.fractions;
     copy_kept(session);
     // A chain of the layer's own not used for kIdleSlots slots (the eyes warped in place; the menus' left behind):
     // retired, its memory back.
@@ -873,19 +1003,25 @@ void log_stats() {
     WarpPass& w = fg.warp;
     if (w.warped || w.unwarped) {
         const double sampled = static_cast<double>(w.sampled ? w.sampled : 1);
-        logf("framegen: extrapolation: %llu eyes warped (%llu in the output chain itself), %llu copied (no vectors of "
-             "their frame); of the pixels counted (every 16th) %.1f%% moved, %.1f%% suppressed (the unwarped pixel); copy "
+        logf("framegen: extrapolation: %llu eyes warped (%llu in the output chain itself, %llu with the focus view's own "
+             "vectors in its box), %llu copied (no vectors of their frame); of the pixels counted (every 16th) %.1f%% moved, %.1f%% suppressed (the unwarped pixel); copy "
              "and warp GPU %.3f ms a slot",
              static_cast<unsigned long long>(w.warped), static_cast<unsigned long long>(w.inPlace),
-             static_cast<unsigned long long>(w.unwarped),
+             static_cast<unsigned long long>(w.focusWarped), static_cast<unsigned long long>(w.unwarped),
              100.0 * static_cast<double>(w.moved) / sampled, 100.0 * static_cast<double>(w.suppressed) / sampled, gpuMs);
+        if (w.fractions)
+            logf("framegen: the push's fraction of the vectors: %.3f on average (%.3f-%.3f; 0.5 at half rate, less after a "
+                 "long frame)",
+                 w.fractionSum / static_cast<double>(w.fractions), w.fractionMin, w.fractionMax);
         // Every pixel still over a whole window of slots: standing still (the pits, a pause), or no vectors made (the
         // framegen3 run: the eyes' slots made again every pass, their vectors zero).
         if (w.warped && w.sampled && !w.moved)
             log_line("framegen: the vectors are zero: no pixel moved over these slots (standing still, or the eyes' "
                      "vectors aren't made: 'lmu dlss: vectors only' lines say how many slots were made)");
     }
-    w.warped = w.unwarped = w.sampled = w.suppressed = w.moved = w.inPlace = 0;
+    w.warped = w.unwarped = w.sampled = w.suppressed = w.moved = w.inPlace = w.focusWarped = 0;
+    w.fractionSum = 0, w.fractionMin = 1, w.fractionMax = 0;
+    w.fractions = 0;
     fg.copyNs = 0;
     fg.copySlots = 0;
     fg.copied = fg.copyFallbacks = 0;
@@ -999,6 +1135,10 @@ void framegen_real_ended(XrResult result, XrTime displayTime, bool kept) {
     }
     fg.candidateReady = false;
     frame_gpu_mark(false);
+    if (XR_SUCCEEDED(result) && displayTime > fg.realTime) {  // the vectors' span: this frame's and the one before
+        fg.previousRealTime = fg.realTime;
+        fg.realTime = displayTime;
+    }
     fg.pacer.real_ended(result, displayTime, kept);
 }
 
@@ -1086,6 +1226,7 @@ void framegen_session_destroyed() {
     fg.warp = WarpPass{};
     fg.missesLogged = 0;
     fg.endThread = 0;
+    fg.realTime = fg.previousRealTime = 0;
     fg.armed = false;
     fg.loggedFirst = false;
 }

@@ -934,8 +934,12 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
     }
     if (!ok)
         return fallback("compose failed");
-    for (int e = 0; e < 2; ++e)  // frame generation's motion map (layer/framegen_warp.h)
+    for (int e = 0; e < 2; ++e) {  // frame generation's motion map (layer/framegen_warp.h)
         std::memcpy(v4d3d11.fgOuterTan[e], eyes[e].outerTan, sizeof(v4d3d11.fgOuterTan[e]));
+        std::memcpy(v4d3d11.fgFocusTan[e], eyes[e].focusTan, sizeof(v4d3d11.fgFocusTan[e]));
+        std::memcpy(v4d3d11.fgRotation[e], eyes[e].rotation, sizeof(v4d3d11.fgRotation[e]));
+    }
+    v4d3d11.fgFeather = eyes[0].feather;
     v4d3d11.fgComposedFrame = endFrames;
     {
         FramePartTimer part(FramePart::helmet);
@@ -988,11 +992,15 @@ void v4d3d11_framegen_release(XrSwapchain chain) {
     next.ReleaseSwapchainImage(v4d3d11.outChain, &release);
 }
 
-bool v4d3d11_composed_eyes(XrSwapchain chain, float (&outerTan)[2][4]) {
+bool v4d3d11_composed_eyes(XrSwapchain chain, ComposedEyes& eyes) {
     std::lock_guard guard(v4d3d11.mutex);
     if (chain == XR_NULL_HANDLE || chain != v4d3d11.outChain || v4d3d11.fgComposedFrame != endFrames)
         return false;
-    std::memcpy(outerTan, v4d3d11.fgOuterTan, sizeof(outerTan));
+    std::memcpy(eyes.outerTan, v4d3d11.fgOuterTan, sizeof(eyes.outerTan));
+    std::memcpy(eyes.focusTan, v4d3d11.fgFocusTan, sizeof(eyes.focusTan));
+    std::memcpy(eyes.rotation, v4d3d11.fgRotation, sizeof(eyes.rotation));
+    eyes.feather = v4d3d11.fgFeather;
+    eyes.focus = eyes.focusTan[0][1] > eyes.focusTan[0][0];
     return true;
 }
 

@@ -88,6 +88,16 @@ Out ps(float4 pos : SV_Position) {
     int2 p = int2(pos.xy) + int2(origin.xy);
 #ifdef DEPTH_MS
     float d = depthIn.Load(p, 0);
+    // Vectors only (extra.w: 1 depth reversed, -1 0 near): the nearest of the pixel's samples, so a thin silhouette
+    // (a wiper, a mirror) is the object's wherever any sample covers it, not sample 0's alone.
+    if (extra.w != 0) {
+        uint dw, dh, ns;
+        depthIn.GetDimensions(dw, dh, ns);
+        for (uint si = 1; si < ns; ++si) {
+            float ds = depthIn.Load(p, si);
+            d = extra.w > 0 ? max(d, ds) : min(d, ds);
+        }
+    }
 #else
     float d = depthIn.Load(int3(p, 0));
 #endif

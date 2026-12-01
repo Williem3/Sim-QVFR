@@ -88,6 +88,7 @@ void turbo_frame_ended();  // the game's xrEndFrame (layerEndFrame): turbo's fra
 // Every game frame (layerEndFrame): every 30th, video memory against its budget and the GPU's clocks and load, logged
 // every 900 frames with the views4 lines (reports.cpp, "gpu watch:").
 void gpu_watch_frame();
+void gpu_watch_stop();  // xrDestroySession: the clocks' thread ended
 // Frame generation 2x (layer/framegen.h, framegen.cpp; [experiment] framegen=1).
 // framegen_keep: the frame views4_submit is about to submit kept, to be shown again (true: kept);
 // framegen_real_ended: the runtime's xrEndFrame for it returned `result`.
@@ -167,7 +168,16 @@ bool v4d3d11_pad_eyes(XrSession session, std::vector<XrCompositionLayerProjectio
 bool v4d3d11_submitted_image(XrSwapchain chain, ID3D11Texture2D** image, int64_t* format);
 // Frame generation's extrapolation: `chain` is the composed output and this frame (endFrames) was composed into it: its
 // eyes' outer views' tangents (EyeComposition::outerTan: left, right, up, down). False: not composed this frame.
-bool v4d3d11_composed_eyes(XrSwapchain chain, float (&outerTan)[2][4]);
+// The last composition's per-eye geometry (EyeComposition's): the outer views' tangents, the focus views' tangents in
+// their own frames, the eye's frame -> the focus view's turn (row-major), the feather; `focus` false: no focus views.
+struct ComposedEyes {
+    float outerTan[2][4] = {};
+    float focusTan[2][4] = {};
+    float rotation[2][9] = {};
+    float feather = 0;
+    bool focus = false;
+};
+bool v4d3d11_composed_eyes(XrSwapchain chain, ComposedEyes& eyes);
 // Frame generation warping in place: the composed output chain's next image acquired (its last released, frame N's,
 // is never the next in a round robin of two or more), and released. Null: not that chain, an image already out, a
 // chain of one image, or the wait timed out (the image then stays out for the next composition's wait).

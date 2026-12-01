@@ -477,6 +477,38 @@ int SIM_QVFR_TEST_MAIN() {
         check(compiles(simqvfr::kFramegenVectorsShader, sizeof(simqvfr::kFramegenVectorsShader) - 1, "ps", "ps_5_0"),
               "frame generation's vectors' shader compiles");
     }
+    {  // The push's fraction of the vectors: the slot's time past N over the vectors' span (N-1 -> N).
+        check(close_to(warp_fraction(400, 300, 100), 0.5, 1e-6), "half rate: half the vectors");
+        check(close_to(warp_fraction(500, 400, 100), 1.0 / 3, 1e-6), "after a frame of three periods: a third");
+        check(close_to(warp_fraction(300, 200, 150), 1.0, 1e-6) && close_to(warp_fraction(3000, 200, 100), 1.0, 1e-6),
+              "at most the whole span");
+        check(close_to(warp_fraction(300, 200, -1), 0.5, 1e-6) && close_to(warp_fraction(300, 200, 200), 0.5, 1e-6),
+              "without both frames: a half");
+    }
+    {  // The soft suppression: no share below half the thresholds, all of it above one and a half, rising between.
+        const WarpThresholds t = warp_thresholds(90);
+        check(warp_blend(t.residualPx * 0.4f, 0, 1, t) == 0 && warp_blend(t.residualPx * 1.6f, 0, 1, t) == 1,
+              "unsettled: none below half the threshold, all above one and a half");
+        const float mid = warp_blend(t.residualPx, 0, 1, t);
+        check(mid > 0.3f && mid < 0.7f, "and soft between (no hard cut)");
+        check(warp_blend(0, t.motionPx * 2, t.depthRatio * 2, t) == 1 && warp_blend(0, t.motionPx * 2, 1.0f, t) == 0,
+              "disoccluded only where the motions are apart and p lies farther");
+        check(warp_blend(100, 100, 100, warp_thresholds(0)) == 0, "suppression off: none");
+    }
+    {  // The focus view's place and share: unturned, a box over the middle half of the eye's tangents.
+        const float rot[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        const float box[4] = {-0.5f, 0.5f, 0.25f, -0.25f};
+        const Vec2 mid = warp_focus_uv(rot, box, 0, 0), corner = warp_focus_uv(rot, box, -0.5f, 0.25f);
+        check(close_to(mid.x, 0.5, 1e-5) && close_to(mid.y, 0.5, 1e-5) && close_to(corner.x, 0, 1e-5) &&
+                  close_to(corner.y, 0, 1e-5),
+              "the focus view's uv from the eye's tangents");
+        check(warp_focus_weight(mid, 0.2f) == 1 && warp_focus_weight({0.1f, 0.5f}, 0.2f) == 0.5f &&
+                  warp_focus_weight({-0.1f, 0.5f}, 0.2f) == 0,
+              "its share: all inside, ramped over the feather, none outside");
+        const float turned[9] = {0.9950042f, 0, 0.0998334f, 0, 1, 0, -0.0998334f, 0, 0.9950042f};  // 0.1 rad about y
+        const Vec2 t = warp_focus_uv(turned, box, 0, 0);
+        check(std::fabs(t.x - 0.5f) > 0.05f, "a turned focus camera moves the eye's centre off the focus view's middle");
+    }
     {  // Through the layer: framegen asked for in a game that isn't LMU: off, the runtime's wait as it is.
         static int waits = 0;
         next.WaitFrame = [](XrSession, const XrFrameWaitInfo*, XrFrameState* s) -> XrResult {

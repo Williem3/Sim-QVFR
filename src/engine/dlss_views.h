@@ -295,6 +295,9 @@ struct FramegenVectors {
     double depthTerms[2] = {};
     bool fresh = false;
     bool headRemoved = false;  // the head's motion taken out (the eye's pose known); else the vectors as made
+    // The jitter the view was drawn at (DLSS on), in the textures' texels: the unjittered image's point at q is the
+    // depth's and the vectors' at q + jitter. 0 with DLSS off (no jitter).
+    float jitter[2] = {};
 };
 bool dlss_framegen_vectors(int eye, FramegenVectors& out);
 // Whether the module runs the eyes for frame generation's vectors alone (DLSS off).

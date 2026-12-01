@@ -76,6 +76,7 @@ struct Slot {  // a view: eye 0, eye 1, focus 0, focus 1; focus 0 and 1 over a b
     unsigned long long fgFrame = 0;
     double fgDepthTerms[2] = {};
     bool fgHead = false;
+    float fgJitter[2] = {};  // the jitter its depth and vectors were drawn at, texels (FramegenVectors::jitter)
     bool infinite = false;         // FSR: made for an infinite far plane
     ComPtr<ID3D11Texture2D> colourIn;  // FSR: the view's colour copied in (FSR reads no sub-rectangle of the scene)
     bool refused = false;  // the feature couldn't be made at this size
@@ -598,7 +599,7 @@ bool ensure_plain(Slot& s, int index, unsigned w, unsigned h, DXGI_FORMAT format
     s.texW = (w + s.half - 1) / s.half;
     s.texH = (h + s.half - 1) / s.half;
     const UINT targets = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    bool ok = index < 2 && make(s.depth, s.texW, s.texH, DXGI_FORMAT_R32_FLOAT, targets) &&
+    bool ok = index < 4 && make(s.depth, s.texW, s.texH, DXGI_FORMAT_R32_FLOAT, targets) &&
               make(s.vectors, s.texW, s.texH, DXGI_FORMAT_R16G16_FLOAT, targets | D3D11_BIND_UNORDERED_ACCESS) &&
               SUCCEEDED(d.device->CreateRenderTargetView(s.depth.Get(), nullptr, &s.depthRtv)) &&
               SUCCEEDED(d.device->CreateRenderTargetView(s.vectors.Get(), nullptr, &s.vectorsRtv)) &&
@@ -702,7 +703,7 @@ bool ensure(ID3D11DeviceContext* context, Slot& s, int index, unsigned w, unsign
     if (ok && (d.cfg.gate || flow::wanted()))  // the gate's and the flow's depth test: the frame before's depth
         ok = make(s.depthBefore, w, h, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE) &&
              SUCCEEDED(d.device->CreateShaderResourceView(s.depthBefore.Get(), nullptr, &s.depthBeforeSrv));
-    if (ok && d.cfg.framegenVectors && index < 2)  // frame generation's vectors (the eyes')
+    if (ok && d.cfg.framegenVectors && index < 4)  // frame generation's vectors (the eyes' and their focus views')
         ok = make_framegen_vectors(s, w, h);
     if (ok && !amd)
         s.feature = ngx::create(context, w, h, ow, oh, inverted, preset, result, !d.cfg.ldrInput);
@@ -1379,6 +1380,7 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
     c.origin[2] = static_cast<float>(depthTerms[0]);  // depth = [0] + [1] / distance
     c.origin[3] = static_cast<float>(depthTerms[1]);
     c.extra[0] = car.on ? 1.0f : 0.0f;
+    c.extra[3] = s.plain ? (inverted ? 1.0f : -1.0f) : 0.0f;  // vectors only: the nearest of a multisample depth's samples
     c.extra[1] = static_cast<float>(s.beforeShift[0]);  // the gate: the frame before's colour sits at its own jitter
     c.extra[2] = static_cast<float>(s.beforeShift[1]);
     to_floats(car.clipToTracking, c.t);
@@ -1484,7 +1486,7 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
     }
 
     // Frame generation's vectors (the eyes'): the vectors as they stand (the flow merged in) less the head's motion.
-    if (index < 2 && s.fgVectorsRtv && d.framegenVectors) {
+    if (index < 4 && s.fgVectorsRtv && d.framegenVectors) {
         if (ok) {
             context->UpdateSubresource(d.constants.Get(), 0, nullptr, &c, 0, 0);
             context->OMSetRenderTargets(1, s.fgVectorsRtv.GetAddressOf(), nullptr);
@@ -1502,6 +1504,11 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
         s.fgDepthTerms[0] = depthTerms[0];
         s.fgDepthTerms[1] = depthTerms[1];
         s.fgHead = car.on;
+        // The view's jitter in its texels (the clip shift: +x right, +y up; texels down): with DLSS on the scene's
+        // depth sits that far off the upscaled (unjittered) image the warp moves.
+        const double texelsX = s.plain && s.half > 1 ? 1.0 / s.half : 1.0, texelsY = texelsX;
+        s.fgJitter[0] = jitter.on ? static_cast<float>(shiftX * 0.5 * w * texelsX) : 0.0f;
+        s.fgJitter[1] = jitter.on ? static_cast<float>(-shiftY * 0.5 * h * texelsY) : 0.0f;
     }
     if (s.plain) {  // vectors only: nothing evaluated
         ++d.plainPasses;
@@ -2020,10 +2027,12 @@ void dlss_start(const DlssRun& run) {
     d.jitterAsked = run.jitter;
     d.vectorsOnly = d.cfg.framegenVectors && !d.cfg.views;
     if (d.vectorsOnly) {
-        d.cfg.views = 1;
+        d.cfg.views = 2;  // the eyes and their focus views (the warp takes the focus views' own vectors in their box)
+        d.cfg.focusScale = 100;  // drawn at their size: no upscaler to bring a smaller render up
         d.cfg.jitter = false;
         d.cfg.gate = false;
-        say("frame generation's vectors with DLSS off: the eyes' depth and vectors alone (no upscaler, no jitter; the car's "
+        say("frame generation's vectors with DLSS off: the eyes' and the focus views' depth and vectors alone (no upscaler, "
+            "no jitter, the focus views at their size; the car's "
             "box %s, moving objects and the optical flow as with DLSS)",
             d.cfg.car ? "on" : "off");
     } else if (d.cfg.framegenVectors) {
@@ -2629,11 +2638,11 @@ auto kLiveSettle = std::chrono::milliseconds(500);
 // Does `l` make features again (or release them)?
 // The views a live setting asks for: the eyes and the focus views, or (DLSS off) the eyes for frame generation's
 // vectors alone (DlssRun::framegenVectors), or none.
-int live_views(const DlssLive& l) { return l.on ? 2 : d.cfg.framegenVectors ? 1 : 0; }
+int live_views(const DlssLive& l) { return l.on || d.cfg.framegenVectors ? 2 : 0; }
 
 bool live_remakes(const DlssLive& l) {
     const int views = live_views(l);
-    const int scale = (std::max)(33, (std::min)(100, l.focusScale));
+    const int scale = !l.on && views > 0 ? 100 : (std::max)(33, (std::min)(100, l.focusScale));
     return views != d.cfg.views || scale != d.cfg.focusScale || l.preset != d.cfg.preset || l.eyePreset != d.cfg.eyePreset ||
            l.upscaler != d.cfg.upscaler;
 }
@@ -2671,8 +2680,8 @@ void apply_live_sharpening(const DlssLive& l) {
 // The player's change, between frames on the render thread (dlss_frame_end). `changes`: the dlss_live calls it gathers.
 void apply_live(const DlssLive& l, unsigned changes) {
     const int views = live_views(l);
-    const bool vectorsOnly = !l.on && views == 1;
-    const int scale = (std::max)(33, (std::min)(100, l.focusScale));
+    const bool vectorsOnly = !l.on && views > 0;
+    const int scale = vectorsOnly ? 100 : (std::max)(33, (std::min)(100, l.focusScale));
     const bool was = d.cfg.views > 0 && !d.off;
     apply_live_sharpening(l);
     if (!live_remakes(l))
@@ -2771,7 +2780,7 @@ bool dlss_vectors_only() { return d.vectorsOnly && dlss_wanted(); }
 
 bool dlss_framegen_vectors(int eye, FramegenVectors& out) {
     out = {};
-    if (eye < 0 || eye > 1 || !d.cfg.framegenVectors || !dlss_wanted())
+    if (eye < 0 || eye > 3 || !d.cfg.framegenVectors || !dlss_wanted())
         return false;
     const Slot& s = d.slots[eye];
     if (!s.fgVectorsSrv || !s.depthSrv || !s.fgFrame)
@@ -2786,6 +2795,8 @@ bool dlss_framegen_vectors(int eye, FramegenVectors& out) {
     out.depthTerms[1] = s.fgDepthTerms[1];
     out.fresh = s.fgFrame + 1 == d.frame;  // made in the frame dlss_frame_end last ended
     out.headRemoved = s.fgHead;
+    out.jitter[0] = s.fgJitter[0];
+    out.jitter[1] = s.fgJitter[1];
     return true;
 }
 

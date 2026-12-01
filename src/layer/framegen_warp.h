@@ -44,6 +44,16 @@ struct FramegenWarpSettings {
 };
 
 inline constexpr float kWarpFraction = 0.5f;  // half a game frame: the generated frame between N and N+1
+
+// The push's fraction of the vectors for a generated frame at `slotTime`: its time past real frame N over the time the
+// vectors span (N-1 -> N, their display times). 0.5 at half rate; a third after a frame that took three periods (the
+// vectors then span three periods, the slot is one on). Clamped to [0.2, 1]; 0.5 without both frames.
+inline float warp_fraction(XrTime slotTime, XrTime realTime, XrTime previousRealTime) {
+    if (realTime <= previousRealTime || previousRealTime <= 0 || slotTime <= realTime)
+        return kWarpFraction;
+    const double f = static_cast<double>(slotTime - realTime) / static_cast<double>(realTime - previousRealTime);
+    return static_cast<float>(std::clamp(f, 0.2, 1.0));
+}
 inline constexpr int kWarpIterations = 3;
 inline constexpr float kWarpStill = 0.05f;  // a push this short: the pixel stays (the gather from q stays at q)
 
@@ -114,11 +124,30 @@ inline float warp_distance(float depth, const float (&terms)[2]) {
 }
 
 struct WarpSample {
-    Vec2 from;            // where frame N is read (the output's pixels)
-    bool suppressed = false;
+    Vec2 from;            // where frame N is read (the output's pixels): the gather's pixel, or q where held
+    bool suppressed = false;  // blend at least a half (counted, and the debug's red)
     bool moved = false;   // pushed by more than a tenth of a pixel
     float residual = 0;
+    float blend = 0;      // the unwarped pixel's share (0: the gather's pixel, 1: frame N's own at q), soft
 };
+
+inline float warp_smoothstep(float e0, float e1, float x) {
+    const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3 - 2 * t);
+}
+
+// Soft suppression (the shader's): the unwarped pixel's share by how unsettled the gather is (a ramp around the
+// residual threshold) and by how disoccluded (motions apart around the motion threshold, times p farther than q
+// around the depth ratio). No hard cut where the shares cross: the edge of the held area blends.
+inline float warp_blend(float residual, float motionApart, float depthRatio, const WarpThresholds& t) {
+    if (!t.on)
+        return 0;
+    const float unsettled = warp_smoothstep(t.residualPx * 0.5f, t.residualPx * 1.5f, residual);
+    const float apart = warp_smoothstep(t.motionPx * 0.5f, t.motionPx * 1.5f, motionApart);
+    const float farther = warp_smoothstep(1.0f + (t.depthRatio - 1.0f) * 0.5f, 1.0f + (t.depthRatio - 1.0f) * 1.5f,
+                                          depthRatio);
+    return std::max(unsettled, apart * farther);
+}
 
 // The gather for output pixel q (its centre), `push(p)` the push at p (the output's pixels) and `distance(p)` the
 // surface's distance there.
@@ -140,67 +169,135 @@ WarpSample warp_gather(Vec2 q, const Push& push, const Distance& distance, const
     s.residual = std::hypot(p.x + fp.x - q.x, p.y + fp.y - q.y);
     s.moved = std::hypot(fp.x, fp.y) > 0.1f;
     if (t.on) {
-        const bool unsettled = s.residual > t.residualPx;
-        const bool disoccluded = !unsettled && std::hypot(fp.x - fq.x, fp.y - fq.y) > t.motionPx &&
-                                 distance(p) > distance(q) * t.depthRatio;
-        if (unsettled || disoccluded) {
-            s.suppressed = true;
+        const float apart = std::hypot(fp.x - fq.x, fp.y - fq.y);
+        const float ratio = apart > t.motionPx * 0.5f ? distance(p) / std::max(distance(q), 1e-6f) : 1.0f;
+        s.blend = warp_blend(s.residual, apart, ratio, t);
+        s.suppressed = s.blend >= 0.5f;
+        if (s.suppressed)
             s.from = q;
-        }
     }
     return s;
 }
 
+// The focus view's place for an output pixel's tangents (tx, ty) in its eye's frame: the direction turned into the
+// focus camera's frame (rotation, row-major: EyeComposition::rotation), its tangents there over the focus view's
+// (left, right, up, down): uv 0..1 across it.
+inline Vec2 warp_focus_uv(const float (&rotation)[9], const float (&focusTan)[4], float tx, float ty) {
+    const float d[3] = {tx, ty, -1};
+    float f[3];
+    for (int r = 0; r < 3; ++r)
+        f[r] = rotation[r * 3] * d[0] + rotation[r * 3 + 1] * d[1] + rotation[r * 3 + 2] * d[2];
+    const float z = f[2] < -1e-6f ? -f[2] : 1e-6f;
+    const float fx = f[0] / z, fy = f[1] / z;
+    return {(fx - focusTan[0]) / (focusTan[1] - focusTan[0]), (focusTan[2] - fy) / (focusTan[2] - focusTan[3])};
+}
+
+// The focus view's share of the push there: 1 well inside its box, 0 outside, ramped over the feather (a share of the
+// box) inside its edge, as the compositor blends the focus view over the periphery.
+inline float warp_focus_weight(Vec2 uv, float feather) {
+    const float edge = std::min(std::min(uv.x, 1 - uv.x), std::min(uv.y, 1 - uv.y));
+    if (edge <= 0)
+        return 0;
+    return feather > 1e-4f ? std::clamp(edge / feather, 0.0f, 1.0f) : 1.0f;
+}
+
 // The warp's passes, per eye into the layer's chain:
-// - push_ps, at the vectors' own size (the outer view's render): each texel's push in the output's pixels (the vectors
-//   scaled, against them, half a frame, clamped to the limit), so the full-size pass below reads it ready-made.
-// - ps, over the eye's output: the gather (kWarpIterations steps) on the push map, frame N's composed eye read where it
-//   lands. A pixel whose own push is under kWarpStill px is frame N's pixel at once (the gather from q stays at q).
-//   The depths are read only where the motions disagree. Every 4th pixel each way counted: sampled, suppressed, moved.
+// - push_ps, at the vectors' own size (one per view: the outer view's, and the focus view's): each texel's push in the
+//   output's pixels (the vectors scaled, against them, by this slot's fraction, clamped to the limit), taking the vector
+//   of the nearest surface of its 3x3 neighbourhood (a foreground edge keeps its push across a texel or so, so the
+//   bilinear read below ramps in the background behind it, not across the object).
+// - ps, over the eye's output: the push read bilinear from the outer view's map, and inside the focus box from the
+//   focus view's own (blended over the box's feather, as the compositor blends the views); the gather
+//   (kWarpIterations steps); frame N's composed eye read where it lands, blended softly with the unwarped pixel where
+//   the gather is unsettled or disoccluded (warp_blend). A pixel whose own push is under kWarpStill px is frame N's at
+//   once. Every 4th pixel each way counted: sampled, suppressed (blend over a half), moved.
 inline constexpr char kWarpShader[] = R"(
 cbuffer W : register(b0) {
     float4 outTan;      // the output view's tangents: left, right, up, down
     float4 outerTan;    // the outer view's
-    float4 size;        // output width, height; the push map's (the vectors' textures') width, height
+    float4 size;        // output width, height; the outer push map's (the vectors' textures') width, height
     float4 src;         // the eye's top-left in frame N's image; that image's width, height
     float4 dst;         // the eye's top-left in the target; the push's limit (px); the fraction
     float4 thr;         // suppression: residual px, motion px, depth ratio; on
-    float4 misc;        // the vectors' scale x, y (to output pixels); debug mode; depth term 0
-    float4 misc2;       // depth term 1; the still threshold (px)
-    float4 dsz;         // the generated eye's size in the target (smaller than the output: drawn at the native eye's
-                        // size, the runtime scales it); its texel counts every 4th each way
+    float4 misc;        // push_ps: the vectors' scale x, y (to output pixels); ps: debug mode in z; w depth term 0
+    float4 misc2;       // depth term 1; the still threshold (px); push_ps: 1 depth reversed (1 near), else 0 near
+    float4 dsz;         // the generated eye's size in the target
+    float4 focusTan;    // the focus view's tangents in its own frame
+    float4 rot0, rot1, rot2;  // the eye's frame -> the focus view's (rows)
+    float4 focus;       // x: on; y: the feather (share of the box); z, w: the focus push map's width, height
+    float4 jit;         // the jitter the outer view (xy) and the focus view (zw) were drawn at, their texels (DLSS)
 };
 Texture2D<float4> colorIn : register(t0);
-Texture2D<float2> pushIn : register(t1);    // ps: the push map; push_ps: the vectors
-Texture2D<float> depthIn : register(t2);
+Texture2D<float2> pushIn : register(t1);    // ps: the outer push map; push_ps: the view's vectors
+Texture2D<float> depthIn : register(t2);    // the outer view's depth (push_ps: the view's)
+Texture2D<float2> focusPushIn : register(t3);
 SamplerState linearClamp : register(s0);
 RWByteAddressBuffer counts : register(u1);
 float4 vs(uint id : SV_VertexID) : SV_Position {
     float2 uv = float2((id << 1) & 2, id & 2);
     return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
 }
+float distance_of(float d) {
+    float den = misc2.z > 0 ? d - misc.w : misc.w - d;
+    return abs(den) > 1e-12 ? abs(misc2.x / den) : 1e30;
+}
 float2 push_ps(float4 pos : SV_Position) : SV_Target0 {
-    float2 f = -dst.w * pushIn.Load(int3(int2(pos.xy), 0)) * misc.xy;
+    int2 p = int2(pos.xy);
+    int2 last = int2(size.zw) - 1;
+    float nearest = 1e30;
+    float2 v = pushIn.Load(int3(p, 0));
+    [unroll] for (int j = -1; j <= 1; ++j) {
+        [unroll] for (int i = -1; i <= 1; ++i) {
+            int2 q = clamp(p + int2(i, j), int2(0, 0), last);
+            float dq = distance_of(depthIn.Load(int3(q, 0)));
+            if (dq < nearest * 0.98) {  // nearer by more than 2%: its vector (ties keep the centre's)
+                nearest = dq;
+                v = pushIn.Load(int3(q, 0));
+            }
+        }
+    }
+    float2 f = -dst.w * v * misc.xy;
     float len = length(f);
     return dst.z > 0 && len > dst.z ? f * (dst.z / len) : f;
 }
-float2 outer_uv(float2 q) {
-    float tx = outTan.x + q.x / size.x * (outTan.y - outTan.x);
-    float ty = outTan.z - q.y / size.y * (outTan.z - outTan.w);
-    return float2((tx - outerTan.x) / (outerTan.y - outerTan.x), (outerTan.z - ty) / (outerTan.z - outerTan.w));
+float2 tangents(float2 q) {
+    return float2(outTan.x + q.x / size.x * (outTan.y - outTan.x), outTan.z - q.y / size.y * (outTan.z - outTan.w));
 }
-int2 texel(float2 uv) { return clamp(int2(uv * size.zw), int2(0, 0), int2(size.zw) - 1); }
+float2 outer_uv(float2 t) {
+    return float2((t.x - outerTan.x) / (outerTan.y - outerTan.x), (outerTan.z - t.y) / (outerTan.z - outerTan.w));
+}
 bool inside(float2 uv) { return all(uv >= 0) && all(uv <= 1); }
+// The focus view's share at tangents t (0 outside its box, ramped over the feather inside its edge) and its uv there.
+float focus_weight(float2 t, out float2 fuv) {
+    fuv = float2(0, 0);
+    if (focus.x <= 0)
+        return 0;
+    float3 d = float3(t, -1);
+    float3 r = float3(dot(rot0.xyz, d), dot(rot1.xyz, d), dot(rot2.xyz, d));
+    float z = r.z < -1e-6 ? -r.z : 1e-6;
+    float2 ft = r.xy / z;
+    fuv = float2((ft.x - focusTan.x) / (focusTan.y - focusTan.x), (focusTan.z - ft.y) / (focusTan.z - focusTan.w));
+    float edge = min(min(fuv.x, 1 - fuv.x), min(fuv.y, 1 - fuv.y));
+    if (edge <= 0)
+        return 0;
+    return focus.y > 1e-4 ? saturate(edge / focus.y) : 1;
+}
 float2 push(float2 q) {
-    float2 uv = outer_uv(q);
-    return inside(uv) ? pushIn.Load(int3(texel(uv), 0)) : float2(0, 0);
+    float2 t = tangents(q);
+    float2 uv = outer_uv(t);
+    float2 f = inside(uv) ? pushIn.SampleLevel(linearClamp, uv + jit.xy / size.zw, 0) : float2(0, 0);
+    float2 fuv;
+    float w = focus_weight(t, fuv);
+    if (w > 0)  // the focus view's own push (its vectors at its own, finer resolution)
+        f = lerp(f, focusPushIn.SampleLevel(linearClamp, fuv + jit.zw / focus.zw, 0), w);
+    return f;
 }
 float distance_at(float2 q) {
-    float2 uv = outer_uv(q);
+    float2 uv = outer_uv(tangents(q));
     if (!inside(uv))
         return 1e30;
-    float den = depthIn.Load(int3(texel(uv), 0)) - misc.w;
-    return den > 1e-12 ? misc2.x / den : 1e30;
+    int2 texel = clamp(int2(uv * size.zw + jit.xy), int2(0, 0), int2(size.zw) - 1);
+    return distance_of(depthIn.Load(int3(texel, 0)));
 }
 void count(float2 qd, bool suppressed, bool moved) {
     int2 iq = int2(qd);
@@ -212,14 +309,20 @@ void count(float2 qd, bool suppressed, bool moved) {
             counts.InterlockedAdd(8, 1);
     }
 }
+float4 read(float2 at) {
+    at = clamp(at, float2(0.5, 0.5), size.xy - 0.5);
+    return colorIn.SampleLevel(linearClamp, (src.xy + at) / src.zw, 0);
+}
 float4 ps(float4 pos : SV_Position) : SV_Target0 {
     float2 qd = pos.xy - dst.xy;              // the target's pixel (its centre)
     float2 q = qd * size.xy / dsz.xy;         // the same place in the output's pixels
     float2 fq = push(q);
     if (length(fq) < misc2.y) {  // still: the gather from q stays at q
-        float4 still = colorIn.SampleLevel(linearClamp, (src.xy + q) / src.zw, 0);
-        if (misc.z == 2)
-            still.rgb = float3(0.5, 0.5, 0);
+        float4 still = read(q);
+        if (misc.z == 2) {
+            float2 fuv;
+            still.rgb = float3(0.5, 0.5, 0.3 * focus_weight(tangents(q), fuv));
+        }
         count(qd, false, false);
         return still;
     }
@@ -229,22 +332,29 @@ float4 ps(float4 pos : SV_Position) : SV_Target0 {
     float2 fp = push(p);
     float residual = length(p + fp - q);
     bool moved = length(fp) > 0.1;
-    bool suppressed = false;
+    float blend = 0;
     if (thr.w > 0) {
-        suppressed = residual > thr.x;
-        if (!suppressed && length(fp - fq) > thr.y)
-            suppressed = distance_at(p) > distance_at(q) * thr.z;
+        float unsettled = smoothstep(thr.x * 0.5, thr.x * 1.5, residual);
+        float apartPx = length(fp - fq);
+        float apart = smoothstep(thr.y * 0.5, thr.y * 1.5, apartPx);
+        float farther = 0;
+        if (apart > 0)
+            farther = smoothstep(1 + (thr.z - 1) * 0.5, 1 + (thr.z - 1) * 1.5, distance_at(p) / max(distance_at(q), 1e-6));
+        blend = max(unsettled, apart * farther);
     }
-    float2 from = suppressed ? q : p;
-    from = clamp(from, float2(0.5, 0.5), size.xy - 0.5);
-    float4 c = colorIn.SampleLevel(linearClamp, (src.xy + from) / src.zw, 0);
+    float4 c = blend < 1 ? read(p) : read(q);
+    if (blend > 0 && blend < 1)
+        c = lerp(c, read(q), blend);
+    bool suppressed = blend >= 0.5;
     if (misc.z == 1) {
         if (suppressed)
             c.rgb = lerp(c.rgb, float3(1, 0, 0), 0.4);
         else if (moved)
             c.rgb = lerp(c.rgb, float3(0, 1, 0), 0.25);
-    } else if (misc.z == 2) {
-        c.rgb = float3(0.5 + fq.x / 16, 0.5 + fq.y / 16, suppressed ? 1 : 0);
+    } else if (misc.z == 2) {  // the push (red across, green up/down); blue: held (blend), faint where the focus view's own
+        float2 fuv;
+        float fw = focus_weight(tangents(q), fuv);
+        c.rgb = float3(0.5 + fq.x / 16, 0.5 + fq.y / 16, max(blend, 0.3 * fw));
     }
     count(qd, suppressed, moved);
     return c;

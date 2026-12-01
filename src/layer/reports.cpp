@@ -1,8 +1,11 @@
 // What the layer measures and logs: CPU times, pacing (the timed hooks below), load, VRAM, and the session
 // summary.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <mutex>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -235,14 +238,75 @@ struct GpuWatch {
     unsigned graphicsMin = 0, graphicsMax = 0;
     double loadSum = 0;
     unsigned loadSamples = 0;
-    double clockMs = 0;  // the longest NVAPI clock read on the game's thread
-    double sampleMs = 0;  // the longest video memory sample
+    double clockMs = 0;  // the longest NVAPI clock read (on the watch's own thread)
+    double sampleMs = 0;  // the longest video memory sample (on the game's thread)
 } gpuWatch;
+
+// The driver's clocks read on a thread of the watch's own, once a second: an NVAPI read took up to 10 ms on the game's
+// thread (framegen7's log; a hitch every 300th frame, every 30th in framegen5-6). Its sums under `mutex`, taken by
+// report_gpu_watch; started at the first frame, stopped with the session (gpu_watch_stop).
+struct ClockWatch {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::thread thread;
+    bool quit = false;
+    unsigned samples = 0, loadSamples = 0, graphicsMin = 0, graphicsMax = 0;
+    double graphicsSum = 0, memorySum = 0, loadSum = 0, readMs = 0;
+    // A process ending without xrDestroySession: not joined under the loader lock, and never std::terminate.
+    ~ClockWatch() {
+        if (thread.joinable())
+            thread.detach();
+    }
+} clockWatch;
+
+void clock_watch_run() {
+    std::unique_lock lock(clockWatch.mutex);
+    while (!clockWatch.quit) {
+        lock.unlock();
+        unsigned graphics = 0, memory = 0;
+        int load = -1;
+        const int64_t t0 = qpc_now();
+        const bool ok = nvapi::gpu_clocks(graphics, memory, load);
+        const double ms = (qpc_now() - t0) * cpu.msPerTick;
+        lock.lock();
+        ClockWatch& c = clockWatch;
+        c.readMs = std::max(c.readMs, ms);
+        if (ok) {
+            c.graphicsSum += graphics;
+            c.memorySum += memory;
+            c.graphicsMin = c.samples ? std::min(c.graphicsMin, graphics) : graphics;
+            c.graphicsMax = std::max(c.graphicsMax, graphics);
+            ++c.samples;
+            if (load >= 0) {
+                c.loadSum += load;
+                ++c.loadSamples;
+            }
+        }
+        clockWatch.cv.wait_for(lock, std::chrono::seconds(1), [] { return clockWatch.quit; });
+    }
+}
 
 }  // namespace
 
+void gpu_watch_stop() {
+    {
+        std::lock_guard guard(clockWatch.mutex);
+        clockWatch.quit = true;
+        clockWatch.cv.notify_all();
+    }
+    if (clockWatch.thread.joinable())
+        clockWatch.thread.join();
+    std::lock_guard guard(clockWatch.mutex);
+    clockWatch.quit = false;
+}
+
 void gpu_watch_frame() {
     GpuWatch& w = gpuWatch;
+    if (!clockWatch.thread.joinable()) {  // the clocks' own thread (not on the game's)
+        std::lock_guard guard(clockWatch.mutex);
+        clockWatch.quit = false;
+        clockWatch.thread = std::thread(clock_watch_run);
+    }
     if (++w.frames % 30 != 0)
         return;
     const int64_t s0 = qpc_now();
@@ -262,26 +326,6 @@ void gpu_watch_frame() {
         }
     }
     w.sampleMs = std::max(w.sampleMs, (qpc_now() - s0) * cpu.msPerTick);
-    // The driver's clocks only every 300th frame (three a report), timed: an NVAPI call can take milliseconds on the
-    // game's thread (framegen6's "smidge of hitching" was looked for here).
-    if (w.frames % 300 != 0)
-        return;
-    unsigned graphics = 0, memory = 0;
-    int load = -1;
-    const int64_t t0 = qpc_now();
-    const bool ok = nvapi::gpu_clocks(graphics, memory, load);
-    w.clockMs = std::max(w.clockMs, (qpc_now() - t0) * cpu.msPerTick);
-    if (ok) {
-        w.graphicsSum += graphics;
-        w.memorySum += memory;
-        w.graphicsMin = w.clockSamples ? std::min(w.graphicsMin, graphics) : graphics;
-        w.graphicsMax = std::max(w.graphicsMax, graphics);
-        ++w.clockSamples;
-        if (load >= 0) {
-            w.loadSum += load;
-            ++w.loadSamples;
-        }
-    }
 }
 
 namespace {
@@ -289,6 +333,15 @@ namespace {
 // The GPU watch's line over the last window, then a new window.
 void report_gpu_watch() {
     GpuWatch& w = gpuWatch;
+    {  // the clocks' thread's sums since the last line
+        std::lock_guard guard(clockWatch.mutex);
+        ClockWatch& c = clockWatch;
+        w.clockSamples = c.samples, w.graphicsSum = c.graphicsSum, w.memorySum = c.memorySum;
+        w.graphicsMin = c.graphicsMin, w.graphicsMax = c.graphicsMax, w.loadSum = c.loadSum, w.loadSamples = c.loadSamples;
+        w.clockMs = c.readMs;
+        c.samples = c.loadSamples = c.graphicsMin = c.graphicsMax = 0;
+        c.graphicsSum = c.memorySum = c.loadSum = c.readMs = 0;
+    }
     if (w.samples)
         logf("gpu watch: the last 900 frames (every 30th sampled): video memory %.0f MB on average, %.0f at most, of a "
              "budget down to %.0f MB; over the budget in %u of %u samples; in system memory %.0f-%.0f MB (rising while "
@@ -296,7 +349,8 @@ void report_gpu_watch() {
              w.localSum / w.samples, w.localMax, w.budgetMin, w.overBudget, w.samples, w.systemMin, w.systemMax);
     if (w.clockSamples)
         logf("gpu watch: graphics clock %.0f MHz on average (%u-%u), memory %.0f MHz, graphics engine load %s; its own "
-             "reads on the game's thread: video memory %.3f ms at most, the clocks %.3f ms at most",
+             "reads: video memory %.3f ms at most (the game's thread), the clocks %.3f ms at most (their own thread, once "
+             "a second)",
              w.graphicsSum / w.clockSamples, w.graphicsMin, w.graphicsMax, w.memorySum / w.clockSamples,
              w.loadSamples ? (std::to_string(static_cast<int>(w.loadSum / w.loadSamples + 0.5)) + "%").c_str() : "unknown",
              w.sampleMs, w.clockMs);

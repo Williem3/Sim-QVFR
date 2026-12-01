@@ -270,6 +270,7 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
     game->session_running(false);
     turboWait.stop();  // no runtime wait of the session's left on the worker
     framegen_session_destroyed();  // its own swapchains, before the session's
+    gpu_watch_stop();              // the GPU watch's clock thread
     // First: the gaze thread locates spaces in the runtime; nothing of the session may go while it still runs (it crashed
     // inside the runtime at a game exit, 2026-11-10 15:56, with the teardown below under way).
     gaze_thread_stop();

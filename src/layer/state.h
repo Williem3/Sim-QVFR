@@ -559,6 +559,7 @@ struct V4D3D11 {
     // ... and the last composition's outer views' tangents (EyeComposition::outerTan) and its frame (endFrames): the
     // extrapolation's motion map takes the outer views' vectors through them.
     float fgOuterTan[2][4] = {};
+    float fgFocusTan[2][4] = {}, fgRotation[2][9] = {}, fgFeather = 0;
     uint64_t fgComposedFrame = 0;
     uint32_t outW = 0, outH = 0;  // one eye's size in it
     OutputDensity outDensity;     // its scale of the native eye; grown live (v4d3d11_resources)
