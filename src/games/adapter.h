@@ -14,6 +14,7 @@
 #include "game.h"
 
 struct ID3D11Device;
+struct ID3D11ShaderResourceView;
 struct ID3D11Texture2D;
 
 namespace simqvfr {
@@ -64,6 +65,32 @@ struct QvfrRegulatorStatus {
     bool periphery = false, focus = false;  // the axes it regulates
     double peripheryPercent = 0, densityPercent = 0;
     int cutPeriphery = 0, cutDensity = 0;
+};
+
+// What a game's mod can hand frame generation (layer/framegen.h), asked once a frame. The core makes the generated
+// frame; the mod supplies facts about its own. Default: nothing, so frame generation stays off in that game.
+struct FramegenCaps {
+    bool vectors = false;       // framegen_view answers views 0-1 with motion vectors (head motion removed or flagged)
+    bool depth = false;         // with each view's depth
+    bool uiMask = false;        // qvfr_ui_mask answers with the game's UI coverage
+    bool focusVectors = false;  // framegen_view answers views 2-3 (the focus views) too
+};
+
+// One view's frame generation inputs for the frame being submitted (as engine/dlss_views.h FramegenVectors): its motion
+// vectors (two-channel float, x right and y down in the view's render pixels, towards the frame before) and depth
+// (depth = depthTerms[0] + depthTerms[1] / distance), textures of `width` x `height` over the view's `viewWidth` x
+// `viewHeight` render. `fresh`: made for the frame being submitted. `headRemoved`: the head's own motion taken out.
+// `jitter`: the jitter the view was drawn at, in the textures' texels (0 without). The views are the mod's, valid until
+// that view's next pass.
+struct FramegenView {
+    ID3D11ShaderResourceView* motion = nullptr;
+    ID3D11ShaderResourceView* depth = nullptr;
+    unsigned width = 0, height = 0;
+    unsigned viewWidth = 0, viewHeight = 0;
+    double depthTerms[2] = {};
+    bool fresh = false;
+    bool headRemoved = false;
+    float jitter[2] = {};
 };
 
 class GameAdapter {
@@ -164,6 +191,15 @@ public:
     // Frame generation's UI mask for the atlas qvfr_views_atlas gave this frame, laid out as it (R8_UNORM: 1 - the
     // game's UI coverage), or null. The warp keeps the real frame's pixels where the UI is. Right after that call.
     virtual ID3D11Texture2D* qvfr_ui_mask() { return nullptr; }
+    // Frame generation: what this game's mod delivers (FramegenCaps; frame generation runs only where it delivers
+    // vectors), and view `view`'s inputs (0-1 the eyes, 2-3 their focus views) for the frame being submitted. False:
+    // none this frame (the generated frame repeats the real one). On the render thread, in xrEndFrame.
+    virtual FramegenCaps framegen_caps() const { return {}; }
+    virtual bool framegen_view(int view, FramegenView& out) {
+        (void)view;
+        (void)out;
+        return false;
+    }
     // With qvfr_separate_views: the focus views are images of the adapter's own (ACC's API path draws them into
     // textures of ours), so the game is offered the outer view's size alone and its two eye images hold the periphery.
     virtual bool qvfr_focus_own_targets() const { return false; }
