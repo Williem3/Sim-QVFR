@@ -571,6 +571,38 @@ int SIM_QVFR_TEST_MAIN() {
             check(was == FramegenAutomatic::Mode::Full && a.mode() == was && sw == 1,
                   "Automatic: a loading screen switches nothing");
         }
+        {  // The player's kick-in: "use 2x below 60 fps" at 72 Hz (83%): three missed refreshes in ten ride through; a
+           // sustained rate under 60 goes to 2x. At the default (95%) the same three switch.
+            FramegenAutomatic a;
+            a.belowShare = 0.83;
+            int64_t now = 0;
+            int sw = 0;
+            drive(a, now, 72 * 10, P, 6'000'000, 6'000'000, sw);
+            drive(a, now, 3, 2 * P, 6'000'000, 6'000'000, sw);
+            drive(a, now, 7, P, 6'000'000, 6'000'000, sw);
+            check(a.mode() == FramegenAutomatic::Mode::Full && sw == 1, "Automatic at 60 fps of 72: a dip rides through");
+            for (int i = 0; i < 72 && a.mode() == FramegenAutomatic::Mode::Full; ++i) {  // 54 fps: one refresh in four missed
+                const int64_t interval = i % 4 == 0 ? 2 * P : P;
+                now += interval;
+                sw += a.frame(now, P, interval, 6'000'000, 6'000'000).happened ? 1 : 0;
+            }
+            check(a.mode() == FramegenAutomatic::Mode::TwoX && sw == 2, "Automatic at 60 fps of 72: under 60 for a second: 2x");
+        }
+        {  // The headroom's edges: at 10% the full rate with a need of 12 ms of 13.9; at 50% not with 8 ms, yes with 6.
+            FramegenAutomatic a;
+            a.headroomShare = 0.10;
+            int64_t now = 0;
+            int sw = 0;
+            drive(a, now, 72 * 10, P, 12'000'000, 9'000'000, sw);
+            check(a.mode() == FramegenAutomatic::Mode::Full, "Automatic, 10% headroom: a need of 12 ms of 13.9 is the full rate");
+            FramegenAutomatic b;
+            b.headroomShare = 0.50;
+            now = 0, sw = 0;
+            drive(b, now, 72 * 10, P, 8'000'000, 8'000'000, sw);
+            check(b.mode() == FramegenAutomatic::Mode::TwoX, "Automatic, 50% headroom: 8 ms of 13.9 stays at 2x");
+            drive(b, now, 72 * 10, P, 6'000'000, 6'000'000, sw);
+            check(b.mode() == FramegenAutomatic::Mode::Full, "Automatic, 50% headroom: 6 ms is the full rate");
+        }
         {  // The test cycle: the states in turn every 10 s, whatever the numbers.
             FramegenAutomatic a;
             a.cycleNs = 10'000'000'000;

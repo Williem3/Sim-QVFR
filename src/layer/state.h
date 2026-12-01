@@ -271,6 +271,9 @@ struct Experiment {
 // from the eye size offered at session start, so the focus views keep their pixels and a live box
 // size changes their density.
 struct LiveSettings {
+    // Sim-QVFR's frame generation's Automatic 2x (layer/framegen.h): on, 2x below, headroom (percent; live).
+    bool fgAutomatic = false;
+    int fgAutoBelow = 95, fgAutoHeadroom = 25;
     double focusFraction = 0.35, focusFractionY = 0, feather = 0.10, cornerRadius = 0;
     FocusShape shape;  // focus_shape.h; with corners the box's corner radius is not used
     bool border = false, gaze = true;

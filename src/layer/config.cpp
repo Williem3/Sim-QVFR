@@ -98,6 +98,9 @@ LiveSettings read_live(const wchar_t* ini) {
     const int isolateExperiment = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"cpu_isolate", 0, ini)), 0, 100000);
     l.cpuIsolate = isolateExperiment ? isolateExperiment : ini_flag(ini, kCpuIsolateMain) ? 1 : 0;
     l.turbo = ini_flag(ini, kTurbo);
+    l.fgAutomatic = ini_flag(ini, kFramegenAutomatic);
+    l.fgAutoBelow = ini_int(ini, kFramegenAutoBelow);
+    l.fgAutoHeadroom = ini_int(ini, kFramegenAutoHeadroom);
     l.focusFraction = ini_int(ini, kFocusPercent) / 100.0;
     // Missing (or 0): focus_percent's, as views4_sizes takes 0.
     const int heightPercent = ini_raw(ini, kFocusHeightPercent, 0);

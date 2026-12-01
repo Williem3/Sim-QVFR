@@ -412,6 +412,8 @@ std::vector<OsdRow> osd_rows(const OsdInput& in, const OsdSummary& s) {
         r.pill = true;
         if (in.fgAutoFull) {  // Automatic, the game holding the refresh
             r.value = std::wstring(lang::tr(L"Auto")) + L" · " + lang::tr(L"full rate");
+            if (in.fgAutoBelowFps > 0)  // when it would go to 2x
+                r.value += format(L" · 2x < %.0f", in.fgAutoBelowFps);
             r.tone = OsdTone::Good;
         } else if (in.fg == OsdFg::On) {
             r.value = (in.fgAuto ? lang::tr(L"Auto") : lang::tr(L"On")) +

@@ -126,36 +126,40 @@ inline const char* framegen_log_line(FramegenBlock b) {
 
 // Automatic 2x ([experiment] framegen_automatic=1): the game at the full refresh with nothing generated while it holds
 // it, 2x only while it can't, back to the full rate when it could again. Fed once a real frame (the game's xrEndFrame)
-// with the refresh period, the frame's interval (xrEndFrame to xrEndFrame), its work (its xrWaitFrame's return to its
-// xrEndFrame: measurable at 2x too, where the pacing holds it) and its GPU time (the real frame's, as last read back).
-// - At the full rate: a refresh missed is an interval past 1.5 periods. kAutoMissRun of the last kAutoMissWindowShort
-//   frames missed, or kAutoMissShare of the last kAutoFullWindow: 2x at once (no hold: a missed refresh is visible).
-// - At 2x: the game's need per frame (the larger of its work and its GPU time) over the last kAutoTwoXWindow frames, its
-//   90th percentile under targetShare of a period (75%: room for the layer's own work and the jitter), and at least
-//   kAutoHoldNs since the last switch and the backoff since the last fall back: the full rate.
+// with the refresh period, the frame's interval (xrEndFrame to xrEndFrame), its CPU need (that interval less the time it
+// was held in xrWaitFrame: measurable at 2x too, where the pacing holds it) and its GPU need (the GPU's busy share of that
+// interval, less what frame generation itself took).
+// - At the full rate, 2x when the delivered rate falls under `belowShare` of the refresh (the player's "use 2x below N
+//   fps"): over the last kAutoFullWindow frames (~1 s), or by kAutoBurstMargin more over the last kAutoBurstWindow (a
+//   burst of missed refreshes; it scales with the setting, so a player who set it low rides out dips). No hold: a
+//   missed refresh is visible.
+// - At 2x, the full rate when the game's need (the larger of CPU and GPU) at the 90th percentile of the last
+//   kAutoTwoXWindow frames is under (1 - headroomShare) of a refresh (the player's headroom), at least kAutoHoldNs since
+//   the last switch and the backoff since the last fall back. The full rate would then hold the refresh, above any
+//   belowShare (kept under 100%): the two rules can't flap on each other by design.
 // - Backoff: a full-rate stretch shorter than kAutoShortFullNs that fell back doubles the wait before the next try
-//   (kAutoBackoffNs to kAutoBackoffMaxNs); a long one resets it. No flapping on a borderline scene.
-// - Loading and menus: an interval past kAutoStallPeriods periods (the game far slower than either rate: a load, a
-//   menu at 10 fps) isn't counted, and nothing switches on it: the state stays as it was.
-// - cycleNs (a test, [experiment] framegen_auto_cycle_s): the two states in turn every cycleNs, whatever the numbers.
+//   (kAutoBackoffNs to kAutoBackoffMaxNs); a long one resets it.
+// - Loading and menus: an interval past kAutoStallPeriods periods isn't counted, and nothing switches on it.
+// - cycleNs (a test, [experiment] framegen_auto_cycle_s): the states in turn every cycleNs, whatever the numbers.
+// The modes are an enum: adaptive fill (the game free, every frame warped to its display moment) slots in between.
 class FramegenAutomatic {
 public:
     enum class Mode { TwoX, Full };
-    static constexpr int kAutoFullWindow = 72, kAutoTwoXWindow = 108, kAutoMissWindowShort = 10, kAutoMissRun = 3;
-    static constexpr double kAutoMissShare = 0.05, kAutoStallPeriods = 4.0;
+    static constexpr int kAutoFullWindow = 72, kAutoTwoXWindow = 108, kAutoBurstWindow = 10;
+    static constexpr double kAutoBurstMargin = 0.10, kAutoStallPeriods = 4.0;
     static constexpr int64_t kAutoHoldNs = 5'000'000'000, kAutoShortFullNs = 30'000'000'000;
     static constexpr int64_t kAutoBackoffNs = 10'000'000'000, kAutoBackoffMaxNs = 60'000'000'000;
     struct Switch {
         bool happened = false;
         Mode to = Mode::TwoX;
         const char* why = "";
-        double needP90Ms = 0, periodMs = 0, missShare = 0;  // the numbers it went on
+        double needP90Ms = 0, cpuP90Ms = 0, gpuP90Ms = 0, periodMs = 0, deliveredShare = 0;  // what it went on
     };
-    double targetShare = 0.75;
+    double belowShare = 0.95;    // the player's kick-in: 2x below this share of the refresh (0.5-0.98)
+    double headroomShare = 0.25; // the player's headroom: the full rate again with the need under 1 - this (0.1-0.5)
     int64_t cycleNs = 0;
 
     Mode mode() const { return mode_; }
-    // Seconds in each mode and switches since the last take.
     struct Time {
         double twoXSeconds = 0, fullSeconds = 0;
         int switches = 0;
@@ -166,7 +170,7 @@ public:
         return t;
     }
 
-    Switch frame(int64_t nowNs, int64_t periodNs, int64_t intervalNs, int64_t workNs, int64_t gpuNs) {
+    Switch frame(int64_t nowNs, int64_t periodNs, int64_t intervalNs, int64_t cpuNs, int64_t gpuNs) {
         Switch s;
         if (lastNs_ > 0 && nowNs > lastNs_)
             (mode_ == Mode::TwoX ? time_.twoXSeconds : time_.fullSeconds) += static_cast<double>(nowNs - lastNs_) / 1e9;
@@ -176,45 +180,50 @@ public:
         if (periodNs <= 0)
             return s;
         s.periodMs = static_cast<double>(periodNs) / 1e6;
-        if (cycleNs > 0) {  // the test: the states in turn
+        if (cycleNs > 0) {
             if (nowNs - sinceNs_ >= cycleNs)
                 switch_to(mode_ == Mode::TwoX ? Mode::Full : Mode::TwoX, nowNs, "the test cycle", s);
             return s;
         }
         if (intervalNs > static_cast<int64_t>(kAutoStallPeriods * static_cast<double>(periodNs)))
-            return s;  // a load or a menu: not counted
+            return s;
         if (mode_ == Mode::Full) {
-            const bool missed = intervalNs > periodNs + periodNs / 2;
-            misses_[missCount_ % kAutoFullWindow] = missed;
-            ++missCount_;
-            const int n = static_cast<int>(std::min<uint64_t>(missCount_, kAutoFullWindow));
-            int recent = 0, all = 0;
-            for (int i = 0; i < n; ++i) {
-                const bool m = misses_[(missCount_ - 1 - i) % kAutoFullWindow];
-                all += m ? 1 : 0;
-                recent += m && i < kAutoMissWindowShort ? 1 : 0;
-            }
-            s.missShare = n ? static_cast<double>(all) / n : 0;
-            if (recent >= kAutoMissRun || (n >= kAutoFullWindow && s.missShare >= kAutoMissShare)) {
-                // A short full-rate stretch: wait longer before the next try.
+            intervals_[intervalCount_ % kAutoFullWindow] = intervalNs;
+            ++intervalCount_;
+            const auto delivered = [&](int frames) {  // the refreshes' share delivered over the last `frames` frames
+                int64_t sum = 0;
+                for (int i = 0; i < frames; ++i)
+                    sum += intervals_[(intervalCount_ - 1 - i) % kAutoFullWindow];
+                return sum > 0 ? static_cast<double>(frames) * static_cast<double>(periodNs) / static_cast<double>(sum) : 1.0;
+            };
+            const double burst = intervalCount_ >= static_cast<uint64_t>(kAutoBurstWindow) ? delivered(kAutoBurstWindow) : 1.0;
+            const double longer = intervalCount_ >= static_cast<uint64_t>(kAutoFullWindow) ? delivered(kAutoFullWindow) : 1.0;
+            const bool burstLow = burst < belowShare - kAutoBurstMargin;
+            if (burstLow || longer < belowShare) {
+                s.deliveredShare = burstLow ? burst : longer;
                 backoffNs_ = nowNs - sinceNs_ < kAutoShortFullNs
                                  ? std::min(backoffNs_ > 0 ? backoffNs_ * 2 : kAutoBackoffNs, kAutoBackoffMaxNs)
                                  : kAutoBackoffNs;
-                switch_to(Mode::TwoX, nowNs, recent >= kAutoMissRun ? "refreshes missed in a row" : "refreshes missed", s);
+                switch_to(Mode::TwoX, nowNs, burstLow ? "a burst of missed refreshes" : "the delivered rate under the setting", s);
             }
             return s;
         }
-        needs_[needCount_ % kAutoTwoXWindow] = std::max(workNs, gpuNs);
+        cpu_[needCount_ % kAutoTwoXWindow] = cpuNs;
+        gpu_[needCount_ % kAutoTwoXWindow] = gpuNs;
         ++needCount_;
         if (needCount_ < static_cast<uint64_t>(kAutoTwoXWindow))
             return s;
-        std::array<int64_t, kAutoTwoXWindow> v = needs_;
-        std::nth_element(v.begin(), v.begin() + kAutoTwoXWindow * 9 / 10, v.end());
-        const int64_t p90 = v[kAutoTwoXWindow * 9 / 10];
-        s.needP90Ms = static_cast<double>(p90) / 1e6;
-        if (p90 < static_cast<int64_t>(targetShare * static_cast<double>(periodNs)) && nowNs - sinceNs_ >= kAutoHoldNs &&
-            nowNs - sinceNs_ >= backoffNs_)
-            switch_to(Mode::Full, nowNs, "the game's work fits a refresh", s);
+        const auto p90 = [](std::array<int64_t, kAutoTwoXWindow> v) {
+            std::nth_element(v.begin(), v.begin() + kAutoTwoXWindow * 9 / 10, v.end());
+            return v[kAutoTwoXWindow * 9 / 10];
+        };
+        const int64_t cpu = p90(cpu_), gpu = p90(gpu_);
+        s.cpuP90Ms = static_cast<double>(cpu) / 1e6;
+        s.gpuP90Ms = static_cast<double>(gpu) / 1e6;
+        s.needP90Ms = std::max(s.cpuP90Ms, s.gpuP90Ms);
+        if (std::max(cpu, gpu) < static_cast<int64_t>((1.0 - headroomShare) * static_cast<double>(periodNs)) &&
+            nowNs - sinceNs_ >= kAutoHoldNs && nowNs - sinceNs_ >= backoffNs_)
+            switch_to(Mode::Full, nowNs, "the game's need fits a refresh with the headroom", s);
         return s;
     }
 
@@ -222,18 +231,18 @@ private:
     void switch_to(Mode to, int64_t nowNs, const char* why, Switch& s) {
         mode_ = to;
         sinceNs_ = nowNs;
-        needCount_ = missCount_ = 0;
+        needCount_ = intervalCount_ = 0;
         ++time_.switches;
         s.happened = true;
         s.to = to;
         s.why = why;
     }
-    Mode mode_ = Mode::TwoX;  // from 2x: the safe side until the game shows it holds the full rate
-    int64_t lastNs_ = 0, sinceNs_ = 0, backoffNs_ = 0;  // no backoff until a full-rate try fell back
-    std::array<int64_t, kAutoTwoXWindow> needs_{};
+    Mode mode_ = Mode::TwoX;
+    int64_t lastNs_ = 0, sinceNs_ = 0, backoffNs_ = 0;
+    std::array<int64_t, kAutoTwoXWindow> cpu_{}, gpu_{};
     uint64_t needCount_ = 0;
-    std::array<bool, kAutoFullWindow> misses_{};
-    uint64_t missCount_ = 0;
+    std::array<int64_t, kAutoFullWindow> intervals_{};
+    uint64_t intervalCount_ = 0;
     Time time_;
 };
 

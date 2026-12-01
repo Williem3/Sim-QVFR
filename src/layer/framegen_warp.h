@@ -58,10 +58,11 @@ struct FramegenWarpSettings {
     // middle took 1.5 GB at 5192x4168 eyes: over the VRAM budget.)
     bool capture = false;
     // Automatic 2x (framegen_automatic=1): frame generation only while the game can't hold the full rate
-    // (FramegenAutomatic); Fixed 2x always on. Its target (framegen_auto_target_percent, 75: the game's need under that
-    // share of a refresh for the full rate) and a test cycle (framegen_auto_cycle_s: the states in turn).
+    // (FramegenAutomatic); Fixed 2x always on. Its two settings (live, in the headset menu) and a test cycle
+    // (framegen_auto_cycle_s: the states in turn).
     bool automatic = false;
-    int autoTargetPercent = 75;
+    int autoBelowPercent = 95;    // 2x below this share of the refresh (framegen_auto_below_percent)
+    int autoHeadroomPercent = 25; // the full rate again with this headroom (framegen_auto_headroom_percent)
     int autoCycleSeconds = 0;
 };
 

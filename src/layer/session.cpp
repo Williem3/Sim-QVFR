@@ -450,7 +450,7 @@ XrResult XRAPI_CALL layerWaitFrame(XrSession session, const XrFrameWaitInfo* inf
             if (XR_SUCCEEDED(r)) {
                 frame_waited(state->predictedDisplayPeriod, waitMs);
                 osd_wait_returned(waitMs);
-                framegen_game_waited(state->predictedDisplayPeriod);
+                framegen_game_waited(state->predictedDisplayPeriod, waitMs);
             }
             return r;
         }
@@ -485,7 +485,7 @@ XrResult XRAPI_CALL layerWaitFrame(XrSession session, const XrFrameWaitInfo* inf
         const double waitMs = (qpc_now() - t0) * cpu.msPerTick;
         frame_waited(state->predictedDisplayPeriod, waitMs);
         osd_wait_returned(waitMs);
-        framegen_game_waited(state->predictedDisplayPeriod);  // (Automatic 2x at the full rate: the game's work from here)
+        framegen_game_waited(state->predictedDisplayPeriod, waitMs);  // (Automatic 2x: the game's need, its hold left out)
     }
     return r;
 }

@@ -119,6 +119,8 @@ void live_apply(const LiveSettings& l) {
     }
     if (experiment.turbo.exchange(l.turbo) != l.turbo)  // armed or disarmed at the game's next xrWaitFrame
         logf("live: turbo %s", l.turbo ? "asked for" : "off");
+    if (experiment.framegen)  // Automatic 2x's settings (its own line when they change)
+        framegen_live_automatic(l.fgAutomatic, l.fgAutoBelow, l.fgAutoHeadroom);
     if (car_lighting() != l.carLight) {
         set_car_lighting(l.carLight);
         logf("live: game lighting enhancement %s", car_lighting_log(l.carLight).c_str());

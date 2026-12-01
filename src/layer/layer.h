@@ -203,7 +203,13 @@ bool framegen_osd(double& realFps, double& totalFps, double& slotGpuMs, double& 
 // eye had) into the log. False: frame generation off.
 bool framegen_dump();
 // The game's xrWaitFrame returned to it (any path; frame generation's Automatic 2x measures its work from here).
-void framegen_game_waited(int64_t predictedDisplayPeriod);
+void framegen_game_waited(int64_t predictedDisplayPeriod, double waitMs);
+// The headset menu's frame generation settings, live: Automatic (else Fixed 2x), 2x below this share of the refresh, the
+// headroom before the full rate again (percent).
+void framegen_live_automatic(bool automatic, int belowPercent, int headroomPercent);
+// The headset's refresh as frame generation last saw it (Hz; 0 not yet).
+double framegen_refresh_hz();
+int framegen_auto_below_percent();
 // The overlay: 0 Fixed 2x (or off), 1 Automatic at 2x, 2 Automatic at the full rate.
 int framegen_osd_mode();
 bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj,

@@ -96,6 +96,7 @@ struct OsdInput {
     bool fgOwn = false;            // Sim-QVFR's own frame generation (not Cheeky's)
     bool fgAuto = false;           // its Automatic 2x
     bool fgAutoFull = false;       // Automatic at the full rate (nothing generated, the game holds the refresh)
+    double fgAutoBelowFps = 0;     // its kick-in: 2x below this delivered fps (0 not known)
     double fgRealFps = 0;          // with it: the game's real frames the runtime took per second (0: unknown)
     std::wstring fgState;          // Cheeky's own words while not generating ("Waiting for guides")
     OsdGaze gaze = OsdGaze::Off;
