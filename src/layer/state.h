@@ -101,6 +101,11 @@ struct Experiment {
     // [experiment] framegen_presenter=1 (layer/framegen_presenter.h): adaptive fill's step-1 spike, logs only. The layer
     // owns the runtime's frame loop on a thread of its own; frame generation and turbo stay off while it runs.
     bool framegenPresenter = false;
+    // [experiment] framegen_presenter_lock (default 1): the presenter's xrBeginFrame and xrEndFrame inside the D3D11
+    // device's lock (ID3D11Multithread Enter/Leave) with the immediate context's state saved and put back around them,
+    // so the runtime's work on the game's context never lands between the game's calls or changes its state. 0: as
+    // framegen20 (a fallback should the lock stall the runtime).
+    bool framegenPresenterLock = true;
     // Cheeky's frame generation set to run ([cheeky] enabled, processing and fg, a game with it), live: turbo's guard.
     std::atomic<bool> fgSet{false};
     // VectorXR's layer is loaded (below this one, or above it): its frame generation, turbo's guard (xr_layer.cpp).

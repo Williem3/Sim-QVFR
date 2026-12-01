@@ -34,6 +34,7 @@ public:
         std::function<XrResult()> begin;                    // its xrBeginFrame
         // Its xrEndFrame for a slot at `displayTime` with frame `frame` (null: no frame yet, an empty one).
         std::function<XrResult(const std::shared_ptr<void>& frame, XrTime displayTime)> end;
+        std::function<void()> started;  // optional: first, on the presenter's thread (the layer notes its id)
     };
     struct Stats {
         uint64_t slots = 0, real = 0, fills = 0, empty = 0;  // slots ended: with a new game frame, a repeat, nothing
@@ -128,6 +129,8 @@ private:
     }
 
     void loop() {
+        if (rt_.started)
+            rt_.started();
         XrTime lastDisplay = 0;
         for (;;) {
             {

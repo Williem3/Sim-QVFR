@@ -502,12 +502,20 @@ void load_experiment() {
     experiment.framegen = GetPrivateProfileIntW(L"experiment", L"framegen", 0, ini.c_str()) != 0;
     experiment.framegenPresenter =
         experiment.cpuSettings && GetPrivateProfileIntW(L"experiment", L"framegen_presenter", 0, ini.c_str()) != 0;
+    experiment.framegenPresenterLock =
+        GetPrivateProfileIntW(L"experiment", L"framegen_presenter_lock", 1, ini.c_str()) != 0;
     if (experiment.framegenPresenter) {
         experiment.framegen = false;  // the spike owns the frame loop: no frame generation, no turbo beside it
         experiment.turbo = false;
         log_line("experiment: framegen_presenter=1: adaptive fill's spike (the layer's own thread waits, begins and ends "
                  "every display slot with the game's latest frame or the one before again; the game runs free up to the "
                  "refresh; logs only); frame generation and turbo off for the run");
+    if (experiment.framegenPresenter)
+        logf("experiment: framegen_presenter_lock=%d: the presenter's xrBeginFrame and xrEndFrame %s; the D3D11 hooks "
+             "pass other threads' calls through while it runs (counted in its log line)",
+             experiment.framegenPresenterLock ? 1 : 0,
+             experiment.framegenPresenterLock ? "inside the D3D11 device's lock, the context's state put back after them"
+                                              : "without the device's lock (as framegen20)");
     }
     if (experiment.framegen)
         framegen_configure(ini.c_str());

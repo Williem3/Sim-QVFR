@@ -1,4 +1,5 @@
 #include "context_hooks.h"
+#include "hook_threads.h"
 
 #include <windows.h>
 #include <d3d11_4.h>
@@ -20,6 +21,7 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 // d3d11.h order: IUnknown 3 + ID3D11DeviceChild 4, then ID3D11DeviceContext's own.
+static_assert(kEntries <= hook_threads::kLmu, "hook_threads.h's engine slots");
 constexpr unsigned kSlot[kEntries] = {33, 34, 12, 13, 20, 21, 39, 40, 58, 44, 45, 119, 123, 15, 57, 14, 48, 41,
                                       42, 38, 50, 53, 7, 16, 71, 124, 8, 67, 110};
 constexpr const char* kName[kEntries] = {"OMSetRenderTargets",   "OMSetRenderTargetsAndUnorderedAccessViews",
@@ -70,6 +72,10 @@ struct Detours {
     static void STDMETHODCALLTYPE fn(ID3D11DeviceContext* context, A... a) {
         using Fn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, A...);
         const Fn real = reinterpret_cast<Fn>(g.functions[E].real[N]);
+        if (hook_threads::pass_through(E)) {  // another thread's while the presenter runs (hook_threads.h)
+            real(context, a...);
+            return;
+        }
         if (depth != 0) {
             ++depth;
             real(context, a...);
@@ -317,6 +323,8 @@ struct MapDetours {
         using Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, D3D11_MAP, UINT,
                                                D3D11_MAPPED_SUBRESOURCE*);
         const Fn real = reinterpret_cast<Fn>(g.functions[kMap].real[N]);
+        if (hook_threads::pass_through(kMap))  // another thread's while the presenter runs (hook_threads.h)
+            return real(context, resource, subresource, type, flags, mapped);
         bool observed = depth == 0 && context == g.context.load(std::memory_order_relaxed);
         if (observed) {  // counted for uninstall's wait, as the other detours
             inFlight.fetch_add(1);
@@ -443,6 +451,7 @@ void hook_entry(int e) {
         ++f.count;
         return;
     }
+    hook_threads::name(e, kName[e]);
     const MH_STATUS created = MH_CreateHook(fn, detour_for(e, n), &f.real[n]);
     if (created == MH_OK && MH_EnableHook(fn) == MH_OK) {
         ++g.stats.functions;

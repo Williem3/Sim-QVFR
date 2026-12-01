@@ -22,6 +22,7 @@
 #include <d3dcompiler.h>
 #include "layer/layer.h"
 #include "layer/framegen_presenter.h"
+#include "engine/hook_threads.h"
 #include <chrono>
 #include <thread>
 #include <atomic>
@@ -651,8 +652,11 @@ int SIM_QVFR_TEST_MAIN() {
             ++begins;
             return XR_SUCCESS;
         };
+        DWORD startedOn = 0, endedOn = 0;
+        rt.started = [&] { startedOn = GetCurrentThreadId(); };
         rt.end = [&](const std::shared_ptr<void>&, XrTime t) {
             std::lock_guard g(m);
+            endedOn = GetCurrentThreadId();
             violations += begun ? 0 : 1;
             begun = false;
             ++ends;
@@ -688,6 +692,59 @@ int SIM_QVFR_TEST_MAIN() {
         check(st.real + st.fills + st.empty == st.slots && st.real > 0 && st.fills > 0,
               "presenter: every slot ended with a game frame or a fill (the game slower than the slots)");
         check(!p.running(), "presenter: stopped and joined");
+        check(startedOn != 0 && startedOn == endedOn && startedOn != GetCurrentThreadId(),
+              "presenter: its started call ran first on its own thread (the layer notes it for the hooks' gate)");
+    }
+    {  // The D3D11 hooks' thread gate (engine/hook_threads.h; the framegen20 crash): a hook's own state (here a plain,
+       // non-atomic count, as the held blend state is) written by the game's thread only while the presenter runs; with
+       // no gate (every other mode) nothing passes through, from any thread.
+        namespace ht = simqvfr::hook_threads;
+        constexpr int kSlot = ht::kLmu + 24;  // LMU's OMSetBlendState
+        ht::name(kSlot, "OMSetBlendState");
+        uint64_t tracked = 0;  // the hook's state: not thread-safe
+        std::atomic<uint64_t> passed{0};
+        const auto hook = [&] {
+            if (ht::pass_through(kSlot))
+                passed.fetch_add(1);
+            else
+                ++tracked;
+        };
+        bool ungated = true;
+        std::thread([&] { ungated = !ht::pass_through(kSlot); }).join();
+        check(ungated && !ht::gated(), "hooks' gate: off by default, another thread's calls tracked as before");
+
+        ht::open(GetCurrentThreadId());
+        constexpr int kCalls = 200000;
+        std::thread presenterThread([&] {
+            ht::set_presenter(GetCurrentThreadId());
+            for (int i = 0; i < kCalls; ++i)
+                hook();
+            const ht::Ours ours;  // the layer's own state guard: passed through, not counted
+            for (int i = 0; i < 100; ++i)
+                hook();
+        });
+        std::thread otherThread([&] {
+            for (int i = 0; i < 1000; ++i)
+                hook();
+        });
+        for (int i = 0; i < kCalls; ++i)
+            hook();
+        presenterThread.join();
+        otherThread.join();
+        std::string methods;
+        uint64_t fromPresenter = 0, fromOthers = 0;
+        ht::take(methods, fromPresenter, fromOthers);
+        std::printf("     hooks' gate: %llu tracked, %llu passed (%s)\n", static_cast<unsigned long long>(tracked),
+                    static_cast<unsigned long long>(passed.load()), methods.c_str());
+        check(tracked == kCalls && passed == kCalls + 100 + 1000,
+              "hooks' gate: the game's calls tracked, every other thread's passed through");
+        check(fromPresenter == kCalls && fromOthers == 1000 && methods == "OMSetBlendState 200000/1000",
+              "hooks' gate: counted per method, the presenter's apart, the layer's own not at all");
+        ht::close();
+        ht::set_presenter(0);
+        ungated = true;
+        std::thread([&] { ungated = !ht::pass_through(kSlot); }).join();
+        check(ungated && !ht::gated(), "hooks' gate: closed with the presenter, every thread tracked again");
     }
     {  // The glitch capture's slots: 4 s for 2990x2401 eyes; fewer for 5192x4168 (the 200 MB budget); never under 8.
         check(warp_snap_slots(2990, 2401) == 144, "the glitch capture: 144 slots at 2990x2401 eyes");

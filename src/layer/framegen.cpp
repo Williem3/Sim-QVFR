@@ -24,6 +24,8 @@
 #include <wrl/client.h>
 
 #include "engine/context_hooks.h"
+#include "engine/d3d11_state_guard.h"
+#include "engine/hook_threads.h"
 #include "probe/d3d11_capture.h"
 #include "engine/d3d11_state.h"
 #include "engine/dlss_views.h"
@@ -1763,6 +1765,34 @@ FramegenPresenter presenter{fg_qpc_ns};
 XrSession presenterSession = XR_NULL_HANDLE;
 int64_t presenterLogNs = 0;
 bool presenterCopyLogged = false;
+int presenterThreadChanges = 0;  // the game's xrEndFrame seen on another thread than before (logged, the first few)
+// framegen_presenter_lock: the device's lock and the context whose state is put back (null: no lock).
+Microsoft::WRL::ComPtr<ID3D11Multithread> presenterMt;
+Microsoft::WRL::ComPtr<ID3D11DeviceContext> presenterContext;
+
+// The runtime's xrBeginFrame or xrEndFrame from the presenter's thread (framegen_presenter_lock): inside the device's
+// lock, so none of the game's calls lands between the runtime's on its immediate context, with the context's state read
+// before and put back after (the runtime's and API layers' binds never reach the game's draws). The state guard's own
+// calls aren't counted as the runtime's (hook_threads::Ours).
+template <class Call>
+XrResult presenter_locked(Call&& call) {
+    if (!presenterMt)
+        return call();
+    presenterMt->Enter();
+    XrResult r;
+    {
+        std::optional<StateGuard> guard;
+        {
+            const hook_threads::Ours ours;
+            guard.emplace(presenterContext.Get());
+        }
+        r = call();
+        const hook_threads::Ours ours;
+        guard.reset();
+    }
+    presenterMt->Leave();
+    return r;
+}
 
 void presenter_log(bool force) {
     const int64_t now = fg_qpc_ns();
@@ -1787,6 +1817,15 @@ void presenter_log(bool force) {
          static_cast<unsigned long long>(s.lateReady), avg(s.lateReadyNs, s.lateReady),
          static_cast<unsigned long long>(s.waitErrors), static_cast<unsigned long long>(s.beginErrors),
          static_cast<unsigned long long>(s.endErrors), s.lastError);
+    // The D3D11 hooks' calls from threads other than the game's (engine/hook_threads.h): passed through untracked.
+    std::string methods;
+    uint64_t fromPresenter = 0, fromOthers = 0;
+    hook_threads::take(methods, fromPresenter, fromOthers);
+    logf("framegen presenter: the D3D11 hooks passed through %llu calls from the presenter's thread (the runtime and the "
+         "API layers below ours) and %llu from other threads%s (method presenter/other: %s); the game's thread %lu",
+         static_cast<unsigned long long>(fromPresenter), static_cast<unsigned long long>(fromOthers),
+         fromOthers ? (" (the first: thread " + std::to_string(hook_threads::state.firstOther.load()) + ")").c_str() : "",
+         methods.empty() ? "none" : methods.c_str(), static_cast<unsigned long>(hook_threads::state.game.load()));
 }
 
 // The device's immediate context made safe to share with the runtime's xrEndFrame on the presenter's thread.
@@ -1805,6 +1844,10 @@ void presenter_protect_device() {
     mt->SetMultithreadProtected(TRUE);
     logf("framegen presenter: the D3D11 immediate context made thread-safe (ID3D11Multithread; it was %s)",
          was ? "already" : "not");
+    if (experiment.framegenPresenterLock) {
+        presenterMt = mt;
+        presenterContext = context;
+    }
 }
 
 bool framegen_presenter_wait(XrSession session, XrFrameState* state, XrResult& result) {
@@ -1813,30 +1856,39 @@ bool framegen_presenter_wait(XrSession session, XrFrameState* state, XrResult& r
     if (!presenter.running()) {
         presenter_protect_device();
         presenterSession = session;
+        // The hooks' gate (engine/hook_threads.h): this thread's calls (the game's xrWaitFrame: its frame thread) tracked,
+        // every other thread's passed through while the presenter runs. Moved to the game's xrEndFrame thread if it
+        // differs (framegen_presenter_end).
+        hook_threads::open(GetCurrentThreadId());
         FramegenPresenter::Runtime rt;
+        rt.started = [] { hook_threads::set_presenter(GetCurrentThreadId()); };
         rt.wait = [session](XrFrameState& s) {
             XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO};
             return next.WaitFrame(session, &wi, &s);
         };
         rt.begin = [session] {
             XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};
-            return next.BeginFrame(session, &bi);
+            return presenter_locked([&] { return next.BeginFrame(session, &bi); });
         };
         rt.end = [session](const std::shared_ptr<void>& frame, XrTime displayTime) {
             if (!frame) {
                 XrFrameEndInfo e{XR_TYPE_FRAME_END_INFO};
                 e.displayTime = displayTime;
                 e.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-                return next.EndFrame(session, &e);
+                return presenter_locked([&] { return next.EndFrame(session, &e); });
             }
             const auto* p = static_cast<const PresentedFrame*>(frame.get());
             XrFrameEndInfo e = p->info;
             e.displayTime = displayTime;
-            return next.EndFrame(session, &e);
+            return presenter_locked([&] { return next.EndFrame(session, &e); });
         };
         presenter.start(std::move(rt));
         presenterLogNs = fg_qpc_ns();
-        log_line("framegen presenter: started (the runtime's frame loop on the layer's thread)");
+        logf("framegen presenter: started (the runtime's frame loop on the layer's thread; the game's frame thread %lu, "
+             "%s)",
+             GetCurrentThreadId(),
+             presenterMt ? "its xrBeginFrame and xrEndFrame inside the D3D11 device's lock"
+                         : "without the D3D11 device's lock");
     }
     for (int tries = 0; tries < 10; ++tries)
         if (presenter.game_wait(*state)) {
@@ -1853,6 +1905,13 @@ bool framegen_presenter_begin() { return experiment.framegenPresenter && present
 bool framegen_presenter_end(XrSession session, const XrFrameEndInfo* info, XrResult& result) {
     if (!experiment.framegenPresenter || !presenter.running() || session != presenterSession || !info)
         return false;
+    if (const uint32_t me = GetCurrentThreadId(); me != hook_threads::state.game.load()) {
+        if (presenterThreadChanges++ < 5)
+            logf("framegen presenter: the game's xrEndFrame on thread %lu (its frame thread was %lu): the hooks track "
+                 "that thread now", static_cast<unsigned long>(me),
+                 static_cast<unsigned long>(hook_threads::state.game.load()));
+        hook_threads::open(me);
+    }
     auto frame = std::make_shared<PresentedFrame>();
     if (!presented_copy(info, *frame) && !presenterCopyLogged) {
         presenterCopyLogged = true;
@@ -1868,7 +1927,11 @@ void framegen_presenter_stop() {
     if (!presenter.running())
         return;
     presenter.stop();
+    hook_threads::close();  // after the presenter's last runtime call: every thread tracked as before
+    hook_threads::set_presenter(0);
     presenter_log(true);
+    presenterMt.Reset();
+    presenterContext.Reset();
     presenterSession = XR_NULL_HANDLE;
     log_line("framegen presenter: stopped");
 }
