@@ -159,8 +159,25 @@ int SIM_QVFR_TEST_MAIN() {
         check(find(checks, "opencomposite") && find(checks, "opencomposite")->tone == CheckTone::Ok &&
                   worst_tone(checks) == CheckTone::Ok,
               "preflight: ACC with OpenComposite: all clear");
-        simqvfr::games::set_launcher_game(ace::kGame);
         in.openComposite = OpenComposite::Unknown;
+        // A game started through another program beside its exe (a mod's launchExe: AMS2.exe starts AMS2AVX.exe).
+        {
+            simqvfr::games::GameInfo stub = ace::kGame;
+            stub.launchExe = L"Starter.exe";
+            simqvfr::games::set_launcher_game(stub);
+            check(!find(preflight_checks(in), "launch_exe"), "preflight: the starting program beside the exe says nothing");
+            in.launchExeFound = false;
+            checks = preflight_checks(in);
+            const Check* le = find(checks, "launch_exe");
+            check(le && le->tone == CheckTone::Bad && le->fix == CheckFix::ChooseGameFolder &&
+                      le->title.find(L"Starter.exe") != std::wstring::npos &&
+                      le->detail.find(L"AssettoCorsaEVO.exe") != std::wstring::npos,
+                  "preflight: the starting program missing: both files named, Choose folder");
+            simqvfr::games::set_launcher_game(ace::kGame);
+            check(!find(preflight_checks(in), "launch_exe"), "preflight: a game with no launchExe never checks one");
+            in.launchExeFound = true;
+        }
+        simqvfr::games::set_launcher_game(ace::kGame);
         write_file((folder / "valve_openvr.dll").wstring(), std::string("MZ...OpenVR Loader DLL...Valve"));
         write_file((folder / "oc_openvr.dll").wstring(), std::string("MZ...OpenComposite...runtime"));
         check(open_composite((folder / "valve_openvr.dll").wstring()) == OpenComposite::Valve &&

@@ -440,6 +440,12 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
     if (viaAntiCheat && !fs::exists(bootstrapper, ec))
         return fail(std::wstring(info.antiCheatStart) + L" not found next to " + exe.wstring() +
                     L" (Run with anti-cheat is on): verify the game's files in Steam");
+    // A game whose own start is another program beside its exe (GameInfo::launchExe, a mod's mod.json): that program
+    // is started, and the exe it starts is followed. Through the anti-cheat, the bootstrapper stays the start.
+    const fs::path launchProgram = info.launchExe && !viaAntiCheat ? exe.parent_path() / info.launchExe : fs::path();
+    if (!launchProgram.empty() && !fs::exists(launchProgram, ec))
+        return fail(std::wstring(info.launchExe) + L" not found next to " + exe.wstring() +
+                    L": verify the game's files in Steam");
 
     const std::wstring mode = ini_string(settings.wstring(), L"experiment", L"mode");
     const std::vector<std::wstring> environment = current_environment();
@@ -546,6 +552,8 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
 
     say(L"Sim-QVFR launcher " + widen(SIM_QVFR_VERSION) + std::wstring(dryRun ? L" (dry run)" : L""));
     say(L"  game:      " + exe.wstring());
+    if (!launchProgram.empty())
+        say(L"  start:     " + launchProgram.wstring() + L" (it starts " + std::wstring(info.exeName) + L")");
     say(L"  args:      " + std::wstring(info.launchArgs));
     if (viaAntiCheat)
         say(L"  anti-cheat: ON, started through " + bootstrapper.filename().wstring() +
@@ -642,7 +650,7 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
     }
     std::wstring block = environment_block(environment, launchVariables);
     // The game's OpenXR start; through the anti-cheat, the bootstrapper passes the arguments on.
-    const fs::path startExe = viaAntiCheat ? bootstrapper : exe;
+    const fs::path startExe = viaAntiCheat ? bootstrapper : !launchProgram.empty() ? launchProgram : exe;
     std::wstring command = L"\"" + startExe.wstring() + L"\" " + info.launchArgs;
     PROCESS_INFORMATION pi{};
     const std::wstring workingFolder = exe.parent_path().wstring();
@@ -693,6 +701,24 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
             pi.dwProcessId = protectedGame.dwProcessId;
         }
     }
+    if (!launchProgram.empty()) {
+        // The program it started is the game: followed from here on, as through the bootstrapper above (the program
+        // may exit once the game runs, and the registrations must outlive it).
+        const PROCESS_INFORMATION game = started_by_bootstrapper(pi.hProcess, info.exeName, 90);
+        if (!game.dwProcessId) {
+            followGame = false;
+            say(L"  start:     " + std::wstring(info.exeName) + L" did not start within 90 s of " +
+                launchProgram.filename().wstring());
+        } else {
+            say(L"  start:     " + std::wstring(info.exeName) + L" started (pid " + std::to_wstring(game.dwProcessId) + L")" +
+                (game.hProcess ? L"" : L"; its handle refused, so its exit won't be seen here"));
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            pi = {};
+            pi.hProcess = game.hProcess;
+            pi.dwProcessId = game.dwProcessId;
+        }
+    }
     if (registered && followGame && pi.hProcess) {
         ledger_game_started(ledger, process_stamp(pi.hProcess));
         say(start_unregister_helper(pi.hProcess, ledger)
@@ -701,7 +727,9 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
     } else if (registered) {
         // No game handle to wait on: left for the next elevated start's sweep (sweep_ledgers), once this launcher
         // has closed.
-        const std::wstring why = !followGame ? L"the game was not seen starting through the anti-cheat"
+        const std::wstring why = !followGame ? (launchProgram.empty() ? std::wstring(L"the game was not seen starting through the anti-cheat")
+                                                                      : L"the game was not seen starting from " +
+                                                                            launchProgram.filename().wstring())
                                              : L"the game's handle was refused";
         const std::wstring note = L"left registered (" + why + L"): the next start as administrator takes them out (" +
                                   ledger + L")";
@@ -833,6 +861,10 @@ PreflightInput launcher_preflight(const std::wstring& exe, BuildState build) {
     PreflightInput in;
     in.gameExe = exe;
     in.build = build;
+    if (const wchar_t* start = games::launcher_game().launchExe; start && !exe.empty()) {
+        std::error_code ec;
+        in.launchExeFound = fs::is_regular_file(fs::path(exe).parent_path() / start, ec);
+    }
     const std::wstring mode = ini_string(ini, L"experiment", L"mode");
     const simqvfr::IniRenderMode iniMode = simqvfr::parse_render_mode(mode.c_str());
     // views4, the research modes, and the removed Two-Loop (the layer runs an ini still set to it as QVFR).

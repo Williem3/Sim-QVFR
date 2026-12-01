@@ -1189,12 +1189,13 @@ void mod_adds_a_game() {
     const std::string manifest = R"({"id":"newgame","dll":"sim-qvfr-newgame.dll","source":"https://github.com/someone/demo","license":"MIT","games":[
         {"id":"spacesim","name":"Space Sim","short":"SPC","exe":"SpaceSim.exe","steamFolder":"Space Sim","steamAppId":"123456",
          "launchArgs":"-openxr","features":{"liveResolution":true,"helmet":true,"carLighting":true},"image":"separateViews",
-         "antiCheat":["EasyAntiCheat.exe"],"antiCheatStart":"start_protected_game.exe","accent":"#12ab34","icon":"space.png"},
+         "antiCheat":["EasyAntiCheat.exe"],"antiCheatStart":"start_protected_game.exe","accent":"#12ab34","icon":"space.png",
+         "launchExe":"SpaceStart.exe"},
         {"id":"ats"},
         {"id":"lmu2","exe":"Le Mans Ultimate.exe"},
         {"id":"evil","exe":"..\\x.exe"},
         {"id":"eac","exe":"EasyAntiCheat_EOS.exe"},
-        {"id":"selfstart","exe":"Self.exe","antiCheat":["EasyAntiCheat.exe"],"antiCheatStart":"self.EXE"},
+        {"id":"selfstart","exe":"Self.exe","antiCheat":["EasyAntiCheat.exe"],"antiCheatStart":"self.EXE","launchExe":"SELF.exe"},
         {"id":"farm","exe":"Farm.exe","steamFolder":"C:\\Windows","steamAppId":"12ab","accent":"green","icon":"..\\x.png",
          "antiCheatStart":"start_protected_game.exe"}]})";
     HANDLE f = CreateFileW((folder + L"\\mod.json").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
@@ -1236,6 +1237,10 @@ void mod_adds_a_game() {
     const games::ModGame* fm = games::mod_game(farm);
     check(fm && !fm->hasAccent && fm->icon.empty(), "an accent that isn't #rrggbb, an icon outside the mod's folder: dropped");
     check(farm && !farm->antiCheatStart, "a bootstrapper without anti-cheat processes to watch is dropped");
+    check(g && g->launchExe && std::wcscmp(g->launchExe, L"SpaceStart.exe") == 0,
+          "launchExe: the program the launcher starts in the exe's place");
+    check(self && !self->launchExe && farm && !farm->launchExe && !::ats::kGame.launchExe,
+          "launchExe: none, or the exe itself, starts the exe");
 
     DeleteFileW((folder + L"\\mod.json").c_str());
     DeleteFileW((folder + L"\\space.png").c_str());

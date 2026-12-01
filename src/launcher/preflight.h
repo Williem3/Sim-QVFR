@@ -16,6 +16,7 @@
 //   frame generation or VectorXR's layer in the launch: a note that it stays off.
 // - Eye tracked foveation without eye tracking at the last launch.
 // - A game that reaches OpenXR through OpenComposite (ACC): OpenComposite's openvr_api.dll in its folder.
+// - A game the launcher starts through another program (GameInfo::launchExe): that program beside the exe.
 // - With Cheeky on: the game's DLSS (GameInfo::dlssDll) new enough for Cheeky's own DLSS passes (the 310 series;
 //   ACC ships 2.2.15, with which Cheeky's periphery pass can't be made and the game's own DLSS is kept).
 #pragma once
@@ -56,6 +57,9 @@ enum class LaunchMode { Off, Qvfr };
 
 struct PreflightInput {
     std::wstring gameExe;  // empty: not found
+    // GameInfo::launchExe (the program the launcher starts in the exe's place) found beside gameExe; false: it isn't
+    // there, and the launch would refuse.
+    bool launchExeFound = true;
     BuildState build = BuildState::Unknown;
     LaunchMode mode = LaunchMode::Qvfr;
     bool steamRunning = true, gameRunning = false;

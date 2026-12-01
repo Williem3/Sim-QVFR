@@ -123,6 +123,11 @@
             "pattern": "^[^\\\\/:*?\"<>|]{1,60}\\.[eE][xX][eE]$",
             "description": "The process the core recognises: a file name only."
           },
+          "launchExe": {
+            "type": "string",
+            "pattern": "^[^\\\\/:*?\"<>|]{1,60}\\.[eE][xX][eE]$",
+            "description": "Optional: the file the launcher starts, in exeFolder, when it isn't exe: a game whose Steam entry starts a small program that then starts the process the core recognises (Automobilista 2: AMS2.exe starts AMS2AVX.exe). The launcher starts it, follows exe's process from there, and its launch checks want both files. Never exe itself or an anti-cheat's process."
+          },
           "steamFolder": {
             "type": "string",
             "maxLength": 120,

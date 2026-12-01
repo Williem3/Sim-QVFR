@@ -198,6 +198,16 @@ std::vector<Check> preflight_checks(const PreflightInput& in) {
         }
     }
 
+    // The program that starts the game (GameInfo::launchExe), beside the exe the layer recognises: both are needed.
+    if (!in.gameExe.empty() && game.launchExe && !in.launchExeFound) {
+        Check& c = add("launch_exe", CheckTone::Bad, trf(L"{file} isn’t in the game’s folder", {{L"file", game.launchExe}}),
+                       trf(L"{game} starts through {file}, which starts {exe}. Verify the game’s files in Steam, or "
+                           L"choose the folder that holds both.",
+                           {{L"game", shortName}, {L"file", game.launchExe}, {L"exe", exe}}));
+        c.fix = CheckFix::ChooseGameFolder;
+        c.fixLabel = tr(L"Choose folder…");
+    }
+
     // Steam and the game: the launch refuses without the one or with the other.
     if (in.steamRunning) {
         add("steam", CheckTone::Ok, tr(L"Steam is running"), trf(L"{game} needs it to start.", {{L"game", shortName}}));

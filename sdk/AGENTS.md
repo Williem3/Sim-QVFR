@@ -399,6 +399,11 @@ the wrong size.
 
 `host->view_rect(view, width, height)` gives each view's pixel rect for whichever you chose.
 
+**`launchExe`** (optional) is the file the launcher starts, in `exeFolder`, when it isn't your `exe`: a game whose
+Steam entry starts a small program that starts the real process (Automobilista 2's `AMS2.exe` starts `AMS2AVX.exe`).
+`exe` stays the process the core recognises and loads your mod in; the launcher starts `launchExe` with your
+`launchArgs`, follows `exe`'s process from there, and its launch checks want both files in the game's folder.
+
 **`antiCheat`** lists up to 4 of the game's anti-cheat process names (`"EasyAntiCheat_EOS.exe"`): while one runs,
 Sim-QVFR stays off in that launch and only logs, unless the game was started through its anti-cheat.
 **`antiCheatStart`** (with `antiCheat`) names the anti-cheat's bootstrapper beside the exe

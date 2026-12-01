@@ -46,6 +46,7 @@ struct OwnedGame {
     std::string id;
     std::wstring name, shortName, exe, steamFolder, exeFolder, steamAppId, launchArgs;
     std::wstring antiCheatStart;  // the anti-cheat's bootstrapper beside the exe (mod.json antiCheatStart); empty: none
+    std::wstring launchExe;       // the file the launcher starts beside the exe (mod.json launchExe); empty: the exe
     std::vector<std::wstring> antiCheat;
     std::vector<const wchar_t*> antiCheatList;  // null-terminated, into antiCheat
     GameInfo info{};
@@ -233,6 +234,11 @@ int add_games_of(const std::filesystem::path& modFolder) {
             !o.antiCheat.empty() && exe_ok(start) && _wcsicmp(start.c_str(), exe.c_str()) != 0)
             o.antiCheatStart = start;  // (never the game's own exe: that would be a launch with no anti-cheat)
         o.antiCheatList.push_back(nullptr);
+        // The program the launcher starts in the exe's place (a file name beside it), which starts the exe in turn:
+        // never the exe itself (nothing to say), nor an anti-cheat's process.
+        if (const std::wstring start = clean(g.string_at("launchExe"), 64);
+            exe_ok(start) && _wcsicmp(start.c_str(), exe.c_str()) != 0 && !anticheat_exe(start.c_str()))
+            o.launchExe = start;
         o.info.id = o.id.c_str();
         o.info.name = o.name.c_str();
         o.info.shortName = o.shortName.c_str();
@@ -248,6 +254,7 @@ int add_games_of(const std::filesystem::path& modFolder) {
         o.info.buildCount = 0;
         o.info.antiCheat = o.antiCheat.empty() ? nullptr : o.antiCheatList.data();
         o.info.antiCheatStart = o.antiCheatStart.empty() ? nullptr : o.antiCheatStart.c_str();
+        o.info.launchExe = o.launchExe.empty() ? nullptr : o.launchExe.c_str();
         o.info.anyBuild = true;  // the mod knows which builds it runs on, not Sim-QVFR
         o.info.qvfrImage = image_of(g.string_at("image"));
         o.mod.modId = folderName;
