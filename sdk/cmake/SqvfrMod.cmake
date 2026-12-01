@@ -70,7 +70,7 @@ function(sqvfr_add_mod name)
   file(READ "${MOD_MANIFEST}" manifest)
   string(JSON manifest_type ERROR_VARIABLE json_error TYPE "${manifest}")
   if(json_error OR NOT manifest_type STREQUAL "OBJECT")
-    message(FATAL_ERROR "sqvfr_add_mod(${name}): ${MOD_MANIFEST} isn't a JSON object (saved as UTF-8 without a BOM?): "
+    message(FATAL_ERROR "sqvfr_add_mod(${name}): ${MOD_MANIFEST} isn't a JSON object (check its commas and quotes): "
                         "${json_error}")
   endif()
   foreach(key id version dll)
