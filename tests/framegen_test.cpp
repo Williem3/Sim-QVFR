@@ -511,6 +511,13 @@ int SIM_QVFR_TEST_MAIN() {
         check(compiles(simqvfr::kFramegenVectorsShader, sizeof(simqvfr::kFramegenVectorsShader) - 1, "ps", "ps_5_0"),
               "frame generation's vectors' shader compiles");
     }
+    {  // The glitch capture's slots: 4 s for 2990x2401 eyes; fewer for 5192x4168 (the 200 MB budget); never under 8.
+        check(warp_snap_slots(2990, 2401) == 144, "the glitch capture: 144 slots at 2990x2401 eyes");
+        const unsigned big = warp_snap_slots(5192, 4168);
+        const uint64_t bytes = uint64_t(big) * 2 * 2 * ((5192 + 15) / 16) * ((4168 + 15) / 16) * 4;
+        check(big >= 8 && big <= 144 && bytes <= (200ull << 20), "the glitch capture: within 200 MB at 5192x4168 eyes");
+        check(warp_snap_slots(100000, 100000) == 8, "the glitch capture: at least 8 slots");
+    }
     {  // The push's fraction from the game's own frame starts: half at its steady rate, held to 0.35-0.65 (a refresh past N
        // after two real frames a refresh apart by display is still the game's step of two refreshes: a half).
         check(close_to(warp_fraction_game(13'888'889, 27'777'778), 0.5, 1e-4), "the game's step: half at half rate");

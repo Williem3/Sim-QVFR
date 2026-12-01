@@ -49,9 +49,10 @@ struct FramegenWarpSettings {
     // Late-frame cover (FramegenPacer::cover): a refresh-late real frame's next slot generated from it too, pushed by
     // its time past the frame over the game's step, held to kWarpCoverFractionMin-Max. framegen_cover=0: off.
     bool cover = true;
-    // The glitch capture (framegen_capture=1, a diagnostic): each slot's generated eyes and frame N's at an eighth of
-    // their size, and the focus box's middle at half, kept for kSnapSlots slots; written as PNGs around the slot that
-    // changed the image most when the frame capture hotkey is pressed.
+    // The glitch capture (framegen_capture=1, a diagnostic): each slot's generated eyes and frame N's at a sixteenth of
+    // their size, kept for as many slots as kSnapBudgetBytes holds (up to kSnapSlotsMax); written as PNGs around the slot
+    // that changed the image most when the frame capture hotkey is pressed. (framegen15's eighth plus the focus box's
+    // middle took 1.5 GB at 5192x4168 eyes: over the VRAM budget.)
     bool capture = false;
     // Automatic 2x (to come): frame generation only while the game can't hold the full rate. The pacing asks
     // `automatic` through framegen_wanted_now; Fixed is always on.
@@ -61,6 +62,17 @@ struct FramegenWarpSettings {
 inline constexpr float kWarpFraction = 0.5f;  // half a game frame: the generated frame between N and N+1
 
 inline constexpr float kWarpGameFractionMin = 0.35f, kWarpGameFractionMax = 0.65f;
+
+// The glitch capture (FramegenWarpSettings::capture): slots kept for eyes of outW x outH, each slot two images of both
+// eyes at a sixteenth of their size each way (4 bytes a texel): as many as kWarpSnapBudgetBytes holds, 8 to
+// kWarpSnapSlotsMax (4 s at 36 slots a second).
+inline constexpr uint64_t kWarpSnapBudgetBytes = 200ull << 20;
+inline constexpr unsigned kWarpSnapSlotsMax = 144;
+inline unsigned warp_snap_slots(unsigned outW, unsigned outH) {
+    const uint64_t sw = std::max(1u, (outW + 15) / 16), sh = std::max(1u, (outH + 15) / 16);
+    const uint64_t perSlot = 2 * (2 * sw * sh * 4);
+    return static_cast<unsigned>(std::clamp<uint64_t>(kWarpSnapBudgetBytes / perSlot, 8, kWarpSnapSlotsMax));
+}
 inline constexpr float kWarpCoverFractionMin = 0.5f, kWarpCoverFractionMax = 1.0f;
 
 // A late-frame cover's fraction: the slot's time past real frame N over the game's step, held to [0.5, 1]; 0.75 without
@@ -639,7 +651,11 @@ float4 ps(float4 pos : SV_Position) : SV_Target0 {
     float2 qd = pos.xy - dst.xy;
     if (((int(qd.x) | int(qd.y)) & 3) == 0) {
         float2 q0 = qd * size.xy / dsz.xy;
-        if (abs(luma(c) - luma(read(q0))) > 0.2) {
+        // The image's sums (a checksum of the counted pixels): what went out (32) and frame N where it stood (36).
+        float n = luma(read(q0));
+        counts.InterlockedAdd(32, uint(saturate(luma(c)) * 255));
+        counts.InterlockedAdd(36, uint(saturate(n) * 255));
+        if (abs(luma(c) - n) > 0.2) {
             float2 fuv;
             counts.InterlockedAdd(focus_weight(tangents(q0), fuv) >= 0.5 ? 28 : 24, 1);
         }

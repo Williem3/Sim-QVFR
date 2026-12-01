@@ -991,6 +991,14 @@ ID3D11Texture2D* v4d3d11_framegen_acquire(XrSwapchain chain) {
     return v4d3d11.outImages[index];
 }
 
+int v4d3d11_out_index(ID3D11Texture2D* image) {
+    std::lock_guard guard(v4d3d11.mutex);
+    for (size_t i = 0; i < v4d3d11.outImages.size(); ++i)
+        if (v4d3d11.outImages[i] == image)
+            return static_cast<int>(i);
+    return -1;
+}
+
 void v4d3d11_framegen_release(XrSwapchain chain) {
     std::lock_guard guard(v4d3d11.mutex);
     if (chain != v4d3d11.outChain)
