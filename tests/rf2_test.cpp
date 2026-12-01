@@ -1,6 +1,6 @@
 // Offline checks of rFactor 2's QVFR pieces that need no game or GPU: the two-view atlas rule (quad/two_view_atlas.h) on
 // any eye size, the views' layout and per-draw viewports (games/rf2/render_backend.h, draw_backend.h), the focus box's
-// mapping, the GPU regulator (games/rf2/regulator.h) with its GPU-busy rule, and the eye-pass rule (pass_state.h).
+// mapping, the GPU regulator (quad/gpu_regulator.h) with its GPU-busy rule, and the eye-pass rule (pass_state.h).
 #include <cmath>
 #include <cstdio>
 
