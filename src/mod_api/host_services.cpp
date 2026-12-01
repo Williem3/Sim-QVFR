@@ -643,8 +643,8 @@ const void* host_extension(const SqvfrHost* host, const char* name, uint32_t ver
         if (e.firstPartyOnly && !first_party_host(host)) {
             log_once(host, name,
                      std::strcmp(name, SQVFR_EXT_GAME_CODE) == 0
-                         ? "refused: only Sim-QVFR's own mods have it (a community mod works at the API level and never "
-                           "patches or hooks a game's code)"
+                         ? "refused: sqvfr.game_code is Sim-QVFR's own mods' alone (a community mod patches game code "
+                           "with its own code and declares patchesGameCode in its mod.json)"
                          : "refused: only Sim-QVFR's own mods have it (an internal of Sim-QVFR's, no promise to "
                            "community mods)");
             return nullptr;
