@@ -51,6 +51,7 @@
 #include "launcher_version.h"
 #include "leftovers.h"
 #include "log_retention.h"
+#include "mod_catalog.h"
 #include "preflight.h"
 #include "report.h"
 #include "safe_mode.h"
@@ -445,6 +446,31 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
     const fs::path ini = here / L"sim-qvfr.ini";
     if (!fs::exists(ini, ec))
         return fail(L"sim-qvfr.ini not found next to the launcher (" + ini.wstring() + L")");
+    // A mod's settings import (mod.json "importIni"; mod_catalog.h import_mod_ini): once, before the first launch of a
+    // game the mod covers, the player's values from the standalone mod's own ini into [mod_<id>] (that file only read).
+    // Before the launch's settings are made, so this launch has them. A dry run only says it is due.
+    std::vector<std::wstring> importLines;
+    {
+        const games::GameInfo& game = games::launcher_game();
+        const std::wstring gameId = games::wide_id(game);
+        const fs::path mods = _wcsicmp(layerFolder.filename().c_str(), L"layer") == 0 ? layerFolder.parent_path() / L"mods"
+                                                                                      : layerFolder / L"mods";
+        std::vector<ModEntry> entries = scan_mods(mods.wstring());
+        for (ModEntry& m : scan_mods(simqvfr::mod_api::developer_folder(ini.wstring())))
+            entries.push_back(std::move(m));
+        const std::wstring folder = game_folder(ini.wstring(), game);
+        for (const ModEntry& m : entries) {
+            if (!m.error.empty() || !mod_import_due(ini.wstring(), m) ||
+                std::none_of(m.games.begin(), m.games.end(), [&](const std::wstring& g) { return _wcsicmp(g.c_str(), gameId.c_str()) == 0; }))
+                continue;
+            if (dryRun) {
+                importLines.push_back(L"import: " + m.id + L": its settings from " + m.importPath + L" (a real launch would import them)");
+                continue;
+            }
+            for (const std::wstring& line : import_mod_ini(ini.wstring(), m, folder))
+                importLines.push_back(line);
+        }
+    }
     // -<game id> (wWinMain): that game's own settings for this launch, the ini left as it is (settings.h
     // launch_game_settings). `settings` is what this launch reads; `ini` stays the launcher's (its own keys written back,
     // and the layer's SIM_QVFR_SETTINGS, where the headset menu files the game's settings).
@@ -594,6 +620,8 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
     if (viaAntiCheat)
         say(L"  anti-cheat: ON, started through " + bootstrapper.filename().wstring() +
             L" ([launcher] anticheat=1): Sim-QVFR runs with the anti-cheat, at the user's risk");
+    for (const std::wstring& line : importLines)
+        say(L"  " + line);
     say(L"  layer:     " + library.wstring());
     if (viaAntiCheat)
         say(L"  signature: " + signature_line(signature) +

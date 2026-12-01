@@ -1435,6 +1435,93 @@ void mod_catalog_checks() {
     fs::remove_all(dir, ec);
 }
 
+// A standalone mod's own ini imported into [mod_<id>] once (mod.json "importIni"; mod_catalog.h import_mod_ini): each
+// value converted to its setting's type, the ones it can't take skipped and said, the standalone ini never written.
+void mod_import_checks() {
+    const fs::path dir = fs::temp_directory_path() / L"sim-qvfr-mod-import-test";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / L"game" / L"x64" / L"qvfr");
+    ModEntry m;
+    std::wstring error;
+    check(parse_mod_manifest(R"({"id":"ams2","dll":"ams2.dll","source":"https://github.com/someone/ams2","license":"MIT",
+                                "games":[{"id":"ams2"}],
+                                "importIni":{"path":"x64\\qvfr\\qvfr.ini","map":{
+                                  "quad.eye_tracking":"gaze","quad.mode":"mode","quad.periphery":"periphery",
+                                  "quad.focus":"focus","quad.count":"count","quad.missing":"gaze2","quad.note":"about",
+                                  "quad.bad_toggle":"gaze3","quad.bad_mode":"mode2","dlss.v1.sharp":"sharp"}}})",
+                             m, error) &&
+              m.importPath == L"x64\\qvfr\\qvfr.ini" && m.importMap.size() == 10 && m.importProblem.empty(),
+          "import: importIni read (path, and 10 entries)");
+    // A bad block is left out (the mod still reads), and said.
+    for (const char* bad : {R"("importIni":{"path":"C:\\x.ini","map":{"a.b":"c"}})", R"("importIni":{"path":"..\\x.ini","map":{"a.b":"c"}})",
+                            R"("importIni":{"path":"x.ini","map":{}})", R"("importIni":{"path":"x.ini","map":{"nodot":"c"}})",
+                            R"("importIni":{"path":"x.ini","map":{"a.b":"Not A Key"}})", R"("importIni":"x.ini")"}) {
+        ModEntry b;
+        check(parse_mod_manifest(std::string(R"({"id":"ams2","dll":"ams2.dll","source":"https://github.com/someone/ams2","license":"MIT",)") +
+                                     bad + "}",
+                                 b, error) &&
+                  b.importPath.empty() && b.importMap.empty() && !b.importProblem.empty(),
+              "import: a bad importIni is left out and said; the mod still reads");
+    }
+    check(parse_mod_settings(R"({"settings":[
+            {"key":"gaze","type":"toggle"},{"key":"gaze2","type":"toggle"},{"key":"gaze3","type":"toggle","default":true},
+            {"key":"mode","type":"choice","default":"fixed","options":[{"value":"fixed","label":"Fixed"},{"value":"eye","label":"Eye tracked"}]},
+            {"key":"mode2","type":"choice","options":[{"value":"a"},{"value":"b"}]},
+            {"key":"periphery","type":"slider","min":10,"max":100,"step":5,"default":50,"unit":"%"},
+            {"key":"focus","type":"slider","min":10,"max":100,"step":5,"default":50},
+            {"key":"count","type":"number","min":1,"max":8,"integer":true,"default":2},
+            {"key":"sharp","type":"number","min":0,"max":1,"step":0.01,"default":0.5},
+            {"key":"about","type":"text","label":"About","text":"x"}]})",
+                             m.settings, error),
+          "import: the mod's settings.json");
+    const std::wstring standalone = (dir / L"game" / L"x64" / L"qvfr" / L"qvfr.ini").wstring();
+    const std::string standaloneText = "[quad]\r\neye_tracking=true\r\nmode=Eye Tracked\r\nperiphery=37\r\nfocus=250\r\ncount= 3 \r\n"
+                                       "note=hello\r\nbad_toggle=maybe\r\nbad_mode=c\r\n[dlss.v1]\r\nsharp=0.333\r\n";
+    write_file(standalone, standaloneText);
+    const std::wstring ini = (dir / L"sim-qvfr.ini").wstring();
+    write_file(ini, "[mods]\r\n[mod_ams2]\r\n");
+    std::string value;
+    check(mod_import_value(m.settings[0], L"ON", value) && value == "1" && mod_import_value(m.settings[0], L"no", value) &&
+              value == "0" && !mod_import_value(m.settings[0], L"2", value),
+          "import: a toggle from 1/0, true/false, on/off, yes/no");
+    check(mod_import_value(m.settings[3], L"EYE", value) && value == "eye" && mod_import_value(m.settings[3], L"eye tracked", value) &&
+              value == "eye" && !mod_import_value(m.settings[3], L"auto", value),
+          "import: a choice by its value or label, any case");
+    check(mod_import_value(m.settings[5], L"37", value) && value == "35" && !mod_import_value(m.settings[5], L"5", value) &&
+              !mod_import_value(m.settings[5], L"37x", value),
+          "import: a slider on its step, out of range or not a number refused");
+
+    check(mod_import_due(ini, m), "import: due before the first launch");
+    const std::vector<std::wstring> lines = import_mod_ini(ini, m, (dir / L"game").wstring());
+    const ModValues v = mod_values(ini, L"ams2", m.settings);
+    check(v.at("gaze") == "1" && v.at("mode") == "eye" && v.at("periphery") == "35" && v.at("count") == "3" &&
+              v.at("sharp") == "0.33",
+          "import: toggle, choice (by label), slider (on its step), number, a dotted section");
+    check(v.at("focus") == "50" && v.at("gaze2") == "0" && v.at("gaze3") == "1" && v.at("mode2") == "a",
+          "import: out of range, missing and unknown values leave the defaults");
+    const auto said = [&](const wchar_t* what) {
+        return std::any_of(lines.begin(), lines.end(), [&](const std::wstring& l) { return l.find(what) != std::wstring::npos; });
+    };
+    check(!lines.empty() && lines[0].find(L"5 of 10 settings") != std::wstring::npos && said(L"quad.focus -> focus skipped") &&
+              said(L"quad.missing -> gaze2 skipped (not in the file)") && said(L"quad.note -> about skipped") &&
+              said(L"\"maybe\"") && said(L"\"c\""),
+          "import: what it took, and each skip said for the log");
+    check(read_text(standalone) == standaloneText, "import: the standalone mod's ini is never written");
+    check(!mod_import_due(ini, m) && import_mod_ini(ini, m, (dir / L"game").wstring()).empty(),
+          "import: once (recorded), nothing on the next launch");
+    write_mod_setting(ini, L"ams2", m.settings[0], "0");
+    check(!mod_import_due(ini, m) && mod_values(ini, L"ams2", m.settings).at("gaze") == "0",
+          "import: the player's own change since stays");
+    write_file(ini, "[mods]\r\nams2_imported=1\r\n");
+    check(mod_import_due(ini, m), "import: due again when [mod_ams2] holds none of the mapped settings");
+    write_file(ini, "[mods]\r\n");
+    ModEntry none = m;
+    check(import_mod_ini(ini, none, (dir / L"elsewhere").wstring()).size() == 1 && mod_import_due(ini, none),
+          "import: no file to read: said, not recorded (the next launch looks again)");
+    fs::remove_all(dir, ec);
+}
+
 // An elevated launch's registrations (explicit_layers.h), on a scratch key holding someone else's values: only ours
 // are added and taken out, nothing else changes, the key stays, and only what the ledger lists comes out.
 // What older versions left in their log folders (launcher/leftovers.h): only the copies of a game's program, by name,
@@ -1737,6 +1824,7 @@ int SIM_QVFR_TEST_MAIN() {
     per_game_settings_checks();
     per_game_folder_checks();
     mod_catalog_checks();
+    mod_import_checks();
     mod_settings_types_checks();
     mod_layout_checks();
     game_tabs_checks();

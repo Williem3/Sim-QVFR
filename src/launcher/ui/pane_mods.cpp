@@ -903,6 +903,20 @@ float details_content(size_t i, float x, float y, float w, bool draw) {
                                 return std::max(20.0f, th);
                             }});
         }
+        // Its importIni (a standalone mod's own ini, read once): which file, or why the block was left out.
+        if (!m.importPath.empty() || !m.importProblem.empty()) {
+            const std::wstring text = m.importProblem.empty()
+                                          ? trf(L"{file} in the game’s folder, once", {{L"file", m.importPath}})
+                                          : m.importProblem + L".";
+            const bool problem = !m.importProblem.empty();
+            rows.push_back({tr(L"Settings import"), [text, problem](float vx, float vy, float vw, bool d) {
+                                const float th = app.canvas.measure_height(text, t::kCallout, vw);
+                                if (d)
+                                    app.canvas.text(text, t::kCallout, {vx, vy, vw, th + 2},
+                                                    col(problem ? app.c->warning : app.c->label), Align::Leading, false, true);
+                                return std::max(20.0f, th);
+                            }});
+        }
         if (!st.facts.sha256.empty())
             rows.push_back({tr(L"File hash"), [&st](float vx, float vy, float vw, bool d) {
                                 if (d) {

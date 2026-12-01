@@ -465,6 +465,22 @@ section. You get your default when the player never changed a setting, or when t
 service. Each call reads the current value: read once at the start and a change applies at the next launch; read
 again now and then (once a second in `frame_end`, never per draw) and changes from the headset menu apply live.
 
+**Players' values from a standalone mod** (`mod.json` `"importIni"`, optional): a mod that had its own ini before it
+came to Sim-QVFR names it, and the launcher copies the player's values into your settings once:
+
+```json
+"importIni": { "path": "x64\\qvfr\\qvfr.ini",
+               "map": { "quad.focus_mode": "focus_mode", "dlss.sharpness": "sharpness" } }
+```
+
+`path` is relative to the game's folder; `map` takes `"<section>.<key>"` of that ini (the last `.` splits them) to the
+key of a toggle, choice, slider or number in your `settings.json`, up to 64. Before the first launch of a game your mod
+covers (and again whenever `[mod_<id>]` holds none of the mapped settings), each value is converted to its setting's
+type (a toggle: `1`/`0`, `true`/`false`, `on`/`off`, `yes`/`no`; a choice: an option's value or label, any case; a
+slider or number: a number in its range, put on its step), written to `[mod_<id>]` of `sim-qvfr.ini`, and the import
+recorded (`[mods]` `<id>_imported=1`). A value it can't take is skipped, and the launch log (`launch.txt` in the run
+folder) names it. Your ini is only read, never written.
+
 **Your game's tabs** (`layout.json`, schema `schemas/layout.schema.json`; ship it in your mod's folder through
 `sqvfr_add_mod`'s `FILES`): for the game your mod adds (a `games` entry with an `exe`), you design the tabs between
 Overview and Game, up to five, each named (`label`, up to 16 characters; the top bar cuts names with … when the window

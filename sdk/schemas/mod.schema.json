@@ -89,6 +89,35 @@
       "type": "string",
       "pattern": "^[0-9][0-9A-Za-z.-]{0,31}$"
     },
+    "importIni": {
+      "description": "Optional, for a standalone mod ported to Sim-QVFR: its own ini, whose values the launcher copies into your settings once, so players keep what they had set. path: the ini, relative to the game's folder (\"x64\\\\qvfr\\\\qvfr.ini\"); map: \"<section>.<key>\" of that ini to a toggle, choice, slider or number of your settings.json (its key). Before the first launch of your game (and again whenever [mod_<id>] holds none of the mapped settings), each value is converted to the setting's type (a toggle: 1/0, true/false, on/off, yes/no; a choice: an option's value or label; a slider or number: a number in its range), written to [mod_<id>] of sim-qvfr.ini, and the import recorded. A value it can't take is skipped and the launch log says so. Your ini is only read, never written.",
+      "type": "object",
+      "required": [
+        "path",
+        "map"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "maxLength": 160,
+          "pattern": "^[^\\\\/:][^:]*$"
+        },
+        "map": {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 64,
+          "propertyNames": {
+            "pattern": "^[^\\[\\]=]+\\.[^\\[\\]=.]+$",
+            "maxLength": 128
+          },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^[a-z0-9_]{1,32}$"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
     "dll": {
       "description": "The mod's DLL, a file name in the mod's folder.",
       "type": "string",
