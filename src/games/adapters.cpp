@@ -2,8 +2,10 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <filesystem>
 #include <string>
+#include <thread>
 
 #include "../log.h"
 #include "../mod_api/host_services.h"
@@ -12,6 +14,7 @@
 #include "../mod_api/plugin_adapter.h"
 #include "../probe/local_analysis.h"
 #include "identity_adapter.h"
+#include "qvfr_off.h"
 
 #ifndef SIM_QVFR_ACE_AS_MOD
 #include "ace/adapter.h"
@@ -107,26 +110,44 @@ std::wstring launch_ini_variable() {
     return n > 0 && n < MAX_PATH ? std::wstring(ini) : std::wstring();
 }
 
-// The launcher's mark on this launch (kLaunchVariable): "direct", "anticheat", or empty (not started by the launcher).
+// The launcher's mark on this launch (kLaunchVariable): "direct:<pid>", "anticheat", or empty (not started by it).
 std::wstring launch_mark() {
     wchar_t mark[32] = {};
     const DWORD n = GetEnvironmentVariableW(kLaunchVariable, mark, 32);
     return n > 0 && n < 32 ? std::wstring(mark) : std::wstring();
 }
 
+std::atomic<bool> sessionWatching{false};
+
 }  // namespace
 
+bool anticheat_drop_if_running(const GameInfo& game, mod_api::PluginAdapter& mod) {
+    const AntiCheatScan scan = anticheat_scan(game);
+    if (!scan.own && !scan.elsewhere)  // (a process list that can't be read once is looked at again next time)
+        return false;
+    logf("game: %ls: an anti-cheat is running now (%ls), though the launch was judged offline: its mod is off for the "
+         "rest of this session. Hooks the mod set itself can't be undone: restart the game before playing online.",
+         game.name, scan.found.c_str());
+    mod.turn_off("an anti-cheat came up after the mod loaded");
+    qvfr_off(QvfrOffReason::Rendering, "an anti-cheat came up after the game's mod loaded offline");  // the notice
+    return true;
+}
+
 void anticheat_session_check() {
-    if (!sessionCheck.game || !sessionCheck.mod)
+    if (!sessionCheck.game || !sessionCheck.mod || sessionWatching.exchange(true))
         return;
-    std::wstring found;
-    if (!anticheat_running(*sessionCheck.game, found))
+    // Looked at now, then every few seconds for the rest of the process, off the game's threads (a process list takes a
+    // few milliseconds): an anti-cheat may start with the first online connection, minutes in.
+    const SessionCheck check = sessionCheck;
+    if (anticheat_drop_if_running(*check.game, *check.mod))
         return;
-    logf("game: %ls's anti-cheat is running now (%ls), though the launch was judged offline: its mod is off for the "
-         "rest of this session",
-         sessionCheck.game->name, found.c_str());
-    sessionCheck.mod->turn_off("the game's anti-cheat started after the mod loaded");
-    sessionCheck = {};
+    std::thread([check] {
+        for (;;) {
+            Sleep(3000);
+            if (anticheat_drop_if_running(*check.game, *check.mod))
+                return;
+        }
+    }).detach();
 }
 
 GameAdapter& adapter_for(const GameInfo* game) {
@@ -135,9 +156,12 @@ GameAdapter& adapter_for(const GameInfo* game) {
         return none;
     // A launch the game's anti-cheat protects gets nothing of ours, whatever the game's adapter: the layer only logs
     // (GameInfo::antiCheat). One game per process, so this is decided once.
-    static std::wstring antiCheat;
-    static const bool protectedLaunch = anticheat_running(*game, antiCheat);
     static const bool modGame = mod_game(game) != nullptr;
+    // A mod's game: what its own anti-cheat is (its mod.json's, or a known one that started it) apart from a known
+    // anti-cheat that is merely on the PC, which makes its mod judged online but never switches Sim-QVFR off.
+    static const AntiCheatScan scan = modGame ? anticheat_scan(*game) : AntiCheatScan{};
+    static std::wstring antiCheat;
+    static const bool protectedLaunch = modGame ? (antiCheat = scan.found, scan.own) : anticheat_running(*game, antiCheat);
     // The user's choice to run with the anti-cheat (Run with anti-cheat, [launcher] anticheat_<id>, in this launch's
     // ini copy): the launcher started the game through its bootstrapper, and Sim-QVFR runs as in any launch. A mod's
     // game reads the launch's ini as the mod services do (mods_ini: SIM_QVFR_INI, else the ini beside the core).
@@ -146,23 +170,26 @@ GameAdapter& adapter_for(const GameInfo* game) {
         return !ini.empty() && anticheat_chosen(ini.c_str(), *game);
     }();
     static const std::wstring mark = launch_mark();
+    static const bool direct = modGame && direct_launch_mark(mark, scan.ancestors);
     static const AntiCheatGate gate = anticheat_gate(protectedLaunch, chosen, game->antiCheatStart != nullptr, modGame,
-                                                     game->antiCheat != nullptr, mark == L"direct");
+                                                     direct, scan.elsewhere || scan.unreadable);
     static const bool guarded = gate.guarded;
     if (modGame || protectedLaunch) {  // what decided, once
         static const bool logged =
-            (logf("game: %ls's anti-cheat gate: running %s%ls%s, Run with anti-cheat %s, bootstrapper %ls, launch %ls, "
-                  "declared anti-cheat %s: %s, the mod judged %s",
-                  game->name, protectedLaunch ? "yes (" : "no", protectedLaunch ? antiCheat.c_str() : L"",
-                  protectedLaunch ? ")" : "", chosen ? "on" : "off",
+            (logf("game: %ls's anti-cheat gate: its anti-cheat %s%ls%s, another known anti-cheat %ls, Run with anti-cheat "
+                  "%s, bootstrapper %ls, launch %ls%s: %s, the mod judged %s",
+                  game->name, protectedLaunch ? "running (" : "not running", protectedLaunch ? antiCheat.c_str() : L"",
+                  protectedLaunch ? ")" : "",
+                  scan.elsewhere || scan.unreadable ? scan.found.c_str() : L"none", chosen ? "on" : "off",
                   game->antiCheatStart ? game->antiCheatStart : L"none", mark.empty() ? L"not marked" : mark.c_str(),
-                  game->antiCheat ? "yes" : "no", guarded ? "Sim-QVFR only logs" : "Sim-QVFR runs",
+                  modGame ? (direct ? " (the launcher's direct start)" : " (not the launcher's direct start)") : "",
+                  guarded ? "Sim-QVFR only logs" : "Sim-QVFR runs",
                   gate.online ? "online (signed, allowed online, no game-code patching)" : "offline"),
              true);
         (void)logged;
     }
     if (protectedLaunch && !guarded) {
-        static const bool logged = (logf("game: %ls's anti-cheat is running (%ls) and [launcher] anticheat=1: Sim-QVFR "
+        static const bool logged = (logf("game: %ls's anti-cheat is running (%ls) and Run with anti-cheat is on: Sim-QVFR "
                                          "runs with it, as the user chose (the anti-cheat may kick or ban for it).",
                                          game->name, antiCheat.c_str()),
                                     true);

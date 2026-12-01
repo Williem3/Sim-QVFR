@@ -249,7 +249,8 @@ can try it with the demo's own zip.
 ## 9. Online play and signing
 
 - **Online, with the game's anti-cheat.** While a game's anti-cheat runs (a process its `antiCheat` names, or a
-  well-known anti-cheat such as EasyAntiCheat or BattlEye), Sim-QVFR stays off and only logs, unless the player starts
+  well-known anti-cheat such as EasyAntiCheat or BattlEye that started the game), Sim-QVFR stays off and only logs,
+  unless the player starts
   the game with it: that needs the game's anti-cheat bootstrapper in `mod.json` (`antiCheatStart`, the file beside
   the exe that starts the game protected, as Steam does) and the player's **Run with anti-cheat** for that game on its
   Game tab (Online racing; each game has its own, off for a game a mod adds until the player turns it on). In that
@@ -260,15 +261,19 @@ can try it with the demo's own zip.
   - it doesn't declare `patchesGameCode`, and its `mod.json` can be read;
   - it is the file the player approved, or an update signed with the same certificate (same author: it keeps the
     approval and Allow online; anything else is approved again);
-  - every other DLL in its folder is signed with the same certificate (Windows loads a mod's imports from its folder:
-    an online mod is one DLL, or all signed by you);
+  - every other file in its folder that Windows could load as code (a DLL, or any file starting with `MZ`) is signed
+    with the same certificate (Windows loads a mod's imports from its folder: an online mod is one DLL, or all signed
+    by you);
   - it isn't from the developer folder.
 
-  Otherwise it doesn't load, the core only logs, and the log names the rule that stopped it. The core treats a launch
-  as protected whenever it can't be sure it isn't: a game whose `mod.json` declares an anti-cheat, started any way but
-  the launcher's own direct start (from Steam, say), is judged online; and if its anti-cheat shows up after your mod
-  loaded offline, your mod is turned off when the session starts. Offline, no signature is needed: approval is
-  enough. Without `antiCheatStart`, your game never runs your mod while its anti-cheat runs.
+  Otherwise it doesn't load, the core only logs, and the log names the rule that stopped it. The core judges a launch
+  online whenever it can't be sure it isn't: your game started any way but the launcher's own direct start (from
+  Steam, say), or a well-known anti-cheat running anywhere on the PC (another game's, an always-on service: that only
+  makes the online rules apply, it doesn't switch Sim-QVFR off). And if an anti-cheat shows up after your mod loaded
+  offline, the core checks every few seconds, turns your mod off and shows "Sim-QVFR is off"; hooks your mod set
+  itself stay until the game restarts, so the log tells the player to restart before playing online. Offline, no
+  signature is needed: approval is enough. Without `antiCheatStart`, your game never runs your mod while its
+  anti-cheat runs.
 - **Not checked yet:** whether your certificate was revoked (the game's process doesn't go online to ask), and that
   the approvals in `sim-qvfr.ini` were made in the launcher (a program running as the player can write that file).
 - Sim-QVFR's own signature never covers your mod: logs and reports label it "third-party".

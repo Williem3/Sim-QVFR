@@ -15,6 +15,8 @@
 #include <windows.h>
 
 #include "../json.h"
+#include "../text.h"
+#include "../games/game.h"
 #include "core_cards.h"
 
 namespace simqvfr::launcher {
@@ -387,8 +389,17 @@ ModStatus mod_status(const ModEntry& mod, const std::wstring& ini, bool coreOffi
     in.developerFolder = mod.developer;
     in.patchesGameCode = mod.patchesGameCode;
     in.firstPartyId = mod_api::first_party_mod(mod.id);
+    in.modAddedGame = std::any_of(mod.games.begin(), mod.games.end(), [](const std::wstring& g) {
+        const games::GameInfo* info = games::game_by_id(simqvfr::narrow(g).c_str());
+        return info && games::mod_game(info) != nullptr;
+    });
     st.offline = mod_api::decide_mod_trust(in);
+    // Online as the core judges it (mod_loader.cpp): its mod.json readable, no code in its folder by anyone else.
     in.onlineLaunch = true;
+    const std::wstring folder = std::filesystem::path(mod.dllPath).parent_path().wstring();
+    in.manifestUnreadable = !mod_api::read_manifest_flags(folder).readable;
+    in.foreignCompanion = simqvfr::narrow(
+        mod_api::foreign_companion_dll(mod.dllPath, st.facts.signatureTrusted ? st.facts.thumbprint : std::wstring()));
     st.online = mod_api::decide_mod_trust(in);
     // Third-party: neither official nor this build's own (the approval is what decides).
     mod_api::TrustInput bare = in;

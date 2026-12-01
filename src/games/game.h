@@ -146,28 +146,51 @@ bool anticheat_chosen(const wchar_t* ini, const GameInfo& game);
 // The key anticheat_chosen reads for `game`: "anticheat_<id>".
 std::wstring anticheat_key(const GameInfo& game);
 
-// The environment variable the launcher sets for the game's process: SIM_QVFR_LAUNCH "direct" when it started the
-// game's exe itself (no anti-cheat), "anticheat" when it started it through the anti-cheat's bootstrapper.
+// The environment variable the launcher sets for the game's process: SIM_QVFR_LAUNCH "direct:<the launcher's process
+// id>" when it started the game's exe itself (no anti-cheat), "anticheat" when it started it through the anti-cheat's
+// bootstrapper. The core takes "direct" only from the process that started it (its parent), so a process the game
+// starts in turn (through its bootstrapper, say) doesn't inherit the mark.
 inline constexpr wchar_t kLaunchVariable[] = L"SIM_QVFR_LAUNCH";
+inline std::wstring launch_mark_value(bool viaAntiCheat, unsigned long launcherPid) {
+    return viaAntiCheat ? std::wstring(L"anticheat") : L"direct:" + std::to_wstring(launcherPid);
+}
+// Whether `mark` (kLaunchVariable's value) says the launcher started this process directly: "direct:<pid>" with
+// <pid> one of this process's nearest ancestors (`ancestors`, nearest first, 0: unknown; a game exe that starts its
+// real process through a small stub of its own has the launcher as grandparent). A protected restart through the
+// anti-cheat's bootstrapper isn't taken for direct: its parent is the bootstrapper, which anticheat_scan sees.
+inline bool direct_launch_mark(const std::wstring& mark, const unsigned long (&ancestors)[3]) {
+    const std::wstring prefix = L"direct:";
+    if (mark.size() <= prefix.size() || mark.compare(0, prefix.size(), prefix) != 0)
+        return false;
+    const std::wstring digits = mark.substr(prefix.size());
+    if (digits.size() > 10 || digits.find_first_not_of(L"0123456789") != std::wstring::npos)
+        return false;
+    const unsigned long long pid = std::stoull(digits);
+    for (unsigned long a : ancestors)
+        if (a != 0 && a == pid)
+            return true;
+    return false;
+}
 
-// What a launch's anti-cheat decides (adapters.cpp adapter_for). `running`: one of the game's anti-cheat processes runs
-// (anticheat_running); `chosen`: Run with anti-cheat (anticheat_chosen); `start`: the game has an anti-cheat
-// bootstrapper (GameInfo::antiCheatStart); `modGame`: a game a community mod adds; `declares`: its mod.json names
-// anti-cheat processes (GameInfo::antiCheat); `directLaunch`: the launcher marked this launch as its own direct start of
-// the exe (kLaunchVariable "direct"). `guarded`: Sim-QVFR only logs (nothing of ours in the game). `online`: the game's
-// mod is judged as in an anti-cheat-protected launch (mod_trust.h: only a signed mod the player allowed online, that
-// patches no game code). For a mod's game it fails closed: online when the anti-cheat runs, when started through its
-// bootstrapper, and, for a game that declares an anti-cheat, whenever the launcher didn't mark a direct start (started
-// from Steam, the variable lost). Sim-QVFR's own games: as before (online exactly when the anti-cheat runs).
+// What a launch's anti-cheat decides (adapters.cpp adapter_for). `running`: one of the game's own anti-cheat processes
+// runs (its GameInfo::antiCheat, or a well-known anti-cheat that started this process: anticheat_scan); `chosen`: Run
+// with anti-cheat (anticheat_chosen); `start`: the game has an anti-cheat bootstrapper (GameInfo::antiCheatStart);
+// `modGame`: a game a community mod adds; `directLaunch`: the launcher started this process itself
+// (direct_launch_mark); `elsewhere`: a well-known anti-cheat runs on the PC, not this game's, or the process list
+// couldn't be read. `guarded`: Sim-QVFR only logs (nothing of ours in the game): only the game's own anti-cheat does
+// that. `online`: the game's mod is judged as in an anti-cheat-protected launch (mod_trust.h: only a signed mod the
+// player allowed online, that patches no game code). For a mod's game it fails closed: online unless the launcher
+// started it directly and no anti-cheat is seen at all. Sim-QVFR's own games: as before (online exactly when their
+// anti-cheat runs; `directLaunch` and `elsewhere` aren't theirs).
 struct AntiCheatGate {
     bool guarded = false;
     bool online = false;
 };
-inline AntiCheatGate anticheat_gate(bool running, bool chosen, bool start, bool modGame, bool declares = false,
-                                    bool directLaunch = false) {
+inline AntiCheatGate anticheat_gate(bool running, bool chosen, bool start, bool modGame, bool directLaunch = false,
+                                    bool elsewhere = false) {
     AntiCheatGate g;
     g.guarded = running && !(chosen && start);
-    g.online = running || (modGame && ((chosen && start) || (declares && !directLaunch)));
+    g.online = running || (modGame && (elsewhere || (chosen && start) || !directLaunch));
     return g;
 }
 
@@ -211,8 +234,21 @@ const GameInfo* current_game();
 // `sha256` (lowercase hex) is one of the game's builds.
 bool supported_build(const GameInfo& game, const std::string& sha256);
 // One of the game's anti-cheat processes (GameInfo::antiCheat) is running or started this process; its name in `found`.
-// For a game a mod adds, a well-known anti-cheat (known_anticheat) counts too, and a process list that can't be read
-// counts as running (fails closed). Sim-QVFR's own games: their own list only, as before.
+// Sim-QVFR's own games (unchanged). For a game a mod adds, use anticheat_scan.
 bool anticheat_running(const GameInfo& game, std::wstring& found);
+
+// The processes on the PC, for a game a mod adds: `own`, one of its mod.json's anti-cheat names runs, or a well-known
+// anti-cheat (known_anticheat) started this process; `elsewhere`, a well-known anti-cheat runs but not as this game's
+// (another game's, an always-on service); `unreadable`, the process list couldn't be read; `parent`, this process's
+// parent (0: unknown); `found`, what matched, for the log.
+struct AntiCheatScan {
+    bool own = false;
+    bool elsewhere = false;
+    bool unreadable = false;
+    unsigned long parent = 0;
+    unsigned long ancestors[3] = {};  // parent, grandparent, great-grandparent (0: unknown)
+    std::wstring found;
+};
+AntiCheatScan anticheat_scan(const GameInfo& game);
 
 }  // namespace simqvfr::games

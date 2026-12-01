@@ -538,11 +538,11 @@ it:
   `antiCheatStart` and the player's **Run with anti-cheat** for that game, section 7), the player turned on **Allow
   online** for it, the DLL carries a valid Authenticode signature of **your own**, every other DLL in its folder is
   signed by the same certificate, its `mod.json` can be read and doesn't declare `patchesGameCode`. Checked at every
-  launch; the log names the rule that decided. When the core can't be sure a launch is unprotected (your game declares
-  an anti-cheat and wasn't started directly by the launcher, or its anti-cheat shows up later), it applies these
-  rules or turns your mod off. Unsigned mods never run online. README.md section 9 has the whole rule.
-- A DLL signed by Sim-QVFR's maintainer is first-party only under one of Sim-QVFR's own mod ids: in a community mod's
-  folder it is refused.
+  launch; the log names the rule that decided. When the core can't be sure a launch is unprotected (your game wasn't
+  started directly by the launcher, a known anti-cheat runs on the PC, or an anti-cheat shows up later), it applies
+  these rules or turns your mod off. Unsigned mods never run online. README.md section 9 has the whole rule.
+- A DLL signed by Sim-QVFR's maintainer is first-party only under one of Sim-QVFR's own mod ids, never for a game a
+  mod adds: in a community mod's folder it is refused.
 - Sim-QVFR's own signature never covers your mod. Logs and reports label it "third-party".
 - A mod with `"patchesGameCode": true` (section 2) never runs online at all, shows a **Patches game code** pill, and
   is approved only after the player confirms a warning.

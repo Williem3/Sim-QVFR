@@ -131,17 +131,41 @@ ManifestFlags read_manifest_flags(const std::wstring& modFolder) {
 
 bool manifest_patches_game_code(const std::wstring& modFolder) { return read_manifest_flags(modFolder).patchesGameCode; }
 
-std::wstring foreign_companion_dll(const std::wstring& dllPath, const std::wstring& thumbprint) {
+std::vector<std::wstring> companion_files(const std::wstring& dllPath, bool& listed) {
     namespace fs = std::filesystem;
+    std::vector<std::wstring> out;
     std::error_code ec;
     const fs::path dll(dllPath);
-    for (fs::directory_iterator it(dll.parent_path(), ec), end; !ec && it != end; it.increment(ec)) {
+    fs::directory_iterator it(dll.parent_path(), ec), end;
+    listed = !ec;
+    for (; !ec && it != end; it.increment(ec)) {
         const fs::path p = it->path();
-        if (_wcsicmp(p.extension().c_str(), L".dll") != 0 || _wcsicmp(p.filename().c_str(), dll.filename().c_str()) == 0)
+        std::error_code e;
+        if (!fs::is_regular_file(p, e) || _wcsicmp(p.filename().c_str(), dll.filename().c_str()) == 0)
             continue;
-        const ModFacts f = read_mod_facts(p.wstring());
+        bool code = _wcsicmp(p.extension().c_str(), L".dll") == 0;
+        if (!code) {
+            char head[2] = {};
+            std::ifstream f(p, std::ios::binary);
+            code = f.read(head, 2) && head[0] == 'M' && head[1] == 'Z';
+        }
+        if (code)
+            out.push_back(p.wstring());
+    }
+    if (ec)
+        listed = false;
+    return out;
+}
+
+std::wstring foreign_companion_dll(const std::wstring& dllPath, const std::wstring& thumbprint) {
+    bool listed = false;
+    const std::vector<std::wstring> files = companion_files(dllPath, listed);
+    if (!listed)
+        return L"(the folder can't be listed)";
+    for (const std::wstring& file : files) {
+        const ModFacts f = read_mod_facts(file);
         if (thumbprint.empty() || !f.signatureTrusted || _wcsicmp(f.thumbprint.c_str(), thumbprint.c_str()) != 0)
-            return p.filename().wstring();
+            return std::filesystem::path(file).filename().wstring();
     }
     return {};
 }
@@ -161,11 +185,11 @@ TrustVerdict decide_mod_trust(const TrustInput& in) {
     // Sim-QVFR's maintainer's signature is first-party only under one of Sim-QVFR's own mod ids: a copy of an official
     // DLL in a community mod's folder is refused, online or not. From the developer folder it stays offline only.
     if (in.mod.signatureTrusted && official_thumbprint(in.mod.thumbprint) &&
-        (!in.firstPartyId || (in.developerFolder && in.onlineLaunch))) {
-        v.why = in.firstPartyId ? "signed by Sim-QVFR's maintainer, from the developer folder: it never runs while the "
-                                  "anti-cheat runs"
-                                : "signed by Sim-QVFR's maintainer, but in a community mod's folder: refused (a "
-                                  "community mod is never first-party)";
+        (!in.firstPartyId || in.modAddedGame || (in.developerFolder && in.onlineLaunch))) {
+        v.why = in.firstPartyId && !in.modAddedGame
+                    ? "signed by Sim-QVFR's maintainer, from the developer folder: it never runs while the anti-cheat runs"
+                    : "signed by Sim-QVFR's maintainer, but in a community mod's folder (or for a game a mod adds): "
+                      "refused (a community mod is never first-party)";
         return v;
     }
     // A mod that patches the game's code never runs while an anti-cheat runs: no tier, signature or Allow online
@@ -180,13 +204,17 @@ TrustVerdict decide_mod_trust(const TrustInput& in) {
         v.why = "its mod.json can't be read: it can't run while the anti-cheat runs";
         return v;
     }
-    if (in.onlineLaunch && !in.foreignCompanion.empty()) {
+    v = decide_tier_blind(in);
+    // A community mod online, whatever else allowed it: every other file in its folder that Windows could load with it
+    // must be signed by its own certificate (after the tier, so an unsigned mod is named for its own signature first).
+    // Sim-QVFR's own (Official) mods are the package's: not looked at.
+    if (v.trust == ModTrust::Community && in.onlineLaunch && !in.foreignCompanion.empty()) {
+        v.trust = ModTrust::Refused;
         v.why = "its folder has " + in.foreignCompanion +
-                ", a DLL not signed by the mod's own certificate: it can't run while the anti-cheat runs (an online "
+                ", code not signed by the mod's own certificate: it can't run while the anti-cheat runs (an online "
                 "mod is one DLL, or all signed by its author)";
         return v;
     }
-    v = decide_tier_blind(in);
     if (in.patchesGameCode && v.trust != ModTrust::Refused)
         v.why += "; patches game code (mod.json patchesGameCode): offline only";
     return v;

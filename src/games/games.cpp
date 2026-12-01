@@ -403,16 +403,11 @@ bool known_anticheat(const wchar_t* processName) {
 
 bool anticheat_running(const GameInfo& game, std::wstring& found) {
     found.clear();
-    const bool modGame = mod_game(&game) != nullptr;  // its own list, and the well-known anti-cheats; fails closed
-    if (!game.antiCheat && !modGame)
+    if (!game.antiCheat)
         return false;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) {
-        if (!modGame)
-            return false;
-        found = L"(the process list couldn't be read)";
-        return true;
-    }
+    if (snap == INVALID_HANDLE_VALUE)
+        return false;
     const DWORD self = GetCurrentProcessId();
     DWORD parent = 0;
     PROCESSENTRY32W e = {sizeof(e)};
@@ -420,17 +415,66 @@ bool anticheat_running(const GameInfo& game, std::wstring& found) {
         if (e.th32ProcessID == self)
             parent = e.th32ParentProcessID;
     e = {sizeof(e)};
-    for (BOOL ok = Process32FirstW(snap, &e); ok && found.empty(); ok = Process32NextW(snap, &e)) {
-        bool match = modGame && known_anticheat(e.szExeFile);
-        for (const wchar_t* const* name = game.antiCheat; !match && name && *name; ++name)
-            match = _wcsicmp(e.szExeFile, *name) == 0;
-        // A bootstrapper that is still up, anywhere, counts too: it may have started this process and its parent link
-        // can't be told from a reused PID.
-        if (match)
-            found = std::wstring(e.szExeFile) + (e.th32ProcessID == parent ? L" (started this game)" : L"");
-    }
+    for (BOOL ok = Process32FirstW(snap, &e); ok && found.empty(); ok = Process32NextW(snap, &e))
+        for (const wchar_t* const* name = game.antiCheat; *name; ++name)
+            if (_wcsicmp(e.szExeFile, *name) == 0) {
+                // A bootstrapper that is still up, anywhere, counts too: it may have started this process and its
+                // parent link can't be told from a reused PID.
+                found = std::wstring(e.szExeFile) + (e.th32ProcessID == parent ? L" (started this game)" : L"");
+                break;
+            }
     CloseHandle(snap);
     return !found.empty();
+}
+
+AntiCheatScan anticheat_scan(const GameInfo& game) {
+    AntiCheatScan s;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        s.unreadable = true;
+        s.found = L"(the process list couldn't be read)";
+        return s;
+    }
+    std::vector<std::pair<DWORD, DWORD>> parents;  // process, its parent
+    PROCESSENTRY32W e = {sizeof(e)};
+    for (BOOL ok = Process32FirstW(snap, &e); ok; ok = Process32NextW(snap, &e))
+        parents.emplace_back(e.th32ProcessID, e.th32ParentProcessID);
+    DWORD at = GetCurrentProcessId();
+    for (unsigned long& a : s.ancestors) {
+        DWORD up = 0;
+        for (const auto& [pid, parent] : parents)
+            if (pid == at) {
+                up = parent;
+                break;
+            }
+        if (up == 0 || up == at)
+            break;
+        a = up;
+        at = up;
+    }
+    s.parent = s.ancestors[0];
+    std::wstring elsewhere;
+    e = {sizeof(e)};
+    for (BOOL ok = Process32FirstW(snap, &e); ok && !s.own; ok = Process32NextW(snap, &e)) {
+        bool declared = false;
+        for (const wchar_t* const* name = game.antiCheat; !declared && name && *name; ++name)
+            declared = _wcsicmp(e.szExeFile, *name) == 0;
+        const bool known = known_anticheat(e.szExeFile);
+        const bool startedThis = s.parent != 0 && e.th32ProcessID == s.parent;
+        if (declared || (known && startedThis)) {
+            s.own = true;
+            s.found = std::wstring(e.szExeFile) + (startedThis ? L" (started this game)" : L"") +
+                      (declared ? L"" : L" (a known anti-cheat)");
+        } else if (known && elsewhere.empty()) {
+            elsewhere = std::wstring(e.szExeFile) + L" (a known anti-cheat, not this game's)";
+        }
+    }
+    CloseHandle(snap);
+    if (!s.own && !elsewhere.empty()) {
+        s.elsewhere = true;
+        s.found = elsewhere;
+    }
+    return s;
 }
 
 }  // namespace simqvfr::games

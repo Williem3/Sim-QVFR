@@ -19,6 +19,10 @@ struct ID3D11Texture2D;
 
 namespace simqvfr {
 
+namespace mod_api {
+class PluginAdapter;  // mod_api/plugin_adapter.h
+}
+
 struct GpuRegulatorSettings;  // quad/regulator_settings.h
 // What one game frame's views were rendered with, recorded when the game fills the focus cameras: per
 // eye the outer view's tangents (left, right, up, down; read back from the game's own eye projection, so
@@ -390,9 +394,13 @@ public:
 // The adapter for `game` (null: the one that does nothing). Lives for the process.
 GameAdapter& adapter_for(const GameInfo* game);
 
-// xrCreateSession: a mod's game judged offline when its mod loaded is checked again; if its anti-cheat runs now, the
-// mod is turned off for the rest of the session (its entries and callbacks no longer called), and the log says why.
+// xrCreateSession: a mod's game judged offline when its mod loaded is checked again, then every few seconds (on a
+// thread of its own) for the rest of the process. Once an anti-cheat runs (its own, or a known one), the mod is turned
+// off (its entries and callbacks no longer called), the headset shows "Sim-QVFR is off", and the log says why and that
+// hooks the mod set itself stay until the game restarts.
 void anticheat_session_check();
+// One such look (the check's step, for the tests): true when an anti-cheat runs and `mod` was turned off.
+bool anticheat_drop_if_running(const GameInfo& game, mod_api::PluginAdapter& mod);
 
 // The layer DLL was loaded early (SIM_QVFR_EARLY=1): the current game's adapter's early_start. From DllMain.
 void early_load();

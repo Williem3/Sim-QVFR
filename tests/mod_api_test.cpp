@@ -1761,7 +1761,8 @@ void online_path_for_community_mods() {
           "a mod's game run with its anti-cheat: its mod judged online");
     check(!anticheat_gate(false, true, true, true).guarded && anticheat_gate(false, true, true, true).online,
           "through the bootstrapper before the anti-cheat shows: still judged online (fails closed)");
-    check(!anticheat_gate(false, false, true, true).online, "an offline launch of a mod's game: offline");
+    check(!anticheat_gate(false, false, true, true, true).online,
+          "the launcher's direct start of a mod's game, no anti-cheat seen: offline");
 
     // The trust check online: only approved + signed by its author + Allow online + no game-code patching.
     const std::string hash(64, 'a');
@@ -1815,20 +1816,72 @@ void online_path_fails_closed() {
     using simqvfr::mod_api::decide_mod_trust;
     using simqvfr::mod_api::ModTrust;
     using simqvfr::mod_api::TrustInput;
-    // The verdict for a mod's game that declares an anti-cheat: online unless the launcher marked a direct start.
-    check(anticheat_gate(false, false, true, true, true, false).online,
-          "a mod's game with an anti-cheat, not marked direct (Steam, the variable lost): judged online");
-    check(!anticheat_gate(false, false, true, true, true, true).online, "marked as the launcher's direct start: offline");
-    check(anticheat_gate(true, false, true, true, true, true).guarded, "its anti-cheat running anyway: only logs");
-    check(!anticheat_gate(false, false, false, true, false, false).online,
-          "a mod's game that declares no anti-cheat, none running: offline");
-    for (int declares = 0; declares < 2; ++declares)
-        for (int direct = 0; direct < 2; ++direct)
-            for (int running = 0; running < 2; ++running) {
-                const auto g = anticheat_gate(running != 0, false, false, false, declares != 0, direct != 0);
-                check(g.guarded == (running != 0) && g.online == (running != 0),
-                      "Sim-QVFR's own games: the new inputs change nothing");
-            }
+    // The verdict for a mod's game: online unless the launcher started it directly and no anti-cheat is seen at all.
+    check(anticheat_gate(false, false, false, true, false, false).online,
+          "a mod's game not started directly by the launcher (Steam, the mark lost): judged online");
+    check(!anticheat_gate(false, false, false, true, true, false).online, "the launcher's direct start: offline");
+    check(anticheat_gate(false, false, false, true, true, true).online &&
+              !anticheat_gate(false, false, false, true, true, true).guarded,
+          "another known anti-cheat on the PC: judged online, Sim-QVFR not switched off");
+    check(anticheat_gate(true, false, true, true, true, false).guarded, "its own anti-cheat running: only logs");
+    for (int chosen = 0; chosen < 2; ++chosen)
+        for (int start = 0; start < 2; ++start)
+            for (int direct = 0; direct < 2; ++direct)
+                for (int elsewhere = 0; elsewhere < 2; ++elsewhere)
+                    for (int running = 0; running < 2; ++running) {
+                        const auto g = anticheat_gate(running != 0, chosen != 0, start != 0, false, direct != 0,
+                                                      elsewhere != 0);
+                        check(g.guarded == (running && !(chosen && start)) && g.online == (running != 0),
+                              "Sim-QVFR's own games: the new inputs change nothing");
+                    }
+
+    // The launcher's mark: "direct:<its pid>", taken only from a near ancestor.
+    {
+        const unsigned long parent[3] = {1234, 0, 0}, grand[3] = {5, 1234, 0}, other[3] = {5, 6, 7}, none[3] = {};
+        check(games::launch_mark_value(false, 1234) == L"direct:1234" && games::launch_mark_value(true, 1234) == L"anticheat",
+              "the launcher's mark: direct with its id, or anticheat");
+        check(games::direct_launch_mark(L"direct:1234", parent) && games::direct_launch_mark(L"direct:1234", grand),
+              "a direct mark from the parent or a near ancestor is taken");
+        check(!games::direct_launch_mark(L"direct:1234", other) && !games::direct_launch_mark(L"direct:1234", none),
+              "a direct mark another process left in the environment isn't");
+        check(!games::direct_launch_mark(L"direct", parent) && !games::direct_launch_mark(L"direct:12x4", parent) &&
+                  !games::direct_launch_mark(L"anticheat", parent) && !games::direct_launch_mark(L"", parent),
+              "anything else isn't a direct start");
+    }
+
+    // The process scan: this test's own exe named as a game's anti-cheat is found as the game's own.
+    {
+        wchar_t self[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, self, MAX_PATH);
+        const std::wstring exeName = std::filesystem::path(self).filename().wstring();
+        const wchar_t* list[] = {exeName.c_str(), nullptr};
+        games::GameInfo g{};
+        g.id = "scantest";
+        g.name = L"Scan test";
+        g.exeName = L"ScanTest.exe";
+        g.antiCheat = list;
+        const games::AntiCheatScan scan = games::anticheat_scan(g);
+        check(scan.own && !scan.unreadable && scan.found.find(exeName) != std::wstring::npos && scan.ancestors[0] != 0 &&
+                  scan.parent == scan.ancestors[0],
+              "anticheat_scan: a running process the game names is its own anti-cheat; the parent is known");
+        std::wstring found;
+        check(games::anticheat_running(g, found) && !found.empty(), "anticheat_running (Sim-QVFR's own games): found");
+        g.antiCheat = nullptr;
+        check(!games::anticheat_running(g, found), "anticheat_running: no names, nothing (the known list isn't theirs)");
+        check(!games::anticheat_scan(g).own, "anticheat_scan: no names and not started by a known one: not its own");
+
+        // The session check's step: once an anti-cheat runs, the mod is turned off and the notice shown.
+        g.antiCheat = list;
+        ImagesAdapter none(nullptr);
+        simqvfr::mod_api::AdapterMod mod(none);
+        const SqvfrMod t = sqvfr::mod_table(mod, "testgame");
+        std::string why;
+        auto a = PluginAdapter::create(&test_game(), &t, why);
+        simqvfr::games::qvfr_off_reset_for_tests();
+        check(a && games::anticheat_drop_if_running(g, *a) && a->guard().off.load() && games::qvfr_off_reported(),
+              "the session check turns the mod off and shows Sim-QVFR is off when an anti-cheat runs");
+        simqvfr::games::qvfr_off_reset_for_tests();
+    }
 
     // Well-known anti-cheats, for every mod's game.
     check(games::known_anticheat(L"EasyAntiCheat_EOS.exe") && games::known_anticheat(L"beservice.EXE") &&
@@ -1881,6 +1934,12 @@ void online_path_fails_closed() {
         in.firstPartyId = true;
         in.onlineLaunch = true;
         check(decide_mod_trust(in).trust == ModTrust::Official, "under Sim-QVFR's own id it stays official");
+        in.foreignCompanion = "vendor.dll";
+        check(decide_mod_trust(in).trust == ModTrust::Official, "Sim-QVFR's own mod: its folder isn't held to the rule");
+        in.foreignCompanion.clear();
+        in.modAddedGame = true;
+        check(decide_mod_trust(in).trust == ModTrust::Refused,
+              "the maintainer's signature for a game a mod adds: refused, even under a first-party folder name");
     }
     {  // online, what can't be checked refuses; offline it doesn't matter
         TrustInput in;
@@ -1901,6 +1960,10 @@ void online_path_fails_closed() {
         const auto v = decide_mod_trust(in);
         check(v.trust == ModTrust::Refused && v.why.find("helper.dll") != std::string::npos,
               "online: another DLL in its folder not signed by its author refuses, named");
+        in.mod.signatureTrusted = false;
+        in.mod.thumbprint.clear();
+        check(decide_mod_trust(in).why.find("not signed") != std::string::npos,
+              "an unsigned mod with a companion is refused for its own signature first");
     }
     {  // the folder scan and the manifest read
         namespace fs = std::filesystem;
@@ -1916,9 +1979,19 @@ void online_path_fails_closed() {
         put(L"sim-qvfr-x.dll", "not a real dll");
         check(simqvfr::mod_api::foreign_companion_dll((folder / L"sim-qvfr-x.dll").wstring(), author).empty(),
               "a mod's folder with its one DLL: nothing foreign");
+        put(L"notes.txt", "just text");
+        check(simqvfr::mod_api::foreign_companion_dll((folder / L"sim-qvfr-x.dll").wstring(), author).empty(),
+              "a file that isn't code doesn't count");
+        put(L"helper.bin", "MZ and then some code");
+        check(simqvfr::mod_api::foreign_companion_dll((folder / L"sim-qvfr-x.dll").wstring(), author) == L"helper.bin",
+              "code under another extension (an MZ header) is named");
+        fs::remove(folder / L"helper.bin", ec);
         put(L"helper.dll", "unsigned");
         check(simqvfr::mod_api::foreign_companion_dll((folder / L"sim-qvfr-x.dll").wstring(), author) == L"helper.dll",
               "an unsigned second DLL is named");
+        check(simqvfr::mod_api::foreign_companion_dll((folder / L"missing" / L"x.dll").wstring(), author) ==
+                  L"(the folder can't be listed)",
+              "a folder that can't be listed counts as foreign");
         check(!simqvfr::mod_api::read_manifest_flags(folder.wstring()).readable, "no mod.json: not readable");
         put(L"mod.json", "{ not json");
         check(!simqvfr::mod_api::read_manifest_flags(folder.wstring()).readable, "a broken mod.json: not readable");

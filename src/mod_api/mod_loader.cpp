@@ -101,6 +101,7 @@ std::unique_ptr<PluginAdapter> load_checked_mod(const std::wstring& path, const 
                                            recorded_first_party_update(ini, id, in.mod.sha256));
     in.onlineLaunch = onlineLaunch;
     in.firstPartyId = first_party_mod(id);
+    in.modAddedGame = game && games::mod_game(game) != nullptr;
     // Its tier, from the mod.json beside it: one that patches game code never runs while an anti-cheat runs (and,
     // online, one whose mod.json can't be read doesn't either).
     const ManifestFlags manifest = read_manifest_flags(std::filesystem::path(path).parent_path().wstring());
@@ -110,19 +111,17 @@ std::unique_ptr<PluginAdapter> load_checked_mod(const std::wstring& path, const 
     // signed by the mod's own certificate (Windows loads a mod's imports from its folder).
     std::vector<HANDLE> companions;
     if (onlineLaunch) {
-        namespace fs = std::filesystem;
-        std::error_code ec;
-        const fs::path dllPath(path);
-        for (fs::directory_iterator it(dllPath.parent_path(), ec), end; !ec && it != end; it.increment(ec))
-            if (_wcsicmp(it->path().extension().c_str(), L".dll") == 0 &&
-                _wcsicmp(it->path().filename().c_str(), dllPath.filename().c_str()) != 0) {
-                HANDLE h = CreateFileW(it->path().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                       FILE_ATTRIBUTE_NORMAL, nullptr);
-                if (h == INVALID_HANDLE_VALUE)
-                    in.foreignCompanion = narrow(it->path().filename().wstring()) + " (can't be opened)";
-                else
-                    companions.push_back(h);
-            }
+        bool listed = false;
+        for (const std::wstring& file : companion_files(path, listed)) {
+            HANDLE h = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h == INVALID_HANDLE_VALUE)
+                in.foreignCompanion = narrow(std::filesystem::path(file).filename().wstring()) + " (can't be opened)";
+            else
+                companions.push_back(h);
+        }
+        if (!listed)
+            in.foreignCompanion = "(the folder can't be listed)";
         if (in.foreignCompanion.empty())
             in.foreignCompanion =
                 narrow(foreign_companion_dll(path, in.mod.signatureTrusted ? in.mod.thumbprint : std::wstring()));

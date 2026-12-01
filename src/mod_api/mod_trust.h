@@ -24,6 +24,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 #include "source_link.h"
 
@@ -76,6 +77,7 @@ struct TrustInput {
     bool developerFolder = false; // developer mode: the file is in the user's developer folder (developer_folder)
     bool patchesGameCode = false; // its mod.json's "patchesGameCode" (manifest_patches_game_code)
     bool firstPartyId = false;    // its id is one of Sim-QVFR's own mods' (first_party_mod)
+    bool modAddedGame = false;    // it is the mod of a game a mod.json adds (games/game.h mod_game): never first-party
     bool manifestUnreadable = false;  // its mod.json couldn't be read or parsed (read_manifest_flags)
     // Other DLLs in its folder (which Windows would load with it) not signed by its own certificate: the first one's
     // name, for the log; empty: none (foreign_companion_dll; looked at for an online launch).
@@ -99,9 +101,12 @@ struct ManifestFlags {
     bool patchesGameCode = false;
 };
 ManifestFlags read_manifest_flags(const std::wstring& modFolder);
-// The first DLL in `dllPath`'s folder, other than it, that isn't signed (Windows trusting the signature) with the
-// certificate `thumbprint`: its file name; empty when there is none (or `thumbprint` is empty and there are no others).
-// Windows loads a mod's imports from its own folder, so in an online launch they must be its author's too.
+// The files in `dllPath`'s folder, other than it, that Windows could load as code with it: a .dll, or any file that
+// starts with "MZ" (an import table may name any file). `listed` false: the folder couldn't be listed.
+std::vector<std::wstring> companion_files(const std::wstring& dllPath, bool& listed);
+// The first of those that isn't signed (Windows trusting the signature) with the certificate `thumbprint`: its file
+// name; empty when there is none (or `thumbprint` is empty and there are no others); "(the folder can't be listed)"
+// when it can't be looked at. Windows loads a mod's imports from its own folder, so online they must be its author's.
 std::wstring foreign_companion_dll(const std::wstring& dllPath, const std::wstring& thumbprint);
 // Whether a mod may ever be listed as Verified / curated by Sim-QVFR: never one that patches game code.
 inline bool may_be_curated(bool patchesGameCode) { return !patchesGameCode; }
