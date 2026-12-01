@@ -462,13 +462,24 @@ void load_experiment() {
     experiment.gazeTrace = GetPrivateProfileIntW(L"experiment", L"gaze_trace", 0, ini.c_str()) != 0;
     experiment.gazeFreezeMs =
         std::clamp(static_cast<int>(GetPrivateProfileIntW(L"quad", L"gaze_freeze_ms", 150, ini.c_str())), 0, 5000);
+    {
+        wchar_t text[32] = {};
+        GetPrivateProfileStringW(L"quad", L"gaze_freeze_tol_deg", L"0.03", text, 32, ini.c_str());
+        experiment.gazeFreezeTolDeg = std::clamp(_wtof(text), 0.0, 2.0);
+    }
+    experiment.gazeFreezeHoldMs =
+        std::clamp(static_cast<int>(GetPrivateProfileIntW(L"quad", L"gaze_freeze_hold_ms", 1000, ini.c_str())), 0, 10000);
     experiment.gazeJumpDeg =
-        std::clamp(static_cast<int>(GetPrivateProfileIntW(L"quad", L"gaze_jump_deg", 30, ini.c_str())), 0, 180);
+        std::clamp(static_cast<int>(GetPrivateProfileIntW(L"quad", L"gaze_jump_deg", 15, ini.c_str())), 0, 180);
+    experiment.gazeConfirmMs =
+        std::clamp(static_cast<int>(GetPrivateProfileIntW(L"quad", L"gaze_confirm_ms", 100, ini.c_str())), 0, 2000);
     experiment.gazeRecentreMs =
         std::clamp(static_cast<int>(GetPrivateProfileIntW(L"quad", L"gaze_recentre_ms", 300, ini.c_str())), 0, 5000);
-    logf("experiment: gaze filter: a gaze frozen for %d ms let go%s, a one-sample jump over %.0f deg confirmed first%s; "
-         "a lost gaze glides back over %d ms",
-         experiment.gazeFreezeMs.load(), experiment.gazeFreezeMs ? "" : " (off)", experiment.gazeJumpDeg.load(),
+    logf("experiment: gaze filter: a gaze within %.2f deg for %d ms is frozen%s, held %d ms more, then glides back; a "
+         "step over %.0f deg from the accepted gaze is followed once it holds %d ms with live samples, or moves on as "
+         "an eye movement%s; a lost gaze glides back over %d ms",
+         experiment.gazeFreezeTolDeg.load(), experiment.gazeFreezeMs.load(), experiment.gazeFreezeMs ? "" : " (off)",
+         experiment.gazeFreezeHoldMs.load(), experiment.gazeJumpDeg.load(), experiment.gazeConfirmMs.load(),
          experiment.gazeJumpDeg > 0 ? "" : " (off)", experiment.gazeRecentreMs.load());
     if (experiment.gazeTrace)
         log_line("experiment: gaze trace on ([experiment] gaze_trace=1): every gaze lookup and pick to "

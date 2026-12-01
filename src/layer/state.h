@@ -252,11 +252,15 @@ struct Experiment {
     // logs/gaze-trace-*.csv, the drops, jumps and stale gazes counted in the log; Ctrl+Alt+E marks a moment. Changes
     // nothing on screen (a quad view session also looks the eye gaze extension up, to compare it with the runtime's).
     bool gazeTrace = false;
-    // The gaze filter (quad/gaze_filter.h): [quad] gaze_freeze_ms (a tracker whose gaze keeps one value this long, while
-    // flagged tracked, is let go; 0: off), gaze_jump_deg (one sample this far from the last waits for the next to
-    // confirm it; 0: off). [quad] gaze_recentre_ms: a lost gaze glides back to the fixed box over this long (0: jumps).
+    // The gaze filter (quad/gaze_filter.h), [quad]: gaze_freeze_ms (a gaze within gaze_freeze_tol_deg of one value this
+    // long, while flagged tracked, is frozen; 0: off), held gaze_freeze_hold_ms more, then lost; gaze_jump_deg (a step
+    // this far from the accepted gaze is followed once it holds gaze_confirm_ms with live samples, or moves on as an eye
+    // movement; 0: off). gaze_recentre_ms: a lost gaze glides back to the fixed box over this long (0: jumps).
     std::atomic<int> gazeFreezeMs = 150;
-    std::atomic<double> gazeJumpDeg = 30;
+    std::atomic<double> gazeFreezeTolDeg = 0.03;
+    std::atomic<int> gazeFreezeHoldMs = 1000;
+    std::atomic<double> gazeJumpDeg = 15;
+    std::atomic<int> gazeConfirmMs = 100;
     std::atomic<int> gazeRecentreMs = 300;
     // The focus box's offset, degrees up and right (focus_offset.h): fixed, and added to a tracked gaze.
     std::atomic<int> fixedOffsetY = 0, gazeOffsetY = 0, fixedOffsetX = 0, gazeOffsetX = 0;
@@ -423,7 +427,7 @@ struct GazeThread {
     XrVector3f direction{0, 0, -1};
     XrTime directionTime = 0;
     XrSpace directionBase = XR_NULL_HANDLE;  // the space `direction` was located in (gaze_trace: a mismatch is counted)
-    bool frozen = false;  // the tracker's gaze is frozen (quad/gaze_filter.h): `direction` held only kFrozenHoldNs
+    bool frozen = false;  // the tracker's gaze is frozen (quad/gaze_filter.h): `direction` held gaze_freeze_hold_ms
     // For the log: lookups and their time since the last report.
     uint64_t lookups = 0;
     double lookupMs = 0, lookupMaxMs = 0;

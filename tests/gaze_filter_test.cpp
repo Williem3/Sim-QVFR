@@ -1,5 +1,5 @@
-// Offline check of the gaze filter (src/quad/gaze_filter.h): a frozen tracker and a one-sample glitch caught, a live
-// gaze and a real saccade let through.
+// Offline check of the gaze filter (src/quad/gaze_filter.h): a frozen tracker (exact, and with jitter under the
+// tolerance) and glitches caught (one sample, a few, held), a live gaze, real saccades and a settled jump let through.
 #include <cmath>
 #include <cstdio>
 
@@ -9,6 +9,7 @@
 namespace {
 
 using simqvfr::GazeFilter;
+using simqvfr::GazeFilterEvent;
 using simqvfr::GazeFilterSettings;
 using Verdict = GazeFilter::Verdict;
 
@@ -19,17 +20,26 @@ void dir(float (&d)[3], double yawDeg, double pitchDeg) {
     d[2] = static_cast<float>(-std::cos(y) * std::cos(p));
 }
 
+// A filter that has followed a live gaze (small noise) at (yaw, pitch) up to `t` ms.
+void settle(GazeFilter& f, double yaw, double pitch, double& t, const GazeFilterSettings& s) {
+    float d[3];
+    for (int i = 0; i < 10; ++i, t += 4) {
+        dir(d, yaw + 0.06 * (i % 3), pitch + 0.05 * (i % 2));
+        f.feed(d, t, s);
+    }
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN() {
-    const GazeFilterSettings s;
+    const GazeFilterSettings s;  // freeze 150 ms within 0.03 deg, jump 15 deg, confirm 100 ms / 2 samples / 8 deg
     float d[3];
 
     {  // A live fixation: noise changes every sample, never frozen.
         GazeFilter f;
         bool allLive = true;
         for (int i = 0; i < 500; ++i) {
-            dir(d, 5 + 0.05 * (i % 7), 10 + 0.03 * (i % 5));
+            dir(d, 5 + 0.05 * (i % 7), 10 + 0.04 * (i % 5));
             allLive &= f.feed(d, i * 4.0, s) == Verdict::Live;
         }
         check(allLive, "a live fixation (small noise every 4 ms for 2 s): live throughout");
@@ -37,59 +47,108 @@ int SIM_QVFR_TEST_MAIN() {
     {  // The same value repeated: live until freezeMs, then frozen, live again on a new value.
         GazeFilter f;
         dir(d, 4, 15);
-        Verdict v = Verdict::Live;
         bool liveEarly = true;
-        for (int i = 0; i <= 37; ++i) {  // 0..148 ms
-            v = f.feed(d, i * 4.0, s);
-            liveEarly &= v == Verdict::Live;
-        }
+        for (int i = 0; i <= 37; ++i)  // 0..148 ms
+            liveEarly &= f.feed(d, i * 4.0, s) == Verdict::Live;
         check(liveEarly, "the same value for 148 ms: still live (a tracker's repeat, not yet a freeze)");
         check(f.feed(d, 160, s) == Verdict::Frozen, "the same value for 160 ms: frozen");
         check(f.feed(d, 3000, s) == Verdict::Frozen, "still the same value at 3 s: frozen");
         dir(d, 4.5, 15.2);
         check(f.feed(d, 3004, s) == Verdict::Live, "a new value near it: live again");
     }
-    {  // A one-sample glitch 45 deg away, then the real gaze again: never taken.
+    {  // A frozen value whose low bits jitter (the VIEW lookup's head pose): under the tolerance, still frozen.
         GazeFilter f;
-        dir(d, -21, 19);
-        f.feed(d, 0, s);
-        dir(d, -21.2, 19.1);
-        f.feed(d, 4, s);
-        dir(d, 5, -32);
-        check(f.feed(d, 8, s) == Verdict::Unconfirmed, "one sample 55 deg off: unconfirmed (the last gaze stands)");
-        dir(d, -21.1, 19.0);
-        check(f.feed(d, 12, s) == Verdict::Live, "the next sample back where the eyes were: live");
-    }
-    {  // A glitch that then holds: unconfirmed, then frozen.
-        GazeFilter f;
-        dir(d, -21, 19);
-        f.feed(d, 0, s);
-        dir(d, -21.3, 19.2);
-        f.feed(d, 4, s);
-        dir(d, 5, -32);
-        bool neverLive = true;
-        for (int i = 2; i < 100; ++i) {
-            const Verdict v = f.feed(d, i * 4.0, s);
-            neverLive &= v != Verdict::Live;
+        Verdict v = Verdict::Live;
+        for (int i = 0; i <= 100; ++i) {
+            dir(d, -13.6 + 0.008 * ((i * 7) % 3 - 1), 8.9 + 0.006 * ((i * 5) % 3 - 1));
+            v = f.feed(d, i * 4.0, s);
         }
-        check(neverLive, "a far sample that then repeats: never followed (unconfirmed, then frozen)");
-        check(f.feed(d, 400, s) == Verdict::Frozen, "and frozen once it has held past freezeMs");
+        check(v == Verdict::Frozen, "a value jittering 0.01 deg (under gaze_freeze_tol_deg 0.03) for 400 ms: frozen");
+        GazeFilter g;
+        for (int i = 0; i <= 100; ++i) {  // a slow drift, 0.004 deg a sample: the run's first value is the reference
+            dir(d, -13.6 + 0.004 * i, 8.9);
+            v = g.feed(d, i * 4.0, s);
+        }
+        check(v == Verdict::Live, "a slow drift (0.4 deg in 400 ms) is not a freeze: the run restarts past 0.03 deg");
     }
-    {  // A real 40 deg saccade sampled in one step: taken on its second sample.
+    {  // A 3-frame glitch 45 deg away, then the real gaze again: never followed, the candidate dropped.
         GazeFilter f;
-        dir(d, -20, 0);
-        f.feed(d, 0, s);
-        dir(d, 20, 0);
-        check(f.feed(d, 4, s) == Verdict::Unconfirmed, "a 40 deg step: its first sample waits");
-        dir(d, 20.3, 0.2);
-        check(f.feed(d, 8, s) == Verdict::Live, "its second sample close by: live (a real move, one sample late)");
+        double t = 0;
+        settle(f, -21, 19, t, s);
+        bool held = true;
+        for (int i = 0; i < 3; ++i, t += 4) {
+            dir(d, 5 + 0.1 * i, -32 + 0.1 * i);
+            held &= f.feed(d, t, s) == Verdict::Unconfirmed;
+        }
+        check(held, "a 3-sample glitch 55 deg off: unconfirmed throughout (the last gaze stands)");
+        dir(d, -21.1, 19.0);
+        check(f.feed(d, t, s) == Verdict::Live && f.event().kind == GazeFilterEvent::Dropped,
+              "the next sample back where the eyes were: live, the candidate dropped");
     }
-    {  // Smaller saccades pass at once.
+    {  // A glitch that then holds (exactly, or jittering under the tolerance): never confirms.
         GazeFilter f;
-        dir(d, 0, 0);
-        f.feed(d, 0, s);
-        dir(d, 25, 0);
-        check(f.feed(d, 4, s) == Verdict::Live, "a 25 deg step: live at once (under jumpDeg)");
+        double t = 0;
+        settle(f, -21, 19, t, s);
+        bool neverLive = true;
+        for (int i = 0; i < 250; ++i, t += 4) {  // a second
+            dir(d, 5 + 0.005 * (i % 2), -32);
+            neverLive &= f.feed(d, t, s) != Verdict::Live;
+        }
+        check(neverLive, "a far sample that then holds for 1 s: never followed");
+    }
+    {  // A real saccade sampled coarsely: one leap over gaze_jump_deg, then moving on: followed within two samples.
+        GazeFilter f;
+        double t = 0;
+        settle(f, -20, 0, t, s);
+        dir(d, -3, 0);
+        check(f.feed(d, t, s) == Verdict::Unconfirmed, "a 17 deg leap: a candidate");
+        t += 4;
+        dir(d, 5, 0);
+        const Verdict a = f.feed(d, t, s);
+        t += 4;
+        dir(d, 12, 0);
+        const Verdict b = f.feed(d, t, s);
+        check(a == Verdict::Unconfirmed && b == Verdict::Live && f.event().kind == GazeFilterEvent::ConfirmedMove,
+              "the samples moving on (8 deg, 7 deg): followed 8 ms later as an eye movement");
+    }
+    {  // A saccade in steps under gaze_jump_deg: followed sample by sample.
+        GazeFilter f;
+        double t = 0;
+        settle(f, -20, 0, t, s);
+        bool allLive = true;
+        for (int i = 1; i <= 8; ++i, t += 4) {
+            dir(d, -20 + 5 * i, 0);
+            allLive &= f.feed(d, t, s) == Verdict::Live;
+        }
+        check(allLive, "a 40 deg saccade in 5 deg samples: live throughout");
+    }
+    {  // A 20 deg step that holds, live (noise), for 100 ms: followed then, not before.
+        GazeFilter f;
+        double t = 0;
+        settle(f, 0, 0, t, s);
+        const double start = t;
+        Verdict v = Verdict::Unconfirmed;
+        bool earlyHeld = true;
+        double at = -1;
+        for (int i = 0; i < 60 && v != Verdict::Live; ++i, t += 4) {
+            dir(d, 20 + 0.07 * (i % 3), 0.05 * (i % 2));
+            v = f.feed(d, t, s);
+            if (t - start < 100)
+                earlyHeld &= v == Verdict::Unconfirmed;
+            if (v == Verdict::Live)
+                at = t - start;
+        }
+        std::printf("     a 20 deg step held live: followed after %.0f ms\n", at);
+        check(earlyHeld, "a 20 deg step: the box stays for its first 100 ms");
+        check(v == Verdict::Live && f.event().kind == GazeFilterEvent::Confirmed && at >= 100 && at <= 108,
+              "a 20 deg step held live for 100 ms: followed then (confirmed by time)");
+    }
+    {  // Smaller steps pass at once.
+        GazeFilter f;
+        double t = 0;
+        settle(f, 0, 0, t, s);
+        dir(d, 12, 0);
+        check(f.feed(d, t, s) == Verdict::Live, "a 12 deg step: live at once (under gaze_jump_deg)");
     }
     {  // Off switches.
         GazeFilterSettings off;

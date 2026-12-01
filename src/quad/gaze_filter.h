@@ -1,15 +1,26 @@
 // The eye tracker's samples checked before the focus box follows them (gaze.cpp): a tracker that stops updating, or
-// sends one far-off sample, while it still flags the gaze tracked.
+// sends far-off samples, while it still flags the gaze tracked.
 //
 // Measured 2026-11-30 (LMU, Pimax Dream Air, gaze trace): the gaze, eye-in-head, kept the very same value for 0.3-4.2 s
 // at a time (12 times over a second in three minutes, most when looking up), every lookup flagged valid and tracked;
 // the box sat where the tracker last had the eyes ("it hits a wall"). Twice a single sample 40-57 deg off came and then
 // held ("the focus disappeared"). Before the session was FOCUSED the gaze was one constant value for 88 s.
 //
-// Frozen: no new value (eye-in-head, exactly as the runtime gave it) for `freezeMs`: a live tracker's noise changes it
-// every sample (the run's normal repeat: 4 ms). Unconfirmed: a sample more than `jumpDeg` from the last accepted one is
-// taken only when the next new sample lands within `confirmDeg` of it (a real saccade that size is several samples
-// long; a glitch is one); until then the last accepted gaze stands. Pure: no OpenXR calls, any thread (one per filter).
+// The gazefix1 run (2026-11-30) showed both checks as first written missing: the "same" value differed in its low bits
+// (the VIEW lookup's head pose), so an exact compare never saw a freeze (31% of the time the gaze stayed within 0.01 deg
+// for over 150 ms, 0 freezes found); and a glitch that held for a few samples confirmed itself on its second sample
+// (8 of 8 far samples followed; 14 excursions over 15 deg, out and back within 0.7 s, followed for up to 35 frames).
+//
+// Frozen: the gaze (eye-in-head) within `freezeTolDeg` of the value its run began with for `freezeMs` (measured against
+// the run's first value, so a slow drift can't keep it live). A live eye's noise leaves that in a few samples.
+// A jump: a sample more than `jumpDeg` from the last accepted gaze is a candidate; the last accepted gaze stands until
+//  - `confirmMs` have passed with at least `confirmSamples` changed samples (by the tolerance) all within `confirmDeg`
+//    of it: confirmed (a fixation there; a held glitch has no changed samples, so never confirms);
+//  - or the samples keep moving away from the accepted gaze, `kMoveSamples` steps of `kMoveStepDeg` or more: confirmed
+//    at once (an eye movement under way, sampled coarsely);
+//  - a sample back within `confirmDeg` of the accepted gaze drops it (an out-and-back glitch);
+//  - a sample far from both starts a new candidate.
+// Pure: no OpenXR calls, any thread (one per filter).
 #pragma once
 
 #include <cmath>
@@ -17,20 +28,35 @@
 namespace simqvfr {
 
 struct GazeFilterSettings {
-    double freezeMs = 150;   // 0: no freeze check
-    double jumpDeg = 30;     // 0: no jump check
+    double freezeMs = 150;      // 0: no freeze check
+    double freezeTolDeg = 0.03;  // "the same value": within this of the run's first
+    double jumpDeg = 15;        // 0: no jump check
     double confirmDeg = 8;
+    double confirmMs = 100;
+    int confirmSamples = 2;
+};
+
+// What the last feed decided about a jump, for the log and the trace.
+struct GazeFilterEvent {
+    enum Kind { None, Candidate, Confirmed, ConfirmedMove, Dropped, Replaced } kind = None;
+    double deg = 0;        // the candidate's distance from the accepted gaze
+    double pendingMs = 0;  // how long it had been pending
+    int samples = 0;       // changed samples near it meanwhile
 };
 
 class GazeFilter {
 public:
     enum class Verdict { Live, Frozen, Unconfirmed };
 
+    static constexpr int kMoveSamples = 2;
+    static constexpr double kMoveStepDeg = 1.0;
+
     // `dir` the gaze eye-in-head (unit vector, any frame that turns with the head), `nowMs` a steady clock.
     Verdict feed(const float (&dir)[3], double nowMs, const GazeFilterSettings& s) {
-        const bool changed = !have_ || dir[0] != raw_[0] || dir[1] != raw_[1] || dir[2] != raw_[2];
+        event_ = {};
+        const bool changed = !have_ || degrees(dir, runStart_) > s.freezeTolDeg;
         if (changed) {
-            copy(raw_, dir);
+            copy(runStart_, dir);
             changedMs_ = nowMs;
         }
         if (!have_) {
@@ -39,24 +65,63 @@ public:
             return Verdict::Live;
         }
         if (s.freezeMs > 0 && nowMs - changedMs_ > s.freezeMs)
-            return Verdict::Frozen;
-        if (s.jumpDeg > 0 && degrees(dir, accepted_) > s.jumpDeg) {
-            // The second new sample near the first far one: a real move.
-            if (pending_ && changed && degrees(dir, pendingDir_) <= s.confirmDeg) {
-                pending_ = false;
-                copy(accepted_, dir);
-                return Verdict::Live;
+            return pending_ ? Verdict::Unconfirmed : Verdict::Frozen;  // a frozen candidate never confirms
+        if (s.jumpDeg <= 0) {
+            pending_ = false;
+            copy(accepted_, dir);
+            return Verdict::Live;
+        }
+        const double fromAccepted = degrees(dir, accepted_);
+        if (pending_) {
+            const double pendingMs = nowMs - pendingSince_;
+            if (fromAccepted <= s.confirmDeg) {  // back where the eyes were: a glitch, out and back
+                set_event(GazeFilterEvent::Dropped, degrees(pendingDir_, accepted_), pendingMs);
+                return accept(dir);
             }
-            if (changed) {
-                pending_ = true;
+            if (!changed)
+                return Verdict::Unconfirmed;
+            // Moving on away from the accepted gaze, a step at a time: an eye movement.
+            const double lastFromAccepted = degrees(pendingLast_, accepted_);
+            if (fromAccepted >= lastFromAccepted + kMoveStepDeg && degrees(dir, pendingLast_) < s.jumpDeg) {
+                copy(pendingLast_, dir);
                 copy(pendingDir_, dir);
+                if (++moveSteps_ >= kMoveSamples) {
+                    set_event(GazeFilterEvent::ConfirmedMove, fromAccepted, pendingMs);
+                    return accept(dir);
+                }
+                return Verdict::Unconfirmed;
             }
+            if (degrees(dir, pendingDir_) <= s.confirmDeg) {  // settled near it
+                copy(pendingLast_, dir);
+                ++pendingSamples_;
+                if (pendingMs >= s.confirmMs && pendingSamples_ >= s.confirmSamples) {
+                    set_event(GazeFilterEvent::Confirmed, fromAccepted, pendingMs);
+                    return accept(dir);
+                }
+                return Verdict::Unconfirmed;
+            }
+            if (fromAccepted > s.jumpDeg) {  // somewhere else again, far: a new candidate
+                start_candidate(dir, nowMs);
+                event_.kind = GazeFilterEvent::Replaced;
+                event_.deg = fromAccepted;
+                return Verdict::Unconfirmed;
+            }
+            // Between: nearer the accepted gaze than a jump, away from the candidate: the eyes moved on, follow.
+            set_event(GazeFilterEvent::Dropped, degrees(pendingDir_, accepted_), pendingMs);
+            return accept(dir);
+        }
+        if (fromAccepted > s.jumpDeg) {
+            start_candidate(dir, nowMs);
+            event_.kind = GazeFilterEvent::Candidate;
+            event_.deg = fromAccepted;
             return Verdict::Unconfirmed;
         }
-        pending_ = false;
-        copy(accepted_, dir);
-        return Verdict::Live;
+        return accept(dir);
     }
+
+    // The last feed's jump decision (kind None: nothing to report).
+    const GazeFilterEvent& event() const { return event_; }
+    bool pending() const { return pending_; }
 
     void reset() { *this = GazeFilter{}; }
 
@@ -71,9 +136,30 @@ private:
         to[1] = from[1];
         to[2] = from[2];
     }
+    Verdict accept(const float (&dir)[3]) {
+        pending_ = false;
+        copy(accepted_, dir);
+        return Verdict::Live;
+    }
+    void start_candidate(const float (&dir)[3], double nowMs) {
+        pending_ = true;
+        copy(pendingDir_, dir);
+        copy(pendingLast_, dir);
+        pendingSince_ = nowMs;
+        pendingSamples_ = 0;
+        moveSteps_ = 0;
+    }
+    void set_event(GazeFilterEvent::Kind kind, double deg, double pendingMs) {
+        event_.kind = kind;
+        event_.deg = deg;
+        event_.pendingMs = pendingMs;
+        event_.samples = pendingSamples_;
+    }
     bool have_ = false, pending_ = false;
-    float raw_[3] = {}, accepted_[3] = {}, pendingDir_[3] = {};
-    double changedMs_ = 0;
+    float runStart_[3] = {}, accepted_[3] = {}, pendingDir_[3] = {}, pendingLast_[3] = {};
+    double changedMs_ = 0, pendingSince_ = 0;
+    int pendingSamples_ = 0, moveSteps_ = 0;
+    GazeFilterEvent event_;
 };
 
 }  // namespace simqvfr
