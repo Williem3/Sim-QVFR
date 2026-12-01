@@ -27,7 +27,15 @@ std::wstring value_text(const SliderSpec& s) {
     return (s.tenths ? tenths_text(s.value) : std::to_wstring(s.value)) + s.unit;
 }
 
-// A slider's label line and track in `r` (its width), at y.
+// The height of a slider's description wrapped in `w` (0: none), with its gap under the label line.
+float desc_height(const SliderSpec& s, float w) {
+    return s.desc.empty() ? 0 : 2 + app.canvas.measure_height(s.desc, t::kCallout, w);
+}
+
+// A slider's height in `w`: its label line, its description, its track.
+float slider_height(const SliderSpec& s, float w) { return kLineH + desc_height(s, w) + kTrackGap + 20; }
+
+// A slider's label line, description (wrapped under the label, as a switch's) and track in `w`, at y.
 void draw_slider(const SliderSpec& s, float x, float y, float w) {
     Canvas& cv = app.canvas;
     const std::wstring value = value_text(s);
@@ -41,7 +49,10 @@ void draw_slider(const SliderSpec& s, float x, float y, float w) {
     if (dw > 0)
         cv.text(s.detail, t::kCallout, {x + w - vw - dw, y, dw - 6, kLineH}, col(app.c->label_muted), Align::Trailing);
     cv.text(value, t::kValue, {x + w - vw, y, vw, kLineH}, col(app.c->label), Align::Trailing);
-    slider_track(s.id, {x, y + kLineH + kTrackGap, w, 20}, s.value, slider_range(s.id), false);
+    const float dh = desc_height(s, w);
+    if (dh > 0)
+        cv.text(s.desc, t::kCallout, {x, y + kLineH + 2, w, dh}, col(app.c->label_secondary), Align::Leading, false, true);
+    slider_track(s.id, {x, y + kLineH + dh + kTrackGap, w, 20}, s.value, slider_range(s.id), false);
 }
 
 // The ease of a reveal at `t` (0..1): fast at first, settling.
@@ -96,7 +107,7 @@ void Body::record(const std::wstring& label, const Rect& r) {
 
 void Body::slider(const SliderSpec& s) {
     gap();
-    const float y = y_ + h_, h = kLineH + kTrackGap + 20;
+    const float y = y_ + h_, h = slider_height(s, w_);
     if (draw_) {
         draw_slider(s, x_, y, w_);
         record(s.label, {x_, y, w_, h});
@@ -106,7 +117,7 @@ void Body::slider(const SliderSpec& s) {
 
 void Body::sliders(const SliderSpec& a, const SliderSpec& b) {
     gap();
-    const float y = y_ + h_, h = kLineH + kTrackGap + 20, cw = (w_ - kHalfGap) / 2;
+    const float y = y_ + h_, cw = (w_ - kHalfGap) / 2, h = std::max(slider_height(a, cw), slider_height(b, cw));
     if (draw_) {
         draw_slider(a, x_, y, cw);
         draw_slider(b, x_ + cw + kHalfGap, y, cw);
