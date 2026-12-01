@@ -162,6 +162,12 @@ bool v4d3d11_pad_eyes(XrSession session, std::vector<XrCompositionLayerProjectio
 // Frame generation: the image `chain` last showed (the output, focus layer or one of the game's chains) and its chain's
 // format. False: unknown.
 bool v4d3d11_submitted_image(XrSwapchain chain, ID3D11Texture2D** image, int64_t* format);
+// Frame generation's extrapolation: `chain` is the composed output and this frame (endFrames) was composed into it: its
+// eyes' outer views' tangents (EyeComposition::outerTan: left, right, up, down). False: not composed this frame.
+bool v4d3d11_composed_eyes(XrSwapchain chain, float (&outerTan)[2][4]);
+// [experiment] framegen_mode, framegen_motion_limit, framegen_suppression, framegen_debug (layer/framegen_warp.h), read
+// at launch (config.cpp).
+void framegen_configure(const wchar_t* ini);
 bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj,
                      std::vector<XrCompositionLayerProjectionView>& copy,
                      XrCompositionLayerProjectionView (*focus)[2] = nullptr, bool* layered = nullptr,

@@ -11,10 +11,15 @@
 // to it, every missed slot throttled, never early. The guards' order. Then the layer's own
 // xrWaitFrame with [experiment] framegen=1 in a game that isn't LMU: the runtime's wait as it is.
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
 #include "layer/framegen.h"
+#include "layer/framegen_warp.h"
+#include "engine/dlss_views_shaders.h"
+
+#include <d3dcompiler.h>
 #include "layer/layer.h"
 #include "test_util.h"
 
@@ -187,6 +192,7 @@ int SIM_QVFR_TEST_MAIN() {
         check(framegen_block(g) == FramegenBlock::NotComposited, "off without the layer's composition");
         g.composited = true;
         g.nativeQuad = g.turbo = g.frameGeneration = g.vectorXr = g.chained = g.otherThread = g.failed = true;
+        g.automaticIdle = true;
         check(framegen_block(g) == FramegenBlock::NativeQuad, "off under native quad views");
         g.nativeQuad = false;
         check(framegen_block(g) == FramegenBlock::Turbo, "off with turbo mode");
@@ -199,6 +205,9 @@ int SIM_QVFR_TEST_MAIN() {
         g.chained = false;
         check(framegen_block(g) == FramegenBlock::OtherThread, "off with the wait on another thread");
         g.otherThread = false;
+        g.automaticIdle = true;
+        check(framegen_block(g) == FramegenBlock::AutomaticIdle, "idle while Automatic finds the full rate held");
+        g.automaticIdle = false;
         check(framegen_block(g) == FramegenBlock::Failed, "off after the generated frames failed");
         g.failed = false;
         check(framegen_block(g) == FramegenBlock::None, "armed otherwise");
@@ -380,6 +389,86 @@ int SIM_QVFR_TEST_MAIN() {
         for (int i = 0; i < 20; ++i)
             run.frame(kPeriod * 13 / 10);
         check(run.pacer.lead() == 2 * kPeriod, "the lead is the fake runtime's two periods");
+    }
+    {  // The warp's motion map (framegen_warp.h): the outer view's vectors through the compositor's mapping.
+        WarpGeometry g;
+        const float tan[4] = {-1.2f, 0.9f, 1.0f, -1.0f};  // a canted eye: left, right, up, down
+        std::memcpy(g.outTan, tan, sizeof(tan));
+        std::memcpy(g.outerTan, tan, sizeof(tan));
+        g.outW = 2000, g.outH = 1800, g.vecW = 1000, g.vecH = 900;
+        const Vec2 uv = warp_outer_uv(g, 500, 450);
+        check(close_to(uv.x, 0.25, 1e-5) && close_to(uv.y, 0.25, 1e-5), "the same FOV: the output's place is the outer view's");
+        const Vec2 k = warp_vector_scale(g);
+        check(close_to(k.x, 2.0, 1e-5) && close_to(k.y, 2.0, 1e-5), "the outer view at half the pixels: its vectors twice as long");
+        // An output wider than the outer view (the helmet's uncropped eye): its edge beyond the outer view's uv.
+        WarpGeometry wide = g;
+        wide.outTan[0] = -1.5f;
+        check(warp_outer_uv(wide, 0, 900).x < 0, "an output wider than the outer view: no vectors beyond it");
+        const float tanOuter[4] = {-0.6f, 0.45f, 0.5f, -0.5f};  // the outer view half the output's tangents
+        WarpGeometry half = g;
+        std::memcpy(half.outerTan, tanOuter, sizeof(tanOuter));
+        const Vec2 kh = warp_vector_scale(half);
+        check(close_to(kh.x, 1.0, 1e-5) && close_to(kh.y, 1.0, 1e-5), "its pixels per tangent against the output's");
+    }
+    {  // The push: half a game frame on, against the vectors (towards the frame before), at most the limit.
+        const Vec2 f = warp_push({10, -4}, 0);
+        check(close_to(f.x, -5, 1e-6) && close_to(f.y, 2, 1e-6), "half a frame on: minus half the vector");
+        const Vec2 limited = warp_push({100, 0}, 20);
+        check(close_to(limited.x, -20, 1e-4) && close_to(limited.y, 0, 1e-6), "the push clamped to the limit");
+        const WarpThresholds off = warp_thresholds(0), full = warp_thresholds(100), def = warp_thresholds(90);
+        check(!off.on && full.on && def.on && full.residualPx < def.residualPx && def.motionPx < 48 &&
+                  full.depthRatio < def.depthRatio,
+              "suppression 0 off; stronger, tighter thresholds");
+    }
+    {  // The gather on a car moving right 12 px a frame (6 at half a frame) over a still, far background.
+        const auto in_car = [](Vec2 p) { return p.x >= 40 && p.x < 60; };
+        const auto push = [&](Vec2 p) { return in_car(p) ? Vec2{6, 0} : Vec2{0, 0}; };
+        const auto distance = [&](Vec2 p) { return in_car(p) ? 5.0f : 100.0f; };
+        const WarpThresholds t = warp_thresholds(90);
+        const WarpSample bg = warp_gather({30, 10}, push, distance, t);
+        check(close_to(bg.from.x, 30, 1e-6) && !bg.moved && !bg.suppressed, "the background stays");
+        const WarpSample car = warp_gather({50, 10}, push, distance, t);
+        check(close_to(car.from.x, 44, 1e-6) && car.moved && !car.suppressed && car.residual < 1e-4,
+              "the car read 6 px back: it moved on half a frame");
+        // Past its old front edge the gather from q finds the still background (a gather's known gap: the car's
+        // leading 6 px show what was there in frame N, as a plain copy would).
+        const WarpSample front = warp_gather({63, 10}, push, distance, t);
+        check(close_to(front.from.x, 63, 1e-6) && !front.suppressed, "past the car's old front edge: frame N's pixel");
+        const WarpSample uncovered = warp_gather({42, 10}, push, distance, t);
+        check(uncovered.suppressed && close_to(uncovered.from.x, 42, 1e-6),
+              "what the car uncovered: suppressed, the unwarped pixel");
+        const WarpSample loose = warp_gather({42, 10}, push, distance, warp_thresholds(0));
+        check(!loose.suppressed, "suppression off: the gather's pixel whatever it is");
+    }
+    {  // The disocclusion test: the gather settles on a far pixel moving otherwise than q's near surface.
+        // A near object over [50, 60) moving left 20 px a frame (push -10); everything else far, moving right (push 15).
+        const auto in_near = [](Vec2 p) { return p.x >= 50 && p.x < 60; };
+        const auto push = [&](Vec2 p) { return in_near(p) ? Vec2{-10, 0} : Vec2{15, 0}; };
+        const auto distance = [&](Vec2 p) { return in_near(p) ? 3.0f : 200.0f; };
+        const WarpSample s = warp_gather({55, 0}, push, distance, warp_thresholds(90));
+        check(s.suppressed && s.residual < 1e-4 && close_to(s.from.x, 55, 1e-6),
+              "settled on a far pixel of another motion than q's near one: disoccluded, suppressed");
+        const WarpSample kept = warp_gather({55, 0}, push, distance, warp_thresholds(0));
+        check(!kept.suppressed && close_to(kept.from.x, 40, 1e-6), "suppression off: the far pixel read");
+    }
+    {  // The shaders compile (the warp's, and frame generation's vectors in engine/dlss_views_shaders.h).
+        const auto compiles = [](const char* source, size_t size, const char* entry, const char* profile) {
+            ID3DBlob* code = nullptr;
+            ID3DBlob* errors = nullptr;
+            const bool ok = SUCCEEDED(D3DCompile(source, size, "check", nullptr, nullptr, entry, profile, 0, 0, &code, &errors));
+            if (!ok && errors)
+                std::printf("%s\n", static_cast<const char*>(errors->GetBufferPointer()));
+            if (code)
+                code->Release();
+            if (errors)
+                errors->Release();
+            return ok;
+        };
+        check(compiles(kWarpShader, sizeof(kWarpShader) - 1, "vs", "vs_5_0") &&
+                  compiles(kWarpShader, sizeof(kWarpShader) - 1, "ps", "ps_5_0"),
+              "the warp's shaders compile");
+        check(compiles(simqvfr::kFramegenVectorsShader, sizeof(simqvfr::kFramegenVectorsShader) - 1, "ps", "ps_5_0"),
+              "frame generation's vectors' shader compiles");
     }
     {  // Through the layer: framegen asked for in a game that isn't LMU: off, the runtime's wait as it is.
         static int waits = 0;

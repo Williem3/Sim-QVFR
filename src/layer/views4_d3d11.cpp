@@ -934,6 +934,9 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
     }
     if (!ok)
         return fallback("compose failed");
+    for (int e = 0; e < 2; ++e)  // frame generation's motion map (layer/framegen_warp.h)
+        std::memcpy(v4d3d11.fgOuterTan[e], eyes[e].outerTan, sizeof(v4d3d11.fgOuterTan[e]));
+    v4d3d11.fgComposedFrame = endFrames;
     {
         FramePartTimer part(FramePart::helmet);
         views4_helmet_layer(helmet, helmetFrame, eyes, views);
@@ -961,6 +964,14 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
 
 // Frame generation (layer/framegen.cpp): the image `chain` last showed (the layer's output or focus layer chain, or
 // one of the game's), with the format its chain was made with. False: not a chain known here.
+bool v4d3d11_composed_eyes(XrSwapchain chain, float (&outerTan)[2][4]) {
+    std::lock_guard guard(v4d3d11.mutex);
+    if (chain == XR_NULL_HANDLE || chain != v4d3d11.outChain || v4d3d11.fgComposedFrame != endFrames)
+        return false;
+    std::memcpy(outerTan, v4d3d11.fgOuterTan, sizeof(outerTan));
+    return true;
+}
+
 bool v4d3d11_submitted_image(XrSwapchain chain, ID3D11Texture2D** image, int64_t* format) {
     std::lock_guard guard(v4d3d11.mutex);
     if (chain == XR_NULL_HANDLE)

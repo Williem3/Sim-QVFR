@@ -95,6 +95,34 @@ Out ps(float4 pos : SV_Position) {
 }
 )";
 
+// Frame generation's vectors (DlssRun::framegenVectors): the view's vectors as made (the world's, the car's box, moving
+// objects, the optical flow's) less the head's own motion between the frames, which the runtime's reprojection of a
+// generated frame already makes: what moves in the head's frame (the car's travel past the world, other cars), in the
+// view's render pixels, towards the frame before (as the vectors). The cockpit comes out still. Its constants are the
+// vectors' (their first five, the same layout); extra.x 0 (no eye pose: no head view) leaves the vectors as they are.
+inline constexpr char kFramegenVectorsShader[] = R"(
+cbuffer C : register(b0) {
+    row_major float4x4 R;
+    row_major float4x4 R2;   // this frame's clip -> the frame before's, through the head's view (its motion alone)
+    float4 js;               // this frame's clip shift x, y; the view's width, height
+    float4 origin;
+    float4 extra;            // x: 1 with the head's view (the eye's pose)
+};
+Texture2D<float2> vectorsIn : register(t0);
+Texture2D<float> depthIn : register(t1);
+float2 ps(float4 pos : SV_Position) : SV_Target0 {
+    int2 p = int2(pos.xy);
+    float2 v = vectorsIn.Load(int3(p, 0));
+    if (extra.x <= 0)
+        return v;
+    float d = depthIn.Load(int3(p, 0));
+    float2 ndc = float2(pos.x / js.z * 2 - 1, 1 - pos.y / js.w * 2);
+    float4 before = mul(float4(ndc, d, 1), R2);
+    float2 head = before.w > 1e-6 ? (before.xy / before.w - (ndc - js.xy)) * float2(0.5 * js.z, -0.5 * js.w) : float2(0, 0);
+    return v - head;
+}
+)";
+
 // The gate: over a 64x64 grid, 16 points a cell, apart for the world (first target) and what is taken for the player's
 // car (in its box, its vector the head's motion alone; with the box off: nearer than 8 m, the world's vectors; second
 // target), each point looked up in the frame before at its own jitter (that frame was rendered with it). Its colour,

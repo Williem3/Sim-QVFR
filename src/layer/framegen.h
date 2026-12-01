@@ -53,6 +53,7 @@ enum class FramegenBlock {
     VectorXr,         // VectorXR's frame generation: its layer loaded, or xrEndFrame outnumbering xrBeginFrame
     Chained,          // the game chains structures into xrWaitFrame
     OtherThread,      // the game waits on another thread than it ends frames on (the copy needs its D3D11 context)
+    AutomaticIdle,    // Automatic 2x: the game holds the full rate, so no frame is generated (to come; Fixed never)
     Failed,           // the generated frames failed at the runtime: off for the session
 };
 
@@ -67,6 +68,7 @@ struct FramegenGuards {
     bool vectorXr = false;
     bool chained = false;
     bool otherThread = false;
+    bool automaticIdle = false;  // Automatic 2x's decision (framegen.cpp framegen_automatic_idle)
     bool failed = false;
 };
 
@@ -91,6 +93,8 @@ inline FramegenBlock framegen_block(const FramegenGuards& g) {
         return FramegenBlock::Chained;
     if (g.otherThread)
         return FramegenBlock::OtherThread;
+    if (g.automaticIdle)
+        return FramegenBlock::AutomaticIdle;
     if (g.failed)
         return FramegenBlock::Failed;
     return FramegenBlock::None;
@@ -110,6 +114,7 @@ inline const char* framegen_log_line(FramegenBlock b) {
     case FramegenBlock::VectorXr: return "framegen: off (VectorXR frame generation)";
     case FramegenBlock::Chained: return "framegen: off (the game chains structures into xrWaitFrame)";
     case FramegenBlock::OtherThread: return "framegen: off (the game waits for frames on another thread than it ends them)";
+    case FramegenBlock::AutomaticIdle: return "framegen: idle (Automatic: the game holds the full rate)";
     case FramegenBlock::Failed: return "framegen: off for this session (the generated frames failed at the runtime)";
     }
     return "framegen: off";

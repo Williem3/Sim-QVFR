@@ -267,6 +267,14 @@ public:
             wchar_t fsrFolder[MAX_PATH] = {};
             GetPrivateProfileStringW(L"experiment", L"lmu_fsr_folder", L"", fsrFolder, MAX_PATH, s.ini);
             dlss.fsrFolder = fsrFolder;
+            // Frame generation's extrapolation (layer/framegen.h; [experiment] framegen=1, framegen_mode=extrapolate, the
+            // default): the eyes' vectors without the head's motion, made at each eye pass, with DLSS or (DLSS off) for
+            // them alone. framegen_mode=copy: the plain copy, no vectors.
+            {
+                wchar_t mode[32] = {};
+                GetPrivateProfileStringW(L"experiment", L"framegen_mode", L"extrapolate", mode, 32, s.ini);
+                dlss.framegenVectors = key(L"framegen", 0) != 0 && _wcsicmp(mode, L"copy") != 0 && run.trackerDrives;
+            }
             if (dlss.views && !run.trackerDrives) {
                 simqvfr::log_line("lmu dlss: asked for, but this run has no multi-view path: off");
                 dlss.views = 0;

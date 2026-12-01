@@ -65,6 +65,14 @@ struct Slot {  // a view: eye 0, eye 1, focus 0, focus 1; focus 0 and 1 over a b
     fsr::View* fsrView = nullptr;  // AMD FSR's context instead (DlssRun::upscaler): its shared textures are depth,
                                    // vectors, output and colourIn
     int backend = -1;              // the upscaler it was made by (State::backend)
+    bool plain = false;            // made for frame generation's vectors alone (DlssRun::framegenVectors, DLSS off)
+    // Frame generation's vectors (eyes only): the vectors less the head's motion, and the frame they were made in.
+    ComPtr<ID3D11Texture2D> fgVectors;
+    ComPtr<ID3D11RenderTargetView> fgVectorsRtv;
+    ComPtr<ID3D11ShaderResourceView> fgVectorsSrv;
+    unsigned long long fgFrame = 0;
+    double fgDepthTerms[2] = {};
+    bool fgHead = false;
     bool infinite = false;         // FSR: made for an infinite far plane
     ComPtr<ID3D11Texture2D> colourIn;  // FSR: the view's colour copied in (FSR reads no sub-rectangle of the scene)
     bool refused = false;  // the feature couldn't be made at this size
@@ -131,6 +139,10 @@ struct State {
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> vectorsMs, vectorsSs, check, stretch, bandOutside;
     ComPtr<ID3D11PixelShader> checkVec;  // the gate over vectors the game's side gave (DlssPass::vectorsScene)
+    ComPtr<ID3D11PixelShader> framegenVectors;  // kFramegenVectorsShader
+    // DlssRun::framegenVectors with DLSS off: the eyes run for their vectors alone; the player's jitter, kept for DLSS.
+    bool vectorsOnly = false;
+    bool jitterAsked = true;
     // Views evaluated at a lowered exposure (the lights' glow) since the last line, and since the module started.
     unsigned long long glowViews = 0, glowViewsTotal = 0;
     bool glowFsrSaid = false;  // the glow asked for while FSR runs the views (not under FSR), said once
@@ -334,6 +346,7 @@ bool initialize(ID3D11DeviceContext* context) {
     const auto checkVec = compile(kCheckShader, "ps", "ps_5_0", vec);
     const auto stretch = compile(kStretchShader, "ps", "ps_5_0", nullptr);
     const auto bandOutside = compile(kBandOutsideShader, "ps", "ps_5_0", nullptr);
+    const auto framegenVectors = compile(kFramegenVectorsShader, "ps", "ps_5_0", nullptr);
     if (d.cfg.lightGlow == kLightGlowBrightLights)
         say("the lights' glow: Bright lights (the drawn view's peaks merged over the upscaler's output, DLSS's exposure "
             "its own; floor %.2f, ratio %.2f, strength %.2f)",
@@ -356,7 +369,8 @@ bool initialize(ID3D11DeviceContext* context) {
     };
     if (!made(psMs, d.vectorsCopyMs) || !made(copyMs, d.depthCopyMs) || !made(copySs, d.depthCopySs) ||
         !made(measureMs, d.measureMs) || !made(measureSs, d.measureSs) || !made(keepFarMs, d.keepFarMs) ||
-        !made(keepFarSs, d.keepFarSs) || !made(bandOutside, d.bandOutside) || !made(checkVec, d.checkVec)) {
+        !made(keepFarSs, d.keepFarSs) || !made(bandOutside, d.bandOutside) || !made(checkVec, d.checkVec) ||
+        !made(framegenVectors, d.framegenVectors)) {
         give_up("its shaders couldn't be made");
         return false;
     }
@@ -503,6 +517,8 @@ void release_slot(Slot& s) {
 // The upscaler the run asks for, started (once a session each; a second start answers as the first did). False: it
 // couldn't start (given up for the session, the log says why).
 bool start_backend() {
+    if (d.vectorsOnly)  // frame generation's vectors alone: no upscaler
+        return true;
     const int want = wanted_backend();
     if (d.backend == want)
         return true;
@@ -550,6 +566,49 @@ bool start_backend() {
     return true;
 }
 
+// Frame generation's vectors' texture for an eye's slot (DlssRun::framegenVectors).
+bool make_framegen_vectors(Slot& s, unsigned w, unsigned h) {
+    const UINT bind = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    return make(s.fgVectors, w, h, DXGI_FORMAT_R16G16_FLOAT, bind) &&
+           SUCCEEDED(d.device->CreateRenderTargetView(s.fgVectors.Get(), nullptr, &s.fgVectorsRtv)) &&
+           SUCCEEDED(d.device->CreateShaderResourceView(s.fgVectors.Get(), nullptr, &s.fgVectorsSrv));
+}
+
+// Vectors only (DlssRun::framegenVectors, DLSS off): an eye's depth, vectors and frame generation's vectors (and the
+// flow's depth before), no feature. Made at once for a new size (no feature to settle).
+bool ensure_plain(Slot& s, int index, unsigned w, unsigned h, DXGI_FORMAT format, bool inverted) {
+    if (s.feature || s.fsrView || s.plain)
+        release_slot(s);
+    s = Slot{};
+    s.width = s.outWidth = w;
+    s.height = s.outHeight = h;
+    s.format = format;
+    s.inverted = inverted;
+    s.backend = d.backend;
+    s.plain = true;
+    const UINT targets = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    bool ok = index < 2 && make(s.depth, w, h, DXGI_FORMAT_R32_FLOAT, targets) &&
+              make(s.vectors, w, h, DXGI_FORMAT_R16G16_FLOAT, targets | D3D11_BIND_UNORDERED_ACCESS) &&
+              SUCCEEDED(d.device->CreateRenderTargetView(s.depth.Get(), nullptr, &s.depthRtv)) &&
+              SUCCEEDED(d.device->CreateRenderTargetView(s.vectors.Get(), nullptr, &s.vectorsRtv)) &&
+              SUCCEEDED(d.device->CreateShaderResourceView(s.depth.Get(), nullptr, &s.depthSrv)) &&
+              SUCCEEDED(d.device->CreateShaderResourceView(s.vectors.Get(), nullptr, &s.vectorsSrv)) &&
+              make_framegen_vectors(s, w, h);
+    if (ok && flow::wanted())  // the flow's depth test: the frame before's depth
+        ok = make(s.depthBefore, w, h, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE) &&
+             SUCCEEDED(d.device->CreateShaderResourceView(s.depthBefore.Get(), nullptr, &s.depthBeforeSrv));
+    if (!ok) {
+        say("view %d: frame generation's vectors' textures at %ux%u couldn't be made", index, w, h);
+        s = Slot{};
+        s.width = s.outWidth = w, s.height = s.outHeight = h, s.format = format, s.inverted = inverted;
+        s.backend = d.backend;
+        s.refused = true;
+        return false;
+    }
+    say("view %d: vectors for frame generation alone at %ux%u (DLSS off)", index, w, h);
+    return true;
+}
+
 // The view's feature and textures at these sizes, drawn at w x h and made into ow x oh (made again when they change: a
 // live resolution change, super resolution starting or stopping, another upscaler).
 bool ensure(ID3D11DeviceContext* context, Slot& s, int index, unsigned w, unsigned h, unsigned ow, unsigned oh,
@@ -560,8 +619,11 @@ bool ensure(ID3D11DeviceContext* context, Slot& s, int index, unsigned w, unsign
     const bool infinite = amd && d.cameraInfinite;
     s.waiting = false;
     if (s.width == w && s.height == h && s.outWidth == ow && s.outHeight == oh && s.format == format &&
-        s.inverted == inverted && s.preset == preset && s.backend == d.backend && s.infinite == infinite)
-        return s.feature != nullptr || s.fsrView != nullptr;
+        s.inverted == inverted && s.preset == preset && s.backend == d.backend && s.infinite == infinite &&
+        s.plain == d.vectorsOnly)
+        return s.feature != nullptr || s.fsrView != nullptr || s.plain;
+    if (d.vectorsOnly)
+        return ensure_plain(s, index, w, h, format, inverted);
     // Only its size changed (live resolution): made again once the size has settled (kResizeSettleMs).
     if ((s.feature || s.fsrView) && s.format == format && s.inverted == inverted && s.preset == preset &&
         s.backend == d.backend && s.infinite == infinite) {
@@ -578,7 +640,7 @@ bool ensure(ID3D11DeviceContext* context, Slot& s, int index, unsigned w, unsign
         }
         d.resizedFrame = d.frame;
     }
-    if (s.feature || s.fsrView) {
+    if (s.feature || s.fsrView || s.plain) {
         release_slot(s);
         ++d.recreated;
     }
@@ -619,6 +681,8 @@ bool ensure(ID3D11DeviceContext* context, Slot& s, int index, unsigned w, unsign
     if (ok && (d.cfg.gate || flow::wanted()))  // the gate's and the flow's depth test: the frame before's depth
         ok = make(s.depthBefore, w, h, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE) &&
              SUCCEEDED(d.device->CreateShaderResourceView(s.depthBefore.Get(), nullptr, &s.depthBeforeSrv));
+    if (ok && d.cfg.framegenVectors && index < 2)  // frame generation's vectors (the eyes')
+        ok = make_framegen_vectors(s, w, h);
     if (ok && !amd)
         s.feature = ngx::create(context, w, h, ow, oh, inverted, preset, result, !d.cfg.ldrInput);
     QueryPerformanceCounter(&t1);
@@ -1394,6 +1458,39 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
         }
     }
 
+    // Frame generation's vectors (the eyes'): the vectors as they stand (the flow merged in) less the head's motion.
+    if (index < 2 && s.fgVectorsRtv && d.framegenVectors) {
+        if (ok) {
+            context->UpdateSubresource(d.constants.Get(), 0, nullptr, &c, 0, 0);
+            context->OMSetRenderTargets(1, s.fgVectorsRtv.GetAddressOf(), nullptr);
+            ID3D11ShaderResourceView* fgIn[2] = {s.vectorsSrv.Get(), s.depthSrv.Get()};
+            context->PSSetShaderResources(0, 2, fgIn);
+            draw_triangle(context, d.framegenVectors.Get(), w, h);
+            ID3D11ShaderResourceView* fgNone[2] = {};
+            context->PSSetShaderResources(0, 2, fgNone);
+            context->OMSetRenderTargets(0, nullptr, nullptr);
+        } else {  // no frame before: nothing moved
+            const float zero[4] = {};
+            context->ClearRenderTargetView(s.fgVectorsRtv.Get(), zero);
+        }
+        s.fgFrame = d.frame;
+        s.fgDepthTerms[0] = depthTerms[0];
+        s.fgDepthTerms[1] = depthTerms[1];
+        s.fgHead = car.on;
+    }
+    if (s.plain) {  // vectors only: nothing evaluated
+        if (!flow::wanted() && s.depthBefore)
+            context->CopyResource(s.depthBefore.Get(), s.depth.Get());
+        ++s.runs;
+        s.beforeUnjittered[0] = unjittered[0];
+        s.beforeUnjittered[1] = unjittered[1];
+        s.beforeShift[0] = s.beforeShift[1] = 0;
+        s.beforeFrame = d.frame;
+        s.haveBefore = true;
+        s.beforeBandTop = y;
+        return true;
+    }
+
     if (d.cfg.gate) {  // the frame as the game made it, kept for the next frame's check
         s.colourAt = 1 - s.colourAt;
         const D3D11_BOX box{x, y, 0, x + w, y + h, 1};
@@ -1893,13 +1990,26 @@ void dlss_start(const DlssRun& run) {
         d.cfg.fsrWhereNoDlss = false;
     }
     d.backend = d.ready ? d.backend : -1;
+    // Frame generation's vectors with DLSS off: the eyes run for them alone (no upscaler, no jitter).
+    d.jitterAsked = run.jitter;
+    d.vectorsOnly = d.cfg.framegenVectors && !d.cfg.views;
+    if (d.vectorsOnly) {
+        d.cfg.views = 1;
+        d.cfg.jitter = false;
+        d.cfg.gate = false;
+        say("frame generation's vectors with DLSS off: the eyes' depth and vectors alone (no upscaler, no jitter; the car's "
+            "box %s, moving objects and the optical flow as with DLSS)",
+            d.cfg.car ? "on" : "off");
+    } else if (d.cfg.framegenVectors) {
+        say("frame generation's vectors: from DLSS's own (the head's motion taken out)");
+    }
     char focusMode[160] = "";
     if (d.cfg.views >= 2 && d.cfg.focusScale < 100)
         std::snprintf(focusMode, sizeof(focusMode), ", DLSS %s on the focus views (drawn at %d%% of their size each way, "
                       "upscaled)", dlss::focus_mode_name(d.cfg.focusScale), d.cfg.focusScale);
     else if (d.cfg.views >= 2)
         std::snprintf(focusMode, sizeof(focusMode), " and the focus views");
-    if (d.cfg.views)
+    if (d.cfg.views && !d.vectorsOnly)
         say("DLAA on the eyes%s after each eye pass's scene (its multisample resolve, or with MSAA off "
                       "before the post-processing reads it) (jitter %s, vectors %s, depth "
                       "%s, the car %s: a box %.2f m left, %.2f right, %.2f down, %.2f up, %.2f front, %.2f back of the "
@@ -2003,7 +2113,7 @@ void dlss_focus_jitter(int eye, unsigned focusWidth, unsigned focusHeight, float
 
 bool dlss_mip_bias(int eye, float& focus, float& eyeBias) {
     focus = eyeBias = 0;
-    if (eye < 0 || eye > 1 || !dlss_wanted() || d.cfg.textureSharpening <= 0)
+    if (eye < 0 || eye > 1 || !dlss_wanted() || d.vectorsOnly || d.cfg.textureSharpening <= 0)
         return false;
     const double scale = dlss_focus_scale();  // render over output: 1 under DLAA
     std::lock_guard guard(d.mutex);
@@ -2363,6 +2473,7 @@ void dlss_shutdown() {
     d.vs.Reset();
     d.vectorsMs.Reset();
     d.vectorsSs.Reset();
+    d.framegenVectors.Reset();
     d.check.Reset();
     d.stretch.Reset();
     d.bandOutside.Reset();
@@ -2490,8 +2601,12 @@ namespace {
 auto kLiveSettle = std::chrono::milliseconds(500);
 
 // Does `l` make features again (or release them)?
+// The views a live setting asks for: the eyes and the focus views, or (DLSS off) the eyes for frame generation's
+// vectors alone (DlssRun::framegenVectors), or none.
+int live_views(const DlssLive& l) { return l.on ? 2 : d.cfg.framegenVectors ? 1 : 0; }
+
 bool live_remakes(const DlssLive& l) {
-    const int views = l.on ? 2 : 0;
+    const int views = live_views(l);
     const int scale = (std::max)(33, (std::min)(100, l.focusScale));
     return views != d.cfg.views || scale != d.cfg.focusScale || l.preset != d.cfg.preset || l.eyePreset != d.cfg.eyePreset ||
            l.upscaler != d.cfg.upscaler;
@@ -2529,14 +2644,15 @@ void apply_live_sharpening(const DlssLive& l) {
 
 // The player's change, between frames on the render thread (dlss_frame_end). `changes`: the dlss_live calls it gathers.
 void apply_live(const DlssLive& l, unsigned changes) {
-    const int views = l.on ? 2 : 0;
+    const int views = live_views(l);
+    const bool vectorsOnly = !l.on && views == 1;
     const int scale = (std::max)(33, (std::min)(100, l.focusScale));
     const bool was = d.cfg.views > 0 && !d.off;
     apply_live_sharpening(l);
     if (!live_remakes(l))
         return;
     const bool otherUpscaler = l.upscaler != d.cfg.upscaler;
-    if ((!views && d.cfg.views) || otherUpscaler) {  // off (NGX and FSR stay started until the session ends), or
+    if ((!views && d.cfg.views) || otherUpscaler || vectorsOnly != d.vectorsOnly) {  // off (NGX and FSR stay started until the session ends), or
         for (Slot& s : d.slots)                       // the other upscaler's to make
             release_slot(s);
     }
@@ -2546,12 +2662,14 @@ void apply_live(const DlssLive& l, unsigned changes) {
             d.off = false;  // on again: a session's earlier refusal (NGX, the features) is tried once more
         d.cfg.upscaler = l.upscaler;
         d.cfg.views = views;
+        d.vectorsOnly = vectorsOnly;
+        d.cfg.jitter = vectorsOnly ? false : d.jitterAsked;
         d.cfg.focusScale = scale;
         d.cfg.preset = l.preset;
         d.cfg.eyePreset = l.eyePreset;
         d.phases = views >= 2 ? dlss::jitter_phases(scale / 100.0) : dlss::kJitterPhases;
         d.focusSrOff = false;  // a new mode is tried afresh
-        if (!views) {
+        if (!views || vectorsOnly) {
             d.lastFrameOk = false;
             d.focusOk[0] = d.focusOk[1] = false;
             d.eye[0] = d.eye[1] = d.focus[0] = d.focus[1] = Jitter{};
@@ -2562,7 +2680,10 @@ void apply_live(const DlssLive& l, unsigned changes) {
     if (otherUpscaler)
         say("live: the upscaler is now %s%s", backend_name(wanted_backend()),
             wanted_backend() != l.upscaler ? " (the GPU is AMD's)" : "");
-    if (!views)
+    if (vectorsOnly)
+        say("live: off (the features released; the eyes' vectors kept for frame generation; %u change%s)", changes,
+            changes == 1 ? "" : "s");
+    else if (!views)
         say("live: off (the features released; %u change%s)", changes, changes == 1 ? "" : "s");
     else
         say("live: %s on the eyes (preset %s), the focus views %s (%d%%, preset %s), %u jitter phases (%u change%s "
@@ -2618,6 +2739,26 @@ void dlss_stretch_focus(ID3D11DeviceContext* context, ID3D11Resource* resolved, 
                         unsigned ow, unsigned oh) {
     if (context && (w < ow || h < oh))
         stretch_focus(context, resolved, x, w, h, ow, oh);
+}
+
+bool dlss_vectors_only() { return d.vectorsOnly && dlss_wanted(); }
+
+bool dlss_framegen_vectors(int eye, FramegenVectors& out) {
+    out = {};
+    if (eye < 0 || eye > 1 || !d.cfg.framegenVectors || !dlss_wanted())
+        return false;
+    const Slot& s = d.slots[eye];
+    if (!s.fgVectorsSrv || !s.depthSrv || !s.fgFrame)
+        return false;
+    out.motion = s.fgVectorsSrv.Get();
+    out.depth = s.depthSrv.Get();
+    out.width = s.width;
+    out.height = s.height;
+    out.depthTerms[0] = s.fgDepthTerms[0];
+    out.depthTerms[1] = s.fgDepthTerms[1];
+    out.fresh = s.fgFrame + 1 == d.frame;  // made in the frame dlss_frame_end last ended
+    out.headRemoved = s.fgHead;
+    return true;
 }
 
 void dlss_frame_end(unsigned long long frame) {

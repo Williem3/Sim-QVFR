@@ -556,6 +556,10 @@ struct V4D3D11 {
     // their chains were made with (UINT32_MAX: none since the chain was made).
     uint32_t outLast = UINT32_MAX, focusLast = UINT32_MAX;
     int64_t outFormat = 0, focusFormat = 0;
+    // ... and the last composition's outer views' tangents (EyeComposition::outerTan) and its frame (endFrames): the
+    // extrapolation's motion map takes the outer views' vectors through them.
+    float fgOuterTan[2][4] = {};
+    uint64_t fgComposedFrame = 0;
     uint32_t outW = 0, outH = 0;  // one eye's size in it
     OutputDensity outDensity;     // its scale of the native eye; grown live (v4d3d11_resources)
     // A chain replaced by a larger one: destroyed once the runtime is surely done with its last image.

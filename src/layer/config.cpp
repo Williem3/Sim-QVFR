@@ -498,6 +498,8 @@ void load_experiment() {
     // [experiment] framegen=1 (layer/framegen.h): 2x frame generation, phase 1 (pacing). Armed per frame (logged there).
     experiment.framegen = GetPrivateProfileIntW(L"experiment", L"framegen", 0, ini.c_str()) != 0;
     if (experiment.framegen)
+        framegen_configure(ini.c_str());
+    if (experiment.framegen)
         logf("experiment: framegen asked for (2x: the game at half the refresh, the slots between filled by the layer%s)",
              experiment.cpuSettings ? "" : "; stays off: a baseline or log-only run");
     logf("experiment: turbo %s ([cpu] turbo)",
