@@ -4,14 +4,13 @@
 // path stays in one translation unit (no whole-program optimization). No includes of its own: mvr_pass.cpp's.
 #pragma once
 
-// The detours of hook H's functions, one per function (N): straight through inside the handling of one (depth) and for
-// a thread other than the game's while the presenter runs (engine/hook_threads.h; depth is the render thread's), else
+// The detours of hook H's functions, one per function (N): straight through inside the handling of one (depth), else
 // the handler, which passes the call on through call_real.
 template <int H, auto Handler, typename... A>
 struct Detours {
     template <int N>
     static void STDMETHODCALLTYPE fn(ID3D11DeviceContext* context, A... a) {
-        if (depth[H] > 0 || simqvfr::hook_threads::pass_through(simqvfr::hook_threads::kLmu + H)) {
+        if (depth[H] > 0) {
             reinterpret_cast<void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, A...)>(functions[H].real[N])(context, a...);
             return;
         }
@@ -37,8 +36,6 @@ struct LeanDetours {
     using Fn = R(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, A...);
     template <int N>
     static R STDMETHODCALLTYPE fn(ID3D11DeviceContext* context, A... a) {
-        if (simqvfr::hook_threads::pass_through(simqvfr::hook_threads::kLmu + H))  // another thread's (hook_threads.h)
-            return reinterpret_cast<Fn>(functions[H].real[N])(context, a...);
         return Handler(reinterpret_cast<Fn>(functions[H].real[N]), context, a...);
     }
     template <std::size_t... N>
@@ -54,10 +51,6 @@ struct LeanDetours {
 struct ViewportReadDetours {
     template <int N>
     static void STDMETHODCALLTYPE fn(ID3D11DeviceContext* context, UINT* n, D3D11_VIEWPORT* vps) {
-        if (simqvfr::hook_threads::pass_through(simqvfr::hook_threads::kLmu + kHookVPGet)) {
-            reinterpret_cast<RSGetViewportsFn>(functions[kHookVPGet].real[N])(context, n, vps);
-            return;
-        }
         rs_get_viewports(reinterpret_cast<RSGetViewportsFn>(functions[kHookVPGet].real[N]), _ReturnAddress(), context,
                          n, vps);
     }
@@ -68,8 +61,6 @@ struct ViewportReadDetours {
     }
     static void* get(int n) { return get(n, std::make_index_sequence<kFunctions>{}); }
 };
-
-static_assert(kHooks <= simqvfr::hook_threads::kSlots - simqvfr::hook_threads::kLmu, "hook_threads.h's LMU slots");
 
 void* detour_for(int h, int n) {
     using Instances = ID3D11ClassInstance* const*;
@@ -182,7 +173,6 @@ bool hook_entry(int h) {
         return false;
     }
     const int n = f.count;
-    simqvfr::hook_threads::name(simqvfr::hook_threads::kLmu + h, kHookName[h]);
     f.target[n] = fn;
     if (MH_CreateHook(fn, detour_for(h, n), &f.real[n]) == MH_OK && MH_EnableHook(fn) == MH_OK) {
         ++f.hooked;

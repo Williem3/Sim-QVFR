@@ -1,7 +1,7 @@
-// Frame latency on the layer's own paths, the bridge off (the full rate, frame generation's Automatic and fixed 2x),
-// logged every 15 s per mode as "latency (bridge off) <mode>: real ...; generated ...; push ..." so a session with
-// the bridge on compares in the same build (the bridge logs its own: "framegen bridge: ... latency ..."). Times are
-// ours (xr_clock::qpc_ns), display times the runtime's; nothing is recorded while the runtime's clock is unknown.
+// Frame latency on the layer's paths (the full rate, frame generation's Automatic and fixed 2x), logged every 15 s per
+// mode as "latency (bridge off) <mode>: push ...; real ...; generated ..." (the label kept as it was, so
+// tools/framegen_series.py reads old and new logs alike). Times are ours (xr_clock::qpc_ns), display times the
+// runtime's; nothing is recorded while the runtime's clock is unknown.
 #pragma once
 
 #include <cstdint>
@@ -10,7 +10,7 @@
 
 namespace simqvfr::layer {
 
-// One definition on every path (the bridge's too): a frame's latency is the display time of the slot that shows it
+// One definition on every path: a frame's latency is the display time of the slot that shows it
 // less its start, the game's xrBeginFrame returned (its content time); a pushed or generated slot less its push.
 // A frame the game renders and the runtime shows as it is: the display time its xrWaitFrame gave (every wait the game
 // gets the runtime's state from, 2x's included), recorded at its xrBeginFrame (frame_latency_began).

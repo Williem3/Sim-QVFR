@@ -271,7 +271,6 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
     deferred_destroys_frame_thread(0);
     game->session_running(false);
     turboWait.stop();  // no runtime wait of the session's left on the worker
-    framegen_presenter_stop();
     framegen_session_destroyed();  // its own swapchains, before the session's
     gpu_watch_stop();              // the GPU watch's clock thread
     // First: the gaze thread locates spaces in the runtime; nothing of the session may go while it still runs (it crashed
@@ -439,14 +438,10 @@ XrResult XRAPI_CALL layerEndSession(XrSession session) {
     if (turboWait.drain())  // the runtime's wait in flight finishes before the session ends
         log_line("turbo: a pending wait joined at xrEndSession");
     framegen_session_ended(session);  // an early wait in flight finishes before the session ends
-    framegen_presenter_stop();        // the presenter's slot in flight ends before the session does
     return next.EndSession(session);
 }
 
 XrResult XRAPI_CALL layerWaitFrame(XrSession session, const XrFrameWaitInfo* info, XrFrameState* state) {
-    // Adaptive fill's spike: the runtime's frame loop is the layer's own thread's; the game's wait is the presenter's.
-    if (XrResult pr = XR_SUCCESS; framegen_presenter_wait(session, state, pr))
-        return pr;
     // Frame generation (layer/framegen.h) fills the slot before the game's when armed.
     if (state && experiment.framegen) {
         const bool vectorXr = experiment.vectorXrLoaded ||
@@ -503,8 +498,6 @@ XrResult XRAPI_CALL layerBeginFrame(XrSession session, const XrFrameBeginInfo* i
     // Turbo: the runtime's wait for this frame, started in the game's xrWaitFrame, finishes before the runtime's
     // xrBeginFrame (its wait, begin, end order). Its hold is the frame's wait for the overlay and the pacing line.
     gameBegins.fetch_add(1, std::memory_order_relaxed);
-    if (framegen_presenter_begin())  // adaptive fill's spike: the presenter begins the runtime's frames itself
-        return XR_SUCCESS;
     if (const TurboWait::Begun b = turboWait.begin(); b.joined) {
         if (XR_FAILED(b.result)) {
             logf("turbo: the runtime's xrWaitFrame failed (%d); xrBeginFrame returns it, the next wait is the game's own",
