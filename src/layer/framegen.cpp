@@ -25,6 +25,7 @@
 #include "engine/context_hooks.h"
 #include "probe/d3d11_capture.h"
 #include "engine/d3d11_state.h"
+#include "engine/framegen_wanted.h"
 #include "games/adapter.h"
 #include "log.h"
 #include "xr.h"
@@ -1949,9 +1950,7 @@ void framegen_space_destroyed(XrSpace space) {
 
 void framegen_configure(const wchar_t* ini) {
     FramegenWarpSettings w;
-    wchar_t mode[32] = {};
-    GetPrivateProfileStringW(L"experiment", L"framegen_mode", L"extrapolate", mode, 32, ini);
-    w.mode = _wcsicmp(mode, L"copy") == 0 ? FramegenMode::Copy : FramegenMode::Extrapolate;
+    w.mode = framegen_mode_copy(ini) ? FramegenMode::Copy : FramegenMode::Extrapolate;
     w.motionLimitPercent =
         std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_motion_limit", 10, ini)), 1, 50);
     w.suppression = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_suppression", 90, ini)), 0, 100);

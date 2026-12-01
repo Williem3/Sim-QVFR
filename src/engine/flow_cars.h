@@ -16,15 +16,6 @@
 
 namespace simqvfr {
 
-// Frame generation by extrapolation: the eyes' vectors are drawn for it, with DLSS or without.
-inline bool framegen_draws_vectors(const wchar_t* ini) {
-    if (!ini || GetPrivateProfileIntW(L"experiment", L"framegen", 0, ini) == 0)
-        return false;
-    wchar_t mode[32] = {};
-    GetPrivateProfileStringW(L"experiment", L"framegen_mode", L"extrapolate", mode, 32, ini);
-    return _wcsicmp(mode, L"copy") != 0;
-}
-
 // The flow's mode for this run: 0 off, 1 hybrid (the reprojection, the flow where something moves on its own), 2 the
 // flow alone (a comparison). The player's [dlss] car_motion=flow gives 1 (dlss_flow_chosen); LMU's [experiment]
 // lmu_dlss_flow=1/2 (a test, with DLSS on) overrides it. 0 in a build without the Optical Flow SDK. Never for frame

@@ -11,6 +11,7 @@
 #include "../multi_view.h"
 #include "../../engine/dlss_math.h"
 #include "../../engine/dlss_views.h"
+#include "../../engine/framegen_wanted.h"
 #include "../../engine/nr_views.h"
 #include "../../quad/qvfr_settings.h"
 #include "dlss_flow_key.h"
@@ -95,8 +96,10 @@ public:
             {
                 const simqvfr::DlssSettings player = s.ini ? simqvfr::read_dlss_settings(s.ini) : simqvfr::DlssSettings{};
                 // With NVIDIA's optical flow taking the cars' motion (dlss_flow_key.h), no tracking for DLSS.
-                // DLSS on, or frame generation's vectors with DLSS off (dlss_flow_key.h framegen_wants_vectors).
-                framegenVectors_ = framegen_wants_vectors(s.ini);
+                // DLSS on, or frame generation's vectors with DLSS off (engine/framegen_wanted.h): with DLSS off too,
+                // so the other cars' motion (the player's [dlss] car_vectors) goes into them as it would into DLSS's.
+                // Without it every car is warped as if it stood still beside the track (the framegen5 run's doubled cars).
+                framegenVectors_ = simqvfr::framegen_wanted(s.ini);
                 const bool playerCars =
                     (player.on || framegenVectors_) && player.carVectors && !dlss_flow_replaces_cars(s.ini);
                 run.framegenCars = framegenVectors_ && playerCars;
@@ -276,7 +279,7 @@ public:
             // default): the eyes' vectors without the head's motion, made at each eye pass, with DLSS or (DLSS off) for
             // them alone. framegen_mode=copy: the plain copy, no vectors.
             {
-                dlss.framegenVectors = framegen_wants_vectors(s.ini) && run.trackerDrives;
+                dlss.framegenVectors = simqvfr::framegen_wanted(s.ini) && run.trackerDrives;
                 // framegen_vectors_half=1: the vectors-only textures at half size (DlssRun::framegenHalf); 0: full size.
                 dlss.framegenHalf = key(L"framegen_vectors_half", 0) != 0;
             }
