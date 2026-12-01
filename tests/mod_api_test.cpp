@@ -1692,12 +1692,44 @@ void core_refuses_newer_mods() {
     fs::remove_all(dir.parent_path(), ec);
 }
 
+// The focus-image path (quad/focus_images.h focus_images_path, the layer's apiPath): ACE's as before, and any other game
+// whose mod offers focus images through its table.
+void focus_images_path_for_any_mod() {
+    int asked = 0;
+    const auto never = [&] {
+        ++asked;
+        return false;
+    };
+    check(simqvfr::focus_images_path("ace", true, never) && asked == 0, "ACE: the path on with QVFR, images not asked");
+    check(!simqvfr::focus_images_path("ace", false, never) && asked == 0, "ACE: no path without QVFR");
+    check(!simqvfr::focus_images_path("testgame", false, never) && asked == 0, "no QVFR: images not asked");
+    std::string why;
+    {  // a mod without focus images: no path
+        ImagesAdapter none(nullptr);
+        simqvfr::mod_api::AdapterMod mod(none);
+        const SqvfrMod t = sqvfr::mod_table(mod, "testgame");
+        auto a = PluginAdapter::create(&test_game(), &t, why);
+        check(a && !simqvfr::focus_images_path("testgame", true, [&] { return a->focus_images() != nullptr; }),
+              "a mod without focus images: no focus-image path");
+    }
+    ImagesRecorder rec;
+    ImagesAdapter game(&rec);
+    simqvfr::mod_api::AdapterMod mod(game);
+    const SqvfrMod t = sqvfr::mod_table(mod, "testgame");
+    auto a = PluginAdapter::create(&test_game(), &t, why);
+    check(a && simqvfr::focus_images_path("testgame", true, [&] { return a->focus_images() != nullptr; }),
+          "a mod with a focus-images table: the focus-image path");
+    check(a && !simqvfr::focus_images_path("testgame", false, [&] { return a->focus_images() != nullptr; }),
+          "a mod with a table, but no QVFR this launch: no path");
+}
+
 int SIM_QVFR_TEST_MAIN() {
     refuses_other_tables();
     defaults_beyond_the_table();
     structs_round_trip();
     sized_structs();
     focus_images_through_the_tables();
+    focus_images_path_for_any_mod();
     host_names_the_game();
     scs_through_the_tables();
     trust_rules();

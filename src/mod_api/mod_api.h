@@ -330,38 +330,63 @@ typedef struct SqvfrFocusDlssState {
     int32_t focusRunning;
 } SqvfrFocusDlssState;
 
-/* A D3D12 mod's own focus views (SqvfrMod::focus_images). Every entry takes the table's `self`; read each only where
- * `size` covers it (null: not offered). Booleans as int32_t. Today's core asks for this table for Assetto Corsa EVO
- * only: for another game it isn't used yet (AGENTS.md section 2, "D3D12 games"). */
+/* A D3D12 mod's own focus views (SqvfrMod::focus_images): the game draws its two eyes (a double-wide image, each eye
+ * its half), the mod draws both focus views into an image of its own, and the core composes the two. The core takes
+ * this path for any game whose mod returns this table, with has_qvfr 1 and a launch in QVFR mode (AGENTS.md section 2,
+ * "D3D12 games"). Every entry takes the table's `self`; read each only where `size` covers it (null: not offered).
+ * Booleans as int32_t. "Required" entries are what the path needs to show anything; the rest are optional. */
 typedef struct SqvfrFocusImages {
     uint32_t size; /* sizeof(SqvfrFocusImages) as the mod was built */
     void* self;
-    /* xrCreateInstance, before the game makes its device, swap chain or renderer (no device or queue). */
+    /* Optional. xrCreateInstance, before the game makes its device, swap chain or renderer (no device or queue in
+     * `start`): set up what must exist before the game's renderer does. */
     void (*early)(void* self, const SqvfrFocusImagesStart* start);
+    /* Required. xrCreateSession with a D3D12 binding: the game's device and the queue that presents, the box's size and
+     * the focus views' pixel density. 0: no focus views this session (the game's eyes go out as they are). */
     int32_t (*start)(void* self, const SqvfrFocusImagesStart* start);
+    /* Required. Every xrEndFrame, on the thread that calls it: the frame is done; record the next. */
     void (*frame_end)(void* self);
-    /* Where each eye's focus box sits, off its forward axis in the eye's NDC (x right, y up), for the next frame. */
+    /* Optional (eye tracking). Every stereo xrLocateViews: where each eye's focus box sits, off its forward axis in the
+     * eye's NDC (x right, y up), for the next frame drawn. Not offered: the box stays centred. */
     void (*set_gaze)(void* self, const float ndc[2][2]);
-    /* Live: the output size as a share of the eye each way and the render share (0: unchanged). */
+    /* Optional (live sizes), right after xrEndFrame: the focus views' output size as a share of the eye each way and
+     * their render share (0: unchanged). */
     void (*set_size)(void* self, double k, double kY, double renderScale);
+    /* Optional (live sizes): the focus box's half extent in each eye's NDC. */
     void (*set_box)(void* self, double box, double boxY);
-    void (*set_eye_scale)(void* self, double scale);  /* the live periphery: the game's eyes at `scale` (1: off) */
-    void (*set_stock)(void* self, int32_t on);        /* no focus views, the game's eyes at launch size */
+    /* Optional (live periphery): the game's eyes drawn at `scale` of their launch size, in the image's top-left (1: as
+     * launched); say which share you drew with eye_region. */
+    void (*set_eye_scale)(void* self, double scale);
+    /* Optional (the showcase's Stock): 1 no focus views, the game's eyes at their launch size. */
+    void (*set_stock)(void* self, int32_t on);
+    /* First-party for now (periphery texture match, not a mod.json feature): the periphery's texture sharpness. */
     void (*set_eye_texture_match)(void* self, double share, double mips);
-    int32_t (*focus_image)(void* self, SqvfrFocusImage* out);  /* 0 before the first focus image */
-    int32_t (*eye_region)(void* self, float* fx, float* fy);   /* the share of each eye's image in use */
+    /* Required. Each frame the core composes (on the thread that releases the game's eye image): the focus views'
+     * image, both eyes side by side, its state, the box it was drawn with and each eye's box centre. 0: none yet, and
+     * the game's eyes go out uncomposed. */
+    int32_t (*focus_image)(void* self, SqvfrFocusImage* out);
+    /* Optional (live periphery): the share of each eye's image the game drew this frame, from its top-left. Not
+     * offered: all of it. */
+    int32_t (*eye_region)(void* self, float* fx, float* fy);
+    /* Optional: 0 before the core composes a frame, 1 once it has. While 0 the game's eyes may go out uncomposed, so a
+     * mod that shrinks them keeps them whole. */
     void (*eye_allow)(void* self, int32_t composed);
+    /* Optional: 1 before and 0 after the compositor's GPU work on the game's queue (a mod timing its own work). */
     void (*gpu_scope)(void* self, int32_t compositor);
-    int32_t (*census)(void* self, uint32_t frames);           /* development builds: the draw census */
+    /* First-party: development builds' draw census. */
+    int32_t (*census)(void* self, uint32_t frames);
+    /* First-party: development builds' live diagnostics. */
     void (*set_live_diag)(void* self, uint32_t bits);
-    /* DLSS: the eyes' and the focus views' presets (0: the game's own), at launch before `early` and live. */
+    /* Optional (DLSS): the eyes' and the focus views' presets (0: the game's own), at launch before `early` and live. */
     void (*set_dlss_presets)(void* self, int32_t eye, int32_t focus);
-    int32_t (*dlss_state)(void* self, SqvfrFocusDlssState* out);  /* 0: nothing to report */
-    /* Appended (ACE's fingerprints, 2026-11-27): at xrCreateInstance, before the eyes' sizes and `early`, whether the
-     * mod's path may run on the game build in use: 0 leaves the launch as mode=off, `why` (UTF-8, `whyBytes` with its
-     * terminator) naming what failed. Not offered: it may. */
+    /* Optional (DLSS): what DLSS runs, for the headset menu's note. 0: nothing to report. */
+    int32_t (*dlss_state)(void* self, SqvfrFocusDlssState* out);
+    /* Optional. At xrCreateInstance, before the eyes' sizes and `early`: whether the mod's path may run on the game
+     * build in use. 0 leaves the launch as mode=off and shows the "Sim-QVFR is off" notice, `why` (UTF-8, `whyBytes`
+     * with its terminator) naming what failed. Not offered: it may. */
     int32_t (*allowed)(void* self, const wchar_t* ini, char* why, uint32_t whyBytes);
-    /* 1 once after the mod's path turned itself off while running (the core shows its notice). Not offered: never. */
+    /* Optional. Each xrEndFrame: 1 once after the mod's path turned itself off while running (the core shows its
+     * notice). Not offered: never. */
     int32_t (*take_off_notice)(void* self);
 } SqvfrFocusImages;
 
@@ -660,7 +685,8 @@ typedef struct SqvfrMod {
     /* How the focus views were drawn as of the last frame (the overlay's badge): SQVFR_MULTI_VIEW_*. Any thread. */
     int32_t (*qvfr_multi_view)(void* self);
     /* A D3D12 game whose mod renders the focus views itself (the core composes them): its table, for the process.
-     * Null: none. Today's core asks for it for Assetto Corsa EVO only (SqvfrFocusImages). */
+     * Null: none. Asked once at the launch's start when the launch runs QVFR (has_qvfr 1): a table puts the game on
+     * the focus-image path (SqvfrFocusImages), the core's own views4 off. */
     const SqvfrFocusImages* (*focus_images)(void* self);
 
     /* ---- Everything else, by name ---- */

@@ -248,11 +248,12 @@ void load_experiment() {
         wcscpy_s(mode, L"off");
     }
     // ACE's QVFR: the API path (state.h apiPath), whatever else the ini asks for. It runs as mode=off underneath (ACE
-    // renders its own two eyes; nothing of views4's), with the replay keys defaulting on below.
+    // renders its own two eyes; nothing of views4's), with the replay keys defaulting on below. Any other game takes the
+    // same path when its adapter or mod offers focus images (a community D3D12 mod's SqvfrFocusImages table).
     {
         const bool ace = std::strcmp(game->info()->id, "ace") == 0;
         const bool qvfr = !baseline && !logOnly && parse_render_mode(mode) == IniRenderMode::Qvfr;
-        experiment.apiPath = ace && qvfr;
+        experiment.apiPath = focus_images_path(game->info()->id, qvfr, [] { return game->focus_images() != nullptr; });
         // Whether the game's own path may run on this build (ACE's fingerprints, games/ace/fingerprint.h, through its
         // focus images: built in or its mod), the first ones here: before ACE is given its eyes' sizes and before its
         // single-pass stereo is written. One that fails: mode=off (the game as without Sim-QVFR).
@@ -260,18 +261,28 @@ void load_experiment() {
         if (images) {
             std::string why;
             if (!images->allowed(ini.c_str(), why)) {
-                logf("experiment: ACE's QVFR off for this launch (fingerprint %s): running as mode=off (ini mode=%ls)",
-                     why.c_str(), mode);
+                if (ace) {
+                    logf("experiment: ACE's QVFR off for this launch (fingerprint %s): running as mode=off (ini mode=%ls)",
+                         why.c_str(), mode);
+                    experiment.aceFingerprintOff = true;
+                    games::qvfr_off(games::QvfrOffReason::GameBuild, ("ACE fingerprint " + why).c_str());  // the notice
+                } else {
+                    logf("experiment: %ls's QVFR off for this launch (its mod: %s): running as mode=off (ini mode=%ls)",
+                         game->info()->name, why.c_str(), mode);
+                    games::qvfr_off(games::QvfrOffReason::GameBuild, ("focus images refused: " + why).c_str());
+                }
                 experiment.apiPath = false;
-                experiment.aceFingerprintOff = true;
-                games::qvfr_off(games::QvfrOffReason::GameBuild, ("ACE fingerprint " + why).c_str());  // the notice
                 wcscpy_s(mode, L"off");
             }
         }
         experiment.ownQvfr = ownPath || experiment.apiPath;
         experiment.cpuSettings = !baseline && (!logOnly || ownPath);  // a baseline measures the game as it runs without us
         if (experiment.apiPath) {
-            log_line("experiment: ACE's QVFR: the API path (its own two eyes, the focus views replayed at the D3D12 level)");
+            if (ace)
+                log_line("experiment: ACE's QVFR: the API path (its own two eyes, the focus views replayed at the D3D12 level)");
+            else
+                logf("experiment: %ls's QVFR: the focus-image path (its own two eyes, the focus views drawn by its mod at "
+                     "the D3D12 level)", game->info()->name);
             wcscpy_s(mode, L"off");
         }
     }

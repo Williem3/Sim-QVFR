@@ -132,15 +132,39 @@ passes at the eye's size (shadows, reflections, post-processing), so tell the ey
 NVIDIA multi-view or the core's instancing (`multi_view_shaders_*`, `nvapi_*`) is the way past that on D3D11. Rung 5
 (the focus view matching the periphery) is where post-processing that reads the whole screen needs handling.
 
-**D3D12 games.** Open to community mods. What today's core has for them:
+**D3D12 games.** Open to community mods, two ways:
 
-- its D3D12 compositor composes a D3D12 game's views when the game draws all four into its double-wide eye image
-  (`qvfr_composable` at its default, `"image": "doubleWide"`; a plain, single-sample image, not an array). Sim-QVFR's
-  own D3D12 game no longer goes this way, so it is untested with a new game;
-- `SqvfrFocusImages` (your own focus views, composed with the game's eyes) exists in the ABI, but today's core asks for
-  it only for Assetto Corsa EVO: for another game it isn't used yet;
-- none of the per-draw services above: hook D3D12 yourself (command lists, the queue), as the section above allows;
-- convergence (`fixation_*`) reads D3D11 depth only.
+- **The focus-image path** (Sim-QVFR's own Assetto Corsa EVO support works this way). The game draws only its own two
+  eyes, at the size the core offers; your mod draws both focus views into an image of its own (for example by drawing
+  the game's command lists again into focus-sized targets) and hands it over; the core composes the two. Your mod
+  answers `has_qvfr` 1 and returns a table from `focus_images` (`sqvfr::FocusImages`, `focus_images_table`); the
+  launch must be in QVFR mode (the launcher's default). The core then runs the game's eyes as without its own views4
+  (`qvfr_start` isn't called) and calls the table instead. What the game must submit: one double-wide D3D12 swapchain
+  image, each eye its half (single-sample, not an array).
+- **Four views in the game's image**: the D3D12 compositor composes a double-wide eye image holding all four views
+  (`qvfr_composable` at its default, `"image": "doubleWide"`, frame records as on D3D11). No game uses this today, so
+  it is untested with a new one.
+
+There are no per-draw D3D12 services (the D3D11 ones above): hook D3D12 yourself (command lists, the queue), as the
+section above allows. Convergence (`fixation_*`) reads D3D11 depth only.
+
+The focus-image table's entries (`mod_api.h` `SqvfrFocusImages` has each in full):
+
+| Entry | Needed? | When the core calls it, and what it means |
+| --- | --- | --- |
+| `start` | required | xrCreateSession: the game's device and presenting queue, the box's size and the focus views' density. 0: no focus views this session. |
+| `focus_image` | required | Each frame it composes, on the thread that releases the game's eye image: your image (both eyes side by side, after your post-processing, the swapchain's format), its state, the box and each eye's box centre. 0: the eyes go out uncomposed. |
+| `frame_end` | required | Every xrEndFrame: the frame is done. |
+| `early` | optional | xrCreateInstance, before the game makes its renderer (no device yet). |
+| `allowed` | optional | xrCreateInstance: whether your path runs on this game build. 0 turns QVFR off for the launch with the "Sim-QVFR is off" notice. |
+| `set_gaze` | optional, for eye tracking | Every xrLocateViews: each eye's box centre in its NDC, for the next frame. Without it the box stays centred. |
+| `set_size`, `set_box` | optional, for live sizes | After xrEndFrame when the player changes them: the focus views' size and render share; the box's half extent. |
+| `set_eye_scale`, `eye_region` | optional, for the live periphery | The game's eyes drawn smaller in their image; you say which share was drawn. |
+| `eye_allow`, `gpu_scope` | optional | Whether the core has composed (0: the eyes may go out whole); around the compositor's GPU work on the game's queue. |
+| `take_off_notice` | optional | Each xrEndFrame: 1 once when your path turned itself off while running. |
+| `set_dlss_presets`, `dlss_state` | optional, for DLSS of your own | The player's presets; what runs, for the headset menu. |
+| `set_stock` | optional | The showcase's Stock: no focus views. |
+| `set_eye_texture_match`, `census`, `set_live_diag` | first-party | Leave them null. |
 
 **Instanced (single-pass) stereo.** Open to community mods. The core has the layout for it (`qvfr_one_view_size`: all
 four views at one size in eye columns) and, on D3D11, the instancing backend of `multi_view_shaders_*`. The blocker

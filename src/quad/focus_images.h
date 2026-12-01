@@ -15,6 +15,17 @@ struct ID3D12Resource;
 
 namespace simqvfr {
 
+// Whether a launch's QVFR runs by the focus-image path (the layer's experiment.apiPath): `qvfr` the launch asks for QVFR
+// (not a baseline, a game with QVFR). ACE always does (its adapter's own path, unchanged: `hasImages` isn't asked);
+// any other game when its adapter or mod offers focus images (`hasImages`, asked only then).
+template <class HasImages> bool focus_images_path(const char* gameId, bool qvfr, HasImages hasImages) {
+    if (!qvfr)
+        return false;
+    if (gameId && gameId[0] == 'a' && gameId[1] == 'c' && gameId[2] == 'e' && gameId[3] == '\0')
+        return true;
+    return hasImages();
+}
+
 // What the layer settles at the session's start ([quad] and [dlss] against the eye the game renders).
 struct FocusImagesStart {
     ID3D12Device* device = nullptr;

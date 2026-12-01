@@ -1,4 +1,5 @@
 // xrEndFrame: the hook and end_frame, which hands each frame to the pipeline in use.
+#include <cstring>
 #include <mutex>
 #include <vector>
 
@@ -102,7 +103,9 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* frameInfo) {
             images->frame_end();
             if (experiment.apiPath && images->take_off_notice())  // the game's QVFR turned itself off (ACE's fingerprints)
                 games::qvfr_off(games::QvfrOffReason::GameBuild,
-                                "an ACE fingerprint failed while running (the log's 'ace fingerprint:' line names it)");
+                                std::strcmp(game->info()->id, "ace") == 0
+                                    ? "an ACE fingerprint failed while running (the log's 'ace fingerprint:' line names it)"
+                                    : "the mod's focus images turned themselves off while running (its log lines say why)");
         }
     {
         FramePartTimer part(FramePart::gameEnd);
