@@ -18,12 +18,27 @@
 # the zip's root). Editing mod.json, settings.json or any FILES entry and building again copies it, even when the DLL
 # itself didn't change.
 #
-# Built and tested with MSVC and the Visual Studio generator (-A x64). With a single-config generator (Ninja), set
-# CMAKE_BUILD_TYPE=Release.
+# The built mod.json is mod.json with "sdk" and "abi" added, written out again by CMake: its keys come out sorted and
+# re-indented (the launcher doesn't mind). A file taken out of FILES stays in the mod folder until you delete it (the
+# zip lists only the current files).
+#
+# Needs CMake 3.21 or newer (cmake_minimum_required(VERSION 3.21) or later in your CMakeLists.txt). Built and tested with
+# MSVC and the Visual Studio generator (-A x64). With a single-config generator (Ninja), set CMAKE_BUILD_TYPE=Release.
 #
 # The headers: SQVFR_SDK_INCLUDE when it is set, else the SDK's include\ (a packaged SDK), else the repository's
 # src\mod_api (this file inside the Sim-QVFR repository).
 include_guard(GLOBAL)
+
+if(CMAKE_VERSION VERSION_LESS 3.21)
+  message(FATAL_ERROR "SqvfrMod.cmake needs CMake 3.21 or newer (this is ${CMAKE_VERSION})")
+endif()
+# The static C runtime (MSVC_RUNTIME_LIBRARY below) needs policy CMP0091, which cmake_minimum_required(VERSION 3.15)
+# or later in the including project sets.
+cmake_policy(GET CMP0091 _sqvfr_cmp0091)
+if(NOT _sqvfr_cmp0091 STREQUAL "NEW")
+  message(FATAL_ERROR "SqvfrMod.cmake: your CMakeLists.txt needs cmake_minimum_required(VERSION 3.21) or later (policy "
+                      "CMP0091, the mod's static C runtime)")
+endif()
 
 if(NOT SQVFR_SDK_INCLUDE)
   if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/../include/mod_api.h")
@@ -53,6 +68,12 @@ function(sqvfr_add_mod name)
   if(NOT MOD_SOURCES OR NOT MOD_MANIFEST)
     message(FATAL_ERROR "sqvfr_add_mod(${name}): SOURCES and MANIFEST are needed")
   endif()
+  # A single-config generator (Ninja, NMake) with no build type would put the mod in mods/<nothing>/<id>.
+  get_property(multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+  if(NOT multi_config AND NOT CMAKE_BUILD_TYPE)
+    message(FATAL_ERROR "sqvfr_add_mod(${name}): with the ${CMAKE_GENERATOR} generator, configure with "
+                        "-DCMAKE_BUILD_TYPE=Release (or use the Visual Studio generator)")
+  endif()
   # Paths relative to the calling CMakeLists.txt, whatever folder the build runs in.
   foreach(var MANIFEST SETTINGS)
     if(MOD_${var})
@@ -63,6 +84,11 @@ function(sqvfr_add_mod name)
   foreach(file IN LISTS MOD_FILES)
     get_filename_component(file "${file}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
     list(APPEND extra "${file}")
+  endforeach()
+  foreach(file IN LISTS MOD_MANIFEST MOD_SETTINGS extra)
+    if(NOT EXISTS "${file}")
+      message(FATAL_ERROR "sqvfr_add_mod(${name}): no such file: ${file}")
+    endif()
   endforeach()
 
   # mod.json: the id, version and DLL name come from it.
@@ -79,18 +105,24 @@ function(sqvfr_add_mod name)
       message(FATAL_ERROR "sqvfr_add_mod(${name}): ${MOD_MANIFEST} has no \"${key}\"")
     endif()
   endforeach()
-  if(MOD_ID AND NOT MOD_ID STREQUAL manifest_id)
+  if(DEFINED MOD_ID AND NOT "${MOD_ID}" STREQUAL "${manifest_id}")
     message(FATAL_ERROR "sqvfr_add_mod(${name}): ID is '${MOD_ID}' but mod.json's \"id\" is '${manifest_id}'. Make "
                         "them the same, or leave ID out (mod.json's is used).")
   endif()
-  if(MOD_VERSION AND NOT MOD_VERSION STREQUAL manifest_version)
+  if(DEFINED MOD_VERSION AND NOT "${MOD_VERSION}" STREQUAL "${manifest_version}")
     message(FATAL_ERROR "sqvfr_add_mod(${name}): VERSION is '${MOD_VERSION}' but mod.json's \"version\" is "
                         "'${manifest_version}'. Make them the same, or leave VERSION out (mod.json's is used).")
   endif()
   set(MOD_ID "${manifest_id}")
   set(MOD_VERSION "${manifest_version}")
-  if(NOT MOD_ID MATCHES "^[a-z0-9_-]+$")
-    message(FATAL_ERROR "sqvfr_add_mod(${name}): mod.json's \"id\" '${MOD_ID}' isn't a mod id (a-z, 0-9, _ and -)")
+  string(LENGTH "${MOD_ID}" id_length)
+  if(NOT MOD_ID MATCHES "^[a-z0-9_-]+$" OR id_length GREATER 32)
+    message(FATAL_ERROR "sqvfr_add_mod(${name}): mod.json's \"id\" '${MOD_ID}' isn't a mod id (a-z, 0-9, _ and -, up "
+                        "to 32)")
+  endif()
+  if(NOT MOD_VERSION MATCHES "^[0-9A-Za-z.+-]+$")
+    message(FATAL_ERROR "sqvfr_add_mod(${name}): mod.json's \"version\" '${MOD_VERSION}' can't name the zip: use "
+                        "digits, letters, dots, + and - only (0.2.0, 1.0.0-beta)")
   endif()
   if(NOT manifest_dll STREQUAL "sim-qvfr-${MOD_ID}.dll")
     message(FATAL_ERROR "sqvfr_add_mod(${name}): mod.json's \"dll\" is '${manifest_dll}': it must be "
@@ -129,6 +161,10 @@ function(sqvfr_add_mod name)
   set(copies "")
   foreach(file IN LISTS files)
     get_filename_component(base "${file}" NAME)
+    if(base IN_LIST names)
+      message(FATAL_ERROR "sqvfr_add_mod(${name}): two files named ${base} (${file}): the mod folder is flat, so each "
+                          "file needs a name of its own")
+    endif()
     list(APPEND names "${base}")
     list(APPEND copies "${folder}/${base}")
     add_custom_command(OUTPUT "${folder}/${base}"
@@ -146,7 +182,7 @@ function(sqvfr_add_mod name)
     COMMAND ${CMAKE_COMMAND} -E rm -f "${zip}"
     COMMAND ${CMAKE_COMMAND} -E tar cf "${zip}" --format=zip ${names}
     WORKING_DIRECTORY "$<TARGET_FILE_DIR:${target}>"
-    DEPENDS ${target} sqvfr_mod_files_${name}
     COMMENT "Zipping the ${MOD_ID} mod: ${zip}"
     VERBATIM)
+  add_dependencies(sqvfr_mod_zip_${name} ${target} sqvfr_mod_files_${name})
 endfunction()
