@@ -148,6 +148,23 @@ NVIDIA multi-view or the core's instancing (`multi_view_shaders_*`, `nvapi_*`) i
 There are no per-draw D3D12 services (the D3D11 ones above): hook D3D12 yourself (command lists, the queue), as the
 section above allows. Convergence (`fixation_*`) reads D3D11 depth only.
 
+**Will this work for my D3D12 game?** The entries above are the same for every game; making the focus views is a project
+of its own for each. Check before you start:
+
+- **The core composes it** only when the game reaches OpenXR and submits its eyes as one double-wide swapchain image,
+  each eye its half, single-sample, not an array. Each eye in a swapchain of its own, or the eyes as slices of a
+  texture array: not composed today.
+- **Drawing the focus views again is easier** when the game draws both eyes in one pass (single-pass stereo: one
+  replay covers both focus views) and keeps its camera in constant buffers you can find and change.
+- **It gets harder** with each eye in a pass of its own, GPU-driven drawing (ExecuteIndirect with arguments the GPU
+  writes), async compute queues, temporal effects that need the focus views' own history (TAA, previous-frame reads),
+  screen-space effects that read the whole image, ray tracing (DXR), mesh shaders or work graphs. Each is solvable,
+  and each is research.
+- **It has to pay:** drawing the focus views costs CPU time for every replayed command list, so the GPU time saved must
+  be more than that. A CPU-bound game may gain nothing (section 3, "Does QVFR pay?").
+- **Anti-cheat:** hooking D3D12 needs no `patchesGameCode`, but in an anti-cheat game your mod still runs online only
+  when signed and allowed by the player (section 9), and the anti-cheat may object anyway.
+
 The focus-image table's entries (`mod_api.h` `SqvfrFocusImages` has each in full):
 
 | Entry | Needed? | When the core calls it, and what it means |
