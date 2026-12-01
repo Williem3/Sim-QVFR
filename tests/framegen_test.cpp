@@ -215,6 +215,16 @@ int SIM_QVFR_TEST_MAIN() {
                   std::string(framegen_log_line(FramegenBlock::None)).rfind("framegen: on", 0) == 0,
               "the log lines");
     }
+    {  // The game's mod's vectors (adapter.h framegen_caps): every other guard passing, they alone decide.
+        FramegenGuards g;
+        g.wanted = g.cpuSettings = g.composited = true;
+        check(framegen_block(g) == FramegenBlock::NoVectors, "off when the game's mod delivers no vectors");
+        check(std::string(framegen_log_line(FramegenBlock::NoVectors)) ==
+                  "framegen: off (this game's mod delivers no motion vectors yet)",
+              "the no-vectors log line");
+        g.vectors = true;
+        check(framegen_block(g) == FramegenBlock::None, "armed once the game's mod delivers vectors");
+    }
     {  // A game at 1.3 periods a frame: every other slot the game's, the ones between generated.
         Run run;
         for (int i = 0; i < 200; ++i)
