@@ -252,8 +252,21 @@ void t_bind(ID3D11DeviceContext* c, ch::Entry e, UINT start, UINT count, void* c
 }
 
 int32_t host_d3d11_hooks_install(void* context, uint32_t wanted, const SqvfrD3D11Observers* observers) {
-    if (!context || !observers || ch::installed())
+    // A refusal says why (once each: a mod may ask every session): one observer set per process, so a second install
+    // waits for d3d11_hooks_uninstall.
+    const char* refused = !context     ? "no context given"
+                          : !observers ? "no observers given"
+                          : ch::installed()
+                              ? "the hooks are already installed (one observer set per process: d3d11_hooks_uninstall "
+                                "first, at session_destroyed)"
+                              : nullptr;
+    if (refused) {
+        static std::atomic<unsigned> said{0};
+        const unsigned bit = !context ? 1u : !observers ? 2u : 4u;
+        if (!(said.fetch_or(bit) & bit))
+            logf("mod: d3d11_hooks_install refused: %s", refused);
         return 0;
+    }
     // Read up to the mod's own size of them (an older mod's is shorter: the observers it doesn't have stay null).
     modObservers = sqvfr::read_sized(observers);
     ch::Observers o;
@@ -279,7 +292,10 @@ int32_t host_d3d11_hooks_install(void* context, uint32_t wanted, const SqvfrD3D1
     o.clear_target = modObservers.clear_target ? t_clear_target : nullptr;
     o.clear_depth = modObservers.clear_depth ? t_clear_depth : nullptr;
     o.bind = modObservers.bind ? t_bind : nullptr;
-    return b(ch::install(static_cast<ID3D11DeviceContext*>(context), wanted, o));
+    const bool hooked = ch::install(static_cast<ID3D11DeviceContext*>(context), wanted, o);
+    if (!hooked)
+        log_line("mod: d3d11_hooks_install refused: the hooking library couldn't start (the log line above says why)");
+    return b(hooked);
 }
 int32_t host_d3d11_hooks_retarget(void* context) {
     return b(context && ch::retarget(static_cast<ID3D11DeviceContext*>(context)));

@@ -1,6 +1,8 @@
+// SPDX-License-Identifier: MIT. Part of the Sim-QVFR mod SDK (its LICENSE); the rest of Sim-QVFR is PolyForm
+// Noncommercial 1.0.0. Copyright (c) 2026 Williem3.
 // The C++ side of a game mod (mod_api.h, ABI 1, frozen), header-only: derive from sqvfr::Mod, override what the game does, and
-// export the table sqvfr::mod_table builds. Every method's default is GameAdapter's (src/games/adapter.h): a query
-// answers kDefault (the core decides), everything else does nothing. Nothing here crosses the DLL boundary but the
+// export the table sqvfr::mod_table builds. Each method's meaning, default and thread is at its entry in mod_api.h's
+// SqvfrMod: a query answers kDefault (the core decides), everything else does nothing. Nothing here crosses the DLL boundary but the
 // C table, so a mod may use any compiler and runtime library.
 //
 //   class MyGame final : public sqvfr::Mod { ... };

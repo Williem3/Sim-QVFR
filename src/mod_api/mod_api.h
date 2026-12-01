@@ -1,4 +1,6 @@
-/* Sim-QVFR's game-mod ABI (docs/architecture/mod-manager-plan.md): the one contract between the core (sim-qvfr.dll,
+/* SPDX-License-Identifier: MIT. Part of the Sim-QVFR mod SDK (its LICENSE); the rest of Sim-QVFR is PolyForm
+ * Noncommercial 1.0.0. Copyright (c) 2026 Williem3. */
+/* Sim-QVFR's game-mod ABI: the one contract between the core (sim-qvfr.dll,
  * the OpenXR layer) and a game mod (sim-qvfr-<game>.dll), first-party or not.
  *
  * ABI 1 IS FROZEN (2026-11-25). From here on:
@@ -15,10 +17,10 @@
  * and the ABI version it was built against:
  *
  *   SqvfrHost  core -> mod: the services a mod may use (log, its ini and settings, the D3D11 hooks)
- *   SqvfrMod   mod -> core: what the core asks of a game (src/games/adapter.h GameAdapter's generic methods)
+ *   SqvfrMod   mod -> core: what the core asks of a game (each entry's meaning is at the entry, below)
  *
  * Each table also has an `extension` entry: a further table by name and version. That is where anything that is one
- * game's, or Sim-QVFR's own, crosses (src/mod_api/mod_ext.h, not in the SDK), so this header only holds what every
+ * game's, or Sim-QVFR's own, crosses (not in the SDK), so this header only holds what every
  * mod may rely on.
  *
  * The one export of a mod DLL is sqvfr_mod_entry (SqvfrModEntry): the core calls it once, with its host table, and the
@@ -26,7 +28,7 @@
  *
  * Growing the ABI without breaking it: new entries are only ever appended to a table, and each side reads an entry only
  * when the other side's `size` covers it. A core reading a mod's table treats an entry beyond its size, or null, as the
- * GameAdapter default; a mod must do the same with the host's. A change that can't be an append (an entry's meaning,
+ * core's default; a mod must do the same with the host's. A change that can't be an append (an entry's meaning,
  * a struct's layout) is a new SQVFR_ABI_VERSION, and the core refuses a table of another version.
  *
  * Sized structs: every struct passed by pointer starts with its own `size` (sizeof as the side that filled it was
@@ -37,7 +39,7 @@
  * write_sized and sized_at do this for a C++ mod.
  *
  * Booleans cross as int32_t (0 false, 1 true). A query's int32_t result below 0 means "the core's default" (what
- * GameAdapter's own implementation answers), so a mod answers only what it knows. Strings: paths are UTF-16 (wchar_t
+ * default noted at each entry), so a mod answers only what it knows. Strings: paths are UTF-16 (wchar_t
  * on Windows), everything else UTF-8 (char); owned by the side that passes them and valid only during the call, but
  * for those the host returns (they live for the process).
  */
@@ -56,11 +58,11 @@ extern "C" {
 /* The export a mod DLL provides, by this name. */
 #define SQVFR_MOD_ENTRY_NAME "sqvfr_mod_entry"
 
-#define SQVFR_FOCUS_POINTS_MAX 10 /* quad/focus_shape.h kFocusPointsMax */
+#define SQVFR_FOCUS_POINTS_MAX 10 /* the most points a free-form focus outline has */
 
 /* ---- Plain data, copied field by field from and to the core's own types ---- */
 
-/* quad/views4_layout.h Views4Layout: where the four views sit in the game's target. */
+/* Where the four views sit in the game's target. host->view_rect turns it into pixel rects: use that. */
 typedef struct SqvfrLayout {
     uint32_t size;
     double outer, focus, focusHeight; /* linear scale of the native eye width / height */
@@ -74,7 +76,7 @@ typedef struct SqvfrLayout {
     int32_t secondViewBeside;         /* ... beside the eye rather than below */
 } SqvfrLayout;
 
-/* adapter.h QvfrStart: QVFR's launch settings, all known at xrCreateInstance. */
+/* QVFR's launch settings, all known at xrCreateInstance (SqvfrMod::qvfr_start). */
 typedef struct SqvfrQvfrStart {
     uint32_t size;
     const SqvfrLayout* layout; /* the launch layout (a sized struct of its own; never null) */
@@ -87,7 +89,9 @@ typedef struct SqvfrQvfrStart {
     const wchar_t* ini;    /* the launch's ini (the game's own [experiment] keys) */
 } SqvfrQvfrStart;
 
-/* adapter.h Views4Frame: what one game frame's views were rendered with. */
+/* What one game frame's views were rendered with (SqvfrMod::qvfr_take_frame): per eye the outer view's tangents (left,
+ * right, up, down; as the game rendered them, whatever FOV it used), the focus view's tangents, and the focus camera's
+ * turn in the eye's frame. The core composes the views with exactly these, on any headset. */
 typedef struct SqvfrViews4Frame {
     uint32_t size;
     float outerTan[2][4]; /* per eye: left, right, up, down tangents */
@@ -99,7 +103,7 @@ typedef struct SqvfrViews4Frame {
     int32_t eyesOnly;                       /* the game drew only its two eyes this frame */
 } SqvfrViews4Frame;
 
-/* quad/focus_mask.h FocusArea: the focus shape as the compositor composes it. */
+/* The focus shape as the compositor composes it (SqvfrMod::qvfr_set_focus_mask). */
 typedef struct SqvfrFocusArea {
     uint32_t size;
     float point[2 * SQVFR_FOCUS_POINTS_MAX];
@@ -109,7 +113,7 @@ typedef struct SqvfrFocusArea {
     float visible[4]; /* left, top, right, bottom shares of the box the headset shows */
 } SqvfrFocusArea;
 
-/* engine/dlss_settings.h DlssSettings: Sim-QVFR's own (side-loaded) DLSS. */
+/* Sim-QVFR's own (side-loaded) DLSS settings (SqvfrMod::qvfr_set_dlss). */
 typedef struct SqvfrDlssSettings {
     uint32_t size;
     int32_t on;
@@ -119,7 +123,9 @@ typedef struct SqvfrDlssSettings {
     int32_t upscaler; /* 0 DLSS, 1 FSR */
 } SqvfrDlssSettings;
 
-/* adapter.h GameAdapter::LiveView: the headset menu's sizes, live, for a game composing its own box. */
+/* The headset menu's sizes, live, for a game composing its own box (SqvfrMod::live_view): the periphery's and the
+ * focus view's densities as shares of native, the box's shares of the eye's screen, its feather and corner radius as
+ * shares of half its shorter side, the outline and eye tracking. */
 typedef struct SqvfrLiveView {
     uint32_t size;
     double periphery, focusX, focusY, density, feather, cornerRadius;
@@ -137,7 +143,8 @@ typedef struct SqvfrView {
     float fov[4]; /* angleLeft, angleRight, angleUp, angleDown (radians) */
 } SqvfrView;
 
-/* adapter.h QvfrMultiView: how the focus views were drawn (the overlay's badge). */
+/* How the focus views were drawn (SqvfrMod::qvfr_multi_view, the overlay's badge): no multi-view, NVIDIA's, Sim-QVFR's
+ * own by instancing, multi-view on but fallen back to separate passes, or on with no focus views made (the eyes alone). */
 enum {
     SQVFR_MULTI_VIEW_NONE = 0,
     SQVFR_MULTI_VIEW_NVIDIA = 1,
@@ -148,7 +155,7 @@ enum {
 
 enum { SQVFR_LOG_INFO = 0, SQVFR_LOG_DEBUG = 1 };
 
-/* SqvfrHost::qvfr_off's reason (the core's games/qvfr_off.h QvfrOffReason) */
+/* SqvfrHost::qvfr_off's reason */
 #define SQVFR_QVFR_OFF_GAME_BUILD 0 /* the game's build isn't one the mod runs on (an update) */
 #define SQVFR_QVFR_OFF_RENDERING 1  /* the build was accepted, but the game draws in a way the mod doesn't follow */
 /* SqvfrHost::qvfr_off_test's `when` */
@@ -159,7 +166,7 @@ enum { SQVFR_LOG_INFO = 0, SQVFR_LOG_DEBUG = 1 };
 /* SqvfrHost::flags */
 #define SQVFR_HOST_DEV_BUILD 0x1u /* a development build of the core (diagnostic switches allowed) */
 
-/* engine/context_hooks.h Entry, as bits for SqvfrHost::d3d11_hooks_install's `wanted` (1 << entry). */
+/* The observed D3D11 entries, as bits for SqvfrHost::d3d11_hooks_install's `wanted` (1 << entry). */
 enum {
     SQVFR_D3D11_OM_SET_RENDER_TARGETS = 0,
     SQVFR_D3D11_OM_SET_RENDER_TARGETS_AND_UAVS = 1,
@@ -193,7 +200,7 @@ enum {
     SQVFR_D3D11_CLEAR_STATE = 28               /* bind (count 0, items null) */
 };
 
-/* context_hooks.h DrawCall. */
+/* A draw's arguments (SqvfrD3D11Observers::draw_replace, draw_call_after). */
 typedef struct SqvfrDrawCall {
     uint32_t size;
     uint32_t count, instances, start, startInstance;
@@ -204,7 +211,7 @@ typedef struct SqvfrDrawCall {
     uint32_t indirectOffset;
 } SqvfrDrawCall;
 
-/* context_hooks.h Observers, each null or a function of the mod's. D3D11 objects as opaque pointers (`context` an
+/* The D3D11 observers, each null or a function of the mod's. D3D11 objects as opaque pointers (`context` an
  * ID3D11DeviceContext*, `rtvs` ID3D11RenderTargetView* const*, `viewports` D3D11_VIEWPORT, `rects` D3D11_RECT,
  * `buffers` ID3D11Buffer*, `dst`/`src` ID3D11Resource*, `format` a DXGI_FORMAT), entries as SQVFR_D3D11_*. Booleans
  * returned as int32_t. `other_targets`: a target bind on another immediate context than the observed one
@@ -245,13 +252,13 @@ typedef struct SqvfrD3D11Observers {
                  const uint32_t* num);
 } SqvfrD3D11Observers;
 
-/* quad/views4_layout.h ViewRect: a view's pixel rect in the game's target (SqvfrHost::view_rect). */
+/* A view's pixel rect in the game's target (SqvfrHost::view_rect). */
 typedef struct SqvfrRect {
     uint32_t size;
     int32_t left, top, width, height;
 } SqvfrRect;
 
-/* probe/gpu_load.h GpuLoad: the adapter's busiest 3D or compute engine (`busy`) and this process on it (`game`), in
+/* The GPU's load: the adapter's busiest 3D or compute engine (`busy`) and this process on it (`game`), in
  * percent. `valid` 0 before the second sample or without the counters. */
 typedef struct SqvfrGpuLoad {
     uint32_t size;
@@ -259,7 +266,7 @@ typedef struct SqvfrGpuLoad {
     double busy, game;
 } SqvfrGpuLoad;
 
-/* engine/nvapi_stereo.h Support. */
+/* What NVAPI's multi-view supports on a device (SqvfrHost::nvapi_query). */
 typedef struct SqvfrNvapiSupport {
     uint32_t size;
     int32_t loaded, singlePassStereo, xyzw, multiView;
@@ -274,7 +281,7 @@ enum {
     SQVFR_MVS_CB_ROWS = 3          /* mvr_probe_cb_rows */
 };
 enum { SQVFR_MVS_BACKEND_NONE = 0, SQVFR_MVS_BACKEND_NVAPI = 1, SQVFR_MVS_BACKEND_INSTANCED = 2 };
-/* SqvfrHost::multi_view_shaders_count: the service's flags and counters (engine/multi_view_shaders.h). */
+/* SqvfrHost::multi_view_shaders_count: the service's flags and counters. */
 enum {
     SQVFR_MVS_COUNT_USABLE = 0,                  /* mvr_probe_usable (0/1) */
     SQVFR_MVS_COUNT_INSTANCED = 1,               /* mvr_probe_instanced (0/1) */
@@ -285,7 +292,7 @@ enum {
     SQVFR_MVS_COUNT_PIXEL_SHADER_GENERATION = 6  /* mvr_pixel_shader_generation */
 };
 
-/* quad/focus_images.h FocusImagesStart: what the core settles at the session's start, for a mod that renders the
+/* What the core settles at the session's start, for a mod that renders the
  * focus views itself at the D3D12 level. `device` an ID3D12Device*, `queue` the ID3D12CommandQueue* that presents
  * (both null in `early`). Booleans as int32_t. Starts with its own size (append-only, like the tables). */
 typedef struct SqvfrFocusImagesStart {
@@ -303,7 +310,7 @@ typedef struct SqvfrFocusImagesStart {
     double dlssScale;    /* their render share (1: DLAA) */
 } SqvfrFocusImagesStart;
 
-/* quad/focus_images.h FocusImage: the focus views' image as the core composes it. `image` an ID3D12Resource* (both
+/* The focus views' image as the core composes it. `image` an ID3D12Resource* (both
  * eyes side by side, after the post, the swapchain's format), `state` its D3D12_RESOURCE_STATES. */
 typedef struct SqvfrFocusImage {
     uint32_t size;
@@ -313,7 +320,7 @@ typedef struct SqvfrFocusImage {
     float offset[2][2];   /* each eye's box centre off its forward axis (the gaze this frame used) */
 } SqvfrFocusImage;
 
-/* quad/focus_images.h FocusDlssState: what DLSS runs for the eyes and the focus views (the headset menu's note). */
+/* What DLSS runs for the eyes and the focus views (the headset menu's note). */
 typedef struct SqvfrFocusDlssState {
     uint32_t size;
     int32_t seen, forcedDlaa;
@@ -323,8 +330,9 @@ typedef struct SqvfrFocusDlssState {
     int32_t focusRunning;
 } SqvfrFocusDlssState;
 
-/* quad/focus_images.h FocusImages: a D3D12 mod's own focus views (SqvfrMod::focus_images). Every entry takes the
- * table's `self`; read each only where `size` covers it (null: not offered). Booleans as int32_t. */
+/* A D3D12 mod's own focus views (SqvfrMod::focus_images). Every entry takes the table's `self`; read each only where
+ * `size` covers it (null: not offered). Booleans as int32_t. Today's core asks for this table for Assetto Corsa EVO
+ * only: for another game it isn't used yet (AGENTS.md section 2, "D3D12 games"). */
 typedef struct SqvfrFocusImages {
     uint32_t size; /* sizeof(SqvfrFocusImages) as the mod was built */
     void* self;
@@ -394,14 +402,19 @@ typedef struct SqvfrHost {
 
     /* ---- The game's D3D11 calls ---- */
 
-    /* The game's D3D11 immediate context observed at the API level (engine/context_hooks.h): one set of hooks in the
-     * process, shared by the core and every mod. `wanted`: bits of SQVFR_D3D11_*; `observers` is copied (as far as
-     * its `size` reaches). 1: hooked. */
+    /* The game's D3D11 immediate context observed at the API level: the core hooks the context's functions and calls
+     * your observers on the thread that made the call, before it goes on. One observer set per process: 1 hooked;
+     * 0 refused, the log saying why (already installed: d3d11_hooks_uninstall first; no context; the hooking library
+     * didn't start). `wanted`: bits of SQVFR_D3D11_*; `observers` is copied (as far as its `size` reaches). Install in
+     * SqvfrMod::d3d11_session, uninstall in session_destroyed (a game can make a second session in the same process).
+     * D3D11 calls you make from inside an observer go straight to D3D11 and aren't observed; your own calls anywhere
+     * else on a hooked context (frame_end, a thread of yours) need d3d11_hooks_bypass(1) ... (0) around them. */
     int32_t (*d3d11_hooks_install)(void* context, uint32_t wanted, const struct SqvfrD3D11Observers* observers);
-    /* context_hooks.h retarget: observing moves to `context` (another immediate context of the game's). */
+    /* Observing moves to `context` (another immediate context of the game's; the observers' other_targets sees it). */
     int32_t (*d3d11_hooks_retarget)(void* context);
     /* The context's functions hooked again if the game (or another tool) swapped any; call it once a frame. */
     void (*d3d11_hooks_rescan)(void);
+    /* Unhooks and forgets the observers (calls already inside one are waited out). Never from inside an observer. */
     void (*d3d11_hooks_uninstall)(void);
     int32_t (*d3d11_hooks_installed)(void);
     /* Our own calls on the game's thread pass straight through while a bypass is held: 1 enters, 0 leaves (nested). */
@@ -410,14 +423,14 @@ typedef struct SqvfrHost {
     /* ---- Multi-view: the core's shader service and NVIDIA's ---- */
 
     /* The core's multi-view shader service (every vertex shader given its twins at creation, the private-data GUIDs
-     * the twins carry: engine/multi_view_shaders.h). One per process. */
+     * the twins carry). One per process. */
     int32_t (*multi_view_shaders_install)(const wchar_t* ini, int32_t attachTwins, int32_t nameShaders);
     void (*multi_view_shaders_device)(void* device);
     void (*multi_view_shaders_option)(int32_t option, int32_t on); /* SQVFR_MVS_* */
     void (*multi_view_shaders_frame_end)(void);
     int32_t (*multi_view_shaders_backend)(void);        /* SQVFR_MVS_BACKEND_* */
     uint64_t (*multi_view_shaders_count)(int32_t what); /* SQVFR_MVS_COUNT_*; 0 for one it doesn't know */
-    /* NVIDIA's multi-view through NVAPI (engine/nvapi_stereo.h): what the device supports (`support` an out struct: its
+    /* NVIDIA's multi-view through NVAPI: what the device supports (`support` an out struct: its
      * `size` set by the mod), two views on a context. */
     void (*nvapi_query)(void* device, struct SqvfrNvapiSupport* support);
     int32_t (*nvapi_set_two_views)(void* context, int32_t on, int32_t independentMasks, uint32_t targetOffset);
@@ -436,11 +449,11 @@ typedef struct SqvfrHost {
 
     /* ---- The machine and the player ---- */
 
-    /* probe/gpu_load.h gpu_load_latest: the last sample of the GPU's load (`out` an out struct). 0: none (`out` cleared). */
+    /* The last sample of the GPU's load (`out` an out struct). 0: none (`out` cleared). */
     int32_t (*gpu_load_latest)(SqvfrGpuLoad* out);
-    /* Called when the core's hang watch fires (probe/hang_watch.h), before it writes its dump. */
+    /* Called when the core's hang watch fires (no frame for hang_watch_s seconds), before it writes its dump. */
     void (*hang_watch_on_fire)(void (*fn)(void));
-    /* The player's one eye off (quad/eye_off.h, the game's eyeOff feature): -1 both eyes on, 0 the left off, 1 the
+    /* The player's one eye off (the game's eyeOff feature): -1 both eyes on, 0 the left off, 1 the
      * right off. */
     int32_t (*eye_off)(void);
 
@@ -448,7 +461,7 @@ typedef struct SqvfrHost {
 
     /* A service of the core's by name, at exactly `version` (a table that starts with its own size), or null when the
      * core has none by that name and version. `host` is this table. Sim-QVFR's own mods find services here that are
-     * no promise to community mods (src/mod_api/mod_ext.h, not in the SDK); some are theirs alone, among them every
+     * no promise to community mods (not in the SDK); some are theirs alone, among them every
      * way to patch or hook a game's code: a community mod asking for one gets null, and the game's log says so. */
     const void* (*extension)(const struct SqvfrHost* host, const char* name, uint32_t version);
 
@@ -494,10 +507,17 @@ typedef struct SqvfrHost {
 
 /* ---- mod -> core ---- */
 
-/* Every entry takes the table's `self` first. Comments name the GameAdapter method an entry mirrors (adapter.h has what
- * each one means); "(query)" marks an int32_t answer where below 0 is the core's default. Opaque pointers: `device` an
- * ID3D11Device*, `eyes` ID3D11Texture2D*, `chain` an XrSwapchain, `enumerate` the next layer's
- * PFN_xrEnumerateSwapchainImages, `frameEnd` a const XrFrameEndInfo* (OpenXR's own C structs). */
+/* Every entry takes the table's `self` first. "(query)" marks an int32_t answer where below 0 (or no entry) is the
+ * core's default, named at each. Opaque pointers: `device` an ID3D11Device*, `eyes` ID3D11Texture2D*, `chain` an
+ * XrSwapchain, `enumerate` the next layer's PFN_xrEnumerateSwapchainImages, `frameEnd` a const XrFrameEndInfo* (OpenXR's
+ * own C structs). Entries marked "first-party" serve one of Sim-QVFR's own games: a community mod leaves them null
+ * (sqvfr::Mod's default). AGENTS.md section 6 has the order the core calls them in and on which thread.
+ *
+ * Threads: the queries, early_start, instance_created, qvfr_start and the session entries come on the thread that makes
+ * the OpenXR call (xrCreateInstance, xrCreateSession...); xrLocateViews' (qvfr_note_views, qvfr_set_gaze,
+ * qvfr_jitter_views) and xrEndFrame's (frame_end, qvfr_frame_end, qvfr_take_frame, and the live qvfr_set_* calls right
+ * after it) on the threads the game calls those on, which in many games aren't the thread that draws. Anything an entry
+ * hands to your D3D11 observers crosses threads: make it atomic or lock it. */
 typedef struct SqvfrMod {
     uint32_t size; /* sizeof(SqvfrMod) as the mod was built */
     uint32_t abi;  /* SQVFR_ABI_VERSION as the mod was built */
@@ -506,71 +526,148 @@ typedef struct SqvfrMod {
 
     /* ---- What the game does: asked at the launch's start ---- */
 
-    int32_t (*has_qvfr)(void* self);                                      /* (query) */
-    int32_t (*own_qvfr)(void* self, const wchar_t* ini);                  /* (query) */
-    int32_t (*qvfr_composable)(void* self);                               /* (query) */
-    int32_t (*qvfr_compose_d3d11)(void* self);                            /* (query) */
-    int32_t (*loads_cheeky)(void* self);                                  /* (query) */
-    int32_t (*qvfr_eye_columns)(void* self);                              /* (query) */
-    int32_t (*qvfr_one_view_size)(void* self);                            /* (query) */
-    int32_t (*qvfr_separate_views)(void* self);                           /* (query) */
-    int32_t (*qvfr_live_resolution)(void* self);                          /* (query) */
-    int32_t (*attaches_action_sets)(void* self);                          /* (query) */
-    int32_t (*observes_d3d11)(void* self);                                /* (query) */
-    int32_t (*wants_gaze)(void* self);                                    /* (query) */
-    int32_t (*shows_overlay)(void* self);                                 /* (query) */
-    uint32_t (*hang_watch_s)(void* self);                                 /* 0: the core's default */
+    /* (query) The mod gives this game QVFR: the core then calls qvfr_start and offers the game QVFR's eye images.
+     * Default 1: a mod without QVFR yet must answer 0, else its default qvfr_start refuses and the player sees the
+     * "Sim-QVFR is off" notice. */
+    int32_t (*has_qvfr)(void* self);
+    /* (query, first-party) QVFR on a path of the mod's own with the core's QVFR off (has_qvfr 0). Default 0. */
+    int32_t (*own_qvfr)(void* self, const wchar_t* ini);
+    /* (query) The core's D3D12 compositor composes this game's views. Default: has_qvfr. A D3D11 game answers 0 and
+     * qvfr_compose_d3d11 1. */
+    int32_t (*qvfr_composable)(void* self);
+    /* (query) Sim-QVFR's D3D11 compositor composes the views instead: one image holds all four in eye columns
+     * (qvfr_eye_columns), each focus view placed by its frame record (or centred without one). Default 0. */
+    int32_t (*qvfr_compose_d3d11)(void* self);
+    /* (query, first-party) Cheeky Foveated DLSS runs in this game. Default: never for a game a mod adds. */
+    int32_t (*loads_cheeky)(void* self);
+    /* (query) The game lays its views out in eye columns: each eye's image holds its outer view on top and its focus
+     * view under it (host->view_rect says where); the core offers that taller eye image. Default 0: double-wide, the
+     * views side by side. Answer as mod.json's "image" says (eyeColumns). */
+    int32_t (*qvfr_eye_columns)(void* self);
+    /* (query) With qvfr_eye_columns: all four views at one size (instanced layers in one viewport), each eye column one
+     * view wide and two high, a view the larger of the outer and focus sizes. Default 0. "image": oneViewSize. */
+    int32_t (*qvfr_one_view_size)(void* self);
+    /* (query) Every view is an image of its own, each eye's submitted in a swapchain of its own: the core offers one
+     * view size (the larger of the outer and focus sizes) as each eye's and composes from qvfr_views_atlas. Default 0.
+     * "image": separateViews. */
+    int32_t (*qvfr_separate_views)(void* self);
+    /* (query) Live resolution works this run: qvfr_set_live_layout is applied. Default: mod.json's liveResolution. */
+    int32_t (*qvfr_live_resolution)(void* self);
+    /* (query) The game attaches OpenXR action sets (xrAttachSessionActionSets): the core's gaze and menu actions ride
+     * along with them. 0: the game uses no OpenXR input, and the core attaches its own at xrBeginSession. Default 1. */
+    int32_t (*attaches_action_sets)(void* self);
+    /* (query) d3d11_session is wanted even when the core doesn't compose this game. Default 0. */
+    int32_t (*observes_d3d11)(void* self);
+    /* (query) A game without the core's QVFR (has_qvfr 0) that follows the gaze itself: the core sets up eye tracking
+     * and calls qvfr_note_views and qvfr_set_gaze at every stereo xrLocateViews. With has_qvfr 1 the core does this
+     * anyway when eye tracking is on. Default 0. */
+    int32_t (*wants_gaze)(void* self);
+    /* (query) A game whose QVFR runs through none of the core's compositors but still shows the overlay and headset
+     * menu, and takes the menu's sizes live through live_view. Default 0. */
+    int32_t (*shows_overlay)(void* self);
+    /* Seconds the game may go without a frame (a loading screen) before the hang watch writes a dump; 0: the core's
+     * default (30). */
+    uint32_t (*hang_watch_s)(void* self);
 
     /* ---- The session ---- */
 
+    /* First-party: the layer was loaded at the game's first vkCreateInstance (an early load), under the loader lock. */
     void (*early_start)(void* self, const wchar_t* ini);
+    /* xrCreateInstance, before qvfr_start: `ini` the launch's settings copy, `mode` the QVFR mode in effect ("off" for a
+     * launch without QVFR). Check the game build here; log a line (ladder rung 2). */
     void (*instance_created)(void* self, const wchar_t* ini, const wchar_t* mode);
+    /* xrEnumerateViewConfigurationViews (stereo), after qvfr_start: the eye image size the core offered the game (with
+     * QVFR, the layout's: taller with eye columns). host->view_rect answers from here on. */
     void (*views_offered)(void* self, uint32_t width, uint32_t height);
+    /* xrCreateSession. `probed`: Sim-QVFR's own diagnostics are on (first-party). */
     void (*session_created)(void* self, int32_t probed);
+    /* xrCreateSession with a D3D11 binding, when the core composes D3D11 views or observes_d3d11 is 1: the game's
+     * device (the core holds no reference for you: AddRef what you keep). Install your D3D11 hooks here. */
     void (*d3d11_session)(void* self, void* device);
+    /* 1: xrBeginSession succeeded (views can be located from now); 0: the session is being created or destroyed. */
     void (*session_running)(void* self, int32_t running);
+    /* xrDestroySession: let go of everything of the session (uninstall hooks, release the device's objects). A game
+     * may create another session later in the same process. */
     void (*session_destroyed)(void* self);
+    /* Every xrEndFrame, on the thread that calls it. Once a frame: host->d3d11_hooks_rescan, your counters. */
     void (*frame_end)(void* self);
+    /* First-party: one of the game's swapchain images acquired (`enumerate` lists its images), about to be released,
+     * or the swapchain destroyed (drop what you keep for `chain`; the handle may come back for another). */
     void (*swapchain_acquired)(void* self, uint64_t chain, uint32_t index, void* enumerate);
     void (*swapchain_releasing)(void* self, uint64_t chain);
     void (*swapchain_destroyed)(void* self, uint64_t chain);
-    /* Null: the frame as it was. */
+    /* First-party: the frame the core submits, changed. Null: the frame as it was. */
     const void* (*adjust_frame_end)(void* self, const void* frameEnd, void* enumerate);
+    /* The game fetched view `viewIndex`'s hidden-area mesh (xrGetVisibilityMaskKHR): it is for the FOV located then,
+     * so a game that turns it into screen space has a mask for that FOV only. Notice only. */
     void (*visibility_mask_taken)(void* self, uint32_t viewIndex);
 
     /* ---- QVFR ---- */
 
+    /* xrCreateInstance, before the game makes its renderer, when has_qvfr is 1: QVFR's launch settings. 0 refuses (a
+     * build the mod doesn't know): the game runs as without Sim-QVFR and the player sees the "Sim-QVFR is off" notice
+     * (call host->qvfr_off first to say why). */
     int32_t (*qvfr_start)(void* self, const SqvfrQvfrStart* start);
+    /* Every stereo xrLocateViews while QVFR runs (or with wants_gaze): where each eye's focus box goes, as tangents
+     * (x right, y up) off that eye's view axis, already converged and offset by the player's settings. `valid[e]` 0: no
+     * turn for that eye. `gazeSample` 1: from a gaze sample, not the untracked default. */
     void (*qvfr_set_gaze)(void* self, const float tan[2][2], const int32_t valid[2], int32_t gazeSample);
+    /* Live resolution: the new layout, from the next frame the game draws. Only lowering works live: the game keeps the
+     * targets it launched with, and you draw into the part the new layout uses. */
     void (*qvfr_set_live_layout)(void* self, const SqvfrLayout* live);
+    /* Live, right after xrEndFrame: the focus box as a share of each eye's tangent width and height, the cull box's
+     * multiple of it, and eye tracking on. */
     void (*qvfr_set_live)(void* self, double focusFraction, double focusFractionY, double cullScale, int32_t gaze);
+    /* Live: the focus shape the compositor composes (mod.json's focusMask) and the margin in focus-view texels. A game
+     * that can, skips the focus views' texels outside it. */
     void (*qvfr_set_focus_mask)(void* self, int32_t on, const SqvfrFocusArea* area, int32_t marginTexels);
+    /* Live: the part of the focus box the headset shows (shares: left, top, right, bottom; all of it 0 0 1 1). */
     void (*qvfr_set_focus_visible)(void* self, const float visible[4]);
+    /* At launch: the focus box's feather, corner radius, outline and its colour, for a game composing its own box
+     * (later changes come through live_view). */
     void (*qvfr_set_look)(void* self, double feather, double cornerRadius, int32_t border, const float color[4]);
+    /* Live, with shows_overlay: the headset menu's sizes (SqvfrLiveView). */
     void (*live_view)(void* self, const SqvfrLiveView* view);
+    /* At launch and at every settings change: Sim-QVFR's own DLSS settings; apply what changed. */
     void (*qvfr_set_dlss)(void* self, const SqvfrDlssSettings* settings);
+    /* The game upscales with DLSS and the views keep their launch sizes (live resolution waits for the next launch). */
     int32_t (*qvfr_dlss_held)(void* self);
+    /* The game's render and output target sizes (width, height) as last laid out; 0 before the first frame. */
     void (*qvfr_target_sizes)(void* self, int32_t render[2], int32_t output[2]);
+    /* With qvfr_separate_views, a frame qvfr_views_atlas has no four views for: the part of each eye's image drawn
+     * this frame, from its top-left, in pixels. 0: the eyes whole. */
     int32_t (*qvfr_eye_extent)(void* self, uint32_t width[2], uint32_t height[2]);
+    /* With qvfr_separate_views, in xrEndFrame: one texture (an ID3D11Texture2D* of yours)
+     * holding the frame's four views, the game's two eye images (`eyes`) copied in, and each view's region in it
+     * (u0, v0, du, dv; view e the outer view of eye e, e + 2 its focus view). Null: nothing to compose this frame. */
     void* (*qvfr_views_atlas)(void* self, void* const eyes[2], float uv[4][4]);
+    /* The record of the next frame to compose, in drawing order (the core takes one each xrEndFrame). 0: none, and the
+     * core composes each focus box of the set size centred on its eye's view axis (a fixed box: the demo). Record
+     * frames once the box moves (eye tracking) or the views change size per frame. */
     int32_t (*qvfr_take_frame)(void* self, SqvfrViews4Frame* frame);
+    /* The latest record without taking it (the menu and overlay read it). */
     int32_t (*qvfr_latest_frame)(void* self, SqvfrViews4Frame* frame);
     /* Convergence: how far away the player looks, in metres (the depth at the focus box's centre); 0: the boxes stay
-     * parallel. The core's reader does the work: host->fixation_* (sqvfr::Fixation). */
+     * parallel. Any thread. The core's reader does the work: host->fixation_* (sqvfr::Fixation). */
     double (*qvfr_fixation_m)(void* self);
+    /* Every xrLocateViews while QVFR runs: the views as the game gets them (its FOV per eye). */
     void (*qvfr_note_views)(void* self, const SqvfrView* views, uint32_t count);
+    /* The game's stereo views just before it gets them: a game whose temporal upscaler is the mod's (DLSS) moves their
+     * FOV by its sub-pixel jitter here. The core composes with the FOV as it was before. */
     void (*qvfr_jitter_views)(void* self, SqvfrView* views, uint32_t count);
+    /* Every xrEndFrame while QVFR runs, after frame_end: your counters into the log. */
     void (*qvfr_frame_end)(void* self);
-    int32_t (*qvfr_multi_view)(void* self);                               /* SQVFR_MULTI_VIEW_* */
+    /* How the focus views were drawn as of the last frame (the overlay's badge): SQVFR_MULTI_VIEW_*. Any thread. */
+    int32_t (*qvfr_multi_view)(void* self);
     /* A D3D12 game whose mod renders the focus views itself (the core composes them): its table, for the process.
-     * Null: none (the core's own QVFR paths). */
+     * Null: none. Today's core asks for it for Assetto Corsa EVO only (SqvfrFocusImages). */
     const SqvfrFocusImages* (*focus_images)(void* self);
 
     /* ---- Everything else, by name ---- */
 
     /* A further table of the mod's by name, at exactly `version` (it starts with its own size, then its `self`), or
-     * null. The core asks once, at load, for the one-game features it knows by name (src/mod_api/mod_ext.h: road
-     * focus, car lighting...); a community mod answers null. */
+     * null. The core asks once, at load, for the one-game features of Sim-QVFR's own mods (road focus, car
+     * lighting...); a community mod answers null. */
     const void* (*extension)(void* self, const char* name, uint32_t version);
 } SqvfrMod;
 

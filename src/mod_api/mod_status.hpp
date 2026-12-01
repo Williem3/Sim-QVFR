@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT. Part of the Sim-QVFR mod SDK (its LICENSE); the rest of Sim-QVFR is PolyForm
+// Noncommercial 1.0.0. Copyright (c) 2026 Williem3.
 // A mod's live status lines on the launcher's Mod settings card (settings.json "text" entries with "status": true),
 // header-only and outside the ABI: the mod writes status.json beside its own DLL (its mods\<id> folder, or developer
 // mode's build folder), which the launcher reads again whenever it changes. Nothing crosses into the core.
