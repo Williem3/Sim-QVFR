@@ -276,6 +276,8 @@ public:
             // them alone. framegen_mode=copy: the plain copy, no vectors.
             {
                 dlss.framegenVectors = framegen_wants_vectors(s.ini) && run.trackerDrives;
+                // framegen_vectors_half=1: the vectors-only textures at half size (DlssRun::framegenHalf); 0: full size.
+                dlss.framegenHalf = key(L"framegen_vectors_half", 0) != 0;
             }
             if (dlss.views && !run.trackerDrives) {
                 simqvfr::log_line("lmu dlss: asked for, but this run has no multi-view path: off");

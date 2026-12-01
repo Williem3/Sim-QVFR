@@ -124,6 +124,7 @@ int SIM_QVFR_TEST_MAIN() {
     run.tag = "framegen vectors test";
     run.views = 0;              // Sim-QVFR's DLSS off
     run.framegenVectors = true;
+    run.framegenHalf = true;    // [experiment] framegen_vectors_half=1: the half-size path (the default is full size)
     run.eyePreset = 11;         // a player's eye_preset=K (the framegen3 run's)
     run.car = false;            // no eye pose here: the vectors as made
     simqvfr::dlss_start(run);

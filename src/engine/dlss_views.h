@@ -141,6 +141,10 @@ struct DlssRun {
     // their depth, vectors and these, the car's box, moving objects and the optical flow as with DLSS; no upscaler
     // started, no jitter, no texture sharpening, nothing evaluated).
     bool framegenVectors = false;
+    // Vectors only at half the render each way (a quarter of their memory and passes; each 2x2 block the nearest
+    // surface's): [experiment] framegen_vectors_half=1. Off (the default): at the render's size, as DLSS's. Half size
+    // showed as blocky blending around cars in the headset (framegen6), so it is an option, not the default.
+    bool framegenHalf = false;
 };
 // DlssRun::lightGlow's Bright lights (engine/dlss_settings.h kDlssLightGlowBright).
 inline constexpr int kLightGlowBrightLights = 200;

@@ -235,6 +235,8 @@ struct GpuWatch {
     unsigned graphicsMin = 0, graphicsMax = 0;
     double loadSum = 0;
     unsigned loadSamples = 0;
+    double clockMs = 0;  // the longest NVAPI clock read on the game's thread
+    double sampleMs = 0;  // the longest video memory sample
 } gpuWatch;
 
 }  // namespace
@@ -243,6 +245,7 @@ void gpu_watch_frame() {
     GpuWatch& w = gpuWatch;
     if (++w.frames % 30 != 0)
         return;
+    const int64_t s0 = qpc_now();
     if (IDXGIAdapter3* adapter = vram_adapter()) {
         DXGI_QUERY_VIDEO_MEMORY_INFO local{}, system{};
         if (SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local))) {
@@ -258,9 +261,17 @@ void gpu_watch_frame() {
             ++w.samples;
         }
     }
+    w.sampleMs = std::max(w.sampleMs, (qpc_now() - s0) * cpu.msPerTick);
+    // The driver's clocks only every 300th frame (three a report), timed: an NVAPI call can take milliseconds on the
+    // game's thread (framegen6's "smidge of hitching" was looked for here).
+    if (w.frames % 300 != 0)
+        return;
     unsigned graphics = 0, memory = 0;
     int load = -1;
-    if (nvapi::gpu_clocks(graphics, memory, load)) {
+    const int64_t t0 = qpc_now();
+    const bool ok = nvapi::gpu_clocks(graphics, memory, load);
+    w.clockMs = std::max(w.clockMs, (qpc_now() - t0) * cpu.msPerTick);
+    if (ok) {
         w.graphicsSum += graphics;
         w.memorySum += memory;
         w.graphicsMin = w.clockSamples ? std::min(w.graphicsMin, graphics) : graphics;
@@ -284,9 +295,11 @@ void report_gpu_watch() {
              "over budget: allocations evicted)",
              w.localSum / w.samples, w.localMax, w.budgetMin, w.overBudget, w.samples, w.systemMin, w.systemMax);
     if (w.clockSamples)
-        logf("gpu watch: graphics clock %.0f MHz on average (%u-%u), memory %.0f MHz, graphics engine load %s",
+        logf("gpu watch: graphics clock %.0f MHz on average (%u-%u), memory %.0f MHz, graphics engine load %s; its own "
+             "reads on the game's thread: video memory %.3f ms at most, the clocks %.3f ms at most",
              w.graphicsSum / w.clockSamples, w.graphicsMin, w.graphicsMax, w.memorySum / w.clockSamples,
-             w.loadSamples ? (std::to_string(static_cast<int>(w.loadSum / w.loadSamples + 0.5)) + "%").c_str() : "unknown");
+             w.loadSamples ? (std::to_string(static_cast<int>(w.loadSum / w.loadSamples + 0.5)) + "%").c_str() : "unknown",
+             w.sampleMs, w.clockMs);
     const uint64_t frames = w.frames;
     w = GpuWatch{};
     w.frames = frames;

@@ -592,9 +592,9 @@ bool ensure_plain(Slot& s, int index, unsigned w, unsigned h, DXGI_FORMAT format
     s.inverted = inverted;
     s.backend = d.backend;
     s.plain = true;
-    // Half size each way unless the optical flow reads them (at the view's size): frame generation's warp takes a
-    // coarse map (a quarter of the memory and of the passes' pixels).
-    s.half = flow::wanted() ? 1 : 2;
+    // The render's size (the default), or half each way where asked (DlssRun::framegenHalf: a quarter of the memory
+    // and of the passes' pixels, the nearest surface per 2x2 block) unless the optical flow reads them at full size.
+    s.half = d.cfg.framegenHalf && !flow::wanted() ? 2 : 1;
     s.texW = (w + s.half - 1) / s.half;
     s.texH = (h + s.half - 1) / s.half;
     const UINT targets = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
