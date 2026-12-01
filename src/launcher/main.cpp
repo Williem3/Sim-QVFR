@@ -44,6 +44,7 @@
 #include "../quad/qvfr_settings.h"
 #include "explicit_layers.h"
 #include "game_settings_snapshot.h"
+#include "scs_game_config.h"
 #include "launch_plan.h"
 #include "launcher.h"
 #include "launcher_version.h"
@@ -582,6 +583,12 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
         say(L"  set " + name + L"=" + value);
 
     const bool gameRunning = process_running(info.exeName), steamRunning = process_running(L"steam.exe");
+    // The SCS games' own DLSS runs inside their TAA chain: with QVFR and DLSS on, the game's anti-aliasing set to TAA in
+    // its config.cfg before the start (scs_game_config.h: one line, a backup first; a dry run only says).
+    const bool scsTaa = games::dlss_in_game_chain(info.features) && !baseline && !mode.empty() && mode != L"off" &&
+                        simqvfr::read_dlss_settings(iniCopy.c_str()).on;
+    if (scsTaa && (dryRun || gameRunning))
+        say(L"  " + scs_taa_line(scs_set_taa(scs_documents_folder(info.id), false)));
     if (dryRun) {
         if (gameRunning)
             say(L"  (" + std::wstring(info.shortName) + L" is running: a real launch would refuse)");
@@ -597,6 +604,8 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
         return fail(std::wstring(info.name) + L" is already running; close it first");
     if (!steamRunning)
         return fail(L"Steam is not running; start it first (" + std::wstring(info.shortName) + L" needs it)");
+    if (scsTaa)
+        say(L"  " + scs_taa_line(scs_set_taa(scs_documents_folder(info.id), true)));
 
     auto launchVariables = variables;
     const bool early = info.earlyLoad && !viaAntiCheat;  // the bootstrapper starts the game: nothing to load into early

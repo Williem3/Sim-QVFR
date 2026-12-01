@@ -31,7 +31,8 @@ struct Feature;
 // colour in, NGX's own exposure, motion vectors at the render size. `preset`: NGX's render preset number for whichever
 // mode (0: its default). Null with NGX's result in `result`.
 Feature* create(ID3D11DeviceContext* context, unsigned renderWidth, unsigned renderHeight, unsigned outputWidth,
-                unsigned outputHeight, bool depthInverted, int preset, unsigned& result);
+                unsigned outputHeight, bool depthInverted, int preset, unsigned& result,
+                bool hdr = true);  // false: an image already in 0..1 (no HDR flag, no auto exposure)
 void release(Feature* feature);
 // The nvngx_dlss.dll NGX loaded into this process (its full path), empty while none is.
 std::wstring loaded_dll();
@@ -49,6 +50,10 @@ struct Evaluation {
     // light far brighter than the scene around it saturates there and is filtered away (the lights' glow:
     // engine/dlss_views.h DlssRun::lightGlow). 1: DLSS's own.
     float exposureScale = 1;
+    // NGX's bias-current-colour mask (null: none): an R8 texture, this view at (maskX, maskY), 1 where history should
+    // count for little (the SCS games: where their own TAA drops its history).
+    ID3D11Resource* biasMask = nullptr;
+    unsigned maskX = 0, maskY = 0;
 };
 bool evaluate(ID3D11DeviceContext* context, Feature* feature, const Evaluation& e, unsigned& result);
 // Every feature must be released first.

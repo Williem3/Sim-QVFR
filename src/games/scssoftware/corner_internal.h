@@ -241,6 +241,10 @@ struct State {
     // region in the targets is box x density of them.
     int focusPercentY = 0;
     float density = 1;
+    // DLSS super resolution on the focus view (corner_dlss.cpp): the scale the focus region is drawn at now, each way (1:
+    // its full size). Below 1 from an eye pass's start to its chain's DLSS (focus_fx, focus_rect: the drawn region), 1
+    // after it and at every frame's end; the twins keep the full size (focus_fx_full).
+    float focusDrawScale = 1;
     // corner_set_look's: the composed box's edge.
     std::atomic<float> lookFeather{0.12f}, lookRadius{0}, lookColor[3] = {0, 1, 0};
     std::atomic<bool> lookBorder{false};
@@ -327,6 +331,7 @@ struct State {
     // unless [experiment] multi_view_software=1; Ctrl+Alt+I switches between the two, live.
     bool instanced = false, preferInstanced = false, instancingKeyDown = false;
     bool instancedDraw = false;  // focus_draw bound an instanced twin: this draw goes out doubled
+    bool dlssSkip = false;       // DLSS takes this draw's place (corner_dlss.cpp): not drawn, not replayed
     uint64_t doubled = 0, doubledLayouts = 0;
     ID3D11VertexShader* gameVs = nullptr;  // the game's shader while its twin draws (a reference held)
     // The game's pixel shader while its own-pixel-loads twin draws (a reference held; corner_own_pixel_loads): a scene
@@ -419,8 +424,10 @@ void exact_fraction();
 void box_remap(const float (&box)[2], float (&out)[4]);
 float beta_x();
 float beta_y();
-float focus_fx();
+float focus_fx();  // the region as drawn now (g.focusDrawScale)
 float focus_fy();
+float focus_fx_full();  // its full size (what DLSS upscales it to; the twins' sizes)
+float focus_fy_full();
 unsigned twin_full(unsigned eye, float focus);
 unsigned twin_w(unsigned w);
 unsigned twin_h(unsigned h);
@@ -508,6 +515,12 @@ void shoot_stage(const D3D11_RECT& f, const char* inputs);
 ID3D11ShaderResourceView* source_view(ID3D11Texture2D* image, const D3D11_TEXTURE2D_DESC& d);
 void shoot(ID3D11Texture2D* image, int chain, uint32_t index, bool after, bool scaled, const wchar_t* tag = nullptr);
 void write_burst();
+
+// corner_dlss.cpp: Sim-QVFR's own DLSS in the game's anti-aliasing chain (corner.h CornerDlss). All on the render thread.
+void dlss_targets(UINT count, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv);  // on_targets
+bool dlss_draw(ch::Entry entry, UINT count);  // on_draw, first: true when DLSS takes this draw's place (g.dlssSkip)
+void dlss_frame();    // take_frame_end, after this frame's boxes are set
+void dlss_release();  // release_all
 
 // corner_diag.cpp
 void perf_line();
