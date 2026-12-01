@@ -394,10 +394,10 @@ public:
 // The adapter for `game` (null: the one that does nothing). Lives for the process.
 GameAdapter& adapter_for(const GameInfo* game);
 
-// xrCreateSession: a mod's game judged offline when its mod loaded is checked again, then every few seconds (on a
-// thread of its own) for the rest of the process. Once an anti-cheat runs (its own, or a known one), the mod is turned
-// off (its entries and callbacks no longer called), the headset shows "Sim-QVFR is off", and the log says why and that
-// hooks the mod set itself stay until the game restarts.
+// xrCreateSession, once: a mod's game judged offline when its mod loaded is checked again. If an anti-cheat runs by
+// then (its own, or a known one), the mod is checked against the online trust rules again; one that fails them is
+// turned off (its entries and callbacks no longer called), the core's QVFR is dropped, the headset shows "Sim-QVFR is
+// off", and the log says why and that hooks the mod set itself stay until the game restarts.
 void anticheat_session_check();
 // One such look (the check's step, for the tests): true when an anti-cheat runs and it's settled: `mod` (its DLL at
 // `path`, mod id `id`) passes the online trust check again and stays, or it was turned off. Empty `path`: no trust

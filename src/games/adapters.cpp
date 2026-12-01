@@ -5,7 +5,6 @@
 #include <atomic>
 #include <filesystem>
 #include <string>
-#include <thread>
 
 #include "../log.h"
 #include "../mod_api/host_services.h"
@@ -159,21 +158,10 @@ bool anticheat_drop_if_running(const GameInfo& game, mod_api::PluginAdapter& mod
 void anticheat_session_check() {
     if (!sessionCheck.game || !sessionCheck.mod || sessionWatching.exchange(true))
         return;
-    // Looked at now, then every few seconds for the rest of the process, off the game's threads (a process list takes a
-    // few milliseconds): an anti-cheat may start with the first online connection, minutes in.
+    // Looked at once, at the session's start: an anti-cheat its bootstrapper brings up shows by then. (Games bring
+    // their anti-cheat up at their start, not mid-session, so there is no watch after this.)
     const SessionCheck check = sessionCheck;
-    const auto step = [check] {
-        return anticheat_drop_if_running(*check.game, *check.mod, check.path, check.id, check.firstParty);
-    };
-    if (step())
-        return;
-    std::thread([step] {
-        for (;;) {
-            Sleep(3000);
-            if (step())
-                return;
-        }
-    }).detach();
+    anticheat_drop_if_running(*check.game, *check.mod, check.path, check.id, check.firstParty);
 }
 
 GameAdapter& adapter_for(const GameInfo* game) {

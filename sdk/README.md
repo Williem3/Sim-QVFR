@@ -269,9 +269,10 @@ can try it with the demo's own zip.
   Otherwise it doesn't load, the core only logs, and the log names the rule that stopped it. The core judges a launch
   online whenever it can't be sure it isn't: your game started any way but the launcher's own direct start (from
   Steam, say), or a well-known anti-cheat running anywhere on the PC (another game's, an always-on service: that only
-  makes the online rules apply, it doesn't switch Sim-QVFR off). And if an anti-cheat shows up after your mod loaded
-  offline, the core checks every few seconds, turns your mod off and shows "Sim-QVFR is off"; hooks your mod set
-  itself stay until the game restarts, so the log tells the player to restart before playing online. Offline, no
+  makes the online rules apply, it doesn't switch Sim-QVFR off). And if an anti-cheat is running by the time the VR
+  session starts though your mod loaded offline, the core checks your mod against the online rules again: one that
+  fails them is turned off, QVFR with it, and the headset shows "Sim-QVFR is off"; hooks your mod set itself stay
+  until the game restarts, so the log tells the player to restart before playing online. Offline, no
   signature is needed: approval is enough. Without `antiCheatStart`, your game never runs your mod while its
   anti-cheat runs.
 - **Not checked yet:** whether your certificate was revoked (the game's process doesn't go online to ask), and that
