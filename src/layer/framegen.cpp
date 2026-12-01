@@ -961,7 +961,7 @@ void copy_kept(XrSession session) {
         context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
         context->OMSetDepthStencilState(nullptr, 0);
         warp_counts_read(context.Get());
-        const uint32_t zero[4] = {};
+        const uint32_t zero[8] = {};  // the whole counts buffer (32 bytes)
         context->UpdateSubresource(fg.warp.counts.Get(), 0, nullptr, zero, 0, 0);
     }
     // The composed eyes warped in place: into the output chain's next image, each at its place there, from the image
