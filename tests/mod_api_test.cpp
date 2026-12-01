@@ -1190,13 +1190,15 @@ void mod_adds_a_game() {
         {"id":"spacesim","name":"Space Sim","short":"SPC","exe":"SpaceSim.exe","steamFolder":"Space Sim","steamAppId":"123456",
          "launchArgs":"-openxr","features":{"liveResolution":true,"helmet":true,"carLighting":true},"image":"separateViews",
          "antiCheat":["EasyAntiCheat.exe"],"antiCheatStart":"start_protected_game.exe","accent":"#12ab34","icon":"space.png",
-         "launchExe":"SpaceStart.exe"},
+         "launchExe":"SpaceStart.exe","openvr":{"dll":"x64\\openvr_api.dll","provide":"opencomposite"}},
         {"id":"ats"},
         {"id":"lmu2","exe":"Le Mans Ultimate.exe"},
         {"id":"evil","exe":"..\\x.exe"},
         {"id":"eac","exe":"EasyAntiCheat_EOS.exe"},
-        {"id":"selfstart","exe":"Self.exe","antiCheat":["EasyAntiCheat.exe"],"antiCheatStart":"self.EXE","launchExe":"SELF.exe"},
-        {"id":"farm","exe":"Farm.exe","steamFolder":"C:\\Windows","steamAppId":"12ab","accent":"green","icon":"..\\x.png",
+        {"id":"selfstart","exe":"Self.exe","antiCheat":["EasyAntiCheat.exe"],"antiCheatStart":"self.EXE","launchExe":"SELF.exe",
+         "openvr":{"dll":"bin\\openvr_api.dll","provide":"openvr_api.dll"}},
+        {"id":"farm","exe":"Farm.exe","steamFolder":"C:\\Windows","steamAppId":"12ab",
+         "openvr":{"dll":"..\\openvr_api.dll","provide":"..\\x.dll"},"accent":"green","icon":"..\\x.png",
          "antiCheatStart":"start_protected_game.exe"}]})";
     HANDLE f = CreateFileW((folder + L"\\mod.json").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
     DWORD written = 0;
@@ -1241,6 +1243,13 @@ void mod_adds_a_game() {
           "launchExe: the program the launcher starts in the exe's place");
     check(self && !self->launchExe && farm && !farm->launchExe && !::ats::kGame.launchExe,
           "launchExe: none, or the exe itself, starts the exe");
+    check(g && g->openComposite && std::wcscmp(g->openComposite, L"x64\\openvr_api.dll") == 0 && m &&
+              m->openvrDll == L"x64\\openvr_api.dll" && m->openvrProvide.empty(),
+          "openvr: the game's openvr_api.dll, OpenComposite to go there (checked as ACC's)");
+    const games::ModGame* sm = games::mod_game(self);
+    check(sm && sm->openvrDll == L"bin\\openvr_api.dll" && sm->openvrProvide == folder + L"\\openvr_api.dll",
+          "openvr: the mod's own file to go there, in its folder");
+    check(farm && !farm->openComposite && fm && fm->openvrDll.empty(), "openvr: a path out of the folders is dropped");
 
     DeleteFileW((folder + L"\\mod.json").c_str());
     DeleteFileW((folder + L"\\space.png").c_str());

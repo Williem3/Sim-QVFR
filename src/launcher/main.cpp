@@ -193,6 +193,42 @@ fs::path game_exe(const std::wstring& folder, const games::GameInfo& game = game
     return fs::path(folder) / game.exeFolder / game.exeName;
 }
 
+// A mod's game through OpenVR (its mod.json "openvr" block, games::ModGame::openvrDll; openvr_dll.h): its
+// openvr_api.dll (empty while the game's folder isn't known), the mod's own file that goes there (`expected`; empty:
+// OpenComposite), and what the launch check's Fix copies in: that file, or OpenComposite from another game's folder
+// (Sim-QVFR ships none: ACC's, or another mod's game's, once the player has it there).
+struct OpenVrPlan {
+    bool on = false;
+    std::wstring path, expected, source;
+};
+OpenVrPlan openvr_plan(const std::wstring& ini, const games::GameInfo& game) {
+    OpenVrPlan p;
+    const games::ModGame* m = games::mod_game(&game);
+    if (!m || m->openvrDll.empty())
+        return p;
+    p.on = true;
+    if (const std::wstring folder = game_folder(ini, game); !folder.empty())
+        p.path = (fs::path(folder) / m->openvrDll).wstring();
+    p.expected = m->openvrProvide;
+    std::error_code ec;
+    if (!p.expected.empty()) {
+        if (fs::is_regular_file(p.expected, ec))
+            p.source = p.expected;
+        return p;
+    }
+    std::vector<std::wstring> candidates;
+    std::size_t count = 0;
+    const games::GameInfo* const* all = games::all_games(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (all[i] == &game || !all[i]->openComposite)
+            continue;
+        if (const std::wstring folder = game_folder(ini, *all[i]); !folder.empty())
+            candidates.push_back((fs::path(folder) / all[i]->openComposite).wstring());
+    }
+    p.source = find_open_composite(candidates);
+    return p;
+}
+
 std::vector<std::wstring> current_environment() {
     std::vector<std::wstring> out;
     wchar_t* block = GetEnvironmentStringsW();
@@ -845,6 +881,38 @@ std::wstring launcher_game_exe() {
     return !game.empty() && fs::exists(exe, ec) ? exe.wstring() : std::wstring();
 }
 
+std::wstring fix_openvr_dll() {
+    const OpenVrPlan vr = openvr_plan(settings_path(), games::launcher_game());
+    if (!vr.on || vr.path.empty())
+        return lang::tr(L"the game’s folder isn’t known");
+    if (vr.source.empty())
+        return lang::tr(L"there is no OpenComposite openvr_api.dll to copy");
+    if (process_running(games::launcher_game().exeName))
+        return lang::tr(L"close the game first: its openvr_api.dll is in use");
+    return install_openvr_dll(vr.path, vr.source, vr.expected);
+}
+
+std::wstring restore_mod_openvr(const std::wstring& modFolder) {
+    const std::wstring ini = settings_path();
+    std::wstring notes;
+    std::size_t count = 0;
+    const games::GameInfo* const* all = games::all_games(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const games::ModGame* m = games::mod_game(all[i]);
+        if (!m || m->openvrDll.empty() ||
+            _wcsicmp(fs::path(m->folder).lexically_normal().c_str(), fs::path(modFolder).lexically_normal().c_str()) != 0)
+            continue;
+        const std::wstring folder = game_folder(ini, *all[i]);
+        if (folder.empty())
+            continue;
+        bool restored = false;
+        const std::wstring why = restore_openvr_dll((fs::path(folder) / m->openvrDll).wstring(), m->openvrProvide, restored);
+        if (!why.empty())
+            notes += (notes.empty() ? std::wstring() : std::wstring(L"\n")) + why;
+    }
+    return notes;
+}
+
 bool game_installed(const games::GameInfo& game) {
     const std::wstring folder = game_folder(settings_path(), game);
     std::error_code ec;
@@ -876,7 +944,13 @@ PreflightInput launcher_preflight(const std::wstring& exe, BuildState build) {
     in.elevatedRegistration = ini_string(ini, L"launcher", L"elevated_registration") != L"0";
     if (in.elevated)
         in.parent = parent_process_name();
-    if (const wchar_t* openvr = games::launcher_game().openComposite) {
+    if (const OpenVrPlan vr = openvr_plan(ini, games::launcher_game()); vr.on && !vr.path.empty()) {
+        in.openvr.on = true;
+        in.openvr.path = vr.path;
+        in.openvr.found = classify_openvr_dll(vr.path, vr.expected);
+        in.openvr.source = vr.source;
+        in.openvr.modProvides = !vr.expected.empty();
+    } else if (const wchar_t* openvr = games::launcher_game().openComposite) {
         const std::wstring folder = game_folder(ini);
         in.openComposite = folder.empty() ? OpenComposite::Unknown : open_composite((fs::path(folder) / openvr).wstring());
     }

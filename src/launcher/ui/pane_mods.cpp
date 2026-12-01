@@ -271,6 +271,13 @@ void remove_mod(size_t i) {
     s.done = [folder](int button, const std::wstring&) {
         if (button != 1)
             return;
+        // SteamVR's openvr_api.dll back in the games it adds through OpenVR (mod.json "openvr"), while the mod's own
+        // file is still there to compare with. One that can't be put back (the game running) keeps the mod.
+        if (const std::wstring why = restore_mod_openvr(folder); !why.empty()) {
+            notify(tr(L"SteamVR’s openvr_api.dll isn’t back"), why);
+            if (game_running())
+                return;
+        }
         std::wstring list = folder;  // double-null terminated
         list += L'\0';
         list += L'\0';

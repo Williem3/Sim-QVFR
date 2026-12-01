@@ -219,6 +219,10 @@ struct ModGame {
     bool hasAccent = false;
     uint32_t accent = 0;  // 0xRRGGBB
     std::wstring icon;
+    // A game that reaches OpenXR through OpenVR (mod.json's "openvr": { "dll", "provide" }; launcher/openvr_dll.h): its
+    // openvr_api.dll under the game's folder (also GameInfo::openComposite, so the launch treats it as ACC's), and what
+    // goes there: OpenComposite (`openvrProvide` empty) or the mod's own file (its full path). Empty dll: none.
+    std::wstring openvrDll, openvrProvide;
 };
 // The mod that adds `game`; null for one of Sim-QVFR's own.
 const ModGame* mod_game(const GameInfo* game);

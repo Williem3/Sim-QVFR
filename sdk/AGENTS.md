@@ -404,6 +404,22 @@ Steam entry starts a small program that starts the real process (Automobilista 2
 `exe` stays the process the core recognises and loads your mod in; the launcher starts `launchExe` with your
 `launchArgs`, follows `exe`'s process from there, and its launch checks want both files in the game's folder.
 
+**`openvr`** (optional) is for a game that reaches OpenXR through OpenVR, so through OpenComposite:
+
+```json
+"openvr": { "dll": "x64\\openvr_api.dll", "provide": "opencomposite" }
+```
+
+`dll` is the game's `openvr_api.dll`, under its folder; `provide` is what belongs there: `"opencomposite"`, or a DLL
+in your mod's folder (a file name, `"openvr_api.dll"`) when you ship your own OpenComposite build. The launcher's
+launch checks then say whether the file there is the expected one, and their Fix puts it in place: SteamVR's file is
+kept beside it as `openvr_api.dll.sim-qvfr-backup`, then OpenComposite (copied from another game of the player's that
+has it, ACC's for one: Sim-QVFR ships none; without one, the check links the guide) or your file is copied in. A
+file there that is neither SteamVR's, OpenComposite's nor yours (another mod's proxy) is named in the check and never
+overwritten. Removing your mod puts SteamVR's back. The launch sets the OpenXR layers up as for ACC (OpenComposite's own loader
+can't take a list of layers: Sim-QVFR chains the ones below it). A DLL you ship counts for the online rule like any other in your folder
+(section 9: signed with your certificate).
+
 **`antiCheat`** lists up to 4 of the game's anti-cheat process names (`"EasyAntiCheat_EOS.exe"`): while one runs,
 Sim-QVFR stays off in that launch and only logs, unless the game was started through its anti-cheat.
 **`antiCheatStart`** (with `antiCheat`) names the anti-cheat's bootstrapper beside the exe

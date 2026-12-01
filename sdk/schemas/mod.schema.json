@@ -128,6 +128,26 @@
             "pattern": "^[^\\\\/:*?\"<>|]{1,60}\\.[eE][xX][eE]$",
             "description": "Optional: the file the launcher starts, in exeFolder, when it isn't exe: a game whose Steam entry starts a small program that then starts the process the core recognises (Automobilista 2: AMS2.exe starts AMS2AVX.exe). The launcher starts it, follows exe's process from there, and its launch checks want both files. Never exe itself or an anti-cheat's process."
           },
+          "openvr": {
+            "type": "object",
+            "description": "Optional: the game reaches OpenXR through OpenVR, so through OpenComposite. dll: its openvr_api.dll under the game's folder (\"x64\\\\openvr_api.dll\"); provide: what goes there, \"opencomposite\" (copied from another game of the player's that has it, ACC's say: Sim-QVFR ships none) or a DLL of your mod's folder (a file name; like any DLL there, it counts for the online all-signed rule). The launch checks say whether the file there is the expected one; their Fix keeps SteamVR's beside it (<dll>.sim-qvfr-backup) and copies the expected one in. A file that is neither SteamVR's, OpenComposite's nor yours (another mod's proxy) is named and never overwritten. Removing your mod puts SteamVR's back.",
+            "required": [
+              "dll",
+              "provide"
+            ],
+            "properties": {
+              "dll": {
+                "type": "string",
+                "maxLength": 120,
+                "pattern": "^[^:/*?\"<>|]+\\.[dD][lL][lL]$"
+              },
+              "provide": {
+                "type": "string",
+                "pattern": "^(opencomposite|[^\\\\/:*?\"<>|]{1,60}\\.[dD][lL][lL])$"
+              }
+            },
+            "additionalProperties": false
+          },
           "steamFolder": {
             "type": "string",
             "maxLength": 120,
