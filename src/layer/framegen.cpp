@@ -1869,8 +1869,9 @@ void framegen_configure(const wchar_t* ini) {
         std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_motion_limit", 10, ini)), 1, 50);
     w.suppression = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_suppression", 90, ini)), 0, 100);
     w.debug = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_debug", 0, ini)), 0, 2);
-    // framegen_head=0: frame N's pose submitted, the head's motion to the slot left to the runtime (before framegen12).
-    w.head = GetPrivateProfileIntW(L"experiment", L"framegen_head", 1, ini) != 0;
+    // framegen_head=1: the head's motion to the slot drawn by the warp (FramegenWarpSettings::head); 0, the default:
+    // frame N's pose submitted, the runtime reprojects the head.
+    w.head = GetPrivateProfileIntW(L"experiment", L"framegen_head", 0, ini) != 0;
     // framegen_fraction=display: the push's fraction from the display times (framegen8-12), else the game's frame starts.
     wchar_t fraction[32] = {};
     GetPrivateProfileStringW(L"experiment", L"framegen_fraction", L"game", fraction, 32, ini);

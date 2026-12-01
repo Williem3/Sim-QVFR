@@ -39,8 +39,11 @@ struct FramegenWarpSettings {
     int suppression = 90;         // artifact suppression 0-100 (0 off)
     int debug = 0;                // 0 off, 1 tint warped (green) and suppressed (red) pixels, 2 show the motion
     // The head's motion to the generated slot drawn by the warp itself (its turn, and its move with depth) and the slot's
-    // predicted pose submitted; false: frame N's pose submitted, the runtime left to reproject (before framegen12).
-    bool head = true;
+    // predicted pose submitted (framegen_head=1); off by default: frame N's pose submitted, the runtime reprojects. On,
+    // fast head turns brought patches of wrong content (the band out of frame N's view stretched, the move with one depth
+    // across near/far edges): framegen15-16 runs, gone with it off (framegen16-headoff), the body shift on head turns not
+    // back either. Kept for a re-do (per-side depth edges, a better out-of-view fill, the cover's prediction capped).
+    bool head = false;
     // The push's fraction from the game's own frame timing (its frame starts: what its simulation advanced), held to
     // kWarpGameFractionMin-Max; false (framegen_fraction=display): from the display times the game submitted, 0.2-1
     // (framegen8-12: after a hiccup two real frames a refresh apart read 1.0, the vectors two refreshes' motion: the
