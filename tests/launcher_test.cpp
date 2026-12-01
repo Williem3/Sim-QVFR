@@ -399,6 +399,16 @@ int SIM_QVFR_TEST_MAIN() {
               steam_libraries_for_app(tricky, L"").empty(),
           "escaped braces and quotes in a label are not structure; one app can be in several libraries");
 
+    // Where the launcher looks: the listing libraries; Steam's own when none lists the game; all without an app id.
+    check(game_search_libraries(L"C:/Program Files (x86)/Steam", &vdf, L"805550") ==
+                  std::vector<std::wstring>{L"K:\\SteamLibrary"} &&
+              game_search_libraries(L"C:/Program Files (x86)/Steam", &vdf, L"999999") ==
+                  std::vector<std::wstring>{L"C:\\Program Files (x86)\\Steam"} &&
+              game_search_libraries(L"C:/Program Files (x86)/Steam", &vdf, L"").size() == 3 &&
+              game_search_libraries(L"C:/Program Files (x86)/Steam", nullptr, L"805550") ==
+                  std::vector<std::wstring>{L"C:\\Program Files (x86)\\Steam"},
+          "a game is looked for where Steam lists it, else in Steam's own library; every library without an app id");
+
     // JSON round trip, escapes included.
     simqvfr::json::Value v, back;
     const std::string doc = "\xEF\xBB\xBF{\"a\": \"caf\\u00e9 \\\"q\\\" \\ud83d\\ude00\\n\", \"n\": -1.5e3, \"l\": [true, null, {}], \"e\": []}";

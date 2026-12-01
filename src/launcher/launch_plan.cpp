@@ -430,4 +430,21 @@ std::vector<std::wstring> steam_libraries_for_app(const std::string& vdf, const 
     return out;
 }
 
+std::vector<std::wstring> game_search_libraries(const std::wstring& steamPath, const std::string* vdf,
+                                                const std::wstring& appId) {
+    const std::wstring own = fs::path(steamPath).make_preferred().wstring();
+    if (!vdf)
+        return {own};
+    if (appId.empty()) {
+        std::vector<std::wstring> all = {own};
+        for (const std::wstring& library : steam_libraries(*vdf))
+            all.push_back(library);
+        return all;
+    }
+    std::vector<std::wstring> listed = steam_libraries_for_app(*vdf, appId);
+    if (listed.empty())
+        listed.push_back(own);
+    return listed;
+}
+
 }  // namespace simqvfr::launcher

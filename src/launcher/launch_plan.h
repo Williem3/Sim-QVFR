@@ -112,6 +112,13 @@ std::vector<std::wstring> steam_libraries(const std::string& vdf);
 // VDF avoids touching library folders on unavailable drives for games that aren't installed there.
 std::vector<std::wstring> steam_libraries_for_app(const std::string& vdf, const std::wstring& appId);
 
+// The Steam libraries to look for a game's folder in, in order. With libraryfolders.vdf read (`vdf` not null) and an app
+// id: the libraries that list the game, else Steam's own library (`steamPath`, where a game Steam's list misses most
+// likely is, on a drive that is there). No app id (a game Steam doesn't sell under one): every library, as before.
+// No VDF: Steam's own library.
+std::vector<std::wstring> game_search_libraries(const std::wstring& steamPath, const std::string* vdf,
+                                                const std::wstring& appId);
+
 // UTF-8 <-> UTF-16 (text.h), by the names the launcher has always called them.
 using simqvfr::narrow;
 using simqvfr::widen;
