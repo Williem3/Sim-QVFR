@@ -128,6 +128,9 @@ enum Ctl {
     kCpuIsolateMain,
     // The same card's Turbo mode ([cpu] turbo, layer/turbo.h).
     kTurbo,
+    // The Game tab's Frame generation card (LMU; layer/framegen.h): on, Automatic or Fixed 2x, Automatic's kick-in and
+    // headroom ([experiment] framegen, framegen_automatic, framegen_auto_below_percent, framegen_auto_headroom_percent).
+    kOwnFg, kOwnFgAuto, kOwnFgBelow, kOwnFgHeadroom,
     // The About pane's update check (update_check.h): the start-up switch, Check now, Download, and the action bar's badge.
     kUpdateCheck, kUpdateNow, kUpdateDownload, kUpdateBadge, kUpdateInstall,
     // The About pane's language ([launcher] language; lang.h): a pop-up of Windows' language, English and lang\*.ini.

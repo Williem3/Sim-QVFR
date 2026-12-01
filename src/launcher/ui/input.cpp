@@ -317,6 +317,8 @@ void activate(Ctl id, int option) {
     case kHotkeyFooter: app.s.hotkeyFooter = !app.s.hotkeyFooter; changed(); return;
     case kCpuIsolateMain: app.s.cpuIsolateMain = !app.s.cpuIsolateMain; changed(); return;
     case kTurbo: app.s.turbo = !app.s.turbo; changed(); return;
+    case kOwnFg: app.s.ownFg = !app.s.ownFg; changed(); return;
+    case kOwnFgAuto: app.s.ownFgAuto = !app.s.ownFgAuto; changed(); return;
     case kUpdateCheck:
         app.s.updateCheck = !app.s.updateCheck;
         app.s.updateAsked = true;  // a choice: the first start's question is answered
@@ -593,6 +595,8 @@ bool space_control(Ctl id) {
     case kHotkeyFooter:
     case kCpuIsolateMain:
     case kTurbo:
+    case kOwnFg:
+    case kOwnFgAuto:
     case kUpdateCheck:
     case kCropOn:
     case kHelmetOn:

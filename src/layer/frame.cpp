@@ -24,6 +24,8 @@ namespace simqvfr::layer {
 
 XrResult XRAPI_CALL layerEndFrame(XrSession session, const XrFrameEndInfo* info) {
     turbo_frame_ended();
+    if (experiment.views4 || experiment.measure)
+        gpu_watch_frame();
     deferred_destroys_frame_thread(GetCurrentThreadId());
     deferred_destroys_flush("at xrEndFrame on the frame thread");
     hang_watch_frame();
@@ -132,6 +134,8 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* frameInfo) {
             }
     const XrFrameEndInfo* adjusted = game->adjust_frame_end(info, next.EnumerateSwapchainImages);
     hang_watch_stage("the runtime's xrEndFrame");
+    if (XrResult pr = XR_SUCCESS; framegen_presenter_end(session, adjusted, pr))  // adaptive fill's spike
+        return pr;
     const XrResult result = next.EndFrame(session, adjusted);
     hang_watch_stage("after xrEndFrame");
     return result;

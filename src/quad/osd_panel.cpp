@@ -199,7 +199,7 @@ std::vector<uint32_t> draw_osd_panel(const OsdSummary& summary, const std::vecto
             const int left = graphLeft + 8 + static_cast<int>(inner * i / n);
             const int right = std::max(left + 1, graphLeft + 8 + static_cast<int>(inner * (i + 1) / n) - 1);
             const int h = std::max(2, static_cast<int>(height * std::min(1.0, history[i].intervalMs / scale)));
-            const int refreshes = osd_refreshes(history[i], summary.budgetMs);
+            const int refreshes = osd_refreshes(history[i], summary.budgetMs, summary.multiplier);
             const uint32_t colour = refreshes <= 1 ? kGreen : refreshes == 2 ? kYellow : kRed;
             fill(dc, left, graphBottom - 6 - h, right, graphBottom - 6, mix(kTrack, colour, 0.8));
             if (history[i].changed)  // a settings change: a full-height tick, to line a step up with what followed

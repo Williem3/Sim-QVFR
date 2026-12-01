@@ -143,9 +143,9 @@ int osd_refreshes_between(int64_t previousNs, int64_t displayNs, int64_t periodN
     return static_cast<int>(std::max<long long>(1, std::llround(static_cast<double>(displayNs - previousNs) / periodNs)));
 }
 
-int osd_refreshes(const OsdFrame& f, double budgetMs) {
+int osd_refreshes(const OsdFrame& f, double budgetMs, int multiplier) {
     if (f.refreshes > 0)
-        return f.refreshes;
+        return std::max(1, (f.refreshes + std::max(1, multiplier) - 1) / std::max(1, multiplier));
     return budgetMs > 0 ? static_cast<int>(std::max<long>(1, std::lround(f.intervalMs / budgetMs))) : 1;
 }
 
@@ -190,6 +190,7 @@ OsdSummary osd_summary(const OsdInput& in) {
     // gives ACE the multiplied period already, so with the refresh known the period is not multiplied again;
     // without it, the period is taken as the refresh's.
     const int multiplier = in.fg == OsdFg::On ? std::max(1, in.fgMultiplier) : 1;
+    s.multiplier = multiplier;
     const double refreshMs = in.refreshMs > 0 ? in.refreshMs : in.periodMs;
     s.budgetMs = in.refreshMs > 0 ? std::max(in.periodMs, in.refreshMs * multiplier)
                  : in.periodMs > 0 ? in.periodMs * multiplier
@@ -199,7 +200,7 @@ OsdSummary osd_summary(const OsdInput& in) {
     if (s.budgetMs > 0 && n) {
         size_t missed = 0;
         for (const OsdFrame& f : in.frames)
-            missed += osd_refreshes(f, s.budgetMs) >= 2;
+            missed += osd_refreshes(f, s.budgetMs, multiplier) >= 2;
         s.missedPercent = 100.0 * static_cast<double>(missed) / static_cast<double>(n);
     }
     s.refreshHz = refreshMs > 0 ? 1000.0 / refreshMs : 0;
@@ -284,8 +285,14 @@ OsdSummary osd_summary(const OsdInput& in) {
 std::vector<OsdTile> osd_tiles(const OsdInput& in, const OsdSummary& s) {
     std::vector<OsdTile> tiles;
     {
-        OsdTile t{lang::tr(L"Frame rate"), s.shownFps > 0 ? format(L"%.0f", s.shownFps) : L"—", L"fps"};
-        if (in.fg == OsdFg::On && s.fps > 0)
+        const bool own = in.fg == OsdFg::On && in.fgOwn;
+        OsdTile t{lang::tr(L"Frame rate"), s.shownFps > 0 ? format(L"%.0f", s.shownFps) : L"—",
+                  own ? lang::tr(L"total fps") : L"fps"};
+        if (own && s.fps > 0)  // Sim-QVFR's frame generation: the frames shown, and how many of them are the game's
+            t.detail = lang::trf(L"{fps} real fps  ·  {hz} Hz",
+                                 {{L"fps", format(L"%.0f", in.fgRealFps > 0 ? in.fgRealFps : s.fps)},
+                                  {L"hz", format(L"%.0f", s.refreshHz)}});
+        else if (in.fg == OsdFg::On && s.fps > 0)
             t.detail = lang::trf(L"game {fps}  ·  {hz} Hz",
                                  {{L"fps", format(L"%.0f", s.fps)}, {L"hz", format(L"%.0f", s.refreshHz)}});
         else if (s.refreshHz > 0)
@@ -432,7 +439,7 @@ std::vector<OsdRow> osd_rows(const OsdInput& in, const OsdSummary& s) {
         }
         rows.push_back(r);
     }
-    if (in.fg == OsdFg::Off && in.carLightGpuMs >= 0 && in.carLightCpuMs >= 0) {
+    if (in.fg == OsdFg::Off && !in.fgAutoFull && in.carLightGpuMs >= 0 && in.carLightCpuMs >= 0) {
         // Game Lighting Enhancement's cost in frame generation's cell (a game with it has none: LMU).
         OsdRow r{lang::tr(L"Game lighting GPU · CPU")};
         r.value = format(L"%.2f · %.2f ms", in.carLightGpuMs, in.carLightCpuMs);
@@ -440,8 +447,14 @@ std::vector<OsdRow> osd_rows(const OsdInput& in, const OsdSummary& s) {
     } else {
         OsdRow r{lang::tr(L"Frame generation")};
         r.pill = true;
-        if (in.fg == OsdFg::On) {
-            r.value = lang::tr(L"On") + format(L" · %.0fx", static_cast<double>(std::max(1, in.fgMultiplier)));
+        if (in.fgAutoFull) {  // Automatic, the game holding the refresh
+            r.value = std::wstring(lang::tr(L"Auto")) + L" · " + lang::tr(L"full rate");
+            if (in.fgAutoBelowFps > 0)  // when it would go to 2x
+                r.value += format(L" · 2x < %.0f", in.fgAutoBelowFps);
+            r.tone = OsdTone::Good;
+        } else if (in.fg == OsdFg::On) {
+            r.value = (in.fgAuto ? lang::tr(L"Auto") : lang::tr(L"On")) +
+                      format(L" · %.0fx", static_cast<double>(std::max(1, in.fgMultiplier)));
             if (in.fgOutputFps > 0)
                 r.value += format(L" · %.0f fps", in.fgOutputFps);
             r.tone = OsdTone::Good;

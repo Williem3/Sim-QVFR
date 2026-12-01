@@ -27,6 +27,8 @@
 #include "probe/vram_census.h"
 #include "quad/session_graphics.h"
 #include "xr.h"
+#include "layer/frame_latency.h"
+#include "layer/xr_clock.h"
 #include "layer/layer.h"
 #include "layer/turbo.h"
 
@@ -269,6 +271,9 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
     deferred_destroys_frame_thread(0);
     game->session_running(false);
     turboWait.stop();  // no runtime wait of the session's left on the worker
+    framegen_presenter_stop();
+    framegen_session_destroyed();  // its own swapchains, before the session's
+    gpu_watch_stop();              // the GPU watch's clock thread
     // First: the gaze thread locates spaces in the runtime; nothing of the session may go while it still runs (it crashed
     // inside the runtime at a game exit, 2026-11-10 15:56, with the teardown below under way).
     gaze_thread_stop();
@@ -290,6 +295,7 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
         v4d3d11.chains.clear();
         v4d3d11.outChain = XR_NULL_HANDLE;  // the session's: destroyed with it
         v4d3d11.outImages.clear();
+        v4d3d11.outLast = v4d3d11.focusLast = UINT32_MAX;
         v4d3d11.outDensity = {};
         v4d3d11.retiredChain = XR_NULL_HANDLE;  // also the session's
         v4d3d11.retiredFrames = 0;
@@ -432,10 +438,31 @@ void turbo_frame_ended() { gameEnds.fetch_add(1, std::memory_order_relaxed); }
 XrResult XRAPI_CALL layerEndSession(XrSession session) {
     if (turboWait.drain())  // the runtime's wait in flight finishes before the session ends
         log_line("turbo: a pending wait joined at xrEndSession");
+    framegen_session_ended(session);  // an early wait in flight finishes before the session ends
+    framegen_presenter_stop();        // the presenter's slot in flight ends before the session does
     return next.EndSession(session);
 }
 
 XrResult XRAPI_CALL layerWaitFrame(XrSession session, const XrFrameWaitInfo* info, XrFrameState* state) {
+    // Adaptive fill's spike: the runtime's frame loop is the layer's own thread's; the game's wait is the presenter's.
+    if (XrResult pr = XR_SUCCESS; framegen_presenter_wait(session, state, pr))
+        return pr;
+    // Frame generation (layer/framegen.h) fills the slot before the game's when armed.
+    if (state && experiment.framegen) {
+        const bool vectorXr = experiment.vectorXrLoaded ||
+                              turbo_frames_generated(gameBegins.load(std::memory_order_relaxed),
+                                                     gameEnds.load(std::memory_order_relaxed));
+        XrResult r = XR_SUCCESS;
+        double waitMs = 0;
+        if (framegen_wait(session, info, state, vectorXr, r, waitMs)) {
+            if (XR_SUCCEEDED(r)) {
+                frame_waited(state->predictedDisplayPeriod, waitMs);
+                osd_wait_returned(waitMs);
+                framegen_game_waited(state->predictedDisplayPeriod, waitMs);
+            }
+            return r;
+        }
+    }
     // Turbo (layer/turbo.h) takes the frame loop over when armed.
     const bool armed = state && turbo_armed(info, state);
     if (state && (armed || turboWait.active())) {
@@ -463,9 +490,11 @@ XrResult XRAPI_CALL layerWaitFrame(XrSession session, const XrFrameWaitInfo* inf
     const int64_t t0 = qpc_now();
     const XrResult r = next.WaitFrame(session, info, state);
     if (XR_SUCCEEDED(r)) {
+        frame_latency_waited(state->predictedDisplayTime, false);  // (frame latency: recorded at its xrBeginFrame)
         const double waitMs = (qpc_now() - t0) * cpu.msPerTick;
         frame_waited(state->predictedDisplayPeriod, waitMs);
         osd_wait_returned(waitMs);
+        framegen_game_waited(state->predictedDisplayPeriod, waitMs);  // (Automatic 2x: the game's need, its hold left out)
     }
     return r;
 }
@@ -474,6 +503,8 @@ XrResult XRAPI_CALL layerBeginFrame(XrSession session, const XrFrameBeginInfo* i
     // Turbo: the runtime's wait for this frame, started in the game's xrWaitFrame, finishes before the runtime's
     // xrBeginFrame (its wait, begin, end order). Its hold is the frame's wait for the overlay and the pacing line.
     gameBegins.fetch_add(1, std::memory_order_relaxed);
+    if (framegen_presenter_begin())  // adaptive fill's spike: the presenter begins the runtime's frames itself
+        return XR_SUCCESS;
     if (const TurboWait::Begun b = turboWait.begin(); b.joined) {
         if (XR_FAILED(b.result)) {
             logf("turbo: the runtime's xrWaitFrame failed (%d); xrBeginFrame returns it, the next wait is the game's own",
@@ -485,13 +516,18 @@ XrResult XRAPI_CALL layerBeginFrame(XrSession session, const XrFrameBeginInfo* i
         frame_waited(b.real.predictedDisplayPeriod, heldMs);
         osd_wait_held(heldMs, heldTicks);
         const XrResult r = next.BeginFrame(session, info);
-        if (XR_SUCCEEDED(r))
+        if (XR_SUCCEEDED(r)) {
             gpu_frame_timer_mark(GpuMark::kBegin);
+            frame_latency_began(xr_clock::qpc_ns());  // (frame latency: the frame's start)
+        }
         return r;
     }
     const XrResult r = next.BeginFrame(session, info);
-    if (XR_SUCCEEDED(r))
+    if (XR_SUCCEEDED(r)) {
         gpu_frame_timer_mark(GpuMark::kBegin);
+        frame_latency_began(xr_clock::qpc_ns());  // (frame latency: the frame's start)
+        framegen_began(session);  // frame generation: the runtime's wait for the slot after starts now
+    }
     return r;
 }
 
@@ -694,6 +730,7 @@ void deferred_destroys_flush(const char* where) {
 
 XrResult XRAPI_CALL layerDestroySwapchain(XrSwapchain swapchain) {
     logf("xrDestroySwapchain handle=%p", static_cast<void*>(swapchain));
+    framegen_swapchain_destroyed(swapchain);  // a kept frame showing it isn't shown again
     {
         std::lock_guard guard(chainMutex);
         chainSizes.erase(swapchain);

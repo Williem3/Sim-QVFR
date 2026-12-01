@@ -626,6 +626,25 @@ OsdInput osd_input(int64_t now) {
         in.gpuBusyPercent = c.gpuBusyPercent;
         if (c.refreshHz > 0)
             in.refreshMs = 1000.0 / c.refreshHz;  // the headset's own refresh (ACE's period may be multiplied)
+    } else {
+        // Sim-QVFR's own frame generation (layer/framegen.h): the game at half the refresh on purpose, every slot between
+        // filled. Judged against two refreshes, the frame rate as the real frames and all the frames shown (measured).
+        double realFps = 0, totalFps = 0, slotGpuMs = -1, refreshMs = 0;
+        const int autoMode = framegen_osd_mode();
+        in.fgAuto = autoMode != 0;
+        in.fgAutoFull = autoMode == 2;  // Automatic at the full rate: the overlay as without frame generation, its row says so
+        if (autoMode != 0)  // its kick-in as fps at this refresh
+            in.fgAutoBelowFps = framegen_refresh_hz() * framegen_auto_below_percent() / 100.0;
+        if (autoMode != 2 && framegen_osd(realFps, totalFps, slotGpuMs, refreshMs)) {
+            in.fg = OsdFg::On;
+            in.fgOwn = true;
+            in.fgMultiplier = 2;
+            in.fgOutputFps = totalFps;
+            in.fgRealFps = realFps;
+            in.fgMs = slotGpuMs;
+            if (refreshMs > 0)
+                in.refreshMs = refreshMs;
+        }
     }
     // The whole GPU and ACE's threads, from the layer's own samplers (Cheeky's GPU share only without them),
     // averaged over the card's window (since its last draw).

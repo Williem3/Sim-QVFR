@@ -224,6 +224,33 @@ int SIM_QVFR_TEST_MAIN() {
         check(fgTiles[0].value == L"180" && fgTiles[0].detail.find(L"game 90") == 0,
               "with frame generation the frame rate tile shows what the headset shows, and ACE's own");
     }
+    {
+        // Sim-QVFR's own frame generation: the game at 36 of 72 Hz on purpose, the slots between filled. Two refreshes
+        // its budget (on pace, not "Pacing"), the frame rate tile the total and the real frames.
+        OsdInput in = steady(27.778, 6, 15);
+        in.periodMs = 13.889;
+        in.refreshMs = 13.889;
+        in.fg = OsdFg::On;
+        in.fgOwn = true;
+        in.fgMultiplier = 2;
+        in.fgOutputFps = 71.6;
+        in.fgRealFps = 36;
+        const OsdSummary s = osd_summary(in);
+        const std::vector<OsdTile> tiles = osd_tiles(in, s);
+        check(close_to(s.budgetMs, 27.778, 0.05) && s.missedPercent == 0 && s.bound == OsdBound::None,
+              "Sim-QVFR's frame generation: the game's half rate is on pace (two refreshes)");
+        OsdInput shown = in;  // each game frame shown two refreshes after the last (display times): on time at 2x
+        for (OsdFrame& f : shown.frames)
+            f.refreshes = 2;
+        shown.frames[3].refreshes = 4;  // one game frame a slot pair late
+        const OsdSummary ss = osd_summary(shown);
+        check(osd_refreshes(shown.frames[0], ss.budgetMs, ss.multiplier) == 1 &&
+                  osd_refreshes(shown.frames[3], ss.budgetMs, ss.multiplier) == 2 &&
+                  close_to(ss.missedPercent, 100.0 / static_cast<double>(shown.frames.size()), 0.01),
+              "at 2x a game frame two refreshes on is on time (green), four late (yellow, missed)");
+        check(tiles[0].value == L"72" && tiles[0].unit == L"total fps" && tiles[0].detail.find(L"36 real fps") == 0,
+              "its frame rate tile: the total (measured) and the real frames");
+    }
     // The whole GPU and ACE's threads (the layer's samplers): 2x frame generation at 90 Hz (a 22.2 ms budget).
     const auto measured = [](double intervalMs, double busyMs, double workMs, double waitMs, double gpuBusy,
                              double busiest) {

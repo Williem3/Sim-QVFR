@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <d3d11.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <atomic>
@@ -244,6 +245,10 @@ void freeze_focus() {
 // All four views of a frame in one texture for the layer's compositor: the eyes in the top row (eye e at x = e W), their
 // focus views below. Typeless: the game's images copy in, and the compositor reads it in the swapchain's format.
 ID3D11Texture2D* atlas = nullptr;
+// Frame generation's UI mask as the atlas lays the views out (Config::framegenUiMask): this frame's, or none.
+Microsoft::WRL::ComPtr<ID3D11Texture2D> uiMaskAtlas;
+Microsoft::WRL::ComPtr<ID3D11RenderTargetView> uiMaskAtlasRtv;
+bool uiMaskThisFrame = false;
 unsigned viewW = 0, viewH = 0;  // every view's size (the eye targets')
 DXGI_FORMAT atlasFormat = DXGI_FORMAT_UNKNOWN;
 bool atlasReady = false;    // this frame's focus finals are both made, until the layer takes them into the atlas
@@ -556,6 +561,7 @@ void panel_draw(ID3D11DeviceContext* context, bool after, unsigned count, unsign
 bool install_mvr(ID3D11Device* device) {
     mvr_focus_replay(cfg.focusReplay);  // before the install: the draws hooked for it only
     mvr_ui_mips(cfg.uiMips);
+    mvr_ui_mask(cfg.framegenUiMask);
     mvr_glass_depth(cfg.glassDepth);  // before the install: its state hooks only when on
     // Texture sharpening's pixel shader hook only when it's on at launch (no cost otherwise; its three settings are live
     // from then on) and where DLSS can run: a build with NGX, an NVIDIA GPU that draws two views, the passes the
@@ -565,7 +571,7 @@ bool install_mvr(ID3D11Device* device) {
     // Other cars' motion: the player's where DLSS can run (as texture sharpening's), the diagnostics' as they say; their
     // hooks only when on (the tracking before the slots: they need it).
     // Night car lighting: on any GPU the tracker drives (its slots need no DLSS).
-    const bool cars = cfg.carTrack && (cfg.carForced || (cfg.carLight && cfg.trackerDrives) ||
+    const bool cars = cfg.carTrack && (cfg.carForced || ((cfg.carLight || cfg.framegenCars) && cfg.trackerDrives) ||
                                        (simqvfr::ngx::built_in() && simqvfr::nvapi::two_views_gpu() != nullptr &&
                                         cfg.trackerDrives));
     mvr_car_track(cars);
@@ -849,6 +855,65 @@ void atlas_in_from(ID3D11Texture2D* src, unsigned sx, unsigned sy, unsigned x, u
     device->GetImmediateContext(&context);
     const D3D11_BOX box{sx, sy, 0, sx + std::min(w, viewW), sy + std::min(h, viewH), 1};
     context->CopySubresourceRegion(atlas, 0, x, y, 0, src, 0, &box);
+    context->Release();
+    device->Release();
+}
+
+// Frame generation's UI mask, as the atlas: each eye's mask (mvr_ui_mask_of: its image's size and layout) copied as its
+// image was (the eye at the top, its focus final below), the rest none (1). No mask this frame: none.
+template <class EyeW, class EyeH>
+void ui_mask_in(ID3D11Texture2D* const (&eyes)[2], EyeW eyeW, EyeH eyeH) {
+    uiMaskThisFrame = false;
+    if (!cfg.framegenUiMask || !atlas)
+        return;
+    ID3D11Texture2D* masks[2] = {mvr_ui_mask_of(0), mvr_ui_mask_of(1)};
+    if (!masks[0] && !masks[1])
+        return;
+    ID3D11Device* device = nullptr;
+    atlas->GetDevice(&device);
+    ID3D11DeviceContext* context = nullptr;
+    device->GetImmediateContext(&context);
+    D3D11_TEXTURE2D_DESC a{};
+    atlas->GetDesc(&a);
+    D3D11_TEXTURE2D_DESC have{};
+    if (uiMaskAtlas)
+        uiMaskAtlas->GetDesc(&have);
+    bool ok = true;
+    if (!uiMaskAtlas || have.Width != a.Width || have.Height != a.Height) {
+        uiMaskAtlas.Reset();
+        uiMaskAtlasRtv.Reset();
+        D3D11_TEXTURE2D_DESC md{};
+        md.Width = a.Width, md.Height = a.Height, md.MipLevels = md.ArraySize = 1;
+        md.Format = DXGI_FORMAT_R8_UNORM;
+        md.SampleDesc.Count = 1;
+        md.Usage = D3D11_USAGE_DEFAULT;
+        md.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        ok = SUCCEEDED(device->CreateTexture2D(&md, nullptr, &uiMaskAtlas)) &&
+             SUCCEEDED(device->CreateRenderTargetView(uiMaskAtlas.Get(), nullptr, &uiMaskAtlasRtv));
+        if (!ok) {
+            uiMaskAtlas.Reset();
+            uiMaskAtlasRtv.Reset();
+        }
+    }
+    if (ok) {
+        const FLOAT none[4] = {1, 1, 1, 1};
+        context->ClearRenderTargetView(uiMaskAtlasRtv.Get(), none);
+        for (int e = 0; e < 2; ++e) {
+            D3D11_TEXTURE2D_DESC m{}, eye{};
+            if (masks[e])
+                masks[e]->GetDesc(&m);
+            if (eyes[e])
+                eyes[e]->GetDesc(&eye);
+            if (!masks[e] || m.Width != eye.Width || m.Height != eye.Height)
+                continue;  // (not the eye image's layout: none for that eye)
+            const D3D11_BOX outer{0, 0, 0, std::min(eyeW(e), viewW), std::min(eyeH(e), viewH), 1};
+            context->CopySubresourceRegion(uiMaskAtlas.Get(), 0, e ? viewW : 0, 0, 0, masks[e], 0, &outer);
+            const D3D11_BOX focus{finalAt[e][0], finalAt[e][1], 0, finalAt[e][0] + std::min(passW[2 + e], viewW),
+                                  finalAt[e][1] + std::min(passH[2 + e], viewH), 1};
+            context->CopySubresourceRegion(uiMaskAtlas.Get(), 0, e ? viewW : 0, viewH, 0, masks[e], 0, &focus);
+            uiMaskThisFrame = true;
+        }
+    }
     context->Release();
     device->Release();
 }
@@ -1768,6 +1833,7 @@ ID3D11Texture2D* qvfr_frame_atlas(ID3D11Texture2D* const (&eyes)[2], float (&uv)
     atlas_in(eyes[1], viewW, 0, eyeW(1), eyeH(1));
     atlas_in_from(eyes[0], finalAt[0][0], finalAt[0][1], 0, viewH, passW[2], passH[2]);
     atlas_in_from(eyes[1], finalAt[1][0], finalAt[1][1], viewW, viewH, passW[3], passH[3]);
+    ui_mask_in(eyes, eyeW, eyeH);
     gpuSpans.mark(3, 1);
     gpuSpans.end_frame();
     costWindow.hookCycles += static_cast<double>(thread_cycles() - c0);
@@ -1792,6 +1858,8 @@ ID3D11Texture2D* qvfr_frame_atlas(ID3D11Texture2D* const (&eyes)[2], float (&uv)
     compare_views();
     return atlas;
 }
+
+ID3D11Texture2D* qvfr_frame_ui_mask() { return uiMaskThisFrame ? uiMaskAtlas.Get() : nullptr; }
 
 void qvfr_frame_note_views(const XrView* views, uint32_t count) {
     if (!views || count < 2)

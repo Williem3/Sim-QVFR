@@ -34,4 +34,8 @@ bool offers_multi_view(unsigned architecture, unsigned implementation, const std
 // (NVAPI_LIBRARY_NOT_FOUND without nvapi64.dll).
 void* function(const char* name, int* status = nullptr);
 
+// The first NVIDIA GPU's clocks now (MHz: graphics, memory) and its graphics engine's load (percent, -1 unknown), from
+// the driver. False without an NVIDIA driver or the functions. Cheap enough every few frames (not every draw).
+bool gpu_clocks(unsigned& graphicsMHz, unsigned& memoryMHz, int& loadPercent);
+
 }  // namespace simqvfr::nvapi

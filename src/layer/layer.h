@@ -127,6 +127,25 @@ XrResult XRAPI_CALL layerBeginFrame(XrSession session, const XrFrameBeginInfo* i
 XrResult XRAPI_CALL layerBeginSession(XrSession session, const XrSessionBeginInfo* info);
 XrResult XRAPI_CALL layerEndSession(XrSession session);
 void turbo_frame_ended();  // the game's xrEndFrame (layerEndFrame): turbo's frame generator count
+// Every game frame (layerEndFrame): every 30th, video memory against its budget and the GPU's clocks and load, logged
+// every 900 frames with the views4 lines (reports.cpp, "gpu watch:").
+void gpu_watch_frame();
+void gpu_watch_stop();  // xrDestroySession: the clocks' thread ended
+// Frame generation 2x (layer/framegen.h, framegen.cpp; [experiment] framegen=1).
+// framegen_keep: the frame views4_submit is about to submit kept, to be shown again (true: kept);
+// framegen_real_ended: the runtime's xrEndFrame for it returned `result`.
+bool framegen_keep(const XrFrameEndInfo* submitted);
+void framegen_real_ended(XrResult result, XrTime displayTime, bool kept);
+// The game's xrWaitFrame, when armed: the slot between filled, then the game's own wait (`result`, held `waitMs` in
+// all). False: not armed, the caller waits as without it.
+bool framegen_wait(XrSession session, const XrFrameWaitInfo* info, XrFrameState* state, bool vectorXr,
+                   XrResult& result, double& waitMs);
+// The game's xrBeginFrame succeeded: armed, the runtime's wait for the slot after starts on the layer's worker.
+void framegen_began(XrSession session);
+void framegen_session_ended(XrSession session);
+void framegen_session_destroyed();
+void framegen_swapchain_destroyed(XrSwapchain chain);
+void framegen_space_destroyed(XrSpace space);
 XrResult XRAPI_CALL layerCreateSwapchain(XrSession session, const XrSwapchainCreateInfo* info, XrSwapchain* swapchain);
 XrResult XRAPI_CALL layerEnumerateSwapchainImages(XrSwapchain swapchain, uint32_t capacity, uint32_t* countOutput,
                                                   XrSwapchainImageBaseHeader* images);
@@ -186,6 +205,62 @@ void v4d3d11_game_image(const XrCompositionLayerProjection* proj, const Views4La
 // Native quad views with the FOV crop, a frame with the game's own views 0-1: padded out to the runtime's eyes (`copy`
 // pointed at the pad chain). False: `copy` as it was.
 bool v4d3d11_pad_eyes(XrSession session, std::vector<XrCompositionLayerProjectionView>& copy, XrTime displayTime);
+// Frame generation: the image `chain` last showed (the output, focus layer or one of the game's chains) and its chain's
+// format. False: unknown.
+bool v4d3d11_submitted_image(XrSwapchain chain, ID3D11Texture2D** image, int64_t* format);
+// Frame generation's extrapolation: `chain` is the composed output and this frame (endFrames) was composed into it: its
+// eyes' outer views' tangents (EyeComposition::outerTan: left, right, up, down). False: not composed this frame.
+// The last composition's per-eye geometry (EyeComposition's): the outer views' tangents, the focus views' tangents in
+// their own frames, the eye's frame -> the focus view's turn (row-major), the feather; `focus` false: no focus views.
+struct ComposedEyes {
+    float outerTan[2][4] = {};
+    float focusTan[2][4] = {};
+    float rotation[2][9] = {};
+    float feather = 0;
+    bool focus = false;
+    // The game's UI mask for the frame (adapter.h qvfr_ui_mask: R8, 1 - the UI's coverage, laid out as the views'
+    // atlas; null: none) and each eye's outer and focus view in it (u0, v0, du, dv). Held by the composition's state.
+    ID3D11Texture2D* uiMask = nullptr;
+    float outerSource[2][4] = {};
+    float focusSource[2][4] = {};
+};
+bool v4d3d11_composed_eyes(XrSwapchain chain, ComposedEyes& eyes);
+// Frame generation warping in place: the composed output chain's next image acquired (its last released, frame N's,
+// is never the next in a round robin of two or more), and released. Null: not that chain, an image already out, a
+// chain of one image, or the wait timed out (the image then stays out for the next composition's wait).
+ID3D11Texture2D* v4d3d11_framegen_acquire(XrSwapchain chain);
+void v4d3d11_framegen_release(XrSwapchain chain);
+// The composed output chain's index of `image` (-1: not one of its images).
+int v4d3d11_out_index(ID3D11Texture2D* image);
+// [experiment] framegen_mode, framegen_motion_limit, framegen_suppression, framegen_debug (layer/framegen_warp.h), read
+// at launch (config.cpp).
+void framegen_configure(const wchar_t* ini);
+// Adaptive fill's spike (layer/framegen_presenter.h, [experiment] framegen_presenter=1): the game's xrWaitFrame,
+// xrBeginFrame and xrEndFrame when it runs (true: handled, `result` the game's), and its stop before xrEndSession and at
+// xrDestroySession.
+bool framegen_presenter_wait(XrSession session, XrFrameState* state, XrResult& result);
+bool framegen_presenter_begin();
+bool framegen_presenter_end(XrSession session, const XrFrameEndInfo* info, XrResult& result);
+void framegen_presenter_stop();
+// The performance overlay's frame generation figures since its last call (layer/overlay.cpp): the real frames and the
+// generated ones the runtime took, per second over that window (measured: a missed slot shows as fewer), the copy and
+// warp's GPU time per generated frame (ms, -1 unknown), the headset's refresh period (ms, from the slots' display
+// times; 0 unknown). False: the layer's frame generation isn't generating (off, blocked, not started, or no generated
+// frame in the window).
+bool framegen_osd(double& realFps, double& totalFps, double& slotGpuMs, double& refreshMs);
+// The frame capture hotkey with frame generation on: the last ~2 s of slots between (times, fraction, head, what each
+// eye had) into the log. False: frame generation off.
+bool framegen_dump();
+// The game's xrWaitFrame returned to it (any path; frame generation's Automatic 2x measures its work from here).
+void framegen_game_waited(int64_t predictedDisplayPeriod, double waitMs);
+// The headset menu's frame generation settings, live: Automatic (else Fixed 2x), 2x below this share of the refresh, the
+// headroom before the full rate again (percent).
+void framegen_live_automatic(bool automatic, int belowPercent, int headroomPercent);
+// The headset's refresh as frame generation last saw it (Hz; 0 not yet).
+double framegen_refresh_hz();
+int framegen_auto_below_percent();
+// The overlay: 0 Fixed 2x (or off), 1 Automatic at 2x, 2 Automatic at the full rate.
+int framegen_osd_mode();
 bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj,
                      std::vector<XrCompositionLayerProjectionView>& copy,
                      XrCompositionLayerProjectionView (*focus)[2] = nullptr, bool* layered = nullptr,

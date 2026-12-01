@@ -97,6 +97,16 @@ struct Experiment {
     bool cpuSettings = false;
     int cpuIsolate = 0;  // core isolation's mode in effect (LiveSettings::cpuIsolate)
     std::atomic<bool> turbo{false};  // [cpu] turbo asked for (layer/turbo.h; armed per frame by turbo_block), live
+    // [experiment] framegen=1: 2x frame generation, phase 1 (layer/framegen.h; armed per frame by framegen_block).
+    bool framegen = false;
+    // [experiment] framegen_presenter=1 (layer/framegen_presenter.h): adaptive fill's step-1 spike, logs only. The layer
+    // owns the runtime's frame loop on a thread of its own; frame generation and turbo stay off while it runs.
+    bool framegenPresenter = false;
+    // [experiment] framegen_presenter_lock (default 1): the presenter's xrBeginFrame and xrEndFrame inside the D3D11
+    // device's lock (ID3D11Multithread Enter/Leave) with the immediate context's state saved and put back around them,
+    // so the runtime's work on the game's context never lands between the game's calls or changes its state. 0: as
+    // framegen20 (a fallback should the lock stall the runtime).
+    bool framegenPresenterLock = true;
     // Cheeky's frame generation set to run ([cheeky] enabled, processing and fg, a game with it), live: turbo's guard.
     std::atomic<bool> fgSet{false};
     // VectorXR's layer is loaded (below this one, or above it): its frame generation, turbo's guard (xr_layer.cpp).
@@ -288,6 +298,9 @@ struct Experiment {
 // from the eye size offered at session start, so the focus views keep their pixels and a live box
 // size changes their density.
 struct LiveSettings {
+    // Sim-QVFR's frame generation's Automatic 2x (layer/framegen.h): on, 2x below, headroom (percent; live).
+    bool fgAutomatic = false;
+    int fgAutoBelow = 95, fgAutoHeadroom = 25;
     double focusFraction = 0.35, focusFractionY = 0, feather = 0.10, cornerRadius = 0;
     FocusShape shape;  // focus_shape.h; with corners the box's corner radius is not used
     bool border = false, gaze = true;
@@ -575,6 +588,19 @@ struct V4D3D11 {
     XrSwapchain outChain = XR_NULL_HANDLE;
     std::vector<ID3D11Texture2D*> outImages;
     PendingImage outPending, focusPending;  // each chain's image left acquired by a timed-out wait
+    // Frame generation (layer/framegen.cpp): the output's and the focus layer's images last released, and the formats
+    // their chains were made with (UINT32_MAX: none since the chain was made).
+    uint32_t outLast = UINT32_MAX, focusLast = UINT32_MAX;
+    int64_t outFormat = 0, focusFormat = 0;
+    // ... and the last composition's outer views' tangents (EyeComposition::outerTan) and its frame (endFrames): the
+    // extrapolation's motion map takes the outer views' vectors through them.
+    float fgOuterTan[2][4] = {};
+    float fgFocusTan[2][4] = {}, fgRotation[2][9] = {}, fgFeather = 0;
+    uint64_t fgComposedFrame = 0;
+    // Frame generation's UI mask for the composed frame (adapter.h qvfr_ui_mask) and each eye's views in it.
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> fgUiMask;
+    float fgOuterSource[2][4] = {};
+    float fgFocusSource[2][4] = {};
     uint32_t outW = 0, outH = 0;  // one eye's size in it
     OutputDensity outDensity;     // its scale of the native eye; grown live (v4d3d11_resources)
     // A chain replaced by a larger one: destroyed once the runtime is surely done with its last image.

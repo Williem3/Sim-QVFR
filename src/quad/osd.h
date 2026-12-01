@@ -82,7 +82,9 @@ struct OsdFrame {
 int osd_refreshes_between(int64_t previousNs, int64_t displayNs, int64_t periodNs);
 
 // A frame's refreshes: from the display times when known, else its interval in whole budgets (at least 1).
-int osd_refreshes(const OsdFrame& frame, double budgetMs);
+// With frame generation the game's frame spans `multiplier` refreshes on time (2x: two, the slot between generated):
+// its refreshes counted in game frames' worth (a 2x frame shown two refreshes after the last is on time).
+int osd_refreshes(const OsdFrame& frame, double budgetMs, int multiplier = 1);
 
 // Frame generation as Cheeky reports it (its snapshot's "fg").
 enum class OsdFg { Off, Starting, On };
@@ -112,6 +114,11 @@ struct OsdInput {
     int fgMultiplier = 1;          // displayed frames per ACE frame while generating
     double fgOutputFps = 0;        // frames shown per second with generated ones (0: unknown)
     double fgMs = -1;              // frame generation's GPU time per generated frame, -1: unknown
+    bool fgOwn = false;            // Sim-QVFR's own frame generation (not Cheeky's)
+    bool fgAuto = false;           // its Automatic 2x
+    bool fgAutoFull = false;       // Automatic at the full rate (nothing generated, the game holds the refresh)
+    double fgAutoBelowFps = 0;     // its kick-in: 2x below this delivered fps (0 not known)
+    double fgRealFps = 0;          // with it: the game's real frames the runtime took per second (0: unknown)
     std::wstring fgState;          // Cheeky's own words while not generating ("Waiting for guides")
     OsdGaze gaze = OsdGaze::Off;
     uint64_t vramUsed = 0, vramBudget = 0;  // bytes, 0: unknown
@@ -150,6 +157,7 @@ struct OsdSummary {
     double shownFps = 0;          // frames the headset shows: with frame generation, generated ones too
     double refreshHz = 0;         // 0: unknown
     double budgetMs = 0;        // 0: unknown
+    int multiplier = 1;         // frame generation's (displayed frames per game frame), 1 without
     double missedPercent = 0;   // frames that missed a refresh (osd_refreshes 2 or more: each costs frame rate)
     double jitterMs = 0;        // standard deviation of the frame times
     double frameP90Ms = 0;      // the 90th percentile frame time

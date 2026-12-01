@@ -403,11 +403,61 @@ Card cpu_card() {
     return c;
 }
 
+// Sim-QVFR's frame generation (LMU only, layer/framegen.h): on (the next launch), Automatic or Fixed 2x and Automatic's
+// two settings (live; the headset menu's Game page has them too). The things that keep it off said, as the layer's
+// FramegenBlock has them.
+Card own_fg_card() {
+    Card c{Tab::Game, tr(L"Frame generation"), Applies::Live};
+    c.body = [](Body& b) {
+        b.toggle(kOwnFg, tr(L"Frame generation"), app.s.ownFg,
+                 app.s.ownFg ? tr(L"On: the game runs at half the headset’s refresh and Sim-QVFR makes the frame between "
+                                  L"from its motion, so the headset gets its full rate.")
+                             : tr(L"Off (the default): every frame is the game’s."),
+                 false, Applies::NextLaunch);
+        if (!app.s.ownFg)
+            return;
+        b.toggle(kOwnFgAuto, tr(L"Automatic"), app.s.ownFgAuto,
+                 app.s.ownFgAuto ? tr(L"On: frames are made only while the game can’t hold the headset’s refresh; while it "
+                                      L"can, every frame is the game’s.")
+                                 : tr(L"Off: Fixed 2x, frames always made (the game always at half the refresh)."),
+                 false, Applies::Live);
+        if (app.s.ownFgAuto) {
+            const int below = kFramegenAutoBelow.clamp(app.s.ownFgBelow);
+            b.slider({kOwnFgBelow, tr(L"Use 2x below"), below, L"%",
+                      trf(L"Of the headset’s refresh: {fps72} fps at 72 Hz, {fps90} at 90 Hz. Under it, frames are made; "
+                          L"set it lower to ride out dips at the full rate.",
+                          {{L"fps72", std::to_wstring(static_cast<int>(std::lround(72.0 * below / 100.0)))},
+                           {L"fps90", std::to_wstring(static_cast<int>(std::lround(90.0 * below / 100.0)))}})});
+            b.slider({kOwnFgHeadroom, tr(L"Headroom before full rate"), kFramegenAutoHeadroom.clamp(app.s.ownFgHeadroom),
+                      L"%",
+                      tr(L"How much of a refresh the game must leave free before every frame is its own again. Less "
+                         L"returns sooner but may fall back; more waits for a clearly lighter scene.")});
+        }
+        if (app.s.turbo)
+            b.note(tr(L"Frame generation stays off while Turbo mode is on (the CPU card): one of them paces the game."));
+        else if (app.s.cheeky.load && app.s.cheeky.fg)
+            b.note(tr(L"Frame generation stays off while Cheeky’s frame generation is on: one is enough."));
+        else
+            b.note(tr(L"Le Mans Ultimate on Sim-QVFR’s own composition (not native quad views). Don’t use another frame "
+                      L"generation (VectorXR, the headset’s own) at the same time: it stays off when it finds one."));
+    };
+    c.reset = [](Settings& s) {
+        s.ownFg = Settings{}.ownFg;
+        s.ownFgAuto = Settings{}.ownFgAuto;
+        s.ownFgBelow = Settings{}.ownFgBelow;
+        s.ownFgHeadroom = Settings{}.ownFgHeadroom;
+    };
+    return c;
+}
+
 // The Game tab's cards, in order: what everyone needs first (the checks, racing online, getting help), the game's CPU,
 // then the last sessions and the games, the OpenXR layers (for troubleshooting) last.
 float game_page(float x, float y, float w, bool draw) {
-    const std::vector<Card> cards = {checks_card(), online_card(), help_card(), cpu_card(),
-                                     diagnostics_card(), games_card(), layers_card()};
+    std::vector<Card> cards = {checks_card(), online_card(), help_card(), cpu_card()};
+    if (lmu_game_shown())  // Sim-QVFR's frame generation: LMU's for now
+        cards.push_back(own_fg_card());
+    for (Card c : {diagnostics_card(), games_card(), layers_card()})
+        cards.push_back(c);
     return card_grid(cards, x, y, w, draw);
 }
 

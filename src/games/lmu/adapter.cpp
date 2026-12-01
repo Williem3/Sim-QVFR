@@ -95,7 +95,12 @@ public:
             {
                 const simqvfr::DlssSettings player = s.ini ? simqvfr::read_dlss_settings(s.ini) : simqvfr::DlssSettings{};
                 // With NVIDIA's optical flow taking the cars' motion (dlss_flow_key.h), no tracking for DLSS.
-                const bool playerCars = player.on && player.carVectors && !dlss_flow_replaces_cars(s.ini);
+                // DLSS on, or frame generation's vectors with DLSS off (dlss_flow_key.h framegen_wants_vectors).
+                framegenVectors_ = framegen_wants_vectors(s.ini);
+                const bool playerCars =
+                    (player.on || framegenVectors_) && player.carVectors && !dlss_flow_replaces_cars(s.ini);
+                run.framegenCars = framegenVectors_ && playerCars;
+                run.framegenUiMask = framegenVectors_;
                 const int track = s.ini ? static_cast<int>(GetPrivateProfileIntW(L"experiment", L"lmu_car_track", 0, s.ini))
                                         : 0;
                 const int slots =
@@ -267,6 +272,14 @@ public:
             wchar_t fsrFolder[MAX_PATH] = {};
             GetPrivateProfileStringW(L"experiment", L"lmu_fsr_folder", L"", fsrFolder, MAX_PATH, s.ini);
             dlss.fsrFolder = fsrFolder;
+            // Frame generation's extrapolation (layer/framegen.h; [experiment] framegen=1, framegen_mode=extrapolate, the
+            // default): the eyes' vectors without the head's motion, made at each eye pass, with DLSS or (DLSS off) for
+            // them alone. framegen_mode=copy: the plain copy, no vectors.
+            {
+                dlss.framegenVectors = framegen_wants_vectors(s.ini) && run.trackerDrives;
+                // framegen_vectors_half=1: the vectors-only textures at half size (DlssRun::framegenHalf); 0: full size.
+                dlss.framegenHalf = key(L"framegen_vectors_half", 0) != 0;
+            }
             if (dlss.views && !run.trackerDrives) {
                 simqvfr::log_line("lmu dlss: asked for, but this run has no multi-view path: off");
                 dlss.views = 0;
@@ -386,7 +399,8 @@ public:
         live.upscaler = fsrAllowed_ ? settings.upscaler : 0;
         simqvfr::dlss_live(live);
         // The cars' tracking only for an upscaler using it (not with the optical flow in its place).
-        qvfr_frame_cars_wanted(settings.on && settings.carVectors && !flowReplacesCars_);
+        // (Frame generation's vectors take them with DLSS off too.)
+        qvfr_frame_cars_wanted((settings.on || framegenVectors_) && settings.carVectors && !flowReplacesCars_);
     }
     // The player's DLSS-NR settings changed: the module takes them between frames (another folder: the next launch).
     void qvfr_set_nr(const simqvfr::NrSettings& settings) override {
@@ -417,6 +431,7 @@ public:
     ID3D11Texture2D* qvfr_views_atlas(ID3D11Texture2D* const (&eyes)[2], float (&uv)[4][4]) override {
         return qvfr_ ? qvfr_frame_atlas(eyes, uv) : nullptr;
     }
+    ID3D11Texture2D* qvfr_ui_mask() override { return qvfr_ ? qvfr_frame_ui_mask() : nullptr; }
     void qvfr_frame_end() override {
         if (!qvfr_)
             return;
@@ -466,6 +481,7 @@ private:
     // The player's DLSS settings as last applied, and whether this run can run DLSS at all (the multi-view path).
     simqvfr::DlssSettings dlssSettings_;
     bool fsrAllowed_ = false;  // [experiment] lmu_fsr: AMD FSR may run the views
+    bool framegenVectors_ = false;  // frame generation's extrapolation wants the eyes' vectors (the cars' motion in them)
     bool flowReplacesCars_ = false;  // [experiment] lmu_dlss_flow: the optical flow takes the cars' motion (dlss_flow_key.h)
     simqvfr::NrSettings nrSettings_;
     simqvfr::games::DiagSwitches diag_;  // lmu_diag=1

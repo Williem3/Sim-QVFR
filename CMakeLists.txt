@@ -199,7 +199,8 @@ add_library(sim_qvfr_layer OBJECT src/xr_layer.cpp src/layer/globals.cpp src/lay
   src/layer/helmet_layer.cpp src/layer/views4.cpp src/layer/views4_d3d11.cpp src/layer/captures.cpp src/layer/visibility_mask.cpp
   src/layer/views.cpp src/layer/live_ini.cpp
   src/layer/hotkey_watch.cpp src/layer/menu.cpp src/layer/overlay.cpp src/layer/optimizer.cpp src/layer/frame.cpp src/layer/native_quad.cpp
-  src/layer/eye_off.cpp src/layer/submit_trace.cpp)
+  src/layer/eye_off.cpp src/layer/submit_trace.cpp src/layer/framegen.cpp
+  src/layer/xr_clock.cpp src/layer/frame_latency.cpp)
 target_include_directories(sim_qvfr_layer PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(sim_qvfr_layer PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(sim_qvfr_layer PRIVATE /W4 /permissive- /utf-8)
@@ -517,6 +518,18 @@ sim_qvfr_test(turbo_test tests/turbo_test.cpp)
 target_include_directories(turbo_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(turbo_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(turbo_test PRIVATE sim_qvfr_layer)
+# Offline check of frame generation's pacing (layer/framegen.h) against a fake runtime on a virtual clock, and the
+# layer's xrWaitFrame with [experiment] framegen=1 outside LMU (tests/framegen_test.cpp).
+sim_qvfr_test(framegen_test tests/framegen_test.cpp)
+target_include_directories(framegen_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(framegen_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(framegen_test PRIVATE sim_qvfr_layer)
+# Offline check of frame generation's vectors with DLSS off (engine/dlss_views.h, "vectors only") on a WARP device: the
+# eyes' slots made once, the vectors not zero and the right way round (tests/framegen_vectors_test.cpp).
+sim_qvfr_test(framegen_vectors_test tests/framegen_vectors_test.cpp)
+target_include_directories(framegen_vectors_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(framegen_vectors_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(framegen_vectors_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
 
 # Offline check of the quad pipeline's frame flow on a WARP device against a fake runtime (tests/quad_flow_test.cpp).
 sim_qvfr_test(quad_flow_test tests/quad_flow_test.cpp)

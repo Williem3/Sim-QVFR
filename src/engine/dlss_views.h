@@ -139,6 +139,15 @@ struct DlssRun {
     double flowThresholdPx = 1.5;  // hybrid: the flow where it differs from the reprojection by more (view pixels)
     int flowMaxCost = 160;       // hybrid: blocks NVOFA matched worse than this (0-255) keep the reprojection
     bool flowDiag = false;       // what NvOFExecute's CPU time is (nvof_flow.h Config::diag)
+    // Frame generation's vectors (layer/framegen.h, dlss_framegen_vectors): the eyes' vectors without the head's own
+    // motion, made at each eye pass. With `views` 0 (DLSS off) the module runs the eyes for them alone ("vectors only":
+    // their depth, vectors and these, the car's box, moving objects and the optical flow as with DLSS; no upscaler
+    // started, no jitter, no texture sharpening, nothing evaluated).
+    bool framegenVectors = false;
+    // Vectors only at half the render each way (a quarter of their memory and passes; each 2x2 block the nearest
+    // surface's): [experiment] framegen_vectors_half=1. Off (the default): at the render's size, as DLSS's. Half size
+    // showed as blocky blending around cars in the headset (framegen6), so it is an option, not the default.
+    bool framegenHalf = false;
 };
 // DlssRun::lightGlow's Bright lights (engine/dlss_settings.h kDlssLightGlowBright).
 inline constexpr int kLightGlowBrightLights = 200;
@@ -276,6 +285,28 @@ void dlss_after_resolve(ID3D11DeviceContext* context, ID3D11Resource* resolved, 
 void dlss_stretch_focus(ID3D11DeviceContext* context, ID3D11Resource* resolved, unsigned x, unsigned w, unsigned h,
                         unsigned ow, unsigned oh);
 void dlss_frame_end(unsigned long long frame);
+// Frame generation (DlssRun::framegenVectors): eye `eye`'s vectors without the head's motion (R16G16_FLOAT, x right, y
+// down, in its render pixels, towards the frame before) and its depth (R32_FLOAT as the scene's: depth = terms[0] +
+// terms[1] / distance), textures of `width` x `height` over the eye's `viewWidth` x `viewHeight` render (vectors only:
+// half the size each way; the vectors still in the render's pixels); `fresh`: made in the frame dlss_frame_end last ended
+// (the frame the layer is submitting), else from an earlier one. The views are the module's (valid until the eye's next
+// pass). False: none (frame generation's vectors not asked for, or no pass made them).
+struct FramegenVectors {
+    ID3D11ShaderResourceView* motion = nullptr;
+    ID3D11ShaderResourceView* depth = nullptr;
+    unsigned width = 0, height = 0;          // the textures'
+    unsigned viewWidth = 0, viewHeight = 0;  // the eye's render (the vectors' pixels)
+    double depthTerms[2] = {};
+    bool fresh = false;
+    bool headRemoved = false;  // the head's motion taken out (the eye's pose known); else the vectors as made
+    // The jitter the view was drawn at (DLSS on), in the textures' texels: the unjittered image's point at q is the
+    // depth's and the vectors' at q + jitter. 0 with DLSS off (no jitter).
+    float jitter[2] = {};
+};
+bool dlss_framegen_vectors(int eye, FramegenVectors& out);
+// Whether the module runs the eyes for frame generation's vectors alone (DLSS off).
+bool dlss_vectors_only();
+
 // Checks: view `index`'s motion vectors as its last evaluation got them (0-1 the eyes, 2-3 their focus views), x and y in
 // pixels per texel, row by row. False: none yet.
 bool dlss_vectors_for_checks(ID3D11DeviceContext* context, int index, std::vector<float>& xy, unsigned& width,

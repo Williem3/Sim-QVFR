@@ -1,0 +1,2218 @@
+// Frame generation 2x (layer/framegen.h): the layer's side. What the game's xrEndFrame submitted is kept
+// (framegen_keep, views4_submit); the runtime's wait for the slot after starts on the layer's worker once the game's
+// xrBeginFrame returned (framegen_began); at the game's next xrWaitFrame the slot between is filled with the kept
+// frame (framegen_wait, layerWaitFrame): each projection view's image into a swapchain of the layer's own, the
+// composed eyes extrapolated half a game frame on along the game's vectors (layer/framegen_warp.h, kWarpShader), the
+// other views copied, the other layers (helmet, overlay, menu quads) submitted again as they were.
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <vector>
+
+#include <d3d11.h>
+#include <d3d11_4.h>
+#include <d3dcompiler.h>
+#include <wrl/client.h>
+
+#include "engine/context_hooks.h"
+#include "engine/d3d11_state_guard.h"
+#include "engine/hook_threads.h"
+#include "probe/d3d11_capture.h"
+#include "engine/d3d11_state.h"
+#include "engine/dlss_views.h"
+#include "games/adapter.h"
+#include "log.h"
+#include "xr.h"
+#include "layer/framegen.h"
+#include "probe/gpu_load.h"
+#include "quad/qvfr_settings.h"
+#include "layer/framegen_warp.h"
+#include "layer/framegen_presenter.h"
+#include "layer/frame_latency.h"
+#include "layer/layer.h"
+
+namespace simqvfr::layer {
+
+namespace {
+
+int64_t fg_qpc_ns() {
+    static const double nsPerTick = [] {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return 1e9 / static_cast<double>(f.QuadPart);
+    }();
+    return static_cast<int64_t>(static_cast<double>(qpc_now()) * nsPerTick);
+}
+
+// The frame the game's xrEndFrame submitted, deep-copied: its layers, each projection's views, and for each
+// projection view the image it showed (copied into the layer's own chain at the slot between).
+struct KeptFrame {
+    XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
+    std::vector<std::unique_ptr<std::byte[]>> storage;  // each layer's struct
+    std::vector<std::vector<XrCompositionLayerProjectionView>> views;
+    std::vector<const XrCompositionLayerBaseHeader*> layers;
+    struct Source {
+        size_t layer = 0;  // index in `layers`
+        uint32_t view = 0;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> image;
+        int64_t format = 0;
+        XrSwapchainSubImage original{};
+        // The extrapolation (a composed eye with this frame's vectors): its geometry, the eye's vectors and depth.
+        bool warp = false;
+        WarpGeometry geometry;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motion, depth;
+        unsigned texW = 0, texH = 0;  // the vectors' textures (half the render each way with DLSS off)
+        float depthTerms[2] = {};
+        // Where the generated eye goes: the native eye's size at most (the runtime scales it to the eye's FOV).
+        int32_t dstW = 0, dstH = 0;
+        bool depthReversed = true;  // the vectors' depth: 1 near (the depth terms' sign)
+        // The focus view's own vectors inside its box (null: the outer view's there too): its vectors and depth, their
+        // textures' size, their scale to the output's pixels, the focus view's tangents in its own frame, the eye's frame
+        // -> the focus view's turn, the feather.
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> focusMotion, focusDepth;
+        unsigned focusTexW = 0, focusTexH = 0;
+        float focusScale[2] = {}, focusTan[4] = {}, focusRotation[9] = {}, focusFeather = 0;
+        float jitter[4] = {};  // the outer view's jitter (x, y), the focus view's, in their texels (DLSS on)
+        float orientation[4] = {0, 0, 0, 1};  // the eye's (its projection view's pose), for the colour check
+        float position[3] = {};               // and its position (the head's move to the slot)
+        bool headed = false;  // warped to the slot's predicted pose (FramegenWarpSettings::head): submitted with it
+        // The game's UI mask (ComposedEyes::uiMask: 1 - coverage, laid out as the views' atlas) and this eye's outer and
+        // focus view in it; null: none (the UI warped as the world behind it).
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> uiMask;
+        float uiOuter[4] = {}, uiFocus[4] = {};
+        bool inPlace = false;  // warped into the output chain's next image (no copy of the layer's own)
+    };
+    std::vector<Source> sources;
+    std::vector<XrSwapchain> chains;  // every swapchain the frame shows (dropped if one of them goes)
+    std::vector<XrSpace> spaces;      // every space its layers are in (dropped if one of them goes)
+};
+
+// The runtime's xrWaitFrame for the slot between, on a thread of the layer's (started once the game's xrBeginFrame
+// returned, joined in its next xrWaitFrame). No lock held across the runtime's wait.
+class EarlyWait {
+public:
+    ~EarlyWait() {
+        if (thread_.joinable())
+            thread_.detach();  // a DLL's globals go under the loader lock: stop() joins it
+    }
+    void start(XrSession session) {
+        std::lock_guard guard(mutex_);
+        if (!thread_.joinable()) {
+            quit_ = false;
+            thread_ = std::thread([this] { run(); });
+        }
+        session_ = session;
+        requested_ = true;
+        done_ = false;
+        cv_.notify_all();
+    }
+    XrResult join(XrFrameState& state, int64_t& returnedNs) {
+        std::unique_lock lock(mutex_);
+        cv_.wait(lock, [this] { return done_; });
+        done_ = false;
+        state = state_;
+        returnedNs = returnedNs_;
+        return result_;
+    }
+    void stop() {
+        {
+            std::lock_guard guard(mutex_);
+            quit_ = true;
+            cv_.notify_all();
+        }
+        if (thread_.joinable() && thread_.get_id() != std::this_thread::get_id())
+            thread_.join();
+    }
+
+private:
+    void run() {
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            cv_.wait(lock, [this] { return quit_ || requested_; });
+            if (requested_) {
+                requested_ = false;
+                const XrSession session = session_;
+                lock.unlock();
+                XrFrameState s{XR_TYPE_FRAME_STATE};
+                XrFrameWaitInfo info{XR_TYPE_FRAME_WAIT_INFO};
+                const XrResult r = next.WaitFrame(session, &info, &s);
+                const int64_t now = fg_qpc_ns();
+                lock.lock();
+                state_ = s;
+                result_ = r;
+                returnedNs_ = now;
+                done_ = true;
+                cv_.notify_all();
+                continue;
+            }
+            if (quit_)
+                return;
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::thread thread_;
+    XrSession session_ = XR_NULL_HANDLE;
+    bool quit_ = false, requested_ = false, done_ = false;
+    XrFrameState state_{XR_TYPE_FRAME_STATE};
+    XrResult result_ = XR_SUCCESS;
+    int64_t returnedNs_ = 0;
+};
+
+// A swapchain of the layer's own per format, the kept views side by side in it.
+struct OwnChain {
+    int64_t format = 0;
+    XrSwapchain chain = XR_NULL_HANDLE;
+    std::vector<ID3D11Texture2D*> images;
+    uint32_t width = 0, height = 0;
+    PendingImage pending;
+    int smallSlots = 0;  // slots in a row whose views needed less than 60% of it
+    int idleSlots = 0;   // slots in a row it wasn't used (the eyes warped in place): let go of after kIdleSlots
+};
+
+struct Retired {
+    XrSwapchain chain = XR_NULL_HANDLE;
+    int frames = 0;  // generated frames left before it goes
+};
+
+// D3D11 timestamps around GPU work (a slot's copies; a real frame from the game's xrBeginFrame to past its
+// xrEndFrame), read a few frames later without waiting.
+struct GpuTiming {
+    static constexpr int kRing = 4;
+    Microsoft::WRL::ComPtr<ID3D11Query> disjoint[kRing], begin[kRing], end[kRing];
+    bool issued[kRing] = {};
+    int next = 0;
+    int open = -1;  // a slot begun, not yet ended (the real frame's)
+    bool failed = false;
+    double sumMs = 0, lastMs = 0;
+    uint64_t count = 0;
+};
+
+FramegenWarpSettings warpSettings;  // framegen_configure (launch)
+
+
+struct WarpPass {
+    bool tried = false, ready = false;
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> vs;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps, pushPs, lumaPs, copyPs;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> constants, counts;
+    // The push maps (push_ps), at their vectors' size: 0-1 the eyes' outer views, 2-3 their focus views.
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> push[4];
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> pushRtv[4];
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> pushSrv[4];
+    unsigned pushW[4] = {}, pushH[4] = {};
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> countsUav;
+    static constexpr int kReads = 8;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> read[kReads];
+    bool pending[kReads] = {};
+    uint64_t readSeq[kReads] = {};  // the ring's slot each read belongs to (Framegen::ringCount when it was made)
+    // The glitch capture (FramegenWarpSettings::capture): an array of snapSlots x 2 slices (the generated eyes, frame
+    // N's), both eyes side by side in each, a sixteenth of the eye each way; as many slots as kSnapBudgetBytes holds.
+    unsigned snapSlots = 0;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> snaps;
+    std::vector<Microsoft::WRL::ComPtr<ID3D11RenderTargetView>> snapRtvs;
+    unsigned snapW = 0, snapH = 0;  // one eye's part
+    DXGI_FORMAT snapFormat = DXGI_FORMAT_UNKNOWN;
+    bool snapFailed = false;
+    int next = 0;
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler;
+    // Since the last stats line: views warped, views copied instead (no vectors this frame), counted pixels.
+    uint64_t warped = 0, unwarped = 0, sampled = 0, suppressed = 0, moved = 0, edges = 0, held = 0;
+    uint64_t checked = 0;  // of the warped, with the real frame before's luma (the colour check on)
+    uint64_t uiMasked = 0, uiHeld = 0;  // of the warped, with the game's UI mask; counted pixels kept for the UI
+    // The colour check's memory: per eye, two real frames' composed eye's luma at half size (frame N's, kept by
+    // luma_ps after its first warp, and the one before it), each with its display time and the eye's orientation.
+    struct Luma {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+        unsigned w = 0, h = 0;
+        XrTime time = 0;
+        float orientation[4] = {0, 0, 0, 1};
+    };
+    Luma luma[2][2];
+    uint64_t inPlace = 0;  // of the warped, drawn into the output chain itself
+    uint64_t focusWarped = 0;  // of the warped, with the focus view's own vectors in its box
+    double fractionSum = 0, fractionMin = 1, fractionMax = 0;  // the push's fraction of the vectors (warp_fraction)
+    uint64_t fractions = 0;
+    // Views of the textures it reads and draws into (frame N's composed eye, the chain's next image), kept: made per eye
+    // per slot before (framegen7). A few kept, the oldest let go (each holds its texture).
+    struct CachedView {
+        ID3D11Texture2D* texture = nullptr;
+        int64_t format = 0;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
+        uint64_t used = 0;
+    };
+    static constexpr size_t kCachedViews = 8;
+    std::vector<CachedView> views;
+    uint64_t viewClock = 0;
+};
+
+struct WarpConstants {
+    float outTan[4], outerTan[4], size[4], src[4], dst[4], thr[4], misc[4], misc2[4], dsz[4];
+    float focusTan[4], rot0[4], rot1[4], rot2[4], focus[4];
+    float jit[4];
+    float hist[4], hrot0[4], hrot1[4], hrot2[4];
+    float ui[4], uiOuter[4], uiFocus[4];
+    float hrel0[4], hrel1[4], hrel2[4], head[4];
+    float snap[4];
+};
+
+struct Framegen {
+    std::mutex mutex;  // the game's thread only, in practice; held against xrDestroySwapchain from elsewhere
+    FramegenPacer pacer{fg_qpc_ns};
+    KeptFrame candidate;  // made in views4_submit, kept once the runtime took it
+    bool candidateReady = false;
+    KeptFrame kept;
+    std::vector<OwnChain> own;
+    std::vector<Retired> retired;
+    GpuTiming gpu;       // the slots between's copies
+    GpuTiming frameGpu;  // the real frames (the game's xrBeginFrame to past its xrEndFrame)
+    WarpPass warp;
+    EarlyWait early;
+    int missesLogged = 0;  // the first kMissesLogged misses logged in detail
+    bool armed = false;  // as the game's last xrWaitFrame found it (framegen_began starts the early wait then)
+    std::atomic<DWORD> endThread{0};
+    XrTime realTime = 0, previousRealTime = 0;  // the last two real frames' display times (the vectors' span)
+    // The generated slot's predicted eye poses (FramegenWarpSettings::head), located at its display time in the kept
+    // frame's projection space; and how far the head turned and moved from frame N's, summed for the stats line.
+    // The game's own frame starts (its xrBeginFrame, ns): frame N's and N-1's (the push's fraction, gameFraction).
+    int64_t beginNs = 0, previousBeginNs = 0;
+    // Automatic 2x: its decision, and what it's fed: when the game's xrWaitFrame last returned to it, its last xrEndFrame,
+    // the runtime's refresh period.
+    FramegenAutomatic automatic;
+    int64_t gameWaitReturnNs = 0, lastRealEndNs = 0, runtimePeriodNs = 0, autoLogNs = 0;
+    int64_t gameWaitHoldNs = 0;  // how long the game's last xrWaitFrame held it (its CPU need: the interval less this)
+    double realAfterWakeMs = 0;  // frame N's xrEndFrame back after its slot's wake-up (SlotRecord::realAfterWakeMs)
+    // Late-frame covers since the stats line: how many, their fractions, and whether the next real frame then came in
+    // the slot right after (on time again) or later.
+    bool cover = false;
+    XrTime coverAt = 0;
+    uint64_t coverSlots = 0, coverThenOnTime = 0, coverThenLate = 0;
+    double coverFractionSum = 0;
+    // The diagnostic ring (framegen_dump on the frame capture hotkey): the last kRing slots between, and the slots logged
+    // on their own for an odd fraction or head turn.
+    struct SlotRecord {
+        int64_t atMs = 0;           // the layer's clock when it went out
+        bool missed = false;        // a missed slot (nothing generated) rather than a generated one
+        bool cover = false;         // a late-frame cover
+        XrTime slot = 0, real = 0, previousReal = 0;  // display times: the slot's, frame N's, N-1's
+        int64_t gameIntervalNs = 0;  // the game's frame start N-1 -> N
+        float fraction = 0, displayFraction = 0;  // used, and the display times' (for comparison)
+        float turnDeg = 0, moveMm = 0;            // the head's motion to the slot (the larger eye's)
+        int eyes = 0, focusOwn = 0, uiMask = 0, colourCheck = 0, headed = 0;  // eyes warped and with each
+        double slotGpuMs = 0;       // the last slot's copy and warp GPU (as read back)
+        // How much it changed frame N's image (counted pixels, every 16th: both eyes), read back a few slots on; -1 not
+        // read (the readback ring was full).
+        int64_t sampled = -1, changedOuter = 0, changedFocus = 0;
+        // Submitted against shown (OpenXR reports no presentation: what the timing says). How long after its slot's
+        // wake-up the runtime got the generated frame's xrEndFrame back, and frame N's (ms; the runtime's usual lead is
+        // what a wake-up is: lead 0, not known); the runtime's next slot after this one, in periods past it (1: the next
+        // refresh, so this frame was in time for its own; 2 or more: a refresh skipped right after it; 0 not known).
+        double afterWakeMs = 0, realAfterWakeMs = 0;
+        double nextPeriods = 0;
+        // The swapchain images: the one the generated eyes went into and frame N's (the output chain's indices, -1 not
+        // there); the counted pixels' luma sums (x255) of what went out and of frame N where it stood: a repeated or
+        // wrong image shows as a sum off its neighbours' or equal to the slot before's.
+        int genIndex = -1, frameIndex = -1;
+        uint64_t genSum = 0, frameSum = 0;
+    };
+    static constexpr int kRing = 160;  // about 2 s at 72 Hz
+    SlotRecord ring[kRing];
+    int ringNext = 0;
+    uint64_t ringCount = 0;
+    int oddLogged = 0;
+    SlotRecord current;  // the slot being made (warp_draw fills its per-eye parts)
+    XrPosef slotPose[2]{};
+    bool slotPoseValid = false;
+    bool headLocateLogged = false;
+    double headTurnSum = 0, headMoveSum = 0, headTurnMax = 0;
+    uint64_t headSlots = 0;
+    // The performance overlay's counts (framegen_osd): real and generated frames the runtime took, the slots' display
+    // period (ns) and the copy and warp's GPU time per slot, smoothed. Read on the overlay's thread.
+    std::atomic<uint64_t> osdReal{0}, osdGenerated{0};
+    std::atomic<int64_t> osdPeriodNs{0};
+    std::atomic<double> osdSlotGpuMs{-1};
+    float fraction = kWarpFraction;             // this slot's (end_generated)
+    FramegenBlock shown = FramegenBlock::Off;
+    uint64_t slotsSinceLog = 0;
+    uint64_t copied = 0, copyFallbacks = 0;  // projection views copied, and shown from their own chains instead
+    int64_t copyNs = 0;                      // the CPU's part of the copies (acquire, copy, release)
+    uint64_t copySlots = 0;
+    bool loggedFirst = false;
+} fg;
+
+bool lmu_game() { return game && game->info() && std::strcmp(game->info()->id, "lmu") == 0; }
+
+size_t layer_size(XrStructureType type) {
+    switch (type) {
+    case XR_TYPE_COMPOSITION_LAYER_PROJECTION: return sizeof(XrCompositionLayerProjection);
+    case XR_TYPE_COMPOSITION_LAYER_QUAD: return sizeof(XrCompositionLayerQuad);
+    case XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR: return sizeof(XrCompositionLayerCylinderKHR);
+    case XR_TYPE_COMPOSITION_LAYER_CUBE_KHR: return sizeof(XrCompositionLayerCubeKHR);
+    case XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR: return sizeof(XrCompositionLayerEquirect2KHR);
+    default: return 0;
+    }
+}
+
+static_assert(offsetof(XrCompositionLayerProjection, space) == offsetof(XrCompositionLayerQuad, space) &&
+                  offsetof(XrCompositionLayerCylinderKHR, space) == offsetof(XrCompositionLayerQuad, space) &&
+                  offsetof(XrCompositionLayerCubeKHR, space) == offsetof(XrCompositionLayerQuad, space) &&
+                  offsetof(XrCompositionLayerEquirect2KHR, space) == offsetof(XrCompositionLayerQuad, space),
+              "every layer type copied keeps its space at one offset");
+
+// The swapchains a non-projection layer shows (for dropping the kept frame when one of them goes).
+void layer_chains(const XrCompositionLayerBaseHeader* layer, std::vector<XrSwapchain>& out) {
+    switch (layer->type) {
+    case XR_TYPE_COMPOSITION_LAYER_QUAD:
+        out.push_back(reinterpret_cast<const XrCompositionLayerQuad*>(layer)->subImage.swapchain);
+        break;
+    case XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR:
+        out.push_back(reinterpret_cast<const XrCompositionLayerCylinderKHR*>(layer)->subImage.swapchain);
+        break;
+    case XR_TYPE_COMPOSITION_LAYER_CUBE_KHR:
+        out.push_back(reinterpret_cast<const XrCompositionLayerCubeKHR*>(layer)->swapchain);
+        break;
+    case XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR:
+        out.push_back(reinterpret_cast<const XrCompositionLayerEquirect2KHR*>(layer)->subImage.swapchain);
+        break;
+    default: break;
+    }
+}
+
+// Automatic 2x: whether the game holds the full rate now, so no frame is generated (FramegenAutomatic's decision, made
+// once a real frame in framegen_real_ended); framegen_block then idles the pacing (FramegenBlock::AutomaticIdle). Fixed
+// 2x: never. The game's thread only.
+bool framegen_automatic_idle() {
+    return warpSettings.automatic && fg.automatic.mode() == FramegenAutomatic::Mode::Full;
+}
+
+// A composed eye of this frame with this frame's vectors: its extrapolation's inputs (Source::warp). Else copied.
+void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptFrame::Source& s) {
+    if (warpSettings.mode != FramegenMode::Extrapolate || v > 1)
+        return;
+    ComposedEyes eyes;
+    simqvfr::FramegenVectors fv;
+    if (!v4d3d11_composed_eyes(view.subImage.swapchain, eyes) || !simqvfr::dlss_framegen_vectors(static_cast<int>(v), fv) ||
+        !fv.fresh || !fv.width || !fv.height)
+        return;
+    const auto& outer = eyes.outerTan;
+    WarpGeometry& g = s.geometry;
+    fov_tangents_of(view.fov, g.outTan);
+    std::memcpy(g.outerTan, outer[v], sizeof(g.outerTan));
+    g.outW = static_cast<float>(view.subImage.imageRect.extent.width);
+    g.outH = static_cast<float>(view.subImage.imageRect.extent.height);
+    g.vecW = static_cast<float>(fv.viewWidth ? fv.viewWidth : fv.width);    // the vectors' pixels
+    g.vecH = static_cast<float>(fv.viewHeight ? fv.viewHeight : fv.height);
+    s.texW = fv.width;
+    s.texH = fv.height;
+    {  // drawn at the native eye's size at most: the output's density above it isn't the warp's to keep
+        uint32_t nativeW, nativeH;
+        {
+            std::lock_guard guard(quad.mutex);
+            nativeW = quad.nativeW;
+            nativeH = quad.nativeH;
+        }
+        const XrExtent2Di e = view.subImage.imageRect.extent;
+        s.dstW = nativeW ? std::min(e.width, static_cast<int32_t>(nativeW)) : e.width;
+        s.dstH = nativeH ? std::min(e.height, static_cast<int32_t>(nativeH)) : e.height;
+    }
+    if (!(g.outTan[1] > g.outTan[0]) || !(g.outTan[2] > g.outTan[3]) || !(g.outerTan[1] > g.outerTan[0]) ||
+        !(g.outerTan[2] > g.outerTan[3]))
+        return;
+    s.motion = fv.motion;
+    s.depth = fv.depth;
+    s.depthTerms[0] = static_cast<float>(fv.depthTerms[0]);
+    s.depthTerms[1] = static_cast<float>(fv.depthTerms[1]);
+    s.depthReversed = fv.depthTerms[1] > 0;  // depth = t0 + t1 / distance: falls with distance (1 near) where t1 > 0
+    s.jitter[0] = fv.jitter[0];
+    s.jitter[1] = fv.jitter[1];
+    s.orientation[0] = view.pose.orientation.x, s.orientation[1] = view.pose.orientation.y;
+    s.orientation[2] = view.pose.orientation.z, s.orientation[3] = view.pose.orientation.w;
+    s.position[0] = view.pose.position.x, s.position[1] = view.pose.position.y, s.position[2] = view.pose.position.z;
+    if (eyes.uiMask) {
+        s.uiMask = eyes.uiMask;
+        std::memcpy(s.uiOuter, eyes.outerSource[v], sizeof(s.uiOuter));
+        std::memcpy(s.uiFocus, eyes.focusSource[v], sizeof(s.uiFocus));
+    }
+    s.warp = true;
+    // The focus view's own vectors (DLSS's focus slot, or vectors only's), this frame's, with its box in the output.
+    simqvfr::FramegenVectors ff;
+    const float(&ft)[4] = eyes.focusTan[v];
+    if (eyes.focus && simqvfr::dlss_framegen_vectors(2 + static_cast<int>(v), ff) && ff.fresh && ff.width && ff.height &&
+        ft[1] > ft[0] && ft[2] > ft[3]) {
+        const float fw = static_cast<float>(ff.viewWidth ? ff.viewWidth : ff.width);
+        const float fh = static_cast<float>(ff.viewHeight ? ff.viewHeight : ff.height);
+        // Its pixels' tangents (in its own frame; its turn against the eye is small) over the output's pixels'.
+        s.focusScale[0] = ((ft[1] - ft[0]) / fw) * (g.outW / (g.outTan[1] - g.outTan[0]));
+        s.focusScale[1] = ((ft[2] - ft[3]) / fh) * (g.outH / (g.outTan[2] - g.outTan[3]));
+        std::memcpy(s.focusTan, ft, sizeof(s.focusTan));
+        std::memcpy(s.focusRotation, eyes.rotation[v], sizeof(s.focusRotation));
+        s.focusFeather = eyes.feather;
+        s.focusMotion = ff.motion;
+        s.focusDepth = ff.depth;
+        s.focusTexW = ff.width;
+        s.focusTexH = ff.height;
+        s.jitter[2] = ff.jitter[0];
+        s.jitter[3] = ff.jitter[1];
+    }
+}
+
+// `info` deep-copied into `k`; false: a layer of a type it can't copy (the frame isn't shown again).
+bool deep_copy(const XrFrameEndInfo* info, KeptFrame& k) {
+    k = KeptFrame{};
+    k.info = *info;
+    k.info.next = nullptr;
+    k.views.reserve(info->layerCount);
+    for (uint32_t i = 0; i < info->layerCount; ++i) {
+        const XrCompositionLayerBaseHeader* layer = info->layers[i];
+        const size_t size = layer ? layer_size(layer->type) : 0;
+        if (!size)
+            return false;
+        auto bytes = std::make_unique<std::byte[]>(size);
+        std::memcpy(bytes.get(), layer, size);
+        auto* copy = reinterpret_cast<XrCompositionLayerBaseHeader*>(bytes.get());
+        copy->next = nullptr;  // chained structures (depth, settings) describe the real frame; not carried
+        if (layer->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
+            auto* proj = reinterpret_cast<XrCompositionLayerProjection*>(copy);
+            auto& views = k.views.emplace_back(proj->views, proj->views + proj->viewCount);
+            for (uint32_t v = 0; v < proj->viewCount; ++v) {
+                views[v].next = nullptr;
+                k.chains.push_back(views[v].subImage.swapchain);
+                KeptFrame::Source s;
+                s.layer = i;
+                s.view = v;
+                s.original = views[v].subImage;
+                ID3D11Texture2D* image = nullptr;
+                if (v4d3d11_submitted_image(views[v].subImage.swapchain, &image, &s.format) && image) {
+                    s.image = image;
+                    warp_source(views[v], v, s);
+                    k.sources.push_back(std::move(s));
+                }
+            }
+            proj->views = views.data();
+        } else {
+            layer_chains(copy, k.chains);
+        }
+        // Every composition layer type here has its space right after the base header's fields.
+        k.spaces.push_back(reinterpret_cast<const XrCompositionLayerQuad*>(copy)->space);
+        k.layers.push_back(copy);
+        k.storage.push_back(std::move(bytes));
+    }
+    k.info.layers = k.layers.data();
+    k.info.layerCount = static_cast<uint32_t>(k.layers.size());
+    return true;
+}
+
+ID3D11Device* session_device() {
+    std::lock_guard guard(quad.mutex);
+    return sessionGraphics.d3d11;
+}
+
+// The layer's own chain for `format`, at least `w` x `h`: made at exactly the views' size, made again when they
+// outgrow it, and smaller when they have needed less than 60% of it for kShrinkSlots slots in a row (not at every
+// live resolution step: each chain is the size of the composed eyes). The old one retired.
+constexpr int kShrinkSlots = 900;
+OwnChain* own_chain(XrSession session, int64_t format, uint32_t w, uint32_t h) {
+    OwnChain* c = nullptr;
+    for (OwnChain& o : fg.own)
+        if (o.format == format)
+            c = &o;
+    const bool fits = c && c->chain && c->width >= w && c->height >= h;
+    if (fits) {
+        const bool undersized = static_cast<uint64_t>(w) * h * 10 < static_cast<uint64_t>(c->width) * c->height * 6;
+        c->smallSlots = undersized ? c->smallSlots + 1 : 0;
+        if (c->smallSlots < kShrinkSlots || c->pending.acquired)
+            return c;
+    }
+    if (c && c->pending.acquired)
+        return nullptr;  // a timed-out image of the old chain still out
+    const uint32_t width = w, height = h;
+    XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT |
+                      XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+    info.format = format;
+    info.sampleCount = info.faceCount = info.arraySize = info.mipCount = 1;
+    info.width = width;
+    info.height = height;
+    XrSwapchain chain = XR_NULL_HANDLE;
+    XrResult r = next.CreateSwapchain(session, &info, &chain);
+    uint32_t count = 0;
+    if (XR_SUCCEEDED(r))
+        r = next.EnumerateSwapchainImages(chain, 0, &count, nullptr);
+    std::vector<XrSwapchainImageD3D11KHR> images(count, {XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR});
+    if (XR_SUCCEEDED(r) && count)
+        r = next.EnumerateSwapchainImages(chain, count, &count, reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data()));
+    if (XR_FAILED(r) || !count) {
+        logf("framegen: its swapchain %ux%u (format %lld) failed (%d); the slots between show the real frame's own images",
+             width, height, static_cast<long long>(format), r);
+        if (chain)
+            next.DestroySwapchain(chain);
+        if (fits)
+            c->smallSlots = 0;  // the larger one kept
+        return fits ? c : nullptr;
+    }
+    if (!c)
+        c = &fg.own.emplace_back();
+    if (c->chain)
+        fg.retired.push_back({c->chain, 8});  // the runtime may still read its last image for a few frames
+    c->format = format;
+    c->chain = chain;
+    c->width = width;
+    c->height = height;
+    c->pending = {};
+    c->smallSlots = 0;
+    c->images.clear();
+    for (const auto& image : images)
+        c->images.push_back(image.texture);
+    logf("framegen: swapchain %p %ux%u (%u images, format %lld, ~%.0f MB at 4 bytes a pixel) for the slots between",
+         static_cast<void*>(chain), width, height, count, static_cast<long long>(format),
+         4.0 * width * height * count / (1024.0 * 1024.0));
+    return c;
+}
+
+void gpu_timing_read(GpuTiming& g, ID3D11DeviceContext* context) {
+    for (int i = 0; i < GpuTiming::kRing; ++i) {
+        if (!g.issued[i])
+            continue;
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT d{};
+        UINT64 t0 = 0, t1 = 0;
+        if (context->GetData(g.disjoint[i].Get(), &d, sizeof(d), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK ||
+            context->GetData(g.begin[i].Get(), &t0, sizeof(t0), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK ||
+            context->GetData(g.end[i].Get(), &t1, sizeof(t1), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK)
+            continue;
+        g.issued[i] = false;
+        if (!d.Disjoint && d.Frequency && t1 >= t0) {
+            g.lastMs = static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(d.Frequency);
+            g.sumMs += g.lastMs;
+            ++g.count;
+        }
+    }
+}
+
+// The queries of the ring's next slot (made at first use), or -1: none free or none to be had.
+int gpu_timing_start(GpuTiming& g, ID3D11Device* device, ID3D11DeviceContext* context) {
+    if (g.failed)
+        return -1;
+    gpu_timing_read(g, context);
+    const int i = g.next;
+    if (g.issued[i])
+        return -1;  // still in flight
+    if (!g.disjoint[i]) {
+        D3D11_QUERY_DESC q{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+        D3D11_QUERY_DESC t{D3D11_QUERY_TIMESTAMP, 0};
+        if (FAILED(device->CreateQuery(&q, &g.disjoint[i])) || FAILED(device->CreateQuery(&t, &g.begin[i])) ||
+            FAILED(device->CreateQuery(&t, &g.end[i]))) {
+            g.failed = true;
+            return -1;
+        }
+    }
+    g.next = (i + 1) % GpuTiming::kRing;
+    context->Begin(g.disjoint[i].Get());
+    context->End(g.begin[i].Get());
+    return i;
+}
+
+void gpu_timing_end(GpuTiming& g, ID3D11DeviceContext* context, int i) {
+    if (i < 0)
+        return;
+    context->End(g.end[i].Get());
+    context->End(g.disjoint[i].Get());
+    g.issued[i] = true;
+}
+
+// The warp's shaders and buffers, made at first use. False: not to be had (the views are copied).
+bool warp_ready(ID3D11Device* device) {
+    WarpPass& w = fg.warp;
+    if (w.tried)
+        return w.ready;
+    w.tried = true;
+    Microsoft::WRL::ComPtr<ID3DBlob> vs, ps, pushPs, lumaPs, copyPs, errors;
+    const auto compile = [&](const char* entry, const char* profile, Microsoft::WRL::ComPtr<ID3DBlob>& code) {
+        errors.Reset();
+        if (SUCCEEDED(D3DCompile(kWarpShader, sizeof(kWarpShader) - 1, "framegen-warp", nullptr, nullptr, entry, profile, 0,
+                                 0, &code, &errors)))
+            return true;
+        logf("framegen: the warp's shader %s didn't compile: %s", entry,
+             errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?");
+        return false;
+    };
+    if (!compile("vs", "vs_5_0", vs) || !compile("ps", "ps_5_0", ps) || !compile("push_ps", "ps_5_0", pushPs) ||
+        !compile("luma_ps", "ps_5_0", lumaPs) || !compile("copy_ps", "ps_5_0", copyPs))
+        return false;
+    D3D11_BUFFER_DESC cb{};
+    cb.ByteWidth = sizeof(WarpConstants);
+    cb.Usage = D3D11_USAGE_DEFAULT;
+    cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    D3D11_BUFFER_DESC counts{};
+    counts.ByteWidth = 48;
+    counts.Usage = D3D11_USAGE_DEFAULT;
+    counts.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    counts.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC uav{};
+    uav.Format = DXGI_FORMAT_R32_TYPELESS;
+    uav.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    uav.Buffer.NumElements = 12;
+    uav.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+    D3D11_BUFFER_DESC staging{};
+    staging.ByteWidth = 48;
+    staging.Usage = D3D11_USAGE_STAGING;
+    staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    D3D11_SAMPLER_DESC sd{};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    bool ok = SUCCEEDED(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &w.vs)) &&
+              SUCCEEDED(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &w.ps)) &&
+              SUCCEEDED(device->CreatePixelShader(pushPs->GetBufferPointer(), pushPs->GetBufferSize(), nullptr, &w.pushPs)) &&
+              SUCCEEDED(device->CreatePixelShader(lumaPs->GetBufferPointer(), lumaPs->GetBufferSize(), nullptr, &w.lumaPs)) &&
+              SUCCEEDED(device->CreatePixelShader(copyPs->GetBufferPointer(), copyPs->GetBufferSize(), nullptr, &w.copyPs)) &&
+              SUCCEEDED(device->CreateBuffer(&cb, nullptr, &w.constants)) &&
+              SUCCEEDED(device->CreateBuffer(&counts, nullptr, &w.counts)) &&
+              SUCCEEDED(device->CreateUnorderedAccessView(w.counts.Get(), &uav, &w.countsUav)) &&
+              SUCCEEDED(device->CreateSamplerState(&sd, &w.sampler));
+    for (int i = 0; i < WarpPass::kReads && ok; ++i)
+        ok = SUCCEEDED(device->CreateBuffer(&staging, nullptr, &w.read[i]));
+    if (!ok) {
+        log_line("framegen: the warp's resources couldn't be made: the slots between are copies");
+        return false;
+    }
+    w.ready = true;
+    const WarpThresholds t = warp_thresholds(warpSettings.suppression);
+    logf("framegen: extrapolation ready (half a game frame on along the game's vectors, a push map at the vectors' size, "
+         "%d fixed-point steps, still under %.2f px; push at most %d%% of the view's width; suppression %d: unsettled over "
+         "%.2f px, or %.1f px apart and %.2fx farther; the colour check from a luma mismatch of %.2f, against the real frame "
+         "before at half size; debug %d)",
+         kWarpIterations, kWarpStill, warpSettings.motionLimitPercent, warpSettings.suppression, t.residualPx, t.motionPx, t.depthRatio,
+         kWarpColourMismatch, warpSettings.debug);
+    return true;
+}
+
+// The counts of earlier slots read back without waiting.
+void warp_counts_read(ID3D11DeviceContext* context) {
+    WarpPass& w = fg.warp;
+    for (int i = 0; i < WarpPass::kReads; ++i) {
+        if (!w.pending[i])
+            continue;
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (context->Map(w.read[i].Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m) != S_OK)
+            continue;
+        const auto* u = static_cast<const uint32_t*>(m.pData);
+        w.sampled += u[0];
+        w.suppressed += u[1];
+        w.moved += u[2];
+        w.edges += u[3];
+        w.held += u[4];
+        w.uiHeld += u[5];
+        if (fg.ringCount - w.readSeq[i] < static_cast<uint64_t>(Framegen::kRing)) {  // still in the ring: its numbers
+            Framegen::SlotRecord& r = fg.ring[w.readSeq[i] % Framegen::kRing];
+            r.sampled = u[0];
+            r.changedOuter = u[6];
+            r.changedFocus = u[7];
+            r.genSum = u[8];
+            r.frameSum = u[9];
+        }
+        context->Unmap(w.read[i].Get(), 0);
+        w.pending[i] = false;
+    }
+}
+
+// A kept view of `texture` (a shader resource or a render target, in `format`), made at its first use.
+Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cached_srv(ID3D11Device* device, ID3D11Texture2D* texture, int64_t format);
+Microsoft::WRL::ComPtr<ID3D11RenderTargetView> cached_rtv(ID3D11Device* device, ID3D11Texture2D* texture, int64_t format);
+
+WarpPass::CachedView* cached_view(ID3D11Texture2D* texture, int64_t format) {
+    WarpPass& w = fg.warp;
+    for (WarpPass::CachedView& v : w.views)
+        if (v.texture == texture && v.format == format) {
+            v.used = ++w.viewClock;
+            return &v;
+        }
+    if (w.views.size() >= WarpPass::kCachedViews) {
+        auto oldest = std::min_element(w.views.begin(), w.views.end(),
+                                       [](const auto& a, const auto& b) { return a.used < b.used; });
+        w.views.erase(oldest);
+    }
+    WarpPass::CachedView v;
+    v.texture = texture;
+    v.format = format;
+    v.used = ++w.viewClock;
+    w.views.push_back(v);
+    return &w.views.back();
+}
+
+Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cached_srv(ID3D11Device* device, ID3D11Texture2D* texture, int64_t format) {
+    WarpPass::CachedView* v = cached_view(texture, format);
+    if (!v->srv) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+        sv.Format = static_cast<DXGI_FORMAT>(format);
+        sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sv.Texture2D.MipLevels = 1;
+        device->CreateShaderResourceView(texture, &sv, &v->srv);
+    }
+    return v->srv;
+}
+
+Microsoft::WRL::ComPtr<ID3D11RenderTargetView> cached_rtv(ID3D11Device* device, ID3D11Texture2D* texture, int64_t format) {
+    WarpPass::CachedView* v = cached_view(texture, format);
+    if (!v->rtv) {
+        D3D11_RENDER_TARGET_VIEW_DESC rv{};
+        rv.Format = static_cast<DXGI_FORMAT>(format);
+        rv.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        device->CreateRenderTargetView(texture, &rv, &v->rtv);
+    }
+    return v->rtv;
+}
+
+// A push map (push_ps) for view `slot` (0-1 the eyes' outer views, 2-3 their focus views) at w x h: made or made
+// again for a new size. False: not to be had.
+bool push_map(ID3D11Device* device, int slot, unsigned w, unsigned h) {
+    WarpPass& p = fg.warp;
+    if (p.push[slot] && p.pushW[slot] == w && p.pushH[slot] == h)
+        return true;
+    p.push[slot].Reset();
+    p.pushRtv[slot].Reset();
+    p.pushSrv[slot].Reset();
+    D3D11_TEXTURE2D_DESC pd{};
+    pd.Width = w, pd.Height = h, pd.MipLevels = pd.ArraySize = 1;
+    pd.Format = DXGI_FORMAT_R16G16_FLOAT;
+    pd.SampleDesc.Count = 1;
+    pd.Usage = D3D11_USAGE_DEFAULT;
+    pd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(device->CreateTexture2D(&pd, nullptr, &p.push[slot])) ||
+        FAILED(device->CreateRenderTargetView(p.push[slot].Get(), nullptr, &p.pushRtv[slot])) ||
+        FAILED(device->CreateShaderResourceView(p.push[slot].Get(), nullptr, &p.pushSrv[slot]))) {
+        p.push[slot].Reset();
+        return false;
+    }
+    p.pushW[slot] = w, p.pushH[slot] = h;
+    return true;
+}
+
+// push_ps for one view: its vectors and depth into its push map (`c` its constants: the scale and the map's size).
+void draw_push(ID3D11DeviceContext* context, int slot, const WarpConstants& c, ID3D11ShaderResourceView* vectors,
+               ID3D11ShaderResourceView* depth) {
+    WarpPass& w = fg.warp;
+    context->UpdateSubresource(w.constants.Get(), 0, nullptr, &c, 0, 0);
+    const D3D11_VIEWPORT pvp{0, 0, static_cast<float>(w.pushW[slot]), static_cast<float>(w.pushH[slot]), 0, 1};
+    context->RSSetViewports(1, &pvp);
+    context->OMSetRenderTargets(1, w.pushRtv[slot].GetAddressOf(), nullptr);
+    ID3D11ShaderResourceView* vin[3] = {nullptr, vectors, depth};
+    context->PSSetShaderResources(0, 3, vin);
+    context->PSSetShader(w.pushPs.Get(), nullptr, 0);
+    context->Draw(3, 0);
+    ID3D11ShaderResourceView* none[3] = {};
+    context->PSSetShaderResources(0, 3, none);
+    context->OMSetRenderTargets(0, nullptr, nullptr);
+}
+
+// The glitch capture's array for eyes of outW x outH (a sixteenth each way), in `format`: made once (or again for a new
+// size).
+bool snap_ready(ID3D11Device* device, unsigned outW, unsigned outH, DXGI_FORMAT format) {
+    WarpPass& w = fg.warp;
+    const unsigned sw = std::max(1u, (outW + 15) / 16), sh = std::max(1u, (outH + 15) / 16);
+    if (w.snaps && w.snapW == sw && w.snapH == sh && w.snapFormat == format)
+        return true;
+    if (w.snapFailed)
+        return false;
+    w.snaps.Reset();
+    w.snapRtvs.clear();
+    D3D11_TEXTURE2D_DESC d{};
+    const unsigned slots = warp_snap_slots(outW, outH);
+    d.Width = 2 * sw, d.Height = sh, d.MipLevels = 1, d.ArraySize = slots * 2;
+    d.Format = format;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    d.BindFlags = D3D11_BIND_RENDER_TARGET;
+    if (FAILED(device->CreateTexture2D(&d, nullptr, &w.snaps))) {
+        w.snapFailed = true;
+        logf("framegen: the glitch capture's images (%ux%u x %u) couldn't be made: numbers only", d.Width, d.Height,
+             d.ArraySize);
+        return false;
+    }
+    w.snapRtvs.resize(d.ArraySize);
+    w.snapW = sw, w.snapH = sh, w.snapFormat = format, w.snapSlots = slots;
+    logf("framegen: the glitch capture: %u slots' generated eyes and frame N's at %ux%u each (a sixteenth of %ux%u), "
+         "%.0f MB", slots, sw, sh, outW, outH, static_cast<double>(d.Width) * d.Height * d.ArraySize * 4 / (1024.0 * 1024.0));
+    return true;
+}
+
+// copy_ps of `part` (u0, v0, du, dv) of an eye (w x h at (x, y) in `texture`) into slice `slice`'s eye `e`.
+void snap_draw(ID3D11Device* device, ID3D11DeviceContext* context, WarpConstants c, ID3D11ShaderResourceView* srv,
+               unsigned textureW, unsigned textureH, float x, float y, float w, float h, const float (&part)[4],
+               unsigned slice, int e) {
+    WarpPass& p = fg.warp;
+    if (!p.snapRtvs[slice]) {
+        D3D11_RENDER_TARGET_VIEW_DESC rv{};
+        rv.Format = p.snapFormat;
+        rv.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+        rv.Texture2DArray.FirstArraySlice = slice;
+        rv.Texture2DArray.ArraySize = 1;
+        if (FAILED(device->CreateRenderTargetView(p.snaps.Get(), &rv, &p.snapRtvs[slice])))
+            return;
+    }
+    c.src[0] = x, c.src[1] = y, c.src[2] = static_cast<float>(textureW), c.src[3] = static_cast<float>(textureH);
+    c.size[0] = w, c.size[1] = h;
+    c.dst[0] = static_cast<float>(e * static_cast<int>(p.snapW)), c.dst[1] = 0;
+    c.dsz[0] = static_cast<float>(p.snapW), c.dsz[1] = static_cast<float>(p.snapH);
+    std::memcpy(c.snap, part, sizeof(c.snap));
+    context->UpdateSubresource(p.constants.Get(), 0, nullptr, &c, 0, 0);
+    const D3D11_VIEWPORT vp{c.dst[0], 0, c.dsz[0], c.dsz[1], 0, 1};
+    context->RSSetViewports(1, &vp);
+    context->OMSetRenderTargets(1, p.snapRtvs[slice].GetAddressOf(), nullptr);
+    context->PSSetShaderResources(0, 1, &srv);
+    context->PSSetShader(p.copyPs.Get(), nullptr, 0);
+    context->Draw(3, 0);
+    ID3D11ShaderResourceView* none = nullptr;
+    context->PSSetShaderResources(0, 1, &none);
+    context->OMSetRenderTargets(0, nullptr, nullptr);
+}
+
+// The glitch capture for eye `s` of this slot: its generated eye (in `target` at (x, y)) and frame N's, into this slot's
+// two slices.
+void snap_slot(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFrame::Source& s, const WarpConstants& c,
+               ID3D11ShaderResourceView* frameN, ID3D11Texture2D* target, int64_t format, int32_t x, int32_t y) {
+    const WarpGeometry& g = s.geometry;
+    if (!snap_ready(device, static_cast<unsigned>(g.outW), static_cast<unsigned>(g.outH), static_cast<DXGI_FORMAT>(format)))
+        return;
+    const Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> generated = cached_srv(device, target, format);
+    if (!generated)
+        return;
+    D3D11_TEXTURE2D_DESC td, nd;
+    target->GetDesc(&td);
+    s.image->GetDesc(&nd);
+    const float whole[4] = {0, 0, 1, 1};
+    const unsigned base = static_cast<unsigned>(fg.ringCount % fg.warp.snapSlots) * 2;
+    const int e = static_cast<int>(s.view & 1);
+    snap_draw(device, context, c, generated.Get(), td.Width, td.Height, static_cast<float>(x), static_cast<float>(y),
+              static_cast<float>(s.dstW), static_cast<float>(s.dstH), whole, base + 0, e);
+    snap_draw(device, context, c, frameN, nd.Width, nd.Height, static_cast<float>(s.original.imageRect.offset.x),
+              static_cast<float>(s.original.imageRect.offset.y), g.outW, g.outH, whole, base + 1, e);
+}
+
+// The glitch capture's slice as a PNG in the logs folder's captures.
+bool snap_write(ID3D11Device* device, ID3D11DeviceContext* context, unsigned slice, const std::wstring& name) {
+    WarpPass& w = fg.warp;
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = 2 * w.snapW, d.Height = w.snapH, d.MipLevels = d.ArraySize = 1;
+    d.Format = w.snapFormat;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> one;
+    if (FAILED(device->CreateTexture2D(&d, nullptr, &one)))
+        return false;
+    context->CopySubresourceRegion(one.Get(), 0, 0, 0, 0, w.snaps.Get(), slice, nullptr);
+    std::vector<uint8_t> bgra;
+    unsigned width = 0, height = 0;
+    if (!simqvfr::d3d11_read_bgra8(one.Get(), bgra, width, height))
+        return false;
+    const std::filesystem::path dir = std::filesystem::path(log_directory()) / L"captures";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return simqvfr::write_png_bgra((dir / name).wstring(), bgra, width, height);
+}
+
+// The colour check's luma texture `l` at w x h: made or made again for a new size (its frame forgotten).
+bool luma_texture(ID3D11Device* device, WarpPass::Luma& l, unsigned w, unsigned h) {
+    if (l.texture && l.w == w && l.h == h)
+        return true;
+    l = WarpPass::Luma{};
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = w, d.Height = h, d.MipLevels = d.ArraySize = 1;
+    d.Format = DXGI_FORMAT_R16_FLOAT;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(device->CreateTexture2D(&d, nullptr, &l.texture)) ||
+        FAILED(device->CreateRenderTargetView(l.texture.Get(), nullptr, &l.rtv)) ||
+        FAILED(device->CreateShaderResourceView(l.texture.Get(), nullptr, &l.srv))) {
+        l = WarpPass::Luma{};
+        return false;
+    }
+    l.w = w, l.h = h;
+    return true;
+}
+
+// Frame N's composed eye `s` extrapolated into `target` at (x, y). On the game's immediate context, its state
+// guarded by the caller. False: not drawn (the caller copies).
+bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFrame::Source& s, ID3D11Texture2D* target,
+               int64_t format, int32_t x, int32_t y) {
+    WarpPass& w = fg.warp;
+    if (s.original.imageArrayIndex != 0)  // (the composed output is never an array)
+        return false;
+    const Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> colour = cached_srv(device, s.image.Get(), format);
+    const Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv = cached_rtv(device, target, format);
+    const int e = s.view & 1;
+    if (!colour || !rtv || !push_map(device, e, s.texW, s.texH))
+        return false;
+    const bool focus = s.focusMotion && push_map(device, 2 + e, s.focusTexW, s.focusTexH);
+    D3D11_TEXTURE2D_DESC desc;
+    s.image->GetDesc(&desc);
+    const WarpGeometry& g = s.geometry;
+    const WarpThresholds t = warp_thresholds(warpSettings.suppression);
+    const Vec2 scale = warp_vector_scale(g);
+    WarpConstants c{};
+    std::memcpy(c.outTan, g.outTan, sizeof(c.outTan));
+    std::memcpy(c.outerTan, g.outerTan, sizeof(c.outerTan));
+    c.size[0] = g.outW, c.size[1] = g.outH, c.size[2] = static_cast<float>(s.texW), c.size[3] = static_cast<float>(s.texH);
+    c.src[0] = static_cast<float>(s.original.imageRect.offset.x);
+    c.src[1] = static_cast<float>(s.original.imageRect.offset.y);
+    c.src[2] = static_cast<float>(desc.Width);
+    c.src[3] = static_cast<float>(desc.Height);
+    c.dst[0] = static_cast<float>(x);
+    c.dst[1] = static_cast<float>(y);
+    c.dsz[0] = static_cast<float>(s.dstW);
+    c.dsz[1] = static_cast<float>(s.dstH);
+    c.dst[2] = g.outW * static_cast<float>(std::clamp(warpSettings.motionLimitPercent, 1, 50)) / 100.0f;
+    c.dst[3] = fg.fraction;  // this slot's share of the vectors' span (warp_fraction)
+    c.thr[0] = t.residualPx, c.thr[1] = t.motionPx, c.thr[2] = t.depthRatio, c.thr[3] = t.on ? 1.0f : 0.0f;
+    c.misc[0] = scale.x, c.misc[1] = scale.y, c.misc[2] = static_cast<float>(warpSettings.debug), c.misc[3] = s.depthTerms[0];
+    c.misc2[0] = s.depthTerms[1];
+    c.misc2[1] = kWarpStill;
+    c.misc2[2] = s.depthReversed ? 1.0f : 0.0f;
+    c.jit[0] = s.jitter[0], c.jit[1] = s.jitter[1];  // read where the jittered depth and vectors hold the point
+    context->PSSetSamplers(0, 1, w.sampler.GetAddressOf());
+    context->PSSetConstantBuffers(0, 1, w.constants.GetAddressOf());
+    context->VSSetShader(w.vs.Get(), nullptr, 0);
+    context->IASetInputLayout(nullptr);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    draw_push(context, e, c, s.motion.Get(), s.depth.Get());  // the outer view's push map, at its vectors' size
+    if (focus) {  // the focus view's own, at its vectors' size: its vectors scaled from its pixels to the output's
+        WarpConstants fc = c;
+        fc.size[2] = static_cast<float>(s.focusTexW);
+        fc.size[3] = static_cast<float>(s.focusTexH);
+        fc.misc[0] = s.focusScale[0];
+        fc.misc[1] = s.focusScale[1];
+        draw_push(context, 2 + e, fc, s.focusMotion.Get(), s.focusDepth.Get());
+        std::memcpy(c.focusTan, s.focusTan, sizeof(c.focusTan));
+        for (int r = 0; r < 3; ++r) {
+            float* row = r == 0 ? c.rot0 : r == 1 ? c.rot1 : c.rot2;
+            row[0] = s.focusRotation[r * 3], row[1] = s.focusRotation[r * 3 + 1], row[2] = s.focusRotation[r * 3 + 2];
+        }
+        c.focus[0] = 1;
+        c.focus[1] = s.focusFeather;
+        c.focus[2] = static_cast<float>(s.focusTexW);
+        c.focus[3] = static_cast<float>(s.focusTexH);
+        c.jit[2] = s.jitter[2], c.jit[3] = s.jitter[3];
+        ++w.focusWarped;
+    }
+    // The colour check: the real frame before N's luma, kept at its first warp, with the head's turn since.
+    const unsigned lumaW = (static_cast<unsigned>(g.outW) + 1) / 2, lumaH = (static_cast<unsigned>(g.outH) + 1) / 2;
+    int before = -1;
+    for (int k = 0; k < 2; ++k) {
+        const WarpPass::Luma& l = w.luma[e][k];
+        if (l.texture && l.w == lumaW && l.h == lumaH && fg.previousRealTime > 0 && l.time == fg.previousRealTime)
+            before = k;
+    }
+    ID3D11ShaderResourceView* histSrv = nullptr;
+    if (before >= 0) {
+        const WarpPass::Luma& l = w.luma[e][before];
+        float turn[9];
+        warp_turn(l.orientation, s.orientation, turn);
+        for (int r = 0; r < 3; ++r) {
+            float* row = r == 0 ? c.hrot0 : r == 1 ? c.hrot1 : c.hrot2;
+            row[0] = turn[r * 3], row[1] = turn[r * 3 + 1], row[2] = turn[r * 3 + 2];
+        }
+        c.hist[0] = 1;
+        c.hist[1] = static_cast<float>(lumaW);
+        c.hist[2] = static_cast<float>(lumaH);
+        c.hist[3] = kWarpColourMismatch;
+        histSrv = l.srv.Get();
+        ++w.checked;
+    }
+    // The head's motion to the slot (its predicted pose): drawn here, the slot's pose submitted (end_generated).
+    if (warpSettings.head && fg.slotPoseValid && e < 2) {
+        const XrPosef& p = fg.slotPose[e];
+        const float slotQ[4] = {p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w};
+        float rel[9];
+        warp_turn(s.orientation, slotQ, rel);  // the slot's eye frame -> frame N's
+        for (int r = 0; r < 3; ++r) {
+            float* row = r == 0 ? c.hrel0 : r == 1 ? c.hrel1 : c.hrel2;
+            row[0] = rel[r * 3], row[1] = rel[r * 3 + 1], row[2] = rel[r * 3 + 2];
+        }
+        float n[9];
+        warp_quat_matrix(s.orientation, n);
+        const float d[3] = {p.position.x - s.position[0], p.position.y - s.position[1], p.position.z - s.position[2]};
+        for (int r = 0; r < 3; ++r)  // frame N's eye frame: its matrix's transpose
+            c.head[r] = n[0 * 3 + r] * d[0] + n[1 * 3 + r] * d[1] + n[2 * 3 + r] * d[2];
+        c.head[3] = 1;
+        const float trace = rel[0] + rel[4] + rel[8];
+        const double turnDeg = std::acos(std::clamp((trace - 1.0) / 2.0, -1.0, 1.0)) * 57.29577951308232;
+        fg.current.turnDeg = std::max(fg.current.turnDeg, static_cast<float>(turnDeg));
+        fg.current.moveMm = std::max(fg.current.moveMm, static_cast<float>(1000.0 * std::sqrt(
+                                                            static_cast<double>(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]))));
+        fg.headTurnSum += turnDeg;
+        fg.headTurnMax = std::max(fg.headTurnMax, turnDeg);
+        fg.headMoveSum += 1000.0 * std::sqrt(static_cast<double>(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]));
+        ++fg.headSlots;
+    }
+    // The game's UI: its mask's pixels kept from the real frame.
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> uiSrv;
+    if (s.uiMask)
+        uiSrv = cached_srv(device, s.uiMask.Get(), DXGI_FORMAT_R8_UNORM);
+    if (uiSrv) {
+        c.ui[0] = 1;
+        std::memcpy(c.uiOuter, s.uiOuter, sizeof(c.uiOuter));
+        std::memcpy(c.uiFocus, s.uiFocus, sizeof(c.uiFocus));
+        ++w.uiMasked;
+    }
+    c.ui[1] = fg.cover ? 1.0f : 0.0f;
+    context->UpdateSubresource(w.constants.Get(), 0, nullptr, &c, 0, 0);
+    const D3D11_VIEWPORT vp{static_cast<float>(x), static_cast<float>(y), static_cast<float>(s.dstW),
+                            static_cast<float>(s.dstH), 0, 1};
+    context->RSSetViewports(1, &vp);
+    ID3D11UnorderedAccessView* uavs[1] = {w.countsUav.Get()};
+    context->OMSetRenderTargetsAndUnorderedAccessViews(1, rtv.GetAddressOf(), nullptr, 1, 1, uavs, nullptr);
+    ID3D11ShaderResourceView* in[7] = {colour.Get(), w.pushSrv[e].Get(), s.depth.Get(),
+                                       focus ? w.pushSrv[2 + e].Get() : nullptr, focus ? s.focusDepth.Get() : nullptr,
+                                       histSrv, uiSrv.Get()};
+    context->PSSetShaderResources(0, 7, in);
+    context->PSSetShader(w.ps.Get(), nullptr, 0);
+    context->Draw(3, 0);
+    ID3D11ShaderResourceView* none[7] = {};
+    context->PSSetShaderResources(0, 7, none);
+    context->OMSetRenderTargets(0, nullptr, nullptr);
+    ++w.warped;
+    const_cast<KeptFrame::Source&>(s).headed = c.head[3] > 0;
+    ++fg.current.eyes;
+    fg.current.genIndex = v4d3d11_out_index(target);
+    fg.current.frameIndex = v4d3d11_out_index(s.image.Get());
+    fg.current.focusOwn += focus ? 1 : 0;
+    fg.current.uiMask += uiSrv ? 1 : 0;
+    fg.current.colourCheck += histSrv ? 1 : 0;
+    fg.current.headed += c.head[3] > 0 ? 1 : 0;
+    // Frame N's luma kept for the next real frame's check, once (its first warp), in the slot the check didn't read.
+    bool kept = false;
+    for (const WarpPass::Luma& l : w.luma[e])
+        kept = kept || (l.texture && l.time == fg.realTime && l.w == lumaW && l.h == lumaH);
+    if (!kept && fg.realTime > 0) {
+        WarpPass::Luma& l = w.luma[e][before == 0 ? 1 : 0];
+        if (luma_texture(device, l, lumaW, lumaH)) {
+            const D3D11_VIEWPORT lv{0, 0, static_cast<float>(lumaW), static_cast<float>(lumaH), 0, 1};
+            context->RSSetViewports(1, &lv);
+            context->OMSetRenderTargets(1, l.rtv.GetAddressOf(), nullptr);
+            ID3D11ShaderResourceView* lin[1] = {colour.Get()};
+            context->PSSetShaderResources(0, 1, lin);
+            context->PSSetShader(w.lumaPs.Get(), nullptr, 0);
+            context->Draw(3, 0);
+            ID3D11ShaderResourceView* lnone[1] = {};
+            context->PSSetShaderResources(0, 1, lnone);
+            context->OMSetRenderTargets(0, nullptr, nullptr);
+            l.time = fg.realTime;
+            std::memcpy(l.orientation, s.orientation, sizeof(l.orientation));
+        }
+    }
+    if (warpSettings.capture)
+        snap_slot(device, context, s, c, colour.Get(), target, format, x, y);
+    return true;
+}
+
+// The kept frame's projection views copied into the layer's own chains, pointed at them (a view that can't be:
+// left on its own chain's last image). Under fg.mutex, on the game's thread.
+void copy_kept(XrSession session) {
+    KeptFrame& k = fg.kept;
+    if (k.sources.empty())
+        return;
+    ID3D11Device* device = session_device();
+    if (!device) {
+        fg.copyFallbacks += k.sources.size();
+        return;
+    }
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+    device->GetImmediateContext(&context);
+    const context_hooks::Bypass ours;  // the game adapter's context hooks don't take the layer's copies for the game's
+    const int64_t t0 = fg_qpc_ns();
+    const int timing = gpu_timing_start(fg.gpu, device, context.Get());
+    // The extrapolation: under a guard of the game's state (its draws on the game's context), its counts zeroed.
+    bool anyWarp = false;
+    for (const KeptFrame::Source& s : k.sources)
+        anyWarp |= s.warp;
+    anyWarp = anyWarp && warp_ready(device);
+    std::optional<D3D11StateGuard> guard;
+    if (anyWarp) {
+        d3d11_state::Spec spec;
+        spec.parts = d3d11_state::kAll;
+        spec.vsCb = spec.psCb = spec.csCb = {0, D3D11StateGuard::kCbs};
+        spec.vsSrv = spec.psSrv = spec.csSrv = {0, D3D11StateGuard::kSrvs};
+        spec.vsSamplers = spec.psSamplers = spec.csSamplers = {0, D3D11StateGuard::kSamplers};
+        spec.csUavs = {0, D3D11StateGuard::kUavs};
+        spec.instances = true;
+        spec.emptyRects = true;
+        spec.unbindFirst = true;
+        guard.emplace(context.Get(), spec);
+        context->GSSetShader(nullptr, nullptr, 0);
+        context->HSSetShader(nullptr, nullptr, 0);
+        context->DSSetShader(nullptr, nullptr, 0);
+        context->RSSetState(nullptr);
+        context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+        context->OMSetDepthStencilState(nullptr, 0);
+        warp_counts_read(context.Get());
+        const uint32_t zero[12] = {};  // the whole counts buffer (48 bytes)
+        context->UpdateSubresource(fg.warp.counts.Get(), 0, nullptr, zero, 0, 0);
+    }
+    // The composed eyes warped in place: into the output chain's next image, each at its place there, from the image
+    // frame N composed (the chain's last released: a round robin never hands it out next). No chain of the layer's own
+    // for them (framegen5: ~0.8 GB less at a 130% output).
+    std::vector<KeptFrame::Source*> inPlace;
+    if (anyWarp)
+        for (KeptFrame::Source& s : k.sources)
+            if (s.warp && s.original.imageArrayIndex == 0)
+                inPlace.push_back(&s);
+    if (!inPlace.empty()) {
+        const XrSwapchain out = inPlace[0]->original.swapchain;
+        ID3D11Texture2D* target = nullptr;
+        bool sameChain = true;
+        for (const KeptFrame::Source* s : inPlace)
+            sameChain &= s->original.swapchain == out;
+        if (sameChain && (target = v4d3d11_framegen_acquire(out)) != nullptr) {
+            for (KeptFrame::Source* s : inPlace) {
+                const XrRect2Di& r = s->original.imageRect;
+                if (!warp_draw(device, context.Get(), *s, target, s->format, r.offset.x, r.offset.y)) {
+                    // Frame N's eye copied to its place instead: the chain's next image is what the runtime shows now.
+                    const D3D11_BOX box{static_cast<UINT>(r.offset.x), static_cast<UINT>(r.offset.y), 0,
+                                        static_cast<UINT>(r.offset.x + r.extent.width),
+                                        static_cast<UINT>(r.offset.y + r.extent.height), 1};
+                    context->CopySubresourceRegion(target, 0, static_cast<UINT>(r.offset.x),
+                                                   static_cast<UINT>(r.offset.y), 0, s->image.Get(), 0, &box);
+                    ++fg.warp.unwarped;
+                    s->inPlace = true;  // its view keeps its rect, in the same chain
+                    continue;
+                }
+                auto* proj = reinterpret_cast<XrCompositionLayerProjection*>(const_cast<XrCompositionLayerBaseHeader*>(k.layers[s->layer]));
+                XrSwapchainSubImage& sub = const_cast<XrCompositionLayerProjectionView*>(proj->views)[s->view].subImage;
+                sub.imageRect = {r.offset, {s->dstW, s->dstH}};  // the same chain, its next image
+                s->inPlace = true;
+                ++fg.warp.inPlace;
+            }
+            v4d3d11_framegen_release(out);
+        }
+    }
+    // Per format: the views side by side.
+    std::vector<int64_t> formats;
+    for (const KeptFrame::Source& s : k.sources)
+        if (!s.inPlace && std::find(formats.begin(), formats.end(), s.format) == formats.end())
+            formats.push_back(s.format);
+    for (const int64_t format : formats) {
+        uint32_t w = 0, h = 0;
+        std::vector<KeptFrame::Source*> group;
+        for (KeptFrame::Source& s : k.sources) {
+            if (s.format != format || s.inPlace)
+                continue;
+            D3D11_TEXTURE2D_DESC desc;
+            s.image->GetDesc(&desc);
+            const XrRect2Di& r = s.original.imageRect;
+            const bool fits = desc.SampleDesc.Count == 1 && r.offset.x >= 0 && r.offset.y >= 0 && r.extent.width > 0 &&
+                              r.extent.height > 0 && static_cast<UINT>(r.offset.x + r.extent.width) <= desc.Width &&
+                              static_cast<UINT>(r.offset.y + r.extent.height) <= desc.Height &&
+                              s.original.imageArrayIndex < desc.ArraySize;
+            if (!fits) {
+                ++fg.copyFallbacks;
+                continue;
+            }
+            group.push_back(&s);
+            const bool warps = anyWarp && s.warp;  // warped at its native size; else copied as it is
+            w += static_cast<uint32_t>(warps ? s.dstW : r.extent.width);
+            h = std::max(h, static_cast<uint32_t>(warps ? s.dstH : r.extent.height));
+        }
+        if (group.empty())
+            continue;
+        OwnChain* c = own_chain(session, format, w, h);
+        uint32_t index = 0;
+        if (!c || acquire_wait(c->chain, c->pending, kImageWaitNs, kImageWaitTries, index, "framegen: image wait") !=
+                      XR_SUCCESS) {
+            fg.copyFallbacks += group.size();
+            continue;
+        }
+        XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        if (index >= c->images.size()) {
+            next.ReleaseSwapchainImage(c->chain, &release);
+            fg.copyFallbacks += group.size();
+            continue;
+        }
+        int32_t x = 0;
+        for (KeptFrame::Source* s : group) {
+            D3D11_TEXTURE2D_DESC desc;
+            s->image->GetDesc(&desc);
+            const XrRect2Di& r = s->original.imageRect;
+            const D3D11_BOX box{static_cast<UINT>(r.offset.x), static_cast<UINT>(r.offset.y), 0,
+                                static_cast<UINT>(r.offset.x + r.extent.width),
+                                static_cast<UINT>(r.offset.y + r.extent.height), 1};
+            const bool warped = anyWarp && s->warp && warp_draw(device, context.Get(), *s, c->images[index], format, x, 0);
+            if (!warped) {
+                context->CopySubresourceRegion(c->images[index], 0, static_cast<UINT>(x), 0, 0, s->image.Get(),
+                                               D3D11CalcSubresource(0, s->original.imageArrayIndex, desc.MipLevels), &box);
+                if (anyWarp && s->warp)
+                    ++fg.warp.unwarped;
+            }
+            auto* proj = reinterpret_cast<XrCompositionLayerProjection*>(const_cast<XrCompositionLayerBaseHeader*>(k.layers[s->layer]));
+            XrSwapchainSubImage& sub = const_cast<XrCompositionLayerProjectionView*>(proj->views)[s->view].subImage;
+            sub.swapchain = c->chain;
+            const XrExtent2Di extent = warped ? XrExtent2Di{s->dstW, s->dstH} : r.extent;
+            sub.imageRect = {{x, 0}, extent};
+            sub.imageArrayIndex = 0;
+            x += extent.width;
+            c->idleSlots = 0;
+            ++fg.copied;
+        }
+        next.ReleaseSwapchainImage(c->chain, &release);
+    }
+    if (anyWarp) {  // this slot's counts, read back a few slots on
+        WarpPass& w = fg.warp;
+        if (!w.pending[w.next]) {
+            context->CopyResource(w.read[w.next].Get(), w.counts.Get());
+            w.readSeq[w.next] = fg.ringCount;  // this slot's ring entry (ring_add after the runtime's xrEndFrame)
+            w.pending[w.next] = true;
+            w.next = (w.next + 1) % WarpPass::kReads;
+        }
+    }
+    gpu_timing_end(fg.gpu, context.Get(), timing);
+    fg.copyNs += fg_qpc_ns() - t0;
+    ++fg.copySlots;
+}
+
+// The slot between: the kept frame copied and submitted at `displayTime`. Under fg.mutex.
+// A slot's change of frame N's image, as the ring line prints it.
+std::string changed_text(const Framegen::SlotRecord& r) {
+    if (r.sampled <= 0)
+        return "not read";
+    char t[96];
+    std::snprintf(t, sizeof(t), "%.2f%% (periphery %.2f%%, focus box %.2f%% of all counted)",
+                  100.0 * static_cast<double>(r.changedOuter + r.changedFocus) / static_cast<double>(r.sampled),
+                  100.0 * static_cast<double>(r.changedOuter) / static_cast<double>(r.sampled),
+                  100.0 * static_cast<double>(r.changedFocus) / static_cast<double>(r.sampled));
+    return t;
+}
+
+// One slot's record as a log line.
+void log_slot(const char* why, const Framegen::SlotRecord& r) {
+    const auto ms = [](int64_t ns) { return static_cast<double>(ns) / 1e6; };
+    if (r.missed) {
+        logf("framegen %s: t %lld ms: missed slot (nothing generated); frame N shown at %.2f ms, N-1 %.2f ms before it",
+             why, static_cast<long long>(r.atMs), ms(r.real), ms(r.real - r.previousReal));
+        return;
+    }
+    logf("framegen %s%s: t %lld ms: slot %.2f ms past frame N (N-1 -> N %.2f ms by display, %.2f ms by the game's frame "
+         "starts); fraction %.3f (by display %.3f); head %.2f deg, %.1f mm; eyes %d (focus's own vectors %d, UI mask %d, "
+         "colour check %d, head drawn %d); slot GPU %.2f ms; changed %s; submitted %.2f ms after its wake-up (frame N "
+         "%.2f), the runtime's next slot %.2f periods on; images: into %d from frame N's %d, sums %llu / %llu",
+         why, r.cover ? " (a late-frame cover)" : "", static_cast<long long>(r.atMs), ms(r.slot - r.real),
+         ms(r.real - r.previousReal), ms(r.gameIntervalNs),
+         r.fraction, r.displayFraction, r.turnDeg, r.moveMm, r.eyes, r.focusOwn, r.uiMask, r.colourCheck, r.headed,
+         r.slotGpuMs, changed_text(r).c_str(), r.afterWakeMs, r.realAfterWakeMs, r.nextPeriods, r.genIndex, r.frameIndex,
+         static_cast<unsigned long long>(r.genSum), static_cast<unsigned long long>(r.frameSum));
+}
+
+// Into the ring; an odd one (a fraction 0.1 off a half, by display or used; a head turn over 2 degrees) logged at once,
+// the first kOddLogged of the session.
+void ring_add(const Framegen::SlotRecord& r) {
+    fg.ring[fg.ringCount % Framegen::kRing] = r;
+    fg.ringNext = static_cast<int>((fg.ringCount + 1) % Framegen::kRing);
+    ++fg.ringCount;
+    constexpr int kOddLogged = 50;
+    const bool odd = !r.missed && !r.cover &&
+                     (std::fabs(r.fraction - 0.5f) > 0.1f || std::fabs(r.displayFraction - 0.5f) > 0.1f || r.turnDeg > 2.0f);
+    if (odd && fg.oddLogged < kOddLogged) {
+        ++fg.oddLogged;
+        log_slot("odd slot", r);
+    }
+}
+
+XrResult end_generated(XrSession session, XrTime displayTime) {
+    const float displayFraction = warp_fraction(displayTime, fg.realTime, fg.previousRealTime);
+    const int64_t gameInterval = fg.beginNs > fg.previousBeginNs && fg.previousBeginNs > 0 ? fg.beginNs - fg.previousBeginNs : 0;
+    // A late-frame cover (the pacer's): the slot past the one right after frame N's display time.
+    const int64_t period = fg.osdPeriodNs.load(std::memory_order_relaxed);
+    const int64_t slotPast = fg.realTime > 0 ? displayTime - fg.realTime : 0;
+    fg.cover = period > 0 && slotPast > period + period / 2;
+    fg.fraction = fg.cover                    ? warp_fraction_cover(slotPast, gameInterval)
+                  : warpSettings.gameFraction ? warp_fraction_game(slotPast, gameInterval)
+                                              : displayFraction;
+    frame_latency_generated(displayTime, fg.beginNs, static_cast<int64_t>(fg.fraction * static_cast<double>(gameInterval)));
+    if (fg.cover) {
+        ++fg.coverSlots;
+        fg.coverFractionSum += fg.fraction;
+        fg.coverAt = displayTime;
+    }
+    fg.current = Framegen::SlotRecord{};
+    fg.current.slot = displayTime;
+    fg.current.real = fg.realTime;
+    fg.current.previousReal = fg.previousRealTime;
+    fg.current.gameIntervalNs = gameInterval;
+    fg.current.fraction = fg.fraction;
+    fg.current.displayFraction = displayFraction;
+    fg.current.cover = fg.cover;
+    fg.warp.fractionSum += fg.fraction;
+    fg.warp.fractionMin = std::min(fg.warp.fractionMin, static_cast<double>(fg.fraction));
+    fg.warp.fractionMax = std::max(fg.warp.fractionMax, static_cast<double>(fg.fraction));
+    ++fg.warp.fractions;
+    fg.slotPoseValid = false;
+    if (warpSettings.head && warpSettings.mode == FramegenMode::Extrapolate) {
+        // The slot's predicted eye poses, in the space of the kept frame's (first) projection layer.
+        XrSpace space = XR_NULL_HANDLE;
+        for (const XrCompositionLayerBaseHeader* l : fg.kept.layers)
+            if (l && l->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION && space == XR_NULL_HANDLE)
+                space = reinterpret_cast<const XrCompositionLayerProjection*>(l)->space;
+        if (space != XR_NULL_HANDLE) {
+            XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
+            li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+            li.displayTime = displayTime;
+            li.space = space;
+            XrViewState vs{XR_TYPE_VIEW_STATE};
+            XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+            uint32_t count = 0;
+            const XrResult lr = next.LocateViews(session, &li, &vs, 2, &count, views);
+            const XrViewStateFlags need = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT;
+            if (XR_SUCCEEDED(lr) && count == 2 && (vs.viewStateFlags & need) == need) {
+                fg.slotPose[0] = views[0].pose;
+                fg.slotPose[1] = views[1].pose;
+                fg.slotPoseValid = true;
+            } else if (!fg.headLocateLogged) {
+                fg.headLocateLogged = true;
+                logf("framegen: the slot's eye poses couldn't be located (%d, %u views, flags 0x%llx): those slots go out "
+                     "with frame N's pose, the runtime reprojecting the head",
+                     lr, count, static_cast<unsigned long long>(vs.viewStateFlags));
+            }
+        }
+    }
+    for (KeptFrame::Source& s : fg.kept.sources)
+        s.headed = false;  // warp_draw says which this slot's are
+    copy_kept(session);
+    // The eyes warped to the slot's pose go out with it (the runtime's own correction then only the prediction's); the
+    // others with frame N's own (a slot before may have changed it).
+    for (const KeptFrame::Source& s : fg.kept.sources)
+        if (s.warp && s.view < 2 && s.layer < fg.kept.layers.size()) {
+            auto* proj = const_cast<XrCompositionLayerProjection*>(
+                reinterpret_cast<const XrCompositionLayerProjection*>(fg.kept.layers[s.layer]));
+            if (s.view >= proj->viewCount)
+                continue;
+            XrPosef& pose = const_cast<XrCompositionLayerProjectionView*>(proj->views)[s.view].pose;
+            if (s.headed) {
+                pose = fg.slotPose[s.view];
+            } else {
+                pose.orientation = {s.orientation[0], s.orientation[1], s.orientation[2], s.orientation[3]};
+                pose.position = {s.position[0], s.position[1], s.position[2]};
+            }
+        }
+    // A chain of the layer's own not used for kIdleSlots slots (the eyes warped in place; the menus' left behind):
+    // retired, its memory back.
+    constexpr int kIdleSlots = 900;
+    for (auto it = fg.own.begin(); it != fg.own.end();) {
+        if (it->chain && ++it->idleSlots > kIdleSlots && !it->pending.acquired) {
+            logf("framegen: swapchain %p %ux%u unused for %d slots: let go of", static_cast<void*>(it->chain), it->width,
+                 it->height, kIdleSlots);
+            fg.retired.push_back({it->chain, 8});
+            it = fg.own.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    XrFrameEndInfo info = fg.kept.info;
+    info.displayTime = displayTime;
+    const XrResult r = next.EndFrame(session, &info);
+    // Retired chains go once the runtime is surely done with them.
+    for (auto it = fg.retired.begin(); it != fg.retired.end();) {
+        if (--it->frames <= 0) {
+            next.DestroySwapchain(it->chain);
+            it = fg.retired.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    fg.current.atMs = static_cast<int64_t>(static_cast<double>(qpc_now()) * cpu.msPerTick);
+    fg.current.slotGpuMs = fg.gpu.lastMs;
+    if (const int64_t lead = fg.pacer.lead(); lead > 0)  // the wake-up: display time less the runtime's usual lead
+        fg.current.afterWakeMs = static_cast<double>(lead - (displayTime - fg_qpc_ns())) / 1e6;
+    fg.current.realAfterWakeMs = fg.realAfterWakeMs;
+    ring_add(fg.current);
+    if (XR_SUCCEEDED(r)) {
+        fg.osdGenerated.fetch_add(1, std::memory_order_relaxed);
+        const int64_t slotPeriod = displayTime - fg.realTime;  // a slot one period past its real frame (2x)
+        if (!fg.cover && fg.realTime > 0 && slotPeriod > 2'000'000 && slotPeriod < 50'000'000)  // (a cover's is two)
+            fg.osdPeriodNs.store(slotPeriod, std::memory_order_relaxed);
+        if (fg.gpu.lastMs > 0) {
+            const double was = fg.osdSlotGpuMs.load(std::memory_order_relaxed);
+            fg.osdSlotGpuMs.store(was < 0 ? fg.gpu.lastMs : 0.9 * was + 0.1 * fg.gpu.lastMs, std::memory_order_relaxed);
+        }
+    }
+    if (XR_FAILED(r))
+        logf("framegen: the runtime refused the generated frame (%d)", r);
+    else if (!fg.loggedFirst) {
+        fg.loggedFirst = true;
+        logf("framegen: first generated frame (%u layers, %zu projection views copied into the layer's own chains)",
+             info.layerCount, fg.kept.sources.size());
+    }
+    return r;
+}
+
+void log_stats() {
+    const FramegenPacer::Stats s = fg.pacer.take_stats();
+    const uint64_t slots = s.generated + s.failed;
+    const auto ms = [](int64_t ns, uint64_t n) { return n ? static_cast<double>(ns) / 1e6 / static_cast<double>(n) : 0.0; };
+    const auto msMax = [](int64_t ns) { return static_cast<double>(ns) / 1e6; };
+    const double gpuMs = fg.gpu.count ? fg.gpu.sumMs / static_cast<double>(fg.gpu.count) : 0.0;
+    logf("framegen: real %llu, generated %llu (%llu after an early wait), missed %llu, pass-through %llu, failed %llu, "
+         "joined %llu, not kept %llu; the game's frame interval %.2f ms (longest %.2f); slot between: the game held for "
+         "its wait %.2f ms, begun %.2f ms after it returned (longest %.2f), xrBeginFrame %.2f ms (longest %.2f), copy and "
+         "xrEndFrame %.2f ms (longest %.2f), then the game's wait %.2f ms; copy CPU %.3f ms, GPU %.3f ms (%llu views "
+         "copied, %llu shown from their own chain); missed slots held to their wake-up %llu (%.2f ms, longest %.2f); a "
+         "real frame's GPU %.2f ms",
+         static_cast<unsigned long long>(s.real), static_cast<unsigned long long>(s.generated),
+         static_cast<unsigned long long>(s.early), static_cast<unsigned long long>(s.missed),
+         static_cast<unsigned long long>(s.passThrough), static_cast<unsigned long long>(s.failed),
+         static_cast<unsigned long long>(s.joined), static_cast<unsigned long long>(s.unkept),
+         ms(s.intervalNs, s.intervals), msMax(s.intervalMaxNs), ms(s.firstWaitNs, slots), ms(s.lateNs, slots),
+         msMax(s.lateMaxNs), ms(s.beginNs, slots), msMax(s.beginMaxNs), ms(s.endNs, slots), msMax(s.endMaxNs),
+         ms(s.secondWaitNs, slots), ms(fg.copyNs, fg.copySlots), gpuMs, static_cast<unsigned long long>(fg.copied),
+         static_cast<unsigned long long>(fg.copyFallbacks), static_cast<unsigned long long>(s.throttled),
+         ms(s.throttledNs, s.throttled), msMax(s.throttledMaxNs),
+         fg.frameGpu.count ? fg.frameGpu.sumMs / static_cast<double>(fg.frameGpu.count) : 0.0);
+    fg.frameGpu.sumMs = 0;
+    fg.frameGpu.count = 0;
+    WarpPass& w = fg.warp;
+    if (w.warped || w.unwarped) {
+        const double sampled = static_cast<double>(w.sampled ? w.sampled : 1);
+        logf("framegen: extrapolation: %llu eyes warped (%llu in the output chain itself, %llu with the focus view's own "
+             "vectors in its box), %llu copied (no vectors of their frame); of the pixels counted (every 16th) %.1f%% moved, %.1f%% suppressed (the unwarped pixel), %.1f%% at an edge "
+             "(two surfaces, each moved with its own push), %.1f%% held by the colour check (%llu eyes checked against the "
+             "real frame before), %.1f%% the game's UI kept (%llu eyes with its mask); copy and warp GPU %.3f ms a slot",
+             static_cast<unsigned long long>(w.warped), static_cast<unsigned long long>(w.inPlace),
+             static_cast<unsigned long long>(w.focusWarped), static_cast<unsigned long long>(w.unwarped),
+             100.0 * static_cast<double>(w.moved) / sampled, 100.0 * static_cast<double>(w.suppressed) / sampled,
+             100.0 * static_cast<double>(w.edges) / sampled, 100.0 * static_cast<double>(w.held) / sampled,
+             static_cast<unsigned long long>(w.checked), 100.0 * static_cast<double>(w.uiHeld) / sampled,
+             static_cast<unsigned long long>(w.uiMasked), gpuMs);
+        if (fg.coverSlots || fg.coverThenOnTime || fg.coverThenLate)
+            logf("framegen: late-frame covers: %llu (a real frame a refresh late, its next slot generated from it too), "
+                 "pushed %.2f of a game frame on average; the real frame after them in its slot %llu, later %llu",
+                 static_cast<unsigned long long>(fg.coverSlots),
+                 fg.coverSlots ? fg.coverFractionSum / static_cast<double>(fg.coverSlots) : 0.0,
+                 static_cast<unsigned long long>(fg.coverThenOnTime), static_cast<unsigned long long>(fg.coverThenLate));
+        fg.coverSlots = fg.coverThenOnTime = fg.coverThenLate = 0;
+        fg.coverFractionSum = 0;
+        if (fg.headSlots)
+            logf("framegen: the head's motion to the slot drawn by the warp: %.2f deg of turn on average (%.2f at most), "
+                 "%.1f mm of move, %llu eyes; the slot's predicted pose submitted",
+                 fg.headTurnSum / static_cast<double>(fg.headSlots), fg.headTurnMax,
+                 fg.headMoveSum / static_cast<double>(fg.headSlots), static_cast<unsigned long long>(fg.headSlots));
+        fg.headTurnSum = fg.headMoveSum = fg.headTurnMax = 0;
+        fg.headSlots = 0;
+        if (w.fractions)
+            logf("framegen: the push's fraction of the vectors: %.3f on average (%.3f-%.3f; 0.5 at half rate, less after a "
+                 "long frame)",
+                 w.fractionSum / static_cast<double>(w.fractions), w.fractionMin, w.fractionMax);
+        // Every pixel still over a whole window of slots: standing still (the pits, a pause), or no vectors made (the
+        // framegen3 run: the eyes' slots made again every pass, their vectors zero).
+        if (w.warped && w.sampled && !w.moved)
+            log_line("framegen: the vectors are zero: no pixel moved over these slots (standing still, or the eyes' "
+                     "vectors aren't made: 'lmu dlss: vectors only' lines say how many slots were made)");
+    }
+    w.warped = w.unwarped = w.sampled = w.suppressed = w.moved = w.edges = w.held = w.checked = w.uiMasked = w.uiHeld = w.inPlace = w.focusWarped = 0;
+    w.fractionSum = 0, w.fractionMin = 1, w.fractionMax = 0;
+    w.fractions = 0;
+    fg.copyNs = 0;
+    fg.copySlots = 0;
+    fg.copied = fg.copyFallbacks = 0;
+    fg.gpu.sumMs = 0;
+    fg.gpu.count = 0;
+}
+
+// Holds the calling thread until fg_qpc_ns() reads `untilNs`: a high-resolution timer for all but the last
+// millisecond, then a spin.
+void sleep_until(int64_t untilNs) {
+    static HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    for (;;) {
+        const int64_t left = untilNs - fg_qpc_ns();
+        if (left <= 0)
+            return;
+        if (left > 1'500'000 && timer) {
+            LARGE_INTEGER due;
+            due.QuadPart = -(left - 1'000'000) / 100;  // relative, 100 ns units
+            if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
+                WaitForSingleObject(timer, 50);
+            continue;
+        }
+        YieldProcessor();
+    }
+}
+
+FramegenPacer::Runtime runtime_for(XrSession session) {
+    FramegenPacer::Runtime rt;
+    rt.wait = [session](XrFrameState& s) {
+        XrFrameWaitInfo waitInfo{XR_TYPE_FRAME_WAIT_INFO};
+        return next.WaitFrame(session, &waitInfo, &s);
+    };
+    rt.begin = [session] {
+        XrFrameBeginInfo beginInfo{XR_TYPE_FRAME_BEGIN_INFO};
+        return next.BeginFrame(session, &beginInfo);
+    };
+    rt.endGenerated = [session](XrTime displayTime) { return end_generated(session, displayTime); };
+    rt.startWait = [session] { fg.early.start(session); };
+    rt.joinWait = [](XrFrameState& s, int64_t& returnedNs) { return fg.early.join(s, returnedNs); };
+    rt.sleepUntil = sleep_until;
+    return rt;
+}
+
+// The real frame's GPU time: from the game's xrBeginFrame (begin) to past its xrEndFrame (end). On the game's thread.
+void frame_gpu_mark(bool begin) {
+    ID3D11Device* device = session_device();
+    if (!device)
+        return;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+    device->GetImmediateContext(&context);
+    GpuTiming& g = fg.frameGpu;
+    if (begin) {
+        if (g.open < 0)
+            g.open = gpu_timing_start(g, device, context.Get());
+    } else if (g.open >= 0) {
+        gpu_timing_end(g, context.Get(), g.open);
+        g.open = -1;
+    }
+}
+
+constexpr int kMissesLogged = 20;
+
+void log_miss(const FramegenPacer::Waited& w) {
+    // A gap of many periods is a load or a pause, not a missed slot on track: not one of the lines kept for those
+    // (framegen5: all twenty went to the session's load).
+    if (fg.missesLogged >= kMissesLogged || w.periodsAhead > 4.5)
+        return;
+    ++fg.missesLogged;
+    const auto ms = [](int64_t ns) { return static_cast<double>(ns) / 1e6; };
+    char wake[96];
+    if (w.wakeKnown)
+        std::snprintf(wake, sizeof(wake), "%.2f ms %s its wake-up", ms(w.returnedBeforeWakeNs < 0 ? -w.returnedBeforeWakeNs
+                                                                                               : w.returnedBeforeWakeNs),
+                      w.returnedBeforeWakeNs < 0 ? "after" : "before");
+    else
+        std::snprintf(wake, sizeof(wake), "its wake-up not known yet");
+    logf("framegen: missed slot %d of %d logged: the runtime's state %.2f periods past the kept frame's; its wait %s "
+         "(started %.2f ms after the game's last wait returned, held %.2f ms) came back %s; the game held %.2f ms to "
+         "it; the last real frame's GPU %.2f ms",
+         fg.missesLogged, kMissesLogged, w.periodsAhead, w.early ? "early, on the worker" : "inline",
+         ms(w.startAfterGameNs), ms(w.blockedNs), wake, ms(w.throttledNs), fg.frameGpu.lastMs);
+}
+
+// Every kept frame forgotten. Under fg.mutex.
+void forget_kept() {
+    fg.pacer.drop();
+    fg.kept = KeptFrame{};
+    fg.candidate = KeptFrame{};
+    fg.candidateReady = false;
+}
+
+}  // namespace
+
+bool framegen_keep(const XrFrameEndInfo* submitted) {
+    if (!experiment.framegen)
+        return false;
+    std::lock_guard guard(fg.mutex);
+    fg.candidateReady = deep_copy(submitted, fg.candidate);
+    return fg.candidateReady;
+}
+
+void framegen_real_ended(XrResult result, XrTime displayTime, bool kept) {
+    if (!experiment.framegen)
+        return;
+    std::lock_guard guard(fg.mutex);
+    fg.endThread = GetCurrentThreadId();
+    kept = kept && fg.candidateReady && XR_SUCCEEDED(result);
+    if (kept) {
+        std::swap(fg.kept, fg.candidate);
+        fg.candidate = KeptFrame{};
+    }
+    fg.candidateReady = false;
+    frame_gpu_mark(false);
+    if (XR_SUCCEEDED(result))
+        fg.osdReal.fetch_add(1, std::memory_order_relaxed);
+    {  // Automatic 2x: this real frame's interval, work and GPU time
+        const int64_t now = fg_qpc_ns();
+        if (warpSettings.automatic && XR_SUCCEEDED(result) && fg.lastRealEndNs > 0) {
+            // The game's needs: CPU, its interval less the time it was held in xrWaitFrame (at 2x the pacing's holds);
+            // GPU, the GPU's busy share of the interval (every process: a full GPU is full whoever fills it) less frame
+            // generation's own slot (it goes away at the full rate). framegen18 took the GPU from the real frame's
+            // xrBeginFrame to its xrEndFrame and the CPU from the wait's return: 2-3 ms, far under the game's 11-22 ms.
+            const int64_t interval = now - fg.lastRealEndNs;
+            const int64_t cpuNeed = std::max<int64_t>(0, interval - fg.gameWaitHoldNs);
+            int64_t gpu = 0;
+            if (const GpuLoad load = gpu_load_latest(); load.valid) {
+                const double slotMs = fg.armed && fg.gpu.lastMs > 0 ? fg.gpu.lastMs : 0.0;
+                gpu = std::max<int64_t>(0, static_cast<int64_t>(load.busy / 100.0 * static_cast<double>(interval) - slotMs * 1e6));
+            }
+            const FramegenAutomatic::Switch s = fg.automatic.frame(now, fg.runtimePeriodNs, interval, cpuNeed, gpu);
+            if (s.happened)
+                logf("framegen: Automatic: %s (%s; the game's need at the 90th percentile %.2f ms: CPU %.2f, GPU %.2f; the "
+                     "delivered rate %.0f%% of the refresh; a refresh %.2f ms; 2x below %d%% (%.0f fps), headroom %d%%)",
+                     s.to == FramegenAutomatic::Mode::Full ? "the full rate, nothing generated" : "2x", s.why, s.needP90Ms,
+                     s.cpuP90Ms, s.gpuP90Ms, 100.0 * s.deliveredShare, s.periodMs, warpSettings.autoBelowPercent,
+                     s.periodMs > 0 ? warpSettings.autoBelowPercent * 10.0 / s.periodMs : 0.0,
+                     warpSettings.autoHeadroomPercent);
+        }
+        if (XR_SUCCEEDED(result))
+            fg.lastRealEndNs = now;
+        if (warpSettings.automatic && now - fg.autoLogNs >= 15'000'000'000) {  // its line every 15 s, in either state
+            if (fg.autoLogNs > 0) {
+                const FramegenAutomatic::Time at = fg.automatic.take_time();
+                logf("framegen: Automatic: %.1f s at 2x, %.1f s at the full rate, %d switches over the last %.0f s; now %s",
+                     at.twoXSeconds, at.fullSeconds, at.switches, static_cast<double>(now - fg.autoLogNs) / 1e9,
+                     fg.automatic.mode() == FramegenAutomatic::Mode::Full ? "the full rate" : "2x");
+            }
+            fg.autoLogNs = now;
+        }
+    }
+    if (const int64_t lead = fg.pacer.lead(); lead > 0 && XR_SUCCEEDED(result))
+        fg.realAfterWakeMs = static_cast<double>(lead - (displayTime - fg_qpc_ns())) / 1e6;
+    if (XR_SUCCEEDED(result) && fg.coverAt > 0) {  // the real frame after a cover: in the slot right after it, or later
+        const int64_t period = fg.osdPeriodNs.load(std::memory_order_relaxed);
+        if (period > 0 && displayTime - fg.coverAt <= period + period / 2)
+            ++fg.coverThenOnTime;
+        else
+            ++fg.coverThenLate;
+        fg.coverAt = 0;
+    }
+    if (XR_SUCCEEDED(result) && displayTime > fg.realTime) {  // the vectors' span: this frame's and the one before
+        fg.previousRealTime = fg.realTime;
+        fg.realTime = displayTime;
+    }
+    fg.pacer.real_ended(result, displayTime, kept);
+}
+
+void framegen_game_waited(int64_t predictedDisplayPeriod, double waitMs) {
+    if (!experiment.framegen)
+        return;
+    fg.gameWaitReturnNs = fg_qpc_ns();
+    fg.gameWaitHoldNs = static_cast<int64_t>(waitMs * 1e6);
+    if (predictedDisplayPeriod > 0)
+        fg.runtimePeriodNs = predictedDisplayPeriod;
+}
+
+void framegen_live_automatic(bool automatic, int belowPercent, int headroomPercent) {
+    std::lock_guard guard(fg.mutex);
+    if (warpSettings.automatic == automatic && warpSettings.autoBelowPercent == belowPercent &&
+        warpSettings.autoHeadroomPercent == headroomPercent)
+        return;
+    warpSettings.automatic = automatic;
+    warpSettings.autoBelowPercent = belowPercent;
+    warpSettings.autoHeadroomPercent = headroomPercent;
+    fg.automatic.belowShare = belowPercent / 100.0;
+    fg.automatic.headroomShare = headroomPercent / 100.0;
+    logf("live: frame generation %s%s", automatic ? "Automatic" : "Fixed 2x",
+         automatic ? (", 2x below " + std::to_string(belowPercent) + "% of the refresh, the full rate again with " +
+                      std::to_string(headroomPercent) + "% headroom").c_str()
+                   : "");
+}
+
+int framegen_auto_below_percent() { return warpSettings.autoBelowPercent; }
+
+double framegen_refresh_hz() {
+    const int64_t period = fg.runtimePeriodNs;
+    return period > 0 ? 1e9 / static_cast<double>(period) : 0.0;
+}
+
+int framegen_osd_mode() {
+    if (!experiment.framegen || !warpSettings.automatic)
+        return 0;
+    return fg.automatic.mode() == FramegenAutomatic::Mode::Full ? 2 : 1;
+}
+
+// ---- adaptive fill's spike (framegen_presenter.h) ----
+
+// The game's frame as it would have gone to the runtime, deep-copied (its layers and their views): what a slot ends.
+struct PresentedFrame {
+    XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
+    std::vector<std::unique_ptr<std::byte[]>> storage;
+    std::vector<std::vector<XrCompositionLayerProjectionView>> views;
+    std::vector<const XrCompositionLayerBaseHeader*> layers;
+};
+
+bool presented_copy(const XrFrameEndInfo* info, PresentedFrame& p) {
+    p.info = *info;
+    p.info.next = nullptr;
+    p.views.reserve(info->layerCount);
+    for (uint32_t i = 0; i < info->layerCount; ++i) {
+        const XrCompositionLayerBaseHeader* layer = info->layers[i];
+        const size_t size = layer ? layer_size(layer->type) : 0;
+        if (!size)
+            continue;  // a layer type not copied: left out of the slots (logged once)
+        auto bytes = std::make_unique<std::byte[]>(size);
+        std::memcpy(bytes.get(), layer, size);
+        auto* copy = reinterpret_cast<XrCompositionLayerBaseHeader*>(bytes.get());
+        copy->next = nullptr;
+        if (layer->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
+            auto* proj = reinterpret_cast<XrCompositionLayerProjection*>(copy);
+            auto& views = p.views.emplace_back(proj->views, proj->views + proj->viewCount);
+            for (auto& v : views)
+                v.next = nullptr;
+            proj->views = views.data();
+        }
+        p.layers.push_back(copy);
+        p.storage.push_back(std::move(bytes));
+    }
+    p.info.layers = p.layers.data();
+    p.info.layerCount = static_cast<uint32_t>(p.layers.size());
+    return p.info.layerCount == info->layerCount;
+}
+
+FramegenPresenter presenter{fg_qpc_ns};
+XrSession presenterSession = XR_NULL_HANDLE;
+int64_t presenterLogNs = 0;
+bool presenterCopyLogged = false;
+int presenterThreadChanges = 0;  // the game's xrEndFrame seen on another thread than before (logged, the first few)
+// framegen_presenter_lock: the device's lock and the context whose state is put back (null: no lock).
+Microsoft::WRL::ComPtr<ID3D11Multithread> presenterMt;
+Microsoft::WRL::ComPtr<ID3D11DeviceContext> presenterContext;
+
+// The runtime's xrBeginFrame or xrEndFrame from the presenter's thread (framegen_presenter_lock): inside the device's
+// lock, so none of the game's calls lands between the runtime's on its immediate context, with the context's state read
+// before and put back after (the runtime's and API layers' binds never reach the game's draws). The state guard's own
+// calls aren't counted as the runtime's (hook_threads::Ours).
+template <class Call>
+XrResult presenter_locked(Call&& call) {
+    if (!presenterMt)
+        return call();
+    presenterMt->Enter();
+    XrResult r;
+    {
+        std::optional<StateGuard> guard;
+        {
+            const hook_threads::Ours ours;
+            guard.emplace(presenterContext.Get());
+        }
+        r = call();
+        const hook_threads::Ours ours;
+        guard.reset();
+    }
+    presenterMt->Leave();
+    return r;
+}
+
+void presenter_log(bool force) {
+    const int64_t now = fg_qpc_ns();
+    if (!force && now - presenterLogNs < 15'000'000'000)
+        return;
+    const double seconds = presenterLogNs ? static_cast<double>(now - presenterLogNs) / 1e9 : 0.0;
+    presenterLogNs = now;
+    const FramegenPresenter::Stats s = presenter.take_stats();
+    const auto avg = [](int64_t ns, uint64_t n) { return n ? static_cast<double>(ns) / 1e6 / static_cast<double>(n) : 0.0; };
+    logf("framegen presenter: over %.1f s: %llu slots ended (%llu with a new game frame, %llu fills: the frame before "
+         "again, %llu empty), %llu slots the runtime skipped; the game: %llu frames (%llu replaced before a slot took "
+         "them), held %.2f ms a frame in its xrWaitFrame; the runtime's xrBeginFrame %.3f ms (longest %.2f), xrEndFrame "
+         "%.3f ms (longest %.2f) from the presenter's thread; a game frame handed over -> its slot's xrEndFrame %.2f ms "
+         "(longest %.2f); %llu frames handed over after their slot's wait had returned (%.2f ms on average after it); "
+         "errors: wait %llu, begin %llu, end %llu (last %d)",
+         seconds, static_cast<unsigned long long>(s.slots), static_cast<unsigned long long>(s.real),
+         static_cast<unsigned long long>(s.fills), static_cast<unsigned long long>(s.empty),
+         static_cast<unsigned long long>(s.skipped), static_cast<unsigned long long>(s.gameFrames),
+         static_cast<unsigned long long>(s.gameFramesLost), avg(s.gameWaitNs, s.gameFrames), avg(s.beginNs, s.slots),
+         static_cast<double>(s.beginMaxNs) / 1e6, avg(s.endNs, s.slots), static_cast<double>(s.endMaxNs) / 1e6,
+         avg(s.readyToEndNs, s.real), static_cast<double>(s.readyToEndMaxNs) / 1e6,
+         static_cast<unsigned long long>(s.lateReady), avg(s.lateReadyNs, s.lateReady),
+         static_cast<unsigned long long>(s.waitErrors), static_cast<unsigned long long>(s.beginErrors),
+         static_cast<unsigned long long>(s.endErrors), s.lastError);
+    // The D3D11 hooks' calls from threads other than the game's (engine/hook_threads.h): passed through untracked.
+    std::string methods;
+    uint64_t fromPresenter = 0, fromOthers = 0;
+    hook_threads::take(methods, fromPresenter, fromOthers);
+    logf("framegen presenter: the D3D11 hooks passed through %llu calls from the presenter's thread (the runtime and the "
+         "API layers below ours) and %llu from other threads%s (method presenter/other: %s); the game's thread %lu",
+         static_cast<unsigned long long>(fromPresenter), static_cast<unsigned long long>(fromOthers),
+         fromOthers ? (" (the first: thread " + std::to_string(hook_threads::state.firstOther.load()) + ")").c_str() : "",
+         methods.empty() ? "none" : methods.c_str(), static_cast<unsigned long>(hook_threads::state.game.load()));
+}
+
+// The device's immediate context made safe to share with the runtime's xrEndFrame on the presenter's thread.
+void presenter_protect_device() {
+    ID3D11Device* device = session_device();
+    if (!device)
+        return;
+    Microsoft::WRL::ComPtr<ID3D11Multithread> mt;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+    device->GetImmediateContext(&context);
+    if (!context || FAILED(context.As(&mt))) {
+        log_line("framegen presenter: the D3D11 device has no ID3D11Multithread: its immediate context left as it is");
+        return;
+    }
+    const BOOL was = mt->GetMultithreadProtected();
+    mt->SetMultithreadProtected(TRUE);
+    logf("framegen presenter: the D3D11 immediate context made thread-safe (ID3D11Multithread; it was %s)",
+         was ? "already" : "not");
+    if (experiment.framegenPresenterLock) {
+        presenterMt = mt;
+        presenterContext = context;
+    }
+}
+
+bool framegen_presenter_wait(XrSession session, XrFrameState* state, XrResult& result) {
+    if (!experiment.framegenPresenter || !state)
+        return false;
+    if (!presenter.running()) {
+        presenter_protect_device();
+        presenterSession = session;
+        // The hooks' gate (engine/hook_threads.h): this thread's calls (the game's xrWaitFrame: its frame thread) tracked,
+        // every other thread's passed through while the presenter runs. Moved to the game's xrEndFrame thread if it
+        // differs (framegen_presenter_end).
+        hook_threads::open(GetCurrentThreadId());
+        FramegenPresenter::Runtime rt;
+        rt.started = [] { hook_threads::set_presenter(GetCurrentThreadId()); };
+        rt.wait = [session](XrFrameState& s) {
+            XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO};
+            return next.WaitFrame(session, &wi, &s);
+        };
+        rt.begin = [session] {
+            XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};
+            return presenter_locked([&] { return next.BeginFrame(session, &bi); });
+        };
+        rt.end = [session](const std::shared_ptr<void>& frame, XrTime displayTime) {
+            if (!frame) {
+                XrFrameEndInfo e{XR_TYPE_FRAME_END_INFO};
+                e.displayTime = displayTime;
+                e.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+                return presenter_locked([&] { return next.EndFrame(session, &e); });
+            }
+            const auto* p = static_cast<const PresentedFrame*>(frame.get());
+            XrFrameEndInfo e = p->info;
+            e.displayTime = displayTime;
+            return presenter_locked([&] { return next.EndFrame(session, &e); });
+        };
+        presenter.start(std::move(rt));
+        presenterLogNs = fg_qpc_ns();
+        logf("framegen presenter: started (the runtime's frame loop on the layer's thread; the game's frame thread %lu, "
+             "%s)",
+             GetCurrentThreadId(),
+             presenterMt ? "its xrBeginFrame and xrEndFrame inside the D3D11 device's lock"
+                         : "without the D3D11 device's lock");
+    }
+    for (int tries = 0; tries < 10; ++tries)
+        if (presenter.game_wait(*state)) {
+            result = XR_SUCCESS;
+            return true;
+        }
+    log_line("framegen presenter: no slot for 2 s: the game's xrWaitFrame returns its last state");
+    result = XR_SUCCESS;
+    return true;
+}
+
+bool framegen_presenter_begin() { return experiment.framegenPresenter && presenter.running(); }
+
+bool framegen_presenter_end(XrSession session, const XrFrameEndInfo* info, XrResult& result) {
+    if (!experiment.framegenPresenter || !presenter.running() || session != presenterSession || !info)
+        return false;
+    if (const uint32_t me = GetCurrentThreadId(); me != hook_threads::state.game.load()) {
+        if (presenterThreadChanges++ < 5)
+            logf("framegen presenter: the game's xrEndFrame on thread %lu (its frame thread was %lu): the hooks track "
+                 "that thread now", static_cast<unsigned long>(me),
+                 static_cast<unsigned long>(hook_threads::state.game.load()));
+        hook_threads::open(me);
+    }
+    auto frame = std::make_shared<PresentedFrame>();
+    if (!presented_copy(info, *frame) && !presenterCopyLogged) {
+        presenterCopyLogged = true;
+        log_line("framegen presenter: a layer type it doesn't copy left out of the slots");
+    }
+    presenter.game_end(std::move(frame));
+    presenter_log(false);
+    result = XR_SUCCESS;
+    return true;
+}
+
+void framegen_presenter_stop() {
+    if (!presenter.running())
+        return;
+    presenter.stop();
+    hook_threads::close();  // after the presenter's last runtime call: every thread tracked as before
+    hook_threads::set_presenter(0);
+    presenter_log(true);
+    presenterMt.Reset();
+    presenterContext.Reset();
+    presenterSession = XR_NULL_HANDLE;
+    log_line("framegen presenter: stopped");
+}
+
+bool framegen_dump() {
+    if (!experiment.framegen)
+        return false;
+    std::lock_guard guard(fg.mutex);
+    const int n = static_cast<int>(std::min<uint64_t>(fg.ringCount, Framegen::kRing));
+    logf("framegen: the frame capture hotkey: the last %d slots between, oldest first (fraction from %s)", n,
+         warpSettings.gameFraction ? "the game's frame starts" : "the display times");
+    const uint64_t first = fg.ringCount - static_cast<uint64_t>(n);
+    for (uint64_t q = first; q < fg.ringCount; ++q)
+        log_slot("ring", fg.ring[q % Framegen::kRing]);
+    {
+        int skippedAfter = 0, late = 0;
+        for (uint64_t q = first; q < fg.ringCount; ++q) {
+            const Framegen::SlotRecord& r = fg.ring[q % Framegen::kRing];
+            skippedAfter += !r.missed && r.nextPeriods > 1.5 ? 1 : 0;
+            late += !r.missed && r.afterWakeMs > 10.0 ? 1 : 0;
+        }
+        logf("framegen: the ring's end (the hotkey pressed): %d slots with a refresh skipped right after them, %d "
+             "submitted over 10 ms after their wake-up", skippedAfter, late);
+    }
+    // The slot that changed frame N's image most (of those read, within the images' window), and its neighbours' images.
+    WarpPass& w = fg.warp;
+    if (!warpSettings.capture || !w.snaps || !w.snapSlots)
+        return true;
+    const uint64_t imagesFrom = fg.ringCount > w.snapSlots ? fg.ringCount - w.snapSlots : 0;
+    uint64_t worst = UINT64_MAX;
+    double worstShare = -1;
+    for (uint64_t q = std::max(first, imagesFrom); q < fg.ringCount; ++q) {
+        const Framegen::SlotRecord& r = fg.ring[q % Framegen::kRing];
+        if (r.missed || r.sampled <= 0)
+            continue;
+        const double share = static_cast<double>(r.changedOuter + r.changedFocus) / static_cast<double>(r.sampled);
+        if (share > worstShare) {
+            worstShare = share;
+            worst = q;
+        }
+    }
+    ID3D11Device* device = session_device();
+    if (worst == UINT64_MAX || !device) {
+        log_line("framegen: the glitch capture: no slot with its numbers read in the images' window");
+        return true;
+    }
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+    device->GetImmediateContext(&context);
+    const context_hooks::Bypass ours;
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    wchar_t stamp[32];
+    std::swprintf(stamp, 32, L"%02u%02u%02u", t.wHour, t.wMinute, t.wSecond);
+    int written = 0;
+    // The worst slot's generated eyes and frame N, the slots either side's generated, the next slot's frame N (N+1).
+    for (int k = -2; k <= 2; ++k) {
+        const int64_t q = static_cast<int64_t>(worst) + k;
+        if (q < static_cast<int64_t>(imagesFrom) || q >= static_cast<int64_t>(fg.ringCount))
+            continue;
+        const unsigned base = static_cast<unsigned>(q % w.snapSlots) * 2;
+        const auto file = [&](const wchar_t* what) {
+            wchar_t n[96];
+            std::swprintf(n, 96, L"framegen-%s-slot%+d-%s.png", stamp, k, what);
+            return std::wstring(n);
+        };
+        written += snap_write(device, context.Get(), base + 0, file(L"generated")) ? 1 : 0;
+        written += snap_write(device, context.Get(), base + 1, file(L"frameN")) ? 1 : 0;
+    }
+    log_slot("worst", fg.ring[worst % Framegen::kRing]);
+    logf("framegen: the glitch capture: %d images around the slot that changed frame N most (%.2f%% of counted pixels; "
+         "slot+0), in the logs folder's captures as framegen-%ls-slot*.png (-2..+2: the generated eyes and that slot's frame "
+         "N, both eyes side by side, a sixteenth of their size)",
+         written, 100.0 * worstShare, stamp);
+    return true;
+}
+
+bool framegen_osd(double& realFps, double& totalFps, double& slotGpuMs, double& refreshMs) {
+    static uint64_t lastReal = 0, lastGenerated = 0;
+    static int64_t lastAt = 0;
+    const int64_t now = qpc_now();
+    const uint64_t real = fg.osdReal.load(std::memory_order_relaxed);
+    const uint64_t generated = fg.osdGenerated.load(std::memory_order_relaxed);
+    const double seconds = lastAt ? static_cast<double>(now - lastAt) * cpu.msPerTick / 1000.0 : 0.0;
+    const uint64_t realCount = real - lastReal, generatedCount = generated - lastGenerated;
+    lastReal = real, lastGenerated = generated, lastAt = now;
+    realFps = totalFps = 0;
+    slotGpuMs = fg.osdSlotGpuMs.load(std::memory_order_relaxed);
+    const int64_t period = fg.osdPeriodNs.load(std::memory_order_relaxed);
+    refreshMs = period > 0 ? static_cast<double>(period) / 1e6 : 0.0;
+    if (!experiment.framegen || seconds <= 0.05 || seconds > 10 || generatedCount == 0)
+        return false;
+    realFps = static_cast<double>(realCount) / seconds;
+    totalFps = static_cast<double>(realCount + generatedCount) / seconds;
+    return true;
+}
+
+bool framegen_wait(XrSession session, const XrFrameWaitInfo* info, XrFrameState* state, bool vectorXr,
+                   XrResult& result, double& waitMs) {
+    if (!experiment.framegen || !state)
+        return false;
+    FramegenGuards g;
+    g.wanted = true;
+    g.cpuSettings = experiment.cpuSettings;
+    g.lmu = lmu_game();
+    g.composited = experiment.views4 && experiment.views4ComposeD3D11 && game->qvfr_separate_views();
+    g.nativeQuad = nativeQuad.active;
+    g.turbo = experiment.turbo.load(std::memory_order_relaxed);
+    g.frameGeneration = frame_generation_set();
+    g.vectorXr = vectorXr;
+    g.chained = (info && info->next) || state->next;
+    const DWORD endThread = fg.endThread.load();
+    g.otherThread = endThread && endThread != GetCurrentThreadId();
+    g.automaticIdle = framegen_automatic_idle();
+    std::lock_guard guard(fg.mutex);
+    g.failed = fg.pacer.gave_up();
+    const FramegenBlock b = framegen_block(g);
+    if (b != fg.shown) {
+        log_line(framegen_log_line(b));
+        fg.shown = b;
+    }
+    fg.armed = b == FramegenBlock::None;
+    // Disarmed with an early wait pending: its state is the game's (the runtime has a wait not yet begun).
+    if (!fg.armed && !fg.pacer.pending()) {
+        if (fg.pacer.kept())
+            forget_kept();
+        return false;
+    }
+    const FramegenPacer::Runtime rt = runtime_for(session);
+    const int64_t t0 = qpc_now();
+    FramegenPacer::Waited w;
+    result = fg.pacer.wait(fg.armed, rt, *state, w);
+    waitMs = (qpc_now() - t0) * cpu.msPerTick;
+    // Frame latency: every frame the game renders for the runtime's display time it got (2x's real frames too: the
+    // generated slot's wait hands the game the runtime's next state), recorded at its xrBeginFrame.
+    if (XR_SUCCEEDED(result) && state->shouldRender && w.kind != FramegenPacer::Kind::PassThrough)
+        frame_latency_waited(state->predictedDisplayTime, fg.armed);
+    if (w.kind == FramegenPacer::Kind::Generated && fg.ringCount > 0 && w.generatedTime > 0 && state->predictedDisplayPeriod > 0) {
+        // The runtime's next slot after the generated one (the game's): one period on, or a refresh skipped after it.
+        Framegen::SlotRecord& r = fg.ring[(fg.ringCount - 1) % Framegen::kRing];
+        if (r.slot == w.generatedTime)
+            r.nextPeriods = static_cast<double>(state->predictedDisplayTime - w.generatedTime) /
+                            static_cast<double>(state->predictedDisplayPeriod);
+    }
+    if (w.kind != FramegenPacer::Kind::Real)
+        fg.kept = KeptFrame{};  // shown (or skipped): the textures it holds let go
+    if (w.kind == FramegenPacer::Kind::Missed) {
+        log_miss(w);
+        Framegen::SlotRecord m;
+        m.missed = true;
+        m.atMs = static_cast<int64_t>(static_cast<double>(qpc_now()) * cpu.msPerTick);
+        m.real = fg.realTime;
+        m.previousReal = fg.previousRealTime;
+        ring_add(m);
+    }
+    const FramegenPacer::Stats& s = fg.pacer.stats();
+    if (s.real + s.generated + s.missed + s.passThrough >= 900)
+        log_stats();
+    return true;
+}
+
+void framegen_began(XrSession session) {
+    if (!experiment.framegen)
+        return;
+    std::lock_guard guard(fg.mutex);
+    if (fg.armed || framegen_automatic_idle())  // (Automatic at the full rate: the real frame's GPU time, its need)
+        frame_gpu_mark(true);
+    fg.previousBeginNs = fg.beginNs;  // the game's frame starts: its simulation's step (gameFraction)
+    fg.beginNs = fg_qpc_ns();
+    fg.pacer.began(fg.armed, runtime_for(session));
+}
+
+void framegen_session_ended(XrSession session) {
+    frame_latency_end();
+    std::lock_guard guard(fg.mutex);
+    if (fg.pacer.drain(runtime_for(session)))
+        log_line("framegen: an early wait joined at xrEndSession");
+    forget_kept();
+}
+
+void framegen_session_destroyed() {
+    std::lock_guard guard(fg.mutex);
+    if (fg.pacer.pending())
+        fg.pacer.drain(runtime_for(XR_NULL_HANDLE));  // only joins the worker's wait
+    fg.early.stop();
+    const FramegenPacer::Stats& s = fg.pacer.stats();
+    if (s.real + s.generated + s.missed + s.passThrough > 0)
+        log_stats();
+    forget_kept();
+    fg.pacer.reset();
+    for (OwnChain& c : fg.own)
+        if (c.chain)
+            next.DestroySwapchain(c.chain);
+    fg.own.clear();
+    for (Retired& r : fg.retired)
+        next.DestroySwapchain(r.chain);
+    fg.retired.clear();
+    fg.gpu = GpuTiming{};
+    fg.frameGpu = GpuTiming{};
+    fg.warp = WarpPass{};
+    fg.missesLogged = 0;
+    fg.endThread = 0;
+    fg.realTime = fg.previousRealTime = 0;
+    fg.armed = false;
+    fg.loggedFirst = false;
+}
+
+namespace {
+
+// Drops a kept frame (and a candidate) that `match` says shows a handle about to go.
+template <class Match>
+void drop_matching(Match match) {
+    std::lock_guard guard(fg.mutex);
+    if (match(fg.kept)) {
+        fg.kept = KeptFrame{};
+        fg.pacer.drop();
+    }
+    if (match(fg.candidate)) {
+        fg.candidate = KeptFrame{};
+        fg.candidateReady = false;
+    }
+}
+
+}  // namespace
+
+void framegen_swapchain_destroyed(XrSwapchain chain) {
+    drop_matching([chain](const KeptFrame& k) { return std::find(k.chains.begin(), k.chains.end(), chain) != k.chains.end(); });
+}
+
+void framegen_space_destroyed(XrSpace space) {
+    drop_matching([space](const KeptFrame& k) { return std::find(k.spaces.begin(), k.spaces.end(), space) != k.spaces.end(); });
+}
+
+void framegen_configure(const wchar_t* ini) {
+    FramegenWarpSettings w;
+    wchar_t mode[32] = {};
+    GetPrivateProfileStringW(L"experiment", L"framegen_mode", L"extrapolate", mode, 32, ini);
+    w.mode = _wcsicmp(mode, L"copy") == 0 ? FramegenMode::Copy : FramegenMode::Extrapolate;
+    w.motionLimitPercent =
+        std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_motion_limit", 10, ini)), 1, 50);
+    w.suppression = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_suppression", 90, ini)), 0, 100);
+    w.debug = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_debug", 0, ini)), 0, 2);
+    // framegen_head=1: the head's motion to the slot drawn by the warp (FramegenWarpSettings::head); 0, the default:
+    // frame N's pose submitted, the runtime reprojects the head.
+    w.head = GetPrivateProfileIntW(L"experiment", L"framegen_head", 0, ini) != 0;
+    // framegen_fraction=display: the push's fraction from the display times (framegen8-12), else the game's frame starts.
+    wchar_t fraction[32] = {};
+    GetPrivateProfileStringW(L"experiment", L"framegen_fraction", L"game", fraction, 32, ini);
+    w.gameFraction = _wcsicmp(fraction, L"display") != 0;
+    // framegen_capture=1: the glitch capture (images of the last ~4 s, written on the frame capture hotkey).
+    w.capture = GetPrivateProfileIntW(L"experiment", L"framegen_capture", 0, ini) != 0;
+    // framegen_cover=0: a refresh-late real frame's next slot left to the game (before framegen14).
+    w.cover = GetPrivateProfileIntW(L"experiment", L"framegen_cover", 1, ini) != 0;
+    // framegen_automatic=1: Automatic 2x (FramegenAutomatic); 0 Fixed 2x.
+    w.automatic = GetPrivateProfileIntW(L"experiment", L"framegen_automatic", 0, ini) != 0;
+    w.autoBelowPercent = ini_int(ini, kFramegenAutoBelow);
+    w.autoHeadroomPercent = ini_int(ini, kFramegenAutoHeadroom);
+    w.autoCycleSeconds =
+        std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_auto_cycle_s", 0, ini)), 0, 600);
+    std::lock_guard guard(fg.mutex);
+    warpSettings = w;
+    fg.automatic.belowShare = w.autoBelowPercent / 100.0;
+    fg.automatic.headroomShare = w.autoHeadroomPercent / 100.0;
+    fg.automatic.cycleNs = static_cast<int64_t>(w.autoCycleSeconds) * 1'000'000'000;
+    fg.pacer.cover = w.cover && w.mode == FramegenMode::Extrapolate;
+    logf("experiment: framegen %s 2x, %s (motion limit %d%% of the view's width, suppression %d, debug %d, the head's "
+         "motion to the slot %s, the push's fraction %s, late-frame cover %s)%s",
+         w.automatic ? "Automatic" : "Fixed",
+         w.mode == FramegenMode::Copy ? "the slot between a copy of the last frame"
+                                      : "the slot between extrapolated half a game frame on",
+         w.motionLimitPercent, w.suppression, w.debug,
+         w.head ? "drawn by the warp, the slot's predicted pose submitted" : "left to the runtime (frame N's pose)",
+         w.gameFraction ? "from the game's frame starts (0.35-0.65)" : "from the display times (0.2-1)",
+         w.cover ? "on" : "off",
+         w.automatic ? (w.autoCycleSeconds ? " (Automatic: a test cycle, the two states in turn)"
+                                           : " (Automatic: the full rate while the game holds it)")
+                     : "");
+    if (w.automatic)
+        logf("framegen: Automatic: 2x below %d%% of the refresh, the full rate again with %d%% headroom", w.autoBelowPercent,
+             w.autoHeadroomPercent);
+}
+
+}  // namespace simqvfr::layer

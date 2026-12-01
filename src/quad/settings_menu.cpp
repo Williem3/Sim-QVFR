@@ -133,6 +133,10 @@ constexpr Spec kSpecs[] = {
     {MenuItem::FgPeriphery, I18N(L"Periphery FG scale"), 25, 100, 25},
     {MenuItem::FgRelease, I18N(L"Release game"), 0, 2, 1},
     {MenuItem::FgBorder, I18N(L"Show the center region"), 0, 1, 1},
+    {MenuItem::OwnFgAutomatic, I18N(L"Mode"), 0, 1, 1},
+    {MenuItem::OwnFgBelow, I18N(L"Use 2x below"), kFramegenAutoBelow.min, kFramegenAutoBelow.max, kFramegenAutoBelow.step},
+    {MenuItem::OwnFgHeadroom, I18N(L"Headroom before full rate"), kFramegenAutoHeadroom.min, kFramegenAutoHeadroom.max,
+     kFramegenAutoHeadroom.step},
     // The View & helmet section's crop: shares of each eye's view removed at each side (fov_crop.h's kCropMax).
     spec_of(MenuItem::Crop, I18N(L"Crop the view"), kCropEnabled),
     spec_of(MenuItem::CropTop, I18N(L"Top"), kCropTop),
@@ -185,6 +189,7 @@ constexpr Spec kSpecs[] = {
     {MenuItem::HeadNr, L"DLSS-NR", 0, 0, 0},
     {MenuItem::HeadCheeky, I18N(L"Foveated DLSS"), 0, 0, 0},
     {MenuItem::HeadFg, I18N(L"Frame generation"), 0, 0, 0},
+    {MenuItem::HeadOwnFg, I18N(L"Frame generation"), 0, 0, 0},
     {MenuItem::HeadMenu, I18N(L"Headset menu"), 0, 0, 0},
     {MenuItem::HeadOverlay, I18N(L"Performance overlay"), 0, 0, 0},
     {MenuItem::HeadClock, I18N(L"Clock"), 0, 0, 0},
@@ -264,6 +269,8 @@ int* value_of(MenuValues& v, MenuItem item) {
     case MenuItem::Corners: return &v.corners;
     case MenuItem::FocusOffset: return &v.offset.for_mode(v.eyeTracking);
     case MenuItem::GazeDeadzone: return &v.gazeDeadzone;
+    case MenuItem::OwnFgBelow: return &v.fgAutoBelow;
+    case MenuItem::OwnFgHeadroom: return &v.fgAutoHeadroom;
     case MenuItem::FocusOffsetX: return &v.offset.for_mode_x(v.eyeTracking);
     case MenuItem::MenuYaw: return &v.placement.yaw;
     case MenuItem::MenuPitch: return &v.placement.pitch;
@@ -356,6 +363,11 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
             add({MenuItem::HeadShowcase, MenuItem::ShowcaseStock, MenuItem::AbTable});
     } else if (page == MenuPage::Game) {
         add({MenuItem::HeadCpu, MenuItem::CpuIsolateMain, MenuItem::Turbo});
+        if (l.ownFg) {  // Sim-QVFR's frame generation: Automatic's two settings while it's Automatic
+            add({MenuItem::HeadOwnFg, MenuItem::OwnFgAutomatic});
+            if (v.fgAutomatic)
+                add({MenuItem::OwnFgBelow, MenuItem::OwnFgHeadroom});
+        }
     } else if (page == MenuPage::Color) {  // the launcher's Colour card: the switch, its values while it is on
         add({MenuItem::HeadColor, MenuItem::ColorOn});
         if (v.color.on)
@@ -721,7 +733,7 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
         item == MenuItem::Clock24 || item == MenuItem::Crop ||
         item == MenuItem::Helmet || item == MenuItem::HelmetDebug || item == MenuItem::HelmetDetail ||
         item == MenuItem::Shape || item == MenuItem::HotkeyFooter || item == MenuItem::CpuIsolateMain ||
-        item == MenuItem::Turbo ||
+        item == MenuItem::Turbo || item == MenuItem::OwnFgAutomatic ||
         item == MenuItem::ColorOn || item == MenuItem::CarLightOn || item == MenuItem::CarLightShadows ||
         item == MenuItem::CarLightDetail || item == MenuItem::CarLightReflections ||
         item == MenuItem::CarLightHeadlights || item == MenuItem::CarLightGround || item == MenuItem::CarLightNightVision ||
@@ -745,6 +757,7 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
                      : item == MenuItem::HotkeyFooter ? menu.values.hotkeyFooter
                      : item == MenuItem::CpuIsolateMain ? menu.values.cpuIsolateMain
                      : item == MenuItem::Turbo       ? menu.values.turbo
+                     : item == MenuItem::OwnFgAutomatic ? menu.values.fgAutomatic
                      : item == MenuItem::Shape       ? menu.values.shape.custom
                      : item == MenuItem::EyeTracking ? menu.values.eyeTracking
                      : item == MenuItem::Crop        ? menu.values.crop
@@ -798,6 +811,9 @@ MenuValues read_menu_values(const wchar_t* ini) {
     v.hotkeyFooter = ini_flag(ini, kHotkeyFooter);
     v.cpuIsolateMain = ini_flag(ini, kCpuIsolateMain);
     v.turbo = ini_flag(ini, kTurbo);
+    v.fgAutomatic = ini_flag(ini, kFramegenAutomatic);
+    v.fgAutoBelow = ini_int(ini, kFramegenAutoBelow);
+    v.fgAutoHeadroom = ini_int(ini, kFramegenAutoHeadroom);
     v.crop = ini_flag(ini, kCropEnabled);
     v.cropTop = ini_int(ini, kCropTop);
     v.cropBottom = ini_int(ini, kCropBottom);
@@ -878,6 +894,9 @@ bool write_menu_values(const wchar_t* ini, const MenuValues& v, bool objectDetai
     ok &= write(ini, kHotkeyFooter, v.hotkeyFooter ? 1 : 0);
     ok &= write(ini, kCpuIsolateMain, v.cpuIsolateMain ? 1 : 0);
     ok &= write(ini, kTurbo, v.turbo ? 1 : 0);
+    ok &= write(ini, kFramegenAutomatic, v.fgAutomatic ? 1 : 0);
+    ok &= write(ini, kFramegenAutoBelow, v.fgAutoBelow);
+    ok &= write(ini, kFramegenAutoHeadroom, v.fgAutoHeadroom);
     return ok;
 }
 
@@ -1374,6 +1393,17 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
             line.value = on_off(v.cpuIsolateMain);
         else if (items[i] == MenuItem::Turbo)
             line.value = on_off(v.turbo);
+        else if (items[i] == MenuItem::OwnFgAutomatic)
+            line.value = w.t(v.fgAutomatic ? I18N(L"Automatic") : I18N(L"Fixed 2x"));
+        else if (items[i] == MenuItem::OwnFgBelow)  // fps at the headset's refresh, the share beside it
+            line.value = menu.launch.refreshHz > 0
+                             ? w.f(I18N(L"{fps} fps ({percent}%)"),
+                                   {{L"fps", std::to_wstring(static_cast<int>(std::lround(menu.launch.refreshHz *
+                                                                                         v.fgAutoBelow / 100.0)))},
+                                    {L"percent", std::to_wstring(v.fgAutoBelow)}})
+                             : w.f(I18N(L"{percent}% of the refresh"), {{L"percent", std::to_wstring(v.fgAutoBelow)}});
+        else if (items[i] == MenuItem::OwnFgHeadroom)
+            line.value = std::to_wstring(v.fgAutoHeadroom) + L"%";
         else if (items[i] == MenuItem::ColorOn)
             line.value = on_off(v.color.on);
         else if (items[i] == MenuItem::CarLightOn)

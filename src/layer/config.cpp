@@ -98,6 +98,9 @@ LiveSettings read_live(const wchar_t* ini) {
     const int isolateExperiment = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"cpu_isolate", 0, ini)), 0, 100000);
     l.cpuIsolate = isolateExperiment ? isolateExperiment : ini_flag(ini, kCpuIsolateMain) ? 1 : 0;
     l.turbo = ini_flag(ini, kTurbo);
+    l.fgAutomatic = ini_flag(ini, kFramegenAutomatic);
+    l.fgAutoBelow = ini_int(ini, kFramegenAutoBelow);
+    l.fgAutoHeadroom = ini_int(ini, kFramegenAutoHeadroom);
     l.focusFraction = ini_int(ini, kFocusPercent) / 100.0;
     // Missing (or 0): focus_percent's, as views4_sizes takes 0.
     const int heightPercent = ini_raw(ini, kFocusHeightPercent, 0);
@@ -530,6 +533,30 @@ void load_experiment() {
         log_line("cpu: the game's CPU scheduling left as it is (a baseline or log-only run)");
     experiment.turbo = settings.turbo;  // armed per frame (layer/session.cpp): logged there when it arms
     experiment.fgSet = cheeky_fg_set(read_cheeky_settings(ini.c_str()));
+    // [experiment] framegen=1 (layer/framegen.h): 2x frame generation, phase 1 (pacing). Armed per frame (logged there).
+    experiment.framegen = GetPrivateProfileIntW(L"experiment", L"framegen", 0, ini.c_str()) != 0;
+    experiment.framegenPresenter =
+        experiment.cpuSettings && GetPrivateProfileIntW(L"experiment", L"framegen_presenter", 0, ini.c_str()) != 0;
+    experiment.framegenPresenterLock =
+        GetPrivateProfileIntW(L"experiment", L"framegen_presenter_lock", 1, ini.c_str()) != 0;
+    if (experiment.framegenPresenter) {
+        experiment.framegen = false;  // the spike owns the frame loop: no frame generation, no turbo beside it
+        experiment.turbo = false;
+        log_line("experiment: framegen_presenter=1: adaptive fill's spike (the layer's own thread waits, begins and ends "
+                 "every display slot with the game's latest frame or the one before again; the game runs free up to the "
+                 "refresh; logs only); frame generation and turbo off for the run");
+    if (experiment.framegenPresenter)
+        logf("experiment: framegen_presenter_lock=%d: the presenter's xrBeginFrame and xrEndFrame %s; the D3D11 hooks "
+             "pass other threads' calls through while it runs (counted in its log line)",
+             experiment.framegenPresenterLock ? 1 : 0,
+             experiment.framegenPresenterLock ? "inside the D3D11 device's lock, the context's state put back after them"
+                                              : "without the device's lock (as framegen20)");
+    }
+    if (experiment.framegen)
+        framegen_configure(ini.c_str());
+    if (experiment.framegen)
+        logf("experiment: framegen asked for (2x: the game at half the refresh, the slots between filled by the layer%s)",
+             experiment.cpuSettings ? "" : "; stays off: a baseline or log-only run");
     logf("experiment: turbo %s ([cpu] turbo)",
          !settings.turbo              ? "off"
          : experiment.cpuSettings     ? "asked for"
