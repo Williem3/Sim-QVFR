@@ -33,7 +33,7 @@ constexpr float kJumpTan = 0.12f;            // a box move this big in one frame
 constexpr double kStaleMs = 40;              // the gaze used is this much older than the frame's display time
 constexpr double kRadToDeg = 57.29577951308232;
 
-using Clock = std::chrono::steady_clock;
+using TraceClock = std::chrono::steady_clock;
 
 // The writer: rows queued by any thread, written by its own every 200 ms. Heap-held and never destroyed, so a process
 // exit without the session's end never joins (or terminates on) a running thread.
@@ -45,7 +45,7 @@ struct Writer {
     FILE* file = nullptr;
     uint64_t written = 0;
     bool stop = false, started = false, full = false;
-    Clock::time_point t0 = Clock::now();
+    TraceClock::time_point t0 = TraceClock::now();
 };
 Writer& writer() {
     static Writer* w = new Writer;
@@ -71,7 +71,7 @@ void writer_run() {
     }
 }
 
-double now_ms() { return std::chrono::duration<double, std::milli>(Clock::now() - writer().t0).count(); }
+double now_ms() { return std::chrono::duration<double, std::milli>(TraceClock::now() - writer().t0).count(); }
 
 void start_writer() {
     Writer& w = writer();
@@ -151,7 +151,7 @@ double rel_ms(XrTime t) {
 uint32_t space_id(XrSpace s) { return static_cast<uint32_t>(reinterpret_cast<uint64_t>(s) & 0xffffffffu); }
 
 // The thread's lookups: the gap since the last (a starved thread shows here).
-Clock::time_point lastLookup{};
+TraceClock::time_point lastLookup{};
 std::atomic<uint64_t> lookups{0}, lookupsUntracked{0}, lookupsBackwards{0}, viewUntracked{0};
 std::atomic<double> maxGapMs{0}, maxLookupMs{0};
 
@@ -185,7 +185,7 @@ void event(double ms, double display, const char* what, const char* detail) {
     }
 }
 
-void summary(const Counts& c, const char* when) {
+void log_summary(const Counts& c, const char* when) {
     if (!c.frames)
         return;
     const double f = 100.0 / c.frames;
@@ -232,10 +232,10 @@ void gaze_trace_lookup(char path, XrSpace base, XrTime time, XrResult result, Xr
                        const XrQuaternionf& orientation, double ms) {
     if (!gaze_trace_on())
         return;
-    const auto now = Clock::now();
+    const auto now = TraceClock::now();
     double gap = 0;
     if (path == 'T') {
-        if (lastLookup != Clock::time_point{})
+        if (lastLookup != TraceClock::time_point{})
             gap = std::chrono::duration<double, std::milli>(now - lastLookup).count();
         lastLookup = now;
         ++lookups;
@@ -371,7 +371,7 @@ void gaze_trace_frame(GazeTraceFrame& f) {
         prev.lastPitch = rawPitch;
     }
     if (s.frames >= kSummaryFrames) {
-        summary(s, "(last 900 frames)");
+        log_summary(s, "(last 900 frames)");
         add(all, s);
         s = Counts{};
     }
@@ -382,7 +382,7 @@ void gaze_trace_session_ended() {
         return;
     add(all, s);
     s = Counts{};
-    summary(all, "(session)");
+    log_summary(all, "(session)");
     all = Counts{};
     prev = Prev{};
     lastLookup = {};
