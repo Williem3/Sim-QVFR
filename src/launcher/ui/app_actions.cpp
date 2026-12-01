@@ -380,6 +380,8 @@ int* slider_value(Ctl id) {
     case kMenuYaw: return &app.s.menuYaw;
     case kMenuPitch: return &app.s.menuPitch;
     case kMenuWidth: return &app.s.menuWidth;
+    case kOwnFgBelow: return &app.s.ownFgBelow;
+    case kOwnFgHeadroom: return &app.s.ownFgHeadroom;
     case kCheekyScale: return &app.s.cheeky.outerScale;
     case kNrIntensity: return &app.s.nr.intensity;
     case kNrLocalTone: return &app.s.nr.localTone;
@@ -448,6 +450,8 @@ Range slider_range(Ctl id) {
     case kMenuYaw: return kMenuYawRange;
     case kMenuPitch: return kMenuPitchRange;
     case kMenuWidth: return kMenuWidthRange;
+    case kOwnFgBelow: return {kFramegenAutoBelow.min, kFramegenAutoBelow.max};
+    case kOwnFgHeadroom: return {kFramegenAutoHeadroom.min, kFramegenAutoHeadroom.max};
     case kCheekyScale: return {kCheekyScaleMin, kCheekyScaleMax};
     case kNrIntensity: return {0, 100};
     case kNrLocalTone:

@@ -94,6 +94,11 @@ struct Settings {
     bool cpuIsolateMain = kCpuIsolateMain.def != 0;
     // [cpu] turbo (layer/turbo.h): the game's xrWaitFrame returns at once, the runtime's wait beside its CPU work (live).
     bool turbo = kTurbo.def != 0;
+    // Sim-QVFR's frame generation (LMU, layer/framegen.h): on (at launch), Automatic (else Fixed 2x), Automatic's kick-in
+    // (percent of the refresh) and headroom (percent); the last three live.
+    bool ownFg = kFramegenOn.def != 0;
+    bool ownFgAuto = kFramegenAutomatic.def != 0;
+    int ownFgBelow = kFramegenAutoBelow.def, ownFgHeadroom = kFramegenAutoHeadroom.def;
     OsdPlacement osd;         // [osd]: the performance overlay, its corner and size (live)
     ClockPlacement clock;     // [clock]: the clock's card, on or off, its place and size (live)
     // [regulator] (a game with GameFeatures::gpuRegulator: rFactor 2): Periphery and/or Focus density go down 1% at a time

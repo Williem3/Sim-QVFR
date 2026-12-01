@@ -102,6 +102,10 @@ Settings load_settings(const std::wstring& ini) {
     s.hotkeyFooter = ini_flag(f, kHotkeyFooter);
     s.cpuIsolateMain = ini_flag(f, kCpuIsolateMain);
     s.turbo = ini_flag(f, kTurbo);
+    s.ownFg = ini_flag(f, kFramegenOn);
+    s.ownFgAuto = ini_flag(f, kFramegenAutomatic);
+    s.ownFgBelow = ini_int(f, kFramegenAutoBelow);
+    s.ownFgHeadroom = ini_int(f, kFramegenAutoHeadroom);
     s.cheeky = read_cheeky_settings(ini.c_str());
     s.dlss = read_dlss_settings(ini.c_str());
     s.nr = read_nr_settings(ini.c_str());
@@ -239,6 +243,10 @@ bool save_live_settings(const std::wstring& ini, const Settings& in) {
     ok &= write(ini, kHotkeyFooter, s.hotkeyFooter ? L"1" : L"0");
     ok &= write(ini, kCpuIsolateMain, s.cpuIsolateMain ? L"1" : L"0");
     ok &= write(ini, kTurbo, s.turbo ? L"1" : L"0");
+    ok &= write(ini, kFramegenOn, s.ownFg ? L"1" : L"0");
+    ok &= write(ini, kFramegenAutomatic, s.ownFgAuto ? L"1" : L"0");
+    ok &= write(ini, kFramegenAutoBelow, n(kFramegenAutoBelow.clamp(s.ownFgBelow)));
+    ok &= write(ini, kFramegenAutoHeadroom, n(kFramegenAutoHeadroom.clamp(s.ownFgHeadroom)));
     ok &= write_cheeky_settings(ini.c_str(), s.cheeky, false);  // the layer applies them to Cheeky live
     ok &= write_dlss_settings(ini.c_str(), s.dlss);  // and Sim-QVFR's own DLSS to the game (but the folder: next launch)
     ok &= write_nr_settings(ini.c_str(), s.nr);      // and DLSS-NR on its views (the folder likewise)

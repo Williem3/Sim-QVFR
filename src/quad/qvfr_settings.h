@@ -128,6 +128,7 @@ inline constexpr IniInt kTurbo{L"cpu", L"turbo", 0, 0, 1, 1};
 // Sim-QVFR's frame generation's Automatic 2x (layer/framegen.h FramegenAutomatic), live: on (else Fixed 2x); 2x below this
 // share of the refresh in delivered fps (the menu shows it as fps); the headroom the game must leave in a refresh before
 // the full rate again.
+inline constexpr IniInt kFramegenOn{L"experiment", L"framegen", 0, 0, 1, 1};  // at launch (layer/framegen.h)
 inline constexpr IniInt kFramegenAutomatic{L"experiment", L"framegen_automatic", 0, 0, 1, 1};
 inline constexpr IniInt kFramegenAutoBelow{L"experiment", L"framegen_auto_below_percent", 95, 50, 98, 1};
 inline constexpr IniInt kFramegenAutoHeadroom{L"experiment", L"framegen_auto_headroom_percent", 25, 10, 50, 5};
