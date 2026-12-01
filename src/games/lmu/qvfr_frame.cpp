@@ -565,7 +565,7 @@ bool install_mvr(ID3D11Device* device) {
     // Other cars' motion: the player's where DLSS can run (as texture sharpening's), the diagnostics' as they say; their
     // hooks only when on (the tracking before the slots: they need it).
     // Night car lighting: on any GPU the tracker drives (its slots need no DLSS).
-    const bool cars = cfg.carTrack && (cfg.carForced || (cfg.carLight && cfg.trackerDrives) ||
+    const bool cars = cfg.carTrack && (cfg.carForced || ((cfg.carLight || cfg.framegenCars) && cfg.trackerDrives) ||
                                        (simqvfr::ngx::built_in() && simqvfr::nvapi::two_views_gpu() != nullptr &&
                                         cfg.trackerDrives));
     mvr_car_track(cars);

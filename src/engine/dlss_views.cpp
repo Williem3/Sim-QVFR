@@ -1407,7 +1407,8 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
     }
     if (objects)
         ++d.objectViews;
-    c.band[3] = s.plain && s.half > 1 ? static_cast<float>(s.half) : 0.0f;  // vectors only at half size
+    // Vectors only at half size: the texel's pixels each way, negative with depth 0 near (the nearest wins its block).
+    c.band[3] = s.plain && s.half > 1 ? static_cast<float>(s.half) * (inverted ? 1.0f : -1.0f) : 0.0f;
     const unsigned drawW = s.plain ? s.texW : w, drawH = s.plain ? s.texH : h;
     context->UpdateSubresource(d.constants.Get(), 0, nullptr, &c, 0, 0);
     ID3D11RenderTargetView* rtvs[2] = {s.depthRtv.Get(), s.vectorsRtv.Get()};
@@ -2900,9 +2901,9 @@ void dlss_frame_end(unsigned long long frame) {
             }
         }
         if (d.vectorsOnly && (d.plainPasses || d.plainMade))
-            say("vectors only (frame generation, DLSS off): %llu eye passes, %llu slots made since the last line "
-                "(one per eye at a new size)",
-                d.plainPasses, d.plainMade);
+            say("vectors only (frame generation, DLSS off): %llu eye passes (%llu with the other cars' motion), %llu slots "
+                "made since the last line (one per eye at a new size)",
+                d.plainPasses, d.objectViews, d.plainMade);
         d.plainPasses = d.plainMade = 0;
         d.evaluations = d.failures = d.recreated = d.jitteredFrames = d.stretched = d.objectViews = d.resizeWaits = 0;
     }

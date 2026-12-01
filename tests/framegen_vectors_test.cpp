@@ -70,9 +70,48 @@ int SIM_QVFR_TEST_MAIN() {
     td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     ComPtr<ID3D11Texture2D> resolved, depth;
     device->CreateTexture2D(&td, nullptr, &resolved);
+    const double tan[4] = {-1.0, 1.0, 0.8, -0.8};  // left, right, up, down
+    projection_for(tan[0], tan[1], tan[2], tan[3], projectionMatrix);
+    // The world 10 m away; another car 5 m away over columns 41-56 (from an odd column: the half-size texel 20 holds a
+    // world pixel and a car pixel, the nearer must win), rows 2-9, driving on with the camera.
+    const simqvfr::dlss::M4 reversed = simqvfr::dlss::reversed_depth(simqvfr::dlss::from_floats(projectionMatrix));
+    const float depth10 = static_cast<float>(reversed[10] + reversed[14] / 10.0);
+    const float depth5 = static_cast<float>(reversed[10] + reversed[14] / 5.0);
+    const auto in_car = [](unsigned c, unsigned r) { return c >= 41 && c < 57 && r >= 2 && r < 10; };
+    std::vector<float> depthData(size_t(W) * H);
+    std::vector<uint32_t> slotData(size_t(W) * H);
+    for (unsigned r = 0; r < H; ++r)
+        for (unsigned c = 0; c < W; ++c) {
+            depthData[size_t(r) * W + c] = in_car(c, r) ? depth5 : depth10;
+            slotData[size_t(r) * W + c] = in_car(c, r) ? 1u : 0u;  // its slot + 1
+        }
     td.Format = DXGI_FORMAT_R32_TYPELESS;
     td.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
-    device->CreateTexture2D(&td, nullptr, &depth);
+    const D3D11_SUBRESOURCE_DATA depthInit{depthData.data(), W * 4, 0};
+    device->CreateTexture2D(&td, &depthInit, &depth);
+    // The car's slot (as the game side's slots target, scene-sized) and its motion: where its points were the frame
+    // before, 0.5 m back along z (it drives with the camera: it stands still in the view).
+    ComPtr<ID3D11Texture2D> slots;
+    ComPtr<ID3D11ShaderResourceView> slotSrv, motionSrv;
+    ComPtr<ID3D11Buffer> motionBuffer;
+    {
+        D3D11_TEXTURE2D_DESC sdesc = td;
+        sdesc.Format = DXGI_FORMAT_R32_UINT;
+        sdesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const D3D11_SUBRESOURCE_DATA slotInit{slotData.data(), W * 4, 0};
+        device->CreateTexture2D(&sdesc, &slotInit, &slots);
+        if (slots)
+            device->CreateShaderResourceView(slots.Get(), nullptr, &slotSrv);
+        const float motion[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -0.5f};  // rows r0, r1, r2, r3 (float3 each)
+        D3D11_BUFFER_DESC bd{};
+        bd.ByteWidth = sizeof(motion), bd.Usage = D3D11_USAGE_DEFAULT, bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, bd.StructureByteStride = sizeof(motion);
+        const D3D11_SUBRESOURCE_DATA motionInit{motion, 0, 0};
+        device->CreateBuffer(&bd, &motionInit, &motionBuffer);
+        if (motionBuffer)
+            device->CreateShaderResourceView(motionBuffer.Get(), nullptr, &motionSrv);
+    }
+    check(depth && slotSrv && motionSrv, "the other car's depth, slot and motion");
     D3D11_DEPTH_STENCIL_VIEW_DESC dd{};
     dd.Format = DXGI_FORMAT_D32_FLOAT, dd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
     ComPtr<ID3D11DepthStencilView> dsv;
@@ -80,11 +119,6 @@ int SIM_QVFR_TEST_MAIN() {
     if (!dsv)
         return test_result();
 
-    const double tan[4] = {-1.0, 1.0, 0.8, -0.8};  // left, right, up, down
-    projection_for(tan[0], tan[1], tan[2], tan[3], projectionMatrix);
-    // Every point 10 m away: the reversed depth (1 near) the projection's terms give at 10 m.
-    const simqvfr::dlss::M4 reversed = simqvfr::dlss::reversed_depth(simqvfr::dlss::from_floats(projectionMatrix));
-    const float depth10 = static_cast<float>(reversed[10] + reversed[14] / 10.0);
 
     simqvfr::DlssRun run;
     run.tag = "framegen vectors test";
@@ -105,10 +139,12 @@ int SIM_QVFR_TEST_MAIN() {
         for (int i = 0; i < 16; ++i)
             viewMatrix[i] = static_cast<float>(v[i]);
         for (int eye = 0; eye < 2; ++eye) {
-            context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, depth10, 0);
             simqvfr::DlssPass pass;
             pass.eye = eye;
             pass.eyeWidth = W, pass.eyeHeight = H;
+            pass.objectSlots = slotSrv.Get();  // the other car (as mvr_pass_binds.h hands them over)
+            pass.objectMotion = motionSrv.Get();
+            pass.objectCount = 1;
             simqvfr::dlss_after_resolve(context.Get(), resolved.Get(), dsv.Get(), pass);
         }
         simqvfr::dlss_frame_end(static_cast<unsigned long long>(f + 1));
@@ -154,6 +190,14 @@ int SIM_QVFR_TEST_MAIN() {
         check(longest > 0.5, "the vectors aren't zero (the car drove on): its frame before was kept");
         check(rightEdge < -0.1 && leftEdge > 0.1, "towards the frame before: the world streams out from the centre");
         check(centre < 0.2, "the view's centre stands still");
+        // The other car drives with the camera: still in the view, inside it and at its odd-column edge (texel 20: a
+        // world pixel and a car pixel, the nearer's vector kept), while the world at the same columns below streams by.
+        const auto at = [&](unsigned c, unsigned r) { return std::hypot(x[size_t(r) * TW + c], y[size_t(r) * TW + c]); };
+        const float carInside = at(24, 2), carEdge = at(20, 2), worldBelow = at(24, 12);
+        std::printf("     the other car: %.3f px inside, %.3f at its edge; the world below it %.3f px\n", carInside, carEdge,
+                    worldBelow);
+        check(carInside < 0.15 && worldBelow > 0.3, "the other car's own motion in the vectors (it keeps pace: still)");
+        check(carEdge < 0.15, "at half size its edge keeps the car's vector (the nearer surface wins its block)");
     }
     // The warp's shaders on the GPU (layer/framegen_warp.h kWarpShader, as framegen.cpp draws them): a white bar over
     // black in frame N, the vectors (half size, in the view's pixels) saying everything moved 8 px right since the frame

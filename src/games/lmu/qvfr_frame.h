@@ -68,6 +68,9 @@ struct QvfrFrameRun {
     // passes); the [experiment] keys (carForced) as they say. carAb (lmu_car_vectors_ab=N): N frames with the cars'
     // motion, N without (mvr_pass.h mvr_car_active), in turn; each side's CPU per pass logged, GPU per mvr_pass's modes.
     bool carForced = false;
+    // Frame generation's vectors take the cars' motion (DLSS on or off): the tracking where the tracker drives the passes,
+    // whether or not DLSS can run on this build or GPU.
+    bool framegenCars = false;
     int carAb = 0;
     // Night car lighting ([quad] car_light on at launch; car_light.h): the car tracking and slots go in for it on any GPU
     // the tracker drives (DLSS or not); its settings are live from then on (quad/car_lighting.h). Off at launch: none of

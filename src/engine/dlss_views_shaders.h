@@ -59,8 +59,32 @@ struct Out {
     float2 motion : SV_Target1;
 };
 Out ps(float4 pos : SV_Position) {
-    float texelSize = band.w > 0 ? band.w : 1;
-    pos.xy = floor(pos.xy) * texelSize + 0.5;  // the view pixel this texel stands for (its top-left one)
+    // At half size (vectors only), the view pixel this texel stands for is the nearest surface of its 2x2 block, so a
+    // small or distant car keeps its own vector rather than the world's behind it (band.w 2: depth reversed, 1 near;
+    // -2: 0 near).
+    float texelSize = abs(band.w) > 0 ? abs(band.w) : 1;
+    if (texelSize > 1) {
+        int2 base = int2(floor(pos.xy)) * int(texelSize);
+        int2 last = int2(js.zw) - 1;
+        int2 best = base;
+        float bestD = band.w > 0 ? -1e30 : 1e30;
+        [unroll] for (int j = 0; j < 2; ++j) {
+            [unroll] for (int i = 0; i < 2; ++i) {
+                int2 q = min(base + int2(i, j), last) + int2(origin.xy);
+#ifdef DEPTH_MS
+                float dq = depthIn.Load(q, 0);
+#else
+                float dq = depthIn.Load(int3(q, 0));
+#endif
+                bool nearer = band.w > 0 ? dq > bestD : dq < bestD;
+                if (nearer) {
+                    bestD = dq;
+                    best = q - int2(origin.xy);
+                }
+            }
+        }
+        pos.xy = float2(best) + 0.5;
+    }
     int2 p = int2(pos.xy) + int2(origin.xy);
 #ifdef DEPTH_MS
     float d = depthIn.Load(p, 0);
@@ -115,7 +139,7 @@ cbuffer C : register(b0) {
     row_major float4x4 Inv;
     row_major float4x4 B;
     float4 objects;
-    float4 band;             // w: the view's pixels per texel (0: 1)
+    float4 band;             // w: the view's pixels per texel (0: 1; negative: depth 0 near)
 };
 Texture2D<float2> vectorsIn : register(t0);
 Texture2D<float> depthIn : register(t1);
@@ -125,8 +149,8 @@ float2 ps(float4 pos : SV_Position) : SV_Target0 {
     if (extra.x <= 0)
         return v;
     float d = depthIn.Load(int3(p, 0));
-    float texelSize = band.w > 0 ? band.w : 1;
-    float2 at = floor(pos.xy) * texelSize + 0.5;  // the view pixel this texel stands for
+    float texelSize = abs(band.w) > 0 ? abs(band.w) : 1;
+    float2 at = floor(pos.xy) * texelSize + 0.5 * texelSize;  // the block's middle (its vector the block's nearest's)
     float2 ndc = float2(at.x / js.z * 2 - 1, 1 - at.y / js.w * 2);
     float4 before = mul(float4(ndc, d, 1), R2);
     float2 head = before.w > 1e-6 ? (before.xy / before.w - (ndc - js.xy)) * float2(0.5 * js.z, -0.5 * js.w) : float2(0, 0);

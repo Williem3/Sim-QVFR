@@ -949,7 +949,9 @@ void frame_gpu_mark(bool begin) {
 constexpr int kMissesLogged = 20;
 
 void log_miss(const FramegenPacer::Waited& w) {
-    if (fg.missesLogged >= kMissesLogged)
+    // A gap of many periods is a load or a pause, not a missed slot on track: not one of the lines kept for those
+    // (framegen5: all twenty went to the session's load).
+    if (fg.missesLogged >= kMissesLogged || w.periodsAhead > 4.5)
         return;
     ++fg.missesLogged;
     const auto ms = [](int64_t ns) { return static_cast<double>(ns) / 1e6; };
