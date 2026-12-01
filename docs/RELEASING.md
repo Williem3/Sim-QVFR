@@ -50,20 +50,20 @@ this guide with it.
 | AMD FidelityFX SDK **v2.4.0** | AMD FSR in releases | From [GPUOpen-LibrariesAndSDKs/FidelityFX-SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) (tag `v2.4.0`). Keep `Kits\FidelityFX\...` as AMD has it and put the two signed DLLs (`amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll`, from `Kits\FidelityFX\signedbin`) in a `bin\` folder beside `Kits\`. Pass it as `-FfxSdk <your FSR SDK folder>`. |
 | Inno Setup 6 | the nightly's installer | [jrsoftware.org/isdl.php](https://jrsoftware.org/isdl.php). `package.ps1 -Installer` finds `ISCC.exe` in Program Files, `%LOCALAPPDATA%\Programs\Inno Setup 6` or `PATH`. |
 | GitHub CLI (`gh`) | publishing | `gh auth login` as the repository's owner. |
-| SimplySign Desktop + the code-signing certificate | signing | Certum's cloud key. Log in to SimplySign Desktop before any signing step: the certificate then shows in `CurrentUser\My`, and `signtool` asks the cloud to sign. |
+| A code-signing certificate (e.g. Certum via SimplySign Desktop) | signing | Sign in to the certificate's signing tool before any signing step, so the certificate shows in `CurrentUser\My` and `signtool` can use it. |
 
 The pinned versions are the ones `.github/workflows/mod-build.yml` checks out (its `DLSS_COMMIT` and `FFX_COMMIT`).
 Use the same ones locally, so a CI-built mod and a local build match. A newer DLSS DLL also has to be added to
 `package.ps1`'s `$dlssReleases` list first (see [CONTRIBUTING.md](../CONTRIBUTING.md#packages)).
 
-**The certificate.** SHA-1 thumbprint `4683DA63C881A76D5A1E803751B481F621ADF9C1`, valid until **2027-11-04**. It is
-pinned in three places:
+**The certificate.** The scripts and the launcher know it by its SHA-1 thumbprint, pinned in code (read it there, not
+here). It is pinned in three places:
 
 - `package.ps1`, `tools\publish-nightly.ps1`, `tools\publish-mod.ps1`: the `-CertificateThumbprint` default;
-- `src/mod_api/mod_trust.cpp`: `kOfficialThumbprints`, the certificates a nightly launcher trusts for packages and
+- `src/mod_api/mod_trust.cpp` (declared in `src/mod_api/mod_trust.h`): `kOfficialThumbprints`, the certificates a nightly launcher trusts for packages and
   mods (tests: `tests/mod_api_test.cpp`).
 
-Renewing it: see [Handing over](#14-handing-over).
+Its expiry date is in the certificate's own details. Renewing it: see [Handing over](#14-handing-over).
 
 ## 3. Branches
 
@@ -182,7 +182,7 @@ nightly (section 9).
 
 1. Raise `"version"` in the mod's `mod.json` (and `"minSimQvfr"` if it now needs a newer core).
 2. Commit on `feature/mod-manager` and push it. The scripts refuse a commit GitHub doesn't have.
-3. Log in to SimplySign Desktop (not needed for a dry run).
+3. Sign in to the certificate's signing tool (not needed for a dry run).
 
 ### The default: GitHub builds, you sign
 
@@ -215,7 +215,7 @@ Options:
 | Option | What it does |
 |---|---|
 | `-RunId <n>` | Use that `mod-build.yml` run instead of pushing a new tag (e.g. to resume after a timeout). |
-| `-DryRun` | Everything but publishing, and no signing (no SimplySign needed). Writes the would-be index into the output folder. |
+| `-DryRun` | Everything but publishing, and no signing (no certificate needed). Writes the would-be index into the output folder. |
 | `-SignDryRun` | With `-DryRun`: signs anyway, to try the signing. |
 | `-NotesFile <file.md>` | Publish your own notes instead of the generated ones. |
 | `-OutputDirectory <folder>` | Default `dist\mod-release-<id>`. |
@@ -236,7 +236,7 @@ publishes only this mod's zip. Same checks, same typed `yes`.
 
 1. Merge what should ship into `feature/mod-manager`.
 2. Raise `SIM_QVFR_RELEASE` in `CMakeLists.txt` (e.g. `2.0.0` → `2.0.1`). Commit and push.
-3. Log in to SimplySign Desktop (not needed for a dry run).
+3. Sign in to the certificate's signing tool (not needed for a dry run).
 
 ### Release day, in this order
 
@@ -301,7 +301,7 @@ There is no publish script for stable: it is done by hand. Stable never contains
    powershell -ExecutionPolicy Bypass -File package.ps1 -Version <version>-rc1 -NgxSdk <your DLSS SDK folder> -FfxSdk <your FSR SDK folder>
    ```
 
-5. Signed package (SimplySign logged in):
+5. Signed package (signing tool signed in):
 
    ```powershell
    powershell -ExecutionPolicy Bypass -File package.ps1 -Version <version> -NgxSdk <your DLSS SDK folder> -FfxSdk <your FSR SDK folder> -Sign
@@ -398,7 +398,7 @@ and the `SHA256.txt` checks still hold. Published builds don't contain this code
 | A test fails only during a busy build | See [Timing tests](#5-build-and-test-locally): run it again on a quiet machine. |
 | Package refused for a warning | Fix the warning (e.g. a shadowed variable, C4456). |
 | SmartScreen warns on a test build | Test builds are unsigned: More info > Run anyway. Signed releases don't warn this way. |
-| `signtool` fails | Log in to SimplySign Desktop; check the certificate is in `CurrentUser\My`. |
+| `signtool` fails | Sign in to the certificate's signing tool; check the certificate is in `CurrentUser\My`. |
 | Building while a game or SteamVR runs | Don't. Close them first. Pimax's background services are fine. |
 
 ## 14. Handing over
@@ -425,7 +425,7 @@ Launchers already out there keep reading the old repository.
    packages and mods signed with a pinned certificate, so they must know the new one before anything is signed with it.
 4. Only then sign mods and nightlies with the new certificate.
 
-The current certificate expires on **2027-11-04**: renew it, and ship the new thumbprint, before then.
+Check the current certificate's expiry date (in its details) and renew it, and ship the new thumbprint, well before then.
 
 **What never goes public:** the DLSS SDK's files, signing secrets, and reverse-engineering notes or tools. The
 package scripts refuse a commit holding SDK files.
