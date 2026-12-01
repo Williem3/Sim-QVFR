@@ -339,6 +339,8 @@ public:
 private:
     const SqvfrHost* host_;
     Settings s_;
+    // Set in instance_created / views_offered, before the session's first draw, and not changed after: plain fields
+    // are safe to read in the observers. What changes while the game draws is atomic (focusX_, tan_).
     SqvfrRect rects_[4] = {};  // where the core puts the four views in the game's target (view_rect)
     std::atomic<double> focusX_{0.35}, focusY_{0.35};  // written by qvfr_start / qvfr_set_live, read while drawing
     int eyeW_ = 0, eyeH_ = 0;

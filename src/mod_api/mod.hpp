@@ -183,6 +183,8 @@ public:
 
     virtual ~Mod() = default;
 
+    // kDefault here is 1 to the core: a mod without QVFR (yet) must answer 0, or its qvfr_start's default refuses and
+    // the player sees the "Sim-QVFR is off" notice.
     virtual int32_t has_qvfr() { return kDefault; }
     virtual void views_offered(uint32_t, uint32_t) {}
     virtual int32_t own_qvfr(const wchar_t*) { return kDefault; }

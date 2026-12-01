@@ -89,18 +89,39 @@ typedef struct SqvfrQvfrStart {
     const wchar_t* ini;    /* the launch's ini (the game's own [experiment] keys) */
 } SqvfrQvfrStart;
 
-/* What one game frame's views were rendered with (SqvfrMod::qvfr_take_frame): per eye the outer view's tangents (left,
- * right, up, down; as the game rendered them, whatever FOV it used), the focus view's tangents, and the focus camera's
- * turn in the eye's frame. The core composes the views with exactly these, on any headset. */
+/* What one game frame's views were rendered with (SqvfrMod::qvfr_take_frame), so the core composes each frame with
+ * exactly the cameras it was drawn with, on any headset. Tangents are tan() of the view's edges off its own axis, x right
+ * and y up (OpenXR's XrFovf as tangents: left and down are negative), in the order left, right, up, down.
+ *
+ * A focus box off-centre (eye tracking), the simple way: keep the focus camera unturned (`turn` 0 0 0 1) and draw the
+ * focus view with an off-axis projection whose edges are `focusTan`, the gaze tangents qvfr_set_gaze gave you plus and
+ * minus the box's half size (half the eye's tangent width times the box's share, qvfr_set_live's focusFraction):
+ *
+ *     float L = outer[0], R = outer[1], U = outer[2], D = outer[3];   // the eye's FOV this frame (qvfr_note_views)
+ *     float hw = (R - L) * focusX / 2, hh = (U - D) * focusY / 2;      // the box's half size, in tangents
+ *     float gx = gaze[e][0], gy = gaze[e][1];                         // qvfr_set_gaze's tangents for eye e
+ *     rec.outerTan[e] = {L, R, U, D};
+ *     rec.focusTan[e] = {gx - hw, gx + hw, gy + hh, gy - hh};         // the focus view's edges
+ *     rec.turn[e] = {0, 0, 0, 1};                                     // unturned
+ *     // ...draw eye e's focus view with a projection over exactly focusTan[e], then once both eyes are recorded,
+ *     // queue `rec` for qvfr_take_frame (in drawing order: the core takes one per frame it composes).
+ *
+ * Use the gaze you drew with, not the newest: a record that says one gaze over an image drawn with another makes the box
+ * swim. A game whose focus camera can only look straight along its own axis turns it instead (`turn`) and records the
+ * box centred in that turned camera's frame. */
 typedef struct SqvfrViews4Frame {
     uint32_t size;
-    float outerTan[2][4]; /* per eye: left, right, up, down tangents */
-    float focusTan[2][4];
-    float turn[2][4];     /* per eye: the focus camera's turn, a quaternion x, y, z, w */
-    int32_t live;
-    double width[4], height[4];             /* the view layout in the game's output */
-    double renderWidth[4], renderHeight[4]; /* the views rendered (DLSS's input; else the same) */
-    int32_t eyesOnly;                       /* the game drew only its two eyes this frame */
+    float outerTan[2][4]; /* per eye: the outer view's (the eye's) edges as drawn this frame */
+    float focusTan[2][4]; /* per eye: the focus view's edges, in the focus camera's frame (the eye's when unturned) */
+    float turn[2][4];     /* per eye: the focus camera's orientation relative to the eye's, a quaternion x, y, z, w
+                             (0 0 0 1: unturned, looking along the eye's axis) */
+    int32_t live;         /* 1: this frame used the sizes below (live resolution); 0: the launch layout's */
+    double width[4], height[4];             /* with `live`: each view's share of the game's target width and height
+                                               (views 0-3), as SqvfrLayout's width/height */
+    double renderWidth[4], renderHeight[4]; /* the same for the views as rendered before an upscaler (DLSS's input);
+                                               without one, the same as width/height */
+    int32_t eyesOnly;                       /* 1: the game drew only its two eyes this frame, each over its whole half
+                                               (a menu): nothing to compose, the eyes go out as they are */
 } SqvfrViews4Frame;
 
 /* The focus shape as the compositor composes it (SqvfrMod::qvfr_set_focus_mask). */
@@ -166,7 +187,9 @@ enum { SQVFR_LOG_INFO = 0, SQVFR_LOG_DEBUG = 1 };
 /* SqvfrHost::flags */
 #define SQVFR_HOST_DEV_BUILD 0x1u /* a development build of the core (diagnostic switches allowed) */
 
-/* The observed D3D11 entries, as bits for SqvfrHost::d3d11_hooks_install's `wanted` (1 << entry). */
+/* The observed D3D11 entries, as bits for SqvfrHost::d3d11_hooks_install's `wanted` (1 << entry). Once your mod has
+ * called d3d11_hooks_install, the core hooks these ID3D11DeviceContext functions: don't hook them yourself as well
+ * (ask for them here). A mod that never installs the core's hooks may hook them itself; never both. */
 enum {
     SQVFR_D3D11_OM_SET_RENDER_TARGETS = 0,
     SQVFR_D3D11_OM_SET_RENDER_TARGETS_AND_UAVS = 1,
@@ -292,22 +315,25 @@ enum {
     SQVFR_MVS_COUNT_PIXEL_SHADER_GENERATION = 6  /* mvr_pixel_shader_generation */
 };
 
-/* What the core settles at the session's start, for a mod that renders the
- * focus views itself at the D3D12 level. `device` an ID3D12Device*, `queue` the ID3D12CommandQueue* that presents
- * (both null in `early`). Booleans as int32_t. Starts with its own size (append-only, like the tables). */
+/* What the core settles at the session's start, for a mod that renders the focus views itself at the D3D12 level
+ * (SqvfrFocusImages). `device` an ID3D12Device*, `queue` the ID3D12CommandQueue* that presents (both null in `early`).
+ * Booleans as int32_t. Starts with its own size (append-only, like the tables). On the focus-image path a community
+ * mod gets mode 3, compose 1, apiPath 1, post 1 and dlss 1 unless the player's [experiment] keys say otherwise: what
+ * it needs is `compose` (0: the core won't compose this launch, draw nothing), the box and the pixel scale. */
 typedef struct SqvfrFocusImagesStart {
     uint32_t size;
     void* device;
     void* queue;
     const wchar_t* ini;  /* the launch's ini: the mod reads its own switches there */
-    int32_t mode;        /* [experiment] replay_probe: 1/2 cost probes, 3 the focus views */
+    int32_t mode;        /* 3: draw the focus views (1 and 2 are Sim-QVFR's own cost probes: draw nothing) */
     int32_t compose;     /* the core composes the focus image with the game's eyes this launch */
-    int32_t apiPath;     /* the game's QVFR by this path (the mod's own switches default on) */
+    int32_t apiPath;     /* the game's QVFR is this path (always 1 for a community mod; may be ignored) */
     double boxFraction, boxFractionY; /* the focus box: half extent in each eye's NDC (Y 0: as X) */
-    double pixelScale, pixelScaleY;   /* focus pixels per eye pixel (Y 0: as X) */
-    int32_t post;        /* the focus views' own post (tonemap, bloom, fxaa): needed to compose */
-    int32_t dlss;        /* the focus views through the mod's DLSS */
-    double dlssScale;    /* their render share (1: DLAA) */
+    double pixelScale, pixelScaleY;   /* focus pixels per eye pixel (Y 0: as X): the focus image's size */
+    int32_t post;        /* 1: hand over the focus image after your own post-processing (tonemap, bloom...), as the
+                            eyes look in the swapchain: the core composes it as it is */
+    int32_t dlss;        /* Sim-QVFR's DLSS setting for the focus views (a mod without DLSS of its own ignores it) */
+    double dlssScale;    /* their render share with DLSS (1: DLAA) */
 } SqvfrFocusImagesStart;
 
 /* The focus views' image as the core composes it. `image` an ID3D12Resource* (both
@@ -486,8 +512,9 @@ typedef struct SqvfrHost {
 
     /* A service of the core's by name, at exactly `version` (a table that starts with its own size), or null when the
      * core has none by that name and version. `host` is this table. Sim-QVFR's own mods find services here that are
-     * no promise to community mods (not in the SDK); some are theirs alone, among them every
-     * way to patch or hook a game's code: a community mod asking for one gets null, and the game's log says so. */
+     * no promise to community mods (not in the SDK); some are theirs alone, among them the core's own services for
+     * patching or hooking a game's code: a community mod asking for one gets null, and the game's log says so (a
+     * community mod that patches a game does it with its own code and declares patchesGameCode). */
     const void* (*extension)(const struct SqvfrHost* host, const char* name, uint32_t version);
 
     /* ---- Appended to ABI 1 (2026-11-27): a core older than these has a `size` that doesn't reach them ---- */
@@ -501,11 +528,12 @@ typedef struct SqvfrHost {
      * is not one. `host` is this table. sqvfr::qvfr_off (mod.hpp) wraps it. */
     int32_t (*qvfr_off)(const struct SqvfrHost* host, int32_t reason, const char* detail);
     /* [experiment] qvfr_off_test: a forced pass-through, to check the notice without a game update (development cores
-     * only; 0 in a release). `when` SQVFR_QVFR_OFF_TEST_START: 1 when the mod's start should refuse QVFR as on a build
-     * it doesn't know (qvfr_off_test=1). SQVFR_QVFR_OFF_TEST_RUNNING: 1 once qvfr_off_test=N has run N seconds since
-     * the first such call (ask it once a frame from the mod's per-frame gate; the clock starts at the first call). The
-     * mod then passes through and reports with qvfr_off, as when its own check fails. SQVFR_QVFR_OFF_TEST_VALUE: the value
-     * itself, for a mod whose own timed test takes the N. sqvfr::qvfr_off_test wraps it. */
+     * only; 0 in a release, which logs once that it ignored the switch). `when` SQVFR_QVFR_OFF_TEST_START: 1 when the
+     * mod's start should refuse QVFR as on a build it doesn't know (qvfr_off_test=1). SQVFR_QVFR_OFF_TEST_RUNNING: 1
+     * once qvfr_off_test=N has run N seconds since the first such call (ask it once a frame from the mod's per-frame
+     * gate; the clock starts at the first call). The mod then passes through and reports with qvfr_off, as when its own
+     * check fails. SQVFR_QVFR_OFF_TEST_VALUE: the value itself, for a mod whose own timed test takes the N.
+     * sqvfr::qvfr_off_test wraps it. */
     int32_t (*qvfr_off_test)(int32_t when);
 
     /* ---- Appended to ABI 1 (2026-11-28) ---- */
@@ -541,7 +569,8 @@ typedef struct SqvfrHost {
  * Threads: the queries, early_start, instance_created, qvfr_start and the session entries come on the thread that makes
  * the OpenXR call (xrCreateInstance, xrCreateSession...); xrLocateViews' (qvfr_note_views, qvfr_set_gaze,
  * qvfr_jitter_views) and xrEndFrame's (frame_end, qvfr_frame_end, qvfr_take_frame, and the live qvfr_set_* calls right
- * after it) on the threads the game calls those on, which in many games aren't the thread that draws. Anything an entry
+ * after it) on the threads the game calls those on, which in many games aren't the thread that draws; with the D3D12
+ * compositor, qvfr_take_frame comes when the game releases its eye image. Anything an entry
  * hands to your D3D11 observers crosses threads: make it atomic or lock it. */
 typedef struct SqvfrMod {
     uint32_t size; /* sizeof(SqvfrMod) as the mod was built */
@@ -598,8 +627,9 @@ typedef struct SqvfrMod {
 
     /* First-party: the layer was loaded at the game's first vkCreateInstance (an early load), under the loader lock. */
     void (*early_start)(void* self, const wchar_t* ini);
-    /* xrCreateInstance, before qvfr_start: `ini` the launch's settings copy, `mode` the QVFR mode in effect ("off" for a
-     * launch without QVFR). Check the game build here; log a line (ladder rung 2). */
+    /* xrCreateInstance, before qvfr_start: `ini` the launch's settings copy, `mode` the core's own QVFR mode in effect
+     * ("off" for a launch without it; also "off" on the focus-image path, where your focus_images table runs QVFR).
+     * Check the game build here; log a line (ladder rung 2). */
     void (*instance_created)(void* self, const wchar_t* ini, const wchar_t* mode);
     /* xrEnumerateViewConfigurationViews (stereo), after qvfr_start: the eye image size the core offered the game (with
      * QVFR, the layout's: taller with eye columns). host->view_rect answers from here on. */
@@ -609,7 +639,8 @@ typedef struct SqvfrMod {
     /* xrCreateSession with a D3D11 binding, when the core composes D3D11 views or observes_d3d11 is 1: the game's
      * device (the core holds no reference for you: AddRef what you keep). Install your D3D11 hooks here. */
     void (*d3d11_session)(void* self, void* device);
-    /* 1: xrBeginSession succeeded (views can be located from now); 0: the session is being created or destroyed. */
+    /* 1: xrBeginSession succeeded (views can be located from now); 0: at xrCreateSession (before session_created) and
+     * at xrDestroySession. */
     void (*session_running)(void* self, int32_t running);
     /* xrDestroySession: let go of everything of the session (uninstall hooks, release the device's objects). A game
      * may create another session later in the same process. */
@@ -666,7 +697,8 @@ typedef struct SqvfrMod {
      * holding the frame's four views, the game's two eye images (`eyes`) copied in, and each view's region in it
      * (u0, v0, du, dv; view e the outer view of eye e, e + 2 its focus view). Null: nothing to compose this frame. */
     void* (*qvfr_views_atlas)(void* self, void* const eyes[2], float uv[4][4]);
-    /* The record of the next frame to compose, in drawing order (the core takes one each xrEndFrame). 0: none, and the
+    /* The record of the next frame to compose, in drawing order (the core takes one per frame it composes: the D3D11
+     * compositor in xrEndFrame, the D3D12 one when the game releases its eye image, on that thread). 0: none, and the
      * core composes each focus box of the set size centred on its eye's view axis (a fixed box: the demo). Record
      * frames once the box moves (eye tracking) or the views change size per frame. */
     int32_t (*qvfr_take_frame)(void* self, SqvfrViews4Frame* frame);

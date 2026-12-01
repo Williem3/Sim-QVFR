@@ -74,7 +74,8 @@ game's own code or memory. To live beside the core's D3D11 hooks:
 - **Don't hook the `ID3D11DeviceContext` functions the core observes** (the `SQVFR_D3D11_*` list in `mod_api.h`):
   ask for them with `host->d3d11_hooks_install` instead. The core detours them in d3d11's code (d3d11 rewrites the
   context's vtable as it runs, so a vtable hook on the immediate context misses calls), and two detours on one function
-  fight.
+  fight. The core hooks them only once your mod calls `d3d11_hooks_install`: a mod that never does may hook them
+  itself. Never both.
 - Everything else is yours to hook: the device (resource and shader creation), the DXGI swap chain, deferred contexts,
   and all of D3D12.
 - Your own D3D11 calls on the hooked context outside an observer (in `frame_end`, a thread of yours) go between
@@ -139,8 +140,10 @@ NVIDIA multi-view or the core's instancing (`multi_view_shaders_*`, `nvapi_*`) i
   the game's command lists again into focus-sized targets) and hands it over; the core composes the two. Your mod
   answers `has_qvfr` 1 and returns a table from `focus_images` (`sqvfr::FocusImages`, `focus_images_table`); the
   launch must be in QVFR mode (the launcher's default). The core then runs the game's eyes as without its own views4
-  (`qvfr_start` isn't called) and calls the table instead. What the game must submit: one double-wide D3D12 swapchain
-  image, each eye its half (single-sample, not an array).
+  (`qvfr_start` isn't called, and `instance_created`'s `mode` reads "off") and calls the table instead. The eye size
+  the game is offered comes to `views_offered` before `start`. What the game must submit: one double-wide D3D12
+  swapchain image, each eye its half (single-sample, not an array). D3D12 only: a D3D11 mod returns no table (one that
+  does gets no QVFR, and the log says `...'s mod offers focus images, a D3D12 path, but the game is D3D11`).
 - **Four views in the game's image**: the D3D12 compositor composes a double-wide eye image holding all four views
   (`qvfr_composable` at its default, `"image": "doubleWide"`, frame records as on D3D11). No game uses this today, so
   it is untested with a new one.
@@ -186,7 +189,9 @@ The focus-image table's entries (`mod_api.h` `SqvfrFocusImages` has each in full
 **Instanced (single-pass) stereo.** Open to community mods. The core has the layout for it (`qvfr_one_view_size`: all
 four views at one size in eye columns) and, on D3D11, the instancing backend of `multi_view_shaders_*`. The blocker
 today: the core's compositors read each eye's image as one plain 2D texture, so a game that submits its eyes as slices
-of a texture array isn't composed (the D3D12 compositor refuses it and logs why). On D3D11 a mod can get round it with
+of a texture array isn't composed (the D3D12 compositor refuses it: the log says `quad: eye target <w>x<h> has
+array=<n> samples=<n>, which the compositor cannot read`, or `... is not ACE's double-wide eye target; not adopted` for
+an image that isn't double-wide). On D3D11 a mod can get round it with
 `qvfr_separate_views` and an atlas texture of its own (`qvfr_views_atlas`, the slices copied in). That is untested.
 
 **Vulkan and OpenGL games:** nothing in this SDK covers them yet.
@@ -317,12 +322,13 @@ The less your mod does, the more of this works without extra code. The order to 
 4. `qvfr_start`, right after, when `has_qvfr` is 1: QVFR's launch settings. 0 refuses (call `host->qvfr_off` first).
 5. `views_offered` at xrEnumerateViewConfigurationViews: the eye image size the core offered. `host->view_rect`
    answers from here on.
-6. `session_created`, then `d3d11_session` with the game's device (a D3D11 game, when the core composes it or
+6. `session_running(0)`, then `session_created`, then `d3d11_session` with the game's device (a D3D11 game, when the core composes it or
    `observes_d3d11` is 1; AddRef what you keep): install your D3D11 hooks here.
 7. `session_running(1)` once xrBeginSession succeeded.
 8. Every frame: `qvfr_note_views`, `qvfr_set_gaze`, `qvfr_jitter_views` at xrLocateViews; your observers while the game
-   draws; at xrEndFrame `frame_end`, `qvfr_frame_end`, the core taking your frame record (`qvfr_take_frame`), then any
-   live change (`qvfr_set_live`, `qvfr_set_live_layout`, ...).
+   draws; at xrEndFrame `frame_end`, `qvfr_frame_end`, the core taking your frame record (`qvfr_take_frame`; with the
+   D3D12 compositor, earlier, when the game releases its eye image), then any live change (`qvfr_set_live`,
+   `qvfr_set_live_layout`, ...).
 9. `session_running(0)` and `session_destroyed` at xrDestroySession: uninstall your hooks, release the session's
    objects. A game may create another session in the same process: steps 6-9 again.
 
@@ -390,7 +396,9 @@ the wrong size.
 `host->view_rect(view, width, height)` gives each view's pixel rect for whichever you chose.
 
 **`antiCheat`** lists up to 4 of the game's anti-cheat process names (`"EasyAntiCheat_EOS.exe"`): while one runs,
-Sim-QVFR stays off in that launch and only logs (section 9).
+Sim-QVFR stays off in that launch and only logs (section 9). The core knows a launch is protected only by these names:
+without them it loads your mod beside a running anti-cheat. That is why a mod that patches a game with an anti-cheat
+must list them.
 
 The launcher lists the game once the mod is added, and the core loads your DLL when that exe starts OpenXR (after the
 player approves it). A mod can't take a game Sim-QVFR already has (its id or its exe, section 1), nor another mod's.
@@ -419,7 +427,8 @@ Every entry can also have `label`, `help` (the line under it), `tooltip` (shown 
 naming another toggle, choice, slider or number with one of `equals`, `not_equals`, `in` (a list), `above`, `below`:
 `"show_if": { "key": "mode", "equals": "fine" }`. A hidden entry isn't shown; a disabled one is greyed out with what
 it waits for. A section's condition applies to every entry in it. Keys are a-z, 0-9 and `_`, up to 32; a section, a
-static text and an image need none. Labels are shown as you write them (not translated).
+static text and an image need none. Labels are shown as you write them (not translated). A value is read back up to
+127 characters (a longer one reads as not set).
 
 Read them in the mod with `sqvfr::setting_on(host, "key", default)`, `sqvfr::setting_choice(host, "key", "default")`,
 `sqvfr::setting_float(host, "key", default)` and `sqvfr::setting_int(host, "key", default)`. A mod sees only its own
@@ -487,7 +496,8 @@ A player adds a mod by dropping its zip on the launcher, or with **Settings > Mo
 - `mod.json` (schema: `schemas/mod.schema.json`), with an `id` of a-z, 0-9, `_` and `-` (up to 32 characters), and
   its `source` and `license` (below);
 - the DLL that `mod.json`'s `dll` names (`sim-qvfr-<id>.dll`);
-- optionally `settings.json`, `layout.json`, your assets, and a `SHA256.txt` (lines of `<sha256>  <file>`; when
+- optionally `settings.json`, `layout.json`, your assets, and a `SHA256.txt` (lines of `<sha256>  <file>`, README.md
+  section 7 has a command; when
   present, every file must match it).
 
 Put the files at the zip's root, or in one folder. Use one mod per zip, under 64 MB. `sqvfr_add_mod`'s

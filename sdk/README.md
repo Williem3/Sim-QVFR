@@ -196,10 +196,16 @@ What Sim-QVFR does about it (and what your players see):
   source**) before they add it and on your game's card. The repository holds everything needed to build the DLL you
   ship: keep that promise, players and reviewers rely on it.
 - **Public files hold how the game draws, never its code** (AGENTS.md section 2): exe hashes, shader checksums, pass
-  patterns, OpenXR sizes. No addresses, offsets or anything about an anti-cheat.
+  patterns, OpenXR sizes, and byte patterns (signatures) a code-patching mod finds its places by. No addresses,
+  offsets or anything about an anti-cheat.
 - **Publish the zip** as a release of your repository. Players drop it on the launcher, then approve it.
 - Optional: put a `SHA256.txt` in the zip (`<sha256>  <file>` per line, for every other file), so a damaged download
-  is refused. `sqvfr_add_mod` doesn't make one yet.
+  is refused. `sqvfr_add_mod` doesn't make one yet. To add one, build, then make the zip yourself in PowerShell from
+  your mod folder (`build\mods\Release\<id>`), and delete `SHA256.txt` there before the next build:
+  ```
+  Get-ChildItem -File | Where-Object Name -ne 'SHA256.txt' | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" } | Set-Content SHA256.txt -Encoding ascii
+  Compress-Archive -Path * -DestinationPath ..\..\..\sqvfr-mod-<id>-<version>.zip -Force
+  ```
 
 ## 8. Publishing updates
 
