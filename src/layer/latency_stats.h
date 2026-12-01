@@ -1,9 +1,6 @@
-// Frame latency over a window (the bridge's 15 s summaries; the layer's own paths with the bridge off): each kind's
-// samples (ns), their median, 95th percentile and maximum, as one log text. Latency here is the slot's display time
-// (the runtime's predicted display) less the start of the frame whose content it shows, both in the runtime's clock
-// (layer/xr_clock.h converts ours): the game's xrWaitFrame return for a frame shown as rendered (sync, the full rate,
-// fixed 2x's real frames), its frame start (xrBeginFrame) for the bridge's free-running slots. A pushed slot's
-// content is moved forward by its push, so its effective latency (logged as "pushed") is that less the push.
+// Frame latency over a window (layer/frame_latency.h's 15 s summaries): each kind's samples (ns), their median, 95th
+// percentile and maximum, as one log text. Latency here is the slot's display time (the runtime's predicted display)
+// less the start of the frame whose content it shows, both in the runtime's clock (layer/xr_clock.h converts ours).
 #pragma once
 
 #include <algorithm>
@@ -17,9 +14,9 @@ namespace simqvfr::layer {
 class LatencyStats {
 public:
     // The kinds, in the order they are logged; their names in the log and the CSV.
-    enum Kind { Sync, Fresh, Pushed, Repeated, Push, Real, Generated, kKinds };
+    enum Kind { Push, Real, Generated, kKinds };
     static const char* name(Kind k) {
-        static const char* names[kKinds] = {"sync", "fresh", "pushed", "repeated", "push", "real", "generated"};
+        static const char* names[kKinds] = {"push", "real", "generated"};
         return names[k];
     }
     void add(Kind k, int64_t ns) {
@@ -49,7 +46,7 @@ public:
         f.max = static_cast<double>(v.back()) / 1e6;
         return f;
     }
-    // "fresh p50 31.2, p95 35.0, max 40.1 ms (1021); pushed ..." for the kinds with samples.
+    // "real p50 31.2, p95 35.0, max 40.1 ms (1021); generated ..." for the kinds with samples.
     std::string text() const {
         std::string out;
         char part[128];

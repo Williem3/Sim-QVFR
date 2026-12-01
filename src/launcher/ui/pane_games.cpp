@@ -423,15 +423,19 @@ Card own_fg_card() {
                  false, Applies::Live);
         if (app.s.ownFgAuto) {
             const int below = kFramegenAutoBelow.clamp(app.s.ownFgBelow);
-            b.slider({kOwnFgBelow, tr(L"Use 2x below"), below, L"%",
-                      trf(L"Of the headset’s refresh: {fps72} fps at 72 Hz, {fps90} at 90 Hz. Under it, frames are made; "
-                          L"set it lower to ride out dips at the full rate.",
-                          {{L"fps72", std::to_wstring(static_cast<int>(std::lround(72.0 * below / 100.0)))},
-                           {L"fps90", std::to_wstring(static_cast<int>(std::lround(90.0 * below / 100.0)))}})});
-            b.slider({kOwnFgHeadroom, tr(L"Headroom before full rate"), kFramegenAutoHeadroom.clamp(app.s.ownFgHeadroom),
-                      L"%",
-                      tr(L"How much of a refresh the game must leave free before every frame is its own again. Less "
-                         L"returns sooner but may fall back; more waits for a clearly lighter scene.")});
+            // Their descriptions wrap under the label (SliderSpec::desc), not on the value's line.
+            b.slider({.id = kOwnFgBelow,
+                      .label = tr(L"Use 2x below"),
+                      .value = below,
+                      .desc = trf(L"Of the headset’s refresh: {fps72} fps at 72 Hz, {fps90} at 90 Hz. Under it, frames are "
+                                  L"made; set it lower to ride out dips at the full rate.",
+                                  {{L"fps72", std::to_wstring(static_cast<int>(std::lround(72.0 * below / 100.0)))},
+                                   {L"fps90", std::to_wstring(static_cast<int>(std::lround(90.0 * below / 100.0)))}})});
+            b.slider({.id = kOwnFgHeadroom,
+                      .label = tr(L"Headroom before full rate"),
+                      .value = kFramegenAutoHeadroom.clamp(app.s.ownFgHeadroom),
+                      .desc = tr(L"How much of a refresh the game must leave free before every frame is its own again. "
+                                 L"Less returns sooner but may fall back; more waits for a clearly lighter scene.")});
         }
         if (app.s.turbo)
             b.note(tr(L"Frame generation stays off while Turbo mode is on (the CPU card): one of them paces the game."));
