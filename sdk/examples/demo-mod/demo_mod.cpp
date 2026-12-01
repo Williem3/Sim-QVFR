@@ -16,10 +16,17 @@
 //      configured size in the middle of the eye's field of view, which is exactly the part step 3 draws.
 // What it recognises the game by (its fingerprint): the pass pattern (one viewport per eye pass, each eye's half of
 // the target) and, when kKnownBuilds lists any, the exe's SHA-256. Never an address.
+//
+// What carries over to a real game, and what doesn't (AGENTS.md section 2, "What the demo covers"): the demo game
+// draws each eye in one forward pass with no post-processing and no shadow passes, so a viewport the eye's size is
+// always an eye pass. A real game has other passes that size: tell its scene pass by what it binds (targets,
+// formats, depth). Drawing every draw twice (step 3) doubles the game's draw calls; multi-view (multi_view_shaders_*,
+// nvapi_*) draws both views in one. A game that sets its own scissor rects needs the scissors observer too.
 #include <windows.h>
 #include <bcrypt.h>
 #include <d3d11_1.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -76,9 +83,12 @@ public:
     bool qvfr_start(const SqvfrQvfrStart& start) override {
         focusX_ = start.focusFraction;
         focusY_ = start.focusFractionY > 0 ? start.focusFractionY : start.focusFraction;
-        log("demo mod: QVFR at a fixed size, focus box %.0f%% x %.0f%% of the eye", 100 * focusX_, 100 * focusY_);
+        log("demo mod: QVFR at a fixed size, focus box %.0f%% x %.0f%% of the eye", 100 * focusX_.load(),
+            100 * focusY_.load());
         return true;
     }
+    // Called at the end of xrEndFrame, and qvfr_note_views at xrLocateViews: in many games another thread than the one
+    // drawing (the observers below). So what they hand over is atomic (AGENTS.md section 6, "Threads").
     void qvfr_set_live(double focusFraction, double focusFractionY, double, bool) override {
         focusX_ = focusFraction;  // the box's size, changed live (the headset menu)
         focusY_ = focusFractionY > 0 ? focusFractionY : focusFraction;
@@ -161,7 +171,8 @@ public:
     }
 
 private:
-    // RSSetViewports: an eye pass's viewport (one, the eye's half of the target) becomes its outer view's rect.
+    // RSSetViewports: an eye pass's viewport (one, the eye's half of the target) becomes its outer view's rect. The
+    // size check is enough in the demo game only: a real game recognises its scene pass by its bindings.
     static int32_t on_viewports(void*, uint32_t count, const void* in, void* out) {
         DemoMod& m = *self;
         const auto* vp = static_cast<const D3D11_VIEWPORT*>(in);
@@ -203,8 +214,11 @@ private:
         // The focus view's rect, and the viewport that puts the focus box's part of the eye on it: the eye's NDC of the
         // box's edges (tangents -hw..hw and -hh..hh about the view's axis), stretched over the rect.
         const SqvfrRect& f = m.rects_[m.eye_ + 2];
-        const float* t = m.tan_[m.eye_];  // left, right, up, down
-        const float hw = (t[1] - t[0]) * static_cast<float>(m.focusX_) / 2, hh = (t[2] - t[3]) * static_cast<float>(m.focusY_) / 2;
+        float t[4];  // the eye's left, right, up and down tangents
+        for (int i = 0; i < 4; ++i)
+            t[i] = m.tan_[m.eye_][i].load(std::memory_order_relaxed);
+        const float hw = (t[1] - t[0]) * static_cast<float>(m.focusX_.load()) / 2,
+                    hh = (t[2] - t[3]) * static_cast<float>(m.focusY_.load()) / 2;
         const float x0 = (2 * -hw - (t[1] + t[0])) / (t[1] - t[0]), x1 = (2 * hw - (t[1] + t[0])) / (t[1] - t[0]);
         const float y0 = (2 * hh - (t[2] + t[3])) / (t[2] - t[3]), y1 = (2 * -hh - (t[2] + t[3])) / (t[2] - t[3]);
         D3D11_VIEWPORT zoom = m.outer_;
@@ -326,9 +340,9 @@ private:
     const SqvfrHost* host_;
     Settings s_;
     SqvfrRect rects_[4] = {};  // where the core puts the four views in the game's target (view_rect)
-    double focusX_ = 0.35, focusY_ = 0.35;
+    std::atomic<double> focusX_{0.35}, focusY_{0.35};  // written by qvfr_start / qvfr_set_live, read while drawing
     int eyeW_ = 0, eyeH_ = 0;
-    float tan_[2][4] = {{-1, 1, 1, -1}, {-1, 1, 1, -1}};
+    std::atomic<float> tan_[2][4] = {{-1, 1, 1, -1}, {-1, 1, 1, -1}};  // written by qvfr_note_views
     bool hooked_ = false, recognised_ = false;
     int eye_ = -1;              // the eye pass being drawn, -1: none
     bool marked_ = false;       // its focus view framed ("marked")
