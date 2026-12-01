@@ -20,12 +20,25 @@ struct OsdPlacement {
     bool abTable = false;  // [osd] ab_table: the card shows the showcase's A/B table (showcase.h) instead
     // [osd] style=compact: one slim row (frame rate, GPU, CPU, the clock) instead of the full card (style=full).
     bool compact = false;
-    // [overlay] look_to_show, look_to_show_dim (look_to_show.h): the overlay's and the clock's cards fade out until
-    // looked at, to look_to_show_dim percent opacity (0..kLookDimMax; 0 hidden). Read and written with [osd].
+    // [osd] look_to_show, look_to_show_dim (look_to_show.h): the card fades out until looked at, to look_to_show_dim
+    // percent opacity (0..kLookDimMax; 0 hidden). The clock has its own ([clock]).
     bool lookToShow = false;
     int lookDim = 0;
     bool operator==(const OsdPlacement&) const = default;
 };
+
+// The overlay hotkey's step (Ctrl+Alt+P by default): off, then compact, then full, then off again.
+inline OsdPlacement osd_hotkey_step(OsdPlacement p) {
+    if (!p.enabled) {
+        p.enabled = true;
+        p.compact = true;
+    } else if (p.compact) {
+        p.compact = false;
+    } else {
+        p.enabled = false;
+    }
+    return p;
+}
 inline constexpr int kOsdYawMax = 35, kOsdPitchMax = 30, kOsdWidthMin = 12, kOsdWidthMax = 45;
 OsdPlacement read_osd_placement(const wchar_t* ini);
 bool write_osd_placement(const wchar_t* ini, const OsdPlacement& placement);
@@ -37,6 +50,8 @@ struct ClockPlacement {
     bool enabled = false;
     int yaw = 22, pitch = -23, width = 8;
     bool hour24 = false;
+    bool lookToShow = false;  // [clock] look_to_show, look_to_show_dim: as the overlay's ([osd]), for this card
+    int lookDim = 0;
     bool operator==(const ClockPlacement&) const = default;
 };
 inline constexpr int kClockYawMax = kOsdYawMax, kClockPitchMax = kOsdPitchMax, kClockWidthMin = 4, kClockWidthMax = 20;

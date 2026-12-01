@@ -509,7 +509,8 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     check(moved.yaw == -24 && moved.pitch == -23 && moved.width == 21 && reread.placement == moved &&
               line_of(moving, MenuItem::MenuYaw).value == L"24° left",
           "the menu moves itself: left 2 degrees and 1 degree wider, written to [menu] and read back");
-    {  // The overlay's style and look to show: on the Headset page while a card shows, written to [osd] and [overlay].
+    {  // The overlay's style and each card's look to show: on the Headset page while that card shows, written to [osd]
+       // and [clock].
         SettingsMenu look;
         go(look, MenuPage::Headset);
         look.values.overlay.enabled = true;
@@ -543,8 +544,31 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         SettingsMenu clockOnly;
         go(clockOnly, MenuPage::Headset);
         clockOnly.values.clock.enabled = true;
-        check(has(clockOnly, MenuItem::LookToShow) && !has(clockOnly, MenuItem::OverlayStyle),
-              "the clock alone: look to show, no overlay style");
+        check(has(clockOnly, MenuItem::ClockLookToShow) && !has(clockOnly, MenuItem::LookToShow) &&
+                  !has(clockOnly, MenuItem::OverlayStyle) && !has(clockOnly, MenuItem::ClockLookDim),
+              "the clock alone: its own look to show, not the overlay's, no overlay style");
+        // The clock's own look to show and opacity, apart from the overlay's.
+        look.values.eyeTracking = true;
+        look.values.clock.enabled = true;
+        pick(look, MenuItem::ClockLookToShow);
+        menu_key(look, MenuKey::Right);
+        pick(look, MenuItem::ClockLookDim);
+        menu_key(look, MenuKey::Right);
+        menu_key(look, MenuKey::Right);
+        check(line_of(look, MenuItem::ClockLookToShow).value == L"On" && line_of(look, MenuItem::ClockLookDim).value == L"20%" &&
+                  look.values.overlay.lookDim == kLookDimMax,
+              "the clock's look to show on at 20%, the overlay's 60% left as it was");
+        const auto bothIni = (std::filesystem::temp_directory_path() / L"simqvfr_menu_look2.ini").wstring();
+        write_menu_values(bothIni.c_str(), look.values);
+        const ClockPlacement clockWritten = read_clock_placement(bothIni.c_str());
+        const OsdPlacement overlayWritten = read_osd_placement(bothIni.c_str());
+        DeleteFileW(bothIni.c_str());
+        check(clockWritten.lookToShow && clockWritten.lookDim == 20 && overlayWritten.lookDim == kLookDimMax,
+              "each card's look to show written to its own section");
+        pick(look, MenuItem::LookToShow);
+        menu_key(look, MenuKey::Right);
+        check(!look.values.overlay.lookToShow && look.values.clock.lookToShow,
+              "the overlay's look to show off, the clock's stays on");
     }
     {  // Vision (a game with one eye off, LMU): the Picture page's last card.
         SettingsMenu e;

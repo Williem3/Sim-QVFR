@@ -310,6 +310,7 @@ void activate(Ctl id, int option) {
     case kOsdOn: app.s.osd.enabled = !app.s.osd.enabled; changed(); return;
     case kOsdCompact: app.s.osd.compact = !app.s.osd.compact; changed(); return;
     case kLookToShow: app.s.osd.lookToShow = !app.s.osd.lookToShow; changed(); return;
+    case kClockLook: app.s.clock.lookToShow = !app.s.clock.lookToShow; changed(); return;
     case kClockOn: app.s.clock.enabled = !app.s.clock.enabled; changed(); return;
     case kClock24: app.s.clock.hour24 = !app.s.clock.hour24; changed(); return;
     case kHotkeyFooter: app.s.hotkeyFooter = !app.s.hotkeyFooter; changed(); return;
@@ -584,6 +585,7 @@ bool space_control(Ctl id) {
     case kOsdOn:
     case kOsdCompact:
     case kLookToShow:
+    case kClockLook:
     case kClockOn:
     case kClock24:
     case kHotkeyFooter:

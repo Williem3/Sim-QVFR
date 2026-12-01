@@ -1,6 +1,6 @@
-// Look to show ([overlay] look_to_show, look_to_show_dim; osd.h's OsdPlacement): the always-on info cards (the
-// performance overlay's and the clock's) fade out until the player looks at them, then fade in. Not the settings menu,
-// not a notice (Sim-QVFR is off): those always show.
+// Look to show ([osd] and [clock] look_to_show, look_to_show_dim; osd.h): the always-on info cards (the performance
+// overlay's and the clock's, each its own switch and opacity) fade out until the player looks at them, then fade in.
+// Not the settings menu, not a notice (Sim-QVFR is off): those always show.
 //
 // The pure part, for the layer (layer/overlay.cpp) and tests/look_to_show_test.cpp: where a gaze ray falls against a
 // card, the reveal's state machine (hysteresis, hold, fades, the fallbacks), the coarse opacity levels the layer uploads,
@@ -18,7 +18,7 @@
 
 namespace simqvfr {
 
-// [overlay] look_to_show_dim: the cards' opacity while not looked at, percent (0: hidden). The headset menu steps it.
+// look_to_show_dim: a card's opacity while not looked at, percent (0: hidden). The headset menu steps it.
 inline constexpr int kLookDimMax = 60, kLookDimStep = 10;
 
 // A card shows when the gaze comes within kLookEnterDeg of its edge, and stays while the gaze is within kLookLeaveDeg

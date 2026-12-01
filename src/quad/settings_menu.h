@@ -88,9 +88,10 @@ enum class MenuItem {
     // The Headset page's Showcase section, for a game with it (MenuLaunch::showcase): Stock or QVFR ([quad] stock), and
     // the overlay's card as the A/B table ([osd] ab_table; quad/showcase.h).
     ShowcaseStock, AbTable,
-    // The Headset page's overlay style ([osd] style: full or compact), and look to show ([overlay] look_to_show and
-    // look_to_show_dim, look_to_show.h): the overlay's and the clock's cards shown when looked at, and their opacity else.
-    OverlayStyle, LookToShow, LookToShowDim,
+    // The Headset page's overlay style ([osd] style: full or compact), and look to show (look_to_show.h) for each card:
+    // the overlay's ([osd] look_to_show, look_to_show_dim) and the clock's ([clock]), shown when looked at, and their
+    // opacity else.
+    OverlayStyle, LookToShow, LookToShowDim, ClockLookToShow, ClockLookDim,
     // The pages' section headers: the launcher's card names, drawn as small headings, never selected (menu_key skips
     // them). Each page is a launcher tab, its sections that tab's cards.
     HeadResolution, HeadFoveation, HeadView, HeadDlss, HeadNr, HeadCheeky, HeadFg, HeadMenu, HeadOverlay, HeadClock,

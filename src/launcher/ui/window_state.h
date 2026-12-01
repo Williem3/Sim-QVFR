@@ -79,8 +79,8 @@ enum Ctl {
     kNrFocusScale, kNrEdgeBlend, kNrPeriphery, kNrPeripheryScale, kNrPeripheryCoverage, kNrLimit,
     // The performance overlay ([osd], Headset menu pane).
     kOsdOn, kOsdYaw, kOsdPitch, kOsdSize, kOsdPanel,
-    // Its style ([osd] style) and look to show ([overlay] look_to_show, look_to_show_dim; the clock's card too).
-    kOsdCompact, kLookToShow, kLookDim,
+    // Its style ([osd] style) and look to show ([osd] look_to_show, look_to_show_dim); the clock's own ([clock]).
+    kOsdCompact, kLookToShow, kLookDim, kClockLook, kClockLookDim,
     // The clock ([clock], Headset pane).
     kClockOn, kClockYaw, kClockPitch, kClockSize, kClockPanel, kClock24,
     // Sharpening ([quad] sharpen_percent, Resolution pane).

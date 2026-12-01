@@ -55,13 +55,13 @@ Card overlay_card() {
                                    : tr(L"Off: the full card with the frame graph and details."));
         b.toggle(kLookToShow, tr(L"Look to show"), app.s.osd.lookToShow,
                  app.s.osd.lookToShow
-                     ? tr(L"The overlay and the clock fade out until you look at them. Needs eye tracking: without it "
-                          L"they stay visible.")
-                     : tr(L"Off: the overlay and the clock always show."));
+                     ? tr(L"The overlay fades out until you look at it. Needs eye tracking: without it, it stays "
+                          L"visible.")
+                     : tr(L"Off: the overlay always shows."));
         b.reveal(kLookToShow, app.s.osd.lookToShow, tr(L"Look to show"), {tr(L"Hidden opacity")}, [](Body& r) {
             r.slider({kLookDim, tr(L"Hidden opacity"), app.s.osd.lookDim, L"%"});
         });
-        b.note(tr(L"Ctrl+Alt+P in the game turns it on and off; the headset menu’s Headset page moves it too."));
+        b.note(tr(L"Ctrl+Alt+P in the game steps it off, compact, full; the headset menu’s Headset page moves it too."));
     };
     c.reset = [](Settings& s) { s.osd = OsdPlacement{}; };
     return c;
@@ -78,6 +78,13 @@ Card clock_card() {
             r.sliders({kClockYaw, tr(L"Horizontal"), app.s.clock.yaw, L"°"},
                       {kClockPitch, tr(L"Vertical"), app.s.clock.pitch, L"°"});
             r.slider({kClockSize, tr(L"Size"), app.s.clock.width, L"°"});
+        });
+        b.toggle(kClockLook, tr(L"Look to show"), app.s.clock.lookToShow,
+                 app.s.clock.lookToShow
+                     ? tr(L"The clock fades out until you look at it. Needs eye tracking: without it, it stays visible.")
+                     : tr(L"Off: the clock always shows."));
+        b.reveal(kClockLook, app.s.clock.lookToShow, tr(L"Look to show"), {tr(L"Hidden opacity")}, [](Body& r) {
+            r.slider({kClockLookDim, tr(L"Hidden opacity"), app.s.clock.lookDim, L"%"});
         });
         b.toggle(kClock24, tr(L"24-hour clock"), app.s.clock.hour24,
                  app.s.clock.hour24 ? tr(L"21:47, on this card and the overlay’s.") : tr(L"9:47 PM, on this card and the overlay’s."));

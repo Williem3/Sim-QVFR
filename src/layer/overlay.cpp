@@ -277,7 +277,8 @@ void osd_place() {
 
 // ---- Look to show (quad/look_to_show.h) ---------------------------------------------------------------------------
 
-// This frame's eye gaze for the cards: the latest held gaze (views.cpp pick_gaze) while it is fresh.
+// This frame's look to show for one card (its own [osd] or [clock] switch and opacity), and the eye gaze for it: the
+// latest held gaze (views.cpp pick_gaze) while it is fresh.
 struct LookNow {
     bool on = false, gazeValid = false;
     LookVec gaze;
@@ -285,10 +286,10 @@ struct LookNow {
     int64_t nowMs = 0;
 };
 
-LookNow look_now(int64_t now) {
+LookNow look_now(int64_t now, bool on, int dimPercent) {
     LookNow l;
-    l.on = osd.placement.lookToShow;
-    l.dim = std::clamp(osd.placement.lookDim, 0, kLookDimMax) / 100.0;
+    l.on = on;
+    l.dim = std::clamp(dimPercent, 0, kLookDimMax) / 100.0;
     l.nowMs = now * 1000 / qpc_ms(1000);
     const int64_t at = osd.lookGazeQpc.load(std::memory_order_acquire);
     l.gazeValid = at != 0 && now - at < qpc_ms(kLookGazeLostMs);
@@ -296,9 +297,10 @@ LookNow look_now(int64_t now) {
               osd.lookGazeZ.load(std::memory_order_relaxed)};
     if (l.on && !osd.lookPathLogged) {
         osd.lookPathLogged = true;
-        logf("look to show: on (%d%% when not looked at); fades %s; the cards are head-locked, so without an eye gaze "
-             "sample for %lld ms they stay fully visible",
-             osd.placement.lookDim,
+        logf("look to show: on (the overlay %s at %d%%, the clock %s at %d%% when not looked at); fades %s; the cards are "
+             "head-locked, so without an eye gaze sample for %lld ms they stay fully visible",
+             osd.placement.lookToShow ? "on" : "off", osd.placement.lookDim, clockCard.placement.lookToShow ? "on" : "off",
+             clockCard.placement.lookDim,
              osd.colorScaleBias ? "as the layers' colour scale (XR_KHR_composition_layer_color_scale_bias)"
                                 : "re-uploaded in steps (no XR_KHR_composition_layer_color_scale_bias on the instance)",
              static_cast<long long>(kLookGazeLostMs));
@@ -449,7 +451,7 @@ void osd_hotkey() {
     const bool held = hotkey_held(HotkeyAction::Overlay);
     if (held && !osd.hotkeyHeld) {
         OsdPlacement placement = osd.placement;
-        placement.enabled = !placement.enabled;
+        placement = osd_hotkey_step(placement);  // off, compact, full, off
         wchar_t path[MAX_PATH] = {};  // the launcher's own ini: the next launch starts with it
         const DWORD n = GetEnvironmentVariableW(L"SIM_QVFR_SETTINGS", path, MAX_PATH);
         const std::wstring settings = n > 0 && n < MAX_PATH ? std::wstring(path) : std::wstring();
@@ -786,7 +788,7 @@ const XrCompositionLayerBaseHeader* osd_frame(XrSession session, int64_t now) {
             osd.nextDraw = 0;
         }
     }
-    const LookNow look = look_now(now);
+    const LookNow look = look_now(now, osd.placement.lookToShow, osd.placement.lookDim);
     const double opacity = card_opacity(osd.look, osd.layer, osd.placement.yaw, osd.placement.pitch, look);
     const bool shown = card_look_frame(osd.look, osd.layer, opacity, look, [](const std::vector<uint32_t>& pixels) {
         PanelUpload* up = pixels.size() == static_cast<size_t>(kOsdCompactWidth) * kOsdCompactHeight
@@ -922,8 +924,9 @@ void clock_placement_changed(const ClockPlacement& placement) {
     if (clockCard.read && placement == clockCard.placement)
         return;
     if (clockCard.read || placement.enabled)
-        logf("clock: %s, %d deg right, %d deg up, %d deg wide, %d-hour", placement.enabled ? "on" : "off", placement.yaw,
-             placement.pitch, placement.width, placement.hour24 ? 24 : 12);
+        logf("clock: %s, %d deg right, %d deg up, %d deg wide, %d-hour; look to show %s, %d%% when not looked at",
+             placement.enabled ? "on" : "off", placement.yaw, placement.pitch, placement.width, placement.hour24 ? 24 : 12,
+             placement.lookToShow ? "on" : "off", placement.lookDim);
     clockCard.placement = placement;
     clockCard.read = true;
     clock_place();
@@ -948,7 +951,7 @@ const XrCompositionLayerBaseHeader* clock_frame(XrSession session) {
         clockCard.look.full = std::make_shared<const std::vector<uint32_t>>(clockCard.drawing.get());
         ++clockCard.look.fullGen;
     }
-    const LookNow look = look_now(qpc_now());
+    const LookNow look = look_now(qpc_now(), clockCard.placement.lookToShow, clockCard.placement.lookDim);
     const double opacity =
         card_opacity(clockCard.look, clockCard.layer, clockCard.placement.yaw, clockCard.placement.pitch, look);
     const bool shown = card_look_frame(clockCard.look, clockCard.layer, opacity, look, [](const std::vector<uint32_t>& pixels) {

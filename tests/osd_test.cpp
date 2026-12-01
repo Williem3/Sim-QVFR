@@ -632,28 +632,62 @@ int SIM_QVFR_TEST_MAIN() {
               "compact: its own size, rounded see-through corners, an opaque middle");
         check((kOsdCompactWidth * 4) % 256 == 0, "compact: its width fits the D3D12 upload's row pitch");
     }
-    {  // [osd] style and [overlay] look_to_show round trip; defaults are today's card
+    {  // [osd] style and look to show, [clock] look to show: round trips; defaults are today's cards
         const std::wstring ini = (std::filesystem::temp_directory_path() / L"simqvfr-osd-look.ini").wstring();
         DeleteFileW(ini.c_str());
         const OsdPlacement d = read_osd_placement(ini.c_str());
-        check(!d.compact && !d.lookToShow && d.lookDim == 0, "style: defaults full, look to show off, hidden at 0%");
+        const ClockPlacement dc = read_clock_placement(ini.c_str());
+        check(!d.compact && !d.lookToShow && d.lookDim == 0 && !dc.lookToShow && dc.lookDim == 0,
+              "style: defaults full, look to show off on both cards, hidden at 0%");
         OsdPlacement p;
         p.enabled = true;
         p.compact = true;
         p.lookToShow = true;
-        p.lookDim = 20;
-        check(write_osd_placement(ini.c_str(), p) && read_osd_placement(ini.c_str()) == p, "style: written and read back");
+        p.lookDim = 0;
+        ClockPlacement c;
+        c.enabled = true;
+        c.lookToShow = true;
+        c.lookDim = 20;
+        check(write_osd_placement(ini.c_str(), p) && read_osd_placement(ini.c_str()) == p &&
+                  write_clock_placement(ini.c_str(), c) && read_clock_placement(ini.c_str()) == c,
+              "style: both cards' settings written and read back, each its own");
         wchar_t style[16] = {};
         GetPrivateProfileStringW(L"osd", L"style", L"", style, 16, ini.c_str());
-        check(std::wstring(style) == L"compact" &&
-                  GetPrivateProfileIntW(L"overlay", L"look_to_show", -1, ini.c_str()) == 1 &&
-                  GetPrivateProfileIntW(L"overlay", L"look_to_show_dim", -1, ini.c_str()) == 20,
-              "style: the keys as documented ([osd] style, [overlay] look_to_show, look_to_show_dim)");
-        WritePrivateProfileStringW(L"overlay", L"look_to_show_dim", L"95", ini.c_str());
+        check(std::wstring(style) == L"compact" && GetPrivateProfileIntW(L"osd", L"look_to_show", -1, ini.c_str()) == 1 &&
+                  GetPrivateProfileIntW(L"osd", L"look_to_show_dim", -1, ini.c_str()) == 0 &&
+                  GetPrivateProfileIntW(L"clock", L"look_to_show", -1, ini.c_str()) == 1 &&
+                  GetPrivateProfileIntW(L"clock", L"look_to_show_dim", -1, ini.c_str()) == 20 &&
+                  GetPrivateProfileIntW(L"overlay", L"look_to_show", -1, ini.c_str()) == -1,
+              "style: the keys as documented ([osd] and [clock] look_to_show, look_to_show_dim; no [overlay])");
+        WritePrivateProfileStringW(L"osd", L"look_to_show_dim", L"95", ini.c_str());
         WritePrivateProfileStringW(L"osd", L"style", L"Compact", ini.c_str());
         const OsdPlacement q = read_osd_placement(ini.c_str());
         check(q.lookDim == 60 && q.compact, "style: the dim clamped to 60%, the style's case ignored");
         DeleteFileW(ini.c_str());
+        // The first test build's shared [overlay] keys: both cards start from them, their own keys win once written.
+        WritePrivateProfileStringW(L"overlay", L"look_to_show", L"1", ini.c_str());
+        WritePrivateProfileStringW(L"overlay", L"look_to_show_dim", L"30", ini.c_str());
+        const OsdPlacement mo = read_osd_placement(ini.c_str());
+        const ClockPlacement mc = read_clock_placement(ini.c_str());
+        check(mo.lookToShow && mo.lookDim == 30 && mc.lookToShow && mc.lookDim == 30,
+              "migration: [overlay] look_to_show and its dim carried to both cards");
+        WritePrivateProfileStringW(L"clock", L"look_to_show", L"0", ini.c_str());
+        check(!read_clock_placement(ini.c_str()).lookToShow && read_osd_placement(ini.c_str()).lookToShow,
+              "migration: a card's own key wins over [overlay]");
+        DeleteFileW(ini.c_str());
+    }
+    {  // The overlay hotkey (Ctrl+Alt+P): off, compact, full, off; its place and look to show kept
+        OsdPlacement p;
+        p.yaw = 5;
+        p.lookToShow = true;
+        const OsdPlacement a = osd_hotkey_step(p), b = osd_hotkey_step(a), c = osd_hotkey_step(b);
+        check(a.enabled && a.compact, "hotkey: off -> compact");
+        check(b.enabled && !b.compact, "hotkey: compact -> full");
+        check(!c.enabled && !c.compact, "hotkey: full -> off");
+        check(osd_hotkey_step(c) == a && c.yaw == 5 && c.lookToShow, "hotkey: and round again, the rest kept");
+        OsdPlacement full;
+        full.enabled = true;
+        check(!osd_hotkey_step(full).enabled, "hotkey: a full card on (as before this) goes off first");
     }
     std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
     return failures ? 1 : 0;
