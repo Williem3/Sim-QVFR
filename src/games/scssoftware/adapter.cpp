@@ -223,13 +223,19 @@ public:
             return;
         dlssSettings_ = s;
         corner_dlss_live(s.on, s.eyePreset, s.focusPreset, s.upscaler, s.focusScale);
-        simqvfr::logf("scs dlss: the player's settings: %s, focus view %s (%d%%), presets: eyes %s, focus view %s, %s%s",
-                      s.on ? "ON" : "off", simqvfr::dlss::focus_mode_name(s.focusScale), s.focusScale,
-                      simqvfr::dlss::preset_name(s.eyePreset), simqvfr::dlss::preset_name(s.focusPreset),
-                      s.upscaler == 1 ? "AMD FSR" : "NVIDIA DLSS",
-                      s.textureSharpening || s.lightGlow ? " (texture sharpening and the lights' glow stay off here: the SCS "
-                                                           "games' DLSS has neither)"
-                                                         : "");
+        if (s.upscaler == 1)  // AMD FSR: no presets; its native AA for DLAA
+            simqvfr::logf("scs dlss: the player's settings: %s, AMD FSR, focus view %s (%d%%)%s", s.on ? "ON" : "off",
+                          s.focusScale >= 100 ? "native AA" : simqvfr::dlss::focus_mode_name(s.focusScale), s.focusScale,
+                          s.textureSharpening || s.lightGlow ? " (texture sharpening and the lights' glow stay off here)"
+                                                             : "");
+        else
+            simqvfr::logf("scs dlss: the player's settings: %s, focus view %s (%d%%), presets: eyes %s, focus view %s, "
+                          "NVIDIA DLSS%s",
+                          s.on ? "ON" : "off", simqvfr::dlss::focus_mode_name(s.focusScale), s.focusScale,
+                          simqvfr::dlss::preset_name(s.eyePreset), simqvfr::dlss::preset_name(s.focusPreset),
+                          s.textureSharpening || s.lightGlow ? " (texture sharpening and the lights' glow stay off here: "
+                                                               "the SCS games' DLSS has neither)"
+                                                             : "");
     }
     const wchar_t* qvfr_dlss_waiting() const override { return dlssConfigured_ ? corner_dlss_waiting() : nullptr; }
     void reference_space_created(XrSpace space, XrReferenceSpaceType type) override {
@@ -342,7 +348,17 @@ private:
         c.run.dllFolder = s.folder;
         c.run.preset = s.focusPreset;
         c.run.eyePreset = s.eyePreset;
+        // [dlss] upscaler: NVIDIA DLSS or AMD FSR, the player's (the launcher's card, the headset menu; live). Without an
+        // NVIDIA RTX card FSR runs whatever it says (corner_dlss_configure: fsrWhereNoDlss). scs_fsr_provider=3: the
+        // newest FSR 3.x even where FSR 4 is offered; scs_fsr_folder: AMD's two DLLs' folder (else beside the layer).
         c.run.upscaler = s.upscaler;
+        c.run.fsrProvider = key(L"scs_fsr_provider", 0) == 3 ? 3 : 0;
+        wchar_t fsrFolder[MAX_PATH] = {};
+        GetPrivateProfileStringW(L"experiment", L"scs_fsr_folder", L"", fsrFolder, MAX_PATH, ini);
+        c.run.fsrFolder = fsrFolder;
+        // scs_fsr_reactive=0: FSR without a reactive mask (by default it gets DLSS's bias mask as one: where the game's
+        // TAA drops its history).
+        c.run.fsrReactive = key(L"scs_fsr_reactive", 1) != 0;
         c.run.lightGlow = 0;  // (the image DLSS takes is the TAA's 0..1: no exposure scale)
         c.run.focusScale = s.focusScale;  // DLAA, or super resolution on the focus view (live)
         c.run.gate = key(L"scs_dlss_gate", 0) != 0;

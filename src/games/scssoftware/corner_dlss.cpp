@@ -25,6 +25,7 @@
 #include "../../dev_build.h"
 #include "../../engine/d3d11_kit.h"
 #include "../../engine/dlss_math.h"
+#include "../../engine/fsr_upscale.h"
 #include "../../i18n.h"
 #include "../../log.h"
 #include "../lmu/mvr_probe.h"
@@ -182,23 +183,33 @@ struct Stamps {  // one frame's anti-aliasing stretches on the GPU, per chain, a
     uint64_t frame = 0;
 };
 
-// The frame's mode for the GPU's series: 0 the game's anti-aliasing on both eyes, else DLSS on both with the focus view
-// drawn at this percent (100 DLAA).
-// drawn at this percent (100 DLAA) plus 1000 x the periphery's preset (NGX's number: K 11, F 6; 0 its default).
-int mode_key(int dlssChains, int gameChains, double scale, int eyePreset) {
+// The frame's mode for the GPU's series: 0 the game's anti-aliasing on both eyes, else our upscaler on both with the
+// focus view drawn at this percent (100 DLAA, FSR's native AA) plus, under DLSS (`backend` 0), 1000 x the periphery's
+// preset (NGX's number: K 11, F 6; 0 its default); under AMD FSR (`backend` 1) 100000 instead (FSR has no presets).
+int mode_key(int dlssChains, int gameChains, double scale, int eyePreset, int backend) {
     if (gameChains == 2 && dlssChains == 0)
         return 0;
     if (dlssChains == 2 && gameChains == 0)
-        return static_cast<int>(std::lround(scale * 100)) + 1000 * std::clamp(eyePreset, 0, 15);
+        return static_cast<int>(std::lround(scale * 100)) +
+               (backend == 1 ? 100000 : 1000 * std::clamp(eyePreset, 0, 15));
     return -1;
 }
 
 std::string mode_label(int key) {
     if (key == 0)
         return "the game's TAA";
+    if (key >= 100000) {
+        const int scale = key % 1000;
+        const std::string provider = simqvfr::fsr::provider_in_use();
+        return "AMD FSR" + (provider.empty() ? std::string() : " (" + provider + ")") + ", focus view " +
+               (scale >= 100 ? std::string("native AA") : std::string(simqvfr::dlss::focus_mode_name(scale)));
+    }
     return std::string("DLSS, focus view ") + simqvfr::dlss::focus_mode_name(key % 1000) + ", periphery preset " +
            simqvfr::dlss::preset_name(key / 1000);
 }
+
+// The upscaler running the chains now, for the log: NVIDIA DLSS or AMD FSR (DlssRun::upscaler as the GPU allows).
+const char* upscaler_now() { return simqvfr::dlss_upscaler_in_use() == 1 ? "AMD FSR" : "DLSS"; }
 
 struct Render {
     bool on = false;          // the player's [dlss] on (live)
@@ -266,6 +277,7 @@ struct Render {
     double drawScale[2] = {1, 1}, frameScale = 1;
     const char* frameWhy = nullptr;  // the first reason a chain of this frame was left to the game
     unsigned srSaidAt = 0;           // the focus view's drawn width last logged under super resolution
+    int backendSaid = -1;            // the upscaler last logged running the chains (0 DLSS, 1 AMD FSR)
     uint64_t evaluationsAt = 0;
     std::map<std::string, uint64_t> whys;  // chains left to the game, by reason
     bool firstRunSaid = false;
@@ -1219,13 +1231,22 @@ bool run_dlss(int k, ID3D11Resource* scene) {
     ++rd.chainsDlss;
     if (!rd.firstRunSaid) {
         rd.firstRunSaid = true;
-        simqvfr::logf("scs dlss: frame %llu: DLSS RUNNING: the %s eye's chain through it (corner %ux%u%s)",
-                      static_cast<unsigned long long>(rd.frame), eye ? "right" : "left", cw, ch, focus ? ", focus view beside" : "");
+        simqvfr::logf("scs dlss: frame %llu: %s RUNNING: the %s eye's chain through it (corner %ux%u%s)",
+                      static_cast<unsigned long long>(rd.frame), upscaler_now(), eye ? "right" : "left", cw, ch,
+                      focus ? ", focus view beside" : "");
+    }
+    // Each new upscaler (a live switch between DLSS and FSR), once.
+    if (const int backend = simqvfr::dlss_upscaler_in_use(); backend != rd.backendSaid) {
+        if (rd.backendSaid >= 0)
+            simqvfr::logf("scs dlss: frame %llu: the chains now through %s", static_cast<unsigned long long>(rd.frame),
+                          upscaler_now());
+        rd.backendSaid = backend;
+        rd.srSaidAt = 0;
     }
     if (focus && rw && (rw < fw || rh < fh) && rd.srSaidAt != rw) {  // each new size of super resolution, once
         rd.srSaidAt = rw;
-        simqvfr::logf("scs dlss: frame %llu: the focus view drawn at %ux%u, upscaled to %ux%u by DLSS (%s)",
-                      static_cast<unsigned long long>(rd.frame), rw, rh, fw, fh,
+        simqvfr::logf("scs dlss: frame %llu: the focus view drawn at %ux%u, upscaled to %ux%u by %s (%s)",
+                      static_cast<unsigned long long>(rd.frame), rw, rh, fw, fh, upscaler_now(),
                       simqvfr::dlss::focus_mode_name(static_cast<int>(std::lround(rd.drawScale[k & 1] * 100))));
     }
     return true;
@@ -1258,7 +1279,7 @@ void summary() {
     for (const auto& [key, s] : rd.modeFrame) {
         const auto aa = rd.modeAa.find(key);
         std::string steps;
-        static const char* const kSteps[3] = {"depth copies", "vectors", "NGX's evaluation"};
+        static const char* const kSteps[3] = {"depth copies", "vectors", "the upscaler's evaluation"};
         for (int i = 0; i < 3; ++i)
             if (const auto st = rd.modeSteps[i].find(key); st != rd.modeSteps[i].end()) {
                 char part[96];
@@ -1618,7 +1639,7 @@ void dlss_frame() {
         rd.endPending = false;
         stamp_end(rd.endChain);
     }
-    stamps_frame(mode_key(rd.frameDlss, rd.frameGame, rd.frameScale, rd.eyePreset));
+    stamps_frame(mode_key(rd.frameDlss, rd.frameGame, rd.frameScale, rd.eyePreset, simqvfr::dlss_upscaler_in_use()));
     // Why DLSS isn't running, for the headset menu: the game's TAA missing, or a reason of this frame's.
     {
         const wchar_t* waiting = nullptr;
@@ -1750,6 +1771,7 @@ void dlss_release() {
     for (auto& m : rd.modeSteps)
         m.clear();
     rd.drawScale[0] = rd.drawScale[1] = rd.frameScale = 1;
+    rd.backendSaid = -1;
     g.focusDrawScale = 1;
     dlssWaiting.store(nullptr, std::memory_order_relaxed);
     simqvfr::dlss_shutdown();  // its features and NGX belong to the session's device
@@ -1813,10 +1835,13 @@ void corner_dlss_configure(const CornerDlss& c) {
     simqvfr::dlss_set_matrices(&engine_matrices);
     simqvfr::dlss_start(run);
     configured.store(true, std::memory_order_release);
-    simqvfr::logf("scs dlss: %s at launch; in the game's anti-aliasing chain (SMAA and TAA skipped, DLSS on the corner "
-                  "and the focus view, the focus view %s); jitter %s%s, vectors %s, flip %d, the cab's box %s (%.1f %.1f %.1f "
-                  "%.1f %.1f %.1f m)%s",
-                  rd.on ? "ON" : "off", simqvfr::dlss::focus_mode_name(run.focusScale), jitter_name(c.jitter),
+    simqvfr::logf("scs dlss: %s at launch, the upscaler asked for: %s; in the game's anti-aliasing chain (SMAA and TAA "
+                  "skipped, the upscaler on the corner and the focus view, the focus view %s); jitter %s%s, vectors %s, "
+                  "flip %d, the cab's box %s (%.1f %.1f %.1f %.1f %.1f %.1f m)%s",
+                  rd.on ? "ON" : "off",
+                  run.upscaler == 1 ? "AMD FSR" : "NVIDIA DLSS (AMD FSR where DLSS can't run)",
+                  run.upscaler == 1 && run.focusScale >= 100 ? "native AA" : simqvfr::dlss::focus_mode_name(run.focusScale),
+                  jitter_name(c.jitter),
                   c.ourJitter ? " (and ours through the located FOV)" : "",
                   vectors_name(c.vectors), c.flip, c.cab ? "on" : "off", c.cabBox[0], c.cabBox[1], c.cabBox[2], c.cabBox[3],
                   c.cabBox[4], c.cabBox[5],
