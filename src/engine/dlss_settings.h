@@ -30,6 +30,11 @@ struct DlssSettings {
     // car_vectors: the game's other cars' own motion in DLSS's vectors where the game's side tracks them (LMU:
     // games/lmu/mvr_pass.h mvr_car_slots); with DLSS on at launch only (next launch). On: moving cars stay clean.
     bool carVectors = true;
+    // car_motion: where that motion comes from (kDlssCarMotionSources; next launch): 0 the CPU's tracking of each car's
+    // draws ("tracking"), 1 NVIDIA's optical flow on the GPU ("flow", experimental; engine/flow_cars.h, nvof_flow.h):
+    // no per-draw tracking, so less CPU, and Game Lighting Enhancement (which needs the tracking) off for that run.
+    // Offered only in a build with the Optical Flow SDK (kOpticalFlowBuilt); otherwise read as tracking.
+    int carMotion = 0;
     // upscaler: what runs the views, 0 NVIDIA DLSS ("dlss"), 1 AMD FSR ("fsr"; live). An experiment: taken only where the
     // game's [experiment] key allows it (LMU: lmu_fsr=1), else DLSS (engine/dlss_views.h DlssRun::upscaler).
     int upscaler = 0;
@@ -40,6 +45,13 @@ struct DlssSettings {
     int lightGlow = 0;
     bool operator==(const DlssSettings&) const = default;
 };
+
+// This build has NVIDIA's Optical Flow SDK (CMake: NVOF_SDK_DIR): the cars' motion may come from the flow.
+#ifdef SIM_QVFR_NVOF_BUILT
+inline constexpr bool kOpticalFlowBuilt = true;
+#else
+inline constexpr bool kOpticalFlowBuilt = false;
+#endif
 
 // The choices offered, each a value and its name. NGX's presets by number (dlss_math.h preset_name): F 6, K 11, M 13.
 struct DlssChoice {
@@ -69,6 +81,13 @@ inline constexpr DlssChoice kDlssLightGlow[] = {{0, I18N(L"Off")},
                                                 {50, I18N(L"Low")},
                                                 {100, I18N(L"High")},
                                                 {kDlssLightGlowBright, I18N(L"Bright lights (experimental)")}};
+// Where the other cars' motion comes from (car_motion): the CPU's tracking, or NVIDIA's optical flow (experimental).
+inline constexpr DlssChoice kDlssCarMotionSources[] = {{0, I18N(L"Tracking")}, {1, I18N(L"Optical flow")}};
+// The player's choice of the optical flow for the cars' motion, as it takes effect: DLSS on, the cars' motion on, the
+// flow chosen, a build with it (engine/flow_cars.h adds the run's test keys).
+inline bool dlss_flow_chosen(const DlssSettings& s) {
+    return kOpticalFlowBuilt && s.on && s.carVectors && s.carMotion == 1;
+}
 // The same under AMD FSR: its auto exposure has no scale, so only Bright lights (FSR card, headset menu under FSR).
 inline constexpr DlssChoice kFsrLightGlow[] = {{0, I18N(L"Off")},
                                                {kDlssLightGlowBright, I18N(L"Bright lights (experimental)")}};
@@ -152,6 +171,8 @@ inline DlssSettings read_dlss_settings(const wchar_t* ini) {
             kDlssTextureSharpening[dlss_choice_index(kDlssTextureSharpening, _wtoi(sharpening.c_str()), true)].value;
     const std::wstring cars = dlss_detail::read_text(ini, L"dlss", L"car_vectors", found);
     s.carVectors = !found || cars.empty() || _wtoi(cars.c_str()) != 0;
+    const std::wstring motion = dlss_detail::read_text(ini, L"dlss", L"car_motion", found);
+    s.carMotion = found && (_wcsicmp(motion.c_str(), L"flow") == 0 || motion == L"1") ? 1 : 0;
     const std::wstring upscaler = dlss_detail::read_text(ini, L"dlss", L"upscaler", found);
     s.upscaler = found && (_wcsicmp(upscaler.c_str(), L"fsr") == 0 || upscaler == L"1") ? 1 : 0;
     const std::wstring glow = dlss_detail::read_text(ini, L"dlss", L"light_glow", found);
@@ -170,6 +191,7 @@ inline bool write_dlss_settings(const wchar_t* ini, const DlssSettings& s) {
     ok &= ini_put(ini, L"dlss", L"texture_sharpening",
                   kDlssTextureSharpening[dlss_choice_index(kDlssTextureSharpening, s.textureSharpening, true)].value);
     ok &= ini_put(ini, L"dlss", L"car_vectors", s.carVectors ? 1 : 0);
+    ok &= ini_put(ini, L"dlss", L"car_motion", s.carMotion == 1 ? L"flow" : L"tracking");
     ok &= ini_put(ini, L"dlss", L"upscaler", s.upscaler == 1 ? L"fsr" : L"dlss");
     ok &= ini_put(ini, L"dlss", L"light_glow", kDlssLightGlow[dlss_choice_index(kDlssLightGlow, s.lightGlow, true)].value);
     return ok;

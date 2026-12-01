@@ -101,6 +101,25 @@ void notice_qvfr_off_poll() {
     logf("notice: Sim-QVFR is off (%s)%s", games::qvfr_off_reason_name(off.reason), off.forced ? ", a forced test" : "");
 }
 
+void notice_car_light_flow_poll() {
+    static bool done = false;
+    if (done)
+        return;
+    if (!experiment.carLightFlowOff) {
+        done = true;
+        return;
+    }
+    if (notice_pending())  // another notice first (Sim-QVFR is off): this one after it
+        return;
+    done = true;
+    notice_set(lang::tr(L"Game Lighting Enhancement is off"),
+               {lang::tr(L"Optical flow gives DLSS the other cars’ motion this session, and Game Lighting "
+                         L"Enhancement needs the car tracking it replaces, so the lighting is off for now."),
+                lang::tr(L"Your setting is kept: choose Tracking for the cars’ motion in the launcher’s DLSS card to "
+                         L"have it back at the next launch.")});
+    log_line("notice: Game Lighting Enhancement off for the optical flow");
+}
+
 // The glow study's cycle (engine/dlss_views.h DlssRun::glowTrailCycle, a test): each step's name for a few seconds, big,
 // so the tester knows which one the headset shows (not over Sim-QVFR's own notice).
 constexpr int64_t kGlowStudyLabelMs = 4000;

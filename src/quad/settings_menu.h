@@ -193,6 +193,9 @@ struct MenuLaunch {
     // Night car lighting on the Colour page (GameFeatures::carLighting, QVFR), and whether it was on at launch (its
     // hooks in: its values live; off at launch, turning it on applies at the next launch, the page says so).
     bool carLighting = false, carLightReady = false;
+    // On as saved but off for this run: NVIDIA's optical flow takes the cars' motion for DLSS (engine/flow_cars.h). The
+    // switch shows greyed (its value says so, a note says why) and doesn't change; the saved value is kept.
+    bool carLightFlowOff = false;
     // The Showcase section on the Headset page (GameFeatures::showcase), as objectDetail; why Stock can't run now, if so.
     bool showcase = false;
     std::wstring stockBlocked;

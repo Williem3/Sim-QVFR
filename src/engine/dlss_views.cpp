@@ -24,6 +24,7 @@
 #include "dlss_views_shaders.h"
 #include "fsr_upscale.h"
 #include "ngx_dlss.h"
+#include "nvof_flow.h"
 #include "nr_math.h"
 #include "nr_views.h"
 
@@ -615,7 +616,7 @@ bool ensure(ID3D11DeviceContext* context, Slot& s, int index, unsigned w, unsign
     for (int i = 0; i < 2 && ok && d.cfg.gate; ++i)
         ok = make(s.colour[i], w, h, format, D3D11_BIND_SHADER_RESOURCE) &&
              SUCCEEDED(d.device->CreateShaderResourceView(s.colour[i].Get(), nullptr, &s.colourSrv[i]));
-    if (ok && d.cfg.gate)  // the gate's depth test: the frame before's depth
+    if (ok && (d.cfg.gate || flow::wanted()))  // the gate's and the flow's depth test: the frame before's depth
         ok = make(s.depthBefore, w, h, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE) &&
              SUCCEEDED(d.device->CreateShaderResourceView(s.depthBefore.Get(), nullptr, &s.depthBeforeSrv));
     if (ok && !amd)
@@ -1261,7 +1262,8 @@ void glow_study_frame_end(ID3D11DeviceContext* context) {
 bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMAT format, int index, unsigned x, unsigned y,
               unsigned w, unsigned h, unsigned ow, unsigned oh, const M4 rendered[2], const M4 unjittered[2],
               const Jitter& jitter, double shiftX, double shiftY, bool inverted, const double depthTerms[2], CarTest car,
-              const DlssPass& pass, const Camera& camera, unsigned bandHeightOfView = 0) {
+              const DlssPass& pass, const Camera& camera, unsigned bandHeightOfView = 0,
+              const float* flowRemap = nullptr) {
     Slot& s = d.slots[index];
     const GlowStep step = glow_step();  // the lights' glow this frame (DlssRun::lightGlow, the cycle)
     if (!ensure(context, s, index, w, h, ow, oh, format, inverted)) {
@@ -1342,6 +1344,55 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
     context->OMSetRenderTargets(0, nullptr, nullptr);
     ID3D11ShaderResourceView* none[3] = {};
     context->PSSetShaderResources(0, 3, none);
+
+    // NVIDIA's optical flow (nvof_flow.h): an eye's own flow between its image and the last frame's, its vectors as the
+    // hints; every view's vectors (a focus view's through its remap into the eye) merged with its eye's. Before DLSS and
+    // DLSS-NR change the scene's colour.
+    if (ok && d.cfg.vectors && flow::wanted()) {
+        const double nowX = jitter.on ? shiftX : 0, nowY = jitter.on ? shiftY : 0;
+        if (index < 2) {
+            flow::EyeFrame ef;
+            ef.eye = index;
+            ef.scene = resolved;
+            ef.format = format;
+            ef.x = x, ef.y = y, ef.w = w, ef.h = h;
+            ef.vectors = s.vectorsSrv.Get();
+            // The clip shifts as image shifts in pixels (x right, y down), as the vectors' shader takes them.
+            ef.jitterNow[0] = nowX * 0.5 * w;
+            ef.jitterNow[1] = -nowY * 0.5 * h;
+            ef.jitterBefore[0] = s.beforeShift[0] * 0.5 * w;
+            ef.jitterBefore[1] = -s.beforeShift[1] * 0.5 * h;
+            ef.history = history;
+            flow::run_eye(context, ef);
+        }
+        flow::Merge fm;
+        fm.index = index;
+        fm.eye = index & 1;
+        fm.vectors = s.vectors.Get();
+        fm.vectorsSrv = s.vectorsSrv.Get();
+        fm.depth = s.depthSrv.Get();
+        fm.w = w, fm.h = h;
+        if (bandHeightOfView) {
+            fm.bandTop = y;
+            fm.viewHeight = bandHeightOfView;
+            fm.bandMove = c.band[2];
+        }
+        if (flowRemap)
+            for (int i = 0; i < 4; ++i)
+                fm.remap[i] = flowRemap[i];
+        fm.depthTerms[0] = depthTerms[0];
+        fm.depthTerms[1] = depthTerms[1];
+        // What stood still keeps the reprojection: the world's (the cockpit is nearer than the flow's reach).
+        std::memcpy(fm.reprojection, c.r, sizeof(fm.reprojection));
+        fm.beforeShift[0] = s.beforeShift[0];
+        fm.beforeShift[1] = s.beforeShift[1];
+        fm.depthBefore = s.depthBeforeSrv && s.depthBeforeFrame + 1 == d.frame ? s.depthBeforeSrv.Get() : nullptr;
+        flow::merge(context, fm);  // its own line every 900 frames counts them
+        if (!d.cfg.gate && s.depthBefore) {  // this frame's depth for the next frame's test (the gate keeps its own)
+            context->CopyResource(s.depthBefore.Get(), s.depth.Get());
+            s.depthBeforeFrame = d.frame;
+        }
+    }
 
     if (d.cfg.gate) {  // the frame as the game made it, kept for the next frame's check
         s.colourAt = 1 - s.colourAt;
@@ -1859,6 +1910,32 @@ void dlss_start(const DlssRun& run) {
                       d.cfg.carBox[4], d.cfg.carBox[5], d.cfg.viewInverse ? ", view matrix inverted" : "",
                       d.cfg.gate ? ", gate on" : "",
                       dlss::preset_name(d.cfg.eyePreset >= 0 ? d.cfg.eyePreset : d.cfg.preset), dlss::preset_name(d.cfg.preset));
+    {  // NVIDIA's optical flow beside the reprojection (nvof_flow.h)
+        flow::Config fc;
+        static std::string flowTag;  // the log's prefix, kept for the module ("lmu dlss flow")
+        flowTag = std::string(log_tag()) + " flow";
+        fc.tag = flowTag.c_str();
+        fc.mode = d.cfg.views && d.cfg.vectors ? run.flow : 0;
+        if (fc.mode && !flow::built_in()) {
+            say("the optical flow asked for, but this build has no Optical Flow SDK (CMake: NVOF_SDK_DIR): off");
+            fc.mode = 0;
+        }
+        fc.downscale = run.flowDownscale;
+        fc.perf = run.flowPerf;
+        fc.grid = run.flowGrid;
+        fc.hints = run.flowHints;
+        fc.nearM = run.flowNearM;
+        fc.thresholdPx = run.flowThresholdPx;
+        fc.maxCost = run.flowMaxCost;
+        fc.diag = run.flowDiag;
+        flow::configure(fc);
+        if (fc.mode)
+            say("the vectors with NVIDIA's optical flow: %s (input 1/%d, %s, grid %d, hints %s; hybrid: beyond %.2f m, "
+                "%.1f px apart, cost up to %d)",
+                fc.mode == 2 ? "the flow alone (a comparison)" : "hybrid, the flow where something moves on its own",
+                fc.downscale, fc.perf == 0 ? "slow" : fc.perf == 1 ? "medium" : "fast", fc.grid, fc.hints ? "on" : "off",
+                fc.nearM, fc.thresholdPx, fc.maxCost);
+    }
     if (d.cfg.views && (d.cfg.upscaler == 1 || d.cfg.fsrWhereNoDlss))
         say("the upscaler: %s (AMD's provider: %s)",
             d.cfg.upscaler == 1 ? "AMD FSR" : "NVIDIA DLSS, AMD FSR where DLSS can't run (not an NVIDIA GPU, or NGX refuses)",
@@ -1973,6 +2050,7 @@ void dlss_after_resolve(ID3D11DeviceContext* context, ID3D11Resource* resolved, 
     }};
     if (!dlss_wanted())
         return;
+    flow::begin_pass(pass.eye);  // the eye's flow not made yet this frame (its focus view takes it only once it is)
     if (!d.ready && !initialize(context))
         return;
     if (!start_backend())  // the upscaler asked for (a live change may have switched it)
@@ -2144,7 +2222,7 @@ void dlss_after_resolve(ID3D11DeviceContext* context, ID3D11Resource* resolved, 
             const unsigned top = (std::min)(pass.focusBandTop, fh - bandH);
             focusDone = run_view(context, resolved, sd.Format, 4 + pass.eye, pass.eyeWidth, top, fw, bandH, fw, bandH,
                                  rendered, unjittered, focusJitter, focusJitter.cx, focusJitter.cy, inverted, depthTerms,
-                                 car, pass, focusCamera, fh);
+                                 car, pass, focusCamera, fh, pass.remap);
             // The other rows: the eye's image as DLSS made it (both unjittered: the focus view's clip from the eye's
             // as rendered is the remap with the eye's jitter and without its own).
             const double plainRemap[4] = {
@@ -2162,7 +2240,7 @@ void dlss_after_resolve(ID3D11DeviceContext* context, ID3D11Resource* resolved, 
         } else {
             focusDone = run_view(context, resolved, sd.Format, 2 + pass.eye, pass.eyeWidth, 0, rw, rh, fw, fh, rendered,
                                  unjittered, focusJitter, focusJitter.cx, focusJitter.cy, inverted, depthTerms, car, pass,
-                                 focusCamera);
+                                 focusCamera, 0, pass.remap);
             // What the game didn't draw at full quality: the eye's image as DLSS made it (DLAA, NGX: as the band).
             if (pass.focusKeep && focusDone && eyeDone && rw == fw && rh == fh && d.backend == 0) {
                 const double plainRemap[4] = {
@@ -2246,6 +2324,7 @@ int dlss_release_views() {
         release_slot(s);
     }
     d.copy = State::DepthCopy{};  // the depth's copy before the transparents, made again at its next pass
+    flow::release_views();        // the optical flow's sessions, made again at the next pass
     std::lock_guard guard(d.mutex);  // the jitter reads these on xrLocateViews' thread
     d.lastFrameOk = false;
     d.focusOk[0] = d.focusOk[1] = false;
@@ -2259,6 +2338,7 @@ void dlss_shutdown() {
         return;
     for (Slot& s : d.slots)
         release_slot(s);
+    flow::shutdown();  // the optical flow's sessions and its views of this device
     if (d.ready) {
         ngx::shutdown(d.device.Get());  // each only if it started
         ComPtr<ID3D11DeviceContext> context;
@@ -2541,6 +2621,7 @@ void dlss_stretch_focus(ID3D11DeviceContext* context, ID3D11Resource* resolved, 
 }
 
 void dlss_frame_end(unsigned long long frame) {
+    flow::frame_end(frame);  // the optical flow's line every 900 frames
     DlssLive live;
     bool pending, settled = true;
     unsigned changes = 0;

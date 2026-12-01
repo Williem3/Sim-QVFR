@@ -301,6 +301,10 @@ std::vector<std::wstring> setting_changes(const Settings& a, const Settings& b) 
                kDlssTextureSharpening[dlss_choice_index(kDlssTextureSharpening, e.textureSharpening, true)].name,
                kDlssTextureSharpening[dlss_choice_index(kDlssTextureSharpening, f.textureSharpening, true)].name);
         on_off(L"Other cars’ motion", e.carVectors, f.carVectors);
+        if (e.carVectors && f.carVectors)
+            values(L"Cars’ motion from",
+                   kDlssCarMotionSources[dlss_choice_index(kDlssCarMotionSources, e.carMotion)].name,
+                   kDlssCarMotionSources[dlss_choice_index(kDlssCarMotionSources, f.carMotion)].name);
         values(L"Light glow", kDlssLightGlow[dlss_choice_index(kDlssLightGlow, e.lightGlow, true)].name,
                kDlssLightGlow[dlss_choice_index(kDlssLightGlow, f.lightGlow, true)].name);
     }

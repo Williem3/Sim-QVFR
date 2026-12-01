@@ -24,6 +24,7 @@
 #include "../../engine/object_vtable.h"
 #include "../../log.h"
 #include "../../quad/car_lighting.h"
+#include "dlss_flow_key.h"
 #include "MinHook.h"
 #include "yebis_shaders.h"
 
@@ -969,15 +970,16 @@ bool mvr_probe_install(const wchar_t* ini, bool attachTwins, bool nameShaders) {
     {  // other cars' motion: as the adapter decides it (games/lmu/adapter.cpp): the player's [dlss] car_vectors with
        // DLSS on, or the diagnostics' lmu_car_track / lmu_car_vectors above 0
         const simqvfr::DlssSettings player = ini ? simqvfr::read_dlss_settings(ini) : simqvfr::DlssSettings{};
-        const bool playerCars = player.on && player.carVectors;
+        const bool playerCars = player.on && player.carVectors && !dlss_flow_replaces_cars(ini);  // dlss_flow_key.h
         const int track = ini ? static_cast<int>(GetPrivateProfileIntW(L"experiment", L"lmu_car_track", 0, ini)) : 0;
         const int slots = ini ? static_cast<int>(GetPrivateProfileIntW(L"experiment", L"lmu_car_vectors", 0, ini)) : 0;
         // Every vertex shader's worldMatrix, viewMatrix and viewProjMatrix places, whatever the cars: DLSS's camera on any
         // game build comes from the same buffer (view_pair.h), and DLSS can be turned on live (one reflection per distinct
         // bytecode, ~70 in a session).
         markWorldMatrix = attach;
-        // Night car lighting on at launch needs the slots too (car_light.h): they say which pixels are cars'.
-        const bool carLight = ini && simqvfr::read_car_lighting(ini).on;
+        // Night car lighting on at launch needs the slots too (car_light.h): they say which pixels are cars'. Off for
+        // the run while the optical flow takes the cars' motion (engine/flow_cars.h).
+        const bool carLight = ini && simqvfr::read_car_lighting_for_run(ini).on;
         makeSlotTwins = attach && ini && (slots > 0 || playerCars || carLight);
         makeSlotNormals = makeSlotTwins && carLight;
         (void)track;
