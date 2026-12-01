@@ -8,9 +8,8 @@ project(sqvfr_demo_mod CXX)
 
 include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/SqvfrMod.cmake)
 
+# The mod's id and version come from mod.json (they name the DLL, the mod folder and the zip).
 sqvfr_add_mod(demo
-  ID sqvfr-demo
-  VERSION 0.1.0
   SOURCES demo_mod.cpp
   MANIFEST ${CMAKE_CURRENT_LIST_DIR}/mod.json
   SETTINGS ${CMAKE_CURRENT_LIST_DIR}/settings.json

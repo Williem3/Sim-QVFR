@@ -3,15 +3,23 @@
 #
 #   include(path/to/sdk/cmake/SqvfrMod.cmake)
 #   sqvfr_add_mod(<name>
-#     ID <mod id>                 # a-z, 0-9, _ and -, up to 32: its folder under mods\ and mod.json's "id"
-#     VERSION <version>           # mod.json's "version": it names the zip
 #     SOURCES <files...>
-#     MANIFEST <mod.json>
+#     MANIFEST <mod.json>         # its "id", "version" and "dll" name the DLL, the mod folder and the zip
+#     [ID <mod id>]               # optional: when given, must be mod.json's "id"
+#     [VERSION <version>]         # optional: when given, must be mod.json's "version"
 #     [SETTINGS <settings.json>]  # the Game tab's settings for it (schemas/settings.schema.json)
-#     [FILES <more files...>])    # anything else the mod folder holds (images, shaders)
+#     [FILES <more files...>])    # anything else the mod folder holds: layout.json, images, shaders
 #
-# Targets: sqvfr_mod_<name> (the DLL, sim-qvfr-<id>.dll, with mod.json beside it in <build>/mods/<config>/<id>/) and
-# sqvfr_mod_zip_<name> (<build>/sqvfr-mod-<id>-<version>.zip: the mod folder's files at the zip's root).
+# mod.json is the one place for the id and version: a mismatch with ID or VERSION, or a "dll" other than
+# sim-qvfr-<id>.dll, stops the configure with what to fix.
+#
+# Targets: sqvfr_mod_<name> (the DLL, sim-qvfr-<id>.dll, with mod.json and the other files beside it in
+# <build>/mods/<config>/<id>/) and sqvfr_mod_zip_<name> (<build>/sqvfr-mod-<id>-<version>.zip: the mod folder's files at
+# the zip's root). Editing mod.json, settings.json or any FILES entry and building again copies it, even when the DLL
+# itself didn't change.
+#
+# Built and tested with MSVC and the Visual Studio generator (-A x64). With a single-config generator (Ninja), set
+# CMAKE_BUILD_TYPE=Release.
 #
 # The headers: SQVFR_SDK_INCLUDE when it is set, else the SDK's include\ (a packaged SDK), else the repository's
 # src\mod_api (this file inside the Sim-QVFR repository).
@@ -23,6 +31,10 @@ if(NOT SQVFR_SDK_INCLUDE)
   else()
     set(SQVFR_SDK_INCLUDE "${CMAKE_CURRENT_LIST_DIR}/../../src/mod_api")
   endif()
+endif()
+if(NOT EXISTS "${SQVFR_SDK_INCLUDE}/mod_api.h")
+  message(FATAL_ERROR "SqvfrMod.cmake: no mod_api.h in '${SQVFR_SDK_INCLUDE}'. Include this file from the SDK's cmake\\ "
+                      "folder, or set SQVFR_SDK_INCLUDE to the folder holding mod_api.h and mod.hpp.")
 endif()
 
 # The SDK's version (VERSION, written into the SDK zip by package.ps1; "dev" in the repository) and the mod ABI of its
@@ -38,11 +50,51 @@ string(REGEX MATCH "[0-9]+" SQVFR_SDK_ABI "${_sqvfr_abi_line}")
 
 function(sqvfr_add_mod name)
   cmake_parse_arguments(MOD "" "ID;VERSION;MANIFEST;SETTINGS" "SOURCES;FILES" ${ARGN})
-  if(NOT MOD_ID OR NOT MOD_VERSION OR NOT MOD_SOURCES OR NOT MOD_MANIFEST)
-    message(FATAL_ERROR "sqvfr_add_mod(${name}): ID, VERSION, SOURCES and MANIFEST are needed")
+  if(NOT MOD_SOURCES OR NOT MOD_MANIFEST)
+    message(FATAL_ERROR "sqvfr_add_mod(${name}): SOURCES and MANIFEST are needed")
   endif()
+  # Paths relative to the calling CMakeLists.txt, whatever folder the build runs in.
+  foreach(var MANIFEST SETTINGS)
+    if(MOD_${var})
+      get_filename_component(MOD_${var} "${MOD_${var}}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+    endif()
+  endforeach()
+  set(extra "")
+  foreach(file IN LISTS MOD_FILES)
+    get_filename_component(file "${file}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+    list(APPEND extra "${file}")
+  endforeach()
+
+  # mod.json: the id, version and DLL name come from it.
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${MOD_MANIFEST}")
+  file(READ "${MOD_MANIFEST}" manifest)
+  string(JSON manifest_type ERROR_VARIABLE json_error TYPE "${manifest}")
+  if(json_error OR NOT manifest_type STREQUAL "OBJECT")
+    message(FATAL_ERROR "sqvfr_add_mod(${name}): ${MOD_MANIFEST} isn't a JSON object (saved as UTF-8 without a BOM?): "
+                        "${json_error}")
+  endif()
+  foreach(key id version dll)
+    string(JSON manifest_${key} ERROR_VARIABLE missing GET "${manifest}" ${key})
+    if(missing)
+      message(FATAL_ERROR "sqvfr_add_mod(${name}): ${MOD_MANIFEST} has no \"${key}\"")
+    endif()
+  endforeach()
+  if(MOD_ID AND NOT MOD_ID STREQUAL manifest_id)
+    message(FATAL_ERROR "sqvfr_add_mod(${name}): ID is '${MOD_ID}' but mod.json's \"id\" is '${manifest_id}'. Make "
+                        "them the same, or leave ID out (mod.json's is used).")
+  endif()
+  if(MOD_VERSION AND NOT MOD_VERSION STREQUAL manifest_version)
+    message(FATAL_ERROR "sqvfr_add_mod(${name}): VERSION is '${MOD_VERSION}' but mod.json's \"version\" is "
+                        "'${manifest_version}'. Make them the same, or leave VERSION out (mod.json's is used).")
+  endif()
+  set(MOD_ID "${manifest_id}")
+  set(MOD_VERSION "${manifest_version}")
   if(NOT MOD_ID MATCHES "^[a-z0-9_-]+$")
-    message(FATAL_ERROR "sqvfr_add_mod(${name}): the ID '${MOD_ID}' isn't a mod id (a-z, 0-9, _ and -)")
+    message(FATAL_ERROR "sqvfr_add_mod(${name}): mod.json's \"id\" '${MOD_ID}' isn't a mod id (a-z, 0-9, _ and -)")
+  endif()
+  if(NOT manifest_dll STREQUAL "sim-qvfr-${MOD_ID}.dll")
+    message(FATAL_ERROR "sqvfr_add_mod(${name}): mod.json's \"dll\" is '${manifest_dll}': it must be "
+                        "'sim-qvfr-${MOD_ID}.dll' (the DLL this builds)")
   endif()
 
   set(target sqvfr_mod_${name})
@@ -60,32 +112,41 @@ function(sqvfr_add_mod name)
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
     RUNTIME_OUTPUT_DIRECTORY "${folder}")
 
-  # mod.json with the SDK it was built with ("sdk", "abi") first; regenerated when the manifest changes.
-  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${MOD_MANIFEST}")
-  file(READ "${MOD_MANIFEST}" manifest)
-  string(REGEX REPLACE "\"(sdk|abi)\"[ \t]*:[ \t]*(\"[^\"]*\"|[0-9]+)[ \t]*,?" "" manifest "${manifest}")
-  string(REGEX REPLACE "^([ \t\r\n]*{)" "\\1\n  \"sdk\": \"${SQVFR_SDK_VERSION}\",\n  \"abi\": ${SQVFR_SDK_ABI}," manifest "${manifest}")
+  # mod.json with the SDK it was built with ("sdk", "abi"), rewritten only when it changes.
+  string(JSON manifest SET "${manifest}" sdk "\"${SQVFR_SDK_VERSION}\"")
+  string(JSON manifest SET "${manifest}" abi "${SQVFR_SDK_ABI}")
   set(stamped "${CMAKE_CURRENT_BINARY_DIR}/sqvfr_mod_${name}/mod.json")
-  file(WRITE "${stamped}" "${manifest}")
+  file(WRITE "${stamped}.new" "${manifest}\n")
+  configure_file("${stamped}.new" "${stamped}" COPYONLY)
   set(files "${stamped}")
   if(MOD_SETTINGS)
     list(APPEND files "${MOD_SETTINGS}")
   endif()
-  list(APPEND files ${MOD_FILES})
+  list(APPEND files ${extra})
+
+  # Each file copied into the mod folder as a build output of its own, so an edit to it lands at the next build.
   set(names "sim-qvfr-${MOD_ID}.dll")
+  set(copies "")
   foreach(file IN LISTS files)
     get_filename_component(base "${file}" NAME)
     list(APPEND names "${base}")
-    add_custom_command(TARGET ${target} POST_BUILD
-      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${file}" "$<TARGET_FILE_DIR:${target}>/${base}")
+    list(APPEND copies "${folder}/${base}")
+    add_custom_command(OUTPUT "${folder}/${base}"
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${folder}"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${file}" "${folder}/${base}"
+      DEPENDS "${file}"
+      COMMENT "Mod folder: ${base}"
+      VERBATIM)
   endforeach()
+  add_custom_target(sqvfr_mod_files_${name} ALL DEPENDS ${copies})
+  add_dependencies(${target} sqvfr_mod_files_${name})
 
   set(zip "${CMAKE_BINARY_DIR}/sqvfr-mod-${MOD_ID}-${MOD_VERSION}.zip")
   add_custom_target(sqvfr_mod_zip_${name}
     COMMAND ${CMAKE_COMMAND} -E rm -f "${zip}"
     COMMAND ${CMAKE_COMMAND} -E tar cf "${zip}" --format=zip ${names}
     WORKING_DIRECTORY "$<TARGET_FILE_DIR:${target}>"
-    DEPENDS ${target}
+    DEPENDS ${target} sqvfr_mod_files_${name}
     COMMENT "Zipping the ${MOD_ID} mod: ${zip}"
     VERBATIM)
 endfunction()
