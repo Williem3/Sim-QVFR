@@ -127,6 +127,7 @@ Card help_card();
 Card games_card();
 Card online_card();  // racing online: offline only, or LMU's anti-cheat switch and its risk
 Card layers_card();
+Card own_fg_card();  // Sim-QVFR's frame generation (LMU), on the Picture tab (pane_games.cpp)
 
 // The card menu's Reset this card: asks first, then the card's settings go back to their defaults (a change like any
 // other: saved and sent to a running game).

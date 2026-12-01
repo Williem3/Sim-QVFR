@@ -382,7 +382,7 @@ Card cpu_card() {
         b.note(tr(L"Only the game’s own threads move: no Windows setting or other program changes. It applies on CPUs "
                   L"with 6 or more cores and two threads per core, and stays off if another tool (such as Process "
                   L"Lasso) already set the game’s CPU sets or affinity. Try it on and watch your frames; the headset "
-                  L"menu’s Game page changes it too."));
+                  L"menu’s Perf. Enhancers page changes it too."));
         b.toggle(kTurbo, tr(L"Turbo mode"), app.s.turbo,
                  app.s.turbo
                      ? tr(L"On: the game doesn’t wait for the headset at the start of each frame. It starts its next "
@@ -394,7 +394,7 @@ Card cpu_card() {
             b.note(tr(L"Turbo mode stays off while Cheeky’s frame generation is on: the game can crash with both."));
         else
             b.note(tr(L"Don’t turn on OpenXR Toolkit’s Turbo mode as well: one is enough. It may add a little "
-                      L"latency; try it on and watch your frames. The headset menu’s Game page changes it too."));
+                      L"latency; try it on and watch your frames. The headset menu’s Perf. Enhancers page changes it too."));
     };
     c.reset = [](Settings& s) {
         s.cpuIsolateMain = Settings{}.cpuIsolateMain;
@@ -403,11 +403,11 @@ Card cpu_card() {
     return c;
 }
 
-// Sim-QVFR's frame generation (LMU only, layer/framegen.h): on (the next launch), Automatic or Fixed 2x and Automatic's
-// two settings (live; the headset menu's Game page has them too). The things that keep it off said, as the layer's
-// FramegenBlock has them.
+// Sim-QVFR's frame generation (LMU only, layer/framegen.h), on the Picture tab (picture.cpp, after the upscaler's
+// cards): on (the next launch), Automatic or Fixed 2x and Automatic's two settings (live; the headset menu's Game page
+// has them too). The things that keep it off said, as the layer's FramegenBlock has them.
 Card own_fg_card() {
-    Card c{Tab::Game, tr(L"Frame generation"), Applies::Live};
+    Card c{Tab::Picture, tr(L"Frame generation"), Applies::Live};
     c.body = [](Body& b) {
         b.toggle(kOwnFg, tr(L"Frame generation"), app.s.ownFg,
                  app.s.ownFg ? tr(L"On: the game runs at half the headset’s refresh and Sim-QVFR makes the frame between "
@@ -454,8 +454,6 @@ Card own_fg_card() {
 // then the last sessions and the games, the OpenXR layers (for troubleshooting) last.
 float game_page(float x, float y, float w, bool draw) {
     std::vector<Card> cards = {checks_card(), online_card(), help_card(), cpu_card()};
-    if (lmu_game_shown())  // Sim-QVFR's frame generation: LMU's for now
-        cards.push_back(own_fg_card());
     for (Card c : {diagnostics_card(), games_card(), layers_card()})
         cards.push_back(c);
     return card_grid(cards, x, y, w, draw);
