@@ -94,9 +94,12 @@ void framegen_real_ended(XrResult result, XrTime displayTime, bool kept);
 // all). False: not armed, the caller waits as without it.
 bool framegen_wait(XrSession session, const XrFrameWaitInfo* info, XrFrameState* state, bool vectorXr,
                    XrResult& result, double& waitMs);
-void framegen_session_ended();
+// The game's xrBeginFrame succeeded: armed, the runtime's wait for the slot after starts on the layer's worker.
+void framegen_began(XrSession session);
+void framegen_session_ended(XrSession session);
 void framegen_session_destroyed();
 void framegen_swapchain_destroyed(XrSwapchain chain);
+void framegen_space_destroyed(XrSpace space);
 XrResult XRAPI_CALL layerCreateSwapchain(XrSession session, const XrSwapchainCreateInfo* info, XrSwapchain* swapchain);
 XrResult XRAPI_CALL layerEnumerateSwapchainImages(XrSwapchain swapchain, uint32_t capacity, uint32_t* countOutput,
                                                   XrSwapchainImageBaseHeader* images);

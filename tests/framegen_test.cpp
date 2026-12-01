@@ -1,11 +1,13 @@
 // Offline check of frame generation's pacing (layer/framegen.h) against a fake runtime on a virtual clock that keeps
 // OpenXR's rules: its xrWaitFrame needs the previous frame begun and holds until the next slot's wake-up (a late
-// caller gets the next slot it can still make); xrBeginFrame needs a wait before it; xrEndFrame needs a begin. A game
-// that needs 1.3 display periods a frame gets every other slot, the layer the ones between (every slot filled, each
-// once, in order); one that needs 2.6 misses them (passed through, nothing generated); a mix of the two; the
-// runtime's errors (its first wait, its begin, the generated frame's end: off after three in a row); shouldRender
-// false; disarmed; the guards' order. Then the layer's own xrWaitFrame with [experiment] framegen=1 in a game that
-// isn't LMU: the runtime's wait as it is.
+// caller gets the next slot it can still make); xrBeginFrame needs a wait before it; xrEndFrame needs a begin.
+// Inline (every wait on the game's thread, the first spike): a game that needs 1.3 display periods a frame gets every
+// other slot, the layer the ones between; one that needs 2.6 misses them; a mix; the runtime's errors; shouldRender
+// false; disarmed. With the early wait (the runtime's wait for the slot between started once the game's frame is
+// begun, as on the layer's worker): a CPU frame of 1.3, 1.8 and 1.9 periods still fills every slot, in order, each
+// once, the generated frame begun late; past two periods display times still only move on; a failed early wait; a
+// disarm with one pending (its state the game's); xrEndSession's drain. The guards' order. Then the layer's own
+// xrWaitFrame with [experiment] framegen=1 in a game that isn't LMU: the runtime's wait as it is.
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -32,22 +34,52 @@ struct VirtualRuntime {
     int failWait = -1, failBegin = -1, failEnd = -1;  // that call (1-based) fails
     bool shouldRender = true;
 
-    XrResult wait(XrFrameState& s) {
+    // A wait called at `callTime`: its state, and when it returns (`returned`).
+    XrResult wait_at(int64_t callTime, XrFrameState& s, int64_t& returned) {
         ++waits;
         if (waited)
             ++violations;  // a wait with the previous frame not begun
-        if (waits == failWait)
+        if (waits == failWait) {
+            returned = callTime;
             return XR_ERROR_SESSION_LOST;
+        }
         int64_t j = lastSlot + 1;
-        while (now > j * kPeriod + kPeriod / 2)  // too late for that slot's frame
+        while (callTime > j * kPeriod + kPeriod / 2)  // too late for that slot's frame
             ++j;
-        now = std::max(now, j * kPeriod);
+        returned = std::max(callTime, j * kPeriod);
         lastSlot = j;
         waited = true;
         s.predictedDisplayTime = j * kPeriod + 2 * kPeriod;
         s.predictedDisplayPeriod = kPeriod;
         s.shouldRender = shouldRender ? XR_TRUE : XR_FALSE;
         return XR_SUCCESS;
+    }
+    XrResult wait(XrFrameState& s) {  // on the caller's thread: it holds until the wait returns
+        int64_t returned = now;
+        const XrResult r = wait_at(now, s, returned);
+        now = std::max(now, returned);
+        return r;
+    }
+    // The early wait: started at `earlyStart` (off the game's thread), joined later.
+    int64_t earlyStart = -1;
+    int earlyStarts = 0;
+    void start_early() {
+        if (earlyStart >= 0)
+            ++violations;  // two in flight
+        if (waited)
+            ++violations;  // started with a frame waited and not begun
+        earlyStart = now;
+        ++earlyStarts;
+    }
+    XrResult join_early(XrFrameState& s, int64_t& returned) {
+        if (earlyStart < 0) {
+            ++violations;
+            return XR_ERROR_RUNTIME_FAILURE;
+        }
+        const XrResult r = wait_at(earlyStart, s, returned);
+        earlyStart = -1;
+        now = std::max(now, returned);  // the game's join holds until it returned
+        return r;
     }
     XrResult begin() {
         ++begins;
@@ -81,13 +113,17 @@ struct Run {
     std::vector<FramegenPacer::Kind> kinds;
     int gameErrors = 0;
 
-    Run() {
+    explicit Run(bool early = false) {
         calls.wait = [this](XrFrameState& s) { return rt.wait(s); };
         calls.begin = [this] { return rt.begin(); };
         calls.endGenerated = [this](XrTime t) {
             rt.now += 300'000;  // the copy
             return rt.end(t, true);
         };
+        if (early) {
+            calls.startWait = [this] { rt.start_early(); };
+            calls.joinWait = [this](XrFrameState& s, int64_t& returned) { return rt.join_early(s, returned); };
+        }
     }
     // One game frame: its xrWaitFrame through the pacer, then its begin, `workNs` of work, its end.
     void frame(int64_t workNs, bool armed = true) {
@@ -103,6 +139,7 @@ struct Run {
             ++gameErrors;
             return;
         }
+        pacer.began(armed, calls);  // the layer's xrBeginFrame hook, after the runtime's
         rt.now += workNs;
         const XrResult e = rt.end(s.predictedDisplayTime, false);
         pacer.real_ended(e, s.predictedDisplayTime, true);
@@ -250,6 +287,64 @@ int SIM_QVFR_TEST_MAIN() {
         check(run.kinds[2] == FramegenPacer::Kind::Real, "dropped: nothing to show, a real wait");
         run.frame(kPeriod * 13 / 10);
         check(run.kinds[3] == FramegenPacer::Kind::Generated && run.rt.violations == 0, "then generated again");
+    }
+    {  // The early wait: a CPU frame of 1.3, 1.8 and 1.9 periods still fills every slot (the generated one begun late).
+        for (const int tenths : {13, 18, 19}) {
+            Run run(true);
+            const int64_t work = kPeriod * tenths / 10;
+            for (int i = 0; i < 200; ++i)
+                run.frame(work);
+            const FramegenPacer::Stats& s = run.pacer.stats();
+            const std::string at = std::to_string(tenths) + " tenths of a period: ";
+            check(run.rt.violations == 0 && run.gameErrors == 0, (at + "the runtime's order kept, no errors").c_str());
+            check(s.generated == 199 && s.missed == 0 && s.early == 199,
+                  (at + "a slot generated after every real frame, from the early wait").c_str());
+            check(run.every_slot() && run.alternating(), (at + "every slot filled once, in order, alternating").c_str());
+            check(s.intervals == 199 && s.intervalNs / static_cast<int64_t>(s.intervals) == 2 * kPeriod,
+                  (at + "the game's frame interval is two periods").c_str());
+            if (tenths > 10)
+                check(s.lateMaxNs >= work - kPeriod - 1'000'000,
+                      (at + "the generated frame begun late, after the game's frame").c_str());
+        }
+    }
+    {  // The early wait inline-only before: 1.8 periods without it misses every slot (the first spike's limit).
+        Run run;
+        for (int i = 0; i < 50; ++i)
+            run.frame(kPeriod * 18 / 10);
+        check(run.pacer.stats().generated == 0 && run.pacer.stats().missed == 49,
+              "inline only, 1.8 periods: every slot between missed (why the wait starts early)");
+    }
+    {  // The early wait, past two periods: the order kept, display times only move on.
+        Run run(true);
+        for (int i = 0; i < 100; ++i)
+            run.frame(i % 7 == 3 ? kPeriod * 26 / 10 : kPeriod * 15 / 10);
+        bool increasing = true;
+        for (size_t i = 1; i < run.rt.shown.size(); ++i)
+            increasing &= run.rt.shown[i] > run.rt.shown[i - 1];
+        check(run.rt.violations == 0 && run.gameErrors == 0 && increasing,
+              "early, some frames past two periods: the order kept, display times only move on");
+    }
+    {  // A failed early wait: its error the game's; the next wait the game's own; then early again.
+        Run run(true);
+        run.rt.failWait = 3;  // 1 the first (inline, real), 2 early (generated), ... 3 the game's second wait
+        for (int i = 0; i < 6; ++i)
+            run.frame(kPeriod * 13 / 10);
+        check(run.rt.violations == 0, "early, a failed wait: the order kept");
+        check(run.gameErrors == 1, "early, a failed wait: one error to the game");
+        check(run.kinds.back() == FramegenPacer::Kind::Generated, "early, a failed wait: generated again after it");
+    }
+    {  // Disarmed with an early wait pending: its state is the game's (Joined); xrEndSession drains one.
+        Run run(true);
+        run.frame(kPeriod * 13 / 10);
+        run.frame(kPeriod * 13 / 10);
+        check(run.pacer.pending(), "early: a wait pending after the game's begin");
+        run.frame(kPeriod * 13 / 10, false);
+        check(run.kinds[2] == FramegenPacer::Kind::Joined && run.rt.violations == 0 && !run.pacer.pending(),
+              "disarmed: the pending wait's state the game's, the order kept, no new early wait");
+        run.frame(kPeriod * 13 / 10);  // armed again: the kept frame generated inline, then early from its begin
+        check(run.pacer.pending(), "armed again: early from the next begin");
+        check(run.pacer.drain(run.calls) && !run.pacer.pending() && !run.pacer.kept(), "xrEndSession: drained");
+        check(run.rt.earlyStart < 0 && run.rt.violations == 0, "drained: nothing in flight");
     }
     {  // Through the layer: framegen asked for in a game that isn't LMU: off, the runtime's wait as it is.
         static int waits = 0;

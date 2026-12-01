@@ -1,12 +1,16 @@
 // Frame generation 2x, phase 1 (layer/framegen.h): the layer's side. What the game's xrEndFrame submitted is kept
-// (framegen_keep, views4_submit), and at the game's next xrWaitFrame the slot between is filled with it
-// (framegen_wait, layerWaitFrame): each projection view's image copied into a swapchain of the layer's own, the
+// (framegen_keep, views4_submit); the runtime's wait for the slot after starts on the layer's worker once the game's
+// xrBeginFrame returned (framegen_began); at the game's next xrWaitFrame the slot between is filled with the kept
+// frame (framegen_wait, layerWaitFrame): each projection view's image copied into a swapchain of the layer's own, the
 // other layers (helmet, overlay, menu quads) submitted again as they were.
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <cstddef>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include <d3d11.h>
@@ -48,6 +52,80 @@ struct KeptFrame {
     };
     std::vector<Source> sources;
     std::vector<XrSwapchain> chains;  // every swapchain the frame shows (dropped if one of them goes)
+    std::vector<XrSpace> spaces;      // every space its layers are in (dropped if one of them goes)
+};
+
+// The runtime's xrWaitFrame for the slot between, on a thread of the layer's (started once the game's xrBeginFrame
+// returned, joined in its next xrWaitFrame). No lock held across the runtime's wait.
+class EarlyWait {
+public:
+    ~EarlyWait() {
+        if (thread_.joinable())
+            thread_.detach();  // a DLL's globals go under the loader lock: stop() joins it
+    }
+    void start(XrSession session) {
+        std::lock_guard guard(mutex_);
+        if (!thread_.joinable()) {
+            quit_ = false;
+            thread_ = std::thread([this] { run(); });
+        }
+        session_ = session;
+        requested_ = true;
+        done_ = false;
+        cv_.notify_all();
+    }
+    XrResult join(XrFrameState& state, int64_t& returnedNs) {
+        std::unique_lock lock(mutex_);
+        cv_.wait(lock, [this] { return done_; });
+        done_ = false;
+        state = state_;
+        returnedNs = returnedNs_;
+        return result_;
+    }
+    void stop() {
+        {
+            std::lock_guard guard(mutex_);
+            quit_ = true;
+            cv_.notify_all();
+        }
+        if (thread_.joinable() && thread_.get_id() != std::this_thread::get_id())
+            thread_.join();
+    }
+
+private:
+    void run() {
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            cv_.wait(lock, [this] { return quit_ || requested_; });
+            if (requested_) {
+                requested_ = false;
+                const XrSession session = session_;
+                lock.unlock();
+                XrFrameState s{XR_TYPE_FRAME_STATE};
+                XrFrameWaitInfo info{XR_TYPE_FRAME_WAIT_INFO};
+                const XrResult r = next.WaitFrame(session, &info, &s);
+                const int64_t now = fg_qpc_ns();
+                lock.lock();
+                state_ = s;
+                result_ = r;
+                returnedNs_ = now;
+                done_ = true;
+                cv_.notify_all();
+                continue;
+            }
+            if (quit_)
+                return;
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::thread thread_;
+    XrSession session_ = XR_NULL_HANDLE;
+    bool quit_ = false, requested_ = false, done_ = false;
+    XrFrameState state_{XR_TYPE_FRAME_STATE};
+    XrResult result_ = XR_SUCCESS;
+    int64_t returnedNs_ = 0;
 };
 
 // A swapchain of the layer's own per format, the kept views side by side in it.
@@ -57,6 +135,7 @@ struct OwnChain {
     std::vector<ID3D11Texture2D*> images;
     uint32_t width = 0, height = 0;
     PendingImage pending;
+    int smallSlots = 0;  // slots in a row whose views needed less than 60% of it
 };
 
 struct Retired {
@@ -84,6 +163,8 @@ struct Framegen {
     std::vector<OwnChain> own;
     std::vector<Retired> retired;
     GpuTiming gpu;
+    EarlyWait early;
+    bool armed = false;  // as the game's last xrWaitFrame found it (framegen_began starts the early wait then)
     std::atomic<DWORD> endThread{0};
     FramegenBlock shown = FramegenBlock::Off;
     uint64_t slotsSinceLog = 0;
@@ -105,6 +186,12 @@ size_t layer_size(XrStructureType type) {
     default: return 0;
     }
 }
+
+static_assert(offsetof(XrCompositionLayerProjection, space) == offsetof(XrCompositionLayerQuad, space) &&
+                  offsetof(XrCompositionLayerCylinderKHR, space) == offsetof(XrCompositionLayerQuad, space) &&
+                  offsetof(XrCompositionLayerCubeKHR, space) == offsetof(XrCompositionLayerQuad, space) &&
+                  offsetof(XrCompositionLayerEquirect2KHR, space) == offsetof(XrCompositionLayerQuad, space),
+              "every layer type copied keeps its space at one offset");
 
 // The swapchains a non-projection layer shows (for dropping the kept frame when one of them goes).
 void layer_chains(const XrCompositionLayerBaseHeader* layer, std::vector<XrSwapchain>& out) {
@@ -160,6 +247,8 @@ bool deep_copy(const XrFrameEndInfo* info, KeptFrame& k) {
         } else {
             layer_chains(copy, k.chains);
         }
+        // Every composition layer type here has its space right after the base header's fields.
+        k.spaces.push_back(reinterpret_cast<const XrCompositionLayerQuad*>(copy)->space);
         k.layers.push_back(copy);
         k.storage.push_back(std::move(bytes));
     }
@@ -173,17 +262,25 @@ ID3D11Device* session_device() {
     return sessionGraphics.d3d11;
 }
 
-// The layer's own chain for `format`, at least `w` x `h` (made, or made again larger: the old one retired).
+// The layer's own chain for `format`, at least `w` x `h`: made at exactly the views' size, made again when they
+// outgrow it, and smaller when they have needed less than 60% of it for kShrinkSlots slots in a row (not at every
+// live resolution step: each chain is the size of the composed eyes). The old one retired.
+constexpr int kShrinkSlots = 900;
 OwnChain* own_chain(XrSession session, int64_t format, uint32_t w, uint32_t h) {
     OwnChain* c = nullptr;
     for (OwnChain& o : fg.own)
         if (o.format == format)
             c = &o;
-    if (c && c->chain && c->width >= w && c->height >= h)
-        return c;
+    const bool fits = c && c->chain && c->width >= w && c->height >= h;
+    if (fits) {
+        const bool undersized = static_cast<uint64_t>(w) * h * 10 < static_cast<uint64_t>(c->width) * c->height * 6;
+        c->smallSlots = undersized ? c->smallSlots + 1 : 0;
+        if (c->smallSlots < kShrinkSlots || c->pending.acquired)
+            return c;
+    }
     if (c && c->pending.acquired)
         return nullptr;  // a timed-out image of the old chain still out
-    const uint32_t width = std::max(w, c ? c->width : 0u), height = std::max(h, c ? c->height : 0u);
+    const uint32_t width = w, height = h;
     XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
     info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT |
                       XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
@@ -204,7 +301,9 @@ OwnChain* own_chain(XrSession session, int64_t format, uint32_t w, uint32_t h) {
              width, height, static_cast<long long>(format), r);
         if (chain)
             next.DestroySwapchain(chain);
-        return nullptr;
+        if (fits)
+            c->smallSlots = 0;  // the larger one kept
+        return fits ? c : nullptr;
     }
     if (!c)
         c = &fg.own.emplace_back();
@@ -215,11 +314,13 @@ OwnChain* own_chain(XrSession session, int64_t format, uint32_t w, uint32_t h) {
     c->width = width;
     c->height = height;
     c->pending = {};
+    c->smallSlots = 0;
     c->images.clear();
     for (const auto& image : images)
         c->images.push_back(image.texture);
-    logf("framegen: swapchain %p %ux%u (%u images, format %lld) for the slots between", static_cast<void*>(chain), width,
-         height, count, static_cast<long long>(format));
+    logf("framegen: swapchain %p %ux%u (%u images, format %lld, ~%.0f MB at 4 bytes a pixel) for the slots between",
+         static_cast<void*>(chain), width, height, count, static_cast<long long>(format),
+         4.0 * width * height * count / (1024.0 * 1024.0));
     return c;
 }
 
@@ -383,22 +484,52 @@ XrResult end_generated(XrSession session, XrTime displayTime) {
 
 void log_stats() {
     const FramegenPacer::Stats s = fg.pacer.take_stats();
+    const uint64_t slots = s.generated + s.failed;
     const auto ms = [](int64_t ns, uint64_t n) { return n ? static_cast<double>(ns) / 1e6 / static_cast<double>(n) : 0.0; };
+    const auto msMax = [](int64_t ns) { return static_cast<double>(ns) / 1e6; };
     const double gpuMs = fg.gpu.count ? fg.gpu.sumMs / static_cast<double>(fg.gpu.count) : 0.0;
-    logf("framegen: real %llu, generated %llu, missed %llu, pass-through %llu, failed %llu, not kept %llu; the game's frame "
-         "interval %.2f ms (longest %.2f); slot between: runtime wait %.2f ms, begin+copy+end %.2f ms, then the game's "
-         "wait %.2f ms; copy CPU %.3f ms, GPU %.3f ms (%llu views copied, %llu shown from their own chain)",
+    logf("framegen: real %llu, generated %llu (%llu after an early wait), missed %llu, pass-through %llu, failed %llu, "
+         "joined %llu, not kept %llu; the game's frame interval %.2f ms (longest %.2f); slot between: the game held for "
+         "its wait %.2f ms, begun %.2f ms after it returned (longest %.2f), xrBeginFrame %.2f ms (longest %.2f), copy and "
+         "xrEndFrame %.2f ms (longest %.2f), then the game's wait %.2f ms; copy CPU %.3f ms, GPU %.3f ms (%llu views "
+         "copied, %llu shown from their own chain)",
          static_cast<unsigned long long>(s.real), static_cast<unsigned long long>(s.generated),
-         static_cast<unsigned long long>(s.missed), static_cast<unsigned long long>(s.passThrough),
-         static_cast<unsigned long long>(s.failed), static_cast<unsigned long long>(s.unkept),
-         ms(s.intervalNs, s.intervals), static_cast<double>(s.intervalMaxNs) / 1e6, ms(s.firstWaitNs, s.generated + s.failed),
-         ms(s.submitNs, s.generated + s.failed), ms(s.secondWaitNs, s.generated + s.failed), ms(fg.copyNs, fg.copySlots),
-         gpuMs, static_cast<unsigned long long>(fg.copied), static_cast<unsigned long long>(fg.copyFallbacks));
+         static_cast<unsigned long long>(s.early), static_cast<unsigned long long>(s.missed),
+         static_cast<unsigned long long>(s.passThrough), static_cast<unsigned long long>(s.failed),
+         static_cast<unsigned long long>(s.joined), static_cast<unsigned long long>(s.unkept),
+         ms(s.intervalNs, s.intervals), msMax(s.intervalMaxNs), ms(s.firstWaitNs, slots), ms(s.lateNs, slots),
+         msMax(s.lateMaxNs), ms(s.beginNs, slots), msMax(s.beginMaxNs), ms(s.endNs, slots), msMax(s.endMaxNs),
+         ms(s.secondWaitNs, slots), ms(fg.copyNs, fg.copySlots), gpuMs, static_cast<unsigned long long>(fg.copied),
+         static_cast<unsigned long long>(fg.copyFallbacks));
     fg.copyNs = 0;
     fg.copySlots = 0;
     fg.copied = fg.copyFallbacks = 0;
     fg.gpu.sumMs = 0;
     fg.gpu.count = 0;
+}
+
+FramegenPacer::Runtime runtime_for(XrSession session) {
+    FramegenPacer::Runtime rt;
+    rt.wait = [session](XrFrameState& s) {
+        XrFrameWaitInfo waitInfo{XR_TYPE_FRAME_WAIT_INFO};
+        return next.WaitFrame(session, &waitInfo, &s);
+    };
+    rt.begin = [session] {
+        XrFrameBeginInfo beginInfo{XR_TYPE_FRAME_BEGIN_INFO};
+        return next.BeginFrame(session, &beginInfo);
+    };
+    rt.endGenerated = [session](XrTime displayTime) { return end_generated(session, displayTime); };
+    rt.startWait = [session] { fg.early.start(session); };
+    rt.joinWait = [](XrFrameState& s, int64_t& returnedNs) { return fg.early.join(s, returnedNs); };
+    return rt;
+}
+
+// Every kept frame forgotten. Under fg.mutex.
+void forget_kept() {
+    fg.pacer.drop();
+    fg.kept = KeptFrame{};
+    fg.candidate = KeptFrame{};
+    fg.candidateReady = false;
 }
 
 }  // namespace
@@ -448,30 +579,19 @@ bool framegen_wait(XrSession session, const XrFrameWaitInfo* info, XrFrameState*
         log_line(framegen_log_line(b));
         fg.shown = b;
     }
-    const bool armed = b == FramegenBlock::None;
-    if (!armed) {
-        if (fg.pacer.kept()) {
-            fg.pacer.drop();
-            fg.kept = KeptFrame{};
-        }
+    fg.armed = b == FramegenBlock::None;
+    // Disarmed with an early wait pending: its state is the game's (the runtime has a wait not yet begun).
+    if (!fg.armed && !fg.pacer.pending()) {
+        if (fg.pacer.kept())
+            forget_kept();
         return false;
     }
-    FramegenPacer::Runtime rt;
-    rt.wait = [session](XrFrameState& s) {
-        XrFrameWaitInfo waitInfo{XR_TYPE_FRAME_WAIT_INFO};
-        return next.WaitFrame(session, &waitInfo, &s);
-    };
-    rt.begin = [session] {
-        XrFrameBeginInfo beginInfo{XR_TYPE_FRAME_BEGIN_INFO};
-        return next.BeginFrame(session, &beginInfo);
-    };
-    rt.endGenerated = [session](XrTime displayTime) { return end_generated(session, displayTime); };
+    const FramegenPacer::Runtime rt = runtime_for(session);
     const int64_t t0 = qpc_now();
     FramegenPacer::Waited w;
-    result = fg.pacer.wait(true, rt, *state, w);
+    result = fg.pacer.wait(fg.armed, rt, *state, w);
     waitMs = (qpc_now() - t0) * cpu.msPerTick;
-    if (w.kind == FramegenPacer::Kind::Generated || w.kind == FramegenPacer::Kind::Missed ||
-        w.kind == FramegenPacer::Kind::PassThrough)
+    if (w.kind != FramegenPacer::Kind::Real)
         fg.kept = KeptFrame{};  // shown (or skipped): the textures it holds let go
     const FramegenPacer::Stats& s = fg.pacer.stats();
     if (s.real + s.generated + s.missed + s.passThrough >= 900)
@@ -479,24 +599,30 @@ bool framegen_wait(XrSession session, const XrFrameWaitInfo* info, XrFrameState*
     return true;
 }
 
-void framegen_session_ended() {
+void framegen_began(XrSession session) {
+    if (!experiment.framegen)
+        return;
     std::lock_guard guard(fg.mutex);
-    fg.pacer.drop();
-    fg.kept = KeptFrame{};
-    fg.candidate = KeptFrame{};
-    fg.candidateReady = false;
+    fg.pacer.began(fg.armed, runtime_for(session));
+}
+
+void framegen_session_ended(XrSession session) {
+    std::lock_guard guard(fg.mutex);
+    if (fg.pacer.drain(runtime_for(session)))
+        log_line("framegen: an early wait joined at xrEndSession");
+    forget_kept();
 }
 
 void framegen_session_destroyed() {
     std::lock_guard guard(fg.mutex);
+    if (fg.pacer.pending())
+        fg.pacer.drain(runtime_for(XR_NULL_HANDLE));  // only joins the worker's wait
+    fg.early.stop();
     const FramegenPacer::Stats& s = fg.pacer.stats();
     if (s.real + s.generated + s.missed + s.passThrough > 0)
         log_stats();
-    fg.pacer.drop();
+    forget_kept();
     fg.pacer.reset();
-    fg.kept = KeptFrame{};
-    fg.candidate = KeptFrame{};
-    fg.candidateReady = false;
     for (OwnChain& c : fg.own)
         if (c.chain)
             next.DestroySwapchain(c.chain);
@@ -506,22 +632,34 @@ void framegen_session_destroyed() {
     fg.retired.clear();
     fg.gpu = GpuTiming{};
     fg.endThread = 0;
+    fg.armed = false;
     fg.loggedFirst = false;
 }
 
-void framegen_swapchain_destroyed(XrSwapchain chain) {
+namespace {
+
+// Drops a kept frame (and a candidate) that `match` says shows a handle about to go.
+template <class Match>
+void drop_matching(Match match) {
     std::lock_guard guard(fg.mutex);
-    const auto drop_if = [chain](KeptFrame& k) {
-        if (std::find(k.chains.begin(), k.chains.end(), chain) != k.chains.end())
-            k = KeptFrame{};
-        else
-            return false;
-        return true;
-    };
-    if (drop_if(fg.kept))
+    if (match(fg.kept)) {
+        fg.kept = KeptFrame{};
         fg.pacer.drop();
-    if (drop_if(fg.candidate))
+    }
+    if (match(fg.candidate)) {
+        fg.candidate = KeptFrame{};
         fg.candidateReady = false;
+    }
+}
+
+}  // namespace
+
+void framegen_swapchain_destroyed(XrSwapchain chain) {
+    drop_matching([chain](const KeptFrame& k) { return std::find(k.chains.begin(), k.chains.end(), chain) != k.chains.end(); });
+}
+
+void framegen_space_destroyed(XrSpace space) {
+    drop_matching([space](const KeptFrame& k) { return std::find(k.spaces.begin(), k.spaces.end(), space) != k.spaces.end(); });
 }
 
 }  // namespace simqvfr::layer

@@ -433,7 +433,7 @@ void turbo_frame_ended() { gameEnds.fetch_add(1, std::memory_order_relaxed); }
 XrResult XRAPI_CALL layerEndSession(XrSession session) {
     if (turboWait.drain())  // the runtime's wait in flight finishes before the session ends
         log_line("turbo: a pending wait joined at xrEndSession");
-    framegen_session_ended();
+    framegen_session_ended(session);  // an early wait in flight finishes before the session ends
     return next.EndSession(session);
 }
 
@@ -507,8 +507,10 @@ XrResult XRAPI_CALL layerBeginFrame(XrSession session, const XrFrameBeginInfo* i
         return r;
     }
     const XrResult r = next.BeginFrame(session, info);
-    if (XR_SUCCEEDED(r))
+    if (XR_SUCCEEDED(r)) {
         gpu_frame_timer_mark(GpuMark::kBegin);
+        framegen_began(session);  // frame generation: the runtime's wait for the slot after starts now
+    }
     return r;
 }
 
