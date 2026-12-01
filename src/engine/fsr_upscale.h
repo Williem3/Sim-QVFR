@@ -45,10 +45,12 @@ std::wstring loaded_folder();
 // A view's FSR context, rendered at up to renderWidth x renderHeight and shown at outputWidth x outputHeight (the same:
 // FSR's native AA; smaller: upscaling at that ratio, any ratio), and its four shared textures: colour and output in
 // `format` (the game's scene format), depth R32F, motion vectors RG16F. Null with the runtime's or Direct3D's result
-// in `result`.
+// in `result`. `hdr`: the colour is the scene's linear HDR (FSR's HDR mode and its own auto exposure); false: an image
+// already in 0..1 (the SCS games' TAA input, DlssRun::ldrInput), FSR's LDR mode at exposure 1. `reactive`: a fifth
+// shared texture, FSR's reactive mask (R8_UNORM, render size: 1 where the history is to count for little).
 struct View;
 View* create(unsigned renderWidth, unsigned renderHeight, unsigned outputWidth, unsigned outputHeight, DXGI_FORMAT format,
-             bool depthInverted, bool depthInfinite, unsigned& result);
+             bool depthInverted, bool depthInfinite, unsigned& result, bool hdr = true, bool reactive = false);
 
 // The view's textures on the game's device. D3D11 copies or draws the three inputs and reads the output.
 struct Textures {
@@ -56,6 +58,7 @@ struct Textures {
     ID3D11Texture2D* depth = nullptr;    // R32F, render size
     ID3D11Texture2D* vectors = nullptr;  // RG16F, render size: to where the texel was, in pixels (x right, y down)
     ID3D11Texture2D* output = nullptr;   // the output size
+    ID3D11Texture2D* reactive = nullptr; // R8_UNORM, render size (create's `reactive`; else null)
 };
 Textures textures(View* view);
 
@@ -66,6 +69,7 @@ struct Evaluation {
     float cameraNear = 0.1f, cameraFar = 10000.0f;  // metres
     float fovY = 1.5f;               // radians, the view's vertical field of view
     float frameMs = 11.1f;           // since the last frame
+    bool reactive = false;           // the reactive texture holds this frame's mask (else FSR is given none)
 };
 // The inputs as D3D11 has drawn them on `context` up to this call go through FSR; what `context` does after this call
 // sees the output. Nothing waits on the CPU. False with the result in `result` (the output then is not to be used).

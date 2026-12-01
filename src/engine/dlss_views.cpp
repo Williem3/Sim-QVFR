@@ -67,6 +67,7 @@ struct Slot {  // a view: eye 0, eye 1, focus 0, focus 1; focus 0 and 1 over a b
     int backend = -1;              // the upscaler it was made by (State::backend)
     bool infinite = false;         // FSR: made for an infinite far plane
     ComPtr<ID3D11Texture2D> colourIn;  // FSR: the view's colour copied in (FSR reads no sub-rectangle of the scene)
+    ComPtr<ID3D11Texture2D> reactive;  // FSR: its reactive mask, copied in from the pass's (DlssRun::fsrReactive)
     bool refused = false;  // the feature couldn't be made at this size
     ComPtr<ID3D11Texture2D> depth, vectors, output, colour[2], depthBefore;
     ComPtr<ID3D11RenderTargetView> depthRtv, vectorsRtv;
@@ -493,7 +494,7 @@ void release_slot(Slot& s) {
         IUnknown* const keep[] = {s.depth.Get(),       s.vectors.Get(),    s.output.Get(),     s.colourIn.Get(),
                                   s.depthRtv.Get(),    s.vectorsRtv.Get(), s.depthSrv.Get(),   s.vectorsSrv.Get(),
                                   s.hlOutputSrv.Get(), s.hlDrawn.Get(),    s.hlDrawnSrv.Get(), s.hlMerged.Get(),
-                                  s.hlMergedRtv.Get()};
+                                  s.hlMergedRtv.Get(), s.reactive.Get()};
         fsr::release(context.Get(), s.fsrView, keep, static_cast<unsigned>(std::size(keep)));
     }
     release_highlights(s);
@@ -520,10 +521,12 @@ bool start_backend() {
         }
         const std::wstring folder = fsr::loaded_folder();
         say("AMD FSR started on our Direct3D 12 device on the game's graphics card (vendor 0x%04x%s; AMD's runtime from %ls); "
-            "providers it offers here: %s; asked for: %s; views: the eyes%s; jitter %s (%u phases); NGX's presets don't apply",
+            "providers it offers here: %s; asked for: %s; views: the eyes%s; jitter %s (%u phases); colour %s; reactive "
+            "mask %s; NGX's presets don't apply",
             d.vendor, d.cfg.upscaler == 1 ? "" : ", FSR as the GPU is AMD's", folder.c_str(), fsr::providers().c_str(),
             provider == fsr::Provider::Fsr3 ? "the newest FSR 3.x" : "the newest", focusMode, d.cfg.jitter ? "on" : "off",
-            d.phases);
+            d.phases, d.cfg.ldrInput ? "LDR (0..1)" : "HDR, FSR's auto exposure",
+            d.cfg.fsrReactive ? "from the game's side" : "none");
     } else {
         const std::wstring data = (std::filesystem::path(simqvfr::log_directory()) / L"ngx").wstring();
         if (!ngx::start(d.device.Get(), d.cfg.dllFolder.c_str(), data.c_str(), why)) {
@@ -595,7 +598,7 @@ bool ensure(ID3D11DeviceContext* context, Slot& s, int index, unsigned w, unsign
     QueryPerformanceCounter(&t0);
     bool ok = true;
     if (amd) {  // FSR's context first: our depth, vectors and its output are its shared textures
-        s.fsrView = fsr::create(w, h, ow, oh, format, inverted, infinite, result);
+        s.fsrView = fsr::create(w, h, ow, oh, format, inverted, infinite, result, !d.cfg.ldrInput, d.cfg.fsrReactive);
         ok = s.fsrView != nullptr;
         if (ok) {
             const fsr::Textures t = fsr::textures(s.fsrView);
@@ -603,6 +606,7 @@ bool ensure(ID3D11DeviceContext* context, Slot& s, int index, unsigned w, unsign
             s.vectors = t.vectors;
             s.output = t.output;
             s.colourIn = t.colour;
+            s.reactive = t.reactive;
         }
     } else {
         ok = make(s.depth, w, h, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE) &&
@@ -660,12 +664,14 @@ bool ensure(ID3D11DeviceContext* context, Slot& s, int index, unsigned w, unsign
     }
     if (amd) {
         if (upscale)
-            say("view %d's FSR context made at %ux%u up to %ux%u (%s, %d%%, format %d, depth %s%s)", index, w, h, ow, oh,
-                dlss::focus_mode_name(d.cfg.focusScale), d.cfg.focusScale, static_cast<int>(format),
-                inverted ? "inverted" : "0 near", infinite ? ", infinite far plane" : "");
+            say("view %d's FSR context made at %ux%u up to %ux%u (%s, %d%%, format %d, depth %s%s, %s)", index, w, h, ow,
+                oh, dlss::focus_mode_name(d.cfg.focusScale), d.cfg.focusScale, static_cast<int>(format),
+                inverted ? "inverted" : "0 near", infinite ? ", infinite far plane" : "",
+                d.cfg.ldrInput ? "LDR colour" : "HDR colour, auto exposure");
         else
-            say("view %d's FSR context made at %ux%u (native AA, format %d, depth %s%s)", index, w, h,
-                static_cast<int>(format), inverted ? "inverted" : "0 near", infinite ? ", infinite far plane" : "");
+            say("view %d's FSR context made at %ux%u (native AA, format %d, depth %s%s, %s)", index, w, h,
+                static_cast<int>(format), inverted ? "inverted" : "0 near", infinite ? ", infinite far plane" : "",
+                d.cfg.ldrInput ? "LDR colour" : "HDR colour, auto exposure");
         if (!d.fsrProviderNamed) {
             d.fsrProviderNamed = true;
             say("FSR provider in use: %s", fsr::provider_in_use().c_str());
@@ -1480,6 +1486,10 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
         const D3D11_BOX box{x, y, 0, x + w, y + h, 1};
         context->CopySubresourceRegion(s.colourIn.Get(), 0, 0, 0, 0, resolved, 0, &box);
         fsr::Evaluation fe;
+        if (s.reactive && pass.biasMaskScene) {  // the pass's mask as FSR's reactive mask (same place as the colour)
+            context->CopySubresourceRegion(s.reactive.Get(), 0, 0, 0, 0, pass.biasMaskScene, 0, &box);
+            fe.reactive = true;
+        }
         fe.width = w;
         fe.height = h;
         fe.jitterX = jx;
