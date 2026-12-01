@@ -143,6 +143,9 @@ struct State {
     // DlssRun::framegenVectors with DLSS off: the eyes run for their vectors alone; the player's jitter, kept for DLSS.
     bool vectorsOnly = false;
     bool jitterAsked = true;
+    unsigned plainLogged[2][2] = {};    // the size each eye's vectors-only slot was last logged at
+    unsigned long long plainMade = 0;   // vectors-only slots made since the last line (a size change: one per eye)
+    unsigned long long plainPasses = 0; // vectors-only eye passes since the last line
     // Views evaluated at a lowered exposure (the lights' glow) since the last line, and since the module started.
     unsigned long long glowViews = 0, glowViewsTotal = 0;
     bool glowFsrSaid = false;  // the glow asked for while FSR runs the views (not under FSR), said once
@@ -605,7 +608,12 @@ bool ensure_plain(Slot& s, int index, unsigned w, unsigned h, DXGI_FORMAT format
         s.refused = true;
         return false;
     }
-    say("view %d: vectors for frame generation alone at %ux%u (DLSS off)", index, w, h);
+    ++d.plainMade;
+    if (index >= 0 && index < 2 && (d.plainLogged[index][0] != w || d.plainLogged[index][1] != h)) {  // once a size
+        d.plainLogged[index][0] = w;
+        d.plainLogged[index][1] = h;
+        say("view %d: vectors for frame generation alone at %ux%u (DLSS off)", index, w, h);
+    }
     return true;
 }
 
@@ -618,6 +626,11 @@ bool ensure(ID3D11DeviceContext* context, Slot& s, int index, unsigned w, unsign
     const int preset = amd ? 0 : index < 2 && d.cfg.eyePreset >= 0 ? d.cfg.eyePreset : d.cfg.preset;
     const bool infinite = amd && d.cameraInfinite;
     s.waiting = false;
+    // Vectors only: a slot is made again only for another size, format or depth convention. (Not the preset, the
+    // upscaler or the far plane, none of which it has: comparing them made every pass make it again, its frame before
+    // lost each time and every vector zero; the framegen3 run, an eye preset of K.)
+    if (d.vectorsOnly && s.plain && s.width == w && s.height == h && s.format == format && s.inverted == inverted)
+        return true;
     if (s.width == w && s.height == h && s.outWidth == ow && s.outHeight == oh && s.format == format &&
         s.inverted == inverted && s.preset == preset && s.backend == d.backend && s.infinite == infinite &&
         s.plain == d.vectorsOnly)
@@ -1479,6 +1492,7 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
         s.fgHead = car.on;
     }
     if (s.plain) {  // vectors only: nothing evaluated
+        ++d.plainPasses;
         if (!flow::wanted() && s.depthBefore)
             context->CopyResource(s.depthBefore.Get(), s.depth.Get());
         ++s.runs;
@@ -2872,6 +2886,11 @@ void dlss_frame_end(unsigned long long frame) {
                     ms[3], fsr::provider_in_use().c_str(), d.frameMs);
             }
         }
+        if (d.vectorsOnly && (d.plainPasses || d.plainMade))
+            say("vectors only (frame generation, DLSS off): %llu eye passes, %llu slots made since the last line "
+                "(one per eye at a new size)",
+                d.plainPasses, d.plainMade);
+        d.plainPasses = d.plainMade = 0;
         d.evaluations = d.failures = d.recreated = d.jitteredFrames = d.stretched = d.objectViews = d.resizeWaits = 0;
     }
     d.failuresAtFrameEnd = d.failures;

@@ -12,7 +12,8 @@
 //   vectors are N-1 -> N, the generated frame sits between N and N+1), each axis scaled from the outer view's pixels to
 //   the output's, its length clamped to `motionLimit` (a share of the output view's width).
 // - A backward gather: for an output pixel q, the p with p + f(p) = q, by fixed-point iteration from p = q
-//   (p <- q - f(p)), kIterations times; the colour of frame N at p.
+//   (p <- q - f(p)), kWarpIterations times; the colour of frame N at p. A pixel whose own push is under kWarpStill
+//   stays (the gather from it would stay at it).
 // - Artifact suppression (0-100, 0 off): where the gather didn't settle (|p + f(p) - q| above a tolerance), or where p's
 //   motion and q's disagree and p lies farther than q's surface (q's object moved off what was behind it: disoccluded),
 //   the unwarped pixel (frame N at q) instead. Stronger suppression, tighter thresholds.
@@ -43,7 +44,8 @@ struct FramegenWarpSettings {
 };
 
 inline constexpr float kWarpFraction = 0.5f;  // half a game frame: the generated frame between N and N+1
-inline constexpr int kWarpIterations = 4;
+inline constexpr int kWarpIterations = 3;
+inline constexpr float kWarpStill = 0.05f;  // a push this short: the pixel stays (the gather from q stays at q)
 
 struct Vec2 {
     float x = 0, y = 0;
@@ -122,6 +124,11 @@ struct WarpSample {
 // surface's distance there.
 template <class Push, class Distance>
 WarpSample warp_gather(Vec2 q, const Push& push, const Distance& distance, const WarpThresholds& t) {
+    if (const Vec2 f0 = push(q); std::hypot(f0.x, f0.y) < kWarpStill) {  // still (the shader's early way out)
+        WarpSample still;
+        still.from = q;
+        return still;
+    }
     Vec2 p = q;
     for (int i = 0; i < kWarpIterations; ++i) {
         const Vec2 f = push(p);
@@ -134,8 +141,8 @@ WarpSample warp_gather(Vec2 q, const Push& push, const Distance& distance, const
     s.moved = std::hypot(fp.x, fp.y) > 0.1f;
     if (t.on) {
         const bool unsettled = s.residual > t.residualPx;
-        const bool disoccluded =
-            std::hypot(fp.x - fq.x, fp.y - fq.y) > t.motionPx && distance(p) > distance(q) * t.depthRatio;
+        const bool disoccluded = !unsettled && std::hypot(fp.x - fq.x, fp.y - fq.y) > t.motionPx &&
+                                 distance(p) > distance(q) * t.depthRatio;
         if (unsettled || disoccluded) {
             s.suppressed = true;
             s.from = q;
@@ -144,8 +151,12 @@ WarpSample warp_gather(Vec2 q, const Push& push, const Distance& distance, const
     return s;
 }
 
-// The warp's pass: a full-view triangle per eye into the layer's chain, reading frame N's composed eye, the outer view's
-// vectors and depth (framegen_warp.h, the same math). Every 4th pixel each way counted: sampled, suppressed, moved.
+// The warp's passes, per eye into the layer's chain:
+// - push_ps, at the vectors' own size (the outer view's render): each texel's push in the output's pixels (the vectors
+//   scaled, against them, half a frame, clamped to the limit), so the full-size pass below reads it ready-made.
+// - ps, over the eye's output: the gather (kWarpIterations steps) on the push map, frame N's composed eye read where it
+//   lands. A pixel whose own push is under kWarpStill px is frame N's pixel at once (the gather from q stays at q).
+//   The depths are read only where the motions disagree. Every 4th pixel each way counted: sampled, suppressed, moved.
 inline constexpr char kWarpShader[] = R"(
 cbuffer W : register(b0) {
     float4 outTan;      // the output view's tangents: left, right, up, down
@@ -155,16 +166,21 @@ cbuffer W : register(b0) {
     float4 dst;         // the eye's top-left in the target; the push's limit (px); the fraction
     float4 thr;         // suppression: residual px, motion px, depth ratio; on
     float4 misc;        // the vectors' scale x, y (to output pixels); debug mode; depth term 0
-    float4 misc2;       // depth term 1
+    float4 misc2;       // depth term 1; the still threshold (px)
 };
 Texture2D<float4> colorIn : register(t0);
-Texture2D<float2> motionIn : register(t1);
+Texture2D<float2> pushIn : register(t1);    // ps: the push map; push_ps: the vectors
 Texture2D<float> depthIn : register(t2);
 SamplerState linearClamp : register(s0);
 RWByteAddressBuffer counts : register(u1);
 float4 vs(uint id : SV_VertexID) : SV_Position {
     float2 uv = float2((id << 1) & 2, id & 2);
     return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+float2 push_ps(float4 pos : SV_Position) : SV_Target0 {
+    float2 f = -dst.w * pushIn.Load(int3(int2(pos.xy), 0)) * misc.xy;
+    float len = length(f);
+    return dst.z > 0 && len > dst.z ? f * (dst.z / len) : f;
 }
 float2 outer_uv(float2 q) {
     float tx = outTan.x + q.x / size.x * (outTan.y - outTan.x);
@@ -175,11 +191,7 @@ int2 texel(float2 uv) { return clamp(int2(uv * size.zw), int2(0, 0), int2(size.z
 bool inside(float2 uv) { return all(uv >= 0) && all(uv <= 1); }
 float2 push(float2 q) {
     float2 uv = outer_uv(q);
-    if (!inside(uv))
-        return float2(0, 0);
-    float2 f = -dst.w * motionIn.Load(int3(texel(uv), 0)) * misc.xy;
-    float len = length(f);
-    return dst.z > 0 && len > dst.z ? f * (dst.z / len) : f;
+    return inside(uv) ? pushIn.Load(int3(texel(uv), 0)) : float2(0, 0);
 }
 float distance_at(float2 q) {
     float2 uv = outer_uv(q);
@@ -188,19 +200,37 @@ float distance_at(float2 q) {
     float den = depthIn.Load(int3(texel(uv), 0)) - misc.w;
     return den > 1e-12 ? misc2.x / den : 1e30;
 }
+void count(float2 q, bool suppressed, bool moved) {
+    int2 iq = int2(q);
+    if (((iq.x | iq.y) & 3) == 0) {
+        counts.InterlockedAdd(0, 1);
+        if (suppressed)
+            counts.InterlockedAdd(4, 1);
+        if (moved)
+            counts.InterlockedAdd(8, 1);
+    }
+}
 float4 ps(float4 pos : SV_Position) : SV_Target0 {
     float2 q = pos.xy - dst.xy;
-    float2 p = q;
-    [unroll] for (int i = 0; i < 4; ++i)
+    float2 fq = push(q);
+    if (length(fq) < misc2.y) {  // still: the gather from q stays at q
+        float4 still = colorIn.SampleLevel(linearClamp, (src.xy + q) / src.zw, 0);
+        if (misc.z == 2)
+            still.rgb = float3(0.5, 0.5, 0);
+        count(q, false, false);
+        return still;
+    }
+    float2 p = q - fq;
+    [unroll] for (int i = 1; i < 3; ++i)
         p = q - push(p);
-    float2 fp = push(p), fq = push(q);
+    float2 fp = push(p);
     float residual = length(p + fp - q);
     bool moved = length(fp) > 0.1;
     bool suppressed = false;
     if (thr.w > 0) {
-        bool unsettled = residual > thr.x;
-        bool disoccluded = length(fp - fq) > thr.y && distance_at(p) > distance_at(q) * thr.z;
-        suppressed = unsettled || disoccluded;
+        suppressed = residual > thr.x;
+        if (!suppressed && length(fp - fq) > thr.y)
+            suppressed = distance_at(p) > distance_at(q) * thr.z;
     }
     float2 from = suppressed ? q : p;
     from = clamp(from, float2(0.5, 0.5), size.xy - 0.5);
@@ -213,14 +243,7 @@ float4 ps(float4 pos : SV_Position) : SV_Target0 {
     } else if (misc.z == 2) {
         c.rgb = float3(0.5 + fq.x / 16, 0.5 + fq.y / 16, suppressed ? 1 : 0);
     }
-    int2 iq = int2(q);
-    if (((iq.x | iq.y) & 3) == 0) {
-        counts.InterlockedAdd(0, 1);
-        if (suppressed)
-            counts.InterlockedAdd(4, 1);
-        if (moved)
-            counts.InterlockedAdd(8, 1);
-    }
+    count(q, suppressed, moved);
     return c;
 }
 )";

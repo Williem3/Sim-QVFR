@@ -174,8 +174,13 @@ FramegenWarpSettings warpSettings;  // framegen_configure (launch)
 struct WarpPass {
     bool tried = false, ready = false;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vs;
-    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps, pushPs;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constants, counts;
+    // Each eye's push map (push_ps), at its vectors' size.
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> push[2];
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> pushRtv[2];
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> pushSrv[2];
+    unsigned pushW[2] = {}, pushH[2] = {};
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> countsUav;
     static constexpr int kReads = 4;
     Microsoft::WRL::ComPtr<ID3D11Buffer> read[kReads];
@@ -451,7 +456,7 @@ bool warp_ready(ID3D11Device* device) {
     if (w.tried)
         return w.ready;
     w.tried = true;
-    Microsoft::WRL::ComPtr<ID3DBlob> vs, ps, errors;
+    Microsoft::WRL::ComPtr<ID3DBlob> vs, ps, pushPs, errors;
     const auto compile = [&](const char* entry, const char* profile, Microsoft::WRL::ComPtr<ID3DBlob>& code) {
         errors.Reset();
         if (SUCCEEDED(D3DCompile(kWarpShader, sizeof(kWarpShader) - 1, "framegen-warp", nullptr, nullptr, entry, profile, 0,
@@ -461,7 +466,7 @@ bool warp_ready(ID3D11Device* device) {
              errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?");
         return false;
     };
-    if (!compile("vs", "vs_5_0", vs) || !compile("ps", "ps_5_0", ps))
+    if (!compile("vs", "vs_5_0", vs) || !compile("ps", "ps_5_0", ps) || !compile("push_ps", "ps_5_0", pushPs))
         return false;
     D3D11_BUFFER_DESC cb{};
     cb.ByteWidth = sizeof(WarpConstants);
@@ -487,6 +492,7 @@ bool warp_ready(ID3D11Device* device) {
     sd.MaxLOD = D3D11_FLOAT32_MAX;
     bool ok = SUCCEEDED(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &w.vs)) &&
               SUCCEEDED(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &w.ps)) &&
+              SUCCEEDED(device->CreatePixelShader(pushPs->GetBufferPointer(), pushPs->GetBufferSize(), nullptr, &w.pushPs)) &&
               SUCCEEDED(device->CreateBuffer(&cb, nullptr, &w.constants)) &&
               SUCCEEDED(device->CreateBuffer(&counts, nullptr, &w.counts)) &&
               SUCCEEDED(device->CreateUnorderedAccessView(w.counts.Get(), &uav, &w.countsUav)) &&
@@ -499,10 +505,10 @@ bool warp_ready(ID3D11Device* device) {
     }
     w.ready = true;
     const WarpThresholds t = warp_thresholds(warpSettings.suppression);
-    logf("framegen: extrapolation ready (half a game frame on along the game's vectors, %d fixed-point steps; push at "
-         "most %d%% of the view's width; suppression %d: unsettled over %.2f px, or %.1f px apart and %.2fx farther; "
-         "debug %d)",
-         kWarpIterations, warpSettings.motionLimitPercent, warpSettings.suppression, t.residualPx, t.motionPx, t.depthRatio,
+    logf("framegen: extrapolation ready (half a game frame on along the game's vectors, a push map at the vectors' size, "
+         "%d fixed-point steps, still under %.2f px; push at most %d%% of the view's width; suppression %d: unsettled over "
+         "%.2f px, or %.1f px apart and %.2fx farther; debug %d)",
+         kWarpIterations, kWarpStill, warpSettings.motionLimitPercent, warpSettings.suppression, t.residualPx, t.motionPx, t.depthRatio,
          warpSettings.debug);
     return true;
 }
@@ -564,19 +570,52 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
     c.thr[0] = t.residualPx, c.thr[1] = t.motionPx, c.thr[2] = t.depthRatio, c.thr[3] = t.on ? 1.0f : 0.0f;
     c.misc[0] = scale.x, c.misc[1] = scale.y, c.misc[2] = static_cast<float>(warpSettings.debug), c.misc[3] = s.depthTerms[0];
     c.misc2[0] = s.depthTerms[1];
+    c.misc2[1] = kWarpStill;
     context->UpdateSubresource(w.constants.Get(), 0, nullptr, &c, 0, 0);
+    context->PSSetSamplers(0, 1, w.sampler.GetAddressOf());
+    context->PSSetConstantBuffers(0, 1, w.constants.GetAddressOf());
+    context->VSSetShader(w.vs.Get(), nullptr, 0);
+    context->IASetInputLayout(nullptr);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    {  // the eye's push map, at its vectors' size
+        const int e = s.view & 1;
+        const unsigned pw = static_cast<unsigned>(g.vecW), ph = static_cast<unsigned>(g.vecH);
+        if (!w.push[e] || w.pushW[e] != pw || w.pushH[e] != ph) {
+            w.push[e].Reset();
+            w.pushRtv[e].Reset();
+            w.pushSrv[e].Reset();
+            D3D11_TEXTURE2D_DESC pd{};
+            pd.Width = pw, pd.Height = ph, pd.MipLevels = pd.ArraySize = 1;
+            pd.Format = DXGI_FORMAT_R16G16_FLOAT;
+            pd.SampleDesc.Count = 1;
+            pd.Usage = D3D11_USAGE_DEFAULT;
+            pd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            if (FAILED(device->CreateTexture2D(&pd, nullptr, &w.push[e])) ||
+                FAILED(device->CreateRenderTargetView(w.push[e].Get(), nullptr, &w.pushRtv[e])) ||
+                FAILED(device->CreateShaderResourceView(w.push[e].Get(), nullptr, &w.pushSrv[e]))) {
+                w.push[e].Reset();
+                return false;
+            }
+            w.pushW[e] = pw, w.pushH[e] = ph;
+        }
+        const D3D11_VIEWPORT pvp{0, 0, g.vecW, g.vecH, 0, 1};
+        context->RSSetViewports(1, &pvp);
+        context->OMSetRenderTargets(1, w.pushRtv[e].GetAddressOf(), nullptr);
+        ID3D11ShaderResourceView* vin[3] = {nullptr, s.motion.Get(), nullptr};
+        context->PSSetShaderResources(0, 3, vin);
+        context->PSSetShader(w.pushPs.Get(), nullptr, 0);
+        context->Draw(3, 0);
+        ID3D11ShaderResourceView* none[3] = {};
+        context->PSSetShaderResources(0, 3, none);
+        context->OMSetRenderTargets(0, nullptr, nullptr);
+    }
     const D3D11_VIEWPORT vp{static_cast<float>(x), 0, g.outW, g.outH, 0, 1};
     context->RSSetViewports(1, &vp);
     ID3D11UnorderedAccessView* uavs[1] = {w.countsUav.Get()};
     context->OMSetRenderTargetsAndUnorderedAccessViews(1, rtv.GetAddressOf(), nullptr, 1, 1, uavs, nullptr);
-    ID3D11ShaderResourceView* in[3] = {colour.Get(), s.motion.Get(), s.depth.Get()};
+    ID3D11ShaderResourceView* in[3] = {colour.Get(), w.pushSrv[s.view & 1].Get(), s.depth.Get()};
     context->PSSetShaderResources(0, 3, in);
-    context->PSSetSamplers(0, 1, w.sampler.GetAddressOf());
-    context->PSSetConstantBuffers(0, 1, w.constants.GetAddressOf());
-    context->VSSetShader(w.vs.Get(), nullptr, 0);
     context->PSSetShader(w.ps.Get(), nullptr, 0);
-    context->IASetInputLayout(nullptr);
-    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context->Draw(3, 0);
     ID3D11ShaderResourceView* none[3] = {};
     context->PSSetShaderResources(0, 3, none);
@@ -763,6 +802,11 @@ void log_stats() {
              "(every 16th) %.1f%% moved, %.1f%% suppressed (the unwarped pixel); copy and warp GPU %.3f ms a slot",
              static_cast<unsigned long long>(w.warped), static_cast<unsigned long long>(w.unwarped),
              100.0 * static_cast<double>(w.moved) / sampled, 100.0 * static_cast<double>(w.suppressed) / sampled, gpuMs);
+        // Every pixel still over a whole window of slots: standing still (the pits, a pause), or no vectors made (the
+        // framegen3 run: the eyes' slots made again every pass, their vectors zero).
+        if (w.warped && w.sampled && !w.moved)
+            log_line("framegen: the vectors are zero: no pixel moved over these slots (standing still, or the eyes' "
+                     "vectors aren't made: 'lmu dlss: vectors only' lines say how many slots were made)");
     }
     w.warped = w.unwarped = w.sampled = w.suppressed = w.moved = 0;
     fg.copyNs = 0;

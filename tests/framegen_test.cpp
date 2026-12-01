@@ -440,6 +440,12 @@ int SIM_QVFR_TEST_MAIN() {
         const WarpSample loose = warp_gather({42, 10}, push, distance, warp_thresholds(0));
         check(!loose.suppressed, "suppression off: the gather's pixel whatever it is");
     }
+    {  // A still pixel stays at once (the shader's early way out): the same as the gather from it would.
+        const auto push = [](Vec2 p) { return p.x < 10 ? Vec2{0.01f, 0} : Vec2{8, 0}; };
+        const auto distance = [](Vec2) { return 10.0f; };
+        const WarpSample s = warp_gather({5, 0}, push, distance, warp_thresholds(90));
+        check(close_to(s.from.x, 5, 1e-6) && !s.moved && !s.suppressed, "a still pixel is frame N's own");
+    }
     {  // The disocclusion test: the gather settles on a far pixel moving otherwise than q's near surface.
         // A near object over [50, 60) moving left 20 px a frame (push -10); everything else far, moving right (push 15).
         const auto in_near = [](Vec2 p) { return p.x >= 50 && p.x < 60; };
@@ -465,7 +471,8 @@ int SIM_QVFR_TEST_MAIN() {
             return ok;
         };
         check(compiles(kWarpShader, sizeof(kWarpShader) - 1, "vs", "vs_5_0") &&
-                  compiles(kWarpShader, sizeof(kWarpShader) - 1, "ps", "ps_5_0"),
+                  compiles(kWarpShader, sizeof(kWarpShader) - 1, "ps", "ps_5_0") &&
+                  compiles(kWarpShader, sizeof(kWarpShader) - 1, "push_ps", "ps_5_0"),
               "the warp's shaders compile");
         check(compiles(simqvfr::kFramegenVectorsShader, sizeof(simqvfr::kFramegenVectorsShader) - 1, "ps", "ps_5_0"),
               "frame generation's vectors' shader compiles");
