@@ -485,7 +485,7 @@ std::wstring page_name(const SettingsMenu&, MenuPage page, const Words& w) {
     case MenuPage::Color: return w.t(I18N(L"Color"));
     case MenuPage::View: return w.t(I18N(L"View"));
     case MenuPage::Headset: return w.t(I18N(L"Headset"));
-    case MenuPage::Game: return w.t(I18N(L"Game"));
+    case MenuPage::Game: return w.t(I18N(L"Perf. Enhancers"));  // (Willie's name for it; the launcher's tab stays Game)
     default: return w.t(I18N(L"Picture"));
     }
 }

@@ -923,6 +923,8 @@ std::vector<Card> picture_cards() {
         if (own_dlss_available() && app.s.dlss.on && !dlss_in_chain())  // DLSS-NR: not in the SCS games' chain
             cards.push_back(nr_card());
     }
+    if (lmu_game_shown())  // Sim-QVFR's own frame generation (LMU's for now): after the upscaler's cards
+        cards.push_back(own_fg_card());
     if (game_has(&games::GameFeatures::foveatedDlss)) {
         cards.push_back(cheeky_card());
         if (game_has(&games::GameFeatures::frameGeneration) && app.s.cheeky.load)
