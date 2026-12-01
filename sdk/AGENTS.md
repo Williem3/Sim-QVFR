@@ -564,6 +564,10 @@ it:
   mod.json, and the launcher's mods list shows them. Don't set them yourself.
 - The repository holds everything needed to build the DLL you ship. The link is a promise the launcher can't check, so
   keep it true: players and reviewers rely on it.
+- **Files players add** (`"keepFiles": ["nvngx_dlssnr.dll"]`, plain names or `*` wildcards, up to 16): an update
+  or Go back copies them over from the folder it replaces, where the new one has none of that name (README.md section
+  8). Only for files players put there themselves; ship your own files in the zip. A kept DLL counts for the online
+  rule like any other DLL in your folder (section 9).
 - **Updates:** add an `updates` block (your repository and your release zip's name with a `*` for the version) and
   publish each version as a GitHub release of that repository with that zip. Players then update from Settings > Mods.
   README.md, "Publishing updates", has the steps and how to try one before publishing.

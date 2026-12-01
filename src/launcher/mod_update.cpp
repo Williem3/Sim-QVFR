@@ -17,6 +17,7 @@
 #include "../lang.h"
 #include "../mod_api/mod_trust.h"
 #include "../sha256_file.h"
+#include "../text.h"
 #include "../version_compare.h"
 #include "mod_catalog.h"
 #include "update_check.h"
@@ -86,12 +87,58 @@ std::vector<fs::path> backups_of(const fs::path& mods, const std::wstring& id) {
 // Moves `from` to `to` (same volume: a rename).
 bool move(const fs::path& from, const fs::path& to) { return MoveFileExW(from.c_str(), to.c_str(), 0) != 0; }
 
+// mod.json's "keepFiles" (kKeepFilesMax plain names or * patterns) and its "dll", of the mod in `folder`.
+void keep_rules(const fs::path& folder, std::vector<std::wstring>& patterns, std::vector<std::wstring>& own) {
+    std::string text;
+    json::Value root;
+    if (!read_text(folder / L"mod.json", text) || !json::parse(text, root) || root.type != json::Value::Type::Object)
+        return;
+    if (const std::string dll = root.string_at("dll"); !dll.empty())
+        own.push_back(simqvfr::widen(dll));
+    const json::Value* list = root.find("keepFiles");
+    if (!list || list->type != json::Value::Type::Array)
+        return;
+    size_t n = 0;
+    for (const json::Value& v : list->items)
+        if (v.type == json::Value::Type::String && n++ < kKeepFilesMax && valid_keep_pattern(simqvfr::widen(v.text)))
+            patterns.push_back(simqvfr::widen(v.text));
+}
+
+// The files players added to the mod in place that its mod.json (or the incoming one's) keeps ("keepFiles"), copied
+// into `incoming` where it has none of that name: a plain file of the folder itself, never the mod's own package files.
+// How many were.
+int carry_kept_files(const fs::path& from, const fs::path& incoming) {
+    std::vector<std::wstring> patterns, own = {L"mod.json", L"SHA256.txt", L"settings.json", L"layout.json"};
+    keep_rules(from, patterns, own);
+    keep_rules(incoming, patterns, own);
+    if (patterns.empty())
+        return 0;
+    int kept = 0;
+    std::error_code ec;
+    for (fs::directory_iterator it(from, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code e;
+        if (!it->is_regular_file(e) || it->is_symlink(e))
+            continue;
+        const std::wstring name = it->path().filename().wstring();
+        if (std::any_of(own.begin(), own.end(), [&](const std::wstring& o) { return _wcsicmp(o.c_str(), name.c_str()) == 0; }) ||
+            std::none_of(patterns.begin(), patterns.end(), [&](const std::wstring& p) { return keep_file_match(p, name); }) ||
+            fs::exists(incoming / name, e))
+            continue;
+        if (fs::copy_file(it->path(), incoming / name, fs::copy_options::none, e))
+            ++kept;
+    }
+    return kept;
+}
+
 // The mod in place swapped for `incoming`: the mod in place into mods\.backup\<id>-<version> (older backups of it
-// removed: one is kept), `incoming` into its place; on a failure the old one goes back.
+// removed: one is kept), `incoming` into its place; on a failure the old one goes back. The files the mod's "keepFiles"
+// names (a player's nvngx_dlssnr.dll) are copied into `incoming` first (InstallResult::kept), the backup left whole.
 InstallResult swap_in(const fs::path& mods, const std::wstring& id, const fs::path& incoming, const std::wstring& version) {
     InstallResult r;
     const fs::path target = mods / id, backups = mods / L".backup";
     std::error_code ec;
+    if (fs::is_directory(target, ec))
+        r.kept = carry_kept_files(target, incoming);
     fs::create_directories(backups, ec);
     fs::path backup = backups / (id + L"-" + version_part(version));
     for (int n = 2; fs::exists(backup, ec) && n < 100; ++n)
@@ -445,6 +492,33 @@ int compare_mod_versions(const std::wstring& installed, const std::wstring& rele
     if (!a || !b)
         return a == b ? 0 : (a ? 1 : -1);
     return compare_versions(installed, release);
+}
+
+bool valid_keep_pattern(const std::wstring& p) {
+    return !p.empty() && p.size() <= 60 && p.find_first_of(L"\\/:?\"<>|") == std::wstring::npos && p.find(L"..") == std::wstring::npos &&
+           p.find_first_not_of(L"*") != std::wstring::npos;
+}
+
+bool keep_file_match(const std::wstring& pattern, const std::wstring& name) {
+    // Greedy with one backtrack point (the last *): enough for * alone.
+    size_t p = 0, n = 0, star = std::wstring::npos, mark = 0;
+    while (n < name.size()) {
+        if (p < pattern.size() && pattern[p] == L'*') {
+            star = p++;
+            mark = n;
+        } else if (p < pattern.size() && std::towlower(pattern[p]) == std::towlower(name[n])) {
+            ++p;
+            ++n;
+        } else if (star != std::wstring::npos) {
+            p = star + 1;
+            n = ++mark;
+        } else {
+            return false;
+        }
+    }
+    while (p < pattern.size() && pattern[p] == L'*')
+        ++p;
+    return p == pattern.size();
 }
 
 bool find_mod_backup(const std::wstring& modsFolder, const std::wstring& id, std::wstring& folder, std::wstring& version) {

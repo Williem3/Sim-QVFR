@@ -118,6 +118,15 @@
       },
       "additionalProperties": false
     },
+    "keepFiles": {
+      "description": "Optional: files players add to your mod's folder that an update or Go back carries over from the folder it replaces (a plain file name, or one with * wildcards: \"nvngx_dlssnr.dll\", \"*.ini\"), when the new folder has none of that name. Like any file there that Windows could load as code, a kept DLL counts for the online all-signed rule (README.md section 9).",
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "type": "string",
+        "pattern": "^[^\\\\/:?\"<>|]{1,60}$"
+      }
+    },
     "dll": {
       "description": "The mod's DLL, a file name in the mod's folder.",
       "type": "string",

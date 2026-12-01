@@ -225,6 +225,11 @@ Players update your mod from **Settings > Mods**: **Check for Updates**, then **
 - `minSimQvfr` (optional): the oldest Sim-QVFR your mod needs, when it uses a service added after ABI 1 froze, as
   plain release numbers (`2.0.0`, never a nightly's suffix). An older Sim-QVFR won't install the update, and tells
   the player to update Sim-QVFR first.
+- `keepFiles` (optional): files players add to your mod's folder themselves (a DLL you may not ship, such as
+  `nvngx_dlssnr.dll`), as plain names or with `*` wildcards (`"*.cfg"`), up to 16. An update, or **Go back**, copies
+  them over from the folder it replaces when the new one has none of that name; your own files (`mod.json`,
+  `SHA256.txt`, `settings.json`, `layout.json`, your DLL) never are. A kept file that Windows could load as code (a DLL)
+  counts for the online rule like any other in your folder (section 9): unsigned by you, your mod doesn't run online.
 
 To release: raise `version` in `mod.json`, build the zip, and publish a GitHub release of that repository with the zip
 as an asset, named by your pattern. The launcher compares versions by their numbers, so 0.10.0 is newer than 0.9.0.
