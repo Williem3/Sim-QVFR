@@ -249,7 +249,8 @@ struct Render {
     // The vectors.
     ComPtr<ID3D11Texture2D> vec;
     ComPtr<ID3D11RenderTargetView> vecRtv;
-    unsigned vecW = 0, vecH = 0;
+    unsigned vecW = 0, vecH = 0;        // the part of them this chain draws
+    unsigned vecTexW = 0, vecTexH = 0;  // their size (ensure_vectors: they only grow)
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps;
     ComPtr<ID3D11Buffer> ours, taaRows;
@@ -1009,9 +1010,18 @@ bool can_run(int k, const char*& why) {
     return true;
 }
 
+// The vectors' and the mask's textures hold at least w x h; vecW x vecH, the part this chain draws, is set either way.
+// Made again only to grow: under super resolution the two chains can differ (one eye's focus view drawn small, the
+// other's at its size while its jitter isn't locked), which made them again twice a frame (the ATS FSR run of
+// 2026-12-01: 1526 times in 35 s).
 void ensure_vectors(unsigned w, unsigned h) {
-    if (rd.vec && rd.vecW == w && rd.vecH == h)
+    if (rd.vec && w <= rd.vecTexW && h <= rd.vecTexH) {
+        rd.vecW = w;
+        rd.vecH = h;
         return;
+    }
+    w = std::max(w, rd.vec ? rd.vecTexW : 0u);
+    h = std::max(h, rd.vec ? rd.vecTexH : 0u);
     rd.vec.Reset();
     rd.vecRtv.Reset();
     rd.maskTex.Reset();
@@ -1028,8 +1038,8 @@ void ensure_vectors(unsigned w, unsigned h) {
         rd.maskRtv.Reset();
         return;
     }
-    rd.vecW = w;
-    rd.vecH = h;
+    rd.vecW = rd.vecTexW = w;
+    rd.vecH = rd.vecTexH = h;
     simqvfr::logf("scs dlss: the vectors' texture %ux%u", w, h);
 }
 
@@ -1784,7 +1794,7 @@ void dlss_release() {
     rd.vecRtv.Reset();
     rd.maskTex.Reset();
     rd.maskRtv.Reset();
-    rd.vecW = rd.vecH = 0;
+    rd.vecW = rd.vecH = rd.vecTexW = rd.vecTexH = 0;
     rd.captureArmed = false;
     rd.vs.Reset();
     rd.ps.Reset();
