@@ -534,6 +534,34 @@ then `status.set("frames", "QVFR on, 90 fps")` writes `status.json` beside your 
 `"key": "frames", "status": true` shows that line while the launcher is open (from the last run once the game has
 closed). Call it when something changes, at most a few times a second, never per draw.
 
+### Port a standalone QVFR mod
+
+A game that already has a QVFR mod of its own (its own proxy DLL or OpenXR layer, gaze layer, compositor, overlay and
+settings app) comes to Sim-QVFR as a community mod. **Keep only what is the game's own:** how it draws the four views,
+as a `sqvfr::Mod` (section 5). **Drop the rest** in favour of the core's: Sim-QVFR's layer replaces your proxy or
+layer, its gaze (dead-zone, convergence) your gaze layer, its compositor yours, its overlay and headset menu yours, and
+the launcher's Mod settings card (your `settings.json`) your settings app. Players then install nothing beside the
+launcher and your zip.
+
+The `mod.json` keys made for this, an Automobilista 2 port for example:
+
+```json
+"games": [{ "id": "ams2", "name": "Automobilista 2", "short": "AMS2", "exe": "AMS2AVX.exe", "launchExe": "AMS2.exe",
+            "steamFolder": "Automobilista 2", "steamAppId": "1066890",
+            "openvr": { "dll": "x64\\openvr_api.dll", "provide": "opencomposite" } }],
+"importIni": { "path": "x64\\qvfr\\qvfr.ini", "map": { "settings.dlss_mode": "dlss_mode" } },
+"keepFiles": ["nvngx_dlssnr.dll"]
+```
+
+- `exe` is the process that renders (the core recognises it); `launchExe` the program Steam starts, when it differs.
+- `openvr`: the game's VR goes through OpenVR, so through OpenComposite: the launch checks put it in place (or your
+  own build of it, `"provide": "<your file>"`) and removing the mod puts SteamVR's back.
+- `importIni`: your old ini, so players keep the values they had set (read once, never written).
+- `keepFiles`: files players add to your folder themselves (a DLL you may not ship), kept across your updates.
+- `settings.json`: a `choice` takes up to 8 options and the file up to 64 entries, for a settings app's worth.
+- Say in your release notes that players remove the standalone mod's files from the game's folder first: its proxy
+  there would load beside Sim-QVFR's layer.
+
 ## 8. Packaging: what "Add a mod" accepts
 
 A player adds a mod by dropping its zip on the launcher, or with **Settings > Mods > Add a mod…**. The zip must hold:
