@@ -372,6 +372,9 @@ Card online_card() {
         if (on)  // the risk, only while it's on (accepted when it was turned on)
             b.note(tr(L"Sim-QVFR runs inside the game, and the anti-cheat may kick you or ban your account for it. You "
                       L"accepted that risk: Sim-QVFR and its developer aren’t responsible for kicks or bans."));
+        if (on && games::mod_game(&g))  // a game a community mod adds: its mod's own online rule (mod_trust.h)
+            b.note(tr(L"Its mod runs with the anti-cheat only when its author signed it, it doesn’t patch the game’s "
+                      L"code, and you turned on Allow online for it in Settings > Mods. Otherwise Sim-QVFR only logs."));
     };
     if (games::launcher_game().antiCheatStart)
         c.reset = [](Settings& s) { s.antiCheat = Settings{}.antiCheat; };

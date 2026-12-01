@@ -106,7 +106,9 @@ GameAdapter& adapter_for(const GameInfo* game) {
         wchar_t ini[MAX_PATH] = {};
         return GetEnvironmentVariableW(L"SIM_QVFR_INI", ini, MAX_PATH) != 0 && anticheat_chosen(ini);
     }();
-    static const bool guarded = protectedLaunch && !(chosen && game->antiCheatStart);
+    static const AntiCheatGate gate =
+        anticheat_gate(protectedLaunch, chosen, game->antiCheatStart != nullptr, mod_game(game) != nullptr);
+    static const bool guarded = gate.guarded;
     if (protectedLaunch && !guarded) {
         static const bool logged = (logf("game: %ls's anti-cheat is running (%ls) and [launcher] anticheat=1: Sim-QVFR "
                                          "runs with it, as the user chose (the anti-cheat may kick or ban for it).",
@@ -123,10 +125,16 @@ GameAdapter& adapter_for(const GameInfo* game) {
         (void)logged;
         return off;
     }
-    // A game a community mod adds (game.h mod_game): that mod's DLL, through the trust check like any mod.
+    // A game a community mod adds (game.h mod_game): that mod's DLL, through the trust check like any mod. Launched
+    // with its anti-cheat (Run with anti-cheat, its mod.json antiCheatStart), the check is the online one: only a mod
+    // signed by its author, allowed online by the player, that patches no game code (mod_trust.h).
     if (const ModGame* m = mod_game(game)) {
+        if (gate.online && !protectedLaunch)
+            logf("game: %ls started through its anti-cheat's bootstrapper (%ls, [launcher] anticheat=1): its mod is judged "
+                 "as in an anti-cheat-protected launch",
+                 game->name, game->antiCheatStart);
         static GameAdapter& modded = through_mod_dll(game, m->modId.c_str(), m->dll.c_str(),
-                                                     mod_api::first_party_mod(m->modId), protectedLaunch, m->folder);
+                                                     mod_api::first_party_mod(m->modId), gate.online, m->folder);
         return modded;
     }
     // A new game adds its adapter here (src/games/README.md).

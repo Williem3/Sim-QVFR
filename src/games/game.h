@@ -142,6 +142,23 @@ inline std::wstring wide_id(const GameInfo& game) {
 // [launcher] anticheat=1 in the ini (the launcher's Games pane): the user runs Sim-QVFR with the game's anti-cheat.
 bool anticheat_chosen(const wchar_t* ini);
 
+// What a launch's anti-cheat decides (adapters.cpp adapter_for). `running`: one of the game's anti-cheat processes runs
+// (anticheat_running); `chosen`: [launcher] anticheat=1; `start`: the game has an anti-cheat bootstrapper
+// (GameInfo::antiCheatStart); `modGame`: a game a community mod adds. `guarded`: Sim-QVFR only logs (nothing of ours in
+// the game). `online`: the game's mod is judged as in an anti-cheat-protected launch (mod_trust.h: only a signed mod
+// the player allowed online, that patches no game code): a mod-added game launched through its bootstrapper is,
+// even before its anti-cheat process shows, so the rule fails closed.
+struct AntiCheatGate {
+    bool guarded = false;
+    bool online = false;
+};
+inline AntiCheatGate anticheat_gate(bool running, bool chosen, bool start, bool modGame) {
+    AntiCheatGate g;
+    g.guarded = running && !(chosen && start);
+    g.online = running || (modGame && chosen && start);
+    return g;
+}
+
 // The games Sim-QVFR supports, in the launcher's order: its own, then the games community mods add (below).
 const GameInfo* const* all_games(std::size_t& count);
 

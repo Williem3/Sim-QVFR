@@ -45,6 +45,7 @@ constexpr std::size_t kModGamesMax = 32;
 struct OwnedGame {
     std::string id;
     std::wstring name, shortName, exe, steamFolder, exeFolder, steamAppId, launchArgs;
+    std::wstring antiCheatStart;  // the anti-cheat's bootstrapper beside the exe (mod.json antiCheatStart); empty: none
     std::vector<std::wstring> antiCheat;
     std::vector<const wchar_t*> antiCheatList;  // null-terminated, into antiCheat
     GameInfo info{};
@@ -210,6 +211,10 @@ int add_games_of(const std::filesystem::path& modFolder) {
                     o.antiCheat.push_back(clean(a.text, 64));
         for (const std::wstring& a : o.antiCheat)
             o.antiCheatList.push_back(a.c_str());
+        // The anti-cheat's bootstrapper (a file name beside the exe), only with anti-cheat processes to watch: with it,
+        // the player may choose Run with anti-cheat for the game, as for Sim-QVFR's own (adapters.cpp anticheat_gate).
+        if (const std::wstring start = clean(g.string_at("antiCheatStart"), 64); !o.antiCheat.empty() && exe_ok(start))
+            o.antiCheatStart = start;
         o.antiCheatList.push_back(nullptr);
         o.info.id = o.id.c_str();
         o.info.name = o.name.c_str();
@@ -225,6 +230,7 @@ int add_games_of(const std::filesystem::path& modFolder) {
         o.info.builds = nullptr;
         o.info.buildCount = 0;
         o.info.antiCheat = o.antiCheat.empty() ? nullptr : o.antiCheatList.data();
+        o.info.antiCheatStart = o.antiCheatStart.empty() ? nullptr : o.antiCheatStart.c_str();
         o.info.anyBuild = true;  // the mod knows which builds it runs on, not Sim-QVFR
         o.info.qvfrImage = image_of(g.string_at("image"));
         o.mod.modId = folderName;

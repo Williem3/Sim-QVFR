@@ -168,7 +168,12 @@
             "items": {
               "type": "string"
             },
-            "description": "The game's anti-cheat processes: while one runs, Sim-QVFR stays off in that launch and only logs."
+            "description": "The game's anti-cheat processes: while one runs, Sim-QVFR stays off in that launch and only logs, unless the game was started through its anti-cheat (antiCheatStart)."
+          },
+          "antiCheatStart": {
+            "type": "string",
+            "pattern": "^[^\\\\/:*?\"<>|]{1,60}\\.[eE][xX][eE]$",
+            "description": "With antiCheat: the anti-cheat's bootstrapper beside the exe, a file name (\"start_protected_game.exe\"). The launcher then offers Run with anti-cheat for the game and starts it through this file; the mod runs in that launch only when signed by its author, allowed online by the player, and not declaring patchesGameCode."
           },
           "features": {
             "type": "object",

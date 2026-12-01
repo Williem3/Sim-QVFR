@@ -248,10 +248,20 @@ can try it with the demo's own zip.
 
 ## 9. Online play and signing
 
-- A mod never runs while a game's anti-cheat is active, unless **both**: the DLL carries a valid Authenticode signature
-  of **your own** code-signing certificate, **and** the player turns on **Allow online** for it in **Settings > Mods**.
-  Unsigned mods, and mods from the developer folder, never run online. Offline, no signature is needed: approval is
-  enough.
+- **Online, with the game's anti-cheat.** While a game's anti-cheat runs (a process its `antiCheat` names), Sim-QVFR
+  stays off and only logs, unless the player starts the game with it: that needs the game's anti-cheat bootstrapper
+  in `mod.json` (`antiCheatStart`, the file beside the exe that starts the game protected, as Steam does) and the
+  player's **Run with anti-cheat** on the game's Game tab (Online racing). In that launch your mod runs only when all
+  of these hold, checked at every launch:
+  - the DLL carries a valid Authenticode signature of **your own** code-signing certificate;
+  - the player turned on **Allow online** for it in **Settings > Mods** (with the ban-risk warning);
+  - it doesn't declare `patchesGameCode`;
+  - it is the file the player approved, or an update signed with the same certificate (same author: it keeps the
+    approval and Allow online; anything else is approved again);
+  - it isn't from the developer folder.
+
+  Otherwise it doesn't load, the core only logs, and the log names the rule that stopped it. Offline, no signature is
+  needed: approval is enough. Without `antiCheatStart`, your game never runs your mod while its anti-cheat runs.
 - Sim-QVFR's own signature never covers your mod: logs and reports label it "third-party".
 - **A mod that patches game code says so**: `"patchesGameCode": true` in `mod.json` (AGENTS.md section 2). Players
   see a **Patches game code** pill and confirm it when they approve the mod; it **never** runs while a game's

@@ -61,9 +61,10 @@ struct ModApproval {
     std::wstring signer;
 };
 
-// The re-approval rule for a changed (updated) community mod: false, every changed file needs the user's approval
-// again; true (the recommendation, until Willie decides), a file signed (Windows trusting the signature) with the
-// same certificate as the approved one keeps the approval, Allow online included. An unsigned mod always asks again.
+// The re-approval rule for a changed (updated) community mod: a file signed (Windows trusting the signature) with the
+// same certificate as the approved one keeps the approval, Allow online included (same certificate, same author:
+// Willie's decision, 2026-11-30). An unsigned mod, or one signed by another certificate, is approved again. false
+// would make every changed file need the user's approval again.
 inline constexpr bool kSignedUpdatesKeepApproval = true;
 
 struct TrustInput {

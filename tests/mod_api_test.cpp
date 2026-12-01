@@ -1184,11 +1184,12 @@ void mod_adds_a_game() {
     const std::string manifest = R"({"id":"newgame","dll":"sim-qvfr-newgame.dll","source":"https://github.com/someone/demo","license":"MIT","games":[
         {"id":"spacesim","name":"Space Sim","short":"SPC","exe":"SpaceSim.exe","steamFolder":"Space Sim","steamAppId":"123456",
          "launchArgs":"-openxr","features":{"liveResolution":true,"helmet":true,"carLighting":true},"image":"separateViews",
-         "antiCheat":["EasyAntiCheat.exe"],"accent":"#12ab34","icon":"space.png"},
+         "antiCheat":["EasyAntiCheat.exe"],"antiCheatStart":"start_protected_game.exe","accent":"#12ab34","icon":"space.png"},
         {"id":"ats"},
         {"id":"lmu2","exe":"Le Mans Ultimate.exe"},
         {"id":"evil","exe":"..\\x.exe"},
-        {"id":"farm","exe":"Farm.exe","steamFolder":"C:\\Windows","steamAppId":"12ab","accent":"green","icon":"..\\x.png"}]})";
+        {"id":"farm","exe":"Farm.exe","steamFolder":"C:\\Windows","steamAppId":"12ab","accent":"green","icon":"..\\x.png",
+         "antiCheatStart":"start_protected_game.exe"}]})";
     HANDLE f = CreateFileW((folder + L"\\mod.json").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
     DWORD written = 0;
     WriteFile(f, manifest.data(), static_cast<DWORD>(manifest.size()), &written, nullptr);
@@ -1210,6 +1211,8 @@ void mod_adds_a_game() {
               !g->features.carLighting && g->qvfrImage == games::QvfrImage::SeparateViews && g->anyBuild &&
               g->antiCheat && std::wcscmp(g->antiCheat[0], L"EasyAntiCheat.exe") == 0 && !g->antiCheat[1],
           "the game's entry as mod.json gives it (a feature of one game's own code isn't offered)");
+    check(g && g->antiCheatStart && std::wcscmp(g->antiCheatStart, L"start_protected_game.exe") == 0,
+          "its anti-cheat's bootstrapper (antiCheatStart), for Run with anti-cheat");
     const games::ModGame* m = games::mod_game(g);
     check(m && m->modId == L"newgame" && m->dll == L"sim-qvfr-newgame.dll", "the game is tied to its mod");
     check(m && m->hasAccent && m->accent == 0x12ab34 && m->icon == folder + L"\\space.png",
@@ -1221,6 +1224,7 @@ void mod_adds_a_game() {
           "an absolute folder or an app id that isn't a number is dropped");
     const games::ModGame* fm = games::mod_game(farm);
     check(fm && !fm->hasAccent && fm->icon.empty(), "an accent that isn't #rrggbb, an icon outside the mod's folder: dropped");
+    check(farm && !farm->antiCheatStart, "a bootstrapper without anti-cheat processes to watch is dropped");
 
     DeleteFileW((folder + L"\\mod.json").c_str());
     DeleteFileW((folder + L"\\space.png").c_str());
@@ -1723,6 +1727,74 @@ void focus_images_path_for_any_mod() {
           "a mod with a table, but no QVFR this launch: no path");
 }
 
+// A community mod in a launch its game's anti-cheat protects (README.md section 9): the gate (games/game.h
+// anticheat_gate, as adapters.cpp uses it) and the trust check (mod_trust.h), every combination.
+void online_path_for_community_mods() {
+    using simqvfr::games::anticheat_gate;
+    using simqvfr::mod_api::decide_mod_trust;
+    using simqvfr::mod_api::ModTrust;
+    using simqvfr::mod_api::TrustInput;
+    // Sim-QVFR's own games, as before: guarded while the anti-cheat runs unless chosen with a bootstrapper; the mod is
+    // judged online exactly when the anti-cheat runs.
+    for (int running = 0; running < 2; ++running)
+        for (int chosen = 0; chosen < 2; ++chosen)
+            for (int start = 0; start < 2; ++start) {
+                const auto g = anticheat_gate(running != 0, chosen != 0, start != 0, false);
+                check(g.guarded == (running && !(chosen && start)) && g.online == (running != 0),
+                      "anti-cheat gate: Sim-QVFR's own games unchanged");
+            }
+    // A mod-added game: the same guard; through its bootstrapper it is judged online even before the process shows.
+    check(anticheat_gate(true, false, true, true).guarded, "a mod's game: the anti-cheat runs, not chosen: only logs");
+    check(anticheat_gate(true, true, false, true).guarded, "a mod's game without antiCheatStart: only logs, chosen or not");
+    check(!anticheat_gate(true, true, true, true).guarded && anticheat_gate(true, true, true, true).online,
+          "a mod's game run with its anti-cheat: its mod judged online");
+    check(!anticheat_gate(false, true, true, true).guarded && anticheat_gate(false, true, true, true).online,
+          "through the bootstrapper before the anti-cheat shows: still judged online (fails closed)");
+    check(!anticheat_gate(false, false, true, true).online, "an offline launch of a mod's game: offline");
+
+    // The trust check online: only approved + signed by its author + Allow online + no game-code patching.
+    const std::string hash(64, 'a');
+    const std::wstring author = L"0123456789ABCDEF0123456789ABCDEF01234567";
+    for (int signedByAuthor = 0; signedByAuthor < 2; ++signedByAuthor)
+        for (int allowOnline = 0; allowOnline < 2; ++allowOnline)
+            for (int patches = 0; patches < 2; ++patches)
+                for (int online = 0; online < 2; ++online) {
+                    TrustInput in;
+                    in.mod.sha256 = hash;
+                    in.mod.signatureTrusted = signedByAuthor != 0;
+                    in.mod.thumbprint = signedByAuthor ? author : L"";
+                    in.mod.signer = signedByAuthor ? L"Some Author" : L"";
+                    in.approval.sha256 = hash;
+                    in.approval.online = allowOnline != 0;
+                    in.patchesGameCode = patches != 0;
+                    in.onlineLaunch = online != 0;
+                    in.coreOfficial = true;
+                    const bool runs = decide_mod_trust(in).trust == ModTrust::Community;
+                    const bool expected = online ? (signedByAuthor && allowOnline && !patches) : true;
+                    check(runs == expected, "online path: signed x Allow online x patchesGameCode x anti-cheat");
+                }
+    {  // never online: the developer folder, or a file changed since its approval, or Allow online taken back
+        TrustInput in;
+        in.mod.sha256 = hash;
+        in.mod.signatureTrusted = true;
+        in.mod.thumbprint = author;
+        in.approval.sha256 = hash;
+        in.approval.online = true;
+        in.onlineLaunch = true;
+        in.developerFolder = true;
+        check(decide_mod_trust(in).trust == ModTrust::Refused, "online path: never from the developer folder");
+        in.developerFolder = false;
+        in.approval.sha256 = std::string(64, 'b');
+        check(decide_mod_trust(in).trust == ModTrust::Refused, "online path: a changed, unapproved file fails closed");
+        in.approval.sha256 = hash;
+        in.approval.online = false;
+        check(decide_mod_trust(in).trust == ModTrust::Refused, "online path: Allow online taken back fails closed");
+    }
+    // Willie's decision (2026-11-30): an update signed with the approved file's certificate keeps the approval and
+    // Allow online (trust_rules tests the update itself).
+    check(simqvfr::mod_api::kSignedUpdatesKeepApproval, "signed updates keep their approval (as decided)");
+}
+
 int SIM_QVFR_TEST_MAIN() {
     refuses_other_tables();
     defaults_beyond_the_table();
@@ -1734,6 +1806,7 @@ int SIM_QVFR_TEST_MAIN() {
     scs_through_the_tables();
     trust_rules();
     patches_game_code_tier();
+    online_path_for_community_mods();
     core_refuses_newer_mods();
     scs_dll_through_the_loader();
     host_d3d11_hooks_on_warp();

@@ -166,7 +166,8 @@ of its own for each. Check before you start:
 - **It has to pay:** drawing the focus views costs CPU time for every replayed command list, so the GPU time saved must
   be more than that. A CPU-bound game may gain nothing (section 3, "Does QVFR pay?").
 - **Anti-cheat:** hooking D3D12 needs no `patchesGameCode`, but in an anti-cheat game your mod still runs online only
-  when signed and allowed by the player (section 9), and the anti-cheat may object anyway.
+  when the game is started through its anti-cheat (`antiCheatStart`), your DLL is signed and the player allowed it
+  (section 9), and the anti-cheat may object anyway.
 
 The focus-image table's entries (`mod_api.h` `SqvfrFocusImages` has each in full):
 
@@ -396,7 +397,10 @@ the wrong size.
 `host->view_rect(view, width, height)` gives each view's pixel rect for whichever you chose.
 
 **`antiCheat`** lists up to 4 of the game's anti-cheat process names (`"EasyAntiCheat_EOS.exe"`): while one runs,
-Sim-QVFR stays off in that launch and only logs (section 9). The core knows a launch is protected only by these names:
+Sim-QVFR stays off in that launch and only logs, unless the game was started through its anti-cheat.
+**`antiCheatStart`** (with `antiCheat`) names the anti-cheat's bootstrapper beside the exe
+(`"start_protected_game.exe"`): the launcher then offers **Run with anti-cheat** for your game, starts it through
+the bootstrapper, and your mod runs only under section 9's online rule. The core knows a launch is protected only by these names:
 without them it loads your mod beside a running anti-cheat. That is why a mod that patches a game with an anti-cheat
 must list them.
 
@@ -529,8 +533,11 @@ it:
   updated DLL needs approving again, except when you sign it with the same certificate as the version the player
   approved (the approval follows your signature), and on your own machine in **developer mode** (nightly builds only;
   `README.md`): mods in the developer folder load without approval, offline only.
-- It runs **in an online, anti-cheat-protected launch** only when the player also turns on **Allow online** for it,
-  **and** the DLL carries a valid Authenticode signature of **your own**. Unsigned mods never run online.
+- It runs **in an anti-cheat-protected launch** only when the game was started through its anti-cheat (`mod.json`
+  `antiCheatStart` and the player's **Run with anti-cheat**, section 7), the player turned on **Allow online** for it,
+  the DLL carries a valid Authenticode signature of **your own**, and it doesn't declare `patchesGameCode`. Checked at
+  every launch; the log names the rule that decided. Unsigned mods never run online. README.md section 9 has the
+  whole rule.
 - Sim-QVFR's own signature never covers your mod. Logs and reports label it "third-party".
 - A mod with `"patchesGameCode": true` (section 2) never runs online at all, shows a **Patches game code** pill, and
   is approved only after the player confirms a warning.
