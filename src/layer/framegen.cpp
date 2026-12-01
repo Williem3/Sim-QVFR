@@ -73,6 +73,8 @@ struct KeptFrame {
         float focusScale[2] = {}, focusTan[4] = {}, focusRotation[9] = {}, focusFeather = 0;
         float jitter[4] = {};  // the outer view's jitter (x, y), the focus view's, in their texels (DLSS on)
         float orientation[4] = {0, 0, 0, 1};  // the eye's (its projection view's pose), for the colour check
+        float position[3] = {};               // and its position (the head's move to the slot)
+        bool headed = false;  // warped to the slot's predicted pose (FramegenWarpSettings::head): submitted with it
         // The game's UI mask (ComposedEyes::uiMask: 1 - coverage, laid out as the views' atlas) and this eye's outer and
         // focus view in it; null: none (the UI warped as the world behind it).
         Microsoft::WRL::ComPtr<ID3D11Texture2D> uiMask;
@@ -244,6 +246,7 @@ struct WarpConstants {
     float jit[4];
     float hist[4], hrot0[4], hrot1[4], hrot2[4];
     float ui[4], uiOuter[4], uiFocus[4];
+    float hrel0[4], hrel1[4], hrel2[4], head[4];
 };
 
 struct Framegen {
@@ -262,6 +265,18 @@ struct Framegen {
     bool armed = false;  // as the game's last xrWaitFrame found it (framegen_began starts the early wait then)
     std::atomic<DWORD> endThread{0};
     XrTime realTime = 0, previousRealTime = 0;  // the last two real frames' display times (the vectors' span)
+    // The generated slot's predicted eye poses (FramegenWarpSettings::head), located at its display time in the kept
+    // frame's projection space; and how far the head turned and moved from frame N's, summed for the stats line.
+    XrPosef slotPose[2]{};
+    bool slotPoseValid = false;
+    bool headLocateLogged = false;
+    double headTurnSum = 0, headMoveSum = 0, headTurnMax = 0;
+    uint64_t headSlots = 0;
+    // The performance overlay's counts (framegen_osd): real and generated frames the runtime took, the slots' display
+    // period (ns) and the copy and warp's GPU time per slot, smoothed. Read on the overlay's thread.
+    std::atomic<uint64_t> osdReal{0}, osdGenerated{0};
+    std::atomic<int64_t> osdPeriodNs{0};
+    std::atomic<double> osdSlotGpuMs{-1};
     float fraction = kWarpFraction;             // this slot's (end_generated)
     FramegenBlock shown = FramegenBlock::Off;
     uint64_t slotsSinceLog = 0;
@@ -356,6 +371,7 @@ void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptF
     s.jitter[1] = fv.jitter[1];
     s.orientation[0] = view.pose.orientation.x, s.orientation[1] = view.pose.orientation.y;
     s.orientation[2] = view.pose.orientation.z, s.orientation[3] = view.pose.orientation.w;
+    s.position[0] = view.pose.position.x, s.position[1] = view.pose.position.y, s.position[2] = view.pose.position.z;
     if (eyes.uiMask) {
         s.uiMask = eyes.uiMask;
         std::memcpy(s.uiOuter, eyes.outerSource[v], sizeof(s.uiOuter));
@@ -831,6 +847,29 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
         histSrv = l.srv.Get();
         ++w.checked;
     }
+    // The head's motion to the slot (its predicted pose): drawn here, the slot's pose submitted (end_generated).
+    if (warpSettings.head && fg.slotPoseValid && e < 2) {
+        const XrPosef& p = fg.slotPose[e];
+        const float slotQ[4] = {p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w};
+        float rel[9];
+        warp_turn(s.orientation, slotQ, rel);  // the slot's eye frame -> frame N's
+        for (int r = 0; r < 3; ++r) {
+            float* row = r == 0 ? c.hrel0 : r == 1 ? c.hrel1 : c.hrel2;
+            row[0] = rel[r * 3], row[1] = rel[r * 3 + 1], row[2] = rel[r * 3 + 2];
+        }
+        float n[9];
+        warp_quat_matrix(s.orientation, n);
+        const float d[3] = {p.position.x - s.position[0], p.position.y - s.position[1], p.position.z - s.position[2]};
+        for (int r = 0; r < 3; ++r)  // frame N's eye frame: its matrix's transpose
+            c.head[r] = n[0 * 3 + r] * d[0] + n[1 * 3 + r] * d[1] + n[2 * 3 + r] * d[2];
+        c.head[3] = 1;
+        const float trace = rel[0] + rel[4] + rel[8];
+        const double turnDeg = std::acos(std::clamp((trace - 1.0) / 2.0, -1.0, 1.0)) * 57.29577951308232;
+        fg.headTurnSum += turnDeg;
+        fg.headTurnMax = std::max(fg.headTurnMax, turnDeg);
+        fg.headMoveSum += 1000.0 * std::sqrt(static_cast<double>(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]));
+        ++fg.headSlots;
+    }
     // The game's UI: its mask's pixels kept from the real frame.
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> uiSrv;
     if (s.uiMask)
@@ -857,6 +896,7 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
     context->PSSetShaderResources(0, 7, none);
     context->OMSetRenderTargets(0, nullptr, nullptr);
     ++w.warped;
+    const_cast<KeptFrame::Source&>(s).headed = c.head[3] > 0;
     // Frame N's luma kept for the next real frame's check, once (its first warp), in the slot the check didn't read.
     bool kept = false;
     for (const WarpPass::Luma& l : w.luma[e])
@@ -1050,7 +1090,54 @@ XrResult end_generated(XrSession session, XrTime displayTime) {
     fg.warp.fractionMin = std::min(fg.warp.fractionMin, static_cast<double>(fg.fraction));
     fg.warp.fractionMax = std::max(fg.warp.fractionMax, static_cast<double>(fg.fraction));
     ++fg.warp.fractions;
+    fg.slotPoseValid = false;
+    if (warpSettings.head && warpSettings.mode == FramegenMode::Extrapolate) {
+        // The slot's predicted eye poses, in the space of the kept frame's (first) projection layer.
+        XrSpace space = XR_NULL_HANDLE;
+        for (const XrCompositionLayerBaseHeader* l : fg.kept.layers)
+            if (l && l->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION && space == XR_NULL_HANDLE)
+                space = reinterpret_cast<const XrCompositionLayerProjection*>(l)->space;
+        if (space != XR_NULL_HANDLE) {
+            XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
+            li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+            li.displayTime = displayTime;
+            li.space = space;
+            XrViewState vs{XR_TYPE_VIEW_STATE};
+            XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+            uint32_t count = 0;
+            const XrResult lr = next.LocateViews(session, &li, &vs, 2, &count, views);
+            const XrViewStateFlags need = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT;
+            if (XR_SUCCEEDED(lr) && count == 2 && (vs.viewStateFlags & need) == need) {
+                fg.slotPose[0] = views[0].pose;
+                fg.slotPose[1] = views[1].pose;
+                fg.slotPoseValid = true;
+            } else if (!fg.headLocateLogged) {
+                fg.headLocateLogged = true;
+                logf("framegen: the slot's eye poses couldn't be located (%d, %u views, flags 0x%llx): those slots go out "
+                     "with frame N's pose, the runtime reprojecting the head",
+                     lr, count, static_cast<unsigned long long>(vs.viewStateFlags));
+            }
+        }
+    }
+    for (KeptFrame::Source& s : fg.kept.sources)
+        s.headed = false;  // warp_draw says which this slot's are
     copy_kept(session);
+    // The eyes warped to the slot's pose go out with it (the runtime's own correction then only the prediction's); the
+    // others with frame N's own (a slot before may have changed it).
+    for (const KeptFrame::Source& s : fg.kept.sources)
+        if (s.warp && s.view < 2 && s.layer < fg.kept.layers.size()) {
+            auto* proj = const_cast<XrCompositionLayerProjection*>(
+                reinterpret_cast<const XrCompositionLayerProjection*>(fg.kept.layers[s.layer]));
+            if (s.view >= proj->viewCount)
+                continue;
+            XrPosef& pose = const_cast<XrCompositionLayerProjectionView*>(proj->views)[s.view].pose;
+            if (s.headed) {
+                pose = fg.slotPose[s.view];
+            } else {
+                pose.orientation = {s.orientation[0], s.orientation[1], s.orientation[2], s.orientation[3]};
+                pose.position = {s.position[0], s.position[1], s.position[2]};
+            }
+        }
     // A chain of the layer's own not used for kIdleSlots slots (the eyes warped in place; the menus' left behind):
     // retired, its memory back.
     constexpr int kIdleSlots = 900;
@@ -1074,6 +1161,16 @@ XrResult end_generated(XrSession session, XrTime displayTime) {
             it = fg.retired.erase(it);
         } else {
             ++it;
+        }
+    }
+    if (XR_SUCCEEDED(r)) {
+        fg.osdGenerated.fetch_add(1, std::memory_order_relaxed);
+        const int64_t period = displayTime - fg.realTime;  // a slot one period past its real frame (2x)
+        if (fg.realTime > 0 && period > 2'000'000 && period < 50'000'000)
+            fg.osdPeriodNs.store(period, std::memory_order_relaxed);
+        if (fg.gpu.lastMs > 0) {
+            const double was = fg.osdSlotGpuMs.load(std::memory_order_relaxed);
+            fg.osdSlotGpuMs.store(was < 0 ? fg.gpu.lastMs : 0.9 * was + 0.1 * fg.gpu.lastMs, std::memory_order_relaxed);
         }
     }
     if (XR_FAILED(r))
@@ -1123,6 +1220,13 @@ void log_stats() {
              100.0 * static_cast<double>(w.edges) / sampled, 100.0 * static_cast<double>(w.held) / sampled,
              static_cast<unsigned long long>(w.checked), 100.0 * static_cast<double>(w.uiHeld) / sampled,
              static_cast<unsigned long long>(w.uiMasked), gpuMs);
+        if (fg.headSlots)
+            logf("framegen: the head's motion to the slot drawn by the warp: %.2f deg of turn on average (%.2f at most), "
+                 "%.1f mm of move, %llu eyes; the slot's predicted pose submitted",
+                 fg.headTurnSum / static_cast<double>(fg.headSlots), fg.headTurnMax,
+                 fg.headMoveSum / static_cast<double>(fg.headSlots), static_cast<unsigned long long>(fg.headSlots));
+        fg.headTurnSum = fg.headMoveSum = fg.headTurnMax = 0;
+        fg.headSlots = 0;
         if (w.fractions)
             logf("framegen: the push's fraction of the vectors: %.3f on average (%.3f-%.3f; 0.5 at half rate, less after a "
                  "long frame)",
@@ -1249,11 +1353,33 @@ void framegen_real_ended(XrResult result, XrTime displayTime, bool kept) {
     }
     fg.candidateReady = false;
     frame_gpu_mark(false);
+    if (XR_SUCCEEDED(result))
+        fg.osdReal.fetch_add(1, std::memory_order_relaxed);
     if (XR_SUCCEEDED(result) && displayTime > fg.realTime) {  // the vectors' span: this frame's and the one before
         fg.previousRealTime = fg.realTime;
         fg.realTime = displayTime;
     }
     fg.pacer.real_ended(result, displayTime, kept);
+}
+
+bool framegen_osd(double& realFps, double& totalFps, double& slotGpuMs, double& refreshMs) {
+    static uint64_t lastReal = 0, lastGenerated = 0;
+    static int64_t lastAt = 0;
+    const int64_t now = qpc_now();
+    const uint64_t real = fg.osdReal.load(std::memory_order_relaxed);
+    const uint64_t generated = fg.osdGenerated.load(std::memory_order_relaxed);
+    const double seconds = lastAt ? static_cast<double>(now - lastAt) * cpu.msPerTick / 1000.0 : 0.0;
+    const uint64_t realCount = real - lastReal, generatedCount = generated - lastGenerated;
+    lastReal = real, lastGenerated = generated, lastAt = now;
+    realFps = totalFps = 0;
+    slotGpuMs = fg.osdSlotGpuMs.load(std::memory_order_relaxed);
+    const int64_t period = fg.osdPeriodNs.load(std::memory_order_relaxed);
+    refreshMs = period > 0 ? static_cast<double>(period) / 1e6 : 0.0;
+    if (!experiment.framegen || seconds <= 0.05 || seconds > 10 || generatedCount == 0)
+        return false;
+    realFps = static_cast<double>(realCount) / seconds;
+    totalFps = static_cast<double>(realCount + generatedCount) / seconds;
+    return true;
 }
 
 bool framegen_wait(XrSession session, const XrFrameWaitInfo* info, XrFrameState* state, bool vectorXr,
@@ -1380,15 +1506,19 @@ void framegen_configure(const wchar_t* ini) {
         std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_motion_limit", 10, ini)), 1, 50);
     w.suppression = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_suppression", 90, ini)), 0, 100);
     w.debug = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_debug", 0, ini)), 0, 2);
+    // framegen_head=0: frame N's pose submitted, the head's motion to the slot left to the runtime (before framegen12).
+    w.head = GetPrivateProfileIntW(L"experiment", L"framegen_head", 1, ini) != 0;
     // Automatic 2x is to come (2x only while the game can't hold the full rate): framegen_automatic=1 is Fixed for now.
     w.automatic = GetPrivateProfileIntW(L"experiment", L"framegen_automatic", 0, ini) != 0;
     std::lock_guard guard(fg.mutex);
     warpSettings = w;
-    logf("experiment: framegen %s 2x, %s (motion limit %d%% of the view's width, suppression %d, debug %d)%s",
+    logf("experiment: framegen %s 2x, %s (motion limit %d%% of the view's width, suppression %d, debug %d, the head's "
+         "motion to the slot %s)%s",
          w.automatic ? "Automatic" : "Fixed",
          w.mode == FramegenMode::Copy ? "the slot between a copy of the last frame"
                                       : "the slot between extrapolated half a game frame on",
          w.motionLimitPercent, w.suppression, w.debug,
+         w.head ? "drawn by the warp, the slot's predicted pose submitted" : "left to the runtime (frame N's pose)",
          w.automatic ? " (Automatic isn't built yet: Fixed until it is)" : "");
 }
 

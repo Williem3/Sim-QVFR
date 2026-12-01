@@ -263,8 +263,14 @@ OsdSummary osd_summary(const OsdInput& in) {
 std::vector<OsdTile> osd_tiles(const OsdInput& in, const OsdSummary& s) {
     std::vector<OsdTile> tiles;
     {
-        OsdTile t{lang::tr(L"Frame rate"), s.shownFps > 0 ? format(L"%.0f", s.shownFps) : L"—", L"fps"};
-        if (in.fg == OsdFg::On && s.fps > 0)
+        const bool own = in.fg == OsdFg::On && in.fgOwn;
+        OsdTile t{lang::tr(L"Frame rate"), s.shownFps > 0 ? format(L"%.0f", s.shownFps) : L"—",
+                  own ? lang::tr(L"total fps") : L"fps"};
+        if (own && s.fps > 0)  // Sim-QVFR's frame generation: the frames shown, and how many of them are the game's
+            t.detail = lang::trf(L"{fps} real fps  ·  {hz} Hz",
+                                 {{L"fps", format(L"%.0f", in.fgRealFps > 0 ? in.fgRealFps : s.fps)},
+                                  {L"hz", format(L"%.0f", s.refreshHz)}});
+        else if (in.fg == OsdFg::On && s.fps > 0)
             t.detail = lang::trf(L"game {fps}  ·  {hz} Hz",
                                  {{L"fps", format(L"%.0f", s.fps)}, {L"hz", format(L"%.0f", s.refreshHz)}});
         else if (s.refreshHz > 0)

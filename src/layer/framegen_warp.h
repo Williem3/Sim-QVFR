@@ -38,6 +38,9 @@ struct FramegenWarpSettings {
     int motionLimitPercent = 10;  // the longest push, percent of the output view's width (1-50)
     int suppression = 90;         // artifact suppression 0-100 (0 off)
     int debug = 0;                // 0 off, 1 tint warped (green) and suppressed (red) pixels, 2 show the motion
+    // The head's motion to the generated slot drawn by the warp itself (its turn, and its move with depth) and the slot's
+    // predicted pose submitted; false: frame N's pose submitted, the runtime left to reproject (before framegen12).
+    bool head = true;
     // Automatic 2x (to come): frame generation only while the game can't hold the full rate. The pacing asks
     // `automatic` through framegen_wanted_now; Fixed is always on.
     bool automatic = false;
@@ -263,6 +266,8 @@ cbuffer W : register(b0) {
     float4 ui;          // the game's UI mask: x on
     float4 uiOuter;     // the outer view's region in it (u0, v0, du, dv)
     float4 uiFocus;     // the focus view's
+    float4 hrel0, hrel1, hrel2;  // the generated slot's eye -> frame N's (rows): the head's turn to the slot
+    float4 head;        // xyz: the slot's eye position in frame N's eye frame (m); w: on
 };
 Texture2D<float4> colorIn : register(t0);
 Texture2D<float2> pushIn : register(t1);    // ps: the outer push map; push_ps: the view's vectors
@@ -309,14 +314,26 @@ float focus_weight(float2 t, out float2 fuv) {
         return 0;
     return focus.y > 1e-4 ? saturate(edge / focus.y) : 1;
 }
+// A push map read at texel position tp: bilinear within a surface; across a depth edge (its four texels 15% apart) the
+// nearest texel's alone, so no pixel takes a push between a car's and the road's (the gather then found a sliver of the
+// car's edge pushed out past it: the framegen11 run, the cars' quarter panels).
+float2 push_at(Texture2D<float2> pm, Texture2D<float> dm, float2 tp, float2 tsize) {
+    float2 uv = tp / tsize;
+    float4 g = dm.GatherRed(linearClamp, uv);
+    float4 dist = float4(distance_of(g.x), distance_of(g.y), distance_of(g.z), distance_of(g.w));
+    float lo = min(min(dist.x, dist.y), min(dist.z, dist.w)), hi = max(max(dist.x, dist.y), max(dist.z, dist.w));
+    if (lo < 1e29 && hi > lo * 1.15)
+        return pm.Load(int3(clamp(int2(floor(tp)), int2(0, 0), int2(tsize) - 1), 0));
+    return pm.SampleLevel(linearClamp, uv, 0);
+}
 float2 push(float2 q) {
     float2 t = tangents(q);
     float2 uv = outer_uv(t);
-    float2 f = inside(uv) ? pushIn.SampleLevel(linearClamp, uv + jit.xy / size.zw, 0) : float2(0, 0);
+    float2 f = inside(uv) ? push_at(pushIn, depthIn, uv * size.zw + jit.xy, size.zw) : float2(0, 0);
     float2 fuv;
     float w = focus_weight(t, fuv);
     if (w > 0)  // the focus view's own push (its vectors at its own, finer resolution)
-        f = lerp(f, focusPushIn.SampleLevel(linearClamp, fuv + jit.zw / focus.zw, 0), w);
+        f = lerp(f, push_at(focusPushIn, focusDepthIn, fuv * focus.zw + jit.zw, focus.zw), w);
     return f;
 }
 float distance_at(float2 q) {
@@ -450,6 +467,29 @@ float mismatch(float2 x, float2 f) {
     float m = abs(now - before) / (max(now, before) + 0.02);
     return smoothstep(hist.w, hist.w * 2, m);
 }
+// The output's pixel of tangents t.
+float2 pixel_of(float2 t) {
+    return float2((t.x - outTan.x) / (outTan.y - outTan.x) * size.x, (outTan.z - t.y) / (outTan.z - outTan.w) * size.y);
+}
+// The head's motion to the slot: the generated eye's pixel q (its pose, the slot's predicted one) as frame N's eye saw
+// that point: turned into frame N's eye frame, then moved by the eye's move at its depth (frame N's, where the turn puts
+// it). The rest of the warp works in frame N's pixels from there.
+float2 headed(float2 q) {
+    if (head.w <= 0)
+        return q;
+    float3 d = float3(tangents(q), -1);
+    float3 r = float3(dot(hrel0.xyz, d), dot(hrel1.xyz, d), dot(hrel2.xyz, d));
+    if (r.z > -1e-6)
+        return q;
+    float2 t = r.xy / -r.z;
+    float z = distance_at(pixel_of(t));
+    if (z < 1e29) {
+        float3 x = float3(t, -1) * z + head.xyz;
+        if (x.z < -1e-6)
+            t = x.xy / -x.z;
+    }
+    return pixel_of(t);
+}
 // The game's UI at output point x (0 none, 1 all of it), from its mask: the outer view's, the focus view's in its box.
 float ui_at(float2 x) {
     if (ui.x <= 0)
@@ -472,7 +512,7 @@ float4 ui_shown(float4 c, float u) {
 }
 float4 ps(float4 pos : SV_Position) : SV_Target0 {
     float2 qd = pos.xy - dst.xy;              // the target's pixel (its centre)
-    float2 q = qd * size.xy / dsz.xy;         // the same place in the output's pixels
+    float2 q = headed(qd * size.xy / dsz.xy);  // the same place in the output's pixels, in frame N's eye
     // The game's UI (its own mask): the real frame's pixel, never moved with the world behind it.
     float uq = ui_at(q);
     if (uq > 0 && (((int(qd.x) | int(qd.y)) & 3) == 0) && uq >= 0.5)

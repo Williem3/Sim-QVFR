@@ -191,6 +191,12 @@ void v4d3d11_framegen_release(XrSwapchain chain);
 // [experiment] framegen_mode, framegen_motion_limit, framegen_suppression, framegen_debug (layer/framegen_warp.h), read
 // at launch (config.cpp).
 void framegen_configure(const wchar_t* ini);
+// The performance overlay's frame generation figures since its last call (layer/overlay.cpp): the real frames and the
+// generated ones the runtime took, per second over that window (measured: a missed slot shows as fewer), the copy and
+// warp's GPU time per generated frame (ms, -1 unknown), the headset's refresh period (ms, from the slots' display
+// times; 0 unknown). False: the layer's frame generation isn't generating (off, blocked, not started, or no generated
+// frame in the window).
+bool framegen_osd(double& realFps, double& totalFps, double& slotGpuMs, double& refreshMs);
 bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj,
                      std::vector<XrCompositionLayerProjectionView>& copy,
                      XrCompositionLayerProjectionView (*focus)[2] = nullptr, bool* layered = nullptr,

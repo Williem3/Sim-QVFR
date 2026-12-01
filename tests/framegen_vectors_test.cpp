@@ -214,6 +214,7 @@ int SIM_QVFR_TEST_MAIN() {
             float jit[4];
             float hist[4], hrot0[4], hrot1[4], hrot2[4];
             float ui[4], uiOuter[4], uiFocus[4];
+            float hrel0[4], hrel1[4], hrel2[4], head[4];
         };
         const auto texture = [&](unsigned w, unsigned h, DXGI_FORMAT f, const void* data, unsigned pitch) {
             D3D11_TEXTURE2D_DESC t{};
@@ -503,6 +504,32 @@ int SIM_QVFR_TEST_MAIN() {
                             "18.00)\n", kept, moved);
                 check(std::fabs(kept - 16.0) < 0.6, "the game's UI kept from the real frame (not moved with the world behind it)");
                 check(std::fabs(moved - 18.0) < 0.6, "without its mask it moves with the world");
+            }
+            {  // (7) the head's motion to the slot, drawn by the warp: nothing moved in the scene. The slot's eye turned left
+               // by atan(1/8) (an eighth of a tangent: 4 output px at the centre): the bar comes out 4 px right. Moved
+               // 10 cm right at 1 m: the near bar comes out 3.2 px left.
+                const auto v = halves(VW, VH, 0.0f);
+                ComPtr<ID3D11Texture2D> motion = texture(VW, VH, DXGI_FORMAT_R16G16_FLOAT, v.data(), VW * 4);
+                ComPtr<ID3D11Texture2D> colour = bar(30, 34, 0, OH);
+                std::vector<float> metre(size_t(VW) * VH, 0.05f);  // 1 m
+                ComPtr<ID3D11Texture2D> nearDepth = texture(VW, VH, DXGI_FORMAT_R32_FLOAT, metre.data(), VW * 4);
+                ComPtr<ID3D11ShaderResourceView> nearSrv = srv_of(nearDepth.Get());
+                Constants c = base();
+                draw_push(c, srv_of(motion.Get()).Get(), farSrv.Get(), pushRtv.Get(), VW, VH);
+                const float s = 0.12403473f, k = 0.99227788f;  // sin, cos of atan(1/8)
+                c.hrel0[0] = k, c.hrel0[2] = s;
+                c.hrel1[1] = 1;
+                c.hrel2[0] = -s, c.hrel2[2] = k;
+                c.head[3] = 1;
+                const double turned = draw_warp(c, srv_of(colour.Get()).Get(), pushSrv.Get(), farSrv.Get(), nullptr, DH / 2);
+                Constants m = base();
+                m.hrel0[0] = 1, m.hrel1[1] = 1, m.hrel2[2] = 1;
+                m.head[0] = 0.1f, m.head[3] = 1;
+                const double moved = draw_warp(m, srv_of(colour.Get()).Get(), pushSrv.Get(), nearSrv.Get(), nullptr, DH / 2);
+                std::printf("     the head to the slot: turned left the bar at %.2f (18.00), moved right 10 cm at 1 m %.2f "
+                            "(14.40)\n", turned, moved);
+                check(std::fabs(turned - 18.0) < 0.6, "the head's turn to the slot drawn by the warp (the view turns, the bar stays)");
+                check(std::fabs(moved - 14.4) < 0.6, "the head's move to the slot drawn with depth (parallax)");
             }
             {  // (3) the focus box: outer vectors still; the focus view's own moving 8 px; the box the output's middle half
                 const auto still = halves(VW, VH, 0.0f), moving = halves(VW, VH, -8.0f);
