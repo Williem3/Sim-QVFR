@@ -63,9 +63,10 @@ The core owns everything that isn't game-specific. A mod supplies only what only
    hooks for the whole process), `multi_view_shaders_*` (every vertex shader gets a twin that draws the focus view in
    the same pass) and `nvapi_*` (NVIDIA multi-view). With multi-view, each eye's pass also draws its focus view, so the
    game's CPU cost stays the same. On D3D12 you hook the API yourself (below).
-3. **The game's own code.** Allowed, as a last resort: patching or hooking the game's functions, or writing to its
-   memory or exe, with code of your own (the core's own patching services, `extension("sqvfr.game_code", 1)`, stay
-   Sim-QVFR's mods' alone: a community mod asking gets null, and the game's log says so). It costs you the tier below.
+3. **The game's own code and memory.** Your choice: patching or hooking the game's functions, reading or writing its
+   memory by offsets, or changing its exe, with code of your own. It only has to be flagged (`patchesGameCode`,
+   below), and it costs you that tier. The core's own patching services, `extension("sqvfr.game_code", 1)`, stay
+   Sim-QVFR's mods' alone: a community mod asking gets null, and the game's log says so.
 
 **Your own API hooks are fine.** A mod may hook the D3D11, D3D12 and DXGI interfaces itself (vtable hooks or detours
 on the API, with a hooking library linked into your DLL) without `patchesGameCode`, as long as it never changes the
@@ -82,9 +83,10 @@ game's own code or memory. To live beside the core's D3D11 hooks:
   `host->d3d11_hooks_bypass(1)` and `(0)`, so the core doesn't take them for the game's. Calls you make inside an
   observer go straight through already.
 
-**If your mod patches the game's code or memory**, it says so in `mod.json`: `"patchesGameCode": true`. That is
-required for any game with an anti-cheat (EasyAntiCheat, BattlEye or any other; list its processes in the game's
-`antiCheat` too, section 7), and the honest thing for every game. That tier costs:
+**If your mod patches the game's code or memory** (hooks its functions, writes to its memory or exe, or reads or
+writes its data by offsets), it says so in `mod.json`: `"patchesGameCode": true`. That is required for every such
+mod, in every game. For a game with an anti-cheat (EasyAntiCheat, BattlEye or any other) also list its processes in
+the game's `antiCheat` (section 7). That tier costs:
 
 - the launcher shows a **Patches game code** pill in the Mods list and in Details, and the player must confirm a
   warning when approving the mod (the button reads *I Understand, Approve*);
@@ -106,19 +108,20 @@ required for any game with an anti-cheat (EasyAntiCheat, BattlEye or any other; 
 
 - inject into other processes, or load code from outside your mod's folder;
 - disable, bypass or hide from an anti-cheat;
-- patch a game that has an anti-cheat without `"patchesGameCode": true` and its `antiCheat` names;
-- put the game's code or data addresses (RVAs) or offsets into its memory, or anything about its anti-cheat, in
-  public files (the repository, logs, issues). Byte patterns that find code are fine.
+- patch the game's code or memory without `"patchesGameCode": true` (and, in a game with an anti-cheat, its
+  `antiCheat` names);
+- put anything about an anti-cheat (how it works, how to get past it) in public files (the repository, logs, issues).
 
-**What may be in your (public) repository:** how the game *draws*, and patterns rather than addresses. It keeps mods
-reviewable (section 8):
+**What may be in your (public) repository:** how the game draws, and, for a mod flagged `patchesGameCode`, how it
+patches the game. It keeps mods reviewable (section 8):
 
 - the game exe's hash (to tell builds apart);
 - shader bytecode checksums (the DXBC hash RenderDoc shows);
 - draw and pass patterns: bound targets, formats, sizes, sample counts;
 - constant-buffer variable names, read through shader reflection;
 - the OpenXR sizes and fields of view the layer hands the game;
-- byte patterns (signatures) a code-patching mod finds its places by.
+- for a `patchesGameCode` mod: byte patterns (signatures), addresses (RVAs) and struct offsets in the game's memory.
+  Byte patterns are the better choice where you can: an RVA breaks on every game update, a pattern often doesn't.
 
 **Recognise by bindings, with checksums only as a fast path.** A game update recompiles shaders; a mod that also
 knows a pass by what it binds keeps working. Take values (cameras, eye index, render scale) from what the layer sees
@@ -267,6 +270,7 @@ default and when it's called. Any method you don't override answers "the core's 
 | --- | --- | --- |
 | **QVFR, a fixed box** (rung 3, the demo) | Four views drawn, two composed, the focus box centred | `has_qvfr` 1, `qvfr_start`, the layout queries (`qvfr_eye_columns`...; as `mod.json`'s `image`, section 7), and the views drawn where `host->view_rect` says. No frame records: `qvfr_take_frame` answers 0 and the core centres the box. A D3D11 game answers `qvfr_composable` 0 and `qvfr_compose_d3d11` 1 (Sim-QVFR's D3D11 compositor); with `qvfr_composable` left at its default, the D3D12 compositor is asked and a D3D11 game isn't composed. Report multi-view with `qvfr_multi_view`. |
 | **QVFR, a moving box** (eye tracking, per-frame sizes) | The focus box where the player looks | Everything above, plus a frame record per frame: `qvfr_take_frame` fills `SqvfrViews4Frame` with what that frame was drawn with (each eye's outer and focus tangents, the focus camera's turn, the views' sizes), in drawing order; `qvfr_latest_frame` the same without taking it. `qvfr_note_views` gives you the FOV the game renders with. |
+| **QVFR with the views in your own textures** (your own DLSS) | The same four views, for a game that renders each view into a texture of its own and whose mod runs its own DLSS or TAA per view (an OpenVR game through OpenComposite) | `qvfr_separate_views` 1 and `qvfr_focus_own_targets` 1: the core offers the game only the periphery's size (times `qvfr_offer_scale`, when its targets need room beside the eyes it draws), the game draws its two eyes there, and you draw the focus views into textures of your own. At every xrEndFrame `qvfr_views_atlas_rects` hands the core one texture with all four views (the game's eye images copied in, each eye's region of its submitted image in `rects`) and their places in it. `qvfr_focus_dlss` 1 when your mod runs the focus views' upscaler: the headset menu then offers their DLSS mode and preset, handed to you by `qvfr_set_dlss`. `defer_swapchain_destroy` 1 when the game destroys swapchains on another thread than its frames' (OpenComposite games). Appended after ABI 1 froze: set `"minSimQvfr": "2.0.0"` (README section 8). The reference for this hand-off is Sim-QVFR's own ACC adapter (`src/games/acc/adapter.cpp` in Sim-QVFR's source: its API path). |
 | **QVFR at the D3D12 level** | The same, for a D3D12 game | See section 2, "D3D12 games": what today's core has, and what you build yourself. |
 | **Live periphery and focus resolution** | Resolution changes while driving, from the headset menu or Auto-fit | Turn on `liveResolution` (section 7). Answer `qvfr_live_resolution` with 1, then apply `qvfr_set_live_layout` each time it's called. The game keeps the size it launched with; you draw into the part the new size needs. Only lowering works live; raising above the launch size waits for the next start. |
 | **Focus area size and position** | The sharp box's size and offset, changed live | Apply `qvfr_set_live` (the focus box's share of the eye, width and height). |
@@ -308,7 +312,10 @@ The less your mod does, the more of this works without extra code. The order to 
   `mod.hpp`'s methods already hand you whole structs of your own build.
 - **ABI 1 is frozen** (2026-11-25). What's in `mod_api.h` stays as it is: entries and fields only ever appended, none
   removed, moved or given a new meaning (the rule is at the top of `mod_api.h`). A mod built against ABI 1 keeps
-  loading in every later Sim-QVFR that has ABI 1; a newer core's appends are there for you once you rebuild.
+  loading in every later Sim-QVFR that has ABI 1; a newer core's appends are there for you once you rebuild. Appends
+  are marked "Appended to ABI 1 (date)" in `mod_api.h`: an older core never calls a mod entry appended after it (it
+  answers that entry's default), so a mod whose game needs one sets `minSimQvfr` (README section 8; `2.0.0` for the
+  2026-12-01 focus-view entries).
 - **One mod per game, one game per process.** The callbacks you give the host (D3D11 observers, the hang watch) are
   the one mod's. The observers are plain functions with no user pointer: keep your mod in a static (the demo's
   `DemoMod::self`).
@@ -396,6 +403,27 @@ the wrong size.
 
 `host->view_rect(view, width, height)` gives each view's pixel rect for whichever you chose.
 
+**`launchExe`** (optional) is the file the launcher starts, in `exeFolder`, when it isn't your `exe`: a game whose
+Steam entry starts a small program that starts the real process (Automobilista 2's `AMS2.exe` starts `AMS2AVX.exe`).
+`exe` stays the process the core recognises and loads your mod in; the launcher starts `launchExe` with your
+`launchArgs`, follows `exe`'s process from there, and its launch checks want both files in the game's folder.
+
+**`openvr`** (optional) is for a game that reaches OpenXR through OpenVR, so through OpenComposite:
+
+```json
+"openvr": { "dll": "x64\\openvr_api.dll", "provide": "opencomposite" }
+```
+
+`dll` is the game's `openvr_api.dll`, under its folder; `provide` is what belongs there: `"opencomposite"`, or a DLL
+in your mod's folder (a file name, `"openvr_api.dll"`) when you ship your own OpenComposite build. The launcher's
+launch checks then say whether the file there is the expected one. With `"opencomposite"`, Sim-QVFR ships and copies
+none: the check links the guide, and the player downloads OpenComposite and puts it in place themselves (tell your
+players which build). With your own file, the check's Fix puts it in place: SteamVR's file is kept beside it as
+`openvr_api.dll.sim-qvfr-backup`, your file is copied in, and removing your mod puts SteamVR's back. A file there that
+is neither SteamVR's, OpenComposite's nor yours (another mod's proxy) is named in the check and never overwritten. The launch sets the OpenXR layers up as for ACC (OpenComposite's own loader
+can't take a list of layers: Sim-QVFR chains the ones below it). A DLL you ship counts for the online rule like any other in your folder
+(section 9: signed with your certificate).
+
 **`antiCheat`** lists up to 4 of the game's anti-cheat process names (`"EasyAntiCheat_EOS.exe"`): while one runs,
 Sim-QVFR stays off in that launch and only logs, unless the game was started through its anti-cheat.
 **`antiCheatStart`** (with `antiCheat`) names the anti-cheat's bootstrapper beside the exe
@@ -413,14 +441,14 @@ shown on its tabs. The core keeps running its own mod in that game and never loa
 line doesn't appear in ATS or ETS2. To see it, give `hello` your own game's entry (section 4, rung 1).
 
 **Your settings.** List them in `settings.json` (schema: `schemas/settings.schema.json`, every type in the demo mod's
-`settings.json`). Up to 32 entries, shown in order on the Game tab's **Mod settings** card for the games in your
+`settings.json`). Up to 64 entries, shown in order on the Game tab's **Mod settings** card for the games in your
 `mod.json` (and, in a game your mod adds, on a page of their own in the headset menu); values are saved in `[mod_<id>]` of
 `sim-qvfr.ini`. A bad entry refuses the whole file, and the card says why.
 
 | `type` | What it is | Its own keys |
 | --- | --- | --- |
 | `toggle` | a switch | `default` (true/false) |
-| `choice` | 2 to 4 options in a segmented control | `options` (`value`, `label`), `default` |
+| `choice` | 2 to 8 options: up to 4 in a segmented control, 5 to 8 behind a pop-up button (the headset menu steps through them) | `options` (`value`, `label`), `default` |
 | `slider` | a number dragged along a track, kept on its step and in its range (at most 1000 steps) | `min`, `max`, `step`, `default`, `unit` |
 | `number` | an exact number typed in (no step limit) | `min`, `max`, `step` (default 1, or 0.01), `integer`, `default`, `unit` |
 | `preset` | 2 to 4 options, each setting several other settings at once; shows **Custom** when the values match none. Not stored itself | `options` (`value`, `label`, `set`: `{ "key": value, ... }`) |
@@ -440,6 +468,22 @@ Read them in the mod with `sqvfr::setting_on(host, "key", default)`, `sqvfr::set
 section. You get your default when the player never changed a setting, or when the core is too old to have this
 service. Each call reads the current value: read once at the start and a change applies at the next launch; read
 again now and then (once a second in `frame_end`, never per draw) and changes from the headset menu apply live.
+
+**Players' values from a standalone mod** (`mod.json` `"importIni"`, optional): a mod that had its own ini before it
+came to Sim-QVFR names it, and the launcher copies the player's values into your settings once:
+
+```json
+"importIni": { "path": "x64\\qvfr\\qvfr.ini",
+               "map": { "quad.focus_mode": "focus_mode", "dlss.sharpness": "sharpness" } }
+```
+
+`path` is relative to the game's folder; `map` takes `"<section>.<key>"` of that ini (the last `.` splits them) to the
+key of a toggle, choice, slider or number in your `settings.json`, up to 64. Before the first launch of a game your mod
+covers (and again whenever `[mod_<id>]` holds none of the mapped settings), each value is converted to its setting's
+type (a toggle: `1`/`0`, `true`/`false`, `on`/`off`, `yes`/`no`; a choice: an option's value or label, any case; a
+slider or number: a number in its range, put on its step), written to `[mod_<id>]` of `sim-qvfr.ini`, and the import
+recorded (`[mods]` `<id>_imported=1`). A value it can't take is skipped, and the launch log (`launch.txt` in the run
+folder) names it. Your ini is only read, never written.
 
 **Your game's tabs** (`layout.json`, schema `schemas/layout.schema.json`; ship it in your mod's folder through
 `sqvfr_add_mod`'s `FILES`): for the game your mod adds (a `games` entry with an `exe`), you design the tabs between
@@ -494,6 +538,41 @@ then `status.set("frames", "QVFR on, 90 fps")` writes `status.json` beside your 
 `"key": "frames", "status": true` shows that line while the launcher is open (from the last run once the game has
 closed). Call it when something changes, at most a few times a second, never per draw.
 
+### Port a standalone QVFR mod
+
+A game that already has a QVFR mod of its own (its own proxy DLL or OpenXR layer, gaze layer, compositor, overlay and
+settings app) comes to Sim-QVFR as a community mod. **Keep only what is the game's own:** how it draws the four views,
+as a `sqvfr::Mod` (section 5). **Drop the rest** in favour of the core's: Sim-QVFR's layer replaces your proxy or
+layer, its gaze (dead-zone, convergence) your gaze layer, its compositor yours, its overlay and headset menu yours, and
+the launcher's Mod settings card (your `settings.json`) your settings app. Players then install nothing beside the
+launcher and your zip.
+
+The `mod.json` keys made for this, an Automobilista 2 port for example:
+
+```json
+"games": [{ "id": "ams2", "name": "Automobilista 2", "short": "AMS2", "exe": "AMS2AVX.exe", "launchExe": "AMS2.exe",
+            "steamFolder": "Automobilista 2", "steamAppId": "1066890",
+            "openvr": { "dll": "x64\\openvr_api.dll", "provide": "opencomposite" } }],
+"importIni": { "path": "x64\\qvfr\\qvfr.ini", "map": { "settings.dlss_mode": "dlss_mode" } },
+"keepFiles": ["nvngx_dlssnr.dll"]
+```
+
+- `exe` is the process that renders (the core recognises it); `launchExe` the program Steam starts, when it differs.
+- `openvr`: the game's VR goes through OpenVR, so through OpenComposite: the launch checks say whether it is in place
+  (the player installs OpenComposite from the guide), or put your own build of it in place (`"provide": "<your
+  file>"`), and removing the mod puts SteamVR's back.
+- `importIni`: your old ini, so players keep the values they had set (read once, never written).
+- `keepFiles`: files players add to your folder themselves (a DLL you may not ship), kept across your updates.
+- A standalone mod that renders each view into a texture of its own and runs its own DLSS per view (the usual shape of
+  an OpenVR game's QVFR mod) keeps doing so: answer `qvfr_separate_views` 1 and `qvfr_focus_own_targets` 1, hand the
+  four views over in `qvfr_views_atlas_rects`, and answer `qvfr_focus_dlss` 1 so the headset menu's DLSS page drives
+  your upscaler through `qvfr_set_dlss` (section 5, "QVFR with the views in your own textures"). Your old compositor
+  goes: the core composes that atlas. These entries came after ABI 1 froze, so your `mod.json` sets `"minSimQvfr":
+  "2.0.0"`.
+- `settings.json`: a `choice` takes up to 8 options and the file up to 64 entries, for a settings app's worth.
+- Say in your release notes that players remove the standalone mod's files from the game's folder first: its proxy
+  there would load beside Sim-QVFR's layer.
+
 ## 8. Packaging: what "Add a mod" accepts
 
 A player adds a mod by dropping its zip on the launcher, or with **Settings > Mods > Add a mod…**. The zip must hold:
@@ -524,6 +603,10 @@ it:
   mod.json, and the launcher's mods list shows them. Don't set them yourself.
 - The repository holds everything needed to build the DLL you ship. The link is a promise the launcher can't check, so
   keep it true: players and reviewers rely on it.
+- **Files players add** (`"keepFiles": ["nvngx_dlssnr.dll"]`, plain names or `*` wildcards, up to 16): an update
+  or Go back copies them over from the folder it replaces, where the new one has none of that name (README.md section
+  8). Only for files players put there themselves; ship your own files in the zip. A kept DLL counts for the online
+  rule like any other DLL in your folder (section 9).
 - **Updates:** add an `updates` block (your repository and your release zip's name with a `*` for the version) and
   publish each version as a GitHub release of that repository with that zip. Players then update from Settings > Mods.
   README.md, "Publishing updates", has the steps and how to try one before publishing.

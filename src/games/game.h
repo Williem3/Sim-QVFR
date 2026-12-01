@@ -132,6 +132,10 @@ struct GameInfo {
     // With anyBuild: whether QVFR runs on another build is decided at its start by the game's fingerprints (ACE:
     // games/ace/fingerprint.h), not known before the launch: the launcher's note says so.
     bool fingerprinted = false;
+    // The file the launcher starts, in exeFolder, when it isn't exeName (null: exeName itself): a game whose Steam entry
+    // starts a small program that then starts the process the layer recognises (a mod's mod.json "launchExe": AMS2.exe
+    // starting AMS2AVX.exe). The launcher then follows exeName's process, as through an anti-cheat's bootstrapper.
+    const wchar_t* launchExe = nullptr;
 };
 
 // The game's id as the ini and the launcher's maps hold it (ids are ASCII: widened char by char).
@@ -215,6 +219,10 @@ struct ModGame {
     bool hasAccent = false;
     uint32_t accent = 0;  // 0xRRGGBB
     std::wstring icon;
+    // A game that reaches OpenXR through OpenVR (mod.json's "openvr": { "dll", "provide" }; launcher/openvr_dll.h): its
+    // openvr_api.dll under the game's folder (also GameInfo::openComposite, so the launch treats it as ACC's), and what
+    // goes there: OpenComposite (`openvrProvide` empty) or the mod's own file (its full path). Empty dll: none.
+    std::wstring openvrDll, openvrProvide;
 };
 // The mod that adds `game`; null for one of Sim-QVFR's own.
 const ModGame* mod_game(const GameInfo* game);

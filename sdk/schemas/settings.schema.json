@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Sim-QVFR mod settings (settings.json, version 1)",
-  "description": "Up to 32 entries, shown in order on the Game tab's Mod settings card and read by the mod with sqvfr::setting_on / sqvfr::setting_choice / sqvfr::setting_float / sqvfr::setting_int (mod.hpp). Values: toggle, choice, slider, number. Around them: section, preset, text, image. A file with only toggles, choices and sliders reads as it always did.",
+  "description": "Up to 64 entries, shown in order on the Game tab's Mod settings card and read by the mod with sqvfr::setting_on / sqvfr::setting_choice / sqvfr::setting_float / sqvfr::setting_int (mod.hpp). Values: toggle, choice, slider, number. Around them: section, preset, text, image. A file with only toggles, choices and sliders reads as it always did.",
   "type": "object",
   "required": ["settings"],
   "$defs": {
@@ -39,10 +39,12 @@
   "properties": {
     "settings": {
       "type": "array",
-      "maxItems": 32,
+      "maxItems": 64,
       "items": {
         "type": "object",
         "required": ["type"],
+        "if": { "properties": { "type": { "const": "preset" } } },
+        "then": { "properties": { "options": { "maxItems": 4 } } },
         "properties": {
           "type": { "enum": ["toggle", "choice", "slider", "number", "preset", "section", "text", "image"] },
           "key": { "description": "Unique; the ini key. Required except for a section, a static text and an image.", "type": "string", "pattern": "^[a-z0-9_]{1,32}$" },
@@ -58,10 +60,10 @@
           "unit": { "description": "Shown after a slider's or number's value (\"%\", \" m\").", "type": "string", "maxLength": 8 },
           "integer": { "description": "A number: whole numbers only (a whole step and min).", "type": "boolean" },
           "options": {
-            "description": "A choice's or preset's 2 to 4 options (a preset's each with a \"set\").",
+            "description": "A choice's 2 to 8 options (more than 4 show as a pop-up button on the launcher's card, and step through in the headset menu), or a preset's 2 to 4 (each with a \"set\").",
             "type": "array",
             "minItems": 2,
-            "maxItems": 4,
+            "maxItems": 8,
             "items": { "$ref": "#/$defs/option" }
           },
           "collapsed": { "description": "A section: its entries behind a More at first (the player opens it).", "type": "boolean" },

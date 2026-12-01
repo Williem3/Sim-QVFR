@@ -37,6 +37,13 @@ std::wstring launcher_game_exe();
 bool game_installed(const games::GameInfo& game);
 // Makes the game in [launcher] game (ace, acc; games::game_by_id) the one the launcher starts.
 void choose_launcher_game();
+// The launch check's Fix for a game a mod adds through OpenVR (preflight.h CheckFix::InstallOpenVr, openvr_dll.h): the
+// chosen game's openvr_api.dll replaced by the mod's own file or OpenComposite, SteamVR's kept beside it. Empty when
+// done, else why.
+std::wstring fix_openvr_dll();
+// Before a community mod's folder goes (Settings > Mods, Remove): SteamVR's openvr_api.dll put back in each game it adds
+// through OpenVR (openvr_dll.h restore_openvr_dll). Empty when nothing was left as it is, else why (a line a game).
+std::wstring restore_mod_openvr(const std::wstring& modFolder);
 // The launch checks' input (preflight.h) for `exe` from the ini, Steam, the game folder and Windows' layers;
 // the exe's build is `build` (the window hashes the exe on a worker).
 PreflightInput launcher_preflight(const std::wstring& exe, BuildState build);

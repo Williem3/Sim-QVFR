@@ -9,7 +9,8 @@
 //                   { "key": "strength", "type": "slider", "label": "Strength", "default": 0.5,
 //                     "min": 0, "max": 1, "step": 0.05, "unit": "" } ] }
 // Values go to [mod_<id>] <key> of sim-qvfr.ini (toggle: 1 or 0; choice: the option's value; slider: the number, on its
-// step), which every launch passes to the game. Up to kModSettingsMax entries; a choice has 2 to 4 options; a slider
+// step), which every launch passes to the game. Up to kModSettingsMax entries; a choice has 2 to kModChoiceOptions options (more than 4: a pop-up
+// button in place of the segmented control); a slider
 // min < max, a step > 0 and at most kModSliderSteps steps, a unit of up to 8 characters.
 //
 // Added to version 1 (a file using only the three types above reads as before):
@@ -50,6 +51,7 @@
 namespace simqvfr::launcher {
 
 // settings.json's entries and their values in the ini: mod_api/mod_settings.h, shared with the core's headset menu.
+using mod_api::kModChoiceOptions;
 using mod_api::kModNumberSteps;
 using mod_api::kModPresetSets;
 using mod_api::kModSettingsMax;
@@ -136,6 +138,11 @@ struct ModEntry {
     std::string issuesTemplate;
     std::map<std::string, std::string> issuesFields;
     bool issuesBlock = false;
+    // mod.json "importIni": { "path": "x64\\qvfr\\qvfr.ini", "map": { "<section>.<key>": "<setting key>" } }, a
+    // standalone mod's own ini whose values the launcher copies into [mod_<id>] once (import_mod_ini). `path` relative
+    // to the game's folder; empty: none. `importProblem`: why the block was left out.
+    std::wstring importPath, importProblem;
+    std::vector<std::pair<std::string, std::string>> importMap;  // "<section>.<key>", the setting's key
     std::wstring error;    // why the mod is unusable (mod.json missing or wrong); settings.json errors go to settingsError
     std::wstring settingsError;
     bool developer = false;  // from developer mode's developer folder (mod_trust.h developer_folder), not the package's
@@ -145,6 +152,9 @@ struct ModEntry {
     bool wants_status() const;  // a text entry shows a status line
 };
 
+
+// importIni's entries, at most.
+inline constexpr size_t kModImportMax = 64;
 
 // mod.json's text into `mod` (id, name, author, version, dll, source, license, games). False, with `error`, when it
 // can't be used: a mod not made by Sim-QVFR must link its source code and name its licence.
@@ -184,6 +194,20 @@ ModStatus mod_status(const ModEntry& mod, const std::wstring& ini, bool coreOffi
 bool parse_mod_status(const std::string& text, std::map<std::string, std::wstring>& lines);
 // The mod's status.json read again when it changed since `mod.statusStamp`; true when its lines changed.
 bool refresh_mod_status(ModEntry& mod);
+
+// A mod's settings import (mod.json "importIni"): due for `ini` while it hasn't run ([mods] <id>_imported), or when
+// [mod_<id>] holds none of the mapped settings (the player's values gone: the standalone mod's ini again).
+bool mod_import_due(const std::wstring& ini, const ModEntry& mod);
+// One value of the standalone mod's ini as setting `s` takes it (the ini's form, as write_mod_setting writes it): a
+// toggle 1/0 (also true/false, on/off, yes/no), a choice one of its options' values (or labels; any case), a slider or
+// number a number in its range. False: none of those (not imported).
+bool mod_import_value(const ModSetting& s, const std::wstring& text, std::string& value);
+// Before a launch of a game the mod covers: <gameFolder>\<importPath> read, each mapped value converted
+// (mod_import_value) and written to [mod_<id>] of `ini`, and the import recorded; the standalone mod's own ini is only
+// read. Returns what it did, a line each, for the launch's log (a value out of range, unknown, or a setting that isn't
+// a toggle, choice, slider or number: skipped, and said). Nothing when there is no file to read (not recorded: the
+// next launch looks again).
+std::vector<std::wstring> import_mod_ini(const std::wstring& ini, const ModEntry& mod, const std::wstring& gameFolder);
 
 // A PNG a settings.json "image" may name: a plain file name ending .png, in `folder`, at most kModImageBytes. Its full
 // path, or empty.

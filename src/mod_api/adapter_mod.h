@@ -204,6 +204,20 @@ public:
         return &imagesTable_;
     }
 
+    // The focus views in the adapter's own textures (ACC's API path), through SqvfrMod's public entries; the core still
+    // reads the "sqvfr.focus_views" extension below from a table too short for them.
+    int32_t qvfr_focus_own_targets() override { return to_c(a_.qvfr_focus_own_targets()); }
+    double qvfr_offer_scale(const SqvfrLayout& l) override { return a_.qvfr_offer_scale(from_c(l)); }
+    int32_t qvfr_focus_dlss() override { return to_c(a_.qvfr_focus_dlss()); }
+    void* qvfr_views_atlas_rects(void* const (&eyes)[2], const int32_t (&rects)[2][4], float (&uv)[4][4]) override {
+        ID3D11Texture2D* const e[2] = {static_cast<ID3D11Texture2D*>(eyes[0]), static_cast<ID3D11Texture2D*>(eyes[1])};
+        XrRect2Di r[2] = {};
+        for (int i = 0; i < 2; ++i)
+            r[i] = {{rects[i][0], rects[i][1]}, {rects[i][2], rects[i][3]}};
+        return a_.qvfr_views_atlas_rects(e, r, uv);
+    }
+    int32_t defer_swapchain_destroy() override { return to_c(a_.defer_swapchain_destroy()); }
+
     // The adapter's one-game features (mod_ext.h), each a table the core asks for by name. Every adapter has them all:
     // GameAdapter's defaults answer for a game that hasn't the feature, as they did when it was built in.
     const void* extension(const char* name, uint32_t version) override {

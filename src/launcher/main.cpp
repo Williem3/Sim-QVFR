@@ -51,6 +51,7 @@
 #include "launcher_version.h"
 #include "leftovers.h"
 #include "log_retention.h"
+#include "mod_catalog.h"
 #include "preflight.h"
 #include "report.h"
 #include "safe_mode.h"
@@ -191,6 +192,29 @@ std::wstring game_folder(const std::wstring& ini, const games::GameInfo& game = 
 // A game's exe under `folder` (the chosen game's by default).
 fs::path game_exe(const std::wstring& folder, const games::GameInfo& game = games::launcher_game()) {
     return fs::path(folder) / game.exeFolder / game.exeName;
+}
+
+// A mod's game through OpenVR (its mod.json "openvr" block, games::ModGame::openvrDll; openvr_dll.h): its
+// openvr_api.dll (empty while the game's folder isn't known), the mod's own file that goes there (`expected`; empty:
+// OpenComposite, which the player downloads and puts there: Sim-QVFR ships and copies none), and what the launch
+// check's Fix copies in: the mod's file, when its folder has it.
+struct OpenVrPlan {
+    bool on = false;
+    std::wstring path, expected, source;
+};
+OpenVrPlan openvr_plan(const std::wstring& ini, const games::GameInfo& game) {
+    OpenVrPlan p;
+    const games::ModGame* m = games::mod_game(&game);
+    if (!m || m->openvrDll.empty())
+        return p;
+    p.on = true;
+    if (const std::wstring folder = game_folder(ini, game); !folder.empty())
+        p.path = (fs::path(folder) / m->openvrDll).wstring();
+    p.expected = m->openvrProvide;
+    std::error_code ec;
+    if (!p.expected.empty() && fs::is_regular_file(p.expected, ec))
+        p.source = p.expected;
+    return p;
 }
 
 std::vector<std::wstring> current_environment() {
@@ -409,6 +433,31 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
     const fs::path ini = here / L"sim-qvfr.ini";
     if (!fs::exists(ini, ec))
         return fail(L"sim-qvfr.ini not found next to the launcher (" + ini.wstring() + L")");
+    // A mod's settings import (mod.json "importIni"; mod_catalog.h import_mod_ini): once, before the first launch of a
+    // game the mod covers, the player's values from the standalone mod's own ini into [mod_<id>] (that file only read).
+    // Before the launch's settings are made, so this launch has them. A dry run only says it is due.
+    std::vector<std::wstring> importLines;
+    {
+        const games::GameInfo& game = games::launcher_game();
+        const std::wstring gameId = games::wide_id(game);
+        const fs::path mods = _wcsicmp(layerFolder.filename().c_str(), L"layer") == 0 ? layerFolder.parent_path() / L"mods"
+                                                                                      : layerFolder / L"mods";
+        std::vector<ModEntry> entries = scan_mods(mods.wstring());
+        for (ModEntry& m : scan_mods(simqvfr::mod_api::developer_folder(ini.wstring())))
+            entries.push_back(std::move(m));
+        const std::wstring folder = game_folder(ini.wstring(), game);
+        for (const ModEntry& m : entries) {
+            if (!m.error.empty() || !mod_import_due(ini.wstring(), m) ||
+                std::none_of(m.games.begin(), m.games.end(), [&](const std::wstring& g) { return _wcsicmp(g.c_str(), gameId.c_str()) == 0; }))
+                continue;
+            if (dryRun) {
+                importLines.push_back(L"import: " + m.id + L": its settings from " + m.importPath + L" (a real launch would import them)");
+                continue;
+            }
+            for (const std::wstring& line : import_mod_ini(ini.wstring(), m, folder))
+                importLines.push_back(line);
+        }
+    }
     // -<game id> (wWinMain): that game's own settings for this launch, the ini left as it is (settings.h
     // launch_game_settings). `settings` is what this launch reads; `ini` stays the launcher's (its own keys written back,
     // and the layer's SIM_QVFR_SETTINGS, where the headset menu files the game's settings).
@@ -440,6 +489,12 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
     if (viaAntiCheat && !fs::exists(bootstrapper, ec))
         return fail(std::wstring(info.antiCheatStart) + L" not found next to " + exe.wstring() +
                     L" (Run with anti-cheat is on): verify the game's files in Steam");
+    // A game whose own start is another program beside its exe (GameInfo::launchExe, a mod's mod.json): that program
+    // is started, and the exe it starts is followed. Through the anti-cheat, the bootstrapper stays the start.
+    const fs::path launchProgram = info.launchExe && !viaAntiCheat ? exe.parent_path() / info.launchExe : fs::path();
+    if (!launchProgram.empty() && !fs::exists(launchProgram, ec))
+        return fail(std::wstring(info.launchExe) + L" not found next to " + exe.wstring() +
+                    L": verify the game's files in Steam");
 
     const std::wstring mode = ini_string(settings.wstring(), L"experiment", L"mode");
     const std::vector<std::wstring> environment = current_environment();
@@ -546,10 +601,14 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
 
     say(L"Sim-QVFR launcher " + widen(SIM_QVFR_VERSION) + std::wstring(dryRun ? L" (dry run)" : L""));
     say(L"  game:      " + exe.wstring());
+    if (!launchProgram.empty())
+        say(L"  start:     " + launchProgram.wstring() + L" (it starts " + std::wstring(info.exeName) + L")");
     say(L"  args:      " + std::wstring(info.launchArgs));
     if (viaAntiCheat)
         say(L"  anti-cheat: ON, started through " + bootstrapper.filename().wstring() +
             L" ([launcher] anticheat=1): Sim-QVFR runs with the anti-cheat, at the user's risk");
+    for (const std::wstring& line : importLines)
+        say(L"  " + line);
     say(L"  layer:     " + library.wstring());
     if (viaAntiCheat)
         say(L"  signature: " + signature_line(signature) +
@@ -642,7 +701,7 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
     }
     std::wstring block = environment_block(environment, launchVariables);
     // The game's OpenXR start; through the anti-cheat, the bootstrapper passes the arguments on.
-    const fs::path startExe = viaAntiCheat ? bootstrapper : exe;
+    const fs::path startExe = viaAntiCheat ? bootstrapper : !launchProgram.empty() ? launchProgram : exe;
     std::wstring command = L"\"" + startExe.wstring() + L"\" " + info.launchArgs;
     PROCESS_INFORMATION pi{};
     const std::wstring workingFolder = exe.parent_path().wstring();
@@ -693,6 +752,24 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
             pi.dwProcessId = protectedGame.dwProcessId;
         }
     }
+    if (!launchProgram.empty()) {
+        // The program it started is the game: followed from here on, as through the bootstrapper above (the program
+        // may exit once the game runs, and the registrations must outlive it).
+        const PROCESS_INFORMATION game = started_by_bootstrapper(pi.hProcess, info.exeName, 90);
+        if (!game.dwProcessId) {
+            followGame = false;
+            say(L"  start:     " + std::wstring(info.exeName) + L" did not start within 90 s of " +
+                launchProgram.filename().wstring());
+        } else {
+            say(L"  start:     " + std::wstring(info.exeName) + L" started (pid " + std::to_wstring(game.dwProcessId) + L")" +
+                (game.hProcess ? L"" : L"; its handle refused, so its exit won't be seen here"));
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            pi = {};
+            pi.hProcess = game.hProcess;
+            pi.dwProcessId = game.dwProcessId;
+        }
+    }
     if (registered && followGame && pi.hProcess) {
         ledger_game_started(ledger, process_stamp(pi.hProcess));
         say(start_unregister_helper(pi.hProcess, ledger)
@@ -701,7 +778,9 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
     } else if (registered) {
         // No game handle to wait on: left for the next elevated start's sweep (sweep_ledgers), once this launcher
         // has closed.
-        const std::wstring why = !followGame ? L"the game was not seen starting through the anti-cheat"
+        const std::wstring why = !followGame ? (launchProgram.empty() ? std::wstring(L"the game was not seen starting through the anti-cheat")
+                                                                      : L"the game was not seen starting from " +
+                                                                            launchProgram.filename().wstring())
                                              : L"the game's handle was refused";
         const std::wstring note = L"left registered (" + why + L"): the next start as administrator takes them out (" +
                                   ledger + L")";
@@ -817,6 +896,38 @@ std::wstring launcher_game_exe() {
     return !game.empty() && fs::exists(exe, ec) ? exe.wstring() : std::wstring();
 }
 
+std::wstring fix_openvr_dll() {
+    const OpenVrPlan vr = openvr_plan(settings_path(), games::launcher_game());
+    if (!vr.on || vr.path.empty())
+        return lang::tr(L"the game’s folder isn’t known");
+    if (vr.source.empty())
+        return lang::tr(L"the mod’s folder doesn’t have its openvr_api.dll");
+    if (process_running(games::launcher_game().exeName))
+        return lang::tr(L"close the game first: its openvr_api.dll is in use");
+    return install_openvr_dll(vr.path, vr.source, vr.expected);
+}
+
+std::wstring restore_mod_openvr(const std::wstring& modFolder) {
+    const std::wstring ini = settings_path();
+    std::wstring notes;
+    std::size_t count = 0;
+    const games::GameInfo* const* all = games::all_games(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const games::ModGame* m = games::mod_game(all[i]);
+        if (!m || m->openvrDll.empty() ||
+            _wcsicmp(fs::path(m->folder).lexically_normal().c_str(), fs::path(modFolder).lexically_normal().c_str()) != 0)
+            continue;
+        const std::wstring folder = game_folder(ini, *all[i]);
+        if (folder.empty())
+            continue;
+        bool restored = false;
+        const std::wstring why = restore_openvr_dll((fs::path(folder) / m->openvrDll).wstring(), m->openvrProvide, restored);
+        if (!why.empty())
+            notes += (notes.empty() ? std::wstring() : std::wstring(L"\n")) + why;
+    }
+    return notes;
+}
+
 bool game_installed(const games::GameInfo& game) {
     const std::wstring folder = game_folder(settings_path(), game);
     std::error_code ec;
@@ -833,6 +944,10 @@ PreflightInput launcher_preflight(const std::wstring& exe, BuildState build) {
     PreflightInput in;
     in.gameExe = exe;
     in.build = build;
+    if (const wchar_t* start = games::launcher_game().launchExe; start && !exe.empty()) {
+        std::error_code ec;
+        in.launchExeFound = fs::is_regular_file(fs::path(exe).parent_path() / start, ec);
+    }
     const std::wstring mode = ini_string(ini, L"experiment", L"mode");
     const simqvfr::IniRenderMode iniMode = simqvfr::parse_render_mode(mode.c_str());
     // views4, the research modes, and the removed Two-Loop (the layer runs an ini still set to it as QVFR).
@@ -844,7 +959,13 @@ PreflightInput launcher_preflight(const std::wstring& exe, BuildState build) {
     in.elevatedRegistration = ini_string(ini, L"launcher", L"elevated_registration") != L"0";
     if (in.elevated)
         in.parent = parent_process_name();
-    if (const wchar_t* openvr = games::launcher_game().openComposite) {
+    if (const OpenVrPlan vr = openvr_plan(ini, games::launcher_game()); vr.on && !vr.path.empty()) {
+        in.openvr.on = true;
+        in.openvr.path = vr.path;
+        in.openvr.found = classify_openvr_dll(vr.path, vr.expected);
+        in.openvr.source = vr.source;
+        in.openvr.modProvides = !vr.expected.empty();
+    } else if (const wchar_t* openvr = games::launcher_game().openComposite) {
         const std::wstring folder = game_folder(ini);
         in.openComposite = folder.empty() ? OpenComposite::Unknown : open_composite((fs::path(folder) / openvr).wstring());
     }

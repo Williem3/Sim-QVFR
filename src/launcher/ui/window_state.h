@@ -851,6 +851,9 @@ bool mods_press(Ctl id, int option);
 // A mod's slider (kModSetting0..kModSettingLast): its position and range, or null when that setting isn't a slider.
 int* mod_slider_value(Ctl id);
 Range mod_slider_range(Ctl id);
+// A mod's choice of more than four options (a pop-up button): its labels and the one chosen now; -1 when `id` isn't
+// one (pointer.cpp's choice_items asks it first; choose() then hands the pick to mods_press).
+int mod_choice_items(Ctl id, std::vector<std::wstring>& items);
 // The mod sliders moved since they were last written, into [mod_<id>] (changed() calls it).
 void mods_sliders_flush();
 float settings_pane(float x, float y, float w, bool draw);  // the Settings panel: the Mods section

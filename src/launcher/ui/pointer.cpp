@@ -175,6 +175,8 @@ int choice_items(Ctl owner, std::vector<std::wstring>& items) {
     items.clear();
     if (lmu_game_ctl(owner))  // one of LMU's own settings
         return lmu_game_items(owner, items);
+    if (const int chosen = mod_choice_items(owner, items); chosen >= 0)  // a mod's choice of 5 to 8 options
+        return chosen;
     const auto add_all = [&items](const auto& names) {  // a table's names, each in the player's language
         for (const auto& name : names)
             items.push_back(tr(name));
@@ -446,6 +448,10 @@ void profile_menu_action(int option) {
 void choose(Ctl owner, int option) {
     if (lmu_game_ctl(owner)) {  // LMU's own file, not Sim-QVFR's settings
         lmu_game_choose(owner, option);
+        return;
+    }
+    if (owner >= kModSetting0 && owner <= kModSettingLast) {  // a mod's choice (its pop-up): as its segment would
+        mods_press(owner, option);
         return;
     }
     if (owner == kProfileMenu) {  // actions, not settings: each saves as it would from its own button

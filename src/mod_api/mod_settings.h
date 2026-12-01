@@ -10,7 +10,9 @@
 
 namespace simqvfr::mod_api {
 
-inline constexpr int kModSettingsMax = 32;  // entries of every type
+inline constexpr int kModSettingsMax = 64;  // entries of every type
+inline constexpr int kModChoiceOptions = 8;  // a choice's options, at most (at least 2)
+inline constexpr int kModPresetOptions = 4;  // a preset's, at most (at least 2): its segments and Custom on one row
 inline constexpr int kModSliderSteps = 1000;
 inline constexpr long long kModNumberSteps = 1000000000;  // a number's (max - min) / step at most
 inline constexpr int kModPresetSets = 16;                 // the settings one preset option sets, at most

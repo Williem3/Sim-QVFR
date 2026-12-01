@@ -593,6 +593,48 @@ int SIM_QVFR_TEST_MAIN() {
                   find_mod_backup(mods.wstring(), L"scs", backupFolder, backupVersion) && backupVersion == L"1.2.0",
               "mod update: Go back puts 1.1.0 in place and keeps 1.2.0 as the backup");
 
+        // keepFiles: files the player added (nvngx_dlssnr.dll) carried over by an update and by Go back; the new
+        // version's own files win, the mod's package files are never carried.
+        check(valid_keep_pattern(L"nvngx_dlssnr.dll") && valid_keep_pattern(L"*.cfg") && !valid_keep_pattern(L"*") &&
+                  !valid_keep_pattern(L"..\\x.dll") && !valid_keep_pattern(L"bin\\x.dll") && !valid_keep_pattern(L"x?.dll") &&
+                  !valid_keep_pattern(L""),
+              "keepFiles: a file name with * wildcards, never a folder or everything");
+        check(keep_file_match(L"NVNGX_*.dll", L"nvngx_dlssnr.dll") && keep_file_match(L"*.cfg", L"user.cfg") &&
+                  !keep_file_match(L"*.cfg", L"user.cfg.bak") && keep_file_match(L"a*b*c", L"aXXbYc") &&
+                  !keep_file_match(L"a*b", L"ac") && keep_file_match(L"x*", L"x"),
+              "keepFiles: * matches any run, any case");
+        {
+            put(mods / "keep" / "mod.json",
+                R"({"id":"keep","version":"1.0.0","dll":"keep.dll","keepFiles":["nvngx_dlssnr.dll","*.cfg","*.json","*.dll"]})");
+            put(mods / "keep" / "keep.dll", "old dll");
+            put(mods / "keep" / "settings.json", "old settings");
+            put(mods / "keep" / "nvngx_dlssnr.dll", "the player's");
+            put(mods / "keep" / "user.cfg", "old cfg");
+            put(mods / "keep" / "notes.txt", "not kept");
+            const fs::path next = mods / ".update" / "add";
+            fs::remove_all(next, ec);
+            put(next / "mod.json", R"({"id":"keep","version":"1.1.0","dll":"keep.dll"})");
+            put(next / "keep.dll", "new dll");
+            put(next / "user.cfg", "the release's cfg");
+            StagedMod staged;
+            staged.folder = next.wstring();
+            staged.id = L"keep";
+            const InstallResult up = add_staged_mod(mods.wstring(), staged, L"1.0.0");
+            const fs::path k = mods / "keep";
+            check(up.ok && up.kept == 1 && read_text((k / "nvngx_dlssnr.dll").wstring()) == "the player's" &&
+                      read_text((k / "keep.dll").wstring()) == "new dll" && read_text((k / "user.cfg").wstring()) == "the release's cfg",
+                  "keepFiles: an update carries the player's DLL over (the old mod.json's list); the release's own files win");
+            check(!fs::exists(k / "settings.json") && !fs::exists(k / "notes.txt"),
+                  "keepFiles: the mod's package files and unnamed files stay behind");
+            check(read_text((fs::path(up.backup) / "nvngx_dlssnr.dll").wstring()) == "the player's",
+                  "keepFiles: the backup keeps them too (Go back has them)");
+            put(k / "late.cfg", "added since");
+            const InstallResult down = restore_mod_backup(mods.wstring(), L"keep", L"1.1.0");
+            check(down.ok && down.kept == 1 && read_text((k / "late.cfg").wstring()) == "added since" &&
+                      read_text((k / "keep.dll").wstring()) == "old dll" && read_text((k / "user.cfg").wstring()) == "old cfg",
+                  "keepFiles: Go back carries what was added since; the older version's own files stay its own");
+        }
+
         // A mod's floor (mod.json minSimQvfr): none, a development core, or a core at least that new runs it.
         check(needs_newer_core(L"", L"1.0.0").empty() && needs_newer_core(L"1.2.4-nightly.20261126", L"dev").empty() &&
                   needs_newer_core(L"1.2.4-nightly.20261126", L"1.2.4-nightly.20261126 (05923e0)").empty() &&

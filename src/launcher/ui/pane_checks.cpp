@@ -133,6 +133,10 @@ void fix_check(const Check& c) {
                        {{L"game", short_name()}}));
         break;
     case CheckFix::ChooseGameFolder: choose_game_folder(); break;
+    case CheckFix::InstallOpenVr:
+        if (const std::wstring why = fix_openvr_dll(); !why.empty())
+            notify(tr(L"openvr_api.dll wasn’t changed"), why);
+        break;
     case CheckFix::None: return;
     }
     refresh_checks();

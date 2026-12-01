@@ -164,6 +164,38 @@ bool parse_mod_manifest(const std::string& text, ModEntry& mod, std::wstring& er
             }
         }
     }
+    // A standalone mod's own ini to import the player's values from (a bad block: left out, said in Technical details).
+    mod.importPath.clear();
+    mod.importProblem.clear();
+    mod.importMap.clear();
+    if (const json::Value* import = root.find("importIni")) {
+        const std::wstring path = import->type == json::Value::Type::Object ? shown(import->string_at("path"), 160)
+                                                                             : std::wstring();
+        const json::Value* map = import->type == json::Value::Type::Object ? import->find("map") : nullptr;
+        const bool relative = !path.empty() && path.find(L':') == std::wstring::npos && path.find(L"..") == std::wstring::npos &&
+                              path[0] != L'\\' && path[0] != L'/';
+        if (!relative) {
+            mod.importProblem = L"its mod.json's importIni.path isn't a file under the game's folder";
+        } else if (!map || map->type != json::Value::Type::Object || map->members.empty() ||
+                   map->members.size() > kModImportMax) {
+            mod.importProblem = L"its mod.json's importIni.map isn't 1 to " + std::to_wstring(kModImportMax) +
+                                L" \"<section>.<key>\": \"<setting>\" pairs";
+        } else {
+            for (const auto& [from, to] : map->members) {
+                const size_t dot = from.rfind('.');
+                if (to.type != json::Value::Type::String || !valid_mod_name(to.text, false) || dot == std::string::npos ||
+                    dot == 0 || dot + 1 == from.size() || from.size() > 128 ||
+                    std::any_of(from.begin(), from.end(), [](char c) { return static_cast<unsigned char>(c) < 0x20 || c == '[' || c == ']' || c == '='; })) {
+                    mod.importProblem = L"its mod.json's importIni.map has an entry that isn't \"<section>.<key>\": \"<setting>\"";
+                    mod.importMap.clear();
+                    break;
+                }
+                mod.importMap.emplace_back(from, to.text);
+            }
+            if (!mod.importMap.empty())
+                mod.importPath = path;
+        }
+    }
     mod.games.clear();
     if (const json::Value* games = root.find("games"); games && games->type == json::Value::Type::Array)
         for (const json::Value& g : games->items)
@@ -462,6 +494,129 @@ std::wstring mod_image_path(const std::wstring& folder, const std::wstring& file
     if (!fs::is_regular_file(fs::symlink_status(path, ec)) || fs::file_size(path, ec) > kModImageBytes || ec)
         return {};
     return path.wstring();
+}
+
+// ---- Settings import (mod.json "importIni") ----
+
+namespace {
+
+std::wstring import_key(const ModEntry& mod) { return mod.id + L"_imported"; }
+
+const ModSetting* setting_by_key(const ModEntry& mod, const std::string& key) {
+    for (const ModSetting& s : mod.settings)
+        if (s.key == key)
+            return &s;
+    return nullptr;
+}
+
+// An ini value as GetPrivateProfileString reads it; false when the key isn't there.
+bool ini_value(const std::wstring& file, const std::wstring& section, const std::wstring& key, std::wstring& value) {
+    wchar_t buffer[512] = {};
+    const wchar_t* missing = L"\x1f<none>\x1f";
+    GetPrivateProfileStringW(section.c_str(), key.c_str(), missing, buffer, static_cast<DWORD>(std::size(buffer)), file.c_str());
+    if (std::wcscmp(buffer, missing) == 0)
+        return false;
+    value = buffer;
+    return true;
+}
+
+std::wstring trimmed(std::wstring s) {
+    const auto blank = [](wchar_t c) { return c == L' ' || c == L'\t' || c == L'"'; };
+    while (!s.empty() && blank(s.back()))
+        s.pop_back();
+    size_t a = 0;
+    while (a < s.size() && blank(s[a]))
+        ++a;
+    return s.substr(a);
+}
+
+}  // namespace
+
+bool mod_import_due(const std::wstring& ini, const ModEntry& mod) {
+    if (mod.importPath.empty() || mod.importMap.empty())
+        return false;
+    if (GetPrivateProfileIntW(L"mods", import_key(mod).c_str(), 0, ini.c_str()) != 1)
+        return true;
+    const std::wstring section = L"mod_" + mod.id;
+    std::wstring value;
+    for (const auto& [from, key] : mod.importMap)
+        if (ini_value(ini, section, ascii_wide(key), value))
+            return false;  // the player's values are there: imported, or set since
+    return true;
+}
+
+bool mod_import_value(const ModSetting& s, const std::wstring& textIn, std::string& value) {
+    const std::wstring text = trimmed(textIn);
+    if (text.empty())
+        return false;
+    switch (s.kind) {
+    case ModSetting::Kind::Toggle:
+        for (const wchar_t* on : {L"1", L"true", L"on", L"yes"})
+            if (_wcsicmp(text.c_str(), on) == 0) {
+                value = "1";
+                return true;
+            }
+        for (const wchar_t* off : {L"0", L"false", L"off", L"no"})
+            if (_wcsicmp(text.c_str(), off) == 0) {
+                value = "0";
+                return true;
+            }
+        return false;
+    case ModSetting::Kind::Choice:
+        for (const ModOption& o : s.options)
+            if (_wcsicmp(text.c_str(), ascii_wide(o.value).c_str()) == 0 || _wcsicmp(text.c_str(), o.label.c_str()) == 0) {
+                value = o.value;
+                return true;
+            }
+        return false;
+    case ModSetting::Kind::Slider:
+    case ModSetting::Kind::Number: {
+        wchar_t* end = nullptr;
+        const double v = std::wcstod(text.c_str(), &end);
+        if (end == text.c_str() || *end != L'\0' || !std::isfinite(v) || v < s.min - 1e-9 || v > s.max + 1e-9)
+            return false;
+        value = mod_number_text(v, s);  // on its step, as the card writes it
+        return true;
+    }
+    default: return false;
+    }
+}
+
+std::vector<std::wstring> import_mod_ini(const std::wstring& ini, const ModEntry& mod, const std::wstring& gameFolder) {
+    std::vector<std::wstring> lines;
+    if (!mod_import_due(ini, mod) || gameFolder.empty())
+        return lines;
+    const std::wstring file = (fs::path(gameFolder) / mod.importPath).wstring();
+    std::error_code ec;
+    if (!fs::is_regular_file(file, ec)) {
+        lines.push_back(L"import: " + mod.id + L": " + file + L" not found, nothing imported");
+        return lines;
+    }
+    int imported = 0;
+    for (const auto& [from, key] : mod.importMap) {
+        const size_t dot = from.rfind('.');
+        const std::wstring section = widen(from.substr(0, dot)), name = widen(from.substr(dot + 1));
+        const std::wstring where = widen(from) + L" -> " + ascii_wide(key);
+        const ModSetting* s = setting_by_key(mod, key);
+        std::wstring text;
+        std::string value;
+        if (!s || !s->has_value())
+            lines.push_back(L"import: " + mod.id + L": " + where + L" skipped (no toggle, choice, slider or number " +
+                            ascii_wide(key) + L" in settings.json)");
+        else if (!ini_value(file, section, name, text))
+            lines.push_back(L"import: " + mod.id + L": " + where + L" skipped (not in the file)");
+        else if (!mod_import_value(*s, text, value))
+            lines.push_back(L"import: " + mod.id + L": " + where + L" skipped (\"" + text + L"\" isn't a value it takes)");
+        else if (!write_mod_setting(ini, mod.id, *s, value))
+            lines.push_back(L"import: " + mod.id + L": " + where + L" not written to sim-qvfr.ini");
+        else
+            ++imported;
+    }
+    WritePrivateProfileStringW(L"mods", import_key(mod).c_str(), L"1", ini.c_str());
+    lines.insert(lines.begin(), L"import: " + mod.id + L": " + std::to_wstring(imported) + L" of " +
+                                    std::to_wstring(mod.importMap.size()) + L" settings from " + file +
+                                    L" (that file left as it is)");
+    return lines;
 }
 
 }  // namespace simqvfr::launcher

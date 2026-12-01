@@ -127,8 +127,8 @@ still labelled third-party in the logs and reports. Set `developer_mode=0` when 
 
 ## 5. Settings and your game's look
 
-- **Settings** (`settings.json`, schema `schemas/settings.schema.json`): up to 32 entries. Values: a **toggle**, a
-  **choice** of 2 to 4 options, a **slider** (`min`, `max`, `step`, `default`, an optional `unit`; at most 1000 steps)
+- **Settings** (`settings.json`, schema `schemas/settings.schema.json`): up to 64 entries. Values: a **toggle**, a
+  **choice** of 2 to 8 options (more than 4: a pop-up button on the card), a **slider** (`min`, `max`, `step`, `default`, an optional `unit`; at most 1000 steps)
   or a **number** typed in exactly (`min`, `max`, an optional `step`, `unit` and `"integer": true`; no step limit).
   Around them: a **section** (a heading and description over the entries after it, collapsible), a **preset** (2 to 4
   options that each set several settings at once; the card shows Custom when the values match none), a **text**
@@ -195,9 +195,9 @@ What Sim-QVFR does about it (and what your players see):
   under the PolyForm Noncommercial License. Players see the link (**View
   source**) before they add it and on your game's card. The repository holds everything needed to build the DLL you
   ship: keep that promise, players and reviewers rely on it.
-- **Public files hold how the game draws, never its code** (AGENTS.md section 2): exe hashes, shader checksums, pass
-  patterns, OpenXR sizes, and byte patterns (signatures) a code-patching mod finds its places by. No addresses,
-  offsets or anything about an anti-cheat.
+- **Public files hold how the game draws** (AGENTS.md section 2): exe hashes, shader checksums, pass patterns,
+  OpenXR sizes. A mod flagged `patchesGameCode` may also hold how it patches the game: byte patterns (signatures),
+  addresses and memory offsets. Never anything about an anti-cheat.
 - **Publish the zip** as a release of your repository. Players drop it on the launcher, then approve it.
 - Optional: put a `SHA256.txt` in the zip (`<sha256>  <file>` per line, for every other file), so a damaged download
   is refused. `sqvfr_add_mod` doesn't make one yet. To add one, build, then make the zip yourself in PowerShell from
@@ -225,6 +225,11 @@ Players update your mod from **Settings > Mods**: **Check for Updates**, then **
 - `minSimQvfr` (optional): the oldest Sim-QVFR your mod needs, when it uses a service added after ABI 1 froze, as
   plain release numbers (`2.0.0`, never a nightly's suffix). An older Sim-QVFR won't install the update, and tells
   the player to update Sim-QVFR first.
+- `keepFiles` (optional): files players add to your mod's folder themselves (a DLL you may not ship, such as
+  `nvngx_dlssnr.dll`), as plain names or with `*` wildcards (`"*.cfg"`), up to 16. An update, or **Go back**, copies
+  them over from the folder it replaces when the new one has none of that name; your own files (`mod.json`,
+  `SHA256.txt`, `settings.json`, `layout.json`, your DLL) never are. A kept file that Windows could load as code (a DLL)
+  counts for the online rule like any other in your folder (section 9): unsigned by you, your mod doesn't run online.
 
 To release: raise `version` in `mod.json`, build the zip, and publish a GitHub release of that repository with the zip
 as an asset, named by your pattern. The launcher compares versions by their numbers, so 0.10.0 is newer than 0.9.0.
@@ -278,10 +283,12 @@ can try it with the demo's own zip.
 - **Not checked yet:** whether your certificate was revoked (the game's process doesn't go online to ask), and that
   the approvals in `sim-qvfr.ini` were made in the launcher (a program running as the player can write that file).
 - Sim-QVFR's own signature never covers your mod: logs and reports label it "third-party".
-- **A mod that patches game code says so**: `"patchesGameCode": true` in `mod.json` (AGENTS.md section 2). Players
+- **A mod that patches game code or memory says so**: `"patchesGameCode": true` in `mod.json` (AGENTS.md section 2).
+  Patching (hooks on the game's functions, writes to its memory, offsets into its data) is your choice; the flag is
+  required for it in every game. Players
   see a **Patches game code** pill and confirm it when they approve the mod; it **never** runs while a game's
   anti-cheat is active, signed or not, and can't be allowed online; it is never listed as verified. Leaving the flag
-  out of a mod that does patch the game's code misleads players: don't.
+  out of a mod that does patch the game's code or memory misleads players: don't.
 - **Players' reports go to you.** On the game your mod adds, Get help > Report an issue… opens a new issue in your
   repository (mod.json `"issues"`: `repo`, default your source's; `template`, your form; `fields`, your form's ids for
   ours), its fields filled in, and saves the logs as a zip for the player to drag in. Copy

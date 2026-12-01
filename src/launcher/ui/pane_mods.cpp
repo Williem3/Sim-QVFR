@@ -271,6 +271,13 @@ void remove_mod(size_t i) {
     s.done = [folder](int button, const std::wstring&) {
         if (button != 1)
             return;
+        // SteamVR's openvr_api.dll back in the games it adds through OpenVR (mod.json "openvr"), while the mod's own
+        // file is still there to compare with. One that can't be put back (the game running) keeps the mod.
+        if (const std::wstring why = restore_mod_openvr(folder); !why.empty()) {
+            notify(tr(L"SteamVR’s openvr_api.dll isn’t back"), why);
+            if (game_running())
+                return;
+        }
         std::wstring list = folder;  // double-null terminated
         list += L'\0';
         list += L'\0';
@@ -896,6 +903,20 @@ float details_content(size_t i, float x, float y, float w, bool draw) {
                                 return std::max(20.0f, th);
                             }});
         }
+        // Its importIni (a standalone mod's own ini, read once): which file, or why the block was left out.
+        if (!m.importPath.empty() || !m.importProblem.empty()) {
+            const std::wstring text = m.importProblem.empty()
+                                          ? trf(L"{file} in the game’s folder, once", {{L"file", m.importPath}})
+                                          : m.importProblem + L".";
+            const bool problem = !m.importProblem.empty();
+            rows.push_back({tr(L"Settings import"), [text, problem](float vx, float vy, float vw, bool d) {
+                                const float th = app.canvas.measure_height(text, t::kCallout, vw);
+                                if (d)
+                                    app.canvas.text(text, t::kCallout, {vx, vy, vw, th + 2},
+                                                    col(problem ? app.c->warning : app.c->label), Align::Leading, false, true);
+                                return std::max(20.0f, th);
+                            }});
+        }
         if (!st.facts.sha256.empty())
             rows.push_back({tr(L"File hash"), [&st](float vx, float vy, float vw, bool d) {
                                 if (d) {
@@ -1368,7 +1389,11 @@ void settings_rows_of(Body& b, size_t i, int section) {
                 disabled_row(b, s, items[static_cast<size_t>(selected)], why);
                 break;
             }
-            b.segments(id, s.label, items, selected);
+            // Up to four fit a segmented control; a choice of 5 to 8 is a pop-up button (mod_choice_items lists them).
+            if (s.kind == ModSetting::Kind::Choice && items.size() > 4)
+                b.popup(id, s.label, items[static_cast<size_t>(selected)], items);
+            else
+                b.segments(id, s.label, items, selected);
             if (!s.help.empty())
                 b.note(s.help);
             break;
@@ -1543,6 +1568,26 @@ Range mod_slider_range(Ctl id) {
     return {0, s ? s->steps() : 0};
 }
 
+int mod_choice_items(Ctl id, std::vector<std::wstring>& items) {
+    if (id < kModSetting0 || id > kModSettingLast)
+        return -1;
+    const size_t n = static_cast<size_t>(id - kModSetting0), mod = n / kModSettingsMax, k = n % kModSettingsMax;
+    if (mod >= app.mods.size() || k >= app.mods[mod].settings.size())
+        return -1;
+    const ModSetting& s = app.mods[mod].settings[k];
+    if (s.kind != ModSetting::Kind::Choice)
+        return -1;
+    const std::string value = mod_setting_value(app.ini, app.mods[mod].id, s);
+    int selected = 0;
+    items.clear();
+    for (size_t o = 0; o < s.options.size(); ++o) {
+        items.push_back(s.options[o].label);
+        if (s.options[o].value == value)
+            selected = static_cast<int>(o);
+    }
+    return selected;
+}
+
 void mods_sliders_flush() {
     for (size_t mod = 0; mod < app.mods.size(); ++mod)
         for (size_t k = 0; k < app.mods[mod].settings.size() && k < static_cast<size_t>(kModSettingsMax); ++k) {
@@ -1668,6 +1713,10 @@ bool mods_press(Ctl id, int option) {
             return true;
         case ModSetting::Kind::Toggle: value = values.at(s.key) == "1" ? "0" : "1"; break;
         case ModSetting::Kind::Choice:
+            if (option < 0 && s.options.size() > 4) {  // its pop-up button: the list opens (choose() picks one)
+                open_popup(id);
+                return true;
+            }
             if (option < 0 || option >= static_cast<int>(s.options.size()))
                 return true;
             value = s.options[static_cast<size_t>(option)].value;

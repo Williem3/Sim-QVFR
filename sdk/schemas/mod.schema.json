@@ -29,7 +29,7 @@
       }
     },
     "patchesGameCode": {
-      "description": "true when the mod changes the game's own code or memory (writes to it, hooks its functions). Hooking the graphics API (D3D11, D3D12, DXGI) isn't patching game code. Required for a game with an anti-cheat, and honest for any game; not a permission: the launcher shows a Patches game code pill and asks the player to confirm it on approval, the core never loads the mod while a game's anti-cheat runs (no Allow online), and it is never curated. Default false.",
+      "description": "true when the mod patches the game's own code or memory (hooks its functions, writes to its memory or exe, reads or writes its data by offsets). Hooking the graphics API (D3D11, D3D12, DXGI) isn't patching game code. Patching is the mod author's choice; this flag is required for it in every game. Not a permission: the launcher shows a Patches game code pill and asks the player to confirm it on approval, the core never loads the mod while a game's anti-cheat runs (no Allow online), and it is never curated. Default false.",
       "type": "boolean"
     },
     "abi": {
@@ -89,6 +89,44 @@
       "type": "string",
       "pattern": "^[0-9][0-9A-Za-z.-]{0,31}$"
     },
+    "importIni": {
+      "description": "Optional, for a standalone mod ported to Sim-QVFR: its own ini, whose values the launcher copies into your settings once, so players keep what they had set. path: the ini, relative to the game's folder (\"x64\\\\qvfr\\\\qvfr.ini\"); map: \"<section>.<key>\" of that ini to a toggle, choice, slider or number of your settings.json (its key). Before the first launch of your game (and again whenever [mod_<id>] holds none of the mapped settings), each value is converted to the setting's type (a toggle: 1/0, true/false, on/off, yes/no; a choice: an option's value or label; a slider or number: a number in its range), written to [mod_<id>] of sim-qvfr.ini, and the import recorded. A value it can't take is skipped and the launch log says so. Your ini is only read, never written.",
+      "type": "object",
+      "required": [
+        "path",
+        "map"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "maxLength": 160,
+          "pattern": "^[^\\\\/:][^:]*$"
+        },
+        "map": {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 64,
+          "propertyNames": {
+            "pattern": "^[^\\[\\]=]+\\.[^\\[\\]=.]+$",
+            "maxLength": 128
+          },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^[a-z0-9_]{1,32}$"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "keepFiles": {
+      "description": "Optional: files players add to your mod's folder that an update or Go back carries over from the folder it replaces (a plain file name, or one with * wildcards: \"nvngx_dlssnr.dll\", \"*.ini\"), when the new folder has none of that name. Like any file there that Windows could load as code, a kept DLL counts for the online all-signed rule (README.md section 9).",
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "type": "string",
+        "pattern": "^[^\\\\/:?\"<>|]{1,60}$"
+      }
+    },
     "dll": {
       "description": "The mod's DLL, a file name in the mod's folder.",
       "type": "string",
@@ -122,6 +160,31 @@
             "type": "string",
             "pattern": "^[^\\\\/:*?\"<>|]{1,60}\\.[eE][xX][eE]$",
             "description": "The process the core recognises: a file name only."
+          },
+          "launchExe": {
+            "type": "string",
+            "pattern": "^[^\\\\/:*?\"<>|]{1,60}\\.[eE][xX][eE]$",
+            "description": "Optional: the file the launcher starts, in exeFolder, when it isn't exe: a game whose Steam entry starts a small program that then starts the process the core recognises (Automobilista 2: AMS2.exe starts AMS2AVX.exe). The launcher starts it, follows exe's process from there, and its launch checks want both files. Never exe itself or an anti-cheat's process."
+          },
+          "openvr": {
+            "type": "object",
+            "description": "Optional: the game reaches OpenXR through OpenVR, so through OpenComposite. dll: its openvr_api.dll under the game's folder (\"x64\\\\openvr_api.dll\"); provide: what goes there, \"opencomposite\" or a DLL of your mod's folder (a file name; like any DLL there, it counts for the online all-signed rule). The launch checks say whether the file there is the expected one. With \"opencomposite\", Sim-QVFR ships and copies none: the check links the guide and the player puts it in place. With your own file, the check's Fix keeps SteamVR's beside it (<dll>.sim-qvfr-backup) and copies yours in, and removing your mod puts SteamVR's back. A file that is neither SteamVR's, OpenComposite's nor yours (another mod's proxy) is named and never overwritten.",
+            "required": [
+              "dll",
+              "provide"
+            ],
+            "properties": {
+              "dll": {
+                "type": "string",
+                "maxLength": 120,
+                "pattern": "^[^:/*?\"<>|]+\\.[dD][lL][lL]$"
+              },
+              "provide": {
+                "type": "string",
+                "pattern": "^(opencomposite|[^\\\\/:*?\"<>|]{1,60}\\.[dD][lL][lL])$"
+              }
+            },
+            "additionalProperties": false
           },
           "steamFolder": {
             "type": "string",

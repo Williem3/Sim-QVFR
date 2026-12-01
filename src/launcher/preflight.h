@@ -15,7 +15,9 @@
 // - Sim-QVFR's Turbo mode and OpenXR Toolkit's both on (two turbos stacked): Toolkit's off; Sim-QVFR's with Cheeky's
 //   frame generation or VectorXR's layer in the launch: a note that it stays off.
 // - Eye tracked foveation without eye tracking at the last launch.
-// - A game that reaches OpenXR through OpenComposite (ACC): OpenComposite's openvr_api.dll in its folder.
+// - A game that reaches OpenXR through OpenComposite (ACC): OpenComposite's openvr_api.dll in its folder. A game a mod
+//   adds through OpenVR (its mod.json "openvr"): that, or the mod's own file, which the check's Fix puts in place.
+// - A game the launcher starts through another program (GameInfo::launchExe): that program beside the exe.
 // - With Cheeky on: the game's DLSS (GameInfo::dlssDll) new enough for Cheeky's own DLSS passes (the 310 series;
 //   ACC ships 2.2.15, with which Cheeky's periphery pass can't be made and the game's own DLSS is kept).
 #pragma once
@@ -25,6 +27,7 @@
 
 #include "../games/game.h"
 #include "launch_plan.h"
+#include "openvr_dll.h"
 #include "settings.h"
 
 namespace simqvfr::launcher {
@@ -36,7 +39,9 @@ inline constexpr wchar_t kReleasesUrl[] = L"https://github.com/Williem3/Sim-QVFR
 enum class CheckTone { Ok, Warn, Bad, Pending };
 // What a check's button does (the window carries it out).
 // ChooseGameFolder: a folder picker for the game's folder, saved as [launcher] game_dir_<id> (game_folder_exe).
-enum class CheckFix { None, OpenReleases, StartSteam, ShowFile, OpenLayers, TurboOff, OpenDlss, OpenFoveation, OpenGuide, ChooseGameFolder };
+// InstallOpenVr: OpenComposite (or the mod's own file) into a mod's game's openvr_api.dll (fix_openvr_dll, openvr_dll.h).
+enum class CheckFix { None, OpenReleases, StartSteam, ShowFile, OpenLayers, TurboOff, OpenDlss, OpenFoveation, OpenGuide, ChooseGameFolder,
+                      InstallOpenVr };
 inline constexpr wchar_t kOpenCompositeGuideUrl[] =
     L"https://github.com/Williem3/Sim-QVFR/blob/main/docs/acc-opencomposite.md";
 
@@ -56,6 +61,9 @@ enum class LaunchMode { Off, Qvfr };
 
 struct PreflightInput {
     std::wstring gameExe;  // empty: not found
+    // GameInfo::launchExe (the program the launcher starts in the exe's place) found beside gameExe; false: it isn't
+    // there, and the launch would refuse.
+    bool launchExeFound = true;
     BuildState build = BuildState::Unknown;
     LaunchMode mode = LaunchMode::Qvfr;
     bool steamRunning = true, gameRunning = false;
@@ -71,6 +79,16 @@ struct PreflightInput {
     EyeTracker eyeTracker = EyeTracker::Unknown;
     int sessionFocus = -1;  // RuntimeInfo::sessionFocus
     OpenComposite openComposite = OpenComposite::Unknown;  // only for a game that needs it
+    // A game a mod adds with an "openvr" block (games::ModGame::openvrDll; openvr_dll.h), in place of openComposite's
+    // check: its openvr_api.dll (`path`, as `found`), whether the mod provides its own file (else OpenComposite), and
+    // what the Fix would copy in (`source`: the mod's own file, when it provides one and its folder has it; empty: none;
+    // OpenComposite is never copied: the check links the guide).
+    struct OpenVr {
+        bool on = false;
+        OpenVrDll found = OpenVrDll::Missing;
+        std::wstring path, source;
+        bool modProvides = false;
+    } openvr;
     std::wstring dlssPath, dlssVersion;  // the game's nvngx_dlss.dll and its file version ("2.2.15.0"); empty: unknown
     // Sim-QVFR's own DLSS ([dlss] on, a game with GameFeatures::sideLoadedDlss, QVFR): whether multi-view rendering,
     // which it needs, is on, and its nvngx_dlss.dll (dlss_dll_path): the one Sim-QVFR includes (ownDlssIncluded) or the

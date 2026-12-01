@@ -159,8 +159,117 @@ int SIM_QVFR_TEST_MAIN() {
         check(find(checks, "opencomposite") && find(checks, "opencomposite")->tone == CheckTone::Ok &&
                   worst_tone(checks) == CheckTone::Ok,
               "preflight: ACC with OpenComposite: all clear");
-        simqvfr::games::set_launcher_game(ace::kGame);
         in.openComposite = OpenComposite::Unknown;
+        // A game a mod adds through OpenVR (mod.json "openvr"): OpenComposite the player puts in place (the guide:
+        // Sim-QVFR ships and copies none), or the mod's own file, which the Fix puts in place; someone else's file named,
+        // never replaced.
+        {
+            in.openvr.on = true;
+            in.openvr.path = L"K:\\Games\\AMS2\\x64\\openvr_api.dll";
+            in.openvr.found = OpenVrDll::Valve;
+            checks = preflight_checks(in);
+            const Check* vr = find(checks, "openvr");
+            check(vr && vr->tone == CheckTone::Bad && vr->confirm && vr->fix == CheckFix::OpenGuide &&
+                      vr->fixTarget == kOpenCompositeGuideUrl && !find(checks, "opencomposite") &&
+                      vr->detail.find(in.openvr.path) != std::wstring::npos,
+                  "preflight: OpenComposite wanted, SteamVR's there: the guide (the player replaces it), the path named");
+            in.openvr.found = OpenVrDll::Other;
+            checks = preflight_checks(in);
+            vr = find(checks, "openvr");
+            check(vr && vr->tone == CheckTone::Bad && vr->fix == CheckFix::ShowFile && vr->fixTarget == in.openvr.path &&
+                      vr->detail.find(in.openvr.path) != std::wstring::npos,
+                  "preflight: someone else's openvr_api.dll is named and shown, never installed over");
+            in.openvr.found = OpenVrDll::OpenComposite;
+            checks = preflight_checks(in);
+            vr = find(checks, "openvr");
+            check(vr && vr->tone == CheckTone::Ok, "preflight: OpenComposite in place: all clear");
+            in.openvr.modProvides = true;
+            in.openvr.found = OpenVrDll::Valve;
+            in.openvr.source = L"K:\\Sim-QVFR\\mods\\ams2\\openvr_api.dll";
+            checks = preflight_checks(in);
+            vr = find(checks, "openvr");
+            check(vr && vr->tone == CheckTone::Bad && vr->confirm && vr->fix == CheckFix::InstallOpenVr &&
+                      vr->fixTarget == in.openvr.path && vr->detail.find(L"openvr_api.dll.sim-qvfr-backup") != std::wstring::npos,
+                  "preflight: the mod ships its own, SteamVR's there: Use the mod's file, the backup named");
+            in.openvr.found = OpenVrDll::OpenComposite;
+            checks = preflight_checks(in);
+            vr = find(checks, "openvr");
+            check(vr && vr->tone == CheckTone::Warn && vr->fix == CheckFix::InstallOpenVr && !vr->confirm,
+                  "preflight: another OpenComposite build than the mod's own: a note, and Use the mod's file");
+            in.openvr.source.clear();
+            in.openvr.found = OpenVrDll::Valve;
+            checks = preflight_checks(in);
+            vr = find(checks, "openvr");
+            check(vr && vr->tone == CheckTone::Bad && vr->fix == CheckFix::None,
+                  "preflight: the mod's file missing from its folder: no Fix to offer");
+            in.openvr.found = OpenVrDll::Expected;
+            checks = preflight_checks(in);
+            vr = find(checks, "openvr");
+            check(vr && vr->tone == CheckTone::Ok, "preflight: the mod's own file in place: all clear");
+            in.openvr = {};
+        }
+        // openvr_dll.h on files: what is there, the Fix, and the mod's removal.
+        {
+            const fs::path vr = folder / "openvr-game";
+            fs::create_directories(vr / "x64");
+            const std::wstring dll = (vr / "x64" / "openvr_api.dll").wstring(), backup = dll + L".sim-qvfr-backup";
+            const std::string valve = "MZ...OpenVR loader...Valve";
+            std::string valveWide = "MZ...C\0o\0m\0p\0a\0n\0y\0N\0a\0m\0e\0...";
+            valveWide += std::string("V\0a\0l\0v\0e\0 \0C\0o\0r\0p\0", 20);
+            write_file((vr / "oc.dll").wstring(), std::string("MZ...OpenComposite...runtime"));
+            write_file((vr / "mods.dll").wstring(), std::string("MZ...OpenComposite...the mod's own build"));
+            write_file((vr / "proxy.dll").wstring(), std::string("MZ...someone else's proxy"));
+            write_file((vr / "wide.dll").wstring(), valveWide);
+            const std::wstring oc = (vr / "oc.dll").wstring(), mods = (vr / "mods.dll").wstring();
+            check(classify_openvr_dll(dll) == OpenVrDll::Missing && classify_openvr_dll(oc) == OpenVrDll::OpenComposite &&
+                      classify_openvr_dll((vr / "proxy.dll").wstring()) == OpenVrDll::Other &&
+                      classify_openvr_dll((vr / "wide.dll").wstring()) == OpenVrDll::Valve &&
+                      classify_openvr_dll(mods, mods) == OpenVrDll::Expected && classify_openvr_dll(oc, mods) == OpenVrDll::OpenComposite,
+                  "openvr_dll: missing, OpenComposite's, someone else's, SteamVR's (its version resource), the mod's own");
+            write_file(dll, valve);
+            check(!install_openvr_dll(dll, oc, {}).empty() && !install_openvr_dll(dll, oc, mods).empty() &&
+                      read_text(dll) == valve && !fs::exists(backup),
+                  "openvr_dll: nothing but the mod's own file is ever copied in (no OpenComposite of Sim-QVFR's)");
+            check(install_openvr_dll(dll, mods, mods).empty() && classify_openvr_dll(dll, mods) == OpenVrDll::Expected &&
+                      read_text(backup) == valve,
+                  "openvr_dll: the mod's own file in, SteamVR's kept beside it");
+            write_file(mods, "MZ...OpenComposite...the mod's next build");
+            check(install_openvr_dll(dll, mods, mods).empty() && classify_openvr_dll(dll, mods) == OpenVrDll::Expected &&
+                      read_text(backup) == valve,
+                  "openvr_dll: the mod's updated file over its older one, the original backup kept");
+            bool restored = false;
+            check(restore_openvr_dll(dll, mods, restored).empty() && restored && read_text(dll) == valve &&
+                      !fs::exists(backup),
+                  "openvr_dll: the mod removed: SteamVR's back");
+            check(restore_openvr_dll(dll, mods, restored).empty() && !restored, "openvr_dll: no backup, nothing to do");
+            write_file(dll, "MZ...someone else's proxy");
+            check(!install_openvr_dll(dll, mods, mods).empty() && read_text(dll) == "MZ...someone else's proxy" && !fs::exists(backup),
+                  "openvr_dll: someone else's file is never installed over");
+            write_file(backup, valve);
+            check(!restore_openvr_dll(dll, {}, restored).empty() && !restored && read_text(dll) == "MZ...someone else's proxy" &&
+                      fs::exists(backup),
+                  "openvr_dll: removal leaves someone else's file, and SteamVR's beside it");
+            std::error_code e;
+            fs::remove_all(vr, e);
+        }
+        // A game started through another program beside its exe (a mod's launchExe: AMS2.exe starts AMS2AVX.exe).
+        {
+            simqvfr::games::GameInfo stub = ace::kGame;
+            stub.launchExe = L"Starter.exe";
+            simqvfr::games::set_launcher_game(stub);
+            check(!find(preflight_checks(in), "launch_exe"), "preflight: the starting program beside the exe says nothing");
+            in.launchExeFound = false;
+            checks = preflight_checks(in);
+            const Check* le = find(checks, "launch_exe");
+            check(le && le->tone == CheckTone::Bad && le->fix == CheckFix::ChooseGameFolder &&
+                      le->title.find(L"Starter.exe") != std::wstring::npos &&
+                      le->detail.find(L"AssettoCorsaEVO.exe") != std::wstring::npos,
+                  "preflight: the starting program missing: both files named, Choose folder");
+            simqvfr::games::set_launcher_game(ace::kGame);
+            check(!find(preflight_checks(in), "launch_exe"), "preflight: a game with no launchExe never checks one");
+            in.launchExeFound = true;
+        }
+        simqvfr::games::set_launcher_game(ace::kGame);
         write_file((folder / "valve_openvr.dll").wstring(), std::string("MZ...OpenVR Loader DLL...Valve"));
         write_file((folder / "oc_openvr.dll").wstring(), std::string("MZ...OpenComposite...runtime"));
         check(open_composite((folder / "valve_openvr.dll").wstring()) == OpenComposite::Valve &&

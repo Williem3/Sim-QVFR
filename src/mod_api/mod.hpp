@@ -245,6 +245,17 @@ public:
     virtual const SqvfrFocusImages* focus_images() { return nullptr; }
     // A further table by name and version (mod_api.h SqvfrMod::extension), which must outlive the mod; null: none.
     virtual const void* extension(const char*, uint32_t) { return nullptr; }
+
+    // QVFR with the focus views in your own textures (appended to ABI 1 on 2026-12-01: a mod overriding these sets
+    // "minSimQvfr": "2.0.0"). Each with qvfr_separate_views; qvfr_offer_scale's layout is this build's.
+    virtual int32_t qvfr_focus_own_targets() { return kDefault; }
+    virtual double qvfr_offer_scale(const SqvfrLayout&) { return 1.0; }
+    virtual int32_t qvfr_focus_dlss() { return kDefault; }
+    // `rects`: x, y, width, height of each eye's region in its image. By default qvfr_views_atlas.
+    virtual void* qvfr_views_atlas_rects(void* const (&eyes)[2], const int32_t (&)[2][4], float (&uv)[4][4]) {
+        return qvfr_views_atlas(eyes, uv);
+    }
+    virtual int32_t defer_swapchain_destroy() { return kDefault; }
 };
 
 // A D3D12 mod's own focus views (mod_api.h SqvfrFocusImages), the core composing them with the game's eyes: derive,
@@ -417,6 +428,17 @@ inline SqvfrMod mod_table(Mod& mod, const char* gameId) {
     t.extension = [](void* s, const char* name, uint32_t version) {
         return name ? as_mod(s).extension(name, version) : nullptr;
     };
+    t.qvfr_focus_own_targets = [](void* s) { return as_mod(s).qvfr_focus_own_targets(); };
+    t.qvfr_offer_scale = [](void* s, const SqvfrLayout* layout) {
+        return layout ? as_mod(s).qvfr_offer_scale(read_sized(layout)) : 1.0;
+    };
+    t.qvfr_focus_dlss = [](void* s) { return as_mod(s).qvfr_focus_dlss(); };
+    t.qvfr_views_atlas_rects = [](void* s, void* const eyes[2], const int32_t rects[2][4], float uv[4][4]) {
+        return as_mod(s).qvfr_views_atlas_rects(*reinterpret_cast<void* const(*)[2]>(eyes),
+                                                *reinterpret_cast<const int32_t(*)[2][4]>(rects),
+                                                *reinterpret_cast<float(*)[4][4]>(uv));
+    };
+    t.defer_swapchain_destroy = [](void* s) { return as_mod(s).defer_swapchain_destroy(); };
     return t;
 }
 

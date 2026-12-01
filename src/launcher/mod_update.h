@@ -178,6 +178,17 @@ int record_mod_update(const std::wstring& ini, const std::wstring& modsFolder, c
 // touched. Only a first-party mod (first_party_mod); never while its DLL is in use (the move fails, nothing changes).
 InstallResult remove_first_party_mod(const std::wstring& modsFolder, const std::wstring& id, const std::wstring& version);
 
+// Files players add to a mod's folder (mod.json "keepFiles": a player's nvngx_dlssnr.dll), carried over from the folder
+// an update, Add a mod's replacement or Go back replaces, where the new one has none of that name (InstallResult::kept).
+// At most kKeepFilesMax entries, each a file name of the mod's folder with optional * wildcards ("*.ini"); the mod's own
+// package files (mod.json, SHA256.txt, settings.json, layout.json, its DLL) are never carried. A kept file that Windows
+// could load as code counts for the online rule as any file in the folder does (mod_trust.h: all signed by the author).
+inline constexpr size_t kKeepFilesMax = 16;
+// A "keepFiles" entry: 1 to 60 characters, no folder (\ / :), no ? " < > |, not "..".
+bool valid_keep_pattern(const std::wstring& pattern);
+// `name` matches `pattern` (any case; * any run of characters, also none).
+bool keep_file_match(const std::wstring& pattern, const std::wstring& name);
+
 // Go back: the backup in place again, the mod in place to mods\.backup\<id>-<currentVersion>.
 InstallResult restore_mod_backup(const std::wstring& modsFolder, const std::wstring& id, const std::wstring& currentVersion);
 

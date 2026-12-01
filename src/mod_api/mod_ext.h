@@ -239,8 +239,11 @@ typedef struct SqvfrModExtAdapterQvfr {
     int32_t (*regulator_status)(void* self, SqvfrRegulatorStatus* out);
 } SqvfrModExtAdapterQvfr;
 
-/* A game whose mod draws the focus views into textures of its own (ACC's API path; games/adapter.h): the four questions
- * the core asks it. Each a query (0/1, or the scale); a mod without the table answers GameAdapter's defaults. */
+/* A game whose mod draws the focus views into textures of its own (ACC's API path; games/adapter.h). Since 2026-12-01
+ * focus_dlss, focus_own_targets, defer_swapchain_destroy, offer_scale and views_atlas_rects are SqvfrMod's public
+ * entries (qvfr_focus_dlss...): the core reads those where the mod's table reaches them, and this table only from a
+ * table too short for them (first-party builds from before). Kept for those builds, and for configure, which stays
+ * first-party. Each a query (0/1, or the scale); a mod without either answers GameAdapter's defaults. */
 #define SQVFR_MOD_EXT_FOCUS_VIEWS "sqvfr.focus_views"
 #define SQVFR_MOD_EXT_FOCUS_VIEWS_VERSION 1u
 typedef struct SqvfrModExtFocusViews {

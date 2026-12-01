@@ -198,6 +198,16 @@ std::vector<Check> preflight_checks(const PreflightInput& in) {
         }
     }
 
+    // The program that starts the game (GameInfo::launchExe), beside the exe the layer recognises: both are needed.
+    if (!in.gameExe.empty() && game.launchExe && !in.launchExeFound) {
+        Check& c = add("launch_exe", CheckTone::Bad, trf(L"{file} isn’t in the game’s folder", {{L"file", game.launchExe}}),
+                       trf(L"{game} starts through {file}, which starts {exe}. Verify the game’s files in Steam, or "
+                           L"choose the folder that holds both.",
+                           {{L"game", shortName}, {L"file", game.launchExe}, {L"exe", exe}}));
+        c.fix = CheckFix::ChooseGameFolder;
+        c.fixLabel = tr(L"Choose folder…");
+    }
+
     // Steam and the game: the launch refuses without the one or with the other.
     if (in.steamRunning) {
         add("steam", CheckTone::Ok, tr(L"Steam is running"), trf(L"{game} needs it to start.", {{L"game", shortName}}));
@@ -261,8 +271,68 @@ std::vector<Check> preflight_checks(const PreflightInput& in) {
         add("game_running", CheckTone::Bad, trf(L"{game} is already running", {{L"game", name}}),
             tr(L"It runs without Sim-QVFR. Close it first: the launch starts a new copy of the game with Sim-QVFR."));
 
-    // OpenComposite, for a game that reaches OpenXR through it.
-    if (game.openComposite && in.openComposite != OpenComposite::Unknown) {
+    // A game a mod adds through OpenVR: OpenComposite (the player puts it there: the guide), or the mod's own
+    // openvr_api.dll (put in place by the Fix); a file that is someone else's is named and left alone.
+    if (in.openvr.on) {
+        const OpenVrDll f = in.openvr.found;
+        const std::wstring file = fs::path(in.openvr.path).filename().wstring();
+        const std::wstring what = in.openvr.modProvides ? std::wstring(tr(L"the mod’s own openvr_api.dll")) : L"OpenComposite";
+        if (openvr_dll_ready(f, in.openvr.modProvides)) {
+            add("openvr", CheckTone::Ok,
+                in.openvr.modProvides ? tr(L"The mod’s openvr_api.dll is in place") : tr(L"OpenComposite installed"),
+                trf(L"{game} reaches your headset’s OpenXR runtime through it.", {{L"game", shortName}}));
+        } else if (f == OpenVrDll::Other) {
+            Check& c = add("openvr", CheckTone::Bad, trf(L"{file} isn’t SteamVR’s or OpenComposite’s", {{L"file", file}}),
+                           in.openvr.modProvides
+                               ? trf(L"Another program or mod put its own {file} in {game}’s folder ({path}). Sim-QVFR "
+                                     L"leaves it alone: move it out, or verify the game’s files in Steam to get SteamVR’s "
+                                     L"back, then install {what} from here.",
+                                     {{L"file", file}, {L"game", shortName}, {L"path", in.openvr.path}, {L"what", what}})
+                               : trf(L"Another program or mod put its own {file} in {game}’s folder ({path}). Sim-QVFR "
+                                     L"leaves it alone: put OpenComposite’s {file} in its place yourself (the guide shows "
+                                     L"which to download).",
+                                     {{L"file", file}, {L"game", shortName}, {L"path", in.openvr.path}}));
+            c.fix = CheckFix::ShowFile;
+            c.fixLabel = tr(L"Show file");
+            c.fixTarget = in.openvr.path;
+            c.confirm = method;
+        } else if (!in.openvr.modProvides) {
+            // SteamVR's or none, OpenComposite wanted: Sim-QVFR ships none and copies none; the player downloads it and
+            // puts it in place (the guide says which), as for ACC.
+            Check& c = add("openvr", CheckTone::Bad, tr(L"OpenComposite isn’t installed"),
+                           trf(L"{game} uses SteamVR’s OpenVR; Sim-QVFR needs it on OpenXR, through OpenComposite. "
+                               L"Without it the game starts without foveated rendering. Download OpenComposite (the guide "
+                               L"shows which) and put its {file} in place of {path}.",
+                               {{L"game", shortName}, {L"file", file}, {L"path", in.openvr.path}}));
+            c.fix = CheckFix::OpenGuide;
+            c.fixLabel = tr(L"Open the guide");
+            c.fixTarget = kOpenCompositeGuideUrl;
+            c.confirm = method;
+        } else {
+            // The mod ships its own: SteamVR's or none (or another OpenComposite build) there, the Fix copies `source` in.
+            const bool other = f == OpenVrDll::OpenComposite;
+            Check& c = add("openvr", other ? CheckTone::Warn : CheckTone::Bad,
+                           other ? tr(L"OpenComposite isn’t the mod’s own build")
+                                 : trf(L"{what} isn’t installed", {{L"what", what}}),
+                           other ? trf(L"{game}’s {file} is OpenComposite, but not the one the mod brings. Use the mod’s "
+                                       L"own for the setup it was tested with.",
+                                       {{L"game", shortName}, {L"file", file}})
+                                 : trf(L"{game} uses SteamVR’s OpenVR; Sim-QVFR needs it on OpenXR, through {what}. "
+                                       L"Without it the game starts without foveated rendering. Installing keeps "
+                                       L"SteamVR’s {file} beside it ({file}.sim-qvfr-backup), and removing the mod puts "
+                                       L"it back.",
+                                       {{L"game", shortName}, {L"file", file}, {L"what", what}}));
+            if (!in.openvr.source.empty()) {
+                c.fix = CheckFix::InstallOpenVr;
+                c.fixLabel = tr(L"Use the mod’s file");
+                c.fixTarget = in.openvr.path;
+            } else {  // the mod's folder lacks the file its mod.json names: reinstalling the mod brings it
+                c.detail += L" " + std::wstring(tr(L"The mod’s folder doesn’t have it: add the mod again."));
+            }
+            c.confirm = method && !other;
+        }
+    } else if (game.openComposite && in.openComposite != OpenComposite::Unknown) {
+        // OpenComposite, for a game that reaches OpenXR through it (ACC: checked; the guide shows the file to copy).
         if (in.openComposite == OpenComposite::Installed) {
             add("opencomposite", CheckTone::Ok, tr(L"OpenComposite installed"),
                 trf(L"{game} reaches your headset’s OpenXR runtime through it.", {{L"game", shortName}}));

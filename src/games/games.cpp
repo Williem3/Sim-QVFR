@@ -46,6 +46,7 @@ struct OwnedGame {
     std::string id;
     std::wstring name, shortName, exe, steamFolder, exeFolder, steamAppId, launchArgs;
     std::wstring antiCheatStart;  // the anti-cheat's bootstrapper beside the exe (mod.json antiCheatStart); empty: none
+    std::wstring launchExe;       // the file the launcher starts beside the exe (mod.json launchExe); empty: the exe
     std::vector<std::wstring> antiCheat;
     std::vector<const wchar_t*> antiCheatList;  // null-terminated, into antiCheat
     GameInfo info{};
@@ -233,6 +234,11 @@ int add_games_of(const std::filesystem::path& modFolder) {
             !o.antiCheat.empty() && exe_ok(start) && _wcsicmp(start.c_str(), exe.c_str()) != 0)
             o.antiCheatStart = start;  // (never the game's own exe: that would be a launch with no anti-cheat)
         o.antiCheatList.push_back(nullptr);
+        // The program the launcher starts in the exe's place (a file name beside it), which starts the exe in turn:
+        // never the exe itself (nothing to say), nor an anti-cheat's process.
+        if (const std::wstring start = clean(g.string_at("launchExe"), 64);
+            exe_ok(start) && _wcsicmp(start.c_str(), exe.c_str()) != 0 && !anticheat_exe(start.c_str()))
+            o.launchExe = start;
         o.info.id = o.id.c_str();
         o.info.name = o.name.c_str();
         o.info.shortName = o.shortName.c_str();
@@ -248,6 +254,7 @@ int add_games_of(const std::filesystem::path& modFolder) {
         o.info.buildCount = 0;
         o.info.antiCheat = o.antiCheat.empty() ? nullptr : o.antiCheatList.data();
         o.info.antiCheatStart = o.antiCheatStart.empty() ? nullptr : o.antiCheatStart.c_str();
+        o.info.launchExe = o.launchExe.empty() ? nullptr : o.launchExe.c_str();
         o.info.anyBuild = true;  // the mod knows which builds it runs on, not Sim-QVFR
         o.info.qvfrImage = image_of(g.string_at("image"));
         o.mod.modId = folderName;
@@ -267,6 +274,22 @@ int add_games_of(const std::filesystem::path& modFolder) {
             std::filesystem::is_regular_file(modFolder / icon, iconError) &&
             std::filesystem::file_size(modFolder / icon, iconError) <= 1024 * 1024)
             o.mod.icon = (modFolder / icon).wstring();
+        // OpenVR through OpenComposite: the game's openvr_api.dll (a path under its folder) and what goes there,
+        // OpenComposite or a DLL of the mod's own folder (a plain file name). A bad block is left out.
+        if (const json::Value* vr = g.find("openvr"); vr && vr->type == json::Value::Type::Object) {
+            const std::wstring vrDll = clean(vr->string_at("dll"), 120);
+            const std::wstring provide = clean(vr->string_at("provide"), 64);
+            const bool dllOk = vrDll.size() > 4 && folder_ok(vrDll) && vrDll.find_first_of(L"/*?\"<>|") == std::wstring::npos &&
+                               _wcsicmp(vrDll.c_str() + vrDll.size() - 4, L".dll") == 0;
+            const bool modFile = provide.size() > 4 && provide.find_first_of(L"\\/:*?\"<>|") == std::wstring::npos &&
+                                 provide.find(L"..") == std::wstring::npos &&
+                                 _wcsicmp(provide.c_str() + provide.size() - 4, L".dll") == 0;
+            if (dllOk && (_wcsicmp(provide.c_str(), L"opencomposite") == 0 || modFile)) {
+                o.mod.openvrDll = vrDll;
+                o.mod.openvrProvide = modFile ? (modFolder / provide).wstring() : std::wstring();
+                o.info.openComposite = o.mod.openvrDll.c_str();
+            }
+        }
         o.mod.game = &o.info;
         listed.push_back(&o.info);
         ++added;
