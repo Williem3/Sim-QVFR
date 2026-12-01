@@ -122,6 +122,9 @@ Texture2D<float4> nowIn : register(t0);
 Texture2D<float4> beforeIn : register(t1);
 Texture2D<float> depthIn : register(t2);
 Texture2D<float> depthBeforeIn : register(t3);
+#ifdef VEC
+Texture2D<float2> vecIn : register(t4);  // the view's vectors as given (DlssPass::vectorsScene), render pixels
+#endif
 SamplerState linearClamp : register(s0);
 float4 vs(uint id : SV_VertexID) : SV_Position {
     float2 uv = float2((id << 1) & 2, id & 2);
@@ -193,10 +196,19 @@ Out ps(float4 pos : SV_Position) {
             bool car = extra.x > 0 ? in_car(ndc, d) : metres > 0 && metres < 8;
             bool on;
             float predicted;
+#ifdef VEC
+            // The game's side's vectors (DlssPass::vectorsScene): where they say the point was, the frame before's
+            // colour at its own jitter; its depth taken as unchanged (a small move).
+            float2 v = vecIn.Load(int3(p, 0));
+            a = c + v / js.zw + float2(0.5 * extra.y, -0.5 * extra.z);
+            predicted = d;
+            on = all(a > 0) && all(a < 1);
+#else
             if (car && extra.x > 0)
                 on = where(ndc, d, R2, a, predicted);
             else
                 on = where(ndc, d, R, a, predicted);
+#endif
             if (!on)
                 continue;
             float now = tent(nowIn, c);

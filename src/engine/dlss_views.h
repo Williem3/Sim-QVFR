@@ -28,6 +28,7 @@ struct ID3D11DepthStencilView;
 struct ID3D11DeviceContext;
 struct ID3D11Resource;
 struct ID3D11ShaderResourceView;
+struct ID3D11Texture2D;
 
 namespace simqvfr {
 
@@ -66,6 +67,9 @@ struct DlssRun {
     // 0x1002), where NGX can't run, FSR whatever `upscaler` says.
     int upscaler = 0;
     bool fsrWhereNoDlss = false;
+    // The views' colour already in 0..1, not linear HDR (the SCS games: their TAA's compressed image, games/scssoftware/
+    // dlss_chain.h game_compress): NGX's features made without the HDR flag and auto exposure; no lights' glow.
+    bool ldrInput = false;
     std::wstring fsrFolder;  // AMD's two DLLs' folder, looked in first (empty: beside the layer, then the game's exe)
     int fsrProvider = 0;     // 0 the newest AMD's runtime offers on this GPU, 3 the newest FSR 3.x (fsr::Provider)
     // With the depth copied before the transparents (dlss_depth_copy_list): every ~2 s, one eye's copy compared with the
@@ -118,6 +122,20 @@ struct DlssRun {
     // output against the view as drawn), the cars' own error, the bloom kept and its steadiness, the brightness and
     // the knee.
     int glowTrailCycle = 0;
+    // NVIDIA's optical flow engine beside the reprojection (engine/nvof_flow.h; an experiment, LMU: [experiment]
+    // lmu_dlss_flow): 0 off; 1 hybrid, the reprojection everywhere and the flow where something moves on its own (the
+    // other cars, in place of the CPU's tracking of them); 2 every vector the flow's (a comparison). The eyes get a flow
+    // of their own, the focus views their eye's through the remap. Needs a build with the Optical Flow SDK (CMake:
+    // NVOF_SDK_DIR) and a GPU whose driver offers NVOFA.
+    int flow = 0;
+    int flowDownscale = 2;       // the flow's input at 1/n of the eye each way (1, 2, 4)
+    int flowPerf = 2;            // NVOFA's preset: 0 slow, 1 medium, 2 fast
+    int flowGrid = 4;            // its output grid (4; 2 and 1 on Ampere and later)
+    bool flowHints = true;       // the reprojection as NVOFA's external hints
+    double flowNearM = 2.5;      // hybrid: nearer than this, the reprojection (the cockpit)
+    double flowThresholdPx = 1.5;  // hybrid: the flow where it differs from the reprojection by more (view pixels)
+    int flowMaxCost = 160;       // hybrid: blocks NVOFA matched worse than this (0-255) keep the reprojection
+    bool flowDiag = false;       // what NvOFExecute's CPU time is (nvof_flow.h Config::diag)
 };
 // DlssRun::lightGlow's Bright lights (engine/dlss_settings.h kDlssLightGlowBright).
 inline constexpr int kLightGlowBrightLights = 200;
@@ -219,6 +237,20 @@ struct DlssPass {
     ID3D11ShaderResourceView* focusStamps = nullptr;
     uint32_t focusStamp = 0;
     bool focusKeepTint = false;  // what takes the eye's image tinted blue (the game's coverage view)
+    // Vectors the game's side made from the game's own reprojection (the SCS games: their TAA's matrix,
+    // games/scssoftware/corner_dlss.cpp): an R16G16_FLOAT texture laid out as the scene (the eye's part from the top-left,
+    // the focus view right of it), each texel the motion to the frame before in that view's render pixels, as the
+    // module's own (x right, y down). Copied over the module's own vectors (which still give DLSS its depth); the gate
+    // checks these. Null: the module's own.
+    ID3D11Texture2D* vectorsScene = nullptr;
+    // The jitter the views were drawn with, from the game's side (the SCS games: the game's own sequence, measured, or
+    // the module's through the located FOV as it reached the eye and its focus view): pixels the image moved (x right, y
+    // down) in each view's render pixels. Off: the module's own (dlss_jitter_views, dlss_focus_jitter).
+    bool jitterGiven = false;
+    double eyeJitter[2] = {}, focusJitter[2] = {};
+    // NGX's bias-current-colour mask laid out as the scene (R8_UNORM; null: none): where the game's own TAA would drop
+    // its history (the SCS games: their G-buffer's flag). NVIDIA DLSS only.
+    ID3D11Texture2D* biasMaskScene = nullptr;
 };
 // Transparents that write depth (LMU's car glass: blended, depth written): through them DLSS would see the glass's
 // distance for the world behind it, and every pixel there would get the vector of a point half a metre away (the road
@@ -234,6 +266,11 @@ ID3D11CommandList* dlss_depth_copy_list(ID3D11DepthStencilView* depth, unsigned 
 // A focus view drawn smaller that DLSS couldn't upscale this frame is stretched to its size (soft, but in place).
 void dlss_after_resolve(ID3D11DeviceContext* context, ID3D11Resource* resolved, ID3D11DepthStencilView* depth,
                         const DlssPass& pass);
+// A focus view drawn smaller (w x h at (x, 0) of `resolved`) that won't reach dlss_after_resolve this frame (the game's
+// side left its chain to the game): stretched over its full region (ow x oh from there), as dlss_after_resolve does on
+// its own ways out. Nothing before the module has made its resources (dlss_focus_scale is 1 until then).
+void dlss_stretch_focus(ID3D11DeviceContext* context, ID3D11Resource* resolved, unsigned x, unsigned w, unsigned h,
+                        unsigned ow, unsigned oh);
 void dlss_frame_end(unsigned long long frame);
 // Checks: view `index`'s motion vectors as its last evaluation got them (0-1 the eyes, 2-3 their focus views), x and y in
 // pixels per texel, row by row. False: none yet.

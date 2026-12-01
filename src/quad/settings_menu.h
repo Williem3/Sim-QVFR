@@ -193,6 +193,9 @@ struct MenuLaunch {
     // Night car lighting on the Colour page (GameFeatures::carLighting, QVFR), and whether it was on at launch (its
     // hooks in: its values live; off at launch, turning it on applies at the next launch, the page says so).
     bool carLighting = false, carLightReady = false;
+    // On as saved but off for this run: NVIDIA's optical flow takes the cars' motion for DLSS (engine/flow_cars.h). The
+    // switch shows greyed (its value says so, a note says why) and doesn't change; the saved value is kept.
+    bool carLightFlowOff = false;
     // The Showcase section on the Headset page (GameFeatures::showcase), as objectDetail; why Stock can't run now, if so.
     bool showcase = false;
     std::wstring stockBlocked;
@@ -208,6 +211,9 @@ struct MenuLaunch {
     // Sim-QVFR's own DLSS can run in this launch (GameFeatures::sideLoadedDlss, QVFR with the multi-view path, a build
     // with the NGX SDK): its DLSS page ([dlss]), live.
     bool ownDlss = false;
+    // That DLSS runs inside the game's own anti-aliasing chain (games::dlss_in_game_chain: the SCS games): it needs the
+    // game's TAA, and has no texture sharpening, light glow or DLSS-NR (the page leaves them out and says so).
+    bool dlssInGameChain = false;
     // AMD FSR may run those views instead (the game's experiment key, LMU: [experiment] lmu_fsr=1): the page's Upscaler.
     bool fsr = false;
     // AMD FSR runs them: no NVIDIA RTX card on this PC (experimental). The page is FSR's, without NGX's presets.
@@ -254,6 +260,7 @@ struct SettingsMenu {
     // (the periphery under native quad views couldn't be graded), 2 not applied in this mode (focus_layer).
     int colorState = 0;
     std::wstring dlssState;  // the API path: what DLSS runs on the periphery and the focus views (empty: nothing to say)
+    std::wstring dlssWaiting;  // why the own DLSS isn't running though on (GameAdapter::qvfr_dlss_waiting; translated)
     std::wstring notice;  // a passing message under the title of any page (a CPU capture running or done; empty: none)
     // The frame times beside the title (osd_menu_line; with the overlay off, how to see them), and whether they're over
     // the budget (in red).

@@ -88,6 +88,7 @@ MenuLaunch menu_launch_sizes() {
         m.stockBlocked.assign(why, why + std::strlen(why));
     m.carLighting = features.carLighting && experiment.views4;  // night cars: QVFR's multi-view path
     m.carLightReady = m.carLighting && experiment.carLightAtLaunch;
+    m.carLightFlowOff = m.carLighting && experiment.carLightFlowOff;  // greyed: the optical flow took the cars' motion
     m.focusMask = features.focusMask;  // the pixels saved leave out what it skips (LMU)
     m.focusCorridor = features.focusCorridor && experiment.views4;  // road focus: QVFR's (LMU)
     m.focusQuads = experiment.focusLayer == 2 && !nativeQuad.active;  // its test: the quads' distance
@@ -317,8 +318,16 @@ void menu_open(int64_t now) {
         const games::GameFeatures features = game_features();
         // Sim-QVFR's own DLSS: a game with it, in QVFR on the multi-view path (the room beside each eye), in a build
         // with the NGX SDK.
-        menu.model.launch.ownDlss = features.sideLoadedDlss && experiment.views4 &&
-                                    experiment.views4Layout.secondViewRoom && ngx::built_in();
+        // The SCS games: their QVFR in the D3D11 layer (layerMultiView), the focus view beside the corner.
+        menu.model.launch.ownDlss = features.sideLoadedDlss &&
+                                    ((experiment.views4 && experiment.views4Layout.secondViewRoom) ||
+                                     features.layerMultiView) &&
+                                    ngx::built_in();
+        menu.model.launch.dlssInGameChain = menu.model.launch.ownDlss && games::dlss_in_game_chain(features);
+        {  // why it waits (the SCS games: the game's TAA missing), in the player's language
+            const wchar_t* waiting = menu.model.launch.ownDlss ? game->qvfr_dlss_waiting() : nullptr;
+            menu.model.dlssWaiting = waiting ? lang::tr(waiting) : std::wstring();
+        }
         menu.model.launch.sharpeningReady = menu.model.launch.ownDlss && experiment.textureSharpeningAtLaunch;
         // AMD FSR in DLSS's place, an experiment (LMU's [experiment] lmu_fsr=1, games/lmu/adapter.cpp): the Upscaler row.
         menu.model.launch.fsr = menu.model.launch.ownDlss && !live.ini.empty() &&
@@ -329,7 +338,7 @@ void menu_open(int64_t now) {
         {
             const std::wstring folder = read_nr_settings(live.ini.c_str()).folder;
             menu.model.launch.ownNr =
-                menu.model.launch.ownDlss && !menu.model.launch.fsrPc && !folder.empty() &&
+                menu.model.launch.ownDlss && !menu.model.launch.dlssInGameChain && !menu.model.launch.fsrPc && !folder.empty() &&
                 GetFileAttributesW((folder + L"\\nvngx_dlssnr.dll").c_str()) != INVALID_FILE_ATTRIBUTES;
         }
         if (!optimize.optimizer.running()) {  // a finished run's detail is not kept over a reopen
@@ -645,6 +654,7 @@ const XrFrameEndInfo* menu_frame(XrSession session, const XrFrameEndInfo* info, 
     const bool method = experiment.views4 || experiment.replayCompose || game->shows_overlay();
     notice_qvfr_off_poll();  // a game's "Sim-QVFR is off" (games/qvfr_off.h), from whichever thread reported it
     notice_glow_study_poll();  // the glow study's step (a test build's [experiment] lmu_glow_trail_cycle)
+    notice_car_light_flow_poll();  // Game Lighting Enhancement off for the optical flow, once at launch
     if (live.ini.empty() || (!method && !experiment.measure && !notice_pending()))
         return info;
     // For the launcher's Center PPD: once, when ACE has rendered.

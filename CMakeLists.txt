@@ -113,6 +113,34 @@ if(FFX_SDK_DIR AND EXISTS "${FFX_SDK_DIR}/Kits/FidelityFX/upscalers/include/ffx_
   set(SIM_QVFR_FFX ON)
 endif()
 
+# NVIDIA's Optical Flow SDK headers (nvOpticalFlowCommon.h, nvOpticalFlowD3D11.h; SDK 5.x, its NvOFInterface folder), for
+# the optical flow beside DLSS's reprojected vectors (src/engine/nvof_flow.h): not in this repository. Nothing of it is
+# linked: the driver's nvofapi64.dll is loaded at run time. Unset: the code builds without it and the flow is off. Its
+# place inside a checkout, gitignored: third_party/nvidia-optical-flow-sdk (the SDK's folder, or its NvOFInterface), or
+# NVIDIA's download unzipped as it comes (third_party/Optical_Flow_SDK_<version>, its folder once or twice).
+set(SIM_QVFR_NVOF_DEFAULT "")
+file(GLOB SIM_QVFR_NVOF_UNZIPPED LIST_DIRECTORIES true
+     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/Optical_Flow_SDK_*/NvOFInterface"
+     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/Optical_Flow_SDK_*/Optical_Flow_SDK_*/NvOFInterface")
+foreach(candidate "${CMAKE_CURRENT_SOURCE_DIR}/third_party/nvidia-optical-flow-sdk/NvOFInterface"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/nvidia-optical-flow-sdk" ${SIM_QVFR_NVOF_UNZIPPED})
+  if(NOT SIM_QVFR_NVOF_DEFAULT AND EXISTS "${candidate}/nvOpticalFlowD3D11.h")
+    set(SIM_QVFR_NVOF_DEFAULT "${candidate}")
+  endif()
+endforeach()
+set(NVOF_SDK_DIR "${SIM_QVFR_NVOF_DEFAULT}" CACHE PATH "NVIDIA Optical Flow SDK headers (the folder of nvOpticalFlowD3D11.h)")
+set(SIM_QVFR_NVOF_INCLUDE "")
+foreach(candidate "${NVOF_SDK_DIR}" "${NVOF_SDK_DIR}/NvOFInterface")
+  if(NOT SIM_QVFR_NVOF_INCLUDE AND NVOF_SDK_DIR AND EXISTS "${candidate}/nvOpticalFlowD3D11.h"
+     AND EXISTS "${candidate}/nvOpticalFlowCommon.h")
+    set(SIM_QVFR_NVOF_INCLUDE "${candidate}")
+  endif()
+endforeach()
+if(SIM_QVFR_NVOF_INCLUDE)
+  # Everywhere (header-only use): engine/dlss_settings.h kOpticalFlowBuilt, the launcher's choice and the run's decision.
+  add_compile_definitions(SIM_QVFR_NVOF_BUILT)
+endif()
+
 # NVIDIA Nsight Aftermath (GPU hang dumps and markers, probe/aftermath.h): a local SDK folder, never committed, and
 # development builds only (a release never has it). Its DLL is loaded at run time from the SDK's own folder.
 set(AFTERMATH_SDK_DIR "" CACHE PATH "A local NVIDIA Nsight Aftermath SDK (its include/ and lib/x64/)")
@@ -128,7 +156,7 @@ add_library(sim_qvfr_core STATIC
   src/probe/probe.cpp src/probe/hang_watch.cpp src/probe/aftermath.cpp
   src/probe/d3d11_capture.cpp src/probe/d3d12_trace.cpp src/probe/dred.cpp src/probe/pass_census.cpp src/probe/focus_ngx.cpp src/probe/pix_capture.cpp src/probe/cpp_exceptions.cpp src/probe/gpu_frame_timer.cpp src/probe/d3d11_compose_timer.cpp src/probe/gpu_load.cpp src/probe/cpu_load.cpp src/probe/cpu_placement.cpp src/probe/cpu_isolation.cpp src/probe/cpu_profile.cpp src/probe/vram_census.cpp src/probe/run_exit.cpp
   src/probe/d3d12_vtable_index.c
-  src/games/ace/replay_probe.cpp src/games/ace/replay_focus.cpp src/games/ace/replay_lighting.cpp src/games/ace/replay_transparents.cpp src/games/ace/replay_post.cpp src/games/ace/replay_eye_live.cpp src/games/ace/replay_fixation.cpp src/games/ace/replay_samples.cpp src/games/ace/replay_cull.cpp src/games/ace/stereo_flag.cpp src/games/ace/fingerprint.cpp src/games/ace/adapter.cpp src/games/acc/adapter.cpp src/games/xplane/adapter.cpp src/games/xplane/four_views.cpp src/games/xplane/four_views_shaders.cpp src/games/xplane/four_views_frame.cpp src/games/xplane/focus_projection.cpp src/games/xplane/spirv_patch.cpp src/games/xplane/spirv_module.cpp src/games/xplane/spirv_patch_eyes.cpp src/games/xplane/spirv_patch_focus.cpp src/games/xplane/spirv_patch_rays.cpp src/games/xplane/spirv_patch_view_rects.cpp src/games/xplane/spirv_patch_diag.cpp src/games/lmu/adapter.cpp src/games/rf2/adapter.cpp src/games/lmu/qvfr_frame.cpp src/games/lmu/pass_costs.cpp src/games/lmu/native_menus.cpp src/games/lmu/mvr_probe.cpp src/games/lmu/mvr_pass.cpp src/games/lmu/mvr_pass_trace.cpp src/games/lmu/mvr_pass_census.cpp src/games/lmu/mvr_pass_samples.cpp src/games/lmu/focus_post.cpp src/games/lmu/dlss_inputs.cpp src/games/lmu/fixation.cpp src/games/lmu/car_motion.cpp src/games/lmu/car_light.cpp src/games/scssoftware/adapter.cpp src/games/scssoftware/pass_probe.cpp src/games/scssoftware/corner.cpp src/games/scssoftware/corner_math.cpp src/games/scssoftware/corner_mirrors.cpp src/games/scssoftware/corner_eye_order.cpp src/games/scssoftware/corner_focus.cpp src/games/scssoftware/corner_present.cpp src/games/scssoftware/corner_burst.cpp src/games/scssoftware/corner_diag.cpp src/games/scssoftware/corner_mirror_diag.cpp src/games/scssoftware/corner_anomaly.cpp src/games/scssoftware/fixation.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/engine/code_patch.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/games/acc/api_focus.cpp src/games/acc/focus_dlaa.cpp src/games/acc/periphery_dlaa.cpp src/engine/d3d11_section_timer.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp
+  src/games/ace/replay_probe.cpp src/games/ace/replay_focus.cpp src/games/ace/replay_lighting.cpp src/games/ace/replay_transparents.cpp src/games/ace/replay_post.cpp src/games/ace/replay_eye_live.cpp src/games/ace/replay_fixation.cpp src/games/ace/replay_samples.cpp src/games/ace/replay_cull.cpp src/games/ace/stereo_flag.cpp src/games/ace/fingerprint.cpp src/games/ace/adapter.cpp src/games/acc/adapter.cpp src/games/xplane/adapter.cpp src/games/xplane/four_views.cpp src/games/xplane/four_views_shaders.cpp src/games/xplane/four_views_frame.cpp src/games/xplane/focus_projection.cpp src/games/xplane/spirv_patch.cpp src/games/xplane/spirv_module.cpp src/games/xplane/spirv_patch_eyes.cpp src/games/xplane/spirv_patch_focus.cpp src/games/xplane/spirv_patch_rays.cpp src/games/xplane/spirv_patch_view_rects.cpp src/games/xplane/spirv_patch_diag.cpp src/games/lmu/adapter.cpp src/games/rf2/adapter.cpp src/games/lmu/qvfr_frame.cpp src/games/lmu/pass_costs.cpp src/games/lmu/native_menus.cpp src/games/lmu/mvr_probe.cpp src/games/lmu/mvr_pass.cpp src/games/lmu/mvr_pass_trace.cpp src/games/lmu/mvr_pass_census.cpp src/games/lmu/mvr_pass_samples.cpp src/games/lmu/focus_post.cpp src/games/lmu/dlss_inputs.cpp src/games/lmu/fixation.cpp src/games/lmu/car_motion.cpp src/games/lmu/car_light.cpp src/games/scssoftware/adapter.cpp src/games/scssoftware/pass_probe.cpp src/games/scssoftware/corner.cpp src/games/scssoftware/corner_math.cpp src/games/scssoftware/corner_mirrors.cpp src/games/scssoftware/corner_eye_order.cpp src/games/scssoftware/corner_focus.cpp src/games/scssoftware/corner_present.cpp src/games/scssoftware/corner_burst.cpp src/games/scssoftware/corner_diag.cpp src/games/scssoftware/corner_mirror_diag.cpp src/games/scssoftware/corner_anomaly.cpp src/games/scssoftware/fixation.cpp src/games/scssoftware/dlss_probe.cpp src/games/scssoftware/dlss_probe_math.cpp src/games/scssoftware/corner_dlss.cpp src/games/scssoftware/dlss_chain.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/engine/code_patch.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/games/acc/api_focus.cpp src/games/acc/focus_dlaa.cpp src/games/acc/periphery_dlaa.cpp src/engine/d3d11_section_timer.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp
   src/quad/compositor.cpp src/quad/helmet_pieces.cpp src/quad/d3d11_compositor.cpp src/quad/d3d11_view_resample.cpp src/quad/d3d11_depth_probe.cpp src/quad/d3d11_fixation.cpp src/quad/focus_outline.cpp src/quad/settings_menu.cpp src/quad/menu_panel.cpp
   src/quad/osd.cpp src/quad/osd_panel.cpp src/quad/showcase.cpp src/quad/qvfr_optimizer.cpp src/cheeky/cheeky_host.cpp
   src/input/hotkeys.cpp src/profile/profiles.cpp src/input/pad_input.cpp)
@@ -152,6 +180,12 @@ if(SIM_QVFR_FFX)
   set_property(SOURCE src/engine/fsr_upscale.cpp APPEND PROPERTY INCLUDE_DIRECTORIES
     "${FFX_SDK_DIR}/Kits/FidelityFX/api/include" "${FFX_SDK_DIR}/Kits/FidelityFX/upscalers/include")
   set_property(SOURCE src/engine/fsr_upscale.cpp APPEND PROPERTY COMPILE_DEFINITIONS SIM_QVFR_FFX)
+endif()
+if(SIM_QVFR_NVOF_INCLUDE)
+  # Only nvof_flow.cpp includes NVIDIA's optical flow headers.
+  set_property(SOURCE src/engine/nvof_flow.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${SIM_QVFR_NVOF_INCLUDE}")
+  set_property(SOURCE src/engine/nvof_flow.cpp APPEND PROPERTY COMPILE_DEFINITIONS SIM_QVFR_NVOF)
+  message(STATUS "NVIDIA Optical Flow SDK headers: ${SIM_QVFR_NVOF_INCLUDE}")
 endif()
 # C, and C-style COM declarations (CINTERFACE before its includes).
 set_source_files_properties(src/probe/d3d12_vtable_index.c src/engine/d3d11_vtables.cpp
@@ -373,6 +407,20 @@ target_include_directories(scs_fixation_test PRIVATE src ${THIRD_PARTY}/openxr/i
 target_compile_definitions(scs_fixation_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(scs_fixation_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(scs_fixation_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
+# Offline check of the SCS games' DLSS probe's matrix reading (tests/scs_dlss_probe_test.cpp).
+sim_qvfr_test(scs_dlss_probe_test tests/scs_dlss_probe_test.cpp)
+target_include_directories(scs_dlss_probe_test PRIVATE src)
+target_compile_definitions(scs_dlss_probe_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(scs_dlss_probe_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(scs_dlss_probe_test PRIVATE sim_qvfr_core)
+
+# Offline check of the SCS games' own DLSS: the chain's fingerprints, the game's jitter tracked, the vectors' maths (tests/scs_dlss_test.cpp).
+sim_qvfr_test(scs_dlss_test tests/scs_dlss_test.cpp)
+target_include_directories(scs_dlss_test PRIVATE src)
+target_compile_definitions(scs_dlss_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(scs_dlss_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(scs_dlss_test PRIVATE sim_qvfr_core)
 
 # Offline check of the API path's depth terms from a focus view's inverse projection (tests/ace_fixation_test.cpp).
 sim_qvfr_test(ace_fixation_test tests/ace_fixation_test.cpp)
@@ -707,7 +755,7 @@ configure_file(src/launcher/version.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/l
 # object as it did when they were its own sources (none has a static initializer, so their order doesn't matter).
 add_library(sim_qvfr_launcher_shared OBJECT src/games/games.cpp src/launcher/settings.cpp
   src/launcher/settings_per_game.cpp src/launcher/settings_runtime.cpp src/launcher/settings_readouts.cpp src/launcher/launch_watch.cpp
-  src/launcher/game_tabs.cpp src/launcher/lmu_game_settings.cpp src/launcher/game_settings_snapshot.cpp src/launcher/report.cpp src/launcher/launch_plan.cpp src/launcher/layer_order.cpp
+  src/launcher/game_tabs.cpp src/launcher/lmu_game_settings.cpp src/launcher/game_settings_snapshot.cpp src/launcher/scs_game_config.cpp src/launcher/report.cpp src/launcher/launch_plan.cpp src/launcher/layer_order.cpp
   src/launcher/explicit_layers.cpp src/launcher/session_history.cpp src/launcher/preflight.cpp src/input/hotkeys.cpp
   src/launcher/leftovers.cpp
   src/launcher/log_retention.cpp src/launcher/signature_check.cpp
@@ -715,7 +763,7 @@ add_library(sim_qvfr_launcher_shared OBJECT src/games/games.cpp src/launcher/set
 target_include_directories(sim_qvfr_launcher_shared PRIVATE src)
 target_compile_definitions(sim_qvfr_launcher_shared PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(sim_qvfr_launcher_shared PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(sim_qvfr_launcher_shared PUBLIC bcrypt winhttp version wintrust crypt32)
+target_link_libraries(sim_qvfr_launcher_shared PUBLIC bcrypt winhttp version wintrust crypt32 shell32 ole32)
 target_precompile_headers(sim_qvfr_launcher_shared PRIVATE ${SIM_QVFR_PCH})
 
 # Local analysis tools (src/probe/local_analysis.h): the developer's own, in a folder outside the repository, never
@@ -833,6 +881,12 @@ target_include_directories(lmu_game_settings_test PRIVATE src)
 target_compile_definitions(lmu_game_settings_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(lmu_game_settings_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(lmu_game_settings_test PRIVATE sim_qvfr_launcher_shared)
+# The SCS games' anti-aliasing set to TAA for their DLSS: config.cfg's r_aa line alone (tests/scs_game_config_test.cpp).
+sim_qvfr_test(scs_game_config_test tests/scs_game_config_test.cpp)
+target_include_directories(scs_game_config_test PRIVATE src)
+target_compile_definitions(scs_game_config_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(scs_game_config_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(scs_game_config_test PRIVATE sim_qvfr_launcher_shared)
 sim_qvfr_test(game_settings_snapshot_test tests/game_settings_snapshot_test.cpp)
 target_include_directories(game_settings_snapshot_test PRIVATE src)
 target_compile_definitions(game_settings_snapshot_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)

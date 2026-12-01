@@ -24,6 +24,7 @@
 #include "dlss_views_shaders.h"
 #include "fsr_upscale.h"
 #include "ngx_dlss.h"
+#include "nvof_flow.h"
 #include "nr_math.h"
 #include "nr_views.h"
 
@@ -129,6 +130,7 @@ struct State {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> vectorsMs, vectorsSs, check, stretch, bandOutside;
+    ComPtr<ID3D11PixelShader> checkVec;  // the gate over vectors the game's side gave (DlssPass::vectorsScene)
     // Views evaluated at a lowered exposure (the lights' glow) since the last line, and since the module started.
     unsigned long long glowViews = 0, glowViewsTotal = 0;
     bool glowFsrSaid = false;  // the glow asked for while FSR runs the views (not under FSR), said once
@@ -328,6 +330,8 @@ bool initialize(ID3D11DeviceContext* context) {
     const auto psMs = compile(kVectorsShader, "ps", "ps_5_0", ms);
     const auto psSs = compile(kVectorsShader, "ps", "ps_5_0", nullptr);
     const auto check = compile(kCheckShader, "ps", "ps_5_0", nullptr);
+    const D3D_SHADER_MACRO vec[] = {{"VEC", "1"}, {nullptr, nullptr}};
+    const auto checkVec = compile(kCheckShader, "ps", "ps_5_0", vec);
     const auto stretch = compile(kStretchShader, "ps", "ps_5_0", nullptr);
     const auto bandOutside = compile(kBandOutsideShader, "ps", "ps_5_0", nullptr);
     if (d.cfg.lightGlow == kLightGlowBrightLights)
@@ -352,7 +356,7 @@ bool initialize(ID3D11DeviceContext* context) {
     };
     if (!made(psMs, d.vectorsCopyMs) || !made(copyMs, d.depthCopyMs) || !made(copySs, d.depthCopySs) ||
         !made(measureMs, d.measureMs) || !made(measureSs, d.measureSs) || !made(keepFarMs, d.keepFarMs) ||
-        !made(keepFarSs, d.keepFarSs) || !made(bandOutside, d.bandOutside)) {
+        !made(keepFarSs, d.keepFarSs) || !made(bandOutside, d.bandOutside) || !made(checkVec, d.checkVec)) {
         give_up("its shaders couldn't be made");
         return false;
     }
@@ -612,11 +616,11 @@ bool ensure(ID3D11DeviceContext* context, Slot& s, int index, unsigned w, unsign
     for (int i = 0; i < 2 && ok && d.cfg.gate; ++i)
         ok = make(s.colour[i], w, h, format, D3D11_BIND_SHADER_RESOURCE) &&
              SUCCEEDED(d.device->CreateShaderResourceView(s.colour[i].Get(), nullptr, &s.colourSrv[i]));
-    if (ok && d.cfg.gate)  // the gate's depth test: the frame before's depth
+    if (ok && (d.cfg.gate || flow::wanted()))  // the gate's and the flow's depth test: the frame before's depth
         ok = make(s.depthBefore, w, h, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE) &&
              SUCCEEDED(d.device->CreateShaderResourceView(s.depthBefore.Get(), nullptr, &s.depthBeforeSrv));
     if (ok && !amd)
-        s.feature = ngx::create(context, w, h, ow, oh, inverted, preset, result);
+        s.feature = ngx::create(context, w, h, ow, oh, inverted, preset, result, !d.cfg.ldrInput);
     QueryPerformanceCounter(&t1);
     QueryPerformanceFrequency(&freq);
     if (amd ? ok : s.feature != nullptr)  // what a live change's stutter is made of: each view's feature made again
@@ -626,7 +630,7 @@ bool ensure(ID3D11DeviceContext* context, Slot& s, int index, unsigned w, unsign
     int madeWith = preset;  // the preset the feature was made with
     if (!amd && !s.feature && ok && preset != 0) {  // a DLL without that preset: NGX's default for the mode instead
         unsigned again = 0;
-        s.feature = ngx::create(context, w, h, ow, oh, inverted, 0, again);
+        s.feature = ngx::create(context, w, h, ow, oh, inverted, 0, again, !d.cfg.ldrInput);
         if (s.feature) {
             say("view %d: NGX refused preset %s (NGX 0x%08x): made with its default for the mode instead", index,
                 dlss::preset_name(preset), result);
@@ -775,17 +779,18 @@ void draw_triangle(ID3D11DeviceContext* context, ID3D11PixelShader* ps, unsigned
 
 // The gate: this frame against the one before, where it stood and where the vectors say it was (its depth and its
 // colour), read back and logged.
-void check_vectors(ID3D11DeviceContext* context, Slot& s, int index, bool car) {
+// `given`: the vectors are the game's side's (DlssPass::vectorsScene), read from the view's vectors texture.
+void check_vectors(ID3D11DeviceContext* context, Slot& s, int index, bool car, bool given = false) {
     ID3D11RenderTargetView* rtvs[4] = {d.checkRtv[0].Get(), d.checkRtv[1].Get(), d.checkRtv[2].Get(), d.checkRtv[3].Get()};
     context->OMSetRenderTargets(4, rtvs, nullptr);
-    ID3D11ShaderResourceView* srvs[4] = {s.colourSrv[s.colourAt].Get(), s.colourSrv[1 - s.colourAt].Get(), s.depthSrv.Get(),
-                                         s.depthBeforeSrv.Get()};
-    context->PSSetShaderResources(0, 4, srvs);
+    ID3D11ShaderResourceView* srvs[5] = {s.colourSrv[s.colourAt].Get(), s.colourSrv[1 - s.colourAt].Get(), s.depthSrv.Get(),
+                                         s.depthBeforeSrv.Get(), given ? s.vectorsSrv.Get() : nullptr};
+    context->PSSetShaderResources(0, 5, srvs);
     context->PSSetSamplers(0, 1, d.linearClamp.GetAddressOf());
-    draw_triangle(context, d.check.Get(), 64, 64);
+    draw_triangle(context, given ? d.checkVec.Get() : d.check.Get(), 64, 64);
     context->OMSetRenderTargets(0, nullptr, nullptr);
-    ID3D11ShaderResourceView* none[4] = {};
-    context->PSSetShaderResources(0, 4, none);
+    ID3D11ShaderResourceView* none[5] = {};
+    context->PSSetShaderResources(0, 5, none);
     double sum[4][4] = {};
     for (int t = 0; t < 4; ++t) {
         context->CopyResource(d.checkRead[t].Get(), d.checkTarget[t].Get());
@@ -826,7 +831,10 @@ void check_vectors(ID3D11DeviceContext* context, Slot& s, int index, bool car) {
                       "pixel off them%s",
                       n, length, depth, still, along, off, dlss::gate_verdict(still, along, off));
     }
-    if (car)
+    if (given)
+        say("gate: frame %llu view %d (%ux%u), the game's side's vectors: beyond 8 m: %s; nearer (the cab): %s", d.frame,
+            index, s.width, s.height, text[0], text[1]);
+    else if (car)
         say("gate: frame %llu view %d (%ux%u): the world: %s; the car (its box, moved with the head "
                       "alone): %s",
                       d.frame, index, s.width, s.height, text[0], text[1]);
@@ -844,7 +852,7 @@ void check_vectors(ID3D11DeviceContext* context, Slot& s, int index, bool car) {
 // as it is).
 bool keep_highlights(ID3D11DeviceContext* context, Slot& s, ID3D11Resource* resolved, DXGI_FORMAT format, unsigned x,
                      unsigned y, unsigned w, unsigned h, unsigned ow, unsigned oh) {
-    if (d.cfg.lightGlow != kLightGlowBrightLights || !s.output || d.cfg.highlightStrength <= 0)
+    if (d.cfg.lightGlow != kLightGlowBrightLights || !s.output || d.cfg.highlightStrength <= 0 || d.cfg.ldrInput)
         return false;
     if (!d.highlights && !d.highlightsRefused) {  // its first use this session
         const auto code = compile(kHighlightShader, "ps", "ps_5_0", nullptr);
@@ -1254,7 +1262,8 @@ void glow_study_frame_end(ID3D11DeviceContext* context) {
 bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMAT format, int index, unsigned x, unsigned y,
               unsigned w, unsigned h, unsigned ow, unsigned oh, const M4 rendered[2], const M4 unjittered[2],
               const Jitter& jitter, double shiftX, double shiftY, bool inverted, const double depthTerms[2], CarTest car,
-              const DlssPass& pass, const Camera& camera, unsigned bandHeightOfView = 0) {
+              const DlssPass& pass, const Camera& camera, unsigned bandHeightOfView = 0,
+              const float* flowRemap = nullptr) {
     Slot& s = d.slots[index];
     const GlowStep step = glow_step();  // the lights' glow this frame (DlssRun::lightGlow, the cycle)
     if (!ensure(context, s, index, w, h, ow, oh, format, inverted)) {
@@ -1326,9 +1335,64 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
         const float zero[4] = {};
         context->ClearRenderTargetView(s.vectorsRtv.Get(), zero);
     }
+    // The game's side's vectors over ours (ours still gave DLSS its depth above).
+    const bool given = pass.vectorsScene != nullptr && d.cfg.vectors;
+    if (given) {
+        const D3D11_BOX box{x, y, 0, x + w, y + h, 1};
+        context->CopySubresourceRegion(s.vectors.Get(), 0, 0, 0, 0, pass.vectorsScene, 0, &box);
+    }
     context->OMSetRenderTargets(0, nullptr, nullptr);
     ID3D11ShaderResourceView* none[3] = {};
     context->PSSetShaderResources(0, 3, none);
+
+    // NVIDIA's optical flow (nvof_flow.h): an eye's own flow between its image and the last frame's, its vectors as the
+    // hints; every view's vectors (a focus view's through its remap into the eye) merged with its eye's. Before DLSS and
+    // DLSS-NR change the scene's colour.
+    if (ok && d.cfg.vectors && flow::wanted()) {
+        const double nowX = jitter.on ? shiftX : 0, nowY = jitter.on ? shiftY : 0;
+        if (index < 2) {
+            flow::EyeFrame ef;
+            ef.eye = index;
+            ef.scene = resolved;
+            ef.format = format;
+            ef.x = x, ef.y = y, ef.w = w, ef.h = h;
+            ef.vectors = s.vectorsSrv.Get();
+            // The clip shifts as image shifts in pixels (x right, y down), as the vectors' shader takes them.
+            ef.jitterNow[0] = nowX * 0.5 * w;
+            ef.jitterNow[1] = -nowY * 0.5 * h;
+            ef.jitterBefore[0] = s.beforeShift[0] * 0.5 * w;
+            ef.jitterBefore[1] = -s.beforeShift[1] * 0.5 * h;
+            ef.history = history;
+            flow::run_eye(context, ef);
+        }
+        flow::Merge fm;
+        fm.index = index;
+        fm.eye = index & 1;
+        fm.vectors = s.vectors.Get();
+        fm.vectorsSrv = s.vectorsSrv.Get();
+        fm.depth = s.depthSrv.Get();
+        fm.w = w, fm.h = h;
+        if (bandHeightOfView) {
+            fm.bandTop = y;
+            fm.viewHeight = bandHeightOfView;
+            fm.bandMove = c.band[2];
+        }
+        if (flowRemap)
+            for (int i = 0; i < 4; ++i)
+                fm.remap[i] = flowRemap[i];
+        fm.depthTerms[0] = depthTerms[0];
+        fm.depthTerms[1] = depthTerms[1];
+        // What stood still keeps the reprojection: the world's (the cockpit is nearer than the flow's reach).
+        std::memcpy(fm.reprojection, c.r, sizeof(fm.reprojection));
+        fm.beforeShift[0] = s.beforeShift[0];
+        fm.beforeShift[1] = s.beforeShift[1];
+        fm.depthBefore = s.depthBeforeSrv && s.depthBeforeFrame + 1 == d.frame ? s.depthBeforeSrv.Get() : nullptr;
+        flow::merge(context, fm);  // its own line every 900 frames counts them
+        if (!d.cfg.gate && s.depthBefore) {  // this frame's depth for the next frame's test (the gate keeps its own)
+            context->CopyResource(s.depthBefore.Get(), s.depth.Get());
+            s.depthBeforeFrame = d.frame;
+        }
+    }
 
     if (d.cfg.gate) {  // the frame as the game made it, kept for the next frame's check
         s.colourAt = 1 - s.colourAt;
@@ -1338,7 +1402,7 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
         // The 60th frame of the view (a second into the scene), then every 300th.
         if (ok && (index == 0 || index == 2) && (s.runs == 60 || (s.runs > 60 && s.runs % 300 == 0)) &&
             s.colourFrame[1 - s.colourAt] + 1 == d.frame && s.depthBeforeFrame + 1 == d.frame) {
-            check_vectors(context, s, index, car.on);
+            check_vectors(context, s, index, car.on, given);
         }
         context->CopyResource(s.depthBefore.Get(), s.depth.Get());  // this frame's depth, for the next frame's check
         s.depthBeforeFrame = d.frame;
@@ -1444,7 +1508,11 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
         e.jitterX = jx;
         e.jitterY = jy;
         e.reset = !history;
-        e.exposureScale = static_cast<float>(step.scale);
+        e.biasMask = pass.biasMaskScene;
+        e.maskX = x;
+        e.maskY = y;
+        // Colour in 0..1 (the SCS games' TAA image, DlssRun::ldrInput): no exposure of NGX's to scale.
+        e.exposureScale = d.cfg.ldrInput ? 1.0f : static_cast<float>(step.scale);
         done = ngx::evaluate(context, s.feature, e, result);
         if (done && e.exposureScale != 1) {
             ++d.glowViews;
@@ -1842,6 +1910,32 @@ void dlss_start(const DlssRun& run) {
                       d.cfg.carBox[4], d.cfg.carBox[5], d.cfg.viewInverse ? ", view matrix inverted" : "",
                       d.cfg.gate ? ", gate on" : "",
                       dlss::preset_name(d.cfg.eyePreset >= 0 ? d.cfg.eyePreset : d.cfg.preset), dlss::preset_name(d.cfg.preset));
+    {  // NVIDIA's optical flow beside the reprojection (nvof_flow.h)
+        flow::Config fc;
+        static std::string flowTag;  // the log's prefix, kept for the module ("lmu dlss flow")
+        flowTag = std::string(log_tag()) + " flow";
+        fc.tag = flowTag.c_str();
+        fc.mode = d.cfg.views && d.cfg.vectors ? run.flow : 0;
+        if (fc.mode && !flow::built_in()) {
+            say("the optical flow asked for, but this build has no Optical Flow SDK (CMake: NVOF_SDK_DIR): off");
+            fc.mode = 0;
+        }
+        fc.downscale = run.flowDownscale;
+        fc.perf = run.flowPerf;
+        fc.grid = run.flowGrid;
+        fc.hints = run.flowHints;
+        fc.nearM = run.flowNearM;
+        fc.thresholdPx = run.flowThresholdPx;
+        fc.maxCost = run.flowMaxCost;
+        fc.diag = run.flowDiag;
+        flow::configure(fc);
+        if (fc.mode)
+            say("the vectors with NVIDIA's optical flow: %s (input 1/%d, %s, grid %d, hints %s; hybrid: beyond %.2f m, "
+                "%.1f px apart, cost up to %d)",
+                fc.mode == 2 ? "the flow alone (a comparison)" : "hybrid, the flow where something moves on its own",
+                fc.downscale, fc.perf == 0 ? "slow" : fc.perf == 1 ? "medium" : "fast", fc.grid, fc.hints ? "on" : "off",
+                fc.nearM, fc.thresholdPx, fc.maxCost);
+    }
     if (d.cfg.views && (d.cfg.upscaler == 1 || d.cfg.fsrWhereNoDlss))
         say("the upscaler: %s (AMD's provider: %s)",
             d.cfg.upscaler == 1 ? "AMD FSR" : "NVIDIA DLSS, AMD FSR where DLSS can't run (not an NVIDIA GPU, or NGX refuses)",
@@ -1956,6 +2050,7 @@ void dlss_after_resolve(ID3D11DeviceContext* context, ID3D11Resource* resolved, 
     }};
     if (!dlss_wanted())
         return;
+    flow::begin_pass(pass.eye);  // the eye's flow not made yet this frame (its focus view takes it only once it is)
     if (!d.ready && !initialize(context))
         return;
     if (!start_backend())  // the upscaler asked for (a live change may have switched it)
@@ -1996,12 +2091,25 @@ void dlss_after_resolve(ID3D11DeviceContext* context, ID3D11Resource* resolved, 
         pose = d.pose[pass.eye];
         poseValid = d.poseValid[pass.eye];
     }
-    note_projection(pass.eye, projection, eyeJitter);
-    // The eye's jitter as it reached the projection (the game's sign for the located FOV; the focus view's is ours).
-    eyeJitter.sx *= d.sign[0];
-    eyeJitter.cx *= d.sign[0];
-    eyeJitter.sy *= d.sign[1];
-    eyeJitter.cy *= d.sign[1];
+    if (pass.jitterGiven) {  // the game's side knows what the views were drawn with (DlssPass::jitterGiven)
+        const auto given = [](const double (&px)[2], unsigned w, unsigned h) {
+            Jitter j;
+            j.on = true;
+            j.sx = px[0];
+            j.sy = px[1];
+            dlss::clip_shift_for(j.sx, j.sy, w ? w : 1, h ? h : 1, j.cx, j.cy);
+            return j;
+        };
+        eyeJitter = given(pass.eyeJitter, pass.eyeWidth, pass.eyeHeight);
+        focusJitter = given(pass.focusJitter, rw, rh);
+    } else {
+        note_projection(pass.eye, projection, eyeJitter);
+        // The eye's jitter as it reached the projection (the game's sign for the located FOV; the focus view's is ours).
+        eyeJitter.sx *= d.sign[0];
+        eyeJitter.cx *= d.sign[0];
+        eyeJitter.sy *= d.sign[1];
+        eyeJitter.cy *= d.sign[1];
+    }
     // The game's matrix is world -> view as given (LMU's: run 3's gate; DlssRun::viewInverse: the camera's world matrix).
     if (d.cfg.viewInverse) {
         M4 viewInverse;
@@ -2114,7 +2222,7 @@ void dlss_after_resolve(ID3D11DeviceContext* context, ID3D11Resource* resolved, 
             const unsigned top = (std::min)(pass.focusBandTop, fh - bandH);
             focusDone = run_view(context, resolved, sd.Format, 4 + pass.eye, pass.eyeWidth, top, fw, bandH, fw, bandH,
                                  rendered, unjittered, focusJitter, focusJitter.cx, focusJitter.cy, inverted, depthTerms,
-                                 car, pass, focusCamera, fh);
+                                 car, pass, focusCamera, fh, pass.remap);
             // The other rows: the eye's image as DLSS made it (both unjittered: the focus view's clip from the eye's
             // as rendered is the remap with the eye's jitter and without its own).
             const double plainRemap[4] = {
@@ -2132,7 +2240,7 @@ void dlss_after_resolve(ID3D11DeviceContext* context, ID3D11Resource* resolved, 
         } else {
             focusDone = run_view(context, resolved, sd.Format, 2 + pass.eye, pass.eyeWidth, 0, rw, rh, fw, fh, rendered,
                                  unjittered, focusJitter, focusJitter.cx, focusJitter.cy, inverted, depthTerms, car, pass,
-                                 focusCamera);
+                                 focusCamera, 0, pass.remap);
             // What the game didn't draw at full quality: the eye's image as DLSS made it (DLAA, NGX: as the band).
             if (pass.focusKeep && focusDone && eyeDone && rw == fw && rh == fh && d.backend == 0) {
                 const double plainRemap[4] = {
@@ -2216,6 +2324,7 @@ int dlss_release_views() {
         release_slot(s);
     }
     d.copy = State::DepthCopy{};  // the depth's copy before the transparents, made again at its next pass
+    flow::release_views();        // the optical flow's sessions, made again at the next pass
     std::lock_guard guard(d.mutex);  // the jitter reads these on xrLocateViews' thread
     d.lastFrameOk = false;
     d.focusOk[0] = d.focusOk[1] = false;
@@ -2229,6 +2338,7 @@ void dlss_shutdown() {
         return;
     for (Slot& s : d.slots)
         release_slot(s);
+    flow::shutdown();  // the optical flow's sessions and its views of this device
     if (d.ready) {
         ngx::shutdown(d.device.Get());  // each only if it started
         ComPtr<ID3D11DeviceContext> context;
@@ -2504,7 +2614,14 @@ const wchar_t* dlss_upscaler_badge() {
 }
 unsigned long long dlss_stretched_total() { return d.stretchedTotal; }
 
+void dlss_stretch_focus(ID3D11DeviceContext* context, ID3D11Resource* resolved, unsigned x, unsigned w, unsigned h,
+                        unsigned ow, unsigned oh) {
+    if (context && (w < ow || h < oh))
+        stretch_focus(context, resolved, x, w, h, ow, oh);
+}
+
 void dlss_frame_end(unsigned long long frame) {
+    flow::frame_end(frame);  // the optical flow's line every 900 frames
     DlssLive live;
     bool pending, settled = true;
     unsigned changes = 0;
