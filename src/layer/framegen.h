@@ -21,11 +21,18 @@
 //   Otherwise the runtime's wait as it is (Kind::Real) or the early wait's state (Kind::Joined). Not generated (the
 //   runtime's first state given to the game): its shouldRender false, a display time past the slot right after the
 //   kept frame's (a missed slot: the game was too slow for it), or the runtime's xrBeginFrame failed.
+//   On a missed slot the runtime may hand back the later slot's state before that slot's own wake-up (Pimax: the
+//   early wait came back at once with a slot two on). The game is then held until that wake-up (sleepUntil), as the
+//   runtime's own wait would have held it, so its frame starts in its own slot rather than early. The wake-up is the
+//   display time less the runtime's usual lead (the median of display time minus return time over its recent waits
+//   that held: the two clocks' offset is in it too).
 // - drain(): xrEndSession: a pending early wait joined, nothing kept. drop(): the kept frame forgotten.
 // After kFailLimit generated frames in a row fail at the runtime's xrEndFrame the pacer gives up for the session
 // (gave_up(); FramegenBlock::Failed).
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <functional>
 
@@ -119,6 +126,8 @@ public:
         // its state, and when (the clock's ns) the runtime returned it.
         std::function<void()> startWait;
         std::function<XrResult(XrFrameState& state, int64_t& returnedNs)> joinWait;
+        // Holds the game's thread until the clock reads `untilNs` (unset: a missed slot isn't throttled).
+        std::function<void(int64_t untilNs)> sleepUntil;
     };
     using Clock = std::function<int64_t()>;  // monotonic, nanoseconds
     static constexpr int kFailLimit = 3;
@@ -140,6 +149,12 @@ public:
         int64_t endNs = 0;         // Generated: the copy and the runtime's xrEndFrame
         int64_t secondWaitNs = 0;  // Generated: the runtime's wait for the game's slot
         XrTime generatedTime = 0;  // Generated: the slot between's display time
+        // Missed: the slot's display time past the kept frame's, in periods; when the wait for it started after the
+        // game's last wait returned (early wait) and how long it held; how far before the slot's estimated wake-up it
+        // returned (negative: after it; 0 with no estimate yet); how long the game was then held to that wake-up.
+        double periodsAhead = 0;
+        int64_t startAfterGameNs = 0, blockedNs = 0, returnedBeforeWakeNs = 0, throttledNs = 0;
+        bool wakeKnown = false;
     };
     struct Stats {
         uint64_t real = 0, generated = 0, missed = 0, passThrough = 0, failed = 0, unkept = 0, early = 0, joined = 0;
@@ -148,7 +163,10 @@ public:
         // Over the slots between submitted (generated or failed): summed, and the longest.
         int64_t firstWaitNs = 0, secondWaitNs = 0;
         int64_t lateNs = 0, lateMaxNs = 0, beginNs = 0, beginMaxNs = 0, endNs = 0, endMaxNs = 0;
+        uint64_t throttled = 0;  // missed slots whose state came before its wake-up: the game held to it
+        int64_t throttledNs = 0, throttledMaxNs = 0;
     };
+    static constexpr int64_t kThrottleMinNs = 200'000;  // closer to the wake-up than this: not held
 
     explicit FramegenPacer(Clock clock) : clock_(std::move(clock)) {}
 
@@ -179,6 +197,7 @@ public:
     void began(bool armed, const Runtime& rt) {
         if (!armed || pending_ || failedOut_ || !rt.startWait || !rt.joinWait)
             return;
+        earlyStartNs_ = clock_();
         rt.startWait();
         pending_ = true;
     }
@@ -208,12 +227,15 @@ public:
             }
             kept_ = false;
             ++stats_.early;
-            return fill(rt, first, returned, state, out);
+            return fill(rt, first, earlyStartNs_, returned, state, out);
         }
         if (!armed || !kept_ || failedOut_) {
             kept_ = false;
             out.kind = Kind::Real;
-            return rt.wait(state);
+            const XrResult r = rt.wait(state);
+            if (XR_SUCCEEDED(r))
+                game_waited(state, true);
+            return r;
         }
         kept_ = false;  // one slot between per real frame
         const int64_t t0 = clock_();
@@ -226,7 +248,7 @@ public:
             ++stats_.passThrough;
             return r;
         }
-        return fill(rt, first, returned, state, out);
+        return fill(rt, first, t0, returned, state, out);
     }
 
     // xrEndSession: a pending early wait joined (its frame goes with the session), nothing kept. True: one was pending.
@@ -247,6 +269,18 @@ public:
         failsInRow_ = 0;
         lastEndNs_ = 0;
         lastRealTime_ = 0;
+        leads_ = {};
+        leadCount_ = 0;
+        gameWaitNs_ = earlyStartNs_ = 0;
+    }
+    // The runtime's usual lead (display time less the clock at its wait's return), 0 with fewer than 8 samples.
+    int64_t lead() const {
+        if (leadCount_ < 8)
+            return 0;
+        const size_t n = std::min<size_t>(leadCount_, leads_.size());
+        std::array<int64_t, kLeads> v = leads_;
+        std::nth_element(v.begin(), v.begin() + n / 2, v.begin() + n);
+        return v[n / 2];
     }
     bool kept() const { return kept_; }
     bool pending() const { return pending_; }
@@ -270,9 +304,19 @@ private:
             max = v;
     }
 
+    // The game got `s` from a runtime wait; `held`: that wait held until the slot's wake-up (the lead sampled).
+    void game_waited(const XrFrameState& s, bool held) {
+        gameWaitNs_ = clock_();
+        if (held && s.predictedDisplayTime > 0) {
+            leads_[leadCount_ % kLeads] = s.predictedDisplayTime - gameWaitNs_;
+            ++leadCount_;
+        }
+    }
+
     // The slot between (the runtime's state `first`, returned at `returnedNs`) filled with the kept frame, then the
     // game's own wait; or `first` given to the game.
-    XrResult fill(const Runtime& rt, const XrFrameState& first, int64_t returnedNs, XrFrameState& state, Waited& out) {
+    XrResult fill(const Runtime& rt, const XrFrameState& first, int64_t startNs, int64_t returnedNs, XrFrameState& state,
+                  Waited& out) {
         const XrDuration period = first.predictedDisplayPeriod;
         if (!first.shouldRender) {
             ++stats_.passThrough;
@@ -284,7 +328,24 @@ private:
         if (period > 0 && first.predictedDisplayTime - lastRealTime_ > period + period / 2) {
             ++stats_.missed;
             out.kind = Kind::Missed;
+            out.periodsAhead = static_cast<double>(first.predictedDisplayTime - lastRealTime_) / static_cast<double>(period);
+            out.startAfterGameNs = out.early && gameWaitNs_ ? startNs - gameWaitNs_ : 0;
+            out.blockedNs = returnedNs - startNs;
             copy_state(first, state);
+            // Held to the slot's own wake-up when the state came before it (not past two periods: a bad estimate).
+            if (const int64_t lead = this->lead(); lead) {
+                const int64_t wake = first.predictedDisplayTime - lead;
+                out.wakeKnown = true;
+                out.returnedBeforeWakeNs = wake - returnedNs;
+                const int64_t now = clock_();
+                if (rt.sleepUntil && wake > now + kThrottleMinNs && wake - now < 2 * period) {
+                    rt.sleepUntil(wake);
+                    out.throttledNs = clock_() - now;
+                    ++stats_.throttled;
+                    add(out.throttledNs, stats_.throttledNs, stats_.throttledMaxNs);
+                }
+            }
+            gameWaitNs_ = clock_();
             return XR_SUCCESS;
         }
         const int64_t t1 = clock_();
@@ -313,6 +374,8 @@ private:
         }
         const XrResult second = rt.wait(state);
         out.secondWaitNs = clock_() - t3;
+        if (XR_SUCCEEDED(second))
+            game_waited(state, out.secondWaitNs > kThrottleMinNs);  // a wait that held: it returned at the wake-up
         out.kind = Kind::Generated;
         stats_.firstWaitNs += out.firstWaitNs;
         stats_.secondWaitNs += out.secondWaitNs;
@@ -330,6 +393,11 @@ private:
     int64_t lastEndNs_ = 0;
     XrTime lastRealTime_ = 0;
     Stats stats_;
+    static constexpr size_t kLeads = 31;
+    std::array<int64_t, kLeads> leads_{};
+    uint64_t leadCount_ = 0;
+    int64_t gameWaitNs_ = 0;    // when the game last got a state
+    int64_t earlyStartNs_ = 0;  // when the pending early wait started
 };
 
 }  // namespace simqvfr::layer

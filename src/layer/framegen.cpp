@@ -7,6 +7,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -143,14 +144,16 @@ struct Retired {
     int frames = 0;  // generated frames left before it goes
 };
 
-// D3D11 timestamps around a slot's copies, read a few slots later without waiting.
+// D3D11 timestamps around GPU work (a slot's copies; a real frame from the game's xrBeginFrame to past its
+// xrEndFrame), read a few frames later without waiting.
 struct GpuTiming {
     static constexpr int kRing = 4;
     Microsoft::WRL::ComPtr<ID3D11Query> disjoint[kRing], begin[kRing], end[kRing];
     bool issued[kRing] = {};
     int next = 0;
+    int open = -1;  // a slot begun, not yet ended (the real frame's)
     bool failed = false;
-    double sumMs = 0;
+    double sumMs = 0, lastMs = 0;
     uint64_t count = 0;
 };
 
@@ -162,8 +165,10 @@ struct Framegen {
     KeptFrame kept;
     std::vector<OwnChain> own;
     std::vector<Retired> retired;
-    GpuTiming gpu;
+    GpuTiming gpu;       // the slots between's copies
+    GpuTiming frameGpu;  // the real frames (the game's xrBeginFrame to past its xrEndFrame)
     EarlyWait early;
+    int missesLogged = 0;  // the first kMissesLogged misses logged in detail
     bool armed = false;  // as the game's last xrWaitFrame found it (framegen_began starts the early wait then)
     std::atomic<DWORD> endThread{0};
     FramegenBlock shown = FramegenBlock::Off;
@@ -324,8 +329,7 @@ OwnChain* own_chain(XrSession session, int64_t format, uint32_t w, uint32_t h) {
     return c;
 }
 
-void gpu_timing_read(ID3D11DeviceContext* context) {
-    GpuTiming& g = fg.gpu;
+void gpu_timing_read(GpuTiming& g, ID3D11DeviceContext* context) {
     for (int i = 0; i < GpuTiming::kRing; ++i) {
         if (!g.issued[i])
             continue;
@@ -337,18 +341,18 @@ void gpu_timing_read(ID3D11DeviceContext* context) {
             continue;
         g.issued[i] = false;
         if (!d.Disjoint && d.Frequency && t1 >= t0) {
-            g.sumMs += static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(d.Frequency);
+            g.lastMs = static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(d.Frequency);
+            g.sumMs += g.lastMs;
             ++g.count;
         }
     }
 }
 
 // The queries of the ring's next slot (made at first use), or -1: none free or none to be had.
-int gpu_timing_start(ID3D11Device* device, ID3D11DeviceContext* context) {
-    GpuTiming& g = fg.gpu;
+int gpu_timing_start(GpuTiming& g, ID3D11Device* device, ID3D11DeviceContext* context) {
     if (g.failed)
         return -1;
-    gpu_timing_read(context);
+    gpu_timing_read(g, context);
     const int i = g.next;
     if (g.issued[i])
         return -1;  // still in flight
@@ -367,12 +371,12 @@ int gpu_timing_start(ID3D11Device* device, ID3D11DeviceContext* context) {
     return i;
 }
 
-void gpu_timing_end(ID3D11DeviceContext* context, int i) {
+void gpu_timing_end(GpuTiming& g, ID3D11DeviceContext* context, int i) {
     if (i < 0)
         return;
-    context->End(fg.gpu.end[i].Get());
-    context->End(fg.gpu.disjoint[i].Get());
-    fg.gpu.issued[i] = true;
+    context->End(g.end[i].Get());
+    context->End(g.disjoint[i].Get());
+    g.issued[i] = true;
 }
 
 // The kept frame's projection views copied into the layer's own chains, pointed at them (a view that can't be:
@@ -390,7 +394,7 @@ void copy_kept(XrSession session) {
     device->GetImmediateContext(&context);
     const context_hooks::Bypass ours;  // the game adapter's context hooks don't take the layer's copies for the game's
     const int64_t t0 = fg_qpc_ns();
-    const int timing = gpu_timing_start(device, context.Get());
+    const int timing = gpu_timing_start(fg.gpu, device, context.Get());
     // Per format: the views side by side.
     std::vector<int64_t> formats;
     for (const KeptFrame::Source& s : k.sources)
@@ -452,7 +456,7 @@ void copy_kept(XrSession session) {
         }
         next.ReleaseSwapchainImage(c->chain, &release);
     }
-    gpu_timing_end(context.Get(), timing);
+    gpu_timing_end(fg.gpu, context.Get(), timing);
     fg.copyNs += fg_qpc_ns() - t0;
     ++fg.copySlots;
 }
@@ -492,7 +496,8 @@ void log_stats() {
          "joined %llu, not kept %llu; the game's frame interval %.2f ms (longest %.2f); slot between: the game held for "
          "its wait %.2f ms, begun %.2f ms after it returned (longest %.2f), xrBeginFrame %.2f ms (longest %.2f), copy and "
          "xrEndFrame %.2f ms (longest %.2f), then the game's wait %.2f ms; copy CPU %.3f ms, GPU %.3f ms (%llu views "
-         "copied, %llu shown from their own chain)",
+         "copied, %llu shown from their own chain); missed slots held to their wake-up %llu (%.2f ms, longest %.2f); a "
+         "real frame's GPU %.2f ms",
          static_cast<unsigned long long>(s.real), static_cast<unsigned long long>(s.generated),
          static_cast<unsigned long long>(s.early), static_cast<unsigned long long>(s.missed),
          static_cast<unsigned long long>(s.passThrough), static_cast<unsigned long long>(s.failed),
@@ -500,12 +505,35 @@ void log_stats() {
          ms(s.intervalNs, s.intervals), msMax(s.intervalMaxNs), ms(s.firstWaitNs, slots), ms(s.lateNs, slots),
          msMax(s.lateMaxNs), ms(s.beginNs, slots), msMax(s.beginMaxNs), ms(s.endNs, slots), msMax(s.endMaxNs),
          ms(s.secondWaitNs, slots), ms(fg.copyNs, fg.copySlots), gpuMs, static_cast<unsigned long long>(fg.copied),
-         static_cast<unsigned long long>(fg.copyFallbacks));
+         static_cast<unsigned long long>(fg.copyFallbacks), static_cast<unsigned long long>(s.throttled),
+         ms(s.throttledNs, s.throttled), msMax(s.throttledMaxNs),
+         fg.frameGpu.count ? fg.frameGpu.sumMs / static_cast<double>(fg.frameGpu.count) : 0.0);
+    fg.frameGpu.sumMs = 0;
+    fg.frameGpu.count = 0;
     fg.copyNs = 0;
     fg.copySlots = 0;
     fg.copied = fg.copyFallbacks = 0;
     fg.gpu.sumMs = 0;
     fg.gpu.count = 0;
+}
+
+// Holds the calling thread until fg_qpc_ns() reads `untilNs`: a high-resolution timer for all but the last
+// millisecond, then a spin.
+void sleep_until(int64_t untilNs) {
+    static HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    for (;;) {
+        const int64_t left = untilNs - fg_qpc_ns();
+        if (left <= 0)
+            return;
+        if (left > 1'500'000 && timer) {
+            LARGE_INTEGER due;
+            due.QuadPart = -(left - 1'000'000) / 100;  // relative, 100 ns units
+            if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
+                WaitForSingleObject(timer, 50);
+            continue;
+        }
+        YieldProcessor();
+    }
 }
 
 FramegenPacer::Runtime runtime_for(XrSession session) {
@@ -521,7 +549,46 @@ FramegenPacer::Runtime runtime_for(XrSession session) {
     rt.endGenerated = [session](XrTime displayTime) { return end_generated(session, displayTime); };
     rt.startWait = [session] { fg.early.start(session); };
     rt.joinWait = [](XrFrameState& s, int64_t& returnedNs) { return fg.early.join(s, returnedNs); };
+    rt.sleepUntil = sleep_until;
     return rt;
+}
+
+// The real frame's GPU time: from the game's xrBeginFrame (begin) to past its xrEndFrame (end). On the game's thread.
+void frame_gpu_mark(bool begin) {
+    ID3D11Device* device = session_device();
+    if (!device)
+        return;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+    device->GetImmediateContext(&context);
+    GpuTiming& g = fg.frameGpu;
+    if (begin) {
+        if (g.open < 0)
+            g.open = gpu_timing_start(g, device, context.Get());
+    } else if (g.open >= 0) {
+        gpu_timing_end(g, context.Get(), g.open);
+        g.open = -1;
+    }
+}
+
+constexpr int kMissesLogged = 20;
+
+void log_miss(const FramegenPacer::Waited& w) {
+    if (fg.missesLogged >= kMissesLogged)
+        return;
+    ++fg.missesLogged;
+    const auto ms = [](int64_t ns) { return static_cast<double>(ns) / 1e6; };
+    char wake[96];
+    if (w.wakeKnown)
+        std::snprintf(wake, sizeof(wake), "%.2f ms %s its wake-up", ms(w.returnedBeforeWakeNs < 0 ? -w.returnedBeforeWakeNs
+                                                                                               : w.returnedBeforeWakeNs),
+                      w.returnedBeforeWakeNs < 0 ? "after" : "before");
+    else
+        std::snprintf(wake, sizeof(wake), "its wake-up not known yet");
+    logf("framegen: missed slot %d of %d logged: the runtime's state %.2f periods past the kept frame's; its wait %s "
+         "(started %.2f ms after the game's last wait returned, held %.2f ms) came back %s; the game held %.2f ms to "
+         "it; the last real frame's GPU %.2f ms",
+         fg.missesLogged, kMissesLogged, w.periodsAhead, w.early ? "early, on the worker" : "inline",
+         ms(w.startAfterGameNs), ms(w.blockedNs), wake, ms(w.throttledNs), fg.frameGpu.lastMs);
 }
 
 // Every kept frame forgotten. Under fg.mutex.
@@ -553,6 +620,7 @@ void framegen_real_ended(XrResult result, XrTime displayTime, bool kept) {
         fg.candidate = KeptFrame{};
     }
     fg.candidateReady = false;
+    frame_gpu_mark(false);
     fg.pacer.real_ended(result, displayTime, kept);
 }
 
@@ -593,6 +661,8 @@ bool framegen_wait(XrSession session, const XrFrameWaitInfo* info, XrFrameState*
     waitMs = (qpc_now() - t0) * cpu.msPerTick;
     if (w.kind != FramegenPacer::Kind::Real)
         fg.kept = KeptFrame{};  // shown (or skipped): the textures it holds let go
+    if (w.kind == FramegenPacer::Kind::Missed)
+        log_miss(w);
     const FramegenPacer::Stats& s = fg.pacer.stats();
     if (s.real + s.generated + s.missed + s.passThrough >= 900)
         log_stats();
@@ -603,6 +673,8 @@ void framegen_began(XrSession session) {
     if (!experiment.framegen)
         return;
     std::lock_guard guard(fg.mutex);
+    if (fg.armed)
+        frame_gpu_mark(true);
     fg.pacer.began(fg.armed, runtime_for(session));
 }
 
@@ -631,6 +703,8 @@ void framegen_session_destroyed() {
         next.DestroySwapchain(r.chain);
     fg.retired.clear();
     fg.gpu = GpuTiming{};
+    fg.frameGpu = GpuTiming{};
+    fg.missesLogged = 0;
     fg.endThread = 0;
     fg.armed = false;
     fg.loggedFirst = false;

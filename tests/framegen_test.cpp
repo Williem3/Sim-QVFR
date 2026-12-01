@@ -6,7 +6,9 @@
 // false; disarmed. With the early wait (the runtime's wait for the slot between started once the game's frame is
 // begun, as on the layer's worker): a CPU frame of 1.3, 1.8 and 1.9 periods still fills every slot, in order, each
 // once, the generated frame begun late; past two periods display times still only move on; a failed early wait; a
-// disarm with one pending (its state the game's); xrEndSession's drain. The guards' order. Then the layer's own
+// disarm with one pending (its state the game's); xrEndSession's drain. A runtime that hands back a skipped slot's
+// state at once (as Pimax seemed to): without a sleep the game starts before its slot's wake-up; with one it is held
+// to it, every missed slot throttled, never early. The guards' order. Then the layer's own
 // xrWaitFrame with [experiment] framegen=1 in a game that isn't LMU: the runtime's wait as it is.
 #include <cstdio>
 #include <string>
@@ -33,6 +35,7 @@ struct VirtualRuntime {
     std::vector<bool> generated;    // ... and whether the layer generated it
     int failWait = -1, failBegin = -1, failEnd = -1;  // that call (1-based) fails
     bool shouldRender = true;
+    bool skippedReturnsAtCall = false;  // a wait that skips a slot returns at once (its slot's wake-up still ahead)
 
     // A wait called at `callTime`: its state, and when it returns (`returned`).
     XrResult wait_at(int64_t callTime, XrFrameState& s, int64_t& returned) {
@@ -46,7 +49,7 @@ struct VirtualRuntime {
         int64_t j = lastSlot + 1;
         while (callTime > j * kPeriod + kPeriod / 2)  // too late for that slot's frame
             ++j;
-        returned = std::max(callTime, j * kPeriod);
+        returned = skippedReturnsAtCall && j > lastSlot + 1 ? callTime : std::max(callTime, j * kPeriod);
         lastSlot = j;
         waited = true;
         s.predictedDisplayTime = j * kPeriod + 2 * kPeriod;
@@ -112,6 +115,7 @@ struct Run {
     FramegenPacer::Runtime calls;
     std::vector<FramegenPacer::Kind> kinds;
     int gameErrors = 0;
+    int earlyStarts = 0;  // the game's frames begun before their slot's wake-up (display time less two periods)
 
     explicit Run(bool early = false) {
         calls.wait = [this](XrFrameState& s) { return rt.wait(s); };
@@ -125,8 +129,9 @@ struct Run {
             calls.joinWait = [this](XrFrameState& s, int64_t& returned) { return rt.join_early(s, returned); };
         }
     }
-    // One game frame: its xrWaitFrame through the pacer, then its begin, `workNs` of work, its end.
-    void frame(int64_t workNs, bool armed = true) {
+    // One game frame: its xrWaitFrame through the pacer, then `beforeBeginNs` of its work, its begin, `workNs` of work,
+    // its end.
+    void frame(int64_t workNs, bool armed = true, int64_t beforeBeginNs = 0) {
         XrFrameState s{XR_TYPE_FRAME_STATE};
         FramegenPacer::Waited w;
         const XrResult r = pacer.wait(armed, calls, s, w);
@@ -135,6 +140,9 @@ struct Run {
             ++gameErrors;
             return;
         }
+        if (rt.now < s.predictedDisplayTime - 2 * kPeriod - 100'000)
+            ++earlyStarts;
+        rt.now += beforeBeginNs;
         if (XR_FAILED(rt.begin())) {
             ++gameErrors;
             return;
@@ -345,6 +353,33 @@ int SIM_QVFR_TEST_MAIN() {
         check(run.pacer.pending(), "armed again: early from the next begin");
         check(run.pacer.drain(run.calls) && !run.pacer.pending() && !run.pacer.kept(), "xrEndSession: drained");
         check(run.rt.earlyStart < 0 && run.rt.violations == 0, "drained: nothing in flight");
+    }
+    {  // A runtime that hands a skipped slot's state back at once: the game held to that slot's wake-up.
+        for (const bool sleeps : {false, true}) {
+            Run run(true);
+            run.rt.skippedReturnsAtCall = true;
+            if (sleeps)
+                run.calls.sleepUntil = [&run](int64_t until) { run.rt.now = std::max(run.rt.now, until); };
+            for (int i = 0; i < 200; ++i)  // now and then 1.6 periods of work before xrBeginFrame: the early wait late
+                run.frame(kPeriod * 3 / 10, true, i >= 10 && i % 10 == 5 ? kPeriod * 16 / 10 : 0);
+            const FramegenPacer::Stats& s = run.pacer.stats();
+            const char* const side = sleeps ? "held: " : "not held: ";
+            check(run.rt.violations == 0 && run.gameErrors == 0 && s.missed >= 15,
+                  (std::string(side) + "the runtime's order kept, the late early waits missed").c_str());
+            if (sleeps)
+                check(run.earlyStarts == 0 && s.throttled == s.missed && s.throttledNs > 0,
+                      "held: every missed slot throttled, no game frame starts before its slot's wake-up");
+            else
+                check(run.earlyStarts >= 15 && s.throttled == 0,
+                      "not held: the game starts before its slot's wake-up after each miss (what the run showed)");
+        }
+    }
+    {  // The lead: no estimate before 8 waits that held, then the runtime's display time less its wake-up.
+        Run run(true);
+        check(run.pacer.lead() == 0, "no lead before any wait");
+        for (int i = 0; i < 20; ++i)
+            run.frame(kPeriod * 13 / 10);
+        check(run.pacer.lead() == 2 * kPeriod, "the lead is the fake runtime's two periods");
     }
     {  // Through the layer: framegen asked for in a game that isn't LMU: off, the runtime's wait as it is.
         static int waits = 0;
