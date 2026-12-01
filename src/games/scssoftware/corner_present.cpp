@@ -6,9 +6,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdint>
-#include <cstdio>
-#include <string>
 
 #include "../../log.h"
 
@@ -333,109 +330,6 @@ void corner_acquired(XrSwapchain chain, uint32_t index, PFN_xrEnumerateSwapchain
     }
 }
 
-namespace {
-
-// The released images' texels, log only: every ~2 s for the session's first 40 samples, five texels of the image the
-// game hands back (its centre and its four quarters' centres) before any change of ours, whether or not the corner
-// holds the frame; copied into a staging texture, read back at a later release without waiting. Says whether the
-// game's picture (its menu before the first scene, the ETS2 FSR run's black screen of 2026-12-01) reaches
-// xrReleaseSwapchainImage.
-struct ReleaseTexels {
-    bool off = false;
-    int said = 0;
-    uint64_t releases = 0;
-    ComPtr<ID3D11Texture2D> staging;
-    D3D11_TEXTURE2D_DESC desc{};
-    bool pending = false;
-    int chain = -1;
-    uint32_t index = 0;
-    bool active = false, followed = false;
-    uint64_t at = 0;
-} texels;
-
-constexpr int kReleaseSamples = 40;
-constexpr uint64_t kReleaseEvery = 288;  // two swapchains at ~72 fps: about 2 s
-
-bool eight_bit(DXGI_FORMAT f) {
-    switch (f) {
-        case DXGI_FORMAT_R8G8B8A8_UNORM:
-        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-        case DXGI_FORMAT_B8G8R8A8_UNORM:
-        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-        case DXGI_FORMAT_B8G8R8A8_TYPELESS: return true;
-        default: return false;
-    }
-}
-
-void release_texels_take() {
-    if (!texels.pending)
-        return;
-    D3D11_MAPPED_SUBRESOURCE m{};
-    if (g.context->Map(texels.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m) != S_OK)
-        return;
-    const DXGI_FORMAT f = texels.desc.Format;
-    const bool bgra = f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || f == DXGI_FORMAT_B8G8R8A8_TYPELESS;
-    static const char* const kAt[5] = {"centre", "upper left", "upper right", "lower left", "lower right"};
-    std::string line;
-    const auto* p = static_cast<const uint8_t*>(m.pData);
-    for (int i = 0; i < 5; ++i) {
-        const uint8_t* t = p + i * 4;
-        char part[64];
-        std::snprintf(part, sizeof(part), "%s%s %u,%u,%u,%u", i ? "; " : "", kAt[i], bgra ? t[2] : t[0], t[1],
-                      bgra ? t[0] : t[2], t[3]);
-        line += part;
-    }
-    g.context->Unmap(texels.staging.Get(), 0);
-    texels.pending = false;
-    simqvfr::logf("scs release texels: release %llu, swapchain %d image %u (%ux%u, format %d), %s%s: RGBA %s",
-                  static_cast<unsigned long long>(texels.at), texels.chain, texels.index, texels.desc.Width,
-                  texels.desc.Height, static_cast<int>(f), texels.active ? "the corner holding the frame" : "as the game drew it",
-                  texels.followed ? "" : " (no scene yet: the game's first G-buffer not seen)", line.c_str());
-}
-
-void release_texels(ID3D11Texture2D* image, int chainIdx, uint32_t index, bool active) {
-    if (texels.off || texels.said >= kReleaseSamples || !image)
-        return;
-    release_texels_take();
-    if (texels.pending || texels.releases++ % kReleaseEvery != 0)
-        return;
-    D3D11_TEXTURE2D_DESC d;
-    image->GetDesc(&d);
-    if (!eight_bit(d.Format) || d.SampleDesc.Count != 1) {
-        texels.off = true;
-        simqvfr::logf("scs release texels: the swapchain's format %d (%u samples) isn't read here", static_cast<int>(d.Format),
-                      d.SampleDesc.Count);
-        return;
-    }
-    if (!texels.staging || texels.desc.Format != d.Format) {
-        D3D11_TEXTURE2D_DESC s{};
-        s.Width = 5, s.Height = 1, s.MipLevels = s.ArraySize = 1, s.Format = d.Format, s.SampleDesc.Count = 1;
-        s.Usage = D3D11_USAGE_STAGING, s.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        texels.staging.Reset();
-        if (!g.device || FAILED(g.device->CreateTexture2D(&s, nullptr, &texels.staging))) {
-            texels.off = true;
-            return;
-        }
-    }
-    texels.desc = d;
-    const UINT xs[5] = {d.Width / 2, d.Width / 4, d.Width * 3 / 4, d.Width / 4, d.Width * 3 / 4};
-    const UINT ys[5] = {d.Height / 2, d.Height / 4, d.Height / 4, d.Height * 3 / 4, d.Height * 3 / 4};
-    for (UINT i = 0; i < 5; ++i) {
-        const D3D11_BOX box{xs[i], ys[i], 0, xs[i] + 1, ys[i] + 1, 1};
-        g.context->CopySubresourceRegion(texels.staging.Get(), 0, i, 0, 0, image, 0, &box);
-    }
-    texels.pending = true;
-    texels.chain = chainIdx;
-    texels.index = index;
-    texels.active = active;
-    texels.followed = g.thread != 0;
-    texels.at = texels.releases;
-    ++texels.said;
-}
-
-}  // namespace
-
 void corner_releasing(XrSwapchain chain) {
     if (!g.context || g.lifecyclePending.load(std::memory_order_acquire))
         return;
@@ -480,7 +374,6 @@ void corner_releasing(XrSwapchain chain) {
             }
         }
     }
-    release_texels(image, chainIdx, released, active);
     if (!active)
         return;  // a frame without its eyes in the corner: the image as the game drew it
     if (blitAs == 2) {  // drawn at full size although the frame counts as cornered: scaling its top-left up would
