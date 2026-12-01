@@ -195,9 +195,9 @@ What Sim-QVFR does about it (and what your players see):
   under the PolyForm Noncommercial License. Players see the link (**View
   source**) before they add it and on your game's card. The repository holds everything needed to build the DLL you
   ship: keep that promise, players and reviewers rely on it.
-- **Public files hold how the game draws, never its code** (AGENTS.md section 2): exe hashes, shader checksums, pass
-  patterns, OpenXR sizes, and byte patterns (signatures) a code-patching mod finds its places by. No addresses,
-  offsets or anything about an anti-cheat.
+- **Public files hold how the game draws** (AGENTS.md section 2): exe hashes, shader checksums, pass patterns,
+  OpenXR sizes. A mod flagged `patchesGameCode` may also hold how it patches the game: byte patterns (signatures),
+  addresses and memory offsets. Never anything about an anti-cheat.
 - **Publish the zip** as a release of your repository. Players drop it on the launcher, then approve it.
 - Optional: put a `SHA256.txt` in the zip (`<sha256>  <file>` per line, for every other file), so a damaged download
   is refused. `sqvfr_add_mod` doesn't make one yet. To add one, build, then make the zip yourself in PowerShell from
@@ -278,10 +278,12 @@ can try it with the demo's own zip.
 - **Not checked yet:** whether your certificate was revoked (the game's process doesn't go online to ask), and that
   the approvals in `sim-qvfr.ini` were made in the launcher (a program running as the player can write that file).
 - Sim-QVFR's own signature never covers your mod: logs and reports label it "third-party".
-- **A mod that patches game code says so**: `"patchesGameCode": true` in `mod.json` (AGENTS.md section 2). Players
+- **A mod that patches game code or memory says so**: `"patchesGameCode": true` in `mod.json` (AGENTS.md section 2).
+  Patching (hooks on the game's functions, writes to its memory, offsets into its data) is your choice; the flag is
+  required for it in every game. Players
   see a **Patches game code** pill and confirm it when they approve the mod; it **never** runs while a game's
   anti-cheat is active, signed or not, and can't be allowed online; it is never listed as verified. Leaving the flag
-  out of a mod that does patch the game's code misleads players: don't.
+  out of a mod that does patch the game's code or memory misleads players: don't.
 - **Players' reports go to you.** On the game your mod adds, Get help > Report an issue… opens a new issue in your
   repository (mod.json `"issues"`: `repo`, default your source's; `template`, your form; `fields`, your form's ids for
   ours), its fields filled in, and saves the logs as a zip for the player to drag in. Copy

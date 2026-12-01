@@ -63,9 +63,10 @@ The core owns everything that isn't game-specific. A mod supplies only what only
    hooks for the whole process), `multi_view_shaders_*` (every vertex shader gets a twin that draws the focus view in
    the same pass) and `nvapi_*` (NVIDIA multi-view). With multi-view, each eye's pass also draws its focus view, so the
    game's CPU cost stays the same. On D3D12 you hook the API yourself (below).
-3. **The game's own code.** Allowed, as a last resort: patching or hooking the game's functions, or writing to its
-   memory or exe, with code of your own (the core's own patching services, `extension("sqvfr.game_code", 1)`, stay
-   Sim-QVFR's mods' alone: a community mod asking gets null, and the game's log says so). It costs you the tier below.
+3. **The game's own code and memory.** Your choice: patching or hooking the game's functions, reading or writing its
+   memory by offsets, or changing its exe, with code of your own. It only has to be flagged (`patchesGameCode`,
+   below), and it costs you that tier. The core's own patching services, `extension("sqvfr.game_code", 1)`, stay
+   Sim-QVFR's mods' alone: a community mod asking gets null, and the game's log says so.
 
 **Your own API hooks are fine.** A mod may hook the D3D11, D3D12 and DXGI interfaces itself (vtable hooks or detours
 on the API, with a hooking library linked into your DLL) without `patchesGameCode`, as long as it never changes the
@@ -82,9 +83,10 @@ game's own code or memory. To live beside the core's D3D11 hooks:
   `host->d3d11_hooks_bypass(1)` and `(0)`, so the core doesn't take them for the game's. Calls you make inside an
   observer go straight through already.
 
-**If your mod patches the game's code or memory**, it says so in `mod.json`: `"patchesGameCode": true`. That is
-required for any game with an anti-cheat (EasyAntiCheat, BattlEye or any other; list its processes in the game's
-`antiCheat` too, section 7), and the honest thing for every game. That tier costs:
+**If your mod patches the game's code or memory** (hooks its functions, writes to its memory or exe, or reads or
+writes its data by offsets), it says so in `mod.json`: `"patchesGameCode": true`. That is required for every such
+mod, in every game. For a game with an anti-cheat (EasyAntiCheat, BattlEye or any other) also list its processes in
+the game's `antiCheat` (section 7). That tier costs:
 
 - the launcher shows a **Patches game code** pill in the Mods list and in Details, and the player must confirm a
   warning when approving the mod (the button reads *I Understand, Approve*);
@@ -106,19 +108,20 @@ required for any game with an anti-cheat (EasyAntiCheat, BattlEye or any other; 
 
 - inject into other processes, or load code from outside your mod's folder;
 - disable, bypass or hide from an anti-cheat;
-- patch a game that has an anti-cheat without `"patchesGameCode": true` and its `antiCheat` names;
-- put the game's code or data addresses (RVAs) or offsets into its memory, or anything about its anti-cheat, in
-  public files (the repository, logs, issues). Byte patterns that find code are fine.
+- patch the game's code or memory without `"patchesGameCode": true` (and, in a game with an anti-cheat, its
+  `antiCheat` names);
+- put anything about an anti-cheat (how it works, how to get past it) in public files (the repository, logs, issues).
 
-**What may be in your (public) repository:** how the game *draws*, and patterns rather than addresses. It keeps mods
-reviewable (section 8):
+**What may be in your (public) repository:** how the game draws, and, for a mod flagged `patchesGameCode`, how it
+patches the game. It keeps mods reviewable (section 8):
 
 - the game exe's hash (to tell builds apart);
 - shader bytecode checksums (the DXBC hash RenderDoc shows);
 - draw and pass patterns: bound targets, formats, sizes, sample counts;
 - constant-buffer variable names, read through shader reflection;
 - the OpenXR sizes and fields of view the layer hands the game;
-- byte patterns (signatures) a code-patching mod finds its places by.
+- for a `patchesGameCode` mod: byte patterns (signatures), addresses (RVAs) and struct offsets in the game's memory.
+  Byte patterns are the better choice where you can: an RVA breaks on every game update, a pattern often doesn't.
 
 **Recognise by bindings, with checksums only as a fast path.** A game update recompiles shaders; a mod that also
 knows a pass by what it binds keeps working. Take values (cameras, eye index, render scale) from what the layer sees

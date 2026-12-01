@@ -29,7 +29,7 @@
       }
     },
     "patchesGameCode": {
-      "description": "true when the mod changes the game's own code or memory (writes to it, hooks its functions). Hooking the graphics API (D3D11, D3D12, DXGI) isn't patching game code. Required for a game with an anti-cheat, and honest for any game; not a permission: the launcher shows a Patches game code pill and asks the player to confirm it on approval, the core never loads the mod while a game's anti-cheat runs (no Allow online), and it is never curated. Default false.",
+      "description": "true when the mod patches the game's own code or memory (hooks its functions, writes to its memory or exe, reads or writes its data by offsets). Hooking the graphics API (D3D11, D3D12, DXGI) isn't patching game code. Patching is the mod author's choice; this flag is required for it in every game. Not a permission: the launcher shows a Patches game code pill and asks the player to confirm it on approval, the core never loads the mod while a game's anti-cheat runs (no Allow online), and it is never curated. Default false.",
       "type": "boolean"
     },
     "abi": {
