@@ -282,6 +282,10 @@ struct Framegen {
     // frame's projection space; and how far the head turned and moved from frame N's, summed for the stats line.
     // The game's own frame starts (its xrBeginFrame, ns): frame N's and N-1's (the push's fraction, gameFraction).
     int64_t beginNs = 0, previousBeginNs = 0;
+    // Automatic 2x: its decision, and what it's fed: when the game's xrWaitFrame last returned to it, its last xrEndFrame,
+    // the runtime's refresh period.
+    FramegenAutomatic automatic;
+    int64_t gameWaitReturnNs = 0, lastRealEndNs = 0, runtimePeriodNs = 0, autoLogNs = 0;
     double realAfterWakeMs = 0;  // frame N's xrEndFrame back after its slot's wake-up (SlotRecord::realAfterWakeMs)
     // Late-frame covers since the stats line: how many, their fractions, and whether the next real frame then came in
     // the slot right after (on time again) or later.
@@ -379,10 +383,12 @@ void layer_chains(const XrCompositionLayerBaseHeader* layer, std::vector<XrSwapc
     }
 }
 
-// Automatic 2x's seam: whether the game holds the full rate now, so no frame is generated. Fixed 2x (and Automatic
-// until it is built): never. Automatic will decide here from the pacing's own counts (the game's frame interval
-// against the display period, with hysteresis), framegen_block then idling the pacing (FramegenBlock::AutomaticIdle).
-bool framegen_automatic_idle() { return false; }
+// Automatic 2x: whether the game holds the full rate now, so no frame is generated (FramegenAutomatic's decision, made
+// once a real frame in framegen_real_ended); framegen_block then idles the pacing (FramegenBlock::AutomaticIdle). Fixed
+// 2x: never. The game's thread only.
+bool framegen_automatic_idle() {
+    return warpSettings.automatic && fg.automatic.mode() == FramegenAutomatic::Mode::Full;
+}
 
 // A composed eye of this frame with this frame's vectors: its extrapolation's inputs (Source::warp). Else copied.
 void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptFrame::Source& s) {
@@ -1620,6 +1626,31 @@ void framegen_real_ended(XrResult result, XrTime displayTime, bool kept) {
     frame_gpu_mark(false);
     if (XR_SUCCEEDED(result))
         fg.osdReal.fetch_add(1, std::memory_order_relaxed);
+    {  // Automatic 2x: this real frame's interval, work and GPU time
+        const int64_t now = fg_qpc_ns();
+        if (warpSettings.automatic && XR_SUCCEEDED(result) && fg.lastRealEndNs > 0) {
+            const int64_t work = fg.gameWaitReturnNs > 0 && now > fg.gameWaitReturnNs ? now - fg.gameWaitReturnNs : 0;
+            const int64_t gpu = static_cast<int64_t>(fg.frameGpu.lastMs * 1e6);
+            const FramegenAutomatic::Switch s =
+                fg.automatic.frame(now, fg.runtimePeriodNs, now - fg.lastRealEndNs, work, gpu);
+            if (s.happened)
+                logf("framegen: Automatic: %s (%s: the game's need %.2f ms at the 90th percentile, a refresh %.2f ms, the "
+                     "full rate's target %d%%; refreshes missed at the full rate %.1f%%)",
+                     s.to == FramegenAutomatic::Mode::Full ? "the full rate, nothing generated" : "2x",
+                     s.why, s.needP90Ms, s.periodMs, warpSettings.autoTargetPercent, 100.0 * s.missShare);
+        }
+        if (XR_SUCCEEDED(result))
+            fg.lastRealEndNs = now;
+        if (warpSettings.automatic && now - fg.autoLogNs >= 15'000'000'000) {  // its line every 15 s, in either state
+            if (fg.autoLogNs > 0) {
+                const FramegenAutomatic::Time at = fg.automatic.take_time();
+                logf("framegen: Automatic: %.1f s at 2x, %.1f s at the full rate, %d switches over the last %.0f s; now %s",
+                     at.twoXSeconds, at.fullSeconds, at.switches, static_cast<double>(now - fg.autoLogNs) / 1e9,
+                     fg.automatic.mode() == FramegenAutomatic::Mode::Full ? "the full rate" : "2x");
+            }
+            fg.autoLogNs = now;
+        }
+    }
     if (const int64_t lead = fg.pacer.lead(); lead > 0 && XR_SUCCEEDED(result))
         fg.realAfterWakeMs = static_cast<double>(lead - (displayTime - fg_qpc_ns())) / 1e6;
     if (XR_SUCCEEDED(result) && fg.coverAt > 0) {  // the real frame after a cover: in the slot right after it, or later
@@ -1635,6 +1666,20 @@ void framegen_real_ended(XrResult result, XrTime displayTime, bool kept) {
         fg.realTime = displayTime;
     }
     fg.pacer.real_ended(result, displayTime, kept);
+}
+
+void framegen_game_waited(int64_t predictedDisplayPeriod) {
+    if (!experiment.framegen)
+        return;
+    fg.gameWaitReturnNs = fg_qpc_ns();
+    if (predictedDisplayPeriod > 0)
+        fg.runtimePeriodNs = predictedDisplayPeriod;
+}
+
+int framegen_osd_mode() {
+    if (!experiment.framegen || !warpSettings.automatic)
+        return 0;
+    return fg.automatic.mode() == FramegenAutomatic::Mode::Full ? 2 : 1;
 }
 
 bool framegen_dump() {
@@ -1793,7 +1838,7 @@ void framegen_began(XrSession session) {
     if (!experiment.framegen)
         return;
     std::lock_guard guard(fg.mutex);
-    if (fg.armed)
+    if (fg.armed || framegen_automatic_idle())  // (Automatic at the full rate: the real frame's GPU time, its need)
         frame_gpu_mark(true);
     fg.previousBeginNs = fg.beginNs;  // the game's frame starts: its simulation's step (gameFraction)
     fg.beginNs = fg_qpc_ns();
@@ -1880,10 +1925,16 @@ void framegen_configure(const wchar_t* ini) {
     w.capture = GetPrivateProfileIntW(L"experiment", L"framegen_capture", 0, ini) != 0;
     // framegen_cover=0: a refresh-late real frame's next slot left to the game (before framegen14).
     w.cover = GetPrivateProfileIntW(L"experiment", L"framegen_cover", 1, ini) != 0;
-    // Automatic 2x is to come (2x only while the game can't hold the full rate): framegen_automatic=1 is Fixed for now.
+    // framegen_automatic=1: Automatic 2x (FramegenAutomatic); 0 Fixed 2x.
     w.automatic = GetPrivateProfileIntW(L"experiment", L"framegen_automatic", 0, ini) != 0;
+    w.autoTargetPercent =
+        std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_auto_target_percent", 75, ini)), 30, 100);
+    w.autoCycleSeconds =
+        std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_auto_cycle_s", 0, ini)), 0, 600);
     std::lock_guard guard(fg.mutex);
     warpSettings = w;
+    fg.automatic.targetShare = w.autoTargetPercent / 100.0;
+    fg.automatic.cycleNs = static_cast<int64_t>(w.autoCycleSeconds) * 1'000'000'000;
     fg.pacer.cover = w.cover && w.mode == FramegenMode::Extrapolate;
     logf("experiment: framegen %s 2x, %s (motion limit %d%% of the view's width, suppression %d, debug %d, the head's "
          "motion to the slot %s, the push's fraction %s, late-frame cover %s)%s",
@@ -1894,7 +1945,9 @@ void framegen_configure(const wchar_t* ini) {
          w.head ? "drawn by the warp, the slot's predicted pose submitted" : "left to the runtime (frame N's pose)",
          w.gameFraction ? "from the game's frame starts (0.35-0.65)" : "from the display times (0.2-1)",
          w.cover ? "on" : "off",
-         w.automatic ? " (Automatic isn't built yet: Fixed until it is)" : "");
+         w.automatic ? (w.autoCycleSeconds ? " (Automatic: a test cycle, the two states in turn)" : " (Automatic: the full rate "
+                                                                                                    "while the game holds it)")
+                     : "");
 }
 
 }  // namespace simqvfr::layer

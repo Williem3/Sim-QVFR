@@ -57,7 +57,7 @@ enum class FramegenBlock {
     VectorXr,         // VectorXR's frame generation: its layer loaded, or xrEndFrame outnumbering xrBeginFrame
     Chained,          // the game chains structures into xrWaitFrame
     OtherThread,      // the game waits on another thread than it ends frames on (the copy needs its D3D11 context)
-    AutomaticIdle,    // Automatic 2x: the game holds the full rate, so no frame is generated (to come; Fixed never)
+    AutomaticIdle,    // Automatic 2x: the game holds the full rate, so no frame is generated (FramegenAutomatic)
     Failed,           // the generated frames failed at the runtime: off for the session
 };
 
@@ -118,11 +118,124 @@ inline const char* framegen_log_line(FramegenBlock b) {
     case FramegenBlock::VectorXr: return "framegen: off (VectorXR frame generation)";
     case FramegenBlock::Chained: return "framegen: off (the game chains structures into xrWaitFrame)";
     case FramegenBlock::OtherThread: return "framegen: off (the game waits for frames on another thread than it ends them)";
-    case FramegenBlock::AutomaticIdle: return "framegen: idle (Automatic: the game holds the full rate)";
+    case FramegenBlock::AutomaticIdle: return "framegen: Automatic at the full rate (the game holds the refresh; nothing generated)";
     case FramegenBlock::Failed: return "framegen: off for this session (the generated frames failed at the runtime)";
     }
     return "framegen: off";
 }
+
+// Automatic 2x ([experiment] framegen_automatic=1): the game at the full refresh with nothing generated while it holds
+// it, 2x only while it can't, back to the full rate when it could again. Fed once a real frame (the game's xrEndFrame)
+// with the refresh period, the frame's interval (xrEndFrame to xrEndFrame), its work (its xrWaitFrame's return to its
+// xrEndFrame: measurable at 2x too, where the pacing holds it) and its GPU time (the real frame's, as last read back).
+// - At the full rate: a refresh missed is an interval past 1.5 periods. kAutoMissRun of the last kAutoMissWindowShort
+//   frames missed, or kAutoMissShare of the last kAutoFullWindow: 2x at once (no hold: a missed refresh is visible).
+// - At 2x: the game's need per frame (the larger of its work and its GPU time) over the last kAutoTwoXWindow frames, its
+//   90th percentile under targetShare of a period (75%: room for the layer's own work and the jitter), and at least
+//   kAutoHoldNs since the last switch and the backoff since the last fall back: the full rate.
+// - Backoff: a full-rate stretch shorter than kAutoShortFullNs that fell back doubles the wait before the next try
+//   (kAutoBackoffNs to kAutoBackoffMaxNs); a long one resets it. No flapping on a borderline scene.
+// - Loading and menus: an interval past kAutoStallPeriods periods (the game far slower than either rate: a load, a
+//   menu at 10 fps) isn't counted, and nothing switches on it: the state stays as it was.
+// - cycleNs (a test, [experiment] framegen_auto_cycle_s): the two states in turn every cycleNs, whatever the numbers.
+class FramegenAutomatic {
+public:
+    enum class Mode { TwoX, Full };
+    static constexpr int kAutoFullWindow = 72, kAutoTwoXWindow = 108, kAutoMissWindowShort = 10, kAutoMissRun = 3;
+    static constexpr double kAutoMissShare = 0.05, kAutoStallPeriods = 4.0;
+    static constexpr int64_t kAutoHoldNs = 5'000'000'000, kAutoShortFullNs = 30'000'000'000;
+    static constexpr int64_t kAutoBackoffNs = 10'000'000'000, kAutoBackoffMaxNs = 60'000'000'000;
+    struct Switch {
+        bool happened = false;
+        Mode to = Mode::TwoX;
+        const char* why = "";
+        double needP90Ms = 0, periodMs = 0, missShare = 0;  // the numbers it went on
+    };
+    double targetShare = 0.75;
+    int64_t cycleNs = 0;
+
+    Mode mode() const { return mode_; }
+    // Seconds in each mode and switches since the last take.
+    struct Time {
+        double twoXSeconds = 0, fullSeconds = 0;
+        int switches = 0;
+    };
+    Time take_time() {
+        const Time t = time_;
+        time_ = {};
+        return t;
+    }
+
+    Switch frame(int64_t nowNs, int64_t periodNs, int64_t intervalNs, int64_t workNs, int64_t gpuNs) {
+        Switch s;
+        if (lastNs_ > 0 && nowNs > lastNs_)
+            (mode_ == Mode::TwoX ? time_.twoXSeconds : time_.fullSeconds) += static_cast<double>(nowNs - lastNs_) / 1e9;
+        lastNs_ = nowNs;
+        if (sinceNs_ == 0)
+            sinceNs_ = nowNs;
+        if (periodNs <= 0)
+            return s;
+        s.periodMs = static_cast<double>(periodNs) / 1e6;
+        if (cycleNs > 0) {  // the test: the states in turn
+            if (nowNs - sinceNs_ >= cycleNs)
+                switch_to(mode_ == Mode::TwoX ? Mode::Full : Mode::TwoX, nowNs, "the test cycle", s);
+            return s;
+        }
+        if (intervalNs > static_cast<int64_t>(kAutoStallPeriods * static_cast<double>(periodNs)))
+            return s;  // a load or a menu: not counted
+        if (mode_ == Mode::Full) {
+            const bool missed = intervalNs > periodNs + periodNs / 2;
+            misses_[missCount_ % kAutoFullWindow] = missed;
+            ++missCount_;
+            const int n = static_cast<int>(std::min<uint64_t>(missCount_, kAutoFullWindow));
+            int recent = 0, all = 0;
+            for (int i = 0; i < n; ++i) {
+                const bool m = misses_[(missCount_ - 1 - i) % kAutoFullWindow];
+                all += m ? 1 : 0;
+                recent += m && i < kAutoMissWindowShort ? 1 : 0;
+            }
+            s.missShare = n ? static_cast<double>(all) / n : 0;
+            if (recent >= kAutoMissRun || (n >= kAutoFullWindow && s.missShare >= kAutoMissShare)) {
+                // A short full-rate stretch: wait longer before the next try.
+                backoffNs_ = nowNs - sinceNs_ < kAutoShortFullNs
+                                 ? std::min(backoffNs_ > 0 ? backoffNs_ * 2 : kAutoBackoffNs, kAutoBackoffMaxNs)
+                                 : kAutoBackoffNs;
+                switch_to(Mode::TwoX, nowNs, recent >= kAutoMissRun ? "refreshes missed in a row" : "refreshes missed", s);
+            }
+            return s;
+        }
+        needs_[needCount_ % kAutoTwoXWindow] = std::max(workNs, gpuNs);
+        ++needCount_;
+        if (needCount_ < static_cast<uint64_t>(kAutoTwoXWindow))
+            return s;
+        std::array<int64_t, kAutoTwoXWindow> v = needs_;
+        std::nth_element(v.begin(), v.begin() + kAutoTwoXWindow * 9 / 10, v.end());
+        const int64_t p90 = v[kAutoTwoXWindow * 9 / 10];
+        s.needP90Ms = static_cast<double>(p90) / 1e6;
+        if (p90 < static_cast<int64_t>(targetShare * static_cast<double>(periodNs)) && nowNs - sinceNs_ >= kAutoHoldNs &&
+            nowNs - sinceNs_ >= backoffNs_)
+            switch_to(Mode::Full, nowNs, "the game's work fits a refresh", s);
+        return s;
+    }
+
+private:
+    void switch_to(Mode to, int64_t nowNs, const char* why, Switch& s) {
+        mode_ = to;
+        sinceNs_ = nowNs;
+        needCount_ = missCount_ = 0;
+        ++time_.switches;
+        s.happened = true;
+        s.to = to;
+        s.why = why;
+    }
+    Mode mode_ = Mode::TwoX;  // from 2x: the safe side until the game shows it holds the full rate
+    int64_t lastNs_ = 0, sinceNs_ = 0, backoffNs_ = 0;  // no backoff until a full-rate try fell back
+    std::array<int64_t, kAutoTwoXWindow> needs_{};
+    uint64_t needCount_ = 0;
+    std::array<bool, kAutoFullWindow> misses_{};
+    uint64_t missCount_ = 0;
+    Time time_;
+};
 
 class FramegenPacer {
 public:

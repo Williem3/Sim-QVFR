@@ -512,7 +512,10 @@ OsdInput osd_input(int64_t now) {
         // Sim-QVFR's own frame generation (layer/framegen.h): the game at half the refresh on purpose, every slot between
         // filled. Judged against two refreshes, the frame rate as the real frames and all the frames shown (measured).
         double realFps = 0, totalFps = 0, slotGpuMs = -1, refreshMs = 0;
-        if (framegen_osd(realFps, totalFps, slotGpuMs, refreshMs)) {
+        const int autoMode = framegen_osd_mode();
+        in.fgAuto = autoMode != 0;
+        in.fgAutoFull = autoMode == 2;  // Automatic at the full rate: the overlay as without frame generation, its row says so
+        if (autoMode != 2 && framegen_osd(realFps, totalFps, slotGpuMs, refreshMs)) {
             in.fg = OsdFg::On;
             in.fgOwn = true;
             in.fgMultiplier = 2;

@@ -57,9 +57,12 @@ struct FramegenWarpSettings {
     // that changed the image most when the frame capture hotkey is pressed. (framegen15's eighth plus the focus box's
     // middle took 1.5 GB at 5192x4168 eyes: over the VRAM budget.)
     bool capture = false;
-    // Automatic 2x (to come): frame generation only while the game can't hold the full rate. The pacing asks
-    // `automatic` through framegen_wanted_now; Fixed is always on.
+    // Automatic 2x (framegen_automatic=1): frame generation only while the game can't hold the full rate
+    // (FramegenAutomatic); Fixed 2x always on. Its target (framegen_auto_target_percent, 75: the game's need under that
+    // share of a refresh for the full rate) and a test cycle (framegen_auto_cycle_s: the states in turn).
     bool automatic = false;
+    int autoTargetPercent = 75;
+    int autoCycleSeconds = 0;
 };
 
 inline constexpr float kWarpFraction = 0.5f;  // half a game frame: the generated frame between N and N+1

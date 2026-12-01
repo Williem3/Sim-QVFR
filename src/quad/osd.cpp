@@ -402,7 +402,7 @@ std::vector<OsdRow> osd_rows(const OsdInput& in, const OsdSummary& s) {
         }
         rows.push_back(r);
     }
-    if (in.fg == OsdFg::Off && in.carLightGpuMs >= 0 && in.carLightCpuMs >= 0) {
+    if (in.fg == OsdFg::Off && !in.fgAutoFull && in.carLightGpuMs >= 0 && in.carLightCpuMs >= 0) {
         // Game Lighting Enhancement's cost in frame generation's cell (a game with it has none: LMU).
         OsdRow r{lang::tr(L"Game lighting GPU · CPU")};
         r.value = format(L"%.2f · %.2f ms", in.carLightGpuMs, in.carLightCpuMs);
@@ -410,8 +410,12 @@ std::vector<OsdRow> osd_rows(const OsdInput& in, const OsdSummary& s) {
     } else {
         OsdRow r{lang::tr(L"Frame generation")};
         r.pill = true;
-        if (in.fg == OsdFg::On) {
-            r.value = lang::tr(L"On") + format(L" · %.0fx", static_cast<double>(std::max(1, in.fgMultiplier)));
+        if (in.fgAutoFull) {  // Automatic, the game holding the refresh
+            r.value = std::wstring(lang::tr(L"Auto")) + L" · " + lang::tr(L"full rate");
+            r.tone = OsdTone::Good;
+        } else if (in.fg == OsdFg::On) {
+            r.value = (in.fgAuto ? lang::tr(L"Auto") : lang::tr(L"On")) +
+                      format(L" · %.0fx", static_cast<double>(std::max(1, in.fgMultiplier)));
             if (in.fgOutputFps > 0)
                 r.value += format(L" · %.0f fps", in.fgOutputFps);
             r.tone = OsdTone::Good;

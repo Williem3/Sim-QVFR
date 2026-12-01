@@ -202,6 +202,10 @@ bool framegen_osd(double& realFps, double& totalFps, double& slotGpuMs, double& 
 // The frame capture hotkey with frame generation on: the last ~2 s of slots between (times, fraction, head, what each
 // eye had) into the log. False: frame generation off.
 bool framegen_dump();
+// The game's xrWaitFrame returned to it (any path; frame generation's Automatic 2x measures its work from here).
+void framegen_game_waited(int64_t predictedDisplayPeriod);
+// The overlay: 0 Fixed 2x (or off), 1 Automatic at 2x, 2 Automatic at the full rate.
+int framegen_osd_mode();
 bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj,
                      std::vector<XrCompositionLayerProjectionView>& copy,
                      XrCompositionLayerProjectionView (*focus)[2] = nullptr, bool* layered = nullptr,

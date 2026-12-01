@@ -511,6 +511,78 @@ int SIM_QVFR_TEST_MAIN() {
         check(compiles(simqvfr::kFramegenVectorsShader, sizeof(simqvfr::kFramegenVectorsShader) - 1, "ps", "ps_5_0"),
               "frame generation's vectors' shader compiles");
     }
+    {  // Automatic 2x on synthetic timings (72 Hz: a refresh 13.9 ms). The game's frames come every two refreshes at 2x
+       // and, at the full rate, every `full` (a refresh when it holds it).
+        constexpr int64_t P = 13'888'889;
+        const auto drive = [](FramegenAutomatic& a, int64_t& now, int frames, int64_t full, int64_t work, int64_t gpu,
+                              int& switches) {
+            for (int i = 0; i < frames; ++i) {
+                const int64_t interval = a.mode() == FramegenAutomatic::Mode::TwoX ? 2 * P : full;
+                now += interval;
+                switches += a.frame(now, P, interval, work, gpu).happened ? 1 : 0;
+            }
+        };
+        {  // A light game (work 6 ms, GPU 7 ms): the full rate after the hold, and it stays there holding the refresh.
+            FramegenAutomatic a;
+            int64_t now = 0;
+            int sw = 0;
+            drive(a, now, 72 * 30, P, 6'000'000, 7'000'000, sw);
+            check(a.mode() == FramegenAutomatic::Mode::Full && sw == 1,
+                  "Automatic: a light game goes to the full rate and stays there while it holds it");
+        }
+        {  // A heavy game (work 12 ms of a 13.9 ms refresh, over the 75% target): stays at 2x.
+            FramegenAutomatic a;
+            int64_t now = 0;
+            int sw = 0;
+            drive(a, now, 72 * 60, P, 12'000'000, 9'000'000, sw);
+            check(a.mode() == FramegenAutomatic::Mode::TwoX && sw == 0, "Automatic: a heavy game stays at 2x");
+        }
+        {  // At the full rate: a single missed refresh doesn't switch; three in a row: 2x at once.
+            FramegenAutomatic a;
+            int64_t now = 0;
+            int sw = 0;
+            drive(a, now, 72 * 10, P, 6'000'000, 6'000'000, sw);
+            const bool full = a.mode() == FramegenAutomatic::Mode::Full;
+            drive(a, now, 1, 2 * P, 6'000'000, 6'000'000, sw);  // a spike
+            drive(a, now, 20, P, 6'000'000, 6'000'000, sw);
+            check(full && a.mode() == FramegenAutomatic::Mode::Full && sw == 1,
+                  "Automatic: a single missed refresh doesn't switch");
+            drive(a, now, 3, 2 * P, 6'000'000, 6'000'000, sw);
+            check(a.mode() == FramegenAutomatic::Mode::TwoX && sw == 2, "Automatic: missed refreshes in a row: 2x at once");
+        }
+        {  // Borderline: light enough at 2x, but missing refreshes at the full rate. The backoff spaces the tries out.
+            FramegenAutomatic a;
+            int64_t now = 0;
+            int sw = 0;
+            drive(a, now, 72 * 120, 2 * P, 8'000'000, 8'000'000, sw);  // ~4 minutes (frames at 2x come two refreshes apart)
+            std::printf("     Automatic borderline: %d switches in %.0f s\n", sw, static_cast<double>(now) / 1e9);
+            check(sw >= 2 && sw <= 14, "Automatic: a borderline scene backs off (a try a minute at most, not flapping)");
+        }
+        {  // A loading screen (frames 7 refreshes apart): not counted, the state stays as it was.
+            FramegenAutomatic a;
+            int64_t now = 0;
+            int sw = 0;
+            drive(a, now, 72 * 10, P, 6'000'000, 6'000'000, sw);
+            const auto was = a.mode();
+            for (int i = 0; i < 200; ++i) {
+                now += 7 * P;
+                sw += a.frame(now, P, 7 * P, 90'000'000, 9'000'000).happened ? 1 : 0;
+            }
+            check(was == FramegenAutomatic::Mode::Full && a.mode() == was && sw == 1,
+                  "Automatic: a loading screen switches nothing");
+        }
+        {  // The test cycle: the states in turn every 10 s, whatever the numbers.
+            FramegenAutomatic a;
+            a.cycleNs = 10'000'000'000;
+            int64_t now = 0;
+            int sw = 0;
+            for (int i = 0; i < 72 * 35; ++i) {
+                now += P;
+                sw += a.frame(now, P, P, 12'000'000, 12'000'000).happened ? 1 : 0;
+            }
+            check(sw == 3, "Automatic: the test cycle switches every 10 s");
+        }
+    }
     {  // The glitch capture's slots: 4 s for 2990x2401 eyes; fewer for 5192x4168 (the 200 MB budget); never under 8.
         check(warp_snap_slots(2990, 2401) == 144, "the glitch capture: 144 slots at 2990x2401 eyes");
         const unsigned big = warp_snap_slots(5192, 4168);

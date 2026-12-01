@@ -94,6 +94,8 @@ struct OsdInput {
     double fgOutputFps = 0;        // frames shown per second with generated ones (0: unknown)
     double fgMs = -1;              // frame generation's GPU time per generated frame, -1: unknown
     bool fgOwn = false;            // Sim-QVFR's own frame generation (not Cheeky's)
+    bool fgAuto = false;           // its Automatic 2x
+    bool fgAutoFull = false;       // Automatic at the full rate (nothing generated, the game holds the refresh)
     double fgRealFps = 0;          // with it: the game's real frames the runtime took per second (0: unknown)
     std::wstring fgState;          // Cheeky's own words while not generating ("Waiting for guides")
     OsdGaze gaze = OsdGaze::Off;
