@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <initializer_list>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -20,9 +21,10 @@ namespace {
 
 constexpr XrDuration kGazeHoldNs = 500'000'000;  // keep the last gaze this long, then recentre
 
-// A frozen gaze (quad/gaze_filter.h) is held: the box keeps the last live gaze for [quad] gaze_freeze_hold_ms of
-// continuous freeze (the last live sample is the freeze's start), then counts as lost and glides back.
-XrDuration frozen_hold_ns() { return static_cast<XrDuration>(experiment.gazeFreezeHoldMs.load()) * 1'000'000; }
+// A frozen gaze (quad/gaze_filter.h) is held for as long as it lasts (the Pimax sends no new value while the eye holds
+// still); a stuck one (frozen through a head turn) is lost at once and glides back.
+constexpr XrDuration kFrozenHoldNs = std::numeric_limits<XrDuration>::max();
+XrDuration held_for(bool frozen, bool stuck) { return stuck ? 0 : frozen ? kFrozenHoldNs : kGazeHoldNs; }
 
 GazeNowInfo lastGazeNow;  // render thread (gaze_now)
 
@@ -34,13 +36,13 @@ XrSpace threadView = XR_NULL_HANDLE, directView = XR_NULL_HANDLE;
 // the log. Each decision is logged (kFilterLogLines in all, then counted) and goes to the gaze trace's E rows.
 struct FilterState {
     GazeFilter filter;
-    bool frozen = false, lostNoted = false;
-    double frozenSinceMs = 0, frozenFoundMs = 0;
+    bool frozen = false, stuck = false;
+    double frozenSinceMs = 0;
 };
 FilterState threadFilter, directFilter;
 constexpr int kFilterLogLines = 60;
 std::atomic<int> filterLogLines{0};
-std::atomic<uint64_t> freezes{0}, freezesLost{0}, candidates{0}, confirmed{0}, confirmedMoves{0}, dropped{0},
+std::atomic<uint64_t> freezes{0}, freezesStuck{0}, candidates{0}, confirmed{0}, confirmedMoves{0}, dropped{0},
     replaced{0};
 std::atomic<double> frozenMs{0}, longestFreezeMs{0};
 
@@ -52,6 +54,7 @@ GazeFilterSettings filter_settings() {
     GazeFilterSettings s;
     s.freezeMs = experiment.gazeFreezeMs;
     s.freezeTolDeg = experiment.gazeFreezeTolDeg;
+    s.freezeHeadDeg = experiment.gazeFreezeHeadDeg;
     s.jumpDeg = experiment.gazeJumpDeg;
     s.confirmMs = experiment.gazeConfirmMs;
     return s;
@@ -80,52 +83,55 @@ void filter_note(const char* what, const char* line) {
 }
 
 // A tracked sample through the filter: eye-in-head when the VIEW lookup gave it, else as located in the game's space
-// (a freeze shows there too while the head is still). Logs and traces each decision: a freeze found, held past
-// gaze_freeze_hold_ms (lost) and ended; a jump's candidate, confirmed (by time or as a movement), dropped, replaced.
+// (a freeze shows there too while the head is still; never found stuck then). Logs and traces each decision: a freeze
+// found, stuck (through a head turn: lost) and ended; a jump's candidate, confirmed (by time or as a movement),
+// dropped, replaced.
 GazeFilter::Verdict filter_sample(FilterState& f, bool haveHead, const XrVector3f& head, const XrVector3f& located) {
     const XrVector3f& d = haveHead ? head : located;
     const float dir[3] = {d.x, d.y, d.z};
+    const float world[3] = {located.x, located.y, located.z};
     const double now = steady_ms();
-    const GazeFilter::Verdict v = f.filter.feed(dir, now, filter_settings());
+    const GazeFilter::Verdict v = f.filter.feed(dir, now, filter_settings(), haveHead ? &world : nullptr);
     const double yaw = std::atan2(d.x, -d.z) * 57.29577951308232;
     const double pitch = std::atan2(d.y, std::sqrt(d.x * d.x + d.z * d.z)) * 57.29577951308232;
     char line[240];
-    const bool frozenNow = v == GazeFilter::Verdict::Frozen || (f.frozen && v == GazeFilter::Verdict::Unconfirmed &&
-                                                                 f.filter.pending());
-    if (v == GazeFilter::Verdict::Frozen && !f.frozen) {
+    const bool frozenNow = v == GazeFilter::Verdict::Frozen || v == GazeFilter::Verdict::Stuck ||
+                           (f.frozen && v == GazeFilter::Verdict::Unconfirmed && f.filter.pending());
+    if ((v == GazeFilter::Verdict::Frozen || v == GazeFilter::Verdict::Stuck) && !f.frozen) {
         f.frozen = true;
-        f.lostNoted = false;
-        f.frozenFoundMs = now;
+        f.stuck = false;
         f.frozenSinceMs = now - experiment.gazeFreezeMs;  // the value stopped changing then
         ++freezes;
         std::snprintf(line, sizeof(line), "the tracker's gaze froze at %.1f right %.1f up%s (within %.2f deg for %d ms, "
-                      "still flagged tracked): the box holds the last live gaze", yaw, pitch,
+                      "still flagged tracked): the box holds the last gaze while the head stays still", yaw, pitch,
                       haveHead ? " (eye-in-head)" : "", experiment.gazeFreezeTolDeg.load(), experiment.gazeFreezeMs.load());
         filter_note("FROZEN", line);
     } else if (f.frozen && !frozenNow) {
         f.frozen = false;
+        const bool wasStuck = f.stuck;
+        f.stuck = false;
         const double ms = now - f.frozenSinceMs;
         frozenMs = frozenMs.load() + ms;
         if (ms > longestFreezeMs.load())
             longestFreezeMs = ms;
         std::snprintf(line, sizeof(line), "the tracker's gaze live again after %.0f ms frozen%s, at %.1f right %.1f up",
-                      ms, f.lostNoted ? " (the box had glided back)" : "", yaw, pitch);
+                      ms, wasStuck ? " (stuck: the box had glided back)" : "", yaw, pitch);
         filter_note("UNFROZEN", line);
     }
-    if (f.frozen && !f.lostNoted && now - f.frozenFoundMs > experiment.gazeFreezeHoldMs) {
-        f.lostNoted = true;
-        ++freezesLost;
-        std::snprintf(line, sizeof(line), "the tracker's gaze frozen for %d ms more (gaze_freeze_hold_ms): counted as "
-                      "lost, the box glides back over %d ms", experiment.gazeFreezeHoldMs.load(),
-                      experiment.gazeRecentreMs.load());
-        filter_note("FROZEN_LOST", line);
+    if (v == GazeFilter::Verdict::Stuck && f.frozen && !f.stuck) {
+        f.stuck = true;
+        ++freezesStuck;
+        std::snprintf(line, sizeof(line), "the tracker's gaze stuck: frozen %.0f ms while the head turned %.1f deg "
+                      "(over gaze_freeze_head_deg %.1f): lost, the box glides back over %d ms", now - f.frozenSinceMs,
+                      f.filter.head_turn_deg(), experiment.gazeFreezeHeadDeg.load(), experiment.gazeRecentreMs.load());
+        filter_note("FROZEN_STUCK", line);
     }
     const GazeFilterEvent& e = f.filter.event();
     switch (e.kind) {
     case GazeFilterEvent::Candidate:
         ++candidates;
         std::snprintf(line, sizeof(line), "a sample %.1f right %.1f up, %.0f deg from the accepted gaze (over %.0f): a "
-                      "candidate, the box stays until it holds %d ms with live samples", yaw, pitch, e.deg,
+                      "candidate, the box stays until it holds %d ms there", yaw, pitch, e.deg,
                       experiment.gazeJumpDeg.load(), experiment.gazeConfirmMs.load());
         filter_note("JUMP_HELD", line);
         break;
@@ -219,7 +225,7 @@ bool gaze_direction(XrSession session, XrSpace base, XrTime time, XrVector3f& di
         gaze.firstLogged = true;
         runtime_info(L"eye_tracking", L"1");
     }
-    const XrDuration hold = directFilter.frozen ? frozen_hold_ns() : kGazeHoldNs;
+    const XrDuration hold = held_for(directFilter.frozen, directFilter.stuck);
     if (!liveSample && (gaze.directionTime == 0 || time - gaze.directionTime > hold))
         return false;
     direction = gaze.direction;
@@ -371,6 +377,7 @@ void gaze_thread_run() {
             }
             lock.lock();
             gazeThread.frozen = ok && threadFilter.frozen;
+            gazeThread.stuck = ok && threadFilter.stuck;
             if (liveSample && gazeThread.base) {  // not if the space went meanwhile (layerDestroySpace cleared it)
                 gazeThread.direction = direction;
                 gazeThread.directionTime = time;
@@ -416,7 +423,7 @@ void gaze_thread_stop() {
     gazeThread.time = gazeThread.directionTime = 0;
     gazeThread.direction = {0, 0, -1};
     gazeThread.directionBase = XR_NULL_HANDLE;
-    gazeThread.frozen = false;
+    gazeThread.frozen = gazeThread.stuck = false;
     gazeThread.lookups = 0;
     gazeThread.lookupMs = gazeThread.lookupMaxMs = 0;
 }
@@ -451,7 +458,7 @@ bool gaze_now(XrSession session, XrSpace base, XrTime time, XrVector3f& directio
              syncsOwn ? ", which syncs the layer's action set itself (the game syncs none)" : "");
     }
     lastGazeNow = {'T', false, gazeThread.directionBase, gazeThread.directionTime, gazeThread.direction};
-    const XrDuration hold = gazeThread.frozen ? frozen_hold_ns() : kGazeHoldNs;
+    const XrDuration hold = held_for(gazeThread.frozen, gazeThread.stuck);
     if (gazeThread.directionTime == 0 || time - gazeThread.directionTime > hold)
         return false;
     direction = gazeThread.direction;
@@ -488,15 +495,15 @@ void gaze_hold_report() {
 // For the log, every report: the gaze thread's lookups since the last one.
 void gaze_thread_report(double seconds) {
     using ull = unsigned long long;
-    const ull f = freezes.exchange(0), fl = freezesLost.exchange(0), c = candidates.exchange(0),
+    const ull f = freezes.exchange(0), fl = freezesStuck.exchange(0), c = candidates.exchange(0),
               cc = confirmed.exchange(0), cm = confirmedMoves.exchange(0), dr = dropped.exchange(0),
               rp = replaced.exchange(0);
     if (f || c || fl)
-        logf("gaze filter: %llu freezes of the tracker (%.0f ms frozen in all, longest %.0f ms; %llu held past "
-             "gaze_freeze_hold_ms %d, so glided back); %llu jump candidates: %llu confirmed by time, %llu as an eye "
+        logf("gaze filter: %llu freezes of the tracker (%.0f ms frozen in all, longest %.0f ms; %llu stuck through a "
+             "head turn over %.1f deg, so glided back); %llu jump candidates: %llu confirmed by time, %llu as an eye "
              "movement, %llu dropped (back), %llu replaced (gaze_freeze_ms %d, gaze_freeze_tol_deg %.2f, gaze_jump_deg "
              "%.0f, gaze_confirm_ms %d)",
-             f, frozenMs.exchange(0), longestFreezeMs.exchange(0), fl, experiment.gazeFreezeHoldMs.load(), c, cc, cm, dr,
+             f, frozenMs.exchange(0), longestFreezeMs.exchange(0), fl, experiment.gazeFreezeHeadDeg.load(), c, cc, cm, dr,
              rp, experiment.gazeFreezeMs.load(), experiment.gazeFreezeTolDeg.load(), experiment.gazeJumpDeg.load(),
              experiment.gazeConfirmMs.load());
     std::lock_guard guard(gazeThread.mutex);

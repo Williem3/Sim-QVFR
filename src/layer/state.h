@@ -253,12 +253,13 @@ struct Experiment {
     // nothing on screen (a quad view session also looks the eye gaze extension up, to compare it with the runtime's).
     bool gazeTrace = false;
     // The gaze filter (quad/gaze_filter.h), [quad]: gaze_freeze_ms (a gaze within gaze_freeze_tol_deg of one value this
-    // long, while flagged tracked, is frozen; 0: off), held gaze_freeze_hold_ms more, then lost; gaze_jump_deg (a step
+    // long, while flagged tracked, is frozen; 0: off), held while the head is still, lost once it has turned
+    // gaze_freeze_head_deg meanwhile (stuck); gaze_jump_deg (a step
     // this far from the accepted gaze is followed once it holds gaze_confirm_ms with live samples, or moves on as an eye
     // movement; 0: off). gaze_recentre_ms: a lost gaze glides back to the fixed box over this long (0: jumps).
     std::atomic<int> gazeFreezeMs = 150;
     std::atomic<double> gazeFreezeTolDeg = 0.03;
-    std::atomic<int> gazeFreezeHoldMs = 1000;
+    std::atomic<double> gazeFreezeHeadDeg = 3;
     std::atomic<double> gazeJumpDeg = 15;
     std::atomic<int> gazeConfirmMs = 100;
     std::atomic<int> gazeRecentreMs = 300;
@@ -427,7 +428,8 @@ struct GazeThread {
     XrVector3f direction{0, 0, -1};
     XrTime directionTime = 0;
     XrSpace directionBase = XR_NULL_HANDLE;  // the space `direction` was located in (gaze_trace: a mismatch is counted)
-    bool frozen = false;  // the tracker's gaze is frozen (quad/gaze_filter.h): `direction` held gaze_freeze_hold_ms
+    bool frozen = false;  // the tracker's gaze is frozen (quad/gaze_filter.h): `direction` held while it lasts
+    bool stuck = false;   // frozen through a head turn: lost
     // For the log: lookups and their time since the last report.
     uint64_t lookups = 0;
     double lookupMs = 0, lookupMaxMs = 0;

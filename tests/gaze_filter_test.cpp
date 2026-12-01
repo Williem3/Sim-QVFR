@@ -85,16 +85,52 @@ int SIM_QVFR_TEST_MAIN() {
         check(f.feed(d, t, s) == Verdict::Live && f.event().kind == GazeFilterEvent::Dropped,
               "the next sample back where the eyes were: live, the candidate dropped");
     }
-    {  // A glitch that then holds (exactly, or jittering under the tolerance): never confirms.
+    {  // A far look the tracker then holds (the value repeating, gazefix2's 31 deg right for 2.6 s): followed after 100 ms.
         GazeFilter f;
         double t = 0;
-        settle(f, -21, 19, t, s);
-        bool neverLive = true;
-        for (int i = 0; i < 250; ++i, t += 4) {  // a second
-            dir(d, 5 + 0.005 * (i % 2), -32);
-            neverLive &= f.feed(d, t, s) != Verdict::Live;
+        settle(f, -21, 11, t, s);
+        const double start = t;
+        double at = -1;
+        for (int i = 0; i < 250 && at < 0; ++i, t += 4) {
+            dir(d, 31.1 + 0.005 * (i % 2), 7.6);
+            if (f.feed(d, t, s) == Verdict::Live)
+                at = t - start;
         }
-        check(neverLive, "a far sample that then holds for 1 s: never followed");
+        std::printf("     a held far look: followed after %.0f ms\n", at);
+        check(at >= 100 && at <= 108, "a far look held (repeating) for 100 ms: followed then");
+    }
+    {  // A still fixation with the head still: held for as long as it lasts (the Pimax repeats its value).
+        GazeFilter f;
+        double t = 0;
+        settle(f, 18.2, 19.2, t, s);
+        float world[3];
+        dir(world, 40, 10);
+        dir(d, 18.2, 19.2);
+        bool held = true;
+        for (int i = 0; i < 2500; ++i, t += 4) {  // 10 s
+            const Verdict v = f.feed(d, t, s, &world);
+            held &= v == Verdict::Live || v == Verdict::Frozen;
+        }
+        check(held && f.feed(d, t, s, &world) == Verdict::Frozen,
+              "a fixation held 10 s with the head still: frozen (held), never stuck");
+    }
+    {  // A frozen value through a 5 deg head turn: stuck (the tracker stopped; a real eye counter-turns).
+        GazeFilter f;
+        double t = 0;
+        settle(f, 18.2, 19.2, t, s);
+        float world[3];
+        dir(d, 18.2, 19.2);
+        Verdict v = Verdict::Live;
+        bool stuckEarly = false;
+        for (int i = 0; i <= 100; ++i, t += 4) {  // the head turns 5 deg over 400 ms
+            dir(world, 40 + 0.05 * i, 10);
+            v = f.feed(d, t, s, &world);
+            stuckEarly |= v == Verdict::Stuck && 0.05 * i < 2.9;
+        }
+        std::printf("     stuck after a %.1f deg head turn\n", f.head_turn_deg());
+        check(!stuckEarly && v == Verdict::Stuck, "a frozen value through a 5 deg head turn: stuck (lost) past 3 deg");
+        dir(d, 10, 12);
+        check(f.feed(d, t, s, &world) != Verdict::Stuck, "a new value: no longer stuck");
     }
     {  // A real saccade sampled coarsely: one leap over gaze_jump_deg, then moving on: followed within two samples.
         GazeFilter f;

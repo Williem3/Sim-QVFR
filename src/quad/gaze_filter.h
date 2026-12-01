@@ -11,11 +11,18 @@
 // for over 150 ms, 0 freezes found); and a glitch that held for a few samples confirmed itself on its second sample
 // (8 of 8 far samples followed; 14 excursions over 15 deg, out and back within 0.7 s, followed for up to 35 frames).
 //
+// The gazefix2 run (2026-11-30, after a Pimax recalibration) showed what a freeze is on this tracker: it sends no new
+// value while the eye holds still (p50 190-320 ms, often over a second, up to 4-5 s, at the edges and inside alike),
+// the head still too (0.0-0.8 deg) at values the eyes plausibly held (a mirror, the screen's edge). Letting those go
+// after a second sent the box to the centre on every long look, and a held far look never confirmed.
+//
 // Frozen: the gaze (eye-in-head) within `freezeTolDeg` of the value its run began with for `freezeMs` (measured against
-// the run's first value, so a slow drift can't keep it live). A live eye's noise leaves that in a few samples.
+// the run's first value, so a slow drift can't keep it live). Held for as long as it lasts: a real fixation. Stuck: the
+// head turned more than `freezeHeadDeg` (the gaze in the game's space moved that far) while the eye-in-head value stayed
+// frozen; a real eye counter-turns to keep its target, so the tracker has stopped: lost (the box glides back).
 // A jump: a sample more than `jumpDeg` from the last accepted gaze is a candidate; the last accepted gaze stands until
-//  - `confirmMs` have passed with at least `confirmSamples` changed samples (by the tolerance) all within `confirmDeg`
-//    of it: confirmed (a fixation there; a held glitch has no changed samples, so never confirms);
+//  - `confirmMs` have passed with at least `confirmSamples` samples (repeats too: a held look) all within `confirmDeg`
+//    of it: confirmed;
 //  - or the samples keep moving away from the accepted gaze, `kMoveSamples` steps of `kMoveStepDeg` or more: confirmed
 //    at once (an eye movement under way, sampled coarsely);
 //  - a sample back within `confirmDeg` of the accepted gaze drops it (an out-and-back glitch);
@@ -30,6 +37,7 @@ namespace simqvfr {
 struct GazeFilterSettings {
     double freezeMs = 150;      // 0: no freeze check
     double freezeTolDeg = 0.03;  // "the same value": within this of the run's first
+    double freezeHeadDeg = 3;   // a frozen gaze through a head turn this large is stuck (lost); 0: never
     double jumpDeg = 15;        // 0: no jump check
     double confirmDeg = 8;
     double confirmMs = 100;
@@ -46,26 +54,41 @@ struct GazeFilterEvent {
 
 class GazeFilter {
 public:
-    enum class Verdict { Live, Frozen, Unconfirmed };
+    enum class Verdict { Live, Frozen, Stuck, Unconfirmed };
 
     static constexpr int kMoveSamples = 2;
     static constexpr double kMoveStepDeg = 1.0;
 
-    // `dir` the gaze eye-in-head (unit vector, any frame that turns with the head), `nowMs` a steady clock.
-    Verdict feed(const float (&dir)[3], double nowMs, const GazeFilterSettings& s) {
+    // `dir` the gaze eye-in-head (unit vector, any frame that turns with the head), `nowMs` a steady clock; `world` the
+    // same gaze in the game's space (it turns with the head while the eye-in-head value is frozen), null: unknown (a
+    // freeze is then never found stuck).
+    Verdict feed(const float (&dir)[3], double nowMs, const GazeFilterSettings& s, const float (*world)[3] = nullptr) {
         event_ = {};
         const bool changed = !have_ || degrees(dir, runStart_) > s.freezeTolDeg;
         if (changed) {
             copy(runStart_, dir);
             changedMs_ = nowMs;
+            frozen_ = stuck_ = false;
+            headTurnDeg_ = 0;
         }
         if (!have_) {
             have_ = true;
             copy(accepted_, dir);
             return Verdict::Live;
         }
-        if (s.freezeMs > 0 && nowMs - changedMs_ > s.freezeMs)
-            return pending_ ? Verdict::Unconfirmed : Verdict::Frozen;  // a frozen candidate never confirms
+        const bool frozen = s.freezeMs > 0 && nowMs - changedMs_ > s.freezeMs;
+        if (frozen && world) {
+            if (!frozen_)
+                copy(frozenWorld_, *world);
+            headTurnDeg_ = degrees(*world, frozenWorld_);
+            if (s.freezeHeadDeg > 0 && headTurnDeg_ > s.freezeHeadDeg)
+                stuck_ = true;
+        }
+        frozen_ = frozen;
+        if (stuck_)
+            return Verdict::Stuck;
+        if (frozen && !pending_)
+            return Verdict::Frozen;
         if (s.jumpDeg <= 0) {
             pending_ = false;
             copy(accepted_, dir);
@@ -78,11 +101,9 @@ public:
                 set_event(GazeFilterEvent::Dropped, degrees(pendingDir_, accepted_), pendingMs);
                 return accept(dir);
             }
-            if (!changed)
-                return Verdict::Unconfirmed;
             // Moving on away from the accepted gaze, a step at a time: an eye movement.
             const double lastFromAccepted = degrees(pendingLast_, accepted_);
-            if (fromAccepted >= lastFromAccepted + kMoveStepDeg && degrees(dir, pendingLast_) < s.jumpDeg) {
+            if (changed && fromAccepted >= lastFromAccepted + kMoveStepDeg && degrees(dir, pendingLast_) < s.jumpDeg) {
                 copy(pendingLast_, dir);
                 copy(pendingDir_, dir);
                 if (++moveSteps_ >= kMoveSamples) {
@@ -91,7 +112,7 @@ public:
                 }
                 return Verdict::Unconfirmed;
             }
-            if (degrees(dir, pendingDir_) <= s.confirmDeg) {  // settled near it
+            if (degrees(dir, pendingDir_) <= s.confirmDeg) {  // settled near it (a repeat too: the tracker holds a look)
                 copy(pendingLast_, dir);
                 ++pendingSamples_;
                 if (pendingMs >= s.confirmMs && pendingSamples_ >= s.confirmSamples) {
@@ -100,6 +121,8 @@ public:
                 }
                 return Verdict::Unconfirmed;
             }
+            if (!changed)
+                return Verdict::Unconfirmed;
             if (fromAccepted > s.jumpDeg) {  // somewhere else again, far: a new candidate
                 start_candidate(dir, nowMs);
                 event_.kind = GazeFilterEvent::Replaced;
@@ -122,6 +145,8 @@ public:
     // The last feed's jump decision (kind None: nothing to report).
     const GazeFilterEvent& event() const { return event_; }
     bool pending() const { return pending_; }
+    // While frozen: how far the gaze in the game's space has turned since the freeze began (the head's turn).
+    double head_turn_deg() const { return headTurnDeg_; }
 
     void reset() { *this = GazeFilter{}; }
 
@@ -155,9 +180,9 @@ private:
         event_.pendingMs = pendingMs;
         event_.samples = pendingSamples_;
     }
-    bool have_ = false, pending_ = false;
-    float runStart_[3] = {}, accepted_[3] = {}, pendingDir_[3] = {}, pendingLast_[3] = {};
-    double changedMs_ = 0, pendingSince_ = 0;
+    bool have_ = false, pending_ = false, frozen_ = false, stuck_ = false;
+    float runStart_[3] = {}, accepted_[3] = {}, pendingDir_[3] = {}, pendingLast_[3] = {}, frozenWorld_[3] = {};
+    double changedMs_ = 0, pendingSince_ = 0, headTurnDeg_ = 0;
     int pendingSamples_ = 0, moveSteps_ = 0;
     GazeFilterEvent event_;
 };
