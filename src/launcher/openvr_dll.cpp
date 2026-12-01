@@ -50,23 +50,15 @@ OpenVrDll classify_openvr_dll(const std::wstring& path, const std::wstring& expe
     return OpenVrDll::Other;
 }
 
-std::wstring find_open_composite(const std::vector<std::wstring>& candidates) {
-    for (const std::wstring& c : candidates)
-        if (classify_openvr_dll(c) == OpenVrDll::OpenComposite)
-            return c;
-    return {};
-}
-
 std::wstring install_openvr_dll(const std::wstring& path, const std::wstring& source, const std::wstring& expected) {
-    if (path.empty() || source.empty())
-        return L"no file to put in place";
-    const OpenVrDll in = classify_openvr_dll(source, expected);
-    if (in != OpenVrDll::OpenComposite && in != OpenVrDll::Expected)
-        return source + L" isn't OpenComposite's openvr_api.dll, nor the mod's own";
+    if (path.empty() || source.empty() || expected.empty())
+        return L"no file of the mod's to put in place";
+    if (classify_openvr_dll(source, expected) != OpenVrDll::Expected)
+        return source + L" isn't the mod's own openvr_api.dll";
     const OpenVrDll there = classify_openvr_dll(path, expected);
     if (there == OpenVrDll::Other)
         return path + L" is neither SteamVR's, OpenComposite's nor the mod's: it is left as it is";
-    if (openvr_dll_ready(there, !expected.empty()))
+    if (there == OpenVrDll::Expected)
         return {};  // already in place
     std::error_code ec;
     fs::create_directories(fs::path(path).parent_path(), ec);

@@ -412,11 +412,11 @@ Steam entry starts a small program that starts the real process (Automobilista 2
 
 `dll` is the game's `openvr_api.dll`, under its folder; `provide` is what belongs there: `"opencomposite"`, or a DLL
 in your mod's folder (a file name, `"openvr_api.dll"`) when you ship your own OpenComposite build. The launcher's
-launch checks then say whether the file there is the expected one, and their Fix puts it in place: SteamVR's file is
-kept beside it as `openvr_api.dll.sim-qvfr-backup`, then OpenComposite (copied from another game of the player's that
-has it, ACC's for one: Sim-QVFR ships none; without one, the check links the guide) or your file is copied in. A
-file there that is neither SteamVR's, OpenComposite's nor yours (another mod's proxy) is named in the check and never
-overwritten. Removing your mod puts SteamVR's back. The launch sets the OpenXR layers up as for ACC (OpenComposite's own loader
+launch checks then say whether the file there is the expected one. With `"opencomposite"`, Sim-QVFR ships and copies
+none: the check links the guide, and the player downloads OpenComposite and puts it in place themselves (tell your
+players which build). With your own file, the check's Fix puts it in place: SteamVR's file is kept beside it as
+`openvr_api.dll.sim-qvfr-backup`, your file is copied in, and removing your mod puts SteamVR's back. A file there that
+is neither SteamVR's, OpenComposite's nor yours (another mod's proxy) is named in the check and never overwritten. The launch sets the OpenXR layers up as for ACC (OpenComposite's own loader
 can't take a list of layers: Sim-QVFR chains the ones below it). A DLL you ship counts for the online rule like any other in your folder
 (section 9: signed with your certificate).
 
@@ -554,8 +554,9 @@ The `mod.json` keys made for this, an Automobilista 2 port for example:
 ```
 
 - `exe` is the process that renders (the core recognises it); `launchExe` the program Steam starts, when it differs.
-- `openvr`: the game's VR goes through OpenVR, so through OpenComposite: the launch checks put it in place (or your
-  own build of it, `"provide": "<your file>"`) and removing the mod puts SteamVR's back.
+- `openvr`: the game's VR goes through OpenVR, so through OpenComposite: the launch checks say whether it is in place
+  (the player installs OpenComposite from the guide), or put your own build of it in place (`"provide": "<your
+  file>"`), and removing the mod puts SteamVR's back.
 - `importIni`: your old ini, so players keep the values they had set (read once, never written).
 - `keepFiles`: files players add to your folder themselves (a DLL you may not ship), kept across your updates.
 - `settings.json`: a `choice` takes up to 8 options and the file up to 64 entries, for a settings app's worth.

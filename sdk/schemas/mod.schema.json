@@ -168,7 +168,7 @@
           },
           "openvr": {
             "type": "object",
-            "description": "Optional: the game reaches OpenXR through OpenVR, so through OpenComposite. dll: its openvr_api.dll under the game's folder (\"x64\\\\openvr_api.dll\"); provide: what goes there, \"opencomposite\" (copied from another game of the player's that has it, ACC's say: Sim-QVFR ships none) or a DLL of your mod's folder (a file name; like any DLL there, it counts for the online all-signed rule). The launch checks say whether the file there is the expected one; their Fix keeps SteamVR's beside it (<dll>.sim-qvfr-backup) and copies the expected one in. A file that is neither SteamVR's, OpenComposite's nor yours (another mod's proxy) is named and never overwritten. Removing your mod puts SteamVR's back.",
+            "description": "Optional: the game reaches OpenXR through OpenVR, so through OpenComposite. dll: its openvr_api.dll under the game's folder (\"x64\\\\openvr_api.dll\"); provide: what goes there, \"opencomposite\" or a DLL of your mod's folder (a file name; like any DLL there, it counts for the online all-signed rule). The launch checks say whether the file there is the expected one. With \"opencomposite\", Sim-QVFR ships and copies none: the check links the guide and the player puts it in place. With your own file, the check's Fix keeps SteamVR's beside it (<dll>.sim-qvfr-backup) and copies yours in, and removing your mod puts SteamVR's back. A file that is neither SteamVR's, OpenComposite's nor yours (another mod's proxy) is named and never overwritten.",
             "required": [
               "dll",
               "provide"

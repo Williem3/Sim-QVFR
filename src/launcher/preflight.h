@@ -81,7 +81,8 @@ struct PreflightInput {
     OpenComposite openComposite = OpenComposite::Unknown;  // only for a game that needs it
     // A game a mod adds with an "openvr" block (games::ModGame::openvrDll; openvr_dll.h), in place of openComposite's
     // check: its openvr_api.dll (`path`, as `found`), whether the mod provides its own file (else OpenComposite), and
-    // what the Fix would copy in (`source`: the mod's file, or OpenComposite from another game's folder; empty: none).
+    // what the Fix would copy in (`source`: the mod's own file, when it provides one and its folder has it; empty: none;
+    // OpenComposite is never copied: the check links the guide).
     struct OpenVr {
         bool on = false;
         OpenVrDll found = OpenVrDll::Missing;

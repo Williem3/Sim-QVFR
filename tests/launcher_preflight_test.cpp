@@ -160,38 +160,51 @@ int SIM_QVFR_TEST_MAIN() {
                   worst_tone(checks) == CheckTone::Ok,
               "preflight: ACC with OpenComposite: all clear");
         in.openComposite = OpenComposite::Unknown;
-        // A game a mod adds through OpenVR (mod.json "openvr"): OpenComposite or the mod's own file, put in place by the
-        // Fix; someone else's file named, never replaced.
+        // A game a mod adds through OpenVR (mod.json "openvr"): OpenComposite the player puts in place (the guide:
+        // Sim-QVFR ships and copies none), or the mod's own file, which the Fix puts in place; someone else's file named,
+        // never replaced.
         {
             in.openvr.on = true;
             in.openvr.path = L"K:\\Games\\AMS2\\x64\\openvr_api.dll";
             in.openvr.found = OpenVrDll::Valve;
-            in.openvr.source = L"K:\\Games\\ACC\\openvr_api.dll";
             checks = preflight_checks(in);
             const Check* vr = find(checks, "openvr");
-            check(vr && vr->tone == CheckTone::Bad && vr->confirm && vr->fix == CheckFix::InstallOpenVr &&
-                      vr->fixTarget == in.openvr.path && !find(checks, "opencomposite") &&
-                      vr->detail.find(L"openvr_api.dll.sim-qvfr-backup") != std::wstring::npos,
-                  "preflight: a mod's OpenVR game with SteamVR's file: Install OpenComposite, the backup named");
-            in.openvr.source.clear();
-            vr = find(preflight_checks(in), "openvr");
-            check(vr && vr->fix == CheckFix::OpenGuide && vr->fixTarget == kOpenCompositeGuideUrl,
-                  "preflight: no OpenComposite on the PC to copy: the guide");
+            check(vr && vr->tone == CheckTone::Bad && vr->confirm && vr->fix == CheckFix::OpenGuide &&
+                      vr->fixTarget == kOpenCompositeGuideUrl && !find(checks, "opencomposite") &&
+                      vr->detail.find(in.openvr.path) != std::wstring::npos,
+                  "preflight: OpenComposite wanted, SteamVR's there: the guide (the player replaces it), the path named");
             in.openvr.found = OpenVrDll::Other;
-            vr = find(preflight_checks(in), "openvr");
+            checks = preflight_checks(in);
+            vr = find(checks, "openvr");
             check(vr && vr->tone == CheckTone::Bad && vr->fix == CheckFix::ShowFile && vr->fixTarget == in.openvr.path &&
                       vr->detail.find(in.openvr.path) != std::wstring::npos,
                   "preflight: someone else's openvr_api.dll is named and shown, never installed over");
             in.openvr.found = OpenVrDll::OpenComposite;
-            vr = find(preflight_checks(in), "openvr");
+            checks = preflight_checks(in);
+            vr = find(checks, "openvr");
             check(vr && vr->tone == CheckTone::Ok, "preflight: OpenComposite in place: all clear");
             in.openvr.modProvides = true;
+            in.openvr.found = OpenVrDll::Valve;
             in.openvr.source = L"K:\\Sim-QVFR\\mods\\ams2\\openvr_api.dll";
-            vr = find(preflight_checks(in), "openvr");
+            checks = preflight_checks(in);
+            vr = find(checks, "openvr");
+            check(vr && vr->tone == CheckTone::Bad && vr->confirm && vr->fix == CheckFix::InstallOpenVr &&
+                      vr->fixTarget == in.openvr.path && vr->detail.find(L"openvr_api.dll.sim-qvfr-backup") != std::wstring::npos,
+                  "preflight: the mod ships its own, SteamVR's there: Use the mod's file, the backup named");
+            in.openvr.found = OpenVrDll::OpenComposite;
+            checks = preflight_checks(in);
+            vr = find(checks, "openvr");
             check(vr && vr->tone == CheckTone::Warn && vr->fix == CheckFix::InstallOpenVr && !vr->confirm,
                   "preflight: another OpenComposite build than the mod's own: a note, and Use the mod's file");
+            in.openvr.source.clear();
+            in.openvr.found = OpenVrDll::Valve;
+            checks = preflight_checks(in);
+            vr = find(checks, "openvr");
+            check(vr && vr->tone == CheckTone::Bad && vr->fix == CheckFix::None,
+                  "preflight: the mod's file missing from its folder: no Fix to offer");
             in.openvr.found = OpenVrDll::Expected;
-            vr = find(preflight_checks(in), "openvr");
+            checks = preflight_checks(in);
+            vr = find(checks, "openvr");
             check(vr && vr->tone == CheckTone::Ok, "preflight: the mod's own file in place: all clear");
             in.openvr = {};
         }
@@ -213,24 +226,24 @@ int SIM_QVFR_TEST_MAIN() {
                       classify_openvr_dll((vr / "wide.dll").wstring()) == OpenVrDll::Valve &&
                       classify_openvr_dll(mods, mods) == OpenVrDll::Expected && classify_openvr_dll(oc, mods) == OpenVrDll::OpenComposite,
                   "openvr_dll: missing, OpenComposite's, someone else's, SteamVR's (its version resource), the mod's own");
-            check(find_open_composite({(vr / "none.dll").wstring(), (vr / "proxy.dll").wstring(), oc}) == oc,
-                  "openvr_dll: OpenComposite found in another game's folder");
             write_file(dll, valve);
-            check(install_openvr_dll(dll, oc).empty() && classify_openvr_dll(dll) == OpenVrDll::OpenComposite &&
-                      read_text(backup) == valve,
-                  "openvr_dll: install keeps SteamVR's beside it and puts OpenComposite in");
+            check(!install_openvr_dll(dll, oc, {}).empty() && !install_openvr_dll(dll, oc, mods).empty() &&
+                      read_text(dll) == valve && !fs::exists(backup),
+                  "openvr_dll: nothing but the mod's own file is ever copied in (no OpenComposite of Sim-QVFR's)");
             check(install_openvr_dll(dll, mods, mods).empty() && classify_openvr_dll(dll, mods) == OpenVrDll::Expected &&
                       read_text(backup) == valve,
-                  "openvr_dll: the mod's own over OpenComposite, the original backup kept");
-            check(!install_openvr_dll(dll, (vr / "proxy.dll").wstring()).empty() && classify_openvr_dll(dll, mods) == OpenVrDll::Expected,
-                  "openvr_dll: a source that is neither OpenComposite nor the mod's is refused");
+                  "openvr_dll: the mod's own file in, SteamVR's kept beside it");
+            write_file(mods, "MZ...OpenComposite...the mod's next build");
+            check(install_openvr_dll(dll, mods, mods).empty() && classify_openvr_dll(dll, mods) == OpenVrDll::Expected &&
+                      read_text(backup) == valve,
+                  "openvr_dll: the mod's updated file over its older one, the original backup kept");
             bool restored = false;
             check(restore_openvr_dll(dll, mods, restored).empty() && restored && read_text(dll) == valve &&
                       !fs::exists(backup),
                   "openvr_dll: the mod removed: SteamVR's back");
             check(restore_openvr_dll(dll, mods, restored).empty() && !restored, "openvr_dll: no backup, nothing to do");
             write_file(dll, "MZ...someone else's proxy");
-            check(!install_openvr_dll(dll, oc).empty() && read_text(dll) == "MZ...someone else's proxy" && !fs::exists(backup),
+            check(!install_openvr_dll(dll, mods, mods).empty() && read_text(dll) == "MZ...someone else's proxy" && !fs::exists(backup),
                   "openvr_dll: someone else's file is never installed over");
             write_file(backup, valve);
             check(!restore_openvr_dll(dll, {}, restored).empty() && !restored && read_text(dll) == "MZ...someone else's proxy" &&
