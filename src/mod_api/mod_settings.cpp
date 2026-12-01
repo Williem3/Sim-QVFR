@@ -225,8 +225,10 @@ bool parse_mod_settings(const std::string& text, std::vector<ModSetting>& settin
                     std::wstring label = shown(o.string_at("label"), 24);
                     s.options.push_back({value, label.empty() ? ascii_wide(value) : label, {}});
                 }
-            if (s.options.size() < 2 || s.options.size() > 4)
-                return fail(L"the " + ascii_wide(type) + L" " + ascii_wide(s.key) + L" needs 2 to 4 options");
+            const size_t most = static_cast<size_t>(s.kind == ModSetting::Kind::Choice ? kModChoiceOptions : kModPresetOptions);
+            if (s.options.size() < 2 || s.options.size() > most)
+                return fail(L"the " + ascii_wide(type) + L" " + ascii_wide(s.key) + L" needs 2 to " + std::to_wstring(most) +
+                            L" options");
             if (s.kind == ModSetting::Kind::Choice) {
                 s.def = s.options.front().value;
                 if (def && def->type == json::Value::Type::String)

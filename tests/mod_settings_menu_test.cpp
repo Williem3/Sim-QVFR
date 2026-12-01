@@ -286,6 +286,50 @@ void ini_round_trip() {
     fs::remove_all(folder, ec);
 }
 
+// A choice of 8 options (a pop-up on the launcher's card): the menu steps through all of them, its value the option's
+// label; and a page of 64 entries (the most settings.json takes) lists every one.
+void long_choice_and_many_entries() {
+    std::string text = R"({ "settings": [ { "key": "upscaler", "type": "choice", "label": "Upscaler", "default": "o0",
+      "options": [ )";
+    for (int k = 0; k < 8; ++k)
+        text += std::string(k ? ", " : "") + R"({ "value": "o)" + std::to_string(k) + R"(", "label": "Mode )" +
+                std::to_string(k) + R"(" })";
+    text += " ] }";
+    for (int k = 1; k < mod_api::kModSettingsMax; ++k)
+        text += R"(, { "key": "t)" + std::to_string(k) + R"(", "type": "toggle", "label": "T )" + std::to_string(k) + R"(" })";
+    text += " ] }";
+    SettingsMenu m;
+    MenuMod mod;
+    mod.id = L"many";
+    mod.name = L"Many";
+    std::wstring error;
+    check(mod_api::parse_mod_settings(text, mod.settings, error) &&
+              mod.settings.size() == static_cast<size_t>(mod_api::kModSettingsMax),
+          "a settings.json of 64 entries with a choice of 8 reads");
+    for (const auto& s : mod.settings)
+        if (s.has_value())
+            mod.values[s.key] = s.def;
+    m.mods.push_back(std::move(mod));
+    m.page = static_cast<int>(menu_pages(m).size()) - 1;
+    const std::vector<MenuItem> items = menu_page_items(m);
+    // Page, the mod's heading, then every entry.
+    check(items.size() == 2 + static_cast<size_t>(mod_api::kModSettingsMax) &&
+              items.back() == menu_mod_item(mod_api::kModSettingsMax - 1) &&
+              menu_mod_entry(items.back()) == mod_api::kModSettingsMax - 1,
+          "every one of the 64 entries is a line");
+    check(pick(m, "upscaler") && selected_line(m).value == L"Mode 0", "the choice shows its option's label");
+    int steps = 0;
+    while (menu_key(m, MenuKey::Right))
+        ++steps;
+    check(steps == 7 && m.mods[0].values["upscaler"] == "o7" && selected_line(m).value == L"Mode 7",
+          "Right steps through all 8 options, the last holds");
+    check(menu_key(m, MenuKey::Left) && m.mods[0].values["upscaler"] == "o6", "and Left steps back");
+    const std::vector<uint32_t> image = draw_menu_panel(menu_title(m), menu_resolution(m), menu_stats(m), menu_lines(m),
+                                                        menu_notes(m), L"hint", menu_subtitle(m), L"", L"", false,
+                                                        menu_tabs(m), m.page, 1);
+    check(image.size() == static_cast<size_t>(kPanelWidth) * kPanelHeight, "the panel draws the long page");
+}
+
 // ACC's own settings.json (the first mod with settings): its leaf-edge sliders on its page.
 void acc_settings() {
 #ifdef SIM_QVFR_ACC_SETTINGS
@@ -316,6 +360,7 @@ int SIM_QVFR_TEST_MAIN() {
     reads_the_folder();
     the_page();
     ini_round_trip();
+    long_choice_and_many_entries();
     acc_settings();
     return test_result();
 }

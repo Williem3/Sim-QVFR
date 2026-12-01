@@ -9,7 +9,8 @@
 //                   { "key": "strength", "type": "slider", "label": "Strength", "default": 0.5,
 //                     "min": 0, "max": 1, "step": 0.05, "unit": "" } ] }
 // Values go to [mod_<id>] <key> of sim-qvfr.ini (toggle: 1 or 0; choice: the option's value; slider: the number, on its
-// step), which every launch passes to the game. Up to kModSettingsMax entries; a choice has 2 to 4 options; a slider
+// step), which every launch passes to the game. Up to kModSettingsMax entries; a choice has 2 to kModChoiceOptions options (more than 4: a pop-up
+// button in place of the segmented control); a slider
 // min < max, a step > 0 and at most kModSliderSteps steps, a unit of up to 8 characters.
 //
 // Added to version 1 (a file using only the three types above reads as before):
@@ -50,6 +51,7 @@
 namespace simqvfr::launcher {
 
 // settings.json's entries and their values in the ini: mod_api/mod_settings.h, shared with the core's headset menu.
+using mod_api::kModChoiceOptions;
 using mod_api::kModNumberSteps;
 using mod_api::kModPresetSets;
 using mod_api::kModSettingsMax;

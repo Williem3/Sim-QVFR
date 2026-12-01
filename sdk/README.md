@@ -127,8 +127,8 @@ still labelled third-party in the logs and reports. Set `developer_mode=0` when 
 
 ## 5. Settings and your game's look
 
-- **Settings** (`settings.json`, schema `schemas/settings.schema.json`): up to 32 entries. Values: a **toggle**, a
-  **choice** of 2 to 4 options, a **slider** (`min`, `max`, `step`, `default`, an optional `unit`; at most 1000 steps)
+- **Settings** (`settings.json`, schema `schemas/settings.schema.json`): up to 64 entries. Values: a **toggle**, a
+  **choice** of 2 to 8 options (more than 4: a pop-up button on the card), a **slider** (`min`, `max`, `step`, `default`, an optional `unit`; at most 1000 steps)
   or a **number** typed in exactly (`min`, `max`, an optional `step`, `unit` and `"integer": true`; no step limit).
   Around them: a **section** (a heading and description over the entries after it, collapsible), a **preset** (2 to 4
   options that each set several settings at once; the card shows Custom when the values match none), a **text**

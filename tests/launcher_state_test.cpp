@@ -1003,6 +1003,37 @@ void mod_settings_types_checks() {
             many += std::string(k ? "," : "") + R"({"type":"text","text":"x"})";
         many += "]}";
         check(!parse_mod_settings(many, s, error), "mod settings: more entries than the card takes refuse the file");
+        many = R"({"settings":[)";
+        for (int k = 0; k < kModSettingsMax; ++k)
+            many += std::string(k ? "," : "") + R"({"type":"text","text":"x"})";
+        many += "]}";
+        check(kModSettingsMax == 64 && parse_mod_settings(many, s, error) && s.size() == 64,
+              "mod settings: 64 entries are taken");
+    }
+    // A choice of up to 8 options (a pop-up past 4); a preset stays at 4.
+    {
+        const auto options = [](int n, bool set) {
+            std::string o;
+            for (int k = 0; k < n; ++k)
+                o += std::string(k ? "," : "") + R"({"value":"o)" + std::to_string(k) + R"(","label":"Option )" +
+                     std::to_string(k) + "\"" + (set ? R"(,"set":{"t":true})" : "") + "}";
+            return o;
+        };
+        check(parse_mod_settings(R"({"settings":[{"key":"c","type":"choice","default":"o7","options":[)" + options(8, false) + "]}]}",
+                                 s, error) &&
+                  s.size() == 1 && s[0].options.size() == 8 && s[0].def == "o7" && s[0].options[5].label == L"Option 5",
+              "mod settings: a choice of 8 options, its default the last");
+        check(!parse_mod_settings(R"({"settings":[{"key":"c","type":"choice","options":[)" + options(9, false) + "]}]}", s, error) &&
+                  error.find(L"2 to 8") != std::wstring::npos,
+              "mod settings: 9 options refuse the file");
+        check(parse_mod_settings(R"({"settings":[{"key":"t","type":"toggle"},{"key":"p","type":"preset","options":[)" +
+                                     options(4, true) + "]}]}",
+                                 s, error) &&
+                  !parse_mod_settings(R"({"settings":[{"key":"t","type":"toggle"},{"key":"p","type":"preset","options":[)" +
+                                          options(5, true) + "]}]}",
+                                      s, error) &&
+                  error.find(L"2 to 4") != std::wstring::npos,
+              "mod settings: a preset still takes 2 to 4");
     }
     // The old three types read as before (schema version 1 unchanged).
     check(parse_mod_settings(R"({"settings":[{"key":"glare","type":"toggle","default":true}]})", s, error) && s[0].section == -1 &&

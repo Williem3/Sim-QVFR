@@ -416,14 +416,14 @@ shown on its tabs. The core keeps running its own mod in that game and never loa
 line doesn't appear in ATS or ETS2. To see it, give `hello` your own game's entry (section 4, rung 1).
 
 **Your settings.** List them in `settings.json` (schema: `schemas/settings.schema.json`, every type in the demo mod's
-`settings.json`). Up to 32 entries, shown in order on the Game tab's **Mod settings** card for the games in your
+`settings.json`). Up to 64 entries, shown in order on the Game tab's **Mod settings** card for the games in your
 `mod.json` (and, in a game your mod adds, on a page of their own in the headset menu); values are saved in `[mod_<id>]` of
 `sim-qvfr.ini`. A bad entry refuses the whole file, and the card says why.
 
 | `type` | What it is | Its own keys |
 | --- | --- | --- |
 | `toggle` | a switch | `default` (true/false) |
-| `choice` | 2 to 4 options in a segmented control | `options` (`value`, `label`), `default` |
+| `choice` | 2 to 8 options: up to 4 in a segmented control, 5 to 8 behind a pop-up button (the headset menu steps through them) | `options` (`value`, `label`), `default` |
 | `slider` | a number dragged along a track, kept on its step and in its range (at most 1000 steps) | `min`, `max`, `step`, `default`, `unit` |
 | `number` | an exact number typed in (no step limit) | `min`, `max`, `step` (default 1, or 0.01), `integer`, `default`, `unit` |
 | `preset` | 2 to 4 options, each setting several other settings at once; shows **Custom** when the values match none. Not stored itself | `options` (`value`, `label`, `set`: `{ "key": value, ... }`) |
