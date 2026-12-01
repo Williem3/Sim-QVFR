@@ -42,6 +42,7 @@ private:
     bool started_ = false;
     std::atomic<double> fixation_{0};
     FixationFilter filter_;
+    std::uint64_t outliersSaid_ = 0;  // filter_.outliers at the last log line
     std::chrono::steady_clock::time_point lastRead_{};
     Queued queued_[8];
     std::uint64_t queuedCount_ = 0;

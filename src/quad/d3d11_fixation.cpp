@@ -12,12 +12,13 @@ bool D3D11Fixation::start(ID3D11Device* device, const char* tag) {
     tag_ = tag;
     started_ = probe_.initialize(device);
     filter_ = {};
+    outliersSaid_ = 0;
     fixation_.store(0);
     queuedCount_ = 0;
     stats_ = {};
     lastRead_ = {};
     logf("%s: %s", tag_,
-         started_ ? "on (the scene depth at the left eye's box centre converges the focus boxes)"
+         started_ ? "on (the scene depth along the left eye's gaze converges the focus boxes)"
                   : "the depth probe is unavailable: the focus boxes stay parallel");
     return started_;
 }
@@ -78,12 +79,13 @@ void D3D11Fixation::frame_end(std::uint64_t logEvery) {
         stats_.maxM = std::max(stats_.maxM, published);
     }
     if (logEvery && stats_.frames % logEvery == 0) {
-        logf("%s: %llu reads of %llu queued (%llu refused), %llu at the sky over the last %llu frames; distance now "
-             "%.2f m (%.2f-%.2f); the left eye's box centre at texel %d,%d",
+        logf("%s: %llu reads of %llu queued (%llu refused), %llu at the sky, %llu left out as outliers (1.5x off the "
+             "median of three) over the last %llu frames; distance now %.2f m (%.2f-%.2f); read at texel %d,%d",
              tag_, static_cast<unsigned long long>(stats_.reads), static_cast<unsigned long long>(stats_.requests),
              static_cast<unsigned long long>(stats_.refused), static_cast<unsigned long long>(stats_.sky),
-             static_cast<unsigned long long>(logEvery), fixation_.load(), stats_.minM < 1e9 ? stats_.minM : 0.0,
-             stats_.maxM, stats_.pixel[0], stats_.pixel[1]);
+             static_cast<unsigned long long>(filter_.outliers - outliersSaid_), static_cast<unsigned long long>(logEvery),
+             fixation_.load(), stats_.minM < 1e9 ? stats_.minM : 0.0, stats_.maxM, stats_.pixel[0], stats_.pixel[1]);
+        outliersSaid_ = filter_.outliers;
         const std::uint64_t frames = stats_.frames;
         stats_ = {};
         stats_.frames = frames;
