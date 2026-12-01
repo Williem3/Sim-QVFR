@@ -248,6 +248,10 @@ struct Experiment {
     // (a lookup took ~1.5 ms of ACE's render thread every frame on the Pimax runtime, 2026-11-03).
     bool gazeThread = true;
     int gazePollHz = 250;
+    // [experiment] gaze_trace=1 (diagnostic, gaze_trace.cpp): every gaze lookup and every frame's gaze pick written to
+    // logs/gaze-trace-*.csv, the drops, jumps and stale gazes counted in the log; Ctrl+Alt+E marks a moment. Changes
+    // nothing on screen (a quad view session also looks the eye gaze extension up, to compare it with the runtime's).
+    bool gazeTrace = false;
     // The focus box's offset, degrees up and right (focus_offset.h): fixed, and added to a tracked gaze.
     std::atomic<int> fixedOffsetY = 0, gazeOffsetY = 0, fixedOffsetX = 0, gazeOffsetX = 0;
     // [quad] gaze_deadzone: the focus box holds still while the gaze stays this many degrees of where it
@@ -412,6 +416,7 @@ struct GazeThread {
     // The thread's last result: the gaze in `base` and the display time it was located at (0: none tracked).
     XrVector3f direction{0, 0, -1};
     XrTime directionTime = 0;
+    XrSpace directionBase = XR_NULL_HANDLE;  // the space `direction` was located in (gaze_trace: a mismatch is counted)
     // For the log: lookups and their time since the last report.
     uint64_t lookups = 0;
     double lookupMs = 0, lookupMaxMs = 0;

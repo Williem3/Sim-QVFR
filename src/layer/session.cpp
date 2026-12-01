@@ -272,6 +272,7 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
     // First: the gaze thread locates spaces in the runtime; nothing of the session may go while it still runs (it crashed
     // inside the runtime at a game exit, 2026-11-10 15:56, with the teardown below under way).
     gaze_thread_stop();
+    gaze_trace_session_ended();  // after the thread: its last lookups written
     native_quad_session_ended();
     hang_watch_disarm();
     ini_worker_sync();  // the menu's and hotkeys' last changes reach the ini

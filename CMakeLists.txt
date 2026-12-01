@@ -195,7 +195,7 @@ set_source_files_properties(src/probe/d3d12_vtable_index.c src/engine/d3d11_vtab
 # quad_flow_test and others). An OBJECT library, not a static one: every object is linked in, including xr_layer.cpp's
 # exported xrNegotiateLoaderApiLayerInterface, which nothing in the DLL references.
 add_library(sim_qvfr_layer OBJECT src/xr_layer.cpp src/layer/globals.cpp src/layer/config.cpp
-  src/layer/gaze_actions.cpp src/layer/gaze.cpp src/layer/quad_state.cpp src/layer/reports.cpp src/layer/session.cpp
+  src/layer/gaze_actions.cpp src/layer/gaze.cpp src/layer/gaze_trace.cpp src/layer/quad_state.cpp src/layer/reports.cpp src/layer/session.cpp
   src/layer/helmet_layer.cpp src/layer/views4.cpp src/layer/views4_d3d11.cpp src/layer/captures.cpp src/layer/visibility_mask.cpp
   src/layer/views.cpp src/layer/live_ini.cpp
   src/layer/hotkey_watch.cpp src/layer/menu.cpp src/layer/overlay.cpp src/layer/optimizer.cpp src/layer/frame.cpp src/layer/native_quad.cpp

@@ -44,6 +44,43 @@ bool gaze_now(XrSession session, XrSpace base, XrTime time, XrVector3f& directio
 void steady_gaze(bool tracked, XrVector3f& direction);
 void gaze_hold_report();
 void gaze_thread_report(double seconds);
+// What the last gaze_now (render thread) did, for the gaze trace: the path, and the result's space, display time, age.
+struct GazeNowInfo {
+    char via = '-';  // 'T': the gaze thread's result, 'D': looked up directly, '-': not called
+    bool ok = false;
+    XrSpace resultBase = XR_NULL_HANDLE;
+    XrTime resultTime = 0;
+    XrVector3f direction{0, 0, -1};
+};
+const GazeNowInfo& gaze_now_info();
+
+// gaze_trace.cpp ([experiment] gaze_trace=1): a per-frame record of the gaze.
+struct GazeTraceFrame {
+    int site = 0;  // 0: views4, 1: stereo (the adapter's QVFR), 2: the API path
+    XrSpace space = XR_NULL_HANDLE;
+    XrTime time = 0;
+    XrQuaternionf head{0, 0, 0, 1};  // the eyes' middle orientation in `space`
+    char source = 'C';               // R runtime focus region, E eye gaze extension, N runtime gaze, C none (fixed box)
+    bool regionHave = false, regionExact = false;
+    float regionTan[2][2] = {};      // the runtime focus regions' centres (tangents), each eye
+    bool runtimeOk = false;          // the runtime's gaze (native quad, foveated) at this time and space
+    XrVector3f runtimeDir{0, 0, -1};
+    XrVector3f raw{0, 0, -1}, held{0, 0, -1};  // before and after the dead-zone
+    bool holdMoved = false;
+    bool gazing = false;
+    double distance = 0;
+    bool fromGame = false;
+    float tan[2][2] = {};
+    bool valid[2] = {};
+};
+bool gaze_trace_on();
+void gaze_trace_frame(GazeTraceFrame& frame);
+// From the gaze thread or the direct lookup: 'T' or 'D', the lookup in the game's space; then (the thread) the same gaze
+// in a VIEW space of the trace's own (ok false: none), the lookup's time and the gap since the thread's last.
+void gaze_trace_lookup(char path, XrSpace base, XrTime time, XrResult result, XrSpaceLocationFlags flags,
+                       const XrQuaternionf& orientation, double ms);
+void gaze_trace_view(XrTime time, XrResult result, XrSpaceLocationFlags flags, const XrQuaternionf& orientation);
+void gaze_trace_session_ended();
 
 // quad_state.cpp
 SessionGraphics session_graphics_now();

@@ -459,6 +459,10 @@ void load_experiment() {
     game->qvfr_set_look(settings.feather, settings.cornerRadius, settings.border, settings.borderColor);
     experiment.gaze = settings.gaze;
     experiment.gazeThread = GetPrivateProfileIntW(L"quad", L"gaze_thread", 1, ini.c_str()) != 0;
+    experiment.gazeTrace = GetPrivateProfileIntW(L"experiment", L"gaze_trace", 0, ini.c_str()) != 0;
+    if (experiment.gazeTrace)
+        log_line("experiment: gaze trace on ([experiment] gaze_trace=1): every gaze lookup and pick to "
+                 "logs/gaze-trace-*.csv, events and summaries here; nothing on screen changes");
     experiment.views4Converge = GetPrivateProfileIntW(L"experiment", L"views4_converge", 1, ini.c_str()) != 0;
     {
         wchar_t text[32] = {};

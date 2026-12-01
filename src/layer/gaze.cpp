@@ -17,7 +17,14 @@ namespace {
 
 constexpr XrDuration kGazeHoldNs = 500'000'000;  // keep the last gaze this long, then recentre
 
+GazeNowInfo lastGazeNow;  // render thread (gaze_now)
+
+// gaze_trace: the trace's own VIEW space (the gaze thread's), the eye-in-head gaze straight from the runtime.
+XrSpace traceView = XR_NULL_HANDLE;
+
 }  // namespace
+
+const GazeNowInfo& gaze_now_info() { return lastGazeNow; }
 
 // Gaze direction in `base` at `time`; false while gaze is not tracked (then the last tracked
 // direction is used for a short while, then straight ahead).
@@ -43,9 +50,11 @@ bool gaze_direction(XrSession session, XrSpace base, XrTime time, XrVector3f& di
     ++gaze.queries;
     if (experiment.gaze)
         ++gaze.wantedQueries;
-    const bool ok = XR_SUCCEEDED(next.LocateSpace(gaze.space, base, time, &location)) &&
-                    (location.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
+    const XrResult located = next.LocateSpace(gaze.space, base, time, &location);
+    const bool ok = XR_SUCCEEDED(located) && (location.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
                     (location.locationFlags & XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT);
+    if (experiment.gazeTrace)
+        gaze_trace_lookup('D', base, time, located, location.locationFlags, location.pose.orientation, 0);
     if (ok) {
         ++gaze.tracked;
         gaze.direction = rotate(location.pose.orientation, {0, 0, -1});
@@ -158,11 +167,29 @@ void gaze_thread_run() {
             XrSpaceLocation location{XR_TYPE_SPACE_LOCATION};
             const auto t0 = std::chrono::steady_clock::now();
             const XrResult located = next.LocateSpace(space, base, time, &location);
+            const double lookupMs =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (experiment.gazeTrace) {
+                gaze_trace_lookup('T', base, time, located, location.locationFlags, location.pose.orientation, lookupMs);
+                // The same gaze against VIEW: what the tracker says, eye-in-head, whatever space the game uses.
+                if (!traceView && next.CreateReferenceSpace) {
+                    XrReferenceSpaceCreateInfo viewInfo{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+                    viewInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+                    viewInfo.poseInReferenceSpace.orientation.w = 1;
+                    if (XR_FAILED(next.CreateReferenceSpace(session, &viewInfo, &traceView)))
+                        traceView = XR_NULL_HANDLE;
+                }
+                if (traceView) {
+                    XrSpaceLocation inView{XR_TYPE_SPACE_LOCATION};
+                    const XrResult rv = next.LocateSpace(space, traceView, time, &inView);
+                    gaze_trace_view(time, rv, inView.locationFlags, inView.pose.orientation);
+                }
+            }
             locating.unlock();
             const bool ok = XR_SUCCEEDED(located) &&
                             (location.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
                             (location.locationFlags & XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT);
-            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            const double ms = lookupMs;
             gaze_untracked_check(session, ok, located, location.locationFlags);
             const XrVector3f direction = rotate(location.pose.orientation, {0, 0, -1});
             bool first = false;
@@ -188,6 +215,7 @@ void gaze_thread_run() {
             if (ok && gazeThread.base) {  // not if the space went meanwhile (layerDestroySpace cleared it)
                 gazeThread.direction = direction;
                 gazeThread.directionTime = time;
+                gazeThread.directionBase = base;
             }
             ++gazeThread.lookups;
             gazeThread.lookupMs += ms;
@@ -212,12 +240,17 @@ void gaze_thread_stop() {
     gazeThread.wake.notify_all();
     if (thread.joinable())
         thread.join();
+    if (traceView && next.DestroySpace) {  // the trace's VIEW space, the thread gone
+        next.DestroySpace(traceView);
+        traceView = XR_NULL_HANDLE;
+    }
     std::lock_guard guard(gazeThread.mutex);  // ready for the next session
     gazeThread.stop = false;
     gazeThread.session = XR_NULL_HANDLE;
     gazeThread.base = XR_NULL_HANDLE;
     gazeThread.time = gazeThread.directionTime = 0;
     gazeThread.direction = {0, 0, -1};
+    gazeThread.directionBase = XR_NULL_HANDLE;
     gazeThread.lookups = 0;
     gazeThread.lookupMs = gazeThread.lookupMaxMs = 0;
 }
@@ -233,8 +266,15 @@ bool gaze_now(XrSession session, XrSpace base, XrTime time, XrVector3f& directio
         syncsOwn = gaze.syncsOwn && gaze.appSyncs == 0;
         threaded = gaze.attached && (gaze.appSyncs > 0 || syncsOwn);
     }
-    if (!threaded)
-        return gaze_direction(session, base, time, direction);
+    if (!threaded) {
+        const bool ok = gaze_direction(session, base, time, direction);
+        lastGazeNow = {'D', ok, base, ok ? time : 0, direction};
+        if (ok) {
+            std::lock_guard guard(gaze.mutex);
+            lastGazeNow.resultTime = gaze.directionTime;
+        }
+        return ok;
+    }
     std::lock_guard guard(gazeThread.mutex);
     gazeThread.session = session;
     gazeThread.base = base;
@@ -244,9 +284,11 @@ bool gaze_now(XrSession session, XrSpace base, XrTime time, XrVector3f& directio
         logf("gaze: looked up on the layer's own thread at %d Hz (gaze_thread)%s", experiment.gazePollHz,
              syncsOwn ? ", which syncs the layer's action set itself (the game syncs none)" : "");
     }
+    lastGazeNow = {'T', false, gazeThread.directionBase, gazeThread.directionTime, gazeThread.direction};
     if (gazeThread.directionTime == 0 || time - gazeThread.directionTime > kGazeHoldNs)
         return false;
     direction = gazeThread.direction;
+    lastGazeNow.ok = true;
     return true;
 }
 
