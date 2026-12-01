@@ -918,6 +918,11 @@ void focus_rebuild(const char* why) {
     drop(focus.dlssOut);
     drop(focus.dlssOutAuto);
     drop(focus.casOut);
+    drop(focus.dlssRightColor);
+    drop(focus.dlssRightDepth);
+    drop(focus.dlssRightMotion);
+    drop(focus.dlssRightOut);
+    focus.dlssRightColorSrc = focus.dlssRightDepthSrc = focus.dlssRightMotionSrc = nullptr;
     focus.packColour = focus.packVelocityTwin = focus.packFlagsTwin = nullptr;
     focus.packW = focus.packH = focus.packOutW = focus.packOutH = 0;
     for (int e = 0; e < 2; ++e) {
