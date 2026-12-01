@@ -178,6 +178,9 @@ Sim-QVFR is free to use, change and share for any **noncommercial** purpose unde
 Required Notice: Copyright (c) 2026 Williem3 (https://github.com/Williem3/Sim-QVFR)
 ```
 
+The mod SDK is the exception: everything in `sdk/`, and its headers `src/mod_api/mod_api.h`, `mod.hpp` and
+`mod_status.hpp`, are under the MIT licence ([sdk/LICENSE](sdk/LICENSE)), so mods built with it may use any licence.
+
 Third-party parts keep their own licences: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Releases built
 with DLSS contain NVIDIA's DLSS SDK (its NGX library in `sim-qvfr.dll`, and `nvngx_dlss.dll`). These parts are
 NVIDIA's and aren't covered by the PolyForm licence. Their terms are in

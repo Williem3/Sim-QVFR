@@ -29,7 +29,7 @@
       }
     },
     "patchesGameCode": {
-      "description": "true when the mod changes the game's own code or memory (writes to it, hooks its functions), beyond the API calls Sim-QVFR's services observe. Required honesty, not a permission: the launcher shows a Patches game code pill and asks the player to confirm it on approval, the core never loads the mod while a game's anti-cheat runs (no Allow online), and it is never curated. Default false.",
+      "description": "true when the mod changes the game's own code or memory (writes to it, hooks its functions). Hooking the graphics API (D3D11, D3D12, DXGI) isn't patching game code. Required for a game with an anti-cheat, and honest for any game; not a permission: the launcher shows a Patches game code pill and asks the player to confirm it on approval, the core never loads the mod while a game's anti-cheat runs (no Allow online), and it is never curated. Default false.",
       "type": "boolean"
     },
     "abi": {
@@ -73,7 +73,7 @@
           "pattern": "^(https://github\\.com/)?[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}/?$"
         },
         "asset": {
-          "description": "Your release zip's name, with one * for the version: \"community-demo-beta-*.zip\" matches community-demo-beta-0.2.0.zip (version 0.2.0). Always a zip (your mod's folder: its DLL, mod.json, settings and SHA256.txt), never a bare DLL.",
+          "description": "Your release zip's name, with one * for the version: \"sqvfr-mod-mymod-*.zip\" matches sqvfr-mod-mymod-0.2.0.zip (version 0.2.0), the name sqvfr_add_mod gives it. Always a zip (your mod's folder: its DLL, mod.json, settings and SHA256.txt), never a bare DLL.",
           "type": "string",
           "pattern": "^[A-Za-z0-9._-]*\\*[A-Za-z0-9._-]*\\.[zZ][iI][pP]$"
         },
@@ -95,7 +95,7 @@
       "pattern": "^[^\\\\/:]{1,60}\\.[dD][lL][lL]$"
     },
     "games": {
-      "description": "The games it is for. An entry with just an id names a game Sim-QVFR already has (ats, ets2, lmu, ace, acc, xplane): the mod's settings show there. An entry with an exe adds a NEW game: the launcher lists it, and the core loads this mod when that exe starts OpenXR. A mod can't take a game Sim-QVFR has (its id or exe), nor another mod's.",
+      "description": "The games it is for. An entry with just an id names a game Sim-QVFR already has (acc, ace, ats, ets2, lmu, rf2, xplane: AGENTS.md section 1): the mod's settings show there, and the core never loads the mod's DLL in it. An entry with an exe adds a NEW game: the launcher lists it, and the core loads this mod when that exe starts OpenXR. A mod can't take a game Sim-QVFR has (its id or exe), nor another mod's.",
       "type": "array",
       "items": {
         "type": "object",
