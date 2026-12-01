@@ -199,6 +199,12 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
         if (binding && binding->type == XR_TYPE_GRAPHICS_BINDING_D3D11_KHR) {
             ID3D11Device* device = reinterpret_cast<const XrGraphicsBindingD3D11KHR*>(binding)->device;
             d3d11_capture_start(device, experiment.d3d11CaptureFrame);
+            // The focus-image path (a mod's focus_images table) composes on D3D12 only: a D3D11 game that took it gets
+            // no focus views (its eyes go out as drawn), and the log says why.
+            if (experiment.apiPath)
+                logf("session: %ls's mod offers focus images, a D3D12 path, but the game is D3D11: no QVFR this session "
+                     "(a D3D11 mod returns no focus_images table)",
+                     game->info()->name);
             if (experiment.views4ComposeD3D11 || game->observes_d3d11() || game->adapter_qvfr())
                 game->d3d11_session(device);
             cheeky_session_d3d11(device);  // when Cheeky runs in this game (loads_cheeky)

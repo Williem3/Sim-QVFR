@@ -91,9 +91,17 @@ bool qvfr_off_take_notice(QvfrOffNotice* out) {
 }
 
 void qvfr_off_test_load(const wchar_t* ini) {
-    if (!kDevBuild || !ini || !*ini)
+    if (!ini || !*ini)
         return;
     const int v = static_cast<int>(GetPrivateProfileIntW(L"experiment", L"qvfr_off_test", 0, ini));
+    if (!kDevBuild) {  // a release (nightly or stable): the switch is ignored, and the log says so once
+        static std::atomic<bool> said{false};
+        if (v > 0 && !said.exchange(true, std::memory_order_relaxed))
+            logf("qvfr off test: [experiment] qvfr_off_test=%d ignored: only a core built from Sim-QVFR's source "
+                 "(a development build) honours it",
+                 v);
+        return;
+    }
     if (v <= 0 || v == testValue.load(std::memory_order_relaxed))  // (read again by load_experiment after an early load)
         return;
     testValue.store(v, std::memory_order_relaxed);
