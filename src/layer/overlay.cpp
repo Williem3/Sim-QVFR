@@ -263,8 +263,8 @@ namespace {
 bool osd_compact() { return osd.placement.compact && !osd.placement.abTable; }
 
 void osd_place() {
-    const bool notice = notice_pending(), compact = !notice && osd_compact();
-    const OsdPlacement& p = notice ? kNoticePlacement : osd.placement;
+    const bool noticeShown = notice_pending(), compact = !noticeShown && osd_compact();
+    const OsdPlacement& p = noticeShown ? kNoticePlacement : osd.placement;
     const int w = compact ? kOsdCompactWidth : kOsdWidth, h = compact ? kOsdCompactHeight : kOsdHeight;
     const MenuPose pose = menu_pose({p.yaw, p.pitch, p.width}, static_cast<float>(h) / w);
     osd.layer.pose.position = {pose.position[0], pose.position[1], pose.position[2]};
