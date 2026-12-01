@@ -150,19 +150,19 @@ std::wstring scs_taa_line(const ScsAaChange& c) {
     switch (c.outcome) {
         case ScsAaChange::Outcome::alreadyTaa: return L"anti-aliasing: TAA already (r_aa 5 in " + c.file + L")";
         case ScsAaChange::Outcome::set:
-            return L"anti-aliasing: set to TAA for DLSS (r_aa " + was + L" -> 5 in " + c.file + L"; the file before it: " +
+            return L"anti-aliasing: set to TAA for DLSS/FSR (r_aa " + was + L" -> 5 in " + c.file + L"; the file before it: " +
                    c.backup + L")";
         case ScsAaChange::Outcome::wouldSet:
-            return L"anti-aliasing: a real launch would set it to TAA for DLSS (r_aa " + was + L" -> 5 in " + c.file + L")";
+            return L"anti-aliasing: a real launch would set it to TAA for DLSS/FSR (r_aa " + was + L" -> 5 in " + c.file + L")";
         case ScsAaChange::Outcome::noFile:
             return L"anti-aliasing: NOT set (no " + c.file +
-                   L": the game hasn't saved its settings yet); DLSS waits for TAA (set it in the game's graphics options)";
+                   L": the game hasn't saved its settings yet); DLSS/FSR waits for TAA (set it in the game's graphics options)";
         case ScsAaChange::Outcome::noLine:
             return L"anti-aliasing: NOT set (no r_aa line in " + c.file +
-                   L"); DLSS waits for TAA (set it in the game's graphics options)";
+                   L"); DLSS/FSR waits for TAA (set it in the game's graphics options)";
         default:
             return L"anti-aliasing: NOT set (" + c.file + L": " + c.error +
-                   L"); DLSS waits for TAA (set it in the game's graphics options)";
+                   L"); DLSS/FSR waits for TAA (set it in the game's graphics options)";
     }
 }
 

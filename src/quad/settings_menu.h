@@ -218,7 +218,8 @@ struct MenuLaunch {
     // That DLSS runs inside the game's own anti-aliasing chain (games::dlss_in_game_chain: the SCS games): it needs the
     // game's TAA, and has no texture sharpening, light glow or DLSS-NR (the page leaves them out and says so).
     bool dlssInGameChain = false;
-    // AMD FSR may run those views instead (the game's experiment key, LMU: [experiment] lmu_fsr=1): the page's Upscaler.
+    // AMD FSR may run those views instead: the page's Upscaler. The SCS games always (dlssInGameChain); LMU with its
+    // experiment key ([experiment] lmu_fsr=1).
     bool fsr = false;
     // AMD FSR runs them: no NVIDIA RTX card on this PC (experimental). The page is FSR's, without NGX's presets.
     bool fsrPc = false;

@@ -1520,6 +1520,41 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                       line_of(am, MenuItem::DlssOn).label == L"Use FSR" && line_of(am, MenuItem::DlssFocusMode).value == L"Native AA",
                   "FSR without an RTX card: the card FSR's, its switch Use FSR, Native AA, no presets or Upscaler row");
         }
+        {  // ATS, ETS2 on an RTX PC (DLSS in the game's chain; MenuLaunch::fsr set for them by layer/menu.cpp): DLSS or
+           // FSR live, the chain's own rows under each
+            SettingsMenu sm = dm;
+            sm.launch.dlssInGameChain = true;
+            sm.launch.fsr = true;
+            sm.values.dlss.upscaler = 0;
+            sm.values.dlss.focusScale = 67;
+            check(at(sm, MenuItem::DlssUpscaler) == at(sm, MenuItem::DlssOn) + 1 && has(sm, MenuItem::DlssFocusPreset) &&
+                      has(sm, MenuItem::DlssEyePreset) && !has(sm, MenuItem::DlssSharpening) &&
+                      !has(sm, MenuItem::DlssLightGlow),
+                  "SCS games on RTX: the Upscaler row, DLSS's presets, no texture sharpening or light glow");
+            pick(sm, MenuItem::DlssUpscaler);
+            menu_key(sm, MenuKey::Right);
+            const auto notes_have = [&](const wchar_t* start) {
+                for (const std::wstring& n : menu_notes(sm))
+                    if (n.rfind(start, 0) == 0)
+                        return true;
+                return false;
+            };
+            check(sm.values.dlss.upscaler == 1 && line_of(sm, MenuItem::HeadDlss).label == L"FSR" &&
+                      line_of(sm, MenuItem::DlssOn).label == L"Use FSR",
+                  "SCS games: Right takes AMD FSR live: the card FSR's");
+            check(has(sm, MenuItem::DlssUpscaler) && at(sm, MenuItem::DlssFocusMode) == at(sm, MenuItem::DlssUpscaler) + 1 &&
+                      !has(sm, MenuItem::DlssFocusPreset) && !has(sm, MenuItem::DlssEyePreset) &&
+                      !has(sm, MenuItem::DlssSharpening) && !has(sm, MenuItem::DlssLightGlow),
+                  "SCS games under FSR: the Upscaler row, then its focus modes only");
+            check(line_of(sm, MenuItem::DlssFocusMode).value == L"Quality (67%)", "SCS games under FSR: 67% reads Quality");
+            check(notes_have(L"Focus view drawn smaller and upscaled by FSR") &&
+                      !notes_have(L"Focus view drawn smaller and upscaled by DLSS"),
+                  "SCS games under FSR: the upscale note names FSR");
+            sm.values.dlss.focusScale = 100;
+            check(line_of(sm, MenuItem::DlssFocusMode).value == L"Native AA" &&
+                      !notes_have(L"Focus view drawn smaller"),
+                  "SCS games under FSR at 100%: Native AA, no upscale note");
+        }
 
         const std::wstring ini = temp_path(L"simqvfr-menu-dlss.ini");
         DeleteFileW(ini.c_str());

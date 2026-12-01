@@ -583,8 +583,9 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
         say(L"  set " + name + L"=" + value);
 
     const bool gameRunning = process_running(info.exeName), steamRunning = process_running(L"steam.exe");
-    // The SCS games' own DLSS runs inside their TAA chain: with QVFR and DLSS on, the game's anti-aliasing set to TAA in
-    // its config.cfg before the start (scs_game_config.h: one line, a backup first; a dry run only says).
+    // The SCS games' own DLSS or AMD FSR runs inside their TAA chain: with QVFR and [dlss] on (either upscaler), the
+    // game's anti-aliasing set to TAA in its config.cfg before the start (scs_game_config.h: one line, a backup first; a
+    // dry run only says).
     const bool scsTaa = games::dlss_in_game_chain(info.features) && !baseline && !mode.empty() && mode != L"off" &&
                         simqvfr::read_dlss_settings(iniCopy.c_str()).on;
     if (scsTaa && (dryRun || gameRunning))
