@@ -118,6 +118,21 @@ const GameInfo* listed_by_exe(const wchar_t* exe) {
     return nullptr;
 }
 
+// An exe that is a listed game's anti-cheat process or bootstrapper, or a well-known anti-cheat: never a mod's game
+// (it would start another game protected, outside the launcher's own anti-cheat path).
+bool anticheat_exe(const wchar_t* exe) {
+    if (known_anticheat(exe))
+        return true;
+    for (const GameInfo* g : listed) {
+        if (g->antiCheatStart && _wcsicmp(exe, g->antiCheatStart) == 0)
+            return true;
+        for (const wchar_t* const* a = g->antiCheat; a && *a; ++a)
+            if (_wcsicmp(exe, *a) == 0)
+                return true;
+    }
+    return false;
+}
+
 GameFeatures features_of(const json::Value* f) {
     GameFeatures out{};
     if (!f || f->type != json::Value::Type::Object)
@@ -183,7 +198,8 @@ int add_games_of(const std::filesystem::path& modFolder) {
         const std::string id = g.string_at("id");
         const std::wstring exe = clean(g.string_at("exe"), 64);
         // An entry without an exe names a game Sim-QVFR has: the mod's settings show there; nothing to add.
-        if (!name_ok(id) || exe.empty() || !exe_ok(exe) || listed_by_id(id.c_str()) || listed_by_exe(exe.c_str()))
+        if (!name_ok(id) || exe.empty() || !exe_ok(exe) || listed_by_id(id.c_str()) || listed_by_exe(exe.c_str()) ||
+            anticheat_exe(exe.c_str()))
             continue;
         OwnedGame& o = modGames.emplace_back();
         o.id = id;
@@ -213,8 +229,9 @@ int add_games_of(const std::filesystem::path& modFolder) {
             o.antiCheatList.push_back(a.c_str());
         // The anti-cheat's bootstrapper (a file name beside the exe), only with anti-cheat processes to watch: with it,
         // the player may choose Run with anti-cheat for the game, as for Sim-QVFR's own (adapters.cpp anticheat_gate).
-        if (const std::wstring start = clean(g.string_at("antiCheatStart"), 64); !o.antiCheat.empty() && exe_ok(start))
-            o.antiCheatStart = start;
+        if (const std::wstring start = clean(g.string_at("antiCheatStart"), 64);
+            !o.antiCheat.empty() && exe_ok(start) && _wcsicmp(start.c_str(), exe.c_str()) != 0)
+            o.antiCheatStart = start;  // (never the game's own exe: that would be a launch with no anti-cheat)
         o.antiCheatList.push_back(nullptr);
         o.info.id = o.id.c_str();
         o.info.name = o.name.c_str();
@@ -356,17 +373,46 @@ bool supported_build(const GameInfo& game, const std::string& sha256) {
     return false;
 }
 
-bool anticheat_chosen(const wchar_t* ini) {
-    return ini && *ini && GetPrivateProfileIntW(L"launcher", L"anticheat", 0, ini) != 0;
+std::wstring anticheat_key(const GameInfo& game) { return L"anticheat_" + wide_id(game); }
+
+bool anticheat_chosen(const wchar_t* ini, const GameInfo& game) {
+    if (!ini || !*ini || !game.id)
+        return false;
+    wchar_t value[8] = {};
+    GetPrivateProfileStringW(L"launcher", anticheat_key(game).c_str(), L"", value, 8, ini);
+    if (*value)
+        return std::wcscmp(value, L"1") == 0;
+    if (mod_game(&game))  // a mod's game: its own opt-in only
+        return false;
+    return GetPrivateProfileIntW(L"launcher", L"anticheat", 0, ini) != 0;  // the shared switch from before, carried over
+}
+
+bool known_anticheat(const wchar_t* processName) {
+    static const wchar_t* const kKnown[] = {
+        L"EasyAntiCheat.exe", L"EasyAntiCheat_EOS.exe", L"EasyAntiCheat_launcher.exe", L"start_protected_game.exe",
+        L"BEService.exe", L"BEService_x64.exe", L"BEDaisy.exe", L"vgc.exe", L"vgtray.exe",
+        L"EAAntiCheat.GameService.exe", L"EAAntiCheat.GameServiceLauncher.exe", L"FACEIT.exe", L"faceitservice.exe",
+        L"xigncode.exe", L"GameGuard.des", L"nProtect.exe", L"mhyprot.exe", L"PnkBstrA.exe", L"PnkBstrB.exe"};
+    if (!processName || !*processName)
+        return false;
+    for (const wchar_t* k : kKnown)
+        if (_wcsicmp(processName, k) == 0)
+            return true;
+    return false;
 }
 
 bool anticheat_running(const GameInfo& game, std::wstring& found) {
     found.clear();
-    if (!game.antiCheat)
+    const bool modGame = mod_game(&game) != nullptr;  // its own list, and the well-known anti-cheats; fails closed
+    if (!game.antiCheat && !modGame)
         return false;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE)
-        return false;
+    if (snap == INVALID_HANDLE_VALUE) {
+        if (!modGame)
+            return false;
+        found = L"(the process list couldn't be read)";
+        return true;
+    }
     const DWORD self = GetCurrentProcessId();
     DWORD parent = 0;
     PROCESSENTRY32W e = {sizeof(e)};
@@ -374,14 +420,15 @@ bool anticheat_running(const GameInfo& game, std::wstring& found) {
         if (e.th32ProcessID == self)
             parent = e.th32ParentProcessID;
     e = {sizeof(e)};
-    for (BOOL ok = Process32FirstW(snap, &e); ok && found.empty(); ok = Process32NextW(snap, &e))
-        for (const wchar_t* const* name = game.antiCheat; *name; ++name)
-            if (_wcsicmp(e.szExeFile, *name) == 0) {
-                // A bootstrapper that is still up, anywhere, counts too: it may have started this process and its
-                // parent link can't be told from a reused PID.
-                found = std::wstring(e.szExeFile) + (e.th32ProcessID == parent ? L" (started this game)" : L"");
-                break;
-            }
+    for (BOOL ok = Process32FirstW(snap, &e); ok && found.empty(); ok = Process32NextW(snap, &e)) {
+        bool match = modGame && known_anticheat(e.szExeFile);
+        for (const wchar_t* const* name = game.antiCheat; !match && name && *name; ++name)
+            match = _wcsicmp(e.szExeFile, *name) == 0;
+        // A bootstrapper that is still up, anywhere, counts too: it may have started this process and its parent link
+        // can't be told from a reused PID.
+        if (match)
+            found = std::wstring(e.szExeFile) + (e.th32ProcessID == parent ? L" (started this game)" : L"");
+    }
     CloseHandle(snap);
     return !found.empty();
 }

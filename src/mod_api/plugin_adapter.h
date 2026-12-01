@@ -8,6 +8,7 @@
 #include <string>
 
 #include "../games/adapter.h"
+#include "../log.h"
 #include "mod_api.h"
 #include "mod_ext.h"
 #include "mod_guard.h"
@@ -111,6 +112,12 @@ public:
     const SqvfrMod& table() const { return *mod_; }
     // Its fail-soft state (mod_guard.h): off once one of its entries faulted.
     const ModGuard& guard() const { return *guard_; }
+    // Turns the mod off for the rest of the session, as a fault would (its entries answer as if null, its callbacks are
+    // skipped), for `why` (the anti-cheat came up after it loaded). Its own hooks into the game, if any, aren't undone.
+    void turn_off(const char* why) {
+        if (!guard_->off.exchange(true))
+            logf("mod: %s off for the rest of this session: %s", guard_->id.c_str(), why ? why : "");
+    }
 
 private:
     PluginAdapter(const games::GameInfo* game, const SqvfrMod* mod)

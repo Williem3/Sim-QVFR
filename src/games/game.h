@@ -139,25 +139,41 @@ inline std::wstring wide_id(const GameInfo& game) {
     return std::wstring(game.id, game.id + std::char_traits<char>::length(game.id));
 }
 
-// [launcher] anticheat=1 in the ini (the launcher's Games pane): the user runs Sim-QVFR with the game's anti-cheat.
-bool anticheat_chosen(const wchar_t* ini);
+// Run with anti-cheat for `game` (the launcher's Online racing card), per game: [launcher] anticheat_<id>. Without that
+// key, one of Sim-QVFR's own games takes the old shared [launcher] anticheat (so a choice made before it was per game
+// carries over); a game a community mod adds never does: it needs its own anticheat_<id>=1.
+bool anticheat_chosen(const wchar_t* ini, const GameInfo& game);
+// The key anticheat_chosen reads for `game`: "anticheat_<id>".
+std::wstring anticheat_key(const GameInfo& game);
+
+// The environment variable the launcher sets for the game's process: SIM_QVFR_LAUNCH "direct" when it started the
+// game's exe itself (no anti-cheat), "anticheat" when it started it through the anti-cheat's bootstrapper.
+inline constexpr wchar_t kLaunchVariable[] = L"SIM_QVFR_LAUNCH";
 
 // What a launch's anti-cheat decides (adapters.cpp adapter_for). `running`: one of the game's anti-cheat processes runs
-// (anticheat_running); `chosen`: [launcher] anticheat=1; `start`: the game has an anti-cheat bootstrapper
-// (GameInfo::antiCheatStart); `modGame`: a game a community mod adds. `guarded`: Sim-QVFR only logs (nothing of ours in
-// the game). `online`: the game's mod is judged as in an anti-cheat-protected launch (mod_trust.h: only a signed mod
-// the player allowed online, that patches no game code): a mod-added game launched through its bootstrapper is,
-// even before its anti-cheat process shows, so the rule fails closed.
+// (anticheat_running); `chosen`: Run with anti-cheat (anticheat_chosen); `start`: the game has an anti-cheat
+// bootstrapper (GameInfo::antiCheatStart); `modGame`: a game a community mod adds; `declares`: its mod.json names
+// anti-cheat processes (GameInfo::antiCheat); `directLaunch`: the launcher marked this launch as its own direct start of
+// the exe (kLaunchVariable "direct"). `guarded`: Sim-QVFR only logs (nothing of ours in the game). `online`: the game's
+// mod is judged as in an anti-cheat-protected launch (mod_trust.h: only a signed mod the player allowed online, that
+// patches no game code). For a mod's game it fails closed: online when the anti-cheat runs, when started through its
+// bootstrapper, and, for a game that declares an anti-cheat, whenever the launcher didn't mark a direct start (started
+// from Steam, the variable lost). Sim-QVFR's own games: as before (online exactly when the anti-cheat runs).
 struct AntiCheatGate {
     bool guarded = false;
     bool online = false;
 };
-inline AntiCheatGate anticheat_gate(bool running, bool chosen, bool start, bool modGame) {
+inline AntiCheatGate anticheat_gate(bool running, bool chosen, bool start, bool modGame, bool declares = false,
+                                    bool directLaunch = false) {
     AntiCheatGate g;
     g.guarded = running && !(chosen && start);
-    g.online = running || (modGame && chosen && start);
+    g.online = running || (modGame && ((chosen && start) || (declares && !directLaunch)));
     return g;
 }
+
+// A process name of a well-known anti-cheat (EasyAntiCheat, BattlEye, ...), checked for every game a mod adds besides
+// its mod.json's own list, so a mod that leaves its game's anti-cheat out is still judged online.
+bool known_anticheat(const wchar_t* processName);
 
 // The games Sim-QVFR supports, in the launcher's order: its own, then the games community mods add (below).
 const GameInfo* const* all_games(std::size_t& count);
@@ -195,6 +211,8 @@ const GameInfo* current_game();
 // `sha256` (lowercase hex) is one of the game's builds.
 bool supported_build(const GameInfo& game, const std::string& sha256);
 // One of the game's anti-cheat processes (GameInfo::antiCheat) is running or started this process; its name in `found`.
+// For a game a mod adds, a well-known anti-cheat (known_anticheat) counts too, and a process list that can't be read
+// counts as running (fails closed). Sim-QVFR's own games: their own list only, as before.
 bool anticheat_running(const GameInfo& game, std::wstring& found);
 
 }  // namespace simqvfr::games

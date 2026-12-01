@@ -352,7 +352,7 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
     // Seconds before ACE initialises NGX, so Cheeky's hooks see its DLSS features created. Only in a game
     // it's made for, and never in one its anti-cheat protects (running, or [launcher] anticheat=1 chosen).
     std::wstring antiCheat;
-    const bool protectedGame = thisGame && ((thisGame->antiCheatStart && games::anticheat_chosen(live.ini.c_str())) ||
+    const bool protectedGame = thisGame && ((thisGame->antiCheatStart && games::anticheat_chosen(live.ini.c_str(), *thisGame)) ||
                                             games::anticheat_running(*thisGame, antiCheat));
     if (protectedGame && game->loads_cheeky())
         log_line("cheeky: off, the game's anti-cheat protects this launch");

@@ -6,6 +6,7 @@
 #include <fstream>
 #include <mutex>
 #include <sstream>
+#include <vector>
 
 #include "../json.h"
 #include "../log.h"
@@ -99,8 +100,37 @@ std::unique_ptr<PluginAdapter> load_checked_mod(const std::wstring& path, const 
     in.firstPartyPath = firstPartyPath && (shipped_by_package(path, in.mod.sha256) ||
                                            recorded_first_party_update(ini, id, in.mod.sha256));
     in.onlineLaunch = onlineLaunch;
-    // Its tier, from the mod.json beside it: one that patches game code never runs while an anti-cheat runs.
-    in.patchesGameCode = manifest_patches_game_code(std::filesystem::path(path).parent_path().wstring());
+    in.firstPartyId = first_party_mod(id);
+    // Its tier, from the mod.json beside it: one that patches game code never runs while an anti-cheat runs (and,
+    // online, one whose mod.json can't be read doesn't either).
+    const ManifestFlags manifest = read_manifest_flags(std::filesystem::path(path).parent_path().wstring());
+    in.patchesGameCode = manifest.patchesGameCode;
+    in.manifestUnreadable = !manifest.readable;
+    // Online: every other DLL in its folder is held open (others only reading) until the mod is mapped, and must be
+    // signed by the mod's own certificate (Windows loads a mod's imports from its folder).
+    std::vector<HANDLE> companions;
+    if (onlineLaunch) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path dllPath(path);
+        for (fs::directory_iterator it(dllPath.parent_path(), ec), end; !ec && it != end; it.increment(ec))
+            if (_wcsicmp(it->path().extension().c_str(), L".dll") == 0 &&
+                _wcsicmp(it->path().filename().c_str(), dllPath.filename().c_str()) != 0) {
+                HANDLE h = CreateFileW(it->path().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                       FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (h == INVALID_HANDLE_VALUE)
+                    in.foreignCompanion = narrow(it->path().filename().wstring()) + " (can't be opened)";
+                else
+                    companions.push_back(h);
+            }
+        if (in.foreignCompanion.empty())
+            in.foreignCompanion =
+                narrow(foreign_companion_dll(path, in.mod.signatureTrusted ? in.mod.thumbprint : std::wstring()));
+        logf("mod %ls: an online launch: the file %s, signer %ls (%ls)%s", id.c_str(), in.mod.sha256.c_str(),
+             in.mod.signer.empty() ? L"none" : in.mod.signer.c_str(),
+             in.mod.thumbprint.empty() ? L"unsigned" : in.mod.thumbprint.c_str(),
+             in.manifestUnreadable ? ", its mod.json unreadable" : "");
+    }
     // (never a file of the package's own mods folder, whatever folder the user named)
     in.developerFolder = in_developer_folder(path, developer_folder(ini)) && !in_developer_folder(path, mods_folder());
     if (in.developerFolder)
@@ -113,6 +143,8 @@ std::unique_ptr<PluginAdapter> load_checked_mod(const std::wstring& path, const 
         mod = load_mod_dll(path, game, why, narrow(id),
                            verdict.trust == ModTrust::Official || verdict.trust == ModTrust::FirstPartyUnsignedBuild);
     CloseHandle(hold);
+    for (HANDLE h : companions)
+        CloseHandle(h);
     if (mod) {  // its own settings, for the headset menu
         LoadedModSettings settings = read_loaded_mod_settings(id, std::filesystem::path(path).parent_path().wstring());
         if (!settings.error.empty())

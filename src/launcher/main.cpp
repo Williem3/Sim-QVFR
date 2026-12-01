@@ -216,7 +216,7 @@ Options ini_layer_options(const std::wstring& ini, const std::vector<std::wstrin
     const games::GameInfo& game = games::launcher_game();
     const bool dlss = game.features.foveatedDlss;  // Cheeky only in a game that has it
     // Through the game's anti-cheat ([launcher] anticheat=1): Cheeky's layer off (games/game.h antiCheatStart).
-    const bool antiCheat = game.antiCheatStart && games::anticheat_chosen(ini.c_str());
+    const bool antiCheat = game.antiCheatStart && games::anticheat_chosen(ini.c_str(), game);
     return launch_options(read_launcher_layers(ini), dlss && cheeky.load, dlss && cheeky.fg, variable_names(environment),
                           antiCheat);
 }
@@ -435,7 +435,7 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
                     L" in [launcher] of sim-qvfr.ini");
     // [launcher] anticheat=1 (the Games pane), for a game with an anti-cheat bootstrapper: the game starts protected,
     // through the bootstrapper, and the layer runs in it as usual (games/game.h antiCheatStart). The user's risk.
-    const bool viaAntiCheat = info.antiCheatStart && games::anticheat_chosen(settings.c_str());
+    const bool viaAntiCheat = info.antiCheatStart && games::anticheat_chosen(settings.c_str(), info);
     const fs::path bootstrapper = viaAntiCheat ? exe.parent_path() / info.antiCheatStart : fs::path();
     if (viaAntiCheat && !fs::exists(bootstrapper, ec))
         return fail(std::wstring(info.antiCheatStart) + L" not found next to " + exe.wstring() +
@@ -510,6 +510,9 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
     auto variables =
         launch_variables(plan, runFolder.wstring(), iniCopy.wstring(), log.wstring(), runtime_info_path(), ini.wstring(),
                          info.openComposite != nullptr);  // OpenComposite's loader mangles a list of layers
+    // How the launcher starts it: through the anti-cheat's bootstrapper, or the exe itself (games/game.h
+    // kLaunchVariable). The core takes a mod's game as protected unless it sees "direct".
+    variables.emplace_back(games::kLaunchVariable, viaAntiCheat ? L"anticheat" : L"direct");
     // The OpenXR loader prints why it refuses a runtime or a layer (errors on stderr, XR_LOADER_DEBUG's levels on
     // stdout), before any layer runs: a game it fails starts flat with no layer log at all. The game's stdout and stderr
     // go to the run folder (loader_output) for the report, unless the game writes tens of MB there itself

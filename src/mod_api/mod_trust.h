@@ -75,6 +75,11 @@ struct TrustInput {
     bool onlineLaunch = false;   // the game's anti-cheat protects this launch
     bool developerFolder = false; // developer mode: the file is in the user's developer folder (developer_folder)
     bool patchesGameCode = false; // its mod.json's "patchesGameCode" (manifest_patches_game_code)
+    bool firstPartyId = false;    // its id is one of Sim-QVFR's own mods' (first_party_mod)
+    bool manifestUnreadable = false;  // its mod.json couldn't be read or parsed (read_manifest_flags)
+    // Other DLLs in its folder (which Windows would load with it) not signed by its own certificate: the first one's
+    // name, for the log; empty: none (foreign_companion_dll; looked at for an online launch).
+    std::string foreignCompanion;
 };
 
 enum class ModTrust { Official, FirstPartyUnsignedBuild, Community, Refused };
@@ -88,6 +93,16 @@ TrustVerdict decide_mod_trust(const TrustInput& in);
 
 // Whether the mod.json in `modFolder` says "patchesGameCode": true. False when it doesn't, or can't be read.
 bool manifest_patches_game_code(const std::wstring& modFolder);
+// The mod.json in `modFolder` read once: whether it could be read and parsed, and its "patchesGameCode".
+struct ManifestFlags {
+    bool readable = false;
+    bool patchesGameCode = false;
+};
+ManifestFlags read_manifest_flags(const std::wstring& modFolder);
+// The first DLL in `dllPath`'s folder, other than it, that isn't signed (Windows trusting the signature) with the
+// certificate `thumbprint`: its file name; empty when there is none (or `thumbprint` is empty and there are no others).
+// Windows loads a mod's imports from its own folder, so in an online launch they must be its author's too.
+std::wstring foreign_companion_dll(const std::wstring& dllPath, const std::wstring& thumbprint);
 // Whether a mod may ever be listed as Verified / curated by Sim-QVFR: never one that patches game code.
 inline bool may_be_curated(bool patchesGameCode) { return !patchesGameCode; }
 // "patches game code" for the log and reports, or "".

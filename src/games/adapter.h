@@ -390,6 +390,10 @@ public:
 // The adapter for `game` (null: the one that does nothing). Lives for the process.
 GameAdapter& adapter_for(const GameInfo* game);
 
+// xrCreateSession: a mod's game judged offline when its mod loaded is checked again; if its anti-cheat runs now, the
+// mod is turned off for the rest of the session (its entries and callbacks no longer called), and the log says why.
+void anticheat_session_check();
+
 // The layer DLL was loaded early (SIM_QVFR_EARLY=1): the current game's adapter's early_start. From DllMain.
 void early_load();
 

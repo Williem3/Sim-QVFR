@@ -386,6 +386,7 @@ ModStatus mod_status(const ModEntry& mod, const std::wstring& ini, bool coreOffi
                          mod_api::recorded_first_party_update(ini, mod.id, st.facts.sha256));
     in.developerFolder = mod.developer;
     in.patchesGameCode = mod.patchesGameCode;
+    in.firstPartyId = mod_api::first_party_mod(mod.id);
     st.offline = mod_api::decide_mod_trust(in);
     in.onlineLaunch = true;
     st.online = mod_api::decide_mod_trust(in);

@@ -20,6 +20,7 @@
 #include "games/scssoftware/ats/game.h"
 #include "games/scssoftware/ets2/game.h"
 #include "games/adapter.h"
+#include "games/lmu/game.h"
 #include "games/identity_adapter.h"
 #include "games/qvfr_off.h"
 #include "log.h"
@@ -569,6 +570,7 @@ void trust_rules() {
     in.mod.signatureTrusted = true;
     in.mod.thumbprint = official;
     in.coreOfficial = true;
+    in.firstPartyId = true;  // one of Sim-QVFR's own mod ids (under a community id: online_path_fails_closed)
     check(decide_mod_trust(in).trust == ModTrust::Official, "trust: the maintainer's signature is official");
     in.onlineLaunch = true;
     check(decide_mod_trust(in).trust == ModTrust::Official, "trust: and official online too, without an approval");
@@ -689,7 +691,10 @@ void trust_rules() {
         check(decide_mod_trust(d).trust == ModTrust::Refused,
               "trust: not even signed, approved and allowed online, from the developer folder");
         d.mod.thumbprint = official;
-        check(decide_mod_trust(d).trust == ModTrust::Official, "trust: the maintainer's signature stays official there");
+        d.firstPartyId = true;
+        check(decide_mod_trust(d).trust == ModTrust::Refused, "trust: the maintainer's signature from there: never online");
+        d.onlineLaunch = false;
+        check(decide_mod_trust(d).trust == ModTrust::Official, "trust: the maintainer's signature stays official there offline");
     }
     {  // the folder setting: nightly builds only, a full path to a folder that exists; files inside it
         namespace fs = std::filesystem;
@@ -1188,6 +1193,8 @@ void mod_adds_a_game() {
         {"id":"ats"},
         {"id":"lmu2","exe":"Le Mans Ultimate.exe"},
         {"id":"evil","exe":"..\\x.exe"},
+        {"id":"eac","exe":"EasyAntiCheat_EOS.exe"},
+        {"id":"selfstart","exe":"Self.exe","antiCheat":["EasyAntiCheat.exe"],"antiCheatStart":"self.EXE"},
         {"id":"farm","exe":"Farm.exe","steamFolder":"C:\\Windows","steamAppId":"12ab","accent":"green","icon":"..\\x.png",
          "antiCheatStart":"start_protected_game.exe"}]})";
     HANDLE f = CreateFileW((folder + L"\\mod.json").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
@@ -1200,11 +1207,15 @@ void mod_adds_a_game() {
 
     std::size_t before = 0;
     games::all_games(before);
-    check(games::add_mod_games_from(mods) == 2, "a mod adds its new games (not one Sim-QVFR has, nor a bad exe)");
+    check(games::add_mod_games_from(mods) == 3,
+          "a mod adds its new games (not one Sim-QVFR has, nor a bad exe, nor an anti-cheat's exe)");
     check(games::add_mod_games_from(mods) == 0, "read again, nothing is added twice");
     std::size_t after = 0;
     const games::GameInfo* const* all = games::all_games(after);
-    check(after == before + 2 && std::strcmp(all[before]->id, "spacesim") == 0, "listed after Sim-QVFR's own games");
+    check(after == before + 3 && std::strcmp(all[before]->id, "spacesim") == 0, "listed after Sim-QVFR's own games");
+    check(!games::game_by_id("eac"), "an anti-cheat's exe is never a mod's game");
+    const games::GameInfo* self = games::game_by_id("selfstart");
+    check(self && !self->antiCheatStart, "a bootstrapper that is the game's own exe is dropped");
     const games::GameInfo* g = games::game_for_exe(L"spacesim.EXE");
     check(g && g == games::game_by_id("spacesim") && std::wcscmp(g->name, L"Space Sim") == 0 &&
               std::wcscmp(g->steamAppId, L"123456") == 0 && g->features.liveResolution && g->features.helmet &&
@@ -1795,6 +1806,143 @@ void online_path_for_community_mods() {
     check(simqvfr::mod_api::kSignedUpdatesKeepApproval, "signed updates keep their approval (as decided)");
 }
 
+// The online path's fail-closed rules (the security review of 2026-12-01): the verdict for a mod's game, Run with
+// anti-cheat per game, the well-known anti-cheats, an official signature under a community id, an unreadable mod.json,
+// other DLLs in a mod's folder, and a mod turned off when its game's anti-cheat shows after it loaded.
+void online_path_fails_closed() {
+    namespace games = simqvfr::games;
+    using games::anticheat_gate;
+    using simqvfr::mod_api::decide_mod_trust;
+    using simqvfr::mod_api::ModTrust;
+    using simqvfr::mod_api::TrustInput;
+    // The verdict for a mod's game that declares an anti-cheat: online unless the launcher marked a direct start.
+    check(anticheat_gate(false, false, true, true, true, false).online,
+          "a mod's game with an anti-cheat, not marked direct (Steam, the variable lost): judged online");
+    check(!anticheat_gate(false, false, true, true, true, true).online, "marked as the launcher's direct start: offline");
+    check(anticheat_gate(true, false, true, true, true, true).guarded, "its anti-cheat running anyway: only logs");
+    check(!anticheat_gate(false, false, false, true, false, false).online,
+          "a mod's game that declares no anti-cheat, none running: offline");
+    for (int declares = 0; declares < 2; ++declares)
+        for (int direct = 0; direct < 2; ++direct)
+            for (int running = 0; running < 2; ++running) {
+                const auto g = anticheat_gate(running != 0, false, false, false, declares != 0, direct != 0);
+                check(g.guarded == (running != 0) && g.online == (running != 0),
+                      "Sim-QVFR's own games: the new inputs change nothing");
+            }
+
+    // Well-known anti-cheats, for every mod's game.
+    check(games::known_anticheat(L"EasyAntiCheat_EOS.exe") && games::known_anticheat(L"beservice.EXE") &&
+              !games::known_anticheat(L"SpaceSim.exe") && !games::known_anticheat(L""),
+          "known anti-cheat process names, any case");
+
+    // Run with anti-cheat per game: a first-party game takes the old shared switch until it has its own key; a mod's
+    // game never does.
+    {
+        wchar_t temp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, temp);
+        const std::wstring ini = std::wstring(temp) + L"sqvfr-anticheat-test.ini";
+        DeleteFileW(ini.c_str());
+        WritePrivateProfileStringW(L"launcher", L"anticheat", L"1", ini.c_str());
+        check(games::anticheat_chosen(ini.c_str(), ::lmu::kGame), "a choice made before it was per game carries over");
+        check(games::anticheat_key(::lmu::kGame) == L"anticheat_lmu", "the per-game key");
+        WritePrivateProfileStringW(L"launcher", L"anticheat_lmu", L"0", ini.c_str());
+        check(!games::anticheat_chosen(ini.c_str(), ::lmu::kGame), "the game's own key decides once it has one");
+        WritePrivateProfileStringW(L"launcher", L"anticheat_lmu", L"1", ini.c_str());
+        WritePrivateProfileStringW(L"launcher", L"anticheat", L"0", ini.c_str());
+        check(games::anticheat_chosen(ini.c_str(), ::lmu::kGame), "and on");
+        const games::GameInfo* mod = games::game_by_id("spacesim");  // mod_adds_a_game's
+        if (mod) {
+            WritePrivateProfileStringW(L"launcher", L"anticheat", L"1", ini.c_str());
+            check(!games::anticheat_chosen(ini.c_str(), *mod), "a mod's game never takes the shared switch");
+            WritePrivateProfileStringW(L"launcher", L"anticheat_spacesim", L"1", ini.c_str());
+            check(games::anticheat_chosen(ini.c_str(), *mod), "a mod's game: its own opt-in");
+        } else {
+            check(false, "mod_adds_a_game's game is listed (run order)");
+        }
+        DeleteFileW(ini.c_str());
+    }
+
+    const std::string hash(64, 'a');
+    const std::wstring official = L"4683DA63C881A76D5A1E803751B481F621ADF9C1";
+    const std::wstring author = L"0123456789ABCDEF0123456789ABCDEF01234567";
+    {  // the maintainer's signature under a community id: refused, online and offline, approved or not
+        TrustInput in;
+        in.mod.sha256 = hash;
+        in.mod.signatureTrusted = true;
+        in.mod.thumbprint = official;
+        in.approval.sha256 = hash;
+        in.approval.online = true;
+        for (int online = 0; online < 2; ++online) {
+            in.onlineLaunch = online != 0;
+            const auto v = decide_mod_trust(in);
+            check(v.trust == ModTrust::Refused && v.why.find("community mod's folder") != std::string::npos,
+                  "an officially signed DLL under a community id is refused, and the log says why");
+        }
+        in.firstPartyId = true;
+        in.onlineLaunch = true;
+        check(decide_mod_trust(in).trust == ModTrust::Official, "under Sim-QVFR's own id it stays official");
+    }
+    {  // online, what can't be checked refuses; offline it doesn't matter
+        TrustInput in;
+        in.mod.sha256 = hash;
+        in.mod.signatureTrusted = true;
+        in.mod.thumbprint = author;
+        in.approval.sha256 = hash;
+        in.approval.online = true;
+        in.onlineLaunch = true;
+        check(decide_mod_trust(in).trust == ModTrust::Community, "signed, approved, allowed online: runs (the base case)");
+        in.manifestUnreadable = true;
+        check(decide_mod_trust(in).trust == ModTrust::Refused, "online: a mod.json that can't be read refuses");
+        in.onlineLaunch = false;
+        check(decide_mod_trust(in).trust == ModTrust::Community, "offline: approval is enough");
+        in.manifestUnreadable = false;
+        in.onlineLaunch = true;
+        in.foreignCompanion = "helper.dll";
+        const auto v = decide_mod_trust(in);
+        check(v.trust == ModTrust::Refused && v.why.find("helper.dll") != std::string::npos,
+              "online: another DLL in its folder not signed by its author refuses, named");
+    }
+    {  // the folder scan and the manifest read
+        namespace fs = std::filesystem;
+        wchar_t tmp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmp);
+        const fs::path folder = fs::path(tmp) / L"sqvfr-companion-test";
+        std::error_code ec;
+        fs::remove_all(folder, ec);
+        fs::create_directories(folder, ec);
+        const auto put = [&](const wchar_t* name, const char* text) {
+            std::ofstream(folder / name, std::ios::binary) << text;
+        };
+        put(L"sim-qvfr-x.dll", "not a real dll");
+        check(simqvfr::mod_api::foreign_companion_dll((folder / L"sim-qvfr-x.dll").wstring(), author).empty(),
+              "a mod's folder with its one DLL: nothing foreign");
+        put(L"helper.dll", "unsigned");
+        check(simqvfr::mod_api::foreign_companion_dll((folder / L"sim-qvfr-x.dll").wstring(), author) == L"helper.dll",
+              "an unsigned second DLL is named");
+        check(!simqvfr::mod_api::read_manifest_flags(folder.wstring()).readable, "no mod.json: not readable");
+        put(L"mod.json", "{ not json");
+        check(!simqvfr::mod_api::read_manifest_flags(folder.wstring()).readable, "a broken mod.json: not readable");
+        put(L"mod.json", R"({"patchesGameCode": "yes"})");
+        check(!simqvfr::mod_api::read_manifest_flags(folder.wstring()).readable, "a flag that isn't a bool: not trusted");
+        put(L"mod.json", R"({"patchesGameCode": true})");
+        const auto flags = simqvfr::mod_api::read_manifest_flags(folder.wstring());
+        check(flags.readable && flags.patchesGameCode, "a good mod.json: read, its flag");
+        fs::remove_all(folder, ec);
+    }
+    {  // a mod turned off for the rest of the session (its game's anti-cheat came up after it loaded)
+        ImagesAdapter none(nullptr);
+        simqvfr::mod_api::AdapterMod mod(none);
+        const SqvfrMod t = sqvfr::mod_table(mod, "testgame");
+        std::string why;
+        auto a = PluginAdapter::create(&test_game(), &t, why);
+        check(a && !a->guard().off.load(), "loaded, on");
+        if (a) {
+            a->turn_off("a test");
+            check(a->guard().off.load(), "turned off: its entries are no longer called");
+        }
+    }
+}
+
 int SIM_QVFR_TEST_MAIN() {
     refuses_other_tables();
     defaults_beyond_the_table();
@@ -1816,6 +1964,7 @@ int SIM_QVFR_TEST_MAIN() {
     mod_reads_its_settings();
     sdk_example_loads();
     mod_adds_a_game();
+    online_path_fails_closed();
     mod_faults_turn_it_off();
     adapter_qvfr_through_the_tables();
     if (failures) {

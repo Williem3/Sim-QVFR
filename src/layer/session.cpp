@@ -193,6 +193,7 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
         }
         hang_watch_arm(experiment.hangWatchSeconds);
         log_async(true);  // while the session runs, the game's threads don't wait on the log's disk writes
+        games::anticheat_session_check();  // a mod's game judged offline: its anti-cheat may be up by now
         game->session_created(experiment.probes);
         if (!experiment.probes)
             log_line("log-only probes and D3D12 trace off (probes=0)");
