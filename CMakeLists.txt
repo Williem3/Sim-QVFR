@@ -116,10 +116,14 @@ endif()
 # NVIDIA's Optical Flow SDK headers (nvOpticalFlowCommon.h, nvOpticalFlowD3D11.h; SDK 5.x, its NvOFInterface folder), for
 # the optical flow beside DLSS's reprojected vectors (src/engine/nvof_flow.h): not in this repository. Nothing of it is
 # linked: the driver's nvofapi64.dll is loaded at run time. Unset: the code builds without it and the flow is off. Its
-# place inside a checkout, gitignored: third_party/nvidia-optical-flow-sdk (the SDK's folder, or its NvOFInterface).
+# place inside a checkout, gitignored: third_party/nvidia-optical-flow-sdk (the SDK's folder, or its NvOFInterface), or
+# NVIDIA's download unzipped as it comes (third_party/Optical_Flow_SDK_<version>, its folder once or twice).
 set(SIM_QVFR_NVOF_DEFAULT "")
+file(GLOB SIM_QVFR_NVOF_UNZIPPED LIST_DIRECTORIES true
+     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/Optical_Flow_SDK_*/NvOFInterface"
+     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/Optical_Flow_SDK_*/Optical_Flow_SDK_*/NvOFInterface")
 foreach(candidate "${CMAKE_CURRENT_SOURCE_DIR}/third_party/nvidia-optical-flow-sdk/NvOFInterface"
-                  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/nvidia-optical-flow-sdk")
+                  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/nvidia-optical-flow-sdk" ${SIM_QVFR_NVOF_UNZIPPED})
   if(NOT SIM_QVFR_NVOF_DEFAULT AND EXISTS "${candidate}/nvOpticalFlowD3D11.h")
     set(SIM_QVFR_NVOF_DEFAULT "${candidate}")
   endif()

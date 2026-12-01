@@ -38,6 +38,7 @@ NVIDIA-RTX-SDKs-LICENSE.txt
 third_party/amd-fsr-sdk/
 # NVIDIA's Optical Flow SDK (headers, its licence): local only like the DLSS SDK (CMake's NVOF_SDK_DIR).
 third_party/nvidia-optical-flow-sdk/
+third_party/Optical_Flow_SDK_*/
 amd_fidelityfx_*.dll
 # NVIDIA's Nsight Aftermath SDK: local only like the DLSS SDK (CMake's AFTERMATH_SDK_DIR), never committed.
 GFSDK_Aftermath*
