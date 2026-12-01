@@ -55,6 +55,12 @@ struct Config {
                                 // pixels (and by more than 10% of the reprojection's length)
     int maxCost = 160;          // hybrid: a block whose matching cost (0-255; Ampere and later) is above this keeps the
                                 // reprojection; 255: no test
+    // What NvOFExecute's CPU time is (a diagnostic, LMU: [experiment] lmu_dlss_flow_diag=1): 900-frame blocks in turn
+    // with and without a Flush of our context right before the call, each timed on its own, wall time against the
+    // thread's own CPU cycles (working or spinning: near 100%; asleep, waiting: near 0), and an event query ended just
+    // before the call looked at (without a flush) before and right after it (the GPU caught up with our work by then:
+    // the call waited for it). One line every 900 frames.
+    bool diag = false;
 };
 
 void configure(const Config& c);

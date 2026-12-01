@@ -9,6 +9,8 @@
 //   The flow's own tuning (adapter.cpp): lmu_dlss_flow_downscale (2), lmu_dlss_flow_perf (2 fast, 1 medium, 0 slow),
 //     lmu_dlss_flow_grid (4), lmu_dlss_flow_hints (1), lmu_dlss_flow_near_cm (250), lmu_dlss_flow_threshold_x10 (15:
 //     1.5 px), lmu_dlss_flow_max_cost (160; 255 no test).
+//   lmu_dlss_flow_diag=1 (log only): what NvOFExecute's CPU time is, 900-frame blocks with and without a Flush first
+//     (engine/nvof_flow.h Config::diag).
 #pragma once
 
 #include <windows.h>

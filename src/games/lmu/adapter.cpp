@@ -254,6 +254,8 @@ public:
             dlss.flowNearM = std::clamp(key(L"lmu_dlss_flow_near_cm", 250), 0, 100000) / 100.0;
             dlss.flowThresholdPx = std::clamp(key(L"lmu_dlss_flow_threshold_x10", 15), 1, 1000) / 10.0;
             dlss.flowMaxCost = std::clamp(key(L"lmu_dlss_flow_max_cost", 160), 0, 255);
+            // lmu_dlss_flow_diag=1: what NvOFExecute's CPU time is (engine/nvof_flow.h Config::diag; log only).
+            dlss.flowDiag = key(L"lmu_dlss_flow_diag", 0) != 0;
             // AMD FSR in DLSS's place (engine/fsr_upscale.h; experimental): wherever DLSS can't run (not an NVIDIA GPU,
             // or NGX refuses to start), the launcher's FSR card. On an RTX card, lmu_fsr=1 (a test) lets [dlss]
             // upscaler=fsr choose it, live. lmu_fsr_provider=3 the newest FSR 3.x even where FSR 4 is offered;

@@ -131,6 +131,7 @@ struct DlssRun {
     double flowNearM = 2.5;      // hybrid: nearer than this, the reprojection (the cockpit)
     double flowThresholdPx = 1.5;  // hybrid: the flow where it differs from the reprojection by more (view pixels)
     int flowMaxCost = 160;       // hybrid: blocks NVOFA matched worse than this (0-255) keep the reprojection
+    bool flowDiag = false;       // what NvOFExecute's CPU time is (nvof_flow.h Config::diag)
 };
 // DlssRun::lightGlow's Bright lights (engine/dlss_settings.h kDlssLightGlowBright).
 inline constexpr int kLightGlowBrightLights = 200;

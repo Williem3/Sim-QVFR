@@ -1910,6 +1910,7 @@ void dlss_start(const DlssRun& run) {
         fc.nearM = run.flowNearM;
         fc.thresholdPx = run.flowThresholdPx;
         fc.maxCost = run.flowMaxCost;
+        fc.diag = run.flowDiag;
         flow::configure(fc);
         if (fc.mode)
             say("the vectors with NVIDIA's optical flow: %s (input 1/%d, %s, grid %d, hints %s; hybrid: beyond %.2f m, "

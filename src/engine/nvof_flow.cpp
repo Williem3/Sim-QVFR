@@ -6,6 +6,8 @@
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 
+#include <intrin.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -134,6 +136,17 @@ struct State {
     double cpuLuma = 0, cpuHints = 0, cpuExecute = 0, cpuDecode = 0, cpuMerge = 0;
     unsigned long long gpuSamples = 0;
     double mergeGpuMs = 0;  // the views' merges (each its pass and the copy back into the view's vectors)
+    // Config::diag: this block's ordering (a Flush right before NvOFExecute or not), and per ordering since the last
+    // line: the Flush's and the call's wall time (ms) and the thread's own cycles in them; the event query ended before
+    // the call, done before it and done right after it.
+    struct Diag {
+        double flushMs = 0, execMs = 0;
+        unsigned long long flushCycles = 0, execCycles = 0, calls = 0, doneBefore = 0, doneAfter = 0;
+    } diag;
+    bool diagFlush = false;
+    ComPtr<ID3D11Query> diagEvent;
+    unsigned long long diagTsc0 = 0;  // the TSC and the clock at the block's start: the TSC's rate (cycles per ms)
+    double diagMs0 = 0;
     unsigned long long mergeGpuSamples = 0;
     unsigned long long nextLog = 900;
     bool firstSaid = false;
@@ -679,8 +692,48 @@ bool run_eye(ID3D11DeviceContext* context, const EyeFrame& f) {
         NV_OF_EXECUTE_OUTPUT_PARAMS out{};
         out.outputBuffer = e.out.handle;
         out.outputCostBuffer = e.cost ? e.costBuf.handle : nullptr;
-        const NV_OF_STATUS s = st.api.nvOFExecute(e.of, &in, &out);
-        lap(st.cpuExecute);
+        NV_OF_STATUS s;
+        if (cfg.diag) {  // Config::diag: what the call's CPU time is (timed apart from the split's clock)
+            const HANDLE thread = GetCurrentThread();
+            if (st.diagMs0 <= 0) {  // the TSC rate's first block starts here
+                st.diagTsc0 = __rdtsc();
+                st.diagMs0 = now_ms();
+            }
+            ULONG64 c0 = 0, c1 = 0, c2 = 0;
+            if (!st.diagEvent) {
+                D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT, 0};
+                st.device->CreateQuery(&qd, &st.diagEvent);
+            }
+            if (st.diagEvent)
+                context->End(st.diagEvent.Get());
+            const double w0 = now_ms();
+            QueryThreadCycleTime(thread, &c0);
+            if (st.diagFlush)
+                context->Flush();
+            const double w1 = now_ms();
+            QueryThreadCycleTime(thread, &c1);
+            BOOL eventDone = FALSE;
+            const bool before = st.diagEvent && context->GetData(st.diagEvent.Get(), &eventDone, sizeof(eventDone),
+                                                                 D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK;
+            const double w2 = now_ms();
+            s = st.api.nvOFExecute(e.of, &in, &out);
+            const double w3 = now_ms();
+            QueryThreadCycleTime(thread, &c2);
+            const bool after = st.diagEvent && context->GetData(st.diagEvent.Get(), &eventDone, sizeof(eventDone),
+                                                                D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK;
+            st.diag.flushMs += w1 - w0;
+            st.diag.flushCycles += c1 - c0;
+            st.diag.execMs += w3 - w2;
+            st.diag.execCycles += c2 - c1;  // the event's first look (a few microseconds) included
+            ++st.diag.calls;
+            st.diag.doneBefore += before ? 1 : 0;
+            st.diag.doneAfter += after ? 1 : 0;
+            t = now_ms();  // the split's clock: the call alone, as without the diagnostic
+            st.cpuExecute += w3 - w2;
+        } else {
+            s = st.api.nvOFExecute(e.of, &in, &out);
+            lap(st.cpuExecute);
+        }
         if (s != NV_OF_SUCCESS) {
             if (st.failures < 5)
                 say_failure(e.of, "NvOFExecute", s);
@@ -813,6 +866,28 @@ void frame_end(unsigned long long frame) {
     st.flows = st.merges = st.failures = st.firstFrames = st.gpuSamples = st.mergeGpuSamples = 0;
     st.cpuMs = st.gpuMs = st.mergeGpuMs = 0;
     st.cpuLuma = st.cpuHints = st.cpuExecute = st.cpuDecode = st.cpuMerge = 0;
+    if (cfg.diag) {  // this block's diagnostic (Config::diag), then the next block the other ordering
+        const unsigned long long tsc = __rdtsc();
+        const double ms = now_ms();
+        const double perMs = st.diagMs0 > 0 && ms > st.diagMs0 ? static_cast<double>(tsc - st.diagTsc0) / (ms - st.diagMs0)
+                                                                 : 0.0;
+        const auto& g = st.diag;
+        if (g.calls && perMs > 0) {
+            const double n = static_cast<double>(g.calls);
+            const auto busy = [perMs](unsigned long long cycles, double wall) {
+                return wall > 0 ? 100.0 * static_cast<double>(cycles) / perMs / wall : 0.0;
+            };
+            say("diag, %s: %llu NvOFExecute calls; Flush %.3f ms a call (thread busy %.0f%%), NvOFExecute %.3f ms a call "
+                "(thread busy %.0f%%: near 100 working or spinning, near 0 asleep or waiting); our work before the call "
+                "done on the GPU: %.0f%% of calls before it, %.0f%% right after it (the TSC at %.0f cycles a ms)",
+                st.diagFlush ? "a Flush first" : "no Flush", g.calls, g.flushMs / n, busy(g.flushCycles, g.flushMs),
+                g.execMs / n, busy(g.execCycles, g.execMs), 100.0 * g.doneBefore / n, 100.0 * g.doneAfter / n, perMs);
+        }
+        st.diag = {};
+        st.diagFlush = !st.diagFlush;
+        st.diagTsc0 = tsc;
+        st.diagMs0 = ms;
+    }
 }
 
 void release_views() {
@@ -834,6 +909,7 @@ void shutdown() {
     st.mergePs.Reset();
     st.constants.Reset();
     st.linearClamp.Reset();
+    st.diagEvent.Reset();
     st.shadersReady = false;
     st.context.Reset();
     st.device.Reset();
