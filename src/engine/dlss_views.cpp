@@ -1436,6 +1436,33 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
     ID3D11ShaderResourceView* none[3] = {};
     context->PSSetShaderResources(0, 3, none);
 
+    // Frame generation's vectors (the eyes'): the vectors less the head's motion, before the optical flow merges into
+    // DLSS's (frame generation copies pixels along them: the flow's blocks that missed flickered, the framegen9 run).
+    if (index < 4 && s.fgVectorsRtv && d.framegenVectors) {
+        if (ok) {
+            context->UpdateSubresource(d.constants.Get(), 0, nullptr, &c, 0, 0);
+            context->OMSetRenderTargets(1, s.fgVectorsRtv.GetAddressOf(), nullptr);
+            ID3D11ShaderResourceView* fgIn[2] = {s.vectorsSrv.Get(), s.depthSrv.Get()};
+            context->PSSetShaderResources(0, 2, fgIn);
+            draw_triangle(context, d.framegenVectors.Get(), drawW, drawH);
+            ID3D11ShaderResourceView* fgNone[2] = {};
+            context->PSSetShaderResources(0, 2, fgNone);
+            context->OMSetRenderTargets(0, nullptr, nullptr);
+        } else {  // no frame before: nothing moved
+            const float zero[4] = {};
+            context->ClearRenderTargetView(s.fgVectorsRtv.Get(), zero);
+        }
+        s.fgFrame = d.frame;
+        s.fgDepthTerms[0] = depthTerms[0];
+        s.fgDepthTerms[1] = depthTerms[1];
+        s.fgHead = car.on;
+        // The view's jitter in its texels (the clip shift: +x right, +y up; texels down): with DLSS on the scene's
+        // depth sits that far off the upscaled (unjittered) image the warp moves.
+        const double texelsX = s.plain && s.half > 1 ? 1.0 / s.half : 1.0, texelsY = texelsX;
+        s.fgJitter[0] = jitter.on ? static_cast<float>(shiftX * 0.5 * w * texelsX) : 0.0f;
+        s.fgJitter[1] = jitter.on ? static_cast<float>(-shiftY * 0.5 * h * texelsY) : 0.0f;
+    }
+
     // NVIDIA's optical flow (nvof_flow.h): an eye's own flow between its image and the last frame's, its vectors as the
     // hints; every view's vectors (a focus view's through its remap into the eye) merged with its eye's. Before DLSS and
     // DLSS-NR change the scene's colour.
@@ -1485,31 +1512,6 @@ bool run_view(ID3D11DeviceContext* context, ID3D11Resource* resolved, DXGI_FORMA
         }
     }
 
-    // Frame generation's vectors (the eyes'): the vectors as they stand (the flow merged in) less the head's motion.
-    if (index < 4 && s.fgVectorsRtv && d.framegenVectors) {
-        if (ok) {
-            context->UpdateSubresource(d.constants.Get(), 0, nullptr, &c, 0, 0);
-            context->OMSetRenderTargets(1, s.fgVectorsRtv.GetAddressOf(), nullptr);
-            ID3D11ShaderResourceView* fgIn[2] = {s.vectorsSrv.Get(), s.depthSrv.Get()};
-            context->PSSetShaderResources(0, 2, fgIn);
-            draw_triangle(context, d.framegenVectors.Get(), drawW, drawH);
-            ID3D11ShaderResourceView* fgNone[2] = {};
-            context->PSSetShaderResources(0, 2, fgNone);
-            context->OMSetRenderTargets(0, nullptr, nullptr);
-        } else {  // no frame before: nothing moved
-            const float zero[4] = {};
-            context->ClearRenderTargetView(s.fgVectorsRtv.Get(), zero);
-        }
-        s.fgFrame = d.frame;
-        s.fgDepthTerms[0] = depthTerms[0];
-        s.fgDepthTerms[1] = depthTerms[1];
-        s.fgHead = car.on;
-        // The view's jitter in its texels (the clip shift: +x right, +y up; texels down): with DLSS on the scene's
-        // depth sits that far off the upscaled (unjittered) image the warp moves.
-        const double texelsX = s.plain && s.half > 1 ? 1.0 / s.half : 1.0, texelsY = texelsX;
-        s.fgJitter[0] = jitter.on ? static_cast<float>(shiftX * 0.5 * w * texelsX) : 0.0f;
-        s.fgJitter[1] = jitter.on ? static_cast<float>(-shiftY * 0.5 * h * texelsY) : 0.0f;
-    }
     if (s.plain) {  // vectors only: nothing evaluated
         ++d.plainPasses;
         if (!flow::wanted() && s.depthBefore)

@@ -201,6 +201,30 @@ inline float warp_focus_weight(Vec2 uv, float feather) {
     return feather > 1e-4f ? std::clamp(edge / feather, 0.0f, 1.0f) : 1.0f;
 }
 
+// The colour check's start: a luma mismatch (|now - before| over the brighter, plus 0.02) from which frame N's pixel is
+// held, all of it from twice this. A car's shadow on lit asphalt is well over a half; the 20% periphery's shimmer on
+// detail mostly under a quarter.
+inline constexpr float kWarpColourMismatch = 0.25f;
+
+// A unit quaternion (x, y, z, w) as a rotation matrix (rows): the eye's frame -> the space its pose is in.
+inline void warp_quat_matrix(const float q[4], float m[9]) {
+    const float x = q[0], y = q[1], z = q[2], w = q[3];
+    m[0] = 1 - 2 * (y * y + z * z), m[1] = 2 * (x * y - z * w), m[2] = 2 * (x * z + y * w);
+    m[3] = 2 * (x * y + z * w), m[4] = 1 - 2 * (x * x + z * z), m[5] = 2 * (y * z - x * w);
+    m[6] = 2 * (x * z - y * w), m[7] = 2 * (y * z + x * w), m[8] = 1 - 2 * (x * x + y * y);
+}
+
+// The head's turn between two real frames: frame N's eye frame -> the frame before's (rows), from their eyes'
+// orientations in the same space: before^T x now.
+inline void warp_turn(const float before[4], const float now[4], float m[9]) {
+    float b[9], n[9];
+    warp_quat_matrix(before, b);
+    warp_quat_matrix(now, n);
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            m[r * 3 + c] = b[0 * 3 + r] * n[0 * 3 + c] + b[1 * 3 + r] * n[1 * 3 + c] + b[2 * 3 + r] * n[2 * 3 + c];
+}
+
 // The warp's passes, per eye into the layer's chain:
 // - push_ps, at the vectors' own size (one per view: the outer view's, and the focus view's): each texel's push in the
 //   output's pixels (the vectors scaled, against them, by this slot's fraction, clamped to the limit). No dilation: a
@@ -214,8 +238,11 @@ inline float warp_focus_weight(Vec2 uv, float feather) {
 //   map, and inside the focus box from the focus view's own (blended over the box's feather, as the compositor blends
 //   the views); the gather (kWarpIterations steps); frame N's composed eye read where it lands, blended softly with the
 //   unwarped pixel where the gather is unsettled or disoccluded (warp_blend). A pixel whose own push is under
-//   kWarpStill px is frame N's at once. Every 4th pixel each way counted: sampled, suppressed (blend over a half),
-//   moved, at an edge.
+//   kWarpStill px is frame N's at once. The colour check: where frame N's content at the pixel, or where the gather
+//   came from, doesn't look as it did where its vector says it was in the real frame before (the head's turn put back;
+//   its luma at half size, kept by luma_ps), frame N's own pixel is held (soft): what depth's vectors can't move, a
+//   car's shadow over the road above all. Every 4th pixel each way counted: sampled, suppressed (blend over a half),
+//   moved, at an edge, held by the colour check.
 inline constexpr char kWarpShader[] = R"(
 cbuffer W : register(b0) {
     float4 outTan;      // the output view's tangents: left, right, up, down
@@ -231,12 +258,15 @@ cbuffer W : register(b0) {
     float4 rot0, rot1, rot2;  // the eye's frame -> the focus view's (rows)
     float4 focus;       // x: on; y: the feather (share of the box); z, w: the focus push map's width, height
     float4 jit;         // the jitter the outer view (xy) and the focus view (zw) were drawn at, their texels (DLSS)
+    float4 hist;        // the colour check: x on; y, z the last real frame's luma's size; w the mismatch's start
+    float4 hrot0, hrot1, hrot2;  // frame N's eye -> the last real frame's (rows): the head's turn between them
 };
 Texture2D<float4> colorIn : register(t0);
 Texture2D<float2> pushIn : register(t1);    // ps: the outer push map; push_ps: the view's vectors
 Texture2D<float> depthIn : register(t2);    // the outer view's depth (push_ps: the view's)
 Texture2D<float2> focusPushIn : register(t3);
 Texture2D<float> focusDepthIn : register(t4);
+Texture2D<float> histIn : register(t5);     // the real frame before N: its composed eye's luma at half size
 SamplerState linearClamp : register(s0);
 RWByteAddressBuffer counts : register(u1);
 float4 vs(uint id : SV_VertexID) : SV_Position {
@@ -389,6 +419,33 @@ bool layered(int view, float2 q, out float4 c, out float2 fNear, out float2 fFar
     c = lerp(read(q - fFar), read(q - fNear), cover);
     return true;
 }
+float luma(float4 c) { return dot(c.rgb, float3(0.2126, 0.7152, 0.0722)); }
+// luma_ps, at half the eye's size: frame N's composed eye's luma (each texel its 2x2 pixels), kept as the next real
+// frame's frame before.
+float luma_ps(float4 pos : SV_Position) : SV_Target0 {
+    return luma(read(floor(pos.xy) * 2 + 1));
+}
+// The colour check: does frame N's content at x (its push f) look as it did where its vector says it was in the frame
+// before (the head's turn put back)? 0 it does, 1 it doesn't (a shadow that keeps pace with its car over a road whose
+// vectors move on, a reflection, a light changed: what depth's vectors can't move).
+float mismatch(float2 x, float2 f) {
+    if (hist.x <= 0 || length(f) < 1)
+        return 0;
+    float2 x0 = x - f / max(dst.w, 0.2);  // where it stood in frame N's eye the frame before
+    float3 d = float3(tangents(x0), -1);
+    float3 r = float3(dot(hrot0.xyz, d), dot(hrot1.xyz, d), dot(hrot2.xyz, d));
+    if (r.z > -1e-6)
+        return 0;
+    float2 t = r.xy / -r.z;
+    float2 uv = float2((t.x - outTan.x) / (outTan.y - outTan.x), (outTan.z - t.y) / (outTan.z - outTan.w));
+    if (!inside(uv))
+        return 0;
+    float before = histIn.SampleLevel(linearClamp, uv, 0);
+    float now = 0.25 * (luma(read(x + float2(-0.5, -0.5))) + luma(read(x + float2(0.5, -0.5))) +
+                        luma(read(x + float2(-0.5, 0.5))) + luma(read(x + float2(0.5, 0.5))));
+    float m = abs(now - before) / (max(now, before) + 0.02);
+    return smoothstep(hist.w, hist.w * 2, m);
+}
 float4 ps(float4 pos : SV_Position) : SV_Target0 {
     float2 qd = pos.xy - dst.xy;              // the target's pixel (its centre)
     float2 q = qd * size.xy / dsz.xy;         // the same place in the output's pixels
@@ -432,12 +489,19 @@ float4 ps(float4 pos : SV_Position) : SV_Target0 {
             farther = smoothstep(1 + (thr.z - 1) * 0.5, 1 + (thr.z - 1) * 1.5, distance_at(p) / max(distance_at(q), 1e-6));
         blend = max(unsettled, apart * farther);
     }
+    // What doesn't move along its vector (the colour check), here or where the gather came from: frame N's own pixel.
+    float held = max(mismatch(q, fq), mismatch(p, fp));
+    blend = max(blend, held);
     float4 c = blend < 1 ? read(p) : read(q);
     if (blend > 0 && blend < 1)
         c = lerp(c, read(q), blend);
     bool suppressed = blend >= 0.5;
+    if (held >= 0.5)
+        counts.InterlockedAdd(16, ((int(qd.x) | int(qd.y)) & 3) == 0 ? 1 : 0);
     if (misc.z == 1) {
-        if (suppressed)
+        if (held >= 0.5)
+            c.rgb = lerp(c.rgb, float3(0, 1, 1), 0.4);
+        else if (suppressed)
             c.rgb = lerp(c.rgb, float3(1, 0, 0), 0.4);
         else if (moved)
             c.rgb = lerp(c.rgb, float3(0, 1, 0), 0.25);
@@ -445,6 +509,8 @@ float4 ps(float4 pos : SV_Position) : SV_Target0 {
         float2 fuv;
         float fw = focus_weight(tangents(q), fuv);
         c.rgb = float3(0.5 + fq.x / 16, 0.5 + fq.y / 16, max(blend, 0.3 * fw));
+        if (held > 0)  // the colour check held frame N's pixel: cyan
+            c.rgb = lerp(c.rgb, float3(0, 1, 1), held);
     }
     count(qd, suppressed, moved, false);
     return c;

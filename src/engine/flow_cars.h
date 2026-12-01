@@ -16,7 +16,7 @@
 
 namespace simqvfr {
 
-// Frame generation by extrapolation: the eyes' vectors are drawn for it, with DLSS or without (the flow can run on them).
+// Frame generation by extrapolation: the eyes' vectors are drawn for it, with DLSS or without.
 inline bool framegen_draws_vectors(const wchar_t* ini) {
     if (!ini || GetPrivateProfileIntW(L"experiment", L"framegen", 0, ini) == 0)
         return false;
@@ -27,15 +27,16 @@ inline bool framegen_draws_vectors(const wchar_t* ini) {
 
 // The flow's mode for this run: 0 off, 1 hybrid (the reprojection, the flow where something moves on its own), 2 the
 // flow alone (a comparison). The player's [dlss] car_motion=flow gives 1 (dlss_flow_chosen); LMU's [experiment]
-// lmu_dlss_flow=1/2 (a test, with DLSS on, or with frame generation's vectors drawn without it) overrides it. 0 in a
-// build without the Optical Flow SDK.
+// lmu_dlss_flow=1/2 (a test, with DLSS on) overrides it. 0 in a build without the Optical Flow SDK. Never for frame
+// generation's vectors alone (DLSS off): it copies pixels along them, and the flow's blocks that missed flickered
+// (the framegen9 run: cars ahead, fences in the road).
 inline int dlss_flow_run_mode(const wchar_t* ini) {
     if (!ini || !kOpticalFlowBuilt)
         return 0;
     const DlssSettings player = read_dlss_settings(ini);
     const int test = static_cast<int>(GetPrivateProfileIntW(L"experiment", L"lmu_dlss_flow", 0, ini));
     if (test > 0)
-        return player.on || framegen_draws_vectors(ini) ? (test > 2 ? 2 : test) : 0;
+        return player.on ? (test > 2 ? 2 : test) : 0;
     return dlss_flow_chosen(player) ? 1 : 0;
 }
 

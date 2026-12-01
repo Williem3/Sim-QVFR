@@ -72,6 +72,7 @@ struct KeptFrame {
         unsigned focusTexW = 0, focusTexH = 0;
         float focusScale[2] = {}, focusTan[4] = {}, focusRotation[9] = {}, focusFeather = 0;
         float jitter[4] = {};  // the outer view's jitter (x, y), the focus view's, in their texels (DLSS on)
+        float orientation[4] = {0, 0, 0, 1};  // the eye's (its projection view's pose), for the colour check
         bool inPlace = false;  // warped into the output chain's next image (no copy of the layer's own)
     };
     std::vector<Source> sources;
@@ -187,7 +188,7 @@ FramegenWarpSettings warpSettings;  // framegen_configure (launch)
 struct WarpPass {
     bool tried = false, ready = false;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vs;
-    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps, pushPs;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps, pushPs, lumaPs;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constants, counts;
     // The push maps (push_ps), at their vectors' size: 0-1 the eyes' outer views, 2-3 their focus views.
     Microsoft::WRL::ComPtr<ID3D11Texture2D> push[4];
@@ -201,7 +202,19 @@ struct WarpPass {
     int next = 0;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler;
     // Since the last stats line: views warped, views copied instead (no vectors this frame), counted pixels.
-    uint64_t warped = 0, unwarped = 0, sampled = 0, suppressed = 0, moved = 0, edges = 0;
+    uint64_t warped = 0, unwarped = 0, sampled = 0, suppressed = 0, moved = 0, edges = 0, held = 0;
+    uint64_t checked = 0;  // of the warped, with the real frame before's luma (the colour check on)
+    // The colour check's memory: per eye, two real frames' composed eye's luma at half size (frame N's, kept by
+    // luma_ps after its first warp, and the one before it), each with its display time and the eye's orientation.
+    struct Luma {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+        unsigned w = 0, h = 0;
+        XrTime time = 0;
+        float orientation[4] = {0, 0, 0, 1};
+    };
+    Luma luma[2][2];
     uint64_t inPlace = 0;  // of the warped, drawn into the output chain itself
     uint64_t focusWarped = 0;  // of the warped, with the focus view's own vectors in its box
     double fractionSum = 0, fractionMin = 1, fractionMax = 0;  // the push's fraction of the vectors (warp_fraction)
@@ -224,6 +237,7 @@ struct WarpConstants {
     float outTan[4], outerTan[4], size[4], src[4], dst[4], thr[4], misc[4], misc2[4], dsz[4];
     float focusTan[4], rot0[4], rot1[4], rot2[4], focus[4];
     float jit[4];
+    float hist[4], hrot0[4], hrot1[4], hrot2[4];
 };
 
 struct Framegen {
@@ -334,6 +348,8 @@ void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptF
     s.depthReversed = fv.depthTerms[1] > 0;  // depth = t0 + t1 / distance: falls with distance (1 near) where t1 > 0
     s.jitter[0] = fv.jitter[0];
     s.jitter[1] = fv.jitter[1];
+    s.orientation[0] = view.pose.orientation.x, s.orientation[1] = view.pose.orientation.y;
+    s.orientation[2] = view.pose.orientation.z, s.orientation[3] = view.pose.orientation.w;
     s.warp = true;
     // The focus view's own vectors (DLSS's focus slot, or vectors only's), this frame's, with its box in the output.
     simqvfr::FramegenVectors ff;
@@ -526,7 +542,7 @@ bool warp_ready(ID3D11Device* device) {
     if (w.tried)
         return w.ready;
     w.tried = true;
-    Microsoft::WRL::ComPtr<ID3DBlob> vs, ps, pushPs, errors;
+    Microsoft::WRL::ComPtr<ID3DBlob> vs, ps, pushPs, lumaPs, errors;
     const auto compile = [&](const char* entry, const char* profile, Microsoft::WRL::ComPtr<ID3DBlob>& code) {
         errors.Reset();
         if (SUCCEEDED(D3DCompile(kWarpShader, sizeof(kWarpShader) - 1, "framegen-warp", nullptr, nullptr, entry, profile, 0,
@@ -536,24 +552,25 @@ bool warp_ready(ID3D11Device* device) {
              errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?");
         return false;
     };
-    if (!compile("vs", "vs_5_0", vs) || !compile("ps", "ps_5_0", ps) || !compile("push_ps", "ps_5_0", pushPs))
+    if (!compile("vs", "vs_5_0", vs) || !compile("ps", "ps_5_0", ps) || !compile("push_ps", "ps_5_0", pushPs) ||
+        !compile("luma_ps", "ps_5_0", lumaPs))
         return false;
     D3D11_BUFFER_DESC cb{};
     cb.ByteWidth = sizeof(WarpConstants);
     cb.Usage = D3D11_USAGE_DEFAULT;
     cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     D3D11_BUFFER_DESC counts{};
-    counts.ByteWidth = 16;
+    counts.ByteWidth = 32;
     counts.Usage = D3D11_USAGE_DEFAULT;
     counts.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
     counts.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
     D3D11_UNORDERED_ACCESS_VIEW_DESC uav{};
     uav.Format = DXGI_FORMAT_R32_TYPELESS;
     uav.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-    uav.Buffer.NumElements = 4;
+    uav.Buffer.NumElements = 8;
     uav.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
     D3D11_BUFFER_DESC staging{};
-    staging.ByteWidth = 16;
+    staging.ByteWidth = 32;
     staging.Usage = D3D11_USAGE_STAGING;
     staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     D3D11_SAMPLER_DESC sd{};
@@ -563,6 +580,7 @@ bool warp_ready(ID3D11Device* device) {
     bool ok = SUCCEEDED(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &w.vs)) &&
               SUCCEEDED(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &w.ps)) &&
               SUCCEEDED(device->CreatePixelShader(pushPs->GetBufferPointer(), pushPs->GetBufferSize(), nullptr, &w.pushPs)) &&
+              SUCCEEDED(device->CreatePixelShader(lumaPs->GetBufferPointer(), lumaPs->GetBufferSize(), nullptr, &w.lumaPs)) &&
               SUCCEEDED(device->CreateBuffer(&cb, nullptr, &w.constants)) &&
               SUCCEEDED(device->CreateBuffer(&counts, nullptr, &w.counts)) &&
               SUCCEEDED(device->CreateUnorderedAccessView(w.counts.Get(), &uav, &w.countsUav)) &&
@@ -577,9 +595,10 @@ bool warp_ready(ID3D11Device* device) {
     const WarpThresholds t = warp_thresholds(warpSettings.suppression);
     logf("framegen: extrapolation ready (half a game frame on along the game's vectors, a push map at the vectors' size, "
          "%d fixed-point steps, still under %.2f px; push at most %d%% of the view's width; suppression %d: unsettled over "
-         "%.2f px, or %.1f px apart and %.2fx farther; debug %d)",
+         "%.2f px, or %.1f px apart and %.2fx farther; the colour check from a luma mismatch of %.2f, against the real frame "
+         "before at half size; debug %d)",
          kWarpIterations, kWarpStill, warpSettings.motionLimitPercent, warpSettings.suppression, t.residualPx, t.motionPx, t.depthRatio,
-         warpSettings.debug);
+         kWarpColourMismatch, warpSettings.debug);
     return true;
 }
 
@@ -597,6 +616,7 @@ void warp_counts_read(ID3D11DeviceContext* context) {
         w.suppressed += u[1];
         w.moved += u[2];
         w.edges += u[3];
+        w.held += u[4];
         context->Unmap(w.read[i].Get(), 0);
         w.pending[i] = false;
     }
@@ -691,6 +711,27 @@ void draw_push(ID3D11DeviceContext* context, int slot, const WarpConstants& c, I
     context->OMSetRenderTargets(0, nullptr, nullptr);
 }
 
+// The colour check's luma texture `l` at w x h: made or made again for a new size (its frame forgotten).
+bool luma_texture(ID3D11Device* device, WarpPass::Luma& l, unsigned w, unsigned h) {
+    if (l.texture && l.w == w && l.h == h)
+        return true;
+    l = WarpPass::Luma{};
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = w, d.Height = h, d.MipLevels = d.ArraySize = 1;
+    d.Format = DXGI_FORMAT_R16_FLOAT;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(device->CreateTexture2D(&d, nullptr, &l.texture)) ||
+        FAILED(device->CreateRenderTargetView(l.texture.Get(), nullptr, &l.rtv)) ||
+        FAILED(device->CreateShaderResourceView(l.texture.Get(), nullptr, &l.srv))) {
+        l = WarpPass::Luma{};
+        return false;
+    }
+    l.w = w, l.h = h;
+    return true;
+}
+
 // Frame N's composed eye `s` extrapolated into `target` at (x, y). On the game's immediate context, its state
 // guarded by the caller. False: not drawn (the caller copies).
 bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFrame::Source& s, ID3D11Texture2D* target,
@@ -754,21 +795,67 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
         c.jit[2] = s.jitter[2], c.jit[3] = s.jitter[3];
         ++w.focusWarped;
     }
+    // The colour check: the real frame before N's luma, kept at its first warp, with the head's turn since.
+    const unsigned lumaW = (static_cast<unsigned>(g.outW) + 1) / 2, lumaH = (static_cast<unsigned>(g.outH) + 1) / 2;
+    int before = -1;
+    for (int k = 0; k < 2; ++k) {
+        const WarpPass::Luma& l = w.luma[e][k];
+        if (l.texture && l.w == lumaW && l.h == lumaH && fg.previousRealTime > 0 && l.time == fg.previousRealTime)
+            before = k;
+    }
+    ID3D11ShaderResourceView* histSrv = nullptr;
+    if (before >= 0) {
+        const WarpPass::Luma& l = w.luma[e][before];
+        float turn[9];
+        warp_turn(l.orientation, s.orientation, turn);
+        for (int r = 0; r < 3; ++r) {
+            float* row = r == 0 ? c.hrot0 : r == 1 ? c.hrot1 : c.hrot2;
+            row[0] = turn[r * 3], row[1] = turn[r * 3 + 1], row[2] = turn[r * 3 + 2];
+        }
+        c.hist[0] = 1;
+        c.hist[1] = static_cast<float>(lumaW);
+        c.hist[2] = static_cast<float>(lumaH);
+        c.hist[3] = kWarpColourMismatch;
+        histSrv = l.srv.Get();
+        ++w.checked;
+    }
     context->UpdateSubresource(w.constants.Get(), 0, nullptr, &c, 0, 0);
     const D3D11_VIEWPORT vp{static_cast<float>(x), static_cast<float>(y), static_cast<float>(s.dstW),
                             static_cast<float>(s.dstH), 0, 1};
     context->RSSetViewports(1, &vp);
     ID3D11UnorderedAccessView* uavs[1] = {w.countsUav.Get()};
     context->OMSetRenderTargetsAndUnorderedAccessViews(1, rtv.GetAddressOf(), nullptr, 1, 1, uavs, nullptr);
-    ID3D11ShaderResourceView* in[5] = {colour.Get(), w.pushSrv[e].Get(), s.depth.Get(),
-                                       focus ? w.pushSrv[2 + e].Get() : nullptr, focus ? s.focusDepth.Get() : nullptr};
-    context->PSSetShaderResources(0, 5, in);
+    ID3D11ShaderResourceView* in[6] = {colour.Get(), w.pushSrv[e].Get(), s.depth.Get(),
+                                       focus ? w.pushSrv[2 + e].Get() : nullptr, focus ? s.focusDepth.Get() : nullptr,
+                                       histSrv};
+    context->PSSetShaderResources(0, 6, in);
     context->PSSetShader(w.ps.Get(), nullptr, 0);
     context->Draw(3, 0);
-    ID3D11ShaderResourceView* none[5] = {};
-    context->PSSetShaderResources(0, 5, none);
+    ID3D11ShaderResourceView* none[6] = {};
+    context->PSSetShaderResources(0, 6, none);
     context->OMSetRenderTargets(0, nullptr, nullptr);
     ++w.warped;
+    // Frame N's luma kept for the next real frame's check, once (its first warp), in the slot the check didn't read.
+    bool kept = false;
+    for (const WarpPass::Luma& l : w.luma[e])
+        kept = kept || (l.texture && l.time == fg.realTime && l.w == lumaW && l.h == lumaH);
+    if (!kept && fg.realTime > 0) {
+        WarpPass::Luma& l = w.luma[e][before == 0 ? 1 : 0];
+        if (luma_texture(device, l, lumaW, lumaH)) {
+            const D3D11_VIEWPORT lv{0, 0, static_cast<float>(lumaW), static_cast<float>(lumaH), 0, 1};
+            context->RSSetViewports(1, &lv);
+            context->OMSetRenderTargets(1, l.rtv.GetAddressOf(), nullptr);
+            ID3D11ShaderResourceView* lin[1] = {colour.Get()};
+            context->PSSetShaderResources(0, 1, lin);
+            context->PSSetShader(w.lumaPs.Get(), nullptr, 0);
+            context->Draw(3, 0);
+            ID3D11ShaderResourceView* lnone[1] = {};
+            context->PSSetShaderResources(0, 1, lnone);
+            context->OMSetRenderTargets(0, nullptr, nullptr);
+            l.time = fg.realTime;
+            std::memcpy(l.orientation, s.orientation, sizeof(l.orientation));
+        }
+    }
     return true;
 }
 
@@ -1006,11 +1093,13 @@ void log_stats() {
         const double sampled = static_cast<double>(w.sampled ? w.sampled : 1);
         logf("framegen: extrapolation: %llu eyes warped (%llu in the output chain itself, %llu with the focus view's own "
              "vectors in its box), %llu copied (no vectors of their frame); of the pixels counted (every 16th) %.1f%% moved, %.1f%% suppressed (the unwarped pixel), %.1f%% at an edge "
-             "(two surfaces, each moved with its own push); copy and warp GPU %.3f ms a slot",
+             "(two surfaces, each moved with its own push), %.1f%% held by the colour check (%llu eyes checked against the "
+             "real frame before); copy and warp GPU %.3f ms a slot",
              static_cast<unsigned long long>(w.warped), static_cast<unsigned long long>(w.inPlace),
              static_cast<unsigned long long>(w.focusWarped), static_cast<unsigned long long>(w.unwarped),
              100.0 * static_cast<double>(w.moved) / sampled, 100.0 * static_cast<double>(w.suppressed) / sampled,
-             100.0 * static_cast<double>(w.edges) / sampled, gpuMs);
+             100.0 * static_cast<double>(w.edges) / sampled, 100.0 * static_cast<double>(w.held) / sampled,
+             static_cast<unsigned long long>(w.checked), gpuMs);
         if (w.fractions)
             logf("framegen: the push's fraction of the vectors: %.3f on average (%.3f-%.3f; 0.5 at half rate, less after a "
                  "long frame)",
@@ -1021,7 +1110,7 @@ void log_stats() {
             log_line("framegen: the vectors are zero: no pixel moved over these slots (standing still, or the eyes' "
                      "vectors aren't made: 'lmu dlss: vectors only' lines say how many slots were made)");
     }
-    w.warped = w.unwarped = w.sampled = w.suppressed = w.moved = w.edges = w.inPlace = w.focusWarped = 0;
+    w.warped = w.unwarped = w.sampled = w.suppressed = w.moved = w.edges = w.held = w.checked = w.inPlace = w.focusWarped = 0;
     w.fractionSum = 0, w.fractionMin = 1, w.fractionMax = 0;
     w.fractions = 0;
     fg.copyNs = 0;

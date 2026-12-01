@@ -212,6 +212,7 @@ int SIM_QVFR_TEST_MAIN() {
             float outTan[4], outerTan[4], size[4], src[4], dst[4], thr[4], misc[4], misc2[4], dsz[4];
             float focusTan[4], rot0[4], rot1[4], rot2[4], focus[4];
             float jit[4];
+            float hist[4], hrot0[4], hrot1[4], hrot2[4];
         };
         const auto texture = [&](unsigned w, unsigned h, DXGI_FORMAT f, const void* data, unsigned pitch) {
             D3D11_TEXTURE2D_DESC t{};
@@ -242,15 +243,17 @@ int SIM_QVFR_TEST_MAIN() {
             }
             return v;
         };
-        ComPtr<ID3DBlob> vsCode, psCode, pushCode;
+        ComPtr<ID3DBlob> vsCode, psCode, pushCode, lumaCode;
         const auto compile = [](const char* entry, const char* profile, ComPtr<ID3DBlob>& code) {
             return SUCCEEDED(D3DCompile(simqvfr::layer::kWarpShader, sizeof(simqvfr::layer::kWarpShader) - 1, "warp", nullptr,
                                         nullptr, entry, profile, 0, 0, &code, nullptr));
         };
         ComPtr<ID3D11VertexShader> vs;
-        ComPtr<ID3D11PixelShader> ps, pushPs;
+        ComPtr<ID3D11PixelShader> ps, pushPs, lumaPs;
         const bool made = compile("vs", "vs_5_0", vsCode) && compile("ps", "ps_5_0", psCode) &&
-                          compile("push_ps", "ps_5_0", pushCode) &&
+                          compile("push_ps", "ps_5_0", pushCode) && compile("luma_ps", "ps_5_0", lumaCode) &&
+                          SUCCEEDED(device->CreatePixelShader(lumaCode->GetBufferPointer(), lumaCode->GetBufferSize(), nullptr,
+                                                              &lumaPs)) &&
                           SUCCEEDED(device->CreateVertexShader(vsCode->GetBufferPointer(), vsCode->GetBufferSize(), nullptr, &vs)) &&
                           SUCCEEDED(device->CreatePixelShader(psCode->GetBufferPointer(), psCode->GetBufferSize(), nullptr, &ps)) &&
                           SUCCEEDED(device->CreatePixelShader(pushCode->GetBufferPointer(), pushCode->GetBufferSize(), nullptr,
@@ -317,7 +320,8 @@ int SIM_QVFR_TEST_MAIN() {
         // ps into a DW x DH target from `colourV`, the push maps and the depth; the middle row's bar centre (white
         // weight's centroid, in the target's pixels; -1 none).
         const auto draw_warp = [&](const Constants& c, ID3D11ShaderResourceView* colourV, ID3D11ShaderResourceView* pushV,
-                                   ID3D11ShaderResourceView* depthV, ID3D11ShaderResourceView* focusPushV, unsigned row) {
+                                   ID3D11ShaderResourceView* depthV, ID3D11ShaderResourceView* focusPushV, unsigned row,
+                                   ID3D11ShaderResourceView* histV = nullptr) {
             ComPtr<ID3D11Texture2D> target = texture(DW, DH, DXGI_FORMAT_R8G8B8A8_UNORM, nullptr, 0);
             ComPtr<ID3D11RenderTargetView> targetRtv = rtv_of(target.Get());
             context->UpdateSubresource(cb.Get(), 0, nullptr, &c, 0, 0);
@@ -325,12 +329,12 @@ int SIM_QVFR_TEST_MAIN() {
             context->RSSetViewports(1, &wv);
             ID3D11UnorderedAccessView* uavs[1] = {countsUav.Get()};
             context->OMSetRenderTargetsAndUnorderedAccessViews(1, targetRtv.GetAddressOf(), nullptr, 1, 1, uavs, nullptr);
-            ID3D11ShaderResourceView* in[4] = {colourV, pushV, depthV, focusPushV};
-            context->PSSetShaderResources(0, 4, in);
+            ID3D11ShaderResourceView* in[6] = {colourV, pushV, depthV, focusPushV, nullptr, histV};
+            context->PSSetShaderResources(0, 6, in);
             context->PSSetShader(ps.Get(), nullptr, 0);
             context->Draw(3, 0);
-            ID3D11ShaderResourceView* none[4] = {};
-            context->PSSetShaderResources(0, 4, none);
+            ID3D11ShaderResourceView* none[6] = {};
+            context->PSSetShaderResources(0, 6, none);
             context->OMSetRenderTargets(0, nullptr, nullptr);
             D3D11_TEXTURE2D_DESC rd{};
             rd.Width = DW, rd.Height = DH, rd.MipLevels = rd.ArraySize = 1, rd.SampleDesc.Count = 1;
@@ -437,6 +441,44 @@ int SIM_QVFR_TEST_MAIN() {
                 }
                 std::printf("     half a texel off: the cockpit's edge at %.2f, %u counted pixels at an edge\n", kh, edges);
                 check(edges > 0 && std::fabs(kh - 11.0) < 0.3, "an edge's pixels take the two surfaces (the cockpit's kept)");
+            }
+            {  // (5) the colour check: everything's vectors move 4 px on, but a bar (a shadow keeping pace with its car) was
+               // in the same place in the real frame before: held (frame N's pixels), not moved. Where the frame before
+               // had it where the vectors say (8 px back: a whole frame), it moves as before.
+                const auto v = halves(VW, VH, -8.0f);
+                ComPtr<ID3D11Texture2D> motion = texture(VW, VH, DXGI_FORMAT_R16G16_FLOAT, v.data(), VW * 4);
+                ComPtr<ID3D11Texture2D> colour = bar(30, 34, 0, OH);
+                Constants c = base();
+                draw_push(c, srv_of(motion.Get()).Get(), farSrv.Get(), pushRtv.Get(), VW, VH);
+                // luma_ps: a frame's luma at half the output's size (OW/2 x OH/2), as framegen.cpp keeps it.
+                const auto luma_of = [&](ID3D11Texture2D* frame) {
+                    ComPtr<ID3D11Texture2D> l = texture(OW / 2, OH / 2, DXGI_FORMAT_R16_FLOAT, nullptr, 0);
+                    ComPtr<ID3D11RenderTargetView> lr = rtv_of(l.Get());
+                    context->UpdateSubresource(cb.Get(), 0, nullptr, &c, 0, 0);
+                    const D3D11_VIEWPORT lv{0, 0, OW / 2, OH / 2, 0, 1};
+                    context->RSSetViewports(1, &lv);
+                    context->OMSetRenderTargets(1, lr.GetAddressOf(), nullptr);
+                    ID3D11ShaderResourceView* lin[1] = {srv_of(frame).Get()};
+                    context->PSSetShaderResources(0, 1, lin);
+                    context->PSSetShader(lumaPs.Get(), nullptr, 0);
+                    context->Draw(3, 0);
+                    ID3D11ShaderResourceView* lnone[1] = {};
+                    context->PSSetShaderResources(0, 1, lnone);
+                    context->OMSetRenderTargets(0, nullptr, nullptr);
+                    return srv_of(l.Get());
+                };
+                ComPtr<ID3D11Texture2D> beforeMoved = bar(22, 26, 0, OH);
+                ComPtr<ID3D11ShaderResourceView> sameLuma = luma_of(colour.Get()), movedLuma = luma_of(beforeMoved.Get());
+                c.hist[0] = 1, c.hist[1] = OW / 2, c.hist[2] = OH / 2, c.hist[3] = simqvfr::layer::kWarpColourMismatch;
+                c.hrot0[0] = 1, c.hrot1[1] = 1, c.hrot2[2] = 1;  // no turn of the head
+                const double held = draw_warp(c, srv_of(colour.Get()).Get(), pushSrv.Get(), farSrv.Get(), nullptr, DH / 2,
+                                              sameLuma.Get());
+                const double moved = draw_warp(c, srv_of(colour.Get()).Get(), pushSrv.Get(), farSrv.Get(), nullptr, DH / 2,
+                                               movedLuma.Get());
+                std::printf("     colour check: a bar in the same place the frame before at %.2f (held: 16.00), one where the "
+                            "vectors say at %.2f (moved: 18.00)\n", held, moved);
+                check(std::fabs(held - 16.0) < 0.6, "the colour check holds what doesn't move along its vector (a car's shadow)");
+                check(std::fabs(moved - 18.0) < 0.6, "and moves what does");
             }
             {  // (3) the focus box: outer vectors still; the focus view's own moving 8 px; the box the output's middle half
                 const auto still = halves(VW, VH, 0.0f), moving = halves(VW, VH, -8.0f);

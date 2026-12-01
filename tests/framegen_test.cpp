@@ -485,6 +485,20 @@ int SIM_QVFR_TEST_MAIN() {
         check(close_to(warp_fraction(300, 200, -1), 0.5, 1e-6) && close_to(warp_fraction(300, 200, 200), 0.5, 1e-6),
               "without both frames: a half");
     }
+    {  // The head's turn between two real frames (the colour check): none for the same orientation; a quarter turn left
+       // (about +y) between them takes frame N's forward (-z) to the frame before's left (-x).
+        const float same[4] = {0.1f, 0.2f, 0.3f, 0.9273618f};
+        float m[9];
+        warp_turn(same, same, m);
+        check(close_to(m[0], 1, 1e-5) && close_to(m[4], 1, 1e-5) && close_to(m[8], 1, 1e-5) && close_to(m[1], 0, 1e-5) &&
+                  close_to(m[5], 0, 1e-5),
+              "the same orientation: no turn");
+        const float ident[4] = {0, 0, 0, 1}, left[4] = {0, 0.70710678f, 0, 0.70710678f};
+        warp_turn(ident, left, m);
+        const float x = -m[2], y = -m[5], z = -m[8];  // frame N's (0, 0, -1) in the frame before's eye
+        check(close_to(x, -1, 1e-5) && close_to(y, 0, 1e-5) && close_to(z, 0, 1e-5),
+              "a quarter turn left: frame N's forward was the frame before's left");
+    }
     {  // The soft suppression: no share below half the thresholds, all of it above one and a half, rising between.
         const WarpThresholds t = warp_thresholds(90);
         check(warp_blend(t.residualPx * 0.4f, 0, 1, t) == 0 && warp_blend(t.residualPx * 1.6f, 0, 1, t) == 1,
