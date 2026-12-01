@@ -37,9 +37,10 @@ XrExtent2Di views4_output_extent(const OutputDensity& d) {
             output_density_pixels(quad.nativeH, scale, quad.v4Crop.kept_height(), d.eyeH)};
 }
 
-void views4_output_chain(OutputDensity& d) {
+void views4_output_chain(OutputDensity& d, bool slicesAllowed) {
+    d.slices = slicesAllowed && output_eyes_in_slices(quad.nativeW, quad.maxW);
     d.cap = output_density_cap(quad.nativeW, quad.nativeH, quad.maxW, quad.maxH,
-                               experiment.outputDensityMax.load(std::memory_order_relaxed));
+                               experiment.outputDensityMax.load(std::memory_order_relaxed), d.slices);
     if (d.vramCap >= 1)
         d.cap = std::min(d.cap, d.vramCap);
     // The launch focus density: the focus views' size against the native eye over the box's share of the FOV.
@@ -53,8 +54,9 @@ void views4_output_chain(OutputDensity& d) {
     d.chainScale = output_chain_scale(want, d.cap);
     d.eyeW = static_cast<uint32_t>(output_density_pixels(quad.nativeW, d.chainScale, 1, 0));
     d.eyeH = static_cast<uint32_t>(output_density_pixels(quad.nativeH, d.chainScale, 1, 0));
-    // Both eyes side by side in the chain: each at most half its largest width (quad/output_density.h).
-    d.eyeW = std::min(d.eyeW, output_eye_max_width(quad.maxW));
+    // Both eyes side by side in the chain: each at most half its largest width (quad/output_density.h); in slices, the
+    // whole width.
+    d.eyeW = std::min(d.eyeW, output_eye_max_width(quad.maxW, d.slices));
     d.eyeH = std::min(d.eyeH, output_eye_max_height(quad.maxH));
     if (d.wanted <= 0)  // the first chain: the launch density until a composition measures it
         d.target = output_density_next(want, 1, d.cap);
@@ -63,7 +65,7 @@ void views4_output_chain(OutputDensity& d) {
 
 void views4_output_density(OutputDensity& d, const char* who) {
     d.cap = output_density_cap(quad.nativeW, quad.nativeH, quad.maxW, quad.maxH,
-                               experiment.outputDensityMax.load(std::memory_order_relaxed));
+                               experiment.outputDensityMax.load(std::memory_order_relaxed), d.slices);
     if (d.vramCap >= 1)
         d.cap = std::min(d.cap, d.vramCap);
     d.wanted = d.wanting;

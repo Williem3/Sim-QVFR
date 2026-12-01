@@ -9,6 +9,7 @@
 #pragma once
 
 #include <map>
+#include <tuple>
 #include <utility>
 
 #include <d3d11.h>
@@ -26,8 +27,8 @@ public:
     // linear space with an sRGB format); used for typeless images.
     bool initialize(ID3D11Device* device, DXGI_FORMAT viewFormat);
     bool ready() const { return ready_; }
-    // Draws both eyes into `output` (double-wide: eye e into its half) from `views` (eyes[e].outerSource and
-    // focusSource are regions of it). With the helmet in either eye (EyeComposition::helmet), the frame's light
+    // Draws both eyes into `output` (double-wide: eye e into its half; an array image of two slices: eye e into slice
+    // e, the whole width) from `views` (eyes[e].outerSource and focusSource are regions of it). With the helmet in either eye (EyeComposition::helmet), the frame's light
     // is taken from the eyes' outer views first. Both images stay bound to nothing afterwards.
     bool compose(ID3D11Texture2D* views, ID3D11Texture2D* output, const EyeComposition (&eyes)[2]);
     // Draws the helmet's own layer into `target` (a kHelmetLayerFormat swapchain image): the frame's light from
@@ -56,8 +57,9 @@ protected:
 private:
     template <class T> using Com = Microsoft::WRL::ComPtr<T>;
     ID3D11ShaderResourceView* source(ID3D11Texture2D* texture);
-    // A render target view of `texture`, as `typelessAs` when the texture is typeless.
-    ID3D11RenderTargetView* target(ID3D11Texture2D* texture, DXGI_FORMAT typelessAs);
+    // A render target view of `texture`, as `typelessAs` when the texture is typeless; of its slice `slice` when it is
+    // an array.
+    ID3D11RenderTargetView* target(ID3D11Texture2D* texture, DXGI_FORMAT typelessAs, UINT slice = 0);
     bool set_constants(int buffer, const float (&constants)[kComposeConstants]);
     // Records the light pass (and read_light's copy) into the deferred context: each eye's sides from `views`.
     bool record_light(ID3D11ShaderResourceView* views, const float (&source0)[4], const float (&source1)[4]);
@@ -84,7 +86,7 @@ private:
     // Views of the swapchain images, made once each (the images live as long as their swapchains, and the
     // compositor is shut down with the session).
     std::map<ID3D11Texture2D*, Com<ID3D11ShaderResourceView>> sources_;
-    std::map<std::pair<ID3D11Texture2D*, DXGI_FORMAT>, Com<ID3D11RenderTargetView>> targets_;
+    std::map<std::tuple<ID3D11Texture2D*, DXGI_FORMAT, UINT>, Com<ID3D11RenderTargetView>> targets_;
     DXGI_FORMAT viewFormat_ = DXGI_FORMAT_UNKNOWN;
     bool ready_ = false;
 };

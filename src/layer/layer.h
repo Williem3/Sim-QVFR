@@ -159,7 +159,8 @@ void helmet_layer_release();
 // views4.cpp (under quad.mutex; quad/output_density.h)
 XrExtent2Di views4_output_extent(const OutputDensity& d);
 // A new output chain's size for `d`: the launch focus density or what the last compositions wanted, if more.
-void views4_output_chain(OutputDensity& d);
+// `slicesAllowed` (the D3D11 chain): each eye in a slice of its own where two don't fit side by side (d.slices).
+void views4_output_chain(OutputDensity& d, bool slicesAllowed = false);
 // After a composition: the next one's scale from what its eyes wanted (views4_helmet_eye); `who` names the path in the log.
 void views4_output_density(OutputDensity& d, const char* who);
 
