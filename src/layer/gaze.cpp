@@ -159,10 +159,10 @@ bool gaze_direction(XrSession session, XrSpace base, XrTime time, XrVector3f& di
         if (filter_on())
             verdict = filter_sample(directFilter, haveHead, head, rotate(location.pose.orientation, {0, 0, -1}));
     }
-    const bool live = ok && verdict == GazeFilter::Verdict::Live;
+    const bool liveSample = ok && verdict == GazeFilter::Verdict::Live;
     if (ok)
         ++gaze.tracked;
-    if (live) {
+    if (liveSample) {
         gaze.direction = rotate(location.pose.orientation, {0, 0, -1});
         gaze.directionTime = time;
         if (!gaze.firstLogged)
@@ -172,7 +172,7 @@ bool gaze_direction(XrSession session, XrSpace base, XrTime time, XrVector3f& di
         runtime_info(L"eye_tracking", L"1");
     }
     const XrDuration hold = directFilter.frozen ? kFrozenHoldNs : kGazeHoldNs;
-    if (!live && (gaze.directionTime == 0 || time - gaze.directionTime > hold))
+    if (!liveSample && (gaze.directionTime == 0 || time - gaze.directionTime > hold))
         return false;
     direction = gaze.direction;
     return true;
@@ -299,7 +299,7 @@ void gaze_thread_run() {
             const XrVector3f direction = rotate(location.pose.orientation, {0, 0, -1});
             const GazeFilter::Verdict verdict = ok && filter_on() ? filter_sample(threadFilter, haveHead, head, direction)
                                                                   : GazeFilter::Verdict::Live;
-            const bool live = ok && verdict == GazeFilter::Verdict::Live;
+            const bool liveSample = ok && verdict == GazeFilter::Verdict::Live;
             bool first = false;
             {
                 std::lock_guard guard(gaze.mutex);  // the counts the overlay and the log read
@@ -311,7 +311,7 @@ void gaze_thread_run() {
                     first = !gaze.firstLogged;
                     gaze.firstLogged = true;
                 }
-                if (live) {
+                if (liveSample) {
                     gaze.direction = direction;
                     gaze.directionTime = time;
                 }
@@ -323,7 +323,7 @@ void gaze_thread_run() {
             }
             lock.lock();
             gazeThread.frozen = ok && verdict == GazeFilter::Verdict::Frozen;
-            if (live && gazeThread.base) {  // not if the space went meanwhile (layerDestroySpace cleared it)
+            if (liveSample && gazeThread.base) {  // not if the space went meanwhile (layerDestroySpace cleared it)
                 gazeThread.direction = direction;
                 gazeThread.directionTime = time;
                 gazeThread.directionBase = base;
