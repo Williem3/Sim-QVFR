@@ -201,7 +201,7 @@ struct WarpPass {
     int next = 0;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler;
     // Since the last stats line: views warped, views copied instead (no vectors this frame), counted pixels.
-    uint64_t warped = 0, unwarped = 0, sampled = 0, suppressed = 0, moved = 0;
+    uint64_t warped = 0, unwarped = 0, sampled = 0, suppressed = 0, moved = 0, edges = 0;
     uint64_t inPlace = 0;  // of the warped, drawn into the output chain itself
     uint64_t focusWarped = 0;  // of the warped, with the focus view's own vectors in its box
     double fractionSum = 0, fractionMin = 1, fractionMax = 0;  // the push's fraction of the vectors (warp_fraction)
@@ -596,6 +596,7 @@ void warp_counts_read(ID3D11DeviceContext* context) {
         w.sampled += u[0];
         w.suppressed += u[1];
         w.moved += u[2];
+        w.edges += u[3];
         context->Unmap(w.read[i].Get(), 0);
         w.pending[i] = false;
     }
@@ -759,13 +760,13 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
     context->RSSetViewports(1, &vp);
     ID3D11UnorderedAccessView* uavs[1] = {w.countsUav.Get()};
     context->OMSetRenderTargetsAndUnorderedAccessViews(1, rtv.GetAddressOf(), nullptr, 1, 1, uavs, nullptr);
-    ID3D11ShaderResourceView* in[4] = {colour.Get(), w.pushSrv[e].Get(), s.depth.Get(),
-                                       focus ? w.pushSrv[2 + e].Get() : nullptr};
-    context->PSSetShaderResources(0, 4, in);
+    ID3D11ShaderResourceView* in[5] = {colour.Get(), w.pushSrv[e].Get(), s.depth.Get(),
+                                       focus ? w.pushSrv[2 + e].Get() : nullptr, focus ? s.focusDepth.Get() : nullptr};
+    context->PSSetShaderResources(0, 5, in);
     context->PSSetShader(w.ps.Get(), nullptr, 0);
     context->Draw(3, 0);
-    ID3D11ShaderResourceView* none[4] = {};
-    context->PSSetShaderResources(0, 4, none);
+    ID3D11ShaderResourceView* none[5] = {};
+    context->PSSetShaderResources(0, 5, none);
     context->OMSetRenderTargets(0, nullptr, nullptr);
     ++w.warped;
     return true;
@@ -1004,11 +1005,12 @@ void log_stats() {
     if (w.warped || w.unwarped) {
         const double sampled = static_cast<double>(w.sampled ? w.sampled : 1);
         logf("framegen: extrapolation: %llu eyes warped (%llu in the output chain itself, %llu with the focus view's own "
-             "vectors in its box), %llu copied (no vectors of their frame); of the pixels counted (every 16th) %.1f%% moved, %.1f%% suppressed (the unwarped pixel); copy "
-             "and warp GPU %.3f ms a slot",
+             "vectors in its box), %llu copied (no vectors of their frame); of the pixels counted (every 16th) %.1f%% moved, %.1f%% suppressed (the unwarped pixel), %.1f%% at an edge "
+             "(two surfaces, each moved with its own push); copy and warp GPU %.3f ms a slot",
              static_cast<unsigned long long>(w.warped), static_cast<unsigned long long>(w.inPlace),
              static_cast<unsigned long long>(w.focusWarped), static_cast<unsigned long long>(w.unwarped),
-             100.0 * static_cast<double>(w.moved) / sampled, 100.0 * static_cast<double>(w.suppressed) / sampled, gpuMs);
+             100.0 * static_cast<double>(w.moved) / sampled, 100.0 * static_cast<double>(w.suppressed) / sampled,
+             100.0 * static_cast<double>(w.edges) / sampled, gpuMs);
         if (w.fractions)
             logf("framegen: the push's fraction of the vectors: %.3f on average (%.3f-%.3f; 0.5 at half rate, less after a "
                  "long frame)",
@@ -1019,7 +1021,7 @@ void log_stats() {
             log_line("framegen: the vectors are zero: no pixel moved over these slots (standing still, or the eyes' "
                      "vectors aren't made: 'lmu dlss: vectors only' lines say how many slots were made)");
     }
-    w.warped = w.unwarped = w.sampled = w.suppressed = w.moved = w.inPlace = w.focusWarped = 0;
+    w.warped = w.unwarped = w.sampled = w.suppressed = w.moved = w.edges = w.inPlace = w.focusWarped = 0;
     w.fractionSum = 0, w.fractionMin = 1, w.fractionMax = 0;
     w.fractions = 0;
     fg.copyNs = 0;

@@ -22,6 +22,7 @@ param([string]$Version = '',
       [string]$NgxSdk = '',
       [switch]$NoDlss,
       [string]$FfxSdk = '',
+      [string]$NvofSdk = '',  # test builds: NVIDIA's Optical Flow SDK headers (its NvOFInterface folder); the driver's DLL at run time
       [string[]]$SkipTest = @(),  # test builds only: ctest names left out of the run (VERSION.txt says so)
       [switch]$Sign,
       [switch]$NoScan,  # local builds only: skips the Windows Defender scan before zipping
@@ -166,6 +167,7 @@ try {
                        '-DSIM_QVFR_LOCAL_DIR=')
         if ($NgxSdk) { $configure += "-DNGX_SDK_DIR=$NgxSdk" }
         $configure += "-DFFX_SDK_DIR=$FfxSdk"  # empty: no FSR (a local FFX_SDK_DIR never leaks in)
+        $configure += "-DNVOF_SDK_DIR=$NvofSdk"  # empty: no optical flow
         Invoke-Native 'cmake configure' { cmake @configure } | Out-Null
         $build = Invoke-Native 'cmake build' { cmake --build (Join-Path $work 'build') --config Release }
         $warnings = $build | Where-Object { $_ -match ': warning ' }

@@ -203,14 +203,19 @@ inline float warp_focus_weight(Vec2 uv, float feather) {
 
 // The warp's passes, per eye into the layer's chain:
 // - push_ps, at the vectors' own size (one per view: the outer view's, and the focus view's): each texel's push in the
-//   output's pixels (the vectors scaled, against them, by this slot's fraction, clamped to the limit), taking the vector
-//   of the nearest surface of its 3x3 neighbourhood (a foreground edge keeps its push across a texel or so, so the
-//   bilinear read below ramps in the background behind it, not across the object).
-// - ps, over the eye's output: the push read bilinear from the outer view's map, and inside the focus box from the
-//   focus view's own (blended over the box's feather, as the compositor blends the views); the gather
-//   (kWarpIterations steps); frame N's composed eye read where it lands, blended softly with the unwarped pixel where
-//   the gather is unsettled or disoccluded (warp_blend). A pixel whose own push is under kWarpStill px is frame N's at
-//   once. Every 4th pixel each way counted: sampled, suppressed (blend over a half), moved.
+//   output's pixels (the vectors scaled, against them, by this slot's fraction, clamped to the limit). No dilation: a
+//   nearer surface's push spread over its neighbours froze a strip of the world beside the cockpit's frame in the
+//   generated frames (framegen8: windscreen and door window edges pulsing at the game's rate).
+// - ps, over the eye's output. Where the view's four taps hold two surfaces (an edge: the farthest over the nearest by
+//   the suppression's depth ratio), each moves with its own push: the farther surface read where it came from, the
+//   nearer over it by its coverage where it came from (a still cockpit keeps its edge, the world beside it moves on in
+//   full; a moving car's leading edge covers the road, its trailing edge shows the road). The focus view's taps inside
+//   its box (over half its share), the outer view's elsewhere. Otherwise the push read bilinear from the outer view's
+//   map, and inside the focus box from the focus view's own (blended over the box's feather, as the compositor blends
+//   the views); the gather (kWarpIterations steps); frame N's composed eye read where it lands, blended softly with the
+//   unwarped pixel where the gather is unsettled or disoccluded (warp_blend). A pixel whose own push is under
+//   kWarpStill px is frame N's at once. Every 4th pixel each way counted: sampled, suppressed (blend over a half),
+//   moved, at an edge.
 inline constexpr char kWarpShader[] = R"(
 cbuffer W : register(b0) {
     float4 outTan;      // the output view's tangents: left, right, up, down
@@ -231,6 +236,7 @@ Texture2D<float4> colorIn : register(t0);
 Texture2D<float2> pushIn : register(t1);    // ps: the outer push map; push_ps: the view's vectors
 Texture2D<float> depthIn : register(t2);    // the outer view's depth (push_ps: the view's)
 Texture2D<float2> focusPushIn : register(t3);
+Texture2D<float> focusDepthIn : register(t4);
 SamplerState linearClamp : register(s0);
 RWByteAddressBuffer counts : register(u1);
 float4 vs(uint id : SV_VertexID) : SV_Position {
@@ -242,20 +248,7 @@ float distance_of(float d) {
     return abs(den) > 1e-12 ? abs(misc2.x / den) : 1e30;
 }
 float2 push_ps(float4 pos : SV_Position) : SV_Target0 {
-    int2 p = int2(pos.xy);
-    int2 last = int2(size.zw) - 1;
-    float nearest = 1e30;
-    float2 v = pushIn.Load(int3(p, 0));
-    [unroll] for (int j = -1; j <= 1; ++j) {
-        [unroll] for (int i = -1; i <= 1; ++i) {
-            int2 q = clamp(p + int2(i, j), int2(0, 0), last);
-            float dq = distance_of(depthIn.Load(int3(q, 0)));
-            if (dq < nearest * 0.98) {  // nearer by more than 2%: its vector (ties keep the centre's)
-                nearest = dq;
-                v = pushIn.Load(int3(q, 0));
-            }
-        }
-    }
+    float2 v = pushIn.Load(int3(int2(pos.xy), 0));
     float2 f = -dst.w * v * misc.xy;
     float len = length(f);
     return dst.z > 0 && len > dst.z ? f * (dst.z / len) : f;
@@ -299,7 +292,7 @@ float distance_at(float2 q) {
     int2 texel = clamp(int2(uv * size.zw + jit.xy), int2(0, 0), int2(size.zw) - 1);
     return distance_of(depthIn.Load(int3(texel, 0)));
 }
-void count(float2 qd, bool suppressed, bool moved) {
+void count(float2 qd, bool suppressed, bool moved, bool edge) {
     int2 iq = int2(qd);
     if (((iq.x | iq.y) & 3) == 0) {
         counts.InterlockedAdd(0, 1);
@@ -307,15 +300,112 @@ void count(float2 qd, bool suppressed, bool moved) {
             counts.InterlockedAdd(4, 1);
         if (moved)
             counts.InterlockedAdd(8, 1);
+        if (edge)
+            counts.InterlockedAdd(12, 1);
     }
 }
 float4 read(float2 at) {
     at = clamp(at, float2(0.5, 0.5), size.xy - 0.5);
     return colorIn.SampleLevel(linearClamp, (src.xy + at) / src.zw, 0);
 }
+// A view's four bilinear taps about texel position tp: their pushes, distances and weights.
+struct Taps {
+    float2 f[4];
+    float d[4];
+    float w[4];
+};
+Taps taps_of(Texture2D<float2> pm, Texture2D<float> dm, float2 tp, float2 tsize) {
+    Taps t;
+    float2 b = tp - 0.5;
+    float2 fl = floor(b);
+    float2 fr = b - fl;
+    int2 last = int2(tsize) - 1;
+    [unroll] for (int k = 0; k < 4; ++k) {
+        int2 o = int2(k & 1, k >> 1);
+        int2 c = clamp(int2(fl) + o, int2(0, 0), last);
+        t.f[k] = pm.Load(int3(c, 0));
+        t.d[k] = distance_of(dm.Load(int3(c, 0)));
+        t.w[k] = (o.x ? fr.x : 1 - fr.x) * (o.y ? fr.y : 1 - fr.y);
+    }
+    return t;
+}
+// Output point q in view `view` (0 the outer, 1 the focus view): its texel position (the jitter added). False: outside.
+bool view_texel(int view, float2 q, out float2 tp) {
+    float2 t = tangents(q);
+    if (view == 0) {
+        float2 uv = outer_uv(t);
+        tp = uv * size.zw + jit.xy;
+        return inside(uv);
+    }
+    float2 fuv;
+    focus_weight(t, fuv);
+    tp = fuv * focus.zw + jit.zw;
+    return inside(fuv);
+}
+Taps view_taps(int view, float2 tp) {
+    if (view == 0)
+        return taps_of(pushIn, depthIn, tp, size.zw);
+    return taps_of(focusPushIn, focusDepthIn, tp, focus.zw);
+}
+// An edge at q in the view's taps: a nearer and a farther surface, each moved with its own push, the nearer over the
+// farther by its coverage where its push brings it from. False: one surface (the gather's).
+bool layered(int view, float2 q, out float4 c, out float2 fNear, out float2 fFar) {
+    c = float4(0, 0, 0, 0);
+    fNear = float2(0, 0);
+    fFar = float2(0, 0);
+    float2 tp;
+    if (thr.z <= 1 || !view_texel(view, q, tp))
+        return false;
+    Taps t = view_taps(view, tp);
+    float dmin = 1e30, dmax = 0;
+    [unroll] for (int k = 0; k < 4; ++k) {
+        dmin = min(dmin, t.d[k]);
+        dmax = max(dmax, t.d[k]);
+    }
+    if (dmin >= 1e29 || dmax < dmin * thr.z)
+        return false;
+    float split = sqrt(dmin * min(dmax, dmin * 1e4));
+    float wn = 0, wf = 0;
+    [unroll] for (int k = 0; k < 4; ++k) {
+        if (t.d[k] < split) {
+            fNear += t.f[k] * t.w[k];
+            wn += t.w[k];
+        } else {
+            fFar += t.f[k] * t.w[k];
+            wf += t.w[k];
+        }
+    }
+    if (wn < 1e-4 || wf < 1e-4)
+        return false;
+    fNear /= wn;
+    fFar /= wf;
+    float cover = 0;
+    float2 sp;
+    if (view_texel(view, q - fNear, sp)) {
+        Taps s = view_taps(view, sp);
+        [unroll] for (int k = 0; k < 4; ++k)
+            cover += s.d[k] < split ? s.w[k] : 0;
+    }
+    c = lerp(read(q - fFar), read(q - fNear), cover);
+    return true;
+}
 float4 ps(float4 pos : SV_Position) : SV_Target0 {
     float2 qd = pos.xy - dst.xy;              // the target's pixel (its centre)
     float2 q = qd * size.xy / dsz.xy;         // the same place in the output's pixels
+    {
+        float2 fuv;
+        int view = focus_weight(tangents(q), fuv) >= 0.5 ? 1 : 0;
+        float4 lc;
+        float2 fn, ff;
+        if (layered(view, q, lc, fn, ff)) {
+            if (misc.z == 1)
+                lc.rgb = lerp(lc.rgb, float3(1, 0, 1), 0.3);
+            else if (misc.z == 2)  // an edge: magenta, brighter where the two surfaces move apart more
+                lc.rgb = float3(0.6 + 0.4 * saturate(length(fn - ff) / 8), 0.1, 0.6 + 0.4 * saturate(length(fn - ff) / 8));
+            count(qd, false, length(fn) > 0.1 || length(ff) > 0.1, true);
+            return lc;
+        }
+    }
     float2 fq = push(q);
     if (length(fq) < misc2.y) {  // still: the gather from q stays at q
         float4 still = read(q);
@@ -323,7 +413,7 @@ float4 ps(float4 pos : SV_Position) : SV_Target0 {
             float2 fuv;
             still.rgb = float3(0.5, 0.5, 0.3 * focus_weight(tangents(q), fuv));
         }
-        count(qd, false, false);
+        count(qd, false, false, false);
         return still;
     }
     float2 p = q - fq;
@@ -356,7 +446,7 @@ float4 ps(float4 pos : SV_Position) : SV_Target0 {
         float fw = focus_weight(tangents(q), fuv);
         c.rgb = float3(0.5 + fq.x / 16, 0.5 + fq.y / 16, max(blend, 0.3 * fw));
     }
-    count(qd, suppressed, moved);
+    count(qd, suppressed, moved, false);
     return c;
 }
 )";

@@ -202,9 +202,9 @@ int SIM_QVFR_TEST_MAIN() {
     }
     // The warp's shaders on the GPU (layer/framegen_warp.h kWarpShader, as framegen.cpp draws them): push_ps per view,
     // then ps. (1) A white bar over black in frame N, the vectors (half the output's size, in the view's pixels) saying
-    // everything moved 8 px right: drawn at half the output's size, the bar comes out half a frame on. (2) The
-    // nearest-depth dilation: a near bar one vector texel wide moving over a still, far background: the push map carries
-    // its push a texel to each side. (3) The focus box: the outer view's vectors still, the focus view's own (its own
+    // everything moved 8 px right: drawn at half the output's size, the bar comes out half a frame on. (2) A still,
+    // near cockpit beside a far world moving on: no dilation (the world's push its own up to the edge), the world beside
+    // it moved in full, the cockpit's edge kept; read half a texel off, the edge pixel the two surfaces' (counted). (3) The focus box: the outer view's vectors still, the focus view's own (its own
     // map) moving: inside the box the bar moves, outside it doesn't.
     {
         constexpr unsigned OW = 64, OH = 32, VW = 32, VH = 16, DW = 32, DH = 16;
@@ -377,16 +377,21 @@ int SIM_QVFR_TEST_MAIN() {
                             centre, DW, 22.0 / 2);
                 check(std::fabs(centre - 13.0) < 0.6, "the warp moves the bar half a frame on, the right way, at the target's size");
             }
-            {  // (2) the nearest-depth dilation: a near column (vector texel 12) moving, the rest far and still
+            {  // (2) the cockpit's edge: texels 0-11 near (1 m) and still, 12 on far and moving toward it, under it (a push
+               // of 4 output px left; the other way the world beside the edge is disoccluded: no content to move in)
                 std::vector<DirectX::PackedVector::HALF> v(size_t(VW) * VH * 2, DirectX::PackedVector::XMConvertFloatToHalf(0.0f));
                 std::vector<float> dep(size_t(VW) * VH, 0.005f);
-                for (unsigned r = 0; r < VH; ++r) {
-                    v[(size_t(r) * VW + 12) * 2] = DirectX::PackedVector::XMConvertFloatToHalf(-8.0f);
-                    dep[size_t(r) * VW + 12] = 0.05f;  // 1 m: near
-                }
+                for (unsigned r = 0; r < VH; ++r)
+                    for (unsigned x = 0; x < VW; ++x) {
+                        if (x < 12)
+                            dep[size_t(r) * VW + x] = 0.05f;  // 1 m: near
+                        else
+                            v[(size_t(r) * VW + x) * 2] = DirectX::PackedVector::XMConvertFloatToHalf(8.0f);
+                    }
                 ComPtr<ID3D11Texture2D> motion = texture(VW, VH, DXGI_FORMAT_R16G16_FLOAT, v.data(), VW * 4);
                 ComPtr<ID3D11Texture2D> nearDepth = texture(VW, VH, DXGI_FORMAT_R32_FLOAT, dep.data(), VW * 4);
-                draw_push(base(), srv_of(motion.Get()).Get(), srv_of(nearDepth.Get()).Get(), pushRtv.Get(), VW, VH);
+                ComPtr<ID3D11ShaderResourceView> nearSrv = srv_of(nearDepth.Get());
+                draw_push(base(), srv_of(motion.Get()).Get(), nearSrv.Get(), pushRtv.Get(), VW, VH);
                 D3D11_TEXTURE2D_DESC rd{};
                 rd.Width = VW, rd.Height = VH, rd.MipLevels = rd.ArraySize = 1, rd.SampleDesc.Count = 1;
                 rd.Format = DXGI_FORMAT_R16G16_FLOAT, rd.Usage = D3D11_USAGE_STAGING, rd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -394,20 +399,44 @@ int SIM_QVFR_TEST_MAIN() {
                 device->CreateTexture2D(&rd, nullptr, &readBack);
                 context->CopyResource(readBack.Get(), pushT.Get());
                 D3D11_MAPPED_SUBRESOURCE m{};
-                float left = 0, mid = 0, right = 0, away = 0;
+                float cockpitEdge = -1, worldEdge = -1;
                 if (SUCCEEDED(context->Map(readBack.Get(), 0, D3D11_MAP_READ, 0, &m))) {
                     const auto* r = reinterpret_cast<const DirectX::PackedVector::HALF*>(static_cast<const char*>(m.pData) +
                                                                                          size_t(VH / 2) * m.RowPitch);
-                    left = DirectX::PackedVector::XMConvertHalfToFloat(r[2 * 11]);
-                    mid = DirectX::PackedVector::XMConvertHalfToFloat(r[2 * 12]);
-                    right = DirectX::PackedVector::XMConvertHalfToFloat(r[2 * 13]);
-                    away = DirectX::PackedVector::XMConvertHalfToFloat(r[2 * 15]);
+                    cockpitEdge = DirectX::PackedVector::XMConvertHalfToFloat(r[2 * 11]);
+                    worldEdge = DirectX::PackedVector::XMConvertHalfToFloat(r[2 * 12]);
                     context->Unmap(readBack.Get(), 0);
                 }
-                std::printf("     dilation: push at texels 11/12/13 %.2f %.2f %.2f, at 15 %.2f\n", left, mid, right, away);
-                check(std::fabs(mid - 4) < 0.05f && std::fabs(left - 4) < 0.05f && std::fabs(right - 4) < 0.05f &&
-                          std::fabs(away) < 0.05f,
-                      "the near column's push dilated a texel each way (the nearest surface wins), the far stays still");
+                std::printf("     the cockpit's edge: push at texels 11 (cockpit) %.2f, 12 (world) %.2f\n", cockpitEdge, worldEdge);
+                check(std::fabs(cockpitEdge) < 0.05f && std::fabs(worldEdge + 4) < 0.05f,
+                      "no dilation: the cockpit's stillness not spread into the world beside it");
+                ComPtr<ID3D11Texture2D> world = bar(28, 30, 0, OH);    // the world beside the edge (output 24)
+                ComPtr<ID3D11Texture2D> cockpit = bar(20, 24, 0, OH);  // the cockpit's last texels
+                const Constants c = base();
+                const double w = draw_warp(c, srv_of(world.Get()).Get(), pushSrv.Get(), nearSrv.Get(), nullptr, DH / 2);
+                const double k = draw_warp(c, srv_of(cockpit.Get()).Get(), pushSrv.Get(), nearSrv.Get(), nullptr, DH / 2);
+                std::printf("     beside the cockpit: the world's bar at %.2f (frame N's 14.50, moved in full 12.50), the cockpit's "
+                            "edge at %.2f (still: 11.00)\n", w, k);
+                check(std::fabs(w - 12.5) < 0.6, "the world beside the cockpit moved in full (not frozen by the cockpit's push)");
+                check(std::fabs(k - 11.0) < 0.3, "the cockpit's edge kept");
+                // Half a texel off: the edge's pixels take the two surfaces, each with its own push (counted at an edge).
+                const uint32_t zero[4] = {};
+                context->UpdateSubresource(counts.Get(), 0, nullptr, zero, 0, 0);
+                Constants half = c;
+                half.jit[0] = -0.5f;  // target pixel 12 (counted: every 4th) takes texels 11 and 12
+                const double kh = draw_warp(half, srv_of(cockpit.Get()).Get(), pushSrv.Get(), nearSrv.Get(), nullptr, DH / 2);
+                D3D11_BUFFER_DESC sd2{};
+                sd2.ByteWidth = 16, sd2.Usage = D3D11_USAGE_STAGING, sd2.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                ComPtr<ID3D11Buffer> countsRead;
+                device->CreateBuffer(&sd2, nullptr, &countsRead);
+                context->CopyResource(countsRead.Get(), counts.Get());
+                uint32_t edges = 0;
+                if (SUCCEEDED(context->Map(countsRead.Get(), 0, D3D11_MAP_READ, 0, &m))) {
+                    edges = static_cast<const uint32_t*>(m.pData)[3];
+                    context->Unmap(countsRead.Get(), 0);
+                }
+                std::printf("     half a texel off: the cockpit's edge at %.2f, %u counted pixels at an edge\n", kh, edges);
+                check(edges > 0 && std::fabs(kh - 11.0) < 0.3, "an edge's pixels take the two surfaces (the cockpit's kept)");
             }
             {  // (3) the focus box: outer vectors still; the focus view's own moving 8 px; the box the output's middle half
                 const auto still = halves(VW, VH, 0.0f), moving = halves(VW, VH, -8.0f);
