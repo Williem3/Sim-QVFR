@@ -175,6 +175,10 @@ public:
     bool wants_gaze() const override { return apiPath_ && apiFocusConfig_.gaze; }
     // The focus boxes converge where the eyes look (api_focus_fixation_m), as on the old QVFR route
     double qvfr_fixation_m() const override { return apiPath_ ? api_focus_fixation_m() : 0.0; }
+    void qvfr_set_fixation_aim(const float (&tan)[2], bool valid) override {
+        if (apiPath_)
+            api_focus_set_fixation_aim(tan, valid);
+    }
     // The focus views' sizes live (the periphery stays at ACC's launch size).
     bool qvfr_live_resolution() const override { return apiPath_; }
     // Live sizes and the box wait until the menu settles (kLiveSettleMs, 1 s, without a change: menu steps come ~0.4 s apart): a run of steps (300% down to

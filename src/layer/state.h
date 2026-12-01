@@ -248,11 +248,29 @@ struct Experiment {
     // (a lookup took ~1.5 ms of ACE's render thread every frame on the Pimax runtime, 2026-11-03).
     bool gazeThread = true;
     int gazePollHz = 250;
+    // [experiment] gaze_trace=1 (diagnostic, gaze_trace.cpp): every gaze lookup and every frame's gaze pick written to
+    // logs/gaze-trace-*.csv, the drops, jumps and stale gazes counted in the log; Ctrl+Alt+E marks a moment. Changes
+    // nothing on screen (a quad view session also looks the eye gaze extension up, to compare it with the runtime's).
+    bool gazeTrace = false;
+    // The gaze filter (quad/gaze_filter.h), [quad]: gaze_freeze_ms (a gaze within gaze_freeze_tol_deg of one value this
+    // long, while flagged tracked, is frozen; 0: off), its spot in the cockpit held, the reading followed with the head
+    // once the head has turned gaze_freeze_follow_deg meanwhile; gaze_jump_deg (a step
+    // this far from the accepted gaze is followed once it holds gaze_confirm_ms with live samples, or moves on as an eye
+    // movement; 0: off). gaze_recentre_ms: a lost gaze glides back to the fixed box over this long (0: jumps).
+    std::atomic<int> gazeFreezeMs = 150;
+    std::atomic<double> gazeFreezeTolDeg = 0.03;
+    std::atomic<double> gazeFreezeFollowDeg = 10;
+    std::atomic<double> gazeJumpDeg = 15;
+    std::atomic<int> gazeConfirmMs = 100;
+    std::atomic<int> gazeRecentreMs = 300;
     // The focus box's offset, degrees up and right (focus_offset.h): fixed, and added to a tracked gaze.
     std::atomic<int> fixedOffsetY = 0, gazeOffsetY = 0, fixedOffsetX = 0, gazeOffsetX = 0;
     // [quad] gaze_deadzone: the focus box holds still while the gaze stays this many degrees of where it
     // aims, so tracker noise does not turn the focus cameras every frame (MSAA shimmer in the box).
     std::atomic<double> gazeDeadzone = 1.5;
+    // [quad] gaze_deadzone_max_deg: the dead-zone widens with the tracker's scatter up to this (quad/gaze_steady.h);
+    // at or under gaze_deadzone: fixed, as before.
+    std::atomic<double> gazeDeadzoneMaxDeg = 5;
     // The focus boxes converge where the eyes look (quad/focus_converge.h), in every QVFR path: at the game's fixation distance
     // (GameAdapter::qvfr_fixation_m; [experiment] views4_converge, default 1), else at [quad] converge_m metres
     // (0: none, the boxes parallel as before).
@@ -412,6 +430,9 @@ struct GazeThread {
     // The thread's last result: the gaze in `base` and the display time it was located at (0: none tracked).
     XrVector3f direction{0, 0, -1};
     XrTime directionTime = 0;
+    XrSpace directionBase = XR_NULL_HANDLE;  // the space `direction` was located in (gaze_trace: a mismatch is counted)
+    bool frozen = false;  // the tracker's gaze is frozen (quad/gaze_filter.h): `direction` held while it lasts
+    bool stuck = false;   // frozen through a head turn: the reading followed with the head (live)
     // For the log: lookups and their time since the last report.
     uint64_t lookups = 0;
     double lookupMs = 0, lookupMaxMs = 0;
@@ -440,6 +461,9 @@ struct GazeHold {
     XrVector3f direction{0, 0, -1};
     bool held = false;
     std::atomic<uint64_t> samples = 0, moves = 0;  // for the log (gaze_hold_report)
+    // The noise-adaptive zone by gaze region (eye-in-head: left/centre/right x up/middle/down, 20 deg out), for the log.
+    double zoneSum[9] = {}, zoneMax[9] = {};
+    uint64_t zoneFrames[9] = {}, zoneWide[9] = {};
 };
 
 // The helmet layer's quads: two bands, each once (far depth) or once per eye (near depth).

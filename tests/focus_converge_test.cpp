@@ -83,5 +83,26 @@ int SIM_QVFR_TEST_MAIN() {
     check(now > 9.0 && now < 10.5, "a new fixation followed within a second");
     check(f.update(-1, 0.011) == now && f.update(std::nan(""), 0.011) == now, "no depth: the last fixation kept");
 
+    {  // Outliers: one read at the sky (10 km) behind a near edge left out; two in a row are a real change.
+        FixationFilter g;
+        double d = 0;
+        for (int i = 0; i < 60; ++i)
+            d = g.update(0.67, 1.0 / 90);
+        double maxSeen = d;
+        for (int k = 0; k < 10; ++k) {  // every 6th read at the sky
+            for (int i = 0; i < 5; ++i)
+                maxSeen = std::max(maxSeen, g.update(0.67, 1.0 / 90));
+            maxSeen = std::max(maxSeen, g.update(1e4, 1.0 / 90));
+        }
+        std::printf("     outliers: %llu left out, the distance at most %.3f m\n",
+                    static_cast<unsigned long long>(g.outliers), maxSeen);
+        check(maxSeen < 0.67 * 1.06 && g.outliers == 10,
+              "single 10 km reads among 0.67 m ones: left out, the distance held (gazefix1's 0.67 <-> 2.2 m loop)");
+        double after = 0;
+        for (int i = 0; i < 90; ++i)
+            after = g.update(20.0, 1.0 / 90);
+        check(after > 18 && after < 21, "a real change (reads agreeing): followed");
+    }
+
     return test_result();
 }

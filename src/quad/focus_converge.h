@@ -6,7 +6,9 @@
 // gaze, as that eye sees it. Pure, for tests/focus_converge_test.cpp.
 #pragma once
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 #include "focus_turn.h"
 
@@ -86,17 +88,38 @@ inline double fixation_from_depths(const float* values, int n, double tx, double
     return median < 0.2 ? 0.2 : median > 1e4 ? 1e4 : median;
 }
 
-// Smoothing a fixation distance: in log space (the vergence angle goes as 1 / distance), a time constant of `tau`
-// seconds, and the value handed on only when it moved by more than `band` (a share) from the last one handed on, so a
-// steady gaze keeps the boxes still.
+// Smoothing a fixation distance: single outlier reads left out first (the median of the last three reads: one read at
+// the sky behind a near edge moved the distance 0.67 -> 2.2 m, gazefix1 run 2026-11-30), then in log space (the vergence
+// angle goes as 1 / distance) a time constant of `tau` seconds, and the value handed on only when it moved by more than
+// `band` (a share) from the last one handed on, so a steady gaze keeps the boxes still. A real change passes one read
+// later (two reads agreeing).
 struct FixationFilter {
     double smoothed = 0;  // log metres; 0 with `have` false: none yet
     double published = 0;
     bool have = false;
+    double recent[3] = {};  // the last reads, log metres (a ring)
+    int reads = 0;
+    std::uint64_t outliers = 0;  // reads left out (more than 1.5x from the median), for the log
+    // The median of the last three reads (log metres); with two, the one nearer the smoothed value.
+    double median_read(double l) {
+        recent[reads % 3] = l;
+        ++reads;
+        if (reads == 1)
+            return l;
+        if (reads == 2) {
+            const double a = recent[0], b = recent[1];
+            return std::fabs(a - smoothed) <= std::fabs(b - smoothed) ? a : b;
+        }
+        const double a = recent[0], b = recent[1], c = recent[2];
+        return std::max(std::min(a, b), std::min(std::max(a, b), c));
+    }
     double update(double metres, double dt, double tau = 0.12, double band = 0.05) {
         if (!(metres > 0) || !std::isfinite(metres))
             return published;
-        const double l = std::log(metres);
+        const double raw = std::log(metres);
+        const double l = median_read(raw);
+        if (std::fabs(raw - l) > 0.405)  // ln 1.5
+            ++outliers;
         if (!have) {
             smoothed = l;
             published = metres;

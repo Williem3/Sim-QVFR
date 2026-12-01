@@ -257,6 +257,14 @@ public:
     // How far the eyes look, in metres, from the game's depth at the gaze point (0: unknown): the layer aims both eyes'
     // focus boxes at that point so they converge where the eyes do (quad/focus_converge.h). Any thread.
     virtual double qvfr_fixation_m() const { return 0; }
+    // The left eye's gaze (or straight ahead) as tangents with no convergence, the box's offset applied: where a game
+    // reads its scene depth for qvfr_fixation_m, at every xrLocateViews before qvfr_set_gaze. Read at the converged
+    // box's centre instead, the distance moved the place it was read (LMU, gazefix1 run 2026-11-30: 0.67 <-> 2.2 m every
+    // 120-230 ms at a depth edge, the boxes swinging 2 deg each). `valid` false: none (the box centre then).
+    virtual void qvfr_set_fixation_aim(const float (&tan)[2], bool valid) {
+        (void)tan;
+        (void)valid;
+    }
     // The game's own image at every xrEndFrame (D3D11, eye columns: ACC's gates): the layer keeps track of the game's
     // swapchain images and hands over the one its projection layer submits, with each view's rect in it (x, y, width,
     // height) as the layer submits and composes them, before composing. On the game's render thread.
