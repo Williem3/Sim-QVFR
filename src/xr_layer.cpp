@@ -23,6 +23,7 @@
 #include "games/ace/stereo_flag.h"
 #include "probe/focus_ngx.h"
 #include "xr.h"
+#include "layer/xr_clock.h"
 #include "layer/layer.h"
 
 namespace simqvfr::layer {
@@ -262,8 +263,22 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
     const bool tryQuad = quadWanted && (quadOffer == QuadOffer::Yes || (forceQuad && quadOffer == QuadOffer::Unknown));
     const bool tryFoveated = tryQuad && foveatedOffer != QuadOffer::No;
     const bool tryGaze = gazeExtension == GazeExtension::Add || gazeExtension == GazeExtension::Try;
+    // Frame latency (layer/xr_clock.h): XR_KHR_win32_convert_performance_counter_time puts the runtime's display times
+    // and our clock in one. The game's own, or added only with frame generation on and the runtime listing it: asked of
+    // the runtime itself (the chain's last node), whatever layers are between (OBSMirror on Willie's Pimax hid the
+    // offer, so latency went unmeasured). A refused instance falls back to the game's own request (below).
+    bool gameClock = false;
+    for (uint32_t i = 0; i < info->enabledExtensionCount; ++i)
+        gameClock |= std::strcmp(info->enabledExtensionNames[i], XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME) == 0;
+    const QuadOffer clockOffer =
+        gameClock ? QuadOffer::Yes
+                  : extension_offered(runtimeGipa, true, XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME);
+    bool tryClock = !gameClock && clockOffer == QuadOffer::Yes &&
+                    GetPrivateProfileIntW(L"experiment", L"framegen", 0, experiment_ini().c_str()) != 0;
     const auto create = [&](bool withGaze, bool withQuad, bool withFoveated) {
         std::vector<const char*> names(info->enabledExtensionNames, info->enabledExtensionNames + info->enabledExtensionCount);
+        if (tryClock)
+            names.push_back(XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME);
         if (withGaze)
             names.push_back(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
         if (withQuad)
@@ -291,8 +306,14 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
         r = create(true, false, false);
         gazeAdded = XR_SUCCEEDED(r);
     }
-    if (!quadAdded && !gazeAdded)
+    if (!quadAdded && !gazeAdded && tryClock) {
+        r = create(false, false, false);
+        if (XR_FAILED(r))
+            tryClock = false;  // refused with it: as the game asked
+    }
+    if (!quadAdded && !gazeAdded && !tryClock)
         r = own->nextCreateApiLayerInstance(info, &nextLayerInfo, instance);
+    const bool clockAdded = tryClock && XR_SUCCEEDED(r);
     nativeQuad.extension = quadAdded;
     nativeQuad.foveated = foveatedAdded;
     game = &games::adapter_for(thisGame);
@@ -479,6 +500,13 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
         log_line("missing downstream functions; pass-through only");
     else
         gaze_init(*instance, gazeExtension == GazeExtension::Requested || gazeAdded);
+    xr_clock::install(ok ? *instance : XR_NULL_HANDLE, gipa, gameClock || clockAdded);
+    logf("latency: the runtime's clock against ours %s",
+         xr_clock::known()   ? (gameClock ? "through the game's XR_KHR_win32_convert_performance_counter_time"
+                                          : "through XR_KHR_win32_convert_performance_counter_time (added for frame latency)")
+         : clockOffer == QuadOffer::No ? "unknown: the runtime doesn't offer XR_KHR_win32_convert_performance_counter_time"
+         : tryClock || clockAdded ? "unknown: the conversion wasn't found"
+                                  : "unknown (frame generation off, or the runtime's offer unknown: not asked)");
     if (ok)
         submit_trace_install();  // the last before whatever is below: the frame as it is handed down
     if (ok)

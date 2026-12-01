@@ -27,6 +27,8 @@
 #include "probe/vram_census.h"
 #include "quad/session_graphics.h"
 #include "xr.h"
+#include "layer/frame_latency.h"
+#include "layer/xr_clock.h"
 #include "layer/layer.h"
 #include "layer/turbo.h"
 
@@ -487,6 +489,7 @@ XrResult XRAPI_CALL layerWaitFrame(XrSession session, const XrFrameWaitInfo* inf
     const int64_t t0 = qpc_now();
     const XrResult r = next.WaitFrame(session, info, state);
     if (XR_SUCCEEDED(r)) {
+        frame_latency_waited(state->predictedDisplayTime, false);  // (frame latency: recorded at its xrBeginFrame)
         const double waitMs = (qpc_now() - t0) * cpu.msPerTick;
         frame_waited(state->predictedDisplayPeriod, waitMs);
         osd_wait_returned(waitMs);
@@ -512,13 +515,16 @@ XrResult XRAPI_CALL layerBeginFrame(XrSession session, const XrFrameBeginInfo* i
         frame_waited(b.real.predictedDisplayPeriod, heldMs);
         osd_wait_held(heldMs, heldTicks);
         const XrResult r = next.BeginFrame(session, info);
-        if (XR_SUCCEEDED(r))
+        if (XR_SUCCEEDED(r)) {
             gpu_frame_timer_mark(GpuMark::kBegin);
+            frame_latency_began(xr_clock::qpc_ns());  // (frame latency: the frame's start)
+        }
         return r;
     }
     const XrResult r = next.BeginFrame(session, info);
     if (XR_SUCCEEDED(r)) {
         gpu_frame_timer_mark(GpuMark::kBegin);
+        frame_latency_began(xr_clock::qpc_ns());  // (frame latency: the frame's start)
         framegen_began(session);  // frame generation: the runtime's wait for the slot after starts now
     }
     return r;

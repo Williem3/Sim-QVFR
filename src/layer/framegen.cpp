@@ -37,6 +37,7 @@
 #include "quad/qvfr_settings.h"
 #include "layer/framegen_warp.h"
 #include "layer/framegen_presenter.h"
+#include "layer/frame_latency.h"
 #include "layer/layer.h"
 
 namespace simqvfr::layer {
@@ -1337,6 +1338,7 @@ XrResult end_generated(XrSession session, XrTime displayTime) {
     fg.fraction = fg.cover                    ? warp_fraction_cover(slotPast, gameInterval)
                   : warpSettings.gameFraction ? warp_fraction_game(slotPast, gameInterval)
                                               : displayFraction;
+    frame_latency_generated(displayTime, fg.beginNs, static_cast<int64_t>(fg.fraction * static_cast<double>(gameInterval)));
     if (fg.cover) {
         ++fg.coverSlots;
         fg.coverFractionSum += fg.fraction;
@@ -2064,6 +2066,10 @@ bool framegen_wait(XrSession session, const XrFrameWaitInfo* info, XrFrameState*
     FramegenPacer::Waited w;
     result = fg.pacer.wait(fg.armed, rt, *state, w);
     waitMs = (qpc_now() - t0) * cpu.msPerTick;
+    // Frame latency: every frame the game renders for the runtime's display time it got (2x's real frames too: the
+    // generated slot's wait hands the game the runtime's next state), recorded at its xrBeginFrame.
+    if (XR_SUCCEEDED(result) && state->shouldRender && w.kind != FramegenPacer::Kind::PassThrough)
+        frame_latency_waited(state->predictedDisplayTime, fg.armed);
     if (w.kind == FramegenPacer::Kind::Generated && fg.ringCount > 0 && w.generatedTime > 0 && state->predictedDisplayPeriod > 0) {
         // The runtime's next slot after the generated one (the game's): one period on, or a refresh skipped after it.
         Framegen::SlotRecord& r = fg.ring[(fg.ringCount - 1) % Framegen::kRing];
@@ -2100,6 +2106,7 @@ void framegen_began(XrSession session) {
 }
 
 void framegen_session_ended(XrSession session) {
+    frame_latency_end();
     std::lock_guard guard(fg.mutex);
     if (fg.pacer.drain(runtime_for(session)))
         log_line("framegen: an early wait joined at xrEndSession");
