@@ -499,6 +499,8 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
     XrFrameEndInfo submitted = *info;
     submitted.layers = layers.data();
     submitted.layerCount = static_cast<uint32_t>(layers.size());
+    if (XrResult pr = XR_SUCCESS; framegen_presenter_end(session, &submitted, pr))  // adaptive fill's spike
+        return pr;
     // Frame generation (layer/framegen.h): what goes to the runtime kept, to fill the slot after it.
     const bool kept = framegen_keep(&submitted);
     const XrResult r = next.EndFrame(session, &submitted);

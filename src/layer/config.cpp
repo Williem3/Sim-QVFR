@@ -500,6 +500,15 @@ void load_experiment() {
     experiment.fgSet = cheeky_fg_set(read_cheeky_settings(ini.c_str()));
     // [experiment] framegen=1 (layer/framegen.h): 2x frame generation, phase 1 (pacing). Armed per frame (logged there).
     experiment.framegen = GetPrivateProfileIntW(L"experiment", L"framegen", 0, ini.c_str()) != 0;
+    experiment.framegenPresenter =
+        experiment.cpuSettings && GetPrivateProfileIntW(L"experiment", L"framegen_presenter", 0, ini.c_str()) != 0;
+    if (experiment.framegenPresenter) {
+        experiment.framegen = false;  // the spike owns the frame loop: no frame generation, no turbo beside it
+        experiment.turbo = false;
+        log_line("experiment: framegen_presenter=1: adaptive fill's spike (the layer's own thread waits, begins and ends "
+                 "every display slot with the game's latest frame or the one before again; the game runs free up to the "
+                 "refresh; logs only); frame generation and turbo off for the run");
+    }
     if (experiment.framegen)
         framegen_configure(ini.c_str());
     if (experiment.framegen)

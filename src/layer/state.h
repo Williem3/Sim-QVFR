@@ -98,6 +98,9 @@ struct Experiment {
     std::atomic<bool> turbo{false};  // [cpu] turbo asked for (layer/turbo.h; armed per frame by turbo_block), live
     // [experiment] framegen=1: 2x frame generation, phase 1 (layer/framegen.h; armed per frame by framegen_block).
     bool framegen = false;
+    // [experiment] framegen_presenter=1 (layer/framegen_presenter.h): adaptive fill's step-1 spike, logs only. The layer
+    // owns the runtime's frame loop on a thread of its own; frame generation and turbo stay off while it runs.
+    bool framegenPresenter = false;
     // Cheeky's frame generation set to run ([cheeky] enabled, processing and fg, a game with it), live: turbo's guard.
     std::atomic<bool> fgSet{false};
     // VectorXR's layer is loaded (below this one, or above it): its frame generation, turbo's guard (xr_layer.cpp).

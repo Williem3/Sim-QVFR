@@ -21,6 +21,10 @@
 
 #include <d3dcompiler.h>
 #include "layer/layer.h"
+#include "layer/framegen_presenter.h"
+#include <chrono>
+#include <thread>
+#include <atomic>
 #include "test_util.h"
 
 using namespace simqvfr::layer;
@@ -614,6 +618,76 @@ int SIM_QVFR_TEST_MAIN() {
             }
             check(sw == 3, "Automatic: the test cycle switches every 10 s");
         }
+    }
+    {  // Adaptive fill's spike: the presenter's thread owns a fake runtime's frame loop (5 ms slots, real clock); the game
+       // runs beside it at about 6 ms a frame, now and then 12. Every slot begun is ended, display times only move on,
+       // the game never runs ahead of the slots, late game frames become fills.
+        using namespace std::chrono;
+        const auto clockNs = [] { return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count(); };
+        FramegenPresenter p{clockNs};
+        std::mutex m;
+        std::vector<XrTime> shown;
+        int waits = 0, begins = 0, ends = 0, violations = 0;
+        bool waited = false, begun = false;
+        int64_t next = clockNs() + 5'000'000;
+        FramegenPresenter::Runtime rt;
+        rt.wait = [&](XrFrameState& s) {
+            std::this_thread::sleep_until(steady_clock::time_point(nanoseconds(next)));
+            std::lock_guard g(m);
+            violations += waited ? 1 : 0;
+            waited = true;
+            ++waits;
+            s.predictedDisplayTime = next + 10'000'000;
+            s.predictedDisplayPeriod = 5'000'000;
+            s.shouldRender = XR_TRUE;
+            next += 5'000'000;
+            return XR_SUCCESS;
+        };
+        rt.begin = [&] {
+            std::lock_guard g(m);
+            violations += waited ? 0 : 1;
+            waited = false;
+            begun = true;
+            ++begins;
+            return XR_SUCCESS;
+        };
+        rt.end = [&](const std::shared_ptr<void>&, XrTime t) {
+            std::lock_guard g(m);
+            violations += begun ? 0 : 1;
+            begun = false;
+            ++ends;
+            shown.push_back(t);
+            return XR_SUCCESS;
+        };
+        p.start(rt);
+        int gameFrames = 0;
+        XrTime lastGameTime = 0;
+        bool gameOrdered = true;
+        for (int i = 0; i < 60; ++i) {
+            XrFrameState s{XR_TYPE_FRAME_STATE};
+            if (!p.game_wait(s))
+                break;
+            gameOrdered &= s.predictedDisplayTime > lastGameTime;
+            lastGameTime = s.predictedDisplayTime;
+            std::this_thread::sleep_for(milliseconds(i % 10 == 5 ? 12 : 6));
+            p.game_end(std::make_shared<int>(i));
+            ++gameFrames;
+        }
+        p.stop();
+        const FramegenPresenter::Stats st = p.take_stats();
+        bool increasing = true;
+        for (size_t i = 1; i < shown.size(); ++i)
+            increasing &= shown[i] > shown[i - 1];
+        std::printf("     presenter: %llu slots (%llu real, %llu fills, %llu empty), %d game frames, %d violations\n",
+                    static_cast<unsigned long long>(st.slots), static_cast<unsigned long long>(st.real),
+                    static_cast<unsigned long long>(st.fills), static_cast<unsigned long long>(st.empty), gameFrames,
+                    violations);
+        check(violations == 0 && waits >= begins && begins == ends && increasing,
+              "presenter: the runtime saw wait, begin, end in order from its thread, display times only moving on");
+        check(gameFrames == 60 && gameOrdered, "presenter: the game ran beside it, each frame for a later slot");
+        check(st.real + st.fills + st.empty == st.slots && st.real > 0 && st.fills > 0,
+              "presenter: every slot ended with a game frame or a fill (the game slower than the slots)");
+        check(!p.running(), "presenter: stopped and joined");
     }
     {  // The glitch capture's slots: 4 s for 2990x2401 eyes; fewer for 5192x4168 (the 200 MB budget); never under 8.
         check(warp_snap_slots(2990, 2401) == 144, "the glitch capture: 144 slots at 2990x2401 eyes");
