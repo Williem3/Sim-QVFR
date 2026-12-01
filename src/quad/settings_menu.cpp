@@ -430,7 +430,8 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
             add({MenuItem::HeadDlss, MenuItem::DlssFocusMode, MenuItem::DlssFocusPreset});
         if (l.ownDlss) {
             add({MenuItem::HeadDlss, MenuItem::DlssOn});
-            // AMD FSR has no NGX presets: their rows go while it runs the views. The Upscaler row is the RTX test's only.
+            // AMD FSR has no NGX presets: their rows go while it runs the views. The Upscaler row: an RTX PC where the
+            // game offers FSR beside DLSS (MenuLaunch::fsr; without an RTX card FSR is the only one).
             const bool fsr = fsr_runs(menu);
             if (v.dlss.on && l.fsr && !l.fsrPc)
                 items.push_back(MenuItem::DlssUpscaler);
@@ -1087,7 +1088,9 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
             notes.push_back(menu.dlssWaiting);  // in the player's language already (layer/menu.cpp)
         notes.push_back(lang::tr(L"Needs the game's anti-aliasing on TAA: the launcher sets it before each launch"));
         if (menu.values.dlss.on && menu.values.dlss.focusScale < 100)
-            notes.push_back(lang::tr(L"Focus view drawn smaller and upscaled by DLSS: less GPU, a little softer"));
+            notes.push_back(lang::tr(fsr_runs(menu)
+                                         ? I18N(L"Focus view drawn smaller and upscaled by FSR: less GPU, a little softer")
+                                         : I18N(L"Focus view drawn smaller and upscaled by DLSS: less GPU, a little softer")));
         notes.push_back(lang::tr(fsr_runs(menu) ? I18N(L"Each change rebuilds FSR: a short stutter")
                                                 : I18N(L"Each change rebuilds DLSS: a short stutter")));
         return notes;

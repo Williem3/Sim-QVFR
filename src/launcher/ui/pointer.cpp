@@ -183,14 +183,17 @@ int choice_items(Ctl owner, std::vector<std::wstring>& items) {
                 items.push_back(tr(p.name));
             }
     } else if (owner == kDlssFocusMode || owner == kDlssFocusPreset || owner == kDlssEyePreset ||
-               owner == kDlssSharpening || owner == kDlssGlow || owner == kDlssCarMotion) {  // DLSS in LMU
+               owner == kDlssSharpening || owner == kDlssGlow || owner == kDlssCarMotion ||
+               owner == kDlssUpscaler) {  // DLSS in LMU, DLSS or FSR in ATS and ETS2
         const auto fill = [&items, &selected](const auto& list, int value) {
             items.clear();
             for (const DlssChoice& c : list)
                 items.push_back(tr(c.name));
             selected = dlss_choice_index(list, value, true);
         };
-        if (owner == kDlssFocusMode && fsr_pc())  // AMD FSR's names: native AA for DLAA
+        if (owner == kDlssUpscaler)
+            fill(kUpscalers, app.s.dlss.upscaler);
+        else if (owner == kDlssFocusMode && fsr_chosen())  // AMD FSR's names: native AA for DLAA
             fill(kFsrFocusModes, app.s.dlss.focusScale);
         else if (owner == kDlssFocusMode)
             fill(kDlssFocusModes, app.s.dlss.focusScale);
@@ -200,7 +203,7 @@ int choice_items(Ctl owner, std::vector<std::wstring>& items) {
             fill(kDlssEyePresets, app.s.dlss.eyePreset);
         else if (owner == kDlssCarMotion)
             fill(kDlssCarMotionSources, app.s.dlss.carMotion);
-        else if (owner == kDlssGlow && fsr_pc())  // the FSR card: Off and Bright lights
+        else if (owner == kDlssGlow && fsr_chosen())  // the FSR card: Off and Bright lights
             fill(kFsrLightGlow, app.s.dlss.lightGlow);
         else if (owner == kDlssGlow)
             fill(kDlssLightGlow, app.s.dlss.lightGlow);
@@ -285,6 +288,7 @@ bool segmented_ctl(Ctl id) {
     case kDlssFocusPreset:
     case kDlssEyePreset:
     case kDlssCarMotion:
+    case kDlssUpscaler:
     case kNrOrder:
     case kFgMultiplier:
     case kFgScale:
@@ -484,8 +488,10 @@ void choose(Ctl owner, int option) {
     else if (owner == kDlssCarMotion)
         app.s.dlss.carMotion =
             kDlssCarMotionSources[std::clamp(option, 0, static_cast<int>(std::size(kDlssCarMotionSources)) - 1)].value;
-    else if (owner == kDlssGlow && fsr_pc())  // the FSR card: Off and Bright lights
+    else if (owner == kDlssGlow && fsr_chosen())  // the FSR card: Off and Bright lights
         app.s.dlss.lightGlow = kFsrLightGlow[std::clamp(option, 0, static_cast<int>(std::size(kFsrLightGlow)) - 1)].value;
+    else if (owner == kDlssUpscaler)
+        app.s.dlss.upscaler = kUpscalers[std::clamp(option, 0, static_cast<int>(std::size(kUpscalers)) - 1)].value;
     else if (owner == kDlssGlow)
         app.s.dlss.lightGlow = kDlssLightGlow[std::clamp(option, 0, static_cast<int>(std::size(kDlssLightGlow)) - 1)].value;
     else if (owner == kDlssSharpening)

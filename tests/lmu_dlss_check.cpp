@@ -3,7 +3,10 @@
 // with the NGX SDK and a folder holding nvngx_dlss.dll.
 //
 //   sim_qvfr_tests lmu_dlss_check <folder with nvngx_dlss.dll> [frames] [fsr=<folder with AMD's two FSR DLLs>] [glow]
-//                  [bright]
+//                  [bright] [scs]
+//
+// With scs: the SCS games' inputs: colour taken as LDR (DlssRun::ldrInput: NGX and FSR without HDR and auto exposure)
+// and a mask of where the game's TAA drops its history (NGX's bias mask; FSR's reactive mask, DlssRun::fsrReactive).
 //
 // With bright: the first part with Bright lights ([dlss] light_glow 200, the drawn peaks merged over the upscaler's
 // output, DLSS's exposure its own; with fsr= over FSR's): every view merged, turned off live halfway (its textures let
@@ -383,7 +386,7 @@ int SIM_QVFR_TEST_MAIN(int argc, wchar_t** argv) {
         return 2;
     }
     std::wstring fsrFolder;
-    bool fsrMode = false, flip = false, glow = false, bright = false;
+    bool fsrMode = false, flip = false, glow = false, bright = false, scs = false;
     int frames = 400;
     for (int i = 2; i < argc; ++i) {
         if (std::wcsncmp(argv[i], L"fsr=", 4) == 0)
@@ -392,6 +395,8 @@ int SIM_QVFR_TEST_MAIN(int argc, wchar_t** argv) {
             flip = true;
         else if (std::wcscmp(argv[i], L"bright") == 0)  // Bright lights ([dlss] light_glow 200)
             bright = true;
+        else if (std::wcscmp(argv[i], L"scs") == 0)  // the SCS games' inputs: LDR colour, a bias / reactive mask
+            scs = true;
         else if (std::wcscmp(argv[i], L"glow") == 0)  // the lights' glow on ([dlss] light_glow High), the noise its lights
             glow = true;
         else
@@ -472,6 +477,23 @@ int SIM_QVFR_TEST_MAIN(int argc, wchar_t** argv) {
     // stop stepping through the modes).
     simqvfr::dlss_live_settle_for_tests(0);
     run.fsrFolder = fsrFolder;
+    // scs: the SCS games' inputs (games/scssoftware/corner_dlss.cpp): colour in 0..1 (NGX and FSR without HDR and auto
+    // exposure), the mask of where the game's TAA drops its history (NGX's bias mask, FSR's reactive mask), its left half set.
+    ComPtr<ID3D11Texture2D> mask;
+    if (scs) {
+        run.ldrInput = true;
+        run.fsrReactive = true;
+        std::vector<uint8_t> m(size_t(W) * H);
+        for (unsigned y = 0; y < H; ++y)
+            for (unsigned x = 0; x < W / 2; ++x)
+                m[size_t(y) * W + x] = 255;
+        D3D11_TEXTURE2D_DESC md{};
+        md.Width = W, md.Height = H, md.MipLevels = md.ArraySize = 1, md.SampleDesc.Count = 1;
+        md.Format = DXGI_FORMAT_R8_UNORM, md.Usage = D3D11_USAGE_DEFAULT, md.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const D3D11_SUBRESOURCE_DATA init{m.data(), W, 0};
+        device->CreateTexture2D(&md, &init, &mask);
+        std::printf("     the SCS games' inputs: LDR colour, a bias / reactive mask\n");
+    }
     simqvfr::dlss_start(run);
     check(simqvfr::dlss_wanted(), "the module takes the run (a build with the NGX SDK)");
 
@@ -525,6 +547,7 @@ int SIM_QVFR_TEST_MAIN(int argc, wchar_t** argv) {
             pass.focus = true;
             pass.focusWidth = focusW, pass.focusHeight = focusH;
             pass.remap[0] = 4, pass.remap[1] = -0.3f, pass.remap[2] = 1.6f, pass.remap[3] = -0.08f;
+            pass.biasMaskScene = mask.Get();
             simqvfr::dlss_focus_jitter(eye, focusW, focusH, pass.remap[1], pass.remap[3]);
 
             context->UpdateSubresource(resolved.Get(), 0, nullptr, noise.data(), W * 8, 0);

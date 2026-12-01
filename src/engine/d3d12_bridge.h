@@ -21,10 +21,11 @@
 
 namespace simqvfr {
 
-// What the bridge keeps of a view: its four shared textures, its timing, and its release.
+// What the bridge keeps of a view: its four shared textures (and an optional fifth input, add_input), its timing, and
+// its release.
 struct BridgeView {
-    Microsoft::WRL::ComPtr<ID3D12Resource> colour, depth, vectors, output;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> colour11, depth11, vectors11, output11;
+    Microsoft::WRL::ComPtr<ID3D12Resource> colour, depth, vectors, output, extra;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> colour11, depth11, vectors11, output11, extra11;
     // Its evaluations' GPU time: two timestamps a submission, read once that submission is through.
     Microsoft::WRL::ComPtr<ID3D12QueryHeap> queries;
     Microsoft::WRL::ComPtr<ID3D12Resource> times;
@@ -77,6 +78,11 @@ public:
     // queries. False with Direct3D's result in `hr` (the failed texture logged).
     bool make_view(BridgeView* v, unsigned w, unsigned h, DXGI_FORMAT colour, unsigned outW, unsigned outH, DXGI_FORMAT output,
                    HRESULT& hr);
+    // A fifth shared input of the view's (`extra`: AMD FSR's reactive mask), D3D11's to draw or copy, in the runtime's
+    // read state during each evaluation as the other inputs. False with Direct3D's result in `hr`.
+    bool add_input(BridgeView* v, unsigned w, unsigned h, DXGI_FORMAT format, HRESULT& hr) {
+        return shared(w, h, format, false, v->extra, v->extra11, hr);
+    }
 
     // An evaluation's start: our device alive, the backlog under `backlog` (else `result` = `behind`), a list begun, the
     // queue waiting for D3D11's work so far, the textures in the runtime's states, the first timestamp. False: nothing

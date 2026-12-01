@@ -73,6 +73,8 @@ enum Ctl {
     // cars' motion, the lights' glow.
     kDlssOn, kDlssFolder, kDlssIncluded, kDlssFocusMode, kDlssFocusPreset, kDlssEyePreset, kDlssSharpening,
     kDlssCarVectors, kDlssCarMotion, kDlssGlow,
+    // The upscaler, DLSS or AMD FSR ([dlss] upscaler): a game that offers both on an RTX PC (ATS, ETS2).
+    kDlssUpscaler,
     // DLSS-NR on those views ([dlss_nr], DLSS pane): on, the player's nvngx_dlssnr.dll (Choose…), the model's settings,
     // where it runs relative to DLSS, the working sizes, the edge blend, the periphery and how much of it.
     kNrOn, kNrFolder, kNrIntensity, kNrStyle, kNrPreset, kNrLocalTone, kNrLocalStructure, kNrAutoMask, kNrOrder,
@@ -576,6 +578,9 @@ bool own_dlss_available(std::wstring* why = nullptr);
 // picture.cpp: this PC upscales with AMD FSR instead (no NVIDIA RTX card: AMD, Intel, older NVIDIA): the FSR card in
 // DLSS's place, the same [dlss] settings.
 bool fsr_pc();
+// picture.cpp: AMD FSR runs the game's views: fsr_pc(), or a game that offers FSR beside DLSS (ATS, ETS2:
+// games::dlss_in_game_chain) with [dlss] upscaler on FSR. FSR's names for the modes then.
+bool fsr_chosen();
 // picture.cpp: the game's own upscaler, DLSS or FSR, can be used with these settings (a game with it, QVFR).
 bool own_upscaler_available(std::wstring* why = nullptr);
 // "DLSS" or "FSR", as this PC gets it.

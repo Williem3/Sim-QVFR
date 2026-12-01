@@ -329,9 +329,12 @@ void menu_open(int64_t now) {
             menu.model.dlssWaiting = waiting ? lang::tr(waiting) : std::wstring();
         }
         menu.model.launch.sharpeningReady = menu.model.launch.ownDlss && experiment.textureSharpeningAtLaunch;
-        // AMD FSR in DLSS's place, an experiment (LMU's [experiment] lmu_fsr=1, games/lmu/adapter.cpp): the Upscaler row.
-        menu.model.launch.fsr = menu.model.launch.ownDlss && !live.ini.empty() &&
-                                GetPrivateProfileIntW(L"experiment", L"lmu_fsr", 0, live.ini.c_str()) != 0;
+        // AMD FSR in DLSS's place: the Upscaler row. The SCS games offer it to every player (their DLSS and FSR run in
+        // the game's TAA chain alike); LMU as an experiment ([experiment] lmu_fsr=1, games/lmu/adapter.cpp).
+        menu.model.launch.fsr = menu.model.launch.ownDlss &&
+                                (menu.model.launch.dlssInGameChain ||
+                                 (!live.ini.empty() &&
+                                  GetPrivateProfileIntW(L"experiment", L"lmu_fsr", 0, live.ini.c_str()) != 0));
         // No NVIDIA RTX card: AMD FSR runs those views (games/lmu/adapter.cpp), the page is FSR's.
         menu.model.launch.fsrPc = menu.model.launch.ownDlss && nvapi::two_views_gpu() == nullptr;
         // DLSS-NR on those views: with the player's nvngx_dlssnr.dll where [dlss_nr] folder says (Sim-QVFR has none).

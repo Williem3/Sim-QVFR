@@ -333,7 +333,7 @@ std::string provider_in_use() { return s.inUse; }
 std::wstring loaded_folder() { return rt.upscaler ? rt.folder : std::wstring(); }
 
 View* create(unsigned renderWidth, unsigned renderHeight, unsigned outputWidth, unsigned outputHeight, DXGI_FORMAT format,
-             bool depthInverted, bool depthInfinite, unsigned& result) {
+             bool depthInverted, bool depthInfinite, unsigned& result, bool hdr, bool reactive) {
     result = FFX_API_RETURN_ERROR;
     if (!bridge.started || !renderWidth || !renderHeight || !outputWidth || !outputHeight)
         return nullptr;
@@ -341,15 +341,18 @@ View* create(unsigned renderWidth, unsigned renderHeight, unsigned outputWidth, 
     v->width = renderWidth, v->height = renderHeight, v->outWidth = outputWidth, v->outHeight = outputHeight;
     const DXGI_FORMAT colour = typed(format);
     HRESULT hr = S_OK;
-    if (!bridge.make_view(v, renderWidth, renderHeight, colour, outputWidth, outputHeight, colour, hr)) {
+    if (!bridge.make_view(v, renderWidth, renderHeight, colour, outputWidth, outputHeight, colour, hr) ||
+        (reactive && !bridge.add_input(v, renderWidth, renderHeight, DXGI_FORMAT_R8_UNORM, hr))) {
         result = static_cast<unsigned>(hr);
         bridge.discard(v);
         return nullptr;
     }
     ffxCreateContextDescUpscale desc{};
     desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
-    // HDR linear colour (the scene before the game's tone mapping), FSR's own exposure, vectors at the render size.
-    desc.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE |
+    // HDR linear colour (the scene before the game's tone mapping), FSR's own exposure, vectors at the render size; or
+    // (`hdr` false) colour already in 0..1: neither flag, so FSR takes it as LDR at exposure 1 (preExposure 1, no
+    // exposure texture).
+    desc.flags = (hdr ? FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE : 0u) |
                  (depthInverted ? FFX_UPSCALE_ENABLE_DEPTH_INVERTED : 0u) | (depthInfinite ? FFX_UPSCALE_ENABLE_DEPTH_INFINITE : 0u);
     desc.maxRenderSize = {renderWidth, renderHeight};
     desc.maxUpscaleSize = {outputWidth, outputHeight};
@@ -400,6 +403,7 @@ Textures textures(View* v) {
         t.depth = v->depth11.Get();
         t.vectors = v->vectors11.Get();
         t.output = v->output11.Get();
+        t.reactive = v->extra11.Get();
     }
     return t;
 }
@@ -418,6 +422,8 @@ bool evaluate(ID3D11DeviceContext* context, View* v, const Evaluation& e, unsign
     d.depth = ffxApiGetResourceDX12(v->depth.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
     d.motionVectors = ffxApiGetResourceDX12(v->vectors.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
     d.output = ffxApiGetResourceDX12(v->output.Get(), FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (e.reactive && v->extra)  // else left empty: no reactive mask
+        d.reactive = ffxApiGetResourceDX12(v->extra.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
     // Vectors from this frame's (unjittered) pixel to where it was, in render pixels: FSR's own convention.
     d.motionVectorScale = {1.0f, 1.0f};
     d.jitterOffset = {e.jitterX, e.jitterY};
@@ -474,7 +480,7 @@ bool start(ID3D11Device*, const wchar_t*, Provider, std::string& why) {
 std::string providers() { return {}; }
 std::string provider_in_use() { return {}; }
 std::wstring loaded_folder() { return {}; }
-View* create(unsigned, unsigned, unsigned, unsigned, DXGI_FORMAT, bool, bool, unsigned& result) {
+View* create(unsigned, unsigned, unsigned, unsigned, DXGI_FORMAT, bool, bool, unsigned& result, bool, bool) {
     result = 0;
     return nullptr;
 }
