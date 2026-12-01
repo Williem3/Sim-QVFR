@@ -213,6 +213,7 @@ int SIM_QVFR_TEST_MAIN() {
             float focusTan[4], rot0[4], rot1[4], rot2[4], focus[4];
             float jit[4];
             float hist[4], hrot0[4], hrot1[4], hrot2[4];
+            float ui[4], uiOuter[4], uiFocus[4];
         };
         const auto texture = [&](unsigned w, unsigned h, DXGI_FORMAT f, const void* data, unsigned pitch) {
             D3D11_TEXTURE2D_DESC t{};
@@ -321,7 +322,7 @@ int SIM_QVFR_TEST_MAIN() {
         // weight's centroid, in the target's pixels; -1 none).
         const auto draw_warp = [&](const Constants& c, ID3D11ShaderResourceView* colourV, ID3D11ShaderResourceView* pushV,
                                    ID3D11ShaderResourceView* depthV, ID3D11ShaderResourceView* focusPushV, unsigned row,
-                                   ID3D11ShaderResourceView* histV = nullptr) {
+                                   ID3D11ShaderResourceView* histV = nullptr, ID3D11ShaderResourceView* uiV = nullptr) {
             ComPtr<ID3D11Texture2D> target = texture(DW, DH, DXGI_FORMAT_R8G8B8A8_UNORM, nullptr, 0);
             ComPtr<ID3D11RenderTargetView> targetRtv = rtv_of(target.Get());
             context->UpdateSubresource(cb.Get(), 0, nullptr, &c, 0, 0);
@@ -329,12 +330,12 @@ int SIM_QVFR_TEST_MAIN() {
             context->RSSetViewports(1, &wv);
             ID3D11UnorderedAccessView* uavs[1] = {countsUav.Get()};
             context->OMSetRenderTargetsAndUnorderedAccessViews(1, targetRtv.GetAddressOf(), nullptr, 1, 1, uavs, nullptr);
-            ID3D11ShaderResourceView* in[6] = {colourV, pushV, depthV, focusPushV, nullptr, histV};
-            context->PSSetShaderResources(0, 6, in);
+            ID3D11ShaderResourceView* in[7] = {colourV, pushV, depthV, focusPushV, nullptr, histV, uiV};
+            context->PSSetShaderResources(0, 7, in);
             context->PSSetShader(ps.Get(), nullptr, 0);
             context->Draw(3, 0);
-            ID3D11ShaderResourceView* none[6] = {};
-            context->PSSetShaderResources(0, 6, none);
+            ID3D11ShaderResourceView* none[7] = {};
+            context->PSSetShaderResources(0, 7, none);
             context->OMSetRenderTargets(0, nullptr, nullptr);
             D3D11_TEXTURE2D_DESC rd{};
             rd.Width = DW, rd.Height = DH, rd.MipLevels = rd.ArraySize = 1, rd.SampleDesc.Count = 1;
@@ -479,6 +480,29 @@ int SIM_QVFR_TEST_MAIN() {
                             "vectors say at %.2f (moved: 18.00)\n", held, moved);
                 check(std::fabs(held - 16.0) < 0.6, "the colour check holds what doesn't move along its vector (a car's shadow)");
                 check(std::fabs(moved - 18.0) < 0.6, "and moves what does");
+            }
+            {  // (6) the game's UI: everything's vectors move 4 px on; a bar the UI mask covers (1 - coverage: 0 there) is
+               // kept where frame N had it, one it doesn't cover moves.
+                const auto v = halves(VW, VH, -8.0f);
+                ComPtr<ID3D11Texture2D> motion = texture(VW, VH, DXGI_FORMAT_R16G16_FLOAT, v.data(), VW * 4);
+                ComPtr<ID3D11Texture2D> colour = bar(30, 34, 0, OH);
+                std::vector<uint8_t> mask(size_t(OW) * OH, 255);
+                for (unsigned r = 0; r < OH; ++r)
+                    for (unsigned x = 30; x < 34; ++x)
+                        mask[size_t(r) * OW + x] = 0;
+                ComPtr<ID3D11Texture2D> uiMask = texture(OW, OH, DXGI_FORMAT_R8_UNORM, mask.data(), OW);
+                Constants c = base();
+                draw_push(c, srv_of(motion.Get()).Get(), farSrv.Get(), pushRtv.Get(), VW, VH);
+                c.ui[0] = 1;
+                c.uiOuter[2] = 1, c.uiOuter[3] = 1;  // the outer view the whole mask
+                const double kept = draw_warp(c, srv_of(colour.Get()).Get(), pushSrv.Get(), farSrv.Get(), nullptr, DH / 2,
+                                              nullptr, srv_of(uiMask.Get()).Get());
+                c.ui[0] = 0;
+                const double moved = draw_warp(c, srv_of(colour.Get()).Get(), pushSrv.Get(), farSrv.Get(), nullptr, DH / 2);
+                std::printf("     the game's UI: a bar under the UI mask at %.2f (kept: 16.00), without the mask %.2f (moved: "
+                            "18.00)\n", kept, moved);
+                check(std::fabs(kept - 16.0) < 0.6, "the game's UI kept from the real frame (not moved with the world behind it)");
+                check(std::fabs(moved - 18.0) < 0.6, "without its mask it moves with the world");
             }
             {  // (3) the focus box: outer vectors still; the focus view's own moving 8 px; the box the output's middle half
                 const auto still = halves(VW, VH, 0.0f), moving = halves(VW, VH, -8.0f);

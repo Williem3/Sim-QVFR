@@ -100,6 +100,7 @@ public:
                 const bool playerCars =
                     (player.on || framegenVectors_) && player.carVectors && !dlss_flow_replaces_cars(s.ini);
                 run.framegenCars = framegenVectors_ && playerCars;
+                run.framegenUiMask = framegenVectors_;
                 const int track = s.ini ? static_cast<int>(GetPrivateProfileIntW(L"experiment", L"lmu_car_track", 0, s.ini))
                                         : 0;
                 const int slots =
@@ -429,6 +430,7 @@ public:
     ID3D11Texture2D* qvfr_views_atlas(ID3D11Texture2D* const (&eyes)[2], float (&uv)[4][4]) override {
         return qvfr_ ? qvfr_frame_atlas(eyes, uv) : nullptr;
     }
+    ID3D11Texture2D* qvfr_ui_mask() override { return qvfr_ ? qvfr_frame_ui_mask() : nullptr; }
     void qvfr_frame_end() override {
         if (!qvfr_)
             return;

@@ -390,6 +390,13 @@ void mvr_pass_end(int pass) {
 void mvr_keep_focus(bool on) { g.keepFocus = on; }
 
 void mvr_ui_mips(bool on) { g.uiMips.on = on; }
+void mvr_ui_mask(bool on) { g.uiMask.on = on; }
+ID3D11Texture2D* mvr_ui_mask_of(int eye) {
+    // (this frame's: drawn before its frame end, which counts the frame, then xrEndFrame's atlas asks)
+    if (eye < 0 || eye > 1 || !g.uiMask.texture[eye] || g.uiMask.frame[eye] + 1 != g.framesSinceInstall)
+        return nullptr;
+    return g.uiMask.texture[eye].Get();
+}
 
 void mvr_mip_bias_hooks(bool on) {
     if (!g.context)  // before the install only: its hooks are chosen there

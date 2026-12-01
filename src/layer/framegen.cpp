@@ -73,6 +73,10 @@ struct KeptFrame {
         float focusScale[2] = {}, focusTan[4] = {}, focusRotation[9] = {}, focusFeather = 0;
         float jitter[4] = {};  // the outer view's jitter (x, y), the focus view's, in their texels (DLSS on)
         float orientation[4] = {0, 0, 0, 1};  // the eye's (its projection view's pose), for the colour check
+        // The game's UI mask (ComposedEyes::uiMask: 1 - coverage, laid out as the views' atlas) and this eye's outer and
+        // focus view in it; null: none (the UI warped as the world behind it).
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> uiMask;
+        float uiOuter[4] = {}, uiFocus[4] = {};
         bool inPlace = false;  // warped into the output chain's next image (no copy of the layer's own)
     };
     std::vector<Source> sources;
@@ -204,6 +208,7 @@ struct WarpPass {
     // Since the last stats line: views warped, views copied instead (no vectors this frame), counted pixels.
     uint64_t warped = 0, unwarped = 0, sampled = 0, suppressed = 0, moved = 0, edges = 0, held = 0;
     uint64_t checked = 0;  // of the warped, with the real frame before's luma (the colour check on)
+    uint64_t uiMasked = 0, uiHeld = 0;  // of the warped, with the game's UI mask; counted pixels kept for the UI
     // The colour check's memory: per eye, two real frames' composed eye's luma at half size (frame N's, kept by
     // luma_ps after its first warp, and the one before it), each with its display time and the eye's orientation.
     struct Luma {
@@ -238,6 +243,7 @@ struct WarpConstants {
     float focusTan[4], rot0[4], rot1[4], rot2[4], focus[4];
     float jit[4];
     float hist[4], hrot0[4], hrot1[4], hrot2[4];
+    float ui[4], uiOuter[4], uiFocus[4];
 };
 
 struct Framegen {
@@ -350,6 +356,11 @@ void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptF
     s.jitter[1] = fv.jitter[1];
     s.orientation[0] = view.pose.orientation.x, s.orientation[1] = view.pose.orientation.y;
     s.orientation[2] = view.pose.orientation.z, s.orientation[3] = view.pose.orientation.w;
+    if (eyes.uiMask) {
+        s.uiMask = eyes.uiMask;
+        std::memcpy(s.uiOuter, eyes.outerSource[v], sizeof(s.uiOuter));
+        std::memcpy(s.uiFocus, eyes.focusSource[v], sizeof(s.uiFocus));
+    }
     s.warp = true;
     // The focus view's own vectors (DLSS's focus slot, or vectors only's), this frame's, with its box in the output.
     simqvfr::FramegenVectors ff;
@@ -617,6 +628,7 @@ void warp_counts_read(ID3D11DeviceContext* context) {
         w.moved += u[2];
         w.edges += u[3];
         w.held += u[4];
+        w.uiHeld += u[5];
         context->Unmap(w.read[i].Get(), 0);
         w.pending[i] = false;
     }
@@ -819,20 +831,30 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
         histSrv = l.srv.Get();
         ++w.checked;
     }
+    // The game's UI: its mask's pixels kept from the real frame.
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> uiSrv;
+    if (s.uiMask)
+        uiSrv = cached_srv(device, s.uiMask.Get(), DXGI_FORMAT_R8_UNORM);
+    if (uiSrv) {
+        c.ui[0] = 1;
+        std::memcpy(c.uiOuter, s.uiOuter, sizeof(c.uiOuter));
+        std::memcpy(c.uiFocus, s.uiFocus, sizeof(c.uiFocus));
+        ++w.uiMasked;
+    }
     context->UpdateSubresource(w.constants.Get(), 0, nullptr, &c, 0, 0);
     const D3D11_VIEWPORT vp{static_cast<float>(x), static_cast<float>(y), static_cast<float>(s.dstW),
                             static_cast<float>(s.dstH), 0, 1};
     context->RSSetViewports(1, &vp);
     ID3D11UnorderedAccessView* uavs[1] = {w.countsUav.Get()};
     context->OMSetRenderTargetsAndUnorderedAccessViews(1, rtv.GetAddressOf(), nullptr, 1, 1, uavs, nullptr);
-    ID3D11ShaderResourceView* in[6] = {colour.Get(), w.pushSrv[e].Get(), s.depth.Get(),
+    ID3D11ShaderResourceView* in[7] = {colour.Get(), w.pushSrv[e].Get(), s.depth.Get(),
                                        focus ? w.pushSrv[2 + e].Get() : nullptr, focus ? s.focusDepth.Get() : nullptr,
-                                       histSrv};
-    context->PSSetShaderResources(0, 6, in);
+                                       histSrv, uiSrv.Get()};
+    context->PSSetShaderResources(0, 7, in);
     context->PSSetShader(w.ps.Get(), nullptr, 0);
     context->Draw(3, 0);
-    ID3D11ShaderResourceView* none[6] = {};
-    context->PSSetShaderResources(0, 6, none);
+    ID3D11ShaderResourceView* none[7] = {};
+    context->PSSetShaderResources(0, 7, none);
     context->OMSetRenderTargets(0, nullptr, nullptr);
     ++w.warped;
     // Frame N's luma kept for the next real frame's check, once (its first warp), in the slot the check didn't read.
@@ -1094,12 +1116,13 @@ void log_stats() {
         logf("framegen: extrapolation: %llu eyes warped (%llu in the output chain itself, %llu with the focus view's own "
              "vectors in its box), %llu copied (no vectors of their frame); of the pixels counted (every 16th) %.1f%% moved, %.1f%% suppressed (the unwarped pixel), %.1f%% at an edge "
              "(two surfaces, each moved with its own push), %.1f%% held by the colour check (%llu eyes checked against the "
-             "real frame before); copy and warp GPU %.3f ms a slot",
+             "real frame before), %.1f%% the game's UI kept (%llu eyes with its mask); copy and warp GPU %.3f ms a slot",
              static_cast<unsigned long long>(w.warped), static_cast<unsigned long long>(w.inPlace),
              static_cast<unsigned long long>(w.focusWarped), static_cast<unsigned long long>(w.unwarped),
              100.0 * static_cast<double>(w.moved) / sampled, 100.0 * static_cast<double>(w.suppressed) / sampled,
              100.0 * static_cast<double>(w.edges) / sampled, 100.0 * static_cast<double>(w.held) / sampled,
-             static_cast<unsigned long long>(w.checked), gpuMs);
+             static_cast<unsigned long long>(w.checked), 100.0 * static_cast<double>(w.uiHeld) / sampled,
+             static_cast<unsigned long long>(w.uiMasked), gpuMs);
         if (w.fractions)
             logf("framegen: the push's fraction of the vectors: %.3f on average (%.3f-%.3f; 0.5 at half rate, less after a "
                  "long frame)",
@@ -1110,7 +1133,7 @@ void log_stats() {
             log_line("framegen: the vectors are zero: no pixel moved over these slots (standing still, or the eyes' "
                      "vectors aren't made: 'lmu dlss: vectors only' lines say how many slots were made)");
     }
-    w.warped = w.unwarped = w.sampled = w.suppressed = w.moved = w.edges = w.held = w.checked = w.inPlace = w.focusWarped = 0;
+    w.warped = w.unwarped = w.sampled = w.suppressed = w.moved = w.edges = w.held = w.checked = w.uiMasked = w.uiHeld = w.inPlace = w.focusWarped = 0;
     w.fractionSum = 0, w.fractionMin = 1, w.fractionMax = 0;
     w.fractions = 0;
     fg.copyNs = 0;

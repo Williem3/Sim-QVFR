@@ -260,6 +260,9 @@ cbuffer W : register(b0) {
     float4 jit;         // the jitter the outer view (xy) and the focus view (zw) were drawn at, their texels (DLSS)
     float4 hist;        // the colour check: x on; y, z the last real frame's luma's size; w the mismatch's start
     float4 hrot0, hrot1, hrot2;  // frame N's eye -> the last real frame's (rows): the head's turn between them
+    float4 ui;          // the game's UI mask: x on
+    float4 uiOuter;     // the outer view's region in it (u0, v0, du, dv)
+    float4 uiFocus;     // the focus view's
 };
 Texture2D<float4> colorIn : register(t0);
 Texture2D<float2> pushIn : register(t1);    // ps: the outer push map; push_ps: the view's vectors
@@ -267,6 +270,7 @@ Texture2D<float> depthIn : register(t2);    // the outer view's depth (push_ps: 
 Texture2D<float2> focusPushIn : register(t3);
 Texture2D<float> focusDepthIn : register(t4);
 Texture2D<float> histIn : register(t5);     // the real frame before N: its composed eye's luma at half size
+Texture2D<float> uiIn : register(t6);       // the game's UI mask: 1 - its coverage, laid out as the views' atlas
 SamplerState linearClamp : register(s0);
 RWByteAddressBuffer counts : register(u1);
 float4 vs(uint id : SV_VertexID) : SV_Position {
@@ -446,9 +450,37 @@ float mismatch(float2 x, float2 f) {
     float m = abs(now - before) / (max(now, before) + 0.02);
     return smoothstep(hist.w, hist.w * 2, m);
 }
+// The game's UI at output point x (0 none, 1 all of it), from its mask: the outer view's, the focus view's in its box.
+float ui_at(float2 x) {
+    if (ui.x <= 0)
+        return 0;
+    float2 t = tangents(x);
+    float2 uv = outer_uv(t);
+    float u = inside(uv) ? 1 - uiIn.SampleLevel(linearClamp, uiOuter.xy + uv * uiOuter.zw, 0) : 0;
+    float2 fuv;
+    float fw = focus_weight(t, fuv);
+    if (fw > 0)
+        u = lerp(u, 1 - uiIn.SampleLevel(linearClamp, uiFocus.xy + fuv * uiFocus.zw, 0), fw);
+    return smoothstep(0.02, 0.25, u);
+}
+float4 ui_shown(float4 c, float u) {
+    if (misc.z == 1)
+        c.rgb = lerp(c.rgb, float3(1, 1, 0), 0.4 * u);
+    else if (misc.z == 2)
+        c.rgb = lerp(c.rgb, float3(1, 1, 0), 0.8 * u);
+    return c;
+}
 float4 ps(float4 pos : SV_Position) : SV_Target0 {
     float2 qd = pos.xy - dst.xy;              // the target's pixel (its centre)
     float2 q = qd * size.xy / dsz.xy;         // the same place in the output's pixels
+    // The game's UI (its own mask): the real frame's pixel, never moved with the world behind it.
+    float uq = ui_at(q);
+    if (uq > 0 && (((int(qd.x) | int(qd.y)) & 3) == 0) && uq >= 0.5)
+        counts.InterlockedAdd(20, 1);
+    if (uq >= 0.999) {
+        count(qd, false, false, false);
+        return ui_shown(read(q), uq);
+    }
     {
         float2 fuv;
         int view = focus_weight(tangents(q), fuv) >= 0.5 ? 1 : 0;
@@ -460,6 +492,8 @@ float4 ps(float4 pos : SV_Position) : SV_Target0 {
             else if (misc.z == 2)  // an edge: magenta, brighter where the two surfaces move apart more
                 lc.rgb = float3(0.6 + 0.4 * saturate(length(fn - ff) / 8), 0.1, 0.6 + 0.4 * saturate(length(fn - ff) / 8));
             count(qd, false, length(fn) > 0.1 || length(ff) > 0.1, true);
+            if (uq > 0)
+                lc = ui_shown(lerp(lc, read(q), uq), uq);
             return lc;
         }
     }
@@ -471,7 +505,7 @@ float4 ps(float4 pos : SV_Position) : SV_Target0 {
             still.rgb = float3(0.5, 0.5, 0.3 * focus_weight(tangents(q), fuv));
         }
         count(qd, false, false, false);
-        return still;
+        return uq > 0 ? ui_shown(still, uq) : still;
     }
     float2 p = q - fq;
     [unroll] for (int i = 1; i < 3; ++i)
@@ -491,7 +525,9 @@ float4 ps(float4 pos : SV_Position) : SV_Target0 {
     }
     // What doesn't move along its vector (the colour check), here or where the gather came from: frame N's own pixel.
     float held = max(mismatch(q, fq), mismatch(p, fp));
-    blend = max(blend, held);
+    // The game's UI here, or where the gather came from (its pixels not pulled over the world): the real pixel.
+    float uiHere = max(uq, ui_at(p));
+    blend = max(blend, max(held, uiHere));
     float4 c = blend < 1 ? read(p) : read(q);
     if (blend > 0 && blend < 1)
         c = lerp(c, read(q), blend);
@@ -513,7 +549,7 @@ float4 ps(float4 pos : SV_Position) : SV_Target0 {
             c.rgb = lerp(c.rgb, float3(0, 1, 1), held);
     }
     count(qd, suppressed, moved, false);
-    return c;
+    return uiHere > 0 ? ui_shown(c, uiHere) : c;
 }
 )";
 

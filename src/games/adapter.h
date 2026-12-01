@@ -161,6 +161,9 @@ public:
         (void)rects;
         return qvfr_views_atlas(eyes, uv);
     }
+    // Frame generation's UI mask for the atlas qvfr_views_atlas gave this frame, laid out as it (R8_UNORM: 1 - the
+    // game's UI coverage), or null. The warp keeps the real frame's pixels where the UI is. Right after that call.
+    virtual ID3D11Texture2D* qvfr_ui_mask() { return nullptr; }
     // With qvfr_separate_views: the focus views are images of the adapter's own (ACC's API path draws them into
     // textures of ours), so the game is offered the outer view's size alone and its two eye images hold the periphery.
     virtual bool qvfr_focus_own_targets() const { return false; }

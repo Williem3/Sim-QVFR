@@ -561,6 +561,10 @@ struct V4D3D11 {
     float fgOuterTan[2][4] = {};
     float fgFocusTan[2][4] = {}, fgRotation[2][9] = {}, fgFeather = 0;
     uint64_t fgComposedFrame = 0;
+    // Frame generation's UI mask for the composed frame (adapter.h qvfr_ui_mask) and each eye's views in it.
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> fgUiMask;
+    float fgOuterSource[2][4] = {};
+    float fgFocusSource[2][4] = {};
     uint32_t outW = 0, outH = 0;  // one eye's size in it
     OutputDensity outDensity;     // its scale of the native eye; grown live (v4d3d11_resources)
     // A chain replaced by a larger one: destroyed once the runtime is surely done with its last image.

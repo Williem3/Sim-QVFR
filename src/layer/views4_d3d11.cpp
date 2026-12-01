@@ -784,6 +784,7 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
     // four, the submitted eyes copied in, with each view's region.
     const bool separate = game->qvfr_separate_views();
     float atlasUv[4][4] = {};
+    ID3D11Texture2D* uiMask = nullptr;  // frame generation's (adapter.h qvfr_ui_mask), laid out as the atlas
     if (separate) {
         const auto right = v4d3d11.chains.find(proj->views[1].subImage.swapchain);
         if (right == v4d3d11.chains.end() || right->second.acquired >= right->second.images.size())
@@ -793,6 +794,7 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
             FramePartTimer part(FramePart::atlas);
             const XrRect2Di rects[2] = {proj->views[0].subImage.imageRect, proj->views[1].subImage.imageRect};
             views = game->qvfr_views_atlas_rects(eyeImages, rects, atlasUv);
+            uiMask = views ? game->qvfr_ui_mask() : nullptr;
         }
         if (!views) {
             if (stock_active() && ++stockIdleFrames >= kStockIdleFrames && (v4d3d11.outChain || v4d3d11.retiredChain))
@@ -940,6 +942,11 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
         std::memcpy(v4d3d11.fgRotation[e], eyes[e].rotation, sizeof(v4d3d11.fgRotation[e]));
     }
     v4d3d11.fgFeather = eyes[0].feather;
+    v4d3d11.fgUiMask = uiMask;
+    for (int e = 0; e < 2; ++e) {
+        std::memcpy(v4d3d11.fgOuterSource[e], eyes[e].outerSource, sizeof(v4d3d11.fgOuterSource[e]));
+        std::memcpy(v4d3d11.fgFocusSource[e], eyes[e].focusSource, sizeof(v4d3d11.fgFocusSource[e]));
+    }
     v4d3d11.fgComposedFrame = endFrames;
     {
         FramePartTimer part(FramePart::helmet);
@@ -1001,6 +1008,9 @@ bool v4d3d11_composed_eyes(XrSwapchain chain, ComposedEyes& eyes) {
     std::memcpy(eyes.rotation, v4d3d11.fgRotation, sizeof(eyes.rotation));
     eyes.feather = v4d3d11.fgFeather;
     eyes.focus = eyes.focusTan[0][1] > eyes.focusTan[0][0];
+    eyes.uiMask = v4d3d11.fgUiMask.Get();
+    std::memcpy(eyes.outerSource, v4d3d11.fgOuterSource, sizeof(eyes.outerSource));
+    std::memcpy(eyes.focusSource, v4d3d11.fgFocusSource, sizeof(eyes.focusSource));
     return true;
 }
 

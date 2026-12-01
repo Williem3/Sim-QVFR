@@ -71,6 +71,9 @@ struct QvfrFrameRun {
     // Frame generation's vectors take the cars' motion (DLSS on or off): the tracking where the tracker drives the passes,
     // whether or not DLSS can run on this build or GPU.
     bool framegenCars = false;
+    // Frame generation's UI mask (mvr_pass.h mvr_ui_mask): the VR UI panel's coverage, laid out as the atlas
+    // (qvfr_frame_ui_mask), so the warp keeps the real frame where the UI is.
+    bool framegenUiMask = false;
     int carAb = 0;
     // Night car lighting ([quad] car_light on at launch; car_light.h): the car tracking and slots go in for it on any GPU
     // the tracker drives (DLSS or not); its settings are live from then on (quad/car_lighting.h). Off at launch: none of
@@ -165,6 +168,9 @@ bool qvfr_frame_eye_extent(unsigned (&width)[2], unsigned (&height)[2]);
 // images (`eyes`) copied into its top row, the focus views below. Null when this frame has no four views (menus,
 // loading, a focus pass refused). xrEndFrame, on the render thread.
 ID3D11Texture2D* qvfr_frame_atlas(ID3D11Texture2D* const (&eyes)[2], float (&uv)[4][4]);
+// The frame's UI mask laid out as its atlas (R8_UNORM, 1 - the VR UI's coverage), made by the same qvfr_frame_atlas
+// call; null without one this frame (no UI drawn, Config::framegenUiMask off).
+ID3D11Texture2D* qvfr_frame_ui_mask();
 // The size every view renders at (the eye targets'), 0 before the first four-pass frame.
 void qvfr_frame_view_size(int (&size)[2]);
 // Live resolution: the outer and focus views at these shares (0.1-1) of the launch-size targets, per axis, from the

@@ -176,6 +176,11 @@ struct ComposedEyes {
     float rotation[2][9] = {};
     float feather = 0;
     bool focus = false;
+    // The game's UI mask for the frame (adapter.h qvfr_ui_mask: R8, 1 - the UI's coverage, laid out as the views'
+    // atlas; null: none) and each eye's outer and focus view in it (u0, v0, du, dv). Held by the composition's state.
+    ID3D11Texture2D* uiMask = nullptr;
+    float outerSource[2][4] = {};
+    float focusSource[2][4] = {};
 };
 bool v4d3d11_composed_eyes(XrSwapchain chain, ComposedEyes& eyes);
 // Frame generation warping in place: the composed output chain's next image acquired (its last released, frame N's,
