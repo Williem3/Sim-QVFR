@@ -4,13 +4,25 @@
 #include <cmath>
 #include <cstdlib>
 #include <cwchar>
+#include <iterator>
 
 #include <windows.h>
 
 #include "../ini.h"
 #include "../lang.h"
+#include "look_to_show.h"
 
 namespace simqvfr {
+
+namespace {
+
+// Look to show before each card had its own ([overlay] look_to_show, look_to_show_dim, one test build): the default for
+// both cards' keys, never written again.
+int look_to_show_before(const wchar_t* ini, bool dim) {
+    return ini_signed(ini, L"overlay", dim ? L"look_to_show_dim" : L"look_to_show", 0);
+}
+
+}  // namespace
 
 OsdPlacement read_osd_placement(const wchar_t* ini) {
     const auto read = [ini](const wchar_t* key, int fallback) { return ini_signed(ini, L"osd", key, fallback); };
@@ -20,6 +32,11 @@ OsdPlacement read_osd_placement(const wchar_t* ini) {
     p.pitch = std::clamp(read(L"pitch", p.pitch), -kOsdPitchMax, kOsdPitchMax);
     p.width = std::clamp(read(L"width", p.width), kOsdWidthMin, kOsdWidthMax);
     p.abTable = read(L"ab_table", 0) != 0;
+    wchar_t style[16] = {};
+    GetPrivateProfileStringW(L"osd", L"style", L"full", style, static_cast<DWORD>(std::size(style)), ini);
+    p.compact = _wcsicmp(style, L"compact") == 0;
+    p.lookToShow = read(L"look_to_show", look_to_show_before(ini, false)) != 0;
+    p.lookDim = std::clamp(read(L"look_to_show_dim", look_to_show_before(ini, true)), 0, kLookDimMax);
     return p;
 }
 
@@ -28,7 +45,8 @@ bool write_osd_placement(const wchar_t* ini, const OsdPlacement& p) {
         return ini_put(ini, L"osd", key, value);
     };
     return put(L"enabled", p.enabled ? 1 : 0) && put(L"yaw", p.yaw) && put(L"pitch", p.pitch) && put(L"width", p.width) &&
-           put(L"ab_table", p.abTable ? 1 : 0);
+           put(L"ab_table", p.abTable ? 1 : 0) && ini_put(ini, L"osd", L"style", p.compact ? L"compact" : L"full") &&
+           put(L"look_to_show", p.lookToShow ? 1 : 0) && put(L"look_to_show_dim", std::clamp(p.lookDim, 0, kLookDimMax));
 }
 
 ClockPlacement read_clock_placement(const wchar_t* ini) {
@@ -39,13 +57,16 @@ ClockPlacement read_clock_placement(const wchar_t* ini) {
     p.pitch = std::clamp(read(L"pitch", p.pitch), -kClockPitchMax, kClockPitchMax);
     p.width = std::clamp(read(L"width", p.width), kClockWidthMin, kClockWidthMax);
     p.hour24 = read(L"hour24", 0) != 0;
+    p.lookToShow = read(L"look_to_show", look_to_show_before(ini, false)) != 0;
+    p.lookDim = std::clamp(read(L"look_to_show_dim", look_to_show_before(ini, true)), 0, kLookDimMax);
     return p;
 }
 
 bool write_clock_placement(const wchar_t* ini, const ClockPlacement& p) {
     const auto put = [ini](const wchar_t* key, int value) { return ini_put(ini, L"clock", key, value); };
     return put(L"enabled", p.enabled ? 1 : 0) && put(L"yaw", p.yaw) && put(L"pitch", p.pitch) && put(L"width", p.width) &&
-           put(L"hour24", p.hour24 ? 1 : 0);
+           put(L"hour24", p.hour24 ? 1 : 0) && put(L"look_to_show", p.lookToShow ? 1 : 0) &&
+           put(L"look_to_show_dim", std::clamp(p.lookDim, 0, kLookDimMax));
 }
 
 namespace {
@@ -297,6 +318,22 @@ std::vector<OsdTile> osd_tiles(const OsdInput& in, const OsdSummary& s) {
         gpu.detail = lang::trf(L"{percent}% busy", {{L"percent", format(L"%.0f", in.gpuBusyPercent)}});
     tiles.push_back(gpu);
     return tiles;
+}
+
+std::vector<OsdTile> osd_compact_tiles(const std::vector<OsdTile>& tiles) {
+    // osd_tiles' order: frame rate, frame time, CPU, GPU.
+    std::vector<OsdTile> compact;
+    if (!tiles.empty()) {
+        OsdTile fps = tiles[0];
+        if (fps.tone == OsdTone::Neutral && tiles.size() > 1)  // the frame rate against its budget: the frame time's tone
+            fps.tone = tiles[1].tone;
+        compact.push_back(fps);
+    }
+    if (tiles.size() > 3)
+        compact.push_back(tiles[3]);
+    if (tiles.size() > 2)
+        compact.push_back(tiles[2]);
+    return compact;
 }
 
 std::vector<OsdRow> osd_rows(const OsdInput& in, const OsdSummary& s) {

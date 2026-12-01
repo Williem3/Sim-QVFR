@@ -96,7 +96,7 @@ the launcher can't find your game, **Choose folder…** there lets you point to 
 | Keys | What it does |
 | --- | --- |
 | Ctrl+Alt+arrows | Open and use the headset menu |
-| Ctrl+Alt+P | Show or hide the performance overlay |
+| Ctrl+Alt+P | The performance overlay: off, compact, full |
 | Ctrl+Alt+V | Open or close the helmet visor (when the helmet overlay is on) |
 
 You can set wheel, joystick or controller buttons for these in **Headset › Hotkeys**. Every setting, what it does and what to try first:

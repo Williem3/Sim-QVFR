@@ -20,6 +20,7 @@
 #include "../../games/game.h"
 #include "../../engine/fsr_probe.h"
 #include "../../ini_put.h"
+#include "../../quad/look_to_show.h"
 #include "../../sha256_file.h"
 #include "window_state.h"
 #include "controls.h"
@@ -394,6 +395,8 @@ int* slider_value(Ctl id) {
     case kOsdYaw: return &app.s.osd.yaw;
     case kOsdPitch: return &app.s.osd.pitch;
     case kOsdSize: return &app.s.osd.width;
+    case kLookDim: return &app.s.osd.lookDim;
+    case kClockLookDim: return &app.s.clock.lookDim;
     case kClockYaw: return &app.s.clock.yaw;
     case kClockPitch: return &app.s.clock.pitch;
     case kClockSize: return &app.s.clock.width;
@@ -462,6 +465,8 @@ Range slider_range(Ctl id) {
     case kOsdYaw: return {-kOsdYawMax, kOsdYawMax};
     case kOsdPitch: return {-kOsdPitchMax, kOsdPitchMax};
     case kOsdSize: return {kOsdWidthMin, kOsdWidthMax};
+    case kLookDim:
+    case kClockLookDim: return {0, kLookDimMax};
     case kClockYaw: return {-kClockYawMax, kClockYawMax};
     case kClockPitch: return {-kClockPitchMax, kClockPitchMax};
     case kClockSize: return {kClockWidthMin, kClockWidthMax};

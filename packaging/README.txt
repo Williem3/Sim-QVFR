@@ -158,7 +158,7 @@ Headset
   with their headroom and which one limits the frame, VRAM, frame generation and eye tracking. In ACC
   and X-Plane the GPU tile shows the whole GPU's time (GPU (all work)); in LMU, which multi-view path
   runs (MVR, SMVR, + DLSS or + FSR). Its frame bars are coloured by the refreshes the headset actually
-  showed. Its hotkey (Ctrl+Alt+P) turns it on and off in the game; the headset menu's Headset tab
+  showed. Its hotkey (Ctrl+Alt+P) steps it off, compact, full in the game; the headset menu's Headset tab
   moves the menu and the overlay.
 - Clock (off by default): the local time on a small card of its own in the headset, for when you want
   the time without the overlay (the overlay keeps its own clock). Where it floats and its size.
