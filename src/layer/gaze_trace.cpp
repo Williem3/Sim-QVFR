@@ -100,7 +100,7 @@ void start_writer() {
         "# F rows: one xrLocateViews' pick: kind,ms,display,site,space,source(R region/E ext/N runtime/G gliding back/C none),gazing,"
         "ext_via,ext_ok,ext_space_match,ext_age_ms,raw_yaw_head,raw_pitch_head,held_yaw_head,held_pitch_head,hold_moved,"
         "runtime_ok,runtime_yaw_head,runtime_pitch_head,region_have,region_exact,regionL_x,regionL_y,distance_m,"
-        "from_game,boxL_x,boxL_y,boxR_x,boxR_y,validL,validR\n"
+        "from_game,boxL_x,boxL_y,boxR_x,boxR_y,validL,validR,deadzone_deg\n"
         "# E rows: an event: kind,ms,display,what,detail\n";
     w.thread = std::thread(writer_run);
 }
@@ -281,11 +281,11 @@ void gaze_trace_frame(GazeTraceFrame& f) {
     if (f.runtimeOk)
         head_angles(f.head, f.runtimeDir, rtYaw, rtPitch);
     emit("F,%.3f,%.3f,%d,%08x,%c,%d,%c,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%d,%.2f,%.2f,%d,%d,%.4f,%.4f,%.3f,%d,%.4f,%.4f,%.4f,"
-         "%.4f,%d,%d\n",
+         "%.4f,%d,%d,%.2f\n",
          ms, display, f.site, space_id(f.space), f.source, f.gazing, ext.via, ext.ok, spaceMatch, age, rawYaw, rawPitch,
          heldYaw, heldPitch, f.holdMoved, f.runtimeOk, rtYaw, rtPitch, f.regionHave, f.regionExact, f.regionTan[0][0],
          f.regionTan[0][1], f.distance, f.fromGame, f.tan[0][0], f.tan[0][1], f.tan[1][0], f.tan[1][1], f.valid[0],
-         f.valid[1]);
+         f.valid[1], f.zoneDeg);
 
     ++s.frames;
     ++s.bySource[source_index(f.source)];

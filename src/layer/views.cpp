@@ -67,7 +67,8 @@ bool pick_gaze(XrSession session, const XrViewLocateInfo* info, const XrView* vi
         trace->source = ext ? 'E' : fromRuntime ? 'N' : 'C';
         trace->raw = direction;
     }
-    steady_gaze(gazing, direction);
+    const XrQuaternionf eyeOriNow[2] = {views[0].pose.orientation, views[1].pose.orientation};
+    const double zone = steady_gaze(gazing, direction, eyes_middle(eyeOriNow));
     bool gliding = false;
     if (gazing) {
         recentre.have = true;
@@ -99,6 +100,7 @@ bool pick_gaze(XrSession session, const XrViewLocateInfo* info, const XrView* vi
     if (trace) {
         trace->held = direction;
         trace->holdMoved = gazeHold.moves.load(std::memory_order_relaxed) != moves;
+        trace->zoneDeg = zone;
         trace->gazing = gazing || gliding;
         if (gliding)
             trace->source = 'G';

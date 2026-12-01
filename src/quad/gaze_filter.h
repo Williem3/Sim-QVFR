@@ -14,12 +14,16 @@
 // The gazefix2 run (2026-11-30, after a Pimax recalibration) showed what a freeze is on this tracker: it sends no new
 // value while the eye holds still (p50 190-320 ms, often over a second, up to 4-5 s, at the edges and inside alike),
 // the head still too (0.0-0.8 deg) at values the eyes plausibly held (a mirror, the screen's edge). Letting those go
-// after a second sent the box to the centre on every long look, and a held far look never confirmed.
+// after a second sent the box to the centre on every long look, and a held far look never confirmed. The gazefix3 run
+// showed the reading frozen through head turns both with the eyes on a spot in the cockpit (it froze 743 ms through a
+// 5 deg turn, then caught up with the gaze back on the spot) and with the eyes riding along with the head (22 deg in
+// 0.2 s): neither is a broken tracker, so a freeze never sends the box to the centre.
 //
 // Frozen: the gaze (eye-in-head) within `freezeTolDeg` of the value its run began with for `freezeMs` (measured against
-// the run's first value, so a slow drift can't keep it live). Held for as long as it lasts: a real fixation. Stuck: the
-// head turned more than `freezeHeadDeg` (the gaze in the game's space moved that far) while the eye-in-head value stayed
-// frozen; a real eye counter-turns to keep its target, so the tracker has stopped: lost (the box glides back).
+// the run's first value, so a slow drift can't keep it live). Held (the caller keeps the last live gaze's spot in the
+// game's space: a fixation through a head turn keeps its target). Follow: the head turned more than `freezeFollowDeg`
+// (the gaze in the game's space moved that far) with the reading still frozen: the caller takes the frozen reading as
+// it is, riding with the head.
 // A jump: a sample more than `jumpDeg` from the last accepted gaze is a candidate; the last accepted gaze stands until
 //  - `confirmMs` have passed with at least `confirmSamples` samples (repeats too: a held look) all within `confirmDeg`
 //    of it: confirmed;
@@ -37,7 +41,7 @@ namespace simqvfr {
 struct GazeFilterSettings {
     double freezeMs = 150;      // 0: no freeze check
     double freezeTolDeg = 0.03;  // "the same value": within this of the run's first
-    double freezeHeadDeg = 3;   // a frozen gaze through a head turn this large is stuck (lost); 0: never
+    double freezeFollowDeg = 10;  // frozen through a head turn this large: follow the reading with the head; 0: never
     double jumpDeg = 15;        // 0: no jump check
     double confirmDeg = 8;
     double confirmMs = 100;
@@ -54,14 +58,14 @@ struct GazeFilterEvent {
 
 class GazeFilter {
 public:
-    enum class Verdict { Live, Frozen, Stuck, Unconfirmed };
+    enum class Verdict { Live, Frozen, Follow, Unconfirmed };
 
     static constexpr int kMoveSamples = 2;
     static constexpr double kMoveStepDeg = 1.0;
 
     // `dir` the gaze eye-in-head (unit vector, any frame that turns with the head), `nowMs` a steady clock; `world` the
     // same gaze in the game's space (it turns with the head while the eye-in-head value is frozen), null: unknown (a
-    // freeze is then never found stuck).
+    // freeze is then held, never followed).
     Verdict feed(const float (&dir)[3], double nowMs, const GazeFilterSettings& s, const float (*world)[3] = nullptr) {
         event_ = {};
         const bool changed = !have_ || degrees(dir, runStart_) > s.freezeTolDeg;
@@ -81,12 +85,12 @@ public:
             if (!frozen_)
                 copy(frozenWorld_, *world);
             headTurnDeg_ = degrees(*world, frozenWorld_);
-            if (s.freezeHeadDeg > 0 && headTurnDeg_ > s.freezeHeadDeg)
+            if (s.freezeFollowDeg > 0 && headTurnDeg_ > s.freezeFollowDeg)
                 stuck_ = true;
         }
         frozen_ = frozen;
         if (stuck_)
-            return Verdict::Stuck;
+            return Verdict::Follow;
         if (frozen && !pending_)
             return Verdict::Frozen;
         if (s.jumpDeg <= 0) {

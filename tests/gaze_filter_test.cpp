@@ -114,23 +114,26 @@ int SIM_QVFR_TEST_MAIN() {
         check(held && f.feed(d, t, s, &world) == Verdict::Frozen,
               "a fixation held 10 s with the head still: frozen (held), never stuck");
     }
-    {  // A frozen value through a 5 deg head turn: stuck (the tracker stopped; a real eye counter-turns).
+    {  // A frozen reading through a head turn under 10 deg: held (the cockpit spot); past 10 deg: followed with the head.
         GazeFilter f;
         double t = 0;
-        settle(f, 18.2, 19.2, t, s);
+        settle(f, -23.6, 16.9, t, s);
         float world[3];
-        dir(d, 18.2, 19.2);
+        dir(d, -23.6, 16.9);
+        bool heldUnder = true, followedEarly = false;
         Verdict v = Verdict::Live;
-        bool stuckEarly = false;
-        for (int i = 0; i <= 100; ++i, t += 4) {  // the head turns 5 deg over 400 ms
-            dir(world, 40 + 0.05 * i, 10);
+        for (int i = 0; i <= 150; ++i, t += 4) {  // the head turns 15 deg over 600 ms
+            dir(world, -31.7 + 0.1 * i, 18.2);
             v = f.feed(d, t, s, &world);
-            stuckEarly |= v == Verdict::Stuck && 0.05 * i < 2.9;
+            if (f.head_turn_deg() < 9.5 && t > 200)
+                heldUnder &= v == Verdict::Frozen;
+            followedEarly |= v == Verdict::Follow && f.head_turn_deg() < 9.9;
         }
-        std::printf("     stuck after a %.1f deg head turn\n", f.head_turn_deg());
-        check(!stuckEarly && v == Verdict::Stuck, "a frozen value through a 5 deg head turn: stuck (lost) past 3 deg");
-        dir(d, 10, 12);
-        check(f.feed(d, t, s, &world) != Verdict::Stuck, "a new value: no longer stuck");
+        std::printf("     frozen reading followed with the head after a %.1f deg turn\n", f.head_turn_deg());
+        check(heldUnder, "a frozen reading through a head turn under 10 deg: held (the box keeps its cockpit spot)");
+        check(!followedEarly && v == Verdict::Follow, "past 10 deg of head turn: the frozen reading followed with the head");
+        dir(d, -29.7, 17.5);
+        check(f.feed(d, t, s, &world) == Verdict::Live, "the tracker catching up (a new value): live");
     }
     {  // A real saccade sampled coarsely: one leap over gaze_jump_deg, then moving on: followed within two samples.
         GazeFilter f;

@@ -41,7 +41,9 @@ XrResult XRAPI_CALL layerSyncActions(XrSession session, const XrActionsSyncInfo*
 bool gaze_direction(XrSession session, XrSpace base, XrTime time, XrVector3f& direction);
 void gaze_thread_stop();
 bool gaze_now(XrSession session, XrSpace base, XrTime time, XrVector3f& direction);
-void steady_gaze(bool tracked, XrVector3f& direction);
+// The held gaze through the noise-adaptive dead-zone (quad/gaze_steady.h); `head` the head's orientation in the gaze's
+// space. Returns the zone's width in degrees (0: not tracked).
+double steady_gaze(bool tracked, XrVector3f& direction, const XrQuaternionf& head);
 void gaze_hold_report();
 void gaze_thread_report(double seconds);
 // What the last gaze_now (render thread) did, for the gaze trace: the path, and the result's space, display time, age.
@@ -66,6 +68,7 @@ struct GazeTraceFrame {
     bool runtimeOk = false;          // the runtime's gaze (native quad, foveated) at this time and space
     XrVector3f runtimeDir{0, 0, -1};
     XrVector3f raw{0, 0, -1}, held{0, 0, -1};  // before and after the dead-zone
+    double zoneDeg = 0;                         // the dead-zone's width (noise-adaptive)
     bool holdMoved = false;
     bool gazing = false;
     double distance = 0;

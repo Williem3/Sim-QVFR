@@ -469,8 +469,13 @@ void load_experiment() {
     }
     {
         wchar_t text[32] = {};
-        GetPrivateProfileStringW(L"quad", L"gaze_freeze_head_deg", L"3", text, 32, ini.c_str());
-        experiment.gazeFreezeHeadDeg = std::clamp(_wtof(text), 0.0, 90.0);
+        GetPrivateProfileStringW(L"quad", L"gaze_freeze_follow_deg", L"10", text, 32, ini.c_str());
+        experiment.gazeFreezeFollowDeg = std::clamp(_wtof(text), 0.0, 180.0);
+    }
+    {
+        wchar_t text[32] = {};
+        GetPrivateProfileStringW(L"quad", L"gaze_deadzone_max_deg", L"5", text, 32, ini.c_str());
+        experiment.gazeDeadzoneMaxDeg = std::clamp(_wtof(text), 0.0, 20.0);
     }
     experiment.gazeJumpDeg =
         std::clamp(static_cast<int>(GetPrivateProfileIntW(L"quad", L"gaze_jump_deg", 15, ini.c_str())), 0, 180);
@@ -478,12 +483,13 @@ void load_experiment() {
         std::clamp(static_cast<int>(GetPrivateProfileIntW(L"quad", L"gaze_confirm_ms", 100, ini.c_str())), 0, 2000);
     experiment.gazeRecentreMs =
         std::clamp(static_cast<int>(GetPrivateProfileIntW(L"quad", L"gaze_recentre_ms", 300, ini.c_str())), 0, 5000);
-    logf("experiment: gaze filter: a gaze within %.2f deg for %d ms is frozen%s, held while the head is still, lost once "
-         "the head turns %.1f deg (stuck); a "
+    logf("experiment: gaze filter: a gaze within %.2f deg for %d ms is frozen%s, its spot in the cockpit held, the "
+         "reading followed with the head past %.1f deg of head turn; the dead-zone widens with the tracker's scatter up to "
+         "%.1f deg; a "
          "step over %.0f deg from the accepted gaze is followed once it holds %d ms with live samples, or moves on as "
          "an eye movement%s; a lost gaze glides back over %d ms",
          experiment.gazeFreezeTolDeg.load(), experiment.gazeFreezeMs.load(), experiment.gazeFreezeMs ? "" : " (off)",
-         experiment.gazeFreezeHeadDeg.load(), experiment.gazeJumpDeg.load(), experiment.gazeConfirmMs.load(),
+         experiment.gazeFreezeFollowDeg.load(), experiment.gazeDeadzoneMaxDeg.load(), experiment.gazeJumpDeg.load(), experiment.gazeConfirmMs.load(),
          experiment.gazeJumpDeg > 0 ? "" : " (off)", experiment.gazeRecentreMs.load());
     if (experiment.gazeTrace)
         log_line("experiment: gaze trace on ([experiment] gaze_trace=1): every gaze lookup and pick to "

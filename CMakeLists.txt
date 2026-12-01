@@ -666,6 +666,10 @@ target_compile_definitions(focus_converge_test PRIVATE UNICODE _UNICODE WIN32_LE
 sim_qvfr_test(gaze_filter_test tests/gaze_filter_test.cpp)
 target_include_directories(gaze_filter_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(gaze_filter_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+# Offline check of the noise-adaptive gaze dead-zone (tests/gaze_steady_test.cpp).
+sim_qvfr_test(gaze_steady_test tests/gaze_steady_test.cpp)
+target_include_directories(gaze_steady_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(gaze_steady_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 
 # Offline check of the in-headset settings menu and its panel image (tests/settings_menu_test.cpp).
 sim_qvfr_test(settings_menu_test tests/settings_menu_test.cpp)
