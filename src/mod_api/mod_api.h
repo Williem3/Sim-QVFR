@@ -727,6 +727,39 @@ typedef struct SqvfrMod {
      * null. The core asks once, at load, for the one-game features of Sim-QVFR's own mods (road focus, car
      * lighting...); a community mod answers null. */
     const void* (*extension)(void* self, const char* name, uint32_t version);
+
+    /* ---- Appended to ABI 1 (2026-12-01): QVFR with the focus views in the mod's own textures ----
+     *
+     * A mod using any of these sets "minSimQvfr": "2.0.0" in its mod.json (an older core's reading of this table stops
+     * before them: it would offer the game the four views' size and never ask for the atlas's rects). For a game that
+     * renders each view into a texture of its own, its mod running its own DLSS or TAA per view (an OpenVR game through
+     * OpenComposite): the game draws its two eyes, the periphery, into the images it submits; the mod
+     * draws the focus views into textures of its own and hands the core all four at xrEndFrame. Each with
+     * qvfr_separate_views 1. */
+
+    /* (query) With qvfr_separate_views: the focus views are images of the mod's own, so the core offers the game only
+     * the outer view's size (times qvfr_offer_scale) and the game's two eye images hold the periphery alone; at each
+     * xrEndFrame qvfr_views_atlas_rects (or qvfr_views_atlas) hands the core the four views. Default 0: each eye offered
+     * the one view size, as qvfr_separate_views says. */
+    int32_t (*qvfr_focus_own_targets)(void* self);
+    /* (query) With qvfr_focus_own_targets: the outer view's size the core offers the game, times this (each axis), at the
+     * launch with its layout (`layout`, never null). Above 1: room in the game's targets beside the eyes it draws (a game
+     * whose views can't be smaller than the targets it makes, drawing each eye at the periphery's size in their
+     * corner). Not a query of the -1 kind: an answer outside (0, 16) is 1. Default 1: as asked. */
+    double (*qvfr_offer_scale)(void* self, const SqvfrLayout* layout);
+    /* (query) The mod runs the focus views' DLSS (or another upscaler) itself: the headset menu's DLSS page offers the
+     * focus views' mode and preset, and qvfr_set_dlss comes at launch and at every settings change (focusScale,
+     * focusPreset...) as for a game with Sim-QVFR's own DLSS. Default 0. */
+    int32_t (*qvfr_focus_dlss)(void* self);
+    /* qvfr_views_atlas with each eye's region of the image it submitted (`rects`: x, y, width, height per eye, the
+     * projection views' imageRect: a game whose eyes are halves of one double-wide image in each swapchain has its eye's
+     * half here). Null entry: the core calls qvfr_views_atlas. Null texture: nothing to compose this frame. */
+    void* (*qvfr_views_atlas_rects)(void* self, void* const eyes[2], const int32_t rects[2][4], float uv[4][4]);
+    /* (query) The game destroys its swapchains on another thread than the one that ends its frames, while that one
+     * renders (OpenComposite games: the runtime's destroy used the game's D3D11 immediate context unprotected, and the
+     * driver crashed at track loads): the core then hands such a destroy to the runtime at the next xrEndFrame, on that
+     * thread (swapchain_destroyed still comes at once). Default 0. */
+    int32_t (*defer_swapchain_destroy)(void* self);
 } SqvfrMod;
 
 /* The mod's one export (SQVFR_MOD_ENTRY_NAME). `host` lives for the process. Null: the mod refuses this core (it logs

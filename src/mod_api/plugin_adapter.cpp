@@ -387,16 +387,19 @@ bool PluginAdapter::qvfr_upscaler(const wchar_t*& badge, unsigned long long& eva
     return true;
 }
 
-// (2026-11-28: without it a mod's adapter that has only the rects form, ACC's, answered nothing: no focus area)
+// The focus views in the mod's own textures: SqvfrMod's entries (appended 2026-12-01) where the mod's table reaches them,
+// else the "sqvfr.focus_views" extension of first-party mods built before them, else GameAdapter's defaults.
+// (2026-11-28: without the rects form a mod's adapter that has only it, ACC's, answered nothing: no focus area)
 ID3D11Texture2D* PluginAdapter::qvfr_views_atlas_rects(ID3D11Texture2D* const (&eyes)[2], const XrRect2Di (&rects)[2],
                                                        float (&uv)[4][4]) {
-    auto fn = ext(focusViews_, &SqvfrModExtFocusViews::views_atlas_rects, "focus_views.views_atlas_rects");
-    if (!fn)
-        return qvfr_views_atlas(eyes, uv);
     void* const e[2] = {eyes[0], eyes[1]};
     const int32_t r[2][4] = {{rects[0].offset.x, rects[0].offset.y, rects[0].extent.width, rects[0].extent.height},
                              {rects[1].offset.x, rects[1].offset.y, rects[1].extent.width, rects[1].extent.height}};
-    return static_cast<ID3D11Texture2D*>(fn(focusViews_->self, e, r, uv));
+    if (auto fn = entry(&SqvfrMod::qvfr_views_atlas_rects, "qvfr_views_atlas_rects"))
+        return static_cast<ID3D11Texture2D*>(fn(mod_->self, e, r, uv));
+    if (auto fn = ext(focusViews_, &SqvfrModExtFocusViews::views_atlas_rects, "focus_views.views_atlas_rects"))
+        return static_cast<ID3D11Texture2D*>(fn(focusViews_->self, e, r, uv));
+    return qvfr_views_atlas(eyes, uv);
 }
 
 void PluginAdapter::configure(const wchar_t* ini) {
@@ -404,27 +407,23 @@ void PluginAdapter::configure(const wchar_t* ini) {
         fn(focusViews_->self, ini);
 }
 
-bool PluginAdapter::qvfr_focus_dlss() const {
-    auto fn = ext(focusViews_, &SqvfrModExtFocusViews::focus_dlss, "focus_views.focus_dlss");
-    return fn ? answer(fn(focusViews_->self), GameAdapter::qvfr_focus_dlss()) : GameAdapter::qvfr_focus_dlss();
-}
+#define SQVFR_FOCUS_VIEWS_QUERY(method, field, extField)                                                          bool PluginAdapter::method() const {                                                                            if (auto fn = entry(&SqvfrMod::field, #field))                                                                  return answer(fn(mod_->self), GameAdapter::method());                                                   if (auto fn = ext(focusViews_, &SqvfrModExtFocusViews::extField, "focus_views." #extField))                     return answer(fn(focusViews_->self), GameAdapter::method());                                            return GameAdapter::method();                                                                           }
 
-bool PluginAdapter::qvfr_focus_own_targets() const {
-    auto fn = ext(focusViews_, &SqvfrModExtFocusViews::focus_own_targets, "focus_views.focus_own_targets");
-    return fn ? answer(fn(focusViews_->self), GameAdapter::qvfr_focus_own_targets()) : GameAdapter::qvfr_focus_own_targets();
-}
+SQVFR_FOCUS_VIEWS_QUERY(qvfr_focus_dlss, qvfr_focus_dlss, focus_dlss)
+SQVFR_FOCUS_VIEWS_QUERY(qvfr_focus_own_targets, qvfr_focus_own_targets, focus_own_targets)
+SQVFR_FOCUS_VIEWS_QUERY(defer_swapchain_destroy, defer_swapchain_destroy, defer_swapchain_destroy)
 
-bool PluginAdapter::defer_swapchain_destroy() const {
-    auto fn = ext(focusViews_, &SqvfrModExtFocusViews::defer_swapchain_destroy, "focus_views.defer_swapchain_destroy");
-    return fn ? answer(fn(focusViews_->self), GameAdapter::defer_swapchain_destroy()) : GameAdapter::defer_swapchain_destroy();
-}
+#undef SQVFR_FOCUS_VIEWS_QUERY
 
 double PluginAdapter::qvfr_offer_scale(const Views4Layout& layout) const {
-    auto fn = ext(focusViews_, &SqvfrModExtFocusViews::offer_scale, "focus_views.offer_scale");
-    if (!fn)
-        return GameAdapter::qvfr_offer_scale(layout);
     const SqvfrLayout c = to_c(layout);
-    const double s = fn(focusViews_->self, &c);
+    double s;
+    if (auto fn = entry(&SqvfrMod::qvfr_offer_scale, "qvfr_offer_scale"))
+        s = fn(mod_->self, &c);
+    else if (auto fe = ext(focusViews_, &SqvfrModExtFocusViews::offer_scale, "focus_views.offer_scale"))
+        s = fe(focusViews_->self, &c);
+    else
+        return GameAdapter::qvfr_offer_scale(layout);
     return s > 0 && s < 16 ? s : 1.0;
 }
 

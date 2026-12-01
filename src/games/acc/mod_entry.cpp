@@ -1,5 +1,6 @@
 // Assetto Corsa Competizione's mod table (adapter.h mod_entry): its GameAdapter forwarded entry for entry
-// (mod_api/adapter_mod.h), its focus views' questions through the "sqvfr.focus_views" extension (mod_ext.h).
+// (mod_api/adapter_mod.h), its focus views' questions through SqvfrMod's public focus-view entries (its launch keys,
+// configure, still through the "sqvfr.focus_views" extension, mod_ext.h).
 #include "adapter.h"
 
 #include <cstring>

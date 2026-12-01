@@ -1585,6 +1585,128 @@ void adapter_qvfr_through_the_tables() {
           "adapter QVFR: an entry past the extension's size is the default");
 }
 
+// QVFR with the focus views in the mod's own textures: SqvfrMod's entries appended on 2026-12-01 (a community mod's
+// through sqvfr::Mod), read only where the table's size reaches them; a shorter table's "sqvfr.focus_views" extension
+// (first-party builds from before) answers instead; neither: GameAdapter's defaults.
+int atlasTag = 0, rectsTag = 0;
+class FocusViewsMod final : public sqvfr::Mod {
+public:
+    int32_t own = 1, dlss = 1, defer = 1;
+    double scale = 1.5;
+    int32_t rects[2][4] = {};
+    double layoutOuter = 0;
+    int32_t qvfr_focus_own_targets() override { return own; }
+    double qvfr_offer_scale(const SqvfrLayout& l) override {
+        layoutOuter = l.outer;
+        return scale;
+    }
+    int32_t qvfr_focus_dlss() override { return dlss; }
+    int32_t defer_swapchain_destroy() override { return defer; }
+    void* qvfr_views_atlas(void* const (&)[2], float (&)[4][4]) override { return &atlasTag; }
+    void* qvfr_views_atlas_rects(void* const (&)[2], const int32_t (&r)[2][4], float (&uv)[4][4]) override {
+        std::memcpy(rects, r, sizeof(rects));
+        uv[3][2] = 0.25f;
+        return &rectsTag;
+    }
+};
+class OwnTargetsAdapter final : public simqvfr::games::IdentityAdapter {
+public:
+    OwnTargetsAdapter() : IdentityAdapter(&test_game()) {}
+    bool qvfr_focus_own_targets() const override { return true; }
+    bool qvfr_focus_dlss() const override { return true; }
+    bool defer_swapchain_destroy() const override { return true; }
+    double qvfr_offer_scale(const Views4Layout&) const override { return 1.25; }
+    ID3D11Texture2D* qvfr_views_atlas_rects(ID3D11Texture2D* const (&)[2], const XrRect2Di (&r)[2],
+                                            float (&)[4][4]) override {
+        lastWidth = r[1].extent.width;
+        return reinterpret_cast<ID3D11Texture2D*>(&rectsTag);
+    }
+    int lastWidth = 0;
+};
+void focus_views_through_the_tables() {
+    ID3D11Texture2D* const eyes[2] = {nullptr, nullptr};
+    const XrRect2Di rects[2] = {{{0, 0}, {800, 600}}, {{800, 0}, {700, 500}}};
+    Views4Layout layout;
+    layout.outer = 0.7;
+    std::string why;
+
+    // A community mod with the whole table: its answers.
+    FocusViewsMod mod;
+    SqvfrMod t = sqvfr::mod_table(mod, "testgame");
+    auto a = PluginAdapter::create(&test_game(), &t, why);
+    check(a != nullptr, "focus views: the table is taken");
+    if (!a)
+        return;
+    check(a->qvfr_focus_own_targets() && a->qvfr_focus_dlss() && a->defer_swapchain_destroy(),
+          "focus views: the public queries are the mod's");
+    check(a->qvfr_offer_scale(layout) == 1.5 && mod.layoutOuter == 0.7, "focus views: offer scale with the layout");
+    float uv[4][4] = {};
+    check(a->qvfr_views_atlas_rects(eyes, rects, uv) == reinterpret_cast<ID3D11Texture2D*>(&rectsTag) &&
+              mod.rects[1][0] == 800 && mod.rects[1][2] == 700 && mod.rects[1][3] == 500 && uv[3][2] == 0.25f,
+          "focus views: the atlas with the eyes' rects");
+    mod.own = mod.dlss = mod.defer = sqvfr::Mod::kDefault;
+    check(!a->qvfr_focus_own_targets() && !a->qvfr_focus_dlss() && !a->defer_swapchain_destroy(),
+          "focus views: kDefault answers are GameAdapter's");
+    mod.scale = 99;
+    check(a->qvfr_offer_scale(layout) == 1.0, "focus views: an offer scale out of range is 1");
+    mod.scale = 0;
+    check(a->qvfr_offer_scale(layout) == 1.0, "focus views: an offer scale of 0 is 1");
+
+    // sqvfr::Mod's defaults: the rects form falls back to the mod's qvfr_views_atlas.
+    FakeMod plain;
+    SqvfrMod p = sqvfr::mod_table(plain, "testgame");
+    auto pa = PluginAdapter::create(&test_game(), &p, why);
+    check(pa && !pa->qvfr_focus_own_targets() && !pa->qvfr_focus_dlss() && !pa->defer_swapchain_destroy() &&
+              pa->qvfr_offer_scale(layout) == 1.0 && pa->qvfr_views_atlas_rects(eyes, rects, uv) == nullptr,
+          "focus views: a mod overriding none gets the defaults");
+
+    // A table from before the entries (its size stops after extension), no extension: the defaults, the entries never
+    // called, the atlas from qvfr_views_atlas.
+    mod.own = mod.dlss = mod.defer = 1;
+    mod.scale = 1.5;
+    mod.layoutOuter = 0;
+    std::memset(mod.rects, 0, sizeof(mod.rects));
+    SqvfrMod older = t;
+    older.size = static_cast<uint32_t>(offsetof(SqvfrMod, qvfr_focus_own_targets));
+    older.extension = nullptr;
+    auto o = PluginAdapter::create(&test_game(), &older, why);
+    check(o && !o->qvfr_focus_own_targets() && !o->qvfr_focus_dlss() && !o->defer_swapchain_destroy() &&
+              o->qvfr_offer_scale(layout) == 1.0 && mod.layoutOuter == 0,
+          "focus views: entries beyond the table are the defaults");
+    check(o && o->qvfr_views_atlas_rects(eyes, rects, uv) == reinterpret_cast<ID3D11Texture2D*>(&atlasTag) &&
+              mod.rects[1][2] == 0,
+          "focus views: beyond the table, the atlas from qvfr_views_atlas");
+    // Cut inside the new entries: the ones reached are the mod's.
+    SqvfrMod partial = older;
+    partial.size = static_cast<uint32_t>(offsetof(SqvfrMod, qvfr_focus_dlss));
+    auto pt = PluginAdapter::create(&test_game(), &partial, why);
+    check(pt && pt->qvfr_focus_own_targets() && pt->qvfr_offer_scale(layout) == 1.5 && !pt->qvfr_focus_dlss(),
+          "focus views: a table cut inside the entries answers what it reaches");
+
+    // A first-party adapter (ACC's API path) through AdapterMod: the public entries with the whole table; the
+    // "sqvfr.focus_views" extension from a table too short for them.
+    OwnTargetsAdapter acc;
+    simqvfr::mod_api::AdapterMod accMod(acc);
+    const SqvfrMod at = sqvfr::mod_table(accMod, "testgame");
+    auto fa = PluginAdapter::create(&test_game(), &at, why);
+    check(fa && fa->qvfr_focus_own_targets() && fa->qvfr_focus_dlss() && fa->defer_swapchain_destroy() &&
+              fa->qvfr_offer_scale(layout) == 1.25,
+          "focus views: a first-party adapter through the public entries");
+    check(fa && fa->qvfr_views_atlas_rects(eyes, rects, uv) == reinterpret_cast<ID3D11Texture2D*>(&rectsTag) &&
+              acc.lastWidth == 700,
+          "focus views: a first-party adapter's atlas with the rects");
+    SqvfrMod accOld = at;
+    accOld.size = static_cast<uint32_t>(offsetof(SqvfrMod, qvfr_focus_own_targets));
+    acc.lastWidth = 0;
+    auto fo = PluginAdapter::create(&test_game(), &accOld, why);
+    check(fo && fo->qvfr_focus_own_targets() && fo->qvfr_focus_dlss() && fo->defer_swapchain_destroy() &&
+              fo->qvfr_offer_scale(layout) == 1.25,
+          "focus views: an older first-party table through the extension");
+    check(fo && fo->qvfr_views_atlas_rects(eyes, rects, uv) == reinterpret_cast<ID3D11Texture2D*>(&rectsTag) &&
+              acc.lastWidth == 700,
+          "focus views: an older first-party table's atlas through the extension");
+}
+
 // Fail-soft (mod_guard.h): a fault in a mod's entry turns the mod off for the session; the core's calls answer as if
 // it had no entries, and the game runs on. A C++ exception leaving the mod is a fault too; the entry point is guarded.
 volatile int* volatile faultAt = nullptr;
@@ -2061,6 +2183,7 @@ int SIM_QVFR_TEST_MAIN() {
     online_path_fails_closed();
     mod_faults_turn_it_off();
     adapter_qvfr_through_the_tables();
+    focus_views_through_the_tables();
     if (failures) {
         std::printf("mod_api_test: %d failure(s)\n", failures);
         return 1;
