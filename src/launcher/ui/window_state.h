@@ -873,6 +873,8 @@ float settings_pane(float x, float y, float w, bool draw);  // the Settings pane
 // choice made, a control used.
 float lmu_game_page(float x, float y, float w, bool draw);
 bool lmu_game_shown();
+// A game with Sim-QVFR's own frame generation shown (LMU, ACE: the Picture tab's card, pane_games.cpp own_fg_card).
+bool own_fg_game_shown();
 void lmu_game_refresh();
 bool lmu_game_ctl(Ctl id);
 bool lmu_game_choice(Ctl id);

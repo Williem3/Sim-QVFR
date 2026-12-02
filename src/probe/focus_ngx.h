@@ -18,13 +18,14 @@ struct EyeEval {
     uint64_t sequence = 0;  // evaluations seen before this one (0: none kept)
     ID3D12Resource *color = nullptr, *depth = nullptr, *motion = nullptr, *output = nullptr, *exposure = nullptr;
     ID3D12Resource *transparency = nullptr, *bias = nullptr;
-    std::string colorName, depthName, motionName, outputName, exposureName;
+    std::string colorName, depthName, motionName, outputName, exposureName, biasName;
     float jitter[2] = {}, motionScale[2] = {1, 1};
     float preExposure = 0, exposureScale = 0, sharpness = 0, frameTime = 0;
     bool hasPreExposure = false, hasExposureScale = false, hasFrameTime = false;
     int reset = 0;
     unsigned renderW = 0, renderH = 0;
     unsigned colorBase[2] = {}, depthBase[2] = {}, motionBase[2] = {}, outputBase[2] = {};
+    unsigned biasBase[2] = {};  // the bias mask's own subrect base (NGX's Bias_Current_Color_SubrectBase)
 };
 
 // The game's SuperSampling feature as it was made (the last one), if the detour saw it.
@@ -104,6 +105,89 @@ bool in_lifetime(uint64_t life, const std::function<void()>& run);
 // has hooked NGX; one observer (ACE's views4 DLSS extents, which key NGX's handles).
 using ReleaseObserver = void (*)(const void* handle);
 void set_release_observer(ReleaseObserver observer);
+
+// Frame generation (the core's, layer/framegen.h): after each of the game's DLSS evaluations, on the game's own list,
+// its eye's motion vectors and depth copied from their subrect into textures of ours at 0,0, a few in turn per eye (the
+// core reads one while the next frames are drawn into the others). Ours rest in kFramegenState between copies. Paused
+// from a release of the game's feature or an NGX shutdown to its next feature; the game's inputs' states are as the
+// game left them (note_transition), a frame skipped until they are known. Textures of ours replaced (a new size) are
+// released 64 evaluations later, never while the GPU may still use them.
+inline constexpr D3D12_RESOURCE_STATES kFramegenState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+void set_framegen_copies(bool on);
+// The glass inputs' copies (FramegenGlass) with them: only while something reads them (framegen_copy.h
+// ace_glass_copies_needed); off (the default) skips them, each view's glass then none (`why` says so).
+void set_framegen_glass(bool on);
+// The game's opaque scene before its translucent layers (ACE's refraction source opaqueSceneBlur, mip 0), found by the
+// replay: copied with each eye's vectors as the glass mask's "before" (FramegenGlass). A reference is held; null drops it.
+void set_framegen_opaque(ID3D12Resource* opaque);
+// The reactive mask with them (frame generation holds those pixels as frame N drew them: particles, smoke, spray): the
+// game's DLSS "bias current colour" mask (EyeEval::bias), its eye's part copied the same way (`texture` null: the
+// evaluation had none, or it couldn't be copied: `why`).
+struct FramegenReactive {
+    ID3D12Resource* texture = nullptr;  // ours
+    unsigned base[2] = {};              // where it was in the game's mask
+    std::string name;
+    int format = 0;                     // the source's (DXGI_FORMAT)
+    unsigned sourceW = 0, sourceH = 0;  // the source's size
+    const char* why = "";               // why there's none ("" with one)
+};
+// The glass inputs with them (frame generation's glass mask, framegen_glass_mode): the view's scene colour before its
+// translucent layers (the windshield, rain on it, reflections in it, smoke: ACE draws them after its refraction source
+// opaqueSceneBlur, whose mip 0 is the opaque scene) and after them (what DLSS is given), the same region copied into
+// two textures of ours at 0,0. The core's warp takes their difference as the glass mask (framegen_warp.h
+// warp_glass_value). `opaque` null: none this frame (`why`).
+struct FramegenGlass {
+    ID3D12Resource *opaque = nullptr, *composed = nullptr;  // ours
+    unsigned base[2] = {};                                   // where they were in the sources
+    std::string opaqueName, composedName;
+    int opaqueFormat = 0, composedFormat = 0;  // the sources' (DXGI_FORMAT)
+    int opaqueState = 0, composedState = 0;    // the sources' states on the list (as the game left them)
+    unsigned opaqueW = 0, opaqueH = 0, composedW = 0, composedH = 0;  // the sources' sizes
+    const char* why = "";
+};
+struct FramegenCopy {
+    uint64_t sequence = 0;  // the evaluation copied (EyeEval::sequence)
+    ID3D12Resource *motion = nullptr, *depth = nullptr;  // ours (depth null: the game's couldn't be copied)
+    unsigned width = 0, height = 0;  // the region copied (the eye as drawn: its render size, or its live part)
+    unsigned motionBase[2] = {}, depthBase[2] = {};  // where it was in the game's textures
+    float jitter[2] = {}, motionScale[2] = {1, 1};   // the game's (EyeEval)
+    float frameTime = 0;                              // the game's frame time for that evaluation (ms)
+    std::string motionName, depthName;
+    bool depthStaged = false;  // the depth copied whole into a stage first (a depth-stencil source: framegen_copy.h)
+    unsigned motionSamples = 0, depthSamples = 0;  // the sources' sample counts (1: single-sample)
+    int motionFormat = 0, depthFormat = 0;         // the sources' formats (DXGI_FORMAT)
+    FramegenReactive reactive;                     // the game's bias mask's copy (the eyes only)
+    FramegenGlass glass;                           // the scene before and after its translucent layers
+};
+// The latest copy of view `view` (0-1 the eyes, 2-3 their focus views; false: none, off, or paused).
+bool framegen_copy(int view, FramegenCopy& out);
+// The focus views' own (views 2-3): after our focus DLSS evaluations (ACE's replay, games/ace/replay_post.cpp), on the
+// same list, each focus eye's vectors and depth (both eyes side by side in one texture each, eye e at base e * width)
+// copied into textures of ours at 0,0, as the eyes' copies (a ring per view, the same pause and retirement). Each source
+// is in `motionState` / `depthState` on the list there and is put back in it.
+struct FocusSource {
+    ID3D12Resource *motion = nullptr, *depth = nullptr;
+    // The glass inputs (FramegenGlass): the focus scene before its translucent layers (our refraction source's mip 0)
+    // and after them (our focus DLSS's colour), side by side as the vectors, each in its state on the list; null: none.
+    ID3D12Resource *opaque = nullptr, *colour = nullptr;
+    D3D12_RESOURCE_STATES opaqueState = D3D12_RESOURCE_STATE_COMMON, colourState = D3D12_RESOURCE_STATE_COMMON;
+    std::string opaqueName, colourName;
+    const char* glassWhy = "";  // why there are none (opaque or colour null)
+    D3D12_RESOURCE_STATES motionState = D3D12_RESOURCE_STATE_COMMON, depthState = D3D12_RESOURCE_STATE_COMMON;
+    unsigned width = 0, height = 0;  // each focus eye's render
+    unsigned base[2][2] = {};        // eye e's top-left in the sources
+    uint64_t sequence[2] = {};       // the game's evaluation of each eye the focus evaluation followed (EyeEval::sequence)
+    float jitter[2][2] = {};         // the game's NGX jitter of each eye (as EyeEval: the rule of framegen_copy.h applies)
+    float motionScale[2][2] = {{1, 1}, {1, 1}};  // as our focus evaluations were told
+    float frameTime = 0;
+    std::string motionName, depthName;
+};
+void framegen_focus_after(ID3D12GraphicsCommandList* list, const FocusSource& source);
+uint64_t framegen_focus_copies_made();  // focus frames copied (both views each)
+// Copies being made: asked for, the game's DLSS made and not released or shut down since.
+bool framegen_running();
+// The game's evaluations so far (both eyes): the core's hand-overs against them in the log.
+uint64_t framegen_copies_made();
 
 struct Inputs {
     ID3D12Resource *color = nullptr, *depth = nullptr, *motion = nullptr, *output = nullptr, *exposure = nullptr;

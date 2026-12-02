@@ -2268,6 +2268,99 @@ void framegen_through_the_tables() {
           "framegen: a first-party adapter's views");
     check(la && la->qvfr_ui_mask() == reinterpret_cast<ID3D11Texture2D*>(&uiMaskTag),
           "framegen: a first-party adapter's UI mask");
+
+    // A D3D12 game's textures (ACE): `api` 1 with the resting states, through a mod's table and a first-party adapter.
+    class Framegen12Mod final : public sqvfr::Mod {
+    public:
+        SqvfrFramegenCaps framegen_caps() override {
+            SqvfrFramegenCaps c = sqvfr::sized<SqvfrFramegenCaps>();
+            c.vectors = c.depth = 1;
+            return c;
+        }
+        bool framegen_view(int32_t view, SqvfrFramegenView& out) override {
+            if (view > 1)
+                return false;
+            out.api = 1;
+            out.motion = &motionTag;
+            out.depth = &depthTag;
+            out.motionState = 0x40;  // NON_PIXEL_SHADER_RESOURCE
+            out.depthState = 0xc0;
+            out.width = out.viewWidth = 1297;
+            out.fresh = 1;
+            return true;
+        }
+    } mod12;
+    const SqvfrMod t12 = sqvfr::mod_table(mod12, "testgame");
+    auto a12 = PluginAdapter::create(&test_game(), &t12, why);
+    check(a12 && a12->framegen_view(0, v) && v.motion == nullptr && v.depth == nullptr &&
+              v.motion12 == reinterpret_cast<ID3D12Resource*>(&motionTag) &&
+              v.depth12 == reinterpret_cast<ID3D12Resource*>(&depthTag) && v.motionState == 0x40 &&
+              v.depthState == 0xc0 && v.width == 1297,
+          "framegen: a D3D12 game's textures and their states, not taken for D3D11 views");
+    check(a && a->framegen_view(0, v) && v.motion12 == nullptr && v.motion != nullptr,
+          "framegen: a mod that sets no api: D3D11 views as before");
+    class Framegen12Adapter final : public simqvfr::games::IdentityAdapter {
+    public:
+        Framegen12Adapter() : IdentityAdapter(&test_game()) {}
+        simqvfr::games::FramegenCaps framegen_caps() const override {
+            simqvfr::games::FramegenCaps c;
+            c.vectors = c.depth = true;
+            return c;
+        }
+        bool framegen_view(int view, simqvfr::games::FramegenView& out) override {
+            if (view != 0)
+                return false;
+            out.motion12 = reinterpret_cast<ID3D12Resource*>(&motionTag);
+            out.depth12 = reinterpret_cast<ID3D12Resource*>(&depthTag);
+            out.motionState = out.depthState = 0x40;
+            out.reactive12 = reinterpret_cast<ID3D12Resource*>(&uiMaskTag);
+            out.reactiveState = 0xc0;
+            out.glassOpaque12 = reinterpret_cast<ID3D12Resource*>(&depthTag);
+            out.glassComposed12 = reinterpret_cast<ID3D12Resource*>(&motionTag);
+            out.glassState = 0x40;
+            out.reactiveBits = 0xff;
+            out.width = 1297;
+            return true;
+        }
+    } ace;
+    simqvfr::mod_api::AdapterMod aceMod(ace);
+    const SqvfrMod at = sqvfr::mod_table(aceMod, "testgame");
+    auto aa = PluginAdapter::create(&test_game(), &at, why);
+    check(aa && aa->framegen_view(0, v) && v.motion12 == reinterpret_cast<ID3D12Resource*>(&motionTag) &&
+              v.depth12 == reinterpret_cast<ID3D12Resource*>(&depthTag) && v.motion == nullptr && v.motionState == 0x40,
+          "framegen: a first-party D3D12 adapter's textures cross as api 1");
+    check(v.reactive12 == reinterpret_cast<ID3D12Resource*>(&uiMaskTag) && v.reactiveState == 0xc0 && v.reactive == nullptr,
+          "framegen: a first-party D3D12 adapter's reactive mask crosses with its state");
+    check(v.glassOpaque12 == reinterpret_cast<ID3D12Resource*>(&depthTag) &&
+              v.glassComposed12 == reinterpret_cast<ID3D12Resource*>(&motionTag) && v.glassState == 0x40 &&
+              v.glassOpaque == nullptr && v.glassComposed == nullptr,
+          "framegen: a first-party D3D12 adapter's glass inputs cross with their state");
+    check(v.reactiveBits == 0xff, "framegen: a first-party adapter's reactive default (ACE's 0xff) crosses");
+    check(a12 && a12->framegen_view(0, v) && v.reactive12 == nullptr && v.reactive == nullptr && v.reactiveBits == 0,
+          "framegen: a mod that sets no reactive mask: none (nothing changes), no reactive default said");
+    check(v.glassOpaque12 == nullptr && v.glassComposed12 == nullptr && v.glassOpaque == nullptr,
+          "framegen: a mod that sets no glass inputs: none");
+    // A core built before the reactive mask passes a shorter struct: the mod writes nothing past it.
+    struct Short {
+        SqvfrFramegenView v;
+    } shortView{};
+    std::memset(&shortView, 0xab, sizeof(shortView));
+    shortView.v.size = static_cast<uint32_t>(offsetof(SqvfrFramegenView, reactive));
+    const bool answered = at.framegen_view && at.framegen_view(at.self, 0, &shortView.v) != 0;
+    const unsigned char* tail = reinterpret_cast<const unsigned char*>(&shortView.v) + offsetof(SqvfrFramegenView, reactive);
+    bool untouched = true;
+    for (size_t i = 0; i < sizeof(SqvfrFramegenView) - offsetof(SqvfrFramegenView, reactive); ++i)
+        untouched = untouched && tail[i] == 0xab;
+    check(answered && untouched, "framegen: a core's shorter view struct: the reactive mask not written past its size");
+    std::memset(&shortView, 0xab, sizeof(shortView));
+    shortView.v.size = static_cast<uint32_t>(offsetof(SqvfrFramegenView, glassOpaque));
+    const bool answered2 = at.framegen_view && at.framegen_view(at.self, 0, &shortView.v) != 0;
+    const unsigned char* tail2 = reinterpret_cast<const unsigned char*>(&shortView.v) + offsetof(SqvfrFramegenView, glassOpaque);
+    bool untouched2 = true;
+    for (size_t i = 0; i < sizeof(SqvfrFramegenView) - offsetof(SqvfrFramegenView, glassOpaque); ++i)
+        untouched2 = untouched2 && tail2[i] == 0xab;
+    check(answered2 && untouched2 && shortView.v.reactiveState == 0xc0,
+          "framegen: a core's view struct from before the glass inputs: the reactive mask written, the glass not past it");
 }
 
 int SIM_QVFR_TEST_MAIN() {

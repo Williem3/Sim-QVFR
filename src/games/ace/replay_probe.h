@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 #include <d3d12.h>
 
@@ -120,6 +121,14 @@ bool replay_focus_inverse_projection(const float (&eye)[16], double box, float (
 bool replay_fixation_terms(const float (&inverse)[16], double& a, double& b, double& tx, double& ty);
 // How far the eyes look (the left focus view's depth at its centre, smoothed), metres; 0 before the first read or off.
 double replay_probe_fixation_m();
+// The depth's terms the focus views were last drawn with, depth = a + b / distance (their projection's near and far
+// planes, the eyes' own: ACE draws both with the same), as the fixation read them from the focus passes' inverse
+// projection. False: none yet (replay_fixation=0, or before the first focus pass with it).
+bool replay_probe_depth_terms(double& a, double& b);
+
+// Frame generation's breadcrumb: the sample counts (and formats) of ACE's depth and velocity targets as the replay knows
+// them (its twins: every target the stereo scene lists bind), e.g. "msaaDepth 4 samples (format 39)". Empty: none seen.
+std::string replay_probe_msaa_note();
 
 // mode 1/2: re-emission cost (never executed); mode 3: focus depth replay (executed on `queue`).
 bool replay_probe_start(ID3D12Device* device, int mode, ID3D12CommandQueue* queue = nullptr,

@@ -232,8 +232,12 @@ public:
         games::FramegenView v;
         if (!a_.framegen_view(view, v))
             return false;
-        out.motion = v.motion;
-        out.depth = v.depth;
+        // A D3D12 game's textures (FramegenView::motion12 / depth12) cross as `api` 1 with their resting states.
+        out.api = v.motion12 ? 1 : 0;
+        out.motion = v.motion12 ? static_cast<void*>(v.motion12) : static_cast<void*>(v.motion);
+        out.depth = v.motion12 ? static_cast<void*>(v.depth12) : static_cast<void*>(v.depth);
+        out.motionState = v.motionState;
+        out.depthState = v.depthState;
         out.width = v.width;
         out.height = v.height;
         out.viewWidth = v.viewWidth;
@@ -244,6 +248,13 @@ public:
         out.headRemoved = to_c(v.headRemoved);
         out.jitter[0] = v.jitter[0];
         out.jitter[1] = v.jitter[1];
+        // The reactive mask (the table's thunk copies only as much as the core's struct holds: write_sized).
+        out.reactive = v.motion12 ? static_cast<void*>(v.reactive12) : static_cast<void*>(v.reactive);
+        out.reactiveState = v.reactiveState;
+        out.glassOpaque = v.motion12 ? static_cast<void*>(v.glassOpaque12) : static_cast<void*>(v.glassOpaque);
+        out.glassComposed = v.motion12 ? static_cast<void*>(v.glassComposed12) : static_cast<void*>(v.glassComposed);
+        out.glassState = v.glassState;
+        out.reactiveBits = v.reactiveBits;
         return true;
     }
     void* qvfr_ui_mask() override { return a_.qvfr_ui_mask(); }

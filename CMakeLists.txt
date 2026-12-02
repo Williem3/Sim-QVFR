@@ -319,7 +319,7 @@ add_library(sim_qvfr_layer OBJECT src/xr_layer.cpp src/layer/globals.cpp src/lay
   src/layer/helmet_layer.cpp src/layer/views4.cpp src/layer/views4_d3d11.cpp src/layer/captures.cpp src/layer/visibility_mask.cpp
   src/layer/views.cpp src/layer/live_ini.cpp
   src/layer/hotkey_watch.cpp src/layer/menu.cpp src/layer/overlay.cpp src/layer/optimizer.cpp src/layer/frame.cpp src/layer/native_quad.cpp
-  src/layer/eye_off.cpp src/layer/submit_trace.cpp src/layer/framegen.cpp
+  src/layer/eye_off.cpp src/layer/submit_trace.cpp src/layer/framegen.cpp src/layer/framegen_d3d12.cpp
   src/layer/xr_clock.cpp src/layer/frame_latency.cpp)
 target_include_directories(sim_qvfr_layer PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(sim_qvfr_layer PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -745,6 +745,12 @@ target_include_directories(ace_fixation_test PRIVATE src ${THIRD_PARTY}/openxr/i
 target_compile_definitions(ace_fixation_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(ace_fixation_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(ace_fixation_test PRIVATE sim_qvfr_core)
+
+# Offline check of frame generation's copy rules for ACE: formats, staged depth, the jitter (tests/ace_framegen_copy_test.cpp).
+sim_qvfr_test(ace_framegen_copy_test tests/ace_framegen_copy_test.cpp)
+target_include_directories(ace_framegen_copy_test PRIVATE src)
+target_compile_definitions(ace_framegen_copy_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ace_framegen_copy_test PRIVATE /W4 /permissive- /utf-8)
 
 # Offline check of LMU's multi-view rendering in the eye passes on a WARP device (tests/lmu_mvr_pass_test.cpp).
 sim_qvfr_test(lmu_mvr_pass_test tests/lmu_mvr_pass_test.cpp)

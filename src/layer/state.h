@@ -267,8 +267,16 @@ struct Experiment {
 // size changes their density.
 struct LiveSettings {
     // Sim-QVFR's frame generation's Automatic 2x (layer/framegen.h): on, 2x below, headroom (percent; live).
+    bool fgOn = true;  // [experiment] framegen re-read: 0 turns a session launched with it on off live (framegen_live_on)
     bool fgAutomatic = false;
     int fgAutoBelow = 95, fgAutoHeadroom = 25;
+    float fgReactiveThreshold = 0.1f;  // [experiment] framegen_reactive_threshold (live)
+    int fgReactiveBits = 0;            // [experiment] framegen_reactive_bits (live; framegen_warp.h warp_reactive_bits_of)
+    bool fgDebugReactive = false;      // [experiment] framegen_debug_reactive (live)
+    int fgGlassMode = 1;               // [experiment] framegen_glass_mode (live; framegen_warp.h warp_glass_mode_of)
+    float fgGlassThreshold = 0.15f;    // [experiment] framegen_glass_threshold (live)
+    bool fgSoftBlend = true;           // [experiment] framegen_warp_soft_blend (live)
+    int fgHeadRemoval = 1;             // [experiment] framegen_head_removal (live; framegen_warp.h warp_head_removal_of)
     double focusFraction = 0.35, focusFractionY = 0, feather = 0.10, cornerRadius = 0;
     FocusShape shape;  // focus_shape.h; with corners the box's corner radius is not used
     bool border = false, gaze = true;
@@ -540,6 +548,19 @@ struct Quad {
     int captures = 0;
     ULONGLONG lastCapture = 0;
     bool failureLogged = false;
+    // Frame generation on this D3D12 composition (layer/framegen_d3d12.cpp): each output image's eyes as replay_compose
+    // composed them (by its index), the image it last composed, and the one this frame submitted with its frame
+    // (endFrames).
+    struct FgEyes {
+        float outerTan[2][4] = {};
+        float focusTan[2][4] = {};
+        float rotation[2][9] = {};
+        float feather = 0;
+        bool focus = false;
+    };
+    std::vector<FgEyes> fgEyes;
+    uint32_t fgLast = UINT32_MAX, fgSubmitted = UINT32_MAX;
+    uint64_t fgSubmittedFrame = 0;
 };
 
 // views4 composition for a D3D11 game (experiment.views4ComposeD3D11; ACC): its eye swapchains each hold its whole
@@ -723,6 +744,11 @@ struct IniSnapshot {
     // The loaded mods' own settings (mod_api/mod_loader.h loaded_mod_settings), by mod id: the headset menu's mod pages.
     std::vector<std::pair<std::wstring, mod_api::ModValues>> mods;
     uint64_t writesBefore = 0;  // ini_write_later's writes done before it was read (menu_values_changed)
+    // The worker's key-by-key comparison with its last read (layer/ini_diff.h): no key outside frame generation's changed
+    // (live_reload then re-applies frame generation alone), and the keys that did (its log line). False with nothing to
+    // compare (the first read, a new ini) and when a read not yet applied had other keys changed.
+    bool framegenOnly = false;
+    std::string changedKeys;
 };
 
 // The ini worker: every read and write of the ini while the game runs, off the render thread (each
@@ -734,6 +760,7 @@ struct QueuedIniWrite {
     uint64_t number;  // ini_write_later's
     IniWrite kind;
     std::function<void()> write;
+    uint64_t queuedMs = 0;  // GetTickCount64 when queued (a menu step's write waits kMenuWriteDebounceMs after the last)
 };
 
 struct IniWorker {
@@ -746,6 +773,7 @@ struct IniWorker {
     uint64_t requested = 0, done = 0;  // passes asked for (ini_worker_sync) and finished
     uint64_t writesQueued = 0, writesDone = 0;  // ini_write_later's writes, numbered from 1
     bool poke = false, started = false;
+    bool flush = false;  // ini_worker_sync: the queued writes now, a menu step's debounce not waited out
 };
 
 // The settings menu's QVFR optimizer (quad/qvfr_optimizer.h; run below, after the overlay): the frames

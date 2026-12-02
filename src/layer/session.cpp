@@ -358,6 +358,8 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
         quad.appChain = quad.outChain = XR_NULL_HANDLE;
         quad.appImages.clear();
         quad.outImages.clear();
+        quad.fgEyes.clear();
+        quad.fgLast = quad.fgSubmitted = UINT32_MAX;
         quad.outPending = {};
         quad.outDensity = {};
         quad.device = nullptr;
@@ -747,6 +749,8 @@ XrResult XRAPI_CALL layerDestroySwapchain(XrSwapchain swapchain) {
             quad.appChain = quad.outChain = XR_NULL_HANDLE;
             quad.appImages.clear();
             quad.outImages.clear();
+            quad.fgEyes.clear();
+            quad.fgLast = quad.fgSubmitted = UINT32_MAX;
             quad.outPending = {};
             quad.outDensity = {};
             quad.appAcquired = 0;

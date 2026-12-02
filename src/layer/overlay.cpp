@@ -142,6 +142,24 @@ void notice_glow_study_poll() {
     logf("notice: glow study step %ls", title.c_str());
 }
 
+// framegen_sweep's step (a test build's [experiment] framegen_sweep=1): 'Frame gen test step k of 6' for ~4 s, so the
+// tester knows which step the headset shows.
+void notice_framegen_sweep_poll() {
+    static unsigned seen = 0;
+    static bool ours = false;  // the notice shown is the sweep's label
+    std::wstring title, line;
+    const unsigned seq = framegen_sweep_label(title, line);
+    if (!seq || seq == seen || (notice_pending() && !ours))
+        return;
+    seen = seq;
+    notice = {};
+    osd.uploaded = false;
+    notice.durationMs = kGlowStudyLabelMs;
+    notice_set(title, {line});
+    ours = true;
+    logf("notice: %ls (%ls)", title.c_str(), line.c_str());
+}
+
 namespace {
 
 constexpr size_t kOsdHistory = 150;

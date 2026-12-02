@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -237,6 +238,11 @@ bool focus_dlss_record(List* l, const Stream& s, ID3D12Resource* colour, UINT fw
         eh = focus.resolvedColourTwin.eyeH;
     }
     depth = focus.depthForTiles;  // the scene depth twin (slot 12's view)
+    // Frame generation's glass inputs: our refraction source (its mip 0 the opaque focus scene, the colour twin copied
+    // before the transparents), if made this session.
+    ID3D12Resource* opaqueScene = focus.blur && !focus.blurBroken && focus.blurReady && focus.blurColour == colour
+                                      ? focus.blur.Get()
+                                      : nullptr;
     if (!velocityTwin && focus.resolvedVelocity && focus.resolveReady)  // MSAA: our resolve of the velocity twin
         velocityTwin = &focus.resolvedVelocityTwin;
     if (!velocityTwin || !flagsTwin || !depth || !ew || !focus.fogUavFirst || !focus.uavBaseIndex) {
@@ -417,6 +423,7 @@ bool focus_dlss_record(List* l, const Stream& s, ID3D12Resource* colour, UINT fw
     if (autoPair)
         barrier(l, focus.dlssOutAuto.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     bool ok = true;
+    float motionScale[2][2] = {};  // each eye's as our evaluation was told (frame generation's focus copies)
     for (int e = 0; e < 2; ++e) {
         focus_ngx::Inputs in;
         in.color = colourIn;
@@ -439,6 +446,7 @@ bool focus_dlss_record(List* l, const Stream& s, ID3D12Resource* colour, UINT fw
                                     : static_cast<float>(fh) / static_cast<float>(eh);
             in.motionScale[a] = std::fabs(game[e].motionScale[a]) > 4 ? game[e].motionScale[a] * sz : game[e].motionScale[a];
         }
+        std::memcpy(motionScale[e], in.motionScale, sizeof(motionScale[e]));
         in.game = &game[e];
         in.reset = focus.dlssFresh || game[e].reset != 0;
         ok = focus_ngx::evaluate(l, focus.ngx[e], in) && ok;
@@ -454,6 +462,46 @@ bool focus_dlss_record(List* l, const Stream& s, ID3D12Resource* colour, UINT fw
     barrier(l, focus.dlssOut.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
     if (autoPair)
         barrier(l, focus.dlssOutAuto.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+    // Frame generation (the core's, games/ace/adapter.cpp framegen_view 2-3): the focus views' own vectors and depth,
+    // as our evaluations just read them (motion in NON_PIXEL_SHADER_RESOURCE, depth in `read`), copied into textures
+    // of focus_ngx's before they go back; nothing while frame generation doesn't run.
+    if (focus_ngx::framegen_running()) {
+        focus_ngx::FocusSource fs;
+        fs.motion = motionIn;
+        fs.motionState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        fs.depth = depth;
+        fs.depthState = read;
+        // The glass inputs: the focus scene before its translucent layers and after them (what our DLSS just read).
+        if (!opaqueScene) {
+            fs.glassWhy = "our refraction source (opaqueSceneBlur's focus version) not made or not of this colour";
+        } else if (colourIn != colour) {
+            fs.glassWhy = "our DLSS's colour isn't the colour our refraction source was copied from";
+        } else {
+            fs.opaque = opaqueScene;
+            fs.opaqueState = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;  // (its rest: focus_blur_record)
+            fs.colour = colourIn;
+            fs.colourState = read;
+            fs.opaqueName = "our refraction source (ACE's opaqueSceneBlur's focus version)";
+            fs.colourName = "our focus colour (ACE's '" + game[0].colorName + "')";
+        }
+        fs.width = fw;
+        fs.height = fh;
+        for (int e = 0; e < 2; ++e) {
+            fs.base[e][0] = e * fw;
+            fs.base[e][1] = 0;
+            fs.sequence[e] = game[e].sequence;
+            std::memcpy(fs.jitter[e], game[e].jitter, sizeof(fs.jitter[e]));
+            std::memcpy(fs.motionScale[e], motionScale[e], sizeof(fs.motionScale[e]));
+        }
+        fs.frameTime = game[0].frameTime;
+        fs.motionName = std::string(motionIn == focus.packAa.Get() ? "our packing's AA output" : "our packing's velocity") +
+                        " (ACE's '" + game[0].motionName + "' for the focus views)";
+        fs.depthName = depth == focus.closestDepth.Get()    ? "our closest focus depth (ACE's 'closestDepth')"
+                       : depth == focus.resolvedDepth.Get() ? "our resolved focus depth (ACE's 'depthResolveTarget')"
+                       : depth == focus.depthForTiles       ? "the focus scene depth twin"
+                                                            : "the focus twin of ACE's '" + game[0].depthName + "'";
+        focus_ngx::framegen_focus_after(l, fs);
+    }
     barrier(l, colour, read, D3D12_RESOURCE_STATE_RENDER_TARGET);
     barrier(l, depth, read, rest_of(depth, D3D12_RESOURCE_STATE_DEPTH_WRITE));
     for (ID3D12Resource* r : {focus.packAa.Get(), focus.packVelocity.Get()})
@@ -1008,3 +1056,28 @@ void focus_post_record(List* gameList, const Stream& s) {
 }
 
 }  // namespace simqvfr::replay_detail
+
+namespace simqvfr {
+
+std::string replay_probe_msaa_note() {
+    using replay_detail::focus;
+    std::string depths, velocities;
+    AcquireSRWLockExclusive(&focus.lock);
+    for (const auto& [game, tw] : focus.twins) {
+        const bool velocity = !tw.depth && tw.name.find("velocity") != std::string::npos;
+        if (!tw.depth && !velocity)
+            continue;
+        char one[160];
+        std::snprintf(one, sizeof(one), "%s%s %u sample(s) (format %d, %llux%u)", (tw.depth ? depths : velocities).empty() ? "" : ", ",
+                      tw.name.c_str(), tw.gameDesc.SampleDesc.Count, static_cast<int>(tw.gameDesc.Format),
+                      static_cast<unsigned long long>(tw.gameDesc.Width), tw.gameDesc.Height);
+        (tw.depth ? depths : velocities) += one;
+    }
+    ReleaseSRWLockExclusive(&focus.lock);
+    if (depths.empty() && velocities.empty())
+        return {};
+    return "depth targets: " + (depths.empty() ? std::string("none seen") : depths) +
+           "; velocity targets: " + (velocities.empty() ? std::string("none seen") : velocities);
+}
+
+}  // namespace simqvfr

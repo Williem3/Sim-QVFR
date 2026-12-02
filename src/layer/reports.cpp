@@ -1,6 +1,7 @@
 // What the layer measures and logs: CPU times, pacing (the timed hooks below), load, VRAM, and the session
 // summary.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -242,6 +243,12 @@ struct GpuWatch {
     double sampleMs = 0;  // the longest video memory sample (on the game's thread)
 } gpuWatch;
 
+// The watch's latest video memory sample (MB) and when it was taken (gpu_watch_vram_latest: any thread).
+struct VramLatest {
+    std::atomic<double> used{0}, budget{0}, system{0};
+    std::atomic<int64_t> tick{0};  // qpc_now() when taken (0: none yet)
+} vramLatest;
+
 // The driver's clocks read on a thread of the watch's own, once a second: an NVAPI read took up to 10 ms on the game's
 // thread (framegen7's log; a hitch every 300th frame, every 30th in framegen5-6). Its sums under `mutex`, taken by
 // report_gpu_watch; started at the first frame, stopped with the session (gpu_watch_stop).
@@ -288,6 +295,17 @@ void clock_watch_run() {
 
 }  // namespace
 
+bool gpu_watch_vram_latest(double& usedMb, double& budgetMb, double& systemMb, double& msAgo) {
+    const int64_t at = vramLatest.tick.load(std::memory_order_relaxed);
+    if (!at)
+        return false;
+    usedMb = vramLatest.used.load(std::memory_order_relaxed);
+    budgetMb = vramLatest.budget.load(std::memory_order_relaxed);
+    systemMb = vramLatest.system.load(std::memory_order_relaxed);
+    msAgo = static_cast<double>(qpc_now() - at) * cpu.msPerTick;
+    return true;
+}
+
 void gpu_watch_stop() {
     {
         std::lock_guard guard(clockWatch.mutex);
@@ -323,6 +341,10 @@ void gpu_watch_frame() {
             w.systemMin = w.samples ? std::min(w.systemMin, sys) : sys;
             w.overBudget += used > budget ? 1 : 0;
             ++w.samples;
+            vramLatest.used.store(used, std::memory_order_relaxed);
+            vramLatest.budget.store(budget, std::memory_order_relaxed);
+            vramLatest.system.store(sys, std::memory_order_relaxed);
+            vramLatest.tick.store(qpc_now(), std::memory_order_relaxed);
         }
     }
     w.sampleMs = std::max(w.sampleMs, (qpc_now() - s0) * cpu.msPerTick);

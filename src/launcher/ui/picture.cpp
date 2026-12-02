@@ -956,7 +956,7 @@ bool picture_core_card(const std::string& id, Card& out) {
     else if (id == "dlss_nr" && dlss && !fsr_pc() && own_dlss_available() && app.s.dlss.on &&
              !dlss_in_chain())  // DLSS-NR: not in the SCS games' chain
         out = nr_card();
-    else if (id == "sim_qvfr_frame_generation" && lmu_game_shown())  // Sim-QVFR's own (LMU's for now): after the upscaler's
+    else if (id == "sim_qvfr_frame_generation" && own_fg_game_shown())  // Sim-QVFR's own (LMU, ACE): after the upscaler's
         out = own_fg_card();
     else if (id == "foveated_dlss" && game_has(&games::GameFeatures::foveatedDlss))
         out = cheeky_card();

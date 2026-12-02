@@ -470,7 +470,7 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
         add({MenuItem::HeadCpu, MenuItem::CpuIsolateMain, MenuItem::Turbo});
         if (l.ownFg) {  // Sim-QVFR's frame generation: Automatic's two settings while it's Automatic
             add({MenuItem::HeadOwnFg, MenuItem::OwnFgAutomatic});
-            if (v.fgAutomatic)
+            if (v.fgOn && v.fgAutomatic)
                 add({MenuItem::OwnFgBelow, MenuItem::OwnFgHeadroom});
         }
     } else if (page == MenuPage::Color) {  // the launcher's Colour card: the switch, its values while it is on
@@ -864,13 +864,24 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
                              menu.launch.runtimeFocusHeight);
         return true;
     }
+    if (item == MenuItem::OwnFgAutomatic) {  // frame generation's mode: Off, Fixed 2x, Automatic (the ends hold)
+        MenuValues& mv = menu.values;
+        const int was = !mv.fgOn ? 0 : mv.fgAutomatic ? 2 : 1;
+        const int now = std::clamp(was + (key == MenuKey::Right ? 1 : -1), 0, 2);
+        if (now == was)
+            return false;
+        mv.fgOn = now > 0;
+        if (now > 0)
+            mv.fgAutomatic = now == 2;
+        return true;
+    }
     if (item == MenuItem::CarLightOn && menu.launch.carLightFlowOff)  // greyed: off while the optical flow runs
         return false;
     if (item == MenuItem::Outline || item == MenuItem::EyeTracking || item == MenuItem::Overlay || item == MenuItem::Clock ||
         item == MenuItem::Clock24 || item == MenuItem::Crop ||
         item == MenuItem::Helmet || item == MenuItem::HelmetDebug || item == MenuItem::HelmetDetail ||
         item == MenuItem::Shape || item == MenuItem::HotkeyFooter || item == MenuItem::CpuIsolateMain ||
-        item == MenuItem::Turbo || item == MenuItem::OwnFgAutomatic ||
+        item == MenuItem::Turbo ||
         item == MenuItem::ColorOn || item == MenuItem::CarLightOn || item == MenuItem::CarLightShadows ||
         item == MenuItem::CarLightDetail || item == MenuItem::CarLightReflections ||
         item == MenuItem::CarLightHeadlights || item == MenuItem::CarLightGround || item == MenuItem::CarLightNightVision ||
@@ -894,7 +905,6 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
                      : item == MenuItem::HotkeyFooter ? menu.values.hotkeyFooter
                      : item == MenuItem::CpuIsolateMain ? menu.values.cpuIsolateMain
                      : item == MenuItem::Turbo       ? menu.values.turbo
-                     : item == MenuItem::OwnFgAutomatic ? menu.values.fgAutomatic
                      : item == MenuItem::Shape       ? menu.values.shape.custom
                      : item == MenuItem::EyeTracking ? menu.values.eyeTracking
                      : item == MenuItem::Crop        ? menu.values.crop
@@ -948,6 +958,7 @@ MenuValues read_menu_values(const wchar_t* ini) {
     v.hotkeyFooter = ini_flag(ini, kHotkeyFooter);
     v.cpuIsolateMain = ini_flag(ini, kCpuIsolateMain);
     v.turbo = ini_flag(ini, kTurbo);
+    v.fgOn = ini_flag(ini, kFramegenOn);
     v.fgAutomatic = ini_flag(ini, kFramegenAutomatic);
     v.fgAutoBelow = ini_int(ini, kFramegenAutoBelow);
     v.fgAutoHeadroom = ini_int(ini, kFramegenAutoHeadroom);
@@ -1031,6 +1042,7 @@ bool write_menu_values(const wchar_t* ini, const MenuValues& v, bool objectDetai
     ok &= write(ini, kHotkeyFooter, v.hotkeyFooter ? 1 : 0);
     ok &= write(ini, kCpuIsolateMain, v.cpuIsolateMain ? 1 : 0);
     ok &= write(ini, kTurbo, v.turbo ? 1 : 0);
+    ok &= write(ini, kFramegenOn, v.fgOn ? 1 : 0);  // (live: framegen_live_on; a launch with it off has no section)
     ok &= write(ini, kFramegenAutomatic, v.fgAutomatic ? 1 : 0);
     ok &= write(ini, kFramegenAutoBelow, v.fgAutoBelow);
     ok &= write(ini, kFramegenAutoHeadroom, v.fgAutoHeadroom);
@@ -1582,7 +1594,7 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
         else if (items[i] == MenuItem::Turbo)
             line.value = on_off(v.turbo);
         else if (items[i] == MenuItem::OwnFgAutomatic)
-            line.value = w.t(v.fgAutomatic ? I18N(L"Automatic") : I18N(L"Fixed 2x"));
+            line.value = w.t(!v.fgOn ? I18N(L"Off") : v.fgAutomatic ? I18N(L"Automatic") : I18N(L"Fixed 2x"));
         else if (items[i] == MenuItem::OwnFgBelow)  // fps at the headset's refresh, the share beside it
             line.value = menu.launch.refreshHz > 0
                              ? w.f(I18N(L"{fps} fps ({percent}%)"),

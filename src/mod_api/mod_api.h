@@ -446,6 +446,35 @@ typedef struct SqvfrFramegenView {
     int32_t fresh;
     int32_t headRemoved;
     float jitter[2];
+    /* Appended 2026-12-02 (a D3D12 game's inputs; a mod built before leaves them 0, its views D3D11 as above):
+     * `api` 0: `motion` and `depth` are ID3D11ShaderResourceView* as above; 1: they are ID3D12Resource* (the textures
+     * themselves, on the game's D3D12 device), resting in `motionState` / `depthState` (D3D12_RESOURCE_STATES) on the
+     * game's queue from the end of the frame being submitted for as long as the core may read them: until the mod draws
+     * into that same texture again, which it does only a few frames later (it keeps several in turn). The core wraps
+     * them itself (D3D11On12) and reads them on the game's queue after the frame's own work. */
+    int32_t api;
+    int32_t motionState;
+    int32_t depthState;
+    /* Appended 2026-12-02 (a reactive mask; a core built before passes a `size` without them, and the SDK's table
+     * copies only that much): `reactive` the view's reactive mask, or null: one channel 0-1 over the same
+     * texels as `motion`, where the frame's pixels don't move with the vectors (particles, smoke, spray; a DLSS "bias
+     * current colour" mask). The core keeps the real frame's own pixel there by the mask's value. As `motion`: an
+     * ID3D11ShaderResourceView* (api 0) or an ID3D12Resource* (api 1) resting in `reactiveState`. */
+    void* reactive;
+    int32_t reactiveState;
+    /* Appended 2026-12-02 (the glass inputs; a core or mod built before passes a `size` without them):
+     * `glassOpaque` the view's scene colour before its translucent layers (glass, rain on it, reflections, smoke) and
+     * `glassComposed` after them, over the same texels as `motion`, in the same space; null: none. The core takes where
+     * they differ as pixels that don't move with the vectors (framegen_glass_mode). As `motion`: ID3D11ShaderResourceView*
+     * (api 0) or ID3D12Resource* (api 1) resting in `glassState`. */
+    void* glassOpaque;
+    void* glassComposed;
+    int32_t glassState;
+    /* Appended 2026-12-02 (the mod's reactive default; a core or mod built before passes a `size` without it, read as 0):
+     * how the core reads `reactive` as bit flags where the player's ini doesn't set framegen_reactive_bits: 1-255 a texel
+     * held fully where its byte has one of these bits, -1 by its value over framegen_reactive_threshold, 0 nothing said
+     * (the core's default: the mask off). */
+    int32_t reactiveBits;
 } SqvfrFramegenView;
 
 /* ---- core -> mod ---- */

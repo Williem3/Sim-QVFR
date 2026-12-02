@@ -428,8 +428,25 @@ bool PluginAdapter::framegen_view(int view, games::FramegenView& out) {
     v.size = sizeof(v);
     if (fn(mod_->self, view, &v) == 0)
         return false;
-    out.motion = static_cast<ID3D11ShaderResourceView*>(v.motion);
-    out.depth = static_cast<ID3D11ShaderResourceView*>(v.depth);
+    // A mod built before the D3D12 fields (or the reactive mask) leaves them as the core zeroed them: api 0, its views
+    // D3D11, no reactive mask.
+    if (v.api == 1) {
+        out.motion12 = static_cast<ID3D12Resource*>(v.motion);
+        out.depth12 = static_cast<ID3D12Resource*>(v.depth);
+        out.motionState = v.motionState;
+        out.depthState = v.depthState;
+        out.reactive12 = static_cast<ID3D12Resource*>(v.reactive);
+        out.reactiveState = v.reactiveState;
+        out.glassOpaque12 = static_cast<ID3D12Resource*>(v.glassOpaque);
+        out.glassComposed12 = static_cast<ID3D12Resource*>(v.glassComposed);
+        out.glassState = v.glassState;
+    } else {
+        out.motion = static_cast<ID3D11ShaderResourceView*>(v.motion);
+        out.depth = static_cast<ID3D11ShaderResourceView*>(v.depth);
+        out.reactive = static_cast<ID3D11ShaderResourceView*>(v.reactive);
+        out.glassOpaque = static_cast<ID3D11ShaderResourceView*>(v.glassOpaque);
+        out.glassComposed = static_cast<ID3D11ShaderResourceView*>(v.glassComposed);
+    }
     out.width = v.width;
     out.height = v.height;
     out.viewWidth = v.viewWidth;
@@ -440,6 +457,7 @@ bool PluginAdapter::framegen_view(int view, games::FramegenView& out) {
     out.headRemoved = v.headRemoved != 0;
     out.jitter[0] = v.jitter[0];
     out.jitter[1] = v.jitter[1];
+    out.reactiveBits = v.reactiveBits;  // (a mod built before leaves it 0: none said)
     return true;
 }
 

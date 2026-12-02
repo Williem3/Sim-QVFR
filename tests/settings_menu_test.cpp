@@ -1338,6 +1338,41 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
               "turbo: unset is off; written and read back");
         DeleteFileW(ini.c_str());
     }
+    {  // Sim-QVFR's frame generation on the Game page (LMU, ACE: a launch with it on): Mode Off, Fixed 2x, Automatic.
+        SettingsMenu f;
+        f.launch = {50, 39, 39};
+        f.launch.ownFg = true;
+        f.values.fgOn = true;
+        f.values.fgAutomatic = false;
+        go(f, MenuPage::Game);
+        check(has(f, MenuItem::HeadOwnFg) && has(f, MenuItem::OwnFgAutomatic) && !has(f, MenuItem::OwnFgBelow),
+              "frame generation: its section, Fixed 2x without Automatic's sliders");
+        pick(f, MenuItem::OwnFgAutomatic);
+        check(line_of(f, MenuItem::OwnFgAutomatic).value == L"Fixed 2x", "Mode: Fixed 2x");
+        check(menu_key(f, MenuKey::Right) && f.values.fgOn && f.values.fgAutomatic &&
+                  line_of(f, MenuItem::OwnFgAutomatic).value == L"Automatic" && has(f, MenuItem::OwnFgBelow) &&
+                  has(f, MenuItem::OwnFgHeadroom),
+              "Right: Automatic, its two sliders under it");
+        check(!menu_key(f, MenuKey::Right) && f.values.fgAutomatic, "Automatic is the last: Right holds");
+        check(menu_key(f, MenuKey::Left) && f.values.fgOn && !f.values.fgAutomatic, "Left: Fixed 2x again");
+        check(menu_key(f, MenuKey::Left) && !f.values.fgOn && line_of(f, MenuItem::OwnFgAutomatic).value == L"Off" &&
+                  !has(f, MenuItem::OwnFgBelow),
+              "Left again: Off (live), no sliders");
+        check(!menu_key(f, MenuKey::Left) && !f.values.fgOn, "Off is the first: Left holds");
+        const std::wstring ini = temp_path(L"simqvfr-menu-fg.ini");
+        DeleteFileW(ini.c_str());
+        check(write_menu_values(ini.c_str(), f.values) &&
+                  GetPrivateProfileIntW(L"experiment", L"framegen", 7, ini.c_str()) == 0 && !read_menu_values(ini.c_str()).fgOn,
+              "Off writes [experiment] framegen=0");
+        check(menu_key(f, MenuKey::Right) && write_menu_values(ini.c_str(), f.values) &&
+                  GetPrivateProfileIntW(L"experiment", L"framegen", 7, ini.c_str()) == 1 && read_menu_values(ini.c_str()).fgOn &&
+                  !read_menu_values(ini.c_str()).fgAutomatic,
+              "Fixed 2x writes framegen=1, framegen_automatic=0");
+        DeleteFileW(ini.c_str());
+        SettingsMenu without;
+        go(without, MenuPage::Game);
+        check(!has(without, MenuItem::OwnFgAutomatic), "no section in a launch without it");
+    }
 
     // Only what changed is written (ini_put.h): WritePrivateProfileString rewrites the whole ini for every key, even
     // one that already holds the value, and a step changes one key of the ~50 the menu writes.

@@ -205,6 +205,7 @@ void restore_originals() {
 }  // namespace
 
 bool lmu_game_shown() { return games::wide_id(games::launcher_game()) == L"lmu"; }
+bool own_fg_game_shown() { return lmu_game_shown() || games::wide_id(games::launcher_game()) == L"ace"; }
 
 void lmu_game_refresh() {
     app.lmuGame = ls::read_all(lmu_game_shown() ? ls::user_folder(launcher_game_exe()) : std::wstring());

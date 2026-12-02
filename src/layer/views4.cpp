@@ -151,6 +151,23 @@ void views4_compose() {
              eyes[0].focusTan[2], quad.v4Extent[0].width, quad.v4Extent[0].height);
 }
 
+// Frame generation (layer/framegen_d3d12.cpp): output image `index`'s eyes as composed, and that it is the last.
+void framegen_record(uint32_t index, const EyeComposition (&eyes)[2]) {
+    if (quad.fgEyes.size() < quad.outImages.size())
+        quad.fgEyes.resize(quad.outImages.size());
+    if (index >= quad.fgEyes.size())
+        return;
+    Quad::FgEyes& r = quad.fgEyes[index];
+    for (int e = 0; e < 2; ++e) {
+        std::memcpy(r.outerTan[e], eyes[e].outerTan, sizeof(r.outerTan[e]));
+        std::memcpy(r.focusTan[e], eyes[e].focusTan, sizeof(r.focusTan[e]));
+        std::memcpy(r.rotation[e], eyes[e].rotation, sizeof(r.rotation[e]));
+    }
+    r.feather = eyes[0].feather;
+    r.focus = eyes[0].focusTan[1] > eyes[0].focusTan[0];
+    quad.fgLast = index;
+}
+
 // P3, the API-level path (replay_compose): ACE renders only its two eyes (single-pass stereo); the replay probe has
 // drawn both focus views into its own image. Each eye: the outer view is ACE's eye (its half of the image, over the
 // FOV it was located with), the focus view the probe's image (its half), over the box centred on the eye's forward
@@ -250,6 +267,7 @@ void replay_compose() {
         return;
     }
     quad.v4Composed = true;
+    framegen_record(outIndex, eyes);
     images->eye_allow(true);
     views4_helmet_layer(helmet, helmetFrame, eyes, nullptr);
     if (quad.composed++ == 0)
@@ -345,6 +363,8 @@ XrResult views4_submit(XrSession session, const XrFrameEndInfo* info) {
             if (quad.v4Composed && proj->views[0].subImage.swapchain == quad.appChain) {
                 // The composed output (at its density's size), with ACE's own pose and FOV for each eye.
                 quad.v4Composed = false;
+                quad.fgSubmitted = quad.fgLast;  // frame generation: this frame's image (framegen_d3d12.cpp)
+                quad.fgSubmittedFrame = endFrames;
                 for (uint32_t v = 0; v < 2; ++v) {
                     log_submitted_fov(v, copy[v].fov, quad.v4SubmitFov[v]);
                     // The FOV the output was composed over (ACE's rendered projection), which is what

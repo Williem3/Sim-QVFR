@@ -166,6 +166,7 @@ struct MenuValues {
     bool cpuIsolateMain = kCpuIsolateMain.def != 0;  // [cpu] isolate_main_thread: the main thread's core to itself
     bool turbo = kTurbo.def != 0;  // [cpu] turbo: the game's xrWaitFrame returns at once (layer/turbo.h)
     // [experiment] framegen_automatic, framegen_auto_below_percent, framegen_auto_headroom_percent (live)
+    bool fgOn = kFramegenOn.def != 0;  // [experiment] framegen (the Mode's Off; live while a launch with it on runs)
     bool fgAutomatic = kFramegenAutomatic.def != 0;
     int fgAutoBelow = kFramegenAutoBelow.def, fgAutoHeadroom = kFramegenAutoHeadroom.def;
     bool crop = false;        // [crop] enabled (QVFR)

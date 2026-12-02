@@ -339,8 +339,10 @@ void menu_open(int64_t now) {
                                      features.layerMultiView) &&
                                     ngx::built_in();
         menu.model.launch.dlssInGameChain = menu.model.launch.ownDlss && games::dlss_in_game_chain(features);
-        // Sim-QVFR's own frame generation (layer/framegen.h, LMU): its section, and the refresh to show the kick-in as fps.
-        menu.model.launch.ownFg = experiment.framegen && game && game->info() && std::strcmp(game->info()->id, "lmu") == 0;
+        // Sim-QVFR's own frame generation (layer/framegen.h: LMU, ACE): its section on the Perf. Enhancers page while a
+        // launch with it on runs, and the refresh to show the kick-in as fps.
+        menu.model.launch.ownFg = experiment.framegen && game && game->info() &&
+                                  (std::strcmp(game->info()->id, "lmu") == 0 || std::strcmp(game->info()->id, "ace") == 0);
         menu.model.launch.refreshHz = framegen_refresh_hz();
         {  // why it waits (the SCS games: the game's TAA missing), in the player's language
             const wchar_t* waiting = menu.model.launch.ownDlss ? game->qvfr_dlss_waiting() : nullptr;
@@ -692,6 +694,7 @@ const XrFrameEndInfo* menu_frame(XrSession session, const XrFrameEndInfo* info, 
     const bool method = experiment.views4 || experiment.replayCompose || game->shows_overlay();
     notice_qvfr_off_poll();  // a game's "Sim-QVFR is off" (games/qvfr_off.h), from whichever thread reported it
     notice_glow_study_poll();  // the glow study's step (a test build's [experiment] lmu_glow_trail_cycle)
+    notice_framegen_sweep_poll();  // frame generation's sweep step (a test build's [experiment] framegen_sweep)
     notice_car_light_flow_poll();  // Game Lighting Enhancement off for the optical flow, once at launch
     if (live.ini.empty() || (!method && !experiment.measure && !notice_pending()))
         return info;
