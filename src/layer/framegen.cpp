@@ -30,6 +30,7 @@
 #include "log.h"
 #include "xr.h"
 #include "layer/framegen.h"
+#include "layer/framegen_d3d12.h"
 #include "probe/gpu_load.h"
 #include "quad/qvfr_settings.h"
 #include "layer/framegen_warp.h"
@@ -347,6 +348,7 @@ struct Framegen {
     int64_t copyNs = 0;                      // the CPU's part of the copies (acquire, copy, release)
     uint64_t copySlots = 0;
     bool loggedFirst = false;
+    bool threadsLogged = false;  // which threads wait and end the game's frames, said once
 } fg;
 
 
@@ -399,8 +401,11 @@ void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptF
         return;
     ComposedEyes eyes;
     games::FramegenView fv;  // the game's mod's (adapter.h framegen_view)
-    if (!game || !v4d3d11_composed_eyes(view.subImage.swapchain, eyes) || !game->framegen_view(static_cast<int>(v), fv) ||
-        !fv.fresh || !fv.width || !fv.height)
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motion12, depth12;  // a D3D12 game's, wrapped (framegen_d3d12.h)
+    if (!game ||
+        !(v4d3d11_composed_eyes(view.subImage.swapchain, eyes) || framegen_d3d12_composed_eyes(view.subImage.swapchain, eyes)) ||
+        !game->framegen_view(static_cast<int>(v), fv) || !fv.fresh || !fv.width || !fv.height ||
+        (fv.motion12 && !framegen_d3d12_inputs(static_cast<int>(v), fv, motion12, depth12)))
         return;
     const auto& outer = eyes.outerTan;
     WarpGeometry& g = s.geometry;
@@ -445,8 +450,10 @@ void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptF
     // The focus view's own vectors (DLSS's focus slot, or vectors only's), this frame's, with its box in the output.
     games::FramegenView ff;
     const float(&ft)[4] = eyes.focusTan[v];
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> focusMotion12, focusDepth12;
     if (eyes.focus && game->framegen_view(2 + static_cast<int>(v), ff) && ff.fresh && ff.width && ff.height &&
-        ft[1] > ft[0] && ft[2] > ft[3]) {
+        ft[1] > ft[0] && ft[2] > ft[3] &&
+        (!ff.motion12 || framegen_d3d12_inputs(2 + static_cast<int>(v), ff, focusMotion12, focusDepth12))) {
         const float fw = static_cast<float>(ff.viewWidth ? ff.viewWidth : ff.width);
         const float fh = static_cast<float>(ff.viewHeight ? ff.viewHeight : ff.height);
         // Its pixels' tangents (in its own frame; its turn against the eye is small) over the output's pixels'.
@@ -490,7 +497,9 @@ bool deep_copy(const XrFrameEndInfo* info, KeptFrame& k) {
                 s.view = v;
                 s.original = views[v].subImage;
                 ID3D11Texture2D* image = nullptr;
-                if (v4d3d11_submitted_image(views[v].subImage.swapchain, &image, &s.format) && image) {
+                if ((v4d3d11_submitted_image(views[v].subImage.swapchain, &image, &s.format) ||
+                     framegen_d3d12_submitted_image(views[v].subImage.swapchain, &image, &s.format)) &&
+                    image) {
                     s.image = image;
                     warp_source(views[v], v, s);
                     k.sources.push_back(std::move(s));
@@ -510,7 +519,11 @@ bool deep_copy(const XrFrameEndInfo* info, KeptFrame& k) {
     return true;
 }
 
+// The device the warp draws on: the session's D3D11 device, or on a D3D12 session the D3D11On12 one
+// (framegen_d3d12.h; sessionGraphics.d3d11 stays null there).
 ID3D11Device* session_device() {
+    if (ID3D11Device* on12 = framegen_d3d12_device())
+        return on12;
     std::lock_guard guard(quad.mutex);
     return sessionGraphics.d3d11;
 }
@@ -1081,8 +1094,8 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
     ++w.warped;
     const_cast<KeptFrame::Source&>(s).headed = c.head[3] > 0;
     ++fg.current.eyes;
-    fg.current.genIndex = v4d3d11_out_index(target);
-    fg.current.frameIndex = v4d3d11_out_index(s.image.Get());
+    fg.current.genIndex = std::max(v4d3d11_out_index(target), framegen_d3d12_out_index(target));
+    fg.current.frameIndex = std::max(v4d3d11_out_index(s.image.Get()), framegen_d3d12_out_index(s.image.Get()));
     fg.current.focusOwn += focus ? 1 : 0;
     fg.current.uiMask += uiSrv ? 1 : 0;
     fg.current.colourCheck += histSrv ? 1 : 0;
@@ -1127,6 +1140,20 @@ void copy_kept(XrSession session) {
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
     device->GetImmediateContext(&context);
     const context_hooks::Bypass ours;  // the game adapter's context hooks don't take the layer's copies for the game's
+    const bool on12 = framegen_d3d12_active();
+    if (on12) {  // D3D12: what the slot reads, acquired for the D3D11 work (framegen_d3d12.h)
+        std::vector<ID3D11Resource*> used;
+        for (const KeptFrame::Source& s : k.sources) {
+            used.push_back(s.image.Get());
+            for (ID3D11ShaderResourceView* v : {s.motion.Get(), s.depth.Get(), s.focusMotion.Get(), s.focusDepth.Get()})
+                if (v) {
+                    Microsoft::WRL::ComPtr<ID3D11Resource> r;
+                    v->GetResource(&r);
+                    used.push_back(r.Get());  // (held by the view)
+                }
+        }
+        framegen_d3d12_slot_begin(used);
+    }
     const int64_t t0 = fg_qpc_ns();
     const int timing = gpu_timing_start(fg.gpu, device, context.Get());
     // The extrapolation: under a guard of the game's state (its draws on the game's context), its counts zeroed.
@@ -1170,7 +1197,7 @@ void copy_kept(XrSession session) {
         bool sameChain = true;
         for (const KeptFrame::Source* s : inPlace)
             sameChain &= s->original.swapchain == out;
-        if (sameChain && (target = v4d3d11_framegen_acquire(out)) != nullptr) {
+        if (sameChain && (target = on12 ? framegen_d3d12_acquire(out) : v4d3d11_framegen_acquire(out)) != nullptr) {
             for (KeptFrame::Source* s : inPlace) {
                 const XrRect2Di& r = s->original.imageRect;
                 if (!warp_draw(device, context.Get(), *s, target, s->format, r.offset.x, r.offset.y)) {
@@ -1182,6 +1209,8 @@ void copy_kept(XrSession session) {
                                                    static_cast<UINT>(r.offset.y), 0, s->image.Get(), 0, &box);
                     ++fg.warp.unwarped;
                     s->inPlace = true;  // its view keeps its rect, in the same chain
+                    if (on12)
+                        framegen_d3d12_in_place(false);
                     continue;
                 }
                 auto* proj = reinterpret_cast<XrCompositionLayerProjection*>(const_cast<XrCompositionLayerBaseHeader*>(k.layers[s->layer]));
@@ -1189,16 +1218,31 @@ void copy_kept(XrSession session) {
                 sub.imageRect = {r.offset, {s->dstW, s->dstH}};  // the same chain, its next image
                 s->inPlace = true;
                 ++fg.warp.inPlace;
+                if (on12)
+                    framegen_d3d12_in_place(true);
             }
-            v4d3d11_framegen_release(out);
+            if (on12)
+                framegen_d3d12_release(out);  // the slot's work flushed to the game's queue first
+            else
+                v4d3d11_framegen_release(out);
+        } else if (on12) {
+            framegen_d3d12_skipped(sameChain ? nullptr : "the eyes in more than one chain", inPlace.size());
+            for (KeptFrame::Source* s : inPlace)
+                s->inPlace = true;  // counted here, not again below
         }
     }
+    // D3D12: no swapchain of the layer's own (it would be a D3D11 one): a view not drawn in place is frame N's again.
+    if (on12)
+        for (const KeptFrame::Source& s : k.sources)
+            if (!s.inPlace)
+                framegen_d3d12_skipped(s.warp ? "the warp not ready (its shaders or resources)"
+                                              : "no vectors of its frame (none from the game's mod, or not fresh)");
     // Per format: the views side by side.
     std::vector<int64_t> formats;
     for (const KeptFrame::Source& s : k.sources)
         if (!s.inPlace && std::find(formats.begin(), formats.end(), s.format) == formats.end())
             formats.push_back(s.format);
-    for (const int64_t format : formats) {
+    for (const int64_t format : on12 ? std::vector<int64_t>{} : formats) {
         uint32_t w = 0, h = 0;
         std::vector<KeptFrame::Source*> group;
         for (KeptFrame::Source& s : k.sources) {
@@ -1272,6 +1316,7 @@ void copy_kept(XrSession session) {
         }
     }
     gpu_timing_end(fg.gpu, context.Get(), timing);
+    framegen_d3d12_slot_end();  // D3D12: anything still acquired released, the rest of the slot flushed
     fg.copyNs += fg_qpc_ns() - t0;
     ++fg.copySlots;
 }
@@ -1520,6 +1565,7 @@ void log_stats() {
     fg.copied = fg.copyFallbacks = 0;
     fg.gpu.sumMs = 0;
     fg.gpu.count = 0;
+    framegen_d3d12_log_stats();
 }
 
 // Holds the calling thread until fg_qpc_ns() reads `untilNs`: a high-resolution timer for all but the last
@@ -1573,6 +1619,7 @@ void frame_gpu_mark(bool begin) {
         gpu_timing_end(g, context.Get(), g.open);
         g.open = -1;
     }
+    framegen_d3d12_flush();  // D3D12: the timestamp onto the game's queue now, where it marks the frame
 }
 
 constexpr int kMissesLogged = 20;
@@ -1596,6 +1643,15 @@ void log_miss(const FramegenPacer::Waited& w) {
          "it; the last real frame's GPU %.2f ms",
          fg.missesLogged, kMissesLogged, w.periodsAhead, w.early ? "early, on the worker" : "inline",
          ms(w.startAfterGameNs), ms(w.blockedNs), wake, ms(w.throttledNs), fg.frameGpu.lastMs);
+}
+
+// Which threads the game waits and ends its frames on, once both are known (frame generation needs them the same).
+void log_threads_once(DWORD endThread, bool other) {
+    if (fg.threadsLogged || !endThread)
+        return;
+    fg.threadsLogged = true;
+    logf("framegen: the game's xrWaitFrame on thread %lu, its xrEndFrame on thread %lu (%s)", GetCurrentThreadId(), endThread,
+         other ? "another thread: frame generation stays off" : "the same thread");
 }
 
 // Every kept frame forgotten. Under fg.mutex.
@@ -1821,6 +1877,7 @@ bool framegen_wait(XrSession session, const XrFrameWaitInfo* info, XrFrameState*
     g.cpuSettings = experiment.cpuSettings;
     g.vectors = game && game->framegen_caps().vectors;
     g.composited = experiment.views4 && experiment.views4ComposeD3D11 && game->qvfr_separate_views();
+    g.composedD3D12 = !g.composited && framegen_d3d12_composited();
     g.nativeQuad = nativeQuad.active;
     g.turbo = experiment.turbo.load(std::memory_order_relaxed);
     g.frameGeneration = frame_generation_set();
@@ -1832,6 +1889,9 @@ bool framegen_wait(XrSession session, const XrFrameWaitInfo* info, XrFrameState*
     std::lock_guard guard(fg.mutex);
     g.failed = fg.pacer.gave_up();
     const FramegenBlock b = framegen_block(g);
+    log_threads_once(endThread, g.otherThread);
+    if (b != fg.shown && b == FramegenBlock::None && g.composedD3D12)
+        log_line(framegen_d3d12_log_line());
     if (b != fg.shown) {
         log_line(framegen_log_line(b));
         fg.shown = b;
@@ -1915,11 +1975,13 @@ void framegen_session_destroyed() {
     fg.gpu = GpuTiming{};
     fg.frameGpu = GpuTiming{};
     fg.warp = WarpPass{};
+    framegen_d3d12_session_destroyed();  // its wrappers and device (fg.warp's views of them gone above)
     fg.missesLogged = 0;
     fg.endThread = 0;
     fg.realTime = fg.previousRealTime = 0;
     fg.armed = false;
     fg.loggedFirst = false;
+    fg.threadsLogged = false;
 }
 
 namespace {
@@ -1941,7 +2003,14 @@ void drop_matching(Match match) {
 }  // namespace
 
 void framegen_swapchain_destroyed(XrSwapchain chain) {
-    drop_matching([chain](const KeptFrame& k) { return std::find(k.chains.begin(), k.chains.end(), chain) != k.chains.end(); });
+    // ACE's eye chain takes the layer's D3D12 output chain with it (session.cpp): a kept frame showing that goes too.
+    const XrSwapchain output = framegen_d3d12_output_of(chain);
+    drop_matching([chain, output](const KeptFrame& k) {
+        return std::find(k.chains.begin(), k.chains.end(), chain) != k.chains.end() ||
+               (output && std::find(k.chains.begin(), k.chains.end(), output) != k.chains.end());
+    });
+    std::lock_guard guard(fg.mutex);
+    framegen_d3d12_chain_destroyed(output ? output : chain);
 }
 
 void framegen_space_destroyed(XrSpace space) {

@@ -540,6 +540,19 @@ struct Quad {
     int captures = 0;
     ULONGLONG lastCapture = 0;
     bool failureLogged = false;
+    // Frame generation on this D3D12 composition (layer/framegen_d3d12.cpp): each output image's eyes as replay_compose
+    // composed them (by its index), the image it last composed, and the one this frame submitted with its frame
+    // (endFrames).
+    struct FgEyes {
+        float outerTan[2][4] = {};
+        float focusTan[2][4] = {};
+        float rotation[2][9] = {};
+        float feather = 0;
+        bool focus = false;
+    };
+    std::vector<FgEyes> fgEyes;
+    uint32_t fgLast = UINT32_MAX, fgSubmitted = UINT32_MAX;
+    uint64_t fgSubmittedFrame = 0;
 };
 
 // views4 composition for a D3D11 game (experiment.views4ComposeD3D11; ACC): its eye swapchains each hold its whole

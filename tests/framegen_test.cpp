@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "layer/framegen.h"
+#include "layer/framegen_d3d12.h"
 #include "layer/framegen_warp.h"
 #include "engine/dlss_views_shaders.h"
 
@@ -224,6 +225,25 @@ int SIM_QVFR_TEST_MAIN() {
               "the no-vectors log line");
         g.vectors = true;
         check(framegen_block(g) == FramegenBlock::None, "armed once the game's mod delivers vectors");
+    }
+    {  // ACE's D3D12 composition (replay compose, the D3D11On12 backend ready): composed by the layer too, its own fact.
+        FramegenGuards g;
+        g.wanted = g.cpuSettings = g.vectors = true;
+        check(framegen_block(g) == FramegenBlock::NotComposited, "neither composition: off");
+        g.composedD3D12 = true;
+        check(framegen_block(g) == FramegenBlock::None, "the D3D12 composition alone arms it");
+        g.otherThread = true;
+        check(framegen_block(g) == FramegenBlock::OtherThread, "the D3D12 composition keeps the guards after it");
+        g.otherThread = false;
+        g.vectors = false;
+        check(framegen_block(g) == FramegenBlock::NoVectors, "the D3D12 composition: still no vectors, still off");
+        check(std::string(framegen_d3d12_log_line()).rfind("framegen: on", 0) == 0, "the D3D12 case's own log line");
+        // Without a D3D12 session (no device bound: a test, a D3D11 game) the backend isn't there, whatever replay compose.
+        experiment.replayCompose = true;
+        check(!framegen_d3d12_composited() && !framegen_d3d12_active() && framegen_d3d12_device() == nullptr,
+              "no D3D12 session: no D3D11On12 backend, not composed");
+        experiment.replayCompose = false;
+        check(!framegen_d3d12_composited(), "replay compose off: not composed on D3D12");
     }
     {  // A game at 1.3 periods a frame: every other slot the game's, the ones between generated.
         Run run;

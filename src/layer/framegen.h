@@ -50,7 +50,8 @@ enum class FramegenBlock {
     Off,              // [experiment] framegen=0
     BaselineRun,      // a baseline or log-only run: the game's frame pacing left as it is
     NoVectors,        // the game's mod delivers no motion vectors (adapter.h framegen_caps)
-    NotComposited,    // not QVFR on the layer-composited path (views4, D3D11 composition, separate views)
+    NotComposited,    // not QVFR on the layer-composited path (views4, D3D11 composition, separate views; or ACE's D3D12
+                      // replay compose with the D3D11On12 backend: composedD3D12)
     NativeQuad,       // native quad views: the runtime composes the four views itself
     Turbo,            // [cpu] turbo: its own wait on a worker and this pacing can't share the frame loop
     FrameGeneration,  // Cheeky's frame generation (fg=1)
@@ -66,6 +67,9 @@ struct FramegenGuards {
     bool cpuSettings = false;
     bool vectors = false;  // the game's mod delivers motion vectors (adapter.h FramegenCaps::vectors)
     bool composited = false;
+    // ACE's D3D12 composition (replay compose on a D3D12 session) with the D3D11On12 backend ready
+    // (layer/framegen_d3d12.h): composed by the layer too, on the other API.
+    bool composedD3D12 = false;
     bool nativeQuad = false;
     bool turbo = false;
     bool frameGeneration = false;
@@ -83,7 +87,7 @@ inline FramegenBlock framegen_block(const FramegenGuards& g) {
         return FramegenBlock::BaselineRun;
     if (!g.vectors)
         return FramegenBlock::NoVectors;
-    if (!g.composited)
+    if (!g.composited && !g.composedD3D12)
         return FramegenBlock::NotComposited;
     if (g.nativeQuad)
         return FramegenBlock::NativeQuad;
