@@ -499,6 +499,9 @@ struct OutputDensity {
     double cap = 1;         // output_density_cap: the runtime's largest image and [quad] output_density_max
     double vramCap = 0;     // the scale the video memory left allows (output_vram_scale), 0 none: a lower cap
     uint32_t eyeW = 0, eyeH = 0;  // the chain's eye, pixels
+    // Each eye a slice of its own (the chain two slices of eyeW x eyeH) instead of side by side: two native eyes don't
+    // fit across the runtime's largest image (Varjo; output_eyes_in_slices). The D3D11 chain only.
+    bool slices = false;
     double logged = 0;      // the scale last logged
 };
 
