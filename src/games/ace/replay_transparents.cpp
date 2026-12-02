@@ -188,6 +188,43 @@ void focus_blur_record(List* gameList) {
         if (focus.blur && !focus.blurBroken)
             r = acquire_replay();
     }
+    // Without MSAA: the particles' depth fade (frameData's depthBindlessIndex) gets a copy of our opaque focus depth,
+    // made here, after the opaque scene and before the transparents (the twin itself stays bound for writing).
+    ID3D12Resource* fadeFrom = nullptr;
+    if (r && !focus.resolvedColour && !focus.fadeBroken && focus.depthForTiles &&
+        focus.depthForTiles->GetDesc().SampleDesc.Count == 1) {
+        fadeFrom = focus.depthForTiles;
+        if (focus.fadeSource != fadeFrom) {
+            retire(focus.fadeDepth.Get());
+            focus.fadeDepth.Reset();
+            focus.fadeReady = false;
+            D3D12_RESOURCE_DESC d = fadeFrom->GetDesc();
+            d.Flags = D3D12_RESOURCE_FLAG_NONE;
+            d.Format = DXGI_FORMAT_R32_TYPELESS;
+            D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+            if (fadeFrom->GetDesc().Format != DXGI_FORMAT_R32_TYPELESS ||
+                FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                                                       nullptr, IID_PPV_ARGS(&focus.fadeDepth)))) {
+                logf("replay focus: depth fade: no copy of our focus depth (its format %d): the particles keep ACE's eye depth",
+                     static_cast<int>(fadeFrom->GetDesc().Format));
+                focus.fadeBroken = true;
+                fadeFrom = nullptr;
+            } else {
+                D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+                v.Format = DXGI_FORMAT_R32_FLOAT;
+                v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                v.Texture2D.MipLevels = 1;
+                inReplay = true;
+                srvViewOriginal(device.Get(), focus.fadeDepth.Get(), &v, game_cpu(focus.slotFirst + kFadeDepthSlot));
+                inReplay = false;
+                focus.fadeSource = fadeFrom;
+                logf("replay focus: depth fade: our copy of the opaque focus depth %llux%u at bindless %u (no MSAA: the twin "
+                     "itself stays bound for writing), made after the opaque scene each frame",
+                     static_cast<unsigned long long>(d.Width), d.Height, focus.slotFirst + kFadeDepthSlot - focus.baseIndex);
+            }
+        }
+    }
     ReleaseSRWLockExclusive(&focus.lock);
     if (!r)
         return;
@@ -237,11 +274,20 @@ void focus_blur_record(List* gameList) {
         l->Dispatch((p[3] + 7) / 8, (p[4] + 7) / 8, 1);
     }
     barrier(l, focus.blur.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+    if (fadeFrom) {  // the depth fade's copy (the twin rests as a depth target)
+        barrier(l, fadeFrom, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        barrier(l, focus.fadeDepth.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        l->CopyResource(focus.fadeDepth.Get(), fadeFrom);
+        barrier(l, focus.fadeDepth.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+        barrier(l, fadeFrom, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    }
     l->Close();
     inReplay = false;
     AcquireSRWLockExclusive(&focus.lock);
     add_pending(gameList, r);
     focus.blurReady = true;
+    if (fadeFrom && focus.fadeSource == fadeFrom)
+        focus.fadeReady = true;
     ReleaseSRWLockExclusive(&focus.lock);
     focus.blurReplays.fetch_add(1, std::memory_order_relaxed);
 }
