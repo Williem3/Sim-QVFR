@@ -25,7 +25,7 @@
 #include "engine/context_hooks.h"
 #include "probe/d3d11_capture.h"
 #include "engine/d3d11_state.h"
-#include "engine/dlss_views.h"
+#include "engine/framegen_wanted.h"
 #include "games/adapter.h"
 #include "log.h"
 #include "xr.h"
@@ -349,7 +349,6 @@ struct Framegen {
     bool loggedFirst = false;
 } fg;
 
-bool lmu_game() { return game && game->info() && std::strcmp(game->info()->id, "lmu") == 0; }
 
 size_t layer_size(XrStructureType type) {
     switch (type) {
@@ -399,8 +398,8 @@ void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptF
     if (warpSettings.mode != FramegenMode::Extrapolate || v > 1)
         return;
     ComposedEyes eyes;
-    simqvfr::FramegenVectors fv;
-    if (!v4d3d11_composed_eyes(view.subImage.swapchain, eyes) || !simqvfr::dlss_framegen_vectors(static_cast<int>(v), fv) ||
+    games::FramegenView fv;  // the game's mod's (adapter.h framegen_view)
+    if (!game || !v4d3d11_composed_eyes(view.subImage.swapchain, eyes) || !game->framegen_view(static_cast<int>(v), fv) ||
         !fv.fresh || !fv.width || !fv.height)
         return;
     const auto& outer = eyes.outerTan;
@@ -444,9 +443,9 @@ void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptF
     }
     s.warp = true;
     // The focus view's own vectors (DLSS's focus slot, or vectors only's), this frame's, with its box in the output.
-    simqvfr::FramegenVectors ff;
+    games::FramegenView ff;
     const float(&ft)[4] = eyes.focusTan[v];
-    if (eyes.focus && simqvfr::dlss_framegen_vectors(2 + static_cast<int>(v), ff) && ff.fresh && ff.width && ff.height &&
+    if (eyes.focus && game->framegen_view(2 + static_cast<int>(v), ff) && ff.fresh && ff.width && ff.height &&
         ft[1] > ft[0] && ft[2] > ft[3]) {
         const float fw = static_cast<float>(ff.viewWidth ? ff.viewWidth : ff.width);
         const float fh = static_cast<float>(ff.viewHeight ? ff.viewHeight : ff.height);
@@ -1820,7 +1819,7 @@ bool framegen_wait(XrSession session, const XrFrameWaitInfo* info, XrFrameState*
     FramegenGuards g;
     g.wanted = true;
     g.cpuSettings = experiment.cpuSettings;
-    g.lmu = lmu_game();
+    g.vectors = game && game->framegen_caps().vectors;
     g.composited = experiment.views4 && experiment.views4ComposeD3D11 && game->qvfr_separate_views();
     g.nativeQuad = nativeQuad.active;
     g.turbo = experiment.turbo.load(std::memory_order_relaxed);
@@ -1951,9 +1950,7 @@ void framegen_space_destroyed(XrSpace space) {
 
 void framegen_configure(const wchar_t* ini) {
     FramegenWarpSettings w;
-    wchar_t mode[32] = {};
-    GetPrivateProfileStringW(L"experiment", L"framegen_mode", L"extrapolate", mode, 32, ini);
-    w.mode = _wcsicmp(mode, L"copy") == 0 ? FramegenMode::Copy : FramegenMode::Extrapolate;
+    w.mode = framegen_mode_copy(ini) ? FramegenMode::Copy : FramegenMode::Extrapolate;
     w.motionLimitPercent =
         std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_motion_limit", 10, ini)), 1, 50);
     w.suppression = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_suppression", 90, ini)), 0, 100);

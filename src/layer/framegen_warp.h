@@ -5,8 +5,8 @@
 // - The motion map, in the composed output's pixels, made from the OUTER (periphery) view's vectors through the
 //   compositor's own mapping: an output pixel's tangents in its eye's frame (the projection view's FOV it is submitted
 //   with), then where those tangents fall in the outer view (its tangents, EyeComposition::outerTan). The focus area
-//   takes the outer view's vectors under it too, so its edge is never motion. The outer view's vectors (engine/
-//   dlss_views.h dlss_framegen_vectors) are in its render pixels (x right, y down) towards the frame before, with the
+//   takes the outer view's vectors under it too, so its edge is never motion. The outer view's vectors (the game's mod's:
+//   games/adapter.h framegen_view) are in its render pixels (x right, y down) towards the frame before, with the
 //   head's own motion taken out (the runtime's reprojection of the generated frame turns it with the head).
 // - Half a game frame on: a pixel at p in frame N stands at p + f(p) at N + 1/2, f = -fraction x v (fraction 0.5: the
 //   vectors are N-1 -> N, the generated frame sits between N and N+1), each axis scaled from the outer view's pixels to

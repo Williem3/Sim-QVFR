@@ -11,6 +11,7 @@
 #include "../multi_view.h"
 #include "../../engine/dlss_math.h"
 #include "../../engine/dlss_views.h"
+#include "../../engine/framegen_wanted.h"
 #include "../../engine/nr_views.h"
 #include "../../quad/qvfr_settings.h"
 #include "dlss_flow_key.h"
@@ -95,8 +96,10 @@ public:
             {
                 const simqvfr::DlssSettings player = s.ini ? simqvfr::read_dlss_settings(s.ini) : simqvfr::DlssSettings{};
                 // With NVIDIA's optical flow taking the cars' motion (dlss_flow_key.h), no tracking for DLSS.
-                // DLSS on, or frame generation's vectors with DLSS off (dlss_flow_key.h framegen_wants_vectors).
-                framegenVectors_ = framegen_wants_vectors(s.ini);
+                // DLSS on, or frame generation's vectors with DLSS off (engine/framegen_wanted.h): with DLSS off too,
+                // so the other cars' motion (the player's [dlss] car_vectors) goes into them as it would into DLSS's.
+                // Without it every car is warped as if it stood still beside the track (the framegen5 run's doubled cars).
+                framegenVectors_ = simqvfr::framegen_wanted(s.ini);
                 const bool playerCars =
                     (player.on || framegenVectors_) && player.carVectors && !dlss_flow_replaces_cars(s.ini);
                 run.framegenCars = framegenVectors_ && playerCars;
@@ -276,7 +279,7 @@ public:
             // default): the eyes' vectors without the head's motion, made at each eye pass, with DLSS or (DLSS off) for
             // them alone. framegen_mode=copy: the plain copy, no vectors.
             {
-                dlss.framegenVectors = framegen_wants_vectors(s.ini) && run.trackerDrives;
+                dlss.framegenVectors = simqvfr::framegen_wanted(s.ini) && run.trackerDrives;
                 // framegen_vectors_half=1: the vectors-only textures at half size (DlssRun::framegenHalf); 0: full size.
                 dlss.framegenHalf = key(L"framegen_vectors_half", 0) != 0;
             }
@@ -432,6 +435,34 @@ public:
         return qvfr_ ? qvfr_frame_atlas(eyes, uv) : nullptr;
     }
     ID3D11Texture2D* qvfr_ui_mask() override { return qvfr_ ? qvfr_frame_ui_mask() : nullptr; }
+    // Frame generation: LMU's mod delivers the eyes' and focus views' vectors and depth (engine/dlss_views.h, made at
+    // each eye pass while frame generation's extrapolation asks for them) and its UI mask with them. Reported whatever
+    // the mode, as the core's "LMU only" guard was: framegen_mode=copy runs here as before (framegen_view then has
+    // nothing, and every slot is the plain copy).
+    simqvfr::games::FramegenCaps framegen_caps() const override {
+        simqvfr::games::FramegenCaps caps;
+        caps.vectors = caps.depth = caps.focusVectors = true;
+        caps.uiMask = framegenVectors_;
+        return caps;
+    }
+    bool framegen_view(int view, simqvfr::games::FramegenView& out) override {
+        simqvfr::FramegenVectors fv;
+        if (!simqvfr::dlss_framegen_vectors(view, fv))
+            return false;
+        out.motion = fv.motion;
+        out.depth = fv.depth;
+        out.width = fv.width;
+        out.height = fv.height;
+        out.viewWidth = fv.viewWidth;
+        out.viewHeight = fv.viewHeight;
+        out.depthTerms[0] = fv.depthTerms[0];
+        out.depthTerms[1] = fv.depthTerms[1];
+        out.fresh = fv.fresh;
+        out.headRemoved = fv.headRemoved;
+        out.jitter[0] = fv.jitter[0];
+        out.jitter[1] = fv.jitter[1];
+        return true;
+    }
     void qvfr_frame_end() override {
         if (!qvfr_)
             return;

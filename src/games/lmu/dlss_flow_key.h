@@ -29,10 +29,4 @@ inline bool dlss_flow_replaces_cars(const wchar_t* ini) {
     return simqvfr::flow::built_in() && simqvfr::dlss_flow_takes_cars(ini);
 }
 
-// Frame generation's extrapolation asks for the eyes' vectors ([experiment] framegen=1 with framegen_mode=extrapolate,
-// layer/framegen.h): with DLSS off too, so the other cars' motion (the player's [dlss] car_vectors) goes into them as
-// it would into DLSS's. Without it every car is warped as if it stood still beside the track (the framegen5 run's
-// doubled cars).
-inline bool framegen_wants_vectors(const wchar_t* ini) { return simqvfr::framegen_draws_vectors(ini); }
-
 }  // namespace lmu

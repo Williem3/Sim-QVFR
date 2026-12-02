@@ -187,8 +187,8 @@ int SIM_QVFR_TEST_MAIN() {
         g.wanted = true;
         check(framegen_block(g) == FramegenBlock::BaselineRun, "off in a baseline run");
         g.cpuSettings = true;
-        check(framegen_block(g) == FramegenBlock::NotLmu, "off in a game other than LMU");
-        g.lmu = true;
+        check(framegen_block(g) == FramegenBlock::NoVectors, "off in a game whose mod delivers no vectors");
+        g.vectors = true;
         check(framegen_block(g) == FramegenBlock::NotComposited, "off without the layer's composition");
         g.composited = true;
         g.nativeQuad = g.turbo = g.frameGeneration = g.vectorXr = g.chained = g.otherThread = g.failed = true;
@@ -214,6 +214,16 @@ int SIM_QVFR_TEST_MAIN() {
         check(std::string(framegen_log_line(FramegenBlock::Turbo)) == "framegen: off (turbo mode is on)" &&
                   std::string(framegen_log_line(FramegenBlock::None)).rfind("framegen: on", 0) == 0,
               "the log lines");
+    }
+    {  // The game's mod's vectors (adapter.h framegen_caps): every other guard passing, they alone decide.
+        FramegenGuards g;
+        g.wanted = g.cpuSettings = g.composited = true;
+        check(framegen_block(g) == FramegenBlock::NoVectors, "off when the game's mod delivers no vectors");
+        check(std::string(framegen_log_line(FramegenBlock::NoVectors)) ==
+                  "framegen: off (this game's mod delivers no motion vectors yet)",
+              "the no-vectors log line");
+        g.vectors = true;
+        check(framegen_block(g) == FramegenBlock::None, "armed once the game's mod delivers vectors");
     }
     {  // A game at 1.3 periods a frame: every other slot the game's, the ones between generated.
         Run run;
