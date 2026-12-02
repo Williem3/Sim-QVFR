@@ -6,18 +6,27 @@
 //     else of those files is ever read into the log (names, paths, server passwords stay out).
 //   - `acc settings: changed KEY OLD to NEW (frame N)`: the files' times looked at about once a second from the frame's
 //     end (a file is read only when its time changed), one line per changed key.
-//   - The pipeline ledger (`acc pipeline: frame N ...`, `acc pipeline: was, now ...`): one line of every chain step's
-//     facts per frame, logged when its signature (counts as 0 / 1-3 / 4+, the rest exact) changed and held 30 frames.
+//   - The pipeline ledger (WindowLedger): `acc pipeline: frame N ...` at the first frame with a base pass, then a tick
+//     line every 5 s whatever happened (counts as median and range, exact fields by majority or a/b when flapping), a
+//     `was, now` line when a window's value differs from the previous window's, `flapping` lines; with them per window
+//     the recognisers' refusals (`acc pipeline: refusals ...`, every candidate at the eye pair's or output's size) and the
+//     tone passes claimed per eye (`acc pipeline: tone claims ...`, double claims).
 //   - Near misses (`acc pipeline: unclaimed pass ...`): a candidate pass that failed one test of a recogniser
-//     (pass_classify.h), at most 3 lines per (recogniser, test, value got) between two logged ledger changes.
-//   - Skips (`acc pipeline: skipped ...`) when their buckets change and hold; captures (`acc pipeline: capture frame N`,
-//     logs\captures\acc-passes-N.txt) 60 frames after a logged ledger change, after each flip of the fixes' A/B and
-//     at Ctrl+Alt+K (`acc mark: ...`, optional: nothing depends on it), at most one per 5 seconds (CaptureLimit).
+//     (pass_classify.h), at most 3 lines per (recogniser, test, value got) per epoch (a ledger change or a step).
+//   - The self-check (`acc pipeline: self-check OK/FAILED ...`, a 5 s headset card) 60 s after the first base pass.
+//   - Captures (`acc pipeline: capture frame N`, logs\captures\acc-passes-N.txt): at the first tick with a base pass,
+//     after each `was, now`, each flip of the fixes' A/B, each guided step in each A/B state, and at Ctrl+Alt+K
+//     (`acc mark: ...`, optional), at most one per 5 seconds (CaptureLimit).
 //   - The fixes' A/B ([experiment] acc_settings_ab_seconds N, AutoAb): the settings resilience fixes flipped together
 //     every N seconds, hands-free (`acc pipeline: fixes ON (frame N)` / `fixes OFF`, a headset notice, fixes= in the
 //     ledger).
-// The parts here are plain (no device): the files, the ledger's signature and hold, the near-miss limit, the capture
-// schedule and the record file. api_focus.cpp gathers the facts (api_focus_trace.inl).
+//   - The guided step script ([experiment] acc_settings_steps=1, StepScript; games\acc\acc-settings-steps.txt): ACC
+//     writes its settings file only when it exits, so the headset tells the user which setting to change and the log
+//     records the step (`acc step: k/N begin ...`, `restore`, `done`; step=k on the trace's lines); each step's active
+//     time is split, the fixes ON then OFF.
+// The parts here are plain (no device): the files, the ledger's windows, the refusal and tone-claim tallies, the
+// near-miss limit, the capture schedule, the step script and the record file. api_focus.cpp gathers the facts
+// (api_focus_trace.inl).
 #pragma once
 
 #include <cstdint>
@@ -76,7 +85,7 @@ private:
 };
 
 // ---- The pipeline ledger ------------------------------------------------------------------------------------------
-// One field of a frame's ledger: its value as logged, and whether its signature takes the value bucketed (a count).
+// One field of a frame's ledger: its value as logged, and whether it is a count (a window gives its median and range).
 struct Field {
     std::string name, value;
     bool count = false;
@@ -85,36 +94,103 @@ std::string bucket(uint64_t n);  // "0", "1-3", "4+"
 Field count_field(const char* name, uint64_t n);
 Field exact_field(const char* name, const std::string& value);
 
-class Ledger {
+// The step tag of the guided step script (StepScript): " step=K" appended to every ledger, tick, capture, near-miss and
+// refusal line while the script is configured ("" when it is not).
+void set_step_tag(const std::string& tag);  // "step=3", or "" (none)
+std::string tagged(const std::string& line);
+
+// The ledger by windows of kWindowMs (2026-12-02 phase 3: a ledger that waits for N identical frames can stay silent;
+// this one cannot):
+//   - `acc pipeline: frame N ...`: the first frame with a base pass, every field as it was.
+//   - `acc pipeline: tick frames A-B (n frames, S s) ...`: every kWindowMs of frames, whatever happened: each count field
+//     as its median and range over the window (`eyeDraws=87(70-104)`), each exact field as its majority value, or
+//     `a/b` when it alternates inside the window (flapping).
+//   - `acc pipeline: flapping FIELD a/b xN (a F1 frames, b F2 frames of n)`: an exact field that alternated N times.
+//   - `acc pipeline: was, now: ...`: the fields whose windowed value differs from the previous window's (a count: its
+//     bucket, or its median by more than 20% and 2).
+class WindowLedger {
 public:
-    static constexpr int kHold = 30;
-    // This frame's fields. Logs the full line and the changed fields once a new signature has held kHold frames; true
-    // then (the caller arms a capture).
-    bool frame(uint64_t frameNo, const std::vector<Field>& fields);
-    int epoch() const { return epoch_; }
-    const std::vector<Field>& logged() const { return logged_; }
+    static constexpr double kWindowMs = 5000;
+    struct Result {
+        bool first = false;    // the first frame with a base pass: its line logged
+        bool tick = false;     // a window closed: its tick line logged
+        bool changed = false;  // ... and its was, now line (a field's windowed value changed)
+        bool baseInWindow = false;  // the closed window had a frame with a base pass
+    };
+    Result frame(uint64_t frameNo, double nowMs, bool hasBase, const std::vector<Field>& fields);
+    unsigned lines() const { return lines_; }  // ledger lines logged (first, ticks, was-now, flapping)
+    int changes() const { return changes_; }
+    unsigned ticks() const { return ticks_; }
     const std::vector<Field>& latest() const { return latest_; }
-    uint64_t logged_frame() const { return loggedFrame_; }
+    const std::vector<Field>& windowed() const { return windowed_; }  // the last closed window's values
 
 private:
-    static std::string signature(const std::vector<Field>& f);
-    std::vector<Field> logged_, latest_, candidate_;
-    std::string loggedSig_, candidateSig_;
-    uint64_t candidateSince_ = 0, loggedFrame_ = 0;
-    int held_ = 0, epoch_ = 0;
+    struct Column {
+        std::string name;
+        bool count = false;
+        std::vector<std::string> values;
+    };
+    std::vector<Column> columns_;
+    std::vector<Field> latest_, windowed_;
+    double windowStartMs_ = 0;
+    uint64_t windowFirst_ = 0;
+    bool started_ = false, firstLogged_ = false, baseInWindow_ = false;
+    unsigned lines_ = 0, ticks_ = 0;
+    int changes_ = 0;
 };
+// A window's value of one field (WindowLedger): counts "median(min-max)" (or "n" when all alike); exact fields their
+// majority, or "a/b" (the two most frequent, the majority first) when they alternated; `flap` gets the flapping line's
+// words then ("tone 1,1/1,0 x449 (1,1 225 frames, 1,0 225 frames of 450)").
+std::string window_value(const std::string& name, bool count, const std::vector<std::string>& values, std::string* flap);
+// Whether two windowed values differ (a count's median by bucket, or by more than 20% and 2; anything else exactly).
+bool window_differs(bool count, const std::string& before, const std::string& after);
 std::string ledger_line(uint64_t frameNo, uint64_t since, const std::vector<Field>& f);
 std::string ledger_diff_line(const std::vector<Field>& before, const std::vector<Field>& after);
 
-// The skip counters' summary: logged when their buckets change and hold kHold frames.
-class Skips {
+// Every recogniser's verdicts over a window, for candidates at the eye pair's or the output's size: claims, and the
+// refusals by their first failed test (all of them, not only one-test near misses). One line per recogniser:
+// "acc pipeline: refusals toneLike: claimed x900; 8-bit or 10-bit final format x120, 3D colour table x40".
+class Refusals {
 public:
-    bool frame(uint64_t frameNo, uint64_t noView, uint64_t noTwin, uint64_t otherDepth, uint64_t eyeSkipped);
+    void add(const std::string& recogniser, bool claimed, const char* firstFailedTest);
+    std::vector<std::string> lines() const;
+    void clear() { by_.clear(); }
+    bool empty() const { return by_.empty(); }
 
 private:
-    std::string logged_ = "0 0 0 0", candidate_;
-    int held_ = 0;
+    struct Tally {
+        uint64_t claimed = 0;
+        std::map<std::string, uint64_t> refused;
+    };
+    std::map<std::string, Tally> by_;
 };
+
+// The tone passes claimed per eye and frame (a second claim of one eye in a frame is a double claim: tone_like taking
+// a wrong pass), each claim's viewport, target and whether its DrawRectangle rule matched. One line per site and window:
+// "acc pipeline: tone claims output: eye0 450 in 450 frames, eye1 450 in 450 frames, double claims 0; vp 0,0 2080x836
+// target 2080x836 R10G10B10A2_UNORM(24) eye1 rect no x450, ...".
+class ToneClaims {
+public:
+    void claim(const std::string& site, int eye, const std::string& desc, int rectMatched);  // rect: 1, 0, -1 (not asked)
+    void frame_end();
+    std::vector<std::string> lines() const;
+    void clear();
+    bool empty() const { return sites_.empty(); }
+    uint64_t double_claims() const;
+
+private:
+    struct Site {
+        uint64_t claims[2] = {}, frames[2] = {}, doubles = 0;
+        unsigned thisFrame[2] = {};
+        std::map<std::string, uint64_t> descs;
+    };
+    std::map<std::string, Site> sites_;
+};
+
+// The trace's self-check, kAfterMs after the first frame with a base pass: OK when the ledger logged, a capture was
+// written and the recognisers were asked; else FAILED and why. `notice` gets the headset card's text.
+constexpr double kSelfCheckAfterMs = 60000;
+std::string self_check_line(unsigned ledgerLines, unsigned captures, uint64_t checks, std::string* notice);
 
 // Near misses: at most kPerKey lines per (recogniser, test, value got) in a ledger epoch.
 class NearMisses {
@@ -185,6 +261,61 @@ std::string ab_line(bool on, uint64_t frameNo, unsigned seconds, unsigned flip);
 // The headset notice's lines for changed settings: "key = value" each (the file's prefix kept), at most four, then
 // "+N more"; joined by '\n' (games/game_notice.h).
 std::string settings_notice_lines(const std::vector<Change>& changes);
+
+// ---- The guided step script ([experiment] acc_settings_steps) -----------------------------------------------------
+// One step: how long it lasts, its title (the log's), the instruction (the headset's card), and whether it has
+// anything to put back (a step that changes nothing has not: "norestore").
+struct Step {
+    unsigned seconds = 60;
+    std::string title, instruction;
+    bool restore = true;
+};
+// The steps file: one step per line, "seconds | title | instruction [| norestore]"; blank lines and '#' comments
+// skipped; a bad line named in `errors` and left out.
+std::vector<Step> parse_steps(const std::string& text, std::string* errors = nullptr);
+
+// The script's clock (by the frames' ends): it starts kStartAfterMs after on_track() (the first frame with more than
+// 100 base-pass draws). Step k: its card (kCardMs) and `begin` at T; its active time A = seconds - kRestoreLeadMs
+// (half of it for a step of 10 s or less) split in two, the fixes ON then OFF (`half` at T + A/2); a capture in each
+// state kCaptureLeadMs before the half and before the end of A; `restore` at T + A (the card "Put it back", the fixes
+// ON again); the next step at T + seconds. `done` after the last.
+class StepScript {
+public:
+    static constexpr double kStartAfterMs = 20000, kRestoreLeadMs = 10000, kCardMs = 8000, kCaptureLeadMs = 5000;
+    static constexpr uint64_t kOnTrackBaseDraws = 100;
+    enum class Kind { kBegin, kCaptureOn, kHalf, kCaptureOff, kRestore, kDone };
+    struct Event {
+        Kind kind;
+        int step;  // 1-based (kDone: the count)
+    };
+    void load(std::vector<Step> steps);
+    int count() const { return static_cast<int>(steps_.size()); }
+    const Step& at(int k) const { return steps_[static_cast<size_t>(k - 1)]; }
+    void on_track(double nowMs);         // the first call arms the start
+    std::vector<Event> tick(double nowMs);  // the events due by now, in order
+    bool armed() const { return armed_; }
+    bool running() const { return started_ && !done_; }
+    bool done() const { return done_; }
+    int step() const { return step_; }   // 0 before the first, the current one, count() when done
+    bool fixes_on() const { return fixesOn_; }
+    std::string tag() const;             // "step=0", "step=3", "step=done"
+    double start_ms() const { return startMs_; }
+
+private:
+    struct Timed {
+        double ms;
+        Event e;
+    };
+    std::vector<Step> steps_;
+    std::vector<Timed> plan_;
+    size_t next_ = 0;
+    double startMs_ = 0;
+    bool armed_ = false, started_ = false, done_ = false, fixesOn_ = true;
+    int step_ = 0;
+};
+std::string step_begin_line(int k, int n, const std::string& title, uint64_t frame);  // "acc step: 3/34 begin TITLE (frame F)"
+std::string step_restore_line(int k, int n, uint64_t frame);       // "acc step: 3/34 restore (frame F)"
+std::string step_done_line(int n, uint64_t frame);
 
 // A capture's record file: the header (the settings, the ledger, the context) and the pass lines (pass_classify.h).
 std::string record_header(uint64_t frameNo, const Settings& s, const std::vector<Field>& ledger,

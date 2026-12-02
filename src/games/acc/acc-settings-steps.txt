@@ -1,0 +1,46 @@
+# ACC's guided settings steps ([experiment] acc_settings_steps=1 with acc_settings_trace=1; games/acc/settings_trace.h).
+# Shipped in a test package as games\acc\acc-settings-steps.txt: edit it there, no rebuild needed.
+#
+# One step per line:  seconds | title | instruction [| norestore]
+#   seconds      how long the step lasts (the last 10 s are for putting the setting back)
+#   title        what the log calls it (acc step: k/N begin TITLE)
+#   instruction  what the headset's card says (Step k/N: INSTRUCTION, 8 s)
+#   norestore    the step changes nothing: no "Put it back" card
+# Step 1 starts 20 s after the car is on track. Each step: its card, the setting changed in ACC's menu, the fixes ON
+# for the first half of its time and OFF for the second, then "Put it back: TITLE" 10 s before its end.
+# Start every step from the settings you drive with (Epic, DLSS on): each one is put back before the next.
+
+60 | Baseline | Change nothing: just drive | norestore
+60 | Effects: Epic to High | Set Effects quality to High
+60 | Effects: High to Mid | Set Effects quality to Mid
+60 | Effects: Mid to Low | Set Effects quality to Low
+60 | Shadows: Epic to High | Set Shadows to High
+60 | Shadows: to Low | Set Shadows to Low
+60 | Shadow distance: one step down | Lower Shadow distance by one step
+60 | Contact shadows: off | Turn Contact shadows off
+60 | Post processing: Epic to High | Set Post processing to High
+60 | Post processing: to Low | Set Post processing to Low
+60 | Anti-aliasing quality: one step down | Lower Anti-aliasing quality by one step
+60 | View distance: one step down | Lower View distance by one step
+60 | Foliage: one step down | Lower Foliage by one step
+60 | Foliage LOD: one step down | Lower Foliage LOD by one step
+60 | Textures: one step down | Lower Textures by one step
+60 | Materials: other value | Switch Materials to its other value
+60 | Volumetric fog: one step down | Lower Volumetric fog by one step
+60 | Volumetric fog: off | Turn Volumetric fog off
+60 | Bloom quality: one step down | Lower Bloom quality by one step
+60 | Bloom level 0 and camera dirt 0 | Set Bloom level to 0 and Camera dirt to 0
+60 | Mirrors quality: one step down | Lower Mirrors quality by one step
+60 | Mirrors: off | Turn the mirrors off
+60 | Mirror resolution: other value | Switch Mirror resolution to another value
+60 | Motion blur: on | Turn Motion blur on
+60 | Advanced sharpen: on | Turn Advanced sharpen filter on
+60 | Legacy tonemapper: off | Turn Legacy tonemapper off
+60 | HLOD on, car LOD lowest | Turn HLOD on and set Car LOD to its lowest
+60 | DLSS mode 1 | Set DLSS quality to Performance (or the first other mode the menu offers)
+60 | DLSS mode 2 | Set DLSS quality to Balanced (or the second other mode the menu offers)
+60 | DLSS mode 3 | Set DLSS quality to Quality (or the third other mode the menu offers)
+60 | DLSS mode 4 | Set DLSS quality to Ultra performance (or the last other mode the menu offers)
+60 | DLSS: off | Turn DLSS off
+90 | DLSS: back on | DLSS is back on as you drive with it: change nothing | norestore
+90 | Preset: one step down on everything | Lower every graphics setting by one step (the preset below yours)

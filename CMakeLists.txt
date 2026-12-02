@@ -1324,7 +1324,8 @@ target_link_libraries(acc_api_focus_test PRIVATE sim_qvfr_core d3d11 d3dcompiler
 # frame's variants for lowered settings, each in a process of its own (tests/acc_settings_variants_test.cpp).
 sim_qvfr_test(acc_settings_trace_test tests/acc_settings_trace_test.cpp)
 target_include_directories(acc_settings_trace_test PRIVATE src)
-target_compile_definitions(acc_settings_trace_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_definitions(acc_settings_trace_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
+  SIM_QVFR_ACC_STEPS_FILE="${CMAKE_CURRENT_SOURCE_DIR}/src/games/acc/acc-settings-steps.txt")
 target_compile_options(acc_settings_trace_test PRIVATE /W4 /permissive- /utf-8)
 sim_qvfr_test(acc_settings_replay_test tests/acc_settings_replay_test.cpp)
 target_include_directories(acc_settings_replay_test PRIVATE src)

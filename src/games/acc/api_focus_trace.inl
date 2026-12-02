@@ -10,14 +10,27 @@ namespace {
 namespace st = settings_trace;
 namespace pcl = pass_classify;
 
-bool wantedOn = false;
+bool wantedOn = false;     // [experiment] acc_settings_trace (configure: once a process; every session's start reads it)
+bool stepsWanted = false;  // [experiment] acc_settings_steps
 st::Files files;
 bool filesForTest = false;
+std::wstring stepsPathForTest;
 st::Watch watch;
-st::Ledger ledger;
-st::Skips skips;
+st::WindowLedger ledger;
+st::Refusals refusals;     // every recogniser's verdicts at the eye pair's or output's size, per window
+st::ToneClaims toneClaims; // the tone passes claimed per eye and frame
 st::NearMisses nearMisses;
 st::Captures captures;
+// The self-check (kSelfCheckAfterMs after the first base pass): what it counts.
+uint64_t checks = 0;            // recogniser verdicts the trace was handed
+unsigned capturesWritten = 0;   // pass record files written with passes in them
+double firstBaseMs = -1;
+bool selfChecked = false;
+// The guided step script ([experiment] acc_settings_steps)
+st::StepScript steps;
+bool stepsOn = false;
+double lastFlipMs = -1e18;      // the fixes' last flip (the A/B's or a step's)
+int passSize = -1;              // the observed pass's target at the eye pair's or output's size: -1 not asked yet
 ApiFocusTotals lastTotals{};
 uint64_t lastDlssSeq = 0;
 // This frame's facts the counters elsewhere don't hold.
@@ -361,11 +374,40 @@ std::string describe_bound() {
     return s;
 }
 
+// The near misses' epoch: a ledger change or a new step logs them again (never waits for the ledger).
+int epoch() { return ledger.changes() + 1000 * steps.step(); }
+
 void log_near_miss(const char* recogniser, const pcl::Verdict& v, const std::string& pass) {
-    if (!nearMisses.wanted(ledger.epoch(), recogniser, v.refusal.test, v.refusal.got))
+    if (!nearMisses.wanted(epoch(), recogniser, v.refusal.test, v.refusal.got))
         return;
-    st::log(st::near_miss_line(recogniser, v.refusal.test, v.refusal.wanted, v.refusal.got,
-                               pass + " (frame " + std::to_string(fs.frame) + ")"));
+    st::log(st::tagged(st::near_miss_line(recogniser, v.refusal.test, v.refusal.wanted, v.refusal.got,
+                                          pass + " (frame " + std::to_string(fs.frame) + ")")));
+}
+
+// The observed pass's first target (a draw's target 0, a dispatch's UAV 0) at the eye pair's size (or half), an eye's,
+// or the output's (one eye's or the pair's): its refusals are counted (Refusals). No pass (the frame's end): yes.
+bool at_eye_or_output_size() {
+    if (!passContext)
+        return true;
+    if (passSize >= 0)
+        return passSize == 1;
+    ComPtr<ID3D11View> v;
+    if (passCompute) {
+        ID3D11UnorderedAccessView* u = nullptr;
+        passContext->CSGetUnorderedAccessViews(0, 1, &u);
+        v.Attach(u);
+    } else {
+        ID3D11RenderTargetView* r = nullptr;
+        passContext->OMGetRenderTargets(1, &r, nullptr);
+        v.Attach(r);
+    }
+    pcl::Tex t;
+    describe_view(v.Get(), t);
+    const auto about = [](double a, double b) { return b > 0.5 && std::fabs(a - b) < 0.5; };
+    const bool eye = about(t.w, eyes[0].eyeSize[0]) && about(t.h, eyes[0].eyeSize[1]);
+    const bool out = about(t.h, outputSize[1]) && (about(t.w, outputSize[0]) || about(t.w, 2 * outputSize[0]));
+    passSize = t.present && t.dim == 2 && (*size_class(t.w, t.h) != 0 || eye || out) ? 1 : 0;
+    return passSize == 1;
 }
 
 std::vector<st::Field> ledger_fields(bool seen) {
@@ -464,11 +506,13 @@ void finish_record(uint64_t f, const std::vector<st::Field>& fields) {
         std::fclose(out);
     }
     lastRecordPath = path;
+    if (written && recordPasses > 0)
+        ++capturesWritten;
     char line[160];
     std::snprintf(line, sizeof(line), "acc pipeline: capture frame %llu (fixes=%s): %u passes recorded%s",
                   static_cast<unsigned long long>(f), fixes_name(), recordPasses,
                   written ? "" : " (the file could not be written)");
-    st::log(std::string(line) + (written ? " in " + narrow(path) : std::string()));
+    st::log(st::tagged(std::string(line) + (written ? " in " + narrow(path) : std::string())));
     recordText.clear();
     recordStarted = false;
     recordingFrame = ~0ull;
@@ -481,7 +525,7 @@ void arm_capture(uint64_t at) {
 // The fixes' A/B at a frame's end: a flip logged, shown in the headset, and captured once 60 frames on (the ledger change
 // it brings arms none of its own: frame_end).
 void ab_frame() {
-    if (!ab.active())
+    if (!ab.active() || steps.running())  // (the step script holds the fixes while it runs)
         return;
     const int flip = ab.tick(qpc_ms());
     if (!flip)
@@ -491,8 +535,9 @@ void ab_frame() {
     fixToneAny = nowOn && abTone;
     const uint64_t f = frame.load(std::memory_order_relaxed);
     lastFlipFrame = f;
+    lastFlipMs = qpc_ms();
     flippedOnce = true;
-    st::log(st::ab_line(nowOn, f, ab.seconds(), ab.flips()));
+    st::log(st::tagged(st::ab_line(nowOn, f, ab.seconds(), ab.flips())));
     const std::string line = "automatic A/B, switching every " + std::to_string(ab.seconds()) + " s (frame " +
                              std::to_string(f) + ")";
     simqvfr::games::game_notice(nowOn ? "ACC fixes ON" : "ACC fixes OFF", line.c_str(), kFlipNoticeMs);
@@ -500,12 +545,85 @@ void ab_frame() {
         arm_capture(f + st::Captures::kAfterChange);
 }
 
+// The fixes set by the step script (its halves): a change logged and shown, like the A/B's flips.
+void step_fixes(bool nowOn, uint64_t f, int k) {
+    const bool was = fixSceneAny.load(std::memory_order_relaxed) || fixToneAny.load(std::memory_order_relaxed);
+    const bool want = nowOn && (abScene || abTone);
+    fixSceneAny = nowOn && abScene;
+    fixToneAny = nowOn && abTone;
+    if (was == want)
+        return;
+    lastFlipFrame = f;
+    lastFlipMs = qpc_ms();
+    flippedOnce = true;
+    st::log(st::tagged(std::string("acc pipeline: fixes ") + (nowOn ? "ON" : "OFF") + " (frame " + std::to_string(f) +
+                       "); step " + std::to_string(k) + "/" + std::to_string(steps.count()) +
+                       (nowOn ? ", its first half (or put back)" : ", its second half")));
+    const std::string line = "step " + std::to_string(k) + "/" + std::to_string(steps.count()) + (nowOn ? ", first half" : ", second half");
+    simqvfr::games::game_notice(nowOn ? "ACC fixes ON" : "ACC fixes OFF", line.c_str(), kFlipNoticeMs);
+}
+
+// The step script at a frame's end: its events logged, shown in the headset, captured; the tag of every trace line.
+void step_frame(uint64_t f, double now) {
+    if (!stepsOn)
+        return;
+    if (!steps.armed() && fs.frame == f && fs.base > st::StepScript::kOnTrackBaseDraws) {
+        steps.on_track(now);
+        st::log(st::tagged("acc step: on track (frame " + std::to_string(f) + ", " + std::to_string(fs.base) +
+                           " base-pass draws): step 1 of " + std::to_string(steps.count()) + " in " +
+                           std::to_string(static_cast<int>(st::StepScript::kStartAfterMs / 1000)) + " s"));
+    }
+    for (const st::StepScript::Event& e : steps.tick(now)) {
+        const int n = steps.count();
+        const std::string kn = std::to_string(e.step) + "/" + std::to_string(n);
+        switch (e.kind) {
+            case st::StepScript::Kind::kBegin: {
+                st::set_step_tag(steps.tag());
+                st::log(st::step_begin_line(e.step, n, steps.at(e.step).title, f));
+                const std::string title = "Step " + kn;
+                simqvfr::games::game_notice(title.c_str(), steps.at(e.step).instruction.c_str(),
+                                            static_cast<uint32_t>(st::StepScript::kCardMs));
+                step_fixes(true, f, e.step);
+                break;
+            }
+            case st::StepScript::Kind::kCaptureOn:
+            case st::StepScript::Kind::kCaptureOff:
+                st::log(st::tagged("acc step: " + kn + " capture with the fixes " +
+                                   (e.kind == st::StepScript::Kind::kCaptureOn ? "ON" : "OFF") + " (frame " +
+                                   std::to_string(f + 1) + ")"));
+                arm_capture(f + 1);
+                break;
+            case st::StepScript::Kind::kHalf:
+                step_fixes(false, f, e.step);
+                break;
+            case st::StepScript::Kind::kRestore: {
+                st::log(st::tagged(st::step_restore_line(e.step, n, f)));
+                const st::Step& s = steps.at(e.step);
+                const std::string title = s.restore ? "Put it back: " + s.title : "Step " + kn + " ends";
+                simqvfr::games::game_notice(title.c_str(), s.restore ? "the setting as it was before this step"
+                                                                     : "nothing to put back",
+                                            static_cast<uint32_t>(st::StepScript::kCardMs));
+                step_fixes(true, f, e.step);
+                break;
+            }
+            case st::StepScript::Kind::kDone:
+                st::set_step_tag(steps.tag());
+                st::log(st::tagged(st::step_done_line(n, f)));
+                simqvfr::games::game_notice("Settings steps done", "all steps recorded; the trace keeps running",
+                                            static_cast<uint32_t>(st::StepScript::kCardMs));
+                if (config.settingsAbSeconds)  // the A/B by the clock again
+                    ab.start(config.settingsAbSeconds, now);
+                break;
+        }
+    }
+}
+
 // The pass's held near misses: logged if no recogniser claimed it.
 void release_held() {
     if (generic_role(passRole))
         for (const HeldMiss& m : heldMisses)
-            if (nearMisses.wanted(ledger.epoch(), m.recogniser, m.test, m.got))
-                st::log(st::near_miss_line(m.recogniser, m.test, m.wanted, m.got, m.pass));
+            if (nearMisses.wanted(epoch(), m.recogniser, m.test, m.got))
+                st::log(st::tagged(st::near_miss_line(m.recogniser, m.test, m.wanted, m.got, m.pass)));
     heldMisses.clear();
     passRole.clear();
 }
@@ -514,6 +632,7 @@ void release_held() {
 
 void configure(const wchar_t* ini) {
     wantedOn = ini && GetPrivateProfileIntW(L"experiment", L"acc_settings_trace", 0, ini) != 0;
+    stepsWanted = ini && GetPrivateProfileIntW(L"experiment", L"acc_settings_steps", 0, ini) != 0;
 }
 
 void start() {
@@ -532,26 +651,73 @@ void start() {
         if (!abScene && !abTone)
             st::log("acc pipeline: the fixes' A/B: both fix keys are 0, so ON and OFF are the same");
     }
-    if (!on)
+    st::set_step_tag("");
+    if (!on) {
+        if (stepsWanted)
+            st::log("acc step: acc_settings_steps=1 but acc_settings_trace=0: no step script (it needs the trace)");
         return;
+    }
     watch = st::Watch{};
-    ledger = st::Ledger{};
-    skips = st::Skips{};
+    ledger = st::WindowLedger{};
+    refusals.clear();
+    toneClaims.clear();
     nearMisses = st::NearMisses{};
     captures = st::Captures{};
+    checks = 0;
+    capturesWritten = 0;
+    firstBaseMs = -1;
+    selfChecked = false;
+    lastFlipMs = -1e18;
+    passSize = -1;
+    steps = st::StepScript{};
+    stepsOn = false;
     lastTotals = totals;
     lastDlssSeq = periphery_dlaa_sequence();
     ff = FrameFacts{};
-    st::log("acc pipeline: the settings trace is on (acc_settings_trace): a ledger line when the chain changes, near misses "
-            "of the recognisers, captures 60 frames after each change (and each flip of the fixes' A/B), at most one per "
-            "5 s; Ctrl+Alt+K marks a moment (optional)");
+    st::log("acc pipeline: the settings trace is on (acc_settings_trace): the ledger at the first base pass and a tick every "
+            "5 s (was, now when a window differs; flapping fields; refusals and tone claims per window), near misses of "
+            "the recognisers, captures at the first tick, after each change, each flip of the fixes' A/B and each guided "
+            "step, at most one per 5 s; a self-check 60 s after the first base pass; Ctrl+Alt+K marks a moment (optional)");
     watch.start(filesForTest ? files : st::default_files());
+    if (stepsWanted) {  // the guided step script: games\acc\acc-settings-steps.txt (beside logs\)
+        const std::filesystem::path path = !stepsPathForTest.empty()
+                                               ? std::filesystem::path(stepsPathForTest)
+                                               : std::filesystem::path(simqvfr::log_directory()).parent_path() / L"acc-settings-steps.txt";
+        std::string bytes, errors;
+        if (FILE* in = nullptr; _wfopen_s(&in, path.c_str(), L"rb") == 0 && in) {
+            char buf[4096];
+            size_t n;
+            while ((n = std::fread(buf, 1, sizeof(buf), in)) > 0 && bytes.size() < (1u << 20))
+                bytes.append(buf, n);
+            std::fclose(in);
+            steps.load(st::parse_steps(bytes, &errors));
+        }
+        if (steps.count() > 0) {
+            stepsOn = true;
+            st::set_step_tag(steps.tag());
+            unsigned total = 0;
+            for (int k = 1; k <= steps.count(); ++k)
+                total += steps.at(k).seconds;
+            st::log(st::tagged("acc step: the guided step script (acc_settings_steps): " + std::to_string(steps.count()) +
+                               " steps, " + std::to_string((total + 59) / 60) + " min, from " + narrow(path.wstring()) +
+                               "; step 1 starts 20 s after the first frame with more than 100 base-pass draws; each step's "
+                               "time split, the fixes ON then OFF (the A/B by the clock waits)" +
+                               (errors.empty() ? "" : "; lines left out: " + errors)));
+        } else {
+            st::log("acc step: acc_settings_steps=1 but no step read from " + narrow(path.wstring()) +
+                    (errors.empty() ? " (missing or empty)" : ": " + errors) + ": no step script");
+        }
+    }
 }
 
 void stop() {
+    // (wantedOn stays: ACC's next session starts the trace again; 2026-12-02 the trace was off from ACC's second session
+    // on because this cleared it)
     on = false;
-    wantedOn = false;
     ab = st::AutoAb{};
+    steps = st::StepScript{};
+    stepsOn = false;
+    st::set_step_tag("");
     havePending = false;
     recordText.clear();
     recordingFrame = ~0ull;
@@ -562,6 +728,7 @@ void pass_begin(ID3D11DeviceContext* c, bool compute, unsigned count, unsigned i
         return;
     release_held();
     passContext = c;
+    passSize = -1;
     passCompute = compute;
     passCount = count;
     passInstances = instances;
@@ -601,18 +768,34 @@ void role(const char* r) {
 }
 
 void near_miss(const char* recogniser, const pcl::Verdict& v) {
-    if (!on || !v.near_miss())
+    if (!on)
+        return;
+    ++checks;  // (the self-check: the recognisers reach the trace)
+    if (v.coarse && at_eye_or_output_size())
+        refusals.add(recogniser, v.yes, v.yes ? nullptr : v.refusal.test);
+    if (!v.near_miss())
         return;
     if (held_recogniser(recogniser)) {  // until the pass's role is known
-        if (nearMisses.allowed(ledger.epoch(), recogniser, v.refusal.test, v.refusal.got))
+        if (nearMisses.allowed(epoch(), recogniser, v.refusal.test, v.refusal.got))
             heldMisses.push_back({recogniser, v.refusal.test, v.refusal.wanted, v.refusal.got,
                                   describe_bound() + " (frame " + std::to_string(fs.frame) + ")"});
         return;
     }
-    if (!nearMisses.wanted(ledger.epoch(), recogniser, v.refusal.test, v.refusal.got))
+    if (!nearMisses.wanted(epoch(), recogniser, v.refusal.test, v.refusal.got))
         return;
-    st::log(st::near_miss_line(recogniser, v.refusal.test, v.refusal.wanted, v.refusal.got,
-                               describe_bound() + " (frame " + std::to_string(fs.frame) + ")"));
+    st::log(st::tagged(st::near_miss_line(recogniser, v.refusal.test, v.refusal.wanted, v.refusal.got,
+                                          describe_bound() + " (frame " + std::to_string(fs.frame) + ")")));
+}
+
+void tone_claim(const char* site, int eye, const D3D11_VIEWPORT* vp, ID3D11RenderTargetView* target, int rectMatched) {
+    if (!on)
+        return;
+    pcl::Tex t;
+    describe_view(target, t);
+    char d[200];
+    std::snprintf(d, sizeof(d), "vp %g,%g %gx%g target %ux%u %s", vp ? vp->TopLeftX : 0.0f, vp ? vp->TopLeftY : 0.0f,
+                  vp ? vp->Width : 0.0f, vp ? vp->Height : 0.0f, t.w, t.h, pcl::format_name(t.viewFormat).c_str());
+    toneClaims.claim(site, eye, d, rectMatched);
 }
 
 void hzb_seen(ID3D11ShaderResourceView* const* srvs, int nSrvs, ID3D11UnorderedAccessView* const* uavs, int nUavs, int eye) {
@@ -712,6 +895,7 @@ void frame_end() {
     }
     const uint64_t f = frame.load(std::memory_order_relaxed);
     const bool seen = fs.frame == f;
+    const double now = qpc_ms();
     release_held();
     passContext = nullptr;
     if (seen && config.dlaa && fs.base > 0 && !fs.dlaaDone) {  // past_scene never said the scene ended
@@ -722,50 +906,73 @@ void frame_end() {
                             ff.tallest ? "the tallest target after the base pass " + std::to_string(ff.tallest)
                                        : std::string("no target after the base pass")};
         });
+        ++checks;
+        refusals.add("past_scene", false, v.refusal.test);
         log_near_miss("past_scene", v, "the frame's end, " + std::to_string(fs.eyeDraws) + " per-eye draws, " +
                                            std::to_string(fs.eyeDispatches) + " dispatches redrawn");
     }
+    toneClaims.frame_end();
+    const bool hasBase = seen && fs.base > 0;
+    if (hasBase && firstBaseMs < 0)
+        firstBaseMs = now;
     const std::vector<st::Field> fields = ledger_fields(seen);
     if (recordingFrame == f)
         finish_record(f, fields);
-    if (ledger.frame(f, fields)) {
-        // (a change that follows a flip of the fixes' A/B is the flip's: its capture is the flip's own)
-        if (flippedOnce && f - lastFlipFrame <= st::Ledger::kHold + st::Captures::kAfterChange)
-            st::log("acc pipeline: the change follows the fixes' flip at frame " + std::to_string(lastFlipFrame) +
-                    ": captured with the flip (frame " + std::to_string(lastFlipFrame + st::Captures::kAfterChange) + ")");
-        else
-            arm_capture(f + st::Captures::kAfterChange);
+    const st::WindowLedger::Result r = ledger.frame(f, now, hasBase, fields);
+    if (r.tick) {
+        for (const std::string& l : refusals.lines())
+            st::log(st::tagged(l));
+        refusals.clear();
+        for (const std::string& l : toneClaims.lines())
+            st::log(st::tagged(l));
+        toneClaims.clear();
+        if (r.baseInWindow && capturesWritten == 0 && !captures.any_from(f)) {
+            arm_capture(f + st::Captures::kAfterChange);  // the first tick with a base pass (again until one is written)
+        } else if (r.changed) {
+            // (a change in the windows around a flip of the fixes is the flip's: its capture is the flip's own)
+            if (flippedOnce && now - lastFlipMs <= 2 * st::WindowLedger::kWindowMs)
+                st::log(st::tagged("acc pipeline: the change follows the fixes' flip at frame " + std::to_string(lastFlipFrame) +
+                                   ": captured with the flip"));
+            else
+                arm_capture(f + st::Captures::kAfterChange);
+        }
     }
-    const auto d = [](unsigned long long now, unsigned long long before) { return now >= before ? now - before : now; };
-    skips.frame(f, d(totals.skippedNoView, lastTotals.skippedNoView), d(totals.skippedNoTwin, lastTotals.skippedNoTwin),
-                ff.otherDepth, ff.eyeSkipped);
+    // The self-check: the user knows within a minute whether the trace works (a headset card).
+    if (!selfChecked && firstBaseMs >= 0 && now - firstBaseMs >= st::kSelfCheckAfterMs) {
+        selfChecked = true;
+        std::string notice;
+        const std::string line = st::self_check_line(ledger.lines(), capturesWritten, checks, &notice);
+        st::log(st::tagged(line));
+        const bool ok = line.find("self-check OK") != std::string::npos;
+        simqvfr::games::game_notice(ok ? "Trace OK" : "Trace NOT working", notice.c_str(), 5000);
+    }
     // Ctrl+Alt+K: the moment the user saw something, flagged in the log and captured
     const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
                       (GetAsyncKeyState('K') & 0x8000);
     if (down && !markerDown) {
-        st::log("acc mark: user flagged frame " + std::to_string(f));
+        st::log(st::tagged("acc mark: user flagged frame " + std::to_string(f)));
         std::thread([] { Beep(1320, 150); }).detach();
         arm_capture(f + 3);
     }
     markerDown = down;
+    step_frame(f, now);  // (its captures armed before the schedule below looks at the next frame)
     captures.done(f);
     if (captures.due(f + 1)) {  // the next frame is a capture: its census and two gate frames
-        const double now = qpc_ms();
         const uint64_t lastFrame = captureLimit.last_frame();
         const double lastMs = captureLimit.last_ms();
         if (!captureLimit.allow(f + 1, now)) {
-            st::log(st::capture_dropped_line(f + 1, lastFrame, now - lastMs));
+            st::log(st::tagged(st::capture_dropped_line(f + 1, lastFrame, now - lastMs)));
             captures.done(f + 1);
         } else {
             extraGates[0] = f + 1;
             extraGates[1] = f + 2;
-            st::log("acc pipeline: capture frame " + std::to_string(f + 1) + " (fixes=" + fixes_name() +
-                    "): the eye census, gates at frames " + std::to_string(f + 1) + " and " + std::to_string(f + 2) +
-                    ", the pass record (logs\\captures\\acc-passes-" + std::to_string(f + 1) + ".txt)");
+            st::log(st::tagged("acc pipeline: capture frame " + std::to_string(f + 1) + " (fixes=" + fixes_name() +
+                               "): the eye census, gates at frames " + std::to_string(f + 1) + " and " + std::to_string(f + 2) +
+                               ", the pass record (logs\\captures\\acc-passes-" + std::to_string(f + 1) + ".txt)"));
         }
     }
     std::vector<st::Change> changed;
-    if (watch.poll(f, qpc_ms(), &changed) && !changed.empty())  // the user sees the change was recorded
+    if (watch.poll(f, now, &changed) && !changed.empty())  // the user sees the change was recorded
         simqvfr::games::game_notice("ACC setting recorded", st::settings_notice_lines(changed).c_str(), kSettingNoticeMs);
     lastTotals = totals;
     lastDlssSeq = periphery_dlaa_sequence();
@@ -779,7 +986,7 @@ std::vector<st::Field> latest_ledger() {
 }
 std::vector<st::Field> logged_ledger() {
     std::lock_guard guard(mutex);
-    return ledger.logged();
+    return ledger.windowed();
 }
 void set_files_for_test(const st::Files& f) {
     std::lock_guard guard(mutex);
@@ -794,5 +1001,10 @@ std::wstring last_record_path() {
     std::lock_guard guard(mutex);
     return lastRecordPath;
 }
+void set_steps_for_test(const std::wstring& path) {
+    std::lock_guard guard(mutex);
+    stepsPathForTest = path;
+}
+bool wanted_for_test() { return wantedOn; }
 
 }  // namespace focus_trace

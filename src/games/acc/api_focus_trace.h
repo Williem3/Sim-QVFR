@@ -17,9 +17,12 @@ namespace acc::focus_trace {
 
 extern bool on;  // this session (api_focus_start, from api_focus_config's [experiment] acc_settings_trace)
 
-void configure(const wchar_t* ini);  // api_focus_config
-void start();                        // api_focus_start (under api_focus.cpp's mutex): the settings snapshot
-void stop();                         // api_focus_stop
+// api_focus_config: [experiment] acc_settings_trace and acc_settings_steps, kept for every session of the process (ACC
+// ends its first OpenXR session and makes another: 2026-12-02 06:59:43, the trace's start in the second session must
+// see the key again; api_focus_config runs once).
+void configure(const wchar_t* ini);
+void start();  // api_focus_start (under api_focus.cpp's mutex): the settings snapshot, the step script loaded
+void stop();   // api_focus_stop (the keys stay: the next session's start turns the trace on again)
 // api_focus_frame_end, every frame: the fixes' A/B ([experiment] acc_settings_ab_seconds, whether the trace is on or
 // not); with the trace on, the ledger, the settings' poll, captures, the marker.
 void frame_end();
@@ -32,6 +35,11 @@ void role(const char* role);  // what api_focus.cpp took it for (the record's ro
 void near_miss(const char* recogniser, const pass_classify::Verdict& v);
 // hzb_eye's facts for a dispatch (its near miss), `eye` its answer.
 void hzb_seen(ID3D11ShaderResourceView* const* srvs, int nSrvs, ID3D11UnorderedAccessView* const* uavs, int nUavs, int eye);
+
+// A tone pass taken for eye `eye` (`site` "eye-size": tone_like in an eye pass; "output": the output-size pass after
+// ACC's DLSS): its viewport, target and whether its DrawRectangle rule matched (1, 0, -1 not asked). A second claim of
+// one eye in one frame is a double claim (`acc pipeline: tone claims ...`).
+void tone_claim(const char* site, int eye, const D3D11_VIEWPORT* vp, ID3D11RenderTargetView* target, int rectMatched);
 
 enum Skip { kSkipOtherDepth, kSkipEye };
 void skip(Skip s);
@@ -48,5 +56,7 @@ std::vector<settings_trace::Field> logged_ledger();
 void set_files_for_test(const settings_trace::Files& files);
 void capture_for_test(uint64_t frame);  // a capture armed at that frame (as Ctrl+Alt+K does, 3 frames on)
 std::wstring last_record_path();
+void set_steps_for_test(const std::wstring& path);  // the steps file (else games\acc\acc-settings-steps.txt)
+bool wanted_for_test();                             // [experiment] acc_settings_trace as configured
 
 }  // namespace acc::focus_trace

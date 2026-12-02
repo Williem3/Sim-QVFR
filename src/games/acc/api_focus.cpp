@@ -5718,6 +5718,9 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
             focus_trace::near_miss("eyeScreen", v);
         }
     }
+    if (focus_trace::on && toneLike)  // (the trace: tone passes claimed per eye and frame, a second one a double claim)
+        focus_trace::tone_claim("eye-size", e, nVp ? &oldVp[0] : nullptr, rtvs[0],
+                                config.toneEyeScreen ? (eyeScreen ? 1 : 0) : -1);
     // UE's deferred directional light (2026-11-26 captures 11184/11975/12469, pass 49): a full-screen draw into scene
     // colour that reads the eye's depth and this frame's shadow mask, and ray-marches its contact shadows in screen space
     // from the eye's depth: their length is scene depth x the View's ClipToView y (cb0[37].y), so with the focus View
@@ -7925,6 +7928,7 @@ struct ToneGate {
 } toneGate[2];
 int toneImages[2] = {0, 0};
 int toneRectangleLogged = -1;  // -1: not yet; else what was last logged
+int toneRectangleNow = -1;     // the settings trace: this claim's DrawRectangle (1, 0; -1 reissue_tone stopped before)
 
 // Eye UV (0-1 over the eye's view) = focus UV x scale + bias: the clip remap backwards.
 void focus_to_eye_uv(int e, double& sx, double& sy, double& bx, double& by) {
@@ -8416,6 +8420,7 @@ bool reissue_tone(ID3D11DeviceContext* context, const hooks::DrawCall& call, int
         vsF[i] = with_rectangle(vs[i]);
         psF[i] = with_rectangle(ps[i]);
     }
+    toneRectangleNow = rectangle ? 1 : 0;
     if (static_cast<int>(rectangle) != toneRectangleLogged) {
         toneRectangleLogged = rectangle;
         simqvfr::logf("acc api focus: the tone mapping pass's DrawRectangle %s", rectangle ? "recognised" : "NOT recognised: the "
@@ -12149,7 +12154,10 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
             if (e >= 0 && !fs.toneDone[e] && eyes[e].valid) {
                 fs.toneDone[e] = true;
                 focus_trace::role("tone");
+                toneRectangleNow = -1;
                 reissue_tone(context, call, e, gvp, rtvs[0]);
+                if (focus_trace::on)  // (its DrawRectangle: matched, not, or not reached)
+                    focus_trace::tone_claim("output", e, &gvp, rtvs[0], toneRectangleNow);
             }
         }
     }

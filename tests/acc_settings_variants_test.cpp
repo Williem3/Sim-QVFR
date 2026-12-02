@@ -256,7 +256,11 @@ int run_variant(const std::string& name, bool fixesOff) {
     acc::settings_trace::Files files;
     files.menu = (dir / L"menuSettings.json").wstring();
     acc::focus_trace::set_files_for_test(files);
-    acc::focus_trace::on = true;
+    {  // the trace by its key, as the game's ini sets it (api_focus_config reads it once a process)
+        std::ofstream ini(dir / L"trace.ini", std::ios::binary | std::ios::trunc);
+        ini << "[experiment]\r\nacc_settings_trace=1\r\n";
+    }
+    acc::focus_trace::configure((dir / L"trace.ini").c_str());
     acc::settings_trace::clear_recent_lines();
 
     acc::ApiFocusConfig config;
@@ -274,6 +278,15 @@ int run_variant(const std::string& name, bool fixesOff) {
         std::printf("SETUP api_focus_start failed\n");
         return 3;
     }
+    // ACC's own way (2026-12-02 06:59:43): its first OpenXR session ends and another starts; the trace stays on (it went
+    // off for the whole second session of the real run, its keys cleared at the first session's end)
+    acc::api_focus_stop();
+    const bool keptAfterStop = acc::focus_trace::wanted_for_test();
+    if (!acc::api_focus_start(device.Get(), config)) {
+        std::printf("SETUP api_focus_start failed (the second session)\n");
+        return 3;
+    }
+    std::printf("RESTART trace on %d, key kept %d\n", acc::focus_trace::on ? 1 : 0, keptAfterStop ? 1 : 0);
     acc::api_focus_set_layout(78, 60, 0.4, 0.45);
 
     const float w = 128, h = 96, gap = zeroGap ? 0.0f : 2.0f;
@@ -672,7 +685,8 @@ int run_variant(const std::string& name, bool fixesOff) {
             std::printf("NEARMISS %s\n", l.c_str());
         else if (l.find("acc pipeline: frame") != std::string::npos || l.find("acc pipeline: was, now") != std::string::npos ||
                  l.find("acc settings: snapshot") != std::string::npos || l.find("acc pipeline: capture") != std::string::npos ||
-                 l.find("acc pipeline: skipped") != std::string::npos)
+                 l.find("acc pipeline: tick") != std::string::npos || l.find("acc pipeline: refusals") != std::string::npos ||
+                 l.find("acc pipeline: tone claims") != std::string::npos)
             std::printf("LOG %s\n", l.c_str());
     }
     // the variant's own pass record, replayed
@@ -680,6 +694,11 @@ int run_variant(const std::string& name, bool fixesOff) {
     std::string recPath;
     for (const wchar_t ch : recordPath)
         recPath += ch < 128 ? static_cast<char>(ch) : '?';
+    {
+        std::error_code sizeEc;
+        const auto bytes = recordPath.empty() ? 0 : std::filesystem::file_size(recordPath, sizeEc);
+        std::printf("RECORD %llu bytes\n", sizeEc ? 0ull : static_cast<unsigned long long>(bytes));
+    }
     if (!recordPath.empty() && acc_replay::read_record(recPath, rec)) {
         const acc_replay::Result r = acc_replay::replay(rec);
         std::string rc;
@@ -796,11 +815,18 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                         missed.empty() ? "(no report)" : missed[0].c_str(),
                         c < 0 ? "no record" : (std::to_string(a) + " of " + std::to_string(c)).c_str());
             details += "\n---- " + tag + ": " + v.what + " (exit " + std::to_string(r.exit) + ")\n";
-            for (const char* p : {"LEDGER", "REPLAY ", "REPLAYROLE ", "ATLASPIX ", "LOG ", "NEARMISS ", "SETUP ", "FAIL "})
+            for (const char* p : {"LEDGER", "RESTART ", "RECORD ", "REPLAY ", "REPLAYROLE ", "ATLASPIX ", "LOG ", "NEARMISS ", "SETUP ", "FAIL "})
                 for (const std::string& l : lines_with(r.out, p))
                     details += std::string(p) + l + "\n";
             const bool ran = r.exit == 0 && !claimed.empty();
             check(ran, tag + ": ran to its end without a crash (exit " + std::to_string(r.exit) + ")");
+            const std::vector<std::string> restart = lines_with(r.out, "RESTART "), record = lines_with(r.out, "RECORD ");
+            check(ran && !restart.empty() && restart[0] == "trace on 1, key kept 1",
+                  tag + ": the trace on again in the game's second session (" + (restart.empty() ? std::string("no report") : restart[0]) + ")");
+            unsigned long long recordBytes = 0;
+            if (!record.empty())
+                sscanf_s(record[0].c_str(), "%llu", &recordBytes);
+            check(ran && recordBytes > 500, tag + ": the capture's pass record file written (" + std::to_string(recordBytes) + " bytes)");
             const std::string fixesField = std::string(" fixes=") + (off ? "off" : "on");
             check(ran && !ledgerLine.empty() && ledgerLine[0].find(fixesField) != std::string::npos,
                   tag + ": the ledger says" + fixesField);

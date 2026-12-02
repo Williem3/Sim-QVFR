@@ -363,47 +363,148 @@ bool Watch::poll(uint64_t frame, double nowMs, std::vector<Change>* changesOut) 
     return !changes.empty();
 }
 
+namespace {
+std::string stepTag;  // (set_step_tag: the game's thread, under api_focus.cpp's mutex)
+
+uint64_t to_u64(const std::string& s) { return std::strtoull(s.c_str(), nullptr, 10); }
+}  // namespace
+
+void set_step_tag(const std::string& tag) { stepTag = tag; }
+std::string tagged(const std::string& line) { return stepTag.empty() ? line : line + " " + stepTag; }
+
 std::string bucket(uint64_t n) { return n == 0 ? "0" : n <= 3 ? "1-3" : "4+"; }
 Field count_field(const char* name, uint64_t n) { return {name, std::to_string(n), true}; }
 Field exact_field(const char* name, const std::string& value) { return {name, value, false}; }
 
-std::string Ledger::signature(const std::vector<Field>& f) {
-    std::string s;
-    for (const Field& x : f) {
-        uint64_t n = 0;
-        if (x.count)
-            n = std::strtoull(x.value.c_str(), nullptr, 10);
-        s += x.name + "=" + (x.count ? bucket(n) : x.value) + ";";
+std::string window_value(const std::string& name, bool count, const std::vector<std::string>& values, std::string* flap) {
+    if (flap)
+        flap->clear();
+    if (values.empty())
+        return "-";
+    if (count) {
+        std::vector<uint64_t> n;
+        n.reserve(values.size());
+        for (const std::string& v : values)
+            n.push_back(to_u64(v));
+        std::sort(n.begin(), n.end());
+        const uint64_t med = n[(n.size() - 1) / 2], lo = n.front(), hi = n.back();
+        return lo == hi ? std::to_string(med) : std::to_string(med) + "(" + std::to_string(lo) + "-" + std::to_string(hi) + ")";
     }
-    return s;
+    std::map<std::string, size_t> seen;
+    size_t transitions = 0;
+    for (size_t i = 0; i < values.size(); ++i) {
+        ++seen[values[i]];
+        if (i && values[i] != values[i - 1])
+            ++transitions;
+    }
+    std::string a, b;
+    size_t na = 0, nb = 0;
+    for (const auto& [v, c] : seen)
+        if (c > na) {
+            b = a;
+            nb = na;
+            a = v;
+            na = c;
+        } else if (c > nb) {
+            b = v;
+            nb = c;
+        }
+    // Flapping: back and forth, not one lasting change: 4 changes or more, at least one in 20 frames, and the second
+    // value in a twentieth of the frames or more.
+    const size_t n = values.size();
+    if (nb && transitions >= 4 && transitions * 20 >= n && nb * 20 >= n) {
+        if (flap) {
+            char t[160];
+            std::snprintf(t, sizeof(t), " x%zu (%s %zu frames, %s %zu frames of %zu)", transitions, a.c_str(), na, b.c_str(),
+                          nb, n);
+            *flap = name + " " + a + "/" + b + t;
+        }
+        return a + "/" + b;
+    }
+    return a;
 }
 
-bool Ledger::frame(uint64_t frameNo, const std::vector<Field>& fields) {
+bool window_differs(bool count, const std::string& before, const std::string& after) {
+    if (!count)
+        return before != after;
+    const uint64_t a = to_u64(before), b = to_u64(after);  // (the medians: "87(70-104)" reads 87)
+    if (bucket(a) != bucket(b))
+        return true;
+    const uint64_t d = a > b ? a - b : b - a, m = std::max(a, b);
+    return d > 2 && d * 5 > m;  // more than 2 and more than 20%
+}
+
+WindowLedger::Result WindowLedger::frame(uint64_t frameNo, double nowMs, bool hasBase, const std::vector<Field>& fields) {
+    Result r;
     latest_ = fields;
-    const std::string sig = signature(fields);
-    if (sig == loggedSig_) {
-        held_ = 0;
-        candidateSig_.clear();
-        return false;
+    if (!started_) {
+        started_ = true;
+        windowStartMs_ = nowMs;
+        windowFirst_ = frameNo;
     }
-    if (sig != candidateSig_) {
-        candidateSig_ = sig;
-        candidateSince_ = frameNo;
-        held_ = 0;
+    if (hasBase && !firstLogged_) {
+        firstLogged_ = true;
+        log(tagged(ledger_line(frameNo, frameNo, fields)));
+        ++lines_;
+        r.first = true;
     }
-    candidate_ = fields;
-    if (++held_ < kHold)
-        return false;
-    log(ledger_line(frameNo, candidateSince_, fields));
-    if (!logged_.empty())
-        log(ledger_diff_line(logged_, fields));
-    logged_ = fields;
-    loggedSig_ = sig;
-    loggedFrame_ = frameNo;
-    candidateSig_.clear();
-    held_ = 0;
-    ++epoch_;
-    return true;
+    baseInWindow_ = baseInWindow_ || hasBase;
+    // The columns by name (a field missing from a frame is left out of its window; a new one joins).
+    for (const Field& f : fields) {
+        auto c = std::find_if(columns_.begin(), columns_.end(), [&](const Column& x) { return x.name == f.name; });
+        if (c == columns_.end()) {
+            columns_.push_back({f.name, f.count, {}});
+            c = columns_.end() - 1;
+        }
+        c->values.push_back(f.value);
+    }
+    if (nowMs - windowStartMs_ < kWindowMs)
+        return r;
+    // The window closes at this frame and the next opens at its time: every kWindowMs of frames holds a tick.
+    const double seconds = (nowMs - windowStartMs_) / 1000;
+    size_t n = 0;
+    for (const Column& c : columns_)
+        n = std::max(n, c.values.size());
+    std::vector<Field> now;
+    std::vector<std::string> flaps;
+    for (const Column& c : columns_) {
+        std::string flap;
+        now.push_back({c.name, window_value(c.name, c.count, c.values, &flap), c.count});
+        if (!flap.empty())
+            flaps.push_back(flap);
+    }
+    char head[160];
+    std::snprintf(head, sizeof(head), "acc pipeline: tick frames %llu-%llu (%zu frames, %.1f s)%s",
+                  static_cast<unsigned long long>(windowFirst_), static_cast<unsigned long long>(frameNo), n, seconds,
+                  baseInWindow_ ? "" : " (no base pass)");
+    std::string line = head;
+    for (const Field& x : now)
+        line += " " + x.name + "=" + x.value;
+    log(tagged(line));
+    ++lines_;
+    ++ticks_;
+    r.tick = true;
+    r.baseInWindow = baseInWindow_;
+    for (const std::string& f : flaps) {
+        log(tagged("acc pipeline: flapping " + f));
+        ++lines_;
+    }
+    if (!windowed_.empty()) {
+        const std::string was = ledger_diff_line(windowed_, now);
+        if (was.find("(nothing)") == std::string::npos) {
+            log(tagged(was));
+            ++lines_;
+            ++changes_;
+            r.changed = true;
+        }
+    }
+    windowed_ = std::move(now);
+    for (Column& c : columns_)
+        c.values.clear();
+    windowStartMs_ = nowMs;
+    windowFirst_ = frameNo + 1;
+    baseInWindow_ = false;
+    return r;
 }
 
 std::string ledger_line(uint64_t frameNo, uint64_t since, const std::vector<Field>& f) {
@@ -419,10 +520,7 @@ std::string ledger_diff_line(const std::vector<Field>& before, const std::vector
     for (const Field& a : after) {
         const auto b = std::find_if(before.begin(), before.end(), [&](const Field& x) { return x.name == a.name; });
         const std::string old = b == before.end() ? "(none)" : b->value;
-        const bool differs = a.count && b != before.end()
-                                 ? bucket(std::strtoull(old.c_str(), nullptr, 10)) != bucket(std::strtoull(a.value.c_str(), nullptr, 10))
-                                 : old != a.value;
-        if (differs) {
+        if (b == before.end() || window_differs(a.count, old, a.value)) {
             line += " " + a.name + " " + old + " -> " + a.value + ";";
             any = true;
         }
@@ -432,29 +530,202 @@ std::string ledger_diff_line(const std::vector<Field>& before, const std::vector
     return line;
 }
 
-bool Skips::frame(uint64_t frameNo, uint64_t noView, uint64_t noTwin, uint64_t otherDepth, uint64_t eyeSkipped) {
-    const std::string sig = bucket(noView) + " " + bucket(noTwin) + " " + bucket(otherDepth) + " " + bucket(eyeSkipped);
-    if (sig == logged_) {
-        held_ = 0;
-        candidate_.clear();
-        return false;
+void Refusals::add(const std::string& recogniser, bool claimed, const char* firstFailedTest) {
+    Tally& t = by_[recogniser];
+    if (claimed)
+        ++t.claimed;
+    else
+        ++t.refused[firstFailedTest && *firstFailedTest ? firstFailedTest : "(no test named)"];
+}
+
+namespace {
+template <class Map>
+std::vector<std::pair<uint64_t, std::string>> by_count(const Map& m) {
+    std::vector<std::pair<uint64_t, std::string>> r;
+    for (const auto& [k, n] : m)
+        r.emplace_back(n, k);
+    std::sort(r.begin(), r.end(), [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+    return r;
+}
+}  // namespace
+
+std::vector<std::string> Refusals::lines() const {
+    std::vector<std::string> out;
+    for (const auto& [name, t] : by_) {
+        const auto r = by_count(t.refused);
+        std::string l = "acc pipeline: refusals " + name + ": claimed x" + std::to_string(t.claimed);
+        for (size_t i = 0; i < r.size(); ++i)
+            l += (i ? ", " : "; ") + r[i].second + " x" + std::to_string(r[i].first);
+        out.push_back(l);
     }
-    if (sig != candidate_) {
-        candidate_ = sig;
-        held_ = 0;
+    return out;
+}
+
+void ToneClaims::claim(const std::string& site, int eye, const std::string& desc, int rectMatched) {
+    if (eye < 0 || eye > 1)
+        return;
+    Site& s = sites_[site];
+    ++s.claims[eye];
+    ++s.thisFrame[eye];
+    ++s.descs["eye" + std::to_string(eye) + " " + desc + (rectMatched < 0 ? "" : rectMatched ? " rect yes" : " rect no")];
+}
+
+void ToneClaims::frame_end() {
+    for (auto& [name, s] : sites_)
+        for (int e = 0; e < 2; ++e) {
+            if (s.thisFrame[e])
+                ++s.frames[e];
+            if (s.thisFrame[e] > 1)
+                ++s.doubles;
+            s.thisFrame[e] = 0;
+        }
+}
+
+std::vector<std::string> ToneClaims::lines() const {
+    std::vector<std::string> out;
+    for (const auto& [name, s] : sites_) {
+        char t[220];
+        std::snprintf(t, sizeof(t),
+                      "acc pipeline: tone claims %s: eye0 %llu in %llu frames, eye1 %llu in %llu frames, double claims %llu",
+                      name.c_str(), static_cast<unsigned long long>(s.claims[0]), static_cast<unsigned long long>(s.frames[0]),
+                      static_cast<unsigned long long>(s.claims[1]), static_cast<unsigned long long>(s.frames[1]),
+                      static_cast<unsigned long long>(s.doubles));
+        std::string l = t;
+        const auto d = by_count(s.descs);
+        for (size_t i = 0; i < d.size() && i < 6; ++i)
+            l += (i ? ", " : "; ") + d[i].second + " x" + std::to_string(d[i].first);
+        if (d.size() > 6)
+            l += ", +" + std::to_string(d.size() - 6) + " more";
+        out.push_back(l);
     }
-    if (++held_ < Ledger::kHold)
-        return false;
-    logged_ = sig;
-    candidate_.clear();
-    held_ = 0;
+    return out;
+}
+
+void ToneClaims::clear() { sites_.clear(); }
+
+uint64_t ToneClaims::double_claims() const {
+    uint64_t n = 0;
+    for (const auto& [name, s] : sites_)
+        n += s.doubles;
+    return n;
+}
+
+std::string self_check_line(unsigned ledgerLines, unsigned captures, uint64_t checks, std::string* notice) {
+    std::string why;
+    if (!ledgerLines)
+        why += "no ledger line";
+    if (!captures)
+        why += std::string(why.empty() ? "" : ", ") + "no capture written";
+    if (!checks)
+        why += std::string(why.empty() ? "" : ", ") + "no recogniser asked";
     char t[200];
-    std::snprintf(t, sizeof(t), "acc pipeline: skipped (frame %llu) no view %llu, no twin %llu, other depth %llu, eye "
-                  "passes skipped %llu", static_cast<unsigned long long>(frameNo), static_cast<unsigned long long>(noView),
-                  static_cast<unsigned long long>(noTwin), static_cast<unsigned long long>(otherDepth),
-                  static_cast<unsigned long long>(eyeSkipped));
-    log(t);
-    return true;
+    std::snprintf(t, sizeof(t), "%u ledger lines, %u captures, %llu near-miss checks evaluated", ledgerLines, captures,
+                  static_cast<unsigned long long>(checks));
+    if (notice)
+        *notice = why.empty() ? std::string(t) : why;
+    return why.empty() ? std::string("acc pipeline: self-check OK: ") + t
+                       : "acc pipeline: self-check FAILED: " + why + " (" + t + ")";
+}
+
+// ---- The guided step script ----------------------------------------------------------------------------------------
+std::vector<Step> parse_steps(const std::string& bytes, std::string* errors) {
+    std::vector<Step> out;
+    const std::string text = plain_text(bytes);
+    size_t at = 0;
+    int lineNo = 0;
+    while (at < text.size()) {
+        size_t end = text.find('\n', at);
+        if (end == std::string::npos)
+            end = text.size();
+        const std::string line = trim(text.substr(at, end - at));
+        at = end + 1;
+        ++lineNo;
+        if (line.empty() || line[0] == '#')
+            continue;
+        std::vector<std::string> parts;
+        size_t from = 0;
+        while (true) {
+            const size_t bar = line.find('|', from);
+            parts.push_back(trim(line.substr(from, bar == std::string::npos ? std::string::npos : bar - from)));
+            if (bar == std::string::npos)
+                break;
+            from = bar + 1;
+        }
+        char* stop = nullptr;
+        const unsigned long seconds = parts.empty() ? 0 : std::strtoul(parts[0].c_str(), &stop, 10);
+        const bool numberOk = !parts.empty() && !parts[0].empty() && stop && *stop == 0;
+        if (parts.size() < 3 || !numberOk || seconds < 4 || seconds > 3600 || parts[1].empty() || parts[2].empty()) {
+            if (errors)
+                *errors += (errors->empty() ? "" : "; ") + std::string("line ") + std::to_string(lineNo) +
+                           " (want: seconds | title | instruction [| norestore])";
+            continue;
+        }
+        Step s;
+        s.seconds = static_cast<unsigned>(seconds);
+        s.title = parts[1];
+        s.instruction = parts[2];
+        s.restore = !(parts.size() > 3 && lower(parts[3]) == "norestore");
+        out.push_back(std::move(s));
+    }
+    return out;
+}
+
+void StepScript::load(std::vector<Step> steps) {
+    *this = StepScript{};
+    steps_ = std::move(steps);
+}
+
+void StepScript::on_track(double nowMs) {
+    if (armed_ || steps_.empty())
+        return;
+    armed_ = true;
+    startMs_ = nowMs + kStartAfterMs;
+    plan_.clear();
+    double t = startMs_;
+    for (int k = 1; k <= count(); ++k) {
+        const double length = at(k).seconds * 1000.0;
+        const double active = length > kRestoreLeadMs ? length - kRestoreLeadMs : length / 2;
+        const double half = t + active / 2, restore = t + active;
+        plan_.push_back({t, {Kind::kBegin, k}});
+        plan_.push_back({std::max(t, half - kCaptureLeadMs), {Kind::kCaptureOn, k}});
+        plan_.push_back({half, {Kind::kHalf, k}});
+        plan_.push_back({std::max(half, restore - kCaptureLeadMs), {Kind::kCaptureOff, k}});
+        plan_.push_back({restore, {Kind::kRestore, k}});
+        t += length;
+    }
+    plan_.push_back({t, {Kind::kDone, count()}});
+    next_ = 0;
+}
+
+std::vector<StepScript::Event> StepScript::tick(double nowMs) {
+    std::vector<Event> out;
+    while (armed_ && next_ < plan_.size() && nowMs >= plan_[next_].ms) {
+        const Event e = plan_[next_++].e;
+        started_ = true;
+        step_ = e.step;
+        if (e.kind == Kind::kBegin || e.kind == Kind::kRestore || e.kind == Kind::kDone)
+            fixesOn_ = true;
+        else if (e.kind == Kind::kHalf)
+            fixesOn_ = false;
+        if (e.kind == Kind::kDone)
+            done_ = true;
+        out.push_back(e);
+    }
+    return out;
+}
+
+std::string StepScript::tag() const {
+    return done_ ? "step=done" : "step=" + std::to_string(step_);
+}
+
+std::string step_begin_line(int k, int n, const std::string& title, uint64_t frame) {
+    return "acc step: " + std::to_string(k) + "/" + std::to_string(n) + " begin " + title + " (frame " + std::to_string(frame) + ")";
+}
+std::string step_restore_line(int k, int n, uint64_t frame) {
+    return "acc step: " + std::to_string(k) + "/" + std::to_string(n) + " restore (frame " + std::to_string(frame) + ")";
+}
+std::string step_done_line(int n, uint64_t frame) {
+    return "acc step: done, " + std::to_string(n) + " steps (frame " + std::to_string(frame) + ")";
 }
 
 bool NearMisses::wanted(int epoch, const std::string& recogniser, const std::string& test, const std::string& got) {
