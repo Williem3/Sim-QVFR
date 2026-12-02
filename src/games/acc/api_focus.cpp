@@ -618,6 +618,11 @@ std::atomic<bool> fixToneNoGap{true}, fixToneSingle{true};
 // pixels (X1 + W/2: UE's ScreenPosToViewportBias) and the right eye's UV minimum beside its maximum (X1/BW = 0.5, which
 // is never mapped alone). cutOutput: each eye's size as the layer is handed it (api_focus_atlas), the O of those ratios.
 std::atomic<bool> fixCutUv{false};
+// Phase 7 (2026-12-02 accset5: the focus area showed bare sky on ACC's mirror frames at the lowest Mirrors quality, those
+// frames' prepass redraws 176 of 253), [experiment] acc_mirror_stale_view (flipped with the others): a View that is no
+// eye's bound only in the pixel stage of a draw with no pixel shader (a depth-only prepass draw after the mirror's base
+// pass left its View there) doesn't make the draw "another View's": the draw is redrawn for the focus views.
+std::atomic<bool> fixMirrorStale{false};
 float cutOutput[2] = {0, 0};
 uint64_t toneClaimFrame[2] = {~0ull, ~0ull};  // the frame each eye's eye-size tone pass was last taken in (second claims counted)
 // The room lost after it fitted (room_fits): MVR off from then; told in the headset once it has stayed off 5 s
@@ -3427,6 +3432,11 @@ void build_value_map() {
             const double e = halved(x1, k) + halved(w, k) / 2, f = halved(fx1, k) + halved(fw, k) / 2;
             px.push_back({e, f});
             add(e, f);
+            if (k > 0) {  // (phase 7, the audit: the left eye's centre at each level, W/2 and H/2, ACC's tone pass's vertex
+                          // buffer at level 2 under FSR: 349.5 of a 699-wide quarter)
+                add(halved(w, k) / 2, halved(fw, k) / 2);
+                add(halved(h, k) / 2, halved(fh, k) / 2);
+            }
             if (k == 0) {
                 char t[96];
                 std::snprintf(t, sizeof(t), "the right eye's centre x %.7g -> %.7g", e, f);
@@ -3648,23 +3658,38 @@ void set_like(float like, double v, float& out) {
     }
     out = static_cast<float>(like < 0 ? -v : v);
 }
-// acc_cut_uv_rewrite (phase 6), the cut, the right eye: UE's UVViewportMin beside UVViewportMax (X1/BW, 0, (X1+W)/BW,
-// H/BH at a level of the targets, FScreenPassTextureViewportParameters): X1/BW is 0.5 when the eye pair fills its
-// targets, never mapped alone; with the eye's maximum beside it, it is the eye's start: the cut's (cutW + gap)/BW. Left
-// as 0.5 a pass clamping to [min, max] read past the cut eye (min > max). out[i] set; false: not that form.
-bool cut_uv_rect(const float* src, size_t i, size_t n, float* out) {
-    if (i + 3 >= n || src[i + 1] != 0 || !(src[i] > 0) || eyeBuffer[0] <= 0 || eyeBuffer[1] <= 0 || !eyes[1].valid)
+// acc_cut_uv_rewrite (phase 7, 2026-12-02 accset5 dumps), the cut, either eye: a rectangle of the eye at a level of
+// the targets (min x, min y, max x, max y), normalised by the targets at that level or in pixels, each edge within
+// kEdgeSlack px of the eye's own edge (UE's UVViewportMin/Max, its bilinear clamps, and ACC's tone pass's inset clamps:
+// (X1+1, 1, X1+W, H-1) and (X1+2, 2, X1+W+1, H) over (BW, BH), floats 132 and 160 of its 2048-byte buffer) -> the cut's
+// edges with the same offsets. The four values together are the guard: a lone value near an edge is left to the map.
+// Left uncut the right eye's clamp ran from about 0.5 to the cut's 0.33 (min above max): the right eye read one column,
+// dark (accset4/5 launch 2). out[i..i+3] set; false: not such a rectangle.
+constexpr double kEdgeSlack = 4.0;
+bool cut_edge_rect(const float* src, size_t i, size_t n, int eye, float* out) {
+    if (i + 3 >= n || (eye != 0 && eye != 1) || eyeBuffer[0] <= 0 || eyeBuffer[1] <= 0 || !eyes[eye].valid || focusW <= 0)
         return false;
-    const double w = eyes[1].eyeSize[0], h = eyes[1].eyeSize[1], x1 = eyes[1].eyeRectMin[0];
-    for (int k = 0; k <= 3; ++k) {
-        const double bwk = eyeBuffer[0] / (1 << k), bhk = eyeBuffer[1] / (1 << k);
-        const double x1k = halved(x1, k), wk = halved(w, k), hk = halved(h, k);
-        const double mn = x1k / bwk, mx = (x1k + wk) / bwk, my = hk / bhk;
-        if (std::fabs(src[i] - mn) > 1e-6 * mn || std::fabs(src[i + 2] - mx) > 1e-5 * mx || std::fabs(src[i + 3] - my) > 1e-5 * my)
-            continue;
-        out[i] = static_cast<float>(halved(focusW + gap_now(), k) / bwk);
-        return true;
-    }
+    for (size_t j = 0; j < 4; ++j)
+        if (!std::isfinite(src[i + j]))
+            return false;
+    const double w = eyes[eye].eyeSize[0], h = eyes[eye].eyeSize[1], x0 = eyes[eye].eyeRectMin[0];
+    for (const bool norm : {true, false})
+        for (int k = 0; k <= 3; ++k) {
+            const double bwk = eyeBuffer[0] / (1 << k), bhk = eyeBuffer[1] / (1 << k);
+            const double sx = norm ? bwk : 1.0, sy = norm ? bhk : 1.0;
+            const double x0k = halved(x0, k), wk = halved(w, k), hk = halved(h, k);
+            const double p0 = src[i] * sx, p1 = src[i + 1] * sy, p2 = src[i + 2] * sx, p3 = src[i + 3] * sy;
+            const double d0 = p0 - x0k, d1 = p1, d2 = p2 - (x0k + wk), d3 = p3 - hk;
+            if (std::fabs(d0) > kEdgeSlack || std::fabs(d1) > kEdgeSlack || std::fabs(d2) > kEdgeSlack ||
+                std::fabs(d3) > kEdgeSlack || !(p2 > p0) || !(p3 > p1) || wk < 4 * kEdgeSlack || hk < 4 * kEdgeSlack)
+                continue;
+            const double cx0 = eye == 1 ? halved(focusW + gap_now(), k) : 0.0, cw = halved(focusW, k), ch = halved(focusH, k);
+            out[i] = static_cast<float>((cx0 + d0) / sx);
+            out[i + 1] = src[i + 1];
+            out[i + 2] = static_cast<float>((cx0 + cw + d2) / sx);
+            out[i + 3] = static_cast<float>((ch + d3) / sy);
+            return true;
+        }
     return false;
 }
 bool is_ambiguous(double v) {
@@ -4705,6 +4730,22 @@ ID3D11Buffer* pooled_cb(TwinCb& t, bool& rewritten, ID3D11Buffer* game) {
     return t.buffer.Get();
 }
 
+// Phase 7 (P2): on the constant dumps' frame, each game buffer as a rewrite left it (the cut's for ACC's own eye passes,
+// the focus views' for their redraws): focus_trace prints the floats that differ beside ACC's own.
+struct RewriteNote {
+    uint64_t frame = ~0ull;
+    int eye = -1;
+    std::vector<float> data;
+};
+std::unordered_map<ID3D11Buffer*, RewriteNote> rewriteNotes[2];  // [0] the focus views', [1] the cut's
+void note_rewrite(ID3D11Buffer* b, int eye) {
+    if (!focus_trace::cb_dump_now())
+        return;
+    RewriteNote& n = rewriteNotes[cutPhase ? 1 : 0][b];
+    n.frame = fs.frame;
+    n.eye = eye;
+    n.data = cbScratch;
+}
 ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout = false, bool eyeParameters = false) {
     rewritten = false;
     if (!b)
@@ -4778,6 +4819,7 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
         }
         windowRewriteMs += qpc_ms() - rewriteT0;
         t.rewritten = inBox || !hit->second.sets.empty() || !hit->second.screens.empty();
+        note_rewrite(b, eye);
         if (!t.rewritten)
             return b;
         return pooled_cb(t, rewritten, b);
@@ -4865,10 +4907,11 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
                 continue;
             }
         }
-        // acc_cut_uv_rewrite: the right eye's UV minimum beside its maximum (cut_uv_rect)
-        if (cutPhase && valueMap.cutUv && eye == 1 && (i & 1) == 0 && cut_uv_rect(src.data(), i, src.size(), cbScratch.data())) {
-            ++changed;
+        // acc_cut_uv_rewrite: an eye's rectangle with its edges (cut_edge_rect)
+        if (cutPhase && valueMap.cutUv && (i & 1) == 0 && cut_edge_rect(src.data(), i, src.size(), eye, cbScratch.data())) {
+            changed += 4;
             ++totals.cutUvRects;
+            i += 3;
             continue;
         }
         // The cut, the right eye: a UV transform of the eye in its target, (scale x, y) one of the targets' pairs then
@@ -4968,6 +5011,7 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
     }
     windowRewriteMs += qpc_ms() - rewriteT0;
     t.rewritten = changed > 0;
+    note_rewrite(b, eye);
     if (!t.rewritten)
         return b;
     return pooled_cb(t, rewritten, b);
@@ -8956,8 +9000,7 @@ void new_frame_if_needed() {
     abWasOff = !shown;
     fs.gateDue = fs.abSkip == 0 && is_gate_frame(f);
     censusNow = fs.abSkip == 0 && census_frame(f);
-    // (phase 6: the constant dumps' second frame too, the cut left off: focus_trace::cut_off_for_dump)
-    cutSuppressed = f == cutCensusAt[0] || focus_trace::cut_off_for_dump(f);
+    cutSuppressed = f == cutCensusAt[0];
     if (cutSuppressed) {
         periphery_dlaa_set_cut(0, 0, 0);  // ACC's DLSS reads the full eyes this frame
         simqvfr::logf("acc api focus: the cut's census: frame %llu at the eyes' full size, frame %llu cut (%dx%d)",
@@ -12384,7 +12427,16 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     D3D11_TEXTURE2D_DESC depthDesc{};
     if (depthTex)
         depthTex->GetDesc(&depthDesc);
-    const auto swap = [&](ID3D11Buffer* const (&in)[kSlots], ID3D11Buffer* (&out)[kSlots]) {
+    bool psBound = false;  // (phase 7: a View left in the pixel stage of a draw without a pixel shader)
+    {
+        ID3D11PixelShader* p = nullptr;
+        context->PSGetShader(&p, nullptr, nullptr);
+        psBound = p != nullptr;
+        if (p)
+            p->Release();
+    }
+    int staleIgnored = 0;
+    const auto swap = [&](ID3D11Buffer* const (&in)[kSlots], ID3D11Buffer* (&out)[kSlots], bool pixel) {
         for (int i = 0; i < kSlots; ++i) {
             out[i] = in[i];
             if (!shadowed_size(buffer_bytes(in[i])))
@@ -12436,6 +12488,25 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
                 focus_trace::mirror_draw(md);
             }
             if (viewVerdict.kind == pc::ViewKind::kOtherShape) {
+                const bool unusedStage = pixel && !psBound;
+                const bool ignored = unusedStage && fixMirrorStale.load(std::memory_order_relaxed);
+                if (focus_trace::on && (prepassDraw || baseDraw)) {
+                    settings_trace::OtherView ov;
+                    ov.draw = prepassDraw ? "prepass" : "base";
+                    ov.stage = pixel ? "ps" : "vs";
+                    ov.slot = i;
+                    ov.viewW = static_cast<int>(viewWidth);
+                    ov.viewH = static_cast<int>(viewHeight);
+                    ov.what = std::fabs(depthDesc.Width - eyeBuffer[0]) < 0.5f ? "into the eye depth (the mirror's kind)"
+                                                                              : "over another depth target";
+                    ov.unusedStage = unusedStage;
+                    ov.ignored = ignored;
+                    focus_trace::other_view(ov);
+                }
+                if (ignored) {
+                    ++staleIgnored;
+                    continue;
+                }
                 ++otherViews;
                 continue;
             }
@@ -12484,8 +12555,8 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     }
     if (intoRoom)
         enter_room();
-    swap(vs, vsTwin);
-    swap(ps, psTwin);
+    swap(vs, vsTwin, false);
+    swap(ps, psTwin, true);
     struct LeaveRoom {
         bool on;
         ~LeaveRoom() {
@@ -13206,8 +13277,9 @@ int api_focus_test_cut_floats(const ApiFocusTestGeometry& g, bool uv, int outW_,
     // as focus_cb's cut branches, in its order: the UV minimum beside its maximum, the targets' pairs kept, the eye's
     // pairs, the right eye's UV transform, then single values
     for (int i = 0; i < n; ++i) {
-        if (valueMap.cutUv && eye == 1 && (i & 1) == 0 && cut_uv_rect(in, static_cast<size_t>(i), static_cast<size_t>(n), out)) {
-            ++changed;
+        if (valueMap.cutUv && (i & 1) == 0 && cut_edge_rect(in, static_cast<size_t>(i), static_cast<size_t>(n), eye, out)) {
+            changed += 4;
+            i += 3;
             continue;
         }
         if ((i & 1) == 0 && i + 1 < n) {
@@ -14183,6 +14255,25 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     c.toneSingleClaim = GetPrivateProfileIntW(L"experiment", L"acc_tone_single_claim", 1, ini) != 0;
     // Phase 6 (default 0, flipped with the others): the cut rewrites the eye's normalised values (fixCutUv)
     c.cutUvRewrite = GetPrivateProfileIntW(L"experiment", L"acc_cut_uv_rewrite", 0, ini) != 0;
+    c.mirrorStaleView = GetPrivateProfileIntW(L"experiment", L"acc_mirror_stale_view", 0, ini) != 0;
+    // Phase 7 (P1): every [experiment] acc_* key as this process read it, and from which file (accset5: a key set in the
+    // per-game copy, which a launch doesn't read for [experiment], never reached the game)
+    {
+        std::vector<wchar_t> section(32768);
+        const DWORD n = GetPrivateProfileSectionW(L"experiment", section.data(), static_cast<DWORD>(section.size()), ini);
+        std::string line;
+        for (const wchar_t* k = section.data(); k < section.data() + n && *k; k += wcslen(k) + 1) {
+            if (_wcsnicmp(k, L"acc_", 4) != 0)
+                continue;
+            for (const wchar_t* ch = k; *ch; ++ch)
+                line += *ch < 128 ? static_cast<char>(*ch) : '?';
+            line += ' ';
+        }
+        std::string path;
+        for (const wchar_t* ch = ini; ch && *ch; ++ch)
+            path += *ch < 128 ? static_cast<char>(*ch) : '?';
+        simqvfr::logf("acc fixes loaded (from %s): %s", path.c_str(), line.empty() ? "(no acc_ key)" : line.c_str());
+    }
     c.settingsAbSeconds =
         std::min(3600u, static_cast<unsigned>(GetPrivateProfileIntW(L"experiment", L"acc_settings_ab_seconds", 0, ini)));
     focus_trace::configure(ini);  // [experiment] acc_settings_trace (default 0): the settings resilience trace
@@ -14222,6 +14313,7 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
         fixToneNoGap = c.toneNoGapTarget;
         fixToneSingle = c.toneSingleClaim;
         fixCutUv = c.cutUvRewrite;
+        fixMirrorStale = c.mirrorStaleView;
         roomEverFit = roomOffNotified = false;
         roomLostMs = -1;
         focus_trace::start();  // (with acc_settings_trace: the settings snapshot; acc_settings_ab_seconds' A/B)

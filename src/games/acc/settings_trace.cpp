@@ -675,7 +675,7 @@ std::vector<Step> parse_steps(const std::string& bytes, std::string* errors) {
         const std::string line = trim(text.substr(at, end - at));
         at = end + 1;
         ++lineNo;
-        if (line.empty() || line[0] == '#')
+        if (line.empty() || line[0] == '#' || lower(line).rfind("require:", 0) == 0)  // (require: parse_requires)
             continue;
         std::vector<std::string> parts;
         size_t from = 0;
@@ -715,12 +715,14 @@ std::vector<Step> parse_steps(const std::string& bytes, std::string* errors) {
                 s.restore = false;
             else if (f == "nochange")
                 s.change = false;
+            else if (f.rfind("halves ", 0) == 0 && std::atoi(f.c_str() + 7) >= 8 && std::atoi(f.c_str() + 7) <= 600)
+                s.halvesSeconds = static_cast<unsigned>(std::atoi(f.c_str() + 7));  // (phase 7: "halves 40", 20 s each)
             else
                 bad = true;
         }
         if (bad) {
             if (errors)
-                *errors += (errors->empty() ? "" : "; ") + std::string("line ") + std::to_string(lineNo) + " (flags: norestore, nochange)";
+                *errors += (errors->empty() ? "" : "; ") + std::string("line ") + std::to_string(lineNo) + " (flags: norestore, nochange, halves N)";
             continue;
         }
         out.push_back(std::move(s));
@@ -730,6 +732,8 @@ std::vector<Step> parse_steps(const std::string& bytes, std::string* errors) {
 
 double StepScript::half_ms(int k) const {
     const Step& s = at(k);
+    if (s.halvesSeconds)
+        return std::max(kHalfMs, s.halvesSeconds * 500.0);
     return !s.change && s.waitGiven ? std::max(kHalfMs, s.waitSeconds * 500.0) : kHalfMs;
 }
 
@@ -1107,6 +1111,90 @@ std::vector<std::string> PictureWindow::tick() {
     }
     for (unsigned& k : nv_)
         k = 0;
+    return out;
+}
+
+std::string PictureWindow::verdict() const {
+    if (!n_)
+        return "no sample";
+    PictureSample m;
+    for (int v = 0; v < kPictureViews; ++v)
+        if (nv_[v]) {
+            m.valid[v] = true;
+            m.luma[v] = sum_.luma[v] / nv_[v];
+            m.black[v] = sum_.black[v] / nv_[v];
+        }
+    char b[320];
+    const double hi = std::max(m.luma[0], m.luma[1]), lo = std::min(m.luma[0], m.luma[1]);
+    const bool within = m.valid[0] && m.valid[1] && (hi <= kBlackLuma || (hi - lo) / hi <= kPictureDiffer);
+    std::string gap = "not measured (no samples of both kinds)";
+    if (focusN_[0] && focusN_[1]) {
+        const double a = (focusSum_[1][0] + focusSum_[1][1]) / (2.0 * focusN_[1]), o = (focusSum_[0][0] + focusSum_[0][1]) / (2.0 * focusN_[0]);
+        const double h2 = std::max(a, o);
+        char g[96];
+        std::snprintf(g, sizeof(g), "%s (%.3f with the mirror View vs %.3f without)",
+                      h2 > kBlackLuma && std::fabs(a - o) / h2 > kPictureDiffer ? "yes" : "no", a, o);
+        gap = g;
+    }
+    std::snprintf(b, sizeof(b), "eye L/R within 25%% %s (%.3f/%.3f), black share eye L %.0f%% eye R %.0f%%, focus mirror-frame gap %s",
+                  within ? "yes" : "no", m.luma[0], m.luma[1], m.black[0] * 100, m.black[1] * 100, gap.c_str());
+    return b;
+}
+
+void OtherViews::add(const OtherView& v, bool mirrorFrame) {
+    char k[200];
+    std::snprintf(k, sizeof(k), "%s %s%d View %dx%d %s%s%s", v.draw.c_str(), v.stage.c_str(), v.slot, v.viewW, v.viewH,
+                  v.what.c_str(), v.unusedStage ? ", its stage without a shader" : "", v.ignored ? " (ignored)" : "");
+    ++by_[mirrorFrame ? 1 : 0][k];
+}
+
+std::vector<std::string> OtherViews::lines() {
+    std::vector<std::string> out;
+    if (by_[0].empty() && by_[1].empty()) {
+        out.push_back("acc pipeline: other Views on prepass/base draws: none this window");
+        return out;
+    }
+    std::string l = "acc pipeline: other Views on prepass/base draws";
+    for (int f = 1; f >= 0; --f) {
+        l += f ? ", mirror frames:" : " / other frames:";
+        if (by_[f].empty())
+            l += " none";
+        bool first = true;
+        for (const auto& [k, n] : by_[f]) {
+            l += (first ? " " : "; ") + k + " x" + std::to_string(n);
+            first = false;
+        }
+        by_[f].clear();
+    }
+    out.push_back(l);
+    return out;
+}
+
+std::vector<std::pair<std::string, std::string>> parse_requires(const std::string& bytes) {
+    std::vector<std::pair<std::string, std::string>> out;
+    const std::string text = plain_text(bytes);
+    size_t at = 0;
+    while (at < text.size()) {
+        size_t end = text.find('\n', at);
+        if (end == std::string::npos)
+            end = text.size();
+        const std::string line = trim(text.substr(at, end - at));
+        at = end + 1;
+        if (lower(line).rfind("require:", 0) != 0)
+            continue;
+        std::string rest = line.substr(8);
+        size_t from = 0;
+        while (from <= rest.size()) {
+            size_t comma = rest.find(',', from);
+            if (comma == std::string::npos)
+                comma = rest.size();
+            const std::string item = trim(rest.substr(from, comma - from));
+            const size_t eq = item.find('=');
+            if (eq != std::string::npos && eq > 0)
+                out.emplace_back(trim(item.substr(0, eq)), trim(item.substr(eq + 1)));
+            from = comma + 1;
+        }
+    }
     return out;
 }
 

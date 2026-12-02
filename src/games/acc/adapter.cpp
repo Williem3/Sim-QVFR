@@ -91,6 +91,9 @@ double room_factor(const Views4Layout& l, int setting, double maxFactor) {
 class AccAdapter final : public simqvfr::games::GameAdapter {
 public:
     const simqvfr::games::GameInfo* info() const override { return &kGame; }
+    // The hang watch: 60 s with no frame (ACC's first OpenXR session lives about 30 s without a frame before ACC
+    // destroys it and makes another: at the default 30 s the watch fired on it, a false hang dump, accset4 11:31:23)
+    unsigned hang_watch_s() const override { return 60; }
     bool qvfr_composable() const override { return false; }    // not by the D3D12 compositor:
     bool qvfr_compose_d3d11() const override { return true; }  // ACC is D3D11
     // ACC's QVFR, the API path (api_focus.h): ACC draws its own two eyes at the periphery's size, the focus views are our

@@ -1344,6 +1344,19 @@ target_include_directories(acc_cut_picture_test PRIVATE src ${THIRD_PARTY}/openx
 target_compile_definitions(acc_cut_picture_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(acc_cut_picture_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(acc_cut_picture_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+# Phase 7 (accset6): the cut's rewrite audited on accset5's real constant dumps (tests/fixtures/acc-dumps).
+sim_qvfr_test(acc_cut_audit_test tests/acc_cut_audit_test.cpp)
+target_include_directories(acc_cut_audit_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(acc_cut_audit_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
+  SIM_QVFR_ACC_DUMP_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/acc-dumps")
+target_compile_options(acc_cut_audit_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(acc_cut_audit_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+# Phase 7 (accset6): a package's ACC keys as its launch hands them to the game (the launcher's launch settings and run copy).
+sim_qvfr_test(acc_package_keys_test tests/acc_package_keys_test.cpp)
+target_include_directories(acc_package_keys_test PRIVATE src)
+target_compile_definitions(acc_package_keys_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_package_keys_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(acc_package_keys_test PRIVATE sim_qvfr_launcher_shared)
 
 # The one test program: every test and check above (sim_qvfr_test), run by name (tests/tests_main.cpp.in).
 get_property(_tests GLOBAL PROPERTY SIM_QVFR_TESTS)

@@ -6,15 +6,19 @@
 #   instruction  what the headset's card says (Step k/N: INSTRUCTION)
 #   norestore    no "Put it back" card: the change stays for the next steps
 #   nochange     nothing to change: the step's fixes ON / OFF halves start at its card
+#   halves N     its fix ON and fix OFF halves together N s (20 s each for 40)
 #   a leading "seconds |" field: how long the card waits for the change (20 s if not given); for a "nochange"
 #                step: its two halves together (30: 15 s fix ON, then 15 s fix OFF)
-# User-paced: each step waits for the change (the trace sees it, Ctrl+Alt+N, or its wait passes), then 8 s with the
-# fixes ON and 8 s OFF (a capture and the four views' pictures in each, logs\pictures), then "Put it back" waits the
-# same way (15 s at most). The cards say "fix ON" / "fix OFF": acc_cut_uv_rewrite flips with the other fixes.
-# accset5, launch 1 of 3 (1 - Launch DLSS on.cmd): DLSS on, your own settings otherwise (Epic, AA FXAA).
+# A "require:" line names the keys this launch must have read (the package root's sim-qvfr.ini): the session logs
+# "acc fixes: the steps file requires ..." and, when one is not as required, the headset says "Build not set up right"
+# and the self-check fails.
+# User-paced: each step waits for the change (the trace sees it, Ctrl+Alt+N, or its wait passes), then its fix ON and
+# fix OFF halves (8 s each unless given; a capture, the pictures and the constant dumps in each; a verdict line at the
+# end of fix ON), then "Put it back" waits the same way (15 s at most).
+# accset6, launch 1 of 3 (1 - Launch DLSS on.cmd): DLSS on, your own settings otherwise (Epic, AA FXAA).
+require: acc_api_focus=1, acc_settings_trace=1, acc_settings_steps=1, acc_room_no_dlss=1, acc_scene_colour_any_format=1, acc_tone_any_final_format=1, acc_tone_no_gap_target=1, acc_tone_single_claim=1, acc_cut_uv_rewrite=1, acc_mirror_stale_view=1
 
 20 | Baseline | Change nothing: just drive (fix ON, then fix OFF) | norestore | nochange
+Mirrors quality: lowest | Set Mirrors quality to its lowest, then watch the focus area for flicker (20 s fix ON, 20 s fix OFF) | halves 40
 Mirrors quality: one step down | Lower Mirrors quality by one step
-Mirrors quality: lowest | Set Mirrors quality to its lowest
 Effects: Mid | Set Effects quality to Mid
-AA: the other mode | Set Anti-aliasing to another mode (not the one you drive with)

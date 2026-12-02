@@ -175,6 +175,9 @@ struct ApiFocusConfig {
     // Phase 6 ([experiment] acc_cut_uv_rewrite, default 0; flipped with the others): the cut rewrites the eye's
     // normalised values (output ratios, the right eye's centre in pixels, its UV minimum beside its maximum)
     bool cutUvRewrite = false;
+    // Phase 7 ([experiment] acc_mirror_stale_view, default 0; flipped with the others): a View that is no eye's, bound
+    // only in the pixel stage of a draw with no pixel shader, doesn't make the draw another View's (ACC's mirror frames)
+    bool mirrorStaleView = false;
     // [experiment] acc_settings_ab_seconds (default 0: off): both fixes flipped together every this many seconds (on,
     // off, on, ...), each flip logged, shown in the headset and captured once; the ledger's fixes= says which.
     unsigned settingsAbSeconds = 0;

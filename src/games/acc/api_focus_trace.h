@@ -64,15 +64,17 @@ void picture_line(const std::string& line);  // a picture written or refused, lo
 void mirror_draw(const settings_trace::MirrorDraw& d);
 ID3D11Texture2D* mirror_image();
 bool mirror_this_frame();  // the frame being drawn drew the mirror View (so far)  // the mirror View's image (the texture of its size it was copied into), or null
-// The constant dumps (C3): this frame records every bound buffer's floats from the scene's end on; the cut left off.
+// The constant dumps (C3): this frame records every bound buffer's floats from the scene's end on, ours beside them.
 bool cb_dump_now();
-bool cut_off_for_dump(uint64_t frame);  // the dump's second frame: the cut left off for it
+// Phase 7 (F4): a View that is no eye's met on a prepass or base draw (per window, mirror frames apart).
+void other_view(const settings_trace::OtherView& v);
 
 // Tests.
 std::vector<settings_trace::Field> latest_ledger();
 std::vector<settings_trace::Field> logged_ledger();
 void set_files_for_test(const settings_trace::Files& files);
-void capture_for_test(uint64_t frame);  // a capture armed at that frame (as Ctrl+Alt+K does, 3 frames on)
+void capture_for_test(uint64_t frame);
+void cb_dump_for_test(uint64_t frame);  // the constant dumps at that frame (a step capture's)  // a capture armed at that frame (as Ctrl+Alt+K does, 3 frames on)
 std::wstring last_record_path();
 void set_steps_for_test(const std::wstring& path);  // the steps file (else games\acc\acc-settings-steps.txt)
 bool wanted_for_test();                             // [experiment] acc_settings_trace as configured

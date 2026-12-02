@@ -1,4 +1,4 @@
-// Phase 6 (accset5) offline checks, beside the WARP rig's variants (tests/acc_settings_variants_test.cpp):
+﻿// Phase 6 (accset5) offline checks, beside the WARP rig's variants (tests/acc_settings_variants_test.cpp):
 //   - acc_cut_uv_rewrite (games/acc/api_focus.cpp build_value_map, cut_uv_rect): the cut's value map with the fix off
 //     and on, at accset4's own sizes. Launch 3 (FSR at 67%: eyes 2796x2246 in 5592x2248, handed over at 4172x3351, the
 //     cut 696x559): FSR's EASU constants as AMD's FsrEasuConOffset writes them (con0 = input viewport / output, 0.5 x
@@ -18,7 +18,9 @@
 #include <vector>
 
 #include "games/acc/api_focus.h"
+#include "games/acc/game.h"
 #include "games/acc/settings_trace.h"
+#include "games/adapter.h"
 
 namespace st = acc::settings_trace;
 using Microsoft::WRL::ComPtr;
@@ -271,6 +273,8 @@ int SIM_QVFR_TEST_MAIN() {
         check(wall.find("with the mirror View 0.200/0.200 (2), without 0.450/0.450 (2)") != std::string::npos &&
                   wall.find("focus L 56% darker on frames with the mirror View") != std::string::npos,
               "the focus views darker on the mirror's frames: split in the picture line and named in a was, now line");
+        // F5: ACC's hang watch 60 s (its first OpenXR session lives about 30 s without a frame)
+        check(simqvfr::games::adapter_for(&acc::kGame).hang_watch_s() == 60, "ACC's hang watch waits 60 s for a frame");
         const float f[3] = {0.5f, 0, 1.25f};
         check(st::cb_dump_line("ps", 0, 2048, f, 3) == "  cb ps0 2048 B: 0.5 0 1.25 (3 floats)", "the constant dump line");
     }

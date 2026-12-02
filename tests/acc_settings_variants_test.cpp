@@ -83,6 +83,15 @@ const Variant kVariants[] = {
     {"room-fsr-ratios-nouv", "no DLSS, FSR at 67% with the real EASU constants, acc_cut_uv_rewrite off (the break)"},
     {"room-fxaa-uvrect", "no DLSS, the room, each eye's tone pass clamping to its UV rectangle, acc_cut_uv_rewrite on"},
     {"room-fxaa-uvrect-nouv", "no DLSS, the room, the tone pass clamping to its UV rectangle, acc_cut_uv_rewrite off (the break)"},
+    // Phase 7 (accset6): FSR at accset5's own proportions (room 4.02 at FSR's 67%: the focus pair 1.9 peripheries wide),
+    // the rest of the eye targets filled with a marker colour each frame (the eyes handed over must hold none of it)
+    {"room-fsr-ratios-real", "FSR 67%, the room at 4.02 (accset5's), marker colour outside the drawn eye, acc_cut_uv_rewrite on"},
+    {"room-fsr-ratios-real-nouv", "FSR 67%, the room at 4.02, marker colour outside the drawn eye, acc_cut_uv_rewrite off"},
+    // ACC's mirror at its lowest quality: its View drawn on alternate frames into the eye depth and left bound in the
+    // pixel stage while the main view's depth-only prepass runs (accset5 launch 1 step 3), with acc_mirror_stale_view on
+    // and off
+    {"mirror-stale", "a mirror View on alternate frames left in the pixel stage over the prepass, acc_mirror_stale_view on"},
+    {"mirror-stale-nofix", "a mirror View on alternate frames left in the pixel stage over the prepass, acc_mirror_stale_view off"},
 };
 // The variants the fixes take: with them on every step claimed, with them off these steps missed.
 struct Fixed {
@@ -293,6 +302,11 @@ int run_variant(const std::string& name, bool fixesOff) {
     const bool noGapFinal = name == "taa-no-gap" || name == "room-taa",
                room = name.rfind("room-", 0) == 0 && name.find("-noroom") == std::string::npos;
     float peripheryW = 128, peripheryH = 96, focusW = 78, focusH = 60;
+    const bool realRoom = name.find("-real") != std::string::npos;  // (accset5's room 4.02 at FSR's 67%)
+    if (realRoom) {
+        focusW = 246;
+        focusH = 184;
+    }
     if (name.find("-150x80") != std::string::npos) {
         peripheryW = 192, peripheryH = 144, focusW = 62, focusH = 48;
     } else if (name.find("-250x40") != std::string::npos) {
@@ -312,7 +326,8 @@ int run_variant(const std::string& name, bool fixesOff) {
         while (acc::room_x(static_cast<int>(std::round(peripheryW * renderShare)), 2 + 16) + 2 * static_cast<int>(focusW) + 2 >
                2 * static_cast<int>(std::round(peripheryW * renderShare * roomFactor)) + 4)  // (plan_focus_size's margin 16; the rig's targets 2W + 4)
             roomFactor += 0.01;
-    const int mirror = name == "mirror-1024" ? 1024 : name == "mirror-4096" ? 4096 : 0;
+    const bool mirrorStale = name.rfind("mirror-stale", 0) == 0;
+    const int mirror = name == "mirror-1024" || mirrorStale ? 1024 : name == "mirror-4096" ? 4096 : 0;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
@@ -340,7 +355,7 @@ int run_variant(const std::string& name, bool fixesOff) {
     acc::focus_trace::set_files_for_test(files);
     {  // the trace by its key, as the game's ini sets it (api_focus_config reads it once a process)
         std::ofstream ini(dir / L"trace.ini", std::ios::binary | std::ios::trunc);
-        ini << "[experiment]\r\nacc_settings_trace=1\r\n";
+        ini << "[experiment]\r\nacc_settings_trace=" << (name.find("-nodiag") != std::string::npos ? 0 : 1) << "\r\n";
     }
     acc::focus_trace::configure((dir / L"trace.ini").c_str());
     acc::settings_trace::clear_recent_lines();
@@ -357,7 +372,8 @@ int run_variant(const std::string& name, bool fixesOff) {
     if (room) {  // MVR as the package runs it (api_focus_config: acc_mvr=1), Sim-QVFR's instancing (no NVAPI on WARP)
         {
             std::ofstream ini(dir / L"mvr.ini", std::ios::binary | std::ios::trunc);
-            ini << "[experiment]\r\nacc_settings_trace=1\r\nacc_mvr=1\r\nacc_mvr_software=1\r\n";
+            ini << "[experiment]\r\nacc_settings_trace=" << (name.find("-nodiag") != std::string::npos ? 0 : 1)
+                << "\r\nacc_mvr=1\r\nacc_mvr_software=1\r\n";
         }
         (void)acc::api_focus_config((dir / L"mvr.ini").c_str());
         config.shaders = true;  // (the vertex shaders' code kept at creation: their twins)
@@ -367,6 +383,7 @@ int run_variant(const std::string& name, bool fixesOff) {
     config.toneNoGapTarget = !fixesOff;
     config.toneSingleClaim = !fixesOff;
     config.cutUvRewrite = !fixesOff && !noUv;  // (phase 6: acc_cut_uv_rewrite, off for the -nouv runs)
+    config.mirrorStaleView = !fixesOff && name.find("-nofix") == std::string::npos;  // (phase 7: acc_mirror_stale_view)
     if (!acc::api_focus_start(device.Get(), config)) {
         std::printf("SETUP api_focus_start failed\n");
         return 3;
@@ -584,6 +601,7 @@ int run_variant(const std::string& name, bool fixesOff) {
     const int kFrames = 40;
     const uint64_t captureAt = 8;
     acc::focus_trace::capture_for_test(captureAt);
+    acc::focus_trace::cb_dump_for_test(captureAt);  // (phase 7: the constant dumps too; -nodiag runs without any)
     for (int frame = 0; frame < kFrames; ++frame) {
         const float g[2][2] = {{0, 0}, {0, 0}};
         const bool gv[2] = {true, true};
@@ -602,7 +620,7 @@ int run_variant(const std::string& name, bool fixesOff) {
         context->PSSetSamplers(0, 1, sampler.GetAddressOf());
         const float black[4] = {};
         context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 0.0f, 0);
-        if (mirror) {
+        if (mirror && (!mirrorStale || frame % 2 == 1)) {
             if (SUCCEEDED(context->Map(mirrorView.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
                 fill_view(static_cast<float*>(m.pData), 2048, 0.4, 0, mirrorW, mirrorH, bw, bh, 1.0f);
                 context->Unmap(mirrorView.Get(), 0);
@@ -617,6 +635,8 @@ int run_variant(const std::string& name, bool fixesOff) {
             const D3D11_RECT msc = {0, 0, static_cast<LONG>(mirrorW), static_cast<LONG>(mirrorH)};
             context->RSSetViewports(1, &mvp);
             context->RSSetScissorRects(1, &msc);
+            if (mirrorStale)  // (its base pass's View left in the pixel stage)
+                context->PSSetConstantBuffers(0, 3, mirrorCbs);
             context->DrawInstanced(9, 2, 0, 0);
             context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 0.0f, 0);
         }
@@ -748,8 +768,8 @@ int run_variant(const std::string& name, bool fixesOff) {
         if (fsrRatios)  // (UE's transient targets: nothing left of an earlier frame outside what this one draws)
             for (int e = 0; e < 2; ++e)
                 if (toneRtv[e]) {
-                    const float clearBlack[4] = {0, 0, 0, 1};
-                    context->ClearRenderTargetView(toneRtv[e].Get(), clearBlack);
+                    const float marker[4] = {1, 0, 1, 1};  // (magenta: what no eye handed over may hold)
+                    context->ClearRenderTargetView(toneRtv[e].Get(), marker);
                 }
         for (int e = 0; e < 2; ++e) {
             const float x = e == 0 ? 0.0f : w + gap;
@@ -869,7 +889,7 @@ int run_variant(const std::string& name, bool fixesOff) {
                     mean_of(upTex[0].Get(), 0, OW, OH), mean_of(upTex[1].Get(), OW, 2 * OW, OH),
                     mean_of(finalTex.Get(), 0, OW, OH), mean_of(finalTex.Get(), OW, 2 * OW, OH));
     }
-    if (lastAtlas && name.rfind("room-", 0) == 0) {
+    if (lastAtlas && (name.rfind("room-", 0) == 0 || mirrorStale)) {
         D3D11_TEXTURE2D_DESC ad{};
         lastAtlas->GetDesc(&ad);
         ad.Usage = D3D11_USAGE_STAGING;
@@ -897,6 +917,23 @@ int run_variant(const std::string& name, bool fixesOff) {
                     mean[v] = n ? sum / n : -1;
                 }
                 std::printf("ATLASVIEWS left eye %.1f, right eye %.1f, left focus %.1f, right focus %.1f\n", mean[0], mean[1], mean[2], mean[3]);
+                // the views bit for bit (the diagnostics-off run must give the same), and the marker colour in the eyes
+                for (int v = 0; v < 4; ++v) {
+                    const UINT x0 = static_cast<UINT>(lastUv[v][0] * ad.Width), y0 = static_cast<UINT>(lastUv[v][1] * ad.Height);
+                    const UINT x1 = static_cast<UINT>((lastUv[v][0] + lastUv[v][2]) * ad.Width), y1 = static_cast<UINT>((lastUv[v][1] + lastUv[v][3]) * ad.Height);
+                    uint64_t hash = 1469598103934665603ull;
+                    unsigned marker = 0;
+                    for (UINT y = y0; y < y1 && y < ad.Height; ++y)
+                        for (UINT x = x0; x < x1 && x < ad.Width; ++x) {
+                            const uint8_t* px = static_cast<const uint8_t*>(map.pData) + y * map.RowPitch + x * 4;
+                            for (int c = 0; c < 4; ++c)
+                                hash = (hash ^ px[c]) * 1099511628211ull;
+                            marker += px[0] > 200 && px[1] < 40 && px[2] > 200 ? 1 : 0;
+                        }
+                    std::printf("ATLASHASH%d %016llx\n", v, static_cast<unsigned long long>(hash));
+                    if (v < 2)
+                        std::printf("ATLASMARKER%d %u\n", v, marker);
+                }
                 // each eye's cell on a 16 x 12 grid of its centres (the same picture whatever its size)
                 for (int v = 0; v < 2; ++v) {
                     std::printf("ATLASGRID%d", v);
@@ -1080,6 +1117,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     }
     std::printf("\n| variant | fixes | steps claimed | steps missed | replayed roles agree |\n|---|---|---|---|---|\n");
     std::string details;
+    double mirrorFix[3] = {-1, 0, 0}, mirrorNoFix[3] = {-1, 0, 0};  // focus mean, prepass, base (the last frame)
     for (const Variant& v : kVariants) {
         const Fixed* fx = fixed_of(v.name);
         for (const bool off : {false, true}) {
@@ -1175,6 +1213,64 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                 if (std::strstr(v.name, "-nouv"))
                     check(nouvDiffers, tag + ": without acc_cut_uv_rewrite an eye differs from the run without the room (the "
                                              "rig shows the break it fixes)");
+            }
+            // phase 7: FSR at accset5's room: no marker pixel in the eyes with the rewrite, some without it
+            if (std::strstr(v.name, "-real") && !off) {
+                const std::vector<std::string> m0 = lines_with(r.out, "ATLASMARKER0 "), m1 = lines_with(r.out, "ATLASMARKER1 ");
+                const unsigned a0 = m0.empty() ? 99999u : static_cast<unsigned>(std::atoi(m0[0].c_str())),
+                               a1 = m1.empty() ? 99999u : static_cast<unsigned>(std::atoi(m1[0].c_str()));
+                std::printf("     MARKER %s: eye 0 %u, eye 1 %u marker pixels\n", v.name, a0, a1);
+                if (std::strstr(v.name, "-nouv"))
+                    check(!m0.empty() && !m1.empty() && a0 + a1 > 0, tag + ": without the rewrite the eyes hold the marker colour (outside the "
+                                                                    "drawn eye: " + std::to_string(a0 + a1) + " pixels)");
+                else
+                    check(!m0.empty() && !m1.empty() && a0 == 0 && a1 == 0, tag + ": no pixel outside the drawn eye in the eyes handed over (" + std::to_string(a0) +
+                                                  ", " + std::to_string(a1) + ")");
+            }
+            // phase 7 (P2): the same run with every diagnostic off gives the same picture bit for bit
+            if (std::strcmp(v.name, "room-fsr-ratios") == 0 && !off) {
+                const ChildRun quiet = run_child("room-fsr-ratios-nodiag", false);
+                bool same = true;
+                std::string hashes;
+                for (int k = 0; k < 4; ++k) {
+                    const std::string key = "ATLASHASH" + std::to_string(k) + " ";
+                    const std::vector<std::string> ha = lines_with(r.out, key.c_str()), hb = lines_with(quiet.out, key.c_str());
+                    same = same && !ha.empty() && !hb.empty() && ha[0] == hb[0];
+                    hashes += (k ? ", " : "") + (ha.empty() ? std::string("?") : ha[0]) + "/" + (hb.empty() ? std::string("?") : hb[0]);
+                }
+                std::printf("     NODIAG view hashes with/without the diagnostics: %s\n", hashes.c_str());
+                check(same, tag + ": the four views handed over bit for bit the same with every diagnostic off");
+            }
+            // phase 7 (F4): the mirror left in the pixel stage: the focus views keep their geometry with the fix, lose it
+            // without (the last frame is a mirror frame)
+            if (std::strncmp(v.name, "mirror-stale", 12) == 0 && !off) {
+                const std::vector<std::string> views = lines_with(r.out, "ATLASVIEWS ");
+                double le = 0, re = 0, lf = -1, rf = -1;
+                if (!views.empty())
+                    sscanf_s(views[0].c_str(), "left eye %lf, right eye %lf, left focus %lf, right focus %lf", &le, &re, &lf, &rf);
+                const uint64_t pp = ledgerLine.empty() ? 0 : std::strtoull(ledgerLine[0].substr(ledgerLine[0].find(" prepass=") + 9).c_str(), nullptr, 10);
+                const uint64_t bb = ledgerLine.empty() ? 0 : std::strtoull(ledgerLine[0].substr(ledgerLine[0].find(" base=") + 6).c_str(), nullptr, 10);
+                std::printf("     MIRRORSTALE %s: focus %.1f/%.1f, eyes %.1f/%.1f, the last frame's prepass redraws %llu, base %llu\n",
+                            v.name, lf, rf, le, re, static_cast<unsigned long long>(pp), static_cast<unsigned long long>(bb));
+                if (std::strstr(v.name, "-nofix")) {
+                    mirrorNoFix[0] = lf;
+                    mirrorNoFix[1] = static_cast<double>(pp);
+                    mirrorNoFix[2] = static_cast<double>(bb);
+                } else {
+                    mirrorFix[0] = lf;
+                    mirrorFix[1] = static_cast<double>(pp);
+                    mirrorFix[2] = static_cast<double>(bb);
+                }
+                if (mirrorFix[0] >= 0 && mirrorNoFix[0] >= 0) {
+                    check(mirrorFix[1] >= mirrorFix[2], "mirror-stale: with acc_mirror_stale_view the mirror frame's prepass is redrawn (" +
+                                                            std::to_string(mirrorFix[1]) + " of " + std::to_string(mirrorFix[2]) + ")");
+                    const bool reproduced = mirrorNoFix[1] < mirrorNoFix[2] &&
+                                            std::fabs(mirrorNoFix[0] - mirrorFix[0]) > 0.25 * std::max(mirrorFix[0], mirrorNoFix[0]);
+                    std::printf("     MIRRORSTALE the skip %s in the rig (without the fix: prepass %.0f of base %.0f, focus %.1f; with it %.1f)\n",
+                                reproduced ? "REPRODUCED" : "NOT reproduced", mirrorNoFix[1], mirrorNoFix[2], mirrorNoFix[0], mirrorFix[0]);
+                    check(reproduced, "mirror-stale-nofix: without the fix the mirror frame's prepass isn't redrawn and the focus "
+                                      "views change (the flicker)");
+                }
             }
             if (std::strcmp(v.name, "tone-10bit-eyes8") == 0 && !off) {
                 const std::vector<std::string> pix = lines_with(r.out, "ATLASPIX ");

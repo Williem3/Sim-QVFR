@@ -282,6 +282,7 @@ struct Step {
     std::string title, instruction;
     bool restore = true, change = true;
     bool waitGiven = false;  // the leading seconds given: for a "nochange" step, the length of its two halves together
+    unsigned halvesSeconds = 0;  // "halves N": its fix ON and OFF halves together N s (any step), 0: as above
 };
 // The steps file: one step per line, "title | instruction [| norestore] [| nochange]" (a leading "seconds |" field: the
 // wait for the change instead of 20 s; for a "nochange" step: the two halves together, 30 = 15 s fix ON then 15 s OFF);
@@ -371,6 +372,9 @@ public:
     // ("acc picture: was ..., now ... (TROUBLE)") when the window's trouble is new (not the previous window's).
     std::vector<std::string> tick();
     unsigned samples() const { return n_; }
+    // Phase 7: what "fixed" means, from the samples so far (not cleared): "eye L/R within 25% yes (0.130/0.121), black
+    // share eye L 24% eye R 20%, focus mirror-frame gap no (0.221 vs 0.219)"; "no sample" without any.
+    std::string verdict() const;
 
 private:
     PictureSample sum_{};
@@ -445,6 +449,28 @@ public:
 private:
     uint64_t used_ = 0;
 };
+
+// Phase 7 (F4): a View that is no eye's met on a prepass or base draw (the draw then isn't redrawn for the focus views,
+// unless acc_mirror_stale_view ignores it): the draw's kind, the stage and slot it is bound in, its size, what it draws
+// into, whether that stage has no shader on the draw, whether it was ignored.
+struct OtherView {
+    std::string draw, stage, what;
+    int slot = 0, viewW = 0, viewH = 0;
+    bool unusedStage = false, ignored = false;
+};
+class OtherViews {
+public:
+    void add(const OtherView& v, bool mirrorFrame);
+    // "acc pipeline: other Views on prepass/base draws, mirror frames: prepass ps2 View 1024x256 into the eye depth, its
+    // stage without a shader x N (ignored x M); ... / other frames: ...", or "... none this window". Cleared.
+    std::vector<std::string> lines();
+
+private:
+    std::map<std::string, uint64_t> by_[2];  // [0] other frames, [1] mirror frames
+};
+
+// Phase 7 (P1): a steps file's "require: key=value, key=value" lines (what the launch needs the build to have read).
+std::vector<std::pair<std::string, std::string>> parse_requires(const std::string& text);
 
 // The constant dumps (C3): a buffer's floats as one line, "  cb ps0 2048 B: 0.5 0 0.6703 ... (512 floats)".
 std::string cb_dump_line(const char* stage, int slot, unsigned bytes, const float* f, size_t n);
