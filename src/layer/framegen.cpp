@@ -208,6 +208,21 @@ struct GpuTiming {
 
 FramegenWarpSettings warpSettings;  // framegen_configure (launch)
 
+// How the reactive mask holds frame N's pixel (FramegenWarpSettings::reactiveBits), for the log.
+std::string reactive_mode_text(int bits, float threshold) {
+    char t[160];
+    if (bits == kWarpReactiveThresholdMode)
+        std::snprintf(t, sizeof(t), "by the game's mask's value over %.2f (framegen_reactive_bits=threshold: "
+                      "framegen_reactive_threshold)", threshold);
+    else if (bits == 0)
+        std::snprintf(t, sizeof(t), "never (framegen_reactive_bits 0: the mask off, nothing held)");
+    else
+        std::snprintf(t, sizeof(t), "held fully where the mask's byte has one of the bits 0x%02x (framegen_reactive_bits; "
+                      "the threshold not used)", bits);
+    return t;
+}
+std::string reactive_mode_text() { return reactive_mode_text(warpSettings.reactiveBits, warpSettings.reactiveThreshold); }
+
 
 struct WarpPass {
     bool tried = false, ready = false;
@@ -242,13 +257,19 @@ struct WarpPass {
     // Of the warped, with a reactive mask (and with the focus view's own); counted pixels held as reactive, in the box.
     uint64_t reactiveEyes = 0, focusReactiveEyes = 0, reactiveHeld = 0, focusReactiveHeld = 0;
     bool reactiveSeen = false;  // a mask came this session: its line every window from then on
-    // The reactive mask's first read-back (its nonzero share, once per eye): a staging copy, read without waiting.
+    // The mask's bytes over the counted pixels with a mask (the warp's counts 14-15 and its histogram): [0] outside the
+    // focus box, [1] in it; the counted pixels, and each nonzero byte's.
+    uint64_t maskCounted[2] = {};
+    uint64_t maskHist[2][256] = {};
+    // The reactive mask's read-back (its nonzero share and its bytes, per eye): the first, then one each stats window
+    // (done cleared at the window's end); a staging copy, read without waiting.
     struct ReactiveProbe {
         Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
         unsigned w = 0, h = 0;
         bool pending = false, done = false;
         int tries = 0;
+        int reads = 0;  // read back so far this session
     };
     ReactiveProbe reactiveProbe[2];
     // The colour check's memory: per eye, two real frames' composed eye's luma at half size (frame N's, kept by
@@ -292,7 +313,8 @@ struct WarpConstants {
     float hrel0[4], hrel1[4], hrel2[4], head[4];
     float snap[4];
     float hm0[4], hm1[4], hm2[4], hmTan[4], hmPrev[4], hmSize[4], hmMisc[4];  // push_ps: WarpHead (head_vector)
-    float react[4];  // the reactive mask: the outer view's on, the focus view's on, the threshold
+    float react[4];  // the reactive mask: the outer view's on, the focus view's on, the threshold, its bits
+    float react2[4];  // framegen_debug_reactive on
 };
 
 struct Framegen {
@@ -802,17 +824,17 @@ bool warp_ready(ID3D11Device* device) {
     cb.Usage = D3D11_USAGE_DEFAULT;
     cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     D3D11_BUFFER_DESC counts{};
-    counts.ByteWidth = 64;  // 16 counters (the shader's byte offsets 0-60)
+    counts.ByteWidth = kWarpCountsTotal * 4;  // 16 counters (the shader's byte offsets 0-60), the mask's histogram
     counts.Usage = D3D11_USAGE_DEFAULT;
     counts.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
     counts.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
     D3D11_UNORDERED_ACCESS_VIEW_DESC uav{};
     uav.Format = DXGI_FORMAT_R32_TYPELESS;
     uav.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-    uav.Buffer.NumElements = 16;
+    uav.Buffer.NumElements = kWarpCountsTotal;
     uav.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
     D3D11_BUFFER_DESC staging{};
-    staging.ByteWidth = 64;
+    staging.ByteWidth = kWarpCountsTotal * 4;
     staging.Usage = D3D11_USAGE_STAGING;
     staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     D3D11_SAMPLER_DESC sd{};
@@ -839,10 +861,10 @@ bool warp_ready(ID3D11Device* device) {
     logf("framegen: extrapolation ready (half a game frame on along the game's vectors, a push map at the vectors' size, "
          "%d fixed-point steps, still under %.2f px; push at most %d%% of the view's width; suppression %d: unsettled over "
          "%.2f px, or %.1f px apart and %.2fx farther; the colour check from a luma mismatch of %.2f, against the real frame "
-         "before at half size; a reactive mask (the game's, e.g. its DLSS bias mask: particles, smoke, spray) holds frame "
-         "N's own pixel by its value over %.2f (framegen_reactive_threshold); debug %d%s)",
+         "before at half size; a reactive mask (the game's, e.g. its DLSS bias mask: particles, smoke, spray) keeps frame "
+         "N's own pixel %s; debug %d%s)",
          kWarpIterations, kWarpStill, warpSettings.motionLimitPercent, warpSettings.suppression, t.residualPx, t.motionPx, t.depthRatio,
-         kWarpColourMismatch, warpSettings.reactiveThreshold, warpSettings.debug,
+         kWarpColourMismatch, reactive_mode_text().c_str(), warpSettings.debug,
          warpSettings.debug == 1 ? ": tints: green moved, red suppressed, cyan held by the colour check, magenta an edge, "
                                    "yellow held as reactive (and the game's UI mask)"
          : warpSettings.debug == 2 ? ": the push as colour; yellow held as reactive (and the game's UI mask)"
@@ -872,6 +894,12 @@ void warp_counts_read(ID3D11DeviceContext* context) {
         w.uiHeld += u[5];
         w.reactiveHeld += u[12];
         w.focusReactiveHeld += u[13];
+        w.maskCounted[0] += u[14];
+        w.maskCounted[1] += u[15];
+        if (u[14] || u[15])
+            for (int b = 0; b < 2; ++b)
+                for (int v = 1; v < 256; ++v)
+                    w.maskHist[b][v] += u[kWarpHistogramOffset + b * 256 + v];
         if (fg.ringCount - w.readSeq[i] < static_cast<uint64_t>(Framegen::kRing)) {  // still in the ring: its numbers
             Framegen::SlotRecord& r = fg.ring[w.readSeq[i] % Framegen::kRing];
             r.sampled = u[0];
@@ -1151,11 +1179,13 @@ void reactive_probe_read(ID3D11DeviceContext* context) {
             continue;
         }
         uint64_t nonzero = 0, over = 0, decoded = 0;
+        uint64_t byteCount[256] = {};  // its texels' bytes (an 8-bit unorm mask's value x 255: its flags)
         double sum = 0;
         float largest = 0;
         unsigned bytes = 0;
         float v = 0;
         bool known = true;
+        const int bits = warpSettings.reactiveBits;
         for (unsigned y = 0; y < p.h && known; ++y) {
             const auto* row = static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch;
             for (unsigned x = 0; x < p.w; ++x) {
@@ -1165,7 +1195,10 @@ void reactive_probe_read(ID3D11DeviceContext* context) {
                 }
                 ++decoded;
                 nonzero += v != 0 ? 1 : 0;
-                over += warp_reactive_weight(v, warpSettings.reactiveThreshold) > 0 ? 1 : 0;
+                const unsigned b = static_cast<unsigned>(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f));
+                ++byteCount[b];
+                over += bits == kWarpReactiveThresholdMode ? (warp_reactive_weight(v, warpSettings.reactiveThreshold) > 0 ? 1 : 0)
+                                                           : static_cast<uint64_t>(warp_reactive_bit_hold(b, bits));
                 sum += v;
                 largest = std::max(largest, v);
             }
@@ -1174,15 +1207,26 @@ void reactive_probe_read(ID3D11DeviceContext* context) {
         p.pending = false;
         p.staging.Reset();
         const double n = decoded ? static_cast<double>(decoded) : 1.0;
-        if (!known)
-            logf("framegen: reactive mask, eye %d, first read back: %ux%u, format %d not decoded here: its share unknown", e,
-                 p.w, p.h, static_cast<int>(p.format));
+        const char* which = p.reads++ ? "read back" : "first read back";
+        if (!known) {
+            logf("framegen: reactive mask, eye %d, %s: %ux%u, format %d not decoded here: its share unknown", e, which, p.w,
+                 p.h, static_cast<int>(p.format));
+            continue;
+        }
+        char held[96];
+        if (bits == kWarpReactiveThresholdMode)
+            std::snprintf(held, sizeof(held), "over the threshold %.2f", warpSettings.reactiveThreshold);
+        else if (bits == 0)
+            std::snprintf(held, sizeof(held), "held (framegen_reactive_bits 0: nothing held)");
         else
-            logf("framegen: reactive mask, eye %d, first read back (%d slots on): %ux%u format %d: %.2f%% of its texels "
-                 "nonzero, %.2f%% over the threshold %.2f (held as reactive); its largest %.3f, mean %.4f%s",
-                 e, p.tries, p.w, p.h, static_cast<int>(p.format), 100.0 * static_cast<double>(nonzero) / n,
-                 100.0 * static_cast<double>(over) / n, warpSettings.reactiveThreshold, largest, sum / n,
-                 nonzero ? "" : " (all zero in this frame: nothing held until the game marks particles)");
+            std::snprintf(held, sizeof(held), "with one of the bits 0x%02x (held)", bits);
+        logf("framegen: reactive mask, eye %d, %s (%d slots on): %ux%u format %d: %.2f%% of its texels nonzero, %.2f%% %s; "
+             "its largest %.3f, mean %.4f; its bytes: %s%s",
+             e, which, p.tries, p.w, p.h, static_cast<int>(p.format), 100.0 * static_cast<double>(nonzero) / n,
+             100.0 * static_cast<double>(over) / n, held, largest, sum / n,
+             warp_mask_top_bytes(byteCount, decoded, 8).c_str(),
+             nonzero ? "" : " (all zero in this frame: nothing held until the game marks particles)");
+        p.tries = 0;
     }
 }
 
@@ -1335,6 +1379,8 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
         c.react[0] = s.reactive ? 1.0f : 0.0f;
         c.react[1] = focusReactive ? 1.0f : 0.0f;
         c.react[2] = warpSettings.reactiveThreshold;
+        c.react[3] = static_cast<float>(warpSettings.reactiveBits);  // -1 the threshold, 0 off, 1-255 its flags
+        c.react2[0] = warpSettings.debugReactive ? 1.0f : 0.0f;
         ++w.reactiveEyes;
         w.focusReactiveEyes += focusReactive ? 1 : 0;
         if (s.reactive)
@@ -1446,7 +1492,7 @@ void copy_kept(XrSession session) {
         context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
         context->OMSetDepthStencilState(nullptr, 0);
         warp_counts_read(context.Get());
-        const uint32_t zero[16] = {};  // the whole counts buffer (64 bytes)
+        static const uint32_t zero[kWarpCountsTotal] = {};  // the whole counts buffer (counters and histogram)
         context->UpdateSubresource(fg.warp.counts.Get(), 0, nullptr, zero, 0, 0);
     }
     // The composed eyes warped in place: into the output chain's next image, each at its place there, from the image
@@ -1816,9 +1862,9 @@ void log_stats() {
             w.reactiveSeen = true;
             const uint64_t outside = w.sampled > w.focusSampled ? w.sampled - w.focusSampled : 0;
             logf("framegen: reactive: %.2f%% of the counted pixels held as reactive (particles, smoke, spray: frame N's own "
-                 "pixel by the game's mask over %.2f; in the focus box %.2f%% of its counted pixels, outside it %.2f%%); %llu "
+                 "pixel %s; in the focus box %.2f%% of its counted pixels, outside it %.2f%%); %llu "
                  "of %llu eyes warped with a mask (%llu with the focus view's own, else the eye's read in the box)%s",
-                 100.0 * static_cast<double>(w.reactiveHeld) / sampled, warpSettings.reactiveThreshold,
+                 100.0 * static_cast<double>(w.reactiveHeld) / sampled, reactive_mode_text().c_str(),
                  w.focusSampled ? 100.0 * static_cast<double>(w.focusReactiveHeld) / static_cast<double>(w.focusSampled) : 0.0,
                  outside ? 100.0 * static_cast<double>(w.reactiveHeld - std::min(w.reactiveHeld, w.focusReactiveHeld)) /
                                static_cast<double>(outside)
@@ -1826,7 +1872,23 @@ void log_stats() {
                  static_cast<unsigned long long>(w.reactiveEyes), static_cast<unsigned long long>(w.warped),
                  static_cast<unsigned long long>(w.focusReactiveEyes),
                  warpSettings.debug ? "; debug: yellow = held as reactive" : "");
+            // The mask's bytes over the counted pixels with a mask, outside the focus box and in it (the commonest 8):
+            // which flags the game sets where (framegen_debug_reactive shows them in colour).
+            for (int b = 0; b < 2; ++b) {
+                uint64_t nonzero = 0;
+                for (int v = 1; v < 256; ++v)
+                    nonzero += w.maskHist[b][v];
+                w.maskHist[b][0] = w.maskCounted[b] > nonzero ? w.maskCounted[b] - nonzero : 0;
+            }
+            logf("framegen: reactive mask bytes over the counted pixels: outside the focus box (%llu): %s; in the focus box "
+                 "(%llu): %s",
+                 static_cast<unsigned long long>(w.maskCounted[0]), warp_mask_top_bytes(w.maskHist[0], w.maskCounted[0], 8).c_str(),
+                 static_cast<unsigned long long>(w.maskCounted[1]), warp_mask_top_bytes(w.maskHist[1], w.maskCounted[1], 8).c_str());
         }
+        // The masks' read-back again in the next window (its line each window).
+        for (WarpPass::ReactiveProbe& p : w.reactiveProbe)
+            if (!p.pending)
+                p.done = false;
         if (fg.coverSlots || fg.coverThenOnTime || fg.coverThenLate)
             logf("framegen: late-frame covers: %llu (a real frame a refresh late, its next slot generated from it too), "
                  "pushed %.2f of a game frame on average; the real frame after them in its slot %llu, later %llu",
@@ -1859,6 +1921,8 @@ void log_stats() {
     w.warped = w.unwarped = w.sampled = w.suppressed = w.moved = w.edges = w.held = w.checked = w.uiMasked = w.uiHeld = w.inPlace = w.focusWarped = 0;
     w.focusEdges = w.focusSampled = 0;
     w.reactiveEyes = w.focusReactiveEyes = w.reactiveHeld = w.focusReactiveHeld = 0;
+    w.maskCounted[0] = w.maskCounted[1] = 0;
+    std::memset(w.maskHist, 0, sizeof(w.maskHist));
     w.headTakenOut = w.headLeftIn = 0;
     w.fractionSum = 0, w.fractionMin = 1, w.fractionMax = 0;
     w.fractions = 0;
@@ -2225,14 +2289,48 @@ float framegen_reactive_threshold_ini(const wchar_t* ini) {
     return warp_reactive_threshold_of(text);
 }
 
-void framegen_live_reactive(float threshold) {
-    std::lock_guard guard(fg.mutex);
-    if (warpSettings.reactiveThreshold == threshold)
+int framegen_reactive_bits_ini(const wchar_t* ini) {
+    wchar_t text[32] = {};
+    GetPrivateProfileStringW(L"experiment", L"framegen_reactive_bits", L"", text, 32, ini);
+    return warp_reactive_bits_of(text);
+}
+
+bool framegen_debug_reactive_ini(const wchar_t* ini) {
+    return GetPrivateProfileIntW(L"experiment", L"framegen_debug_reactive", 0, ini) != 0;
+}
+
+// framegen_debug_reactive's legend, once a session when it's first on.
+void reactive_legend_log() {
+    static bool logged = false;
+    if (logged || !warpSettings.debugReactive)
         return;
-    logf("live: frame generation's reactive threshold %.2f (was %.2f): frame N's own pixel kept where the game's reactive "
-         "mask is over it",
-         threshold, warpSettings.reactiveThreshold);
-    warpSettings.reactiveThreshold = threshold;
+    logged = true;
+    std::string legend;
+    for (int b = 0; b < 8; ++b)
+        legend += (b ? ", bit " : "bit ") + std::to_string(b) + " (0x" + "0123456789abcdef"[(1 << b) >> 4] +
+                  "0123456789abcdef"[(1 << b) & 15] + ") " + kWarpReactiveBitNames[b];
+    logf("framegen: debug reactive: the generated frames tinted by the reactive mask's flags at each pixel, half over the "
+         "image, whatever framegen_reactive_bits holds: %s; several bits: their colours' mean", legend.c_str());
+}
+
+void framegen_live_reactive(float threshold, int bits, bool debugReactive) {
+    std::lock_guard guard(fg.mutex);
+    if (warpSettings.reactiveThreshold != threshold) {
+        logf("live: frame generation's reactive threshold %.2f (was %.2f)%s", threshold, warpSettings.reactiveThreshold,
+             warpSettings.reactiveBits == kWarpReactiveThresholdMode ? ": frame N's own pixel kept where the game's reactive "
+                                                                       "mask is over it"
+                                                                     : " (not used: framegen_reactive_bits isn't threshold)");
+        warpSettings.reactiveThreshold = threshold;
+    }
+    if (warpSettings.reactiveBits != bits) {
+        warpSettings.reactiveBits = bits;
+        logf("live: frame generation's reactive mask: frame N's own pixel %s", reactive_mode_text().c_str());
+    }
+    if (warpSettings.debugReactive != debugReactive) {
+        warpSettings.debugReactive = debugReactive;
+        logf("live: frame generation's debug reactive tint %s", debugReactive ? "on" : "off");
+        reactive_legend_log();
+    }
 }
 
 int framegen_auto_below_percent() { return warpSettings.autoBelowPercent; }
@@ -2247,6 +2345,8 @@ int framegen_osd_mode() {
         return 0;
     return fg.automatic.mode() == FramegenAutomatic::Mode::Full ? 2 : 1;
 }
+
+bool framegen_capture_on() { return warpSettings.capture; }
 
 bool framegen_dump() {
     if (!experiment.framegen)
@@ -2270,8 +2370,11 @@ bool framegen_dump() {
     }
     // The slot that changed frame N's image most (of those read, within the images' window), and its neighbours' images.
     WarpPass& w = fg.warp;
-    if (!warpSettings.capture || !w.snaps || !w.snapSlots)
+    if (!warpSettings.capture || !w.snaps || !w.snapSlots) {
+        logf("framegen: the glitch capture: no images (%s)", !warpSettings.capture ? "framegen_capture=0: the numbers only"
+                                                           : "its images never made: no slot generated yet, or no memory");
         return true;
+    }
     const uint64_t imagesFrom = fg.ringCount > w.snapSlots ? fg.ringCount - w.snapSlots : 0;
     uint64_t worst = UINT64_MAX;
     double worstShare = -1;
@@ -2313,10 +2416,11 @@ bool framegen_dump() {
         written += snap_write(device, context.Get(), base + 1, file(L"frameN")) ? 1 : 0;
     }
     log_slot("worst", fg.ring[worst % Framegen::kRing]);
+    const std::wstring dir = (std::filesystem::path(log_directory()) / L"captures").wstring();
     logf("framegen: the glitch capture: %d images around the slot that changed frame N most (%.2f%% of counted pixels; "
-         "slot+0), in the logs folder's captures as framegen-%ls-slot*.png (-2..+2: the generated eyes and that slot's frame "
-         "N, both eyes side by side, a sixteenth of their size)",
-         written, 100.0 * worstShare, stamp);
+         "slot+0), saved to %ls as framegen-%ls-slot*.png (-2..+2: the generated eyes and that slot's frame N, both eyes "
+         "side by side, a sixteenth of their size)%s",
+         written, 100.0 * worstShare, dir.c_str(), stamp, written ? "" : " (none written: see the lines above)");
     return true;
 }
 
@@ -2615,6 +2719,8 @@ void framegen_configure(const wchar_t* ini) {
     w.autoCycleSeconds =
         std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_auto_cycle_s", 0, ini)), 0, 600);
     w.reactiveThreshold = framegen_reactive_threshold_ini(ini);
+    w.reactiveBits = framegen_reactive_bits_ini(ini);
+    w.debugReactive = framegen_debug_reactive_ini(ini);
     std::lock_guard guard(fg.mutex);
     warpSettings = w;
     fg.automatic.belowShare = w.autoBelowPercent / 100.0;
@@ -2633,6 +2739,9 @@ void framegen_configure(const wchar_t* ini) {
          w.automatic ? (w.autoCycleSeconds ? " (Automatic: a test cycle, the two states in turn)"
                                            : " (Automatic: the full rate while the game holds it)")
                      : "");
+    logf("experiment: framegen's reactive mask: frame N's own pixel %s; debug tint (framegen_debug_reactive) %s",
+         reactive_mode_text().c_str(), w.debugReactive ? "on" : "off");
+    reactive_legend_log();
     if (w.automatic)
         logf("framegen: Automatic: 2x below %d%% of the refresh, the full rate again with %d%% headroom", w.autoBelowPercent,
              w.autoHeadroomPercent);

@@ -25,7 +25,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cstdio>
 #include <cwchar>
+#include <string>
 
 #include "xr.h"
 
@@ -72,6 +74,16 @@ struct FramegenWarpSettings {
     // The reactive mask's threshold (framegen_reactive_threshold, live): over it, frame N's own pixel kept by the mask's
     // value (warp_reactive_weight).
     float reactiveThreshold = 0.1f;
+    // The reactive mask read as the game's bit flags (framegen_reactive_bits, live; warp_reactive_bits_of): 0 off
+    // (nothing held, the default), 1-255 a texel held fully where its byte has one of these bits (a one-texel bilinear
+    // feather, no partial values blended in), kWarpReactiveThresholdMode the old threshold on its value
+    // (reactiveThreshold). ACE's DLSS bias mask post_process_flags is a flags texture: read as a value, a flag like 0x20
+    // gave a hold of 0.125, frame N's pixel blended with the warped one (the ace-framegen3 run's double image on a
+    // rain-covered windshield).
+    int reactiveBits = 0;
+    // framegen_debug_reactive=1 (live): the generated frames tinted by the mask's flags, a colour per bit
+    // (kWarpReactiveBitColours), half over the image, whatever reactiveBits holds.
+    bool debugReactive = false;
 };
 
 // The reactive mask (games/adapter.h FramegenView::reactive: a DLSS bias mask, ACE's): particles, smoke, spray and
@@ -146,6 +158,65 @@ inline float warp_reactive_threshold_of(const wchar_t* text) {
         return kWarpReactiveThreshold;
     return static_cast<float>(std::clamp(v, 0.0, 1.0));
 }
+
+// framegen_reactive_bits's text as reactiveBits: a byte, decimal or 0x hex (held to 0-255); "threshold" or a negative
+// number: kWarpReactiveThresholdMode; missing or not a number: 0 (off).
+inline constexpr int kWarpReactiveThresholdMode = -1;
+inline int warp_reactive_bits_of(const wchar_t* text) {
+    if (!text)
+        return 0;
+    while (*text == L' ' || *text == L'\t')
+        ++text;
+    if (!*text)
+        return 0;
+    if (_wcsnicmp(text, L"threshold", 9) == 0)
+        return kWarpReactiveThresholdMode;
+    wchar_t* end = nullptr;
+    const long v = std::wcstol(text, &end, 0);
+    if (end == text)
+        return 0;
+    return v < 0 ? kWarpReactiveThresholdMode : static_cast<int>(std::min(v, 255L));
+}
+// A texel's byte as the bit-flag hold reads it: held (1) where it has one of `bits`.
+inline float warp_reactive_bit_hold(unsigned byte, int bits) {
+    return bits > 0 && (byte & static_cast<unsigned>(bits)) ? 1.0f : 0.0f;
+}
+// The bit-flag hold at a point between four texels (h00 its top-left's hold, fx, fy its place between them): bilinear,
+// so a held region's edge is a one-texel ramp, never a partial value inside it.
+inline float warp_reactive_bits_hold(float h00, float h10, float h01, float h11, float fx, float fy) {
+    const float top = h00 + (h10 - h00) * fx, bottom = h01 + (h11 - h01) * fx;
+    return top + (bottom - top) * fy;
+}
+// A mask's bytes (count[v]: texels or counted pixels of byte v, of `total`) as the log has them: the `top` commonest,
+// most first, each "v (0xvv) share%" with its bits; "none" without any.
+inline std::string warp_mask_top_bytes(const uint64_t (&count)[256], uint64_t total, int top) {
+    if (!total)
+        return "none";
+    int order[256];
+    for (int v = 0; v < 256; ++v)
+        order[v] = v;
+    std::stable_sort(order, order + 256, [&](int a, int b) { return count[a] > count[b]; });
+    std::string out;
+    for (int k = 0; k < top && count[order[k]]; ++k) {
+        const int v = order[k];
+        char part[96];
+        int n = std::snprintf(part, sizeof(part), "%s%d (0x%02x", k ? ", " : "", v, v);
+        if (v) {
+            n += std::snprintf(part + n, sizeof(part) - n, ": bit");
+            for (int b = 0; b < 8; ++b)
+                if ((v >> b) & 1)
+                    n += std::snprintf(part + n, sizeof(part) - n, " %d", b);
+        }
+        std::snprintf(part + n, sizeof(part) - n, ") %.2f%%", 100.0 * static_cast<double>(count[v]) / static_cast<double>(total));
+        out += part;
+    }
+    return out.empty() ? "none" : out;
+}
+// framegen_debug_reactive's colours, bit 0 to 7 (several bits: their mean), half over the generated image.
+inline constexpr const char* kWarpReactiveBitNames[8] = {"red", "green", "blue", "yellow", "cyan", "magenta", "white", "orange"};
+// The warp's counts buffer: 16 counters, then the mask's byte histogram of the counted pixels (outside the focus box,
+// then in it: 256 each).
+inline constexpr unsigned kWarpCounters = 16, kWarpHistogramOffset = kWarpCounters, kWarpCountsTotal = kWarpCounters + 512;
 
 inline constexpr float kWarpFraction = 0.5f;  // half a game frame: the generated frame between N and N+1
 
@@ -475,7 +546,9 @@ cbuffer W : register(b0) {
     // render pixels per vector texel (xy) and the render's size (zw), x: on, yz: the view's jitter (texels).
     float4 hm0, hm1, hm2;
     float4 hmTan, hmPrev, hmSize, hmMisc;
-    float4 react;       // the reactive mask (warp_reactive_weight): x the outer view's on, y the focus view's, z threshold
+    float4 react;       // the reactive mask (warp_reactive_weight): x the outer view's on, y the focus view's, z threshold,
+                        // w its bits (reactiveBits: -1 the threshold, 0 off, 1-255 flags held fully)
+    float4 react2;      // x: framegen_debug_reactive (the flags tinted)
 };
 Texture2D<float4> colorIn : register(t0);
 Texture2D<float2> pushIn : register(t1);    // ps: the outer push map; push_ps: the view's vectors
@@ -740,14 +813,42 @@ float4 ui_shown(float4 c, float u) {
         c.rgb = lerp(c.rgb, float3(1, 1, 0), 0.8 * u);
     return c;
 }
-// The reactive mask's hold at output point x (warp_reactive_weight: its value over the threshold, else 0): the outer
-// view's mask where its vectors are read (the jitter added), the focus view's in its box when it has one (else the outer
-// view's there too, through the same geometry).
+// A reactive mask's byte at texel t (its unorm value as the game wrote it: ACE's post_process_flags are bit flags).
+uint mask_byte(Texture2D<float> m, int2 t, float2 tsize) {
+    t = clamp(t, int2(0, 0), int2(tsize) - 1);
+    return uint(round(saturate(m.Load(int3(t, 0))) * 255));
+}
+float bit_hold(uint v, uint bits) { return (v & bits) != 0 ? 1.0 : 0.0; }
+// The flags' hold at texel position tp (texel units, its jitter added; warp_reactive_bits_hold): each of the four
+// nearest texels held fully where its byte has one of the bits, weighted bilinearly: a one-texel feather at a held
+// region's edge (in the focus box the eye's mask, ~7.5 focus pixels a texel, ramps smoothly instead of in squares).
+float bits_hold(Texture2D<float> m, float2 tp, float2 tsize, uint bits) {
+    float2 b = tp - 0.5;
+    float2 f = b - floor(b);
+    int2 i = int2(floor(b));
+    float h00 = bit_hold(mask_byte(m, i, tsize), bits), h10 = bit_hold(mask_byte(m, i + int2(1, 0), tsize), bits);
+    float h01 = bit_hold(mask_byte(m, i + int2(0, 1), tsize), bits), h11 = bit_hold(mask_byte(m, i + int2(1, 1), tsize), bits);
+    return lerp(lerp(h00, h10, f.x), lerp(h01, h11, f.x), f.y);
+}
+// The reactive mask's hold at output point x: off (react.w 0); its flags (react.w 1-255: bits_hold); or its value over
+// the threshold (react.w -1: warp_reactive_weight). The outer view's mask where its vectors are read (the jitter added),
+// the focus view's in its box when it has one (else the outer view's there too, through the same geometry).
 float reactive_at(float2 x) {
-    if (react.x <= 0)
+    if (react.x <= 0 || react.w == 0)
         return 0;
     float2 t = tangents(x);
     float2 uv = outer_uv(t);
+    if (react.w > 0) {
+        uint bits = uint(react.w);
+        float h = inside(uv) ? bits_hold(reactiveIn, uv * size.zw + jit.xy, size.zw, bits) : 0;
+        if (react.y > 0) {
+            float2 fuv;
+            float fw = focus_weight(t, fuv);
+            if (fw > 0)
+                h = lerp(h, bits_hold(focusReactiveIn, fuv * focus.zw + jit.zw, focus.zw, bits), fw);
+        }
+        return h;
+    }
     float r = inside(uv) ? reactiveIn.SampleLevel(linearClamp, (uv * size.zw + jit.xy) / size.zw, 0) : 0;
     if (react.y > 0) {
         float2 fuv;
@@ -756,6 +857,37 @@ float reactive_at(float2 x) {
             r = lerp(r, focusReactiveIn.SampleLevel(linearClamp, (fuv * focus.zw + jit.zw) / focus.zw, 0), fw);
     }
     return r > react.z ? saturate(r) : 0;
+}
+// The mask's byte at output point x, its nearest texel (the focus view's own in its box when it has one): the
+// histogram's and the debug tint's.
+uint mask_byte_at(float2 x) {
+    if (react.x <= 0)
+        return 0;
+    float2 t = tangents(x);
+    if (react.y > 0) {
+        float2 fuv;
+        if (focus_weight(t, fuv) >= 0.5)
+            return mask_byte(focusReactiveIn, int2(floor(fuv * focus.zw + jit.zw)), focus.zw);
+    }
+    float2 uv = outer_uv(t);
+    return inside(uv) ? mask_byte(reactiveIn, int2(floor(uv * size.zw + jit.xy)), size.zw) : 0;
+}
+// framegen_debug_reactive: a colour per flag (kWarpReactiveBitNames; several: their mean), half over the image.
+float4 reactive_tint(float4 c, uint v) {
+    if (v == 0)
+        return c;
+    const float3 bitColour[8] = {float3(1, 0, 0), float3(0, 1, 0), float3(0, 0, 1), float3(1, 1, 0),
+                                 float3(0, 1, 1), float3(1, 0, 1), float3(1, 1, 1), float3(1, 0.5, 0)};
+    float3 sum = 0;
+    float n = 0;
+    [unroll] for (uint b = 0; b < 8; ++b) {
+        if ((v >> b) & 1) {
+            sum += bitColour[b];
+            n += 1;
+        }
+    }
+    c.rgb = lerp(c.rgb, sum / n, 0.5);
+    return c;
 }
 // A counted pixel held as reactive (48), and of those in the focus box (52); debug 1 and 2 tint it yellow.
 float4 reactive_shown(float4 c, float2 qd, float2 q, float r) {
@@ -887,7 +1019,17 @@ float4 ps(float4 pos : SV_Position) : SV_Target0 {
             counts.InterlockedAdd(44, 1);
         if (abs(luma(c) - n) > 0.2)
             counts.InterlockedAdd(inBox ? 28 : 24, 1);
+        // The mask's bytes over the counted pixels with a mask (56 outside the focus box, 60 in it): its nonzero values'
+        // histogram from byte 64 (256 counters outside the box, then 256 in it).
+        if (react.x > 0) {
+            uint v = mask_byte_at(q0);
+            counts.InterlockedAdd(inBox ? 60 : 56, 1);
+            if (v != 0)
+                counts.InterlockedAdd(64 + (inBox ? 1024 : 0) + v * 4, 1);
+        }
     }
+    if (react2.x > 0)
+        c = reactive_tint(c, mask_byte_at(qd * size.xy / dsz.xy));
     if (misc.z == 2 && ui.y > 0)
         c.rgb = lerp(c.rgb, float3(0.6, 0.2, 1.0), 0.35);
     return c;

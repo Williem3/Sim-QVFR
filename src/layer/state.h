@@ -270,6 +270,8 @@ struct LiveSettings {
     bool fgAutomatic = false;
     int fgAutoBelow = 95, fgAutoHeadroom = 25;
     float fgReactiveThreshold = 0.1f;  // [experiment] framegen_reactive_threshold (live)
+    int fgReactiveBits = 0;            // [experiment] framegen_reactive_bits (live; framegen_warp.h warp_reactive_bits_of)
+    bool fgDebugReactive = false;      // [experiment] framegen_debug_reactive (live)
     double focusFraction = 0.35, focusFractionY = 0, feather = 0.10, cornerRadius = 0;
     FocusShape shape;  // focus_shape.h; with corners the box's corner radius is not used
     bool border = false, gaze = true;

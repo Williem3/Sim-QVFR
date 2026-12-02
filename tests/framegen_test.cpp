@@ -1031,6 +1031,36 @@ int SIM_QVFR_TEST_MAIN() {
         check(warp_reactive_threshold_of(L"2") == 1.0f && warp_reactive_threshold_of(L"-1") == 0.0f,
               "reactive threshold: held to 0-1");
         check(FramegenWarpSettings{}.reactiveThreshold == kWarpReactiveThreshold, "reactive threshold: 0.1 by default");
+        // framegen_reactive_bits: the mask read as the game's bit flags (ACE's post_process_flags).
+        check(FramegenWarpSettings{}.reactiveBits == 0 && !FramegenWarpSettings{}.debugReactive,
+              "reactive bits: off by default (nothing held), no tint");
+        check(warp_reactive_bits_of(L"0x20") == 0x20 && warp_reactive_bits_of(L"32") == 32 &&
+                  warp_reactive_bits_of(L" 0x0C") == 12 && warp_reactive_bits_of(L"511") == 255,
+              "reactive bits: decimal or hex, held to a byte");
+        check(warp_reactive_bits_of(L"") == 0 && warp_reactive_bits_of(nullptr) == 0 && warp_reactive_bits_of(L"abc") == 0 &&
+                  warp_reactive_bits_of(L"0") == 0,
+              "reactive bits: missing or not a number: off");
+        check(warp_reactive_bits_of(L"threshold") == kWarpReactiveThresholdMode &&
+                  warp_reactive_bits_of(L"-1") == kWarpReactiveThresholdMode,
+              "reactive bits: 'threshold' or negative: the old threshold on the value");
+        check(warp_reactive_bit_hold(0x20, 0x20) == 1 && warp_reactive_bit_hold(0x24, 0x04) == 1 &&
+                  warp_reactive_bit_hold(0x20, 0x04) == 0 && warp_reactive_bit_hold(0, 0xff) == 0 &&
+                  warp_reactive_bit_hold(0xff, 0) == 0,
+              "reactive bits: a texel held fully where it has one of the bits, else not at all");
+        check(warp_reactive_bits_hold(1, 1, 1, 1, 0.3f, 0.7f) == 1 && warp_reactive_bits_hold(0, 0, 0, 0, 0.5f, 0.5f) == 0,
+              "reactive bits: inside a held region all of it, outside none (no partial values)");
+        check(std::fabs(warp_reactive_bits_hold(1, 0, 1, 0, 0.25f, 0.5f) - 0.75f) < 1e-6f &&
+                  std::fabs(warp_reactive_bits_hold(1, 0, 0, 0, 0.5f, 0.5f) - 0.25f) < 1e-6f,
+              "reactive bits: a one-texel bilinear feather at its edge (each corner's flag test, then weighted)");
+        {
+            uint64_t hist[256] = {};
+            hist[0] = 900, hist[0x20] = 80, hist[0x05] = 20;
+            const std::string top = warp_mask_top_bytes(hist, 1000, 8);
+            check(top == "0 (0x00) 90.00%, 32 (0x20: bit 5) 8.00%, 5 (0x05: bit 0 2) 2.00%",
+                  ("mask bytes: the commonest first, with their bits: " + top).c_str());
+            const uint64_t none[256] = {};
+            check(warp_mask_top_bytes(none, 0, 8) == "none", "mask bytes: none counted");
+        }
         // The read-back's texels (the mask's nonzero share in the log).
         float v = -1;
         unsigned bytes = 0;

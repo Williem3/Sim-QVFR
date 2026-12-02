@@ -249,6 +249,8 @@ bool framegen_osd(double& realFps, double& totalFps, double& slotGpuMs, double& 
 // The frame capture hotkey with frame generation on: the last ~2 s of slots between (times, fraction, head, what each
 // eye had) into the log. False: frame generation off.
 bool framegen_dump();
+// [experiment] framegen_capture=1 (the glitch capture's images kept for framegen_dump).
+bool framegen_capture_on();
 // The game's xrWaitFrame returned to it (any path; frame generation's Automatic 2x measures its work from here).
 void framegen_game_waited(int64_t predictedDisplayPeriod, double waitMs);
 // The headset menu's frame generation settings, live: Automatic (else Fixed 2x), 2x below this share of the refresh, the
@@ -257,7 +259,11 @@ void framegen_live_automatic(bool automatic, int belowPercent, int headroomPerce
 // [experiment] framegen_reactive_threshold (0-1, default 0.1; framegen_warp.h warp_reactive_weight) as the ini has it, and
 // applied live (its own line when it changes).
 float framegen_reactive_threshold_ini(const wchar_t* ini);
-void framegen_live_reactive(float threshold);
+// [experiment] framegen_reactive_bits (warp_reactive_bits_of: -1 the threshold, 0 off, 1-255 the flags held) and
+// framegen_debug_reactive (the flags tinted in the generated frames) as the ini has them; all three applied live.
+int framegen_reactive_bits_ini(const wchar_t* ini);
+bool framegen_debug_reactive_ini(const wchar_t* ini);
+void framegen_live_reactive(float threshold, int bits, bool debugReactive);
 // The headset's refresh as frame generation last saw it (Hz; 0 not yet).
 double framegen_refresh_hz();
 int framegen_auto_below_percent();
@@ -294,6 +300,9 @@ void hotkeys_changed(const Hotkeys& h);
 bool key_held(const KeyCombo& key);
 bool pad_held(HotkeyAction action);
 bool hotkey_held(HotkeyAction action);
+// `action`'s key held whether or not the game's window is in front (frame generation's capture: the headset on, the
+// game's window not always the foreground one); the second: whether the game's window is.
+bool hotkey_held_anywhere(HotkeyAction action, bool& gameFocused);
 std::wstring menu_hint();
 std::wstring hotkey_footer(bool helmetOn);
 

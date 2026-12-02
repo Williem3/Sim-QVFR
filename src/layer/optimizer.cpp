@@ -215,9 +215,22 @@ void frame_capture_poll() {
     if (!experiment.d3d11CaptureHotkey && !experiment.pixCaptureHotkey && !experiment.replayCensusHotkey &&
         !experiment.framegen)
         return;
-    const bool held = hotkey_held(HotkeyAction::FrameCapture);
+    // Frame generation's glitch capture (framegen_capture=1) takes the key whether or not the game's window is in front:
+    // the ace-framegen3 run's press saved nothing and left no line (ACE's window not the foreground one, the likely
+    // reason); each press logged with that.
+    bool focused = true;
+    const bool held = experiment.framegen && framegen_capture_on() ? hotkey_held_anywhere(HotkeyAction::FrameCapture, focused)
+                                                                   : hotkey_held(HotkeyAction::FrameCapture);
     const bool pressed = held && !frameCaptureHotkeyHeld;
     frameCaptureHotkeyHeld = held;
+    if (pressed && experiment.framegen)
+        logf("framegen: the frame capture hotkey pressed (the game's window %s)",
+             focused ? "in front" : "not in front: taken for frame generation's capture all the same");
+    if (!focused) {  // the rest only with the game's window in front, as before
+        if (pressed)
+            framegen_dump();
+        return;
+    }
     // replay_census_hotkey (ACE's API path, development builds): the next two frames' draws by pipeline into the log,
     // and ACE's eye image with the composed output into the logs folder's captures.
     FocusImages* images = pressed && experiment.replayCensusHotkey ? focus_images() : nullptr;
