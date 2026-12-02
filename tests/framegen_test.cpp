@@ -10,6 +10,8 @@
 // state at once (as Pimax seemed to): without a sleep the game starts before its slot's wake-up; with one it is held
 // to it, every missed slot throttled, never early. The guards' order. Then the layer's own
 // xrWaitFrame with [experiment] framegen=1 in a game that isn't LMU: the runtime's wait as it is.
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -682,6 +684,102 @@ int SIM_QVFR_TEST_MAIN() {
         const float x = -m[2], y = -m[5], z = -m[8];  // frame N's (0, 0, -1) in the frame before's eye
         check(close_to(x, -1, 1e-5) && close_to(y, 0, 1e-5) && close_to(z, 0, 1e-5),
               "a quarter turn left: frame N's forward was the frame before's left");
+    }
+    {  // The head-only reprojection (WarpHead, warp_head_vector): a still world point's vector as a game whose vectors
+       // carry the head's motion would give it, from two camera poses; what's left after taking the head out.
+        const auto quat = [](float ax, float ay, float az, float angle, float (&q)[4]) {
+            const float n = std::sqrt(ax * ax + ay * ay + az * az), s = std::sin(angle / 2) / n;
+            q[0] = ax * s, q[1] = ay * s, q[2] = az * s, q[3] = std::cos(angle / 2);
+        };
+        const float tan[4] = {-1.2f, 0.9f, 1.0f, -1.0f}, prevTan[4] = {-1.1f, 1.0f, 0.95f, -1.05f};
+        const float w = 1000, h = 900;
+        // The camera's view of a world point P: its render pixel and distance (false: behind it).
+        const auto project = [&](const float (&m)[9], const float (&p)[3], const float (&t)[4], const float (&world)[3],
+                                 float& px, float& py, float& dist) {
+            const float d[3] = {world[0] - p[0], world[1] - p[1], world[2] - p[2]};
+            float v[3];
+            for (int r = 0; r < 3; ++r)
+                v[r] = m[0 * 3 + r] * d[0] + m[1 * 3 + r] * d[1] + m[2 * 3 + r] * d[2];
+            if (v[2] >= 0)
+                return false;
+            dist = -v[2];
+            px = (v[0] / dist - t[0]) / (t[1] - t[0]) * w;
+            py = (t[2] - v[1] / dist) / (t[2] - t[3]) * h;
+            return true;
+        };
+        // The world point drawn at render pixel (x, y), `dist` along the camera's forward axis.
+        const auto unproject = [&](const float (&m)[9], const float (&p)[3], float x, float y, float dist, float (&world)[3]) {
+            const float d[3] = {(tan[0] + x / w * (tan[1] - tan[0])) * dist, (tan[2] - y / h * (tan[2] - tan[3])) * dist, -dist};
+            for (int r = 0; r < 3; ++r)
+                world[r] = p[r] + m[r * 3 + 0] * d[0] + m[r * 3 + 1] * d[1] + m[r * 3 + 2] * d[2];
+        };
+        // The residual at pixel (x, y) of a still point `dist` away, the cameras `now` and `before` (each a frame and a
+        // position), the depth given to the reprojection `given` (1e30: none).
+        const auto residual = [&](const float (&mc)[9], const float (&pc)[3], const float (&mp)[9], const float (&pp)[3],
+                                  float x, float y, float dist, float given) {
+            float world[3], bx = 0, by = 0, bd = 0;
+            unproject(mc, pc, x, y, dist, world);
+            if (!project(mp, pp, prevTan, world, bx, by, bd))
+                return 1e9f;
+            const Vec2 seen{bx - x, by - y};  // the game's vector: towards the frame before, render pixels
+            const Vec2 head = warp_head_vector(warp_head(mc, pc, mp, pp, prevTan), tan, w, h, x, y, given);
+            return std::hypot(seen.x - head.x, seen.y - head.y);
+        };
+        float qc[4], qp[4], mc[9], mp[9];
+        quat(0.2f, 1.0f, 0.1f, 0.35f, qc);
+        quat(0.25f, 1.0f, -0.05f, 0.31f, qp);  // ~2.5 degrees of turn (yaw and a little pitch, roll) between the frames
+        warp_view_frame(qc, nullptr, mc);
+        warp_view_frame(qp, nullptr, mp);
+        const float pc[3] = {0.1f, 1.2f, -0.3f}, still[3] = {0.1f, 1.2f, -0.3f}, moved[3] = {0.13f, 1.19f, -0.32f};
+        float worst = 0, worstNoDepth = 0;
+        for (const float x : {50.0f, 500.0f, 950.0f})
+            for (const float y : {40.0f, 450.0f, 870.0f}) {
+                worst = std::max(worst, residual(mc, pc, mp, still, x, y, 7.0f, 7.0f));
+                worstNoDepth = std::max(worstNoDepth, residual(mc, pc, mp, still, x, y, 7.0f, 1e30f));
+            }
+        check(worst < 0.01f && worstNoDepth < 0.01f,
+              "a pure head turn: no residual motion, with or without the depth (the turn needs none)");
+        // The turn the game's vector held: tens of pixels, all of it the head's.
+        {
+            float world[3], bx, by, bd;
+            unproject(mc, pc, 500, 450, 7.0f, world);
+            check(project(mp, still, prevTan, world, bx, by, bd) && std::hypot(bx - 500, by - 450) > 20,
+                  "the turn moved the point tens of pixels in the game's vectors");
+        }
+        float moveWorst = 0, moveNoDepth = 0;
+        for (const float x : {50.0f, 500.0f, 950.0f})
+            for (const float y : {40.0f, 450.0f, 870.0f}) {
+                moveWorst = std::max(moveWorst, residual(mc, pc, mp, moved, x, y, 1.5f, 1.5f));
+                moveNoDepth = std::max(moveNoDepth, residual(mc, pc, mp, moved, x, y, 1.5f, 1e30f));
+            }
+        check(moveWorst < 0.01f, "a head turn and move: no residual with the point's depth");
+        check(moveNoDepth > 1.0f, "a head move needs the depth (without it, near points keep a residual)");
+        // A focus view turned against its eye (its frame E R^T): the same, in its own tangents.
+        const float rot[9] = {0.9950042f, 0, 0.0998334f, 0, 1, 0, -0.0998334f, 0, 0.9950042f};
+        float fc[9], fp[9];
+        warp_view_frame(qc, rot, fc);
+        warp_view_frame(qp, rot, fp);
+        check(residual(fc, pc, fp, moved, 300, 600, 3.0f, 3.0f) < 0.01f,
+              "a turned focus view: no residual for a still point either");
+        // A moving car: what's left is its own motion, the head's taken out.
+        {
+            float world[3], bx, by, bd;
+            unproject(mc, pc, 500, 450, 10.0f, world);
+            const float before[3] = {world[0] - 0.4f, world[1], world[2]};  // 0.4 m to the right since the frame before
+            check(project(mp, still, prevTan, before, bx, by, bd), "the car in view the frame before");
+            const Vec2 head = warp_head_vector(warp_head(mc, pc, mp, still, prevTan), tan, w, h, 500, 450, 10.0f);
+            float carX, carY, carD;
+            float mp0[9];
+            warp_view_frame(qc, nullptr, mp0);
+            check(project(mp0, pc, tan, before, carX, carY, carD), "the car seen from this frame's camera");
+            const Vec2 left{(bx - 500) - head.x, (by - 450) - head.y};
+            const Vec2 own{(carX - 500), (carY - 450)};  // its own motion, from where the camera stands now
+            check(std::hypot(left.x - own.x, left.y - own.y) < 0.15f * std::hypot(own.x, own.y) && std::hypot(left.x, left.y) > 5,
+                  "a moving car: its own motion left, the head's taken out");
+        }
+        WarpHead off;
+        const Vec2 none = warp_head_vector(off, tan, w, h, 500, 450, 7.0f);
+        check(none.x == 0 && none.y == 0, "headRemoved (WarpHead off): nothing taken out");
     }
     {  // The soft suppression: no share below half the thresholds, all of it above one and a half, rising between.
         const WarpThresholds t = warp_thresholds(90);

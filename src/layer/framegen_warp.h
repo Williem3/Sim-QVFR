@@ -282,6 +282,72 @@ inline void warp_turn(const float before[4], const float now[4], float m[9]) {
             m[r * 3 + c] = b[0 * 3 + r] * n[0 * 3 + c] + b[1 * 3 + r] * n[1 * 3 + c] + b[2 * 3 + r] * n[2 * 3 + c];
 }
 
+// Head-only reprojection (a game whose vectors carry the head's own motion: FramegenView::headRemoved false, ACE's DLSS
+// vectors). The warp extrapolates the world's motion only (the runtime reprojects the head), so before the push each
+// texel's vector has the head's part taken out: where a still world point drawn there stood in the frame before's view,
+// from the two real frames' view poses (and the frame before's tangents), as a vector in the view's render pixels
+// towards it, the same convention as the game's. The turn needs no depth; the move takes the texel's distance (its depth
+// through the depth terms; none, at the sky: the turn alone). A pure head motion leaves no residual: the world stands
+// still in the generated frame, as it should. A game that takes the head out itself (LMU) never runs this.
+struct WarpHead {
+    bool on = false;
+    float turn[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};  // this view's frame -> the frame before's view frame (rows)
+    float move[3] = {};                          // this view's position in the frame before's view frame (m)
+    float prevTan[4] = {};                       // the frame before's view tangents: left, right, up, down
+};
+
+// A view's frame -> the space its pose is in (rows), from its orientation (x, y, z, w); for a focus view whose frame is
+// turned against its eye by `rotation` (EyeComposition::rotation: the eye's frame -> the focus view's), that turn too.
+inline void warp_view_frame(const float q[4], const float* rotation, float m[9]) {
+    float e[9];
+    warp_quat_matrix(q, e);
+    if (!rotation) {
+        for (int i = 0; i < 9; ++i)
+            m[i] = e[i];
+        return;
+    }
+    for (int r = 0; r < 3; ++r)  // E R^T: the focus frame -> the eye's -> the space
+        for (int c = 0; c < 3; ++c)
+            m[r * 3 + c] = e[r * 3 + 0] * rotation[c * 3 + 0] + e[r * 3 + 1] * rotation[c * 3 + 1] + e[r * 3 + 2] * rotation[c * 3 + 2];
+}
+
+// The head's motion between two real frames for one view: its frame now (`mc`, position `pc`) and the frame before's
+// (`mp`, `pp`), both in the same space, and the frame before's tangents.
+inline WarpHead warp_head(const float mc[9], const float pc[3], const float mp[9], const float pp[3], const float (&prevTan)[4]) {
+    WarpHead h;
+    h.on = true;
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            h.turn[r * 3 + c] = mp[0 * 3 + r] * mc[0 * 3 + c] + mp[1 * 3 + r] * mc[1 * 3 + c] + mp[2 * 3 + r] * mc[2 * 3 + c];
+    const float d[3] = {pc[0] - pp[0], pc[1] - pp[1], pc[2] - pp[2]};
+    for (int r = 0; r < 3; ++r)
+        h.move[r] = mp[0 * 3 + r] * d[0] + mp[1 * 3 + r] * d[1] + mp[2 * 3 + r] * d[2];
+    for (int i = 0; i < 4; ++i)
+        h.prevTan[i] = prevTan[i];
+    return h;
+}
+
+// The head's own motion at render pixel (x, y) of a view (its tangents `tan`, `w` x `h` render pixels; the pixel's
+// distance along the view's forward axis, 1e30 or more: none), as the game's vector for a still world point there would
+// be: towards the frame before, in render pixels, x right and y down. The shader's head_vector.
+inline Vec2 warp_head_vector(const WarpHead& hm, const float (&tan)[4], float w, float h, float x, float y, float distance) {
+    if (!hm.on)
+        return {};
+    const float d[3] = {tan[0] + x / w * (tan[1] - tan[0]), tan[2] - y / h * (tan[2] - tan[3]), -1};
+    float r[3];
+    for (int i = 0; i < 3; ++i) {
+        r[i] = hm.turn[i * 3] * d[0] + hm.turn[i * 3 + 1] * d[1] + hm.turn[i * 3 + 2] * d[2];
+        if (distance < 1e29f)
+            r[i] += hm.move[i] / distance;
+    }
+    if (r[2] > -1e-6f)
+        return {};  // behind the frame before's view: nothing to take out
+    const float tx = r[0] / -r[2], ty = r[1] / -r[2];
+    const float px = (tx - hm.prevTan[0]) / (hm.prevTan[1] - hm.prevTan[0]) * w;
+    const float py = (hm.prevTan[2] - ty) / (hm.prevTan[2] - hm.prevTan[3]) * h;
+    return {px - x, py - y};
+}
+
 // The warp's passes, per eye into the layer's chain:
 // - push_ps, at the vectors' own size (one per view: the outer view's, and the focus view's): each texel's push in the
 //   output's pixels (the vectors scaled, against them, by this slot's fraction, clamped to the limit). No dilation: a
@@ -323,6 +389,11 @@ cbuffer W : register(b0) {
     float4 hrel0, hrel1, hrel2;  // the generated slot's eye -> frame N's (rows): the head's turn to the slot
     float4 head;        // xyz: the slot's eye position in frame N's eye frame (m); w: on
     float4 snap;        // copy_ps: the part of the eye copied (u0, v0, du, dv of its uv)
+    // push_ps, a game whose vectors carry the head's own motion (WarpHead, warp_head_vector): the view's frame -> the
+    // frame before's (rows xyz; w: its position in the frame before's frame), the view's tangents and the frame before's,
+    // render pixels per vector texel (xy) and the render's size (zw), x: on, yz: the view's jitter (texels).
+    float4 hm0, hm1, hm2;
+    float4 hmTan, hmPrev, hmSize, hmMisc;
 };
 Texture2D<float4> colorIn : register(t0);
 Texture2D<float2> pushIn : register(t1);    // ps: the outer push map; push_ps: the view's vectors
@@ -341,8 +412,25 @@ float distance_of(float d) {
     float den = misc2.z > 0 ? d - misc.w : misc.w - d;
     return abs(den) > 1e-12 ? abs(misc2.x / den) : 1e30;
 }
+// The head's own motion at vector texel `texel` (its centre), in render pixels towards the frame before: where a still
+// world point drawn there stood in the frame before's view (warp_head_vector).
+float2 head_vector(float2 texel) {
+    float2 x = (texel - hmMisc.yz) * hmSize.xy;
+    float3 d = float3(hmTan.x + x.x / hmSize.z * (hmTan.y - hmTan.x), hmTan.z - x.y / hmSize.w * (hmTan.z - hmTan.w), -1);
+    float3 r = float3(dot(hm0.xyz, d), dot(hm1.xyz, d), dot(hm2.xyz, d));
+    float z = distance_of(depthIn.Load(int3(int2(texel), 0)));
+    if (z < 1e29)
+        r += float3(hm0.w, hm1.w, hm2.w) / z;
+    if (r.z > -1e-6)
+        return float2(0, 0);
+    float2 t = r.xy / -r.z;
+    float2 p = float2((t.x - hmPrev.x) / (hmPrev.y - hmPrev.x) * hmSize.z, (hmPrev.z - t.y) / (hmPrev.z - hmPrev.w) * hmSize.w);
+    return p - x;
+}
 float2 push_ps(float4 pos : SV_Position) : SV_Target0 {
     float2 v = pushIn.Load(int3(int2(pos.xy), 0));
+    if (hmMisc.x > 0)  // the head's own motion taken out: the world's alone pushed
+        v -= head_vector(pos.xy);
     float2 f = -dst.w * v * misc.xy;
     float len = length(f);
     return dst.z > 0 && len > dst.z ? f * (dst.z / len) : f;

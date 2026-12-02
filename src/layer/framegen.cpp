@@ -82,6 +82,10 @@ struct KeptFrame {
         float orientation[4] = {0, 0, 0, 1};  // the eye's (its projection view's pose), for the colour check
         float position[3] = {};               // and its position (the head's move to the slot)
         bool headed = false;  // warped to the slot's predicted pose (FramegenWarpSettings::head): submitted with it
+        // The game's vectors with the head's own motion in them (FramegenView::headRemoved false): its part taken out
+        // before the push (framegen_warp.h WarpHead), the outer view's and the focus view's; the focus view's render size.
+        WarpHead head, focusHead;
+        float focusVecW = 0, focusVecH = 0;
         // The game's UI mask (ComposedEyes::uiMask: 1 - coverage, laid out as the views' atlas) and this eye's outer and
         // focus view in it; null: none (the UI warped as the world behind it).
         Microsoft::WRL::ComPtr<ID3D11Texture2D> uiMask;
@@ -239,6 +243,9 @@ struct WarpPass {
     };
     Luma luma[2][2];
     uint64_t inPlace = 0;  // of the warped, drawn into the output chain itself
+    // Of the views pushed, with the head's own motion taken out of their vectors; and those whose vectors carry it but
+    // the frame before's pose wasn't kept (pushed with it in).
+    uint64_t headTakenOut = 0, headLeftIn = 0;
     uint64_t focusWarped = 0;  // of the warped, with the focus view's own vectors in its box
     double fractionSum = 0, fractionMin = 1, fractionMax = 0;  // the push's fraction of the vectors (warp_fraction)
     uint64_t fractions = 0;
@@ -264,6 +271,7 @@ struct WarpConstants {
     float ui[4], uiOuter[4], uiFocus[4];
     float hrel0[4], hrel1[4], hrel2[4], head[4];
     float snap[4];
+    float hm0[4], hm1[4], hm2[4], hmTan[4], hmPrev[4], hmSize[4], hmMisc[4];  // push_ps: WarpHead (head_vector)
 };
 
 struct Framegen {
@@ -349,6 +357,17 @@ struct Framegen {
     uint64_t copySlots = 0;
     bool loggedFirst = false;
     bool threadsLogged = false;  // which threads wait and end the game's frames, said once
+    // Each eye's view as the last real frame submitted it (its display time, pose, outer view's tangents, focus view's
+    // tangents and turn): the frame before's, for taking the head's own motion out of the next frame's vectors (WarpHead).
+    struct EyeRecord {
+        XrTime time = 0;
+        float orientation[4] = {0, 0, 0, 1}, position[3] = {};
+        float outerTan[4] = {};
+        bool focus = false;
+        float focusTan[4] = {}, focusRotation[9] = {};
+    };
+    EyeRecord eyeRecord[2];
+    bool headLogged = false;
 } fg;
 
 
@@ -395,8 +414,36 @@ bool framegen_automatic_idle() {
     return warpSettings.automatic && fg.automatic.mode() == FramegenAutomatic::Mode::Full;
 }
 
+// The head's own motion between the real frame before and this one for eye `v` (its view `view`, composed as `eyes`):
+// from the frame before's record (kept when it was submitted, `displayTime` then), which this frame's replaces. False:
+// no record of the frame before (the first frame, or one that failed between).
+bool head_motion(const XrCompositionLayerProjectionView& view, uint32_t v, const ComposedEyes& eyes, XrTime displayTime,
+                 Framegen::EyeRecord& before) {
+    Framegen::EyeRecord& r = fg.eyeRecord[v];
+    const bool known = r.time > 0 && r.time == fg.realTime;  // the vectors' span: the last real frame the runtime took
+    before = r;
+    r = Framegen::EyeRecord{};
+    r.time = displayTime;
+    r.orientation[0] = view.pose.orientation.x, r.orientation[1] = view.pose.orientation.y;
+    r.orientation[2] = view.pose.orientation.z, r.orientation[3] = view.pose.orientation.w;
+    r.position[0] = view.pose.position.x, r.position[1] = view.pose.position.y, r.position[2] = view.pose.position.z;
+    std::memcpy(r.outerTan, eyes.outerTan[v], sizeof(r.outerTan));
+    r.focus = eyes.focus;
+    std::memcpy(r.focusTan, eyes.focusTan[v], sizeof(r.focusTan));
+    std::memcpy(r.focusRotation, eyes.rotation[v], sizeof(r.focusRotation));
+    return known;
+}
+
+// The head's motion for one view of eye record `now` against `before` (the focus view's: `focus`).
+WarpHead head_of(const Framegen::EyeRecord& now, const Framegen::EyeRecord& before, bool focus) {
+    float mc[9], mp[9];
+    warp_view_frame(now.orientation, focus ? now.focusRotation : nullptr, mc);
+    warp_view_frame(before.orientation, focus ? before.focusRotation : nullptr, mp);
+    return warp_head(mc, now.position, mp, before.position, focus ? before.focusTan : before.outerTan);
+}
+
 // A composed eye of this frame with this frame's vectors: its extrapolation's inputs (Source::warp). Else copied.
-void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptFrame::Source& s) {
+void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptFrame::Source& s, XrTime displayTime) {
     if (warpSettings.mode != FramegenMode::Extrapolate || v > 1)
         return;
     ComposedEyes eyes;
@@ -405,8 +452,19 @@ void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptF
     if (!game ||
         !(v4d3d11_composed_eyes(view.subImage.swapchain, eyes) || framegen_d3d12_composed_eyes(view.subImage.swapchain, eyes)) ||
         !game->framegen_view(static_cast<int>(v), fv) || !fv.fresh || !fv.width || !fv.height ||
-        (fv.motion12 && !framegen_d3d12_inputs(static_cast<int>(v), fv, motion12, depth12)))
+        (fv.motion12 && !framegen_d3d12_inputs(static_cast<int>(v), fv, motion12, depth12))) {
+        if (game && v < 2) {  // the eye's pose kept whatever the vectors (the next frame's frame before)
+            ComposedEyes composed;
+            Framegen::EyeRecord unused;
+            if (v4d3d11_composed_eyes(view.subImage.swapchain, composed) ||
+                framegen_d3d12_composed_eyes(view.subImage.swapchain, composed))
+                head_motion(view, v, composed, displayTime, unused);
+        }
         return;
+    }
+    Framegen::EyeRecord before;
+    const bool beforeKnown = head_motion(view, v, eyes, displayTime, before);
+    const Framegen::EyeRecord& now = fg.eyeRecord[v];
     const auto& outer = eyes.outerTan;
     WarpGeometry& g = s.geometry;
     fov_tangents_of(view.fov, g.outTan);
@@ -436,6 +494,17 @@ void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptF
     s.depthTerms[0] = static_cast<float>(fv.depthTerms[0]);
     s.depthTerms[1] = static_cast<float>(fv.depthTerms[1]);
     s.depthReversed = fv.depthTerms[1] > 0;  // depth = t0 + t1 / distance: falls with distance (1 near) where t1 > 0
+    if (!fv.headRemoved) {  // the game's vectors carry the head's own motion: taken out before the push
+        if (beforeKnown)
+            s.head = head_of(now, before, false);
+        ++(beforeKnown ? fg.warp.headTakenOut : fg.warp.headLeftIn);
+        if (!fg.headLogged) {
+            fg.headLogged = true;
+            log_line("framegen: the game's vectors carry the head's own motion (its mod says so): the warp takes a "
+                     "head-only reprojection out of them (the turn everywhere, the move by each texel's depth), from the "
+                     "two real frames' eye poses and tangents");
+        }
+    }
     s.jitter[0] = fv.jitter[0];
     s.jitter[1] = fv.jitter[1];
     s.orientation[0] = view.pose.orientation.x, s.orientation[1] = view.pose.orientation.y;
@@ -466,6 +535,10 @@ void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptF
         s.focusDepth = ff.depth;
         s.focusTexW = ff.width;
         s.focusTexH = ff.height;
+        s.focusVecW = fw;
+        s.focusVecH = fh;
+        if (!ff.headRemoved && beforeKnown && before.focus)
+            s.focusHead = head_of(now, before, true);
         s.jitter[2] = ff.jitter[0];
         s.jitter[3] = ff.jitter[1];
     }
@@ -501,7 +574,7 @@ bool deep_copy(const XrFrameEndInfo* info, KeptFrame& k) {
                      framegen_d3d12_submitted_image(views[v].subImage.swapchain, &image, &s.format)) &&
                     image) {
                     s.image = image;
-                    warp_source(views[v], v, s);
+                    warp_source(views[v], v, s, info->displayTime);
                     k.sources.push_back(std::move(s));
                 }
             }
@@ -990,6 +1063,23 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
     c.misc2[1] = kWarpStill;
     c.misc2[2] = s.depthReversed ? 1.0f : 0.0f;
     c.jit[0] = s.jitter[0], c.jit[1] = s.jitter[1];  // read where the jittered depth and vectors hold the point
+    // The head's own motion out of the vectors (push_ps head_vector), each view with its own.
+    const auto headConstants = [](WarpConstants& k, const WarpHead& h, const float (&tan)[4], float vecW, float vecH,
+                                  unsigned texW, unsigned texH, float jx, float jy) {
+        k.hmMisc[0] = h.on && texW && texH && vecW > 0 && vecH > 0 ? 1.0f : 0.0f;
+        if (k.hmMisc[0] <= 0)
+            return;
+        for (int r = 0; r < 3; ++r) {
+            float* row = r == 0 ? k.hm0 : r == 1 ? k.hm1 : k.hm2;
+            row[0] = h.turn[r * 3], row[1] = h.turn[r * 3 + 1], row[2] = h.turn[r * 3 + 2], row[3] = h.move[r];
+        }
+        std::memcpy(k.hmTan, tan, sizeof(k.hmTan));
+        std::memcpy(k.hmPrev, h.prevTan, sizeof(k.hmPrev));
+        k.hmSize[0] = vecW / static_cast<float>(texW), k.hmSize[1] = vecH / static_cast<float>(texH);
+        k.hmSize[2] = vecW, k.hmSize[3] = vecH;
+        k.hmMisc[1] = jx, k.hmMisc[2] = jy;
+    };
+    headConstants(c, s.head, g.outerTan, g.vecW, g.vecH, s.texW, s.texH, s.jitter[0], s.jitter[1]);
     context->PSSetSamplers(0, 1, w.sampler.GetAddressOf());
     context->PSSetConstantBuffers(0, 1, w.constants.GetAddressOf());
     context->VSSetShader(w.vs.Get(), nullptr, 0);
@@ -1002,6 +1092,8 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
         fc.size[3] = static_cast<float>(s.focusTexH);
         fc.misc[0] = s.focusScale[0];
         fc.misc[1] = s.focusScale[1];
+        headConstants(fc, s.focusHead, s.focusTan, s.focusVecW, s.focusVecH, s.focusTexW, s.focusTexH, s.jitter[2],
+                      s.jitter[3]);
         draw_push(context, 2 + e, fc, s.focusMotion.Get(), s.focusDepth.Get());
         std::memcpy(c.focusTan, s.focusTan, sizeof(c.focusTan));
         for (int r = 0; r < 3; ++r) {
@@ -1540,6 +1632,10 @@ void log_stats() {
                  static_cast<unsigned long long>(fg.coverThenOnTime), static_cast<unsigned long long>(fg.coverThenLate));
         fg.coverSlots = fg.coverThenOnTime = fg.coverThenLate = 0;
         fg.coverFractionSum = 0;
+        if (w.headTakenOut || w.headLeftIn)
+            logf("framegen: the head's own motion taken out of the game's vectors in %llu views (%llu more carried it, "
+                 "the frame before's pose not kept: pushed with it in)",
+                 static_cast<unsigned long long>(w.headTakenOut), static_cast<unsigned long long>(w.headLeftIn));
         if (fg.headSlots)
             logf("framegen: the head's motion to the slot drawn by the warp: %.2f deg of turn on average (%.2f at most), "
                  "%.1f mm of move, %llu eyes; the slot's predicted pose submitted",
@@ -1558,6 +1654,7 @@ void log_stats() {
                      "vectors aren't made: 'lmu dlss: vectors only' lines say how many slots were made)");
     }
     w.warped = w.unwarped = w.sampled = w.suppressed = w.moved = w.edges = w.held = w.checked = w.uiMasked = w.uiHeld = w.inPlace = w.focusWarped = 0;
+    w.headTakenOut = w.headLeftIn = 0;
     w.fractionSum = 0, w.fractionMin = 1, w.fractionMax = 0;
     w.fractions = 0;
     fg.copyNs = 0;
@@ -1982,6 +2079,8 @@ void framegen_session_destroyed() {
     fg.armed = false;
     fg.loggedFirst = false;
     fg.threadsLogged = false;
+    fg.eyeRecord[0] = fg.eyeRecord[1] = Framegen::EyeRecord{};
+    fg.headLogged = false;
 }
 
 namespace {
