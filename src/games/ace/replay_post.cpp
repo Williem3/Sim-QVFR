@@ -358,6 +358,85 @@ bool focus_dlss_record(List* l, const Stream& s, ID3D12Resource* colour, UINT fw
         l->SetDescriptorHeaps(1, heaps);
     }
     const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    // The right focus eye's own inputs at x 0 (Focus::dlssRightColor): NGX's transformer presets (K, M) smear a subrect
+    // base past 0 of a double-wide target, which is why the game's own eyes go through focus_ngx::evaluate_own. Our own
+    // focus features call focus_ngx::evaluate directly and would otherwise read the right eye at base = fw.
+    if (focus_ngx::right_own_inputs() && colourIn && depth && motionIn && focus.dlssOut && fw && fh && ow2 / 2 && oh) {
+        const UINT ow = ow2 / 2;
+        const DXGI_FORMAT outFormat = focus.dlssOut->GetDesc().Format;
+        if (focus.dlssRightColorSrc != colourIn || focus.dlssRightDepthSrc != depth ||
+            focus.dlssRightMotionSrc != motionIn || focus.dlssRightW != fw || focus.dlssRightH != fh ||
+            focus.dlssRightOutW != ow || focus.dlssRightOutH != oh || focus.dlssRightOutFmt != outFormat) {
+            AcquireSRWLockExclusive(&focus.lock);
+            for (ID3D12Resource* old : {focus.dlssRightColor.Get(), focus.dlssRightDepth.Get(),
+                                        focus.dlssRightDepthWhole.Get(), focus.dlssRightMotion.Get(),
+                                        focus.dlssRightOut.Get()})
+                retire(old);
+            focus.dlssRightColor.Reset();
+            focus.dlssRightDepth.Reset();
+            focus.dlssRightDepthWhole.Reset();
+            focus.dlssRightMotion.Reset();
+            focus.dlssRightOut.Reset();
+            focus.dlssRightColorSrc = focus.dlssRightDepthSrc = focus.dlssRightMotionSrc = nullptr;
+            // One eye's worth of each input, in the format the pass left it: depth made copyable (the twins are UAVs, but
+            // ACE's own resolve target may still be a DEPTH_STENCIL resource).
+            const auto make_one = [&](ID3D12Resource* src, UINT w, UINT h, bool asOutput, ComPtr<ID3D12Resource>& dst) {
+                D3D12_RESOURCE_DESC d = src->GetDesc();
+                d.Alignment = 0;
+                d.Width = w;
+                d.Height = h;
+                d.DepthOrArraySize = 1;
+                d.MipLevels = 1;
+                d.SampleDesc = {1, 0};
+                d.Flags &= ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                             D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+                if (asOutput)
+                    d.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                if (d.Format == DXGI_FORMAT_D32_FLOAT)
+                    d.Format = DXGI_FORMAT_R32_FLOAT;
+                else if (d.Format == DXGI_FORMAT_D16_UNORM)
+                    d.Format = DXGI_FORMAT_R16_UNORM;
+                const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+                const D3D12_RESOURCE_STATES state =
+                    asOutput ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, nullptr,
+                                                                IID_PPV_ARGS(&dst)));
+            };
+            // CopyTextureRegion takes only a whole subresource of a DEPTH_STENCIL resource (no source box), so such a
+            // depth goes through a whole-size copy first (as focus_ngx::evaluate_own leaves the game's DSV depth alone).
+            const D3D12_RESOURCE_DESC depthDesc = depth->GetDesc();
+            const bool depthIsDsv = (depthDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
+            if (make_one(colourIn, fw, fh, false, focus.dlssRightColor) &&
+                make_one(depth, fw, fh, false, focus.dlssRightDepth) &&
+                (!depthIsDsv || make_one(depth, static_cast<UINT>(depthDesc.Width), depthDesc.Height, false,
+                                         focus.dlssRightDepthWhole)) &&
+                make_one(motionIn, fw, fh, false, focus.dlssRightMotion) &&
+                make_one(focus.dlssOut.Get(), ow, oh, true, focus.dlssRightOut)) {
+                focus.dlssRightColorSrc = colourIn;
+                focus.dlssRightDepthSrc = depth;
+                focus.dlssRightMotionSrc = motionIn;
+                focus.dlssRightW = fw;
+                focus.dlssRightH = fh;
+                focus.dlssRightOutW = ow;
+                focus.dlssRightOutH = oh;
+                focus.dlssRightOutFmt = outFormat;
+                logf("replay focus: dlss: the right eye from its own inputs at x 0 (%ux%u, image %ux%u%s), its DLSS image "
+                     "copied back into its half", fw, fh, ow, oh, depthIsDsv ? ", depth through a whole copy" : "");
+            } else {
+                for (ID3D12Resource* old : {focus.dlssRightColor.Get(), focus.dlssRightDepth.Get(),
+                                            focus.dlssRightDepthWhole.Get(), focus.dlssRightMotion.Get(),
+                                            focus.dlssRightOut.Get()})
+                    retire(old);
+                focus.dlssRightColor.Reset();
+                focus.dlssRightDepth.Reset();
+                focus.dlssRightDepthWhole.Reset();
+                focus.dlssRightMotion.Reset();
+                focus.dlssRightOut.Reset();
+                log_line("replay focus: dlss: the right eye's own inputs at x 0 could not be made; it reads its subrect");
+            }
+            ReleaseSRWLockExclusive(&focus.lock);
+        }
+    }
     const float box = static_cast<float>(focus.settings.boxFraction), boxY = focus_box_y();
     const uint32_t boxYBits = float_bits(boxY);
     (void)boxYBits;
@@ -417,6 +496,19 @@ bool focus_dlss_record(List* l, const Stream& s, ID3D12Resource* colour, UINT fw
     if (autoPair)
         barrier(l, focus.dlssOutAuto.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     bool ok = true;
+    // The right eye from copies of its half at x 0 (Focus::dlssRightColor), its image copied back into ours: NGX's
+    // transformer presets smear a subrect base past 0 of a double-wide target. Both eyes then reach NGX at base 0.
+    const auto copy_rect = [&](ID3D12Resource* dst, UINT dx, UINT dy, ID3D12Resource* src, UINT sx, UINT sy, UINT w,
+                               UINT h) {
+        D3D12_TEXTURE_COPY_LOCATION d{dst, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        D3D12_TEXTURE_COPY_LOCATION s{src, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        d.SubresourceIndex = s.SubresourceIndex = 0;
+        const D3D12_BOX box{sx, sy, 0, sx + w, sy + h, 1};
+        l->CopyTextureRegion(&d, dx, dy, 0, &s, &box);
+    };
+    const bool rightCopies = focus_ngx::right_own_inputs() && focus.dlssRightColorSrc == colourIn &&
+                             focus.dlssRightDepthSrc == depth && focus.dlssRightMotionSrc == motionIn &&
+                             focus.dlssRightColor && focus.dlssRightDepth && focus.dlssRightMotion && focus.dlssRightOut;
     for (int e = 0; e < 2; ++e) {
         focus_ngx::Inputs in;
         in.color = colourIn;
@@ -441,11 +533,68 @@ bool focus_dlss_record(List* l, const Stream& s, ID3D12Resource* colour, UINT fw
         }
         in.game = &game[e];
         in.reset = focus.dlssFresh || game[e].reset != 0;
-        ok = focus_ngx::evaluate(l, focus.ngx[e], in) && ok;
-        if (autoPair) {
-            in.output = focus.dlssOutAuto.Get();
-            in.exposure = nullptr;
-            focus_ngx::evaluate(l, focus.ngxAuto[e], in);
+        const D3D12_RESOURCE_STATES colourState = colourIn == colour ? read : rest_of(colourIn, read);
+        const auto to_x0 = [&]() {  // this eye's half of each input -> ours at 0,0
+            barrier(l, colourIn, colourState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            barrier(l, depth, read, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            barrier(l, motionIn, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            for (ID3D12Resource* r : {focus.dlssRightColor.Get(), focus.dlssRightDepth.Get(),
+                                      focus.dlssRightMotion.Get()})
+                barrier(l, r, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            copy_rect(focus.dlssRightColor.Get(), 0, 0, colourIn, fw, 0, fw, fh);
+            if (ID3D12Resource* whole = focus.dlssRightDepthWhole.Get()) {  // a DSV depth: whole, then its half
+                barrier(l, whole, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                D3D12_TEXTURE_COPY_LOCATION to{whole, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+                D3D12_TEXTURE_COPY_LOCATION from{depth, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+                to.SubresourceIndex = from.SubresourceIndex = 0;
+                l->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+                barrier(l, whole, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                copy_rect(focus.dlssRightDepth.Get(), 0, 0, whole, fw, 0, fw, fh);
+                barrier(l, whole, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            } else {
+                copy_rect(focus.dlssRightDepth.Get(), 0, 0, depth, fw, 0, fw, fh);
+            }
+            copy_rect(focus.dlssRightMotion.Get(), 0, 0, motionIn, fw, 0, fw, fh);
+            for (ID3D12Resource* r : {focus.dlssRightColor.Get(), focus.dlssRightDepth.Get(),
+                                      focus.dlssRightMotion.Get()})
+                barrier(l, r, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            barrier(l, colourIn, D3D12_RESOURCE_STATE_COPY_SOURCE, colourState);
+            barrier(l, depth, D3D12_RESOURCE_STATE_COPY_SOURCE, read);
+            barrier(l, motionIn, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            in.color = focus.dlssRightColor.Get();
+            in.depth = focus.dlssRightDepth.Get();
+            in.motion = focus.dlssRightMotion.Get();
+            in.base[0] = in.base[1] = 0;
+        };
+        const auto from_x0 = [&](ID3D12Resource* ours, ID3D12Resource* target, UINT half) {  // and back into its half
+            barrier(l, ours, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            barrier(l, target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+            copy_rect(target, half, 0, ours, 0, 0, half, oh);
+            barrier(l, target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            barrier(l, ours, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        };
+        const bool own = e == 1 && rightCopies;
+        if (own) {
+            to_x0();
+            in.output = focus.dlssRightOut.Get();
+            in.outBase[0] = in.outBase[1] = 0;
+        }
+        const bool evalOk = focus_ngx::evaluate(l, focus.ngx[e], in);
+        ok = evalOk && ok;
+        if (own && evalOk)
+            from_x0(focus.dlssRightOut.Get(), focus.dlssOut.Get(), ow2 / 2);
+        if (autoPair) {  // the A/B pair (replay_dlss=3): its own image, the right eye the same way
+            focus_ngx::Inputs a = in;
+            a.exposure = nullptr;
+            a.output = focus.dlssOutAuto.Get();
+            if (own) {  // into our single-eye image (already copied into dlssOut), then into its half of the pair's
+                a.output = focus.dlssRightOut.Get();
+                a.outBase[0] = a.outBase[1] = 0;
+                if (focus_ngx::evaluate(l, focus.ngxAuto[e], a))
+                    from_x0(focus.dlssRightOut.Get(), focus.dlssOutAuto.Get(), ow2 / 2);
+            } else {
+                focus_ngx::evaluate(l, focus.ngxAuto[e], a);
+            }
         }
         focus.ngxUsed[e] = game[e].sequence;
     }
