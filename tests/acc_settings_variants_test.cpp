@@ -75,6 +75,14 @@ const Variant kVariants[] = {
     // sharpened into the final image two eyes wide with no gap (accset2 capture 26888 passes 1231-1234, 1264-1267)
     {"room-fsr-quality", "no DLSS, FSR at 67%: the layer's room, eyes rendered at 67% of the offer, upscaled and sharpened"},
     {"room-fsr-performance", "no DLSS, FSR at 50%: the layer's room, eyes rendered at 50% of the offer, upscaled and sharpened"},
+    // Phase 6 (accset5): the real FSR's EASU constants (AMD's FsrEasuConOffset: con0 = the input viewport over the
+    // output, 0.5 x that - 0.5 + the input's x; con1 = 1 / the input texture's size), and a right-eye post pass that
+    // clamps to UE's UVViewportMin / UVViewportMax (X1/BW = 0.5 beside the eye's maximum). Each also run without
+    // acc_cut_uv_rewrite (-nouv): its eyes must then differ from the run without the room (the break accset4 saw).
+    {"room-fsr-ratios", "no DLSS, FSR at 67% with the real EASU constants (ratios to the output), acc_cut_uv_rewrite on"},
+    {"room-fsr-ratios-nouv", "no DLSS, FSR at 67% with the real EASU constants, acc_cut_uv_rewrite off (the break)"},
+    {"room-fxaa-uvrect", "no DLSS, the room, each eye's tone pass clamping to its UV rectangle, acc_cut_uv_rewrite on"},
+    {"room-fxaa-uvrect-nouv", "no DLSS, the room, the tone pass clamping to its UV rectangle, acc_cut_uv_rewrite off (the break)"},
 };
 // The variants the fixes take: with them on every step claimed, with them off these steps missed.
 struct Fixed {
@@ -164,7 +172,7 @@ RWTexture2D<float> HzbOut : register(u0);
     HzbOut[id.xy] = max(HzbDepth.Load(int3(p, 0)), HzbDepth.Load(int3(p + 1, 0)));
 }
 cbuffer PostRect : register(b1) { float4 PostPosScaleBias; float4 PostUvScaleBias; float4 PostInvSizes; };
-cbuffer ToneParams : register(b0) { float4 ToneClamp; };
+cbuffer ToneParams : register(b0) { float4 ToneClamp; float4 ToneUvRect; };
 struct PostOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 PostOut vs_post_rect(uint vertex : SV_VertexID) {
     float2 c = float2(vertex == 1 ? 2 : 0, vertex == 2 ? 2 : 0);
@@ -184,6 +192,13 @@ float4 ps_tone(PostOut i) : SV_Target {
     c = Lut.SampleLevel(PostSampler, saturate(c / (1 + c)), 0).rgb * 0.5 + c / (1 + c) * 0.5;
     return float4(c, 1);
 }
+// A post pass that clamps its reads to the eye's UV rectangle (UE's UVViewportMin, UVViewportMax)
+float4 ps_tone_uv(PostOut i) : SV_Target {
+    const float2 uv = clamp(i.uv, ToneUvRect.xy, ToneUvRect.zw);
+    float3 c = PostColour.SampleLevel(PostSampler, uv, 0).rgb + PostBloom.SampleLevel(PostSampler, uv, 0).rgb * 0.5;
+    c = Lut.SampleLevel(PostSampler, saturate(c / (1 + c)), 0).rgb * 0.5 + c / (1 + c) * 0.5;
+    return float4(c, 1);
+}
 // FSR's upscale (EASU's place): the eye's rectangle of the input onto the output's, bilinear
 cbuffer Easu : register(b0) { float4 EasuIn; float4 EasuInvTex; float4 EasuOut; };
 Texture2D<float4> EasuInput : register(t0);
@@ -193,6 +208,14 @@ RWTexture2D<float4> EasuOutput : register(u0);
         return;
     const float2 uv = (EasuIn.xy + (id.xy + 0.5) * EasuIn.zw / EasuOut.zw) * EasuInvTex.xy;
     EasuOutput[uint2(EasuOut.x + id.x, EasuOut.y + id.y)] = EasuInput.SampleLevel(PostSampler, uv, 0);
+}
+// The real EASU's constants (FsrEasuConOffset): EasuIn = con0 (input viewport / output, 0.5 x that - 0.5 + the input's
+// x), EasuInvTex = con1 (1 / the input's size); the output pixel's input position pp = ip x con0.xy + con0.zw
+[numthreads(8, 8, 1)] void cs_easu_ratio(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= (uint)EasuOut.z || id.y >= (uint)EasuOut.w)
+        return;
+    const float2 pp = float2(id.xy) * EasuIn.xy + EasuIn.zw;
+    EasuOutput[uint2(EasuOut.x + id.x, EasuOut.y + id.y)] = EasuInput.SampleLevel(PostSampler, (pp + 0.5) * EasuInvTex.xy, 0);
 }
 // FSR's sharpen (RCAS's place): the upscaled eye into the final image, by UE's DrawRectangle
 float4 ps_rcas(PostOut i) : SV_Target { return float4(PostColour.SampleLevel(PostSampler, i.uv, 0).rgb, 1); }
@@ -260,7 +283,11 @@ int run_variant(const std::string& name, bool fixesOff) {
     const bool r11 = name == "scene-r11g11b10", noMask = name == "no-shadow-mask", noVelocity = name == "no-velocity",
                noTrace = name == "no-reflections", noAo = name == "no-ao", eyes8 = name == "tone-10bit-eyes8",
                tone10 = name == "tone-10bit" || eyes8, zeroGap = name == "zero-gap";
-    const double fsrRatio = name.rfind("room-fsr-quality", 0) == 0 ? 0.67 : name.rfind("room-fsr-performance", 0) == 0 ? 0.5 : 0.0;
+    const bool fsrRatios = name.rfind("room-fsr-ratios", 0) == 0, uvRect = name.rfind("room-fxaa-uvrect", 0) == 0,
+               noUv = name.find("-nouv") != std::string::npos;
+    const double fsrRatio = name.rfind("room-fsr-quality", 0) == 0 || fsrRatios ? 0.67
+                            : name.rfind("room-fsr-performance", 0) == 0      ? 0.5
+                                                                              : 0.0;
     // AA at TAA: the final image two eyes wide with no gap; the layer's room without ACC's DLSS (room-*), and its
     // periphery x focus combination
     const bool noGapFinal = name == "taa-no-gap" || name == "room-taa",
@@ -339,6 +366,7 @@ int run_variant(const std::string& name, bool fixesOff) {
     config.toneAnyFinalFormat = !fixesOff;
     config.toneNoGapTarget = !fixesOff;
     config.toneSingleClaim = !fixesOff;
+    config.cutUvRewrite = !fixesOff && !noUv;  // (phase 6: acc_cut_uv_rewrite, off for the -nouv runs)
     if (!acc::api_focus_start(device.Get(), config)) {
         std::printf("SETUP api_focus_start failed\n");
         return 3;
@@ -369,8 +397,8 @@ int run_variant(const std::string& name, bool fixesOff) {
         return c && SUCCEEDED(device->CreatePixelShader(c->GetBufferPointer(), c->GetBufferSize(), nullptr, &out));
     };
     ComPtr<ID3D11VertexShader> vs, rectVs, postVs;
-    ComPtr<ID3D11PixelShader> psOne, psBase, psVelocity, psMask, psSun, psAo, psTrace, psTone;
-    ComPtr<ID3D11ComputeShader> hzbCs, easuCs;
+    ComPtr<ID3D11PixelShader> psOne, psBase, psVelocity, psMask, psSun, psAo, psTrace, psTone, psToneUv;
+    ComPtr<ID3D11ComputeShader> hzbCs, easuCs, easuRatioCs;
     ComPtr<ID3D11PixelShader> psRcas;
     {
         const ComPtr<ID3DBlob> a = compile(kShaders, "vs", "vs_5_0"), b = compile(kShaders, "vs_rect", "vs_5_0"),
@@ -383,6 +411,10 @@ int run_variant(const std::string& name, bool fixesOff) {
         device->CreateComputeShader(d->GetBufferPointer(), d->GetBufferSize(), nullptr, &hzbCs);
         if (const ComPtr<ID3DBlob> ez = compile(kShaders, "cs_easu", "cs_5_0"))
             device->CreateComputeShader(ez->GetBufferPointer(), ez->GetBufferSize(), nullptr, &easuCs);
+        if (const ComPtr<ID3DBlob> er = compile(kShaders, "cs_easu_ratio", "cs_5_0"))
+            device->CreateComputeShader(er->GetBufferPointer(), er->GetBufferSize(), nullptr, &easuRatioCs);
+        if (!ps_of("ps_tone_uv", psToneUv))
+            return 3;
         if (!ps_of("ps_rcas", psRcas))
             return 3;
         if (!ps_of("ps_one", psOne) || !ps_of("ps_base", psBase) || !ps_of("ps_velocity", psVelocity) || !ps_of("ps_mask", psMask) ||
@@ -713,10 +745,18 @@ int run_variant(const std::string& name, bool fixesOff) {
         context->RSSetViewports(1, &ovp);
         context->Draw(3, 0);
         // each eye's tone mapping at its size (ACC without DLSS): one target per eye, a 3D LUT
-        const float tc[4] = {(w - 0.5f) / bw, (h - 0.5f) / bh, (w - 0.5f) / bw, (h - 0.5f) / bh};
-        write(toneParams.Get(), tc, sizeof(tc));
+        if (fsrRatios)  // (UE's transient targets: nothing left of an earlier frame outside what this one draws)
+            for (int e = 0; e < 2; ++e)
+                if (toneRtv[e]) {
+                    const float clearBlack[4] = {0, 0, 0, 1};
+                    context->ClearRenderTargetView(toneRtv[e].Get(), clearBlack);
+                }
         for (int e = 0; e < 2; ++e) {
             const float x = e == 0 ? 0.0f : w + gap;
+            // (uvrect: UE's UVViewportMin, UVViewportMax of the eye: X1/BW, 0, (X1 + W)/BW, H/BH)
+            const float tc[8] = {(w - 0.5f) / bw, (h - 0.5f) / bh, (w - 0.5f) / bw, (h - 0.5f) / bh,
+                                 x / bw, 0, (x + w) / bw, h / bh};
+            write(toneParams.Get(), tc, sizeof(tc));
             const float r[12] = {w, h, 0, 0, w, h, x, 0, 1 / w, 1 / h, 1 / bw, 1 / bh};
             write(postRect.Get(), r, sizeof(r));
             ID3D11Buffer* postCbs[2] = {toneParams.Get(), postRect.Get()};
@@ -732,7 +772,7 @@ int run_variant(const std::string& name, bool fixesOff) {
             ID3D11ShaderResourceView* in[3] = {gbSrv[0].Get(), gbSrv[0].Get(), lutSrv.Get()};
             context->PSSetShaderResources(0, 3, in);
             context->VSSetShader(postVs.Get(), nullptr, 0);
-            context->PSSetShader(psTone.Get(), nullptr, 0);
+            context->PSSetShader(uvRect ? psToneUv.Get() : psTone.Get(), nullptr, 0);
             context->Draw(3, 0);
             ID3D11ShaderResourceView* none[3] = {};
             context->PSSetShaderResources(0, 3, none);
@@ -742,7 +782,10 @@ int run_variant(const std::string& name, bool fixesOff) {
             for (int e = 0; e < 2; ++e) {  // EASU: the eye's rectangle at render size onto the offered size
                 const float x = e == 0 ? 0.0f : w + gap;
                 const float ep[12] = {x, 0, w, h, 1 / bw, 1 / bh, 0, 0, e == 0 ? 0.0f : offerW, 0, offerW, offerH};
-                write(easuParams.Get(), ep, sizeof(ep));
+                // (fsrRatios: FsrEasuConOffset's con0, con1 in their place)
+                const float epr[12] = {w / offerW, h / offerH, 0.5f * w / offerW - 0.5f + x, 0.5f * h / offerH - 0.5f,
+                                       1 / bw, 1 / bh, 1 / bw, -1 / bh, e == 0 ? 0.0f : offerW, 0, offerW, offerH};
+                write(easuParams.Get(), fsrRatios ? epr : ep, sizeof(ep));
                 ID3D11Buffer* easuCbs[2] = {easuParams.Get(), e == 0 ? view.Get() : instanced.Get()};  // (ACC binds the View)
                 context->CSSetConstantBuffers(0, 2, easuCbs);
                 ID3D11ShaderResourceView* in = toneSrv[e].Get();
@@ -750,7 +793,7 @@ int run_variant(const std::string& name, bool fixesOff) {
                 context->CSSetSamplers(0, 1, sampler.GetAddressOf());
                 ID3D11UnorderedAccessView* ou = upUav[e].Get();
                 context->CSSetUnorderedAccessViews(0, 1, &ou, nullptr);
-                context->CSSetShader(easuCs.Get(), nullptr, 0);
+                context->CSSetShader(fsrRatios ? easuRatioCs.Get() : easuCs.Get(), nullptr, 0);
                 context->Dispatch((OW + 7) / 8, (OH + 7) / 8, 1);
                 ID3D11UnorderedAccessView* noU = nullptr;
                 ID3D11ShaderResourceView* noS = nullptr;
@@ -1095,11 +1138,14 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                 const std::vector<std::string> views = lines_with(r.out, "ATLASVIEWS ");
                 double le = 0, re = 0, lf = 0, rf = 0;
                 const bool read = !views.empty() && sscanf_s(views[0].c_str(), "left eye %lf, right eye %lf, left focus %lf, right focus %lf", &le, &re, &lf, &rf) == 4;
-                check(read && le > 20 && re > 20 && lf > 20 && rf > 20,
+                // (a -nouv run's eyes may be black: the break it shows, accset4 launch 3; its focus views hold an image)
+                const bool nouvRun = std::strstr(v.name, "-nouv") != nullptr;
+                check(read && (nouvRun || (le > 20 && re > 20)) && lf > 20 && rf > 20,
                       tag + ": the atlas's four views hold an image (" + (views.empty() ? std::string("not read") : views[0]) + ")");
                 // the eyes the same picture as without the room (the cut and FSR's upscale keep the eye whole): a 16 x 12
                 // grid of each eye cell, against the variant run without the room
                 const ChildRun ref = run_child((std::string(v.name) + "-noroom").c_str(), false);
+                bool nouvDiffers = false;
                 for (int eye = 0; eye < 2; ++eye) {
                     const std::string key = "ATLASGRID" + std::to_string(eye);
                     const std::vector<std::string> ga = lines_with(r.out, key.c_str()), gb = lines_with(ref.out, key.c_str());
@@ -1115,10 +1161,20 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                         }
                     }
                     char t[200];
-                    std::snprintf(t, sizeof(t), ": eye %d the same picture as without the room (%d points, mean difference %.1f, "
-                                  "largest %d of 765)", eye, n, n ? diff / n : -1.0, worst);
-                    check(n == 192 && diff / n < 12, tag + t);
+                    const bool nouv = std::strstr(v.name, "-nouv") != nullptr;
+                    std::snprintf(t, sizeof(t), ": eye %d %s as without the room (%d points, mean difference %.1f, largest %d of 765)",
+                                  eye, nouv ? "NOT the same picture (acc_cut_uv_rewrite off: the break)" : "the same picture", n,
+                                  n ? diff / n : -1.0, worst);
+                    std::printf("     GRID %s eye %d: mean difference %.1f, largest %d (%d points)\n", v.name, eye, n ? diff / n : -1.0,
+                                worst, n);
+                    if (!nouv)
+                        check(n == 192 && diff / n < 12, tag + t);
+                    else
+                        nouvDiffers = nouvDiffers || (n == 192 && diff / n >= 12);
                 }
+                if (std::strstr(v.name, "-nouv"))
+                    check(nouvDiffers, tag + ": without acc_cut_uv_rewrite an eye differs from the run without the room (the "
+                                             "rig shows the break it fixes)");
             }
             if (std::strcmp(v.name, "tone-10bit-eyes8") == 0 && !off) {
                 const std::vector<std::string> pix = lines_with(r.out, "ATLASPIX ");

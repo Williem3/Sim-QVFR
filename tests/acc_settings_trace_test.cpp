@@ -306,21 +306,24 @@ int SIM_QVFR_TEST_MAIN() {
         if (std::ifstream in{SIM_QVFR_ACC_STEPS_FILE, std::ios::binary}; in)
             text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
         const std::vector<st::Step> shipped = st::parse_steps(text, &errors);
-        check(shipped.size() == 14 && errors.empty() && shipped[0].title == "Baseline" && !shipped[0].restore &&
-                  !shipped[0].change && shipped[1].title == "Effects: High" && shipped[1].restore && shipped[1].change &&
-                  shipped[10].title == "DLSS off, AA FXAA" && !shipped[10].restore && shipped[13].title == "DLSS back on" &&
-                  !shipped[13].restore && shipped[5].waitSeconds == 20,
-              "the shipped steps file (accset3): 14 steps, Baseline changes nothing, DLSS off stays off until DLSS back on (" +
-                  std::to_string(shipped.size()) + " read" + (errors.empty() ? std::string() : ", " + errors) + ")");
-        // the two short launches' files, beside it
+        check(shipped.size() == 5 && errors.empty() && shipped[0].title == "Baseline" && !shipped[0].restore &&
+                  !shipped[0].change && shipped[1].title == "Mirrors quality: one step down" && shipped[1].restore &&
+                  shipped[1].change && shipped[2].title == "Mirrors quality: lowest" && shipped[3].title == "Effects: Mid" &&
+                  shipped[4].title == "AA: the other mode" && shipped[4].waitSeconds == 20,
+              "the shipped steps file (accset5 launch 1): 5 steps, a baseline then Mirrors one down, lowest, Effects Mid, the "
+              "other AA mode (" + std::to_string(shipped.size()) + " read" + (errors.empty() ? std::string() : ", " + errors) + ")");
+        // the two other launches' files, beside it: a 30 s baseline (15 s fix ON, 15 s OFF), then two changes put back
         for (const char* name : {"acc-settings-steps-launch2.txt", "acc-settings-steps-launch3.txt"}) {
             std::string t, err;
             const std::string path = std::string(SIM_QVFR_ACC_STEPS_FILE).substr(0, std::string(SIM_QVFR_ACC_STEPS_FILE).rfind('/') + 1) + name;
             if (std::ifstream in{path, std::ios::binary}; in)
                 t.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
             const std::vector<st::Step> l = st::parse_steps(t, &err);
-            check(l.size() == 4 && err.empty() && l[0].title == "Baseline" && !l[0].change && l[1].restore,
-                  std::string("the steps file ") + name + ": 4 steps, a baseline then three changes put back (" +
+            st::StepScript sc;
+            sc.load(l);
+            check(l.size() == 3 && err.empty() && l[0].title == "Baseline" && !l[0].change && l[1].restore &&
+                      l[2].title.find("one step down") != std::string::npos && sc.half_ms(1) == 15000 && sc.half_ms(2) == 8000,
+                  std::string("the steps file ") + name + ": 3 steps, a 30 s baseline (halves of 15 s) then two changes put back (" +
                       std::to_string(l.size()) + ")");
         }
         // which launch a session is, from its settings snapshot

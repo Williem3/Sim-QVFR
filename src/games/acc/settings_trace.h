@@ -281,9 +281,11 @@ struct Step {
     unsigned waitSeconds = 20;
     std::string title, instruction;
     bool restore = true, change = true;
+    bool waitGiven = false;  // the leading seconds given: for a "nochange" step, the length of its two halves together
 };
 // The steps file: one step per line, "title | instruction [| norestore] [| nochange]" (a leading "seconds |" field: the
-// wait for the change instead of 20 s); blank lines and '#' comments skipped; a bad line named in `errors` and left out.
+// wait for the change instead of 20 s; for a "nochange" step: the two halves together, 30 = 15 s fix ON then 15 s OFF);
+// blank lines and '#' comments skipped; a bad line named in `errors` and left out.
 std::vector<Step> parse_steps(const std::string& text, std::string* errors = nullptr);
 
 // User-paced (2026-12-02 phase 4: "no waiting on timers"), by the clock at the frames' ends and what the trace sees.
@@ -310,6 +312,7 @@ public:
     void load(std::vector<Step> steps);
     int count() const { return static_cast<int>(steps_.size()); }
     const Step& at(int k) const { return steps_[static_cast<size_t>(k - 1)]; }
+    double half_ms(int k) const;  // step k's halves: kHalfMs, or a "nochange" step's given seconds / 2
     void on_track(double nowMs);  // the first call starts the intro
     // The events by now. `changeSeen`: the trace saw a change this frame; `key`: Ctrl+Alt+N pressed this frame.
     std::vector<Event> tick(double nowMs, bool changeSeen = false, bool key = false);
@@ -342,6 +345,109 @@ std::string step_done_line(int n, uint64_t frame);
 // A capture's record file: the header (the settings, the ledger, the context) and the pass lines (pass_classify.h).
 std::string record_header(uint64_t frameNo, const Settings& s, const std::vector<Field>& ledger,
                           const std::vector<std::pair<std::string, std::string>>& context);
+
+// ---- Phase 6 (accset5): the picture, the mirrors, the step pictures -----------------------------------------------
+// The picture probe: each second a small downsample of the four views the layer composes (the atlas: eye L, eye R,
+// focus L, focus R) read back; its mean luma (Rec. 709 of the stored values, 0..1) and its black share (texels below
+// kBlackLuma). The window's mean of them logged at each 5 s tick, and a was, now line when the eyes (or the focus
+// views) differ by more than 25% or an image is more than 90% black.
+constexpr int kPictureViews = 4;
+constexpr double kBlackLuma = 0.03, kPictureDiffer = 0.25, kPictureBlack = 0.90;
+extern const char* const kPictureNames[kPictureViews];  // "eye L", "eye R", "focus L", "focus R"
+struct PictureSample {
+    double luma[kPictureViews] = {};
+    double black[kPictureViews] = {};
+    bool valid[kPictureViews] = {};
+    int mirror = -1;  // its frame drew the mirror View (1), did not (0), unknown (-1)
+};
+// One view's stats from 8-bit texels (RGBA or BGRA: the luma weights G the same, R and B 0.2126/0.0722 by `bgra`).
+void picture_stats(const uint8_t* texels, unsigned w, unsigned h, unsigned pitch, bool bgra, double& luma, double& black);
+std::string picture_values(const PictureSample& s);   // "eye L mean luma 0.41, eye R 0.40, focus L ..., black share ..."
+std::string picture_trouble(const PictureSample& s);  // "" or "eye R 43% darker than eye L; eye R 95% black"
+class PictureWindow {
+public:
+    void add(const PictureSample& s);
+    // At a window's end: "acc picture: ..." (no sample: "acc picture: no sample this window"), and the was, now line
+    // ("acc picture: was ..., now ... (TROUBLE)") when the window's trouble is new (not the previous window's).
+    std::vector<std::string> tick();
+    unsigned samples() const { return n_; }
+
+private:
+    PictureSample sum_{};
+    unsigned n_ = 0, nv_[kPictureViews] = {};
+    PictureSample last_{};
+    bool haveLast_ = false;
+    std::string lastTrouble_;
+    // the focus views' luma by the sample's frame: [0] without the mirror View, [1] with it
+    double focusSum_[2][2] = {};
+    unsigned focusN_[2] = {};
+};
+
+// Frames of a window by their pattern (the mirror flicker, 2026-12-02: ACC draws its mirror View on some frames only):
+// each frame's signature ("mirror View drawn" / "no mirror View") with its claimed prepass and base draws and eye
+// redraws. At a tick: "acc pipeline: frames differ: A xN (prepass P, base B, eye redraws E a frame) / B xM (...)" when
+// two or more patterns met in the window, nothing otherwise. Cleared.
+class FramePatterns {
+public:
+    void add(const std::string& signature, uint64_t prepass, uint64_t base, uint64_t eyeRedraws);
+    std::vector<std::string> lines();
+
+private:
+    struct Tally {
+        uint64_t frames = 0, prepass = 0, base = 0, eye = 0;
+    };
+    std::map<std::string, Tally> by_;
+};
+
+// The mirrors per window (C4): every draw with a perspective View that is no eye's into the eye pair's depth (ACC's
+// planar mirror: 1024x256 at 0,0 of the scene targets, accset4), by its View; the recognisers' verdicts on it.
+struct MirrorDraw {
+    int viewW = 0, viewH = 0, rectX = 0, rectY = 0, bufferW = 0, bufferH = 0;
+    std::string target;     // its target 0: "6336x2544 R16G16B16A16_FLOAT"
+    std::string role;       // a recogniser's claim of the draw ("prepass", "base", ...), "" none
+    bool intoRoom = false;  // MVR asked to draw it into the room (its focus views)
+    bool twinned = false;   // drawn again for the focus views (a twin View bound beside it)
+    std::string viewTest;   // the eye View test's outcome: "claimed", or its failing test
+};
+class MirrorWindow {
+public:
+    void add(const MirrorDraw& d);
+    void copied(int w, int h, const std::string& format);  // the mirror View's image copied into a texture of its size
+    // "acc mirror: View 1024x256 at 0,0 in 6336x2544 (target ...): N draws, claimed x K (prepass x a, base x b), MVR
+    // asked x M, redrawn for the focus views x T, eye View test: TEST xN; copied to 1024x256 FORMAT", one per View, or
+    // "acc mirror: none drawn this window". Cleared.
+    std::vector<std::string> lines();
+    bool any() const { return !views_.empty(); }
+
+private:
+    struct Tally {
+        uint64_t draws = 0, claimed = 0, intoRoom = 0, twinned = 0;
+        std::map<std::string, uint64_t> roles, tests;
+        std::string target;
+    };
+    std::map<std::string, Tally> views_;
+    std::string copied_;
+};
+
+// The step pictures (C2): logs\pictures\launchN-stepK-fixesON|OFF-VIEW.png, VIEW eyeL, eyeR, focusL, focusR (mirror:
+// the mirror View's own image); at most kPictureBudgetBytes of them a launch.
+constexpr uint64_t kPictureBudgetBytes = 60ull << 20;
+constexpr unsigned kPictureWidth = 640;
+extern const char* const kPictureFiles[kPictureViews];  // "eyeL", "eyeR", "focusL", "focusR"
+std::string picture_file(int launch, int step, bool fixesOn, const char* view);
+// The picture size for a view w x h at most kPictureWidth wide (its aspect kept, at least 1 x 1).
+void picture_size(unsigned w, unsigned h, unsigned& pw, unsigned& ph);
+class PictureBudget {
+public:
+    bool allow(uint64_t bytes);  // false once the launch's pictures would pass kPictureBudgetBytes
+    uint64_t used() const { return used_; }
+
+private:
+    uint64_t used_ = 0;
+};
+
+// The constant dumps (C3): a buffer's floats as one line, "  cb ps0 2048 B: 0.5 0 0.6703 ... (512 floats)".
+std::string cb_dump_line(const char* stage, int slot, unsigned bytes, const float* f, size_t n);
 
 // ---- The log -----------------------------------------------------------------------------------------------------
 // Every line this trace logs goes to the log and, for tests, into a list of the latest 2000.

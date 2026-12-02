@@ -1,8 +1,7 @@
-# ACC's guided settings steps, launch 2 of 3 (2 - Launch DLSS off FXAA.cmd: DLSS off, FSR off, AA at FXAA); picked by the
-# settings at the session's start (games/acc/settings_trace.h launch_of). Format: acc-settings-steps.txt's.
+# ACC's guided settings steps, accset5 launch 2 of 3 (2 - Launch DLSS off FXAA.cmd: DLSS off, FSR off, AA at FXAA);
+# picked by the settings at the session's start (games/acc/settings_trace.h launch_of). Format: acc-settings-steps.txt's.
 # MVR runs in the room the layer offered at launch (acc_room_no_dlss): it stays for the whole session.
 
-Baseline | Change nothing: just drive | norestore | nochange
-AA: TAA | Set Anti-aliasing to TAA
-Effects: one step down | Lower Effects quality by one step
+30 | Baseline | Just drive; look at the RIGHT eye's periphery (15 s fix ON, then 15 s fix OFF) | norestore | nochange
 Mirrors quality: one step down | Lower Mirrors quality by one step
+Effects: one step down | Lower Effects quality by one step

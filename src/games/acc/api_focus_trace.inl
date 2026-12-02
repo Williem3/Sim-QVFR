@@ -60,30 +60,52 @@ std::wstring lastRecordPath;
 bool markerDown = false;
 // The fixes' A/B ([experiment] acc_settings_ab_seconds): the fixes as configured are its ON state, none its OFF.
 st::AutoAb ab;
-bool abScene = false, abTone = false, abNoGap = false, abSingle = false;
+bool abScene = false, abTone = false, abNoGap = false, abSingle = false, abCutUv = false;
 // Sets every fix to its A/B state: as configured (ON) or none (OFF).
 void set_fixes(bool nowOn) {
     fixSceneAny = nowOn && abScene;
     fixToneAny = nowOn && abTone;
     fixToneNoGap = nowOn && abNoGap;
     fixToneSingle = nowOn && abSingle;
+    fixCutUv = nowOn && abCutUv;
 }
 bool any_fix_on() {
     return fixSceneAny.load(std::memory_order_relaxed) || fixToneAny.load(std::memory_order_relaxed) ||
-           fixToneNoGap.load(std::memory_order_relaxed) || fixToneSingle.load(std::memory_order_relaxed);
+           fixToneNoGap.load(std::memory_order_relaxed) || fixToneSingle.load(std::memory_order_relaxed) ||
+           fixCutUv.load(std::memory_order_relaxed);
 }
-bool any_fix_configured() { return abScene || abTone || abNoGap || abSingle; }
+bool any_fix_configured() { return abScene || abTone || abNoGap || abSingle || abCutUv; }
 uint64_t lastFlipFrame = 0;
 bool flippedOnce = false;
 st::CaptureLimit captureLimit;
 constexpr uint32_t kFlipNoticeMs = 2500, kSettingNoticeMs = 3000;
+// Phase 6 (accset5): the picture probe's window, the mirrors' window, the step pictures asked for and their budget, the
+// mirror View's image, the constant dumps' two frames (with the cut, then without it).
+st::PictureWindow pictureWindow;
+st::MirrorWindow mirrorWindow;
+st::FramePatterns framePatterns;
+std::set<uint64_t> forcedCaptures;  // past the capture limit: the constant dumps' second frame, the mirror steps' run
+std::string pictureLead;
+bool pictureAsked = false, pictureMirror = false;
+ComPtr<ID3D11Texture2D> mirrorCopy;
+uint64_t mirrorSeenFrame = ~0ull, mirrorCopyFrame = ~0ull;
+int mirrorViewW = 0, mirrorViewH = 0;
+unsigned mirrorLooks = 0;
+uint64_t cbDumpFrames[2] = {0, 0};
+bool cbDumpArmed = false;
+std::string pendingCbs;
+std::set<std::pair<ID3D11Buffer*, uint64_t>> cbDumped;  // (buffer, its shadow's generation) dumped this frame
+uint64_t cbDumpedFrame = ~0ull;
+uint64_t toneSeenFrame = ~0ull;  // the frame whose first tone claim was seen (the constant dumps' post chain)
+bool cb_dump_frame() { return on && fs.frame && (fs.frame == cbDumpFrames[0] || fs.frame == cbDumpFrames[1]); }
 
 // The fixes in effect, as the ledger and the capture lines say them.
 const char* fixes_name() {
     const bool s = fixSceneAny.load(std::memory_order_relaxed), t = fixToneAny.load(std::memory_order_relaxed),
-               g = fixToneNoGap.load(std::memory_order_relaxed), c = fixToneSingle.load(std::memory_order_relaxed);
-    const bool all = s == abScene && t == abTone && g == abNoGap && c == abSingle;
-    return !s && !t && !g && !c ? "off" : all ? "on" : "some";
+               g = fixToneNoGap.load(std::memory_order_relaxed), c = fixToneSingle.load(std::memory_order_relaxed),
+               u = fixCutUv.load(std::memory_order_relaxed);
+    const bool all = s == abScene && t == abTone && g == abNoGap && c == abSingle && u == abCutUv;
+    return !s && !t && !g && !c && !u ? "off" : all ? "on" : "some";
 }
 // A pass's near misses wait for its role: one another recogniser claimed is not an unclaimed pass (the AO pass is the
 // tracing pass's near miss by its format). Some are logged at once whatever the role: the velocity pass's (its miss
@@ -306,6 +328,68 @@ void flush_pending() {
             if (u.present && u.dim == 3)
                 pending.role = "fog";
     recordText += pcl::pass_line(pending) + "\n";
+    recordText += pendingCbs;
+    pendingCbs.clear();
+}
+
+// C3: the bound buffers' floats of the pass being recorded (View buffers by their rect and size only; a buffer already
+// dumped this frame with the same contents named, not dumped again), from the scene's end on, on the dump frames.
+void dump_cbs(ID3D11DeviceContext* c, bool compute) {
+    if (!c)
+        return;
+    if (cbDumpedFrame != fs.frame) {
+        cbDumped.clear();
+        cbDumpedFrame = fs.frame;
+    }
+    const auto stage = [&](const char* name, ID3D11Buffer* const (&b)[kSlots]) {
+        for (int i = 0; i < kSlots; ++i) {
+            if (!b[i])
+                continue;
+            const auto sh = shadows.find(b[i]);
+            const unsigned bytes = buffer_bytes(b[i]);
+            if (sh == shadows.end()) {
+                pendingCbs += "  cb " + std::string(name) + std::to_string(i) + " " + std::to_string(bytes) + " B: (not shadowed)\n";
+                continue;
+            }
+            const std::vector<float>& f = sh->second.floats;
+            if (looks_like_view(f)) {
+                char t[200];
+                const float* rect = vec(f, fv::kViewRectMin);
+                const float* size = vec(f, fv::kViewSizeAndInvSize);
+                const float* buf = vec(f, fv::kBufferSizeAndInvSize);
+                std::snprintf(t, sizeof(t), "  cb %s%d %u B: a View, rect %g,%g size %gx%g, buffer %gx%g\n", name, i, bytes,
+                              rect[0], rect[1], size[0], size[1], buf[0], buf[1]);
+                pendingCbs += t;
+                continue;
+            }
+            if (!cbDumped.insert(std::make_pair(b[i], sh->second.generation)).second) {
+                pendingCbs += "  cb " + std::string(name) + std::to_string(i) + " " + std::to_string(bytes) +
+                              " B: as dumped before in this frame\n";
+                continue;
+            }
+            pendingCbs += st::cb_dump_line(name, i, bytes, f.data(), std::min<size_t>(f.size(), 512)) + "\n";
+        }
+    };
+    ID3D11Buffer* cbs[kSlots] = {};
+    const auto release = [&] {
+        for (ID3D11Buffer*& b : cbs)
+            if (b) {
+                b->Release();
+                b = nullptr;
+            }
+    };
+    if (compute) {
+        c->CSGetConstantBuffers(0, kSlots, cbs);
+        stage("cs", cbs);
+        release();
+    } else {
+        c->VSGetConstantBuffers(0, kSlots, cbs);
+        stage("vs", cbs);
+        release();
+        c->PSGetConstantBuffers(0, kSlots, cbs);
+        stage("ps", cbs);
+        release();
+    }
 }
 
 // The bound state of the pass being observed, as a near miss shows it.
@@ -487,6 +571,7 @@ std::vector<st::Field> ledger_fields(bool seen) {
     v.push_back(st::exact_field("focus", b));
     std::snprintf(b, sizeof(b), "%dx%d", outW, outH);
     v.push_back(st::exact_field("out", b));
+    v.push_back(st::count_field("cutUvRects", d(t.cutUvRects, lastTotals.cutUvRects)));  // acc_cut_uv_rewrite's UV minimums
     v.push_back(st::exact_field("fixes", fixes_name()));  // the settings resilience fixes this frame drew with
     return v;
 }
@@ -515,6 +600,8 @@ void finish_record(uint64_t f, const std::vector<st::Field>& fields) {
     context.emplace_back("toneAnyFinal", fixToneAny.load(std::memory_order_relaxed) ? "1" : "0");
     context.emplace_back("toneNoGap", fixToneNoGap.load(std::memory_order_relaxed) ? "1" : "0");
     context.emplace_back("toneSingleClaim", fixToneSingle.load(std::memory_order_relaxed) ? "1" : "0");
+    context.emplace_back("cutUvRewrite", fixCutUv.load(std::memory_order_relaxed) ? "1" : "0");
+    context.emplace_back("cbDump", cb_dump_frame() ? (cutSuppressed ? "no-cut" : "cut") : "no");
     const std::string text = st::record_header(f, watch.current(), fields, context) + recordText;
     const std::wstring path = captures_path(L"acc-passes-" + std::to_wstring(f) + L".txt");
     bool written = false;
@@ -574,8 +661,10 @@ void step_fixes(bool nowOn, uint64_t f, int k) {
     st::log(st::tagged(std::string("acc pipeline: fixes ") + (nowOn ? "ON" : "OFF") + " (frame " + std::to_string(f) +
                        "); step " + std::to_string(k) + "/" + std::to_string(steps.count()) +
                        (nowOn ? ", its first half (or put back)" : ", its second half")));
-    const std::string line = "step " + std::to_string(k) + "/" + std::to_string(steps.count()) + (nowOn ? ", 8 s" : ", 8 s");
-    simqvfr::games::game_notice(nowOn ? "ACC fixes ON" : "ACC fixes OFF", line.c_str(), kFlipNoticeMs);
+    const int halfS = k >= 1 && k <= steps.count() ? static_cast<int>(steps.half_ms(k) / 1000 + 0.5) : 8;
+    const std::string line = "step " + std::to_string(k) + "/" + std::to_string(steps.count()) + ", " + std::to_string(halfS) +
+                             " s (acc_cut_uv_rewrite and the other fixes " + (nowOn ? "on)" : "off)");
+    simqvfr::games::game_notice(nowOn ? "fix ON" : "fix OFF", line.c_str(), kFlipNoticeMs);
 }
 
 // The step script at a frame's end: its events logged, shown in the headset, captured; the tag of every trace line.
@@ -623,12 +712,35 @@ void step_frame(uint64_t f, double now, bool changeSeen) {
                 st::log(st::tagged(st::step_changed_line(e.step, n, e.how, f)));
                 break;
             case st::StepScript::Kind::kCaptureOn:
-            case st::StepScript::Kind::kCaptureOff:
-                st::log(st::tagged("acc step: " + kn + " capture with the fixes " +
-                                   (e.kind == st::StepScript::Kind::kCaptureOn ? "ON" : "OFF") + " (frame " +
+            case st::StepScript::Kind::kCaptureOff: {
+                const bool fixOn = e.kind == st::StepScript::Kind::kCaptureOn;
+                st::log(st::tagged("acc step: " + kn + " capture with the fixes " + (fixOn ? "ON" : "OFF") + " (frame " +
                                    std::to_string(f + 1) + ")"));
                 arm_capture(f + 1);
+                // C2: the four views' pictures (a Mirrors step: the mirror View's image too), at the next composed frame
+                pictureLead = "launch" + std::to_string(launch.number) + "-step" + std::to_string(e.step) + "-fixes" +
+                              (fixOn ? "ON" : "OFF");
+                const std::string& title = steps.at(e.step).title;
+                pictureMirror = title.find("irror") != std::string::npos;
+                pictureAsked = true;
+                // a Mirrors step: three more frames captured in a row (frames with and without the mirror View: ACC
+                // draws it on some frames only), past the capture limit
+                if (pictureMirror)
+                    for (uint64_t k = 2; k <= 4; ++k) {
+                        arm_capture(f + k);
+                        forcedCaptures.insert(f + k);
+                    }
+                // C3: the constant dumps, once a launch: this capture (the cut) and one 30 frames on with the cut off
+                if (fixOn && !cbDumpArmed) {
+                    cbDumpArmed = true;
+                    cbDumpFrames[0] = f + 1;
+                    cbDumpFrames[1] = f + 31;
+                    arm_capture(f + 31);
+                    st::log(st::tagged("acc pipeline: constant dumps at frames " + std::to_string(f + 1) + " (the cut) and " +
+                                       std::to_string(f + 31) + " (the cut left off that frame), in their pass records"));
+                }
                 break;
+            }
             case st::StepScript::Kind::kHalf:
                 step_fixes(false, f, e.step);
                 break;
@@ -717,6 +829,7 @@ void start() {
     abTone = fixToneAny.load(std::memory_order_relaxed);
     abNoGap = fixToneNoGap.load(std::memory_order_relaxed);
     abSingle = fixToneSingle.load(std::memory_order_relaxed);
+    abCutUv = fixCutUv.load(std::memory_order_relaxed);
     if (config.settingsAbSeconds) {
         ab.start(config.settingsAbSeconds, qpc_ms());
         st::log("acc pipeline: the fixes' A/B (acc_settings_ab_seconds=" + std::to_string(config.settingsAbSeconds) +
@@ -746,6 +859,16 @@ void start() {
     passSize = -1;
     steps = st::StepScript{};
     stepsOn = false;
+    pictureWindow = st::PictureWindow{};
+    mirrorWindow = st::MirrorWindow{};
+    pictureAsked = false;
+    mirrorCopy.Reset();
+    mirrorSeenFrame = mirrorCopyFrame = ~0ull;
+    cbDumpFrames[0] = cbDumpFrames[1] = 0;
+    cbDumpArmed = false;
+    pendingCbs.clear();
+    framePatterns = st::FramePatterns{};
+    forcedCaptures.clear();
     lastTotals = totals;
     lastDlssSeq = periphery_dlaa_sequence();
     ff = FrameFacts{};
@@ -801,6 +924,8 @@ void stop() {
     havePending = false;
     recordText.clear();
     recordingFrame = ~0ull;
+    mirrorCopy.Reset();
+    pendingCbs.clear();
 }
 
 void pass_begin(ID3D11DeviceContext* c, bool compute, unsigned count, unsigned instances, unsigned z, int entry) {
@@ -809,6 +934,25 @@ void pass_begin(ID3D11DeviceContext* c, bool compute, unsigned count, unsigned i
     release_held();
     passContext = c;
     passSize = -1;
+    // C2/C4: the mirror View's image, copied into a texture of its size after its draws (accset4: 1024x256 RGBA16F)
+    if (!compute && mirrorSeenFrame == fs.frame && mirrorCopyFrame != fs.frame && mirrorLooks < 400) {
+        ++mirrorLooks;
+        ID3D11RenderTargetView* r = nullptr;
+        c->OMGetRenderTargets(1, &r, nullptr);
+        if (r) {
+            ComPtr<ID3D11Resource> hold;
+            D3D11_TEXTURE2D_DESC d{};
+            if (ID3D11Texture2D* t = texture_of(r, hold)) {
+                t->GetDesc(&d);
+                if (static_cast<int>(d.Width) == mirrorViewW && static_cast<int>(d.Height) == mirrorViewH) {
+                    mirrorCopy = t;
+                    mirrorCopyFrame = fs.frame;
+                    mirrorWindow.copied(mirrorViewW, mirrorViewH, pcl::format_name(static_cast<int>(d.Format)));
+                }
+            }
+            r->Release();
+        }
+    }
     passCompute = compute;
     passCount = count;
     passInstances = instances;
@@ -836,11 +980,18 @@ void pass_begin(ID3D11DeviceContext* c, bool compute, unsigned count, unsigned i
     fill_desc(c, compute, count, instances, z, entry, pending);
     pending.index = recordPasses++;
     havePending = true;
+    if (cb_dump_frame() && (ff.sceneEnd != 0 || fs.dlaaDone || toneSeenFrame == fs.frame || acc_dlss_now()))
+        dump_cbs(c, compute);
 }
 
 void role(const char* r) {
     if (!on || !r || !*r)
         return;
+    if (std::strcmp(r, "tone") == 0 && toneSeenFrame != fs.frame) {
+        toneSeenFrame = fs.frame;
+        if (havePending && cb_dump_frame() && pendingCbs.empty())
+            dump_cbs(passContext, passCompute);  // (the tone pass itself)
+    }
     if (passRole.empty())
         passRole = r;
     if (havePending && pending.role.empty())
@@ -978,6 +1129,35 @@ void tallest(ID3D11View* target) {
 
 bool census_wanted(uint64_t f) { return on && captures.due(f); }
 
+void picture_sample(const st::PictureSample& s) {
+    if (on)
+        pictureWindow.add(s);
+}
+bool picture_wanted(std::string& lead, bool& mirror) {
+    if (!on || !pictureAsked)
+        return false;
+    pictureAsked = false;
+    lead = pictureLead;
+    mirror = pictureMirror;
+    return true;
+}
+void picture_line(const std::string& line) { st::log(st::tagged(line)); }
+void mirror_draw(const st::MirrorDraw& d) {
+    if (!on)
+        return;
+    mirrorWindow.add(d);
+    if (mirrorSeenFrame != fs.frame) {
+        mirrorSeenFrame = fs.frame;
+        mirrorLooks = 0;
+    }
+    mirrorViewW = d.viewW;
+    mirrorViewH = d.viewH;
+}
+ID3D11Texture2D* mirror_image() { return mirrorCopy.Get(); }
+bool mirror_this_frame() { return on && mirrorSeenFrame == fs.frame; }
+bool cb_dump_now() { return cb_dump_frame(); }
+bool cut_off_for_dump(uint64_t f) { return on && f && f == cbDumpFrames[1]; }
+
 void frame_end() {
     if (!on) {
         ab_frame();
@@ -1003,6 +1183,8 @@ void frame_end() {
     }
     toneClaims.frame_end();
     const bool hasBase = seen && fs.base > 0;
+    if (hasBase)  // (the mirror flicker: frames with and without ACC's mirror View, by the window)
+        framePatterns.add(mirrorSeenFrame == f ? "mirror View drawn" : "no mirror View", fs.prepass, fs.base, fs.eyeDraws);
     if (hasBase && firstBaseMs < 0)
         firstBaseMs = now;
     const std::vector<st::Field> fields = ledger_fields(seen);
@@ -1017,9 +1199,16 @@ void frame_end() {
     bool changeSeen = false;
     if (r.changed && now - lastFlipMs > st::WindowLedger::kWindowMs + 200)
         for (const std::string& name : r.changedFields)
-            changeSeen = changeSeen || name != "fixes";
-    if (r.tick)
+            changeSeen = changeSeen || (name != "fixes" && name != "cutUvRects");  // (the fixes' own fields)
+    if (r.tick) {
         cost_lines();
+        for (const std::string& l : pictureWindow.tick())
+            st::log(st::tagged(l));
+        for (const std::string& l : mirrorWindow.lines())
+            st::log(st::tagged(l));
+        for (const std::string& l : framePatterns.lines())
+            st::log(st::tagged(l));
+    }
     if (r.tick) {
         for (const std::string& l : refusals.lines())
             st::log(st::tagged(l));
@@ -1061,7 +1250,8 @@ void frame_end() {
     if (captures.due(f + 1)) {  // the next frame is a capture: its census and two gate frames
         const uint64_t lastFrame = captureLimit.last_frame();
         const double lastMs = captureLimit.last_ms();
-        if (!captureLimit.allow(f + 1, now)) {
+        const bool forced = f + 1 == cbDumpFrames[1] || forcedCaptures.erase(f + 1) > 0;
+        if (!forced && !captureLimit.allow(f + 1, now)) {
             st::log(st::tagged(st::capture_dropped_line(f + 1, lastFrame, now - lastMs)));
             captures.done(f + 1);
         } else {

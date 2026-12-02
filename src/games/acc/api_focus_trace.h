@@ -54,6 +54,20 @@ void scene_end(int rule);            // the scene's end, by which rule (pass_cla
 void tallest(ID3D11View* target);   // a target after the base pass (the scene's end not seen: how tall they got)
 bool census_wanted(uint64_t frame);  // census_frame: a capture frame
 
+// Phase 6 (accset5). The picture probe's sample (api_focus_atlas, once a second): the window's picture lines.
+void picture_sample(const settings_trace::PictureSample& s);
+// The step pictures asked for (a step's capture with the fixes ON or OFF): true once per request, with the file names'
+// lead ("launch1-step2-fixesON") and whether the mirror View's image goes with them (a Mirrors step).
+bool picture_wanted(std::string& lead, bool& mirror);
+void picture_line(const std::string& line);  // a picture written or refused, logged
+// A draw with a perspective View that is no eye's into the eye pair's depth (the mirror; settings_trace MirrorDraw).
+void mirror_draw(const settings_trace::MirrorDraw& d);
+ID3D11Texture2D* mirror_image();
+bool mirror_this_frame();  // the frame being drawn drew the mirror View (so far)  // the mirror View's image (the texture of its size it was copied into), or null
+// The constant dumps (C3): this frame records every bound buffer's floats from the scene's end on; the cut left off.
+bool cb_dump_now();
+bool cut_off_for_dump(uint64_t frame);  // the dump's second frame: the cut left off for it
+
 // Tests.
 std::vector<settings_trace::Field> latest_ledger();
 std::vector<settings_trace::Field> logged_ledger();

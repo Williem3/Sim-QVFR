@@ -78,6 +78,7 @@
 
 struct ID3D11Device;
 struct ID3D11Texture2D;
+struct ID3D11DeviceContext;
 
 namespace acc {
 
@@ -171,6 +172,9 @@ struct ApiFocusConfig {
     // (acc_tone_single_claim).
     bool toneNoGapTarget = true;
     bool toneSingleClaim = true;
+    // Phase 6 ([experiment] acc_cut_uv_rewrite, default 0; flipped with the others): the cut rewrites the eye's
+    // normalised values (output ratios, the right eye's centre in pixels, its UV minimum beside its maximum)
+    bool cutUvRewrite = false;
     // [experiment] acc_settings_ab_seconds (default 0: off): both fixes flipped together every this many seconds (on,
     // off, on, ...), each flip logged, shown in the headset and captured once; the ledger's fixes= says which.
     unsigned settingsAbSeconds = 0;
@@ -209,6 +213,7 @@ struct ApiFocusTotals {
     // Phase 4: tone passes taken as an eye's second in a frame (a double claim); the tone pass's eye-layout colour
     // texture made (again), and its MB (2026-12-02 FSR: 1.1 GB made every frame)
     unsigned long long toneSecondClaims = 0, virtualColourMade = 0;
+    unsigned long long cutUvRects = 0;  // acc_cut_uv_rewrite: right-eye UV minimums rewritten beside their maximum
     unsigned long long mvrFocusDraws = 0, mvrNoTwinDraws = 0;  // two-eye draws drawn with their focus views through MVR, and not
     double virtualColourMB = 0;
     int focusSize[2] = {0, 0};
@@ -294,6 +299,17 @@ struct ApiFocusTestGeometry {
     bool cut = false;
 };
 bool api_focus_test_map_float2(const ApiFocusTestGeometry& g, float x, float y, float& ox, float& oy);
+// Tests (phase 6): the cut's map for that geometry with acc_cut_uv_rewrite `uv` and the eyes handed over at `outW` x
+// `outH`, the floats `in` (n of them, a buffer's) taken through it as focus_cb takes a right-eye pass's buffer (`eye`);
+// how many changed.
+int api_focus_test_cut_floats(const ApiFocusTestGeometry& g, bool uv, int outW, int outH, int eye, const float* in, float* out, int n);
+// Tests (phase 6): the picture probe on `texture` (a device of its own: WARP), its four rectangles (x, y, w, h), read back
+// at once: the sample the brightness probe logs.
+struct ApiFocusPictureRects {
+    unsigned r[4][4] = {};
+};
+bool api_focus_test_picture(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* texture,
+                            const ApiFocusPictureRects& rects, double (&luma)[4], double (&black)[4]);
 // Tests: the map api_focus_test_map_float2 last built (eye value -> focus value; pixel counts; values standing for two).
 struct ApiFocusTestMap {
     std::vector<std::pair<double, double>> entries, pixels;

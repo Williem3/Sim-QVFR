@@ -1337,6 +1337,13 @@ target_include_directories(acc_settings_variants_test PRIVATE src ${THIRD_PARTY}
 target_compile_definitions(acc_settings_variants_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(acc_settings_variants_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(acc_settings_variants_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+# Phase 6 (accset5): acc_cut_uv_rewrite's values at accset4's sizes (fix off and on), the brightness probe on WARP, the
+# picture and mirror windows (tests/acc_cut_picture_test.cpp).
+sim_qvfr_test(acc_cut_picture_test tests/acc_cut_picture_test.cpp)
+target_include_directories(acc_cut_picture_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(acc_cut_picture_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_cut_picture_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(acc_cut_picture_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
 
 # The one test program: every test and check above (sim_qvfr_test), run by name (tests/tests_main.cpp.in).
 get_property(_tests GLOBAL PROPERTY SIM_QVFR_TESTS)

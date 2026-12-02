@@ -5,6 +5,7 @@
 #include <shlobj.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -696,6 +697,7 @@ std::vector<Step> parse_steps(const std::string& bytes, std::string* errors) {
                 continue;
             }
             s.waitSeconds = static_cast<unsigned>(w);
+            s.waitGiven = true;
             parts.erase(parts.begin());
         }
         if (parts.size() < 2 || parts[0].empty() || parts[1].empty()) {
@@ -724,6 +726,11 @@ std::vector<Step> parse_steps(const std::string& bytes, std::string* errors) {
         out.push_back(std::move(s));
     }
     return out;
+}
+
+double StepScript::half_ms(int k) const {
+    const Step& s = at(k);
+    return !s.change && s.waitGiven ? std::max(kHalfMs, s.waitSeconds * 500.0) : kHalfMs;
 }
 
 void StepScript::load(std::vector<Step> steps) {
@@ -788,10 +795,10 @@ std::vector<StepScript::Event> StepScript::tick(double nowMs, bool changeSeen, b
                     out.push_back({Kind::kCaptureOn, step_});
                     captured_ = true;
                 }
-                if (in >= kHalfMs) {
+                if (in >= half_ms(step_)) {
                     out.push_back({Kind::kHalf, step_});
                     phase_ = Phase::kOff;
-                    since_ += kHalfMs;
+                    since_ += half_ms(step_);
                     captured_ = false;
                 }
                 break;
@@ -800,8 +807,8 @@ std::vector<StepScript::Event> StepScript::tick(double nowMs, bool changeSeen, b
                     out.push_back({Kind::kCaptureOff, step_});
                     captured_ = true;
                 }
-                if (in >= kHalfMs) {
-                    const double end = since_ + kHalfMs;
+                if (in >= half_ms(step_)) {
+                    const double end = since_ + half_ms(step_);
                     if (at(step_).restore) {
                         out.push_back({Kind::kRestore, step_});
                         phase_ = Phase::kWaitPutBack;
@@ -970,6 +977,242 @@ std::string record_header(uint64_t frameNo, const Settings& s, const std::vector
         c += " " + k + "=" + v;
     h += c + "\n";
     return h;
+}
+
+// ---- Phase 6: the picture, the mirrors, the step pictures ----------------------------------------------------------
+const char* const kPictureNames[kPictureViews] = {"eye L", "eye R", "focus L", "focus R"};
+const char* const kPictureFiles[kPictureViews] = {"eyeL", "eyeR", "focusL", "focusR"};
+
+void picture_stats(const uint8_t* texels, unsigned w, unsigned h, unsigned pitch, bool bgra, double& luma, double& black) {
+    luma = black = 0;
+    if (!texels || !w || !h)
+        return;
+    double sum = 0;
+    uint64_t dark = 0;
+    const double wr = bgra ? 0.0722 : 0.2126, wb = bgra ? 0.2126 : 0.0722;  // (bytes 0 and 2: B, R or R, B)
+    for (unsigned y = 0; y < h; ++y) {
+        const uint8_t* row = texels + static_cast<size_t>(y) * pitch;
+        for (unsigned x = 0; x < w; ++x) {
+            const uint8_t* p = row + x * 4;
+            const double l = (wr * p[0] + 0.7152 * p[1] + wb * p[2]) / 255.0;
+            sum += l;
+            dark += l < kBlackLuma ? 1 : 0;
+        }
+    }
+    const double n = static_cast<double>(w) * h;
+    luma = sum / n;
+    black = dark / n;
+}
+
+namespace {
+std::string pct(double v) {
+    char b[16];
+    std::snprintf(b, sizeof(b), "%.0f%%", v * 100);
+    return b;
+}
+std::string luma_text(double v) {
+    char b[16];
+    std::snprintf(b, sizeof(b), "%.3f", v);
+    return b;
+}
+}  // namespace
+
+std::string picture_values(const PictureSample& s) {
+    std::string l;
+    for (int v = 0; v < kPictureViews; ++v) {
+        l += v == 0 ? "eye L mean luma " : std::string(", ") + kPictureNames[v] + " ";
+        l += s.valid[v] ? luma_text(s.luma[v]) : std::string("-");
+    }
+    l += ", black share";
+    for (int v = 0; v < kPictureViews; ++v)
+        l += std::string(v ? ", " : " ") + kPictureNames[v] + " " + (s.valid[v] ? pct(s.black[v]) : std::string("-"));
+    return l;
+}
+
+std::string picture_trouble(const PictureSample& s) {
+    std::string t;
+    const auto add = [&](const std::string& x) { t += (t.empty() ? "" : "; ") + x; };
+    for (int pair = 0; pair < 2; ++pair) {
+        const int a = 2 * pair, b = a + 1;
+        if (!s.valid[a] || !s.valid[b])
+            continue;
+        const double hi = std::max(s.luma[a], s.luma[b]), lo = std::min(s.luma[a], s.luma[b]);
+        if (hi > kBlackLuma && (hi - lo) / hi > kPictureDiffer) {
+            const int dark = s.luma[a] < s.luma[b] ? a : b, bright = dark == a ? b : a;
+            add(std::string(kPictureNames[dark]) + " " + pct((hi - lo) / hi) + " darker than " + kPictureNames[bright]);
+        }
+    }
+    for (int v = 0; v < kPictureViews; ++v)
+        if (s.valid[v] && s.black[v] > kPictureBlack)
+            add(std::string(kPictureNames[v]) + " " + pct(s.black[v]) + " black");
+    return t;
+}
+
+void PictureWindow::add(const PictureSample& s) {
+    ++n_;
+    if (s.mirror >= 0 && s.valid[2] && s.valid[3]) {
+        focusSum_[s.mirror][0] += s.luma[2];
+        focusSum_[s.mirror][1] += s.luma[3];
+        ++focusN_[s.mirror];
+    }
+    for (int v = 0; v < kPictureViews; ++v)
+        if (s.valid[v]) {
+            sum_.luma[v] += s.luma[v];
+            sum_.black[v] += s.black[v];
+            ++nv_[v];
+        }
+}
+
+std::vector<std::string> PictureWindow::tick() {
+    std::vector<std::string> out;
+    if (!n_) {
+        out.push_back("acc picture: no sample this window");
+        return out;
+    }
+    PictureSample m;
+    for (int v = 0; v < kPictureViews; ++v)
+        if (nv_[v]) {
+            m.valid[v] = true;
+            m.luma[v] = sum_.luma[v] / nv_[v];
+            m.black[v] = sum_.black[v] / nv_[v];
+        }
+    std::string split;
+    std::string trouble = picture_trouble(m);
+    if (focusN_[0] || focusN_[1]) {
+        char b[200];
+        const auto mean = [&](int k, int v) { return focusN_[k] ? focusSum_[k][v] / focusN_[k] : -1.0; };
+        std::snprintf(b, sizeof(b), "; focus L/R on frames with the mirror View %.3f/%.3f (%u), without %.3f/%.3f (%u)",
+                      mean(1, 0), mean(1, 1), focusN_[1], mean(0, 0), mean(0, 1), focusN_[0]);
+        split = b;
+        if (focusN_[0] && focusN_[1])
+            for (int v = 0; v < 2; ++v) {
+                const double a = mean(1, v), o = mean(0, v), hi = std::max(a, o);
+                if (hi > kBlackLuma && std::fabs(a - o) / hi > kPictureDiffer)
+                    trouble += std::string(trouble.empty() ? "" : "; ") + (v ? "focus R " : "focus L ") +
+                               pct(std::fabs(a - o) / hi) + (a < o ? " darker" : " brighter") + " on frames with the mirror View";
+            }
+    }
+    out.push_back("acc picture: " + picture_values(m) + " (" + std::to_string(n_) + " samples)" + split);
+    if (!trouble.empty() && trouble != lastTrouble_)
+        out.push_back("acc picture: was " + (haveLast_ ? picture_values(last_) : std::string("(no window before)")) +
+                      ", now " + picture_values(m) + " (" + trouble + ")");
+    lastTrouble_ = trouble;
+    last_ = m;
+    haveLast_ = true;
+    sum_ = PictureSample{};
+    n_ = 0;
+    for (int k = 0; k < 2; ++k) {
+        focusSum_[k][0] = focusSum_[k][1] = 0;
+        focusN_[k] = 0;
+    }
+    for (unsigned& k : nv_)
+        k = 0;
+    return out;
+}
+
+void FramePatterns::add(const std::string& signature, uint64_t prepass, uint64_t base, uint64_t eyeRedraws) {
+    Tally& t = by_[signature];
+    ++t.frames;
+    t.prepass += prepass;
+    t.base += base;
+    t.eye += eyeRedraws;
+}
+
+std::vector<std::string> FramePatterns::lines() {
+    std::vector<std::string> out;
+    if (by_.size() >= 2) {
+        std::string l = "acc pipeline: frames differ:";
+        bool first = true;
+        for (const auto& [sig, t] : by_) {
+            char b[200];
+            std::snprintf(b, sizeof(b), " x%llu (prepass %.0f, base %.0f, eye redraws %.0f a frame)",
+                          static_cast<unsigned long long>(t.frames), static_cast<double>(t.prepass) / t.frames,
+                          static_cast<double>(t.base) / t.frames, static_cast<double>(t.eye) / t.frames);
+            l += (first ? " " : " / ") + sig + b;
+            first = false;
+        }
+        out.push_back(l);
+    }
+    by_.clear();
+    return out;
+}
+
+void MirrorWindow::add(const MirrorDraw& d) {
+    char key[160];
+    std::snprintf(key, sizeof(key), "View %dx%d at %d,%d in %dx%d", d.viewW, d.viewH, d.rectX, d.rectY, d.bufferW, d.bufferH);
+    Tally& t = views_[key];
+    ++t.draws;
+    if (!d.role.empty()) {
+        ++t.claimed;
+        ++t.roles[d.role];
+    }
+    t.intoRoom += d.intoRoom ? 1 : 0;
+    t.twinned += d.twinned ? 1 : 0;
+    ++t.tests[d.viewTest.empty() ? std::string("?") : d.viewTest];
+    if (t.target.empty())
+        t.target = d.target;
+}
+
+void MirrorWindow::copied(int w, int h, const std::string& format) {
+    copied_ = std::to_string(w) + "x" + std::to_string(h) + " " + format;
+}
+
+std::vector<std::string> MirrorWindow::lines() {
+    std::vector<std::string> out;
+    if (views_.empty())
+        out.push_back("acc mirror: none drawn this window");
+    for (const auto& [key, t] : views_) {
+        std::string l = "acc mirror: " + key + " (target " + (t.target.empty() ? std::string("?") : t.target) + "): " +
+                        std::to_string(t.draws) + " draws, claimed by a recogniser x" + std::to_string(t.claimed);
+        if (!t.roles.empty()) {
+            l += " (";
+            bool first = true;
+            for (const auto& [r, n] : t.roles) {
+                l += (first ? "" : ", ") + r + " x" + std::to_string(n);
+                first = false;
+            }
+            l += ")";
+        }
+        l += ", MVR asked x" + std::to_string(t.intoRoom) + ", redrawn for the focus views x" + std::to_string(t.twinned) +
+             ", eye View test:";
+        bool first = true;
+        for (const auto& [test, n] : t.tests) {
+            l += (first ? " " : "; ") + test + " x" + std::to_string(n);
+            first = false;
+        }
+        l += "; copied to " + (copied_.empty() ? std::string("(not seen)") : copied_);
+        out.push_back(l);
+    }
+    views_.clear();
+    copied_.clear();
+    return out;
+}
+
+std::string picture_file(int launch, int step, bool fixesOn, const char* view) {
+    return "launch" + std::to_string(launch) + "-step" + std::to_string(step) + "-fixes" + (fixesOn ? "ON" : "OFF") + "-" +
+           view + ".png";
+}
+
+void picture_size(unsigned w, unsigned h, unsigned& pw, unsigned& ph) {
+    pw = std::max(1u, std::min(w, kPictureWidth));
+    ph = w ? std::max(1u, static_cast<unsigned>((static_cast<uint64_t>(h) * pw + w / 2) / w)) : 1u;
+}
+
+bool PictureBudget::allow(uint64_t bytes) {
+    if (used_ + bytes > kPictureBudgetBytes)
+        return false;
+    used_ += bytes;
+    return true;
+}
+
+std::string cb_dump_line(const char* stage, int slot, unsigned bytes, const float* f, size_t n) {
+    std::string l = std::string("  cb ") + stage + std::to_string(slot) + " " + std::to_string(bytes) + " B:";
+    char b[32];
+    for (size_t i = 0; i < n; ++i) {
+        std::snprintf(b, sizeof(b), " %.9g", f[i]);
+        l += b;
+    }
+    return l + " (" + std::to_string(n) + " floats)";
 }
 
 void log(const std::string& line) {
