@@ -464,7 +464,10 @@ public:
         out.depthTerms[0] = fv.depthTerms[0];
         out.depthTerms[1] = fv.depthTerms[1];
         out.fresh = fv.fresh;
-        out.headRemoved = fv.headRemoved;
+        // Always true for LMU: its own vectors shader handles the head's motion (dlss_views' car test), and the core's
+        // frame generation always treated LMU's vectors so. The core's head-only reprojection (headRemoved false) is
+        // for mods that report their vectors still carry it (ACE); fv.headRemoved (the car test's state) stays LMU's.
+        out.headRemoved = true;
         out.jitter[0] = fv.jitter[0];
         out.jitter[1] = fv.jitter[1];
         return true;
