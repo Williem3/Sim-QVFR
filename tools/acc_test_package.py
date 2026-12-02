@@ -54,7 +54,7 @@ def requires(folder):
 
 
 def main():
-    new, old, tests = sys.argv[1], sys.argv[2], sys.argv[3]
+    new, old, tests = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv[3])
     for name in ('sim-qvfr.ini', 'runtime.ini'):
         shutil.copyfile(os.path.join(old, name), os.path.join(new, name))
     for game in os.listdir(os.path.join(old, 'games')):
