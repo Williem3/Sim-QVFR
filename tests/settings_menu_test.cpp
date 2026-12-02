@@ -108,7 +108,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     // The tabs (the user's layout, 2026-11-16): Picture, Foveation, View, Headset, Game; their sections the launcher's cards.
     check(menu_pages(m) == std::vector<MenuPage>{MenuPage::Picture, MenuPage::Foveation, MenuPage::View, MenuPage::Headset,
                                                  MenuPage::Game} &&
-              menu_tabs(m) == std::vector<std::wstring>{L"Picture", L"Foveation", L"View", L"Headset", L"Game"},
+              menu_tabs(m) == std::vector<std::wstring>{L"Picture", L"Foveation", L"View", L"Headset", L"Perf. Enhancers"},
           "the pages: Picture, Foveation, View, Headset and Game");
     {
         const std::vector<MenuItem> items = menu_page_items(m);
@@ -883,7 +883,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         // The pages either way round from the page switch: Left from Picture wraps to Game, then Headset, View, Foveation.
         go(c, MenuPage::Picture);
         menu_key(c, MenuKey::Left);
-        check(c.page == 4 && menu_page_name(c) == L"Game", "Left from the first page wraps to Game");
+        check(c.page == 4 && menu_page_name(c) == L"Perf. Enhancers", "Left from the first page wraps to Game");
         menu_key(c, MenuKey::Left);
         check(c.page == 3 && menu_page_name(c) == L"Headset", "then Headset");
         menu_key(c, MenuKey::Left);
@@ -1305,7 +1305,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     {  // The main thread's core ([cpu] isolate_main_thread): every game, the Game page's CPU card, off by default.
         SettingsMenu f;
         f.launch = {50, 39, 39};
-        check(menu_pages(f).back() == MenuPage::Game && go(f, MenuPage::Game) && menu_page_name(f) == L"Game" &&
+        check(menu_pages(f).back() == MenuPage::Game && go(f, MenuPage::Game) && menu_page_name(f) == L"Perf. Enhancers" &&
                   menu_page_items(f) == std::vector<MenuItem>{MenuItem::Page, MenuItem::HeadCpu, MenuItem::CpuIsolateMain,
                                                          MenuItem::Turbo} &&
                   line_of(f, MenuItem::HeadCpu).label == L"CPU",

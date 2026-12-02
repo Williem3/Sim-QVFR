@@ -30,19 +30,34 @@ inline double output_density_wanted(double focusTexels, double focusTanWidth, do
 // output chain's limit too where the runtime says none.
 inline constexpr uint32_t kOutputImageMax = 16384;
 
+// The largest image across: the runtime's (0: unknown) within the texture limit.
+inline uint32_t output_image_max(uint32_t max) { return std::min(max ? max : kOutputImageMax, kOutputImageMax); }
+
 // The largest output eye, in pixels across: the output chain holds both eyes side by side (session.cpp,
 // views4_d3d11.cpp: 2 x the eye wide), so half the runtime's largest image width (0: unknown, then the texture limit).
-inline uint32_t output_eye_max_width(uint32_t maxW) { return std::min(maxW ? maxW : kOutputImageMax, kOutputImageMax) / 2; }
-inline uint32_t output_eye_max_height(uint32_t maxH) { return std::min(maxH ? maxH : kOutputImageMax, kOutputImageMax); }
+// `slices`: each eye a slice of its own in a two-slice chain (output_eyes_in_slices), so the whole width.
+inline uint32_t output_eye_max_width(uint32_t maxW, bool slices = false) {
+    return output_image_max(maxW) / (slices ? 1 : 2);
+}
+inline uint32_t output_eye_max_height(uint32_t maxH) { return output_image_max(maxH); }
+
+// Whether the output's eyes go into two slices of an array chain instead of side by side: when two native eyes don't
+// fit across the runtime's largest image. Varjo's is the native eye's own width (4148 for a 4148 eye), so side by side
+// each eye got half the native width and the headset showed it stretched (2026-11-27, a Varjo report: jaggy, low
+// resolution). Elsewhere (SteamVR, Pimax, WMR: room for two) the chain stays side by side, as before.
+inline bool output_eyes_in_slices(uint32_t nativeW, uint32_t maxW) {
+    return nativeW && 2ull * nativeW > output_image_max(maxW);
+}
 
 // The largest scale of the native eye: the output chain's largest eye (output_eye_max_width: half the runtime's
 // largest image across, both eyes side by side; before 2026-11-16 the whole width, and above ~158% of a 5190 px eye
-// the chain came out wider than a texture can be and the right eye was broken) and [quad] output_density_max
-// (percent; 100 = native, as before this). At least 1.
-inline double output_density_cap(uint32_t nativeW, uint32_t nativeH, uint32_t maxW, uint32_t maxH, int maxPercent) {
+// the chain came out wider than a texture can be and the right eye was broken; the whole width again with `slices`)
+// and [quad] output_density_max (percent; 100 = native, as before this). At least 1.
+inline double output_density_cap(uint32_t nativeW, uint32_t nativeH, uint32_t maxW, uint32_t maxH, int maxPercent,
+                                 bool slices = false) {
     double cap = std::max(1.0, maxPercent / 100.0);
     if (nativeW)
-        cap = std::min(cap, static_cast<double>(output_eye_max_width(maxW)) / nativeW);
+        cap = std::min(cap, static_cast<double>(output_eye_max_width(maxW, slices)) / nativeW);
     if (nativeH)
         cap = std::min(cap, static_cast<double>(output_eye_max_height(maxH)) / nativeH);
     return std::max(1.0, cap);

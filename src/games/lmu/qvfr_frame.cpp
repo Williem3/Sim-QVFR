@@ -124,6 +124,7 @@ bool exe_known_build() {
 // (learn_eye_images, mvr_pass.h mvr_copy_source). Held (AddRef'd) until another is seen. Null until the first.
 ID3D11Texture2D* eyeImage[2] = {};
 bool eyeImagesLogged = false, eyeImagesChecked = false;
+bool atlasSourceLogged = false;
 
 void learn_eye_images(ID3D11Texture2D* const (&eyes)[2]) {
     for (int e = 0; e < 2; ++e) {
@@ -1829,10 +1830,24 @@ ID3D11Texture2D* qvfr_frame_atlas(ID3D11Texture2D* const (&eyes)[2], float (&uv)
     // The eye that's off: only the few pixels its pass drew (the headset shows it black).
     const auto eyeW = [](int e) { return off_pass(e) ? std::min(kOffEyeSize, passW[e]) : passW[e]; };
     const auto eyeH = [](int e) { return off_pass(e) ? std::min(kOffEyeSize, passH[e]) : passH[e]; };
-    atlas_in(eyes[0], 0, 0, eyeW(0), eyeH(0));
-    atlas_in(eyes[1], viewW, 0, eyeW(1), eyeH(1));
-    atlas_in_from(eyes[0], finalAt[0][0], finalAt[0][1], 0, viewH, passW[2], passH[2]);
-    atlas_in_from(eyes[1], finalAt[1][0], finalAt[1][1], viewW, viewH, passW[3], passH[3]);
+    // Read from the game's own eye images (the sources of its copies into the swapchain images), not the swapchain
+    // images: by xrEndFrame the game has released those to the runtime, and a runtime that shares them with its
+    // compositor (Varjo) hands back black when they are read then (2026-11-30: the four views and the output black on
+    // track, the swapchain images whole as released). Same pixels: the game's copy is the whole image.
+    ID3D11Texture2D* src[2] = {eyes[0], eyes[1]};
+    for (int e = 0; e < 2; ++e)
+        if (eyeImage[e] && is_view(eyeImage[e]))
+            src[e] = eyeImage[e];
+    if (!atlasSourceLogged) {
+        atlasSourceLogged = true;
+        simqvfr::logf("lmu qvfr: frame %llu: the atlas copied from %s", frames,
+                      src[0] == eyeImage[0] && src[1] == eyeImage[1] ? "the game's eye images (not the released swapchain images)"
+                                                                     : "the swapchain images (the game's eye images not known)");
+    }
+    atlas_in(src[0], 0, 0, eyeW(0), eyeH(0));
+    atlas_in(src[1], viewW, 0, eyeW(1), eyeH(1));
+    atlas_in_from(src[0], finalAt[0][0], finalAt[0][1], 0, viewH, passW[2], passH[2]);
+    atlas_in_from(src[1], finalAt[1][0], finalAt[1][1], viewW, viewH, passW[3], passH[3]);
     ui_mask_in(eyes, eyeW, eyeH);
     gpuSpans.mark(3, 1);
     gpuSpans.end_frame();

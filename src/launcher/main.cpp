@@ -164,11 +164,13 @@ std::wstring find_game_folder(const games::GameInfo& game) {
     const std::wstring steam = registry_text(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath");
     if (steam.empty())
         return {};
-    std::vector<std::wstring> libraries = {fs::path(steam).make_preferred().wstring()};
     std::string vdf;
-    if (read_file((fs::path(steam) / L"steamapps" / L"libraryfolders.vdf").wstring(), vdf))
-        for (const std::wstring& library : steam_libraries(vdf))
-            libraries.push_back(library);
+    const bool haveVdf = read_file((fs::path(steam) / L"steamapps" / L"libraryfolders.vdf").wstring(), vdf);
+    // Steam records where it installed each game. Checking only those libraries keeps the launcher off unavailable
+    // drives (an empty card reader can make an existence check block for seconds); a game Steam doesn't list is looked
+    // for in Steam's own library only, and game_dir_<id> in sim-qvfr.ini still names any other folder.
+    const std::vector<std::wstring> libraries =
+        game_search_libraries(steam, haveVdf ? &vdf : nullptr, game.steamAppId ? game.steamAppId : L"");
     for (const std::wstring& library : libraries) {
         const fs::path folder = fs::path(library) / L"steamapps" / L"common" / game.steamFolder;
         std::error_code ec;
