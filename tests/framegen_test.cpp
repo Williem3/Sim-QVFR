@@ -757,8 +757,11 @@ int SIM_QVFR_TEST_MAIN() {
         };
         check(compiles(kWarpShader, sizeof(kWarpShader) - 1, "vs", "vs_5_0") &&
                   compiles(kWarpShader, sizeof(kWarpShader) - 1, "ps", "ps_5_0") &&
-                  compiles(kWarpShader, sizeof(kWarpShader) - 1, "push_ps", "ps_5_0"),
-              "the warp's shaders compile");
+                  compiles(kWarpShader, sizeof(kWarpShader) - 1, "push_ps", "ps_5_0") &&
+                  compiles(kWarpShader, sizeof(kWarpShader) - 1, "luma_ps", "ps_5_0") &&
+                  compiles(kWarpShader, sizeof(kWarpShader) - 1, "copy_ps", "ps_5_0") &&
+                  compiles(kWarpShader, sizeof(kWarpShader) - 1, "diag_ps", "ps_5_0"),
+              "the warp's shaders compile (the glitch capture's diag_ps too)");
         check(compiles(simqvfr::kFramegenVectorsShader, sizeof(simqvfr::kFramegenVectorsShader) - 1, "ps", "ps_5_0"),
               "frame generation's vectors' shader compiles");
     }
@@ -1056,6 +1059,62 @@ int SIM_QVFR_TEST_MAIN() {
               "glass mode: by name; missing or not a number: 1");
         check(warp_glass_mode_run(0) == 0 && warp_glass_mode_run(1) == 1 && warp_glass_mode_run(2) == 1,
               "glass mode: two layers not made: run as hold");
+        // framegen_head_removal and the head removal check (ace-framegen6).
+        check(FramegenWarpSettings{}.headRemoval == 1 && warp_head_removal_of(L"") == 1 && warp_head_removal_of(nullptr) == 1 &&
+                  warp_head_removal_of(L"0") == 0 && warp_head_removal_of(L"off") == 0 && warp_head_removal_of(L" 6") == 6 &&
+                  warp_head_removal_of(L"9") == 6 && warp_head_removal_of(L"-1") == 0 && warp_head_removal_of(L"x") == 1,
+              "head removal: 1 by default, 0-6 held to them");
+        {
+            float sx, sy;
+            warp_head_removal_scale(0, sx, sy);
+            bool ok = sx == 0 && sy == 0;
+            warp_head_removal_scale(2, sx, sy);
+            ok = ok && sx == 1 && sy == -1;
+            warp_head_removal_scale(3, sx, sy);
+            ok = ok && sx == -1 && sy == 1;
+            warp_head_removal_scale(4, sx, sy);
+            ok = ok && sx == 0.5f && sy == 0.5f;
+            warp_head_removal_scale(5, sx, sy);
+            ok = ok && sx == 2 && sy == 2;
+            warp_head_removal_scale(6, sx, sy);
+            check(ok && sx == 1 && sy == 1, "head removal: each mode's factor on head_vector");
+        }
+        {  // car-attached texels whose game vectors are head_vector with y flipped: the check names "y flipped"
+            std::vector<WarpHeadSample> flipped, made, none;
+            for (int i = 0; i < 50; ++i) {
+                const float hx = 0.3f + 0.01f * i, hy = 2.0f - 0.02f * i;
+                flipped.push_back({hx, -hy, hx, hy, -hx, -hy});
+                made.push_back({hx, hy, hx, hy, -hx, -hy});
+                none.push_back({0, 0, hx, hy, -hx, -hy});
+            }
+            const WarpHeadClass f = warp_head_class(flipped), m = warp_head_class(made), n = warp_head_class(none);
+            check(f.best == 2 && f.med[2] < 1e-6f && f.med[1] > 1.0f, "head check: the y-flipped convention found");
+            check(m.best == 1 && m.med[1] < 1e-6f && std::fabs(m.rx) < 1e-6f && std::fabs(m.ry) < 1e-6f,
+                  "head check: as made leaves no residual when the game's vectors are head_vector");
+            check(n.best == 0 && n.med[0] == 0, "head check: game vectors of 0 (no head motion in them): off is best");
+            check(warp_head_class({}).best == -1 && warp_head_class({}).n == 0, "head check: no samples");
+        }
+        {  // the read-back's decoding
+            check(warp_half(0x3c00) == 1.0f && warp_half(0xc000) == -2.0f && warp_half(0) == 0.0f &&
+                      warp_half(0x3800) == 0.5f && warp_half(0x0001) > 0.0f && warp_half(0x0001) < 1e-6f,
+                  "head check: half floats decoded");
+            const uint16_t texel[2] = {0x3c00, 0xc000};
+            float x = 0, y = 0;
+            check(warp_vector_texel(DXGI_FORMAT_R16G16_FLOAT, reinterpret_cast<const uint8_t*>(texel), x, y) && x == 1.0f &&
+                      y == -2.0f && warp_vector_texel_bytes(DXGI_FORMAT_R16G16_FLOAT) == 4 &&
+                      !warp_vector_texel(DXGI_FORMAT_R8G8_UNORM, reinterpret_cast<const uint8_t*>(texel), x, y),
+                  "head check: R16G16_FLOAT vectors read");
+            const float d32 = 0.25f;
+            float d = 0;
+            unsigned bytes = 0;
+            check(warp_depth_texel(DXGI_FORMAT_R32_FLOAT, reinterpret_cast<const uint8_t*>(&d32), d, bytes) && d == 0.25f &&
+                      bytes == 4,
+                  "head check: R32_FLOAT depth read");
+            // ACE's reversed depth: depth = t0 + t1 / distance
+            check(std::fabs(warp_distance_of(0.1f / 2.0f, 0, 0.1f, true) - 2.0f) < 1e-4f &&
+                      warp_distance_of(0, 0, 0.1f, true) >= 1e29f,
+                  "head check: distance from reversed depth (the sky: none)");
+        }
         check(warp_glass_threshold_of(L"0.3") == 0.3f && warp_glass_threshold_of(L"") == kWarpGlassThreshold &&
                   warp_glass_threshold_of(L"0") == 0.01f && warp_glass_threshold_of(L"5") == 1.0f,
               "glass threshold: 0.01-1, missing: 0.15");

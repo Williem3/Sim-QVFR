@@ -89,6 +89,8 @@ struct KeptFrame {
         // The game's vectors with the head's own motion in them (FramegenView::headRemoved false): its part taken out
         // before the push (framegen_warp.h WarpHead), the outer view's and the focus view's; the focus view's render size.
         WarpHead head, focusHead;
+        // The same with the two frames' poses swapped (framegen_head_removal 6, and the head removal check's variant).
+        WarpHead headSwapped, focusHeadSwapped;
         float focusVecW = 0, focusVecH = 0;
         // The game's UI mask (ComposedEyes::uiMask: 1 - coverage, laid out as the views' atlas) and this eye's outer and
         // focus view in it; null: none (the UI warped as the world behind it).
@@ -237,7 +239,7 @@ const char* glass_mode_text(int mode) {
 struct WarpPass {
     bool tried = false, ready = false;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vs;
-    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps, pushPs, lumaPs, copyPs;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps, pushPs, lumaPs, copyPs, diagPs;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constants, counts;
     // The push maps (push_ps), at their vectors' size: 0-1 the eyes' outer views, 2-3 their focus views.
     Microsoft::WRL::ComPtr<ID3D11Texture2D> push[4];
@@ -266,6 +268,31 @@ struct WarpPass {
     bool cropFailed = false;
     uint64_t cropSeq[kWarpCropSlots] = {};
     float cropPart[kWarpCropSlots][2][4] = {};
+    // The crops' diagnostic images (framegen_capture): per crop slot kWarpDiagImages slices (the game's vectors,
+    // head_vector, the push, the path map), at half the crop's size each way, both eyes side by side, RGBA8; the ring's
+    // slot each holds.
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> diags;
+    std::vector<Microsoft::WRL::ComPtr<ID3D11RenderTargetView>> diagRtvs;
+    bool diagFailed = false, diagLegendLogged = false;
+    uint64_t diagSeq[kWarpCropSlots] = {};
+    // The head removal check (framegen: head removal check): per view (0-1 the eyes' outer views, 2-3 their focus views)
+    // one frame a stats window, its vectors and depth copied whole into staging textures in the slot, read back a few
+    // slots on without waiting, with what its head_vector was made from.
+    struct HeadProbe {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> vec, depth;
+        DXGI_FORMAT vecFormat = DXGI_FORMAT_UNKNOWN, depthFormat = DXGI_FORMAT_UNKNOWN;
+        unsigned w = 0, h = 0;
+        WarpHead head, swapped;
+        float tan[4] = {};
+        float vecW = 0, vecH = 0, jx = 0, jy = 0, t0 = 0, t1 = 0;
+        bool reversed = true;
+        float turnDeg = 0, moveMm = 0;
+        int mode = 1;  // framegen_head_removal when it was taken
+        bool pending = false, done = false;
+        int tries = 0;
+        uint64_t still = 0;  // frames this window passed over: the head (nearly) still between the two real frames
+    };
+    HeadProbe headProbe[4];
     // The hotkey's last press: the ring's count then and the slot it showed (the next press looks only at slots after
     // it: the dump itself stalls the game's thread, and that long frame was every later press's "worst" in framegen4).
     uint64_t dumpRingCount = 0, dumpWorst = UINT64_MAX;
@@ -344,6 +371,8 @@ struct WarpConstants {
     float react[4];  // the reactive mask: the outer view's on, the focus view's on, the threshold, its bits
     float react2[4];  // framegen_debug_reactive on
     float glass[4];   // the glass mask: the outer view's inputs on, the focus view's on, the threshold, the mode run
+    float hmVar[4];   // push_ps: head_vector's factor x, y (framegen_head_removal), z 1 subtracted
+    float diag[4];    // diag_ps: the image (0 the game's vectors, 1 head_vector, 2 the push), the view (0 outer, 1 focus)
 };
 
 struct Framegen {
@@ -615,8 +644,10 @@ void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptF
     s.depthTerms[1] = static_cast<float>(fv.depthTerms[1]);
     s.depthReversed = fv.depthTerms[1] > 0;  // depth = t0 + t1 / distance: falls with distance (1 near) where t1 > 0
     if (!fv.headRemoved) {  // the game's vectors carry the head's own motion: taken out before the push
-        if (beforeKnown)
+        if (beforeKnown) {
             s.head = head_of(now, before, false);
+            s.headSwapped = head_of(before, now, false);
+        }
         ++(beforeKnown ? fg.warp.headTakenOut : fg.warp.headLeftIn);
         if (!fg.headLogged) {
             fg.headLogged = true;
@@ -664,8 +695,10 @@ void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptF
         s.focusTexH = ff.height;
         s.focusVecW = fw;
         s.focusVecH = fh;
-        if (!ff.headRemoved && beforeKnown && before.focus)
+        if (!ff.headRemoved && beforeKnown && before.focus) {
             s.focusHead = head_of(now, before, true);
+            s.focusHeadSwapped = head_of(before, now, true);
+        }
         s.jitter[2] = ff.jitter[0];
         s.jitter[3] = ff.jitter[1];
     }
@@ -846,7 +879,7 @@ bool warp_ready(ID3D11Device* device) {
     if (w.tried)
         return w.ready;
     w.tried = true;
-    Microsoft::WRL::ComPtr<ID3DBlob> vs, ps, pushPs, lumaPs, copyPs, errors;
+    Microsoft::WRL::ComPtr<ID3DBlob> vs, ps, pushPs, lumaPs, copyPs, diagPs, errors;
     const auto compile = [&](const char* entry, const char* profile, Microsoft::WRL::ComPtr<ID3DBlob>& code) {
         errors.Reset();
         if (SUCCEEDED(D3DCompile(kWarpShader, sizeof(kWarpShader) - 1, "framegen-warp", nullptr, nullptr, entry, profile, 0,
@@ -857,7 +890,8 @@ bool warp_ready(ID3D11Device* device) {
         return false;
     };
     if (!compile("vs", "vs_5_0", vs) || !compile("ps", "ps_5_0", ps) || !compile("push_ps", "ps_5_0", pushPs) ||
-        !compile("luma_ps", "ps_5_0", lumaPs) || !compile("copy_ps", "ps_5_0", copyPs))
+        !compile("luma_ps", "ps_5_0", lumaPs) || !compile("copy_ps", "ps_5_0", copyPs) ||
+        !compile("diag_ps", "ps_5_0", diagPs))
         return false;
     D3D11_BUFFER_DESC cb{};
     cb.ByteWidth = sizeof(WarpConstants);
@@ -886,6 +920,7 @@ bool warp_ready(ID3D11Device* device) {
               SUCCEEDED(device->CreatePixelShader(pushPs->GetBufferPointer(), pushPs->GetBufferSize(), nullptr, &w.pushPs)) &&
               SUCCEEDED(device->CreatePixelShader(lumaPs->GetBufferPointer(), lumaPs->GetBufferSize(), nullptr, &w.lumaPs)) &&
               SUCCEEDED(device->CreatePixelShader(copyPs->GetBufferPointer(), copyPs->GetBufferSize(), nullptr, &w.copyPs)) &&
+              SUCCEEDED(device->CreatePixelShader(diagPs->GetBufferPointer(), diagPs->GetBufferSize(), nullptr, &w.diagPs)) &&
               SUCCEEDED(device->CreateBuffer(&cb, nullptr, &w.constants)) &&
               SUCCEEDED(device->CreateBuffer(&counts, nullptr, &w.counts)) &&
               SUCCEEDED(device->CreateUnorderedAccessView(w.counts.Get(), &uav, &w.countsUav)) &&
@@ -913,6 +948,7 @@ bool warp_ready(ID3D11Device* device) {
 }
 
 void reactive_probe_read(ID3D11DeviceContext* context);
+void head_probe_read(ID3D11DeviceContext* context);
 
 // The counts of earlier slots read back without waiting.
 void warp_counts_read(ID3D11DeviceContext* context) {
@@ -954,6 +990,7 @@ void warp_counts_read(ID3D11DeviceContext* context) {
         w.pending[i] = false;
     }
     reactive_probe_read(context);
+    head_probe_read(context);
 }
 
 // A kept view of `texture` (a shader resource or a render target, in `format`), made at its first use.
@@ -1173,6 +1210,127 @@ void crop_draw(ID3D11Device* device, ID3D11DeviceContext* context, WarpConstants
     context->OMSetRenderTargets(0, nullptr, nullptr);
 }
 
+// The full-resolution crops' centre in eye `s` (uv): the focus box's centre (its tangents in the eye: its turn against the
+// eye is small), else the eye's centre.
+void crop_centre(const KeptFrame::Source& s, float& cx, float& cy) {
+    const WarpGeometry& g = s.geometry;
+    cx = 0.5f, cy = 0.5f;
+    if (s.focusMotion && s.focusTan[1] > s.focusTan[0] && g.outTan[1] > g.outTan[0] && g.outTan[2] > g.outTan[3]) {
+        cx = (0.5f * (s.focusTan[0] + s.focusTan[1]) - g.outTan[0]) / (g.outTan[1] - g.outTan[0]);
+        cy = (g.outTan[2] - 0.5f * (s.focusTan[2] + s.focusTan[3])) / (g.outTan[2] - g.outTan[3]);
+    }
+}
+
+// The crops' diagnostic images (kWarpDiagImages per crop slot, RGBA8, half the crop each way): made once.
+bool diag_ready(ID3D11Device* device) {
+    WarpPass& w = fg.warp;
+    if (w.diags)
+        return true;
+    if (w.diagFailed)
+        return false;
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = kWarpCropW, d.Height = kWarpCropH / 2, d.MipLevels = 1, d.ArraySize = kWarpCropSlots * kWarpDiagImages;
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    d.BindFlags = D3D11_BIND_RENDER_TARGET;
+    if (FAILED(device->CreateTexture2D(&d, nullptr, &w.diags))) {
+        w.diagFailed = true;
+        logf("framegen: the glitch capture's diagnostic images (%ux%u x %u) couldn't be made: the crops without them",
+             d.Width, d.Height, d.ArraySize);
+        return false;
+    }
+    w.diagRtvs.resize(d.ArraySize);
+    for (uint64_t& q : w.diagSeq)
+        q = UINT64_MAX;
+    logf("framegen: the glitch capture's diagnostic images: per crop the game's vectors, head_vector, the push and the path "
+         "map, %ux%u per eye (half the crop each way, the same part of the eye), both eyes side by side, %.0f MB",
+         kWarpCropW / 2, kWarpCropH / 2, static_cast<double>(d.Width) * d.Height * d.ArraySize * 4 / (1024.0 * 1024.0));
+    return true;
+}
+
+// The crops' diagnostic images for eye `s` of this slot, over the same part of the eye as its frame N crop: `c` the
+// warp's constants (the outer view's head), `focusC` the focus view's (null: no focus view), `in` the warp's inputs.
+void diag_slot(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFrame::Source& s, const WarpConstants& c,
+               const WarpConstants* focusC, ID3D11ShaderResourceView* const (&in)[13]) {
+    WarpPass& w = fg.warp;
+    if (!diag_ready(device))
+        return;
+    const WarpGeometry& g = s.geometry;
+    float cx, cy, part[4];
+    crop_centre(s, cx, cy);
+    warp_crop_part(cx, cy, g.outW, g.outH, part);
+    const unsigned cs = static_cast<unsigned>(fg.ringCount % kWarpCropSlots);
+    const int e = static_cast<int>(s.view & 1);
+    const float vx = static_cast<float>(e * static_cast<int>(kWarpCropW / 2));
+    const float vw = std::min(static_cast<float>(kWarpCropW), part[2] * g.outW) / 2;
+    const float vh = std::min(static_cast<float>(kWarpCropH), part[3] * g.outH) / 2;
+    ID3D11ShaderResourceView* srvs[15] = {};
+    for (int i = 0; i < 13; ++i)
+        srvs[i] = in[i];
+    srvs[13] = s.motion.Get();
+    srvs[14] = focusC ? s.focusMotion.Get() : nullptr;
+    context->PSSetShaderResources(0, 15, srvs);
+    const D3D11_VIEWPORT vp{vx, 0, vw, vh, 0, 1};
+    context->RSSetViewports(1, &vp);
+    const auto pass = [&](WarpConstants k, unsigned image, float view) {
+        // the viewport's pixels onto the crop's output pixels, two each way: q = (pos - dst) * size / dsz
+        k.dst[0] = vx - part[0] * g.outW / 2;
+        k.dst[1] = -part[1] * g.outH / 2;
+        k.dsz[0] = g.outW / 2, k.dsz[1] = g.outH / 2;
+        k.react2[0] = 0;  // no tint
+        k.misc[2] = image == 3 ? 3.0f : 0.0f;  // the path map: warp_ps's debug 3
+        k.diag[0] = static_cast<float>(image), k.diag[1] = view;
+        if (k.hmVar[2] <= 0)  // framegen_head_removal 0: head_vector shown as made (nothing subtracted)
+            k.hmVar[0] = k.hmVar[1] = 1;
+        context->UpdateSubresource(w.constants.Get(), 0, nullptr, &k, 0, 0);
+        context->PSSetShader(image == 3 ? w.ps.Get() : w.diagPs.Get(), nullptr, 0);
+        context->Draw(3, 0);
+    };
+    for (unsigned image = 0; image < kWarpDiagImages; ++image) {
+        const unsigned slice = cs * kWarpDiagImages + image;
+        if (!w.diagRtvs[slice]) {
+            D3D11_RENDER_TARGET_VIEW_DESC rv{};
+            rv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            rv.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+            rv.Texture2DArray.FirstArraySlice = slice;
+            rv.Texture2DArray.ArraySize = 1;
+            if (FAILED(device->CreateRenderTargetView(w.diags.Get(), &rv, &w.diagRtvs[slice])))
+                continue;
+        }
+        context->OMSetRenderTargets(1, w.diagRtvs[slice].GetAddressOf(), nullptr);  // (no UAV: the path map counts nothing)
+        pass(c, image, 0);
+        if (focusC && image < 2)  // the focus view's own vectors and head_vector over its box
+            pass(*focusC, image, 1);
+    }
+    ID3D11ShaderResourceView* none[15] = {};
+    context->PSSetShaderResources(0, 15, none);
+    context->OMSetRenderTargets(0, nullptr, nullptr);
+    w.diagSeq[cs] = fg.ringCount;
+}
+
+// A diagnostic image slice as a PNG in the logs folder's captures.
+bool diag_write(ID3D11Device* device, ID3D11DeviceContext* context, unsigned slice, const std::wstring& name) {
+    WarpPass& w = fg.warp;
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = kWarpCropW, d.Height = kWarpCropH / 2, d.MipLevels = d.ArraySize = 1;
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> one;
+    if (FAILED(device->CreateTexture2D(&d, nullptr, &one)))
+        return false;
+    context->CopySubresourceRegion(one.Get(), 0, 0, 0, 0, w.diags.Get(), slice, nullptr);
+    std::vector<uint8_t> bgra;
+    unsigned width = 0, height = 0;
+    if (!simqvfr::d3d11_read_bgra8(one.Get(), bgra, width, height))
+        return false;
+    const std::filesystem::path dir = std::filesystem::path(log_directory()) / L"captures";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return simqvfr::write_png_bgra((dir / name).wstring(), bgra, width, height);
+}
+
 // The glitch capture for eye `s` of this slot: its generated eye (in `target` at (x, y)) and frame N's, into this slot's
 // two slices.
 void snap_slot(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFrame::Source& s, const WarpConstants& c,
@@ -1194,15 +1352,10 @@ void snap_slot(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
     snap_draw(device, context, c, frameN, nd.Width, nd.Height, static_cast<float>(s.original.imageRect.offset.x),
               static_cast<float>(s.original.imageRect.offset.y), g.outW, g.outH, whole, base + 1, e);
     fg.warp.snapSeq[base / 2] = fg.ringCount;
-    // The full-resolution crops around the focus box's centre (its tangents in the eye: its turn against the eye is
-    // small), else the eye's centre.
     if (!crop_ready(device, static_cast<DXGI_FORMAT>(format)))
         return;
-    float cx = 0.5f, cy = 0.5f;
-    if (s.focusMotion && s.focusTan[1] > s.focusTan[0] && g.outTan[1] > g.outTan[0] && g.outTan[2] > g.outTan[3]) {
-        cx = (0.5f * (s.focusTan[0] + s.focusTan[1]) - g.outTan[0]) / (g.outTan[1] - g.outTan[0]);
-        cy = (g.outTan[2] - 0.5f * (s.focusTan[2] + s.focusTan[3])) / (g.outTan[2] - g.outTan[3]);
-    }
+    float cx, cy;
+    crop_centre(s, cx, cy);
     const unsigned cs = static_cast<unsigned>(fg.ringCount % kWarpCropSlots);
     float part[4];
     warp_crop_part(cx, cy, static_cast<float>(s.dstW), static_cast<float>(s.dstH), part);
@@ -1380,6 +1533,186 @@ void reactive_probe_read(ID3D11DeviceContext* context) {
     }
 }
 
+// The head's turn (deg) and move (mm) between the two real frames of a WarpHead.
+void head_amount(const WarpHead& h, float& turnDeg, float& moveMm) {
+    const float trace = h.turn[0] + h.turn[4] + h.turn[8];
+    turnDeg = static_cast<float>(std::acos(std::clamp((trace - 1.0) / 2.0, -1.0, 1.0)) * 57.29577951308232);
+    moveMm = 1000.0f * std::sqrt(h.move[0] * h.move[0] + h.move[1] * h.move[1] + h.move[2] * h.move[2]);
+}
+
+// The head removal check's frame for view `view` (0-1 an eye's outer view, 2-3 its focus view): when due (once a stats
+// window, a frame whose head moved over 0.2 deg or 2 mm between its two real frames, so head_vector has something to
+// show), its vectors and depth copied whole into staging textures (acquired for the slot), with what head_vector is made
+// from; read back a few slots on (head_probe_read).
+void head_probe(ID3D11Device* device, ID3D11DeviceContext* context, int view, ID3D11ShaderResourceView* vectors,
+                ID3D11ShaderResourceView* depth, const WarpHead& head, const WarpHead& swapped, const float (&tan)[4],
+                float vecW, float vecH, float jx, float jy, const KeptFrame::Source& s) {
+    WarpPass::HeadProbe& p = fg.warp.headProbe[view];
+    if (p.done || p.pending || !head.on || !vectors || !depth)
+        return;
+    float turn, move;
+    head_amount(head, turn, move);
+    if (turn < 0.2f && move < 2.0f) {
+        ++p.still;
+        return;
+    }
+    p.done = true;  // (again next window)
+    const auto texture = [](ID3D11ShaderResourceView* v, D3D11_TEXTURE2D_DESC& d, DXGI_FORMAT& viewFormat) {
+        Microsoft::WRL::ComPtr<ID3D11Resource> r;
+        v->GetResource(&r);
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> t;
+        if (r && SUCCEEDED(r.As(&t)))
+            t->GetDesc(&d);
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+        v->GetDesc(&sv);
+        viewFormat = sv.Format;
+        return t;
+    };
+    D3D11_TEXTURE2D_DESC vd{}, dd{};
+    DXGI_FORMAT vf = DXGI_FORMAT_UNKNOWN, df = DXGI_FORMAT_UNKNOWN;
+    const Microsoft::WRL::ComPtr<ID3D11Texture2D> vt = texture(vectors, vd, vf), dt = texture(depth, dd, df);
+    const auto staging = [&](Microsoft::WRL::ComPtr<ID3D11Texture2D>& out, const D3D11_TEXTURE2D_DESC& d) {
+        if (out) {
+            D3D11_TEXTURE2D_DESC have{};
+            out->GetDesc(&have);
+            if (have.Width == d.Width && have.Height == d.Height && have.Format == d.Format)
+                return true;
+            out.Reset();
+        }
+        D3D11_TEXTURE2D_DESC sd{};
+        sd.Width = d.Width, sd.Height = d.Height, sd.MipLevels = sd.ArraySize = 1;
+        sd.Format = d.Format;
+        sd.SampleDesc.Count = 1;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        return SUCCEEDED(device->CreateTexture2D(&sd, nullptr, &out));
+    };
+    if (!vt || !dt || vd.SampleDesc.Count != 1 || dd.SampleDesc.Count != 1 || vd.Width != dd.Width ||
+        vd.Height != dd.Height || !staging(p.vec, vd) || !staging(p.depth, dd)) {
+        logf("framegen: head removal check: view %d not read back (%s)", view,
+             !vt || !dt                                                   ? "not 2D textures"
+             : vd.SampleDesc.Count != 1 || dd.SampleDesc.Count != 1       ? "multisampled"
+             : vd.Width != dd.Width || vd.Height != dd.Height             ? "the vectors and depth of different sizes"
+                                                                          : "no staging textures");
+        return;
+    }
+    context->CopySubresourceRegion(p.vec.Get(), 0, 0, 0, 0, vt.Get(), 0, nullptr);
+    context->CopySubresourceRegion(p.depth.Get(), 0, 0, 0, 0, dt.Get(), 0, nullptr);
+    p.vecFormat = vf != DXGI_FORMAT_UNKNOWN ? vf : vd.Format;
+    p.depthFormat = df != DXGI_FORMAT_UNKNOWN ? df : dd.Format;
+    p.w = vd.Width, p.h = vd.Height;
+    p.head = head, p.swapped = swapped;
+    std::memcpy(p.tan, tan, sizeof(p.tan));
+    p.vecW = vecW, p.vecH = vecH, p.jx = jx, p.jy = jy;
+    p.t0 = s.depthTerms[0], p.t1 = s.depthTerms[1], p.reversed = s.depthReversed;
+    p.turnDeg = turn, p.moveMm = move;
+    p.mode = warpSettings.headRemoval;
+    p.pending = true;
+    p.tries = 0;
+}
+
+// The head removal check's read-backs (DO_NOT_WAIT, tried each slot, given up after 300): per view, over a grid of its
+// texels, car-attached (nearer than 1.5 m) and the world (past 20 m): the game's vector, head_vector, and the residual
+// under each convention (kWarpHeadRemovalNames), medians and 90th percentiles; three lines per view.
+void head_probe_read(ID3D11DeviceContext* context) {
+    static const char* const shortName[kWarpHeadRemovalModes] = {"off", "as made", "y flipped", "x flipped",
+                                                                 "halved", "doubled", "poses swapped"};
+    for (int view = 0; view < 4; ++view) {
+        WarpPass::HeadProbe& p = fg.warp.headProbe[view];
+        if (!p.pending)
+            continue;
+        D3D11_MAPPED_SUBRESOURCE mv{}, md{};
+        if (context->Map(p.vec.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mv) != S_OK) {
+            if (++p.tries > 300) {
+                p.pending = false;
+                logf("framegen: head removal check: view %d's read-back never came (300 slots)", view);
+            }
+            continue;
+        }
+        if (context->Map(p.depth.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &md) != S_OK) {
+            context->Unmap(p.vec.Get(), 0);
+            if (++p.tries > 300) {
+                p.pending = false;
+                logf("framegen: head removal check: view %d's depth read-back never came (300 slots)", view);
+            }
+            continue;
+        }
+        p.pending = false;
+        const unsigned vb = warp_vector_texel_bytes(p.vecFormat);
+        float probe = 0;
+        unsigned db = 0;
+        const bool depthKnown =
+            p.w && p.h && warp_depth_texel(p.depthFormat, static_cast<const uint8_t*>(md.pData), probe, db);
+        if (!vb || !depthKnown) {
+            context->Unmap(p.vec.Get(), 0);
+            context->Unmap(p.depth.Get(), 0);
+            logf("framegen: head removal check: view %d: vectors format %d or depth format %d not read here", view,
+                 static_cast<int>(p.vecFormat), static_cast<int>(p.depthFormat));
+            continue;
+        }
+        // about 40000 texels of the view, evenly
+        const unsigned step =
+            std::max(1u, static_cast<unsigned>(std::sqrt(static_cast<double>(p.w) * p.h / 40000.0)));
+        std::vector<WarpHeadSample> nearS, farS;
+        size_t sampled = 0;
+        const float sx = p.vecW / static_cast<float>(p.w), sy = p.vecH / static_cast<float>(p.h);
+        for (unsigned ty = step / 2; ty < p.h; ty += step) {
+            const auto* vrow = static_cast<const uint8_t*>(mv.pData) + static_cast<size_t>(ty) * mv.RowPitch;
+            const auto* drow = static_cast<const uint8_t*>(md.pData) + static_cast<size_t>(ty) * md.RowPitch;
+            for (unsigned tx = step / 2; tx < p.w; tx += step) {
+                float d = 0, gx = 0, gy = 0;
+                unsigned bytes = 0;
+                warp_depth_texel(p.depthFormat, drow + static_cast<size_t>(tx) * db, d, bytes);
+                warp_vector_texel(p.vecFormat, vrow + static_cast<size_t>(tx) * vb, gx, gy);
+                if (!std::isfinite(gx) || !std::isfinite(gy) || !std::isfinite(d))
+                    continue;
+                ++sampled;
+                const float z = warp_distance_of(d, p.t0, p.t1, p.reversed);
+                const bool isNear = z < kWarpHeadCheckNearM, isFar = z > kWarpHeadCheckFarM;
+                if (!isNear && !isFar)
+                    continue;
+                // the shader's head_vector at this texel's centre (push_ps: pos.xy), the jitter taken off
+                const float x = (static_cast<float>(tx) + 0.5f - p.jx) * sx;
+                const float y = (static_cast<float>(ty) + 0.5f - p.jy) * sy;
+                const Vec2 h = warp_head_vector(p.head, p.tan, p.vecW, p.vecH, x, y, z);
+                const Vec2 hs = warp_head_vector(p.swapped, p.tan, p.vecW, p.vecH, x, y, z);
+                (isNear ? nearS : farS).push_back({gx, gy, h.x, h.y, hs.x, hs.y});
+            }
+        }
+        context->Unmap(p.vec.Get(), 0);
+        context->Unmap(p.depth.Get(), 0);
+        static const char* const viewName[4] = {"eye 0, outer", "eye 1, outer", "eye 0, focus", "eye 1, focus"};
+        logf("framegen: head removal check: view %d (%s, %ux%u, render %.0fx%.0f px): the head turned %.2f deg and moved "
+             "%.1f mm between real frames N-1 and N; %zu texels sampled (every %u each way), %zu car-attached (< %.1f m), "
+             "%zu world (> %.0f m); framegen_head_removal %d then (%s); vectors in the view's render px, x right, y down, "
+             "towards N-1 (%u frames this window passed over with the head still)",
+             view, viewName[view], p.w, p.h, p.vecW, p.vecH, p.turnDeg, p.moveMm, sampled, step, nearS.size(),
+             kWarpHeadCheckNearM, farS.size(), kWarpHeadCheckFarM, p.mode, kWarpHeadRemovalNames[p.mode],
+             static_cast<unsigned>(p.still));
+        p.still = 0;
+        for (int k = 0; k < 2; ++k) {
+            const WarpHeadClass c = warp_head_class(k == 0 ? nearS : farS);
+            const char* what = k == 0 ? "car-attached" : "world";
+            if (!c.n) {
+                logf("framegen: head removal check: view %d %s: no texels", view, what);
+                continue;
+            }
+            std::string variants;
+            for (int m = 0; m < kWarpHeadRemovalModes; ++m) {
+                char one[64];
+                std::snprintf(one, sizeof(one), "%s%s %.2f/%.2f", m ? ", " : "", shortName[m], c.med[m], c.p90[m]);
+                variants += one;
+            }
+            logf("framegen: head removal check: view %d %s (%zu): game x %.2f y %.2f (|g| p90 %.2f); head_vector x %.2f y "
+                 "%.2f (|h| p90 %.2f); residual g - h x %.2f y %.2f; |residual| median/p90: %s; smallest: %s (%.2f px, as "
+                 "made %.2f)%s",
+                 view, what, c.n, c.gx, c.gy, c.gP90, c.hx, c.hy, c.hP90, c.rx, c.ry, variants.c_str(), shortName[c.best],
+                 c.med[c.best], c.med[1],
+                 k == 0 ? " (car-attached: the right convention leaves ~0)" : " (the world: the car's own motion remains)");
+        }
+    }
+}
+
 // Frame N's composed eye `s` extrapolated into `target` at (x, y). On the game's immediate context, its state
 // guarded by the caller. False: not drawn (the caller copies).
 bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFrame::Source& s, ID3D11Texture2D* target,
@@ -1434,22 +1767,35 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
         k.hmSize[2] = vecW, k.hmSize[3] = vecH;
         k.hmMisc[1] = jx, k.hmMisc[2] = jy;
     };
-    headConstants(c, s.head, g.outerTan, g.vecW, g.vecH, s.texW, s.texH, s.jitter[0], s.jitter[1]);
+    // framegen_head_removal: which convention is subtracted (0 none; 6 the poses swapped: their own head_vector).
+    const int headMode = warpSettings.headRemoval;
+    const WarpHead& outerHead = headMode == 6 ? s.headSwapped : s.head;
+    const WarpHead& focusHead = headMode == 6 ? s.focusHeadSwapped : s.focusHead;
+    headConstants(c, outerHead, g.outerTan, g.vecW, g.vecH, s.texW, s.texH, s.jitter[0], s.jitter[1]);
+    warp_head_removal_scale(headMode, c.hmVar[0], c.hmVar[1]);
+    c.hmVar[2] = headMode != 0 ? 1.0f : 0.0f;
+    if (headMode == 6)
+        c.hmVar[0] = c.hmVar[1] = 1;
     context->PSSetSamplers(0, 1, w.sampler.GetAddressOf());
     context->PSSetConstantBuffers(0, 1, w.constants.GetAddressOf());
     context->VSSetShader(w.vs.Get(), nullptr, 0);
     context->IASetInputLayout(nullptr);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     draw_push(context, e, c, s.motion.Get(), s.depth.Get());  // the outer view's push map, at its vectors' size
+    // The head removal check (once a stats window per view, a frame with the head moving): the vectors as made.
+    head_probe(device, context, e, s.motion.Get(), s.depth.Get(), s.head, s.headSwapped, g.outerTan, g.vecW, g.vecH,
+               s.jitter[0], s.jitter[1], s);
     if (focus) {  // the focus view's own, at its vectors' size: its vectors scaled from its pixels to the output's
         WarpConstants fc = c;
         fc.size[2] = static_cast<float>(s.focusTexW);
         fc.size[3] = static_cast<float>(s.focusTexH);
         fc.misc[0] = s.focusScale[0];
         fc.misc[1] = s.focusScale[1];
-        headConstants(fc, s.focusHead, s.focusTan, s.focusVecW, s.focusVecH, s.focusTexW, s.focusTexH, s.jitter[2],
+        headConstants(fc, focusHead, s.focusTan, s.focusVecW, s.focusVecH, s.focusTexW, s.focusTexH, s.jitter[2],
                       s.jitter[3]);
         draw_push(context, 2 + e, fc, s.focusMotion.Get(), s.focusDepth.Get());
+        head_probe(device, context, 2 + e, s.focusMotion.Get(), s.focusDepth.Get(), s.focusHead, s.focusHeadSwapped,
+                   s.focusTan, s.focusVecW, s.focusVecH, s.jitter[2], s.jitter[3], s);
         std::memcpy(c.focusTan, s.focusTan, sizeof(c.focusTan));
         for (int r = 0; r < 3; ++r) {
             float* row = r == 0 ? c.rot0 : r == 1 ? c.rot1 : c.rot2;
@@ -1565,6 +1911,18 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
     ID3D11ShaderResourceView* none[13] = {};
     context->PSSetShaderResources(0, 13, none);
     context->OMSetRenderTargets(0, nullptr, nullptr);
+    // The glitch capture's diagnostic images over its crop (the game's vectors, head_vector, the push, the path map):
+    // the focus view's pass with its own head and scale (the warp's constants with the focus view's head_vector terms).
+    if (warpSettings.capture) {
+        WarpConstants dc = c;
+        if (focus) {
+            headConstants(dc, focusHead, s.focusTan, s.focusVecW, s.focusVecH, s.focusTexW, s.focusTexH, s.jitter[2],
+                          s.jitter[3]);
+            dc.misc[0] = s.focusScale[0];
+            dc.misc[1] = s.focusScale[1];
+        }
+        diag_slot(device, context, s, c, focus ? &dc : nullptr, in);
+    }
     ++w.warped;
     const_cast<KeptFrame::Source&>(s).headed = c.head[3] > 0;
     ++fg.current.eyes;
@@ -2078,6 +2436,23 @@ void log_stats() {
         for (WarpPass::ReactiveProbe& p : w.reactiveProbe)
             if (!p.pending)
                 p.done = false;
+        // The head removal check again in the next window; a view with the head still all window said so.
+        {
+            std::string still;
+            for (int v = 0; v < 4; ++v) {
+                WarpPass::HeadProbe& p = w.headProbe[v];
+                if (!p.done && !p.pending && p.still) {
+                    still += (still.empty() ? "" : ", ") + std::to_string(v);
+                    p.still = 0;
+                }
+                if (!p.pending)
+                    p.done = false;
+            }
+            if (!still.empty())
+                logf("framegen: head removal check: views %s not checked this window (the head under 0.2 deg and 2 mm "
+                     "between every two real frames)",
+                     still.c_str());
+        }
         if (fg.coverSlots || fg.coverThenOnTime || fg.coverThenLate)
             logf("framegen: late-frame covers: %llu (a real frame a refresh late, its next slot generated from it too), "
                  "pushed %.2f of a game frame on average; the real frame after them in its slot %llu, later %llu",
@@ -2504,6 +2879,21 @@ void reactive_legend_log() {
          "image, whatever framegen_reactive_bits holds: %s; several bits: their colours' mean", legend.c_str());
 }
 
+int framegen_head_removal_ini(const wchar_t* ini) {
+    wchar_t text[32] = {};
+    GetPrivateProfileStringW(L"experiment", L"framegen_head_removal", L"", text, 32, ini);
+    return warp_head_removal_of(text);
+}
+
+void framegen_live_head_removal(int mode) {
+    std::lock_guard guard(fg.mutex);
+    if (warpSettings.headRemoval != mode) {
+        logf("live: frame generation's head removal: framegen_head_removal %d (was %d): %s", mode,
+             warpSettings.headRemoval, kWarpHeadRemovalNames[mode]);
+        warpSettings.headRemoval = mode;
+    }
+}
+
 int framegen_glass_mode_ini(const wchar_t* ini) {
     wchar_t text[32] = {};
     GetPrivateProfileStringW(L"experiment", L"framegen_glass_mode", L"", text, 32, ini);
@@ -2653,7 +3043,7 @@ bool framegen_dump() {
         written += snap_write(device, context.Get(), base + 1, file(L"frameN")) ? 1 : 0;
     }
     // The full-resolution crops: the slot that changed frame N most of those the crops still hold, and the newest.
-    int cropsWritten = 0;
+    int cropsWritten = 0, diagsWritten = 0;
     std::string cropNote;
     if (w.crops) {
         uint64_t cropWorst = UINT64_MAX, newest = UINT64_MAX;
@@ -2681,6 +3071,14 @@ bool framegen_dump() {
             std::swprintf(names[1], 96, L"framegen-%s-%s-frameN.png", stamp, label);
             cropsWritten += crop_write(device, context.Get(), i * 2 + 0, names[0]) ? 1 : 0;
             cropsWritten += crop_write(device, context.Get(), i * 2 + 1, names[1]) ? 1 : 0;
+            // Its diagnostic images (the same part of each eye, half the size each way), when drawn for that slot.
+            if (w.diags && w.diagSeq[i] == q) {
+                for (unsigned image = 0; image < kWarpDiagImages; ++image) {
+                    wchar_t name[112];
+                    std::swprintf(name, 112, L"framegen-%s-%s-%s.png", stamp, label, kWarpDiagNames[image]);
+                    diagsWritten += diag_write(device, context.Get(), i * kWarpDiagImages + image, name) ? 1 : 0;
+                }
+            }
             char line[256];
             std::snprintf(line, sizeof(line), "%s%ls: %llu slots before the press, changed %.2f%%, left eye's crop at uv %.3f,%.3f, "
                           "right eye's %.3f,%.3f",
@@ -2691,6 +3089,18 @@ bool framegen_dump() {
         }
     }
     log_slot("worst", fg.ring[worst % Framegen::kRing]);
+    if (w.diags)
+        logf("framegen: the glitch capture's diagnostic images: %d, framegen-%ls-crop-*-{vectors,head,push,path}.png, the "
+             "same part of each eye as its crop at half the size each way, both eyes side by side. vectors (the game's, "
+             "as made) and head (head_vector as subtracted, framegen_head_removal %d: %s; 0 shows it as made): red 0.5 + "
+             "x/32, green 0.5 + y/32 in output px (x right, y down, towards N-1; +-16 px at the ends; grey-yellow 0.5,0.5 "
+             "is still), blue the texel's distance (1 under 1.5 m: car-attached, 0.5 between, 0 past 20 m or the sky); "
+             "the focus view's own inside its box. push (what the warp moved, the slot's fraction, head taken out): red "
+             "0.5 + x/16, green 0.5 + y/16, blue its length/16. path: grey still (frame N's pixel), green gathered "
+             "along its push (dark green under 0.1 px), magenta a depth edge's two layers, red the gather unsettled or "
+             "surfaces apart (blended with frame N's), cyan the colour check (frame N's held), blue the glass mask held, "
+             "yellow the reactive flags held, white the game's UI; mixed by their weights",
+             diagsWritten, stamp, warpSettings.headRemoval, kWarpHeadRemovalNames[warpSettings.headRemoval]);
     const std::wstring dir = (std::filesystem::path(log_directory()) / L"captures").wstring();
     logf("framegen: the glitch capture's full-resolution crops (%ux%u of each eye around the focus box's centre, both eyes "
          "side by side): %d images, framegen-%ls-crop-*.png%s%s",
@@ -3005,6 +3415,7 @@ void framegen_configure(const wchar_t* ini) {
     w.debugReactive = framegen_debug_reactive_ini(ini);
     w.glassMode = framegen_glass_mode_ini(ini);
     w.glassThreshold = framegen_glass_threshold_ini(ini);
+    w.headRemoval = framegen_head_removal_ini(ini);
     std::lock_guard guard(fg.mutex);
     warpSettings = w;
     fg.automatic.belowShare = w.autoBelowPercent / 100.0;
@@ -3030,6 +3441,10 @@ void framegen_configure(const wchar_t* ini) {
          "framegen_glass_mode %d, %s; threshold %.2f (framegen_glass_threshold; both live); framegen_debug_reactive "
          "shows it cyan",
          w.glassMode, glass_mode_text(w.glassMode), w.glassThreshold);
+    logf("experiment: framegen's head removal (a game whose vectors carry the head's own motion: ACE): "
+         "framegen_head_removal %d, %s (live: 0 off, 1 as made, 2 y flipped, 3 x flipped, 4 halved, 5 doubled, 6 the "
+         "poses swapped); the head removal check's lines weigh them all once a stats window",
+         w.headRemoval, kWarpHeadRemovalNames[w.headRemoval]);
     if (w.automatic)
         logf("framegen: Automatic: 2x below %d%% of the refresh, the full rate again with %d%% headroom", w.autoBelowPercent,
              w.autoHeadroomPercent);

@@ -122,6 +122,7 @@ void live_apply(const LiveSettings& l) {
         framegen_live_automatic(l.fgAutomatic, l.fgAutoBelow, l.fgAutoHeadroom);
         framegen_live_reactive(l.fgReactiveThreshold, l.fgReactiveBits, l.fgDebugReactive);
         framegen_live_glass(l.fgGlassMode, l.fgGlassThreshold);
+        framegen_live_head_removal(l.fgHeadRemoval);
     }
     if (car_lighting() != l.carLight) {
         set_car_lighting(l.carLight);

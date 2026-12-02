@@ -105,6 +105,7 @@ LiveSettings read_live(const wchar_t* ini) {
     l.fgDebugReactive = framegen_debug_reactive_ini(ini);
     l.fgGlassMode = framegen_glass_mode_ini(ini);
     l.fgGlassThreshold = framegen_glass_threshold_ini(ini);
+    l.fgHeadRemoval = framegen_head_removal_ini(ini);
     l.focusFraction = ini_int(ini, kFocusPercent) / 100.0;
     // Missing (or 0): focus_percent's, as views4_sizes takes 0.
     const int heightPercent = ini_raw(ini, kFocusHeightPercent, 0);

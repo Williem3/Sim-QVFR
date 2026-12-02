@@ -269,6 +269,10 @@ void framegen_live_reactive(float threshold, int bits, bool debugReactive);
 int framegen_glass_mode_ini(const wchar_t* ini);
 float framegen_glass_threshold_ini(const wchar_t* ini);
 void framegen_live_glass(int mode, float threshold);
+// [experiment] framegen_head_removal (framegen_warp.h warp_head_removal_of: 0 off, 1 as made, 2-6 the check's other
+// conventions) as the ini has it; applied live.
+int framegen_head_removal_ini(const wchar_t* ini);
+void framegen_live_head_removal(int mode);
 // The headset's refresh as frame generation last saw it (Hz; 0 not yet).
 double framegen_refresh_hz();
 int framegen_auto_below_percent();

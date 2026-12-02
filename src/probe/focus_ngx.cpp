@@ -443,6 +443,17 @@ NVSDK_NGX_Result createHook(ID3D12GraphicsCommandList* l, NVSDK_NGX_Feature feat
              "presets DLAA %u Q %u B %u P %u UP %u UQ %u",
              c.width, c.height, c.outWidth, c.outHeight, c.quality, c.flags, c.presets[0], c.presets[1], c.presets[2],
              c.presets[3], c.presets[4], c.presets[5]);
+        {  // What the game tells NGX about its inputs (frame generation reads the same vectors and depth).
+            const unsigned f = static_cast<unsigned>(c.flags);
+            logf("focus dlss: the game's create flags 0x%x: IsHDR %d, MVLowRes %d (vectors at the render size), "
+                 "MVJittered %d (%s), DepthInverted %d (1 near), DoSharpening %d, AutoExposure %d, AlphaUpscaling %d",
+                 f, (f & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) ? 1 : 0, (f & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) ? 1 : 0,
+                 (f & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) ? 1 : 0,
+                 (f & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) ? "the vectors carry the jitter"
+                                                               : "the vectors without the jitter",
+                 (f & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) ? 1 : 0, (f & (1u << 5)) ? 1 : 0,
+                 (f & NVSDK_NGX_DLSS_Feature_Flags_AutoExposure) ? 1 : 0, (f & (1u << 7)) ? 1 : 0);
+        }
         if (c.width != c.outWidth || c.height != c.outHeight)
             logf("focus dlss: the game's mode upscales its eyes (%ux%u -> %ux%u): the periphery is not DLAA in this mode; the "
                  "focus views are drawn from its render-size targets",
@@ -1360,6 +1371,27 @@ NVSDK_NGX_Result evaluateHook(ID3D12GraphicsCommandList* l, const NVSDK_NGX_Hand
             AcquireSRWLockExclusive(&lock);
             eyes[eye] = e;
             ReleaseSRWLockExclusive(&lock);
+            // Once per eye a session: what the game tells NGX with its vectors (the convention frame generation's head
+            // removal must match: MV scale, the jitter, the subrects, the vectors' texture).
+            static std::atomic<int> told[2] = {0, 0};
+            if (!told[eye].exchange(1)) {
+                const CreateInfo created = create_info();
+                logf("focus dlss: the game's evaluation, eye %d (once): motion %s base %u,%u, MV scale %g,%g (%s); jitter "
+                     "%.4f,%.4f (NGX's render px; told x%.2f of x); render subrect %ux%u; colour %s base %u,%u; depth %s "
+                     "base %u,%u; reset %d; frame time %s%.3g ms; create flags 0x%x (MVJittered %d, MVLowRes %d, "
+                     "DepthInverted %d)",
+                     eye, describe(e.motion).c_str(), e.motionBase[0], e.motionBase[1], e.motionScale[0],
+                     e.motionScale[1],
+                     e.motionScale[0] == 1.0f && e.motionScale[1] == 1.0f
+                         ? "render px, towards the frame before, as DLSS reads them"
+                         : "NOT 1,1: the vectors are scaled by it into render px",
+                     e.jitter[0], e.jitter[1], jitterX.load(), e.renderW, e.renderH, describe(e.color).c_str(),
+                     e.colorBase[0], e.colorBase[1], describe(e.depth).c_str(), e.depthBase[0], e.depthBase[1], e.reset,
+                     e.hasFrameTime ? "" : "(unset) ", e.frameTime, static_cast<unsigned>(created.flags),
+                     (created.flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) ? 1 : 0,
+                     (created.flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) ? 1 : 0,
+                     (created.flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) ? 1 : 0);
+            }
             const bool traceIt = trace_due(h);
             if (traceIt) {
                 logd("focus dlss: game evaluation %llu (handle %p, eye %d): colour %s base %u,%u; depth %s base %u,%u; motion "
