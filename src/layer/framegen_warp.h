@@ -141,30 +141,28 @@ inline void warp_head_removal_scale(int mode, float& sx, float& sy) {
     }
 }
 
-// framegen_sweep=1 (a test, ace-framegen6b): frame generation's head removal and soft blend stepped through
-// kWarpSweepSteps settings, framegen_sweep_seconds each, from the first stats window with eyes warped; then step 1's
-// settings again ("sweep done"). Step k's settings (1-based): 1 as made + blend, 2 the head removal check's latest
-// car-attached smallest (`carBest`; 2 y flipped when it named as made, off or nothing) + blend, 3 off + blend, 4 as made
-// without the blend, 5 off without it. `why` says where step k's settings come from.
-inline constexpr int kWarpSweepSteps = 5;
+// framegen_sweep=1 (a test, ace-framegen6c): frame generation off and on, the glass hold off and on, kWarpSweepSteps
+// steps of framegen_sweep_seconds each from the first stats window with eyes warped; then step 2's settings again
+// ("sweep done"). Head removal as made and the soft blend on in every step. Step k (1-based): 1 and 4 frame generation
+// off (real frames only, the game at its own rate: FramegenBlock::SweepOff); 2 and 5 on, framegen_glass_mode 0 (the
+// glass warped as everything else, nothing held); 3 and 6 on, framegen_glass_mode 1 (the glass held at frame N, the
+// ace-framegen5/6 default). The ace-framegen6b run's windshield double image in all five of its steps: whether it is
+// there with frame generation off at all, and whether the glass hold's patchwork makes it. `why` says what step k is.
+inline constexpr int kWarpSweepSteps = 6;
 struct WarpSweepStep {
-    int headRemoval = 1;
-    bool softBlend = true;
+    bool frameGen = true;  // false: nothing generated (the step's frame generation off)
+    int glassMode = 0;     // framegen_glass_mode while on
     const char* why = "";
 };
-inline WarpSweepStep warp_sweep_step(int k, int carBest) {
+inline constexpr int kWarpSweepHeadRemoval = 1;     // as made, every step
+inline constexpr bool kWarpSweepSoftBlend = true;   // on, every step
+inline WarpSweepStep warp_sweep_step(int k) {
     switch (k) {
-    case 2:
-        if (carBest >= 2 && carBest < kWarpHeadRemovalModes)
-            return {carBest, true, "the head removal check's latest car-attached smallest, the blend on"};
-        return {2, true,
-                carBest == 1   ? "the check named as made: y flipped in its place, the blend on"
-                : carBest == 0 ? "the check named off: y flipped in its place, the blend on"
-                               : "no head removal check yet: y flipped, the blend on"};
-    case 3: return {0, true, "head removal off, the blend on"};
-    case 4: return {1, false, "as made, the blend off"};
-    case 5: return {0, false, "head removal off, the blend off"};
-    default: return {1, true, "as made, the blend on (the package's settings)"};
+    case 1:
+    case 4: return {false, 0, "frame generation off: real frames only, the game at its own rate"};
+    case 3:
+    case 6: return {true, 1, "frame generation on, the glass held at frame N (framegen_glass_mode 1)"};
+    default: return {true, 0, "frame generation on, nothing held for the glass (framegen_glass_mode 0)"};
     }
 }
 // The step (1-kWarpSweepSteps; kWarpSweepSteps + 1 once done) `elapsedNs` after the sweep started, steps `stepNs` long.

@@ -75,6 +75,7 @@ enum class FramegenBlock {
                       // (framegen_threads: ACE's D3D12 composition is)
     SplitAutomatic,   // split threads with Automatic 2x asked for: Fixed 2x only there for now
     AutomaticIdle,    // Automatic 2x: the game holds the full rate, so no frame is generated (FramegenAutomatic)
+    SweepOff,         // framegen_sweep's frame generation off step (a test): nothing generated, the game at its own rate
     Failed,           // the generated frames failed at the runtime: off for the session
 };
 
@@ -117,6 +118,7 @@ struct FramegenGuards {
     uint32_t waitThread = 0, endThread = 0;  // the game's waiting thread and ending thread (framegen_threads)
     bool automatic = false;                  // Automatic 2x asked for (split threads: Fixed 2x only)
     bool automaticIdle = false;  // Automatic 2x's decision (framegen.cpp framegen_automatic_idle)
+    bool sweepOff = false;       // framegen_sweep's step with frame generation off (a test)
     bool failed = false;
 };
 
@@ -142,6 +144,8 @@ inline FramegenBlock framegen_block(const FramegenGuards& g) {
     if (const FramegenThreadChoice t = framegen_threads(g.waitThread, g.endThread, g.composedD3D12, g.automatic);
         t.block != FramegenBlock::None)
         return t.block;
+    if (g.sweepOff)
+        return FramegenBlock::SweepOff;
     if (g.automaticIdle)
         return FramegenBlock::AutomaticIdle;
     if (g.failed)
@@ -169,6 +173,9 @@ inline const char* framegen_log_line(FramegenBlock b) {
         return "framegen: off (the game waits for frames on another thread than it ends them: Automatic 2x isn't supported "
                "there yet, Fixed 2x is)";
     case FramegenBlock::AutomaticIdle: return "framegen: Automatic at the full rate (the game holds the refresh; nothing generated)";
+    case FramegenBlock::SweepOff:
+        return "framegen: off for the sweep's step (framegen_sweep: real frames only, the game at its own rate; nothing "
+               "generated)";
     case FramegenBlock::Failed: return "framegen: off for this session (the generated frames failed at the runtime)";
     }
     return "framegen: off";

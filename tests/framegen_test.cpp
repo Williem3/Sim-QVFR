@@ -241,6 +241,9 @@ int SIM_QVFR_TEST_MAIN() {
         g.endThread = 100;
         g.automaticIdle = true;
         check(framegen_block(g) == FramegenBlock::AutomaticIdle, "idle while Automatic finds the full rate held");
+        g.sweepOff = true;
+        check(framegen_block(g) == FramegenBlock::SweepOff, "off for the sweep's frame generation off step");
+        g.sweepOff = false;
         g.automaticIdle = false;
         check(framegen_block(g) == FramegenBlock::Failed, "off after the generated frames failed");
         g.failed = false;
@@ -1065,19 +1068,19 @@ int SIM_QVFR_TEST_MAIN() {
                   warp_head_removal_of(L"9") == 6 && warp_head_removal_of(L"-1") == 0 && warp_head_removal_of(L"x") == 1,
               "head removal: 1 by default, 0-6 held to them");
         check(FramegenWarpSettings{}.softBlend, "soft blend: on by default");
-        {  // framegen_sweep (ace-framegen6b)
-            const WarpSweepStep s1 = warp_sweep_step(1, 3), s2 = warp_sweep_step(2, 3), s3 = warp_sweep_step(3, 3),
-                                s4 = warp_sweep_step(4, 3), s5 = warp_sweep_step(5, 3);
-            check(s1.headRemoval == 1 && s1.softBlend && s2.headRemoval == 3 && s2.softBlend && s3.headRemoval == 0 &&
-                      s3.softBlend && s4.headRemoval == 1 && !s4.softBlend && s5.headRemoval == 0 && !s5.softBlend,
-                  "sweep: the five steps' settings, step 2 the check's car-attached smallest");
-            check(warp_sweep_step(2, 1).headRemoval == 2 && warp_sweep_step(2, 0).headRemoval == 2 &&
-                      warp_sweep_step(2, -1).headRemoval == 2 && warp_sweep_step(2, 6).headRemoval == 6,
-                  "sweep: step 2 y flipped when the check named as made, off or nothing");
+        {  // framegen_sweep (ace-framegen6c)
+            bool steps = true;
+            for (int k = 1; k <= kWarpSweepSteps; ++k) {
+                const WarpSweepStep st = warp_sweep_step(k);
+                const bool off = k == 1 || k == 4, held = k == 3 || k == 6;
+                steps = steps && st.frameGen == !off && (off || st.glassMode == (held ? 1 : 0));
+            }
+            check(kWarpSweepSteps == 6 && steps && kWarpSweepHeadRemoval == 1 && kWarpSweepSoftBlend,
+                  "sweep: 1 and 4 frame generation off, 2 and 5 on with the glass warped, 3 and 6 on with it held");
             constexpr int64_t kS = 1'000'000'000;
             check(warp_sweep_index(0, 60 * kS) == 1 && warp_sweep_index(59 * kS, 60 * kS) == 1 &&
-                      warp_sweep_index(60 * kS, 60 * kS) == 2 && warp_sweep_index(299 * kS, 60 * kS) == 5 &&
-                      warp_sweep_index(300 * kS, 60 * kS) == 6 && warp_sweep_index(9999 * kS, 60 * kS) == 6,
+                      warp_sweep_index(60 * kS, 60 * kS) == 2 && warp_sweep_index(359 * kS, 60 * kS) == 6 &&
+                      warp_sweep_index(360 * kS, 60 * kS) == 7 && warp_sweep_index(9999 * kS, 60 * kS) == 7,
                   "sweep: a step each period, then done");
             check(warp_sweep_capture_ns(60 * kS) == 30 * kS && warp_sweep_capture_ns(20 * kS) == 10 * kS,
                   "sweep: the capture 30 s in, or half a shorter step");
