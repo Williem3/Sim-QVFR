@@ -220,6 +220,18 @@ struct WarpPass {
     unsigned snapW = 0, snapH = 0;  // one eye's part
     DXGI_FORMAT snapFormat = DXGI_FORMAT_UNKNOWN;
     bool snapFailed = false;
+    // The full-size capture (framegen_capture=1, armed by the frame capture hotkey): the next kFullSlots slots'
+    // generated eyes and frame N's, the middle half of each eye each way at full size, both eyes side by side; drawn
+    // into fullRt, copied to staging, read back a slot after the last and written as PNGs off the render thread.
+    static constexpr int kFullSlots = 4;
+    bool fullArmed = false;
+    uint64_t fullFrom = 0;  // the first slot (Framegen::ringCount when it is drawn)
+    wchar_t fullStamp[16] = {};
+    unsigned fullW = 0, fullH = 0;  // one eye's crop
+    DXGI_FORMAT fullFormat = DXGI_FORMAT_UNKNOWN;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> fullRt;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> fullRtv;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> fullStaging[kFullSlots][2];  // [slot][0 generated, 1 frame N]
     int next = 0;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler;
     // Since the last stats line: views warped, views copied instead (no vectors this frame), counted pixels.
@@ -843,8 +855,30 @@ bool snap_ready(ID3D11Device* device, unsigned outW, unsigned outH, DXGI_FORMAT 
     return true;
 }
 
-// copy_ps of `part` (u0, v0, du, dv) of an eye (w x h at (x, y) in `texture`) into slice `slice`'s eye `e`.
-void snap_draw(ID3D11Device* device, ID3D11DeviceContext* context, WarpConstants c, ID3D11ShaderResourceView* srv,
+// copy_ps of `part` (u0, v0, du, dv) of an eye (w x h at (x, y) in `texture`) into `rtv` at (dstX, 0), dstW x dstH.
+void part_draw(ID3D11DeviceContext* context, WarpConstants c, ID3D11ShaderResourceView* srv, unsigned textureW,
+               unsigned textureH, float x, float y, float w, float h, const float (&part)[4], ID3D11RenderTargetView* rtv,
+               unsigned dstX, unsigned dstW, unsigned dstH) {
+    WarpPass& p = fg.warp;
+    c.src[0] = x, c.src[1] = y, c.src[2] = static_cast<float>(textureW), c.src[3] = static_cast<float>(textureH);
+    c.size[0] = w, c.size[1] = h;
+    c.dst[0] = static_cast<float>(dstX), c.dst[1] = 0;
+    c.dsz[0] = static_cast<float>(dstW), c.dsz[1] = static_cast<float>(dstH);
+    std::memcpy(c.snap, part, sizeof(c.snap));
+    context->UpdateSubresource(p.constants.Get(), 0, nullptr, &c, 0, 0);
+    const D3D11_VIEWPORT vp{c.dst[0], 0, c.dsz[0], c.dsz[1], 0, 1};
+    context->RSSetViewports(1, &vp);
+    context->OMSetRenderTargets(1, &rtv, nullptr);
+    context->PSSetShaderResources(0, 1, &srv);
+    context->PSSetShader(p.copyPs.Get(), nullptr, 0);
+    context->Draw(3, 0);
+    ID3D11ShaderResourceView* none = nullptr;
+    context->PSSetShaderResources(0, 1, &none);
+    context->OMSetRenderTargets(0, nullptr, nullptr);
+}
+
+// part_draw into slice `slice`'s eye `e` of the glitch capture's array.
+void snap_draw(ID3D11Device* device, ID3D11DeviceContext* context, const WarpConstants& c, ID3D11ShaderResourceView* srv,
                unsigned textureW, unsigned textureH, float x, float y, float w, float h, const float (&part)[4],
                unsigned slice, int e) {
     WarpPass& p = fg.warp;
@@ -857,21 +891,140 @@ void snap_draw(ID3D11Device* device, ID3D11DeviceContext* context, WarpConstants
         if (FAILED(device->CreateRenderTargetView(p.snaps.Get(), &rv, &p.snapRtvs[slice])))
             return;
     }
-    c.src[0] = x, c.src[1] = y, c.src[2] = static_cast<float>(textureW), c.src[3] = static_cast<float>(textureH);
-    c.size[0] = w, c.size[1] = h;
-    c.dst[0] = static_cast<float>(e * static_cast<int>(p.snapW)), c.dst[1] = 0;
-    c.dsz[0] = static_cast<float>(p.snapW), c.dsz[1] = static_cast<float>(p.snapH);
-    std::memcpy(c.snap, part, sizeof(c.snap));
-    context->UpdateSubresource(p.constants.Get(), 0, nullptr, &c, 0, 0);
-    const D3D11_VIEWPORT vp{c.dst[0], 0, c.dsz[0], c.dsz[1], 0, 1};
-    context->RSSetViewports(1, &vp);
-    context->OMSetRenderTargets(1, p.snapRtvs[slice].GetAddressOf(), nullptr);
-    context->PSSetShaderResources(0, 1, &srv);
-    context->PSSetShader(p.copyPs.Get(), nullptr, 0);
-    context->Draw(3, 0);
-    ID3D11ShaderResourceView* none = nullptr;
-    context->PSSetShaderResources(0, 1, &none);
-    context->OMSetRenderTargets(0, nullptr, nullptr);
+    part_draw(context, c, srv, textureW, textureH, x, y, w, h, part, p.snapRtvs[slice].Get(),
+              static_cast<unsigned>(e) * p.snapW, p.snapW, p.snapH);
+}
+
+bool full_format_ok(DXGI_FORMAT f) {
+    return (f >= DXGI_FORMAT_R8G8B8A8_TYPELESS && f <= DXGI_FORMAT_R8G8B8A8_SINT) ||
+           (f >= DXGI_FORMAT_B8G8R8A8_UNORM && f <= DXGI_FORMAT_B8G8R8X8_UNORM_SRGB);
+}
+bool full_is_bgra(DXGI_FORMAT f) { return f >= DXGI_FORMAT_B8G8R8A8_UNORM && f <= DXGI_FORMAT_B8G8R8X8_UNORM_SRGB; }
+
+// The full-size capture's staging copies read back (on the render thread: they were copied a slot or more ago) and
+// written as PNGs on a thread of their own; the capture disarmed.
+void full_flush(ID3D11DeviceContext* context) {
+    WarpPass& w = fg.warp;
+    struct Job {
+        std::wstring name;
+        std::vector<uint8_t> pixels;
+        unsigned width = 0, height = 0;
+    };
+    std::vector<Job> jobs;
+    const bool bgra = full_is_bgra(w.fullFormat);
+    for (int n = 0; n < WarpPass::kFullSlots; ++n) {
+        for (int k = 0; k < 2; ++k) {
+            Microsoft::WRL::ComPtr<ID3D11Texture2D>& st = w.fullStaging[n][k];
+            if (!st)
+                continue;
+            D3D11_TEXTURE2D_DESC d;
+            st->GetDesc(&d);
+            D3D11_MAPPED_SUBRESOURCE m{};
+            if (SUCCEEDED(context->Map(st.Get(), 0, D3D11_MAP_READ, 0, &m))) {
+                Job j;
+                wchar_t name[96];
+                std::swprintf(name, 96, L"framegen-%ls-full-%d-%ls.png", w.fullStamp, n + 1, k == 0 ? L"generated" : L"frameN");
+                j.name = name;
+                j.width = d.Width, j.height = d.Height;
+                const size_t row = static_cast<size_t>(d.Width) * 4;
+                j.pixels.resize(row * d.Height);
+                for (UINT y = 0; y < d.Height; ++y)
+                    std::memcpy(j.pixels.data() + y * row, static_cast<const uint8_t*>(m.pData) + y * m.RowPitch, row);
+                context->Unmap(st.Get(), 0);
+                jobs.push_back(std::move(j));
+            }
+            st.Reset();
+        }
+    }
+    w.fullArmed = false;
+    w.fullRt.Reset();
+    w.fullRtv.Reset();
+    if (jobs.empty()) {
+        log_line("framegen: the full-size capture: nothing captured (no generated eyes in the slots after the hotkey)");
+        return;
+    }
+    const std::filesystem::path dir = std::filesystem::path(log_directory()) / L"captures";
+    std::thread([jobs = std::move(jobs), dir, bgra]() mutable {
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        for (Job& j : jobs) {
+            for (size_t i = 0; i < j.pixels.size(); i += 4) {
+                if (!bgra)
+                    std::swap(j.pixels[i], j.pixels[i + 2]);
+                j.pixels[i + 3] = 255;
+            }
+            const bool ok = simqvfr::write_png_bgra((dir / j.name).wstring(), j.pixels, j.width, j.height);
+            logf("framegen: the full-size capture: %ls %ls (%ux%u)", ok ? L"wrote" : L"couldn't write", j.name.c_str(),
+                 j.width, j.height);
+        }
+    }).detach();
+}
+
+// The full-size capture for eye `s` of this slot (when armed and the slot is one of the kFullSlots after the hotkey):
+// the middle half each way of its generated eye and of frame N's, at full size, into this slot's staging copies.
+void full_slot(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFrame::Source& s, const WarpConstants& c,
+               ID3D11ShaderResourceView* frameN, ID3D11Texture2D* target, int64_t format, int32_t x, int32_t y) {
+    WarpPass& w = fg.warp;
+    if (!w.fullArmed || fg.ringCount < w.fullFrom)
+        return;
+    const uint64_t n = fg.ringCount - w.fullFrom;
+    if (n >= static_cast<uint64_t>(WarpPass::kFullSlots))
+        return;
+    const WarpGeometry& g = s.geometry;
+    const DXGI_FORMAT f = static_cast<DXGI_FORMAT>(format);
+    if (!w.fullRt) {
+        if (!full_format_ok(f)) {
+            logf("framegen: the full-size capture: format %d not saved (8-bit RGBA or BGRA only)", static_cast<int>(f));
+            w.fullArmed = false;
+            return;
+        }
+        w.fullW = std::max(1u, static_cast<unsigned>(g.outW) / 2), w.fullH = std::max(1u, static_cast<unsigned>(g.outH) / 2);
+        w.fullFormat = f;
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = w.fullW, d.Height = w.fullH, d.MipLevels = d.ArraySize = 1;
+        d.Format = f;
+        d.SampleDesc.Count = 1;
+        d.Usage = D3D11_USAGE_DEFAULT;
+        d.BindFlags = D3D11_BIND_RENDER_TARGET;
+        if (FAILED(device->CreateTexture2D(&d, nullptr, &w.fullRt)) ||
+            FAILED(device->CreateRenderTargetView(w.fullRt.Get(), nullptr, &w.fullRtv))) {
+            log_line("framegen: the full-size capture: its render target couldn't be made");
+            w.fullRt.Reset();
+            w.fullArmed = false;
+            return;
+        }
+    }
+    if (f != w.fullFormat)
+        return;
+    const Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> generated = cached_srv(device, target, format);
+    if (!generated)
+        return;
+    D3D11_TEXTURE2D_DESC td, nd;
+    target->GetDesc(&td);
+    s.image->GetDesc(&nd);
+    const float middle[4] = {0.25f, 0.25f, 0.5f, 0.5f};
+    const int e = static_cast<int>(s.view & 1);
+    for (int k = 0; k < 2; ++k) {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D>& st = w.fullStaging[n][k];
+        if (!st) {
+            D3D11_TEXTURE2D_DESC d{};
+            d.Width = 2 * w.fullW, d.Height = w.fullH, d.MipLevels = d.ArraySize = 1;
+            d.Format = w.fullFormat;
+            d.SampleDesc.Count = 1;
+            d.Usage = D3D11_USAGE_STAGING;
+            d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(device->CreateTexture2D(&d, nullptr, &st)))
+                continue;
+        }
+        if (k == 0)
+            part_draw(context, c, generated.Get(), td.Width, td.Height, static_cast<float>(x), static_cast<float>(y),
+                      static_cast<float>(s.dstW), static_cast<float>(s.dstH), middle, w.fullRtv.Get(), 0, w.fullW, w.fullH);
+        else
+            part_draw(context, c, frameN, nd.Width, nd.Height, static_cast<float>(s.original.imageRect.offset.x),
+                      static_cast<float>(s.original.imageRect.offset.y), g.outW, g.outH, middle, w.fullRtv.Get(), 0,
+                      w.fullW, w.fullH);
+        context->CopySubresourceRegion(st.Get(), 0, static_cast<UINT>(e) * w.fullW, 0, 0, w.fullRt.Get(), 0, nullptr);
+    }
 }
 
 // The glitch capture for eye `s` of this slot: its generated eye (in `target` at (x, y)) and frame N's, into this slot's
@@ -1110,6 +1263,10 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
     }
     if (warpSettings.capture)
         snap_slot(device, context, s, c, colour.Get(), target, format, x, y);
+    if (w.fullArmed && fg.ringCount >= w.fullFrom + WarpPass::kFullSlots + 1)
+        full_flush(context);  // a slot after the last: its copies done
+    if (w.fullArmed)
+        full_slot(device, context, s, c, colour.Get(), target, format, x, y);
     return true;
 }
 
@@ -1740,8 +1897,17 @@ bool framegen_dump() {
         logf("framegen: the ring's end (the hotkey pressed): %d slots with a refresh skipped right after them, %d "
              "submitted over 10 ms after their wake-up", skippedAfter, late);
     }
-    // The slot that changed frame N's image most (of those read, within the images' window), and its neighbours' images.
     WarpPass& w = fg.warp;
+    if (warpSettings.capture && !w.fullArmed) {  // the full-size capture of the next slots
+        SYSTEMTIME ft;
+        GetLocalTime(&ft);
+        std::swprintf(w.fullStamp, 16, L"%02u%02u%02u", ft.wHour, ft.wMinute, ft.wSecond);
+        w.fullArmed = true;
+        w.fullFrom = fg.ringCount;
+        logf("framegen: the full-size capture: the next %d slots' generated eyes and frame N, the middle half of each eye "
+             "each way, as framegen-%ls-full-<n>-generated.png / -frameN.png", WarpPass::kFullSlots, w.fullStamp);
+    }
+    // The slot that changed frame N's image most (of those read, within the images' window), and its neighbours' images.
     if (!warpSettings.capture || !w.snaps || !w.snapSlots)
         return true;
     const uint64_t imagesFrom = fg.ringCount > w.snapSlots ? fg.ringCount - w.snapSlots : 0;

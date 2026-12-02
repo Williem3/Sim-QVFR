@@ -112,7 +112,11 @@ inline float warp_fraction(XrTime slotTime, XrTime realTime, XrTime previousReal
     return static_cast<float>(std::clamp(f, 0.2, 1.0));
 }
 inline constexpr int kWarpIterations = 3;
-inline constexpr float kWarpStill = 0.05f;  // a push this short: the pixel stays (the gather from q stays at q)
+// A push this short: the pixel stays (the gather from q stays at q). A hundredth of a pixel: the read at q and at q
+// moved by this are the same, so there is no edge where it starts. (0.05 px with the colour check from 1 px drew an oval
+// about the point driven towards, where the far road and the sky move less than that: frame N's own pixels inside, the
+// warped and checked ones outside; the 2026-12-01 debug runs, untinted ovals on the road ahead.)
+inline constexpr float kWarpStill = 0.01f;
 
 struct Vec2 {
     float x = 0, y = 0;
@@ -454,6 +458,39 @@ Taps view_taps(int view, float2 tp) {
         return taps_of(pushIn, depthIn, tp, size.zw);
     return taps_of(focusPushIn, focusDepthIn, tp, focus.zw);
 }
+// The nearer surface's share of frame N's pixel at x (output pixels; tp its texel position in the outer view, s the taps
+// there), by its colour: between the nearer taps' colour and the farther taps' (each read at its texel's middle). A
+// periphery texel is about 5x5 output pixels: the taps' bilinear share (prior) put a thin post half at its new place and
+// half at its old one (the magenta doubling on fences and trees of the 2026-12-01 runs). The prior where the two surfaces
+// look alike.
+float colour_cover(float2 x, float2 tp, Taps s, float split, float prior) {
+    float2 fl = floor(tp - 0.5);
+    float3 cn = float3(0, 0, 0), cf = float3(0, 0, 0);
+    float wn = 0, wf = 0;
+    [unroll] for (int k = 0; k < 4; ++k) {
+        float2 uv = (fl + float2(k & 1, k >> 1) + 0.5 - jit.xy) / size.zw;
+        float2 t = float2(outerTan.x + uv.x * (outerTan.y - outerTan.x), outerTan.z - uv.y * (outerTan.z - outerTan.w));
+        float2 px = float2((t.x - outTan.x) / (outTan.y - outTan.x) * size.x, (outTan.z - t.y) / (outTan.z - outTan.w) * size.y);
+        float3 c = read(px).rgb;
+        if (s.d[k] < split) {
+            cn += c;
+            wn += 1;
+        } else {
+            cf += c;
+            wf += 1;
+        }
+    }
+    if (wn < 0.5 || wf < 0.5)
+        return prior;
+    cn /= wn;
+    cf /= wf;
+    float3 e = cn - cf;
+    float ee = dot(e, e);
+    if (ee < 1e-8)
+        return prior;
+    float t = saturate(dot(read(x).rgb - cf, e) / ee);
+    return lerp(prior, t, saturate(sqrt(ee) / 0.1));
+}
 // An edge at q in the view's taps: a nearer and a farther surface, each moved with its own push, the nearer over the
 // farther by its coverage where its push brings it from. False: one surface (the gather's).
 bool layered(int view, float2 q, out float4 c, out float2 fNear, out float2 fFar) {
@@ -492,6 +529,8 @@ bool layered(int view, float2 q, out float4 c, out float2 fNear, out float2 fFar
         Taps s = view_taps(view, sp);
         [unroll] for (int k = 0; k < 4; ++k)
             cover += s.d[k] < split ? s.w[k] : 0;
+        if (view == 0 && cover > 0.02 && cover < 0.98)  // the periphery: by colour (the focus view's texels are fine)
+            cover = colour_cover(q - fNear, sp, s, split, cover);
     }
     c = lerp(read(q - fFar), read(q - fNear), cover);
     return true;
@@ -507,7 +546,8 @@ float luma_ps(float4 pos : SV_Position) : SV_Target0 {
 // before (the head's turn put back)? 0 it does, 1 it doesn't (a shadow that keeps pace with its car over a road whose
 // vectors move on, a reflection, a light changed: what depth's vectors can't move).
 float mismatch(float2 x, float2 f) {
-    if (hist.x <= 0 || length(f) < 1)
+    float lf = length(f);
+    if (hist.x <= 0 || lf < 0.5)
         return 0;
     float2 x0 = x - f / max(dst.w, 0.2);  // where it stood in frame N's eye the frame before
     float3 d = float3(tangents(x0), -1);
@@ -518,11 +558,23 @@ float mismatch(float2 x, float2 f) {
     float2 uv = float2((t.x - outTan.x) / (outTan.y - outTan.x), (outTan.z - t.y) / (outTan.z - outTan.w));
     if (!inside(uv))
         return 0;
-    float before = histIn.SampleLevel(linearClamp, uv, 0);
+    // The frame before's luma about where it stood: its range over a texel each way (a cross). Detail that shimmers or
+    // moved by under a texel (the 20% periphery's thin fences, posts and leaves) falls inside it and passes; a shadow
+    // that kept pace with its car or a light changed falls outside it. (One sample against it held the periphery's
+    // close and medium objects in frame N's place: cyan trails behind them, the doubling of the 2026-12-01 runs.)
+    float2 ht = 1.0 / hist.yz;
+    float b0 = histIn.SampleLevel(linearClamp, uv, 0);
+    float b1 = histIn.SampleLevel(linearClamp, uv + float2(ht.x, 0), 0);
+    float b2 = histIn.SampleLevel(linearClamp, uv - float2(ht.x, 0), 0);
+    float b3 = histIn.SampleLevel(linearClamp, uv + float2(0, ht.y), 0);
+    float b4 = histIn.SampleLevel(linearClamp, uv - float2(0, ht.y), 0);
+    float lo = min(b0, min(min(b1, b2), min(b3, b4))), hi = max(b0, max(max(b1, b2), max(b3, b4)));
     float now = 0.25 * (luma(read(x + float2(-0.5, -0.5))) + luma(read(x + float2(0.5, -0.5))) +
                         luma(read(x + float2(-0.5, 0.5))) + luma(read(x + float2(0.5, 0.5))));
-    float m = abs(now - before) / (max(now, before) + 0.02);
-    return smoothstep(hist.w, hist.w * 2, m);
+    float outside = max(0, max(lo - now, now - hi));
+    float m = outside / (max(now, hi) + 0.02);
+    // Faded in with the push (0.5-1.5 px), so no edge where the check starts.
+    return smoothstep(hist.w, hist.w * 2, m) * smoothstep(0.5, 1.5, lf);
 }
 )"
 R"(// The output's pixel of tangents t.
