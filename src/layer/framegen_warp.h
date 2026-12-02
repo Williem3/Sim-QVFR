@@ -97,6 +97,10 @@ struct FramegenWarpSettings {
     // two frames' poses swapped), for an A/B in one run. The ace-framegen5 run's doubled dash display (car-attached
     // pixels pushed) is why.
     int headRemoval = 1;
+    // framegen_warp_soft_blend (live): 1 (the default) frame N's own pixel blended in where the gather is unsettled or two
+    // surfaces come apart (disoccluded: the suppression's blend); 0 not: the warped pixel alone there (the colour check,
+    // the UI, the reactive flags and the glass still hold). Isolates that blend as the ghost's maker in one run.
+    bool softBlend = true;
 };
 
 // framegen_head_removal's modes (warp_head_removal_of), the head removal check's variants in the same order after "off"

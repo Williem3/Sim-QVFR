@@ -399,6 +399,7 @@ struct Framegen {
     // the runtime's refresh period.
     FramegenAutomatic automatic;
     int64_t gameWaitReturnNs = 0, lastRealEndNs = 0, runtimePeriodNs = 0, autoLogNs = 0;
+    int64_t dumpPressNs = 0;     // the frame capture hotkey's last dump (fg_qpc_ns), for the stall lines
     int64_t gameWaitHoldNs = 0;  // how long the game's last xrWaitFrame held it (its CPU need: the interval less this)
     double realAfterWakeMs = 0;  // frame N's xrEndFrame back after its slot's wake-up (SlotRecord::realAfterWakeMs)
     // Late-frame covers since the stats line: how many, their fractions, and whether the next real frame then came in
@@ -496,6 +497,8 @@ struct Framegen {
 // A real frame more than this many refreshes after the one before (the game's xrEndFrames): a stall, its own line.
 constexpr int64_t kStallPeriods = 4;
 constexpr int kStallsLogged = 20;
+// The ini worker's last re-read applied (fg_qpc_ns; framegen_note_ini_applied), for the stall lines.
+std::atomic<int64_t> iniAppliedNs{0};
 struct StallSample {
     bool on = false;
     double intervalMs = 0, periods = 0;  // the game's xrEndFrame N-1 -> N
@@ -505,6 +508,9 @@ struct StallSample {
     Framegen::LastSlot before;  // the slot between before it (made on the ending thread)
     bool vram = false;
     double vramUsed = 0, vramBudget = 0, vramSystem = 0, vramAgoMs = 0;
+    // Our own work in that interval: the frame capture hotkey's dump (its ring and images, on the game's thread), the
+    // ini worker's re-read applied (its live settings, some under fg.mutex).
+    bool dump = false, ini = false;
 };
 
 // The game's xrWaitFrame held at most this long for its slot between (split threads): past it the game's xrEndFrame
@@ -1745,7 +1751,8 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
     c.dsz[1] = static_cast<float>(s.dstH);
     c.dst[2] = g.outW * static_cast<float>(std::clamp(warpSettings.motionLimitPercent, 1, 50)) / 100.0f;
     c.dst[3] = fg.fraction;  // this slot's share of the vectors' span (warp_fraction)
-    c.thr[0] = t.residualPx, c.thr[1] = t.motionPx, c.thr[2] = t.depthRatio, c.thr[3] = t.on ? 1.0f : 0.0f;
+    c.thr[0] = t.residualPx, c.thr[1] = t.motionPx, c.thr[2] = t.depthRatio;
+    c.thr[3] = t.on && warpSettings.softBlend ? 1.0f : 0.0f;  // framegen_warp_soft_blend 0: no blend with frame N's pixel
     c.misc[0] = scale.x, c.misc[1] = scale.y, c.misc[2] = static_cast<float>(warpSettings.debug), c.misc[3] = s.depthTerms[0];
     c.misc2[0] = s.depthTerms[1];
     c.misc2[1] = kWarpStill;
@@ -2672,9 +2679,13 @@ void log_stall(const StallSample& s, bool slotTried, bool slotRan, const Framege
          "by its frame starts, %.1f by display; its CPU outside xrWaitFrame %.1f ms (held in xrWaitFrame %.2f ms); the "
          "last real frame's GPU %.2f ms, our last slot's copies and warp %.2f ms GPU (both as last read back: a few "
          "frames old; ACE's vector copies run on its own list, inside its GPU time); %s; the slot between before it: %s; "
-         "the slot between for it: %s",
+         "the slot between for it: %s; ours in it: %s",
          fg.stallsLogged, kStallsLogged, s.intervalMs, s.periods, s.byStartsMs, s.byDisplayMs, s.cpuMs, s.waitMs,
-         s.frameGpuMs, s.slotGpuMs, vram, before.c_str(), after.c_str());
+         s.frameGpuMs, s.slotGpuMs, vram, before.c_str(), after.c_str(),
+         s.dump && s.ini ? "a capture dump (Ctrl+Alt+F) AND an ini re-read applied"
+         : s.dump        ? "a capture dump (Ctrl+Alt+F: our own stall)"
+         : s.ini         ? "an ini re-read applied (live settings)"
+                         : "no capture dump, no ini re-read");
     if (fg.stallsLogged == kStallsLogged)
         logf("framegen: stalls: %d logged in detail; from here only counted (the stats line)", kStallsLogged);
 }
@@ -2735,6 +2746,8 @@ void framegen_real_ended(XrResult result, XrTime displayTime, bool kept) {
             stall.frameGpuMs = fg.frameGpu.lastMs;
             stall.slotGpuMs = fg.gpu.lastMs;
             stall.before = fg.lastSlot;
+            stall.dump = fg.dumpPressNs > fg.lastRealEndNs;
+            stall.ini = iniAppliedNs.load(std::memory_order_relaxed) > fg.lastRealEndNs;
             stall.vram = gpu_watch_vram_latest(stall.vramUsed, stall.vramBudget, stall.vramSystem, stall.vramAgoMs);
         }
         if (XR_SUCCEEDED(result))
@@ -2879,6 +2892,26 @@ void reactive_legend_log() {
          "image, whatever framegen_reactive_bits holds: %s; several bits: their colours' mean", legend.c_str());
 }
 
+const char* soft_blend_text(bool on) {
+    return on ? "frame N's own pixel blended in where the gather is unsettled or surfaces come apart"
+              : "no blend there: the warped pixel alone (the colour check, UI, reactive flags and glass still hold)";
+}
+
+bool framegen_soft_blend_ini(const wchar_t* ini) {
+    return GetPrivateProfileIntW(L"experiment", L"framegen_warp_soft_blend", 1, ini) != 0;
+}
+
+void framegen_live_soft_blend(bool on) {
+    std::lock_guard guard(fg.mutex);
+    if (warpSettings.softBlend != on) {
+        logf("live: framegen_warp_soft_blend %d (was %d): %s", on ? 1 : 0, warpSettings.softBlend ? 1 : 0,
+             soft_blend_text(on));
+        warpSettings.softBlend = on;
+    }
+}
+
+void framegen_note_ini_applied() { iniAppliedNs.store(fg_qpc_ns(), std::memory_order_relaxed); }
+
 int framegen_head_removal_ini(const wchar_t* ini) {
     wchar_t text[32] = {};
     GetPrivateProfileStringW(L"experiment", L"framegen_head_removal", L"", text, 32, ini);
@@ -2958,6 +2991,7 @@ bool framegen_dump() {
     if (!experiment.framegen)
         return false;
     std::lock_guard guard(fg.mutex);
+    fg.dumpPressNs = fg_qpc_ns();  // (the stall line names a dump in its interval)
     const int n = static_cast<int>(std::min<uint64_t>(fg.ringCount, Framegen::kRing));
     logf("framegen: the frame capture hotkey: the last %d slots between, oldest first (fraction from %s)", n,
          warpSettings.gameFraction ? "the game's frame starts" : "the display times");
@@ -3416,6 +3450,7 @@ void framegen_configure(const wchar_t* ini) {
     w.glassMode = framegen_glass_mode_ini(ini);
     w.glassThreshold = framegen_glass_threshold_ini(ini);
     w.headRemoval = framegen_head_removal_ini(ini);
+    w.softBlend = framegen_soft_blend_ini(ini);
     std::lock_guard guard(fg.mutex);
     warpSettings = w;
     fg.automatic.belowShare = w.autoBelowPercent / 100.0;
@@ -3445,6 +3480,7 @@ void framegen_configure(const wchar_t* ini) {
          "framegen_head_removal %d, %s (live: 0 off, 1 as made, 2 y flipped, 3 x flipped, 4 halved, 5 doubled, 6 the "
          "poses swapped); the head removal check's lines weigh them all once a stats window",
          w.headRemoval, kWarpHeadRemovalNames[w.headRemoval]);
+    logf("experiment: framegen_warp_soft_blend %d (live): %s", w.softBlend ? 1 : 0, soft_blend_text(w.softBlend));
     if (w.automatic)
         logf("framegen: Automatic: 2x below %d%% of the refresh, the full rate again with %d%% headroom", w.autoBelowPercent,
              w.autoHeadroomPercent);

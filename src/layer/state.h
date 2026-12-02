@@ -274,6 +274,7 @@ struct LiveSettings {
     bool fgDebugReactive = false;      // [experiment] framegen_debug_reactive (live)
     int fgGlassMode = 1;               // [experiment] framegen_glass_mode (live; framegen_warp.h warp_glass_mode_of)
     float fgGlassThreshold = 0.15f;    // [experiment] framegen_glass_threshold (live)
+    bool fgSoftBlend = true;           // [experiment] framegen_warp_soft_blend (live)
     int fgHeadRemoval = 1;             // [experiment] framegen_head_removal (live; framegen_warp.h warp_head_removal_of)
     double focusFraction = 0.35, focusFractionY = 0, feather = 0.10, cornerRadius = 0;
     FocusShape shape;  // focus_shape.h; with corners the box's corner radius is not used

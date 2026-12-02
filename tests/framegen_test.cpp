@@ -1064,6 +1064,7 @@ int SIM_QVFR_TEST_MAIN() {
                   warp_head_removal_of(L"0") == 0 && warp_head_removal_of(L"off") == 0 && warp_head_removal_of(L" 6") == 6 &&
                   warp_head_removal_of(L"9") == 6 && warp_head_removal_of(L"-1") == 0 && warp_head_removal_of(L"x") == 1,
               "head removal: 1 by default, 0-6 held to them");
+        check(FramegenWarpSettings{}.softBlend, "soft blend: on by default");
         {
             float sx, sy;
             warp_head_removal_scale(0, sx, sy);

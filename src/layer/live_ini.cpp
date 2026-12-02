@@ -69,6 +69,7 @@ void live_resolution(const LiveSettings& l) {
 
 // Live settings: applies the ini's live keys (LiveSettings). Called between display frames.
 void live_apply(const LiveSettings& l) {
+    framegen_note_ini_applied();
     if (experiment.composing()) {  // the helmet: either compositor
         std::lock_guard guard(quad.mutex);
         if (!(helmetSettings == l.helmet))
@@ -123,6 +124,7 @@ void live_apply(const LiveSettings& l) {
         framegen_live_reactive(l.fgReactiveThreshold, l.fgReactiveBits, l.fgDebugReactive);
         framegen_live_glass(l.fgGlassMode, l.fgGlassThreshold);
         framegen_live_head_removal(l.fgHeadRemoval);
+        framegen_live_soft_blend(l.fgSoftBlend);
     }
     if (car_lighting() != l.carLight) {
         set_car_lighting(l.carLight);

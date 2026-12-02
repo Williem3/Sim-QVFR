@@ -273,6 +273,12 @@ void framegen_live_glass(int mode, float threshold);
 // conventions) as the ini has it; applied live.
 int framegen_head_removal_ini(const wchar_t* ini);
 void framegen_live_head_removal(int mode);
+// [experiment] framegen_warp_soft_blend (1 frame N's pixel blended in where the gather is unsettled / disoccluded, 0 not)
+// as the ini has it; applied live.
+bool framegen_soft_blend_ini(const wchar_t* ini);
+void framegen_live_soft_blend(bool on);
+// The ini worker applied a re-read now (the framegen stall lines name it).
+void framegen_note_ini_applied();
 // The headset's refresh as frame generation last saw it (Hz; 0 not yet).
 double framegen_refresh_hz();
 int framegen_auto_below_percent();
