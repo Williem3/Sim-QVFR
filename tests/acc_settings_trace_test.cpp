@@ -309,10 +309,12 @@ int SIM_QVFR_TEST_MAIN() {
         unsigned total = 0;
         for (const st::Step& x : shipped)
             total += x.seconds;
-        check(shipped.size() == 34 && errors.empty() && total == 2100 && shipped[0].title == "Baseline" && !shipped[0].restore &&
-                  shipped[27].title == "DLSS mode 1" && shipped[32].seconds == 90 && !shipped[32].restore &&
-                  shipped[33].seconds == 90 && shipped[33].restore,
-              "the shipped steps file: 34 steps, 35 min, Baseline and DLSS back on with nothing to put back (" +
+        check(shipped.size() == 38 && errors.empty() && total == 2340 && shipped[0].title == "Baseline" && !shipped[0].restore &&
+                  shipped[4].title == "Mirrors quality: one step down" && shipped[7].title == "FSR: on, Quality" &&
+                  shipped[31].title == "DLSS mode 1" && shipped[36].seconds == 90 && !shipped[36].restore &&
+                  shipped[37].seconds == 90 && shipped[37].restore,
+              "the shipped steps file: 38 steps, 39 min, the settings seen to break first, Baseline and DLSS back on with "
+              "nothing to put back (" +
                   std::to_string(shipped.size()) + " read" + (errors.empty() ? std::string() : ", " + errors) + ")");
         std::string bad;
         const std::vector<st::Step> some = st::parse_steps("# c\r\n60 | A | do a\r\nx | B | b\r\n90|C|do c|norestore\r\n5 | D\r\n", &bad);

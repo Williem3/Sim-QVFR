@@ -8,12 +8,19 @@
 #   norestore    the step changes nothing: no "Put it back" card
 # Step 1 starts 20 s after the car is on track. Each step: its card, the setting changed in ACC's menu, the fixes ON
 # for the first half of its time and OFF for the second, then "Put it back: TITLE" 10 s before its end.
-# Start every step from the settings you drive with (Epic, DLSS on): each one is put back before the next.
+# Start every step from the settings you drive with (Epic, DLSS on, FXAA): each one is put back before the next.
+# First the settings seen to break the image in the 2026-12-02 run (Effects below Epic, Mirrors quality, the
+# anti-aliasing mode away from FXAA, FSR on), then the rest.
 
 60 | Baseline | Change nothing: just drive | norestore
 60 | Effects: Epic to High | Set Effects quality to High
 60 | Effects: High to Mid | Set Effects quality to Mid
 60 | Effects: Mid to Low | Set Effects quality to Low
+60 | Mirrors quality: one step down | Lower Mirrors quality by one step
+60 | Anti-aliasing mode: FXAA to TAA | Switch Anti-aliasing from FXAA to TAA (or the next mode the menu offers)
+60 | Anti-aliasing mode: another | Switch Anti-aliasing from FXAA to another mode (not FXAA, not the last one)
+60 | FSR: on, Quality | Turn DLSS off and AMD FSR on, quality Quality (put both back after)
+60 | FSR: on, Performance | Turn DLSS off and AMD FSR on, quality Performance (put both back after)
 60 | Shadows: Epic to High | Set Shadows to High
 60 | Shadows: to Low | Set Shadows to Low
 60 | Shadow distance: one step down | Lower Shadow distance by one step
@@ -30,7 +37,6 @@
 60 | Volumetric fog: off | Turn Volumetric fog off
 60 | Bloom quality: one step down | Lower Bloom quality by one step
 60 | Bloom level 0 and camera dirt 0 | Set Bloom level to 0 and Camera dirt to 0
-60 | Mirrors quality: one step down | Lower Mirrors quality by one step
 60 | Mirrors: off | Turn the mirrors off
 60 | Mirror resolution: other value | Switch Mirror resolution to another value
 60 | Motion blur: on | Turn Motion blur on
