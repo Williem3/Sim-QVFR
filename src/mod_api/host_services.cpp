@@ -17,6 +17,7 @@
 #include "../dev_build.h"
 #include "../engine/code_patch.h"
 #include "../engine/context_hooks.h"
+#include "../engine/framegen_wanted.h"
 #include "../engine/nvapi_stereo.h"
 #include "../engine/multi_view_shaders.h"
 #include "../games/qvfr_off.h"
@@ -734,6 +735,16 @@ double host_fixation_metres(void* f) {
     return t ? t->metres() : 0.0;
 }
 
+// Frame generation wants a mod's motion vectors this launch: the launch's ini (engine/framegen_wanted.h), else the
+// mods' ini.
+static int32_t host_framegen_wanted() {
+    static const bool wanted = [] {
+        const wchar_t* ini = host_ini_path();
+        return simqvfr::framegen_wanted_ini(ini && *ini ? ini : mods_ini().c_str());
+    }();
+    return wanted ? 1 : 0;
+}
+
 const SqvfrHost& host_table() {
     static const SqvfrHost host = [] {
         SqvfrHost h = {};
@@ -776,6 +787,7 @@ const SqvfrHost& host_table() {
         h.fixation_frame_end = host_fixation_frame_end;
         h.fixation_metres = host_fixation_metres;
         h.qvfr_off_test = host_qvfr_off_test;
+        h.framegen_wanted = host_framegen_wanted;
         return h;
     }();
     return host;

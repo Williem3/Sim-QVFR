@@ -416,6 +416,38 @@ typedef struct SqvfrFocusImages {
     int32_t (*take_off_notice)(void* self);
 } SqvfrFocusImages;
 
+/* Frame generation (appended to ABI 1, 2026-12-02): what a game's mod can hand Sim-QVFR's own frame generation, and
+ * one view's inputs for the frame being submitted. The mod supplies facts about its frame; the core makes the generated
+ * frame (pacing, the warp, late-frame cover). A mod that answers nothing leaves frame generation off in its game.
+ * Booleans as int32_t. */
+typedef struct SqvfrFramegenCaps {
+    uint32_t size;
+    int32_t vectors;      /* framegen_view answers views 0-1 (the eyes) with motion vectors */
+    int32_t depth;        /* ... with each view's depth */
+    int32_t uiMask;       /* qvfr_ui_mask answers with the game's UI coverage */
+    int32_t focusVectors; /* framegen_view answers views 2-3 (the focus views) too */
+} SqvfrFramegenCaps;
+
+/* One view's frame generation inputs (SqvfrMod::framegen_view). `motion` an ID3D11ShaderResourceView* of a two-channel
+ * float texture: x right and y down, in the view's render pixels, pointing to the frame before. `depth` an
+ * ID3D11ShaderResourceView* of the view's depth (R32_FLOAT as the scene's: depth = depthTerms[0] + depthTerms[1] /
+ * distance). Both are `width` x `height` over the view's `viewWidth` x `viewHeight` render (the vectors in the render's
+ * pixels). `fresh` 1: made for the frame being submitted (0: from an earlier one; the core then repeats the real frame).
+ * `headRemoved` 1: the head's own motion taken out of the vectors. `jitter`: the jitter the view was drawn at, in the
+ * textures' texels (0 without). Lifetime: the views are the mod's, on the game's D3D11 device (the core's too); valid
+ * until that view's next pass, so the core uses them within the xrEndFrame it asked in and never keeps them. */
+typedef struct SqvfrFramegenView {
+    uint32_t size;
+    void* motion;
+    void* depth;
+    uint32_t width, height;
+    uint32_t viewWidth, viewHeight;
+    double depthTerms[2];
+    int32_t fresh;
+    int32_t headRemoved;
+    float jitter[2];
+} SqvfrFramegenView;
+
 /* ---- core -> mod ---- */
 
 typedef struct SqvfrHost {
@@ -556,6 +588,13 @@ typedef struct SqvfrHost {
                                 int32_t step, double tanX, double tanY, double depthA, double depthB);
     void (*fixation_frame_end)(void* fixation);
     double (*fixation_metres)(void* fixation);
+
+    /* ---- Appended to ABI 1 (2026-12-02): frame generation ---- */
+
+    /* 1: Sim-QVFR's frame generation wants motion vectors from the mod this launch (on, and not its plain-copy mode):
+     * draw them (SqvfrMod::framegen_view) only then. Any thread; the same answer for the whole launch. sqvfr::framegen_wanted
+     * (mod.hpp) wraps it. A vector helper (the core making vectors from depth and camera matrices) is planned. */
+    int32_t (*framegen_wanted)(void);
 } SqvfrHost;
 
 /* ---- mod -> core ---- */
@@ -760,6 +799,23 @@ typedef struct SqvfrMod {
      * driver crashed at track loads): the core then hands such a destroy to the runtime at the next xrEndFrame, on that
      * thread (swapchain_destroyed still comes at once). Default 0. */
     int32_t (*defer_swapchain_destroy)(void* self);
+
+    /* ---- Appended to ABI 1 (2026-12-02): Sim-QVFR's frame generation ----
+     *
+     * Frame generation runs only in a game whose mod reports motion vectors (framegen_caps); a table too short for
+     * these, or null entries, leave it off there ("framegen: off (this game's mod delivers no motion vectors yet)"). The
+     * core asks in xrEndFrame, on the thread that calls it, while it composes with the D3D11 compositor. */
+
+    /* What the mod delivers to frame generation (`out` an out struct, its `size` set by the core; the mod writes as far as
+     * that reaches). Not offered: nothing. */
+    void (*framegen_caps)(void* self, SqvfrFramegenCaps* out);
+    /* View `view`'s inputs for the frame being submitted (0-1 the eyes, 2-3 their focus views; `out` an out struct). 1
+     * filled, 0 none this frame (the generated frame repeats the real one). */
+    int32_t (*framegen_view)(void* self, int32_t view, SqvfrFramegenView* out);
+    /* With qvfr_separate_views: the UI mask for the atlas qvfr_views_atlas gave this frame, laid out as it (an
+     * ID3D11Texture2D*, R8_UNORM: 1 - the game's UI coverage), or null. Frame generation keeps the real frame's pixels
+     * where the UI is. Right after qvfr_views_atlas, on the same thread. */
+    void* (*qvfr_ui_mask)(void* self);
 } SqvfrMod;
 
 /* The mod's one export (SQVFR_MOD_ENTRY_NAME). `host` lives for the process. Null: the mod refuses this core (it logs

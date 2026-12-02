@@ -68,6 +68,13 @@ inline bool setting(const SqvfrHost* host, const char* key, std::string& value) 
     value = buffer;
     return true;
 }
+// Sim-QVFR's frame generation wants motion vectors this launch (SqvfrHost::framegen_wanted): false with a core older
+// than the service.
+inline bool framegen_wanted(const SqvfrHost* host) {
+    if (!host || host->size < offsetof(SqvfrHost, framegen_wanted) + sizeof(host->framegen_wanted) || !host->framegen_wanted)
+        return false;
+    return host->framegen_wanted() != 0;
+}
 // A "toggle" setting: on or off, `def` when it isn't set.
 inline bool setting_on(const SqvfrHost* host, const char* key, bool def) {
     std::string v;
@@ -256,6 +263,12 @@ public:
         return qvfr_views_atlas(eyes, uv);
     }
     virtual int32_t defer_swapchain_destroy() { return kDefault; }
+
+    // Sim-QVFR's frame generation (appended to ABI 1 on 2026-12-02): what you deliver (nothing by default: frame
+    // generation stays off in your game), view `view`'s inputs this frame (false: none), and the UI mask for the atlas.
+    virtual SqvfrFramegenCaps framegen_caps() { return sized<SqvfrFramegenCaps>(); }
+    virtual bool framegen_view(int32_t, SqvfrFramegenView&) { return false; }
+    virtual void* qvfr_ui_mask() { return nullptr; }
 };
 
 // A D3D12 mod's own focus views (mod_api.h SqvfrFocusImages), the core composing them with the game's eyes: derive,
@@ -439,6 +452,15 @@ inline SqvfrMod mod_table(Mod& mod, const char* gameId) {
                                                 *reinterpret_cast<float(*)[4][4]>(uv));
     };
     t.defer_swapchain_destroy = [](void* s) { return as_mod(s).defer_swapchain_destroy(); };
+    t.framegen_caps = [](void* s, SqvfrFramegenCaps* out) { write_sized(out, as_mod(s).framegen_caps()); };
+    t.framegen_view = [](void* s, int32_t view, SqvfrFramegenView* out) {
+        SqvfrFramegenView v = sized<SqvfrFramegenView>();
+        if (!out || !as_mod(s).framegen_view(view, v))
+            return int32_t{0};
+        write_sized(out, v);
+        return int32_t{1};
+    };
+    t.qvfr_ui_mask = [](void* s) { return as_mod(s).qvfr_ui_mask(); };
     return t;
 }
 
