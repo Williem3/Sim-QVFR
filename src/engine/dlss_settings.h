@@ -35,8 +35,9 @@ struct DlssSettings {
     // no per-draw tracking, so less CPU, and Game Lighting Enhancement (which needs the tracking) off for that run.
     // Offered only in a build with the Optical Flow SDK (kOpticalFlowBuilt); otherwise read as tracking.
     int carMotion = 0;
-    // upscaler: what runs the views, 0 NVIDIA DLSS ("dlss"), 1 AMD FSR ("fsr"; live). An experiment: taken only where the
-    // game's [experiment] key allows it (LMU: lmu_fsr=1), else DLSS (engine/dlss_views.h DlssRun::upscaler).
+    // upscaler: what runs the views, 0 NVIDIA DLSS ("dlss"), 1 AMD FSR ("fsr"; live; engine/dlss_views.h
+    // DlssRun::upscaler). The SCS games take it as the player sets it (the launcher's Upscaler, the headset menu's); LMU
+    // only where its [experiment] lmu_fsr=1 allows it, else DLSS. Without an NVIDIA RTX card FSR runs either way.
     int upscaler = 0;
     // light_glow: DLSS's exposure lowered so it keeps very bright lights for the game's bloom, percent (kDlssLightGlow;
     // live; engine/dlss_views.h DlssRun::lightGlow): 0 off. Night headlights and floodlights keep their glow.
@@ -88,6 +89,8 @@ inline constexpr DlssChoice kDlssCarMotionSources[] = {{0, I18N(L"Tracking")}, {
 inline bool dlss_flow_chosen(const DlssSettings& s) {
     return kOpticalFlowBuilt && s.on && s.carVectors && s.carMotion == 1;
 }
+// The upscaler ([dlss] upscaler) where a game offers both on an RTX PC (the SCS games' card): its makers' own names.
+inline constexpr DlssChoice kUpscalers[] = {{0, L"DLSS"}, {1, L"FSR"}};
 // The same under AMD FSR: its auto exposure has no scale, so only Bright lights (FSR card, headset menu under FSR).
 inline constexpr DlssChoice kFsrLightGlow[] = {{0, I18N(L"Off")},
                                                {kDlssLightGlowBright, I18N(L"Bright lights (experimental)")}};

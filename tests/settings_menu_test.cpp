@@ -18,6 +18,7 @@
 #include "ini_put.h"
 #include "lang.h"
 #include "quad/corner_fit.h"
+#include "quad/look_to_show.h"
 #include "quad/menu_panel.h"
 #include "quad/settings_menu.h"
 #include "test_util.h"
@@ -107,7 +108,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     // The tabs (the user's layout, 2026-11-16): Picture, Foveation, View, Headset, Game; their sections the launcher's cards.
     check(menu_pages(m) == std::vector<MenuPage>{MenuPage::Picture, MenuPage::Foveation, MenuPage::View, MenuPage::Headset,
                                                  MenuPage::Game} &&
-              menu_tabs(m) == std::vector<std::wstring>{L"Picture", L"Foveation", L"View", L"Headset", L"Game"},
+              menu_tabs(m) == std::vector<std::wstring>{L"Picture", L"Foveation", L"View", L"Headset", L"Perf. Enhancers"},
           "the pages: Picture, Foveation, View, Headset and Game");
     {
         const std::vector<MenuItem> items = menu_page_items(m);
@@ -508,6 +509,67 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     check(moved.yaw == -24 && moved.pitch == -23 && moved.width == 21 && reread.placement == moved &&
               line_of(moving, MenuItem::MenuYaw).value == L"24° left",
           "the menu moves itself: left 2 degrees and 1 degree wider, written to [menu] and read back");
+    {  // The overlay's style and each card's look to show: on the Headset page while that card shows, written to [osd]
+       // and [clock].
+        SettingsMenu look;
+        go(look, MenuPage::Headset);
+        look.values.overlay.enabled = true;
+        check(has(look, MenuItem::OverlayStyle) && line_of(look, MenuItem::OverlayStyle).value == L"Full" &&
+                  line_of(look, MenuItem::LookToShow).value == L"Off" && !has(look, MenuItem::LookToShowDim),
+              "overlay style Full and look to show Off by default; the opacity hidden while it is off");
+        pick(look, MenuItem::OverlayStyle);
+        menu_key(look, MenuKey::Right);
+        pick(look, MenuItem::LookToShow);
+        menu_key(look, MenuKey::Right);
+        pick(look, MenuItem::LookToShowDim);
+        menu_key(look, MenuKey::Right);
+        menu_key(look, MenuKey::Right);
+        check(line_of(look, MenuItem::OverlayStyle).value == L"Compact" && line_of(look, MenuItem::LookToShow).value == L"On" &&
+                  line_of(look, MenuItem::LookToShowDim).label == L"Hidden opacity" &&
+                  line_of(look, MenuItem::LookToShowDim).value == L"20%",
+              "the style compact, look to show on, hidden opacity stepped 10% at a time");
+        for (int i = 0; i < 10; ++i)
+            menu_key(look, MenuKey::Right);
+        check(look.values.overlay.lookDim == kLookDimMax, "hidden opacity: at most 60%");
+        const auto lookIni = (std::filesystem::temp_directory_path() / L"simqvfr_menu_look.ini").wstring();
+        write_menu_values(lookIni.c_str(), look.values);
+        const OsdPlacement written = read_osd_placement(lookIni.c_str());
+        DeleteFileW(lookIni.c_str());
+        check(written.compact && written.lookToShow && written.lookDim == kLookDimMax,
+              "the menu's style and look to show written as the layer reads them");
+        look.values.eyeTracking = false;  // fixed foveation: nothing reveals the head-locked cards
+        check(line_of(look, MenuItem::LookToShow).capped &&
+                  line_of(look, MenuItem::LookToShow).value.find(L"eye tracking") != std::wstring::npos,
+              "look to show without eye tracking says the cards stay visible");
+        SettingsMenu clockOnly;
+        go(clockOnly, MenuPage::Headset);
+        clockOnly.values.clock.enabled = true;
+        check(has(clockOnly, MenuItem::ClockLookToShow) && !has(clockOnly, MenuItem::LookToShow) &&
+                  !has(clockOnly, MenuItem::OverlayStyle) && !has(clockOnly, MenuItem::ClockLookDim),
+              "the clock alone: its own look to show, not the overlay's, no overlay style");
+        // The clock's own look to show and opacity, apart from the overlay's.
+        look.values.eyeTracking = true;
+        look.values.clock.enabled = true;
+        pick(look, MenuItem::ClockLookToShow);
+        menu_key(look, MenuKey::Right);
+        pick(look, MenuItem::ClockLookDim);
+        menu_key(look, MenuKey::Right);
+        menu_key(look, MenuKey::Right);
+        check(line_of(look, MenuItem::ClockLookToShow).value == L"On" && line_of(look, MenuItem::ClockLookDim).value == L"20%" &&
+                  look.values.overlay.lookDim == kLookDimMax,
+              "the clock's look to show on at 20%, the overlay's 60% left as it was");
+        const auto bothIni = (std::filesystem::temp_directory_path() / L"simqvfr_menu_look2.ini").wstring();
+        write_menu_values(bothIni.c_str(), look.values);
+        const ClockPlacement clockWritten = read_clock_placement(bothIni.c_str());
+        const OsdPlacement overlayWritten = read_osd_placement(bothIni.c_str());
+        DeleteFileW(bothIni.c_str());
+        check(clockWritten.lookToShow && clockWritten.lookDim == 20 && overlayWritten.lookDim == kLookDimMax,
+              "each card's look to show written to its own section");
+        pick(look, MenuItem::LookToShow);
+        menu_key(look, MenuKey::Right);
+        check(!look.values.overlay.lookToShow && look.values.clock.lookToShow,
+              "the overlay's look to show off, the clock's stays on");
+    }
     {  // Vision (a game with one eye off, LMU): the Picture page's last card.
         SettingsMenu e;
         e.launch.eyeOff = true;
@@ -821,7 +883,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         // The pages either way round from the page switch: Left from Picture wraps to Game, then Headset, View, Foveation.
         go(c, MenuPage::Picture);
         menu_key(c, MenuKey::Left);
-        check(c.page == 4 && menu_page_name(c) == L"Game", "Left from the first page wraps to Game");
+        check(c.page == 4 && menu_page_name(c) == L"Perf. Enhancers", "Left from the first page wraps to Game");
         menu_key(c, MenuKey::Left);
         check(c.page == 3 && menu_page_name(c) == L"Headset", "then Headset");
         menu_key(c, MenuKey::Left);
@@ -1243,7 +1305,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     {  // The main thread's core ([cpu] isolate_main_thread): every game, the Game page's CPU card, off by default.
         SettingsMenu f;
         f.launch = {50, 39, 39};
-        check(menu_pages(f).back() == MenuPage::Game && go(f, MenuPage::Game) && menu_page_name(f) == L"Game" &&
+        check(menu_pages(f).back() == MenuPage::Game && go(f, MenuPage::Game) && menu_page_name(f) == L"Perf. Enhancers" &&
                   menu_page_items(f) == std::vector<MenuItem>{MenuItem::Page, MenuItem::HeadCpu, MenuItem::CpuIsolateMain,
                                                          MenuItem::Turbo} &&
                   line_of(f, MenuItem::HeadCpu).label == L"CPU",
@@ -1457,6 +1519,41 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                       at(am, MenuItem::DlssFocusMode) == at(am, MenuItem::DlssOn) + 1 &&
                       line_of(am, MenuItem::DlssOn).label == L"Use FSR" && line_of(am, MenuItem::DlssFocusMode).value == L"Native AA",
                   "FSR without an RTX card: the card FSR's, its switch Use FSR, Native AA, no presets or Upscaler row");
+        }
+        {  // ATS, ETS2 on an RTX PC (DLSS in the game's chain; MenuLaunch::fsr set for them by layer/menu.cpp): DLSS or
+           // FSR live, the chain's own rows under each
+            SettingsMenu sm = dm;
+            sm.launch.dlssInGameChain = true;
+            sm.launch.fsr = true;
+            sm.values.dlss.upscaler = 0;
+            sm.values.dlss.focusScale = 67;
+            check(at(sm, MenuItem::DlssUpscaler) == at(sm, MenuItem::DlssOn) + 1 && has(sm, MenuItem::DlssFocusPreset) &&
+                      has(sm, MenuItem::DlssEyePreset) && !has(sm, MenuItem::DlssSharpening) &&
+                      !has(sm, MenuItem::DlssLightGlow),
+                  "SCS games on RTX: the Upscaler row, DLSS's presets, no texture sharpening or light glow");
+            pick(sm, MenuItem::DlssUpscaler);
+            menu_key(sm, MenuKey::Right);
+            const auto notes_have = [&](const wchar_t* start) {
+                for (const std::wstring& n : menu_notes(sm))
+                    if (n.rfind(start, 0) == 0)
+                        return true;
+                return false;
+            };
+            check(sm.values.dlss.upscaler == 1 && line_of(sm, MenuItem::HeadDlss).label == L"FSR" &&
+                      line_of(sm, MenuItem::DlssOn).label == L"Use FSR",
+                  "SCS games: Right takes AMD FSR live: the card FSR's");
+            check(has(sm, MenuItem::DlssUpscaler) && at(sm, MenuItem::DlssFocusMode) == at(sm, MenuItem::DlssUpscaler) + 1 &&
+                      !has(sm, MenuItem::DlssFocusPreset) && !has(sm, MenuItem::DlssEyePreset) &&
+                      !has(sm, MenuItem::DlssSharpening) && !has(sm, MenuItem::DlssLightGlow),
+                  "SCS games under FSR: the Upscaler row, then its focus modes only");
+            check(line_of(sm, MenuItem::DlssFocusMode).value == L"Quality (67%)", "SCS games under FSR: 67% reads Quality");
+            check(notes_have(L"Focus view drawn smaller and upscaled by FSR") &&
+                      !notes_have(L"Focus view drawn smaller and upscaled by DLSS"),
+                  "SCS games under FSR: the upscale note names FSR");
+            sm.values.dlss.focusScale = 100;
+            check(line_of(sm, MenuItem::DlssFocusMode).value == L"Native AA" &&
+                      !notes_have(L"Focus view drawn smaller"),
+                  "SCS games under FSR at 100%: Native AA, no upscale note");
         }
 
         const std::wstring ini = temp_path(L"simqvfr-menu-dlss.ini");

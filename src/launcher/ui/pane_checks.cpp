@@ -120,7 +120,7 @@ void fix_check(const Check& c) {
         return;
     case CheckFix::OpenDlss: {  // the card with DLSS's switch, highlighted
         const bool own = game_has(&games::GameFeatures::sideLoadedDlss);
-        jump_to({own ? (fsr_pc() ? tr(L"Use FSR") : tr(L"Use DLSS")) : tr(L"Use Cheeky Foveated DLSS"),
+        jump_to({own ? (fsr_chosen() ? tr(L"Use FSR") : tr(L"Use DLSS")) : tr(L"Use Cheeky Foveated DLSS"),
                  own ? (fsr_pc() ? tr(L"FSR (experimental)") : L"DLSS") : tr(L"Foveated DLSS"), Pane::Picture});
         return;
     }

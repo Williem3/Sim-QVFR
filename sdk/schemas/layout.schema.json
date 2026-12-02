@@ -28,7 +28,7 @@
                 "core": {
                   "description": "One of Sim-QVFR's cards; it shows only where your mod.json's features (and the PC) offer it, exactly as on Sim-QVFR's own tabs. An unknown id, or a Game tab card, is left out (mod Details > Technical details says so).",
                   "enum": ["resolution", "foveation", "preview", "gpu_regulator", "color", "game_lighting", "view_helmet",
-                           "rendering", "fsr", "dlss", "dlss_nr", "foveated_dlss", "frame_generation",
+                           "rendering", "fsr", "dlss", "dlss_nr", "sim_qvfr_frame_generation", "foveated_dlss", "frame_generation",
                            "headset_menu", "overlay", "clock", "vision", "placement", "hotkeys"]
                 },
                 "mod": { "description": "A section of your settings.json, by its \"id\": a card titled with its label.", "type": "string", "pattern": "^[a-z0-9_]{1,32}$" }

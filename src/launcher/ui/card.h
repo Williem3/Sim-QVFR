@@ -14,7 +14,8 @@
 
 namespace simqvfr::launcher::ui::win {
 
-// One slider of a row: its control, label, value, unit and the detail after the value (a pixel size).
+// One slider of a row: its control, label, value, unit and the detail after the value (a pixel size: a few words on
+// the label's line). `desc`: a description under the label, wrapped inside the row as a switch's is, any length.
 struct SliderSpec {
     Ctl id;
     std::wstring label;
@@ -23,6 +24,7 @@ struct SliderSpec {
     std::wstring detail;
     bool tenths = false;  // the value is in tenths ("1.5°")
     std::wstring text;    // shown in place of the value and unit when set (a mod's slider: its number)
+    std::wstring desc;
 };
 
 class Body {
@@ -32,7 +34,7 @@ public:
     bool drawing() const { return draw_; }
     float width() const { return w_; }
 
-    // A slider: the label and its value on a line, the track under it.
+    // A slider: the label and its value on a line, its description (if any) wrapped under the label, the track under it.
     void slider(const SliderSpec& s);
     // Two sliders side by side (Width and Height; a crop's two sides).
     void sliders(const SliderSpec& a, const SliderSpec& b);
@@ -137,6 +139,7 @@ bool game_core_card(const std::string& id, Card& out);
 // layout.json, that layout's (Picture's and Headset's places; the Game tab is always Sim-QVFR's); then the mods'
 // sections that name that tab, each a card "From <mod>".
 std::vector<Card> tab_cards(Tab tab);
+Card own_fg_card();  // Sim-QVFR's frame generation (LMU), on the Picture tab (pane_games.cpp)
 
 // The card menu's Reset this card: asks first, then the card's settings go back to their defaults (a change like any
 // other: saved and sent to a running game).

@@ -18,8 +18,27 @@ struct OsdPlacement {
     bool enabled = false;
     int yaw = 0, pitch = -25, width = 19;
     bool abTable = false;  // [osd] ab_table: the card shows the showcase's A/B table (showcase.h) instead
+    // [osd] style=compact: one slim row (frame rate, GPU, CPU, the clock) instead of the full card (style=full).
+    bool compact = false;
+    // [osd] look_to_show, look_to_show_dim (look_to_show.h): the card fades out until looked at, to look_to_show_dim
+    // percent opacity (0..kLookDimMax; 0 hidden). The clock has its own ([clock]).
+    bool lookToShow = false;
+    int lookDim = 0;
     bool operator==(const OsdPlacement&) const = default;
 };
+
+// The overlay hotkey's step (Ctrl+Alt+P by default): off, then compact, then full, then off again.
+inline OsdPlacement osd_hotkey_step(OsdPlacement p) {
+    if (!p.enabled) {
+        p.enabled = true;
+        p.compact = true;
+    } else if (p.compact) {
+        p.compact = false;
+    } else {
+        p.enabled = false;
+    }
+    return p;
+}
 inline constexpr int kOsdYawMax = 35, kOsdPitchMax = 30, kOsdWidthMin = 12, kOsdWidthMax = 45;
 OsdPlacement read_osd_placement(const wchar_t* ini);
 bool write_osd_placement(const wchar_t* ini, const OsdPlacement& placement);
@@ -31,6 +50,8 @@ struct ClockPlacement {
     bool enabled = false;
     int yaw = 22, pitch = -23, width = 8;
     bool hour24 = false;
+    bool lookToShow = false;  // [clock] look_to_show, look_to_show_dim: as the overlay's ([osd]), for this card
+    int lookDim = 0;
     bool operator==(const ClockPlacement&) const = default;
 };
 inline constexpr int kClockYawMax = kOsdYawMax, kClockPitchMax = kOsdPitchMax, kClockWidthMin = 4, kClockWidthMax = 20;
@@ -61,7 +82,9 @@ struct OsdFrame {
 int osd_refreshes_between(int64_t previousNs, int64_t displayNs, int64_t periodNs);
 
 // A frame's refreshes: from the display times when known, else its interval in whole budgets (at least 1).
-int osd_refreshes(const OsdFrame& frame, double budgetMs);
+// With frame generation the game's frame spans `multiplier` refreshes on time (2x: two, the slot between generated):
+// its refreshes counted in game frames' worth (a 2x frame shown two refreshes after the last is on time).
+int osd_refreshes(const OsdFrame& frame, double budgetMs, int multiplier = 1);
 
 // Frame generation as Cheeky reports it (its snapshot's "fg").
 enum class OsdFg { Off, Starting, On };
@@ -91,6 +114,11 @@ struct OsdInput {
     int fgMultiplier = 1;          // displayed frames per ACE frame while generating
     double fgOutputFps = 0;        // frames shown per second with generated ones (0: unknown)
     double fgMs = -1;              // frame generation's GPU time per generated frame, -1: unknown
+    bool fgOwn = false;            // Sim-QVFR's own frame generation (not Cheeky's)
+    bool fgAuto = false;           // its Automatic 2x
+    bool fgAutoFull = false;       // Automatic at the full rate (nothing generated, the game holds the refresh)
+    double fgAutoBelowFps = 0;     // its kick-in: 2x below this delivered fps (0 not known)
+    double fgRealFps = 0;          // with it: the game's real frames the runtime took per second (0: unknown)
     std::wstring fgState;          // Cheeky's own words while not generating ("Waiting for guides")
     OsdGaze gaze = OsdGaze::Off;
     uint64_t vramUsed = 0, vramBudget = 0;  // bytes, 0: unknown
@@ -129,6 +157,7 @@ struct OsdSummary {
     double shownFps = 0;          // frames the headset shows: with frame generation, generated ones too
     double refreshHz = 0;         // 0: unknown
     double budgetMs = 0;        // 0: unknown
+    int multiplier = 1;         // frame generation's (displayed frames per game frame), 1 without
     double missedPercent = 0;   // frames that missed a refresh (osd_refreshes 2 or more: each costs frame rate)
     double jitterMs = 0;        // standard deviation of the frame times
     double frameP90Ms = 0;      // the 90th percentile frame time
@@ -204,6 +233,17 @@ inline constexpr int kOsdWidth = 1024, kOsdHeight = 496;
 std::vector<uint32_t> draw_osd_panel(const OsdSummary& summary, const std::vector<OsdFrame>& history,
                                      const std::vector<OsdTile>& tiles, const std::vector<OsdRow>& rows,
                                      const OsdRow& badge = {}, const std::wstring& clock = {});
+
+// The compact card ([osd] style=compact): frame rate, GPU and CPU from osd_tiles' (so its words, a frame generation's
+// "total fps" included, are the full card's), each its tone: the frame rate takes the frame time's (its budget), GPU and
+// CPU their headroom's. Fewer than osd_tiles' four: the ones there are.
+std::vector<OsdTile> osd_compact_tiles(const std::vector<OsdTile>& tiles);
+
+// RGBA8 pixels (sRGB, premultiplied alpha), kOsdCompactWidth x kOsdCompactHeight: one slim row, each tile's grey label
+// over its number (coloured by its tone) and unit, and `clock` (empty: none) small and grey at the right end. Placed
+// as the full card at kOsdCompactWidth / kOsdWidth its width (the same pixels per degree).
+inline constexpr int kOsdCompactWidth = 768, kOsdCompactHeight = 128;
+std::vector<uint32_t> draw_osd_compact_panel(const std::vector<OsdTile>& tiles, const std::wstring& clock = {});
 
 // RGBA8 pixels (sRGB, premultiplied alpha), kClockWidth x kClockHeight: the clock's card, rounded all round, `time` (osd_clock) large and
 // white on the overlay card's translucent dark.

@@ -3,6 +3,7 @@
 #include "corner_fit.h"
 #include "focus_mask.h"
 #include "fov_crop.h"
+#include "look_to_show.h"
 #include "views4_layout.h"
 #include "two_view_atlas.h"
 
@@ -103,6 +104,11 @@ constexpr Spec kSpecs[] = {
     {MenuItem::ClockPitch, I18N(L"Vertical"), -kClockPitchMax, kClockPitchMax, 1},
     {MenuItem::ClockWidth, I18N(L"Size"), kClockWidthMin, kClockWidthMax, 1},
     {MenuItem::Clock24, I18N(L"24-hour clock"), 0, 1, 1},
+    {MenuItem::OverlayStyle, I18N(L"Overlay style"), 0, 1, 1},
+    {MenuItem::LookToShow, I18N(L"Look to show"), 0, 1, 1},
+    {MenuItem::LookToShowDim, I18N(L"Hidden opacity"), 0, kLookDimMax, kLookDimStep},  // percent
+    {MenuItem::ClockLookToShow, I18N(L"Look to show"), 0, 1, 1},
+    {MenuItem::ClockLookDim, I18N(L"Hidden opacity"), 0, kLookDimMax, kLookDimStep},
     // The panel's place, degrees (the launcher's kMenuYawRange, kMenuPitchRange, kMenuWidthRange).
     {MenuItem::MenuYaw, I18N(L"Horizontal"), -kMenuYawMax, kMenuYawMax, 1},
     {MenuItem::MenuPitch, I18N(L"Vertical"), -kMenuPitchMax, kMenuPitchMax, 1},
@@ -127,6 +133,10 @@ constexpr Spec kSpecs[] = {
     {MenuItem::FgPeriphery, I18N(L"Periphery FG scale"), 25, 100, 25},
     {MenuItem::FgRelease, I18N(L"Release game"), 0, 2, 1},
     {MenuItem::FgBorder, I18N(L"Show the center region"), 0, 1, 1},
+    {MenuItem::OwnFgAutomatic, I18N(L"Mode"), 0, 1, 1},
+    {MenuItem::OwnFgBelow, I18N(L"Use 2x below"), kFramegenAutoBelow.min, kFramegenAutoBelow.max, kFramegenAutoBelow.step},
+    {MenuItem::OwnFgHeadroom, I18N(L"Headroom before full rate"), kFramegenAutoHeadroom.min, kFramegenAutoHeadroom.max,
+     kFramegenAutoHeadroom.step},
     // The View & helmet section's crop: shares of each eye's view removed at each side (fov_crop.h's kCropMax).
     spec_of(MenuItem::Crop, I18N(L"Crop the view"), kCropEnabled),
     spec_of(MenuItem::CropTop, I18N(L"Top"), kCropTop),
@@ -179,6 +189,7 @@ constexpr Spec kSpecs[] = {
     {MenuItem::HeadNr, L"DLSS-NR", 0, 0, 0},
     {MenuItem::HeadCheeky, I18N(L"Foveated DLSS"), 0, 0, 0},
     {MenuItem::HeadFg, I18N(L"Frame generation"), 0, 0, 0},
+    {MenuItem::HeadOwnFg, I18N(L"Frame generation"), 0, 0, 0},
     {MenuItem::HeadMenu, I18N(L"Headset menu"), 0, 0, 0},
     {MenuItem::HeadOverlay, I18N(L"Performance overlay"), 0, 0, 0},
     {MenuItem::HeadClock, I18N(L"Clock"), 0, 0, 0},
@@ -258,6 +269,8 @@ int* value_of(MenuValues& v, MenuItem item) {
     case MenuItem::Corners: return &v.corners;
     case MenuItem::FocusOffset: return &v.offset.for_mode(v.eyeTracking);
     case MenuItem::GazeDeadzone: return &v.gazeDeadzone;
+    case MenuItem::OwnFgBelow: return &v.fgAutoBelow;
+    case MenuItem::OwnFgHeadroom: return &v.fgAutoHeadroom;
     case MenuItem::FocusOffsetX: return &v.offset.for_mode_x(v.eyeTracking);
     case MenuItem::MenuYaw: return &v.placement.yaw;
     case MenuItem::MenuPitch: return &v.placement.pitch;
@@ -265,6 +278,8 @@ int* value_of(MenuValues& v, MenuItem item) {
     case MenuItem::OverlayYaw: return &v.overlay.yaw;
     case MenuItem::OverlayPitch: return &v.overlay.pitch;
     case MenuItem::OverlayWidth: return &v.overlay.width;
+    case MenuItem::LookToShowDim: return &v.overlay.lookDim;
+    case MenuItem::ClockLookDim: return &v.clock.lookDim;
     case MenuItem::ClockYaw: return &v.clock.yaw;
     case MenuItem::ClockPitch: return &v.clock.pitch;
     case MenuItem::ClockWidth: return &v.clock.width;
@@ -436,16 +451,28 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
     } else if (page == MenuPage::Headset) {  // the launcher's Headset tab: its cards in its order
         add({MenuItem::HeadMenu, MenuItem::MenuYaw, MenuItem::MenuPitch, MenuItem::MenuWidth, MenuItem::HotkeyFooter,
              MenuItem::HeadOverlay, MenuItem::Overlay});
-        if (v.overlay.enabled)  // its place while it shows, as the launcher reveals it
-            add({MenuItem::OverlayYaw, MenuItem::OverlayPitch, MenuItem::OverlayWidth});
+        if (v.overlay.enabled) {  // its style, place and look to show while it shows, as the launcher reveals them
+            add({MenuItem::OverlayStyle, MenuItem::OverlayYaw, MenuItem::OverlayPitch, MenuItem::OverlayWidth,
+                 MenuItem::LookToShow});
+            if (v.overlay.lookToShow)
+                add({MenuItem::LookToShowDim});
+        }
         add({MenuItem::HeadClock, MenuItem::Clock});
-        if (v.clock.enabled)
-            add({MenuItem::ClockYaw, MenuItem::ClockPitch, MenuItem::ClockWidth});
+        if (v.clock.enabled) {
+            add({MenuItem::ClockYaw, MenuItem::ClockPitch, MenuItem::ClockWidth, MenuItem::ClockLookToShow});
+            if (v.clock.lookToShow)
+                add({MenuItem::ClockLookDim});
+        }
         add({MenuItem::Clock24});  // with the clock off too: the overlay's card shows the time
         if (l.showcase)  // a game with it: Stock or QVFR, and the overlay's A/B table
             add({MenuItem::HeadShowcase, MenuItem::ShowcaseStock, MenuItem::AbTable});
     } else if (page == MenuPage::Game) {
         add({MenuItem::HeadCpu, MenuItem::CpuIsolateMain, MenuItem::Turbo});
+        if (l.ownFg) {  // Sim-QVFR's frame generation: Automatic's two settings while it's Automatic
+            add({MenuItem::HeadOwnFg, MenuItem::OwnFgAutomatic});
+            if (v.fgAutomatic)
+                add({MenuItem::OwnFgBelow, MenuItem::OwnFgHeadroom});
+        }
     } else if (page == MenuPage::Color) {  // the launcher's Colour card: the switch, its values while it is on
         add({MenuItem::HeadColor, MenuItem::ColorOn});
         if (v.color.on)
@@ -520,7 +547,8 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
             add({MenuItem::HeadDlss, MenuItem::DlssFocusMode, MenuItem::DlssFocusPreset});
         if (l.ownDlss) {
             add({MenuItem::HeadDlss, MenuItem::DlssOn});
-            // AMD FSR has no NGX presets: their rows go while it runs the views. The Upscaler row is the RTX test's only.
+            // AMD FSR has no NGX presets: their rows go while it runs the views. The Upscaler row: an RTX PC where the
+            // game offers FSR beside DLSS (MenuLaunch::fsr; without an RTX card FSR is the only one).
             const bool fsr = fsr_runs(menu);
             if (v.dlss.on && l.fsr && !l.fsrPc)
                 items.push_back(MenuItem::DlssUpscaler);
@@ -582,7 +610,7 @@ std::wstring page_name(const SettingsMenu& menu, MenuPage page, const Words& w, 
     case MenuPage::Color: return w.t(I18N(L"Color"));
     case MenuPage::View: return w.t(I18N(L"View"));
     case MenuPage::Headset: return w.t(I18N(L"Headset"));
-    case MenuPage::Game: return w.t(I18N(L"Game"));
+    case MenuPage::Game: return w.t(I18N(L"Perf. Enhancers"));  // (Willie's name for it; the launcher's tab stays Game)
     default: return w.t(I18N(L"Picture"));
     }
 }
@@ -842,12 +870,16 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
         item == MenuItem::Clock24 || item == MenuItem::Crop ||
         item == MenuItem::Helmet || item == MenuItem::HelmetDebug || item == MenuItem::HelmetDetail ||
         item == MenuItem::Shape || item == MenuItem::HotkeyFooter || item == MenuItem::CpuIsolateMain ||
-        item == MenuItem::Turbo ||
+        item == MenuItem::Turbo || item == MenuItem::OwnFgAutomatic ||
         item == MenuItem::ColorOn || item == MenuItem::CarLightOn || item == MenuItem::CarLightShadows ||
         item == MenuItem::CarLightDetail || item == MenuItem::CarLightReflections ||
         item == MenuItem::CarLightHeadlights || item == MenuItem::CarLightGround || item == MenuItem::CarLightNightVision ||
-        item == MenuItem::FocusCorridorShow || item == MenuItem::ShowcaseStock || item == MenuItem::AbTable) {
+        item == MenuItem::FocusCorridorShow || item == MenuItem::ShowcaseStock || item == MenuItem::AbTable ||
+        item == MenuItem::OverlayStyle || item == MenuItem::LookToShow || item == MenuItem::ClockLookToShow) {
         bool& flag = item == MenuItem::Outline       ? menu.values.outline
+                     : item == MenuItem::OverlayStyle ? menu.values.overlay.compact
+                     : item == MenuItem::LookToShow  ? menu.values.overlay.lookToShow
+                     : item == MenuItem::ClockLookToShow ? menu.values.clock.lookToShow
                      : item == MenuItem::FocusCorridorShow ? menu.values.focusCorridorShow
                      : item == MenuItem::ShowcaseStock ? menu.values.stock
                      : item == MenuItem::AbTable     ? menu.values.overlay.abTable
@@ -862,6 +894,7 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
                      : item == MenuItem::HotkeyFooter ? menu.values.hotkeyFooter
                      : item == MenuItem::CpuIsolateMain ? menu.values.cpuIsolateMain
                      : item == MenuItem::Turbo       ? menu.values.turbo
+                     : item == MenuItem::OwnFgAutomatic ? menu.values.fgAutomatic
                      : item == MenuItem::Shape       ? menu.values.shape.custom
                      : item == MenuItem::EyeTracking ? menu.values.eyeTracking
                      : item == MenuItem::Crop        ? menu.values.crop
@@ -915,6 +948,9 @@ MenuValues read_menu_values(const wchar_t* ini) {
     v.hotkeyFooter = ini_flag(ini, kHotkeyFooter);
     v.cpuIsolateMain = ini_flag(ini, kCpuIsolateMain);
     v.turbo = ini_flag(ini, kTurbo);
+    v.fgAutomatic = ini_flag(ini, kFramegenAutomatic);
+    v.fgAutoBelow = ini_int(ini, kFramegenAutoBelow);
+    v.fgAutoHeadroom = ini_int(ini, kFramegenAutoHeadroom);
     v.crop = ini_flag(ini, kCropEnabled);
     v.cropTop = ini_int(ini, kCropTop);
     v.cropBottom = ini_int(ini, kCropBottom);
@@ -995,6 +1031,9 @@ bool write_menu_values(const wchar_t* ini, const MenuValues& v, bool objectDetai
     ok &= write(ini, kHotkeyFooter, v.hotkeyFooter ? 1 : 0);
     ok &= write(ini, kCpuIsolateMain, v.cpuIsolateMain ? 1 : 0);
     ok &= write(ini, kTurbo, v.turbo ? 1 : 0);
+    ok &= write(ini, kFramegenAutomatic, v.fgAutomatic ? 1 : 0);
+    ok &= write(ini, kFramegenAutoBelow, v.fgAutoBelow);
+    ok &= write(ini, kFramegenAutoHeadroom, v.fgAutoHeadroom);
     return ok;
 }
 
@@ -1223,7 +1262,9 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
             notes.push_back(menu.dlssWaiting);  // in the player's language already (layer/menu.cpp)
         notes.push_back(lang::tr(L"Needs the game's anti-aliasing on TAA: the launcher sets it before each launch"));
         if (menu.values.dlss.on && menu.values.dlss.focusScale < 100)
-            notes.push_back(lang::tr(L"Focus view drawn smaller and upscaled by DLSS: less GPU, a little softer"));
+            notes.push_back(lang::tr(fsr_runs(menu)
+                                         ? I18N(L"Focus view drawn smaller and upscaled by FSR: less GPU, a little softer")
+                                         : I18N(L"Focus view drawn smaller and upscaled by DLSS: less GPU, a little softer")));
         notes.push_back(lang::tr(fsr_runs(menu) ? I18N(L"Each change rebuilds FSR: a short stutter")
                                                 : I18N(L"Each change rebuilds DLSS: a short stutter")));
         return notes;
@@ -1517,6 +1558,19 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
             line.value = w.t(v.stock ? I18N(L"Stock") : I18N(L"QVFR"));
         else if (items[i] == MenuItem::AbTable)
             line.value = on_off(v.overlay.abTable);
+        else if (items[i] == MenuItem::OverlayStyle)
+            line.value = w.t(v.overlay.compact ? I18N(L"Compact") : I18N(L"Full"));
+        else if (items[i] == MenuItem::LookToShow || items[i] == MenuItem::ClockLookToShow) {
+            // The cards are head-locked: with the focus fixed (no eye gaze) nothing reveals them, so they stay visible.
+            const bool on = items[i] == MenuItem::LookToShow ? v.overlay.lookToShow : v.clock.lookToShow;
+            line.value = on && !v.eyeTracking ? std::wstring(w.t(I18N(L"On (needs eye tracking; cards stay visible)")))
+                                              : on_off(on);
+            line.capped = on && !v.eyeTracking;
+        }
+        else if (items[i] == MenuItem::LookToShowDim)
+            line.value = std::to_wstring(v.overlay.lookDim) + L"%";
+        else if (items[i] == MenuItem::ClockLookDim)
+            line.value = std::to_wstring(v.clock.lookDim) + L"%";
         else if (items[i] == MenuItem::Clock)
             line.value = on_off(v.clock.enabled);
         else if (items[i] == MenuItem::Clock24)
@@ -1527,6 +1581,17 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
             line.value = on_off(v.cpuIsolateMain);
         else if (items[i] == MenuItem::Turbo)
             line.value = on_off(v.turbo);
+        else if (items[i] == MenuItem::OwnFgAutomatic)
+            line.value = w.t(v.fgAutomatic ? I18N(L"Automatic") : I18N(L"Fixed 2x"));
+        else if (items[i] == MenuItem::OwnFgBelow)  // fps at the headset's refresh, the share beside it
+            line.value = menu.launch.refreshHz > 0
+                             ? w.f(I18N(L"{fps} fps ({percent}%)"),
+                                   {{L"fps", std::to_wstring(static_cast<int>(std::lround(menu.launch.refreshHz *
+                                                                                         v.fgAutoBelow / 100.0)))},
+                                    {L"percent", std::to_wstring(v.fgAutoBelow)}})
+                             : w.f(I18N(L"{percent}% of the refresh"), {{L"percent", std::to_wstring(v.fgAutoBelow)}});
+        else if (items[i] == MenuItem::OwnFgHeadroom)
+            line.value = std::to_wstring(v.fgAutoHeadroom) + L"%";
         else if (items[i] == MenuItem::ColorOn)
             line.value = on_off(v.color.on);
         else if (items[i] == MenuItem::CarLightOn)

@@ -212,7 +212,8 @@ void frame_census_set_burst(int frames) { frameCensusBurst = std::clamp(frames, 
 // The frame capture hotkey (d3d11_capture_hotkey, probe/d3d11_capture.h): each press saves the next frame's swapchain
 // images, the game's and the composed output: what the headset gets at that moment.
 void frame_capture_poll() {
-    if (!experiment.d3d11CaptureHotkey && !experiment.pixCaptureHotkey && !experiment.replayCensusHotkey)
+    if (!experiment.d3d11CaptureHotkey && !experiment.pixCaptureHotkey && !experiment.replayCensusHotkey &&
+        !experiment.framegen)
         return;
     const bool held = hotkey_held(HotkeyAction::FrameCapture);
     const bool pressed = held && !frameCaptureHotkeyHeld;
@@ -224,6 +225,10 @@ void frame_capture_poll() {
         frameCensusCapture = frameCensusBurst;
         profile_notice(L"Draw census: written to the log, eye images to captures", 2500);
     }
+    // Frame generation: the last ~2 s of its slots into the log (layer/framegen.cpp framegen_dump), for a glitch just seen.
+    // (no notice: it opens the settings menu, which the player took for the hotkey opening it)
+    if (pressed && experiment.framegen)
+        framegen_dump();
     if (pressed && experiment.d3d11CaptureHotkey && d3d11_capture_arm(endFrames + 1))
         profile_notice(lang::tr(L"Frame capture: saved to the logs folder (captures)"), 2500);
     // pix_capture_hotkey (D3D12): a PIX GPU capture of the next frames, into the logs folder's pix folder.

@@ -107,6 +107,42 @@ const std::vector<Gpu>& gpus() {
     return found;
 }
 
+bool gpu_clocks(unsigned& graphicsMHz, unsigned& memoryMHz, int& loadPercent) {
+    graphicsMHz = memoryMHz = 0;
+    loadPercent = -1;
+    static NvPhysicalGpuHandle gpu = nullptr;
+    static decltype(&NvAPI_GPU_GetAllClockFrequencies) clocks = nullptr;
+    static decltype(&NvAPI_GPU_GetDynamicPstatesInfoEx) pstates = nullptr;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        auto enumerate = reinterpret_cast<decltype(&NvAPI_EnumPhysicalGPUs)>(function("NvAPI_EnumPhysicalGPUs"));
+        clocks = reinterpret_cast<decltype(clocks)>(function("NvAPI_GPU_GetAllClockFrequencies"));
+        pstates = reinterpret_cast<decltype(pstates)>(function("NvAPI_GPU_GetDynamicPstatesInfoEx"));
+        NvPhysicalGpuHandle handles[NVAPI_MAX_PHYSICAL_GPUS] = {};
+        NvU32 count = 0;
+        if (enumerate && enumerate(handles, &count) == NVAPI_OK && count > 0)
+            gpu = handles[0];
+    });
+    if (!gpu || !clocks)
+        return false;
+    NV_GPU_CLOCK_FREQUENCIES f{};
+    f.version = NV_GPU_CLOCK_FREQUENCIES_VER;
+    f.ClockType = NV_GPU_CLOCK_FREQUENCIES_CURRENT_FREQ;
+    if (clocks(gpu, &f) != NVAPI_OK)
+        return false;
+    if (f.domain[NVAPI_GPU_PUBLIC_CLOCK_GRAPHICS].bIsPresent)
+        graphicsMHz = f.domain[NVAPI_GPU_PUBLIC_CLOCK_GRAPHICS].frequency / 1000;
+    if (f.domain[NVAPI_GPU_PUBLIC_CLOCK_MEMORY].bIsPresent)
+        memoryMHz = f.domain[NVAPI_GPU_PUBLIC_CLOCK_MEMORY].frequency / 1000;
+    if (pstates) {
+        NV_GPU_DYNAMIC_PSTATES_INFO_EX p{};
+        p.version = NV_GPU_DYNAMIC_PSTATES_INFO_EX_VER;
+        if (pstates(gpu, &p) == NVAPI_OK && p.utilization[0].bIsPresent)
+            loadPercent = static_cast<int>(p.utilization[0].percentage);
+    }
+    return graphicsMHz > 0;
+}
+
 const Gpu* two_views_gpu() {
     for (const Gpu& gpu : gpus())
         if (gpu.twoViews)

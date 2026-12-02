@@ -249,6 +249,12 @@ bool mvr_car_view_pair(int pass, float (&view)[16], float (&viewProj)[16]);
 // MFD shimmer as the panel moves on the pixel grid. On: the panel's doubled draws sample a copy of it with its mips
 // (copied and its mips made once a frame, bound for those draws only).
 void mvr_ui_mips(bool on);
+// Frame generation's UI mask (layer/framegen_warp.h): each eye's VR UI panel drawn again into a mask of ours, the eye
+// final's size and layout (R8_UNORM: 1 - coverage), so the warp keeps the real frame's pixels where the UI is (its
+// panel takes the world's vectors behind it: the UI smeared, the framegen10 run). On: from the next panel draw.
+void mvr_ui_mask(bool on);
+// Eye `eye`'s UI mask if its panel was drawn this frame (before its frame end), else null. Render thread, at xrEndFrame.
+ID3D11Texture2D* mvr_ui_mask_of(int eye);
 // Texture sharpening under DLSS (MvrPassView::mipBias): the game's pixel shader binds are hooked (before the install;
 // only when DLSS can run, as each bind then passes through this code) and, while a pass draws two views with a bias,
 // the game's pixel shaders are swapped for their mip bias twins (mvr_probe.h kMvrMipBiasTwinGuid) with the focus
@@ -359,6 +365,7 @@ struct MvrPassStats {
     uint64_t rolesByBind = 0;  // of them, by the game's bind inside a pass (no runtime call; marked_role)
     uint64_t fsrPlaced = 0, fsrFinals = 0;  // FSR: focus composites put beside the eye for its upscale; finals found
     uint64_t uiMipFrames = 0;  // frames whose VR UI canvas was copied with mips for the panel (mvr_ui_mips)
+    uint64_t uiMaskDraws = 0;  // the VR UI panel's draws drawn again into frame generation's UI mask (mvr_ui_mask)
     // R6: the lens mask's draws (by its vertex shader), those with two views, those dropped while stale; the VR UI panel's
     // draws replayed for the menus (mvr_redraw_panel).
     uint64_t maskDraws = 0, maskDrawsTwo = 0, maskDropped = 0, panelReplays = 0;

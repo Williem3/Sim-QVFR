@@ -224,6 +224,33 @@ int SIM_QVFR_TEST_MAIN() {
         check(fgTiles[0].value == L"180" && fgTiles[0].detail.find(L"game 90") == 0,
               "with frame generation the frame rate tile shows what the headset shows, and ACE's own");
     }
+    {
+        // Sim-QVFR's own frame generation: the game at 36 of 72 Hz on purpose, the slots between filled. Two refreshes
+        // its budget (on pace, not "Pacing"), the frame rate tile the total and the real frames.
+        OsdInput in = steady(27.778, 6, 15);
+        in.periodMs = 13.889;
+        in.refreshMs = 13.889;
+        in.fg = OsdFg::On;
+        in.fgOwn = true;
+        in.fgMultiplier = 2;
+        in.fgOutputFps = 71.6;
+        in.fgRealFps = 36;
+        const OsdSummary s = osd_summary(in);
+        const std::vector<OsdTile> tiles = osd_tiles(in, s);
+        check(close_to(s.budgetMs, 27.778, 0.05) && s.missedPercent == 0 && s.bound == OsdBound::None,
+              "Sim-QVFR's frame generation: the game's half rate is on pace (two refreshes)");
+        OsdInput shown = in;  // each game frame shown two refreshes after the last (display times): on time at 2x
+        for (OsdFrame& f : shown.frames)
+            f.refreshes = 2;
+        shown.frames[3].refreshes = 4;  // one game frame a slot pair late
+        const OsdSummary ss = osd_summary(shown);
+        check(osd_refreshes(shown.frames[0], ss.budgetMs, ss.multiplier) == 1 &&
+                  osd_refreshes(shown.frames[3], ss.budgetMs, ss.multiplier) == 2 &&
+                  close_to(ss.missedPercent, 100.0 / static_cast<double>(shown.frames.size()), 0.01),
+              "at 2x a game frame two refreshes on is on time (green), four late (yellow, missed)");
+        check(tiles[0].value == L"72" && tiles[0].unit == L"total fps" && tiles[0].detail.find(L"36 real fps") == 0,
+              "its frame rate tile: the total (measured) and the real frames");
+    }
     // The whole GPU and ACE's threads (the layer's samplers): 2x frame generation at 90 Hz (a 22.2 ms budget).
     const auto measured = [](double intervalMs, double busyMs, double workMs, double waitMs, double gpuBusy,
                              double busiest) {
@@ -604,6 +631,90 @@ int SIM_QVFR_TEST_MAIN() {
                   std::fabs(n.latePercent - 20) < 0.01 && std::fabs(n.frameP90 - 22.222) < 1e-3 &&
                   std::fabs(n.frameP50 - 11.111) < 1e-3,
               "stint: a long stint, its percentiles from an even sample");
+    }
+    {  // The compact card ([osd] style=compact): frame rate, GPU, CPU from the full card's tiles, toned by the budget
+        const OsdInput in = steady(11.111, 5, 7);
+        const OsdSummary s = osd_summary(in);
+        const std::vector<OsdTile> full = osd_tiles(in, s), compact = osd_compact_tiles(full);
+        check(compact.size() == 3 && compact[0].value == full[0].value && compact[0].unit == full[0].unit &&
+                  compact[1].label == full[3].label && compact[1].value == full[3].value &&
+                  compact[2].label == full[2].label && compact[2].value == full[2].value,
+              "compact: frame rate, GPU, CPU, their values and units the full card's");
+        check(compact[0].tone == OsdTone::Good && compact[1].tone == OsdTone::Good && compact[2].tone == OsdTone::Good,
+              "compact: on budget, all three green");
+        const OsdInput late = steady(22.222, 20, 21);
+        const std::vector<OsdTile> slow = osd_compact_tiles(osd_tiles(late, osd_summary(late)));
+        check(slow.size() == 3 && slow[0].tone == OsdTone::Bad && slow[1].tone == OsdTone::Bad && slow[2].tone == OsdTone::Bad,
+              "compact: half rate, every number red (the frame rate takes the frame time's tone)");
+        // Frame generation's words come from the full card's tile: whatever it says ("total fps" on the framegen branch).
+        std::vector<OsdTile> fg = full;
+        fg[0].unit = L"total fps";
+        fg[0].value = L"72";
+        const std::vector<OsdTile> fgCompact = osd_compact_tiles(fg);
+        check(fgCompact[0].value == L"72" && fgCompact[0].unit == L"total fps", "compact: the frame rate tile's text as given");
+        check(osd_compact_tiles({}).empty() && osd_compact_tiles({full[0]}).size() == 1, "compact: fewer tiles, no crash");
+        const std::vector<uint32_t> px = draw_osd_compact_panel(compact, L"9:47 PM");
+        check(px.size() == static_cast<size_t>(kOsdCompactWidth) * kOsdCompactHeight && (px[0] >> 24) == 0 &&
+                  (px[kOsdCompactWidth / 2 + kOsdCompactWidth * (kOsdCompactHeight / 2)] >> 24) > 0,
+              "compact: its own size, rounded see-through corners, an opaque middle");
+        check((kOsdCompactWidth * 4) % 256 == 0, "compact: its width fits the D3D12 upload's row pitch");
+    }
+    {  // [osd] style and look to show, [clock] look to show: round trips; defaults are today's cards
+        const std::wstring ini = (std::filesystem::temp_directory_path() / L"simqvfr-osd-look.ini").wstring();
+        DeleteFileW(ini.c_str());
+        const OsdPlacement d = read_osd_placement(ini.c_str());
+        const ClockPlacement dc = read_clock_placement(ini.c_str());
+        check(!d.compact && !d.lookToShow && d.lookDim == 0 && !dc.lookToShow && dc.lookDim == 0,
+              "style: defaults full, look to show off on both cards, hidden at 0%");
+        OsdPlacement p;
+        p.enabled = true;
+        p.compact = true;
+        p.lookToShow = true;
+        p.lookDim = 0;
+        ClockPlacement c;
+        c.enabled = true;
+        c.lookToShow = true;
+        c.lookDim = 20;
+        check(write_osd_placement(ini.c_str(), p) && read_osd_placement(ini.c_str()) == p &&
+                  write_clock_placement(ini.c_str(), c) && read_clock_placement(ini.c_str()) == c,
+              "style: both cards' settings written and read back, each its own");
+        wchar_t style[16] = {};
+        GetPrivateProfileStringW(L"osd", L"style", L"", style, 16, ini.c_str());
+        check(std::wstring(style) == L"compact" && GetPrivateProfileIntW(L"osd", L"look_to_show", -1, ini.c_str()) == 1 &&
+                  GetPrivateProfileIntW(L"osd", L"look_to_show_dim", -1, ini.c_str()) == 0 &&
+                  GetPrivateProfileIntW(L"clock", L"look_to_show", -1, ini.c_str()) == 1 &&
+                  GetPrivateProfileIntW(L"clock", L"look_to_show_dim", -1, ini.c_str()) == 20 &&
+                  GetPrivateProfileIntW(L"overlay", L"look_to_show", -1, ini.c_str()) == -1,
+              "style: the keys as documented ([osd] and [clock] look_to_show, look_to_show_dim; no [overlay])");
+        WritePrivateProfileStringW(L"osd", L"look_to_show_dim", L"95", ini.c_str());
+        WritePrivateProfileStringW(L"osd", L"style", L"Compact", ini.c_str());
+        const OsdPlacement q = read_osd_placement(ini.c_str());
+        check(q.lookDim == 60 && q.compact, "style: the dim clamped to 60%, the style's case ignored");
+        DeleteFileW(ini.c_str());
+        // The first test build's shared [overlay] keys: both cards start from them, their own keys win once written.
+        WritePrivateProfileStringW(L"overlay", L"look_to_show", L"1", ini.c_str());
+        WritePrivateProfileStringW(L"overlay", L"look_to_show_dim", L"30", ini.c_str());
+        const OsdPlacement mo = read_osd_placement(ini.c_str());
+        const ClockPlacement mc = read_clock_placement(ini.c_str());
+        check(mo.lookToShow && mo.lookDim == 30 && mc.lookToShow && mc.lookDim == 30,
+              "migration: [overlay] look_to_show and its dim carried to both cards");
+        WritePrivateProfileStringW(L"clock", L"look_to_show", L"0", ini.c_str());
+        check(!read_clock_placement(ini.c_str()).lookToShow && read_osd_placement(ini.c_str()).lookToShow,
+              "migration: a card's own key wins over [overlay]");
+        DeleteFileW(ini.c_str());
+    }
+    {  // The overlay hotkey (Ctrl+Alt+P): off, compact, full, off; its place and look to show kept
+        OsdPlacement p;
+        p.yaw = 5;
+        p.lookToShow = true;
+        const OsdPlacement a = osd_hotkey_step(p), b = osd_hotkey_step(a), c = osd_hotkey_step(b);
+        check(a.enabled && a.compact, "hotkey: off -> compact");
+        check(b.enabled && !b.compact, "hotkey: compact -> full");
+        check(!c.enabled && !c.compact, "hotkey: full -> off");
+        check(osd_hotkey_step(c) == a && c.yaw == 5 && c.lookToShow, "hotkey: and round again, the rest kept");
+        OsdPlacement full;
+        full.enabled = true;
+        check(!osd_hotkey_step(full).enabled, "hotkey: a full card on (as before this) goes off first");
     }
     std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
     return failures ? 1 : 0;

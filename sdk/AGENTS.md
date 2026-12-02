@@ -502,7 +502,7 @@ name (its full name shows on hover).
 
 - `{"core": "<id>"}` is one of Sim-QVFR's cards, exactly as on its own tabs (it still needs your `features`):
   `resolution`, `foveation`, `preview`, `gpu_regulator`, `color`, `game_lighting`, `view_helmet`, `rendering`, `fsr`,
-  `dlss`, `dlss_nr`, `foveated_dlss`, `frame_generation`, `headset_menu`, `overlay`, `clock`, `vision`, `placement`,
+  `dlss`, `dlss_nr`, `sim_qvfr_frame_generation`, `foveated_dlss`, `frame_generation`, `headset_menu`, `overlay`, `clock`, `vision`, `placement`,
   `hotkeys`. Sim-QVFR's own mods' `layout.json` (in their `mods\<id>\` folders) list them all: today's tabs.
 - `{"mod": "<id>"}` is a `section` of your `settings.json` with that `"id"`: a card titled with its label.
 - **What you can't change:** Overview, the top bar (Launch, the status, the crash badge), and the Game tab (launch

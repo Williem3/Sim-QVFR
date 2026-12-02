@@ -88,7 +88,7 @@ can't help when the CPU limits the frame rate, and it says so.
 | Keys | What it does |
 | --- | --- |
 | Ctrl+Alt+arrows | Open and use the headset menu |
-| Ctrl+Alt+P | Show or hide the performance overlay (frame rate, GPU and CPU load) |
+| Ctrl+Alt+P | The performance overlay (frame rate, GPU and CPU load): off, compact, full |
 | Ctrl+Alt+V | Open or close the helmet visor (when the helmet overlay is on) |
 
 ## Optional extras

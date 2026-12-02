@@ -20,7 +20,8 @@ cbuffer C : register(b0) {
     row_major float4x4 B;    // the world -> the frame before's clip (without its jitter)
     float4 objects;          // x: how many object slots (0: none)
     float4 band;             // a band of the view's rows (DlssPass::focusBandTop): x its top row, y the view's height
-                             // (0: no band), z the band's move since the frame before (rows, its vectors' y)
+                             // (0: no band), z the band's move since the frame before (rows, its vectors' y); w the
+                             // view's pixels per texel each way (0: 1; 2: frame generation's vectors alone at half size)
 };
 // DEPTH_MS: the depth multisample (its first sample read); MS: the object slots too. MS alone: the depth is our copy
 // (dlss_depth_copy_list, single-sample) while the scene and its slots are multisample.
@@ -58,9 +59,45 @@ struct Out {
     float2 motion : SV_Target1;
 };
 Out ps(float4 pos : SV_Position) {
+    // At half size (vectors only), the view pixel this texel stands for is the nearest surface of its 2x2 block, so a
+    // small or distant car keeps its own vector rather than the world's behind it (band.w 2: depth reversed, 1 near;
+    // -2: 0 near).
+    float texelSize = abs(band.w) > 0 ? abs(band.w) : 1;
+    if (texelSize > 1) {
+        int2 base = int2(floor(pos.xy)) * int(texelSize);
+        int2 last = int2(js.zw) - 1;
+        int2 best = base;
+        float bestD = band.w > 0 ? -1e30 : 1e30;
+        [unroll] for (int j = 0; j < 2; ++j) {
+            [unroll] for (int i = 0; i < 2; ++i) {
+                int2 q = min(base + int2(i, j), last) + int2(origin.xy);
+#ifdef DEPTH_MS
+                float dq = depthIn.Load(q, 0);
+#else
+                float dq = depthIn.Load(int3(q, 0));
+#endif
+                bool nearer = band.w > 0 ? dq > bestD : dq < bestD;
+                if (nearer) {
+                    bestD = dq;
+                    best = q - int2(origin.xy);
+                }
+            }
+        }
+        pos.xy = float2(best) + 0.5;
+    }
     int2 p = int2(pos.xy) + int2(origin.xy);
 #ifdef DEPTH_MS
     float d = depthIn.Load(p, 0);
+    // Vectors only (extra.w: 1 depth reversed, -1 0 near): the nearest of the pixel's samples, so a thin silhouette
+    // (a wiper, a mirror) is the object's wherever any sample covers it, not sample 0's alone.
+    if (extra.w != 0) {
+        uint dw, dh, ns;
+        depthIn.GetDimensions(dw, dh, ns);
+        for (uint si = 1; si < ns; ++si) {
+            float ds = depthIn.Load(p, si);
+            d = extra.w > 0 ? max(d, ds) : min(d, ds);
+        }
+    }
 #else
     float d = depthIn.Load(int3(p, 0));
 #endif
@@ -92,6 +129,42 @@ Out ps(float4 pos : SV_Position) {
     o.motion = (before.w > 1e-6 ? (before.xy / before.w - (ndc - js.xy)) * float2(0.5 * size.x, -0.5 * size.y) : float2(0, 0)) +
                float2(0, band.z);
     return o;
+}
+)";
+
+// Frame generation's vectors (DlssRun::framegenVectors): the view's vectors as made (the world's, the car's box, moving
+// objects, the optical flow's) less the head's own motion between the frames, which the runtime's reprojection of a
+// generated frame already makes: what moves in the head's frame (the car's travel past the world, other cars), in the
+// view's render pixels, towards the frame before (as the vectors). The cockpit comes out still. Its constants are the
+// vectors' (their first five, the same layout); extra.x 0 (no eye pose: no head view) leaves the vectors as they are.
+inline constexpr char kFramegenVectorsShader[] = R"(
+cbuffer C : register(b0) {
+    row_major float4x4 R;
+    row_major float4x4 R2;   // this frame's clip -> the frame before's, through the head's view (its motion alone)
+    float4 js;               // this frame's clip shift x, y; the view's width, height
+    float4 origin;
+    float4 extra;            // x: 1 with the head's view (the eye's pose)
+    row_major float4x4 T;
+    float4 head, boxMin, boxMax;
+    row_major float4x4 Inv;
+    row_major float4x4 B;
+    float4 objects;
+    float4 band;             // w: the view's pixels per texel (0: 1; negative: depth 0 near)
+};
+Texture2D<float2> vectorsIn : register(t0);
+Texture2D<float> depthIn : register(t1);
+float2 ps(float4 pos : SV_Position) : SV_Target0 {
+    int2 p = int2(pos.xy);
+    float2 v = vectorsIn.Load(int3(p, 0));
+    if (extra.x <= 0)
+        return v;
+    float d = depthIn.Load(int3(p, 0));
+    float texelSize = abs(band.w) > 0 ? abs(band.w) : 1;
+    float2 at = floor(pos.xy) * texelSize + 0.5 * texelSize;  // the block's middle (its vector the block's nearest's)
+    float2 ndc = float2(at.x / js.z * 2 - 1, 1 - at.y / js.w * 2);
+    float4 before = mul(float4(ndc, d, 1), R2);
+    float2 head = before.w > 1e-6 ? (before.xy / before.w - (ndc - js.xy)) * float2(0.5 * js.z, -0.5 * js.w) : float2(0, 0);
+    return v - head;
 }
 )";
 

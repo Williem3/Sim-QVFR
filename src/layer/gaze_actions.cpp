@@ -52,6 +52,7 @@ XrResult XRAPI_CALL layerCreateReferenceSpace(XrSession session, const XrReferen
 }
 
 XrResult XRAPI_CALL layerDestroySpace(XrSpace space) {
+    framegen_space_destroyed(space);  // a kept frame in that space isn't shown again (the runtime: an invalid handle)
     {
         std::lock_guard guard(headSpaces.mutex);
         std::erase(headSpaces.view, space);

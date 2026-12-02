@@ -39,6 +39,9 @@ void fixation_gbuffer_begin(ID3D11DepthStencilView* dsv);
 // The depth target without a shader binding is copied whole into one of ours first, every 4th left pass.
 void fixation_gbuffer_end(ID3D11DeviceContext* context, const float (&centre)[2], float fx, float fy, unsigned eyeW,
                           unsigned eyeH);
+// Where to read instead of `centre`: the left eye's gaze tangents with no convergence (GameAdapter::
+// qvfr_set_fixation_aim), so the read doesn't move with the distance it finds; `valid` false: `centre`. Any thread.
+void fixation_set_aim(const float (&tan)[2], bool valid);
 // The frame's start on the render thread: finished reads taken.
 void fixation_frame_end();
 // The smoothed fixation distance in metres; 0 before the first read (or off). Any thread.
