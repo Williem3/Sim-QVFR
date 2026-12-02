@@ -237,7 +237,7 @@ set(SIM_QVFR_RF2_SOURCES src/games/rf2/adapter.cpp src/games/rf2/mod_entry.cpp)
 # context hooks and NVIDIA's multi-view shaders stay the core's (through the host table in the mod).
 set(SIM_QVFR_ACC_SOURCES
   src/games/acc/adapter.cpp src/games/acc/api_focus.cpp src/games/acc/focus_dlaa.cpp src/games/acc/periphery_dlaa.cpp
-  src/games/acc/mod_entry.cpp)
+  src/games/acc/mod_entry.cpp src/games/acc/settings_trace.cpp)
 
 # Every source the layer shares with its tests except the layer itself (sim_qvfr_layer below), compiled once.
 # A test links this and takes only the objects it references.
@@ -1318,6 +1318,25 @@ target_compile_definitions(acc_api_focus_test PRIVATE UNICODE _UNICODE WIN32_LEA
 target_compile_options(acc_api_focus_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(acc_api_focus_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
 
+# ACC's settings resilience trace ([experiment] acc_settings_trace; games/acc/settings_trace.h, pass_classify.h): the
+# settings files' graphics keys and their diffs, the ledger, near misses (tests/acc_settings_trace_test.cpp); recorded
+# frames replayed through the recognisers (tests/acc_settings_replay_test.cpp, tests/fixtures/acc-passes); the WARP
+# frame's variants for lowered settings, each in a process of its own (tests/acc_settings_variants_test.cpp).
+sim_qvfr_test(acc_settings_trace_test tests/acc_settings_trace_test.cpp)
+target_include_directories(acc_settings_trace_test PRIVATE src)
+target_compile_definitions(acc_settings_trace_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_settings_trace_test PRIVATE /W4 /permissive- /utf-8)
+sim_qvfr_test(acc_settings_replay_test tests/acc_settings_replay_test.cpp)
+target_include_directories(acc_settings_replay_test PRIVATE src)
+target_compile_definitions(acc_settings_replay_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
+  SIM_QVFR_ACC_PASS_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/acc-passes")
+target_compile_options(acc_settings_replay_test PRIVATE /W4 /permissive- /utf-8)
+sim_qvfr_test(acc_settings_variants_test tests/acc_settings_variants_test.cpp)
+target_include_directories(acc_settings_variants_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(acc_settings_variants_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_settings_variants_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(acc_settings_variants_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
+
 # The one test program: every test and check above (sim_qvfr_test), run by name (tests/tests_main.cpp.in).
 get_property(_tests GLOBAL PROPERTY SIM_QVFR_TESTS)
 set(SIM_QVFR_TEST_DECLARATIONS "")
@@ -1415,5 +1434,7 @@ endforeach()
 #   slot; the call takes only a mutex, but a descheduled game thread misses that budget.
 # Both passed every time alone. Run serially, they keep their tolerances and still prove the same things.
 set_tests_properties(load_test turbo_test PROPERTIES RUN_SERIAL TRUE)
+# ACC's settings variants run ten WARP frames' worth of processes one after another (about a minute alone).
+set_tests_properties(acc_settings_variants_test PROPERTIES TIMEOUT 900)
 add_test(NAME test_scratch COMMAND ${CMAKE_COMMAND} -E make_directory ${_scratch_folders})
 set_tests_properties(test_scratch PROPERTIES FIXTURES_SETUP test_scratch)

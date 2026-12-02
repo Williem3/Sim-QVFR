@@ -1,0 +1,724 @@
+// The settings resilience trace's side in api_focus.cpp (api_focus_trace.h), included at the end of api_focus.cpp inside
+// namespace acc: it reads that file's state (the eyes, the twins, the frame's counters) and writes nothing of it but the
+// two extra gate frames of a capture (extraGates).
+namespace focus_trace {
+
+bool on = false;
+
+namespace {
+
+namespace st = settings_trace;
+namespace pcl = pass_classify;
+
+bool wantedOn = false;
+st::Files files;
+bool filesForTest = false;
+st::Watch watch;
+st::Ledger ledger;
+st::Skips skips;
+st::NearMisses nearMisses;
+st::Captures captures;
+ApiFocusTotals lastTotals{};
+uint64_t lastDlssSeq = 0;
+// This frame's facts the counters elsewhere don't hold.
+struct FrameFacts {
+    int baseTargets = -1;  // -1: no base pass draw seen
+    std::string baseFormats;
+    int sceneFormat = -1, velocityFormat = -1, finalFormat = -1;
+    uint64_t otherDepth = 0, eyeSkipped = 0;
+    int sceneEnd = 0;
+    bool dlaaColour = false, dlaaDepth = false, dlaaVelocity = false;
+    unsigned tallest = 0;
+} ff;
+// The draw or dispatch being observed.
+ID3D11DeviceContext* passContext = nullptr;
+bool passCompute = false;
+unsigned passCount = 0, passInstances = 0, passZ = 0;
+// A capture frame's pass record.
+constexpr unsigned kMaxRecordPasses = 20000;
+uint64_t recordingFrame = ~0ull;
+bool recordStarted = false;
+std::string recordText;
+unsigned recordPasses = 0;
+pcl::PassDesc pending;
+bool havePending = false;
+std::wstring lastRecordPath;
+bool markerDown = false;
+// A pass's near misses wait for its role: one another recogniser claimed is not an unclaimed pass (the AO pass is the
+// tracing pass's near miss by its format). Some are logged at once whatever the role: the velocity pass's (its miss
+// makes it translucency), the eye View's, the HZB's, the tone pass's rules.
+struct HeldMiss {
+    std::string recogniser, test, wanted, got, pass;
+};
+std::vector<HeldMiss> heldMisses;
+std::string passRole;
+bool generic_role(const std::string& r) { return r.empty() || r == "eye" || r == "eye-dispatch" || r == "none"; }
+bool held_recogniser(const char* r) {
+    return std::strcmp(r, "mask") == 0 || std::strcmp(r, "traces") == 0 || std::strcmp(r, "ambient") == 0 ||
+           std::strcmp(r, "toneLike") == 0 || std::strcmp(r, "screenLight") == 0;
+}
+
+std::string fmt_name(int f) { return f < 0 ? std::string("none") : pcl::format_name(f); }
+std::string narrow(const std::wstring& w) {
+    std::string s;
+    for (const wchar_t c : w)
+        s += c < 128 ? static_cast<char>(c) : '?';
+    return s;
+}
+
+uint32_t res_flags(ID3D11Resource* r) {
+    uint32_t f = 0;
+    if (!r)
+        return 0;
+    if (eyeDepth && r == eyeDepth.Get())
+        f |= pcl::kEyeDepth;
+    if (mipTwinEye.count(r))
+        f |= pcl::kHzb;
+    if (maskTexturesFrame == fs.frame && maskTextures.count(r))
+        f |= pcl::kShadowMask;
+    if (periphery_dlaa_is_output(r))
+        f |= pcl::kDlssOutput;
+    if (frameColourTwin)
+        if (const auto it = twinTextures.find(r); it != twinTextures.end() && it->second.texture.Get() == frameColourTwin.Get())
+            f |= pcl::kSceneColour;
+    return f;
+}
+
+void describe_view(ID3D11View* v, pcl::Tex& t) {
+    t = pcl::Tex{};
+    if (!v)
+        return;
+    ComPtr<ID3D11Resource> r;
+    v->GetResource(&r);
+    if (!r)
+        return;
+    t.present = true;
+    D3D11_RESOURCE_DIMENSION dim{};
+    r->GetType(&dim);
+    if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+        D3D11_TEXTURE2D_DESC d{};
+        static_cast<ID3D11Texture2D*>(r.Get())->GetDesc(&d);
+        t.dim = 2;
+        t.w = d.Width;
+        t.h = d.Height;
+        t.format = d.Format;
+        t.mips = d.MipLevels;
+    } else if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE3D) {
+        D3D11_TEXTURE3D_DESC d{};
+        static_cast<ID3D11Texture3D*>(r.Get())->GetDesc(&d);
+        t.dim = 3;
+        t.w = d.Width;
+        t.h = d.Height;
+        t.d = d.Depth;
+        t.format = d.Format;
+        t.mips = d.MipLevels;
+    } else if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
+        D3D11_BUFFER_DESC d{};
+        static_cast<ID3D11Buffer*>(r.Get())->GetDesc(&d);
+        t.dim = 1;
+        t.w = d.ByteWidth;
+        t.h = 1;
+    }
+    t.viewFormat = t.format;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    ComPtr<ID3D11UnorderedAccessView> uav;
+    ComPtr<ID3D11DepthStencilView> dsv;
+    if (SUCCEEDED(v->QueryInterface(IID_PPV_ARGS(&srv)))) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC vd{};
+        srv->GetDesc(&vd);
+        t.viewFormat = vd.Format;
+    } else if (SUCCEEDED(v->QueryInterface(IID_PPV_ARGS(&rtv)))) {
+        D3D11_RENDER_TARGET_VIEW_DESC vd{};
+        rtv->GetDesc(&vd);
+        t.viewFormat = vd.Format;
+    } else if (SUCCEEDED(v->QueryInterface(IID_PPV_ARGS(&uav)))) {
+        D3D11_UNORDERED_ACCESS_VIEW_DESC vd{};
+        uav->GetDesc(&vd);
+        t.viewFormat = vd.Format;
+    } else if (SUCCEEDED(v->QueryInterface(IID_PPV_ARGS(&dsv)))) {
+        D3D11_DEPTH_STENCIL_VIEW_DESC vd{};
+        dsv->GetDesc(&vd);
+        t.viewFormat = vd.Format;
+    }
+    t.flags = res_flags(r.Get());
+}
+
+uint32_t cb_flags_of(ID3D11Buffer* b) {
+    const auto s = b ? shadows.find(b) : shadows.end();
+    if (s == shadows.end())
+        return 0;
+    if (looks_like_view(s->second.floats))
+        return pcl::kCbView;
+    const double values[5] = {eyes[0].eyeSize[0], eyes[0].eyeSize[1], eyes[1].eyeRectMin[0], eyeBuffer[0], eyeBuffer[1]};
+    const uint32_t bits[5] = {pcl::kCbEyeW, pcl::kCbEyeH, pcl::kCbEyeX1, pcl::kCbBufW, pcl::kCbBufH};
+    uint32_t f = 0;
+    const size_t n = std::min<size_t>(s->second.floats.size(), 1024);
+    for (size_t i = 0; i < n; ++i) {
+        const float x = s->second.floats[i];
+        if (x == 0)
+            continue;
+        for (int k = 0; k < 5; ++k)
+            if (values[k] > 0.5 && std::fabs(x - values[k]) <= 1e-4 * values[k])
+                f |= bits[k];
+    }
+    return f;
+}
+
+void fill_desc(ID3D11DeviceContext* c, bool compute, unsigned count, unsigned instances, unsigned z, int entry,
+               pcl::PassDesc& p) {
+    p = pcl::PassDesc{};
+    p.kind = compute                                                  ? pcl::Kind::kCS
+             : entry == static_cast<int>(hooks::kDrawIndexed)          ? pcl::Kind::kDI
+             : entry == static_cast<int>(hooks::kDraw)                 ? pcl::Kind::kD
+             : entry == static_cast<int>(hooks::kDrawIndexedInstanced) ? pcl::Kind::kDII
+                                                                       : pcl::Kind::kDIinst;
+    p.count = count;
+    p.instances = instances;
+    p.z = z;
+    p.accDlssNow = acc_dlss_now();
+    ID3D11Buffer* cbs[kSlots] = {};
+    if (compute) {
+        ID3D11UnorderedAccessView* uavs[pcl::kRecordUavs] = {};
+        c->CSGetUnorderedAccessViews(0, pcl::kRecordUavs, uavs);
+        for (int i = 0; i < pcl::kRecordUavs; ++i)
+            describe_view(uavs[i], p.uav[i]);
+        release_all(reinterpret_cast<ID3D11View* const*>(uavs), pcl::kRecordUavs);
+        ID3D11ShaderResourceView* srvs[pcl::kRecordSrvs] = {};
+        c->CSGetShaderResources(0, pcl::kRecordSrvs, srvs);
+        for (int i = 0; i < pcl::kRecordSrvs; ++i)
+            describe_view(srvs[i], p.srv[i]);
+        release_all(reinterpret_cast<ID3D11View* const*>(srvs), pcl::kRecordSrvs);
+        c->CSGetConstantBuffers(0, kSlots, cbs);
+        for (int i = 0; i < kSlots; ++i)
+            if (cbs[i]) {
+                p.csCb[i] = {buffer_bytes(cbs[i]), cb_flags_of(cbs[i])};
+                cbs[i]->Release();
+            }
+        return;
+    }
+    D3D11_VIEWPORT vp{};
+    UINT n = 1;
+    c->RSGetViewports(&n, &vp);
+    if (n) {
+        p.vp[0] = vp.TopLeftX;
+        p.vp[1] = vp.TopLeftY;
+        p.vp[2] = vp.Width;
+        p.vp[3] = vp.Height;
+        p.eye = eye_of_viewport_level(vp, p.level);
+    }
+    ID3D11RenderTargetView* rtvs[pcl::kRecordRts] = {};
+    ID3D11DepthStencilView* dsv = nullptr;
+    c->OMGetRenderTargets(pcl::kRecordRts, rtvs, &dsv);
+    for (int i = 0; i < pcl::kRecordRts; ++i)
+        describe_view(rtvs[i], p.rt[i]);
+    describe_view(dsv, p.dsv);
+    release_all(reinterpret_cast<ID3D11View* const*>(rtvs), pcl::kRecordRts);
+    if (dsv)
+        dsv->Release();
+    ID3D11ShaderResourceView* srvs[pcl::kRecordSrvs] = {};
+    c->PSGetShaderResources(0, pcl::kRecordSrvs, srvs);
+    for (int i = 0; i < pcl::kRecordSrvs; ++i)
+        describe_view(srvs[i], p.srv[i]);
+    release_all(reinterpret_cast<ID3D11View* const*>(srvs), pcl::kRecordSrvs);
+    for (int stage = 0; stage < 2; ++stage) {
+        if (stage == 0)
+            c->VSGetConstantBuffers(0, kSlots, cbs);
+        else
+            c->PSGetConstantBuffers(0, kSlots, cbs);
+        for (int i = 0; i < kSlots; ++i)
+            if (cbs[i]) {
+                (stage == 0 ? p.vsCb : p.psCb)[i] = {buffer_bytes(cbs[i]), cb_flags_of(cbs[i])};
+                cbs[i]->Release();
+                cbs[i] = nullptr;
+            }
+    }
+    ID3D11DepthStencilState* dss = nullptr;
+    UINT ref = 0;
+    c->OMGetDepthStencilState(&dss, &ref);
+    if (dss) {
+        D3D11_DEPTH_STENCIL_DESC d{};
+        dss->GetDesc(&d);
+        p.depthEnable = d.DepthEnable != 0;
+        p.depthWrite = d.DepthWriteMask != D3D11_DEPTH_WRITE_MASK_ZERO;
+        p.depthFunc = static_cast<int>(d.DepthFunc);
+        dss->Release();
+    }
+    ID3D11BlendState* bs = nullptr;
+    FLOAT factor[4];
+    UINT mask = 0;
+    c->OMGetBlendState(&bs, factor, &mask);
+    if (bs) {
+        D3D11_BLEND_DESC d{};
+        bs->GetDesc(&d);
+        p.blend = d.RenderTarget[0].BlendEnable != 0;
+        bs->Release();
+    }
+}
+
+void flush_pending() {
+    if (!havePending)
+        return;
+    havePending = false;
+    if (pending.kind == pcl::Kind::kCS && (pending.role == "eye-dispatch" || pending.role.empty()))
+        for (const pcl::Tex& u : pending.uav)
+            if (u.present && u.dim == 3)
+                pending.role = "fog";
+    recordText += pcl::pass_line(pending) + "\n";
+}
+
+// The bound state of the pass being observed, as a near miss shows it.
+std::string describe_bound() {
+    ID3D11DeviceContext* c = passContext;
+    if (!c)
+        return "no pass";
+    std::string s;
+    char t[160];
+    if (passCompute)
+        std::snprintf(t, sizeof(t), "%u x %u x %u groups", passCount, passInstances, passZ);
+    else
+        std::snprintf(t, sizeof(t), "%u x %u", passCount, passInstances);
+    s += t;
+    const auto tex = [&](ID3D11View* v, const char* lead) {
+        pcl::Tex x;
+        describe_view(v, x);
+        if (!x.present)
+            return;
+        if (x.dim == 3)
+            std::snprintf(t, sizeof(t), "%s%ux%ux%u %s 3D", lead, x.w, x.h, x.d, pcl::format_name(x.viewFormat).c_str());
+        else if (x.dim == 1)
+            std::snprintf(t, sizeof(t), "%sbuffer %u", lead, x.w);
+        else
+            std::snprintf(t, sizeof(t), "%s%ux%u %s 2D%s%s", lead, x.w, x.h, pcl::format_name(x.viewFormat).c_str(),
+                          x.flags ? " " : "", pcl::tex_flags(x.flags).c_str());
+        s += t;
+    };
+    if (passCompute) {
+        ID3D11UnorderedAccessView* uavs[8] = {};
+        c->CSGetUnorderedAccessViews(0, 8, uavs);
+        s += ", UAVs [";
+        bool first = true;
+        for (int i = 0; i < 8; ++i)
+            if (uavs[i]) {
+                tex(uavs[i], first ? "" : ", ");
+                first = false;
+            }
+        s += "]";
+        release_all(reinterpret_cast<ID3D11View* const*>(uavs), 8);
+        s += ", depth no";
+    } else {
+        ID3D11RenderTargetView* rtvs[8] = {};
+        ID3D11DepthStencilView* dsv = nullptr;
+        c->OMGetRenderTargets(8, rtvs, &dsv);
+        s += ", targets [";
+        bool first = true;
+        for (int i = 0; i < 8; ++i)
+            if (rtvs[i]) {
+                tex(rtvs[i], first ? "" : ", ");
+                first = false;
+            }
+        s += "]";
+        s += dsv ? ", depth yes" : ", depth no";
+        release_all(reinterpret_cast<ID3D11View* const*>(rtvs), 8);
+        if (dsv)
+            dsv->Release();
+        D3D11_VIEWPORT vp{};
+        UINT n = 1;
+        c->RSGetViewports(&n, &vp);
+        if (n) {
+            std::snprintf(t, sizeof(t), ", viewport %g,%g %gx%g", vp.TopLeftX, vp.TopLeftY, vp.Width, vp.Height);
+            s += t;
+        }
+    }
+    ID3D11ShaderResourceView* srvs[16] = {};
+    if (passCompute)
+        c->CSGetShaderResources(0, 16, srvs);
+    else
+        c->PSGetShaderResources(0, 16, srvs);
+    s += ", inputs [";
+    bool first = true;
+    for (int i = 0; i < 16; ++i)
+        if (srvs[i]) {
+            std::snprintf(t, sizeof(t), "%st%d ", first ? "" : ", ", i);
+            tex(srvs[i], t);
+            first = false;
+        }
+    s += "]";
+    release_all(reinterpret_cast<ID3D11View* const*>(srvs), 16);
+    return s;
+}
+
+void log_near_miss(const char* recogniser, const pcl::Verdict& v, const std::string& pass) {
+    if (!nearMisses.wanted(ledger.epoch(), recogniser, v.refusal.test, v.refusal.got))
+        return;
+    st::log(st::near_miss_line(recogniser, v.refusal.test, v.refusal.wanted, v.refusal.got,
+                               pass + " (frame " + std::to_string(fs.frame) + ")"));
+}
+
+std::vector<st::Field> ledger_fields(bool seen) {
+    std::vector<st::Field> v;
+    const ApiFocusTotals& t = totals;
+    const auto d = [](unsigned long long now, unsigned long long before) { return now >= before ? now - before : now; };
+    char b[160];
+    std::snprintf(b, sizeof(b), "%d,%d", eyes[0].valid ? 1 : 0, eyes[1].valid ? 1 : 0);
+    v.push_back(st::exact_field("views", b));
+    std::snprintf(b, sizeof(b), "%gx%g", eyeBuffer[0], eyeBuffer[1]);
+    v.push_back(st::exact_field("eyeBuffer", b));
+    std::snprintf(b, sizeof(b), "%g,%g,%gx%g/%g,%g,%gx%g", eyes[0].eyeRectMin[0], eyes[0].eyeRectMin[1], eyes[0].eyeSize[0],
+                  eyes[0].eyeSize[1], eyes[1].eyeRectMin[0], eyes[1].eyeRectMin[1], eyes[1].eyeSize[0], eyes[1].eyeSize[1]);
+    v.push_back(st::exact_field("eyeRects", b));
+    std::snprintf(b, sizeof(b), "%g", eyes[0].valid && eyes[1].valid ? eyes[1].eyeRectMin[0] - eyes[0].eyeSize[0] : -1.0f);
+    v.push_back(st::exact_field("gap", b));
+    v.push_back(st::count_field("prepass", seen ? fs.prepass : 0));
+    v.push_back(st::count_field("base", seen ? fs.base : 0));
+    v.push_back(st::exact_field("baseTargets", ff.baseTargets < 0 ? "none" : std::to_string(ff.baseTargets) + ":" + ff.baseFormats));
+    v.push_back(st::exact_field("sceneColour", fmt_name(ff.sceneFormat)));
+    v.push_back(st::count_field("velocity", seen ? fs.velocity : 0));
+    v.push_back(st::exact_field("velocityFormat", fmt_name(ff.velocityFormat)));
+    v.push_back(st::count_field("translucent", seen ? fs.translucent : 0));
+    std::snprintf(b, sizeof(b), "%zu@%ux%u", mipTwinEye.size(), hzbSize[0], hzbSize[1]);
+    v.push_back(st::exact_field("hzbs", b));
+    v.push_back(st::count_field("hzbBuilds", seen ? fs.hzbDispatches : 0));
+    v.push_back(st::count_field("mask", d(t.maskDraws, lastTotals.maskDraws)));
+    v.push_back(st::count_field("sunLight", d(t.screenLights, lastTotals.screenLights)));
+    v.push_back(st::count_field("aoResamples", d(t.aoResamples, lastTotals.aoResamples)));
+    v.push_back(st::count_field("traceDraws", d(t.traceDraws, lastTotals.traceDraws)));
+    v.push_back(st::count_field("traceHybrids", d(t.traceHybrids, lastTotals.traceHybrids)));
+    v.push_back(st::count_field("fogVolumes", fogVolumes.size()));
+    v.push_back(st::count_field("eyeDraws", seen ? fs.eyeDraws : 0));
+    v.push_back(st::count_field("eyeDispatches", seen ? fs.eyeDispatches : 0));
+    v.push_back(st::count_field("skipNoView", d(t.skippedNoView, lastTotals.skippedNoView)));
+    v.push_back(st::count_field("skipNoTwin", d(t.skippedNoTwin, lastTotals.skippedNoTwin)));
+    v.push_back(st::count_field("skipOtherDepth", ff.otherDepth));
+    v.push_back(st::count_field("skipEye", ff.eyeSkipped));
+    const uint64_t seq = periphery_dlaa_sequence();
+    v.push_back(st::count_field("accDlssEvals", seq >= lastDlssSeq ? seq - lastDlssSeq : 0));
+    v.push_back(st::exact_field("sceneEnd", ff.sceneEnd == pcl::kSceneEndDlss     ? "dlss"
+                                            : ff.sceneEnd == pcl::kSceneEndTaller ? "taller"
+                                                                                  : "none"));
+    v.push_back(st::exact_field("dlaaRan", pcl::yesno(d(t.dlaaRuns, lastTotals.dlaaRuns) > 0)));
+    v.push_back(st::exact_field("dlaaColour", pcl::yesno(ff.dlaaColour)));
+    v.push_back(st::exact_field("dlaaDepth", pcl::yesno(ff.dlaaDepth)));
+    v.push_back(st::exact_field("dlaaVelocity", pcl::yesno(ff.dlaaVelocity)));
+    std::snprintf(b, sizeof(b), "%d,%d", seen && toneMade[0] == fs.frame ? 1 : 0, seen && toneMade[1] == fs.frame ? 1 : 0);
+    v.push_back(st::exact_field("tone", b));  // each eye's focus final image made this frame (composed)
+    std::snprintf(b, sizeof(b), "%d,%d", seen && fs.toneDone[0] ? 1 : 0, seen && fs.toneDone[1] ? 1 : 0);
+    v.push_back(st::exact_field("toneOutputPass", b));  // each eye's output-size tone pass found (after ACC's DLSS)
+    v.push_back(st::exact_field("eyeScreen", pcl::yesno(d(t.toneEyeScreens, lastTotals.toneEyeScreens) > 0)));
+    v.push_back(st::exact_field("finalFormat", fmt_name(ff.finalFormat)));
+    v.push_back(st::exact_field("record", pcl::yesno(seen && haveRecord && recordFrame == fs.frame)));
+    v.push_back(st::exact_field("atlas", pcl::yesno(seen && atlasTaken == fs.frame)));
+    v.push_back(st::exact_field("mvr", std::to_string(multiViewWay.load(std::memory_order_relaxed))));
+    std::snprintf(b, sizeof(b), "%dx%d", cutW, cutH);
+    v.push_back(st::exact_field("cut", b));
+    std::snprintf(b, sizeof(b), "%g", roomScale);
+    v.push_back(st::exact_field("room", b));
+    std::snprintf(b, sizeof(b), "%dx%d", focusW, focusH);
+    v.push_back(st::exact_field("focus", b));
+    std::snprintf(b, sizeof(b), "%dx%d", outW, outH);
+    v.push_back(st::exact_field("out", b));
+    return v;
+}
+
+void finish_record(uint64_t f, const std::vector<st::Field>& fields) {
+    flush_pending();
+    char b[96];
+    std::vector<std::pair<std::string, std::string>> context;
+    std::snprintf(b, sizeof(b), "%gx%g", eyeBuffer[0], eyeBuffer[1]);
+    context.emplace_back("eyeBuffer", b);
+    for (int e = 0; e < 2; ++e) {
+        std::snprintf(b, sizeof(b), "%g,%g,%gx%g", eyes[e].eyeRectMin[0], eyes[e].eyeRectMin[1], eyes[e].eyeSize[0],
+                      eyes[e].eyeSize[1]);
+        context.emplace_back(e ? "eye1" : "eye0", b);
+    }
+    context.emplace_back("composed", config.composed ? "1" : "0");
+    context.emplace_back("accDlssRunning", accDlssRunning ? "1" : "0");
+    context.emplace_back("traceNoTall", traceNoTall ? "1" : "0");
+    context.emplace_back("maskEyeLayout", config.maskEyeLayout ? "1" : "0");
+    context.emplace_back("traceInEye", config.traceInEye ? "1" : "0");
+    context.emplace_back("aoUpscale", config.aoUpscale ? "1" : "0");
+    context.emplace_back("lightEyeLayout", config.lightEyeLayout ? "1" : "0");
+    context.emplace_back("base", config.base ? "1" : "0");
+    context.emplace_back("after", config.after ? "1" : "0");
+    const std::string text = st::record_header(f, watch.current(), fields, context) + recordText;
+    const std::wstring path = captures_path(L"acc-passes-" + std::to_wstring(f) + L".txt");
+    bool written = false;
+    if (FILE* out = open_write(path.c_str(), L"wb")) {
+        written = std::fwrite(text.data(), 1, text.size(), out) == text.size();
+        std::fclose(out);
+    }
+    lastRecordPath = path;
+    char line[160];
+    std::snprintf(line, sizeof(line), "acc pipeline: capture frame %llu: %u passes recorded%s",
+                  static_cast<unsigned long long>(f), recordPasses, written ? "" : " (the file could not be written)");
+    st::log(std::string(line) + (written ? " in " + narrow(path) : std::string()));
+    recordText.clear();
+    recordStarted = false;
+    recordingFrame = ~0ull;
+}
+
+void arm_capture(uint64_t at) {
+    captures.arm(at);
+}
+
+// The pass's held near misses: logged if no recogniser claimed it.
+void release_held() {
+    if (generic_role(passRole))
+        for (const HeldMiss& m : heldMisses)
+            if (nearMisses.wanted(ledger.epoch(), m.recogniser, m.test, m.got))
+                st::log(st::near_miss_line(m.recogniser, m.test, m.wanted, m.got, m.pass));
+    heldMisses.clear();
+    passRole.clear();
+}
+
+}  // namespace
+
+void configure(const wchar_t* ini) {
+    wantedOn = ini && GetPrivateProfileIntW(L"experiment", L"acc_settings_trace", 0, ini) != 0;
+}
+
+void start() {
+    on = on || wantedOn;
+    if (!on)
+        return;
+    watch = st::Watch{};
+    ledger = st::Ledger{};
+    skips = st::Skips{};
+    nearMisses = st::NearMisses{};
+    captures = st::Captures{};
+    lastTotals = totals;
+    lastDlssSeq = periphery_dlaa_sequence();
+    ff = FrameFacts{};
+    st::log("acc pipeline: the settings trace is on (acc_settings_trace): a ledger line when the chain changes, near misses "
+            "of the recognisers, captures 60 frames after each change and at Ctrl+Alt+K");
+    watch.start(filesForTest ? files : st::default_files());
+}
+
+void stop() {
+    on = false;
+    wantedOn = false;
+    havePending = false;
+    recordText.clear();
+    recordingFrame = ~0ull;
+}
+
+void pass_begin(ID3D11DeviceContext* c, bool compute, unsigned count, unsigned instances, unsigned z, int entry) {
+    if (!on)
+        return;
+    release_held();
+    passContext = c;
+    passCompute = compute;
+    passCount = count;
+    passInstances = instances;
+    passZ = z;
+    const uint64_t f = fs.frame;
+    if (!captures.due(f))
+        return;
+    if (recordingFrame != f) {
+        recordingFrame = f;
+        recordStarted = false;
+        recordText.clear();
+        recordPasses = 0;
+        havePending = false;
+    }
+    if (!recordStarted) {
+        const bool pair = !compute && instances >= 2 && instances % 2 == 0 &&
+                          (entry == static_cast<int>(hooks::kDrawIndexedInstanced) || entry == static_cast<int>(hooks::kDrawInstanced));
+        if (!pair)
+            return;
+        recordStarted = true;
+    }
+    flush_pending();
+    if (recordPasses >= kMaxRecordPasses)
+        return;
+    fill_desc(c, compute, count, instances, z, entry, pending);
+    pending.index = recordPasses++;
+    havePending = true;
+}
+
+void role(const char* r) {
+    if (!on || !r || !*r)
+        return;
+    if (passRole.empty())
+        passRole = r;
+    if (havePending && pending.role.empty())
+        pending.role = r;
+}
+
+void near_miss(const char* recogniser, const pcl::Verdict& v) {
+    if (!on || !v.near_miss())
+        return;
+    if (held_recogniser(recogniser)) {  // until the pass's role is known
+        if (nearMisses.allowed(ledger.epoch(), recogniser, v.refusal.test, v.refusal.got))
+            heldMisses.push_back({recogniser, v.refusal.test, v.refusal.wanted, v.refusal.got,
+                                  describe_bound() + " (frame " + std::to_string(fs.frame) + ")"});
+        return;
+    }
+    if (!nearMisses.wanted(ledger.epoch(), recogniser, v.refusal.test, v.refusal.got))
+        return;
+    st::log(st::near_miss_line(recogniser, v.refusal.test, v.refusal.wanted, v.refusal.got,
+                               describe_bound() + " (frame " + std::to_string(fs.frame) + ")"));
+}
+
+void hzb_seen(ID3D11ShaderResourceView* const* srvs, int nSrvs, ID3D11UnorderedAccessView* const* uavs, int nUavs, int eye) {
+    if (!on || eye >= 0)
+        return;
+    pcl::HzbFacts hf;
+    for (int i = 0; i < nUavs; ++i)
+        if (uavs[i]) {
+            hf.anyUav = true;
+            pcl::Tex x;
+            describe_view(uavs[i], x);
+            const bool eyeSize = x.dim == 2 && *size_class(x.w, x.h) != 0;
+            if (!pcl::hzb_uav_shape(x.dim == 2, eyeSize, x.mips) && hf.uavShape) {
+                hf.uavShape = false;
+                char t[96];
+                std::snprintf(t, sizeof(t), "%ux%u%s %s, %u mips", x.w, x.h, x.dim == 3 ? "x3D" : "",
+                              pcl::format_name(x.format).c_str(), x.mips);
+                hf.badUav = t;
+                if (eyeSize)
+                    hf.badUav += " (eye size)";
+            }
+        }
+    for (int i = 0; i < nSrvs; ++i)
+        if (srvs[i]) {
+            ComPtr<ID3D11Resource> r;
+            srvs[i]->GetResource(&r);
+            if (!r)
+                continue;
+            if (mipTwinEye.count(r.Get()))
+                hf.readsKnownHzb = true;
+            else if (eyeDepth && r.Get() == eyeDepth.Get())
+                hf.readsEyeDepth = true;
+        }
+    hf.eyeDecided = false;  // (hzb_eye answered no eye)
+    near_miss("hzb_eye", pcl::hzb_build(hf, true));
+}
+
+void skip(Skip s) {
+    if (!on)
+        return;
+    ++(s == kSkipOtherDepth ? ff.otherDepth : ff.eyeSkipped);
+}
+
+void base_targets(ID3D11RenderTargetView* const* rtvs, int n) {
+    if (!on || ff.baseTargets >= 0)
+        return;
+    ff.baseTargets = 0;
+    for (int i = 0; i < n; ++i)
+        if (rtvs[i]) {
+            D3D11_RENDER_TARGET_VIEW_DESC d{};
+            rtvs[i]->GetDesc(&d);
+            ff.baseFormats += (ff.baseTargets++ ? "," : "") + pcl::format_name(d.Format);
+            if (i == 0)
+                ff.sceneFormat = d.Format;
+        }
+}
+
+void velocity_target(ID3D11RenderTargetView* rtv) {
+    if (!on || ff.velocityFormat >= 0 || !rtv)
+        return;
+    D3D11_RENDER_TARGET_VIEW_DESC d{};
+    rtv->GetDesc(&d);
+    ff.velocityFormat = d.Format;
+}
+
+void final_format(int format) {
+    if (on)
+        ff.finalFormat = format;
+}
+
+void scene_end(int rule) {
+    if (!on)
+        return;
+    ff.sceneEnd = rule;
+    ff.dlaaColour = frameColourTwin != nullptr;
+    ff.dlaaDepth = twinDepth != nullptr;
+    ff.dlaaVelocity = frameVelocityTwin != nullptr;
+}
+
+void tallest(ID3D11View* target) {
+    if (!on || !target)
+        return;
+    ComPtr<ID3D11Resource> hold;
+    if (ID3D11Texture2D* t = texture_of(target, hold)) {
+        D3D11_TEXTURE2D_DESC d{};
+        t->GetDesc(&d);
+        ff.tallest = std::max(ff.tallest, static_cast<unsigned>(d.Height));
+    }
+}
+
+bool census_wanted(uint64_t f) { return on && captures.due(f); }
+
+void frame_end() {
+    if (!on)
+        return;
+    const uint64_t f = frame.load(std::memory_order_relaxed);
+    const bool seen = fs.frame == f;
+    release_held();
+    passContext = nullptr;
+    if (seen && config.dlaa && fs.base > 0 && !fs.dlaaDone) {  // past_scene never said the scene ended
+        pcl::Verdict v;
+        v.coarse = v.explain = true;
+        v.fail("scene end", [&] {
+            return pcl::Why{"ACC's DLSS or a target taller than " + pcl::num(eyeBuffer[1]),
+                            ff.tallest ? "the tallest target after the base pass " + std::to_string(ff.tallest)
+                                       : std::string("no target after the base pass")};
+        });
+        log_near_miss("past_scene", v, "the frame's end, " + std::to_string(fs.eyeDraws) + " per-eye draws, " +
+                                           std::to_string(fs.eyeDispatches) + " dispatches redrawn");
+    }
+    const std::vector<st::Field> fields = ledger_fields(seen);
+    if (recordingFrame == f)
+        finish_record(f, fields);
+    if (ledger.frame(f, fields))
+        arm_capture(f + st::Captures::kAfterChange);
+    const auto d = [](unsigned long long now, unsigned long long before) { return now >= before ? now - before : now; };
+    skips.frame(f, d(totals.skippedNoView, lastTotals.skippedNoView), d(totals.skippedNoTwin, lastTotals.skippedNoTwin),
+                ff.otherDepth, ff.eyeSkipped);
+    // Ctrl+Alt+K: the moment the user saw something, flagged in the log and captured
+    const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
+                      (GetAsyncKeyState('K') & 0x8000);
+    if (down && !markerDown) {
+        st::log("acc mark: user flagged frame " + std::to_string(f));
+        std::thread([] { Beep(1320, 150); }).detach();
+        arm_capture(f + 3);
+    }
+    markerDown = down;
+    captures.done(f);
+    if (captures.due(f + 1)) {  // the next frame is a capture: its census and two gate frames
+        extraGates[0] = f + 1;
+        extraGates[1] = f + 2;
+        st::log("acc pipeline: capture frame " + std::to_string(f + 1) + ": the eye census, gates at frames " +
+                std::to_string(f + 1) + " and " + std::to_string(f + 2) + ", the pass record (logs\\captures\\acc-passes-" +
+                std::to_string(f + 1) + ".txt)");
+    }
+    watch.poll(f, qpc_ms());
+    lastTotals = totals;
+    lastDlssSeq = periphery_dlaa_sequence();
+    ff = FrameFacts{};
+}
+
+std::vector<st::Field> latest_ledger() {
+    std::lock_guard guard(mutex);
+    return ledger.latest();
+}
+std::vector<st::Field> logged_ledger() {
+    std::lock_guard guard(mutex);
+    return ledger.logged();
+}
+void set_files_for_test(const st::Files& f) {
+    std::lock_guard guard(mutex);
+    files = f;
+    filesForTest = true;
+}
+void capture_for_test(uint64_t f) {
+    std::lock_guard guard(mutex);
+    captures.arm(f);
+}
+std::wstring last_record_path() {
+    std::lock_guard guard(mutex);
+    return lastRecordPath;
+}
+
+}  // namespace focus_trace

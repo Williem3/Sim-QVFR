@@ -1,0 +1,748 @@
+// ACC's focus chain under lowered graphics settings, offline (games/acc/api_focus.h with [experiment]
+// acc_settings_trace's ledger, api_focus_trace.h): a miniature UE frame on a WARP device through the real context hooks
+// (two-eye prepass, each eye's HZB, base pass, velocity, per eye a shadow mask, the sun light reading it, AO,
+// reflections; translucency, the output pass, each eye's tone mapping at its size with a 3D LUT: ACC composed, its DLSS
+// off), and variants of it shaped like what a lower setting does: scene colour R11G11B10_FLOAT, no shadow mask pass, no
+// velocity pass, no reflection pass, no AO pass, a planar mirror View at 1024 and 4096 wide, a 10-bit final target, no
+// gap between the eyes. Each variant runs in a process of its own (`acc_settings_variants_test <variant>`) and reports
+// the chain steps its ledger claimed and missed and the near misses it logged; its pass record is replayed
+// (tests/acc_replay_kit.h) against the roles the live code wrote. Only the baseline must claim every step; the others
+// are expected suspects: reported, not failed (a crash fails).
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include <windows.h>
+#include <d3d11_1.h>
+#include <d3dcompiler.h>
+#include <wrl/client.h>
+
+#include "acc_replay_kit.h"
+#include "games/acc/api_focus.h"
+#include "games/acc/api_focus_trace.h"
+#include "games/acc/focus_view.h"
+#include "games/acc/pass_classify.h"
+#include "games/acc/settings_trace.h"
+
+using Microsoft::WRL::ComPtr;
+namespace fv = acc::focus_view;
+namespace pc = acc::pass_classify;
+
+namespace {
+
+int failures = 0;
+void check(bool ok, const std::string& what) {
+    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+    failures += ok ? 0 : 1;
+}
+
+struct Variant {
+    const char* name;
+    const char* what;
+};
+const Variant kVariants[] = {
+    {"baseline", "Epic-like: scene colour R16G16B16A16_FLOAT, every pass"},
+    {"scene-r11g11b10", "scene colour R11G11B10_FLOAT instead of R16G16B16A16_FLOAT"},
+    {"no-shadow-mask", "no shadow mask pass"},
+    {"no-velocity", "no velocity pass"},
+    {"no-reflections", "no reflection (tracing) pass"},
+    {"no-ao", "no AO pass"},
+    {"mirror-1024", "a planar mirror View 1024 wide (ACC's pixels, scaled to the rig) before the eyes"},
+    {"mirror-4096", "a planar mirror View 4096 wide (ACC's pixels, scaled to the rig) before the eyes"},
+    {"tone-10bit", "the final (tone) target R10G10B10A2_UNORM"},
+    {"zero-gap", "no gap between the eyes (the right eye at x = W)"},
+};
+
+ComPtr<ID3DBlob> compile(const char* source, const char* entry, const char* target) {
+    ComPtr<ID3DBlob> code, errors;
+    if (FAILED(D3DCompile(source, std::strlen(source), nullptr, nullptr, nullptr, entry, target, 0, 0, &code, &errors))) {
+        std::printf("compile %s: %s\n", entry, errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?");
+        return nullptr;
+    }
+    return code;
+}
+
+constexpr const char* kShaders = R"(
+cbuffer Pad : register(b0) { float4 Unused; };
+cbuffer View : register(b1) { row_major float4x4 TranslatedWorldToClip; float4 ViewRest[191]; float4 WidthShare; };
+cbuffer InstancedView : register(b2) { row_major float4x4 InstancedTranslatedWorldToClip; float4 InstancedRest[191]; float4 InstancedWidthShare; };
+static const float3 kPoints[9] = {
+    float3(-400, -400, 10), float3(0, 400, 10), float3(400, -400, 10),
+    float3(-1, -1, 3), float3(-1, 1, 3), float3(1, 1, 3),
+    float3(-1, -1, 3), float3(1, 1, 3), float3(1, -1, 3) };
+struct VOut { float4 pos : SV_Position; float2 clip : SV_ClipDistance0; nointerpolation float3 colour : COLOUR; };
+VOut vs(uint vertex : SV_VertexID, uint instance : SV_InstanceID) {
+    VOut o;
+    uint eye = instance % 2;
+    float4 c = mul(float4(kPoints[vertex], 1), eye == 0 ? TranslatedWorldToClip : InstancedTranslatedWorldToClip);
+    o.clip = float2(c.x + c.w, -c.x + c.w);
+    float s = WidthShare.y;
+    c.x = c.x * s / 2 + (eye == 0 ? -1 : 1) * (1 - s / 2) * c.w;
+    o.pos = c;
+    o.colour = vertex < 3 ? float3(0.2, 0.4, 0.6) : float3(0.9, 0.1, 0.3);
+    return o;
+}
+float4 ps_one(float4 pos : SV_Position) : SV_Target { return 1; }
+struct GBuffer { float4 a : SV_Target0; float4 b : SV_Target1; float4 c : SV_Target2; };
+GBuffer ps_base(VOut i) {
+    GBuffer g;
+    g.a = float4(i.colour * 0.2, 1);
+    g.b = float4(i.colour.bgr, 0.5);
+    g.c = float4(0.5, 0.5, 0.5, 1);
+    return g;
+}
+float4 ps_velocity(VOut i) : SV_Target { return float4(0.5, 0.5, 0.5, 0.5); }
+cbuffer DrawRect : register(b0) { float4 PosScaleBias; float4 InvTargetSize; };
+float4 vs_rect(uint vertex : SV_VertexID) : SV_Position {
+    float2 uv = float2(vertex == 1 ? 2 : 0, vertex == 2 ? 2 : 0);
+    float2 px = PosScaleBias.zw + uv * PosScaleBias.xy;
+    return float4(px.x * InvTargetSize.x * 2 - 1, 1 - px.y * InvTargetSize.y * 2, 0, 1);
+}
+float4 ps_mask(float4 pos : SV_Position) : SV_Target { return float4(0.8, 0.8, 0.8, 1); }
+Texture2D<float> SceneDepth : register(t2);
+Texture2D<float4> ShadowMask : register(t8);
+float4 ps_sun(float4 pos : SV_Position) : SV_Target {
+    float d = SceneDepth.Load(int3(pos.xy, 0));
+    return float4(ShadowMask.Load(int3(pos.xy, 0)).rgb * 0.1 + d * 0.01, 1);
+}
+Texture2D<float> Hzb : register(t2);
+float4 ps_ao(float4 pos : SV_Position) : SV_Target { return Hzb.Load(int3(0, 0, 0)) * 0.5 + 0.25; }
+float4 ps_trace(float4 pos : SV_Position) : SV_Target {
+    float2 uv = (pos.xy - ViewRest[125].xy) / ViewRest[126].xy;
+    return float4(0.2 + 0.6 * uv.x, 0.2 + 0.6 * uv.y, 0.5 + Hzb.Load(int3(0, 0, 0)) * 0.01, 1);
+}
+cbuffer HzbBuild : register(b0) { float4 HzbRect; float4 HzbUv; };
+Texture2D<float> HzbDepth : register(t0);
+RWTexture2D<float> HzbOut : register(u0);
+[numthreads(8, 8, 1)] void cs_hzb(uint3 id : SV_DispatchThreadID) {
+    if (id.x * 2 >= (uint)HzbRect.x || id.y * 2 >= (uint)HzbRect.y)
+        return;
+    int2 p = int2(HzbRect.z + id.x * 2, id.y * 2);
+    HzbOut[id.xy] = max(HzbDepth.Load(int3(p, 0)), HzbDepth.Load(int3(p + 1, 0)));
+}
+cbuffer PostRect : register(b1) { float4 PostPosScaleBias; float4 PostUvScaleBias; float4 PostInvSizes; };
+cbuffer ToneParams : register(b0) { float4 ToneClamp; };
+struct PostOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+PostOut vs_post_rect(uint vertex : SV_VertexID) {
+    float2 c = float2(vertex == 1 ? 2 : 0, vertex == 2 ? 2 : 0);
+    PostOut o;
+    float2 px = PostPosScaleBias.zw + c * PostPosScaleBias.xy;
+    o.pos = float4(px * PostInvSizes.xy * float2(2, -2) + float2(-1, 1), 0, 1);
+    o.uv = (PostUvScaleBias.zw + c * PostUvScaleBias.xy) * PostInvSizes.zw;
+    return o;
+}
+Texture2D<float4> PostColour : register(t0);
+Texture2D<float4> PostBloom : register(t1);
+Texture3D<float4> Lut : register(t2);
+SamplerState PostSampler : register(s0);
+float4 ps_tone(PostOut i) : SV_Target {
+    float3 c = PostColour.SampleLevel(PostSampler, min(i.uv, ToneClamp.xy), 0).rgb +
+               PostBloom.SampleLevel(PostSampler, min(i.uv, ToneClamp.zw), 0).rgb * 0.5;
+    c = Lut.SampleLevel(PostSampler, saturate(c / (1 + c)), 0).rgb * 0.5 + c / (1 + c) * 0.5;
+    return float4(c, 1);
+}
+)";
+
+void fill_view(float* f, int floats, double ox, float rectX, float w, float h, float bw, float bh, float share) {
+    std::memset(f, 0, floats * 4);
+    fv::detail::M4 p;
+    p.m[0][0] = 0.8;
+    p.m[1][1] = 1.0;
+    p.m[2][0] = ox;
+    p.m[2][3] = 1;
+    p.m[3][2] = 1.0;
+    fv::detail::M4 inv;
+    fv::detail::invert(p, inv);
+    fv::detail::M4 id;
+    for (int i = 0; i < 4; ++i)
+        id.m[i][i] = 1;
+    for (const int v : {fv::kTranslatedWorldToClip, fv::kWorldToClip, fv::kViewToClip, fv::kViewToClipNoAA,
+                        fv::kPrevProjection, fv::kPrevViewProj, fv::kPrevViewRotationProj, fv::kPrevViewToClip,
+                        fv::kPrevTranslatedWorldToClip})
+        fv::detail::store(f, v, p);
+    for (const int v : {fv::kClipToWorld, fv::kClipToView, fv::kClipToTranslatedWorld, fv::kPrevClipToView, fv::kPrevInvViewProj})
+        fv::detail::store(f, v, inv);
+    fv::detail::store(f, fv::kClipToPrevClip, id);
+    fv::detail::set4(f, fv::kViewRectMin, rectX, 0, 0, 0);
+    fv::detail::set4(f, fv::kViewSizeAndInvSize, w, h, 1 / w, 1 / h);
+    fv::detail::set4(f, fv::kBufferSizeAndInvSize, bw, bh, 1 / bw, 1 / bh);
+    fv::detail::set4(f, 140, 1 / (std::ceil(w / 8) * 8), 1 / (std::ceil(h / 8) * 8), 0, 0);
+    f[195 * 4 + 1] = share;
+}
+
+std::string field(const std::vector<acc::settings_trace::Field>& f, const char* name) {
+    for (const auto& x : f)
+        if (x.name == name)
+            return x.value;
+    return "";
+}
+uint64_t count(const std::vector<acc::settings_trace::Field>& f, const char* name) {
+    return std::strtoull(field(f, name).c_str(), nullptr, 10);
+}
+
+// The chain steps the ledger of the last frame claims.
+std::vector<std::pair<std::string, bool>> ledger_steps(const std::vector<acc::settings_trace::Field>& f) {
+    return {{"eye views", field(f, "views") == "1,1"},
+            {"prepass", count(f, "prepass") > 0},
+            {"hzb", count(f, "hzbBuilds") > 0 && field(f, "hzbs").rfind("0@", 0) != 0},
+            {"base", count(f, "base") > 0},
+            {"velocity", count(f, "velocity") > 0},
+            {"mask", count(f, "mask") > 0},
+            {"sunlight", count(f, "sunLight") > 0},
+            {"ao", count(f, "aoResamples") > 0},
+            {"trace", count(f, "traceDraws") > 0},
+            {"translucent", count(f, "translucent") > 0},
+            {"scene end", field(f, "sceneEnd") != "none"},
+            {"dlaa", field(f, "dlaaRan") == "yes"},
+            {"tone L", field(f, "tone").rfind("1,", 0) == 0},
+            {"tone R", field(f, "tone").size() == 3 && field(f, "tone")[2] == '1'},
+            {"record", field(f, "record") == "yes"},
+            {"atlas", field(f, "atlas") == "yes"}};
+}
+
+// ---- one variant, in this process ----------------------------------------------------------------------------------
+int run_variant(const std::string& name) {
+    const bool r11 = name == "scene-r11g11b10", noMask = name == "no-shadow-mask", noVelocity = name == "no-velocity",
+               noTrace = name == "no-reflections", noAo = name == "no-ao", tone10 = name == "tone-10bit",
+               zeroGap = name == "zero-gap";
+    const int mirror = name == "mirror-1024" ? 1024 : name == "mirror-4096" ? 4096 : 0;
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_1;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &level, 1, D3D11_SDK_VERSION, &device, nullptr,
+                                 &context))) {
+        std::printf("SETUP no WARP device\n");
+        return 3;
+    }
+    // ACC's settings files as this variant would have them (only their graphics keys reach the log)
+    wchar_t tmp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tmp);
+    const std::filesystem::path dir = std::filesystem::path(tmp) / (L"simqvfr-acc-variant-" + std::wstring(name.begin(), name.end()));
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    {
+        std::ofstream m(dir / L"menuSettings.json", std::ios::binary | std::ios::trunc);
+        m << "{\"graphicOptions\": {\"lastLoadedPresetName\": \"" << name << "\", \"dLSSEnable\": false},\r\n"
+          << "\"customGraphicOptions\": {\"shadowQuality\": " << (noMask ? 0 : 3) << ", \"postProcessQuality\": "
+          << (tone10 ? 1 : 3) << ", \"mirrorsResolution\": " << (mirror ? mirror : 1024) << "},\r\n"
+          << "\"texCap\": 0, \"texDDS\": 1, \"texMips\": 1}";
+    }
+    acc::settings_trace::Files files;
+    files.menu = (dir / L"menuSettings.json").wstring();
+    acc::focus_trace::set_files_for_test(files);
+    acc::focus_trace::on = true;
+    acc::settings_trace::clear_recent_lines();
+
+    acc::ApiFocusConfig config;
+    config.on = true;
+    config.composed = true;
+    config.box = 0.5;
+    config.density = 1.0;
+    config.dlaaEvaluate = false;
+    config.gaze = true;
+    config.traceHybrid = false;
+    config.gpuTimingEvery = 0;
+    if (!acc::api_focus_start(device.Get(), config)) {
+        std::printf("SETUP api_focus_start failed\n");
+        return 3;
+    }
+    acc::api_focus_set_layout(78, 60, 0.4, 0.45);
+
+    const float w = 128, h = 96, gap = zeroGap ? 0.0f : 2.0f;
+    const float bw = 2 * w + (zeroGap ? 0 : 4), bh = h + 3, share = static_cast<float>(2 * w / (2 * w + gap));
+    const auto ps_of = [&](const char* entry, ComPtr<ID3D11PixelShader>& out) {
+        const ComPtr<ID3DBlob> c = compile(kShaders, entry, "ps_5_0");
+        return c && SUCCEEDED(device->CreatePixelShader(c->GetBufferPointer(), c->GetBufferSize(), nullptr, &out));
+    };
+    ComPtr<ID3D11VertexShader> vs, rectVs, postVs;
+    ComPtr<ID3D11PixelShader> psOne, psBase, psVelocity, psMask, psSun, psAo, psTrace, psTone;
+    ComPtr<ID3D11ComputeShader> hzbCs;
+    {
+        const ComPtr<ID3DBlob> a = compile(kShaders, "vs", "vs_5_0"), b = compile(kShaders, "vs_rect", "vs_5_0"),
+                               c = compile(kShaders, "vs_post_rect", "vs_5_0"), d = compile(kShaders, "cs_hzb", "cs_5_0");
+        if (!a || !b || !c || !d)
+            return 3;
+        device->CreateVertexShader(a->GetBufferPointer(), a->GetBufferSize(), nullptr, &vs);
+        device->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &rectVs);
+        device->CreateVertexShader(c->GetBufferPointer(), c->GetBufferSize(), nullptr, &postVs);
+        device->CreateComputeShader(d->GetBufferPointer(), d->GetBufferSize(), nullptr, &hzbCs);
+        if (!ps_of("ps_one", psOne) || !ps_of("ps_base", psBase) || !ps_of("ps_velocity", psVelocity) || !ps_of("ps_mask", psMask) ||
+            !ps_of("ps_sun", psSun) || !ps_of("ps_ao", psAo) || !ps_of("ps_trace", psTrace) || !ps_of("ps_tone", psTone))
+            return 3;
+    }
+    D3D11_BUFFER_DESC bd = {8192, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
+    ComPtr<ID3D11Buffer> view, instanced, pad, mirrorView, rectParams, hzbParams, postRect, toneParams;
+    device->CreateBuffer(&bd, nullptr, &view);
+    device->CreateBuffer(&bd, nullptr, &mirrorView);
+    bd.ByteWidth = 4096;
+    device->CreateBuffer(&bd, nullptr, &instanced);
+    bd.ByteWidth = 256;
+    for (ID3D11Buffer** b : {pad.GetAddressOf(), rectParams.GetAddressOf(), hzbParams.GetAddressOf(), postRect.GetAddressOf(),
+                             toneParams.GetAddressOf()})
+        device->CreateBuffer(&bd, nullptr, b);
+    // The eye depth (typeless: a depth view and a read-only one beside a shader resource view, as UE binds it)
+    ComPtr<ID3D11Texture2D> depth;
+    ComPtr<ID3D11DepthStencilView> dsv, dsvRead;
+    ComPtr<ID3D11ShaderResourceView> depthSrv;
+    {
+        D3D11_TEXTURE2D_DESC td = {static_cast<UINT>(bw), static_cast<UINT>(bh), 1, 1, DXGI_FORMAT_R32_TYPELESS, {1, 0},
+                                   D3D11_USAGE_DEFAULT, D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        device->CreateTexture2D(&td, nullptr, &depth);
+        D3D11_DEPTH_STENCIL_VIEW_DESC dd{};
+        dd.Format = DXGI_FORMAT_D32_FLOAT;
+        dd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+        device->CreateDepthStencilView(depth.Get(), &dd, &dsv);
+        dd.Flags = D3D11_DSV_READ_ONLY_DEPTH;
+        device->CreateDepthStencilView(depth.Get(), &dd, &dsvRead);
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.Format = DXGI_FORMAT_R32_FLOAT;
+        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sd.Texture2D.MipLevels = 1;
+        device->CreateShaderResourceView(depth.Get(), &sd, &depthSrv);
+    }
+    const auto target = [&](DXGI_FORMAT f, UINT tw, UINT th, ComPtr<ID3D11Texture2D>& t, ComPtr<ID3D11RenderTargetView>& rtv,
+                            ComPtr<ID3D11ShaderResourceView>* srv) {
+        const D3D11_TEXTURE2D_DESC td = {tw, th, 1, 1, f, {1, 0}, D3D11_USAGE_DEFAULT,
+                                         D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        device->CreateTexture2D(&td, nullptr, &t);
+        device->CreateRenderTargetView(t.Get(), nullptr, &rtv);
+        if (srv)
+            device->CreateShaderResourceView(t.Get(), nullptr, srv->GetAddressOf());
+    };
+    const UINT BW = static_cast<UINT>(bw), BH = static_cast<UINT>(bh);
+    ComPtr<ID3D11Texture2D> gb[3], velTex, maskTex, aoTex, traceTex, tallTex, outTex, toneTex[2];
+    ComPtr<ID3D11RenderTargetView> gbRtv[3], velRtv, maskRtv, aoRtv, traceRtv, tallRtv, outRtv, toneRtv[2];
+    ComPtr<ID3D11ShaderResourceView> gbSrv[3], maskSrv, tallSrv;
+    target(r11 ? DXGI_FORMAT_R11G11B10_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT, BW, BH, gb[0], gbRtv[0], &gbSrv[0]);
+    target(DXGI_FORMAT_R8G8B8A8_UNORM, BW, BH, gb[1], gbRtv[1], &gbSrv[1]);
+    target(DXGI_FORMAT_R8G8B8A8_UNORM, BW, BH, gb[2], gbRtv[2], &gbSrv[2]);
+    target(DXGI_FORMAT_R16G16B16A16_UNORM, BW, BH, velTex, velRtv, nullptr);
+    target(DXGI_FORMAT_B8G8R8A8_UNORM, BW, BH, maskTex, maskRtv, &maskSrv);
+    target(DXGI_FORMAT_R8_UNORM, BW, BH, aoTex, aoRtv, nullptr);
+    target(DXGI_FORMAT_R16G16B16A16_FLOAT, BW, BH, traceTex, traceRtv, nullptr);
+    target(DXGI_FORMAT_R16G16B16A16_FLOAT, BW, BH + 50, tallTex, tallRtv, &tallSrv);  // ACC's last output: taller
+    target(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 128, outTex, outRtv, nullptr);              // the first output-size pass
+    for (int e = 0; e < 2; ++e)
+        target(tone10 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM, BW, BH, toneTex[e], toneRtv[e], nullptr);
+    ComPtr<ID3D11Texture2D> hzbTex[2];
+    ComPtr<ID3D11UnorderedAccessView> hzbUav[2];
+    ComPtr<ID3D11ShaderResourceView> hzbSrv[2];
+    for (int e = 0; e < 2; ++e) {
+        const D3D11_TEXTURE2D_DESC hzd = {100, 100, 2, 1, DXGI_FORMAT_R32_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT,
+                                          D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, 0, 0};
+        device->CreateTexture2D(&hzd, nullptr, &hzbTex[e]);
+        D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+        ud.Format = DXGI_FORMAT_R32_FLOAT;
+        ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+        device->CreateUnorderedAccessView(hzbTex[e].Get(), &ud, &hzbUav[e]);
+        device->CreateShaderResourceView(hzbTex[e].Get(), nullptr, &hzbSrv[e]);
+    }
+    ComPtr<ID3D11ShaderResourceView> lutSrv;
+    {
+        const uint32_t lut[8] = {0xff000000u, 0xff0000ffu, 0xff00ff00u, 0xff00ffffu, 0xffff0000u, 0xffff00ffu, 0xffffff00u, 0xffffffffu};
+        const D3D11_TEXTURE3D_DESC ld = {2, 2, 2, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        const D3D11_SUBRESOURCE_DATA li = {lut, 8, 16};
+        ComPtr<ID3D11Texture3D> lut3;
+        device->CreateTexture3D(&ld, &li, &lut3);
+        device->CreateShaderResourceView(lut3.Get(), nullptr, &lutSrv);
+    }
+    ComPtr<ID3D11SamplerState> sampler;
+    {
+        D3D11_SAMPLER_DESC sd{};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.MaxLOD = D3D11_FLOAT32_MAX;
+        device->CreateSamplerState(&sd, &sampler);
+    }
+    ComPtr<ID3D11DepthStencilState> depthWrite, depthEqual, depthOff;
+    {
+        D3D11_DEPTH_STENCIL_DESC ds{};
+        ds.DepthEnable = TRUE;
+        ds.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+        ds.DepthFunc = D3D11_COMPARISON_GREATER;
+        device->CreateDepthStencilState(&ds, &depthWrite);
+        ds.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+        ds.DepthFunc = D3D11_COMPARISON_GREATER_EQUAL;
+        device->CreateDepthStencilState(&ds, &depthEqual);
+        ds.DepthEnable = FALSE;
+        device->CreateDepthStencilState(&ds, &depthOff);
+    }
+    ComPtr<ID3D11RasterizerState> raster;
+    {
+        D3D11_RASTERIZER_DESC rd{};
+        rd.FillMode = D3D11_FILL_SOLID;
+        rd.CullMode = D3D11_CULL_NONE;
+        rd.DepthClipEnable = TRUE;
+        rd.ScissorEnable = TRUE;
+        device->CreateRasterizerState(&rd, &raster);
+    }
+    // A planar mirror's own View (rect 0,0 of its size, the eye pair's BufferSize, its own projection), drawn
+    // two-eye-looking into the eye depth's corner before the eyes, as ACC draws one: its width in ACC's pixels (6928-wide
+    // eye targets) scaled to the rig's, its height a quarter of its width.
+    const float mirrorW = mirror ? std::max(4.0f, std::round(mirror * bw / 6928.0f)) : 0;
+    const float mirrorH = mirror ? std::max(2.0f, std::round(mirror / 4.0f * bh / 2784.0f)) : 0;
+    D3D11_MAPPED_SUBRESOURCE m{};
+    const auto write = [&](ID3D11Buffer* b, const void* data, size_t bytes) {
+        if (SUCCEEDED(context->Map(b, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+            std::memcpy(m.pData, data, bytes);
+            context->Unmap(b, 0);
+        }
+    };
+    const int kFrames = 40;
+    const uint64_t captureAt = 8;
+    acc::focus_trace::capture_for_test(captureAt);
+    for (int frame = 0; frame < kFrames; ++frame) {
+        const float g[2][2] = {{0, 0}, {0, 0}};
+        const bool gv[2] = {true, true};
+        acc::api_focus_set_gaze(g, gv, true);
+        if (SUCCEEDED(context->Map(view.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+            fill_view(static_cast<float*>(m.pData), 2048, 0.1, 0, w, h, bw, bh, share);
+            context->Unmap(view.Get(), 0);
+        }
+        if (SUCCEEDED(context->Map(instanced.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+            fill_view(static_cast<float*>(m.pData), 1024, -0.1, w + gap, w, h, bw, bh, share);
+            context->Unmap(instanced.Get(), 0);
+        }
+        ID3D11Buffer* cbs[3] = {pad.Get(), view.Get(), instanced.Get()};
+        context->RSSetState(raster.Get());
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context->PSSetSamplers(0, 1, sampler.GetAddressOf());
+        const float black[4] = {};
+        context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 0.0f, 0);
+        if (mirror) {
+            if (SUCCEEDED(context->Map(mirrorView.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                fill_view(static_cast<float*>(m.pData), 2048, 0.4, 0, mirrorW, mirrorH, bw, bh, 1.0f);
+                context->Unmap(mirrorView.Get(), 0);
+            }
+            ID3D11Buffer* mirrorCbs[3] = {pad.Get(), mirrorView.Get(), mirrorView.Get()};
+            context->VSSetConstantBuffers(0, 3, mirrorCbs);
+            context->VSSetShader(vs.Get(), nullptr, 0);
+            context->PSSetShader(nullptr, nullptr, 0);
+            context->OMSetDepthStencilState(depthWrite.Get(), 0);
+            context->OMSetRenderTargets(0, nullptr, dsv.Get());
+            const D3D11_VIEWPORT mvp = {0, 0, mirrorW, mirrorH, 0, 1};
+            const D3D11_RECT msc = {0, 0, static_cast<LONG>(mirrorW), static_cast<LONG>(mirrorH)};
+            context->RSSetViewports(1, &mvp);
+            context->RSSetScissorRects(1, &msc);
+            context->DrawInstanced(9, 2, 0, 0);
+            context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 0.0f, 0);
+        }
+        // the prepass
+        const D3D11_VIEWPORT vp = {0, 0, 2 * w + gap, h, 0, 1};
+        const D3D11_RECT sc = {0, 0, static_cast<LONG>(2 * w + gap), static_cast<LONG>(h)};
+        context->OMSetRenderTargets(0, nullptr, dsv.Get());
+        context->OMSetDepthStencilState(depthWrite.Get(), 0);
+        context->RSSetViewports(1, &vp);
+        context->RSSetScissorRects(1, &sc);
+        context->VSSetConstantBuffers(0, 3, cbs);
+        context->VSSetShader(vs.Get(), nullptr, 0);
+        context->PSSetShader(nullptr, nullptr, 0);
+        for (int i = 0; i < 12; ++i)
+            context->DrawInstanced(9, 2, 0, 0);
+        // each eye's HZB
+        context->OMSetRenderTargets(0, nullptr, nullptr);
+        for (int e = 0; e < 2; ++e) {
+            const float x = e == 0 ? 0.0f : w + gap;
+            const float hp[8] = {w, h, x, 0, x / bw, (x + w) / bw, 0, 0};
+            write(hzbParams.Get(), hp, sizeof(hp));
+            ID3D11Buffer* hc = hzbParams.Get();
+            context->CSSetConstantBuffers(0, 1, &hc);
+            ID3D11ShaderResourceView* din = depthSrv.Get();
+            context->CSSetShaderResources(0, 1, &din);
+            ID3D11UnorderedAccessView* out = hzbUav[e].Get();
+            context->CSSetUnorderedAccessViews(0, 1, &out, nullptr);
+            context->CSSetShader(hzbCs.Get(), nullptr, 0);
+            context->Dispatch(static_cast<UINT>(w / 2 + 7) / 8, static_cast<UINT>(h / 2 + 7) / 8, 1);
+            ID3D11UnorderedAccessView* noU = nullptr;
+            ID3D11ShaderResourceView* noS = nullptr;
+            context->CSSetUnorderedAccessViews(0, 1, &noU, nullptr);
+            context->CSSetShaderResources(0, 1, &noS);
+        }
+        // the base pass
+        for (auto& r : gbRtv)
+            context->ClearRenderTargetView(r.Get(), black);
+        ID3D11RenderTargetView* gbuf[3] = {gbRtv[0].Get(), gbRtv[1].Get(), gbRtv[2].Get()};
+        context->OMSetRenderTargets(3, gbuf, dsv.Get());
+        context->OMSetDepthStencilState(depthEqual.Get(), 0);
+        context->PSSetConstantBuffers(0, 3, cbs);
+        context->PSSetShader(psBase.Get(), nullptr, 0);
+        for (int i = 0; i < 12; ++i)
+            context->DrawInstanced(9, 2, 0, 0);
+        // velocity
+        if (!noVelocity) {
+            context->ClearRenderTargetView(velRtv.Get(), black);
+            ID3D11RenderTargetView* v = velRtv.Get();
+            context->OMSetRenderTargets(1, &v, dsv.Get());
+            context->PSSetShader(psVelocity.Get(), nullptr, 0);
+            for (int i = 0; i < 6; ++i)
+                context->DrawInstanced(9, 2, 0, 0);
+        }
+        // per eye: the shadow mask, the sun light reading it, AO, reflections
+        context->ClearRenderTargetView(maskRtv.Get(), black);
+        context->ClearRenderTargetView(aoRtv.Get(), black);
+        context->ClearRenderTargetView(traceRtv.Get(), black);
+        context->ClearRenderTargetView(tallRtv.Get(), black);
+        for (int e = 0; e < 2; ++e) {
+            const float x = e == 0 ? 0.0f : w + gap;
+            const float rect8[8] = {w, h, 0, 0, 1 / w, 1 / h, 0, 0};
+            write(rectParams.Get(), rect8, sizeof(rect8));
+            const D3D11_VIEWPORT evp = {x, 0, w, h, 0, 1};
+            const D3D11_RECT esc = {static_cast<LONG>(x), 0, static_cast<LONG>(x + w), static_cast<LONG>(h)};
+            context->RSSetViewports(1, &evp);
+            context->RSSetScissorRects(1, &esc);
+            ID3D11Buffer* rectCbs[3] = {rectParams.Get(), e == 0 ? view.Get() : instanced.Get(), pad.Get()};
+            context->VSSetConstantBuffers(0, 3, rectCbs);
+            context->PSSetConstantBuffers(0, 3, rectCbs);
+            context->VSSetShader(rectVs.Get(), nullptr, 0);
+            context->OMSetDepthStencilState(depthOff.Get(), 0);
+            if (!noMask) {
+                ID3D11RenderTargetView* mt = maskRtv.Get();
+                context->OMSetRenderTargets(1, &mt, dsvRead.Get());
+                context->PSSetShader(psMask.Get(), nullptr, 0);
+                context->Draw(3, 0);
+            }
+            {  // the sun light: scene colour, on the eye depth (read-only), reading the depth and the mask
+                ID3D11RenderTargetView* scene = gbRtv[0].Get();
+                context->OMSetRenderTargets(1, &scene, dsvRead.Get());
+                ID3D11ShaderResourceView* in[9] = {nullptr, nullptr, depthSrv.Get(), nullptr, nullptr, nullptr, nullptr, nullptr,
+                                                   maskSrv.Get()};
+                context->PSSetShaderResources(0, 9, in);
+                context->PSSetShader(psSun.Get(), nullptr, 0);
+                context->Draw(3, 0);
+                ID3D11ShaderResourceView* none[9] = {};
+                context->PSSetShaderResources(0, 9, none);
+            }
+            if (!noAo) {
+                ID3D11RenderTargetView* ao = aoRtv.Get();
+                context->OMSetRenderTargets(1, &ao, nullptr);
+                ID3D11ShaderResourceView* in[3] = {nullptr, nullptr, hzbSrv[e].Get()};
+                context->PSSetShaderResources(0, 3, in);
+                context->PSSetShader(psAo.Get(), nullptr, 0);
+                context->Draw(3, 0);
+                ID3D11ShaderResourceView* none[3] = {};
+                context->PSSetShaderResources(0, 3, none);
+            }
+            if (!noTrace) {
+                ID3D11RenderTargetView* tr = traceRtv.Get();
+                context->OMSetRenderTargets(1, &tr, nullptr);
+                ID3D11ShaderResourceView* in[3] = {nullptr, tallSrv.Get(), hzbSrv[e].Get()};
+                context->PSSetShaderResources(0, 3, in);
+                context->PSSetShader(psTrace.Get(), nullptr, 0);
+                context->Draw(3, 0);
+                ID3D11ShaderResourceView* none[3] = {};
+                context->PSSetShaderResources(0, 3, none);
+            }
+        }
+        // translucency, the output pass
+        context->RSSetViewports(1, &vp);
+        context->RSSetScissorRects(1, &sc);
+        context->VSSetConstantBuffers(0, 3, cbs);
+        context->PSSetConstantBuffers(0, 3, cbs);
+        context->VSSetShader(vs.Get(), nullptr, 0);
+        context->PSSetShader(psOne.Get(), nullptr, 0);
+        context->OMSetDepthStencilState(depthEqual.Get(), 0);
+        ID3D11RenderTargetView* translucent = gbRtv[2].Get();
+        context->OMSetRenderTargets(1, &translucent, dsv.Get());
+        for (int i = 0; i < 4; ++i)
+            context->DrawInstanced(9, 2, 0, 0);
+        context->OMSetDepthStencilState(depthOff.Get(), 0);
+        ID3D11RenderTargetView* out = outRtv.Get();
+        context->OMSetRenderTargets(1, &out, nullptr);
+        const D3D11_VIEWPORT ovp = {0, 0, 64, 128, 0, 1};
+        context->RSSetViewports(1, &ovp);
+        context->Draw(3, 0);
+        // each eye's tone mapping at its size (ACC without DLSS): one target per eye, a 3D LUT
+        const float tc[4] = {(w - 0.5f) / bw, (h - 0.5f) / bh, (w - 0.5f) / bw, (h - 0.5f) / bh};
+        write(toneParams.Get(), tc, sizeof(tc));
+        for (int e = 0; e < 2; ++e) {
+            const float x = e == 0 ? 0.0f : w + gap;
+            const float r[12] = {w, h, 0, 0, w, h, x, 0, 1 / w, 1 / h, 1 / bw, 1 / bh};
+            write(postRect.Get(), r, sizeof(r));
+            ID3D11Buffer* postCbs[2] = {toneParams.Get(), postRect.Get()};
+            context->VSSetConstantBuffers(0, 2, postCbs);
+            context->PSSetConstantBuffers(0, 2, postCbs);
+            ID3D11RenderTargetView* t = toneRtv[e].Get();
+            context->OMSetRenderTargets(1, &t, nullptr);
+            const D3D11_VIEWPORT tvp = {x, 0, w, h, 0, 1};
+            const D3D11_RECT tsc = {static_cast<LONG>(x), 0, static_cast<LONG>(x + w), static_cast<LONG>(h)};
+            context->RSSetViewports(1, &tvp);
+            context->RSSetScissorRects(1, &tsc);
+            ID3D11ShaderResourceView* in[3] = {gbSrv[0].Get(), gbSrv[0].Get(), lutSrv.Get()};
+            context->PSSetShaderResources(0, 3, in);
+            context->VSSetShader(postVs.Get(), nullptr, 0);
+            context->PSSetShader(psTone.Get(), nullptr, 0);
+            context->Draw(3, 0);
+            ID3D11ShaderResourceView* none[3] = {};
+            context->PSSetShaderResources(0, 3, none);
+        }
+        // xrEndFrame
+        ID3D11Texture2D* const eyeImages[2] = {toneTex[0].Get(), toneTex[1].Get()};
+        const XrRect2Di rects[2] = {{{0, 0}, {static_cast<int32_t>(w), static_cast<int32_t>(h)}},
+                                    {{static_cast<int32_t>(w + gap), 0}, {static_cast<int32_t>(w), static_cast<int32_t>(h)}}};
+        float uv[4][4] = {};
+        acc::api_focus_atlas(eyeImages, rects, uv);
+        acc::api_focus_frame_end();
+    }
+    const std::vector<acc::settings_trace::Field> ledger = acc::focus_trace::latest_ledger();
+    const std::wstring recordPath = acc::focus_trace::last_record_path();
+    acc::api_focus_stop();
+    acc::focus_trace::on = false;
+
+    std::printf("VARIANT %s\n", name.c_str());
+    std::string claimed, missed;
+    for (const auto& [step, ok] : ledger_steps(ledger))
+        (ok ? claimed : missed) += (ok ? (claimed.empty() ? "" : ", ") : (missed.empty() ? "" : ", ")) + step;
+    std::printf("CLAIMED %s\n", claimed.empty() ? "none" : claimed.c_str());
+    std::printf("MISSED %s\n", missed.empty() ? "none" : missed.c_str());
+    std::string ledgerLine;
+    for (const auto& f : ledger)
+        ledgerLine += " " + f.name + "=" + f.value;
+    std::printf("LEDGER%s\n", ledgerLine.c_str());
+    int nearMisses = 0;
+    for (const std::string& l : acc::settings_trace::recent_lines()) {
+        if (l.find("unclaimed pass") != std::string::npos && nearMisses++ < 40)
+            std::printf("NEARMISS %s\n", l.c_str());
+        else if (l.find("acc pipeline: frame") != std::string::npos || l.find("acc pipeline: was, now") != std::string::npos ||
+                 l.find("acc settings: snapshot") != std::string::npos || l.find("acc pipeline: capture") != std::string::npos ||
+                 l.find("acc pipeline: skipped") != std::string::npos)
+            std::printf("LOG %s\n", l.c_str());
+    }
+    // the variant's own pass record, replayed
+    acc_replay::Record rec;
+    std::string recPath;
+    for (const wchar_t ch : recordPath)
+        recPath += ch < 128 ? static_cast<char>(ch) : '?';
+    if (!recordPath.empty() && acc_replay::read_record(recPath, rec)) {
+        const acc_replay::Result r = acc_replay::replay(rec);
+        std::string rc;
+        for (const std::string& s : acc_replay::steps())
+            if (r.claimed.count(s))
+                rc += (rc.empty() ? "" : ", ") + s;
+        std::printf("REPLAY %zu passes; steps claimed by the replay: %s; roles agree %d of %d\n", rec.passes.size(),
+                    rc.empty() ? "none" : rc.c_str(), r.agree, r.compared);
+        for (const std::string& d : r.disagreements)
+            std::printf("REPLAYROLE %s\n", d.c_str());
+        std::printf("AGREE %d %d\n", r.agree, r.compared);
+        std::filesystem::remove(recordPath, ec);
+    } else {
+        std::printf("REPLAY no pass record\n");
+        std::printf("AGREE 0 -1\n");
+    }
+    std::filesystem::remove_all(dir, ec);
+    return 0;
+}
+
+// ---- the parent: each variant in a process of its own --------------------------------------------------------------
+struct ChildRun {
+    int exit = -1;
+    std::string out;
+};
+ChildRun run_child(const char* variant) {
+    ChildRun r;
+    char exe[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    std::string cmd = std::string("\"") + exe + "\" acc_settings_variants_test " + variant;
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
+    HANDLE readPipe = nullptr, writePipe = nullptr;
+    if (!CreatePipe(&readPipe, &writePipe, &sa, 0))
+        return r;
+    SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOA si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = writePipe;
+    si.hStdError = writePipe;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    PROCESS_INFORMATION pi = {};
+    std::vector<char> line(cmd.begin(), cmd.end());
+    line.push_back(0);
+    if (!CreateProcessA(nullptr, line.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(readPipe);
+        CloseHandle(writePipe);
+        return r;
+    }
+    CloseHandle(writePipe);
+    char buf[4096];
+    DWORD n = 0;
+    while (ReadFile(readPipe, buf, sizeof(buf), &n, nullptr) && n > 0)
+        r.out.append(buf, n);
+    CloseHandle(readPipe);
+    if (WaitForSingleObject(pi.hProcess, 120000) != WAIT_OBJECT_0)
+        TerminateProcess(pi.hProcess, 99);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    r.exit = static_cast<int>(code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return r;
+}
+
+std::vector<std::string> lines_with(const std::string& text, const char* prefix) {
+    std::vector<std::string> out;
+    size_t at = 0;
+    const size_t n = std::strlen(prefix);
+    while (at < text.size()) {
+        size_t end = text.find('\n', at);
+        if (end == std::string::npos)
+            end = text.size();
+        std::string l = text.substr(at, end - at);
+        if (!l.empty() && l.back() == '\r')
+            l.pop_back();
+        if (l.compare(0, n, prefix) == 0)
+            out.push_back(l.substr(n));
+        at = end + 1;
+    }
+    return out;
+}
+
+}  // namespace
+
+int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
+    if (argc > 1)
+        return run_variant(argv[1]);
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    // The planar mirror at ACC's own sizes (eye targets 6928x2784, its View's BufferSize the eye pair's, drawn into the
+    // eye depth): the View test alone, beside the rig's scaled run.
+    for (const float mw : {1024.0f, 2048.0f, 4096.0f}) {
+        const pc::ViewVerdict v = pc::eye_view({6928, 2784, mw, mw / 4, 6928, 2784, 6928, 2784, false}, true);
+        std::printf("     the View test at ACC's sizes, a mirror %gx%g with the eye pair's BufferSize: %s (%d tests failed; "
+                    "first: %s, wanted %s got %s)\n", mw, mw / 4,
+                    v.kind == pc::ViewKind::kEye ? "TAKEN FOR AN EYE" : v.kind == pc::ViewKind::kAdopt ? "ADOPTED AS THE EYE PAIR" : "not an eye",
+                    v.v.failed, v.v.refusal.test, v.v.refusal.wanted.c_str(), v.v.refusal.got.c_str());
+    }
+    std::printf("\n| variant | steps claimed | steps missed | replayed roles agree |\n|---|---|---|---|\n");
+    std::string details;
+    for (const Variant& v : kVariants) {
+        const ChildRun r = run_child(v.name);
+        const std::vector<std::string> claimed = lines_with(r.out, "CLAIMED "), missed = lines_with(r.out, "MISSED "),
+                                       agree = lines_with(r.out, "AGREE ");
+        int a = 0, c = -1;
+        if (!agree.empty())
+            sscanf_s(agree[0].c_str(), "%d %d", &a, &c);
+        std::printf("| %s | %s | %s | %s |\n", v.name, claimed.empty() ? "(no report)" : claimed[0].c_str(),
+                    missed.empty() ? "(no report)" : missed[0].c_str(),
+                    c < 0 ? "no record" : (std::to_string(a) + " of " + std::to_string(c)).c_str());
+        details += "\n---- " + std::string(v.name) + ": " + v.what + " (exit " + std::to_string(r.exit) + ")\n";
+        for (const char* p : {"LEDGER", "REPLAY ", "REPLAYROLE ", "LOG ", "NEARMISS ", "SETUP ", "FAIL "})
+            for (const std::string& l : lines_with(r.out, p))
+                details += std::string(p) + l + "\n";
+        const bool ran = r.exit == 0 && !claimed.empty();
+        check(ran, std::string(v.name) + ": ran to its end without a crash (exit " + std::to_string(r.exit) + ")");
+        if (std::strcmp(v.name, "baseline") == 0) {
+            check(ran && !missed.empty() && missed[0] == "none", "baseline: every chain step claimed by its ledger");
+            check(ran && c > 0 && a == c, "baseline: the roles the live code wrote agree with the replay of its pass record (" +
+                                              std::to_string(a) + " of " + std::to_string(c) + ")");
+        } else if (ran && !missed.empty() && missed[0] != "none") {
+            std::printf("     expected suspect (reported, not failed): %s misses %s\n", v.name, missed[0].c_str());
+        }
+    }
+    std::printf("%s", details.c_str());
+    std::printf("%s (%d failed)\n", failures ? "FAILED" : "passed", failures);
+    return failures ? 1 : 0;
+}
