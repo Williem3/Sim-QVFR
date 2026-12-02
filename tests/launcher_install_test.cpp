@@ -616,10 +616,10 @@ int SIM_QVFR_TEST_MAIN() {
             put(next / "mod.json", R"({"id":"keep","version":"1.1.0","dll":"keep.dll"})");
             put(next / "keep.dll", "new dll");
             put(next / "user.cfg", "the release's cfg");
-            StagedMod staged;
-            staged.folder = next.wstring();
-            staged.id = L"keep";
-            const InstallResult up = add_staged_mod(mods.wstring(), staged, L"1.0.0");
+            StagedMod stagedMod;
+            stagedMod.folder = next.wstring();
+            stagedMod.id = L"keep";
+            const InstallResult up = add_staged_mod(mods.wstring(), stagedMod, L"1.0.0");
             const fs::path k = mods / "keep";
             check(up.ok && up.kept == 1 && read_text((k / "nvngx_dlssnr.dll").wstring()) == "the player's" &&
                       read_text((k / "keep.dll").wstring()) == "new dll" && read_text((k / "user.cfg").wstring()) == "the release's cfg",

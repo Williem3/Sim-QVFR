@@ -758,19 +758,19 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
     if (!launchProgram.empty()) {
         // The program it started is the game: followed from here on, as through the bootstrapper above (the program
         // may exit once the game runs, and the registrations must outlive it).
-        const PROCESS_INFORMATION game = started_by_bootstrapper(pi.hProcess, info.exeName, 90);
-        if (!game.dwProcessId) {
+        const PROCESS_INFORMATION started = started_by_bootstrapper(pi.hProcess, info.exeName, 90);
+        if (!started.dwProcessId) {
             followGame = false;
             say(L"  start:     " + std::wstring(info.exeName) + L" did not start within 90 s of " +
                 launchProgram.filename().wstring());
         } else {
-            say(L"  start:     " + std::wstring(info.exeName) + L" started (pid " + std::to_wstring(game.dwProcessId) + L")" +
-                (game.hProcess ? L"" : L"; its handle refused, so its exit won't be seen here"));
+            say(L"  start:     " + std::wstring(info.exeName) + L" started (pid " + std::to_wstring(started.dwProcessId) + L")" +
+                (started.hProcess ? L"" : L"; its handle refused, so its exit won't be seen here"));
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
             pi = {};
-            pi.hProcess = game.hProcess;
-            pi.dwProcessId = game.dwProcessId;
+            pi.hProcess = started.hProcess;
+            pi.dwProcessId = started.dwProcessId;
         }
     }
     if (registered && followGame && pi.hProcess) {
