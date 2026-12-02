@@ -33,6 +33,20 @@
 // - drain(): xrEndSession: a pending early wait joined, nothing kept. drop(): the kept frame forgotten.
 // After kFailLimit generated frames in a row fail at the runtime's xrEndFrame the pacer gives up for the session
 // (gave_up(); FramegenBlock::Failed).
+//
+// Split threads (FramegenThreads::Split: a game that waits on one thread and ends frames on another, ACE's sim and
+// GameThread, on its D3D12 composition: composedD3D12). The runtime must see wait, begin, end in order, and the game's
+// xrEndFrame for frame N may come after its xrWaitFrame for N+1 began on the other thread, so the slot between is made
+// on the ending thread, right after the game's xrEndFrame for frame N went to the runtime: split_slot() runs the
+// runtime's xrWaitFrame for it, its xrBeginFrame, the warp and its xrEndFrame. The game's next xrWaitFrame (on its own
+// thread) is held by the layer until that slot is submitted (owed(): a frame handed out while armed, its slot not yet
+// made), then split_wait() gives it the runtime's next wait. When split_slot's wait didn't end in a generated frame
+// (shouldRender false, a missed slot, xrBeginFrame failed) its state is the game's: handed to the game's next
+// xrWaitFrame (handoff), held to its wake-up there for a missed slot as on one thread. The slot's wait starts early, on
+// the layer's worker at the game's xrBeginFrame (split_began), joined on the ending thread; no late-frame cover; Fixed
+// 2x only (Automatic blocks: FramegenBlock::SplitAutomatic). The runtime still sees wait, begin, end in order: the
+// game's wait comes only after the slot's end, and the slot's wait only after the game's xrBeginFrame of the frame
+// before it. (The same design and names as the plain-eyes split threads of feature/framegen-plain-eyes, 6ae77eed.)
 #pragma once
 
 #include <algorithm>
@@ -57,10 +71,35 @@ enum class FramegenBlock {
     FrameGeneration,  // Cheeky's frame generation (fg=1)
     VectorXr,         // VectorXR's frame generation: its layer loaded, or xrEndFrame outnumbering xrBeginFrame
     Chained,          // the game chains structures into xrWaitFrame
-    OtherThread,      // the game waits on another thread than it ends frames on (the copy needs its D3D11 context)
+    OtherThread,      // the game waits on another thread than it ends frames on, not on a split-capable path
+                      // (framegen_threads: ACE's D3D12 composition is)
+    SplitAutomatic,   // split threads with Automatic 2x asked for: Fixed 2x only there for now
     AutomaticIdle,    // Automatic 2x: the game holds the full rate, so no frame is generated (FramegenAutomatic)
     Failed,           // the generated frames failed at the runtime: off for the session
 };
+
+// The threads the game waits and ends frames on (thread ids; 0 not seen yet):
+// - Same: one thread (LMU), or no frame ended yet: the pacer's wait() on the game's thread, as always.
+// - Split: a split-capable path on two threads (`splitCapable`: ACE's D3D12 composition, composedD3D12): the slot
+//   between on the ending thread (split_slot, split_wait).
+// Not split-capable (the D3D11 composition keeps its copy on the waiting thread) two threads block (OtherThread);
+// Automatic 2x on split threads blocks too (SplitAutomatic).
+enum class FramegenThreads { Same, Split };
+
+struct FramegenThreadChoice {
+    FramegenThreads threads = FramegenThreads::Same;
+    FramegenBlock block = FramegenBlock::None;
+};
+
+inline FramegenThreadChoice framegen_threads(uint32_t waitThread, uint32_t endThread, bool splitCapable, bool automatic) {
+    if (!endThread || endThread == waitThread)
+        return {FramegenThreads::Same, FramegenBlock::None};
+    if (!splitCapable)
+        return {FramegenThreads::Same, FramegenBlock::OtherThread};
+    if (automatic)
+        return {FramegenThreads::Same, FramegenBlock::SplitAutomatic};
+    return {FramegenThreads::Split, FramegenBlock::None};
+}
 
 struct FramegenGuards {
     bool wanted = false;
@@ -75,7 +114,8 @@ struct FramegenGuards {
     bool frameGeneration = false;
     bool vectorXr = false;
     bool chained = false;
-    bool otherThread = false;
+    uint32_t waitThread = 0, endThread = 0;  // the game's waiting thread and ending thread (framegen_threads)
+    bool automatic = false;                  // Automatic 2x asked for (split threads: Fixed 2x only)
     bool automaticIdle = false;  // Automatic 2x's decision (framegen.cpp framegen_automatic_idle)
     bool failed = false;
 };
@@ -99,8 +139,9 @@ inline FramegenBlock framegen_block(const FramegenGuards& g) {
         return FramegenBlock::VectorXr;
     if (g.chained)
         return FramegenBlock::Chained;
-    if (g.otherThread)
-        return FramegenBlock::OtherThread;
+    if (const FramegenThreadChoice t = framegen_threads(g.waitThread, g.endThread, g.composedD3D12, g.automatic);
+        t.block != FramegenBlock::None)
+        return t.block;
     if (g.automaticIdle)
         return FramegenBlock::AutomaticIdle;
     if (g.failed)
@@ -121,7 +162,12 @@ inline const char* framegen_log_line(FramegenBlock b) {
     case FramegenBlock::FrameGeneration: return "framegen: off (Cheeky's frame generation is on)";
     case FramegenBlock::VectorXr: return "framegen: off (VectorXR frame generation)";
     case FramegenBlock::Chained: return "framegen: off (the game chains structures into xrWaitFrame)";
-    case FramegenBlock::OtherThread: return "framegen: off (the game waits for frames on another thread than it ends them)";
+    case FramegenBlock::OtherThread:
+        return "framegen: off (the game waits for frames on another thread than it ends them; only ACE's D3D12 composition "
+               "makes the slot between on the ending thread)";
+    case FramegenBlock::SplitAutomatic:
+        return "framegen: off (the game waits for frames on another thread than it ends them: Automatic 2x isn't supported "
+               "there yet, Fixed 2x is)";
     case FramegenBlock::AutomaticIdle: return "framegen: Automatic at the full rate (the game holds the refresh; nothing generated)";
     case FramegenBlock::Failed: return "framegen: off for this session (the generated frames failed at the runtime)";
     }
@@ -302,6 +348,16 @@ public:
         int64_t lateNs = 0, lateMaxNs = 0, beginNs = 0, beginMaxNs = 0, endNs = 0, endMaxNs = 0;
         uint64_t throttled = 0;  // missed slots whose state came before its wake-up: the game held to it
         int64_t throttledNs = 0, throttledMaxNs = 0;
+        int64_t firstWaitMaxNs = 0;  // the slot between's wait, the longest
+        // Split threads: slots run on the ending thread (generated, failed or handed to the game), and of those the
+        // runtime's state handed to the game's next wait; frames ended with a slot owed but none made (not kept, or
+        // disarmed); kept frames ended with no slot owed (out of order: the game's wait let go, or a frame waited
+        // before arming); the ending thread's whole time in a slot (the runtime's wait, begin, warp, end).
+        uint64_t splitSlots = 0, splitHandoffs = 0, splitNoSlot = 0, splitUnowed = 0;
+        int64_t splitSlotNs = 0, splitSlotMaxNs = 0;
+        // The game's xrWaitFrame held for the slot (split threads): how often, how long; let go with no xrEndFrame.
+        uint64_t splitHeld = 0, splitLetGo = 0;
+        int64_t splitHeldNs = 0, splitHeldMaxNs = 0;
     };
     static constexpr int64_t kThrottleMinNs = 200'000;  // closer to the wake-up than this: not held
     static constexpr double kCoverPeriods = 2.5;         // a late-frame cover up to this far past the kept frame's
@@ -321,6 +377,7 @@ public:
                 stats_.intervalMaxNs = d;
         }
         lastEndNs_ = now;
+        endedTime_ = displayTime;
         if (XR_FAILED(result)) {
             kept_ = false;
             return;
@@ -393,6 +450,7 @@ public:
     // xrEndSession: a pending early wait joined (its frame goes with the session), nothing kept. True: one was pending.
     bool drain(const Runtime& rt) {
         kept_ = false;
+        owed_ = handoff_ = false;
         if (!pending_)
             return false;
         pending_ = false;
@@ -405,6 +463,8 @@ public:
     // A new session: everything again, the failures too (drain() first).
     void reset() {
         kept_ = failedOut_ = pending_ = false;
+        owed_ = handoff_ = false;
+        owedTime_ = endedTime_ = 0;
         failsInRow_ = 0;
         lastEndNs_ = 0;
         lastRealTime_ = 0;
@@ -421,6 +481,154 @@ public:
         std::nth_element(v.begin(), v.begin() + n / 2, v.begin() + n);
         return v[n / 2];
     }
+    // Split threads, on the ending thread right after real_ended(): the slot between owed for the frame just ended
+    // (the runtime's wait, begin, the warp, end), or its state kept for the game's next wait (handoff). False: no slot
+    // was owed, or none made (nothing kept, disarmed, given up: the game's next wait is its own).
+    bool split_slot(bool armed, const Runtime& rt, Waited& out) {
+        out = {};
+        // The slot owed is this frame's (its display time the one handed out): another's (an xrEndFrame after the hold
+        // let go, the next frame already handed out) stays owed, its early wait left pending.
+        if (owed_ && endedTime_ != owedTime_) {
+            if (kept_)
+                ++stats_.splitUnowed;
+            kept_ = false;
+            return false;
+        }
+        const bool make = owed_ && armed && kept_ && !failedOut_;
+        if (!owed_ && kept_)
+            ++stats_.splitUnowed;  // a kept frame with no slot owed: its wait didn't come through split_wait
+        else if (owed_ && !make)
+            ++stats_.splitNoSlot;
+        owed_ = kept_ = false;
+        if (!make && !pending_)
+            return false;
+        // The slot's wait: the early one (started at the game's xrBeginFrame, split_began) joined, or inline.
+        const int64_t t0 = clock_();
+        XrFrameState first{XR_TYPE_FRAME_STATE};
+        XrResult r = XR_SUCCESS;
+        int64_t startNs = t0, returned = 0;
+        if (pending_) {
+            pending_ = false;
+            out.early = true;
+            startNs = earlyStartNs_;
+            r = rt.joinWait(first, returned);
+        } else {
+            r = rt.wait(first);
+            returned = clock_();
+        }
+        out.firstWaitNs = clock_() - t0;
+        if (!make) {  // an early wait and no slot to make: its state the game's next wait's
+            if (XR_SUCCEEDED(r)) {
+                out.kind = Kind::Joined;
+                ++stats_.joined;
+                copy_state(first, handoffState_);
+                handoff_ = true;
+                handoffWaited_ = out;
+                ++stats_.splitHandoffs;
+            } else {
+                out.kind = Kind::PassThrough;
+                out.generatedResult = r;
+                ++stats_.passThrough;
+            }
+            return true;
+        }
+        ++stats_.splitSlots;
+        if (out.early)
+            ++stats_.early;
+        if (XR_FAILED(r)) {  // no frame waited: the game's next wait is its own
+            out.kind = Kind::PassThrough;
+            out.generatedResult = r;
+            ++stats_.passThrough;
+        } else {
+            fill(rt, first, startNs, returned, handoffState_, out, true);
+            if (out.kind != Kind::Generated) {
+                handoff_ = true;
+                handoffWaited_ = out;
+                ++stats_.splitHandoffs;
+            }
+        }
+        add(clock_() - t0, stats_.splitSlotNs, stats_.splitSlotMaxNs);
+        return true;
+    }
+    // Split threads, the game's xrWaitFrame once its hold is over (owed() false): the state handed over by split_slot
+    // (a missed slot's held to its wake-up), or the runtime's wait as it is. A frame handed out armed and to be
+    // rendered owes its slot between.
+    XrResult split_wait(bool armed, const Runtime& rt, XrFrameState& state, Waited& out) {
+        out = {};
+        if (pending_) {  // an early wait whose slot was let go (no xrEndFrame in time): its state the game's
+            pending_ = false;
+            const int64_t t0 = clock_();
+            XrFrameState first{XR_TYPE_FRAME_STATE};
+            int64_t returned = 0;
+            const XrResult r = rt.joinWait(first, returned);
+            out.early = true;
+            out.firstWaitNs = clock_() - t0;
+            handoff_ = false;
+            if (XR_FAILED(r)) {
+                out.kind = Kind::PassThrough;
+                ++stats_.passThrough;
+                owed_ = false;
+                return r;
+            }
+            out.kind = Kind::Joined;
+            ++stats_.joined;
+            copy_state(first, state);
+            gameWaitNs_ = clock_();
+            owed_ = armed && state.shouldRender;
+            owedTime_ = state.predictedDisplayTime;
+            return r;
+        }
+        if (handoff_) {
+            handoff_ = false;
+            out = handoffWaited_;
+            copy_state(handoffState_, state);
+            if (out.kind == Kind::Missed && out.wakeKnown) {
+                const int64_t wake = handoffState_.predictedDisplayTime - lead();
+                const int64_t now = clock_();
+                const XrDuration period = handoffState_.predictedDisplayPeriod;
+                if (rt.sleepUntil && wake > now + kThrottleMinNs && wake - now < 2 * period) {
+                    rt.sleepUntil(wake);
+                    out.throttledNs = clock_() - now;
+                    ++stats_.throttled;
+                    add(out.throttledNs, stats_.throttledNs, stats_.throttledMaxNs);
+                }
+            }
+            gameWaitNs_ = clock_();
+            owed_ = armed && state.shouldRender;
+            owedTime_ = state.predictedDisplayTime;
+            return XR_SUCCESS;
+        }
+        out.kind = Kind::Real;
+        const int64_t t0 = clock_();
+        const XrResult r = rt.wait(state);
+        if (XR_SUCCEEDED(r))
+            game_waited(state, clock_() - t0 > kThrottleMinNs);  // a wait that held: it returned at the wake-up
+        owed_ = XR_SUCCEEDED(r) && armed && state.shouldRender;
+        owedTime_ = state.predictedDisplayTime;
+        return r;
+    }
+    // Split threads, the game's xrBeginFrame succeeded for a frame that owes its slot: the runtime's wait for that slot
+    // starts on the layer's worker (as began() on one thread), joined by split_slot on the ending thread.
+    void split_began(const Runtime& rt) {
+        if (!owed_ || pending_ || failedOut_ || !rt.startWait || !rt.joinWait)
+            return;
+        earlyStartNs_ = clock_();
+        rt.startWait();
+        pending_ = true;
+    }
+    // Split threads: the game's xrWaitFrame was held `heldNs` for the slot; `letGo`: its xrEndFrame never came within
+    // the hold's limit, the slot forgotten (the game waits on its own; that frame's end then makes none).
+    void split_held(int64_t heldNs, bool letGo) {
+        ++stats_.splitHeld;
+        add(heldNs, stats_.splitHeldNs, stats_.splitHeldMaxNs);
+        if (letGo) {
+            ++stats_.splitLetGo;
+            owed_ = false;
+        }
+    }
+    bool owed() const { return owed_; }
+    bool handoff() const { return handoff_; }
+
     bool kept() const { return kept_; }
     bool pending() const { return pending_; }
     bool gave_up() const { return failedOut_; }
@@ -454,8 +662,11 @@ private:
 
     // The slot between (the runtime's state `first`, returned at `returnedNs`) filled with the kept frame, then the
     // game's own wait; or `first` given to the game.
+    // `split` (split threads, on the ending thread): no late-frame cover, no hold to a missed slot's wake-up (the game's
+    // wait does it), no wait for the game's slot (the game's own, split_wait); a state not generated is left in `state`
+    // for the game.
     XrResult fill(const Runtime& rt, const XrFrameState& first, int64_t startNs, int64_t returnedNs, XrFrameState& state,
-                  Waited& out) {
+                  Waited& out, bool split = false) {
         const XrDuration period = first.predictedDisplayPeriod;
         if (!first.shouldRender) {
             ++stats_.passThrough;
@@ -468,7 +679,7 @@ private:
         const double ahead = period > 0 ? static_cast<double>(first.predictedDisplayTime - lastRealTime_) /
                                               static_cast<double>(period)
                                         : 0.0;
-        if (period > 0 && ahead > 1.5 && cover && ahead <= kCoverPeriods) {
+        if (period > 0 && ahead > 1.5 && cover && !split && ahead <= kCoverPeriods) {
             out.cover = true;
             out.periodsAhead = ahead;
             ++stats_.covered;
@@ -485,7 +696,7 @@ private:
                 out.wakeKnown = true;
                 out.returnedBeforeWakeNs = wake - returnedNs;
                 const int64_t now = clock_();
-                if (rt.sleepUntil && wake > now + kThrottleMinNs && wake - now < 2 * period) {
+                if (!split && rt.sleepUntil && wake > now + kThrottleMinNs && wake - now < 2 * period) {
                     rt.sleepUntil(wake);
                     out.throttledNs = clock_() - now;
                     ++stats_.throttled;
@@ -519,12 +730,22 @@ private:
             failsInRow_ = 0;
             ++stats_.generated;
         }
+        if (split) {
+            out.kind = Kind::Generated;
+            stats_.firstWaitNs += out.firstWaitNs;
+            stats_.firstWaitMaxNs = std::max(stats_.firstWaitMaxNs, out.firstWaitNs);
+            add(out.lateNs, stats_.lateNs, stats_.lateMaxNs);
+            add(out.beginNs, stats_.beginNs, stats_.beginMaxNs);
+            add(out.endNs, stats_.endNs, stats_.endMaxNs);
+            return XR_SUCCESS;
+        }
         const XrResult second = rt.wait(state);
         out.secondWaitNs = clock_() - t3;
         if (XR_SUCCEEDED(second))
             game_waited(state, out.secondWaitNs > kThrottleMinNs);  // a wait that held: it returned at the wake-up
         out.kind = Kind::Generated;
         stats_.firstWaitNs += out.firstWaitNs;
+        stats_.firstWaitMaxNs = std::max(stats_.firstWaitMaxNs, out.firstWaitNs);
         stats_.secondWaitNs += out.secondWaitNs;
         add(out.lateNs, stats_.lateNs, stats_.lateMaxNs);
         add(out.beginNs, stats_.beginNs, stats_.beginMaxNs);
@@ -545,6 +766,13 @@ private:
     uint64_t leadCount_ = 0;
     int64_t gameWaitNs_ = 0;    // when the game last got a state
     int64_t earlyStartNs_ = 0;  // when the pending early wait started
+    // Split threads: a frame handed to the game armed whose slot between isn't made yet; the runtime's state from the
+    // slot's wait kept for the game's next wait (and that slot's record).
+    bool owed_ = false;
+    XrTime owedTime_ = 0, endedTime_ = 0;  // the owing frame's display time; the last xrEndFrame's
+    bool handoff_ = false;
+    XrFrameState handoffState_{XR_TYPE_FRAME_STATE};
+    Waited handoffWaited_;
 };
 
 }  // namespace simqvfr::layer

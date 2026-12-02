@@ -4,8 +4,12 @@
 // frame (framegen_wait, layerWaitFrame): each projection view's image into a swapchain of the layer's own, the
 // composed eyes extrapolated half a game frame on along the game's vectors (layer/framegen_warp.h, kWarpShader), the
 // other views copied, the other layers (helmet, overlay, menu quads) submitted again as they were.
+// Split threads (ACE's D3D12 composition, a game that waits on one thread and ends on another): the slot between is
+// made in framegen_real_ended on the ending thread instead, the game's next xrWaitFrame held in framegen_wait until it
+// went out (fg.splitCv). The same design as the plain-eyes split threads (feature/framegen-plain-eyes, 6ae77eed).
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdio>
@@ -368,7 +372,23 @@ struct Framegen {
     };
     EyeRecord eyeRecord[2];
     bool headLogged = false;
+    // Split threads (framegen.h FramegenThreads::Split): the game's xrWaitFrame held on splitCv (with fg.mutex) until
+    // the ending thread made the slot owed; whether framegen_wait last chose that path; the game's threads (waiting,
+    // beginning; endThread above); the session (the ending thread's runtime calls); the first slots and let-gos logged
+    // in detail; the last generated slot's display time (the ring's nextPeriods from the game's own wait after it).
+    std::condition_variable_any splitCv;
+    bool split = false;
+    std::atomic<DWORD> waitThread{0}, beginThread{0};
+    XrSession session = XR_NULL_HANDLE;
+    bool splitLogged = false, splitCoverLogged = false, splitBeginLogged = false;
+    int splitSlotsLogged = 0, splitLetGoLogged = 0;
+    XrTime splitGeneratedTime = 0;
 } fg;
+
+// The game's xrWaitFrame held at most this long for its slot between (split threads): past it the game's xrEndFrame
+// isn't coming in step (a load, a stall, or an engine that ends after its next wait), so the game waits on its own.
+constexpr int64_t kSplitHoldLimitMs = 150;
+constexpr int kSplitSlotsLogged = 5, kSplitLetGoLogged = 10;
 
 
 size_t layer_size(XrStructureType type) {
@@ -1663,6 +1683,23 @@ void log_stats() {
     fg.gpu.sumMs = 0;
     fg.gpu.count = 0;
     framegen_d3d12_log_stats();
+    if (s.splitSlots || s.splitHeld || s.splitNoSlot || s.splitUnowed)
+        logf("framegen: split threads (the game waits on thread %lu, ends on %lu): %llu slots between made on the ending "
+             "thread (%llu generated, %llu refused by the runtime, %llu whose state went to the game's next wait: missed or "
+             "pass-through); the ending thread's time in a slot %.2f ms (longest %.2f): the runtime's wait %.2f ms "
+             "(longest %.2f), begun %.2f ms after it returned (longest %.2f), xrBeginFrame %.2f ms (longest %.2f), warp and "
+             "xrEndFrame %.2f ms (longest %.2f); the game's xrWaitFrame held for its slot %llu times, %.2f ms on average "
+             "(longest %.2f), let go after %lld ms with no xrEndFrame %llu; frames ended with a slot owed but none made "
+             "(not kept, disarmed) %llu; kept frames ended with no slot owed (out of order) %llu",
+             static_cast<unsigned long>(fg.waitThread.load()), static_cast<unsigned long>(fg.endThread.load()),
+             static_cast<unsigned long long>(s.splitSlots), static_cast<unsigned long long>(s.generated),
+             static_cast<unsigned long long>(s.failed), static_cast<unsigned long long>(s.splitHandoffs),
+             ms(s.splitSlotNs, s.splitSlots), msMax(s.splitSlotMaxNs), ms(s.firstWaitNs, slots), msMax(s.firstWaitMaxNs),
+             ms(s.lateNs, slots), msMax(s.lateMaxNs), ms(s.beginNs, slots), msMax(s.beginMaxNs), ms(s.endNs, slots),
+             msMax(s.endMaxNs), static_cast<unsigned long long>(s.splitHeld), ms(s.splitHeldNs, s.splitHeld),
+             msMax(s.splitHeldMaxNs), static_cast<long long>(kSplitHoldLimitMs),
+             static_cast<unsigned long long>(s.splitLetGo), static_cast<unsigned long long>(s.splitNoSlot),
+             static_cast<unsigned long long>(s.splitUnowed));
 }
 
 // Holds the calling thread until fg_qpc_ns() reads `untilNs`: a high-resolution timer for all but the last
@@ -1833,6 +1870,49 @@ void framegen_real_ended(XrResult result, XrTime displayTime, bool kept) {
         fg.realTime = displayTime;
     }
     fg.pacer.real_ended(result, displayTime, kept);
+    // Split threads (framegen.h): the slot between owed for this frame made here, on the ending thread, then the game's
+    // xrWaitFrame held for it let go.
+    if (fg.pacer.owed() || (fg.split && (fg.pacer.kept() || fg.pacer.pending()))) {
+        FramegenPacer::Waited w;
+        const XrTime realTime = displayTime;
+        const bool ran = fg.pacer.split_slot(fg.armed && fg.split, runtime_for(fg.session), w);
+        fg.kept = KeptFrame{};  // shown, skipped or not owed: the textures it holds let go
+        if (ran && w.kind == FramegenPacer::Kind::Generated)
+            fg.splitGeneratedTime = w.generatedTime;
+        if (ran && fg.splitSlotsLogged < kSplitSlotsLogged) {
+            ++fg.splitSlotsLogged;
+            const auto ms = [](int64_t ns) { return static_cast<double>(ns) / 1e6; };
+            char what[200];
+            if (w.kind == FramegenPacer::Kind::Generated)
+                std::snprintf(what, sizeof(what),
+                              "generated at display time %lld (%.2f periods past frame N's): xrBeginFrame %.2f ms, warp "
+                              "and xrEndFrame %.2f ms (result %d)",
+                              static_cast<long long>(w.generatedTime),
+                              fg.runtimePeriodNs > 0 ? static_cast<double>(w.generatedTime - realTime) /
+                                                           static_cast<double>(fg.runtimePeriodNs)
+                                                     : 0.0,
+                              ms(w.beginNs), ms(w.endNs), w.generatedResult);
+            else if (w.kind == FramegenPacer::Kind::Missed)
+                std::snprintf(what, sizeof(what),
+                              "missed (its state %.2f periods past frame N's: the frame came too late for the slot "
+                              "after it): that state handed to the game's next xrWaitFrame",
+                              w.periodsAhead);
+            else if (w.kind == FramegenPacer::Kind::Joined)
+                std::snprintf(what, sizeof(what),
+                              "no slot to make (the frame not kept, or disarmed): the early wait's state handed to the "
+                              "game's next xrWaitFrame");
+            else
+                std::snprintf(what, sizeof(what),
+                              "pass-through (shouldRender false, xrBeginFrame failed, or the wait failed: %d): the "
+                              "game's next xrWaitFrame gets the state or waits on its own",
+                              w.generatedResult);
+            logf("framegen: split slot %d of %d logged (made on thread %lu, the ending thread): frame N (display time "
+                 "%lld) ended; the runtime's wait for the slot between held %.2f ms (%s); %s",
+                 fg.splitSlotsLogged, kSplitSlotsLogged, static_cast<unsigned long>(GetCurrentThreadId()),
+                 static_cast<long long>(realTime), ms(w.firstWaitNs), w.early ? "the early one, joined" : "inline", what);
+        }
+        fg.splitCv.notify_all();
+    }
 }
 
 void framegen_game_waited(int64_t predictedDisplayPeriod, double waitMs) {
@@ -1980,13 +2060,18 @@ bool framegen_wait(XrSession session, const XrFrameWaitInfo* info, XrFrameState*
     g.frameGeneration = frame_generation_set();
     g.vectorXr = vectorXr;
     g.chained = (info && info->next) || state->next;
-    const DWORD endThread = fg.endThread.load();
-    g.otherThread = endThread && endThread != GetCurrentThreadId();
+    g.waitThread = GetCurrentThreadId();
+    g.endThread = fg.endThread.load();
+    fg.waitThread = g.waitThread;
+    g.automatic = warpSettings.automatic;
     g.automaticIdle = framegen_automatic_idle();
-    std::lock_guard guard(fg.mutex);
+    const int64_t entryNs = fg_qpc_ns();  // (split threads: the game's hold for its slot counts from here)
+    std::unique_lock guard(fg.mutex);
+    fg.session = session;
     g.failed = fg.pacer.gave_up();
     const FramegenBlock b = framegen_block(g);
-    log_threads_once(endThread, g.otherThread);
+    const FramegenThreadChoice threads = framegen_threads(g.waitThread, g.endThread, g.composedD3D12, g.automatic);
+    log_threads_once(g.endThread, g.endThread && g.endThread != g.waitThread);
     if (b != fg.shown && b == FramegenBlock::None && g.composedD3D12)
         log_line(framegen_d3d12_log_line());
     if (b != fg.shown) {
@@ -1994,13 +2079,78 @@ bool framegen_wait(XrSession session, const XrFrameWaitInfo* info, XrFrameState*
         fg.shown = b;
     }
     fg.armed = b == FramegenBlock::None;
+    fg.split = fg.armed && threads.threads == FramegenThreads::Split;
+    if (fg.split && !fg.splitLogged) {
+        fg.splitLogged = true;
+        logf("framegen: split threads: the game waits for frames on thread %lu and ends them on thread %lu: the slot "
+             "between is made on the ending thread right after the game's xrEndFrame (the runtime's xrWaitFrame, "
+             "xrBeginFrame, the warp, xrEndFrame), the game's next xrWaitFrame held until it is submitted (at most %lld "
+             "ms; the slot's wait started early on the layer's worker at the game's xrBeginFrame); Fixed 2x",
+             static_cast<unsigned long>(g.waitThread), static_cast<unsigned long>(g.endThread),
+             static_cast<long long>(kSplitHoldLimitMs));
+        if (fg.pacer.cover && !fg.splitCoverLogged) {
+            fg.splitCoverLogged = true;
+            log_line("framegen: split threads: late-frame cover (framegen_cover=1) isn't on split threads yet: a "
+                     "refresh-late frame's next slot is the game's (counted as a missed slot)");
+        }
+    }
+    // Split threads: a slot between owed (the frame handed out last, armed), or its state handed over: the game's
+    // wait goes the split way whatever the decision now (the ending thread finds the slot owed, or the runtime has a
+    // wait the game's frame must begin).
+    const bool splitPath = fg.split || fg.pacer.owed() || fg.pacer.handoff();
     // Disarmed with an early wait pending: its state is the game's (the runtime has a wait not yet begun).
-    if (!fg.armed && !fg.pacer.pending()) {
+    if (!fg.armed && !fg.pacer.pending() && !splitPath) {
         if (fg.pacer.kept())
             forget_kept();
         return false;
     }
     const FramegenPacer::Runtime rt = runtime_for(session);
+    if (splitPath) {
+        // Held until the ending thread made the slot owed for the game's last frame (or let go at the limit: its
+        // xrEndFrame isn't coming in step).
+        bool letGo = false;
+        if (fg.pacer.owed() &&
+            !fg.splitCv.wait_for(guard, std::chrono::milliseconds(kSplitHoldLimitMs), [] { return !fg.pacer.owed(); }))
+            letGo = true;
+        const int64_t heldNs = fg_qpc_ns() - entryNs;
+        if (letGo || heldNs > FramegenPacer::kThrottleMinNs)
+            fg.pacer.split_held(heldNs, letGo);
+        if (letGo && fg.splitLetGoLogged < kSplitLetGoLogged) {
+            ++fg.splitLetGoLogged;
+            logf("framegen: split threads: the game's xrWaitFrame held %.1f ms for its slot between and the game's "
+                 "xrEndFrame for its last frame hadn't come (let go %d of %d logged): the game waits on its own; that "
+                 "frame's end makes no slot",
+                 static_cast<double>(heldNs) / 1e6, fg.splitLetGoLogged, kSplitLetGoLogged);
+        }
+        const int64_t t0 = qpc_now();
+        FramegenPacer::Waited w;
+        result = fg.pacer.split_wait(fg.armed, rt, *state, w);
+        waitMs = (qpc_now() - t0) * cpu.msPerTick + static_cast<double>(heldNs) / 1e6;
+        if (XR_SUCCEEDED(result) && state->shouldRender && w.kind != FramegenPacer::Kind::PassThrough)
+            frame_latency_waited(state->predictedDisplayTime, fg.armed);
+        if (fg.splitGeneratedTime > 0 && w.kind == FramegenPacer::Kind::Real && XR_SUCCEEDED(result) &&
+            fg.ringCount > 0 && state->predictedDisplayPeriod > 0) {
+            // The runtime's next slot after the generated one (the game's): one period on, or a refresh skipped after it.
+            Framegen::SlotRecord& r = fg.ring[(fg.ringCount - 1) % Framegen::kRing];
+            if (r.slot == fg.splitGeneratedTime)
+                r.nextPeriods = static_cast<double>(state->predictedDisplayTime - fg.splitGeneratedTime) /
+                                static_cast<double>(state->predictedDisplayPeriod);
+        }
+        fg.splitGeneratedTime = 0;
+        if (w.kind == FramegenPacer::Kind::Missed) {
+            log_miss(w);
+            Framegen::SlotRecord m;
+            m.missed = true;
+            m.atMs = static_cast<int64_t>(static_cast<double>(qpc_now()) * cpu.msPerTick);
+            m.real = fg.realTime;
+            m.previousReal = fg.previousRealTime;
+            ring_add(m);
+        }
+        const FramegenPacer::Stats& s = fg.pacer.stats();
+        if (s.real + s.generated + s.missed + s.passThrough >= 900)
+            log_stats();
+        return true;
+    }
     const int64_t t0 = qpc_now();
     FramegenPacer::Waited w;
     result = fg.pacer.wait(fg.armed, rt, *state, w);
@@ -2037,19 +2187,37 @@ void framegen_began(XrSession session) {
     if (!experiment.framegen)
         return;
     std::lock_guard guard(fg.mutex);
-    if (fg.armed || framegen_automatic_idle())  // (Automatic at the full rate: the real frame's GPU time, its need)
+    const DWORD self = GetCurrentThreadId();
+    fg.beginThread = self;
+    // Split threads: the real frame's GPU time only where the frame also ends (as on plain eyes; the D3D11On12 context
+    // is the layer's own, but the timestamps mark the ending thread's frame); the early wait for the slot between starts
+    // here too, joined on the ending thread (split_began).
+    const bool contextHere = !fg.split || self == fg.endThread.load();
+    if (fg.split && !fg.splitBeginLogged) {
+        fg.splitBeginLogged = true;
+        logf("framegen: split threads: the game begins its frames on thread %lu (%s)", static_cast<unsigned long>(self),
+             contextHere ? "the ending thread: the real frame's GPU time measured there"
+                         : "not the ending thread: the real frame's GPU time not measured");
+    }
+    if (contextHere && (fg.armed || framegen_automatic_idle()))  // (Automatic at the full rate: the real frame's GPU time)
         frame_gpu_mark(true);
     fg.previousBeginNs = fg.beginNs;  // the game's frame starts: its simulation's step (gameFraction)
     fg.beginNs = fg_qpc_ns();
-    fg.pacer.began(fg.armed, runtime_for(session));
+    if (fg.split)
+        fg.pacer.split_began(runtime_for(session));
+    else
+        fg.pacer.began(fg.armed, runtime_for(session));
 }
 
 void framegen_session_ended(XrSession session) {
     frame_latency_end();
     std::lock_guard guard(fg.mutex);
-    if (fg.pacer.drain(runtime_for(session)))
+    if (fg.pacer.owed() || fg.pacer.handoff())
+        log_line("framegen: split threads: a slot between owed or a state handed over dropped at xrEndSession");
+    if (fg.pacer.drain(runtime_for(session)))  // (clears the split threads' owed slot and handover too)
         log_line("framegen: an early wait joined at xrEndSession");
     forget_kept();
+    fg.splitCv.notify_all();  // a wait held for its slot goes on its own
 }
 
 void framegen_session_destroyed() {
@@ -2081,6 +2249,12 @@ void framegen_session_destroyed() {
     fg.threadsLogged = false;
     fg.eyeRecord[0] = fg.eyeRecord[1] = Framegen::EyeRecord{};
     fg.headLogged = false;
+    fg.split = fg.splitLogged = fg.splitCoverLogged = fg.splitBeginLogged = false;
+    fg.splitSlotsLogged = fg.splitLetGoLogged = 0;
+    fg.splitGeneratedTime = 0;
+    fg.waitThread = fg.beginThread = 0;
+    fg.session = XR_NULL_HANDLE;
+    fg.splitCv.notify_all();
 }
 
 namespace {

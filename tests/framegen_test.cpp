@@ -179,6 +179,36 @@ struct Run {
                 return false;
         return true;
     }
+    // One game frame on split threads, in the order the layer's hold makes: its xrWaitFrame (the waiting thread,
+    // split_wait once its slot went out), `beforeBeginNs`, its begin (split_began), `workNs`, its end on the ending
+    // thread, then the slot between there (split_slot). `ended` false: its xrEndFrame doesn't come before the next
+    // wait (the hold let go: split_held), and comes late, after that wait.
+    std::vector<FramegenPacer::Kind> slotKinds;
+    int splitEnds = 0;
+    void split_frame(int64_t workNs, bool armed = true, int64_t beforeBeginNs = 0) {
+        XrFrameState s{XR_TYPE_FRAME_STATE};
+        FramegenPacer::Waited w;
+        const XrResult r = pacer.split_wait(armed, calls, s, w);
+        kinds.push_back(w.kind);
+        if (XR_FAILED(r)) {
+            ++gameErrors;
+            return;
+        }
+        if (rt.now < s.predictedDisplayTime - 2 * kPeriod - 100'000)
+            ++earlyStarts;
+        rt.now += beforeBeginNs;
+        if (XR_FAILED(rt.begin())) {
+            ++gameErrors;
+            return;
+        }
+        pacer.split_began(calls);
+        rt.now += workNs;
+        const XrResult e = rt.end(s.predictedDisplayTime, false);
+        ++splitEnds;
+        pacer.real_ended(e, s.predictedDisplayTime, s.shouldRender == XR_TRUE);
+        FramegenPacer::Waited sw;
+        slotKinds.push_back(pacer.split_slot(armed, calls, sw) ? sw.kind : FramegenPacer::Kind::Real);
+    }
 };
 
 }  // namespace
@@ -194,7 +224,8 @@ int SIM_QVFR_TEST_MAIN() {
         g.vectors = true;
         check(framegen_block(g) == FramegenBlock::NotComposited, "off without the layer's composition");
         g.composited = true;
-        g.nativeQuad = g.turbo = g.frameGeneration = g.vectorXr = g.chained = g.otherThread = g.failed = true;
+        g.nativeQuad = g.turbo = g.frameGeneration = g.vectorXr = g.chained = g.failed = true;
+        g.waitThread = 100, g.endThread = 200;  // two threads, on the D3D11 composition
         g.automaticIdle = true;
         check(framegen_block(g) == FramegenBlock::NativeQuad, "off under native quad views");
         g.nativeQuad = false;
@@ -206,8 +237,8 @@ int SIM_QVFR_TEST_MAIN() {
         g.vectorXr = false;
         check(framegen_block(g) == FramegenBlock::Chained, "off with chained structures");
         g.chained = false;
-        check(framegen_block(g) == FramegenBlock::OtherThread, "off with the wait on another thread");
-        g.otherThread = false;
+        check(framegen_block(g) == FramegenBlock::OtherThread, "off with the wait on another thread (the D3D11 composition)");
+        g.endThread = 100;
         g.automaticIdle = true;
         check(framegen_block(g) == FramegenBlock::AutomaticIdle, "idle while Automatic finds the full rate held");
         g.automaticIdle = false;
@@ -228,15 +259,203 @@ int SIM_QVFR_TEST_MAIN() {
         g.vectors = true;
         check(framegen_block(g) == FramegenBlock::None, "armed once the game's mod delivers vectors");
     }
+    {  // The threads (framegen_threads): one thread as always; ACE's D3D12 composition on two threads split; else blocked.
+        using T = FramegenThreads;
+        check(framegen_threads(100, 0, true, false).threads == T::Same &&
+                  framegen_threads(100, 0, true, false).block == FramegenBlock::None,
+              "threads: no frame ended yet: the same thread assumed");
+        check(framegen_threads(100, 100, false, true).threads == T::Same &&
+                  framegen_threads(100, 100, false, true).block == FramegenBlock::None,
+              "threads: LMU (the D3D11 composition, one thread, Automatic too): the same thread, unchanged");
+        check(framegen_threads(54904, 54508, true, false).threads == T::Split &&
+                  framegen_threads(54904, 54508, true, false).block == FramegenBlock::None,
+              "threads: ACE (its D3D12 composition, waits on 54904, ends on 54508): split threads");
+        check(framegen_threads(54904, 54508, false, false).block == FramegenBlock::OtherThread,
+              "threads: the D3D11 composition on two threads: still blocked (its copy is on the waiting thread)");
+        check(framegen_threads(54904, 54508, true, true).block == FramegenBlock::SplitAutomatic,
+              "threads: split threads with Automatic: blocked (Fixed 2x only there)");
+        check(std::string(framegen_log_line(FramegenBlock::SplitAutomatic)).find("Automatic 2x isn't supported") !=
+                      std::string::npos &&
+                  std::string(framegen_log_line(FramegenBlock::OtherThread)).find("ending thread") != std::string::npos,
+              "threads: the two off lines say why");
+        // Through the guards: ACE's facts (its D3D12 composition, vectors, two threads) armed; Automatic blocks; the
+        // D3D11 composition on two threads stays OtherThread; one thread armed as before.
+        FramegenGuards g;
+        g.wanted = g.cpuSettings = g.vectors = g.composedD3D12 = true;
+        g.waitThread = 54904, g.endThread = 54508;
+        check(framegen_block(g) == FramegenBlock::None, "guards: ACE on split threads armed (Fixed 2x)");
+        g.automatic = true;
+        check(framegen_block(g) == FramegenBlock::SplitAutomatic, "guards: split threads with Automatic: blocked");
+        g.automatic = false;
+        g.chained = true;
+        check(framegen_block(g) == FramegenBlock::Chained, "guards: the guards before the threads' still first");
+        g.chained = false;
+        g.composedD3D12 = false;
+        g.composited = true;
+        check(framegen_block(g) == FramegenBlock::OtherThread, "guards: the D3D11 composition on two threads: OtherThread");
+        g.endThread = 54904;
+        check(framegen_block(g) == FramegenBlock::None, "guards: the D3D11 composition on one thread: armed as before");
+    }
+    {  // Split threads, a game at 1.3 periods (wait on one thread, end on the other): every slot filled on the ending
+       // thread, the runtime's order kept, the game's own wait after each generated slot.
+        for (const bool early : {true, false}) {
+            Run run(early);
+            for (int i = 0; i < 200; ++i)
+                run.split_frame(kPeriod * 13 / 10);
+            const FramegenPacer::Stats& s = run.pacer.stats();
+            const std::string at = early ? "split, early wait, 1.3 periods: " : "split, inline wait, 1.3 periods: ";
+            check(run.rt.violations == 0 && run.gameErrors == 0, (at + "the runtime's order kept, no errors").c_str());
+            check(s.generated == 200 && s.splitSlots == 200 && s.splitHandoffs == 0 && s.missed == 0,
+                  (at + "a slot generated after every real frame, on the ending thread").c_str());
+            check(run.every_slot() && run.alternating(), (at + "every slot filled once, in order, alternating").c_str());
+            check(s.intervals == 199 && s.intervalNs / static_cast<int64_t>(s.intervals) == 2 * kPeriod,
+                  (at + "the game's frame interval is two periods").c_str());
+            check(s.early == (early ? 200u : 0u) && s.splitNoSlot == 0 && s.splitUnowed == 0,
+                  (at + "the slot's wait early only with the worker; nothing out of order").c_str());
+            check(run.earlyStarts == 0, (at + "no game frame starts before its slot's wake-up").c_str());
+        }
+    }
+    {  // Split threads at 1.8 and 1.9 periods: the early wait still fills every slot; inline only misses them all.
+        for (const int tenths : {18, 19}) {
+            Run run(true);
+            for (int i = 0; i < 100; ++i)
+                run.split_frame(kPeriod * tenths / 10);
+            const FramegenPacer::Stats& s = run.pacer.stats();
+            const std::string at = "split, " + std::to_string(tenths) + " tenths: ";
+            check(run.rt.violations == 0 && run.gameErrors == 0 && s.generated == 100 && s.missed == 0 &&
+                      run.every_slot() && run.alternating(),
+                  (at + "every slot filled with the early wait, the order kept").c_str());
+        }
+        Run run;
+        for (int i = 0; i < 50; ++i)
+            run.split_frame(kPeriod * 18 / 10);
+        const FramegenPacer::Stats& s = run.pacer.stats();
+        check(run.rt.violations == 0 && run.gameErrors == 0 && s.generated == 0 && s.missed == 50 &&
+                  s.splitHandoffs == 50 && run.count(FramegenPacer::Kind::Missed) == 49,
+              "split, inline only, 1.8 periods: every slot missed, its state handed to the game's next wait");
+    }
+    {  // Split threads, 2.6 periods: every slot missed, each state handed over; display times only move on.
+        Run run(true);
+        for (int i = 0; i < 100; ++i)
+            run.split_frame(i % 7 == 3 ? kPeriod * 26 / 10 : kPeriod * 13 / 10);
+        bool increasing = true;
+        for (size_t i = 1; i < run.rt.shown.size(); ++i)
+            increasing &= run.rt.shown[i] > run.rt.shown[i - 1];
+        const FramegenPacer::Stats& s = run.pacer.stats();
+        check(run.rt.violations == 0 && run.gameErrors == 0 && increasing && s.generated + s.missed == 100 &&
+                  s.splitHandoffs == s.missed,
+              "split, some frames past two periods: the order kept, display times only move on, misses handed over");
+    }
+    {  // Split threads, a runtime that hands a skipped slot's state back at once: the game held to its wake-up on its
+       // own thread (split_wait), not the ending thread.
+        Run run(true);
+        run.rt.skippedReturnsAtCall = true;
+        int64_t slept = 0;
+        run.calls.sleepUntil = [&run, &slept](int64_t until) {
+            slept += std::max<int64_t>(0, until - run.rt.now);
+            run.rt.now = std::max(run.rt.now, until);
+        };
+        for (int i = 0; i < 200; ++i)
+            run.split_frame(kPeriod * 3 / 10, true, i >= 10 && i % 10 == 5 ? kPeriod * 16 / 10 : 0);
+        const FramegenPacer::Stats& s = run.pacer.stats();
+        check(run.rt.violations == 0 && run.gameErrors == 0 && s.missed >= 15 && s.throttled == s.missed && slept > 0 &&
+                  run.earlyStarts == 0,
+              "split, skipped slots returned at once: every miss held to its wake-up on the game's thread");
+    }
+    {  // Split threads: shouldRender false, a failed slot wait, disarmed, the generated frame refused.
+        Run run(true);
+        run.split_frame(kPeriod);
+        run.rt.shouldRender = false;
+        run.split_frame(kPeriod);
+        run.rt.shouldRender = true;
+        run.split_frame(kPeriod);
+        run.split_frame(kPeriod);
+        check(run.rt.violations == 0 && run.gameErrors == 0 && run.kinds[1] == FramegenPacer::Kind::Real &&
+                  run.kinds[2] == FramegenPacer::Kind::Real && run.slotKinds[1] == FramegenPacer::Kind::Real &&
+                  run.slotKinds[2] == FramegenPacer::Kind::Generated,
+              "split, shouldRender false: no slot owed for it, generated again after");
+
+        Run fail(false);
+        fail.rt.failWait = 2;  // the first slot's wait (1 the game's)
+        for (int i = 0; i < 3; ++i)
+            fail.split_frame(kPeriod * 13 / 10);
+        check(fail.rt.violations == 0 && fail.gameErrors == 0 && fail.slotKinds[0] == FramegenPacer::Kind::PassThrough &&
+                  fail.kinds[1] == FramegenPacer::Kind::Real && fail.slotKinds[2] == FramegenPacer::Kind::Generated,
+              "split, the slot's wait failed: the game's next wait its own, then generated again");
+
+        Run off(true);
+        off.split_frame(kPeriod * 13 / 10);
+        off.split_frame(kPeriod * 13 / 10, false);  // disarmed at its wait: its frame owes no slot
+        off.split_frame(kPeriod * 13 / 10);
+        check(off.rt.violations == 0 && off.gameErrors == 0 && off.slotKinds[1] == FramegenPacer::Kind::Real &&
+                  off.slotKinds[2] == FramegenPacer::Kind::Generated && off.pacer.stats().generated == 2,
+              "split, disarmed: no slot for that frame, the runtime's own waits, then generated again");
+
+        Run refused(true);
+        refused.calls.endGenerated = [&refused](XrTime t) {
+            refused.rt.end(t, true);
+            return XR_ERROR_LAYER_INVALID;
+        };
+        for (int i = 0; i < 6; ++i)
+            refused.split_frame(kPeriod * 13 / 10);
+        check(refused.pacer.gave_up() && refused.pacer.stats().failed == FramegenPacer::kFailLimit &&
+                  refused.rt.violations == 0 && refused.pacer.stats().splitNoSlot == 6u - FramegenPacer::kFailLimit,
+              "split, the generated frame refused three times: off for the session, the order kept");
+    }
+    {  // Split threads, the hold let go (the game's xrEndFrame not in time): the early wait's state the game's, the
+       // late xrEndFrame then makes no slot (counted out of order), and the next frame generates again.
+        Run run(true);
+        run.split_frame(kPeriod * 13 / 10);  // generated
+        XrFrameState s{XR_TYPE_FRAME_STATE};
+        FramegenPacer::Waited w;
+        check(XR_SUCCEEDED(run.pacer.split_wait(true, run.calls, s, w)) && run.pacer.owed(), "let go: a frame handed out owes");
+        run.rt.begin();
+        run.pacer.split_began(run.calls);
+        check(run.pacer.pending(), "let go: the slot's early wait started at the frame's begin");
+        run.pacer.split_held(150'000'000, true);  // the hold's limit, no xrEndFrame
+        check(!run.pacer.owed() && run.pacer.stats().splitLetGo == 1, "let go: the slot forgotten");
+        // Its xrEndFrame comes only after the game's next wait in this case: the game's next wait joins the early wait.
+        XrFrameState s2{XR_TYPE_FRAME_STATE};
+        FramegenPacer::Waited w2;
+        run.rt.now += kPeriod;
+        const XrResult r2 = run.pacer.split_wait(true, run.calls, s2, w2);
+        check(XR_SUCCEEDED(r2) && w2.kind == FramegenPacer::Kind::Joined && !run.pacer.pending() && run.pacer.owed(),
+              "let go: the game's next wait joins the early wait (no second wait in flight), its frame owes");
+        run.rt.end(s.predictedDisplayTime, false);  // the late xrEndFrame (the virtual runtime: before the next begin)
+        run.pacer.real_ended(XR_SUCCESS, s.predictedDisplayTime, true);
+        FramegenPacer::Waited sw;
+        check(!run.pacer.split_slot(true, run.calls, sw) && run.pacer.stats().splitUnowed == 1 && run.pacer.owed(),
+              "let go: that frame's late xrEndFrame makes no slot (out of order), the next frame's slot still owed");
+        run.rt.begin();
+        run.pacer.split_began(run.calls);
+        run.rt.now += kPeriod * 13 / 10;
+        run.rt.end(s2.predictedDisplayTime, false);
+        run.pacer.real_ended(XR_SUCCESS, s2.predictedDisplayTime, true);
+        check(run.pacer.split_slot(true, run.calls, sw) && sw.kind == FramegenPacer::Kind::Generated &&
+                  run.rt.violations == 0,
+              "let go: the next frame generates again, the order kept");
+    }
+    {  // Split threads at xrEndSession: drain() forgets the owed slot and a handover, joins an early wait.
+        Run run(true);
+        run.split_frame(kPeriod * 13 / 10);
+        XrFrameState s{XR_TYPE_FRAME_STATE};
+        FramegenPacer::Waited w;
+        run.pacer.split_wait(true, run.calls, s, w);
+        run.rt.begin();
+        run.pacer.split_began(run.calls);
+        check(run.pacer.owed() && run.pacer.pending(), "split drain: owed, an early wait pending");
+        check(run.pacer.drain(run.calls) && !run.pacer.owed() && !run.pacer.pending() && !run.pacer.handoff(),
+              "split drain: all forgotten, the early wait joined");
+    }
     {  // ACE's D3D12 composition (replay compose, the D3D11On12 backend ready): composed by the layer too, its own fact.
         FramegenGuards g;
         g.wanted = g.cpuSettings = g.vectors = true;
         check(framegen_block(g) == FramegenBlock::NotComposited, "neither composition: off");
         g.composedD3D12 = true;
         check(framegen_block(g) == FramegenBlock::None, "the D3D12 composition alone arms it");
-        g.otherThread = true;
-        check(framegen_block(g) == FramegenBlock::OtherThread, "the D3D12 composition keeps the guards after it");
-        g.otherThread = false;
+        g.chained = true;
+        check(framegen_block(g) == FramegenBlock::Chained, "the D3D12 composition keeps the guards after it");
+        g.chained = false;
         g.vectors = false;
         check(framegen_block(g) == FramegenBlock::NoVectors, "the D3D12 composition: still no vectors, still off");
         check(std::string(framegen_d3d12_log_line()).rfind("framegen: on", 0) == 0, "the D3D12 case's own log line");
