@@ -117,6 +117,15 @@ typedef struct SqvfrExtMultiViewCounters {
     uint64_t (*count)(int32_t what); /* SQVFR_MVC_*; 0 for one it doesn't know */
 } SqvfrExtMultiViewCounters;
 
+/* A game's own short notice in the headset, on the layer's notice card (games/game_notice.h): a UTF-8 title and lines
+ * (split at '\n') for `ms` milliseconds (0: the card's usual time). Any thread, never blocks; a later one replaces it. */
+#define SQVFR_EXT_NOTICE "sqvfr.notice"
+#define SQVFR_EXT_NOTICE_VERSION 1u
+typedef struct SqvfrExtNotice {
+    uint32_t size;
+    void (*show)(const char* titleUtf8, const char* linesUtf8, uint32_t ms);
+} SqvfrExtNotice;
+
 /* ==== mod -> core (SqvfrMod::extension): one game's features, each a table with the mod's `self` ==== */
 
 /* NVIDIA's multi-view vertex shaders a mod converts itself (engine/nvapi_stereo.h create_second_view_shader: ACC's

@@ -28,6 +28,7 @@
 #include "../../engine/context_hooks.h"
 #include "../../engine/d3d11_section_timer.h"
 #include "../../engine/d3d11_state_guard.h"
+#include "../game_notice.h"
 #include "../../engine/object_vtable.h"
 #include "../../log.h"
 #include "../../quad/d3d11_view_resample.h"
@@ -2074,6 +2075,18 @@ bool ab_no_targets() { return fs.abSkip == 7 || fs.abSkip == 8; }
 bool ab_no_binds() { return fs.abSkip == 8; }
 // This frame's focus scene colour and velocity (our twins): the focus views' DLAA takes them at the scene's end.
 ComPtr<ID3D11Texture2D> frameColourTwin, frameVelocityTwin;
+// The settings resilience fixes (api_focus_trace.inl), as in effect now: [experiment] acc_scene_colour_any_format and
+// acc_tone_any_final_format, flipped together by acc_settings_ab_seconds. frameScene: the game's texture the base pass
+// drew as its target 0 this frame (scene colour by identity, whatever its float format; any DLAA setting).
+std::atomic<bool> fixSceneAny{true}, fixToneAny{true};
+ComPtr<ID3D11Resource> frameScene;
+bool is_frame_scene(ID3D11View* v) {
+    if (!v || !frameScene)
+        return false;
+    ComPtr<ID3D11Resource> r;
+    v->GetResource(&r);
+    return r.Get() == frameScene.Get();
+}
 ComPtr<ID3D11Texture2D> gameVectors;  // a gate frame's: the game's own vectors at output size, as last written
 uint64_t windowDlaaRuns = 0;
 double windowDlaaMs = 0;
@@ -5499,10 +5512,12 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
     traceFacts.rt0 = rtvs[0] != nullptr;
     traceFacts.rt0Format = rt0Format;
     traceFacts.noTall = traceNoTall;
+    traceFacts.anyFormat = fixSceneAny.load(std::memory_order_relaxed);
     if (config.traceInEye && level == 0 && !dsv && rtTop == 1 && rtvs[0]) {
         ComPtr<ID3D11Resource> target;
         rtvTwin[0]->GetResource(&target);
-        traceFacts.targetIsSceneColour = target.Get() == frameColourTwin.Get();
+        traceFacts.targetIsSceneColour = target.Get() == frameColourTwin.Get() ||
+                                         (traceFacts.anyFormat && is_frame_scene(rtvs[0]));
     }
     const bool ownFloatTarget = pc::own_float_target(traceFacts);
     // (with the trace on, the inputs are looked at for every candidate: its near miss)
@@ -5606,9 +5621,9 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
     // With ACC's DLSS running, only a pass after its evaluation can be the tone mapping pass: scene passes also draw into
     // 8-bit eye targets with a 3D texture bound (11:48: four a frame per eye, the right focus view taken from one).
     pc::ToneFacts toneFacts{config.composed, level, dsv != nullptr, rtTop, rtvs[0] != nullptr, rtTop >= 1 && rtvTwin[0] != nullptr,
-                            rt0Format, false, accDlssRunning, false};
+                            rt0Format, false, accDlssRunning, false, fixToneAny.load(std::memory_order_relaxed)};
     if (config.composed && level == 0 && !dsv && rtTop == 1 && rtvs[0] && rtvTwin[0] &&
-        (pc::is_tone_format(rt0Format) || focus_trace::on)) {
+        (pc::is_final_format(rt0Format, toneFacts.anyFinal) || focus_trace::on)) {
         for (int i = 0; i < kSrvSlots && !toneFacts.lut3d; ++i)
             if (srvs[i]) {
                 D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
@@ -5721,8 +5736,11 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
     lightFacts.instances = call.instances;
     lightFacts.maskThisFrame = maskTexturesFrame == fs.frame && !maskTextures.empty();
     lightFacts.rt0Format = rt0Format;
+    lightFacts.anyFormat = fixSceneAny.load(std::memory_order_relaxed);
+    if (lightFacts.anyFormat && pc::is_scene_float_format(rt0Format))
+        lightFacts.targetIsScene = is_frame_scene(rtvs[0]);
     if (config.lightEyeLayout && level == 0 && dsv && rtTop == 1 && rtvs[0] && !half && !mask &&
-        ((call.count == 3 && call.instances == 1 && lightFacts.maskThisFrame && rt0Format == DXGI_FORMAT_R16G16B16A16_FLOAT) ||
+        ((call.count == 3 && call.instances == 1 && lightFacts.maskThisFrame && pc::screen_light_format(lightFacts)) ||
          focus_trace::on)) {
         for (int i = 0; i < kSrvSlots; ++i) {
             if (!srvs[i])
@@ -8301,6 +8319,8 @@ bool reissue_tone(ID3D11DeviceContext* context, const hooks::DrawCall& call, int
         D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
         sd.Format = fd.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS ? DXGI_FORMAT_R16G16B16A16_FLOAT
                     : fd.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS  ? DXGI_FORMAT_R8G8B8A8_UNORM
+                    : fd.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS  ? DXGI_FORMAT_B8G8R8A8_UNORM
+                    : fd.Format == DXGI_FORMAT_R10G10B10A2_TYPELESS ? DXGI_FORMAT_R10G10B10A2_UNORM
                                                                   : fd.Format;
         sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
         sd.Texture2D.MipLevels = 1;
@@ -8746,6 +8766,7 @@ void new_frame_if_needed() {
     tracedTextures.clear();
     frameColourTwin.Reset();
     frameVelocityTwin.Reset();
+    frameScene.Reset();
     gameVectors.Reset();
     fs.frame = f;
     dumpNow = dumpArmed;
@@ -11996,6 +12017,8 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
                 ds->Release();
             }
             if (rt[0]) {
+                if (base && !frameScene)
+                    rt[0]->GetResource(&frameScene);
                 if (base && config.dlaa && !frameColourTwin && twin_rtv(rt[0])) {
                     ComPtr<ID3D11Resource> hold;
                     if (ID3D11Texture2D* t = texture_of(rt[0], hold))
@@ -12713,6 +12736,8 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         ++totals.baseReissued;
         if (focus_trace::on)
             focus_trace::base_targets(rtvs, rtTop);
+        if (!frameScene && rtvs[0])
+            rtvs[0]->GetResource(&frameScene);
         if (config.dlaa && !frameColourTwin) {  // target 0: scene colour, lit by the per-eye passes after this
             ComPtr<ID3D11Resource> hold;
             if (ID3D11Texture2D* t = texture_of(rtvs[0], hold))
@@ -13020,6 +13045,104 @@ DXGI_FORMAT typeless_of(DXGI_FORMAT f) {
     }
 }
 
+// A typeless family's UNORM (or float) view format: a format whose value is copied as it is (no sRGB conversion either
+// way: the bytes' encoding is the game's). UNKNOWN for one the atlas doesn't convert.
+DXGI_FORMAT plain_view_of(DXGI_FORMAT typeless) {
+    switch (typeless) {
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS: return DXGI_FORMAT_R10G10B10A2_UNORM;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+// [experiment] acc_tone_any_final_format: a focus view's final image whose format can't be copied beside the eyes' (a
+// 10-bit final image, the eyes' submitted images 8-bit, or the other way) is drawn into the atlas instead, texel for
+// texel through plain views (plain_view_of: the values as they are, 10 bits to 8 rounded). False: not drawn.
+ComPtr<ID3D11VertexShader> atlasConvertVs;
+ComPtr<ID3D11PixelShader> atlasConvertPs;
+ComPtr<ID3D11Buffer> atlasConvertParams;
+ComPtr<ID3D11RasterizerState> atlasConvertRaster;
+ComPtr<ID3D11RenderTargetView> atlasRtv;
+unsigned atlasConvertLogged = 0;
+bool atlas_convert(ID3D11Texture2D* src, const D3D11_BOX& box, UINT dx, UINT dy) {
+    if (!atlasConvertPs) {
+        static const char kHlsl[] = R"(
+cbuffer P : register(b0) { int4 Offset; };  // xy: the source box's corner, zw: the atlas's
+Texture2D<float4> Source : register(t0);
+float4 vs(uint id : SV_VertexID) : SV_Position { return float4(id == 1 ? 3 : -1, id == 2 ? -3 : 1, 0, 1); }
+float4 ps(float4 pos : SV_Position) : SV_Target { return Source.Load(int3(int2(pos.xy) - Offset.zw + Offset.xy, 0)); }
+)";
+        ComPtr<ID3DBlob> v, f, errors;
+        const D3D11_BUFFER_DESC bd = {16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        D3D11_RASTERIZER_DESC rd{};
+        rd.FillMode = D3D11_FILL_SOLID;
+        rd.CullMode = D3D11_CULL_NONE;
+        rd.DepthClipEnable = TRUE;
+        if (FAILED(D3DCompile(kHlsl, sizeof(kHlsl) - 1, "acc_atlas_convert", nullptr, nullptr, "vs", "vs_5_0", 0, 0, &v, &errors)) ||
+            FAILED(D3DCompile(kHlsl, sizeof(kHlsl) - 1, "acc_atlas_convert", nullptr, nullptr, "ps", "ps_5_0", 0, 0, &f, &errors)) ||
+            FAILED(device->CreateVertexShader(v->GetBufferPointer(), v->GetBufferSize(), nullptr, &atlasConvertVs)) ||
+            FAILED(device->CreatePixelShader(f->GetBufferPointer(), f->GetBufferSize(), nullptr, &atlasConvertPs)) ||
+            FAILED(device->CreateBuffer(&bd, nullptr, &atlasConvertParams)) ||
+            FAILED(device->CreateRasterizerState(&rd, &atlasConvertRaster))) {
+            atlasConvertPs.Reset();
+            simqvfr::log_line("acc api focus: the atlas's format conversion couldn't be made");
+            return false;
+        }
+    }
+    D3D11_TEXTURE2D_DESC sd{}, ad{};
+    src->GetDesc(&sd);
+    atlas->GetDesc(&ad);
+    const DXGI_FORMAT in = plain_view_of(typeless_of(sd.Format)), out = plain_view_of(ad.Format);
+    if (in == DXGI_FORMAT_UNKNOWN || out == DXGI_FORMAT_UNKNOWN || !(ad.BindFlags & D3D11_BIND_RENDER_TARGET))
+        return false;
+    if (!atlasRtv) {
+        D3D11_RENDER_TARGET_VIEW_DESC rv{};
+        rv.Format = out;
+        rv.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        if (FAILED(device->CreateRenderTargetView(atlas.Get(), &rv, &atlasRtv)))
+            return false;
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+    sv.Format = in;
+    sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sv.Texture2D.MipLevels = 1;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    if (FAILED(device->CreateShaderResourceView(src, &sv, &srv)))
+        return false;
+    const int32_t offset[4] = {static_cast<int32_t>(box.left), static_cast<int32_t>(box.top), static_cast<int32_t>(dx),
+                               static_cast<int32_t>(dy)};
+    hooks::Bypass through;
+    simqvfr::StateGuard guard(context1.Get());
+    context1->UpdateSubresource(atlasConvertParams.Get(), 0, nullptr, offset, 0, 0);
+    ID3D11RenderTargetView* rtv = atlasRtv.Get();
+    context1->OMSetRenderTargets(1, &rtv, nullptr);
+    context1->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+    context1->OMSetDepthStencilState(nullptr, 0);
+    context1->IASetInputLayout(nullptr);
+    context1->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context1->VSSetShader(atlasConvertVs.Get(), nullptr, 0);
+    context1->GSSetShader(nullptr, nullptr, 0);
+    context1->HSSetShader(nullptr, nullptr, 0);
+    context1->DSSetShader(nullptr, nullptr, 0);
+    context1->PSSetShader(atlasConvertPs.Get(), nullptr, 0);
+    ID3D11Buffer* cb = atlasConvertParams.Get();
+    context1->PSSetConstantBuffers(0, 1, &cb);
+    ID3D11ShaderResourceView* s0 = srv.Get();
+    context1->PSSetShaderResources(0, 1, &s0);
+    context1->RSSetState(atlasConvertRaster.Get());
+    const D3D11_VIEWPORT vp = {static_cast<float>(dx), static_cast<float>(dy), static_cast<float>(box.right - box.left),
+                               static_cast<float>(box.bottom - box.top), 0, 1};
+    context1->RSSetViewports(1, &vp);
+    context1->Draw(3, 0);
+    if (atlasConvertLogged++ == 0)
+        simqvfr::logf("acc api focus: the focus views' final image (format %d) drawn into the atlas (format %d, view %d) "
+                      "texel for texel: its format can't be copied beside the eyes' (acc_tone_any_final_format)",
+                      static_cast<int>(sd.Format), static_cast<int>(ad.Format), static_cast<int>(out));
+    return true;
+}
+
 ID3D11Texture2D* refuse_atlas(const char* why) {
     ++atlasRefused;
     if (atlasRefusal != why)
@@ -13245,7 +13368,11 @@ ID3D11Texture2D* api_focus_atlas(ID3D11Texture2D* const (&eyesIn)[2], const XrRe
     D3D11_TEXTURE2D_DESC ed{}, fd{};
     eyesIn[0]->GetDesc(&ed);
     focusSource[0]->GetDesc(&fd);
-    if (typeless_of(ed.Format) != typeless_of(fd.Format) || ed.SampleDesc.Count != 1)
+    // (acc_tone_any_final_format: a focus image of another format family is drawn in, atlas_convert)
+    const bool convert = typeless_of(ed.Format) != typeless_of(fd.Format);
+    if ((convert && (!fixToneAny.load(std::memory_order_relaxed) || plain_view_of(typeless_of(ed.Format)) == DXGI_FORMAT_UNKNOWN ||
+                     plain_view_of(typeless_of(fd.Format)) == DXGI_FORMAT_UNKNOWN)) ||
+        ed.SampleDesc.Count != 1)
         return refuse_atlas("the eyes' and the focus views' images don't copy into one texture");
     // Without ACC's DLSS but with the room (api_focus_set_room_no_dlss): its final image holds each eye at the
     // periphery's size in its corner (the cut ran to the end), eye 1 at cutW + the gap; the rest is the room.
@@ -13273,8 +13400,9 @@ ID3D11Texture2D* api_focus_atlas(ID3D11Texture2D* const (&eyesIn)[2], const XrRe
     if (atlas)
         atlas->GetDesc(&have);
     if (!atlas || have.Width != static_cast<UINT>(2 * cw) || have.Height != static_cast<UINT>(2 * ch) ||
-        have.Format != typeless_of(ed.Format)) {
+        have.Format != typeless_of(ed.Format) || (convert && !(have.BindFlags & D3D11_BIND_RENDER_TARGET))) {
         atlas.Reset();
+        atlasRtv.Reset();
         D3D11_TEXTURE2D_DESC td{};
         td.Width = static_cast<UINT>(2 * cw);
         td.Height = static_cast<UINT>(2 * ch);
@@ -13282,7 +13410,7 @@ ID3D11Texture2D* api_focus_atlas(ID3D11Texture2D* const (&eyesIn)[2], const XrRe
         td.Format = typeless_of(ed.Format);
         td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT;
-        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | (convert ? D3D11_BIND_RENDER_TARGET : 0u);
         if (FAILED(device->CreateTexture2D(&td, nullptr, &atlas)))
             return refuse_atlas("the atlas couldn't be made");
         cell[0] = cw;
@@ -13306,8 +13434,13 @@ ID3D11Texture2D* api_focus_atlas(ID3D11Texture2D* const (&eyesIn)[2], const XrRe
         simqvfr::copy_region(context1, atlas.Get(), 0, static_cast<UINT>(e * cw), 0, 0, eyesIn[e], 0, &eyeBox, "api_focus.cpp:12953");
         const D3D11_BOX focusBox = {static_cast<UINT>(out_x0(e)), 0, 0, static_cast<UINT>(out_x0(e) + outW),
                                     static_cast<UINT>(outH), 1};
-        simqvfr::copy_region(context1, atlas.Get(), 0, static_cast<UINT>(e * cw), static_cast<UINT>(ch), 0, focusSource[e].Get(), 0,
-                                        &focusBox, "api_focus.cpp:12956");
+        D3D11_TEXTURE2D_DESC sd{};
+        focusSource[e]->GetDesc(&sd);
+        if (typeless_of(sd.Format) == typeless_of(ed.Format))
+            simqvfr::copy_region(context1, atlas.Get(), 0, static_cast<UINT>(e * cw), static_cast<UINT>(ch), 0, focusSource[e].Get(), 0,
+                                 &focusBox, "api_focus.cpp:12956");
+        else if (!atlas_convert(focusSource[e].Get(), focusBox, static_cast<UINT>(e * cw), static_cast<UINT>(ch)))
+            return refuse_atlas("the focus views' final image couldn't be drawn into the atlas in the eyes' format");
         const float aw = 2.0f * cw, ah = 2.0f * ch;
         const float outer[4] = {e * cw / aw, 0.0f, r.extent.width / aw, r.extent.height / ah};
         const float focus[4] = {e * cw / aw, ch / ah, outW / aw, outH / ah};
@@ -13441,6 +13574,12 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     c.batch = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_batch", 1, ini) != 0;
     c.abFrames = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_ab", 0, ini);
     c.abParts = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_ab_parts", 0, ini);
+    // The settings resilience fixes (default 1; api_focus_trace.inl): scene colour by identity in R11G11B10 too, a 10-bit
+    // final (tone) image; acc_settings_ab_seconds N flips both together every N seconds (0: never)
+    c.sceneColourAnyFormat = GetPrivateProfileIntW(L"experiment", L"acc_scene_colour_any_format", 1, ini) != 0;
+    c.toneAnyFinalFormat = GetPrivateProfileIntW(L"experiment", L"acc_tone_any_final_format", 1, ini) != 0;
+    c.settingsAbSeconds =
+        std::min(3600u, static_cast<unsigned>(GetPrivateProfileIntW(L"experiment", L"acc_settings_ab_seconds", 0, ini)));
     focus_trace::configure(ini);  // [experiment] acc_settings_trace (default 0): the settings resilience trace
     return c;
 }
@@ -13473,7 +13612,9 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
             keep_shaders_of(d);
         if (c.gpuTimingEvery && !gpuTimer.start(d, c.gpuTimingEvery, 4096))
             simqvfr::log_line("acc api focus: GPU timing: the queries couldn't be made; no GPU times");
-        focus_trace::start();  // (with acc_settings_trace: the settings snapshot)
+        fixSceneAny = c.sceneColourAnyFormat;
+        fixToneAny = c.toneAnyFinalFormat;
+        focus_trace::start();  // (with acc_settings_trace: the settings snapshot; acc_settings_ab_seconds' A/B)
     }
     hooks::Observers o;
     o.map = &on_map;
@@ -13802,8 +13943,7 @@ void api_focus_frame_end() {
         hooks::Bypass through;  // our call on the game's thread, outside an observer
         flush_batch(5);
     }
-    if (focus_trace::on)
-        focus_trace::frame_end();  // the settings trace: the ledger, the settings' poll, captures, Ctrl+Alt+K
+    focus_trace::frame_end();  // the fixes' A/B; the settings trace: the ledger, the settings' poll, captures, Ctrl+Alt+K
     ++totals.frames;
     ++windowFrames;
     if (fs.frame == frame.load()) {
@@ -14097,6 +14237,12 @@ void api_focus_stop() {
     toneRectangleLogged = -1;
     focusFinalSrv.Reset();
     atlas.Reset();
+    atlasRtv.Reset();
+    atlasConvertVs.Reset();
+    atlasConvertPs.Reset();
+    atlasConvertParams.Reset();
+    atlasConvertRaster.Reset();
+    frameScene.Reset();
     eyeSizeFinal.Reset();
     traceResample.shutdown();
     traceResampleTried = false;

@@ -11,7 +11,11 @@
 //   - Near misses (`acc pipeline: unclaimed pass ...`): a candidate pass that failed one test of a recogniser
 //     (pass_classify.h), at most 3 lines per (recogniser, test, value got) between two logged ledger changes.
 //   - Skips (`acc pipeline: skipped ...`) when their buckets change and hold; captures (`acc pipeline: capture frame N`,
-//     logs\captures\acc-passes-N.txt) 60 frames after a logged ledger change and at Ctrl+Alt+K (`acc mark: ...`).
+//     logs\captures\acc-passes-N.txt) 60 frames after a logged ledger change, after each flip of the fixes' A/B and
+//     at Ctrl+Alt+K (`acc mark: ...`, optional: nothing depends on it), at most one per 5 seconds (CaptureLimit).
+//   - The fixes' A/B ([experiment] acc_settings_ab_seconds N, AutoAb): the settings resilience fixes flipped together
+//     every N seconds, hands-free (`acc pipeline: fixes ON (frame N)` / `fixes OFF`, a headset notice, fixes= in the
+//     ledger).
 // The parts here are plain (no device): the files, the ledger's signature and hold, the near-miss limit, the capture
 // schedule and the record file. api_focus.cpp gathers the facts (api_focus_trace.inl).
 #pragma once
@@ -58,8 +62,8 @@ public:
     // Reads every file and logs the snapshot line (and which files were missing).
     void start(const Files& files);
     // From the frame's end: at most once a second (by `nowMs`), each file's time; a changed one read again and every
-    // changed key logged. True when something changed.
-    bool poll(uint64_t frame, double nowMs);
+    // changed key logged (and added to `changes`). True when something changed.
+    bool poll(uint64_t frame, double nowMs, std::vector<Change>* changes = nullptr);
     const Settings& current() const { return settings_; }
     bool started() const { return started_; }
 
@@ -141,6 +145,47 @@ public:
 private:
     std::vector<uint64_t> at_;
 };
+// At most one capture per kMinGapMs, whatever armed it (a change, a flip, the marker): a capture costs the frames its
+// census and gates take. allow() at the frame a capture would start: true takes it (and it counts).
+class CaptureLimit {
+public:
+    static constexpr double kMinGapMs = 5000;
+    bool allow(uint64_t frameNo, double nowMs);
+    uint64_t last_frame() const { return lastFrame_; }
+    double last_ms() const { return lastMs_; }
+    uint64_t dropped() const { return dropped_; }
+
+private:
+    bool any_ = false;
+    double lastMs_ = 0;
+    uint64_t lastFrame_ = 0, dropped_ = 0;
+};
+std::string capture_dropped_line(uint64_t frameNo, uint64_t lastFrame, double sinceMs);
+
+// ---- The fixes' A/B ([experiment] acc_settings_ab_seconds) --------------------------------------------------------
+// Hands-free: from start() the fixes are on; every `seconds` they flip (off, on, off, ...), by the clock at the frames'
+// ends. A late frame (a stall, a loading screen) flips once, and the next flip is a whole period after it.
+class AutoAb {
+public:
+    void start(unsigned seconds, double nowMs);
+    // At a frame's end: +1 flipped on, -1 flipped off, 0 no flip (never while off).
+    int tick(double nowMs);
+    bool active() const { return seconds_ > 0; }
+    bool fixes_on() const { return on_; }
+    unsigned seconds() const { return seconds_; }
+    unsigned flips() const { return flips_; }
+
+private:
+    unsigned seconds_ = 0, flips_ = 0;
+    double nextMs_ = 0;
+    bool on_ = true;
+};
+// "acc pipeline: fixes ON (frame N); A/B every S s, flip K"
+std::string ab_line(bool on, uint64_t frameNo, unsigned seconds, unsigned flip);
+// The headset notice's lines for changed settings: "key = value" each (the file's prefix kept), at most four, then
+// "+N more"; joined by '\n' (games/game_notice.h).
+std::string settings_notice_lines(const std::vector<Change>& changes);
+
 // A capture's record file: the header (the settings, the ledger, the context) and the pass lines (pass_classify.h).
 std::string record_header(uint64_t frameNo, const Settings& s, const std::vector<Field>& ledger,
                           const std::vector<std::pair<std::string, std::string>>& context);

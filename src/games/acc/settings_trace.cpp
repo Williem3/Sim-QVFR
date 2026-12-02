@@ -338,7 +338,7 @@ void Watch::start(const Files& files) {
         log("acc settings: not read: " + missing);
 }
 
-bool Watch::poll(uint64_t frame, double nowMs) {
+bool Watch::poll(uint64_t frame, double nowMs, std::vector<Change>* changesOut) {
     if (!started_ || nowMs - lastPollMs_ < 1000)
         return false;
     lastPollMs_ = nowMs;
@@ -357,6 +357,8 @@ bool Watch::poll(uint64_t frame, double nowMs) {
     const std::vector<Change> changes = diff(settings_, now);
     for (const Change& c : changes)
         log(change_line(c, frame));
+    if (changesOut)
+        changesOut->insert(changesOut->end(), changes.begin(), changes.end());
     settings_ = now;
     return !changes.empty();
 }
@@ -491,6 +493,58 @@ void Captures::done(uint64_t frameNo) {
 }
 bool Captures::any_from(uint64_t frameNo) const {
     return std::any_of(at_.begin(), at_.end(), [&](uint64_t f) { return f >= frameNo; });
+}
+
+bool CaptureLimit::allow(uint64_t frameNo, double nowMs) {
+    if (any_ && nowMs - lastMs_ < kMinGapMs) {
+        ++dropped_;
+        return false;
+    }
+    any_ = true;
+    lastMs_ = nowMs;
+    lastFrame_ = frameNo;
+    return true;
+}
+
+std::string capture_dropped_line(uint64_t frameNo, uint64_t lastFrame, double sinceMs) {
+    char t[200];
+    std::snprintf(t, sizeof(t), "acc pipeline: capture frame %llu dropped: at most one per %.0f s, the last at frame %llu "
+                  "%.1f s ago", static_cast<unsigned long long>(frameNo), CaptureLimit::kMinGapMs / 1000,
+                  static_cast<unsigned long long>(lastFrame), sinceMs / 1000);
+    return t;
+}
+
+void AutoAb::start(unsigned seconds, double nowMs) {
+    seconds_ = seconds;
+    flips_ = 0;
+    on_ = true;
+    nextMs_ = nowMs + seconds * 1000.0;
+}
+
+int AutoAb::tick(double nowMs) {
+    if (!seconds_ || nowMs < nextMs_)
+        return 0;
+    on_ = !on_;
+    ++flips_;
+    nextMs_ += seconds_ * 1000.0;
+    if (nextMs_ <= nowMs)
+        nextMs_ = nowMs + seconds_ * 1000.0;
+    return on_ ? 1 : -1;
+}
+
+std::string ab_line(bool on, uint64_t frameNo, unsigned seconds, unsigned flip) {
+    return std::string("acc pipeline: fixes ") + (on ? "ON" : "OFF") + " (frame " + std::to_string(frameNo) + "); A/B every " +
+           std::to_string(seconds) + " s, flip " + std::to_string(flip);
+}
+
+std::string settings_notice_lines(const std::vector<Change>& changes) {
+    std::string s;
+    const size_t shown = std::min<size_t>(changes.size(), 4);
+    for (size_t i = 0; i < shown; ++i)
+        s += (i ? "\n" : "") + changes[i].key + " = " + changes[i].after;
+    if (changes.size() > shown)
+        s += "\n+" + std::to_string(changes.size() - shown) + " more";
+    return s;
 }
 
 std::string record_header(uint64_t frameNo, const Settings& s, const std::vector<Field>& ledger,

@@ -20,7 +20,9 @@ extern bool on;  // this session (api_focus_start, from api_focus_config's [expe
 void configure(const wchar_t* ini);  // api_focus_config
 void start();                        // api_focus_start (under api_focus.cpp's mutex): the settings snapshot
 void stop();                         // api_focus_stop
-void frame_end();                    // api_focus_frame_end: the ledger, the settings' poll, captures, the marker
+// api_focus_frame_end, every frame: the fixes' A/B ([experiment] acc_settings_ab_seconds, whether the trace is on or
+// not); with the trace on, the ledger, the settings' poll, captures, the marker.
+void frame_end();
 
 // The draw or dispatch being observed (on_draw_call / on_dispatch): a capture frame's pass record line, and the bound
 // state a near miss describes.

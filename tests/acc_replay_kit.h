@@ -23,6 +23,9 @@ struct Context {
     float eye[2][4] = {};  // x, y, w, h
     bool composed = false, accDlssRunning = false, traceNoTall = true, maskEyeLayout = true, traceInEye = true,
          aoUpscale = true, lightEyeLayout = true, base = true, after = true;
+    // [experiment] acc_scene_colour_any_format / acc_tone_any_final_format as the frame had them (absent: off, as
+    // records made before them)
+    bool sceneAnyFormat = false, toneAnyFinal = false;
 };
 struct Record {
     uint64_t frame = 0;
@@ -79,6 +82,8 @@ inline bool read_record(const std::string& path, Record& r) {
                 else if (k == "lightEyeLayout") flag(r.ctx.lightEyeLayout);
                 else if (k == "base") flag(r.ctx.base);
                 else if (k == "after") flag(r.ctx.after);
+                else if (k == "sceneAnyFormat") flag(r.ctx.sceneAnyFormat);
+                else if (k == "toneAnyFinal") flag(r.ctx.toneAnyFinal);
             }
         } else {
             pc::PassDesc p;
@@ -225,13 +230,14 @@ inline Result replay(const Record& rec) {
                         if (s.present && s.dim == 2 && !(s.flags & pc::kHzb) && s.h > c.eyeBufferH + 0.5f && s.w >= c.eyeBufferW * 0.5f)
                             tf.tallInput = true;
                     tf.noTall = c.traceNoTall;
+                    tf.anyFormat = c.sceneAnyFormat;
                     const pc::Verdict trace = pc::traces(tf, true);
                     refuse("traces", trace, p.index);
                     const pc::Verdict ao = pc::ambient({c.aoUpscale, p.level, dsv, rtTop, p.rt[0].present, p.count, rt0Format,
                                                         tf.hzbInput}, true);
                     refuse("ambient", ao, p.index);
                     pc::ToneFacts tl{c.composed, p.level, dsv, rtTop, p.rt[0].present, p.rt[0].present, rt0Format, false,
-                                     c.accDlssRunning, p.accDlssNow};
+                                     c.accDlssRunning, p.accDlssNow, c.toneAnyFinal};
                     for (const pc::Tex& s : p.srv)
                         tl.lut3d = tl.lut3d || (s.present && s.dim == 3);
                     const pc::Verdict tone = pc::tone_like(tl, true);
@@ -248,6 +254,8 @@ inline Result replay(const Record& rec) {
                     lf.instances = p.kind == pc::Kind::kDII || p.kind == pc::Kind::kDIinst ? p.instances : 1;
                     lf.maskThisFrame = maskThisFrame;
                     lf.rt0Format = rt0Format;
+                    lf.anyFormat = c.sceneAnyFormat;
+                    lf.targetIsScene = (p.rt[0].flags & pc::kSceneColour) != 0;
                     lf.maskInput = p.any_srv(pc::kShadowMask);
                     for (const pc::Tex& s : p.srv)
                         lf.depthInput = lf.depthInput || (s.present && s.dim == 2 && pc::is_depth_format(s.format) &&

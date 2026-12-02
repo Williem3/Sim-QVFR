@@ -1,6 +1,6 @@
 // The settings resilience trace's side in api_focus.cpp (api_focus_trace.h), included at the end of api_focus.cpp inside
 // namespace acc: it reads that file's state (the eyes, the twins, the frame's counters) and writes nothing of it but the
-// two extra gate frames of a capture (extraGates).
+// two extra gate frames of a capture (extraGates) and the fixes in effect (fixSceneAny, fixToneAny: the A/B's flips).
 namespace focus_trace {
 
 bool on = false;
@@ -44,6 +44,19 @@ pcl::PassDesc pending;
 bool havePending = false;
 std::wstring lastRecordPath;
 bool markerDown = false;
+// The fixes' A/B ([experiment] acc_settings_ab_seconds): the fixes as configured are its ON state, none its OFF.
+st::AutoAb ab;
+bool abScene = false, abTone = false;
+uint64_t lastFlipFrame = 0;
+bool flippedOnce = false;
+st::CaptureLimit captureLimit;
+constexpr uint32_t kFlipNoticeMs = 2500, kSettingNoticeMs = 3000;
+
+// The fixes in effect, as the ledger and the capture lines say them.
+const char* fixes_name() {
+    const bool s = fixSceneAny.load(std::memory_order_relaxed), t = fixToneAny.load(std::memory_order_relaxed);
+    return s && t ? "on" : !s && !t ? "off" : s ? "scene" : "tone";
+}
 // A pass's near misses wait for its role: one another recogniser claimed is not an unclaimed pass (the AO pass is the
 // tracing pass's near miss by its format). Some are logged at once whatever the role: the velocity pass's (its miss
 // makes it translucency), the eye View's, the HZB's, the tone pass's rules.
@@ -417,6 +430,7 @@ std::vector<st::Field> ledger_fields(bool seen) {
     v.push_back(st::exact_field("focus", b));
     std::snprintf(b, sizeof(b), "%dx%d", outW, outH);
     v.push_back(st::exact_field("out", b));
+    v.push_back(st::exact_field("fixes", fixes_name()));  // the settings resilience fixes this frame drew with
     return v;
 }
 
@@ -440,6 +454,8 @@ void finish_record(uint64_t f, const std::vector<st::Field>& fields) {
     context.emplace_back("lightEyeLayout", config.lightEyeLayout ? "1" : "0");
     context.emplace_back("base", config.base ? "1" : "0");
     context.emplace_back("after", config.after ? "1" : "0");
+    context.emplace_back("sceneAnyFormat", fixSceneAny.load(std::memory_order_relaxed) ? "1" : "0");
+    context.emplace_back("toneAnyFinal", fixToneAny.load(std::memory_order_relaxed) ? "1" : "0");
     const std::string text = st::record_header(f, watch.current(), fields, context) + recordText;
     const std::wstring path = captures_path(L"acc-passes-" + std::to_wstring(f) + L".txt");
     bool written = false;
@@ -449,8 +465,9 @@ void finish_record(uint64_t f, const std::vector<st::Field>& fields) {
     }
     lastRecordPath = path;
     char line[160];
-    std::snprintf(line, sizeof(line), "acc pipeline: capture frame %llu: %u passes recorded%s",
-                  static_cast<unsigned long long>(f), recordPasses, written ? "" : " (the file could not be written)");
+    std::snprintf(line, sizeof(line), "acc pipeline: capture frame %llu (fixes=%s): %u passes recorded%s",
+                  static_cast<unsigned long long>(f), fixes_name(), recordPasses,
+                  written ? "" : " (the file could not be written)");
     st::log(std::string(line) + (written ? " in " + narrow(path) : std::string()));
     recordText.clear();
     recordStarted = false;
@@ -459,6 +476,28 @@ void finish_record(uint64_t f, const std::vector<st::Field>& fields) {
 
 void arm_capture(uint64_t at) {
     captures.arm(at);
+}
+
+// The fixes' A/B at a frame's end: a flip logged, shown in the headset, and captured once 60 frames on (the ledger change
+// it brings arms none of its own: frame_end).
+void ab_frame() {
+    if (!ab.active())
+        return;
+    const int flip = ab.tick(qpc_ms());
+    if (!flip)
+        return;
+    const bool nowOn = flip > 0;
+    fixSceneAny = nowOn && abScene;
+    fixToneAny = nowOn && abTone;
+    const uint64_t f = frame.load(std::memory_order_relaxed);
+    lastFlipFrame = f;
+    flippedOnce = true;
+    st::log(st::ab_line(nowOn, f, ab.seconds(), ab.flips()));
+    const std::string line = "automatic A/B, switching every " + std::to_string(ab.seconds()) + " s (frame " +
+                             std::to_string(f) + ")";
+    simqvfr::games::game_notice(nowOn ? "ACC fixes ON" : "ACC fixes OFF", line.c_str(), kFlipNoticeMs);
+    if (on)
+        arm_capture(f + st::Captures::kAfterChange);
 }
 
 // The pass's held near misses: logged if no recogniser claimed it.
@@ -479,6 +518,20 @@ void configure(const wchar_t* ini) {
 
 void start() {
     on = on || wantedOn;
+    ab = st::AutoAb{};
+    flippedOnce = false;
+    captureLimit = st::CaptureLimit{};
+    abScene = fixSceneAny.load(std::memory_order_relaxed);
+    abTone = fixToneAny.load(std::memory_order_relaxed);
+    if (config.settingsAbSeconds) {
+        ab.start(config.settingsAbSeconds, qpc_ms());
+        st::log("acc pipeline: the fixes' A/B (acc_settings_ab_seconds=" + std::to_string(config.settingsAbSeconds) +
+                "): ON now (scene colour any format " + (abScene ? "1" : "0") + ", tone any final format " +
+                (abTone ? "1" : "0") + "), flipped OFF and ON every " + std::to_string(config.settingsAbSeconds) +
+                " s by itself; fixes= in the ledger says which");
+        if (!abScene && !abTone)
+            st::log("acc pipeline: the fixes' A/B: both fix keys are 0, so ON and OFF are the same");
+    }
     if (!on)
         return;
     watch = st::Watch{};
@@ -490,13 +543,15 @@ void start() {
     lastDlssSeq = periphery_dlaa_sequence();
     ff = FrameFacts{};
     st::log("acc pipeline: the settings trace is on (acc_settings_trace): a ledger line when the chain changes, near misses "
-            "of the recognisers, captures 60 frames after each change and at Ctrl+Alt+K");
+            "of the recognisers, captures 60 frames after each change (and each flip of the fixes' A/B), at most one per "
+            "5 s; Ctrl+Alt+K marks a moment (optional)");
     watch.start(filesForTest ? files : st::default_files());
 }
 
 void stop() {
     on = false;
     wantedOn = false;
+    ab = st::AutoAb{};
     havePending = false;
     recordText.clear();
     recordingFrame = ~0ull;
@@ -651,8 +706,10 @@ void tallest(ID3D11View* target) {
 bool census_wanted(uint64_t f) { return on && captures.due(f); }
 
 void frame_end() {
-    if (!on)
+    if (!on) {
+        ab_frame();
         return;
+    }
     const uint64_t f = frame.load(std::memory_order_relaxed);
     const bool seen = fs.frame == f;
     release_held();
@@ -671,8 +728,14 @@ void frame_end() {
     const std::vector<st::Field> fields = ledger_fields(seen);
     if (recordingFrame == f)
         finish_record(f, fields);
-    if (ledger.frame(f, fields))
-        arm_capture(f + st::Captures::kAfterChange);
+    if (ledger.frame(f, fields)) {
+        // (a change that follows a flip of the fixes' A/B is the flip's: its capture is the flip's own)
+        if (flippedOnce && f - lastFlipFrame <= st::Ledger::kHold + st::Captures::kAfterChange)
+            st::log("acc pipeline: the change follows the fixes' flip at frame " + std::to_string(lastFlipFrame) +
+                    ": captured with the flip (frame " + std::to_string(lastFlipFrame + st::Captures::kAfterChange) + ")");
+        else
+            arm_capture(f + st::Captures::kAfterChange);
+    }
     const auto d = [](unsigned long long now, unsigned long long before) { return now >= before ? now - before : now; };
     skips.frame(f, d(totals.skippedNoView, lastTotals.skippedNoView), d(totals.skippedNoTwin, lastTotals.skippedNoTwin),
                 ff.otherDepth, ff.eyeSkipped);
@@ -687,16 +750,27 @@ void frame_end() {
     markerDown = down;
     captures.done(f);
     if (captures.due(f + 1)) {  // the next frame is a capture: its census and two gate frames
-        extraGates[0] = f + 1;
-        extraGates[1] = f + 2;
-        st::log("acc pipeline: capture frame " + std::to_string(f + 1) + ": the eye census, gates at frames " +
-                std::to_string(f + 1) + " and " + std::to_string(f + 2) + ", the pass record (logs\\captures\\acc-passes-" +
-                std::to_string(f + 1) + ".txt)");
+        const double now = qpc_ms();
+        const uint64_t lastFrame = captureLimit.last_frame();
+        const double lastMs = captureLimit.last_ms();
+        if (!captureLimit.allow(f + 1, now)) {
+            st::log(st::capture_dropped_line(f + 1, lastFrame, now - lastMs));
+            captures.done(f + 1);
+        } else {
+            extraGates[0] = f + 1;
+            extraGates[1] = f + 2;
+            st::log("acc pipeline: capture frame " + std::to_string(f + 1) + " (fixes=" + fixes_name() +
+                    "): the eye census, gates at frames " + std::to_string(f + 1) + " and " + std::to_string(f + 2) +
+                    ", the pass record (logs\\captures\\acc-passes-" + std::to_string(f + 1) + ".txt)");
+        }
     }
-    watch.poll(f, qpc_ms());
+    std::vector<st::Change> changed;
+    if (watch.poll(f, qpc_ms(), &changed) && !changed.empty())  // the user sees the change was recorded
+        simqvfr::games::game_notice("ACC setting recorded", st::settings_notice_lines(changed).c_str(), kSettingNoticeMs);
     lastTotals = totals;
     lastDlssSeq = periphery_dlaa_sequence();
     ff = FrameFacts{};
+    ab_frame();  // (after this frame's ledger: it was drawn with the fixes as they were)
 }
 
 std::vector<st::Field> latest_ledger() {

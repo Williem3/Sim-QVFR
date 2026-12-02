@@ -160,6 +160,15 @@ struct ApiFocusConfig {
     // [experiment] acc_fixation (default 1): the focus boxes converge at ACC's depth where the eyes look (0: parallel)
     bool fixation = true;
     bool gpuGame = false;  // diagnostics: ACC's own draws, dispatches and clears timed too, by size (acc_api_gpu_game)
+    // The settings resilience fixes ([experiment], default 1): scene colour known by identity (the base pass's target 0)
+    // in R11G11B10_FLOAT as well as 16-bit float, and float targets of their own in R11G11B10_FLOAT taken
+    // (acc_scene_colour_any_format); the final (tone) image in R10G10B10A2 as well as 8 bits, composed into the atlas by a
+    // draw where the eyes' images are of another format (acc_tone_any_final_format).
+    bool sceneColourAnyFormat = true;
+    bool toneAnyFinalFormat = true;
+    // [experiment] acc_settings_ab_seconds (default 0: off): both fixes flipped together every this many seconds (on,
+    // off, on, ...), each flip logged, shown in the headset and captured once; the ledger's fixes= says which.
+    unsigned settingsAbSeconds = 0;
     bool batch = true;        // step 8: the two-eye re-issues recorded and executed once per pass (acc_api_focus_batch)
     unsigned abFrames = 0;    // step 8 diagnostics: from frame 1200, the focus views' work off and on every this many frames
                               // (acc_api_focus_ab; 0: never off): GPU, CPU and frame time of each, in one session

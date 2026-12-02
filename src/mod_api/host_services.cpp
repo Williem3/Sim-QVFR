@@ -20,6 +20,7 @@
 #include "../engine/framegen_wanted.h"
 #include "../engine/nvapi_stereo.h"
 #include "../engine/multi_view_shaders.h"
+#include "../games/game_notice.h"
 #include "../games/qvfr_off.h"
 #include "../log.h"
 #include "../module_path.h"
@@ -583,6 +584,15 @@ const SqvfrExtNvapiShaders& nvapi_shaders_table() {
     return t;
 }
 
+const SqvfrExtNotice& notice_table() {
+    static const SqvfrExtNotice t = [] {
+        SqvfrExtNotice c = sqvfr::sized<SqvfrExtNotice>();
+        c.show = [](const char* title, const char* lines, uint32_t ms) { simqvfr::games::game_notice(title, lines, ms); };
+        return c;
+    }();
+    return t;
+}
+
 const SqvfrExtMultiViewCounters& multi_view_counters_table() {
     static const SqvfrExtMultiViewCounters t = [] {
         SqvfrExtMultiViewCounters c = sqvfr::sized<SqvfrExtMultiViewCounters>();
@@ -613,6 +623,7 @@ const Extension kExtensions[] = {
      [] { return static_cast<const void*>(&multi_view_counters_table()); }},
     {SQVFR_EXT_NVAPI_SHADERS, SQVFR_EXT_NVAPI_SHADERS_VERSION, true,
      [] { return static_cast<const void*>(&nvapi_shaders_table()); }},
+    {SQVFR_EXT_NOTICE, SQVFR_EXT_NOTICE_VERSION, true, [] { return static_cast<const void*>(&notice_table()); }},
 };
 
 // Once per mod and name, so a mod asking every frame doesn't fill the log.

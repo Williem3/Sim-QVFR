@@ -85,6 +85,15 @@ inline bool is_mask_format(int f) {
 inline bool is_tone_format(int f) {
     return is_mask_format(f) || f == DXGI_FORMAT_B8G8R8A8_TYPELESS || f == DXGI_FORMAT_R8G8B8A8_TYPELESS;
 }
+// The final (tone) image's formats: the 8-bit ones, and with [experiment] acc_tone_any_final_format (`any10`) the 10-bit
+// one too (R10G10B10A2 UNORM or typeless: a lower post-process setting's final target, variant tone-10bit).
+inline bool is_final_format(int f, bool any10) {
+    return is_tone_format(f) || (any10 && (f == DXGI_FORMAT_R10G10B10A2_UNORM || f == DXGI_FORMAT_R10G10B10A2_TYPELESS));
+}
+// The float colour formats scene colour comes in: 16-bit float (Epic) or R11G11B10 (a lower setting; variant
+// scene-r11g11b10). With [experiment] acc_scene_colour_any_format scene colour is known by identity (the base pass's
+// target 0 this frame) in either; the "a float target of its own" tests take both.
+inline bool is_scene_float_format(int f) { return f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R11G11B10_FLOAT; }
 inline bool is_depth_format(int f) {
     switch (f) {
         case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_D32_FLOAT: case DXGI_FORMAT_R24G8_TYPELESS:
@@ -243,11 +252,14 @@ struct TraceFacts {
     bool targetIsSceneColour = false;  // its target's twin is this frame's focus scene colour
     bool hzbInput = false, tallInput = false;
     bool noTall = true;  // traceNoTall
+    bool anyFormat = false;  // [experiment] acc_scene_colour_any_format: R11G11B10_FLOAT taken as well
 };
+inline bool trace_format(const TraceFacts& f) {
+    return f.rt0Format == DXGI_FORMAT_R16G16B16A16_FLOAT || (f.anyFormat && is_scene_float_format(f.rt0Format));
+}
 // The target test alone (api_focus.cpp: whether to look at the inputs at all).
 inline bool own_float_target(const TraceFacts& f) {
-    return f.enabled && f.level == 0 && !f.dsv && f.rtTop == 1 && f.rt0 && f.rt0Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
-           !f.targetIsSceneColour;
+    return f.enabled && f.level == 0 && !f.dsv && f.rtTop == 1 && f.rt0 && trace_format(f) && !f.targetIsSceneColour;
 }
 inline Verdict traces(const TraceFacts& f, bool explain = false) {
     Verdict v;
@@ -255,8 +267,11 @@ inline Verdict traces(const TraceFacts& f, bool explain = false) {
     v.coarse = f.enabled && f.level == 0 && !f.dsv && f.rtTop == 1 && f.rt0;
     if (!v.coarse)
         return v;
-    if (f.rt0Format != DXGI_FORMAT_R16G16B16A16_FLOAT)
-        v.fail("format", [&] { return Why{format_name(DXGI_FORMAT_R16G16B16A16_FLOAT), format_name(f.rt0Format)}; });
+    if (!trace_format(f))
+        v.fail("format", [&] {
+            return Why{f.anyFormat ? "R16G16B16A16_FLOAT or R11G11B10_FLOAT" : format_name(DXGI_FORMAT_R16G16B16A16_FLOAT),
+                       format_name(f.rt0Format)};
+        });
     if (f.targetIsSceneColour)
         v.fail("target not scene colour", [&] { return Why{"a target of its own", "scene colour"}; });
     if (!f.hzbInput)
@@ -303,6 +318,7 @@ struct ToneFacts {
     int rt0Format = 0;
     bool lut3d = false;
     bool accDlssRunning = false, accDlssNow = false;
+    bool anyFinal = false;  // [experiment] acc_tone_any_final_format: a 10-bit final target taken as well
 };
 inline Verdict tone_like(const ToneFacts& f, bool explain = false) {
     Verdict v;
@@ -310,8 +326,10 @@ inline Verdict tone_like(const ToneFacts& f, bool explain = false) {
     v.coarse = f.composed && f.level == 0 && !f.dsv && f.rtTop == 1 && f.rt0 && f.rtTwin;
     if (!v.coarse)
         return v;
-    if (!is_tone_format(f.rt0Format))
-        v.fail("8-bit format", [&] { return Why{"B8G8R8A8 or R8G8B8A8", format_name(f.rt0Format)}; });
+    if (!is_final_format(f.rt0Format, f.anyFinal))
+        v.fail("8-bit format", [&] {
+            return Why{f.anyFinal ? "B8G8R8A8, R8G8B8A8 or R10G10B10A2" : "B8G8R8A8 or R8G8B8A8", format_name(f.rt0Format)};
+        });
     if (!f.lut3d)
         v.fail("3D LUT input", [&] { return Why{"a 3D colour table", "none"}; });
     if (f.accDlssRunning && !f.accDlssNow)
@@ -329,8 +347,9 @@ inline bool eye_screen_rect(const float* r, float W, float H, float X, float Y, 
            (std::fabs(r[7] - Y) < 0.5f || std::fabs(r[7]) < 0.5f) && is(r[8], 1.0 / W) && is(r[9], 1.0 / H);
 }
 
-// UE's deferred directional light: a 3-vertex full-screen draw on the eye depth into 16-bit float scene colour, reading
-// the eye's depth and this frame's shadow mask.
+// UE's deferred directional light: a 3-vertex full-screen draw on the eye depth into 16-bit float scene colour (or, with
+// acc_scene_colour_any_format, into the base pass's target 0 in R11G11B10_FLOAT), reading the eye's depth and this
+// frame's shadow mask.
 struct ScreenLightFacts {
     bool enabled = true;  // config.lightEyeLayout
     int level = 0;
@@ -341,7 +360,14 @@ struct ScreenLightFacts {
     bool maskThisFrame = false;  // a mask pass drew this frame
     int rt0Format = 0;
     bool depthInput = false, maskInput = false;
+    // [experiment] acc_scene_colour_any_format: scene colour known by identity, the texture the base pass drew as its
+    // target 0 this frame (`targetIsScene`), in either float format (is_scene_float_format).
+    bool anyFormat = false, targetIsScene = false;
 };
+inline bool screen_light_format(const ScreenLightFacts& f) {
+    return f.rt0Format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+           (f.anyFormat && f.targetIsScene && is_scene_float_format(f.rt0Format));
+}
 inline Verdict screen_light(const ScreenLightFacts& f, bool explain = false) {
     Verdict v;
     v.explain = explain;
@@ -354,8 +380,12 @@ inline Verdict screen_light(const ScreenLightFacts& f, bool explain = false) {
         v.fail("1 instance", [&] { return Why{"1", std::to_string(f.instances)}; });
     if (!f.maskThisFrame)
         v.fail("a mask pass this frame", [&] { return Why{"a shadow mask drawn", "none this frame"}; });
-    if (f.rt0Format != DXGI_FORMAT_R16G16B16A16_FLOAT)
-        v.fail("scene colour format", [&] { return Why{format_name(DXGI_FORMAT_R16G16B16A16_FLOAT), format_name(f.rt0Format)}; });
+    if (!screen_light_format(f))
+        v.fail("scene colour format", [&] {
+            return Why{f.anyFormat ? "R16G16B16A16_FLOAT, or the base pass's target 0 in R11G11B10_FLOAT"
+                                   : format_name(DXGI_FORMAT_R16G16B16A16_FLOAT),
+                       format_name(f.rt0Format) + (f.targetIsScene ? " (scene colour)" : "")};
+        });
     if (!f.depthInput)
         v.fail("eye depth input", [&] { return Why{"the eye's depth read", "none"}; });
     if (!f.maskInput)

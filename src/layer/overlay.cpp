@@ -16,6 +16,7 @@
 #include "cheeky/cheeky_host.h"
 #include "cheeky/cheeky_settings.h"
 #include "engine/dlss_views.h"
+#include "games/game_notice.h"
 #include "games/qvfr_off.h"
 #include "input/hotkeys.h"
 #include "lang.h"
@@ -140,6 +141,31 @@ void notice_glow_study_poll() {
     notice_set(title, {line});
     ours = true;
     logf("notice: glow study step %ls", title.c_str());
+}
+
+// A game's own short notice (games/game_notice.h; ACC's settings trace: the fixes' A/B, a setting change recorded): the
+// latest, over one of these still showing, never over the layer's own (it waits until that one is over).
+void notice_game_poll() {
+    static unsigned seen = 0;
+    static bool ours = false;  // the notice shown is a game's
+    static games::GameNotice waiting;
+    static bool due = false;
+    games::GameNotice n;
+    if (games::game_notice_take(seen, n)) {
+        waiting = std::move(n);
+        due = true;
+    }
+    if (ours && !notice_pending())
+        ours = false;
+    if (!due || (notice_pending() && !ours))
+        return;
+    due = false;
+    notice = {};
+    osd.uploaded = false;
+    notice.durationMs = waiting.ms;
+    notice_set(waiting.title, waiting.lines);
+    ours = true;
+    logf("notice: a game's: %ls", waiting.title.c_str());
 }
 
 namespace {

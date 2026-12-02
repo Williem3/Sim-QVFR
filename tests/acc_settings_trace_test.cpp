@@ -4,7 +4,11 @@
 //     nothing else of them (driver names, server passwords, paths) in the snapshot line;
 //   - a change to a graphics key found by the file watch and logged as one line; a change elsewhere in the file not;
 //   - the ledger logs a new signature once it held 30 frames (count jitter inside a bucket is no change), with only the
-//     changed fields in its "was, now" line; near misses at most 3 per key and epoch; the pass record line round trip.
+//     changed fields in its "was, now" line; near misses at most 3 per key and epoch; the pass record line round trip;
+//   - the fixes' hands-free A/B (acc_settings_ab_seconds): ON at the start, a flip every N seconds by the clock at the
+//     frames' ends, one flip for a stall; captures at most one per 5 seconds, the dropped ones counted; the recognisers
+//     with the settings resilience fixes on and off (R11G11B10 scene colour by identity, a 10-bit final target).
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -212,6 +216,54 @@ int SIM_QVFR_TEST_MAIN() {
         check(ok && !c.due(160) && c.due(203) && !c.any_from(204), "captures: armed once, due at their frame, gone when done");
     }
 
+    {  // the fixes' A/B: 20 s at 90 frames a second for 70 s
+        st::AutoAb ab;
+        int changes = 0;
+        check(!ab.active() && ab.tick(1e9) == 0, "A/B: off until started (no flip)");
+        ab.start(20, 1000);
+        std::vector<std::pair<int, int>> flips;  // (frame, +1 on / -1 off)
+        for (int f = 0; f < 70 * 90; ++f)
+            if (const int t = ab.tick(1000 + f * 1000.0 / 90)) {
+                flips.emplace_back(f, t);
+                ++changes;
+            }
+        check(ab.active() && changes == 3 && flips[0] == std::make_pair(1800, -1) && flips[1] == std::make_pair(3600, 1) &&
+                  flips[2] == std::make_pair(5400, -1) && !ab.fixes_on() && ab.flips() == 3,
+              "A/B: ON at the start, OFF at 20 s (frame 1800), ON at 40 s, OFF at 60 s (" + std::to_string(changes) + " flips)");
+        st::AutoAb late;
+        late.start(20, 0);
+        const int a = late.tick(95000), b = late.tick(95100), c = late.tick(114999), d = late.tick(115000);
+        check(a == -1 && b == 0 && c == 0 && d == 1, "A/B: a 95 s stall flips once, the next flip a whole period after it");
+        check(st::ab_line(true, 1800, 20, 2) == "acc pipeline: fixes ON (frame 1800); A/B every 20 s, flip 2" &&
+                  st::ab_line(false, 3600, 20, 3).rfind("acc pipeline: fixes OFF (frame 3600)", 0) == 0,
+              "A/B: its log lines (" + st::ab_line(true, 1800, 20, 2) + ")");
+    }
+    {  // captures at most one per 5 s, whatever armed them
+        st::CaptureLimit limit;
+        // at 90 fps: a flip's capture (frame 1860), the ledger change after it (1950, 1 s later), the marker (2000),
+        // then one 6 s after the first (2400) and one right after that (2401)
+        const bool first = limit.allow(1860, 1860 * 1000.0 / 90);
+        const bool second = limit.allow(1950, 1950 * 1000.0 / 90);
+        const bool third = limit.allow(2000, 2000 * 1000.0 / 90);
+        const bool fourth = limit.allow(2400, 2400 * 1000.0 / 90);
+        const bool fifth = limit.allow(2401, 2401 * 1000.0 / 90);
+        check(first && !second && !third && fourth && !fifth && limit.dropped() == 3 && limit.last_frame() == 2400,
+              "captures: one per 5 s (frames 1860 and 2400 taken; 1950, 2000, 2401 dropped)");
+        const std::string l = st::capture_dropped_line(1950, 1860, 1000);
+        check(l == "acc pipeline: capture frame 1950 dropped: at most one per 5 s, the last at frame 1860 1.0 s ago",
+              "captures: the dropped one's log line (" + l + ")");
+    }
+    {  // a setting change's headset notice
+        std::vector<st::Change> c = {{"menu.customGraphicOptions.shadowQuality", "3", "2"},
+                                     {"menu.graphicOptions.dLSSEnable", "true", "false"}};
+        check(st::settings_notice_lines(c) == "menu.customGraphicOptions.shadowQuality = 2\nmenu.graphicOptions.dLSSEnable = false",
+              "a setting change's notice: key = new value, one line each");
+        for (int i = 0; i < 5; ++i)
+            c.push_back({"k" + std::to_string(i), "0", "1"});
+        const std::string n = st::settings_notice_lines(c);
+        check(std::count(n.begin(), n.end(), '\n') == 4 && has(n, "+3 more"), "a setting change's notice: four lines, then +N more");
+    }
+
     // ---- the pass record line ----
     {
         pc::PassDesc p;
@@ -259,6 +311,37 @@ int SIM_QVFR_TEST_MAIN() {
         l.depthInput = true;
         const pc::Verdict s = pc::screen_light(l, true);
         check(!s.yes && s.failed == 2, "the sun light without this frame's mask: two tests failed (the mask drawn, the mask read): not a near miss");
+        // the settings resilience fixes: scene colour R11G11B10_FLOAT by identity (acc_scene_colour_any_format)
+        l.maskThisFrame = l.maskInput = true;
+        l.rt0Format = DXGI_FORMAT_R11G11B10_FLOAT;
+        l.targetIsScene = true;
+        const pc::Verdict off = pc::screen_light(l, true);
+        l.anyFormat = true;
+        const pc::Verdict on = pc::screen_light(l, true);
+        l.targetIsScene = false;
+        const pc::Verdict notScene = pc::screen_light(l, true);
+        check(off.near_miss() && std::string(off.refusal.test) == "scene colour format" && on.yes && notScene.near_miss(),
+              "the sun light into R11G11B10 scene colour: refused without the fix, taken with it, refused when the target "
+              "isn't the base pass's target 0");
+        pc::TraceFacts t;
+        t.rtTop = 1;
+        t.rt0 = true;
+        t.rt0Format = DXGI_FORMAT_R11G11B10_FLOAT;
+        t.hzbInput = t.tallInput = true;
+        const bool traceOff = pc::own_float_target(t) || pc::traces(t).yes;
+        t.anyFormat = true;
+        const bool traceOn = pc::own_float_target(t) && pc::traces(t).yes;
+        t.targetIsSceneColour = true;
+        check(!traceOff && traceOn && !pc::own_float_target(t), "a tracing pass into R11G11B10 of its own: taken with the fix only, never scene colour");
+        pc::ToneFacts tone{true, 0, false, 1, true, true, DXGI_FORMAT_R10G10B10A2_UNORM, true, false, false, false};
+        const pc::Verdict toneOff = pc::tone_like(tone, true);
+        tone.anyFinal = true;
+        const bool toneOn = pc::tone_like(tone).yes;
+        tone.rt0Format = DXGI_FORMAT_R10G10B10A2_TYPELESS;
+        const bool toneTypeless = pc::tone_like(tone).yes;
+        tone.rt0Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        check(toneOff.near_miss() && toneOn && toneTypeless && !pc::tone_like(tone).yes,
+              "the tone pass into a 10-bit final target: taken with acc_tone_any_final_format only (UNORM and typeless; 16-bit float never)");
     }
     std::printf("%s (%d failed)\n", failures ? "FAILED" : "passed", failures);
     return failures ? 1 : 0;

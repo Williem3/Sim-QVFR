@@ -4,10 +4,13 @@
 // reflections; translucency, the output pass, each eye's tone mapping at its size with a 3D LUT: ACC composed, its DLSS
 // off), and variants of it shaped like what a lower setting does: scene colour R11G11B10_FLOAT, no shadow mask pass, no
 // velocity pass, no reflection pass, no AO pass, a planar mirror View at 1024 and 4096 wide, a 10-bit final target, no
-// gap between the eyes. Each variant runs in a process of its own (`acc_settings_variants_test <variant>`) and reports
-// the chain steps its ledger claimed and missed and the near misses it logged; its pass record is replayed
-// (tests/acc_replay_kit.h) against the roles the live code wrote. Only the baseline must claim every step; the others
-// are expected suspects: reported, not failed (a crash fails).
+// gap between the eyes, and the 10-bit final target with 8-bit eye images submitted. Each variant runs in a process of
+// its own (`acc_settings_variants_test <variant> [off]`) and reports the chain steps its ledger claimed and missed and
+// the near misses it logged; its pass record is replayed (tests/acc_replay_kit.h) against the roles the live code wrote.
+// The baseline must claim every step; so must the variants the settings resilience fixes take (scene-r11g11b10:
+// [experiment] acc_scene_colour_any_format; tone-10bit, tone-10bit-eyes8: acc_tone_any_final_format) with the fixes on,
+// and with them off (`off`) they must still show the miss they had. The others are expected suspects: reported, not
+// failed (a crash fails).
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -55,8 +58,25 @@ const Variant kVariants[] = {
     {"mirror-1024", "a planar mirror View 1024 wide (ACC's pixels, scaled to the rig) before the eyes"},
     {"mirror-4096", "a planar mirror View 4096 wide (ACC's pixels, scaled to the rig) before the eyes"},
     {"tone-10bit", "the final (tone) target R10G10B10A2_UNORM"},
+    {"tone-10bit-eyes8", "the final (tone) target R10G10B10A2_UNORM, the eyes submitted in 8-bit B8G8R8A8 images"},
     {"zero-gap", "no gap between the eyes (the right eye at x = W)"},
 };
+// The variants the fixes take: with them on every step claimed, with them off these steps missed.
+struct Fixed {
+    const char* name;
+    std::vector<std::string> missedOff;
+};
+const Fixed kFixed[] = {
+    {"scene-r11g11b10", {"sunlight"}},
+    {"tone-10bit", {"tone L", "tone R", "record", "atlas"}},
+    {"tone-10bit-eyes8", {"tone L", "tone R", "record", "atlas"}},
+};
+const Fixed* fixed_of(const char* name) {
+    for (const Fixed& f : kFixed)
+        if (std::strcmp(f.name, name) == 0)
+            return &f;
+    return nullptr;
+}
 
 ComPtr<ID3DBlob> compile(const char* source, const char* entry, const char* target) {
     ComPtr<ID3DBlob> code, errors;
@@ -206,10 +226,10 @@ std::vector<std::pair<std::string, bool>> ledger_steps(const std::vector<acc::se
 }
 
 // ---- one variant, in this process ----------------------------------------------------------------------------------
-int run_variant(const std::string& name) {
+int run_variant(const std::string& name, bool fixesOff) {
     const bool r11 = name == "scene-r11g11b10", noMask = name == "no-shadow-mask", noVelocity = name == "no-velocity",
-               noTrace = name == "no-reflections", noAo = name == "no-ao", tone10 = name == "tone-10bit",
-               zeroGap = name == "zero-gap";
+               noTrace = name == "no-reflections", noAo = name == "no-ao", eyes8 = name == "tone-10bit-eyes8",
+               tone10 = name == "tone-10bit" || eyes8, zeroGap = name == "zero-gap";
     const int mirror = name == "mirror-1024" ? 1024 : name == "mirror-4096" ? 4096 : 0;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     ComPtr<ID3D11Device> device;
@@ -248,6 +268,8 @@ int run_variant(const std::string& name) {
     config.gaze = true;
     config.traceHybrid = false;
     config.gpuTimingEvery = 0;
+    config.sceneColourAnyFormat = !fixesOff;
+    config.toneAnyFinalFormat = !fixesOff;
     if (!acc::api_focus_start(device.Get(), config)) {
         std::printf("SETUP api_focus_start failed\n");
         return 3;
@@ -330,6 +352,17 @@ int run_variant(const std::string& name) {
     target(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 128, outTex, outRtv, nullptr);              // the first output-size pass
     for (int e = 0; e < 2; ++e)
         target(tone10 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM, BW, BH, toneTex[e], toneRtv[e], nullptr);
+    // tone-10bit-eyes8: the images submitted to xrEndFrame 8-bit (the game's swapchain), the final target 10-bit
+    ComPtr<ID3D11Texture2D> eyeImage8[2];
+    ComPtr<ID3D11RenderTargetView> eyeImage8Rtv[2];
+    if (eyes8)
+        for (int e = 0; e < 2; ++e) {
+            target(DXGI_FORMAT_B8G8R8A8_UNORM, BW, BH, eyeImage8[e], eyeImage8Rtv[e], nullptr);
+            const float grey[4] = {0.5f, 0.5f, 0.5f, 1};
+            context->ClearRenderTargetView(eyeImage8Rtv[e].Get(), grey);
+        }
+    ID3D11Texture2D* lastAtlas = nullptr;
+    float lastUv[4][4] = {};
     ComPtr<ID3D11Texture2D> hzbTex[2];
     ComPtr<ID3D11UnorderedAccessView> hzbUav[2];
     ComPtr<ID3D11ShaderResourceView> hzbSrv[2];
@@ -582,19 +615,48 @@ int run_variant(const std::string& name) {
             context->PSSetShaderResources(0, 3, none);
         }
         // xrEndFrame
-        ID3D11Texture2D* const eyeImages[2] = {toneTex[0].Get(), toneTex[1].Get()};
+        ID3D11Texture2D* const eyeImages[2] = {eyes8 ? eyeImage8[0].Get() : toneTex[0].Get(),
+                                               eyes8 ? eyeImage8[1].Get() : toneTex[1].Get()};
         const XrRect2Di rects[2] = {{{0, 0}, {static_cast<int32_t>(w), static_cast<int32_t>(h)}},
                                     {{static_cast<int32_t>(w + gap), 0}, {static_cast<int32_t>(w), static_cast<int32_t>(h)}}};
         float uv[4][4] = {};
-        acc::api_focus_atlas(eyeImages, rects, uv);
+        if (ID3D11Texture2D* a = acc::api_focus_atlas(eyeImages, rects, uv)) {
+            lastAtlas = a;
+            std::memcpy(lastUv, uv, sizeof(uv));
+        }
         acc::api_focus_frame_end();
+    }
+    // The atlas's left focus cell, read back at its centre (tone-10bit-eyes8: drawn in from the 10-bit image, its
+    // alpha 1 and some colour; a copy refused or a draw that wrote nothing leaves it 0)
+    if (lastAtlas && eyes8) {
+        D3D11_TEXTURE2D_DESC ad{};
+        lastAtlas->GetDesc(&ad);
+        const UINT cx = static_cast<UINT>((lastUv[2][0] + lastUv[2][2] / 2) * ad.Width),
+                   cy = static_cast<UINT>((lastUv[2][1] + lastUv[2][3] / 2) * ad.Height);
+        D3D11_TEXTURE2D_DESC sd = ad;
+        sd.Width = sd.Height = 1;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.BindFlags = 0;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> staging;
+        const D3D11_BOX one = {cx, cy, 0, cx + 1, cy + 1, 1};
+        if (SUCCEEDED(device->CreateTexture2D(&sd, nullptr, &staging))) {
+            context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, lastAtlas, 0, &one);
+            D3D11_MAPPED_SUBRESOURCE map{};
+            if (SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) {
+                const uint8_t* px = static_cast<const uint8_t*>(map.pData);
+                std::printf("ATLASPIX format %d at %u,%u: %u %u %u %u\n", static_cast<int>(ad.Format), cx, cy, px[0], px[1],
+                            px[2], px[3]);
+                context->Unmap(staging.Get(), 0);
+            }
+        }
     }
     const std::vector<acc::settings_trace::Field> ledger = acc::focus_trace::latest_ledger();
     const std::wstring recordPath = acc::focus_trace::last_record_path();
     acc::api_focus_stop();
     acc::focus_trace::on = false;
 
-    std::printf("VARIANT %s\n", name.c_str());
+    std::printf("VARIANT %s fixes %s\n", name.c_str(), fixesOff ? "off" : "on");
     std::string claimed, missed;
     for (const auto& [step, ok] : ledger_steps(ledger))
         (ok ? claimed : missed) += (ok ? (claimed.empty() ? "" : ", ") : (missed.empty() ? "" : ", ")) + step;
@@ -643,11 +705,11 @@ struct ChildRun {
     int exit = -1;
     std::string out;
 };
-ChildRun run_child(const char* variant) {
+ChildRun run_child(const char* variant, bool fixesOff) {
     ChildRun r;
     char exe[MAX_PATH] = {};
     GetModuleFileNameA(nullptr, exe, MAX_PATH);
-    std::string cmd = std::string("\"") + exe + "\" acc_settings_variants_test " + variant;
+    std::string cmd = std::string("\"") + exe + "\" acc_settings_variants_test " + variant + (fixesOff ? " off" : "");
     SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
     HANDLE readPipe = nullptr, writePipe = nullptr;
     if (!CreatePipe(&readPipe, &writePipe, &sa, 0))
@@ -705,7 +767,7 @@ std::vector<std::string> lines_with(const std::string& text, const char* prefix)
 
 int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     if (argc > 1)
-        return run_variant(argv[1]);
+        return run_variant(argv[1], argc > 2 && std::strcmp(argv[2], "off") == 0);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     // The planar mirror at ACC's own sizes (eye targets 6928x2784, its View's BufferSize the eye pair's, drawn into the
     // eye depth): the View test alone, beside the rig's scaled run.
@@ -716,30 +778,52 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                     v.kind == pc::ViewKind::kEye ? "TAKEN FOR AN EYE" : v.kind == pc::ViewKind::kAdopt ? "ADOPTED AS THE EYE PAIR" : "not an eye",
                     v.v.failed, v.v.refusal.test, v.v.refusal.wanted.c_str(), v.v.refusal.got.c_str());
     }
-    std::printf("\n| variant | steps claimed | steps missed | replayed roles agree |\n|---|---|---|---|\n");
+    std::printf("\n| variant | fixes | steps claimed | steps missed | replayed roles agree |\n|---|---|---|---|---|\n");
     std::string details;
     for (const Variant& v : kVariants) {
-        const ChildRun r = run_child(v.name);
-        const std::vector<std::string> claimed = lines_with(r.out, "CLAIMED "), missed = lines_with(r.out, "MISSED "),
-                                       agree = lines_with(r.out, "AGREE ");
-        int a = 0, c = -1;
-        if (!agree.empty())
-            sscanf_s(agree[0].c_str(), "%d %d", &a, &c);
-        std::printf("| %s | %s | %s | %s |\n", v.name, claimed.empty() ? "(no report)" : claimed[0].c_str(),
-                    missed.empty() ? "(no report)" : missed[0].c_str(),
-                    c < 0 ? "no record" : (std::to_string(a) + " of " + std::to_string(c)).c_str());
-        details += "\n---- " + std::string(v.name) + ": " + v.what + " (exit " + std::to_string(r.exit) + ")\n";
-        for (const char* p : {"LEDGER", "REPLAY ", "REPLAYROLE ", "LOG ", "NEARMISS ", "SETUP ", "FAIL "})
-            for (const std::string& l : lines_with(r.out, p))
-                details += std::string(p) + l + "\n";
-        const bool ran = r.exit == 0 && !claimed.empty();
-        check(ran, std::string(v.name) + ": ran to its end without a crash (exit " + std::to_string(r.exit) + ")");
-        if (std::strcmp(v.name, "baseline") == 0) {
-            check(ran && !missed.empty() && missed[0] == "none", "baseline: every chain step claimed by its ledger");
-            check(ran && c > 0 && a == c, "baseline: the roles the live code wrote agree with the replay of its pass record (" +
-                                              std::to_string(a) + " of " + std::to_string(c) + ")");
-        } else if (ran && !missed.empty() && missed[0] != "none") {
-            std::printf("     expected suspect (reported, not failed): %s misses %s\n", v.name, missed[0].c_str());
+        const Fixed* fx = fixed_of(v.name);
+        for (const bool off : {false, true}) {
+            if (off && !fx)
+                continue;
+            const std::string tag = std::string(v.name) + (fx ? (off ? " (fixes off)" : " (fixes on)") : "");
+            const ChildRun r = run_child(v.name, off);
+            const std::vector<std::string> claimed = lines_with(r.out, "CLAIMED "), missed = lines_with(r.out, "MISSED "),
+                                           agree = lines_with(r.out, "AGREE "), ledgerLine = lines_with(r.out, "LEDGER");
+            int a = 0, c = -1;
+            if (!agree.empty())
+                sscanf_s(agree[0].c_str(), "%d %d", &a, &c);
+            std::printf("| %s | %s | %s | %s | %s |\n", v.name, off ? "off" : "on", claimed.empty() ? "(no report)" : claimed[0].c_str(),
+                        missed.empty() ? "(no report)" : missed[0].c_str(),
+                        c < 0 ? "no record" : (std::to_string(a) + " of " + std::to_string(c)).c_str());
+            details += "\n---- " + tag + ": " + v.what + " (exit " + std::to_string(r.exit) + ")\n";
+            for (const char* p : {"LEDGER", "REPLAY ", "REPLAYROLE ", "ATLASPIX ", "LOG ", "NEARMISS ", "SETUP ", "FAIL "})
+                for (const std::string& l : lines_with(r.out, p))
+                    details += std::string(p) + l + "\n";
+            const bool ran = r.exit == 0 && !claimed.empty();
+            check(ran, tag + ": ran to its end without a crash (exit " + std::to_string(r.exit) + ")");
+            const std::string fixesField = std::string(" fixes=") + (off ? "off" : "on");
+            check(ran && !ledgerLine.empty() && ledgerLine[0].find(fixesField) != std::string::npos,
+                  tag + ": the ledger says" + fixesField);
+            if (std::strcmp(v.name, "baseline") == 0 || (fx && !off)) {
+                check(ran && !missed.empty() && missed[0] == "none", tag + ": every chain step claimed by its ledger");
+                check(ran && c > 0 && a == c, tag + ": the roles the live code wrote agree with the replay of its pass record (" +
+                                                  std::to_string(a) + " of " + std::to_string(c) + ")");
+            } else if (fx && off) {
+                for (const std::string& step : fx->missedOff)
+                    check(ran && !missed.empty() && (", " + missed[0] + ",").find(", " + step + ",") != std::string::npos,
+                          tag + ": still misses " + step + " (the fix is what takes it)");
+            } else if (ran && !missed.empty() && missed[0] != "none") {
+                std::printf("     expected suspect (reported, not failed): %s misses %s\n", v.name, missed[0].c_str());
+            }
+            if (std::strcmp(v.name, "tone-10bit-eyes8") == 0 && !off) {
+                const std::vector<std::string> pix = lines_with(r.out, "ATLASPIX ");
+                unsigned f = 0, x = 0, y = 0, p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+                const bool read = !pix.empty() &&
+                                  sscanf_s(pix[0].c_str(), "format %u at %u,%u: %u %u %u %u", &f, &x, &y, &p0, &p1, &p2, &p3) == 7;
+                check(read && f == DXGI_FORMAT_B8G8R8A8_TYPELESS && p3 == 255 && (p0 | p1 | p2) != 0,
+                      tag + ": the atlas (the eyes' 8-bit format) holds the 10-bit focus image drawn in at its focus cell (" +
+                          (pix.empty() ? std::string("not read") : pix[0]) + ")");
+            }
         }
     }
     std::printf("%s", details.c_str());
