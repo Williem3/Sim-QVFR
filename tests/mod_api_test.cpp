@@ -2268,6 +2268,61 @@ void framegen_through_the_tables() {
           "framegen: a first-party adapter's views");
     check(la && la->qvfr_ui_mask() == reinterpret_cast<ID3D11Texture2D*>(&uiMaskTag),
           "framegen: a first-party adapter's UI mask");
+
+    // A D3D12 game's textures (ACE): `api` 1 with the resting states, through a mod's table and a first-party adapter.
+    class Framegen12Mod final : public sqvfr::Mod {
+    public:
+        SqvfrFramegenCaps framegen_caps() override {
+            SqvfrFramegenCaps c = sqvfr::sized<SqvfrFramegenCaps>();
+            c.vectors = c.depth = 1;
+            return c;
+        }
+        bool framegen_view(int32_t view, SqvfrFramegenView& out) override {
+            if (view > 1)
+                return false;
+            out.api = 1;
+            out.motion = &motionTag;
+            out.depth = &depthTag;
+            out.motionState = 0x40;  // NON_PIXEL_SHADER_RESOURCE
+            out.depthState = 0xc0;
+            out.width = out.viewWidth = 1297;
+            out.fresh = 1;
+            return true;
+        }
+    } mod12;
+    const SqvfrMod t12 = sqvfr::mod_table(mod12, "testgame");
+    auto a12 = PluginAdapter::create(&test_game(), &t12, why);
+    check(a12 && a12->framegen_view(0, v) && v.motion == nullptr && v.depth == nullptr &&
+              v.motion12 == reinterpret_cast<ID3D12Resource*>(&motionTag) &&
+              v.depth12 == reinterpret_cast<ID3D12Resource*>(&depthTag) && v.motionState == 0x40 &&
+              v.depthState == 0xc0 && v.width == 1297,
+          "framegen: a D3D12 game's textures and their states, not taken for D3D11 views");
+    check(a && a->framegen_view(0, v) && v.motion12 == nullptr && v.motion != nullptr,
+          "framegen: a mod that sets no api: D3D11 views as before");
+    class Framegen12Adapter final : public simqvfr::games::IdentityAdapter {
+    public:
+        Framegen12Adapter() : IdentityAdapter(&test_game()) {}
+        simqvfr::games::FramegenCaps framegen_caps() const override {
+            simqvfr::games::FramegenCaps c;
+            c.vectors = c.depth = true;
+            return c;
+        }
+        bool framegen_view(int view, simqvfr::games::FramegenView& out) override {
+            if (view != 0)
+                return false;
+            out.motion12 = reinterpret_cast<ID3D12Resource*>(&motionTag);
+            out.depth12 = reinterpret_cast<ID3D12Resource*>(&depthTag);
+            out.motionState = out.depthState = 0x40;
+            out.width = 1297;
+            return true;
+        }
+    } ace;
+    simqvfr::mod_api::AdapterMod aceMod(ace);
+    const SqvfrMod at = sqvfr::mod_table(aceMod, "testgame");
+    auto aa = PluginAdapter::create(&test_game(), &at, why);
+    check(aa && aa->framegen_view(0, v) && v.motion12 == reinterpret_cast<ID3D12Resource*>(&motionTag) &&
+              v.depth12 == reinterpret_cast<ID3D12Resource*>(&depthTag) && v.motion == nullptr && v.motionState == 0x40,
+          "framegen: a first-party D3D12 adapter's textures cross as api 1");
 }
 
 int SIM_QVFR_TEST_MAIN() {

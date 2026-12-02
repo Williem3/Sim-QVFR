@@ -17,6 +17,7 @@
 struct ID3D11Device;
 struct ID3D11ShaderResourceView;
 struct ID3D11Texture2D;
+struct ID3D12Resource;
 
 namespace simqvfr {
 
@@ -87,6 +88,10 @@ struct FramegenCaps {
 // `viewHeight` render. `fresh`: made for the frame being submitted. `headRemoved`: the head's own motion taken out.
 // `jitter`: the jitter the view was drawn at, in the textures' texels (0 without). The views are the mod's, valid until
 // that view's next pass.
+// A D3D12 game (ACE) hands its textures instead of D3D11 views: `motion12` / `depth12` (motion and depth null), each
+// resting in its state (D3D12_RESOURCE_STATES, as an int) on the game's queue whenever the core reads them; the core
+// wraps them for its D3D11 warp (D3D11On12, layer/framegen_d3d12.h). Valid until the mod's same texture is drawn again
+// (it keeps a few in turn).
 struct FramegenView {
     ID3D11ShaderResourceView* motion = nullptr;
     ID3D11ShaderResourceView* depth = nullptr;
@@ -96,6 +101,9 @@ struct FramegenView {
     bool fresh = false;
     bool headRemoved = false;
     float jitter[2] = {};
+    ID3D12Resource* motion12 = nullptr;
+    ID3D12Resource* depth12 = nullptr;
+    int motionState = 0, depthState = 0;
 };
 
 class GameAdapter {

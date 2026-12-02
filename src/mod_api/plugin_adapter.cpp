@@ -428,8 +428,16 @@ bool PluginAdapter::framegen_view(int view, games::FramegenView& out) {
     v.size = sizeof(v);
     if (fn(mod_->self, view, &v) == 0)
         return false;
-    out.motion = static_cast<ID3D11ShaderResourceView*>(v.motion);
-    out.depth = static_cast<ID3D11ShaderResourceView*>(v.depth);
+    // A mod built before the D3D12 fields leaves them as the core zeroed them: api 0, its views D3D11.
+    if (v.api == 1) {
+        out.motion12 = static_cast<ID3D12Resource*>(v.motion);
+        out.depth12 = static_cast<ID3D12Resource*>(v.depth);
+        out.motionState = v.motionState;
+        out.depthState = v.depthState;
+    } else {
+        out.motion = static_cast<ID3D11ShaderResourceView*>(v.motion);
+        out.depth = static_cast<ID3D11ShaderResourceView*>(v.depth);
+    }
     out.width = v.width;
     out.height = v.height;
     out.viewWidth = v.viewWidth;

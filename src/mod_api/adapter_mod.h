@@ -232,8 +232,12 @@ public:
         games::FramegenView v;
         if (!a_.framegen_view(view, v))
             return false;
-        out.motion = v.motion;
-        out.depth = v.depth;
+        // A D3D12 game's textures (FramegenView::motion12 / depth12) cross as `api` 1 with their resting states.
+        out.api = v.motion12 ? 1 : 0;
+        out.motion = v.motion12 ? static_cast<void*>(v.motion12) : static_cast<void*>(v.motion);
+        out.depth = v.motion12 ? static_cast<void*>(v.depth12) : static_cast<void*>(v.depth);
+        out.motionState = v.motionState;
+        out.depthState = v.depthState;
         out.width = v.width;
         out.height = v.height;
         out.viewWidth = v.viewWidth;
