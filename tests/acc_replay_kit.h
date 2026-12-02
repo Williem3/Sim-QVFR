@@ -4,6 +4,7 @@
 // tests/acc_settings_variants_test.cpp (the records its WARP frames write).
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -26,6 +27,8 @@ struct Context {
     // [experiment] acc_scene_colour_any_format / acc_tone_any_final_format as the frame had them (absent: off, as
     // records made before them)
     bool sceneAnyFormat = false, toneAnyFinal = false;
+    // [experiment] acc_tone_no_gap_target / acc_tone_single_claim (phase 4; absent: off)
+    bool toneNoGap = false, toneSingleClaim = false;
 };
 struct Record {
     uint64_t frame = 0;
@@ -84,6 +87,8 @@ inline bool read_record(const std::string& path, Record& r) {
                 else if (k == "after") flag(r.ctx.after);
                 else if (k == "sceneAnyFormat") flag(r.ctx.sceneAnyFormat);
                 else if (k == "toneAnyFinal") flag(r.ctx.toneAnyFinal);
+                else if (k == "toneNoGap") flag(r.ctx.toneNoGap);
+                else if (k == "toneSingleClaim") flag(r.ctx.toneSingleClaim);
             }
         } else {
             pc::PassDesc p;
@@ -104,6 +109,8 @@ inline const std::vector<std::string>& steps() {
 
 struct Result {
     std::set<std::string> claimed;
+    std::set<std::string> notApplicable;  // "scene end" without ACC's DLSS and no taller target: the tone pass at eye size
+    int toneClaims[2] = {0, 0};           // eye-size tone passes taken per eye (more than one: a double claim)
     std::vector<std::string> roles;       // per pass, as replayed
     std::vector<std::string> refusals;    // near misses: "recogniser: test failed, wanted X got Y (pass n)", unique by key
     int compared = 0, agree = 0;          // recorded roles (the live code's) against the replayed ones
@@ -111,14 +118,29 @@ struct Result {
     std::vector<std::string> missed() const {
         std::vector<std::string> m;
         for (const std::string& s : steps())
-            if (!claimed.count(s))
+            if (!claimed.count(s) && !notApplicable.count(s))
                 m.push_back(s);
         return m;
     }
+    int double_claims() const { return std::max(0, toneClaims[0] - 1) + std::max(0, toneClaims[1] - 1); }
 };
 
 inline bool size_is(unsigned w, unsigned h, float bw, float bh) {
     return std::fabs(static_cast<float>(w) - bw) < 0.5f && std::fabs(static_cast<float>(h) - bh) < 0.5f;
+}
+
+// Whether the live code has a twin for a target of this size (api_focus.cpp twin_texture): the eye pair's size or a
+// half of it (levels 1-3), or two eyes wide with no gap (ACC's DLSS running at its output size: periphery DLAA's
+// output pairs; or acc_tone_no_gap_target).
+inline bool twinnable(const pc::Tex& t, const Context& c) {
+    if (!t.present || t.dim != 2)
+        return false;
+    if (size_is(t.w, t.h, c.eyeBufferW, c.eyeBufferH))
+        return true;
+    for (int k = 1; k <= 3; ++k)
+        if (size_is(t.w << k, t.h << k, c.eyeBufferW, c.eyeBufferH))
+            return true;
+    return (c.toneNoGap || c.accDlssRunning) && pc::no_gap_pair(t.w, t.h, c.eye[0][2], c.eye[0][3]);
 }
 
 // The specific roles both sides name (the rest: per-eye passes of no step of their own, or not drawn again).
@@ -128,9 +150,12 @@ inline bool specific(const std::string& r) {
     return s.count(r) != 0;
 }
 
-inline Result replay(const Record& rec) {
+// `fixesOn`: replayed with every fix on (as the package runs it), whatever the record says.
+inline Result replay(const Record& rec, bool fixesOn = false) {
     Result out;
-    const Context& c = rec.ctx;
+    Context c = rec.ctx;
+    if (fixesOn)
+        c.sceneAnyFormat = c.toneAnyFinal = c.toneNoGap = c.toneSingleClaim = true;
     std::set<std::string> seenRefusals;
     // (as the live trace: the mask, tracing, AO, tone and sun light recognisers' near misses count only for a pass no
     // recogniser claimed; the rest always)
@@ -211,7 +236,11 @@ inline Result replay(const Record& rec) {
                 // the scene's end: ACC's DLSS ran, or a target taller than the eye targets
                 if (!sceneEnded && pc::scene_end(p.accDlssNow, p.rt[0].present, p.rt[0].h, c.eyeBufferH) != pc::kSceneNotEnded)
                     sceneEnded = true;
-                if (p.eye >= 0 && (rtTop > 0 || dsv)) {  // a per-eye pass
+                int eye = p.eye;
+                if (eye < 0 && p.level == 0 && (c.toneNoGap || c.accDlssRunning) &&
+                    pc::no_gap_eye(p.vp[0], p.vp[1], p.vp[2], p.vp[3], c.eye[0][2], c.eye[0][3]) == 1)
+                    eye = 1;  // (eye_of_viewport_level: the right eye right after the left)
+                if (eye >= 0 && (rtTop > 0 || dsv)) {  // a per-eye pass
                     const int rt0Format = p.rt[0].viewFormat;
                     const bool half = p.level > 0;
                     const pc::Verdict mask = pc::mask({c.maskEyeLayout, dsv, rtTop, p.rt[0].present, half, rt0Format}, true);
@@ -236,10 +265,11 @@ inline Result replay(const Record& rec) {
                     const pc::Verdict ao = pc::ambient({c.aoUpscale, p.level, dsv, rtTop, p.rt[0].present, p.count, rt0Format,
                                                         tf.hzbInput}, true);
                     refuse("ambient", ao, p.index);
-                    pc::ToneFacts tl{c.composed, p.level, dsv, rtTop, p.rt[0].present, p.rt[0].present, rt0Format, false,
-                                     c.accDlssRunning, p.accDlssNow, c.toneAnyFinal};
+                    pc::ToneFacts tl{c.composed, p.level, dsv, rtTop, p.rt[0].present, twinnable(p.rt[0], c), rt0Format, false,
+                                     c.accDlssRunning, p.accDlssNow, c.toneAnyFinal, c.toneSingleClaim};
                     for (const pc::Tex& s : p.srv)
                         tl.lut3d = tl.lut3d || (s.present && s.dim == 3);
+                    tl.input8bit = p.srv[0].present && pc::is_tone_format(p.srv[0].format) && !(p.srv[0].flags & pc::kSceneColour);
                     const pc::Verdict tone = pc::tone_like(tl, true);
                     refuse("toneLike", tone, p.index);
                     pc::ScreenLightFacts lf;
@@ -263,8 +293,10 @@ inline Result replay(const Record& rec) {
                     const pc::Verdict light = pc::screen_light(lf, true);
                     refuse("screenLight", light, p.index);
                     role = mask.yes ? "mask" : light.yes ? "sunlight" : ao.yes ? "ao" : trace.yes ? "trace" : tone.yes ? "tone" : "eye";
-                    if (tone.yes)
-                        out.claimed.insert(p.eye == 0 ? "tone L" : "tone R");
+                    if (tone.yes) {
+                        ++out.toneClaims[eye];
+                        out.claimed.insert(eye == 0 ? "tone L" : "tone R");
+                    }
                 } else if (sceneEnded && rtTop == 1 && !dsv) {
                     // an eye's whole output after ACC's DLSS (output_pass_eye)
                     const int e = pc::output_pass_eye(p.vp[0], p.vp[1], p.vp[2], p.vp[3], p.rt[0].present, p.rt[0].w,
@@ -303,6 +335,8 @@ inline Result replay(const Record& rec) {
                                             ", replayed " + (role.empty() ? "none" : role));
         }
     }
+    if (!c.accDlssRunning && !out.claimed.count("scene end"))
+        out.notApplicable.insert("scene end");  // (no DLSS and no taller target: the eye-size path, nothing ends it)
     return out;
 }
 

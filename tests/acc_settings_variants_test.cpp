@@ -274,6 +274,8 @@ int run_variant(const std::string& name, bool fixesOff) {
     config.gpuTimingEvery = 0;
     config.sceneColourAnyFormat = !fixesOff;
     config.toneAnyFinalFormat = !fixesOff;
+    config.toneNoGapTarget = !fixesOff;
+    config.toneSingleClaim = !fixesOff;
     if (!acc::api_focus_start(device.Get(), config)) {
         std::printf("SETUP api_focus_start failed\n");
         return 3;

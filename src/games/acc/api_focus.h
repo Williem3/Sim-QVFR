@@ -166,6 +166,11 @@ struct ApiFocusConfig {
     // draw where the eyes' images are of another format (acc_tone_any_final_format).
     bool sceneColourAnyFormat = true;
     bool toneAnyFinalFormat = true;
+    // Phase 4 (default 1, flipped with the two above): ACC's final image two eyes wide with no gap taken (AA at TAA,
+    // FSR's output: acc_tone_no_gap_target); one tone pass per eye a frame, never one reading an 8-bit image
+    // (acc_tone_single_claim).
+    bool toneNoGapTarget = true;
+    bool toneSingleClaim = true;
     // [experiment] acc_settings_ab_seconds (default 0: off): both fixes flipped together every this many seconds (on,
     // off, on, ...), each flip logged, shown in the headset and captured once; the ledger's fixes= says which.
     unsigned settingsAbSeconds = 0;
@@ -201,6 +206,10 @@ struct ApiFocusTotals {
                        velocityReissued = 0, translucentReissued = 0, velocityGates = 0, censusRecords = 0,
                        censusWithRect = 0, eyeDrawsReissued = 0, eyeDispatchesReissued = 0, cbsRewritten = 0,
                        lightGates = 0, screenRules = 0, fogTwins = 0, fogResamples = 0, dlaaRuns = 0, dlaaGates = 0, toneReissued = 0, toneCbsRewritten = 0, toneGates = 0, pastes = 0, maskDraws = 0, screenLights = 0, eyeMarches = 0, eyeLayoutViews = 0, traceDraws = 0, gazeSets = 0, boxMoves = 0, cutBufferKept = 0, cutRulesKept = 0, cutPairsMapped = 0, roundPairsMapped = 0;  // screenRules: screen-to-UV rules taken through the clip remap
+    // Phase 4: tone passes taken as an eye's second in a frame (a double claim); the tone pass's eye-layout colour
+    // texture made (again), and its MB (2026-12-02 FSR: 1.1 GB made every frame)
+    unsigned long long toneSecondClaims = 0, virtualColourMade = 0;
+    double virtualColourMB = 0;
     int focusSize[2] = {0, 0};
     unsigned long long focusResizes = 0, focusRemakes = 0;  // the focus views made again at a new size (live changes, the HZB, the DLSS mode)
     double focusDensityLimited = 1;  // the shown focus size / the chosen one, the room limiting it (1: as chosen)

@@ -607,6 +607,15 @@ bool accDlssRunning = false;  // ... and whether it evaluated in the frame befor
 // api_focus_set_room_no_dlss): the cut draws its eyes in their corner through its whole post chain, to its final image.
 bool roomNoDlss = false;
 bool cut_runs() { return accDlssRunning || roomNoDlss; }
+// Phase 4 (2026-12-02 accset2), flipped with them: ACC's final image two eyes wide with no gap (AA at TAA, FSR's
+// output: [experiment] acc_tone_no_gap_target) and the tone pass never one reading an 8-bit image other than scene
+// colour (FSR's render-size FXAA over the tone pass's image: acc_tone_single_claim).
+std::atomic<bool> fixToneNoGap{true}, fixToneSingle{true};
+uint64_t toneClaimFrame[2] = {~0ull, ~0ull};  // the frame each eye's eye-size tone pass was last taken in (second claims counted)
+// The room lost after it fitted (room_fits): MVR off from then; told in the headset once it has stayed off 5 s
+// (api_focus_frame_end), since only a restart of ACC asks its render size again.
+bool roomEverFit = false, roomOffNotified = false;
+double roomLostMs = -1;
 // The mode the focus views are drawn at: the one asked for when our DLSS can upscale them (it runs: NGX started or not
 // tried yet, the inputs made) and ACC's own DLSS runs (its eyes' post chain then takes an output-size image; without
 // it the focus views are tone-mapped at their drawn size, so they're drawn at the size shown).
@@ -1157,6 +1166,10 @@ ID3D11Texture2D* twin_texture(ID3D11Resource* r) {
         const PeripheryDlaaEval ev = periphery_dlaa_last_eval();
         full = ev.eyeOutput[0] && d.Width == 2 * ev.eyeOutput[0] && d.Height == ev.eyeOutput[1];
     }
+    // Without periphery DLAA too (acc_tone_no_gap_target): ACC's final image at two eyes' width with no gap (AA at TAA:
+    // 6186x2484 for 3093x2484 eyes in 6192x2484 targets, 2026-12-02 accset2 capture 20327), from the eyes' own size.
+    if (!full && fixToneNoGap.load(std::memory_order_relaxed) && eyes[0].valid)
+        full = pc::no_gap_pair(d.Width, d.Height, eyes[0].eyeSize[0], eyes[0].eyeSize[1]);
     // UE's half-size targets (3464x1392 of 6928x2784) and the quarter and eighth ones (1732x696: ACC's AO works a
     // level lower in the pits and the garage, 2026-11-15 13:14): the per-eye passes' lower-resolution work.
     int level = 0;
@@ -1236,10 +1249,10 @@ V* twin_view_of(V* view, Map& map, Make make) {
     // Known: the twin as made (or none: material textures, shadow maps), without describing the texture again.
     // A view found with no twin is looked at again once ACC's output-pair targets are twinned (periphery DLAA): the right
     // eye's tone pass target was first seen before ACC's first DLSS evaluation and kept no twin (2026-11-24 11:48).
-    const bool pairs = acc_output_eye_size();
+    // (also with acc_tone_no_gap_target as it is now: the fixes' A/B takes a no-gap target's twin away and back)
+    const bool pairs = acc_output_eye_size() || fixToneNoGap.load(std::memory_order_relaxed);
     if (const auto it = map.find(view); it != map.end() && it->second.game == r.Get() &&
-                                        (!it->second.twinOf || has_twin(r.Get())) &&
-                                        (it->second.twinOf || it->second.outputPair == pairs))
+                                        (!it->second.twinOf || has_twin(r.Get())) && it->second.outputPair == pairs)
         return it->second.twin.Get();
     ID3D11Texture2D* twinTex = twin_texture(r.Get());
     auto& t = map[view];
@@ -4899,8 +4912,10 @@ int eye_of_viewport_level(const D3D11_VIEWPORT& vp, int& level) {
             continue;
         for (int k = 0; k <= 3; ++k) {
             // The right eye at its View's place, or (periphery DLAA: ACC's output-pair targets) right after the left.
+            // (acc_tone_no_gap_target: the same without periphery DLAA, ACC's final image at two eyes' width)
             const bool at = std::fabs(vp.TopLeftX - halved(ef.eyeRectMin[0], k)) < 0.5f ||
-                            (e == 1 && acc_output_eye_size() && std::fabs(vp.TopLeftX - halved(ef.eyeSize[0], k)) < 0.5f);
+                            (e == 1 && (acc_output_eye_size() || fixToneNoGap.load(std::memory_order_relaxed)) &&
+                             std::fabs(vp.TopLeftX - halved(ef.eyeSize[0], k)) < 0.5f);
             if (at && std::fabs(vp.Width - halved(ef.eyeSize[0], k)) < 0.5f && std::fabs(vp.Height - halved(ef.eyeSize[1], k)) < 0.5f) {
                 level = k;
                 return e;
@@ -5455,6 +5470,8 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
         if (rtvs[i] && !(rtvTwin[i] = twin_rtv(rtvs[i]))) {
             ++windowEyeSkipped;
             focus_trace::skip(focus_trace::kSkipEye);
+            if (focus_trace::on)
+                focus_trace::no_twin("eye pass", rtvs[i]);
             return false;
         }
     ID3D11DepthStencilView* dsvTwin = dsv ? twin_dsv(dsv) : nullptr;
@@ -5621,7 +5638,8 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
     // With ACC's DLSS running, only a pass after its evaluation can be the tone mapping pass: scene passes also draw into
     // 8-bit eye targets with a 3D texture bound (11:48: four a frame per eye, the right focus view taken from one).
     pc::ToneFacts toneFacts{config.composed, level, dsv != nullptr, rtTop, rtvs[0] != nullptr, rtTop >= 1 && rtvTwin[0] != nullptr,
-                            rt0Format, false, accDlssRunning, false, fixToneAny.load(std::memory_order_relaxed)};
+                            rt0Format, false, accDlssRunning, false, fixToneAny.load(std::memory_order_relaxed),
+                            fixToneSingle.load(std::memory_order_relaxed)};
     if (config.composed && level == 0 && !dsv && rtTop == 1 && rtvs[0] && rtvTwin[0] &&
         (pc::is_final_format(rt0Format, toneFacts.anyFinal) || focus_trace::on)) {
         for (int i = 0; i < kSrvSlots && !toneFacts.lut3d; ++i)
@@ -5630,10 +5648,23 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
                 srvs[i]->GetDesc(&sd);
                 toneFacts.lut3d = sd.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE3D;
             }
+        if (srvs[0]) {  // (acc_tone_single_claim: an 8-bit first input other than scene colour is a pass over the final image)
+            D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+            srvs[0]->GetDesc(&sd);
+            toneFacts.input8bit = pc::is_tone_format(sd.Format) && !is_frame_scene(srvs[0]);
+        }
         toneFacts.accDlssNow = accDlssRunning && acc_dlss_now();
     }
     const pc::Verdict toneVerdict = pc::tone_like(toneFacts, focus_trace::on);
     const bool toneLike = toneVerdict.yes;
+    // An eye's second tone pass in a frame, counted (the trace's cost line; 2026-12-02 FSR: two a frame per eye, the
+    // second ACC's FXAA over the tone pass's image, refused above by acc_tone_single_claim's input test). Not refused by
+    // order: the first isn't always the tone mapper (acc_api_focus_test's frame has another before it).
+    if (toneLike && e >= 0 && e < 2) {
+        if (toneClaimFrame[e] == fs.frame)
+            ++totals.toneSecondClaims;
+        toneClaimFrame[e] = fs.frame;
+    }
     if (focus_trace::on)
         focus_trace::near_miss("toneLike", toneVerdict);
     // Drawn over the whole eye's screen: UE's tone mapper makes its vignette (and ACC its own in VR) from the pass's
@@ -8254,6 +8285,11 @@ bool reissue_tone(ID3D11DeviceContext* context, const hooks::DrawCall& call, int
     if (cd.Height + 0.5f < gvp.Height || cd.Height - gvp.Height > 16.5f || cd.Width < gvp.Width || cd.SampleDesc.Count != 1)
         return false;
     const double wout = gvp.Width, hout = gvp.Height, cw = cd.Width, ch = cd.Height;
+    // acc_tone_no_gap_target: a colour holding both eyes with no gap (FSR's right eye reads its pair-wide upscale,
+    // 2026-12-02 accset2 capture 26888 pass 1267): the eye's share of it sizes our texture. Without this the right eye's
+    // texture was twice the left's and both were made again every frame, 371 MB and 743 MB (the 8 fps under FSR).
+    const bool pairSource = fixToneNoGap.load(std::memory_order_relaxed) && cw >= 2 * wout - 2.5;
+    const double cwEye = pairSource ? cw / 2 : cw;
     const double fw = outW, fh = outH;
     if (config.composed && (std::fabs(outputSize[0] - gvp.Width) > 0.5f || std::fabs(outputSize[1] - gvp.Height) > 0.5f)) {
         outputSize[0] = gvp.Width;  // noted only: the focus views keep their own size (the layer composes)
@@ -8304,7 +8340,7 @@ bool reissue_tone(ID3D11DeviceContext* context, const hooks::DrawCall& call, int
     focus_to_eye_uv(e, sx, sy, bx, by);
     const double vw = fw / sx, vh = fh / sy;          // the eye's size at the focus view's density
     const double left = bx * vw, top = by * vh;        // the focus view's corner within it
-    const UINT tw = static_cast<UINT>(std::lround(vw * cw / wout)), th = static_cast<UINT>(std::lround(vh * ch / hout));
+    const UINT tw = static_cast<UINT>(std::lround(vw * cwEye / wout)), th = static_cast<UINT>(std::lround(vh * ch / hout));
     const UINT ox = static_cast<UINT>(std::lround(std::max(0.0, left))), oy = static_cast<UINT>(std::lround(std::max(0.0, top)));
     D3D11_TEXTURE2D_DESC have{};
     if (virtualColour)
@@ -8335,10 +8371,14 @@ bool reissue_tone(ID3D11DeviceContext* context, const hooks::DrawCall& call, int
                           tw, th, static_cast<int>(fd.Format));
             return false;
         }
-        simqvfr::logf("acc api focus: the focus views' colour laid out like the eye's: a %ux%u texture (format %d, %.0f MB; the "
-                      "eye %.1fx%.1f at the focus views' density over %.4f x %.4f of it), a focus view %dx%d placed at %u,%u",
-                      tw, th, static_cast<int>(fd.Format), tw * static_cast<double>(th) * 8 / (1 << 20), vw, vh, wout / cw,
-                      hout / ch, outW, outH, ox, oy);
+        ++totals.virtualColourMade;
+        totals.virtualColourMB += tw * static_cast<double>(th) * 8 / (1 << 20);
+        static unsigned virtualLogged = 0;  // (made again each frame it thrashes: the count goes to the trace's cost line)
+        if (virtualLogged++ < 6)
+            simqvfr::logf("acc api focus: the focus views' colour laid out like the eye's: a %ux%u texture (format %d, %.0f MB; "
+                          "the eye %.1fx%.1f at the focus views' density over %.4f x %.4f of it), a focus view %dx%d placed at "
+                          "%u,%u%s", tw, th, static_cast<int>(fd.Format), tw * static_cast<double>(th) * 8 / (1 << 20), vw, vh,
+                          wout / cw, hout / ch, outW, outH, ox, oy, pairSource ? " (its colour holds both eyes)" : "");
     }
     if (ox + static_cast<UINT>(outW) > tw || oy + static_cast<UINT>(outH) > th)
         return false;
@@ -8390,7 +8430,7 @@ bool reissue_tone(ID3D11DeviceContext* context, const hooks::DrawCall& call, int
         if (sh == shadows.end() || sh->second.floats.size() * 4 != buffer_bytes(b) || sh->second.floats.size() < 12)
             return b;
         const float* r = sh->second.floats.data();
-        if (!pc::tone_rect(r, wout, hout, cw, ch))
+        if (!pc::tone_rect(r, wout, hout, cw, ch, fixToneNoGap.load(std::memory_order_relaxed) ? gvp.TopLeftX : -1.0))
             return b;
         cbScratch.assign(sh->second.floats.begin(), sh->second.floats.end());
         // UV = (corner x scale + bias) / the game's texture size; ours: texel = corner x eye size + (placed - exact).
@@ -8430,8 +8470,24 @@ bool reissue_tone(ID3D11DeviceContext* context, const hooks::DrawCall& call, int
         pc::Verdict v;
         v.coarse = v.explain = true;
         v.fail("DrawRectangle", [&] {
-            return pc::Why{"W H 0 0 W H 0 0 1/W 1/H 1/CW 1/CH of the output " + pc::num(wout) + "x" + pc::num(hout),
-                           "none of the bound buffers"};
+            // What the bound buffers hold: each 12+ float one's first 12 (2026-12-02: the right eye's rect "no" under FSR,
+            // its values never seen)
+            std::string got;
+            for (int stage = 0; stage < 2; ++stage)
+                for (int k = 0; k < kSlots; ++k) {
+                    ID3D11Buffer* b = (stage == 0 ? vs : ps)[k];
+                    const auto sh = b ? shadows.find(b) : shadows.end();
+                    if (sh == shadows.end() || sh->second.floats.size() < 12 || got.size() > 600)
+                        continue;
+                    const float* r = sh->second.floats.data();
+                    char t[220];
+                    std::snprintf(t, sizeof(t), "%s%s cb%d %g %g %g %g | %g %g %g %g | %g %g %g %g", got.empty() ? "" : "; ",
+                                  stage ? "PS" : "VS", k, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11]);
+                    got += t;
+                }
+            return pc::Why{"W H 0 0 W H 0|X 0 1/W 1/H 1/CW 1/CH of the output " + pc::num(wout) + "x" + pc::num(hout) + " at x " +
+                               pc::num(gvp.TopLeftX) + ", colour " + pc::num(cw) + "x" + pc::num(ch),
+                           got.empty() ? "none of the bound buffers" : got};
         });
         focus_trace::near_miss("tone", v);
     }
@@ -8682,6 +8738,14 @@ void new_frame_if_needed() {
             roomScale = 1;
             simqvfr::log_line("acc api focus: ACC's DLSS turned on in a session launched without it: the room and the cut "
                               "off until ACC is restarted (MVR needs the room)");
+            simqvfr::games::game_notice("MVR off until ACC restarts", "ACC's DLSS changed while it ran", 8000);
+            roomOffNotified = true;
+        }
+        if (roomLostMs > 0 && !roomOffNotified && qpc_ms() - roomLostMs > 5000) {
+            roomOffNotified = true;
+            simqvfr::logf("acc api focus: the room off for 5 s since it fitted (ACC's targets now %gx%g): MVR off until ACC "
+                          "restarts (its render size is asked once, at its start); the headset told", eyeBuffer[0], eyeBuffer[1]);
+            simqvfr::games::game_notice("MVR off until ACC restarts", "ACC's render size changed (DLSS or its mode)", 8000);
         }
         accEvalSeen = seq;
         accEyeSeen[0] = periphery_dlaa_eye_sequence(0);
@@ -10890,6 +10954,17 @@ bool room_fits() {
                       fits ? "fits: MVR and the room's work on"
                            : "doesn't fit or the eyes aren't cut (ACC's DLSS off?): MVR and the room's work off",
                       eyeBuffer[0], eyeBuffer[1], mvr_room_x(), pair_width(), focusH);
+        // Why (2026-12-02: with DLSS changed live the room stayed off; what ACC asked for and what it was offered):
+        if (!fits)
+            simqvfr::logf("acc api focus: the room refused: %s; ACC's targets %gx%g (each eye %gx%g, the cut %dx%d), the room "
+                          "asked at %.0f%% of the output (%s), the focus pair %dx%d needs x %d..%d of %g",
+                          !cut_runs() ? "the cut isn't running (ACC's DLSS not evaluated, no room offered by the layer)"
+                                      : "the focus pair doesn't fit beside the eyes",
+                          eyeBuffer[0], eyeBuffer[1], eyes[0].eyeSize[0], eyes[0].eyeSize[1], cutW, cutH, roomScale * 100,
+                          roomNoDlss ? "offered by the layer without ACC's DLSS" : "through ACC's DLSS render size",
+                          pair_width(), focusH, mvr_room_x(), mvr_room_x() + pair_width(), eyeBuffer[0]);
+        roomLostMs = fits ? -1 : roomEverFit ? qpc_ms() : -1;
+        roomEverFit = roomEverFit || fits;
     }
     return fits;
 }
@@ -12411,6 +12486,8 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         if (rtvs[i] && !(rtvTwin[i] = intoRoom ? rtvs[i] : twin_rtv(rtvs[i]))) {
             ++windowNoTwin;
             ++totals.skippedNoTwin;
+            if (focus_trace::on)
+                focus_trace::no_twin("two-eye draw", rtvs[i]);
             finish();
             return;
         }
@@ -13586,6 +13663,8 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     // final (tone) image; acc_settings_ab_seconds N flips both together every N seconds (0: never)
     c.sceneColourAnyFormat = GetPrivateProfileIntW(L"experiment", L"acc_scene_colour_any_format", 1, ini) != 0;
     c.toneAnyFinalFormat = GetPrivateProfileIntW(L"experiment", L"acc_tone_any_final_format", 1, ini) != 0;
+    c.toneNoGapTarget = GetPrivateProfileIntW(L"experiment", L"acc_tone_no_gap_target", 1, ini) != 0;
+    c.toneSingleClaim = GetPrivateProfileIntW(L"experiment", L"acc_tone_single_claim", 1, ini) != 0;
     c.settingsAbSeconds =
         std::min(3600u, static_cast<unsigned>(GetPrivateProfileIntW(L"experiment", L"acc_settings_ab_seconds", 0, ini)));
     focus_trace::configure(ini);  // [experiment] acc_settings_trace (default 0): the settings resilience trace
@@ -13622,6 +13701,10 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
             simqvfr::log_line("acc api focus: GPU timing: the queries couldn't be made; no GPU times");
         fixSceneAny = c.sceneColourAnyFormat;
         fixToneAny = c.toneAnyFinalFormat;
+        fixToneNoGap = c.toneNoGapTarget;
+        fixToneSingle = c.toneSingleClaim;
+        roomEverFit = roomOffNotified = false;
+        roomLostMs = -1;
         focus_trace::start();  // (with acc_settings_trace: the settings snapshot; acc_settings_ab_seconds' A/B)
     }
     hooks::Observers o;

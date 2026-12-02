@@ -319,6 +319,11 @@ struct ToneFacts {
     bool lut3d = false;
     bool accDlssRunning = false, accDlssNow = false;
     bool anyFinal = false;  // [experiment] acc_tone_any_final_format: a 10-bit final target taken as well
+    // [experiment] acc_tone_single_claim: the tone pass reads scene colour or a float colour (TAA's output), never
+    // another 8-bit image: a pass that reads one is a later pass over the final image (ACC's FXAA drawn at the render
+    // size before FSR's upscale, 2026-12-02 accset2 capture 26888 passes 1232/1265: two tone passes per eye a frame).
+    bool singleClaim = false;
+    bool input8bit = false;  // its first input (t0) an 8-bit texture, not this frame's scene colour
 };
 inline Verdict tone_like(const ToneFacts& f, bool explain = false) {
     Verdict v;
@@ -334,8 +339,23 @@ inline Verdict tone_like(const ToneFacts& f, bool explain = false) {
         v.fail("3D LUT input", [&] { return Why{"a 3D colour table", "none"}; });
     if (f.accDlssRunning && !f.accDlssNow)
         v.fail("after ACC's DLSS", [&] { return Why{"ACC's DLSS evaluated this frame", "not yet"}; });
+    if (f.singleClaim && f.input8bit)
+        v.fail("scene colour input", [&] { return Why{"a float or 10-bit colour at t0", "an 8-bit image (a pass after the tone mapper)"}; });
     v.settle();
     return v;
+}
+
+// ACC's final image two eyes wide with no gap between them (2026-12-02 accset2: AA at TAA, 6186x2484 for eyes 3093 wide
+// in 6192x2484 eye targets; FSR's output too): the right eye at x = the eye's width. [experiment] acc_tone_no_gap_target.
+inline bool no_gap_pair(unsigned targetW, unsigned targetH, float eyeW, float eyeH) {
+    return eyeW > 0.5f && eyeH > 0.5f && std::fabs(static_cast<float>(targetW) - 2 * eyeW) < 2.5f &&
+           std::fabs(static_cast<float>(targetH) - eyeH) < 2.5f;
+}
+// The eye of a full-size eye viewport in a no-gap pair: 0 at x 0, 1 at x = the eye's width, else -1.
+inline int no_gap_eye(float vpX, float vpY, float vpW, float vpH, float eyeW, float eyeH) {
+    if (std::fabs(vpY) > 0.5f || std::fabs(vpW - eyeW) > 0.5f || std::fabs(vpH - eyeH) > 0.5f)
+        return -1;
+    return std::fabs(vpX) < 0.5f ? 0 : std::fabs(vpX - eyeW) < 0.5f ? 1 : -1;
 }
 
 // UE's DrawRectangle parameters of the eye-size tone pass (the eye's screen rule): W, H, 0, 0, W, H, X (the eye's place,
@@ -444,9 +464,12 @@ inline int output_pass_eye(float vpX, float vpY, float vpW, float vpH, bool have
 }
 
 // The tone pass's DrawRectangle by the game's own values (output W x H, upscaled colour cw x ch). `r` 12+ floats.
-inline bool tone_rect(const float* r, double wout, double hout, double cw, double ch) {
+// `eyeX` (with [experiment] acc_tone_no_gap_target, else < 0): the eye's place in its colour when that colour holds
+// both eyes with no gap (FSR's right eye reads its pair-wide upscale at U = the eye's width: its UV bias that x).
+inline bool tone_rect(const float* r, double wout, double hout, double cw, double ch, double eyeX = -1) {
     const auto is = [](float v, double want) { return std::fabs(v - want) <= 1e-5 * std::fabs(want); };
-    return is(r[0], wout) && is(r[1], hout) && r[2] == 0 && r[3] == 0 && is(r[4], wout) && is(r[5], hout) && r[6] == 0 &&
+    const bool u0 = r[6] == 0 || (eyeX > 0.5 && cw >= 2 * wout - 2.5 && std::fabs(r[6] - eyeX) < 0.5);
+    return is(r[0], wout) && is(r[1], hout) && r[2] == 0 && r[3] == 0 && is(r[4], wout) && is(r[5], hout) && u0 &&
            r[7] == 0 && is(r[8], 1 / wout) && is(r[9], 1 / hout) && is(r[10], 1 / cw) && is(r[11], 1 / ch);
 }
 

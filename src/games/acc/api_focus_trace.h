@@ -41,6 +41,10 @@ void hzb_seen(ID3D11ShaderResourceView* const* srvs, int nSrvs, ID3D11UnorderedA
 // one eye in one frame is a double claim (`acc pipeline: tone claims ...`).
 void tone_claim(const char* site, int eye, const D3D11_VIEWPORT* vp, ID3D11RenderTargetView* target, int rectMatched);
 
+// A pass not drawn for the focus views for want of a twin of its output: its kind, the output's size and format, tallied
+// per ledger window (`acc pipeline: outputs without a twin: ...`).
+void no_twin(const char* kind, ID3D11RenderTargetView* target);
+
 enum Skip { kSkipOtherDepth, kSkipEye };
 void skip(Skip s);
 void base_targets(ID3D11RenderTargetView* const* rtvs, int n);

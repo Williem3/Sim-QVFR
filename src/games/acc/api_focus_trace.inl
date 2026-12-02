@@ -59,7 +59,19 @@ std::wstring lastRecordPath;
 bool markerDown = false;
 // The fixes' A/B ([experiment] acc_settings_ab_seconds): the fixes as configured are its ON state, none its OFF.
 st::AutoAb ab;
-bool abScene = false, abTone = false;
+bool abScene = false, abTone = false, abNoGap = false, abSingle = false;
+// Sets every fix to its A/B state: as configured (ON) or none (OFF).
+void set_fixes(bool nowOn) {
+    fixSceneAny = nowOn && abScene;
+    fixToneAny = nowOn && abTone;
+    fixToneNoGap = nowOn && abNoGap;
+    fixToneSingle = nowOn && abSingle;
+}
+bool any_fix_on() {
+    return fixSceneAny.load(std::memory_order_relaxed) || fixToneAny.load(std::memory_order_relaxed) ||
+           fixToneNoGap.load(std::memory_order_relaxed) || fixToneSingle.load(std::memory_order_relaxed);
+}
+bool any_fix_configured() { return abScene || abTone || abNoGap || abSingle; }
 uint64_t lastFlipFrame = 0;
 bool flippedOnce = false;
 st::CaptureLimit captureLimit;
@@ -67,8 +79,10 @@ constexpr uint32_t kFlipNoticeMs = 2500, kSettingNoticeMs = 3000;
 
 // The fixes in effect, as the ledger and the capture lines say them.
 const char* fixes_name() {
-    const bool s = fixSceneAny.load(std::memory_order_relaxed), t = fixToneAny.load(std::memory_order_relaxed);
-    return s && t ? "on" : !s && !t ? "off" : s ? "scene" : "tone";
+    const bool s = fixSceneAny.load(std::memory_order_relaxed), t = fixToneAny.load(std::memory_order_relaxed),
+               g = fixToneNoGap.load(std::memory_order_relaxed), c = fixToneSingle.load(std::memory_order_relaxed);
+    const bool all = s == abScene && t == abTone && g == abNoGap && c == abSingle;
+    return !s && !t && !g && !c ? "off" : all ? "on" : "some";
 }
 // A pass's near misses wait for its role: one another recogniser claimed is not an unclaimed pass (the AO pass is the
 // tracing pass's near miss by its format). Some are logged at once whatever the role: the velocity pass's (its miss
@@ -498,6 +512,8 @@ void finish_record(uint64_t f, const std::vector<st::Field>& fields) {
     context.emplace_back("after", config.after ? "1" : "0");
     context.emplace_back("sceneAnyFormat", fixSceneAny.load(std::memory_order_relaxed) ? "1" : "0");
     context.emplace_back("toneAnyFinal", fixToneAny.load(std::memory_order_relaxed) ? "1" : "0");
+    context.emplace_back("toneNoGap", fixToneNoGap.load(std::memory_order_relaxed) ? "1" : "0");
+    context.emplace_back("toneSingleClaim", fixToneSingle.load(std::memory_order_relaxed) ? "1" : "0");
     const std::string text = st::record_header(f, watch.current(), fields, context) + recordText;
     const std::wstring path = captures_path(L"acc-passes-" + std::to_wstring(f) + L".txt");
     bool written = false;
@@ -531,8 +547,7 @@ void ab_frame() {
     if (!flip)
         return;
     const bool nowOn = flip > 0;
-    fixSceneAny = nowOn && abScene;
-    fixToneAny = nowOn && abTone;
+    set_fixes(nowOn);
     const uint64_t f = frame.load(std::memory_order_relaxed);
     lastFlipFrame = f;
     lastFlipMs = qpc_ms();
@@ -547,10 +562,9 @@ void ab_frame() {
 
 // The fixes set by the step script (its halves): a change logged and shown, like the A/B's flips.
 void step_fixes(bool nowOn, uint64_t f, int k) {
-    const bool was = fixSceneAny.load(std::memory_order_relaxed) || fixToneAny.load(std::memory_order_relaxed);
-    const bool want = nowOn && (abScene || abTone);
-    fixSceneAny = nowOn && abScene;
-    fixToneAny = nowOn && abTone;
+    const bool was = any_fix_on();
+    const bool want = nowOn && any_fix_configured();
+    set_fixes(nowOn);
     if (was == want)
         return;
     lastFlipFrame = f;
@@ -559,33 +573,51 @@ void step_fixes(bool nowOn, uint64_t f, int k) {
     st::log(st::tagged(std::string("acc pipeline: fixes ") + (nowOn ? "ON" : "OFF") + " (frame " + std::to_string(f) +
                        "); step " + std::to_string(k) + "/" + std::to_string(steps.count()) +
                        (nowOn ? ", its first half (or put back)" : ", its second half")));
-    const std::string line = "step " + std::to_string(k) + "/" + std::to_string(steps.count()) + (nowOn ? ", first half" : ", second half");
+    const std::string line = "step " + std::to_string(k) + "/" + std::to_string(steps.count()) + (nowOn ? ", 8 s" : ", 8 s");
     simqvfr::games::game_notice(nowOn ? "ACC fixes ON" : "ACC fixes OFF", line.c_str(), kFlipNoticeMs);
 }
 
 // The step script at a frame's end: its events logged, shown in the headset, captured; the tag of every trace line.
-void step_frame(uint64_t f, double now) {
+// `changeSeen`: this frame closed a ledger window whose was, now line changed a field other than the fixes' own, in a
+// window clear of the fixes' flips (the caller's test). Ctrl+Alt+N moves a waiting step on.
+bool nextDown = false;
+void step_frame(uint64_t f, double now, bool changeSeen) {
     if (!stepsOn)
         return;
+    const bool nHeld = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
+                       (GetAsyncKeyState('N') & 0x8000);
+    const bool key = nHeld && !nextDown;
+    nextDown = nHeld;
     if (!steps.armed() && fs.frame == f && fs.base > st::StepScript::kOnTrackBaseDraws) {
         steps.on_track(now);
         st::log(st::tagged("acc step: on track (frame " + std::to_string(f) + ", " + std::to_string(fs.base) +
-                           " base-pass draws): step 1 of " + std::to_string(steps.count()) + " in " +
-                           std::to_string(static_cast<int>(st::StepScript::kStartAfterMs / 1000)) + " s"));
+                           " base-pass draws): the guided test's card, then step 1 of " + std::to_string(steps.count())));
     }
-    for (const st::StepScript::Event& e : steps.tick(now)) {
+    if (key && steps.running())
+        st::log(st::tagged("acc mark: Ctrl+Alt+N (frame " + std::to_string(f) + ")"));
+    for (const st::StepScript::Event& e : steps.tick(now, changeSeen, key)) {
         const int n = steps.count();
         const std::string kn = std::to_string(e.step) + "/" + std::to_string(n);
         switch (e.kind) {
+            case st::StepScript::Kind::kIntro:
+                st::log(st::tagged("acc step: the guided test begins (frame " + std::to_string(f) + ")"));
+                simqvfr::games::game_notice("Guided test",
+                                            "Change the setting the card names in ACC's menu, then put it back when asked. "
+                                            "Ctrl+Alt+N skips ahead.",
+                                            static_cast<uint32_t>(st::StepScript::kIntroMs));
+                break;
             case st::StepScript::Kind::kBegin: {
                 st::set_step_tag(steps.tag());
-                st::log(st::step_begin_line(e.step, n, steps.at(e.step).title, f));
+                st::log(st::step_begin_line(e.step, n, steps.at(e.step).title, f) + " " + steps.tag());
                 const std::string title = "Step " + kn;
                 simqvfr::games::game_notice(title.c_str(), steps.at(e.step).instruction.c_str(),
                                             static_cast<uint32_t>(st::StepScript::kCardMs));
                 step_fixes(true, f, e.step);
                 break;
             }
+            case st::StepScript::Kind::kChanged:
+                st::log(st::tagged(st::step_changed_line(e.step, n, e.how, f)));
+                break;
             case st::StepScript::Kind::kCaptureOn:
             case st::StepScript::Kind::kCaptureOff:
                 st::log(st::tagged("acc step: " + kn + " capture with the fixes " +
@@ -598,24 +630,62 @@ void step_frame(uint64_t f, double now) {
                 break;
             case st::StepScript::Kind::kRestore: {
                 st::log(st::tagged(st::step_restore_line(e.step, n, f)));
-                const st::Step& s = steps.at(e.step);
-                const std::string title = s.restore ? "Put it back: " + s.title : "Step " + kn + " ends";
-                simqvfr::games::game_notice(title.c_str(), s.restore ? "the setting as it was before this step"
-                                                                     : "nothing to put back",
+                const std::string title = "Put it back: " + steps.at(e.step).title;
+                simqvfr::games::game_notice(title.c_str(), "the setting as it was before this step (Ctrl+Alt+N when done)",
                                             static_cast<uint32_t>(st::StepScript::kCardMs));
                 step_fixes(true, f, e.step);
                 break;
             }
+            case st::StepScript::Kind::kPutBack:
+                st::log(st::tagged(st::step_put_back_line(e.step, n, e.how, f)));
+                break;
             case st::StepScript::Kind::kDone:
+                step_fixes(true, f, n);
                 st::set_step_tag(steps.tag());
                 st::log(st::tagged(st::step_done_line(n, f)));
-                simqvfr::games::game_notice("Settings steps done", "all steps recorded; the trace keeps running",
+                simqvfr::games::game_notice("Guided test done", "all steps recorded; the trace keeps running",
                                             static_cast<uint32_t>(st::StepScript::kCardMs));
                 if (config.settingsAbSeconds)  // the A/B by the clock again
                     ab.start(config.settingsAbSeconds, now);
                 break;
         }
     }
+}
+
+// ---- Phase 4's costs and misses, per ledger window -----------------------------------------------------------------
+// The outputs a pass could not be drawn into for want of a twin, by kind, size and format ("an output without a twin").
+std::map<std::string, uint64_t> noTwins;
+// The totals at the last window's close: the window's twins made, eye-layout colour textures made (and MB), second
+// tone claims refused, captures and their CPU.
+ApiFocusTotals costMark{};
+unsigned capturesMark = 0;
+double captureMsWindow = 0;
+void cost_lines() {
+    if (!noTwins.empty()) {
+        std::vector<std::pair<uint64_t, std::string>> v;
+        for (const auto& [k, n] : noTwins)
+            v.emplace_back(n, k);
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::string l = "acc pipeline: outputs without a twin:";
+        for (size_t i = 0; i < v.size() && i < 6; ++i)
+            l += (i ? ", " : " ") + v[i].second + " x" + std::to_string(v[i].first);
+        if (v.size() > 6)
+            l += ", +" + std::to_string(v.size() - 6) + " more";
+        st::log(st::tagged(l));
+        noTwins.clear();
+    }
+    char t[400];
+    std::snprintf(t, sizeof(t), "acc pipeline: cost: twins made %llu, eye-layout colour textures made %llu (%.0f MB), "
+                  "an eye's second tone pass in a frame %llu, captures %u (%.1f ms)",
+                  static_cast<unsigned long long>(totals.twinTextures - costMark.twinTextures),
+                  static_cast<unsigned long long>(totals.virtualColourMade - costMark.virtualColourMade),
+                  totals.virtualColourMB - costMark.virtualColourMB,
+                  static_cast<unsigned long long>(totals.toneSecondClaims - costMark.toneSecondClaims),
+                  capturesWritten - capturesMark, captureMsWindow);
+    st::log(st::tagged(t));
+    costMark = totals;
+    capturesMark = capturesWritten;
+    captureMsWindow = 0;
 }
 
 // The pass's held near misses: logged if no recogniser claimed it.
@@ -642,13 +712,15 @@ void start() {
     captureLimit = st::CaptureLimit{};
     abScene = fixSceneAny.load(std::memory_order_relaxed);
     abTone = fixToneAny.load(std::memory_order_relaxed);
+    abNoGap = fixToneNoGap.load(std::memory_order_relaxed);
+    abSingle = fixToneSingle.load(std::memory_order_relaxed);
     if (config.settingsAbSeconds) {
         ab.start(config.settingsAbSeconds, qpc_ms());
         st::log("acc pipeline: the fixes' A/B (acc_settings_ab_seconds=" + std::to_string(config.settingsAbSeconds) +
                 "): ON now (scene colour any format " + (abScene ? "1" : "0") + ", tone any final format " +
                 (abTone ? "1" : "0") + "), flipped OFF and ON every " + std::to_string(config.settingsAbSeconds) +
                 " s by itself; fixes= in the ledger says which");
-        if (!abScene && !abTone)
+        if (!any_fix_configured())
             st::log("acc pipeline: the fixes' A/B: both fix keys are 0, so ON and OFF are the same");
     }
     st::set_step_tag("");
@@ -695,13 +767,11 @@ void start() {
         if (steps.count() > 0) {
             stepsOn = true;
             st::set_step_tag(steps.tag());
-            unsigned total = 0;
-            for (int k = 1; k <= steps.count(); ++k)
-                total += steps.at(k).seconds;
             st::log(st::tagged("acc step: the guided step script (acc_settings_steps): " + std::to_string(steps.count()) +
-                               " steps, " + std::to_string((total + 59) / 60) + " min, from " + narrow(path.wstring()) +
-                               "; step 1 starts 20 s after the first frame with more than 100 base-pass draws; each step's "
-                               "time split, the fixes ON then OFF (the A/B by the clock waits)" +
+                               " steps from " + narrow(path.wstring()) +
+                               "; user-paced: the guided test's card once on track (more than 100 base-pass draws), each "
+                               "step waits for the change (the trace sees it, Ctrl+Alt+N, or 20 s), then 8 s fixes ON and "
+                               "8 s OFF, then waits for the put-back (15 s at most); the A/B by the clock waits" +
                                (errors.empty() ? "" : "; lines left out: " + errors)));
         } else {
             st::log("acc step: acc_settings_steps=1 but no step read from " + narrow(path.wstring()) +
@@ -785,6 +855,16 @@ void near_miss(const char* recogniser, const pcl::Verdict& v) {
         return;
     st::log(st::tagged(st::near_miss_line(recogniser, v.refusal.test, v.refusal.wanted, v.refusal.got,
                                           describe_bound() + " (frame " + std::to_string(fs.frame) + ")")));
+}
+
+void no_twin(const char* kind, ID3D11RenderTargetView* target) {
+    if (!on || !target)
+        return;
+    pcl::Tex t;
+    describe_view(target, t);
+    char d[160];
+    std::snprintf(d, sizeof(d), "%s %ux%u %s", kind, t.w, t.h, pcl::format_name(t.viewFormat).c_str());
+    ++noTwins[d];
 }
 
 void tone_claim(const char* site, int eye, const D3D11_VIEWPORT* vp, ID3D11RenderTargetView* target, int rectMatched) {
@@ -916,9 +996,20 @@ void frame_end() {
     if (hasBase && firstBaseMs < 0)
         firstBaseMs = now;
     const std::vector<st::Field> fields = ledger_fields(seen);
-    if (recordingFrame == f)
+    if (recordingFrame == f) {
+        const double t0 = qpc_ms();
         finish_record(f, fields);
+        captureMsWindow += qpc_ms() - t0;
+    }
     const st::WindowLedger::Result r = ledger.frame(f, now, hasBase, fields);
+    // The step script's "the trace saw the change": a was, now of anything but the fixes' own field, in a window that
+    // held no flip of the fixes (theirs change the chain by themselves).
+    bool changeSeen = false;
+    if (r.changed && now - lastFlipMs > st::WindowLedger::kWindowMs + 200)
+        for (const std::string& name : r.changedFields)
+            changeSeen = changeSeen || name != "fixes";
+    if (r.tick)
+        cost_lines();
     if (r.tick) {
         for (const std::string& l : refusals.lines())
             st::log(st::tagged(l));
@@ -955,7 +1046,7 @@ void frame_end() {
         arm_capture(f + 3);
     }
     markerDown = down;
-    step_frame(f, now);  // (its captures armed before the schedule below looks at the next frame)
+    step_frame(f, now, changeSeen);  // (its captures armed before the schedule below looks at the next frame)
     captures.done(f);
     if (captures.due(f + 1)) {  // the next frame is a capture: its census and two gate frames
         const uint64_t lastFrame = captureLimit.last_frame();

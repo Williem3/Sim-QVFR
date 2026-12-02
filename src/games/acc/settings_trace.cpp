@@ -492,6 +492,11 @@ WindowLedger::Result WindowLedger::frame(uint64_t frameNo, double nowMs, bool ha
     if (!windowed_.empty()) {
         const std::string was = ledger_diff_line(windowed_, now);
         if (was.find("(nothing)") == std::string::npos) {
+            for (const Field& a : now) {
+                const auto b = std::find_if(windowed_.begin(), windowed_.end(), [&](const Field& x) { return x.name == a.name; });
+                if (b == windowed_.end() || window_differs(a.count, b->value, a.value))
+                    r.changedFields.push_back(a.name);
+            }
             log(tagged(was));
             ++lines_;
             ++changes_;
@@ -651,20 +656,42 @@ std::vector<Step> parse_steps(const std::string& bytes, std::string* errors) {
                 break;
             from = bar + 1;
         }
-        char* stop = nullptr;
-        const unsigned long seconds = parts.empty() ? 0 : std::strtoul(parts[0].c_str(), &stop, 10);
-        const bool numberOk = !parts.empty() && !parts[0].empty() && stop && *stop == 0;
-        if (parts.size() < 3 || !numberOk || seconds < 4 || seconds > 3600 || parts[1].empty() || parts[2].empty()) {
+        Step s;
+        // a leading number: the wait for the change, seconds
+        if (!parts.empty() && !parts[0].empty() && std::isdigit(static_cast<unsigned char>(parts[0][0]))) {
+            char* stop = nullptr;
+            const unsigned long w = std::strtoul(parts[0].c_str(), &stop, 10);
+            if (!stop || *stop || w < 4 || w > 600) {
+                if (errors)
+                    *errors += (errors->empty() ? "" : "; ") + std::string("line ") + std::to_string(lineNo) + " (a wait of 4-600 s)";
+                continue;
+            }
+            s.waitSeconds = static_cast<unsigned>(w);
+            parts.erase(parts.begin());
+        }
+        if (parts.size() < 2 || parts[0].empty() || parts[1].empty()) {
             if (errors)
                 *errors += (errors->empty() ? "" : "; ") + std::string("line ") + std::to_string(lineNo) +
-                           " (want: seconds | title | instruction [| norestore])";
+                           " (want: title | instruction [| norestore] [| nochange])";
             continue;
         }
-        Step s;
-        s.seconds = static_cast<unsigned>(seconds);
-        s.title = parts[1];
-        s.instruction = parts[2];
-        s.restore = !(parts.size() > 3 && lower(parts[3]) == "norestore");
+        s.title = parts[0];
+        s.instruction = parts[1];
+        bool bad = false;
+        for (size_t i = 2; i < parts.size(); ++i) {
+            const std::string f = lower(parts[i]);
+            if (f == "norestore")
+                s.restore = false;
+            else if (f == "nochange")
+                s.change = false;
+            else
+                bad = true;
+        }
+        if (bad) {
+            if (errors)
+                *errors += (errors->empty() ? "" : "; ") + std::string("line ") + std::to_string(lineNo) + " (flags: norestore, nochange)";
+            continue;
+        }
         out.push_back(std::move(s));
     }
     return out;
@@ -679,50 +706,130 @@ void StepScript::on_track(double nowMs) {
     if (armed_ || steps_.empty())
         return;
     armed_ = true;
-    startMs_ = nowMs + kStartAfterMs;
-    plan_.clear();
-    double t = startMs_;
-    for (int k = 1; k <= count(); ++k) {
-        const double length = at(k).seconds * 1000.0;
-        const double active = length > kRestoreLeadMs ? length - kRestoreLeadMs : length / 2;
-        const double half = t + active / 2, restore = t + active;
-        plan_.push_back({t, {Kind::kBegin, k}});
-        plan_.push_back({std::max(t, half - kCaptureLeadMs), {Kind::kCaptureOn, k}});
-        plan_.push_back({half, {Kind::kHalf, k}});
-        plan_.push_back({std::max(half, restore - kCaptureLeadMs), {Kind::kCaptureOff, k}});
-        plan_.push_back({restore, {Kind::kRestore, k}});
-        t += length;
-    }
-    plan_.push_back({t, {Kind::kDone, count()}});
-    next_ = 0;
+    phase_ = Phase::kIdle;
+    since_ = nowMs;
 }
 
-std::vector<StepScript::Event> StepScript::tick(double nowMs) {
+void StepScript::begin(int k, double nowMs, std::vector<Event>& out) {
+    step_ = k;
+    since_ = nowMs;
+    out.push_back({Kind::kBegin, k});
+    if (at(k).change) {
+        phase_ = Phase::kWaitChange;
+    } else {
+        halves(nowMs, out);
+    }
+}
+
+void StepScript::halves(double nowMs, std::vector<Event>& out) {
+    (void)out;
+    phase_ = Phase::kOn;
+    since_ = nowMs;
+    captured_ = false;
+}
+
+std::vector<StepScript::Event> StepScript::tick(double nowMs, bool changeSeen, bool key) {
     std::vector<Event> out;
-    while (armed_ && next_ < plan_.size() && nowMs >= plan_[next_].ms) {
-        const Event e = plan_[next_++].e;
-        started_ = true;
-        step_ = e.step;
-        if (e.kind == Kind::kBegin || e.kind == Kind::kRestore || e.kind == Kind::kDone)
-            fixesOn_ = true;
-        else if (e.kind == Kind::kHalf)
-            fixesOn_ = false;
-        if (e.kind == Kind::kDone)
-            done_ = true;
-        out.push_back(e);
+    if (!armed_ || done_)
+        return out;
+    // (a stall can pass several phases: each moves on from where the last ended, by the clock)
+    for (int guard = 0; guard < 64; ++guard) {
+        const double in = nowMs - since_;
+        const Phase before = phase_;
+        switch (phase_) {
+            case Phase::kIdle:  // (since_: on_track's time)
+                out.push_back({Kind::kIntro, 0});
+                phase_ = Phase::kIntro;
+                break;
+            case Phase::kIntro:
+                if (in >= kIntroMs)
+                    begin(1, since_ + kIntroMs, out);
+                break;
+            case Phase::kWaitChange: {
+                const How how = changeSeen ? How::kSeen : key ? How::kKey : in >= at(step_).waitSeconds * 1000.0 ? How::kTimeout : How::kNone;
+                if (how != How::kNone) {
+                    out.push_back({Kind::kChanged, step_, how});
+                    halves(how == How::kTimeout ? since_ + at(step_).waitSeconds * 1000.0 : nowMs, out);
+                    changeSeen = key = false;
+                }
+                break;
+            }
+            case Phase::kOn:
+                if (!captured_ && in >= kCaptureAtMs) {
+                    out.push_back({Kind::kCaptureOn, step_});
+                    captured_ = true;
+                }
+                if (in >= kHalfMs) {
+                    out.push_back({Kind::kHalf, step_});
+                    phase_ = Phase::kOff;
+                    since_ += kHalfMs;
+                    captured_ = false;
+                }
+                break;
+            case Phase::kOff:
+                if (!captured_ && in >= kCaptureAtMs) {
+                    out.push_back({Kind::kCaptureOff, step_});
+                    captured_ = true;
+                }
+                if (in >= kHalfMs) {
+                    const double end = since_ + kHalfMs;
+                    if (at(step_).restore) {
+                        out.push_back({Kind::kRestore, step_});
+                        phase_ = Phase::kWaitPutBack;
+                        since_ = end;
+                        changeSeen = key = false;  // (a change seen before the card isn't the put-back)
+                    } else if (step_ < count()) {
+                        begin(step_ + 1, end, out);
+                    } else {
+                        out.push_back({Kind::kDone, count()});
+                        phase_ = Phase::kDone;
+                        done_ = true;
+                    }
+                }
+                break;
+            case Phase::kWaitPutBack: {
+                const How how = changeSeen ? How::kSeen : key ? How::kKey : in >= kPutBackWaitMs ? How::kTimeout : How::kNone;
+                if (how != How::kNone) {
+                    out.push_back({Kind::kPutBack, step_, how});
+                    const double end = how == How::kTimeout ? since_ + kPutBackWaitMs : nowMs;
+                    changeSeen = key = false;
+                    if (step_ < count()) {
+                        begin(step_ + 1, end, out);
+                    } else {
+                        out.push_back({Kind::kDone, count()});
+                        phase_ = Phase::kDone;
+                        done_ = true;
+                    }
+                }
+                break;
+            }
+            case Phase::kDone:
+                break;
+        }
+        if (phase_ == before)
+            break;
     }
     return out;
 }
 
-std::string StepScript::tag() const {
-    return done_ ? "step=done" : "step=" + std::to_string(step_);
-}
+std::string StepScript::tag() const { return done_ ? "step=done" : "step=" + std::to_string(step_); }
 
+const char* step_how(StepScript::How h) {
+    return h == StepScript::How::kSeen ? "the trace saw it" : h == StepScript::How::kKey ? "Ctrl+Alt+N" : h == StepScript::How::kTimeout ? "its wait passed" : "";
+}
 std::string step_begin_line(int k, int n, const std::string& title, uint64_t frame) {
     return "acc step: " + std::to_string(k) + "/" + std::to_string(n) + " begin " + title + " (frame " + std::to_string(frame) + ")";
 }
+std::string step_changed_line(int k, int n, StepScript::How how, uint64_t frame) {
+    return "acc step: " + std::to_string(k) + "/" + std::to_string(n) + " changed (" + step_how(how) + ") (frame " +
+           std::to_string(frame) + ")";
+}
 std::string step_restore_line(int k, int n, uint64_t frame) {
     return "acc step: " + std::to_string(k) + "/" + std::to_string(n) + " restore (frame " + std::to_string(frame) + ")";
+}
+std::string step_put_back_line(int k, int n, StepScript::How how, uint64_t frame) {
+    return "acc step: " + std::to_string(k) + "/" + std::to_string(n) + " put back (" + step_how(how) + ") (frame " +
+           std::to_string(frame) + ")";
 }
 std::string step_done_line(int n, uint64_t frame) {
     return "acc step: done, " + std::to_string(n) + " steps (frame " + std::to_string(frame) + ")";

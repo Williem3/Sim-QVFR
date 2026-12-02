@@ -10,6 +10,7 @@
 #include <string>
 
 #include "../../log.h"
+#include "../game_notice.h"
 #include "../qvfr_off.h"
 #include "api_focus.h"
 #include "game.h"
@@ -110,9 +111,19 @@ public:
             // Without ACC's DLSS the room comes from the layer: ACC offered more than the periphery's size
             // (qvfr_offer_scale), its eyes cut to the periphery's size in their corner to its final image.
             const int dlssSetting = acc_dlss_setting();
-            noDlssRoom_ = roomSetting_ != 0 && dlssSetting == 0;
+            // [experiment] acc_room_no_dlss (default 0): the room offered by the layer without ACC's DLSS. Off by default
+            // since 2026-12-02 (accset2): the room was never set (qvfr_start runs before the offer is known), so ACC drew
+            // its eyes whole at the offered 298% (6192x2484 targets, GPU 95%) with MVR idle. Off: offered nothing extra,
+            // MVR not available without ACC's DLSS (the headset told at the session's start). On: the room set once the
+            // offer is known (views_offered).
+            const bool roomNoDlssKey = GetPrivateProfileIntW(L"experiment", L"acc_room_no_dlss", 0, ini) != 0;
+            noDlssRoom_ = roomSetting_ != 0 && dlssSetting == 0 && roomNoDlssKey;
+            dlssOffAtLaunch_ = dlssSetting == 0;
             simqvfr::logf("acc: ACC's DLSS %s in its settings%s", dlssSetting == 1 ? "on" : dlssSetting == 0 ? "off" : "unknown",
-                          noDlssRoom_ ? ": the room offered by the layer (ACC's targets larger than its eyes)" : "");
+                          noDlssRoom_ ? ": the room offered by the layer (ACC's targets larger than its eyes)"
+                          : dlssSetting == 0 ? ": MVR is not available in this mode (no room without ACC's DLSS; "
+                                               "[experiment] acc_room_no_dlss=1 tries the layer's room)"
+                                             : "");
             periphery_dlaa_watch(peripheryDlaa_);
             const simqvfr::DlssSettings dlss = simqvfr::read_dlss_settings(ini);
             api_focus_set_dlss(dlss.focusScale, dlss.focusPreset);
@@ -155,6 +166,11 @@ public:
     void views_offered(uint32_t width, uint32_t height) override {
         offered_[0] = width;
         offered_[1] = height;
+        // The room without ACC's DLSS, now the offer is known (qvfr_start's set_room ran before it, with none)
+        if (noDlssRoom_ && offerScale_ > 1.0 && roomSetFor_ != offerScale_) {
+            roomSetFor_ = offerScale_;
+            set_room(layout_);
+        }
         send_focus_size();
     }
 
@@ -268,6 +284,12 @@ public:
         peripheryDlaaTry_ = !periphery_dlaa_install(peripheryDlaa_);
         if (peripheryDlaaTry_)
             simqvfr::log_line("acc periphery dlaa: NGX not loaded yet (ACC's DLSS off?); tried again while ACC runs");
+        // Launch check: ACC's DLSS off in its settings (the player's choice, kept): the headset says MVR isn't there
+        if (dlssOffAtLaunch_ && !noDlssRoom_) {
+            simqvfr::log_line("acc: launch check: ACC's DLSS is off in its settings (dLSSEnable=false): MVR is not available "
+                              "in this mode; the headset told (8 s)");
+            simqvfr::games::game_notice("ACC DLSS is off", "MVR is not available in this mode", 8000);
+        }
         if (!api_focus_start(device, apiFocusConfig_))  // (its line says why): ACC's own eyes, no focus views
             simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::Rendering,
                                      "acc api focus couldn't start (no D3D11.1 context, or its hooks)");
@@ -323,6 +345,8 @@ private:
     }
     int roomSetting_ = 0;
     bool noDlssRoom_ = false;          // ACC's DLSS off in its settings at launch: the room offered by the layer
+    bool dlssOffAtLaunch_ = false;     // ACC's DLSS off in its settings at launch (the launch check's notice)
+    double roomSetFor_ = 0;            // the offer the room without ACC's DLSS was set for (views_offered)
     mutable double offerScale_ = 1.0;  // qvfr_offer_scale's answer
     bool apiPath_ = false;      // QVFR with the API path (configure): the layer composes
     Views4Layout layout_;       // the focus views' share of the native eye (launch, then live)

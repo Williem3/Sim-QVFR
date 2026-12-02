@@ -116,6 +116,7 @@ public:
         bool tick = false;     // a window closed: its tick line logged
         bool changed = false;  // ... and its was, now line (a field's windowed value changed)
         bool baseInWindow = false;  // the closed window had a frame with a base pass
+        std::vector<std::string> changedFields;  // the was, now line's fields
     };
     Result frame(uint64_t frameNo, double nowMs, bool hasBase, const std::vector<Field>& fields);
     unsigned lines() const { return lines_; }  // ledger lines logged (first, ticks, was-now, flapping)
@@ -263,58 +264,69 @@ std::string ab_line(bool on, uint64_t frameNo, unsigned seconds, unsigned flip);
 std::string settings_notice_lines(const std::vector<Change>& changes);
 
 // ---- The guided step script ([experiment] acc_settings_steps) -----------------------------------------------------
-// One step: how long it lasts, its title (the log's), the instruction (the headset's card), and whether it has
-// anything to put back (a step that changes nothing has not: "norestore").
+// One step: its title (the log's), the instruction (the headset's card), whether it has anything to put back
+// ("norestore": no), whether the user changes anything at all ("nochange": no, its fixes' halves start at once), and
+// how long its card waits for the change before moving on by itself.
 struct Step {
-    unsigned seconds = 60;
+    unsigned waitSeconds = 20;
     std::string title, instruction;
-    bool restore = true;
+    bool restore = true, change = true;
 };
-// The steps file: one step per line, "seconds | title | instruction [| norestore]"; blank lines and '#' comments
-// skipped; a bad line named in `errors` and left out.
+// The steps file: one step per line, "title | instruction [| norestore] [| nochange]" (a leading "seconds |" field: the
+// wait for the change instead of 20 s); blank lines and '#' comments skipped; a bad line named in `errors` and left out.
 std::vector<Step> parse_steps(const std::string& text, std::string* errors = nullptr);
 
-// The script's clock (by the frames' ends): it starts kStartAfterMs after on_track() (the first frame with more than
-// 100 base-pass draws). Step k: its card (kCardMs) and `begin` at T; its active time A = seconds - kRestoreLeadMs
-// (half of it for a step of 10 s or less) split in two, the fixes ON then OFF (`half` at T + A/2); a capture in each
-// state kCaptureLeadMs before the half and before the end of A; `restore` at T + A (the card "Put it back", the fixes
-// ON again); the next step at T + seconds. `done` after the last.
+// User-paced (2026-12-02 phase 4: "no waiting on timers"), by the clock at the frames' ends and what the trace sees.
+// on_track() (the first frame with more than 100 base-pass draws): the intro card (kIntroMs), then for each step:
+//   kBegin: its card "Step k/N: INSTRUCTION", waiting for the change: the trace sees one (a was, now line, the fixes'
+//     own flips left out by the caller), Ctrl+Alt+N, or the step's wait (20 s) passes -> kChanged (how);
+//   the fixes ON for kHalfMs with a capture kCaptureAtMs in (kCaptureOn), then OFF for kHalfMs (kHalf) with one
+//     (kCaptureOff);
+//   kRestore: the card "Put it back", waiting the same way (kPutBackWaitMs) -> kPutBack (how), the fixes ON, the next
+//     step at once. A "norestore" step goes to the next straight after its halves; a "nochange" step starts its halves
+//     at its card. kDone after the last.
 class StepScript {
 public:
-    static constexpr double kStartAfterMs = 20000, kRestoreLeadMs = 10000, kCardMs = 8000, kCaptureLeadMs = 5000;
+    static constexpr double kIntroMs = 10000, kHalfMs = 8000, kCaptureAtMs = 4000, kPutBackWaitMs = 15000,
+                            kCardMs = 8000;
     static constexpr uint64_t kOnTrackBaseDraws = 100;
-    enum class Kind { kBegin, kCaptureOn, kHalf, kCaptureOff, kRestore, kDone };
+    enum class Kind { kIntro, kBegin, kChanged, kCaptureOn, kHalf, kCaptureOff, kRestore, kPutBack, kDone };
+    enum class How { kNone, kSeen, kKey, kTimeout };
     struct Event {
         Kind kind;
-        int step;  // 1-based (kDone: the count)
+        int step;  // 1-based (kIntro: 0; kDone: the count)
+        How how = How::kNone;
     };
     void load(std::vector<Step> steps);
     int count() const { return static_cast<int>(steps_.size()); }
     const Step& at(int k) const { return steps_[static_cast<size_t>(k - 1)]; }
-    void on_track(double nowMs);         // the first call arms the start
-    std::vector<Event> tick(double nowMs);  // the events due by now, in order
+    void on_track(double nowMs);  // the first call starts the intro
+    // The events by now. `changeSeen`: the trace saw a change this frame; `key`: Ctrl+Alt+N pressed this frame.
+    std::vector<Event> tick(double nowMs, bool changeSeen = false, bool key = false);
     bool armed() const { return armed_; }
-    bool running() const { return started_ && !done_; }
+    bool running() const { return armed_ && !done_; }
     bool done() const { return done_; }
-    int step() const { return step_; }   // 0 before the first, the current one, count() when done
-    bool fixes_on() const { return fixesOn_; }
-    std::string tag() const;             // "step=0", "step=3", "step=done"
-    double start_ms() const { return startMs_; }
+    bool waiting() const { return phase_ == Phase::kWaitChange || phase_ == Phase::kWaitPutBack; }
+    int step() const { return step_; }  // 0 before the first, the current one, count() when done
+    bool fixes_on() const { return phase_ != Phase::kOff; }
+    std::string tag() const;            // "step=0", "step=3", "step=done"
 
 private:
-    struct Timed {
-        double ms;
-        Event e;
-    };
+    enum class Phase { kIdle, kIntro, kWaitChange, kOn, kOff, kWaitPutBack, kDone };
+    void begin(int k, double nowMs, std::vector<Event>& out);
+    void halves(double nowMs, std::vector<Event>& out);
     std::vector<Step> steps_;
-    std::vector<Timed> plan_;
-    size_t next_ = 0;
-    double startMs_ = 0;
-    bool armed_ = false, started_ = false, done_ = false, fixesOn_ = true;
+    Phase phase_ = Phase::kIdle;
+    double since_ = 0;  // the phase's start
+    bool captured_ = false;
+    bool armed_ = false, done_ = false;
     int step_ = 0;
 };
-std::string step_begin_line(int k, int n, const std::string& title, uint64_t frame);  // "acc step: 3/34 begin TITLE (frame F)"
-std::string step_restore_line(int k, int n, uint64_t frame);       // "acc step: 3/34 restore (frame F)"
+const char* step_how(StepScript::How h);  // "the trace saw it", "Ctrl+Alt+N", "its wait passed"
+std::string step_begin_line(int k, int n, const std::string& title, uint64_t frame);  // "acc step: 3/14 begin TITLE (frame F)"
+std::string step_changed_line(int k, int n, StepScript::How how, uint64_t frame);     // "acc step: 3/14 changed (...) (frame F)"
+std::string step_restore_line(int k, int n, uint64_t frame);                         // "acc step: 3/14 restore (frame F)"
+std::string step_put_back_line(int k, int n, StepScript::How how, uint64_t frame);    // "acc step: 3/14 put back (...) (frame F)"
 std::string step_done_line(int n, uint64_t frame);
 
 // A capture's record file: the header (the settings, the ledger, the context) and the pass lines (pass_classify.h).

@@ -301,73 +301,101 @@ int SIM_QVFR_TEST_MAIN() {
                   m == "no ledger line, no capture written",
               "the self-check: OK with ledger lines, a capture and checks; FAILED and why without (" + bad + ")");
     }
-    {  // the guided step script: the shipped file, the clock, the lines and the tag
+    {  // the guided step script: the shipped file, user-paced (phase 4), the lines and the tag
         std::string text, errors;
         if (std::ifstream in{SIM_QVFR_ACC_STEPS_FILE, std::ios::binary}; in)
             text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
         const std::vector<st::Step> shipped = st::parse_steps(text, &errors);
-        unsigned total = 0;
-        for (const st::Step& x : shipped)
-            total += x.seconds;
-        check(shipped.size() == 38 && errors.empty() && total == 2340 && shipped[0].title == "Baseline" && !shipped[0].restore &&
-                  shipped[4].title == "Mirrors quality: one step down" && shipped[7].title == "FSR: on, Quality" &&
-                  shipped[31].title == "DLSS mode 1" && shipped[36].seconds == 90 && !shipped[36].restore &&
-                  shipped[37].seconds == 90 && shipped[37].restore,
-              "the shipped steps file: 38 steps, 39 min, the settings seen to break first, Baseline and DLSS back on with "
-              "nothing to put back (" +
+        check(shipped.size() == 14 && errors.empty() && shipped[0].title == "Baseline" && !shipped[0].restore &&
+                  !shipped[0].change && shipped[1].title == "Effects: High" && shipped[1].restore && shipped[1].change &&
+                  shipped[10].title == "DLSS off, AA FXAA" && !shipped[10].restore && shipped[13].title == "DLSS back on" &&
+                  !shipped[13].restore && shipped[5].waitSeconds == 20,
+              "the shipped steps file (accset3): 14 steps, Baseline changes nothing, DLSS off stays off until DLSS back on (" +
                   std::to_string(shipped.size()) + " read" + (errors.empty() ? std::string() : ", " + errors) + ")");
         std::string bad;
-        const std::vector<st::Step> some = st::parse_steps("# c\r\n60 | A | do a\r\nx | B | b\r\n90|C|do c|norestore\r\n5 | D\r\n", &bad);
-        check(some.size() == 2 && some[1].seconds == 90 && !some[1].restore && has(bad, "line 3") && has(bad, "line 5"),
-              "the steps file: comments skipped, bad lines named and left out (" + bad + ")");
+        const std::vector<st::Step> some =
+            st::parse_steps("# c\r\nA | do a\r\n30 | B | do b | norestore\r\nC\r\n2 | D | d\r\nE | e | sometimes\r\n", &bad);
+        check(some.size() == 2 && some[1].waitSeconds == 30 && !some[1].restore && has(bad, "line 4") && has(bad, "line 5") &&
+                  has(bad, "line 6"),
+              "the steps file: comments skipped, a wait in front, bad lines named and left out (" + bad + ")");
 
+        using K = st::StepScript::Kind;
+        using H = st::StepScript::How;
         st::StepScript script;
-        script.load({{60, "A", "do a", true}, {60, "B", "do b", true}, {90, "C", "do c", false}});
+        script.load({{20, "Base", "nothing", false, false}, {20, "A", "do a", true, true}, {20, "B", "do b", true, true},
+                     {20, "C", "do c", false, true}});
         std::vector<std::pair<double, st::StepScript::Event>> events;
         std::string tags;
-        bool offInSecondHalf = true, onElsewhere = true;
+        bool fixesOk = true;
         const double fps = 90;
-        for (int f = 0; f < static_cast<int>(fps * 300); ++f) {
+        // the user: changes A at 40 s (the trace sees it), puts it back at 65 s (seen); presses Ctrl+Alt+N for B at
+        // 70 s, never puts B back (its wait passes); changes nothing for C (its wait passes)
+        for (int f = 0; f < static_cast<int>(fps * 200); ++f) {
             const double ms = f * 1000.0 / fps;
-            if (f == 90)  // the car on track at 1 s: step 1 at 21 s
+            if (f == 90)  // on track at 1 s: the intro card 10 s, step 1 at 11 s
                 script.on_track(ms);
-            for (const auto& e : script.tick(ms))
+            const bool seen = (f == static_cast<int>(40 * fps)) || (f == static_cast<int>(65 * fps));
+            const bool key = f == static_cast<int>(70 * fps);
+            for (const auto& e : script.tick(ms, seen, key))
                 events.emplace_back(ms, e);
             if (tags.empty() || tags.substr(tags.rfind(' ') + 1) != script.tag())
                 tags += " " + script.tag();
-            const double in1 = ms - 21000;  // step 1: active 50 s, half at 25 s, put back at 50 s
-            if (in1 >= 25000 + 20 && in1 < 50000 - 20)
-                offInSecondHalf = offInSecondHalf && !script.fixes_on();
-            if ((in1 >= 0 && in1 < 25000 - 20) || (in1 >= 50000 + 20 && in1 < 60000 - 20))
-                onElsewhere = onElsewhere && script.fixes_on();
         }
-        const auto at = [&](st::StepScript::Kind k, int step) {
+        const auto at = [&](K k, int step) {
             for (const auto& [ms, e] : events)
                 if (e.kind == k && e.step == step)
                     return ms;
             return -1.0;
         };
-        using K = st::StepScript::Kind;
-        const auto soon = [](double a, double b) { return a >= b && a < b + 12; };  // (the next frame's end)
-        check(events.size() == 16 && soon(at(K::kBegin, 1), 21000) && soon(at(K::kCaptureOn, 1), 41000) &&
-                  soon(at(K::kHalf, 1), 46000) && soon(at(K::kCaptureOff, 1), 66000) && soon(at(K::kRestore, 1), 71000) &&
-                  soon(at(K::kBegin, 2), 81000) && soon(at(K::kBegin, 3), 141000) && soon(at(K::kHalf, 3), 181000) &&
-                  soon(at(K::kRestore, 3), 221000) && soon(at(K::kDone, 3), 231000),
-              "the step script's clock: step 1 20 s after on track, a capture 5 s before its half and before its put-back, "
-              "the fixes OFF at the half, put back 10 s before its end, the next step at its end, done after the last (" +
-                  std::to_string(events.size()) + " events)");
-        check(offInSecondHalf && onElsewhere, "the step script: the fixes ON in each step's first half and while put back, OFF in its second");
-        check(tags == " step=0 step=1 step=2 step=3 step=done", "the step tag:" + tags);
-        check(st::step_begin_line(3, 34, "Effects: Mid to Low", 1830) == "acc step: 3/34 begin Effects: Mid to Low (frame 1830)" &&
-                  st::step_restore_line(3, 34, 2190) == "acc step: 3/34 restore (frame 2190)" &&
-                  st::step_done_line(34, 99000) == "acc step: done, 34 steps (frame 99000)",
+        const auto how = [&](K k, int step) {
+            for (const auto& [ms, e] : events)
+                if (e.kind == k && e.step == step)
+                    return e.how;
+            return H::kNone;
+        };
+        const auto soon = [](double a, double b) { return a >= b - 0.01 && a < b + 12; };  // (the next frame's end)
+        // step 1 (nothing to change): halves at its card 11-19 ON, 19-27 OFF, no put-back; step 2 at 27 s waits for the
+        // change (40 s), 40-48 ON, 48-56 OFF, put back at 56, seen at 65; step 3 at 65, key at 70, halves 70-86, put back
+        // at 86, no change: 15 s, step 4 at 101, no change: 20 s, 121-137, no put-back: done at 137
+        check(soon(at(K::kIntro, 0), 1000) && soon(at(K::kBegin, 1), 11000) && at(K::kChanged, 1) < 0 &&
+                  soon(at(K::kCaptureOn, 1), 15000) && soon(at(K::kHalf, 1), 19000) && soon(at(K::kCaptureOff, 1), 23000) &&
+                  at(K::kRestore, 1) < 0 && soon(at(K::kBegin, 2), 27000),
+              "the step script: the intro card on track, a step with nothing to change runs its halves at its card, no put-back");
+        check(soon(at(K::kChanged, 2), 40000) && how(K::kChanged, 2) == H::kSeen && soon(at(K::kHalf, 2), 48000) &&
+                  soon(at(K::kRestore, 2), 56000) && soon(at(K::kPutBack, 2), 65000) && how(K::kPutBack, 2) == H::kSeen &&
+                  soon(at(K::kBegin, 3), 65000),
+              "the step script: waits for the change the trace sees, 8 s ON + 8 s OFF, waits for the put-back, next step at once");
+        check(soon(at(K::kChanged, 3), 70000) && how(K::kChanged, 3) == H::kKey && soon(at(K::kRestore, 3), 86000) &&
+                  soon(at(K::kPutBack, 3), 101000) && how(K::kPutBack, 3) == H::kTimeout && soon(at(K::kBegin, 4), 101000) &&
+                  soon(at(K::kChanged, 4), 121000) && how(K::kChanged, 4) == H::kTimeout && at(K::kRestore, 4) < 0 &&
+                  soon(at(K::kDone, 4), 137000) && script.done() && script.fixes_on(),
+              "the step script: Ctrl+Alt+N moves a waiting step on, a put-back waits 15 s at most, a change 20 s; done after the last");
+        (void)fixesOk;
+        check(tags == " step=0 step=1 step=2 step=3 step=4 step=done", "the step tag:" + tags);
+        // the fixes: OFF only in each step's second half
+        st::StepScript h;
+        h.load({{20, "A", "a", true, true}});
+        h.on_track(0);
+        h.tick(0);
+        h.tick(10000, true);  // card at 10 s, the change seen at once
+        const bool onFirst = h.fixes_on();
+        h.tick(18100);
+        const bool offSecond = !h.fixes_on();
+        h.tick(26100);
+        check(onFirst && offSecond && h.fixes_on() && h.waiting(), "the step script: the fixes ON, then OFF, then ON while it waits for the put-back");
+        check(st::step_begin_line(3, 14, "Effects: Low", 1830) == "acc step: 3/14 begin Effects: Low (frame 1830)" &&
+                  st::step_changed_line(3, 14, H::kSeen, 1900) == "acc step: 3/14 changed (the trace saw it) (frame 1900)" &&
+                  st::step_restore_line(3, 14, 2190) == "acc step: 3/14 restore (frame 2190)" &&
+                  st::step_put_back_line(3, 14, H::kKey, 2300) == "acc step: 3/14 put back (Ctrl+Alt+N) (frame 2300)" &&
+                  st::step_done_line(14, 99000) == "acc step: done, 14 steps (frame 99000)",
               "the step script's log lines");
         st::StepScript stall;
-        stall.load({{60, "A", "a", true}});
+        stall.load({{20, "A", "a", true, true}});
         stall.on_track(0);
         const size_t burst = stall.tick(500000).size();
-        check(burst == 6 && stall.done() && stall.fixes_on(),
-              "the step script: a long stall fires the missed events in order and ends with the fixes ON");
+        check(burst == 9 && stall.done() && stall.fixes_on(),
+              "the step script: a long stall runs the missed phases in order by their waits and ends with the fixes ON (" +
+                  std::to_string(burst) + " events)");
     }
 
     {  // near misses: 3 per key and epoch
@@ -517,6 +545,28 @@ int SIM_QVFR_TEST_MAIN() {
         tone.rt0Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
         check(toneOff.near_miss() && toneOn && toneTypeless && !pc::tone_like(tone).yes,
               "the tone pass into a 10-bit final target: taken with acc_tone_any_final_format only (UNORM and typeless; 16-bit float never)");
+        // phase 4: an 8-bit first input is a pass over the final image (FSR's render-size FXAA), refused with
+        // acc_tone_single_claim; the no-gap pair and its right eye from the eye's own size; the right eye's DrawRectangle
+        // reading a pair-wide colour at U = its x
+        pc::ToneFacts fxaa{true, 0, false, 1, true, true, DXGI_FORMAT_B8G8R8A8_UNORM, true, false, false, true};
+        fxaa.input8bit = true;
+        const bool fxaaOff = pc::tone_like(fxaa).yes;
+        fxaa.singleClaim = true;
+        const pc::Verdict fxaaOn = pc::tone_like(fxaa, true);
+        check(fxaaOff && !fxaaOn.yes && std::string(fxaaOn.refusal.test) == "scene colour input",
+              "a tone-like pass reading an 8-bit image: taken before acc_tone_single_claim, refused with it");
+        check(pc::no_gap_pair(6186, 2484, 3093, 2484) && !pc::no_gap_pair(6192, 2484, 3093, 2484) &&
+                  pc::no_gap_pair(2 * 1825, 1466, 1825, 1466) && pc::no_gap_eye(3093, 0, 3093, 2484, 3093, 2484) == 1 &&
+                  pc::no_gap_eye(0, 0, 3093, 2484, 3093, 2484) == 0 && pc::no_gap_eye(3096, 0, 3093, 2484, 3093, 2484) == -1,
+              "the no-gap pair: two eyes wide exactly, at any size; the right eye at x = the eye's width");
+        float rect[12] = {3093, 2484, 0, 0, 3093, 2484, 3093, 0, 1.0f / 3093, 1.0f / 2484, 1.0f / 6186, 1.0f / 2484};
+        const bool rightOff = pc::tone_rect(rect, 3093, 2484, 6186, 2484);
+        const bool rightOn = pc::tone_rect(rect, 3093, 2484, 6186, 2484, 3093);
+        rect[6] = 0;
+        rect[10] = 1.0f / 3093;
+        check(!rightOff && rightOn && pc::tone_rect(rect, 3093, 2484, 3093, 2484, 3093),
+              "the output tone pass's DrawRectangle: the right eye reading a pair-wide colour at U = its x taken with "
+              "acc_tone_no_gap_target; the left eye's as before");
     }
     std::printf("%s (%d failed)\n", failures ? "FAILED" : "passed", failures);
     return failures ? 1 : 0;
