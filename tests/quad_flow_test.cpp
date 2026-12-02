@@ -1081,7 +1081,12 @@ int SIM_QVFR_TEST_MAIN() {
                     static_cast<unsigned long long>(after - before),
                     static_cast<unsigned long long>(spaceLocates - allInline),
                     static_cast<unsigned long long>(ownSpaceLocates - ownInline));
-        check(after - before == 1 && spaceLocates - allInline == 1 && ownSpaceLocates - ownInline == 1 &&
+        // With the gaze filter (or the trace) on, the lookup also locates the gaze against the layer's own VIEW space
+        // (eye-in-head, quad/gaze_filter.h): two xrLocateSpace, both on the calling thread.
+        const uint64_t wantLocates =
+            (experiment.gazeFreezeMs > 0 || experiment.gazeJumpDeg > 0 || experiment.gazeTrace) ? 2 : 1;
+        check(after - before == 1 && spaceLocates - allInline == wantLocates &&
+                  ownSpaceLocates - ownInline == wantLocates &&
                   !gazeThread.thread.joinable(),
               "gaze thread: without ACE syncing actions, looked up inline as before (no thread started)");
     }

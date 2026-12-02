@@ -89,6 +89,9 @@ public:
     bool qvfr_focus_own_targets() const override;
     bool defer_swapchain_destroy() const override;
     double qvfr_offer_scale(const Views4Layout& layout) const override;
+    games::FramegenCaps framegen_caps() const override;
+    bool framegen_view(int view, games::FramegenView& out) override;
+    ID3D11Texture2D* qvfr_ui_mask() override;
 
     void early_start(const wchar_t* ini) override;
     void instance_created(const wchar_t* ini, const wchar_t* mode) override;

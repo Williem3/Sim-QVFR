@@ -60,6 +60,8 @@ std::atomic<bool> converge{true};
 bool vKeyDown = false;
 ComPtr<ID3D11Device> device;
 float fov[2][4] = {{-1, 1, -1, 1}, {-1, 1, -1, 1}};
+float aimTan[2] = {};  // fixation_set_aim, under `mutex`
+bool aimValid = false;
 ComPtr<ID3D11Texture2D> depth;  // the left eye's G-buffer depth while its pass runs
 bool leftPass = false;
 std::uint64_t frames = 0, drawsThisPass = 0, leftPasses = 0;
@@ -299,16 +301,29 @@ void fixation_gbuffer_end(ID3D11DeviceContext* context, const float (&centre)[2]
         return;
     }
     float f[4];
+    float at[2] = {centre[0], centre[1]};
     {
         std::lock_guard guard(mutex);
         std::memcpy(f, fov[0], sizeof(f));
+        // Along the gaze with no convergence, as a share of the eye's screen (y down), not the converged box centre.
+        if (aimValid && f[1] - f[0] > 1e-4f && f[3] - f[2] > 1e-4f) {
+            at[0] = std::clamp((aimTan[0] - f[0]) / (f[1] - f[0]), 0.0f, 1.0f);
+            at[1] = std::clamp((f[3] - aimTan[1]) / (f[3] - f[2]), 0.0f, 1.0f);
+        }
     }
     const int rect[4] = {0, 0, std::max(1, static_cast<int>(fx * eyeW)), std::max(1, static_cast<int>(fy * eyeH))};
-    const int px = std::clamp(static_cast<int>(centre[0] * rect[2]), 0, rect[2] - 1);
-    const int py = std::clamp(static_cast<int>(centre[1] * rect[3]), 0, rect[3] - 1);
-    const double tx = f[0] + centre[0] * (f[1] - f[0]), ty = f[3] - centre[1] * (f[3] - f[2]);
+    const int px = std::clamp(static_cast<int>(at[0] * rect[2]), 0, rect[2] - 1);
+    const int py = std::clamp(static_cast<int>(at[1] * rect[3]), 0, rect[3] - 1);
+    const double tx = f[0] + at[0] * (f[1] - f[0]), ty = f[3] - at[1] * (f[3] - f[2]);
     tracker.request(readable, rect, px, py, std::max(2, rect[2] / 150), tx, ty, terms[0], terms[1]);
     depth.Reset();
+}
+
+void fixation_set_aim(const float (&tan)[2], bool valid) {
+    std::lock_guard guard(mutex);
+    aimTan[0] = tan[0];
+    aimTan[1] = tan[1];
+    aimValid = valid;
 }
 
 void fixation_frame_end() {

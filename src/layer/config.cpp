@@ -97,6 +97,9 @@ LiveSettings read_live(const wchar_t* ini) {
     const int isolateExperiment = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"cpu_isolate", 0, ini)), 0, 100000);
     l.cpuIsolate = isolateExperiment ? isolateExperiment : ini_flag(ini, kCpuIsolateMain) ? 1 : 0;
     l.turbo = ini_flag(ini, kTurbo);
+    l.fgAutomatic = ini_flag(ini, kFramegenAutomatic);
+    l.fgAutoBelow = ini_int(ini, kFramegenAutoBelow);
+    l.fgAutoHeadroom = ini_int(ini, kFramegenAutoHeadroom);
     l.focusFraction = ini_int(ini, kFocusPercent) / 100.0;
     // Missing (or 0): focus_percent's, as views4_sizes takes 0.
     const int heightPercent = ini_raw(ini, kFocusHeightPercent, 0);
@@ -429,6 +432,41 @@ void load_experiment() {
     game->qvfr_set_look(settings.feather, settings.cornerRadius, settings.border, settings.borderColor);
     experiment.gaze = settings.gaze;
     experiment.gazeThread = GetPrivateProfileIntW(L"quad", L"gaze_thread", 1, ini.c_str()) != 0;
+    experiment.gazeTrace = GetPrivateProfileIntW(L"experiment", L"gaze_trace", 0, ini.c_str()) != 0;
+    experiment.gazeFreezeMs =
+        std::clamp(static_cast<int>(GetPrivateProfileIntW(L"quad", L"gaze_freeze_ms", 150, ini.c_str())), 0, 5000);
+    {
+        wchar_t text[32] = {};
+        GetPrivateProfileStringW(L"quad", L"gaze_freeze_tol_deg", L"0.03", text, 32, ini.c_str());
+        experiment.gazeFreezeTolDeg = std::clamp(_wtof(text), 0.0, 2.0);
+    }
+    {
+        wchar_t text[32] = {};
+        GetPrivateProfileStringW(L"quad", L"gaze_freeze_follow_deg", L"10", text, 32, ini.c_str());
+        experiment.gazeFreezeFollowDeg = std::clamp(_wtof(text), 0.0, 180.0);
+    }
+    {
+        wchar_t text[32] = {};
+        GetPrivateProfileStringW(L"quad", L"gaze_deadzone_max_deg", L"5", text, 32, ini.c_str());
+        experiment.gazeDeadzoneMaxDeg = std::clamp(_wtof(text), 0.0, 20.0);
+    }
+    experiment.gazeJumpDeg =
+        std::clamp(static_cast<int>(GetPrivateProfileIntW(L"quad", L"gaze_jump_deg", 15, ini.c_str())), 0, 180);
+    experiment.gazeConfirmMs =
+        std::clamp(static_cast<int>(GetPrivateProfileIntW(L"quad", L"gaze_confirm_ms", 100, ini.c_str())), 0, 2000);
+    experiment.gazeRecentreMs =
+        std::clamp(static_cast<int>(GetPrivateProfileIntW(L"quad", L"gaze_recentre_ms", 300, ini.c_str())), 0, 5000);
+    logf("experiment: gaze filter: a gaze within %.2f deg for %d ms is frozen%s, its spot in the cockpit held, the "
+         "reading followed with the head past %.1f deg of head turn; the dead-zone widens with the tracker's scatter up to "
+         "%.1f deg; a "
+         "step over %.0f deg from the accepted gaze is followed once it holds %d ms with live samples, or moves on as "
+         "an eye movement%s; a lost gaze glides back over %d ms",
+         experiment.gazeFreezeTolDeg.load(), experiment.gazeFreezeMs.load(), experiment.gazeFreezeMs ? "" : " (off)",
+         experiment.gazeFreezeFollowDeg.load(), experiment.gazeDeadzoneMaxDeg.load(), experiment.gazeJumpDeg.load(), experiment.gazeConfirmMs.load(),
+         experiment.gazeJumpDeg > 0 ? "" : " (off)", experiment.gazeRecentreMs.load());
+    if (experiment.gazeTrace)
+        log_line("experiment: gaze trace on ([experiment] gaze_trace=1): every gaze lookup and pick to "
+                 "logs/gaze-trace-*.csv, events and summaries here; nothing on screen changes");
     experiment.views4Converge = GetPrivateProfileIntW(L"experiment", L"views4_converge", 1, ini.c_str()) != 0;
     {
         wchar_t text[32] = {};
@@ -465,6 +503,13 @@ void load_experiment() {
         log_line("cpu: the game's CPU scheduling left as it is (a baseline or log-only run)");
     experiment.turbo = settings.turbo;  // armed per frame (layer/session.cpp): logged there when it arms
     experiment.fgSet = cheeky_fg_set(read_cheeky_settings(ini.c_str()));
+    // [experiment] framegen=1 (layer/framegen.h): 2x frame generation, phase 1 (pacing). Armed per frame (logged there).
+    experiment.framegen = GetPrivateProfileIntW(L"experiment", L"framegen", 0, ini.c_str()) != 0;
+    if (experiment.framegen)
+        framegen_configure(ini.c_str());
+    if (experiment.framegen)
+        logf("experiment: framegen asked for (2x: the game at half the refresh, the slots between filled by the layer%s)",
+             experiment.cpuSettings ? "" : "; stays off: a baseline or log-only run");
     logf("experiment: turbo %s ([cpu] turbo)",
          !settings.turbo              ? "off"
          : experiment.cpuSettings     ? "asked for"

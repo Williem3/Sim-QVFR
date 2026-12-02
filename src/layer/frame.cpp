@@ -23,6 +23,8 @@ namespace simqvfr::layer {
 
 XrResult XRAPI_CALL layerEndFrame(XrSession session, const XrFrameEndInfo* info) {
     turbo_frame_ended();
+    if (experiment.views4 || experiment.measure)
+        gpu_watch_frame();
     deferred_destroys_frame_thread(GetCurrentThreadId());
     deferred_destroys_flush("at xrEndFrame on the frame thread");
     hang_watch_frame();

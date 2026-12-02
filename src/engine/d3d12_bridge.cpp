@@ -196,9 +196,10 @@ bool D3D12Bridge::begin_evaluation(ID3D11DeviceContext* context, BridgeView* v, 
     context->Flush();
     queue_->Wait(fence_.Get(), inputs);
 
-    ID3D12Resource* const inputsOf[] = {v->colour.Get(), v->depth.Get(), v->vectors.Get()};
+    ID3D12Resource* const inputsOf[] = {v->colour.Get(), v->depth.Get(), v->vectors.Get(), v->extra.Get()};
     for (ID3D12Resource* r : inputsOf)
-        barrier(r, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (r)
+            barrier(r, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     barrier(v->output.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     e.timed = !v->timedAt;  // the last timed one has been read
     if (e.timed)
@@ -211,9 +212,10 @@ bool D3D12Bridge::end_evaluation(BridgeView* v, Evaluating& e) {
         list_->EndQuery(v->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
         list_->ResolveQueryData(v->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, v->times.Get(), 0);
     }
-    ID3D12Resource* const inputsOf[] = {v->colour.Get(), v->depth.Get(), v->vectors.Get()};
+    ID3D12Resource* const inputsOf[] = {v->colour.Get(), v->depth.Get(), v->vectors.Get(), v->extra.Get()};
     for (ID3D12Resource* r : inputsOf)
-        barrier(r, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        if (r)
+            barrier(r, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
     barrier(v->output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
     const UINT64 done = end_list();
     if (!done)

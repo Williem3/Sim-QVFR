@@ -16,6 +16,7 @@
         { "core": "fsr" },
         { "core": "dlss" },
         { "core": "dlss_nr" },
+        { "core": "sim_qvfr_frame_generation" },
         { "core": "foveated_dlss" },
         { "core": "frame_generation" }
       ]

@@ -237,6 +237,7 @@ void activate(Ctl id, int option) {
     case kDlssFocusPreset:
     case kDlssEyePreset:
     case kDlssCarMotion:
+    case kDlssUpscaler:
     case kNrOrder:
     case kFgMultiplier:
     case kFgScale:
@@ -323,11 +324,16 @@ void activate(Ctl id, int option) {
         }
         return;
     case kOsdOn: app.s.osd.enabled = !app.s.osd.enabled; changed(); return;
+    case kOsdCompact: app.s.osd.compact = !app.s.osd.compact; changed(); return;
+    case kLookToShow: app.s.osd.lookToShow = !app.s.osd.lookToShow; changed(); return;
+    case kClockLook: app.s.clock.lookToShow = !app.s.clock.lookToShow; changed(); return;
     case kClockOn: app.s.clock.enabled = !app.s.clock.enabled; changed(); return;
     case kClock24: app.s.clock.hour24 = !app.s.clock.hour24; changed(); return;
     case kHotkeyFooter: app.s.hotkeyFooter = !app.s.hotkeyFooter; changed(); return;
     case kCpuIsolateMain: app.s.cpuIsolateMain = !app.s.cpuIsolateMain; changed(); return;
     case kTurbo: app.s.turbo = !app.s.turbo; changed(); return;
+    case kOwnFg: app.s.ownFg = !app.s.ownFg; changed(); return;
+    case kOwnFgAuto: app.s.ownFgAuto = !app.s.ownFgAuto; changed(); return;
     case kUpdateCheck:
         app.s.updateCheck = !app.s.updateCheck;
         app.s.updateAsked = true;  // a choice: the first start's question is answered
@@ -587,6 +593,7 @@ bool space_control(Ctl id) {
     case kDlssOn:
     case kDlssCarVectors:
     case kDlssCarMotion:
+    case kDlssUpscaler:
     case kNrOn:
     case kNrAutoMask:
     case kNrPeriphery:
@@ -599,11 +606,16 @@ bool space_control(Ctl id) {
     case kDlssSharpening:
     case kDlssGlow:
     case kOsdOn:
+    case kOsdCompact:
+    case kLookToShow:
+    case kClockLook:
     case kClockOn:
     case kClock24:
     case kHotkeyFooter:
     case kCpuIsolateMain:
     case kTurbo:
+    case kOwnFg:
+    case kOwnFgAuto:
     case kUpdateCheck:
     case kCropOn:
     case kHelmetOn:

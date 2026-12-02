@@ -18,7 +18,7 @@ struct CoreCardId {
 inline constexpr CoreCardId kCoreCards[] = {
     {"resolution", 0},    {"foveation", 0},     {"preview", 0},       {"gpu_regulator", 0}, {"color", 0},
     {"game_lighting", 0}, {"view_helmet", 0},   {"rendering", 0},     {"fsr", 0},           {"dlss", 0},
-    {"dlss_nr", 0},       {"foveated_dlss", 0}, {"frame_generation", 0},
+    {"dlss_nr", 0},       {"sim_qvfr_frame_generation", 0}, {"foveated_dlss", 0}, {"frame_generation", 0},
     {"headset_menu", 1},  {"overlay", 1},       {"clock", 1},         {"vision", 1},        {"placement", 1},
     {"hotkeys", 1},
     {"launch_checks", 2}, {"online", 2},        {"get_help", 2},      {"cpu", 2},           {"diagnostics", 2},

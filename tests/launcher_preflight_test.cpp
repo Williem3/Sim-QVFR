@@ -220,14 +220,14 @@ int SIM_QVFR_TEST_MAIN() {
             write_file((vr / "mods.dll").wstring(), std::string("MZ...OpenComposite...the mod's own build"));
             write_file((vr / "proxy.dll").wstring(), std::string("MZ...someone else's proxy"));
             write_file((vr / "wide.dll").wstring(), valveWide);
-            const std::wstring oc = (vr / "oc.dll").wstring(), mods = (vr / "mods.dll").wstring();
-            check(classify_openvr_dll(dll) == OpenVrDll::Missing && classify_openvr_dll(oc) == OpenVrDll::OpenComposite &&
+            const std::wstring ocDll = (vr / "oc.dll").wstring(), mods = (vr / "mods.dll").wstring();
+            check(classify_openvr_dll(dll) == OpenVrDll::Missing && classify_openvr_dll(ocDll) == OpenVrDll::OpenComposite &&
                       classify_openvr_dll((vr / "proxy.dll").wstring()) == OpenVrDll::Other &&
                       classify_openvr_dll((vr / "wide.dll").wstring()) == OpenVrDll::Valve &&
-                      classify_openvr_dll(mods, mods) == OpenVrDll::Expected && classify_openvr_dll(oc, mods) == OpenVrDll::OpenComposite,
+                      classify_openvr_dll(mods, mods) == OpenVrDll::Expected && classify_openvr_dll(ocDll, mods) == OpenVrDll::OpenComposite,
                   "openvr_dll: missing, OpenComposite's, someone else's, SteamVR's (its version resource), the mod's own");
             write_file(dll, valve);
-            check(!install_openvr_dll(dll, oc, {}).empty() && !install_openvr_dll(dll, oc, mods).empty() &&
+            check(!install_openvr_dll(dll, ocDll, {}).empty() && !install_openvr_dll(dll, ocDll, mods).empty() &&
                       read_text(dll) == valve && !fs::exists(backup),
                   "openvr_dll: nothing but the mod's own file is ever copied in (no OpenComposite of Sim-QVFR's)");
             check(install_openvr_dll(dll, mods, mods).empty() && classify_openvr_dll(dll, mods) == OpenVrDll::Expected &&

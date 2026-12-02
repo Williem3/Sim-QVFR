@@ -40,6 +40,8 @@ enum class MenuItem {
     CheekySupersampling, CheekyMotionFix, CheekyNr, CheekyNrPreset, CheekyNrPasses,
     // The Frame generation page (Cheeky's DLSS-G).
     FgOn, FgMultiplier, FgSize, FgScale, FgPeriphery, FgRelease, FgBorder,
+    // Sim-QVFR's own frame generation (layer/framegen.h): Automatic or Fixed 2x, its kick-in and its headroom.
+    OwnFgAutomatic, OwnFgBelow, OwnFgHeadroom,
     // The View crop page (QVFR, [crop], fov_crop.h), and the Helmet page ([helmet], helmet.h).
     Crop, CropTop, CropBottom, CropOuter, CropInner, Helmet, HelmetRim, HelmetCorners, HelmetLight, HelmetDebug,
     Visor, HelmetSize, HelmetHeight, HelmetDepth, HelmetDetail,
@@ -89,9 +91,13 @@ enum class MenuItem {
     // The Headset page's Showcase section, for a game with it (MenuLaunch::showcase): Stock or QVFR ([quad] stock), and
     // the overlay's card as the A/B table ([osd] ab_table; quad/showcase.h).
     ShowcaseStock, AbTable,
+    // The Headset page's overlay style ([osd] style: full or compact), and look to show (look_to_show.h) for each card:
+    // the overlay's ([osd] look_to_show, look_to_show_dim) and the clock's ([clock]), shown when looked at, and their
+    // opacity else.
+    OverlayStyle, LookToShow, LookToShowDim, ClockLookToShow, ClockLookDim,
     // The pages' section headers: the launcher's card names, drawn as small headings, never selected (menu_key skips
     // them). Each page is a launcher tab, its sections that tab's cards.
-    HeadResolution, HeadFoveation, HeadView, HeadDlss, HeadNr, HeadCheeky, HeadFg, HeadMenu, HeadOverlay, HeadClock,
+    HeadResolution, HeadFoveation, HeadView, HeadDlss, HeadNr, HeadCheeky, HeadFg, HeadOwnFg, HeadMenu, HeadOverlay, HeadClock,
     HeadVision, HeadShowcase, HeadCpu, HeadColor, HeadCarLight
 };
 // A loaded mod's own settings (its settings.json, mod_api/mod_settings.h) on a page of its own: entry k of the page's
@@ -159,6 +165,9 @@ struct MenuValues {
     bool hotkeyFooter = true; // [menu] hotkey_footer: the in-game hotkeys listed under the panel
     bool cpuIsolateMain = kCpuIsolateMain.def != 0;  // [cpu] isolate_main_thread: the main thread's core to itself
     bool turbo = kTurbo.def != 0;  // [cpu] turbo: the game's xrWaitFrame returns at once (layer/turbo.h)
+    // [experiment] framegen_automatic, framegen_auto_below_percent, framegen_auto_headroom_percent (live)
+    bool fgAutomatic = kFramegenAutomatic.def != 0;
+    int fgAutoBelow = kFramegenAutoBelow.def, fgAutoHeadroom = kFramegenAutoHeadroom.def;
     bool crop = false;        // [crop] enabled (QVFR)
     int cropTop = 0, cropBottom = 0, cropOuter = 0, cropInner = 0;  // [crop] top, bottom, outer, inner: percent
     HelmetSettings helmet;    // [helmet] (QVFR)
@@ -215,6 +224,10 @@ struct MenuLaunch {
     // On as saved but off for this run: NVIDIA's optical flow takes the cars' motion for DLSS (engine/flow_cars.h). The
     // switch shows greyed (its value says so, a note says why) and doesn't change; the saved value is kept.
     bool carLightFlowOff = false;
+    // Sim-QVFR's own frame generation runs in this launch ([experiment] framegen): its section on the Game page, and the
+    // headset's refresh (Hz, 0 not known yet) to show the kick-in as fps.
+    bool ownFg = false;
+    double refreshHz = 0;
     // The Showcase section on the Headset page (GameFeatures::showcase), as objectDetail; why Stock can't run now, if so.
     bool showcase = false;
     std::wstring stockBlocked;
@@ -233,7 +246,8 @@ struct MenuLaunch {
     // That DLSS runs inside the game's own anti-aliasing chain (games::dlss_in_game_chain: the SCS games): it needs the
     // game's TAA, and has no texture sharpening, light glow or DLSS-NR (the page leaves them out and says so).
     bool dlssInGameChain = false;
-    // AMD FSR may run those views instead (the game's experiment key, LMU: [experiment] lmu_fsr=1): the page's Upscaler.
+    // AMD FSR may run those views instead: the page's Upscaler. The SCS games always (dlssInGameChain); LMU with its
+    // experiment key ([experiment] lmu_fsr=1).
     bool fsr = false;
     // AMD FSR runs them: no NVIDIA RTX card on this PC (experimental). The page is FSR's, without NGX's presets.
     bool fsrPc = false;

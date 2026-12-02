@@ -218,6 +218,36 @@ public:
     }
     int32_t defer_swapchain_destroy() override { return to_c(a_.defer_swapchain_destroy()); }
 
+    // Sim-QVFR's frame generation: the adapter's caps and views, its D3D11 views passed as they are (one device).
+    SqvfrFramegenCaps framegen_caps() override {
+        const games::FramegenCaps caps = a_.framegen_caps();
+        SqvfrFramegenCaps c = sqvfr::sized<SqvfrFramegenCaps>();
+        c.vectors = to_c(caps.vectors);
+        c.depth = to_c(caps.depth);
+        c.uiMask = to_c(caps.uiMask);
+        c.focusVectors = to_c(caps.focusVectors);
+        return c;
+    }
+    bool framegen_view(int32_t view, SqvfrFramegenView& out) override {
+        games::FramegenView v;
+        if (!a_.framegen_view(view, v))
+            return false;
+        out.motion = v.motion;
+        out.depth = v.depth;
+        out.width = v.width;
+        out.height = v.height;
+        out.viewWidth = v.viewWidth;
+        out.viewHeight = v.viewHeight;
+        out.depthTerms[0] = v.depthTerms[0];
+        out.depthTerms[1] = v.depthTerms[1];
+        out.fresh = to_c(v.fresh);
+        out.headRemoved = to_c(v.headRemoved);
+        out.jitter[0] = v.jitter[0];
+        out.jitter[1] = v.jitter[1];
+        return true;
+    }
+    void* qvfr_ui_mask() override { return a_.qvfr_ui_mask(); }
+
     // The adapter's one-game features (mod_ext.h), each a table the core asks for by name. Every adapter has them all:
     // GameAdapter's defaults answer for a game that hasn't the feature, as they did when it was built in.
     const void* extension(const char* name, uint32_t version) override {

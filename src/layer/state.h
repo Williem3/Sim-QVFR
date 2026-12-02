@@ -34,6 +34,7 @@
 #include "quad/focus_shape.h"
 #include "quad/fov_crop.h"
 #include "quad/helmet.h"
+#include "quad/look_to_show.h"
 #include "quad/menu_panel.h"
 #include "quad/osd.h"
 #include "quad/qvfr_optimizer.h"
@@ -96,6 +97,8 @@ struct Experiment {
     bool cpuSettings = false;
     int cpuIsolate = 0;  // core isolation's mode in effect (LiveSettings::cpuIsolate)
     std::atomic<bool> turbo{false};  // [cpu] turbo asked for (layer/turbo.h; armed per frame by turbo_block), live
+    // [experiment] framegen=1: 2x frame generation, phase 1 (layer/framegen.h; armed per frame by framegen_block).
+    bool framegen = false;
     // Cheeky's frame generation set to run ([cheeky] enabled, processing and fg, a game with it), live: turbo's guard.
     std::atomic<bool> fgSet{false};
     // VectorXR's layer is loaded (below this one, or above it): its frame generation, turbo's guard (xr_layer.cpp).
@@ -224,11 +227,29 @@ struct Experiment {
     // (a lookup took ~1.5 ms of ACE's render thread every frame on the Pimax runtime, 2026-11-03).
     bool gazeThread = true;
     int gazePollHz = 250;
+    // [experiment] gaze_trace=1 (diagnostic, gaze_trace.cpp): every gaze lookup and every frame's gaze pick written to
+    // logs/gaze-trace-*.csv, the drops, jumps and stale gazes counted in the log; Ctrl+Alt+E marks a moment. Changes
+    // nothing on screen (a quad view session also looks the eye gaze extension up, to compare it with the runtime's).
+    bool gazeTrace = false;
+    // The gaze filter (quad/gaze_filter.h), [quad]: gaze_freeze_ms (a gaze within gaze_freeze_tol_deg of one value this
+    // long, while flagged tracked, is frozen; 0: off), its spot in the cockpit held, the reading followed with the head
+    // once the head has turned gaze_freeze_follow_deg meanwhile; gaze_jump_deg (a step
+    // this far from the accepted gaze is followed once it holds gaze_confirm_ms with live samples, or moves on as an eye
+    // movement; 0: off). gaze_recentre_ms: a lost gaze glides back to the fixed box over this long (0: jumps).
+    std::atomic<int> gazeFreezeMs = 150;
+    std::atomic<double> gazeFreezeTolDeg = 0.03;
+    std::atomic<double> gazeFreezeFollowDeg = 10;
+    std::atomic<double> gazeJumpDeg = 15;
+    std::atomic<int> gazeConfirmMs = 100;
+    std::atomic<int> gazeRecentreMs = 300;
     // The focus box's offset, degrees up and right (focus_offset.h): fixed, and added to a tracked gaze.
     std::atomic<int> fixedOffsetY = 0, gazeOffsetY = 0, fixedOffsetX = 0, gazeOffsetX = 0;
     // [quad] gaze_deadzone: the focus box holds still while the gaze stays this many degrees of where it
     // aims, so tracker noise does not turn the focus cameras every frame (MSAA shimmer in the box).
     std::atomic<double> gazeDeadzone = 1.5;
+    // [quad] gaze_deadzone_max_deg: the dead-zone widens with the tracker's scatter up to this (quad/gaze_steady.h);
+    // at or under gaze_deadzone: fixed, as before.
+    std::atomic<double> gazeDeadzoneMaxDeg = 5;
     // The focus boxes converge where the eyes look (quad/focus_converge.h), in every QVFR path: at the game's fixation distance
     // (GameAdapter::qvfr_fixation_m; [experiment] views4_converge, default 1), else at [quad] converge_m metres
     // (0: none, the boxes parallel as before).
@@ -245,6 +266,9 @@ struct Experiment {
 // from the eye size offered at session start, so the focus views keep their pixels and a live box
 // size changes their density.
 struct LiveSettings {
+    // Sim-QVFR's frame generation's Automatic 2x (layer/framegen.h): on, 2x below, headroom (percent; live).
+    bool fgAutomatic = false;
+    int fgAutoBelow = 95, fgAutoHeadroom = 25;
     double focusFraction = 0.35, focusFractionY = 0, feather = 0.10, cornerRadius = 0;
     FocusShape shape;  // focus_shape.h; with corners the box's corner radius is not used
     bool border = false, gaze = true;
@@ -388,6 +412,9 @@ struct GazeThread {
     // The thread's last result: the gaze in `base` and the display time it was located at (0: none tracked).
     XrVector3f direction{0, 0, -1};
     XrTime directionTime = 0;
+    XrSpace directionBase = XR_NULL_HANDLE;  // the space `direction` was located in (gaze_trace: a mismatch is counted)
+    bool frozen = false;  // the tracker's gaze is frozen (quad/gaze_filter.h): `direction` held while it lasts
+    bool stuck = false;   // frozen through a head turn: the reading followed with the head (live)
     // For the log: lookups and their time since the last report.
     uint64_t lookups = 0;
     double lookupMs = 0, lookupMaxMs = 0;
@@ -416,6 +443,9 @@ struct GazeHold {
     XrVector3f direction{0, 0, -1};
     bool held = false;
     std::atomic<uint64_t> samples = 0, moves = 0;  // for the log (gaze_hold_report)
+    // The noise-adaptive zone by gaze region (eye-in-head: left/centre/right x up/middle/down, 20 deg out), for the log.
+    double zoneSum[9] = {}, zoneMax[9] = {};
+    uint64_t zoneFrames[9] = {}, zoneWide[9] = {};
 };
 
 // The helmet layer's quads: two bands, each once (far depth) or once per eye (near depth).
@@ -445,6 +475,9 @@ struct OutputDensity {
     double cap = 1;         // output_density_cap: the runtime's largest image and [quad] output_density_max
     double vramCap = 0;     // the scale the video memory left allows (output_vram_scale), 0 none: a lower cap
     uint32_t eyeW = 0, eyeH = 0;  // the chain's eye, pixels
+    // Each eye a slice of its own (the chain two slices of eyeW x eyeH) instead of side by side: two native eyes don't
+    // fit across the runtime's largest image (Varjo; output_eyes_in_slices). The D3D11 chain only.
+    bool slices = false;
     double logged = 0;      // the scale last logged
 };
 
@@ -526,6 +559,19 @@ struct V4D3D11 {
     XrSwapchain outChain = XR_NULL_HANDLE;
     std::vector<ID3D11Texture2D*> outImages;
     PendingImage outPending, focusPending;  // each chain's image left acquired by a timed-out wait
+    // Frame generation (layer/framegen.cpp): the output's and the focus layer's images last released, and the formats
+    // their chains were made with (UINT32_MAX: none since the chain was made).
+    uint32_t outLast = UINT32_MAX, focusLast = UINT32_MAX;
+    int64_t outFormat = 0, focusFormat = 0;
+    // ... and the last composition's outer views' tangents (EyeComposition::outerTan) and its frame (endFrames): the
+    // extrapolation's motion map takes the outer views' vectors through them.
+    float fgOuterTan[2][4] = {};
+    float fgFocusTan[2][4] = {}, fgRotation[2][9] = {}, fgFeather = 0;
+    uint64_t fgComposedFrame = 0;
+    // Frame generation's UI mask for the composed frame (adapter.h qvfr_ui_mask) and each eye's views in it.
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> fgUiMask;
+    float fgOuterSource[2][4] = {};
+    float fgFocusSource[2][4] = {};
     uint32_t outW = 0, outH = 0;  // one eye's size in it
     OutputDensity outDensity;     // its scale of the native eye; grown live (v4d3d11_resources)
     // A chain replaced by a larger one: destroyed once the runtime is surely done with its last image.
@@ -776,6 +822,20 @@ inline constexpr int64_t kMenuHideOverlayMs = 15000;
 // ACE's frame: xrEndFrame to xrEndFrame; its CPU time: the cycles the thread calling xrEndFrame ran
 // between the two (ACE's render thread; time it spends blocked is not counted); its GPU time: the
 // views4 GPU frame timer (probe/gpu_frame_timer.h), started when the card first shows.
+// Look to show (quad/look_to_show.h): a card's reveal and the pixels its fades upload. On the frame thread; the
+// drawing's pixels kept at full opacity (`full`, shared with the fade's worker), the swapchain's at `uploadedLevel`.
+struct CardLook {
+    LookState state;
+    std::shared_ptr<const std::vector<uint32_t>> full;
+    uint64_t fullGen = 0, uploadedGen = 0;  // the drawing `full` is, and the one the swapchain holds
+    double uploadedLevel = 1;
+    std::future<std::vector<uint32_t>> fading;  // `full` at fadingLevel, on a worker
+    double fadingLevel = 1;
+    uint64_t fadingGen = 0;
+    // With XR_KHR_composition_layer_color_scale_bias on the instance: the opacity as the layer's colour scale instead.
+    XrCompositionLayerColorScaleBiasKHR scaleBias{XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR};
+};
+
 struct Osd {
     OsdPlacement placement;  // [osd] when last read
     bool read = false, failed = false, uploaded = false, hotkeyHeld = false;
@@ -812,6 +872,15 @@ struct Osd {
     double waitMs = -1;
     OsdSummary shown;  // the card's numbers at its last draw (for the log)
     bool shownValid = false;
+    std::unique_ptr<PanelUpload> compactUpload;  // [osd] style=compact: its smaller image, into the same swapchain
+    CardLook look;
+    // Look to show: the latest eye gaze in head space (x right, y up, -z ahead), after the gaze filter and dead-zone,
+    // and its QPC (0: none yet). Written where the focus takes its gaze (views.cpp pick_gaze), read at xrEndFrame.
+    std::atomic<float> lookGazeX{0}, lookGazeY{0}, lookGazeZ{-1};
+    std::atomic<int64_t> lookGazeQpc{0};
+    // The game enabled XR_KHR_composition_layer_color_scale_bias (xrCreateInstance): the fades as the layer's colour scale.
+    bool colorScaleBias = false;
+    bool lookPathLogged = false;
 };
 
 // ---- Clock -----------------------------------------------------------------------------------
@@ -829,6 +898,7 @@ struct Clock {
     std::wstring shown;  // the time on the card (or being drawn)
     std::future<std::vector<uint32_t>> drawing;
     bool hotkeyHeld = false;  // the clock hotkey (HotkeyAction::Clock) held at the last frame
+    CardLook look;
 };
 
 // A notice in the performance overlay's card, for the first kNoticeMs of the session's frames, when the layer

@@ -171,6 +171,100 @@ ID3D11ShaderResourceView* ui_canvas_with_mips(ID3D11DeviceContext* context, ID3D
     return m.srv.Get();
 }
 
+// mvr_ui_mask: the VR UI panel's doubled draw drawn again into eye `eye`'s mask (the eye final's size, the same views,
+// viewports and depth), its alpha as coverage; the game's targets and blend state put back.
+template <int H, typename... A>
+void ui_mask_redraw(ID3D11DeviceContext* context, int eye, ID3D11InputLayout* layout, ID3D11InputLayout* twinLayout,
+                    A... a) {
+    State::UiMask& m = g.uiMask;
+    if (!m.on || m.failed || g.vsRole != VsRole::vruiPanel)
+        return;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    ComPtr<ID3D11DepthStencilView> dsv;
+    context->OMGetRenderTargets(1, &rtv, &dsv);
+    ComPtr<ID3D11Resource> target;
+    ComPtr<ID3D11Texture2D> texture;
+    if (!rtv)
+        return;
+    rtv->GetResource(&target);
+    if (!target || FAILED(target.As(&texture)))
+        return;
+    D3D11_TEXTURE2D_DESC d;
+    texture->GetDesc(&d);
+    ComPtr<ID3D11Device> device;
+    context->GetDevice(&device);
+    D3D11_TEXTURE2D_DESC have{};
+    if (m.texture[eye])
+        m.texture[eye]->GetDesc(&have);
+    if (!m.texture[eye] || have.Width != d.Width || have.Height != d.Height) {
+        m.texture[eye].Reset();
+        m.rtv[eye].Reset();
+        D3D11_TEXTURE2D_DESC md{};
+        md.Width = d.Width, md.Height = d.Height, md.MipLevels = md.ArraySize = 1;
+        md.Format = DXGI_FORMAT_R8_UNORM;
+        md.SampleDesc.Count = 1;
+        md.Usage = D3D11_USAGE_DEFAULT;
+        md.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (d.SampleDesc.Count != 1 || FAILED(device->CreateTexture2D(&md, nullptr, &m.texture[eye])) ||
+            FAILED(device->CreateRenderTargetView(m.texture[eye].Get(), nullptr, &m.rtv[eye]))) {
+            m.failed = true;
+            m.texture[eye].Reset();
+            m.rtv[eye].Reset();
+            simqvfr::logf("lmu mvr: the VR UI's mask for frame generation (%ux%u) couldn't be made: the UI is warped",
+                          d.Width, d.Height);
+            return;
+        }
+        m.frame[eye] = ~0ull;
+    }
+    if (!m.blend) {
+        D3D11_BLEND_DESC bd{};
+        bd.RenderTarget[0].BlendEnable = TRUE;
+        bd.RenderTarget[0].SrcBlend = D3D11_BLEND_ZERO;
+        bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
+        bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+        bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED;
+        if (FAILED(device->CreateBlendState(&bd, &m.blend))) {
+            m.failed = true;
+            return;
+        }
+    }
+    ComPtr<ID3D11BlendState> gameBlend;
+    FLOAT factor[4] = {};
+    UINT sampleMask = 0;
+    context->OMGetBlendState(&gameBlend, factor, &sampleMask);
+    if (!m.blendLogged) {
+        m.blendLogged = true;
+        D3D11_BLEND_DESC gd{};
+        if (gameBlend)
+            gameBlend->GetDesc(&gd);
+        simqvfr::logf("lmu mvr: the VR UI's mask for frame generation: its panel draws blend %s (src %d, dest %d; alpha "
+                      "src %d, dest %d): the mask takes its alpha as coverage",
+                      gd.RenderTarget[0].BlendEnable ? "on" : "off", static_cast<int>(gd.RenderTarget[0].SrcBlend),
+                      static_cast<int>(gd.RenderTarget[0].DestBlend), static_cast<int>(gd.RenderTarget[0].SrcBlendAlpha),
+                      static_cast<int>(gd.RenderTarget[0].DestBlendAlpha));
+    }
+    const bool was = g.replaying;
+    g.replaying = true;
+    if (m.frame[eye] != g.framesSinceInstall) {  // this frame's first panel draw: no UI yet
+        const FLOAT none[4] = {1, 1, 1, 1};
+        context->ClearRenderTargetView(m.rtv[eye].Get(), none);
+        m.frame[eye] = g.framesSinceInstall;
+    }
+    realOMSetRenderTargets(context, 1, m.rtv[eye].GetAddressOf(), dsv.Get());
+    realOMSetBlendState(context, m.blend.Get(), nullptr, 0xffffffff);
+    if (g.instanced)
+        doubled_draw<H>(context, layout, twinLayout, a...);
+    else
+        call_real<H>(context, a...);
+    realOMSetBlendState(context, gameBlend.Get(), factor, sampleMask);
+    realOMSetRenderTargets(context, 1, rtv.GetAddressOf(), dsv.Get());
+    g.replaying = was;
+    ++g.stats.uiMaskDraws;
+}
+
 // R3c: after the passes, a draw into an eye's final whose focus final was made this frame, with a vertex shader that has
 // a twin (the VR UI's panel): drawn with two views, the eye's remap and the focus viewport beside its own (cut to the
 // part the eye rendered when it is the whole target), its canvas with mips (mvr_ui_mips), the state put back. False:
@@ -233,8 +327,10 @@ bool double_outside(ID3D11DeviceContext* context, A... a) {
         realRSSetViewports(context, 2, two);
         if (g.instanced) {
             doubled_draw<H>(context, layout, twinLayout, a...);
+            ui_mask_redraw<H>(context, eye, layout, twinLayout, a...);
         } else {
             call_real<H>(context, a...);
+            ui_mask_redraw<H>(context, eye, layout, twinLayout, a...);
             if (g.twoViews(context, false) != 0)
                 stereo_off_failed("after an overlay's doubled draw");
         }

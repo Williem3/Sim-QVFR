@@ -339,14 +339,20 @@ void menu_open(int64_t now) {
                                      features.layerMultiView) &&
                                     ngx::built_in();
         menu.model.launch.dlssInGameChain = menu.model.launch.ownDlss && games::dlss_in_game_chain(features);
+        // Sim-QVFR's own frame generation (layer/framegen.h, LMU): its section, and the refresh to show the kick-in as fps.
+        menu.model.launch.ownFg = experiment.framegen && game && game->info() && std::strcmp(game->info()->id, "lmu") == 0;
+        menu.model.launch.refreshHz = framegen_refresh_hz();
         {  // why it waits (the SCS games: the game's TAA missing), in the player's language
             const wchar_t* waiting = menu.model.launch.ownDlss ? game->qvfr_dlss_waiting() : nullptr;
             menu.model.dlssWaiting = waiting ? lang::tr(waiting) : std::wstring();
         }
         menu.model.launch.sharpeningReady = menu.model.launch.ownDlss && experiment.textureSharpeningAtLaunch;
-        // AMD FSR in DLSS's place, an experiment (LMU's [experiment] lmu_fsr=1, games/lmu/adapter.cpp): the Upscaler row.
-        menu.model.launch.fsr = menu.model.launch.ownDlss && !live.ini.empty() &&
-                                GetPrivateProfileIntW(L"experiment", L"lmu_fsr", 0, live.ini.c_str()) != 0;
+        // AMD FSR in DLSS's place: the Upscaler row. The SCS games offer it to every player (their DLSS and FSR run in
+        // the game's TAA chain alike); LMU as an experiment ([experiment] lmu_fsr=1, games/lmu/adapter.cpp).
+        menu.model.launch.fsr = menu.model.launch.ownDlss &&
+                                (menu.model.launch.dlssInGameChain ||
+                                 (!live.ini.empty() &&
+                                  GetPrivateProfileIntW(L"experiment", L"lmu_fsr", 0, live.ini.c_str()) != 0));
         // No NVIDIA RTX card: AMD FSR runs those views (games/lmu/adapter.cpp), the page is FSR's.
         menu.model.launch.fsrPc = menu.model.launch.ownDlss && nvapi::two_views_gpu() == nullptr;
         // DLSS-NR on those views: with the player's nvngx_dlssnr.dll where [dlss_nr] folder says (Sim-QVFR has none).

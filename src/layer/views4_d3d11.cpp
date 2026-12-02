@@ -71,7 +71,7 @@ bool v4d3d11_resources(XrSession session, int64_t format) {
         device = sessionGraphics.d3d11;
         density = v4d3d11.outDensity;
         if (nativeW && nativeH)
-            views4_output_chain(density);
+            views4_output_chain(density, true);
     }
     if (!device || !nativeW || !nativeH) {
         log_line("views4 d3d11: no D3D11 device or native eye size; the headset shows views 0-1");
@@ -123,8 +123,11 @@ bool v4d3d11_resources(XrSession session, int64_t format) {
     XrSwapchainCreateInfo out{XR_TYPE_SWAPCHAIN_CREATE_INFO};
     out.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
     out.format = format;
-    out.sampleCount = out.faceCount = out.arraySize = out.mipCount = 1;
-    out.width = 2 * density.eyeW;
+    out.sampleCount = out.faceCount = out.mipCount = 1;
+    // Both eyes side by side, or (density.slices: two don't fit across the runtime's largest image, Varjo) each in a
+    // slice of its own at the whole width.
+    out.arraySize = density.slices ? 2 : 1;
+    out.width = density.slices ? density.eyeW : 2 * density.eyeW;
     out.height = density.eyeH;
     XrSwapchain chain = XR_NULL_HANDLE;
     XrResult r = next.CreateSwapchain(session, &out, &chain);
@@ -138,12 +141,13 @@ bool v4d3d11_resources(XrSession session, int64_t format) {
         if (chain)
             next.DestroySwapchain(chain);
         if (growing) {  // the chain it has stays, at its own size
-            logf("views4 d3d11: a larger output chain %ux%u failed (%d); the output stays %ux%u", out.width, out.height,
-                 r, 2 * v4d3d11.outW, v4d3d11.outH);
+            logf("views4 d3d11: a larger output chain %ux%u (%u slices) failed (%d); the output stays %ux%u per eye",
+                 out.width, out.height, out.arraySize, r, v4d3d11.outW, v4d3d11.outH);
             v4d3d11.growFailed = true;
             return true;
         }
-        logf("views4 d3d11: output swapchain %ux%u failed (%d); the headset shows views 0-1", out.width, out.height, r);
+        logf("views4 d3d11: output swapchain %ux%u (%u slices) failed (%d); the headset shows views 0-1", out.width,
+             out.height, out.arraySize, r);
         v4d3d11.compositor.shutdown();
         return false;
     }
@@ -154,6 +158,8 @@ bool v4d3d11_resources(XrSession session, int64_t format) {
         v4d3d11.outImages.clear();
     }
     v4d3d11.outChain = chain;
+    v4d3d11.outLast = UINT32_MAX;
+    v4d3d11.outFormat = out.format;
     for (const auto& image : images)
         v4d3d11.outImages.push_back(image.texture);
     d3d11_capture_images(chain, images.data(), count);  // d3d11_capture_frame saves the composed output too
@@ -165,10 +171,11 @@ bool v4d3d11_resources(XrSession session, int64_t format) {
     v4d3d11.outW = density.eyeW;
     v4d3d11.outH = density.eyeH;
     v4d3d11.failed = false;
-    logf("views4 d3d11: %soutput chain %p %ux%u (%u images, format %lld, ~%.0f MB at 4 bytes a pixel; %.0f%% of the %ux%u "
-         "native eye, up to %.0f%%), focus box %.0f%% x %.0f%%, feather %.0f%%",
-         growing ? "larger " : "", static_cast<void*>(chain), out.width, out.height, count,
-         static_cast<long long>(format), 4.0 * out.width * out.height * count / (1024.0 * 1024.0),
+    logf("views4 d3d11: %soutput chain %p %ux%u%s (%u images, format %lld, ~%.0f MB at 4 bytes a pixel; %.0f%% of the "
+         "%ux%u native eye, up to %.0f%%), focus box %.0f%% x %.0f%%, feather %.0f%%",
+         growing ? "larger " : "", static_cast<void*>(chain), out.width, out.height,
+         density.slices ? ", one slice per eye (two eyes don't fit across the runtime's largest image)" : "", count,
+         static_cast<long long>(format), 4.0 * out.width * out.height * out.arraySize * count / (1024.0 * 1024.0),
          density.chainScale * 100, nativeW, nativeH, density.cap * 100,
          experiment.box_x() * 100, experiment.box_y() * 100, experiment.feather * 100);
     return true;
@@ -250,6 +257,8 @@ bool v4d3d11_focus_resources(XrSession session, uint32_t w, uint32_t h) {
         return false;
     }
     v4d3d11.focusChain = chain;
+    v4d3d11.focusLast = UINT32_MAX;
+    v4d3d11.focusFormat = info.format;
     v4d3d11.focusImages.clear();
     for (const auto& image : images)
         v4d3d11.focusImages.push_back(image.texture);
@@ -666,6 +675,7 @@ bool v4d3d11_layered(XrSession session, const XrCompositionLayerProjection* proj
     }
     const bool ok = v4d3d11.compositor.draw_focus_layer(views, v4d3d11.focusImages[index], drawn, rects);
     next.ReleaseSwapchainImage(v4d3d11.focusChain, &release);
+    v4d3d11.focusLast = index;
     if (!ok)
         return false;
     for (uint32_t v = 0; v < 2; ++v) {
@@ -779,6 +789,7 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
     // four, the submitted eyes copied in, with each view's region.
     const bool separate = game->qvfr_separate_views();
     float atlasUv[4][4] = {};
+    ID3D11Texture2D* uiMask = nullptr;  // frame generation's (adapter.h qvfr_ui_mask), laid out as the atlas
     if (separate) {
         const auto right = v4d3d11.chains.find(proj->views[1].subImage.swapchain);
         if (right == v4d3d11.chains.end() || right->second.acquired >= right->second.images.size())
@@ -788,6 +799,7 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
             FramePartTimer part(FramePart::atlas);
             const XrRect2Di rects[2] = {proj->views[0].subImage.imageRect, proj->views[1].subImage.imageRect};
             views = game->qvfr_views_atlas_rects(eyeImages, rects, atlasUv);
+            uiMask = views ? game->qvfr_ui_mask() : nullptr;
         }
         if (!views) {
             if (stock_active() && ++stockIdleFrames >= kStockIdleFrames && (v4d3d11.outChain || v4d3d11.retiredChain))
@@ -925,9 +937,22 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
     {
         FramePartTimer part(FramePart::chain);
         next.ReleaseSwapchainImage(v4d3d11.outChain, &release);
+        v4d3d11.outLast = outIndex;
     }
     if (!ok)
         return fallback("compose failed");
+    for (int e = 0; e < 2; ++e) {  // frame generation's motion map (layer/framegen_warp.h)
+        std::memcpy(v4d3d11.fgOuterTan[e], eyes[e].outerTan, sizeof(v4d3d11.fgOuterTan[e]));
+        std::memcpy(v4d3d11.fgFocusTan[e], eyes[e].focusTan, sizeof(v4d3d11.fgFocusTan[e]));
+        std::memcpy(v4d3d11.fgRotation[e], eyes[e].rotation, sizeof(v4d3d11.fgRotation[e]));
+    }
+    v4d3d11.fgFeather = eyes[0].feather;
+    v4d3d11.fgUiMask = uiMask;
+    for (int e = 0; e < 2; ++e) {
+        std::memcpy(v4d3d11.fgOuterSource[e], eyes[e].outerSource, sizeof(v4d3d11.fgOuterSource[e]));
+        std::memcpy(v4d3d11.fgFocusSource[e], eyes[e].focusSource, sizeof(v4d3d11.fgFocusSource[e]));
+    }
+    v4d3d11.fgComposedFrame = endFrames;
     {
         FramePartTimer part(FramePart::helmet);
         views4_helmet_layer(helmet, helmetFrame, eyes, views);
@@ -946,10 +971,87 @@ bool v4d3d11_compose(XrSession session, const XrCompositionLayerProjection* proj
         // helmet's pieces in the scene the uncropped eye), which the runtime must display it with.
         copy[v].fov = submitFov[v];
         copy[v].next = nullptr;  // depth info would describe the game's views, not the output
+        // Side by side, eye v from v x the eye's width; in slices (Varjo), eye v in slice v from its left.
+        const bool slices = v4d3d11.outDensity.slices;
         copy[v].subImage.swapchain = v4d3d11.outChain;
-        copy[v].subImage.imageRect = {{static_cast<int32_t>(v * v4d3d11.outW), 0}, extent[v]};
-        copy[v].subImage.imageArrayIndex = 0;
+        copy[v].subImage.imageRect = {{slices ? 0 : static_cast<int32_t>(v * v4d3d11.outW), 0}, extent[v]};
+        copy[v].subImage.imageArrayIndex = slices ? v : 0;
     }
+    return true;
+}
+
+// Frame generation (layer/framegen.cpp): the image `chain` last showed (the layer's output or focus layer chain, or
+// one of the game's), with the format its chain was made with. False: not a chain known here.
+ID3D11Texture2D* v4d3d11_framegen_acquire(XrSwapchain chain) {
+    std::lock_guard guard(v4d3d11.mutex);
+    if (chain == XR_NULL_HANDLE || chain != v4d3d11.outChain || v4d3d11.outPending.acquired || v4d3d11.outImages.size() < 2)
+        return nullptr;
+    uint32_t index = 0;
+    if (acquire_wait(v4d3d11.outChain, v4d3d11.outPending, kImageWaitNs, kImageWaitTries, index,
+                     "framegen: output image wait") != XR_SUCCESS)
+        return nullptr;
+    if (index >= v4d3d11.outImages.size() || index == v4d3d11.outLast) {  // (never in a round robin; kept safe)
+        XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        next.ReleaseSwapchainImage(v4d3d11.outChain, &release);
+        return nullptr;
+    }
+    return v4d3d11.outImages[index];
+}
+
+int v4d3d11_out_index(ID3D11Texture2D* image) {
+    std::lock_guard guard(v4d3d11.mutex);
+    for (size_t i = 0; i < v4d3d11.outImages.size(); ++i)
+        if (v4d3d11.outImages[i] == image)
+            return static_cast<int>(i);
+    return -1;
+}
+
+void v4d3d11_framegen_release(XrSwapchain chain) {
+    std::lock_guard guard(v4d3d11.mutex);
+    if (chain != v4d3d11.outChain)
+        return;
+    XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    next.ReleaseSwapchainImage(v4d3d11.outChain, &release);
+}
+
+bool v4d3d11_composed_eyes(XrSwapchain chain, ComposedEyes& eyes) {
+    std::lock_guard guard(v4d3d11.mutex);
+    if (chain == XR_NULL_HANDLE || chain != v4d3d11.outChain || v4d3d11.fgComposedFrame != endFrames)
+        return false;
+    std::memcpy(eyes.outerTan, v4d3d11.fgOuterTan, sizeof(eyes.outerTan));
+    std::memcpy(eyes.focusTan, v4d3d11.fgFocusTan, sizeof(eyes.focusTan));
+    std::memcpy(eyes.rotation, v4d3d11.fgRotation, sizeof(eyes.rotation));
+    eyes.feather = v4d3d11.fgFeather;
+    eyes.focus = eyes.focusTan[0][1] > eyes.focusTan[0][0];
+    eyes.uiMask = v4d3d11.fgUiMask.Get();
+    std::memcpy(eyes.outerSource, v4d3d11.fgOuterSource, sizeof(eyes.outerSource));
+    std::memcpy(eyes.focusSource, v4d3d11.fgFocusSource, sizeof(eyes.focusSource));
+    return true;
+}
+
+bool v4d3d11_submitted_image(XrSwapchain chain, ID3D11Texture2D** image, int64_t* format) {
+    std::lock_guard guard(v4d3d11.mutex);
+    if (chain == XR_NULL_HANDLE)
+        return false;
+    if (chain == v4d3d11.outChain) {
+        if (v4d3d11.outLast >= v4d3d11.outImages.size())
+            return false;
+        *image = v4d3d11.outImages[v4d3d11.outLast];
+        *format = v4d3d11.outFormat;
+        return true;
+    }
+    if (chain == v4d3d11.focusChain) {
+        if (v4d3d11.focusLast >= v4d3d11.focusImages.size())
+            return false;
+        *image = v4d3d11.focusImages[v4d3d11.focusLast];
+        *format = v4d3d11.focusFormat;
+        return true;
+    }
+    const auto it = v4d3d11.chains.find(chain);
+    if (it == v4d3d11.chains.end() || it->second.acquired >= it->second.images.size())
+        return false;
+    *image = it->second.images[it->second.acquired];
+    *format = it->second.format;
     return true;
 }
 

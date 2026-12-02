@@ -4,13 +4,25 @@
 #include <cmath>
 #include <cstdlib>
 #include <cwchar>
+#include <iterator>
 
 #include <windows.h>
 
 #include "../ini.h"
 #include "../lang.h"
+#include "look_to_show.h"
 
 namespace simqvfr {
+
+namespace {
+
+// Look to show before each card had its own ([overlay] look_to_show, look_to_show_dim, one test build): the default for
+// both cards' keys, never written again.
+int look_to_show_before(const wchar_t* ini, bool dim) {
+    return ini_signed(ini, L"overlay", dim ? L"look_to_show_dim" : L"look_to_show", 0);
+}
+
+}  // namespace
 
 OsdPlacement read_osd_placement(const wchar_t* ini) {
     const auto read = [ini](const wchar_t* key, int fallback) { return ini_signed(ini, L"osd", key, fallback); };
@@ -20,6 +32,11 @@ OsdPlacement read_osd_placement(const wchar_t* ini) {
     p.pitch = std::clamp(read(L"pitch", p.pitch), -kOsdPitchMax, kOsdPitchMax);
     p.width = std::clamp(read(L"width", p.width), kOsdWidthMin, kOsdWidthMax);
     p.abTable = read(L"ab_table", 0) != 0;
+    wchar_t style[16] = {};
+    GetPrivateProfileStringW(L"osd", L"style", L"full", style, static_cast<DWORD>(std::size(style)), ini);
+    p.compact = _wcsicmp(style, L"compact") == 0;
+    p.lookToShow = read(L"look_to_show", look_to_show_before(ini, false)) != 0;
+    p.lookDim = std::clamp(read(L"look_to_show_dim", look_to_show_before(ini, true)), 0, kLookDimMax);
     return p;
 }
 
@@ -28,7 +45,8 @@ bool write_osd_placement(const wchar_t* ini, const OsdPlacement& p) {
         return ini_put(ini, L"osd", key, value);
     };
     return put(L"enabled", p.enabled ? 1 : 0) && put(L"yaw", p.yaw) && put(L"pitch", p.pitch) && put(L"width", p.width) &&
-           put(L"ab_table", p.abTable ? 1 : 0);
+           put(L"ab_table", p.abTable ? 1 : 0) && ini_put(ini, L"osd", L"style", p.compact ? L"compact" : L"full") &&
+           put(L"look_to_show", p.lookToShow ? 1 : 0) && put(L"look_to_show_dim", std::clamp(p.lookDim, 0, kLookDimMax));
 }
 
 ClockPlacement read_clock_placement(const wchar_t* ini) {
@@ -39,13 +57,16 @@ ClockPlacement read_clock_placement(const wchar_t* ini) {
     p.pitch = std::clamp(read(L"pitch", p.pitch), -kClockPitchMax, kClockPitchMax);
     p.width = std::clamp(read(L"width", p.width), kClockWidthMin, kClockWidthMax);
     p.hour24 = read(L"hour24", 0) != 0;
+    p.lookToShow = read(L"look_to_show", look_to_show_before(ini, false)) != 0;
+    p.lookDim = std::clamp(read(L"look_to_show_dim", look_to_show_before(ini, true)), 0, kLookDimMax);
     return p;
 }
 
 bool write_clock_placement(const wchar_t* ini, const ClockPlacement& p) {
     const auto put = [ini](const wchar_t* key, int value) { return ini_put(ini, L"clock", key, value); };
     return put(L"enabled", p.enabled ? 1 : 0) && put(L"yaw", p.yaw) && put(L"pitch", p.pitch) && put(L"width", p.width) &&
-           put(L"hour24", p.hour24 ? 1 : 0);
+           put(L"hour24", p.hour24 ? 1 : 0) && put(L"look_to_show", p.lookToShow ? 1 : 0) &&
+           put(L"look_to_show_dim", std::clamp(p.lookDim, 0, kLookDimMax));
 }
 
 namespace {
@@ -122,9 +143,9 @@ int osd_refreshes_between(int64_t previousNs, int64_t displayNs, int64_t periodN
     return static_cast<int>(std::max<long long>(1, std::llround(static_cast<double>(displayNs - previousNs) / periodNs)));
 }
 
-int osd_refreshes(const OsdFrame& f, double budgetMs) {
+int osd_refreshes(const OsdFrame& f, double budgetMs, int multiplier) {
     if (f.refreshes > 0)
-        return f.refreshes;
+        return std::max(1, (f.refreshes + std::max(1, multiplier) - 1) / std::max(1, multiplier));
     return budgetMs > 0 ? static_cast<int>(std::max<long>(1, std::lround(f.intervalMs / budgetMs))) : 1;
 }
 
@@ -169,6 +190,7 @@ OsdSummary osd_summary(const OsdInput& in) {
     // gives ACE the multiplied period already, so with the refresh known the period is not multiplied again;
     // without it, the period is taken as the refresh's.
     const int multiplier = in.fg == OsdFg::On ? std::max(1, in.fgMultiplier) : 1;
+    s.multiplier = multiplier;
     const double refreshMs = in.refreshMs > 0 ? in.refreshMs : in.periodMs;
     s.budgetMs = in.refreshMs > 0 ? std::max(in.periodMs, in.refreshMs * multiplier)
                  : in.periodMs > 0 ? in.periodMs * multiplier
@@ -178,7 +200,7 @@ OsdSummary osd_summary(const OsdInput& in) {
     if (s.budgetMs > 0 && n) {
         size_t missed = 0;
         for (const OsdFrame& f : in.frames)
-            missed += osd_refreshes(f, s.budgetMs) >= 2;
+            missed += osd_refreshes(f, s.budgetMs, multiplier) >= 2;
         s.missedPercent = 100.0 * static_cast<double>(missed) / static_cast<double>(n);
     }
     s.refreshHz = refreshMs > 0 ? 1000.0 / refreshMs : 0;
@@ -263,8 +285,14 @@ OsdSummary osd_summary(const OsdInput& in) {
 std::vector<OsdTile> osd_tiles(const OsdInput& in, const OsdSummary& s) {
     std::vector<OsdTile> tiles;
     {
-        OsdTile t{lang::tr(L"Frame rate"), s.shownFps > 0 ? format(L"%.0f", s.shownFps) : L"—", L"fps"};
-        if (in.fg == OsdFg::On && s.fps > 0)
+        const bool own = in.fg == OsdFg::On && in.fgOwn;
+        OsdTile t{lang::tr(L"Frame rate"), s.shownFps > 0 ? format(L"%.0f", s.shownFps) : L"—",
+                  own ? lang::tr(L"total fps") : L"fps"};
+        if (own && s.fps > 0)  // Sim-QVFR's frame generation: the frames shown, and how many of them are the game's
+            t.detail = lang::trf(L"{fps} real fps  ·  {hz} Hz",
+                                 {{L"fps", format(L"%.0f", in.fgRealFps > 0 ? in.fgRealFps : s.fps)},
+                                  {L"hz", format(L"%.0f", s.refreshHz)}});
+        else if (in.fg == OsdFg::On && s.fps > 0)
             t.detail = lang::trf(L"game {fps}  ·  {hz} Hz",
                                  {{L"fps", format(L"%.0f", s.fps)}, {L"hz", format(L"%.0f", s.refreshHz)}});
         else if (s.refreshHz > 0)
@@ -297,6 +325,22 @@ std::vector<OsdTile> osd_tiles(const OsdInput& in, const OsdSummary& s) {
         gpu.detail = lang::trf(L"{percent}% busy", {{L"percent", format(L"%.0f", in.gpuBusyPercent)}});
     tiles.push_back(gpu);
     return tiles;
+}
+
+std::vector<OsdTile> osd_compact_tiles(const std::vector<OsdTile>& tiles) {
+    // osd_tiles' order: frame rate, frame time, CPU, GPU.
+    std::vector<OsdTile> compact;
+    if (!tiles.empty()) {
+        OsdTile fps = tiles[0];
+        if (fps.tone == OsdTone::Neutral && tiles.size() > 1)  // the frame rate against its budget: the frame time's tone
+            fps.tone = tiles[1].tone;
+        compact.push_back(fps);
+    }
+    if (tiles.size() > 3)
+        compact.push_back(tiles[3]);
+    if (tiles.size() > 2)
+        compact.push_back(tiles[2]);
+    return compact;
 }
 
 std::vector<OsdRow> osd_rows(const OsdInput& in, const OsdSummary& s) {
@@ -395,7 +439,7 @@ std::vector<OsdRow> osd_rows(const OsdInput& in, const OsdSummary& s) {
         }
         rows.push_back(r);
     }
-    if (in.fg == OsdFg::Off && in.carLightGpuMs >= 0 && in.carLightCpuMs >= 0) {
+    if (in.fg == OsdFg::Off && !in.fgAutoFull && in.carLightGpuMs >= 0 && in.carLightCpuMs >= 0) {
         // Game Lighting Enhancement's cost in frame generation's cell (a game with it has none: LMU).
         OsdRow r{lang::tr(L"Game lighting GPU · CPU")};
         r.value = format(L"%.2f · %.2f ms", in.carLightGpuMs, in.carLightCpuMs);
@@ -403,8 +447,14 @@ std::vector<OsdRow> osd_rows(const OsdInput& in, const OsdSummary& s) {
     } else {
         OsdRow r{lang::tr(L"Frame generation")};
         r.pill = true;
-        if (in.fg == OsdFg::On) {
-            r.value = lang::tr(L"On") + format(L" · %.0fx", static_cast<double>(std::max(1, in.fgMultiplier)));
+        if (in.fgAutoFull) {  // Automatic, the game holding the refresh
+            r.value = std::wstring(lang::tr(L"Auto")) + L" · " + lang::tr(L"full rate");
+            if (in.fgAutoBelowFps > 0)  // when it would go to 2x
+                r.value += format(L" · 2x < %.0f", in.fgAutoBelowFps);
+            r.tone = OsdTone::Good;
+        } else if (in.fg == OsdFg::On) {
+            r.value = (in.fgAuto ? lang::tr(L"Auto") : lang::tr(L"On")) +
+                      format(L" · %.0fx", static_cast<double>(std::max(1, in.fgMultiplier)));
             if (in.fgOutputFps > 0)
                 r.value += format(L" · %.0f fps", in.fgOutputFps);
             r.tone = OsdTone::Good;

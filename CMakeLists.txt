@@ -315,11 +315,12 @@ set_source_files_properties(src/probe/d3d12_vtable_index.c src/engine/d3d11_vtab
 # quad_flow_test and others). An OBJECT library, not a static one: every object is linked in, including xr_layer.cpp's
 # exported xrNegotiateLoaderApiLayerInterface, which nothing in the DLL references.
 add_library(sim_qvfr_layer OBJECT src/xr_layer.cpp src/layer/globals.cpp src/layer/config.cpp
-  src/layer/gaze_actions.cpp src/layer/gaze.cpp src/layer/quad_state.cpp src/layer/reports.cpp src/layer/session.cpp
+  src/layer/gaze_actions.cpp src/layer/gaze.cpp src/layer/gaze_trace.cpp src/layer/quad_state.cpp src/layer/reports.cpp src/layer/session.cpp
   src/layer/helmet_layer.cpp src/layer/views4.cpp src/layer/views4_d3d11.cpp src/layer/captures.cpp src/layer/visibility_mask.cpp
   src/layer/views.cpp src/layer/live_ini.cpp
   src/layer/hotkey_watch.cpp src/layer/menu.cpp src/layer/overlay.cpp src/layer/optimizer.cpp src/layer/frame.cpp src/layer/native_quad.cpp
-  src/layer/eye_off.cpp src/layer/submit_trace.cpp)
+  src/layer/eye_off.cpp src/layer/submit_trace.cpp src/layer/framegen.cpp
+  src/layer/xr_clock.cpp src/layer/frame_latency.cpp)
 target_include_directories(sim_qvfr_layer PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(sim_qvfr_layer PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(sim_qvfr_layer PRIVATE /W4 /permissive- /utf-8)
@@ -852,6 +853,18 @@ sim_qvfr_test(turbo_test tests/turbo_test.cpp)
 target_include_directories(turbo_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(turbo_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(turbo_test PRIVATE sim_qvfr_layer)
+# Offline check of frame generation's pacing (layer/framegen.h) against a fake runtime on a virtual clock, and the
+# layer's xrWaitFrame with [experiment] framegen=1 outside LMU (tests/framegen_test.cpp).
+sim_qvfr_test(framegen_test tests/framegen_test.cpp)
+target_include_directories(framegen_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(framegen_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(framegen_test PRIVATE sim_qvfr_layer)
+# Offline check of frame generation's vectors with DLSS off (engine/dlss_views.h, "vectors only") on a WARP device: the
+# eyes' slots made once, the vectors not zero and the right way round (tests/framegen_vectors_test.cpp).
+sim_qvfr_test(framegen_vectors_test tests/framegen_vectors_test.cpp)
+target_include_directories(framegen_vectors_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(framegen_vectors_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(framegen_vectors_test PRIVATE sim_qvfr_core d3d11 d3dcompiler)
 
 # Offline check of the quad pipeline's frame flow on a WARP device against a fake runtime (tests/quad_flow_test.cpp).
 sim_qvfr_test(quad_flow_test tests/quad_flow_test.cpp)
@@ -1000,6 +1013,19 @@ target_compile_options(nr_math_test PRIVATE /W4 /permissive- /utf-8)
 sim_qvfr_test(focus_converge_test tests/focus_converge_test.cpp)
 target_include_directories(focus_converge_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(focus_converge_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+# Offline check of the gaze filter: a frozen tracker and a one-sample glitch (tests/gaze_filter_test.cpp).
+sim_qvfr_test(gaze_filter_test tests/gaze_filter_test.cpp)
+target_include_directories(gaze_filter_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(gaze_filter_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+# Offline check of the noise-adaptive gaze dead-zone (tests/gaze_steady_test.cpp).
+sim_qvfr_test(gaze_steady_test tests/gaze_steady_test.cpp)
+target_include_directories(gaze_steady_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(gaze_steady_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+
+# Offline check of look to show: the gaze against a card, the reveal's hysteresis, hold and fades (tests/look_to_show_test.cpp).
+sim_qvfr_test(look_to_show_test tests/look_to_show_test.cpp)
+target_include_directories(look_to_show_test PRIVATE src)
+target_compile_definitions(look_to_show_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 
 # Offline check of the in-headset settings menu and its panel image (tests/settings_menu_test.cpp).
 sim_qvfr_test(settings_menu_test tests/settings_menu_test.cpp)

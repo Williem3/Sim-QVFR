@@ -529,6 +529,15 @@ struct State {
         DXGI_FORMAT viewFormat = DXGI_FORMAT_UNKNOWN;
         unsigned long long frame = ~0ull;  // framesSinceInstall when its mips were last made
     } uiMips;
+    // mvr_ui_mask: the VR UI panel's coverage per eye, drawn again with its doubled draw into a target of ours the eye
+    // final's size (R8: 1 - the panel's alpha, so 1 where no UI), for frame generation (it holds the real pixel there).
+    struct UiMask {
+        bool on = false, failed = false, blendLogged = false;
+        ComPtr<ID3D11Texture2D> texture[2];
+        ComPtr<ID3D11RenderTargetView> rtv[2];
+        ComPtr<ID3D11BlendState> blend;  // 1 x (1 - alpha) over the mask: the panel's coverage, red only
+        unsigned long long frame[2] = {~0ull, ~0ull};  // framesSinceInstall when each was last drawn
+    } uiMask;
     std::string postTrace;         // this pass's draws after the copy (trace_post_draw)
     int tracesLogged = 0;
     uint32_t unknown[16][4] = {};  // pixel shaders seen drawing into the resolve's target instead of the composite

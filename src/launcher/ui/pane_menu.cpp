@@ -97,25 +97,39 @@ float placement_preview(float x, float y, float w, bool draw) {
         // The performance overlay, when it is on: four number tiles, the frame-time strip and its cells.
         Rect card{};
         if (app.s.osd.enabled) {
-            const float cw = app.s.osd.width * k, ch = osd_height_deg(app.s.osd.width) * k;
+            // [osd] style=compact: the slim row, at the full card's pixels per degree (layer/overlay.cpp osd_place).
+            const bool compact = app.s.osd.compact && !app.s.osd.abTable;
+            const float pw0 = static_cast<float>(compact ? kOsdCompactWidth : kOsdWidth),
+                        ph0 = static_cast<float>(compact ? kOsdCompactHeight : kOsdHeight);
+            const float cw = app.s.osd.width * k * pw0 / kOsdWidth,
+                        ch = compact ? cw * ph0 / pw0 : osd_height_deg(app.s.osd.width) * k;
             const float ccx = x + (kRefFovX / 2 + app.s.osd.yaw) * k, ccy = y + (kRefFovY / 2 - app.s.osd.pitch) * k;
             card = {ccx - cw / 2, ccy - ch / 2, cw, ch};
             const bool held = app.dragging == kOsdPanel, cardOver = !held && over(kOsdPanel, card);
-            const float r = std::max(2.0f, cw * 32 / kOsdWidth), cu = cw / kOsdWidth, cv = ch / kOsdHeight;
+            const float r = std::max(2.0f, cw * 32 / pw0), cu = cw / pw0, cv = ch / ph0;
             app.canvas.fill({card.x, card.y + 2, card.w, card.h}, {0, 0.35f}, r);
             app.canvas.fill(card, col(kOsdCard, 0.9f), r);
             const auto block = [&](float bx, float by, float bw, float bh, Color c) {
                 app.canvas.fill({card.x + bx * cu, card.y + by * cv, std::max(1.0f, bw * cu), std::max(1.0f, bh * cv)}, c, 1);
             };
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < 3 && compact; ++i) {  // three numbers, green, the clock at the end
+                const float tx = 28 + i * 200.0f;
+                block(tx, 14, 70, 14, col(kMenuDim, 0.8f));
+                block(tx, 48, 110, 50, col(kOsdGreen, 0.9f));
+            }
+            if (compact)
+                block(kOsdCompactWidth - 110, 52, 82, 22, col(kMenuDim, 0.8f));
+            for (int i = 0; i < 4 && !compact; ++i) {
                 const float tx = 36 + i * 238.0f + (i ? 24 : 0);
                 block(tx, 30, 90, 14, col(kMenuDim, 0.8f));
                 block(tx, 58, 110.0f + 20 * (i % 2), 40, col(kMenuLabel));
                 block(tx, 126, 120, 14, col(i == 3 ? kOsdYellow : kOsdGreen, 0.9f));
             }
-            block(36, 166, kOsdWidth - 72, 60, col(kOsdTrack));
-            block(44, 184, kOsdWidth - 88, 36, col(kOsdGreen, 0.75f));
-            for (int i = 0; i < 6; ++i) {
+            if (!compact) {
+                block(36, 166, kOsdWidth - 72, 60, col(kOsdTrack));
+                block(44, 184, kOsdWidth - 88, 36, col(kOsdGreen, 0.75f));
+            }
+            for (int i = 0; i < 6 && !compact; ++i) {
                 const float cx2 = 36 + (i % 3) * 317.0f, cy2 = 244 + (i / 3) * 76.0f;
                 block(cx2, cy2, 100, 12, col(kMenuDim, 0.8f));
                 block(cx2, cy2 + 30, 150, 22, i % 3 == 1 || i == 5 ? col(kOsdGreen, 0.55f) : col(kMenuLabel, 0.85f));

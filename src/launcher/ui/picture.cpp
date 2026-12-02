@@ -36,7 +36,12 @@ bool fsr_pc() {
     return nvapi::two_views_gpu() == nullptr;
 }
 
-const wchar_t* upscaler_name() { return fsr_pc() ? L"FSR" : L"DLSS"; }
+// The game's own DLSS runs inside its TAA chain (ATS, ETS2: games::dlss_in_game_chain): fewer options, a TAA note.
+bool dlss_in_chain() { return games::dlss_in_game_chain(games::launcher_game().features); }
+
+bool fsr_chosen() { return fsr_pc() || (dlss_in_chain() && app.s.dlss.upscaler == 1); }
+
+const wchar_t* upscaler_name() { return fsr_chosen() ? L"FSR" : L"DLSS"; }
 
 bool own_upscaler_available(std::wstring* why) {
     std::wstring reason;
@@ -57,9 +62,6 @@ bool own_dlss_available(std::wstring* why) {
         *why = reason;
     return reason.empty();
 }
-
-// The game's own DLSS runs inside its TAA chain (ATS, ETS2: games::dlss_in_game_chain): fewer options, a TAA note.
-bool dlss_in_chain() { return games::dlss_in_game_chain(games::launcher_game().features); }
 
 bool multi_view_game() {
     return game_has(&games::GameFeatures::multiView) || game_has(&games::GameFeatures::layerMultiView) ||
@@ -592,7 +594,19 @@ void dlss_rows(Body& b) {
     }
 }
 
-// Sim-QVFR's own DLSS (LMU): its switch, or why it can't be used; its options under the switch while it is on.
+void fsr_rows(Body& b);
+
+// ATS, ETS2 on an RTX PC: NVIDIA DLSS or AMD FSR ([dlss] upscaler, live), each with its own rows under the one switch.
+void chain_upscaler_rows(Body& b) {
+    b.segments(kDlssUpscaler, tr(L"Upscaler"), names_of(kUpscalers), dlss_choice_index(kUpscalers, app.s.dlss.upscaler));
+    if (app.s.dlss.upscaler == 1)
+        fsr_rows(b);
+    else
+        dlss_rows(b);
+}
+
+// Sim-QVFR's own DLSS (LMU; ATS and ETS2 with AMD FSR as the other choice): its switch, or why it can't be used; its
+// options under the switch while it is on.
 Card dlss_card() {
     Card c{Tab::Picture, L"DLSS", Applies::Live};
     c.body = [](Body& b) {
@@ -602,16 +616,24 @@ Card dlss_card() {
             return;
         }
         const bool on = app.s.dlss.on;
+        if (dlss_in_chain()) {  // the switch named for the upscaler chosen
+            const bool fsr = app.s.dlss.upscaler == 1;
+            const std::wstring label = fsr ? tr(L"Use FSR") : tr(L"Use DLSS");
+            b.toggle(kDlssOn, label, on,
+                     !on   ? std::wstring(tr(L"Off"))
+                     : fsr ? std::wstring(tr(L"Native AA on the periphery, native AA or an upscale on the focus."))
+                           : std::wstring(tr(L"DLAA on the periphery, DLAA or an upscale on the focus.")));
+            b.reveal(kDlssOn, on, label,
+                     {tr(L"Upscaler"), L"nvngx_dlss.dll", tr(L"Focus views"), tr(L"Focus preset"), tr(L"Periphery preset")},
+                     chain_upscaler_rows);
+            return;
+        }
         b.toggle(kDlssOn, tr(L"Use DLSS"), on,
                  on ? tr(L"DLAA on the periphery, DLAA or an upscale on the focus.") : tr(L"Off"));
-        if (dlss_in_chain())
-            b.reveal(kDlssOn, on, tr(L"Use DLSS"),
-                     {L"nvngx_dlss.dll", tr(L"Focus views"), tr(L"Focus preset"), tr(L"Periphery preset")}, dlss_rows);
-        else
-            b.reveal(kDlssOn, on, tr(L"Use DLSS"),
-                     {L"nvngx_dlss.dll", tr(L"Focus views"), tr(L"Focus preset"), tr(L"Periphery preset"),
-                      tr(L"Texture sharpening"), tr(L"Other cars’ motion"), L"nvngx_dlssnr.dll", tr(L"Use DLSS-NR")},
-                     dlss_rows);
+        b.reveal(kDlssOn, on, tr(L"Use DLSS"),
+                 {L"nvngx_dlss.dll", tr(L"Focus views"), tr(L"Focus preset"), tr(L"Periphery preset"),
+                  tr(L"Texture sharpening"), tr(L"Other cars’ motion"), L"nvngx_dlssnr.dll", tr(L"Use DLSS-NR")},
+                 dlss_rows);
     };
     c.reset = [](Settings& s) { s.dlss = DlssSettings{}; };  // its switch and options; the DLL back to the included one
     return c;
@@ -689,6 +711,8 @@ Card nr_card() {
 // Which FSR this PC gets, from AMD's own query (engine/fsr_probe.h), said in a sentence.
 std::wstring fsr_offer_text() {
     const fsr::Offer& o = app.fsrOffer;
+    if (!app.fsrProbing && !o.checked)  // an RTX PC asks only once FSR is chosen (ATS, ETS2's Upscaler)
+        start_fsr_probe();
     if (app.fsrProbing || !o.checked)
         return tr(L"Asking AMD’s FSR which version your graphics card gets…");
     if (!o.why.empty())
@@ -932,6 +956,8 @@ bool picture_core_card(const std::string& id, Card& out) {
     else if (id == "dlss_nr" && dlss && !fsr_pc() && own_dlss_available() && app.s.dlss.on &&
              !dlss_in_chain())  // DLSS-NR: not in the SCS games' chain
         out = nr_card();
+    else if (id == "sim_qvfr_frame_generation" && lmu_game_shown())  // Sim-QVFR's own (LMU's for now): after the upscaler's
+        out = own_fg_card();
     else if (id == "foveated_dlss" && game_has(&games::GameFeatures::foveatedDlss))
         out = cheeky_card();
     else if (id == "frame_generation" && game_has(&games::GameFeatures::foveatedDlss) &&

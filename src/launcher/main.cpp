@@ -167,11 +167,13 @@ std::wstring find_game_folder(const games::GameInfo& game) {
     const std::wstring steam = registry_text(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath");
     if (steam.empty())
         return {};
-    std::vector<std::wstring> libraries = {fs::path(steam).make_preferred().wstring()};
     std::string vdf;
-    if (read_file((fs::path(steam) / L"steamapps" / L"libraryfolders.vdf").wstring(), vdf))
-        for (const std::wstring& library : steam_libraries(vdf))
-            libraries.push_back(library);
+    const bool haveVdf = read_file((fs::path(steam) / L"steamapps" / L"libraryfolders.vdf").wstring(), vdf);
+    // Steam records where it installed each game. Checking only those libraries keeps the launcher off unavailable
+    // drives (an empty card reader can make an existence check block for seconds); a game Steam doesn't list is looked
+    // for in Steam's own library only, and game_dir_<id> in sim-qvfr.ini still names any other folder.
+    const std::vector<std::wstring> libraries =
+        game_search_libraries(steam, haveVdf ? &vdf : nullptr, game.steamAppId ? game.steamAppId : L"");
     for (const std::wstring& library : libraries) {
         const fs::path folder = fs::path(library) / L"steamapps" / L"common" / game.steamFolder;
         std::error_code ec;
@@ -663,8 +665,9 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
         say(L"  set " + name + L"=" + value);
 
     const bool gameRunning = process_running(info.exeName), steamRunning = process_running(L"steam.exe");
-    // The SCS games' own DLSS runs inside their TAA chain: with QVFR and DLSS on, the game's anti-aliasing set to TAA in
-    // its config.cfg before the start (scs_game_config.h: one line, a backup first; a dry run only says).
+    // The SCS games' own DLSS or AMD FSR runs inside their TAA chain: with QVFR and [dlss] on (either upscaler), the
+    // game's anti-aliasing set to TAA in its config.cfg before the start (scs_game_config.h: one line, a backup first; a
+    // dry run only says).
     const bool scsTaa = games::dlss_in_game_chain(info.features) && !baseline && !mode.empty() && mode != L"off" &&
                         simqvfr::read_dlss_settings(iniCopy.c_str()).on;
     if (scsTaa && (dryRun || gameRunning))
@@ -755,19 +758,19 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
     if (!launchProgram.empty()) {
         // The program it started is the game: followed from here on, as through the bootstrapper above (the program
         // may exit once the game runs, and the registrations must outlive it).
-        const PROCESS_INFORMATION game = started_by_bootstrapper(pi.hProcess, info.exeName, 90);
-        if (!game.dwProcessId) {
+        const PROCESS_INFORMATION started = started_by_bootstrapper(pi.hProcess, info.exeName, 90);
+        if (!started.dwProcessId) {
             followGame = false;
             say(L"  start:     " + std::wstring(info.exeName) + L" did not start within 90 s of " +
                 launchProgram.filename().wstring());
         } else {
-            say(L"  start:     " + std::wstring(info.exeName) + L" started (pid " + std::to_wstring(game.dwProcessId) + L")" +
-                (game.hProcess ? L"" : L"; its handle refused, so its exit won't be seen here"));
+            say(L"  start:     " + std::wstring(info.exeName) + L" started (pid " + std::to_wstring(started.dwProcessId) + L")" +
+                (started.hProcess ? L"" : L"; its handle refused, so its exit won't be seen here"));
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
             pi = {};
-            pi.hProcess = game.hProcess;
-            pi.dwProcessId = game.dwProcessId;
+            pi.hProcess = started.hProcess;
+            pi.dwProcessId = started.dwProcessId;
         }
     }
     if (registered && followGame && pi.hProcess) {

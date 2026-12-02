@@ -79,12 +79,16 @@ enum Ctl {
     // cars' motion, the lights' glow.
     kDlssOn, kDlssFolder, kDlssIncluded, kDlssFocusMode, kDlssFocusPreset, kDlssEyePreset, kDlssSharpening,
     kDlssCarVectors, kDlssCarMotion, kDlssGlow,
+    // The upscaler, DLSS or AMD FSR ([dlss] upscaler): a game that offers both on an RTX PC (ATS, ETS2).
+    kDlssUpscaler,
     // DLSS-NR on those views ([dlss_nr], DLSS pane): on, the player's nvngx_dlssnr.dll (Choose…), the model's settings,
     // where it runs relative to DLSS, the working sizes, the edge blend, the periphery and how much of it.
     kNrOn, kNrFolder, kNrIntensity, kNrStyle, kNrPreset, kNrLocalTone, kNrLocalStructure, kNrAutoMask, kNrOrder,
     kNrFocusScale, kNrEdgeBlend, kNrPeriphery, kNrPeripheryScale, kNrPeripheryCoverage, kNrLimit,
     // The performance overlay ([osd], Headset menu pane).
     kOsdOn, kOsdYaw, kOsdPitch, kOsdSize, kOsdPanel,
+    // Its style ([osd] style) and look to show ([osd] look_to_show, look_to_show_dim); the clock's own ([clock]).
+    kOsdCompact, kLookToShow, kLookDim, kClockLook, kClockLookDim,
     // The clock ([clock], Headset pane).
     kClockOn, kClockYaw, kClockPitch, kClockSize, kClockPanel, kClock24,
     // Sharpening ([quad] sharpen_percent, Resolution pane).
@@ -130,6 +134,9 @@ enum Ctl {
     kCpuIsolateMain,
     // The same card's Turbo mode ([cpu] turbo, layer/turbo.h).
     kTurbo,
+    // The Picture tab's Frame generation card (LMU; layer/framegen.h): on, Automatic or Fixed 2x, Automatic's kick-in and
+    // headroom ([experiment] framegen, framegen_automatic, framegen_auto_below_percent, framegen_auto_headroom_percent).
+    kOwnFg, kOwnFgAuto, kOwnFgBelow, kOwnFgHeadroom,
     // The About pane's update check (update_check.h): the start-up switch, Check now, Download, and the action bar's badge.
     kUpdateCheck, kUpdateNow, kUpdateDownload, kUpdateBadge, kUpdateInstall,
     // The About pane's language ([launcher] language; lang.h): a pop-up of Windows' language, English and lang\*.ini.
@@ -670,6 +677,9 @@ bool own_dlss_available(std::wstring* why = nullptr);
 // picture.cpp: this PC upscales with AMD FSR instead (no NVIDIA RTX card: AMD, Intel, older NVIDIA): the FSR card in
 // DLSS's place, the same [dlss] settings.
 bool fsr_pc();
+// picture.cpp: AMD FSR runs the game's views: fsr_pc(), or a game that offers FSR beside DLSS (ATS, ETS2:
+// games::dlss_in_game_chain) with [dlss] upscaler on FSR. FSR's names for the modes then.
+bool fsr_chosen();
 // picture.cpp: the game's own upscaler, DLSS or FSR, can be used with these settings (a game with it, QVFR).
 bool own_upscaler_available(std::wstring* why = nullptr);
 // "DLSS" or "FSR", as this PC gets it.

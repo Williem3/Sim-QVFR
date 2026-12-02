@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -28,6 +29,11 @@ bool haveTerms = false;
 std::uint64_t passes = 0;
 bool queuedThisPass = false;  // read before the glass: the pass's post leaves it
 int termsSaid = 0;
+// The read's aim (fixation_set_aim), from xrLocateViews' thread.
+std::mutex aimMutex;
+float aimTan[2] = {};
+bool aimValid = false;
+int aimSaid = 0;
 
 bool update_terms() {
     float projection[16];
@@ -82,15 +88,44 @@ void fixation_pass(ID3D11DepthStencilView* dsv, const simqvfr::FocusBox& box, un
     ComPtr<ID3D11Texture2D> depth;
     if (!resource || FAILED(resource.As(&depth)))
         return;
-    // The box centre: in the eye's image (fractions, y down) and as the eye's tangents.
-    const double fx = (box.rect[0] + box.rect[2]) / 2, fy = (box.rect[1] + box.rect[3]) / 2;
-    const double tx = (box.focusTan[0] + box.focusTan[1]) / 2.0, ty = (box.focusTan[2] + box.focusTan[3]) / 2.0;
+    // Where: along the gaze with no convergence (fixation_set_aim), in the eye's image (fractions, y down: the image spans
+    // eyeTan) and as the eye's tangents; else the box centre. The box centre moves with the distance found (the boxes
+    // converge there), so read there the distance chased itself at a depth edge (gazefix1: 0.67 <-> 2.2 m).
+    double fx = (box.rect[0] + box.rect[2]) / 2, fy = (box.rect[1] + box.rect[3]) / 2;
+    double tx = (box.focusTan[0] + box.focusTan[1]) / 2.0, ty = (box.focusTan[2] + box.focusTan[3]) / 2.0;
+    {
+        std::lock_guard guard(aimMutex);
+        const double w = box.eyeTan[1] - box.eyeTan[0], h = box.eyeTan[3] - box.eyeTan[2];
+        if (aimValid && w > 1e-4 && h > 1e-4) {
+            const double ax = std::clamp(static_cast<double>(aimTan[0]), static_cast<double>(box.eyeTan[0]),
+                                         static_cast<double>(box.eyeTan[1]));
+            const double ay = std::clamp(static_cast<double>(aimTan[1]), static_cast<double>(box.eyeTan[2]),
+                                         static_cast<double>(box.eyeTan[3]));
+            if (aimSaid < 2) {
+                ++aimSaid;
+                simqvfr::logf("lmu fixation: the depth read along the gaze with no convergence, at tangents %.3f, %.3f "
+                              "(image %.3f, %.3f); the converged box centre is at %.3f, %.3f (image %.3f, %.3f)",
+                              ax, ay, (ax - box.eyeTan[0]) / w, (box.eyeTan[3] - ay) / h, tx, ty, fx, fy);
+            }
+            tx = ax;
+            ty = ay;
+            fx = (ax - box.eyeTan[0]) / w;
+            fy = (box.eyeTan[3] - ay) / h;
+        }
+    }
     const int rect[4] = {0, 0, static_cast<int>(eyeW), static_cast<int>(eyeH)};
     const int px = std::clamp(static_cast<int>(fx * eyeW), 0, rect[2] - 1);
     const int py = std::clamp(static_cast<int>(fy * eyeH), 0, rect[3] - 1);
     const bool queued =
         tracker.request(depth.Get(), rect, px, py, std::max(2, rect[2] / 150), tx, ty, terms[0], terms[1]);
     queuedThisPass = queued && !passEnd;
+}
+
+void fixation_set_aim(const float (&tan)[2], bool valid) {
+    std::lock_guard guard(aimMutex);
+    aimTan[0] = tan[0];
+    aimTan[1] = tan[1];
+    aimValid = valid;
 }
 
 void fixation_frame_end() {

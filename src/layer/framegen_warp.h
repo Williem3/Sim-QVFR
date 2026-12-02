@@ -1,0 +1,681 @@
+// Frame generation 2x, phase 2 (layer/framegen.h): the generated frame is real frame N extrapolated half a game frame
+// on, from the game's own motion vectors, instead of a plain copy. This header is the warp's math on the CPU, the
+// reference the shader (kWarpShader, below) follows and tests/framegen_test.cpp checks:
+//
+// - The motion map, in the composed output's pixels, made from the OUTER (periphery) view's vectors through the
+//   compositor's own mapping: an output pixel's tangents in its eye's frame (the projection view's FOV it is submitted
+//   with), then where those tangents fall in the outer view (its tangents, EyeComposition::outerTan). The focus area
+//   takes the outer view's vectors under it too, so its edge is never motion. The outer view's vectors (the game's mod's:
+//   games/adapter.h framegen_view) are in its render pixels (x right, y down) towards the frame before, with the
+//   head's own motion taken out (the runtime's reprojection of the generated frame turns it with the head).
+// - Half a game frame on: a pixel at p in frame N stands at p + f(p) at N + 1/2, f = -fraction x v (fraction 0.5: the
+//   vectors are N-1 -> N, the generated frame sits between N and N+1), each axis scaled from the outer view's pixels to
+//   the output's, its length clamped to `motionLimit` (a share of the output view's width).
+// - A backward gather: for an output pixel q, the p with p + f(p) = q, by fixed-point iteration from p = q
+//   (p <- q - f(p)), kWarpIterations times; the colour of frame N at p. A pixel whose own push is under kWarpStill
+//   stays (the gather from it would stay at it).
+// - Artifact suppression (0-100, 0 off): where the gather didn't settle (|p + f(p) - q| above a tolerance), or where p's
+//   motion and q's disagree and p lies farther than q's surface (q's object moved off what was behind it: disoccluded),
+//   the unwarped pixel (frame N at q) instead. Stronger suppression, tighter thresholds.
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+
+#include "xr.h"
+
+namespace simqvfr::layer {
+
+// [experiment] framegen_mode: what the slot between shows.
+enum class FramegenMode {
+    Copy,         // frame N again (phase 1)
+    Extrapolate,  // frame N pushed half a game frame on along the game's vectors (the default)
+};
+
+// [experiment] framegen_* (live: read at launch for now).
+struct FramegenWarpSettings {
+    FramegenMode mode = FramegenMode::Extrapolate;
+    int motionLimitPercent = 10;  // the longest push, percent of the output view's width (1-50)
+    int suppression = 90;         // artifact suppression 0-100 (0 off)
+    int debug = 0;                // 0 off, 1 tint warped (green) and suppressed (red) pixels, 2 show the motion
+    // The head's motion to the generated slot drawn by the warp itself (its turn, and its move with depth) and the slot's
+    // predicted pose submitted (framegen_head=1); off by default: frame N's pose submitted, the runtime reprojects. On,
+    // fast head turns brought patches of wrong content (the band out of frame N's view stretched, the move with one depth
+    // across near/far edges): framegen15-16 runs, gone with it off (framegen16-headoff), the body shift on head turns not
+    // back either. Kept for a re-do (per-side depth edges, a better out-of-view fill, the cover's prediction capped).
+    bool head = false;
+    // The push's fraction from the game's own frame timing (its frame starts: what its simulation advanced), held to
+    // kWarpGameFractionMin-Max; false (framegen_fraction=display): from the display times the game submitted, 0.2-1
+    // (framegen8-12: after a hiccup two real frames a refresh apart read 1.0, the vectors two refreshes' motion: the
+    // push doubled for a frame, the framegen12 run's glitches).
+    bool gameFraction = true;
+    // Late-frame cover (FramegenPacer::cover): a refresh-late real frame's next slot generated from it too, pushed by
+    // its time past the frame over the game's step, held to kWarpCoverFractionMin-Max. framegen_cover=0: off.
+    bool cover = true;
+    // The glitch capture (framegen_capture=1, a diagnostic): each slot's generated eyes and frame N's at a sixteenth of
+    // their size, kept for as many slots as kSnapBudgetBytes holds (up to kSnapSlotsMax); written as PNGs around the slot
+    // that changed the image most when the frame capture hotkey is pressed. (framegen15's eighth plus the focus box's
+    // middle took 1.5 GB at 5192x4168 eyes: over the VRAM budget.)
+    bool capture = false;
+    // Automatic 2x (framegen_automatic=1): frame generation only while the game can't hold the full rate
+    // (FramegenAutomatic); Fixed 2x always on. Its two settings (live, in the headset menu) and a test cycle
+    // (framegen_auto_cycle_s: the states in turn).
+    bool automatic = false;
+    int autoBelowPercent = 95;    // 2x below this share of the refresh (framegen_auto_below_percent)
+    int autoHeadroomPercent = 25; // the full rate again with this headroom (framegen_auto_headroom_percent)
+    int autoCycleSeconds = 0;
+};
+
+inline constexpr float kWarpFraction = 0.5f;  // half a game frame: the generated frame between N and N+1
+
+inline constexpr float kWarpGameFractionMin = 0.35f, kWarpGameFractionMax = 0.65f;
+
+// The glitch capture (FramegenWarpSettings::capture): slots kept for eyes of outW x outH, each slot two images of both
+// eyes at a sixteenth of their size each way (4 bytes a texel): as many as kWarpSnapBudgetBytes holds, 8 to
+// kWarpSnapSlotsMax (4 s at 36 slots a second).
+inline constexpr uint64_t kWarpSnapBudgetBytes = 200ull << 20;
+inline constexpr unsigned kWarpSnapSlotsMax = 144;
+inline unsigned warp_snap_slots(unsigned outW, unsigned outH) {
+    const uint64_t sw = std::max(1u, (outW + 15) / 16), sh = std::max(1u, (outH + 15) / 16);
+    const uint64_t perSlot = 2 * (2 * sw * sh * 4);
+    return static_cast<unsigned>(std::clamp<uint64_t>(kWarpSnapBudgetBytes / perSlot, 8, kWarpSnapSlotsMax));
+}
+inline constexpr float kWarpCoverFractionMin = 0.5f, kWarpCoverFractionMax = 1.0f;
+
+// A late-frame cover's fraction: the slot's time past real frame N over the game's step, held to [0.5, 1]; 0.75 without
+// the game's step.
+inline float warp_fraction_cover(int64_t slotPastN, int64_t gameInterval) {
+    if (slotPastN <= 0 || gameInterval <= 0)
+        return 0.75f;
+    const double f = static_cast<double>(slotPastN) / static_cast<double>(gameInterval);
+    return static_cast<float>(std::clamp(f, static_cast<double>(kWarpCoverFractionMin),
+                                         static_cast<double>(kWarpCoverFractionMax)));
+}
+
+// The push's fraction from the game's own timing: the slot's time past real frame N (display times, ns) over the time
+// between the game's starts of frames N-1 and N (ns, its simulation's step), held to [0.35, 0.65]; 0.5 without both.
+inline float warp_fraction_game(int64_t slotPastN, int64_t gameInterval) {
+    if (slotPastN <= 0 || gameInterval <= 0)
+        return kWarpFraction;
+    const double f = static_cast<double>(slotPastN) / static_cast<double>(gameInterval);
+    return static_cast<float>(std::clamp(f, static_cast<double>(kWarpGameFractionMin),
+                                         static_cast<double>(kWarpGameFractionMax)));
+}
+
+// The push's fraction of the vectors for a generated frame at `slotTime`: its time past real frame N over the time the
+// vectors span (N-1 -> N, their display times). 0.5 at half rate; a third after a frame that took three periods (the
+// vectors then span three periods, the slot is one on). Clamped to [0.2, 1]; 0.5 without both frames.
+inline float warp_fraction(XrTime slotTime, XrTime realTime, XrTime previousRealTime) {
+    if (realTime <= previousRealTime || previousRealTime <= 0 || slotTime <= realTime)
+        return kWarpFraction;
+    const double f = static_cast<double>(slotTime - realTime) / static_cast<double>(realTime - previousRealTime);
+    return static_cast<float>(std::clamp(f, 0.2, 1.0));
+}
+inline constexpr int kWarpIterations = 3;
+inline constexpr float kWarpStill = 0.05f;  // a push this short: the pixel stays (the gather from q stays at q)
+
+struct Vec2 {
+    float x = 0, y = 0;
+};
+
+// The mapping from the outer view's vectors to the output's pixels (one eye).
+struct WarpGeometry {
+    float outTan[4] = {};    // the output view's tangents: left, right, up, down (its projection view's FOV)
+    float outerTan[4] = {};  // the outer view's: left, right, up, down (EyeComposition::outerTan)
+    float outW = 0, outH = 0;  // the output view's pixels
+    float vecW = 0, vecH = 0;  // the outer view's vectors' (its render size)
+};
+
+inline void fov_tangents_of(const XrFovf& fov, float (&t)[4]) {
+    t[0] = std::tan(fov.angleLeft);
+    t[1] = std::tan(fov.angleRight);
+    t[2] = std::tan(fov.angleUp);
+    t[3] = std::tan(fov.angleDown);
+}
+
+// Output pixel (x, y) (its centre at +0.5) -> the outer view's uv (0..1 across it; outside: no vectors there).
+inline Vec2 warp_outer_uv(const WarpGeometry& g, float x, float y) {
+    const float tx = g.outTan[0] + x / g.outW * (g.outTan[1] - g.outTan[0]);
+    const float ty = g.outTan[2] - y / g.outH * (g.outTan[2] - g.outTan[3]);
+    return {(tx - g.outerTan[0]) / (g.outerTan[1] - g.outerTan[0]), (g.outerTan[2] - ty) / (g.outerTan[2] - g.outerTan[3])};
+}
+
+// An outer view vector (its pixels) -> output pixels: the tangents per pixel of each.
+inline Vec2 warp_vector_scale(const WarpGeometry& g) {
+    return {((g.outerTan[1] - g.outerTan[0]) / g.vecW) * (g.outW / (g.outTan[1] - g.outTan[0])),
+            ((g.outerTan[2] - g.outerTan[3]) / g.vecH) * (g.outH / (g.outTan[2] - g.outTan[3]))};
+}
+
+// The push f for a vector v (output pixels, towards the frame before): -fraction v, at most `limitPx` long.
+inline Vec2 warp_push(Vec2 v, float limitPx) {
+    Vec2 f{-kWarpFraction * v.x, -kWarpFraction * v.y};
+    const float len = std::sqrt(f.x * f.x + f.y * f.y);
+    if (limitPx > 0 && len > limitPx) {
+        f.x *= limitPx / len;
+        f.y *= limitPx / len;
+    }
+    return f;
+}
+
+// The thresholds for a suppression strength (0-100; 0: none).
+struct WarpThresholds {
+    bool on = false;
+    float residualPx = 0;  // the gather unsettled by more: suppressed
+    float motionPx = 0;    // p's push and q's apart by more ...
+    float depthRatio = 0;  // ... with p this many times farther than q: disoccluded, suppressed
+};
+inline WarpThresholds warp_thresholds(int suppression) {
+    WarpThresholds t;
+    const float s = static_cast<float>(std::clamp(suppression, 0, 100)) / 100.0f;
+    t.on = s > 0;
+    t.residualPx = 6.0f + (0.75f - 6.0f) * s;
+    t.motionPx = 48.0f + (2.0f - 48.0f) * s;
+    t.depthRatio = 3.0f + (1.1f - 3.0f) * s;
+    return t;
+}
+
+// A reversed depth (1 near) -> distance: depth = terms[0] + terms[1] / distance.
+inline float warp_distance(float depth, const float (&terms)[2]) {
+    const float den = depth - terms[0];
+    return den > 1e-12f ? terms[1] / den : 1e30f;
+}
+
+struct WarpSample {
+    Vec2 from;            // where frame N is read (the output's pixels): the gather's pixel, or q where held
+    bool suppressed = false;  // blend at least a half (counted, and the debug's red)
+    bool moved = false;   // pushed by more than a tenth of a pixel
+    float residual = 0;
+    float blend = 0;      // the unwarped pixel's share (0: the gather's pixel, 1: frame N's own at q), soft
+};
+
+inline float warp_smoothstep(float e0, float e1, float x) {
+    const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3 - 2 * t);
+}
+
+// Soft suppression (the shader's): the unwarped pixel's share by how unsettled the gather is (a ramp around the
+// residual threshold) and by how disoccluded (motions apart around the motion threshold, times p farther than q
+// around the depth ratio). No hard cut where the shares cross: the edge of the held area blends.
+inline float warp_blend(float residual, float motionApart, float depthRatio, const WarpThresholds& t) {
+    if (!t.on)
+        return 0;
+    const float unsettled = warp_smoothstep(t.residualPx * 0.5f, t.residualPx * 1.5f, residual);
+    const float apart = warp_smoothstep(t.motionPx * 0.5f, t.motionPx * 1.5f, motionApart);
+    const float farther = warp_smoothstep(1.0f + (t.depthRatio - 1.0f) * 0.5f, 1.0f + (t.depthRatio - 1.0f) * 1.5f,
+                                          depthRatio);
+    return std::max(unsettled, apart * farther);
+}
+
+// The gather for output pixel q (its centre), `push(p)` the push at p (the output's pixels) and `distance(p)` the
+// surface's distance there.
+template <class Push, class Distance>
+WarpSample warp_gather(Vec2 q, const Push& push, const Distance& distance, const WarpThresholds& t) {
+    if (const Vec2 f0 = push(q); std::hypot(f0.x, f0.y) < kWarpStill) {  // still (the shader's early way out)
+        WarpSample still;
+        still.from = q;
+        return still;
+    }
+    Vec2 p = q;
+    for (int i = 0; i < kWarpIterations; ++i) {
+        const Vec2 f = push(p);
+        p = {q.x - f.x, q.y - f.y};
+    }
+    const Vec2 fp = push(p), fq = push(q);
+    WarpSample s;
+    s.from = p;
+    s.residual = std::hypot(p.x + fp.x - q.x, p.y + fp.y - q.y);
+    s.moved = std::hypot(fp.x, fp.y) > 0.1f;
+    if (t.on) {
+        const float apart = std::hypot(fp.x - fq.x, fp.y - fq.y);
+        const float ratio = apart > t.motionPx * 0.5f ? distance(p) / std::max(distance(q), 1e-6f) : 1.0f;
+        s.blend = warp_blend(s.residual, apart, ratio, t);
+        s.suppressed = s.blend >= 0.5f;
+        if (s.suppressed)
+            s.from = q;
+    }
+    return s;
+}
+
+// The focus view's place for an output pixel's tangents (tx, ty) in its eye's frame: the direction turned into the
+// focus camera's frame (rotation, row-major: EyeComposition::rotation), its tangents there over the focus view's
+// (left, right, up, down): uv 0..1 across it.
+inline Vec2 warp_focus_uv(const float (&rotation)[9], const float (&focusTan)[4], float tx, float ty) {
+    const float d[3] = {tx, ty, -1};
+    float f[3];
+    for (int r = 0; r < 3; ++r)
+        f[r] = rotation[r * 3] * d[0] + rotation[r * 3 + 1] * d[1] + rotation[r * 3 + 2] * d[2];
+    const float z = f[2] < -1e-6f ? -f[2] : 1e-6f;
+    const float fx = f[0] / z, fy = f[1] / z;
+    return {(fx - focusTan[0]) / (focusTan[1] - focusTan[0]), (focusTan[2] - fy) / (focusTan[2] - focusTan[3])};
+}
+
+// The focus view's share of the push there: 1 well inside its box, 0 outside, ramped over the feather (a share of the
+// box) inside its edge, as the compositor blends the focus view over the periphery.
+inline float warp_focus_weight(Vec2 uv, float feather) {
+    const float edge = std::min(std::min(uv.x, 1 - uv.x), std::min(uv.y, 1 - uv.y));
+    if (edge <= 0)
+        return 0;
+    return feather > 1e-4f ? std::clamp(edge / feather, 0.0f, 1.0f) : 1.0f;
+}
+
+// The colour check's start: a luma mismatch (|now - before| over the brighter, plus 0.02) from which frame N's pixel is
+// held, all of it from twice this. A car's shadow on lit asphalt is well over a half; the 20% periphery's shimmer on
+// detail mostly under a quarter.
+inline constexpr float kWarpColourMismatch = 0.25f;
+
+// A unit quaternion (x, y, z, w) as a rotation matrix (rows): the eye's frame -> the space its pose is in.
+inline void warp_quat_matrix(const float q[4], float m[9]) {
+    const float x = q[0], y = q[1], z = q[2], w = q[3];
+    m[0] = 1 - 2 * (y * y + z * z), m[1] = 2 * (x * y - z * w), m[2] = 2 * (x * z + y * w);
+    m[3] = 2 * (x * y + z * w), m[4] = 1 - 2 * (x * x + z * z), m[5] = 2 * (y * z - x * w);
+    m[6] = 2 * (x * z - y * w), m[7] = 2 * (y * z + x * w), m[8] = 1 - 2 * (x * x + y * y);
+}
+
+// The head's turn between two real frames: frame N's eye frame -> the frame before's (rows), from their eyes'
+// orientations in the same space: before^T x now.
+inline void warp_turn(const float before[4], const float now[4], float m[9]) {
+    float b[9], n[9];
+    warp_quat_matrix(before, b);
+    warp_quat_matrix(now, n);
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            m[r * 3 + c] = b[0 * 3 + r] * n[0 * 3 + c] + b[1 * 3 + r] * n[1 * 3 + c] + b[2 * 3 + r] * n[2 * 3 + c];
+}
+
+// The warp's passes, per eye into the layer's chain:
+// - push_ps, at the vectors' own size (one per view: the outer view's, and the focus view's): each texel's push in the
+//   output's pixels (the vectors scaled, against them, by this slot's fraction, clamped to the limit). No dilation: a
+//   nearer surface's push spread over its neighbours froze a strip of the world beside the cockpit's frame in the
+//   generated frames (framegen8: windscreen and door window edges pulsing at the game's rate).
+// - ps, over the eye's output. Where the view's four taps hold two surfaces (an edge: the farthest over the nearest by
+//   the suppression's depth ratio), each moves with its own push: the farther surface read where it came from, the
+//   nearer over it by its coverage where it came from (a still cockpit keeps its edge, the world beside it moves on in
+//   full; a moving car's leading edge covers the road, its trailing edge shows the road). The focus view's taps inside
+//   its box (over half its share), the outer view's elsewhere. Otherwise the push read bilinear from the outer view's
+//   map, and inside the focus box from the focus view's own (blended over the box's feather, as the compositor blends
+//   the views); the gather (kWarpIterations steps); frame N's composed eye read where it lands, blended softly with the
+//   unwarped pixel where the gather is unsettled or disoccluded (warp_blend). A pixel whose own push is under
+//   kWarpStill px is frame N's at once. The colour check: where frame N's content at the pixel, or where the gather
+//   came from, doesn't look as it did where its vector says it was in the real frame before (the head's turn put back;
+//   its luma at half size, kept by luma_ps), frame N's own pixel is held (soft): what depth's vectors can't move, a
+//   car's shadow over the road above all. Every 4th pixel each way counted: sampled, suppressed (blend over a half),
+//   moved, at an edge, held by the colour check.
+inline constexpr char kWarpShader[] = R"(
+cbuffer W : register(b0) {
+    float4 outTan;      // the output view's tangents: left, right, up, down
+    float4 outerTan;    // the outer view's
+    float4 size;        // output width, height; the outer push map's (the vectors' textures') width, height
+    float4 src;         // the eye's top-left in frame N's image; that image's width, height
+    float4 dst;         // the eye's top-left in the target; the push's limit (px); the fraction
+    float4 thr;         // suppression: residual px, motion px, depth ratio; on
+    float4 misc;        // push_ps: the vectors' scale x, y (to output pixels); ps: debug mode in z; w depth term 0
+    float4 misc2;       // depth term 1; the still threshold (px); push_ps: 1 depth reversed (1 near), else 0 near
+    float4 dsz;         // the generated eye's size in the target
+    float4 focusTan;    // the focus view's tangents in its own frame
+    float4 rot0, rot1, rot2;  // the eye's frame -> the focus view's (rows)
+    float4 focus;       // x: on; y: the feather (share of the box); z, w: the focus push map's width, height
+    float4 jit;         // the jitter the outer view (xy) and the focus view (zw) were drawn at, their texels (DLSS)
+    float4 hist;        // the colour check: x on; y, z the last real frame's luma's size; w the mismatch's start
+    float4 hrot0, hrot1, hrot2;  // frame N's eye -> the last real frame's (rows): the head's turn between them
+    float4 ui;          // the game's UI mask: x on; y: this slot a late-frame cover (debug 2 tints it)
+    float4 uiOuter;     // the outer view's region in it (u0, v0, du, dv)
+    float4 uiFocus;     // the focus view's
+    float4 hrel0, hrel1, hrel2;  // the generated slot's eye -> frame N's (rows): the head's turn to the slot
+    float4 head;        // xyz: the slot's eye position in frame N's eye frame (m); w: on
+    float4 snap;        // copy_ps: the part of the eye copied (u0, v0, du, dv of its uv)
+};
+Texture2D<float4> colorIn : register(t0);
+Texture2D<float2> pushIn : register(t1);    // ps: the outer push map; push_ps: the view's vectors
+Texture2D<float> depthIn : register(t2);    // the outer view's depth (push_ps: the view's)
+Texture2D<float2> focusPushIn : register(t3);
+Texture2D<float> focusDepthIn : register(t4);
+Texture2D<float> histIn : register(t5);     // the real frame before N: its composed eye's luma at half size
+Texture2D<float> uiIn : register(t6);       // the game's UI mask: 1 - its coverage, laid out as the views' atlas
+SamplerState linearClamp : register(s0);
+RWByteAddressBuffer counts : register(u1);
+float4 vs(uint id : SV_VertexID) : SV_Position {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+float distance_of(float d) {
+    float den = misc2.z > 0 ? d - misc.w : misc.w - d;
+    return abs(den) > 1e-12 ? abs(misc2.x / den) : 1e30;
+}
+float2 push_ps(float4 pos : SV_Position) : SV_Target0 {
+    float2 v = pushIn.Load(int3(int2(pos.xy), 0));
+    float2 f = -dst.w * v * misc.xy;
+    float len = length(f);
+    return dst.z > 0 && len > dst.z ? f * (dst.z / len) : f;
+}
+float2 tangents(float2 q) {
+    return float2(outTan.x + q.x / size.x * (outTan.y - outTan.x), outTan.z - q.y / size.y * (outTan.z - outTan.w));
+}
+float2 outer_uv(float2 t) {
+    return float2((t.x - outerTan.x) / (outerTan.y - outerTan.x), (outerTan.z - t.y) / (outerTan.z - outerTan.w));
+}
+bool inside(float2 uv) { return all(uv >= 0) && all(uv <= 1); }
+// The focus view's share at tangents t (0 outside its box, ramped over the feather inside its edge) and its uv there.
+float focus_weight(float2 t, out float2 fuv) {
+    fuv = float2(0, 0);
+    if (focus.x <= 0)
+        return 0;
+    float3 d = float3(t, -1);
+    float3 r = float3(dot(rot0.xyz, d), dot(rot1.xyz, d), dot(rot2.xyz, d));
+    float z = r.z < -1e-6 ? -r.z : 1e-6;
+    float2 ft = r.xy / z;
+    fuv = float2((ft.x - focusTan.x) / (focusTan.y - focusTan.x), (focusTan.z - ft.y) / (focusTan.z - focusTan.w));
+    float edge = min(min(fuv.x, 1 - fuv.x), min(fuv.y, 1 - fuv.y));
+    if (edge <= 0)
+        return 0;
+    return focus.y > 1e-4 ? saturate(edge / focus.y) : 1;
+}
+)"
+R"(// A push map read at texel position tp: bilinear within a surface; across a depth edge (its four texels 15% apart) the
+// nearest texel's alone, so no pixel takes a push between a car's and the road's (the gather then found a sliver of the
+// car's edge pushed out past it: the framegen11 run, the cars' quarter panels).
+float2 push_at(Texture2D<float2> pm, Texture2D<float> dm, float2 tp, float2 tsize) {
+    float2 uv = tp / tsize;
+    float4 g = dm.GatherRed(linearClamp, uv);
+    float4 dist = float4(distance_of(g.x), distance_of(g.y), distance_of(g.z), distance_of(g.w));
+    float lo = min(min(dist.x, dist.y), min(dist.z, dist.w)), hi = max(max(dist.x, dist.y), max(dist.z, dist.w));
+    if (lo < 1e29 && hi > lo * 1.15)
+        return pm.Load(int3(clamp(int2(floor(tp)), int2(0, 0), int2(tsize) - 1), 0));
+    return pm.SampleLevel(linearClamp, uv, 0);
+}
+float2 push(float2 q) {
+    float2 t = tangents(q);
+    float2 uv = outer_uv(t);
+    float2 f = inside(uv) ? push_at(pushIn, depthIn, uv * size.zw + jit.xy, size.zw) : float2(0, 0);
+    float2 fuv;
+    float w = focus_weight(t, fuv);
+    if (w > 0)  // the focus view's own push (its vectors at its own, finer resolution)
+        f = lerp(f, push_at(focusPushIn, focusDepthIn, fuv * focus.zw + jit.zw, focus.zw), w);
+    return f;
+}
+float distance_at(float2 q) {
+    float2 uv = outer_uv(tangents(q));
+    if (!inside(uv))
+        return 1e30;
+    int2 texel = clamp(int2(uv * size.zw + jit.xy), int2(0, 0), int2(size.zw) - 1);
+    return distance_of(depthIn.Load(int3(texel, 0)));
+}
+void count(float2 qd, bool suppressed, bool moved, bool edge) {
+    int2 iq = int2(qd);
+    if (((iq.x | iq.y) & 3) == 0) {
+        counts.InterlockedAdd(0, 1);
+        if (suppressed)
+            counts.InterlockedAdd(4, 1);
+        if (moved)
+            counts.InterlockedAdd(8, 1);
+        if (edge)
+            counts.InterlockedAdd(12, 1);
+    }
+}
+float4 read(float2 at) {
+    at = clamp(at, float2(0.5, 0.5), size.xy - 0.5);
+    return colorIn.SampleLevel(linearClamp, (src.xy + at) / src.zw, 0);
+}
+// A view's four bilinear taps about texel position tp: their pushes, distances and weights.
+struct Taps {
+    float2 f[4];
+    float d[4];
+    float w[4];
+};
+Taps taps_of(Texture2D<float2> pm, Texture2D<float> dm, float2 tp, float2 tsize) {
+    Taps t;
+    float2 b = tp - 0.5;
+    float2 fl = floor(b);
+    float2 fr = b - fl;
+    int2 last = int2(tsize) - 1;
+    [unroll] for (int k = 0; k < 4; ++k) {
+        int2 o = int2(k & 1, k >> 1);
+        int2 c = clamp(int2(fl) + o, int2(0, 0), last);
+        t.f[k] = pm.Load(int3(c, 0));
+        t.d[k] = distance_of(dm.Load(int3(c, 0)));
+        t.w[k] = (o.x ? fr.x : 1 - fr.x) * (o.y ? fr.y : 1 - fr.y);
+    }
+    return t;
+}
+// Output point q in view `view` (0 the outer, 1 the focus view): its texel position (the jitter added). False: outside.
+bool view_texel(int view, float2 q, out float2 tp) {
+    float2 t = tangents(q);
+    if (view == 0) {
+        float2 uv = outer_uv(t);
+        tp = uv * size.zw + jit.xy;
+        return inside(uv);
+    }
+    float2 fuv;
+    focus_weight(t, fuv);
+    tp = fuv * focus.zw + jit.zw;
+    return inside(fuv);
+}
+Taps view_taps(int view, float2 tp) {
+    if (view == 0)
+        return taps_of(pushIn, depthIn, tp, size.zw);
+    return taps_of(focusPushIn, focusDepthIn, tp, focus.zw);
+}
+// An edge at q in the view's taps: a nearer and a farther surface, each moved with its own push, the nearer over the
+// farther by its coverage where its push brings it from. False: one surface (the gather's).
+bool layered(int view, float2 q, out float4 c, out float2 fNear, out float2 fFar) {
+    c = float4(0, 0, 0, 0);
+    fNear = float2(0, 0);
+    fFar = float2(0, 0);
+    float2 tp;
+    if (thr.z <= 1 || !view_texel(view, q, tp))
+        return false;
+    Taps t = view_taps(view, tp);
+    float dmin = 1e30, dmax = 0;
+    [unroll] for (int k = 0; k < 4; ++k) {
+        dmin = min(dmin, t.d[k]);
+        dmax = max(dmax, t.d[k]);
+    }
+    if (dmin >= 1e29 || dmax < dmin * thr.z)
+        return false;
+    float split = sqrt(dmin * min(dmax, dmin * 1e4));
+    float wn = 0, wf = 0;
+    [unroll] for (int k = 0; k < 4; ++k) {
+        if (t.d[k] < split) {
+            fNear += t.f[k] * t.w[k];
+            wn += t.w[k];
+        } else {
+            fFar += t.f[k] * t.w[k];
+            wf += t.w[k];
+        }
+    }
+    if (wn < 1e-4 || wf < 1e-4)
+        return false;
+    fNear /= wn;
+    fFar /= wf;
+    float cover = 0;
+    float2 sp;
+    if (view_texel(view, q - fNear, sp)) {
+        Taps s = view_taps(view, sp);
+        [unroll] for (int k = 0; k < 4; ++k)
+            cover += s.d[k] < split ? s.w[k] : 0;
+    }
+    c = lerp(read(q - fFar), read(q - fNear), cover);
+    return true;
+}
+)"
+R"(float luma(float4 c) { return dot(c.rgb, float3(0.2126, 0.7152, 0.0722)); }
+// luma_ps, at half the eye's size: frame N's composed eye's luma (each texel its 2x2 pixels), kept as the next real
+// frame's frame before.
+float luma_ps(float4 pos : SV_Position) : SV_Target0 {
+    return luma(read(floor(pos.xy) * 2 + 1));
+}
+// The colour check: does frame N's content at x (its push f) look as it did where its vector says it was in the frame
+// before (the head's turn put back)? 0 it does, 1 it doesn't (a shadow that keeps pace with its car over a road whose
+// vectors move on, a reflection, a light changed: what depth's vectors can't move).
+float mismatch(float2 x, float2 f) {
+    if (hist.x <= 0 || length(f) < 1)
+        return 0;
+    float2 x0 = x - f / max(dst.w, 0.2);  // where it stood in frame N's eye the frame before
+    float3 d = float3(tangents(x0), -1);
+    float3 r = float3(dot(hrot0.xyz, d), dot(hrot1.xyz, d), dot(hrot2.xyz, d));
+    if (r.z > -1e-6)
+        return 0;
+    float2 t = r.xy / -r.z;
+    float2 uv = float2((t.x - outTan.x) / (outTan.y - outTan.x), (outTan.z - t.y) / (outTan.z - outTan.w));
+    if (!inside(uv))
+        return 0;
+    float before = histIn.SampleLevel(linearClamp, uv, 0);
+    float now = 0.25 * (luma(read(x + float2(-0.5, -0.5))) + luma(read(x + float2(0.5, -0.5))) +
+                        luma(read(x + float2(-0.5, 0.5))) + luma(read(x + float2(0.5, 0.5))));
+    float m = abs(now - before) / (max(now, before) + 0.02);
+    return smoothstep(hist.w, hist.w * 2, m);
+}
+)"
+R"(// The output's pixel of tangents t.
+float2 pixel_of(float2 t) {
+    return float2((t.x - outTan.x) / (outTan.y - outTan.x) * size.x, (outTan.z - t.y) / (outTan.z - outTan.w) * size.y);
+}
+// The head's motion to the slot: the generated eye's pixel q (its pose, the slot's predicted one) as frame N's eye saw
+// that point: turned into frame N's eye frame, then moved by the eye's move at its depth (frame N's, where the turn puts
+// it). The rest of the warp works in frame N's pixels from there.
+float2 headed(float2 q) {
+    if (head.w <= 0)
+        return q;
+    float3 d = float3(tangents(q), -1);
+    float3 r = float3(dot(hrel0.xyz, d), dot(hrel1.xyz, d), dot(hrel2.xyz, d));
+    if (r.z > -1e-6)
+        return q;
+    float2 t = r.xy / -r.z;
+    float z = distance_at(pixel_of(t));
+    if (z < 1e29) {
+        float3 x = float3(t, -1) * z + head.xyz;
+        if (x.z < -1e-6)
+            t = x.xy / -x.z;
+    }
+    return pixel_of(t);
+}
+// The game's UI at output point x (0 none, 1 all of it), from its mask: the outer view's, the focus view's in its box.
+float ui_at(float2 x) {
+    if (ui.x <= 0)
+        return 0;
+    float2 t = tangents(x);
+    float2 uv = outer_uv(t);
+    float u = inside(uv) ? 1 - uiIn.SampleLevel(linearClamp, uiOuter.xy + uv * uiOuter.zw, 0) : 0;
+    float2 fuv;
+    float fw = focus_weight(t, fuv);
+    if (fw > 0)
+        u = lerp(u, 1 - uiIn.SampleLevel(linearClamp, uiFocus.xy + fuv * uiFocus.zw, 0), fw);
+    return smoothstep(0.02, 0.25, u);
+}
+float4 ui_shown(float4 c, float u) {
+    if (misc.z == 1)
+        c.rgb = lerp(c.rgb, float3(1, 1, 0), 0.4 * u);
+    else if (misc.z == 2)
+        c.rgb = lerp(c.rgb, float3(1, 1, 0), 0.8 * u);
+    return c;
+}
+)"
+R"(float4 shade(float4 pos) {
+    float2 qd = pos.xy - dst.xy;              // the target's pixel (its centre)
+    float2 q = headed(qd * size.xy / dsz.xy);  // the same place in the output's pixels, in frame N's eye
+    // The game's UI (its own mask): the real frame's pixel, never moved with the world behind it.
+    float uq = ui_at(q);
+    if (uq > 0 && (((int(qd.x) | int(qd.y)) & 3) == 0) && uq >= 0.5)
+        counts.InterlockedAdd(20, 1);
+    if (uq >= 0.999) {
+        count(qd, false, false, false);
+        return ui_shown(read(q), uq);
+    }
+    {
+        float2 fuv;
+        int view = focus_weight(tangents(q), fuv) >= 0.5 ? 1 : 0;
+        float4 lc;
+        float2 fn, ff;
+        if (layered(view, q, lc, fn, ff)) {
+            if (misc.z == 1)
+                lc.rgb = lerp(lc.rgb, float3(1, 0, 1), 0.3);
+            else if (misc.z == 2)  // an edge: magenta, brighter where the two surfaces move apart more
+                lc.rgb = float3(0.6 + 0.4 * saturate(length(fn - ff) / 8), 0.1, 0.6 + 0.4 * saturate(length(fn - ff) / 8));
+            count(qd, false, length(fn) > 0.1 || length(ff) > 0.1, true);
+            if (uq > 0)
+                lc = ui_shown(lerp(lc, read(q), uq), uq);
+            return lc;
+        }
+    }
+    float2 fq = push(q);
+    if (length(fq) < misc2.y) {  // still: the gather from q stays at q
+        float4 still = read(q);
+        if (misc.z == 2) {
+            float2 fuv;
+            still.rgb = float3(0.5, 0.5, 0.3 * focus_weight(tangents(q), fuv));
+        }
+        count(qd, false, false, false);
+        return uq > 0 ? ui_shown(still, uq) : still;
+    }
+    float2 p = q - fq;
+    [unroll] for (int i = 1; i < 3; ++i)
+        p = q - push(p);
+    float2 fp = push(p);
+    float residual = length(p + fp - q);
+    bool moved = length(fp) > 0.1;
+    float blend = 0;
+    if (thr.w > 0) {
+        float unsettled = smoothstep(thr.x * 0.5, thr.x * 1.5, residual);
+        float apartPx = length(fp - fq);
+        float apart = smoothstep(thr.y * 0.5, thr.y * 1.5, apartPx);
+        float farther = 0;
+        if (apart > 0)
+            farther = smoothstep(1 + (thr.z - 1) * 0.5, 1 + (thr.z - 1) * 1.5, distance_at(p) / max(distance_at(q), 1e-6));
+        blend = max(unsettled, apart * farther);
+    }
+    // What doesn't move along its vector (the colour check), here or where the gather came from: frame N's own pixel.
+    float held = max(mismatch(q, fq), mismatch(p, fp));
+    // The game's UI here, or where the gather came from (its pixels not pulled over the world): the real pixel.
+    float uiHere = max(uq, ui_at(p));
+    blend = max(blend, max(held, uiHere));
+    float4 c = blend < 1 ? read(p) : read(q);
+    if (blend > 0 && blend < 1)
+        c = lerp(c, read(q), blend);
+    bool suppressed = blend >= 0.5;
+    if (held >= 0.5)
+        counts.InterlockedAdd(16, ((int(qd.x) | int(qd.y)) & 3) == 0 ? 1 : 0);
+    if (misc.z == 1) {
+        if (held >= 0.5)
+            c.rgb = lerp(c.rgb, float3(0, 1, 1), 0.4);
+        else if (suppressed)
+            c.rgb = lerp(c.rgb, float3(1, 0, 0), 0.4);
+        else if (moved)
+            c.rgb = lerp(c.rgb, float3(0, 1, 0), 0.25);
+    } else if (misc.z == 2) {  // the push (red across, green up/down); blue: held (blend), faint where the focus view's own
+        float2 fuv;
+        float fw = focus_weight(tangents(q), fuv);
+        c.rgb = float3(0.5 + fq.x / 16, 0.5 + fq.y / 16, max(blend, 0.3 * fw));
+        if (held > 0)  // the colour check held frame N's pixel: cyan
+            c.rgb = lerp(c.rgb, float3(0, 1, 1), held);
+    }
+    count(qd, suppressed, moved, false);
+    return uiHere > 0 ? ui_shown(c, uiHere) : c;
+}
+// A late-frame cover (ui.y): violet over everything in debug 2.
+float4 ps(float4 pos : SV_Position) : SV_Target0 {
+    float4 c = shade(pos);
+    // How much the slot changed frame N's image: counted pixels whose luma moved more than 0.2 from frame N's at the
+    // same place, in the periphery (24) and in the focus box (28).
+    float2 qd = pos.xy - dst.xy;
+    if (((int(qd.x) | int(qd.y)) & 3) == 0) {
+        float2 q0 = qd * size.xy / dsz.xy;
+        // The image's sums (a checksum of the counted pixels): what went out (32) and frame N where it stood (36).
+        float n = luma(read(q0));
+        counts.InterlockedAdd(32, uint(saturate(luma(c)) * 255));
+        counts.InterlockedAdd(36, uint(saturate(n) * 255));
+        if (abs(luma(c) - n) > 0.2) {
+            float2 fuv;
+            counts.InterlockedAdd(focus_weight(tangents(q0), fuv) >= 0.5 ? 28 : 24, 1);
+        }
+    }
+    if (misc.z == 2 && ui.y > 0)
+        c.rgb = lerp(c.rgb, float3(0.6, 0.2, 1.0), 0.35);
+    return c;
+}
+// The glitch capture: the part `snap` of the eye (size.xy at src's offset in its texture) into the viewport (dst, dsz).
+float4 copy_ps(float4 pos : SV_Position) : SV_Target0 {
+    float2 t = (pos.xy - dst.xy) / dsz.xy;
+    return float4(read((snap.xy + t * snap.zw) * size.xy).rgb, 1);
+}
+)";
+
+}  // namespace simqvfr::layer

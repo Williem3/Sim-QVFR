@@ -402,6 +402,52 @@ ID3D11Texture2D* PluginAdapter::qvfr_views_atlas_rects(ID3D11Texture2D* const (&
     return qvfr_views_atlas(eyes, uv);
 }
 
+// Sim-QVFR's frame generation (appended 2026-12-02): a table too short for these entries, or null ones, deliver
+// nothing (GameAdapter's defaults: frame generation off in that game, FramegenBlock::NoVectors).
+games::FramegenCaps PluginAdapter::framegen_caps() const {
+    games::FramegenCaps caps;
+    auto fn = entry(&SqvfrMod::framegen_caps, "framegen_caps");
+    if (!fn)
+        return caps;
+    SqvfrFramegenCaps c = {};
+    c.size = sizeof(c);
+    fn(mod_->self, &c);
+    caps.vectors = c.vectors != 0;
+    caps.depth = c.depth != 0;
+    caps.uiMask = c.uiMask != 0;
+    caps.focusVectors = c.focusVectors != 0;
+    return caps;
+}
+
+bool PluginAdapter::framegen_view(int view, games::FramegenView& out) {
+    out = {};
+    auto fn = entry(&SqvfrMod::framegen_view, "framegen_view");
+    if (!fn)
+        return false;
+    SqvfrFramegenView v = {};
+    v.size = sizeof(v);
+    if (fn(mod_->self, view, &v) == 0)
+        return false;
+    out.motion = static_cast<ID3D11ShaderResourceView*>(v.motion);
+    out.depth = static_cast<ID3D11ShaderResourceView*>(v.depth);
+    out.width = v.width;
+    out.height = v.height;
+    out.viewWidth = v.viewWidth;
+    out.viewHeight = v.viewHeight;
+    out.depthTerms[0] = v.depthTerms[0];
+    out.depthTerms[1] = v.depthTerms[1];
+    out.fresh = v.fresh != 0;
+    out.headRemoved = v.headRemoved != 0;
+    out.jitter[0] = v.jitter[0];
+    out.jitter[1] = v.jitter[1];
+    return true;
+}
+
+ID3D11Texture2D* PluginAdapter::qvfr_ui_mask() {
+    auto fn = entry(&SqvfrMod::qvfr_ui_mask, "qvfr_ui_mask");
+    return fn ? static_cast<ID3D11Texture2D*>(fn(mod_->self)) : nullptr;
+}
+
 void PluginAdapter::configure(const wchar_t* ini) {
     if (auto fn = ext(focusViews_, &SqvfrModExtFocusViews::configure, "focus_views.configure"))
         fn(focusViews_->self, ini);

@@ -13,6 +13,7 @@
 
 #include "../engine/code_patch.h"
 #include "../engine/context_hooks.h"
+#include "../engine/framegen_wanted.h"
 #include "../engine/nvapi_stereo.h"
 #include "../games/identity_adapter.h"
 #include "../games/qvfr_off.h"
@@ -95,6 +96,18 @@ bool bind(const SqvfrHost* h) {
 const SqvfrHost* bound_host() { return host; }
 
 }  // namespace sqvfr_shim
+
+// ---- engine/framegen_wanted.h: the core's answer for the launch ----
+
+namespace simqvfr {
+
+bool framegen_wanted(const wchar_t* ini) {
+    if (auto fn = entry(&SqvfrHost::framegen_wanted))
+        return fn() != 0;
+    return framegen_wanted_ini(ini);
+}
+
+}  // namespace simqvfr
 
 // ---- log.h ----
 
