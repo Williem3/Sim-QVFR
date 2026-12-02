@@ -24,6 +24,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include <cstdint>
 #include <vector>
 
 #include "games/adapter.h"
