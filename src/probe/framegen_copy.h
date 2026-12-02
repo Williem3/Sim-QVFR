@@ -85,4 +85,26 @@ inline const char* ace_framegen_mask_name(int mask) {
     return mask == (kAceMaskGlass | kAceMaskFlags) ? "both" : mask == kAceMaskFlags ? "flags" : "glass";
 }
 
+// ACE's default reading of its bias mask (games/adapter.h FramegenView::reactiveBits; framegen_reactive_bits in the ini
+// overrides it): any flag held (its dash screens, side cameras and mirror). The core's own default is the mask off.
+inline constexpr int kAceReactiveBits = 0xff;
+
+// framegen_glass_mode's text (as layer/framegen_warp.h warp_glass_mode_of reads it) asking for a glass hold: "hold",
+// "layers", or a number 1 or more. Missing, "0" or "warp": no.
+inline bool ace_glass_mode_on(const wchar_t* text) {
+    if (!text)
+        return false;
+    while (*text == L' ' || *text == L'	')
+        ++text;
+    if (_wcsnicmp(text, L"hold", 4) == 0 || _wcsnicmp(text, L"layer", 5) == 0)
+        return true;
+    wchar_t* end = nullptr;
+    const long v = std::wcstol(text, &end, 10);
+    return end != text && v > 0;
+}
+// The glass inputs' per-frame copies (focus_ngx set_framegen_glass: the eyes' after ACE's DLSS, the focus views' after
+// ours) only when something reads them: ace_framegen_mask hands them over (glass or both), or framegen_glass_mode asks
+// for the hold. Otherwise (the defaults: flags, glass mode 0) the two copies per view a frame are skipped.
+inline bool ace_glass_copies_needed(int mask, bool glassModeOn) { return (mask & kAceMaskGlass) != 0 || glassModeOn; }
+
 }  // namespace simqvfr::focus_ngx

@@ -92,6 +92,9 @@ public:
         // ace_framegen_mask: glass hands the glass inputs, flags (the default) the bias mask, both both.
         out.reactive12 = (mask & simqvfr::focus_ngx::kAceMaskFlags) ? c.reactive.texture : nullptr;
         out.reactiveState = static_cast<int>(simqvfr::focus_ngx::kFramegenState);
+        // Its default reading (framegen_reactive_bits in the ini overrides it): any of ACE's flags held (its dash
+        // screens, side cameras and mirror; the core's own default, for other mods, is the mask off).
+        out.reactiveBits = simqvfr::focus_ngx::kAceReactiveBits;
         // The glass inputs (FramegenGlass): the view's scene before and after its translucent layers; the core's warp
         // takes their difference as the glass mask (the windshield, rain on it, reflections in it).
         if (mask & simqvfr::focus_ngx::kAceMaskGlass) {
@@ -229,10 +232,15 @@ private:
             std::lock_guard guard(iniMutex);
             ini = framegenIni;
         }
-        wchar_t text[32] = {};
-        if (!ini.empty())
+        wchar_t text[32] = {}, glassMode[32] = {};
+        if (!ini.empty()) {
             GetPrivateProfileStringW(L"experiment", L"ace_framegen_mask", L"flags", text, 32, ini.c_str());
+            GetPrivateProfileStringW(L"experiment", L"framegen_glass_mode", L"", glassMode, 32, ini.c_str());
+        }
         const int mask = simqvfr::focus_ngx::ace_framegen_mask_of(text);
+        // The glass inputs' per-frame copies only while something reads them (the mask hands them, or the hold is on).
+        simqvfr::focus_ngx::set_framegen_glass(
+            simqvfr::focus_ngx::ace_glass_copies_needed(mask, simqvfr::focus_ngx::ace_glass_mode_on(glassMode)));
         if (mask != mask_ || !maskSaid_) {
             simqvfr::logf("%sace framegen: ace_framegen_mask=%s: %s", maskSaid_ ? "live: " : "experiment: ",
                           simqvfr::focus_ngx::ace_framegen_mask_name(mask),

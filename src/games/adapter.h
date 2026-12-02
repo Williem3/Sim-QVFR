@@ -119,6 +119,10 @@ struct FramegenView {
     ID3D11ShaderResourceView *glassOpaque = nullptr, *glassComposed = nullptr;
     ID3D12Resource *glassOpaque12 = nullptr, *glassComposed12 = nullptr;
     int glassState = 0;
+    // The mod's default for reading `reactive` as bit flags where the ini doesn't set framegen_reactive_bits: 1-255 its
+    // flags held fully (ACE: 0xff, any flag), -1 by its value over framegen_reactive_threshold, 0 none said (the core's
+    // default: the mask off).
+    int reactiveBits = 0;
 };
 
 class GameAdapter {

@@ -43,10 +43,11 @@
 // made), then split_wait() gives it the runtime's next wait. When split_slot's wait didn't end in a generated frame
 // (shouldRender false, a missed slot, xrBeginFrame failed) its state is the game's: handed to the game's next
 // xrWaitFrame (handoff), held to its wake-up there for a missed slot as on one thread. The slot's wait starts early, on
-// the layer's worker at the game's xrBeginFrame (split_began), joined on the ending thread; no late-frame cover; Fixed
-// 2x only (Automatic blocks: FramegenBlock::SplitAutomatic). The runtime still sees wait, begin, end in order: the
-// game's wait comes only after the slot's end, and the slot's wait only after the game's xrBeginFrame of the frame
-// before it. (The same design and names as the plain-eyes split threads of feature/framegen-plain-eyes, 6ae77eed.)
+// the layer's worker at the game's xrBeginFrame (split_began), joined on the ending thread; no late-frame cover. Fixed
+// 2x and Automatic 2x: Automatic's full rate disarms at the game's next xrWaitFrame (FramegenBlock::AutomaticIdle, the
+// same live disarm as framegen_sweep's SweepOff), a slot already owed made or its early wait's state handed on, and its
+// need is measured per thread (framegen_cpu_need). The runtime still sees wait, begin, end in order: the game's wait
+// comes only after the slot's end, and the slot's wait only after the game's xrBeginFrame of the frame before it. (The same design and names as the plain-eyes split threads of feature/framegen-plain-eyes, 6ae77eed.)
 #pragma once
 
 #include <algorithm>
@@ -73,7 +74,6 @@ enum class FramegenBlock {
     Chained,          // the game chains structures into xrWaitFrame
     OtherThread,      // the game waits on another thread than it ends frames on, not on a split-capable path
                       // (framegen_threads: ACE's D3D12 composition is)
-    SplitAutomatic,   // split threads with Automatic 2x asked for: Fixed 2x only there for now
     AutomaticIdle,    // Automatic 2x: the game holds the full rate, so no frame is generated (FramegenAutomatic)
     SweepOff,         // framegen_sweep's frame generation off step (a test): nothing generated, the game at its own rate
     Failed,           // the generated frames failed at the runtime: off for the session
@@ -83,8 +83,8 @@ enum class FramegenBlock {
 // - Same: one thread (LMU), or no frame ended yet: the pacer's wait() on the game's thread, as always.
 // - Split: a split-capable path on two threads (`splitCapable`: ACE's D3D12 composition, composedD3D12): the slot
 //   between on the ending thread (split_slot, split_wait).
-// Not split-capable (the D3D11 composition keeps its copy on the waiting thread) two threads block (OtherThread);
-// Automatic 2x on split threads blocks too (SplitAutomatic).
+// Not split-capable (the D3D11 composition keeps its copy on the waiting thread) two threads block (OtherThread).
+// Automatic 2x runs on either (it blocked split threads until ace-framegen-auto: its need read one thread's numbers).
 enum class FramegenThreads { Same, Split };
 
 struct FramegenThreadChoice {
@@ -92,14 +92,27 @@ struct FramegenThreadChoice {
     FramegenBlock block = FramegenBlock::None;
 };
 
-inline FramegenThreadChoice framegen_threads(uint32_t waitThread, uint32_t endThread, bool splitCapable, bool automatic) {
+inline FramegenThreadChoice framegen_threads(uint32_t waitThread, uint32_t endThread, bool splitCapable) {
     if (!endThread || endThread == waitThread)
         return {FramegenThreads::Same, FramegenBlock::None};
     if (!splitCapable)
         return {FramegenThreads::Same, FramegenBlock::OtherThread};
-    if (automatic)
-        return {FramegenThreads::Same, FramegenBlock::SplitAutomatic};
     return {FramegenThreads::Split, FramegenBlock::None};
+}
+
+// Automatic 2x's CPU need for one real frame (ns), by the threads the game runs its frames on:
+// - One thread (LMU): the frame's interval (xrEndFrame to xrEndFrame) less the time it was held in xrWaitFrame.
+// - Split threads (ACE: its simulation waits on one thread, its render thread begins and ends the frame): the larger of
+//   the two threads' own work. The waiting thread's: from its last xrWaitFrame's return to its next call (`waitWorkNs`,
+//   the layer's holds and the runtime's wait left out). The ending thread's: from its xrBeginFrame to its xrEndFrame
+//   (`renderWorkNs`; 0 not known: the frame begun on another thread). The one-thread rule there would count the
+//   other thread's work and the slot between made on the ending thread (the runtime's wait for the slot, ~5 ms a frame
+//   in ace-framegen6c) as the game's.
+inline int64_t framegen_cpu_need(bool split, int64_t intervalNs, int64_t waitHoldNs, int64_t waitWorkNs,
+                                 int64_t renderWorkNs) {
+    if (!split)
+        return std::max<int64_t>(0, intervalNs - waitHoldNs);
+    return std::max<int64_t>({0, waitWorkNs, renderWorkNs});
 }
 
 struct FramegenGuards {
@@ -116,7 +129,7 @@ struct FramegenGuards {
     bool vectorXr = false;
     bool chained = false;
     uint32_t waitThread = 0, endThread = 0;  // the game's waiting thread and ending thread (framegen_threads)
-    bool automatic = false;                  // Automatic 2x asked for (split threads: Fixed 2x only)
+    bool automatic = false;                  // Automatic 2x asked for (one thread or split)
     bool automaticIdle = false;  // Automatic 2x's decision (framegen.cpp framegen_automatic_idle)
     bool sweepOff = false;       // framegen_sweep's step with frame generation off (a test)
     bool failed = false;
@@ -141,7 +154,7 @@ inline FramegenBlock framegen_block(const FramegenGuards& g) {
         return FramegenBlock::VectorXr;
     if (g.chained)
         return FramegenBlock::Chained;
-    if (const FramegenThreadChoice t = framegen_threads(g.waitThread, g.endThread, g.composedD3D12, g.automatic);
+    if (const FramegenThreadChoice t = framegen_threads(g.waitThread, g.endThread, g.composedD3D12);
         t.block != FramegenBlock::None)
         return t.block;
     if (g.sweepOff)
@@ -169,9 +182,6 @@ inline const char* framegen_log_line(FramegenBlock b) {
     case FramegenBlock::OtherThread:
         return "framegen: off (the game waits for frames on another thread than it ends them; only ACE's D3D12 composition "
                "makes the slot between on the ending thread)";
-    case FramegenBlock::SplitAutomatic:
-        return "framegen: off (the game waits for frames on another thread than it ends them: Automatic 2x isn't supported "
-               "there yet, Fixed 2x is)";
     case FramegenBlock::AutomaticIdle: return "framegen: Automatic at the full rate (the game holds the refresh; nothing generated)";
     case FramegenBlock::SweepOff:
         return "framegen: off for the sweep's step (framegen_sweep: real frames only, the game at its own rate; nothing "
@@ -211,12 +221,14 @@ public:
         Mode to = Mode::TwoX;
         const char* why = "";
         double needP90Ms = 0, cpuP90Ms = 0, gpuP90Ms = 0, periodMs = 0, deliveredShare = 0;  // what it went on
+        double intervalP50Ms = 0;  // the game's xrEndFrame to xrEndFrame at the median, the last frames before it
     };
     double belowShare = 0.95;    // the player's kick-in: 2x below this share of the refresh (0.5-0.98)
     double headroomShare = 0.25; // the player's headroom: the full rate again with the need under 1 - this (0.1-0.5)
     int64_t cycleNs = 0;
 
     Mode mode() const { return mode_; }
+    double interval_p50_ms() const { return static_cast<double>(interval_p50()) / 1e6; }
     struct Time {
         double twoXSeconds = 0, fullSeconds = 0;
         int switches = 0;
@@ -244,6 +256,8 @@ public:
         }
         if (intervalNs > static_cast<int64_t>(kAutoStallPeriods * static_cast<double>(periodNs)))
             return s;
+        recent_[recentCount_ % kAutoFullWindow] = intervalNs;
+        ++recentCount_;
         if (mode_ == Mode::Full) {
             intervals_[intervalCount_ % kAutoFullWindow] = intervalNs;
             ++intervalCount_;
@@ -286,6 +300,7 @@ public:
 
 private:
     void switch_to(Mode to, int64_t nowNs, const char* why, Switch& s) {
+        s.intervalP50Ms = static_cast<double>(interval_p50()) / 1e6;
         mode_ = to;
         sinceNs_ = nowNs;
         needCount_ = intervalCount_ = 0;
@@ -294,8 +309,19 @@ private:
         s.to = to;
         s.why = why;
     }
+    // The median of the last kAutoFullWindow intervals counted (either mode), 0 with none.
+    int64_t interval_p50() const {
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(recentCount_, kAutoFullWindow));
+        if (!n)
+            return 0;
+        std::array<int64_t, kAutoFullWindow> v = recent_;
+        std::nth_element(v.begin(), v.begin() + n / 2, v.begin() + n);
+        return v[n / 2];
+    }
     Mode mode_ = Mode::TwoX;
     int64_t lastNs_ = 0, sinceNs_ = 0, backoffNs_ = 0;
+    std::array<int64_t, kAutoFullWindow> recent_{};
+    uint64_t recentCount_ = 0;
     std::array<int64_t, kAutoTwoXWindow> cpu_{}, gpu_{};
     uint64_t needCount_ = 0;
     std::array<int64_t, kAutoFullWindow> intervals_{};

@@ -470,6 +470,11 @@ typedef struct SqvfrFramegenView {
     void* glassOpaque;
     void* glassComposed;
     int32_t glassState;
+    /* Appended 2026-12-02 (the mod's reactive default; a core or mod built before passes a `size` without it, read as 0):
+     * how the core reads `reactive` as bit flags where the player's ini doesn't set framegen_reactive_bits: 1-255 a texel
+     * held fully where its byte has one of these bits, -1 by its value over framegen_reactive_threshold, 0 nothing said
+     * (the core's default: the mask off). */
+    int32_t reactiveBits;
 } SqvfrFramegenView;
 
 /* ---- core -> mod ---- */

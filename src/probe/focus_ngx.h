@@ -114,6 +114,9 @@ void set_release_observer(ReleaseObserver observer);
 // released 64 evaluations later, never while the GPU may still use them.
 inline constexpr D3D12_RESOURCE_STATES kFramegenState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 void set_framegen_copies(bool on);
+// The glass inputs' copies (FramegenGlass) with them: only while something reads them (framegen_copy.h
+// ace_glass_copies_needed); off (the default) skips them, each view's glass then none (`why` says so).
+void set_framegen_glass(bool on);
 // The game's opaque scene before its translucent layers (ACE's refraction source opaqueSceneBlur, mip 0), found by the
 // replay: copied with each eye's vectors as the glass mask's "before" (FramegenGlass). A reference is held; null drops it.
 void set_framegen_opaque(ID3D12Resource* opaque);

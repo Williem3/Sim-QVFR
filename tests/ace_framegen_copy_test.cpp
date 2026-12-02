@@ -17,6 +17,9 @@ using simqvfr::focus_ngx::ace_framegen_mask_of;
 using simqvfr::focus_ngx::ace_framegen_mask_name;
 using simqvfr::focus_ngx::kAceMaskFlags;
 using simqvfr::focus_ngx::kAceMaskGlass;
+using simqvfr::focus_ngx::ace_glass_copies_needed;
+using simqvfr::focus_ngx::ace_glass_mode_on;
+using simqvfr::focus_ngx::kAceReactiveBits;
 
 }  // namespace
 
@@ -66,5 +69,18 @@ int SIM_QVFR_TEST_MAIN() {
     check(std::string(ace_framegen_mask_name(3)) == "both" && std::string(ace_framegen_mask_name(kAceMaskFlags)) == "flags" &&
               std::string(ace_framegen_mask_name(kAceMaskGlass)) == "glass",
           "ace_framegen_mask: its names for the log");
+
+    // The glass inputs' per-frame copies only while something reads them.
+    check(!ace_glass_mode_on(nullptr) && !ace_glass_mode_on(L"") && !ace_glass_mode_on(L"0") && !ace_glass_mode_on(L"warp") &&
+              !ace_glass_mode_on(L"abc"),
+          "glass mode: missing, 0, warp or not a number: no hold");
+    check(ace_glass_mode_on(L"1") && ace_glass_mode_on(L" 2") && ace_glass_mode_on(L"hold") && ace_glass_mode_on(L"Layers"),
+          "glass mode: 1, 2, hold, layers: the hold asked for");
+    check(!ace_glass_copies_needed(kAceMaskFlags, false),
+          "glass copies: the defaults (mask flags, glass mode 0): skipped");
+    check(ace_glass_copies_needed(kAceMaskGlass, false) && ace_glass_copies_needed(kAceMaskGlass | kAceMaskFlags, false) &&
+              ace_glass_copies_needed(kAceMaskFlags, true),
+          "glass copies: made when the mask hands them or the glass mode holds the glass");
+    check(kAceReactiveBits == 0xff, "ACE's reactive default: any flag held (0xff)");
     return test_result();
 }

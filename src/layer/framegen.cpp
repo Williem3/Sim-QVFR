@@ -226,7 +226,21 @@ std::string reactive_mode_text(int bits, float threshold) {
                       "the threshold not used)", bits);
     return t;
 }
-std::string reactive_mode_text() { return reactive_mode_text(warpSettings.reactiveBits, warpSettings.reactiveThreshold); }
+// The game's mod's default reactive bits (FramegenView::reactiveBits, 0 none said), as its last view handed over had it.
+std::atomic<int> modReactiveBits{0};
+// The reactive bits the warp runs (framegen_warp.h warp_reactive_bits_effective): the ini's, else the mod's, else off.
+int reactive_bits() {
+    return warp_reactive_bits_effective(warpSettings.reactiveBits, modReactiveBits.load(std::memory_order_relaxed));
+}
+const char* reactive_bits_source() {
+    return warpSettings.reactiveBits != kWarpReactiveBitsUnset ? "the ini's framegen_reactive_bits"
+           : modReactiveBits.load(std::memory_order_relaxed) ? "the game's mod's default (framegen_reactive_bits not set)"
+                                                              : "the core's default, off (framegen_reactive_bits not set, "
+                                                                "the game's mod says none)";
+}
+std::string reactive_mode_text() {
+    return reactive_mode_text(reactive_bits(), warpSettings.reactiveThreshold) + "; from " + reactive_bits_source();
+}
 
 // framegen_glass_mode, for the log.
 const char* glass_mode_text(int mode) {
@@ -398,9 +412,16 @@ struct Framegen {
     // Automatic 2x: its decision, and what it's fed: when the game's xrWaitFrame last returned to it, its last xrEndFrame,
     // the runtime's refresh period.
     FramegenAutomatic automatic;
-    int64_t gameWaitReturnNs = 0, lastRealEndNs = 0, runtimePeriodNs = 0, autoLogNs = 0;
+    int64_t lastRealEndNs = 0, runtimePeriodNs = 0, autoLogNs = 0;
     int64_t dumpPressNs = 0;     // the frame capture hotkey's last dump (fg_qpc_ns), for the stall lines
-    int64_t gameWaitHoldNs = 0;  // how long the game's last xrWaitFrame held it (its CPU need: the interval less this)
+    // Set on the game's waiting thread (framegen_game_waited), read on its ending thread (split threads: another one):
+    // how long its last xrWaitFrame held it (one thread's CPU need: the interval less this); when that wait returned;
+    // the waiting thread's own work before it (from the wait before's return to its call; framegen_cpu_need).
+    std::atomic<int64_t> gameWaitHoldNs{0}, gameWaitReturnNs{0}, waitWorkNs{0};
+    // Automatic 2x's lines: the GPU's busy share last read (%, -1 none), the last frame's CPU parts (ms; split threads:
+    // the waiting thread's and the ending thread's work), the CPU need it was fed.
+    double autoGpuBusy = -1, autoWaitWorkMs = 0, autoRenderWorkMs = 0, autoCpuMs = 0;
+    bool autoSplitLogged = false;
     double realAfterWakeMs = 0;  // frame N's xrEndFrame back after its slot's wake-up (SlotRecord::realAfterWakeMs)
     // Late-frame covers since the stats line: how many, their fractions, and whether the next real frame then came in
     // the slot right after (on time again) or later.
@@ -659,6 +680,12 @@ void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptF
     s.motion = fv.motion;
     s.depth = fv.depth;
     s.reactive = fv.reactive;
+    if (fv.reactive) {  // the mod's default bits with its mask (said once it changes)
+        if (const int was = modReactiveBits.exchange(fv.reactiveBits, std::memory_order_relaxed); was != fv.reactiveBits)
+            logf("framegen: the game's mod's reactive mask default: %d (0x%02x; 0 none said, -1 the threshold); frame N's "
+                 "own pixel %s",
+                 fv.reactiveBits, fv.reactiveBits > 0 ? fv.reactiveBits : 0, reactive_mode_text().c_str());
+    }
     if (fv.glassOpaque && fv.glassComposed) {
         s.glassOpaque = fv.glassOpaque;
         s.glassComposed = fv.glassComposed;
@@ -1511,7 +1538,7 @@ void reactive_probe_read(ID3D11DeviceContext* context) {
         unsigned bytes = 0;
         float v = 0;
         bool known = true;
-        const int bits = warpSettings.reactiveBits;
+        const int bits = reactive_bits();
         for (unsigned y = 0; y < p.h && known; ++y) {
             const auto* row = static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch;
             for (unsigned x = 0; x < p.w; ++x) {
@@ -1899,7 +1926,7 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
         c.react[0] = s.reactive ? 1.0f : 0.0f;
         c.react[1] = focusReactive ? 1.0f : 0.0f;
         c.react[2] = warpSettings.reactiveThreshold;
-        c.react[3] = static_cast<float>(warpSettings.reactiveBits);  // -1 the threshold, 0 off, 1-255 its flags
+        c.react[3] = static_cast<float>(reactive_bits());  // -1 the threshold, 0 off, 1-255 its flags (ini, mod, core)
         c.react2[0] = warpSettings.debugReactive ? 1.0f : 0.0f;
         ++w.reactiveEyes;
         w.focusReactiveEyes += focusReactive ? 1 : 0;
@@ -2732,25 +2759,64 @@ void framegen_real_ended(XrResult result, XrTime displayTime, bool kept) {
     {  // Automatic 2x: this real frame's interval, work and GPU time
         const int64_t now = fg_qpc_ns();
         if (warpSettings.automatic && XR_SUCCEEDED(result) && fg.lastRealEndNs > 0) {
-            // The game's needs: CPU, its interval less the time it was held in xrWaitFrame (at 2x the pacing's holds);
-            // GPU, the GPU's busy share of the interval (every process: a full GPU is full whoever fills it) less frame
-            // generation's own slot (it goes away at the full rate). framegen18 took the GPU from the real frame's
-            // xrBeginFrame to its xrEndFrame and the CPU from the wait's return: 2-3 ms, far under the game's 11-22 ms.
+            // The game's needs: CPU by its threads (framegen.h framegen_cpu_need: one thread, its interval less the time
+            // it was held in xrWaitFrame, at 2x the pacing's holds; split threads, the larger of the waiting thread's work
+            // outside xrWaitFrame and the ending thread's xrBeginFrame to xrEndFrame); GPU, the GPU's busy share of the
+            // interval (every process: a full GPU is full whoever fills it) less frame generation's own slot (it goes
+            // away at the full rate). framegen18 took the GPU from the real frame's xrBeginFrame to its xrEndFrame and
+            // the CPU from the wait's return: 2-3 ms, far under the game's 11-22 ms.
             const int64_t interval = now - fg.lastRealEndNs;
-            const int64_t cpuNeed = std::max<int64_t>(0, interval - fg.gameWaitHoldNs);
+            const DWORD self = GetCurrentThreadId();
+            const DWORD waiter = fg.waitThread.load();
+            const bool split = waiter && waiter != self;  // the game waits on another thread than this ending one
+            // The ending thread's own frame: from its xrBeginFrame (on this thread, after the last real frame ended).
+            const int64_t renderWork = fg.beginThread.load() == self && fg.beginNs > fg.lastRealEndNs ? now - fg.beginNs : 0;
+            const int64_t waitWork = fg.waitWorkNs.load(std::memory_order_relaxed);
+            const int64_t cpuNeed = framegen_cpu_need(split, interval, fg.gameWaitHoldNs.load(std::memory_order_relaxed),
+                                                      waitWork, renderWork);
+            fg.autoWaitWorkMs = static_cast<double>(waitWork) / 1e6;
+            fg.autoRenderWorkMs = static_cast<double>(renderWork) / 1e6;
+            fg.autoCpuMs = static_cast<double>(cpuNeed) / 1e6;
+            if (split && !fg.autoSplitLogged) {
+                fg.autoSplitLogged = true;
+                logf("framegen automatic: split threads (waits on %lu, begins %s, ends on %lu): the game's CPU need the "
+                     "larger of the waiting thread's work outside xrWaitFrame (%.2f ms now) and the ending thread's "
+                     "xrBeginFrame to xrEndFrame (%.2f ms now%s); the frame interval from the ending thread's xrEndFrames; "
+                     "late-frame cover stays off on split threads; the game's wait held for its slot at most %lld ms",
+                     static_cast<unsigned long>(waiter),
+                     fg.beginThread.load() == self ? "there too" : "on another thread", static_cast<unsigned long>(self),
+                     fg.autoWaitWorkMs, fg.autoRenderWorkMs,
+                     renderWork ? "" : ": not known, the frame begun on another thread or before the last end",
+                     static_cast<long long>(kSplitHoldLimitMs));
+            }
             int64_t gpu = 0;
+            fg.autoGpuBusy = -1;
             if (const GpuLoad load = gpu_load_latest(); load.valid) {
                 const double slotMs = fg.armed && fg.gpu.lastMs > 0 ? fg.gpu.lastMs : 0.0;
                 gpu = std::max<int64_t>(0, static_cast<int64_t>(load.busy / 100.0 * static_cast<double>(interval) - slotMs * 1e6));
+                fg.autoGpuBusy = load.busy;
             }
             const FramegenAutomatic::Switch s = fg.automatic.frame(now, fg.runtimePeriodNs, interval, cpuNeed, gpu);
-            if (s.happened)
-                logf("framegen: Automatic: %s (%s; the game's need at the 90th percentile %.2f ms: CPU %.2f, GPU %.2f; the "
-                     "delivered rate %.0f%% of the refresh; a refresh %.2f ms; 2x below %d%% (%.0f fps), headroom %d%%)",
-                     s.to == FramegenAutomatic::Mode::Full ? "the full rate, nothing generated" : "2x", s.why, s.needP90Ms,
-                     s.cpuP90Ms, s.gpuP90Ms, 100.0 * s.deliveredShare, s.periodMs, warpSettings.autoBelowPercent,
+            if (s.happened) {
+                const bool toFull = s.to == FramegenAutomatic::Mode::Full;
+                char busy[32] = "not read";
+                if (fg.autoGpuBusy >= 0)
+                    std::snprintf(busy, sizeof(busy), "%.0f%%", fg.autoGpuBusy);
+                char delivered[64] = "";
+                if (!toFull)
+                    std::snprintf(delivered, sizeof(delivered), "; the delivered rate %.0f%% of the refresh",
+                                  100.0 * s.deliveredShare);
+                char parts[128] = " (one thread)";
+                if (split)
+                    std::snprintf(parts, sizeof(parts), " (split threads: waiting thread %.2f, ending thread %.2f%s)",
+                                  fg.autoWaitWorkMs, fg.autoRenderWorkMs, renderWork ? "" : " not known");
+                logf("framegen automatic: %s (why: %s; interval p50 %.2f ms, a refresh %.2f ms; need p90 %.2f ms: CPU %.2f, "
+                     "GPU %.2f; GPU busy %s%s; the last frame's CPU %.2f ms%s; 2x below %d%% (%.0f fps), headroom %d%%)",
+                     toFull ? "2x -> full rate" : "full rate -> 2x", s.why, s.intervalP50Ms, s.periodMs, s.needP90Ms,
+                     s.cpuP90Ms, s.gpuP90Ms, busy, delivered, fg.autoCpuMs, parts, warpSettings.autoBelowPercent,
                      s.periodMs > 0 ? warpSettings.autoBelowPercent * 10.0 / s.periodMs : 0.0,
                      warpSettings.autoHeadroomPercent);
+            }
         }
         // A stalled real frame: what each part took, read now (its line below, with the slot between made for it).
         if (XR_SUCCEEDED(result) && fg.lastRealEndNs > 0 && fg.runtimePeriodNs > 0 &&
@@ -2763,8 +2829,9 @@ void framegen_real_ended(XrResult result, XrTime displayTime, bool kept) {
                                    ? static_cast<double>(fg.beginNs - fg.previousBeginNs) / 1e6
                                    : -1;
             stall.byDisplayMs = displayTime > fg.realTime && fg.realTime > 0 ? static_cast<double>(displayTime - fg.realTime) / 1e6 : -1;
-            stall.waitMs = static_cast<double>(fg.gameWaitHoldNs) / 1e6;
-            stall.cpuMs = static_cast<double>(std::max<int64_t>(0, interval - fg.gameWaitHoldNs)) / 1e6;
+            const int64_t hold = fg.gameWaitHoldNs.load(std::memory_order_relaxed);
+            stall.waitMs = static_cast<double>(hold) / 1e6;
+            stall.cpuMs = static_cast<double>(std::max<int64_t>(0, interval - hold)) / 1e6;
             stall.frameGpuMs = fg.frameGpu.lastMs;
             stall.slotGpuMs = fg.gpu.lastMs;
             stall.before = fg.lastSlot;
@@ -2774,12 +2841,23 @@ void framegen_real_ended(XrResult result, XrTime displayTime, bool kept) {
         }
         if (XR_SUCCEEDED(result))
             fg.lastRealEndNs = now;
-        if (warpSettings.automatic && now - fg.autoLogNs >= 15'000'000'000) {  // its line every 15 s, in either state
+        // Its stats window, every 15 s in either state (the pacer's stats line runs only while armed): the time share in
+        // each mode, the switches, and what it reads now.
+        if (warpSettings.automatic && now - fg.autoLogNs >= 15'000'000'000) {
             if (fg.autoLogNs > 0) {
                 const FramegenAutomatic::Time at = fg.automatic.take_time();
-                logf("framegen: Automatic: %.1f s at 2x, %.1f s at the full rate, %d switches over the last %.0f s; now %s",
-                     at.twoXSeconds, at.fullSeconds, at.switches, static_cast<double>(now - fg.autoLogNs) / 1e9,
-                     fg.automatic.mode() == FramegenAutomatic::Mode::Full ? "the full rate" : "2x");
+                const double total = at.twoXSeconds + at.fullSeconds;
+                char busy[32] = "not read";
+                if (fg.autoGpuBusy >= 0)
+                    std::snprintf(busy, sizeof(busy), "%.0f%%", fg.autoGpuBusy);
+                logf("framegen automatic: window %.0f s: %.0f%% at 2x (%.1f s), %.0f%% at the full rate (%.1f s), %d "
+                     "switches; now %s; interval p50 %.2f ms (a refresh %.2f ms), the last frame's CPU %.2f ms (waiting "
+                     "thread %.2f, ending thread %.2f), GPU busy %s",
+                     static_cast<double>(now - fg.autoLogNs) / 1e9, total > 0 ? 100.0 * at.twoXSeconds / total : 0.0,
+                     at.twoXSeconds, total > 0 ? 100.0 * at.fullSeconds / total : 0.0, at.fullSeconds, at.switches,
+                     fg.automatic.mode() == FramegenAutomatic::Mode::Full ? "the full rate" : "2x",
+                     fg.automatic.interval_p50_ms(), static_cast<double>(fg.runtimePeriodNs) / 1e6, fg.autoCpuMs,
+                     fg.autoWaitWorkMs, fg.autoRenderWorkMs, busy);
             }
             fg.autoLogNs = now;
         }
@@ -2862,8 +2940,13 @@ void framegen_real_ended(XrResult result, XrTime displayTime, bool kept) {
 void framegen_game_waited(int64_t predictedDisplayPeriod, double waitMs) {
     if (!experiment.framegen)
         return;
-    fg.gameWaitReturnNs = fg_qpc_ns();
-    fg.gameWaitHoldNs = static_cast<int64_t>(waitMs * 1e6);
+    const int64_t now = fg_qpc_ns();
+    const int64_t hold = static_cast<int64_t>(waitMs * 1e6);
+    // The waiting thread's own work since its wait before returned (Automatic on split threads: framegen_cpu_need).
+    const int64_t before = fg.gameWaitReturnNs.exchange(now, std::memory_order_relaxed);
+    if (before > 0 && now - hold > before)
+        fg.waitWorkNs.store(now - hold - before, std::memory_order_relaxed);
+    fg.gameWaitHoldNs.store(hold, std::memory_order_relaxed);
     if (predictedDisplayPeriod > 0)
         fg.runtimePeriodNs = predictedDisplayPeriod;
 }
@@ -3081,9 +3164,9 @@ void framegen_live_reactive(float threshold, int bits, bool debugReactive) {
     std::lock_guard guard(fg.mutex);
     if (warpSettings.reactiveThreshold != threshold) {
         logf("live: frame generation's reactive threshold %.2f (was %.2f)%s", threshold, warpSettings.reactiveThreshold,
-             warpSettings.reactiveBits == kWarpReactiveThresholdMode ? ": frame N's own pixel kept where the game's reactive "
-                                                                       "mask is over it"
-                                                                     : " (not used: framegen_reactive_bits isn't threshold)");
+             reactive_bits() == kWarpReactiveThresholdMode ? ": frame N's own pixel kept where the game's reactive "
+                                                             "mask is over it"
+                                                           : " (not used: framegen_reactive_bits isn't threshold)");
         warpSettings.reactiveThreshold = threshold;
     }
     if (warpSettings.reactiveBits != bits) {
@@ -3324,14 +3407,16 @@ bool framegen_wait(XrSession session, const XrFrameWaitInfo* info, XrFrameState*
     g.endThread = fg.endThread.load();
     fg.waitThread = g.waitThread;
     g.automatic = warpSettings.automatic;
-    g.automaticIdle = framegen_automatic_idle();
     g.sweepOff = fg.sweep.off.load();
     const int64_t entryNs = fg_qpc_ns();  // (split threads: the game's hold for its slot counts from here)
     std::unique_lock guard(fg.mutex);
     fg.session = session;
+    // Automatic's decision under the mutex: on split threads the ending thread makes it (framegen_real_ended) while this
+    // thread waits.
+    g.automaticIdle = framegen_automatic_idle();
     g.failed = fg.pacer.gave_up();
     const FramegenBlock b = framegen_block(g);
-    const FramegenThreadChoice threads = framegen_threads(g.waitThread, g.endThread, g.composedD3D12, g.automatic);
+    const FramegenThreadChoice threads = framegen_threads(g.waitThread, g.endThread, g.composedD3D12);
     log_threads_once(g.endThread, g.endThread && g.endThread != g.waitThread);
     if (b != fg.shown && b == FramegenBlock::None && g.composedD3D12)
         log_line(framegen_d3d12_log_line());
@@ -3346,9 +3431,12 @@ bool framegen_wait(XrSession session, const XrFrameWaitInfo* info, XrFrameState*
         logf("framegen: split threads: the game waits for frames on thread %lu and ends them on thread %lu: the slot "
              "between is made on the ending thread right after the game's xrEndFrame (the runtime's xrWaitFrame, "
              "xrBeginFrame, the warp, xrEndFrame), the game's next xrWaitFrame held until it is submitted (at most %lld "
-             "ms; the slot's wait started early on the layer's worker at the game's xrBeginFrame); Fixed 2x",
+             "ms; the slot's wait started early on the layer's worker at the game's xrBeginFrame); %s",
              static_cast<unsigned long>(g.waitThread), static_cast<unsigned long>(g.endThread),
-             static_cast<long long>(kSplitHoldLimitMs));
+             static_cast<long long>(kSplitHoldLimitMs),
+             g.automatic ? "Automatic 2x (its need per thread: the waiting thread's work outside xrWaitFrame, the ending "
+                           "thread's xrBeginFrame to xrEndFrame; the full rate disarms live, as the sweep's off step)"
+                         : "Fixed 2x");
         if (fg.pacer.cover && !fg.splitCoverLogged) {
             fg.splitCoverLogged = true;
             log_line("framegen: split threads: late-frame cover (framegen_cover=1) isn't on split threads yet: a "

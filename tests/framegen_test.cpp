@@ -264,32 +264,33 @@ int SIM_QVFR_TEST_MAIN() {
     }
     {  // The threads (framegen_threads): one thread as always; ACE's D3D12 composition on two threads split; else blocked.
         using T = FramegenThreads;
-        check(framegen_threads(100, 0, true, false).threads == T::Same &&
-                  framegen_threads(100, 0, true, false).block == FramegenBlock::None,
+        check(framegen_threads(100, 0, true).threads == T::Same && framegen_threads(100, 0, true).block == FramegenBlock::None,
               "threads: no frame ended yet: the same thread assumed");
-        check(framegen_threads(100, 100, false, true).threads == T::Same &&
-                  framegen_threads(100, 100, false, true).block == FramegenBlock::None,
-              "threads: LMU (the D3D11 composition, one thread, Automatic too): the same thread, unchanged");
-        check(framegen_threads(54904, 54508, true, false).threads == T::Split &&
-                  framegen_threads(54904, 54508, true, false).block == FramegenBlock::None,
+        check(framegen_threads(100, 100, false).threads == T::Same &&
+                  framegen_threads(100, 100, false).block == FramegenBlock::None,
+              "threads: LMU (the D3D11 composition, one thread): the same thread, unchanged");
+        check(framegen_threads(54904, 54508, true).threads == T::Split &&
+                  framegen_threads(54904, 54508, true).block == FramegenBlock::None,
               "threads: ACE (its D3D12 composition, waits on 54904, ends on 54508): split threads");
-        check(framegen_threads(54904, 54508, false, false).block == FramegenBlock::OtherThread,
+        check(framegen_threads(54904, 54508, false).block == FramegenBlock::OtherThread,
               "threads: the D3D11 composition on two threads: still blocked (its copy is on the waiting thread)");
-        check(framegen_threads(54904, 54508, true, true).block == FramegenBlock::SplitAutomatic,
-              "threads: split threads with Automatic: blocked (Fixed 2x only there)");
-        check(std::string(framegen_log_line(FramegenBlock::SplitAutomatic)).find("Automatic 2x isn't supported") !=
-                      std::string::npos &&
-                  std::string(framegen_log_line(FramegenBlock::OtherThread)).find("ending thread") != std::string::npos,
-              "threads: the two off lines say why");
-        // Through the guards: ACE's facts (its D3D12 composition, vectors, two threads) armed; Automatic blocks; the
-        // D3D11 composition on two threads stays OtherThread; one thread armed as before.
+        check(std::string(framegen_log_line(FramegenBlock::OtherThread)).find("ending thread") != std::string::npos,
+              "threads: the off line says why");
+        // Through the guards: ACE's facts (its D3D12 composition, vectors, two threads) armed, Fixed 2x and Automatic
+        // alike; Automatic's full rate idles there as on one thread; the D3D11 composition on two threads stays
+        // OtherThread; one thread armed as before.
         FramegenGuards g;
         g.wanted = g.cpuSettings = g.vectors = g.composedD3D12 = true;
         g.waitThread = 54904, g.endThread = 54508;
         check(framegen_block(g) == FramegenBlock::None, "guards: ACE on split threads armed (Fixed 2x)");
         g.automatic = true;
-        check(framegen_block(g) == FramegenBlock::SplitAutomatic, "guards: split threads with Automatic: blocked");
-        g.automatic = false;
+        check(framegen_block(g) == FramegenBlock::None, "guards: ACE on split threads armed with Automatic at 2x");
+        g.automaticIdle = true;
+        check(framegen_block(g) == FramegenBlock::AutomaticIdle,
+              "guards: ACE on split threads, Automatic at the full rate: idle (the live disarm, as the sweep's off step)");
+        g.sweepOff = true;
+        check(framegen_block(g) == FramegenBlock::SweepOff, "guards: the sweep's off step still first");
+        g.sweepOff = g.automaticIdle = g.automatic = false;
         g.chained = true;
         check(framegen_block(g) == FramegenBlock::Chained, "guards: the guards before the threads' still first");
         g.chained = false;
@@ -768,6 +769,130 @@ int SIM_QVFR_TEST_MAIN() {
         check(compiles(simqvfr::kFramegenVectorsShader, sizeof(simqvfr::kFramegenVectorsShader) - 1, "ps", "ps_5_0"),
               "frame generation's vectors' shader compiles");
     }
+    {  // Automatic's CPU need by the game's threads (framegen_cpu_need).
+        check(framegen_cpu_need(false, 22'000'000, 15'000'000, 4'000'000, 9'000'000) == 7'000'000 &&
+                  framegen_cpu_need(false, 10'000'000, 15'000'000, 0, 0) == 0,
+              "need: one thread: the interval less the wait's hold (never negative)");
+        check(framegen_cpu_need(true, 27'800'000, 1'000'000, 4'000'000, 9'000'000) == 9'000'000 &&
+                  framegen_cpu_need(true, 27'800'000, 1'000'000, 12'000'000, 9'000'000) == 12'000'000,
+              "need: split threads: the larger thread's own work, not the interval (the slot between and the other "
+              "thread's work left out)");
+        check(framegen_cpu_need(true, 27'800'000, 0, 5'000'000, 0) == 5'000'000 &&
+                  framegen_cpu_need(true, 27'800'000, 0, 0, 0) == 0,
+              "need: split threads, the ending thread's begin not seen: the waiting thread's alone");
+    }
+    {  // Automatic on split threads (ACE): the decision drives the live arm and disarm at the game's next wait, as
+       // framegen_wait does (armed at 2x; at the full rate the runtime's own wait unless a slot is still owed, handed
+       // over or pending), the slot between made on the ending thread right after the game's xrEndFrame (split_slot,
+       // fg.armed as the frame's wait found it). The game's sim work before its begin, its render work from begin to end;
+       // the need fed per thread (framegen_cpu_need). 90 Hz.
+        struct AutoSplit {
+            Run run{true};
+            FramegenAutomatic a;
+            int64_t sim = 3'000'000, render = 6'000'000;
+            int64_t lastEnd = 0;
+            int switches = 0, toFull = 0, toTwoX = 0, realWaits = 0, splitWaits = 0;
+            uint64_t generatedAtFull = 0;
+            // One game frame, the layer's path chosen by the decision as it stands at the game's xrWaitFrame.
+            void frame() {
+                FramegenPacer& p = run.pacer;
+                const bool armed = a.mode() == FramegenAutomatic::Mode::TwoX;
+                const bool splitPath = armed || p.owed() || p.handoff();
+                XrFrameState s{XR_TYPE_FRAME_STATE};
+                FramegenPacer::Waited w;
+                XrResult r;
+                if (!splitPath && !p.pending()) {
+                    r = run.rt.wait(s);  // framegen_wait returns false: the runtime's own wait
+                    ++realWaits;
+                } else if (splitPath) {
+                    r = p.split_wait(armed, run.calls, s, w);
+                    ++splitWaits;
+                } else {
+                    r = p.wait(false, run.calls, s, w);  // disarmed with an early wait pending: its state the game's
+                }
+                if (XR_FAILED(r))
+                    return;
+                const int64_t waited = run.rt.now;
+                run.rt.now += sim;
+                const int64_t simWork = run.rt.now - waited;
+                run.rt.begin();
+                const int64_t beganAt = run.rt.now;
+                if (armed)
+                    p.split_began(run.calls);
+                run.rt.now += render;
+                const XrResult e = run.rt.end(s.predictedDisplayTime, false);
+                const int64_t now = run.rt.now;
+                // framegen_real_ended: the decision first (this frame's numbers), then the frame's slot as its wait found it.
+                if (lastEnd > 0) {
+                    const int64_t need = framegen_cpu_need(true, now - lastEnd, 0, simWork, now - beganAt);
+                    const FramegenAutomatic::Switch sw = a.frame(now, kPeriod, now - lastEnd, need, 0);
+                    if (sw.happened) {
+                        ++switches;
+                        (sw.to == FramegenAutomatic::Mode::Full ? toFull : toTwoX) += 1;
+                    }
+                }
+                lastEnd = now;
+                const uint64_t before = p.stats().generated;
+                p.real_ended(e, s.predictedDisplayTime, armed && s.shouldRender);
+                if (p.owed() || (armed && (p.kept() || p.pending()))) {
+                    FramegenPacer::Waited sw;
+                    p.split_slot(armed, run.calls, sw);
+                }
+                if (!armed)
+                    generatedAtFull += p.stats().generated - before;
+            }
+        };
+        {  // A light game (sim 3 ms, render 6 ms of an 11.1 ms refresh): the full rate after the hold, then a heavy
+           // stretch (render 15 ms) back to 2x at once, then light again: the full rate after the backoff.
+            AutoSplit t;
+            for (int i = 0; i < 90 * 8; ++i)
+                t.frame();
+            const bool fullAfterHold = t.a.mode() == FramegenAutomatic::Mode::Full && t.toFull == 1;
+            const uint64_t generatedBefore = t.run.pacer.stats().generated;
+            for (int i = 0; i < 90 * 4; ++i)
+                t.frame();
+            const bool stayedFull = t.a.mode() == FramegenAutomatic::Mode::Full &&
+                                    t.run.pacer.stats().generated == generatedBefore;
+            t.render = 15'000'000;
+            for (int i = 0; i < 20; ++i)
+                t.frame();
+            const bool backToTwoX = t.a.mode() == FramegenAutomatic::Mode::TwoX && t.toTwoX == 1;
+            const uint64_t generatedAtSwitch = t.run.pacer.stats().generated;
+            for (int i = 0; i < 90 * 4; ++i)
+                t.frame();
+            const bool generatingAgain = t.run.pacer.stats().generated > generatedAtSwitch + 100;
+            t.render = 6'000'000;
+            for (int i = 0; i < 90 * 30; ++i)
+                t.frame();
+            check(fullAfterHold, "Automatic, split threads: a light game (sim 3, render 6 of 11.1 ms) to the full rate");
+            check(stayedFull, "Automatic, split threads: at the full rate nothing generated, the runtime's own waits");
+            check(backToTwoX && generatingAgain, "Automatic, split threads: a heavy stretch back to 2x, generating again");
+            check(t.a.mode() == FramegenAutomatic::Mode::Full && t.toFull == 2 && t.switches == 3,
+                  "Automatic, split threads: light again: the full rate after the backoff");
+            check(t.run.rt.violations == 0 && t.generatedAtFull == 0 && t.realWaits > 0 && t.splitWaits > 0,
+                  "Automatic, split threads: the runtime's order kept through every switch, no slot made at the full rate");
+        }
+        {  // A heavy render thread (12 ms of an 11.1 ms refresh) stays at 2x; a heavy sim thread too.
+            AutoSplit t;
+            t.render = 12'000'000;
+            for (int i = 0; i < 90 * 20; ++i)
+                t.frame();
+            AutoSplit u;
+            u.sim = 10'000'000, u.render = 2'000'000;
+            for (int i = 0; i < 90 * 20; ++i)
+                u.frame();
+            check(t.a.mode() == FramegenAutomatic::Mode::TwoX && t.switches == 0 && u.a.mode() == FramegenAutomatic::Mode::TwoX &&
+                      u.switches == 0 && t.run.rt.violations == 0 && u.run.rt.violations == 0,
+                  "Automatic, split threads: a heavy render or sim thread stays at 2x (its own work over the headroom)");
+        }
+        {  // The one-thread rule on split threads would read the slot between and the other thread as the game's: a
+           // light game's 2x interval (two refreshes) less a short wait reads ~20 ms and never leaves 2x.
+            const int64_t oneThread = framegen_cpu_need(false, 2 * kPeriod, 1'000'000, 3'000'000, 6'000'000);
+            const int64_t split = framegen_cpu_need(true, 2 * kPeriod, 1'000'000, 3'000'000, 6'000'000);
+            check(oneThread > kPeriod && split == 6'000'000,
+                  "Automatic, split threads: why the one-thread rule blocked it (the interval read as the need)");
+        }
+    }
     {  // Automatic 2x on synthetic timings (72 Hz: a refresh 13.9 ms). The game's frames come every two refreshes at 2x
        // and, at the full rate, every `full` (a refresh when it holds it).
         constexpr int64_t P = 13'888'889;
@@ -1157,15 +1282,27 @@ int SIM_QVFR_TEST_MAIN() {
         check(kWarpGlassOffset == kWarpCounters + 512 && kWarpCountsTotal == kWarpGlassOffset + 8,
               "glass: its 8 counters after the histogram");
         // framegen_reactive_bits: the mask read as the game's bit flags (ACE's post_process_flags).
-        check(FramegenWarpSettings{}.reactiveBits == 0xff && kWarpReactiveBitsDefault == 0xff &&
+        check(FramegenWarpSettings{}.reactiveBits == kWarpReactiveBitsUnset && kWarpReactiveBitsDefault == 0 &&
                   !FramegenWarpSettings{}.debugReactive && !FramegenWarpSettings{}.diag,
-              "reactive bits: any flag held by default (0xff), no tint, no diagnostic lines");
+              "reactive bits: the ini's unset by default (the mod's default, else off), no tint, no diagnostic lines");
+        check(warp_reactive_bits_effective(kWarpReactiveBitsUnset, 0) == 0 &&
+                  warp_reactive_bits_effective(kWarpReactiveBitsUnset, 0xff) == 0xff &&
+                  warp_reactive_bits_effective(kWarpReactiveBitsUnset, kWarpReactiveThresholdMode) ==
+                      kWarpReactiveThresholdMode,
+              "reactive bits, no ini key: the mod's default (ACE 0xff), else the core's: off");
+        check(warp_reactive_bits_effective(0, 0xff) == 0 && warp_reactive_bits_effective(0x20, 0xff) == 0x20 &&
+                  warp_reactive_bits_effective(kWarpReactiveThresholdMode, 0xff) == kWarpReactiveThresholdMode &&
+                  warp_reactive_bits_effective(0x04, 0) == 0x04,
+              "reactive bits: the ini's key overrides the mod's default (0 turns ACE's off)");
+        check(warp_reactive_bits_effective(kWarpReactiveBitsUnset, 300) == 0 &&
+                  warp_reactive_bits_effective(kWarpReactiveBitsUnset, -7) == 0,
+              "reactive bits: a mod's value out of range: the core's default");
         check(warp_reactive_bits_of(L"0x20") == 0x20 && warp_reactive_bits_of(L"32") == 32 &&
                   warp_reactive_bits_of(L" 0x0C") == 12 && warp_reactive_bits_of(L"511") == 255,
               "reactive bits: decimal or hex, held to a byte");
-        check(warp_reactive_bits_of(L"") == 0xff && warp_reactive_bits_of(nullptr) == 0xff &&
-                  warp_reactive_bits_of(L"abc") == 0xff && warp_reactive_bits_of(L"0") == 0,
-              "reactive bits: missing or not a number: 0xff; 0 off");
+        check(warp_reactive_bits_of(L"") == kWarpReactiveBitsUnset && warp_reactive_bits_of(nullptr) == kWarpReactiveBitsUnset &&
+                  warp_reactive_bits_of(L"abc") == kWarpReactiveBitsUnset && warp_reactive_bits_of(L"0") == 0,
+              "reactive bits: missing or not a number: unset (the mod's default); 0 off");
         check(warp_reactive_bits_of(L"threshold") == kWarpReactiveThresholdMode &&
                   warp_reactive_bits_of(L"-1") == kWarpReactiveThresholdMode,
               "reactive bits: 'threshold' or negative: the old threshold on the value");

@@ -2318,6 +2318,7 @@ void framegen_through_the_tables() {
             out.glassOpaque12 = reinterpret_cast<ID3D12Resource*>(&depthTag);
             out.glassComposed12 = reinterpret_cast<ID3D12Resource*>(&motionTag);
             out.glassState = 0x40;
+            out.reactiveBits = 0xff;
             out.width = 1297;
             return true;
         }
@@ -2334,8 +2335,9 @@ void framegen_through_the_tables() {
               v.glassComposed12 == reinterpret_cast<ID3D12Resource*>(&motionTag) && v.glassState == 0x40 &&
               v.glassOpaque == nullptr && v.glassComposed == nullptr,
           "framegen: a first-party D3D12 adapter's glass inputs cross with their state");
-    check(a12 && a12->framegen_view(0, v) && v.reactive12 == nullptr && v.reactive == nullptr,
-          "framegen: a mod that sets no reactive mask: none (nothing changes)");
+    check(v.reactiveBits == 0xff, "framegen: a first-party adapter's reactive default (ACE's 0xff) crosses");
+    check(a12 && a12->framegen_view(0, v) && v.reactive12 == nullptr && v.reactive == nullptr && v.reactiveBits == 0,
+          "framegen: a mod that sets no reactive mask: none (nothing changes), no reactive default said");
     check(v.glassOpaque12 == nullptr && v.glassComposed12 == nullptr && v.glassOpaque == nullptr,
           "framegen: a mod that sets no glass inputs: none");
     // A core built before the reactive mask passes a shorter struct: the mod writes nothing past it.

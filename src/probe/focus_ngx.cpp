@@ -51,6 +51,7 @@ bool in_lifetime(uint64_t life, const std::function<void()>& run) {
 }
 void set_eye_live(uint64_t) {}
 void set_framegen_copies(bool) {}
+void set_framegen_glass(bool) {}
 void set_framegen_opaque(ID3D12Resource*) {}
 bool framegen_copy(int, FramegenCopy&) { return false; }
 bool framegen_running() { return false; }
@@ -800,6 +801,9 @@ std::atomic<uint64_t> fgMade{0}, fgFocusMade{0};
 std::atomic<int> fgLogged{0}, fgTexturesMade{0}, fgFocusLogged{0};
 std::atomic<uint64_t> fgReactiveMade{0};  // eyes copied with the game's bias mask (the reactive mask)
 std::atomic<uint64_t> fgGlassMade{0};     // views copied with the glass inputs (FramegenGlass)
+std::atomic<bool> fgGlass{false};          // the glass inputs copied at all (set_framegen_glass)
+constexpr const char* kGlassNotAsked = "not asked (ace_framegen_mask without glass and framegen_glass_mode 0: the copies "
+                                       "skipped)";
 ID3D12Resource* fgOpaque = nullptr;       // the game's opaque scene (set_framegen_opaque; a reference held; under `lock`)
 // The focus views' depth-stencil depth copied whole first (framegen_copy.h framegen_copy_way); under `lock`.
 struct FgStage {
@@ -932,8 +936,9 @@ void framegen_after(ID3D12GraphicsCommandList* l, const EyeEval& e, int eye) {
         gb[0] = static_cast<unsigned>(std::lround(gb[0] * fx));
         gb[1] = static_cast<unsigned>(std::lround(gb[1] * fy));
     }
+    const bool glassAsked = fgGlass.load(std::memory_order_relaxed);
     AcquireSRWLockShared(&lock);
-    ID3D12Resource* opaque = fgOpaque;
+    ID3D12Resource* opaque = glassAsked ? fgOpaque : nullptr;
     if (opaque)
         opaque->AddRef();  // (released below)
     ReleaseSRWLockShared(&lock);
@@ -943,7 +948,9 @@ void framegen_after(ID3D12GraphicsCommandList* l, const EyeEval& e, int eye) {
         return st >= 0 && (st & (D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) != 0;
     };
-    if (!opaque) {
+    if (!glassAsked) {
+        glassWhy = kGlassNotAsked;
+    } else if (!opaque) {
         glassWhy = "the game's opaque scene (opaqueSceneBlur) not found by the replay yet";
     } else if (!e.color) {
         glassWhy = "the game's evaluation has no colour";
@@ -1161,7 +1168,9 @@ void framegen_focus_after(ID3D12GraphicsCommandList* l, const FocusSource& f) {
     }
     const bool depthOk = depthWay == FramegenCopyWay::direct || (depthWay == FramegenCopyWay::staged && stage);
     // The glass inputs (FramegenGlass): both single-sample, as large as the vectors' source, each eye's region in them.
-    const char* glassWhy = f.glassWhy && *f.glassWhy ? f.glassWhy : "";
+    const char* glassWhy = !fgGlass.load(std::memory_order_relaxed) ? kGlassNotAsked
+                           : f.glassWhy && *f.glassWhy                ? f.glassWhy
+                                                                      : "";
     const D3D12_RESOURCE_DESC od = f.opaque ? f.opaque->GetDesc() : D3D12_RESOURCE_DESC{};
     const D3D12_RESOURCE_DESC cd = f.colour ? f.colour->GetDesc() : D3D12_RESOURCE_DESC{};
     if (!*glassWhy) {
@@ -1788,6 +1797,13 @@ bool in_lifetime(uint64_t life, const std::function<void()>& run) {
 }
 
 void set_framegen_copies(bool on) { fgCopies.store(on); }
+void set_framegen_glass(bool on) {
+    if (fgGlass.exchange(on) != on)
+        logf("ace framegen: the glass inputs' copies %s", on ? "on (ace_framegen_mask hands them, or framegen_glass_mode "
+                                                               "holds the glass)"
+                                                             : "off (nothing reads them: ace_framegen_mask without glass, "
+                                                               "framegen_glass_mode 0)");
+}
 
 void set_framegen_opaque(ID3D12Resource* opaque) {
     AcquireSRWLockExclusive(&lock);

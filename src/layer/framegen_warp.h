@@ -76,12 +76,13 @@ struct FramegenWarpSettings {
     // value (warp_reactive_weight).
     float reactiveThreshold = 0.1f;
     // The reactive mask read as the game's bit flags (framegen_reactive_bits, live; warp_reactive_bits_of): 0 off
-    // (nothing held), 1-255 (0xff the default: any flag held; ACE's dash screens, side cameras and mirror) a texel held fully where its byte has one of these bits (a one-texel bilinear
-    // feather, no partial values blended in), kWarpReactiveThresholdMode the old threshold on its value
-    // (reactiveThreshold). ACE's DLSS bias mask post_process_flags is a flags texture: read as a value, a flag like 0x20
-    // gave a hold of 0.125, frame N's pixel blended with the warped one (the ace-framegen3 run's double image on a
-    // rain-covered windshield).
-    int reactiveBits = 0xff;  // kWarpReactiveBitsDefault
+    // (nothing held), 1-255 a texel held fully where its byte has one of these bits (a one-texel bilinear feather, no
+    // partial values blended in), kWarpReactiveThresholdMode the old threshold on its value (reactiveThreshold). ACE's
+    // DLSS bias mask post_process_flags is a flags texture: read as a value, a flag like 0x20 gave a hold of 0.125,
+    // frame N's pixel blended with the warped one (the ace-framegen3 run's double image on a rain-covered windshield).
+    // kWarpReactiveBitsUnset (the key not in the ini): the game's mod's default (FramegenView::reactiveBits: ACE's 0xff,
+    // any flag held: its dash screens, side cameras and mirror), else the core's, off (warp_reactive_bits_effective).
+    int reactiveBits = -2;  // kWarpReactiveBitsUnset
     // framegen_debug_reactive=1 (live): the generated frames tinted by the mask's flags, a colour per bit
     // (kWarpReactiveBitColours), half over the image, whatever reactiveBits holds; and the glass mask cyan.
     bool debugReactive = false;
@@ -468,23 +469,35 @@ inline float warp_reactive_threshold_of(const wchar_t* text) {
 }
 
 // framegen_reactive_bits's text as reactiveBits: a byte, decimal or 0x hex (held to 0-255); "threshold" or a negative
-// number: kWarpReactiveThresholdMode; missing or not a number: 0xff (any flag held; "0" turns it off).
+// number: kWarpReactiveThresholdMode; missing or not a number: kWarpReactiveBitsUnset (the mod's default, else the
+// core's: warp_reactive_bits_effective). "0" turns it off.
 inline constexpr int kWarpReactiveThresholdMode = -1;
-inline constexpr int kWarpReactiveBitsDefault = 0xff;
+inline constexpr int kWarpReactiveBitsUnset = -2;
+inline constexpr int kWarpReactiveBitsDefault = 0;  // the core's, for a mod that says nothing: the mask off
 inline int warp_reactive_bits_of(const wchar_t* text) {
     if (!text)
-        return kWarpReactiveBitsDefault;
+        return kWarpReactiveBitsUnset;
     while (*text == L' ' || *text == L'\t')
         ++text;
     if (!*text)
-        return kWarpReactiveBitsDefault;
+        return kWarpReactiveBitsUnset;
     if (_wcsnicmp(text, L"threshold", 9) == 0)
         return kWarpReactiveThresholdMode;
     wchar_t* end = nullptr;
     const long v = std::wcstol(text, &end, 0);
     if (end == text)
-        return kWarpReactiveBitsDefault;
+        return kWarpReactiveBitsUnset;
     return v < 0 ? kWarpReactiveThresholdMode : static_cast<int>(std::min(v, 255L));
+}
+// The reactive bits the warp runs: the ini's (`iniBits`, unless kWarpReactiveBitsUnset), else the game's mod's default
+// (`modBits`, games/adapter.h FramegenView::reactiveBits: 1-255 its flags, -1 the threshold, 0 none said), else the
+// core's (kWarpReactiveBitsDefault: off).
+inline int warp_reactive_bits_effective(int iniBits, int modBits) {
+    if (iniBits != kWarpReactiveBitsUnset)
+        return iniBits;
+    if (modBits == kWarpReactiveThresholdMode || (modBits > 0 && modBits <= 255))
+        return modBits;
+    return kWarpReactiveBitsDefault;
 }
 // A texel's byte as the bit-flag hold reads it: held (1) where it has one of `bits`.
 inline float warp_reactive_bit_hold(unsigned byte, int bits) {

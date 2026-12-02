@@ -457,6 +457,7 @@ bool PluginAdapter::framegen_view(int view, games::FramegenView& out) {
     out.headRemoved = v.headRemoved != 0;
     out.jitter[0] = v.jitter[0];
     out.jitter[1] = v.jitter[1];
+    out.reactiveBits = v.reactiveBits;  // (a mod built before leaves it 0: none said)
     return true;
 }
 
