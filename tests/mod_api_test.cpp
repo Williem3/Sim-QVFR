@@ -23,6 +23,7 @@
 #include "games/lmu/game.h"
 #include "games/identity_adapter.h"
 #include "games/qvfr_off.h"
+#include "layer/framegen.h"
 #include "log.h"
 #include "probe/frame_parts.h"
 #include "quad/eye_off.h"
@@ -936,7 +937,7 @@ void host_table_filled() {
               h.multi_view_shaders_backend && h.multi_view_shaders_count && h.nvapi_query && h.nvapi_set_two_views &&
               h.nvapi_status_name && h.gpu_load_latest && h.hang_watch_on_fire && h.eye_off && h.extension &&
               h.qvfr_off && h.qvfr_off_test && h.fixation_create && h.fixation_destroy && h.fixation_request &&
-              h.fixation_frame_end && h.fixation_metres,
+              h.fixation_frame_end && h.fixation_metres && h.framegen_wanted,
           "every host entry is filled");
     // Convergence through the host (sqvfr::Fixation): on WARP, a depth texture with a near plane 1 m in front at the box's
     // centre (reversed infinite: depth = near / z, so 0.5 at 2 m), read without stalling a few frames later: the distance
@@ -2159,6 +2160,116 @@ void online_path_fails_closed() {
     }
 }
 
+// Sim-QVFR's frame generation through the tables (appended to ABI 1, 2026-12-02): a mod's caps, its views' SRVs as they
+// are (one device), its UI mask; a first-party adapter through AdapterMod; a table from before the entries (an older
+// size) delivers nothing, so the layer's guard keeps frame generation off there (FramegenBlock::NoVectors).
+int motionTag = 0, depthTag = 0, uiMaskTag = 0;
+class FramegenMod final : public sqvfr::Mod {
+public:
+    int views = 0;
+    SqvfrFramegenCaps framegen_caps() override {
+        SqvfrFramegenCaps c = sqvfr::sized<SqvfrFramegenCaps>();
+        c.vectors = c.depth = c.focusVectors = 1;
+        return c;
+    }
+    bool framegen_view(int32_t view, SqvfrFramegenView& out) override {
+        ++views;
+        if (view < 0 || view > 3)
+            return false;
+        out.motion = &motionTag;
+        out.depth = &depthTag;
+        out.width = 640 + static_cast<uint32_t>(view);
+        out.height = 480;
+        out.viewWidth = 1280;
+        out.viewHeight = 960;
+        out.depthTerms[0] = 0.0;
+        out.depthTerms[1] = 0.05;
+        out.fresh = 1;
+        out.headRemoved = 1;
+        out.jitter[0] = 0.25f;
+        out.jitter[1] = -0.25f;
+        return true;
+    }
+    void* qvfr_ui_mask() override { return &uiMaskTag; }
+};
+class FramegenAdapter final : public simqvfr::games::IdentityAdapter {
+public:
+    FramegenAdapter() : IdentityAdapter(&test_game()) {}
+    simqvfr::games::FramegenCaps framegen_caps() const override {
+        simqvfr::games::FramegenCaps c;
+        c.vectors = c.depth = true;
+        c.uiMask = true;
+        return c;
+    }
+    bool framegen_view(int view, simqvfr::games::FramegenView& out) override {
+        if (view != 1)
+            return false;
+        out.motion = reinterpret_cast<ID3D11ShaderResourceView*>(&motionTag);
+        out.width = 320;
+        out.fresh = true;
+        out.jitter[1] = 0.5f;
+        return true;
+    }
+    ID3D11Texture2D* qvfr_ui_mask() override { return reinterpret_cast<ID3D11Texture2D*>(&uiMaskTag); }
+};
+simqvfr::layer::FramegenBlock block_with(bool vectors) {
+    simqvfr::layer::FramegenGuards g;
+    g.wanted = g.cpuSettings = g.composited = true;
+    g.vectors = vectors;
+    return simqvfr::layer::framegen_block(g);
+}
+void framegen_through_the_tables() {
+    using simqvfr::layer::FramegenBlock;
+    std::string why;
+    FramegenMod mod;
+    SqvfrMod t = sqvfr::mod_table(mod, "testgame");
+    auto a = PluginAdapter::create(&test_game(), &t, why);
+    check(a != nullptr, "framegen: the table is taken");
+    if (!a)
+        return;
+    const simqvfr::games::FramegenCaps caps = a->framegen_caps();
+    check(caps.vectors && caps.depth && caps.focusVectors && !caps.uiMask, "framegen: the mod's caps");
+    simqvfr::games::FramegenView v;
+    check(a->framegen_view(2, v) && v.motion == reinterpret_cast<ID3D11ShaderResourceView*>(&motionTag) &&
+              v.depth == reinterpret_cast<ID3D11ShaderResourceView*>(&depthTag) && v.width == 642 && v.height == 480 &&
+              v.viewWidth == 1280 && v.viewHeight == 960 && v.depthTerms[1] == 0.05 && v.fresh && v.headRemoved &&
+              v.jitter[0] == 0.25f && v.jitter[1] == -0.25f,
+          "framegen: a view's inputs, its SRVs as they are");
+    check(!a->framegen_view(7, v) && v.motion == nullptr, "framegen: no view, nothing");
+    check(a->qvfr_ui_mask() == reinterpret_cast<ID3D11Texture2D*>(&uiMaskTag), "framegen: the mod's UI mask");
+    check(block_with(a->framegen_caps().vectors) == FramegenBlock::None, "framegen: armed for a mod with vectors");
+
+    // A table from before the entries: nothing delivered, the entries never called, frame generation off.
+    mod.views = 0;
+    SqvfrMod older = t;
+    older.size = static_cast<uint32_t>(offsetof(SqvfrMod, framegen_caps));
+    auto o = PluginAdapter::create(&test_game(), &older, why);
+    check(o && !o->framegen_caps().vectors && !o->framegen_view(0, v) && o->qvfr_ui_mask() == nullptr && mod.views == 0,
+          "framegen: entries beyond the table deliver nothing");
+    check(o && block_with(o->framegen_caps().vectors) == FramegenBlock::NoVectors,
+          "framegen: an older table leaves frame generation off (NoVectors)");
+    // sqvfr::Mod's defaults: nothing either.
+    FakeMod plain;
+    SqvfrMod p = sqvfr::mod_table(plain, "testgame");
+    auto pa = PluginAdapter::create(&test_game(), &p, why);
+    check(pa && !pa->framegen_caps().vectors && !pa->framegen_view(0, v) && pa->qvfr_ui_mask() == nullptr &&
+              block_with(pa->framegen_caps().vectors) == FramegenBlock::NoVectors,
+          "framegen: a mod overriding none delivers nothing");
+
+    // A first-party adapter (LMU's) through AdapterMod: its caps, views and UI mask.
+    FramegenAdapter lmu;
+    simqvfr::mod_api::AdapterMod lmuMod(lmu);
+    const SqvfrMod lt = sqvfr::mod_table(lmuMod, "testgame");
+    auto la = PluginAdapter::create(&test_game(), &lt, why);
+    check(la && la->framegen_caps().vectors && la->framegen_caps().uiMask && !la->framegen_caps().focusVectors,
+          "framegen: a first-party adapter's caps");
+    check(la && la->framegen_view(1, v) && v.motion == reinterpret_cast<ID3D11ShaderResourceView*>(&motionTag) &&
+              v.width == 320 && v.fresh && v.jitter[1] == 0.5f && !la->framegen_view(0, v),
+          "framegen: a first-party adapter's views");
+    check(la && la->qvfr_ui_mask() == reinterpret_cast<ID3D11Texture2D*>(&uiMaskTag),
+          "framegen: a first-party adapter's UI mask");
+}
+
 int SIM_QVFR_TEST_MAIN() {
     refuses_other_tables();
     defaults_beyond_the_table();
@@ -2184,6 +2295,7 @@ int SIM_QVFR_TEST_MAIN() {
     mod_faults_turn_it_off();
     adapter_qvfr_through_the_tables();
     focus_views_through_the_tables();
+    framegen_through_the_tables();
     if (failures) {
         std::printf("mod_api_test: %d failure(s)\n", failures);
         return 1;
