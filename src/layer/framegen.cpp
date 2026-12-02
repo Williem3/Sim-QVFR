@@ -2676,11 +2676,11 @@ bool framegen_dump() {
                 continue;
             const unsigned i = static_cast<unsigned>(q % kWarpCropSlots);
             const wchar_t* label = q == cropWorst ? L"crop-worst" : L"crop-newest";
-            wchar_t n[2][96];
-            std::swprintf(n[0], 96, L"framegen-%s-%s-generated.png", stamp, label);
-            std::swprintf(n[1], 96, L"framegen-%s-%s-frameN.png", stamp, label);
-            cropsWritten += crop_write(device, context.Get(), i * 2 + 0, n[0]) ? 1 : 0;
-            cropsWritten += crop_write(device, context.Get(), i * 2 + 1, n[1]) ? 1 : 0;
+            wchar_t names[2][96];
+            std::swprintf(names[0], 96, L"framegen-%s-%s-generated.png", stamp, label);
+            std::swprintf(names[1], 96, L"framegen-%s-%s-frameN.png", stamp, label);
+            cropsWritten += crop_write(device, context.Get(), i * 2 + 0, names[0]) ? 1 : 0;
+            cropsWritten += crop_write(device, context.Get(), i * 2 + 1, names[1]) ? 1 : 0;
             char line[256];
             std::snprintf(line, sizeof(line), "%s%ls: %llu slots before the press, changed %.2f%%, left eye's crop at uv %.3f,%.3f, "
                           "right eye's %.3f,%.3f",
