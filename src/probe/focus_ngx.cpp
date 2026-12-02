@@ -183,6 +183,11 @@ struct OldCopy {
 };
 std::vector<OldCopy> oldCopies;  // under `lock`
 std::atomic<int> copiesMade{0};
+// The churn guard's count: textures made within kChurnWindow evaluations of the one before (a live periphery change
+// remakes a few at once, which is not churn; remade every few frames is).
+std::atomic<int> copiesChurn{0};
+std::atomic<uint64_t> lastCopyAt{0};
+constexpr uint64_t kChurnWindow = 600;
 bool same_desc(const D3D12_RESOURCE_DESC& a, const D3D12_RESOURCE_DESC& b) {
     // (field by field: the struct has padding after Dimension, which GetDesc leaves undefined)
     return a.Dimension == b.Dimension && a.Alignment == b.Alignment && a.Width == b.Width && a.Height == b.Height &&
@@ -212,7 +217,13 @@ ID3D12Resource* own_copy(int slot, ID3D12Resource* from, unsigned w, unsigned h,
     if (count <= 16 || count % 100 == 0)
         logf("focus dlss: the right eye's own inputs: texture %d made (%d so far) for %s %ux%u", slot, count,
              name_of(from).c_str(), w, h);
-    if (count > 40) {  // made again and again: something keeps changing; stop rather than churn
+    const uint64_t before = lastCopyAt.exchange(now);
+    int churn = 1;
+    if (before && now - before > kChurnWindow)
+        copiesChurn.store(1);  // the last one was a while ago: a new burst, not churn
+    else
+        churn = copiesChurn.fetch_add(1) + 1;
+    if (churn > 40) {  // made again and again: something keeps changing; stop rather than churn
         rightOwnInputs.store(false);
         log_line("focus dlss: the right eye's own inputs: textures made too often; off for this session");
         return nullptr;
@@ -682,11 +693,13 @@ const NVSDK_NGX_Handle* live_feature(ID3D12GraphicsCommandList* l, const NVSDK_N
 
 // The right eye from inputs of its own at x 0 (rightOwnInputs): its half of each input copied into ours, NGX given ours
 // with bases 0, its output copied back into the game's at its base. The game's bag is left as it was.
+// `outW` x `outH`: the output region when it isn't the feature's whole output (the live periphery's smaller eye).
 NVSDK_NGX_Result evaluate_own(ID3D12GraphicsCommandList* l, const NVSDK_NGX_Handle* use, Bag* b, const EyeEval& e,
-                              void* callback) {
+                              void* callback, unsigned outW = 0, unsigned outH = 0) {
     const unsigned rw = e.renderW, rh = e.renderH;
     const CreateInfo created = create_info();
-    const unsigned ow = created.outWidth ? created.outWidth : rw, oh = created.outHeight ? created.outHeight : rh;
+    const unsigned ow = outW ? outW : created.outWidth ? created.outWidth : rw;
+    const unsigned oh = outH ? outH : created.outHeight ? created.outHeight : rh;
     const bool depthOk = e.depth && !(e.depth->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
     const bool colorOk = e.color && e.color->GetDesc().SampleDesc.Count == 1;
     const bool motionOk = e.motion && e.motion->GetDesc().SampleDesc.Count == 1;
@@ -1572,6 +1585,14 @@ NVSDK_NGX_Result evaluateHook(ID3D12GraphicsCommandList* l, const NVSDK_NGX_Hand
                     b->Set(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y, Y(e.depthBase[1]));
                     b->Set(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X, X(e.motionBase[0]));
                     b->Set(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y, Y(e.motionBase[1]));
+                    // the bias mask's region too, when the game passes one (ACE does): left at the game's base it is
+                    // read at the wrong place for the smaller eye
+                    if (get_res(bag, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask)) {
+                        b->Set(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_SubrectBase_X,
+                               X(get_ui(bag, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_SubrectBase_X)));
+                        b->Set(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_SubrectBase_Y,
+                               Y(get_ui(bag, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_SubrectBase_Y)));
+                    }
                     // the output's bases by the output region's own share (whole blocks when the game upscales)
                     const CreateInfo created = create_info();
                     unsigned ow = 0, oh = 0;
@@ -1589,6 +1610,27 @@ NVSDK_NGX_Result evaluateHook(ID3D12GraphicsCommandList* l, const NVSDK_NGX_Hand
                     if (traceIt)
                         logd("focus dlss:   evaluated by our live-periphery feature %p (%.0f%% x %.0f%%)%s",
                              static_cast<const void*>(mine), fx * 100, fy * 100, fresh ? ", reset" : "");
+                    // The right eye at x 0 here too: the live periphery's smaller eye still starts past 0 of the
+                    // double-wide targets, where NGX's transformer presets smear it (2026-12-02 headset run).
+                    if (eye == 1 && rightOwnInputs.load(std::memory_order_relaxed) &&
+                        !ownPaused.load(std::memory_order_relaxed)) {
+                        EyeEval lv = e;  // the regions as the bag now has them
+                        lv.colorBase[0] = X(e.colorBase[0]);
+                        lv.colorBase[1] = Y(e.colorBase[1]);
+                        lv.depthBase[0] = X(e.depthBase[0]);
+                        lv.depthBase[1] = Y(e.depthBase[1]);
+                        lv.motionBase[0] = X(e.motionBase[0]);
+                        lv.motionBase[1] = Y(e.motionBase[1]);
+                        lv.outputBase[0] = static_cast<unsigned>(std::lround(e.outputBase[0] * ox));
+                        lv.outputBase[1] = static_cast<unsigned>(std::lround(e.outputBase[1] * oy));
+                        lv.renderW = X(e.renderW);
+                        lv.renderH = Y(e.renderH);
+                        static std::atomic<int> liveOwnLogged{0};
+                        if (liveOwnLogged.fetch_add(1) < 2)
+                            logf("focus dlss: live periphery: the right eye from inputs of its own at x 0 (render %ux%u, "
+                                 "output %ux%u)", lv.renderW, lv.renderH, ow, oh);
+                        return evaluated(l, e, eye, [&] { return evaluate_own(l, mine, b, lv, callback, ow, oh); });
+                    }
                     return evaluated(l, e, eye, [&] { return evaluateOriginal(l, mine, bag, callback); });
                 }
             }
