@@ -492,6 +492,21 @@ struct Framegen {
         int64_t lateNs = 0, beginNs = 0, endNs = 0;
         double periodsAhead = 0;
     } lastSlot;
+    // framegen_sweep=1 (a test): head removal and the soft blend stepped through warp_sweep_step's settings, from the
+    // first stats window with eyes warped (framegen_sweep_poll on the frame thread; under the mutex but the atomics).
+    struct Sweep {
+        bool on = false;
+        int64_t stepNs = 60'000'000'000;   // framegen_sweep_seconds
+        std::atomic<bool> armed = false;    // a stats window with eyes warped (log_stats)
+        std::atomic<int> carBest = -1;      // the latest head removal check's car-attached smallest (-1: none yet)
+        int64_t startNs = 0, stepStartNs = 0;
+        int step = 0;                       // 0 not started; 1-kWarpSweepSteps; kWarpSweepSteps + 1 done
+        bool captured = false;              // this step's automatic capture taken
+        int iniHeadRemoval = 1;             // the ini's two keys as last read (an edit while sweeping: logged once)
+        bool iniSoftBlend = true, iniLogged = false;
+        unsigned labelSeq = 0;              // the headset notice's label (framegen_sweep_label), bumped each step
+        std::wstring labelTitle, labelLine;
+    } sweep;
 } fg;
 
 // A real frame more than this many refreshes after the one before (the game's xrEndFrames): a stall, its own line.
@@ -1703,6 +1718,8 @@ void head_probe_read(ID3D11DeviceContext* context) {
                 logf("framegen: head removal check: view %d %s: no texels", view, what);
                 continue;
             }
+            if (k == 0 && c.best >= 0)  // framegen_sweep's step 2 takes the latest
+                fg.sweep.carBest.store(c.best, std::memory_order_relaxed);
             std::string variants;
             for (int m = 0; m < kWarpHeadRemovalModes; ++m) {
                 char one[64];
@@ -2369,6 +2386,9 @@ void log_stats() {
     fg.stalls = 0;
     fg.stallMaxMs = 0;
     WarpPass& w = fg.warp;
+    if (fg.sweep.on && w.warped && !fg.sweep.armed.exchange(true))
+        logf("framegen sweep: frame generation running (%llu eyes warped this window): the sweep starts at the next frame",
+             static_cast<unsigned long long>(w.warped));
     if (w.warped || w.unwarped) {
         const double sampled = static_cast<double>(w.sampled ? w.sampled : 1);
         logf("framegen: extrapolation: %llu eyes warped (%llu in the output chain itself, %llu with the focus view's own "
@@ -2901,13 +2921,95 @@ bool framegen_soft_blend_ini(const wchar_t* ini) {
     return GetPrivateProfileIntW(L"experiment", L"framegen_warp_soft_blend", 1, ini) != 0;
 }
 
+// framegen_sweep holds the two keys while it runs: an ini edit to either is left (logged once); false otherwise.
+bool sweep_holds_ini(int headRemoval, bool softBlend) {
+    Framegen::Sweep& s = fg.sweep;
+    const bool edited = headRemoval != s.iniHeadRemoval || softBlend != s.iniSoftBlend;
+    s.iniHeadRemoval = headRemoval, s.iniSoftBlend = softBlend;
+    if (!s.on || s.step < 1 || s.step > kWarpSweepSteps)
+        return false;
+    if (edited && !s.iniLogged) {
+        s.iniLogged = true;
+        logf("framegen sweep: the ini's framegen_head_removal %d / framegen_warp_soft_blend %d left while the sweep runs "
+             "(it sets them itself; logged once)",
+             headRemoval, softBlend ? 1 : 0);
+    }
+    return true;
+}
+
 void framegen_live_soft_blend(bool on) {
     std::lock_guard guard(fg.mutex);
+    if (sweep_holds_ini(fg.sweep.iniHeadRemoval, on))
+        return;
     if (warpSettings.softBlend != on) {
         logf("live: framegen_warp_soft_blend %d (was %d): %s", on ? 1 : 0, warpSettings.softBlend ? 1 : 0,
              soft_blend_text(on));
         warpSettings.softBlend = on;
     }
+}
+
+// framegen_sweep's step k's settings applied (no ini write), its line, its headset label.
+void sweep_apply(int k) {
+    Framegen::Sweep& s = fg.sweep;
+    wchar_t title[64], line[96];
+    if (k > kWarpSweepSteps) {
+        const WarpSweepStep one = warp_sweep_step(1, -1);
+        warpSettings.headRemoval = one.headRemoval;
+        warpSettings.softBlend = one.softBlend;
+        logf("framegen sweep: sweep done: step 1's settings again (head_removal %d, soft_blend %d); the ini's two keys "
+             "apply again from its next edit",
+             one.headRemoval, one.softBlend ? 1 : 0);
+        std::swprintf(title, 64, L"Frame gen test done");
+        std::swprintf(line, 96, L"Back on step 1: head removal %d, soft blend %d", one.headRemoval, one.softBlend ? 1 : 0);
+    } else {
+        const WarpSweepStep st = warp_sweep_step(k, s.carBest.load(std::memory_order_relaxed));
+        warpSettings.headRemoval = st.headRemoval;
+        warpSettings.softBlend = st.softBlend;
+        logf("framegen sweep: step %d of %d: head_removal %d, soft_blend %d (%s); head removal %s, %s; the capture %.0f s "
+             "in",
+             k, kWarpSweepSteps, st.headRemoval, st.softBlend ? 1 : 0, st.why, kWarpHeadRemovalNames[st.headRemoval],
+             soft_blend_text(st.softBlend), static_cast<double>(warp_sweep_capture_ns(s.stepNs)) / 1e9);
+        std::swprintf(title, 64, L"Frame gen test step %d of %d", k, kWarpSweepSteps);
+        std::swprintf(line, 96, L"Head removal %d, soft blend %d", st.headRemoval, st.softBlend ? 1 : 0);
+    }
+    s.labelTitle = title;
+    s.labelLine = line;
+    ++s.labelSeq;
+}
+
+void framegen_sweep_poll() {
+    if (!experiment.framegen)
+        return;
+    bool capture = false;
+    {
+        std::lock_guard guard(fg.mutex);
+        Framegen::Sweep& s = fg.sweep;
+        if (!s.on || !s.armed.load() || s.step > kWarpSweepSteps)
+            return;
+        const int64_t now = fg_qpc_ns();
+        if (!s.startNs)
+            s.startNs = now;
+        const int k = warp_sweep_index(now - s.startNs, s.stepNs);
+        if (k != s.step) {
+            s.step = k;
+            s.stepStartNs = s.startNs + static_cast<int64_t>(k - 1) * s.stepNs;
+            s.captured = false;
+            sweep_apply(k);
+        }
+        if (s.step <= kWarpSweepSteps && !s.captured && now - s.stepStartNs >= warp_sweep_capture_ns(s.stepNs)) {
+            s.captured = true;
+            capture = true;
+        }
+    }
+    if (capture)
+        framegen_dump(true);  // (takes the mutex itself)
+}
+
+unsigned framegen_sweep_label(std::wstring& title, std::wstring& line) {
+    std::lock_guard guard(fg.mutex);
+    title = fg.sweep.labelTitle;
+    line = fg.sweep.labelLine;
+    return fg.sweep.labelSeq;
 }
 
 void framegen_note_ini_applied() { iniAppliedNs.store(fg_qpc_ns(), std::memory_order_relaxed); }
@@ -2920,6 +3022,8 @@ int framegen_head_removal_ini(const wchar_t* ini) {
 
 void framegen_live_head_removal(int mode) {
     std::lock_guard guard(fg.mutex);
+    if (sweep_holds_ini(mode, fg.sweep.iniSoftBlend))
+        return;
     if (warpSettings.headRemoval != mode) {
         logf("live: frame generation's head removal: framegen_head_removal %d (was %d): %s", mode,
              warpSettings.headRemoval, kWarpHeadRemovalNames[mode]);
@@ -2987,14 +3091,24 @@ int framegen_osd_mode() {
 
 bool framegen_capture_on() { return warpSettings.capture; }
 
-bool framegen_dump() {
+bool framegen_dump(bool sweepCapture) {
     if (!experiment.framegen)
         return false;
     std::lock_guard guard(fg.mutex);
     fg.dumpPressNs = fg_qpc_ns();  // (the stall line names a dump in its interval)
+    // framegen_sweep: the files tagged with the step (sweepK; a press's sweepK-key; sweepdone once it's over)
+    wchar_t sweepTag[24] = {};
+    if (fg.sweep.on && fg.sweep.step >= 1) {
+        if (fg.sweep.step > kWarpSweepSteps)
+            std::swprintf(sweepTag, 24, L"-sweepdone%s", sweepCapture ? L"" : L"-key");
+        else
+            std::swprintf(sweepTag, 24, L"-sweep%d%s", fg.sweep.step, sweepCapture ? L"" : L"-key");
+    }
     const int n = static_cast<int>(std::min<uint64_t>(fg.ringCount, Framegen::kRing));
-    logf("framegen: the frame capture hotkey: the last %d slots between, oldest first (fraction from %s)", n,
-         warpSettings.gameFraction ? "the game's frame starts" : "the display times");
+    logf("framegen: %s: the last %d slots between, oldest first (fraction from %s)%s%ls",
+         sweepCapture ? "the sweep's automatic capture" : "the frame capture hotkey", n,
+         warpSettings.gameFraction ? "the game's frame starts" : "the display times", sweepTag[0] ? "; files tagged " : "",
+         sweepTag[0] ? sweepTag + 1 : L"");
     const uint64_t first = fg.ringCount - static_cast<uint64_t>(n);
     for (uint64_t q = first; q < fg.ringCount; ++q)
         log_slot("ring", fg.ring[q % Framegen::kRing]);
@@ -3055,7 +3169,7 @@ bool framegen_dump() {
     SYSTEMTIME t;
     GetLocalTime(&t);
     wchar_t stamp[32];
-    std::swprintf(stamp, 32, L"%02u%02u%02u", t.wHour, t.wMinute, t.wSecond);
+    std::swprintf(stamp, 32, L"%02u%02u%02u%s", t.wHour, t.wMinute, t.wSecond, sweepTag);
     int written = 0;
     // The worst slot's generated eyes and frame N, the slots either side's generated, the next slot's frame N (N+1).
     for (int k = -2; k <= 2; ++k) {
@@ -3451,8 +3565,16 @@ void framegen_configure(const wchar_t* ini) {
     w.glassThreshold = framegen_glass_threshold_ini(ini);
     w.headRemoval = framegen_head_removal_ini(ini);
     w.softBlend = framegen_soft_blend_ini(ini);
+    // framegen_sweep=1 (a test): head removal and the soft blend stepped by themselves (framegen_sweep_poll).
+    const bool sweepOn = GetPrivateProfileIntW(L"experiment", L"framegen_sweep", 0, ini) != 0;
+    const int sweepSeconds =
+        std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_sweep_seconds", 60, ini)), 10, 600);
     std::lock_guard guard(fg.mutex);
     warpSettings = w;
+    fg.sweep.on = sweepOn;
+    fg.sweep.stepNs = static_cast<int64_t>(sweepSeconds) * 1'000'000'000;
+    fg.sweep.iniHeadRemoval = w.headRemoval;
+    fg.sweep.iniSoftBlend = w.softBlend;
     fg.automatic.belowShare = w.autoBelowPercent / 100.0;
     fg.automatic.headroomShare = w.autoHeadroomPercent / 100.0;
     fg.automatic.cycleNs = static_cast<int64_t>(w.autoCycleSeconds) * 1'000'000'000;
@@ -3481,6 +3603,12 @@ void framegen_configure(const wchar_t* ini) {
          "poses swapped); the head removal check's lines weigh them all once a stats window",
          w.headRemoval, kWarpHeadRemovalNames[w.headRemoval]);
     logf("experiment: framegen_warp_soft_blend %d (live): %s", w.softBlend ? 1 : 0, soft_blend_text(w.softBlend));
+    if (sweepOn)
+        logf("experiment: framegen_sweep 1: %d steps of %d s (framegen_sweep_seconds) from the first stats window with "
+             "eyes warped: 1 head_removal 1 soft_blend 1; 2 the head removal check's car-attached smallest (else 2), "
+             "soft_blend 1; 3 head_removal 0 soft_blend 1; 4 head_removal 1 soft_blend 0; 5 head_removal 0 soft_blend 0; "
+             "then step 1 again; a capture %.0f s into each step (files tagged sweepK); the ini's two keys left meanwhile",
+             kWarpSweepSteps, sweepSeconds, static_cast<double>(warp_sweep_capture_ns(fg.sweep.stepNs)) / 1e9);
     if (w.automatic)
         logf("framegen: Automatic: 2x below %d%% of the refresh, the full rate again with %d%% headroom", w.autoBelowPercent,
              w.autoHeadroomPercent);

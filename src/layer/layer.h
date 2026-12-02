@@ -248,7 +248,12 @@ void framegen_configure(const wchar_t* ini);
 bool framegen_osd(double& realFps, double& totalFps, double& slotGpuMs, double& refreshMs);
 // The frame capture hotkey with frame generation on: the last ~2 s of slots between (times, fraction, head, what each
 // eye had) into the log. False: frame generation off.
-bool framegen_dump();
+// sweepCapture: framegen_sweep's own capture (the files tagged sweepK; a press with the sweep on: sweepK-key).
+bool framegen_dump(bool sweepCapture = false);
+// [experiment] framegen_sweep=1 (a test): each frame, the sweep's step and its capture when due (the frame thread).
+void framegen_sweep_poll();
+// framegen_sweep's headset label: its sequence (0 none yet; bumped each step), title and line.
+unsigned framegen_sweep_label(std::wstring& title, std::wstring& line);
 // [experiment] framegen_capture=1 (the glitch capture's images kept for framegen_dump).
 bool framegen_capture_on();
 // The game's xrWaitFrame returned to it (any path; frame generation's Automatic 2x measures its work from here).
@@ -348,6 +353,8 @@ bool notice_pending();
 void notice_qvfr_off_poll();
 // The glow study's step label (engine/dlss_views.h dlss_glow_study_label), when it changed.
 void notice_glow_study_poll();
+// framegen_sweep's step label (framegen_sweep_label), for a few seconds when it changed.
+void notice_framegen_sweep_poll();
 // Game Lighting Enhancement on as saved but off for this run (the optical flow takes the cars' motion: engine/
 // flow_cars.h): its notice once, at the first frame no other notice holds.
 void notice_car_light_flow_poll();

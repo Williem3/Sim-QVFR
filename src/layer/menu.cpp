@@ -692,6 +692,7 @@ const XrFrameEndInfo* menu_frame(XrSession session, const XrFrameEndInfo* info, 
     const bool method = experiment.views4 || experiment.replayCompose || game->shows_overlay();
     notice_qvfr_off_poll();  // a game's "Sim-QVFR is off" (games/qvfr_off.h), from whichever thread reported it
     notice_glow_study_poll();  // the glow study's step (a test build's [experiment] lmu_glow_trail_cycle)
+    notice_framegen_sweep_poll();  // frame generation's sweep step (a test build's [experiment] framegen_sweep)
     notice_car_light_flow_poll();  // Game Lighting Enhancement off for the optical flow, once at launch
     if (live.ini.empty() || (!method && !experiment.measure && !notice_pending()))
         return info;

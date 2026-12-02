@@ -215,6 +215,7 @@ void frame_capture_poll() {
     if (!experiment.d3d11CaptureHotkey && !experiment.pixCaptureHotkey && !experiment.replayCensusHotkey &&
         !experiment.framegen)
         return;
+    framegen_sweep_poll();  // framegen_sweep=1: its step and capture when due
     // Frame generation's glitch capture (framegen_capture=1) takes the key whether or not the game's window is in front:
     // the ace-framegen3 run's press saved nothing and left no line (ACE's window not the foreground one, the likely
     // reason); each press logged with that.

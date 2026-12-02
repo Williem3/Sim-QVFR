@@ -141,6 +141,41 @@ inline void warp_head_removal_scale(int mode, float& sx, float& sy) {
     }
 }
 
+// framegen_sweep=1 (a test, ace-framegen6b): frame generation's head removal and soft blend stepped through
+// kWarpSweepSteps settings, framegen_sweep_seconds each, from the first stats window with eyes warped; then step 1's
+// settings again ("sweep done"). Step k's settings (1-based): 1 as made + blend, 2 the head removal check's latest
+// car-attached smallest (`carBest`; 2 y flipped when it named as made, off or nothing) + blend, 3 off + blend, 4 as made
+// without the blend, 5 off without it. `why` says where step k's settings come from.
+inline constexpr int kWarpSweepSteps = 5;
+struct WarpSweepStep {
+    int headRemoval = 1;
+    bool softBlend = true;
+    const char* why = "";
+};
+inline WarpSweepStep warp_sweep_step(int k, int carBest) {
+    switch (k) {
+    case 2:
+        if (carBest >= 2 && carBest < kWarpHeadRemovalModes)
+            return {carBest, true, "the head removal check's latest car-attached smallest, the blend on"};
+        return {2, true,
+                carBest == 1   ? "the check named as made: y flipped in its place, the blend on"
+                : carBest == 0 ? "the check named off: y flipped in its place, the blend on"
+                               : "no head removal check yet: y flipped, the blend on"};
+    case 3: return {0, true, "head removal off, the blend on"};
+    case 4: return {1, false, "as made, the blend off"};
+    case 5: return {0, false, "head removal off, the blend off"};
+    default: return {1, true, "as made, the blend on (the package's settings)"};
+    }
+}
+// The step (1-kWarpSweepSteps; kWarpSweepSteps + 1 once done) `elapsedNs` after the sweep started, steps `stepNs` long.
+inline int warp_sweep_index(int64_t elapsedNs, int64_t stepNs) {
+    if (stepNs <= 0 || elapsedNs < 0)
+        return 1;
+    return static_cast<int>(std::min<int64_t>(elapsedNs / stepNs, kWarpSweepSteps)) + 1;
+}
+// The automatic capture's time into each step: 30 s, or half the step when that's shorter.
+inline int64_t warp_sweep_capture_ns(int64_t stepNs) { return std::min<int64_t>(30'000'000'000, stepNs / 2); }
+
 // The head removal check (framegen: head removal check): per texel the game's vector g, head_vector h and the swapped
 // poses' hs (render pixels of the view); the residual's length under each convention, in kWarpHeadRemovalNames' order
 // (0: |g|, the vectors pushed as they are; 1: |g - h|; ...; 6: |g - hs|). On car-attached pixels (still against the head
