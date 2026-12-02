@@ -901,6 +901,7 @@ void framegen_after(ID3D12GraphicsCommandList* l, const EyeEval& e, int eye) {
     std::memcpy(c.depthBase, db, sizeof(c.depthBase));
     std::memcpy(c.jitter, e.jitter, sizeof(c.jitter));
     std::memcpy(c.motionScale, e.motionScale, sizeof(c.motionScale));
+    c.frameTime = e.frameTime;
     c.motionName = e.motionName;
     c.depthName = e.depthName;
     fgLatest[eye] = index;

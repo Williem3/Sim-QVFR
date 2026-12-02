@@ -47,6 +47,10 @@ public:
     // The API path's focus views, drawn by the replay at the D3D12 level (focus_images.cpp), its fingerprints with them.
     simqvfr::FocusImages* focus_images() override { return &ace::focus_images(); }
 
+    // The layer's xrEndFrame count (game->frame_end each xrEndFrame, before the frame is submitted): the frame the
+    // vectors are handed over with, against the evaluation they came from (the hand-over lines).
+    void frame_end() override { ++endFrames_; }
+
     // Frame generation (the core's, layer/framegen.h): ACE's own DLSS vectors and depth, copied after each of its
     // evaluations into textures of ours (focus_ngx FramegenCopy), handed over as D3D12 textures. Only while ACE's DLSS
     // runs (made and not released); the eyes only (the focus views are the replay's, without vectors of their own).
@@ -103,6 +107,14 @@ public:
                               c.motionScale[0], c.motionScale[1]);
         }
         stale_ += out.fresh ? 0 : 1;
+        // Which frame the vectors belong to: the evaluation's number against the xrEndFrame they go out with (one
+        // evaluation per eye per frame: the numbers step by 2 a frame; a jump past that is a frame ahead or behind).
+        if (handOvers_ < 8 || handOvers_ % 900 == 0)
+            simqvfr::logf("ace framegen: hand-over %llu: eye %d, NGX evaluation %llu, the layer's xrEndFrame %llu, the "
+                          "evaluation's frame time %.2f ms, %s",
+                          static_cast<unsigned long long>(handOvers_), view, static_cast<unsigned long long>(c.sequence),
+                          static_cast<unsigned long long>(endFrames_), c.frameTime,
+                          out.fresh ? "fresh" : "NOT fresh (no new evaluation since the hand-over before)");
         if (++handOvers_ % 900 == 0)
             simqvfr::logf("ace framegen: %llu views handed over so far (%llu not fresh: no new evaluation since the one "
                           "before), %llu copies made after ACE's evaluations",
@@ -115,7 +127,7 @@ private:
     mutable std::atomic<bool> vectorsSaid_{false};
     uint64_t handed_[2] = {};
     bool said_[2] = {};
-    uint64_t handOvers_ = 0, stale_ = 0;
+    uint64_t handOvers_ = 0, stale_ = 0, endFrames_ = 0;
 };
 
 }  // namespace

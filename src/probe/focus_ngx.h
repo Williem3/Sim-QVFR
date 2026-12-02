@@ -119,6 +119,7 @@ struct FramegenCopy {
     unsigned width = 0, height = 0;  // the region copied (the eye as drawn: its render size, or its live part)
     unsigned motionBase[2] = {}, depthBase[2] = {};  // where it was in the game's textures
     float jitter[2] = {}, motionScale[2] = {1, 1};   // the game's (EyeEval)
+    float frameTime = 0;                              // the game's frame time for that evaluation (ms)
     std::string motionName, depthName;
 };
 // The latest copy of eye `eye` (false: none, off, or paused).
