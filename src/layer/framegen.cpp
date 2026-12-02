@@ -1460,7 +1460,7 @@ bool luma_texture(ID3D11Device* device, WarpPass::Luma& l, unsigned w, unsigned 
 // acquired for the slot), read back a few slots on without waiting (reactive_probe_read); once per eye a session.
 void reactive_probe(ID3D11Device* device, ID3D11DeviceContext* context, int e, ID3D11ShaderResourceView* srv) {
     WarpPass::ReactiveProbe& p = fg.warp.reactiveProbe[e];
-    if (p.done || p.pending)
+    if (!warpSettings.diag || p.done || p.pending)  // framegen_diag
         return;
     p.done = true;  // (made again only by a new session)
     Microsoft::WRL::ComPtr<ID3D11Resource> r;
@@ -1571,7 +1571,7 @@ void head_probe(ID3D11Device* device, ID3D11DeviceContext* context, int view, ID
                 ID3D11ShaderResourceView* depth, const WarpHead& head, const WarpHead& swapped, const float (&tan)[4],
                 float vecW, float vecH, float jx, float jy, const KeptFrame::Source& s) {
     WarpPass::HeadProbe& p = fg.warp.headProbe[view];
-    if (p.done || p.pending || !head.on || !vectors || !depth)
+    if (!warpSettings.diag || p.done || p.pending || !head.on || !vectors || !depth)  // framegen_diag
         return;
     float turn, move;
     head_amount(head, turn, move);
@@ -2423,20 +2423,22 @@ void log_stats() {
                  static_cast<unsigned long long>(w.focusReactiveEyes),
                  warpSettings.debug ? "; debug: yellow = held as reactive" : "");
             // The mask's bytes over the counted pixels with a mask, outside the focus box and in it (the commonest 8):
-            // which flags the game sets where (framegen_debug_reactive shows them in colour).
-            for (int b = 0; b < 2; ++b) {
+            // which flags the game sets where (framegen_debug_reactive shows them in colour). framegen_diag only.
+            for (int b = 0; b < 2 && warpSettings.diag; ++b) {
                 uint64_t nonzero = 0;
                 for (int v = 1; v < 256; ++v)
                     nonzero += w.maskHist[b][v];
                 w.maskHist[b][0] = w.maskCounted[b] > nonzero ? w.maskCounted[b] - nonzero : 0;
             }
-            logf("framegen: reactive mask bytes over the counted pixels: outside the focus box (%llu): %s; in the focus box "
+            if (warpSettings.diag)
+                logf("framegen: reactive mask bytes over the counted pixels: outside the focus box (%llu): %s; in the focus box "
                  "(%llu): %s",
                  static_cast<unsigned long long>(w.maskCounted[0]), warp_mask_top_bytes(w.maskHist[0], w.maskCounted[0], 8).c_str(),
                  static_cast<unsigned long long>(w.maskCounted[1]), warp_mask_top_bytes(w.maskHist[1], w.maskCounted[1], 8).c_str());
         }
-        // The glass mask (the scene before and after its translucent layers), its own line; once seen, every window.
-        if (w.glassEyes || w.glassSeen) {
+        // The glass mask (the scene before and after its translucent layers), its own line; once seen, every window
+        // (framegen_diag only).
+        if (warpSettings.diag && (w.glassEyes || w.glassSeen)) {
             w.glassSeen = true;
             const auto share = [](uint64_t part, uint64_t whole) {
                 return whole ? 100.0 * static_cast<double>(part) / static_cast<double>(whole) : 0.0;
@@ -2475,7 +2477,7 @@ void log_stats() {
                 if (!p.pending)
                     p.done = false;
             }
-            if (!still.empty())
+            if (!still.empty() && warpSettings.diag)
                 logf("framegen: head removal check: views %s not checked this window (the head under 0.2 deg and 2 mm "
                      "between every two real frames)",
                      still.c_str());
@@ -3585,6 +3587,8 @@ void framegen_configure(const wchar_t* ini) {
     w.glassThreshold = framegen_glass_threshold_ini(ini);
     w.headRemoval = framegen_head_removal_ini(ini);
     w.softBlend = framegen_soft_blend_ini(ini);
+    // framegen_diag=1 (or framegen_debug over 0): the diagnostic lines and their read-backs (FramegenWarpSettings::diag).
+    w.diag = w.debug > 0 || GetPrivateProfileIntW(L"experiment", L"framegen_diag", 0, ini) != 0;
     // framegen_sweep=1 (a test): head removal and the soft blend stepped by themselves (framegen_sweep_poll).
     const bool sweepOn = GetPrivateProfileIntW(L"experiment", L"framegen_sweep", 0, ini) != 0;
     const int sweepSeconds =
@@ -3621,8 +3625,11 @@ void framegen_configure(const wchar_t* ini) {
          w.glassMode, glass_mode_text(w.glassMode), w.glassThreshold);
     logf("experiment: framegen's head removal (a game whose vectors carry the head's own motion: ACE): "
          "framegen_head_removal %d, %s (live: 0 off, 1 as made, 2 y flipped, 3 x flipped, 4 halved, 5 doubled, 6 the "
-         "poses swapped); the head removal check's lines weigh them all once a stats window",
-         w.headRemoval, kWarpHeadRemovalNames[w.headRemoval]);
+         "poses swapped); the head removal check's lines weigh them all once a stats window%s",
+         w.headRemoval, kWarpHeadRemovalNames[w.headRemoval],
+         w.diag ? "" : " (with framegen_diag=1 or framegen_debug over 0: off now)");
+    logf("experiment: framegen_diag %d: the head removal check, the reactive mask's read-back and bytes, the glass line %s",
+         w.diag ? 1 : 0, w.diag ? "each stats window" : "off (framegen_diag=1 or framegen_debug over 0 for them)");
     logf("experiment: framegen_warp_soft_blend %d (live): %s", w.softBlend ? 1 : 0, soft_blend_text(w.softBlend));
     if (sweepOn)
         logf("experiment: framegen_sweep 1: %d steps of %d s (framegen_sweep_seconds) from the first stats window with "

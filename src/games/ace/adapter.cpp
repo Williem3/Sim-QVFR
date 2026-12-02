@@ -89,7 +89,7 @@ public:
         out.motionState = out.depthState = static_cast<int>(simqvfr::focus_ngx::kFramegenState);
         // The reactive mask (particles, smoke, spray: kept where frame N drew them): ACE's own DLSS bias mask, copied
         // with the eye's vectors; none for the focus views (our focus DLSS gets none: the core reads the eye's there).
-        // ace_framegen_mask: glass (the default) hands the glass inputs, flags the bias mask, both both.
+        // ace_framegen_mask: glass hands the glass inputs, flags (the default) the bias mask, both both.
         out.reactive12 = (mask & simqvfr::focus_ngx::kAceMaskFlags) ? c.reactive.texture : nullptr;
         out.reactiveState = static_cast<int>(simqvfr::focus_ngx::kFramegenState);
         // The glass inputs (FramegenGlass): the view's scene before and after its translucent layers; the core's warp
@@ -231,7 +231,7 @@ private:
         }
         wchar_t text[32] = {};
         if (!ini.empty())
-            GetPrivateProfileStringW(L"experiment", L"ace_framegen_mask", L"glass", text, 32, ini.c_str());
+            GetPrivateProfileStringW(L"experiment", L"ace_framegen_mask", L"flags", text, 32, ini.c_str());
         const int mask = simqvfr::focus_ngx::ace_framegen_mask_of(text);
         if (mask != mask_ || !maskSaid_) {
             simqvfr::logf("%sace framegen: ace_framegen_mask=%s: %s", maskSaid_ ? "live: " : "experiment: ",
@@ -249,7 +249,7 @@ private:
         return mask_;
     }
     ULONGLONG maskReadAt_ = 0;
-    int mask_ = simqvfr::focus_ngx::kAceMaskGlass;
+    int mask_ = simqvfr::focus_ngx::kAceMaskFlags;
     bool maskSaid_ = false;
     std::string glassSaid_[4];
     uint64_t noGlass_[2] = {};

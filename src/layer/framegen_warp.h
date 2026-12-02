@@ -76,20 +76,20 @@ struct FramegenWarpSettings {
     // value (warp_reactive_weight).
     float reactiveThreshold = 0.1f;
     // The reactive mask read as the game's bit flags (framegen_reactive_bits, live; warp_reactive_bits_of): 0 off
-    // (nothing held, the default), 1-255 a texel held fully where its byte has one of these bits (a one-texel bilinear
+    // (nothing held), 1-255 (0xff the default: any flag held; ACE's dash screens, side cameras and mirror) a texel held fully where its byte has one of these bits (a one-texel bilinear
     // feather, no partial values blended in), kWarpReactiveThresholdMode the old threshold on its value
     // (reactiveThreshold). ACE's DLSS bias mask post_process_flags is a flags texture: read as a value, a flag like 0x20
     // gave a hold of 0.125, frame N's pixel blended with the warped one (the ace-framegen3 run's double image on a
     // rain-covered windshield).
-    int reactiveBits = 0;
+    int reactiveBits = 0xff;  // kWarpReactiveBitsDefault
     // framegen_debug_reactive=1 (live): the generated frames tinted by the mask's flags, a colour per bit
     // (kWarpReactiveBitColours), half over the image, whatever reactiveBits holds; and the glass mask cyan.
     bool debugReactive = false;
     // The glass mask (games/adapter.h FramegenView::glassOpaque / glassComposed: the scene before and after its
     // translucent layers; warp_glass_value): framegen_glass_mode (live; warp_glass_mode_of) 0 warped as everything else,
     // 1 held at frame N where its value is over glassThreshold (binary, a one-texel bilinear edge), 2 two layers (the
-    // scene behind warped, frame N's glass over it unwarped: not made yet, run as 1, said in the log).
-    int glassMode = 1;
+    // scene behind warped, frame N's glass over it unwarped: not made yet, run as 1, said in the log). 0 the default.
+    int glassMode = 0;
     float glassThreshold = 0.15f;  // framegen_glass_threshold (live; warp_glass_threshold_of)
     // framegen_head_removal (live; warp_head_removal_of): how the head's own motion is taken out of a game's vectors that
     // carry it (FramegenView::headRemoved false: ACE). 1 as made (head_vector subtracted), 0 off (the game's vectors
@@ -101,6 +101,10 @@ struct FramegenWarpSettings {
     // surfaces come apart (disoccluded: the suppression's blend); 0 not: the warped pixel alone there (the colour check,
     // the UI, the reactive flags and the glass still hold). Isolates that blend as the ghost's maker in one run.
     bool softBlend = true;
+    // The diagnostic lines and their read-backs (framegen_diag=1, or framegen_debug over 0): the head removal check, the
+    // reactive mask's read-back and its bytes over the counted pixels, the glass mask's line, each stats window. Off by
+    // default so a normal log stays short; the stats, reactive and stall lines stay.
+    bool diag = false;
 };
 
 // framegen_head_removal's modes (warp_head_removal_of), the head removal check's variants in the same order after "off"
@@ -348,14 +352,16 @@ inline float warp_glass_value(const float (&composed)[3], const float (&opaque)[
     return std::clamp(d / (std::max(c, o) + 1e-3f), 0.0f, 1.0f);
 }
 inline constexpr float kWarpGlassThreshold = 0.15f;
-// framegen_glass_mode's text: 0, 1 or 2 (held to them); "warp" 0, "hold" 1, "layers" 2; missing or not a number: 1.
+// framegen_glass_mode's text: 0, 1 or 2 (held to them); "warp" 0, "hold" 1, "layers" 2; missing or not a number: 0
+// (nothing held: the ace-framegen6c sweep showed no gain from the hold, and the windshield's double image is there with
+// frame generation off too).
 inline int warp_glass_mode_of(const wchar_t* text) {
     if (!text)
-        return 1;
+        return 0;
     while (*text == L' ' || *text == L'\t')
         ++text;
     if (!*text)
-        return 1;
+        return 0;
     if (_wcsnicmp(text, L"warp", 4) == 0)
         return 0;
     if (_wcsnicmp(text, L"hold", 4) == 0)
@@ -365,7 +371,7 @@ inline int warp_glass_mode_of(const wchar_t* text) {
     wchar_t* end = nullptr;
     const long v = std::wcstol(text, &end, 10);
     if (end == text)
-        return 1;
+        return 0;
     return static_cast<int>(std::clamp(v, 0L, 2L));
 }
 // The mode the warp runs (2, two layers, isn't made: run as 1).
@@ -462,21 +468,22 @@ inline float warp_reactive_threshold_of(const wchar_t* text) {
 }
 
 // framegen_reactive_bits's text as reactiveBits: a byte, decimal or 0x hex (held to 0-255); "threshold" or a negative
-// number: kWarpReactiveThresholdMode; missing or not a number: 0 (off).
+// number: kWarpReactiveThresholdMode; missing or not a number: 0xff (any flag held; "0" turns it off).
 inline constexpr int kWarpReactiveThresholdMode = -1;
+inline constexpr int kWarpReactiveBitsDefault = 0xff;
 inline int warp_reactive_bits_of(const wchar_t* text) {
     if (!text)
-        return 0;
+        return kWarpReactiveBitsDefault;
     while (*text == L' ' || *text == L'\t')
         ++text;
     if (!*text)
-        return 0;
+        return kWarpReactiveBitsDefault;
     if (_wcsnicmp(text, L"threshold", 9) == 0)
         return kWarpReactiveThresholdMode;
     wchar_t* end = nullptr;
     const long v = std::wcstol(text, &end, 0);
     if (end == text)
-        return 0;
+        return kWarpReactiveBitsDefault;
     return v < 0 ? kWarpReactiveThresholdMode : static_cast<int>(std::min(v, 255L));
 }
 // A texel's byte as the bit-flag hold reads it: held (1) where it has one of `bits`.

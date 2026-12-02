@@ -57,11 +57,11 @@ int SIM_QVFR_TEST_MAIN() {
     check(ace_framegen_mask_of(L"glass") == kAceMaskGlass && ace_framegen_mask_of(L"Flags") == kAceMaskFlags &&
               ace_framegen_mask_of(L" both") == (kAceMaskGlass | kAceMaskFlags),
           "ace_framegen_mask: glass, flags, both (any case, leading blanks)");
-    check(ace_framegen_mask_of(L"") == kAceMaskGlass && ace_framegen_mask_of(nullptr) == kAceMaskGlass &&
-              ace_framegen_mask_of(L"smoke") == kAceMaskGlass,
-          "ace_framegen_mask: missing or unknown: glass (the default)");
+    check(ace_framegen_mask_of(L"") == kAceMaskFlags && ace_framegen_mask_of(nullptr) == kAceMaskFlags &&
+              ace_framegen_mask_of(L"smoke") == kAceMaskFlags,
+          "ace_framegen_mask: missing or unknown: flags (the default)");
     check(ace_framegen_mask_of(L"2") == kAceMaskFlags && ace_framegen_mask_of(L"3") == 3 && ace_framegen_mask_of(L"1 ; x") == 1 &&
-              ace_framegen_mask_of(L"4") == kAceMaskGlass,
+              ace_framegen_mask_of(L"4") == kAceMaskFlags,
           "ace_framegen_mask: 1-3 as its bits, others the default");
     check(std::string(ace_framegen_mask_name(3)) == "both" && std::string(ace_framegen_mask_name(kAceMaskFlags)) == "flags" &&
               std::string(ace_framegen_mask_name(kAceMaskGlass)) == "glass",

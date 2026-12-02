@@ -1052,14 +1052,14 @@ int SIM_QVFR_TEST_MAIN() {
             const float hot[3] = {50.0f, 0, 0};
             check(warp_glass_value(hot, dark) <= 1.0f && warp_glass_value(dark, hot) <= 1.0f, "glass: held to 0-1");
         }
-        check(FramegenWarpSettings{}.glassMode == 1 && FramegenWarpSettings{}.glassThreshold == kWarpGlassThreshold,
-              "glass: held at frame N (mode 1) by default, threshold 0.15");
+        check(FramegenWarpSettings{}.glassMode == 0 && FramegenWarpSettings{}.glassThreshold == kWarpGlassThreshold,
+              "glass: warped as everything else (mode 0) by default, threshold 0.15");
         check(warp_glass_mode_of(L"0") == 0 && warp_glass_mode_of(L"1") == 1 && warp_glass_mode_of(L"2") == 2 &&
                   warp_glass_mode_of(L"7") == 2 && warp_glass_mode_of(L"-3") == 0,
               "glass mode: 0-2, held to them");
         check(warp_glass_mode_of(L"warp") == 0 && warp_glass_mode_of(L" hold") == 1 && warp_glass_mode_of(L"layers") == 2 &&
-                  warp_glass_mode_of(L"") == 1 && warp_glass_mode_of(nullptr) == 1 && warp_glass_mode_of(L"x") == 1,
-              "glass mode: by name; missing or not a number: 1");
+                  warp_glass_mode_of(L"") == 0 && warp_glass_mode_of(nullptr) == 0 && warp_glass_mode_of(L"x") == 0,
+              "glass mode: by name; missing or not a number: 0");
         check(warp_glass_mode_run(0) == 0 && warp_glass_mode_run(1) == 1 && warp_glass_mode_run(2) == 1,
               "glass mode: two layers not made: run as hold");
         // framegen_head_removal and the head removal check (ace-framegen6).
@@ -1157,14 +1157,15 @@ int SIM_QVFR_TEST_MAIN() {
         check(kWarpGlassOffset == kWarpCounters + 512 && kWarpCountsTotal == kWarpGlassOffset + 8,
               "glass: its 8 counters after the histogram");
         // framegen_reactive_bits: the mask read as the game's bit flags (ACE's post_process_flags).
-        check(FramegenWarpSettings{}.reactiveBits == 0 && !FramegenWarpSettings{}.debugReactive,
-              "reactive bits: off by default (nothing held), no tint");
+        check(FramegenWarpSettings{}.reactiveBits == 0xff && kWarpReactiveBitsDefault == 0xff &&
+                  !FramegenWarpSettings{}.debugReactive && !FramegenWarpSettings{}.diag,
+              "reactive bits: any flag held by default (0xff), no tint, no diagnostic lines");
         check(warp_reactive_bits_of(L"0x20") == 0x20 && warp_reactive_bits_of(L"32") == 32 &&
                   warp_reactive_bits_of(L" 0x0C") == 12 && warp_reactive_bits_of(L"511") == 255,
               "reactive bits: decimal or hex, held to a byte");
-        check(warp_reactive_bits_of(L"") == 0 && warp_reactive_bits_of(nullptr) == 0 && warp_reactive_bits_of(L"abc") == 0 &&
-                  warp_reactive_bits_of(L"0") == 0,
-              "reactive bits: missing or not a number: off");
+        check(warp_reactive_bits_of(L"") == 0xff && warp_reactive_bits_of(nullptr) == 0xff &&
+                  warp_reactive_bits_of(L"abc") == 0xff && warp_reactive_bits_of(L"0") == 0,
+              "reactive bits: missing or not a number: 0xff; 0 off");
         check(warp_reactive_bits_of(L"threshold") == kWarpReactiveThresholdMode &&
                   warp_reactive_bits_of(L"-1") == kWarpReactiveThresholdMode,
               "reactive bits: 'threshold' or negative: the old threshold on the value");
