@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <cwctype>
@@ -812,6 +813,136 @@ struct FgStage {
     unsigned w = 0, h = 0;
 } fgStage;
 
+// Frame generation's copies timed on the game's own list (the 'ace framegen cost' line, ace-framegen-trim1): a timestamp
+// before and after each call's copies, resolved on that list into a readback ring, read when its slot comes round again
+// (kStampRing calls on: long done on the GPU), summed by kind and logged every kStampLogMs. The layer's 'framegen cost'
+// line has the slot's own work (the warp, on the game's queue through D3D11On12).
+constexpr UINT kStampRing = 64;  // pairs of timestamps
+constexpr ULONGLONG kStampLogMs = 30000;
+enum StampKind { kStampNone, kStampEyes, kStampFocus, kStampKinds };
+struct FgStamps {
+    ID3D12QueryHeap* heap = nullptr;   // (references held for the process)
+    ID3D12Resource* readback = nullptr;
+    UINT64 frequency = 0;
+    bool failed = false;
+    int kind[kStampRing] = {};
+    UINT next = 0;
+    double sumMs[kStampKinds] = {};
+    uint64_t count[kStampKinds] = {};
+    ULONGLONG since = 0;
+} fgStamps;
+SRWLOCK fgStampLock = SRWLOCK_INIT;
+
+// The heap, its readback and the queue's timestamp frequency (a direct queue of our own asked once, let go), made at the
+// first copy. False: not to be had (logged once; the copies run untimed).
+bool stamps_ready(ID3D12GraphicsCommandList* l) {
+    FgStamps& s = fgStamps;
+    if (s.heap)
+        return true;
+    if (s.failed)
+        return false;
+    s.failed = true;
+    ID3D12Device* device = nullptr;
+    if (FAILED(l->GetDevice(IID_PPV_ARGS(&device))) || !device)
+        return false;
+    D3D12_QUERY_HEAP_DESC qh{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, kStampRing * 2, 0};
+    D3D12_HEAP_PROPERTIES rb{D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC bd{};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = kStampRing * 2 * sizeof(UINT64);
+    bd.Height = bd.DepthOrArraySize = bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
+    ID3D12CommandQueue* queue = nullptr;
+    const bool ok = SUCCEEDED(device->CreateQueryHeap(&qh, IID_PPV_ARGS(&s.heap))) &&
+                    SUCCEEDED(device->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                              nullptr, IID_PPV_ARGS(&s.readback))) &&
+                    SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) &&
+                    SUCCEEDED(queue->GetTimestampFrequency(&s.frequency)) && s.frequency;
+    if (queue)
+        queue->Release();
+    device->Release();
+    if (!ok) {
+        if (s.heap)
+            s.heap->Release();
+        if (s.readback)
+            s.readback->Release();
+        s.heap = nullptr;
+        s.readback = nullptr;
+        log_line("ace framegen cost: the copies' timestamps couldn't be made: no 'ace framegen cost' line");
+        return false;
+    }
+    s.failed = false;
+    s.since = GetTickCount64();
+    return true;
+}
+
+// Slot `i`'s pair read back (its timestamps long done) into the sums. Under fgStampLock.
+void stamps_take(UINT i) {
+    FgStamps& s = fgStamps;
+    if (s.kind[i] == kStampNone)
+        return;
+    const D3D12_RANGE range{i * 2 * sizeof(UINT64), (i * 2 + 2) * sizeof(UINT64)};
+    void* p = nullptr;
+    if (SUCCEEDED(s.readback->Map(0, &range, &p)) && p) {
+        const auto* t = reinterpret_cast<const UINT64*>(static_cast<const std::byte*>(p) + range.Begin);
+        if (t[1] >= t[0] && t[0]) {
+            s.sumMs[s.kind[i]] += static_cast<double>(t[1] - t[0]) * 1000.0 / static_cast<double>(s.frequency);
+            ++s.count[s.kind[i]];
+        }
+        const D3D12_RANGE none{0, 0};
+        s.readback->Unmap(0, &none);
+    }
+    s.kind[i] = kStampNone;
+}
+
+// The line every kStampLogMs. Under fgStampLock.
+void stamps_log() {
+    FgStamps& s = fgStamps;
+    const ULONGLONG now = GetTickCount64();
+    if (now - s.since < kStampLogMs || (!s.count[kStampEyes] && !s.count[kStampFocus]))
+        return;
+    const auto per = [&s](int k) { return s.count[k] ? s.sumMs[k] / static_cast<double>(s.count[k]) : 0.0; };
+    logf("ace framegen cost: GPU on the game's own list over the last %.0f s: the eyes' copies after the game's DLSS %.3f "
+         "ms a call (%llu calls, one per eye a frame: vectors, depth, the bias mask, the glass inputs when asked), the "
+         "focus views' copies after our focus DLSS %.3f ms a call (%llu calls, one a frame: both views' vectors, the "
+         "depth-stencil twin whole into a stage then its two halves, the glass inputs when asked): about %.3f ms a real "
+         "frame (inside the game's GPU time, not the layer's 'framegen cost')",
+         static_cast<double>(now - s.since) / 1000.0, per(kStampEyes), static_cast<unsigned long long>(s.count[kStampEyes]),
+         per(kStampFocus), static_cast<unsigned long long>(s.count[kStampFocus]), 2 * per(kStampEyes) + per(kStampFocus));
+    for (int k = 0; k < kStampKinds; ++k)
+        s.sumMs[k] = 0, s.count[k] = 0;
+    s.since = now;
+}
+
+// The copies' start on `l` (their kind): the pair's slot, or -1 (not timed).
+int stamp_begin(ID3D12GraphicsCommandList* l, StampKind kind) {
+    AcquireSRWLockExclusive(&fgStampLock);
+    int slot = -1;
+    if (stamps_ready(l)) {
+        FgStamps& s = fgStamps;
+        const UINT i = s.next;
+        stamps_take(i);  // its last pair, kStampRing calls ago
+        stamps_log();
+        l->EndQuery(s.heap, D3D12_QUERY_TYPE_TIMESTAMP, i * 2);
+        s.kind[i] = kind;
+        s.next = (i + 1) % kStampRing;
+        slot = static_cast<int>(i);
+    }
+    ReleaseSRWLockExclusive(&fgStampLock);
+    return slot;
+}
+
+// The copies' end on `l`, the pair resolved into the readback.
+void stamp_end(ID3D12GraphicsCommandList* l, int slot) {
+    if (slot < 0)
+        return;
+    const UINT i = static_cast<UINT>(slot);
+    l->EndQuery(fgStamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, i * 2 + 1);
+    l->ResolveQueryData(fgStamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, i * 2, 2, fgStamps.readback, i * 2 * sizeof(UINT64));
+}
+
 // The replaced textures whose 64 evaluations have passed, released. Under `lock`.
 void fg_release_due(uint64_t now) {
     for (size_t i = 0; i < fgOld.size();)
@@ -1011,6 +1142,7 @@ void framegen_after(ID3D12GraphicsCommandList* l, const EyeEval& e, int eye) {
         int state;
     } copies[5] = {{e.motion, m, mb, ms}, {e.depth, d, db, ds}, {e.bias, r, rb, bs}, {opaque, go, gb, os},
                    {e.color, gc, gb, cs}};
+    const int stamp = stamp_begin(l, kStampEyes);  // (the 'ace framegen cost' line)
     for (const auto& c : copies) {
         if (!c.ours)
             continue;
@@ -1025,6 +1157,7 @@ void framegen_after(ID3D12GraphicsCommandList* l, const EyeEval& e, int eye) {
         if (!readable)
             move(l, c.game, D3D12_RESOURCE_STATE_COPY_SOURCE, was);
     }
+    stamp_end(l, stamp);
     AcquireSRWLockExclusive(&lock);
     FramegenCopy& c = s.copy;
     c.sequence = e.sequence;
@@ -1218,6 +1351,7 @@ void framegen_focus_after(ID3D12GraphicsCommandList* l, const FocusSource& f) {
         copy_region(l, ours, 0, 0, src, b[0], b[1], w, h);
         transition(l, ours, D3D12_RESOURCE_STATE_COPY_DEST, kFramegenState);
     };
+    const int stamp = stamp_begin(l, kStampFocus);  // (the 'ace framegen cost' line)
     from_state(f.motion, f.motionState, true);
     for (int e = 0; e < 2; ++e)
         into_ours(m[e], f.motion, f.base[e]);
@@ -1257,6 +1391,7 @@ void framegen_focus_after(ID3D12GraphicsCommandList* l, const FocusSource& f) {
             from_state(f.colour, f.colourState, false);
         }
     }
+    stamp_end(l, stamp);
     AcquireSRWLockExclusive(&lock);
     for (int e = 0; e < 2; ++e) {
         FramegenCopy& c = fgRing[2 + e][index[e]].copy;

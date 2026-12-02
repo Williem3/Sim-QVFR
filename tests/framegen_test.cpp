@@ -243,7 +243,11 @@ int SIM_QVFR_TEST_MAIN() {
         check(framegen_block(g) == FramegenBlock::AutomaticIdle, "idle while Automatic finds the full rate held");
         g.sweepOff = true;
         check(framegen_block(g) == FramegenBlock::SweepOff, "off for the sweep's frame generation off step");
+        g.menuOff = true;
+        check(framegen_block(g) == FramegenBlock::SweepOff, "the sweep's off step before the menu's Off");
         g.sweepOff = false;
+        check(framegen_block(g) == FramegenBlock::MenuOff, "off live for the menu's Off (before Automatic's idle)");
+        g.menuOff = false;
         g.automaticIdle = false;
         check(framegen_block(g) == FramegenBlock::Failed, "off after the generated frames failed");
         g.failed = false;
@@ -1209,6 +1213,23 @@ int SIM_QVFR_TEST_MAIN() {
                   "sweep: a step each period, then done");
             check(warp_sweep_capture_ns(60 * kS) == 30 * kS && warp_sweep_capture_ns(20 * kS) == 10 * kS,
                   "sweep: the capture 30 s in, or half a shorter step");
+        }
+        {  // framegen_sweep=1: the trims' A/B (ace-framegen-trim1)
+            bool steps = true;
+            for (int k = 1; k <= kWarpSweepSteps; ++k) {
+                const WarpSweepStep st = warp_sweep_step(k, kWarpSweepTrims);
+                const bool off = k == 3 || k == 6, untrimmed = k == 2 || k == 5;
+                steps = steps && st.frameGen == !off && st.glassMode == -1 && st.trims == (off ? -1 : untrimmed ? 0 : 1);
+            }
+            check(steps, "trim sweep: 1 and 4 trims on, 2 and 5 trims off, 3 and 6 frame generation off, glass left");
+            check(warp_sweep_kind_of(0) == 0 && warp_sweep_kind_of(1) == kWarpSweepTrims &&
+                      warp_sweep_kind_of(2) == kWarpSweepGlass && warp_sweep_kind_of(3) == 0 && warp_sweep_kind_of(-1) == 0,
+                  "framegen_sweep: 1 the trims, 2 the glass, others off");
+            check(warp_sweep_step(1).glassMode == 0 && warp_sweep_step(1).trims == -1, "the glass sweep by default, trims left");
+            const FramegenWarpSettings d;
+            check(d.trimCounts && d.trimFlush && d.trimGuard, "trims: on by default");
+            check(warp_count_every(kWarpCountMaskDefault) == 16 && warp_count_every(kWarpCountMaskTrimmed) == 256,
+                  "counted pixels: every 16th (4x4), trimmed every 256th (16x16)");
         }
         {
             float sx, sy;

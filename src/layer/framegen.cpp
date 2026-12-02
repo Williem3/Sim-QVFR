@@ -213,6 +213,121 @@ struct GpuTiming {
 
 FramegenWarpSettings warpSettings;  // framegen_configure (launch)
 
+// framegen_sweep=1's step with every trim off (FramegenWarpSettings::trimCounts and the rest; the sweep's A/B).
+std::atomic<bool> sweepTrimsOff{false};
+// Turned off live: [experiment] framegen=0 re-read while a session launched with it on runs (the headset menu's Mode
+// Off, the launcher's switch): FramegenBlock::MenuOff at the game's next xrWaitFrame, the same live disarm as the
+// sweep's off step; on again live when it reads 1.
+std::atomic<bool> menuOff{false};
+// A trim in effect now: the D3D12 backend's (ACE's), its ini switch on, not the sweep's untrimmed step.
+bool trim_on(bool iniSwitch) {
+    return iniSwitch && framegen_d3d12_active() && !sweepTrimsOff.load(std::memory_order_relaxed);
+}
+
+// The slot's GPU cost by part (framegen: cost lines): D3D11 timestamps between its parts, read back a few slots later
+// without waiting. A slot's marks each close the part before them (cost_mark).
+enum CostPart { kCostSetup, kCostPush, kCostWarp, kCostLuma, kCostCapture, kCostCounts, kCostRelease, kCostParts };
+constexpr const char* kCostPartNames[kCostParts] = {
+    "setup (the inputs' and the output's D3D11On12 acquire, state, counters zeroed)",
+    "push maps (outer and focus, per eye)",
+    "warp (the main pass over each eye's output)",
+    "luma (the colour check's half-size luma, once per real frame)",
+    "capture (framegen_capture's images)",
+    "counters' copy",
+    "release (D3D11On12's release before the flush; with framegen_trim_flush on, outside the timed span)"};
+struct CostTimer {
+    static constexpr int kRing = 4, kMarks = 32;
+    struct Set {
+        Microsoft::WRL::ComPtr<ID3D11Query> disjoint, stamp[kMarks];
+        int part[kMarks] = {};  // the part each mark closes (its first: the start)
+        int marks = 0;
+        bool issued = false;
+    } sets[kRing];
+    int next = 0, open = -1;
+    bool failed = false;
+    double sumMs[kCostParts] = {};
+    double totalMs = 0;
+    uint64_t slots = 0;
+    ID3D11DeviceContext* context = nullptr;  // the open set's
+    ID3D11Device* device = nullptr;
+} cost;
+
+void cost_read(ID3D11DeviceContext* context) {
+    for (CostTimer::Set& s : cost.sets) {
+        if (!s.issued)
+            continue;
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT d{};
+        if (context->GetData(s.disjoint.Get(), &d, sizeof(d), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK)
+            continue;
+        UINT64 t[CostTimer::kMarks] = {};
+        bool all = true;
+        for (int i = 0; i < s.marks && all; ++i)
+            all = context->GetData(s.stamp[i].Get(), &t[i], sizeof(t[i]), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK;
+        if (!all)
+            continue;
+        s.issued = false;
+        if (d.Disjoint || !d.Frequency || s.marks < 2)
+            continue;
+        const double toMs = 1000.0 / static_cast<double>(d.Frequency);
+        for (int i = 1; i < s.marks; ++i)
+            if (t[i] >= t[i - 1])
+                cost.sumMs[s.part[i]] += static_cast<double>(t[i] - t[i - 1]) * toMs;
+        if (t[s.marks - 1] >= t[0])
+            cost.totalMs += static_cast<double>(t[s.marks - 1] - t[0]) * toMs;
+        ++cost.slots;
+    }
+}
+
+// The slot's first mark (its start), on `context`. Nothing timed when the ring's next set is still in flight.
+void cost_begin(ID3D11Device* device, ID3D11DeviceContext* context) {
+    cost.open = -1;
+    if (cost.failed)
+        return;
+    cost_read(context);
+    CostTimer::Set& s = cost.sets[cost.next];
+    if (s.issued)
+        return;
+    if (!s.disjoint) {
+        D3D11_QUERY_DESC q{D3D11_QUERY_TIMESTAMP_DISJOINT, 0}, t{D3D11_QUERY_TIMESTAMP, 0};
+        bool ok = SUCCEEDED(device->CreateQuery(&q, &s.disjoint));
+        for (int i = 0; i < CostTimer::kMarks && ok; ++i)
+            ok = SUCCEEDED(device->CreateQuery(&t, &s.stamp[i]));
+        if (!ok) {
+            cost.failed = true;
+            log_line("framegen: cost: the timestamp queries couldn't be made: no cost lines");
+            return;
+        }
+    }
+    cost.open = cost.next;
+    cost.next = (cost.next + 1) % CostTimer::kRing;
+    cost.context = context;
+    cost.device = device;
+    context->Begin(s.disjoint.Get());
+    s.marks = 0;
+    context->End(s.stamp[s.marks].Get());
+    s.part[s.marks++] = kCostSetup;
+}
+
+// The GPU work since the mark before counted as `part`.
+void cost_mark(CostPart part) {
+    if (cost.open < 0)
+        return;
+    CostTimer::Set& s = cost.sets[cost.open];
+    if (s.marks >= CostTimer::kMarks)
+        return;
+    cost.context->End(s.stamp[s.marks].Get());
+    s.part[s.marks++] = part;
+}
+
+void cost_end() {
+    if (cost.open < 0)
+        return;
+    CostTimer::Set& s = cost.sets[cost.open];
+    cost.context->End(s.disjoint.Get());
+    s.issued = true;
+    cost.open = -1;
+}
+
 // How the reactive mask holds frame N's pixel (FramegenWarpSettings::reactiveBits), for the log.
 std::string reactive_mode_text(int bits, float threshold) {
     char t[160];
@@ -353,6 +468,7 @@ struct WarpPass {
     };
     Luma luma[2][2];
     uint64_t inPlace = 0;  // of the warped, drawn into the output chain itself
+    unsigned countEvery = 16;  // the counted pixels: one in this many (the last slot's: framegen_trim_counts 256)
     // Of the views pushed, with the head's own motion taken out of their vectors; and those whose vectors carry it but
     // the frame before's pose wasn't kept (pushed with it in).
     uint64_t headTakenOut = 0, headLeftIn = 0;
@@ -387,6 +503,7 @@ struct WarpConstants {
     float glass[4];   // the glass mask: the outer view's inputs on, the focus view's on, the threshold, the mode run
     float hmVar[4];   // push_ps: head_vector's factor x, y (framegen_head_removal), z 1 subtracted
     float diag[4];    // diag_ps: the image (0 the game's vectors, 1 head_vector, 2 the push), the view (0 outer, 1 focus)
+    float cnt[4];     // ps: the counted pixels' mask (0 the shader's default 3; trimCounts kWarpCountMaskTrimmed)
 };
 
 struct Framegen {
@@ -518,6 +635,7 @@ struct Framegen {
     // but the atomics).
     struct Sweep {
         bool on = false;
+        int kind = 0;                       // framegen_sweep's (kWarpSweepTrims, kWarpSweepGlass)
         int64_t stepNs = 60'000'000'000;   // framegen_sweep_seconds
         std::atomic<bool> armed = false;    // a stats window with eyes warped (log_stats)
         std::atomic<bool> off = false;      // this step's frame generation off (framegen_wait: FramegenBlock::SweepOff)
@@ -1859,6 +1977,10 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
         c.jit[2] = s.jitter[2], c.jit[3] = s.jitter[3];
         ++w.focusWarped;
     }
+    cost_mark(kCostPush);
+    // The warp's counted pixels (its statistics): every 16th each way with framegen_trim_counts on the D3D12 backend.
+    c.cnt[0] = trim_on(warpSettings.trimCounts) ? static_cast<float>(kWarpCountMaskTrimmed) : 0.0f;
+    w.countEvery = warp_count_every(c.cnt[0] > 0 ? kWarpCountMaskTrimmed : kWarpCountMaskDefault);
     // The colour check: the real frame before N's luma, kept at its first warp, with the head's turn since.
     const unsigned lumaW = (static_cast<unsigned>(g.outW) + 1) / 2, lumaH = (static_cast<unsigned>(g.outH) + 1) / 2;
     int before = -1;
@@ -1962,6 +2084,7 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
     ID3D11ShaderResourceView* none[13] = {};
     context->PSSetShaderResources(0, 13, none);
     context->OMSetRenderTargets(0, nullptr, nullptr);
+    cost_mark(kCostWarp);
     // The glitch capture's diagnostic images over its crop (the game's vectors, head_vector, the push, the path map):
     // the focus view's pass with its own head and scale (the warp's constants with the focus view's head_vector terms).
     if (warpSettings.capture) {
@@ -1973,6 +2096,7 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
             dc.misc[1] = s.focusScale[1];
         }
         diag_slot(device, context, s, c, focus ? &dc : nullptr, in);
+        cost_mark(kCostCapture);
     }
     ++w.warped;
     const_cast<KeptFrame::Source&>(s).headed = c.head[3] > 0;
@@ -2004,9 +2128,12 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
             l.time = fg.realTime;
             std::memcpy(l.orientation, s.orientation, sizeof(l.orientation));
         }
+        cost_mark(kCostLuma);
     }
-    if (warpSettings.capture)
+    if (warpSettings.capture) {
         snap_slot(device, context, s, c, colour.Get(), target, format, x, y);
+        cost_mark(kCostCapture);
+    }
     return true;
 }
 
@@ -2025,6 +2152,11 @@ void copy_kept(XrSession session) {
     device->GetImmediateContext(&context);
     const context_hooks::Bypass ours;  // the game adapter's context hooks don't take the layer's copies for the game's
     const bool on12 = framegen_d3d12_active();
+    // The slot's parts timed (the D3D12 backend: its own context; framegen: cost), from before the inputs' acquire.
+    if (on12)
+        cost_begin(device, context.Get());
+    const bool trimFlush = on12 && trim_on(warpSettings.trimFlush);
+    const bool trimGuard = on12 && trim_on(warpSettings.trimGuard);
     if (on12) {  // D3D12: what the slot reads, acquired for the D3D11 work (framegen_d3d12.h)
         std::vector<ID3D11Resource*> used;
         for (const KeptFrame::Source& s : k.sources) {
@@ -2048,7 +2180,14 @@ void copy_kept(XrSession session) {
         anyWarp |= s.warp;
     anyWarp = anyWarp && warp_ready(device);
     std::optional<D3D11StateGuard> guard;
-    if (anyWarp) {
+    if (anyWarp && trimGuard) {
+        // framegen_trim_guard: the D3D11On12 context is the layer's own (nothing of the game's on it): cleared, not
+        // saved and restored.
+        context->ClearState();
+        warp_counts_read(context.Get());
+        static const uint32_t zero[kWarpCountsTotal] = {};
+        context->UpdateSubresource(fg.warp.counts.Get(), 0, nullptr, zero, 0, 0);
+    } else if (anyWarp) {
         d3d11_state::Spec spec;
         spec.parts = d3d11_state::kAll;
         spec.vsCb = spec.psCb = spec.csCb = {0, D3D11StateGuard::kCbs};
@@ -2077,6 +2216,26 @@ void copy_kept(XrSession session) {
         for (KeptFrame::Source& s : k.sources)
             if (s.warp && s.original.imageArrayIndex == 0)
                 inPlace.push_back(&s);
+    // The slot's last GPU commands: this slot's counts copied for their read-back, the timers ended. Once; with
+    // framegen_trim_flush before the output's release (its flush then the slot's only one), else at the slot's end.
+    bool finished = false;
+    const auto finish = [&] {
+        if (finished)
+            return;
+        finished = true;
+        if (anyWarp) {  // this slot's counts, read back a few slots on
+            WarpPass& w = fg.warp;
+            if (!w.pending[w.next]) {
+                context->CopyResource(w.read[w.next].Get(), w.counts.Get());
+                w.readSeq[w.next] = fg.ringCount;  // this slot's ring entry (ring_add after the runtime's xrEndFrame)
+                w.pending[w.next] = true;
+                w.next = (w.next + 1) % WarpPass::kReads;
+            }
+        }
+        cost_mark(kCostCounts);
+        gpu_timing_end(fg.gpu, context.Get(), timing);
+        cost_end();
+    };
     if (!inPlace.empty()) {
         const XrSwapchain out = inPlace[0]->original.swapchain;
         ID3D11Texture2D* target = nullptr;
@@ -2084,6 +2243,7 @@ void copy_kept(XrSession session) {
         for (const KeptFrame::Source* s : inPlace)
             sameChain &= s->original.swapchain == out;
         if (sameChain && (target = on12 ? framegen_d3d12_acquire(out) : v4d3d11_framegen_acquire(out)) != nullptr) {
+            cost_mark(kCostSetup);
             for (KeptFrame::Source* s : inPlace) {
                 const XrRect2Di& r = s->original.imageRect;
                 if (!warp_draw(device, context.Get(), *s, target, s->format, r.offset.x, r.offset.y)) {
@@ -2107,6 +2267,8 @@ void copy_kept(XrSession session) {
                 if (on12)
                     framegen_d3d12_in_place(true);
             }
+            if (on12 && trimFlush)
+                finish();  // the slot's last commands go with the release's flush (framegen_trim_flush)
             if (on12)
                 framegen_d3d12_release(out);  // the slot's work flushed to the game's queue first
             else
@@ -2192,17 +2354,12 @@ void copy_kept(XrSession session) {
         }
         next.ReleaseSwapchainImage(c->chain, &release);
     }
-    if (anyWarp) {  // this slot's counts, read back a few slots on
-        WarpPass& w = fg.warp;
-        if (!w.pending[w.next]) {
-            context->CopyResource(w.read[w.next].Get(), w.counts.Get());
-            w.readSeq[w.next] = fg.ringCount;  // this slot's ring entry (ring_add after the runtime's xrEndFrame)
-            w.pending[w.next] = true;
-            w.next = (w.next + 1) % WarpPass::kReads;
-        }
-    }
-    gpu_timing_end(fg.gpu, context.Get(), timing);
-    framegen_d3d12_slot_end();  // D3D12: anything still acquired released, the rest of the slot flushed
+    if (!finished)
+        cost_mark(kCostRelease);  // (the release before the flush, when the slot's commands come after it)
+    finish();
+    // D3D12: anything still acquired released, the rest of the slot flushed (framegen_trim_flush: no flush when nothing
+    // came after the release's own)
+    framegen_d3d12_slot_end(trimFlush);
     fg.copyNs += fg_qpc_ns() - t0;
     ++fg.copySlots;
 }
@@ -2405,6 +2562,31 @@ void log_stats() {
          fg.frameGpu.count ? fg.frameGpu.sumMs / static_cast<double>(fg.frameGpu.count) : 0.0);
     fg.frameGpu.sumMs = 0;
     fg.frameGpu.count = 0;
+    // The slot's GPU cost by part (the D3D12 backend: ACE), averaged over the slots read back this window; at 2x one slot
+    // per real frame, so also the frame generation's own GPU per real frame (ACE's input copies on the game's own list:
+    // the mod's 'ace framegen cost' line).
+    if (cost.slots) {
+        const double n = static_cast<double>(cost.slots);
+        std::string parts;
+        double sum = 0;
+        for (int p = 0; p < kCostParts; ++p) {
+            sum += cost.sumMs[p];
+            char one[200];
+            std::snprintf(one, sizeof(one), "%s%s %.3f ms", p ? "; " : "", kCostPartNames[p], cost.sumMs[p] / n);
+            parts += one;
+            cost.sumMs[p] = 0;
+        }
+        logf("framegen cost: GPU per slot (%llu slots read): %s; the parts' sum %.3f ms, first mark to last %.3f ms (the "
+             "slot timer above: %.3f); trims %s: counters every %uth pixel (framegen_trim_counts %d), one flush a slot "
+             "(framegen_trim_flush %d), the context cleared not guarded (framegen_trim_guard %d)%s",
+             static_cast<unsigned long long>(cost.slots), parts.c_str(), sum / n, cost.totalMs / n, gpuMs,
+             sweepTrimsOff.load() ? "OFF for the sweep's step" : "as the ini has them", fg.warp.countEvery,
+             warpSettings.trimCounts ? 1 : 0, warpSettings.trimFlush ? 1 : 0, warpSettings.trimGuard ? 1 : 0,
+             fg.copySlots ? (", CPU in the slot's copy and warp " + std::to_string(ms(fg.copyNs, fg.copySlots)) + " ms").c_str()
+                          : "");
+        cost.totalMs = 0;
+        cost.slots = 0;
+    }
     if (fg.stalls)  // stalled real frames (over kStallPeriods refreshes), their own lines the first kStallsLogged
         logf("framegen: stalls: %llu real frames over %lld refreshes in this window (longest %.1f ms); %llu this session, "
              "%d of them in detail (the 'framegen: stall' lines)",
@@ -2419,11 +2601,11 @@ void log_stats() {
     if (w.warped || w.unwarped) {
         const double sampled = static_cast<double>(w.sampled ? w.sampled : 1);
         logf("framegen: extrapolation: %llu eyes warped (%llu in the output chain itself, %llu with the focus view's own "
-             "vectors in its box), %llu copied (no vectors of their frame); of the pixels counted (every 16th) %.1f%% moved, %.1f%% suppressed (the unwarped pixel), %.1f%% at an edge "
+             "vectors in its box), %llu copied (no vectors of their frame); of the pixels counted (every %uth) %.1f%% moved, %.1f%% suppressed (the unwarped pixel), %.1f%% at an edge "
              "(two surfaces, each moved with its own push; in the focus box %.1f%% of its %llu counted pixels, outside it %.1f%%), %.1f%% held by the colour check (%llu eyes checked against the "
              "real frame before), %.1f%% the game's UI kept (%llu eyes with its mask); copy and warp GPU %.3f ms a slot",
              static_cast<unsigned long long>(w.warped), static_cast<unsigned long long>(w.inPlace),
-             static_cast<unsigned long long>(w.focusWarped), static_cast<unsigned long long>(w.unwarped),
+             static_cast<unsigned long long>(w.focusWarped), static_cast<unsigned long long>(w.unwarped), w.countEvery,
              100.0 * static_cast<double>(w.moved) / sampled, 100.0 * static_cast<double>(w.suppressed) / sampled,
              100.0 * static_cast<double>(w.edges) / sampled,
              w.focusSampled ? 100.0 * static_cast<double>(w.focusEdges) / static_cast<double>(w.focusSampled) : 0.0,
@@ -2951,6 +3133,15 @@ void framegen_game_waited(int64_t predictedDisplayPeriod, double waitMs) {
         fg.runtimePeriodNs = predictedDisplayPeriod;
 }
 
+void framegen_live_on(bool on) {
+    if (!experiment.framegen)
+        return;  // off at launch: nothing to turn on live (the next launch)
+    if (menuOff.exchange(!on) != !on)
+        logf("live: frame generation %s ([experiment] framegen=%d re-read)%s", on ? "on again" : "off", on ? 1 : 0,
+             on ? ": armed at the game's next xrWaitFrame" : ": disarmed at the game's next xrWaitFrame, nothing generated "
+                                                             "(FramegenBlock::MenuOff); the next launch starts with it off");
+}
+
 void framegen_live_automatic(bool automatic, int belowPercent, int headroomPercent) {
     std::lock_guard guard(fg.mutex);
     if (warpSettings.automatic == automatic && warpSettings.autoBelowPercent == belowPercent &&
@@ -3012,8 +3203,8 @@ bool sweep_holds_ini(int headRemoval, bool softBlend, int glassMode) {
     Framegen::Sweep& s = fg.sweep;
     const bool edited = headRemoval != s.iniHeadRemoval || softBlend != s.iniSoftBlend || glassMode != s.iniGlassMode;
     s.iniHeadRemoval = headRemoval, s.iniSoftBlend = softBlend, s.iniGlassMode = glassMode;
-    if (!s.on || s.step < 1 || s.step > kWarpSweepSteps)
-        return false;
+    if (!s.on || s.kind != kWarpSweepGlass || s.step < 1 || s.step > kWarpSweepSteps)
+        return false;  // (the trims' A/B leaves these keys to the ini)
     if (edited && !s.iniLogged) {
         s.iniLogged = true;
         logf("framegen sweep: the ini's framegen_head_removal %d / framegen_warp_soft_blend %d / framegen_glass_mode %d "
@@ -3040,6 +3231,38 @@ void framegen_live_soft_blend(bool on) {
 void sweep_apply(int k) {
     Framegen::Sweep& s = fg.sweep;
     wchar_t title[64], line[96];
+    if (s.kind == kWarpSweepTrims) {  // the trims' A/B: frame generation and the trims alone stepped
+        if (k > kWarpSweepSteps) {
+            sweepTrimsOff.store(false);
+            s.off.store(false);
+            log_line("framegen sweep: sweep done: frame generation on, the trims as the ini has them");
+            std::swprintf(title, 64, L"Frame gen test done");
+            std::swprintf(line, 96, L"Frame gen on, trims as set");
+        } else {
+            const WarpSweepStep st = warp_sweep_step(k, kWarpSweepTrims);
+            if (st.trims >= 0)
+                sweepTrimsOff.store(st.trims == 0);
+            const bool wasOff = s.off.exchange(!st.frameGen);
+            logf("framegen sweep: step %d of %d: %s; trims %s (framegen_trim_counts %d, framegen_trim_flush %d, "
+                 "framegen_trim_guard %d in the ini); the 'framegen cost' and 'framegen: real' lines of this step's "
+                 "windows are its numbers%s",
+                 k, kWarpSweepSteps, st.why, !st.frameGen ? "-" : st.trims == 0 ? "OFF" : "ON",
+                 warpSettings.trimCounts ? 1 : 0, warpSettings.trimFlush ? 1 : 0, warpSettings.trimGuard ? 1 : 0,
+                 st.frameGen == wasOff ? (st.frameGen ? " (frame generation armed again at the game's next xrWaitFrame)"
+                                                      : " (frame generation disarmed at the game's next xrWaitFrame: "
+                                                        "FramegenBlock::SweepOff)")
+                                       : "");
+            std::swprintf(title, 64, L"Frame gen test step %d of %d", k, kWarpSweepSteps);
+            if (!st.frameGen)
+                std::swprintf(line, 96, L"Frame gen OFF (real frames only)");
+            else
+                std::swprintf(line, 96, L"Frame gen on, trims %ls", st.trims == 0 ? L"OFF" : L"ON");
+        }
+        s.labelTitle = title;
+        s.labelLine = line;
+        ++s.labelSeq;
+        return;
+    }
     warpSettings.headRemoval = kWarpSweepHeadRemoval;
     warpSettings.softBlend = kWarpSweepSoftBlend;
     if (k > kWarpSweepSteps) {
@@ -3096,6 +3319,8 @@ void framegen_sweep_poll() {
             s.captured = false;
             sweep_apply(k);
         }
+        if (s.kind == kWarpSweepTrims)
+            s.captured = true;  // the trims' A/B: no capture (its dump stalls the game's thread inside a measured step)
         if (s.step <= kWarpSweepSteps && !s.captured && now - s.stepStartNs >= warp_sweep_capture_ns(s.stepNs)) {
             s.captured = true;
             capture = !s.off.load();
@@ -3408,6 +3633,7 @@ bool framegen_wait(XrSession session, const XrFrameWaitInfo* info, XrFrameState*
     fg.waitThread = g.waitThread;
     g.automatic = warpSettings.automatic;
     g.sweepOff = fg.sweep.off.load();
+    g.menuOff = menuOff.load(std::memory_order_relaxed);
     const int64_t entryNs = fg_qpc_ns();  // (split threads: the game's hold for its slot counts from here)
     std::unique_lock guard(fg.mutex);
     fg.session = session;
@@ -3677,13 +3903,21 @@ void framegen_configure(const wchar_t* ini) {
     w.softBlend = framegen_soft_blend_ini(ini);
     // framegen_diag=1 (or framegen_debug over 0): the diagnostic lines and their read-backs (FramegenWarpSettings::diag).
     w.diag = w.debug > 0 || GetPrivateProfileIntW(L"experiment", L"framegen_diag", 0, ini) != 0;
-    // framegen_sweep=1 (a test): head removal and the soft blend stepped by themselves (framegen_sweep_poll).
-    const bool sweepOn = GetPrivateProfileIntW(L"experiment", L"framegen_sweep", 0, ini) != 0;
+    // The D3D12 backend's trims (FramegenWarpSettings::trimCounts and the rest), each on unless its key says 0.
+    w.trimCounts = GetPrivateProfileIntW(L"experiment", L"framegen_trim_counts", 1, ini) != 0;
+    w.trimFlush = GetPrivateProfileIntW(L"experiment", L"framegen_trim_flush", 1, ini) != 0;
+    w.trimGuard = GetPrivateProfileIntW(L"experiment", L"framegen_trim_guard", 1, ini) != 0;
+    // framegen_sweep (a test, framegen_sweep_poll): 1 the trims' A/B, 2 the glass hold's (warp_sweep_step).
+    const int sweepKind =
+        warp_sweep_kind_of(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_sweep", 0, ini)));
+    const bool sweepOn = sweepKind != 0;
     const int sweepSeconds =
         std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_sweep_seconds", 60, ini)), 10, 600);
     std::lock_guard guard(fg.mutex);
     warpSettings = w;
     fg.sweep.on = sweepOn;
+    fg.sweep.kind = sweepKind;
+    sweepTrimsOff.store(false);
     fg.sweep.stepNs = static_cast<int64_t>(sweepSeconds) * 1'000'000'000;
     fg.sweep.iniHeadRemoval = w.headRemoval;
     fg.sweep.iniSoftBlend = w.softBlend;
@@ -3719,8 +3953,20 @@ void framegen_configure(const wchar_t* ini) {
     logf("experiment: framegen_diag %d: the head removal check, the reactive mask's read-back and bytes, the glass line %s",
          w.diag ? 1 : 0, w.diag ? "each stats window" : "off (framegen_diag=1 or framegen_debug over 0 for them)");
     logf("experiment: framegen_warp_soft_blend %d (live): %s", w.softBlend ? 1 : 0, soft_blend_text(w.softBlend));
-    if (sweepOn)
-        logf("experiment: framegen_sweep 1: %d steps of %d s (framegen_sweep_seconds) from the first stats window with "
+    logf("experiment: frame generation's trims on the D3D12 backend (ACE; LMU's D3D11 path never): framegen_trim_counts "
+         "%d (the warp's counters from every %uth pixel, not every %uth), framegen_trim_flush %d (one D3D11On12 flush a "
+         "slot), framegen_trim_guard %d (the context cleared, not saved and restored); the 'framegen cost' line each stats "
+         "window",
+         w.trimCounts ? 1 : 0, warp_count_every(kWarpCountMaskTrimmed), warp_count_every(kWarpCountMaskDefault),
+         w.trimFlush ? 1 : 0, w.trimGuard ? 1 : 0);
+    if (sweepKind == kWarpSweepTrims)
+        logf("experiment: framegen_sweep 1 (the trims' A/B): %d steps of %d s (framegen_sweep_seconds) from the first stats "
+             "window with eyes warped: 1 and 4 frame generation on, every trim on; 2 and 5 on, every trim off (as "
+             "ace-framegen-final2); 3 and 6 frame generation off (the baseline); then on with the ini's trims; a headset "
+             "notice each step; no capture",
+             kWarpSweepSteps, sweepSeconds);
+    if (sweepKind == kWarpSweepGlass)
+        logf("experiment: framegen_sweep 2: %d steps of %d s (framegen_sweep_seconds) from the first stats window with "
              "eyes warped: 1 frame generation off (real frames only); 2 on, framegen_glass_mode 0 (nothing held); 3 on, "
              "framegen_glass_mode 1 (the glass held); 4 off; 5 as 2; 6 as 3; then step 2 again; head_removal 1 and "
              "soft_blend 1 throughout; a capture %.0f s into each step with frame generation on (files tagged sweepK); "

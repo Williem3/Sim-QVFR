@@ -139,7 +139,7 @@ bool game_core_card(const std::string& id, Card& out);
 // layout.json, that layout's (Picture's and Headset's places; the Game tab is always Sim-QVFR's); then the mods'
 // sections that name that tab, each a card "From <mod>".
 std::vector<Card> tab_cards(Tab tab);
-Card own_fg_card();  // Sim-QVFR's frame generation (LMU), on the Picture tab (pane_games.cpp)
+Card own_fg_card();  // Sim-QVFR's frame generation (LMU, ACE), on the Picture tab (pane_games.cpp)
 
 // The card menu's Reset this card: asks first, then the card's settings go back to their defaults (a change like any
 // other: saved and sent to a running game).

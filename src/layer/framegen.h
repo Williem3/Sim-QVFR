@@ -76,6 +76,8 @@ enum class FramegenBlock {
                       // (framegen_threads: ACE's D3D12 composition is)
     AutomaticIdle,    // Automatic 2x: the game holds the full rate, so no frame is generated (FramegenAutomatic)
     SweepOff,         // framegen_sweep's frame generation off step (a test): nothing generated, the game at its own rate
+    MenuOff,          // turned off live (the headset menu's or the launcher's Off: [experiment] framegen=0 re-read):
+                      // nothing generated, the game at its own rate; on again live the same way
     Failed,           // the generated frames failed at the runtime: off for the session
 };
 
@@ -132,6 +134,7 @@ struct FramegenGuards {
     bool automatic = false;                  // Automatic 2x asked for (one thread or split)
     bool automaticIdle = false;  // Automatic 2x's decision (framegen.cpp framegen_automatic_idle)
     bool sweepOff = false;       // framegen_sweep's step with frame generation off (a test)
+    bool menuOff = false;        // turned off live ([experiment] framegen=0 re-read while it runs)
     bool failed = false;
 };
 
@@ -159,6 +162,8 @@ inline FramegenBlock framegen_block(const FramegenGuards& g) {
         return t.block;
     if (g.sweepOff)
         return FramegenBlock::SweepOff;
+    if (g.menuOff)
+        return FramegenBlock::MenuOff;
     if (g.automaticIdle)
         return FramegenBlock::AutomaticIdle;
     if (g.failed)
@@ -186,6 +191,9 @@ inline const char* framegen_log_line(FramegenBlock b) {
     case FramegenBlock::SweepOff:
         return "framegen: off for the sweep's step (framegen_sweep: real frames only, the game at its own rate; nothing "
                "generated)";
+    case FramegenBlock::MenuOff:
+        return "framegen: off live (the menu's Off: [experiment] framegen=0; nothing generated, the game at its own rate; "
+               "on again live with Fixed or Automatic)";
     case FramegenBlock::Failed: return "framegen: off for this session (the generated frames failed at the runtime)";
     }
     return "framegen: off";

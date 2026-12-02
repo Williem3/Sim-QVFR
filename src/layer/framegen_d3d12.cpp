@@ -53,6 +53,8 @@ struct Fg12 {
     std::unique_lock<std::mutex> quadHold;  // quad.mutex from the acquire of the output's next image to its release
     uint64_t slots = 0;
     bool slotOpen = false;
+    bool releasedThisSlot = false;  // the output released (and flushed) in the open slot
+    uint64_t flushesSkipped = 0;    // since the stats line: slots whose end needed no second flush (framegen_trim_flush)
     bool loggedImage = false, loggedInput[4] = {}, loggedInputFail = false;
     bool loggedReactive[4] = {}, loggedReactiveFail = false;
     bool loggedGlass[4] = {}, loggedGlassFail = false;
@@ -306,6 +308,7 @@ void framegen_d3d12_release(XrSwapchain chain) {
     next.ReleaseSwapchainImage(quad.outChain, &release);
     fg12.quadHold.unlock();
     ++fg12.inPlaceSlots;
+    fg12.releasedThisSlot = fg12.slotOpen;
 }
 
 int framegen_d3d12_out_index(ID3D11Texture2D* image) {
@@ -421,11 +424,18 @@ void framegen_d3d12_slot_begin(const std::vector<ID3D11Resource*>& used) {
         }
 }
 
-void framegen_d3d12_slot_end() {
+void framegen_d3d12_slot_end(bool skipEmptyFlush) {
     if (!framegen_d3d12_active() || !fg12.slotOpen)
         return;
-    release_all_and_flush();
+    bool anyAcquired = false;
+    for (const Wrapped& w : fg12.wraps)
+        anyAcquired |= w.acquired;
+    if (skipEmptyFlush && !anyAcquired && fg12.releasedThisSlot)
+        ++fg12.flushesSkipped;  // framegen_trim_flush: the release's flush carried the slot's last commands
+    else
+        release_all_and_flush();
     fg12.slotOpen = false;
+    fg12.releasedThisSlot = false;
     fg12.wraps.erase(std::remove_if(fg12.wraps.begin(), fg12.wraps.end(),
                                     [](const Wrapped& w) {
                                         return !w.output && !w.acquired && w.used + kIdleSlots < fg12.slots;
@@ -467,11 +477,15 @@ void framegen_d3d12_log_stats() {
         s.count = 0;
     }
     logf("framegen: D3D12: %llu slots, %llu drawn into the output chain's next image (%llu eyes warped, %llu copied); %llu "
-         "views skipped (frame N shown again)%s%s",
+         "views skipped (frame N shown again)%s%s; D3D11On12 flushes: %llu slots with one (the release's), %llu with a "
+         "second at the slot's end",
          static_cast<unsigned long long>(fg12.ranSlots), static_cast<unsigned long long>(fg12.inPlaceSlots),
          static_cast<unsigned long long>(fg12.warped), static_cast<unsigned long long>(fg12.copied),
-         static_cast<unsigned long long>(skippedViews), skipped.empty() ? "" : ": ", skipped.c_str());
+         static_cast<unsigned long long>(skippedViews), skipped.empty() ? "" : ": ", skipped.c_str(),
+         static_cast<unsigned long long>(fg12.flushesSkipped),
+         static_cast<unsigned long long>(fg12.ranSlots - std::min(fg12.ranSlots, fg12.flushesSkipped)));
     fg12.ranSlots = fg12.inPlaceSlots = fg12.warped = fg12.copied = 0;
+    fg12.flushesSkipped = 0;
 }
 
 XrSwapchain framegen_d3d12_output_of(XrSwapchain chain) {

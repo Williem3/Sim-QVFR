@@ -261,6 +261,9 @@ void framegen_game_waited(int64_t predictedDisplayPeriod, double waitMs);
 // The headset menu's frame generation settings, live: Automatic (else Fixed 2x), 2x below this share of the refresh, the
 // headroom before the full rate again (percent).
 void framegen_live_automatic(bool automatic, int belowPercent, int headroomPercent);
+// [experiment] framegen re-read, live: 0 disarms frame generation (FramegenBlock::MenuOff; the headset menu's Mode Off),
+// 1 arms it again. Nothing in a session launched with it off.
+void framegen_live_on(bool on);
 // [experiment] framegen_reactive_threshold (0-1, default 0.1; framegen_warp.h warp_reactive_weight) as the ini has it, and
 // applied live (its own line when it changes).
 float framegen_reactive_threshold_ini(const wchar_t* ini);

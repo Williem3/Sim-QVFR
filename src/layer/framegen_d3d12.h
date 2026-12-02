@@ -63,9 +63,11 @@ bool framegen_d3d12_inputs(int view, games::FramegenView& fv, Microsoft::WRL::Co
                            Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>* glassOpaque = nullptr,
                            Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>* glassComposed = nullptr);
 // The slot begins: the wrapped resources behind `used` (textures and views' textures) acquired for the D3D11 work. Its
-// end: whatever is still acquired released, the context flushed, idle input wrappers let go.
+// end: whatever is still acquired released, the context flushed, idle input wrappers let go. `skipEmptyFlush`: no flush
+// when nothing is acquired and the slot's output release flushed already (the caller recorded nothing after it:
+// framegen_trim_flush).
 void framegen_d3d12_slot_begin(const std::vector<ID3D11Resource*>& used);
-void framegen_d3d12_slot_end();
+void framegen_d3d12_slot_end(bool skipEmptyFlush = false);
 // Queries recorded outside a slot (the real frame's GPU time) sent to the queue.
 void framegen_d3d12_flush();
 // Views not shown this slot (frame N's image repeated), and why (a literal: counted by it; null: why the last

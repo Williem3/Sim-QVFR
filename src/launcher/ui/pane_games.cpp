@@ -438,7 +438,7 @@ Card cpu_card() {
     return c;
 }
 
-// Sim-QVFR's frame generation (LMU only, layer/framegen.h), on the Picture tab (picture.cpp, after the upscaler's
+// Sim-QVFR's frame generation (LMU and ACE, layer/framegen.h), on the Picture tab (picture.cpp, after the upscaler's
 // cards): on (the next launch), Automatic or Fixed 2x and Automatic's two settings (live; the headset menu's Game page
 // has them too). The things that keep it off said, as the layer's FramegenBlock has them.
 Card own_fg_card() {
@@ -476,8 +476,12 @@ Card own_fg_card() {
             b.note(tr(L"Frame generation stays off while Turbo mode is on (the CPU card): one of them paces the game."));
         else if (app.s.cheeky.load && app.s.cheeky.fg)
             b.note(tr(L"Frame generation stays off while Cheeky’s frame generation is on: one is enough."));
-        else
+        else if (lmu_game_shown())
             b.note(tr(L"Le Mans Ultimate on Sim-QVFR’s own composition (not native quad views). Don’t use another frame "
+                      L"generation (VectorXR, the headset’s own) at the same time: it stays off when it finds one."));
+        else  // ACE: its D3D12 replay composition
+            b.note(tr(L"Assetto Corsa EVO on Sim-QVFR’s replay composition, with DLSS on in the game (its motion vectors "
+                      L"make the frames between). Don’t use another frame "
                       L"generation (VectorXR, the headset’s own) at the same time: it stays off when it finds one."));
     };
     c.reset = [](Settings& s) {

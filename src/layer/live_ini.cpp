@@ -120,6 +120,7 @@ void live_apply(const LiveSettings& l) {
     if (experiment.turbo.exchange(l.turbo) != l.turbo)  // armed or disarmed at the game's next xrWaitFrame
         logf("live: turbo %s", l.turbo ? "asked for" : "off");
     if (experiment.framegen) {  // Automatic 2x's settings and the reactive threshold (their own lines when they change)
+        framegen_live_on(l.fgOn);
         framegen_live_automatic(l.fgAutomatic, l.fgAutoBelow, l.fgAutoHeadroom);
         framegen_live_reactive(l.fgReactiveThreshold, l.fgReactiveBits, l.fgDebugReactive);
         framegen_live_glass(l.fgGlassMode, l.fgGlassThreshold);

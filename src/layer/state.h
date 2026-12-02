@@ -267,6 +267,7 @@ struct Experiment {
 // size changes their density.
 struct LiveSettings {
     // Sim-QVFR's frame generation's Automatic 2x (layer/framegen.h): on, 2x below, headroom (percent; live).
+    bool fgOn = true;  // [experiment] framegen re-read: 0 turns a session launched with it on off live (framegen_live_on)
     bool fgAutomatic = false;
     int fgAutoBelow = 95, fgAutoHeadroom = 25;
     float fgReactiveThreshold = 0.1f;  // [experiment] framegen_reactive_threshold (live)
