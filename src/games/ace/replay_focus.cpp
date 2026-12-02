@@ -948,6 +948,9 @@ void focus_rebuild(const char* why) {
     focus.blurColour = nullptr;
     focus.blurMips = 0;
     focus.blurReady = focus.blurMissLogged = false;
+    drop(focus.fadeDepth);
+    focus.fadeSource = nullptr;
+    focus.fadeReady = false;
     const size_t swept = sweep_released();
     if (swept)
         logf("replay focus: %zu released game resources let go of (our records of their views)", swept);
@@ -1284,14 +1287,25 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     // it (MSAA: the resolve replayed mid-frame rests as a shader resource; a depth twin still bound for writing can't
     // be sampled, so without MSAA the game's index stays).
     static std::atomic<bool> depthFadeLogged{false};
-    const uint32_t sceneDepthSrv = focus.settings.depthFade && !(liveDiag.load(std::memory_order_relaxed) & 1) && focus.resolvedDepth && focus.resolveReady && !focus.resolveBroken &&
-                                           focus.depthForTiles == focus.resolvedDepth.Get()
-                                       ? focus.slotFirst + 12 - focus.baseIndex
-                                       : 0;
+    // Without MSAA: our copy of the opaque focus depth (replay_transparents.cpp, at the blur); before it, the game's
+    // index stayed, and the spray's depth fade compared against ACE's eye depth read at focus coordinates: the spray cut
+    // away around cars and the wiper somewhere else, a darker copy of them (2026-12-02, ace-glass1 steps 1, 7, 10).
+    const bool fadeOn = focus.settings.depthFade && !(liveDiag.load(std::memory_order_relaxed) & 1);
+    const uint32_t sceneDepthSrv =
+        fadeOn && focus.resolvedDepth && focus.resolveReady && !focus.resolveBroken &&
+                focus.depthForTiles == focus.resolvedDepth.Get()
+            ? focus.slotFirst + 12 - focus.baseIndex
+        : fadeOn && !focus.resolvedColour && focus.fadeReady && !focus.fadeBroken && focus.fadeSource == focus.depthForTiles
+            ? focus.slotFirst + kFadeDepthSlot - focus.baseIndex
+            : 0;
+    static std::atomic<int> fadeState{-1};  // which depth the particles read, logged as it changes (the A/B)
+    if (focusTilesX && fadeState.exchange(sceneDepthSrv ? 1 : 0) != (sceneDepthSrv ? 1 : 0) && depthFadeLogged.load())
+        logf("replay focus: depth fade: the focus views' particles now read %s",
+             sceneDepthSrv ? "our focus depth (the fix)" : "ACE's eye depth at focus coordinates (as before the fix)");
     if (sceneDepthSrv && focusTilesX && !depthFadeLogged.exchange(true))
-        logf("replay focus: depth fade: the focus replays' frame constants name our resolved scene depth (bindless %u) "
-             "for ACE's particles (spray, smoke)",
-             sceneDepthSrv);
+        logf("replay focus: depth fade: the focus replays' frame constants name %s (bindless %u) for ACE's particles "
+             "(spray, smoke)",
+             focus.resolvedColour ? "our resolved scene depth" : "our copy of the opaque focus depth", sceneDepthSrv);
     float gazeNow[4], gazeBefore[4];  // this frame's box centres off the eyes' axes, and last frame's
     std::memcpy(gazeNow, focus.gazeOffset, sizeof(gazeNow));
     std::memcpy(gazeBefore, focus.gazePrev, sizeof(gazeBefore));
