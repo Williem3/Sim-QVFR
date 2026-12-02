@@ -620,8 +620,10 @@ struct Framegen {
     int splitSlotsLogged = 0, splitLetGoLogged = 0;
     XrTime splitGeneratedTime = 0;
     // Stalled real frames (the game's xrEndFrame to xrEndFrame over kStallPeriods refreshes): the first kStallsLogged a
-    // session in detail, then counted (the stats line). The last slot between made on the ending thread, for them.
-    int stallsLogged = 0;
+    // stats window in detail (a window: log_stats, or kStallWindowNs when it doesn't run), then counted (the stats line).
+    // The last slot between made on the ending thread, for them.
+    int stallsLogged = 0, stallsWindowLogged = 0;
+    int64_t stallWindowNs = 0;
     uint64_t stalls = 0, stallsSession = 0;
     double stallMaxMs = 0;
     struct LastSlot {
@@ -635,16 +637,19 @@ struct Framegen {
     // but the atomics).
     struct Sweep {
         bool on = false;
-        int kind = 0;                       // framegen_sweep's (kWarpSweepTrims, kWarpSweepGlass)
+        int kind = 0;                       // framegen_sweep's (kWarpSweepTrims, kWarpSweepGlass, kWarpSweepAutomatic)
         int64_t stepNs = 60'000'000'000;   // framegen_sweep_seconds
         std::atomic<bool> armed = false;    // a stats window with eyes warped (log_stats)
         std::atomic<bool> off = false;      // this step's frame generation off (framegen_wait: FramegenBlock::SweepOff)
         int64_t startNs = 0, stepStartNs = 0;
-        int step = 0;                       // 0 not started; 1-kWarpSweepSteps; kWarpSweepSteps + 1 done
+        int steps = kWarpSweepSteps;        // its kind's (warp_sweep_steps)
+        int step = 0;                       // 0 not started; 1-steps; steps + 1 done
         bool captured = false;              // this step's automatic capture taken
         int iniHeadRemoval = 1;             // the ini's three keys as last read (an edit while sweeping: logged once)
         bool iniSoftBlend = true, iniLogged = false;
         int iniGlassMode = 1;
+        bool iniAutomatic = false;          // Automatic 2x's three keys as last read (kWarpSweepAutomatic holds them)
+        int iniAutoBelow = 95, iniAutoHeadroom = 25;
         unsigned labelSeq = 0;              // the headset notice's label (framegen_sweep_label), bumped each step
         std::wstring labelTitle, labelLine;
     } sweep;
@@ -652,7 +657,9 @@ struct Framegen {
 
 // A real frame more than this many refreshes after the one before (the game's xrEndFrames): a stall, its own line.
 constexpr int64_t kStallPeriods = 4;
-constexpr int kStallsLogged = 20;
+// Per stats window (trim2: 20 a session were all used in loading, so the hitches on track went unnamed).
+constexpr int kStallsLogged = 5;
+constexpr int64_t kStallWindowNs = 15'000'000'000;
 // The ini worker's last re-read applied (fg_qpc_ns; framegen_note_ini_applied), for the stall lines.
 std::atomic<int64_t> iniAppliedNs{0};
 struct StallSample {
@@ -2587,12 +2594,14 @@ void log_stats() {
         cost.totalMs = 0;
         cost.slots = 0;
     }
-    if (fg.stalls)  // stalled real frames (over kStallPeriods refreshes), their own lines the first kStallsLogged
-        logf("framegen: stalls: %llu real frames over %lld refreshes in this window (longest %.1f ms); %llu this session, "
-             "%d of them in detail (the 'framegen: stall' lines)",
+    if (fg.stalls)  // stalled real frames (over kStallPeriods refreshes), their own lines the first kStallsLogged a window
+        logf("framegen: stalls: %llu real frames over %lld refreshes in this window (longest %.1f ms), %d of them in "
+             "detail (the 'framegen: stall' lines, up to %d a window); %llu this session, %d in detail",
              static_cast<unsigned long long>(fg.stalls), static_cast<long long>(kStallPeriods), fg.stallMaxMs,
-             static_cast<unsigned long long>(fg.stallsSession), fg.stallsLogged);
+             fg.stallsWindowLogged, kStallsLogged, static_cast<unsigned long long>(fg.stallsSession), fg.stallsLogged);
     fg.stalls = 0;
+    fg.stallsWindowLogged = 0;
+    fg.stallWindowNs = fg_qpc_ns();
     fg.stallMaxMs = 0;
     WarpPass& w = fg.warp;
     if (fg.sweep.on && w.warped && !fg.sweep.armed.exchange(true))
@@ -2884,14 +2893,56 @@ std::string stall_slot_text(FramegenPacer::Kind kind, int64_t lateNs, int64_t be
     return t;
 }
 
-// One stalled real frame's line (kStallsLogged a session; then counted for the stats line): where its time went, ours
+// Automatic 2x's two thresholds as its lines give them: the kick-in (2x below N% of the refresh, in fps) and the return
+// (the full rate's predicted share over belowShare x (1 + headroom); at 100% or more, the refresh held with the headroom
+// spare: the need under (1 - headroom) of a refresh).
+std::string auto_thresholds_text(double periodMs) {
+    const FramegenAutomatic& a = fg.automatic;
+    char fps[32] = "", need[48] = "";  // with the refresh known
+    if (periodMs > 0) {
+        std::snprintf(fps, sizeof(fps), " (%.0f fps)", warpSettings.autoBelowPercent * 10.0 / periodMs);
+        std::snprintf(need, sizeof(need), ": the need p90 under %.2f ms",
+                      a.return_holds_refresh() ? (1.0 - a.headroomShare) * periodMs : periodMs / a.return_share());
+    }
+    char text[256];
+    if (a.return_holds_refresh())
+        std::snprintf(text, sizeof(text),
+                      "2x below %d%%%s; the full rate again at a predicted 100%% with %d%% headroom spare (%d%% x %.2f = "
+                      "%.0f%%, capped at the refresh held%s)",
+                      warpSettings.autoBelowPercent, fps, warpSettings.autoHeadroomPercent, warpSettings.autoBelowPercent,
+                      1.0 + a.headroomShare, 100.0 * a.return_share(), need);
+    else
+        std::snprintf(text, sizeof(text), "2x below %d%%%s; the full rate again at a predicted %.0f%% (%d%% x %.2f%s)",
+                      warpSettings.autoBelowPercent, fps, 100.0 * a.return_share(), warpSettings.autoBelowPercent,
+                      1.0 + a.headroomShare, need);
+    return text;
+}
+
+// Automatic 2x's settings in effect (the ini's, the menu's or the sweep's), under fg.mutex: a change starts the backoff
+// over (FramegenAutomatic::settings_changed), so the new setting is tried after the hold.
+void set_automatic(bool automatic, int belowPercent, int headroomPercent) {
+    warpSettings.automatic = automatic;
+    warpSettings.autoBelowPercent = belowPercent;
+    warpSettings.autoHeadroomPercent = headroomPercent;
+    fg.automatic.belowShare = belowPercent / 100.0;
+    fg.automatic.headroomShare = headroomPercent / 100.0;
+    fg.automatic.settings_changed();
+}
+
+// One stalled real frame's line (kStallsLogged a window; then counted for the stats line): where its time went, ours
 // against the game's, and the slot between made for it.
 void log_stall(const StallSample& s, bool slotTried, bool slotRan, const FramegenPacer::Waited& w) {
     ++fg.stalls;
     ++fg.stallsSession;
     fg.stallMaxMs = std::max(fg.stallMaxMs, s.intervalMs);
-    if (fg.stallsLogged >= kStallsLogged)
+    // A window by time too: the stats line runs only while frame generation is armed (Automatic at the full rate isn't).
+    if (const int64_t now = fg_qpc_ns(); now - fg.stallWindowNs >= kStallWindowNs) {
+        fg.stallWindowNs = now;
+        fg.stallsWindowLogged = 0;
+    }
+    if (fg.stallsWindowLogged >= kStallsLogged)
         return;
+    ++fg.stallsWindowLogged;
     ++fg.stallsLogged;
     const std::string before =
         s.before.known ? stall_slot_text(s.before.kind, s.before.lateNs, s.before.beginNs, s.before.endNs, s.before.periodsAhead)
@@ -2906,19 +2957,20 @@ void log_stall(const StallSample& s, bool slotTried, bool slotRan, const Framege
                                           "watch's sample %.0f ms before)",
                       s.vramUsed, s.vramBudget, s.vramBudget > 0 ? 100.0 * s.vramUsed / s.vramBudget : 0.0, s.vramSystem,
                       s.vramAgoMs);
-    logf("framegen: stall %d of %d logged: the game's frame N-1 -> N %.1f ms (%.1f refreshes) by its xrEndFrames, %.1f "
+    logf("framegen: stall %d of %d in this window logged (%d this session): the game's frame N-1 -> N %.1f ms (%.1f refreshes) by its xrEndFrames, %.1f "
          "by its frame starts, %.1f by display; its CPU outside xrWaitFrame %.1f ms (held in xrWaitFrame %.2f ms); the "
          "last real frame's GPU %.2f ms, our last slot's copies and warp %.2f ms GPU (both as last read back: a few "
          "frames old; ACE's vector copies run on its own list, inside its GPU time); %s; the slot between before it: %s; "
          "the slot between for it: %s; ours in it: %s",
-         fg.stallsLogged, kStallsLogged, s.intervalMs, s.periods, s.byStartsMs, s.byDisplayMs, s.cpuMs, s.waitMs,
+         fg.stallsWindowLogged, kStallsLogged, fg.stallsLogged, s.intervalMs, s.periods, s.byStartsMs, s.byDisplayMs, s.cpuMs, s.waitMs,
          s.frameGpuMs, s.slotGpuMs, vram, before.c_str(), after.c_str(),
          s.dump && s.ini ? "a capture dump (Ctrl+Alt+F) AND an ini re-read applied"
          : s.dump        ? "a capture dump (Ctrl+Alt+F: our own stall)"
          : s.ini         ? "an ini re-read applied (live settings)"
                          : "no capture dump, no ini re-read");
-    if (fg.stallsLogged == kStallsLogged)
-        logf("framegen: stalls: %d logged in detail; from here only counted (the stats line)", kStallsLogged);
+    if (fg.stallsWindowLogged == kStallsLogged)
+        logf("framegen: stalls: %d logged in detail in this window; the rest of it only counted (the stats line)",
+             kStallsLogged);
 }
 
 }  // namespace
@@ -2992,12 +3044,14 @@ void framegen_real_ended(XrResult result, XrTime displayTime, bool kept) {
                 if (split)
                     std::snprintf(parts, sizeof(parts), " (split threads: waiting thread %.2f, ending thread %.2f%s)",
                                   fg.autoWaitWorkMs, fg.autoRenderWorkMs, renderWork ? "" : " not known");
+                char predicted[48] = "not read yet";
+                if (s.predictedShare >= 0)
+                    std::snprintf(predicted, sizeof(predicted), "%.0f%%", 100.0 * s.predictedShare);
                 logf("framegen automatic: %s (why: %s; interval p50 %.2f ms, a refresh %.2f ms; need p90 %.2f ms: CPU %.2f, "
-                     "GPU %.2f; GPU busy %s%s; the last frame's CPU %.2f ms%s; 2x below %d%% (%.0f fps), headroom %d%%)",
+                     "GPU %.2f; GPU busy %s%s; the full rate's predicted share %s; the last frame's CPU %.2f ms%s; %s)",
                      toFull ? "2x -> full rate" : "full rate -> 2x", s.why, s.intervalP50Ms, s.periodMs, s.needP90Ms,
-                     s.cpuP90Ms, s.gpuP90Ms, busy, delivered, fg.autoCpuMs, parts, warpSettings.autoBelowPercent,
-                     s.periodMs > 0 ? warpSettings.autoBelowPercent * 10.0 / s.periodMs : 0.0,
-                     warpSettings.autoHeadroomPercent);
+                     s.cpuP90Ms, s.gpuP90Ms, busy, delivered, predicted, fg.autoCpuMs, parts,
+                     auto_thresholds_text(s.periodMs).c_str());
             }
         }
         // A stalled real frame: what each part took, read now (its line below, with the slot between made for it).
@@ -3032,14 +3086,19 @@ void framegen_real_ended(XrResult result, XrTime displayTime, bool kept) {
                 char busy[32] = "not read";
                 if (fg.autoGpuBusy >= 0)
                     std::snprintf(busy, sizeof(busy), "%.0f%%", fg.autoGpuBusy);
+                const double predictedNow = fg.automatic.last_predicted_share();
+                char predicted[64] = "not read (at the full rate, or the 2x window not full yet)";
+                if (predictedNow >= 0)
+                    std::snprintf(predicted, sizeof(predicted), "%.0f%%", 100.0 * predictedNow);
                 logf("framegen automatic: window %.0f s: %.0f%% at 2x (%.1f s), %.0f%% at the full rate (%.1f s), %d "
                      "switches; now %s; interval p50 %.2f ms (a refresh %.2f ms), the last frame's CPU %.2f ms (waiting "
-                     "thread %.2f, ending thread %.2f), GPU busy %s",
+                     "thread %.2f, ending thread %.2f), GPU busy %s; the full rate's predicted share %s; %s",
                      static_cast<double>(now - fg.autoLogNs) / 1e9, total > 0 ? 100.0 * at.twoXSeconds / total : 0.0,
                      at.twoXSeconds, total > 0 ? 100.0 * at.fullSeconds / total : 0.0, at.fullSeconds, at.switches,
                      fg.automatic.mode() == FramegenAutomatic::Mode::Full ? "the full rate" : "2x",
                      fg.automatic.interval_p50_ms(), static_cast<double>(fg.runtimePeriodNs) / 1e6, fg.autoCpuMs,
-                     fg.autoWaitWorkMs, fg.autoRenderWorkMs, busy);
+                     fg.autoWaitWorkMs, fg.autoRenderWorkMs, busy, predicted,
+                     auto_thresholds_text(static_cast<double>(fg.runtimePeriodNs) / 1e6).c_str());
             }
             fg.autoLogNs = now;
         }
@@ -3144,17 +3203,26 @@ void framegen_live_on(bool on) {
 
 void framegen_live_automatic(bool automatic, int belowPercent, int headroomPercent) {
     std::lock_guard guard(fg.mutex);
+    Framegen::Sweep& sw = fg.sweep;
+    const bool edited = sw.iniAutomatic != automatic || sw.iniAutoBelow != belowPercent || sw.iniAutoHeadroom != headroomPercent;
+    sw.iniAutomatic = automatic, sw.iniAutoBelow = belowPercent, sw.iniAutoHeadroom = headroomPercent;
+    if (sw.on && sw.kind == kWarpSweepAutomatic && sw.step >= 1 && sw.step <= sw.steps) {  // the sweep sets them itself
+        if (edited && !sw.iniLogged) {
+            sw.iniLogged = true;
+            logf("framegen sweep: the ini's framegen_automatic %d / framegen_auto_below_percent %d / "
+                 "framegen_auto_headroom_percent %d left while the sweep runs (it sets them itself; they apply when it's "
+                 "done; logged once)",
+                 automatic ? 1 : 0, belowPercent, headroomPercent);
+        }
+        return;
+    }
     if (warpSettings.automatic == automatic && warpSettings.autoBelowPercent == belowPercent &&
         warpSettings.autoHeadroomPercent == headroomPercent)
         return;
-    warpSettings.automatic = automatic;
-    warpSettings.autoBelowPercent = belowPercent;
-    warpSettings.autoHeadroomPercent = headroomPercent;
-    fg.automatic.belowShare = belowPercent / 100.0;
-    fg.automatic.headroomShare = headroomPercent / 100.0;
+    set_automatic(automatic, belowPercent, headroomPercent);
     logf("live: frame generation %s%s", automatic ? "Automatic" : "Fixed 2x",
-         automatic ? (", 2x below " + std::to_string(belowPercent) + "% of the refresh, the full rate again with " +
-                      std::to_string(headroomPercent) + "% headroom").c_str()
+         automatic ? (", " + auto_thresholds_text(static_cast<double>(fg.runtimePeriodNs) / 1e6) +
+                      " (the backoff starts over)").c_str()
                    : "");
 }
 
@@ -3203,7 +3271,7 @@ bool sweep_holds_ini(int headRemoval, bool softBlend, int glassMode) {
     Framegen::Sweep& s = fg.sweep;
     const bool edited = headRemoval != s.iniHeadRemoval || softBlend != s.iniSoftBlend || glassMode != s.iniGlassMode;
     s.iniHeadRemoval = headRemoval, s.iniSoftBlend = softBlend, s.iniGlassMode = glassMode;
-    if (!s.on || s.kind != kWarpSweepGlass || s.step < 1 || s.step > kWarpSweepSteps)
+    if (!s.on || s.kind != kWarpSweepGlass || s.step < 1 || s.step > s.steps)
         return false;  // (the trims' A/B leaves these keys to the ini)
     if (edited && !s.iniLogged) {
         s.iniLogged = true;
@@ -3231,6 +3299,29 @@ void framegen_live_soft_blend(bool on) {
 void sweep_apply(int k) {
     Framegen::Sweep& s = fg.sweep;
     wchar_t title[64], line[96];
+    if (s.kind == kWarpSweepAutomatic) {  // Automatic 2x's kick-in and headroom stepped, Automatic on throughout
+        const double periodMs = static_cast<double>(fg.runtimePeriodNs) / 1e6;
+        if (k > s.steps) {
+            set_automatic(s.iniAutomatic, s.iniAutoBelow, s.iniAutoHeadroom);
+            logf("framegen sweep: sweep done: the ini's Automatic settings again (framegen_automatic %d; %s)",
+                 s.iniAutomatic ? 1 : 0, auto_thresholds_text(periodMs).c_str());
+            std::swprintf(title, 64, L"Frame gen test done");
+            std::swprintf(line, 96, L"Use 2x below %d%%, headroom %d%% (as set)", s.iniAutoBelow, s.iniAutoHeadroom);
+        } else {
+            const WarpSweepAuto st = warp_sweep_auto_step(k);
+            set_automatic(true, st.belowPercent, st.headroomPercent);
+            logf("framegen sweep: step %d of %d: Automatic, %s; now %s; the 'framegen automatic' window and switch "
+                 "lines of this step are its numbers",
+                 k, s.steps, auto_thresholds_text(periodMs).c_str(),
+                 fg.automatic.mode() == FramegenAutomatic::Mode::Full ? "at the full rate" : "at 2x");
+            std::swprintf(title, 64, L"Frame gen test step %d of %d", k, s.steps);
+            std::swprintf(line, 96, L"Use 2x below %d%%, headroom %d%%", st.belowPercent, st.headroomPercent);
+        }
+        s.labelTitle = title;
+        s.labelLine = line;
+        ++s.labelSeq;
+        return;
+    }
     if (s.kind == kWarpSweepTrims) {  // the trims' A/B: frame generation and the trims alone stepped
         if (k > kWarpSweepSteps) {
             sweepTrimsOff.store(false);
@@ -3307,21 +3398,21 @@ void framegen_sweep_poll() {
     {
         std::lock_guard guard(fg.mutex);
         Framegen::Sweep& s = fg.sweep;
-        if (!s.on || !s.armed.load() || s.step > kWarpSweepSteps)
+        if (!s.on || !s.armed.load() || s.step > s.steps)
             return;
         const int64_t now = fg_qpc_ns();
         if (!s.startNs)
             s.startNs = now;
-        const int k = warp_sweep_index(now - s.startNs, s.stepNs);
+        const int k = warp_sweep_index(now - s.startNs, s.stepNs, s.steps);
         if (k != s.step) {
             s.step = k;
             s.stepStartNs = s.startNs + static_cast<int64_t>(k - 1) * s.stepNs;
             s.captured = false;
             sweep_apply(k);
         }
-        if (s.kind == kWarpSweepTrims)
-            s.captured = true;  // the trims' A/B: no capture (its dump stalls the game's thread inside a measured step)
-        if (s.step <= kWarpSweepSteps && !s.captured && now - s.stepStartNs >= warp_sweep_capture_ns(s.stepNs)) {
+        if (s.kind == kWarpSweepTrims || s.kind == kWarpSweepAutomatic)
+            s.captured = true;  // no capture (its dump stalls the game's thread inside a measured step)
+        if (s.step <= s.steps && !s.captured && now - s.stepStartNs >= warp_sweep_capture_ns(s.stepNs)) {
             s.captured = true;
             capture = !s.off.load();
             if (!capture)  // nothing generated this step: the ring and its images would be the step before's
@@ -3428,7 +3519,7 @@ bool framegen_dump(bool sweepCapture) {
     // framegen_sweep: the files tagged with the step (sweepK; a press's sweepK-key; sweepdone once it's over)
     wchar_t sweepTag[24] = {};
     if (fg.sweep.on && fg.sweep.step >= 1) {
-        if (fg.sweep.step > kWarpSweepSteps)
+        if (fg.sweep.step > fg.sweep.steps)
             std::swprintf(sweepTag, 24, L"-sweepdone%s", sweepCapture ? L"" : L"-key");
         else
             std::swprintf(sweepTag, 24, L"-sweep%d%s", fg.sweep.step, sweepCapture ? L"" : L"-key");
@@ -3827,7 +3918,8 @@ void framegen_session_destroyed() {
     fg.split = fg.splitLogged = fg.splitCoverLogged = fg.splitBeginLogged = false;
     fg.splitSlotsLogged = fg.splitLetGoLogged = 0;
     fg.splitGeneratedTime = 0;
-    fg.stallsLogged = 0;
+    fg.stallsLogged = fg.stallsWindowLogged = 0;
+    fg.stallWindowNs = 0;
     fg.stalls = fg.stallsSession = 0;
     fg.stallMaxMs = 0;
     fg.lastSlot = Framegen::LastSlot{};
@@ -3907,7 +3999,8 @@ void framegen_configure(const wchar_t* ini) {
     w.trimCounts = GetPrivateProfileIntW(L"experiment", L"framegen_trim_counts", 1, ini) != 0;
     w.trimFlush = GetPrivateProfileIntW(L"experiment", L"framegen_trim_flush", 1, ini) != 0;
     w.trimGuard = GetPrivateProfileIntW(L"experiment", L"framegen_trim_guard", 1, ini) != 0;
-    // framegen_sweep (a test, framegen_sweep_poll): 1 the trims' A/B, 2 the glass hold's (warp_sweep_step).
+    // framegen_sweep (a test, framegen_sweep_poll): 1 the trims' A/B, 2 the glass hold's (warp_sweep_step), 3 Automatic's
+    // settings (warp_sweep_auto_step).
     const int sweepKind =
         warp_sweep_kind_of(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"framegen_sweep", 0, ini)));
     const bool sweepOn = sweepKind != 0;
@@ -3917,6 +4010,10 @@ void framegen_configure(const wchar_t* ini) {
     warpSettings = w;
     fg.sweep.on = sweepOn;
     fg.sweep.kind = sweepKind;
+    fg.sweep.steps = warp_sweep_steps(sweepKind);
+    fg.sweep.iniAutomatic = w.automatic;
+    fg.sweep.iniAutoBelow = w.autoBelowPercent;
+    fg.sweep.iniAutoHeadroom = w.autoHeadroomPercent;
     sweepTrimsOff.store(false);
     fg.sweep.stepNs = static_cast<int64_t>(sweepSeconds) * 1'000'000'000;
     fg.sweep.iniHeadRemoval = w.headRemoval;
@@ -3972,9 +4069,21 @@ void framegen_configure(const wchar_t* ini) {
              "soft_blend 1 throughout; a capture %.0f s into each step with frame generation on (files tagged sweepK); "
              "the ini's head removal, soft blend and glass mode left meanwhile",
              kWarpSweepSteps, sweepSeconds, static_cast<double>(warp_sweep_capture_ns(fg.sweep.stepNs)) / 1e9);
+    if (sweepKind == kWarpSweepAutomatic) {
+        std::string steps;
+        for (int k = 1; k <= fg.sweep.steps; ++k) {
+            const WarpSweepAuto st = warp_sweep_auto_step(k);
+            steps += (k > 1 ? "; " : "") + std::to_string(k) + " below " + std::to_string(st.belowPercent) +
+                     "% headroom " + std::to_string(st.headroomPercent) + "%";
+        }
+        logf("experiment: framegen_sweep 3 (Automatic's settings): %d steps of %d s (framegen_sweep_seconds) from the "
+             "first stats window with eyes warped, Automatic on throughout: %s; then the ini's settings again; a headset "
+             "notice each step; no capture; the ini's Automatic keys left meanwhile",
+             fg.sweep.steps, sweepSeconds, steps.c_str());
+    }
     if (w.automatic)
-        logf("framegen: Automatic: 2x below %d%% of the refresh, the full rate again with %d%% headroom", w.autoBelowPercent,
-             w.autoHeadroomPercent);
+        logf("framegen: Automatic: %s (the return rule: framegen.h FramegenAutomatic)",
+             auto_thresholds_text(0).c_str());
 }
 
 }  // namespace simqvfr::layer

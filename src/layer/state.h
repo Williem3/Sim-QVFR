@@ -744,6 +744,11 @@ struct IniSnapshot {
     // The loaded mods' own settings (mod_api/mod_loader.h loaded_mod_settings), by mod id: the headset menu's mod pages.
     std::vector<std::pair<std::wstring, mod_api::ModValues>> mods;
     uint64_t writesBefore = 0;  // ini_write_later's writes done before it was read (menu_values_changed)
+    // The worker's key-by-key comparison with its last read (layer/ini_diff.h): no key outside frame generation's changed
+    // (live_reload then re-applies frame generation alone), and the keys that did (its log line). False with nothing to
+    // compare (the first read, a new ini) and when a read not yet applied had other keys changed.
+    bool framegenOnly = false;
+    std::string changedKeys;
 };
 
 // The ini worker: every read and write of the ini while the game runs, off the render thread (each
@@ -755,6 +760,7 @@ struct QueuedIniWrite {
     uint64_t number;  // ini_write_later's
     IniWrite kind;
     std::function<void()> write;
+    uint64_t queuedMs = 0;  // GetTickCount64 when queued (a menu step's write waits kMenuWriteDebounceMs after the last)
 };
 
 struct IniWorker {
@@ -767,6 +773,7 @@ struct IniWorker {
     uint64_t requested = 0, done = 0;  // passes asked for (ini_worker_sync) and finished
     uint64_t writesQueued = 0, writesDone = 0;  // ini_write_later's writes, numbered from 1
     bool poke = false, started = false;
+    bool flush = false;  // ini_worker_sync: the queued writes now, a menu step's debounce not waited out
 };
 
 // The settings menu's QVFR optimizer (quad/qvfr_optimizer.h; run below, after the overlay): the frames

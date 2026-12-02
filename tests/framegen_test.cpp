@@ -20,6 +20,7 @@
 #include "layer/framegen.h"
 #include "layer/framegen_d3d12.h"
 #include "layer/framegen_warp.h"
+#include "layer/ini_diff.h"
 #include "engine/dlss_views_shaders.h"
 
 #include <d3dcompiler.h>
@@ -897,6 +898,47 @@ int SIM_QVFR_TEST_MAIN() {
                   "Automatic, split threads: why the one-thread rule blocked it (the interval read as the need)");
         }
     }
+    {  // Automatic on one thread (LMU's path: the need is the interval less the time held in xrWaitFrame,
+       // framegen_cpu_need(false, ...)), 90 Hz. At 2x the pacing holds the game to two refreshes, the hold the rest.
+       // The defaults (95 / 25 in the code, 90 / 25 in the packages): the return as before trim2 (under 8.33 ms of 11.1).
+       // "2x below 55%", headroom 10%: a game needing 13 ms (77 fps of 90) runs at the full rate.
+        const auto run = [](double below, double headroom, int64_t work) {
+            FramegenAutomatic a;
+            a.belowShare = below, a.headroomShare = headroom;
+            int64_t now = 0;
+            for (int i = 0; i < 90 * 30; ++i) {
+                const bool twoX = a.mode() == FramegenAutomatic::Mode::TwoX;
+                const int64_t interval = twoX ? 2 * kPeriod : std::max(kPeriod, work);
+                const int64_t hold = interval - work;  // the rest of the interval in xrWaitFrame
+                now += interval;
+                a.frame(now, kPeriod, interval, framegen_cpu_need(false, interval, hold, 0, 0), 0);
+            }
+            return a.mode() == FramegenAutomatic::Mode::Full;
+        };
+        check(run(0.90, 0.25, 8'000'000) && !run(0.90, 0.25, 8'500'000) && run(0.95, 0.25, 8'000'000) &&
+                  !run(0.95, 0.25, 9'000'000),
+              "Automatic, one thread (LMU-like) at the defaults: the full rate under 8.33 ms of 11.1, as before");
+        check(run(0.55, 0.10, 13'000'000) && run(0.55, 0.10, 17'000'000) && !run(0.55, 0.10, 19'000'000),
+              "Automatic, one thread, 55%/10%: 13 and 17 ms the full rate (85%, 65%), 19 ms (58%) stays at 2x");
+    }
+    {  // The live reload's key-by-key comparison (layer/ini_diff.h): a frame gen slider step changes its key alone.
+        const IniKeys before = ini_keys_of("; comment\r\n[Experiment]\r\nframegen=1\r\nframegen_auto_below_percent=90\r\n"
+                                           "replay_compose = 1 \r\n[quad]\r\nfocus_percent=35\r\n");
+        const IniKeys fgStep = ini_keys_of("; comment\r\n[Experiment]\r\nframegen=1\r\nframegen_auto_below_percent=85\r\n"
+                                           "replay_compose = 1 \r\n[quad]\r\nfocus_percent=35\r\n");
+        const IniKeys focusStep = ini_keys_of("[experiment]\nframegen=1\nframegen_auto_below_percent=90\nreplay_compose=1\n"
+                                              "[quad]\nfocus_percent=40\n");
+        const std::vector<std::string> a = ini_changed_keys(before, fgStep), b = ini_changed_keys(before, focusStep),
+                                       none = ini_changed_keys(before, before);
+        check(before.size() == 4 && before.at("experiment/replay_compose") == "1" && a.size() == 1 &&
+                  a[0] == "experiment/framegen_auto_below_percent" && ini_framegen_only(a),
+              "live keys: a frame gen step is frame generation's keys only");
+        check(b.size() == 1 && b[0] == "quad/focus_percent" && !ini_framegen_only(b) && none.empty() && ini_framegen_only(none),
+              "live keys: a focus step isn't; nothing changed is nothing to re-apply");
+        check(ini_framegen_key("experiment/framegen") && !ini_framegen_key("experiment/framegenx") &&
+                  !ini_framegen_key("cheeky/framegen_on") && ini_changed_keys(before, {}).size() == 4,
+              "live keys: [experiment] framegen and framegen_* only; a key gone counts");
+    }
     {  // Automatic 2x on synthetic timings (72 Hz: a refresh 13.9 ms). The game's frames come every two refreshes at 2x
        // and, at the full rate, every `full` (a refresh when it holds it).
         constexpr int64_t P = 13'888'889;
@@ -988,6 +1030,73 @@ int SIM_QVFR_TEST_MAIN() {
             check(b.mode() == FramegenAutomatic::Mode::TwoX, "Automatic, 50% headroom: 8 ms of 13.9 stays at 2x");
             drive(b, now, 72 * 10, P, 6'000'000, 6'000'000, sw);
             check(b.mode() == FramegenAutomatic::Mode::Full, "Automatic, 50% headroom: 6 ms is the full rate");
+        }
+        {  // trim2's return rule. "Use 2x below 55%", headroom 10% (the trim1 run): the game at 57-67 fps of 72 (a need of
+           // 15-17.5 ms of 13.9) runs at the full rate: its predicted share (80-93%) over 55% x 1.1 = 60.5%. Before trim2
+           // it stayed at 2x (the need over 90% of a refresh).
+            for (const int64_t need : {15'000'000ll, 16'000'000ll, 17'500'000ll}) {
+                FramegenAutomatic a;
+                a.belowShare = 0.55, a.headroomShare = 0.10;
+                int64_t now = 0;
+                int sw = 0;
+                drive(a, now, 72 * 60, need, need, 9'000'000, sw);  // at the full rate a frame every `need`
+                check(a.mode() == FramegenAutomatic::Mode::Full && sw == 1,
+                      ("Automatic 55%/10%: a need of " + std::to_string(need / 1'000'000.0).substr(0, 4) +
+                       " ms of 13.9 is the full rate and stays there").c_str());
+            }
+            FramegenAutomatic heavy;  // 25 ms: predicted 56%, under 60.5%: 2x
+            heavy.belowShare = 0.55, heavy.headroomShare = 0.10;
+            int64_t now = 0;
+            int sw = 0;
+            drive(heavy, now, 72 * 30, 25'000'000, 25'000'000, 9'000'000, sw);
+            check(heavy.mode() == FramegenAutomatic::Mode::TwoX && sw == 0 &&
+                      std::abs(heavy.last_predicted_share() - P / 25e6) < 1e-6,
+                  "Automatic 55%/10%: a need of 25 ms (predicted 56%) stays at 2x");
+        }
+        {  // Below the refresh-held edge: 75%/25% returns at a predicted 93.75% (a need under 14.8 ms of 13.9).
+            FramegenAutomatic a, b;
+            a.belowShare = b.belowShare = 0.75;
+            int64_t now = 0;
+            int sw = 0;
+            drive(a, now, 72 * 30, 14'500'000, 14'500'000, 9'000'000, sw);
+            now = 0;
+            int swb = 0;
+            drive(b, now, 72 * 30, 15'500'000, 15'500'000, 9'000'000, swb);
+            check(a.mode() == FramegenAutomatic::Mode::Full && b.mode() == FramegenAutomatic::Mode::TwoX &&
+                      !a.return_holds_refresh() && std::abs(a.return_share() - 0.9375) < 1e-9,
+                  "Automatic 75%/25%: 14.5 ms (predicted 96%) the full rate, 15.5 ms (90%) stays at 2x");
+        }
+        {  // The defaults (90 or 95 / 25) reach the refresh held: the rule before trim2, unchanged (the need under 75%
+           // of a refresh, 10.4 ms at 72 Hz).
+            bool same = true;
+            for (const double below : {0.90, 0.95, 0.85}) {
+                for (const int64_t need : {9'000'000ll, 10'300'000ll, 10'500'000ll, 12'000'000ll, 13'000'000ll}) {
+                    FramegenAutomatic a;
+                    a.belowShare = below;
+                    int64_t now = 0;
+                    int sw = 0;
+                    drive(a, now, 72 * 20, P, need, need, sw);
+                    const bool before = need < static_cast<int64_t>(0.75 * P);  // the rule before trim2
+                    same = same && a.return_holds_refresh() && (a.mode() == FramegenAutomatic::Mode::Full) == before;
+                }
+            }
+            check(same, "Automatic at 85-95% / 25%: the return exactly as before trim2 (need under 75% of a refresh)");
+        }
+        {  // A settings change starts the backoff over: a borderline scene backed off to a minute, then the player lowers
+           // the kick-in and it's tried after the 5 s hold, not the minute.
+            FramegenAutomatic a;
+            int64_t now = 0;
+            int sw = 0;
+            drive(a, now, 72 * 120, 2 * P, 8'000'000, 8'000'000, sw);  // borderline (as above): backing off
+            while (a.mode() != FramegenAutomatic::Mode::TwoX)
+                drive(a, now, 1, 2 * P, 8'000'000, 8'000'000, sw);
+            a.belowShare = 0.55, a.headroomShare = 0.10;
+            a.settings_changed();
+            const int64_t changedAt = now;
+            while (a.mode() == FramegenAutomatic::Mode::TwoX && now - changedAt < 30'000'000'000)
+                drive(a, now, 1, P, 8'000'000, 8'000'000, sw);
+            check(a.mode() == FramegenAutomatic::Mode::Full && now - changedAt < 7'000'000'000,
+                  "Automatic: a settings change is tried after the hold, the backoff started over");
         }
         {  // The test cycle: the states in turn every 10 s, whatever the numbers.
             FramegenAutomatic a;
@@ -1223,8 +1332,22 @@ int SIM_QVFR_TEST_MAIN() {
             }
             check(steps, "trim sweep: 1 and 4 trims on, 2 and 5 trims off, 3 and 6 frame generation off, glass left");
             check(warp_sweep_kind_of(0) == 0 && warp_sweep_kind_of(1) == kWarpSweepTrims &&
-                      warp_sweep_kind_of(2) == kWarpSweepGlass && warp_sweep_kind_of(3) == 0 && warp_sweep_kind_of(-1) == 0,
-                  "framegen_sweep: 1 the trims, 2 the glass, others off");
+                      warp_sweep_kind_of(2) == kWarpSweepGlass && warp_sweep_kind_of(3) == kWarpSweepAutomatic &&
+                      warp_sweep_kind_of(4) == 0 && warp_sweep_kind_of(-1) == 0,
+                  "framegen_sweep: 1 the trims, 2 the glass, 3 Automatic's settings, others off");
+            {  // framegen_sweep=3 (ace-framegen-trim2): four steps, defaults and below 55 headroom 10 in turn
+                constexpr int64_t kS = 1'000'000'000;
+                const WarpSweepAuto a1 = warp_sweep_auto_step(1), a2 = warp_sweep_auto_step(2),
+                                    a3 = warp_sweep_auto_step(3), a4 = warp_sweep_auto_step(4);
+                check(warp_sweep_steps(kWarpSweepAutomatic) == 4 && warp_sweep_steps(kWarpSweepTrims) == 6 &&
+                          a1.belowPercent == 90 && a1.headroomPercent == 25 && a2.belowPercent == 55 &&
+                          a2.headroomPercent == 10 && a3.belowPercent == 90 && a3.headroomPercent == 25 &&
+                          a4.belowPercent == 55 && a4.headroomPercent == 10,
+                      "Automatic sweep: 90/25, 55/10, 90/25, 55/10");
+                check(warp_sweep_index(239 * kS, 60 * kS, 4) == 4 && warp_sweep_index(240 * kS, 60 * kS, 4) == 5 &&
+                          warp_sweep_index(9999 * kS, 60 * kS, 4) == 5,
+                      "Automatic sweep: done after its four steps");
+            }
             check(warp_sweep_step(1).glassMode == 0 && warp_sweep_step(1).trims == -1, "the glass sweep by default, trims left");
             const FramegenWarpSettings d;
             check(d.trimCounts && d.trimFlush && d.trimGuard, "trims: on by default");

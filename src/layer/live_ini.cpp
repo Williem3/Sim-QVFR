@@ -28,6 +28,7 @@
 #include "quad/showcase.h"
 #include "xr.h"
 #include "dev_build.h"
+#include "layer/ini_diff.h"
 #include "layer/layer.h"
 #include "layer/config.h"
 
@@ -67,9 +68,23 @@ void live_resolution(const LiveSettings& l) {
                          : "");
 }
 
+// Frame generation's live keys (framegen_live_*: each logs its own change). Alone when nothing else changed
+// (IniSnapshot::framegenOnly).
+void live_apply_framegen(const LiveSettings& l) {
+    framegen_note_ini_applied();
+    if (experiment.framegen) {  // Automatic 2x's settings and the reactive threshold (their own lines when they change)
+        framegen_live_on(l.fgOn);
+        framegen_live_automatic(l.fgAutomatic, l.fgAutoBelow, l.fgAutoHeadroom);
+        framegen_live_reactive(l.fgReactiveThreshold, l.fgReactiveBits, l.fgDebugReactive);
+        framegen_live_glass(l.fgGlassMode, l.fgGlassThreshold);
+        framegen_live_head_removal(l.fgHeadRemoval);
+        framegen_live_soft_blend(l.fgSoftBlend);
+    }
+}
+
 // Live settings: applies the ini's live keys (LiveSettings). Called between display frames.
 void live_apply(const LiveSettings& l) {
-    framegen_note_ini_applied();
+    live_apply_framegen(l);
     if (experiment.composing()) {  // the helmet: either compositor
         std::lock_guard guard(quad.mutex);
         if (!(helmetSettings == l.helmet))
@@ -119,14 +134,6 @@ void live_apply(const LiveSettings& l) {
     }
     if (experiment.turbo.exchange(l.turbo) != l.turbo)  // armed or disarmed at the game's next xrWaitFrame
         logf("live: turbo %s", l.turbo ? "asked for" : "off");
-    if (experiment.framegen) {  // Automatic 2x's settings and the reactive threshold (their own lines when they change)
-        framegen_live_on(l.fgOn);
-        framegen_live_automatic(l.fgAutomatic, l.fgAutoBelow, l.fgAutoHeadroom);
-        framegen_live_reactive(l.fgReactiveThreshold, l.fgReactiveBits, l.fgDebugReactive);
-        framegen_live_glass(l.fgGlassMode, l.fgGlassThreshold);
-        framegen_live_head_removal(l.fgHeadRemoval);
-        framegen_live_soft_blend(l.fgSoftBlend);
-    }
     if (car_lighting() != l.carLight) {
         set_car_lighting(l.carLight);
         logf("live: game lighting enhancement %s", car_lighting_log(l.carLight).c_str());
@@ -266,6 +273,58 @@ void cheeky_apply_ini() {
 namespace {
 
 constexpr int64_t kLiveCheckMs = 250;
+// A headset menu step's write waits this long after the last step (a slider held or clicked through: one write, one
+// re-read, not one per step).
+constexpr uint64_t kMenuWriteDebounceMs = 500;
+
+// The ini's keys as the worker last read them (ini_diff.h), for the next read's comparison; on the worker only.
+struct KeysSeen {
+    std::wstring ini;
+    IniKeys keys;
+    bool known = false;
+} keysSeen;
+
+IniKeys read_ini_keys(const wchar_t* ini) {
+    HANDLE file = CreateFileW(ini, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return {};
+    std::string bytes;
+    LARGE_INTEGER size{};
+    if (GetFileSizeEx(file, &size) && size.QuadPart > 0 && size.QuadPart < (64ll << 20)) {
+        bytes.resize(static_cast<size_t>(size.QuadPart));
+        DWORD read = 0;
+        if (!ReadFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr))
+            read = 0;
+        bytes.resize(read);
+    }
+    CloseHandle(file);
+    if (bytes.size() >= 2 && static_cast<unsigned char>(bytes[0]) == 0xFF && static_cast<unsigned char>(bytes[1]) == 0xFE) {
+        // UTF-16 LE (WritePrivateProfileString keeps a file's encoding): to UTF-8 for the comparison
+        const std::wstring_view wide(reinterpret_cast<const wchar_t*>(bytes.data() + 2), (bytes.size() - 2) / 2);
+        std::string utf8(static_cast<size_t>(WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
+                                                                 nullptr, 0, nullptr, nullptr)),
+                         '\0');
+        WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), utf8.data(),
+                            static_cast<int>(utf8.size()), nullptr, nullptr);
+        return ini_keys_of(utf8);
+    }
+    return ini_keys_of(bytes);
+}
+
+// This read's keys against the last read's: IniSnapshot::framegenOnly and changedKeys.
+void compare_keys(const std::wstring& ini, IniSnapshot& s) {
+    IniKeys now = read_ini_keys(ini.c_str());
+    if (keysSeen.known && keysSeen.ini == ini) {
+        const std::vector<std::string> changed = ini_changed_keys(keysSeen.keys, now);
+        s.framegenOnly = ini_framegen_only(changed);  // (nothing changed: only the write time; nothing to re-apply)
+        for (const std::string& k : changed)
+            s.changedKeys += (s.changedKeys.empty() ? "" : ", ") + k;
+        if (s.changedKeys.empty())
+            s.changedKeys = "none";
+    }
+    keysSeen = {ini, std::move(now), true};
+}
 
 // The headset menu's and overlay's language ([launcher] language, lang.h): from the launcher's own ini (SIM_QVFR_SETTINGS,
 // where its Language card writes, so a change reaches the running game), else the game's copy. Loaded here, on the ini
@@ -310,6 +369,15 @@ void ini_worker_loop() {
     for (;;) {
         iniWorker.wake.wait_for(lock, std::chrono::milliseconds(kLiveCheckMs),
                                 [] { return iniWorker.poke || !iniWorker.writes.empty(); });
+        // A menu step last in the queue waits out kMenuWriteDebounceMs from when it was queued (a newer step standing
+        // in for it restarts the wait); ini_worker_sync doesn't wait.
+        while (!iniWorker.flush && !iniWorker.writes.empty() && iniWorker.writes.back().kind == IniWrite::MenuStep) {
+            const uint64_t age = GetTickCount64() - iniWorker.writes.back().queuedMs;
+            if (age >= kMenuWriteDebounceMs)
+                break;
+            iniWorker.wake.wait_for(lock, std::chrono::milliseconds(kMenuWriteDebounceMs - age));
+        }
+        iniWorker.flush = false;
         iniWorker.poke = false;
         std::deque<QueuedIniWrite> writes;
         writes.swap(iniWorker.writes);
@@ -328,13 +396,22 @@ void ini_worker_loop() {
         WIN32_FILE_ATTRIBUTE_DATA attributes{};
         const bool stamped = !ini.empty() && GetFileAttributesExW(ini.c_str(), GetFileExInfoStandard, &attributes);
         const bool changed = stamped && (!writes.empty() || CompareFileTime(&attributes.ftLastWriteTime, &seen) != 0);
+        // The comparison's first keys: the ini as it stands while unchanged since its last read (the launch's), so the
+        // first menu step compares too; changed already, the first read applies everything.
+        if (stamped && !changed && (!keysSeen.known || keysSeen.ini != ini))
+            keysSeen = {ini, read_ini_keys(ini.c_str()), true};
         if (changed) {
             snapshot = read_snapshot(ini.c_str());
             snapshot->writesBefore = through;
+            compare_keys(ini, *snapshot);
         }
         lock.lock();
         iniWorker.writesDone = through;
         if (snapshot && ini == iniWorker.ini) {
+            if (iniWorker.ready && !iniWorker.ready->framegenOnly) {  // a read not applied yet had other keys changed
+                snapshot->framegenOnly = false;
+                snapshot->changedKeys = iniWorker.ready->changedKeys + "; then " + snapshot->changedKeys;
+            }
             iniWorker.ready = std::move(snapshot);
             iniWorker.written = attributes.ftLastWriteTime;
         }
@@ -403,10 +480,11 @@ uint64_t ini_write_later(std::function<void()> write, IniWrite kind) {
     std::lock_guard guard(iniWorker.mutex);
     ini_worker_watch(live.ini, live.written);
     const uint64_t number = ++iniWorker.writesQueued;
+    const uint64_t queuedMs = GetTickCount64();
     if (kind != IniWrite::Once && !iniWorker.writes.empty() && iniWorker.writes.back().kind == kind)
-        iniWorker.writes.back() = {number, kind, std::move(write)};
+        iniWorker.writes.back() = {number, kind, std::move(write), queuedMs};
     else
-        iniWorker.writes.push_back({number, kind, std::move(write)});
+        iniWorker.writes.push_back({number, kind, std::move(write), queuedMs});
     iniWorker.wake.notify_one();
     return number;
 }
@@ -421,6 +499,7 @@ void ini_worker_sync() {
         return;
     const uint64_t want = ++iniWorker.requested;
     iniWorker.poke = true;
+    iniWorker.flush = true;
     iniWorker.wake.notify_one();
     if (!iniWorker.settled.wait_for(lock, kSyncLimit, [want] { return iniWorker.done >= want; }))
         log_line("live: the ini worker hadn't finished its writes after 2 s: going on (they finish later)");
@@ -442,8 +521,19 @@ void live_reload() {
     if (!s)
         return;
     stint_check(*s);
-    live_apply(s->live);
-    cheeky_apply_settings(s->cheeky, s->live.gaze);
+    if (s->framegenOnly) {  // frame generation's keys alone changed (a headset menu step on its sliders): it alone
+        live_apply_framegen(s->live);
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            logf("live: frame generation's keys only (%s): frame generation re-applied (unchanged: focus not "
+                 "re-applied; logged once, the same each time after)",
+                 s->changedKeys.c_str());
+        }
+    } else {
+        live_apply(s->live);
+        cheeky_apply_settings(s->cheeky, s->live.gaze);
+    }
     if (const bool fg = cheeky_fg_set(s->cheeky); experiment.fgSet.exchange(fg) != fg)
         logf("live: Cheeky's frame generation %s", fg ? "set to run (turbo stays off)" : "off");
     // (The SCS games run their QVFR in the D3D11 layer, views4 off: their own DLSS takes the settings too.)

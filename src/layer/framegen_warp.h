@@ -173,8 +173,18 @@ inline void warp_head_removal_scale(int mode, float& sx, float& sy) {
 // and 4 every trim on, 2 and 5 every trim off (the work as ace-framegen-final2 did it), 3 and 6 frame generation off (the
 // game's own GPU time, the baseline the slot's cost is read against); no automatic capture (its dump would stall a step);
 // done: the ini's trims again. 2 the glass sweep above (ace-framegen6c).
-inline constexpr int kWarpSweepTrims = 1, kWarpSweepGlass = 2;
-inline constexpr int kWarpSweepSteps = 6;
+// 3 (ace-framegen-trim2) Automatic 2x's settings (warp_sweep_auto_step), kWarpSweepAutoSteps steps, Automatic on
+// throughout; no capture; done: the ini's settings again.
+inline constexpr int kWarpSweepTrims = 1, kWarpSweepGlass = 2, kWarpSweepAutomatic = 3;
+inline constexpr int kWarpSweepSteps = 6, kWarpSweepAutoSteps = 4;
+// framegen_sweep=3's step k (1-based): its kick-in ("use 2x below N%") and headroom. 1 and 3 the defaults (90 / 25: the
+// refresh held with the headroom spare), 2 and 4 below 55 headroom 10 (the full rate while it delivers 61% or more).
+struct WarpSweepAuto {
+    int belowPercent = 90, headroomPercent = 25;
+};
+inline WarpSweepAuto warp_sweep_auto_step(int k) { return k % 2 == 0 ? WarpSweepAuto{55, 10} : WarpSweepAuto{90, 25}; }
+// Each kind's step count.
+inline int warp_sweep_steps(int kind) { return kind == kWarpSweepAutomatic ? kWarpSweepAutoSteps : kWarpSweepSteps; }
 struct WarpSweepStep {
     bool frameGen = true;  // false: nothing generated (the step's frame generation off)
     int glassMode = 0;     // framegen_glass_mode while on (-1: left as it is)
@@ -201,13 +211,16 @@ inline WarpSweepStep warp_sweep_step(int k, int kind = kWarpSweepGlass) {
     default: return {true, 0, "frame generation on, nothing held for the glass (framegen_glass_mode 0)"};
     }
 }
-// framegen_sweep's value: 0 off, 1 the trims (kWarpSweepTrims), 2 the glass (kWarpSweepGlass); others off.
-inline int warp_sweep_kind_of(int value) { return value == kWarpSweepTrims || value == kWarpSweepGlass ? value : 0; }
-// The step (1-kWarpSweepSteps; kWarpSweepSteps + 1 once done) `elapsedNs` after the sweep started, steps `stepNs` long.
-inline int warp_sweep_index(int64_t elapsedNs, int64_t stepNs) {
+// framegen_sweep's value: 0 off, 1 the trims (kWarpSweepTrims), 2 the glass (kWarpSweepGlass), 3 Automatic's settings
+// (kWarpSweepAutomatic); others off.
+inline int warp_sweep_kind_of(int value) {
+    return value == kWarpSweepTrims || value == kWarpSweepGlass || value == kWarpSweepAutomatic ? value : 0;
+}
+// The step (1-steps; steps + 1 once done) `elapsedNs` after the sweep started, steps `stepNs` long.
+inline int warp_sweep_index(int64_t elapsedNs, int64_t stepNs, int steps = kWarpSweepSteps) {
     if (stepNs <= 0 || elapsedNs < 0)
         return 1;
-    return static_cast<int>(std::min<int64_t>(elapsedNs / stepNs, kWarpSweepSteps)) + 1;
+    return static_cast<int>(std::min<int64_t>(elapsedNs / stepNs, steps)) + 1;
 }
 // The automatic capture's time into each step: 30 s, or half the step when that's shorter.
 inline int64_t warp_sweep_capture_ns(int64_t stepNs) { return std::min<int64_t>(30'000'000'000, stepNs / 2); }

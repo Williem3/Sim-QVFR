@@ -469,8 +469,10 @@ Card own_fg_card() {
             b.slider({.id = kOwnFgHeadroom,
                       .label = tr(L"Headroom before full rate"),
                       .value = kFramegenAutoHeadroom.clamp(app.s.ownFgHeadroom),
-                      .desc = tr(L"How much of a refresh the game must leave free before every frame is its own again. "
-                                 L"Less returns sooner but may fall back; more waits for a clearly lighter scene.")});
+                      .desc = tr(L"The margin before every frame is the game’s own again: its expected rate must clear "
+                                 L"Use 2x below by this much (55% with 10%: back at 61% of the refresh). Where that "
+                                 L"reaches the full refresh, the game must leave this much of a refresh free. Less "
+                                 L"returns sooner but may fall back; more waits for a clearly lighter scene.")});
         }
         if (app.s.turbo)
             b.note(tr(L"Frame generation stays off while Turbo mode is on (the CPU card): one of them paces the game."));
