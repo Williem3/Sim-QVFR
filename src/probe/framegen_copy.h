@@ -17,6 +17,10 @@ constexpr DXGI_FORMAT framegen_copy_format(DXGI_FORMAT f) {
     case DXGI_FORMAT_R16_TYPELESS:
     case DXGI_FORMAT_D16_UNORM:
         return DXGI_FORMAT_R16_UNORM;
+    case DXGI_FORMAT_R8_TYPELESS:  // (a reactive mask's)
+        return DXGI_FORMAT_R8_UNORM;
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
     case DXGI_FORMAT_R16G16_TYPELESS:
         return DXGI_FORMAT_R16G16_FLOAT;
     case DXGI_FORMAT_R16G16B16A16_TYPELESS:

@@ -1010,6 +1010,49 @@ int SIM_QVFR_TEST_MAIN() {
               "disoccluded only where the motions are apart and p lies farther");
         check(warp_blend(100, 100, 100, warp_thresholds(0)) == 0, "suppression off: none");
     }
+    {  // The reactive mask (ACE's DLSS bias mask): frame N's own pixel by the mask's value over the threshold.
+        check(warp_reactive_weight(0.0f, 0.1f) == 0 && warp_reactive_weight(0.1f, 0.1f) == 0,
+              "reactive: none at or under the threshold (0.1)");
+        check(warp_reactive_weight(0.25f, 0.1f) == 0.25f && warp_reactive_weight(1.0f, 0.1f) == 1.0f,
+              "reactive: over it, frame N's pixel by the mask's own value (a full mask: all of it)");
+        check(warp_reactive_weight(1.5f, 0.1f) == 1.0f && warp_reactive_weight(-0.5f, 0.1f) == 0,
+              "reactive: held to 0-1");
+        check(warp_reactive_weight(0.05f, 0.0f) == 0.05f && warp_reactive_weight(0.9f, 1.0f) == 0,
+              "reactive: threshold 0 takes every marked texel; 1 none");
+        check(warp_reactive_hold(0.0f, 0.0f, 0.1f) == 0, "reactive: no mask at q nor where the gather came from: unchanged");
+        check(warp_reactive_hold(0.0f, 0.8f, 0.1f) == 0.8f && warp_reactive_hold(0.6f, 0.05f, 0.1f) == 0.6f,
+              "reactive: a particle at q kept; one at p not pulled over q (the larger hold)");
+        check(warp_reactive_threshold_of(L"0.1") == 0.1f && warp_reactive_threshold_of(L"0.35") == 0.35f,
+              "reactive threshold: read as written");
+        check(warp_reactive_threshold_of(L"") == kWarpReactiveThreshold &&
+                  warp_reactive_threshold_of(nullptr) == kWarpReactiveThreshold &&
+                  warp_reactive_threshold_of(L"abc") == kWarpReactiveThreshold && kWarpReactiveThreshold == 0.1f,
+              "reactive threshold: missing or not a number: 0.1");
+        check(warp_reactive_threshold_of(L"2") == 1.0f && warp_reactive_threshold_of(L"-1") == 0.0f,
+              "reactive threshold: held to 0-1");
+        check(FramegenWarpSettings{}.reactiveThreshold == kWarpReactiveThreshold, "reactive threshold: 0.1 by default");
+        // The read-back's texels (the mask's nonzero share in the log).
+        float v = -1;
+        unsigned bytes = 0;
+        const uint8_t r8[1] = {255};
+        check(warp_mask_texel(DXGI_FORMAT_R8_UNORM, r8, v, bytes) && v == 1.0f && bytes == 1, "mask texel: R8_UNORM");
+        const uint16_t r16 = 0x8000;
+        check(warp_mask_texel(DXGI_FORMAT_R16_UNORM, reinterpret_cast<const uint8_t*>(&r16), v, bytes) && bytes == 2 &&
+                  std::fabs(v - 0.50001f) < 1e-4f,
+              "mask texel: R16_UNORM");
+        const uint16_t half = 0x3800;  // 0.5
+        check(warp_mask_texel(DXGI_FORMAT_R16_FLOAT, reinterpret_cast<const uint8_t*>(&half), v, bytes) && v == 0.5f &&
+                  bytes == 2 && warp_half_to_float(0x3c00) == 1.0f && warp_half_to_float(0) == 0.0f,
+              "mask texel: R16_FLOAT");
+        const float f32 = 0.25f;
+        check(warp_mask_texel(DXGI_FORMAT_R32_FLOAT, reinterpret_cast<const uint8_t*>(&f32), v, bytes) && v == 0.25f &&
+                  bytes == 4,
+              "mask texel: R32_FLOAT");
+        const uint8_t rgba[4] = {51, 0, 0, 255};
+        check(warp_mask_texel(DXGI_FORMAT_R8G8B8A8_UNORM, rgba, v, bytes) && v == 0.2f && bytes == 4,
+              "mask texel: R8G8B8A8_UNORM's first channel");
+        check(!warp_mask_texel(DXGI_FORMAT_BC1_UNORM, rgba, v, bytes), "mask texel: a format not decoded: said so");
+    }
     {  // The focus view's place and share: unturned, a box over the middle half of the eye's tangents.
         const float rot[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
         const float box[4] = {-0.5f, 0.5f, 0.25f, -0.25f};

@@ -100,6 +100,7 @@ LiveSettings read_live(const wchar_t* ini) {
     l.fgAutomatic = ini_flag(ini, kFramegenAutomatic);
     l.fgAutoBelow = ini_int(ini, kFramegenAutoBelow);
     l.fgAutoHeadroom = ini_int(ini, kFramegenAutoHeadroom);
+    l.fgReactiveThreshold = framegen_reactive_threshold_ini(ini);
     l.focusFraction = ini_int(ini, kFocusPercent) / 100.0;
     // Missing (or 0): focus_percent's, as views4_sizes takes 0.
     const int heightPercent = ini_raw(ini, kFocusHeightPercent, 0);

@@ -19,6 +19,10 @@ int SIM_QVFR_TEST_MAIN() {
     check(framegen_copy_format(DXGI_FORMAT_D32_FLOAT) == DXGI_FORMAT_R32_FLOAT, "D32 float -> R32 float");
     check(framegen_copy_format(DXGI_FORMAT_R32_FLOAT) == DXGI_FORMAT_R32_FLOAT, "R32 float (depthResolveTarget) kept");
     check(framegen_copy_format(DXGI_FORMAT_R16G16_FLOAT) == DXGI_FORMAT_R16G16_FLOAT, "R16G16 float (velocity) kept");
+    check(framegen_copy_format(DXGI_FORMAT_R8_TYPELESS) == DXGI_FORMAT_R8_UNORM &&
+              framegen_copy_format(DXGI_FORMAT_R8_UNORM) == DXGI_FORMAT_R8_UNORM &&
+              framegen_copy_format(DXGI_FORMAT_R8G8B8A8_TYPELESS) == DXGI_FORMAT_R8G8B8A8_UNORM,
+          "a reactive (bias) mask's formats: R8 typeless -> R8 unorm, R8 unorm kept, RGBA8 typeless -> unorm");
     check(framegen_copy_format(DXGI_FORMAT_R16G16B16A16_FLOAT) == DXGI_FORMAT_R16G16B16A16_FLOAT,
           "R16G16B16A16 float (the packing's AA output) kept");
     check(framegen_copy_format(DXGI_FORMAT_R16G16_TYPELESS) == DXGI_FORMAT_R16G16_FLOAT, "R16G16 typeless -> float");

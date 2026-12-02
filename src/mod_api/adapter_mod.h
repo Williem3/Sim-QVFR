@@ -248,6 +248,9 @@ public:
         out.headRemoved = to_c(v.headRemoved);
         out.jitter[0] = v.jitter[0];
         out.jitter[1] = v.jitter[1];
+        // The reactive mask (the table's thunk copies only as much as the core's struct holds: write_sized).
+        out.reactive = v.motion12 ? static_cast<void*>(v.reactive12) : static_cast<void*>(v.reactive);
+        out.reactiveState = v.reactiveState;
         return true;
     }
     void* qvfr_ui_mask() override { return a_.qvfr_ui_mask(); }

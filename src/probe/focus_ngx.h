@@ -18,13 +18,14 @@ struct EyeEval {
     uint64_t sequence = 0;  // evaluations seen before this one (0: none kept)
     ID3D12Resource *color = nullptr, *depth = nullptr, *motion = nullptr, *output = nullptr, *exposure = nullptr;
     ID3D12Resource *transparency = nullptr, *bias = nullptr;
-    std::string colorName, depthName, motionName, outputName, exposureName;
+    std::string colorName, depthName, motionName, outputName, exposureName, biasName;
     float jitter[2] = {}, motionScale[2] = {1, 1};
     float preExposure = 0, exposureScale = 0, sharpness = 0, frameTime = 0;
     bool hasPreExposure = false, hasExposureScale = false, hasFrameTime = false;
     int reset = 0;
     unsigned renderW = 0, renderH = 0;
     unsigned colorBase[2] = {}, depthBase[2] = {}, motionBase[2] = {}, outputBase[2] = {};
+    unsigned biasBase[2] = {};  // the bias mask's own subrect base (NGX's Bias_Current_Color_SubrectBase)
 };
 
 // The game's SuperSampling feature as it was made (the last one), if the detour saw it.
@@ -113,6 +114,17 @@ void set_release_observer(ReleaseObserver observer);
 // released 64 evaluations later, never while the GPU may still use them.
 inline constexpr D3D12_RESOURCE_STATES kFramegenState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 void set_framegen_copies(bool on);
+// The reactive mask with them (frame generation holds those pixels as frame N drew them: particles, smoke, spray): the
+// game's DLSS "bias current colour" mask (EyeEval::bias), its eye's part copied the same way (`texture` null: the
+// evaluation had none, or it couldn't be copied: `why`).
+struct FramegenReactive {
+    ID3D12Resource* texture = nullptr;  // ours
+    unsigned base[2] = {};              // where it was in the game's mask
+    std::string name;
+    int format = 0;                     // the source's (DXGI_FORMAT)
+    unsigned sourceW = 0, sourceH = 0;  // the source's size
+    const char* why = "";               // why there's none ("" with one)
+};
 struct FramegenCopy {
     uint64_t sequence = 0;  // the evaluation copied (EyeEval::sequence)
     ID3D12Resource *motion = nullptr, *depth = nullptr;  // ours (depth null: the game's couldn't be copied)
@@ -124,6 +136,7 @@ struct FramegenCopy {
     bool depthStaged = false;  // the depth copied whole into a stage first (a depth-stencil source: framegen_copy.h)
     unsigned motionSamples = 0, depthSamples = 0;  // the sources' sample counts (1: single-sample)
     int motionFormat = 0, depthFormat = 0;         // the sources' formats (DXGI_FORMAT)
+    FramegenReactive reactive;                     // the game's bias mask's copy (the eyes only)
 };
 // The latest copy of view `view` (0-1 the eyes, 2-3 their focus views; false: none, off, or paused).
 bool framegen_copy(int view, FramegenCopy& out);

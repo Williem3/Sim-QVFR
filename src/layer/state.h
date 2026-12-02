@@ -269,6 +269,7 @@ struct LiveSettings {
     // Sim-QVFR's frame generation's Automatic 2x (layer/framegen.h): on, 2x below, headroom (percent; live).
     bool fgAutomatic = false;
     int fgAutoBelow = 95, fgAutoHeadroom = 25;
+    float fgReactiveThreshold = 0.1f;  // [experiment] framegen_reactive_threshold (live)
     double focusFraction = 0.35, focusFractionY = 0, feather = 0.10, cornerRadius = 0;
     FocusShape shape;  // focus_shape.h; with corners the box's corner radius is not used
     bool border = false, gaze = true;

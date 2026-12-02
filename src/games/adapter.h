@@ -104,6 +104,13 @@ struct FramegenView {
     ID3D12Resource* motion12 = nullptr;
     ID3D12Resource* depth12 = nullptr;
     int motionState = 0, depthState = 0;
+    // The view's reactive mask (null: none, nothing changes): one channel 0-1 over the same texels as the vectors, where
+    // the frame's pixels don't move with the vectors (particles, smoke, spray: transparent, no depth or vectors of their
+    // own; a DLSS "bias current colour" mask). The warp keeps frame N's own pixel there by the mask's value (over
+    // [experiment] framegen_reactive_threshold). A D3D12 game hands `reactive12` resting in `reactiveState` instead.
+    ID3D11ShaderResourceView* reactive = nullptr;
+    ID3D12Resource* reactive12 = nullptr;
+    int reactiveState = 0;
 };
 
 class GameAdapter {

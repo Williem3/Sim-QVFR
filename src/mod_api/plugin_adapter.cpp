@@ -428,15 +428,19 @@ bool PluginAdapter::framegen_view(int view, games::FramegenView& out) {
     v.size = sizeof(v);
     if (fn(mod_->self, view, &v) == 0)
         return false;
-    // A mod built before the D3D12 fields leaves them as the core zeroed them: api 0, its views D3D11.
+    // A mod built before the D3D12 fields (or the reactive mask) leaves them as the core zeroed them: api 0, its views
+    // D3D11, no reactive mask.
     if (v.api == 1) {
         out.motion12 = static_cast<ID3D12Resource*>(v.motion);
         out.depth12 = static_cast<ID3D12Resource*>(v.depth);
         out.motionState = v.motionState;
         out.depthState = v.depthState;
+        out.reactive12 = static_cast<ID3D12Resource*>(v.reactive);
+        out.reactiveState = v.reactiveState;
     } else {
         out.motion = static_cast<ID3D11ShaderResourceView*>(v.motion);
         out.depth = static_cast<ID3D11ShaderResourceView*>(v.depth);
+        out.reactive = static_cast<ID3D11ShaderResourceView*>(v.reactive);
     }
     out.width = v.width;
     out.height = v.height;

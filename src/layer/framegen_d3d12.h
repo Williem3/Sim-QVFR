@@ -55,9 +55,11 @@ void framegen_d3d12_release(XrSwapchain chain);
 // The output chain's index of a wrapped image (-1: not one).
 int framegen_d3d12_out_index(ID3D11Texture2D* image);
 // A D3D12 game's inputs (FramegenView::motion12 / depth12) as views of their wrappers: fv.motion / fv.depth set to them
-// (held by `motion` / `depth` and the cache). False: not wrapped (logged once).
+// (held by `motion` / `depth` and the cache). False: not wrapped (logged once). With `reactive`, the reactive mask
+// (FramegenView::reactive12) wrapped too into fv.reactive (left null if it can't be: the vectors used without it).
 bool framegen_d3d12_inputs(int view, games::FramegenView& fv, Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& motion,
-                           Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& depth);
+                           Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& depth,
+                           Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>* reactive = nullptr);
 // The slot begins: the wrapped resources behind `used` (textures and views' textures) acquired for the D3D11 work. Its
 // end: whatever is still acquired released, the context flushed, idle input wrappers let go.
 void framegen_d3d12_slot_begin(const std::vector<ID3D11Resource*>& used);

@@ -19,8 +19,13 @@
 //   the unwarped pixel (frame N at q) instead. Stronger suppression, tighter thresholds.
 #pragma once
 
+#include <dxgiformat.h>
+
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <cwchar>
 
 #include "xr.h"
 
@@ -64,7 +69,83 @@ struct FramegenWarpSettings {
     int autoBelowPercent = 95;    // 2x below this share of the refresh (framegen_auto_below_percent)
     int autoHeadroomPercent = 25; // the full rate again with this headroom (framegen_auto_headroom_percent)
     int autoCycleSeconds = 0;
+    // The reactive mask's threshold (framegen_reactive_threshold, live): over it, frame N's own pixel kept by the mask's
+    // value (warp_reactive_weight).
+    float reactiveThreshold = 0.1f;
 };
+
+// The reactive mask (games/adapter.h FramegenView::reactive: a DLSS bias mask, ACE's): particles, smoke, spray and
+// water drawn transparent, with no depth or vectors of their own, so the warp would drag them with the surface behind
+// (and in the periphery in blocks of its vectors' texels). Where the mask's value r is over the threshold, the generated
+// pixel is frame N's own pixel by r (as the game's UI mask keeps the real frame's pixels): the particle stays where frame
+// N drew it. Neither here nor where the gather came from: nothing changes.
+inline constexpr float kWarpReactiveThreshold = 0.1f;
+inline float warp_reactive_weight(float r, float threshold) {
+    return r > threshold ? std::clamp(r, 0.0f, 1.0f) : 0.0f;
+}
+// At an output pixel q whose gather came from p: the mask's hold at either (a particle at q kept; one at p not pulled
+// over q).
+inline float warp_reactive_hold(float atQ, float atP, float threshold) {
+    return std::max(warp_reactive_weight(atQ, threshold), warp_reactive_weight(atP, threshold));
+}
+// A reactive mask's texel's first channel as 0-1 (its read-back breadcrumb), from its bytes in `format`; false: a format
+// not decoded here.
+inline float warp_half_to_float(uint16_t h) {
+    const uint32_t sign = (h >> 15) & 1, exp = (h >> 10) & 0x1f, man = h & 0x3ff;
+    float v;
+    if (exp == 0)
+        v = std::ldexp(static_cast<float>(man), -24);
+    else if (exp == 31)
+        v = man ? std::nanf("") : INFINITY;
+    else
+        v = std::ldexp(static_cast<float>(man | 0x400), static_cast<int>(exp) - 25);
+    return sign ? -v : v;
+}
+inline bool warp_mask_texel(DXGI_FORMAT format, const uint8_t* texel, float& out, unsigned& bytes) {
+    switch (format) {
+    case DXGI_FORMAT_R8_UNORM:
+    case DXGI_FORMAT_R8_TYPELESS:
+        bytes = 1, out = texel[0] / 255.0f;
+        return true;
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        bytes = 4, out = texel[0] / 255.0f;
+        return true;
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R16_TYPELESS: {
+        uint16_t v;
+        std::memcpy(&v, texel, 2);
+        bytes = 2, out = v / 65535.0f;
+        return true;
+    }
+    case DXGI_FORMAT_R16_FLOAT:
+    case DXGI_FORMAT_R16G16_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: {
+        uint16_t v;
+        std::memcpy(&v, texel, 2);
+        bytes = format == DXGI_FORMAT_R16_FLOAT ? 2 : format == DXGI_FORMAT_R16G16_FLOAT ? 4 : 8;
+        out = warp_half_to_float(v);
+        return true;
+    }
+    case DXGI_FORMAT_R32_FLOAT:
+    case DXGI_FORMAT_R32_TYPELESS:
+        bytes = 4;
+        std::memcpy(&out, texel, 4);
+        return true;
+    default:
+        return false;
+    }
+}
+// framegen_reactive_threshold's text as a threshold: a number 0-1 (held to it); missing or not a number: 0.1.
+inline float warp_reactive_threshold_of(const wchar_t* text) {
+    if (!text || !*text)
+        return kWarpReactiveThreshold;
+    wchar_t* end = nullptr;
+    const double v = std::wcstod(text, &end);
+    if (end == text || !std::isfinite(v))
+        return kWarpReactiveThreshold;
+    return static_cast<float>(std::clamp(v, 0.0, 1.0));
+}
 
 inline constexpr float kWarpFraction = 0.5f;  // half a game frame: the generated frame between N and N+1
 
@@ -394,6 +475,7 @@ cbuffer W : register(b0) {
     // render pixels per vector texel (xy) and the render's size (zw), x: on, yz: the view's jitter (texels).
     float4 hm0, hm1, hm2;
     float4 hmTan, hmPrev, hmSize, hmMisc;
+    float4 react;       // the reactive mask (warp_reactive_weight): x the outer view's on, y the focus view's, z threshold
 };
 Texture2D<float4> colorIn : register(t0);
 Texture2D<float2> pushIn : register(t1);    // ps: the outer push map; push_ps: the view's vectors
@@ -402,6 +484,8 @@ Texture2D<float2> focusPushIn : register(t3);
 Texture2D<float> focusDepthIn : register(t4);
 Texture2D<float> histIn : register(t5);     // the real frame before N: its composed eye's luma at half size
 Texture2D<float> uiIn : register(t6);       // the game's UI mask: 1 - its coverage, laid out as the views' atlas
+Texture2D<float> reactiveIn : register(t7);       // the outer view's reactive mask, over its vectors' texels
+Texture2D<float> focusReactiveIn : register(t8);  // the focus view's (none: the outer view's in the box too)
 SamplerState linearClamp : register(s0);
 RWByteAddressBuffer counts : register(u1);
 float4 vs(uint id : SV_VertexID) : SV_Position {
@@ -656,6 +740,39 @@ float4 ui_shown(float4 c, float u) {
         c.rgb = lerp(c.rgb, float3(1, 1, 0), 0.8 * u);
     return c;
 }
+// The reactive mask's hold at output point x (warp_reactive_weight: its value over the threshold, else 0): the outer
+// view's mask where its vectors are read (the jitter added), the focus view's in its box when it has one (else the outer
+// view's there too, through the same geometry).
+float reactive_at(float2 x) {
+    if (react.x <= 0)
+        return 0;
+    float2 t = tangents(x);
+    float2 uv = outer_uv(t);
+    float r = inside(uv) ? reactiveIn.SampleLevel(linearClamp, (uv * size.zw + jit.xy) / size.zw, 0) : 0;
+    if (react.y > 0) {
+        float2 fuv;
+        float fw = focus_weight(t, fuv);
+        if (fw > 0)
+            r = lerp(r, focusReactiveIn.SampleLevel(linearClamp, (fuv * focus.zw + jit.zw) / focus.zw, 0), fw);
+    }
+    return r > react.z ? saturate(r) : 0;
+}
+// A counted pixel held as reactive (48), and of those in the focus box (52); debug 1 and 2 tint it yellow.
+float4 reactive_shown(float4 c, float2 qd, float2 q, float r) {
+    if (r <= 0)
+        return c;
+    if (((int(qd.x) | int(qd.y)) & 3) == 0) {
+        counts.InterlockedAdd(48, 1);
+        float2 fuv;
+        if (focus_weight(tangents(q), fuv) >= 0.5)
+            counts.InterlockedAdd(52, 1);
+    }
+    if (misc.z == 1)
+        c.rgb = lerp(c.rgb, float3(1, 0.9, 0), 0.5 * r);
+    else if (misc.z == 2)
+        c.rgb = lerp(c.rgb, float3(1, 0.9, 0), 0.8 * r);
+    return c;
+}
 )"
 R"(float4 shade(float4 pos) {
     float2 qd = pos.xy - dst.xy;              // the target's pixel (its centre)
@@ -668,6 +785,8 @@ R"(float4 shade(float4 pos) {
         count(qd, false, false, false);
         return ui_shown(read(q), uq);
     }
+    // The reactive mask here (particles, smoke, spray drawn here in frame N: kept here, not dragged with the surface).
+    float rq = reactive_at(q);
     {
         float2 fuv;
         int view = focus_weight(tangents(q), fuv) >= 0.5 ? 1 : 0;
@@ -683,6 +802,8 @@ R"(float4 shade(float4 pos) {
                 counts.InterlockedAdd(40, 1);
             if (uq > 0)
                 lc = ui_shown(lerp(lc, read(q), uq), uq);
+            if (rq > 0)
+                lc = reactive_shown(lerp(lc, read(q), rq), qd, q, rq);
             return lc;
         }
     }
@@ -694,6 +815,7 @@ R"(float4 shade(float4 pos) {
             still.rgb = float3(0.5, 0.5, 0.3 * focus_weight(tangents(q), fuv));
         }
         count(qd, false, false, false);
+        still = reactive_shown(still, qd, q, rq);
         return uq > 0 ? ui_shown(still, uq) : still;
     }
     float2 p = q - fq;
@@ -717,13 +839,19 @@ R"(float4 shade(float4 pos) {
     // The game's UI here, or where the gather came from (its pixels not pulled over the world): the real pixel.
     float uiHere = max(uq, ui_at(p));
     blend = max(blend, max(held, uiHere));
-    float4 c = blend < 1 ? read(p) : read(q);
-    if (blend > 0 && blend < 1)
-        c = lerp(c, read(q), blend);
+    // The reactive mask here or where the gather came from (warp_reactive_hold): frame N's own pixel by its value, so a
+    // particle stays where frame N drew it and none is pulled over its neighbours. Counted on its own, not as suppressed.
+    float reactiveHere = max(rq, reactive_at(p));
+    float hold = max(blend, reactiveHere);
+    float4 c = hold < 1 ? read(p) : read(q);
+    if (hold > 0 && hold < 1)
+        c = lerp(c, read(q), hold);
     bool suppressed = blend >= 0.5;
     if (held >= 0.5)
         counts.InterlockedAdd(16, ((int(qd.x) | int(qd.y)) & 3) == 0 ? 1 : 0);
-    if (misc.z == 1) {
+    if (misc.z == 1 && reactiveHere >= 0.5) {
+        // (yellow below: reactive_shown)
+    } else if (misc.z == 1) {
         if (held >= 0.5)
             c.rgb = lerp(c.rgb, float3(0, 1, 1), 0.4);
         else if (suppressed)
@@ -738,6 +866,7 @@ R"(float4 shade(float4 pos) {
             c.rgb = lerp(c.rgb, float3(0, 1, 1), held);
     }
     count(qd, suppressed, moved, false);
+    c = reactive_shown(c, qd, q, reactiveHere);
     return uiHere > 0 ? ui_shown(c, uiHere) : c;
 }
 // A late-frame cover (ui.y): violet over everything in debug 2.

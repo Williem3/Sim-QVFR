@@ -2313,6 +2313,8 @@ void framegen_through_the_tables() {
             out.motion12 = reinterpret_cast<ID3D12Resource*>(&motionTag);
             out.depth12 = reinterpret_cast<ID3D12Resource*>(&depthTag);
             out.motionState = out.depthState = 0x40;
+            out.reactive12 = reinterpret_cast<ID3D12Resource*>(&uiMaskTag);
+            out.reactiveState = 0xc0;
             out.width = 1297;
             return true;
         }
@@ -2323,6 +2325,22 @@ void framegen_through_the_tables() {
     check(aa && aa->framegen_view(0, v) && v.motion12 == reinterpret_cast<ID3D12Resource*>(&motionTag) &&
               v.depth12 == reinterpret_cast<ID3D12Resource*>(&depthTag) && v.motion == nullptr && v.motionState == 0x40,
           "framegen: a first-party D3D12 adapter's textures cross as api 1");
+    check(v.reactive12 == reinterpret_cast<ID3D12Resource*>(&uiMaskTag) && v.reactiveState == 0xc0 && v.reactive == nullptr,
+          "framegen: a first-party D3D12 adapter's reactive mask crosses with its state");
+    check(a12 && a12->framegen_view(0, v) && v.reactive12 == nullptr && v.reactive == nullptr,
+          "framegen: a mod that sets no reactive mask: none (nothing changes)");
+    // A core built before the reactive mask passes a shorter struct: the mod writes nothing past it.
+    struct Short {
+        SqvfrFramegenView v;
+    } shortView{};
+    std::memset(&shortView, 0xab, sizeof(shortView));
+    shortView.v.size = static_cast<uint32_t>(offsetof(SqvfrFramegenView, reactive));
+    const bool answered = at.framegen_view && at.framegen_view(at.self, 0, &shortView.v) != 0;
+    const unsigned char* tail = reinterpret_cast<const unsigned char*>(&shortView.v) + offsetof(SqvfrFramegenView, reactive);
+    bool untouched = true;
+    for (size_t i = 0; i < sizeof(SqvfrFramegenView) - offsetof(SqvfrFramegenView, reactive); ++i)
+        untouched = untouched && tail[i] == 0xab;
+    check(answered && untouched, "framegen: a core's shorter view struct: the reactive mask not written past its size");
 }
 
 int SIM_QVFR_TEST_MAIN() {

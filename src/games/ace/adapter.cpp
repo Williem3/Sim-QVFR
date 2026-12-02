@@ -79,6 +79,10 @@ public:
         out.motion12 = c.motion;
         out.depth12 = c.depth;
         out.motionState = out.depthState = static_cast<int>(simqvfr::focus_ngx::kFramegenState);
+        // The reactive mask (particles, smoke, spray: kept where frame N drew them): ACE's own DLSS bias mask, copied
+        // with the eye's vectors; none for the focus views (our focus DLSS gets none: the core reads the eye's there).
+        out.reactive12 = c.reactive.texture;
+        out.reactiveState = static_cast<int>(simqvfr::focus_ngx::kFramegenState);
         out.width = out.viewWidth = c.width;
         out.height = out.viewHeight = c.height;
         // Reversed depth (ACE's DLSS feature: DepthInverted): depth = t0 + t1 / distance, from ACE's own projection as
@@ -109,6 +113,11 @@ public:
                           c.motionScale[1], out.depthTerms[0], out.depthTerms[1],
                           fromGame ? "ACE's projection, as the replay read it" : "near 0.1 m ASSUMED: ACE's projection not read yet",
                           focusView ? ", with the focus view's own turn and tangents" : "");
+            if (!c.reactive.texture)
+                simqvfr::logf("ace framegen: %s %d's first hand-over: no reactive mask (%s)%s",
+                              focusView ? "focus view" : "eye", eye, *c.reactive.why ? c.reactive.why : "?",
+                              focusView ? ": the core reads the eye's mask in the focus box, through the focus geometry"
+                                        : ": its pixels pushed with the vectors (its own line when the mask comes)");
             if (c.motionScale[0] != 1.0f || c.motionScale[1] != 1.0f)
                 simqvfr::logf("ace framegen: view %d's vectors carry an MV scale of %g,%g (not 1,1): NOT converted, the "
                               "warp reads them as render pixels towards the frame before",
@@ -129,6 +138,20 @@ public:
                                            : "");
             }
         }
+        // The reactive mask's source, logged with its first hand-over per view (it may come a frame or two after the
+        // vectors: its state is seen in a transition of ACE's first).
+        if (c.reactive.texture && !reactiveSaid_[view]) {
+            reactiveSaid_[view] = true;
+            simqvfr::logf("ace framegen: %s %d's reactive mask handed over (view %d, hand-over %llu): ACE's DLSS bias mask "
+                          "%s, format %d (ours %d), %ux%u, its eye's %ux%u from %u,%u into ours at 0,0; the warp keeps frame "
+                          "N's own pixel by its value where it's over framegen_reactive_threshold (its nonzero share: the "
+                          "core's read-back line)",
+                          focusView ? "focus view" : "eye", eye, view,
+                          static_cast<unsigned long long>(handOvers_[focusView]), c.reactive.name.c_str(),
+                          c.reactive.format, static_cast<int>(c.reactive.texture->GetDesc().Format), c.reactive.sourceW,
+                          c.reactive.sourceH, c.width, c.height, c.reactive.base[0], c.reactive.base[1]);
+        }
+        noReactive_[focusView] += c.reactive.texture ? 0 : 1;
         stale_[focusView] += out.fresh ? 0 : 1;
         // Which frame the vectors belong to: the evaluation's number against the xrEndFrame they go out with (one
         // evaluation per eye per frame: the numbers step by 2 a frame; a jump past that is a frame ahead or behind).
@@ -141,9 +164,10 @@ public:
                           c.frameTime, out.fresh ? "fresh" : "NOT fresh (no new evaluation since the hand-over before)");
         if (++n % 900 == 0)
             simqvfr::logf("ace framegen: %llu %s handed over so far (%llu not fresh: no new evaluation since the one "
-                          "before), %llu %s",
+                          "before; %llu without a reactive mask), %llu %s",
                           static_cast<unsigned long long>(n), focusView ? "focus views" : "eyes",
                           static_cast<unsigned long long>(stale_[focusView]),
+                          static_cast<unsigned long long>(noReactive_[focusView]),
                           static_cast<unsigned long long>(focusView ? simqvfr::focus_ngx::framegen_focus_copies_made()
                                                                     : simqvfr::focus_ngx::framegen_copies_made()),
                           focusView ? "focus frames copied after our focus DLSS" : "copies made after ACE's evaluations");
@@ -153,8 +177,8 @@ public:
 private:
     mutable std::atomic<bool> vectorsSaid_{false};
     uint64_t handed_[4] = {};
-    bool said_[4] = {};
-    uint64_t handOvers_[2] = {}, stale_[2] = {};  // the eyes', the focus views'
+    bool said_[4] = {}, reactiveSaid_[4] = {};
+    uint64_t handOvers_[2] = {}, stale_[2] = {}, noReactive_[2] = {};  // the eyes', the focus views'
     uint64_t endFrames_ = 0;
 };
 

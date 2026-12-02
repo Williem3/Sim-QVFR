@@ -766,8 +766,8 @@ NVSDK_NGX_Result evaluate_own(ID3D12GraphicsCommandList* l, const NVSDK_NGX_Hand
 // Frame generation's copies of an eye's vectors and depth (focus_ngx.h FramegenCopy): kFgRing per eye, used in turn.
 constexpr int kFgRing = 3;
 struct FgSlot {
-    ID3D12Resource *motion = nullptr, *depth = nullptr;  // (a reference held)
-    D3D12_RESOURCE_DESC motionFrom{}, depthFrom{};       // the game's textures' descriptions they were made for
+    ID3D12Resource *motion = nullptr, *depth = nullptr, *reactive = nullptr;  // (a reference held)
+    D3D12_RESOURCE_DESC motionFrom{}, depthFrom{}, reactiveFrom{};  // the game's textures' descriptions they were made for
     unsigned w = 0, h = 0;
     FramegenCopy copy;
 };
@@ -776,6 +776,7 @@ int fgNext[4] = {}, fgLatest[4] = {-1, -1, -1, -1};
 std::vector<OldCopy> fgOld;  // replaced: released 64 evaluations later (under `lock`)
 std::atomic<uint64_t> fgMade{0}, fgFocusMade{0};
 std::atomic<int> fgLogged{0}, fgTexturesMade{0}, fgFocusLogged{0};
+std::atomic<uint64_t> fgReactiveMade{0};  // eyes copied with the game's bias mask (the reactive mask)
 // The focus views' depth-stencil depth copied whole first (framegen_copy.h framegen_copy_way); under `lock`.
 struct FgStage {
     ID3D12Resource* ours = nullptr;  // (a reference held)
@@ -873,6 +874,30 @@ void framegen_after(ID3D12GraphicsCommandList* l, const EyeEval& e, int eye) {
             log_line("ace framegen: waiting for the game's transitions of its vectors and depth (states not seen yet)");
         return;
     }
+    // The reactive mask: the game's bias mask (NGX's "bias current colour"), its eye's part as the vectors' (the same
+    // region, from its own base), single-sample, a format the warp reads, its state seen. Else none this frame (why kept).
+    const char* reactiveWhy = "";
+    unsigned rb[2] = {e.biasBase[0], e.biasBase[1]};
+    D3D12_RESOURCE_DESC bd{};
+    int bs = -1;
+    if (!e.bias) {
+        reactiveWhy = "the game's evaluation has no bias mask";
+    } else {
+        bd = e.bias->GetDesc();
+        if (const uint64_t live = eyeLiveState.load(std::memory_order_relaxed)) {  // the live periphery's region
+            const double fx = static_cast<double>(live & 0xffff) / static_cast<double>((live >> 32) & 0xffff);
+            const double fy = static_cast<double>((live >> 16) & 0xffff) / static_cast<double>(live >> 48);
+            rb[0] = static_cast<unsigned>(std::lround(rb[0] * fx));
+            rb[1] = static_cast<unsigned>(std::lround(rb[1] * fy));
+        }
+        if (framegen_copy_way((bd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0, bd.SampleDesc.Count, bd.Format) !=
+            FramegenCopyWay::direct)
+            reactiveWhy = "the bias mask can't be copied in part (multisampled, depth-stencil or a format not read)";
+        else if (rb[0] + w > bd.Width || rb[1] + h > bd.Height)
+            reactiveWhy = "the eye's region is past the bias mask";
+        else if ((bs = watched_state(4, e.bias)) < 0)
+            reactiveWhy = "the bias mask's state not seen yet";
+    }
     AcquireSRWLockExclusive(&lock);
     const uint64_t now = evaluations.load();
     fg_release_due(now);
@@ -885,6 +910,10 @@ void framegen_after(ID3D12GraphicsCommandList* l, const EyeEval& e, int eye) {
         fgOld.push_back({s.depth, now + 64});
         s.depth = nullptr;
     }
+    unsigned rw = s.w, rh = s.h;
+    ID3D12Resource* r = !*reactiveWhy && m ? fg_texture(s.reactive, s.reactiveFrom, e.bias, w, h, rw, rh) : nullptr;
+    if (!*reactiveWhy && m && !r)
+        reactiveWhy = "a texture of ours for it couldn't be made";
     s.w = w;
     s.h = h;
     ReleaseSRWLockExclusive(&lock);
@@ -894,7 +923,7 @@ void framegen_after(ID3D12GraphicsCommandList* l, const EyeEval& e, int eye) {
         ID3D12Resource *game, *ours;
         const unsigned* base;
         int state;
-    } copies[2] = {{e.motion, m, mb, ms}, {e.depth, d, db, ds}};
+    } copies[3] = {{e.motion, m, mb, ms}, {e.depth, d, db, ds}, {e.bias, r, rb, bs}};
     for (const auto& c : copies) {
         if (!c.ours)
             continue;
@@ -927,15 +956,35 @@ void framegen_after(ID3D12GraphicsCommandList* l, const EyeEval& e, int eye) {
     c.motionFormat = static_cast<int>(md.Format);
     c.depthSamples = e.depth ? e.depth->GetDesc().SampleDesc.Count : 0;
     c.depthFormat = e.depth ? static_cast<int>(e.depth->GetDesc().Format) : 0;
+    c.reactive = FramegenReactive{};
+    c.reactive.texture = r;
+    std::memcpy(c.reactive.base, rb, sizeof(rb));
+    c.reactive.name = e.biasName;
+    c.reactive.format = e.bias ? static_cast<int>(bd.Format) : 0;
+    c.reactive.sourceW = e.bias ? static_cast<unsigned>(bd.Width) : 0;
+    c.reactive.sourceH = e.bias ? bd.Height : 0;
+    c.reactive.why = reactiveWhy;
     fgLatest[eye] = index;
     fgNext[eye] = (index + 1) % kFgRing;
     ReleaseSRWLockExclusive(&lock);
     fgMade.fetch_add(1, std::memory_order_relaxed);
+    if (r)
+        fgReactiveMade.fetch_add(1, std::memory_order_relaxed);
     if (fgLogged.fetch_add(1) < 2)
         logf("ace framegen: eye %d's vectors (%s, states 0x%x) and depth (%s, 0x%x) copied after the game's DLSS: %ux%u from "
-             "%u,%u / %u,%u into ours at 0,0 (resting in 0x%x)",
+             "%u,%u / %u,%u into ours at 0,0 (resting in 0x%x); the reactive mask: %s %s (format %d, %ux%u, state 0x%x) "
+             "from %u,%u%s%s",
              eye, e.motionName.c_str(), ms, d ? e.depthName.c_str() : "not copied", ds, w, h, mb[0], mb[1], db[0], db[1],
-             static_cast<unsigned>(kFramegenState));
+             static_cast<unsigned>(kFramegenState), r ? "the game's bias mask" : "NONE", e.bias ? e.biasName.c_str() : "",
+             e.bias ? static_cast<int>(bd.Format) : 0, e.bias ? static_cast<unsigned>(bd.Width) : 0u, e.bias ? bd.Height : 0u,
+             bs, rb[0], rb[1], *reactiveWhy ? ": " : "", reactiveWhy);
+    // The bias mask going or coming back with the vectors, logged (ten times a session).
+    static std::atomic<int> reactiveHad{-1}, reactiveChanges{0};
+    const int has = r ? 1 : 0;
+    if (const int before = reactiveHad.exchange(has); before >= 0 && before != has && reactiveChanges.fetch_add(1) < 10)
+        logf("ace framegen: eye %d's reactive mask %s%s (eyes copied so far %llu, with the mask %llu)", eye,
+             r ? "back: the game's bias mask " : "gone: ", r ? e.biasName.c_str() : reactiveWhy,
+             static_cast<unsigned long long>(fgMade.load()), static_cast<unsigned long long>(fgReactiveMade.load()));
 }
 
 }  // namespace
@@ -1068,6 +1117,8 @@ void framegen_focus_after(ID3D12GraphicsCommandList* l, const FocusSource& f) {
         c.motionFormat = static_cast<int>(md.Format);
         c.depthSamples = f.depth ? dd.SampleDesc.Count : 0;
         c.depthFormat = f.depth ? static_cast<int>(dd.Format) : 0;
+        c.reactive = FramegenReactive{};
+        c.reactive.why = "our focus DLSS is given no bias mask";
         fgLatest[2 + e] = index[e];
         fgNext[2 + e] = (index[e] + 1) % kFgRing;
     }
@@ -1107,6 +1158,9 @@ NVSDK_NGX_Result evaluateHook(ID3D12GraphicsCommandList* l, const NVSDK_NGX_Hand
             e.exposure = get_res(bag, NVSDK_NGX_Parameter_ExposureTexture);
             e.transparency = get_res(bag, NVSDK_NGX_Parameter_TransparencyMask);
             e.bias = get_res(bag, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask);
+            e.biasName = name_of(e.bias);
+            e.biasBase[0] = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_SubrectBase_X);
+            e.biasBase[1] = get_ui(bag, NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_SubrectBase_Y);
             e.colorName = name_of(e.color);
             e.depthName = name_of(e.depth);
             e.motionName = name_of(e.motion);

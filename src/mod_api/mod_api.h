@@ -455,6 +455,13 @@ typedef struct SqvfrFramegenView {
     int32_t api;
     int32_t motionState;
     int32_t depthState;
+    /* Appended 2026-12-02 (a reactive mask; a core built before passes a `size` without them, and the SDK's table
+     * copies only that much): `reactive` the view's reactive mask, or null: one channel 0-1 over the same
+     * texels as `motion`, where the frame's pixels don't move with the vectors (particles, smoke, spray; a DLSS "bias
+     * current colour" mask). The core keeps the real frame's own pixel there by the mask's value. As `motion`: an
+     * ID3D11ShaderResourceView* (api 0) or an ID3D12Resource* (api 1) resting in `reactiveState`. */
+    void* reactive;
+    int32_t reactiveState;
 } SqvfrFramegenView;
 
 /* ---- core -> mod ---- */

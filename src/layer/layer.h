@@ -131,6 +131,9 @@ void turbo_frame_ended();  // the game's xrEndFrame (layerEndFrame): turbo's fra
 // every 900 frames with the views4 lines (reports.cpp, "gpu watch:").
 void gpu_watch_frame();
 void gpu_watch_stop();  // xrDestroySession: the clocks' thread ended
+// The GPU watch's latest video memory sample (every 30th frame): this process's use and budget, what it has in system
+// memory (MB), and how long ago it was taken (ms). False: none yet.
+bool gpu_watch_vram_latest(double& usedMb, double& budgetMb, double& systemMb, double& msAgo);
 // Frame generation 2x (layer/framegen.h, framegen.cpp; [experiment] framegen=1).
 // framegen_keep: the frame views4_submit is about to submit kept, to be shown again (true: kept);
 // framegen_real_ended: the runtime's xrEndFrame for it returned `result`.
@@ -233,7 +236,8 @@ ID3D11Texture2D* v4d3d11_framegen_acquire(XrSwapchain chain);
 void v4d3d11_framegen_release(XrSwapchain chain);
 // The composed output chain's index of `image` (-1: not one of its images).
 int v4d3d11_out_index(ID3D11Texture2D* image);
-// [experiment] framegen_mode, framegen_motion_limit, framegen_suppression, framegen_debug (layer/framegen_warp.h), read
+// [experiment] framegen_mode, framegen_motion_limit, framegen_suppression, framegen_debug, framegen_reactive_threshold
+// (layer/framegen_warp.h; the threshold also live: framegen_live_reactive), read
 // at launch (config.cpp).
 void framegen_configure(const wchar_t* ini);
 // The performance overlay's frame generation figures since its last call (layer/overlay.cpp): the real frames and the
@@ -250,6 +254,10 @@ void framegen_game_waited(int64_t predictedDisplayPeriod, double waitMs);
 // The headset menu's frame generation settings, live: Automatic (else Fixed 2x), 2x below this share of the refresh, the
 // headroom before the full rate again (percent).
 void framegen_live_automatic(bool automatic, int belowPercent, int headroomPercent);
+// [experiment] framegen_reactive_threshold (0-1, default 0.1; framegen_warp.h warp_reactive_weight) as the ini has it, and
+// applied live (its own line when it changes).
+float framegen_reactive_threshold_ini(const wchar_t* ini);
+void framegen_live_reactive(float threshold);
 // The headset's refresh as frame generation last saw it (Hz; 0 not yet).
 double framegen_refresh_hz();
 int framegen_auto_below_percent();

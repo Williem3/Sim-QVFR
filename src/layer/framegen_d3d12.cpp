@@ -54,6 +54,7 @@ struct Fg12 {
     uint64_t slots = 0;
     bool slotOpen = false;
     bool loggedImage = false, loggedInput[4] = {}, loggedInputFail = false;
+    bool loggedReactive[4] = {}, loggedReactiveFail = false;
     // Since the stats line.
     uint64_t ranSlots = 0, inPlaceSlots = 0, warped = 0, copied = 0;
     std::vector<Skip> skips;
@@ -73,6 +74,8 @@ DXGI_FORMAT srv_format(DXGI_FORMAT f) {
     case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
     case DXGI_FORMAT_R16_TYPELESS:
     case DXGI_FORMAT_D16_UNORM: return DXGI_FORMAT_R16_UNORM;
+    case DXGI_FORMAT_R8_TYPELESS: return DXGI_FORMAT_R8_UNORM;
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
     default: return f;
     }
 }
@@ -312,7 +315,7 @@ int framegen_d3d12_out_index(ID3D11Texture2D* image) {
 }
 
 bool framegen_d3d12_inputs(int view, games::FramegenView& fv, ComPtr<ID3D11ShaderResourceView>& motion,
-                           ComPtr<ID3D11ShaderResourceView>& depth) {
+                           ComPtr<ID3D11ShaderResourceView>& depth, ComPtr<ID3D11ShaderResourceView>* reactive) {
     if (!framegen_d3d12_active() || !fv.motion12)
         return false;
     const auto view_of = [](ID3D12Resource* r, int state, ComPtr<ID3D11ShaderResourceView>& out) {
@@ -342,6 +345,26 @@ bool framegen_d3d12_inputs(int view, games::FramegenView& fv, ComPtr<ID3D11Shade
     }
     fv.motion = motion.Get();
     fv.depth = depth.Get();
+    // The reactive mask, if the game gave one: wrapped the same way; one that can't be is left out (logged once), the
+    // vectors used without it.
+    fv.reactive = nullptr;
+    if (fv.reactive12 && reactive) {
+        if (view_of(fv.reactive12, fv.reactiveState, *reactive)) {
+            fv.reactive = reactive->Get();
+            if (view >= 0 && view < 4 && !fg12.loggedReactive[view]) {
+                fg12.loggedReactive[view] = true;
+                const D3D12_RESOURCE_DESC r = fv.reactive12->GetDesc();
+                D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+                fv.reactive->GetDesc(&sv);
+                logf("framegen: D3D12: view %d's reactive mask wrapped: %llux%u format %d (read as %d), %s", view,
+                     static_cast<unsigned long long>(r.Width), r.Height, static_cast<int>(r.Format),
+                     static_cast<int>(sv.Format), state_name(static_cast<D3D12_RESOURCE_STATES>(fv.reactiveState)));
+            }
+        } else if (!fg12.loggedReactiveFail) {
+            fg12.loggedReactiveFail = true;
+            logf("framegen: D3D12: view %d's reactive mask couldn't be wrapped: warped without it", view);
+        }
+    }
     if (view >= 0 && view < 4 && !fg12.loggedInput[view]) {
         fg12.loggedInput[view] = true;
         const D3D12_RESOURCE_DESC m = fv.motion12->GetDesc();
