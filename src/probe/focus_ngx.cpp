@@ -49,6 +49,10 @@ bool in_lifetime(uint64_t life, const std::function<void()>& run) {
     return true;
 }
 void set_eye_live(uint64_t) {}
+void set_framegen_copies(bool) {}
+bool framegen_copy(int, FramegenCopy&) { return false; }
+bool framegen_running() { return false; }
+uint64_t framegen_copies_made() { return 0; }
 void set_right_own_inputs(bool) {}
 bool watching() { return false; }
 void note_transition(ID3D12Resource*, D3D12_RESOURCE_STATES) {}
@@ -134,6 +138,8 @@ std::atomic<float> jitterX{1.0f};        // set_options
 std::atomic<bool> rightOwnInputs{false};
 // From a release of the game's (its settings menu, a rebuild) to its next DLSS feature: the right eye as the game gave it.
 std::atomic<bool> ownPaused{false};
+// Frame generation's copies (set_framegen_copies), paused the same way (from a release or shutdown to the next feature).
+std::atomic<bool> fgCopies{false}, fgPaused{false};
 struct OwnCopy {
     ID3D12Resource* from = nullptr;  // the game's resource it was made for (by pointer and description)
     D3D12_RESOURCE_DESC fromDesc{};
@@ -403,6 +409,8 @@ NVSDK_NGX_Result createHook(ID3D12GraphicsCommandList* l, NVSDK_NGX_Feature feat
     if (feature == NVSDK_NGX_Feature_SuperSampling && bag) {
         if (ownPaused.exchange(false))
             log_line("focus dlss: the right eye's own inputs resume (the game makes its DLSS again)");
+        if (fgCopies.load() && fgPaused.exchange(false))
+            log_line("ace framegen: copies resume (the game makes its DLSS again)");
         CreateInfo c;
         c.seen = true;
         c.width = get_ui(bag, NVSDK_NGX_Parameter_Width);
@@ -752,6 +760,169 @@ NVSDK_NGX_Result evaluate_own(ID3D12GraphicsCommandList* l, const NVSDK_NGX_Hand
     return r;
 }
 
+// Frame generation's copies of an eye's vectors and depth (focus_ngx.h FramegenCopy): kFgRing per eye, used in turn.
+constexpr int kFgRing = 3;
+struct FgSlot {
+    ID3D12Resource *motion = nullptr, *depth = nullptr;  // (a reference held)
+    D3D12_RESOURCE_DESC motionFrom{}, depthFrom{};       // the game's textures' descriptions they were made for
+    unsigned w = 0, h = 0;
+    FramegenCopy copy;
+};
+FgSlot fgRing[2][kFgRing];  // under `lock`
+int fgNext[2] = {}, fgLatest[2] = {-1, -1};
+std::vector<OldCopy> fgOld;  // replaced: released 64 evaluations later (under `lock`)
+std::atomic<uint64_t> fgMade{0};
+std::atomic<int> fgLogged{0}, fgTexturesMade{0};
+
+// Ours for the game's `from` at w x h (made again when that changes; the one before retired). Under `lock`.
+ID3D12Resource* fg_texture(ID3D12Resource*& ours, D3D12_RESOURCE_DESC& madeFor, ID3D12Resource* from, unsigned w, unsigned h,
+                           unsigned& slotW, unsigned& slotH) {
+    const D3D12_RESOURCE_DESC d = from->GetDesc();
+    if (ours && slotW == w && slotH == h && same_desc(madeFor, d))
+        return ours;
+    if (ours)
+        fgOld.push_back({ours, evaluations.load() + 64});
+    ours = nullptr;
+    ID3D12Device* device = nullptr;
+    if (FAILED(from->GetDevice(IID_PPV_ARGS(&device))) || !device)
+        return nullptr;
+    D3D12_RESOURCE_DESC mine = d;
+    mine.Width = w;
+    mine.Height = h;
+    mine.MipLevels = 1;
+    mine.DepthOrArraySize = 1;
+    mine.Flags = d.Flags & ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE |
+                             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    const HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &mine, kFramegenState, nullptr,
+                                                       IID_PPV_ARGS(&ours));
+    device->Release();
+    if (FAILED(hr)) {
+        ours = nullptr;
+        logf("ace framegen: a texture of ours for %s %ux%u couldn't be made (0x%08x)", name_of(from).c_str(), w, h,
+             static_cast<unsigned>(hr));
+        return nullptr;
+    }
+    madeFor = d;
+    const int n = fgTexturesMade.fetch_add(1) + 1;
+    if (n <= 12 || n % 100 == 0)
+        logf("ace framegen: texture made for %s %ux%u (format %d; %d so far)", name_of(from).c_str(), w, h,
+             static_cast<int>(d.Format), n);
+    return ours;
+}
+
+// After the game's DLSS evaluation `e` of eye `eye`, on its list `l`: its vectors and depth copied into the eye's next
+// slot of ours (the region the eye is drawn in), the game's textures put back in the states it left them in.
+void framegen_after(ID3D12GraphicsCommandList* l, const EyeEval& e, int eye) {
+    if (!fgCopies.load(std::memory_order_relaxed) || fgPaused.load(std::memory_order_relaxed) || !l || !e.motion ||
+        eye < 0 || eye > 1)
+        return;
+    if (l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            logf("ace framegen: the game's DLSS evaluation on a list of type %d (not direct): no copies for frame "
+                 "generation", static_cast<int>(l->GetType()));
+        return;
+    }
+    // The region the eye is drawn in: its render size, or with the live periphery its top-left part (as NGX was given).
+    unsigned w = e.renderW, h = e.renderH, mb[2] = {e.motionBase[0], e.motionBase[1]}, db[2] = {e.depthBase[0], e.depthBase[1]};
+    if (const uint64_t live = eyeLiveState.load(std::memory_order_relaxed)) {
+        const double fx = static_cast<double>(live & 0xffff) / static_cast<double>((live >> 32) & 0xffff);
+        const double fy = static_cast<double>((live >> 16) & 0xffff) / static_cast<double>(live >> 48);
+        const auto X = [fx](unsigned v) { return static_cast<unsigned>(std::lround(v * fx)); };
+        const auto Y = [fy](unsigned v) { return static_cast<unsigned>(std::lround(v * fy)); };
+        w = X(w), h = Y(h), mb[0] = X(mb[0]), mb[1] = Y(mb[1]), db[0] = X(db[0]), db[1] = Y(db[1]);
+    }
+    if (!w || !h)
+        return;
+    const D3D12_RESOURCE_DESC md = e.motion->GetDesc();
+    const bool depthOk = e.depth && e.depth->GetDesc().SampleDesc.Count == 1 &&
+                         !(e.depth->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    if (md.SampleDesc.Count != 1)
+        return;
+    // The states the game left its textures in (its last transitions): not assumed; skipped until seen.
+    const int ms = watched_state(1, e.motion), ds = depthOk ? watched_state(2, e.depth) : 0;
+    if (ms < 0 || ds < 0) {
+        static std::atomic<int> waited{0};
+        if (waited.fetch_add(1) < 2)
+            log_line("ace framegen: waiting for the game's transitions of its vectors and depth (states not seen yet)");
+        return;
+    }
+    AcquireSRWLockExclusive(&lock);
+    const uint64_t now = evaluations.load();
+    for (size_t i = 0; i < fgOld.size();)
+        if (now >= fgOld[i].due) {
+            fgOld[i].ours->Release();
+            fgOld[i] = fgOld.back();
+            fgOld.pop_back();
+        } else {
+            ++i;
+        }
+    const int index = fgNext[eye];
+    FgSlot& s = fgRing[eye][index];
+    unsigned mw = s.w, mh = s.h, dw = s.w, dh = s.h;
+    ID3D12Resource* m = fg_texture(s.motion, s.motionFrom, e.motion, w, h, mw, mh);
+    ID3D12Resource* d = depthOk && m ? fg_texture(s.depth, s.depthFrom, e.depth, w, h, dw, dh) : nullptr;
+    if (!depthOk && s.depth) {  // no depth any more: ours retired
+        fgOld.push_back({s.depth, now + 64});
+        s.depth = nullptr;
+    }
+    s.w = w;
+    s.h = h;
+    ReleaseSRWLockExclusive(&lock);
+    if (!m)
+        return;
+    const struct {
+        ID3D12Resource *game, *ours;
+        const unsigned* base;
+        int state;
+    } copies[2] = {{e.motion, m, mb, ms}, {e.depth, d, db, ds}};
+    for (const auto& c : copies) {
+        if (!c.ours)
+            continue;
+        const auto was = static_cast<D3D12_RESOURCE_STATES>(c.state);
+        const bool readable = (was & D3D12_RESOURCE_STATE_COPY_SOURCE) != 0;
+        if (!readable)
+            transition(l, c.game, was, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        transition(l, c.ours, kFramegenState, D3D12_RESOURCE_STATE_COPY_DEST);
+        copy_region(l, c.ours, 0, 0, c.game, c.base[0], c.base[1], w, h);
+        transition(l, c.ours, D3D12_RESOURCE_STATE_COPY_DEST, kFramegenState);
+        if (!readable)
+            transition(l, c.game, D3D12_RESOURCE_STATE_COPY_SOURCE, was);
+    }
+    AcquireSRWLockExclusive(&lock);
+    FramegenCopy& c = s.copy;
+    c.sequence = e.sequence;
+    c.motion = m;
+    c.depth = d;
+    c.width = w;
+    c.height = h;
+    std::memcpy(c.motionBase, mb, sizeof(c.motionBase));
+    std::memcpy(c.depthBase, db, sizeof(c.depthBase));
+    std::memcpy(c.jitter, e.jitter, sizeof(c.jitter));
+    std::memcpy(c.motionScale, e.motionScale, sizeof(c.motionScale));
+    c.motionName = e.motionName;
+    c.depthName = e.depthName;
+    fgLatest[eye] = index;
+    fgNext[eye] = (index + 1) % kFgRing;
+    ReleaseSRWLockExclusive(&lock);
+    fgMade.fetch_add(1, std::memory_order_relaxed);
+    if (fgLogged.fetch_add(1) < 2)
+        logf("ace framegen: eye %d's vectors (%s, states 0x%x) and depth (%s, 0x%x) copied after the game's DLSS: %ux%u from "
+             "%u,%u / %u,%u into ours at 0,0 (resting in 0x%x)",
+             eye, e.motionName.c_str(), ms, d ? e.depthName.c_str() : "not copied", ds, w, h, mb[0], mb[1], db[0], db[1],
+             static_cast<unsigned>(kFramegenState));
+}
+
+// The game's evaluation through `run`, then frame generation's copies after it on the same list.
+template <class Run>
+NVSDK_NGX_Result evaluated(ID3D12GraphicsCommandList* l, const EyeEval& e, int eye, Run run) {
+    const NVSDK_NGX_Result r = run();
+    if (ok(r))
+        framegen_after(l, e, eye);
+    return r;
+}
+
 NVSDK_NGX_Result evaluateHook(ID3D12GraphicsCommandList* l, const NVSDK_NGX_Handle* h, const Bag* bag, void* callback) {
     release_old_features();
     if (bag) {
@@ -853,7 +1024,7 @@ NVSDK_NGX_Result evaluateHook(ID3D12GraphicsCommandList* l, const NVSDK_NGX_Hand
                     if (traceIt)
                         logd("focus dlss:   evaluated by our live-periphery feature %p (%.0f%% x %.0f%%)%s",
                              static_cast<const void*>(mine), fx * 100, fy * 100, fresh ? ", reset" : "");
-                    return evaluateOriginal(l, mine, bag, callback);
+                    return evaluated(l, e, eye, [&] { return evaluateOriginal(l, mine, bag, callback); });
                 }
             }
             const NVSDK_NGX_Handle* const use = eye_feature(l, h, fresh);
@@ -863,8 +1034,8 @@ NVSDK_NGX_Result evaluateHook(ID3D12GraphicsCommandList* l, const NVSDK_NGX_Hand
                 logd("focus dlss:   evaluated by %s %p%s", use == h ? "the game's own feature" : "our remade feature",
                      static_cast<const void*>(use), fresh ? ", reset" : "");
             if (eye == 1 && rightOwnInputs.load(std::memory_order_relaxed) && !ownPaused.load(std::memory_order_relaxed))
-                return evaluate_own(l, use, const_cast<Bag*>(bag), e, callback);
-            return evaluateOriginal(l, use, bag, callback);
+                return evaluated(l, e, eye, [&] { return evaluate_own(l, use, const_cast<Bag*>(bag), e, callback); });
+            return evaluated(l, e, eye, [&] { return evaluateOriginal(l, use, bag, callback); });
         }
     }
     return evaluateOriginal(l, h, bag, callback);
@@ -894,6 +1065,8 @@ NVSDK_NGX_Result shut_down(const char* which, F original) {
     forget_game_features(which);
     if (rightOwnInputs.load() && !ownPaused.exchange(true))
         log_line("focus dlss: the right eye's own inputs paused (NGX shut down) until the game's next feature");
+    if (fgCopies.load() && !fgPaused.exchange(true))
+        log_line("ace framegen: copies paused (NGX shut down) until the game's next DLSS feature: no vectors meanwhile");
     if (const ReleaseObserver o = releaseObserver.load())
         o(nullptr);
     const NVSDK_NGX_Result r = original();
@@ -914,6 +1087,8 @@ NVSDK_NGX_Result releaseHook(NVSDK_NGX_Handle* h) {
     ReleaseSRWLockExclusive(&lock);
     if (rightOwnInputs.load() && !ownPaused.exchange(true))
         log_line("focus dlss: the right eye's own inputs paused (the game releases its DLSS) until its next feature");
+    if (fgCopies.load() && !fgPaused.exchange(true))
+        log_line("ace framegen: copies paused (the game releases its DLSS) until its next feature: no vectors meanwhile");
     if (releasesLogged.fetch_add(1) < 16)
         logd("focus dlss: the game released a feature (%p; %s)", static_cast<const void*>(h),
              gone ? "one of its eyes'" : "not one we saw made");
@@ -1191,6 +1366,24 @@ bool in_lifetime(uint64_t life, const std::function<void()>& run) {
     run();
     return true;
 }
+
+void set_framegen_copies(bool on) { fgCopies.store(on); }
+
+bool framegen_copy(int eye, FramegenCopy& out) {
+    if (eye < 0 || eye > 1 || !framegen_running())
+        return false;
+    AcquireSRWLockShared(&lock);
+    const int i = fgLatest[eye];
+    const bool have = i >= 0 && fgRing[eye][i].copy.motion;
+    if (have)
+        out = fgRing[eye][i].copy;
+    ReleaseSRWLockShared(&lock);
+    return have;
+}
+
+bool framegen_running() { return fgCopies.load() && !fgPaused.load() && create_info().seen; }
+
+uint64_t framegen_copies_made() { return fgMade.load(); }
 
 void set_eye_live(uint64_t packed) { eyeLiveState.store(packed, std::memory_order_relaxed); }
 void set_eye_live_out(uint64_t packed) { eyeLiveOut.store(packed, std::memory_order_relaxed); }

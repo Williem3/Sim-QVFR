@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cwchar>
 
+#include "../../engine/framegen_wanted.h"
 #include "../../log.h"
 #include "../../probe/focus_ngx.h"
 #include "fingerprint_gate.h"
@@ -114,6 +115,14 @@ public:
                           "in-game mode %s; a live eye preset %s", jitterX * 100, dlaa ? "on" : "off",
                           remake ? "remakes ACE's feature" : "waits for ACE's next feature");
             simqvfr::focus_ngx::preload();  // NGX's exports detoured before the game makes its DLSS features
+        }
+        // Frame generation (the core's): ACE's own DLSS vectors and depth copied after each of its evaluations
+        // (focus_ngx set_framegen_copies), with or without the focus views' DLSS; NGX's exports detoured for it.
+        if (s.mode == 3 && simqvfr::framegen_wanted(ini)) {
+            simqvfr::focus_ngx::set_framegen_copies(true);
+            simqvfr::log_line("ace framegen: frame generation asked for: ACE's DLSS vectors and depth copied after each of "
+                              "its evaluations (none while ACE runs without DLSS: frame generation then stays off)");
+            simqvfr::focus_ngx::preload();
         }
     }
     bool start(const FocusImagesStart& s) override {

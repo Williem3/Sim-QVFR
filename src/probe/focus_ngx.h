@@ -105,6 +105,29 @@ bool in_lifetime(uint64_t life, const std::function<void()>& run);
 using ReleaseObserver = void (*)(const void* handle);
 void set_release_observer(ReleaseObserver observer);
 
+// Frame generation (the core's, layer/framegen.h): after each of the game's DLSS evaluations, on the game's own list,
+// its eye's motion vectors and depth copied from their subrect into textures of ours at 0,0, a few in turn per eye (the
+// core reads one while the next frames are drawn into the others). Ours rest in kFramegenState between copies. Paused
+// from a release of the game's feature or an NGX shutdown to its next feature; the game's inputs' states are as the
+// game left them (note_transition), a frame skipped until they are known. Textures of ours replaced (a new size) are
+// released 64 evaluations later, never while the GPU may still use them.
+inline constexpr D3D12_RESOURCE_STATES kFramegenState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+void set_framegen_copies(bool on);
+struct FramegenCopy {
+    uint64_t sequence = 0;  // the evaluation copied (EyeEval::sequence)
+    ID3D12Resource *motion = nullptr, *depth = nullptr;  // ours (depth null: the game's couldn't be copied)
+    unsigned width = 0, height = 0;  // the region copied (the eye as drawn: its render size, or its live part)
+    unsigned motionBase[2] = {}, depthBase[2] = {};  // where it was in the game's textures
+    float jitter[2] = {}, motionScale[2] = {1, 1};   // the game's (EyeEval)
+    std::string motionName, depthName;
+};
+// The latest copy of eye `eye` (false: none, off, or paused).
+bool framegen_copy(int eye, FramegenCopy& out);
+// Copies being made: asked for, the game's DLSS made and not released or shut down since.
+bool framegen_running();
+// The game's evaluations so far (both eyes): the core's hand-overs against them in the log.
+uint64_t framegen_copies_made();
+
 struct Inputs {
     ID3D12Resource *color = nullptr, *depth = nullptr, *motion = nullptr, *output = nullptr, *exposure = nullptr;
     unsigned base[2] = {};  // every input's and the output's subrect base (one eye of a side-by-side target)
