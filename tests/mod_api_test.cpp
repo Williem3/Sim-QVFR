@@ -2315,6 +2315,9 @@ void framegen_through_the_tables() {
             out.motionState = out.depthState = 0x40;
             out.reactive12 = reinterpret_cast<ID3D12Resource*>(&uiMaskTag);
             out.reactiveState = 0xc0;
+            out.glassOpaque12 = reinterpret_cast<ID3D12Resource*>(&depthTag);
+            out.glassComposed12 = reinterpret_cast<ID3D12Resource*>(&motionTag);
+            out.glassState = 0x40;
             out.width = 1297;
             return true;
         }
@@ -2327,8 +2330,14 @@ void framegen_through_the_tables() {
           "framegen: a first-party D3D12 adapter's textures cross as api 1");
     check(v.reactive12 == reinterpret_cast<ID3D12Resource*>(&uiMaskTag) && v.reactiveState == 0xc0 && v.reactive == nullptr,
           "framegen: a first-party D3D12 adapter's reactive mask crosses with its state");
+    check(v.glassOpaque12 == reinterpret_cast<ID3D12Resource*>(&depthTag) &&
+              v.glassComposed12 == reinterpret_cast<ID3D12Resource*>(&motionTag) && v.glassState == 0x40 &&
+              v.glassOpaque == nullptr && v.glassComposed == nullptr,
+          "framegen: a first-party D3D12 adapter's glass inputs cross with their state");
     check(a12 && a12->framegen_view(0, v) && v.reactive12 == nullptr && v.reactive == nullptr,
           "framegen: a mod that sets no reactive mask: none (nothing changes)");
+    check(v.glassOpaque12 == nullptr && v.glassComposed12 == nullptr && v.glassOpaque == nullptr,
+          "framegen: a mod that sets no glass inputs: none");
     // A core built before the reactive mask passes a shorter struct: the mod writes nothing past it.
     struct Short {
         SqvfrFramegenView v;
@@ -2341,6 +2350,15 @@ void framegen_through_the_tables() {
     for (size_t i = 0; i < sizeof(SqvfrFramegenView) - offsetof(SqvfrFramegenView, reactive); ++i)
         untouched = untouched && tail[i] == 0xab;
     check(answered && untouched, "framegen: a core's shorter view struct: the reactive mask not written past its size");
+    std::memset(&shortView, 0xab, sizeof(shortView));
+    shortView.v.size = static_cast<uint32_t>(offsetof(SqvfrFramegenView, glassOpaque));
+    const bool answered2 = at.framegen_view && at.framegen_view(at.self, 0, &shortView.v) != 0;
+    const unsigned char* tail2 = reinterpret_cast<const unsigned char*>(&shortView.v) + offsetof(SqvfrFramegenView, glassOpaque);
+    bool untouched2 = true;
+    for (size_t i = 0; i < sizeof(SqvfrFramegenView) - offsetof(SqvfrFramegenView, glassOpaque); ++i)
+        untouched2 = untouched2 && tail2[i] == 0xab;
+    check(answered2 && untouched2 && shortView.v.reactiveState == 0xc0,
+          "framegen: a core's view struct from before the glass inputs: the reactive mask written, the glass not past it");
 }
 
 int SIM_QVFR_TEST_MAIN() {

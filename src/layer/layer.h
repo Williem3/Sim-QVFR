@@ -264,6 +264,11 @@ float framegen_reactive_threshold_ini(const wchar_t* ini);
 int framegen_reactive_bits_ini(const wchar_t* ini);
 bool framegen_debug_reactive_ini(const wchar_t* ini);
 void framegen_live_reactive(float threshold, int bits, bool debugReactive);
+// [experiment] framegen_glass_mode (0 warp, 1 hold, 2 two layers: run as 1; framegen_warp.h warp_glass_mode_of) and
+// framegen_glass_threshold (warp_glass_threshold_of) as the ini has them; both applied live.
+int framegen_glass_mode_ini(const wchar_t* ini);
+float framegen_glass_threshold_ini(const wchar_t* ini);
+void framegen_live_glass(int mode, float threshold);
 // The headset's refresh as frame generation last saw it (Hz; 0 not yet).
 double framegen_refresh_hz();
 int framegen_auto_below_percent();

@@ -97,6 +97,9 @@ struct KeptFrame {
         // The reactive masks (FramegenView::reactive: particles kept where frame N drew them), the outer view's and the
         // focus view's (null: none; the focus box then reads the outer view's).
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> reactive, focusReactive;
+        // The glass inputs (FramegenView::glassOpaque / glassComposed: the scene before and after its translucent layers),
+        // the outer view's and the focus view's (null: none; the focus box then reads the outer view's).
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> glassOpaque, glassComposed, focusGlassOpaque, focusGlassComposed;
         bool inPlace = false;  // warped into the output chain's next image (no copy of the layer's own)
     };
     std::vector<Source> sources;
@@ -223,6 +226,13 @@ std::string reactive_mode_text(int bits, float threshold) {
 }
 std::string reactive_mode_text() { return reactive_mode_text(warpSettings.reactiveBits, warpSettings.reactiveThreshold); }
 
+// framegen_glass_mode, for the log.
+const char* glass_mode_text(int mode) {
+    return mode == 0   ? "warped as everything else (the mask counted, nothing held)"
+           : mode == 1 ? "held at frame N where over the threshold"
+                       : "two layers asked for: NOT made yet, run as 1 (held at frame N where over the threshold)";
+}
+
 
 struct WarpPass {
     bool tried = false, ready = false;
@@ -247,6 +257,19 @@ struct WarpPass {
     unsigned snapW = 0, snapH = 0;  // one eye's part
     DXGI_FORMAT snapFormat = DXGI_FORMAT_UNKNOWN;
     bool snapFailed = false;
+    std::vector<uint64_t> snapSeq;  // the ring's slot each snap slot holds (UINT64_MAX: none yet)
+    // Its full-resolution crops (kWarpCrop*): kWarpCropSlots x 2 slices (generated, frame N), both eyes side by side, the
+    // ring's slot each holds, and where in the eye (uv) each eye's crop was taken.
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> crops;
+    std::vector<Microsoft::WRL::ComPtr<ID3D11RenderTargetView>> cropRtvs;
+    DXGI_FORMAT cropFormat = DXGI_FORMAT_UNKNOWN;
+    bool cropFailed = false;
+    uint64_t cropSeq[kWarpCropSlots] = {};
+    float cropPart[kWarpCropSlots][2][4] = {};
+    // The hotkey's last press: the ring's count then and the slot it showed (the next press looks only at slots after
+    // it: the dump itself stalls the game's thread, and that long frame was every later press's "worst" in framegen4).
+    uint64_t dumpRingCount = 0, dumpWorst = UINT64_MAX;
+    int64_t dumpAtNs = 0;
     int next = 0;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler;
     // Since the last stats line: views warped, views copied instead (no vectors this frame), counted pixels.
@@ -260,6 +283,11 @@ struct WarpPass {
     // The mask's bytes over the counted pixels with a mask (the warp's counts 14-15 and its histogram): [0] outside the
     // focus box, [1] in it; the counted pixels, and each nonzero byte's.
     uint64_t maskCounted[2] = {};
+    // The glass mask over the counted pixels (the warp's kWarpGlass* counters, [outside the focus box, in it] pairs), and
+    // the eyes warped with its inputs (with the focus view's own).
+    uint64_t glass[8] = {};
+    uint64_t glassEyes = 0, focusGlassEyes = 0;
+    bool glassSeen = false;  // inputs came this session: its line every window from then on
     uint64_t maskHist[2][256] = {};
     // The reactive mask's read-back (its nonzero share and its bytes, per eye): the first, then one each stats window
     // (done cleared at the window's end); a staging copy, read without waiting.
@@ -315,6 +343,7 @@ struct WarpConstants {
     float hm0[4], hm1[4], hm2[4], hmTan[4], hmPrev[4], hmSize[4], hmMisc[4];  // push_ps: WarpHead (head_vector)
     float react[4];  // the reactive mask: the outer view's on, the focus view's on, the threshold, its bits
     float react2[4];  // framegen_debug_reactive on
+    float glass[4];   // the glass mask: the outer view's inputs on, the focus view's on, the threshold, the mode run
 };
 
 struct Framegen {
@@ -533,11 +562,12 @@ void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptF
     ComposedEyes eyes;
     games::FramegenView fv;  // the game's mod's (adapter.h framegen_view)
     // A D3D12 game's, wrapped (framegen_d3d12.h): its vectors, depth and reactive mask.
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motion12, depth12, reactive12;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> motion12, depth12, reactive12, glassOpaque12, glassComposed12;
     if (!game ||
         !(v4d3d11_composed_eyes(view.subImage.swapchain, eyes) || framegen_d3d12_composed_eyes(view.subImage.swapchain, eyes)) ||
         !game->framegen_view(static_cast<int>(v), fv) || !fv.fresh || !fv.width || !fv.height ||
-        (fv.motion12 && !framegen_d3d12_inputs(static_cast<int>(v), fv, motion12, depth12, &reactive12))) {
+        (fv.motion12 &&
+         !framegen_d3d12_inputs(static_cast<int>(v), fv, motion12, depth12, &reactive12, &glassOpaque12, &glassComposed12))) {
         if (game && v < 2) {  // the eye's pose kept whatever the vectors (the next frame's frame before)
             ComposedEyes composed;
             Framegen::EyeRecord unused;
@@ -577,6 +607,10 @@ void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptF
     s.motion = fv.motion;
     s.depth = fv.depth;
     s.reactive = fv.reactive;
+    if (fv.glassOpaque && fv.glassComposed) {
+        s.glassOpaque = fv.glassOpaque;
+        s.glassComposed = fv.glassComposed;
+    }
     s.depthTerms[0] = static_cast<float>(fv.depthTerms[0]);
     s.depthTerms[1] = static_cast<float>(fv.depthTerms[1]);
     s.depthReversed = fv.depthTerms[1] > 0;  // depth = t0 + t1 / distance: falls with distance (1 near) where t1 > 0
@@ -605,10 +639,12 @@ void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptF
     // The focus view's own vectors (DLSS's focus slot, or vectors only's), this frame's, with its box in the output.
     games::FramegenView ff;
     const float(&ft)[4] = eyes.focusTan[v];
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> focusMotion12, focusDepth12, focusReactive12;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> focusMotion12, focusDepth12, focusReactive12, focusGlassOpaque12,
+        focusGlassComposed12;
     if (eyes.focus && game->framegen_view(2 + static_cast<int>(v), ff) && ff.fresh && ff.width && ff.height &&
         ft[1] > ft[0] && ft[2] > ft[3] &&
-        (!ff.motion12 || framegen_d3d12_inputs(2 + static_cast<int>(v), ff, focusMotion12, focusDepth12, &focusReactive12))) {
+        (!ff.motion12 || framegen_d3d12_inputs(2 + static_cast<int>(v), ff, focusMotion12, focusDepth12, &focusReactive12,
+                                               &focusGlassOpaque12, &focusGlassComposed12))) {
         const float fw = static_cast<float>(ff.viewWidth ? ff.viewWidth : ff.width);
         const float fh = static_cast<float>(ff.viewHeight ? ff.viewHeight : ff.height);
         // Its pixels' tangents (in its own frame; its turn against the eye is small) over the output's pixels'.
@@ -620,6 +656,10 @@ void warp_source(const XrCompositionLayerProjectionView& view, uint32_t v, KeptF
         s.focusMotion = ff.motion;
         s.focusDepth = ff.depth;
         s.focusReactive = ff.reactive;  // (none: the outer view's mask read in the box)
+        if (ff.glassOpaque && ff.glassComposed) {  // (none: the outer view's glass inputs read in the box)
+            s.focusGlassOpaque = ff.glassOpaque;
+            s.focusGlassComposed = ff.glassComposed;
+        }
         s.focusTexW = ff.width;
         s.focusTexH = ff.height;
         s.focusVecW = fw;
@@ -896,6 +936,8 @@ void warp_counts_read(ID3D11DeviceContext* context) {
         w.focusReactiveHeld += u[13];
         w.maskCounted[0] += u[14];
         w.maskCounted[1] += u[15];
+        for (unsigned g = 0; g < 8; ++g)
+            w.glass[g] += u[kWarpGlassOffset + g];
         if (u[14] || u[15])
             for (int b = 0; b < 2; ++b)
                 for (int v = 1; v < 256; ++v)
@@ -1029,6 +1071,7 @@ bool snap_ready(ID3D11Device* device, unsigned outW, unsigned outH, DXGI_FORMAT 
     }
     w.snapRtvs.resize(d.ArraySize);
     w.snapW = sw, w.snapH = sh, w.snapFormat = format, w.snapSlots = slots;
+    w.snapSeq.assign(slots, UINT64_MAX);
     logf("framegen: the glitch capture: %u slots' generated eyes and frame N's at %ux%u each (a sixteenth of %ux%u), "
          "%.0f MB", slots, sw, sh, outW, outH, static_cast<double>(d.Width) * d.Height * d.ArraySize * 4 / (1024.0 * 1024.0));
     return true;
@@ -1065,6 +1108,71 @@ void snap_draw(ID3D11Device* device, ID3D11DeviceContext* context, WarpConstants
     context->OMSetRenderTargets(0, nullptr, nullptr);
 }
 
+// The glitch capture's full-resolution crops (kWarpCrop*), in `format`: made once (or again for a new format).
+bool crop_ready(ID3D11Device* device, DXGI_FORMAT format) {
+    WarpPass& w = fg.warp;
+    if (w.crops && w.cropFormat == format)
+        return true;
+    if (w.cropFailed)
+        return false;
+    w.crops.Reset();
+    w.cropRtvs.clear();
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = 2 * kWarpCropW, d.Height = kWarpCropH, d.MipLevels = 1, d.ArraySize = kWarpCropSlots * 2;
+    d.Format = format;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    d.BindFlags = D3D11_BIND_RENDER_TARGET;
+    if (FAILED(device->CreateTexture2D(&d, nullptr, &w.crops))) {
+        w.cropFailed = true;
+        logf("framegen: the glitch capture's full-resolution crops (%ux%u x %u) couldn't be made: the small images only",
+             d.Width, d.Height, d.ArraySize);
+        return false;
+    }
+    w.cropRtvs.resize(d.ArraySize);
+    w.cropFormat = format;
+    for (uint64_t& q : w.cropSeq)
+        q = UINT64_MAX;
+    logf("framegen: the glitch capture's full-resolution crops: %ux%u of each eye around the focus box's centre, generated "
+         "and frame N, the last %u slots, %.0f MB",
+         kWarpCropW, kWarpCropH, kWarpCropSlots,
+         static_cast<double>(d.Width) * d.Height * d.ArraySize * 4 / (1024.0 * 1024.0));
+    return true;
+}
+
+// copy_ps of `part` of an eye (w x h at (x, y) in `texture`) at 1:1 into crop slice `slice`'s eye `e`.
+void crop_draw(ID3D11Device* device, ID3D11DeviceContext* context, WarpConstants c, ID3D11ShaderResourceView* srv,
+               unsigned textureW, unsigned textureH, float x, float y, float w, float h, const float (&part)[4],
+               unsigned slice, int e) {
+    WarpPass& p = fg.warp;
+    if (!p.cropRtvs[slice]) {
+        D3D11_RENDER_TARGET_VIEW_DESC rv{};
+        rv.Format = p.cropFormat;
+        rv.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+        rv.Texture2DArray.FirstArraySlice = slice;
+        rv.Texture2DArray.ArraySize = 1;
+        if (FAILED(device->CreateRenderTargetView(p.crops.Get(), &rv, &p.cropRtvs[slice])))
+            return;
+    }
+    c.src[0] = x, c.src[1] = y, c.src[2] = static_cast<float>(textureW), c.src[3] = static_cast<float>(textureH);
+    c.size[0] = w, c.size[1] = h;
+    // 1:1 with the eye's pixels (a smaller eye's crop fills its own part of the slice)
+    const float cw = std::min(static_cast<float>(kWarpCropW), part[2] * w), ch = std::min(static_cast<float>(kWarpCropH), part[3] * h);
+    c.dst[0] = static_cast<float>(e * static_cast<int>(kWarpCropW)), c.dst[1] = 0;
+    c.dsz[0] = cw, c.dsz[1] = ch;
+    std::memcpy(c.snap, part, sizeof(c.snap));
+    context->UpdateSubresource(p.constants.Get(), 0, nullptr, &c, 0, 0);
+    const D3D11_VIEWPORT vp{c.dst[0], 0, cw, ch, 0, 1};
+    context->RSSetViewports(1, &vp);
+    context->OMSetRenderTargets(1, p.cropRtvs[slice].GetAddressOf(), nullptr);
+    context->PSSetShaderResources(0, 1, &srv);
+    context->PSSetShader(p.copyPs.Get(), nullptr, 0);
+    context->Draw(3, 0);
+    ID3D11ShaderResourceView* none = nullptr;
+    context->PSSetShaderResources(0, 1, &none);
+    context->OMSetRenderTargets(0, nullptr, nullptr);
+}
+
 // The glitch capture for eye `s` of this slot: its generated eye (in `target` at (x, y)) and frame N's, into this slot's
 // two slices.
 void snap_slot(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFrame::Source& s, const WarpConstants& c,
@@ -1085,6 +1193,26 @@ void snap_slot(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
               static_cast<float>(s.dstW), static_cast<float>(s.dstH), whole, base + 0, e);
     snap_draw(device, context, c, frameN, nd.Width, nd.Height, static_cast<float>(s.original.imageRect.offset.x),
               static_cast<float>(s.original.imageRect.offset.y), g.outW, g.outH, whole, base + 1, e);
+    fg.warp.snapSeq[base / 2] = fg.ringCount;
+    // The full-resolution crops around the focus box's centre (its tangents in the eye: its turn against the eye is
+    // small), else the eye's centre.
+    if (!crop_ready(device, static_cast<DXGI_FORMAT>(format)))
+        return;
+    float cx = 0.5f, cy = 0.5f;
+    if (s.focusMotion && s.focusTan[1] > s.focusTan[0] && g.outTan[1] > g.outTan[0] && g.outTan[2] > g.outTan[3]) {
+        cx = (0.5f * (s.focusTan[0] + s.focusTan[1]) - g.outTan[0]) / (g.outTan[1] - g.outTan[0]);
+        cy = (g.outTan[2] - 0.5f * (s.focusTan[2] + s.focusTan[3])) / (g.outTan[2] - g.outTan[3]);
+    }
+    const unsigned cs = static_cast<unsigned>(fg.ringCount % kWarpCropSlots);
+    float part[4];
+    warp_crop_part(cx, cy, static_cast<float>(s.dstW), static_cast<float>(s.dstH), part);
+    crop_draw(device, context, c, generated.Get(), td.Width, td.Height, static_cast<float>(x), static_cast<float>(y),
+              static_cast<float>(s.dstW), static_cast<float>(s.dstH), part, cs * 2 + 0, e);
+    warp_crop_part(cx, cy, g.outW, g.outH, part);
+    crop_draw(device, context, c, frameN, nd.Width, nd.Height, static_cast<float>(s.original.imageRect.offset.x),
+              static_cast<float>(s.original.imageRect.offset.y), g.outW, g.outH, part, cs * 2 + 1, e);
+    fg.warp.cropSeq[cs] = fg.ringCount;
+    std::memcpy(fg.warp.cropPart[cs][e], part, sizeof(part));
 }
 
 // The glitch capture's slice as a PNG in the logs folder's captures.
@@ -1099,6 +1227,28 @@ bool snap_write(ID3D11Device* device, ID3D11DeviceContext* context, unsigned sli
     if (FAILED(device->CreateTexture2D(&d, nullptr, &one)))
         return false;
     context->CopySubresourceRegion(one.Get(), 0, 0, 0, 0, w.snaps.Get(), slice, nullptr);
+    std::vector<uint8_t> bgra;
+    unsigned width = 0, height = 0;
+    if (!simqvfr::d3d11_read_bgra8(one.Get(), bgra, width, height))
+        return false;
+    const std::filesystem::path dir = std::filesystem::path(log_directory()) / L"captures";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return simqvfr::write_png_bgra((dir / name).wstring(), bgra, width, height);
+}
+
+// A full-resolution crop slice as a PNG in the logs folder's captures.
+bool crop_write(ID3D11Device* device, ID3D11DeviceContext* context, unsigned slice, const std::wstring& name) {
+    WarpPass& w = fg.warp;
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = 2 * kWarpCropW, d.Height = kWarpCropH, d.MipLevels = d.ArraySize = 1;
+    d.Format = w.cropFormat;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> one;
+    if (FAILED(device->CreateTexture2D(&d, nullptr, &one)))
+        return false;
+    context->CopySubresourceRegion(one.Get(), 0, 0, 0, 0, w.crops.Get(), slice, nullptr);
     std::vector<uint8_t> bgra;
     unsigned width = 0, height = 0;
     if (!simqvfr::d3d11_read_bgra8(one.Get(), bgra, width, height))
@@ -1386,20 +1536,34 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
         if (s.reactive)
             reactive_probe(device, context, e, s.reactive.Get());
     }
+    // The glass mask (the scene before and after its translucent layers): the outer view's, and the focus view's in its box.
+    const bool outerGlass = s.glassOpaque && s.glassComposed, focusGlass = focus && s.focusGlassOpaque && s.focusGlassComposed;
+    if (outerGlass || focusGlass) {
+        c.glass[0] = outerGlass ? 1.0f : 0.0f;
+        c.glass[1] = focusGlass ? 1.0f : 0.0f;
+        c.glass[2] = warpSettings.glassThreshold;
+        c.glass[3] = static_cast<float>(warp_glass_mode_run(warpSettings.glassMode));
+        c.react2[0] = warpSettings.debugReactive ? 1.0f : 0.0f;
+        ++w.glassEyes;
+        w.focusGlassEyes += focusGlass ? 1 : 0;
+    }
     context->UpdateSubresource(w.constants.Get(), 0, nullptr, &c, 0, 0);
     const D3D11_VIEWPORT vp{static_cast<float>(x), static_cast<float>(y), static_cast<float>(s.dstW),
                             static_cast<float>(s.dstH), 0, 1};
     context->RSSetViewports(1, &vp);
     ID3D11UnorderedAccessView* uavs[1] = {w.countsUav.Get()};
     context->OMSetRenderTargetsAndUnorderedAccessViews(1, rtv.GetAddressOf(), nullptr, 1, 1, uavs, nullptr);
-    ID3D11ShaderResourceView* in[9] = {colour.Get(), w.pushSrv[e].Get(), s.depth.Get(),
-                                       focus ? w.pushSrv[2 + e].Get() : nullptr, focus ? s.focusDepth.Get() : nullptr,
-                                       histSrv, uiSrv.Get(), s.reactive.Get(), focusReactive ? s.focusReactive.Get() : nullptr};
-    context->PSSetShaderResources(0, 9, in);
+    ID3D11ShaderResourceView* in[13] = {colour.Get(), w.pushSrv[e].Get(), s.depth.Get(),
+                                        focus ? w.pushSrv[2 + e].Get() : nullptr, focus ? s.focusDepth.Get() : nullptr,
+                                        histSrv, uiSrv.Get(), s.reactive.Get(), focusReactive ? s.focusReactive.Get() : nullptr,
+                                        outerGlass ? s.glassOpaque.Get() : nullptr, outerGlass ? s.glassComposed.Get() : nullptr,
+                                        focusGlass ? s.focusGlassOpaque.Get() : nullptr,
+                                        focusGlass ? s.focusGlassComposed.Get() : nullptr};
+    context->PSSetShaderResources(0, 13, in);
     context->PSSetShader(w.ps.Get(), nullptr, 0);
     context->Draw(3, 0);
-    ID3D11ShaderResourceView* none[9] = {};
-    context->PSSetShaderResources(0, 9, none);
+    ID3D11ShaderResourceView* none[13] = {};
+    context->PSSetShaderResources(0, 13, none);
     context->OMSetRenderTargets(0, nullptr, nullptr);
     ++w.warped;
     const_cast<KeptFrame::Source&>(s).headed = c.head[3] > 0;
@@ -1408,7 +1572,7 @@ bool warp_draw(ID3D11Device* device, ID3D11DeviceContext* context, const KeptFra
     fg.current.frameIndex = std::max(v4d3d11_out_index(s.image.Get()), framegen_d3d12_out_index(s.image.Get()));
     fg.current.focusOwn += focus ? 1 : 0;
     fg.current.uiMask += uiSrv ? 1 : 0;
-    fg.current.reactive += c.react[0] > 0 || c.react[1] > 0 ? 1 : 0;
+    fg.current.reactive += c.react[0] > 0 || c.react[1] > 0 || c.glass[0] > 0 || c.glass[1] > 0 ? 1 : 0;
     fg.current.colourCheck += histSrv ? 1 : 0;
     fg.current.headed += c.head[3] > 0 ? 1 : 0;
     // Frame N's luma kept for the next real frame's check, once (its first warp), in the slot the check didn't read.
@@ -1457,7 +1621,8 @@ void copy_kept(XrSession session) {
         for (const KeptFrame::Source& s : k.sources) {
             used.push_back(s.image.Get());
             for (ID3D11ShaderResourceView* v : {s.motion.Get(), s.depth.Get(), s.focusMotion.Get(), s.focusDepth.Get(),
-                                                s.reactive.Get(), s.focusReactive.Get()})
+                                                s.reactive.Get(), s.focusReactive.Get(), s.glassOpaque.Get(),
+                                                s.glassComposed.Get(), s.focusGlassOpaque.Get(), s.focusGlassComposed.Get()})
                 if (v) {
                     Microsoft::WRL::ComPtr<ID3D11Resource> r;
                     v->GetResource(&r);
@@ -1885,6 +2050,30 @@ void log_stats() {
                  static_cast<unsigned long long>(w.maskCounted[0]), warp_mask_top_bytes(w.maskHist[0], w.maskCounted[0], 8).c_str(),
                  static_cast<unsigned long long>(w.maskCounted[1]), warp_mask_top_bytes(w.maskHist[1], w.maskCounted[1], 8).c_str());
         }
+        // The glass mask (the scene before and after its translucent layers), its own line; once seen, every window.
+        if (w.glassEyes || w.glassSeen) {
+            w.glassSeen = true;
+            const auto share = [](uint64_t part, uint64_t whole) {
+                return whole ? 100.0 * static_cast<double>(part) / static_cast<double>(whole) : 0.0;
+            };
+            const uint64_t* g = w.glass;
+            logf("framegen: glass mask: held %.2f%% of the counted pixels with it in the focus box (%llu), %.2f%% outside "
+                 "it (%llu); any glass (value over 0.02) %.2f%% in the box, %.2f%% outside; its mean value %.3f in the box, "
+                 "%.3f outside (threshold %.2f); framegen_glass_mode %d (%s); %llu of %llu eyes warped with its inputs "
+                 "(%llu with the focus view's own, else the eye's read in the box)%s",
+                 share(g[kWarpGlassHeld + 1], g[kWarpGlassCounted + 1]), static_cast<unsigned long long>(g[kWarpGlassCounted + 1]),
+                 share(g[kWarpGlassHeld], g[kWarpGlassCounted]), static_cast<unsigned long long>(g[kWarpGlassCounted]),
+                 share(g[kWarpGlassAny + 1], g[kWarpGlassCounted + 1]), share(g[kWarpGlassAny], g[kWarpGlassCounted]),
+                 g[kWarpGlassCounted + 1] ? static_cast<double>(g[kWarpGlassValueSum + 1]) / 255.0 /
+                                                static_cast<double>(g[kWarpGlassCounted + 1])
+                                          : 0.0,
+                 g[kWarpGlassCounted] ? static_cast<double>(g[kWarpGlassValueSum]) / 255.0 / static_cast<double>(g[kWarpGlassCounted])
+                                      : 0.0,
+                 warpSettings.glassThreshold, warpSettings.glassMode, glass_mode_text(warpSettings.glassMode),
+                 static_cast<unsigned long long>(w.glassEyes), static_cast<unsigned long long>(w.warped),
+                 static_cast<unsigned long long>(w.focusGlassEyes),
+                 warpSettings.debugReactive ? "; framegen_debug_reactive: cyan = glass (strong where held)" : "");
+        }
         // The masks' read-back again in the next window (its line each window).
         for (WarpPass::ReactiveProbe& p : w.reactiveProbe)
             if (!p.pending)
@@ -1923,6 +2112,8 @@ void log_stats() {
     w.reactiveEyes = w.focusReactiveEyes = w.reactiveHeld = w.focusReactiveHeld = 0;
     w.maskCounted[0] = w.maskCounted[1] = 0;
     std::memset(w.maskHist, 0, sizeof(w.maskHist));
+    std::memset(w.glass, 0, sizeof(w.glass));
+    w.glassEyes = w.focusGlassEyes = 0;
     w.headTakenOut = w.headLeftIn = 0;
     w.fractionSum = 0, w.fractionMin = 1, w.fractionMax = 0;
     w.fractions = 0;
@@ -2313,6 +2504,31 @@ void reactive_legend_log() {
          "image, whatever framegen_reactive_bits holds: %s; several bits: their colours' mean", legend.c_str());
 }
 
+int framegen_glass_mode_ini(const wchar_t* ini) {
+    wchar_t text[32] = {};
+    GetPrivateProfileStringW(L"experiment", L"framegen_glass_mode", L"", text, 32, ini);
+    return warp_glass_mode_of(text);
+}
+
+float framegen_glass_threshold_ini(const wchar_t* ini) {
+    wchar_t text[32] = {};
+    GetPrivateProfileStringW(L"experiment", L"framegen_glass_threshold", L"", text, 32, ini);
+    return warp_glass_threshold_of(text);
+}
+
+void framegen_live_glass(int mode, float threshold) {
+    std::lock_guard guard(fg.mutex);
+    if (warpSettings.glassMode != mode) {
+        logf("live: frame generation's glass mask: framegen_glass_mode %d (was %d): %s", mode, warpSettings.glassMode,
+             glass_mode_text(mode));
+        warpSettings.glassMode = mode;
+    }
+    if (warpSettings.glassThreshold != threshold) {
+        logf("live: frame generation's glass threshold %.2f (was %.2f)", threshold, warpSettings.glassThreshold);
+        warpSettings.glassThreshold = threshold;
+    }
+}
+
 void framegen_live_reactive(float threshold, int bits, bool debugReactive) {
     std::lock_guard guard(fg.mutex);
     if (warpSettings.reactiveThreshold != threshold) {
@@ -2375,10 +2591,21 @@ bool framegen_dump() {
                                                            : "its images never made: no slot generated yet, or no memory");
         return true;
     }
+    const int64_t dumpStart = fg_qpc_ns();
     const uint64_t imagesFrom = fg.ringCount > w.snapSlots ? fg.ringCount - w.snapSlots : 0;
+    // Only the slots since the last press (its own stall on the game's thread made a long frame that was every later
+    // press's worst: framegen4's presses 21:31:24-28 wrote the same slot's images). The ring stopped if none came since.
+    // (the two slots after it: the long frame the stall made and the one after it)
+    const uint64_t since = w.dumpAtNs ? w.dumpRingCount + 2 : 0;
+    if (w.dumpAtNs)
+        logf("framegen: the glitch capture: %llu slots generated since the last press %.1f s ago (the ring %s); the "
+             "images from the slots after it only (that press's own stall on the game's thread left out)",
+             static_cast<unsigned long long>(fg.ringCount - std::min(fg.ringCount, w.dumpRingCount)),
+             static_cast<double>(dumpStart - w.dumpAtNs) / 1e9,
+             fg.ringCount > w.dumpRingCount ? "moving" : "STOPPED: no slot generated since (the game paused, or no fresh vectors)");
     uint64_t worst = UINT64_MAX;
     double worstShare = -1;
-    for (uint64_t q = std::max(first, imagesFrom); q < fg.ringCount; ++q) {
+    for (uint64_t q = std::max({first, imagesFrom, since}); q < fg.ringCount; ++q) {
         const Framegen::SlotRecord& r = fg.ring[q % Framegen::kRing];
         if (r.missed || r.sampled <= 0)
             continue;
@@ -2389,10 +2616,15 @@ bool framegen_dump() {
         }
     }
     ID3D11Device* device = session_device();
+    w.dumpRingCount = fg.ringCount;
+    w.dumpAtNs = dumpStart;
     if (worst == UINT64_MAX || !device) {
-        log_line("framegen: the glitch capture: no slot with its numbers read in the images' window");
+        log_line("framegen: the glitch capture: no slot with its numbers read in the images' window (since the last press)");
         return true;
     }
+    if (worst == w.dumpWorst)
+        log_line("framegen: the glitch capture: the same slot as the last press (its images again)");
+    w.dumpWorst = worst;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
     device->GetImmediateContext(&context);
     const context_hooks::Bypass ours;
@@ -2412,15 +2644,65 @@ bool framegen_dump() {
             std::swprintf(n, 96, L"framegen-%s-slot%+d-%s.png", stamp, k, what);
             return std::wstring(n);
         };
+        if (w.snapSeq.size() > base / 2 && w.snapSeq[base / 2] != static_cast<uint64_t>(q)) {
+            logf("framegen: the glitch capture: slot%+d's images hold slot %llu, not %lld (not drawn for it): not written",
+                 k, static_cast<unsigned long long>(w.snapSeq[base / 2]), static_cast<long long>(q));
+            continue;
+        }
         written += snap_write(device, context.Get(), base + 0, file(L"generated")) ? 1 : 0;
         written += snap_write(device, context.Get(), base + 1, file(L"frameN")) ? 1 : 0;
     }
+    // The full-resolution crops: the slot that changed frame N most of those the crops still hold, and the newest.
+    int cropsWritten = 0;
+    std::string cropNote;
+    if (w.crops) {
+        uint64_t cropWorst = UINT64_MAX, newest = UINT64_MAX;
+        double cropShare = -1;
+        for (unsigned i = 0; i < kWarpCropSlots; ++i) {
+            const uint64_t q = w.cropSeq[i];
+            if (q == UINT64_MAX || q >= fg.ringCount || fg.ringCount - q > Framegen::kRing || q < since)
+                continue;
+            if (newest == UINT64_MAX || q > newest)
+                newest = q;
+            const Framegen::SlotRecord& r = fg.ring[q % Framegen::kRing];
+            const double share = r.sampled > 0 ? static_cast<double>(r.changedOuter + r.changedFocus) / static_cast<double>(r.sampled) : 0;
+            if (share > cropShare) {
+                cropShare = share;
+                cropWorst = q;
+            }
+        }
+        for (const uint64_t q : {cropWorst, newest}) {
+            if (q == UINT64_MAX || (q == newest && newest == cropWorst && cropsWritten))
+                continue;
+            const unsigned i = static_cast<unsigned>(q % kWarpCropSlots);
+            const wchar_t* label = q == cropWorst ? L"crop-worst" : L"crop-newest";
+            wchar_t n[2][96];
+            std::swprintf(n[0], 96, L"framegen-%s-%s-generated.png", stamp, label);
+            std::swprintf(n[1], 96, L"framegen-%s-%s-frameN.png", stamp, label);
+            cropsWritten += crop_write(device, context.Get(), i * 2 + 0, n[0]) ? 1 : 0;
+            cropsWritten += crop_write(device, context.Get(), i * 2 + 1, n[1]) ? 1 : 0;
+            char line[256];
+            std::snprintf(line, sizeof(line), "%s%ls: %llu slots before the press, changed %.2f%%, left eye's crop at uv %.3f,%.3f, "
+                          "right eye's %.3f,%.3f",
+                          cropNote.empty() ? "" : "; ", label, static_cast<unsigned long long>(fg.ringCount - q),
+                          100.0 * std::max(0.0, q == cropWorst ? cropShare : 0.0), w.cropPart[i][0][0], w.cropPart[i][0][1],
+                          w.cropPart[i][1][0], w.cropPart[i][1][1]);
+            cropNote += line;
+        }
+    }
     log_slot("worst", fg.ring[worst % Framegen::kRing]);
     const std::wstring dir = (std::filesystem::path(log_directory()) / L"captures").wstring();
+    logf("framegen: the glitch capture's full-resolution crops (%ux%u of each eye around the focus box's centre, both eyes "
+         "side by side): %d images, framegen-%ls-crop-*.png%s%s",
+         kWarpCropW, kWarpCropH, cropsWritten, stamp, cropNote.empty() ? " (none: no slot in the crops since the last press)" : ": ",
+         cropNote.c_str());
     logf("framegen: the glitch capture: %d images around the slot that changed frame N most (%.2f%% of counted pixels; "
          "slot+0), saved to %ls as framegen-%ls-slot*.png (-2..+2: the generated eyes and that slot's frame N, both eyes "
          "side by side, a sixteenth of their size)%s",
          written, 100.0 * worstShare, dir.c_str(), stamp, written ? "" : " (none written: see the lines above)");
+    logf("framegen: the glitch capture took %.0f ms on the game's thread (a stall of its own: the next press leaves the "
+         "slots before it out)",
+         static_cast<double>(fg_qpc_ns() - dumpStart) / 1e6);
     return true;
 }
 
@@ -2721,6 +3003,8 @@ void framegen_configure(const wchar_t* ini) {
     w.reactiveThreshold = framegen_reactive_threshold_ini(ini);
     w.reactiveBits = framegen_reactive_bits_ini(ini);
     w.debugReactive = framegen_debug_reactive_ini(ini);
+    w.glassMode = framegen_glass_mode_ini(ini);
+    w.glassThreshold = framegen_glass_threshold_ini(ini);
     std::lock_guard guard(fg.mutex);
     warpSettings = w;
     fg.automatic.belowShare = w.autoBelowPercent / 100.0;
@@ -2742,6 +3026,10 @@ void framegen_configure(const wchar_t* ini) {
     logf("experiment: framegen's reactive mask: frame N's own pixel %s; debug tint (framegen_debug_reactive) %s",
          reactive_mode_text().c_str(), w.debugReactive ? "on" : "off");
     reactive_legend_log();
+    logf("experiment: framegen's glass mask (a game that gives the scene before and after its translucent layers: ACE): "
+         "framegen_glass_mode %d, %s; threshold %.2f (framegen_glass_threshold; both live); framegen_debug_reactive "
+         "shows it cyan",
+         w.glassMode, glass_mode_text(w.glassMode), w.glassThreshold);
     if (w.automatic)
         logf("framegen: Automatic: 2x below %d%% of the refresh, the full rate again with %d%% headroom", w.autoBelowPercent,
              w.autoHeadroomPercent);

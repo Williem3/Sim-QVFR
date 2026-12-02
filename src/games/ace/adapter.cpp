@@ -1,7 +1,10 @@
 #include "adapter.h"
 
+#include <windows.h>
+
 #include <atomic>
 #include <cmath>
+#include <mutex>
 #include <string>
 
 #include "../../log.h"
@@ -15,6 +18,10 @@ namespace ace {
 namespace {
 
 using simqvfr::Views4Frame;
+
+// ace_framegen_mask's ini (set_framegen_ini).
+std::mutex iniMutex;
+std::wstring framegenIni;
 
 // ACE's near plane where its projection hasn't been read yet (the replay's fixation reads it: 0.1 m in every ACE log
 // so far, reversed depth = -0.000007 + 0.100001 / distance).
@@ -76,13 +83,22 @@ public:
             return false;
         const bool focusView = view >= 2;
         const int eye = view & 1;
+        const int mask = mask_now();
         out.motion12 = c.motion;
         out.depth12 = c.depth;
         out.motionState = out.depthState = static_cast<int>(simqvfr::focus_ngx::kFramegenState);
         // The reactive mask (particles, smoke, spray: kept where frame N drew them): ACE's own DLSS bias mask, copied
         // with the eye's vectors; none for the focus views (our focus DLSS gets none: the core reads the eye's there).
-        out.reactive12 = c.reactive.texture;
+        // ace_framegen_mask: glass (the default) hands the glass inputs, flags the bias mask, both both.
+        out.reactive12 = (mask & simqvfr::focus_ngx::kAceMaskFlags) ? c.reactive.texture : nullptr;
         out.reactiveState = static_cast<int>(simqvfr::focus_ngx::kFramegenState);
+        // The glass inputs (FramegenGlass): the view's scene before and after its translucent layers; the core's warp
+        // takes their difference as the glass mask (the windshield, rain on it, reflections in it).
+        if (mask & simqvfr::focus_ngx::kAceMaskGlass) {
+            out.glassOpaque12 = c.glass.opaque;
+            out.glassComposed12 = c.glass.opaque ? c.glass.composed : nullptr;
+            out.glassState = static_cast<int>(simqvfr::focus_ngx::kFramegenState);
+        }
         out.width = out.viewWidth = c.width;
         out.height = out.viewHeight = c.height;
         // Reversed depth (ACE's DLSS feature: DepthInverted): depth = t0 + t1 / distance, from ACE's own projection as
@@ -152,6 +168,31 @@ public:
                           c.reactive.sourceH, c.width, c.height, c.reactive.base[0], c.reactive.base[1]);
         }
         noReactive_[focusView] += c.reactive.texture ? 0 : 1;
+        // The glass inputs: their first hand-over per view (sources, formats, states, region), or why there are none (the
+        // first time, then each time that changes: a breadcrumb per state, not per frame).
+        if (mask & simqvfr::focus_ngx::kAceMaskGlass) {
+            const std::string glassNow = c.glass.opaque ? std::string("with") : std::string(c.glass.why ? c.glass.why : "?");
+            if (glassNow != glassSaid_[view]) {
+                glassSaid_[view] = glassNow;
+                if (c.glass.opaque)
+                    simqvfr::logf("ace framegen: %s %d's glass inputs handed over (view %d, hand-over %llu): before its "
+                                  "translucent layers %s (format %d, %ux%u, state 0x%x), after them %s (format %d, %ux%u, "
+                                  "state 0x%x), the view's %ux%u from %u,%u into ours at 0,0 (ours format %d and %d): the "
+                                  "warp's glass mask is where they differ (framegen_glass_mode, framegen_glass_threshold)",
+                                  focusView ? "focus view" : "eye", eye, view,
+                                  static_cast<unsigned long long>(handOvers_[focusView]), c.glass.opaqueName.c_str(),
+                                  c.glass.opaqueFormat, c.glass.opaqueW, c.glass.opaqueH, c.glass.opaqueState,
+                                  c.glass.composedName.c_str(), c.glass.composedFormat, c.glass.composedW,
+                                  c.glass.composedH, c.glass.composedState, c.width, c.height, c.glass.base[0],
+                                  c.glass.base[1], static_cast<int>(c.glass.opaque->GetDesc().Format),
+                                  static_cast<int>(c.glass.composed->GetDesc().Format));
+                else
+                    simqvfr::logf("ace framegen: %s %d: no glass inputs (view %d, hand-over %llu): %s; its glass not held",
+                                  focusView ? "focus view" : "eye", eye, view,
+                                  static_cast<unsigned long long>(handOvers_[focusView]), glassNow.c_str());
+            }
+            noGlass_[focusView] += c.glass.opaque ? 0 : 1;
+        }
         stale_[focusView] += out.fresh ? 0 : 1;
         // Which frame the vectors belong to: the evaluation's number against the xrEndFrame they go out with (one
         // evaluation per eye per frame: the numbers step by 2 a frame; a jump past that is a frame ahead or behind).
@@ -164,10 +205,12 @@ public:
                           c.frameTime, out.fresh ? "fresh" : "NOT fresh (no new evaluation since the hand-over before)");
         if (++n % 900 == 0)
             simqvfr::logf("ace framegen: %llu %s handed over so far (%llu not fresh: no new evaluation since the one "
-                          "before; %llu without a reactive mask), %llu %s",
+                          "before; %llu without a reactive mask, %llu without the glass inputs; mask %s), %llu %s",
                           static_cast<unsigned long long>(n), focusView ? "focus views" : "eyes",
                           static_cast<unsigned long long>(stale_[focusView]),
                           static_cast<unsigned long long>(noReactive_[focusView]),
+                          static_cast<unsigned long long>(noGlass_[focusView]),
+                          simqvfr::focus_ngx::ace_framegen_mask_name(mask),
                           static_cast<unsigned long long>(focusView ? simqvfr::focus_ngx::framegen_focus_copies_made()
                                                                     : simqvfr::focus_ngx::framegen_copies_made()),
                           focusView ? "focus frames copied after our focus DLSS" : "copies made after ACE's evaluations");
@@ -175,6 +218,41 @@ public:
     }
 
 private:
+    // ace_framegen_mask as the ini has it now (read again about once a second; a change logged).
+    int mask_now() {
+        const ULONGLONG now = GetTickCount64();
+        if (maskReadAt_ && now - maskReadAt_ < 1000)
+            return mask_;
+        maskReadAt_ = now;
+        std::wstring ini;
+        {
+            std::lock_guard guard(iniMutex);
+            ini = framegenIni;
+        }
+        wchar_t text[32] = {};
+        if (!ini.empty())
+            GetPrivateProfileStringW(L"experiment", L"ace_framegen_mask", L"glass", text, 32, ini.c_str());
+        const int mask = simqvfr::focus_ngx::ace_framegen_mask_of(text);
+        if (mask != mask_ || !maskSaid_) {
+            simqvfr::logf("%sace framegen: ace_framegen_mask=%s: %s", maskSaid_ ? "live: " : "experiment: ",
+                          simqvfr::focus_ngx::ace_framegen_mask_name(mask),
+                          mask == simqvfr::focus_ngx::kAceMaskGlass
+                              ? "the glass inputs (the scene before and after its translucent layers) to frame generation; "
+                                "ACE's bias mask post_process_flags not handed over"
+                          : mask == simqvfr::focus_ngx::kAceMaskFlags
+                              ? "ACE's bias mask post_process_flags as the reactive mask (framegen_reactive_bits reads "
+                                "it); no glass inputs"
+                              : "both the glass inputs and ACE's bias mask post_process_flags");
+            maskSaid_ = true;
+        }
+        mask_ = mask;
+        return mask_;
+    }
+    ULONGLONG maskReadAt_ = 0;
+    int mask_ = simqvfr::focus_ngx::kAceMaskGlass;
+    bool maskSaid_ = false;
+    std::string glassSaid_[4];
+    uint64_t noGlass_[2] = {};
     mutable std::atomic<bool> vectorsSaid_{false};
     uint64_t handed_[4] = {};
     bool said_[4] = {}, reactiveSaid_[4] = {};
@@ -183,6 +261,11 @@ private:
 };
 
 }  // namespace
+
+void set_framegen_ini(const wchar_t* ini) {
+    std::lock_guard guard(iniMutex);
+    framegenIni = ini ? ini : L"";
+}
 
 simqvfr::games::GameAdapter& adapter() {
     static AceAdapter a;

@@ -251,6 +251,9 @@ public:
         // The reactive mask (the table's thunk copies only as much as the core's struct holds: write_sized).
         out.reactive = v.motion12 ? static_cast<void*>(v.reactive12) : static_cast<void*>(v.reactive);
         out.reactiveState = v.reactiveState;
+        out.glassOpaque = v.motion12 ? static_cast<void*>(v.glassOpaque12) : static_cast<void*>(v.glassOpaque);
+        out.glassComposed = v.motion12 ? static_cast<void*>(v.glassComposed12) : static_cast<void*>(v.glassComposed);
+        out.glassState = v.glassState;
         return true;
     }
     void* qvfr_ui_mask() override { return a_.qvfr_ui_mask(); }

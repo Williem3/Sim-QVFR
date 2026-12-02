@@ -2,6 +2,8 @@
 // or depth source as the plain format the warp's view reads; none for a depth with stencil), how a part is copied (a
 // depth-stencil source staged whole first: D3D12 copies one only whole; a multisampled one not at all), and ACE's jitter
 // as the content's shift (half the reported x, the right eye's y the other way round), the same for the focus views.
+#include <string>
+
 #include "probe/framegen_copy.h"
 #include "test_util.h"
 
@@ -11,6 +13,10 @@ using simqvfr::focus_ngx::framegen_content_jitter;
 using simqvfr::focus_ngx::framegen_copy_format;
 using simqvfr::focus_ngx::framegen_copy_way;
 using simqvfr::focus_ngx::FramegenCopyWay;
+using simqvfr::focus_ngx::ace_framegen_mask_of;
+using simqvfr::focus_ngx::ace_framegen_mask_name;
+using simqvfr::focus_ngx::kAceMaskFlags;
+using simqvfr::focus_ngx::kAceMaskGlass;
 
 }  // namespace
 
@@ -46,5 +52,19 @@ int SIM_QVFR_TEST_MAIN() {
     check(close_to(out[0], 0.1875, 1e-6) && close_to(out[1], 0.0556, 1e-6), "left eye (and focus view 2): -x/2, -y");
     framegen_content_jitter(1, ngx, out);
     check(close_to(out[0], 0.1875, 1e-6) && close_to(out[1], -0.0556, 1e-6), "right eye (and focus view 3): -x/2, y");
+
+    // ace_framegen_mask: what ACE hands frame generation as the pixels that don't move with its vectors.
+    check(ace_framegen_mask_of(L"glass") == kAceMaskGlass && ace_framegen_mask_of(L"Flags") == kAceMaskFlags &&
+              ace_framegen_mask_of(L" both") == (kAceMaskGlass | kAceMaskFlags),
+          "ace_framegen_mask: glass, flags, both (any case, leading blanks)");
+    check(ace_framegen_mask_of(L"") == kAceMaskGlass && ace_framegen_mask_of(nullptr) == kAceMaskGlass &&
+              ace_framegen_mask_of(L"smoke") == kAceMaskGlass,
+          "ace_framegen_mask: missing or unknown: glass (the default)");
+    check(ace_framegen_mask_of(L"2") == kAceMaskFlags && ace_framegen_mask_of(L"3") == 3 && ace_framegen_mask_of(L"1 ; x") == 1 &&
+              ace_framegen_mask_of(L"4") == kAceMaskGlass,
+          "ace_framegen_mask: 1-3 as its bits, others the default");
+    check(std::string(ace_framegen_mask_name(3)) == "both" && std::string(ace_framegen_mask_name(kAceMaskFlags)) == "flags" &&
+              std::string(ace_framegen_mask_name(kAceMaskGlass)) == "glass",
+          "ace_framegen_mask: its names for the log");
     return test_result();
 }

@@ -51,6 +51,7 @@ bool in_lifetime(uint64_t life, const std::function<void()>& run) {
 }
 void set_eye_live(uint64_t) {}
 void set_framegen_copies(bool) {}
+void set_framegen_opaque(ID3D12Resource*) {}
 bool framegen_copy(int, FramegenCopy&) { return false; }
 bool framegen_running() { return false; }
 uint64_t framegen_copies_made() { return 0; }
@@ -151,12 +152,13 @@ struct OwnCopy {
 };
 OwnCopy ownCopies[5];  // colour, motion, depth, output, bias mask; under `lock`
 std::atomic<int> ownLogged{0};
-// The states the game left them in (note_transition): colour, motion, depth, output, bias mask. -1: no transition seen.
+// The states the game left them in (note_transition): colour, motion, depth, output, bias mask, and (5) the opaque
+// scene before its translucent layers (set_framegen_opaque). -1: no transition seen.
 struct Watch {
     std::atomic<ID3D12Resource*> r{nullptr};
     std::atomic<int> state{-1};
 };
-Watch watched[5];
+Watch watched[6];
 std::atomic<bool> watchOn{false};
 // The state `r` was last transitioned to (watching it from now on if it wasn't); -1 not known yet.
 int watched_state(int slot, ID3D12Resource* r) {
@@ -244,6 +246,13 @@ void transition(ID3D12GraphicsCommandList* l, ID3D12Resource* r, D3D12_RESOURCE_
     D3D12_RESOURCE_BARRIER x{};
     x.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     x.Transition = {r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, a, b};
+    l->ResourceBarrier(1, &x);
+}
+// Subresource 0's alone (a texture with mips whose other mips may rest in other states: ACE's opaqueSceneBlur).
+void transition0(ID3D12GraphicsCommandList* l, ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) {
+    D3D12_RESOURCE_BARRIER x{};
+    x.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    x.Transition = {r, 0, a, b};
     l->ResourceBarrier(1, &x);
 }
 void copy_region(ID3D12GraphicsCommandList* l, ID3D12Resource* to, unsigned tx, unsigned ty, ID3D12Resource* from,
@@ -767,7 +776,9 @@ NVSDK_NGX_Result evaluate_own(ID3D12GraphicsCommandList* l, const NVSDK_NGX_Hand
 constexpr int kFgRing = 3;
 struct FgSlot {
     ID3D12Resource *motion = nullptr, *depth = nullptr, *reactive = nullptr;  // (a reference held)
+    ID3D12Resource *opaque = nullptr, *composed = nullptr;                   // the glass inputs (a reference held)
     D3D12_RESOURCE_DESC motionFrom{}, depthFrom{}, reactiveFrom{};  // the game's textures' descriptions they were made for
+    D3D12_RESOURCE_DESC opaqueFrom{}, composedFrom{};
     unsigned w = 0, h = 0;
     FramegenCopy copy;
 };
@@ -777,6 +788,8 @@ std::vector<OldCopy> fgOld;  // replaced: released 64 evaluations later (under `
 std::atomic<uint64_t> fgMade{0}, fgFocusMade{0};
 std::atomic<int> fgLogged{0}, fgTexturesMade{0}, fgFocusLogged{0};
 std::atomic<uint64_t> fgReactiveMade{0};  // eyes copied with the game's bias mask (the reactive mask)
+std::atomic<uint64_t> fgGlassMade{0};     // views copied with the glass inputs (FramegenGlass)
+ID3D12Resource* fgOpaque = nullptr;       // the game's opaque scene (set_framegen_opaque; a reference held; under `lock`)
 // The focus views' depth-stencil depth copied whole first (framegen_copy.h framegen_copy_way); under `lock`.
 struct FgStage {
     ID3D12Resource* ours = nullptr;  // (a reference held)
@@ -898,6 +911,48 @@ void framegen_after(ID3D12GraphicsCommandList* l, const EyeEval& e, int eye) {
         else if ((bs = watched_state(4, e.bias)) < 0)
             reactiveWhy = "the bias mask's state not seen yet";
     }
+    // The glass inputs (FramegenGlass): the opaque scene (the game's refraction source, mip 0) and the colour the game's
+    // DLSS is given, the eye's region of each (the colour's base; the opaque scene's the same where it is as large).
+    const char* glassWhy = "";
+    unsigned gb[2] = {e.colorBase[0], e.colorBase[1]};
+    if (const uint64_t live = eyeLiveState.load(std::memory_order_relaxed)) {  // the live periphery's region
+        const double fx = static_cast<double>(live & 0xffff) / static_cast<double>((live >> 32) & 0xffff);
+        const double fy = static_cast<double>((live >> 16) & 0xffff) / static_cast<double>(live >> 48);
+        gb[0] = static_cast<unsigned>(std::lround(gb[0] * fx));
+        gb[1] = static_cast<unsigned>(std::lround(gb[1] * fy));
+    }
+    AcquireSRWLockShared(&lock);
+    ID3D12Resource* opaque = fgOpaque;
+    if (opaque)
+        opaque->AddRef();  // (released below)
+    ReleaseSRWLockShared(&lock);
+    D3D12_RESOURCE_DESC od{}, cd{};
+    int os = -1, cs = -1;
+    const auto readableState = [](int st) {
+        return st >= 0 && (st & (D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) != 0;
+    };
+    if (!opaque) {
+        glassWhy = "the game's opaque scene (opaqueSceneBlur) not found by the replay yet";
+    } else if (!e.color) {
+        glassWhy = "the game's evaluation has no colour";
+    } else {
+        od = opaque->GetDesc();
+        cd = e.color->GetDesc();
+        if (od.SampleDesc.Count != 1 || cd.SampleDesc.Count != 1 ||
+            (od.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || (cd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+            glassWhy = "the opaque scene or the colour is multisampled or depth-stencil";
+        else if (od.Width != cd.Width || od.Height != cd.Height)
+            glassWhy = "the opaque scene and the colour differ in size (their eye regions not known to match)";
+        else if (gb[0] + w > cd.Width || gb[1] + h > cd.Height)
+            glassWhy = "the eye's region is past the colour";
+        else if ((cs = watched_state(0, e.color)) < 0)
+            glassWhy = "the colour's state not seen yet";
+        else if ((os = watched_state(5, opaque)) < 0)
+            glassWhy = "the opaque scene's state not seen yet";
+        else if (!readableState(cs) || !readableState(os))
+            glassWhy = "the colour's or the opaque scene's last transition isn't to a readable state (not read as it is)";
+    }
     AcquireSRWLockExclusive(&lock);
     const uint64_t now = evaluations.load();
     fg_release_due(now);
@@ -914,28 +969,43 @@ void framegen_after(ID3D12GraphicsCommandList* l, const EyeEval& e, int eye) {
     ID3D12Resource* r = !*reactiveWhy && m ? fg_texture(s.reactive, s.reactiveFrom, e.bias, w, h, rw, rh) : nullptr;
     if (!*reactiveWhy && m && !r)
         reactiveWhy = "a texture of ours for it couldn't be made";
+    ID3D12Resource *go = nullptr, *gc = nullptr;
+    if (!*glassWhy && m) {
+        unsigned ow = s.w, oh = s.h, cw = s.w, ch = s.h;
+        go = fg_texture(s.opaque, s.opaqueFrom, opaque, w, h, ow, oh);
+        gc = go ? fg_texture(s.composed, s.composedFrom, e.color, w, h, cw, ch) : nullptr;
+        if (!go || !gc) {
+            go = gc = nullptr;
+            glassWhy = "a texture of ours for them couldn't be made";
+        }
+    }
     s.w = w;
     s.h = h;
     ReleaseSRWLockExclusive(&lock);
-    if (!m)
+    if (!m) {
+        if (opaque)
+            opaque->Release();
         return;
+    }
     const struct {
         ID3D12Resource *game, *ours;
         const unsigned* base;
         int state;
-    } copies[3] = {{e.motion, m, mb, ms}, {e.depth, d, db, ds}, {e.bias, r, rb, bs}};
+    } copies[5] = {{e.motion, m, mb, ms}, {e.depth, d, db, ds}, {e.bias, r, rb, bs}, {opaque, go, gb, os},
+                   {e.color, gc, gb, cs}};
     for (const auto& c : copies) {
         if (!c.ours)
             continue;
         const auto was = static_cast<D3D12_RESOURCE_STATES>(c.state);
         const bool readable = (was & D3D12_RESOURCE_STATE_COPY_SOURCE) != 0;
+        const auto move = c.game == opaque ? transition0 : transition;  // the opaque scene: its mip 0 alone
         if (!readable)
-            transition(l, c.game, was, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            move(l, c.game, was, D3D12_RESOURCE_STATE_COPY_SOURCE);
         transition(l, c.ours, kFramegenState, D3D12_RESOURCE_STATE_COPY_DEST);
         copy_region(l, c.ours, 0, 0, c.game, c.base[0], c.base[1], w, h);
         transition(l, c.ours, D3D12_RESOURCE_STATE_COPY_DEST, kFramegenState);
         if (!readable)
-            transition(l, c.game, D3D12_RESOURCE_STATE_COPY_SOURCE, was);
+            move(l, c.game, D3D12_RESOURCE_STATE_COPY_SOURCE, was);
     }
     AcquireSRWLockExclusive(&lock);
     FramegenCopy& c = s.copy;
@@ -964,12 +1034,42 @@ void framegen_after(ID3D12GraphicsCommandList* l, const EyeEval& e, int eye) {
     c.reactive.sourceW = e.bias ? static_cast<unsigned>(bd.Width) : 0;
     c.reactive.sourceH = e.bias ? bd.Height : 0;
     c.reactive.why = reactiveWhy;
+    c.glass = FramegenGlass{};
+    c.glass.opaque = go;
+    c.glass.composed = gc;
+    std::memcpy(c.glass.base, gb, sizeof(gb));
+    c.glass.opaqueName = opaque ? name_of(opaque) : "";
+    c.glass.composedName = e.colorName;
+    c.glass.opaqueFormat = static_cast<int>(od.Format);
+    c.glass.composedFormat = static_cast<int>(cd.Format);
+    c.glass.opaqueState = os;
+    c.glass.composedState = cs;
+    c.glass.opaqueW = static_cast<unsigned>(od.Width), c.glass.opaqueH = od.Height;
+    c.glass.composedW = static_cast<unsigned>(cd.Width), c.glass.composedH = cd.Height;
+    c.glass.why = glassWhy;
     fgLatest[eye] = index;
     fgNext[eye] = (index + 1) % kFgRing;
     ReleaseSRWLockExclusive(&lock);
+    if (opaque)
+        opaque->Release();
     fgMade.fetch_add(1, std::memory_order_relaxed);
     if (r)
         fgReactiveMade.fetch_add(1, std::memory_order_relaxed);
+    if (go)
+        fgGlassMade.fetch_add(1, std::memory_order_relaxed);
+    // The glass inputs: their first copy per eye, and going or coming back (ten times a session), with why.
+    static std::atomic<int> glassLogged{0}, glassHad{-1}, glassChanges{0};
+    if (go && glassLogged.fetch_add(1) < 2)
+        logf("ace framegen: eye %d's glass inputs copied after the game's DLSS: the opaque scene %s (format %d, %llux%u, "
+             "its last transition to 0x%x, mip 0) and the colour DLSS is given %s (format %d, %llux%u, 0x%x), both from "
+             "%u,%u, %ux%u into ours at 0,0: the core's glass mask is their difference",
+             eye, name_of(opaque).c_str(), static_cast<int>(od.Format), static_cast<unsigned long long>(od.Width),
+             od.Height, static_cast<unsigned>(os), e.colorName.c_str(), static_cast<int>(cd.Format),
+             static_cast<unsigned long long>(cd.Width), cd.Height, static_cast<unsigned>(cs), gb[0], gb[1], w, h);
+    if (const int before = glassHad.exchange(go ? 1 : 0); before != (go ? 1 : 0) && glassChanges.fetch_add(1) < 10)
+        logf("ace framegen: eye %d's glass inputs %s%s (eyes copied so far %llu, with them %llu)", eye,
+             go ? "copied" : "NONE: ", go ? "" : glassWhy, static_cast<unsigned long long>(fgMade.load()),
+             static_cast<unsigned long long>(fgGlassMade.load()));
     if (fgLogged.fetch_add(1) < 2)
         logf("ace framegen: eye %d's vectors (%s, states 0x%x) and depth (%s, 0x%x) copied after the game's DLSS: %ux%u from "
              "%u,%u / %u,%u into ours at 0,0 (resting in 0x%x); the reactive mask: %s %s (format %d, %ux%u, state 0x%x) "
@@ -1049,6 +1149,21 @@ void framegen_focus_after(ID3D12GraphicsCommandList* l, const FocusSource& f) {
         fgStage.h = dd.Height;
     }
     const bool depthOk = depthWay == FramegenCopyWay::direct || (depthWay == FramegenCopyWay::staged && stage);
+    // The glass inputs (FramegenGlass): both single-sample, as large as the vectors' source, each eye's region in them.
+    const char* glassWhy = f.glassWhy && *f.glassWhy ? f.glassWhy : "";
+    const D3D12_RESOURCE_DESC od = f.opaque ? f.opaque->GetDesc() : D3D12_RESOURCE_DESC{};
+    const D3D12_RESOURCE_DESC cd = f.colour ? f.colour->GetDesc() : D3D12_RESOURCE_DESC{};
+    if (!*glassWhy) {
+        if (!f.opaque || !f.colour)
+            glassWhy = "the focus scene before or after its translucent layers not given";
+        else if (od.SampleDesc.Count != 1 || cd.SampleDesc.Count != 1)
+            glassWhy = "the focus opaque scene or colour is multisampled";
+        else
+            for (int e = 0; e < 2; ++e)
+                if (f.base[e][0] + w > std::min<UINT64>(od.Width, cd.Width) || f.base[e][1] + h > std::min(od.Height, cd.Height))
+                    glassWhy = "a focus eye's region is past the opaque scene or the colour";
+    }
+    ID3D12Resource *go[2] = {}, *gc[2] = {};
     for (int e = 0; e < 2; ++e) {
         index[e] = fgNext[2 + e];
         FgSlot& s = fgRing[2 + e][index[e]];
@@ -1059,8 +1174,17 @@ void framegen_focus_after(ID3D12GraphicsCommandList* l, const FocusSource& f) {
             fgOld.push_back({s.depth, now + 64});
             s.depth = nullptr;
         }
+        if (!*glassWhy && m[e]) {
+            unsigned ow = s.w, oh = s.h, cw = s.w, ch = s.h;
+            go[e] = fg_texture(s.opaque, s.opaqueFrom, f.opaque, w, h, ow, oh);
+            gc[e] = go[e] ? fg_texture(s.composed, s.composedFrom, f.colour, w, h, cw, ch) : nullptr;
+        }
         s.w = w;
         s.h = h;
+    }
+    if (!*glassWhy && (!go[0] || !go[1] || !gc[0] || !gc[1])) {
+        go[0] = go[1] = gc[0] = gc[1] = nullptr;
+        glassWhy = "a texture of ours for them couldn't be made";
     }
     ReleaseSRWLockExclusive(&lock);
     if (!m[0] || !m[1])
@@ -1097,6 +1221,22 @@ void framegen_focus_after(ID3D12GraphicsCommandList* l, const FocusSource& f) {
             transition(l, stage, D3D12_RESOURCE_STATE_COPY_SOURCE, kFramegenState);
         from_state(f.depth, f.depthState, false);
     }
+    const bool haveGlass = go[0] && go[1] && gc[0] && gc[1];
+    if (haveGlass) {
+        // the opaque scene: our refraction source, mip 0 alone (its mips 1-3 rest with it)
+        if (!(f.opaqueState & D3D12_RESOURCE_STATE_COPY_SOURCE))
+            transition0(l, f.opaque, f.opaqueState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        for (int e = 0; e < 2; ++e)
+            into_ours(go[e], f.opaque, f.base[e]);
+        if (!(f.opaqueState & D3D12_RESOURCE_STATE_COPY_SOURCE))
+            transition0(l, f.opaque, D3D12_RESOURCE_STATE_COPY_SOURCE, f.opaqueState);
+        if (f.colour != f.opaque) {
+            from_state(f.colour, f.colourState, true);
+            for (int e = 0; e < 2; ++e)
+                into_ours(gc[e], f.colour, f.base[e]);
+            from_state(f.colour, f.colourState, false);
+        }
+    }
     AcquireSRWLockExclusive(&lock);
     for (int e = 0; e < 2; ++e) {
         FramegenCopy& c = fgRing[2 + e][index[e]].copy;
@@ -1119,11 +1259,33 @@ void framegen_focus_after(ID3D12GraphicsCommandList* l, const FocusSource& f) {
         c.depthFormat = f.depth ? static_cast<int>(dd.Format) : 0;
         c.reactive = FramegenReactive{};
         c.reactive.why = "our focus DLSS is given no bias mask";
+        c.glass = FramegenGlass{};
+        c.glass.opaque = haveGlass ? go[e] : nullptr;
+        c.glass.composed = haveGlass ? gc[e] : nullptr;
+        std::memcpy(c.glass.base, f.base[e], sizeof(c.glass.base));
+        c.glass.opaqueName = f.opaqueName;
+        c.glass.composedName = f.colourName;
+        c.glass.opaqueFormat = static_cast<int>(od.Format);
+        c.glass.composedFormat = static_cast<int>(cd.Format);
+        c.glass.opaqueState = static_cast<int>(f.opaqueState);
+        c.glass.composedState = static_cast<int>(f.colourState);
+        c.glass.opaqueW = static_cast<unsigned>(od.Width), c.glass.opaqueH = od.Height;
+        c.glass.composedW = static_cast<unsigned>(cd.Width), c.glass.composedH = cd.Height;
+        c.glass.why = haveGlass ? "" : glassWhy;
         fgLatest[2 + e] = index[e];
         fgNext[2 + e] = (index[e] + 1) % kFgRing;
     }
     ReleaseSRWLockExclusive(&lock);
     fgFocusMade.fetch_add(1, std::memory_order_relaxed);
+    static std::atomic<int> glassHad{-1}, glassChanges{0};
+    if (const int before = glassHad.exchange(haveGlass ? 1 : 0); before != (haveGlass ? 1 : 0) && glassChanges.fetch_add(1) < 10)
+        logf("ace framegen: focus: the glass inputs %s%s%s", haveGlass ? "copied after our focus DLSS: the opaque scene " : "NONE: ",
+             haveGlass ? (f.opaqueName + " (mip 0) and the colour " + f.colourName + ", format " +
+                          std::to_string(static_cast<int>(od.Format)) + " and " + std::to_string(static_cast<int>(cd.Format)) +
+                          ", " + std::to_string(w) + "x" + std::to_string(h) + " per focus eye")
+                             .c_str()
+                       : glassWhy,
+             haveGlass ? ": the core's glass mask in the focus box is their difference" : "");
     if (fgFocusLogged.fetch_add(1) < 2)
         logf("ace framegen: focus: both focus views' vectors (%s, format %d, states 0x%x) and depth (%s, format %d%s, "
              "states 0x%x) copied after our focus DLSS: %ux%u from %u,%u and %u,%u into ours at 0,0 (resting in 0x%x)",
@@ -1594,6 +1756,26 @@ bool in_lifetime(uint64_t life, const std::function<void()>& run) {
 }
 
 void set_framegen_copies(bool on) { fgCopies.store(on); }
+
+void set_framegen_opaque(ID3D12Resource* opaque) {
+    AcquireSRWLockExclusive(&lock);
+    ID3D12Resource* old = fgOpaque;
+    const bool changed = old != opaque;
+    if (changed) {
+        if (opaque)
+            opaque->AddRef();
+        fgOpaque = opaque;
+        if (old)  // (a copy recorded with it holds its own reference until its list is recorded)
+            fgOld.push_back({old, evaluations.load() + 64});
+    }
+    ReleaseSRWLockExclusive(&lock);
+    if (changed && opaque) {
+        const D3D12_RESOURCE_DESC d = opaque->GetDesc();
+        logf("ace framegen: the glass mask's opaque scene: the game's %s, %llux%u format %d, %u mips (mip 0 read)",
+             name_of(opaque).c_str(), static_cast<unsigned long long>(d.Width), d.Height, static_cast<int>(d.Format),
+             static_cast<unsigned>(d.MipLevels));
+    }
+}
 
 bool framegen_copy(int eye, FramegenCopy& out) {
     if (eye < 0 || eye > 3 || !framegen_running())

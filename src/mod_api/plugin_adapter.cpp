@@ -437,10 +437,15 @@ bool PluginAdapter::framegen_view(int view, games::FramegenView& out) {
         out.depthState = v.depthState;
         out.reactive12 = static_cast<ID3D12Resource*>(v.reactive);
         out.reactiveState = v.reactiveState;
+        out.glassOpaque12 = static_cast<ID3D12Resource*>(v.glassOpaque);
+        out.glassComposed12 = static_cast<ID3D12Resource*>(v.glassComposed);
+        out.glassState = v.glassState;
     } else {
         out.motion = static_cast<ID3D11ShaderResourceView*>(v.motion);
         out.depth = static_cast<ID3D11ShaderResourceView*>(v.depth);
         out.reactive = static_cast<ID3D11ShaderResourceView*>(v.reactive);
+        out.glassOpaque = static_cast<ID3D11ShaderResourceView*>(v.glassOpaque);
+        out.glassComposed = static_cast<ID3D11ShaderResourceView*>(v.glassComposed);
     }
     out.width = v.width;
     out.height = v.height;

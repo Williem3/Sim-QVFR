@@ -111,6 +111,14 @@ struct FramegenView {
     ID3D11ShaderResourceView* reactive = nullptr;
     ID3D12Resource* reactive12 = nullptr;
     int reactiveState = 0;
+    // The glass inputs (null: none): the view's scene colour before its translucent layers (the windshield, rain on it,
+    // reflections in it, smoke) and after them (as the frame's colour before its post), over the same texels as the
+    // vectors, in the same (linear) space. The warp takes where they differ as the glass mask: pixels that don't move with
+    // the vectors of the surface behind them (framegen_glass_mode: held at frame N, or warped). A D3D12 game hands
+    // `glassOpaque12` / `glassComposed12` resting in `glassState` instead.
+    ID3D11ShaderResourceView *glassOpaque = nullptr, *glassComposed = nullptr;
+    ID3D12Resource *glassOpaque12 = nullptr, *glassComposed12 = nullptr;
+    int glassState = 0;
 };
 
 class GameAdapter {

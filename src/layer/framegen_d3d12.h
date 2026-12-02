@@ -59,7 +59,9 @@ int framegen_d3d12_out_index(ID3D11Texture2D* image);
 // (FramegenView::reactive12) wrapped too into fv.reactive (left null if it can't be: the vectors used without it).
 bool framegen_d3d12_inputs(int view, games::FramegenView& fv, Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& motion,
                            Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& depth,
-                           Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>* reactive = nullptr);
+                           Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>* reactive = nullptr,
+                           Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>* glassOpaque = nullptr,
+                           Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>* glassComposed = nullptr);
 // The slot begins: the wrapped resources behind `used` (textures and views' textures) acquired for the D3D11 work. Its
 // end: whatever is still acquired released, the context flushed, idle input wrappers let go.
 void framegen_d3d12_slot_begin(const std::vector<ID3D11Resource*>& used);

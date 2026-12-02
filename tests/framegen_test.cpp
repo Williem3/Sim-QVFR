@@ -1031,6 +1031,51 @@ int SIM_QVFR_TEST_MAIN() {
         check(warp_reactive_threshold_of(L"2") == 1.0f && warp_reactive_threshold_of(L"-1") == 0.0f,
               "reactive threshold: held to 0-1");
         check(FramegenWarpSettings{}.reactiveThreshold == kWarpReactiveThreshold, "reactive threshold: 0.1 by default");
+        // The glass mask (ace-framegen5): the scene after its translucent layers against the opaque scene behind them.
+        {
+            const float road[3] = {0.20f, 0.20f, 0.20f};
+            check(warp_glass_value(road, road) == 0, "glass: no translucent layer, no glass");
+            const float tinted[3] = {0.18f, 0.18f, 0.18f};  // a clear windshield: 10% darker
+            check(std::fabs(warp_glass_value(tinted, road) - 0.02f / 0.201f) < 1e-4f, "glass: a clear windshield ~0.1");
+            const float reflected[3] = {0.6f, 0.55f, 0.5f};  // the dash reflected in it in daylight
+            check(warp_glass_value(reflected, road) > 0.6f, "glass: a reflection over the road: well over the threshold");
+            const float bright[3] = {20.0f, 20.0f, 20.0f}, brighter[3] = {22.0f, 22.0f, 22.0f};
+            const float dark[3] = {0.02f, 0.02f, 0.02f}, darker[3] = {0.022f, 0.022f, 0.022f};
+            check(std::fabs(warp_glass_value(brighter, bright) - warp_glass_value(darker, dark)) < 0.01f,
+                  "glass: scale-free (the same change in the sun and in a tunnel)");
+            const float hot[3] = {50.0f, 0, 0};
+            check(warp_glass_value(hot, dark) <= 1.0f && warp_glass_value(dark, hot) <= 1.0f, "glass: held to 0-1");
+        }
+        check(FramegenWarpSettings{}.glassMode == 1 && FramegenWarpSettings{}.glassThreshold == kWarpGlassThreshold,
+              "glass: held at frame N (mode 1) by default, threshold 0.15");
+        check(warp_glass_mode_of(L"0") == 0 && warp_glass_mode_of(L"1") == 1 && warp_glass_mode_of(L"2") == 2 &&
+                  warp_glass_mode_of(L"7") == 2 && warp_glass_mode_of(L"-3") == 0,
+              "glass mode: 0-2, held to them");
+        check(warp_glass_mode_of(L"warp") == 0 && warp_glass_mode_of(L" hold") == 1 && warp_glass_mode_of(L"layers") == 2 &&
+                  warp_glass_mode_of(L"") == 1 && warp_glass_mode_of(nullptr) == 1 && warp_glass_mode_of(L"x") == 1,
+              "glass mode: by name; missing or not a number: 1");
+        check(warp_glass_mode_run(0) == 0 && warp_glass_mode_run(1) == 1 && warp_glass_mode_run(2) == 1,
+              "glass mode: two layers not made: run as hold");
+        check(warp_glass_threshold_of(L"0.3") == 0.3f && warp_glass_threshold_of(L"") == kWarpGlassThreshold &&
+                  warp_glass_threshold_of(L"0") == 0.01f && warp_glass_threshold_of(L"5") == 1.0f,
+              "glass threshold: 0.01-1, missing: 0.15");
+        check(warp_glass_hold(0.5f, 0.5f, 0.5f, 0.5f, 0.3f, 0.6f, 0.15f) == 1 && warp_glass_hold(0.1f, 0.1f, 0.1f, 0.1f, 0.5f, 0.5f, 0.15f) == 0,
+              "glass hold: binary inside and outside (no partial values)");
+        check(std::fabs(warp_glass_hold(0.9f, 0.0f, 0.9f, 0.0f, 0.25f, 0.5f, 0.15f) - 0.75f) < 1e-6f,
+              "glass hold: a one-texel bilinear edge");
+        {
+            float part[4];
+            warp_crop_part(0.5f, 0.5f, 5190, 4168, part);
+            check(std::fabs(part[2] * 5190 - 1024) < 0.5f && std::fabs(part[3] * 4168 - 640) < 0.5f &&
+                      std::fabs(part[0] + part[2] / 2 - 0.5f) < 1e-6f,
+                  "crop: 1024x640 of the eye around its point");
+            warp_crop_part(0.99f, 0.01f, 5190, 4168, part);
+            check(std::fabs(part[0] + part[2] - 1) < 1e-6f && part[1] == 0, "crop: kept inside the eye at its edges");
+            warp_crop_part(0.5f, 0.5f, 800, 600, part);
+            check(part[0] == 0 && part[1] == 0 && part[2] == 1 && part[3] == 1, "crop: a smaller eye whole");
+        }
+        check(kWarpGlassOffset == kWarpCounters + 512 && kWarpCountsTotal == kWarpGlassOffset + 8,
+              "glass: its 8 counters after the histogram");
         // framegen_reactive_bits: the mask read as the game's bit flags (ACE's post_process_flags).
         check(FramegenWarpSettings{}.reactiveBits == 0 && !FramegenWarpSettings{}.debugReactive,
               "reactive bits: off by default (nothing held), no tint");

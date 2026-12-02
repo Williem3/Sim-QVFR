@@ -130,6 +130,21 @@ void focus_blur_record(List* gameList) {
         focus.centresKnown && twin) {
         colour = twin->focus.Get();
         focus_centres(centre);
+        // (the game's looked for again now and then: frame generation's glass mask reads it, which may change alone)
+        static uint32_t blurLooks = 0;
+        if (!focus.blur || focus.blurColour != colour || ++blurLooks % 450 == 0) {
+            ID3D12Resource* game = nullptr;
+            D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+            for (const auto& [ptr, info] : focus.srvInfo)
+                if (!game && info.second.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D &&
+                    debug_name(info.first.Get()) == "opaqueSceneBlur") {
+                    game = info.first.Get();
+                    view = info.second;
+                }
+            // Frame generation's glass mask: the eyes' opaque scene (before ACE's translucent layers) is its mip 0.
+            if (game)
+                focus_ngx::set_framegen_opaque(game);
+        }
         if (!focus.blur || focus.blurColour != colour) {
             ID3D12Resource* game = nullptr;
             D3D12_SHADER_RESOURCE_VIEW_DESC view{};

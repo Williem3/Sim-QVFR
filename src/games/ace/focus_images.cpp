@@ -3,6 +3,8 @@
 // default on with the API path, and diagnostics that write pictures or time the GPU run only in a Detailed logs launch.
 #include "focus_images.h"
 
+#include "adapter.h"
+
 #include <windows.h>
 
 #include <algorithm>
@@ -119,6 +121,7 @@ public:
         // Frame generation (the core's): ACE's own DLSS vectors and depth copied after each of its evaluations
         // (focus_ngx set_framegen_copies), with or without the focus views' DLSS; NGX's exports detoured for it.
         if (s.mode == 3 && simqvfr::framegen_wanted(ini)) {
+            ace::set_framegen_ini(ini);
             simqvfr::focus_ngx::set_framegen_copies(true);
             simqvfr::log_line("ace framegen: frame generation asked for: ACE's DLSS vectors and depth copied after each of "
                               "its evaluations (none while ACE runs without DLSS: frame generation then stays off)");

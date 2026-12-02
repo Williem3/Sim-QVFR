@@ -462,6 +462,14 @@ typedef struct SqvfrFramegenView {
      * ID3D11ShaderResourceView* (api 0) or an ID3D12Resource* (api 1) resting in `reactiveState`. */
     void* reactive;
     int32_t reactiveState;
+    /* Appended 2026-12-02 (the glass inputs; a core or mod built before passes a `size` without them):
+     * `glassOpaque` the view's scene colour before its translucent layers (glass, rain on it, reflections, smoke) and
+     * `glassComposed` after them, over the same texels as `motion`, in the same space; null: none. The core takes where
+     * they differ as pixels that don't move with the vectors (framegen_glass_mode). As `motion`: ID3D11ShaderResourceView*
+     * (api 0) or ID3D12Resource* (api 1) resting in `glassState`. */
+    void* glassOpaque;
+    void* glassComposed;
+    int32_t glassState;
 } SqvfrFramegenView;
 
 /* ---- core -> mod ---- */

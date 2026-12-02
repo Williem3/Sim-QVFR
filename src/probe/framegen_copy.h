@@ -4,6 +4,8 @@
 
 #include <dxgiformat.h>
 
+#include <cwchar>
+
 namespace simqvfr::focus_ngx {
 
 // The format of our copy of a texture of format `f`: a typeless one as the plain format the warp reads (its D3D11 view
@@ -56,6 +58,30 @@ constexpr FramegenCopyWay framegen_copy_way(bool depthStencil, unsigned samples,
 inline void framegen_content_jitter(int eye, const float (&ngx)[2], float (&out)[2]) {
     out[0] = -0.5f * ngx[0];
     out[1] = eye == 1 ? ngx[1] : -ngx[1];
+}
+
+// [experiment] ace_framegen_mask (live): what ACE hands frame generation as the pixels that don't move with its vectors.
+// Bits: 1 the glass inputs (the scene before and after its translucent layers: FramegenGlass), 2 its DLSS bias mask
+// post_process_flags as the reactive mask (FramegenReactive: in the framegen4 run, the dash screens, side cameras and
+// mirror). "glass" (the default, also for a missing or unknown value), "flags", "both"; a number 1-3 as these bits.
+inline constexpr int kAceMaskGlass = 1, kAceMaskFlags = 2;
+inline int ace_framegen_mask_of(const wchar_t* text) {
+    if (!text)
+        return kAceMaskGlass;
+    while (*text == L' ' || *text == L'	')
+        ++text;
+    if (_wcsnicmp(text, L"glass", 5) == 0)
+        return kAceMaskGlass;
+    if (_wcsnicmp(text, L"flags", 5) == 0)
+        return kAceMaskFlags;
+    if (_wcsnicmp(text, L"both", 4) == 0)
+        return kAceMaskGlass | kAceMaskFlags;
+    if (*text >= L'1' && *text <= L'3' && (text[1] == 0 || text[1] == L' ' || text[1] == L'	' || text[1] == L';'))
+        return *text - L'0';
+    return kAceMaskGlass;
+}
+inline const char* ace_framegen_mask_name(int mask) {
+    return mask == (kAceMaskGlass | kAceMaskFlags) ? "both" : mask == kAceMaskFlags ? "flags" : "glass";
 }
 
 }  // namespace simqvfr::focus_ngx

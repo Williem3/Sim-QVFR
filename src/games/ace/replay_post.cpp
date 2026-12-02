@@ -238,6 +238,11 @@ bool focus_dlss_record(List* l, const Stream& s, ID3D12Resource* colour, UINT fw
         eh = focus.resolvedColourTwin.eyeH;
     }
     depth = focus.depthForTiles;  // the scene depth twin (slot 12's view)
+    // Frame generation's glass inputs: our refraction source (its mip 0 the opaque focus scene, the colour twin copied
+    // before the transparents), if made this session.
+    ID3D12Resource* opaqueScene = focus.blur && !focus.blurBroken && focus.blurReady && focus.blurColour == colour
+                                      ? focus.blur.Get()
+                                      : nullptr;
     if (!velocityTwin && focus.resolvedVelocity && focus.resolveReady)  // MSAA: our resolve of the velocity twin
         velocityTwin = &focus.resolvedVelocityTwin;
     if (!velocityTwin || !flagsTwin || !depth || !ew || !focus.fogUavFirst || !focus.uavBaseIndex) {
@@ -466,6 +471,19 @@ bool focus_dlss_record(List* l, const Stream& s, ID3D12Resource* colour, UINT fw
         fs.motionState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         fs.depth = depth;
         fs.depthState = read;
+        // The glass inputs: the focus scene before its translucent layers and after them (what our DLSS just read).
+        if (!opaqueScene) {
+            fs.glassWhy = "our refraction source (opaqueSceneBlur's focus version) not made or not of this colour";
+        } else if (colourIn != colour) {
+            fs.glassWhy = "our DLSS's colour isn't the colour our refraction source was copied from";
+        } else {
+            fs.opaque = opaqueScene;
+            fs.opaqueState = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;  // (its rest: focus_blur_record)
+            fs.colour = colourIn;
+            fs.colourState = read;
+            fs.opaqueName = "our refraction source (ACE's opaqueSceneBlur's focus version)";
+            fs.colourName = "our focus colour (ACE's '" + game[0].colorName + "')";
+        }
         fs.width = fw;
         fs.height = fh;
         for (int e = 0; e < 2; ++e) {

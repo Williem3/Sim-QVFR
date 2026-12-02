@@ -55,6 +55,7 @@ struct Fg12 {
     bool slotOpen = false;
     bool loggedImage = false, loggedInput[4] = {}, loggedInputFail = false;
     bool loggedReactive[4] = {}, loggedReactiveFail = false;
+    bool loggedGlass[4] = {}, loggedGlassFail = false;
     // Since the stats line.
     uint64_t ranSlots = 0, inPlaceSlots = 0, warped = 0, copied = 0;
     std::vector<Skip> skips;
@@ -315,7 +316,8 @@ int framegen_d3d12_out_index(ID3D11Texture2D* image) {
 }
 
 bool framegen_d3d12_inputs(int view, games::FramegenView& fv, ComPtr<ID3D11ShaderResourceView>& motion,
-                           ComPtr<ID3D11ShaderResourceView>& depth, ComPtr<ID3D11ShaderResourceView>* reactive) {
+                           ComPtr<ID3D11ShaderResourceView>& depth, ComPtr<ID3D11ShaderResourceView>* reactive,
+                           ComPtr<ID3D11ShaderResourceView>* glassOpaque, ComPtr<ID3D11ShaderResourceView>* glassComposed) {
     if (!framegen_d3d12_active() || !fv.motion12)
         return false;
     const auto view_of = [](ID3D12Resource* r, int state, ComPtr<ID3D11ShaderResourceView>& out) {
@@ -363,6 +365,31 @@ bool framegen_d3d12_inputs(int view, games::FramegenView& fv, ComPtr<ID3D11Shade
         } else if (!fg12.loggedReactiveFail) {
             fg12.loggedReactiveFail = true;
             logf("framegen: D3D12: view %d's reactive mask couldn't be wrapped: warped without it", view);
+        }
+    }
+    // The glass inputs (the scene before and after its translucent layers), if given: wrapped the same way; a pair that
+    // can't be is left out (logged once), the view warped without its glass mask.
+    fv.glassOpaque = fv.glassComposed = nullptr;
+    if (fv.glassOpaque12 && fv.glassComposed12 && glassOpaque && glassComposed) {
+        if (view_of(fv.glassOpaque12, fv.glassState, *glassOpaque) && view_of(fv.glassComposed12, fv.glassState, *glassComposed)) {
+            fv.glassOpaque = glassOpaque->Get();
+            fv.glassComposed = glassComposed->Get();
+            if (view >= 0 && view < 4 && !fg12.loggedGlass[view]) {
+                fg12.loggedGlass[view] = true;
+                const D3D12_RESOURCE_DESC o = fv.glassOpaque12->GetDesc(), c = fv.glassComposed12->GetDesc();
+                D3D11_SHADER_RESOURCE_VIEW_DESC so{}, sc{};
+                fv.glassOpaque->GetDesc(&so);
+                fv.glassComposed->GetDesc(&sc);
+                logf("framegen: D3D12: view %d's glass inputs wrapped: before its translucent layers %llux%u format %d (read "
+                     "as %d), after them %llux%u format %d (read as %d), %s",
+                     view, static_cast<unsigned long long>(o.Width), o.Height, static_cast<int>(o.Format),
+                     static_cast<int>(so.Format), static_cast<unsigned long long>(c.Width), c.Height,
+                     static_cast<int>(c.Format), static_cast<int>(sc.Format),
+                     state_name(static_cast<D3D12_RESOURCE_STATES>(fv.glassState)));
+            }
+        } else if (!fg12.loggedGlassFail) {
+            fg12.loggedGlassFail = true;
+            logf("framegen: D3D12: view %d's glass inputs couldn't be wrapped: warped without its glass mask", view);
         }
     }
     if (view >= 0 && view < 4 && !fg12.loggedInput[view]) {
