@@ -213,7 +213,7 @@ Settings parse_menu_settings(const std::string& bytes) {
     const std::string text = plain_text(bytes);
     Json(text, [&](const std::string& path, const std::string& v) {
         if (starts_with(path, "graphicOptions.") || starts_with(path, "customGraphicOptions.") || path == "texCap" ||
-            path == "texDDS" || path == "texMips")
+            path == "texDDS" || path == "texMips" || path == "skipIntroSequence")
             out["menu." + path] = token(v);
     });
     return out;
@@ -630,6 +630,35 @@ std::string self_check_line(unsigned ledgerLines, unsigned captures, uint64_t ch
         *notice = why.empty() ? std::string(t) : why;
     return why.empty() ? std::string("acc pipeline: self-check OK: ") + t
                        : "acc pipeline: self-check FAILED: " + why + " (" + t + ")";
+}
+
+// ---- The test run's launches ----------------------------------------------------------------------------------------
+LaunchPlan launch_of(const Settings& s) {
+    const auto get = [&](const char* k) {
+        const auto it = s.find(k);
+        return it == s.end() ? std::string() : lower(it->second);
+    };
+    const std::string dlss = get("menu.graphicOptions.dLSSEnable"), fsr = get("menu.graphicOptions.aMDFSREnable"),
+                      taa = get("menu.graphicOptions.isAATemporal"), skip = get("menu.skipIntroSequence");
+    LaunchPlan p;
+    if (dlss.empty()) {
+        p.mismatch = "ACC's settings not read";
+        p.number = 1;
+    } else if (dlss == "true") {
+        p.number = 1;
+        if (fsr == "true")
+            p.mismatch = "DLSS and FSR both on";
+    } else {
+        p.number = fsr == "true" ? 3 : 2;
+        if (p.number == 2 && taa == "true")
+            p.mismatch = "AA is TAA, not FXAA";
+    }
+    if (p.mismatch.empty() && skip != "true")
+        p.mismatch = "not started from a numbered launch file (the intro not skipped)";
+    p.condition = p.number == 1 ? "DLSS on" : p.number == 2 ? "DLSS off, FXAA" : "DLSS off, FSR";
+    p.stepsFile = p.number == 1 ? "acc-settings-steps.txt" : p.number == 2 ? "acc-settings-steps-launch2.txt" : "acc-settings-steps-launch3.txt";
+    p.doneText = p.number < 3 ? "Quit ACC and run file " + std::to_string(p.number + 1) : "Run 9 - Restore my ACC settings";
+    return p;
 }
 
 // ---- The guided step script ----------------------------------------------------------------------------------------

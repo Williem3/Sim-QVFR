@@ -312,6 +312,38 @@ int SIM_QVFR_TEST_MAIN() {
                   !shipped[13].restore && shipped[5].waitSeconds == 20,
               "the shipped steps file (accset3): 14 steps, Baseline changes nothing, DLSS off stays off until DLSS back on (" +
                   std::to_string(shipped.size()) + " read" + (errors.empty() ? std::string() : ", " + errors) + ")");
+        // the two short launches' files, beside it
+        for (const char* name : {"acc-settings-steps-launch2.txt", "acc-settings-steps-launch3.txt"}) {
+            std::string t, err;
+            const std::string path = std::string(SIM_QVFR_ACC_STEPS_FILE).substr(0, std::string(SIM_QVFR_ACC_STEPS_FILE).rfind('/') + 1) + name;
+            if (std::ifstream in{path, std::ios::binary}; in)
+                t.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            const std::vector<st::Step> l = st::parse_steps(t, &err);
+            check(l.size() == 4 && err.empty() && l[0].title == "Baseline" && !l[0].change && l[1].restore,
+                  std::string("the steps file ") + name + ": 4 steps, a baseline then three changes put back (" +
+                      std::to_string(l.size()) + ")");
+        }
+        // which launch a session is, from its settings snapshot
+        const auto plan = [](const char* dlss, const char* fsr, const char* taa, const char* skip) {
+            st::Settings s;
+            if (*dlss)
+                s["menu.graphicOptions.dLSSEnable"] = dlss;
+            s["menu.graphicOptions.aMDFSREnable"] = fsr;
+            s["menu.graphicOptions.isAATemporal"] = taa;
+            s["menu.skipIntroSequence"] = skip;
+            return st::launch_of(s);
+        };
+        const st::LaunchPlan l1 = plan("true", "false", "false", "true"), l2 = plan("false", "false", "false", "true"),
+                             l3 = plan("false", "true", "false", "true"), taa = plan("false", "false", "true", "true"),
+                             both = plan("true", "true", "false", "true"), byHand = plan("true", "false", "false", "false"),
+                             unread = plan("", "false", "false", "true");
+        check(l1.number == 1 && l1.mismatch.empty() && l1.stepsFile == "acc-settings-steps.txt" && l1.doneText == "Quit ACC and run file 2" &&
+                  l2.number == 2 && l2.condition == "DLSS off, FXAA" && l2.stepsFile == "acc-settings-steps-launch2.txt" &&
+                  l3.number == 3 && l3.condition == "DLSS off, FSR" && l3.doneText == "Run 9 - Restore my ACC settings" &&
+                  taa.number == 2 && taa.mismatch == "AA is TAA, not FXAA" && both.mismatch == "DLSS and FSR both on" &&
+                  byHand.mismatch.find("numbered launch file") != std::string::npos && unread.mismatch == "ACC's settings not read",
+              "the launches: DLSS on 1, DLSS off FXAA 2, FSR 3; settings not as intended named (" + taa.mismatch + "; " +
+                  byHand.mismatch + ")");
         std::string bad;
         const std::vector<st::Step> some =
             st::parse_steps("# c\r\nA | do a\r\n30 | B | do b | norestore\r\nC\r\n2 | D | d\r\nE | e | sometimes\r\n", &bad);

@@ -7,6 +7,9 @@
 #   acc-profiles.ps1 -List               the profiles and the keys each changes
 #   acc-profiles.ps1 -Switch <p> -OutFile <file> -From <file>   (checks: the profile made from <From> into <OutFile>, no
 #                                        backup, ACC's own file untouched)
+#   acc-profiles.ps1 -Switch launch-<n> -Start <launcher>   the numbered launch files (package root): the profile made
+#                                        from the backup, its keys read back from the written file, one line of what was
+#                                        set, then Sim-QVFR's launcher started straight into ACC (-acc)
 # Each profile changes its keys in graphicOptions and in customGraphicOptions, wherever the key is in that block, and
 # nothing else: the file's text stays as ACC wrote it except for those values. Refuses while ACC is running (it writes
 # the file itself when it closes).
@@ -15,7 +18,8 @@ param([string]$Switch = '',
       [switch]$List,
       [string]$From = '',
       [string]$OutFile = '',
-      [string]$ConfigDir = '')  # checks only: another folder in place of ACC's Config
+      [string]$ConfigDir = '',  # checks only: another folder in place of ACC's Config
+      [string]$Start = '')      # the launcher to start once the profile is written and read back (-acc: into ACC)
 $ErrorActionPreference = 'Stop'
 
 # Every profile also sets skipIntroSequence (top level), and pre-selects Monza practice in the single player menu for
@@ -33,6 +37,11 @@ $profiles = [ordered]@{
     'dlss-on-res80'   = [ordered]@{ 'resolutionQuality' = '80' }
     'dlss-on-pd120'   = [ordered]@{ 'pixelDensity' = '1.2' }
     'one-step-down'   = [ordered]@{}  # (3 -> 2 for the quality keys, mirrorQualityLevel 4 -> 3, bloomQuality 5 -> 4)
+    # The three launches of a test run (the numbered files in the package root), each from the backup, your own Epic
+    # settings otherwise
+    'launch-1'        = [ordered]@{ 'dLSSEnable' = 'true'; 'aMDFSREnable' = 'false' }
+    'launch-2'        = [ordered]@{ 'dLSSEnable' = 'false'; 'aMDFSREnable' = 'false'; 'isAATemporal' = 'false' }
+    'launch-3'        = [ordered]@{ 'dLSSEnable' = 'false'; 'aMDFSREnable' = 'true'; 'aMDFSRQuality' = '1' }
 }
 $descriptions = [ordered]@{
     'mine-skip-intro' = 'your settings, the intro skipped'
@@ -42,6 +51,9 @@ $descriptions = [ordered]@{
     'dlss-on-res80'   = 'your settings with resolutionQuality 80'
     'dlss-on-pd120'   = 'your settings with pixelDensity 1.2'
     'one-step-down'   = 'every quality key at 3 set to 2, mirrorQualityLevel 4 -> 3, bloomQuality 5 -> 4 (gfxPreset as is)'
+    'launch-1'        = 'launch 1 of 3: DLSS on, FSR off'
+    'launch-2'        = 'launch 2 of 3: DLSS off, FSR off, AA FXAA'
+    'launch-3'        = 'launch 3 of 3: DLSS off, FSR on (Quality)'
 }
 
 $config = if ($ConfigDir) { $ConfigDir } else { Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Assetto Corsa Competizione\Config' }
@@ -170,7 +182,10 @@ if ($OutFile) {  # a check: from a given file into another, nothing of ACC's tou
     return
 }
 
-if (Test-AccRunning) { throw 'ACC is running: close it first (it writes menuSettings.json when it closes)' }
+if (Test-AccRunning) {
+    if ($Start) { 'ACC is running: quit it first (it writes its settings when it quits), then run this file again. Nothing was changed.'; exit 1 }
+    throw 'ACC is running: close it first (it writes menuSettings.json when it closes)'
+}
 if (-not (Test-Path -LiteralPath $menu)) { throw "ACC's settings aren't at $menu" }
 if (-not (Test-Path -LiteralPath $backup)) {
     Copy-Item -LiteralPath $menu -Destination $backup
@@ -179,6 +194,24 @@ if (-not (Test-Path -LiteralPath $backup)) {
 $source = [IO.File]::ReadAllText($backup, $utf8)
 $made = New-Profile $source $Switch
 [IO.File]::WriteAllText($menu, $made[0], $utf8)
+if ($Start) {
+    # Read back from the written file: every key of the profile in both graphics blocks, and the intro skipped
+    $written = [IO.File]::ReadAllText($menu, $utf8)
+    $bad = @()
+    foreach ($block in 'graphicOptions', 'customGraphicOptions') {
+        $span = Find-Block $written $block
+        foreach ($k in $profiles[$Switch].Keys) {
+            $v = if ($span) { Get-InBlock $written $span $k } else { $null }
+            if ($null -ne $v -and $v -ne $profiles[$Switch][$k]) { $bad += "$block.$k is $v" }
+        }
+    }
+    if ($written -notmatch '(?m)^\t"skipIntroSequence":\s*true') { $bad += 'skipIntroSequence is not true' }
+    if ($bad.Count) { "The written settings don't read back as set ($($bad -join '; ')): your backup is untouched, ACC not started."; exit 1 }
+    $keys = ($profiles[$Switch].Keys | ForEach-Object { "$_=$($profiles[$Switch][$_])" }) -join ', '
+    "$($descriptions[$Switch]): set $keys (read back), intro skipped, Monza practice; starting Sim-QVFR into ACC"
+    Start-Process -FilePath $Start -ArgumentList '-acc' -WorkingDirectory (Split-Path -Parent $Start)
+    exit 0
+}
 "Switched to $Switch ($($descriptions[$Switch])), made from your backup:"
 $made[1]
 'Start ACC now. restore-mine.cmd puts your own settings back.'

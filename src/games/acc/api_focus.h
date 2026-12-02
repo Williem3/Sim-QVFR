@@ -209,6 +209,7 @@ struct ApiFocusTotals {
     // Phase 4: tone passes taken as an eye's second in a frame (a double claim); the tone pass's eye-layout colour
     // texture made (again), and its MB (2026-12-02 FSR: 1.1 GB made every frame)
     unsigned long long toneSecondClaims = 0, virtualColourMade = 0;
+    unsigned long long mvrFocusDraws = 0, mvrNoTwinDraws = 0;  // two-eye draws drawn with their focus views through MVR, and not
     double virtualColourMB = 0;
     int focusSize[2] = {0, 0};
     unsigned long long focusResizes = 0, focusRemakes = 0;  // the focus views made again at a new size (live changes, the HZB, the DLSS mode)

@@ -1,6 +1,8 @@
 ACC graphics profiles for the settings resilience test run
 ==========================================================
 
+The test run, in order (files in the package root, ACC closed before each): 1 - Launch DLSS on, 2 - Launch DLSS off FXAA, 3 - Launch FSR, then 9 - Restore my ACC settings.
+
 Close Assetto Corsa Competizione first (both scripts refuse while AC2-Win64-Shipping.exe runs).
 
   backup-and-switch.cmd <profile>   The first time, your own Documents\Assetto Corsa Competizione\Config\menuSettings.json
@@ -17,6 +19,9 @@ Profiles (each changes its keys in graphicOptions and customGraphicOptions, wher
                     antiAliasingQuality=0
   dlss-on-res80     resolutionQuality=80
   dlss-on-pd120     pixelDensity=1.2
+  launch-1          dLSSEnable=true, aMDFSREnable=false                    (1 - Launch DLSS on.cmd)
+  launch-2          dLSSEnable=false, aMDFSREnable=false, isAATemporal=false (2 - Launch DLSS off FXAA.cmd)
+  launch-3          dLSSEnable=false, aMDFSREnable=true, aMDFSRQuality=1    (3 - Launch FSR.cmd)
   one-step-down     every quality key at 3 set to 2 (viewDistanceQuality, antiAliasingQuality, shadowQuality,
                     postProcessQuality, textureQuality, effectsQuality, foliageQuality, foliageLodQuality,
                     shadowDistanceQuality, volumetricFog), mirrorQualityLevel 4 -> 3, bloomQuality 5 -> 4;

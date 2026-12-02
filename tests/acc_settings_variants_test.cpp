@@ -17,6 +17,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,7 @@
 #include "games/acc/api_focus_trace.h"
 #include "games/acc/focus_view.h"
 #include "games/acc/pass_classify.h"
+#include "games/acc/room_plan.h"
 #include "games/acc/settings_trace.h"
 
 using Microsoft::WRL::ComPtr;
@@ -60,6 +62,19 @@ const Variant kVariants[] = {
     {"tone-10bit", "the final (tone) target R10G10B10A2_UNORM"},
     {"tone-10bit-eyes8", "the final (tone) target R10G10B10A2_UNORM, the eyes submitted in 8-bit B8G8R8A8 images"},
     {"zero-gap", "no gap between the eyes (the right eye at x = W)"},
+    {"taa-no-gap", "AA at TAA: the final (tone) image two eyes wide with no gap, the right eye at x = W"},
+    // ACC without its DLSS, the room offered by the layer (phase 5): its eyes' Views and targets the offer (room factor x
+    // the periphery), the cut drawing the eyes at the periphery's size in the corner, the focus views drawn through MVR
+    // (Sim-QVFR's own instancing on WARP) into the room beside them
+    {"room-fxaa", "no DLSS, the layer's room: periphery 128x96, focus 78x60, each eye's final image its own target"},
+    {"room-taa", "no DLSS, the layer's room, AA at TAA: the final image two eyes wide with no gap"},
+    {"room-fxaa-150x80", "no DLSS, the layer's room: periphery 192x144 (150%), focus 62x48 (80%)"},
+    {"room-fxaa-250x40", "no DLSS, the layer's room: periphery 320x240 (250%), focus 31x24 (40%)"},
+    // FSR (ACC's own, DLSS off): its eyes drawn at FSR's render size, tone-mapped there, upscaled by a compute pass to
+    // the size offered (the left eye into a texture of its own, the right into a pair-wide one at x = the eye), then
+    // sharpened into the final image two eyes wide with no gap (accset2 capture 26888 passes 1231-1234, 1264-1267)
+    {"room-fsr-quality", "no DLSS, FSR at 67%: the layer's room, eyes rendered at 67% of the offer, upscaled and sharpened"},
+    {"room-fsr-performance", "no DLSS, FSR at 50%: the layer's room, eyes rendered at 50% of the offer, upscaled and sharpened"},
 };
 // The variants the fixes take: with them on every step claimed, with them off these steps missed.
 struct Fixed {
@@ -70,6 +85,8 @@ const Fixed kFixed[] = {
     {"scene-r11g11b10", {"sunlight"}},
     {"tone-10bit", {"tone L", "tone R", "record", "atlas"}},
     {"tone-10bit-eyes8", {"tone L", "tone R", "record", "atlas"}},
+    {"taa-no-gap", {"tone L", "tone R", "record", "atlas"}},
+    {"room-taa", {"tone L", "tone R", "record", "atlas"}},
 };
 const Fixed* fixed_of(const char* name) {
     for (const Fixed& f : kFixed)
@@ -95,12 +112,13 @@ static const float3 kPoints[9] = {
     float3(-400, -400, 10), float3(0, 400, 10), float3(400, -400, 10),
     float3(-1, -1, 3), float3(-1, 1, 3), float3(1, 1, 3),
     float3(-1, -1, 3), float3(1, 1, 3), float3(1, -1, 3) };
-struct VOut { float4 pos : SV_Position; float2 clip : SV_ClipDistance0; nointerpolation float3 colour : COLOUR; };
+struct VOut { float4 pos : SV_Position; float2 clip : SV_ClipDistance0; nointerpolation float3 colour : COLOUR; float2 ndc : NDC; };
 VOut vs(uint vertex : SV_VertexID, uint instance : SV_InstanceID) {
     VOut o;
     uint eye = instance % 2;
     float4 c = mul(float4(kPoints[vertex], 1), eye == 0 ? TranslatedWorldToClip : InstancedTranslatedWorldToClip);
     o.clip = float2(c.x + c.w, -c.x + c.w);
+    o.ndc = c.xy / c.w;  // (the eye's own screen: a picture across it, the same however it is drawn)
     float s = WidthShare.y;
     c.x = c.x * s / 2 + (eye == 0 ? -1 : 1) * (1 - s / 2) * c.w;
     o.pos = c;
@@ -111,7 +129,7 @@ float4 ps_one(float4 pos : SV_Position) : SV_Target { return 1; }
 struct GBuffer { float4 a : SV_Target0; float4 b : SV_Target1; float4 c : SV_Target2; };
 GBuffer ps_base(VOut i) {
     GBuffer g;
-    g.a = float4(i.colour * 0.2, 1);
+    g.a = float4(i.colour * 0.2 + float3(saturate(i.ndc.x * 0.5 + 0.5), saturate(i.ndc.y * 0.5 + 0.5), 0) * 0.3, 1);
     g.b = float4(i.colour.bgr, 0.5);
     g.c = float4(0.5, 0.5, 0.5, 1);
     return g;
@@ -128,7 +146,7 @@ Texture2D<float> SceneDepth : register(t2);
 Texture2D<float4> ShadowMask : register(t8);
 float4 ps_sun(float4 pos : SV_Position) : SV_Target {
     float d = SceneDepth.Load(int3(pos.xy, 0));
-    return float4(ShadowMask.Load(int3(pos.xy, 0)).rgb * 0.1 + d * 0.01, 1);
+    return float4(ShadowMask.Load(int3(pos.xy, 0)).rgb * 0.1 + d * float3(3, 1.5, 0.5), 1);  // (the depth's picture)
 }
 Texture2D<float> Hzb : register(t2);
 float4 ps_ao(float4 pos : SV_Position) : SV_Target { return Hzb.Load(int3(0, 0, 0)) * 0.5 + 0.25; }
@@ -166,6 +184,18 @@ float4 ps_tone(PostOut i) : SV_Target {
     c = Lut.SampleLevel(PostSampler, saturate(c / (1 + c)), 0).rgb * 0.5 + c / (1 + c) * 0.5;
     return float4(c, 1);
 }
+// FSR's upscale (EASU's place): the eye's rectangle of the input onto the output's, bilinear
+cbuffer Easu : register(b0) { float4 EasuIn; float4 EasuInvTex; float4 EasuOut; };
+Texture2D<float4> EasuInput : register(t0);
+RWTexture2D<float4> EasuOutput : register(u0);
+[numthreads(8, 8, 1)] void cs_easu(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= (uint)EasuOut.z || id.y >= (uint)EasuOut.w)
+        return;
+    const float2 uv = (EasuIn.xy + (id.xy + 0.5) * EasuIn.zw / EasuOut.zw) * EasuInvTex.xy;
+    EasuOutput[uint2(EasuOut.x + id.x, EasuOut.y + id.y)] = EasuInput.SampleLevel(PostSampler, uv, 0);
+}
+// FSR's sharpen (RCAS's place): the upscaled eye into the final image, by UE's DrawRectangle
+float4 ps_rcas(PostOut i) : SV_Target { return float4(PostColour.SampleLevel(PostSampler, i.uv, 0).rgb, 1); }
 )";
 
 void fill_view(float* f, int floats, double ox, float rectX, float w, float h, float bw, float bh, float share) {
@@ -230,6 +260,31 @@ int run_variant(const std::string& name, bool fixesOff) {
     const bool r11 = name == "scene-r11g11b10", noMask = name == "no-shadow-mask", noVelocity = name == "no-velocity",
                noTrace = name == "no-reflections", noAo = name == "no-ao", eyes8 = name == "tone-10bit-eyes8",
                tone10 = name == "tone-10bit" || eyes8, zeroGap = name == "zero-gap";
+    const double fsrRatio = name.rfind("room-fsr-quality", 0) == 0 ? 0.67 : name.rfind("room-fsr-performance", 0) == 0 ? 0.5 : 0.0;
+    // AA at TAA: the final image two eyes wide with no gap; the layer's room without ACC's DLSS (room-*), and its
+    // periphery x focus combination
+    const bool noGapFinal = name == "taa-no-gap" || name == "room-taa",
+               room = name.rfind("room-", 0) == 0 && name.find("-noroom") == std::string::npos;
+    float peripheryW = 128, peripheryH = 96, focusW = 78, focusH = 60;
+    if (name.find("-150x80") != std::string::npos) {
+        peripheryW = 192, peripheryH = 144, focusW = 62, focusH = 48;
+    } else if (name.find("-250x40") != std::string::npos) {
+        peripheryW = 320, peripheryH = 240, focusW = 31, focusH = 24;
+    }
+    // the room factor as the adapter offers it (adapter.cpp room_factor): the focus pair beside the eyes, its height
+    // (and at least what the room needs in pixels: the rig's small eyes make room_x's 16-pixel steps count, which at ACC's
+    // sizes the formula's margins cover; the adapter logs the pixel check at views_offered)
+    double roomFactor =
+        room ? std::ceil(std::max(1.0 + 1.05 * focusW / peripheryW + 0.01, 1.05 * focusH / peripheryH) * 100) / 100 : 1.0;
+    // (FSR: the room is in its render-size targets, the eyes cut to the periphery at that size: the offer divided by its
+    // ratio, as the adapter offers it when ACC launches with FSR on)
+    const double renderShare = fsrRatio > 0 ? fsrRatio : 1.0;
+    if (fsrRatio > 0)
+        roomFactor = std::ceil(std::max(1.0 + 1.05 * focusW / (peripheryW * renderShare) + 0.01, 1.05 * focusH / (peripheryH * renderShare)) * 100) / 100;
+    if (room)
+        while (acc::room_x(static_cast<int>(std::round(peripheryW * renderShare)), 2 + 16) + 2 * static_cast<int>(focusW) + 2 >
+               2 * static_cast<int>(std::round(peripheryW * renderShare * roomFactor)) + 4)  // (plan_focus_size's margin 16; the rig's targets 2W + 4)
+            roomFactor += 0.01;
     const int mirror = name == "mirror-1024" ? 1024 : name == "mirror-4096" ? 4096 : 0;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     ComPtr<ID3D11Device> device;
@@ -272,6 +327,14 @@ int run_variant(const std::string& name, bool fixesOff) {
     config.gaze = true;
     config.traceHybrid = false;
     config.gpuTimingEvery = 0;
+    if (room) {  // MVR as the package runs it (api_focus_config: acc_mvr=1), Sim-QVFR's instancing (no NVAPI on WARP)
+        {
+            std::ofstream ini(dir / L"mvr.ini", std::ios::binary | std::ios::trunc);
+            ini << "[experiment]\r\nacc_settings_trace=1\r\nacc_mvr=1\r\nacc_mvr_software=1\r\n";
+        }
+        (void)acc::api_focus_config((dir / L"mvr.ini").c_str());
+        config.shaders = true;  // (the vertex shaders' code kept at creation: their twins)
+    }
     config.sceneColourAnyFormat = !fixesOff;
     config.toneAnyFinalFormat = !fixesOff;
     config.toneNoGapTarget = !fixesOff;
@@ -289,9 +352,17 @@ int run_variant(const std::string& name, bool fixesOff) {
         return 3;
     }
     std::printf("RESTART trace on %d, key kept %d\n", acc::focus_trace::on ? 1 : 0, keptAfterStop ? 1 : 0);
-    acc::api_focus_set_layout(78, 60, 0.4, 0.45);
+    if (room) {  // the room the layer offered (adapter.cpp views_offered -> set_room)
+        acc::api_focus_set_room(roomFactor);
+        acc::api_focus_set_room_no_dlss(true);
+    }
+    acc::api_focus_set_layout(static_cast<int>(focusW), static_cast<int>(focusH), 0.4, 0.45);
 
-    const float w = 128, h = 96, gap = zeroGap ? 0.0f : 2.0f;
+    // the eyes as ACC draws them: the size offered (the periphery x the room factor)
+    // (FSR: the offered size O, ACC's eyes drawn at its render size, FSR's ratio of it)
+    const float offerW = std::round(peripheryW * static_cast<float>(roomFactor)), offerH = std::round(peripheryH * static_cast<float>(roomFactor));
+    const float w = fsrRatio > 0 ? std::round(offerW * static_cast<float>(fsrRatio)) : offerW,
+                h = fsrRatio > 0 ? std::round(offerH * static_cast<float>(fsrRatio)) : offerH, gap = zeroGap ? 0.0f : 2.0f;
     const float bw = 2 * w + (zeroGap ? 0 : 4), bh = h + 3, share = static_cast<float>(2 * w / (2 * w + gap));
     const auto ps_of = [&](const char* entry, ComPtr<ID3D11PixelShader>& out) {
         const ComPtr<ID3DBlob> c = compile(kShaders, entry, "ps_5_0");
@@ -299,7 +370,8 @@ int run_variant(const std::string& name, bool fixesOff) {
     };
     ComPtr<ID3D11VertexShader> vs, rectVs, postVs;
     ComPtr<ID3D11PixelShader> psOne, psBase, psVelocity, psMask, psSun, psAo, psTrace, psTone;
-    ComPtr<ID3D11ComputeShader> hzbCs;
+    ComPtr<ID3D11ComputeShader> hzbCs, easuCs;
+    ComPtr<ID3D11PixelShader> psRcas;
     {
         const ComPtr<ID3DBlob> a = compile(kShaders, "vs", "vs_5_0"), b = compile(kShaders, "vs_rect", "vs_5_0"),
                                c = compile(kShaders, "vs_post_rect", "vs_5_0"), d = compile(kShaders, "cs_hzb", "cs_5_0");
@@ -309,6 +381,10 @@ int run_variant(const std::string& name, bool fixesOff) {
         device->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &rectVs);
         device->CreateVertexShader(c->GetBufferPointer(), c->GetBufferSize(), nullptr, &postVs);
         device->CreateComputeShader(d->GetBufferPointer(), d->GetBufferSize(), nullptr, &hzbCs);
+        if (const ComPtr<ID3DBlob> ez = compile(kShaders, "cs_easu", "cs_5_0"))
+            device->CreateComputeShader(ez->GetBufferPointer(), ez->GetBufferSize(), nullptr, &easuCs);
+        if (!ps_of("ps_rcas", psRcas))
+            return 3;
         if (!ps_of("ps_one", psOne) || !ps_of("ps_base", psBase) || !ps_of("ps_velocity", psVelocity) || !ps_of("ps_mask", psMask) ||
             !ps_of("ps_sun", psSun) || !ps_of("ps_ao", psAo) || !ps_of("ps_trace", psTrace) || !ps_of("ps_tone", psTone))
             return 3;
@@ -364,9 +440,40 @@ int run_variant(const std::string& name, bool fixesOff) {
     target(DXGI_FORMAT_R8_UNORM, BW, BH, aoTex, aoRtv, nullptr);
     target(DXGI_FORMAT_R16G16B16A16_FLOAT, BW, BH, traceTex, traceRtv, nullptr);
     target(DXGI_FORMAT_R16G16B16A16_FLOAT, BW, BH + 50, tallTex, tallRtv, &tallSrv);  // ACC's last output: taller
-    target(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 128, outTex, outRtv, nullptr);              // the first output-size pass
+    target(DXGI_FORMAT_R8G8B8A8_UNORM, 64, std::max(128u, BH + 30), outTex, outRtv, nullptr);  // the first output-size pass
     for (int e = 0; e < 2; ++e)
         target(tone10 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM, BW, BH, toneTex[e], toneRtv[e], nullptr);
+    // FSR: the upscaled left eye (a texture of its own), the right (pair-wide, at x = the eye), the final image
+    const UINT OW = static_cast<UINT>(offerW), OH = static_cast<UINT>(offerH);
+    ComPtr<ID3D11Texture2D> upTex[2], finalTex;
+    ComPtr<ID3D11UnorderedAccessView> upUav[2];
+    ComPtr<ID3D11ShaderResourceView> upSrv[2], toneSrv[2];
+    ComPtr<ID3D11RenderTargetView> finalRtv;
+    ComPtr<ID3D11Buffer> easuParams;
+    if (fsrRatio > 0) {
+        for (int e = 0; e < 2; ++e) {
+            const D3D11_TEXTURE2D_DESC ud = {e == 0 ? OW : 2 * OW, OH, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
+                                             D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, 0, 0};
+            device->CreateTexture2D(&ud, nullptr, &upTex[e]);
+            device->CreateUnorderedAccessView(upTex[e].Get(), nullptr, &upUav[e]);
+            device->CreateShaderResourceView(upTex[e].Get(), nullptr, &upSrv[e]);
+            device->CreateShaderResourceView(toneTex[e].Get(), nullptr, &toneSrv[e]);
+        }
+        ComPtr<ID3D11ShaderResourceView> unused;
+        target(DXGI_FORMAT_B8G8R8A8_UNORM, 2 * OW, OH, finalTex, finalRtv, nullptr);
+        D3D11_BUFFER_DESC eb = {256, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
+        device->CreateBuffer(&eb, nullptr, &easuParams);
+    }
+    // AA at TAA: one final target for both eyes, two eyes wide with no gap (6186x2484 for 3093-wide eyes in 6192x2484)
+    if (noGapFinal) {
+        toneTex[1].Reset();
+        toneRtv[1].Reset();
+        toneTex[0].Reset();
+        toneRtv[0].Reset();
+        target(DXGI_FORMAT_B8G8R8A8_UNORM, static_cast<UINT>(2 * w), static_cast<UINT>(h), toneTex[0], toneRtv[0], nullptr);
+        toneTex[1] = toneTex[0];
+        toneRtv[1] = toneRtv[0];
+    }
     // tone-10bit-eyes8: the images submitted to xrEndFrame 8-bit (the game's swapchain), the final target 10-bit
     ComPtr<ID3D11Texture2D> eyeImage8[2];
     ComPtr<ID3D11RenderTargetView> eyeImage8Rtv[2];
@@ -602,7 +709,7 @@ int run_variant(const std::string& name, bool fixesOff) {
         context->OMSetDepthStencilState(depthOff.Get(), 0);
         ID3D11RenderTargetView* out = outRtv.Get();
         context->OMSetRenderTargets(1, &out, nullptr);
-        const D3D11_VIEWPORT ovp = {0, 0, 64, 128, 0, 1};
+        const D3D11_VIEWPORT ovp = {0, 0, 64, static_cast<float>(std::max(128u, BH + 30)), 0, 1};
         context->RSSetViewports(1, &ovp);
         context->Draw(3, 0);
         // each eye's tone mapping at its size (ACC without DLSS): one target per eye, a 3D LUT
@@ -617,8 +724,9 @@ int run_variant(const std::string& name, bool fixesOff) {
             context->PSSetConstantBuffers(0, 2, postCbs);
             ID3D11RenderTargetView* t = toneRtv[e].Get();
             context->OMSetRenderTargets(1, &t, nullptr);
-            const D3D11_VIEWPORT tvp = {x, 0, w, h, 0, 1};
-            const D3D11_RECT tsc = {static_cast<LONG>(x), 0, static_cast<LONG>(x + w), static_cast<LONG>(h)};
+            const float tx = noGapFinal && e == 1 ? w : x;  // (the no-gap final image: the right eye at x = W)
+            const D3D11_VIEWPORT tvp = {tx, 0, w, h, 0, 1};
+            const D3D11_RECT tsc = {static_cast<LONG>(tx), 0, static_cast<LONG>(tx + w), static_cast<LONG>(h)};
             context->RSSetViewports(1, &tvp);
             context->RSSetScissorRects(1, &tsc);
             ID3D11ShaderResourceView* in[3] = {gbSrv[0].Get(), gbSrv[0].Get(), lutSrv.Get()};
@@ -629,11 +737,55 @@ int run_variant(const std::string& name, bool fixesOff) {
             ID3D11ShaderResourceView* none[3] = {};
             context->PSSetShaderResources(0, 3, none);
         }
+        if (fsrRatio > 0) {
+            context->OMSetRenderTargets(0, nullptr, nullptr);  // (the right eye's tone target as an input now)
+            for (int e = 0; e < 2; ++e) {  // EASU: the eye's rectangle at render size onto the offered size
+                const float x = e == 0 ? 0.0f : w + gap;
+                const float ep[12] = {x, 0, w, h, 1 / bw, 1 / bh, 0, 0, e == 0 ? 0.0f : offerW, 0, offerW, offerH};
+                write(easuParams.Get(), ep, sizeof(ep));
+                ID3D11Buffer* easuCbs[2] = {easuParams.Get(), e == 0 ? view.Get() : instanced.Get()};  // (ACC binds the View)
+                context->CSSetConstantBuffers(0, 2, easuCbs);
+                ID3D11ShaderResourceView* in = toneSrv[e].Get();
+                context->CSSetShaderResources(0, 1, &in);
+                context->CSSetSamplers(0, 1, sampler.GetAddressOf());
+                ID3D11UnorderedAccessView* ou = upUav[e].Get();
+                context->CSSetUnorderedAccessViews(0, 1, &ou, nullptr);
+                context->CSSetShader(easuCs.Get(), nullptr, 0);
+                context->Dispatch((OW + 7) / 8, (OH + 7) / 8, 1);
+                ID3D11UnorderedAccessView* noU = nullptr;
+                ID3D11ShaderResourceView* noS = nullptr;
+                context->CSSetUnorderedAccessViews(0, 1, &noU, nullptr);
+                context->CSSetShaderResources(0, 1, &noS);
+            }
+            for (int e = 0; e < 2; ++e) {  // RCAS: into the final image, the right eye at x = O
+                const float cw = e == 0 ? offerW : 2 * offerW;
+                const float r[12] = {offerW, offerH, 0, 0, offerW, offerH, e == 0 ? 0.0f : offerW, 0, 1 / offerW, 1 / offerH, 1 / cw, 1 / offerH};
+                write(postRect.Get(), r, sizeof(r));
+                ID3D11Buffer* postCbs[2] = {toneParams.Get(), postRect.Get()};
+                context->VSSetConstantBuffers(0, 2, postCbs);
+                context->PSSetConstantBuffers(0, 2, postCbs);
+                ID3D11RenderTargetView* t = finalRtv.Get();
+                context->OMSetRenderTargets(1, &t, nullptr);
+                const D3D11_VIEWPORT fvp = {e == 0 ? 0.0f : offerW, 0, offerW, offerH, 0, 1};
+                const D3D11_RECT fsc = {static_cast<LONG>(fvp.TopLeftX), 0, static_cast<LONG>(fvp.TopLeftX + offerW), static_cast<LONG>(offerH)};
+                context->RSSetViewports(1, &fvp);
+                context->RSSetScissorRects(1, &fsc);
+                ID3D11ShaderResourceView* in = upSrv[e].Get();
+                context->PSSetShaderResources(0, 1, &in);
+                context->VSSetShader(postVs.Get(), nullptr, 0);
+                context->PSSetShader(psRcas.Get(), nullptr, 0);
+                context->Draw(3, 0);
+                ID3D11ShaderResourceView* none = nullptr;
+                context->PSSetShaderResources(0, 1, &none);
+            }
+        }
         // xrEndFrame
-        ID3D11Texture2D* const eyeImages[2] = {eyes8 ? eyeImage8[0].Get() : toneTex[0].Get(),
-                                               eyes8 ? eyeImage8[1].Get() : toneTex[1].Get()};
-        const XrRect2Di rects[2] = {{{0, 0}, {static_cast<int32_t>(w), static_cast<int32_t>(h)}},
-                                    {{static_cast<int32_t>(w + gap), 0}, {static_cast<int32_t>(w), static_cast<int32_t>(h)}}};
+        ID3D11Texture2D* const eyeImages[2] = {fsrRatio > 0 ? finalTex.Get() : eyes8 ? eyeImage8[0].Get() : toneTex[0].Get(),
+                                               fsrRatio > 0 ? finalTex.Get() : eyes8 ? eyeImage8[1].Get() : toneTex[1].Get()};
+        const float ew = fsrRatio > 0 ? offerW : w, eh = fsrRatio > 0 ? offerH : h;  // (FSR: the eyes submitted at the offered size)
+        const XrRect2Di rects[2] = {{{0, 0}, {static_cast<int32_t>(ew), static_cast<int32_t>(eh)}},
+                                    {{static_cast<int32_t>(fsrRatio > 0 || noGapFinal ? ew : w + gap), 0},
+                                     {static_cast<int32_t>(ew), static_cast<int32_t>(eh)}}};
         float uv[4][4] = {};
         if (ID3D11Texture2D* a = acc::api_focus_atlas(eyeImages, rects, uv)) {
             lastAtlas = a;
@@ -643,6 +795,81 @@ int run_variant(const std::string& name, bool fixesOff) {
     }
     // The atlas's left focus cell, read back at its centre (tone-10bit-eyes8: drawn in from the 10-bit image, its
     // alpha 1 and some colour; a copy refused or a draw that wrote nothing leaves it 0)
+    if (fsrRatio > 0) {  // FSR's stages, read back: each upscaled eye and the final image's halves
+        const auto mean_of = [&](ID3D11Texture2D* t, UINT x0, UINT x1, UINT y1) {
+            D3D11_TEXTURE2D_DESC d{};
+            t->GetDesc(&d);
+            d.Usage = D3D11_USAGE_STAGING;
+            d.BindFlags = 0;
+            d.MiscFlags = 0;
+            d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            ComPtr<ID3D11Texture2D> st;
+            double sum = 0, n = 0;
+            if (SUCCEEDED(device->CreateTexture2D(&d, nullptr, &st))) {
+                context->CopyResource(st.Get(), t);
+                D3D11_MAPPED_SUBRESOURCE mm{};
+                if (SUCCEEDED(context->Map(st.Get(), 0, D3D11_MAP_READ, 0, &mm))) {
+                    for (UINT y = 0; y < y1 && y < d.Height; ++y)
+                        for (UINT x = x0; x < x1 && x < d.Width; ++x) {
+                            const uint8_t* px = static_cast<const uint8_t*>(mm.pData) + y * mm.RowPitch + x * 4;
+                            sum += px[0] + px[1] + px[2];
+                            ++n;
+                        }
+                    context->Unmap(st.Get(), 0);
+                }
+            }
+            return n ? sum / n : -1.0;
+        };
+        std::printf("FSRSTAGES tone eye0 %.1f eye1 %.1f; upscaled eye0 %.1f eye1 %.1f; final eye0 %.1f eye1 %.1f\n",
+                    mean_of(toneTex[0].Get(), 0, static_cast<UINT>(w), static_cast<UINT>(h)),
+                    mean_of(toneTex[1].Get(), static_cast<UINT>(w + gap), static_cast<UINT>(2 * w + gap), static_cast<UINT>(h)),
+                    mean_of(upTex[0].Get(), 0, OW, OH), mean_of(upTex[1].Get(), OW, 2 * OW, OH),
+                    mean_of(finalTex.Get(), 0, OW, OH), mean_of(finalTex.Get(), OW, 2 * OW, OH));
+    }
+    if (lastAtlas && name.rfind("room-", 0) == 0) {
+        D3D11_TEXTURE2D_DESC ad{};
+        lastAtlas->GetDesc(&ad);
+        ad.Usage = D3D11_USAGE_STAGING;
+        ad.BindFlags = 0;
+        ad.MiscFlags = 0;
+        ad.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        const DXGI_FORMAT fmt = ad.Format;
+        ad.Format = fmt == DXGI_FORMAT_B8G8R8A8_TYPELESS ? DXGI_FORMAT_B8G8R8A8_UNORM : fmt == DXGI_FORMAT_R8G8B8A8_TYPELESS ? DXGI_FORMAT_R8G8B8A8_UNORM : fmt;
+        ComPtr<ID3D11Texture2D> staging;
+        if (SUCCEEDED(device->CreateTexture2D(&ad, nullptr, &staging))) {
+            context->CopyResource(staging.Get(), lastAtlas);
+            D3D11_MAPPED_SUBRESOURCE map{};
+            if (SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) {
+                double mean[4] = {};
+                for (int v = 0; v < 4; ++v) {
+                    const UINT x0 = static_cast<UINT>(lastUv[v][0] * ad.Width), y0 = static_cast<UINT>(lastUv[v][1] * ad.Height);
+                    const UINT x1 = static_cast<UINT>((lastUv[v][0] + lastUv[v][2]) * ad.Width), y1 = static_cast<UINT>((lastUv[v][1] + lastUv[v][3]) * ad.Height);
+                    double sum = 0, n = 0;
+                    for (UINT y = y0; y < y1 && y < ad.Height; ++y)
+                        for (UINT x = x0; x < x1 && x < ad.Width; ++x) {
+                            const uint8_t* px = static_cast<const uint8_t*>(map.pData) + y * map.RowPitch + x * 4;
+                            sum += px[0] + px[1] + px[2];
+                            ++n;
+                        }
+                    mean[v] = n ? sum / n : -1;
+                }
+                std::printf("ATLASVIEWS left eye %.1f, right eye %.1f, left focus %.1f, right focus %.1f\n", mean[0], mean[1], mean[2], mean[3]);
+                // each eye's cell on a 16 x 12 grid of its centres (the same picture whatever its size)
+                for (int v = 0; v < 2; ++v) {
+                    std::printf("ATLASGRID%d", v);
+                    for (int gy = 0; gy < 12; ++gy)
+                        for (int gx = 0; gx < 16; ++gx) {
+                            const UINT x = static_cast<UINT>((lastUv[v][0] + lastUv[v][2] * (gx + 0.5) / 16) * ad.Width);
+                            const UINT y = static_cast<UINT>((lastUv[v][1] + lastUv[v][3] * (gy + 0.5) / 12) * ad.Height);
+                            const uint8_t* px = static_cast<const uint8_t*>(map.pData) + y * map.RowPitch + x * 4;
+                            std::printf(" %d", px[0] + px[1] + px[2]);
+                        }
+                    std::printf("\n");
+                }
+                context->Unmap(staging.Get(), 0);
+            }
+        }
+    }
     if (lastAtlas && eyes8) {
         D3D11_TEXTURE2D_DESC ad{};
         lastAtlas->GetDesc(&ad);
@@ -672,6 +899,15 @@ int run_variant(const std::string& name, bool fixesOff) {
     acc::focus_trace::on = false;
 
     std::printf("VARIANT %s fixes %s\n", name.c_str(), fixesOff ? "off" : "on");
+    {
+        const acc::ApiFocusTotals t = acc::api_focus_totals();
+        std::printf("MVR way %d, %llu draws with their focus views, %llu without a twin; room %.2f (eyes %gx%g, periphery "
+                    "%gx%g, focus %gx%g); ledger room=%s cut=%s focus=%s mvr=%s; eye-layout colour textures made %llu, twins "
+                    "%llu, an eye's second tone pass %llu\n",
+                    acc::api_focus_multi_view_way(), t.mvrFocusDraws, t.mvrNoTwinDraws, roomFactor, w, h, peripheryW, peripheryH,
+                    focusW, focusH, field(ledger, "room").c_str(), field(ledger, "cut").c_str(), field(ledger, "focus").c_str(),
+                    field(ledger, "mvr").c_str(), t.virtualColourMade, t.twinTextures, t.toneSecondClaims);
+    }
     std::string claimed, missed;
     for (const auto& [step, ok] : ledger_steps(ledger))
         (ok ? claimed : missed) += (ok ? (claimed.empty() ? "" : ", ") : (missed.empty() ? "" : ", ")) + step;
@@ -817,7 +1053,7 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                         missed.empty() ? "(no report)" : missed[0].c_str(),
                         c < 0 ? "no record" : (std::to_string(a) + " of " + std::to_string(c)).c_str());
             details += "\n---- " + tag + ": " + v.what + " (exit " + std::to_string(r.exit) + ")\n";
-            for (const char* p : {"LEDGER", "RESTART ", "RECORD ", "REPLAY ", "REPLAYROLE ", "ATLASPIX ", "LOG ", "NEARMISS ", "SETUP ", "FAIL "})
+            for (const char* p : {"LEDGER", "MVR ", "ATLASVIEWS ", "RESTART ", "RECORD ", "REPLAY ", "REPLAYROLE ", "ATLASPIX ", "LOG ", "NEARMISS ", "SETUP ", "FAIL "})
                 for (const std::string& l : lines_with(r.out, p))
                     details += std::string(p) + l + "\n";
             const bool ran = r.exit == 0 && !claimed.empty();
@@ -842,6 +1078,47 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                           tag + ": still misses " + step + " (the fix is what takes it)");
             } else if (ran && !missed.empty() && missed[0] != "none") {
                 std::printf("     expected suspect (reported, not failed): %s misses %s\n", v.name, missed[0].c_str());
+            }
+            if (std::strncmp(v.name, "room-", 5) == 0 && !off) {
+                const std::vector<std::string> mvr = lines_with(r.out, "MVR ");
+                unsigned long long draws = 0, noTwin = 0, colour = 0;
+                int way = -1;
+                const size_t at = mvr.empty() ? std::string::npos : mvr[0].find("colour textures made ");
+                if (!mvr.empty())
+                    sscanf_s(mvr[0].c_str(), "way %d, %llu draws with their focus views, %llu without a twin", &way, &draws, &noTwin);
+                if (at != std::string::npos)
+                    sscanf_s(mvr[0].c_str() + at, "colour textures made %llu", &colour);
+                check(ran && draws > 0 && way == 2, tag + ": the focus views drawn through MVR (" +
+                                                       (mvr.empty() ? std::string("no report") : mvr[0]) + ")");
+                check(ran && !missed.empty() && missed[0] == "none", tag + ": every chain step claimed with the room");
+                check(ran && colour <= 2, tag + ": no texture made again frame after frame (" + std::to_string(colour) + " eye-layout colour textures)");
+                const std::vector<std::string> views = lines_with(r.out, "ATLASVIEWS ");
+                double le = 0, re = 0, lf = 0, rf = 0;
+                const bool read = !views.empty() && sscanf_s(views[0].c_str(), "left eye %lf, right eye %lf, left focus %lf, right focus %lf", &le, &re, &lf, &rf) == 4;
+                check(read && le > 20 && re > 20 && lf > 20 && rf > 20,
+                      tag + ": the atlas's four views hold an image (" + (views.empty() ? std::string("not read") : views[0]) + ")");
+                // the eyes the same picture as without the room (the cut and FSR's upscale keep the eye whole): a 16 x 12
+                // grid of each eye cell, against the variant run without the room
+                const ChildRun ref = run_child((std::string(v.name) + "-noroom").c_str(), false);
+                for (int eye = 0; eye < 2; ++eye) {
+                    const std::string key = "ATLASGRID" + std::to_string(eye);
+                    const std::vector<std::string> ga = lines_with(r.out, key.c_str()), gb = lines_with(ref.out, key.c_str());
+                    double diff = 0;
+                    int n = 0, worst = 0;
+                    if (!ga.empty() && !gb.empty()) {
+                        std::istringstream sa(ga[0]), sb(gb[0]);
+                        int va = 0, vb = 0;
+                        while (sa >> va && sb >> vb) {
+                            diff += std::abs(va - vb);
+                            worst = std::max(worst, std::abs(va - vb));
+                            ++n;
+                        }
+                    }
+                    char t[200];
+                    std::snprintf(t, sizeof(t), ": eye %d the same picture as without the room (%d points, mean difference %.1f, "
+                                  "largest %d of 765)", eye, n, n ? diff / n : -1.0, worst);
+                    check(n == 192 && diff / n < 12, tag + t);
+                }
             }
             if (std::strcmp(v.name, "tone-10bit-eyes8") == 0 && !off) {
                 const std::vector<std::string> pix = lines_with(r.out, "ATLASPIX ");

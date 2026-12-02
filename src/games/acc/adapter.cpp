@@ -26,7 +26,8 @@ using simqvfr::Views4Layout;
 
 // ACC's own video setting, read only (Documents\Assetto Corsa Competizione\Config\menuSettings.json, "dLSSEnable"):
 // whether its DLSS will run this launch. -1: unknown.
-int acc_dlss_setting() {
+// A scalar of menuSettings.json (its first occurrence: graphicOptions'), as text; "" when not read.
+std::string acc_menu_value(const char* key) {
     PWSTR docs = nullptr;
     std::wstring path;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &docs)) && docs)
@@ -34,27 +35,40 @@ int acc_dlss_setting() {
     if (docs)
         CoTaskMemFree(docs);
     if (path.empty())
-        return -1;
+        return "";
     std::ifstream f(path, std::ios::binary);
     if (!f)
-        return -1;
+        return "";
     std::stringstream ss;
     ss << f.rdbuf();
     const std::string t = ss.str();
-    const size_t k = t.find("\"dLSSEnable\"");
+    const size_t k = t.find("\"" + std::string(key) + "\"");
     if (k == std::string::npos)
-        return -1;
+        return "";
     const size_t colon = t.find(':', k);
     if (colon == std::string::npos)
-        return -1;
+        return "";
     const size_t v = t.find_first_not_of(" \t\r\n", colon + 1);
     if (v == std::string::npos)
-        return -1;
-    if (t.compare(v, 4, "true") == 0)
-        return 1;
-    if (t.compare(v, 5, "false") == 0)
-        return 0;
-    return -1;
+        return "";
+    const size_t end = t.find_first_of(",}\r\n", v);
+    std::string out = t.substr(v, end == std::string::npos ? std::string::npos : end - v);
+    while (!out.empty() && (out.back() == ' ' || out.back() == '\t'))
+        out.pop_back();
+    return out;
+}
+int acc_dlss_setting() {
+    const std::string v = acc_menu_value("dLSSEnable");
+    return v == "true" ? 1 : v == "false" ? 0 : -1;
+}
+// ACC's FSR at launch (aMDFSREnable), and the share of the offered size it renders at by aMDFSRQuality (UE's FSR 1 modes:
+// 0 ultra quality 77%, 1 quality 67%, 2 balanced 59%, 3 performance 50%; accset2 saw 67% and 59%); unknown: the lowest.
+double acc_fsr_render_share(bool& on, int& quality) {
+    on = acc_menu_value("aMDFSREnable") == "true";
+    const std::string q = acc_menu_value("aMDFSRQuality");
+    quality = q.empty() ? -1 : std::atoi(q.c_str());
+    static const double kShare[4] = {0.77, 0.67, 0.59, 0.5};
+    return quality >= 0 && quality < 4 ? kShare[quality] : 0.5;
 }
 
 // R2's room factor for a layout: room beside the eye pair for the focus pair (both focus views and a few pixels of
@@ -63,7 +77,9 @@ int acc_dlss_setting() {
 // upscalers stop at 2x); without it the size the layer offers, at most four times the periphery (the targets' memory).
 // Past either the focus views are drawn smaller to fit and Sim-QVFR's DLSS on them brings them to their size
 // (api_focus.cpp, room_plan.h): every setting keeps the room and multi-view rendering.
-constexpr double kRoomMaxWithDlss = 2.0, kRoomMaxOffered = 4.0;
+// (Without ACC's DLSS, phase 5: up to eight times the periphery, so any periphery x focus setting keeps its room; the
+// layer clamps the offer to the runtime's largest image and the views_offered check logs whether the pair still fits.)
+constexpr double kRoomMaxWithDlss = 2.0, kRoomMaxOffered = 8.0;
 double room_factor(const Views4Layout& l, int setting, double maxFactor) {
     if (!(l.outer_width() > 0) || !(l.outer_height() > 0))
         return 0;
@@ -111,12 +127,16 @@ public:
             // Without ACC's DLSS the room comes from the layer: ACC offered more than the periphery's size
             // (qvfr_offer_scale), its eyes cut to the periphery's size in their corner to its final image.
             const int dlssSetting = acc_dlss_setting();
-            // [experiment] acc_room_no_dlss (default 0): the room offered by the layer without ACC's DLSS. Off by default
-            // since 2026-12-02 (accset2): the room was never set (qvfr_start runs before the offer is known), so ACC drew
-            // its eyes whole at the offered 298% (6192x2484 targets, GPU 95%) with MVR idle. Off: offered nothing extra,
-            // MVR not available without ACC's DLSS (the headset told at the session's start). On: the room set once the
-            // offer is known (views_offered).
-            const bool roomNoDlssKey = GetPrivateProfileIntW(L"experiment", L"acc_room_no_dlss", 0, ini) != 0;
+            int fsrQuality = -1;
+            fsrShare_ = acc_fsr_render_share(fsrOn_, fsrQuality);
+            if (fsrOn_)
+                simqvfr::logf("acc: ACC's FSR on at launch (aMDFSRQuality %d): the room planned for its render at %.0f%% of the offer",
+                              fsrQuality, fsrShare_ * 100);
+            // [experiment] acc_room_no_dlss (default 1): the room offered by the layer without ACC's DLSS, MVR in it.
+            // 2026-12-02 (accset2): the room was never set (qvfr_start ran set_room before the offer was known), so ACC
+            // drew its eyes whole at the offered 298% (6192x2484 targets, GPU 95%) with MVR idle; it is set now once the
+            // offer is known (views_offered). 0: offered nothing extra, MVR not available without ACC's DLSS.
+            const bool roomNoDlssKey = GetPrivateProfileIntW(L"experiment", L"acc_room_no_dlss", 1, ini) != 0;
             noDlssRoom_ = roomSetting_ != 0 && dlssSetting == 0 && roomNoDlssKey;
             dlssOffAtLaunch_ = dlssSetting == 0;
             simqvfr::logf("acc: ACC's DLSS %s in its settings%s", dlssSetting == 1 ? "on" : dlssSetting == 0 ? "off" : "unknown",
@@ -159,7 +179,19 @@ public:
     double qvfr_offer_scale(const Views4Layout& l) const override {
         if (!apiPath_ || !noDlssRoom_)
             return 1.0;
-        const double f = room_factor(l, roomSetting_, kRoomMaxOffered);
+        // With FSR on, ACC renders at its share of the offer: the room (in its render-size targets) planned at that share,
+        // the periphery's share of the native eye times it. A pixel margin (0.07 of the eyes' width) over the formula's,
+        // for room_x's 16-pixel steps and plan_focus_size's 16 at small peripheries (the rig: room-fxaa-150x80).
+        Views4Layout r = l;
+        double f = 0;
+        if (fsrOn_ && fsrShare_ > 0.1) {
+            const RoomFactor plan = plan_room_factor(l.outer_width() * fsrShare_, l.outer_height() * fsrShare_, l.focus,
+                                                     l.focusHeight, kRoomMaxOffered);
+            f = std::min(kRoomMaxOffered, plan.factor + 0.07);
+        } else {
+            f = roomSetting_ > 100 ? room_factor(r, roomSetting_, kRoomMaxOffered)
+                                   : std::min(kRoomMaxOffered, room_factor(r, roomSetting_, kRoomMaxOffered) + 0.07);
+        }
         offerScale_ = f > 1.0 ? f : 1.0;
         return offerScale_;
     }
@@ -172,6 +204,23 @@ public:
             set_room(layout_);
         }
         send_focus_size();
+        if (noDlssRoom_ && offerScale_ > 1.0 && layout_.outer_width() > 0 && box_[0] > 0) {
+            // The room checked in pixels (room_plan.h room_x, api_focus.cpp pair_width): the eyes cut to the periphery in
+            // the offered targets' corner, the focus pair beside them
+            const double nativeW = width / (layout_.outer_width() * offerScale_),
+                         nativeH = height / (layout_.outer_height() * offerScale_);
+            const double share = fsrOn_ ? fsrShare_ : 1.0;  // (FSR: its render-size targets hold the room)
+            const int eyeW = static_cast<int>(std::lround(width * share / offerScale_)),
+                      eyeH = static_cast<int>(std::lround(height * share / offerScale_));
+            const int fw = static_cast<int>(std::lround(layout_.focus * nativeW)), fh = static_cast<int>(std::lround(layout_.focusHeight * nativeH));
+            const int need = room_x(eyeW, 2 + 16) + 2 * fw + 2, have = 2 * static_cast<int>(std::lround(width * share)) + 2;
+            roomFits_ = need <= have && fh <= static_cast<int>(std::lround(height * share));
+            simqvfr::logf("acc: the room without ACC's DLSS %s: ACC offered %ux%u per eye (%.0f%% of the periphery)%s, its eyes "
+                          "cut to %dx%d, the focus pair %dx%d from x %d needs %d of %d wide, %d of %ld high",
+                          roomFits_ ? "fits" : "does NOT fit (the focus views made smaller within it)", width, height,
+                          offerScale_ * 100, fsrOn_ ? " rendered at FSR's share" : "", eyeW, eyeH, 2 * fw + 2, fh,
+                          room_x(eyeW, 2 + 16), need, have, fh, std::lround(height * share));
+        }
     }
 
     bool qvfr_start(const simqvfr::games::QvfrStart& s) override {
@@ -284,11 +333,18 @@ public:
         peripheryDlaaTry_ = !periphery_dlaa_install(peripheryDlaa_);
         if (peripheryDlaaTry_)
             simqvfr::log_line("acc periphery dlaa: NGX not loaded yet (ACC's DLSS off?); tried again while ACC runs");
-        // Launch check: ACC's DLSS off in its settings (the player's choice, kept): the headset says MVR isn't there
-        if (dlssOffAtLaunch_ && !noDlssRoom_) {
-            simqvfr::log_line("acc: launch check: ACC's DLSS is off in its settings (dLSSEnable=false): MVR is not available "
-                              "in this mode; the headset told (8 s)");
-            simqvfr::games::game_notice("ACC DLSS is off", "MVR is not available in this mode", 8000);
+        // Launch check: ACC's DLSS off in its settings (the player's choice, kept): the headset says how MVR runs
+        if (dlssOffAtLaunch_) {
+            const bool set = noDlssRoom_ && roomSetFor_ > 1.0;
+            const char* why = !noDlssRoom_ ? "acc_room_no_dlss=0" : !(offerScale_ > 1.0) ? "no room offered (the layout asks none)"
+                                                                   : "the offer never reached the game (no view sizes asked)";
+            simqvfr::logf("acc: launch check: ACC's DLSS is off in its settings (dLSSEnable=false): %s%s; the headset told (8 s)",
+                          set ? "MVR on in the room the layer offered" : "MVR not available: ", set ? "" : why);
+            if (set)
+                simqvfr::games::game_notice("ACC DLSS is off", fsrOn_ ? (roomFits_ ? "MVR on (no-DLSS room, FSR)" : "MVR on (no-DLSS room, FSR; focus made smaller to fit)")
+                                                            : roomFits_ ? "MVR on (no-DLSS room)" : "MVR on (no-DLSS room, focus made smaller to fit)", 8000);
+            else
+                simqvfr::games::game_notice("ACC DLSS is off", (std::string("MVR not available: ") + why).c_str(), 8000);
         }
         if (!api_focus_start(device, apiFocusConfig_))  // (its line says why): ACC's own eyes, no focus views
             simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::Rendering,
@@ -347,6 +403,9 @@ private:
     bool noDlssRoom_ = false;          // ACC's DLSS off in its settings at launch: the room offered by the layer
     bool dlssOffAtLaunch_ = false;     // ACC's DLSS off in its settings at launch (the launch check's notice)
     double roomSetFor_ = 0;            // the offer the room without ACC's DLSS was set for (views_offered)
+    bool roomFits_ = true;             // ... and whether the focus pair fits it in pixels
+    bool fsrOn_ = false;               // ACC's FSR on at launch (aMDFSREnable)
+    double fsrShare_ = 1.0;            // ... the share of the offer it renders at (aMDFSRQuality)
     mutable double offerScale_ = 1.0;  // qvfr_offer_scale's answer
     bool apiPath_ = false;      // QVFR with the API path (configure): the layer composes
     Views4Layout layout_;       // the focus views' share of the native eye (launch, then live)

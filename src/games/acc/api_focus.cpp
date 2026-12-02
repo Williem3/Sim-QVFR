@@ -12226,7 +12226,17 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
             context->RSGetViewports(&one, &gvp);
             D3D11_TEXTURE2D_DESC target{};
             const int e = one ? output_pass_eye(gvp, rtvs[0], target) : -1;
-            if (e >= 0 && !fs.toneDone[e] && eyes[e].valid) {
+            // acc_tone_single_claim: the eye's focus final image already made this frame by its eye-size tone pass (FSR:
+            // tone-mapped at the render size, then upscaled and sharpened; this output-size pass is the sharpen, drawn
+            // again it laid FSR's sharpen over the focus view's untone-mapped colour)
+            const bool madeAlready = e >= 0 && fixToneSingle.load(std::memory_order_relaxed) && toneMade[e] == fs.frame;
+            if (madeAlready && !fs.toneDone[e]) {
+                fs.toneDone[e] = true;
+                static unsigned afterLogged = 0;
+                if (afterLogged++ < 2)
+                    simqvfr::logf("acc api focus: eye %d: an output-size pass after the eye's own tone pass (FSR's sharpen) "
+                                  "left as the game draws it: the focus view's final image is the tone pass's", e);
+            } else if (e >= 0 && !fs.toneDone[e] && eyes[e].valid) {
                 fs.toneDone[e] = true;
                 focus_trace::role("tone");
                 toneRectangleNow = -1;
@@ -13434,7 +13444,7 @@ void ring_write_one(int k) {
                   static_cast<unsigned long long>(count), kRingNames[k], kRingScale, path.c_str());
 }
 
-unsigned atlasCornerLogged = 0;
+unsigned atlasCornerLogged = 0, atlasUpscaledLogged = 0;
 // The cut drew this frame's eyes in their corner (as cut_now's frame-wide conditions; not its per-draw phase)
 bool cut_now_for_atlas() {
     return config.composed && (cutScale < 0.999 || roomScale > 1.001) && cutW > 16 && cutH > 16 && cut_runs() &&
@@ -13462,7 +13472,15 @@ ID3D11Texture2D* api_focus_atlas(ID3D11Texture2D* const (&eyesIn)[2], const XrRe
     // Without ACC's DLSS but with the room (api_focus_set_room_no_dlss): its final image holds each eye at the
     // periphery's size in its corner (the cut ran to the end), eye 1 at cutW + the gap; the rest is the room.
     XrRect2Di eyeRect[2] = {rects[0], rects[1]};
-    if (roomNoDlss && cut_now_for_atlas()) {
+    // ... unless ACC upscaled its eyes after the cut (FSR: their final image at the offered size, upscaled from the cut's
+    // corner, 2026-12-02 phase 5 rig room-fsr-*): the eyes then as submitted, whole
+    const bool upscaledAfterCut = std::fabs(rects[0].extent.width - eyes[0].eyeSize[0]) > 1.5f && eyes[0].eyeSize[0] > 16;
+    if (roomNoDlss && upscaledAfterCut && atlasUpscaledLogged++ == 0)
+        simqvfr::logf("acc api focus: the eyes taken whole from their final image (%dx%d at %d and %dx%d at %d): ACC upscaled "
+                      "them after the cut (its eyes drawn at %gx%g, FSR)", rects[0].extent.width, rects[0].extent.height,
+                      rects[0].offset.x, rects[1].extent.width, rects[1].extent.height, rects[1].offset.x, eyes[0].eyeSize[0],
+                      eyes[0].eyeSize[1]);
+    if (roomNoDlss && cut_now_for_atlas() && !upscaledAfterCut) {
         for (int e = 0; e < 2; ++e) {
             eyeRect[e].offset.x = e == 0 ? 0 : cutW + cutGap;
             eyeRect[e].offset.y = 0;
@@ -14386,7 +14404,10 @@ void api_focus_stop() {
 
 ApiFocusTotals api_focus_totals() {
     std::lock_guard guard(mutex);
-    return totals;
+    ApiFocusTotals t = totals;
+    t.mvrFocusDraws = mvrDraws;
+    t.mvrNoTwinDraws = mvrNoTwin;
+    return t;
 }
 
 // The settings resilience trace's side here (api_focus_trace.h): it reads this file's state.

@@ -28,6 +28,7 @@ double firstBaseMs = -1;
 bool selfChecked = false;
 // The guided step script ([experiment] acc_settings_steps)
 st::StepScript steps;
+st::LaunchPlan launch;  // which of the test run's launches this session is (the settings snapshot)
 bool stepsOn = false;
 double lastFlipMs = -1e18;      // the fixes' last flip (the A/B's or a step's)
 int passSize = -1;              // the observed pass's target at the eye pair's or output's size: -1 not asked yet
@@ -601,10 +602,13 @@ void step_frame(uint64_t f, double now, bool changeSeen) {
         switch (e.kind) {
             case st::StepScript::Kind::kIntro:
                 st::log(st::tagged("acc step: the guided test begins (frame " + std::to_string(f) + ")"));
-                simqvfr::games::game_notice("Guided test",
-                                            "Change the setting the card names in ACC's menu, then put it back when asked. "
-                                            "Ctrl+Alt+N skips ahead.",
-                                            static_cast<uint32_t>(st::StepScript::kIntroMs));
+                {
+                    const std::string title = "Launch " + std::to_string(launch.number) + " of 3: " + launch.condition;
+                    simqvfr::games::game_notice(title.c_str(),
+                                                "Guided test: change the setting the card names in ACC's menu, then put it back "
+                                                "when asked. Ctrl+Alt+N skips ahead.",
+                                                static_cast<uint32_t>(st::StepScript::kIntroMs));
+                }
                 break;
             case st::StepScript::Kind::kBegin: {
                 st::set_step_tag(steps.tag());
@@ -643,8 +647,7 @@ void step_frame(uint64_t f, double now, bool changeSeen) {
                 step_fixes(true, f, n);
                 st::set_step_tag(steps.tag());
                 st::log(st::tagged(st::step_done_line(n, f)));
-                simqvfr::games::game_notice("Guided test done", "all steps recorded; the trace keeps running",
-                                            static_cast<uint32_t>(st::StepScript::kCardMs));
+                simqvfr::games::game_notice("Done.", launch.doneText.c_str(), 30000);
                 if (config.settingsAbSeconds)  // the A/B by the clock again
                     ab.start(config.settingsAbSeconds, now);
                 break;
@@ -751,10 +754,17 @@ void start() {
             "the recognisers, captures at the first tick, after each change, each flip of the fixes' A/B and each guided "
             "step, at most one per 5 s; a self-check 60 s after the first base pass; Ctrl+Alt+K marks a moment (optional)");
     watch.start(filesForTest ? files : st::default_files());
-    if (stepsWanted) {  // the guided step script: games\acc\acc-settings-steps.txt (beside logs\)
+    if (stepsWanted) {  // the guided step script: this launch's steps file in games\acc (beside logs\)
+        launch = st::launch_of(watch.current());
+        st::log("acc step: launch " + std::to_string(launch.number) + " " + launch.condition +
+                (launch.mismatch.empty() ? std::string() : " (settings not as intended: " + launch.mismatch + ")") +
+                "; steps from " + launch.stepsFile);
+        if (!launch.mismatch.empty())
+            simqvfr::games::game_notice("Settings not as intended", launch.mismatch.c_str(), 15000);
+        const std::wstring stepsName(launch.stepsFile.begin(), launch.stepsFile.end());
         const std::filesystem::path path = !stepsPathForTest.empty()
                                                ? std::filesystem::path(stepsPathForTest)
-                                               : std::filesystem::path(simqvfr::log_directory()).parent_path() / L"acc-settings-steps.txt";
+                                               : std::filesystem::path(simqvfr::log_directory()).parent_path() / stepsName;
         std::string bytes, errors;
         if (FILE* in = nullptr; _wfopen_s(&in, path.c_str(), L"rb") == 0 && in) {
             char buf[4096];

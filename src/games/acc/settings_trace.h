@@ -263,6 +263,16 @@ std::string ab_line(bool on, uint64_t frameNo, unsigned seconds, unsigned flip);
 // "+N more"; joined by '\n' (games/game_notice.h).
 std::string settings_notice_lines(const std::vector<Change>& changes);
 
+// ---- The test run's launches (accset4: the numbered launch files in the package root) -----------------------------
+// Which launch this session is, from the settings snapshot (dLSSEnable, aMDFSREnable, isAATemporal; skipIntroSequence
+// set by every launch file): 1 DLSS on, 2 DLSS off FXAA, 3 DLSS off FSR; its steps file and its last card. `mismatch`:
+// what isn't as that launch intends ("" when it is), shown in the headset at the session's start.
+struct LaunchPlan {
+    int number = 0;
+    std::string condition, mismatch, stepsFile, doneText;
+};
+LaunchPlan launch_of(const Settings& s);
+
 // ---- The guided step script ([experiment] acc_settings_steps) -----------------------------------------------------
 // One step: its title (the log's), the instruction (the headset's card), whether it has anything to put back
 // ("norestore": no), whether the user changes anything at all ("nochange": no, its fixes' halves start at once), and
