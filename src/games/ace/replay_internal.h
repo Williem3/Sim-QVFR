@@ -494,6 +494,11 @@ struct Focus {
     ID3D12Resource* blurColour = nullptr;
     UINT blurMips = 0;
     bool blurBroken = false, blurReady = false, blurMissLogged = false;
+    // The particles' depth fade without MSAA: our focus depth twin as the opaque scene left it, copied at the blur
+    // (before the transparents) into a texture that can be sampled while the twin stays bound for writing; slot 79.
+    ComPtr<ID3D12Resource> fadeDepth;
+    ID3D12Resource* fadeSource = nullptr;  // the depth twin it was made for
+    bool fadeReady = false, fadeBroken = false;
     std::atomic<uint64_t> blurReplays{0};
     // the focus sky (clouds through the box): its PSOs, the game's CBVs, our cbSky copies and table sets
     std::unordered_set<ID3D12PipelineState*> skyPsos;
