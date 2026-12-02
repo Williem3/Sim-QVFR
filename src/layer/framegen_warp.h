@@ -679,6 +679,8 @@ R"(float4 shade(float4 pos) {
             else if (misc.z == 2)  // an edge: magenta, brighter where the two surfaces move apart more
                 lc.rgb = float3(0.6 + 0.4 * saturate(length(fn - ff) / 8), 0.1, 0.6 + 0.4 * saturate(length(fn - ff) / 8));
             count(qd, false, length(fn) > 0.1 || length(ff) > 0.1, true);
+            if (view == 1 && ((int(qd.x) | int(qd.y)) & 3) == 0)  // of the edges, in the focus box (its own vectors)
+                counts.InterlockedAdd(40, 1);
             if (uq > 0)
                 lc = ui_shown(lerp(lc, read(q), uq), uq);
             return lc;
@@ -750,10 +752,12 @@ float4 ps(float4 pos : SV_Position) : SV_Target0 {
         float n = luma(read(q0));
         counts.InterlockedAdd(32, uint(saturate(luma(c)) * 255));
         counts.InterlockedAdd(36, uint(saturate(n) * 255));
-        if (abs(luma(c) - n) > 0.2) {
-            float2 fuv;
-            counts.InterlockedAdd(focus_weight(tangents(q0), fuv) >= 0.5 ? 28 : 24, 1);
-        }
+        float2 fuv;
+        bool inBox = focus_weight(tangents(q0), fuv) >= 0.5;
+        if (inBox)  // the counted pixels in the focus box (44): the share of its pixels at an edge (40)
+            counts.InterlockedAdd(44, 1);
+        if (abs(luma(c) - n) > 0.2)
+            counts.InterlockedAdd(inBox ? 28 : 24, 1);
     }
     if (misc.z == 2 && ui.y > 0)
         c.rgb = lerp(c.rgb, float3(0.6, 0.2, 1.0), 0.35);

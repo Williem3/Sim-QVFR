@@ -746,6 +746,12 @@ target_compile_definitions(ace_fixation_test PRIVATE UNICODE _UNICODE WIN32_LEAN
 target_compile_options(ace_fixation_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(ace_fixation_test PRIVATE sim_qvfr_core)
 
+# Offline check of frame generation's copy rules for ACE: formats, staged depth, the jitter (tests/ace_framegen_copy_test.cpp).
+sim_qvfr_test(ace_framegen_copy_test tests/ace_framegen_copy_test.cpp)
+target_include_directories(ace_framegen_copy_test PRIVATE src)
+target_compile_definitions(ace_framegen_copy_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ace_framegen_copy_test PRIVATE /W4 /permissive- /utf-8)
+
 # Offline check of LMU's multi-view rendering in the eye passes on a WARP device (tests/lmu_mvr_pass_test.cpp).
 sim_qvfr_test(lmu_mvr_pass_test tests/lmu_mvr_pass_test.cpp)
 target_include_directories(lmu_mvr_pass_test PRIVATE src)

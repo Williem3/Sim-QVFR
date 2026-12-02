@@ -121,9 +121,29 @@ struct FramegenCopy {
     float jitter[2] = {}, motionScale[2] = {1, 1};   // the game's (EyeEval)
     float frameTime = 0;                              // the game's frame time for that evaluation (ms)
     std::string motionName, depthName;
+    bool depthStaged = false;  // the depth copied whole into a stage first (a depth-stencil source: framegen_copy.h)
+    unsigned motionSamples = 0, depthSamples = 0;  // the sources' sample counts (1: single-sample)
+    int motionFormat = 0, depthFormat = 0;         // the sources' formats (DXGI_FORMAT)
 };
-// The latest copy of eye `eye` (false: none, off, or paused).
-bool framegen_copy(int eye, FramegenCopy& out);
+// The latest copy of view `view` (0-1 the eyes, 2-3 their focus views; false: none, off, or paused).
+bool framegen_copy(int view, FramegenCopy& out);
+// The focus views' own (views 2-3): after our focus DLSS evaluations (ACE's replay, games/ace/replay_post.cpp), on the
+// same list, each focus eye's vectors and depth (both eyes side by side in one texture each, eye e at base e * width)
+// copied into textures of ours at 0,0, as the eyes' copies (a ring per view, the same pause and retirement). Each source
+// is in `motionState` / `depthState` on the list there and is put back in it.
+struct FocusSource {
+    ID3D12Resource *motion = nullptr, *depth = nullptr;
+    D3D12_RESOURCE_STATES motionState = D3D12_RESOURCE_STATE_COMMON, depthState = D3D12_RESOURCE_STATE_COMMON;
+    unsigned width = 0, height = 0;  // each focus eye's render
+    unsigned base[2][2] = {};        // eye e's top-left in the sources
+    uint64_t sequence[2] = {};       // the game's evaluation of each eye the focus evaluation followed (EyeEval::sequence)
+    float jitter[2][2] = {};         // the game's NGX jitter of each eye (as EyeEval: the rule of framegen_copy.h applies)
+    float motionScale[2][2] = {{1, 1}, {1, 1}};  // as our focus evaluations were told
+    float frameTime = 0;
+    std::string motionName, depthName;
+};
+void framegen_focus_after(ID3D12GraphicsCommandList* list, const FocusSource& source);
+uint64_t framegen_focus_copies_made();  // focus frames copied (both views each)
 // Copies being made: asked for, the game's DLSS made and not released or shut down since.
 bool framegen_running();
 // The game's evaluations so far (both eyes): the core's hand-overs against them in the log.

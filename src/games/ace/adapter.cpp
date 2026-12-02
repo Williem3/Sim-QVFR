@@ -2,9 +2,11 @@
 
 #include <atomic>
 #include <cmath>
+#include <string>
 
 #include "../../log.h"
 #include "../../probe/focus_ngx.h"
+#include "../../probe/framegen_copy.h"
 #include "focus_images.h"
 #include "game.h"
 #include "replay_probe.h"
@@ -52,14 +54,17 @@ public:
     void frame_end() override { ++endFrames_; }
 
     // Frame generation (the core's, layer/framegen.h): ACE's own DLSS vectors and depth, copied after each of its
-    // evaluations into textures of ours (focus_ngx FramegenCopy), handed over as D3D12 textures. Only while ACE's DLSS
-    // runs (made and not released); the eyes only (the focus views are the replay's, without vectors of their own).
+    // evaluations into textures of ours (focus_ngx FramegenCopy), handed over as D3D12 textures; and the focus views'
+    // own (views 2-3), copied after our focus DLSS from the replay's packed vectors and focus depth (replay_post.cpp),
+    // so the warp reads the cars ahead at the focus view's resolution. Only while ACE's DLSS runs (made and not
+    // released); the focus views only while our focus DLSS runs (else the periphery's vectors in the box).
     simqvfr::games::FramegenCaps framegen_caps() const override {
         simqvfr::games::FramegenCaps caps;
         const bool running = simqvfr::focus_ngx::framegen_running();
-        caps.vectors = caps.depth = running;
+        caps.vectors = caps.depth = caps.focusVectors = running;
         if (running != vectorsSaid_.exchange(running))
-            simqvfr::log_line(running ? "ace framegen: ACE's DLSS runs: its vectors and depth go to frame generation"
+            simqvfr::log_line(running ? "ace framegen: ACE's DLSS runs: its vectors and depth go to frame generation (the "
+                                        "focus views' own with them while our focus DLSS runs)"
                                       : "ace framegen: ACE's DLSS off or released: no vectors (frame generation off "
                                         "until it runs again)");
         return caps;
@@ -67,67 +72,90 @@ public:
     bool framegen_view(int view, simqvfr::games::FramegenView& out) override {
         out = {};
         simqvfr::focus_ngx::FramegenCopy c;
-        if (view < 0 || view > 1 || !simqvfr::focus_ngx::framegen_copy(view, c))
+        if (view < 0 || view > 3 || !simqvfr::focus_ngx::framegen_copy(view, c))
             return false;
+        const bool focusView = view >= 2;
+        const int eye = view & 1;
         out.motion12 = c.motion;
         out.depth12 = c.depth;
         out.motionState = out.depthState = static_cast<int>(simqvfr::focus_ngx::kFramegenState);
         out.width = out.viewWidth = c.width;
         out.height = out.viewHeight = c.height;
         // Reversed depth (ACE's DLSS feature: DepthInverted): depth = t0 + t1 / distance, from ACE's own projection as
-        // the replay read it; else t0 0, t1 the near plane assumed.
+        // the replay read it; else t0 0, t1 the near plane assumed. The focus views: the same (the eyes' near and far).
         double a = 0, b = 0;
         const bool fromGame = simqvfr::replay_probe_depth_terms(a, b);
         out.depthTerms[0] = fromGame ? a : 0.0;
         out.depthTerms[1] = fromGame ? b : kAssumedNearM;
-        // The jitter as the content's shift in the vectors' texels (FramegenView::jitter: the unjittered point at q is
-        // drawn at q + jitter). NGX's offset is the sample's, so the content moves the other way; ACE's single-pass
-        // stereo draws half the horizontal jitter it reports, and the right eye's vertical jitter the other way round.
-        out.jitter[0] = -0.5f * c.jitter[0];
-        out.jitter[1] = view == 1 ? c.jitter[1] : -c.jitter[1];
+        // The jitter as the content's shift in the vectors' texels (focus_ngx framegen_content_jitter).
+        simqvfr::focus_ngx::framegen_content_jitter(eye, c.jitter, out.jitter);
         out.headRemoved = false;  // DLSS's vectors: the camera's motion, the head's with it
         out.fresh = c.sequence != handed_[view];
         handed_[view] = c.sequence;
         if (!said_[view]) {
             said_[view] = true;
-            simqvfr::logf("ace framegen: eye %d's first vectors handed over: %ux%u (ours at 0,0, copied from %s at %u,%u and "
-                          "%s at %u,%u), format %d and %d, the render %ux%u; NGX's jitter %.4f,%.4f (told %.0f%% of x) -> "
-                          "the content's shift %.4f,%.4f texels; MV scale %g,%g; depth = %.6g + %.6g / distance (%s); the "
-                          "head's motion left in (the core takes it out)",
-                          view, c.width, c.height, c.motionName.c_str(), c.motionBase[0], c.motionBase[1],
-                          c.depth ? c.depthName.c_str() : "no depth", c.depthBase[0], c.depthBase[1],
+            simqvfr::logf("ace framegen: %s %d's first vectors handed over (view %d): %ux%u (ours at 0,0, copied from %s at "
+                          "%u,%u and %s at %u,%u%s), format %d and %d (the sources' %d and %d, %u and %u sample(s)), the "
+                          "render %ux%u; NGX's jitter %.4f,%.4f (told %.0f%% of x) -> the content's shift %.4f,%.4f texels; "
+                          "MV scale %g,%g; depth = %.6g + %.6g / distance (%s); the head's motion left in (the core takes "
+                          "it out%s)",
+                          focusView ? "focus view" : "eye", eye, view, c.width, c.height, c.motionName.c_str(),
+                          c.motionBase[0], c.motionBase[1], c.depth ? c.depthName.c_str() : "no depth", c.depthBase[0],
+                          c.depthBase[1], c.depthStaged ? ", the depth-stencil source copied whole into a stage first" : "",
                           static_cast<int>(c.motion->GetDesc().Format),
-                          c.depth ? static_cast<int>(c.depth->GetDesc().Format) : 0, c.width, c.height, c.jitter[0],
-                          c.jitter[1], 100.0 * simqvfr::focus_ngx::jitter_x(), out.jitter[0], out.jitter[1],
-                          c.motionScale[0], c.motionScale[1], out.depthTerms[0], out.depthTerms[1],
-                          fromGame ? "ACE's projection, as the replay read it" : "near 0.1 m ASSUMED: ACE's projection not read yet");
+                          c.depth ? static_cast<int>(c.depth->GetDesc().Format) : 0, c.motionFormat, c.depthFormat,
+                          c.motionSamples, c.depthSamples, c.width, c.height, c.jitter[0], c.jitter[1],
+                          100.0 * simqvfr::focus_ngx::jitter_x(), out.jitter[0], out.jitter[1], c.motionScale[0],
+                          c.motionScale[1], out.depthTerms[0], out.depthTerms[1],
+                          fromGame ? "ACE's projection, as the replay read it" : "near 0.1 m ASSUMED: ACE's projection not read yet",
+                          focusView ? ", with the focus view's own turn and tangents" : "");
             if (c.motionScale[0] != 1.0f || c.motionScale[1] != 1.0f)
-                simqvfr::logf("ace framegen: ACE's vectors carry an MV scale of %g,%g (not 1,1): NOT converted, the warp "
-                              "reads them as render pixels towards the frame before",
-                              c.motionScale[0], c.motionScale[1]);
+                simqvfr::logf("ace framegen: view %d's vectors carry an MV scale of %g,%g (not 1,1): NOT converted, the "
+                              "warp reads them as render pixels towards the frame before",
+                              view, c.motionScale[0], c.motionScale[1]);
+            // Where the periphery's depth edge sits against its vectors': ACE's MSAA (a resolved depth against a
+            // velocity of another sample would put a car's depth edge off its vectors' edge).
+            if (view == 0) {
+                const std::string targets = simqvfr::replay_probe_msaa_note();
+                const bool multisampled = targets.find(" 2 sample(s)") != std::string::npos ||
+                                          targets.find(" 4 sample(s)") != std::string::npos ||
+                                          targets.find(" 8 sample(s)") != std::string::npos;
+                simqvfr::logf("ace framegen: msaa: the periphery's depth %s is %u sample(s), its vectors %s %u sample(s); "
+                              "ACE's %s%s",
+                              c.depthName.c_str(), c.depthSamples, c.motionName.c_str(), c.motionSamples,
+                              targets.empty() ? "targets not seen by the replay yet" : targets.c_str(),
+                              multisampled ? " (multisampled targets: ACE resolves them itself into what DLSS reads; how it "
+                                             "combines a pixel's samples isn't known here)"
+                                           : "");
+            }
         }
-        stale_ += out.fresh ? 0 : 1;
+        stale_[focusView] += out.fresh ? 0 : 1;
         // Which frame the vectors belong to: the evaluation's number against the xrEndFrame they go out with (one
         // evaluation per eye per frame: the numbers step by 2 a frame; a jump past that is a frame ahead or behind).
-        if (handOvers_ < 8 || handOvers_ % 900 == 0)
-            simqvfr::logf("ace framegen: hand-over %llu: eye %d, NGX evaluation %llu, the layer's xrEndFrame %llu, the "
+        uint64_t& n = handOvers_[focusView];
+        if (n < 8 || n % 900 == 0)
+            simqvfr::logf("ace framegen: hand-over %llu: %s %d, NGX evaluation %llu, the layer's xrEndFrame %llu, the "
                           "evaluation's frame time %.2f ms, %s",
-                          static_cast<unsigned long long>(handOvers_), view, static_cast<unsigned long long>(c.sequence),
-                          static_cast<unsigned long long>(endFrames_), c.frameTime,
-                          out.fresh ? "fresh" : "NOT fresh (no new evaluation since the hand-over before)");
-        if (++handOvers_ % 900 == 0)
-            simqvfr::logf("ace framegen: %llu views handed over so far (%llu not fresh: no new evaluation since the one "
-                          "before), %llu copies made after ACE's evaluations",
-                          static_cast<unsigned long long>(handOvers_), static_cast<unsigned long long>(stale_),
-                          static_cast<unsigned long long>(simqvfr::focus_ngx::framegen_copies_made()));
+                          static_cast<unsigned long long>(n), focusView ? "focus view" : "eye", eye,
+                          static_cast<unsigned long long>(c.sequence), static_cast<unsigned long long>(endFrames_),
+                          c.frameTime, out.fresh ? "fresh" : "NOT fresh (no new evaluation since the hand-over before)");
+        if (++n % 900 == 0)
+            simqvfr::logf("ace framegen: %llu %s handed over so far (%llu not fresh: no new evaluation since the one "
+                          "before), %llu %s",
+                          static_cast<unsigned long long>(n), focusView ? "focus views" : "eyes",
+                          static_cast<unsigned long long>(stale_[focusView]),
+                          static_cast<unsigned long long>(focusView ? simqvfr::focus_ngx::framegen_focus_copies_made()
+                                                                    : simqvfr::focus_ngx::framegen_copies_made()),
+                          focusView ? "focus frames copied after our focus DLSS" : "copies made after ACE's evaluations");
         return true;
     }
 
 private:
     mutable std::atomic<bool> vectorsSaid_{false};
-    uint64_t handed_[2] = {};
-    bool said_[2] = {};
-    uint64_t handOvers_ = 0, stale_ = 0, endFrames_ = 0;
+    uint64_t handed_[4] = {};
+    bool said_[4] = {};
+    uint64_t handOvers_[2] = {}, stale_[2] = {};  // the eyes', the focus views'
+    uint64_t endFrames_ = 0;
 };
 
 }  // namespace

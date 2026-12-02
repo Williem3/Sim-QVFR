@@ -1,0 +1,46 @@
+// Offline check of frame generation's copy rules for ACE (probe/framegen_copy.h): the format of our copies (a typeless
+// or depth source as the plain format the warp's view reads; none for a depth with stencil), how a part is copied (a
+// depth-stencil source staged whole first: D3D12 copies one only whole; a multisampled one not at all), and ACE's jitter
+// as the content's shift (half the reported x, the right eye's y the other way round), the same for the focus views.
+#include "probe/framegen_copy.h"
+#include "test_util.h"
+
+namespace {
+
+using simqvfr::focus_ngx::framegen_content_jitter;
+using simqvfr::focus_ngx::framegen_copy_format;
+using simqvfr::focus_ngx::framegen_copy_way;
+using simqvfr::focus_ngx::FramegenCopyWay;
+
+}  // namespace
+
+int SIM_QVFR_TEST_MAIN() {
+    check(framegen_copy_format(DXGI_FORMAT_R32_TYPELESS) == DXGI_FORMAT_R32_FLOAT, "R32 typeless (ACE's depth twins) -> R32 float");
+    check(framegen_copy_format(DXGI_FORMAT_D32_FLOAT) == DXGI_FORMAT_R32_FLOAT, "D32 float -> R32 float");
+    check(framegen_copy_format(DXGI_FORMAT_R32_FLOAT) == DXGI_FORMAT_R32_FLOAT, "R32 float (depthResolveTarget) kept");
+    check(framegen_copy_format(DXGI_FORMAT_R16G16_FLOAT) == DXGI_FORMAT_R16G16_FLOAT, "R16G16 float (velocity) kept");
+    check(framegen_copy_format(DXGI_FORMAT_R16G16B16A16_FLOAT) == DXGI_FORMAT_R16G16B16A16_FLOAT,
+          "R16G16B16A16 float (the packing's AA output) kept");
+    check(framegen_copy_format(DXGI_FORMAT_R16G16_TYPELESS) == DXGI_FORMAT_R16G16_FLOAT, "R16G16 typeless -> float");
+    check(framegen_copy_format(DXGI_FORMAT_R24G8_TYPELESS) == DXGI_FORMAT_UNKNOWN, "a depth with stencil: not copied");
+    check(framegen_copy_format(DXGI_FORMAT_D32_FLOAT_S8X24_UINT) == DXGI_FORMAT_UNKNOWN, "D32 with stencil: not copied");
+
+    check(framegen_copy_way(false, 1, DXGI_FORMAT_R16G16_FLOAT) == FramegenCopyWay::direct, "single-sample vectors: copied in part");
+    check(framegen_copy_way(false, 1, DXGI_FORMAT_R32_FLOAT) == FramegenCopyWay::direct,
+          "our resolved focus depth (not depth-stencil): copied in part");
+    check(framegen_copy_way(true, 1, DXGI_FORMAT_R32_TYPELESS) == FramegenCopyWay::staged,
+          "a depth-stencil twin: staged whole, then each half");
+    check(framegen_copy_way(true, 4, DXGI_FORMAT_R32_TYPELESS) == FramegenCopyWay::none, "a multisampled depth: not copied");
+    check(framegen_copy_way(false, 4, DXGI_FORMAT_R16G16_FLOAT) == FramegenCopyWay::none, "multisampled vectors: not copied");
+    check(framegen_copy_way(true, 1, DXGI_FORMAT_R24G8_TYPELESS) == FramegenCopyWay::none, "a stencil depth: not copied");
+
+    // ace-framegen1's first hand-over: NGX's jitter -0.3750,-0.0556 -> the content's shift 0.1875,0.0556 (eye 0) and
+    // 0.1875,-0.0556 (eye 1).
+    const float ngx[2] = {-0.375f, -0.0556f};
+    float out[2];
+    framegen_content_jitter(0, ngx, out);
+    check(close_to(out[0], 0.1875, 1e-6) && close_to(out[1], 0.0556, 1e-6), "left eye (and focus view 2): -x/2, -y");
+    framegen_content_jitter(1, ngx, out);
+    check(close_to(out[0], 0.1875, 1e-6) && close_to(out[1], -0.0556, 1e-6), "right eye (and focus view 3): -x/2, y");
+    return test_result();
+}

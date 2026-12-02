@@ -233,6 +233,7 @@ struct WarpPass {
     Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler;
     // Since the last stats line: views warped, views copied instead (no vectors this frame), counted pixels.
     uint64_t warped = 0, unwarped = 0, sampled = 0, suppressed = 0, moved = 0, edges = 0, held = 0;
+    uint64_t focusEdges = 0, focusSampled = 0;  // of the counted pixels and their edges, those in the focus box
     uint64_t checked = 0;  // of the warped, with the real frame before's luma (the colour check on)
     uint64_t uiMasked = 0, uiHeld = 0;  // of the warped, with the game's UI mask; counted pixels kept for the UI
     // The colour check's memory: per eye, two real frames' composed eye's luma at half size (frame N's, kept by
@@ -814,6 +815,8 @@ void warp_counts_read(ID3D11DeviceContext* context) {
         w.suppressed += u[1];
         w.moved += u[2];
         w.edges += u[3];
+        w.focusEdges += u[10];
+        w.focusSampled += u[11];
         w.held += u[4];
         w.uiHeld += u[5];
         if (fg.ringCount - w.readSeq[i] < static_cast<uint64_t>(Framegen::kRing)) {  // still in the ring: its numbers
@@ -1636,12 +1639,18 @@ void log_stats() {
         const double sampled = static_cast<double>(w.sampled ? w.sampled : 1);
         logf("framegen: extrapolation: %llu eyes warped (%llu in the output chain itself, %llu with the focus view's own "
              "vectors in its box), %llu copied (no vectors of their frame); of the pixels counted (every 16th) %.1f%% moved, %.1f%% suppressed (the unwarped pixel), %.1f%% at an edge "
-             "(two surfaces, each moved with its own push), %.1f%% held by the colour check (%llu eyes checked against the "
+             "(two surfaces, each moved with its own push; in the focus box %.1f%% of its %llu counted pixels, outside it %.1f%%), %.1f%% held by the colour check (%llu eyes checked against the "
              "real frame before), %.1f%% the game's UI kept (%llu eyes with its mask); copy and warp GPU %.3f ms a slot",
              static_cast<unsigned long long>(w.warped), static_cast<unsigned long long>(w.inPlace),
              static_cast<unsigned long long>(w.focusWarped), static_cast<unsigned long long>(w.unwarped),
              100.0 * static_cast<double>(w.moved) / sampled, 100.0 * static_cast<double>(w.suppressed) / sampled,
-             100.0 * static_cast<double>(w.edges) / sampled, 100.0 * static_cast<double>(w.held) / sampled,
+             100.0 * static_cast<double>(w.edges) / sampled,
+             w.focusSampled ? 100.0 * static_cast<double>(w.focusEdges) / static_cast<double>(w.focusSampled) : 0.0,
+             static_cast<unsigned long long>(w.focusSampled),
+             w.sampled > w.focusSampled ? 100.0 * static_cast<double>(w.edges - std::min(w.edges, w.focusEdges)) /
+                                              static_cast<double>(w.sampled - w.focusSampled)
+                                        : 0.0,
+             100.0 * static_cast<double>(w.held) / sampled,
              static_cast<unsigned long long>(w.checked), 100.0 * static_cast<double>(w.uiHeld) / sampled,
              static_cast<unsigned long long>(w.uiMasked), gpuMs);
         if (fg.coverSlots || fg.coverThenOnTime || fg.coverThenLate)
@@ -1674,6 +1683,7 @@ void log_stats() {
                      "vectors aren't made: 'lmu dlss: vectors only' lines say how many slots were made)");
     }
     w.warped = w.unwarped = w.sampled = w.suppressed = w.moved = w.edges = w.held = w.checked = w.uiMasked = w.uiHeld = w.inPlace = w.focusWarped = 0;
+    w.focusEdges = w.focusSampled = 0;
     w.headTakenOut = w.headLeftIn = 0;
     w.fractionSum = 0, w.fractionMin = 1, w.fractionMax = 0;
     w.fractions = 0;

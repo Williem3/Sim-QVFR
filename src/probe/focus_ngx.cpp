@@ -15,6 +15,7 @@
 #include "../engine/code_patch.h"
 #include "../engine/ngx_common.h"
 #include "../log.h"
+#include "framegen_copy.h"
 
 #if defined(SIM_QVFR_NGX)
 #include <nvsdk_ngx_params.h>
@@ -53,6 +54,8 @@ void set_framegen_copies(bool) {}
 bool framegen_copy(int, FramegenCopy&) { return false; }
 bool framegen_running() { return false; }
 uint64_t framegen_copies_made() { return 0; }
+void framegen_focus_after(ID3D12GraphicsCommandList*, const FocusSource&) {}
+uint64_t framegen_focus_copies_made() { return 0; }
 void set_right_own_inputs(bool) {}
 bool watching() { return false; }
 void note_transition(ID3D12Resource*, D3D12_RESOURCE_STATES) {}
@@ -768,15 +771,34 @@ struct FgSlot {
     unsigned w = 0, h = 0;
     FramegenCopy copy;
 };
-FgSlot fgRing[2][kFgRing];  // under `lock`
-int fgNext[2] = {}, fgLatest[2] = {-1, -1};
+FgSlot fgRing[4][kFgRing];  // views 0-1 the eyes, 2-3 their focus views; under `lock`
+int fgNext[4] = {}, fgLatest[4] = {-1, -1, -1, -1};
 std::vector<OldCopy> fgOld;  // replaced: released 64 evaluations later (under `lock`)
-std::atomic<uint64_t> fgMade{0};
-std::atomic<int> fgLogged{0}, fgTexturesMade{0};
+std::atomic<uint64_t> fgMade{0}, fgFocusMade{0};
+std::atomic<int> fgLogged{0}, fgTexturesMade{0}, fgFocusLogged{0};
+// The focus views' depth-stencil depth copied whole first (framegen_copy.h framegen_copy_way); under `lock`.
+struct FgStage {
+    ID3D12Resource* ours = nullptr;  // (a reference held)
+    D3D12_RESOURCE_DESC from{};
+    unsigned w = 0, h = 0;
+} fgStage;
 
-// Ours for the game's `from` at w x h (made again when that changes; the one before retired). Under `lock`.
+// The replaced textures whose 64 evaluations have passed, released. Under `lock`.
+void fg_release_due(uint64_t now) {
+    for (size_t i = 0; i < fgOld.size();)
+        if (now >= fgOld[i].due) {
+            fgOld[i].ours->Release();
+            fgOld[i] = fgOld.back();
+            fgOld.pop_back();
+        } else {
+            ++i;
+        }
+}
+
+// Ours for the game's `from` at w x h (made again when that changes; the one before retired). Under `lock`. Its format
+// framegen_copy_format's (a typeless source as the plain format), or with `sourceFormat` the source's own (a stage).
 ID3D12Resource* fg_texture(ID3D12Resource*& ours, D3D12_RESOURCE_DESC& madeFor, ID3D12Resource* from, unsigned w, unsigned h,
-                           unsigned& slotW, unsigned& slotH) {
+                           unsigned& slotW, unsigned& slotH, bool sourceFormat = false) {
     const D3D12_RESOURCE_DESC d = from->GetDesc();
     if (ours && slotW == w && slotH == h && same_desc(madeFor, d))
         return ours;
@@ -791,8 +813,11 @@ ID3D12Resource* fg_texture(ID3D12Resource*& ours, D3D12_RESOURCE_DESC& madeFor, 
     mine.Height = h;
     mine.MipLevels = 1;
     mine.DepthOrArraySize = 1;
+    if (!sourceFormat && framegen_copy_format(d.Format) != DXGI_FORMAT_UNKNOWN)
+        mine.Format = framegen_copy_format(d.Format);
     mine.Flags = d.Flags & ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE |
-                             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    mine.Alignment = 0;
     const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
     const HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &mine, kFramegenState, nullptr,
                                                        IID_PPV_ARGS(&ours));
@@ -850,14 +875,7 @@ void framegen_after(ID3D12GraphicsCommandList* l, const EyeEval& e, int eye) {
     }
     AcquireSRWLockExclusive(&lock);
     const uint64_t now = evaluations.load();
-    for (size_t i = 0; i < fgOld.size();)
-        if (now >= fgOld[i].due) {
-            fgOld[i].ours->Release();
-            fgOld[i] = fgOld.back();
-            fgOld.pop_back();
-        } else {
-            ++i;
-        }
+    fg_release_due(now);
     const int index = fgNext[eye];
     FgSlot& s = fgRing[eye][index];
     unsigned mw = s.w, mh = s.h, dw = s.w, dh = s.h;
@@ -904,6 +922,11 @@ void framegen_after(ID3D12GraphicsCommandList* l, const EyeEval& e, int eye) {
     c.frameTime = e.frameTime;
     c.motionName = e.motionName;
     c.depthName = e.depthName;
+    c.depthStaged = false;
+    c.motionSamples = md.SampleDesc.Count;
+    c.motionFormat = static_cast<int>(md.Format);
+    c.depthSamples = e.depth ? e.depth->GetDesc().SampleDesc.Count : 0;
+    c.depthFormat = e.depth ? static_cast<int>(e.depth->GetDesc().Format) : 0;
     fgLatest[eye] = index;
     fgNext[eye] = (index + 1) % kFgRing;
     ReleaseSRWLockExclusive(&lock);
@@ -914,6 +937,154 @@ void framegen_after(ID3D12GraphicsCommandList* l, const EyeEval& e, int eye) {
              eye, e.motionName.c_str(), ms, d ? e.depthName.c_str() : "not copied", ds, w, h, mb[0], mb[1], db[0], db[1],
              static_cast<unsigned>(kFramegenState));
 }
+
+}  // namespace
+
+// Frame generation's focus views (focus_ngx.h FocusSource): both focus eyes' vectors and depth copied into views 2-3's
+// next slots of ours, the sources put back in their states.
+void framegen_focus_after(ID3D12GraphicsCommandList* l, const FocusSource& f) {
+    if (!fgCopies.load(std::memory_order_relaxed) || fgPaused.load(std::memory_order_relaxed) || !l || !f.motion ||
+        !f.width || !f.height)
+        return;
+    const auto once = [](std::atomic<bool>& said, const char* line) {
+        if (!said.exchange(true))
+            log_line(line);
+    };
+    if (l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        static std::atomic<bool> said{false};
+        once(said, "ace framegen: focus: our focus DLSS on a list that isn't direct: no focus vectors");
+        return;
+    }
+    const D3D12_RESOURCE_DESC md = f.motion->GetDesc();
+    if (framegen_copy_way((md.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0, md.SampleDesc.Count, md.Format) !=
+        FramegenCopyWay::direct) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            logf("ace framegen: focus: the focus vectors (%s) can't be copied in part (%u samples, format %d): no focus "
+                 "vectors (the periphery's in the box)",
+                 f.motionName.c_str(), md.SampleDesc.Count, static_cast<int>(md.Format));
+        return;
+    }
+    const D3D12_RESOURCE_DESC dd = f.depth ? f.depth->GetDesc() : D3D12_RESOURCE_DESC{};
+    const FramegenCopyWay depthWay =
+        f.depth ? framegen_copy_way((dd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0, dd.SampleDesc.Count, dd.Format)
+                : FramegenCopyWay::none;
+    if (f.depth && depthWay == FramegenCopyWay::none) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            logf("ace framegen: focus: the focus depth (%s) can't be copied (%u samples, format %d): focus vectors "
+                 "without depth",
+                 f.depthName.c_str(), dd.SampleDesc.Count, static_cast<int>(dd.Format));
+    }
+    const unsigned w = f.width, h = f.height;
+    for (int e = 0; e < 2; ++e)
+        if (f.base[e][0] + w > md.Width || f.base[e][1] + h > md.Height ||
+            (depthWay != FramegenCopyWay::none && (f.base[e][0] + w > dd.Width || f.base[e][1] + h > dd.Height))) {
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                logf("ace framegen: focus: eye %d's %ux%u at %u,%u is past the sources (%llux%u, %llux%u): no focus "
+                     "vectors",
+                     e, w, h, f.base[e][0], f.base[e][1], static_cast<unsigned long long>(md.Width), md.Height,
+                     static_cast<unsigned long long>(dd.Width), dd.Height);
+            return;
+        }
+    ID3D12Resource *m[2] = {}, *d[2] = {}, *stage = nullptr;
+    int index[2] = {};
+    AcquireSRWLockExclusive(&lock);
+    const uint64_t now = evaluations.load();
+    fg_release_due(now);
+    if (depthWay == FramegenCopyWay::staged) {
+        stage = fg_texture(fgStage.ours, fgStage.from, f.depth, static_cast<unsigned>(dd.Width), dd.Height, fgStage.w,
+                           fgStage.h, true);
+        fgStage.w = static_cast<unsigned>(dd.Width);
+        fgStage.h = dd.Height;
+    }
+    const bool depthOk = depthWay == FramegenCopyWay::direct || (depthWay == FramegenCopyWay::staged && stage);
+    for (int e = 0; e < 2; ++e) {
+        index[e] = fgNext[2 + e];
+        FgSlot& s = fgRing[2 + e][index[e]];
+        unsigned mw = s.w, mh = s.h, dw = s.w, dh = s.h;
+        m[e] = fg_texture(s.motion, s.motionFrom, f.motion, w, h, mw, mh);
+        d[e] = depthOk && m[e] ? fg_texture(s.depth, s.depthFrom, f.depth, w, h, dw, dh) : nullptr;
+        if (!depthOk && s.depth) {  // no depth any more: ours retired
+            fgOld.push_back({s.depth, now + 64});
+            s.depth = nullptr;
+        }
+        s.w = w;
+        s.h = h;
+    }
+    ReleaseSRWLockExclusive(&lock);
+    if (!m[0] || !m[1])
+        return;
+    const auto from_state = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES was, bool to) {
+        if (!(was & D3D12_RESOURCE_STATE_COPY_SOURCE))
+            to ? transition(l, r, was, D3D12_RESOURCE_STATE_COPY_SOURCE) : transition(l, r, D3D12_RESOURCE_STATE_COPY_SOURCE, was);
+    };
+    const auto into_ours = [&](ID3D12Resource* ours, ID3D12Resource* src, const unsigned (&b)[2]) {
+        transition(l, ours, kFramegenState, D3D12_RESOURCE_STATE_COPY_DEST);
+        copy_region(l, ours, 0, 0, src, b[0], b[1], w, h);
+        transition(l, ours, D3D12_RESOURCE_STATE_COPY_DEST, kFramegenState);
+    };
+    from_state(f.motion, f.motionState, true);
+    for (int e = 0; e < 2; ++e)
+        into_ours(m[e], f.motion, f.base[e]);
+    from_state(f.motion, f.motionState, false);
+    const bool haveDepth = d[0] && d[1];
+    if (haveDepth) {
+        from_state(f.depth, f.depthState, true);
+        ID3D12Resource* src = f.depth;
+        if (stage) {  // the whole depth-stencil resource first (D3D12 copies one only whole), then its halves
+            transition(l, stage, kFramegenState, D3D12_RESOURCE_STATE_COPY_DEST);
+            D3D12_TEXTURE_COPY_LOCATION to{stage, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX},
+                from{f.depth, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            to.SubresourceIndex = from.SubresourceIndex = 0;
+            l->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);  // (subresource 0 whole: no box)
+            transition(l, stage, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            src = stage;
+        }
+        for (int e = 0; e < 2; ++e)
+            into_ours(d[e], src, f.base[e]);
+        if (stage)
+            transition(l, stage, D3D12_RESOURCE_STATE_COPY_SOURCE, kFramegenState);
+        from_state(f.depth, f.depthState, false);
+    }
+    AcquireSRWLockExclusive(&lock);
+    for (int e = 0; e < 2; ++e) {
+        FramegenCopy& c = fgRing[2 + e][index[e]].copy;
+        c.sequence = f.sequence[e];
+        c.motion = m[e];
+        c.depth = haveDepth ? d[e] : nullptr;
+        c.width = w;
+        c.height = h;
+        std::memcpy(c.motionBase, f.base[e], sizeof(c.motionBase));
+        std::memcpy(c.depthBase, f.base[e], sizeof(c.depthBase));
+        std::memcpy(c.jitter, f.jitter[e], sizeof(c.jitter));
+        std::memcpy(c.motionScale, f.motionScale[e], sizeof(c.motionScale));
+        c.frameTime = f.frameTime;
+        c.motionName = f.motionName;
+        c.depthName = f.depthName;
+        c.depthStaged = haveDepth && stage;
+        c.motionSamples = md.SampleDesc.Count;
+        c.motionFormat = static_cast<int>(md.Format);
+        c.depthSamples = f.depth ? dd.SampleDesc.Count : 0;
+        c.depthFormat = f.depth ? static_cast<int>(dd.Format) : 0;
+        fgLatest[2 + e] = index[e];
+        fgNext[2 + e] = (index[e] + 1) % kFgRing;
+    }
+    ReleaseSRWLockExclusive(&lock);
+    fgFocusMade.fetch_add(1, std::memory_order_relaxed);
+    if (fgFocusLogged.fetch_add(1) < 2)
+        logf("ace framegen: focus: both focus views' vectors (%s, format %d, states 0x%x) and depth (%s, format %d%s, "
+             "states 0x%x) copied after our focus DLSS: %ux%u from %u,%u and %u,%u into ours at 0,0 (resting in 0x%x)",
+             f.motionName.c_str(), static_cast<int>(md.Format), static_cast<unsigned>(f.motionState),
+             haveDepth ? f.depthName.c_str() : "not copied", static_cast<int>(dd.Format),
+             stage ? ", depth-stencil: copied whole into a stage first" : "", static_cast<unsigned>(f.depthState), w, h,
+             f.base[0][0], f.base[0][1], f.base[1][0], f.base[1][1], static_cast<unsigned>(kFramegenState));
+}
+
+uint64_t framegen_focus_copies_made() { return fgFocusMade.load(); }
+
+namespace {
 
 // The game's evaluation through `run`, then frame generation's copies after it on the same list.
 template <class Run>
@@ -1371,7 +1542,7 @@ bool in_lifetime(uint64_t life, const std::function<void()>& run) {
 void set_framegen_copies(bool on) { fgCopies.store(on); }
 
 bool framegen_copy(int eye, FramegenCopy& out) {
-    if (eye < 0 || eye > 1 || !framegen_running())
+    if (eye < 0 || eye > 3 || !framegen_running())
         return false;
     AcquireSRWLockShared(&lock);
     const int i = fgLatest[eye];
