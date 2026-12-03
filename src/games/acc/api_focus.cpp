@@ -12357,7 +12357,9 @@ bool room_fits() {
         }
     }
     static int logged = -1;
-    if (logged != static_cast<int>(fits)) {
+    // (round 5, A.3: not while the focus views are being made again, focusW 0: acccpu1's "fits ... 2x0" right after the
+    // room refused the full-size pair was that remake's empty pair, not a room that fitted)
+    if (logged != static_cast<int>(fits) && (focusW > 0 || !fits)) {
         logged = static_cast<int>(fits);
         simqvfr::gpu_marks::arm(600);  // MVR and the room on or off: the frames after are watched
         simqvfr::logf("acc api focus: the room %s (ACC's targets %gx%g, the room at x %d, %dx%d)",
@@ -12697,15 +12699,26 @@ MvrPlan* mvr_plan(ID3D11VertexShader* vs, ID3D11PixelShader* ps, ID3D11InputLayo
         UINT s0 = 0, s1 = 0;
         ID3D11PixelShader* posOld = pos_twin(ps, nullptr, &s0);
         ID3D11PixelShader* posNew = mvr_plan_pos(e.value, ps, false, s1);
+        // Round 5 (A.2): the position twin's slot compared only where there is a twin. Without one pos_twin leaves the
+        // slot as given (0 here) while the plan keeps its default (12): acccpu1's "differs" were all that (the detail
+        // line, cut at 200 characters, didn't show it). Every field compared is printed, each as plan/old.
+        const bool slotSame = !posOld || s0 == s1;
         const bool same = o.twin == e.value.twin && o.layoutOk == e.value.layoutOk && o.layoutTwin == e.value.layoutTwin &&
                           o.variantCb == e.value.variantCb && o.leaf == e.value.leaf && o.leafSlot == e.value.leafSlot &&
-                          o.leafCode == e.value.leafCode && posOld == posNew && s0 == s1;
-        char what[200];
-        std::snprintf(what, sizeof(what), "MVR plan (vs %p ps %p): twin %p/%p, leaf %p/%p, position %p/%p, layout %p/%p",
-                      static_cast<void*>(vs), static_cast<void*>(ps), static_cast<void*>(e.value.twin),
-                      static_cast<void*>(o.twin), static_cast<void*>(e.value.leaf), static_cast<void*>(o.leaf),
-                      static_cast<void*>(posNew), static_cast<void*>(posOld), static_cast<void*>(e.value.layoutTwin),
-                      static_cast<void*>(o.layoutTwin));
+                          o.leafCode == e.value.leafCode && o.late == e.value.late && posOld == posNew && slotSame;
+        char what[480];
+        std::snprintf(what, sizeof(what),
+                      "MVR plan (vs %p ps %p layout %p), plan/old: twin %p/%p, layout ok %d/%d, layout twin %p/%p, "
+                      "variant cb %p/%p, leaf %p/%p, leaf slot %u/%u, leaf code %p/%p, late %d/%d, position %p/%p, "
+                      "position slot %u/%u%s",
+                      static_cast<void*>(vs), static_cast<void*>(ps), static_cast<void*>(layout),
+                      static_cast<void*>(e.value.twin), static_cast<void*>(o.twin), e.value.layoutOk ? 1 : 0,
+                      o.layoutOk ? 1 : 0, static_cast<void*>(e.value.layoutTwin), static_cast<void*>(o.layoutTwin),
+                      static_cast<void*>(e.value.variantCb), static_cast<void*>(o.variantCb),
+                      static_cast<void*>(e.value.leaf), static_cast<void*>(o.leaf), e.value.leafSlot, o.leafSlot,
+                      static_cast<const void*>(e.value.leafCode), static_cast<const void*>(o.leafCode),
+                      e.value.late ? 1 : 0, o.late ? 1 : 0, static_cast<void*>(posNew), static_cast<void*>(posOld), s1,
+                      s0, posOld ? "" : " (no position twin: its slot not compared)");
         rtCheckPlan.note(same, what);
     }
     return &e.value;
@@ -16882,7 +16895,7 @@ static void rt_round4_log(double n) {
                           static_cast<unsigned long long>(notes[k]->checked), static_cast<unsigned long long>(notes[k]->differ));
             line += part;
         }
-        simqvfr::logf("acc rt check: since the start (every 64th use made the old way too): %s", line.c_str());
+        simqvfr::logf("acc rt check: since the start (every 16th use made the old way too): %s", line.c_str());
         static unsigned printed[5] = {};
         for (int k = 0; k < 5; ++k)
             for (; printed[k] < notes[k]->kept; ++printed[k])
