@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -1502,7 +1503,7 @@ class RegulatorRecorder final : public simqvfr::games::IdentityAdapter {
 public:
     RegulatorRecorder() : IdentityAdapter(&test_game()) {}
     simqvfr::GpuRegulatorSettings regulator;
-    double density = 0, periphery = 0, width = 0, height = 0, feather = 0, radius = 0, offset = 0;
+    double density = 0, periphery = 0, width = 0, height = 0, feather = 0, radius = 0, offset = 0, sharpness = -1;
     bool outline = false;
     float color[4] = {};
     bool adapter_qvfr() const override { return true; }
@@ -1523,6 +1524,7 @@ public:
             color[i] = c[i];
         offset = off;
     }
+    void qvfr_set_sharpness(double s) override { sharpness = s; }
     simqvfr::games::QvfrRegulatorStatus qvfr_regulator_status() const override {
         simqvfr::games::QvfrRegulatorStatus r;
         r.active = true;
@@ -1562,6 +1564,8 @@ void adapter_qvfr_through_the_tables() {
     a->qvfr_set_focus_look(0.1, 0.2, true, c, -3.5);
     check(rec.feather == 0.1 && rec.radius == 0.2 && rec.outline && rec.color[2] == 0.3f && rec.offset == -3.5,
           "adapter QVFR: the focus look arrives");
+    a->qvfr_set_sharpness(0.65);
+    check(rec.sharpness == 0.65, "adapter QVFR: the sharpness arrives (set_sharpness, appended)");
     const simqvfr::games::QvfrRegulatorStatus r = a->qvfr_regulator_status();
     check(r.active && r.focus && !r.periphery && r.peripheryPercent == 81.5 && r.densityPercent == 77 &&
               r.cutDensity == 23,
@@ -1584,6 +1588,26 @@ void adapter_qvfr_through_the_tables() {
     auto sh = PluginAdapter::create(&test_game(), &shorter, why);
     check(sh && sh->adapter_qvfr() && !sh->qvfr_regulator_status().active,
           "adapter QVFR: an entry past the extension's size is the default");
+    // A first-party mod built before set_sharpness was appended: its table ends at regulator_status, so the host never
+    // calls past it, and everything before still forwards.
+    static SqvfrModExtAdapterQvfr oldExt = {};
+    oldExt = *static_cast<const SqvfrModExtAdapterQvfr*>(
+        t.extension(t.self, SQVFR_MOD_EXT_ADAPTER_QVFR, SQVFR_MOD_EXT_ADAPTER_QVFR_VERSION));
+    oldExt.size = static_cast<uint32_t>(offsetof(SqvfrModExtAdapterQvfr, set_sharpness));
+    oldExt.set_sharpness = [](void*, double) { std::abort(); };  // past the size: must never be called
+    SqvfrMod older = t;
+    older.extension = [](void*, const char* name, uint32_t) -> const void* {
+        return std::strcmp(name, SQVFR_MOD_EXT_ADAPTER_QVFR) == 0 ? &oldExt : nullptr;
+    };
+    auto old = PluginAdapter::create(&test_game(), &older, why);
+    check(old != nullptr, "adapter QVFR: a table from before set_sharpness is taken");
+    if (old) {
+        old->qvfr_set_sharpness(0.3);
+        check(rec.sharpness == 0.65, "adapter QVFR: an older table without set_sharpness: the sharpness is not sent");
+        old->qvfr_set_focus_look(0.25, 0.2, true, c, -3.5);
+        check(rec.feather == 0.25 && old->qvfr_regulator_status().active,
+              "adapter QVFR: an older table without set_sharpness: the rest still forwards");
+    }
 }
 
 // QVFR with the focus views in the mod's own textures: SqvfrMod's entries appended on 2026-12-01 (a community mod's

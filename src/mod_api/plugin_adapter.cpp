@@ -515,6 +515,12 @@ void PluginAdapter::qvfr_set_focus_look(double feather, double cornerRadius, boo
         fn(adapterQvfr_->self, feather, cornerRadius, to_c(outline), color, offsetDegrees);
 }
 
+// An older mod's table ends before set_sharpness: ext() answers null and nothing is called.
+void PluginAdapter::qvfr_set_sharpness(double sharpness) {
+    if (auto fn = ext(adapterQvfr_, &SqvfrModExtAdapterQvfr::set_sharpness, "adapter_qvfr.set_sharpness"))
+        fn(adapterQvfr_->self, sharpness);
+}
+
 games::QvfrRegulatorStatus PluginAdapter::qvfr_regulator_status() const {
     auto fn = ext(adapterQvfr_, &SqvfrModExtAdapterQvfr::regulator_status, "adapter_qvfr.regulator_status");
     if (!fn)

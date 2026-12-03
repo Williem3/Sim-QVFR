@@ -390,6 +390,7 @@ private:
             game(s).qvfr_set_focus_look(feather, radius, outline != 0,
                                         *reinterpret_cast<const float(*)[4]>(color ? color : none), offset);
         };
+        adapterQvfr_.set_sharpness = [](void* s, double sharpness) { game(s).qvfr_set_sharpness(sharpness); };
         adapterQvfr_.regulator_status = [](void* s, SqvfrRegulatorStatus* out) {
             const games::QvfrRegulatorStatus r = game(s).qvfr_regulator_status();
             SqvfrRegulatorStatus c = sqvfr::sized<SqvfrRegulatorStatus>();

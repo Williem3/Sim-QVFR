@@ -237,6 +237,9 @@ typedef struct SqvfrModExtAdapterQvfr {
                            double offsetDegrees);
     /* 0: not regulating (`out`, an out struct, untouched). */
     int32_t (*regulator_status)(void* self, SqvfrRegulatorStatus* out);
+    /* Appended (the table grows at its end): the focus view's sharpening as the mod composes it ([quad] sharpen_percent
+     * / 100, CAS's sharpness 0..1; 0 off), at the start and live. The host calls it only when the table's size covers it. */
+    void (*set_sharpness)(void* self, double sharpness);
 } SqvfrModExtAdapterQvfr;
 
 /* A game whose mod draws the focus views into textures of its own (ACC's API path; games/adapter.h). Since 2026-12-01

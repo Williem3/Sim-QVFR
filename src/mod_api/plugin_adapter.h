@@ -78,6 +78,7 @@ public:
     void qvfr_set_density(double peripheryScale, double focusWidth, double focusHeight) override;
     void qvfr_set_focus_look(double feather, double cornerRadius, bool outline, const float (&outlineColor)[4],
                              double offsetDegrees) override;
+    void qvfr_set_sharpness(double sharpness) override;
     games::QvfrRegulatorStatus qvfr_regulator_status() const override;
     void views_located(const XrViewLocateInfo* info, XrView* views, uint32_t count) override;
     void reference_space_created(XrSpace space, XrReferenceSpaceType type) override;
