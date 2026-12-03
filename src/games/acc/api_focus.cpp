@@ -16342,7 +16342,10 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     rtUploadReuseOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_upload_reuse", 1, ini) != 0;
     rtRecordLeanOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_record_lean", 1, ini) != 0;
     rtCheck = GetPrivateProfileIntW(L"experiment", L"acc_rt_check", 0, ini) != 0;
-    lateTwinsOn = GetPrivateProfileIntW(L"experiment", L"acc_mvr_late_twins", 1, ini) != 0 &&
+    // (default 0: the 2026-11-15 probe runs found UE makes its device before xrCreateInstance, so the hook can't catch
+    // it, and a device-creation hook then caught the runtime's own device and Pimax's runtime crashed; kept for a
+    // run on another runtime only)
+    lateTwinsOn = GetPrivateProfileIntW(L"experiment", L"acc_mvr_late_twins", 0, ini) != 0 &&
                   GetPrivateProfileIntW(L"experiment", L"acc_d3d11_debug", 0, ini) == 0;  // (that one hooks it itself)
     rtAbMode = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_ab", 0, ini)), 0, 2);
     rtAb = rtAbMode != 0;
@@ -16639,7 +16642,8 @@ const char* no_twin_why(void* vs) {
     }
     if (!code)
         return lateTwinsOn ? "no code: made before D3D11's device creation was hooked (or by a device not hooked)"
-                           : "no code: made before the session's shader hook (acc_mvr_late_twins off)";
+                           : "no code: made before the session's shader hook (UE makes them with its device, before "
+                             "xrCreateInstance; no D3D11 call gives a shader's code back)";
     if (early && !(lateTwinsOn && rtCutsNow && rt4Now.fixes))
         return "made before the session, its code kept: its twin off in this phase (round 4 off)";
     const auto it = mvrTwins.find(static_cast<ID3D11VertexShader*>(vs));
@@ -17627,7 +17631,7 @@ void api_focus_test_round4_dry_run() {
     rtAb = true;
     rtCheck = true;
     rtBufInfoOn = rtMvrPlanOn = rtMvrStickyOn = rtUploadReuseOn = rtRecordLeanOn = true;
-    lateTwinsOn = true;
+    lateTwinsOn = false;  // (its default)
     rtAbClock = rt::AbClock{};
     rtAbClock.phases = 3;
     rtPhasesDone = 0;

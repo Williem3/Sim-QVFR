@@ -300,7 +300,7 @@ inline std::string round4_test_problems(const Round4TestFacts& f) {
         add("DLSS not built in (NGX stubs)");
     if (!f.checkOn)
         add("acc_rt_check is off");
-    for (int k = 0; k < 6; ++k)
+    for (int k = 0; k < 5; ++k)  // (acc_mvr_late_twins is off by default: not required)
         if (!f.keys[k])
             add(std::string(kFix[k]) + "=0");
     if (!f.full)
