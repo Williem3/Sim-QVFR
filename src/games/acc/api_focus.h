@@ -207,6 +207,12 @@ void api_focus_test_round5_dry_run();
 bool api_focus_start(ID3D11Device* device, const ApiFocusConfig& config);
 // Every xrEndFrame.
 void api_focus_frame_end();
+// [experiment] baseline=1 (ACC as it is) with acc_baseline_draws=1 (default): the game's direct draws counted, "acc
+// baseline draws:" every 900 frames (to match the QVFR run's traffic). Start at the session (false: not hooked), the
+// frame end at each frame's end, stop at the session's end.
+bool api_focus_baseline_start(ID3D11Device* device);
+void api_focus_baseline_frame_end();
+void api_focus_baseline_stop();
 // Every stereo xrLocateViews (GameAdapter::qvfr_set_gaze): where each eye looks, as tangents (x right, y up) in that
 // eye's frame; `tracked` false: no gaze sample (straight ahead, with the menu's offset).
 void api_focus_set_gaze(const float (&tan)[2][2], const bool (&valid)[2], bool tracked);
@@ -352,6 +358,9 @@ struct ApiFocusScanCheck {
     // scratch copy and the word-by-word compare before the steps)
     uint64_t layoutFastHits = 0, layoutFastMismatches = 0;
     double layoutHitMsRound4 = 0, layoutHitMsRound5 = 0;
+    // acccpu3: the same frames through focus_cb's own scan stage (scan_stage) as it calls it: asked of the entry first
+    // with a stale scratch (it held, it gave up: the hit-then-fail sequence), against the full scan
+    uint64_t stageFirstHits = 0, stageFirstFails = 0, stageMismatches = 0;
     std::string first;  // the first mismatch, described
 };
 bool api_focus_test_scan_check(const ApiFocusTestGeometry& g, unsigned seed, int buffers, ApiFocusScanCheck& out,

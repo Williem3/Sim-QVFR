@@ -112,6 +112,9 @@ public:
         const bool baseline = GetPrivateProfileIntW(L"experiment", L"baseline", 0, ini) != 0;
         const ApiFocusConfig focus = api_focus_config(ini);
         apiPath_ = focus.on && !baseline && _wcsicmp(mode, L"views4") == 0;
+        // [experiment] acc_baseline_draws (default 1, with baseline=1 only): the game's draws counted a frame ("acc
+        // baseline draws:"), to match the baseline's traffic with the QVFR run's (acccpu3)
+        baselineDraws_ = baseline && GetPrivateProfileIntW(L"experiment", L"acc_baseline_draws", 1, ini) != 0;
         // [experiment] qvfr_off_test=1 (development builds; games/qvfr_off.h): ACC as is, its start refused (the layer
         // reports it).
         if (apiPath_ && simqvfr::games::qvfr_off_test_start()) {
@@ -318,8 +321,10 @@ public:
     }
     void qvfr_note_views(const XrView*, uint32_t) override {}
     void qvfr_frame_end() override {}  // (api_focus_frame_end runs at frame_end)
-    bool observes_d3d11() const override { return apiPath_; }
+    bool observes_d3d11() const override { return apiPath_ || baselineDraws_; }
     void frame_end() override {
+        if (baselineDraws_)
+            api_focus_baseline_frame_end();
         if (apiPath_) {
             if ((livePending_ || boxPending_) && GetTickCount64() - liveChangedAt_ >= kLiveSettleMs)
                 apply_live_layout();
@@ -331,6 +336,8 @@ public:
         }
     }
     void d3d11_session(ID3D11Device* device) override {
+        if (baselineDraws_ && !apiPath_)
+            api_focus_baseline_start(device);
         if (!apiPath_)
             return;
         // Before our own NGX starts (focus DLAA): ACC's DLSS at DLAA in every mode (periphery_dlaa.h)
@@ -355,6 +362,8 @@ public:
                                      "acc api focus couldn't start (no D3D11.1 context, or its hooks)");
     }
     void session_destroyed() override {
+        if (baselineDraws_)
+            api_focus_baseline_stop();
         if (apiPath_)
             api_focus_stop();
     }
@@ -412,6 +421,7 @@ private:
     double fsrShare_ = 1.0;            // ... the share of the offer it renders at (aMDFSRQuality)
     mutable double offerScale_ = 1.0;  // qvfr_offer_scale's answer
     bool apiPath_ = false;      // QVFR with the API path (configure): the layer composes
+    bool baselineDraws_ = false;  // baseline=1 with acc_baseline_draws: the game's draws counted (api_focus_baseline_*)
     Views4Layout layout_;       // the focus views' share of the native eye (launch, then live)
     double launchOuter_ = 0;    // the periphery's share at launch (R2's cut scales down from it)
     double box_[2] = {0.3, 0.3};

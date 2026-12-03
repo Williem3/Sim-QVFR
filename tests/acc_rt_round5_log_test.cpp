@@ -62,6 +62,20 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
               "1 floats differ: [1] exact 2 bound 2.5"),
           "\"acc rt exact: differs\" names the buffer, its path, its phase and the floats");
     check(has("acc rt check: round5"), "\"acc rt check: round5\" written");
+    // acccpu3's lines
+    check(has("acc rt fog twins: 4.00 made a frame, 2.00 kept"), "\"acc rt fog twins:\" made and kept a frame");
+    check(has("acc rt focus passes: AO: ACC drew it for the eyes 2.00 times a frame; the focus views got it resampled from the eye 2.00"),
+          "\"acc rt focus passes:\" AO drawn for the eyes and resampled into the focus views");
+    check(has("acc rt cb by class: a frame") && has("the cut's slots: 36-vertex depth-only boxes 355.0 calls (355.0 rewritten)"),
+          "\"acc rt cb by class:\" the cut's boxes");
+    check(has("acc rt boxes: (the 36-vertex depth-only boxes' parameter buffers, 3 gate frames) a frame: 355 focus_cb calls, 355 distinct contents in") &&
+              has("[c1.y] 1065 (6 -> 6.5)"),
+          "\"acc rt boxes:\" distinct contents and the float the rewrite changes");
+    check(has("acc rt state repeat: (the cut's draws, 3 gate frames") && has("one-eye: 10 draws a frame, 6 the same bound state"),
+          "\"acc rt state repeat:\" repeats and runs");
+    check(has("depth agree by band far 90.00%"), "\"acc rt light gates:\" the depth agreement by band");
+    check(has("light by band (focus/eye r/g/b mean, the worst channel's, eyes) far 1.050/1.050/1.050 worst +5.0% (1)"),
+          "\"acc rt light gates:\" the light by band and channel, the worst");
     if (simqvfr::ngx::built_in())
         check(has("acc rt test: valid (after the A/B's phases each had a gate and an exact compare"),
               "\"acc rt test: valid\" (DLSS built in)");

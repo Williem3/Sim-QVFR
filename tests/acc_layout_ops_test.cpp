@@ -56,6 +56,14 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
                           static_cast<unsigned long long>(r.layoutMismatches), r.first.empty() ? "" : ": ", r.first.c_str());
             check(ok && r.layoutMismatches == 0 && r.layoutHits > 0 && r.layoutFails > 0, line);
             check(r.layoutFastMismatches == 0 && r.layoutFastHits > 0, "  acc_rt_layout_fast: the same output as the full scan");
+            {  // acccpu3: focus_cb's own scan stage, asked first with a stale scratch: held, and gave up (hit then fail)
+                char stage[200];
+                std::snprintf(stage, sizeof(stage),
+                              "  scan_stage (the live code): %llu asked first and held, %llu asked first and gave up: %llu "
+                              "differ from the full scan", static_cast<unsigned long long>(r.stageFirstHits),
+                              static_cast<unsigned long long>(r.stageFirstFails), static_cast<unsigned long long>(r.stageMismatches));
+                check(r.stageMismatches == 0 && r.stageFirstHits > 0 && r.stageFirstFails > 0, stage);
+            }
             fastHits += r.layoutFastHits;
             hitMs4 += r.layoutHitMsRound4;
             hitMs5 += r.layoutHitMsRound5;

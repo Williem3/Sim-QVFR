@@ -10,6 +10,7 @@
 #include <emmintrin.h>
 #include <intrin.h>
 
+#include <cmath>
 #include <cstddef>
 #include <algorithm>
 #include <cstdint>
@@ -526,20 +527,25 @@ struct LoadBuckets {
 };
 
 // The run's self-check for round 5 (acc_rt_ab=3): fix k's uses in each phase (round5_phase_name): 0 clock_lean,
-// 1 dispatch_cut, 2 upload_ring, 3 upload_topup, 4 layout_fast; and in every phase the light gates and the exact
-// compare ran ("acc rt light gates:", "acc rt exact:"). upload_ring: default 0 (left out of this build), not required.
+// 1 dispatch_cut, 2 upload_ring, 3 upload_topup, 4 layout_fast, 5 fog_twin_keep; and in every phase the light gates and
+// the exact compare ran ("acc rt light gates:", "acc rt exact:"). upload_ring: default 0 (left out of this build), not
+// required. fog_twin_keep: used only where a fog volume's twin changes size within a frame (not every track or setting
+// does), so not required to run; it must not run outside "Round 5 ON".
 struct Round5TestFacts {
     int abMode = 0;
     unsigned phasesDone = 0;  // bits 0-2
-    uint64_t uses[3][5] = {};
+    static constexpr int kFixes = 6;
+    uint64_t uses[3][kFixes] = {};
     uint64_t gates[3] = {}, exact[3] = {};  // light gates run and exact compares made, by phase
-    bool keys[5] = {};
+    bool keys[kFixes] = {};
     bool multiView = false, dlss = false, checkOn = false, full = false;
     uint64_t checked = 0;
 };
 inline std::string round5_test_problems(const Round5TestFacts& f) {
-    static const char* const kFix[5] = {"acc_rt_clock_lean", "acc_rt_dispatch_cut", "acc_rt_upload_ring",
-                                        "acc_rt_upload_topup", "acc_rt_layout_fast"};
+    static const char* const kFix[Round5TestFacts::kFixes] = {"acc_rt_clock_lean",   "acc_rt_dispatch_cut",
+                                                             "acc_rt_upload_ring",  "acc_rt_upload_topup",
+                                                             "acc_rt_layout_fast",  "acc_rt_fog_twin_keep"};
+    const auto required = [](int k) { return k != 2 && k != 5; };  // (upload_ring left out; fog_twin_keep: when asked)
     std::string out;
     const auto add = [&out](const std::string& s) { out += (out.empty() ? "" : "; ") + s; };
     if (f.abMode != 3)
@@ -548,8 +554,8 @@ inline std::string round5_test_problems(const Round5TestFacts& f) {
         add("DLSS not built in (NGX stubs)");
     if (!f.checkOn)
         add("acc_rt_check is off");
-    for (int k = 0; k < 5; ++k)
-        if (!f.keys[k] && k != 2)  // (acc_rt_upload_ring: left out, not required)
+    for (int k = 0; k < Round5TestFacts::kFixes; ++k)
+        if (!f.keys[k] && k != 2)  // (acc_rt_upload_ring: left out, not required; fog_twin_keep: default 1, asked for)
             add(std::string(kFix[k]) + "=0");
     if (!f.full)
         return out;
@@ -565,14 +571,167 @@ inline std::string round5_test_problems(const Round5TestFacts& f) {
         if (!f.exact[ph])
             add(std::string("no exact compare in \"") + round5_phase_name(ph) + "\"");
     }
-    for (int k = 0; k < 5; ++k) {
+    for (int k = 0; k < Round5TestFacts::kFixes; ++k) {
         for (int ph = 0; ph < 2; ++ph)
             if (f.uses[ph][k])
                 add(std::string(kFix[k]) + " ran in \"" + round5_phase_name(ph) + "\"");
-        if (f.keys[k] && k != 2 && !f.uses[2][k])
+        if (f.keys[k] && required(k) && !f.uses[2][k])
             add(std::string(kFix[k]) + " didn't run in \"Round 5 ON\"");
     }
     return out;
 }
+
+// ---- acccpu3's diagnostics (pure: tested offline in acc_rt_diag_test) ----------------------------------------------
+
+// A draw's class for "acc rt cb by class:": what the 2026-12-03 census found the cut's one-eye draws to be. `pair`: a
+// two-eye draw (MVR/SMVR/instanced); `count`: its vertex or index count; `rtCount`: the targets bound; `depth`: a depth
+// target bound. Dispatches are their own class.
+enum DrawClass : int { kClassPair, kClassFullScreen, kClassBox36, kClassDepthOnly, kClassVolume, kClassScene, kClassDispatch, kClassCount };
+inline const char* draw_class_name(int c) {
+    static const char* const kNames[kClassCount] = {"two-eye", "full-screen", "36-vertex depth-only boxes", "other depth-only",
+                                                    "lights/decals (1-3 targets)", "scene (4+ targets)", "dispatches"};
+    return c >= 0 && c < kClassCount ? kNames[c] : "?";
+}
+inline int draw_class(bool dispatch, bool pair, unsigned count, int rtCount, bool depth) {
+    if (dispatch)
+        return kClassDispatch;
+    if (pair)
+        return kClassPair;
+    if (count <= 6 && !depth)
+        return kClassFullScreen;
+    if (rtCount == 0)
+        return count == 36 ? kClassBox36 : kClassDepthOnly;
+    return rtCount >= 4 ? kClassScene : kClassVolume;
+}
+
+// The light gate's depth bands (UE's reversed-Z, infinite far plane: view distance = near plane / depth): near (the
+// cockpit, under 1.5 m), mid (the track close by, under 30 m), far (scenery past 30 m), sky (depth 0).
+enum DepthBand : int { kBandNear, kBandMid, kBandFar, kBandSky, kBandCount };
+inline const char* depth_band_name(int b) {
+    static const char* const kNames[kBandCount] = {"near", "mid", "far", "sky"};
+    return b >= 0 && b < kBandCount ? kNames[b] : "?";
+}
+inline int depth_band(float depth, double nearPlaneCm) {
+    if (!(depth > 0))
+        return kBandSky;
+    const double cm = (nearPlaneCm > 0 ? nearPlaneCm : 10.0) / depth;
+    return cm < 150 ? kBandNear : cm < 3000 ? kBandMid : kBandFar;
+}
+
+// Per band: the focus view's and the eye's colour sums at the same points (r, g, b), their count.
+struct BandSums {
+    double f[kBandCount][3] = {}, e[kBandCount][3] = {};
+    uint64_t n[kBandCount] = {};
+    void add(int band, const float* cf, const float* ce) {
+        for (int c = 0; c < 3; ++c) {
+            f[band][c] += cf[c];
+            e[band][c] += ce[c];
+        }
+        ++n[band];
+    }
+    // The focus/eye ratio of channel c (3: r + g + b) in a band; 0 without light.
+    double ratio(int band, int c) const {
+        double a = 0, b = 0;
+        for (int k = 0; k < 3; ++k)
+            if (c == 3 || c == k) {
+                a += f[band][k];
+                b += e[band][k];
+            }
+        return b > 1e-9 ? a / b : 0;
+    }
+    // The channel furthest from 1 (signed, -1 none): what "OFF BY" names
+    double worst_off(int band, int* channel = nullptr) const {
+        double w = 0;
+        int at = -1;
+        for (int c = 0; c < 3; ++c) {
+            const double r = ratio(band, c);
+            if (r > 0 && std::fabs(r - 1) > std::fabs(w))
+                w = r - 1, at = c;
+        }
+        if (channel)
+            *channel = at;
+        return w;
+    }
+};
+// The band ratios over a phase: each gate's ratio (per channel) summed, and the worst (furthest from 1, signed)
+struct BandTally {
+    double sum[kBandCount][3] = {}, worst[kBandCount] = {};
+    uint64_t n[kBandCount] = {};
+    void add(const BandSums& s, uint64_t minPoints = 16) {
+        for (int b = 0; b < kBandCount; ++b) {
+            if (s.n[b] < minPoints || s.ratio(b, 3) <= 0)
+                continue;
+            for (int c = 0; c < 3; ++c)
+                sum[b][c] += s.ratio(b, c);
+            ++n[b];
+            const double w = s.worst_off(b);
+            if (std::fabs(w) > std::fabs(worst[b]))
+                worst[b] = w;
+        }
+    }
+};
+
+// "acc rt state repeat:" one draw's bound-state signature against the last draw's: repeats in a row, the longest run
+struct RepeatRun {
+    uint64_t last = 0, draws = 0, repeats = 0, run = 0, longest = 0;
+    bool have = false;
+    void add(uint64_t sig) {
+        ++draws;
+        if (have && sig == last) {
+            ++repeats;
+            ++run;
+            longest = run > longest ? run : longest;
+        } else {
+            run = 0;
+        }
+        last = sig;
+        have = true;
+    }
+    void cut() { have = false; run = 0; }  // (another kind of draw between: not "in a row")
+};
+
+// Which floats a rewrite changed: per float index, the times it changed and a value seen before and after
+struct ChangedFloats {
+    struct At {
+        uint64_t times = 0;
+        float was = 0, now = 0;
+    };
+    std::vector<At> at;
+    uint64_t rewrites = 0, unchanged = 0, floatsChanged = 0;
+    void add(const float* src, const float* out, size_t n) {
+        if (at.size() < n)
+            at.resize(n);
+        ++rewrites;
+        size_t k = 0;
+        for (size_t i = 0; i < n; ++i)
+            if (std::memcmp(&src[i], &out[i], 4) != 0) {
+                ++k;
+                if (at[i].times++ == 0) {
+                    at[i].was = src[i];
+                    at[i].now = out[i];
+                }
+            }
+        floatsChanged += k;
+        unchanged += k ? 0 : 1;
+    }
+    // The `top` floats changed most: "[c3.y] 355 (0.5 -> 0.31)", by count
+    std::string text(size_t top) const {
+        std::vector<size_t> idx;
+        for (size_t i = 0; i < at.size(); ++i)
+            if (at[i].times)
+                idx.push_back(i);
+        std::sort(idx.begin(), idx.end(), [this](size_t a, size_t b) { return at[a].times > at[b].times || (at[a].times == at[b].times && a < b); });
+        std::string out;
+        for (size_t k = 0; k < idx.size() && k < top; ++k) {
+            char part[96];
+            std::snprintf(part, sizeof(part), "%s[c%zu.%c] %llu (%.6g -> %.6g)", out.empty() ? "" : ", ", idx[k] / 4,
+                          "xyzw"[idx[k] % 4], static_cast<unsigned long long>(at[idx[k]].times), at[idx[k]].was, at[idx[k]].now);
+            out += part;
+        }
+        if (idx.size() > top)
+            out += ", " + std::to_string(idx.size() - top) + " more floats";
+        return out.empty() ? "none" : out;
+    }
+};
 
 }  // namespace acc::rt
