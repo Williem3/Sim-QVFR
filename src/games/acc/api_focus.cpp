@@ -143,7 +143,13 @@ const char* const kAbGroupName[kAbGroups] = {"ON", "without the scene draws", "w
                                              "without any draw, upload or bind (clears kept)",
                                              "interleaved (the two-eye draws not batched)"};
 void flush_batch(int why);               // the batched two-eye draws executed (why: kFlushWhy)
-bool postPhase = false;                  // ACC's post chain's twins swapped in (swap_phase)
+// [experiment] acc_rt_mvr_sticky: the MVR state kept across back-to-back MVR draws put back (why: StickyWhy)
+enum StickyWhy {
+    kStickyNotMvr, kStickyNotCut, kStickyLegacy, kStickyTargets, kStickyClear, kStickyDispatch, kStickyMap,
+    kStickyBind, kStickyOurWork, kStickyFrameEnd, kStickyOtherDraw, kStickyWhyCount
+};
+void sticky_flush(int why);
+bool postPhase = false;                 // ACC's post chain's twins swapped in (swap_phase)
 // MVR stage 2: the focus views' prepass and base pass come from the room (ACC's draws with their focus views, the rest
 // redrawn into the room), copied into the twins after them; roomPhase: a redraw into the room (its Views' rectangles
 // in the room, the game's own targets and buffer size).
@@ -1693,6 +1699,7 @@ void on_clear_depth(ID3D11DeviceContext*, ID3D11DepthStencilView* dsv, UINT flag
     std::lock_guard guard(mutex);
     ObserverClock clock(windowObserverMs);
     new_frame_if_needed();
+    sticky_flush(kStickyClear);
     struct BeginAtEnd {
         ID3D11DepthStencilView* v;
         ~BeginAtEnd() {
@@ -1717,6 +1724,7 @@ void on_clear_target(ID3D11DeviceContext*, ID3D11RenderTargetView* rtv, const FL
     std::lock_guard guard(mutex);
     ObserverClock clock(windowObserverMs);
     new_frame_if_needed();
+    sticky_flush(kStickyClear);
     struct BeginAtEnd {
         ID3D11RenderTargetView* v;
         ~BeginAtEnd() {
@@ -9789,6 +9797,7 @@ const char* const kFlushWhy[8] = {"targets", "a write", "a clear", "a dispatch",
                                   "the twins made again", "the A/B"};
 
 void flush_batch(int why) {
+    sticky_flush(kStickyOurWork);  // (our work on the context, and the lists' draws, never under the MVR state)
     if (!batch.draws)
         return;
     const double executeT0 = qpc_ms();
@@ -10241,6 +10250,7 @@ void on_targets(ID3D11DeviceContext*, UINT count, ID3D11RenderTargetView* const*
     if (periphery_dlaa_in_eval())
         return;  // NGX's own calls inside ACC's DLSS
     std::lock_guard guard(mutex);
+    sticky_flush(kStickyTargets);
     end_game_piece(context1.Get());
     gbRtCount = 0;
     for (UINT i = 0; rtvs && i < count; ++i)
@@ -10369,6 +10379,7 @@ struct FastCut {
     UINT lo[2] = {}, hi[2] = {};  // the slots set per stage: [lo, hi)
     uint32_t fogSrvSlots = 0;     // pixel shader slots given the cut's fog volume
     bool mvr = false;             // drawn with its focus views (NVIDIA's two views): put back after
+    bool mvrSticky = false;       // acc_rt_mvr_sticky: the two views, viewports, scissors, VS and b13 left (MvrSticky)
     ComPtr<ID3D11VertexShader> mvrVs;
     bool mvrRsSet = false;        // its rasterizer state biased (a depth-testing draw): the game's put back after
     ComPtr<ID3D11RasterizerState> mvrRs;
@@ -10384,6 +10395,53 @@ struct FastCut {
     ComPtr<ID3D11Buffer> posGameCb;
     UINT posSlot = 12;
 } fastCut;
+
+// [experiment] acc_rt_mvr_sticky: what the last MVR draw left set for the next one (restore_cut_bound skips putting
+// these back; sticky_flush does, once, before anything that isn't the next MVR draw). The vertex shader left bound is
+// our twin: a draw that reads it back takes `gameVs` for the game's (the game's own bind replaces it, seen as the twin
+// no longer bound).
+struct MvrSticky {
+    bool active = false;
+    bool twoViews = false;  // NVIDIA's two views left on (NVIDIA's MVR; SMVR: none)
+    bool vpLive = false, scLive = false;  // our three viewports / scissors still in the context (the game set none since)
+    ID3D11VertexShader* twin = nullptr;   // our twin left bound (held by mvrTwins)
+    ComPtr<ID3D11VertexShader> gameVs;    // the game's, put back while the twin is still bound
+    ID3D11Buffer* cb13 = nullptr;         // our VS b13 left set (mvrRemapCb or a variant: held by us)
+    D3D11_VIEWPORT vp[3] = {};
+    D3D11_RECT sc[3] = {};
+} mvrSticky;
+const char* const kStickyWhy[kStickyWhyCount] = {"a draw that isn't MVR", "a draw outside the cut", "the legacy path",
+                                                 "targets", "a clear", "a dispatch", "a write", "a bind (VS b13, ClearState)",
+                                                 "our work", "the frame's end", "an indirect draw or command list"};
+void sticky_flush(int why) {
+    MvrSticky& s = mvrSticky;
+    if (!s.active)
+        return;
+    const uint64_t t0 = rt::ticks();
+    s.active = false;
+    hooks::Bypass through;  // (outside an observer too: the frame's end)
+    ID3D11DeviceContext1* c = context1.Get();
+    if (s.twoViews)
+        simqvfr::nvapi::set_two_views(c, false);
+    ComPtr<ID3D11VertexShader> cur;
+    c->VSGetShader(&cur, nullptr, nullptr);
+    if (cur.Get() == s.twin)
+        c->VSSetShader(s.gameVs.Get(), nullptr, 0);
+    ID3D11Buffer* none = nullptr;
+    c->VSSetConstantBuffers(13, 1, &none);
+    if (s.vpLive)
+        c->RSSetViewports(gb.nVp, gb.vp);
+    if (s.scLive && gb.nSc)
+        c->RSSetScissorRects(gb.nSc, gb.sc);
+    s.twoViews = s.vpLive = s.scLive = false;
+    s.twin = nullptr;
+    s.cb13 = nullptr;
+    s.gameVs.Reset();
+    ++rtw.stickyFlushes;
+    if (why >= 0 && why < kStickyWhyCount)
+        ++rtw.flushWhy[why];
+    rtw.stickyFlushTicks += rt::ticks() - t0;
+}
 std::unordered_map<ID3D11ShaderResourceView*, bool> srvIsFog;  // ACC's views: on a fog volume (cut twins swapped in)
 double cutFastMs = 0, cutLegacyMs = 0;  // this window, per path (the A/B)
 uint64_t cutFastDraws = 0, cutLegacyDraws = 0, cutSlotsWorked = 0, cutSlotsSet = 0;
@@ -10428,8 +10486,21 @@ void read_bindings_back(ID3D11DeviceContext* context) {
 
 void on_bind(ID3D11DeviceContext*, hooks::Entry entry, UINT start, UINT count, void* const* items, const UINT* first,
              const UINT* num) {
+    const uint64_t b0 = rt::ticks();
     std::lock_guard guard(mutex);
+    struct BindLap {  // "acc rt cut hooks besides:" (the bindings' bookkeeping)
+        uint64_t t0;
+        ~BindLap() {
+            rtw.hookBind += rt::ticks() - t0;
+            ++rtw.hookBinds;
+        }
+    } bindLap{b0};
     using E = hooks::Entry;
+    // acc_rt_mvr_sticky: the game's own VS b13 (ours there now) or ClearState: our MVR state put back first
+    if (mvrSticky.active && (entry == E::kClearState ||
+                             ((entry == E::kVSSetConstantBuffers || entry == E::kVSSetConstantBuffers1) && start <= 13 &&
+                              start + count > 13)))
+        sticky_flush(kStickyBind);
     if (entry == E::kClearState) {
         gb = GameBindings{};
         gb.frame = fs.frame;  // all unbound: nothing to read back
@@ -10463,7 +10534,14 @@ void on_bind(ID3D11DeviceContext*, hooks::Entry entry, UINT start, UINT count, v
 }
 
 bool on_viewports_seen(ID3D11DeviceContext*, UINT count, const D3D11_VIEWPORT* in, D3D11_VIEWPORT*) {
+    const uint64_t v0 = rt::ticks();
     std::lock_guard guard(mutex);
+    mvrSticky.vpLive = false;  // (acc_rt_mvr_sticky: the game's own replace ours: nothing of ours to put back there)
+    ++rtw.hookVps;
+    struct VpLap {
+        uint64_t t0;
+        ~VpLap() { rtw.hookVp += rt::ticks() - t0; }
+    } vpLap{v0};
     gb.nVp = std::min<UINT>(count, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE);
     if (in)
         std::memcpy(gb.vp, in, sizeof(D3D11_VIEWPORT) * gb.nVp);
@@ -10472,7 +10550,14 @@ bool on_viewports_seen(ID3D11DeviceContext*, UINT count, const D3D11_VIEWPORT* i
     return false;
 }
 bool on_scissors_seen(ID3D11DeviceContext*, UINT count, const D3D11_RECT* in, D3D11_RECT*) {
+    const uint64_t v0 = rt::ticks();
     std::lock_guard guard(mutex);
+    mvrSticky.scLive = false;  // (acc_rt_mvr_sticky: as the viewports)
+    ++rtw.hookVps;
+    struct VpLap {
+        uint64_t t0;
+        ~VpLap() { rtw.hookVp += rt::ticks() - t0; }
+    } vpLap{v0};
     gb.nSc = std::min<UINT>(count, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE);
     if (in)
         std::memcpy(gb.sc, in, sizeof(D3D11_RECT) * gb.nSc);
@@ -10610,6 +10695,7 @@ bool mvr_ready() {
     const D3D11_BUFFER_DESC bd = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
     const bool nvidia = sup.xyzw && !mvrForceSoftware;
     mvrInstancing = !nvidia && options3;
+    mvr_plan_stale();
     mvrReady = (nvidia || mvrInstancing) && SUCCEEDED(device->CreateBuffer(&bd, nullptr, &mvrRemapCb));
     simqvfr::logf("acc api focus: MVR: NVAPI loaded %d, two views with an own position (XYZW) %d (status %d %s); the "
                   "viewport from any shader (D3D11_OPTIONS3) %d%s: %s",
@@ -10820,6 +10906,7 @@ void mvr_remap_update() {
         }
         for (int k = 1; k < 4; ++k) {
             if (!mvrVariantCb[k]) {
+                mvr_plan_stale();
                 const D3D11_BUFFER_DESC bd = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
                 device->CreateBuffer(&bd, nullptr, &mvrVariantCb[k]);
             }
@@ -11101,6 +11188,7 @@ void main(float4 pos : SV_Position) {
     if (unzoomed) {  // that shader's draws go to the room's redraws from now on (the capture's fix, checked in the same run)
         mvrTwins[gameVs].Reset();
         mvrShunned.insert(gameVs);
+        mvr_plan_stale();
     }
     {
         static std::unordered_map<ID3D11VertexShader*, std::pair<unsigned, unsigned>> tally;  // zoomed, unzoomed
@@ -12057,6 +12145,328 @@ void room_to_twins() {
 }
 
 // The cut from the bindings the game made: true when this draw was cut (fastCut holds what to put back).
+// [experiment] acc_rt_mvr_plan: an MVR draw's resolved twins by (vertex shader, pixel shader, input layout); all stale
+// when mvrPlanSerial moves (a shader shunned, the variants' buffers made, the leaf-edge or position settings, a session)
+struct MvrPlan {
+    ID3D11VertexShader* twin = nullptr;  // mvr_twin(vs)
+    bool layoutOk = true;                // SMVR: smvr_layout's answer, and its twin
+    ID3D11InputLayout* layoutTwin = nullptr;
+    ID3D11Buffer* variantCb = nullptr;   // mvrVariant's buffer, or null (mvrRemapCb)
+    ID3D11PixelShader* leaf = nullptr;   // leaf_twin(ps), its bias slot and code
+    UINT leafSlot = 13;
+    const std::vector<uint8_t>* leafCode = nullptr;
+    bool posDone[2] = {false, false};    // the position twin made from [0] the game's shader, [1] the leaf twin
+    ID3D11PixelShader* pos[2] = {nullptr, nullptr};
+    UINT posSlot[2] = {12, 12};
+};
+std::unordered_map<rt::PlanKey, rt::Serialed<MvrPlan>, rt::PlanKeyHash> mvrPlans;
+uint64_t boxesDecidedFrame = ~0ull;  // this frame's boxes decided (acc_rt_mvr_plan: decide_boxes once a frame)
+// The old way's answers for the check (acc_rt_check), as the plan holds them
+MvrPlan mvr_plan_old(ID3D11VertexShader* vs, ID3D11PixelShader* ps, ID3D11InputLayout* layout) {
+    MvrPlan p;
+    p.twin = vs ? mvr_twin(vs) : nullptr;
+    if (p.twin && mvrInstancing)
+        p.layoutOk = smvr_layout(layout, &p.layoutTwin);
+    if (const auto v = mvrVariant.find(vs); v != mvrVariant.end() && v->second > 0 && mvrVariantCb[v->second])
+        p.variantCb = mvrVariantCb[v->second].Get();
+    if (!p.twin)
+        return p;  // (no MVR draw: its pixel shader's twins are never asked for, as before)
+    p.leaf = leaf_twin(ps, &p.leafSlot);
+    if (p.leaf)
+        if (const auto lt = leafTwins.find(ps); lt != leafTwins.end() && !lt->second.code.empty())
+            p.leafCode = &lt->second.code;
+    return p;
+}
+ID3D11PixelShader* mvr_plan_pos(MvrPlan& p, ID3D11PixelShader* gamePs, bool onLeaf, UINT& slot) {
+    const int k = onLeaf ? 1 : 0;
+    if (!p.posDone[k]) {
+        p.posDone[k] = true;
+        p.pos[k] = pos_twin(onLeaf ? p.leaf : gamePs, onLeaf ? p.leafCode : nullptr, &p.posSlot[k]);
+    }
+    slot = p.posSlot[k];
+    return p.pos[k];
+}
+MvrPlan* mvr_plan(ID3D11VertexShader* vs, ID3D11PixelShader* ps, ID3D11InputLayout* layout) {
+    const uint64_t t0 = rt::ticks();
+    rt::Serialed<MvrPlan>& e = mvrPlans[rt::PlanKey{vs, ps, layout}];
+    const bool hit = e.fresh(mvrPlanSerial);
+    if (!hit) {
+        e.value = mvr_plan_old(vs, ps, layout);
+        e.serial = mvrPlanSerial;
+        ++rtw.planMisses;
+    } else {
+        ++rtw.planHits;
+    }
+    rtw.planTicks += rt::ticks() - t0;
+    if (hit && rt_check_now(1)) {
+        MvrPlan o = mvr_plan_old(vs, ps, layout);
+        UINT s0 = 0, s1 = 0;
+        ID3D11PixelShader* posOld = pos_twin(ps, nullptr, &s0);
+        ID3D11PixelShader* posNew = mvr_plan_pos(e.value, ps, false, s1);
+        const bool same = o.twin == e.value.twin && o.layoutOk == e.value.layoutOk && o.layoutTwin == e.value.layoutTwin &&
+                          o.variantCb == e.value.variantCb && o.leaf == e.value.leaf && o.leafSlot == e.value.leafSlot &&
+                          o.leafCode == e.value.leafCode && posOld == posNew && s0 == s1;
+        char what[200];
+        std::snprintf(what, sizeof(what), "MVR plan (vs %p ps %p): twin %p/%p, leaf %p/%p, position %p/%p, layout %p/%p",
+                      static_cast<void*>(vs), static_cast<void*>(ps), static_cast<void*>(e.value.twin),
+                      static_cast<void*>(o.twin), static_cast<void*>(e.value.leaf), static_cast<void*>(o.leaf),
+                      static_cast<void*>(posNew), static_cast<void*>(posOld), static_cast<void*>(e.value.layoutTwin),
+                      static_cast<void*>(o.layoutTwin));
+        rtCheckPlan.note(same, what);
+    }
+    return &e.value;
+}
+bool decide_boxes_r4(ID3D11Buffer* const* cbs, int n) {
+    const uint64_t now = frame.load(std::memory_order_relaxed);
+    if (rt_mvr_plan() && boxesDecidedFrame == now && eyes[0].valid && eyes[1].valid && eyes[0].frame == now &&
+        eyes[1].frame == now) {
+        ++rtw.boxesSkipped;  // (decided: a later View of this frame only counts as another's, focus_for)
+        return true;
+    }
+    const bool ok = decide_boxes(cbs, n);
+    if (ok)
+        boxesDecidedFrame = now;
+    return ok;
+}
+
+// Round 4's MVR draw (acc_rt_mvr_plan and/or acc_rt_mvr_sticky on): the round 3 branch's work with the twins from the
+// plan and the state the last MVR draw left (sticky) set only where it differs. False: not drawn with its focus views
+// (the plain cut follows, the sticky state put back before it).
+bool mvr_draw_r4(ID3D11DeviceContext* context, UINT instances, const D3D11_VIEWPORT* cv, rt::Laps& laps) {
+    FastCut& f = fastCut;
+    MvrSticky& s = mvrSticky;
+    const bool planOn = rt_mvr_plan();
+    const bool stickyOn = rt_mvr_sticky() && !dumpNow && !mvrIsolate;
+    if (!stickyOn)
+        sticky_flush(kStickyNotMvr);
+    ComPtr<ID3D11VertexShader> vs;
+    context->VSGetShader(&vs, nullptr, nullptr);
+    const bool twinStillBound = s.active && vs.Get() == s.twin;
+    if (twinStillBound)
+        vs = s.gameVs;  // (the game bound no other since: its own is the one we put aside)
+    ComPtr<ID3D11GeometryShader> gs;
+    ComPtr<ID3D11HullShader> hs;
+    ComPtr<ID3D11DomainShader> ds;
+    context->GSGetShader(&gs, nullptr, nullptr);
+    context->HSGetShader(&hs, nullptr, nullptr);
+    context->DSGetShader(&ds, nullptr, nullptr);
+    laps.lap(rtw.cutMvrGets);
+    const bool stages = gs || hs || ds;
+    if (stages) {
+        ++(ds || hs ? mvrTessellated : mvrGeometry);
+        vs.Reset();
+    }
+    ComPtr<ID3D11InputLayout> gameLayout;
+    ComPtr<ID3D11PixelShader> gamePs;
+    MvrPlan* plan = nullptr;
+    ID3D11VertexShader* twin = nullptr;
+    ID3D11InputLayout* layoutTwin = nullptr;
+    if (planOn) {
+        if (vs) {
+            if (mvrInstancing) {
+                laps.lap(rtw.cutMvrLookups);
+                context->IAGetInputLayout(&gameLayout);
+            }
+            context->PSGetShader(&gamePs, nullptr, nullptr);
+            laps.lap(rtw.cutMvrGets);
+            plan = mvr_plan(vs.Get(), gamePs.Get(), gameLayout.Get());
+            twin = plan->twin;
+            if (twin && mvrInstancing) {
+                layoutTwin = plan->layoutTwin;
+                if (!plan->layoutOk) {
+                    ++smvrNoLayout;
+                    twin = nullptr;
+                }
+            }
+        }
+    } else {  // (the plan off: round 3's lookups)
+        twin = vs ? mvr_twin(vs.Get()) : nullptr;
+        if (twin && mvrInstancing) {
+            laps.lap(rtw.cutMvrLookups);
+            context->IAGetInputLayout(&gameLayout);
+            laps.lap(rtw.cutMvrGets);
+            if (!smvr_layout(gameLayout.Get(), &layoutTwin)) {
+                ++smvrNoLayout;
+                twin = nullptr;
+            }
+        }
+    }
+    if (twin && !decide_boxes_r4(gb.cb[0], kSlots)) {
+        ++mvrBoxesNotReady;
+        twin = nullptr;
+    }
+    laps.lap(rtw.cutMvrLookups);
+    if (!twin || !room_fits()) {
+        if (!twin && !stages)
+            ++mvrNoTwin;
+        laps.lap(rtw.cutMvrLookups);
+        return false;
+    }
+    mvr_remap_update();
+    ID3D11Buffer* variantCb = nullptr;
+    if (plan) {
+        variantCb = plan->variantCb;
+    } else if (const auto v = mvrVariant.find(vs.Get()); v != mvrVariant.end() && v->second > 0 && mvrVariantCb[v->second]) {
+        variantCb = mvrVariantCb[v->second].Get();
+    }
+    if (roomTargetsSerial != gbTargetsSerial) {  // the room: cleared once a frame per target, targets noted
+        sticky_flush(kStickyTargets);  // (room_clear: our own work)
+        roomTargetsSerial = gbTargetsSerial;
+        ID3D11RenderTargetView* rt[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+        ID3D11DepthStencilView* roomDs = nullptr;
+        context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rt, &roomDs);
+        for (ID3D11RenderTargetView* v : rt)
+            if (v) {
+                room_clear(v);
+                room_note_target(v);
+            }
+        room_note_target(roomDs);
+        release_all(reinterpret_cast<ID3D11View* const*>(rt), D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT);
+        if (roomDs)
+            roomDs->Release();
+    }
+    if (gbRtCount >= 3 && roomInputsSerial != gb.psSrvSerial) {  // the pass's twinned inputs in the room
+        sticky_flush(kStickyOurWork);  // (room_inputs: our own copies)
+        roomInputsSerial = gb.psSrvSerial;
+        room_inputs(gb.psSrv, GameBindings::kSrvs);
+    }
+    mvrRoomDirty = true;
+    drawWasMvr = true;
+    laps.lap(rtw.cutMvrLookups);
+    ID3D11Buffer* rcb = variantCb ? variantCb : mvrRemapCb.Get();
+    const bool keepVs = stickyOn && s.active && twinStillBound && s.twin == twin;
+    if (!keepVs)
+        context->VSSetShader(twin, nullptr, 0);
+    if (!(stickyOn && s.active && s.cb13 == rcb))
+        context->VSSetConstantBuffers(13, 1, &rcb);
+    else
+        ++rtw.stickySetsSkipped;
+    laps.lap(rtw.cutMvrSets);
+    {  // the focus views' leaf edges: the discard twin, biased inside the room only (per draw: put back after it)
+        if (!gamePs)
+            context->PSGetShader(&gamePs, nullptr, nullptr);
+        laps.lap(rtw.cutMvrGets);
+        UINT leafSlot = 13;
+        const int leafCls = leaf_class(instances, 1, true);
+        ID3D11PixelShader* lt = plan ? plan->leaf : leaf_twin(gamePs.Get(), &leafSlot);
+        if (plan)
+            leafSlot = plan->leafSlot;
+        if (lt && leafMipPercent[leafCls] > 0) {
+            leaf_update(mvr_room_x(), pair_width(), focusH);
+            if (leafCbRoom[leafCls]) {
+                ++leafBinds[leafCls];
+                f.leafPs = gamePs;
+                f.leafSlot = leafSlot;
+                context->PSGetConstantBuffers(leafSlot, 1, f.leafCb13.ReleaseAndGetAddressOf());
+                context->PSSetShader(lt, nullptr, 0);
+                ID3D11Buffer* cb = leafCbRoom[leafCls].Get();
+                context->PSSetConstantBuffers(leafSlot, 1, &cb);
+                f.leaf = true;
+            }
+        }
+        if (posRemapOn && pos_cb_update()) {
+            laps.lap(rtw.cutMvrLookups);
+            UINT posSlot = 12;
+            ID3D11PixelShader* pt = nullptr;
+            if (plan) {
+                pt = mvr_plan_pos(*plan, gamePs.Get(), f.leaf, posSlot);
+            } else {
+                ComPtr<ID3D11PixelShader> bound;
+                context->PSGetShader(&bound, nullptr, nullptr);
+                laps.lap(rtw.cutMvrGets);
+                const std::vector<uint8_t>* code = nullptr;
+                if (f.leaf)
+                    if (const auto l = leafTwins.find(gamePs.Get()); l != leafTwins.end() && !l->second.code.empty())
+                        code = &l->second.code;
+                pt = pos_twin(bound.Get(), code, &posSlot);
+            }
+            if (pt) {
+                f.pos = true;
+                f.posGamePs = gamePs;
+                f.posSlot = posSlot;
+                context->PSGetConstantBuffers(posSlot, 1, f.posGameCb.ReleaseAndGetAddressOf());
+                context->PSSetShader(pt, nullptr, 0);
+                ID3D11Buffer* cb = posCb.Get();
+                context->PSSetConstantBuffers(posSlot, 1, &cb);
+            }
+        }
+    }
+    laps.lap(rtw.cutMvrLookups);
+    if (mvrInstancing) {
+        f.smvr = true;
+        if (layoutTwin) {
+            f.smvrLayout = gameLayout;
+            f.smvrLayoutSet = true;
+            context->IASetInputLayout(layoutTwin);
+        }
+    } else if (!(stickyOn && s.active && s.twoViews)) {
+        laps.lap(rtw.cutMvrSets);
+        simqvfr::nvapi::set_two_views(context, true);
+        laps.lap(rtw.cutNvOn);
+    }
+    D3D11_VIEWPORT two[3] = {cv[0], cv[0], cv[0]};
+    two[1].TopLeftX = static_cast<float>(mvr_room_x());
+    two[1].TopLeftY = 0;
+    two[1].Width = static_cast<float>(pair_width());
+    two[1].Height = static_cast<float>(focusH);
+    two[2] = two[1];  // the same pair transform; each focus view clipped to its own rectangle by its scissor
+    D3D11_RECT sc[3] = {
+        {static_cast<LONG>(two[0].TopLeftX), static_cast<LONG>(two[0].TopLeftY),
+         static_cast<LONG>(two[0].TopLeftX + two[0].Width), static_cast<LONG>(two[0].TopLeftY + two[0].Height)}};
+    mvr_focus_scissors(mvr_room_x(), sc + 1);
+    if (!(stickyOn && s.active && s.vpLive && std::memcmp(two, s.vp, sizeof(two)) == 0))
+        context->RSSetViewports(3, two);
+    else
+        ++rtw.stickySetsSkipped;
+    if (!(stickyOn && s.active && s.scLive && std::memcmp(sc, s.sc, sizeof(sc)) == 0))
+        context->RSSetScissorRects(3, sc);
+    else
+        ++rtw.stickySetsSkipped;
+    laps.lap(rtw.cutMvrSets);
+    if (stickyOn) {
+        if (s.active)
+            ++rtw.stickyKept;
+        // (kept across draws from here: restore_cut_bound leaves these for the next MVR draw)
+        s.active = true;
+        s.twoViews = !mvrInstancing;
+        s.vpLive = s.scLive = true;
+        s.twin = twin;
+        s.gameVs = vs;
+        s.cb13 = rcb;
+        std::memcpy(s.vp, two, sizeof(two));
+        std::memcpy(s.sc, sc, sizeof(sc));
+        if (rt_check_now(2)) {  // the context holds what the old way would have set for this draw
+            ComPtr<ID3D11VertexShader> nowVs;
+            context->VSGetShader(&nowVs, nullptr, nullptr);
+            ID3D11Buffer* nowCb = nullptr;
+            context->VSGetConstantBuffers(13, 1, &nowCb);
+            D3D11_VIEWPORT nowVp[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+            UINT nv = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+            context->RSGetViewports(&nv, nowVp);
+            D3D11_RECT nowSc[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+            UINT ns = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+            context->RSGetScissorRects(&ns, nowSc);
+            const bool same = nowVs.Get() == twin && nowCb == rcb && nv == 3 && ns == 3 &&
+                              std::memcmp(nowVp, two, sizeof(two)) == 0 && std::memcmp(nowSc, sc, sizeof(sc)) == 0;
+            char what[200];
+            std::snprintf(what, sizeof(what), "sticky MVR draw: vs %p (want %p), b13 %p (want %p), %u viewports, %u scissors%s",
+                          static_cast<void*>(nowVs.Get()), static_cast<void*>(twin), static_cast<void*>(nowCb),
+                          static_cast<void*>(rcb), nv, ns, std::memcmp(nowVp, two, sizeof(two)) ? ", viewports differ" : "");
+            if (nowCb)
+                nowCb->Release();
+            rtCheckSticky.note(same, what);
+        }
+    }
+    f.mvr = true;
+    f.mvrSticky = stickyOn;
+    f.mvrVs = vs;
+    f.active = true;
+    ++mvrDraws;
+    ++cutDraws;
+    ++cutFastDraws;
+    return true;
+}
+
 // [experiment] acc_rt_buffer_info: a two-eye draw's slot in the cut (twin_view, then the translucency parameters in the
 // pixel stage) with its shadow looked up once, and a slot with nothing to do bound as the game's while its answer's
 // inputs hold (rt::NoneVerdict). acc_rt_check: every 64th answer also made the old way.
@@ -12102,6 +12512,7 @@ ID3D11Buffer* pair_slot_info(ID3D11Buffer* b, int st) {
 
 bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
     if (gb.frame != fs.frame) {
+        sticky_flush(kStickyFrameEnd);  // (the context read back as the game left it)
         read_bindings_back(context);
         gb.frame = fs.frame;
     }
@@ -12123,7 +12534,9 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
                 if (b[st][i])
                     b[st][i]->Release();
             }
-        const bool vpBad = nv != gb.nVp || (nv && std::memcmp(v, gb.vp, sizeof(D3D11_VIEWPORT) * nv) != 0);
+        // (acc_rt_mvr_sticky: our three viewports may still be set for the next MVR draw: those aren't the game's)
+        const bool vpBad = !(mvrSticky.active && mvrSticky.vpLive) &&
+                           (nv != gb.nVp || (nv && std::memcmp(v, gb.vp, sizeof(D3D11_VIEWPORT) * nv) != 0));
         ++cutChecked;
         if (bad >= 0 || vpBad) {
             ++cutCheckMismatches;
@@ -12291,7 +12704,14 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
         cv[i] = cut_viewport(vps[i], pair ? -1 : e, level);
     // MVR: a two-eye prepass or base pass draw with its focus views, into the room (viewport 1)
     const bool mvrKind = pair && level == 0 && gbDsv && (gbRtCount == 0 || gbRtCount >= 3);
-    if (mvrActive && mvrIsolate != 2 && mvrKind && roomScale > 1.001 && focusW > 16 && gb.nVp == 1 && mvr_ready()) {
+    const bool mvrHere =
+        mvrActive && mvrIsolate != 2 && mvrKind && roomScale > 1.001 && focusW > 16 && gb.nVp == 1 && mvr_ready();
+    // round 4 (acc_rt_mvr_plan, acc_rt_mvr_sticky); dump and isolate frames keep round 3's branch (its dumps)
+    if (mvrHere && (rt_mvr_plan() || rt_mvr_sticky()) && !dumpNow && !mvrIsolate) {
+        if (mvr_draw_r4(context, instances, cv, laps))
+            return true;
+    } else if (mvrHere) {
+        sticky_flush(kStickyNotMvr);  // (round 3's branch reads the game's state back: ours put back first)
         ComPtr<ID3D11VertexShader> vs;
         context->VSGetShader(&vs, nullptr, nullptr);
         // A draw with a geometry or tessellation stage: its position comes from there, not from the vertex shader's
@@ -12465,6 +12885,7 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
             ++mvrNoTwin;
         laps.lap(rtw.cutMvrLookups);
     }
+    sticky_flush(kStickyNotMvr);  // (acc_rt_mvr_sticky: the last MVR draw's state put back before this one's)
     context->RSSetViewports(gb.nVp, cv);
     if (gb.nSc) {
         const D3D11_RECT r = {static_cast<LONG>(cv[0].TopLeftX), static_cast<LONG>(cv[0].TopLeftY),
@@ -12499,9 +12920,12 @@ void restore_cut_bound(ID3D11DeviceContext* context) {
         else
             context1->PSSetConstantBuffers1(lo, hi - lo, &gb.cb[st][lo], &gb.first[st][lo], &gb.num[st][lo]);
     }
-    context->RSSetViewports(gb.nVp, gb.vp);
-    if (gb.nSc)
-        context->RSSetScissorRects(gb.nSc, gb.sc);
+    const bool sticky = f.mvr && f.mvrSticky;  // acc_rt_mvr_sticky: these left for the next MVR draw (MvrSticky)
+    if (!sticky) {
+        context->RSSetViewports(gb.nVp, gb.vp);
+        if (gb.nSc)
+            context->RSSetScissorRects(gb.nSc, gb.sc);
+    }
     for (int i = 0; f.fogSrvSlots && i < GameBindings::kSrvs; ++i)
         if (f.fogSrvSlots & (1u << i))
             context1->PSSetShaderResources(static_cast<UINT>(i), 1, &gb.psSrv[i]);
@@ -12513,14 +12937,16 @@ void restore_cut_bound(ID3D11DeviceContext* context) {
             f.smvr = false;
             f.smvrLayoutSet = false;
             f.smvrLayout.Reset();
-        } else {
+        } else if (!sticky) {
             laps.lap(rtw.cutRestore);
             simqvfr::nvapi::set_two_views(context, false);
             laps.lap(rtw.cutNvOff);
         }
-        context->VSSetShader(f.mvrVs.Get(), nullptr, 0);
-        ID3D11Buffer* none = nullptr;
-        context->VSSetConstantBuffers(13, 1, &none);
+        if (!sticky) {
+            context->VSSetShader(f.mvrVs.Get(), nullptr, 0);
+            ID3D11Buffer* none = nullptr;
+            context->VSSetConstantBuffers(13, 1, &none);
+        }
         if (f.pos) {
             context->PSSetShader(f.posGamePs.Get(), nullptr, 0);
             ID3D11Buffer* old = f.posGameCb.Get();
@@ -12540,6 +12966,7 @@ void restore_cut_bound(ID3D11DeviceContext* context) {
         if (f.mvrRsSet)
             context->RSSetState(f.mvrRs.Get());
         f.mvr = false;
+        f.mvrSticky = false;
         f.mvrVs.Reset();
         f.mvrRsSet = false;
         f.mvrRs.Reset();
@@ -12562,16 +12989,54 @@ bool on_draw_replace(ID3D11DeviceContext* context, hooks::Entry entry, const hoo
     return true;
 }
 
-void on_draw_before(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT instances) {
-    if (periphery_dlaa_in_eval())
+// The draws round 3 never observed (indirect, DrawAuto; acc_rt_mvr_sticky hooks them, its state put back before them)
+void on_execute(ID3D11DeviceContext*, ID3D11CommandList*) {
+    if (mvrSticky.active) {
+        std::lock_guard guard(mutex);
+        sticky_flush(kStickyOtherDraw);
+    }
+}
+bool unobserved_draw(hooks::Entry e) {
+    return e == hooks::kDrawIndexedInstancedIndirect || e == hooks::kDrawInstancedIndirect || e == hooks::kDrawAuto;
+}
+void on_draw_before(ID3D11DeviceContext* context, hooks::Entry entry, UINT, UINT instances) {
+    if (unobserved_draw(entry)) {
+        if (mvrSticky.active) {
+            std::lock_guard guard(mutex);
+            sticky_flush(kStickyOtherDraw);
+        }
         return;
+    }
+    if (periphery_dlaa_in_eval()) {
+        if (mvrSticky.active) {
+            std::lock_guard guard(mutex);
+            sticky_flush(kStickyOtherDraw);
+        }
+        return;
+    }
+    const uint64_t h0 = rt::ticks();
     std::lock_guard guard(mutex);
+    const uint64_t h1 = rt::ticks();
+    rtw.hookLock += h1 - h0;
+    ++rtw.hookDraws;
     ++gameDrawsNow;
     if (instances >= 2)
         ++gamePairDrawsNow;
     ObserverClock cutClock(cutHookMs);
+    struct HookLap {  // "acc rt cut hooks besides:": this hook's time outside its pieces timed apart
+        uint64_t t0;
+        ~HookLap() { rtw.hookBefore += rt::ticks() - t0; }
+    } hookLap{h1};
+    const uint64_t n0 = rt::ticks();
     new_frame_if_needed();
+    const uint64_t n1 = rt::ticks();
+    rtw.hookNewFrame += n1 - n0;
+    struct GpuLap {
+        uint64_t t0;
+        ~GpuLap() { rtw.hookGpu += rt::ticks() - t0; }
+    };
     if (config.gpuGame && gpuTimer.sampling()) {
+        GpuLap gpuLap{rt::ticks()};
         ID3D11RenderTargetView* rt = nullptr;
         ID3D11DepthStencilView* ds = nullptr;
         context->OMGetRenderTargets(1, &rt, &ds);
@@ -12588,13 +13053,19 @@ void on_draw_before(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT insta
     }
     if (trace_frame())
         cutNote = "cut no (off now)";
-    if (!cut_now())
-        return;
-    if (!cutLegacy && !trace_frame()) {  // (trace frames keep the per-draw path: its census notes)
-        ObserverClock fastClock(cutFastMs);
-        cut_draw_bound(context, instances);
+    if (!cut_now()) {
+        sticky_flush(kStickyNotCut);
         return;
     }
+    if (!cutLegacy && !trace_frame()) {  // (trace frames keep the per-draw path: its census notes)
+        ObserverClock fastClock(cutFastMs);
+        const uint64_t c0 = rt::ticks();
+        if (!cut_draw_bound(context, instances))
+            sticky_flush(kStickyNotCut);
+        rtw.hookBefore -= rt::ticks() - c0;  // (the bound-state path: timed apart, rtw.cut*)
+        return;
+    }
+    sticky_flush(kStickyLegacy);
     ObserverClock legacyClock(cutLegacyMs);
     ++cutLegacyDraws;
     UINT nVp = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
@@ -12734,7 +13205,9 @@ void restore_cut(ID3D11DeviceContext* context) {
     release_buffers(c.ps, kSlots);
 }
 
-void on_draw_after_cut(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT, UINT) {
+void on_draw_after_cut(ID3D11DeviceContext* context, hooks::Entry entry, UINT, UINT, UINT) {
+    if (unobserved_draw(entry))
+        return;  // (round 3 never saw these: acc_rt_mvr_sticky's hook only)
     if (gamePieceOpen) {
         std::lock_guard guard(mutex);
         end_game_piece(context);
@@ -12995,7 +13468,10 @@ void on_dispatch_after_cut(ID3D11DeviceContext* context) {
     }
 }
 
+bool unobserved_draw(hooks::Entry e);
 void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
+    if (unobserved_draw(call.entry))
+        return;  // (round 3 never saw these: acc_rt_mvr_sticky's hook only)
     if (periphery_dlaa_in_eval())
         return;  // NGX's own calls inside ACC's DLSS
     std::lock_guard guard(mutex);
@@ -13964,6 +14440,7 @@ void api_focus_set_leaf_edges(int trees, int fences) {
     leafMipPercent[0] = trees;
     leafMipPercent[1] = fences;
     leafCbFrame = ~0ull;
+    mvr_plan_stale();
 }
 
 void api_focus_set_dlss(int focusScalePercent, int preset) {
@@ -15211,6 +15688,8 @@ bool cut_now_for_atlas() {
 }
 ID3D11Texture2D* api_focus_atlas(ID3D11Texture2D* const (&eyesIn)[2], const XrRect2Di (&rects)[2], float (&uv)[4][4]) {
     std::lock_guard guard(mutex);
+    if (GetCurrentThreadId() == renderThread)
+        sticky_flush(kStickyFrameEnd);  // (acc_rt_mvr_sticky: the layer's work never under our MVR state)
     if (!config.composed || !device || !context1)
         return nullptr;
     if (!haveRecord || recordFrame != fs.frame || atlasTaken == recordFrame)
@@ -15566,6 +16045,8 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
     o.bind = &on_bind;
     o.viewports = &on_viewports_seen;
     o.scissors = &on_scissors_seen;
+    if (rtMvrStickyOn)  // (acc_rt_mvr_sticky: a game's command list never runs under our MVR state)
+        o.execute = &on_execute;
     using E = hooks::Entry;
     uint32_t wanted = 0;
     for (const E e : {E::kOMSetRenderTargets, E::kOMSetRenderTargetsAndUavs, E::kDrawIndexed, E::kDraw,
@@ -15575,6 +16056,11 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
                       E::kVSSetConstantBuffers1, E::kPSSetConstantBuffers, E::kPSSetConstantBuffers1,
                       E::kCSSetConstantBuffers, E::kCSSetConstantBuffers1, E::kPSSetShaderResources, E::kClearState})
         wanted |= 1u << e;
+    // acc_rt_mvr_sticky: the draws round 3 never observed (indirect, DrawAuto) and command lists, observed only to put
+    // the MVR state back before them (unobserved_draw: nothing else of ours runs for them)
+    if (rtMvrStickyOn)
+        for (const E e : {E::kDrawIndexedInstancedIndirect, E::kDrawInstancedIndirect, E::kDrawAuto, E::kExecuteCommandList})
+            wanted |= 1u << e;
     if (!hooks::install(ctx.Get(), wanted, o)) {
         simqvfr::log_line("acc api focus: the immediate context's hooks NOT installed: off");
         return false;
@@ -15756,6 +16242,7 @@ void api_focus_frame_end() {
         return;
     hooks::rescan();
     std::lock_guard guard(mutex);
+    sticky_flush(kStickyFrameEnd);  // (acc_rt_mvr_sticky: never left past the game's frame)
     {
         hooks::Bypass through;
         end_game_piece(context1.Get());  // (a clear's piece ends before the layer's own work at the frame's end)
@@ -15966,6 +16453,7 @@ void api_focus_frame_end() {
                               (GetAsyncKeyState('P') & 0x8000);
             if (held && !pDown) {
                 posRemapOn = !posRemapOn;
+                mvr_plan_stale();
                 simqvfr::logf("acc api focus: switch P (frame %llu): MVR's focus pixels at the eye's screen position: %s",
                               static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)), posRemapOn ? "ON" : "off");
                 const int tone = posRemapOn ? 1320 : 440;
