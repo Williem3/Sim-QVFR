@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cwctype>
 #include <vector>
 
@@ -143,6 +144,66 @@ AccentColors accent_from(uint32_t rgb, bool dark) {
         a.accent = mix(a.fill, toward, step * 0.05);
     a.ring = a.accent;
     return a;
+}
+
+namespace {
+
+// [launcher] launch_counts' pairs, ids lower case, in order; a pair without a number (or a bad one) is left out.
+std::vector<std::pair<std::wstring, int>> counts_of(const std::wstring& counts) {
+    std::vector<std::pair<std::wstring, int>> pairs;
+    for (const std::wstring& item : ids_of(counts)) {
+        const size_t colon = item.find(L':');
+        if (colon == std::wstring::npos || colon == 0)
+            continue;
+        std::wstring id = item.substr(0, colon);
+        while (!id.empty() && std::iswspace(id.back()))
+            id.pop_back();
+        const int n = _wtoi(item.c_str() + colon + 1);
+        if (!id.empty() && n > 0 && std::none_of(pairs.begin(), pairs.end(), [&](const auto& p) { return p.first == id; }))
+            pairs.emplace_back(id, n);
+    }
+    return pairs;
+}
+
+std::wstring lower_of(const std::wstring& text) {
+    std::wstring lower;
+    for (const wchar_t c : text)
+        lower += static_cast<wchar_t>(std::towlower(c));
+    return lower;
+}
+
+}  // namespace
+
+int launch_count(const std::wstring& counts, const std::wstring& id) {
+    const std::wstring want = lower_of(id);
+    for (const auto& [name, n] : counts_of(counts))
+        if (name == want)
+            return n;
+    return 0;
+}
+
+std::wstring with_launch_counted(const std::wstring& counts, const std::wstring& id) {
+    std::vector<std::pair<std::wstring, int>> pairs = counts_of(counts);
+    const std::wstring want = lower_of(id);
+    auto at = std::find_if(pairs.begin(), pairs.end(), [&](const auto& p) { return p.first == want; });
+    if (at == pairs.end())
+        pairs.emplace_back(want, 1);
+    else if (at->second < 1000000000)
+        ++at->second;
+    std::wstring out;
+    for (const auto& [name, n] : pairs)
+        out += (out.empty() ? L"" : L",") + name + L":" + std::to_wstring(n);
+    return out;
+}
+
+std::vector<std::wstring> most_launched(const std::wstring& counts, const std::vector<std::wstring>& ids, size_t most) {
+    std::vector<std::wstring> ranked = ids;
+    std::stable_sort(ranked.begin(), ranked.end(), [&](const std::wstring& a, const std::wstring& b) {
+        return launch_count(counts, a) > launch_count(counts, b);
+    });
+    if (ranked.size() > most)
+        ranked.resize(most);
+    return ranked;
 }
 
 }  // namespace simqvfr::launcher

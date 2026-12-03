@@ -652,6 +652,18 @@ void session_history_checks() {
 }
 
 void game_tabs_checks() {
+    // [launcher] launch_counts: the tray menu's Run entries, the most launched first (tray.cpp).
+    check(launch_count(L"", L"lmu") == 0 && launch_count(L"lmu:12, ACE:3", L"ace") == 3 &&
+              launch_count(L"lmu:x,acc:-2", L"lmu") == 0 && launch_count(L"lmu:x,acc:-2", L"acc") == 0,
+          "launch counts: read by id (any case); a bad or missing number counts 0");
+    check(with_launch_counted(L"", L"LMU") == L"lmu:1" && with_launch_counted(L"lmu:1", L"ace") == L"lmu:1,ace:1" &&
+              with_launch_counted(L"lmu:1,ace:1", L"lmu") == L"lmu:2,ace:1" &&
+              with_launch_counted(L"lmu:junk,ace:4", L"ace") == L"ace:5",
+          "launch counts: counted one up, new ids added at 1, bad pairs dropped");
+    check(most_launched(L"ace:2,lmu:9", {L"acc", L"ace", L"lmu", L"ats", L"ets2", L"rf2"}, 5) ==
+                  std::vector<std::wstring>{L"lmu", L"ace", L"acc", L"ats", L"ets2"} &&
+              most_launched(L"", {L"acc", L"ace"}, 5) == std::vector<std::wstring>{L"acc", L"ace"},
+          "launch counts: the most launched first, at most 5; the rest (none launched) in the given order");
     // The rail: a game shown by default (installed, or an approved mod's) unless hidden; any other only when shown.
     check(rail_shows(true, L"", L"", L"idgame") && !rail_shows(true, L"idgame", L"", L"idgame") &&
               !rail_shows(false, L"", L"", L"idgame") && rail_shows(false, L"", L"idgame", L"idgame") &&

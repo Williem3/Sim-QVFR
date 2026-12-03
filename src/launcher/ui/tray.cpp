@@ -1,17 +1,21 @@
 // The system tray: the launcher's icon there while it runs (tooltip "Sim-QVFR"). Closing or minimizing the window
 // hides it there ([launcher] close_to_tray), and so does Launch once the game started ([launcher] tray_on_game_start).
-// A click (or double click, or Enter on it) brings the window back; its right-click menu has Open Sim-QVFR and Quit.
+// A click (or double click, or Enter on it) brings the window back; its right-click menu has Open Sim-QVFR, Run <game>
+// for up to five of the games with a tab (an installed mod's), the most launched first ([launcher] launch_counts), and
+// Quit.
 // The first time the window hides, a notice says the launcher still runs there ([launcher] tray_hint_shown).
 //
 // The icon goes back when Explorer restarts (its "TaskbarCreated" message) and is taken out when the window closes, so
 // no icon is left behind. A second launch while the window is hidden shows it (show_hidden_launcher).
 #include <cwchar>
 #include <string>
+#include <vector>
 
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
 
+#include "../game_tabs.h"
 #include "../settings.h"
 #include "window_state.h"
 
@@ -21,6 +25,54 @@ namespace {
 
 constexpr UINT kTrayId = 1;
 constexpr UINT kMenuOpen = 1, kMenuQuit = 2;
+constexpr UINT kMenuRunFirst = 100;  // Run <game>: kMenuRunFirst + its index in games::all_games
+constexpr size_t kMenuRunMost = 5;
+
+// start_launch got the game going (count_launch): Run from the tray leaves the window where it was then.
+bool launchedNow = false;
+
+std::wstring launch_counts() {
+    wchar_t text[1024] = {};
+    if (app.iniFound)
+        GetPrivateProfileStringW(L"launcher", L"launch_counts", L"", text, 1024, app.ini.c_str());
+    return text;
+}
+
+// Run <game>'s games: the ones with a tab (game_shown: an installed mod's), the most launched first, at most five, as
+// their index in games::all_games.
+std::vector<size_t> run_games() {
+    size_t count = 0;
+    const games::GameInfo* const* all = games::all_games(count);
+    std::vector<std::wstring> ids;
+    for (size_t i = 0; i < count; ++i)
+        if (game_shown(*all[i]))
+            ids.push_back(games::wide_id(*all[i]));
+    std::vector<size_t> out;
+    for (const std::wstring& id : most_launched(launch_counts(), ids, kMenuRunMost))
+        for (size_t i = 0; i < count; ++i)
+            if (games::wide_id(*all[i]) == id)
+                out.push_back(i);
+    return out;
+}
+
+// Run <game>: that game selected, then Launch as its button does. From the tray the window stays hidden when the game
+// starts (and comes back if it crashes, as with tray_on_game_start); anything Launch needs to ask or say (its checks, a
+// game already running, an error) shows the window.
+void run_from_tray(size_t index) {
+    size_t count = 0;
+    const games::GameInfo* const* all = games::all_games(count);
+    if (index >= count)
+        return;
+    const bool hidden = !IsWindowVisible(app.hwnd);
+    if (all[index] != &games::launcher_game())
+        select_game(static_cast<int>(index));
+    launchedNow = false;
+    launch();
+    if (hidden && launchedNow)
+        app.hiddenForGame = true;
+    else if (hidden)
+        restore_from_tray();
+}
 
 // Explorer's "the taskbar is back" (after it restarted), to every top-level window.
 UINT taskbar_created() {
@@ -78,6 +130,18 @@ void tray_menu(int x, int y) {
         return;
     AppendMenuW(menu, MF_STRING, kMenuOpen, tr(L"Open Sim-QVFR"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    const std::vector<size_t> run = run_games();
+    if (!run.empty()) {
+        size_t count = 0;
+        const games::GameInfo* const* all = games::all_games(count);
+        // A game running already: Launch would only say so (Launch checks), so its entries are greyed out.
+        const UINT state = game_running() ? MF_GRAYED : 0u;
+        for (const size_t i : run) {
+            const std::wstring label = trf(L"Run {game}", {{L"game", all[i]->shortName}});
+            AppendMenuW(menu, MF_STRING | state, kMenuRunFirst + static_cast<UINT>(i), label.c_str());
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    }
     AppendMenuW(menu, MF_STRING, kMenuQuit, tr(L"Quit"));
     SetMenuDefaultItem(menu, kMenuOpen, FALSE);
     // The menu's owner in front, or a click elsewhere doesn't close it (Shell_NotifyIcon's documented pattern), and the
@@ -92,6 +156,8 @@ void tray_menu(int x, int y) {
         restore_from_tray();
     else if (chosen == kMenuQuit)
         quit_launcher();
+    else if (chosen >= kMenuRunFirst)
+        run_from_tray(chosen - kMenuRunFirst);
 }
 
 }  // namespace
@@ -176,6 +242,16 @@ void restore_from_tray(bool activate) {
 void quit_launcher() {
     app.quitting = true;
     SendMessageW(app.hwnd, WM_CLOSE, 0, 0);  // the window's close, as the X button's was (DestroyWindow, WM_DESTROY)
+}
+
+void count_launch(const games::GameInfo& game) {
+    launchedNow = true;
+    if (!app.iniFound)
+        return;
+    // Written on its own: not a change of the settings (no Undo for it), as tray_hint_shown.
+    const std::wstring counts = with_launch_counted(launch_counts(), games::wide_id(game));
+    WritePrivateProfileStringW(L"launcher", L"launch_counts", counts.c_str(), app.ini.c_str());
+    app.iniText = ini_text();  // follow_ini: not a change made outside the launcher
 }
 
 bool show_hidden_launcher() {
