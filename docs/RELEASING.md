@@ -34,7 +34,11 @@ this guide with it.
 | **A first-party mod** (`lmu 1.0.1`, ...) | nightly players | `feature/mod-manager` | yes | `tools\publish-mod.ps1` |
 | **Unsigned nightly** | downloading by hand only | every push to `feature/mod-manager` | no | GitHub, automatically |
 
-- The nightly is **core only**: the launcher and the layer. Each game is a mod (`sim-qvfr-<id>.dll`), released on its
+- **From 2.0.0 the release is the mod line under the stable name** (`sim-qvfr-2.0.0.zip` and the installer): the
+  nightly's code with nothing held back, and no nightly is kept up beside it. Every build has the same features (games
+  as mods, the game picker, developer mode); the channel only names the package. Section 10 has the steps. The rows
+  above for Stable (`1.2.x`, games built in, from `development`) and Nightly describe the two lines up to then.
+- The release is **core only**: the launcher and the layer. Each game is a mod (`sim-qvfr-<id>.dll`), released on its
   own. Players pick their games in the launcher's game picker, which reads the **mods index** (section 11).
 - Signing always happens on the maintainer's PC. The certificate's key never goes to GitHub.
 - Nothing is ever published without a typed `yes`.
@@ -142,7 +146,8 @@ it a bug:
 
 | Tag | Assets | Made by | Who reads it |
 |---|---|---|---|
-| `v<version>` (stable, e.g. `v1.2.4-beta`) | `sim-qvfr-<version>.zip` | by hand | stable launchers' update check |
+| `v<version>` (stable up to 1.2.x, e.g. `v1.2.4-beta`) | `sim-qvfr-<version>.zip` | by hand | stable launchers' update check |
+| `v<release>` (2.0.0 and later, e.g. `v2.0.0`) | `sim-qvfr-<release>.zip`, `sim-qvfr-setup-<release>.exe`, `sqvfr-sdk-<release>.zip` | `publish-nightly.ps1 -Stable` | every launcher's update check, 1.2.x ones too |
 | `v<release>-nightly` (e.g. `v2.0.0-nightly`) | `sqvfr-nightly-<release>.zip`, `sim-qvfr-setup-<release>.exe`, `sqvfr-sdk-<release>-nightly.zip` | `publish-nightly.ps1` | nightly launchers' update check |
 | `mod-<id>-v<version>` (e.g. `mod-lmu-v1.0.1`) | `sqvfr-mod-<id>-<version>.zip` | `publish-mod.ps1`, `publish-nightly.ps1` | the mods index, Settings > Mods |
 | `mods-index` (one rolling pre-release) | `sqvfr-mods-index.json` | `tools\mods-index.ps1` | the game picker, Settings > Mods |
@@ -152,7 +157,8 @@ it a bug:
 > [!WARNING]
 > **Never attach a `sim-qvfr-*.zip` to anything but a stable release.** Stable launchers already out there take the
 > highest release with a `sim-qvfr-*.zip` asset as their update, pre-releases included, and that code can't be changed
-> any more. That's why nightly assets are named `sqvfr-...`. The installer is `sim-qvfr-setup-<release>.exe`: an `.exe`,
+> any more. That's why nightly assets are named `sqvfr-...`. A 1.2.x launcher therefore offers 2.0.0 as its update and
+> installs it over itself: try that update from a 1.2.4 install before publishing (section 10). The installer is `sim-qvfr-setup-<release>.exe`: an `.exe`,
 > never a `.zip`, so no update check takes it.
 
 Every nightly and mod release is a GitHub **pre-release**.
@@ -289,7 +295,31 @@ and uninstalls it in a scratch folder (18 checks).
 
 ## 10. Releasing a stable version
 
-There is no publish script for stable: it is done by hand. Stable never contains the nightly line.
+### 2.0.0 and later: the mod line under the stable name
+
+The same script as a nightly, with `-Stable`: version `<release>` (no `-nightly`), tag `v<release>`, the package
+`sim-qvfr-<release>.zip` (core only), `sim-qvfr-setup-<release>.exe`, `sqvfr-sdk-<release>.zip`, and the mods changed
+since the last 2.x tag released on their own. `-Branch` names the branch it is cut from (default `feature/mod-manager`).
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\publish-nightly.ps1 -Stable -NgxSdk <your DLSS SDK folder> -FfxSdk <your FSR SDK folder> -DryRun
+powershell -ExecutionPolicy Bypass -File tools\publish-nightly.ps1 -Stable -NgxSdk <your DLSS SDK folder> -FfxSdk <your FSR SDK folder>
+```
+
+Before the real run, on top of section 9's steps:
+
+1. **The mods first.** A 2.0.0 launcher has no game until its mod is in the mods index: publish the mods (or let this
+   run release the changed ones) and check the index before telling anyone.
+2. **Try the update from 1.2.x.** Launchers out there install `sim-qvfr-<release>.zip` over a 1.2.x folder. Do it once
+   from a 1.2.4 install with an unsigned package (`package.ps1 -Installer`, no `-Nightly`): the settings upgrade runs,
+   the game picker opens and ticks the games that were used, and About's Go back returns to 1.2.4.
+3. **Going back.** Settings > Mods' "Go back to the previous release" installs the highest `sim-qvfr-*.zip` release
+   below the running one: from 2.0.0 that is the last 1.2.x (its games built in, so Sim-QVFR's own mods are set aside);
+   from 2.0.1 it is 2.0.0.
+
+### 1.2.x: by hand
+
+There is no publish script for the 1.2.x line: it is done by hand. It never contains the mod line.
 
 1. Make `release/<version>` off the latest `development` (`git fetch` first).
 2. Release commit: raise `SIM_QVFR_RELEASE`, update `packaging/README.txt` (ships in the zip) and `README.md`.

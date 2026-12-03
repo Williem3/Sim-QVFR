@@ -319,14 +319,16 @@ if (-not $FromCI) {
     $mainCheckout = Split-Path -Parent ((Invoke-Git rev-parse --path-format=absolute --git-common-dir | Select-Object -Last 1).ToString().Trim())
     $places = @((Join-Path $repo 'dist'), (Join-Path $mainCheckout 'dist')) | Select-Object -Unique
     $candidates = @($places | ForEach-Object { Get-ChildItem -LiteralPath $_ -Recurse -Directory -Filter 'sqvfr-nightly-*' -ErrorAction SilentlyContinue }) +
+                  @($places | ForEach-Object { Get-ChildItem -LiteralPath $_ -Recurse -Directory -Filter 'sim-qvfr-*' -ErrorAction SilentlyContinue }) +
                   @(Get-ChildItem -LiteralPath (Split-Path -Parent $mainCheckout) -Directory -Filter 'sqvfr-nightly-*' -ErrorAction SilentlyContinue)
     $cores = @($candidates |
                Where-Object { $_.FullName -notlike "$OutputDirectory*" -and (Test-Path -LiteralPath (Join-Path $_.FullName 'sim-qvfr-launcher.exe')) } |
                Where-Object { $s = Get-AuthenticodeSignature -LiteralPath (Join-Path $_.FullName 'sim-qvfr-launcher.exe')
                               $s.Status -eq 'Valid' -and $s.SignerCertificate.Thumbprint -eq $CertificateThumbprint } |
-               # A nightly (VERSION.txt's channel line: a stable package loads no mods) at least as new as the floor.
+               # A package of the mod line (VERSION.txt's channel line names its game mods; a 1.2.x package has none
+               # and loads no mods) at least as new as the floor.
                Where-Object { $v = Get-Content -LiteralPath (Join-Path $_.FullName 'VERSION.txt') -ErrorAction SilentlyContinue
-                              $v -and ($v -match '^channel: nightly') -and
+                              $v -and ($v -match '^channel: (nightly|stable) \(game mods') -and
                               (Compare-Version $floor (($v[0] -replace '^Sim-QVFR\s+', '' -replace '\s*\(.*$', '').Trim())) -le 0 } |
                Sort-Object LastWriteTime -Descending)
     if ($cores) {
