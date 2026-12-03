@@ -431,15 +431,15 @@ std::wstring list_first(const std::vector<std::wstring>& environment, const std:
 std::wstring start_error_text(DWORD error, const wchar_t* game, const std::wstring& exeName) {
     const std::wstring code = std::to_wstring(error);
     if (error == ERROR_ELEVATION_REQUIRED)
-        return lang::trf(L"Windows says {game} must run as administrator (error {code}), and the launcher can't start it "
+        return simqvfr::lang::trf(L"Windows says {game} must run as administrator (error {code}), and the launcher can't start it "
                          L"that way. Untick \"Run this program as an administrator\" on the Compatibility tab of {exe}'s "
                          L"Properties, or start the launcher as administrator.",
                          {{L"game", game}, {L"exe", exeName}, {L"code", code}});
     if (error == ERROR_ACCESS_DENIED)
-        return lang::trf(L"Windows refused to start {game} (error {code}, access denied). An antivirus may be blocking "
+        return simqvfr::lang::trf(L"Windows refused to start {game} (error {code}, access denied). An antivirus may be blocking "
                          L"it: allow {exe} and the Sim-QVFR folder in it, then launch again.",
                          {{L"game", game}, {L"exe", exeName}, {L"code", code}});
-    return lang::trf(L"starting {game} failed (error {code})", {{L"game", game}, {L"code", code}});
+    return simqvfr::lang::trf(L"starting {game} failed (error {code})", {{L"game", game}, {L"code", code}});
 }
 
 // `launched`: the started game, its process handle kept open for the caller (the window follows it).
