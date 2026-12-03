@@ -653,6 +653,9 @@ void start_launch() {
                         read_safe_mode(app.ini, gameId).streak);
         app.watchRecorded = false;
         refresh_checks();
+        // Hide to tray when a game starts ([launcher] tray_on_game_start; tray.cpp): the game has started.
+        if (app.s.trayOnGameStart && hide_to_tray())
+            app.hiddenForGame = true;
     }
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }

@@ -195,6 +195,8 @@ enum Ctl {
     // The Settings panel (the rail's Settings button, kSettings): the mods folder opened, a mod's Remove
     // (kModRemove0 + its index).
     kSettings, kModsOpenFolder, kModRemove0, kModRemoveLast = kModRemove0 + 7,
+    // The Settings panel's System tray switches ([launcher] close_to_tray, tray_on_game_start; tray.cpp).
+    kCloseToTray, kTrayOnGameStart,
     // Sim-QVFR's own mods' updates (mod_update.h): check them all, a mod's Install and Go back (+ its index).
     kModsCheck, kModsAdd, kGoStable, kModSource0, kModSourceLast = kModSource0 + 7, kModInstall0, kModInstallLast = kModInstall0 + 7, kModRestore0, kModRestoreLast = kModRestore0 + 7,
     // A mod's Details… (its window over the Settings panel: pane_mods.cpp show_details).
@@ -285,6 +287,25 @@ inline constexpr UINT kStableFoundMessage = WM_APP + 11;
 // The mods index read, and the game picker's or More games' installs (game_picker_ui.cpp), done on a worker: each
 // message a new GamesWork.
 inline constexpr UINT kGamesWorkMessage = WM_APP + 12;
+
+// The system tray (tray.cpp): the launcher's icon there while it runs; a click on it, its menu, its notice.
+inline constexpr UINT kTrayMessage = WM_APP + 13;
+// The icon added (WM_CREATE, and again when Explorer restarts: its "TaskbarCreated" message) and taken out (WM_DESTROY).
+void tray_add();
+void tray_remove();
+// The tray icon's own messages (kTrayMessage, TaskbarCreated, a second launch's restore): true when it was one.
+bool tray_message(UINT message, WPARAM wParam, LPARAM lParam);
+// The window hidden to the tray ([launcher] close_to_tray, tray_on_game_start), the first time with a notice that the
+// launcher still runs there ([launcher] tray_hint_shown). False, nothing done, while the tray has no icon of ours
+// (Explorer not running): the window stays.
+bool hide_to_tray();
+// The window back from the tray; `activate`: brought to the front (a click), else shown behind (the game crashed).
+void restore_from_tray(bool activate = true);
+// The launcher closed for good (the tray menu's Quit): the same WM_CLOSE path as before, past close_to_tray.
+void quit_launcher();
+// Before the window is made (run_window): a launcher already running hidden in the tray is shown instead; true then,
+// and this one exits. A visible one is left as it is (an update's restart starts the new launcher before the old closes).
+bool show_hidden_launcher();
 struct GamesWork;
 void games_work_done(GamesWork* work);
 struct ModWork;
@@ -420,6 +441,9 @@ inline constexpr uint32_t kOsdCard = 0x1c1c1e, kOsdTrack = 0x2c2c2e, kOsdGreen =
 
 struct App {
     HWND hwnd = nullptr;
+    // The system tray (tray.cpp): our icon is there; the window is closing for good (Quit, not to the tray); it was hidden
+    // because Launch started the game (shown again if the game crashes).
+    bool trayIcon = false, quitting = false, hiddenForGame = false;
     Canvas canvas;
     bool dark = false;
     ThemeChoice themeChoice = ThemeChoice::System;  // [launcher] ui_theme (read_theme_choice)
