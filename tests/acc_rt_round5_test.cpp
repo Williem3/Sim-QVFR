@@ -47,10 +47,10 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
     // The phases (acccpu3): round 5 in all three; fog keep from phase 1; state once in phase 2
     for (int ph = 0; ph < 3; ++ph)
         check(round5_phase(ph).cuts && round5_phase(ph).round5, "every phase runs the cuts and round 5");
-    check(!round5_phase(0).fogKeep && !round5_phase(0).stateOnce, "phase 0 \"Round 5\": fog keep and state once off");
+    check(!round5_phase(0).fogKeep && !round5_phase(0).stateOnce, "phase 0 \"Round 5 (cut)\": fog keep and state once off");
     check(round5_phase(1).fogKeep && !round5_phase(1).stateOnce, "phase 1 \"plus fog keep\": fog keep on, state once off");
     check(round5_phase(2).fogKeep && round5_phase(2).stateOnce, "phase 2 \"plus state once\": both on");
-    check(std::string(round5_phase_name(0)) == "Round 5" && std::string(round5_phase_name(1)) == "plus fog keep" &&
+    check(std::string(round5_phase_name(0)) == "Round 5 (cut)" && std::string(round5_phase_name(1)) == "plus fog keep" &&
               std::string(round5_phase_name(2)) == "plus state once",
           "the phases' names");
     check(round5_fix_in_phase(0, 0) && round5_fix_in_phase(4, 1) && !round5_fix_in_phase(5, 0) && round5_fix_in_phase(5, 1) &&
@@ -175,7 +175,7 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
               "a phase without an exact compare: INVALID");
         g = f;
         g.gates[0] = 0;
-        check(round5_test_problems(g).find("no light gate in \"Round 5\"") != std::string::npos,
+        check(round5_test_problems(g).find("no light gate in \"Round 5 (cut)\"") != std::string::npos,
               "a phase without a light gate: INVALID");
         g = f;
         g.uses[1][4] = 0;
@@ -194,8 +194,8 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
         check(round5_test_problems(g).find("acc_rt_state_once=0") != std::string::npos, "state_once off: INVALID");
         g = f;
         g.uses[0][5] = 2;
-        check(round5_test_problems(g).find("acc_rt_fog_twin_keep ran in \"Round 5\"") != std::string::npos,
-              "fog_twin_keep used in \"Round 5\": INVALID");
+        check(round5_test_problems(g).find("acc_rt_fog_twin_keep ran in \"Round 5 (cut)\"") != std::string::npos,
+              "fog_twin_keep used in \"Round 5 (cut)\": INVALID");
         g = f;
         g.keys[5] = false;
         check(round5_test_problems(g).find("acc_rt_fog_twin_keep=0") != std::string::npos, "fog_twin_keep off: INVALID");

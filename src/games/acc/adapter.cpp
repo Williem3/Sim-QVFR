@@ -115,6 +115,10 @@ public:
         // [experiment] acc_baseline_draws (default 1, with baseline=1 only): the game's draws counted a frame ("acc
         // baseline draws:"), to match the baseline's traffic with the QVFR run's (acccpu3)
         baselineDraws_ = baseline && GetPrivateProfileIntW(L"experiment", L"acc_baseline_draws", 1, ini) != 0;
+        // [experiment] acc_native_probe (default 0, with the baseline's draw hooks only): ACC's own scene targets against
+        // its eyes' viewports, one frame in 300 ("acc native room probe:", acccpu3)
+        if (baselineDraws_ && GetPrivateProfileIntW(L"experiment", L"acc_native_probe", 0, ini) != 0)
+            api_focus_baseline_probe(ini);
         // [experiment] qvfr_off_test=1 (development builds; games/qvfr_off.h): ACC as is, its start refused (the layer
         // reports it).
         if (apiPath_ && simqvfr::games::qvfr_off_test_start()) {

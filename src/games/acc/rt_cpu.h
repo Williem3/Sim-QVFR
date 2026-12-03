@@ -357,14 +357,14 @@ struct DiffNotes {
 // ---- Round 5 (2026-12-03, acccpu2): the pure parts, checked offline (tests/acc_rt_round5_test.cpp) ----------------
 
 // [experiment] acc_rt_ab=3: three phases, 10 s each (the first 10 frames after a switch left out), so traffic
-// differences average out. acccpu3: every phase runs rounds 1-5; 0 "Round 5" (acc_rt_fog_twin_keep and
+// differences average out. acccpu3: every phase runs rounds 1-5; 0 "Round 5 (cut)" (acc_rt_fog_twin_keep and
 // acc_rt_state_once off), 1 "plus fog keep", 2 "plus state once" (both on). (acccpu2's phases were "All cuts OFF",
 // "Rounds 1-4", "Round 5 ON".)
 constexpr double kRound5PhaseMs = 10000;
 constexpr int kRound5Settle = 10;
 constexpr int kRound5Phases = 3;
 inline const char* round5_phase_name(int phase) {
-    return phase == 0 ? "Round 5" : phase == 1 ? "plus fog keep" : "plus state once";
+    return phase == 0 ? "Round 5 (cut)" : phase == 1 ? "plus fog keep" : "plus state once";
 }
 // What each phase runs: the cuts and round 5 in all three, fog keep from phase 1, state once in phase 2
 struct Round5Phase {

@@ -1338,6 +1338,11 @@ target_compile_options(acc_rt_diag_test PRIVATE /W4 /permissive- /utf-8)
 sim_qvfr_test(acc_rt_state_once_test tests/acc_rt_state_once_test.cpp)
 target_include_directories(acc_rt_state_once_test PRIVATE src)
 target_compile_options(acc_rt_state_once_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of acccpu3's own room measurements (tests/acc_room_census_test.cpp, games/acc/room_census.h): the
+# census of "acc rt own room census:" and the native room probe of "acc native room probe:".
+sim_qvfr_test(acc_room_census_test tests/acc_room_census_test.cpp)
+target_include_directories(acc_room_census_test PRIVATE src)
+target_compile_options(acc_room_census_test PRIVATE /W4 /permissive- /utf-8)
 # Offline dry run of round 4's logging (tests/acc_rt_round4_log_test.cpp): the A/B's three phases, every 900-frame
 # line, "acc mvr no twin:" and the self-check "acc rt test:", read back from the log.
 sim_qvfr_test(acc_rt_round4_log_test tests/acc_rt_round4_log_test.cpp)

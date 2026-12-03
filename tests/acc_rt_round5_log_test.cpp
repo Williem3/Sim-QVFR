@@ -43,7 +43,7 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
         log = ss.str().substr(before.size() <= ss.str().size() ? before.size() : 0);
     }
     const auto has = [&log](const char* text) { return log.find(text) != std::string::npos; };
-    check(has("acc rt ab: Round 5 from frame"), "the A/B starts at \"Round 5\"");
+    check(has("acc rt ab: Round 5 (cut) from frame"), "the A/B starts at \"Round 5 (cut)\"");
     check(has("acc rt ab: plus fog keep from frame"), "then \"plus fog keep\"");
     check(has("acc rt ab: plus state once from frame"), "then \"plus state once\"");
     check(has("fog keep saves 1.000 ms a frame") && has("state once 1.000 ms more"),
@@ -52,12 +52,12 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
     check(has("acc rt dispatch cut: 40.0 dispatch hooks a frame"), "\"acc rt dispatch cut:\" written");
     check(has("acc rt per-eye redraw: 300.0 a frame") && has("lights 4.0"), "\"acc rt per-eye redraw:\" with its kinds");
     check(has("acc rt load buckets: this window") && has("<600 draws: "), "\"acc rt load buckets:\" for the window");
-    check(has("acc rt load buckets: by A/B phase since the start: Round 5: "), "\"acc rt load buckets:\" by phase");
-    check(has("acc rt per 1000 draws: since the start, by A/B phase: Round 5: 300 frames"),
+    check(has("acc rt load buckets: by A/B phase since the start: Round 5 (cut): "), "\"acc rt load buckets:\" by phase");
+    check(has("acc rt per 1000 draws: since the start, by A/B phase: Round 5 (cut): 300 frames"),
           "\"acc rt per 1000 draws:\" by phase");
-    check(has("acc rt light gates: since the start: Round 5: 1 gate frames; depth 1 runs, agree mean 99.90%"),
+    check(has("acc rt light gates: since the start: Round 5 (cut): 1 gate frames; depth 1 runs, agree mean 99.90%"),
           "\"acc rt light gates:\" by phase");
-    check(has("acc rt exact: since the start: Round 5: 1 exact frames, 1200 buffers compared"), "\"acc rt exact:\" by phase");
+    check(has("acc rt exact: since the start: Round 5 (cut): 1 exact frames, 1200 buffers compared"), "\"acc rt exact:\" by phase");
     check(has("acc rt exact: differs (1 of the first 10): a focus view, lights, eye 0, 8 bytes, path layout (plus state once): "
               "1 floats differ: [1] exact 2 bound 2.5"),
           "\"acc rt exact: differs\" names the buffer, its path, its phase and the floats");
@@ -71,6 +71,12 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
           "\"acc rt test:\" lists state_once's uses");
     check(has("acc rt test: valid"), "\"acc rt test:\" valid for the dry run's phases");
     check(has("acc rt fog twins: 4.00 made a frame, 2.00 kept"), "\"acc rt fog twins:\" made and kept a frame");
+    check(has("acc rt own room census: 1 gate frames; draws with the cut on 3.0 a frame: MVR 1.0, redrawn per eye 1.0, "
+              "pair draws redrawn 0.0, neither 1.0; 2 targets (1 MVR wrote); write-then-read 2.0 a frame (1.0 after an MVR "
+              "write") &&
+              has(": per target a frame: depth 2080x832 f19: binds 1.0 (touching MVR-written 0.0") &&
+              has("2080x832 f26: binds 1.0") && has("ACC's DLSS reads yes"),
+          "\"acc rt own room census:\" draws by kind, the targets MVR wrote first, copy-backs, DLSS reads");
     check(has("acc rt focus passes: AO: ACC drew it for the eyes 2.00 times a frame; the focus views got it resampled from the eye 2.00"),
           "\"acc rt focus passes:\" AO drawn for the eyes and resampled into the focus views");
     check(has("acc rt cb by class: a frame") && has("the cut's slots: 36-vertex depth-only boxes 355.0 calls (355.0 rewritten)"),

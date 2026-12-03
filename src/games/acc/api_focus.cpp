@@ -45,6 +45,7 @@
 #include "engine/nvapi_stereo.h"
 #include "focus_view.h"
 #include "room_plan.h"
+#include "room_census.h"
 #include "rt_cpu.h"
 #include "api_focus_trace.h"
 #include "pass_classify.h"
@@ -548,6 +549,13 @@ const char* const kSoFellNames[kSoFellCount] = {"exact frame", "dump or isolate 
 // most this many), acc_rt_light_trail (each lighting pass's focus/eye brightness), acc_rt_census (focus_cb's rewrites
 // of the 36-vertex boxes, the bound state's repeats): the last three on gate frames only
 bool rtPictureFull = false, rtLightTrail = false, rtCensusOn = false;
+// acc_rt_census, acccpu3 own room (room_census.h): "acc rt own room census:", fed on gate frames only
+acc::room::Census roomCensus;
+bool room_census_now();
+void room_census_bound(UINT count, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv);
+void room_census_cleared(ID3D11View* v);
+void room_census_reads(void* const* items, UINT count);
+void room_census_mvr(ID3D11DeviceContext* context);
 int rtPhasePictureEvery = 0, rtPictureCap = 40, rtLightCrops = 0;
 // The round 5 self-check's facts: each fix's uses by round 5's phase (acc_rt_ab=3; -1 none), the phases run to their end
 int rt5PhaseNow = -1;
@@ -1946,6 +1954,8 @@ void on_clear_depth(ID3D11DeviceContext*, ID3D11DepthStencilView* dsv, UINT flag
     new_frame_if_needed();
     sticky_flush(kStickyClear);
     state_put_back(kSoClear);
+    if (room_census_now())
+        room_census_cleared(dsv);
     struct BeginAtEnd {
         ID3D11DepthStencilView* v;
         ~BeginAtEnd() {
@@ -1972,6 +1982,8 @@ void on_clear_target(ID3D11DeviceContext*, ID3D11RenderTargetView* rtv, const FL
     new_frame_if_needed();
     sticky_flush(kStickyClear);
     state_put_back(kSoClear);
+    if (room_census_now())
+        room_census_cleared(rtv);
     struct BeginAtEnd {
         ID3D11RenderTargetView* v;
         ~BeginAtEnd() {
@@ -10931,6 +10943,68 @@ void release_all(ID3D11View* const* v, int n) {
             v[i]->Release();
 }
 
+// ---- acccpu3: the own room census (acc_rt_census, gate frames; room_census.h) ----------------------------------------
+uint64_t roomCensusFrame = ~0ull;
+bool room_census_now() {
+    if (!rtCensusOn || !fs.gateDue)
+        return false;
+    if (roomCensusFrame != fs.frame) {
+        roomCensusFrame = fs.frame;
+        roomCensus.frame_begin();
+    }
+    return true;
+}
+acc::room::TexInfo room_tex(ID3D11Texture2D* t) {
+    D3D11_TEXTURE2D_DESC d{};
+    t->GetDesc(&d);
+    return {d.Width, d.Height, static_cast<int>(d.Format), d.SampleDesc.Count};
+}
+void room_census_bound(UINT count, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv) {
+    for (UINT i = 0; rtvs && i < count; ++i) {
+        ComPtr<ID3D11Resource> hold;
+        if (ID3D11Texture2D* t = texture_of(rtvs[i], hold))
+            roomCensus.bound(t, room_tex(t), false, true);
+    }
+    ComPtr<ID3D11Resource> hold;
+    if (ID3D11Texture2D* t = texture_of(dsv, hold)) {
+        D3D11_DEPTH_STENCIL_VIEW_DESC dd{};
+        dsv->GetDesc(&dd);
+        roomCensus.bound(t, room_tex(t), true, (dd.Flags & D3D11_DSV_READ_ONLY_DEPTH) == 0);
+    }
+}
+void room_census_cleared(ID3D11View* v) {
+    ComPtr<ID3D11Resource> hold;
+    if (ID3D11Texture2D* t = texture_of(v, hold))
+        roomCensus.cleared(t, room_tex(t));
+}
+void room_census_reads(void* const* items, UINT count) {
+    const bool dlss = periphery_dlaa_in_eval();
+    for (UINT k = 0; k < count; ++k) {
+        auto* v = static_cast<ID3D11ShaderResourceView*>(items[k]);
+        if (!v)
+            continue;
+        ComPtr<ID3D11Resource> r;
+        v->GetResource(&r);
+        roomCensus.read(r.Get(), dlss);
+    }
+}
+void room_census_mvr(ID3D11DeviceContext* context) {  // an MVR draw: its targets written (the room beside the eyes)
+    ID3D11RenderTargetView* all[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+    ID3D11DepthStencilView* ds = nullptr;
+    context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, all, &ds);
+    for (ID3D11RenderTargetView* v : all) {
+        ComPtr<ID3D11Resource> hold;
+        if (ID3D11Texture2D* t = texture_of(v, hold))
+            roomCensus.mvr_wrote(t, room_tex(t), false);
+    }
+    ComPtr<ID3D11Resource> hold;
+    if (ID3D11Texture2D* t = texture_of(ds, hold))
+        roomCensus.mvr_wrote(t, room_tex(t), true);
+    release_all(reinterpret_cast<ID3D11View* const*>(all), D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT);
+    if (ds)
+        ds->Release();
+}
+
 // ---- R1 step 8: the two-eye re-issues batched per pass (acc_api_focus_batch, default 1) -----------------------------
 // Runs 4-6 (2026-11-16, recon "Step 8 run 6"): switching the game's targets to the twins and back around each re-issued
 // draw cost ~2.8 ms a frame by itself. So the two-eye draws (prepass, base pass, velocity, translucency) are recorded on
@@ -11506,6 +11580,8 @@ void on_targets(ID3D11DeviceContext*, UINT count, ID3D11RenderTargetView* const*
     std::lock_guard guard(mutex);
     sticky_flush(kStickyTargets);
     state_put_back(kSoTargets);
+    if (room_census_now())
+        room_census_bound(count, rtvs, dsv);
     end_game_piece(context1.Get());
     gbRtCount = 0;
     for (UINT i = 0; rtvs && i < count; ++i)
@@ -11936,6 +12012,8 @@ void on_bind(ID3D11DeviceContext*, hooks::Entry entry, UINT start, UINT count, v
         }
         return;
     }
+    if ((entry == E::kPSSetShaderResources || entry == E::kCSSetShaderResources) && items && room_census_now())
+        room_census_reads(items, count);
     if (entry == E::kPSSetShaderResources) {
         if (soMirror.oursViews && (soMirror.oursViews & rt::StateMirror<kSlots>::span(start, count, 32))) {
             soMirror.game_binds_views(start, count);  // (acc_rt_state_once: the game's views there now)
@@ -15332,6 +15410,12 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     room_post_geometry();
     const bool thisMvr = drawWasMvr;
     drawWasMvr = false;
+    // acc_rt_census (own room): this draw with the cut on, and which of MVR, a per-eye redraw, a pair redraw it got
+    const bool roomDraw = room_census_now() && cut_now();
+    if (roomDraw && thisMvr) {
+        room_census_mvr(context);
+        roomCensus.draw(true, false, false);
+    }
     const bool pairPassDraw = call.instances >= 2 && gbDsv && (gbRtCount == 0 || gbRtCount >= 3);
     if (mvrActive && !pairPassDraw)
         room_to_twins();  // MVR's passes are over (for now): the focus views' work reads the twins from here
@@ -15409,8 +15493,11 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         simqvfr::logf("acc api focus: MVR dump: the base pass's first target with the room (x %d, focus pair %dx%d) and its "
                       "twin", mvr_room_x(), pair_width(), focusH);
     }
-    if (fs.abOff)
+    if (fs.abOff) {
+        if (roomDraw)
+            roomCensus.draw(false, false, false);
         return;
+    }
     copy_dlaa_into_outputs(context);  // after ACC's DLSS for the right eye
     ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
     ID3D11DepthStencilView* dsv = nullptr;
@@ -15566,13 +15653,19 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         }
     }
     if (!pair && reissue_eye_draw(context, call, rtvs, rtTop, dsv)) {
+        if (roomDraw)
+            roomCensus.draw(false, true, false);
         done();
         return;
     }
     if (!prepassDraw && !baseDraw && !velocityDraw && !translucentDraw) {
+        if (roomDraw)
+            roomCensus.draw(false, false, false);
         done();
         return;
     }
+    if (roomDraw)  // (a pair draw of the scene passes: drawn again for the focus views below)
+        roomCensus.draw(false, false, true);
     const double t0 = qpc_ms();
     // The View buffers bound: their twins (any slot: UE's slots move per shader).
     ID3D11Buffer* vs[kSlots] = {};
@@ -18027,7 +18120,7 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
                   rtSrvExactOn ? 1 : 0, rtSameFrameExactOn ? 1 : 0, rtClockLeanOn ? 1 : 0, rtDispatchCutOn ? 1 : 0,
                   rtUploadRingOn ? 1 : 0, rtUploadTopupOn ? 1 : 0, rtLayoutFastOn ? 1 : 0, rtExactOn ? 1 : 0,
                   rtMarkOn ? 1 : 0, rtPhasePicturesOn ? 1 : 0,
-                  rtAbMode == 3 ? "; acc_rt_ab=3: \"Round 5\", \"plus fog keep\", \"plus state once\", 10 s each from the first "
+                  rtAbMode == 3 ? "; acc_rt_ab=3: \"Round 5 (cut)\", \"plus fog keep\", \"plus state once\", 10 s each from the first "
                                   "frame with the scene, the first 10 frames after each switch left out" : "");
     simqvfr::logf("experiment: acc render-thread cuts: acc_rt_cb_memo=%d acc_rt_cache_age=%d acc_rt_cached_state=%d "
                   "acc_rt_cache_size=%d acc_rt_scan_prefilter=%d acc_rt_slot_keep=%d (acc_rt_slot_check=%d) "
@@ -18105,9 +18198,76 @@ std::atomic<uint64_t> baseDraws{0}, basePairs{0}, baseOneEye{0};
 uint64_t baseFrames = 0, baseDrawsSeen = 0, basePairsSeen = 0, baseOneSeen = 0, baseWindowFrames = 0;
 uint64_t baseMin = ~0ull, baseMax = 0, baseFrameStart = 0;
 bool baselineOn = false;
-void baseline_draw(ID3D11DeviceContext*, hooks::Entry, UINT, UINT instances) {
+// [experiment] acc_native_probe (baseline=1 only, acccpu3): ACC's own scene targets against its eyes' viewports, one frame
+// every 300 ("acc native room probe:" every 900 frames; room_census.h). The draw hook reads the bound targets and
+// viewports only in a sampled frame (probeNow, set and cleared at the frames' ends); otherwise it counts as before.
+bool probeOn = false;
+std::atomic<bool> probeNow{false};
+std::mutex probeMutex;
+acc::room::NativeProbe nativeProbe;
+void probe_draw(ID3D11DeviceContext* c, UINT instances) {
+    ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+    ID3D11DepthStencilView* dsv = nullptr;
+    c->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
+    acc::room::ProbeTargetRef refs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT + 1];
+    ComPtr<ID3D11Resource> holds[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT + 1];
+    unsigned n = 0;
+    const auto add = [&](ID3D11View* v, bool depth) {
+        if (ID3D11Texture2D* t = texture_of(v, holds[n])) {
+            D3D11_TEXTURE2D_DESC d{};
+            t->GetDesc(&d);
+            refs[n++] = {t, {d.Width, d.Height, static_cast<int>(d.Format), d.SampleDesc.Count}, depth};
+        }
+    };
+    for (ID3D11RenderTargetView* v : rtvs)
+        add(v, false);
+    add(dsv, true);
+    D3D11_VIEWPORT vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+    UINT nvp = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    c->RSGetViewports(&nvp, vps);
+    acc::room::Viewport v[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+    for (UINT i = 0; i < nvp; ++i)
+        v[i] = {vps[i].TopLeftX, vps[i].TopLeftY, vps[i].Width, vps[i].Height};
+    {
+        std::lock_guard guard(probeMutex);
+        nativeProbe.draw(refs, n, v, nvp, instances);
+    }
+    release_all(reinterpret_cast<ID3D11View* const*>(rtvs), D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT);
+    if (dsv)
+        dsv->Release();
+}
+void baseline_draw(ID3D11DeviceContext* c, hooks::Entry, UINT, UINT instances) {
     baseDraws.fetch_add(1, std::memory_order_relaxed);
     (instances >= 2 ? basePairs : baseOneEye).fetch_add(1, std::memory_order_relaxed);
+    if (probeNow.load(std::memory_order_relaxed) && c)
+        probe_draw(c, instances);
+}
+// The probe's start line: the eye size asked and UE's scene target cvars in ACC's Engine.ini ([SystemSettings], written
+// by "ACC native room probe (QVFR off).cmd": the targets kept at their largest size, the eyes drawn in their corner)
+void native_probe_start_line(const wchar_t* ini) {
+    const UINT scale = GetPrivateProfileIntW(L"experiment", L"baseline_eye_scale", 0, ini);
+    wchar_t local[MAX_PATH] = {};
+    std::wstring engine;
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH))
+        engine = std::wstring(local) + L"\\AC2\\Saved\\Config\\WindowsNoEditor\\Engine.ini";
+    const auto cvar = [&](const wchar_t* name) {
+        wchar_t v[32] = {};
+        if (!engine.empty())
+            GetPrivateProfileStringW(L"SystemSettings", name, L"(not set)", v, 32, engine.c_str());
+        std::string s;
+        for (const wchar_t* q = v; *q; ++q)
+            s += static_cast<char>(*q < 128 ? *q : L'?');
+        return s;
+    };
+    simqvfr::logf("acc native room probe: on (baseline=1, acc_native_probe=1): one frame in 300 sampled, every draw's targets "
+                  "and viewports; baseline_eye_scale=%u; ACC's Engine.ini [SystemSettings] r.SceneRenderTargetResizeMethod=%s, "
+                  "r.SceneRenderTargetResizeMethodForceOverride=%s",
+                  scale, cvar(L"r.SceneRenderTargetResizeMethod").c_str(),
+                  cvar(L"r.SceneRenderTargetResizeMethodForceOverride").c_str());
+}
+void api_focus_baseline_probe(const wchar_t* ini) {
+    probeOn = true;
+    native_probe_start_line(ini);
 }
 bool api_focus_baseline_start(ID3D11Device* d) {
     ComPtr<ID3D11DeviceContext> ctx;
@@ -18137,8 +18297,24 @@ void api_focus_baseline_frame_end() {
         baseMin = std::min(baseMin, frameDraws);
         baseMax = std::max(baseMax, frameDraws);
     }
+    if (probeOn) {  // acc_native_probe: the frame from this end to the next sampled (frames 150, 450, 750, ...)
+        if (probeNow.load(std::memory_order_relaxed)) {
+            probeNow.store(false, std::memory_order_relaxed);
+            std::lock_guard guard(probeMutex);
+            nativeProbe.frame_end();
+        } else if (baseFrames % 300 == 150) {
+            std::lock_guard guard(probeMutex);
+            nativeProbe.frame_begin();
+            probeNow.store(true, std::memory_order_relaxed);
+        }
+    }
     if (baseWindowFrames < 900)
         return;
+    if (probeOn) {
+        std::lock_guard guard(probeMutex);
+        simqvfr::log_line(nativeProbe.line(static_cast<unsigned long long>(baseFrames)).c_str());
+        nativeProbe.window_reset();
+    }
     const uint64_t pairs = basePairs.load(std::memory_order_relaxed), one = baseOneEye.load(std::memory_order_relaxed);
     const double n = static_cast<double>(baseWindowFrames);
     simqvfr::logf("acc baseline draws: %.1f draws a frame (%.1f two-eye: 2+ instances, %.1f one-eye; least %llu, most %llu) "
@@ -18156,6 +18332,7 @@ void api_focus_baseline_frame_end() {
     baseMax = 0;
 }
 void api_focus_baseline_stop() {
+    probeNow.store(false, std::memory_order_relaxed);
     if (baselineOn)
         hooks::uninstall();
     baselineOn = false;
@@ -18418,7 +18595,7 @@ static void rt_frame_end() {
             rt4Now = rt::round4_phase(phase);
             rt5Now = true;
             rt5FogKeepNow = rt5StateOnceNow = true;
-        } else if (rtAbMode == 3) {  // acccpu3's: "Round 5", "plus fog keep", "plus state once"
+        } else if (rtAbMode == 3) {  // acccpu3's: "Round 5 (cut)", "plus fog keep", "plus state once"
             const rt::Round5Phase p5 = rt::round5_phase(phase);
             rtCutsNow = p5.cuts;
             rt4Now = p5.cuts ? rt::Round4Phase{} : rt::Round4Phase{false, false};
@@ -18879,6 +19056,10 @@ static void rt_round5_log(double n) {
         static unsigned soPrinted = 0;
         for (; soPrinted < rtCheckState.kept; ++soPrinted)
             log_long("acc rt state once: check differs (" + std::to_string(soPrinted + 1) + "): " + rtCheckState.first[soPrinted]);
+    }
+    if (rtCensusOn) {  // acccpu3 own room: "acc rt own room census:"
+        log_long(roomCensus.frames() ? roomCensus.line() : "acc rt own room census: no gate frames in this window");
+        roomCensus.window_reset();
     }
     {  // acccpu3
         std::snprintf(b, sizeof(b),
@@ -19997,6 +20178,21 @@ void api_focus_test_round5_dry_run() {
     rtw.soFell[kSoFellExact] = 900 * 2;
     rtCheckState.note(true, "dry run");
     rtw.fogMade = 900 * 4;  // (acccpu3's lines: made up)
+    {  // acccpu3 own room census: one gate frame, made up (the depth MVR wrote, read once after)
+        rtCensusOn = true;
+        roomCensus.window_reset();
+        roomCensus.frame_begin();
+        static int depthKey = 0, colourKey = 0;
+        const acc::room::TexInfo depth{2080, 832, 19, 1}, colour{2080, 832, 26, 1};
+        roomCensus.bound(&depthKey, depth, true, true);
+        roomCensus.mvr_wrote(&depthKey, depth, true);
+        roomCensus.draw(true, false, false);
+        roomCensus.read(&depthKey, false);
+        roomCensus.bound(&colourKey, colour, false, true);
+        roomCensus.draw(false, true, false);
+        roomCensus.draw(false, false, false);
+        roomCensus.read(&colourKey, true);
+    }
     rtw.fogKept = 900 * 2;
     rtw.aoSeen = rtw.aoResampled = 900 * 2;
     rtw.cbBy[kCallerCutSlot][rt::kClassBox36] = 900 * 355;
