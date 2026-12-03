@@ -416,6 +416,7 @@ std::vector<ReportFile> report_files(const ReportSources& sources, uint64_t now)
     // In order of use, so the size cap leaves out what matters least.
     add_file(sources.settingsIni, L"sim-qvfr.ini");
     add_file(sources.runtimeIni, L"runtime.ini");
+    add_file((fs::path(sources.logs) / kLaunchFailedName).wstring(), kLaunchFailedName);  // a failed launch's reason
     // The newest launch: its plan, and what the OpenXR loader said (a game it failed starts flat, no layer log).
     fs::path newestRun;
     {
@@ -974,8 +975,22 @@ std::wstring issue_details(const IssueReport& r) {
         b += L"- **Game graphics (last launch):** " + r.gameSettings + L"\n";
     if (!r.lastCrash.empty())  // whose it was (crash_blame.h): a community mod's goes to its author
         b += L"- **Last crash:** " + r.lastCrash + L"\n";
+    if (!r.launchError.empty())  // the game never started: no session to summarise (launch-failed.txt in the zip)
+        b += L"- **Last launch failed:** " + r.launchError + L"\n";
     b += L"\n**Last session**\n```text\n" + without_folders(session_summary_text(rt)) + L"```\n";
     return b;
+}
+
+std::wstring last_launch_error(const std::wstring& logs, const Identity& who) {
+    std::ifstream in(fs::path(logs) / kLaunchFailedName, std::ios::binary);
+    if (!in)
+        return L"";
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const size_t at = text.rfind("ERROR: ");
+    if (at == std::string::npos)
+        return L"";
+    const size_t end = text.find_first_of("\r\n", at);
+    return widen(redact_identity(text.substr(at + 7, end == std::string::npos ? std::string::npos : end - at - 7), who, false));
 }
 
 std::wstring newest_game_settings(const std::wstring& logs) {

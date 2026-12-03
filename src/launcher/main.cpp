@@ -425,6 +425,23 @@ std::wstring list_first(const std::vector<std::wstring>& environment, const std:
     return value;
 }
 
+// Why Windows didn't start the game (CreateProcessW's error), with what to do for the two a player can fix: the game's exe
+// set to run as administrator (740: CreateProcessW can't elevate) and an antivirus refusing it (5). The number stays in
+// the text, for the report.
+std::wstring start_error_text(DWORD error, const wchar_t* game, const std::wstring& exeName) {
+    const std::wstring code = std::to_wstring(error);
+    if (error == ERROR_ELEVATION_REQUIRED)
+        return lang::trf(L"Windows says {game} must run as administrator (error {code}), and the launcher can't start it "
+                         L"that way. Untick \"Run this program as an administrator\" on the Compatibility tab of {exe}'s "
+                         L"Properties, or start the launcher as administrator.",
+                         {{L"game", game}, {L"exe", exeName}, {L"code", code}});
+    if (error == ERROR_ACCESS_DENIED)
+        return lang::trf(L"Windows refused to start {game} (error {code}, access denied). An antivirus may be blocking "
+                         L"it: allow {exe} and the Sim-QVFR folder in it, then launch again.",
+                         {{L"game", game}, {L"exe", exeName}, {L"code", code}});
+    return lang::trf(L"starting {game} failed (error {code})", {{L"game", game}, {L"code", code}});
+}
+
 // `launched`: the started game, its process handle kept open for the caller (the window follows it).
 int run(bool dryRun, LaunchedGame* launched = nullptr) {
     const fs::path here = exe_folder();
@@ -744,7 +761,7 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
                 say(L"  registry:  " + note);
             log_registrations(notes);
         }
-        return fail(L"starting " + std::wstring(info.name) + L" failed (error " + std::to_wstring(startError) + L")");
+        return fail(start_error_text(startError, info.name, exe.filename().wstring()));
     }
     // The registrations go when the game's handle signals. Through the anti-cheat that is the game's, never the
     // bootstrapper's: it exits at once, and they would go before the game's loader reads them.
@@ -821,6 +838,25 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
         CloseHandle(pi.hProcess);
     write_file((runFolder / L"launch.txt").wstring(), narrow(report));
     return 0;
+}
+
+// run(), and what became of it for the report (report.h kLaunchFailedName): a failed launch leaves what the launcher
+// printed, its ERROR line last, in the game's logs folder; a launch that started the game removes it. Before a failure
+// there may be no run folder at all (the game not found, Steam not running), so it lives beside them, not in one.
+int run_and_record(bool dryRun, LaunchedGame* launched = nullptr) {
+    const int result = run(dryRun, launched);
+    if (dryRun)
+        return result;
+    const fs::path logs = simqvfr::game_logs_folder(settings_path(), games::wide_id(games::launcher_game()));
+    const fs::path failed = logs / kLaunchFailedName;
+    std::error_code ec;
+    if (result == 0) {
+        fs::remove(failed, ec);
+    } else {
+        fs::create_directories(logs, ec);
+        write_file(failed.wstring(), narrow(report));
+    }
+    return result;
 }
 
 }  // namespace
@@ -1024,7 +1060,7 @@ PreflightInput launcher_preflight(const std::wstring& exe, BuildState build) {
 
 int launch_game(bool dryRun, std::wstring& out, LaunchedGame* launched) {
     report.clear();
-    const int result = run(dryRun, launched);
+    const int result = run_and_record(dryRun, launched);
     out = report;
     return result;
 }
@@ -1101,5 +1137,5 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             ids += (i ? L", -" : L"-") + games::wide_id(*all[i]);
         return fail(L"unknown game: -" + gameArg + L" (one of " + ids + L")");
     }
-    return run(dryRun);
+    return run_and_record(dryRun);
 }

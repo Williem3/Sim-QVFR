@@ -255,6 +255,32 @@ int SIM_QVFR_TEST_MAIN() {
                   "report: the zip's files and dumps go in without the names");
         }
 
+        // A failed launch (main.cpp run_and_record): its launch-failed.txt zipped, its ERROR line for the issue without
+        // the user's name; none when the file isn't there.
+        {
+            const fs::path failedLogs = folder / L"report" / L"failed-logs";
+            fs::create_directories(failedLogs);
+            const Identity who{L"C:\\Users\\al", L"al", L"GAMING-PC"};
+            check(last_launch_error(failedLogs.wstring(), who).empty(), "launch failed: no file, no error");
+            write_file((failedLogs / kLaunchFailedName).wstring(),
+                       "Sim-QVFR launcher 2.0.1\r\n  game:      C:\\Users\\al\\LMU\\Le Mans Ultimate.exe\r\n"
+                       "ERROR: Windows says Le Mans Ultimate must run as administrator (error 740), and the launcher can't "
+                       "start it that way. See C:\\Users\\al\\x\r\n");
+            const std::wstring error = last_launch_error(failedLogs.wstring(), who);
+            check(error.starts_with(L"Windows says Le Mans Ultimate must run as administrator (error 740)") &&
+                      error.ends_with(L"See C:\\Users\\<user>\\x") && error.find(L'\r') == std::wstring::npos,
+                  "launch failed: the ERROR line, without ERROR:, the line end or the user's name");
+            const std::vector<ReportFile> failedZip = report_files({failedLogs.wstring(), L"", L"", L""}, 0);
+            check(std::any_of(failedZip.begin(), failedZip.end(),
+                              [](const ReportFile& f) { return f.name == kLaunchFailedName && !f.path.empty(); }),
+                  "launch failed: the zip takes launch-failed.txt");
+            IssueReport failedReport;
+            failedReport.launchError = error;
+            check(issue_details(failedReport).find(L"- **Last launch failed:** Windows says") != std::wstring::npos &&
+                      issue_details(IssueReport{}).find(L"Last launch failed") == std::wstring::npos,
+                  "launch failed: the issue's details say why, and only then");
+        }
+
         // The launcher's text reads are capped (a registration can name any file); its DLL checks are not.
         {
             const std::wstring big = (folder / L"report" / L"big.json").wstring();
