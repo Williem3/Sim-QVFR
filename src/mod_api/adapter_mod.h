@@ -4,6 +4,7 @@
 // directly. The step before a game moves into its own DLL (docs/architecture/mod-manager-plan.md, phase 1).
 #pragma once
 
+#include <cstddef>
 #include <cstring>
 #include <string>
 #include <memory>
@@ -379,6 +380,9 @@ private:
             r.increaseBelow = c.increaseBelow;
             r.lowerFrames = c.lowerFrames;
             r.raiseFrames = c.raiseFrames;
+            // Appended field: an older host's struct ends before it, which means on (the setting's default).
+            r.requireGpuBusy = in->size < offsetof(SqvfrRegulatorSettings, requireGpuBusy) + sizeof(int32_t) ||
+                               c.requireGpuBusy != 0;
             game(s).qvfr_set_regulator(r, density);
         };
         adapterQvfr_.set_density = [](void* s, double periphery, double width, double height) {

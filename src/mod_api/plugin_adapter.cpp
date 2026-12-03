@@ -499,7 +499,8 @@ bool PluginAdapter::adapter_qvfr() const {
 void PluginAdapter::qvfr_set_regulator(const GpuRegulatorSettings& s, double density) {
     if (auto fn = ext(adapterQvfr_, &SqvfrModExtAdapterQvfr::set_regulator, "adapter_qvfr.set_regulator")) {
         const SqvfrRegulatorSettings c = {sizeof(SqvfrRegulatorSettings), to_c(s.focus), to_c(s.periphery),
-                                          s.decreaseAbove, s.increaseBelow, s.lowerFrames, s.raiseFrames};
+                                          s.decreaseAbove, s.increaseBelow, s.lowerFrames, s.raiseFrames,
+                                          to_c(s.requireGpuBusy)};
         fn(adapterQvfr_->self, &c, density);
     }
 }

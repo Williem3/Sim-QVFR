@@ -1558,6 +1558,23 @@ void adapter_qvfr_through_the_tables() {
     s.raiseFrames = 120;
     a->qvfr_set_regulator(s, 0.9);
     check(rec.regulator == s && rec.density == 0.9, "adapter QVFR: the regulator's settings arrive whole");
+    s.requireGpuBusy = false;
+    a->qvfr_set_regulator(s, 0.9);
+    check(rec.regulator == s && !rec.regulator.requireGpuBusy, "adapter QVFR: require_gpu_busy off arrives");
+    s.requireGpuBusy = true;
+    a->qvfr_set_regulator(s, 0.9);
+    check(rec.regulator == s && rec.regulator.requireGpuBusy, "adapter QVFR: require_gpu_busy on arrives");
+    {
+        // A host from before requireGpuBusy was appended: its struct ends before it, which means on (the default).
+        const auto* ext = static_cast<const SqvfrModExtAdapterQvfr*>(
+            t.extension(t.self, SQVFR_MOD_EXT_ADAPTER_QVFR, SQVFR_MOD_EXT_ADAPTER_QVFR_VERSION));
+        SqvfrRegulatorSettings olderSettings = {sizeof(SqvfrRegulatorSettings), 1, 0, 111, 95, 3, 120, 0};
+        olderSettings.size = static_cast<uint32_t>(offsetof(SqvfrRegulatorSettings, requireGpuBusy));
+        rec.regulator.requireGpuBusy = false;
+        ext->set_regulator(ext->self, &olderSettings, 0.9);
+        check(rec.regulator.requireGpuBusy && rec.regulator.focus && rec.regulator.decreaseAbove == 111,
+              "adapter QVFR: an older settings struct without require_gpu_busy: on");
+    }
     a->qvfr_set_density(0.6, 0.4, 0.35);
     check(rec.periphery == 0.6 && rec.width == 0.4 && rec.height == 0.35, "adapter QVFR: the view sizes arrive");
     const float c[4] = {0.1f, 0.2f, 0.3f, 1.f};

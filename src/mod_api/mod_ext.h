@@ -217,6 +217,9 @@ typedef struct SqvfrRegulatorSettings {
     int32_t focus, periphery;
     int32_t decreaseAbove, increaseBelow;
     int32_t lowerFrames, raiseFrames;
+    /* Appended: lower only while the GPU is at least 90% busy ([regulator] require_gpu_busy). A struct whose size ends
+     * before it (an older side) means on, the setting's default. */
+    int32_t requireGpuBusy;
 } SqvfrRegulatorSettings;
 /* games/adapter.h QvfrRegulatorStatus (booleans as int32_t). */
 typedef struct SqvfrRegulatorStatus {
