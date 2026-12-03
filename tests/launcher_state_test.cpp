@@ -4,6 +4,9 @@
 #include "launcher_test_kit.h"
 #include "launcher/crash_blame.h"
 #include "launcher/core_cards.h"
+#include "launcher/game_picker.h"
+#include "launcher/settings_upgrade.h"
+#include "ini.h"
 #include "launcher/mod_catalog.h"
 #include "launcher/report.h"
 #include "launcher/safe_mode.h"
@@ -884,6 +887,121 @@ void per_game_folder_checks() {
     seed_game_settings(ini);
     check(ini_int(game_settings_file(ini, L"ats"), L"experiment", L"focus_density") == 140,
           "per-game folder: seeding after an update keeps a game's older copy (copied over, not reseeded)");
+    fs::remove_all(dir, ec);
+}
+
+// Settings from an older Sim-QVFR (settings_upgrade.h): a 1.2.x folder is backed up, each game's settings move, a
+// shipped tuning value moves only while it is the old shipped one, what moved is recorded for the notice, it runs once,
+// and an import from another folder keeps this folder's mods and backs up what was here.
+void settings_upgrade_checks() {
+    const fs::path dir = fs::temp_directory_path() / L"sim-qvfr-settings-upgrade-test";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    // A 1.2.4 folder: LMU selected (its settings in the ini), ACC and ATS with older copies, a profile, ACC's session.
+    const fs::path old = dir / L"old";
+    fs::create_directories(old / L"games");
+    fs::create_directories(old / L"profiles");
+    fs::create_directories(old / L"sessions");
+    const std::wstring oldIni = (old / L"sim-qvfr.ini").wstring();
+    WritePrivateProfileStringW(L"launcher", L"game", L"lmu", oldIni.c_str());
+    WritePrivateProfileStringW(L"experiment", L"focus_density", L"130", oldIni.c_str());
+    WritePrivateProfileStringW(L"experiment", L"lmu_dlss_glow_low_x10000", L"100", oldIni.c_str());   // 1.2.4's shipped
+    WritePrivateProfileStringW(L"experiment", L"lmu_dlss_glow_high_x10000", L"250", oldIni.c_str());  // a tester's
+    WritePrivateProfileStringW(L"experiment", L"views4_callers", L"init,draw", oldIni.c_str());        // no longer read
+    WritePrivateProfileStringW(L"experiment", L"focus_density", L"140", (old / L"games" / L"acc.ini").c_str());
+    WritePrivateProfileStringW(L"experiment", L"focus_density", L"150", (old / L"games" / L"ats.ini").c_str());
+    WritePrivateProfileStringW(L"experiment", L"focus_density", L"90", (old / L"profiles" / L"Mine.ini").c_str());
+    WritePrivateProfileStringW(L"session", L"game", L"acc", (old / L"sessions" / L"session-20261101-100000.ini").c_str());
+    WritePrivateProfileStringW(L"session", L"fps", L"72", (old / L"sessions" / L"session-20261101-100000.ini").c_str());
+    const fs::path upgraded = dir / L"upgraded";
+    fs::copy(old, upgraded, fs::copy_options::recursive, ec);
+    const std::wstring ini = (upgraded / L"sim-qvfr.ini").wstring();
+
+    check(settings_version(ini) == 0, "settings upgrade: a 1.2.x ini has no settings_version");
+    const SettingsUpgrade u = upgrade_settings(ini);
+    check(u.ran && u.error.empty(), "settings upgrade: a 1.2.x ini is upgraded");
+    check(settings_version(ini) == kSettingsVersion, "settings upgrade: settings_version written");
+    check(fs::path(u.backup) == upgraded / L"backup" / L"settings-before-2.0", "settings upgrade: the backup is backup\\settings-before-2.0");
+    check(ini_int((fs::path(u.backup) / L"sim-qvfr.ini").wstring(), L"experiment", L"lmu_dlss_glow_low_x10000") == 100,
+          "settings upgrade: the backup holds the ini as it was");
+    check(fs::exists(fs::path(u.backup) / L"games" / L"acc.ini"), "settings upgrade: the backup holds each game's copy");
+    check(ini_int(game_settings_file(ini, L"acc"), L"experiment", L"focus_density") == 140 &&
+              ini_int(game_settings_file(ini, L"ats"), L"experiment", L"focus_density") == 150,
+          "settings upgrade: each game's older copy moved to games\\<id>\\sim-qvfr-<id>.ini");
+    check(ini_int(ini, L"experiment", L"focus_density") == 130, "settings upgrade: the selected game's settings stay in the ini");
+    const auto has = [](const std::vector<std::wstring>& list, const wchar_t* id) {
+        return std::find(list.begin(), list.end(), std::wstring(id)) != list.end();
+    };
+    check(u.games.size() == 3 && u.games.front() == L"lmu" && has(u.games, L"acc") && has(u.games, L"ats"),
+          "settings upgrade: the games that came along: the selected one first, then the moved copies");
+    check(ini_int(ini, L"experiment", L"lmu_dlss_glow_low_x10000") == 500,
+          "settings upgrade: a shipped tuning value never changed takes this release's");
+    check(ini_int(ini, L"experiment", L"lmu_dlss_glow_high_x10000") == 250, "settings upgrade: a changed tuning value is kept");
+    check(u.updated.size() == 1 && u.updated[0].key == L"lmu_dlss_glow_low_x10000" && u.updated[0].was == L"100" &&
+              u.updated[0].now == L"500",
+          "settings upgrade: the update is listed with both values");
+    check(u.kept.size() == 1 && u.kept[0].key == L"lmu_dlss_glow_high_x10000" && u.kept[0].was == L"250" && u.kept[0].now == L"100",
+          "settings upgrade: the kept value is listed with what this release ships");
+    check(ini_get(ini.c_str(), L"experiment", L"views4_callers") == L"init,draw",
+          "settings upgrade: a key this release no longer reads stays (going back still has it)");
+    check(u.profiles == 1 && fs::exists(upgraded / L"profiles" / L"Mine.ini"), "settings upgrade: saved profiles counted and kept");
+    check(u.played.size() == 2 && has(u.played, L"lmu") && has(u.played, L"acc"),
+          "settings upgrade: used with the selected game and the session history's");
+    check(upgrade_played_games(ini).size() == 2, "settings upgrade: the games used are kept for the game picker");
+
+    const SettingsUpgrade note = pending_upgrade_note(ini);
+    check(note.ran && note.backup == u.backup && note.games == u.games && note.profiles == 1 && note.updated.size() == 1 &&
+              note.kept.size() == 1 && note.kept[0].was == L"250" && !note.updated[0].label.empty(),
+          "settings upgrade: the notice reads back what moved");
+    check(fs::exists(fs::path(u.backup) / L"what-moved.txt"), "settings upgrade: what moved, to read, beside the backup");
+    const std::vector<std::wstring> lines = upgrade_lines(u);
+    check(std::any_of(lines.begin(), lines.end(), [](const std::wstring& l) { return l.find(L"updated [experiment] lmu_dlss_glow_low_x10000 100 -> 500") != std::wstring::npos; }),
+          "settings upgrade: the log says what was updated");
+    clear_upgrade_note(ini);
+    check(!pending_upgrade_note(ini).ran, "settings upgrade: the notice shows once");
+    check(!upgrade_settings(ini).ran, "settings upgrade: runs once");
+
+    // A fresh ini (the shipped one has settings_version): nothing to upgrade, no backup.
+    const fs::path fresh = dir / L"fresh";
+    fs::create_directories(fresh);
+    const std::wstring freshIni = (fresh / L"sim-qvfr.ini").wstring();
+    WritePrivateProfileStringW(L"launcher", L"settings_version", L"2", freshIni.c_str());
+    WritePrivateProfileStringW(L"mods", L"picked", L"1", freshIni.c_str());
+    WritePrivateProfileStringW(L"mod_acc", L"leaf_edges_trees", L"50", freshIni.c_str());
+    WritePrivateProfileStringW(L"experiment", L"focus_density", L"100", freshIni.c_str());
+    check(!upgrade_settings(freshIni).ran && !fs::exists(fresh / L"backup"), "settings upgrade: a fresh ini has nothing to upgrade");
+
+    // Import into it from the 1.2.4 folder: ours backed up, our mods kept, theirs upgraded.
+    SettingsUpgrade imported;
+    std::wstring error;
+    check(!import_settings(freshIni, fresh.wstring(), imported, error), "settings import: not from its own folder");
+    check(!import_settings(freshIni, (dir / L"nowhere").wstring(), imported, error), "settings import: not from a folder with no ini");
+    check(import_settings(freshIni, old.wstring(), imported, error) && imported.ran, "settings import: from a 1.2.x folder");
+    check(ini_int((fs::path(imported.backup) / L"sim-qvfr.ini").wstring(), L"experiment", L"focus_density") == 100,
+          "settings import: what was here is backed up first");
+    check(ini_int(freshIni, L"experiment", L"focus_density") == 130, "settings import: the earlier settings are in use");
+    check(ini_int(freshIni, L"mods", L"picked") == 1 && ini_int(freshIni, L"mod_acc", L"leaf_edges_trees") == 50,
+          "settings import: this folder's mods sections stay");
+    check(ini_int(game_settings_file(freshIni, L"acc"), L"experiment", L"focus_density") == 140,
+          "settings import: each game's copy comes along");
+    check(ini_int(freshIni, L"experiment", L"lmu_dlss_glow_low_x10000") == 500 && settings_version(freshIni) == kSettingsVersion,
+          "settings import: a 1.2.x ini is upgraded as it comes in");
+    check(fs::exists(fresh / L"sessions" / L"session-20261101-100000.ini") && fs::exists(fresh / L"profiles" / L"Mine.ini"),
+          "settings import: session history and profiles come along");
+    check(ini_int(oldIni, L"experiment", L"lmu_dlss_glow_low_x10000") == 100, "settings import: the other folder is left as it was");
+    check(pending_upgrade_note(freshIni).ran, "settings import: what moved is shown");
+
+    // The game picker: the games used are ticked, others not, one that can't be installed not.
+    std::vector<PickerEntry> entries(3);
+    entries[0].id = L"lmu";
+    entries[0].used = true;
+    entries[0].release.tag = L"lmu-v1";
+    entries[1].id = L"acc";
+    entries[1].used = true;  // no release for this Sim-QVFR
+    entries[2].id = L"rf2";
+    entries[2].release.tag = L"rf2-v1";
+    check(select_used(entries) == 1 && entries[0].ticked && !entries[1].ticked && !entries[2].ticked,
+          "game picker: the games used are ticked first");
     fs::remove_all(dir, ec);
 }
 
@@ -1823,6 +1941,7 @@ int SIM_QVFR_TEST_MAIN() {
     signature_checks();
     per_game_settings_checks();
     per_game_folder_checks();
+    settings_upgrade_checks();
     mod_catalog_checks();
     mod_import_checks();
     mod_settings_types_checks();

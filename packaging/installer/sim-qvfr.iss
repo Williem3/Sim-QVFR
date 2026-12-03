@@ -6,7 +6,7 @@
 ; - Installs exactly the package folder's files (no mods\: the first start's game picker brings the games) into
 ;   %LOCALAPPDATA%\Programs\Sim-QVFR, with a Start menu shortcut, a desktop one if ticked, and an uninstall entry in
 ;   Apps (per-user).
-; - Optionally copies the settings of an existing portable Sim-QVFR folder (sim-qvfr.ini, profiles\, games\), never
+; - Optionally copies the settings of an existing portable Sim-QVFR folder (sim-qvfr.ini, profiles\, games\, sessions\), never
 ;   its program files or mods. /COPYFROM="<folder>" does the same from the command line (silent installs).
 ; - Updates stay the launcher's own (update_check.h, install.h): the install folder is the user's own, so it can.
 ; - The uninstaller removes the program, everything an update left (update\, new files), mods\ included; it asks
@@ -107,7 +107,9 @@ begin
   end;
 end;
 
-// The settings of a portable folder into the install: sim-qvfr.ini, profiles\, games\. Never program files or mods.
+// The settings of a portable folder into the install: sim-qvfr.ini, profiles\, games\ and the session history
+// (sessions\). Never program files or mods. The launcher's first start then upgrades a 1.2.x ini (settings_upgrade.h:
+// backup, each game's settings moved, what moved shown).
 procedure CopySettings(const From: String);
 var
   App: String;
@@ -119,6 +121,8 @@ begin
     CopyTree(AddBackslash(From) + 'profiles', AddBackslash(App) + 'profiles');
   if DirExists(AddBackslash(From) + 'games') then
     CopyTree(AddBackslash(From) + 'games', AddBackslash(App) + 'games');
+  if DirExists(AddBackslash(From) + 'sessions') then
+    CopyTree(AddBackslash(From) + 'sessions', AddBackslash(App) + 'sessions');
   Log('Settings copied from ' + From);
 end;
 
@@ -126,8 +130,9 @@ procedure InitializeWizard;
 begin
   CopyPage := CreateInputOptionPage(wpSelectTasks, 'Settings from a portable Sim-QVFR',
     'Already use Sim-QVFR from a folder of its own?',
-    'Sim-QVFR can copy your settings, profiles and each game''s settings from it. Its program files and mods are ' +
-    'not copied, and the folder itself is left as it is.', False, False);
+    'Sim-QVFR can copy your settings, profiles, each game''s settings and session history from it. Without this the ' +
+    'install starts with default settings (the launcher''s Settings can import them later). Its program files and ' +
+    'mods are not copied, and the folder itself is left as it is.', False, False);
   CopyPage.Add('Copy settings from an existing portable Sim-QVFR folder');
   FolderPage := CreateInputDirPage(CopyPage.ID, 'Settings from a portable Sim-QVFR',
     'Which folder?', 'Choose the folder with sim-qvfr-launcher.exe or sim-qvfr.ini in it.', False, '');

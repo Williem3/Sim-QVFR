@@ -198,7 +198,7 @@ enum Ctl {
     // The Settings panel's System tray switches ([launcher] close_to_tray, tray_on_game_start; tray.cpp).
     kCloseToTray, kTrayOnGameStart,
     // Sim-QVFR's own mods' updates (mod_update.h): check them all, a mod's Install and Go back (+ its index).
-    kModsCheck, kModsAdd, kGoStable, kModSource0, kModSourceLast = kModSource0 + 7, kModInstall0, kModInstallLast = kModInstall0 + 7, kModRestore0, kModRestoreLast = kModRestore0 + 7,
+    kModsCheck, kModsAdd, kGoStable, kImportSettings, kModSource0, kModSourceLast = kModSource0 + 7, kModInstall0, kModInstallLast = kModInstall0 + 7, kModRestore0, kModRestoreLast = kModRestore0 + 7,
     // A mod's Details… (its window over the Settings panel: pane_mods.cpp show_details).
     kModDetails0, kModDetailsLast = kModDetails0 + 7,
     // The Details window's own: close (and Done), Technical details, Copy the hash, Show in Explorer, View Source,
@@ -758,6 +758,11 @@ void start_restore();
 // (install.h dropOld: the nightly's own mods into the backup; each game's settings carried, settings_per_game).
 void start_go_stable();
 void go_stable_found(UpdateResult* r);
+// Settings from an older Sim-QVFR (settings_upgrade_ui.cpp): the notice of what came along, once, or on a first start
+// with fresh settings the offer to import them; false when neither shows (`then` once the notice is closed).
+bool show_settings_upgrade_note(std::function<void()> then);
+// Settings > Import from Sim-QVFR 1.2: a folder chosen, asked first, its settings imported, what moved shown.
+void start_import_settings();
 void restore_done(InstallResult* r);
 
 // help.cpp

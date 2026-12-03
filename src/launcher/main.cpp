@@ -56,6 +56,7 @@
 #include "report.h"
 #include "safe_mode.h"
 #include "settings.h"
+#include "settings_upgrade.h"
 #include "signature_check.h"
 
 using namespace simqvfr::launcher;
@@ -439,6 +440,15 @@ int run(bool dryRun, LaunchedGame* launched = nullptr) {
     // game the mod covers, the player's values from the standalone mod's own ini into [mod_<id>] (that file only read).
     // Before the launch's settings are made, so this launch has them. A dry run only says it is due.
     std::vector<std::wstring> importLines;
+    // Settings from an older Sim-QVFR (settings_upgrade.h): once, before anything reads them, here too (a launch from a
+    // shortcut or Steam, -<game id>, never opens the window). The window shows what moved when it next opens.
+    if (dryRun) {
+        if (settings_version(ini.wstring()) < kSettingsVersion)
+            importLines.push_back(L"settings upgrade: due (an ini from before 2.0; a real launch would upgrade it)");
+    } else {
+        for (const std::wstring& line : upgrade_lines(upgrade_settings(ini.wstring())))
+            importLines.push_back(line);
+    }
     {
         const games::GameInfo& game = games::launcher_game();
         const std::wstring gameId = games::wide_id(game);

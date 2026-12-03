@@ -17,6 +17,7 @@
 
 #include "../launcher.h"
 #include "../settings.h"
+#include "../settings_upgrade.h"
 #include "../session_history.h"
 #include "../install.h"
 #include "../../games/game.h"
@@ -106,8 +107,15 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
         start_game_picker_if_needed();  // a nightly's first start: which games (game_picker_ui.cpp)
         if (app.s.updateCheck)
             start_update_check();
-        else if (app.iniFound && !app.s.updateAsked && !app.pickerOpen)
-            ask_update_check();  // the first start, once (after the game picker, when it shows: close_game_picker)
+        // What came along from an older Sim-QVFR, once (over the game picker), or on an installed copy's first start the
+        // way to bring it (Import from Sim-QVFR 1.2); then the first start's update question.
+        if (!show_settings_upgrade_note([] {
+                if (app.iniFound && !app.s.updateCheck && !app.s.updateAsked && !app.pickerOpen)
+                    ask_update_check();
+            })) {
+            if (app.iniFound && !app.s.updateCheck && !app.s.updateAsked && !app.pickerOpen)
+                ask_update_check();  // the first start, once (after the game picker, when it shows: close_game_picker)
+        }
         return 0;
     case kUpdateMessage:
         update_done(reinterpret_cast<UpdateResult*>(lParam));
@@ -571,6 +579,9 @@ int run_window(HINSTANCE instance, int show) {
             sync_apps_version(folder, std::wstring(built.begin(), built.end()));
     }
     if (app.iniFound) {
+        // Settings from an older Sim-QVFR (settings_upgrade.h): backed up, each game's moved, Sim-QVFR's own changed
+        // tuning brought up where never changed; what moved is shown once the window is up (show_settings_upgrade_note).
+        upgrade_settings(app.ini);
         // Per-game settings: a game without its own copy yet (the first start after the update, or a new game)
         // starts from the settings in use, so updating changes nothing until a game's settings are changed.
         seed_game_settings(app.ini);

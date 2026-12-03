@@ -37,17 +37,21 @@ struct PickerEntry {
     std::vector<std::wstring> games;
     unsigned long long size = 0;
     bool found = false;   // one of its games is on this PC (the launcher's game detection)
-    bool used = false;    // the stable release has settings for one of its games (games\<id>.ini beside the ini)
-    bool ticked = false;  // nothing is ticked at first
+    bool used = false;    // the earlier release was used with one of its games (`played`, else games\<id>.ini there)
+    bool ticked = false;  // nothing is ticked at first (the first start's picker ticks the used ones: game_picker_ui.cpp)
     ModRelease release;   // the newest release this Sim-QVFR can run (mods index), fromIndex
     std::wstring needsNewer;  // set (and no release) when only a release for a newer Sim-QVFR exists
 };
 // The index's first-party mods not in `installed`, each with the newest release `core` can run (pick_mod_release);
-// `found(gameId)` says whether a game is on this PC, `iniFolder` where the stable release keeps games\<id>.ini.
+// `found(gameId)` says whether a game is on this PC. `played`: the games the earlier release was used with, as the
+// settings upgrade recorded them (settings_upgrade.h upgrade_played_games); none recorded: the games with a
+// games\<id>.ini in `iniFolder` (a 1.2.x launcher made one for every game, so that says less).
 // In the index's order. Mods with no release for this Sim-QVFR are kept, with needsNewer said.
 std::vector<PickerEntry> picker_entries(const ModsIndex& index, const std::set<std::wstring>& installed,
                                         const std::wstring& core, const std::function<bool(const std::wstring&)>& found,
-                                        const std::wstring& iniFolder);
+                                        const std::wstring& iniFolder, const std::vector<std::wstring>& played = {});
+// The first start's picker: every used one that can be installed ticked; returns how many.
+int select_used(std::vector<PickerEntry>& entries);
 // "Select found games": every found one ticked (one that can't be installed stays unticked); returns how many.
 int select_found(std::vector<PickerEntry>& entries);
 // "12.3 MB", "540 KB".

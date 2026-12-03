@@ -1,5 +1,6 @@
 #include "game_picker.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 
@@ -57,7 +58,7 @@ bool mark_picked(const std::wstring& ini) { return WritePrivateProfileStringW(kS
 
 std::vector<PickerEntry> picker_entries(const ModsIndex& index, const std::set<std::wstring>& installed,
                                         const std::wstring& core, const std::function<bool(const std::wstring&)>& found,
-                                        const std::wstring& iniFolder) {
+                                        const std::wstring& iniFolder, const std::vector<std::wstring>& played) {
     std::vector<PickerEntry> out;
     std::error_code ec;
     for (const ModIndexEntry& m : index.mods) {
@@ -70,7 +71,11 @@ std::vector<PickerEntry> picker_entries(const ModsIndex& index, const std::set<s
         e.games = first_party_mod_games(m.id);
         for (const std::wstring& g : e.games) {
             e.found = e.found || (found && found(g));
-            e.used = e.used || (!iniFolder.empty() && fs::is_regular_file(fs::path(iniFolder) / L"games" / (g + L".ini"), ec));
+            if (!played.empty())
+                e.used = e.used || std::any_of(played.begin(), played.end(),
+                                               [&](const std::wstring& p) { return _wcsicmp(p.c_str(), g.c_str()) == 0; });
+            else
+                e.used = e.used || (!iniFolder.empty() && fs::is_regular_file(fs::path(iniFolder) / L"games" / (g + L".ini"), ec));
         }
         const ModIndexPick pick = pick_mod_release(index, m.id, core);
         if (pick.found) {
@@ -84,6 +89,16 @@ std::vector<PickerEntry> picker_entries(const ModsIndex& index, const std::set<s
         out.push_back(std::move(e));
     }
     return out;
+}
+
+int select_used(std::vector<PickerEntry>& entries) {
+    int n = 0;
+    for (PickerEntry& e : entries)
+        if (e.used && e.needsNewer.empty() && !e.release.tag.empty()) {
+            e.ticked = true;
+            ++n;
+        }
+    return n;
 }
 
 int select_found(std::vector<PickerEntry>& entries) {

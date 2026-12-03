@@ -16,6 +16,7 @@
 #include "../game_picker.h"
 #include "../launcher.h"
 #include "../mod_update.h"
+#include "../settings_upgrade.h"
 #include "../update_check.h"
 #include "launcher_version.h"
 #include "../../games/game.h"
@@ -210,8 +211,11 @@ void refresh_game_rows() {
     if (app.gamesIndex != 2 || app.gamesInstalling)
         return;
     std::vector<App::GameRow> rows;
-    for (PickerEntry& e : picker_entries(app.gamesIndexData, installed_first_party_mods(launcher_mods_folder()), core_version(),
-                                         found_on_pc, ini_folder())) {
+    std::vector<PickerEntry> entries = picker_entries(app.gamesIndexData, installed_first_party_mods(launcher_mods_folder()),
+                                                      core_version(), found_on_pc, ini_folder(), upgrade_played_games(app.ini));
+    if (app.pickerOpen && app.gameRows.empty())
+        select_used(entries);  // the first start: the games the earlier release was used with, ticked (asked all the same)
+    for (PickerEntry& e : entries) {
         App::GameRow r;
         // A row that was ticked stays ticked.
         for (const App::GameRow& old : app.gameRows)

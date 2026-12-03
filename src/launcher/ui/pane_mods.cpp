@@ -1615,6 +1615,10 @@ bool mods_press(Ctl id, int option) {
         start_go_stable();
         return true;
     }
+    if (id == kImportSettings) {
+        start_import_settings();
+        return true;
+    }
     if (id == kModsOpenFolder) {
         const std::wstring folder = mods_folder_path();
         std::error_code ec;
@@ -1822,6 +1826,12 @@ float settings_pane(float x, float y, float w, bool draw) {
              tr(L"Closing or minimizing the window keeps the launcher running in the tray."));
     b.toggle(kTrayOnGameStart, tr(L"Hide to tray when a game starts"), app.s.trayOnGameStart,
              tr(L"The window goes to the tray once Launch has started the game."));
+    // Settings from an older Sim-QVFR in another folder (an install beside a portable 1.2; settings_upgrade_ui.cpp).
+    b.group(tr(L"Earlier settings"));
+    b.action(tr(L"Import from Sim-QVFR 1.2"),
+             tr(L"Brings the settings, saved profiles and each game’s own settings over from an earlier Sim-QVFR’s folder. "
+                L"What is here now is backed up first."),
+             kImportSettings, tr(L"Import…"));
 #if defined(SIM_QVFR_NIGHTLY)
     // The release channel: this is a nightly; the way back to stable (update_install.cpp start_go_stable).
     b.group(tr(L"Release channel"));
