@@ -100,6 +100,9 @@ if ($localTag -or $remoteTag) {
 $tags = @(Invoke-Git tag --list $(if ($Stable) { 'v[2-9]*' } else { 'v*-nightly*' }) --sort=-version:refname |
           ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ })
 if ($Stable) {
+    # Only the mod line's own version tags (v2.0.0, v2.0.1-nightly): the repository's oldest tags are dates
+    # (v2026.11.4.1-alpha), which a 'v[2-9]*' pattern takes too.
+    $tags = @($tags | Where-Object { $_ -match '^v([2-9]|[1-9][0-9])\.[0-9]+\.[0-9]+(-nightly.*)?$' })
     $tags = @(@($tags | Where-Object { $_ -notmatch '-nightly' }) + @($tags | Where-Object { $_ -match '-nightly' }) | Select-Object -First 1)
 }
 $lastTag = if ($tags.Count) { $tags[0] } else { '' }
@@ -190,7 +193,7 @@ $intro = if ($Stable) {
     "Signed nightly $version (commit $short) of the nightly line: mods, the SDK and the newest work, tested less " +
     'than a stable release. Nightly launchers offer it in Check for Updates; Settings > Mods goes back to the previous release.'
 }
-$heading = if ($lastTag) { "Changes since $($lastTag):" } elseif ($base) { 'Changes on the nightly line (not in development):' } else { 'Changes (the last 40 commits):' }
+$heading = if ($lastTag) { "Changes since $($lastTag):" } elseif ($base) { $(if ($Stable) { 'Changes since the 1.2.x line (the mod line''s own commits):' } else { 'Changes on the nightly line (not in development):' }) } else { 'Changes (the last 40 commits):' }
 $notes = @($intro, '', $heading) + $log
 if ($NotesFile) {  # the maintainer's own summary instead
     if (-not (Test-Path -LiteralPath $NotesFile)) { throw "No notes file $NotesFile" }
