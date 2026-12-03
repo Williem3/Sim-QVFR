@@ -24,7 +24,9 @@ void start_update_check() {
     std::thread([hwnd = app.hwnd] {
         auto* result = new UpdateResult;
         std::string body;
-        if (fetch_releases(body, result->error)) {
+        // The longer list (100, not 10): each mod's release is one of the repository's releases, so ten newer mod
+        // releases would hide the newest Sim-QVFR release from the short one.
+        if (fetch_releases(body, result->error, kModReleasesApiPath)) {
             result->ok = newest_release(body, result->release, channel_named(SIM_QVFR_CHANNEL));
             if (!result->ok)
                 result->error = tr(L"GitHub lists no release");  // About shows it

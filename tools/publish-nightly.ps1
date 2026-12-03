@@ -5,7 +5,7 @@
 #
 # -Stable: version <release> (SIM_QVFR_RELEASE's numbers), tag v<release>, the package sim-qvfr-<release>.zip (what
 # every launcher's update check takes, 1.2.x ones too), the installer sim-qvfr-setup-<release>.exe and
-# sqvfr-sdk-<release>.zip; a GitHub pre-release, as every Sim-QVFR release has been. Notes: the commits since the last 2.x tag (a
+# sqvfr-sdk-<release>.zip; a full GitHub release (the mods' own releases and a nightly stay pre-releases). Notes: the commits since the last 2.x tag (a
 # nightly's or a release's). Without -Stable it makes a signed nightly as before (v<release>-nightly,
 # sqvfr-nightly-<release>.zip, a pre-release), which is no longer kept up beside the release. The rest is the same:
 #
@@ -237,7 +237,7 @@ if ($modReleases) {
 
 Write-Host ''
 Write-Host "==== Would publish (commit $short, $Branch) ===="
-Write-Host "Pre-release $tag$(if ($Stable) { ' (the stable name: every launcher offers it)' })"
+Write-Host "$(if ($Stable) { 'Release' } else { 'Pre-release' }) $tag$(if ($Stable) { ' (a full release under the stable name: every launcher offers it)' })"
 $mainAssets | Format-Table Asset, MB, SHA256 -AutoSize | Out-String -Width 200 | Write-Host
 foreach ($m in $modReleases) { Write-Host "Pre-release $($m.Tag): $($m.Asset.Asset)  $($m.Asset.MB) MB  $($m.Asset.SHA256)" }
 if (-not $modReleases) { Write-Host 'No mod changed since the last nightly: no mod releases' }
@@ -265,20 +265,22 @@ if ($answer -cne 'yes') { Write-Host 'Not published.'; return }
 $allTags = @($tag) + @($modReleases | ForEach-Object { $_.Tag })
 foreach ($t in $allTags) { Invoke-Git tag -a $t $commit -m "Sim-QVFR $t" | Out-Null }
 Invoke-Git push origin @allTags | Out-Null
-Invoke-Native "gh release create $tag" {
-    if ($Stable) {
-        gh release create $tag @($mainAssets | ForEach-Object { $_.Path }) --prerelease --verify-tag --title "Sim-QVFR $version" `
-            --notes-file $notesFile
-    } else {
-        gh release create $tag @($mainAssets | ForEach-Object { $_.Path }) --prerelease --verify-tag `
-            --title "Sim-QVFR $version (nightly)" --notes-file $notesFile
-    }
-} | Out-Null
+# The mods first, the release itself last: GitHub lists releases newest first, and launchers before 2.0.0 read only the
+# first ten (1.2.x's update check), so the release they should offer must not sit under its own mods' releases.
 foreach ($m in $modReleases) {
     Invoke-Native "gh release create $($m.Tag)" {
         gh release create $m.Tag $m.Asset.Path --prerelease --verify-tag --title "Sim-QVFR mod $($m.Tag)" `
             --notes "The $($m.Tag.Split('-')[1]) mod $($m.Tag -replace '^mod-[^-]+-v', '') of Sim-QVFR $version, signed. The launcher installs and updates it from Settings > Mods."
     } | Out-Null
 }
+Invoke-Native "gh release create $tag" {
+    if ($Stable) {
+        gh release create $tag @($mainAssets | ForEach-Object { $_.Path }) --verify-tag --title "Sim-QVFR $version" `
+            --notes-file $notesFile
+    } else {
+        gh release create $tag @($mainAssets | ForEach-Object { $_.Path }) --prerelease --verify-tag `
+            --title "Sim-QVFR $version (nightly)" --notes-file $notesFile
+    }
+} | Out-Null
 if ($modReleases) { Publish-ModsIndex -Path $indexPath }
 Write-Host "Published $tag$(if ($modReleases) { ' and ' + (($modReleases | ForEach-Object { $_.Tag }) -join ', ') })."

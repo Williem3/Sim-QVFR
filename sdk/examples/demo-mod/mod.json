@@ -3,7 +3,7 @@
   "name": "Demo game mod (SDK example)",
   "author": "Sim-QVFR SDK",
   "version": "0.1.0",
-  "source": "https://github.com/Williem3/Sim-QVFR/tree/main/sdk/examples/demo-mod",
+  "source": "https://github.com/Williem3/Sim-QVFR/tree/feature/mod-manager/sdk/examples/demo-mod",
   "license": "MIT",
   "dll": "sim-qvfr-sqvfr-demo.dll",
   "updates": { "repo": "Williem3/Sim-QVFR", "asset": "sqvfr-mod-sqvfr-demo-*.zip", "prerelease": true },

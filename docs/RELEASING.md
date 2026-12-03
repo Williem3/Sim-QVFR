@@ -158,7 +158,9 @@ it a bug:
 > **Never attach a `sim-qvfr-*.zip` to anything but a stable release.** Stable launchers already out there take the
 > highest release with a `sim-qvfr-*.zip` asset as their update, pre-releases included, and that code can't be changed
 > any more. That's why nightly assets are named `sqvfr-...`. A 1.2.x launcher therefore offers 2.0.0 as its update and
-> installs it over itself: try that update from a 1.2.4 install before publishing (section 10). The installer is `sim-qvfr-setup-<release>.exe`: an `.exe`,
+> installs it over itself: try that update from a 1.2.4 install before publishing (section 10). A 1.2.x launcher reads
+> only the newest ten releases of the repository, mods' releases included: `publish-nightly.ps1` therefore creates the
+> release itself last, and ten or more mod releases after it hide it from 1.2.x launchers until the next release. The installer is `sim-qvfr-setup-<release>.exe`: an `.exe`,
 > never a `.zip`, so no update check takes it.
 
 Every nightly and mod release is a GitHub **pre-release**.
@@ -297,7 +299,8 @@ and uninstalls it in a scratch folder (18 checks).
 
 ### 2.0.0 and later: the mod line under the stable name
 
-The same script as a nightly, with `-Stable`: version `<release>` (no `-nightly`), tag `v<release>`, the package
+The same script as a nightly, with `-Stable`: a full GitHub release (not a pre-release; the mods' own releases stay
+pre-releases, which the launcher reads all the same), version `<release>` (no `-nightly`), tag `v<release>`, the package
 `sim-qvfr-<release>.zip` (core only), `sim-qvfr-setup-<release>.exe`, `sqvfr-sdk-<release>.zip`, and the mods changed
 since the last 2.x tag released on their own. `-Branch` names the branch it is cut from (default `feature/mod-manager`).
 
