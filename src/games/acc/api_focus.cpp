@@ -492,6 +492,7 @@ bool rt_layout() { return rtLayoutOn && rtCutsNow; }
 bool rtBufInfoOn = true, rtMvrPlanOn = true, rtMvrStickyOn = true, rtUploadReuseOn = true, rtRecordLeanOn = true;
 bool rtCheck = false;
 bool rtSrvExactOn = true;  // [experiment] acc_rt_srv_exact (round 5, A.1: not phase-switched, a correctness fix)
+bool rtSteady = false;  // acc_rt_ab=4 (acccpu3b): round 5's "plus state once" (every fix on) held the whole session
 int rtAbMode = 0;            // acc_rt_ab: 0 off, 1 round 4's three phases, 2 every cut on, then off (accfg8-11)
 rt::Round4Phase rt4Now;      // this frame's round 4 (the A/B's phase; all on with the A/B off)
 bool rt_bufinfo() { return rtBufInfoOn && rtCutsNow && rt4Now.fixes; }
@@ -556,7 +557,7 @@ void room_census_bound(UINT count, ID3D11RenderTargetView* const* rtvs, ID3D11De
 void room_census_cleared(ID3D11View* v);
 void room_census_reads(void* const* items, UINT count);
 void room_census_mvr(ID3D11DeviceContext* context);
-int rtPhasePictureEvery = 0, rtPictureCap = 40, rtLightCrops = 0;
+int rtPhasePictureEvery = 0, rtPictureCap = 40, rtLightCrops = 0, rtLightCropEvery = 1;
 // The round 5 self-check's facts: each fix's uses by round 5's phase (acc_rt_ab=3; -1 none), the phases run to their end
 int rt5PhaseNow = -1;
 unsigned rt5PhasesDone = 0;
@@ -2906,9 +2907,26 @@ bool depth_gate() {
     return true;
 }
 
+// acccpu3b: a booked target's twin looked up again at the gate. With MVR the base pass is booked at its MVR draw, before
+// the twins exist (the scene colour's is made by the first per-eye lighting redraw into it): the 2026-12-03 run's light
+// gates all said "the scene colour has no twin". Returns how many it found now.
+int twins_refresh() {
+    int found = 0;
+    for (int i = 0; i < 8; ++i)
+        if (eyeTargets[i] && !twinTargets[i]) {
+            const auto it = twinTextures.find(eyeTargets[i].Get());
+            if (it != twinTextures.end() && it->second.texture) {
+                twinTargets[i] = it->second.texture;
+                ++found;
+            }
+        }
+    return found;
+}
+
 // At the base pass's end: each GBuffer target's twin against the eye's at the same points.
 void gbuffer_gate() {
     ++totals.gbufferGates;
+    twins_refresh();
     int compared = 0;
     for (int t = 0; t < 8; ++t) {
         if (!eyeTargets[t] || !twinTargets[t])
@@ -8489,6 +8507,10 @@ void trail_flush();
 void light_gate() {
     fs.lightDone = true;
     trail_flush();  // (acc_rt_light_trail: the frame's last lighting pass measured, the frame's verdict)
+    static unsigned refreshLogged = 0;
+    if (const int found = twins_refresh(); found && refreshLogged++ < 3)
+        simqvfr::logf("acc api focus: light gate frame %llu: %d booked target(s) got their twin at the gate (made after "
+                      "the base pass was booked: MVR)", static_cast<unsigned long long>(fs.frame), found);
     stage_gate();
     // (2026-12-03 run: 6 gate frames reached here and none measured: with MVR the base pass is drawn two-eye and the
     // targets were booked only by the per-eye base redraw, which MVR leaves out; now booked by the MVR draw too)
@@ -8702,7 +8724,8 @@ void light_gate() {
                                   static_cast<unsigned long long>(bands.n[bd]));
             }
         }
-        if (rtLightCrops > 0 && lightCropsTaken < static_cast<unsigned>(rtLightCrops)) {  // acc_rt_light_crops
+        if (rtLightCrops > 0 && lightCropsTaken < static_cast<unsigned>(rtLightCrops) &&
+            (totals.lightGates - 1) % static_cast<unsigned>(rtLightCropEvery) == 0) {  // acc_rt_light_crops, _crop_every
             ++lightCropsTaken;
             char what[96];
             std::snprintf(what, sizeof(what), "light crop: gate %u eye %d (%s)", gatesTaken, e,
@@ -17229,6 +17252,7 @@ ID3D11Texture2D* refuse_atlas(const char* why) {
     return nullptr;
 }
 }  // namespace
+void log_long(const std::string& s);  // below: a line past the log's 2048 bytes written as several
 
 
 // ---- The atlas ring (development builds): the last 120 frames' atlases (eyes and focus views) at 1/8 size, written
@@ -18087,9 +18111,14 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     // run on another runtime only)
     lateTwinsOn = GetPrivateProfileIntW(L"experiment", L"acc_mvr_late_twins", 0, ini) != 0 &&
                   GetPrivateProfileIntW(L"experiment", L"acc_d3d11_debug", 0, ini) == 0;  // (that one hooks it itself)
-    rtAbMode = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_ab", 0, ini)), 0, 3);
+    rtAbMode = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_ab", 0, ini)), 0, 4);
+    // acc_rt_ab=4 (acccpu3b): round 5's machinery with one steady phase, every fix on ("plus state once"), so the gates,
+    // census and pictures cover the whole session; its 10 s "phases" only pace the pictures
+    rtSteady = rtAbMode == 4;
+    if (rtSteady)
+        rtAbMode = 3;
     rtAb = rtAbMode != 0;
-    rtAbClock.phases = rtAbMode == 1 || rtAbMode == 3 ? 3 : 2;
+    rtAbClock.phases = rtSteady ? 1 : rtAbMode == 1 || rtAbMode == 3 ? 3 : 2;
     rtAbClock.phaseMs = rtAbMode == 3 ? rt::kRound5PhaseMs : rt::AbClock::kPhaseMs;
     // Round 5 (each default on but upload_ring, left out of this build; the A/B acc_rt_ab=3 switches them by phase)
     rtClockLeanOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_clock_lean", 1, ini) != 0;
@@ -18107,6 +18136,8 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     rtPhasePictureEvery = std::max(0, static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_phase_picture_every", 0, ini)));
     rtPictureCap = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_picture_cap", 40, ini)), 0, 400);
     rtLightCrops = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_light_crops", 0, ini)), 0, 100);
+    // acc_rt_light_crop_every N (acccpu3b, default 1): a crop at every Nth light gate, so they spread over the session
+    rtLightCropEvery = std::max(1, static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_light_crop_every", 1, ini)));
     rtLightTrail = GetPrivateProfileIntW(L"experiment", L"acc_rt_light_trail", 0, ini) != 0;
     rtCensusOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_census", 0, ini) != 0;
     simqvfr::logf("experiment: acc render-thread diagnostics (acccpu3): acc_rt_fog_twin_keep=%d (A/B: from \"plus fog "
@@ -18312,7 +18343,7 @@ void api_focus_baseline_frame_end() {
         return;
     if (probeOn) {
         std::lock_guard guard(probeMutex);
-        simqvfr::log_line(nativeProbe.line(static_cast<unsigned long long>(baseFrames)).c_str());
+        log_long(nativeProbe.line(static_cast<unsigned long long>(baseFrames)));
         nativeProbe.window_reset();
     }
     const uint64_t pairs = basePairs.load(std::memory_order_relaxed), one = baseOneEye.load(std::memory_order_relaxed);
@@ -18581,7 +18612,8 @@ static void rt_frame_end() {
     rtLastCutTicks = cutT;
     if (rtAb && (rtAbClock.phase >= 0 || (fs.frame == frame.load() && fs.base > 0))) {  // from the first scene frame
         bool switched = false;
-        const int phase = rtAbClock.at(nowMs, switched);
+        const int clockPhase = rtAbClock.at(nowMs, switched);
+        const int phase = rtSteady ? 2 : clockPhase;  // (acc_rt_ab=4: "plus state once" throughout)
         if (switched) {
             sticky_flush(kStickyFrameEnd);  // (a phase may turn acc_rt_mvr_sticky off)
             state_put_back(kSoOff);         // (and acc_rt_state_once)
@@ -18744,6 +18776,7 @@ void rt_test_log(const rt::Round4TestFacts& f, const char* when) {
 rt::Round5TestFacts rt5_test_facts(bool full) {
     rt::Round5TestFacts f;
     f.abMode = rtAbMode;
+    f.steady = rtSteady;
     f.phasesDone = rt5PhasesDone;
     std::memcpy(f.uses, rt5Uses, sizeof(f.uses));
     for (int ph = 0; ph < 3; ++ph) {
@@ -18787,28 +18820,25 @@ static void rt_test_check(double n) {
         rtMultiViewSeen = true;
     if (!rtAb && !rtCheck)
         return;  // (not a test run)
-    if (rtAbMode == 3) {  // round 5's run: its own self-check
+    if (rtAbMode == 3) {  // round 5's run: its own self-check, every window from the first on track (acccpu3b: a short
+                          // run has it too) and at the session's end (api_focus_stop)
         const bool onTrack = static_cast<double>(rtw.cutBoundDraws) / n > 100;
-        if (!rtTestStaticDone && onTrack) {
-            rtTestStaticDone = true;
-            rt5_test_log(rt5_test_facts(false), "the first window on track: the static checks; the whole check after the "
-                                                "A/B's first round of three phases with a gate and an exact compare in each");
-        }
-        bool evidence = rt5PhasesDone == 7;
-        for (int ph = 0; ph < 3 && evidence; ++ph) {
+        if (!rtTestStaticDone && !onTrack)
+            return;
+        rtTestStaticDone = true;
+        bool evidence = rtSteady || rt5PhasesDone == 7;
+        for (int ph = rtSteady ? 2 : 0; ph < 3 && evidence; ++ph) {
             uint64_t gates = 0;
             for (int k = 0; k < RtGateTally::kKinds; ++k)
                 gates += rtGates[ph].runs[k];
             evidence = gates && rtExact[ph].compared;
         }
-        static double fullAtMs = -1;
-        if (!rtTestFullDone && rt5PhasesDone == 7 && fullAtMs < 0)
-            fullAtMs = qpc_ms();
-        // (whole once every phase has its gates and exact compares, or 3 minutes after the first round: then INVALID)
-        if (!rtTestFullDone && (evidence || (fullAtMs >= 0 && qpc_ms() - fullAtMs > 180000))) {
+        if (evidence)
             rtTestFullDone = true;
-            rt5_test_log(rt5_test_facts(true), "after the A/B's phases each had a gate and an exact compare");
-        }
+        rt5_test_log(rt5_test_facts(evidence),
+                     evidence ? "this window: the whole check (each phase had a gate and an exact compare)"
+                              : "this window: the static checks; the whole check once each phase has a gate and an exact "
+                                "compare");
         return;
     }
     const bool onTrack = static_cast<double>(rtw.cutBoundDraws) / n > 100;
@@ -18943,7 +18973,30 @@ static void rt_round4_log(double n) {
 // Round 5's lines in the 900-frame block (each starts with its words, for a search): "acc rt round 5:", "acc rt dispatch
 // cut:", "acc rt per-eye redraw:", "acc rt load buckets:", "acc rt per 1000 draws:", "acc rt light gates:", "acc rt
 // exact:", "acc rt check: round5"
-void log_long(const std::string& s) { simqvfr::log_line(s.c_str()); }
+// A line longer than the log's 2048 bytes is written as several, each after the first headed "<its words> (continued):",
+// split at a "; " where one falls in the second half (acccpu3: a census line over 2048 bytes lost its end and glued the
+// next line onto it)
+void log_long(const std::string& s) {
+    constexpr size_t kMax = 1900;
+    if (s.size() <= kMax) {
+        simqvfr::log_line(s.c_str());
+        return;
+    }
+    const size_t colon = s.find(": ");
+    const std::string head = colon != std::string::npos && colon < 60 ? s.substr(0, colon) : std::string("acc");
+    size_t at = 0;
+    while (at < s.size()) {
+        size_t len = std::min(kMax, s.size() - at);
+        if (at + len < s.size()) {
+            const size_t cut = s.rfind("; ", at + len);
+            if (cut != std::string::npos && cut > at + kMax / 2)
+                len = cut + 2 - at;
+        }
+        const std::string part = at == 0 ? s.substr(at, len) : head + " (continued): " + s.substr(at, len);
+        simqvfr::log_line(part.c_str());
+        at += len;
+    }
+}
 static void rt_round5_log(double n) {
     const RtWindow& w = rtw;
     const auto per = [n](uint64_t c) { return static_cast<double>(c) / n; };
@@ -19876,6 +19929,8 @@ void api_focus_frame_end() {
 void api_focus_stop() {
     hooks::uninstall();
     std::lock_guard guard(mutex);
+    if (rtAbMode == 3 && rtTestStaticDone)  // acccpu3b: the verdict at the session's end too (a run cut short has one)
+        rt5_test_log(rt5_test_facts(true), "the session's end: the whole check");
     focus_trace::stop();
     fixationOn = false;
     fixationDepth.Reset();

@@ -546,6 +546,7 @@ struct Round5TestFacts {
     uint64_t gates[3] = {}, exact[3] = {};  // light gates run and exact compares made, by phase
     bool keys[kFixes] = {};
     bool multiView = false, dlss = false, checkOn = false, full = false;
+    bool steady = false;  // acc_rt_ab=4 (acccpu3b): "plus state once" held all session: only that phase is checked
     uint64_t checked = 0;
 };
 inline std::string round5_test_problems(const Round5TestFacts& f) {
@@ -557,7 +558,7 @@ inline std::string round5_test_problems(const Round5TestFacts& f) {
     std::string out;
     const auto add = [&out](const std::string& s) { out += (out.empty() ? "" : "; ") + s; };
     if (f.abMode != 3)
-        add("acc_rt_ab is not 3 (round 5's three phases)");
+        add("acc_rt_ab is not 3 or 4 (round 5's three phases, or its steady phase)");
     if (!f.dlss)
         add("DLSS not built in (NGX stubs)");
     if (!f.checkOn)
@@ -569,18 +570,18 @@ inline std::string round5_test_problems(const Round5TestFacts& f) {
         return out;
     if (!f.multiView)
         add("no MVR or SMVR draws");
-    if (f.phasesDone != 7)
+    if (f.phasesDone != 7 && !f.steady)
         add("the A/B's phases didn't all run");
     if (f.checkOn && !f.checked)
         add("acc_rt_check made no checks");
-    for (int ph = 0; ph < 3; ++ph) {
+    for (int ph = f.steady ? 2 : 0; ph < 3; ++ph) {
         if (!f.gates[ph])
             add(std::string("no light gate in \"") + round5_phase_name(ph) + "\"");
         if (!f.exact[ph])
             add(std::string("no exact compare in \"") + round5_phase_name(ph) + "\"");
     }
     for (int k = 0; k < Round5TestFacts::kFixes; ++k)
-        for (int ph = 0; ph < 3; ++ph) {
+        for (int ph = f.steady ? 2 : 0; ph < 3; ++ph) {
             if (!round5_fix_in_phase(k, ph)) {
                 if (f.uses[ph][k])
                     add(std::string(kFix[k]) + " ran in \"" + round5_phase_name(ph) + "\"");

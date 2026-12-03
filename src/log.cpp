@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -161,8 +162,10 @@ void line(const char* message) {
     if (m < 0)
         return;
     n += m;
-    if (n >= static_cast<int>(sizeof(text)))
+    if (n >= static_cast<int>(sizeof(text))) {  // cut: the line still ends (a long one glued the next onto it, acccpu3)
         n = static_cast<int>(sizeof(text)) - 1;
+        std::memcpy(text + n - 8, " [cut]\r\n", 8);
+    }
     std::lock_guard lock(logMutex);
     if (!logOpened) {
         open();

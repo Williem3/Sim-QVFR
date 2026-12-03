@@ -90,7 +90,7 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
     check(has("light by band (focus/eye r/g/b mean, the worst channel's, eyes) far 1.050/1.050/1.050 worst +5.0% (1)"),
           "\"acc rt light gates:\" the light by band and channel, the worst");
     if (simqvfr::ngx::built_in())
-        check(has("acc rt test: valid (after the A/B's phases each had a gate and an exact compare"),
+        check(has("acc rt test: valid (this window: the whole check (each phase had a gate and an exact compare)"),
               "\"acc rt test: valid\" (DLSS built in)");
     else
         check(has("acc rt test: INVALID (DLSS not built in (NGX stubs))"), "\"acc rt test: INVALID\": only the DLSS check");

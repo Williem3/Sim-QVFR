@@ -202,6 +202,24 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
         g = f;
         g.abMode = 1;
         check(round5_test_problems(g).find("acc_rt_ab is not 3") != std::string::npos, "another A/B: INVALID");
+        // acc_rt_ab=4 (steady): only "plus state once" ran, all session; the other phases' empty records aren't asked for
+        Round5TestFacts s = f;
+        s.steady = true;
+        s.phasesDone = 4;
+        for (int ph = 0; ph < 2; ++ph) {
+            s.gates[ph] = s.exact[ph] = 0;
+            for (int k = 0; k < Round5TestFacts::kFixes; ++k)
+                s.uses[ph][k] = 0;
+        }
+        check(round5_test_problems(s).empty(), "steady: valid with only \"plus state once\" run, its gates and compares");
+        g = s;
+        g.gates[2] = 0;
+        check(round5_test_problems(g).find("no light gate in \"plus state once\"") != std::string::npos,
+              "steady without a light gate: INVALID");
+        g = s;
+        g.exact[2] = 0;
+        check(round5_test_problems(g).find("no exact compare in \"plus state once\"") != std::string::npos,
+              "steady without an exact compare: INVALID");
     }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

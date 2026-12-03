@@ -14,6 +14,7 @@
 #include "games/qvfr_off.h"
 #include "games/multi_view.h"
 #include "ini_put.h"
+#include "ini_known_keys.h"
 #include "input/hotkeys.h"
 #include "log.h"
 #include "module_path.h"
@@ -641,6 +642,29 @@ void load_experiment() {
          experiment.border ? 1 : 0, experiment.gaze ? 1 : 0, settings.offset.fixed, settings.offset.gaze,
          settings.offset.fixedX, settings.offset.gazeX, ini.c_str());
     logf("experiment: focus shape %ls", focus_shape_text(settings.shape).c_str());
+    // Every [experiment] key the ini holds that no code reads: a misspelt or renamed key a launch file wrote (acccpu3's
+    // gate_first for acc_api_gate_first ran its whole test with 8 gates instead of all of them).
+    {
+        std::wstring section(32768, L'\0');
+        const DWORD n = GetPrivateProfileSectionW(L"experiment", section.data(), static_cast<DWORD>(section.size()), ini.c_str());
+        int unknown = 0, keys = 0;
+        for (const wchar_t* p = section.c_str(); p < section.c_str() + n && *p; p += wcslen(p) + 1) {
+            const wchar_t* eq = wcschr(p, L'=');
+            std::string key;
+            for (const wchar_t* c = p; *c && c != eq; ++c)
+                key += *c >= L'A' && *c <= L'Z' ? static_cast<char>(*c - L'A' + 'a') : *c < 128 ? static_cast<char>(*c) : '?';
+            while (!key.empty() && key.back() == ' ')
+                key.pop_back();
+            if (key.empty() || key[0] == ';' || key[0] == '#')
+                continue;
+            ++keys;
+            if (!ini_key_known(key.c_str())) {
+                logf("experiment: unknown key %s ignored (no Sim-QVFR code reads it: misspelt or renamed?)", key.c_str());
+                ++unknown;
+            }
+        }
+        logf("experiment: %d [experiment] key(s) set, %d unknown (%d words known)", keys, unknown, ini_known_word_count());
+    }
     if (game_features().peripheryTextureMatch)
         logf("experiment: periphery texture match %d%%%s", settings.textureMatch, settings.textureMatch ? "" : " (off)");
     if (game_features().leafEdges)

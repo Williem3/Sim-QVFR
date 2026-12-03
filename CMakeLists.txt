@@ -243,12 +243,23 @@ add_library(sim_qvfr_core STATIC
   src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp
   src/quad/compositor.cpp src/quad/helmet_pieces.cpp src/quad/d3d11_compositor.cpp src/quad/d3d11_view_resample.cpp src/quad/d3d11_depth_probe.cpp src/quad/d3d11_fixation.cpp src/quad/focus_outline.cpp src/quad/settings_menu.cpp src/quad/menu_panel.cpp
   src/quad/osd.cpp src/quad/osd_panel.cpp src/quad/showcase.cpp src/quad/shared_state.cpp src/quad/qvfr_optimizer.cpp src/cheeky/cheeky_host.cpp
-  src/input/hotkeys.cpp src/profile/profiles.cpp src/input/pad_input.cpp)
+  src/input/hotkeys.cpp src/profile/profiles.cpp src/input/pad_input.cpp src/ini_known_keys.cpp)
 target_include_directories(sim_qvfr_core PRIVATE src ${THIRD_PARTY}/openxr/include ${CMAKE_CURRENT_BINARY_DIR}/generated)  # launcher_version.h: the core's version (mod_api/mod_loader.cpp)
 target_compile_definitions(sim_qvfr_core PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(sim_qvfr_core PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(sim_qvfr_core PUBLIC minhook bcrypt wintrust crypt32 d3d12 dxgi d3dcompiler windowscodecs ole32 shell32 pdh dinput8 dxguid)
 target_precompile_headers(sim_qvfr_core PRIVATE ${SIM_QVFR_PCH})
+# ini_known_keys.cpp: the words a key can be (every lower-case string literal in src), for the layer's
+# "experiment: unknown key X ignored" line: a launch file that writes a key no code reads (acccpu3's gate_first) shows.
+file(GLOB_RECURSE SIM_QVFR_ALL_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/*.h
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/*.inl ${CMAKE_CURRENT_SOURCE_DIR}/src/*.c)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/generated/ini_known_words.inc
+  COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/src -DOUT=${CMAKE_CURRENT_BINARY_DIR}/generated/ini_known_words.inc
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ini_known_words.cmake
+  DEPENDS ${SIM_QVFR_ALL_SOURCES} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ini_known_words.cmake
+  COMMENT "Collecting the ini key words (ini_known_words.inc)")
+set_source_files_properties(src/ini_known_keys.cpp PROPERTIES OBJECT_DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/generated/ini_known_words.inc)
+target_sources(sim_qvfr_core PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated/ini_known_words.inc)
 if(SIM_QVFR_SCS_AS_MOD)
   target_compile_definitions(sim_qvfr_core PRIVATE SIM_QVFR_SCS_AS_MOD)
 else()
@@ -1343,6 +1354,10 @@ target_compile_options(acc_rt_state_once_test PRIVATE /W4 /permissive- /utf-8)
 sim_qvfr_test(acc_room_census_test tests/acc_room_census_test.cpp)
 target_include_directories(acc_room_census_test PRIVATE src)
 target_compile_options(acc_room_census_test PRIVATE /W4 /permissive- /utf-8)
+# The unknown-key check (src/ini_known_keys.cpp): the words the sources hold are known, misspelt keys not.
+sim_qvfr_test(ini_known_keys_test tests/ini_known_keys_test.cpp)
+target_include_directories(ini_known_keys_test PRIVATE src)
+target_compile_options(ini_known_keys_test PRIVATE /W4 /permissive- /utf-8)
 # Offline dry run of round 4's logging (tests/acc_rt_round4_log_test.cpp): the A/B's three phases, every 900-frame
 # line, "acc mvr no twin:" and the self-check "acc rt test:", read back from the log.
 sim_qvfr_test(acc_rt_round4_log_test tests/acc_rt_round4_log_test.cpp)
