@@ -64,6 +64,7 @@ public:
     bool qvfr_latest_frame(Views4Frame& frame) override;
     bool qvfr_copies_layout(const wchar_t* ini) const override;
     double qvfr_fixation_m() const override;
+    void qvfr_set_fixation_aim(const float (&tan)[2], bool valid) override;
     bool qvfr_wants_game_image() const override;
     void qvfr_game_image(ID3D11Texture2D* image, const int (&rects)[4][4]) override;
     void qvfr_note_views(const XrView* views, uint32_t count) override;

@@ -773,7 +773,8 @@ typedef struct SqvfrMod {
     /* The latest record without taking it (the menu and overlay read it). */
     int32_t (*qvfr_latest_frame)(void* self, SqvfrViews4Frame* frame);
     /* Convergence: how far away the player looks, in metres (the depth at the focus box's centre); 0: the boxes stay
-     * parallel. Any thread. The core's reader does the work: host->fixation_* (sqvfr::Fixation). */
+     * parallel. Any thread. The core's reader does the work: host->fixation_* (sqvfr::Fixation). Where to read:
+     * qvfr_set_fixation_aim's tangents. */
     double (*qvfr_fixation_m)(void* self);
     /* Every xrLocateViews while QVFR runs: the views as the game gets them (its FOV per eye). */
     void (*qvfr_note_views)(void* self, const SqvfrView* views, uint32_t count);
@@ -845,6 +846,18 @@ typedef struct SqvfrMod {
      * ID3D11Texture2D*, R8_UNORM: 1 - the game's UI coverage), or null. Frame generation keeps the real frame's pixels
      * where the UI is. Right after qvfr_views_atlas, on the same thread. */
     void* (*qvfr_ui_mask)(void* self);
+
+    /* ---- Appended to ABI 1 (2026-12-03): convergence's aim ----
+     *
+     * A mod reading it sets "minSimQvfr": "2.0.0" in its mod.json only if it can't do without: an older core never
+     * calls it, and the mod then reads at the box's centre as before. */
+
+    /* Every stereo xrLocateViews while QVFR runs, before qvfr_set_gaze: where to read the scene depth for
+     * qvfr_fixation_m, as the left eye's tangents (x right, y up) of the gaze, or of straight ahead without eye
+     * tracking, with no convergence and the player's box offset applied. `valid` 0: none (read at the focus box's centre).
+     * Read here, not at qvfr_set_gaze's converged centre: that centre moves with the distance found, so at a depth edge
+     * the read chased its own result (0.67 <-> 2.2 m every 120-230 ms, the boxes swinging 2 degrees). */
+    void (*qvfr_set_fixation_aim)(void* self, const float tan[2], int32_t valid);
 } SqvfrMod;
 
 /* The mod's one export (SQVFR_MOD_ENTRY_NAME). `host` lives for the process. Null: the mod refuses this core (it logs

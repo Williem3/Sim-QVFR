@@ -291,6 +291,12 @@ double PluginAdapter::qvfr_fixation_m() const {
     return fn ? fn(mod_->self) : GameAdapter::qvfr_fixation_m();
 }
 
+// Appended to ABI 1 (2026-12-03): a table from before it never gets the aim (its mod reads at the box's centre).
+void PluginAdapter::qvfr_set_fixation_aim(const float (&tan)[2], bool valid) {
+    if (auto fn = entry(&SqvfrMod::qvfr_set_fixation_aim, "qvfr_set_fixation_aim"))
+        fn(mod_->self, tan, to_c(valid));
+}
+
 void PluginAdapter::qvfr_game_image(ID3D11Texture2D* image, const int (&rects)[4][4]) {
     if (auto fn = ext(gameImage_, &SqvfrModExtGameImage::image, "game_image.image")) {
         int32_t r[4][4];

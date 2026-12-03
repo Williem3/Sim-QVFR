@@ -259,6 +259,7 @@ public:
         return true;
     }
     void* qvfr_ui_mask() override { return a_.qvfr_ui_mask(); }
+    void qvfr_set_fixation_aim(const float (&tan)[2], bool valid) override { a_.qvfr_set_fixation_aim(tan, valid); }
 
     // The adapter's one-game features (mod_ext.h), each a table the core asks for by name. Every adapter has them all:
     // GameAdapter's defaults answer for a game that hasn't the feature, as they did when it was built in.

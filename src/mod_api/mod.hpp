@@ -141,8 +141,9 @@ inline bool qvfr_off_test(const SqvfrHost* host, int32_t when) {
 //
 //   sqvfr::Fixation fixation;
 //   // the session's start:  fixation.start(host, device, "mygame fixation");
-//   // each frame, on the render thread, once the scene depth is drawn:
-//   //   fixation.request(depth, leftEyeRect, boxCentrePx, boxCentrePy, step, tanX, tanY, 0.0, nearPlaneMetres);
+//   // each frame, on the render thread, once the scene depth is drawn, (tanX, tanY) qvfr_set_fixation_aim's and
+//   // (px, py) the texel they fall on in the left eye:
+//   //   fixation.request(depth, leftEyeRect, px, py, step, tanX, tanY, 0.0, nearPlaneMetres);
 //   //   fixation.frame_end();
 //   // qvfr_fixation_m():     return fixation.metres();
 //   // the session's end:     fixation.stop();
@@ -166,8 +167,9 @@ public:
             host_->fixation_destroy(handle_);
         handle_ = nullptr;
     }
-    // `rect`: the left eye's x, y, width, height in `depth`; (px, py) the focus box's centre pixel in it; `step` the grid's
-    // spacing (about rect width / 150); (tanX, tanY) that centre's tangents; depth = a + b / z (z in metres).
+    // `rect`: the left eye's x, y, width, height in `depth`; (px, py) the texel to read in it (where qvfr_set_fixation_aim's
+    // tangents fall; the focus box's centre without them); `step` the grid's spacing (about rect width / 150);
+    // (tanX, tanY) that texel's tangents; depth = a + b / z (z in metres).
     bool request(void* depth, const int32_t (&rect)[4], int32_t px, int32_t py, int32_t step, double tanX, double tanY,
                  double a, double b) {
         return handle_ && host_->fixation_request(handle_, depth, rect, px, py, step, tanX, tanY, a, b) != 0;
@@ -269,6 +271,10 @@ public:
     virtual SqvfrFramegenCaps framegen_caps() { return sized<SqvfrFramegenCaps>(); }
     virtual bool framegen_view(int32_t, SqvfrFramegenView&) { return false; }
     virtual void* qvfr_ui_mask() { return nullptr; }
+
+    // Convergence's aim (appended to ABI 1 on 2026-12-03): the left eye's tangents to read the scene depth along for
+    // qvfr_fixation_m, with no convergence (`valid` false: none, read at the focus box's centre). Before qvfr_set_gaze.
+    virtual void qvfr_set_fixation_aim(const float (&)[2], bool) {}
 };
 
 // A D3D12 mod's own focus views (mod_api.h SqvfrFocusImages), the core composing them with the game's eyes: derive,
@@ -461,6 +467,10 @@ inline SqvfrMod mod_table(Mod& mod, const char* gameId) {
         return int32_t{1};
     };
     t.qvfr_ui_mask = [](void* s) { return as_mod(s).qvfr_ui_mask(); };
+    t.qvfr_set_fixation_aim = [](void* s, const float tan[2], int32_t valid) {
+        static const float none[2] = {0, 0};
+        as_mod(s).qvfr_set_fixation_aim(*reinterpret_cast<const float(*)[2]>(tan ? tan : none), tan && valid != 0);
+    };
     return t;
 }
 

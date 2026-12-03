@@ -2272,6 +2272,66 @@ simqvfr::layer::FramegenBlock block_with(bool vectors) {
     g.vectors = vectors;
     return simqvfr::layer::framegen_block(g);
 }
+// Convergence's aim (SqvfrMod::qvfr_set_fixation_aim, appended 2026-12-03): the core's aim reaches a mod's table and a
+// first-party adapter behind AdapterMod; a table from before the entry never gets it.
+class AimMod final : public sqvfr::Mod {
+public:
+    float tan[2] = {};
+    bool valid = false;
+    int calls = 0;
+    void qvfr_set_fixation_aim(const float (&t)[2], bool v) override {
+        tan[0] = t[0];
+        tan[1] = t[1];
+        valid = v;
+        ++calls;
+    }
+};
+class AimAdapter final : public simqvfr::games::IdentityAdapter {
+public:
+    AimAdapter() : IdentityAdapter(&test_game()) {}
+    float tan[2] = {};
+    bool valid = false;
+    int calls = 0;
+    void qvfr_set_fixation_aim(const float (&t)[2], bool v) override {
+        tan[0] = t[0];
+        tan[1] = t[1];
+        valid = v;
+        ++calls;
+    }
+};
+void fixation_aim_through_the_tables() {
+    std::string why;
+    const float aim[2] = {0.125f, -0.25f}, none[2] = {0, 0};
+    AimMod mod;
+    SqvfrMod t = sqvfr::mod_table(mod, "testgame");
+    auto a = PluginAdapter::create(&test_game(), &t, why);
+    check(a != nullptr, "fixation aim: the table is taken");
+    if (!a)
+        return;
+    a->qvfr_set_fixation_aim(aim, true);
+    check(mod.calls == 1 && mod.valid && mod.tan[0] == 0.125f && mod.tan[1] == -0.25f,
+          "fixation aim: the core's aim reaches the mod, its tangents as given");
+    a->qvfr_set_fixation_aim(none, false);
+    check(mod.calls == 2 && !mod.valid, "fixation aim: no aim reaches it as not valid");
+
+    // A table from before the entry: never called (the mod reads at the box's centre, as before).
+    SqvfrMod older = t;
+    older.size = static_cast<uint32_t>(offsetof(SqvfrMod, qvfr_set_fixation_aim));
+    auto o = PluginAdapter::create(&test_game(), &older, why);
+    if (o)
+        o->qvfr_set_fixation_aim(aim, true);
+    check(o && mod.calls == 2, "fixation aim: an entry beyond the table is never called");
+
+    // A first-party adapter (LMU's, the truck sims', ACC's) built as a mod: through AdapterMod and back.
+    AimAdapter game;
+    simqvfr::mod_api::AdapterMod gameMod(game);
+    const SqvfrMod gt = sqvfr::mod_table(gameMod, "testgame");
+    auto ga = PluginAdapter::create(&test_game(), &gt, why);
+    if (ga)
+        ga->qvfr_set_fixation_aim(aim, true);
+    check(ga && game.calls == 1 && game.valid && game.tan[0] == 0.125f && game.tan[1] == -0.25f,
+          "fixation aim: a first-party adapter built as a mod gets the aim");
+}
 void framegen_through_the_tables() {
     using simqvfr::layer::FramegenBlock;
     std::string why;
@@ -2442,6 +2502,7 @@ int SIM_QVFR_TEST_MAIN() {
     mod_faults_turn_it_off();
     adapter_qvfr_through_the_tables();
     focus_views_through_the_tables();
+    fixation_aim_through_the_tables();
     framegen_through_the_tables();
     if (failures) {
         std::printf("mod_api_test: %d failure(s)\n", failures);
