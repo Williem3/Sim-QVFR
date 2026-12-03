@@ -32,7 +32,7 @@
 #include "draw_backend.h"
 #include "gpu_timing.h"
 #include "pass_state.h"
-#include "regulator.h"
+#include "../../quad/gpu_regulator.h"
 #include "render_backend.h"
 
 namespace simqvfr::games::rf2 {
@@ -53,6 +53,7 @@ public:
 
     // The backend the device offers (simqvfr::mvs::mvr_probe_backend; [experiment] multi_view_software=1 asks for instancing),
     // and whether instancing can take over if NVIDIA's two views are refused at a draw.
+    MultiView multi_view_backend() const { return backend_.load(); }  // the overlay badge reads it
     void set_backend(MultiView backend, bool canInstance) {
         backend_ = backend;
         canInstance_ = canInstance;
@@ -120,6 +121,9 @@ public:
         densityPercent = std::max(0.0, baseDensity_ - cutDensity);
         return true;
     }
+
+    // The focus view's sharpening, CAS's sharpness 0..1 (layer side: qvfr_set_sharpness), live and at the start.
+    void set_sharpness(double sharpness) { compositor_.set_sharpness(sharpness); }
 
     // The focus area's look and place, live and at the start (layer side: qvfr_set_focus_look): the feather band, corner
     // radius and outline are the composition's; `offsetDegrees` moves the focus box up (+) or down (-) from the eye's
@@ -192,6 +196,9 @@ public:
     // without a twin is the game's own.
     void draw(ID3D11DeviceContext* c, ch::Entry entry) {
         census_.note_draw();
+        pass_.note_draw();
+        if (pass_.fullSceneOpen)
+            ++passDraws_[pass_.fullScenePassInFrame < 15 ? pass_.fullScenePassInFrame : 15];
         restore_ = Restore::none;
         if (!pass_.real_eye_pass() || !atlas_.valid() || backend_ == MultiView::none)
             return;
@@ -348,6 +355,7 @@ public:
     // Every xrEndFrame (the layer's frame_end).
     void end_frame() {
         const unsigned long long frame = frame_.fetch_add(1) + 1;
+        log_marks(frame);
         pass_.frame_end();
         stats_.log_frame(frame, compositor_.frames(0), compositor_.frames(1));
         census_.frame_end(frame);
@@ -503,7 +511,7 @@ private:
     // the next frame's first scene pass like any other change.
     void on_gpu_sample(double ms) {
         const GpuLoad load = simqvfr::gpu_load_latest();
-        const bool gpuBound = !load.valid || load.busy >= kRegulatorBusyPercent;
+        const bool gpuBound = !reg_.settings().requireGpuBusy || !load.valid || load.busy >= kRegulatorBusyPercent;
         std::lock_guard<std::mutex> lock(atlasMutex_);
         if (reg_.feed(ms, gpuBound)) {
             atlasDirty_ = true;
@@ -548,6 +556,34 @@ private:
     AtlasLayout atlas_;
     FocusMapping mapping_ = centred_focus_mapping(kDefaultFocusFraction, kDefaultFocusFraction);
     int remapEye_ = -1;
+    // Diagnostics (rf2 passes): which scene passes drew in the frame.
+    unsigned passDraws_[16]{};
+    unsigned lastPassDraws_[16]{};
+    unsigned lastPasses_ = 0;
+    void pass_summary(char* out, size_t n, unsigned passes) const {
+        int len = snprintf(out, n, "passes=%u draws:", passes);
+        for (int i = 1; i < 16 && len > 0 && static_cast<size_t>(len) < n; ++i)
+            if (passDraws_[i])
+                len += snprintf(out + len, n - static_cast<size_t>(len), " %d=%u", i, passDraws_[i]);
+    }
+    void log_marks(unsigned long long frame) {
+        const unsigned passes = pass_.fullScenePassInFrame;
+        bool changed = passes != lastPasses_;
+        for (int i = 0; i < 16; ++i)
+            if ((passDraws_[i] != 0) != (lastPassDraws_[i] != 0))
+                changed = true;
+        char s[256];
+        pass_summary(s, sizeof s, passes);
+        if (changed && passes)
+            simqvfr::logf("rf2 passes: frame %llu %s", frame, s);
+        if (passes) {
+            lastPasses_ = passes;
+            for (int i = 0; i < 16; ++i)
+                lastPassDraws_[i] = passDraws_[i];
+        }
+        for (int i = 0; i < 16; ++i)
+            passDraws_[i] = 0;
+    }
     Saved saved_;
     Restore restore_ = Restore::none;
     bool instancedDraw_ = false;
