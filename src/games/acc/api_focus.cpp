@@ -9905,6 +9905,8 @@ struct Batch {
     ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};  // the game's, compared only
     ID3D11DepthStencilView* dsv = nullptr;
     std::unordered_set<ID3D11Resource*> refs;  // what recorded draws read as the game's own (a write: execute first)
+    rt::FlatPtrSet refsFlat;  // acc_rt_record_lean: the same, flat (refs then only for acc_rt_check's comparison)
+    bool lean = false;        // this list recorded lean (latched at its first draw)
     std::unordered_map<ID3D11Buffer*, CbMirror> mirrors;
 } batch;
 uint64_t windowBatches = 0, windowBatched = 0, windowBatchFallback = 0;
@@ -9928,7 +9930,17 @@ void flush_batch(int why) {
     ++totals.batches;
     ++windowFlushWhy[why];
     batch.draws = 0;
+    if (batch.lean && rtCheck && rt_check_now(4)) {  // the flat set holds what the old one does
+        bool same = batch.refs.size() == batch.refsFlat.size();
+        for (ID3D11Resource* r : batch.refs)
+            same = same && batch.refsFlat.contains(r);
+        char what[120];
+        std::snprintf(what, sizeof(what), "a list's resources read: %zu in the flat set, %zu the old way", batch.refsFlat.size(),
+                      batch.refs.size());
+        rtCheckRecord.note(same, what);
+    }
     batch.refs.clear();
+    batch.refsFlat.clear();
     batch.last = BatchState{};  // the next list starts from the deferred context's defaults
     ++batch.id;
     windowExecuteMs += qpc_ms() - executeT0;
@@ -9936,7 +9948,20 @@ void flush_batch(int why) {
         batch.mirrors.clear();
 }
 
-bool batch_reads(ID3D11Resource* r) { return batch.draws && r && batch.refs.count(r); }
+bool batch_reads(ID3D11Resource* r) {
+    return batch.draws && r && (batch.lean ? batch.refsFlat.contains(r) : batch.refs.count(r) != 0);
+}
+// A resource a recorded draw reads as the game's own (acc_rt_record_lean: the flat set; acc_rt_check: the old one too)
+void batch_ref(ID3D11Resource* r) {
+    if (batch.lean) {
+        batch.refsFlat.insert(r);
+        if (rtCheck)
+            batch.refs.insert(r);
+    } else {
+        batch.refs.insert(r);
+    }
+}
+ID3D11Resource* srv_resource_cached(ID3D11ShaderResourceView* v);
 
 // Our dynamic copy of `source` (the game's buffer or a View twin) holding `data` (version `version`), mapped on the
 // deferred context if this list doesn't hold that version yet. Null: no copy made.
@@ -9977,7 +10002,7 @@ ID3D11Buffer* batch_cb(ID3D11Buffer* b) {
     const auto s = shadows.find(b);
     if (s != shadows.end() && s->second.floats.size() * 4 == buffer_bytes(b))
         return mirror_of(b, s->second.floats, s->second.generation);
-    batch.refs.insert(b);
+    batch_ref(b);
     return b;
 }
 
@@ -10132,6 +10157,7 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
     if (batch.draws && !same)
         flush_batch(0);
     if (!batch.draws) {
+        batch.lean = rt_record_lean();
         batch.rtCount = static_cast<UINT>(rtTop);
         batch.dsv = gameDsv;
         for (int i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
@@ -10165,7 +10191,7 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
             L.ibFormat = ibFormat;
             L.ibOffset = ibOffset;
             if (ib)
-                batch.refs.insert(ib.Get());
+                batch_ref(ib.Get());
         }
         ID3D11Buffer* vbs[kBatchVbs] = {};
         UINT strides[kBatchVbs] = {}, offsets[kBatchVbs] = {};
@@ -10178,7 +10204,7 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
             std::memcpy(L.offsets, offsets, sizeof(offsets));
             for (ID3D11Buffer* b : vbs)
                 if (b)
-                    batch.refs.insert(b);
+                    batch_ref(b);
         }
         release_buffers(vbs, kBatchVbs);  // the list holds its own references
     }
@@ -10276,9 +10302,14 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
                 dc->VSSetShaderResources(0, kBatchSrvs, srvs);
             for (int i = 0; i < kBatchSrvs; ++i)
                 if (srvs[i] && (first || srvs[i] != last[i])) {
+                    if (batch.lean) {  // acc_rt_record_lean: the view's resource from the cache
+                        ++rtw.recCached;
+                        batch_ref(srv_resource_cached(srvs[i]));
+                        continue;
+                    }
                     ComPtr<ID3D11Resource> r;
                     srvs[i]->GetResource(&r);
-                    batch.refs.insert(r.Get());
+                    batch_ref(r.Get());
                 }
             std::memcpy(last, srvs, sizeof(srvs));
         }
@@ -10333,7 +10364,12 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
         }
         ComPtr<ID3D11DepthStencilState> dss;
         UINT ref = 0;
-        c->OMGetDepthStencilState(&dss, &ref);
+        if (batch.lean) {  // acc_rt_record_lean: the state read above (one read)
+            dss = gameDss;
+            ref = gameRef;
+        } else {
+            c->OMGetDepthStencilState(&dss, &ref);
+        }
         if (mvrActive)
             dss = tolerant_depth(dss.Get());
         if (first || dss.Get() != L.dss || ref != L.ref) {
@@ -10355,6 +10391,7 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
     else
         dc->DrawInstanced(call.count, call.instances, call.start, call.startInstance);
     ++batch.draws;
+    ++rtw.recDraws;
     ++windowBatched;
     ++noteBatched;
     ++totals.batchedDraws;
@@ -10487,6 +10524,29 @@ SlotCut slotCut[2][kSlots];
 uint64_t slotSoftSerial = 0;
 unsigned slotDifferLogged = 0;
 std::unordered_map<ID3D11ShaderResourceView*, ID3D11Resource*> srvResource;  // a view's texture (not held)
+// The resource of a view through srvResource (acc_rt_record_lean); acc_rt_check: every 64th against GetResource
+ID3D11Resource* srv_resource_cached(ID3D11ShaderResourceView* v) {
+    if (!v)
+        return nullptr;
+    auto it = srvResource.find(v);
+    if (it == srvResource.end()) {
+        if (srvResource.size() > 65536)
+            srvResource.clear();
+        ComPtr<ID3D11Resource> r;
+        v->GetResource(&r);
+        it = srvResource.emplace(v, r.Get()).first;
+    } else if (rt_check_now(4)) {
+        ComPtr<ID3D11Resource> r;
+        v->GetResource(&r);
+        char what[120];
+        std::snprintf(what, sizeof(what), "a view's resource: the cache's %p, the view's own %p", static_cast<void*>(it->second),
+                      static_cast<void*>(r.Get()));
+        rtCheckRecord.note(r.Get() == it->second, what);
+        if (r.Get() != it->second)
+            it->second = r.Get();  // (a view freed and made again at its address: the cache follows)
+    }
+    return it->second;
+}
 uint64_t lastOutputSerial = 0;
 void* lastOutputs[2] = {};
 bool lastOutputReads = false;
