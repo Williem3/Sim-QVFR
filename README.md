@@ -57,9 +57,8 @@ QVFR** starts the game once without it, and the Diagnostics page compares the tw
 | Foveated rendering, eye tracked or fixed | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Headset menu and performance overlay | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Multi-view rendering (fewer passes per frame) | ✅ | ❌ | ✅ | ❌ | ✅ | ❌ |
-| DLSS (NVIDIA RTX) | ✅ | ✅ | ❌ | ❌ | ✅ | ❌ |
+| Foveated DLSS (NVIDIA RTX) | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ |
 | AMD FSR (other cards) | ✅ | ❌ | ❌ | ❌ | ✅ | ❌ |
-| Foveated DLSS (Cheeky's) | ❌ | ❌ | ✅ | ❌ | ❌ | ❌ |
 | Frame generation | ✅ | ✅ | Soon | ❌ | Soon | ❌ |
 | Game Lighting Enhancement | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | CAS sharpening | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ |
@@ -75,7 +74,7 @@ untested until a release names them.
 Pico (through Virtual Desktop; Quest also through Quest Link or Air Link), Pimax, Varjo, Bigscreen, Valve Index and
 other SteamVR headsets. [Headset setup](docs/guides/headsets.md) says what to pick in each headset's software.
 
-**Graphics cards:** any card that runs your game in VR. DLSS and Foveated DLSS need an NVIDIA RTX card; Le Mans
+**Graphics cards:** any card that runs your game in VR. Foveated DLSS needs an NVIDIA RTX card; Le Mans
 Ultimate and the truck sims offer AMD FSR on other cards (see the table above).
 
 ## Before you install: three things to know
@@ -187,9 +186,8 @@ with an update shows it in **Settings › Mods**. Your settings are kept either 
 - [Le Mans Ultimate](docs/guides/le-mans-ultimate.md), and the
   [LMU optimization guide](docs/LMU-OPTIMIZATION-GUIDE.md) for the most frames
 - [Assetto Corsa EVO](docs/guides/assetto-corsa-evo.md)
-- [Assetto Corsa Competizione](docs/guides/assetto-corsa-competizione.md): its one-time
-  [VR setup through OpenComposite](docs/acc-opencomposite.md) and the optional
-  [Foveated DLSS](docs/guides/acc-foveated-dlss.md)
+- [Assetto Corsa Competizione](docs/guides/assetto-corsa-competizione.md), and its one-time
+  [VR setup through OpenComposite](docs/acc-opencomposite.md)
 - [X-Plane 12](docs/guides/x-plane-12.md)
 - [American Truck Simulator and Euro Truck Simulator 2](docs/guides/truck-simulators.md)
 
@@ -211,10 +209,9 @@ Thanks to [DSuzuki35](https://github.com/DSuzuki35) for the breakthrough in
 both of which helped the early development of Sim-QVFR.
 
 Thanks to [ClarkCheekyKent](https://github.com/ClarkCheekyKent) for
-[Cheeky Foveated DLSS](https://github.com/ClarkCheekyKent/CheekyFoveatedDLSS), which provides the Foveated
-DLSS, DLSS-NR and frame generation features, and for his permission to integrate it into Sim-QVFR.
-Cheeky Foveated DLSS is free software under the GNU GPL v3. Sim-QVFR loads it as a separate download
-and doesn't include it. The launcher and the headset menu show its version wherever they control it.
+[Cheeky Foveated DLSS](https://github.com/ClarkCheekyKent/CheekyFoveatedDLSS), which brought Foveated DLSS,
+DLSS-NR and frame generation to earlier versions of Sim-QVFR, and for his permission to integrate it. Sim-QVFR 2.0
+uses its own Foveated DLSS instead.
 
 Thanks to [danoveb](https://github.com/danoveb) (Dan-Ove Brantholm), who built the base of Sim-QVFR's rFactor 2
 support and contributed the launcher's game switch (`-<game id>`, which starts that game with its own settings).
