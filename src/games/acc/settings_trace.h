@@ -270,8 +270,15 @@ std::string settings_notice_lines(const std::vector<Change>& changes);
 struct LaunchPlan {
     int number = 0;
     std::string condition, mismatch, stepsFile, doneText;
+    bool allAsIntended = false;  // every key the launch file set up read as set (expected_differences)
 };
 LaunchPlan launch_of(const Settings& s);
+// Phase 8 (accset7): the launch file's expected graphics keys (games\acc\acc-launch-expected.txt: "key=value" lines as
+// the snapshot names them, "(none)": not there; "written=<unix seconds>") against what the session read. Each difference
+// as "KEY is VALUE (wanted WANTED)"; numbers compared as numbers. `count`: the keys compared. `writtenAt`: its time (0:
+// none given).
+std::vector<std::string> expected_differences(const Settings& s, const std::string& expectedText, size_t* count = nullptr,
+                                              long long* writtenAt = nullptr);
 
 // ---- The guided step script ([experiment] acc_settings_steps) -----------------------------------------------------
 // One step: its title (the log's), the instruction (the headset's card), whether it has anything to put back

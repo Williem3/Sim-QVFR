@@ -178,6 +178,9 @@ struct ApiFocusConfig {
     // Phase 7 ([experiment] acc_mirror_stale_view, default 0; flipped with the others): a View that is no eye's, bound
     // only in the pixel stage of a draw with no pixel shader, doesn't make the draw another View's (ACC's mirror frames)
     bool mirrorStaleView = false;
+    // Phase 8 ([experiment] acc_dlaa_output_format, default 0; flipped with the others): our DLSS output in the format of
+    // ACC's DLSS output (R16G16B16A16 while ACC's scene colour is R11G11B10 at Effects below Epic)
+    bool dlaaOutputFormat = false;
     // [experiment] acc_settings_ab_seconds (default 0: off): both fixes flipped together every this many seconds (on,
     // off, on, ...), each flip logged, shown in the headset and captured once; the ledger's fixes= says which.
     unsigned settingsAbSeconds = 0;
@@ -216,7 +219,8 @@ struct ApiFocusTotals {
     // Phase 4: tone passes taken as an eye's second in a frame (a double claim); the tone pass's eye-layout colour
     // texture made (again), and its MB (2026-12-02 FSR: 1.1 GB made every frame)
     unsigned long long toneSecondClaims = 0, virtualColourMade = 0;
-    unsigned long long cutUvRects = 0;  // acc_cut_uv_rewrite: right-eye UV minimums rewritten beside their maximum
+    unsigned long long cutUvRects = 0;
+    unsigned long long dlssTwinRefused = 0;  // our DLSS output refused by ACC's DLSS output twin (formats of two families)  // acc_cut_uv_rewrite: right-eye UV minimums rewritten beside their maximum
     unsigned long long mvrFocusDraws = 0, mvrNoTwinDraws = 0;  // two-eye draws drawn with their focus views through MVR, and not
     double virtualColourMB = 0;
     int focusSize[2] = {0, 0};

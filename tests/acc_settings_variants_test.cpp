@@ -332,11 +332,33 @@ int run_variant(const std::string& name, bool fixesOff) {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_1;
-    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &level, 1, D3D11_SDK_VERSION, &device, nullptr,
+    // Phase 8 (S2a): Direct3D's debug layer where this machine has it (Windows' Graphics Tools), its info queue read after
+    // the frames: every error and corruption message printed (D3DMSG) and failed by the parent
+    bool debugLayer = SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_DEBUG, &level, 1,
+                                                  D3D11_SDK_VERSION, &device, nullptr, &context));
+    if (!debugLayer &&
+        FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &level, 1, D3D11_SDK_VERSION, &device, nullptr,
                                  &context))) {
         std::printf("SETUP no WARP device\n");
         return 3;
     }
+    ComPtr<ID3D11InfoQueue> infoQueue;
+    if (debugLayer)
+        debugLayer = SUCCEEDED(device.As(&infoQueue));
+    bool debugSelf = false;
+    if (debugLayer) {  // its self-check: a copy between two formats' families (what refused the focus image) is reported
+        D3D11_TEXTURE2D_DESC a = {8, 8, 1, 1, DXGI_FORMAT_R11G11B10_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+        ComPtr<ID3D11Texture2D> ta, tb;
+        device->CreateTexture2D(&a, nullptr, &ta);
+        a.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        device->CreateTexture2D(&a, nullptr, &tb);
+        infoQueue->ClearStoredMessages();
+        context->CopyResource(tb.Get(), ta.Get());
+        debugSelf = infoQueue->GetNumStoredMessages() > 0;
+        infoQueue->ClearStoredMessages();
+    }
+    std::printf("DEBUGLAYER %s\n", !debugLayer ? "not available on this machine (Graphics Tools not installed)"
+                                   : debugSelf ? "on" : "on, but its self-check saw no message");
     // ACC's settings files as this variant would have them (only their graphics keys reach the log)
     wchar_t tmp[MAX_PATH] = {};
     GetTempPathW(MAX_PATH, tmp);
@@ -889,7 +911,7 @@ int run_variant(const std::string& name, bool fixesOff) {
                     mean_of(upTex[0].Get(), 0, OW, OH), mean_of(upTex[1].Get(), OW, 2 * OW, OH),
                     mean_of(finalTex.Get(), 0, OW, OH), mean_of(finalTex.Get(), OW, 2 * OW, OH));
     }
-    if (lastAtlas && (name.rfind("room-", 0) == 0 || mirrorStale)) {
+    if (lastAtlas) {  // (phase 8, S2b: every variant's four views measured; a black focus view fails it)
         D3D11_TEXTURE2D_DESC ad{};
         lastAtlas->GetDesc(&ad);
         ad.Usage = D3D11_USAGE_STAGING;
@@ -972,6 +994,28 @@ int run_variant(const std::string& name, bool fixesOff) {
                 context->Unmap(staging.Get(), 0);
             }
         }
+    }
+    if (infoQueue) {  // (S2a) every error and corruption message of the run
+        unsigned errors = 0, warnings = 0;
+        const UINT64 n = infoQueue->GetNumStoredMessages();
+        for (UINT64 k = 0; k < n; ++k) {
+            SIZE_T len = 0;
+            infoQueue->GetMessage(k, nullptr, &len);
+            std::vector<char> buf(len);
+            D3D11_MESSAGE* msg = reinterpret_cast<D3D11_MESSAGE*>(buf.data());
+            if (FAILED(infoQueue->GetMessage(k, msg, &len)))
+                continue;
+            if (msg->Severity <= D3D11_MESSAGE_SEVERITY_ERROR) {
+                if (errors++ < 20)
+                    std::printf("D3DMSG %s %d %.*s\n", msg->Severity == D3D11_MESSAGE_SEVERITY_CORRUPTION ? "CORRUPTION" : "ERROR",
+                                static_cast<int>(msg->ID), static_cast<int>(msg->DescriptionByteLength), msg->pDescription);
+            } else if (msg->Severity == D3D11_MESSAGE_SEVERITY_WARNING) {
+                if (warnings++ < 10)
+                    std::printf("D3DWARN %d %.*s\n", static_cast<int>(msg->ID), static_cast<int>(msg->DescriptionByteLength),
+                                msg->pDescription);
+            }
+        }
+        std::printf("D3DERRORS %u warnings %u of %llu messages\n", errors, warnings, static_cast<unsigned long long>(n));
     }
     const std::vector<acc::settings_trace::Field> ledger = acc::focus_trace::latest_ledger();
     const std::wstring recordPath = acc::focus_trace::last_record_path();
@@ -1139,6 +1183,26 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                     details += std::string(p) + l + "\n";
             const bool ran = r.exit == 0 && !claimed.empty();
             check(ran, tag + ": ran to its end without a crash (exit " + std::to_string(r.exit) + ")");
+            {  // phase 8 (S2a): the debug layer's errors; (S2b) the focus views hold an image
+                const std::vector<std::string> dl = lines_with(r.out, "DEBUGLAYER "), de = lines_with(r.out, "D3DERRORS ");
+                for (const std::string& l : lines_with(r.out, "D3DMSG "))
+                    std::printf("     D3DMSG %s: %s\n", tag.c_str(), l.c_str());
+                for (const std::string& l : lines_with(r.out, "D3DWARN "))
+                    std::printf("     D3DWARN %s: %s\n", tag.c_str(), l.c_str());
+                if (!dl.empty() && dl[0] == "on")
+                    check(!de.empty() && de[0].rfind("0 ", 0) == 0,
+                          tag + ": no debug-layer error or corruption (" + (de.empty() ? std::string("no report") : de[0]) + ")");
+                else if (std::strcmp(v.name, "baseline") == 0 && !off)
+                    std::printf("     DEBUGLAYER %s\n", dl.empty() ? "no report" : dl[0].c_str());
+                const std::vector<std::string> av = lines_with(r.out, "ATLASVIEWS ");
+                double le2 = 0, re2 = 0, lf2 = -1, rf2 = -1;
+                if (!av.empty())
+                    sscanf_s(av[0].c_str(), "left eye %lf, right eye %lf, left focus %lf, right focus %lf", &le2, &re2, &lf2, &rf2);
+                const bool breakRun = std::strstr(v.name, "-nofix") != nullptr || off;
+                std::printf("     FOCUS %s: focus %.1f / %.1f, eyes %.1f / %.1f\n", tag.c_str(), lf2, rf2, le2, re2);
+                if (ran && !breakRun)
+                    check(lf2 > 20 && rf2 > 20, tag + ": both focus views hold an image (not black)");
+            }
             const std::vector<std::string> restart = lines_with(r.out, "RESTART "), record = lines_with(r.out, "RECORD ");
             check(ran && !restart.empty() && restart[0] == "trace on 1, key kept 1",
                   tag + ": the trace on again in the game's second session (" + (restart.empty() ? std::string("no report") : restart[0]) + ")");

@@ -16,6 +16,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <string>
 #include <map>
@@ -623,6 +624,12 @@ std::atomic<bool> fixCutUv{false};
 // eye's bound only in the pixel stage of a draw with no pixel shader (a depth-only prepass draw after the mirror's base
 // pass left its View there) doesn't make the draw "another View's": the draw is redrawn for the focus views.
 std::atomic<bool> fixMirrorStale{false};
+// Phase 8 (2026-12-02 accset6, the focus area black at Effects below Epic with DLSS): ACC's scene colour is R11G11B10 there
+// while its DLSS output stays R16G16B16A16; our DLSS output took the scene colour's format, and its copy into the twin of
+// ACC's DLSS output (which ACC's post chain reads for the focus views) was refused: "ACC's DLSS output twin (format 10)
+// can't take the focus DLAA image (format 26)", the twin never written, the focus views black. [experiment]
+// acc_dlaa_output_format (flipped with the others): our DLSS output made in the format of ACC's DLSS output's twin.
+std::atomic<bool> fixDlaaOutFormat{false};
 float cutOutput[2] = {0, 0};
 uint64_t toneClaimFrame[2] = {~0ull, ~0ull};  // the frame each eye's eye-size tone pass was last taken in (second claims counted)
 // The room lost after it fitted (room_fits): MVR off from then; told in the headset once it has stayed off 5 s
@@ -4734,6 +4741,7 @@ ID3D11Buffer* pooled_cb(TwinCb& t, bool& rewritten, ID3D11Buffer* game) {
 // the focus views' for their redraws): focus_trace prints the floats that differ beside ACC's own.
 struct RewriteNote {
     uint64_t frame = ~0ull;
+    uint64_t generation = ~0ull;  // the game buffer's contents version it was made from (phase 8: compared only with it)
     int eye = -1;
     std::vector<float> data;
 };
@@ -4745,6 +4753,8 @@ void note_rewrite(ID3D11Buffer* b, int eye) {
     n.frame = fs.frame;
     n.eye = eye;
     n.data = cbScratch;
+    const auto sh = shadows.find(b);
+    n.generation = sh != shadows.end() ? sh->second.generation : ~0ull;
 }
 ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout = false, bool eyeParameters = false) {
     rewritten = false;
@@ -7102,6 +7112,7 @@ void copy_dlaa_into_outputs(ID3D11DeviceContext* context) {
         twin->GetDesc(&td);
         out->GetDesc(&od);
         if (typeless_family(od.Format) != typeless_family(td.Format)) {
+            ++totals.dlssTwinRefused;  // (phase 8: per window in the ledger; the line below is logged twice a session)
             if (dlssTwinLogged++ < 2)
                 simqvfr::logf("acc api focus: ACC's DLSS output twin (format %d) can't take the focus DLAA image (format %d)",
                               static_cast<int>(td.Format), static_cast<int>(od.Format));
@@ -7141,6 +7152,18 @@ void run_focus_dlaa(ID3D11DeviceContext* context) {
     f.outHeight = static_cast<unsigned>(outH);
     f.preset = focusPreset;
     f.evaluate = config.dlaaEvaluate;
+    if (fixDlaaOutFormat.load(std::memory_order_relaxed)) {  // (acc_dlaa_output_format: ACC's DLSS output twin's format)
+        PeripheryDlaaEval two[2];
+        periphery_dlaa_last_two(two);
+        if (two[0].sequence && two[0].output) {  // (ACC's own output: its twin is made in its format)
+            ComPtr<ID3D11Texture2D> t;
+            if (SUCCEEDED(static_cast<ID3D11Resource*>(two[0].output)->QueryInterface(IID_PPV_ARGS(&t)))) {
+                D3D11_TEXTURE2D_DESC td{};
+                t->GetDesc(&td);
+                f.outFormat = td.Format;
+            }
+        }
+    }
     f.reset = abResetDlaa;
     abResetDlaa = false;
     for (int e = 0; e < 2; ++e) {
@@ -12488,7 +12511,10 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
                 focus_trace::mirror_draw(md);
             }
             if (viewVerdict.kind == pc::ViewKind::kOtherShape) {
-                const bool unusedStage = pixel && !psBound;
+                // (phase 8: only for draws into the eye pair's depth; the shadow passes' Views stay as they were)
+                const bool intoEyeDepth = depthDesc.Width && std::fabs(depthDesc.Width - eyeBuffer[0]) < 0.5f &&
+                                          std::fabs(depthDesc.Height - eyeBuffer[1]) < 0.5f;
+                const bool unusedStage = pixel && !psBound && intoEyeDepth;
                 const bool ignored = unusedStage && fixMirrorStale.load(std::memory_order_relaxed);
                 if (focus_trace::on && (prepassDraw || baseDraw)) {
                     settings_trace::OtherView ov;
@@ -14256,6 +14282,7 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     // Phase 6 (default 0, flipped with the others): the cut rewrites the eye's normalised values (fixCutUv)
     c.cutUvRewrite = GetPrivateProfileIntW(L"experiment", L"acc_cut_uv_rewrite", 0, ini) != 0;
     c.mirrorStaleView = GetPrivateProfileIntW(L"experiment", L"acc_mirror_stale_view", 0, ini) != 0;
+    c.dlaaOutputFormat = GetPrivateProfileIntW(L"experiment", L"acc_dlaa_output_format", 0, ini) != 0;
     // Phase 7 (P1): every [experiment] acc_* key as this process read it, and from which file (accset5: a key set in the
     // per-game copy, which a launch doesn't read for [experiment], never reached the game)
     {
@@ -14314,6 +14341,7 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
         fixToneSingle = c.toneSingleClaim;
         fixCutUv = c.cutUvRewrite;
         fixMirrorStale = c.mirrorStaleView;
+        fixDlaaOutFormat = c.dlaaOutputFormat;
         roomEverFit = roomOffNotified = false;
         roomLostMs = -1;
         focus_trace::start();  // (with acc_settings_trace: the settings snapshot; acc_settings_ab_seconds' A/B)

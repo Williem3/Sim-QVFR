@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "games/acc/api_focus.h"
+#include "games/acc/focus_dlaa.h"
 #include "games/acc/game.h"
 #include "games/acc/settings_trace.h"
 #include "games/adapter.h"
@@ -210,6 +211,45 @@ int SIM_QVFR_TEST_MAIN() {
               std::string(c.what) + ": the window's picture line");
         check(wasNow == c.wantLine && (!c.wantLine || all.find(c.trouble) != std::string::npos),
               std::string(c.what) + (c.wantLine ? ": the was, now line names it" : ": no was, now line"));
+    }
+    // ---- phase 8: our DLSS output in ACC's DLSS output's format (accset6: R11G11B10 scene colour, R16G16B16A16 output;
+    // "ACC's DLSS output twin (format 10) can't take the focus DLAA image (format 26)": the focus views black)
+    {
+        check(acc::focus_dlaa_output_format(DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_UNKNOWN) == DXGI_FORMAT_R11G11B10_FLOAT &&
+                  acc::focus_dlaa_output_format(DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_TYPELESS) ==
+                      DXGI_FORMAT_R16G16B16A16_FLOAT,
+              "our DLSS output's format: the colour's without the fix, ACC's DLSS output's (typed) with it");
+        for (const bool fix : {false, true}) {
+            const UINT w = 64, h = 48;
+            D3D11_TEXTURE2D_DESC td = {2 * w + 2, h, 1, 1, DXGI_FORMAT_R11G11B10_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT,
+                                       D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 0, 0};
+            ComPtr<ID3D11Texture2D> colour, depth;
+            device->CreateTexture2D(&td, nullptr, &colour);
+            td.Format = DXGI_FORMAT_R32_TYPELESS;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_DEPTH_STENCIL;
+            device->CreateTexture2D(&td, nullptr, &depth);
+            acc::FocusDlaaFrame f;
+            f.colour = colour.Get();
+            f.depth = depth.Get();
+            f.width = w;
+            f.height = h;
+            f.evaluate = false;  // (no NGX on WARP: the inputs and the output texture alone)
+            f.outFormat = fix ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_UNKNOWN;
+            f.views[0].valid = true;
+            const bool ran = acc::focus_dlaa_run(device.Get(), context.Get(), f);
+            D3D11_TEXTURE2D_DESC od{};
+            od.Format = acc::focus_dlaa_made_output_format();  // (no NGX on WARP: the textures as made)
+            const bool family16 = od.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+            std::printf("     focus DLAA (ran %d) at an R11G11B10 scene colour, acc_dlaa_output_format=%d: output format %d (%s ACC's "
+                        "R16G16B16A16 DLSS output twin)\n", ran ? 1 : 0, fix ? 1 : 0, static_cast<int>(od.Format),
+                        family16 ? "copies into" : "REFUSED by");
+            // (without the fix the output is R11G11B10 with an unordered-access view, which WARP doesn't make: the run
+            // refuses there; on the NVIDIA card it was made and refused by the copy: the log line above)
+            if (fix)
+                check(ran && family16,
+                      "acc_dlaa_output_format=1: our DLSS output made in ACC's output format (its twin's copy takes it)");
+            acc::focus_dlaa_stop(device.Get());
+        }
     }
     // ---- the parts without a device
     {

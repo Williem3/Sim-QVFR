@@ -60,7 +60,8 @@ std::wstring lastRecordPath;
 bool markerDown = false;
 // The fixes' A/B ([experiment] acc_settings_ab_seconds): the fixes as configured are its ON state, none its OFF.
 st::AutoAb ab;
-bool abScene = false, abTone = false, abNoGap = false, abSingle = false, abCutUv = false, abMirrorStale = false;
+bool abScene = false, abTone = false, abNoGap = false, abSingle = false, abCutUv = false, abMirrorStale = false,
+     abDlaaOut = false;
 // Sets every fix to its A/B state: as configured (ON) or none (OFF).
 void set_fixes(bool nowOn) {
     fixSceneAny = nowOn && abScene;
@@ -69,13 +70,15 @@ void set_fixes(bool nowOn) {
     fixToneSingle = nowOn && abSingle;
     fixCutUv = nowOn && abCutUv;
     fixMirrorStale = nowOn && abMirrorStale;
+    fixDlaaOutFormat = nowOn && abDlaaOut;
 }
 bool any_fix_on() {
     return fixSceneAny.load(std::memory_order_relaxed) || fixToneAny.load(std::memory_order_relaxed) ||
            fixToneNoGap.load(std::memory_order_relaxed) || fixToneSingle.load(std::memory_order_relaxed) ||
-           fixCutUv.load(std::memory_order_relaxed) || fixMirrorStale.load(std::memory_order_relaxed);
+           fixCutUv.load(std::memory_order_relaxed) || fixMirrorStale.load(std::memory_order_relaxed) ||
+           fixDlaaOutFormat.load(std::memory_order_relaxed);
 }
-bool any_fix_configured() { return abScene || abTone || abNoGap || abSingle || abCutUv || abMirrorStale; }
+bool any_fix_configured() { return abScene || abTone || abNoGap || abSingle || abCutUv || abMirrorStale || abDlaaOut; }
 uint64_t lastFlipFrame = 0;
 bool flippedOnce = false;
 st::CaptureLimit captureLimit;
@@ -114,9 +117,11 @@ bool cb_dump_frame() { return on && fs.frame && fs.frame == cbDumpFrames[0]; }
 const char* fixes_name() {
     const bool s = fixSceneAny.load(std::memory_order_relaxed), t = fixToneAny.load(std::memory_order_relaxed),
                g = fixToneNoGap.load(std::memory_order_relaxed), c = fixToneSingle.load(std::memory_order_relaxed),
-               u = fixCutUv.load(std::memory_order_relaxed), m = fixMirrorStale.load(std::memory_order_relaxed);
-    const bool all = s == abScene && t == abTone && g == abNoGap && c == abSingle && u == abCutUv && m == abMirrorStale;
-    return !s && !t && !g && !c && !u && !m ? "off" : all ? "on" : "some";
+               u = fixCutUv.load(std::memory_order_relaxed), m = fixMirrorStale.load(std::memory_order_relaxed),
+               o = fixDlaaOutFormat.load(std::memory_order_relaxed);
+    const bool all = s == abScene && t == abTone && g == abNoGap && c == abSingle && u == abCutUv && m == abMirrorStale &&
+                     o == abDlaaOut;
+    return !s && !t && !g && !c && !u && !m && !o ? "off" : all ? "on" : "some";
 }
 // A pass's near misses wait for its role: one another recogniser claimed is not an unclaimed pass (the AO pass is the
 // tracing pass's near miss by its format). Some are logged at once whatever the role: the velocity pass's (its miss
@@ -357,6 +362,10 @@ void flush_pending() {
             }
             const std::vector<float>& ours = it->second.data;
             l += " (eye " + std::to_string(it->second.eye) + "):";
+            if (it->second.generation != sh->second.generation) {  // (ACC wrote the buffer again since: not comparable)
+                recordText += l + " made from other contents of this buffer (ACC wrote it again since): not compared\n";
+                continue;
+            }
             int diffs = 0;
             char b[96];
             for (size_t i = 0; i < acc.size() && i < ours.size(); ++i)
@@ -617,6 +626,8 @@ std::vector<st::Field> ledger_fields(bool seen) {
     std::snprintf(b, sizeof(b), "%dx%d", outW, outH);
     v.push_back(st::exact_field("out", b));
     v.push_back(st::count_field("cutUvRects", d(t.cutUvRects, lastTotals.cutUvRects)));  // acc_cut_uv_rewrite's UV minimums
+    // our DLSS output refused by ACC's DLSS output twin this frame (the focus views black: accset6 Effects Low)
+    v.push_back(st::count_field("dlssTwinRefused", d(t.dlssTwinRefused, lastTotals.dlssTwinRefused)));
     v.push_back(st::exact_field("fixes", fixes_name()));  // the settings resilience fixes this frame drew with
     return v;
 }
@@ -647,6 +658,7 @@ void finish_record(uint64_t f, const std::vector<st::Field>& fields) {
     context.emplace_back("toneSingleClaim", fixToneSingle.load(std::memory_order_relaxed) ? "1" : "0");
     context.emplace_back("cutUvRewrite", fixCutUv.load(std::memory_order_relaxed) ? "1" : "0");
     context.emplace_back("mirrorStaleView", fixMirrorStale.load(std::memory_order_relaxed) ? "1" : "0");
+    context.emplace_back("dlaaOutputFormat", fixDlaaOutFormat.load(std::memory_order_relaxed) ? "1" : "0");
     context.emplace_back("cbDump", cb_dump_frame() ? "acc-and-ours" : "no");
     const std::string text = st::record_header(f, watch.current(), fields, context) + recordText;
     const std::wstring path = captures_path(L"acc-passes-" + std::to_wstring(f) + L".txt");
@@ -738,7 +750,10 @@ void step_frame(uint64_t f, double now, bool changeSeen) {
             case st::StepScript::Kind::kIntro:
                 st::log(st::tagged("acc step: the guided test begins (frame " + std::to_string(f) + ")"));
                 {
-                    const std::string title = "Launch " + std::to_string(launch.number) + " of 3: " + launch.condition;
+                    const std::string title = "Launch " + std::to_string(launch.number) + " of 3: " + launch.condition +
+                                              (!launch.mismatch.empty() ? ", settings NOT as intended"
+                                               : launch.allAsIntended ? ", all settings as intended"
+                                                                      : "");
                     simqvfr::games::game_notice(title.c_str(),
                                                 "Guided test: change the setting the card names in ACC's menu, then put it back "
                                                 "when asked. Ctrl+Alt+N skips ahead.",
@@ -882,6 +897,7 @@ void start() {
     abSingle = fixToneSingle.load(std::memory_order_relaxed);
     abCutUv = fixCutUv.load(std::memory_order_relaxed);
     abMirrorStale = fixMirrorStale.load(std::memory_order_relaxed);
+    abDlaaOut = fixDlaaOutFormat.load(std::memory_order_relaxed);
     if (config.settingsAbSeconds) {
         ab.start(config.settingsAbSeconds, qpc_ms());
         st::log("acc pipeline: the fixes' A/B (acc_settings_ab_seconds=" + std::to_string(config.settingsAbSeconds) +
@@ -935,6 +951,44 @@ void start() {
     watch.start(filesForTest ? files : st::default_files());
     if (stepsWanted) {  // the guided step script: this launch's steps file in games\acc (beside logs\)
         launch = st::launch_of(watch.current());
+        // Phase 8 (S1): every graphics key the launch file set up (games\acc\acc-launch-expected.txt) against what ACC
+        // has now; a file older than 30 minutes is another launch's (ACC started some other way)
+        {
+            const std::filesystem::path expectedPath =
+                std::filesystem::path(simqvfr::log_directory()).parent_path() / L"acc-launch-expected.txt";
+            std::string text;
+            if (FILE* in = nullptr; _wfopen_s(&in, expectedPath.c_str(), L"rb") == 0 && in) {
+                char buf[4096];
+                size_t got;
+                while ((got = std::fread(buf, 1, sizeof(buf), in)) > 0 && text.size() < (1u << 20))
+                    text.append(buf, got);
+                std::fclose(in);
+            }
+            size_t compared = 0;
+            long long writtenAt = 0;
+            const std::vector<std::string> diffs = st::expected_differences(watch.current(), text, &compared, &writtenAt);
+            const long long age = static_cast<long long>(std::time(nullptr)) - writtenAt;
+            if (text.empty() || !writtenAt || age > 1800) {
+                st::log("acc settings: no launch file's expectations for this session (" +
+                        std::string(text.empty() ? "none written" : "written " + std::to_string(age / 60) + " min ago") +
+                        "): only DLSS, FSR, AA and the intro checked");
+            } else if (diffs.empty()) {
+                st::log("acc settings: as the launch set them up (" + std::to_string(compared) + " graphics keys compared)");
+                launch.allAsIntended = true;
+            } else {
+                std::string l, card;
+                for (size_t k = 0; k < diffs.size(); ++k) {
+                    l += (k ? "; " : "") + diffs[k];
+                    if (k < 4)
+                        card += (k ? "\n" : "") + diffs[k];
+                }
+                if (diffs.size() > 4)
+                    card += "\n+" + std::to_string(diffs.size() - 4) + " more (in the log)";
+                st::log("acc settings: NOT as the launch set them up (" + std::to_string(diffs.size()) + " of " +
+                        std::to_string(compared) + " keys): " + l);
+                launch.mismatch += (launch.mismatch.empty() ? "" : "\n") + card;
+            }
+        }
         st::log("acc step: launch " + std::to_string(launch.number) + " " + launch.condition +
                 (launch.mismatch.empty() ? std::string() : " (settings not as intended: " + launch.mismatch + ")") +
                 "; steps from " + launch.stepsFile);
@@ -1276,7 +1330,7 @@ void frame_end() {
     bool changeSeen = false;
     if (r.changed && now - lastFlipMs > st::WindowLedger::kWindowMs + 200)
         for (const std::string& name : r.changedFields)
-            changeSeen = changeSeen || (name != "fixes" && name != "cutUvRects");  // (the fixes' own fields)
+            changeSeen = changeSeen || (name != "fixes" && name != "cutUvRects" && name != "dlssTwinRefused");  // (the fixes')
     if (r.tick) {
         cost_lines();
         for (const std::string& l : pictureWindow.tick())

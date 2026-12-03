@@ -10,6 +10,14 @@
 #   acc-profiles.ps1 -Switch launch-<n> -Start <launcher>   the numbered launch files (package root): the profile made
 #                                        from the backup, its keys read back from the written file, one line of what was
 #                                        set, then Sim-QVFR's launcher started straight into ACC (-acc)
+# Phase 8 (accset7): ACC also keeps its scalability groups in AppData\Local\AC2\Saved\Config\WindowsNoEditor\
+# GameUserSettings.ini [ScalabilityGroups]; accset5's "Effects one step down" left sg.EffectsQuality=0 there and the next
+# launches started at Effects Low. A launch file and the restore also back that file up (once, GameUserSettings.user-
+# backup.ini beside it, never overwritten) and set that section to the baseline: accset1's first snapshot (2026-12-02
+# 06:56, before any test changed it: sg.ShadingQuality=3 alone; no copy of the file from before the tests exists), every
+# other section left as it is, read back. A launch also writes games\acc\acc-launch-expected.txt beside the steps files:
+# every graphics key the launch set up, which the session compares with what ACC reads (the "Settings not as intended"
+# card names each difference).
 # Each profile changes its keys in graphicOptions and in customGraphicOptions, wherever the key is in that block, and
 # nothing else: the file's text stays as ACC wrote it except for those values. Refuses while ACC is running (it writes
 # the file itself when it closes).
@@ -19,6 +27,8 @@ param([string]$Switch = '',
       [string]$From = '',
       [string]$OutFile = '',
       [string]$ConfigDir = '',  # checks only: another folder in place of ACC's Config
+      [string]$GusDir = '',     # checks only: another folder in place of ACC's AppData ...\WindowsNoEditor
+      [string]$ExpectedFile = '',  # checks only: where the launch's expected keys go (else beside the launcher's games\acc)
       [string]$Start = '')      # the launcher to start once the profile is written and read back (-acc: into ACC)
 $ErrorActionPreference = 'Stop'
 
@@ -60,6 +70,61 @@ $config = if ($ConfigDir) { $ConfigDir } else { Join-Path ([Environment]::GetFol
 $menu = Join-Path $config 'menuSettings.json'
 $backup = Join-Path $config 'menuSettings.user-backup.json'
 $utf8 = New-Object Text.UTF8Encoding($false)
+$gusFolder = if ($GusDir) { $GusDir } elseif ($ConfigDir) { $ConfigDir } else { Join-Path $env:LOCALAPPDATA 'AC2\Saved\Config\WindowsNoEditor' }
+$gus = Join-Path $gusFolder 'GameUserSettings.ini'
+$gusBackup = Join-Path $gusFolder 'GameUserSettings.user-backup.ini'
+# accset1's first snapshot (2026-12-02 06:56): the scalability groups before any test changed them
+$gusBaseline = [ordered]@{ 'sg.ShadingQuality' = '3' }
+
+# GameUserSettings.ini's [ScalabilityGroups] set to the baseline (its other sections as they are); the lines that changed.
+function Set-GusBaseline {
+    if (-not (Test-Path -LiteralPath $gus)) { return @("  GameUserSettings.ini not found at $gus (left alone)") }
+    if (-not (Test-Path -LiteralPath $gusBackup)) { Copy-Item -LiteralPath $gus -Destination $gusBackup }
+    $text = [IO.File]::ReadAllText($gus)
+    $eol = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $lines = $text -split "`r?`n"
+    $start = -1
+    for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i].Trim() -eq '[ScalabilityGroups]') { $start = $i; break } }
+    $body = @($gusBaseline.Keys | ForEach-Object { "$_=$($gusBaseline[$_])" })
+    $before = @()
+    if ($start -lt 0) {
+        $lines = @('[ScalabilityGroups]') + $body + @('') + $lines
+    } else {
+        $end = $start + 1
+        while ($end -lt $lines.Count -and -not $lines[$end].StartsWith('[')) { $end++ }
+        $before = @($lines[($start + 1)..($end - 1)] | Where-Object { $_.Trim() -ne '' })
+        $lines = @($lines[0..$start]) + $body + @('') + @(if ($end -lt $lines.Count) { $lines[$end..($lines.Count - 1)] } else { @() })
+    }
+    [IO.File]::WriteAllText($gus, ($lines -join $eol), (New-Object Text.ASCIIEncoding))
+    # read back
+    $back = [IO.File]::ReadAllText($gus) -split "`r?`n"
+    $s = [array]::IndexOf($back, '[ScalabilityGroups]')
+    $got = @()
+    for ($i = $s + 1; $i -lt $back.Count -and -not $back[$i].StartsWith('['); $i++) { if ($back[$i].Trim()) { $got += $back[$i].Trim() } }
+    if (($got -join ',') -ne ($body -join ',')) { throw "GameUserSettings.ini's [ScalabilityGroups] didn't read back as set ($($got -join ', '))" }
+    return @("  GameUserSettings.ini [ScalabilityGroups]: $(if ($before.Count) { $before -join ', ' } else { '(empty)' }) -> $($body -join ', ') (accset1's first snapshot; read back)")
+}
+
+# Every graphics key of a menuSettings.json text as the session's snapshot names them (menu.<block>.<key>=<value>, the
+# value's JSON text), and the scalability baseline (gus.ScalabilityGroups.<key>=<value>).
+function Get-ExpectedKeys([string]$text) {
+    $out = @()
+    foreach ($block in 'graphicOptions', 'customGraphicOptions') {
+        $span = Find-Block $text $block
+        if (-not $span) { continue }
+        $inner = $text.Substring($span[0], $span[1] - $span[0] + 1)
+        foreach ($m in [regex]::Matches($inner, '(?m)^\t\t"([^"]+)":\s*([^,\r\n{]+?)\s*,?\s*$')) {
+            $out += "menu.$block.$($m.Groups[1].Value)=$($m.Groups[2].Value.Trim())"
+        }
+    }
+    foreach ($k in 'texCap', 'texDDS', 'texMips', 'skipIntroSequence') {
+        $m = [regex]::Match($text, '(?m)^\t"' + $k + '":\s*([^,\r\n]+)')
+        if ($m.Success) { $out += "menu.$k=$($m.Groups[1].Value.Trim())" }
+    }
+    foreach ($k in $gusBaseline.Keys) { $out += "gus.ScalabilityGroups.$k=$($gusBaseline[$k])" }
+    $out += 'gus.ScalabilityGroups.sg.EffectsQuality=(none)'  # (the baseline has none: ACC takes the menu's)
+    return $out
+}
 
 function Test-AccRunning { return [bool](Get-Process -Name 'AC2-Win64-Shipping' -ErrorAction SilentlyContinue) }
 
@@ -166,6 +231,7 @@ if ($Restore) {
     $same = (Get-FileHash -LiteralPath $backup).Hash -eq (Get-FileHash -LiteralPath $menu).Hash
     if (-not $same) { throw 'The copy back did not take: menuSettings.json differs from your backup' }
     "Restored: your own settings are back in $menu"
+    Set-GusBaseline
     "(your backup stays as $backup)"
     return
 }
@@ -207,6 +273,13 @@ if ($Start) {
     }
     if ($written -notmatch '(?m)^\t"skipIntroSequence":\s*true') { $bad += 'skipIntroSequence is not true' }
     if ($bad.Count) { "The written settings don't read back as set ($($bad -join '; ')): your backup is untouched, ACC not started."; exit 1 }
+    $gusLines = Set-GusBaseline
+    $gusLines
+    $expected = if ($ExpectedFile) { $ExpectedFile } else { Join-Path (Split-Path -Parent $Start) 'games\acc\acc-launch-expected.txt' }
+    $lines = @("# written by acc-profiles.ps1 -Switch $Switch at $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')): the graphics keys this launch set up",
+               "launch=$Switch", "written=$([DateTimeOffset]::Now.ToUnixTimeSeconds())") + (Get-ExpectedKeys $written)
+    [IO.File]::WriteAllText($expected, ($lines -join "`r`n") + "`r`n", $utf8)
+    "  the launch's graphics keys ($((Get-ExpectedKeys $written).Count)) written to $expected for the session's check"
     $keys = ($profiles[$Switch].Keys | ForEach-Object { "$_=$($profiles[$Switch][$_])" }) -join ', '
     "$($descriptions[$Switch]): set $keys (read back), intro skipped, Monza practice; starting Sim-QVFR into ACC"
     Start-Process -FilePath $Start -ArgumentList '-acc' -WorkingDirectory (Split-Path -Parent $Start)

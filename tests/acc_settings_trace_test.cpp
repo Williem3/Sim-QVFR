@@ -312,13 +312,31 @@ int SIM_QVFR_TEST_MAIN() {
         bool reqOk = false;
         for (const auto& [k, v] : req)
             reqOk = reqOk || (k == "acc_cut_uv_rewrite" && v == "1");
-        check(shipped.size() == 4 && errors.empty() && shipped[0].title == "Baseline" && !shipped[0].restore &&
-                  !shipped[0].change && shipped[1].title == "Mirrors quality: lowest" && shipped[1].restore &&
-                  shipped[1].change && sc1.half_ms(2) == 20000 && shipped[2].title == "Mirrors quality: one step down" &&
-                  shipped[3].title == "Effects: Mid" && reqOk && req.size() >= 9,
-              "the shipped steps file (accset6 launch 1): 4 steps, a baseline, Mirrors lowest with 20 s halves, Mirrors one "
-              "down, Effects Mid; its require line (" + std::to_string(shipped.size()) + " steps, " + std::to_string(req.size()) +
+        check(shipped.size() == 5 && errors.empty() && shipped[0].title == "Baseline" && !shipped[0].restore &&
+                  !shipped[0].change && shipped[1].title == "Mirrors quality: lowest" && sc1.half_ms(2) == 20000 &&
+                  shipped[2].title == "Effects: High" && shipped[3].title == "Effects: Mid" && shipped[4].title == "Effects: Low" &&
+                  reqOk && req.size() >= 11,
+              "the shipped steps file (accset7 launch 1): 5 steps, a baseline, Mirrors lowest with 20 s halves, Effects High, "
+              "Mid, Low; its require line (" + std::to_string(shipped.size()) + " steps, " + std::to_string(req.size()) +
                   " required keys" + (errors.empty() ? std::string() : ", " + errors) + ")");
+        {  // phase 8 (S1): the launch file's expected keys against what the session read
+            st::Settings now;
+            now["menu.customGraphicOptions.effectsQuality"] = "3";
+            now["menu.customGraphicOptions.bloomLevel"] = "0.30000001192092896";
+            now["gus.ScalabilityGroups.sg.ShadingQuality"] = "3";
+            now["gus.ScalabilityGroups.sg.EffectsQuality"] = "0";
+            const std::string expected = "# by acc-profiles.ps1\r\nlaunch=launch-1\r\nwritten=1796256853\r\n"
+                                         "menu.customGraphicOptions.effectsQuality=3\r\nmenu.customGraphicOptions.bloomLevel=0.3000000119\r\n"
+                                         "gus.ScalabilityGroups.sg.ShadingQuality=3\r\ngus.ScalabilityGroups.sg.EffectsQuality=(none)\r\n";
+            size_t n = 0;
+            long long at = 0;
+            const std::vector<std::string> d = st::expected_differences(now, expected, &n, &at);
+            check(n == 4 && at == 1796256853 && d.size() == 1 && d[0] == "gus.ScalabilityGroups.sg.EffectsQuality is 0 (wanted (none))",
+                  "the launch's expected keys: accset6's leftover sg.EffectsQuality=0 named, numbers compared as numbers (" +
+                      (d.empty() ? std::string("none") : d[0]) + ")");
+            now.erase("gus.ScalabilityGroups.sg.EffectsQuality");
+            check(st::expected_differences(now, expected).empty(), "the launch's expected keys: all as set up");
+        }
         // the two other launches' files, beside it: a 30 s baseline (15 s fix ON, 15 s OFF), then two changes put back
         for (const char* name : {"acc-settings-steps-launch2.txt", "acc-settings-steps-launch3.txt"}) {
             std::string t, err;

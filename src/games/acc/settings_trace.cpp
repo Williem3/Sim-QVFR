@@ -662,6 +662,50 @@ LaunchPlan launch_of(const Settings& s) {
     return p;
 }
 
+std::vector<std::string> expected_differences(const Settings& s, const std::string& expectedText, size_t* count,
+                                              long long* writtenAt) {
+    std::vector<std::string> out;
+    size_t n = 0;
+    const std::string text = plain_text(expectedText);
+    size_t at = 0;
+    const auto number = [](const std::string& v, double& d) {
+        char* end = nullptr;
+        d = std::strtod(v.c_str(), &end);
+        return !v.empty() && end && *end == 0;
+    };
+    while (at < text.size()) {
+        size_t end = text.find('\n', at);
+        if (end == std::string::npos)
+            end = text.size();
+        const std::string line = trim(text.substr(at, end - at));
+        at = end + 1;
+        if (line.empty() || line[0] == '#')
+            continue;
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos)
+            continue;
+        const std::string key = trim(line.substr(0, eq)), want = trim(line.substr(eq + 1));
+        if (key == "written") {
+            if (writtenAt)
+                *writtenAt = std::atoll(want.c_str());
+            continue;
+        }
+        if (key == "launch")
+            continue;
+        ++n;
+        const auto it = s.find(key);
+        const std::string have = it == s.end() ? std::string("(none)") : trim(it->second);
+        double a = 0, b = 0;
+        const bool same = have == want || lower(have) == lower(want) ||
+                          (number(have, a) && number(want, b) && std::fabs(a - b) <= 1e-6 * std::max(1.0, std::fabs(b)));
+        if (!same)
+            out.push_back(key + " is " + have + " (wanted " + want + ")");
+    }
+    if (count)
+        *count = n;
+    return out;
+}
+
 // ---- The guided step script ----------------------------------------------------------------------------------------
 std::vector<Step> parse_steps(const std::string& bytes, std::string* errors) {
     std::vector<Step> out;
