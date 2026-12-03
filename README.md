@@ -58,7 +58,7 @@ QVFR** starts the game once without it, and the Diagnostics page compares the tw
 | Headset menu and performance overlay | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Multi-view rendering (fewer passes per frame) | ✅ | ❌ | ✅ | ❌ | ✅ | ❌ |
 | Foveated DLSS (NVIDIA RTX) | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ |
-| AMD FSR (other cards) | ✅ | ❌ | ❌ | ❌ | ✅ | ❌ |
+| AMD FSR 3.1/4 (other cards) | ✅ | ❌ | ❌ | ❌ | ✅ | ❌ |
 | Frame generation | ✅ | ✅ | Soon | ❌ | Soon | ❌ |
 | Game Lighting Enhancement | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | CAS sharpening | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ |
@@ -75,7 +75,7 @@ Pico (through Virtual Desktop; Quest also through Quest Link or Air Link), Pimax
 other SteamVR headsets. [Headset setup](docs/guides/headsets.md) says what to pick in each headset's software.
 
 **Graphics cards:** any card that runs your game in VR. Foveated DLSS needs an NVIDIA RTX card; Le Mans
-Ultimate and the truck sims offer AMD FSR on other cards (see the table above).
+Ultimate and the truck sims offer AMD FSR 3.1/4 on other cards (see the table above).
 
 ## Before you install: three things to know
 
