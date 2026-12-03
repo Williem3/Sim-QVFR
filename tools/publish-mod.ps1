@@ -403,7 +403,7 @@ if ($answer -cne 'yes') { Write-Host 'Not published.'; return }
 Invoke-Git tag -a $tag $commit -m "Sim-QVFR mod $tag" | Out-Null
 Invoke-Git push origin $tag | Out-Null
 Invoke-Native "gh release create $tag" {
-    gh release create $tag $zip --prerelease --verify-tag --title "Sim-QVFR mod: $($manifest.name) $version" --notes-file $notesPath
+    gh release create $tag $zip -R 'Williem3/Sim-QVFR' --prerelease --verify-tag --title "Sim-QVFR mod: $($manifest.name) $version" --notes-file $notesPath
 } | Out-Null
 Publish-ModsIndex -Path $indexPath
 Write-Host "Published $tag and the mods index."

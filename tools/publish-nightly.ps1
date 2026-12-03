@@ -259,7 +259,11 @@ if ($DryRun) {
 }
 
 # 6. Published only on an explicit yes.
+# gh is told the repository by name: without it gh asks git in the current folder, and from any folder but the
+# checkout every "gh release create" failed after the tags were pushed (the 2.0.0 publish, 2026-12-03).
+$gitHubRepo = 'Williem3/Sim-QVFR'
 Invoke-Native 'gh auth status' { gh auth status } | Out-Null
+Invoke-Native "gh repo view $gitHubRepo" { gh repo view $gitHubRepo --json nameWithOwner } | Out-Null  # before any tag is pushed
 $answer = Read-Host "Publish $tag and $(@($modReleases).Count) mod release(s) to GitHub? Type yes to publish"
 if ($answer -cne 'yes') { Write-Host 'Not published.'; return }
 $allTags = @($tag) + @($modReleases | ForEach-Object { $_.Tag })
@@ -269,16 +273,16 @@ Invoke-Git push origin @allTags | Out-Null
 # first ten (1.2.x's update check), so the release they should offer must not sit under its own mods' releases.
 foreach ($m in $modReleases) {
     Invoke-Native "gh release create $($m.Tag)" {
-        gh release create $m.Tag $m.Asset.Path --prerelease --verify-tag --title "Sim-QVFR mod $($m.Tag)" `
+        gh release create $m.Tag $m.Asset.Path -R $gitHubRepo --prerelease --verify-tag --title "Sim-QVFR mod $($m.Tag)" `
             --notes "The $($m.Tag.Split('-')[1]) mod $($m.Tag -replace '^mod-[^-]+-v', '') of Sim-QVFR $version, signed. The launcher installs and updates it from Settings > Mods."
     } | Out-Null
 }
 Invoke-Native "gh release create $tag" {
     if ($Stable) {
-        gh release create $tag @($mainAssets | ForEach-Object { $_.Path }) --verify-tag --title "Sim-QVFR $version" `
+        gh release create $tag @($mainAssets | ForEach-Object { $_.Path }) -R $gitHubRepo --verify-tag --title "Sim-QVFR $version" `
             --notes-file $notesFile
     } else {
-        gh release create $tag @($mainAssets | ForEach-Object { $_.Path }) --prerelease --verify-tag `
+        gh release create $tag @($mainAssets | ForEach-Object { $_.Path }) -R $gitHubRepo --prerelease --verify-tag `
             --title "Sim-QVFR $version (nightly)" --notes-file $notesFile
     }
 } | Out-Null
