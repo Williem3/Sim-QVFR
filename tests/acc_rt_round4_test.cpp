@@ -171,6 +171,57 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
         check(d.checked == 100 && d.differ == 10 && d.kept == 5 && d.first[0] == "x3" && d.first[4] == "x43",
               "check notes: counts, the first five differences in order");
     }
+    {  // The run's self-check ("acc rt test:")
+        rt::Round4TestFacts f;
+        f.abMode = 1;
+        f.dlss = f.checkOn = f.multiView = true;
+        for (bool& k : f.keys)
+            k = true;
+        f.phasesDone = 7;
+        f.checked = 10;
+        f.earlyShaders = 13;
+        for (int k = 0; k < 6; ++k) {
+            f.uses[1][k] = k == 2 ? 0 : 5;
+            f.uses[2][k] = 5;
+        }
+        f.full = true;
+        check(rt::round4_test_problems(f).empty(), "self-check: a good run is valid");
+        rt::Round4TestFacts g = f;
+        g.uses[0][3] = 1;
+        check(rt::round4_test_problems(g).find("acc_rt_upload_reuse ran in \"Round 4 OFF\"") != std::string::npos,
+              "self-check: a fix running in \"Round 4 OFF\" is invalid");
+        g = f;
+        g.uses[1][2] = 4;
+        check(rt::round4_test_problems(g).find("acc_rt_mvr_sticky ran in \"Round 4 ON, MVR per draw\"") != std::string::npos,
+              "self-check: sticky in the per-draw phase is invalid");
+        g = f;
+        g.uses[2][4] = 0;
+        check(rt::round4_test_problems(g).find("acc_rt_record_lean didn't run in \"Round 4 ON\"") != std::string::npos,
+              "self-check: a fix not running in its phase is invalid");
+        g = f;
+        g.uses[1][5] = g.uses[2][5] = 0;
+        check(rt::round4_test_problems(g).empty(), "self-check: late twins unused is reported, not invalid");
+        g = f;
+        g.abMode = 2;
+        g.dlss = false;
+        g.checkOn = false;
+        g.keys[1] = false;
+        const std::string p = rt::round4_test_problems(g);
+        check(p.find("acc_rt_ab is not 1") != std::string::npos && p.find("DLSS not built in") != std::string::npos &&
+                  p.find("acc_rt_check is off") != std::string::npos && p.find("acc_rt_mvr_plan=0") != std::string::npos,
+              "self-check: the static checks name each problem");
+        g = f;
+        g.full = false;
+        g.phasesDone = 1;
+        g.multiView = false;
+        check(rt::round4_test_problems(g).empty(), "self-check: before the round of phases only the static checks count");
+        g = f;
+        g.phasesDone = 3;
+        g.multiView = false;
+        const std::string q = rt::round4_test_problems(g);
+        check(q.find("phases didn't all run") != std::string::npos && q.find("no MVR or SMVR") != std::string::npos,
+              "self-check: phases not switching, no multi-view: invalid");
+    }
     upload_timing();
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

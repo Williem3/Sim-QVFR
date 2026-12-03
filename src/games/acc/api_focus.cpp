@@ -32,12 +32,14 @@
 #include "../../engine/d3d11_section_timer.h"
 #include "../../engine/d3d11_state_guard.h"
 #include "../game_notice.h"
+#include "../../engine/code_patch.h"
 #include "../../engine/object_vtable.h"
 #include "../../log.h"
 #include "../../quad/d3d11_view_resample.h"
 #include "../../quad/offaxis_focus.h"
 #include "../../probe/d3d11_capture.h"
 #include "focus_dlaa.h"
+#include "../../engine/ngx_dlss.h"
 #include "periphery_dlaa.h"
 #include "engine/dxbc_patch.h"
 #include "engine/nvapi_stereo.h"
@@ -494,6 +496,17 @@ bool rt_check_now(int k) { return rtCheck && (++rtCheckCounter[k] & 63) == 0; }
 // acc_rt_mvr_plan's entries all stale when this moves: a twin table or setting an MVR draw's plan came from changed
 uint64_t mvrPlanSerial = 1;
 void mvr_plan_stale() { ++mvrPlanSerial; }
+// The test run's self-check ("acc rt test:", rt::round4_test_problems): each fix's uses by the A/B's phase (round 4's
+// three; -1: none running), the phases that ran to their end
+bool rtTestStaticDone = false, rtTestFullDone = false, rtMultiViewSeen = false;
+std::string rtTestProblems;  // (empty: valid so far)
+uint64_t rtPhaseUses[3][6] = {};
+int rtPhaseNow = -1;
+unsigned rtPhasesDone = 0;
+inline void phase_use(int fix) {
+    if (rtPhaseNow >= 0 && rtPhaseNow < 3)
+        ++rtPhaseUses[rtPhaseNow][fix];
+}
 // The caches' bounds (acc_rt_cache_size: the large ones; else accfg8's)
 size_t ops_bound() { return rt_big() ? 32768 : 8192; }
 size_t pool_bound() { return rt_big() ? 16384 : 4096; }
@@ -534,7 +547,7 @@ struct RtWindow {
     uint64_t planHits = 0, planMisses = 0, planTicks = 0, boxesSkipped = 0;
     uint64_t stickyKept = 0, stickyFlushes = 0, stickyFlushTicks = 0, stickySetsSkipped = 0;
     uint64_t flushWhy[12] = {};  // the sticky state put back: why (kStickyWhy)
-    uint64_t reuses = 0, reuseTicks = 0, reuseRefused = 0, freeHeld = 0;
+    uint64_t reuses = 0, reuseTicks = 0, reuseRefused = 0, freeHeld = 0, lateTwinDraws = 0;
     uint64_t recDraws = 0, recState = 0, recCbs = 0, recSrvs = 0, recSamplers = 0, recRest = 0, recCached = 0;
     // The layout scans' failures (scan_layout -1) by reason and size: [reason][size class]
     uint64_t layoutFailBy[4][8] = {};
@@ -5157,6 +5170,7 @@ ID3D11Buffer* pooled_cb(TwinCb& t, bool& rewritten, ID3D11Buffer* game) {
                 p.data = cbScratch;
                 ++windowPoolUploads;
                 ++rtw.reuses;
+                phase_use(3);
                 uploadSpent = rt::ticks() - u0;
                 rtw.reuseTicks += uploadSpent;
                 t.buffer = p.buffer;
@@ -8275,10 +8289,42 @@ size_t shaderCodeBytes = 0;
 simqvfr::ObjectVtable* shaderVtable = nullptr;
 ID3D11Device* shaderDevice = nullptr;  // compared only
 
+// [experiment] acc_mvr_late_twins (round 4's test build): D3D11's device creation hooked from xrCreateInstance to the
+// game's first frame, so the shaders ACC makes before its session (UE's global shaders: "13 shaders without code",
+// accfg10/11) are kept too. Their code is used (twins made) only while round 4 is on (late_twins_gated).
+bool lateTwinsOn = false;          // the key, as read at launch
+std::atomic<bool> beforeSession{false};  // the device creation hook is on: shaders kept now are "early"
+std::unordered_set<void*> earlyShaders;  // (under shaderMutex) kept before the session's own hook
+uint64_t earlyKept = 0;                  // how many (the log)
+std::atomic<bool> earlyAny{false};       // earlyShaders isn't empty (no lock taken when it is)
+// A shader kept before the session whose twins are off now (round 4 off, or acc_mvr_late_twins off): as if no code
+bool late_twin_gated(const void* shader) {
+    if (!earlyAny.load(std::memory_order_relaxed))
+        return false;
+    bool early = false;
+    {
+        std::lock_guard guard(shaderMutex);
+        early = earlyShaders.count(const_cast<void*>(shader)) != 0;
+    }
+    return early && !(lateTwinsOn && rtCutsNow && rt4Now.fixes);
+}
+bool is_early_shader(const void* shader) {
+    if (!earlyAny.load(std::memory_order_relaxed))
+        return false;
+    std::lock_guard guard(shaderMutex);
+    return earlyShaders.count(const_cast<void*>(shader)) != 0;
+}
 void keep_shader(const void* code, SIZE_T size, void* shader) {
     if (!shader || !code || !size)
         return;
     std::lock_guard guard(shaderMutex);
+    if (beforeSession.load(std::memory_order_relaxed)) {
+        earlyShaders.insert(shader);
+        ++earlyKept;
+        earlyAny = true;
+    } else if (!earlyShaders.empty()) {
+        earlyShaders.erase(shader);  // (an address made again after the session: an ordinary shader now)
+    }
     if (shaderCodeBytes + size > (512u << 20))
         return;
     auto& kept = shaderCode[shader];
@@ -8424,9 +8470,19 @@ HRESULT STDMETHODCALLTYPE create_cs(ID3D11Device* dev, const void* code, SIZE_T 
     return hr;
 }
 
+std::unordered_set<ID3D11Device*> shaderDevices;  // every device given our creation hooks (never twice: one chain each)
 void keep_shaders_of(ID3D11Device* dev) {
-    if (!dev || shaderDevice == dev)
+    if (!dev || shaderDevice == dev || shaderDevices.count(dev))
         return;
+    // (one chain of originals for every device: a device whose shader creation is another function, a debug layer's or
+    // a wrapper's, isn't given ours)
+    void* const slot = (*reinterpret_cast<void***>(dev))[kCreateVertexShaderSlot];
+    if (originalCreateVs && slot != reinterpret_cast<void*>(originalCreateVs)) {
+        simqvfr::logf("acc api focus: a device whose shader creation is another function (%p, ours chain %p): not kept",
+                      slot, reinterpret_cast<void*>(originalCreateVs));
+        return;
+    }
+    shaderDevices.insert(dev);
     auto* vtable = new simqvfr::ObjectVtable;  // never put back: the device may outlive us (object_vtable.h)
     const bool ok = vtable->install(dev, simqvfr::kD3D11DeviceSlots,
                                     {{kCreateVertexShaderSlot, reinterpret_cast<void*>(&create_vs), reinterpret_cast<void**>(&originalCreateVs)},
@@ -8440,6 +8496,95 @@ void keep_shaders_of(ID3D11Device* dev) {
 }
 
 
+// acc_mvr_late_twins: D3D11CreateDevice / D3D11CreateDeviceAndSwapChain hooked (the process's one MinHook) from the
+// adapter's configure (xrCreateInstance) to the game's first frame: each device made meanwhile gets our shader creation
+// (keep_shaders_of), as LMU's, rF2's and the SCS games' shader probes do (engine/multi_view_shaders.cpp).
+using CreateDeviceFn = HRESULT(WINAPI*)(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL*, UINT, UINT,
+                                        ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
+using CreateDeviceChainFn = HRESULT(WINAPI*)(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL*, UINT,
+                                             UINT, const DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**, ID3D11Device**,
+                                             D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
+CreateDeviceFn earlyCreateDevice = nullptr;
+CreateDeviceChainFn earlyCreateDeviceChain = nullptr;
+void* earlyTargets[2] = {};
+std::atomic<int> earlyDevices{0};
+HRESULT WINAPI early_create_device(IDXGIAdapter* a, D3D_DRIVER_TYPE t, HMODULE sw, UINT flags, const D3D_FEATURE_LEVEL* fl,
+                                   UINT n, UINT sdk, ID3D11Device** made, D3D_FEATURE_LEVEL* level,
+                                   ID3D11DeviceContext** context) {
+    const HRESULT hr = earlyCreateDevice(a, t, sw, flags, fl, n, sdk, made, level, context);
+    if (SUCCEEDED(hr) && made && *made && beforeSession.load()) {
+        keep_shaders_of(*made);
+        ++earlyDevices;
+    }
+    return hr;
+}
+HRESULT WINAPI early_create_device_chain(IDXGIAdapter* a, D3D_DRIVER_TYPE t, HMODULE sw, UINT flags,
+                                         const D3D_FEATURE_LEVEL* fl, UINT n, UINT sdk, const DXGI_SWAP_CHAIN_DESC* desc,
+                                         IDXGISwapChain** chain, ID3D11Device** made, D3D_FEATURE_LEVEL* level,
+                                         ID3D11DeviceContext** context) {
+    const HRESULT hr = earlyCreateDeviceChain(a, t, sw, flags, fl, n, sdk, desc, chain, made, level, context);
+    if (SUCCEEDED(hr) && made && *made && beforeSession.load()) {
+        keep_shaders_of(*made);
+        ++earlyDevices;
+    }
+    return hr;
+}
+void early_device_hook() {
+    static bool tried = false;  // (once a process: xrCreateInstance may come twice)
+    if (tried)
+        return;
+    tried = true;
+    HMODULE d3d = LoadLibraryW(L"d3d11.dll");  // (the game loads it in any case: its renderer)
+    void* fns[2] = {d3d ? reinterpret_cast<void*>(GetProcAddress(d3d, "D3D11CreateDevice")) : nullptr,
+                    d3d ? reinterpret_cast<void*>(GetProcAddress(d3d, "D3D11CreateDeviceAndSwapChain")) : nullptr};
+    int status[2] = {-1, -1};
+    if (fns[0]) {
+        status[0] = simqvfr::hook_create(fns[0], reinterpret_cast<void*>(&early_create_device),
+                                         reinterpret_cast<void**>(&earlyCreateDevice));
+        if (status[0] == simqvfr::kHookOk)
+            status[0] = simqvfr::hook_enable(fns[0]);
+        if (status[0] == simqvfr::kHookOk)
+            earlyTargets[0] = fns[0];
+    }
+    if (fns[1]) {
+        status[1] = simqvfr::hook_create(fns[1], reinterpret_cast<void*>(&early_create_device_chain),
+                                         reinterpret_cast<void**>(&earlyCreateDeviceChain));
+        if (status[1] == simqvfr::kHookOk)
+            status[1] = simqvfr::hook_enable(fns[1]);
+        if (status[1] == simqvfr::kHookOk)
+            earlyTargets[1] = fns[1];
+    }
+    beforeSession = earlyTargets[0] || earlyTargets[1];
+    simqvfr::logf("acc mvr late twins: D3D11's device creation %s (D3D11CreateDevice %s, D3D11CreateDeviceAndSwapChain %s): "
+                  "shaders made before the session kept, their twins used while round 4 is on",
+                  beforeSession ? "hooked until the first frame" : "NOT hooked (the session's device only, as before)",
+                  status[0] == simqvfr::kHookOk ? "hooked" : status[0] < 0 ? "not found" : simqvfr::hook_status_name(status[0]),
+                  status[1] == simqvfr::kHookOk ? "hooked" : status[1] < 0 ? "not found" : simqvfr::hook_status_name(status[1]));
+}
+void early_device_unhook() {
+    if (!beforeSession.exchange(false))
+        return;
+    int removed = 0;
+    for (void*& t : earlyTargets)
+        if (t) {
+            removed += simqvfr::hook_disable(t) == simqvfr::kHookOk ? 1 : 0;  // (the detour stays: a thread may be in it)
+            t = nullptr;
+        }
+    size_t kept = 0;
+    {
+        std::lock_guard guard(shaderMutex);
+        kept = earlyShaders.size();
+    }
+    simqvfr::logf("acc mvr late twins: device creation unhooked at the first frame (%d hooks off); %d devices seen, %zu "
+                  "shaders kept before the session's own hook", removed, earlyDevices.load(), kept);
+}
+
+}  // namespace (reopened below)
+void api_focus_early_hook() {
+    if (lateTwinsOn)
+        early_device_hook();
+}
+namespace {
 // ---- The glass's own reflection trace over the eye's image (dxbc::add_eye_trace) ----
 // 2026-11-27: inside the focus box the glass's screen-space reflections found nothing to hit (the trees and stands the
 // pit building's glass reflects are outside the box) and fell back to the probes: "frosted" glass in the focus views,
@@ -8580,6 +8725,8 @@ unsigned leafLogged = 0, leafTwinsMade = 0, leafTwinsRefused = 0;
 ID3D11PixelShader* leaf_twin(ID3D11PixelShader* ps, UINT* cbSlot = nullptr) {
     if (!ps || (leafMipPercent[0] <= 0 && leafMipPercent[1] <= 0 && !simqvfr::kDevBuild))  // (dev builds make them at 0% too: dumped, not bound)
         return nullptr;
+    if (late_twin_gated(ps))
+        return nullptr;  // (acc_mvr_late_twins: as mvr_twin)
     if (const auto it = leafTwins.find(ps); it != leafTwins.end()) {
         if (cbSlot)
             *cbSlot = it->second.slot;
@@ -8724,6 +8871,8 @@ uint64_t posCbFrame = ~0ull;
 ID3D11PixelShader* pos_twin(ID3D11PixelShader* base, const std::vector<uint8_t>* baseCode, UINT* cbSlot) {
     if (!base)
         return nullptr;
+    if (late_twin_gated(base))
+        return nullptr;  // (acc_mvr_late_twins: as mvr_twin)
     if (const auto it = posTwins.find(base); it != posTwins.end()) {
         if (cbSlot)
             *cbSlot = it->second.slot;
@@ -10423,6 +10572,8 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
         dc->DrawInstanced(call.count, call.instances, call.start, call.startInstance);
     ++batch.draws;
     ++rtw.recDraws;
+    if (batch.lean)
+        phase_use(4);
     ++windowBatched;
     ++noteBatched;
     ++totals.batchedDraws;
@@ -10880,6 +11031,33 @@ TwinInfo twin_info(const simqvfr::dxbc::SecondView& sv, int nvStatus) {
 }
 uint64_t mvrRemapFrame = ~0ull;
 unsigned long long mvrDraws = 0, mvrNoTwin = 0, mvrNoCode = 0, mvrRefused = 0, mvrTessellated = 0, mvrGeometry = 0;
+// "acc mvr no twin:" (once a window): each vertex shader whose two-eye prepass/base draws had no twin, with its draws
+UINT drawCountNow = 0;  // the draw being cut: its index or vertex count (on_draw_before)
+struct NoTwinStat {
+    uint64_t draws = 0, prepass = 0, base = 0;
+    UINT minCount = ~0u, maxCount = 0;
+    int layoutElems = -2;  // -2 not read yet, -1 a layout made before our hook (elements unknown), 0 none bound
+};
+std::unordered_map<void*, NoTwinStat> noTwinStats;
+void note_no_twin(ID3D11DeviceContext* context, ID3D11VertexShader* vs) {
+    if (!vs)
+        return;
+    NoTwinStat& st = noTwinStats[vs];
+    if (st.layoutElems == -2) {  // (once a shader a window: the layout read back)
+        ComPtr<ID3D11InputLayout> layout;
+        context->IAGetInputLayout(&layout);
+        st.layoutElems = 0;
+        if (layout) {
+            std::lock_guard guard(shaderMutex);
+            const auto it = layoutsKept.find(layout.Get());
+            st.layoutElems = it != layoutsKept.end() ? static_cast<int>(it->second.elements.size()) : -1;
+        }
+    }
+    ++st.draws;
+    ++(gbRtCount >= 3 ? st.base : st.prepass);
+    st.minCount = std::min(st.minCount, drawCountNow);
+    st.maxCount = std::max(st.maxCount, drawCountNow);
+}
 
 // View 1's viewport by eye (the twin's NV_VIEWPORT_MASK): left focus view viewport 1, right viewport 2. Both carry the
 // pair's transform; the scissors keep each eye's geometry inside its own focus view (one viewport and one scissor over
@@ -10918,6 +11096,8 @@ bool mvr_ready() {
 ID3D11VertexShader* mvr_twin(ID3D11VertexShader* vs) {
     if (mvrShunned.count(vs))
         return nullptr;
+    if (late_twin_gated(vs))
+        return nullptr;  // (acc_mvr_late_twins: made before the session, its twin only while round 4 is on)
     if (const auto it = mvrTwins.find(vs); it != mvrTwins.end())
         return it->second.Get();
     ComPtr<ID3D11VertexShader>& slot = mvrTwins[vs];
@@ -12365,6 +12545,7 @@ struct MvrPlan {
     bool posDone[2] = {false, false};    // the position twin made from [0] the game's shader, [1] the leaf twin
     ID3D11PixelShader* pos[2] = {nullptr, nullptr};
     UINT posSlot[2] = {12, 12};
+    bool late = false;                   // acc_mvr_late_twins: the vertex shader was made before the session
 };
 std::unordered_map<rt::PlanKey, rt::Serialed<MvrPlan>, rt::PlanKeyHash> mvrPlans;
 uint64_t boxesDecidedFrame = ~0ull;  // this frame's boxes decided (acc_rt_mvr_plan: decide_boxes once a frame)
@@ -12378,6 +12559,7 @@ MvrPlan mvr_plan_old(ID3D11VertexShader* vs, ID3D11PixelShader* ps, ID3D11InputL
         p.variantCb = mvrVariantCb[v->second].Get();
     if (!p.twin)
         return p;  // (no MVR draw: its pixel shader's twins are never asked for, as before)
+    p.late = is_early_shader(vs);
     p.leaf = leaf_twin(ps, &p.leafSlot);
     if (p.leaf)
         if (const auto lt = leafTwins.find(ps); lt != leafTwins.end() && !lt->second.code.empty())
@@ -12397,6 +12579,7 @@ MvrPlan* mvr_plan(ID3D11VertexShader* vs, ID3D11PixelShader* ps, ID3D11InputLayo
     const uint64_t t0 = rt::ticks();
     rt::Serialed<MvrPlan>& e = mvrPlans[rt::PlanKey{vs, ps, layout}];
     const bool hit = e.fresh(mvrPlanSerial);
+    phase_use(1);
     if (!hit) {
         e.value = mvr_plan_old(vs, ps, layout);
         e.serial = mvrPlanSerial;
@@ -12504,8 +12687,10 @@ bool mvr_draw_r4(ID3D11DeviceContext* context, UINT instances, const D3D11_VIEWP
     }
     laps.lap(rtw.cutMvrLookups);
     if (!twin || !room_fits()) {
-        if (!twin && !stages)
+        if (!twin && !stages) {
             ++mvrNoTwin;
+            note_no_twin(context, vs.Get());
+        }
         laps.lap(rtw.cutMvrLookups);
         return false;
     }
@@ -12631,6 +12816,7 @@ bool mvr_draw_r4(ID3D11DeviceContext* context, UINT instances, const D3D11_VIEWP
         ++rtw.stickySetsSkipped;
     laps.lap(rtw.cutMvrSets);
     if (stickyOn) {
+        phase_use(2);
         if (s.active)
             ++rtw.stickyKept;
         // (kept across draws from here: restore_cut_bound leaves these for the next MVR draw)
@@ -12664,6 +12850,10 @@ bool mvr_draw_r4(ID3D11DeviceContext* context, UINT instances, const D3D11_VIEWP
             rtCheckSticky.note(same, what);
         }
     }
+    if (plan && plan->late) {  // acc_mvr_late_twins: a shader made before the session drawn with its focus views
+        ++rtw.lateTwinDraws;
+        phase_use(5);
+    }
     f.mvr = true;
     f.mvrSticky = stickyOn;
     f.mvrVs = vs;
@@ -12686,6 +12876,7 @@ ID3D11Buffer* pair_slot_old(ID3D11Buffer* b, int st) {
 ID3D11Buffer* pair_slot_info(ID3D11Buffer* b, int st) {
     const uint64_t t0 = rt::ticks();
     ++rtw.infoSlotLooks;
+    phase_use(0);
     const auto it = shadows.find(b);
     Shadow* sh = it == shadows.end() ? nullptr : &it->second;
     ID3D11Buffer* o = nullptr;
@@ -13088,8 +13279,10 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
             }
             return true;
         }
-        if (!twin && !stages)
+        if (!twin && !stages) {
             ++mvrNoTwin;
+            note_no_twin(context, vs.Get());
+        }
         laps.lap(rtw.cutMvrLookups);
     }
     sticky_flush(kStickyNotMvr);  // (acc_rt_mvr_sticky: the last MVR draw's state put back before this one's)
@@ -13206,7 +13399,7 @@ void on_execute(ID3D11DeviceContext*, ID3D11CommandList*) {
 bool unobserved_draw(hooks::Entry e) {
     return e == hooks::kDrawIndexedInstancedIndirect || e == hooks::kDrawInstancedIndirect || e == hooks::kDrawAuto;
 }
-void on_draw_before(ID3D11DeviceContext* context, hooks::Entry entry, UINT, UINT instances) {
+void on_draw_before(ID3D11DeviceContext* context, hooks::Entry entry, UINT count, UINT instances) {
     if (unobserved_draw(entry)) {
         if (mvrSticky.active) {
             std::lock_guard guard(mutex);
@@ -13226,6 +13419,7 @@ void on_draw_before(ID3D11DeviceContext* context, hooks::Entry entry, UINT, UINT
     const uint64_t h1 = rt::ticks();
     rtw.hookLock += h1 - h0;
     ++rtw.hookDraws;
+    drawCountNow = count;
     ++gameDrawsNow;
     if (instances >= 2)
         ++gamePairDrawsNow;
@@ -16148,6 +16342,8 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     rtUploadReuseOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_upload_reuse", 1, ini) != 0;
     rtRecordLeanOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_record_lean", 1, ini) != 0;
     rtCheck = GetPrivateProfileIntW(L"experiment", L"acc_rt_check", 0, ini) != 0;
+    lateTwinsOn = GetPrivateProfileIntW(L"experiment", L"acc_mvr_late_twins", 1, ini) != 0 &&
+                  GetPrivateProfileIntW(L"experiment", L"acc_d3d11_debug", 0, ini) == 0;  // (that one hooks it itself)
     rtAbMode = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_ab", 0, ini)), 0, 2);
     rtAb = rtAbMode != 0;
     rtAbClock.phases = rtAbMode == 1 ? 3 : 2;
@@ -16330,6 +16526,8 @@ static void rt_ab_switch(int phase) {
     const int phases = rtAbClock.phases;
     if (p.frames && rtAbClock.phase >= 0) {
         const int ended = (phase + phases - 1) % phases;
+        if (rtAbMode == 1 && ended >= 0 && ended < 3)
+            rtPhasesDone |= 1u << ended;
         const double n = static_cast<double>(p.frames);
         simqvfr::logf("acc rt ab: %s from frame %llu; the %s phase before it: %llu frames (the first 30 after "
                       "its switch, gates and censuses left out): frame time %.2f ms, render-thread CPU in our hooks %.3f ms "
@@ -16408,8 +16606,10 @@ static void rt_frame_end() {
         const int phase = rtAbClock.at(nowMs, switched);
         if (switched) {
             sticky_flush(kStickyFrameEnd);  // (a phase may turn acc_rt_mvr_sticky off)
+            mvr_plan_stale();               // (acc_mvr_late_twins: the early shaders' twins follow the phase)
             rt_ab_switch(phase);
         }
+        rtPhaseNow = rtAbMode == 1 ? phase : -1;
         if (rtAbMode == 1) {  // round 4's phases; rounds 1-3 on throughout
             rtCutsNow = true;
             rt4Now = rt::round4_phase(phase);
@@ -16417,6 +16617,123 @@ static void rt_frame_end() {
             rtCutsNow = phase == 0;
             rt4Now = rt::Round4Phase{};
         }
+    }
+    {  // acc rt test INVALID: told in the headset every 10 s (over the A/B's own labels)
+        static double lastInvalidMs = -1e9;
+        if (!rtTestProblems.empty() && nowMs - lastInvalidMs > 10000) {
+            lastInvalidMs = nowMs;
+            simqvfr::games::test_label_set("CPU test INVALID", rtTestProblems.c_str());
+        }
+    }
+}
+
+// Why a vertex shader has no MVR twin (the "acc mvr no twin:" line)
+const char* no_twin_why(void* vs) {
+    if (mvrShunned.count(static_cast<ID3D11VertexShader*>(vs)))
+        return "shunned (its view 1 found unzoomed by the raster probe)";
+    bool code = false, early = false;
+    {
+        std::lock_guard guard(shaderMutex);
+        code = shaderCode.count(vs) != 0;
+        early = earlyShaders.count(vs) != 0;
+    }
+    if (!code)
+        return lateTwinsOn ? "no code: made before D3D11's device creation was hooked (or by a device not hooked)"
+                           : "no code: made before the session's shader hook (acc_mvr_late_twins off)";
+    if (early && !(lateTwinsOn && rtCutsNow && rt4Now.fixes))
+        return "made before the session, its code kept: its twin off in this phase (round 4 off)";
+    const auto it = mvrTwins.find(static_cast<ID3D11VertexShader*>(vs));
+    if (it == mvrTwins.end())
+        return early ? "made before the session, its code kept: no twin asked for yet" : "no twin asked for yet";
+    if (!it->second)
+        return "its twin refused (NVAPI or D3D11 refused the converted shader)";
+    return "its twin made: left out for the frame's boxes or SMVR's layout";
+}
+// "acc mvr no twin:" once a window: the vertex shaders whose two-eye prepass/base draws went without a twin
+static void rt_no_twin_log(double n) {
+    if (noTwinStats.empty()) {
+        simqvfr::log_line("acc mvr no twin: none this window");
+        return;
+    }
+    std::vector<std::pair<void*, NoTwinStat>> rows(noTwinStats.begin(), noTwinStats.end());
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.draws > b.second.draws; });
+    uint64_t all = 0;
+    for (const auto& r : rows)
+        all += r.second.draws;
+    std::string line;
+    for (size_t k = 0; k < rows.size() && k < 24; ++k) {
+        const NoTwinStat& st = rows[k].second;
+        char layout[48];
+        if (st.layoutElems >= 0)
+            std::snprintf(layout, sizeof(layout), "layout %d elements", st.layoutElems);
+        else
+            std::snprintf(layout, sizeof(layout), "layout unknown (made before our hook)");
+        char part[400];
+        std::snprintf(part, sizeof(part), "%svs %p: %.1f draws a frame (%s), counts %u-%u, %s, %s", k ? "; " : "", rows[k].first,
+                      static_cast<double>(st.draws) / n,
+                      st.base && st.prepass ? "prepass and base" : st.base ? "base pass" : "prepass", st.minCount,
+                      st.maxCount, layout, no_twin_why(rows[k].first));
+        line += part;
+    }
+    simqvfr::logf("acc mvr no twin: %zu vertex shaders, %.1f draws a frame (their room redraws); %llu shaders kept before the "
+                  "session (acc_mvr_late_twins %s), %.1f MVR draws a frame of theirs: %s",
+                  rows.size(), static_cast<double>(all) / n, static_cast<unsigned long long>(earlyKept),
+                  lateTwinsOn ? "on" : "off", static_cast<double>(rtw.lateTwinDraws) / n, line.c_str());
+    noTwinStats.clear();
+}
+// "acc rt test:" the run's self-check: at the first window on track (the static checks), then once the A/B has run all
+// three phases (the whole check); INVALID also shown in the headset, every 10 s (rt_frame_end)
+uint64_t rtChecksMade() {
+    return rtCheckInfo.checked + rtCheckPlan.checked + rtCheckSticky.checked + rtCheckUpload.checked + rtCheckRecord.checked;
+}
+rt::Round4TestFacts rt_test_facts(bool full) {
+    rt::Round4TestFacts f;
+    f.abMode = rtAbMode;
+    f.phasesDone = rtPhasesDone;
+    std::memcpy(f.uses, rtPhaseUses, sizeof(f.uses));
+    const bool keys[6] = {rtBufInfoOn, rtMvrPlanOn, rtMvrStickyOn, rtUploadReuseOn, rtRecordLeanOn, lateTwinsOn};
+    std::memcpy(f.keys, keys, sizeof(keys));
+    f.earlyShaders = earlyKept;
+    f.multiView = rtMultiViewSeen;
+    f.dlss = simqvfr::ngx::built_in();
+    f.checkOn = rtCheck;
+    f.checked = rtChecksMade();
+    f.full = full;
+    return f;
+}
+void rt_test_log(const rt::Round4TestFacts& f, const char* when) {
+    rtTestProblems = rt::round4_test_problems(f);
+    std::string uses;
+    for (int ph = 0; ph < 3; ++ph) {
+        char part[160];
+        std::snprintf(part, sizeof(part), "%s%s %llu/%llu/%llu/%llu/%llu/%llu", ph ? ", " : "", rt::round4_phase_name(ph),
+                      static_cast<unsigned long long>(f.uses[ph][0]), static_cast<unsigned long long>(f.uses[ph][1]),
+                      static_cast<unsigned long long>(f.uses[ph][2]), static_cast<unsigned long long>(f.uses[ph][3]),
+                      static_cast<unsigned long long>(f.uses[ph][4]), static_cast<unsigned long long>(f.uses[ph][5]));
+        uses += part;
+    }
+    if (rtTestProblems.empty())
+        simqvfr::logf("acc rt test: valid (%s; uses by phase, buffer_info/mvr_plan/mvr_sticky/upload_reuse/record_lean/late "
+                      "twins: %s; checks made %llu; MVR or SMVR %s; DLSS built in %s)",
+                      when, uses.c_str(), static_cast<unsigned long long>(f.checked), f.multiView ? "yes" : "not yet",
+                      f.dlss ? "yes" : "no");
+    else
+        simqvfr::logf("acc rt test: INVALID (%s) (%s; uses by phase: %s)", rtTestProblems.c_str(), when, uses.c_str());
+}
+static void rt_test_check(double n) {
+    if (mvrDraws || smvrDraws)
+        rtMultiViewSeen = true;
+    if (!rtAb && !rtCheck)
+        return;  // (not a test run)
+    const bool onTrack = static_cast<double>(rtw.cutBoundDraws) / n > 100;
+    if (!rtTestStaticDone && onTrack) {
+        rtTestStaticDone = true;
+        rt_test_log(rt_test_facts(false), "the first window on track: the static checks; the whole check after the A/B's "
+                                          "first round of three phases");
+    }
+    if (!rtTestFullDone && rtPhasesDone == 7) {
+        rtTestFullDone = true;
+        rt_test_log(rt_test_facts(true), "after the A/B's first round of three phases");
     }
 }
 
@@ -16525,6 +16842,8 @@ static void rt_round4_log(double n) {
                       ms(w.hookGpu), ms(restBefore), ms(restAfter), ms(w.hookDispatch), ms(w.hookBind), per(w.hookBinds),
                       ms(w.hookVp), per(w.hookVps), tickNs, qpcNs, clocks, clocks * qpcNs / 1e6);
     }
+    rt_no_twin_log(n);
+    rt_test_check(n);
     {
         const uint64_t d = w.recDraws;
         simqvfr::logf("acc rt two-eye recording: %.1f draws a frame, us a draw: state reads %.2f (shaders, targets, input "
@@ -16618,6 +16937,7 @@ void api_focus_frame_end() {
     hooks::rescan();
     std::lock_guard guard(mutex);
     sticky_flush(kStickyFrameEnd);  // (acc_rt_mvr_sticky: never left past the game's frame)
+    early_device_unhook();          // (acc_mvr_late_twins: the game's device is the session's by now)
     {
         hooks::Bypass through;
         end_game_piece(context1.Get());  // (a clear's piece ends before the layer's own work at the frame's end)
@@ -17296,6 +17616,60 @@ bool api_focus_test_picture(ID3D11Device* dev, ID3D11DeviceContext* c, ID3D11Tex
         black[v] = sample.black[v];
     }
     return true;
+}
+
+// Tests (acc_rt_round4_log_test): round 4's logging path run dry, without a device or a game: the A/B's three phases
+// switched as rt_frame_end switches them (rt_ab_switch), each fix's uses counted in its phases, a shader without a twin
+// noted, then the 900-frame lines (rt_round4_log) and the self-check (rt_test_check). The log file holds the lines.
+void api_focus_test_round4_dry_run() {
+    std::lock_guard guard(mutex);
+    rtAbMode = 1;
+    rtAb = true;
+    rtCheck = true;
+    rtBufInfoOn = rtMvrPlanOn = rtMvrStickyOn = rtUploadReuseOn = rtRecordLeanOn = true;
+    lateTwinsOn = true;
+    rtAbClock = rt::AbClock{};
+    rtAbClock.phases = 3;
+    rtPhasesDone = 0;
+    std::memset(rtPhaseUses, 0, sizeof(rtPhaseUses));
+    rtTestStaticDone = rtTestFullDone = false;
+    rtAbTotals[0] = rtAbTotals[1] = rtAbTotals[2] = RtAbTotals{};
+    double t = 1000;
+    for (int step = 0; step < 4; ++step) {  // phases 0, 1, 2, then 0 again: every phase ended once
+        bool switched = false;
+        const int phase = rtAbClock.at(t, switched);
+        if (switched) {
+            if (step > 0) {  // (the phase just ended: its numbers, made up: OFF 13 ms, per draw 12, ON 11)
+                const int ended = (phase + 2) % 3;
+                rtPhase.frames = 900;
+                rtPhase.wallMs = 900 * 30.0;
+                rtPhase.observerMs = 900 * (8.0 - ended);
+                rtPhase.cutMs = 900 * 5.0;
+            }
+            rt_ab_switch(phase);
+        }
+        rtPhaseNow = phase;
+        rt4Now = rt::round4_phase(phase);
+        if (step < 3)  // each fix used where its phase runs it (as the hooks count them)
+            for (int k = 0; k < 6; ++k)
+                if (rt4Now.fixes && (k != 2 || rt4Now.sticky))
+                    phase_use(k);
+        t += rt::AbClock::kPhaseMs;
+    }
+    rtCheckInfo.note(true, "dry run");
+    rtMultiViewSeen = true;
+    rtw.cutBoundDraws = 900 * 1200;  // (on track)
+    rtw.infoSlotLooks = rtw.planHits = rtw.stickyKept = rtw.reuses = rtw.recDraws = 900;
+    rtw.layoutFails = 90;
+    rtw.layoutFailBy[1][2] = 90;
+    NoTwinStat& st = noTwinStats[reinterpret_cast<void*>(static_cast<uintptr_t>(0x1000))];
+    st.draws = 900 * 108;
+    st.prepass = st.draws;
+    st.minCount = 36;
+    st.maxCount = 2376;
+    st.layoutElems = -1;
+    rt_round4_log(900);
+    rtw = RtWindow{};
 }
 
 // The settings resilience trace's side here (api_focus_trace.h): it reads this file's state.

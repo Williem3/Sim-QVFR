@@ -121,6 +121,7 @@ public:
         if (apiPath_) {
             apiFocusConfig_ = focus;
             apiFocusConfig_.composed = true;
+            api_focus_early_hook();  // (acc_mvr_late_twins: before ACC makes its device and first shaders)
             const int dlaaMode = static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_periphery_dlaa", 1, ini));
             peripheryDlaa_ = dlaaMode != 0;
             periphery_dlaa_mode(dlaaMode);

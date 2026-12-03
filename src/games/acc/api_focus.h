@@ -194,6 +194,11 @@ struct ApiFocusConfig {
                               // 4 the batching (the two-eye draws interleaved as before), all  // step 8: GPU timestamps around our work in one frame of this many (acc_api_gpu_timing, 0: off)
 };
 ApiFocusConfig api_focus_config(const wchar_t* ini);
+// [experiment] acc_mvr_late_twins (after api_focus_config): D3D11's device creation hooked until the first frame, so
+// the shaders ACC makes before its session are kept (their MVR twins used while round 4 is on).
+void api_focus_early_hook();
+// Tests: round 4's logging path run dry (no device, no game): the A/B's phases, the 900-frame lines, the self-check.
+void api_focus_test_round4_dry_run();
 
 // xrCreateSession: the game's device; the immediate context's hooks installed. False: nothing installed.
 bool api_focus_start(ID3D11Device* device, const ApiFocusConfig& config);

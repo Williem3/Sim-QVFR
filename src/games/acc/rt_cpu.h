@@ -274,6 +274,62 @@ private:
     size_t count_ = 0;
 };
 
+// The test run's self-check ("acc rt test:"): what one run needs to answer every question, so it can't be silently
+// invalid. `uses[phase][fix]`: each fix's uses in each of the A/B's phases (fix: 0 buffer_info, 1 mvr_plan, 2 mvr_sticky,
+// 3 upload_reuse, 4 record_lean, 5 late twins' MVR draws). Empty answer: valid.
+struct Round4TestFacts {
+    int abMode = 0;               // acc_rt_ab (1: round 4's three phases)
+    unsigned phasesDone = 0;      // phases that ran to their end (bits 0-2)
+    uint64_t uses[3][6] = {};
+    bool keys[6] = {};            // each fix's key (late twins: acc_mvr_late_twins)
+    uint64_t earlyShaders = 0;    // shaders kept before the session (late twins: nothing to use without them)
+    bool multiView = false;       // MVR or SMVR drew focus views
+    bool dlss = false;            // the build has NVIDIA's NGX (not its stubs)
+    bool checkOn = false;         // acc_rt_check
+    uint64_t checked = 0;         // its checks made
+    bool full = false;            // the whole round of phases seen (else: only the static checks)
+};
+inline std::string round4_test_problems(const Round4TestFacts& f) {
+    static const char* const kFix[6] = {"acc_rt_buffer_info", "acc_rt_mvr_plan", "acc_rt_mvr_sticky", "acc_rt_upload_reuse",
+                                        "acc_rt_record_lean", "acc_mvr_late_twins"};
+    std::string out;
+    const auto add = [&out](const std::string& s) { out += (out.empty() ? "" : "; ") + s; };
+    if (f.abMode != 1)
+        add("acc_rt_ab is not 1 (round 4's three phases)");
+    if (!f.dlss)
+        add("DLSS not built in (NGX stubs)");
+    if (!f.checkOn)
+        add("acc_rt_check is off");
+    for (int k = 0; k < 6; ++k)
+        if (!f.keys[k])
+            add(std::string(kFix[k]) + "=0");
+    if (!f.full)
+        return out;
+    if (!f.multiView)
+        add("no MVR or SMVR draws");
+    if (f.phasesDone != 7)
+        add("the A/B's phases didn't all run");
+    if (f.checkOn && !f.checked)
+        add("acc_rt_check made no checks");
+    for (int k = 0; k < 6; ++k) {
+        if (k == 5 && !f.earlyShaders)
+            continue;  // (no shader made before the session: nothing for late twins to do, not a fault)
+        // phase 0: round 4 off; 1: all but sticky; 2: all
+        if (f.uses[0][k])
+            add(std::string(kFix[k]) + " ran in \"Round 4 OFF\"");
+        if (k == 5)
+            continue;  // (late twins: used only where an early shader draws with MVR: reported, not required)
+        const bool want1 = k != 2;
+        if (want1 && !f.uses[1][k])
+            add(std::string(kFix[k]) + " didn't run in \"Round 4 ON, MVR per draw\"");
+        if (!want1 && f.uses[1][k])
+            add(std::string(kFix[k]) + " ran in \"Round 4 ON, MVR per draw\"");
+        if (!f.uses[2][k])
+            add(std::string(kFix[k]) + " didn't run in \"Round 4 ON\"");
+    }
+    return out;
+}
+
 // The first `kKeep` differences a check found, as text for the log
 struct DiffNotes {
     static constexpr unsigned kKeep = 5;

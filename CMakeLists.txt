@@ -1323,6 +1323,13 @@ sim_qvfr_test(acc_rt_round4_test tests/acc_rt_round4_test.cpp)
 target_include_directories(acc_rt_round4_test PRIVATE src)
 target_compile_options(acc_rt_round4_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(acc_rt_round4_test PRIVATE d3d11)
+# Offline dry run of round 4's logging (tests/acc_rt_round4_log_test.cpp): the A/B's three phases, every 900-frame
+# line, "acc mvr no twin:" and the self-check "acc rt test:", read back from the log.
+sim_qvfr_test(acc_rt_round4_log_test tests/acc_rt_round4_log_test.cpp)
+target_include_directories(acc_rt_round4_log_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(acc_rt_round4_log_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_rt_round4_log_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(acc_rt_round4_log_test PRIVATE sim_qvfr_core)
 # Offline check of ACC's prefiltered full scan (tests/acc_scan_prefilter_test.cpp): the scan with and without
 # [experiment] acc_rt_scan_prefilter on random buffers from real value maps, bit for bit.
 sim_qvfr_test(acc_scan_prefilter_test tests/acc_scan_prefilter_test.cpp)
