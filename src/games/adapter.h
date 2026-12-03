@@ -133,6 +133,10 @@ public:
         (void)outlineColor;
         (void)offsetDegrees;
     }
+    // An adapter_qvfr game that composes its own views: the focus view's sharpening ([quad] sharpen_percent / 100, CAS's
+    // sharpness 0..1; 0 off), at the start and live, beside qvfr_set_focus_look. A call of its own, so the mod line's
+    // qvfr_set_focus_look keeps its form.
+    virtual void qvfr_set_sharpness(double sharpness) { (void)sharpness; }
     // xrEnumerateViewConfigurationViews (stereo): the size each eye's view was offered to the game, after the layer's
     // own change to it (LMU: its eye targets' size, on any game build).
     virtual void views_offered(uint32_t width, uint32_t height) {

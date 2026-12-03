@@ -429,6 +429,7 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
         game->qvfr_set_focus_look(experiment.feather.load(), experiment.cornerRadius.load(), experiment.border.load(),
                                   experiment.borderColor,
                                   experiment.gaze.load() ? experiment.gazeOffsetY.load() : experiment.fixedOffsetY.load());
+        game->qvfr_set_sharpness(experiment.sharpen.load() / 100.0);  // [quad] sharpen_percent
     }
     if (experiment.views4) {
         games::QvfrStart start;
@@ -441,6 +442,7 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
         start.focusCullScale = 1.0 + experiment.feather + experiment.views4FocusCullMargin;
         start.focusCullGaze = experiment.gaze && experiment.composing();  // gaze turns only when composing
         start.ini = live.ini.c_str();
+        if (game_features().gpuRegulator) { const Views4Sizes sizes = views4_sizes(live.ini.c_str(), experiment.focusFraction.load(), experiment.focusFractionY.load()); game->qvfr_set_regulator(read_regulator(live.ini.c_str()), sizes.density); }
         // [experiment] qvfr_off_test=1 (development builds; games/qvfr_off.h): refused as on a build the game's start
         // doesn't know, so its notice can be checked without a game update.
         const bool forcedOff = games::qvfr_off_test_start() && !games::qvfr_off_reported();

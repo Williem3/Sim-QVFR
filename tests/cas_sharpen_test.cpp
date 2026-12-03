@@ -1,4 +1,4 @@
-// Offline check of the compositor's sharpening (compose_shader.h's cas_sample, AMD's CAS) on a WARP device: flat
+// Offline check of the compositor's sharpening (cas_hlsl.h's cas_sample, AMD's CAS) on a WARP device: flat
 // views stay exactly as they are, the taps never reach a neighbouring view in the image, the focus view drawn texel for
 // texel (the focus layer) is CAS's sharpening filter at CAS's own sharpness to within a step of 255 of a CPU reference,
 // the periphery is never sharpened, and the focus view's sharpening fades out across the feather.
@@ -86,13 +86,13 @@ void eyes_for(EyeComposition (&eyes)[2], float sharpness) {
     }
 }
 
-// CAS's lobe for its own sharpness 0..1 (ffx_cas.h: -1/lerp(8, 5, sharpness)); 0 off (compose_shader.h's cas_peak).
+// CAS's lobe for its own sharpness 0..1 (ffx_cas.h: -1/lerp(8, 5, sharpness)); 0 off (cas_hlsl.h's cas_peak).
 float cas_peak(float sharpness) {
     return sharpness > 0 ? -1.0f / (8.0f - 3.0f * std::min(sharpness, 1.0f)) : 0.0f;
 }
 
 // CAS's sharpening at texel (x, y) of `v` (one to one: its cross of neighbours, clamped to the region x0..x1, y0..y1),
-// as compose_shader.h's cas_sample gives it on a texel centre; `sharpness` 0..1. One channel, 0..255.
+// as cas_hlsl.h's cas_sample gives it on a texel centre; `sharpness` 0..1. One channel, 0..255.
 int cas_reference(const std::vector<uint32_t>& v, int x, int y, int x0, int y0, int x1, int y1, int c, float sharpness) {
     const auto at = [&](int px, int py) {
         px = std::clamp(px, x0, x1);

@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "cas_hlsl.h"
 #include "compositor.h"
 
 namespace simqvfr {
@@ -117,8 +118,8 @@ inline float half_to_float(uint16_t h) {
     return f;
 }
 
-// The source in pieces: MSVC takes a string literal of at most 16 KB, adjacent ones joined.
-inline constexpr char kComposeShader[] = R"(
+// The source in pieces (hlsl_join): MSVC takes a string literal of at most 16 KB, adjacent ones joined.
+inline constexpr auto kComposeShaderText = hlsl_join(R"(
 cbuffer Eye : register(b0) {
     float4 outerTan;  // left, right, up, down
     float4 focusTan;
@@ -181,66 +182,12 @@ float3 color_grade(float3 c) {
     const float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
     return max(lerp(luma.xxx, c, saturation), 0);
 }
-)"
-    R"(// Sharpening: AMD FidelityFX CAS (Contrast Adaptive Sharpening, ffx_cas.h 1.20190610; Copyright (c) 2017-2019 Advanced
-// Micro Devices, Inc., MIT: third_party/fidelityfx-cas/LICENSE.txt) in its scaling form, as the focus view's resampling
-// filter in place of bilinear, so it costs no pass of its own. Each of the four texels around the point is sharpened
-// against its cross of neighbours by the room its contrast leaves (little at an edge already near full contrast, so no
-// halos), then the four are blended as bilinear blends them, thin edges favoured (by green, as CAS). Each channel is
-// weighted on its own (CAS_SLOW's form; CAS's default reuses green's weights). One to one (the focus layer) it is CAS's
-// plain sharpening filter. CAS wants linear values in 0..1: the views' sRGB formats read linear. The taps stay inside
-// `src`, as inside() keeps bilinear's.
-// Only the focus view is sharpened: the periphery is upscaled past CAS's scaling limit (4x area) and seen by peripheral
-// vision, where sharpening adds shimmer more than detail; it is one bilinear tap. The focus view's sharpening fades out
-// across the feather with the blend (`fade`, its weight), so its edge blends in sharpness as in colour.
-// rot2.w (`sharpness`) is CAS's own sharpness, as other CAS sharpeners take it: above 0, its lobe from -1/8 to -1/5
-// (ffx_cas.h's -1/lerp(8, 5, sharpness)); 0 off.
-float cas_peak(float sharpness, float fade) {
-    return sharpness > 0 ? -fade / lerp(8.0, 5.0, saturate(sharpness)) : 0;
-}
-float4 cas_load(Texture2D t, int2 p, int4 box) {
-    return saturate(t.Load(int3(clamp(p, box.xy, box.zw), 0)));
-}
-// CAS's scaling filter at `uv`, its lobe `peak` (cas_peak).
-float4 cas_sample(Texture2D t, float2 uv, float4 src, float2 size, float peak) {
-    const int4 box = int4(int2(floor(src.xy * size + 0.5)), int2(floor((src.xy + src.zw) * size + 0.5)) - 1);
-    float2 pp = uv * size - 0.5;
-    const float2 fp = floor(pp);
-    pp -= fp;
-    const int2 sp = int2(fp);
-    //    b c
-    //  e f g h
-    //  i j k l
-    //    n o
-    const float3 b = cas_load(t, sp + int2(0, -1), box).rgb, c = cas_load(t, sp + int2(1, -1), box).rgb;
-    const float3 e = cas_load(t, sp + int2(-1, 0), box).rgb, h = cas_load(t, sp + int2(2, 0), box).rgb;
-    const float3 i = cas_load(t, sp + int2(-1, 1), box).rgb, l = cas_load(t, sp + int2(2, 1), box).rgb;
-    const float3 n = cas_load(t, sp + int2(0, 2), box).rgb, o = cas_load(t, sp + int2(1, 2), box).rgb;
-    const float4 f4 = cas_load(t, sp, box), g4 = cas_load(t, sp + int2(1, 0), box);
-    const float4 j4 = cas_load(t, sp + int2(0, 1), box), k4 = cas_load(t, sp + int2(1, 1), box);
-    const float3 f = f4.rgb, g = g4.rgb, j = j4.rgb, k = k4.rgb;
-    // Each of f, g, j, k: the least and most of its cross.
-    const float3 mnf = min(min(min(b, e), min(f, g)), j), mxf = max(max(max(b, e), max(f, g)), j);
-    const float3 mng = min(min(min(c, f), min(g, h)), k), mxg = max(max(max(c, f), max(g, h)), k);
-    const float3 mnj = min(min(min(f, i), min(j, k)), n), mxj = max(max(max(f, i), max(j, k)), n);
-    const float3 mnk = min(min(min(g, j), min(k, l)), o), mxk = max(max(max(g, j), max(k, l)), o);
-    // The room to the signal's limits over the largest, shaped: each texel's neighbours' (negative) weight.
-    const float3 wf = peak * sqrt(saturate(min(mnf, 1 - mxf) / max(mxf, 1e-5)));
-    const float3 wg = peak * sqrt(saturate(min(mng, 1 - mxg) / max(mxg, 1e-5)));
-    const float3 wj = peak * sqrt(saturate(min(mnj, 1 - mxj) / max(mxj, 1e-5)));
-    const float3 wk = peak * sqrt(saturate(min(mnk, 1 - mxk) / max(mxk, 1e-5)));
-    // The bilinear weights, each over its texel's contrast (green): thin lines keep their edges through the blend.
-    const float thin = 1.0 / 32;
-    const float s = (1 - pp.x) * (1 - pp.y) / (thin + mxf.g - mnf.g), q = pp.x * (1 - pp.y) / (thin + mxg.g - mng.g);
-    const float u = (1 - pp.x) * pp.y / (thin + mxj.g - mnj.g), w = pp.x * pp.y / (thin + mxk.g - mnk.g);
-    // Every tap's weight: its own texel's (f s, g q, j u, k w) plus its share as a neighbour of the others'.
-    const float3 qbe = wf * s, qch = wg * q, qin = wj * u, qlo = wk * w;
-    const float3 qf = wg * q + wj * u + s, qg = wf * s + wk * w + q, qj = wf * s + wk * w + u, qk = wg * q + wj * u + w;
-    const float3 sum = (b + e) * qbe + (c + h) * qch + (i + n) * qin + (l + o) * qlo + f * qf + g * qg + j * qj + k * qk;
-    const float3 weight = 2 * (qbe + qch + qin + qlo) + qf + qg + qj + qk;
-    const float alpha = lerp(lerp(f4.a, g4.a, pp.x), lerp(j4.a, k4.a, pp.x), pp.y);
-    return float4(saturate(sum / weight), alpha);
-}
+)",
+    kCasHlsl,  // sharpening: cas_peak, cas_sample (cas_hlsl.h; AMD FidelityFX CAS)
+    R"(// Only the focus view is sharpened: the periphery is upscaled past CAS's scaling limit (4x area) and seen by
+// peripheral vision, where sharpening adds shimmer more than detail; it is one bilinear tap. The focus view's sharpening
+// fades out across the feather with the blend (`fade`, its weight), so its edge blends in sharpness as in colour. rot2.w
+// (`sharpness`) is CAS's own sharpness (cas_peak); 0 off.
 // A view's colour at `uv` (inside its region `src` of a texture `size` texels): one bilinear tap (the periphery).
 float4 bilinear(Texture2D t, float2 uv, float4 src, float2 size) {
     return t.SampleLevel(linearClamp, inside(uv, src, size), 0);
@@ -586,6 +533,7 @@ float4 LightPS(V v) : SV_Target {
         }
     return float4(sum / weights, 1);
 }
-)";
+)");
+inline constexpr const auto& kComposeShader = kComposeShaderText.text;
 
 }  // namespace simqvfr

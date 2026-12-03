@@ -15,6 +15,7 @@
 #include <mutex>
 
 #include "../../log.h"
+#include "../../quad/cas_hlsl.h"
 #include "render_backend.h"
 
 namespace simqvfr::games::rf2 {
@@ -32,12 +33,20 @@ public:
         next.outline = outline ? 0.008f : 0.0f;
         std::memcpy(next.color, color, sizeof(next.color));
         std::lock_guard<std::mutex> lock(lookMutex_);
+        next.sharpness = look_.sharpness;  // set_sharpness's
         if (lookSet_ && std::memcmp(&next, &look_, sizeof(Look)) == 0)
             return;
         simqvfr::logf("rf2 look: feather %.0f%%, corner radius %.0f%%, outline %s", next.feather * 100, next.corner * 100,
                       outline ? "on" : "off");
         lookSet_ = true;
         look_ = next;
+    }
+    // The focus view's sharpening (the ini's sharpen_percent / 100: CAS's sharpness, 0..1; 0 off), live from the layer's
+    // thread like set_look.
+    void set_sharpness(double sharpness) {
+        const float s = static_cast<float>(std::clamp(sharpness, 0.0, 1.0));
+        std::lock_guard<std::mutex> lock(lookMutex_);
+        look_.sharpness = s;
     }
 
     // `resolved` (subresource `sub`): the eye's resolved scene, the layout's size, single-sampled; `format`: the resolve's
@@ -93,7 +102,7 @@ public:
                                      static_cast<float>(layout.focus_x()) / w, 0.0f, static_cast<float>(layout.focusW) / w,
                                      static_cast<float>(layout.focusH) / h,
                                      static_cast<float>(layout.outerW) / w, static_cast<float>(layout.outerH) / h, 0.0f, 0.0f,
-                                     look.feather, look.outline, look.corner, 0.0f,
+                                     look.feather, look.outline, look.corner, look.sharpness,
                                      look.color[0], look.color[1], look.color[2], look.color[3],
                                      1.0f / w, 1.0f / h, w, h};
         c->UpdateSubresource(focusBoxCb_.Get(), 0, nullptr, constants, 0, 0);
@@ -198,7 +207,8 @@ private:
             temp_.Reset();
         }
         if (!vs_ || !ps_) {
-            static constexpr char shader[] = R"HLSL(
+            // The shader in pieces (quad/cas_hlsl.h hlsl_join): the core's CAS between them, in its HDR form.
+            static constexpr auto shaderText = hlsl_join(R"HLSL(
 Texture2D<float4> Atlas : register(t0);
 SamplerState LinearClamp : register(s0);
 cbuffer FocusBox : register(b13) { float4 FocusLoHi; float4 FocusTile; float4 OuterTile; float4 Look; float4 LookColor; float4 Target; };
@@ -214,6 +224,9 @@ float inside_box(float2 f, float2 size) {
  float d=length(max(q,0))+min(max(q.x,q.y),0)-r;
  return -d/min(size.x,size.y);
 }
+)HLSL",
+                "#define CAS_HDR 1\n", kCasHlsl,  // sharpening on the HDR scene (quad/cas_hlsl.h; AMD FidelityFX CAS)
+                R"HLSL(
 float4 PS(VOut i) : SV_Target {
  float2 texel=Target.xy;
  float2 ouv=clamp(i.uv*OuterTile.xy,texel*0.5,OuterTile.xy-texel*0.5);
@@ -226,11 +239,13 @@ float4 PS(VOut i) : SV_Target {
   float w=saturate(e/max(Look.x,1e-4)); w=w*w*(3-2*w);
   float2 uv=float2(FocusTile.x+local.x*FocusTile.z,local.y*FocusTile.w);
   uv=clamp(uv,float2(FocusTile.x,0)+texel*0.5,float2(FocusTile.x+FocusTile.z,FocusTile.w)-texel*0.5);
-  float4 color=lerp(outer,Atlas.SampleLevel(LinearClamp,uv,0),w);
+  float4 base=Atlas.SampleLevel(LinearClamp,uv,0); float4 focus=base; if(Look.w>0&&w>0){ float4 cs=cas_sample(Atlas,uv,FocusTile,Target.zw,cas_peak(Look.w,w)); focus=float4(max(base.rgb+(1+5*Look.w)*(cs.rgb-base.rgb),0),base.a); }
+  float4 color=lerp(outer,focus,w);
   if(e<Look.y) color=LookColor;
   return color; }
  return outer;
-})HLSL";
+})HLSL");
+            const auto& shader = shaderText.text;
             ComPtr<ID3DBlob> vsCode, psCode, errors;
             const UINT flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
             if (FAILED(D3DCompile(shader, sizeof(shader) - 1, "rf2_outer_focus", nullptr, nullptr, "VS", "vs_5_0", flags, 0,
@@ -309,7 +324,7 @@ float4 PS(VOut i) : SV_Target {
     uint64_t frames_[2]{};
 
     struct Look {
-        float feather = 0.0f, outline = 0.0f, corner = 0.0f;
+        float feather = 0.0f, outline = 0.0f, corner = 0.0f, sharpness = 0.0f;
         float color[4] = {0.0f, 1.0f, 0.0f, 1.0f};
     };
     std::mutex lookMutex_;
