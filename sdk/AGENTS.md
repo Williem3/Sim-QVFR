@@ -771,7 +771,7 @@ it:
 
 - A mod not made by Sim-QVFR runs **only after the player approves** that exact file in Settings > Mods. A rebuilt or
   updated DLL needs approving again, except when you sign it with the same certificate as the version the player
-  approved (the approval follows your signature), and on your own machine in **developer mode** (nightly builds only;
+  approved (the approval follows your signature), and on your own machine in **developer mode** (off until you set it;
   `README.md`): mods in the developer folder load without approval, offline only.
 - It runs **in an anti-cheat-protected launch** only when the game was started through its anti-cheat (`mod.json`
   `antiCheatStart` and the player's **Run with anti-cheat** for that game, section 7), the player turned on **Allow

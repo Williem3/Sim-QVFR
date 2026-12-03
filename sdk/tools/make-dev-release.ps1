@@ -5,7 +5,7 @@
 #       -Repo you/mymod -Folder C:\sqvfr-dev-releases [-Tag v0.2.0] [-Prerelease]
 #
 # It writes <Folder>\<owner>\<name>\<tag>\<zip's file name> and adds that release to <Folder>\<owner>\<name>\releases.json
-# (GitHub's own JSON, its asset's size and SHA-256 included). Then, in the sim-qvfr.ini beside a nightly launcher, under
+# (GitHub's own JSON, its asset's size and SHA-256 included). Then, in the sim-qvfr.ini beside the launcher, under
 # [mods]: developer_mode=1 and developer_releases=<Folder>. The launcher's Check for Updates reads your mod's releases
 # from there instead of GitHub (only for a mod whose mod.json "updates" names that repository), and Install takes the
 # zip from there, checked as a real update is.

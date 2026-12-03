@@ -854,8 +854,7 @@ bool newest_community_release(const std::string& text, const std::wstring& repo,
 }
 
 std::wstring developer_releases_folder(const std::wstring& ini) {
-    if (!mod_api::developer_mode_built() || ini.empty() ||
-        GetPrivateProfileIntW(L"mods", L"developer_mode", 0, ini.c_str()) != 1)
+    if (ini.empty() || GetPrivateProfileIntW(L"mods", L"developer_mode", 0, ini.c_str()) != 1)
         return {};
     wchar_t folder[MAX_PATH] = {};
     GetPrivateProfileStringW(L"mods", L"developer_releases", L"", folder, MAX_PATH, ini.c_str());

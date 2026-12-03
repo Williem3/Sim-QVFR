@@ -8,8 +8,8 @@ how it may touch a game, and what to fill in for each feature. It is written for
 
 Questions, and bugs in the core or this SDK: [github.com/Williem3/Sim-QVFR/issues](https://github.com/Williem3/Sim-QVFR/issues).
 
-> The mod manager is on Sim-QVFR's **nightly** channel. Its ABI, version 1, is frozen: a mod you build now keeps loading
-> in later Sim-QVFR builds. New services are only ever added at the end; rebuild to use them.
+> Mods came with Sim-QVFR **2.0.0**. The mod ABI, version 1, is frozen: a mod you build now keeps loading
+> in later Sim-QVFR releases. New services are only ever added at the end; rebuild to use them.
 
 ## What's here
 
@@ -28,20 +28,18 @@ Questions, and bugs in the core or this SDK: [github.com/Williem3/Sim-QVFR/issue
 | `examples/demo-game/` | A small open VR "game" of our own (OpenXR + D3D11), to try a whole mod on |
 | `examples/demo-mod/` | A whole mod for it: the game added, recognised, and given QVFR at a fixed size |
 | `tools/make-dev-release.ps1` | Puts a release zip into a local stand-in for your GitHub releases, to try an update first (section 8) |
-| `symbols/` | The debug symbols of the nightly this SDK came with: the layer, the launcher, Sim-QVFR's own mods (SDK zip only) |
+| `symbols/` | The debug symbols of the release this SDK came with: the layer, the launcher, Sim-QVFR's own mods (SDK zip only) |
 | `VERSION` | The SDK's version, stamped into each mod's `mod.json` (SDK zip only) |
 
 The rows marked "SDK zip only" come in `sqvfr-sdk-<version>.zip` (section 1). In the Sim-QVFR repository the headers
 are in `src/mod_api/` and `third_party/openxr/`; the examples find them there.
 
-## 1. Install a nightly and get the SDK
+## 1. Install Sim-QVFR and get the SDK
 
-1. From Sim-QVFR's [GitHub releases](https://github.com/Williem3/Sim-QVFR/releases), take the newest **nightly** (`sqvfr-nightly-<release>.zip`, a pre-release tagged
-   `v<release>-nightly`, such as `v2.0.0-nightly`) and unzip it to a folder of its own. Keep any stable Sim-QVFR you have elsewhere: a
-   nightly never touches it, and its launcher's **Settings > Release channel** goes back to stable when you're done.
-   (The `nightly-unsigned` pre-release is an automatic build of the newest commit: fine for trying things, but its files
-   aren't signed and it has no DLSS.)
-2. From the same release, take `sqvfr-sdk-<version>.zip`: this folder. Use the SDK of the nightly you test with: its
+1. From Sim-QVFR's [GitHub releases](https://github.com/Williem3/Sim-QVFR/releases), take the newest release, 2.0.0 or
+   later: the installer (`sim-qvfr-setup-<version>.exe`) or the zip (`sim-qvfr-<version>.zip`, unzipped to a folder of
+   its own). Either works for mod work; the `sim-qvfr.ini` the sections below name is beside the launcher in both.
+2. From the same release, take `sqvfr-sdk-<version>.zip`: this folder. Use the SDK of the release you test with: its
    headers and `symbols\` match that build exactly.
 
 You also need Windows, Visual Studio 2022 or newer (the Build Tools are enough, with the C++ workload) and CMake 3.21 or
@@ -107,9 +105,9 @@ Read `examples/demo-mod/demo_mod.cpp` next: about 300 lines, every step commente
 5. **Climb the ladder** (AGENTS.md section 4), one rung per launch: the game listed and started; your mod's line in its
    log (`<Sim-QVFR>\games\<game id>\logs\session-*.log`); QVFR at a fixed size; then the rest.
 
-## 4. Developer mode: no approval after each rebuild (nightly builds)
+## 4. Developer mode: no approval after each rebuild
 
-On a nightly build, point Sim-QVFR at your build folder: in the `sim-qvfr.ini` beside the launcher, under `[mods]`, set
+Point Sim-QVFR at your build folder: in the `sim-qvfr.ini` beside the launcher, under `[mods]`, set
 
 ```
 developer_mode=1
@@ -121,7 +119,8 @@ there then load without approval, so each rebuild runs at the next launch; you d
 show in the rail from the developer folder. The launcher's **Settings > Mods** says **Developer mode is on** and lists
 them under **Developer folder**.
 
-Developer mode is for your own machine only: it exists in nightly builds alone (never a stable release), mods from the
+Developer mode is for your own machine only: it is off until you set it in the ini, the launcher says so while it is
+on (never set it for a player, and never ship an ini with it), mods from the
 developer folder never run while a game's anti-cheat is active (whatever their signature or Allow online), and they're
 still labelled third-party in the logs and reports. Set `developer_mode=0` when you're done.
 
@@ -159,7 +158,7 @@ still labelled third-party in the logs and reports. Set `developer_mode=0` when 
 ## 6. When it crashes: Sim-QVFR's or yours?
 
 A crash inside your mod's own code or hooks is yours to fix. The SDK's `symbols\` folder tells the two apart: it has
-the debug symbols (public symbols: function names, no source) of the nightly the SDK came with, at each binary's path
+the debug symbols (public symbols: function names, no source) of the release the SDK came with, at each binary's path
 in the package (`symbols\layer\sim-qvfr.pdb` for `layer\sim-qvfr.dll`, `symbols\sim-qvfr-launcher.pdb`,
 `symbols\mods\<id>\` for Sim-QVFR's own mods).
 
@@ -170,7 +169,7 @@ in the package (`symbols\layer\sim-qvfr.pdb` for `layer\sim-qvfr.dll`, `symbols\
   `!analyze -v`. The faulting module says whose it is: `sim-qvfr-<your id>.dll` is yours, `sim-qvfr.dll` (or one of
   Sim-QVFR's own mods) is ours, so report it to Sim-QVFR with the dump, your mod's name and version, and the session
   log.
-- The symbols match one nightly exactly. Use the SDK from the same nightly as the Sim-QVFR you test with.
+- The symbols match one release exactly. Use the SDK from the same release as the Sim-QVFR you test with.
 
 What Sim-QVFR does about it (and what your players see):
 
@@ -223,7 +222,7 @@ Players update your mod from **Settings > Mods**: **Check for Updates**, then **
   (`sqvfr-mod-<id>-<version>.zip`), never a bare DLL.
 - `prerelease`: true if your GitHub pre-releases count too.
 - `minSimQvfr` (optional): the oldest Sim-QVFR your mod needs, when it uses a service added after ABI 1 froze, as
-  plain release numbers (`2.0.0`, never a nightly's suffix). An older Sim-QVFR won't install the update, and tells
+  plain release numbers (`2.0.0`, never a suffix). An older Sim-QVFR won't install the update, and tells
   the player to update Sim-QVFR first.
 - `keepFiles` (optional): files players add to your mod's folder themselves (a DLL you may not ship, such as
   `nvngx_dlssnr.dll`), as plain names or with `*` wildcards (`"*.cfg"`), up to 16. An update, or **Go back**, copies
@@ -239,7 +238,7 @@ it has one (put one in). An updated DLL needs their approval again, unless you s
 the version they approved: then it keeps their approval, Allow online included. Unsigned, it is approved again each
 time, and never runs online.
 
-**Try an update before publishing it** (a nightly, developer mode). This SDK's `tools\make-dev-release.ps1` puts your
+**Try an update before publishing it** (developer mode). This SDK's `tools\make-dev-release.ps1` puts your
 zip into a local stand-in for your GitHub releases:
 
 ```

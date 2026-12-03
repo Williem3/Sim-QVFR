@@ -713,8 +713,8 @@ void trust_rules() {
         check(simqvfr::mod_api::developer_folder(ini).empty(), "developer mode: off unless developer_mode=1");
         WritePrivateProfileStringW(L"mods", L"developer_mode", L"1", ini.c_str());
         const std::wstring got = simqvfr::mod_api::developer_folder(ini);
-        if (simqvfr::mod_api::developer_mode_built()) {
-            check(!got.empty(), "developer mode: on in a nightly build, the folder named");
+        {
+            check(!got.empty(), "developer mode: on in every build (stable too), the folder named");
             const std::wstring dll = (fs::path(folder) / L"mymod" / L"sim-qvfr-mymod.dll").wstring();
             check(simqvfr::mod_api::in_developer_folder(dll, got), "developer mode: a mod built in it is in it");
             check(!simqvfr::mod_api::in_developer_folder((root / L"other" / L"x.dll").wstring(), got) &&
@@ -725,8 +725,6 @@ void trust_rules() {
             check(simqvfr::mod_api::developer_folder(ini).empty(), "developer mode: a relative folder is no folder");
             WritePrivateProfileStringW(L"mods", L"developer_folder", (root / L"missing").wstring().c_str(), ini.c_str());
             check(simqvfr::mod_api::developer_folder(ini).empty(), "developer mode: a folder that isn't there is none");
-        } else {
-            check(got.empty(), "developer mode: compiled out of a stable build, whatever the ini says");
         }
         fs::remove_all(root, ec);
     }

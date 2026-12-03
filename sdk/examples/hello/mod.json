@@ -3,7 +3,7 @@
   "name": "Hello mod (SDK example)",
   "author": "Sim-QVFR SDK",
   "version": "0.1.0",
-  "source": "https://github.com/Williem3/Sim-QVFR/tree/feature/mod-manager/sdk/examples/hello",
+  "source": "https://github.com/Williem3/Sim-QVFR/tree/main/sdk/examples/hello",
   "license": "MIT",
   "dll": "sim-qvfr-hello.dll",
   "games": [{ "id": "ats" }, { "id": "ets2" }]

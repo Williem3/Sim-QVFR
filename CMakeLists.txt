@@ -28,7 +28,8 @@ set_property(CACHE SIM_QVFR_CHANNEL PROPERTY STRINGS stable nightly)
 if(NOT SIM_QVFR_CHANNEL MATCHES "^(stable|nightly)$")
   message(FATAL_ERROR "SIM_QVFR_CHANNEL must be stable or nightly, not '${SIM_QVFR_CHANNEL}'")
 endif()
-# What only a nightly build has (src/mod_api/mod_trust.h developer mode): compiled out of a stable one.
+# What only a nightly build has (the launcher's game picker and More games, Go back to stable): compiled out of a stable
+# one. Developer mode (src/mod_api/mod_trust.h) is in every build.
 if(SIM_QVFR_CHANNEL STREQUAL "nightly")
   add_compile_definitions(SIM_QVFR_NIGHTLY=1)
 endif()

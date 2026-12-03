@@ -1237,7 +1237,7 @@ void mods_refresh() {
     const mod_api::ModFacts core = mod_api::read_mod_facts((fs::path(layer_folder()) / L"sim-qvfr.dll").wstring());
     app.coreOfficial = core.signatureTrusted && mod_api::official_thumbprint(core.thumbprint);
     app.mods = scan_mods(mods_folder_path());
-    // Developer mode (nightly builds only): the mods in the developer's own folder, listed after the package's.
+    // Developer mode: the mods in the developer's own folder, listed after the package's.
     app.modsDeveloperFolder = mod_api::developer_folder(app.ini);
     if (!app.modsDeveloperFolder.empty() && !mod_api::in_developer_folder(app.modsDeveloperFolder, mods_folder_path()) &&
         _wcsicmp(fs::path(app.modsDeveloperFolder).wstring().c_str(), fs::path(mods_folder_path()).wstring().c_str()) != 0) {

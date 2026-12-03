@@ -326,7 +326,7 @@ const std::vector<const GameInfo*>& games_locked() {
     if (!modGamesRead) {
         modGamesRead = true;
         add_from(own_mods_folder());
-        add_from(mod_api::developer_folder());  // developer mode's own builds (nightly only; empty when off)
+        add_from(mod_api::developer_folder());  // developer mode's own builds (empty when off)
     }
     return listed;
 }
