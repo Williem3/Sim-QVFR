@@ -38,8 +38,9 @@ bool read_stamp(std::istringstream& in, ProcessStamp& p) {
 std::wstring status_text(LSTATUS s) { return L"error " + std::to_wstring(s); }
 
 // A value a launch of ours can have added: a .json straight in one of our run folders (logs\run-<stamp>\, beside
-// the ledgers' logs\openxr-registrations\). Ledgers sit in a folder the user can write, and the sweep runs as
-// administrator, so a ledger naming anything else (another vendor's layer at DWORD 0) never gets it deleted.
+// the ledgers' logs\openxr-registrations\, or since 2.0 games\<id>\logs\run-<stamp>\). Ledgers sit in a folder the
+// user can write, and the sweep runs as administrator, so a ledger naming anything else (another vendor's layer at
+// DWORD 0) never gets it deleted.
 bool in_a_run_folder(const std::wstring& value, const std::wstring& ledgerPath) {
     const fs::path v(value);
     if (!v.is_absolute() || _wcsicmp(v.extension().c_str(), L".json") != 0)
@@ -49,8 +50,16 @@ bool in_a_run_folder(const std::wstring& value, const std::wstring& ledgerPath) 
             return false;
     const fs::path run = v.parent_path(), logs = fs::path(ledgerPath).parent_path().parent_path().lexically_normal();
     const std::wstring folder = run.filename().wstring();
-    return folder.size() > 4 && _wcsnicmp(folder.c_str(), L"run-", 4) == 0 && !logs.empty() &&
-           _wcsicmp(run.parent_path().lexically_normal().c_str(), logs.c_str()) == 0;
+    if (folder.size() <= 4 || _wcsnicmp(folder.c_str(), L"run-", 4) != 0 || logs.empty())
+        return false;
+    const fs::path parent = run.parent_path().lexically_normal();
+    if (_wcsicmp(parent.c_str(), logs.c_str()) == 0)  // <launcher>\logs\run-* (before 2.0)
+        return true;
+    // Since 2.0 each game's launches log into <launcher>\games\<id>\logs\run-* (profile/profiles.h game_logs_folder),
+    // beside the ledgers' <launcher>\logs: those run folders are ours too.
+    const fs::path game = parent.parent_path(), games = (logs.parent_path() / L"games").lexically_normal();
+    return _wcsicmp(parent.filename().c_str(), L"logs") == 0 && !game.filename().empty() &&
+           _wcsicmp(game.parent_path().c_str(), games.c_str()) == 0;
 }
 
 }  // namespace

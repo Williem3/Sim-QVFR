@@ -1875,6 +1875,26 @@ void explicit_layers_checks() {
         check(snapshot() == before, "explicit: the key back to exactly what it held after a forged ledger");
     }
 
+    // Since 2.0 a launch's run folder is <launcher>\games\<id>\logs\run-* (the ledgers stay in <launcher>\logs): those
+    // values come out too, and a games\ folder that isn't a game's logs is still ignored.
+    {
+        const fs::path launcherDir = dir.parent_path();
+        const std::wstring gameRun = (launcherDir / L"games" / L"lmu" / L"logs" / L"run-6" / L"XR_APILAYER_SIM_qvfr.json").wstring(),
+                           notLogs = (launcherDir / L"games" / L"lmu" / L"other" / L"run-6" / L"XR_APILAYER_SIM_qvfr.json").wstring(),
+                           noGame = (launcherDir / L"games" / L"logs" / L"run-6" / L"XR_APILAYER_SIM_qvfr.json").wstring();
+        for (const std::wstring& name : {gameRun, notLogs, noGame})
+            put(name, 0);
+        const std::wstring gameLedger = (dir / L"ledgers" / L"run-6.txt").wstring();
+        write_file(gameLedger, ledger_text(Ledger{{}, {}, {gameRun, notLogs, noGame}}));
+        notes.clear();
+        check(unregister_layers(base, L"Explicit", gameLedger, notes) && !value(gameRun, v) && value(notLogs, v) &&
+                  value(noGame, v) && !fs::exists(gameLedger),
+              "explicit: a run folder in a game's logs (2.0) is ours and comes out; other folders under games\\ don't");
+        for (const std::wstring& name : {notLogs, noGame})
+            RegDeleteValueW(key, name.c_str());
+        check(snapshot() == before, "explicit: the key back to exactly what it held after a game's run folder");
+    }
+
     // No key yet: created (never replaced), and it stays after, empty.
     RegCloseKey(key);
     RegDeleteTreeW(base, L"Explicit");
