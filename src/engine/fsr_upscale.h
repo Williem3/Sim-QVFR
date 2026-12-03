@@ -39,6 +39,9 @@ bool start(ID3D11Device* device, const wchar_t* dllFolder, Provider provider, st
 // was made with (empty until one was).
 std::string providers();
 std::string provider_in_use();
+// The player's FSR version changed while it runs ([dlss] fsr_version, live): contexts made from now on take `provider`
+// (the caller releases the old ones); provider_in_use() is named again by the next.
+void set_provider(Provider provider);
 // The folder the runtime was loaded from (empty while it isn't).
 std::wstring loaded_folder();
 

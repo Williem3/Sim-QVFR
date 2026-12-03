@@ -324,6 +324,13 @@ bool start(ID3D11Device* device, const wchar_t* dllFolder, Provider provider, st
 
 std::string providers() { return s.providers; }
 std::string provider_in_use() { return s.inUse; }
+void set_provider(Provider provider) {
+    s.provider = provider;
+    s.overrideId = 0;
+    s.inUse.clear();
+    if (bridge.started)
+        choose_provider();  // the override for the new choice from the runtime's list
+}
 std::wstring loaded_folder() { return rt.upscaler ? rt.folder : std::wstring(); }
 
 View* create(unsigned renderWidth, unsigned renderHeight, unsigned outputWidth, unsigned outputHeight, DXGI_FORMAT format,
@@ -473,6 +480,7 @@ bool start(ID3D11Device*, const wchar_t*, Provider, std::string& why) {
 }
 std::string providers() { return {}; }
 std::string provider_in_use() { return {}; }
+void set_provider(Provider) {}
 std::wstring loaded_folder() { return {}; }
 View* create(unsigned, unsigned, unsigned, unsigned, DXGI_FORMAT, bool, bool, unsigned& result, bool, bool) {
     result = 0;

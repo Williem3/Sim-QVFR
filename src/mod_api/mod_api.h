@@ -142,6 +142,10 @@ typedef struct SqvfrDlssSettings {
     int32_t focusScale, focusPreset, eyePreset, textureSharpening;
     int32_t carVectors;
     int32_t upscaler; /* 0 DLSS, 1 FSR */
+    /* Appended in 2.0.0 (sized: an older side reads them as 0): */
+    int32_t lightGlow;  /* percent, 200 Bright lights */
+    int32_t carMotion;  /* 0 tracking, 1 optical flow */
+    int32_t fsrVersion; /* 0 the newest AMD offers (FSR 4 where the GPU has it), 3 FSR 3.1 */
 } SqvfrDlssSettings;
 
 /* The headset menu's sizes, live, for a game composing its own box (SqvfrMod::live_view): the periphery's and the

@@ -1859,7 +1859,7 @@ void corner_dlss_configure(const CornerDlss& c) {
                                      "mask, P the located views, Z a capture" : "");
 }
 
-void corner_dlss_live(bool on, int eyePreset, int focusPreset, int upscaler, int focusScale) {
+void corner_dlss_live(bool on, int eyePreset, int focusPreset, int upscaler, int focusScale, int fsrProvider) {
     if (!configured.load(std::memory_order_acquire))
         return;
     std::lock_guard lock(xs.mutex);
@@ -1870,6 +1870,7 @@ void corner_dlss_live(bool on, int eyePreset, int focusPreset, int upscaler, int
     l.eyePreset = eyePreset;
     l.textureSharpening = 0;
     l.upscaler = upscaler;
+    l.fsrProvider = fsrProvider;
     l.lightGlow = 0;  // (the image DLSS takes is in 0..1: no exposure scale)
     xs.live = l;
     xs.livePending = true;

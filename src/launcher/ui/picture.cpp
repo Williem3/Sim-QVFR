@@ -626,7 +626,8 @@ Card dlss_card() {
                      : fsr ? std::wstring(tr(L"Native AA on the periphery, native AA or an upscale on the focus."))
                            : std::wstring(tr(L"DLAA on the periphery, DLAA or an upscale on the focus.")));
             b.reveal(kDlssOn, on, label,
-                     {tr(L"Upscaler"), L"nvngx_dlss.dll", tr(L"Focus views"), tr(L"Focus preset"), tr(L"Periphery preset")},
+                     {tr(L"Upscaler"), tr(L"FSR version"), L"nvngx_dlss.dll", tr(L"Focus views"), tr(L"Focus preset"),
+                      tr(L"Periphery preset")},
                      chain_upscaler_rows);
             return;
         }
@@ -729,6 +730,8 @@ std::wstring fsr_offer_text() {
 void fsr_rows(Body& b) {
     const DlssSettings& d = app.s.dlss;
     b.note(fsr_offer_text());
+    // FSR 4 or FSR 3.1 (live): FSR 4 is the newest the GPU has (FSR 3.1 where it has no FSR 4, as on NVIDIA's cards).
+    b.segments(kDlssFsrVersion, tr(L"FSR version"), names_of(kFsrVersions), dlss_choice_index(kFsrVersions, d.fsrVersion));
     b.popup(kDlssFocusMode, tr(L"Focus views"),
             tr(kFsrFocusModes[dlss_choice_index(kFsrFocusModes, d.focusScale, true)].name), names_of(kFsrFocusModes));
     if (dlss_in_chain()) {  // ATS, ETS2: in the game's own TAA chain
@@ -765,10 +768,11 @@ Card fsr_card() {
         b.toggle(kDlssOn, tr(L"Use FSR"), on,
                  on ? tr(L"Native AA on the periphery, native AA or an upscale on the focus.") : tr(L"Off"));
         if (dlss_in_chain())
-            b.reveal(kDlssOn, on, tr(L"Use FSR"), {tr(L"Focus views")}, fsr_rows);
+            b.reveal(kDlssOn, on, tr(L"Use FSR"), {tr(L"FSR version"), tr(L"Focus views")}, fsr_rows);
         else
             b.reveal(kDlssOn, on, tr(L"Use FSR"),
-                     {tr(L"Focus views"), tr(L"Texture sharpening"), tr(L"Light glow"), tr(L"Other cars’ motion")},
+                     {tr(L"FSR version"), tr(L"Focus views"), tr(L"Texture sharpening"), tr(L"Light glow"),
+                      tr(L"Other cars’ motion")},
                      fsr_rows);
     };
     c.reset = [](Settings& s) {  // its switch and options; DLSS's own DLL choice kept

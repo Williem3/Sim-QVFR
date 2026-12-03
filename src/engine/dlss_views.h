@@ -173,6 +173,7 @@ struct DlssLive {
     int upscaler = 0;           // DlssRun::upscaler (every view's feature made again by the other)
     int lightGlow = 0;          // DlssRun::lightGlow (no new feature: taken at once; Bright lights' textures made at the
                                 // next pass, let go of when it's left)
+    int fsrProvider = 0;        // DlssRun::fsrProvider (AMD FSR's contexts made again with that version)
 };
 void dlss_live(const DlssLive& live);
 // Checks: how long the settings must hold before a change that makes features again is taken (500 ms in the game).
