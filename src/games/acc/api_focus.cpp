@@ -5015,19 +5015,120 @@ ID3D11Buffer* eye_layout_view(ID3D11Buffer* b, int e) {
 // that isn't enough); without it, all of it. A buffer bound now stays alive while bound or recorded (d3d11 holds it) and
 // in the TwinCb / SlotCut / memo that hold it, so either way no draw sees other contents.
 // (acc_rt_cache_size: 16384 buffers or 32 MB of contents, else 4096 buffers)
+// [experiment] acc_rt_upload_reuse: the buffers the pool let go of, by byte size (rt::pool_reusable decides each use)
+struct FreeCb {
+    ComPtr<ID3D11Buffer> buffer;
+    uint64_t lastFrame = 0;  // last bound from the pool
+};
+std::unordered_map<unsigned, std::vector<FreeCb>> cbFree;
+size_t cbFreeCount = 0;
+constexpr size_t kFreeBound = 8192;
+void pool_let_go(PooledCb& p) {
+    if (!rt_upload_reuse() || !p.buffer || cbFreeCount >= kFreeBound)
+        return;
+    cbFree[static_cast<unsigned>(p.data.size() * 4)].push_back({std::move(p.buffer), p.lastFrame});
+    ++cbFreeCount;
+}
 void trim_pool() {
     const uint64_t now = frame.load(std::memory_order_relaxed);
     if (rt_age()) {
-        rtw.poolEvicted += rt::evict_older(cbPool, now, 1, [](const PooledCb& p) { return p.lastFrame; });
+        if (rt_upload_reuse()) {  // (as evict_older, the buffers kept for reuse)
+            for (auto it = cbPool.begin(); it != cbPool.end();) {
+                if (it->second.lastFrame + 1 < now) {
+                    pool_let_go(it->second);
+                    it = cbPool.erase(it);
+                    ++rtw.poolEvicted;
+                } else {
+                    ++it;
+                }
+            }
+        } else {
+            rtw.poolEvicted += rt::evict_older(cbPool, now, 1, [](const PooledCb& p) { return p.lastFrame; });
+        }
         cbPoolBytes = 0;
         for (const auto& [h, p] : cbPool)
             cbPoolBytes += p.data.size() * 4;
         if (cbPool.size() <= pool_bound() * 3 / 4 && cbPoolBytes <= pool_byte_bound() / 4 * 3)
             return;
     }
+    if (rt_upload_reuse())
+        for (auto& [h, p] : cbPool)
+            pool_let_go(p);
     cbPool.clear();
     cbPoolBytes = 0;
     ++rtw.poolCleared;
+}
+// A let-go buffer of `bytes` filled with cbScratch for its new contents, or null (none may be filled now)
+struct ReuseCheck {  // acc_rt_check: a refilled buffer read back a few frames later and compared with what it was given
+    ComPtr<ID3D11Buffer> staging;
+    std::vector<float> want;
+    uint64_t frame = 0;
+    bool pending = false;
+};
+ReuseCheck reuseChecks[4];
+ComPtr<ID3D11Buffer> pool_reuse(unsigned bytes) {
+    const auto fl = cbFree.find(bytes);
+    if (fl == cbFree.end())
+        return nullptr;
+    const uint64_t now = frame.load(std::memory_order_relaxed);
+    std::vector<FreeCb>& list = fl->second;
+    for (int tries = 0; tries < 4 && !list.empty(); ++tries) {
+        FreeCb& c = list.back();
+        c.buffer->AddRef();
+        const ULONG refs = c.buffer->Release();
+        const bool inList = batch_reads(c.buffer.Get());
+        if (rt::pool_reusable(c.lastFrame, now, refs, inList)) {
+            ComPtr<ID3D11Buffer> out = std::move(c.buffer);
+            list.pop_back();
+            --cbFreeCount;
+            hooks::Bypass through;
+            context1->UpdateSubresource(out.Get(), 0, nullptr, cbScratch.data(), 0, 0);
+            if (rt_check_now(3))
+                for (ReuseCheck& k : reuseChecks)
+                    if (!k.pending) {
+                        const D3D11_BUFFER_DESC sd = {bytes, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+                        if (SUCCEEDED(device->CreateBuffer(&sd, nullptr, k.staging.ReleaseAndGetAddressOf()))) {
+                            context1->CopyResource(k.staging.Get(), out.Get());
+                            k.want = cbScratch;
+                            k.frame = now;
+                            k.pending = true;
+                        }
+                        break;
+                    }
+            return out;
+        }
+        ++rtw.reuseRefused;
+        if (refs != 1) {  // still held by a copy of ours (its holder keeps it): not ours to fill
+            list.pop_back();
+            --cbFreeCount;
+            continue;
+        }
+        break;  // (in the open list, or too new: later)
+    }
+    return nullptr;
+}
+// acc_rt_check: the refilled buffers' contents read back without waiting (DO_NOT_WAIT), at the frame's end
+void pool_reuse_checks() {
+    const uint64_t now = frame.load(std::memory_order_relaxed);
+    for (ReuseCheck& k : reuseChecks) {
+        if (!k.pending || k.frame + 2 > now)
+            continue;
+        D3D11_MAPPED_SUBRESOURCE m{};
+        const HRESULT hr = context1->Map(k.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+        if (hr == DXGI_ERROR_WAS_STILL_DRAWING && k.frame + 30 > now)
+            continue;
+        bool same = false;
+        if (SUCCEEDED(hr)) {
+            same = std::memcmp(m.pData, k.want.data(), k.want.size() * 4) == 0;
+            context1->Unmap(k.staging.Get(), 0);
+        }
+        char what[120];
+        std::snprintf(what, sizeof(what), "a refilled pool buffer (%zu bytes, frame %llu): %s", k.want.size() * 4,
+                      static_cast<unsigned long long>(k.frame), SUCCEEDED(hr) ? "other contents read back" : "not read back");
+        rtCheckUpload.note(same, what);
+        k.pending = false;
+        k.staging.Reset();
+    }
 }
 
 ID3D11Buffer* pooled_cb(TwinCb& t, bool& rewritten, ID3D11Buffer* game) {
@@ -5049,6 +5150,21 @@ ID3D11Buffer* pooled_cb(TwinCb& t, bool& rewritten, ID3D11Buffer* game) {
     } else {
         const uint64_t u0 = rt::ticks();
         p.buffer.Reset();
+        if (rt_upload_reuse()) {  // acc_rt_upload_reuse: a let-go buffer of this size filled again
+            if (ComPtr<ID3D11Buffer> again = pool_reuse(bytes)) {
+                p.buffer = std::move(again);
+                cbPoolBytes = cbPoolBytes - p.data.size() * 4 + cbScratch.size() * 4;
+                p.data = cbScratch;
+                ++windowPoolUploads;
+                ++rtw.reuses;
+                uploadSpent = rt::ticks() - u0;
+                rtw.reuseTicks += uploadSpent;
+                t.buffer = p.buffer;
+                rewritten = true;
+                rtw.poolTicks += rt::ticks() - t0 - uploadSpent;
+                return t.buffer.Get();
+            }
+        }
         const D3D11_BUFFER_DESC d = {bytes, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
         const D3D11_SUBRESOURCE_DATA init = {cbScratch.data(), 0, 0};
         if (FAILED(device->CreateBuffer(&d, &init, &p.buffer))) {
@@ -16248,6 +16364,7 @@ void api_focus_frame_end() {
         end_game_piece(context1.Get());  // (a clear's piece ends before the layer's own work at the frame's end)
         simqvfr::gpu_marks::frame_end(context1.Get(), fs.frame);
         fixation_request();
+        pool_reuse_checks();  // (acc_rt_check: refilled pool buffers read back)
     }
     if constexpr (simqvfr::kDevBuild) {
         const double now = qpc_ms();
@@ -16861,6 +16978,13 @@ void api_focus_stop() {
     // (the cut set's memos too: their entries are gone. shadowGenerations isn't reset: never repeated)
     cbPool.clear();
     cbPoolBytes = 0;
+    cbFree.clear();  // (round 4: the let-go buffers, the plans, the sticky state, the reuse checks)
+    cbFreeCount = 0;
+    mvrPlans.clear();
+    mvr_plan_stale();
+    mvrSticky = MvrSticky{};
+    for (ReuseCheck& k : reuseChecks)
+        k = ReuseCheck{};
     focusGrids[0].clear();
     focusGrids[1].clear();
     gridCs.Reset();
