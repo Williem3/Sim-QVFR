@@ -461,6 +461,33 @@ bool rt_big() { return rtBigOn && rtCutsNow; }
 bool rt_prefilter() { return rtPrefilterOn && rtCutsNow; }
 bool rt_slot_keep() { return rtSlotKeepOn && rtCutsNow; }
 bool rt_layout() { return rtLayoutOn && rtCutsNow; }
+// Round 4 (acccpu1, 2026-12-03), each an [experiment] key (default on); with a key at 0 its code path is round 3's:
+//   acc_rt_buffer_info: the View test kept per shadow generation; a two-eye draw's slot looked up once (its shadow) for
+//     the twin View and the translucency parameters, and a slot with nothing to do kept as such while its inputs hold.
+//   acc_rt_mvr_plan: an MVR draw's twins and layout resolved once per (vertex shader, pixel shader, layout) until a table
+//     or setting they come from changes; this frame's boxes decided once.
+//   acc_rt_mvr_sticky: across back-to-back MVR draws NVIDIA's two views, the three viewports and scissors, the vertex
+//     shader's twin and its cb13 stay set; the game's put back once, before anything that isn't the next MVR draw.
+//   acc_rt_upload_reuse: a pooled copy let go by age filled again (UpdateSubresource) instead of a new buffer made.
+//   acc_rt_record_lean: the two-eye draws' recording without allocation per draw (a flat set of the resources read)
+//     and with the views' resources from the srvResource cache.
+//   acc_rt_check (on in test packages): every 64th use of each also made the old way and compared ("acc rt check:").
+bool rtBufInfoOn = true, rtMvrPlanOn = true, rtMvrStickyOn = true, rtUploadReuseOn = true, rtRecordLeanOn = true;
+bool rtCheck = false;
+int rtAbMode = 0;            // acc_rt_ab: 0 off, 1 round 4's three phases, 2 every cut on, then off (accfg8-11)
+rt::Round4Phase rt4Now;      // this frame's round 4 (the A/B's phase; all on with the A/B off)
+bool rt_bufinfo() { return rtBufInfoOn && rtCutsNow && rt4Now.fixes; }
+bool rt_mvr_plan() { return rtMvrPlanOn && rtCutsNow && rt4Now.fixes; }
+bool rt_mvr_sticky() { return rtMvrStickyOn && rtCutsNow && rt4Now.fixes && rt4Now.sticky; }
+bool rt_upload_reuse() { return rtUploadReuseOn && rtCutsNow && rt4Now.fixes; }
+bool rt_record_lean() { return rtRecordLeanOn && rtCutsNow && rt4Now.fixes; }
+// Round 4's checks ("acc rt check:"): per fix, the uses checked against the old way and those that differed
+rt::DiffNotes rtCheckInfo, rtCheckPlan, rtCheckSticky, rtCheckUpload, rtCheckRecord;
+uint64_t rtCheckCounter[5] = {};
+bool rt_check_now(int k) { return rtCheck && (++rtCheckCounter[k] & 63) == 0; }
+// acc_rt_mvr_plan's entries all stale when this moves: a twin table or setting an MVR draw's plan came from changed
+uint64_t mvrPlanSerial = 1;
+void mvr_plan_stale() { ++mvrPlanSerial; }
 // The caches' bounds (acc_rt_cache_size: the large ones; else accfg8's)
 size_t ops_bound() { return rt_big() ? 32768 : 8192; }
 size_t pool_bound() { return rt_big() ? 16384 : 4096; }
@@ -496,6 +523,18 @@ struct RtWindow {
     // floats their steps ran again over, and the entries that didn't hold (more than a quarter changed: the full scan)
     uint64_t layoutHits = 0, layoutTicks = 0, layoutRerun = 0, layoutFloats = 0, layoutFails = 0;
     uint64_t layoutLapTicks = 0;  // the layout scans' whole path (hash to the pool: the grid, the fog, the box with it)
+    // Round 4, per fix: its uses and their time (ticks)
+    uint64_t infoViewCached = 0, infoViewTests = 0, infoNoneHits = 0, infoNoneSet = 0, infoSlotLooks = 0, infoTicks = 0;
+    uint64_t planHits = 0, planMisses = 0, planTicks = 0, boxesSkipped = 0;
+    uint64_t stickyKept = 0, stickyFlushes = 0, stickyFlushTicks = 0, stickySetsSkipped = 0;
+    uint64_t flushWhy[12] = {};  // the sticky state put back: why (kStickyWhy)
+    uint64_t reuses = 0, reuseTicks = 0, reuseRefused = 0, freeHeld = 0;
+    uint64_t recDraws = 0, recState = 0, recCbs = 0, recSrvs = 0, recSamplers = 0, recRest = 0, recCached = 0;
+    // The layout scans' failures (scan_layout -1) by reason and size: [reason][size class]
+    uint64_t layoutFailBy[4][8] = {};
+    // The cut's hooks besides the bound-state path ("acc rt cut hooks besides:"): ticks per piece
+    uint64_t hookLock = 0, hookNewFrame = 0, hookGpu = 0, hookBefore = 0, hookAfter = 0, hookAfterLock = 0;
+    uint64_t hookDispatch = 0, hookBind = 0, hookBinds = 0, hookVp = 0, hookVps = 0, hookDraws = 0, hookAfters = 0;
 } rtw;
 // The A/B's phase totals (frames without a gate or a census): frames, wall ms, our observers' and the cut hooks' ms, the
 // parameter-buffer work's
@@ -562,6 +601,11 @@ bool shadow_all() { return config.eyePasses || censusNow || census_frame(frame.l
 struct Shadow {
     std::vector<float> floats;
     uint64_t generation = 0;
+    // [experiment] acc_rt_buffer_info: looks_like_view's answer for `viewGen` (the contents it was made from), and a
+    // two-eye draw's slot with nothing to do (rt::NoneVerdict)
+    uint64_t viewGen = ~0ull;
+    bool view = false;
+    rt::NoneVerdict none;
 };
 std::unordered_map<ID3D11Buffer*, Shadow> shadows;
 struct PendingMap {
@@ -575,8 +619,11 @@ void cut_buffer_written(ID3D11Buffer* b);
 void write_shadow(ID3D11Buffer* b, const void* data, unsigned offset, unsigned bytes, unsigned total) {
     cut_buffer_written(b);
     Shadow& s = shadows[b];
-    if (s.floats.size() != total / 4)
+    if (s.floats.size() != total / 4) {
         s.floats.assign(total / 4, 0.0f);
+        s.viewGen = ~0ull;  // (acc_rt_buffer_info: the answers kept for the old contents go, generation or not)
+        s.none.clear();
+    }
     if (offset + bytes > total)
         return;
     std::memcpy(reinterpret_cast<uint8_t*>(s.floats.data()) + offset, data, bytes);
@@ -825,6 +872,20 @@ bool looks_like_view(const std::vector<float>& f) {
     float shape[16];
     std::memcpy(shape, vec(f, fv::kViewToClipNoAA), sizeof(shape));
     return simqvfr::projection_shape(shape) && vec(f, fv::kViewSizeAndInvSize)[0] > 16;
+}
+
+// looks_like_view of a shadow; [experiment] acc_rt_buffer_info: kept per generation (its contents never change within one)
+bool shadow_view(Shadow& s) {
+    if (!rt_bufinfo())
+        return looks_like_view(s.floats);
+    if (s.viewGen == s.generation) {
+        ++rtw.infoViewCached;
+        return s.view;
+    }
+    ++rtw.infoViewTests;
+    s.view = looks_like_view(s.floats);
+    s.viewGen = s.generation;
+    return s.view;
 }
 
 int eye_of(const std::vector<float>& f) { return vec(f, fv::kViewRectMin)[0] > 0.5f ? 1 : 0; }
@@ -1177,11 +1238,20 @@ void clear_twin_views() {  // the batched draws executed first: they hold copies
     twinViewOf.clear();
 }
 
-// The focus twin of game View buffer `b`, current; null: not a View (or not seen written).
+// The focus twin of game View buffer `b`, current; null: not a View (or not seen written). `sh`: its shadow found by the
+// caller (acc_rt_buffer_info: one lookup for the slot), else looked up here.
+ID3D11Buffer* twin_view_of_shadow(ID3D11Buffer* b, Shadow* sh);
 ID3D11Buffer* twin_view(ID3D11Buffer* b) {
     const auto s = shadows.find(b);
-    if (s == shadows.end() || !looks_like_view(s->second.floats))
+    return twin_view_of_shadow(b, s == shadows.end() ? nullptr : &s->second);
+}
+ID3D11Buffer* twin_view_of_shadow(ID3D11Buffer* b, Shadow* sh) {
+    if (!sh || !shadow_view(*sh))
         return nullptr;
+    struct {
+        Shadow& second;
+    } sv{*sh};
+    const auto* s = &sv;
     EyeFocus* ef = cutPhase ? (eyes[eye_of(s->second.floats)].valid ? &eyes[eye_of(s->second.floats)] : nullptr)
                             : focus_for(s->second.floats);
     if (!ef)
@@ -2912,7 +2982,7 @@ unsigned censusDumps = 0;
 
 void dump_cb(const char* stage, int slot, ID3D11Buffer* b, std::string& out) {
     const auto s = shadows.find(b);
-    if (s == shadows.end() || looks_like_view(s->second.floats) || s->second.floats.size() * 4 != buffer_bytes(b))
+    if (s == shadows.end() || shadow_view(s->second) || s->second.floats.size() * 4 != buffer_bytes(b))
         return;
     char t[64];
     auto& seen = censusDumped[b];
@@ -2944,7 +3014,7 @@ void describe_cb(const char* stage, int slot, ID3D11Buffer* b, std::string& out,
     const unsigned bytes = buffer_bytes(b);
     char t[160];
     const auto s = shadows.find(b);
-    if (s != shadows.end() && looks_like_view(s->second.floats)) {
+    if (s != shadows.end() && shadow_view(s->second)) {
         const float* rect = vec(s->second.floats, fv::kViewRectMin);
         const float* size = vec(s->second.floats, fv::kViewSizeAndInvSize);
         std::snprintf(t, sizeof(t), " %s%d:View(%g,%g %gx%g)", stage, slot, rect[0], rect[1], size[0], size[1]);
@@ -3114,7 +3184,7 @@ void census_record(ID3D11DeviceContext* c, const char* kind, UINT a, UINT b, UIN
         for (int i = 0; i < kSlots; ++i)
             if (in[i]) {
                 const auto s = shadows.find(in[i]);
-                if (s != shadows.end() && looks_like_view(s->second.floats)) {
+                if (s != shadows.end() && shadow_view(s->second)) {
                     const float* rect = vec(s->second.floats, fv::kViewRectMin);
                     const float* size = vec(s->second.floats, fv::kViewSizeAndInvSize);
                     for (int e = 0; e < 2; ++e)
@@ -3923,15 +3993,41 @@ std::vector<float> pairParamsScratch;
 // "0 of 4 mapped", the focus glass "frosted" where the eyes' is glossy).
 float pairPrev[4] = {};
 bool pairPrevSet = false;
-ID3D11Buffer* pair_params_cb(ID3D11Buffer* b) {
+// The previous frame's rule's key (the box's place moves with the room)
+uint64_t pair_prev_key() {
+    return pairPrevSet && !cutPhase ? static_cast<uint64_t>(std::lround(pairPrev[2] * 1e7)) * 131 +
+                                          static_cast<uint64_t>(std::lround(pairPrev[0] * 1e7))
+                                    : 0;
+}
+// pair_params_cb's switches and the HZB's size, packed (acc_rt_buffer_info: part of a slot's "nothing to do")
+uint32_t pair_params_inputs() {
+    return (pairParamsOn ? 1u : 0u) | (valueMap.entries.empty() ? 2u : 0u) |
+           ((static_cast<uint32_t>(hzbSize[0]) & 0x7fffu) << 2) | ((static_cast<uint32_t>(hzbSize[1]) & 0x7fffu) << 17);
+}
+// `sh`: the buffer's shadow found by the caller (acc_rt_buffer_info), else looked up here. `computed`: the answer came
+// from the parameters' own scan of contents that matched the buffer's size (a "nothing to do" that may be kept).
+ID3D11Buffer* pair_params_cb_of_shadow(ID3D11Buffer* b, Shadow* sh, bool lookedUp, bool* computed);
+ID3D11Buffer* pair_params_cb(ID3D11Buffer* b) { return pair_params_cb_of_shadow(b, nullptr, false, nullptr); }
+ID3D11Buffer* pair_params_cb_of_shadow(ID3D11Buffer* b, Shadow* sh, bool lookedUp, bool* computed) {
+    if (computed)
+        *computed = false;
     if (!pairParamsOn || !b || !hzbSize[0] || !hzbSize[1] || valueMap.entries.empty())
         return b;
-    const auto s = shadows.find(b);
-    if (s == shadows.end() || s->second.floats.size() * 4 != buffer_bytes(b) || looks_like_view(s->second.floats))
+    if (!lookedUp) {
+        const auto found = shadows.find(b);
+        sh = found == shadows.end() ? nullptr : &found->second;
+    }
+    if (!sh || sh->floats.size() * 4 != buffer_bytes(b) || shadow_view(*sh))
         return b;
+    struct {
+        Shadow& second;
+    } sv{*sh};
+    const auto* s = &sv;
+    if (computed)
+        *computed = true;
     PairParams& t = pairParams[cutPhase ? 1 : 0][b];
     // (the prev rule's own key: the box's place moves with the room)
-    const uint64_t prevKey = pairPrevSet && !cutPhase ? static_cast<uint64_t>(std::lround(pairPrev[2] * 1e7)) * 131 + static_cast<uint64_t>(std::lround(pairPrev[0] * 1e7)) : 0;
+    const uint64_t prevKey = pair_prev_key();
     if (t.generation != s->second.generation || t.stamp != valueMap.stamp || t.prevKey != prevKey) {
         t.generation = s->second.generation;
         t.stamp = valueMap.stamp;
@@ -4607,7 +4703,7 @@ bool find_box_draw(ID3D11Buffer* const* vs, ID3D11Buffer* const* ps, int n, int 
         for (int k = 0; k < n; ++k) {
             ID3D11Buffer* b = (stage == 0 ? vs : ps)[k];
             const auto s = b ? shadows.find(b) : shadows.end();
-            if (s == shadows.end() || s->second.floats.size() < 16 || looks_like_view(s->second.floats))
+            if (s == shadows.end() || s->second.floats.size() < 16 || shadow_view(s->second))
                 continue;
             const std::vector<float>& f = s->second.floats;
             for (size_t i = 0; i + 16 <= f.size(); i += 4) {
@@ -4812,7 +4908,7 @@ bool eyeDrawnViewOn = true;  // Ctrl+Alt+U (development builds): the game's View
 unsigned eyeDrawnLogged = 0;
 ID3D11Buffer* eye_drawn_view(ID3D11Buffer* b, int e) {
     const auto s = shadows.find(b);
-    if (!eyeDrawnViewOn || s == shadows.end() || !looks_like_view(s->second.floats) || (e != 0 && e != 1) || !eyes[e].valid)
+    if (!eyeDrawnViewOn || s == shadows.end() || !shadow_view(s->second) || (e != 0 && e != 1) || !eyes[e].valid)
         return b;
     float dmin[2], dsize[2];
     drawn_eye(e, dmin, dsize);
@@ -4860,7 +4956,7 @@ ID3D11Buffer* eye_drawn_view(ID3D11Buffer* b, int e) {
 bool eyeLayoutJitterDrawn = true;
 ID3D11Buffer* eye_layout_view(ID3D11Buffer* b, int e) {
     const auto s = shadows.find(b);
-    if (s == shadows.end() || !looks_like_view(s->second.floats) || (e != 0 && e != 1) || !eyes[e].valid)
+    if (s == shadows.end() || !shadow_view(s->second) || (e != 0 && e != 1) || !eyes[e].valid)
         return nullptr;
     EyeLayoutView& t = eyeLayoutViews[b];
     const uint64_t now = frame.load(std::memory_order_relaxed);
@@ -5302,7 +5398,7 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
     const auto s = shadows.find(b);
     if (s == shadows.end() || s->second.floats.size() * 4 != buffer_bytes(b))
         return b;
-    if (looks_like_view(s->second.floats)) {
+    if (shadow_view(s->second)) {
         ID3D11Buffer* t = eyeLayout ? eye_layout_view(b, eye) : nullptr;
         if (!t)
             t = twin_view(b);
@@ -6513,13 +6609,13 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
         for (int i = 0; i < kSlots; ++i)
             if (vs[i] && vsF[i] != vs[i] && buffer_bytes(vs[i]) >= 1024) {
                 const auto sh = shadows.find(vs[i]);
-                if (sh == shadows.end() || !looks_like_view(sh->second.floats))
+                if (sh == shadows.end() || !shadow_view(sh->second))
                     vsF[i] = vs[i];
             }
     if (toneLike && toneVignetteFix && eyeScreen && !toneEyeVs && (e == 0 || e == 1))
         for (int i = 0; i < kSlots; ++i) {
             const auto sh = vs[i] && buffer_bytes(vs[i]) >= 1024 ? shadows.find(vs[i]) : shadows.end();
-            if (sh == shadows.end() || looks_like_view(sh->second.floats))
+            if (sh == shadows.end() || shadow_view(sh->second))
                 continue;
             const std::vector<float>& src = sh->second.floats;
             const double hw = eyes[e].eyeSize[0] / 2, hh = eyes[e].eyeSize[1] / 2;
@@ -6660,7 +6756,7 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
         for (int i = 0; i < kSlots && !view; ++i)
             if (ps[i]) {
                 const auto sh = shadows.find(ps[i]);
-                if (sh != shadows.end() && looks_like_view(sh->second.floats))
+                if (sh != shadows.end() && shadow_view(sh->second))
                     view = ps[i];
             }
         if (ID3D11PixelShader* twinPs = view ? eye_march_ps(marchGamePs.Get()) : nullptr) {
@@ -6915,7 +7011,7 @@ int hzb_eye(ID3D11Buffer* const (&cs)[kSlots], ID3D11ShaderResourceView* const* 
             bool has1 = false, has0 = false, round1 = false;
             for (ID3D11Buffer* b : cs) {
                 const auto s = b ? shadows.find(b) : shadows.end();
-                if (s == shadows.end() || looks_like_view(s->second.floats))
+                if (s == shadows.end() || shadow_view(s->second))
                     continue;
                 const size_t n = std::min(reach, s->second.floats.size());
                 // When the right eye ends exactly at the targets' edge (a 40% launch: (2076 + 2076) / 4152), its UV
@@ -6986,7 +7082,7 @@ void reissue_eye_dispatch(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) 
     int e = -1;
     for (ID3D11Buffer* b : cs) {
         const auto s = b ? shadows.find(b) : shadows.end();
-        if (s == shadows.end() || !looks_like_view(s->second.floats))
+        if (s == shadows.end() || !shadow_view(s->second))
             continue;
         const int ve = eye_of(s->second.floats);
         const float* size = vec(s->second.floats, fv::kViewSizeAndInvSize);
@@ -10649,7 +10745,7 @@ bool decide_boxes(ID3D11Buffer* const* cbs, int n) {
     const uint64_t now = frame.load(std::memory_order_relaxed);
     for (int i = 0; i < n; ++i) {
         const auto s = cbs[i] ? shadows.find(cbs[i]) : shadows.end();
-        if (s == shadows.end() || !looks_like_view(s->second.floats))
+        if (s == shadows.end() || !shadow_view(s->second))
             continue;
         const float* bufferSize = vec(s->second.floats, fv::kBufferSizeAndInvSize);
         const float* viewSize = vec(s->second.floats, fv::kViewSizeAndInvSize);
@@ -10688,7 +10784,7 @@ void mvr_remap_update() {
         for (int i = 0; i < kSlots; ++i) {
             ID3D11Buffer* b = gb.cb[0][i];
             const auto sh = b ? shadows.find(b) : shadows.end();
-            if (sh == shadows.end() || !looks_like_view(sh->second.floats) || eye_of(sh->second.floats) != e)
+            if (sh == shadows.end() || !shadow_view(sh->second) || eye_of(sh->second.floats) != e)
                 continue;
             const float* jit = vec(sh->second.floats, fv::kTemporalAAJitter);
             const float* size = vec(sh->second.floats, fv::kViewSizeAndInvSize);
@@ -11961,6 +12057,49 @@ void room_to_twins() {
 }
 
 // The cut from the bindings the game made: true when this draw was cut (fastCut holds what to put back).
+// [experiment] acc_rt_buffer_info: a two-eye draw's slot in the cut (twin_view, then the translucency parameters in the
+// pixel stage) with its shadow looked up once, and a slot with nothing to do bound as the game's while its answer's
+// inputs hold (rt::NoneVerdict). acc_rt_check: every 64th answer also made the old way.
+ID3D11Buffer* pair_slot_old(ID3D11Buffer* b, int st) {
+    ID3D11Buffer* o = twin_view(b);
+    if (!o || o == b)
+        o = st == 1 ? pair_params_cb(b) : b;
+    return o;
+}
+ID3D11Buffer* pair_slot_info(ID3D11Buffer* b, int st) {
+    const uint64_t t0 = rt::ticks();
+    ++rtw.infoSlotLooks;
+    const auto it = shadows.find(b);
+    Shadow* sh = it == shadows.end() ? nullptr : &it->second;
+    ID3D11Buffer* o = nullptr;
+    bool fromVerdict = false;
+    const int phase = cutPhase ? 1 : 0;
+    if (sh && st == 1 && sh->none.holds(sh->generation, valueMap.stamp, pair_prev_key(), phase, pair_params_inputs())) {
+        o = b;
+        fromVerdict = true;
+        ++rtw.infoNoneHits;
+    } else {
+        o = twin_view_of_shadow(b, sh);
+        if (!o || o == b) {
+            bool computed = false;
+            o = st == 1 ? pair_params_cb_of_shadow(b, sh, true, &computed) : b;
+            if (st == 1 && computed && o == b && sh && !shadow_view(*sh)) {
+                sh->none.set(sh->generation, valueMap.stamp, pair_prev_key(), phase, pair_params_inputs());
+                ++rtw.infoNoneSet;
+            }
+        }
+    }
+    rtw.infoTicks += rt::ticks() - t0;
+    if (fromVerdict && rt_check_now(0)) {
+        ID3D11Buffer* old = pair_slot_old(b, st);
+        char what[160];
+        std::snprintf(what, sizeof(what), "two-eye slot (stage %d): kept %p, the old way %p", st, static_cast<void*>(o),
+                      static_cast<void*>(old));
+        rtCheckInfo.note(old == o, what);
+    }
+    return o;
+}
+
 bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
     if (gb.frame != fs.frame) {
         read_bindings_back(context);
@@ -12043,7 +12182,9 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
                 const uint64_t c0 = rt::ticks();
                 const uint64_t writes = twinViewWrites + pairParamsWrites;
                 ID3D11Buffer* o = nullptr;
-                if (pair) {
+                if (pair && rt_bufinfo()) {
+                    o = pair_slot_info(b, st);
+                } else if (pair) {
                     o = twin_view(b);
                     if (!o || o == b)
                         o = st == 1 ? pair_params_cb(b) : b;  // (the glass's reflection march: the cut's scale)
@@ -12657,7 +12798,7 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
     int e = -1;
     for (ID3D11Buffer* b : c.cs) {
         const auto sh = b ? shadows.find(b) : shadows.end();
-        if (sh != shadows.end() && looks_like_view(sh->second.floats)) {
+        if (sh != shadows.end() && shadow_view(sh->second)) {
             const float* size = vec(sh->second.floats, fv::kViewSizeAndInvSize);
             const int ve = eye_of(sh->second.floats);
             if (std::fabs(size[0] - eyes[ve].eyeSize[0]) < 0.5f && std::fabs(size[1] - eyes[ve].eyeSize[1]) < 0.5f) {
@@ -13127,7 +13268,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
             if (!shadowed_size(buffer_bytes(in[i])))
                 continue;
             const auto s = shadows.find(in[i]);
-            if (s == shadows.end() || !looks_like_view(s->second.floats))
+            if (s == shadows.end() || !shadow_view(s->second))
                 continue;
             const float* bufferSize = vec(s->second.floats, fv::kBufferSizeAndInvSize);
             const float viewWidth = vec(s->second.floats, fv::kViewSizeAndInvSize)[0];

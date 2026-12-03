@@ -1316,6 +1316,13 @@ target_compile_options(acc_room_plan_test PRIVATE /W4 /permissive- /utf-8)
 sim_qvfr_test(acc_rt_cpu_test tests/acc_rt_cpu_test.cpp)
 target_include_directories(acc_rt_cpu_test PRIVATE src)
 target_compile_options(acc_rt_cpu_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of round 4's pure parts (tests/acc_rt_round4_test.cpp): the A/B's three phases, the two-eye slot's
+# "nothing to do", the MVR plan cache's invalidation, the pool's reuse rule, the flat set; and the upload timing
+# (CreateBuffer against UpdateSubresource, printed) on a D3D11 device.
+sim_qvfr_test(acc_rt_round4_test tests/acc_rt_round4_test.cpp)
+target_include_directories(acc_rt_round4_test PRIVATE src)
+target_compile_options(acc_rt_round4_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(acc_rt_round4_test PRIVATE d3d11)
 # Offline check of ACC's prefiltered full scan (tests/acc_scan_prefilter_test.cpp): the scan with and without
 # [experiment] acc_rt_scan_prefilter on random buffers from real value maps, bit for bit.
 sim_qvfr_test(acc_scan_prefilter_test tests/acc_scan_prefilter_test.cpp)
@@ -1484,7 +1491,7 @@ set_tests_properties(load_test turbo_test PROPERTIES RUN_SERIAL TRUE)
 # lock (tools\gpu_test_lock.ps1, one package's GPU tests at a time) and the rest beside any other run; 300 s each, as a
 # net under another run's load (accfg14: 20-30 s tests hit 120 s with two packages' replays on the GPU at once).
 set(SIM_QVFR_GPU_TESTS
-  acc_api_focus_test acc_cut_picture_test acc_framegen_vectors_test acc_settings_variants_test cas_sharpen_test
+  acc_api_focus_test acc_cut_picture_test acc_rt_round4_test acc_framegen_vectors_test acc_settings_variants_test cas_sharpen_test
   color_grade_test compositor_test d3d11_compositor_test d3d11_copy_guard_test d3d11_debug_test d3d11_state_test
   d3d12_trace_test depth_probe_test dred_test dxbc_patch_test focus_outline_test framegen_interp_test framegen_test
   framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test
