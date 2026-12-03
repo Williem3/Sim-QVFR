@@ -132,6 +132,8 @@ void reload_after_import() {
     app.sessions = load_sessions(sessions_folder(app.ini));
     apply_theme();
     refresh_checks();
+    if (app.pickerOpen && !app.gamesInstalling)
+        app.gameRows.clear();  // the first start's picker: its rows again, the games the import brings ticked
     refresh_game_rows();
     InvalidateRect(app.hwnd, nullptr, FALSE);
 }
