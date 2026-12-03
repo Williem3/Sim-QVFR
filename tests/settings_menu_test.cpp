@@ -1660,17 +1660,34 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         SettingsMenu nm;
         nm.launch = {50, 39, 39};
         nm.launch.ownDlss = true;
-        const auto has_nr = [](SettingsMenu s) { return go(s, MenuPage::Picture) && has(s, MenuItem::NrOn); };
-        check(!has_nr(nm), "DLSS-NR card: none without the player's DLL at launch");
+        const auto has_page = [](const SettingsMenu& s) {
+            const std::vector<MenuPage> pages = menu_pages(s);
+            return std::find(pages.begin(), pages.end(), MenuPage::Nr) != pages.end();
+        };
+        const auto has_nr = [](SettingsMenu s) { return go(s, MenuPage::Nr) && has(s, MenuItem::NrOn); };
+        check(!has_page(nm) && !has_nr(nm), "DLSS-NR page: none for a game that can't run it");
+        nm.launch.nrPage = true;
+        check(has_page(nm) && menu_pages(nm)[1] == MenuPage::Nr && !has_nr(nm),
+              "DLSS-NR page: after Picture for a game that can run it; no switch without the player's DLL at launch");
+        {
+            SettingsMenu need = nm;
+            go(need, MenuPage::Nr);
+            bool says = false;
+            for (const std::wstring& n : menu_notes(need))
+                says |= n.rfind(L"Needs your own nvngx_dlssnr.dll", 0) == 0;
+            check(says && menu_tabs(need)[1] == L"DLSS-NR", "DLSS-NR page without the DLL: it says what it needs");
+        }
         nm.launch.ownNr = true;
-        check(has_nr(nm), "DLSS-NR card: shown for the launch");
-        nm.launch.ownDlss = false;
-        check(!has_nr(nm), "DLSS-NR card: none without Sim-QVFR's own DLSS");
-        nm.launch.ownDlss = true;
-        go(nm, MenuPage::Picture);
-        check(at(nm, MenuItem::HeadNr) > at(nm, MenuItem::DlssOn) && menu_page_items(nm).back() == MenuItem::NrOn &&
-                  line_of(nm, MenuItem::NrOn).label == L"Use DLSS-NR" && line_of(nm, MenuItem::HeadNr).label == L"DLSS-NR",
-              "DLSS-NR card: after the DLSS card, off, only its switch (the launcher's Use DLSS-NR)");
+        check(has_nr(nm), "DLSS-NR page: its switch for the launch");
+        {
+            SettingsMenu pic = nm;
+            go(pic, MenuPage::Picture);
+            check(!has(pic, MenuItem::NrOn) && !has(pic, MenuItem::HeadNr), "DLSS-NR: no longer on the Picture page");
+        }
+        go(nm, MenuPage::Nr);
+        check(menu_page_items(nm).back() == MenuItem::NrOn && line_of(nm, MenuItem::NrOn).label == L"Use DLSS-NR" &&
+                  line_of(nm, MenuItem::HeadNr).label == L"DLSS-NR",
+              "DLSS-NR page: off, only its switch (the launcher's Use DLSS-NR)");
         pick(nm, MenuItem::NrOn);
         check(menu_key(nm, MenuKey::Right) && nm.values.nr.on && has(nm, MenuItem::NrIntensity) && has(nm, MenuItem::NrPeriphery) &&
                   !has(nm, MenuItem::NrPeripheryScale) && line_of(nm, MenuItem::NrOn).value == L"On",

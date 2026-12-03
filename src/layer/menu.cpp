@@ -360,9 +360,10 @@ void menu_open(int64_t now) {
         // DLSS-NR on those views: with the player's nvngx_dlssnr.dll where [dlss_nr] folder says (Sim-QVFR has none).
         {
             const std::wstring folder = read_nr_settings(live.ini.c_str()).folder;
-            menu.model.launch.ownNr =
-                menu.model.launch.ownDlss && !menu.model.launch.dlssInGameChain && !menu.model.launch.fsrPc && !folder.empty() &&
-                GetFileAttributesW((folder + L"\\nvngx_dlssnr.dll").c_str()) != INVALID_FILE_ATTRIBUTES;
+            menu.model.launch.nrPage =  // the DLSS-NR page: its settings where the DLL is there, else what it needs
+                menu.model.launch.ownDlss && !menu.model.launch.dlssInGameChain && !menu.model.launch.fsrPc;
+            menu.model.launch.ownNr = menu.model.launch.nrPage && !folder.empty() &&
+                                      GetFileAttributesW((folder + L"\\nvngx_dlssnr.dll").c_str()) != INVALID_FILE_ATTRIBUTES;
         }
         if (!optimize.optimizer.running()) {  // a finished run's detail is not kept over a reopen
             optimize.shown = false;
