@@ -5689,6 +5689,23 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
             rtw.layoutFloats += src.size();
         } else {
             ++rtw.layoutFails;
+            {  // "acc rt layout verify failures:" why, by size (the share of floats changed since its last scan)
+                const size_t n = src.size();
+                int reason = 0;
+                if (layout.src.size() == n && layout.out.size() == n && layout.steps.size() == n && n) {
+                    size_t diff = 0;
+                    const uint32_t* a = reinterpret_cast<const uint32_t*>(src.data());
+                    const uint32_t* b2 = reinterpret_cast<const uint32_t*>(layout.src.data());
+                    for (size_t i = 0; i < n; ++i)
+                        diff += a[i] != b2[i] ? 1 : 0;
+                    reason = diff * 10 > n * 9 ? 3 : diff * 2 > n ? 2 : 1;
+                }
+                const size_t bytes = n * 4;
+                int cls = 0;
+                for (size_t lim = 256; cls < 7 && bytes > lim; lim *= 4)
+                    ++cls;
+                ++rtw.layoutFailBy[reason][cls];
+            }
             cbScratch.assign(src.begin(), src.end());  // (untouched; as the full scan starts)
             rtw.layoutTicks += rt::ticks() - l0;
         }
@@ -10118,6 +10135,15 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
         double t0;
         ~Clock() { windowRecordMs += qpc_ms() - t0; }
     } clock{recordT0};
+    // "acc rt two-eye recording:": the draw's time by piece (state reads, constant buffers, inputs, samplers, the rest)
+    struct RecLaps {
+        rt::Laps laps;
+        bool done = false;
+        ~RecLaps() {
+            if (!done)
+                laps.lap(rtw.recRest);
+        }
+    } rec;
     // Shaders: tessellation, geometry and class instances stay interleaved (none seen in ACC).
     ComPtr<ID3D11HullShader> hs;
     ComPtr<ID3D11DomainShader> ds;
@@ -10167,6 +10193,7 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
     BatchState& L = batch.last;  // what the list has set so far: only changes are recorded (state is mostly shared)
     const bool first = !L.valid;
     L.valid = true;
+    rec.laps.lap(rtw.recState);
     // Input assembly.
     {
         ComPtr<ID3D11InputLayout> layout;
@@ -10265,8 +10292,10 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
             std::memcpy(lastNum, nums, sizeof(nums));
         }
     };
+    rec.laps.lap(rtw.recState);  // (the input assembly's and the shaders' reads with it)
     stage_cbs(false, cbVs, vsFirst, vsNum);
     stage_cbs(true, cbPs, psFirst, psNum);
+    rec.laps.lap(rtw.recCbs);
     // Inputs: the game's resources noted (a write to one executes the list first) only where a slot changed.
     const auto stage_srvs = [&](bool pixel) {
         ID3D11ShaderResourceView* srvs[kBatchSrvs] = {};
@@ -10319,6 +10348,7 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
     };
     stage_srvs(false);
     stage_srvs(true);
+    rec.laps.lap(rtw.recSrvs);
     const auto stage_samplers = [&](bool pixel) {
         ID3D11SamplerState* samplers[kBatchSamplers] = {};
         if (pixel)
@@ -10339,6 +10369,7 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
     };
     stage_samplers(false);
     stage_samplers(true);
+    rec.laps.lap(rtw.recSamplers);
     // Rasterizer, output merger: the game's states, our targets and rectangle (the last two once per list).
     {
         ComPtr<ID3D11RasterizerState> rs;
@@ -13390,11 +13421,16 @@ void on_draw_after_cut(ID3D11DeviceContext* context, hooks::Entry entry, UINT, U
     }
     if (!cutSaved.active && !fastCut.active)
         return;
+    const uint64_t h0 = rt::ticks();
     std::lock_guard guard(mutex);
+    const uint64_t h1 = rt::ticks();
+    rtw.hookAfterLock += h1 - h0;
+    ++rtw.hookAfters;
     ObserverClock cutClock(cutHookMs);
     if (fastCut.active) {
         ObserverClock fastClock(cutFastMs);
         restore_cut_bound(context);
+        rtw.hookAfter += rt::ticks() - h1;
         return;
     }
     ObserverClock legacyClock(cutLegacyMs);
@@ -13409,7 +13445,12 @@ unsigned cutFogLogged = 0;
 bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
     if (periphery_dlaa_in_eval())
         return false;
+    const uint64_t d0 = rt::ticks();
     std::lock_guard guard(mutex);
+    struct DispatchLap {  // "acc rt cut hooks besides:" (the dispatches' cut hooks)
+        uint64_t t0;
+        ~DispatchLap() { rtw.hookDispatch += rt::ticks() - t0; }
+    } dispatchLap{d0};
     ObserverClock cutClock(cutHookMs);
     if (config.gpuGame && gpuTimer.sampling()) {
         char t[64];
@@ -16101,14 +16142,27 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     rtSlotKeepOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_slot_keep", 1, ini) != 0;
     rtSlotCheck = GetPrivateProfileIntW(L"experiment", L"acc_rt_slot_check", 0, ini) != 0;
     rtLayoutOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_layout_ops", 1, ini) != 0;
-    rtAb = GetPrivateProfileIntW(L"experiment", L"acc_rt_ab", 0, ini) != 0;
+    rtBufInfoOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_buffer_info", 1, ini) != 0;
+    rtMvrPlanOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_mvr_plan", 1, ini) != 0;
+    rtMvrStickyOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_mvr_sticky", 1, ini) != 0;
+    rtUploadReuseOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_upload_reuse", 1, ini) != 0;
+    rtRecordLeanOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_record_lean", 1, ini) != 0;
+    rtCheck = GetPrivateProfileIntW(L"experiment", L"acc_rt_check", 0, ini) != 0;
+    rtAbMode = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_ab", 0, ini)), 0, 2);
+    rtAb = rtAbMode != 0;
+    rtAbClock.phases = rtAbMode == 1 ? 3 : 2;
     simqvfr::logf("experiment: acc render-thread cuts: acc_rt_cb_memo=%d acc_rt_cache_age=%d acc_rt_cached_state=%d "
                   "acc_rt_cache_size=%d acc_rt_scan_prefilter=%d acc_rt_slot_keep=%d (acc_rt_slot_check=%d) "
-                  "acc_rt_layout_ops=%d; acc_rt_ab=%d%s", rtMemoOn ? 1 : 0, rtAgeOn ? 1 : 0, rtStateOn ? 1 : 0,
-                  rtBigOn ? 1 : 0, rtPrefilterOn ? 1 : 0, rtSlotKeepOn ? 1 : 0, rtSlotCheck ? 1 : 0,
-                  rtLayoutOn ? 1 : 0, rtAb ? 1 : 0,
-                  rtAb ? " (all of them on, then off, 30 s each from the first frame with the scene, logged as \"acc rt ab\")"
-                       : "");
+                  "acc_rt_layout_ops=%d; round 4: acc_rt_buffer_info=%d acc_rt_mvr_plan=%d acc_rt_mvr_sticky=%d "
+                  "acc_rt_upload_reuse=%d acc_rt_record_lean=%d (acc_rt_check=%d); acc_rt_ab=%d%s",
+                  rtMemoOn ? 1 : 0, rtAgeOn ? 1 : 0, rtStateOn ? 1 : 0, rtBigOn ? 1 : 0, rtPrefilterOn ? 1 : 0,
+                  rtSlotKeepOn ? 1 : 0, rtSlotCheck ? 1 : 0, rtLayoutOn ? 1 : 0, rtBufInfoOn ? 1 : 0,
+                  rtMvrPlanOn ? 1 : 0, rtMvrStickyOn ? 1 : 0, rtUploadReuseOn ? 1 : 0, rtRecordLeanOn ? 1 : 0,
+                  rtCheck ? 1 : 0, rtAbMode,
+                  rtAbMode == 1   ? " (round 4's three phases, 30 s each from the first frame with the scene: \"Round 4 OFF\", "
+                                    "\"Round 4 ON, MVR per draw\", \"Round 4 ON\"; rounds 1-3 on throughout; logged as \"acc rt ab\")"
+                  : rtAbMode == 2 ? " (every cut on, then off, 30 s each from the first frame with the scene, logged as \"acc rt ab\")"
+                                  : "");
     // Always on (MVR on an RTX 20 series or newer, SMVR elsewhere); [experiment] acc_mvr=0 turns it off (development)
     mvrOn = GetPrivateProfileIntW(L"experiment", L"acc_mvr", 1, ini) != 0;
     mvrForceSoftware = GetPrivateProfileIntW(L"experiment", L"acc_mvr_software", 0, ini) != 0;
@@ -16262,45 +16316,66 @@ struct RtAbTotals {
     uint64_t frames = 0;
     double wallMs = 0, cpuMs = 0;
 };
-RtAbTotals rtAbTotals[2];  // the session's: [0] cuts ON, [1] OFF
+RtAbTotals rtAbTotals[3];  // the session's, by phase (acc_rt_ab=2: [0] cuts ON, [1] OFF; =1: round 4's three)
 int rtSettle = 0;
 
+const char* rt_ab_phase_name(int phase) {
+    if (rtAbMode == 1)
+        return rt::round4_phase_name(phase);
+    return phase == 0 ? "cuts ON" : "cuts OFF";
+}
 static void rt_ab_switch(int phase) {
-    const char* const kName[2] = {"ON", "OFF"};
     const uint64_t f = frame.load(std::memory_order_relaxed);
     const RtPhase& p = rtPhase;
+    const int phases = rtAbClock.phases;
     if (p.frames && rtAbClock.phase >= 0) {
-        const int ended = 1 - phase;
+        const int ended = (phase + phases - 1) % phases;
         const double n = static_cast<double>(p.frames);
-        simqvfr::logf("acc rt ab: cuts %s from frame %llu; the cuts %s phase before it: %llu frames (the first 30 after "
+        simqvfr::logf("acc rt ab: %s from frame %llu; the %s phase before it: %llu frames (the first 30 after "
                       "its switch, gates and censuses left out): frame time %.2f ms, render-thread CPU in our hooks %.3f ms "
                       "a frame (observers %.3f, the cut's hooks %.3f), of it parameter buffers %.3f ms and the cut's "
                       "bound-state draws %.3f ms",
-                      kName[phase], static_cast<unsigned long long>(f), kName[ended], static_cast<unsigned long long>(p.frames),
-                      p.wallMs / n, (p.observerMs + p.cutMs) / n, p.observerMs / n, p.cutMs / n, rtScale.ms(p.cbTicks) / n,
-                      rtScale.ms(p.cutTicks) / n);
+                      rt_ab_phase_name(phase), static_cast<unsigned long long>(f), rt_ab_phase_name(ended),
+                      static_cast<unsigned long long>(p.frames), p.wallMs / n, (p.observerMs + p.cutMs) / n,
+                      p.observerMs / n, p.cutMs / n, rtScale.ms(p.cbTicks) / n, rtScale.ms(p.cutTicks) / n);
         RtAbTotals& t = rtAbTotals[ended];
         t.frames += p.frames;
         t.wallMs += p.wallMs;
         t.cpuMs += p.observerMs + p.cutMs;
-        const RtAbTotals& on = rtAbTotals[0];
-        const RtAbTotals& off = rtAbTotals[1];
-        if (on.frames && off.frames) {
-            const double cOn = on.cpuMs / static_cast<double>(on.frames), cOff = off.cpuMs / static_cast<double>(off.frames);
-            simqvfr::logf("acc rt ab: so far: cuts ON %llu frames, frame time %.2f ms, render-thread CPU %.3f ms; cuts OFF "
-                          "%llu frames, frame time %.2f ms, render-thread CPU %.3f ms; the cuts save %.3f ms a frame (%.1f%%)",
-                          static_cast<unsigned long long>(on.frames), on.wallMs / static_cast<double>(on.frames), cOn,
-                          static_cast<unsigned long long>(off.frames), off.wallMs / static_cast<double>(off.frames), cOff,
-                          cOff - cOn, cOff > 0 ? 100.0 * (cOff - cOn) / cOff : 0.0);
+        bool all = true;
+        for (int k = 0; k < phases; ++k)
+            all = all && rtAbTotals[k].frames > 0;
+        if (all) {
+            std::string line;
+            for (int k = 0; k < phases; ++k) {
+                const RtAbTotals& x = rtAbTotals[k];
+                char part[160];
+                std::snprintf(part, sizeof(part), "%s%s %llu frames, frame time %.2f ms, render-thread CPU %.3f ms",
+                              k ? "; " : "", rt_ab_phase_name(k), static_cast<unsigned long long>(x.frames),
+                              x.wallMs / static_cast<double>(x.frames), x.cpuMs / static_cast<double>(x.frames));
+                line += part;
+            }
+            const auto cpu = [](const RtAbTotals& x) { return x.cpuMs / static_cast<double>(x.frames); };
+            if (phases == 2) {
+                const double cOn = cpu(rtAbTotals[0]), cOff = cpu(rtAbTotals[1]);
+                simqvfr::logf("acc rt ab: so far: %s; the cuts save %.3f ms a frame (%.1f%%)", line.c_str(), cOff - cOn,
+                              cOff > 0 ? 100.0 * (cOff - cOn) / cOff : 0.0);
+            } else {
+                const double c0 = cpu(rtAbTotals[0]), c1 = cpu(rtAbTotals[1]), c2 = cpu(rtAbTotals[2]);
+                simqvfr::logf("acc rt ab: so far: %s; round 4 saves %.3f ms a frame (%.1f%%), of it MVR per draw to sticky "
+                              "%.3f ms", line.c_str(), c0 - c2, c0 > 0 ? 100.0 * (c0 - c2) / c0 : 0.0, c1 - c2);
+            }
         }
     } else {
-        simqvfr::logf("acc rt ab: cuts %s from frame %llu (the A/B's start: 30 s each)", kName[phase],
-                      static_cast<unsigned long long>(f));
+        simqvfr::logf("acc rt ab: %s from frame %llu (the A/B's start: 30 s each, %d phases)", rt_ab_phase_name(phase),
+                      static_cast<unsigned long long>(f), phases);
     }
     rtPhase = RtPhase{};
     rtSettle = 30;
-    simqvfr::games::test_label_set(phase == 0 ? "CPU test: cuts ON" : "CPU test: cuts OFF",
-                                   "Render-thread cuts, 30 s each (acc_rt_ab)");
+    char title[64];
+    std::snprintf(title, sizeof(title), "CPU test: %s", rt_ab_phase_name(phase));
+    simqvfr::games::test_label_set(title, rtAbMode == 1 ? "Round 4 render-thread cuts, 30 s each (acc_rt_ab)"
+                                                        : "Render-thread cuts, 30 s each (acc_rt_ab)");
 }
 
 static void rt_frame_end() {
@@ -16331,9 +16406,132 @@ static void rt_frame_end() {
     if (rtAb && (rtAbClock.phase >= 0 || (fs.frame == frame.load() && fs.base > 0))) {  // from the first scene frame
         bool switched = false;
         const int phase = rtAbClock.at(nowMs, switched);
-        if (switched)
+        if (switched) {
+            sticky_flush(kStickyFrameEnd);  // (a phase may turn acc_rt_mvr_sticky off)
             rt_ab_switch(phase);
-        rtCutsNow = phase == 0;
+        }
+        if (rtAbMode == 1) {  // round 4's phases; rounds 1-3 on throughout
+            rtCutsNow = true;
+            rt4Now = rt::round4_phase(phase);
+        } else {
+            rtCutsNow = phase == 0;
+            rt4Now = rt::Round4Phase{};
+        }
+    }
+}
+
+// Round 4's lines in the 900-frame block (each starts with its words, for a search): "acc rt round 4:", "acc rt check:",
+// "acc rt layout verify failures:", "acc rt cut hooks besides:", "acc rt two-eye recording:"
+static void rt_round4_log(double n) {
+    const RtWindow& w = rtw;
+    const auto per = [n](uint64_t c) { return static_cast<double>(c) / n; };
+    const auto ms = [n](uint64_t t) { return rtScale.ms(t) / n; };
+    const auto us = [](uint64_t t, uint64_t k) { return k ? rtScale.ms(t) * 1000 / static_cast<double>(k) : 0.0; };
+    simqvfr::logf("acc rt round 4: keys now buffer_info %d, mvr_plan %d, mvr_sticky %d, upload_reuse %d, record_lean %d%s%s; "
+                  "buffer_info: %.1f two-eye slot looks a frame (%.2f us each, %.1f kept as nothing to do, %.1f answers kept), "
+                  "View tests %.1f made, %.1f kept; mvr_plan: %.1f plans a frame (%.2f us each, %.1f resolved again), boxes "
+                  "decided once %.1f times; mvr_sticky: %.1f MVR draws kept their state, %.1f sets left out, %.1f put backs "
+                  "(%.2f us each); upload_reuse: %.1f refilled (%.2f us each) against %.1f made (%.2f us each), %.1f "
+                  "refused, %zu let-go buffers held; record_lean: %.1f draws recorded, %.1f views' resources from the cache",
+                  rt_bufinfo() ? 1 : 0, rt_mvr_plan() ? 1 : 0, rt_mvr_sticky() ? 1 : 0, rt_upload_reuse() ? 1 : 0,
+                  rt_record_lean() ? 1 : 0, rtAbMode == 1 ? ", A/B phase " : "",
+                  rtAbMode == 1 && rtAbClock.phase >= 0 ? rt::round4_phase_name(rtAbClock.phase) : "",
+                  per(w.infoSlotLooks), us(w.infoTicks, w.infoSlotLooks), per(w.infoNoneHits), per(w.infoNoneSet),
+                  per(w.infoViewTests), per(w.infoViewCached), per(w.planHits + w.planMisses),
+                  us(w.planTicks, w.planHits + w.planMisses), per(w.planMisses), per(w.boxesSkipped), per(w.stickyKept),
+                  per(w.stickySetsSkipped), per(w.stickyFlushes), us(w.stickyFlushTicks, w.stickyFlushes), per(w.reuses),
+                  us(w.reuseTicks, w.reuses), per(w.uploads), us(w.uploadTicks, w.uploads), per(w.reuseRefused), cbFreeCount,
+                  per(w.recDraws), per(w.recCached));
+    if (w.stickyFlushes) {
+        std::string why;
+        for (int k = 0; k < kStickyWhyCount; ++k)
+            if (w.flushWhy[k]) {
+                char part[96];
+                std::snprintf(part, sizeof(part), "%s%s %.1f", why.empty() ? "" : ", ", kStickyWhy[k], per(w.flushWhy[k]));
+                why += part;
+            }
+        simqvfr::logf("acc rt round 4: mvr_sticky's put backs a frame, by what came next: %s", why.c_str());
+    }
+    if (rtCheck) {
+        const rt::DiffNotes* const notes[5] = {&rtCheckInfo, &rtCheckPlan, &rtCheckSticky, &rtCheckUpload, &rtCheckRecord};
+        const char* const names[5] = {"buffer_info", "mvr_plan", "mvr_sticky", "upload_reuse", "record_lean"};
+        std::string line;
+        for (int k = 0; k < 5; ++k) {
+            char part[96];
+            std::snprintf(part, sizeof(part), "%s%s checked %llu, differ %llu", k ? "; " : "", names[k],
+                          static_cast<unsigned long long>(notes[k]->checked), static_cast<unsigned long long>(notes[k]->differ));
+            line += part;
+        }
+        simqvfr::logf("acc rt check: since the start (every 64th use made the old way too): %s", line.c_str());
+        static unsigned printed[5] = {};
+        for (int k = 0; k < 5; ++k)
+            for (; printed[k] < notes[k]->kept; ++printed[k])
+                simqvfr::logf("acc rt check: %s differs (%u of the first %u): %s", names[k], printed[k] + 1,
+                              rt::DiffNotes::kKeep, notes[k]->first[printed[k]].c_str());
+    }
+    {  // the layout scans' failures: the five most a frame
+        static const char* const kReason[4] = {"its entry sized apart", "25-50% of the floats changed",
+                                               "50-90% of the floats changed", "over 90% of the floats changed"};
+        static const char* const kSize[8] = {"<=256 B", "<=1 KB", "<=4 KB", "<=16 KB", "<=64 KB", "<=256 KB", "<=1 MB", "larger"};
+        struct Row {
+            uint64_t count;
+            int reason, size;
+        };
+        std::vector<Row> rows;
+        for (int r = 0; r < 4; ++r)
+            for (int z = 0; z < 8; ++z)
+                if (w.layoutFailBy[r][z])
+                    rows.push_back({w.layoutFailBy[r][z], r, z});
+        std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.count > b.count; });
+        std::string line;
+        for (size_t k = 0; k < rows.size() && k < 5; ++k) {
+            char part[128];
+            std::snprintf(part, sizeof(part), "%s%s, %s: %.1f a frame", k ? "; " : "", kReason[rows[k].reason],
+                          kSize[rows[k].size], per(rows[k].count));
+            line += part;
+        }
+        simqvfr::logf("acc rt layout verify failures: %.1f a frame (the full scan made instead); the most: %s",
+                      per(w.layoutFails), line.empty() ? "none" : line.c_str());
+    }
+    {  // the cut's hooks outside the bound-state path, and the clocks' own cost
+        static double tickNs = -1, qpcNs = -1;
+        if (tickNs < 0) {
+            const double q0 = qpc_ms();
+            const uint64_t t0 = rt::ticks();
+            uint64_t sink = 0;
+            for (int i = 0; i < 1000; ++i)
+                sink += rt::ticks();
+            const uint64_t t1 = rt::ticks();
+            const double q1 = qpc_ms();
+            double qs = 0;
+            for (int i = 0; i < 1000; ++i)
+                qs += qpc_ms();
+            const double q2 = qpc_ms();
+            tickNs = rtScale.ms(t1 - t0) * 1e6 / 1000 + (sink == 1 ? 1e-9 : 0);
+            qpcNs = (q2 - q1) * 1e6 / 1000 + (qs == 0 ? 1e-9 : 0);
+            (void)q0;
+        }
+        const uint64_t restBefore = w.hookBefore > w.hookNewFrame + w.hookGpu ? w.hookBefore - w.hookNewFrame - w.hookGpu : 0;
+        const uint64_t restorePieces = w.cutRestore + w.cutNvOff;
+        const uint64_t restAfter = w.hookAfter > restorePieces ? w.hookAfter - restorePieces : 0;
+        // QPC reads: each ObserverClock reads it twice; a draw's cut hooks hold four (before) and four (after)
+        const double clocks = (static_cast<double>(w.hookDraws + w.hookAfters) * 4 + windowObserverCalls * 2) / n;
+        simqvfr::logf("acc rt cut hooks besides: per frame the lock %.3f ms (before %.1f, after %.1f a frame), "
+                      "new_frame_if_needed %.3f ms, the GPU timer's labels %.3f ms, the draw hook's rest %.3f ms, the "
+                      "after hook's rest %.3f ms, the dispatches' cut hooks %.3f ms; on_bind %.3f ms (%.1f binds), "
+                      "viewports/scissors hooks %.3f ms (%.1f); the clocks: a tick read %.1f ns, a QPC read %.1f ns, "
+                      "%.0f QPC reads a frame in the observers' clocks = %.3f ms",
+                      ms(w.hookLock + w.hookAfterLock), per(w.hookDraws), per(w.hookAfters), ms(w.hookNewFrame),
+                      ms(w.hookGpu), ms(restBefore), ms(restAfter), ms(w.hookDispatch), ms(w.hookBind), per(w.hookBinds),
+                      ms(w.hookVp), per(w.hookVps), tickNs, qpcNs, clocks, clocks * qpcNs / 1e6);
+    }
+    {
+        const uint64_t d = w.recDraws;
+        simqvfr::logf("acc rt two-eye recording: %.1f draws a frame, us a draw: state reads %.2f (shaders, targets, input "
+                      "assembly), constant buffers %.2f (mirrors mapped), inputs %.2f, samplers %.2f, the rest %.2f "
+                      "(rasterizer, blend, depth, the draw); record_lean %s",
+                      per(d), us(w.recState, d), us(w.recCbs, d), us(w.recSrvs, d), us(w.recSamplers, d), us(w.recRest, d),
+                      rt_record_lean() ? "on" : "off");
     }
 }
 
@@ -16409,6 +16607,7 @@ static void rt_window_log(double n) {
                       us(w.cutNvOff, mvr), ms(cutT), std::max(0.0, cutFastMs / n - ms(cutT)),
                       std::max(0.0, (cutHookMs - cutFastMs) / n));
     }
+    rt_round4_log(n);
     rtw = RtWindow{};
     rtLastCb = rtLastCutTicks = 0;
 }
