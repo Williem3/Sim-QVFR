@@ -21,26 +21,19 @@ set(SIM_QVFR_PCH <algorithm> <atomic> <cmath> <cstdint> <cstdio> <cstring> <file
 # The release this code is headed for: the About pane names it, and package.ps1 uses it when -Version is left out.
 set(SIM_QVFR_RELEASE "2.0.0")
 set(SIM_QVFR_VERSION "dev" CACHE STRING "Version shown by the launcher (package.ps1 sets it)")
-# The release channel (docs/architecture/mod-manager-plan.md "Nightly channel"): stable, or nightly (package.ps1 -Nightly).
-# A nightly launcher's update check looks only at sqvfr-nightly-*.zip packages, a stable one only at sim-qvfr-*.zip.
+# The release channel: stable, or nightly (package.ps1 -Nightly). Since 2.0.0 it names the package only: a stable
+# launcher's update check looks only at sim-qvfr-*.zip packages, a nightly one only at sqvfr-nightly-*.zip. Every build
+# has the same features (the games as mods, the game picker and More games, going back to the previous release,
+# developer mode): the mod line became the release with 2.0.0, and the nightly is no longer kept up beside it.
 set(SIM_QVFR_CHANNEL "stable" CACHE STRING "Release channel: stable or nightly (package.ps1 -Nightly sets nightly)")
 set_property(CACHE SIM_QVFR_CHANNEL PROPERTY STRINGS stable nightly)
 if(NOT SIM_QVFR_CHANNEL MATCHES "^(stable|nightly)$")
   message(FATAL_ERROR "SIM_QVFR_CHANNEL must be stable or nightly, not '${SIM_QVFR_CHANNEL}'")
 endif()
-# What only a nightly build has (the launcher's game picker and More games, Go back to stable): compiled out of a stable
-# one. Developer mode (src/mod_api/mod_trust.h) is in every build.
-if(SIM_QVFR_CHANNEL STREQUAL "nightly")
-  add_compile_definitions(SIM_QVFR_NIGHTLY=1)
-endif()
-# The games (docs/architecture/mod-manager-plan.md): in a nightly build each is only its own mod DLL, mods/<id>/, never
-# in the core; a stable build keeps every one in the core. Set by the channel alone: SIM_QVFR_<GAME>_AS_MOD below
-# follow it (a -D of one of them is ignored, so the two lines never mix).
-if(SIM_QVFR_CHANNEL STREQUAL "nightly")
-  set(SIM_QVFR_GAMES_AS_MODS ON)
-else()
-  set(SIM_QVFR_GAMES_AS_MODS OFF)
-endif()
+# The games (docs/architecture/mod-manager-plan.md): each is only its own mod DLL, mods/<id>/, never in the core, in
+# every build since 2.0.0 (Sim-QVFR's own games too). SIM_QVFR_<GAME>_AS_MOD below follow this one switch (a -D of one
+# of them is ignored, so no build mixes the two).
+set(SIM_QVFR_GAMES_AS_MODS ON)
 foreach(_game SCS XPLANE ACE LMU RF2 ACC)
   unset(SIM_QVFR_${_game}_AS_MOD CACHE)
   set(SIM_QVFR_${_game}_AS_MOD ${SIM_QVFR_GAMES_AS_MODS})

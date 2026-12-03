@@ -756,8 +756,8 @@ void skip_release(bool skip);
 void start_restore();
 // A nightly's Go back to stable: the newest stable release looked up, asked first, then installed over the nightly
 // (install.h dropOld: the nightly's own mods into the backup; each game's settings carried, settings_per_game).
-void start_go_stable();
-void go_stable_found(UpdateResult* r);
+void start_go_previous();
+void go_previous_found(UpdateResult* r);
 // Settings from an older Sim-QVFR (settings_upgrade_ui.cpp): the notice of what came along, once, or on a first start
 // with fresh settings the offer to import them; false when neither shows (`then` once the notice is closed).
 bool show_settings_upgrade_note(std::function<void()> then);

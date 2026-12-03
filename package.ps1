@@ -16,15 +16,17 @@
 # SDK 2.x: Kits\FidelityFX\..., never in this repository) and ships AMD's signed amd_fidelityfx_loader_dx12.dll and
 # amd_fidelityfx_upscaler_dx12.dll from its bin\ beside the layer (AMD's signatures kept), AMD's licence
 # (Kits\FidelityFX\docs\license.md) in licenses\. Optional: without it the layer has no FSR.
-# -Nightly packages the nightly line (docs/architecture/mod-manager-plan.md "Nightly channel"): the version becomes
-# <release>-nightly (the release's numbers from -Version, else SIM_QVFR_RELEASE's; set by hand, no date: raise the
-# release for the next signed nightly, tools\publish-nightly.ps1 refuses one already tagged), the
-# launcher's update channel nightly (it looks only at sqvfr-nightly-*.zip, and stable launchers never at those), the
-# SCS games, X-Plane, ACE, LMU, rF2 and ACC their own mods, and the zip dist\sqvfr-nightly-<release>.zip: the core only
+# Since 2.0.0 every package is the mod line's: the SCS games, X-Plane, ACE, LMU, rF2 and ACC are their own mods, and
+# the zip dist\sim-qvfr-<version>.zip (the name launchers' update checks take, 1.2.x ones too) is the core only
 # (no mods\, none in its SHA256.txt). Players pick their games from the mods index at the first start; each mod is
 # built, signed (with -Sign) and zipped on its own, dist\sqvfr-mod-<id>-<version>.zip, for its release.
+# The SDK zip (dist\sqvfr-sdk-<version>.zip) is made with it.
+# -Nightly names it as a nightly instead (no longer kept up beside the release): the version becomes <release>-nightly
+# (the release's numbers from -Version, else SIM_QVFR_RELEASE's), the launcher's update channel nightly (it looks only
+# at sqvfr-nightly-*.zip, and stable launchers never at those), the zip dist\sqvfr-nightly-<release>.zip. Nothing else
+# differs.
 # -IncludeMods (local test packages only; publish-nightly.ps1 refuses it): mods\ in the package too, as before.
-# -Installer (with -Nightly): also sim-qvfr-setup-<release>.exe, the package's files as a per-user install (Inno Setup 6,
+# -Installer: also sim-qvfr-setup-<release>.exe, the package's files as a per-user install (Inno Setup 6,
 # packaging\installer\sim-qvfr.iss; its ISCC.exe must be installed: https://jrsoftware.org/isdl.php). Signed with -Sign,
 # its uninstaller too. Never named sim-qvfr-*.zip: no launcher's update check takes it.
 # -TestBuild (local test packages only, never with -Sign): CMake SIM_QVFR_TEST_BUILD, so the launcher may take the
@@ -39,16 +41,14 @@ param([string]$Version = '',
       [string[]]$SkipTest = @(),  # test builds only: ctest names left out of the run (VERSION.txt says so)
       [switch]$Sign,
       [switch]$Nightly,
-      [switch]$IncludeMods,  # local test packages only: mods\ inside the nightly package too
+      [switch]$IncludeMods,  # local test packages only: mods\ inside the package too
       [switch]$TestBuild,    # local test packages only: SIM_QVFR_TEST_BUILD (the game picker's local stand-in)
-      [switch]$Installer,    # with -Nightly: also sim-qvfr-setup-<release>.exe (Inno Setup 6)
+      [switch]$Installer,    # also sim-qvfr-setup-<release>.exe (Inno Setup 6)
       [switch]$NoScan,  # local builds only: skips the Windows Defender scan before zipping
       [string]$CertificateThumbprint = '4683DA63C881A76D5A1E803751B481F621ADF9C1',  # Certum, until 2027-11-04
       [string]$TimestampUrl = 'http://time.certum.pl')
 $ErrorActionPreference = 'Stop'
-if ($IncludeMods -and -not $Nightly) { throw '-IncludeMods is for nightly test packages (-Nightly)' }
 if ($TestBuild -and $Sign) { throw '-TestBuild is never signed: a test package is for trying things on this PC' }
-if ($Installer -and -not $Nightly) { throw '-Installer is for the nightly (-Nightly): the core-only package it installs' }
 if ($Installer -and $IncludeMods) { throw '-Installer installs the core only: not with -IncludeMods' }
 # Inno Setup 6's compiler, checked before anything is built.
 $iscc = ''
@@ -215,7 +215,7 @@ try {
         # Never the local analysis tools, whatever the environment says (SIM_QVFR_LOCAL_DIR).
         $env:SIM_QVFR_LOCAL_DIR = $null
         $configure = @('-S', $src, '-B', (Join-Path $src 'build'), '-G', 'Ninja Multi-Config', "-DSIM_QVFR_VERSION=$Version ($short)",
-                       '-DSIM_QVFR_LOCAL_DIR=', "-DSIM_QVFR_CHANNEL=$channel")  # nightly: every game its own mod DLL
+                       '-DSIM_QVFR_LOCAL_DIR=', "-DSIM_QVFR_CHANNEL=$channel")  # the package's name only: every game is its own mod DLL
         if ($NgxSdk) { $configure += "-DNGX_SDK_DIR=$NgxSdk" }
         $configure += "-DSIM_QVFR_TEST_BUILD=$(if ($TestBuild) { 'ON' } else { 'OFF' })"
         $configure += "-DFFX_SDK_DIR=$FfxSdk"  # empty: no FSR (a local FFX_SDK_DIR never leaks in)
@@ -278,7 +278,7 @@ try {
     foreach ($source in $files.Keys) {
         Copy-Item -LiteralPath (Join-Path $work $source) -Destination (Join-Path $stage $files[$source])
     }
-    # The nightly's game mods: first-party only, each from this build (mods\<id>\, src/mod_api). A stable package has none.
+    # Sim-QVFR's own game mods, each from this build (mods\<id>\, src/mod_api).
     $firstPartyMods = @('mods\scs\sim-qvfr-scs.dll', 'mods\scs\mod.json', 'mods\scs\layout.json',
                         'mods\xplane\sim-qvfr-xplane.dll', 'mods\xplane\mod.json', 'mods\xplane\layout.json',
                         'mods\ace\sim-qvfr-ace.dll', 'mods\ace\mod.json', 'mods\ace\layout.json',
@@ -286,23 +286,21 @@ try {
                         'mods\rf2\sim-qvfr-rf2.dll', 'mods\rf2\mod.json', 'mods\rf2\layout.json',
                         'mods\acc\sim-qvfr-acc.dll', 'mods\acc\mod.json', 'mods\acc\layout.json',
                         'mods\acc\settings.json')
-    if ($Nightly) {
-        foreach ($file in $firstPartyMods) {
-            $target = Join-Path $stage $file
-            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
-            Copy-Item -LiteralPath (Join-Path $work "build\Release\$file") -Destination $target
-        }
-        # Each mod keeps its own version (its mod.json in src/games/<game>/: bumped when that mod is released on its own,
-        # tools/publish-mod.ps1); the package stamps the SDK it was built with. A first-party mod.json must have a
-        # version and the oldest Sim-QVFR it needs (minSimQvfr), or the package stops.
-        foreach ($manifest in ($firstPartyMods | Where-Object { $_ -like '*mod.json' })) {
-            $path = Join-Path $stage $manifest
-            $text = [IO.File]::ReadAllText($path)
-            if ($text -notmatch '"version"\s*:\s*"\d+\.\d+\.\d+[^"]*"') { throw "$manifest has no version of its own (""version"": ""1.0.0"")" }
-            if ($text -notmatch '"minSimQvfr"\s*:\s*"\d[^"]*"') { throw "$manifest has no minSimQvfr (the oldest Sim-QVFR it needs)" }
-            $text = $text -replace '("version"\s*:\s*"[^"]*")', ('$1, "sdk": "' + $Version + '"')
-            [IO.File]::WriteAllText($path, $text)
-        }
+    foreach ($file in $firstPartyMods) {
+        $target = Join-Path $stage $file
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+        Copy-Item -LiteralPath (Join-Path $work "build\Release\$file") -Destination $target
+    }
+    # Each mod keeps its own version (its mod.json in src/games/<game>/: bumped when that mod is released on its own,
+    # tools/publish-mod.ps1); the package stamps the SDK it was built with. A first-party mod.json must have a
+    # version and the oldest Sim-QVFR it needs (minSimQvfr), or the package stops.
+    foreach ($manifest in ($firstPartyMods | Where-Object { $_ -like '*mod.json' })) {
+        $path = Join-Path $stage $manifest
+        $text = [IO.File]::ReadAllText($path)
+        if ($text -notmatch '"version"\s*:\s*"\d+\.\d+\.\d+[^"]*"') { throw "$manifest has no version of its own (""version"": ""1.0.0"")" }
+        if ($text -notmatch '"minSimQvfr"\s*:\s*"\d[^"]*"') { throw "$manifest has no minSimQvfr (the oldest Sim-QVFR it needs)" }
+        $text = $text -replace '("version"\s*:\s*"[^"]*")', ('$1, "sdk": "' + $Version + '"')
+        [IO.File]::WriteAllText($path, $text)
     }
     # Nothing under mods\ but this build's own mods: a file from anywhere else would be zipped, and its DLL signed, as ours.
     $modsStaged = Join-Path $stage 'mods'
@@ -368,9 +366,9 @@ try {
     if ($Sign) {
         # Signed before SHA256.txt is written, so its hashes are of the signed files. Ours only: nvngx_dlss.dll keeps
         # NVIDIA's signature.
-        # The nightly's first-party mod DLLs too: the guard above made sure mods\ holds nothing else.
+        # The first-party mod DLLs too: the guard above made sure mods\ holds nothing else.
         $ours = @('sim-qvfr-launcher.exe', 'layer\sim-qvfr.dll')
-        if ($Nightly) { $ours += $firstPartyMods | Where-Object { $_ -like '*.dll' } }
+        $ours += $firstPartyMods | Where-Object { $_ -like '*.dll' }
         $binaries = $ours | ForEach-Object { Join-Path $stage $_ }
         foreach ($binary in $binaries) {
             Invoke-Native "signing $binary" {
@@ -382,18 +380,16 @@ try {
     }
     $dlssLine = if ($NgxSdk) { "DLSS: built with NVIDIA's DLSS SDK $dlssSdk, its nvngx_dlss.dll $dlssVersion included" } else { 'DLSS: not built in' }
     $versionText = "Sim-QVFR $Version`r`ncommit $hash`r`n$dlssLine"
-    if ($Nightly) {
-        $versionText += "`r`nchannel: nightly (game mods: $(($firstPartyMods | Where-Object { $_ -like '*.dll' }) -join ', '))"
-        $versionText += $(if ($IncludeMods) { "`r`nmods: in this package (a test package, -IncludeMods)" } else { "`r`nmods: none (core only; each from its own release)" })
-    }
+    $versionText += "`r`nchannel: $channel (game mods: $(($firstPartyMods | Where-Object { $_ -like '*.dll' }) -join ', '))"
+    $versionText += $(if ($IncludeMods) { "`r`nmods: in this package (a test package, -IncludeMods)" } else { "`r`nmods: none (core only; each from its own release)" })
     if ($TestBuild) { $versionText += "`r`ntest build: the game picker may read a local stand-in (test-releases.txt beside the launcher); never published" }
     if ($FfxSdk) { $versionText += "`r`nFSR (experiment): AMD's $($fsrVersions -join ', ') included" }
     if ($SkipTest) { $versionText += "`r`ntests skipped: $($SkipTest -join ', ')" }
     Set-Content -LiteralPath (Join-Path $stage 'VERSION.txt') -Value $versionText -Encoding ASCII
-    # The nightly's mods out of the package (core only) unless -IncludeMods: built, checked and signed above, then kept
+    # The mods out of the package (core only) unless -IncludeMods: built, checked and signed above, then kept
     # beside it for their own zips below. The package's SHA256.txt then lists no mods\.
     $modsRoot = $stage
-    if ($Nightly -and -not $IncludeMods) {
+    if (-not $IncludeMods) {
         $modsRoot = "$stage.mods"  # beside it (the same drive: a move), removed once the mods are zipped
         New-Item -ItemType Directory -Force -Path $modsRoot | Out-Null
         Move-Item -LiteralPath (Join-Path $stage 'mods') -Destination (Join-Path $modsRoot 'mods')
@@ -438,96 +434,94 @@ try {
     }
     # Each first-party mod on its own too (src/launcher/mod_update.h): sqvfr-mod-<id>-<version>.zip, the mod folder's
     # (signed) files and their SHA256.txt, for a release tagged mod-<id>-v<version>.
-    if ($Nightly) {
-        $modIds = $firstPartyMods | ForEach-Object { ($_ -split '\\')[1] } | Sort-Object -Unique
-        foreach ($id in $modIds) {
-            $modFolder = Join-Path $modsRoot "mods\$id"
-            Get-ChildItem -LiteralPath $modFolder -Recurse -File | Where-Object { $_.Name -ne 'SHA256.txt' } |
-                Sort-Object FullName | ForEach-Object {
-                    $relative = $_.FullName.Substring($modFolder.Length).TrimStart('\', '/').Replace('\', '/')
-                    '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash, $relative
-                } | Set-Content -LiteralPath (Join-Path $modFolder 'SHA256.txt') -Encoding ASCII
-            $modVersion = (Get-Content -LiteralPath (Join-Path $modFolder 'mod.json') -Raw | ConvertFrom-Json).version
-            $modArchive = Join-Path (Split-Path -Parent $archive) "sqvfr-mod-$id-$modVersion.zip"
-            Compress-Archive -Path (Join-Path $modFolder '*') -DestinationPath $modArchive
-            Remove-Item -LiteralPath (Join-Path $modFolder 'SHA256.txt')
-            Write-Output "Mod archive:     $modArchive"
-        }
-        if ($modsRoot -ne $stage) { Remove-Item -LiteralPath $modsRoot -Recurse -Force }
-        # The mod SDK (sdk/README.md): sdk\ as committed, with the core's ABI headers in its include\.
-        $sdkStage = Join-Path ([System.IO.Path]::GetTempPath()) "sqvfr-sdk-$Version"
-        if (Test-Path -LiteralPath $sdkStage) { Remove-Item -LiteralPath $sdkStage -Recurse -Force }
-        Copy-Item -LiteralPath (Join-Path $work 'sdk') -Destination $sdkStage -Recurse
-        New-Item -ItemType Directory -Force -Path (Join-Path $sdkStage 'include') | Out-Null
-        foreach ($header in 'mod_api.h', 'mod.hpp', 'mod_status.hpp') {
-            Copy-Item -LiteralPath (Join-Path $work "src\mod_api\$header") -Destination (Join-Path $sdkStage 'include')
-        }
-        # OpenXR's headers (Khronos, Apache-2.0 OR MIT) for the demo game (examples\demo-game), with their licences.
-        Copy-Item -LiteralPath (Join-Path $work 'third_party\openxr\include\openxr') -Destination (Join-Path $sdkStage 'include') -Recurse
-        New-Item -ItemType Directory -Force -Path (Join-Path $sdkStage 'licenses') | Out-Null
-        Copy-Item -LiteralPath (Join-Path $work 'third_party\openxr\LICENSE') -Destination (Join-Path $sdkStage 'licenses\OpenXR-LICENSE.txt')
-        if (Test-Path -LiteralPath (Join-Path $work 'third_party\openxr\LICENSES')) {
-            Get-ChildItem -LiteralPath (Join-Path $work 'third_party\openxr\LICENSES') -File | ForEach-Object {
-                Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $sdkStage "licenses\OpenXR-$($_.Name)")
-            }
-        }
-        Set-Content -LiteralPath (Join-Path $sdkStage 'VERSION') -Value $Version -Encoding ASCII  # stamped into each mod.json
-        # The debug symbols of what this package ships (public symbols: CMakeLists.txt sim_qvfr_public_pdb), so an
-        # author's debugger or crash dump names Sim-QVFR's frames: sdk\symbols\<the binary's own path in the package>.
-        # The stripped PDBs (<name>.public.pdb: public symbols and frame data), each under the name its binary asks for.
-        $symbols = @{ 'layer\sim-qvfr.pdb' = 'sim-qvfr.public.pdb'; 'sim-qvfr-launcher.pdb' = 'sim-qvfr-launcher.public.pdb' }
-        foreach ($mod in ($firstPartyMods | Where-Object { $_ -like '*.dll' })) {
-            $symbols[[IO.Path]::ChangeExtension($mod, '.pdb')] = [IO.Path]::ChangeExtension($mod, '.public.pdb')
-        }
-        $latin1 = [Text.Encoding]::GetEncoding(28591)
-        foreach ($entry in $symbols.GetEnumerator()) {
-            $from = Join-Path (Join-Path $work 'build\Release') $entry.Value
-            if (-not (Test-Path -LiteralPath $from)) { throw "No debug symbols for the SDK: $from" }
-            # Nothing of the build machine's user in what ships: built on its own drive letter (above).
-            $bytes = [IO.File]::ReadAllBytes($from)
-            foreach ($text in $latin1.GetString($bytes), [Text.Encoding]::Unicode.GetString($bytes)) {
-                if ($text.IndexOf($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
-                    $text.IndexOf("\$env:USERNAME\", [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                    throw "The debug symbols name this machine's user folder: $from"
-                }
-            }
-            $to = Join-Path (Join-Path $sdkStage 'symbols') $entry.Key
-            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $to) | Out-Null
-            Copy-Item -LiteralPath $from -Destination $to
-        }
-        $sdkArchive = Join-Path (Split-Path -Parent $archive) "sqvfr-sdk-$Version.zip"
-        Compress-Archive -Path $sdkStage -DestinationPath $sdkArchive
-        Remove-Item -LiteralPath $sdkStage -Recurse -Force
-        # The SDK proves itself: the example mod built from the zip alone, outside the repository, as sdk\README.md says
-        # an author does it. A package whose SDK can't build its own example isn't made.
-        $selfTest = Join-Path ([System.IO.Path]::GetTempPath()) ('sqvfr-sdk-selftest-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
-        try {
-            Expand-Archive -LiteralPath $sdkArchive -DestinationPath $selfTest
-            $sdkRoot = Join-Path $selfTest "sqvfr-sdk-$Version"
-            if (-not (Test-Path -LiteralPath (Join-Path $sdkRoot 'include\mod_api.h'))) { throw "The SDK zip has no include\mod_api.h at its root folder" }
-            $example = Join-Path $sdkRoot 'examples\hello'
-            $exampleBuild = Join-Path $selfTest 'build'
-            Invoke-Native 'SDK self-test configure' { cmake -S $example -B $exampleBuild -A x64 } | Out-Null
-            Invoke-Native 'SDK self-test build' { cmake --build $exampleBuild --config Release --target sqvfr_mod_zip_hello } | Out-Null
-            $built = Get-ChildItem -LiteralPath $exampleBuild -Filter 'sqvfr-mod-hello-*.zip' -File
-            if (-not $built) { throw 'SDK self-test: the example built no sqvfr-mod-hello-*.zip' }
-            Write-Host "  SDK self-test: examples\hello built from the SDK zip alone ($($built[0].Name))"
-            # The demo game and its mod (the new-game walkthrough), from the zip alone too.
-            $demoGame = Join-Path $selfTest 'build-game'
-            Invoke-Native 'SDK self-test configure (demo game)' { cmake -S (Join-Path $sdkRoot 'examples\demo-game') -B $demoGame -A x64 } | Out-Null
-            Invoke-Native 'SDK self-test build (demo game)' { cmake --build $demoGame --config Release } | Out-Null
-            if (-not (Test-Path -LiteralPath (Join-Path $demoGame 'Release\SqvfrDemoGame.exe'))) { throw 'SDK self-test: no SqvfrDemoGame.exe' }
-            $demoMod = Join-Path $selfTest 'build-mod'
-            Invoke-Native 'SDK self-test configure (demo mod)' { cmake -S (Join-Path $sdkRoot 'examples\demo-mod') -B $demoMod -A x64 } | Out-Null
-            Invoke-Native 'SDK self-test build (demo mod)' { cmake --build $demoMod --config Release --target sqvfr_mod_zip_demo } | Out-Null
-            $demoZip = Get-ChildItem -LiteralPath $demoMod -Filter 'sqvfr-mod-sqvfr-demo-*.zip' -File
-            if (-not $demoZip) { throw 'SDK self-test: the demo mod built no sqvfr-mod-sqvfr-demo-*.zip' }
-            Write-Host "  SDK self-test: examples\demo-game and examples\demo-mod built from the SDK zip alone ($($demoZip[0].Name))"
-        } finally {
-            Remove-Item -LiteralPath $selfTest -Recurse -Force -ErrorAction SilentlyContinue
-        }
-        Write-Output "SDK archive:     $sdkArchive"
+    $modIds = $firstPartyMods | ForEach-Object { ($_ -split '\\')[1] } | Sort-Object -Unique
+    foreach ($id in $modIds) {
+        $modFolder = Join-Path $modsRoot "mods\$id"
+        Get-ChildItem -LiteralPath $modFolder -Recurse -File | Where-Object { $_.Name -ne 'SHA256.txt' } |
+            Sort-Object FullName | ForEach-Object {
+                $relative = $_.FullName.Substring($modFolder.Length).TrimStart('\', '/').Replace('\', '/')
+                '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash, $relative
+            } | Set-Content -LiteralPath (Join-Path $modFolder 'SHA256.txt') -Encoding ASCII
+        $modVersion = (Get-Content -LiteralPath (Join-Path $modFolder 'mod.json') -Raw | ConvertFrom-Json).version
+        $modArchive = Join-Path (Split-Path -Parent $archive) "sqvfr-mod-$id-$modVersion.zip"
+        Compress-Archive -Path (Join-Path $modFolder '*') -DestinationPath $modArchive
+        Remove-Item -LiteralPath (Join-Path $modFolder 'SHA256.txt')
+        Write-Output "Mod archive:     $modArchive"
     }
+    if ($modsRoot -ne $stage) { Remove-Item -LiteralPath $modsRoot -Recurse -Force }
+    # The mod SDK (sdk/README.md): sdk\ as committed, with the core's ABI headers in its include\.
+    $sdkStage = Join-Path ([System.IO.Path]::GetTempPath()) "sqvfr-sdk-$Version"
+    if (Test-Path -LiteralPath $sdkStage) { Remove-Item -LiteralPath $sdkStage -Recurse -Force }
+    Copy-Item -LiteralPath (Join-Path $work 'sdk') -Destination $sdkStage -Recurse
+    New-Item -ItemType Directory -Force -Path (Join-Path $sdkStage 'include') | Out-Null
+    foreach ($header in 'mod_api.h', 'mod.hpp', 'mod_status.hpp') {
+        Copy-Item -LiteralPath (Join-Path $work "src\mod_api\$header") -Destination (Join-Path $sdkStage 'include')
+    }
+    # OpenXR's headers (Khronos, Apache-2.0 OR MIT) for the demo game (examples\demo-game), with their licences.
+    Copy-Item -LiteralPath (Join-Path $work 'third_party\openxr\include\openxr') -Destination (Join-Path $sdkStage 'include') -Recurse
+    New-Item -ItemType Directory -Force -Path (Join-Path $sdkStage 'licenses') | Out-Null
+    Copy-Item -LiteralPath (Join-Path $work 'third_party\openxr\LICENSE') -Destination (Join-Path $sdkStage 'licenses\OpenXR-LICENSE.txt')
+    if (Test-Path -LiteralPath (Join-Path $work 'third_party\openxr\LICENSES')) {
+        Get-ChildItem -LiteralPath (Join-Path $work 'third_party\openxr\LICENSES') -File | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $sdkStage "licenses\OpenXR-$($_.Name)")
+        }
+    }
+    Set-Content -LiteralPath (Join-Path $sdkStage 'VERSION') -Value $Version -Encoding ASCII  # stamped into each mod.json
+    # The debug symbols of what this package ships (public symbols: CMakeLists.txt sim_qvfr_public_pdb), so an
+    # author's debugger or crash dump names Sim-QVFR's frames: sdk\symbols\<the binary's own path in the package>.
+    # The stripped PDBs (<name>.public.pdb: public symbols and frame data), each under the name its binary asks for.
+    $symbols = @{ 'layer\sim-qvfr.pdb' = 'sim-qvfr.public.pdb'; 'sim-qvfr-launcher.pdb' = 'sim-qvfr-launcher.public.pdb' }
+    foreach ($mod in ($firstPartyMods | Where-Object { $_ -like '*.dll' })) {
+        $symbols[[IO.Path]::ChangeExtension($mod, '.pdb')] = [IO.Path]::ChangeExtension($mod, '.public.pdb')
+    }
+    $latin1 = [Text.Encoding]::GetEncoding(28591)
+    foreach ($entry in $symbols.GetEnumerator()) {
+        $from = Join-Path (Join-Path $work 'build\Release') $entry.Value
+        if (-not (Test-Path -LiteralPath $from)) { throw "No debug symbols for the SDK: $from" }
+        # Nothing of the build machine's user in what ships: built on its own drive letter (above).
+        $bytes = [IO.File]::ReadAllBytes($from)
+        foreach ($text in $latin1.GetString($bytes), [Text.Encoding]::Unicode.GetString($bytes)) {
+            if ($text.IndexOf($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                $text.IndexOf("\$env:USERNAME\", [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                throw "The debug symbols name this machine's user folder: $from"
+            }
+        }
+        $to = Join-Path (Join-Path $sdkStage 'symbols') $entry.Key
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $to) | Out-Null
+        Copy-Item -LiteralPath $from -Destination $to
+    }
+    $sdkArchive = Join-Path (Split-Path -Parent $archive) "sqvfr-sdk-$Version.zip"
+    Compress-Archive -Path $sdkStage -DestinationPath $sdkArchive
+    Remove-Item -LiteralPath $sdkStage -Recurse -Force
+    # The SDK proves itself: the example mod built from the zip alone, outside the repository, as sdk\README.md says
+    # an author does it. A package whose SDK can't build its own example isn't made.
+    $selfTest = Join-Path ([System.IO.Path]::GetTempPath()) ('sqvfr-sdk-selftest-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+    try {
+        Expand-Archive -LiteralPath $sdkArchive -DestinationPath $selfTest
+        $sdkRoot = Join-Path $selfTest "sqvfr-sdk-$Version"
+        if (-not (Test-Path -LiteralPath (Join-Path $sdkRoot 'include\mod_api.h'))) { throw "The SDK zip has no include\mod_api.h at its root folder" }
+        $example = Join-Path $sdkRoot 'examples\hello'
+        $exampleBuild = Join-Path $selfTest 'build'
+        Invoke-Native 'SDK self-test configure' { cmake -S $example -B $exampleBuild -A x64 } | Out-Null
+        Invoke-Native 'SDK self-test build' { cmake --build $exampleBuild --config Release --target sqvfr_mod_zip_hello } | Out-Null
+        $built = Get-ChildItem -LiteralPath $exampleBuild -Filter 'sqvfr-mod-hello-*.zip' -File
+        if (-not $built) { throw 'SDK self-test: the example built no sqvfr-mod-hello-*.zip' }
+        Write-Host "  SDK self-test: examples\hello built from the SDK zip alone ($($built[0].Name))"
+        # The demo game and its mod (the new-game walkthrough), from the zip alone too.
+        $demoGame = Join-Path $selfTest 'build-game'
+        Invoke-Native 'SDK self-test configure (demo game)' { cmake -S (Join-Path $sdkRoot 'examples\demo-game') -B $demoGame -A x64 } | Out-Null
+        Invoke-Native 'SDK self-test build (demo game)' { cmake --build $demoGame --config Release } | Out-Null
+        if (-not (Test-Path -LiteralPath (Join-Path $demoGame 'Release\SqvfrDemoGame.exe'))) { throw 'SDK self-test: no SqvfrDemoGame.exe' }
+        $demoMod = Join-Path $selfTest 'build-mod'
+        Invoke-Native 'SDK self-test configure (demo mod)' { cmake -S (Join-Path $sdkRoot 'examples\demo-mod') -B $demoMod -A x64 } | Out-Null
+        Invoke-Native 'SDK self-test build (demo mod)' { cmake --build $demoMod --config Release --target sqvfr_mod_zip_demo } | Out-Null
+        $demoZip = Get-ChildItem -LiteralPath $demoMod -Filter 'sqvfr-mod-sqvfr-demo-*.zip' -File
+        if (-not $demoZip) { throw 'SDK self-test: the demo mod built no sqvfr-mod-sqvfr-demo-*.zip' }
+        Write-Host "  SDK self-test: examples\demo-game and examples\demo-mod built from the SDK zip alone ($($demoZip[0].Name))"
+    } finally {
+        Remove-Item -LiteralPath $selfTest -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Write-Output "SDK archive:     $sdkArchive"
 } finally {
     & subst $buildDrive /D | Out-Null
     Invoke-Native 'git worktree remove' { git -C $repo worktree remove --force $work } | Out-Null
