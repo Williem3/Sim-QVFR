@@ -652,6 +652,7 @@ void start_launch() {
                         game_crashes_folder(games::launcher_game().crashReports), blame_mods(),
                         read_safe_mode(app.ini, gameId).streak);
         app.watchRecorded = false;
+        count_launch(games::launcher_game());  // the tray menu's Run entries: the most launched first (tray.cpp)
         refresh_checks();
         // Hide to tray when a game starts ([launcher] tray_on_game_start; tray.cpp): the game has started.
         if (app.s.trayOnGameStart && hide_to_tray())

@@ -3,8 +3,10 @@
 // per-game settings. Pure: colour maths and the hidden list's text.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace simqvfr::launcher {
 
@@ -35,5 +37,13 @@ struct AccentColors {
     uint32_t accent, fill, onAccent, ring;
 };
 AccentColors accent_from(uint32_t rgb, bool dark);
+
+// How often each game was launched from the launcher, as [launcher] launch_counts holds it: "id:count" pairs,
+// comma-separated ("lmu:12,ace:3"). The tray menu's Run entries are the most launched (tray.cpp).
+int launch_count(const std::wstring& counts, const std::wstring& id);
+// The list with `id`'s count one higher (added at 1 when it has none); the other pairs kept in their order.
+std::wstring with_launch_counted(const std::wstring& counts, const std::wstring& id);
+// Up to `most` of `ids`, the most launched first; equal counts (none launched yet among them) keep `ids`' order.
+std::vector<std::wstring> most_launched(const std::wstring& counts, const std::vector<std::wstring>& ids, size_t most);
 
 }  // namespace simqvfr::launcher

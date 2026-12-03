@@ -301,6 +301,8 @@ bool tray_message(UINT message, WPARAM wParam, LPARAM lParam);
 bool hide_to_tray();
 // The window back from the tray; `activate`: brought to the front (a click), else shown behind (the game crashed).
 void restore_from_tray(bool activate = true);
+// A launch of `game` got going (start_launch): counted in [launcher] launch_counts, the tray menu's Run order.
+void count_launch(const games::GameInfo& game);
 // The launcher closed for good (the tray menu's Quit): the same WM_CLOSE path as before, past close_to_tray.
 void quit_launcher();
 // Before the window is made (run_window): a launcher already running hidden in the tray is shown instead; true then,
