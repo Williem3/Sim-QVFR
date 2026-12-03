@@ -156,7 +156,6 @@ bool show_settings_upgrade_note(std::function<void()> then) {
         return true;
     if (!fresh_first_start())
         return false;
-    WritePrivateProfileStringW(L"launcher", kImportAskedKey, L"1", app.ini.c_str());  // asked once
     Sheet s;
     s.title = tr(L"Used Sim-QVFR 1.2 before?");
     s.text = tr(L"Bring its settings, saved profiles and each game’s own settings over from its folder. That folder stays "
@@ -164,6 +163,8 @@ bool show_settings_upgrade_note(std::function<void()> then) {
     s.buttons = {tr(L"Not Now"), tr(L"Import…")};
     s.cancel = 0;
     s.done = [then](int button, const std::wstring&) {
+        // Answered: not asked again. Written here, not when shown, so a launcher closed before an answer asks again.
+        WritePrivateProfileStringW(L"launcher", kImportAskedKey, L"1", app.ini.c_str());
         if (button == 1)
             start_import_settings();
         else if (then)
