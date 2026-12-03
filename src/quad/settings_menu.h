@@ -254,6 +254,9 @@ struct MenuLaunch {
     bool fsrPc = false;
     // DLSS-NR can run in this launch: ownDlss and the player's nvngx_dlssnr.dll in [dlss_nr] folder. Its page, live.
     bool ownNr = false;
+    // The game's own DLSS can take DLSS-NR (LMU: ownDlss outside a game's TAA chain, an RTX card): the DLSS-NR page
+    // shows, with its settings where ownNr, else what it needs.
+    bool nrPage = false;
     // Texture sharpening was on at launch, so its hook and shader twins were made: its settings are live. Off at launch,
     // turning it on applies at the next launch (the page says so).
     bool sharpeningReady = false;
@@ -327,8 +330,9 @@ struct SettingsMenu {
 // game with it: colour correction), View (View & helmet; a game without either, no page), Headset (Headset menu,
 // Performance overlay, Clock) and Game (CPU). The user's layout (2026-11-16); before it ten pages of their own names,
 // some of one line, the page shown only by its title. Colour: its own page after Foveation at the user's ask (2026-11-18).
-// Then a page per mod with settings of its own (MenuMod), last, named after the mod.
-enum class MenuPage { Picture, Foveation, Color, View, Headset, Game, Mod };
+// Then a page per mod with settings of its own (MenuMod), last, named after the mod. DLSS-NR: its own page after Picture
+// for a game that can run it (MenuLaunch::nrPage; a player's ask, 2026-12-03).
+enum class MenuPage { Picture, Foveation, Color, View, Headset, Game, Nr, Mod };
 std::vector<MenuPage> menu_pages(const SettingsMenu& menu);
 MenuPage menu_page(const SettingsMenu& menu);
 // The mod whose page is shown (its index in menu.mods), or -1: not a mod's page.

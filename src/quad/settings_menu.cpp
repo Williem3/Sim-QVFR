@@ -323,7 +323,10 @@ bool color_section(const SettingsMenu& menu) { return menu.launch.sharpening; }
 }  // namespace
 
 std::vector<MenuPage> menu_pages(const SettingsMenu& menu) {
-    std::vector<MenuPage> pages = {MenuPage::Picture, MenuPage::Foveation};
+    std::vector<MenuPage> pages = {MenuPage::Picture};
+    if (menu.launch.nrPage || menu.launch.ownNr)  // DLSS-NR's own page, after the Picture page's DLSS
+        pages.push_back(MenuPage::Nr);
+    pages.push_back(MenuPage::Foveation);
     if (color_section(menu))  // after Foveation, at the user's ask (2026-11-18)
         pages.push_back(MenuPage::Color);
     if (view_section(menu))
@@ -467,6 +470,18 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
         add({MenuItem::Clock24});  // with the clock off too: the overlay's card shows the time
         if (l.showcase)  // a game with it: Stock or QVFR, and the overlay's A/B table
             add({MenuItem::HeadShowcase, MenuItem::ShowcaseStock, MenuItem::AbTable});
+    } else if (page == MenuPage::Nr) {  // DLSS-NR: its switch where the player's DLL is there, its settings while on
+        items.push_back(MenuItem::HeadNr);
+        if (l.ownNr) {
+            items.push_back(MenuItem::NrOn);
+            if (v.nr.on) {
+                add({MenuItem::NrIntensity, MenuItem::NrStyle, MenuItem::NrPreset, MenuItem::NrLocalTone,
+                     MenuItem::NrLocalStructure, MenuItem::NrAutoMask, MenuItem::NrOrder, MenuItem::NrFocusScale,
+                     MenuItem::NrLimit, MenuItem::NrEdgeBlend, MenuItem::NrPeriphery});
+                if (v.nr.periphery)
+                    add({MenuItem::NrPeripheryScale, MenuItem::NrPeripheryCoverage});
+            }
+        }
     } else if (page == MenuPage::Game) {
         add({MenuItem::HeadCpu, MenuItem::CpuIsolateMain, MenuItem::Turbo});
         if (l.ownFg) {  // Sim-QVFR's frame generation: Automatic's two settings while it's Automatic
@@ -564,16 +579,6 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
             else if (v.dlss.on)
                 add({MenuItem::DlssFocusMode, MenuItem::DlssFocusPreset, MenuItem::DlssEyePreset, MenuItem::DlssSharpening,
                      MenuItem::DlssLightGlow});
-            if (l.ownNr) {
-                add({MenuItem::HeadNr, MenuItem::NrOn});
-                if (v.nr.on) {
-                    add({MenuItem::NrIntensity, MenuItem::NrStyle, MenuItem::NrPreset, MenuItem::NrLocalTone,
-                         MenuItem::NrLocalStructure, MenuItem::NrAutoMask, MenuItem::NrOrder, MenuItem::NrFocusScale,
-                         MenuItem::NrLimit, MenuItem::NrEdgeBlend, MenuItem::NrPeriphery});
-                    if (v.nr.periphery)
-                        add({MenuItem::NrPeripheryScale, MenuItem::NrPeripheryCoverage});
-                }
-            }
         }
         if (menu.cheeky.available) {
             add({MenuItem::HeadCheeky, MenuItem::CheekyProcessing, MenuItem::CheekyOuterDlaa, MenuItem::CheekyOuterScale,
@@ -614,6 +619,7 @@ std::wstring page_name(const SettingsMenu& menu, MenuPage page, const Words& w, 
     case MenuPage::View: return w.t(I18N(L"View"));
     case MenuPage::Headset: return w.t(I18N(L"Headset"));
     case MenuPage::Game: return w.t(I18N(L"Perf. Enhancers"));  // (Willie's name for it; the launcher's tab stays Game)
+    case MenuPage::Nr: return L"DLSS-NR";  // (NVIDIA's name: not translated)
     default: return w.t(I18N(L"Picture"));
     }
 }
@@ -1303,8 +1309,13 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
     }
     if (section == MenuItem::HeadNr) {
         const NrSettings& n = menu.values.nr;
+        if (!menu.launch.ownNr) {  // the page without its DLL: what it needs (the DLL's folder applies at the next launch)
+            notes.push_back(lang::tr(L"Needs your own nvngx_dlssnr.dll: choose it in the launcher's DLSS-NR card"));
+            notes.push_back(lang::tr(L"Then restart the game: its settings show here"));
+            return notes;
+        }
         if (n.on && !menu.values.dlss.on)
-            notes.push_back(lang::tr(L"Runs with DLSS on (Use DLSS, above): it takes DLSS's depth and motion"));
+            notes.push_back(lang::tr(L"Runs with DLSS on (Use DLSS, on the Picture page): it takes DLSS's depth and motion"));
         if (n.on)
             notes.push_back(lang::tr(L"Each view: 2 ms of GPU at least, about 2 ms and 130 MB a megapixel worked on"));
         if (n.on)
