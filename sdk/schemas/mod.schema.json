@@ -85,7 +85,7 @@
       "additionalProperties": false
     },
     "minSimQvfr": {
-      "description": "Optional: the oldest Sim-QVFR this mod needs, as plain release numbers (\"2.0.0\"), when it uses a host service appended after ABI 1 froze. The launcher won't add it, or update to it, on an older Sim-QVFR, and says why.",
+      "description": "Optional: the oldest Sim-QVFR this mod needs, as plain release numbers (\"2.0.0\"), when it uses a host service or a mod entry appended after ABI 1 froze. The launcher won't add it, or update to it, on an older Sim-QVFR, and says why.",
       "type": "string",
       "pattern": "^[0-9][0-9A-Za-z.-]{0,31}$"
     },
@@ -273,7 +273,7 @@
       }
     },
     "source": {
-      "description": "Required: an https link to the mod's source code (its repository). Sim-QVFR mods are open source; the link shows in Settings > Mods, and later lets the launcher check for updates.",
+      "description": "Required: an https link to the mod's source code (its repository). Sim-QVFR mods are open source; the link shows in Settings > Mods (View source) and on the card that asks the player to add the mod. Updates come from the \"updates\" block, not from this link.",
       "type": "string",
       "pattern": "^https://[^/\\s\"<>\\\\]+/[^\\s\"<>\\\\]+$",
       "maxLength": 200
