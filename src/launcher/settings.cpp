@@ -82,6 +82,9 @@ Settings load_settings(const std::wstring& ini) {
     s.updateCheck = read_int(ini, L"launcher", L"update_check", 0) != 0;
     s.updateAsked = read_int(ini, L"launcher", L"update_asked", 0) != 0;
     s.updateSkip = read_string(ini, L"launcher", L"update_skip");
+    s.closeToTray = read_int(ini, L"launcher", L"close_to_tray", 1) != 0;
+    s.trayOnGameStart = read_int(ini, L"launcher", L"tray_on_game_start", 1) != 0;
+    s.trayHintShown = read_int(ini, L"launcher", L"tray_hint_shown", 0) != 0;
     s.hiddenGames = read_string(ini, L"launcher", L"hidden_games");
     s.shownGames = read_string(ini, L"launcher", L"shown_games");
     {
@@ -142,6 +145,9 @@ Settings restored_defaults(const Settings& current) {
     s.updateCheck = current.updateCheck;
     s.updateAsked = current.updateAsked;
     s.updateSkip = current.updateSkip;
+    s.closeToTray = current.closeToTray;  // the launcher's own window, not the picture
+    s.trayOnGameStart = current.trayOnGameStart;
+    s.trayHintShown = current.trayHintShown;
     s.hiddenGames = current.hiddenGames;
     s.shownGames = current.shownGames;
     s.gameColors = current.gameColors;
@@ -178,6 +184,9 @@ bool save_settings(const std::wstring& ini, const Settings& in) {
     ok &= write(ini, L"launcher", L"update_check", s.updateCheck ? L"1" : L"0");
     ok &= write(ini, L"launcher", L"update_asked", s.updateAsked ? L"1" : L"0");
     ok &= write(ini, L"launcher", L"update_skip", s.updateSkip);
+    ok &= write(ini, L"launcher", L"close_to_tray", s.closeToTray ? L"1" : L"0");
+    ok &= write(ini, L"launcher", L"tray_on_game_start", s.trayOnGameStart ? L"1" : L"0");
+    ok &= write(ini, L"launcher", L"tray_hint_shown", s.trayHintShown ? L"1" : L"0");
     ok &= write(ini, L"launcher", L"hidden_games", s.hiddenGames);
     ok &= write(ini, L"launcher", L"shown_games", s.shownGames);
     {

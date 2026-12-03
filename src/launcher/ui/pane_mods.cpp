@@ -1816,6 +1816,12 @@ float settings_pane(float x, float y, float w, bool draw) {
     b.divider();
     b.group(tr(L"Games in the rail"));
     games_card().body(b);
+    // The launcher's window and the system tray (tray.cpp).
+    b.group(tr(L"System tray"));
+    b.toggle(kCloseToTray, tr(L"Close to tray"), app.s.closeToTray,
+             tr(L"Closing or minimizing the window keeps the launcher running in the tray."));
+    b.toggle(kTrayOnGameStart, tr(L"Hide to tray when a game starts"), app.s.trayOnGameStart,
+             tr(L"The window goes to the tray once Launch has started the game."));
 #if defined(SIM_QVFR_NIGHTLY)
     // The release channel: this is a nightly; the way back to stable (update_install.cpp start_go_stable).
     b.group(tr(L"Release channel"));

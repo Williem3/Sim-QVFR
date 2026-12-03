@@ -108,6 +108,9 @@ void settings_round_trip_checks() {
     s.updateCheck = true;
     s.updateAsked = true;
     s.updateSkip = L"v1.2.0-beta";
+    s.closeToTray = false;  // the system tray's switches, both on by default
+    s.trayOnGameStart = false;
+    s.trayHintShown = true;
     s.hiddenGames = L"xplane";
     s.shownGames = L"lmu";
     s.gameColors[L"ace"] = 0x123456;
@@ -126,6 +129,16 @@ void settings_round_trip_checks() {
                    keysA.at(L"dlss_nr/max_gain") == L"200" && keysA.at(L"launcher/color_ace") == L"123456" &&
                    keysA.at(L"experiment/lmu_car_vectors_ab") == L"300" && keysA.at(L"experiment/views4_menu_scale") == L"100";
     check(spotted, "round trip: the values are the ones set (not defaults)");
+    check(keysA.at(L"launcher/close_to_tray") == L"0" && keysA.at(L"launcher/tray_on_game_start") == L"0" &&
+              keysA.at(L"launcher/tray_hint_shown") == L"1",
+          "round trip: the system tray's switches and its one-time notice save");
+    {
+        const std::wstring none = (dir / L"tray-defaults.ini").wstring();
+        WritePrivateProfileStringW(L"launcher", L"game_dir", L"", none.c_str());
+        const Settings fresh = load_settings(none);
+        check(fresh.closeToTray && fresh.trayOnGameStart && !fresh.trayHintShown,
+              "an ini without the system tray's keys: Close to tray and Hide to tray when a game starts on, notice not shown");
+    }
 
     // A profile of them: saved, read back and applied to another ini, it holds the same keys.
     const Profile p = settings_profile(load_settings(a), L"Mine");

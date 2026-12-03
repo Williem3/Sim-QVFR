@@ -140,6 +140,13 @@ struct Settings {
     // [launcher] update_skip: a release the user chose to skip (About's Skip this version, or going back from it): the
     // update check doesn't offer it (no badge); a newer one is offered again. Empty: none skipped.
     std::wstring updateSkip;
+    // The system tray (ui/tray.cpp; Settings panel, System tray): [launcher] close_to_tray, closing or minimizing the
+    // window hides it to the tray (the tray icon's Quit closes the launcher); [launcher] tray_on_game_start, the window
+    // hides to the tray once Launch started the game; [launcher] tray_hint_shown, the one-time notice that the launcher
+    // still runs there was shown.
+    bool closeToTray = true;
+    bool trayOnGameStart = true;
+    bool trayHintShown = false;
     // The game tabs (Games pane; game_tabs.h), every game's, not per-game settings. An installed game has a tab unless
     // [launcher] hidden_games lists it; one that isn't installed has none unless [launcher] shown_games lists it (the
     // user gave it one). [launcher] color_<id>: a game's own colour (RRGGBB) in place of its built-in accent.

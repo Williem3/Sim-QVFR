@@ -444,6 +444,14 @@ constexpr Help kHelp[] = {
     {I18N(L"Helmet images"),
      I18N(L"Your own helmet: top.png, bottom.png and visor.png in the helmet folder next to the layer. Size and Height place them "
      L"(degrees of view, and above straight ahead).")},
+    {I18N(L"Close to tray"),
+     I18N(L"On, the window’s close button, Alt+F4 and minimizing hide the launcher in the system tray, by the clock, "
+     L"instead of closing it. Click its icon there to bring the window back; right-click it and choose Quit to close "
+     L"the launcher. Off, closing the window closes the launcher, and minimizing keeps it on the taskbar.")},
+    {I18N(L"Hide to tray when a game starts"),
+     I18N(L"On, the launcher’s window goes to the system tray once Launch has started the game, out of the way while you "
+     L"drive. It comes back by itself only if the game crashes, to show what happened; otherwise click its tray icon. "
+     L"Works with Close to tray on or off.")},
 };
 
 namespace {

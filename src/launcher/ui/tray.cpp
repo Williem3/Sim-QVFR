@@ -1,0 +1,197 @@
+// The system tray: the launcher's icon there while it runs (tooltip "Sim-QVFR"). Closing or minimizing the window
+// hides it there ([launcher] close_to_tray), and so does Launch once the game started ([launcher] tray_on_game_start).
+// A click (or double click, or Enter on it) brings the window back; its right-click menu has Open Sim-QVFR and Quit.
+// The first time the window hides, a notice says the launcher still runs there ([launcher] tray_hint_shown).
+//
+// The icon goes back when Explorer restarts (its "TaskbarCreated" message) and is taken out when the window closes, so
+// no icon is left behind. A second launch while the window is hidden shows it (show_hidden_launcher).
+#include <cwchar>
+#include <string>
+
+#include <windows.h>
+#include <windowsx.h>
+#include <shellapi.h>
+
+#include "../settings.h"
+#include "window_state.h"
+
+namespace simqvfr::launcher::ui::win {
+
+namespace {
+
+constexpr UINT kTrayId = 1;
+constexpr UINT kMenuOpen = 1, kMenuQuit = 2;
+
+// Explorer's "the taskbar is back" (after it restarted), to every top-level window.
+UINT taskbar_created() {
+    static const UINT message = RegisterWindowMessageW(L"TaskbarCreated");
+    return message;
+}
+
+// A second launch's "show yourself" to a launcher hidden in the tray.
+UINT restore_request() {
+    static const UINT message = RegisterWindowMessageW(L"SimQvfrLauncherRestore");
+    return message;
+}
+
+NOTIFYICONDATAW tray_data() {
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = app.hwnd;
+    nid.uID = kTrayId;
+    return nid;
+}
+
+// The app icon (launcher.rc, resource 1) at the tray's small-icon size for the window's DPI.
+HICON tray_icon() {
+    static HICON icon = nullptr;
+    if (!icon) {
+        const UINT dpi = app.hwnd ? GetDpiForWindow(app.hwnd) : 96;
+        icon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                             GetSystemMetricsForDpi(SM_CXSMICON, dpi), GetSystemMetricsForDpi(SM_CYSMICON, dpi),
+                                             LR_DEFAULTCOLOR));
+    }
+    return icon;
+}
+
+// The first time the window hides: a notice that the launcher still runs in the tray, once ([launcher] tray_hint_shown).
+void show_tray_hint() {
+    if (app.s.trayHintShown)
+        return;
+    app.s.trayHintShown = app.lastSaved.trayHintShown = true;
+    if (app.iniFound) {  // written on its own: not a change of the settings (no Undo for it)
+        WritePrivateProfileStringW(L"launcher", L"tray_hint_shown", L"1", app.ini.c_str());
+        app.iniText = ini_text();  // follow_ini: not a change made outside the launcher
+    }
+    NOTIFYICONDATAW nid = tray_data();
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+    wcsncpy_s(nid.szInfoTitle, L"Sim-QVFR", _TRUNCATE);
+    wcsncpy_s(nid.szInfo, tr(L"Sim-QVFR is still running in the system tray"), _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+// The icon's right-click menu at (x, y), screen pixels.
+void tray_menu(int x, int y) {
+    const HMENU menu = CreatePopupMenu();
+    if (!menu)
+        return;
+    AppendMenuW(menu, MF_STRING, kMenuOpen, tr(L"Open Sim-QVFR"));
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kMenuQuit, tr(L"Quit"));
+    SetMenuDefaultItem(menu, kMenuOpen, FALSE);
+    // The menu's owner in front, or a click elsewhere doesn't close it (Shell_NotifyIcon's documented pattern), and the
+    // message after it lets the menu go away cleanly.
+    SetForegroundWindow(app.hwnd);
+    const UINT align = GetSystemMetrics(SM_MENUDROPALIGNMENT) ? TPM_RIGHTALIGN : TPM_LEFTALIGN;
+    const UINT chosen = static_cast<UINT>(
+        TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | align, x, y, app.hwnd, nullptr));
+    PostMessageW(app.hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+    if (chosen == kMenuOpen)
+        restore_from_tray();
+    else if (chosen == kMenuQuit)
+        quit_launcher();
+}
+
+}  // namespace
+
+void tray_add() {
+    if (!app.hwnd)
+        return;
+    // As administrator (UAC off, Run as administrator), Explorer's message and a second launch's come from a lower
+    // integrity level: let them in.
+    ChangeWindowMessageFilterEx(app.hwnd, taskbar_created(), MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(app.hwnd, restore_request(), MSGFLT_ALLOW, nullptr);
+    NOTIFYICONDATAW nid = tray_data();
+    nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
+    nid.uCallbackMessage = kTrayMessage;
+    nid.hIcon = tray_icon();
+    wcsncpy_s(nid.szTip, L"Sim-QVFR", _TRUNCATE);
+    app.trayIcon = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+    if (app.trayIcon) {
+        nid.uVersion = NOTIFYICON_VERSION_4;  // the events below: NIN_SELECT, WM_CONTEXTMENU with the click's place
+        Shell_NotifyIconW(NIM_SETVERSION, &nid);
+    }
+}
+
+void tray_remove() {
+    if (!app.trayIcon)
+        return;
+    NOTIFYICONDATAW nid = tray_data();
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    app.trayIcon = false;
+}
+
+bool tray_message(UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == taskbar_created() && taskbar_created() != 0) {  // Explorer restarted: our icon is gone, add it again
+        app.trayIcon = false;
+        tray_add();
+        if (!app.trayIcon && !IsWindowVisible(app.hwnd))  // never left hidden with no way back
+            restore_from_tray(false);
+        return true;
+    }
+    if (message == restore_request() && restore_request() != 0) {  // a second launch
+        restore_from_tray();
+        return true;
+    }
+    if (message != kTrayMessage)
+        return false;
+    switch (LOWORD(lParam)) {  // NOTIFYICON_VERSION_4: the event; wParam the click's place, for the menu
+    case NIN_SELECT:           // a click
+    case NIN_KEYSELECT:        // Enter or Space on it
+    case WM_LBUTTONDBLCLK:
+    case NIN_BALLOONUSERCLICK:  // the notice clicked
+        restore_from_tray();
+        break;
+    case WM_CONTEXTMENU:
+        tray_menu(GET_X_LPARAM(wParam), GET_Y_LPARAM(wParam));
+        break;
+    default: break;
+    }
+    return true;
+}
+
+bool hide_to_tray() {
+    if (!app.trayIcon)
+        return false;
+    if (IsWindowVisible(app.hwnd))
+        ShowWindow(app.hwnd, SW_HIDE);
+    show_tray_hint();
+    return true;
+}
+
+void restore_from_tray(bool activate) {
+    app.hiddenForGame = false;
+    if (!activate) {
+        ShowWindow(app.hwnd, IsIconic(app.hwnd) ? SW_SHOWNOACTIVATE : SW_SHOWNA);
+        FLASHWINFO flash{sizeof(flash), app.hwnd, FLASHW_TRAY | FLASHW_TIMERNOFG, 0, 0};
+        FlashWindowEx(&flash);
+        return;
+    }
+    ShowWindow(app.hwnd, IsIconic(app.hwnd) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(app.hwnd);
+}
+
+void quit_launcher() {
+    app.quitting = true;
+    SendMessageW(app.hwnd, WM_CLOSE, 0, 0);  // the window's close, as the X button's was (DestroyWindow, WM_DESTROY)
+}
+
+bool show_hidden_launcher() {
+    for (HWND w = FindWindowExW(nullptr, nullptr, L"QvfrLauncher", nullptr); w;
+         w = FindWindowExW(nullptr, w, L"QvfrLauncher", nullptr)) {
+        if (IsWindowVisible(w))
+            continue;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(w, &pid);
+        if (pid == GetCurrentProcessId())
+            continue;
+        AllowSetForegroundWindow(pid);  // it may come to the front: this launch is the user's
+        if (PostMessageW(w, restore_request(), 0, 0))
+            return true;
+    }
+    return false;
+}
+
+}  // namespace simqvfr::launcher::ui::win

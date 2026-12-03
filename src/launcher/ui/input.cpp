@@ -342,6 +342,8 @@ void activate(Ctl id, int option) {
             start_update_check();
         return;
     case kUpdateNow: start_update_check(); InvalidateRect(app.hwnd, nullptr, FALSE); return;
+    case kCloseToTray: app.s.closeToTray = !app.s.closeToTray; changed(); return;
+    case kTrayOnGameStart: app.s.trayOnGameStart = !app.s.trayOnGameStart; changed(); return;
     case kUpdateDownload:
         // The page GitHub's API named: opened only if it is one of this repository's release pages.
         if (trusted_release_page(app.release.url))
@@ -619,6 +621,8 @@ bool space_control(Ctl id) {
     case kOwnFg:
     case kOwnFgAuto:
     case kUpdateCheck:
+    case kCloseToTray:
+    case kTrayOnGameStart:
     case kCropOn:
     case kHelmetOn:
     case kVisor:

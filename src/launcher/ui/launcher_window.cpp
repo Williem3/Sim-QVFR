@@ -70,12 +70,15 @@ void refresh_cursor(HWND hwnd) {
 }
 
 LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (app.hwnd == hwnd && tray_message(message, wParam, lParam))  // the tray icon's (tray.cpp), and Explorer's restart
+        return 0;
     switch (message) {
     case WM_CREATE:
         app.hwnd = hwnd;
         apply_theme();
         if (!app.canvas.initialize(hwnd))
             return -1;
+        tray_add();  // the icon in the system tray while the launcher runs (tray.cpp)
         app.iniText = ini_text();
         SetTimer(hwnd, kFollowTimer, 500, nullptr);
         create_report_edit();
@@ -203,6 +206,10 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
             mods_status_poll();  // the Mod settings card's live status lines
             if (app.watch.poll()) {  // the launched game's status changed: the checks follow it (running, starting)
                 refresh_checks();
+                // Hidden to the tray when it started (tray_on_game_start): a crash shows the window again, behind,
+                // with what happened; a clean exit leaves it in the tray.
+                if (app.hiddenForGame && app.watch.outcome().state == LaunchState::Crashed)
+                    restore_from_tray(false);
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             record_launch();  // once it settled: the safe-mode streak and whose a crash was
@@ -245,6 +252,9 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
     case WM_ERASEBKGND:
         return 1;
     case WM_SIZE:
+        // Minimized with Close to tray on ([launcher] close_to_tray): to the tray instead (the taskbar button goes).
+        if (wParam == SIZE_MINIMIZED && app.s.closeToTray && hide_to_tray())
+            return 0;
         app.canvas.resize();
         app.scroll = std::min(app.scroll, app.scrollMax);
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -519,7 +529,16 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
         }
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
+    case WM_CLOSE:  // the X, Alt+F4, the title bar's menu: to the tray with Close to tray on; Quit (tray.cpp) closes
+        if (app.s.closeToTray && !app.quitting && hide_to_tray())
+            return 0;
+        break;  // DefWindowProc: DestroyWindow, as before
+    case WM_ENDSESSION:  // Windows signing out or shutting down: no icon left behind
+        if (wParam)
+            tray_remove();
+        return 0;
     case WM_DESTROY:
+        tray_remove();  // no ghost icon in the tray
         accessibility_close();
         PostQuitMessage(0);
         return 0;
@@ -536,6 +555,8 @@ namespace simqvfr::launcher {
 int run_window(HINSTANCE instance, int show) {
     using namespace ui::win;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (show_hidden_launcher())  // one already running hidden in the tray (tray.cpp) shows instead; nothing else here
+        return 0;
     OleInitialize(nullptr);  // dragging the report's zip out (SHDoDragDrop)
     app.ini = settings_path();
     app.iniFound = GetFileAttributesW(app.ini.c_str()) != INVALID_FILE_ATTRIBUTES;
