@@ -1,0 +1,8 @@
+# ACC's guided settings steps, accset7 launch 3 of 3 (3 - Launch FSR.cmd: DLSS off, AMD FSR on at Quality); picked by
+# the settings at the session's start (games/acc/settings_trace.h launch_of). Format: acc-settings-steps.txt's.
+# MVR runs in the room the layer offered at launch for FSR's render size: it stays for the whole session.
+require: acc_api_focus=1, acc_settings_trace=1, acc_settings_steps=1, acc_room_no_dlss=1, acc_scene_colour_any_format=1, acc_tone_any_final_format=1, acc_tone_no_gap_target=1, acc_tone_single_claim=1, acc_cut_uv_rewrite=1, acc_mirror_stale_view=1, acc_dlaa_output_format=1
+
+30 | Baseline | Just drive; look at the periphery (15 s fix ON, then 15 s fix OFF) | norestore | nochange
+FSR quality: another mode | Set FSR quality to another mode (Performance or Balanced)
+Mirrors quality: lowest | Set Mirrors quality to its lowest, then watch the focus area for flicker

@@ -1,0 +1,33 @@
+# acc pass record, written by hand from the recognisers' own expectations (games/acc/pass_classify.h; recon of 2026-11-15/26): ACC at Epic with its DLSS (Quality), the eyes 3462x2781 side by side in 6928x2784 targets (UE's 2 px gap), each eye's output 5190x4168. Not a capture: the shape the code expects, every chain step present.
+frame=1000
+setting menu.customGraphicOptions.postProcessQuality=3
+setting menu.customGraphicOptions.shadowQuality=3
+setting menu.graphicOptions.dLSSEnable=true
+setting menu.graphicOptions.dLSSQuality=2
+setting menu.graphicOptions.lastLoadedPresetName="Epic"
+ledger views=1,1 eyeBuffer=6928x2784 eyeRects=0,0,3462x2781/3464,0,3462x2781 gap=2 prepass=2 base=2 baseTargets=5:R16G16B16A16_FLOAT(10),R10G10B10A2_UNORM(24),R8G8B8A8_UNORM(28),R8G8B8A8_UNORM(28),R8G8B8A8_UNORM(28) sceneColour=R16G16B16A16_FLOAT(10) velocity=1 velocityFormat=R16G16B16A16_UNORM(11) translucent=1 hzbs=2@2048x2048 mask=2 sunLight=2 aoResamples=2 traceDraws=2 sceneEnd=dlss tone=1,1
+context eyeBuffer=6928x2784 eye0=0,0,3462x2781 eye1=3464,0,3462x2781 composed=1 accDlssRunning=1 traceNoTall=1 maskEyeLayout=1 traceInEye=1 aoUpscale=1 lightEyeLayout=1 base=1 after=1
+pass i=0 kind=DII count=1236 inst=2 z=0 vp=0,0,6928,2781 eye=-1 level=0 dlss=0 dsv=6928x2784:19:eyedepth srv0=2:512x512:71:10 vscb0=256 vscb1=8192:view vscb2=4096:view ds=1,1,5 blend=0 role=prepass
+pass i=1 kind=DII count=618 inst=2 z=0 vp=0,0,6928,2781 eye=-1 level=0 dlss=0 dsv=6928x2784:19:eyedepth vscb0=256 vscb1=8192:view vscb2=4096:view ds=1,1,5 blend=0 role=prepass
+pass i=2 kind=CS count=128 inst=128 z=1 vp=0,0,0,0 eye=-1 level=0 dlss=0 dsv=none uav0=2048x2048:54:11 srv0=2:6928x2784:19:1:eyedepth cscb0=4096:W+H+BW+BH ds=0,0,0 blend=0 role=hzb
+pass i=3 kind=CS count=64 inst=64 z=1 vp=0,0,0,0 eye=-1 level=0 dlss=0 dsv=none uav0=2048x2048:54:11:hzb srv0=2:2048x2048:54:11:hzb cscb0=256 ds=0,0,0 blend=0 role=hzb
+pass i=4 kind=CS count=128 inst=128 z=1 vp=0,0,0,0 eye=-1 level=0 dlss=0 dsv=none uav0=2048x2048:54:11 srv0=2:6928x2784:19:1:eyedepth cscb0=4096:W+H+X1+BW+BH ds=0,0,0 blend=0 role=hzb
+pass i=5 kind=CS count=64 inst=64 z=1 vp=0,0,0,0 eye=-1 level=0 dlss=0 dsv=none uav0=2048x2048:54:11:hzb srv0=2:2048x2048:54:11:hzb cscb0=256 ds=0,0,0 blend=0 role=hzb
+pass i=6 kind=CS count=28 inst=22 z=64 vp=0,0,0,0 eye=-1 level=0 dlss=0 dsv=none uav0=216x174x64:10:1 cscb0=256 cscb1=8192:view ds=0,0,0 blend=0 role=fog
+pass i=7 kind=CS count=28 inst=22 z=64 vp=0,0,0,0 eye=-1 level=0 dlss=0 dsv=none uav0=216x174x64:10:1 cscb0=256 cscb1=8192:view ds=0,0,0 blend=0 role=fog
+pass i=8 kind=DII count=3000 inst=2 z=0 vp=0,0,6928,2781 eye=-1 level=0 dlss=0 rt0=6928x2784:10:10:1:scene rt1=6928x2784:24:24:1 rt2=6928x2784:28:28:1 rt3=6928x2784:28:28:1 rt4=6928x2784:28:28:1 dsv=6928x2784:19:eyedepth srv0=2:6928x2784:28:1 vscb1=8192:view vscb2=4096:view pscb1=8192:view ds=1,0,7 blend=0 role=base
+pass i=9 kind=DII count=1800 inst=2 z=0 vp=0,0,6928,2781 eye=-1 level=0 dlss=0 rt0=6928x2784:10:10:1:scene rt1=6928x2784:24:24:1 rt2=6928x2784:28:28:1 rt3=6928x2784:28:28:1 rt4=6928x2784:28:28:1 dsv=6928x2784:19:eyedepth srv0=2:6928x2784:28:1 vscb1=8192:view vscb2=4096:view pscb1=8192:view ds=1,0,7 blend=0 role=base
+pass i=10 kind=DII count=900 inst=2 z=0 vp=0,0,6928,2781 eye=-1 level=0 dlss=0 rt0=6928x2784:11:11:1 dsv=6928x2784:19:eyedepth vscb1=8192:view vscb2=4096:view ds=1,0,7 blend=0 role=velocity
+pass i=11 kind=DI count=36 inst=1 z=0 vp=0,0,3462,2781 eye=0 level=0 dlss=0 rt0=6928x2784:87:87:1 dsv=6928x2784:19:eyedepth srv0=2:4096x4096:19:1 vscb0=256 pscb0=512 pscb1=8192:view ds=1,0,4 blend=1 role=mask
+pass i=12 kind=D count=3 inst=1 z=0 vp=0,0,3462,2781 eye=0 level=0 dlss=0 rt0=6928x2784:10:10:1:scene dsv=6928x2784:19:eyedepth srv2=2:6928x2784:19:1:eyedepth srv3=2:6928x2784:24:1 srv4=2:6928x2784:28:1 srv8=2:6928x2784:87:1:mask vscb0=64:W+H pscb1=8192:view ds=0,0,8 blend=1 role=sunlight
+pass i=13 kind=DI count=2376 inst=1 z=0 vp=0,0,3462,2781 eye=0 level=0 dlss=0 rt0=6928x2784:10:10:1:scene dsv=6928x2784:19:eyedepth srv2=2:6928x2784:19:1:eyedepth srv3=2:6928x2784:24:1 vscb0=256 pscb1=8192:view ds=1,0,4 blend=1 role=eye
+pass i=14 kind=D count=3 inst=1 z=0 vp=0,0,3462,2781 eye=0 level=0 dlss=0 rt0=6928x2784:61:61:1 srv0=2:6928x2784:19:1:eyedepth srv2=2:2048x2048:54:11:hzb vscb0=64:W+H pscb0=512:W+H+BW+BH pscb1=8192:view ds=0,0,8 blend=0 role=ao
+pass i=15 kind=D count=3 inst=1 z=0 vp=0,0,3462,2781 eye=0 level=0 dlss=0 rt0=6928x2784:10:10:1 srv1=2:6928x4168:10:1:dlss srv2=2:2048x2048:54:11:hzb vscb0=64:W+H pscb0=512:W+H+BW+BH pscb1=8192:view ds=0,0,8 blend=0 role=trace
+pass i=16 kind=DI count=36 inst=1 z=0 vp=3464,0,3462,2781 eye=1 level=0 dlss=0 rt0=6928x2784:87:87:1 dsv=6928x2784:19:eyedepth srv0=2:4096x4096:19:1 vscb0=256 pscb0=512 pscb1=8192:view ds=1,0,4 blend=1 role=mask
+pass i=17 kind=D count=3 inst=1 z=0 vp=3464,0,3462,2781 eye=1 level=0 dlss=0 rt0=6928x2784:10:10:1:scene dsv=6928x2784:19:eyedepth srv2=2:6928x2784:19:1:eyedepth srv3=2:6928x2784:24:1 srv4=2:6928x2784:28:1 srv8=2:6928x2784:87:1:mask vscb0=64:W+H+X1 pscb1=8192:view ds=0,0,8 blend=1 role=sunlight
+pass i=18 kind=D count=3 inst=1 z=0 vp=3464,0,3462,2781 eye=1 level=0 dlss=0 rt0=6928x2784:61:61:1 srv0=2:6928x2784:19:1:eyedepth srv2=2:2048x2048:54:11:hzb vscb0=64:W+H+X1 pscb0=512:W+H+X1+BW+BH pscb1=8192:view ds=0,0,8 blend=0 role=ao
+pass i=19 kind=D count=3 inst=1 z=0 vp=3464,0,3462,2781 eye=1 level=0 dlss=0 rt0=6928x2784:10:10:1 srv1=2:6928x4168:10:1:dlss srv2=2:2048x2048:54:11:hzb vscb0=64:W+H+X1 pscb0=512:W+H+X1+BW+BH pscb1=8192:view ds=0,0,8 blend=0 role=trace
+pass i=20 kind=DII count=500 inst=2 z=0 vp=0,0,6928,2781 eye=-1 level=0 dlss=0 rt0=6928x2784:10:10:1:scene dsv=6928x2784:19:eyedepth vscb1=8192:view vscb2=4096:view ds=1,0,7 blend=1 role=translucent
+pass i=21 kind=D count=3 inst=1 z=0 vp=0,0,2595,2084 eye=-1 level=0 dlss=1 rt0=3464x2084:10:10:1 srv0=2:6928x4168:10:1:dlss vscb0=64 ds=0,0,8 blend=0 role=none
+pass i=22 kind=D count=3 inst=1 z=0 vp=0,0,5190,4168 eye=-1 level=0 dlss=1 rt0=10380x4168:28:28:1 srv0=2:6928x4168:10:1:dlss srv1=2:3464x2084:10:1 srv2=3:32x32x32:28:1 vscb0=2048 vscb1=64 pscb0=1024 ds=0,0,8 blend=0 role=tone
+pass i=23 kind=D count=3 inst=1 z=0 vp=5190,0,5190,4168 eye=-1 level=0 dlss=1 rt0=10380x4168:28:28:1 srv0=2:6928x4168:10:1:dlss srv1=2:3464x2084:10:1 srv2=3:32x32x32:28:1 vscb0=2048 vscb1=64 pscb0=1024 ds=0,0,8 blend=0 role=tone

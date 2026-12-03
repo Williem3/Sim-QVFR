@@ -11,6 +11,8 @@
 // Nothing of the game is called or changed: our own NGX start on the game's device, our own compute pass and textures.
 #pragma once
 
+#include <dxgiformat.h>
+
 struct ID3D11Device;
 struct ID3D11DeviceContext;
 struct ID3D11Texture2D;
@@ -26,6 +28,10 @@ struct FocusDlaaFrame {
     int preset = 0;                       // NGX's render preset (0: its default for the mode)
     bool evaluate = true;                 // false: the inputs only (no NGX: checks on any GPU)
     bool reset = false;                   // no history this frame (the focus views back after frames without them)
+    // The output's format (UNKNOWN: the colour's). Phase 8: the format of ACC's own DLSS output, whose twin the output is
+    // copied into (2026-12-02 accset6: at Effects below Epic ACC's scene colour is R11G11B10 and its DLSS output
+    // R16G16B16A16: the copy refused, the focus views black)
+    DXGI_FORMAT outFormat = DXGI_FORMAT_UNKNOWN;
     struct View {
         bool valid = false;
         unsigned x = 0;                 // its left edge in the pair (top 0)
@@ -38,7 +44,11 @@ struct FocusDlaaFrame {
 // game's immediate context inside one of the caller's observers; the context's state is put back before it returns.
 // False: no inputs made. Without NGX (not built in, refused: logged once) the inputs are still made.
 bool focus_dlaa_run(ID3D11Device* device, ID3D11DeviceContext* context, const FocusDlaaFrame& frame);
-// View `eye`'s anti-aliased colour (the colour's format, outWidth x outHeight) and the vectors its last evaluation got
+// The output format a frame asks for, typed (UNKNOWN: the colour's typed format).
+DXGI_FORMAT focus_dlaa_output_format(DXGI_FORMAT colour, DXGI_FORMAT asked);
+// The output textures' format as made (UNKNOWN: none made): tests, where no NGX evaluates (focus_dlaa_output null).
+DXGI_FORMAT focus_dlaa_made_output_format();
+// View `eye`'s anti-aliased colour (the output format, outWidth x outHeight) and the vectors its last evaluation got
 // (RG16F, pixels to where the point was; made with or without NGX); null before the first.
 ID3D11Texture2D* focus_dlaa_output(int eye);
 ID3D11Texture2D* focus_dlaa_vectors(int eye);

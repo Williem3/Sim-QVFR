@@ -316,6 +316,8 @@ bool notice_pending();
 void notice_qvfr_off_poll();
 // The glow study's step label (engine/dlss_views.h dlss_glow_study_label), when it changed.
 void notice_glow_study_poll();
+// A game's own short notice (games/game_notice.h: ACC's settings trace), the latest, when no notice of the layer's own holds.
+void notice_game_poll();
 // Game Lighting Enhancement on as saved but off for this run (the optical flow takes the cars' motion: engine/
 // flow_cars.h): its notice once, at the first frame no other notice holds.
 void notice_car_light_flow_poll();
