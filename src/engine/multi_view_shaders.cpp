@@ -34,6 +34,12 @@ namespace {
 using namespace ::lmu;  // LMU's shader roles (games/lmu/yebis_shaders.h)
 
 namespace dxbc = simqvfr::dxbc;
+// The SDK's promise (mod_multi_view.hpp): the twins read their remap from the slot it names, view 0 in viewport 0 and
+// view 1 in viewport 1.
+static_assert(dxbc::SecondViewOptions{}.cbSlot == sqvfr::kMultiViewRemapSlot &&
+                  dxbc::InstancedViewOptions{}.cbSlot == sqvfr::kMultiViewRemapSlot &&
+                  dxbc::SecondViewOptions{}.mask == 0x00020001,
+              "the multi-view twins' defaults are the SDK's contract (src/mod_api/mod_multi_view.hpp)");
 namespace nvapi = simqvfr::nvapi;
 
 using CreateDeviceFn = HRESULT(WINAPI*)(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL*, UINT,

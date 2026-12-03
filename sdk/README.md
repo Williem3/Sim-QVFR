@@ -20,6 +20,7 @@ Questions, and bugs in the core or this SDK: [github.com/Williem3/Sim-QVFR/issue
 | `include/mod_api.h` | The C contract between the core and a mod, every entry explained (SDK zip only) |
 | `include/mod.hpp` | A header-only C++ wrapper: derive from `sqvfr::Mod`, override what your game does (SDK zip only) |
 | `include/mod_status.hpp` | Optional, header-only: live status lines on your Mod settings card, `sqvfr::Status` (SDK zip only) |
+| `include/mod_multi_view.hpp` | Optional, header-only: the names and maths for multi-view on D3D11 (AGENTS.md section 2; SDK zip only) |
 | `include/openxr/` | Khronos' OpenXR headers (`licenses\`), for the demo game (SDK zip only) |
 | `cmake/SqvfrMod.cmake` | `sqvfr_add_mod()`: builds the DLL and the zip players add |
 | `schemas/` | JSON schemas for `mod.json`, `settings.json` and `layout.json` |

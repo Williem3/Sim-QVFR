@@ -150,20 +150,50 @@ viewport the eye's size, forward rendering, no post-processing and no shadow pas
 eye pass by its viewport size alone, and draw every draw a second time into the focus view. A real game has more
 passes at the eye's size (shadows, reflections, post-processing), so tell the eye's scene pass by what it binds
 (targets, formats, depth). Drawing every draw twice also doubles the game's draw calls, and sims are often CPU-bound:
-NVIDIA multi-view or the core's instancing (`multi_view_shaders_*`, `nvapi_*`) is the way past that on D3D11. Rung 5
+NVIDIA multi-view or the core's instancing is the way past that on D3D11 ("Multi-view from the SDK", below). Rung 5
 (the focus view matching the periphery) is where post-processing that reads the whole screen needs handling.
 
-**Multi-view from the SDK today.** What the host table has: `multi_view_shaders_install` (at `instance_created`,
-before the game makes its device, so every vertex shader it creates is seen; `attachTwins` 1 keeps each shader's
-converted twin), `multi_view_shaders_device` (in `d3d11_session`, with the game's device),
-`multi_view_shaders_frame_end` (once a frame), `multi_view_shaders_backend` (which way the device can:
-`SQVFR_MVS_BACKEND_NVAPI`, NVIDIA's on RTX 20 and newer, or `_INSTANCED`, any D3D11.3 GPU), `nvapi_query` and
-`nvapi_set_two_views` (two views per draw on a context, on and off round each eye pass). What it doesn't have yet:
-the twins hang on the game's own shaders as D3D11 private data, under GUIDs that are in Sim-QVFR's source
-(`src/engine/multi_view_shaders_abi.h`) and not in this SDK's headers, and nothing here says how a twin is given the
-focus view's position. So a community mod can't finish multi-view from the SDK alone today: draw the focus views in
-passes of your own (the demo's way) first, leave `multiView` and `layerMultiView` off in `features`, and ask at
-Sim-QVFR's issues if your game needs it. Sim-QVFR's own Le Mans Ultimate and truck sim mods are the reference.
+**Multi-view from the SDK** (D3D11; `include/mod_multi_view.hpp` has the names and the maths). Each eye's pass also
+draws its focus view, so the game's draw calls stay as they are. The core makes the shaders; your mod finds the eye
+pass and switches them in. What each side does:
+
+- **The core, once you ask.** `host->multi_view_shaders_install(ini, 1, 0)` in `instance_created` (before the game
+  makes its device), `multi_view_shaders_device(device)` in `d3d11_session`, `multi_view_shaders_frame_end()` once a
+  frame. From then every vertex shader the game creates carries two twins as D3D11 private data, and every input
+  layout its kind: `sqvfr::kMultiViewTwin` (NVIDIA's multi-view), `sqvfr::kMultiViewInstancedTwin` (instancing, any
+  D3D11.3 GPU), `sqvfr::kMultiViewLayoutKind` and, on a layout with per-instance data,
+  `sqvfr::kMultiViewInstancedLayout`. `multi_view_shaders_backend()` says which way this device draws
+  (`SQVFR_MVS_BACKEND_NVAPI`, `_INSTANCED`, or `_NONE`: fall back to passes of your own).
+- **What a twin draws.** View 0 is the game's own, unchanged. View 1's clip position is the game's with x and y
+  remapped: `(a x + b w, c y + d w, z, w)`, with (a, b, c, d) the first vector of the vertex stage's constant buffer
+  in slot 13 (`sqvfr::kMultiViewRemapSlot`). View 0 goes to viewport 0, view 1 to viewport 1. So the focus view shares
+  its eye's camera: only the projection's scale and offset differ. That is all a twin knows of a focus view.
+- **Your mod, in each eye pass.** Set two viewports: the eye's outer view and its focus view (`host->view_rect`).
+  Bind a 16-byte constant buffer in vertex slot 13 holding `sqvfr::multi_view_remap(outerTan, focusTan)`: the same
+  edges you put in the frame record. For each draw, swap the bound vertex shader for its twin (`GetPrivateData` with
+  the GUID; it hands the twin over with a reference) and put the game's back after. Then, by backend:
+  - **NVIDIA's:** `host->nvapi_set_two_views(context, 1, 1, 0)` at the pass's start and `(context, 0, 1, 0)` at its
+    end. Draws go on as the game made them.
+  - **Instancing:** make every draw with twice its instances (your `draw_replace` observer: a draw without instances
+    becomes an instanced one with 2). Where the bound input layout's kind is `kMultiViewLayoutPerInstance`, bind its
+    `kMultiViewInstancedLayout` twin for the draw. A layout with no kind (made before the service saw the device), a
+    per-instance one with no twin, an indirect draw whose count the GPU writes: draw that draw for the eye alone.
+- **A shader with no twin** (the log says why, at most eight times: `...: no instanced twin: <reason>`) draws in the
+  eye alone: with the game's own shader, its draw lands in viewport 0 only. Count them; a few are normal (full-screen
+  passes), many mean this game needs passes of your own.
+- **Report it.** `qvfr_multi_view` answers `SQVFR_MULTI_VIEW_NVIDIA` or `_SOFTWARE` while it runs, `_FALLBACK` when you
+  fell back to separate passes: the overlay's badge. Turn on `multiView` in `features` once it works (`layerMultiView`
+  too when it needs no game code).
+
+**What multi-view doesn't solve.** Only the vertex stage is twinned. A pixel shader that works out a world position
+or a screen coordinate from `SV_Position` (deferred lighting, screen-space reflections, soft particles reading depth)
+computes it for the eye's viewport and is wrong in the focus view's: those passes need handling of your own, as does
+every full-screen post pass (rung 5). A game that already binds its own buffer in vertex slot 13 during the eye pass:
+keep its buffer (`VSGetConstantBuffers`) and put it back after each of your draws. A game whose draws already hold both
+eyes as instances (Unreal's instanced stereo) needs twins the service doesn't make for a community mod. And the
+service was built on Le Mans Ultimate and the truck sims: on a new engine expect refusals to read, one by one. So start
+with passes of your own (the demo's way), and move to multi-view when the game is CPU-bound and its eye pass is plain
+forward rendering.
 
 **D3D12 games.** Open to community mods, two ways:
 
@@ -432,7 +462,7 @@ covers it; `mod.hpp`'s helpers do that for the ones they wrap.
 | `ini_path`, `log_dir`, `captures_dir`, `core_dir` | The launch's ini (the game's settings copy for this run), the session log's folder, the folder for diagnostic images, and the core's own folder (where the NVIDIA and AMD runtime DLLs it ships sit). Never null. |
 | `mod_setting` | One of your `settings.json` values as text (`sqvfr::setting_on`, `setting_choice`, `setting_float`, `setting_int` wrap it). |
 | `d3d11_hooks_install`, `_uninstall`, `_rescan`, `_bypass`, `_installed`, `_retarget` | The game's D3D11 immediate context observed (the next table). `_installed`: whether hooks are in. `_retarget`: observing moves to another immediate context, for a game whose OpenXR session and renderer use two devices (your `other_targets` observer sees the binds there first). |
-| `multi_view_shaders_*`, `nvapi_*` | The multi-view shader service and NVIDIA's two views per draw (section 2, "Multi-view from the SDK today"). |
+| `multi_view_shaders_*`, `nvapi_*` | The multi-view shader service and NVIDIA's two views per draw (section 2, "Multi-view from the SDK"). `multi_view_shaders_option` and `_count` serve Sim-QVFR's own games' extra twins and counters: leave them. `nvapi_query` says what the device supports (`xyzw` 1 is what the twins need); `nvapi_status_name` turns a status into text for your log. |
 | `view_rect` | Where each of the four views sits in your target (`sqvfr::view_rect`). |
 | `gpu_load_latest` | The GPU's load in percent: its busiest engine and this game's share (`valid` 0 before the second sample). |
 | `hang_watch_on_fire` | Your function called when the hang watch fires, before its dump. |

@@ -37,6 +37,8 @@
 #include "mod_api/mod_trust.h"
 #include "sha256_file.h"
 #include "mod_api/mod.hpp"
+#include "mod_api/mod_multi_view.hpp"
+#include "engine/multi_view_shaders_abi.h"
 #include "mod_api/plugin_adapter.h"
 #include "quad/regulator_settings.h"
 
@@ -2299,6 +2301,40 @@ public:
         ++calls;
     }
 };
+// The SDK's multi-view remap (mod_multi_view.hpp): the focus view's clip position from its eye's, as the twins apply it.
+void multi_view_remap_maths() {
+    // An eye of +-1 tangent each way, a focus box of a quarter of it centred at (0.25, -0.1).
+    const float eye[4] = {-1.0f, 1.0f, 1.0f, -1.0f}, focus[4] = {0.0f, 0.5f, 0.15f, -0.35f};
+    const sqvfr::MultiViewRemap r = sqvfr::multi_view_remap(eye, focus);
+    const auto ndc = [&](float tx, float ty, float& x, float& y) {  // the eye's NDC of a tangent, remapped
+        x = r.a * tx + r.b;
+        y = r.c * ty + r.d;
+    };
+    float x = 0, y = 0;
+    ndc(0.25f, -0.1f, x, y);
+    const bool centre = std::fabs(x) < 1e-5f && std::fabs(y) < 1e-5f;
+    ndc(0.0f, 0.15f, x, y);
+    const bool corner = std::fabs(x + 1) < 1e-5f && std::fabs(y - 1) < 1e-5f;
+    ndc(0.5f, -0.35f, x, y);
+    check(centre && corner && std::fabs(x - 1) < 1e-5f && std::fabs(y + 1) < 1e-5f && std::fabs(r.a - 4) < 1e-5f,
+          "multi-view remap: the box's centre lands at the focus view's middle, its corners at its corners");
+    // An eye off its axis (a canted headset): the same holds in the eye's own NDC.
+    const float canted[4] = {-1.2f, 0.8f, 0.9f, -1.1f};
+    const sqvfr::MultiViewRemap c = sqvfr::multi_view_remap(canted, focus);
+    const float ex = (2 * 0.25f - (canted[0] + canted[1])) / (canted[1] - canted[0]);
+    const float ey = (2 * -0.1f - (canted[3] + canted[2])) / (canted[2] - canted[3]);
+    check(std::fabs(c.a * ex + c.b) < 1e-5f && std::fabs(c.c * ey + c.d) < 1e-5f,
+          "multi-view remap: an off-axis eye's projection is taken into account");
+    const float flat[4] = {0, 0, 0, 0};
+    const sqvfr::MultiViewRemap none = sqvfr::multi_view_remap(eye, flat);
+    check(none.a == 1 && none.b == 0 && none.c == 1 && none.d == 0, "multi-view remap: a box of no size is no remap");
+    check(sizeof(sqvfr::MultiViewRemap) == 16 && sqvfr::kMultiViewRemapSlot == 13 &&
+              std::memcmp(&simqvfr::mvs::kMvrTwinGuid, &sqvfr::kMultiViewTwin, sizeof(GUID)) == 0 &&
+              std::memcmp(&simqvfr::mvs::kMvrInstancedTwinGuid, &sqvfr::kMultiViewInstancedTwin, sizeof(GUID)) == 0 &&
+              std::memcmp(&simqvfr::mvs::kMvrInstancedLayoutGuid, &sqvfr::kMultiViewInstancedLayout, sizeof(GUID)) == 0 &&
+              std::memcmp(&simqvfr::mvs::kMvrLayoutKindGuid, &sqvfr::kMultiViewLayoutKind, sizeof(GUID)) == 0,
+          "multi-view: the SDK's names are the service's own");
+}
 void fixation_aim_through_the_tables() {
     std::string why;
     const float aim[2] = {0.125f, -0.25f}, none[2] = {0, 0};
@@ -2503,6 +2539,7 @@ int SIM_QVFR_TEST_MAIN() {
     adapter_qvfr_through_the_tables();
     focus_views_through_the_tables();
     fixation_aim_through_the_tables();
+    multi_view_remap_maths();
     framegen_through_the_tables();
     if (failures) {
         std::printf("mod_api_test: %d failure(s)\n", failures);

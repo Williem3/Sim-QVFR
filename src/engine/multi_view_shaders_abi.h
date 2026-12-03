@@ -7,12 +7,16 @@
 
 #include <cstdint>
 
+#include "../mod_api/mod_multi_view.hpp"
+
 namespace simqvfr::mvs {
 
 // The private data a game vertex shader carries its converted twins under (an ID3D11VertexShader each): NVIDIA's
-// single-pass stereo's and the instanced one.
-inline constexpr GUID kMvrTwinGuid = {0x6d1c4a52, 0x3b8e, 0x4f61, {0x9a, 0x27, 0x5e, 0x10, 0xc3, 0x7b, 0x44, 0xd9}};
-inline constexpr GUID kMvrInstancedTwinGuid = {0x2f7c9e14, 0x58a1, 0x4b3d, {0x8e, 0x06, 0xc1, 0x9d, 0x4a, 0x72, 0x35, 0xb0}};
+// single-pass stereo's and the instanced one. These two, the instanced layout's and the layout kind's below are every
+// mod's: the SDK's mod_multi_view.hpp has them (the one place their values are written). The rest of this file is one
+// game's each and stays out of the SDK.
+inline constexpr GUID kMvrTwinGuid = sqvfr::kMultiViewTwin;
+inline constexpr GUID kMvrInstancedTwinGuid = sqvfr::kMultiViewInstancedTwin;
 // A game pixel shader's twin whose plain samples take a mip bias in the focus view's viewport and another outside it
 // (engine/dxbc_patch.h add_focus_mip_bias; an ID3D11PixelShader): texture sharpening under DLSS (mvr_pass.cpp).
 inline constexpr GUID kMvrMipBiasTwinGuid = {0x5a8e2c71, 0x0d4f, 0x4b96, {0xb1, 0x3e, 0x72, 0x9c, 0x05, 0xd8, 0x6e, 0x2a}};
@@ -67,10 +71,11 @@ inline constexpr GUID kOwnPixelLoadsTwinGuid = {0x3d71b9e4, 0x5a26, 0x4c18, {0x8
 inline constexpr GUID kShaderIdGuid = {0x2b9e64d1, 0x8f30, 0x4c57, {0xb2, 0x1a, 0x6e, 0x95, 0x03, 0xd8, 0x47, 0xc2}};
 inline constexpr GUID kCbRows4Guid = {0x7a15c3e8, 0x46b2, 0x4e9d, {0x81, 0x6c, 0x2f, 0xa0, 0x5b, 0x93, 0xd4, 0x17}};
 inline constexpr GUID kFocusPositionRowsGuid = {0x1f6a9c38, 0x7e05, 0x4b72, {0xa4, 0xd9, 0x0c, 0x83, 0x6e, 0x27, 0xb5, 0x91}};
-inline constexpr GUID kMvrInstancedLayoutGuid = {0x91e3b6d0, 0x7c42, 0x4e85, {0xa3, 0x5f, 0x0d, 0x28, 0xe6, 0x19, 0xbc, 0x47}};
+inline constexpr GUID kMvrInstancedLayoutGuid = sqvfr::kMultiViewInstancedLayout;
 // Every input layout the probe sees made, twinned or not: its kind (a UINT). Unmarked: not seen (made before the
 // probe hooked the device), not known.
-inline constexpr GUID kMvrLayoutKindGuid = {0x4c27a9e1, 0xd36b, 0x4f05, {0x8a, 0x71, 0x2e, 0xb4, 0x90, 0x5d, 0x13, 0xc8}};
-inline constexpr std::uint32_t kMvrLayoutPerVertex = 1, kMvrLayoutPerInstance = 2;
+inline constexpr GUID kMvrLayoutKindGuid = sqvfr::kMultiViewLayoutKind;
+inline constexpr std::uint32_t kMvrLayoutPerVertex = sqvfr::kMultiViewLayoutPerVertex,
+                               kMvrLayoutPerInstance = sqvfr::kMultiViewLayoutPerInstance;
 
 }  // namespace simqvfr::mvs
