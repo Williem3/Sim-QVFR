@@ -2656,7 +2656,7 @@ bool live_remakes(const DlssLive& l) {
     const int views = live_views(l);
     const int scale = !l.on && views > 0 ? 100 : (std::max)(33, (std::min)(100, l.focusScale));
     return views != d.cfg.views || scale != d.cfg.focusScale || l.preset != d.cfg.preset || l.eyePreset != d.cfg.eyePreset ||
-           l.upscaler != d.cfg.upscaler;
+           l.upscaler != d.cfg.upscaler || l.fsrProvider != d.cfg.fsrProvider;
 }
 
 // Texture sharpening and the lights' glow: no feature to make again, from the next pass.
@@ -2699,6 +2699,23 @@ void apply_live(const DlssLive& l, unsigned changes) {
     if (!live_remakes(l))
         return;
     const bool otherUpscaler = l.upscaler != d.cfg.upscaler;
+    // Another FSR version ([dlss] fsr_version): FSR's contexts made again with it at their next pass (DLSS's untouched).
+    const bool otherFsr = l.fsrProvider != d.cfg.fsrProvider;
+    if (otherFsr) {
+        d.cfg.fsrProvider = l.fsrProvider;
+        const fsr::Provider provider = l.fsrProvider == 3 ? fsr::Provider::Fsr3 : fsr::Provider::Newest;
+        fsr::set_provider(provider);
+        d.fsrProviderNamed = false;  // the next context names the one it took
+        int released = 0;
+        for (Slot& s : d.slots)
+            if (s.fsrView) {
+                release_slot(s);
+                ++released;
+            }
+        say("live: the FSR version %s (%d FSR contexts made again at their next pass)",
+            provider == fsr::Provider::Fsr3 ? "FSR 3.1 (the newest FSR 3.x)" : "the newest AMD offers (FSR 4 where the GPU has it)",
+            released);
+    }
     if ((!views && d.cfg.views) || otherUpscaler || vectorsOnly != d.vectorsOnly) {  // off (NGX and FSR stay started until the session ends), or
         for (Slot& s : d.slots)                       // the other upscaler's to make
             release_slot(s);

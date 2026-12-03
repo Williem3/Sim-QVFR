@@ -200,7 +200,7 @@ int choice_items(Ctl owner, std::vector<std::wstring>& items) {
             }
     } else if (owner == kDlssFocusMode || owner == kDlssFocusPreset || owner == kDlssEyePreset ||
                owner == kDlssSharpening || owner == kDlssGlow || owner == kDlssCarMotion ||
-               owner == kDlssUpscaler) {  // DLSS in LMU, DLSS or FSR in ATS and ETS2
+               owner == kDlssUpscaler || owner == kDlssFsrVersion) {  // DLSS in LMU, DLSS or FSR in ATS and ETS2
         const auto fill = [&items, &selected](const auto& list, int value) {
             items.clear();
             for (const DlssChoice& c : list)
@@ -209,6 +209,8 @@ int choice_items(Ctl owner, std::vector<std::wstring>& items) {
         };
         if (owner == kDlssUpscaler)
             fill(kUpscalers, app.s.dlss.upscaler);
+        else if (owner == kDlssFsrVersion)
+            fill(kFsrVersions, app.s.dlss.fsrVersion);
         else if (owner == kDlssFocusMode && fsr_chosen())  // AMD FSR's names: native AA for DLAA
             fill(kFsrFocusModes, app.s.dlss.focusScale);
         else if (owner == kDlssFocusMode)
@@ -305,6 +307,7 @@ bool segmented_ctl(Ctl id) {
     case kDlssEyePreset:
     case kDlssCarMotion:
     case kDlssUpscaler:
+    case kDlssFsrVersion:
     case kNrOrder:
     case kFgMultiplier:
     case kFgScale:
@@ -517,6 +520,8 @@ void choose(Ctl owner, int option) {
         app.s.dlss.lightGlow = kFsrLightGlow[std::clamp(option, 0, static_cast<int>(std::size(kFsrLightGlow)) - 1)].value;
     else if (owner == kDlssUpscaler)
         app.s.dlss.upscaler = kUpscalers[std::clamp(option, 0, static_cast<int>(std::size(kUpscalers)) - 1)].value;
+    else if (owner == kDlssFsrVersion)
+        app.s.dlss.fsrVersion = kFsrVersions[std::clamp(option, 0, static_cast<int>(std::size(kFsrVersions)) - 1)].value;
     else if (owner == kDlssGlow)
         app.s.dlss.lightGlow = kDlssLightGlow[std::clamp(option, 0, static_cast<int>(std::size(kDlssLightGlow)) - 1)].value;
     else if (owner == kDlssSharpening)

@@ -238,6 +238,7 @@ void activate(Ctl id, int option) {
     case kDlssEyePreset:
     case kDlssCarMotion:
     case kDlssUpscaler:
+    case kDlssFsrVersion:
     case kNrOrder:
     case kFgMultiplier:
     case kFgScale:
@@ -598,6 +599,7 @@ bool space_control(Ctl id) {
     case kDlssCarVectors:
     case kDlssCarMotion:
     case kDlssUpscaler:
+    case kDlssFsrVersion:
     case kNrOn:
     case kNrAutoMask:
     case kNrPeriphery:

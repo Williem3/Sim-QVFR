@@ -44,6 +44,9 @@ struct DlssSettings {
     // kDlssLightGlowBright (200): Bright lights instead, the drawn view's peaks merged over the upscaler's output
     // (fabz011's PR 41; DLSS's exposure left as it is; under AMD FSR too).
     int lightGlow = 0;
+    // fsr_version: AMD FSR's version where FSR runs (kFsrVersions; live): 0 the newest AMD's runtime offers on the GPU
+    // ("auto": FSR 4 where the GPU has it, else FSR 3.1), 3 FSR 3.1 ("3.1") even where FSR 4 is offered.
+    int fsrVersion = 0;
     bool operator==(const DlssSettings&) const = default;
 };
 
@@ -91,6 +94,8 @@ inline bool dlss_flow_chosen(const DlssSettings& s) {
 }
 // The upscaler ([dlss] upscaler) where a game offers both on an RTX PC (the SCS games' card): its makers' own names.
 inline constexpr DlssChoice kUpscalers[] = {{0, L"DLSS"}, {1, L"FSR"}};
+// AMD FSR's version ([dlss] fsr_version): FSR 4 (the newest the GPU has: FSR 3.1 where it has no FSR 4) or FSR 3.1.
+inline constexpr DlssChoice kFsrVersions[] = {{0, L"FSR 4"}, {3, L"FSR 3.1"}};
 // The same under AMD FSR: its auto exposure has no scale, so only Bright lights (FSR card, headset menu under FSR).
 inline constexpr DlssChoice kFsrLightGlow[] = {{0, I18N(L"Off")},
                                                {kDlssLightGlowBright, I18N(L"Bright lights (experimental)")}};
@@ -181,6 +186,8 @@ inline DlssSettings read_dlss_settings(const wchar_t* ini) {
     const std::wstring glow = dlss_detail::read_text(ini, L"dlss", L"light_glow", found);
     if (found && !glow.empty())
         s.lightGlow = kDlssLightGlow[dlss_choice_index(kDlssLightGlow, _wtoi(glow.c_str()), true)].value;
+    const std::wstring fsrVersion = dlss_detail::read_text(ini, L"dlss", L"fsr_version", found);
+    s.fsrVersion = found && (fsrVersion == L"3" || fsrVersion == L"3.1") ? 3 : 0;  // "auto" (or none): the newest
     return s;
 }
 
@@ -197,6 +204,7 @@ inline bool write_dlss_settings(const wchar_t* ini, const DlssSettings& s) {
     ok &= ini_put(ini, L"dlss", L"car_motion", s.carMotion == 1 ? L"flow" : L"tracking");
     ok &= ini_put(ini, L"dlss", L"upscaler", s.upscaler == 1 ? L"fsr" : L"dlss");
     ok &= ini_put(ini, L"dlss", L"light_glow", kDlssLightGlow[dlss_choice_index(kDlssLightGlow, s.lightGlow, true)].value);
+    ok &= ini_put(ini, L"dlss", L"fsr_version", s.fsrVersion == 3 ? L"3.1" : L"auto");
     return ok;
 }
 

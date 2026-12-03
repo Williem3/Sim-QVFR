@@ -122,7 +122,7 @@ struct CornerDlss {
 void corner_dlss_configure(const CornerDlss& config);
 // The player's [dlss] settings, live (any thread; taken between frames): on, presets, upscaler, the focus view's mode
 // (percent of its size each way: 100 DLAA, less super resolution; its features made again, a short hitch).
-void corner_dlss_live(bool on, int eyePreset, int focusPreset, int upscaler, int focusScale);
+void corner_dlss_live(bool on, int eyePreset, int focusPreset, int upscaler, int focusScale, int fsrProvider);
 // Why DLSS doesn't run now, for the headset menu (an English sentence, I18N-marked; any thread): null while it runs or
 // is off by the player's choice.
 const wchar_t* corner_dlss_waiting();

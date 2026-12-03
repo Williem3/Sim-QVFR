@@ -330,8 +330,11 @@ void structs_round_trip() {
     d.textureSharpening = 2;
     d.carVectors = false;
     d.upscaler = 1;
+    d.lightGlow = 200;  // appended in 2.0.0: these three crossed as 0 before
+    d.carMotion = 1;
+    d.fsrVersion = 3;
     a->qvfr_set_dlss(d);
-    check(rec.dlss == d, "DlssSettings round-trip");
+    check(rec.dlss == d, "DlssSettings round-trip (light glow, cars' motion and FSR version too)");
 
     NrSettings n;
     n.on = true;

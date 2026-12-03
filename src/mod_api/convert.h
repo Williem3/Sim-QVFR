@@ -166,6 +166,9 @@ inline SqvfrDlssSettings to_c(const DlssSettings& d) {
     c.textureSharpening = d.textureSharpening;
     c.carVectors = to_c(d.carVectors);
     c.upscaler = d.upscaler;
+    c.lightGlow = d.lightGlow;
+    c.carMotion = d.carMotion;
+    c.fsrVersion = d.fsrVersion;
     return c;
 }
 
@@ -179,6 +182,9 @@ inline DlssSettings from_c(const SqvfrDlssSettings& c) {
     d.textureSharpening = c.textureSharpening;
     d.carVectors = c.carVectors != 0;
     d.upscaler = c.upscaler;
+    d.lightGlow = c.lightGlow;
+    d.carMotion = c.carMotion;
+    d.fsrVersion = c.fsrVersion;
     return d;
 }
 

@@ -222,7 +222,8 @@ public:
         if (!dlssConfigured_ || s == dlssSettings_)
             return;
         dlssSettings_ = s;
-        corner_dlss_live(s.on, s.eyePreset, s.focusPreset, s.upscaler, s.focusScale);
+        corner_dlss_live(s.on, s.eyePreset, s.focusPreset, s.upscaler, s.focusScale,
+                         fsrForced3_ || s.fsrVersion == 3 ? 3 : 0);
         if (s.upscaler == 1)  // AMD FSR: no presets; its native AA for DLAA
             simqvfr::logf("scs dlss: the player's settings: %s, AMD FSR, focus view %s (%d%%)%s", s.on ? "ON" : "off",
                           s.focusScale >= 100 ? "native AA" : simqvfr::dlss::focus_mode_name(s.focusScale), s.focusScale,
@@ -352,7 +353,8 @@ private:
         // NVIDIA RTX card FSR runs whatever it says (corner_dlss_configure: fsrWhereNoDlss). scs_fsr_provider=3: the
         // newest FSR 3.x even where FSR 4 is offered; scs_fsr_folder: AMD's two DLLs' folder (else beside the layer).
         c.run.upscaler = s.upscaler;
-        c.run.fsrProvider = key(L"scs_fsr_provider", 0) == 3 ? 3 : 0;
+        fsrForced3_ = key(L"scs_fsr_provider", 0) == 3;  // the older test key; else the player's [dlss] fsr_version (live)
+        c.run.fsrProvider = fsrForced3_ || s.fsrVersion == 3 ? 3 : 0;
         wchar_t fsrFolder[MAX_PATH] = {};
         GetPrivateProfileStringW(L"experiment", L"scs_fsr_folder", L"", fsrFolder, MAX_PATH, ini);
         c.run.fsrFolder = fsrFolder;
@@ -378,6 +380,7 @@ private:
     }
 
     bool dlssConfigured_ = false;
+    bool fsrForced3_ = false;  // [experiment] scs_fsr_provider=3 (a test): FSR 3.1 whatever [dlss] fsr_version says
     simqvfr::DlssSettings dlssSettings_;
     bool passProbe_ = false, shaderProbe_ = false;
     int cornerPercent_ = 0, focusPercent_ = 0;

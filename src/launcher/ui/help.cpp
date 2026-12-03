@@ -324,6 +324,10 @@ constexpr Help kHelp[] = {
      L"with the same depth and motion: FSR 4 where AMD’s software offers it for your card (Radeon RX 9000, and newer "
      L"drivers on RX 7000 and 6000), FSR 3.1 elsewhere. Sim-QVFR includes AMD’s FSR files. Tested only as FSR 3.1 on an "
      L"NVIDIA card so far: tell us how it runs on yours.")},
+    {I18N(L"FSR version"),
+     I18N(L"FSR 4 runs where AMD’s software offers it for your card (Radeon RX 9000); elsewhere FSR 4 falls back to FSR 3.1. "
+     L"FSR 3.1 keeps the older version even where FSR 4 is offered, for a comparison or a lighter GPU load. Changes "
+     L"while the game runs, with a short stutter.")},
     {I18N(L"Periphery preset"),
      I18N(L"Steadier or cheaper DLSS outside the focus area. K: a steadier picture, at a higher cost. F: about half the cost, a "
      L"little more flicker on edges. With eye tracking you rarely look there, so F is usually fine; with a fixed focus, K.")},

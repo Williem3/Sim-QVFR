@@ -1551,9 +1551,21 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
             am.launch.fsr = true;  // the RTX test's key changes nothing here
             am.values.dlss.focusScale = 100;
             check(line_of(am, MenuItem::HeadDlss).label == L"FSR" && !has(am, MenuItem::DlssUpscaler) && !has(am, MenuItem::DlssFocusPreset) &&
-                      at(am, MenuItem::DlssFocusMode) == at(am, MenuItem::DlssOn) + 1 &&
+                      at(am, MenuItem::DlssFsrVersion) == at(am, MenuItem::DlssOn) + 1 &&
+                      at(am, MenuItem::DlssFocusMode) == at(am, MenuItem::DlssFsrVersion) + 1 &&
                       line_of(am, MenuItem::DlssOn).label == L"Use FSR" && line_of(am, MenuItem::DlssFocusMode).value == L"Native AA",
-                  "FSR without an RTX card: the card FSR's, its switch Use FSR, Native AA, no presets or Upscaler row");
+                  "FSR without an RTX card: the card FSR's, its switch Use FSR, its version, Native AA, no presets or Upscaler row");
+            // FSR's version ([dlss] fsr_version, live): FSR 4 (the default: the newest the GPU has), FSR 3.1
+            check(line_of(am, MenuItem::DlssFsrVersion).label == L"FSR version" &&
+                      line_of(am, MenuItem::DlssFsrVersion).value == L"FSR 4",
+                  "FSR version row: FSR 4 by default");
+            pick(am, MenuItem::DlssFsrVersion);
+            check(menu_key(am, MenuKey::Right) && am.values.dlss.fsrVersion == 3 &&
+                      line_of(am, MenuItem::DlssFsrVersion).value == L"FSR 3.1",
+                  "FSR version: Right takes FSR 3.1 ([dlss] fsr_version 3)");
+            check(menu_key(am, MenuKey::Left) && am.values.dlss.fsrVersion == 0 &&
+                      line_of(am, MenuItem::DlssFsrVersion).value == L"FSR 4",
+                  "FSR version: Left back to FSR 4");
         }
         {  // ATS, ETS2 on an RTX PC (DLSS in the game's chain; MenuLaunch::fsr set for them by layer/menu.cpp): DLSS or
            // FSR live, the chain's own rows under each
@@ -1577,10 +1589,11 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
             check(sm.values.dlss.upscaler == 1 && line_of(sm, MenuItem::HeadDlss).label == L"FSR" &&
                       line_of(sm, MenuItem::DlssOn).label == L"Use FSR",
                   "SCS games: Right takes AMD FSR live: the card FSR's");
-            check(has(sm, MenuItem::DlssUpscaler) && at(sm, MenuItem::DlssFocusMode) == at(sm, MenuItem::DlssUpscaler) + 1 &&
+            check(has(sm, MenuItem::DlssUpscaler) && at(sm, MenuItem::DlssFsrVersion) == at(sm, MenuItem::DlssUpscaler) + 1 &&
+                      at(sm, MenuItem::DlssFocusMode) == at(sm, MenuItem::DlssFsrVersion) + 1 &&
                       !has(sm, MenuItem::DlssFocusPreset) && !has(sm, MenuItem::DlssEyePreset) &&
                       !has(sm, MenuItem::DlssSharpening) && !has(sm, MenuItem::DlssLightGlow),
-                  "SCS games under FSR: the Upscaler row, then its focus modes only");
+                  "SCS games under FSR: the Upscaler row, FSR's version, then its focus modes only");
             check(line_of(sm, MenuItem::DlssFocusMode).value == L"Quality (67%)", "SCS games under FSR: 67% reads Quality");
             check(notes_have(L"Focus view drawn smaller and upscaled by FSR") &&
                       !notes_have(L"Focus view drawn smaller and upscaled by DLSS"),
@@ -1617,8 +1630,15 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         mine.lightGlow = 50;
         check(fresh.upscaler == 0 && old.upscaler == 0, "[dlss]: upscaler NVIDIA DLSS unless the file says fsr");
         mine.upscaler = 1;
+        check(fresh.fsrVersion == 0, "[dlss]: fsr_version the newest (FSR 4 where the GPU has it) unless the file says 3.1");
+        mine.fsrVersion = 3;
         check(write_dlss_settings(ini.c_str(), mine) && read_dlss_settings(ini.c_str()) == mine,
-              "[dlss]: written and read back (the other cars' motion off, AMD FSR too), ahead of the older keys");
+              "[dlss]: written and read back (the other cars' motion off, AMD FSR, FSR 3.1 too), ahead of the older keys");
+        {
+            wchar_t version[16] = {};
+            GetPrivateProfileStringW(L"dlss", L"fsr_version", L"", version, 16, ini.c_str());
+            check(std::wstring(version) == L"3.1", "[dlss]: fsr_version written as 3.1");
+        }
         wchar_t text0[16] = {};
         GetPrivateProfileStringW(L"dlss", L"upscaler", L"", text0, 16, ini.c_str());
         check(std::wstring(text0) == L"fsr", "[dlss]: the upscaler written by name");

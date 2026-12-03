@@ -161,6 +161,7 @@ constexpr Spec kSpecs[] = {
     // The DLSS page (Sim-QVFR's own; engine/dlss_settings.h's choices).
     {MenuItem::DlssOn, I18N(L"Use DLSS"), 0, 1, 1},
     {MenuItem::DlssUpscaler, I18N(L"Upscaler"), 0, 1, 1},
+    {MenuItem::DlssFsrVersion, I18N(L"FSR version"), 0, 1, 1},
     {MenuItem::DlssFocusMode, I18N(L"Focus views"), 0, 0, 1},
     {MenuItem::DlssFocusPreset, I18N(L"Focus preset"), 0, 0, 1},
     {MenuItem::DlssEyePreset, I18N(L"Periphery preset"), 0, 0, 1},
@@ -552,6 +553,8 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
             const bool fsr = fsr_runs(menu);
             if (v.dlss.on && l.fsr && !l.fsrPc)
                 items.push_back(MenuItem::DlssUpscaler);
+            if (v.dlss.on && fsr)  // FSR 4 or FSR 3.1, live
+                items.push_back(MenuItem::DlssFsrVersion);
             if (v.dlss.on && l.dlssInGameChain && fsr)  // the SCS games: no texture sharpening or light glow
                 items.push_back(MenuItem::DlssFocusMode);
             else if (v.dlss.on && l.dlssInGameChain)
@@ -751,6 +754,7 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
     }
     case MenuItem::DlssOn: dl.on = !dl.on; return true;
     case MenuItem::DlssUpscaler: dl.upscaler = dl.upscaler == 1 ? 0 : 1; return true;
+    case MenuItem::DlssFsrVersion: dl.fsrVersion = dl.fsrVersion == 3 ? 0 : 3; return true;
     case MenuItem::DlssFocusMode: {  // DLAA, then each smaller render (no wrap)
         const int before = dl.focusScale;
         dl.focusScale = dlss_choice_step(kDlssFocusModes, dl.focusScale, step);
@@ -1477,6 +1481,8 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
             line.value = on_off(v.dlss.on);
         else if (items[i] == MenuItem::DlssUpscaler)
             line.value = v.dlss.upscaler == 1 ? L"AMD FSR" : L"NVIDIA DLSS";
+        else if (items[i] == MenuItem::DlssFsrVersion)
+            line.value = dlss_choice_name(kFsrVersions, v.dlss.fsrVersion);
         else if (items[i] == MenuItem::DlssFocusMode && fsr_runs(menu) && v.dlss.focusScale >= 100)
             line.value = w.t(I18N(L"Native AA"));
         else if (items[i] == MenuItem::DlssFocusMode)

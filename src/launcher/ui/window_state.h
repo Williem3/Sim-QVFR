@@ -81,6 +81,8 @@ enum Ctl {
     kDlssCarVectors, kDlssCarMotion, kDlssGlow,
     // The upscaler, DLSS or AMD FSR ([dlss] upscaler): a game that offers both on an RTX PC (ATS, ETS2).
     kDlssUpscaler,
+    // AMD FSR's version, FSR 4 or FSR 3.1 ([dlss] fsr_version, live): the FSR rows (LMU's FSR card, ATS and ETS2).
+    kDlssFsrVersion,
     // DLSS-NR on those views ([dlss_nr], DLSS pane): on, the player's nvngx_dlssnr.dll (Choose…), the model's settings,
     // where it runs relative to DLSS, the working sizes, the edge blend, the periphery and how much of it.
     kNrOn, kNrFolder, kNrIntensity, kNrStyle, kNrPreset, kNrLocalTone, kNrLocalStructure, kNrAutoMask, kNrOrder,
