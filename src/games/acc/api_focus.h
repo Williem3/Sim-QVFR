@@ -78,6 +78,7 @@
 
 struct ID3D11Device;
 struct ID3D11Texture2D;
+struct ID3D11DeviceContext;
 
 namespace acc {
 
@@ -160,6 +161,29 @@ struct ApiFocusConfig {
     // [experiment] acc_fixation (default 1): the focus boxes converge at ACC's depth where the eyes look (0: parallel)
     bool fixation = true;
     bool gpuGame = false;  // diagnostics: ACC's own draws, dispatches and clears timed too, by size (acc_api_gpu_game)
+    // The settings resilience fixes ([experiment], default 1): scene colour known by identity (the base pass's target 0)
+    // in R11G11B10_FLOAT as well as 16-bit float, and float targets of their own in R11G11B10_FLOAT taken
+    // (acc_scene_colour_any_format); the final (tone) image in R10G10B10A2 as well as 8 bits, composed into the atlas by a
+    // draw where the eyes' images are of another format (acc_tone_any_final_format).
+    bool sceneColourAnyFormat = true;
+    bool toneAnyFinalFormat = true;
+    // Phase 4 (default 1, flipped with the two above): ACC's final image two eyes wide with no gap taken (AA at TAA,
+    // FSR's output: acc_tone_no_gap_target); one tone pass per eye a frame, never one reading an 8-bit image
+    // (acc_tone_single_claim).
+    bool toneNoGapTarget = true;
+    bool toneSingleClaim = true;
+    // Phase 6 ([experiment] acc_cut_uv_rewrite, default 0; flipped with the others): the cut rewrites the eye's
+    // normalised values (output ratios, the right eye's centre in pixels, its UV minimum beside its maximum)
+    bool cutUvRewrite = true;
+    // Phase 7 ([experiment] acc_mirror_stale_view, default 0; flipped with the others): a View that is no eye's, bound
+    // only in the pixel stage of a draw with no pixel shader, doesn't make the draw another View's (ACC's mirror frames)
+    bool mirrorStaleView = true;
+    // Phase 8 ([experiment] acc_dlaa_output_format, default 0; flipped with the others): our DLSS output in the format of
+    // ACC's DLSS output (R16G16B16A16 while ACC's scene colour is R11G11B10 at Effects below Epic)
+    bool dlaaOutputFormat = true;
+    // [experiment] acc_settings_ab_seconds (default 0: off): both fixes flipped together every this many seconds (on,
+    // off, on, ...), each flip logged, shown in the headset and captured once; the ledger's fixes= says which.
+    unsigned settingsAbSeconds = 0;
     bool batch = true;        // step 8: the two-eye re-issues recorded and executed once per pass (acc_api_focus_batch)
     unsigned abFrames = 0;    // step 8 diagnostics: from frame 1200, the focus views' work off and on every this many frames
                               // (acc_api_focus_ab; 0: never off): GPU, CPU and frame time of each, in one session
@@ -192,6 +216,13 @@ struct ApiFocusTotals {
                        velocityReissued = 0, translucentReissued = 0, velocityGates = 0, censusRecords = 0,
                        censusWithRect = 0, eyeDrawsReissued = 0, eyeDispatchesReissued = 0, cbsRewritten = 0,
                        lightGates = 0, screenRules = 0, fogTwins = 0, fogResamples = 0, dlaaRuns = 0, dlaaGates = 0, toneReissued = 0, toneCbsRewritten = 0, toneGates = 0, pastes = 0, maskDraws = 0, screenLights = 0, eyeMarches = 0, eyeLayoutViews = 0, traceDraws = 0, gazeSets = 0, boxMoves = 0, cutBufferKept = 0, cutRulesKept = 0, cutPairsMapped = 0, roundPairsMapped = 0;  // screenRules: screen-to-UV rules taken through the clip remap
+    // Phase 4: tone passes taken as an eye's second in a frame (a double claim); the tone pass's eye-layout colour
+    // texture made (again), and its MB (2026-12-02 FSR: 1.1 GB made every frame)
+    unsigned long long toneSecondClaims = 0, virtualColourMade = 0;
+    unsigned long long cutUvRects = 0;
+    unsigned long long dlssTwinRefused = 0;  // our DLSS output refused by ACC's DLSS output twin (formats of two families)  // acc_cut_uv_rewrite: right-eye UV minimums rewritten beside their maximum
+    unsigned long long mvrFocusDraws = 0, mvrNoTwinDraws = 0;  // two-eye draws drawn with their focus views through MVR, and not
+    double virtualColourMB = 0;
     int focusSize[2] = {0, 0};
     unsigned long long focusResizes = 0, focusRemakes = 0;  // the focus views made again at a new size (live changes, the HZB, the DLSS mode)
     double focusDensityLimited = 1;  // the shown focus size / the chosen one, the room limiting it (1: as chosen)
@@ -275,6 +306,17 @@ struct ApiFocusTestGeometry {
     bool cut = false;
 };
 bool api_focus_test_map_float2(const ApiFocusTestGeometry& g, float x, float y, float& ox, float& oy);
+// Tests (phase 6): the cut's map for that geometry with acc_cut_uv_rewrite `uv` and the eyes handed over at `outW` x
+// `outH`, the floats `in` (n of them, a buffer's) taken through it as focus_cb takes a right-eye pass's buffer (`eye`);
+// how many changed.
+int api_focus_test_cut_floats(const ApiFocusTestGeometry& g, bool uv, int outW, int outH, int eye, const float* in, float* out, int n);
+// Tests (phase 6): the picture probe on `texture` (a device of its own: WARP), its four rectangles (x, y, w, h), read back
+// at once: the sample the brightness probe logs.
+struct ApiFocusPictureRects {
+    unsigned r[4][4] = {};
+};
+bool api_focus_test_picture(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* texture,
+                            const ApiFocusPictureRects& rects, double (&luma)[4], double (&black)[4]);
 // Tests: the map api_focus_test_map_float2 last built (eye value -> focus value; pixel counts; values standing for two).
 struct ApiFocusTestMap {
     std::vector<std::pair<double, double>> entries, pixels;
