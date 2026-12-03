@@ -81,6 +81,32 @@ int SIM_QVFR_TEST_MAIN() {
               "update: a nightly launcher picks the newest nightly and never a stable package");
         check(!newest_release(releases, nightly, Channel::Nightly),
               "update: a nightly launcher finds nothing in a list of stable packages only");
+        // Go back to the previous release: the highest stable package below this launcher's version; never a nightly's,
+        // a draft, this version itself or a newer one; none for a development build.
+        const std::string line = std::string("[") +
+            R"({"tag_name": "v2.0.1", "html_url": "c", "draft": false, "prerelease": false, )" + zip("sim-qvfr-2.0.1.zip") + "}," +
+            R"({"tag_name": "mod-lmu-v1.0.1", "html_url": "m", "draft": false, "prerelease": true, )" +
+            zip("sqvfr-mod-lmu-1.0.1.zip") + "}," +
+            R"({"tag_name": "v2.0.0", "html_url": "b", "draft": false, "prerelease": false, )" + zip("sim-qvfr-2.0.0.zip") + "}," +
+            R"({"tag_name": "v2.0.0-nightly", "html_url": "n", "draft": false, "prerelease": true, )" +
+            zip("sqvfr-nightly-2.0.0.zip") + "}," +
+            R"({"tag_name": "v1.2.5-beta", "html_url": "d", "draft": true, "prerelease": false, )" +
+            zip("sim-qvfr-1.2.5-beta.zip") + "}," +
+            R"({"tag_name": "v1.2.4-beta", "html_url": "a", "draft": false, "prerelease": false, )" +
+            zip("sim-qvfr-1.2.4-beta.zip") + "}]";
+        Release before;
+        check(previous_release(line, before, L"2.0.1 (abc1234)") && before.tag == L"v2.0.0" && before.url == L"b" &&
+                  !before.zipSha256.empty(),
+              "go back: from 2.0.1, the release before it is 2.0.0");
+        check(previous_release(line, before, L"2.0.0 (abc1234)") && before.tag == L"v1.2.4-beta",
+              "go back: from 2.0.0, the release before it is 1.2.4-beta (no nightly, no draft, no mod's release)");
+        check(previous_release(line, before, L"2.0.0-nightly (abc1234)") && before.tag == L"v1.2.4-beta",
+              "go back: a nightly of 2.0.0 goes back to 1.2.4-beta too, never to the 2.0.0 it is a build of");
+        check(!previous_release(line, before, L"1.2.4-beta") && !previous_release(line, before, L"dev") &&
+                  !previous_release("not json", before, L"2.0.0"),
+              "go back: nothing before the oldest release, for a development build, or in a list that doesn't read");
+        check(before_mods(L"v1.2.4-beta") && !before_mods(L"v2.0.0") && !before_mods(L"v2.0.1") && !before_mods(L"dev"),
+              "go back: a release below 2.0.0 has its games built in; 2.0.0 and later have them as mods");
         // A second nightly of a day comes after the first; the next day's after both.
         check(compare_versions(L"v1.3.0-nightly.20261125.2", L"1.3.0-nightly.20261125 (abc)") > 0 &&
                   compare_versions(L"v1.3.0-nightly.20261125.3", L"v1.3.0-nightly.20261125.2") > 0 &&

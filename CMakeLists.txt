@@ -21,25 +21,19 @@ set(SIM_QVFR_PCH <algorithm> <atomic> <cmath> <cstdint> <cstdio> <cstring> <file
 # The release this code is headed for: the About pane names it, and package.ps1 uses it when -Version is left out.
 set(SIM_QVFR_RELEASE "2.0.0")
 set(SIM_QVFR_VERSION "dev" CACHE STRING "Version shown by the launcher (package.ps1 sets it)")
-# The release channel (docs/architecture/mod-manager-plan.md "Nightly channel"): stable, or nightly (package.ps1 -Nightly).
-# A nightly launcher's update check looks only at sqvfr-nightly-*.zip packages, a stable one only at sim-qvfr-*.zip.
+# The release channel: stable, or nightly (package.ps1 -Nightly). Since 2.0.0 it names the package only: a stable
+# launcher's update check looks only at sim-qvfr-*.zip packages, a nightly one only at sqvfr-nightly-*.zip. Every build
+# has the same features (the games as mods, the game picker and More games, going back to the previous release,
+# developer mode): the mod line became the release with 2.0.0, and the nightly is no longer kept up beside it.
 set(SIM_QVFR_CHANNEL "stable" CACHE STRING "Release channel: stable or nightly (package.ps1 -Nightly sets nightly)")
 set_property(CACHE SIM_QVFR_CHANNEL PROPERTY STRINGS stable nightly)
 if(NOT SIM_QVFR_CHANNEL MATCHES "^(stable|nightly)$")
   message(FATAL_ERROR "SIM_QVFR_CHANNEL must be stable or nightly, not '${SIM_QVFR_CHANNEL}'")
 endif()
-# What only a nightly build has (src/mod_api/mod_trust.h developer mode): compiled out of a stable one.
-if(SIM_QVFR_CHANNEL STREQUAL "nightly")
-  add_compile_definitions(SIM_QVFR_NIGHTLY=1)
-endif()
-# The games (docs/architecture/mod-manager-plan.md): in a nightly build each is only its own mod DLL, mods/<id>/, never
-# in the core; a stable build keeps every one in the core. Set by the channel alone: SIM_QVFR_<GAME>_AS_MOD below
-# follow it (a -D of one of them is ignored, so the two lines never mix).
-if(SIM_QVFR_CHANNEL STREQUAL "nightly")
-  set(SIM_QVFR_GAMES_AS_MODS ON)
-else()
-  set(SIM_QVFR_GAMES_AS_MODS OFF)
-endif()
+# The games (docs/architecture/mod-manager-plan.md): each is only its own mod DLL, mods/<id>/, never in the core, in
+# every build since 2.0.0 (Sim-QVFR's own games too). SIM_QVFR_<GAME>_AS_MOD below follow this one switch (a -D of one
+# of them is ignored, so no build mixes the two).
+set(SIM_QVFR_GAMES_AS_MODS ON)
 foreach(_game SCS XPLANE ACE LMU RF2 ACC)
   unset(SIM_QVFR_${_game}_AS_MOD CACHE)
   set(SIM_QVFR_${_game}_AS_MOD ${SIM_QVFR_GAMES_AS_MODS})
@@ -1467,6 +1461,22 @@ endforeach()
 #   slot; the call takes only a mutex, but a descheduled game thread misses that budget.
 # Both passed every time alone. Run serially, they keep their tolerances and still prove the same things.
 set_tests_properties(load_test turbo_test PROPERTIES RUN_SERIAL TRUE)
+# The tests that make a D3D11/D3D12 device (hardware or WARP): label gpu, so package.ps1 runs them under its PC-wide
+# lock (tools\gpu_test_lock.ps1, one package's GPU tests at a time) and the rest beside any other run; 300 s each, as a
+# net under another run's load (accfg14: 20-30 s tests hit 120 s with two packages' replays on the GPU at once).
+set(SIM_QVFR_GPU_TESTS
+  acc_api_focus_test acc_cut_picture_test acc_framegen_vectors_test acc_settings_variants_test cas_sharpen_test
+  color_grade_test compositor_test d3d11_compositor_test d3d11_copy_guard_test d3d11_debug_test d3d11_state_test
+  d3d12_trace_test depth_probe_test dred_test dxbc_patch_test focus_outline_test framegen_interp_test framegen_test
+  framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test
+  lmu_car_track_test lmu_corridor_test lmu_glare_test lmu_mvr_pass_test lmu_mvr_probe_test load_test mod_api_test
+  object_vtable_test panel_upload_test pass_census_test quad_flow_test replay_focus_test replay_probe_test
+  scs_corner_test scs_framegen_test scs_pass_probe_test view_resample_test vram_census_test warp_replay_test)
+foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
+  if(TEST ${_test})
+    set_tests_properties(${_test} PROPERTIES LABELS gpu TIMEOUT 300)
+  endif()
+endforeach()
 # ACC's settings variants run ten WARP frames' worth of processes one after another (about a minute alone).
 set_tests_properties(acc_settings_variants_test PROPERTIES TIMEOUT 900)
 add_test(NAME test_scratch COMMAND ${CMAKE_COMMAND} -E make_directory ${_scratch_folders})

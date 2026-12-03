@@ -148,7 +148,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
         games_work_done(reinterpret_cast<GamesWork*>(lParam));
         return 0;
     case kStableFoundMessage:
-        go_stable_found(reinterpret_cast<UpdateResult*>(lParam));
+        go_previous_found(reinterpret_cast<UpdateResult*>(lParam));
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case kRestoreDoneMessage:

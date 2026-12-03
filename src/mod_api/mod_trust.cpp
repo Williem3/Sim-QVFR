@@ -329,16 +329,8 @@ bool write_mod_approval(const std::wstring& ini, const std::wstring& id, const M
     return ok;
 }
 
-bool developer_mode_built() {
-#if defined(SIM_QVFR_NIGHTLY)
-    return true;
-#else
-    return false;
-#endif
-}
-
 std::wstring developer_folder(const std::wstring& ini) {
-    if (!developer_mode_built() || ini.empty() || GetPrivateProfileIntW(L"mods", L"developer_mode", 0, ini.c_str()) != 1)
+    if (ini.empty() || GetPrivateProfileIntW(L"mods", L"developer_mode", 0, ini.c_str()) != 1)
         return {};
     wchar_t buffer[MAX_PATH] = {};
     GetPrivateProfileStringW(L"mods", L"developer_folder", L"", buffer, MAX_PATH, ini.c_str());
@@ -352,13 +344,11 @@ std::wstring developer_folder(const std::wstring& ini) {
 }
 
 std::wstring developer_folder() {
-    if (!developer_mode_built())
-        return {};
     wchar_t env[MAX_PATH] = {};
     const DWORD n = GetEnvironmentVariableW(L"SIM_QVFR_INI", env, MAX_PATH);
     if (n > 0 && n < MAX_PATH && std::filesystem::path(env).is_absolute())
         return developer_folder(env);
-    const std::wstring here = module_path(reinterpret_cast<const void*>(&developer_mode_built));
+    const std::wstring here = module_path(reinterpret_cast<const void*>(&in_developer_folder));
     if (here.empty())
         return {};
     return developer_folder((std::filesystem::path(here).parent_path() / L"sim-qvfr.ini").wstring());

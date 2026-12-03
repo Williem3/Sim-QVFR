@@ -20,7 +20,8 @@ bool trusted_release_page(const std::wstring& url);
 
 // The release channel a launcher was built for (SIM_QVFR_CHANNEL, launcher_version.h). Each looks only at its own
 // packages: a stable launcher at "sim-qvfr-<version>.zip", a nightly one at "sqvfr-nightly-<version>.zip". Launchers
-// shipped before the nightly line know only the stable name, so they never offer a nightly.
+// shipped before the nightly line know only the stable name, so they never offer a nightly. Since 2.0.0 the channel
+// is the package's name and nothing else: both have the same features.
 enum class Channel { Stable, Nightly };
 // "nightly" (any case) is Nightly; anything else Stable.
 Channel channel_named(const char* name);
@@ -41,6 +42,13 @@ struct Release {
 // The newest release that is not a draft in GitHub's releases JSON (newest first) with a package of `channel`. False if
 // there is none.
 bool newest_release(const std::string& json, Release& release, Channel channel = Channel::Stable);
+// The release before `version` (this launcher's): the highest one below it that is not a draft and has a stable
+// package ("sim-qvfr-<version>.zip": a nightly's package never counts). False if there is none, or `version` has no
+// numbers (a development build). Settings > Mods' "Go back to the previous release".
+bool previous_release(const std::string& json, Release& release, const std::wstring& version);
+// Whether `tag` is a release from before the games became mods (below 2.0.0): its games are built in, so going back
+// to it sets Sim-QVFR's own mods aside and carries each game's settings to where it reads them.
+bool before_mods(const std::wstring& tag);
 
 // The version's numbers in order ("v2026.11.3.3-alpha (1a2b3c4)" -> 2026, 11, 3, 3), compared: <0, 0, >0. A
 // version without numbers ("dev") compares as unknown: 0 from known_version. Nightlies are numbered by hand

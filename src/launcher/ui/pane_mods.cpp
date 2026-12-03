@@ -151,7 +151,7 @@ void start_mod_install(size_t i, bool back) {
                     : community ? install_community_release(folder, id, repo, release, local, version,
                                                             [](const InstallProgress&) {}, core_version())
                                 : install_mod_release(folder, id, release, version, [](const InstallProgress&) {},
-                                                      channel_named(SIM_QVFR_CHANNEL) == Channel::Nightly, core_version());
+                                                      true, core_version());  // only a mod Sim-QVFR signed
         // Sim-QVFR's own mod from its own release: first-party on an unsigned build too (no approval asked). A
         // community mod's never: whether it runs is its approval's (mod_trust.h kSignedUpdatesKeepApproval).
         if (w->result.ok && !community)
@@ -1131,7 +1131,7 @@ void mods_work_done(ModWork* raw) {
         }
         app.modReleases.clear();
         app.modNeedsNewerCore.clear();
-        const bool nightly = channel_named(SIM_QVFR_CHANNEL) == Channel::Nightly;
+        const bool prereleases = true;  // Sim-QVFR's mod releases are GitHub pre-releases (docs/RELEASING.md)
         int available = 0;
         app.modUpdateErrors = w->communityErrors;
         for (const ModEntry& m : app.mods) {
@@ -1147,7 +1147,7 @@ void mods_work_done(ModWork* raw) {
                     app.modNeedsNewerCore[m.id] =
                         needs_newer_core_notice(m.name.empty() ? m.id : m.name, pick.blockedVersion, pick.blockedNeeds);
             } else {
-                found = own ? newest_mod_release(w->body, m.id, nightly, r)
+                found = own ? newest_mod_release(w->body, m.id, prereleases, r)
                             : c != w->community.end() &&
                                   newest_community_release(c->second, m.updatesRepo, m.updatesAsset, m.updatesPrerelease, r);
             }
@@ -1177,10 +1177,8 @@ void mods_work_done(ModWork* raw) {
         app.modsTone = 2;
     }
     mods_refresh();
-#if defined(SIM_QVFR_NIGHTLY)
     if (w->result.ok)
         refresh_game_rows();  // More games: a mod gone back to may be listed again, or no longer
-#endif
     // A community mod's new file: still approved (its author signed it as the approved one), or to approve again.
     if (w->result.ok && !mod_api::first_party_mod(w->id))
         for (size_t k = 0; k < app.mods.size() && k < app.modStatus.size(); ++k)
@@ -1237,7 +1235,7 @@ void mods_refresh() {
     const mod_api::ModFacts core = mod_api::read_mod_facts((fs::path(layer_folder()) / L"sim-qvfr.dll").wstring());
     app.coreOfficial = core.signatureTrusted && mod_api::official_thumbprint(core.thumbprint);
     app.mods = scan_mods(mods_folder_path());
-    // Developer mode (nightly builds only): the mods in the developer's own folder, listed after the package's.
+    // Developer mode: the mods in the developer's own folder, listed after the package's.
     app.modsDeveloperFolder = mod_api::developer_folder(app.ini);
     if (!app.modsDeveloperFolder.empty() && !mod_api::in_developer_folder(app.modsDeveloperFolder, mods_folder_path()) &&
         _wcsicmp(fs::path(app.modsDeveloperFolder).wstring().c_str(), fs::path(mods_folder_path()).wstring().c_str()) != 0) {
@@ -1612,7 +1610,7 @@ bool mods_press(Ctl id, int option) {
         return true;
     }
     if (id == kGoStable) {
-        start_go_stable();
+        start_go_previous();
         return true;
     }
     if (id == kImportSettings) {
@@ -1641,9 +1639,7 @@ bool mods_press(Ctl id, int option) {
     }
     if (id == kModsCheck) {
         start_mods_check();
-#if defined(SIM_QVFR_NIGHTLY)
         read_games_index();  // More games from Sim-QVFR too
-#endif
         return true;
     }
     if (id >= kModInstall0 && id <= kModInstallLast) {
@@ -1802,9 +1798,7 @@ float settings_pane(float x, float y, float w, bool draw) {
     }
     mod_group(b, tr(L"Sim-QVFR’s own"), ownCaption, own);
     mod_group(b, tr(L"Third-party"), tr(L"Not made by Sim-QVFR"), others);
-#if defined(SIM_QVFR_NIGHTLY)
     more_games_group(b);  // Sim-QVFR's own mods not installed (game_picker_ui.cpp)
-#endif
     if (!app.modsDeveloperFolder.empty()) {  // developer mode on: always said, even with no mod in the folder yet
         const std::wstring label = trf(L"Developer mode is on: mods in {folder} load without approval, offline only.",
                                        {{L"folder", app.modsDeveloperFolder}});
@@ -1832,15 +1826,13 @@ float settings_pane(float x, float y, float w, bool draw) {
              tr(L"Brings the settings, saved profiles and each game’s own settings over from an earlier Sim-QVFR’s folder. "
                 L"What is here now is backed up first."),
              kImportSettings, tr(L"Import…"));
-#if defined(SIM_QVFR_NIGHTLY)
-    // The release channel: this is a nightly; the way back to stable (update_install.cpp start_go_stable).
-    b.group(tr(L"Release channel"));
-    b.action(tr(L"Nightly"),
+    // The way back to the release before this one (update_install.cpp start_go_previous).
+    b.group(tr(L"Previous release"));
+    b.action(tr(L"Go back to the previous release"),
              app.installing ? app.installProgress.step
-                            : tr(L"Mods and the newest work, tested less. Going back installs the newest stable release "
-                                 L"over this one; About’s Go back undoes it."),
-             kGoStable, tr(L"Go Back to Stable…"));
-#endif
+                            : tr(L"Installs the Sim-QVFR release before this one over it, from GitHub. About’s Go back "
+                                 L"undoes it."),
+             kGoStable, tr(L"Go Back…"));
     // The drop zone: a zip dropped anywhere on the window adds it; a click chooses one.
     b.custom(56, [](const Rect& r) {
         const bool over = pointer_in(r);

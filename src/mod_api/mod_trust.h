@@ -12,7 +12,8 @@
 //     sim-qvfr.ini). In a launch protected by an anti-cheat it also needs the author's OWN trusted signature and the
 //     user's "Allow online" for that mod ([mods] <id>_online=1): the anti-cheat then sees the author's name, not the
 //     maintainer's, and the user chose the risk.
-//   - Developer folder (developer mode; nightly builds only, compiled out of a stable one): a mod built in the folder
+//   - Developer folder (developer mode; in every build, stable too, since 2.0.0: off until the user's ini turns it
+//     on): a mod built in the folder
 //     the user named as theirs ([mods] developer_mode=1, developer_folder=<a folder of mod folders, such as a mod
 //     project's build\mods\Release>) loads straight from there without its file's approval, so each rebuild runs at the
 //     next launch. Offline only, whatever its signature and "Allow online"; still labelled third-party.
@@ -122,13 +123,11 @@ ModApproval read_mod_approval(const std::wstring& ini, const std::wstring& id);
 bool write_mod_approval(const std::wstring& ini, const std::wstring& id, const ModApproval& approval);
 
 // Developer mode ([mods] developer_mode=1 and developer_folder in `ini`): the folder whose mod folders load without
-// approval, offline only. Empty when it is off, the folder isn't a full path to one that exists, or this isn't a
-// nightly build (SIM_QVFR_NIGHTLY: a stable build never has it).
+// approval, offline only. Empty when it is off or the folder isn't a full path to one that exists. In every build,
+// stable too (Willie's decision for 2.0.0, 2026-12-03: the nightly line becomes stable, and mod authors work on it).
 std::wstring developer_folder(const std::wstring& ini);
 // The same from the ini the core and launcher read approvals from: SIM_QVFR_INI, else sim-qvfr.ini beside this module.
 std::wstring developer_folder();
-// Whether developer mode is compiled in (a nightly build).
-bool developer_mode_built();
 // Whether the file at `path` lies in `folder` (developer_folder's; empty: no).
 bool in_developer_folder(const std::wstring& path, const std::wstring& folder);
 

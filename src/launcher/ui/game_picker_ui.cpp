@@ -1,7 +1,7 @@
-// The nightly's games as mods, in the window (docs/architecture/mod-manager-plan.md "Choosing games"): the first start's
+// Sim-QVFR's games as mods, in the window (docs/architecture/mod-manager-plan.md "Choosing games"): the first start's
 // game picker over everything, and Settings > Mods' "More games from Sim-QVFR". Both list Sim-QVFR's own mods the mods
 // index offers that aren't installed (game_picker.h) and install them through the index's path (mod_update.h
-// install_mod_release: GitHub's digest, the zip's SHA256.txt, Sim-QVFR's signature on a nightly), one at a time on a
+// install_mod_release: GitHub's digest, the zip's SHA256.txt, Sim-QVFR's signature), one at a time on a
 // worker.
 #include <algorithm>
 #include <cmath>
@@ -46,8 +46,6 @@ std::wstring core_version() {
     const std::string v = SIM_QVFR_VERSION;
     return std::wstring(v.begin(), v.end());
 }
-
-bool nightly() { return channel_named(SIM_QVFR_CHANNEL) == Channel::Nightly; }
 
 std::wstring ini_folder() { return fs::path(app.ini).parent_path().wstring(); }
 
@@ -94,7 +92,7 @@ void start_installs(const std::vector<size_t>& rows) {
     app.gamesInstalling = true;
     app.gamesProgress = {tr(L"Starting"), 0};
     std::thread([hwnd = app.hwnd, jobs, folder = launcher_mods_folder(), ini = app.ini, core = core_version(),
-                 signedOnly = nightly()] {
+                 signedOnly = true] {
         std::error_code ec;
         fs::create_directories(folder, ec);
         for (const Job& j : jobs) {
@@ -294,7 +292,6 @@ void games_work_done(GamesWork* raw) {
 }
 
 void start_game_picker_if_needed() {
-#if defined(SIM_QVFR_NIGHTLY)
 #if defined(SIM_QVFR_TEST_BUILD)
     set_test_releases(test_releases_folder(fs::path(app.ini).parent_path().wstring()));  // test-releases.txt by the exe
 #endif
@@ -310,7 +307,6 @@ void start_game_picker_if_needed() {
     app.focus = kPickerSkip;
     app.focusOption = -1;
     read_games_index();
-#endif
 }
 
 void open_game_picker() {
@@ -531,8 +527,6 @@ bool game_picker_press(Ctl id, int) {
 }
 
 void more_games_group(Body& b) {
-    if (!nightly())
-        return;
     if (app.gamesIndex == 0 && b.drawing())
         read_games_index();
     b.group(tr(L"More games from Sim-QVFR"));

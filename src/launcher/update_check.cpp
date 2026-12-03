@@ -71,10 +71,32 @@ bool trusted_release_page(const std::wstring& url) {
     });
 }
 
+namespace {
+
+// The best release in `root` with a package of `channel`: the highest version, below `below` when that is set.
+bool pick_release(const json::Value& root, Release& release, Channel channel, const std::wstring* below);
+
+}  // namespace
+
 bool newest_release(const std::string& text, Release& release, Channel channel) {
     json::Value root;
     if (!json::parse(text, root) || root.type != json::Value::Type::Array)
         return false;
+    return pick_release(root, release, channel, nullptr);
+}
+
+bool previous_release(const std::string& text, Release& release, const std::wstring& version) {
+    json::Value root;
+    if (!known_version(version) || !json::parse(text, root) || root.type != json::Value::Type::Array)
+        return false;
+    return pick_release(root, release, Channel::Stable, &version);
+}
+
+bool before_mods(const std::wstring& tag) { return known_version(tag) && compare_versions(tag, L"2.0.0") < 0; }
+
+namespace {
+
+bool pick_release(const json::Value& root, Release& release, Channel channel, const std::wstring* below) {
     // GitHub lists them newest first; the highest version wins all the same (a release edited later moves up).
     // Only releases with a Sim-QVFR package count: the repository's older ace-quadview alphas (2026.11.x tags,
     // ace-quadview-*.zip) would otherwise outrank 1.0.0 and offer a downgrade.
@@ -86,6 +108,9 @@ bool newest_release(const std::string& text, Release& release, Channel channel) 
         // The rolling unsigned build (CI's nightly-unsigned pre-release) is for downloading by hand only: never offered,
         // whatever its assets are named.
         if (r.string_at("tag_name") == kUnsignedNightlyTag)
+            continue;
+        if (below && (!known_version(widen(r.string_at("tag_name"))) ||
+                      compare_versions(widen(r.string_at("tag_name")), *below) >= 0))
             continue;
         const json::Value* zip = package_zip(r, channel);
         if (zip && (!best || compare_versions(widen(r.string_at("tag_name")), widen(best->string_at("tag_name"))) > 0)) {
@@ -101,6 +126,8 @@ bool newest_release(const std::string& text, Release& release, Channel channel) 
     release.zipSize = std::strtoull(bestZip->find("size")->text.c_str(), nullptr, 10);
     return true;
 }
+
+}  // namespace
 
 bool fetch_releases(std::string& body, std::wstring& error, const wchar_t* path, int timeoutMs) {
     body.clear();

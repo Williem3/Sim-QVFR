@@ -37,6 +37,8 @@
 #include "mod_api/mod_trust.h"
 #include "sha256_file.h"
 #include "mod_api/mod.hpp"
+#include "mod_api/mod_multi_view.hpp"
+#include "engine/multi_view_shaders_abi.h"
 #include "mod_api/plugin_adapter.h"
 #include "quad/regulator_settings.h"
 
@@ -716,8 +718,8 @@ void trust_rules() {
         check(simqvfr::mod_api::developer_folder(ini).empty(), "developer mode: off unless developer_mode=1");
         WritePrivateProfileStringW(L"mods", L"developer_mode", L"1", ini.c_str());
         const std::wstring got = simqvfr::mod_api::developer_folder(ini);
-        if (simqvfr::mod_api::developer_mode_built()) {
-            check(!got.empty(), "developer mode: on in a nightly build, the folder named");
+        {
+            check(!got.empty(), "developer mode: on in every build (stable too), the folder named");
             const std::wstring dll = (fs::path(folder) / L"mymod" / L"sim-qvfr-mymod.dll").wstring();
             check(simqvfr::mod_api::in_developer_folder(dll, got), "developer mode: a mod built in it is in it");
             check(!simqvfr::mod_api::in_developer_folder((root / L"other" / L"x.dll").wstring(), got) &&
@@ -728,8 +730,6 @@ void trust_rules() {
             check(simqvfr::mod_api::developer_folder(ini).empty(), "developer mode: a relative folder is no folder");
             WritePrivateProfileStringW(L"mods", L"developer_folder", (root / L"missing").wstring().c_str(), ini.c_str());
             check(simqvfr::mod_api::developer_folder(ini).empty(), "developer mode: a folder that isn't there is none");
-        } else {
-            check(got.empty(), "developer mode: compiled out of a stable build, whatever the ini says");
         }
         fs::remove_all(root, ec);
     }
@@ -2277,6 +2277,100 @@ simqvfr::layer::FramegenBlock block_with(bool vectors) {
     g.vectors = vectors;
     return simqvfr::layer::framegen_block(g);
 }
+// Convergence's aim (SqvfrMod::qvfr_set_fixation_aim, appended 2026-12-03): the core's aim reaches a mod's table and a
+// first-party adapter behind AdapterMod; a table from before the entry never gets it.
+class AimMod final : public sqvfr::Mod {
+public:
+    float tan[2] = {};
+    bool valid = false;
+    int calls = 0;
+    void qvfr_set_fixation_aim(const float (&t)[2], bool v) override {
+        tan[0] = t[0];
+        tan[1] = t[1];
+        valid = v;
+        ++calls;
+    }
+};
+class AimAdapter final : public simqvfr::games::IdentityAdapter {
+public:
+    AimAdapter() : IdentityAdapter(&test_game()) {}
+    float tan[2] = {};
+    bool valid = false;
+    int calls = 0;
+    void qvfr_set_fixation_aim(const float (&t)[2], bool v) override {
+        tan[0] = t[0];
+        tan[1] = t[1];
+        valid = v;
+        ++calls;
+    }
+};
+// The SDK's multi-view remap (mod_multi_view.hpp): the focus view's clip position from its eye's, as the twins apply it.
+void multi_view_remap_maths() {
+    // An eye of +-1 tangent each way, a focus box of a quarter of it centred at (0.25, -0.1).
+    const float eye[4] = {-1.0f, 1.0f, 1.0f, -1.0f}, focus[4] = {0.0f, 0.5f, 0.15f, -0.35f};
+    const sqvfr::MultiViewRemap r = sqvfr::multi_view_remap(eye, focus);
+    const auto ndc = [&](float tx, float ty, float& x, float& y) {  // the eye's NDC of a tangent, remapped
+        x = r.a * tx + r.b;
+        y = r.c * ty + r.d;
+    };
+    float x = 0, y = 0;
+    ndc(0.25f, -0.1f, x, y);
+    const bool centre = std::fabs(x) < 1e-5f && std::fabs(y) < 1e-5f;
+    ndc(0.0f, 0.15f, x, y);
+    const bool corner = std::fabs(x + 1) < 1e-5f && std::fabs(y - 1) < 1e-5f;
+    ndc(0.5f, -0.35f, x, y);
+    check(centre && corner && std::fabs(x - 1) < 1e-5f && std::fabs(y + 1) < 1e-5f && std::fabs(r.a - 4) < 1e-5f,
+          "multi-view remap: the box's centre lands at the focus view's middle, its corners at its corners");
+    // An eye off its axis (a canted headset): the same holds in the eye's own NDC.
+    const float canted[4] = {-1.2f, 0.8f, 0.9f, -1.1f};
+    const sqvfr::MultiViewRemap c = sqvfr::multi_view_remap(canted, focus);
+    const float ex = (2 * 0.25f - (canted[0] + canted[1])) / (canted[1] - canted[0]);
+    const float ey = (2 * -0.1f - (canted[3] + canted[2])) / (canted[2] - canted[3]);
+    check(std::fabs(c.a * ex + c.b) < 1e-5f && std::fabs(c.c * ey + c.d) < 1e-5f,
+          "multi-view remap: an off-axis eye's projection is taken into account");
+    const float flat[4] = {0, 0, 0, 0};
+    const sqvfr::MultiViewRemap none = sqvfr::multi_view_remap(eye, flat);
+    check(none.a == 1 && none.b == 0 && none.c == 1 && none.d == 0, "multi-view remap: a box of no size is no remap");
+    check(sizeof(sqvfr::MultiViewRemap) == 16 && sqvfr::kMultiViewRemapSlot == 13 &&
+              std::memcmp(&simqvfr::mvs::kMvrTwinGuid, &sqvfr::kMultiViewTwin, sizeof(GUID)) == 0 &&
+              std::memcmp(&simqvfr::mvs::kMvrInstancedTwinGuid, &sqvfr::kMultiViewInstancedTwin, sizeof(GUID)) == 0 &&
+              std::memcmp(&simqvfr::mvs::kMvrInstancedLayoutGuid, &sqvfr::kMultiViewInstancedLayout, sizeof(GUID)) == 0 &&
+              std::memcmp(&simqvfr::mvs::kMvrLayoutKindGuid, &sqvfr::kMultiViewLayoutKind, sizeof(GUID)) == 0,
+          "multi-view: the SDK's names are the service's own");
+}
+void fixation_aim_through_the_tables() {
+    std::string why;
+    const float aim[2] = {0.125f, -0.25f}, none[2] = {0, 0};
+    AimMod mod;
+    SqvfrMod t = sqvfr::mod_table(mod, "testgame");
+    auto a = PluginAdapter::create(&test_game(), &t, why);
+    check(a != nullptr, "fixation aim: the table is taken");
+    if (!a)
+        return;
+    a->qvfr_set_fixation_aim(aim, true);
+    check(mod.calls == 1 && mod.valid && mod.tan[0] == 0.125f && mod.tan[1] == -0.25f,
+          "fixation aim: the core's aim reaches the mod, its tangents as given");
+    a->qvfr_set_fixation_aim(none, false);
+    check(mod.calls == 2 && !mod.valid, "fixation aim: no aim reaches it as not valid");
+
+    // A table from before the entry: never called (the mod reads at the box's centre, as before).
+    SqvfrMod older = t;
+    older.size = static_cast<uint32_t>(offsetof(SqvfrMod, qvfr_set_fixation_aim));
+    auto o = PluginAdapter::create(&test_game(), &older, why);
+    if (o)
+        o->qvfr_set_fixation_aim(aim, true);
+    check(o && mod.calls == 2, "fixation aim: an entry beyond the table is never called");
+
+    // A first-party adapter (LMU's, the truck sims', ACC's) built as a mod: through AdapterMod and back.
+    AimAdapter game;
+    simqvfr::mod_api::AdapterMod gameMod(game);
+    const SqvfrMod gt = sqvfr::mod_table(gameMod, "testgame");
+    auto ga = PluginAdapter::create(&test_game(), &gt, why);
+    if (ga)
+        ga->qvfr_set_fixation_aim(aim, true);
+    check(ga && game.calls == 1 && game.valid && game.tan[0] == 0.125f && game.tan[1] == -0.25f,
+          "fixation aim: a first-party adapter built as a mod gets the aim");
+}
 void framegen_through_the_tables() {
     using simqvfr::layer::FramegenBlock;
     std::string why;
@@ -2447,6 +2541,8 @@ int SIM_QVFR_TEST_MAIN() {
     mod_faults_turn_it_off();
     adapter_qvfr_through_the_tables();
     focus_views_through_the_tables();
+    fixation_aim_through_the_tables();
+    multi_view_remap_maths();
     framegen_through_the_tables();
     if (failures) {
         std::printf("mod_api_test: %d failure(s)\n", failures);

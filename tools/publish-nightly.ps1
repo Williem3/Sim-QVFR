@@ -1,8 +1,13 @@
-# A signed nightly release, made by hand on the maintainer's PC (docs/architecture/mod-manager-plan.md "Cutting a signed
-# nightly"). The automatic builds on every push stay unsigned (.github/workflows/nightly-package.yml): only this makes
-# what nightly launchers' update checks offer.
+# A signed release, made by hand on the maintainer's PC (docs/RELEASING.md). Since 2.0.0 the release is the mod line
+# under the stable name:
 #
-#   powershell -ExecutionPolicy Bypass -File tools\publish-nightly.ps1 -NgxSdk <DLSS SDK folder> [-FfxSdk <folder>] [-DryRun]
+#   powershell -ExecutionPolicy Bypass -File tools\publish-nightly.ps1 -Stable -NgxSdk <DLSS SDK folder> [-FfxSdk <folder>] [-DryRun]
+#
+# -Stable: version <release> (SIM_QVFR_RELEASE's numbers), tag v<release>, the package sim-qvfr-<release>.zip (what
+# every launcher's update check takes, 1.2.x ones too), the installer sim-qvfr-setup-<release>.exe and
+# sqvfr-sdk-<release>.zip; a full GitHub release (the mods' own releases and a nightly stay pre-releases). Notes: the commits since the last 2.x tag (a
+# nightly's or a release's). Without -Stable it makes a signed nightly as before (v<release>-nightly,
+# sqvfr-nightly-<release>.zip, a pre-release), which is no longer kept up beside the release. The rest is the same:
 #
 # 1. Refuses a dirty working tree; builds the commit of the local feature/mod-manager (which must be on GitHub to be
 #    published), from clean checkouts (package.ps1).
@@ -28,6 +33,7 @@ param([string]$NgxSdk = '',
       [string]$Branch = 'feature/mod-manager',
       [string]$NotesFile = '',  # a hand-written summary, in place of the generated notes (Markdown)
       [string]$OutputDirectory = '',
+      [switch]$Stable,  # the release under the stable name (sim-qvfr-<release>.zip, tag v<release>), not a nightly
       [switch]$DryRun,
       [switch]$SignDryRun,
       [switch]$IncludeMods,  # refused: a published nightly is core only (package.ps1 -IncludeMods is for test packages)
@@ -78,7 +84,9 @@ if (-not $onGitHub) {
 # Each signed nightly has its own: one already tagged here or on GitHub is refused.
 $cmake = (Invoke-Git show "${commit}:CMakeLists.txt") -join "`n"
 if ($cmake -notmatch 'set\(SIM_QVFR_RELEASE "([0-9]+(\.[0-9]+)*)[^"]*"\)') { throw "No SIM_QVFR_RELEASE numbers in $short's CMakeLists.txt" }
-$version = "$($Matches[1])-nightly"
+$version = if ($Stable) { $Matches[1] } else { "$($Matches[1])-nightly" }
+$kind = if ($Stable) { 'release' } else { 'nightly' }
+$stagePattern = if ($Stable) { "sim-qvfr-$version" } else { 'sqvfr-nightly-*' }
 $tag = "v$version"
 $localTag = @(Invoke-Git tag --list $tag | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ })
 $remoteTag = @(Invoke-Git ls-remote --tags origin "refs/tags/$tag" | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ })
@@ -87,33 +95,46 @@ if ($localTag -or $remoteTag) {
            "CMakeLists.txt (2.0.0 -> 2.0.1), commit and push, then publish again")
 }
 
-# The last signed nightly (tags v<release>-nightly, and the older dated v<release>-nightly.<date>[.<n>]).
-$tags = @(Invoke-Git tag --list 'v*-nightly*' --sort=-version:refname | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ })
+# The last signed nightly (tags v<release>-nightly, and the older dated v<release>-nightly.<date>[.<n>]). For a stable
+# release: the last tag of the mod line, a 2.x release's or a nightly's (never 1.2.x's: that line's history isn't this one's).
+$tags = @(Invoke-Git tag --list $(if ($Stable) { 'v[2-9]*' } else { 'v*-nightly*' }) --sort=-version:refname |
+          ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ })
+if ($Stable) {
+    # Only the mod line's own version tags (v2.0.0, v2.0.1-nightly): the repository's oldest tags are dates
+    # (v2026.11.4.1-alpha), which a 'v[2-9]*' pattern takes too.
+    $tags = @($tags | Where-Object { $_ -match '^v([2-9]|[1-9][0-9])\.[0-9]+\.[0-9]+(-nightly.*)?$' })
+    $tags = @(@($tags | Where-Object { $_ -notmatch '-nightly' }) + @($tags | Where-Object { $_ -match '-nightly' }) | Select-Object -First 1)
+}
 $lastTag = if ($tags.Count) { $tags[0] } else { '' }
 
 # 2. The stable configuration, then the nightly package (signed).
 $package = Join-Path $repo 'package.ps1'
 $common = @('-Commit', $commit, '-NgxSdk', $NgxSdk)
 if ($FfxSdk) { $common += @('-FfxSdk', $FfxSdk) }
-Write-Host "== Stable configuration of ${short}: build and tests"
-$stableOut = Join-Path ([IO.Path]::GetTempPath()) "sqvfr-publish-stable-check-$short"
-& powershell -ExecutionPolicy Bypass -File $package @common -OutputDirectory $stableOut
-if ($LASTEXITCODE -ne 0) { throw 'The stable configuration failed to build or test: nothing is published' }
-Remove-Item -LiteralPath $stableOut -Recurse -Force -ErrorAction SilentlyContinue
+# The two channels build the same code since 2.0.0 (the channel only names the package), so a nightly still builds the
+# stable configuration once as a check, and a stable release builds only itself.
+if (-not $Stable) {
+    Write-Host "== Stable configuration of ${short}: build and tests"
+    $stableOut = Join-Path ([IO.Path]::GetTempPath()) "sqvfr-publish-stable-check-$short"
+    & powershell -ExecutionPolicy Bypass -File $package @common -OutputDirectory $stableOut
+    if ($LASTEXITCODE -ne 0) { throw 'The stable configuration failed to build or test: nothing is published' }
+    Remove-Item -LiteralPath $stableOut -Recurse -Force -ErrorAction SilentlyContinue
+}
 
-Write-Host "== Nightly package of $short ($version)"
+Write-Host "== The $kind package of $short ($version)"
 if (Test-Path -LiteralPath $OutputDirectory) { Remove-Item -LiteralPath $OutputDirectory -Recurse -Force }
-$nightlyArgs = $common + @('-Nightly', '-Installer', '-OutputDirectory', $OutputDirectory)  # the setup too (Inno Setup 6)
+$nightlyArgs = $common + @('-Installer', '-OutputDirectory', $OutputDirectory)  # the setup too (Inno Setup 6)
+if (-not $Stable) { $nightlyArgs += '-Nightly' }
 if (-not $NoSign) { $nightlyArgs += '-Sign' }
 & powershell -ExecutionPolicy Bypass -File $package @nightlyArgs
-if ($LASTEXITCODE -ne 0) { throw 'The nightly package failed (build, tests, scan or signing): nothing is published' }
+if ($LASTEXITCODE -ne 0) { throw "The $kind package failed (build, tests, scan or signing): nothing is published" }
 
-$stage = Get-ChildItem -LiteralPath $OutputDirectory -Directory -Filter 'sqvfr-nightly-*' | Select-Object -First 1
-if (-not $stage) { throw "No sqvfr-nightly-* folder in $OutputDirectory" }
+$stage = Get-ChildItem -LiteralPath $OutputDirectory -Directory -Filter $stagePattern | Select-Object -First 1
+if (-not $stage) { throw "No $stagePattern folder in $OutputDirectory" }
 $packaged = ((Get-Content -LiteralPath (Join-Path $stage.FullName 'VERSION.txt') -TotalCount 1) -replace '^Sim-QVFR\s+', '' -replace '\s*\(.*$', '').Trim()
 if ($packaged -ne $version) { throw "The package says $packaged, not $version" }
 
-if (Test-Path -LiteralPath (Join-Path $stage.FullName 'mods')) { throw 'The nightly package has mods\ in it: it must be core only' }
+if (Test-Path -LiteralPath (Join-Path $stage.FullName 'mods')) { throw "The $kind package has mods\ in it: it must be core only" }
 # The mods from their own zips (sqvfr-mod-<id>-<version>.zip), unpacked to be checked: <modsRoot>\mods\<id>.
 $modsRoot = Join-Path $OutputDirectory 'mods-unpacked'
 foreach ($modZip in Get-ChildItem -LiteralPath $OutputDirectory -Filter 'sqvfr-mod-*.zip') {
@@ -165,10 +186,14 @@ $modsChanged = foreach ($id in $modSources.Keys | Sort-Object) {
     $paths = $modSources[$id] + $shared
     if ($changed | Where-Object { $p = $_; $paths | Where-Object { $p.StartsWith($_) } }) { $id }
 }
-$intro = "Signed nightly $version (commit $short) of the nightly line: mods, the SDK and the newest work, tested less " +
-         'than a stable release. Nightly launchers offer it in Check for Updates; Settings > Release channel goes back ' +
-         'to stable.'
-$heading = if ($lastTag) { "Changes since $($lastTag):" } elseif ($base) { 'Changes on the nightly line (not in development):' } else { 'Changes (the last 40 commits):' }
+$intro = if ($Stable) {
+    "Sim-QVFR $version (commit $short), signed. Every game is a mod now: pick yours at the first start, or later in " +
+    'Settings > Mods. Launchers offer it in Check for Updates; Settings > Mods goes back to the previous release.'
+} else {
+    "Signed nightly $version (commit $short) of the nightly line: mods, the SDK and the newest work, tested less " +
+    'than a stable release. Nightly launchers offer it in Check for Updates; Settings > Mods goes back to the previous release.'
+}
+$heading = if ($lastTag) { "Changes since $($lastTag):" } elseif ($base) { $(if ($Stable) { 'Changes since the 1.2.x line (the mod line''s own commits):' } else { 'Changes on the nightly line (not in development):' }) } else { 'Changes (the last 40 commits):' }
 $notes = @($intro, '', $heading) + $log
 if ($NotesFile) {  # the maintainer's own summary instead
     if (-not (Test-Path -LiteralPath $NotesFile)) { throw "No notes file $NotesFile" }
@@ -212,7 +237,7 @@ if ($modReleases) {
 
 Write-Host ''
 Write-Host "==== Would publish (commit $short, $Branch) ===="
-Write-Host "Pre-release $tag"
+Write-Host "$(if ($Stable) { 'Release' } else { 'Pre-release' }) $tag$(if ($Stable) { ' (a full release under the stable name: every launcher offers it)' })"
 $mainAssets | Format-Table Asset, MB, SHA256 -AutoSize | Out-String -Width 200 | Write-Host
 foreach ($m in $modReleases) { Write-Host "Pre-release $($m.Tag): $($m.Asset.Asset)  $($m.Asset.MB) MB  $($m.Asset.SHA256)" }
 if (-not $modReleases) { Write-Host 'No mod changed since the last nightly: no mod releases' }
@@ -240,15 +265,22 @@ if ($answer -cne 'yes') { Write-Host 'Not published.'; return }
 $allTags = @($tag) + @($modReleases | ForEach-Object { $_.Tag })
 foreach ($t in $allTags) { Invoke-Git tag -a $t $commit -m "Sim-QVFR $t" | Out-Null }
 Invoke-Git push origin @allTags | Out-Null
-Invoke-Native "gh release create $tag" {
-    gh release create $tag @($mainAssets | ForEach-Object { $_.Path }) --prerelease --verify-tag `
-        --title "Sim-QVFR $version (nightly)" --notes-file $notesFile
-} | Out-Null
+# The mods first, the release itself last: GitHub lists releases newest first, and launchers before 2.0.0 read only the
+# first ten (1.2.x's update check), so the release they should offer must not sit under its own mods' releases.
 foreach ($m in $modReleases) {
     Invoke-Native "gh release create $($m.Tag)" {
         gh release create $m.Tag $m.Asset.Path --prerelease --verify-tag --title "Sim-QVFR mod $($m.Tag)" `
-            --notes "The $($m.Tag.Split('-')[1]) mod $($m.Tag -replace '^mod-[^-]+-v', '') of Sim-QVFR $version (nightly), signed. Nightly launchers update it from Settings > Mods."
+            --notes "The $($m.Tag.Split('-')[1]) mod $($m.Tag -replace '^mod-[^-]+-v', '') of Sim-QVFR $version, signed. The launcher installs and updates it from Settings > Mods."
     } | Out-Null
 }
+Invoke-Native "gh release create $tag" {
+    if ($Stable) {
+        gh release create $tag @($mainAssets | ForEach-Object { $_.Path }) --verify-tag --title "Sim-QVFR $version" `
+            --notes-file $notesFile
+    } else {
+        gh release create $tag @($mainAssets | ForEach-Object { $_.Path }) --prerelease --verify-tag `
+            --title "Sim-QVFR $version (nightly)" --notes-file $notesFile
+    }
+} | Out-Null
 if ($modReleases) { Publish-ModsIndex -Path $indexPath }
 Write-Host "Published $tag$(if ($modReleases) { ' and ' + (($modReleases | ForEach-Object { $_.Tag }) -join ', ') })."

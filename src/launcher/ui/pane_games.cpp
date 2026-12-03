@@ -38,17 +38,12 @@ bool installed(const games::GameInfo& game) {
 // developer mode's): a game a mod brings may be one Steam doesn't list. An unapproved community mod's game: no tab.
 bool shown_by_default(const games::GameInfo& game) { return installed(game) || mod_game_approved(game); }
 
-// A nightly's own games come as mods (game_picker.h): one of Sim-QVFR's games is there only while its mod is installed
-// (mods\<id>, SCS's for ATS and ETS2), whatever Steam has. A community mod's game: as before. A stable build: always.
+// Sim-QVFR's own games come as mods (game_picker.h): one of them is there only while its mod is installed
+// (mods\<id>, SCS's for ATS and ETS2), whatever Steam has. A community mod's game: as before.
 bool game_available(const games::GameInfo& game) {
-#if defined(SIM_QVFR_NIGHTLY)
     if (games::mod_game(&game))
         return true;
     return game_has_installed_mod(games::wide_id(game), installed_own_mods());
-#else
-    (void)game;
-    return true;
-#endif
 }
 
 // A game has a tab when it is available and shown by default and not hidden, or when the user gave it one (one Steam

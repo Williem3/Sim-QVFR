@@ -128,13 +128,72 @@ knows a pass by what it binds keeps working. Take values (cameras, eye index, re
 (OpenXR, the constant buffers the game binds) rather than the game's memory. Sim-QVFR's own Le Mans Ultimate support
 works this way on builds it doesn't know: the model to follow.
 
+**Fingerprints.** A fingerprint is what your mod knows a pass, a shader or a buffer by, taken from what the game hands
+the graphics API: never an address in the exe. The demo's is its pass pattern (one viewport per eye pass, the eye's
+size). Build yours from the list above, most lasting first: what a pass binds (target count, formats, sizes, sample
+count, depth), a shader's reflection (its constant buffers' and variables' names), then bytecode checksums as a fast
+path for builds you have seen. The gate that goes with it:
+
+1. At `instance_created`, hash the game's exe (your own code: `GetModuleFileNameW(nullptr, ...)`, then SHA-256) and
+   log it. A build you have seen may skip straight to its known checksums; an unknown one isn't refused for that alone.
+2. While the game draws, count what your fingerprints match. Log the count now and then, with what was bound when one
+   didn't match, so a player's log from a new game build tells you what changed.
+3. When they don't match (no eye pass found after the first few hundred frames on track, or a pass you depend on
+   gone), pass through (draw nothing of yours, leave the game's calls alone) and call
+   `sqvfr::qvfr_off(host, SQVFR_QVFR_OFF_RENDERING, "<what didn't match>")`. Use `SQVFR_QVFR_OFF_GAME_BUILD` from
+   `qvfr_start` only where your mod truly can't run on a build (a `patchesGameCode` mod whose patterns aren't found).
+4. Never guess: a fingerprint that half matches is a mismatch. A wrong match draws the focus view into the wrong
+   pass, which players see as flicker or a black box; a pass-through they see as the game without Sim-QVFR.
+
 **What the demo covers.** The demo game is as simple as a VR game gets: each eye drawn in a pass of its own, with one
 viewport the eye's size, forward rendering, no post-processing and no shadow passes. That is why the demo can tell an
 eye pass by its viewport size alone, and draw every draw a second time into the focus view. A real game has more
 passes at the eye's size (shadows, reflections, post-processing), so tell the eye's scene pass by what it binds
 (targets, formats, depth). Drawing every draw twice also doubles the game's draw calls, and sims are often CPU-bound:
-NVIDIA multi-view or the core's instancing (`multi_view_shaders_*`, `nvapi_*`) is the way past that on D3D11. Rung 5
+NVIDIA multi-view or the core's instancing is the way past that on D3D11 ("Multi-view from the SDK", below). Rung 5
 (the focus view matching the periphery) is where post-processing that reads the whole screen needs handling.
+
+**Multi-view from the SDK** (D3D11; `include/mod_multi_view.hpp` has the names and the maths). Each eye's pass also
+draws its focus view, so the game's draw calls stay as they are. The core makes the shaders; your mod finds the eye
+pass and switches them in. What each side does:
+
+- **The core, once you ask.** `host->multi_view_shaders_install(ini, 1, 0)` in `instance_created` (before the game
+  makes its device), `multi_view_shaders_device(device)` in `d3d11_session`, `multi_view_shaders_frame_end()` once a
+  frame. From then every vertex shader the game creates carries two twins as D3D11 private data, and every input
+  layout its kind: `sqvfr::kMultiViewTwin` (NVIDIA's multi-view), `sqvfr::kMultiViewInstancedTwin` (instancing, any
+  D3D11.3 GPU), `sqvfr::kMultiViewLayoutKind` and, on a layout with per-instance data,
+  `sqvfr::kMultiViewInstancedLayout`. `multi_view_shaders_backend()` says which way this device draws
+  (`SQVFR_MVS_BACKEND_NVAPI`, `_INSTANCED`, or `_NONE`: fall back to passes of your own).
+- **What a twin draws.** View 0 is the game's own, unchanged. View 1's clip position is the game's with x and y
+  remapped: `(a x + b w, c y + d w, z, w)`, with (a, b, c, d) the first vector of the vertex stage's constant buffer
+  in slot 13 (`sqvfr::kMultiViewRemapSlot`). View 0 goes to viewport 0, view 1 to viewport 1. So the focus view shares
+  its eye's camera: only the projection's scale and offset differ. That is all a twin knows of a focus view.
+- **Your mod, in each eye pass.** Set two viewports: the eye's outer view and its focus view (`host->view_rect`).
+  Bind a 16-byte constant buffer in vertex slot 13 holding `sqvfr::multi_view_remap(outerTan, focusTan)`: the same
+  edges you put in the frame record. For each draw, swap the bound vertex shader for its twin (`GetPrivateData` with
+  the GUID; it hands the twin over with a reference) and put the game's back after. Then, by backend:
+  - **NVIDIA's:** `host->nvapi_set_two_views(context, 1, 1, 0)` at the pass's start and `(context, 0, 1, 0)` at its
+    end. Draws go on as the game made them.
+  - **Instancing:** make every draw with twice its instances (your `draw_replace` observer: a draw without instances
+    becomes an instanced one with 2). Where the bound input layout's kind is `kMultiViewLayoutPerInstance`, bind its
+    `kMultiViewInstancedLayout` twin for the draw. A layout with no kind (made before the service saw the device), a
+    per-instance one with no twin, an indirect draw whose count the GPU writes: draw that draw for the eye alone.
+- **A shader with no twin** (the log says why, at most eight times: `...: no instanced twin: <reason>`) draws in the
+  eye alone: with the game's own shader, its draw lands in viewport 0 only. Count them; a few are normal (full-screen
+  passes), many mean this game needs passes of your own.
+- **Report it.** `qvfr_multi_view` answers `SQVFR_MULTI_VIEW_NVIDIA` or `_SOFTWARE` while it runs, `_FALLBACK` when you
+  fell back to separate passes: the overlay's badge. Turn on `multiView` in `features` once it works (`layerMultiView`
+  too when it needs no game code).
+
+**What multi-view doesn't solve.** Only the vertex stage is twinned. A pixel shader that works out a world position
+or a screen coordinate from `SV_Position` (deferred lighting, screen-space reflections, soft particles reading depth)
+computes it for the eye's viewport and is wrong in the focus view's: those passes need handling of your own, as does
+every full-screen post pass (rung 5). A game that already binds its own buffer in vertex slot 13 during the eye pass:
+keep its buffer (`VSGetConstantBuffers`) and put it back after each of your draws. A game whose draws already hold both
+eyes as instances (Unreal's instanced stereo) needs twins the service doesn't make for a community mod. And the
+service was built on Le Mans Ultimate and the truck sims: on a new engine expect refusals to read, one by one. So start
+with passes of your own (the demo's way), and move to multi-view when the game is CPU-bound and its eye pass is plain
+forward rendering.
 
 **D3D12 games.** Open to community mods, two ways:
 
@@ -275,16 +334,16 @@ default and when it's called. Any method you don't override answers "the core's 
 | **Live periphery and focus resolution** | Resolution changes while driving, from the headset menu or Auto-fit | Turn on `liveResolution` (section 7). Answer `qvfr_live_resolution` with 1, then apply `qvfr_set_live_layout` each time it's called. The game keeps the size it launched with; you draw into the part the new size needs. Only lowering works live; raising above the launch size waits for the next start. |
 | **Focus area size and position** | The sharp box's size and offset, changed live | Apply `qvfr_set_live` (the focus box's share of the eye, width and height). |
 | **Eye tracking** | The focus box follows the player's eyes | Aim the focus views from `qvfr_set_gaze` and record each frame (the row above). The core reads the tracker, applies the dead-zone, and makes both eyes' boxes meet where the eyes converge (next row). `wants_gaze` 1 is only for a game without the core's QVFR (`has_qvfr` 0) that follows the gaze itself. |
-| **Convergence** (required for any game with near objects: a cockpit, a dashboard, hands) | Both eyes' focus boxes cover the same thing, near or far: the dash sits in both boxes, not in one eye's and beside the other's | Answer `qvfr_fixation_m` with how far away the player looks, in metres; the core turns both boxes to meet there (eye tracking or fixed). Don't measure it yourself: `sqvfr::Fixation` (`host->fixation_*`) reads your scene depth at the box's centre without stalling and smooths it (D3D11). Start it on the game's device, each frame `request` with your scene depth, the left eye's rectangle in it, the box centre's pixel and tangents and your depth terms (`depth = a + b / z`, z in metres; a reversed infinite projection: `a = 0`, `b` = its near plane), then `frame_end`; answer `metres()`. 0 (or no answer) leaves the boxes parallel: correct only at infinity. Check it on rung 4: with the outline on, the dash sits inside both eyes' boxes. |
+| **Convergence** (required for any game with near objects: a cockpit, a dashboard, hands) | Both eyes' focus boxes cover the same thing, near or far: the dash sits in both boxes, not in one eye's and beside the other's | Answer `qvfr_fixation_m` with how far away the player looks, in metres; the core turns both boxes to meet there (eye tracking or fixed). Don't measure it yourself: `sqvfr::Fixation` (`host->fixation_*`) reads your scene depth at the box's centre without stalling and smooths it (D3D11). Start it on the game's device, each frame `request` with your scene depth, the left eye's rectangle in it, the texel and tangents to read at (`qvfr_set_fixation_aim`'s) and your depth terms (`depth = a + b / z`, z in metres; a reversed infinite projection: `a = 0`, `b` = its near plane), then `frame_end`; answer `metres()`. 0 (or no answer) leaves the boxes parallel: correct only at infinity. Check it on rung 4: with the outline on, the dash sits inside both eyes' boxes. "Convergence: the details" below has the thread, the depth formats, `step`, the depth terms of other projections and the log lines to check. |
 | **Foveated DLAA / DLSS (and FSR)** | DLAA on the periphery, DLAA or upscaling on the focus views | Your views need what the upscaler needs: colour, depth and motion vectors per view, and sub-pixel jitter. Apply `qvfr_jitter_views` to the cameras you draw with, and `qvfr_set_dlss` for the settings. `qvfr_target_sizes` reports render and output sizes. |
-| **Frame generation** (Sim-QVFR's own 2x: D3D11 games on the layer's D3D11 compositor, ACE's D3D12 replay composition through D3D11On12) | The game at half the headset's refresh, the frames between made by the core from the game's motion (Fixed 2x or Automatic) | Motion vectors and depth per view, full resolution, with every moving object in them (other cars, traffic) and the head's own motion taken out: `framegen_caps` (`vectors`, `depth`, `focusVectors`, `uiMask`) and, each xrEndFrame, `framegen_view` for views 0-1 (the eyes) and 2-3 (the focus views), plus `qvfr_ui_mask` for the HUD's coverage. Draw the vectors only while `sqvfr::framegen_wanted(host)` says so. A D3D12 game hands its textures instead of D3D11 views (`api` 1, with `motionState` / `depthState`: the states they rest in on the game's queue); the core wraps them (D3D11On12) and warps on that queue. Vectors that still carry the head's motion: report `headRemoved` 0 and the core takes a head-only reprojection out of them. Particles, smoke and spray (transparent, no vectors of their own): hand a `reactive` mask (one channel 0-1 over the vectors' texels, such as your DLSS bias mask; `reactiveState` with `api` 1) and the core keeps the real frame's pixels there instead of dragging them with the surface behind. The views you hand over are yours, on the game's device, valid until that view's next pass. A mod that reports no vectors leaves frame generation off in its game. Appended after ABI 1 froze: set `"minSimQvfr": "2.0.0"`. Planned: a vector helper in the core (vectors from your depth and the camera matrices of this frame and the last), so a game without motion vectors of its own needs less code. |
+| **Frame generation** (Sim-QVFR's own 2x: D3D11 games on the layer's D3D11 compositor, ACE's D3D12 replay composition through D3D11On12) | The game at half the headset's refresh, the frames between made by the core from the game's motion (Fixed 2x or Automatic) | Motion vectors and depth per view, full resolution, with every moving object in them (other cars, traffic) and the head's own motion taken out: `framegen_caps` (`vectors`, `depth`, `focusVectors`, `uiMask`) and, each xrEndFrame, `framegen_view` for views 0-1 (the eyes) and 2-3 (the focus views), plus `qvfr_ui_mask` for the HUD's coverage (with `qvfr_separate_views` only: one R8 texture laid out as your atlas, 1 minus the UI's coverage, asked right after the atlas). Draw the vectors only while `sqvfr::framegen_wanted(host)` says so. A D3D12 game hands its textures instead of D3D11 views (`api` 1, with `motionState` / `depthState`: the states they rest in on the game's queue); the core wraps them (D3D11On12) and warps on that queue. Vectors that still carry the head's motion: report `headRemoved` 0 and the core takes a head-only reprojection out of them. Particles, smoke and spray (transparent, no vectors of their own): hand a `reactive` mask (one channel 0-1 over the vectors' texels, such as your DLSS bias mask; `reactiveState` with `api` 1) and the core keeps the real frame's pixels there instead of dragging them with the surface behind; `reactiveBits` says how the core reads that mask where the player's ini doesn't (1-255: a texel is held where its byte has one of those bits; -1: by its value; 0: the mask stays off, the core's default). Glass: hand the view's colour before its translucent layers and after them (`glassOpaque`, `glassComposed`, over the vectors' texels; `glassState` with `api` 1) and the core takes where they differ as pixels that don't move with the vectors. The views you hand over are yours, on the game's device, valid until that view's next pass. A mod that reports no vectors leaves frame generation off in its game. Appended after ABI 1 froze: set `"minSimQvfr": "2.0.0"`. Planned: a vector helper in the core (vectors from your depth and the camera matrices of this frame and the last), so a game without motion vectors of its own needs less code. "Frame generation: is it running?" below has the log lines that say why it isn't. |
 | **Focus mask and corner radius** | The focus views skip pixels outside the focus shape (a rounded box, or a free-form outline) | Turn on `focusMask` (section 7). Apply `qvfr_set_focus_mask` (the focus area and a margin): keep the focus views from rendering outside the area, for example with a depth mask drawn before the scene so its draws skip those pixels (early depth). Stay a margin outside the shape, so nothing that is shown, or that DLSS, sharpening or ambient occlusion read next to it, is lost. The rounding and the feather come with `qvfr_set_look`. |
 | **View crop** | The game stops drawing the edges a helmet would hide | Turn on `fovCrop` (section 7). Nothing else when the game renders the field of view OpenXR gives it: the core narrows it. A game with fixed cameras has to apply the layout's `cropWidth` / `cropHeight`. |
 | **Helmet overlay** (racing-style games) | A visor round the view, lit by the scene | Nothing: the core draws it over the composed eyes. Turn on `helmet` in your game's `features` (section 7) so the launcher offers it. |
 | **CAS sharpening, feather, colour correction** | A crisper focus area, a soft blend at its edge, exposure, contrast and saturation | Turn on `sharpening` (section 7): it covers sharpening and colour correction. The feather is always on. Nothing else when the core composes (the default). If your game composes the views itself, these are yours to match. |
-| **Headset menu, performance overlay, launcher tab** | Every core setting, live, in the headset; frame times | Nothing for the core's settings. Your own settings go in `settings.json` (section 7) and, in a game your mod adds, get a page in the headset menu too. |
-| **Hang watch, logs, captures** | A dump when the game hangs; one log per game | `hang_watch_s` (seconds of no frames before it fires) and `host->log`. |
-| **"Sim-QVFR is off" notice** | When your QVFR can't run on this launch (the game updated, or draws its frames in a way you don't follow), the headset says so once and the game looks as without Sim-QVFR | Pass through yourself (stop drawing anything of yours, leave the game's calls as it made them), then call `sqvfr::qvfr_off(host, reason, detail)`: `SQVFR_QVFR_OFF_GAME_BUILD` for a build you don't know, `SQVFR_QVFR_OFF_RENDERING` when a check of yours fails on the frames (`detail`: a short English line for the log). Only for the whole launch, not for a frame or a stretch that comes back. To check your gates without a game update, in a core you build from Sim-QVFR's source (`host->flags & SQVFR_HOST_DEV_BUILD`; nightlies and releases ignore it), put `qvfr_off_test=1` under `[experiment]` in `sim-qvfr.ini` beside the launcher: `sqvfr::qvfr_off_test(host, SQVFR_QVFR_OFF_TEST_START)` is then true at your start; `qvfr_off_test=N` makes `sqvfr::qvfr_off_test(host, SQVFR_QVFR_OFF_TEST_RUNNING)` true N seconds after its first call (ask it once a frame). The `hello` example shows the first. |
+| **Headset menu, performance overlay, launcher tab** | Every core setting, live, in the headset; frame times | Nothing for the core's settings. Your own settings go in `settings.json` (section 7) and, in a game your mod adds, get a page in the headset menu too. The overlay and the menu read three things from your mod, so answer them once they are true: `qvfr_multi_view` (the overlay's badge: `SQVFR_MULTI_VIEW_NVIDIA` shows MVR, `_SOFTWARE` SMVR, `_FALLBACK` and `_EYES_ONLY` say multi-view is on but not drawing focus views that way), `qvfr_target_sizes` (the render and output sizes shown) and `qvfr_latest_frame` (the newest frame record, without taking it). |
+| **Hang watch, logs, captures** | A dump when the game hangs; one log per game | `hang_watch_s` (seconds of no frames before it fires; 0: the core's 30) and `host->log`. `host->hang_watch_on_fire(fn)` calls `fn` just before the dump is written (log what your mod was doing). Your own dumps go in `host->log_dir()`, diagnostic images in `host->captures_dir()`. |
+| **"Sim-QVFR is off" notice** | When your QVFR can't run on this launch (the game updated, or draws its frames in a way you don't follow), the headset says so once and the game looks as without Sim-QVFR | Pass through yourself (stop drawing anything of yours, leave the game's calls as it made them), then call `sqvfr::qvfr_off(host, reason, detail)`: `SQVFR_QVFR_OFF_GAME_BUILD` for a build you don't know, `SQVFR_QVFR_OFF_RENDERING` when a check of yours fails on the frames (`detail`: a short English line for the log). Only for the whole launch, not for a frame or a stretch that comes back. To check your gates without a game update, in a core you build from Sim-QVFR's source (`host->flags & SQVFR_HOST_DEV_BUILD`; nightlies and releases ignore it), put `qvfr_off_test=1` under `[experiment]` in `sim-qvfr.ini` beside the launcher: `sqvfr::qvfr_off_test(host, SQVFR_QVFR_OFF_TEST_START)` is then true at your start; `qvfr_off_test=N` makes `sqvfr::qvfr_off_test(host, SQVFR_QVFR_OFF_TEST_RUNNING)` true N seconds after its first call (ask it once a frame). The `hello` example shows the first. This is the one headset notice a community mod has: the notice card for a game's own messages (the host extension `sqvfr.notice`) is Sim-QVFR's own mods' alone, and a community mod asking for it gets null and a line in the log. |
 
 The less your mod does, the more of this works without extra code. The order to aim for:
 
@@ -293,6 +352,76 @@ The less your mod does, the more of this works without extra code. The order to 
 3. live resolution and eye tracking;
 4. the focus mask;
 5. the upscalers.
+
+### Convergence: the details
+
+What the Convergence row leaves out, for `sqvfr::Fixation` (`host->fixation_*`):
+
+- **The thread.** `request` and `frame_end` go on the thread that draws with the device's immediate context: the core
+  runs a small compute shader there (the game's state is put back after) and takes the result a frame or two later,
+  never waiting for the GPU. Inside one of your observers that is all. Anywhere else on a context the core hooks (your
+  `frame_end`), put both between `host->d3d11_hooks_bypass(1)` and `(0)`: without it the core's own calls reach your
+  observers as if they were the game's. `metres()` is safe from any thread.
+- **The depth texture.** The game's scene depth as the `ID3D11Texture2D` itself (not a view), made typeless and with
+  shader-resource binding: R24G8, R32G8X24, R32 or R16, one layer. Multisampled works (sample 0 is read). Anything
+  else is refused: `request` answers 0, and the log says once
+  `depth probe: the depth texture (<w>x<h>, format <n>, <n> samples, bind 0x<flags>) can't be read by a shader`.
+- **`rect`, the texel and `step`.** `rect` is the left eye's x, y, width and height in that texture, in texels.
+  (`px`, `py`) is the texel to read, in the texture's own coordinates (not relative to `rect`). `step` is the spacing
+  of the 3x3 grid read round it: about `rect`'s width / 150, at least 2. The grid is kept inside `rect`, and the
+  median of the nine decides, so a wiper or a mirror's edge on one texel doesn't.
+- **The tangents.** (`tanX`, `tanY`) are that texel's direction in the left eye, x right and y up: the core turns the
+  depth along the eye's axis into a distance along that ray.
+- **The depth terms.** `a` and `b` of `depth = a + b / z`, with z, the near plane n and the far plane f all in metres
+  (a game in other units: convert first; Unreal's centimetres / 100):
+
+  | The game's projection | `a` | `b` |
+  | --- | --- | --- |
+  | reversed (1 near, 0 far), infinite far plane | 0 | n |
+  | reversed, finite far plane | -n / (f - n) | f n / (f - n) |
+  | standard (0 near, 1 far) | f / (f - n) | -f n / (f - n) |
+
+- **Where to read.** Along `qvfr_set_fixation_aim`'s tangents: the left eye's gaze (straight ahead without eye
+  tracking) with no convergence, handed to you at every xrLocateViews just before `qvfr_set_gaze`. Turn them into a
+  texel with the eye's projection and pass the same tangents to `request`. Don't read at `qvfr_set_gaze`'s centre:
+  those tangents are already converged, so at a depth edge (the dash's top against the road) the distance found moves
+  the place it is read at, and the boxes swing between the two (0.67 and 2.2 m several times a second, in Le Mans
+  Ultimate before this). With `valid` false, or on a core older than the entry (it was appended to ABI 1 on
+  2026-12-03 and is never called there), read at the left focus box's centre.
+- **What the core does with the reads.** A read at the sky counts as 10 km; the distance is kept between 0.2 m and
+  10 km; single outliers are left out (the median of the last three reads), the rest smoothed over about 0.12 s, and a
+  change handed on only once it passes 5%. So answer `qvfr_fixation_m` with `metres()` as it is: don't filter it again.
+- **The player's switches.** `[quad] converge_m` in `sim-qvfr.ini` is a fixed distance the core uses while your mod
+  answers 0. `[experiment] views4_converge=0` turns the game's distance off (the boxes then follow `converge_m`, or
+  stay parallel): the A/B for "is it my distance that is wrong?".
+
+**The log lines to check**, in the game's session log (`<tag>` is what you passed to `start`):
+
+| The line | What it tells you |
+| --- | --- |
+| `<tag>: on (the scene depth along the left eye's gaze converges the focus boxes)` | `start` worked. `<tag>: the depth probe is unavailable: the focus boxes stay parallel` instead: the device can't run the reader, and `start` answered false. |
+| `<tag>: <n> reads of <n> queued (<n> refused), <n> at the sky, <n> left out as outliers (...) over the last 900 frames; distance now 0.72 m (0.70-0.74); read at texel 812,540` | Every 900 frames. **No such line:** `frame_end` isn't called. **Queued 0:** `request` isn't called, or `start` failed. **Refused as many as queued:** the texture can't be read (the `depth probe:` line says why). **Reads 0 with requests queued:** the reads never come back; check the thread. **Nearly all at the sky** while looking at the dash: wrong depth terms, or the texel is outside the eye. **A distance that isn't the dash's** (a dash is 0.5 to 1 m away): the terms or the units. **The texel:** it should sit inside `rect`, where the box is. |
+
+### Frame generation: is it running?
+
+The game's session log says once, and again whenever it changes, whether Sim-QVFR's frame generation runs and why not.
+The lines a mod's author meets:
+
+| The line | What it means for your mod |
+| --- | --- |
+| `framegen: on (2x: ...)` | Running: your vectors are in use. |
+| `framegen: off` | The player has it off. `sqvfr::framegen_wanted(host)` is false: draw no vectors. |
+| `framegen: off (this game's mod delivers no motion vectors yet)` | `framegen_caps` isn't answered, or its `vectors` is 0 (also: a mod built before these entries, or a core older than them). |
+| `framegen: off (not QVFR composed by the layer)` | The launch isn't composed by the layer's D3D11 compositor (QVFR off, or a path it doesn't compose). |
+| `framegen: off (native quad views: the runtime composes the views)` | The headset's runtime composes the four views itself. |
+| `framegen: off (the game waits for frames on another thread than it ends them; ...)` | Your game calls xrWaitFrame on one thread and xrEndFrame on another. The D3D11 compositor can't generate frames for it today: nothing a mod can change. |
+| `framegen: off (the game chains structures into xrWaitFrame)` | The game passes its own extensions to xrWaitFrame, which the core's pacing can't carry: nothing a mod can change. |
+| `framegen: off (turbo mode is on)`, `(Cheeky's frame generation is on)`, `(VectorXR frame generation)` | Another feature owns the frame pacing: the player's choice, nothing for the mod. |
+| `framegen: Automatic at the full rate (...)` | Automatic 2x: the game holds the headset's refresh, so nothing is generated right now. |
+| `framegen: off for this session (the generated frames failed at the runtime)` | The runtime refused the generated frames: report it to Sim-QVFR with the log. |
+
+With it on and a frame still repeated: `framegen_view` answered 0, or `fresh` 0, for that frame (the core then shows
+the real frame twice instead of a generated one).
 
 ## 6. The ABI rules
 
@@ -323,10 +452,64 @@ The less your mod does, the more of this works without extra code. The order to 
 - **Static C runtime.** A mod is loaded with only its own folder and System32 searched for DLLs, so link the runtime
   in. `sqvfr_add_mod` does this for you.
 
+**The host's services** (`SqvfrHost`, core to mod; `mod_api.h` has each in full). Read one only where `host->size`
+covers it; `mod.hpp`'s helpers do that for the ones they wrap.
+
+| Service | What it gives you |
+| --- | --- |
+| `gameId`, `modId`, `flags` | The game this process is, your mod's id, and `SQVFR_HOST_DEV_BUILD` when the core is a development build. |
+| `log`, `log_debug_on` | A line into the game's session log (`SQVFR_LOG_INFO`, or `SQVFR_LOG_DEBUG` for Detailed logs launches only); whether debug lines are written. |
+| `ini_path`, `log_dir`, `captures_dir`, `core_dir` | The launch's ini (the game's settings copy for this run), the session log's folder, the folder for diagnostic images, and the core's own folder (where the NVIDIA and AMD runtime DLLs it ships sit). Never null. |
+| `mod_setting` | One of your `settings.json` values as text (`sqvfr::setting_on`, `setting_choice`, `setting_float`, `setting_int` wrap it). |
+| `d3d11_hooks_install`, `_uninstall`, `_rescan`, `_bypass`, `_installed`, `_retarget` | The game's D3D11 immediate context observed (the next table). `_installed`: whether hooks are in. `_retarget`: observing moves to another immediate context, for a game whose OpenXR session and renderer use two devices (your `other_targets` observer sees the binds there first). |
+| `multi_view_shaders_*`, `nvapi_*` | The multi-view shader service and NVIDIA's two views per draw (section 2, "Multi-view from the SDK"). `multi_view_shaders_option` and `_count` serve Sim-QVFR's own games' extra twins and counters: leave them. `nvapi_query` says what the device supports (`xyzw` 1 is what the twins need); `nvapi_status_name` turns a status into text for your log. |
+| `view_rect` | Where each of the four views sits in your target (`sqvfr::view_rect`). |
+| `gpu_load_latest` | The GPU's load in percent: its busiest engine and this game's share (`valid` 0 before the second sample). |
+| `hang_watch_on_fire` | Your function called when the hang watch fires, before its dump. |
+| `eye_off` | The player's one eye off (the `eyeOff` feature): -1 both on, 0 the left off, 1 the right. |
+| `qvfr_off`, `qvfr_off_test` | The "Sim-QVFR is off" notice and its test switch (section 5). |
+| `fixation_*` | Convergence's depth reader (`sqvfr::Fixation`; section 5). |
+| `framegen_wanted` | Whether frame generation wants your vectors this launch (`sqvfr::framegen_wanted`). |
+| `extension` | Sim-QVFR's own mods' services by name. A community mod gets null for each, and the log says `mod: <id> asked for <name>: refused: ...`. |
+
+**The D3D11 observers** (`SqvfrD3D11Observers`, given to `d3d11_hooks_install` with the `SQVFR_D3D11_*` bits of the
+calls you want). Each is null or a function of yours, called on the game's drawing thread before the game's call goes
+on, unless it says after. Ask only for what you use: every observed call costs the game a little.
+
+| Observer | When, and what it may do |
+| --- | --- |
+| `targets` | The game binds render targets (OMSetRenderTargets, and that half of ...AndUnorderedAccessViews). Watch only: how you find the eye pass. |
+| `draw` | Before any draw: which kind, its vertex or index count and instance count. Watch only. |
+| `draw_replace` | The four direct draws, after `draw`. Answer 1 when you drew in the game's place (the game's own call is then dropped); 0 lets it go on. The demo draws each draw twice here. |
+| `draw_after`, `draw_call_after` | After a draw went on: put back what you changed before it. `draw_call_after` has every argument (DrawAuto and the indirect draws too), to make the draw again. |
+| `viewports`, `scissors` | Filters on RSSetViewports and RSSetScissorRects: the game's array in `in`; answer 1 to pass `out` on instead (you fill `count` entries), 0 to leave the game's. |
+| `constant_buffers` | A filter on VSSetConstantBuffers1 / PSSetConstantBuffers1 (`pixel` 1): answer 1 to pass `out`'s buffers instead of the game's. |
+| `bind` | A binding before it goes on, watch only: the constant buffers of any stage, the PS and CS shader resources, and ClearState (count 0). For a mod that keeps its own copy of what is bound. |
+| `unmap`, `map_before`, `map`, `update` | The game fills a buffer: before Unmap (it just wrote the resource), before Map, after Map succeeded (where it will write), before UpdateSubresource. How you read cameras out of constant buffers without touching the game's memory by address. Never read back from memory the game mapped write-only (WRITE_DISCARD, WRITE_NO_OVERWRITE): it is write-combined, and reading it cost most of a game's main thread on AMD GPUs while NVIDIA's showed nothing. `update`'s `data` is ordinary memory and safe to read. |
+| `resolve`, `resolved` | ResolveSubresource, before and after (the destination then holds the resolved image). |
+| `execute` | ExecuteCommandList, before it runs. The calls d3d11 replays from the list are observed too. |
+| `dispatch`, `dispatch_replace`, `dispatch_after` | Compute: before Dispatch and DispatchIndirect; answer 1 from `dispatch_replace` when you dispatched in the game's place; after either. |
+| `clear_target`, `clear_depth` | Before ClearRenderTargetView / ClearDepthStencilView. |
+| `other_targets` | A target bind on another immediate context than the observed one (`d3d11_hooks_retarget` moves to it). Deferred contexts aren't reported. |
+
+**Mod entries the feature table doesn't name** (`SqvfrMod`; each explained at its entry in `mod_api.h`):
+
+| Entry | When you need it |
+| --- | --- |
+| `attaches_action_sets` | Answer 0 for a game that uses no OpenXR input (it never calls xrAttachSessionActionSets): the core then attaches its own gaze and menu actions at xrBeginSession. Left at the default (1) in such a game, the core's gaze and menu actions are never attached. The log tells you which it is: `gaze: attached alone (the game attached no action sets)` is right for 0; `gaze: the game attaches <n> action set(s) of its own after the layer attached its gaze alone ... (GameAdapter::attaches_action_sets is wrong for this game)` means answer 1. |
+| `observes_d3d11` | 1 to get `d3d11_session` (the game's device) even when the core doesn't compose your game: a mod that only watches. |
+| `visibility_mask_taken` | A notice: the game fetched a view's hidden-area mesh, which fits the FOV located then. A game that bakes it into screen space has a mask for that FOV only: with the view crop or live changes, check the mask still fits. |
+| `qvfr_set_focus_visible` | Live: the part of the focus box the headset shows (left, top, right, bottom shares). Skip drawing the rest. |
+| `qvfr_dlss_held` | Answer 1 while the game's own DLSS keeps the views at their launch sizes: live resolution then waits for the next launch. |
+| `qvfr_eye_extent` | With `qvfr_separate_views`, on a frame your atlas has no four views for (a menu): the part of each eye's image that was drawn. |
+| `shows_overlay`, `live_view`, `qvfr_set_look` | For a game whose QVFR runs through none of the core's compositors (it composes its own box) but should still have the overlay and headset menu: the menu's sizes come live through `live_view`. |
+| `session_created`'s `probed`, `early_start`, `own_qvfr`, `loads_cheeky`, `swapchain_acquired`, `swapchain_releasing`, `swapchain_destroyed`, `adjust_frame_end`, `extension` | First-party: they serve one of Sim-QVFR's own games. Leave them at `sqvfr::Mod`'s defaults. |
+
 **Lifecycle: the order the core calls you in.**
 
 1. `sqvfr_mod_entry`, once, when the game's process first reaches OpenXR. Your table lives for the process.
 2. The queries (`has_qvfr`, `qvfr_eye_columns`...), at the launch's start and again later: answer the same each time.
+   `focus_images` is asked once here, when the launch runs QVFR.
 3. `instance_created` at xrCreateInstance: check the game build, log your line.
 4. `qvfr_start`, right after, when `has_qvfr` is 1: QVFR's launch settings. 0 refuses (call `host->qvfr_off` first).
 5. `views_offered` at xrEnumerateViewConfigurationViews: the eye image size the core offered. `host->view_rect`
@@ -334,10 +517,13 @@ The less your mod does, the more of this works without extra code. The order to 
 6. `session_running(0)`, then `session_created`, then `d3d11_session` with the game's device (a D3D11 game, when the core composes it or
    `observes_d3d11` is 1; AddRef what you keep): install your D3D11 hooks here.
 7. `session_running(1)` once xrBeginSession succeeded.
-8. Every frame: `qvfr_note_views`, `qvfr_set_gaze`, `qvfr_jitter_views` at xrLocateViews; your observers while the game
+8. Every frame: `qvfr_note_views`, `qvfr_set_fixation_aim`, `qvfr_set_gaze`, `qvfr_jitter_views` at xrLocateViews; your observers while the game
    draws; at xrEndFrame `frame_end`, `qvfr_frame_end`, the core taking your frame record (`qvfr_take_frame`; with the
    D3D12 compositor, earlier, when the game releases its eye image), then any live change (`qvfr_set_live`,
-   `qvfr_set_live_layout`, ...).
+   `qvfr_set_live_layout`, ...). With `qvfr_separate_views`, xrEndFrame also asks for your atlas
+   (`qvfr_views_atlas_rects`, else `qvfr_views_atlas`) and, right after it on the same thread, `qvfr_ui_mask`. With
+   frame generation on, the core asks `framegen_view` for each view it warps while it composes, in that same
+   xrEndFrame (`framegen_caps` comes at xrWaitFrame).
 9. `session_running(0)` and `session_destroyed` at xrDestroySession: uninstall your hooks, release the session's
    objects. A game may create another session in the same process: steps 6-9 again.
 
@@ -371,7 +557,8 @@ own D3D11 calls anywhere else on a hooked context need `host->d3d11_hooks_bypass
 
 The **mod id** (`"id"` at the top) names your mod: its `mods\<id>\` folder, its DLL (`sim-qvfr-<id>.dll`), its settings
 section `[mod_<id>]` and its zip. The **game id** (in `games`) names the game: the rail, its Game tab, its logs folder
-(`games\<game id>\`), and `host->gameId`. They may be the same (the demo's are).
+(`games\<game id>\`), and `host->gameId`. They may be the same (the demo's are). `description` (optional, up to 300
+characters) is a line about your mod, shown with it where Sim-QVFR lists mods.
 
 Two keys give your game its look in the launcher: `accent` (`"#rrggbb"`, its tab's colour until the player picks one)
 and `icon` (a PNG in your mod's folder, up to 1024 x 1024 and 1 MB). Its Game tab then opens with your mod's card:
@@ -616,7 +803,7 @@ it:
 
 - A mod not made by Sim-QVFR runs **only after the player approves** that exact file in Settings > Mods. A rebuilt or
   updated DLL needs approving again, except when you sign it with the same certificate as the version the player
-  approved (the approval follows your signature), and on your own machine in **developer mode** (nightly builds only;
+  approved (the approval follows your signature), and on your own machine in **developer mode** (off until you set it;
   `README.md`): mods in the developer folder load without approval, offline only.
 - It runs **in an anti-cheat-protected launch** only when the game was started through its anti-cheat (`mod.json`
   `antiCheatStart` and the player's **Run with anti-cheat** for that game, section 7), the player turned on **Allow

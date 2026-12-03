@@ -142,7 +142,7 @@ bool newest_community_release(const std::string& json, const std::wstring& repo,
                               bool prereleases, ModRelease& release);
 // `url` is a download from `repo`'s own releases (https://github.com/<repo>/releases/download/...).
 bool community_download(const std::string& url, const std::wstring& repo);
-// Developer mode's stand-in for GitHub (a nightly, [mods] developer_mode=1 and developer_releases=<folder>): the
+// Developer mode's stand-in for GitHub ([mods] developer_mode=1 and developer_releases=<folder>): the
 // releases of <owner>/<name> are <folder>\<owner>\<name>\releases.json (GitHub's own JSON), and each asset's
 // download https://github.com/<owner>/<name>/releases/download/<tag>/<file> is <folder>\<owner>\<name>\<tag>\<file>.
 // So a mod's author can try a release, and its update in the launcher, before publishing it. Empty: GitHub.
