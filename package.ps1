@@ -235,9 +235,19 @@ try {
             }
             $ctestSkip = @('-E', ('^(' + ($SkipTest -join '|') + ')$'))
         }
-        $tests = Invoke-Native 'ctest' {
-            ctest --test-dir (Join-Path $src 'build') -C Release -j $env:NUMBER_OF_PROCESSORS --output-on-failure --no-tests=error @ctestSkip
+        # The tests that use the GPU (label gpu) under a PC-wide lock (tools\gpu_test_lock.ps1): one package at a time
+        # runs them, so two packages side by side don't each run them at a quarter speed into their timeouts. The rest
+        # first, without it.
+        $tests = Invoke-Native 'ctest (not the GPU tests)' {
+            ctest --test-dir (Join-Path $src 'build') -C Release -j $env:NUMBER_OF_PROCESSORS --output-on-failure --no-tests=error -LE gpu @ctestSkip
         }
+        . (Join-Path $src 'tools\gpu_test_lock.ps1')  # (the packaged commit's own)
+        Invoke-WithGpuTestLock {
+            $script:gpuTests = Invoke-Native 'ctest (the GPU tests)' {
+                ctest --test-dir (Join-Path $src 'build') -C Release -j $env:NUMBER_OF_PROCESSORS --output-on-failure --no-tests=error -L gpu @ctestSkip
+            }
+        } "the GPU tests of a package of $short"
+        $tests = @($tests) + @($script:gpuTests)
         $tests | Where-Object { $_ -match 'Test +#|tests passed' } | ForEach-Object { Write-Host "  $($_.ToString().Trim())" }
     } finally {
         $self.PriorityClass = $priority

@@ -1468,6 +1468,22 @@ endforeach()
 #   slot; the call takes only a mutex, but a descheduled game thread misses that budget.
 # Both passed every time alone. Run serially, they keep their tolerances and still prove the same things.
 set_tests_properties(load_test turbo_test PROPERTIES RUN_SERIAL TRUE)
+# The tests that make a D3D11/D3D12 device (hardware or WARP): label gpu, so package.ps1 runs them under its PC-wide
+# lock (tools\gpu_test_lock.ps1, one package's GPU tests at a time) and the rest beside any other run; 300 s each, as a
+# net under another run's load (accfg14: 20-30 s tests hit 120 s with two packages' replays on the GPU at once).
+set(SIM_QVFR_GPU_TESTS
+  acc_api_focus_test acc_cut_picture_test acc_framegen_vectors_test acc_settings_variants_test cas_sharpen_test
+  color_grade_test compositor_test d3d11_compositor_test d3d11_copy_guard_test d3d11_debug_test d3d11_state_test
+  d3d12_trace_test depth_probe_test dred_test dxbc_patch_test focus_outline_test framegen_interp_test framegen_test
+  framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test
+  lmu_car_track_test lmu_corridor_test lmu_glare_test lmu_mvr_pass_test lmu_mvr_probe_test load_test mod_api_test
+  object_vtable_test panel_upload_test pass_census_test quad_flow_test replay_focus_test replay_probe_test
+  scs_corner_test scs_framegen_test scs_pass_probe_test view_resample_test vram_census_test warp_replay_test)
+foreach(_test IN LISTS SIM_QVFR_GPU_TESTS)
+  if(TEST ${_test})
+    set_tests_properties(${_test} PROPERTIES LABELS gpu TIMEOUT 300)
+  endif()
+endforeach()
 # ACC's settings variants run ten WARP frames' worth of processes one after another (about a minute alone).
 set_tests_properties(acc_settings_variants_test PROPERTIES TIMEOUT 900)
 add_test(NAME test_scratch COMMAND ${CMAKE_COMMAND} -E make_directory ${_scratch_folders})
