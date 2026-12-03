@@ -697,6 +697,7 @@ const XrFrameEndInfo* menu_frame(XrSession session, const XrFrameEndInfo* info, 
     notice_glow_study_poll();  // the glow study's step (a test build's [experiment] lmu_glow_trail_cycle)
     notice_framegen_sweep_poll();  // frame generation's sweep step (a test build's [experiment] framegen_sweep)
     notice_game_poll();  // a game's own short notice (games/game_notice.h)
+    notice_game_test_poll();  // a game's test label (ACC's render-thread A/B, [experiment] acc_rt_ab)
     notice_car_light_flow_poll();  // Game Lighting Enhancement off for the optical flow, once at launch
     if (live.ini.empty() || (!method && !experiment.measure && !notice_pending()))
         return info;

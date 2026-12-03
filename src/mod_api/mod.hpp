@@ -75,6 +75,12 @@ inline bool framegen_wanted(const SqvfrHost* host) {
         return false;
     return host->framegen_wanted() != 0;
 }
+// A test's headset notice (SqvfrHost::test_label): nothing with a core older than the service.
+inline void test_label(const SqvfrHost* host, const char* title, const char* line) {
+    if (!host || host->size < offsetof(SqvfrHost, test_label) + sizeof(host->test_label) || !host->test_label)
+        return;
+    host->test_label(title, line);
+}
 // A "toggle" setting: on or off, `def` when it isn't set.
 inline bool setting_on(const SqvfrHost* host, const char* key, bool def) {
     std::string v;

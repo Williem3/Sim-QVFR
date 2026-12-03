@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <mutex>
 
 #include "../dev_build.h"
 #include "../log.h"
@@ -136,6 +137,39 @@ bool qvfr_off_test_due() {
     if (!testFired.exchange(true, std::memory_order_acq_rel))
         logf("qvfr off test: %d s passed: the game's QVFR passes through from now on", v);
     return true;
+}
+
+namespace {
+std::mutex labelMutex;
+std::wstring labelTitle, labelLine;
+unsigned labelSeq = 0;
+
+std::wstring wide(const char* utf8) {
+    if (!utf8 || !*utf8)
+        return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, nullptr, 0);
+    if (n <= 1)
+        return {};
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, w.data(), n);
+    w.resize(static_cast<size_t>(n - 1));
+    return w;
+}
+}  // namespace
+
+void test_label_set(const char* title, const char* line) {
+    std::wstring t = wide(title), l = wide(line);
+    std::lock_guard guard(labelMutex);
+    labelTitle = std::move(t);
+    labelLine = std::move(l);
+    ++labelSeq;
+}
+
+unsigned test_label_take(std::wstring& title, std::wstring& line) {
+    std::lock_guard guard(labelMutex);
+    title = labelTitle;
+    line = labelLine;
+    return labelSeq;
 }
 
 void qvfr_off_reset_for_tests() {

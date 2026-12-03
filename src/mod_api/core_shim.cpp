@@ -158,6 +158,8 @@ bool qvfr_off_test_due() { return SQVFR_CALL(qvfr_off_test, 0, SQVFR_QVFR_OFF_TE
 
 int qvfr_off_test_value() { return SQVFR_CALL(qvfr_off_test, 0, SQVFR_QVFR_OFF_TEST_VALUE); }
 
+void test_label_set(const char* title, const char* line) { SQVFR_DO(test_label, title, line); }
+
 }  // namespace simqvfr::games
 
 namespace simqvfr {

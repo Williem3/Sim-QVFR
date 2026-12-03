@@ -360,6 +360,8 @@ void notice_glow_study_poll();
 void notice_framegen_sweep_poll();
 // A game's own short notice (games/game_notice.h: ACC's settings trace), the latest, when no notice of the layer's own holds.
 void notice_game_poll();
+// A game's test label (games/qvfr_off.h test_label_set: ACC's acc_rt_ab), from the frame thread.
+void notice_game_test_poll();
 // Game Lighting Enhancement on as saved but off for this run (the optical flow takes the cars' motion: engine/
 // flow_cars.h): its notice once, at the first frame no other notice holds.
 void notice_car_light_flow_poll();

@@ -72,6 +72,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "../adapter.h"
@@ -323,6 +324,25 @@ struct ApiFocusTestMap {
     std::vector<double> ambiguous;
 };
 const ApiFocusTestMap& api_focus_test_last_map();
+// Tests ([experiment] acc_rt_scan_prefilter): focus_cb's full scan with and without the prefilter on `buffers` random
+// parameter buffers made from geometry `g`'s value map (its values exact and at the tolerances' edges, its float2 pairs,
+// screen-to-UV rules, round values, pixel counts as integers' bits, NaN, infinities, denormals), each for eye 0, eye 1
+// and a two-eye pass (in the cut: with and without last frame's DLSS output bound), and as many plain buffers (ordinary
+// floats, a few of the map's), timed. Every float's bits, the screen rules found and the counts compared; true: all equal.
+struct ApiFocusScanCheck {
+    uint64_t buffers = 0, floats = 0, changed = 0, tested = 0, mismatches = 0;
+    uint64_t cutUvRects = 0;  // eye rectangles rewritten (acc_cut_uv_rewrite, the cut), without the prefilter
+    uint64_t plainFloats = 0, plainTested = 0, plainChanged = 0;
+    double plainMsOff = 0, plainMsOn = 0;  // the plain buffers' scans: without, with the prefilter
+    size_t entries = 0, pairSets = 0, bufferValues = 0;  // the map's sizes
+    // [experiment] acc_rt_layout_ops (`layouts` > 0): buffers scanned frame after frame from their layout entry,
+    // against the full scan each frame (mismatches counted in both)
+    uint64_t layoutFrames = 0, layoutHits = 0, layoutFails = 0, layoutRerun = 0, layoutFloats = 0, layoutMismatches = 0;
+    double layoutMsFull = 0, layoutMsLayout = 0;  // those frames: the full scans', the layout path's (with its full scans)
+    std::string first;  // the first mismatch, described
+};
+bool api_focus_test_scan_check(const ApiFocusTestGeometry& g, unsigned seed, int buffers, ApiFocusScanCheck& out,
+                               int layouts = 0);
 // The atlas's cell: every view's region fits one (GameAdapter::qvfr_target_sizes).
 void api_focus_cell(int (&cell)[2]);
 // This frame's record for the layer's composition (Views4Frame: tangents left, right, up, down; the focus views

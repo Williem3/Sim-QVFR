@@ -127,6 +127,22 @@ void notice_car_light_flow_poll() {
 // so the tester knows which one the headset shows (not over Sim-QVFR's own notice).
 constexpr int64_t kGlowStudyLabelMs = 4000;
 
+// A game's test label (games/qvfr_off.h test_label_set: ACC's render-thread A/B, acc_rt_ab): a new one each switch,
+// over whatever notice shows (its seconds are the test's own).
+void notice_game_test_poll() {
+    static unsigned seen = 0;
+    std::wstring title, line;
+    const unsigned seq = games::test_label_take(title, line);
+    if (!seq || seq == seen)
+        return;
+    seen = seq;
+    notice = {};
+    osd.uploaded = false;
+    notice.durationMs = kGlowStudyLabelMs;
+    notice_set(title, {line});
+    logf("notice: %ls: %ls", title.c_str(), line.c_str());
+}
+
 void notice_glow_study_poll() {
     static unsigned seen = 0;
     static bool ours = false;  // the notice shown is the study's label

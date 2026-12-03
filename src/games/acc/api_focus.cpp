@@ -43,10 +43,12 @@
 #include "engine/nvapi_stereo.h"
 #include "focus_view.h"
 #include "room_plan.h"
+#include "rt_cpu.h"
 #include "api_focus_trace.h"
 #include "pass_classify.h"
 #include "engine/gpu_marks.h"
 #include "../../quad/d3d11_fixation.h"
+#include "../qvfr_off.h"
 #ifdef SIM_QVFR_MOD_BUILD
 #include "../../mod_api/core_shim.h"
 #include "../../mod_api/mod.hpp"
@@ -423,6 +425,94 @@ double qpc_ms() {
     return static_cast<double>(t.QuadPart) / perMs;
 }
 
+// ---- The render thread's CPU, piece by piece (rt_cpu.h; 2026-12-02 accfg8) ------------------------------------------
+// The cuts, each an [experiment] key (default on), all switched off and on together by the A/B (acc_rt_ab=1, 30 s each):
+//   acc_rt_cb_memo: a parameter buffer whose contents, eye, box and value map are those it was last rewritten with is
+//     bound to the copy made then, without hashing it, looking its ops up, applying them and finding the copy in the pool
+//     again (each frame, every buffer bound: ~1600 a frame in the full grid). Only where that copy is a pure function
+//     of those (no screen-to-UV rule outside the cut: those follow the gaze; no box matrices: they follow the box).
+//   acc_rt_cache_age: the ops cache (8192) and the pool (4096) at their bound let go of what wasn't used this frame or
+//     the last, not everything (the full grid filled them in ~10 frames, and each clear had every buffer bound each
+//     frame worked out and uploaded again).
+//   acc_rt_cached_state: the cut's fog-volume test of the pixel shader's views (32 slots, a map lookup each) kept until
+//     the game binds other views (our own count of the binds we see), not made again at every draw.
+// Round 2 (accfg9; accfg8's run: the three above saved 0.23 ms; 420-780 full scans a frame at 6-9 us each were 3.7-4.6
+// ms, the full grid's working set past both caches' bounds):
+//   acc_rt_cache_size: the ops cache 32768 (was 8192) and the pool 16384 buffers or 32 MB of contents (was 4096), so
+//     neither is cleared on track; with acc_rt_cache_age they still let go of what wasn't used this frame or the last.
+//   acc_rt_scan_prefilter: the full scan tests a float against a value set only when the set has a value in its
+//     magnitude bucket (ValueMap::Filter): the same floats rewritten, bit for bit (acc_scan_prefilter_test).
+//   acc_rt_slot_keep: the cut's per-slot copies are no longer all made again each time the game binds other pixel shader
+//     views; only when what those views decide (last frame's DLSS output read or not, in the slot's key) changes.
+//     acc_rt_slot_check=1 (the debug package): the old way run beside it for every slot kept, logged when it differs.
+// Round 3 (accfg11; accfg10's run: ~825 full scans a frame at ~8.7 us each, 7.1 of the 10.8 ms of parameter buffers,
+// the ops cache missing on buffers whose contents change every frame, the cars'):
+//   acc_rt_layout_ops: a buffer scanned again for the same eye, size, value map, cut state and box runs again only the
+//     scan's steps near the floats that changed since its last scan (LayoutScan): the same output, bit for bit.
+bool rtMemoOn = true, rtAgeOn = true, rtStateOn = true;
+bool rtBigOn = true, rtPrefilterOn = true, rtSlotKeepOn = true, rtSlotCheck = false;
+bool rtLayoutOn = true;  // [experiment] acc_rt_layout_ops (accfg11)
+bool rtAb = false;       // [experiment] acc_rt_ab
+bool rtCutsNow = true;   // this frame: the cuts on (the A/B's phase; always with the A/B off)
+bool rt_memo() { return rtMemoOn && rtCutsNow; }
+bool rt_age() { return rtAgeOn && rtCutsNow; }
+bool rt_state() { return rtStateOn && rtCutsNow; }
+bool rt_big() { return rtBigOn && rtCutsNow; }
+bool rt_prefilter() { return rtPrefilterOn && rtCutsNow; }
+bool rt_slot_keep() { return rtSlotKeepOn && rtCutsNow; }
+bool rt_layout() { return rtLayoutOn && rtCutsNow; }
+// The caches' bounds (acc_rt_cache_size: the large ones; else accfg8's)
+size_t ops_bound() { return rt_big() ? 32768 : 8192; }
+size_t pool_bound() { return rt_big() ? 16384 : 4096; }
+size_t pool_byte_bound() { return rt_big() ? size_t(32) << 20 : ~size_t(0); }
+rt::TickScale rtScale;
+rt::AbClock rtAbClock;
+// This 900-frame window's pieces (ticks unless named otherwise; counts per window)
+struct RtWindow {
+    // focus_cb: every call (the prelude: the shadow's lookup, the buffer's size from d3d11, the View test), the ones the
+    // same frame already did, the memo's, the key's hash, the ops replayed (cache hits), the full scans (misses), the
+    // pool (its hash and compare) and the uploads (CreateBuffer)
+    uint64_t cbTicks = 0, cbCalls = 0, sameFrame = 0, memoHits = 0, memoTicks = 0;
+    uint64_t hashTicks = 0, hashBytes = 0, hitTicks = 0, missTicks = 0, missBytes = 0;
+    uint64_t poolTicks = 0, poolCalls = 0, uploadTicks = 0, uploads = 0;
+    // The skip asked for (counted, not applied: rt_cpu.h PlainStreak): scans it would have left out, their time, and
+    // those of them that did rewrite something (the skip would have drawn those wrong)
+    uint64_t skipScans = 0, skipTicks = 0, skipWrong = 0, plainScans = 0;
+    // The caches' bound: cleared whole, or entries let go by age
+    uint64_t opsCleared = 0, opsEvicted = 0, poolCleared = 0, poolEvicted = 0;
+    // The cut's bound-state path a draw (cut_draw_bound / restore_cut_bound): its slot loop (focus_cb / twin_view and
+    // the cut set's swap), the constant buffers set, the fog views, the viewports and scissors (a draw drawn alone), the
+    // MVR branch's reads of the game's state (VS/GS/HS/DS/PS shaders, input layout, PS constant buffers), its lookups
+    // (twins, boxes, remap, leaf and position twins), its sets (shaders, buffers, layout, viewports, scissors), NVIDIA's
+    // two views on; after the draw: the game's bindings put back, NVIDIA's two views off
+    uint64_t cutSlots = 0, cutCbSet = 0, cutFog = 0, cutFogCached = 0, cutRs = 0, cutMvrGets = 0, cutMvrLookups = 0;
+    uint64_t cutMvrSets = 0, cutNvOn = 0, cutRestore = 0, cutNvOff = 0, cutRest = 0, cutBoundDraws = 0;
+    // Round 2: the full scans' floats and those the prefilter let through to any test; the cut's slot loop: its calls
+    // into focus_cb / twin_view / pair_params_cb and their time (the loop's own is cutSlots less this), the slots kept
+    // by acc_rt_slot_keep, and with acc_rt_slot_check those checked against the old way and found different
+    uint64_t scanFloats = 0, scanTested = 0, slotCalls = 0, slotCallTicks = 0, slotKept = 0, slotChecked = 0,
+             slotDiffer = 0;
+    // Round 3: acc_rt_layout_ops' scans from a layout entry (their time: the compare, the steps run again, the copy), the
+    // floats their steps ran again over, and the entries that didn't hold (more than a quarter changed: the full scan)
+    uint64_t layoutHits = 0, layoutTicks = 0, layoutRerun = 0, layoutFloats = 0, layoutFails = 0;
+    uint64_t layoutLapTicks = 0;  // the layout scans' whole path (hash to the pool: the grid, the fog, the box with it)
+} rtw;
+// The A/B's phase totals (frames without a gate or a census): frames, wall ms, our observers' and the cut hooks' ms, the
+// parameter-buffer work's
+struct RtPhase {
+    uint64_t frames = 0;
+    double wallMs = 0, observerMs = 0, cutMs = 0;
+    uint64_t cbTicks = 0, cutTicks = 0;
+};
+RtPhase rtPhase;
+double rtLastCpu = 0, rtLastCut = 0, rtLastFrameEnd = 0;
+uint64_t rtLastCb = 0, rtLastCutTicks = 0;
+uint64_t twinViewWrites = 0, pairParamsWrites = 0;  // in-place rewrites of a twin View / translucency copy (acc_rt_slot_check)
+uint64_t rewriteIds = 0;  // the ops cache's entries numbered as made (a memo holds while its entry is the one it came from)
+uint64_t shadowGenerations = 0;  // shadows' generations, unique over the session (an erased and remade shadow too)
+uint64_t rtSrvChanges = 0;   // the pixel shader views bound changed (our own count: the game's binds we saw, ClearState)
+uint64_t srvIsFogEpoch = 0;  // the fog test's map cleared whole this many times
+
 ObserverClock::ObserverClock(double& d) : into(d), t0(qpc_ms()) {}
 ObserverClock::~ObserverClock() {
     into += qpc_ms() - t0;
@@ -490,7 +580,9 @@ void write_shadow(ID3D11Buffer* b, const void* data, unsigned offset, unsigned b
     if (offset + bytes > total)
         return;
     std::memcpy(reinterpret_cast<uint8_t*>(s.floats.data()) + offset, data, bytes);
-    ++s.generation;
+    // Unique over the session, not per shadow: a shadow erased after a census and made again (or a new buffer at a
+    // released one's address) never repeats a generation an older copy was keyed by (focus_cb's memo holds across frames)
+    s.generation = ++shadowGenerations;
     ++totals.viewWrites;
 }
 
@@ -1135,6 +1227,7 @@ ID3D11Buffer* twin_view(ID3D11Buffer* b) {
         context1->UpdateSubresource(t.buffer.Get(), 0, nullptr, scratch.data(), 0, 0);
     t.data = scratch;
     ++t.version;
+    ++twinViewWrites;
     t.generation = s->second.generation;
     t.frame = now;
     ++totals.syntheses;
@@ -3275,7 +3368,78 @@ struct ValueMap {
     bool cutUv = false;     // built with acc_cut_uv_rewrite's entries (the cut: fixCutUv)
     float cutOut[2] = {};   // ... for this output size (cutOutput)
     uint64_t stamp = 0;  // which build: rewrites cached for one build hold for it alone
+    // [experiment] acc_rt_scan_prefilter (2026-12-02, accfg9): which of the sets above may hold a value near a float, by
+    // the float's magnitude (its bits >> 15: the exponent and the mantissa's top 8 bits, a bucket 1/256 to 1/128 of the
+    // value wide), so focus_cb's full scan tests a float against a set only when the set has a value in its bucket or
+    // the next. Each value is marked over (1 +- 1e-5) of itself, five times the widest tolerance a test uses (2e-6): a
+    // float any test would match is always in a marked bucket, so the scan rewrites exactly the same floats (the test
+    // acc_scan_prefilter_test compares the two scans bit for bit). Built when a scan first needs it.
+    struct Filter {
+        static constexpr uint8_t kEntries = 1, kPairs = 2, kEyePairs = 4, kCutPairs = 8, kBuffers = 16;
+        std::vector<uint8_t> flags;  // by bucket
+        uint8_t off = 0;             // sets holding a value no bucket stands for (not finite): always tested
+        bool built = false;
+        static uint32_t bucket(uint32_t bits) { return (bits & 0x7fffffffu) >> 15; }
+        static uint32_t bucket(float v) {
+            uint32_t u;
+            std::memcpy(&u, &v, 4);
+            return bucket(u);
+        }
+        // The sets a float with these bits (or this value) may match
+        uint8_t may(uint32_t bits) const { return static_cast<uint8_t>(flags[bucket(bits)] | off); }
+        uint8_t may(float v) const { return static_cast<uint8_t>(flags[bucket(v)] | off); }
+    } filter;
 } valueMap;
+uint64_t scanFilterBuilds = 0;
+
+// valueMap's prefilter from its sets (ValueMap::Filter).
+void build_scan_filter(ValueMap& m) {
+    using F = ValueMap::Filter;
+    F& f = m.filter;
+    f.flags.assign(65536, 0);
+    f.off = 0;
+    for (uint32_t k = F::bucket(std::numeric_limits<float>::infinity()); k < 65536; ++k)
+        f.flags[k] = 0xff;  // infinity and NaN: always tested
+    const float inf = std::numeric_limits<float>::infinity();
+    const auto mark = [&](uint8_t bit, double t) {
+        if (!std::isfinite(t)) {
+            f.off |= bit;
+            return;
+        }
+        if (t < 0)  // (no test matches a negative value in the sets: each compares a magnitude within a share of it)
+            return;
+        if (t == 0) {
+            f.flags[0] |= bit;
+            return;
+        }
+        const double lo = t * (1 - 1e-5), hi = t * (1 + 1e-5);
+        const double fmax = static_cast<double>(std::numeric_limits<float>::max());
+        float flo = lo >= fmax ? std::numeric_limits<float>::max() : static_cast<float>(lo);
+        if (static_cast<double>(flo) > lo)
+            flo = std::nextafter(flo, 0.0f);
+        float fhi = inf;
+        if (hi < fmax) {
+            fhi = static_cast<float>(hi);
+            if (static_cast<double>(fhi) < hi)
+                fhi = std::nextafter(fhi, inf);
+        }
+        for (uint32_t k = F::bucket(flo), end = F::bucket(fhi); k <= end; ++k)
+            f.flags[k] |= bit;
+    };
+    for (const auto& e : m.entries)
+        mark(F::kEntries, e.first);
+    for (const auto& p : m.pairs)
+        mark(F::kPairs, p.eye[0]);
+    for (const auto& e : m.eyePairMaps)
+        mark(F::kEyePairs, e[0]);
+    for (const auto* v : {&m.bufferPairs, &m.eyePairs})
+        for (const auto& e : *v)
+            mark(F::kCutPairs, e[0]);
+    for (const double b : m.buffers)
+        mark(F::kBuffers, b);
+    f.built = true;
+    ++scanFilterBuilds;
+}
 uint64_t valueMapBuilds = 0;
 
 void build_value_map() {
@@ -3837,6 +4001,7 @@ ID3D11Buffer* pair_params_cb(ID3D11Buffer* b) {
             if (t.buffer && t.patched) {
                 context1->UpdateSubresource(t.buffer.Get(), 0, nullptr, f.data(), 0, 0);
                 t.data = f;
+                ++pairParamsWrites;
             }
         }
     }
@@ -3912,6 +4077,28 @@ ID3D11ShaderResourceView* pair_history_srv() {
     return pairHistorySrv.Get();
 }
 
+// UE's light grid in a parameter buffer (patch_light_grid, below)
+struct LightGrid {
+    bool found = false;
+    uint32_t shift = 0, eye[3] = {}, focus[2] = {};  // cells across the eye and the focus view; depth slices in eye[2]
+    uint32_t focusShift = 0;  // the focus view's own cells: 2^focusShift focus pixels
+    int blocks = 0;           // ForwardLightData copies patched in the buffer (instanced stereo: the eyes' two)
+};
+// [experiment] acc_rt_layout_ops (2026-12-02, accfg11): a game buffer's last full scan for an eye, kept by its layout
+// (size, eye, value map, cut state, box): a car's buffer changes every frame (its transform), so the ops cache, keyed by
+// the contents, missed ~825 times a frame at ~8.7 us each (accfg10). The next scan of that buffer runs again only the
+// steps whose window holds a changed float (ScanStep), until it is back on a step of the last scan; the rest of the
+// last scan's output stands. The same output as the full scan, bit for bit (acc_layout_ops_test).
+struct LayoutScan {
+    std::vector<float> src, out;    // the contents last scanned, the scan's output (before the grid's and the fog's)
+    std::vector<uint8_t> steps;     // scan_step_byte at each step's first float, 0 at the rest
+    std::vector<uint32_t> screens;  // the screen-to-UV rules' first floats
+    std::vector<uint32_t> dirty;    // (scratch: the floats changed since)
+    int changed = 0;                // the floats the scan changed (as scan_floats returns)
+    uint64_t stamp = ~0ull;
+    int eye = -9, toClipAt = -1, fromSvAt = -1, rectAt = -1;
+    bool cutPhase = false, cutLast = false, valid = false;
+};
 struct TwinCb {
     ComPtr<ID3D11Buffer> buffer;
     uint64_t generation = ~0ull, frame = ~0ull;
@@ -3919,6 +4106,18 @@ struct TwinCb {
     int toClipAt = -1, fromSvAt = -1;  // the draw's own box matrices in it (BoxDraw), as it was rewritten
     int rectAt = -1;                   // and its DrawRectangle's UV rule
     bool rewritten = false;  // false: nothing of the eye's in it (the game's buffer is bound)
+    // [experiment] acc_rt_cb_memo, by eye (0, 1, other): the copy made for these contents (generation), this value map
+    // (stamp), this ops cache (epoch), this box and the cut's state; bound again without the hash, the ops and the pool
+    struct Memo {
+        ComPtr<ID3D11Buffer> out;  // the copy (held: it may leave the pool); null when nothing was rewritten
+        uint64_t generation = ~0ull, stamp = ~0ull;
+        uint64_t key = 0, opsId = 0;  // the ops cache's entry it was made from (its key and number)
+        int toClipAt = -1, fromSvAt = -1, rectAt = -1;
+        bool cutPhase = false, cutLast = false, rewritten = false, valid = false;
+        LightGrid grid;  // the grid it came with (the hit path's cbGrids / drawGrid)
+    } memo[3];
+    rt::PlainStreak plain[3];  // the skip asked for, counted (rt_cpu.h)
+    LayoutScan layout[3];      // by eye (0, 1, other): [experiment] acc_rt_layout_ops
 };
 std::unordered_map<ID3D11Buffer*, TwinCb> twinCbs;
 std::vector<float> cbScratch;
@@ -3930,16 +4129,13 @@ std::vector<float> cbScratch;
 // eye's screen, `depth` slices): a pass reading it with the focus view's pixels needs a grid of the focus view's cells
 // (2026-11-23 capture: the eye's 17 x 14 grid read with 25 x 20 cells' worth of focus pixels: blocky, wrong or black
 // reflections).
-struct LightGrid {
-    bool found = false;
-    uint32_t shift = 0, eye[3] = {}, focus[2] = {};  // cells across the eye and the focus view; depth slices in eye[2]
-    uint32_t focusShift = 0;  // the focus view's own cells: 2^focusShift focus pixels
-    int blocks = 0;           // ForwardLightData copies patched in the buffer (instanced stereo: the eyes' two)
-};
+// (struct LightGrid: above TwinCb)
 struct RewriteOps {
     std::vector<std::pair<uint32_t, uint32_t>> sets;  // index, the float's new bits
     std::vector<uint32_t> screens;                    // first index of each screen-to-UV rule (4 floats)
     LightGrid grid;                                   // the buffer holds ForwardLightData's grid (patched in `sets`)
+    uint64_t lastFrame = 0;                           // last used (acc_rt_cache_age)
+    uint64_t id = 0;                                  // its number (rewriteIds): a memo of it holds while it is there
 };
 LightGrid drawGrid;  // the draw being made again binds a light grid's parameters (focus_cb sets it)
 // The grid each game parameter buffer held when last rewritten for an eye: a buffer rewritten earlier in the frame for
@@ -4333,8 +4529,10 @@ std::unordered_map<uint64_t, RewriteOps> rewriteCache;
 struct PooledCb {
     ComPtr<ID3D11Buffer> buffer;
     std::vector<float> data;
+    uint64_t lastFrame = 0;  // last bound (acc_rt_cache_age)
 };
 std::unordered_map<uint64_t, PooledCb> cbPool;
+size_t cbPoolBytes = 0;  // the pool's contents (each held twice: our copy and the buffer)
 uint64_t windowRewriteHits = 0, windowRewriteMisses = 0, windowPoolHits = 0, windowPoolUploads = 0;
 double windowRewriteMs = 0, windowRecordMs = 0, windowExecuteMs = 0;
 
@@ -4709,33 +4907,373 @@ ID3D11Buffer* eye_layout_view(ID3D11Buffer* b, int e) {
 
 // cbScratch (a rewritten buffer's contents) bound from the pool: a buffer of ours already holding exactly that, or a new
 // one uploaded once. Null back to `game` if none could be made.
+// The pool at its bound (4096): acc_rt_cache_age lets go of what wasn't bound this frame or the last (all of it when
+// that isn't enough); without it, all of it. A buffer bound now stays alive while bound or recorded (d3d11 holds it) and
+// in the TwinCb / SlotCut / memo that hold it, so either way no draw sees other contents.
+// (acc_rt_cache_size: 16384 buffers or 32 MB of contents, else 4096 buffers)
+void trim_pool() {
+    const uint64_t now = frame.load(std::memory_order_relaxed);
+    if (rt_age()) {
+        rtw.poolEvicted += rt::evict_older(cbPool, now, 1, [](const PooledCb& p) { return p.lastFrame; });
+        cbPoolBytes = 0;
+        for (const auto& [h, p] : cbPool)
+            cbPoolBytes += p.data.size() * 4;
+        if (cbPool.size() <= pool_bound() * 3 / 4 && cbPoolBytes <= pool_byte_bound() / 4 * 3)
+            return;
+    }
+    cbPool.clear();
+    cbPoolBytes = 0;
+    ++rtw.poolCleared;
+}
+
 ID3D11Buffer* pooled_cb(TwinCb& t, bool& rewritten, ID3D11Buffer* game) {
+    const uint64_t t0 = rt::ticks();
+    uint64_t uploadSpent = 0;
+    ++rtw.poolCalls;
     const unsigned bytes = static_cast<unsigned>(cbScratch.size() * 4);
     const uint64_t h = hash_words(cbScratch.data(), bytes, bytes);
-    PooledCb& p = cbPool[h];
+    auto found = cbPool.find(h);
+    if (found == cbPool.end() && (cbPool.size() > pool_bound() || cbPoolBytes > pool_byte_bound())) {  // bounded
+        trim_pool();
+        found = cbPool.end();
+    }
+    PooledCb& p = found != cbPool.end() ? found->second : cbPool[h];
+    p.lastFrame = frame.load(std::memory_order_relaxed);
     if (p.buffer && p.data.size() == cbScratch.size() && std::memcmp(p.data.data(), cbScratch.data(), bytes) == 0) {
         ++windowPoolHits;
         ++totals.poolHits;
     } else {
-        if (cbPool.size() > 4096) {  // bounded: made again as needed
-            cbPool.clear();
-            return pooled_cb(t, rewritten, game);
-        }
+        const uint64_t u0 = rt::ticks();
         p.buffer.Reset();
         const D3D11_BUFFER_DESC d = {bytes, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
         const D3D11_SUBRESOURCE_DATA init = {cbScratch.data(), 0, 0};
         if (FAILED(device->CreateBuffer(&d, &init, &p.buffer))) {
+            cbPoolBytes -= p.data.size() * 4;
             cbPool.erase(h);
             t.rewritten = false;
+            rtw.poolTicks += rt::ticks() - t0;
             return game;
         }
+        cbPoolBytes = cbPoolBytes - p.data.size() * 4 + cbScratch.size() * 4;
         p.data = cbScratch;
         ++windowPoolUploads;
+        ++rtw.uploads;
+        uploadSpent = rt::ticks() - u0;
+        rtw.uploadTicks += uploadSpent;
     }
     t.buffer = p.buffer;
     rewritten = true;
+    rtw.poolTicks += rt::ticks() - t0 - uploadSpent;  // (the upload counted apart)
     return t.buffer.Get();
 }
+
+// The full scan of a parameter buffer's rewrite (focus_cb's cache miss), float by float: `out` (a copy of `src`) with
+// the eye's values taken to the focus view's (or the cut's), the screen-to-UV rules' first floats into `screens`;
+// returns how many floats it changed. Floats of the draw's box matrices (`toClipAt`, `fromSvAt`, `rectAt`; -1: none)
+// are left to the caller. `prefilter` ([experiment] acc_rt_scan_prefilter): each set tested only where valueMap.filter
+// says a float may match it; the same result either way (acc_scan_prefilter_test).
+struct ScanCounts {
+    uint64_t screenRules = 0, cutRulesKept = 0, cutBufferKept = 0, cutPairsMapped = 0, roundPairsMapped = 0;
+    uint64_t floats = 0, tested = 0, cutUvRects = 0;
+};
+// One step of the full scan at float `i` (the scan's state is only where its steps start): the floats it took (1, 2 or
+// 4: a rule takes its whole pair or rectangle), what it set into `out` from them, whether they were a screen-to-UV rule.
+// Each step reads src[i - 2 .. i + 3] and out[i .. i + 3] (still src's there: no step writes past what it takes), so a
+// step whose window holds no changed float takes and sets the same again ([experiment] acc_rt_layout_ops).
+struct ScanStep {
+    const std::vector<float>& src;
+    std::vector<float>& out;
+    int eye, toClipAt, fromSvAt, rectAt;
+    const ValueMap::Filter* filter;
+    std::vector<uint32_t>& screens;
+    ScanCounts& counts;
+    uint64_t tested = 0;
+    bool in_box(size_t i) const {
+        return (rectAt >= 0 && i >= static_cast<size_t>(rectAt) && i < static_cast<size_t>(rectAt) + 4) ||
+               (toClipAt >= 0 && i >= static_cast<size_t>(toClipAt) && i < static_cast<size_t>(toClipAt) + 16) ||
+               (fromSvAt >= 0 && i >= static_cast<size_t>(fromSvAt) && i < static_cast<size_t>(fromSvAt) + 16);
+    }
+    size_t step(size_t i, int& changed, bool& screen);
+};
+size_t ScanStep::step(size_t i, int& changed, bool& screen) {
+    using F = ValueMap::Filter;
+    changed = 0;
+    screen = false;
+    if (in_box(i))  // the draw's own box matrices: taken to the focus view whole, below
+        return 1;
+    float& f = out[i];
+    double m;
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    // The sets this float may match (ValueMap::Filter; all of them without the prefilter). `f` is src[i] here (a
+    // test that rewrites a float steps past it), so the bits are src[i]'s; `number`: as as_number reads it (a pixel
+    // count stored as an integer: its bits' value)
+    const uint8_t may = filter ? filter->may(u) : 0xff;
+    const uint8_t number = filter && u >= 16 && u <= 65536 ? filter->may(static_cast<float>(u)) : may;
+    tested += may != 0 ? 1 : 0;
+    // A screen position to UV rule (scale x, -scale y, offset x, offset y with offset = scale: the whole view
+    // onto a rectangle from 0, 0) into a texture that is not one of the eye pair's, so has no twin: SSR's
+    // previous-frame colour (0.3746, -0.5, 0.3746, 0.5 of the 6928x4168 history) and ACC's own shadow input
+    // (0.0739, -0.0988, ...) in the 2026-11-15 11:14 census. The focus view reads the eye's texture where its
+    // own screen positions fall in the eye: the rule after the clip remap backwards. Rules into the eye
+    // pair's own targets hold values the map knows (W/2BW, H/2BH) and are mapped below instead.
+    if ((eye == 0 || eye == 1) && f > 0 && f < 8 && i + 3 < out.size()) {
+        const float sy = out[i + 1], ox = out[i + 2], oy = out[i + 3];
+        double known;
+        // The cut, a call that binds last frame's DLSS output (full size, each eye at its origin of a target the
+        // pair's size): a screen-to-UV rule of the full eye over that size (W/2BW, H/2BH, offset = scale) is that
+        // texture's and stays as ACC wrote it (the reflections fetched from 60% of their place, 2026-11-25
+        // analysis). Values alone can't tell it from the left eye's rule into the pair's own targets (the same
+        // numbers), nor HZB rules (their own form, mapped): the bound texture decides.
+        if (cutPhase && cutReadsLastOutput && sy < 0 && std::fabs(ox - f) <= 1e-6f * f &&
+            std::fabs(oy + sy) <= 1e-6f * -sy && eyeBuffer[0] > 0 &&
+            std::fabs(f - eyes[0].eyeSize[0] / (2.0 * eyeBuffer[0])) <= 1e-5 * f &&
+            std::fabs(-sy - eyes[0].eyeSize[1] / (2.0 * eyeBuffer[1])) <= 1e-5 * -sy) {
+            ++counts.cutRulesKept;
+            return 4;
+        }
+        if (sy < 0 && sy > -8 && std::fabs(ox - f) <= 1e-6f * f && std::fabs(oy + sy) <= 1e-6f * -sy &&
+            !((may & F::kEntries) && map_value(valueMap.entries, f, known, 2e-6)) &&
+            !map_value(valueMap.entries, sy, known, 2e-6)) {
+            screen_rule(src.data(), i, eye, out.data());
+            screens.push_back(static_cast<uint32_t>(i));
+            changed += 4;
+            ++counts.screenRules;
+            screen = true;
+            return 4;
+        }
+    }
+    if (f > 1 && i + 1 < out.size() && (may & F::kPairs)) {
+        bool paired = false;
+        for (const ValueMap::Pair& p : valueMap.pairs)
+            if (std::fabs(f - p.eye[0]) <= 2e-6 * p.eye[0] && std::fabs(out[i + 1] - p.eye[1]) <= 2e-6 * p.eye[1]) {
+                f = static_cast<float>(p.focus[0]);
+                out[i + 1] = static_cast<float>(p.focus[1]);
+                changed += 2;
+                paired = true;
+                break;
+            }
+        if (paired)
+            return 2;
+    }
+    // Outside the cut: an eye float2 with one value too round to map alone (H/BH 0.5 in ACC's room at 200%), both.
+    if (!cutPhase && (i & 1) == 0 && i + 1 < src.size() && (number & F::kEyePairs) &&
+        map_round_pair(src[i], src[i + 1], out[i], out[i + 1])) {
+        changed += 2;
+        ++counts.roundPairsMapped;
+        return 2;
+    }
+    // The cut: a width/height pair that is the targets' alone (pair_class) is left as ACC wrote it, both values.
+    if (cutPhase && (i & 1) == 0 && i + 1 < src.size() && (number & F::kCutPairs)) {  // (else pair_class is 0)
+        const int cls = pair_class(src[i], src[i + 1]);
+        if (cls == 1) {
+            counts.cutBufferKept += 2;
+            return 2;
+        }
+        double mx, my;
+        if (cls == 2 && eye_pair_map(src[i], src[i + 1], mx, my)) {
+            set_like(src[i], mx, out[i]);
+            set_like(src[i + 1], my, out[i + 1]);
+            changed += 2;
+            ++counts.cutPairsMapped;
+            return 2;
+        }
+    }
+    // acc_cut_uv_rewrite: an eye's rectangle with its edges (cut_edge_rect; not prefiltered: tested at every even float)
+    if (cutPhase && valueMap.cutUv && (i & 1) == 0 && cut_edge_rect(src.data(), i, src.size(), eye, out.data())) {
+        changed += 4;
+        ++counts.cutUvRects;
+        return 4;
+    }
+    // The cut, the right eye: a UV transform of the eye in its target, (scale x, y) one of the targets' pairs then
+    // (offset x, 0) with offset x the right eye's start X1/BW (0.5: never mapped alone). UE's HZB build of the right
+    // eye read depth from the old right eye's place (x 2076 to the clamp), so the right eye's AO and reflections
+    // went dark (2026-11-25 analysis: the right-eye shades).
+    if (cutPhase && eye == 1 && (i & 3) == 2 && i + 1 < src.size() && src[i + 1] == 0 && eyeBuffer[0] > 0 &&
+        std::fabs(src[i] - eyes[1].eyeRectMin[0] / eyeBuffer[0]) <= 1e-6 &&
+        (pair_class(src[i - 2], src[i - 1]) == 1 ||
+         (std::fabs(src[i - 2] - eyes[1].eyeSize[0] / eyeBuffer[0]) <= 1e-6 &&
+          std::fabs(src[i - 1] - eyes[1].eyeSize[1] / eyeBuffer[1]) <= 1e-6))) {  // (or the eye's W/BW, H/BH)
+        out[i] = static_cast<float>((focusW + gap_now()) / static_cast<double>(eyeBuffer[0]));
+        ++changed;
+        ++counts.cutPairsMapped;
+        return 2;
+    }
+    // The cut: a value that is both one of the targets' own and the eye's is the targets' when its float2 partner
+    // is (2/BW beside 2/BH: the AO pass's inverse half-target size, read 1.66x too far when mapped, 2026-11-25).
+    if (cutPhase && f != 0 && std::isfinite(f) && (may & F::kBuffers) && (may & F::kEntries) && is_buffer_value(f) &&
+        map_value(valueMap.entries, f, m, 2e-6)) {
+        const size_t q = (i & 1) ? i - 1 : i + 1;
+        if (q < src.size()) {
+            double mq;
+            const float g = src[q];
+            const bool gb = g != 0 && is_buffer_value(g), ge = g != 0 && map_value(valueMap.entries, g, mq, 2e-6);
+            if (gb && !ge) {
+                ++counts.cutBufferKept;
+                return 1;  // left as ACC wrote it
+            }
+        }
+    }
+    if (f != 0 && std::isfinite(f) && (may & F::kEntries) && map_value(valueMap.entries, f, m, 2e-6)) {
+        f = static_cast<float>(m);
+        ++changed;
+    } else if (u >= 16 && u <= 65536 && map_value(valueMap.pixels, static_cast<double>(u), m, 1e-9)) {
+        const uint32_t n = static_cast<uint32_t>(std::lround(m));  // a pixel count stored as an integer
+        std::memcpy(&f, &n, 4);
+        ++changed;
+    }
+    return 1;
+}
+// A step as the layout entry keeps it (one byte at the float it started at, 0 at the floats it took after it): bits 0-2
+// the floats taken, bit 3 a screen-to-UV rule, bits 4-6 the floats it changed
+inline uint8_t scan_step_byte(size_t len, bool screen, int changed) {
+    return static_cast<uint8_t>(len | (screen ? 8u : 0u) | (static_cast<unsigned>(changed) << 4));
+}
+int scan_floats(const std::vector<float>& src, std::vector<float>& out, int eye, int toClipAt, int fromSvAt, int rectAt,
+                std::vector<uint32_t>& screens, ScanCounts& counts, bool prefilter, uint8_t* steps = nullptr) {
+    if (prefilter && !valueMap.filter.built)
+        build_scan_filter(valueMap);
+    ScanStep s{src, out, eye, toClipAt, fromSvAt, rectAt, prefilter ? &valueMap.filter : nullptr, screens, counts};
+    int changed = 0;
+    for (size_t i = 0; i < out.size();) {
+        int c;
+        bool screen;
+        const size_t len = s.step(i, c, screen);
+        changed += c;
+        if (steps) {
+            steps[i] = scan_step_byte(len, screen, c);
+            for (size_t k = 1; k < len; ++k)
+                steps[i + k] = 0;
+        }
+        i += len;
+    }
+    counts.floats += out.size();
+    counts.tested += s.tested;
+    return changed;
+}
+
+// [experiment] acc_rt_layout_ops: `src` scanned again from layout entry `L` (made by scan_floats for the same size, eye,
+// value map, cut state and box): the steps whose window (src[i - 2 .. i + 3]) holds a float changed since are run again,
+// from the last step before the first such window until the scan is back on a step of the last scan with a window that
+// holds none; every screen-to-UV rule made again (they follow the gaze). `out` gets the scan's output, `screens` its
+// rules, `L` the new scan; returns the floats changed, as scan_floats would. -1 (L untouched): more than a quarter of the
+// floats changed (another layout in the same buffer: the full scan is cheaper). `rerun`: the floats the steps run again
+// took.
+int scan_layout(LayoutScan& L, const std::vector<float>& src, std::vector<float>& out, int eye, int toClipAt, int fromSvAt,
+                int rectAt, std::vector<uint32_t>& screens, ScanCounts& counts, bool prefilter, size_t& rerun) {
+    const size_t n = src.size();
+    rerun = 0;
+    if (L.src.size() != n || L.out.size() != n || L.steps.size() != n)
+        return -1;
+    L.dirty.clear();
+    {
+        const uint32_t* a = reinterpret_cast<const uint32_t*>(src.data());
+        const uint32_t* b = reinterpret_cast<const uint32_t*>(L.src.data());
+        const size_t most = n / 4;
+        for (size_t i = 0; i < n; ++i)
+            if (a[i] != b[i]) {
+                if (L.dirty.size() >= most)
+                    return -1;
+                L.dirty.push_back(static_cast<uint32_t>(i));
+            }
+    }
+    if (!L.dirty.empty()) {
+        if (prefilter && !valueMap.filter.built)
+            build_scan_filter(valueMap);
+        std::vector<uint32_t> ignored;  // (the screens are read from the steps below)
+        ScanStep s{src, L.out, eye, toClipAt, fromSvAt, rectAt, prefilter ? &valueMap.filter : nullptr, ignored, counts};
+        uint8_t* const st = L.steps.data();
+        const std::vector<uint32_t>& d = L.dirty;
+        size_t p = 0, k = 0;  // p: a step of both scans
+        for (;;) {
+            while (k < d.size() && d[k] + 2 < p)  // (changed floats no window from p on holds)
+                ++k;
+            if (k == d.size())
+                break;
+            if (d[k] > p + 3) {  // the next window with a changed float: the step that holds float d[k] - 3, or later
+                size_t t = d[k] - 3;
+                while (st[t] == 0)
+                    --t;
+                p = t;
+            }
+            // Run again until on a step of the last scan whose window holds no changed float
+            bool more = true;
+            while (more) {
+                const size_t end = std::min(p + 4, n);
+                float kept[4];
+                for (size_t q = p; q < end; ++q) {  // the step reads src's at out[p .. p + 3]
+                    kept[q - p] = L.out[q];
+                    L.out[q] = src[q];
+                }
+                int c;
+                bool screen;
+                const size_t len = s.step(p, c, screen);
+                for (size_t q = p + len; q < end; ++q)  // the floats after it: the last scan's until a step takes them
+                    L.out[q] = kept[q - p];
+                st[p] = scan_step_byte(len, screen, c);
+                for (size_t q = 1; q < len; ++q)
+                    st[p + q] = 0;
+                rerun += len;
+                p += len;
+                if (p >= n)
+                    break;
+                while (k < d.size() && d[k] + 2 < p)
+                    ++k;
+                more = (k < d.size() && d[k] <= p + 3) || st[p] == 0;
+            }
+            if (p >= n)
+                break;
+        }
+        counts.tested += s.tested;
+        std::memcpy(L.src.data(), src.data(), n * 4);
+        if (rerun) {
+            L.screens.clear();
+            int changed = 0;
+            for (size_t i = 0; i < n; ++i)
+                if (st[i]) {
+                    changed += st[i] >> 4;
+                    if (st[i] & 8)
+                        L.screens.push_back(static_cast<uint32_t>(i));
+                }
+            L.changed = changed;
+        }
+    }
+    for (const uint32_t i : L.screens)  // (through this frame's remap, as the full scan makes them)
+        screen_rule(src.data(), i, eye, L.out.data());
+    out.assign(L.out.begin(), L.out.end());
+    screens = L.screens;
+    return L.changed;
+}
+// The layout entry from a full scan (`steps` filled by it)
+void layout_keep(LayoutScan& L, const std::vector<float>& src, const std::vector<float>& out,
+                 const std::vector<uint32_t>& screens, int changed, int eye, int toClipAt, int fromSvAt, int rectAt) {
+    L.src.assign(src.begin(), src.end());
+    L.out.assign(out.begin(), out.end());
+    L.screens = screens;
+    L.changed = changed;
+    L.stamp = valueMap.stamp;
+    L.eye = eye;
+    L.toClipAt = toClipAt;
+    L.fromSvAt = fromSvAt;
+    L.rectAt = rectAt;
+    L.cutPhase = cutPhase;
+    L.cutLast = cutPhase && cutReadsLastOutput;
+    L.valid = true;
+}
+// The entry fits this scan: the same size, eye, value map, cut state and box
+bool layout_fits(const LayoutScan& L, size_t n, int eye, int toClipAt, int fromSvAt, int rectAt) {
+    return L.valid && L.src.size() == n && L.eye == eye && L.stamp == valueMap.stamp && L.toClipAt == toClipAt &&
+           L.fromSvAt == fromSvAt && L.rectAt == rectAt && L.cutPhase == cutPhase &&
+           L.cutLast == (cutPhase && cutReadsLastOutput);
+}
+
+struct RtCbCall {  // a focus_cb call's whole time (rtw.cbTicks)
+    const uint64_t t0 = rt::ticks();
+    ~RtCbCall() {
+        rtw.cbTicks += rt::ticks() - t0;
+        ++rtw.cbCalls;
+    }
+};
 
 // Phase 7 (P2): on the constant dumps' frame, each game buffer as a rewrite left it (the cut's for ACC's own eye passes,
 // the focus views' for their redraws): focus_trace prints the floats that differ beside ACC's own.
@@ -4757,6 +5295,7 @@ void note_rewrite(ID3D11Buffer* b, int eye) {
     n.generation = sh != shadows.end() ? sh->second.generation : ~0ull;
 }
 ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout = false, bool eyeParameters = false) {
+    const RtCbCall call;
     rewritten = false;
     if (!b)
         return nullptr;
@@ -4787,6 +5326,7 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
         if (eye == 0 || eye == 1)
             if (const auto g = cbGrids[eye].find(b); g != cbGrids[eye].end() && g->second.found)
                 drawGrid = g->second;
+        ++rtw.sameFrame;
         return t.rewritten ? t.buffer.Get() : b;
     }
     t.generation = s->second.generation;
@@ -4795,6 +5335,72 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
     t.toClipAt = toClipAt;
     t.fromSvAt = fromSvAt;
     t.rectAt = rectAt;
+    // [experiment] acc_rt_cb_memo: these contents (the shadow's generation: unique over the session), for this eye, box,
+    // value map (its stamp) and cut state, made from the ops cache's entry that is still there (its key and number:
+    // the very entry the replay below would use): the replay would make that same copy again, so it is bound as it is.
+    // Only copies that are a function of the contents and that entry alone are kept: none with box matrices (they follow the box), none with a screen-to-UV rule outside the cut
+    // (it follows the gaze's remap; in the cut it is the identity's). The grid it came with goes where the replay puts it.
+    const int memoAt = eye == 0 ? 0 : eye == 1 ? 1 : 2;
+    TwinCb::Memo& memo = t.memo[memoAt];
+    const bool cutLast = cutPhase && cutReadsLastOutput;
+    const uint64_t m0 = rt::ticks();
+    const auto memoEntry =
+        rt_memo() && memo.valid && memo.generation == s->second.generation && memo.stamp == valueMap.stamp &&
+                memo.toClipAt == toClipAt && memo.fromSvAt == fromSvAt && memo.rectAt == rectAt &&
+                memo.cutPhase == cutPhase && memo.cutLast == cutLast
+            ? rewriteCache.find(memo.key)
+            : rewriteCache.end();
+    // (its entry gone, or made again since: the replay or the scan below, as without the memo)
+    if (memoEntry != rewriteCache.end() && memoEntry->second.id == memo.opsId) {
+        memoEntry->second.lastFrame = now;  // (used: kept by the age bound, as a replay keeps it)
+        if (memo.grid.found)
+            drawGrid = memo.grid;
+        if (eye == 0 || eye == 1)
+            cbGrids[eye][b] = memo.grid;
+        t.rewritten = memo.rewritten;
+        if (memo.rewritten)
+            t.buffer = memo.out;
+        rewritten = memo.rewritten;
+        ++rtw.memoHits;
+        rtw.memoTicks += rt::ticks() - m0;
+        return memo.rewritten ? memo.out.Get() : b;
+    }
+    const unsigned memoBytes = static_cast<unsigned>(s->second.floats.size() * 4);
+    rt::PlainStreak& plain = t.plain[memoAt];
+    const bool skipWould = plain.would_skip(memoBytes, now);
+    const uint64_t scanT0 = rt::ticks();
+    // The copy made below kept for the memo (after the pool gave it)
+    // (`wanted`: the scan or replay rewrote something; the copy is then the pool's, unless it couldn't be made: kept for
+    // nothing, the next call tries again as before)
+    const auto keep = [&](ID3D11Buffer* out, bool memoable, bool wanted, const LightGrid& grid, uint64_t key,
+                          uint64_t opsId) {
+        plain.scanned(memoBytes, now, wanted, skipWould);
+        ++rtw.plainScans;
+        if (skipWould) {
+            ++rtw.skipScans;
+            rtw.skipTicks += rt::ticks() - scanT0;
+            rtw.skipWrong += wanted ? 1 : 0;
+        }
+        memo.valid = memoable && (!wanted || (t.rewritten && out != b));
+        if (!memo.valid) {
+            memo.out.Reset();
+            return out;
+        }
+        memo.out = t.rewritten ? t.buffer : nullptr;
+        memo.generation = s->second.generation;
+        memo.stamp = valueMap.stamp;
+        memo.key = key;
+        memo.opsId = opsId;
+        memo.toClipAt = toClipAt;
+        memo.fromSvAt = fromSvAt;
+        memo.rectAt = rectAt;
+        memo.cutPhase = cutPhase;
+        memo.cutLast = cutLast;
+        memo.rewritten = t.rewritten;
+        memo.grid = grid;
+        return out;
+    };
+    rt::Laps laps;
     const double rewriteT0 = qpc_ms();
     const std::vector<float>& src = s->second.floats;
     const uint64_t key = hash_words(src.data(), src.size() * 4,
@@ -4808,10 +5414,13 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
                (toClipAt >= 0 && i >= static_cast<size_t>(toClipAt) && i < static_cast<size_t>(toClipAt) + 16) ||
                (fromSvAt >= 0 && i >= static_cast<size_t>(fromSvAt) && i < static_cast<size_t>(fromSvAt) + 16);
     };
+    laps.lap(rtw.hashTicks);
+    rtw.hashBytes += src.size() * 4;
     cbScratch.assign(src.begin(), src.end());
     if (const auto hit = rewriteCache.find(key); hit != rewriteCache.end()) {
         ++windowRewriteHits;
         ++totals.rewriteHits;
+        hit->second.lastFrame = now;
         if (hit->second.grid.found)
             drawGrid = hit->second.grid;
         if (eye == 0 || eye == 1)
@@ -4829,143 +5438,66 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
         }
         windowRewriteMs += qpc_ms() - rewriteT0;
         t.rewritten = inBox || !hit->second.sets.empty() || !hit->second.screens.empty();
+        laps.lap(rtw.hitTicks);
+        const bool memoable = !inBox && (cutPhase || hit->second.screens.empty());
+        const bool wanted = t.rewritten;
         note_rewrite(b, eye);
         if (!t.rewritten)
-            return b;
-        return pooled_cb(t, rewritten, b);
+            return keep(b, memoable, wanted, hit->second.grid, key, hit->second.id);
+        ID3D11Buffer* out = pooled_cb(t, rewritten, b);
+        return keep(out, memoable, wanted, hit->second.grid, key, hit->second.id);
     }
-    ++windowRewriteMisses;
-    ++totals.rewriteMisses;
+    // [experiment] acc_rt_layout_ops: the last scan of this buffer for this eye, size, value map, cut state and box, run
+    // again only near the floats changed since (scan_layout: the full scan's output); its copy isn't memoed (no ops
+    // cache entry stands for it)
+    LayoutScan& layout = t.layout[memoAt];
+    const bool layoutOn = rt_layout() && src.size() <= 16384;
     RewriteOps ops;
-    int changed = 0;
-    for (size_t i = 0; i < cbScratch.size(); ++i) {
-        if (in_box(i))  // the draw's own box matrices: taken to the focus view whole, below
-            continue;
-        float& f = cbScratch[i];
-        double m;
-        uint32_t u;
-        std::memcpy(&u, &f, 4);
-        // A screen position to UV rule (scale x, -scale y, offset x, offset y with offset = scale: the whole view
-        // onto a rectangle from 0, 0) into a texture that is not one of the eye pair's, so has no twin: SSR's
-        // previous-frame colour (0.3746, -0.5, 0.3746, 0.5 of the 6928x4168 history) and ACC's own shadow input
-        // (0.0739, -0.0988, ...) in the 2026-11-15 11:14 census. The focus view reads the eye's texture where its
-        // own screen positions fall in the eye: the rule after the clip remap backwards. Rules into the eye
-        // pair's own targets hold values the map knows (W/2BW, H/2BH) and are mapped below instead.
-        if ((eye == 0 || eye == 1) && f > 0 && f < 8 && i + 3 < cbScratch.size()) {
-            const float sy = cbScratch[i + 1], ox = cbScratch[i + 2], oy = cbScratch[i + 3];
-            double known;
-            // The cut, a call that binds last frame's DLSS output (full size, each eye at its origin of a target the
-            // pair's size): a screen-to-UV rule of the full eye over that size (W/2BW, H/2BH, offset = scale) is that
-            // texture's and stays as ACC wrote it (the reflections fetched from 60% of their place, 2026-11-25
-            // analysis). Values alone can't tell it from the left eye's rule into the pair's own targets (the same
-            // numbers), nor HZB rules (their own form, mapped): the bound texture decides.
-            if (cutPhase && cutReadsLastOutput && sy < 0 && std::fabs(ox - f) <= 1e-6f * f &&
-                std::fabs(oy + sy) <= 1e-6f * -sy && eyeBuffer[0] > 0 &&
-                std::fabs(f - eyes[0].eyeSize[0] / (2.0 * eyeBuffer[0])) <= 1e-5 * f &&
-                std::fabs(-sy - eyes[0].eyeSize[1] / (2.0 * eyeBuffer[1])) <= 1e-5 * -sy) {
-                ++totals.cutRulesKept;
-                i += 3;
-                continue;
-            }
-            if (sy < 0 && sy > -8 && std::fabs(ox - f) <= 1e-6f * f && std::fabs(oy + sy) <= 1e-6f * -sy &&
-                !map_value(valueMap.entries, f, known, 2e-6) && !map_value(valueMap.entries, sy, known, 2e-6)) {
-                screen_rule(src.data(), i, eye, cbScratch.data());
-                ops.screens.push_back(static_cast<uint32_t>(i));
-                changed += 4;
-                ++totals.screenRules;
-                i += 3;
-                continue;
-            }
-        }
-        if (f > 1 && i + 1 < cbScratch.size()) {
-            bool paired = false;
-            for (const ValueMap::Pair& p : valueMap.pairs)
-                if (std::fabs(f - p.eye[0]) <= 2e-6 * p.eye[0] && std::fabs(cbScratch[i + 1] - p.eye[1]) <= 2e-6 * p.eye[1]) {
-                    f = static_cast<float>(p.focus[0]);
-                    cbScratch[i + 1] = static_cast<float>(p.focus[1]);
-                    changed += 2;
-                    paired = true;
-                    break;
-                }
-            if (paired) {
-                ++i;
-                continue;
-            }
-        }
-        // Outside the cut: an eye float2 with one value too round to map alone (H/BH 0.5 in ACC's room at 200%), both.
-        if (!cutPhase && (i & 1) == 0 && i + 1 < src.size() && map_round_pair(src[i], src[i + 1], cbScratch[i], cbScratch[i + 1])) {
-            changed += 2;
-            ++totals.roundPairsMapped;
-            ++i;
-            continue;
-        }
-        // The cut: a width/height pair that is the targets' alone (pair_class) is left as ACC wrote it, both values.
-        if (cutPhase && (i & 1) == 0 && i + 1 < src.size()) {
-            const int cls = pair_class(src[i], src[i + 1]);
-            if (cls == 1) {
-                totals.cutBufferKept += 2;
-                ++i;
-                continue;
-            }
-            double mx, my;
-            if (cls == 2 && eye_pair_map(src[i], src[i + 1], mx, my)) {
-                set_like(src[i], mx, cbScratch[i]);
-                set_like(src[i + 1], my, cbScratch[i + 1]);
-                changed += 2;
-                ++totals.cutPairsMapped;
-                ++i;
-                continue;
-            }
-        }
-        // acc_cut_uv_rewrite: an eye's rectangle with its edges (cut_edge_rect)
-        if (cutPhase && valueMap.cutUv && (i & 1) == 0 && cut_edge_rect(src.data(), i, src.size(), eye, cbScratch.data())) {
-            changed += 4;
-            ++totals.cutUvRects;
-            i += 3;
-            continue;
-        }
-        // The cut, the right eye: a UV transform of the eye in its target, (scale x, y) one of the targets' pairs then
-        // (offset x, 0) with offset x the right eye's start X1/BW (0.5: never mapped alone). UE's HZB build of the right
-        // eye read depth from the old right eye's place (x 2076 to the clamp), so the right eye's AO and reflections
-        // went dark (2026-11-25 analysis: the right-eye shades).
-        if (cutPhase && eye == 1 && (i & 3) == 2 && i + 1 < src.size() && src[i + 1] == 0 && eyeBuffer[0] > 0 &&
-            std::fabs(src[i] - eyes[1].eyeRectMin[0] / eyeBuffer[0]) <= 1e-6 &&
-            (pair_class(src[i - 2], src[i - 1]) == 1 ||
-             (std::fabs(src[i - 2] - eyes[1].eyeSize[0] / eyeBuffer[0]) <= 1e-6 &&
-              std::fabs(src[i - 1] - eyes[1].eyeSize[1] / eyeBuffer[1]) <= 1e-6))) {  // (or the eye's W/BW, H/BH)
-            cbScratch[i] = static_cast<float>((focusW + gap_now()) / static_cast<double>(eyeBuffer[0]));
-            ++changed;
-            ++totals.cutPairsMapped;
-            ++i;
-            continue;
-        }
-        // The cut: a value that is both one of the targets' own and the eye's is the targets' when its float2 partner
-        // is (2/BW beside 2/BH: the AO pass's inverse half-target size, read 1.66x too far when mapped, 2026-11-25).
-        if (cutPhase && f != 0 && std::isfinite(f) && is_buffer_value(f) && map_value(valueMap.entries, f, m, 2e-6)) {
-            const size_t q = (i & 1) ? i - 1 : i + 1;
-            if (q < src.size()) {
-                double mq;
-                const float g = src[q];
-                const bool gb = g != 0 && is_buffer_value(g), ge = g != 0 && map_value(valueMap.entries, g, mq, 2e-6);
-                if (gb && !ge) {
-                    ++totals.cutBufferKept;
-                    continue;  // left as ACC wrote it
-                }
-            }
-        }
-        if (f != 0 && std::isfinite(f) && map_value(valueMap.entries, f, m, 2e-6)) {
-            f = static_cast<float>(m);
-            ++changed;
-        } else if (u >= 16 && u <= 65536 && map_value(valueMap.pixels, static_cast<double>(u), m, 1e-9)) {
-            const uint32_t n = static_cast<uint32_t>(std::lround(m));  // a pixel count stored as an integer
-            std::memcpy(&f, &n, 4);
-            ++changed;
+    ScanCounts sc;
+    int changed = -1;
+    bool fromLayout = false;
+    if (layoutOn && layout_fits(layout, src.size(), eye, toClipAt, fromSvAt, rectAt)) {
+        const uint64_t l0 = rt::ticks();
+        size_t rerun = 0;
+        changed = scan_layout(layout, src, cbScratch, eye, toClipAt, fromSvAt, rectAt, ops.screens, sc, rt_prefilter(),
+                              rerun);
+        if (changed >= 0) {
+            fromLayout = true;
+            ++rtw.layoutHits;
+            rtw.layoutTicks += rt::ticks() - l0;
+            rtw.layoutRerun += rerun;
+            rtw.layoutFloats += src.size();
+        } else {
+            ++rtw.layoutFails;
+            cbScratch.assign(src.begin(), src.end());  // (untouched; as the full scan starts)
+            rtw.layoutTicks += rt::ticks() - l0;
         }
     }
+    if (!fromLayout) {
+        ++windowRewriteMisses;
+        ++totals.rewriteMisses;
+        if (layoutOn)
+            layout.steps.resize(src.size());
+        changed = scan_floats(src, cbScratch, eye, toClipAt, fromSvAt, rectAt, ops.screens, sc, rt_prefilter(),
+                              layoutOn ? layout.steps.data() : nullptr);
+        if (layoutOn)
+            layout_keep(layout, src, cbScratch, ops.screens, changed, eye, toClipAt, fromSvAt, rectAt);
+        else
+            layout.valid = false;
+    }
+    totals.screenRules += sc.screenRules;
+    totals.cutRulesKept += sc.cutRulesKept;
+    totals.cutBufferKept += sc.cutBufferKept;
+    totals.cutPairsMapped += sc.cutPairsMapped;
+    totals.roundPairsMapped += sc.roundPairsMapped;
+    totals.cutUvRects += sc.cutUvRects;
+    rtw.scanFloats += sc.floats;
+    rtw.scanTested += sc.tested;
     // UE's light grid in it: the focus view's cells (after the value map, which leaves these integers alone).
     if (eye == 0 || eye == 1)
         cbGrids[eye][b] = LightGrid{};
-    if (patch_light_grid(src, cbScratch, eye, ops.grid)) {
+    const bool gridPatched = patch_light_grid(src, cbScratch, eye, ops.grid);
+    if (gridPatched) {
         drawGrid = ops.grid;
         if (eye == 0 || eye == 1)
             cbGrids[eye][b] = ops.grid;
@@ -4994,6 +5526,23 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
             cbScratch[i + 13] = 1.0f / static_cast<float>(focusH);
             ++changed;
         }
+    if (fromLayout) {  // (no ops cache entry: the next contents differ again)
+        if (inBox) {
+            apply_box_matrices(src.data(), cbScratch.data(), eye, toClipAt, fromSvAt);
+            if (rectAt >= 0)
+                set_rect_rule(src.data(), cbScratch.data(), rectAt);
+            changed += 16;
+        }
+        windowRewriteMs += qpc_ms() - rewriteT0;
+        t.rewritten = changed > 0;
+        laps.lap(rtw.layoutLapTicks);
+        const LightGrid grid = gridPatched ? ops.grid : LightGrid{};
+        note_rewrite(b, eye);
+        if (!t.rewritten)
+            return keep(b, false, false, grid, 0, 0);
+        ID3D11Buffer* out = pooled_cb(t, rewritten, b);
+        return keep(out, false, true, grid, 0, 0);
+    }
     // What it set, for the next buffer with this content (the screen rules' spans aside: they follow the box).
     {
         size_t span = 0;
@@ -5010,8 +5559,21 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
                 ops.sets.push_back({static_cast<uint32_t>(i), a});
         }
     }
-    if (rewriteCache.size() > 8192)
-        rewriteCache.clear();
+    if (rewriteCache.size() > ops_bound()) {
+        // acc_rt_cache_age: what wasn't used this frame or the last goes (all of it when that isn't enough); the ops of
+        // a content are the same whenever worked out again (the key holds every input), so only time changes
+        // (acc_rt_cache_size: 32768, else 8192)
+        if (rt_age())
+            rtw.opsEvicted += rt::evict_older(rewriteCache, now, 1, [](const RewriteOps& o) { return o.lastFrame; });
+        if (!rt_age() || rewriteCache.size() > ops_bound() * 3 / 4) {
+            rewriteCache.clear();
+            ++rtw.opsCleared;
+        }
+    }
+    const bool memoable = !inBox && (cutPhase || ops.screens.empty());
+    const LightGrid memoGrid = gridPatched ? ops.grid : LightGrid{};
+    ops.lastFrame = now;
+    const uint64_t opsId = ops.id = ++rewriteIds;
     rewriteCache.emplace(key, std::move(ops));
     if (inBox) {
         apply_box_matrices(src.data(), cbScratch.data(), eye, toClipAt, fromSvAt);
@@ -5021,10 +5583,14 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
     }
     windowRewriteMs += qpc_ms() - rewriteT0;
     t.rewritten = changed > 0;
+    rtw.missBytes += src.size() * 4;
+    laps.lap(rtw.missTicks);
+    const bool wanted = t.rewritten;
     note_rewrite(b, eye);
     if (!t.rewritten)
-        return b;
-    return pooled_cb(t, rewritten, b);
+        return keep(b, memoable, wanted, memoGrid, key, opsId);
+    ID3D11Buffer* out = pooled_cb(t, rewritten, b);
+    return keep(out, memoable, wanted, memoGrid, key, opsId);
 }
 
 // The eye whose rectangle (full or half size) `vp` is, or -1.
@@ -9689,9 +10255,15 @@ struct SlotCut {
     ComPtr<ID3D11Buffer> out;  // held: a pooled copy may leave its pool
     int key = -1;
     uint64_t frame = ~0ull;
+    uint64_t soft = 0;  // slotSoftSerial when made (acc_rt_slot_keep: kept past later view binds)
     bool stale = true;
 };
 SlotCut slotCut[2][kSlots];
+// [experiment] acc_rt_slot_keep: the times the game's pixel shader views changed without changing whether the draw reads
+// last frame's DLSS output (note_last_output_bound), each of which made every slot's copy again before. A slot made
+// before the latest is one the old way would have made again.
+uint64_t slotSoftSerial = 0;
+unsigned slotDifferLogged = 0;
 std::unordered_map<ID3D11ShaderResourceView*, ID3D11Resource*> srvResource;  // a view's texture (not held)
 uint64_t lastOutputSerial = 0;
 void* lastOutputs[2] = {};
@@ -9752,6 +10324,7 @@ void read_bindings_back(ID3D11DeviceContext* context) {
         if (v)
             v->Release();
     ++gb.psSrvSerial;
+    ++rtSrvChanges;
     for (auto& stage : slotCut)
         for (SlotCut& c : stage)
             c.stale = true;
@@ -9765,6 +10338,7 @@ void on_bind(ID3D11DeviceContext*, hooks::Entry entry, UINT start, UINT count, v
         gb = GameBindings{};
         gb.frame = fs.frame;  // all unbound: nothing to read back
         gb.psSrvSerial = lastOutputSerial + 1;
+        ++rtSrvChanges;
         for (auto& stage : slotCut)
             for (SlotCut& c : stage)
                 c.stale = true;
@@ -9774,6 +10348,7 @@ void on_bind(ID3D11DeviceContext*, hooks::Entry entry, UINT start, UINT count, v
         for (UINT k = 0; k < count && start + k < GameBindings::kSrvs; ++k)
             gb.psSrv[start + k] = items ? static_cast<ID3D11ShaderResourceView*>(items[k]) : nullptr;
         ++gb.psSrvSerial;
+        ++rtSrvChanges;
         return;
     }
     if (entry == E::kCSSetShaderResources)
@@ -9837,11 +10412,19 @@ void note_last_output_bound() {
         if (it->second && (it->second == two[0].output || it->second == two[1].output))
             reads = true;
     }
+    const bool readsChanged = reads != lastOutputReads;
     lastOutputReads = reads;
     cutReadsLastOutput = reads;
-    for (auto& stage : slotCut)  // the rules a copy keeps follow it
-        for (SlotCut& c : stage)
-            c.stale = true;
+    // The rules a copy keeps follow it. It is in every slot's key (cut_draw_bound), so a change makes each slot's copy
+    // again by the key alone; the other views bound are no input of any copy. [experiment] acc_rt_slot_keep: the slots
+    // kept when it didn't change (before: made again at every change of the views, most of the cut's per-eye draws).
+    if (!rt_slot_keep() || readsChanged) {
+        for (auto& stage : slotCut)
+            for (SlotCut& c : stage)
+                c.stale = true;
+    } else {
+        ++slotSoftSerial;
+    }
 }
 
 // ---- NVIDIA's multi-view rendering (R2 step 3; stage 1, 2026-11-26) -------------------------------------------------
@@ -11434,6 +12017,8 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
     const int key = ((cutW * 4096 + cutH) * 4 + (pair ? 2 : e)) * 16 + level * 2 + (cutReadsLastOutput ? 1 : 0);
     ID3D11Buffer* out[2][kSlots];
     bool entered = false;
+    rt::Laps laps;  // the draw's pieces (rtw.cut*: the 900-frame line "the cut's per-draw pieces")
+    ++rtw.cutBoundDraws;
     for (int st = 0; st < 2; ++st)
         for (int i = 0; i < kSlots; ++i) {
             ID3D11Buffer* b = gb.cb[st][i];
@@ -11441,13 +12026,22 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
             out[st][i] = b;
             if (!b)
                 continue;
-            if (c.game != b || c.stale || c.key != key || c.frame != fs.frame) {
+            const bool miss = c.game != b || c.stale || c.key != key || c.frame != fs.frame;
+            const bool kept = !miss && c.soft != slotSoftSerial;  // acc_rt_slot_keep: the old way makes it again
+            if (kept) {
+                ++rtw.slotKept;
+                if (!rtSlotCheck)
+                    c.soft = slotSoftSerial;  // (the old way would make it once, then keep it)
+            }
+            if (miss || (kept && rtSlotCheck)) {
                 if (!entered) {
                     enter_cut();
                     mapEye = -1;
                     build_value_map();
                     entered = true;
                 }
+                const uint64_t c0 = rt::ticks();
+                const uint64_t writes = twinViewWrites + pairParamsWrites;
                 ID3D11Buffer* o = nullptr;
                 if (pair) {
                     o = twin_view(b);
@@ -11457,10 +12051,30 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
                     bool r = false;
                     o = focus_cb(b, r, e);
                 }
+                if (!o)
+                    o = b;
+                ++rtw.slotCalls;
+                rtw.slotCallTicks += rt::ticks() - c0;
+                // acc_rt_slot_check: the slot kept would have bound the very buffer the old way gives, with no copy
+                // rewritten in place (a twin View or a translucency copy: the same buffer, new contents). Pool and memo
+                // copies are never rewritten: the same buffer is the same contents.
+                if (!miss) {
+                    ++rtw.slotChecked;
+                    const bool same = o == c.out.Get() && twinViewWrites + pairParamsWrites == writes;
+                    if (!same) {
+                        ++rtw.slotDiffer;
+                        if (slotDifferLogged++ < 8)
+                            simqvfr::logf("acc rt: slot check: %s slot %d (%s, eye %d): the old way gives %p%s, the slot kept %p",
+                                          st == 0 ? "VS" : "PS", i, pair ? "two-eye" : "one eye", e, static_cast<void*>(o),
+                                          twinViewWrites + pairParamsWrites != writes ? " rewritten in place" : "",
+                                          static_cast<void*>(c.out.Get()));
+                    }
+                }
                 c.game = b;
-                c.out = o ? o : b;
+                c.out = o;
                 c.key = key;
                 c.frame = fs.frame;
+                c.soft = slotSoftSerial;
                 c.stale = false;
                 ++cutSlotsWorked;
             }
@@ -11468,6 +12082,7 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
         }
     if (entered)
         leave_cut();
+    laps.lap(rtw.cutSlots);
     FastCut& f = fastCut;
     f = FastCut{};
     for (int st = 0; st < 2; ++st) {
@@ -11487,26 +12102,49 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
         else
             context1->PSSetConstantBuffers1(lo, hi - lo, &out[st][lo], &gb.first[st][lo], &gb.num[st][lo]);
     }
+    laps.lap(rtw.cutCbSet);
     // The fog's volumes the pixel shaders read: the cut's own (the fog follows the cut)
     if (cutFogOn && !fogVolumes.empty()) {
-        for (int i = 0; i < GameBindings::kSrvs; ++i) {
-            ID3D11ShaderResourceView* v = gb.psSrv[i];
-            if (!v)
-                continue;
-            auto it = srvIsFog.find(v);
-            if (it == srvIsFog.end()) {
-                if (srvIsFog.size() > 65536)
-                    srvIsFog.clear();
-                it = srvIsFog.emplace(v, fogVolumes.count(view_resource(v)) != 0).first;
+        // Which of the bound views are on a fog volume: srvIsFog's answer for each, a map lookup a view. Those answers
+        // never change while srvIsFog holds them (made once a view, kept until it is cleared whole), so with the same
+        // views bound (our count of the binds we see: rtSrvChanges) and srvIsFog not cleared, the slots are the last
+        // draw's ([experiment] acc_rt_cached_state).
+        static uint32_t fogMask = 0;
+        static uint64_t fogMaskChanges = ~0ull, fogMaskEpoch = ~0ull;
+        if (rt_state() && fogMaskChanges == rtSrvChanges && fogMaskEpoch == srvIsFogEpoch) {
+            ++rtw.cutFogCached;
+        } else {
+            fogMask = 0;
+            const uint64_t epochBefore = srvIsFogEpoch;
+            for (int i = 0; i < GameBindings::kSrvs; ++i) {
+                ID3D11ShaderResourceView* v = gb.psSrv[i];
+                if (!v)
+                    continue;
+                auto it = srvIsFog.find(v);
+                if (it == srvIsFog.end()) {
+                    if (srvIsFog.size() > 65536) {
+                        srvIsFog.clear();
+                        ++srvIsFogEpoch;
+                    }
+                    it = srvIsFog.emplace(v, fogVolumes.count(view_resource(v)) != 0).first;
+                }
+                if (it->second)
+                    fogMask |= 1u << i;
             }
-            if (!it->second)
+            fogMaskChanges = rtSrvChanges;
+            // (cleared during this test: its earlier answers are gone from srvIsFog, so the next draw tests again)
+            fogMaskEpoch = srvIsFogEpoch == epochBefore ? srvIsFogEpoch : ~0ull;
+        }
+        for (int i = 0; fogMask && i < GameBindings::kSrvs; ++i) {
+            if (!(fogMask & (1u << i)))
                 continue;
-            if (ID3D11ShaderResourceView* t = cut_fog_srv(v)) {
+            if (ID3D11ShaderResourceView* t = cut_fog_srv(gb.psSrv[i])) {
                 context1->PSSetShaderResources(static_cast<UINT>(i), 1, &t);
                 f.fogSrvSlots |= 1u << i;
             }
         }
     }
+    laps.lap(rtw.cutFog);
     D3D11_VIEWPORT cv[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
     for (UINT i = 0; i < gb.nVp; ++i)
         cv[i] = cut_viewport(vps[i], pair ? -1 : e, level);
@@ -11524,6 +12162,7 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
         context->GSGetShader(&gs, nullptr, nullptr);
         context->HSGetShader(&hs, nullptr, nullptr);
         context->DSGetShader(&ds, nullptr, nullptr);
+        laps.lap(rtw.cutMvrGets);
         const bool stages = gs || hs || ds;
         if (stages) {
             ++(ds || hs ? mvrTessellated : mvrGeometry);
@@ -11533,7 +12172,9 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
         ComPtr<ID3D11InputLayout> gameLayout;
         ID3D11InputLayout* layoutTwin = nullptr;
         if (twin && mvrInstancing) {
+            laps.lap(rtw.cutMvrLookups);
             context->IAGetInputLayout(&gameLayout);
+            laps.lap(rtw.cutMvrGets);
             if (!smvr_layout(gameLayout.Get(), &layoutTwin)) {  // per-instance data we can't double: the redraws'
                 ++smvrNoLayout;
                 twin = nullptr;
@@ -11544,6 +12185,7 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
             ++mvrBoxesNotReady;
             twin = nullptr;
         }
+        laps.lap(rtw.cutMvrLookups);
         if (twin && room_fits()) {
             mvr_remap_update();
             if (const auto v = mvrVariant.find(vs.Get()); v != mvrVariant.end() && v->second > 0 && mvrVariantCb[v->second])
@@ -11569,12 +12211,15 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
             }
             mvrRoomDirty = true;
             drawWasMvr = true;
+            laps.lap(rtw.cutMvrLookups);
             context->VSSetShader(twin, nullptr, 0);
             ID3D11Buffer* rcb = variantCb ? variantCb : mvrRemapCb.Get();
             context->VSSetConstantBuffers(13, 1, &rcb);
+            laps.lap(rtw.cutMvrSets);
             {  // the focus views' leaf edges: the discard twin, biased inside the room only
                 ComPtr<ID3D11PixelShader> gamePs;
                 context->PSGetShader(&gamePs, nullptr, nullptr);
+                laps.lap(rtw.cutMvrGets);
                 UINT leafSlot = 13;
                 const int leafCls = leaf_class(instances, 1, true);
                 if (ID3D11PixelShader* lt = leaf_twin(gamePs.Get(), &leafSlot); lt && leafMipPercent[leafCls] > 0) {
@@ -11592,8 +12237,10 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
                 }
                 // the focus pixels at the eye's screen position (on top of the leaf twin when that is bound)
                 if (posRemapOn && pos_cb_update()) {
+                    laps.lap(rtw.cutMvrLookups);
                     ComPtr<ID3D11PixelShader> bound;
                     context->PSGetShader(&bound, nullptr, nullptr);
+                    laps.lap(rtw.cutMvrGets);
                     const std::vector<uint8_t>* code = nullptr;
                     if (f.leaf)
                         if (const auto lt = leafTwins.find(gamePs.Get()); lt != leafTwins.end() && !lt->second.code.empty())
@@ -11610,6 +12257,7 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
                     }
                 }
             }
+            laps.lap(rtw.cutMvrLookups);  // (the leaf and position twins: their lookups, binds and buffer)
             if (mvrInstancing) {
                 f.smvr = true;
                 if (layoutTwin) {
@@ -11618,7 +12266,9 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
                     context->IASetInputLayout(layoutTwin);
                 }
             } else {
+                laps.lap(rtw.cutMvrSets);
                 simqvfr::nvapi::set_two_views(context, true);
+                laps.lap(rtw.cutNvOn);
             }
             D3D11_VIEWPORT two[3] = {cv[0], cv[0], cv[0]};
             two[1].TopLeftX = static_cast<float>(mvr_room_x());
@@ -11632,6 +12282,7 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
                  static_cast<LONG>(two[0].TopLeftX + two[0].Width), static_cast<LONG>(two[0].TopLeftY + two[0].Height)}};
             mvr_focus_scissors(mvr_room_x(), sc + 1);
             context->RSSetScissorRects(3, sc);
+            laps.lap(rtw.cutMvrSets);
             if (dumpNow) {
                 static unsigned listed = 0;
                 if (listed++ < 400) {
@@ -11671,6 +12322,7 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
         }
         if (!twin && !stages)
             ++mvrNoTwin;
+        laps.lap(rtw.cutMvrLookups);
     }
     context->RSSetViewports(gb.nVp, cv);
     if (gb.nSc) {
@@ -11678,6 +12330,7 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
                               static_cast<LONG>(cv[0].TopLeftX + cv[0].Width), static_cast<LONG>(cv[0].TopLeftY + cv[0].Height)};
         context->RSSetScissorRects(1, &r);
     }
+    laps.lap(rtw.cutRs);
     f.active = true;
     ++cutDraws;
     ++cutFastDraws;
@@ -11695,6 +12348,7 @@ void restore_cut_bound(ID3D11DeviceContext* context) {
     if (!f.active)
         return;
     f.active = false;
+    rt::Laps laps;
     for (int st = 0; st < 2; ++st) {
         const UINT lo = f.lo[st], hi = f.hi[st];
         if (lo >= hi)
@@ -11719,7 +12373,9 @@ void restore_cut_bound(ID3D11DeviceContext* context) {
             f.smvrLayoutSet = false;
             f.smvrLayout.Reset();
         } else {
+            laps.lap(rtw.cutRestore);
             simqvfr::nvapi::set_two_views(context, false);
+            laps.lap(rtw.cutNvOff);
         }
         context->VSSetShader(f.mvrVs.Get(), nullptr, 0);
         ID3D11Buffer* none = nullptr;
@@ -11747,6 +12403,7 @@ void restore_cut_bound(ID3D11DeviceContext* context) {
         f.mvrRsSet = false;
         f.mvrRs.Reset();
     }
+    laps.lap(rtw.cutRestore);
 }
 
 // SMVR: a two-eye draw cut for its focus views is drawn with twice its instances (each the game's own, its view the
@@ -13268,6 +13925,376 @@ bool api_focus_test_map_float2(const ApiFocusTestGeometry& g, float x, float y, 
     return mapped;
 }
 
+// The scan with and without the prefilter on random buffers made from this geometry's value map
+// (api_focus_test_scan_check; [experiment] acc_rt_scan_prefilter)
+bool api_focus_test_scan_check(const ApiFocusTestGeometry& g, unsigned seed, int buffers, ApiFocusScanCheck& out,
+                               int layouts) {
+    std::lock_guard guard(mutex);
+    const ValueMap savedMap = valueMap;
+    const EyeGeometry savedGeom[2] = {preGeometry[0], preGeometry[1]};
+    const float savedBuffer[2] = {eyeBuffer[0], eyeBuffer[1]};
+    const int savedW = focusW, savedH = focusH, savedMapEye = mapEye;
+    const bool savedCut = cutPhase, savedRoom = roomPhase, savedReads = cutReadsLastOutput;
+    const double savedScale = roomScale;
+    const UINT savedHzb[2] = {hzbSize[0], hzbSize[1]}, savedFog[2] = {fogGrid[0], fogGrid[1]};
+    const EyeFocus savedEyes[2] = {eyes[0], eyes[1]};
+    const bool savedUv = fixCutUv.load();
+    // The geometry as api_focus_test_map_float2 sets it, with an HZB, a fog grid, the projection's x scale and each
+    // eye's gaze remap (more of the map's values, and the screen rules' remap), so every set of the map is filled
+    preGeometry[0].post = preGeometry[1].post = !g.cut;
+    for (int e = 0; e < 2; ++e) {
+        eyes[e].eyeSize[0] = static_cast<float>(g.eyeW);
+        eyes[e].eyeSize[1] = static_cast<float>(g.eyeH);
+        eyes[e].proj[0] = 0.8371f;
+        eyes[e].now.a = e == 0 ? 2.37 : 2.41;
+        eyes[e].now.b = e == 0 ? 0.113 : -0.087;
+        eyes[e].now.c = e == 0 ? 2.02 : 1.98;
+        eyes[e].now.d = e == 0 ? -0.051 : 0.044;
+    }
+    eyes[1].eyeRectMin[0] = static_cast<float>(g.eyeX1);
+    // acc_cut_uv_rewrite on (its default), the eyes valid at their places: the cut's eye rectangles (cut_edge_rect) are
+    // found in the scan, which tests them outside the prefilter
+    fixCutUv = true;
+    for (int e = 0; e < 2; ++e) {
+        eyes[e].valid = true;
+        eyes[e].eyeRectMin[1] = 0;
+    }
+    eyes[0].eyeRectMin[0] = 0;
+    preGeometry[0].size[0] = preGeometry[1].size[0] = static_cast<float>(g.eyeW);
+    preGeometry[0].size[1] = preGeometry[1].size[1] = static_cast<float>(g.eyeH);
+    preGeometry[1].rectMin[0] = static_cast<float>(g.eyeX1);
+    eyeBuffer[0] = static_cast<float>(g.bufferW);
+    eyeBuffer[1] = static_cast<float>(g.bufferH);
+    focusW = g.focusW;
+    focusH = g.focusH;
+    mapEye = -1;
+    cutPhase = g.cut;
+    roomPhase = false;
+    roomScale = 1;
+    hzbSize[0] = static_cast<UINT>((g.bufferW / 2 + 15) / 16 * 16);
+    hzbSize[1] = static_cast<UINT>((g.bufferH / 2 + 15) / 16 * 16);
+    fogGrid[0] = static_cast<UINT>((g.eyeW + 15) / 16);
+    fogGrid[1] = static_cast<UINT>((g.eyeH + 15) / 16);
+    valueMap = ValueMap{};
+    build_value_map();
+    build_scan_filter(valueMap);  // (outside the timing)
+    const ValueMap& vm = valueMap;
+
+    // A buffer's floats: the map's values exact and at its tolerances' edges, its pairs side by side, screen-to-UV rules,
+    // round values, pixel counts as integers' bits, specials, and ordinary floats over many magnitudes
+    uint64_t rng = 0x9E3779B97F4A7C15ull ^ (static_cast<uint64_t>(seed) * 0xD1B54A32D192ED03ull);
+    const auto next = [&rng]() {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        return rng * 2685821657736338717ull;
+    };
+    const auto uni = [&]() { return static_cast<double>(next() >> 11) * (1.0 / 9007199254740992.0); };
+    const auto pick = [&](size_t n) { return static_cast<size_t>(next() % (n ? n : 1)); };
+    const auto sign = [&](double v) { return (next() & 7) == 0 ? -v : v; };
+    const auto bits_float = [](uint32_t u) {
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+    const double edges[] = {0.5e-6, 1e-6, 1.5e-6, 1.9e-6, 1.99e-6, 2e-6, 2.01e-6, 2.1e-6, 3e-6, 5e-6, 9.9e-6, 1e-5, 2e-5};
+    const auto beside = [&](double v) {
+        const double k = edges[pick(std::size(edges))] * ((next() & 1) ? 1 : -1);
+        float f = static_cast<float>(v * (1 + k));
+        const int steps = static_cast<int>(pick(5)) - 2;  // and a few floats beside
+        for (int s = 0; s < std::abs(steps); ++s)
+            f = std::nextafter(f, steps > 0 ? std::numeric_limits<float>::infinity() : 0.0f);
+        return f;
+    };
+    const auto ordinary = [&](bool plain) {
+        const int kind = static_cast<int>(pick(plain ? 6 : 4));
+        if (kind == 0)  // magnitudes from 1e-6 to 1e6
+            return static_cast<float>(sign(std::pow(10.0, uni() * 12 - 6)));
+        if (kind == 1) {  // round values (weights, flags)
+            const float round[] = {0, 1, 2, 0.5f, 0.25f, 0.125f, 3, 4, 8, 16, -1, 1e-4f, 1000, 0.1f};
+            return round[pick(std::size(round))];
+        }
+        if (kind == 2)  // colours, UVs
+            return static_cast<float>(uni());
+        if (kind == 3) {  // specials
+            const float sp[] = {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+                                -std::numeric_limits<float>::infinity(), -0.0f, std::numeric_limits<float>::denorm_min(),
+                                std::numeric_limits<float>::max(), std::numeric_limits<float>::min(), bits_float(15),
+                                bits_float(16), bits_float(65536), bits_float(65537)};
+            return sp[pick(std::size(sp))];
+        }
+        return static_cast<float>(sign(uni() * 2000 - 1000));  // positions
+    };
+    const auto fill = [&](std::vector<float>& f, bool plain) {
+        for (size_t i = 0; i < f.size(); ++i) {
+            const int r = static_cast<int>(pick(100));
+            const bool two = i + 1 < f.size();
+            if (plain ? r < 97 : r < 25) {
+                f[i] = ordinary(plain);
+            } else if (r < 45 && !vm.entries.empty()) {  // the map's values: exact, or beside
+                const double v = vm.entries[pick(vm.entries.size())].first;
+                f[i] = (next() & 1) ? static_cast<float>(sign(v)) : beside(sign(v));
+            } else if (r < 52 && !vm.pixels.empty()) {  // pixel counts: as floats or as integers' bits
+                const double v = vm.pixels[pick(vm.pixels.size())].first;
+                const uint32_t n = static_cast<uint32_t>(std::lround(v)) + static_cast<uint32_t>(pick(3)) - 1;
+                f[i] = (next() & 1) ? static_cast<float>(v) : bits_float(n);
+            } else if (r < 60 && two && !vm.pairs.empty()) {  // the round pairs (extent / 64)
+                const ValueMap::Pair& p = vm.pairs[pick(vm.pairs.size())];
+                f[i] = (next() & 3) ? static_cast<float>(p.eye[0]) : beside(p.eye[0]);
+                f[i + 1] = (next() & 3) ? static_cast<float>(p.eye[1]) : beside(p.eye[1]);
+                ++i;
+            } else if (r < 70 && two && !vm.eyePairMaps.empty()) {  // the eye's float2s
+                const auto& e = vm.eyePairMaps[pick(vm.eyePairMaps.size())];
+                f[i] = (next() & 3) ? static_cast<float>(e[0]) : beside(e[0]);
+                f[i + 1] = (next() & 3) ? static_cast<float>(e[1]) : beside(e[1]);
+                ++i;
+            } else if (r < 76 && two && (!vm.bufferPairs.empty() || !vm.eyePairs.empty())) {  // the cut's pairs
+                const auto& v = vm.bufferPairs.empty() || (!vm.eyePairs.empty() && (next() & 1)) ? vm.eyePairs : vm.bufferPairs;
+                const auto& e = v[pick(v.size())];
+                f[i] = static_cast<float>(e[0]);
+                f[i + 1] = (next() & 3) ? static_cast<float>(e[1]) : static_cast<float>(uni());
+                ++i;
+            } else if (r < 80 && !vm.buffers.empty()) {  // the targets' own values
+                f[i] = static_cast<float>(vm.buffers[pick(vm.buffers.size())]);
+            } else if (r < 88 && i + 3 < f.size()) {  // screen-to-UV rules: the eye's own (W/2BW, H/2BH) or another
+                const double sx = (next() & 1) ? g.eyeW / (2.0 * g.bufferW) : uni() * 8;
+                const double sy = (next() & 1) ? g.eyeH / (2.0 * g.bufferH) : uni() * 8;
+                f[i] = static_cast<float>(sx);
+                f[i + 1] = static_cast<float>(-sy);
+                f[i + 2] = (next() & 7) ? static_cast<float>(sx) : beside(sx);
+                f[i + 3] = static_cast<float>(sy);
+                i += 3;
+            } else if (r < 92 && i + 1 < f.size() && g.bufferW > 0) {  // the right eye's UV offset (the cut)
+                f[i] = static_cast<float>(static_cast<double>(g.eyeX1) / g.bufferW);
+                f[i + 1] = 0;
+                ++i;
+            } else if (r < 96 && g.cut && (i & 1) == 0 && i + 3 < f.size()) {  // an eye's rectangle (acc_cut_uv_rewrite)
+                const int e = static_cast<int>(pick(2)), k = static_cast<int>(pick(4));
+                const bool norm = (next() & 1) != 0;
+                const double x0 = e ? g.eyeX1 : 0, sx = norm ? g.bufferW / static_cast<double>(1 << k) : 1.0,
+                             sy = norm ? g.bufferH / static_cast<double>(1 << k) : 1.0;
+                const auto d = [&]() { return (next() & 1) ? (uni() * 6 - 3) : 0.5 * static_cast<double>(pick(3)); };
+                f[i] = static_cast<float>((halved(x0, k) + d()) / sx);
+                f[i + 1] = static_cast<float>(d() / sy);
+                f[i + 2] = static_cast<float>((halved(x0, k) + halved(g.eyeW, k) + d()) / sx);
+                f[i + 3] = static_cast<float>((halved(g.eyeH, k) + d()) / sy);
+                i += 3;
+            } else {
+                f[i] = ordinary(false);
+            }
+        }
+    };
+    struct One {
+        std::vector<float> out;
+        std::vector<uint32_t> screens;
+        ScanCounts counts;
+        int changed = 0;
+    };
+    const auto run = [&](const std::vector<float>& src, int eye, int toClipAt, int fromSvAt, int rectAt, bool prefilter,
+                         One& r, double& ms) {
+        r.out = src;
+        r.screens.clear();
+        r.counts = ScanCounts{};
+        const double t0 = qpc_ms();
+        r.changed = scan_floats(src, r.out, eye, toClipAt, fromSvAt, rectAt, r.screens, r.counts, prefilter);
+        ms += qpc_ms() - t0;
+    };
+    const auto same = [](const One& a, const One& b) {
+        return a.changed == b.changed && a.screens == b.screens && a.out.size() == b.out.size() &&
+               std::memcmp(a.out.data(), b.out.data(), a.out.size() * 4) == 0 &&
+               a.counts.screenRules == b.counts.screenRules && a.counts.cutRulesKept == b.counts.cutRulesKept &&
+               a.counts.cutBufferKept == b.counts.cutBufferKept && a.counts.cutPairsMapped == b.counts.cutPairsMapped &&
+               a.counts.roundPairsMapped == b.counts.roundPairsMapped && a.counts.cutUvRects == b.counts.cutUvRects;
+    };
+    out = ApiFocusScanCheck{};
+    std::vector<float> src;
+    One a, b;  // a: the old scan, b: the prefiltered one
+    for (int n = 0; n < buffers; ++n) {
+        src.assign(4 * (1 + pick(128)), 0.0f);
+        fill(src, false);
+        const int at = static_cast<int>(pick(src.size()));
+        const int box = static_cast<int>(pick(8));  // now and then a draw's box matrices in it
+        const int toClipAt = box == 1 && (at & ~3) + 16 <= static_cast<int>(src.size()) ? at & ~3 : -1;
+        const int fromSvAt = box == 2 && (at & ~3) + 16 <= static_cast<int>(src.size()) ? at & ~3 : -1;
+        const int rectAt = box == 3 && at + 6 <= static_cast<int>(src.size()) ? at : -1;
+        for (const int eye : {0, 1, -1})
+            for (const bool reads : {false, true}) {
+                if (reads && !g.cut)
+                    continue;
+                cutReadsLastOutput = reads;
+                double unused = 0;
+                run(src, eye, toClipAt, fromSvAt, rectAt, false, a, unused);
+                run(src, eye, toClipAt, fromSvAt, rectAt, true, b, unused);
+                ++out.buffers;
+                out.floats += src.size();
+                out.changed += static_cast<uint64_t>(a.changed);
+                out.tested += b.counts.tested;
+                out.cutUvRects += a.counts.cutUvRects;
+                if (!same(a, b)) {
+                    ++out.mismatches;
+                    if (out.first.empty()) {
+                        size_t k = 0;
+                        while (k < src.size() && std::memcmp(&a.out[k], &b.out[k], 4) == 0)
+                            ++k;
+                        char line[256];
+                        std::snprintf(line, sizeof(line), "buffer %d eye %d reads %d: %d vs %d changed; first float apart [%zu] "
+                                      "%.9g -> %.9g (old) / %.9g (prefilter)", n, eye, reads ? 1 : 0, a.changed, b.changed, k,
+                                      k < src.size() ? src[k] : 0.0f, k < src.size() ? a.out[k] : 0.0f,
+                                      k < src.size() ? b.out[k] : 0.0f);
+                        out.first = line;
+                    }
+                }
+            }
+    }
+    // Plain buffers (most of a frame's full scans: a car's buffer, ordinary floats with a few of the map's), checked the
+    // same way and timed: each mode first half of the time
+    cutReadsLastOutput = false;
+    for (int n = 0; n < buffers; ++n) {
+        src.assign(4 * (8 + pick(120)), 0.0f);
+        fill(src, true);
+        for (const int eye : {0, 1}) {
+            const bool onFirst = ((n + eye) & 1) != 0;
+            run(src, eye, -1, -1, -1, onFirst, onFirst ? b : a, onFirst ? out.plainMsOn : out.plainMsOff);
+            run(src, eye, -1, -1, -1, !onFirst, onFirst ? a : b, onFirst ? out.plainMsOff : out.plainMsOn);
+            out.plainFloats += src.size();
+            out.plainTested += b.counts.tested;
+            out.plainChanged += static_cast<uint64_t>(a.changed);
+            if (!same(a, b)) {
+                ++out.mismatches;
+                if (out.first.empty())
+                    out.first = "a plain buffer";
+            }
+        }
+    }
+    // [experiment] acc_rt_layout_ops: buffers scanned frame after frame from their layout entry against the full scan.
+    // Each a layout of the map's values at fixed floats (the camera's, the eye's: as fill makes them) and floats that
+    // change every frame (a car's transform: ordinary values, now and then one of the map's, so a step starts or ends
+    // there); the gaze remap moved each frame (the screen rules made again). Now and then the layout itself moves
+    // (its contents shifted by a few floats, or the buffer refilled whole: another layout in the same buffer), which
+    // the entry must give up on (more than a quarter changed) or follow (fewer).
+    for (int n = 0; n < layouts; ++n) {
+        src.assign(4 * (2 + pick(96)), 0.0f);
+        fill(src, false);
+        std::vector<uint8_t> moving(src.size(), 0);
+        const size_t share = 1 + pick(10);  // 1 in 2 to 1 in 11 of the float4s change (a matrix's rows)
+        for (size_t i = 0; i < src.size(); i += 4)
+            if (pick(share + 1) == 0)
+                for (size_t k = i; k < i + 4; ++k)
+                    moving[k] = 1;
+        const int at = static_cast<int>(pick(src.size()));
+        const int box = static_cast<int>(pick(8));
+        const int toClipAt = box == 1 && (at & ~3) + 16 <= static_cast<int>(src.size()) ? at & ~3 : -1;
+        const int rectAt = box == 3 && at + 6 <= static_cast<int>(src.size()) ? at : -1;
+        const int eye = static_cast<int>(pick(3)) - 1;  // -1, 0, 1
+        cutReadsLastOutput = g.cut && (next() & 1) != 0;
+        LayoutScan L;
+        bool have = false;
+        for (int fr = 0; fr < 24; ++fr) {
+            if (fr > 0) {
+                const unsigned r = static_cast<unsigned>(pick(40));
+                if (r == 0) {  // the buffer refilled whole
+                    fill(src, false);
+                } else if (r == 1) {  // its contents shifted by a few floats
+                    const size_t by = 1 + pick(3);
+                    std::vector<float> was = src;
+                    for (size_t i = 0; i < src.size(); ++i)
+                        src[i] = was[(i + by) % src.size()];
+                } else {
+                    for (size_t i = 0; i < src.size(); ++i)
+                        if (moving[i]) {
+                            const unsigned c = static_cast<unsigned>(pick(16));
+                            if (c < 11)
+                                src[i] = ordinary(false);
+                            else if (c < 14 && !vm.entries.empty())
+                                src[i] = static_cast<float>(vm.entries[pick(vm.entries.size())].first);
+                            else if (c == 14 && i + 1 < src.size() && !vm.pairs.empty()) {
+                                const ValueMap::Pair& p = vm.pairs[pick(vm.pairs.size())];
+                                src[i] = static_cast<float>(p.eye[0]);
+                                src[i + 1] = static_cast<float>(p.eye[1]);
+                            }  // (else: unchanged this frame)
+                        }
+                }
+                for (int e = 0; e < 2; ++e) {  // the gaze moves
+                    eyes[e].now.b += (uni() - 0.5) * 0.01;
+                    eyes[e].now.d += (uni() - 0.5) * 0.01;
+                }
+            }
+            // The full scan as the reference
+            run(src, eye, toClipAt, -1, rectAt, true, a, out.layoutMsFull);
+            ++out.layoutFrames;
+            const double l0 = qpc_ms();
+            // As focus_cb: from the entry when it fits, else (or when it gives up) the full scan into it
+            b.out = src;
+            b.screens.clear();
+            b.counts = ScanCounts{};
+            int changed = -1;
+            if (have && layout_fits(L, src.size(), eye, toClipAt, -1, rectAt)) {
+                size_t rerun = 0;
+                changed = scan_layout(L, src, b.out, eye, toClipAt, -1, rectAt, b.screens, b.counts, (fr & 1) != 0, rerun);
+                if (changed >= 0) {
+                    ++out.layoutHits;
+                    out.layoutRerun += rerun;
+                    out.layoutFloats += src.size();
+                } else {
+                    ++out.layoutFails;
+                }
+            }
+            if (changed < 0) {
+                L.steps.resize(src.size());
+                b.out = src;
+                changed = scan_floats(src, b.out, eye, toClipAt, -1, rectAt, b.screens, b.counts, true, L.steps.data());
+                layout_keep(L, src, b.out, b.screens, changed, eye, toClipAt, -1, rectAt);
+                have = true;
+            }
+            out.layoutMsLayout += qpc_ms() - l0;
+            b.changed = changed;
+            std::vector<uint32_t> sa = a.screens, sb = b.screens;
+            std::sort(sa.begin(), sa.end());
+            std::sort(sb.begin(), sb.end());
+            if (a.changed != b.changed || sa != sb || a.out.size() != b.out.size() ||
+                std::memcmp(a.out.data(), b.out.data(), a.out.size() * 4) != 0) {
+                ++out.layoutMismatches;
+                ++out.mismatches;
+                if (out.first.empty()) {
+                    size_t k = 0;
+                    while (k < src.size() && std::memcmp(&a.out[k], &b.out[k], 4) == 0)
+                        ++k;
+                    char line[256];
+                    std::snprintf(line, sizeof(line), "layout %d frame %d eye %d: %d vs %d changed, %zu vs %zu screens; "
+                                  "first float apart [%zu] %.9g -> %.9g (full) / %.9g (layout)", n, fr, eye, a.changed,
+                                  b.changed, sa.size(), sb.size(), k, k < src.size() ? src[k] : 0.0f,
+                                  k < src.size() ? a.out[k] : 0.0f, k < src.size() ? b.out[k] : 0.0f);
+                    out.first = line;
+                }
+            }
+        }
+    }
+    out.entries = vm.entries.size();
+    out.pairSets = vm.pairs.size() + vm.eyePairMaps.size() + vm.bufferPairs.size() + vm.eyePairs.size();
+    out.bufferValues = vm.buffers.size();
+
+    valueMap = savedMap;
+    eyes[0] = savedEyes[0];
+    eyes[1] = savedEyes[1];
+    preGeometry[0] = savedGeom[0];
+    preGeometry[1] = savedGeom[1];
+    eyeBuffer[0] = savedBuffer[0];
+    eyeBuffer[1] = savedBuffer[1];
+    focusW = savedW;
+    focusH = savedH;
+    mapEye = savedMapEye;
+    cutPhase = savedCut;
+    roomPhase = savedRoom;
+    roomScale = savedScale;
+    cutReadsLastOutput = savedReads;
+    hzbSize[0] = savedHzb[0];
+    hzbSize[1] = savedHzb[1];
+    fogGrid[0] = savedFog[0];
+    fogGrid[1] = savedFog[1];
+    fixCutUv = savedUv;
+    return out.mismatches == 0;
+}
+
 int api_focus_test_cut_floats(const ApiFocusTestGeometry& g, bool uv, int outW_, int outH_, int eye, const float* in, float* out,
                               int n) {
     std::lock_guard guard(mutex);
@@ -14269,6 +15296,23 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     c.fixation = GetPrivateProfileIntW(L"experiment", L"acc_fixation", 1, ini) != 0;
     c.gpuGame = GetPrivateProfileIntW(L"experiment", L"acc_api_gpu_game", 0, ini) != 0;
     cutFogOn = GetPrivateProfileIntW(L"experiment", L"acc_cut_fog", 1, ini) != 0;
+    // The render thread's CPU cuts (rt_cpu.h; each draws the same images) and their hands-free A/B
+    rtMemoOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_cb_memo", 1, ini) != 0;
+    rtAgeOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_cache_age", 1, ini) != 0;
+    rtStateOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_cached_state", 1, ini) != 0;
+    rtBigOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_cache_size", 1, ini) != 0;
+    rtPrefilterOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_scan_prefilter", 1, ini) != 0;
+    rtSlotKeepOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_slot_keep", 1, ini) != 0;
+    rtSlotCheck = GetPrivateProfileIntW(L"experiment", L"acc_rt_slot_check", 0, ini) != 0;
+    rtLayoutOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_layout_ops", 1, ini) != 0;
+    rtAb = GetPrivateProfileIntW(L"experiment", L"acc_rt_ab", 0, ini) != 0;
+    simqvfr::logf("experiment: acc render-thread cuts: acc_rt_cb_memo=%d acc_rt_cache_age=%d acc_rt_cached_state=%d "
+                  "acc_rt_cache_size=%d acc_rt_scan_prefilter=%d acc_rt_slot_keep=%d (acc_rt_slot_check=%d) "
+                  "acc_rt_layout_ops=%d; acc_rt_ab=%d%s", rtMemoOn ? 1 : 0, rtAgeOn ? 1 : 0, rtStateOn ? 1 : 0,
+                  rtBigOn ? 1 : 0, rtPrefilterOn ? 1 : 0, rtSlotKeepOn ? 1 : 0, rtSlotCheck ? 1 : 0,
+                  rtLayoutOn ? 1 : 0, rtAb ? 1 : 0,
+                  rtAb ? " (all of them on, then off, 30 s each from the first frame with the scene, logged as \"acc rt ab\")"
+                       : "");
     // Always on (MVR on an RTX 20 series or newer, SMVR elsewhere); [experiment] acc_mvr=0 turns it off (development)
     mvrOn = GetPrivateProfileIntW(L"experiment", L"acc_mvr", 1, ini) != 0;
     mvrForceSoftware = GetPrivateProfileIntW(L"experiment", L"acc_mvr_software", 0, ini) != 0;
@@ -14407,6 +15451,163 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
                   : c.base    ? " and base pass"
                               : "", c.box * 100, c.density * 100, c.gateFirst, c.gateEvery, c.gateSamples);
     return true;
+}
+
+// [experiment] acc_rt_ab: the ended frame into its phase's totals (frames without a gate or a census, the first 30 after
+// a switch left out), then the next frame's phase: at a switch the phase just ended logged and the headset told.
+struct RtAbTotals {
+    uint64_t frames = 0;
+    double wallMs = 0, cpuMs = 0;
+};
+RtAbTotals rtAbTotals[2];  // the session's: [0] cuts ON, [1] OFF
+int rtSettle = 0;
+
+static void rt_ab_switch(int phase) {
+    const char* const kName[2] = {"ON", "OFF"};
+    const uint64_t f = frame.load(std::memory_order_relaxed);
+    const RtPhase& p = rtPhase;
+    if (p.frames && rtAbClock.phase >= 0) {
+        const int ended = 1 - phase;
+        const double n = static_cast<double>(p.frames);
+        simqvfr::logf("acc rt ab: cuts %s from frame %llu; the cuts %s phase before it: %llu frames (the first 30 after "
+                      "its switch, gates and censuses left out): frame time %.2f ms, render-thread CPU in our hooks %.3f ms "
+                      "a frame (observers %.3f, the cut's hooks %.3f), of it parameter buffers %.3f ms and the cut's "
+                      "bound-state draws %.3f ms",
+                      kName[phase], static_cast<unsigned long long>(f), kName[ended], static_cast<unsigned long long>(p.frames),
+                      p.wallMs / n, (p.observerMs + p.cutMs) / n, p.observerMs / n, p.cutMs / n, rtScale.ms(p.cbTicks) / n,
+                      rtScale.ms(p.cutTicks) / n);
+        RtAbTotals& t = rtAbTotals[ended];
+        t.frames += p.frames;
+        t.wallMs += p.wallMs;
+        t.cpuMs += p.observerMs + p.cutMs;
+        const RtAbTotals& on = rtAbTotals[0];
+        const RtAbTotals& off = rtAbTotals[1];
+        if (on.frames && off.frames) {
+            const double cOn = on.cpuMs / static_cast<double>(on.frames), cOff = off.cpuMs / static_cast<double>(off.frames);
+            simqvfr::logf("acc rt ab: so far: cuts ON %llu frames, frame time %.2f ms, render-thread CPU %.3f ms; cuts OFF "
+                          "%llu frames, frame time %.2f ms, render-thread CPU %.3f ms; the cuts save %.3f ms a frame (%.1f%%)",
+                          static_cast<unsigned long long>(on.frames), on.wallMs / static_cast<double>(on.frames), cOn,
+                          static_cast<unsigned long long>(off.frames), off.wallMs / static_cast<double>(off.frames), cOff,
+                          cOff - cOn, cOff > 0 ? 100.0 * (cOff - cOn) / cOff : 0.0);
+        }
+    } else {
+        simqvfr::logf("acc rt ab: cuts %s from frame %llu (the A/B's start: 30 s each)", kName[phase],
+                      static_cast<unsigned long long>(f));
+    }
+    rtPhase = RtPhase{};
+    rtSettle = 30;
+    simqvfr::games::test_label_set(phase == 0 ? "CPU test: cuts ON" : "CPU test: cuts OFF",
+                                   "Render-thread cuts, 30 s each (acc_rt_ab)");
+}
+
+static void rt_frame_end() {
+    const double nowMs = qpc_ms();
+    if (rtScale.t0 == 0)
+        rtScale.start(rt::ticks(), nowMs);
+    const double cpu = windowObserverMs + windowMapMs, cut = cutHookMs;
+    const uint64_t cbT = rtw.cbTicks;
+    const uint64_t cutT = rtw.cutSlots + rtw.cutCbSet + rtw.cutFog + rtw.cutRs + rtw.cutMvrGets + rtw.cutMvrLookups +
+                          rtw.cutMvrSets + rtw.cutNvOn + rtw.cutRestore + rtw.cutNvOff;
+    if (rtAb && rtAbClock.phase >= 0 && rtLastFrameEnd > 0 && fs.frame == frame.load() && !fs.gateDue && !censusNow) {
+        if (rtSettle > 0) {
+            --rtSettle;
+        } else {
+            ++rtPhase.frames;
+            rtPhase.wallMs += nowMs - rtLastFrameEnd;
+            rtPhase.observerMs += cpu - rtLastCpu;
+            rtPhase.cutMs += cut - rtLastCut;
+            rtPhase.cbTicks += cbT - rtLastCb;
+            rtPhase.cutTicks += cutT - rtLastCutTicks;
+        }
+    }
+    rtLastFrameEnd = nowMs;
+    rtLastCpu = cpu;
+    rtLastCut = cut;
+    rtLastCb = cbT;
+    rtLastCutTicks = cutT;
+    if (rtAb && (rtAbClock.phase >= 0 || (fs.frame == frame.load() && fs.base > 0))) {  // from the first scene frame
+        bool switched = false;
+        const int phase = rtAbClock.at(nowMs, switched);
+        if (switched)
+            rt_ab_switch(phase);
+        rtCutsNow = phase == 0;
+    }
+}
+
+// The 900-frame window's lines on the render thread's pieces (rt_cpu.h); then the window's counters from zero.
+static void rt_window_log(double n) {
+    rtScale.end(rt::ticks(), qpc_ms());
+    const auto ms = [n](uint64_t t) { return rtScale.ms(t) / n; };
+    const auto per = [n](uint64_t c) { return static_cast<double>(c) / n; };
+    const RtWindow& w = rtw;
+    const uint64_t pieces =
+        w.memoTicks + w.hashTicks + w.hitTicks + w.missTicks + w.layoutLapTicks + w.poolTicks + w.uploadTicks;
+    const uint64_t worked = windowRewriteHits + windowRewriteMisses;
+    simqvfr::logf("acc api focus: parameter buffers per frame: %.3f ms over %.1f calls: the prelude (the copy's "
+                  "lookup, d3d11's size, the View test, the same frame's) %.3f ms; %.1f the same frame's, %.1f from the "
+                  "memo %.3f ms; key hash %.3f ms (%.1f KB); %.1f replayed %.3f ms; %.1f worked out %.3f ms (%.1f KB, "
+                  "%.2f us each); layout hits %.1f %.3f ms (verify %.2f us each, %.1f%% of their floats run again), "
+                  "verify failures %.1f; the pool %.3f ms over %.1f, %.1f uploaded %.3f ms (%.2f us each); since the last "
+                  "line the ops cleared %llu times, %llu let go by age, the pool cleared %llu times, %llu let go by age",
+                  ms(w.cbTicks), per(w.cbCalls), ms(w.cbTicks > pieces ? w.cbTicks - pieces : 0), per(w.sameFrame),
+                  per(w.memoHits), ms(w.memoTicks), ms(w.hashTicks), per(w.hashBytes) / 1024.0, per(windowRewriteHits),
+                  ms(w.hitTicks), per(windowRewriteMisses), ms(w.missTicks), per(w.missBytes) / 1024.0,
+                  windowRewriteMisses ? rtScale.ms(w.missTicks) * 1000 / static_cast<double>(windowRewriteMisses) : 0.0,
+                  per(w.layoutHits), ms(w.layoutLapTicks),
+                  w.layoutHits + w.layoutFails
+                      ? rtScale.ms(w.layoutTicks) * 1000 / static_cast<double>(w.layoutHits + w.layoutFails)
+                      : 0.0,
+                  w.layoutFloats ? 100.0 * static_cast<double>(w.layoutRerun) / static_cast<double>(w.layoutFloats) : 0.0,
+                  per(w.layoutFails), ms(w.poolTicks), per(w.poolCalls), per(w.uploads), ms(w.uploadTicks),
+                  w.uploads ? rtScale.ms(w.uploadTicks) * 1000 / static_cast<double>(w.uploads) : 0.0,
+                  static_cast<unsigned long long>(w.opsCleared), static_cast<unsigned long long>(w.opsEvicted),
+                  static_cast<unsigned long long>(w.poolCleared), static_cast<unsigned long long>(w.poolEvicted));
+    simqvfr::logf("acc api focus: the skip of buffers with nothing to rewrite (8 scans, checked every 30 frames; "
+                  "counted, not applied): of %.1f scans a frame (%.1f worked out or replayed) it would leave out %.1f "
+                  "(%.3f ms a frame), %.2f of them rewrote something (the skip would draw those wrong)",
+                  per(w.plainScans), per(worked), per(w.skipScans), ms(w.skipTicks), per(w.skipWrong));
+    {  // round 2 (accfg9): the prefilter, the caches' size, the cut's slot loop apart from what it calls
+        size_t opsBytes = 0;
+        for (const auto& [k, o] : rewriteCache)
+            opsBytes += sizeof(std::pair<const uint64_t, RewriteOps>) + 16 + o.sets.capacity() * 8 + o.screens.capacity() * 4;
+        const double d = std::max<double>(1.0, static_cast<double>(w.cutBoundDraws));
+        simqvfr::logf("acc api focus: round 2: the full scans' floats %.0f a frame, %.1f%% of them let through the prefilter "
+                      "(acc_rt_scan_prefilter %s now; %llu filter builds so far); the ops cache %zu entries (%.1f MB, bound "
+                      "%zu), the pool %zu buffers (%.1f MB of contents, held twice with the GPU's copies; bound %zu, %.0f "
+                      "MB); the cut's slot loop %.2f us a draw, of it %.2f us in %.2f calls (focus_cb, twin_view, "
+                      "pair_params_cb), its own %.2f us; slots kept by acc_rt_slot_keep %.1f a frame (checked against the "
+                      "old way %llu, differ %llu)",
+                      per(w.scanFloats), w.scanFloats ? 100.0 * static_cast<double>(w.scanTested) / static_cast<double>(w.scanFloats) : 0.0,
+                      rt_prefilter() ? "on" : "off", static_cast<unsigned long long>(scanFilterBuilds), rewriteCache.size(),
+                      static_cast<double>(opsBytes) / (1 << 20), ops_bound(), cbPool.size(),
+                      static_cast<double>(cbPoolBytes) / (1 << 20), pool_bound(),
+                      pool_byte_bound() == ~size_t(0) ? 0.0 : static_cast<double>(pool_byte_bound()) / (1 << 20),
+                      rtScale.ms(w.cutSlots) * 1000 / d, rtScale.ms(w.slotCallTicks) * 1000 / d,
+                      static_cast<double>(w.slotCalls) / d,
+                      rtScale.ms(w.cutSlots > w.slotCallTicks ? w.cutSlots - w.slotCallTicks : 0) * 1000 / d,
+                      per(w.slotKept), static_cast<unsigned long long>(w.slotChecked),
+                      static_cast<unsigned long long>(w.slotDiffer));
+    }
+    if (w.cutBoundDraws) {
+        const double d = static_cast<double>(w.cutBoundDraws);
+        const double mvr = std::max(1.0, static_cast<double>(mvrDraws));
+        const auto us = [](uint64_t t, double k) { return rtScale.ms(t) * 1000 / k; };
+        const uint64_t cutT = w.cutSlots + w.cutCbSet + w.cutFog + w.cutRs + w.cutMvrGets + w.cutMvrLookups +
+                              w.cutMvrSets + w.cutNvOn + w.cutRestore + w.cutNvOff;
+        simqvfr::logf("acc api focus: the cut's bound-state pieces (%.1f draws a frame, %.1f of them MVR): a draw: slots "
+                      "%.2f us, constant buffers set %.2f, fog views %.2f (%.0f%% from the last draw's), viewports %.2f, "
+                      "put back after %.2f; an MVR draw: state read back (VS/GS/HS/DS/PS shaders, layout, PS buffers) "
+                      "%.2f us, lookups (twins, boxes, remap, leaf/position twins) %.2f, sets %.2f, NVIDIA's two views "
+                      "on %.2f, off %.2f; per frame: these %.3f ms, the bound-state path's rest %.3f ms, the cut's "
+                      "hooks besides it %.3f ms",
+                      per(w.cutBoundDraws), mvrDraws / n, us(w.cutSlots, d), us(w.cutCbSet, d), us(w.cutFog, d),
+                      100.0 * static_cast<double>(w.cutFogCached) / d, us(w.cutRs, d), us(w.cutRestore, d),
+                      us(w.cutMvrGets, mvr), us(w.cutMvrLookups, mvr), us(w.cutMvrSets, mvr), us(w.cutNvOn, mvr),
+                      us(w.cutNvOff, mvr), ms(cutT), std::max(0.0, cutFastMs / n - ms(cutT)),
+                      std::max(0.0, (cutHookMs - cutFastMs) / n));
+    }
+    rtw = RtWindow{};
+    rtLastCb = rtLastCutTicks = 0;
 }
 
 void api_focus_frame_end() {
@@ -14726,10 +15927,12 @@ void api_focus_frame_end() {
         abLastFrameEnd = now;
         abFrameCpuStart = cpu;
     }
+    rt_frame_end();
 
     frame.fetch_add(1);
     if (windowFrames >= 900) {
         log_vram("now");
+        rt_window_log(static_cast<double>(windowFrames));
         if (cutDraws || cutDispatches)
             simqvfr::logf("acc api focus: the cut (%dx%d): %llu draws and %llu dispatches of ACC's drawn in the eyes' corner "
                           "over %u frames, the cut's own hooks %.3f ms a frame; since the start %llu ambiguous values "
@@ -14929,6 +16132,7 @@ void api_focus_frame_end() {
         windowVelocity = windowTranslucent = 0;
         windowEyeDraws = windowEyeDispatches = windowEyeSkipped = windowCbsRewritten = 0;
         windowMs = 0;
+        rtLastCpu = rtLastCut = 0;  // (the A/B's per-frame deltas: the window's sums start from zero again)
     }
 }
 
@@ -15025,7 +16229,9 @@ void api_focus_stop() {
     census = Census{};
     twinCbs.clear();
     rewriteCache.clear();
+    // (the cut set's memos too: their entries are gone. shadowGenerations isn't reset: never repeated)
     cbPool.clear();
+    cbPoolBytes = 0;
     focusGrids[0].clear();
     focusGrids[1].clear();
     gridCs.Reset();

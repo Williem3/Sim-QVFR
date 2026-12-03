@@ -1311,6 +1311,25 @@ target_compile_options(xplane_spirv_test PRIVATE /W4 /permissive- /utf-8)
 sim_qvfr_test(acc_room_plan_test tests/acc_room_plan_test.cpp)
 target_include_directories(acc_room_plan_test PRIVATE src)
 target_compile_options(acc_room_plan_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of ACC's render-thread CPU pieces (tests/acc_rt_cpu_test.cpp): the A/B's phases, the counted skip,
+# the caches' age bound.
+sim_qvfr_test(acc_rt_cpu_test tests/acc_rt_cpu_test.cpp)
+target_include_directories(acc_rt_cpu_test PRIVATE src)
+target_compile_options(acc_rt_cpu_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of ACC's prefiltered full scan (tests/acc_scan_prefilter_test.cpp): the scan with and without
+# [experiment] acc_rt_scan_prefilter on random buffers from real value maps, bit for bit.
+sim_qvfr_test(acc_scan_prefilter_test tests/acc_scan_prefilter_test.cpp)
+target_include_directories(acc_scan_prefilter_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(acc_scan_prefilter_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_scan_prefilter_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(acc_scan_prefilter_test PRIVATE sim_qvfr_core)
+# Offline check of ACC's layout-keyed scan (tests/acc_layout_ops_test.cpp): a buffer scanned again from its last scan,
+# only near the floats that changed ([experiment] acc_rt_layout_ops), bit for bit the full scan's
+sim_qvfr_test(acc_layout_ops_test tests/acc_layout_ops_test.cpp)
+target_include_directories(acc_layout_ops_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(acc_layout_ops_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_layout_ops_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(acc_layout_ops_test PRIVATE sim_qvfr_core)
 sim_qvfr_test(acc_focus_view_test tests/acc_focus_view_test.cpp)
 target_include_directories(acc_focus_view_test PRIVATE src)
 target_compile_definitions(acc_focus_view_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
