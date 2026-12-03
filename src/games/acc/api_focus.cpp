@@ -482,6 +482,7 @@ bool rt_layout() { return rtLayoutOn && rtCutsNow; }
 //   acc_rt_check (on in test packages): every 64th use of each also made the old way and compared ("acc rt check:").
 bool rtBufInfoOn = true, rtMvrPlanOn = true, rtMvrStickyOn = true, rtUploadReuseOn = true, rtRecordLeanOn = true;
 bool rtCheck = false;
+bool rtSrvExactOn = true;  // [experiment] acc_rt_srv_exact (round 5, A.1: not phase-switched, a correctness fix)
 int rtAbMode = 0;            // acc_rt_ab: 0 off, 1 round 4's three phases, 2 every cut on, then off (accfg8-11)
 rt::Round4Phase rt4Now;      // this frame's round 4 (the A/B's phase; all on with the A/B off)
 bool rt_bufinfo() { return rtBufInfoOn && rtCutsNow && rt4Now.fixes; }
@@ -492,7 +493,8 @@ bool rt_record_lean() { return rtRecordLeanOn && rtCutsNow && rt4Now.fixes; }
 // Round 4's checks ("acc rt check:"): per fix, the uses checked against the old way and those that differed
 rt::DiffNotes rtCheckInfo, rtCheckPlan, rtCheckSticky, rtCheckUpload, rtCheckRecord;
 uint64_t rtCheckCounter[5] = {};
-bool rt_check_now(int k) { return rtCheck && (++rtCheckCounter[k] & 63) == 0; }
+// (round 5: every 16th use, was every 64th)
+bool rt_check_now(int k) { return rtCheck && (++rtCheckCounter[k] & 15) == 0; }
 // acc_rt_mvr_plan's entries all stale when this moves: a twin table or setting an MVR draw's plan came from changed
 uint64_t mvrPlanSerial = 1;
 void mvr_plan_stale() { ++mvrPlanSerial; }
@@ -1141,6 +1143,14 @@ struct FogVolume {
     uint64_t cutWritten = ~0ull;  // the frame ACC's fog last wrote it
 };
 std::unordered_map<ID3D11Resource*, FogVolume> fogVolumes;
+// [experiment] acc_rt_srv_exact (round 5, A.1): moves whenever fogVolumes gains a volume or is cleared, so the answers
+// "is this view on a fog volume" (srvIsFog) made before are made again. Before, a view tested before its volume was
+// known stayed "not fog" for the session's rest (or until 65536 views), and the cut read the eye's full-size volume.
+uint64_t fogVolumesSerial = 0;
+void fog_volumes_clear() {
+    fogVolumes.clear();
+    ++fogVolumesSerial;
+}
 bool cutFogOn = true;      // [experiment] acc_cut_fog (default 1): the fog follows the cut
 UINT fogGrid[2] = {0, 0};  // ACC's grid (its volumes' size), and the cut's
 UINT cutFogGrid[2] = {0, 0};
@@ -1558,6 +1568,8 @@ void note_fog_volume(ID3D11UnorderedAccessView* uav, int eye) {
     if (!(d.BindFlags & D3D11_BIND_SHADER_RESOURCE))
         return;
     const bool first = fogVolumes.empty();
+    if (!fogVolumes.count(r.Get()))
+        ++fogVolumesSerial;
     FogVolume& f = fogVolumes[r.Get()];
     if (f.twin && std::memcmp(&f.game, &d, sizeof(d)) != 0)
         f = FogVolume{};
@@ -1575,6 +1587,8 @@ void note_fog_volume(ID3D11UnorderedAccessView* uav, int eye) {
 // The focus view's fog volume for game volume `game`, filled from it once a frame: the eye's froxels over the
 // focus box, the same depth slices. Null: not makeable (the eye's own volume stays bound).
 ID3D11ShaderResourceView* fog_twin(ID3D11Resource* game) {
+    if (!fogVolumes.count(game))
+        ++fogVolumesSerial;
     FogVolume& f = fogVolumes[game];
     const EyeFocus& ef = eyes[f.eye];
     if (!ef.valid || !focusW)
@@ -4913,7 +4927,7 @@ void drop_twins() {
     uavTwins.clear();
     twinTextures.clear();
     mipTwinEye.clear();
-    fogVolumes.clear();
+    fog_volumes_clear();
     eyeDepth.Reset();
     twinDepth.Reset();
     valueMap = ValueMap{};
@@ -10706,10 +10720,57 @@ SlotCut slotCut[2][kSlots];
 uint64_t slotSoftSerial = 0;
 unsigned slotDifferLogged = 0;
 std::unordered_map<ID3D11ShaderResourceView*, ID3D11Resource*> srvResource;  // a view's texture (not held)
-// The resource of a view through srvResource (acc_rt_record_lean); acc_rt_check: every 64th against GetResource
+// [experiment] acc_rt_srv_exact (round 5, A.1; =0: round 4's srvResource above): the same answers from views HELD while
+// cached (rt::HeldCache), so a view's address can't be freed and given to another view while its entry answers: the
+// "a view's resource: the cache's X, the view's own Y" of acccpu1 (3.0% of record_lean's checks) can't happen. The
+// resource needs no hold of its own (the view holds it). Entries not used for 90 frames let go (srv_exact_trim).
+rt::HeldCache<ID3D11ShaderResourceView, ID3D11Resource*> srvResourceHeld;
+rt::HeldCache<ID3D11ShaderResourceView, bool> srvIsFogHeld;
+uint64_t srvIsFogSerial = 0;  // fogVolumesSerial when srvIsFogHeld's answers were made
+uint64_t srvExactEvicted = 0, srvExactCleared = 0;
+void srv_exact_trim(uint64_t now) {
+    if (now % 30 != 0)
+        return;
+    srvExactEvicted += srvResourceHeld.evict_older(now, 90);
+    const size_t gone = srvIsFogHeld.evict_older(now, 90);
+    if (gone) {
+        srvExactEvicted += gone;
+        ++srvIsFogEpoch;  // (the fog fast path's mask tested again)
+    }
+}
+void srv_exact_clear() {
+    srvResourceHeld.clear();
+    srvIsFogHeld.clear();
+    ++srvIsFogEpoch;
+}
+ID3D11Resource* srv_resource_lookup(ID3D11ShaderResourceView* v) {
+    const uint64_t now = frame.load(std::memory_order_relaxed);
+    if (ID3D11Resource** r = srvResourceHeld.find(v, now))
+        return *r;
+    if (srvResourceHeld.size() > 65536) {
+        srvResourceHeld.clear();
+        ++srvExactCleared;
+    }
+    ComPtr<ID3D11Resource> r;
+    v->GetResource(&r);
+    return srvResourceHeld.insert(v, r.Get(), now);
+}
+// The resource of a view through srvResource (acc_rt_record_lean); acc_rt_check: every 16th against GetResource
 ID3D11Resource* srv_resource_cached(ID3D11ShaderResourceView* v) {
     if (!v)
         return nullptr;
+    if (rtSrvExactOn) {
+        ID3D11Resource* got = srv_resource_lookup(v);
+        if (rt_check_now(4)) {
+            ComPtr<ID3D11Resource> r;
+            v->GetResource(&r);
+            char what[120];
+            std::snprintf(what, sizeof(what), "a view's resource (held): the cache's %p, the view's own %p",
+                          static_cast<void*>(got), static_cast<void*>(r.Get()));
+            rtCheckRecord.note(r.Get() == got, what);
+        }
+        return got;
+    }
     auto it = srvResource.find(v);
     if (it == srvResource.end()) {
         if (srvResource.size() > 65536)
@@ -10801,6 +10862,43 @@ void sticky_flush(int why) {
     rtw.stickyFlushTicks += rt::ticks() - t0;
 }
 std::unordered_map<ID3D11ShaderResourceView*, bool> srvIsFog;  // ACC's views: on a fog volume (cut twins swapped in)
+// Whether view v is on a fog volume: through srvIsFogHeld (acc_rt_srv_exact: held, and made again whenever a fog volume
+// is found or the volumes cleared) or round 4's srvIsFog (kept until cleared whole)
+bool srv_is_fog(ID3D11ShaderResourceView* v) {
+    if (rtSrvExactOn) {
+        const uint64_t now = frame.load(std::memory_order_relaxed);
+        if (srvIsFogSerial != fogVolumesSerial) {
+            srvIsFogHeld.clear();
+            srvIsFogSerial = fogVolumesSerial;
+            ++srvIsFogEpoch;
+        }
+        if (bool* known = srvIsFogHeld.find(v, now)) {
+            if (rt_check_now(4)) {
+                const bool fresh = fogVolumes.count(view_resource(v)) != 0;
+                char what[120];
+                std::snprintf(what, sizeof(what), "a view on a fog volume (held): the cache's %d, the view's own %d",
+                              *known ? 1 : 0, fresh ? 1 : 0);
+                rtCheckRecord.note(fresh == *known, what);
+            }
+            return *known;
+        }
+        if (srvIsFogHeld.size() > 65536) {
+            srvIsFogHeld.clear();
+            ++srvIsFogEpoch;
+            ++srvExactCleared;
+        }
+        return srvIsFogHeld.insert(v, fogVolumes.count(view_resource(v)) != 0, now);
+    }
+    auto it = srvIsFog.find(v);
+    if (it == srvIsFog.end()) {
+        if (srvIsFog.size() > 65536) {
+            srvIsFog.clear();
+            ++srvIsFogEpoch;
+        }
+        it = srvIsFog.emplace(v, fogVolumes.count(view_resource(v)) != 0).first;
+    }
+    return it->second;
+}
 double cutFastMs = 0, cutLegacyMs = 0;  // this window, per path (the A/B)
 uint64_t cutFastDraws = 0, cutLegacyDraws = 0, cutSlotsWorked = 0, cutSlotsSet = 0;
 uint64_t cutChecks = 0, cutChecked = 0, cutCheckMismatches = 0;
@@ -10940,15 +11038,21 @@ void note_last_output_bound() {
     for (ID3D11ShaderResourceView* v : gb.psSrv) {
         if (!v)
             continue;
-        auto it = srvResource.find(v);
-        if (it == srvResource.end()) {
-            if (srvResource.size() > 65536)
-                srvResource.clear();
-            ComPtr<ID3D11Resource> r;
-            v->GetResource(&r);
-            it = srvResource.emplace(v, r.Get()).first;
+        ID3D11Resource* res = nullptr;
+        if (rtSrvExactOn) {
+            res = srv_resource_lookup(v);
+        } else {
+            auto it = srvResource.find(v);
+            if (it == srvResource.end()) {
+                if (srvResource.size() > 65536)
+                    srvResource.clear();
+                ComPtr<ID3D11Resource> r;
+                v->GetResource(&r);
+                it = srvResource.emplace(v, r.Get()).first;
+            }
+            res = it->second;
         }
-        if (it->second && (it->second == two[0].output || it->second == two[1].output))
+        if (res && (res == two[0].output || res == two[1].output))
             reads = true;
     }
     const bool readsChanged = reads != lastOutputReads;
@@ -13072,15 +13176,7 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
                 ID3D11ShaderResourceView* v = gb.psSrv[i];
                 if (!v)
                     continue;
-                auto it = srvIsFog.find(v);
-                if (it == srvIsFog.end()) {
-                    if (srvIsFog.size() > 65536) {
-                        srvIsFog.clear();
-                        ++srvIsFogEpoch;
-                    }
-                    it = srvIsFog.emplace(v, fogVolumes.count(view_resource(v)) != 0).first;
-                }
-                if (it->second)
+                if (srv_is_fog(v))
                     fogMask |= 1u << i;
             }
             fogMaskChanges = rtSrvChanges;
@@ -14242,7 +14338,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
                 uavTwins.clear();
                 twinTextures.clear();
                 mipTwinEye.clear();
-                fogVolumes.clear();
+                fog_volumes_clear();
                 eyeDepth.Reset();
                 twinDepth.Reset();
                 simqvfr::logf("acc api focus: the eye pair's targets are %gx%g (each eye %gx%g)", eyeBuffer[0], eyeBuffer[1],
@@ -16342,6 +16438,7 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     rtUploadReuseOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_upload_reuse", 1, ini) != 0;
     rtRecordLeanOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_record_lean", 1, ini) != 0;
     rtCheck = GetPrivateProfileIntW(L"experiment", L"acc_rt_check", 0, ini) != 0;
+    rtSrvExactOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_srv_exact", 1, ini) != 0;
     // (default 0: the 2026-11-15 probe runs found UE makes its device before xrCreateInstance, so the hook can't catch
     // it, and a device-creation hook then caught the runtime's own device and Pimax's runtime crashed; kept for a
     // run on another runtime only)
@@ -16581,6 +16678,8 @@ static void rt_ab_switch(int phase) {
 
 static void rt_frame_end() {
     const double nowMs = qpc_ms();
+    if (rtSrvExactOn)
+        srv_exact_trim(frame.load(std::memory_order_relaxed));
     if (rtScale.t0 == 0)
         rtScale.start(rt::ticks(), nowMs);
     const double cpu = windowObserverMs + windowMapMs, cut = cutHookMs;
@@ -17483,7 +17582,8 @@ void api_focus_stop() {
     uavTwins.clear();
     twinTextures.clear();
     mipTwinEye.clear();
-    fogVolumes.clear();
+    fog_volumes_clear();
+    srv_exact_clear();
     fogFactorIndex = -1;
     fogFactorLogged = false;
     hzbSize[0] = hzbSize[1] = 0;

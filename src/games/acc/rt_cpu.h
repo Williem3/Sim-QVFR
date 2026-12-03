@@ -7,11 +7,16 @@
 // offline test (tests/acc_rt_cpu_test.cpp) checks it without D3D11.
 #pragma once
 
+#include <emmintrin.h>
 #include <intrin.h>
 
 #include <cstddef>
+#include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace acc::rt {
@@ -54,6 +59,7 @@ struct Laps {
 // first). Each switch is logged with the phase just ended's numbers and shown in the headset.
 struct AbClock {
     static constexpr double kPhaseMs = 30000;
+    double phaseMs = kPhaseMs;  // (round 5's A/B: 10 s)
     double startMs = -1;
     int phase = -1;  // 0: cuts ON, 1: cuts OFF; -1: not started (round 4's A/B: three phases, 0 to 2)
     int phases = 2;
@@ -67,7 +73,7 @@ struct AbClock {
             return phase;
         }
         const double t = nowMs - startMs;
-        const int p = t < 0 ? 0 : static_cast<int>(static_cast<int64_t>(t / kPhaseMs) % (phases < 1 ? 1 : phases));
+        const int p = t < 0 ? 0 : static_cast<int>(static_cast<int64_t>(t / phaseMs) % (phases < 1 ? 1 : phases));
         if (p != phase) {
             phase = p;
             switched = true;
@@ -345,5 +351,228 @@ struct DiffNotes {
             first[kept++] = what;
     }
 };
+
+
+// ---- Round 5 (2026-12-03, acccpu2): the pure parts, checked offline (tests/acc_rt_round5_test.cpp) ----------------
+
+// [experiment] acc_rt_ab=3: three phases, 10 s each (the first 10 frames after a switch left out), so traffic
+// differences average out: 0 "All cuts OFF" (rounds 1-5 off), 1 "Rounds 1-4" (round 5 off), 2 "Round 5 ON".
+constexpr double kRound5PhaseMs = 10000;
+constexpr int kRound5Settle = 10;
+constexpr int kRound5Phases = 3;
+inline const char* round5_phase_name(int phase) {
+    return phase == 0 ? "All cuts OFF" : phase == 1 ? "Rounds 1-4" : "Round 5 ON";
+}
+// The cuts each phase runs: rounds 1-4 (and round 4's sticky MVR) from phase 1, round 5 in phase 2 only
+struct Round5Phase {
+    bool cuts = true, round5 = true;
+};
+inline Round5Phase round5_phase(int phase) {
+    switch (phase) {
+        case 0: return {false, false};
+        case 1: return {true, false};
+        default: return {true, true};
+    }
+}
+
+// A cache keyed by a D3D11 object's address that HOLDS the object (AddRef while cached), so the address can't be freed
+// and handed to another object while an entry answers for it: the answer stays exact. Round 4's srvResource kept the
+// view's address only, and a view freed and made again at its address read the old view's resource ("acc rt check:
+// record_lean differs ... the cache's X, the view's own Y", 3.0% of the checks in acccpu1). Entries not used for
+// `keep` frames are let go by evict_older (the object freed then, if the game let go of it); T needs AddRef/Release.
+// (No Release in the destructor: at the process's end d3d11 may be gone; clear() at the session's end.)
+template <class T, class V>
+class HeldCache {
+public:
+    V* find(T* p, uint64_t now) {
+        const auto it = map_.find(p);
+        if (it == map_.end())
+            return nullptr;
+        it->second.used = now;
+        return &it->second.value;
+    }
+    V& insert(T* p, const V& v, uint64_t now) {
+        auto [it, made] = map_.try_emplace(p);
+        if (made)
+            p->AddRef();
+        it->second.value = v;
+        it->second.used = now;
+        return it->second.value;
+    }
+    size_t evict_older(uint64_t now, uint64_t keep) {
+        size_t gone = 0;
+        for (auto it = map_.begin(); it != map_.end();) {
+            if (it->second.used + keep < now) {
+                it->first->Release();
+                it = map_.erase(it);
+                ++gone;
+            } else {
+                ++it;
+            }
+        }
+        return gone;
+    }
+    void clear() {
+        for (auto& [p, e] : map_)
+            p->Release();
+        map_.clear();
+    }
+    size_t size() const { return map_.size(); }
+
+private:
+    struct Entry {
+        V value{};
+        uint64_t used = 0;
+    };
+    std::unordered_map<T*, Entry> map_;
+};
+
+// [experiment] acc_rt_layout_fast: the layout entry's compare of the contents with the last scan's, four words at a
+// time (SSE2), the indices of the words that differ into `dirty`; -1 as soon as more than `most` differ (the scan gives
+// up: scan_layout's rule). The same answer and the same indices as the word-by-word loop (acc_rt_round5_test).
+inline int dirty_words(const uint32_t* a, const uint32_t* b, size_t n, size_t most, std::vector<uint32_t>& dirty) {
+    dirty.clear();
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m128i e0 = _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i)),
+                                           _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i)));
+        const __m128i e1 = _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i + 4)),
+                                           _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i + 4)));
+        const __m128i e2 = _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i + 8)),
+                                           _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i + 8)));
+        const __m128i e3 = _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i + 12)),
+                                           _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i + 12)));
+        const __m128i all = _mm_and_si128(_mm_and_si128(e0, e1), _mm_and_si128(e2, e3));
+        if (_mm_movemask_epi8(all) == 0xFFFF)
+            continue;  // (16 words the same)
+        for (size_t k = i; k < i + 16; ++k)
+            if (a[k] != b[k]) {
+                if (dirty.size() >= most)
+                    return -1;
+                dirty.push_back(static_cast<uint32_t>(k));
+            }
+    }
+    for (; i < n; ++i)
+        if (a[i] != b[i]) {
+            if (dirty.size() >= most)
+                return -1;
+            dirty.push_back(static_cast<uint32_t>(i));
+        }
+    return static_cast<int>(dirty.size());
+}
+
+// "acc rt load buckets:" frames by the game's draws that frame (the first-lap pack apart from calm traffic): each
+// bucket's frames, mean and 95th-percentile frame time, mean hooks CPU and the share over the frame-generation pace
+// (27.8 ms: 2x at 72 Hz paces the game to 36 fps). Frame times kept as a histogram of 0.25 ms steps up to 100 ms.
+struct LoadBuckets {
+    static constexpr int kBuckets = 5;
+    static constexpr unsigned kEdges[kBuckets - 1] = {600, 900, 1200, 1500};
+    static constexpr int kBins = 400;  // 0.25 ms each, the last holds 100 ms and over
+    static constexpr double kPaceMs = 27.8;
+    struct Bucket {
+        uint64_t frames = 0, over = 0;
+        double ms = 0, cpu = 0;
+        uint32_t hist[kBins] = {};
+    } b[kBuckets];
+    static int bucket_of(uint64_t draws) {
+        int k = 0;
+        while (k < kBuckets - 1 && draws >= kEdges[k])
+            ++k;
+        return k;
+    }
+    static const char* name(int k) {
+        static const char* const kNames[kBuckets] = {"<600", "600-900", "900-1200", "1200-1500", "1500+"};
+        return kNames[k];
+    }
+    void add(uint64_t draws, double frameMs, double cpuMs) {
+        Bucket& x = b[bucket_of(draws)];
+        ++x.frames;
+        x.ms += frameMs;
+        x.cpu += cpuMs;
+        x.over += frameMs > kPaceMs ? 1 : 0;
+        const int bin = std::clamp(static_cast<int>(frameMs * 4), 0, kBins - 1);
+        ++x.hist[bin];
+    }
+    // The 95th percentile of a bucket's frame times (the upper edge of the bin it falls in), 0 without frames
+    static double p95(const Bucket& x) {
+        if (!x.frames)
+            return 0;
+        const uint64_t want = (x.frames * 95 + 99) / 100;
+        uint64_t seen = 0;
+        for (int i = 0; i < kBins; ++i) {
+            seen += x.hist[i];
+            if (seen >= want)
+                return (i + 1) * 0.25;
+        }
+        return kBins * 0.25;
+    }
+    void clear() { *this = LoadBuckets{}; }
+    // "<600: 812 frames, 21.3 ms mean, 26.0 p95, hooks 4.91 ms, 3.1% over 27.8 ms; ..." (buckets without frames left out)
+    std::string text() const {
+        std::string out;
+        for (int k = 0; k < kBuckets; ++k) {
+            const Bucket& x = b[k];
+            if (!x.frames)
+                continue;
+            const double n = static_cast<double>(x.frames);
+            char part[200];
+            std::snprintf(part, sizeof(part), "%s%s draws: %llu frames, %.2f ms mean, %.2f p95, hooks %.3f ms, %.1f%% over %.1f ms",
+                          out.empty() ? "" : "; ", name(k), static_cast<unsigned long long>(x.frames), x.ms / n, p95(x),
+                          x.cpu / n, 100.0 * static_cast<double>(x.over) / n, kPaceMs);
+            out += part;
+        }
+        return out.empty() ? "no frames" : out;
+    }
+};
+
+// The run's self-check for round 5 (acc_rt_ab=3): fix k's uses in each phase (round5_phase_name): 0 clock_lean,
+// 1 dispatch_cut, 2 upload_ring, 3 upload_topup, 4 layout_fast; and in every phase the light gates and the exact
+// compare ran ("acc rt light gates:", "acc rt exact:"). upload_ring: default 0 (left out of this build), not required.
+struct Round5TestFacts {
+    int abMode = 0;
+    unsigned phasesDone = 0;  // bits 0-2
+    uint64_t uses[3][5] = {};
+    uint64_t gates[3] = {}, exact[3] = {};  // light gates run and exact compares made, by phase
+    bool keys[5] = {};
+    bool multiView = false, dlss = false, checkOn = false, full = false;
+    uint64_t checked = 0;
+};
+inline std::string round5_test_problems(const Round5TestFacts& f) {
+    static const char* const kFix[5] = {"acc_rt_clock_lean", "acc_rt_dispatch_cut", "acc_rt_upload_ring",
+                                        "acc_rt_upload_topup", "acc_rt_layout_fast"};
+    std::string out;
+    const auto add = [&out](const std::string& s) { out += (out.empty() ? "" : "; ") + s; };
+    if (f.abMode != 3)
+        add("acc_rt_ab is not 3 (round 5's three phases)");
+    if (!f.dlss)
+        add("DLSS not built in (NGX stubs)");
+    if (!f.checkOn)
+        add("acc_rt_check is off");
+    for (int k = 0; k < 5; ++k)
+        if (!f.keys[k] && k != 2)  // (acc_rt_upload_ring: left out, not required)
+            add(std::string(kFix[k]) + "=0");
+    if (!f.full)
+        return out;
+    if (!f.multiView)
+        add("no MVR or SMVR draws");
+    if (f.phasesDone != 7)
+        add("the A/B's phases didn't all run");
+    if (f.checkOn && !f.checked)
+        add("acc_rt_check made no checks");
+    for (int ph = 0; ph < 3; ++ph) {
+        if (!f.gates[ph])
+            add(std::string("no light gate in \"") + round5_phase_name(ph) + "\"");
+        if (!f.exact[ph])
+            add(std::string("no exact compare in \"") + round5_phase_name(ph) + "\"");
+    }
+    for (int k = 0; k < 5; ++k) {
+        for (int ph = 0; ph < 2; ++ph)
+            if (f.uses[ph][k])
+                add(std::string(kFix[k]) + " ran in \"" + round5_phase_name(ph) + "\"");
+        if (f.keys[k] && k != 2 && !f.uses[2][k])
+            add(std::string(kFix[k]) + " didn't run in \"Round 5 ON\"");
+    }
+    return out;
+}
 
 }  // namespace acc::rt
