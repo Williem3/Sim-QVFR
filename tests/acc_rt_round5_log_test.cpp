@@ -1,0 +1,74 @@
+// Offline proof that round 5's logging runs before any headset run (games/acc/api_focus.cpp
+// api_focus_test_round5_dry_run): acc_rt_ab=3's three phases switch and report apart, each round 5 line is written
+// ("acc rt round 5:", "acc rt dispatch cut:", "acc rt per-eye redraw:", "acc rt load buckets:", "acc rt per 1000 draws:",
+// "acc rt light gates:", "acc rt exact:" with a buffer that differs), and the self-check says "acc rt test:" valid (with
+// DLSS built in) or names only the DLSS check. Read back from the log file.
+#include <windows.h>
+
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+#include <string>
+
+#include "games/acc/api_focus.h"
+#include "engine/ngx_dlss.h"
+#include "log.h"
+
+namespace {
+
+int failures = 0;
+
+void check(bool ok, const char* what) {
+    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
+    failures += ok ? 0 : 1;
+}
+
+}  // namespace
+
+int SIM_QVFR_TEST_MAIN(int, char**) {
+    const std::wstring path = simqvfr::log_file();
+    std::string before;
+    {
+        std::ifstream in(path, std::ios::binary);
+        std::stringstream ss;
+        ss << in.rdbuf();
+        before = ss.str();
+    }
+    acc::api_focus_test_round5_dry_run();
+    std::string log;
+    {
+        std::ifstream in(path, std::ios::binary);
+        std::stringstream ss;
+        ss << in.rdbuf();
+        log = ss.str().substr(before.size() <= ss.str().size() ? before.size() : 0);
+    }
+    const auto has = [&log](const char* text) { return log.find(text) != std::string::npos; };
+    check(has("acc rt ab: All cuts OFF from frame"), "the A/B starts at \"All cuts OFF\"");
+    check(has("acc rt ab: Rounds 1-4 from frame"), "then \"Rounds 1-4\"");
+    check(has("acc rt ab: Round 5 ON from frame"), "then \"Round 5 ON\"");
+    check(has("rounds 1-4 save 1.000 ms a frame") && has("round 5 1.000 ms more"),
+          "\"so far\" reports what rounds 1-4 and round 5 save apart");
+    check(has("acc rt round 5: keys now"), "\"acc rt round 5:\" written");
+    check(has("acc rt dispatch cut: 40.0 dispatch hooks a frame"), "\"acc rt dispatch cut:\" written");
+    check(has("acc rt per-eye redraw: 300.0 a frame") && has("lights 4.0"), "\"acc rt per-eye redraw:\" with its kinds");
+    check(has("acc rt load buckets: this window") && has("<600 draws: "), "\"acc rt load buckets:\" for the window");
+    check(has("acc rt load buckets: by A/B phase since the start: All cuts OFF: "), "\"acc rt load buckets:\" by phase");
+    check(has("acc rt per 1000 draws: since the start, by A/B phase: All cuts OFF: 300 frames"),
+          "\"acc rt per 1000 draws:\" by phase");
+    check(has("acc rt light gates: since the start: All cuts OFF: 1 gate frames; depth 1 runs, agree mean 99.90%"),
+          "\"acc rt light gates:\" by phase");
+    check(has("acc rt exact: since the start: All cuts OFF: 1 exact frames, 1200 buffers compared"), "\"acc rt exact:\" by phase");
+    check(has("acc rt exact: differs (1 of the first 10): a focus view, lights, eye 0, 8 bytes, path layout (Round 5 ON): "
+              "1 floats differ: [1] exact 2 bound 2.5"),
+          "\"acc rt exact: differs\" names the buffer, its path, its phase and the floats");
+    check(has("acc rt check: round5"), "\"acc rt check: round5\" written");
+    if (simqvfr::ngx::built_in())
+        check(has("acc rt test: valid (after the A/B's phases each had a gate and an exact compare"),
+              "\"acc rt test: valid\" (DLSS built in)");
+    else
+        check(has("acc rt test: INVALID (DLSS not built in (NGX stubs))"), "\"acc rt test: INVALID\": only the DLSS check");
+    if (failures)
+        std::printf("--- the log written:\n%s\n", log.c_str());
+    std::printf("%s\n", failures ? "FAILED" : "all passed");
+    return failures ? 1 : 0;
+}

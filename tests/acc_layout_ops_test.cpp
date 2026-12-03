@@ -39,8 +39,8 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
     cases[4].g = {2594, 2083, 2596, 5192, 2088, 1038, 833, true};
     cases[5].name = "the cut, the eyes filling their targets";
     cases[5].g = {2076, 834, 2076, 4152, 834, 1246, 500, true};
-    uint64_t hits = 0, fails = 0, rerun = 0, floats = 0, frames = 0;
-    double msFull = 0, msLayout = 0;
+    uint64_t hits = 0, fails = 0, rerun = 0, floats = 0, frames = 0, fastHits = 0;
+    double msFull = 0, msLayout = 0, hitMs4 = 0, hitMs5 = 0;
     for (const Case& c : cases) {
         for (unsigned seed = 1; seed <= 3; ++seed) {
             acc::ApiFocusScanCheck r;
@@ -55,6 +55,10 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
                           static_cast<unsigned long long>(r.layoutFails),
                           static_cast<unsigned long long>(r.layoutMismatches), r.first.empty() ? "" : ": ", r.first.c_str());
             check(ok && r.layoutMismatches == 0 && r.layoutHits > 0 && r.layoutFails > 0, line);
+            check(r.layoutFastMismatches == 0 && r.layoutFastHits > 0, "  acc_rt_layout_fast: the same output as the full scan");
+            fastHits += r.layoutFastHits;
+            hitMs4 += r.layoutHitMsRound4;
+            hitMs5 += r.layoutHitMsRound5;
             hits += r.layoutHits;
             fails += r.layoutFails;
             rerun += r.layoutRerun;
@@ -71,6 +75,9 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
                 "full scans included)\n", static_cast<unsigned long long>(frames), msFull,
                 frames ? msFull * 1000 / static_cast<double>(frames) : 0.0, msLayout,
                 frames ? msLayout * 1000 / static_cast<double>(frames) : 0.0);
+    std::printf("acc_rt_layout_fast: a layout hit %.2f us round 4's way (key hash, scratch copy, word-by-word compare), "
+                "%.2f us round 5's (%llu hits)\n", fastHits ? hitMs4 * 1000 / static_cast<double>(fastHits) : 0.0,
+                fastHits ? hitMs5 * 1000 / static_cast<double>(fastHits) : 0.0, static_cast<unsigned long long>(fastHits));
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

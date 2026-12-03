@@ -199,6 +199,9 @@ ApiFocusConfig api_focus_config(const wchar_t* ini);
 void api_focus_early_hook();
 // Tests: round 4's logging path run dry (no device, no game): the A/B's phases, the 900-frame lines, the self-check.
 void api_focus_test_round4_dry_run();
+// Tests (acc_rt_round5_log_test): round 5's logging path run dry (acc_rt_ab=3's three phases, the gates' and the exact
+// compare's tallies, one buffer that differs), then the 900-frame lines and the self-check; the log file holds them.
+void api_focus_test_round5_dry_run();
 
 // xrCreateSession: the game's device; the immediate context's hooks installed. False: nothing installed.
 bool api_focus_start(ID3D11Device* device, const ApiFocusConfig& config);
@@ -344,6 +347,11 @@ struct ApiFocusScanCheck {
     // against the full scan each frame (mismatches counted in both)
     uint64_t layoutFrames = 0, layoutHits = 0, layoutFails = 0, layoutRerun = 0, layoutFloats = 0, layoutMismatches = 0;
     double layoutMsFull = 0, layoutMsLayout = 0;  // those frames: the full scans', the layout path's (with its full scans)
+    // [experiment] acc_rt_layout_fast: the same frames through a second entry as round 5 asks it (first, no key hash, no
+    // scratch copy, the four-words compare), against the full scan; a hit's time both ways (round 4: the key's hash, the
+    // scratch copy and the word-by-word compare before the steps)
+    uint64_t layoutFastHits = 0, layoutFastMismatches = 0;
+    double layoutHitMsRound4 = 0, layoutHitMsRound5 = 0;
     std::string first;  // the first mismatch, described
 };
 bool api_focus_test_scan_check(const ApiFocusTestGeometry& g, unsigned seed, int buffers, ApiFocusScanCheck& out,

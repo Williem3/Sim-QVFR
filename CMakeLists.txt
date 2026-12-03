@@ -1323,6 +1323,11 @@ sim_qvfr_test(acc_rt_round4_test tests/acc_rt_round4_test.cpp)
 target_include_directories(acc_rt_round4_test PRIVATE src)
 target_compile_options(acc_rt_round4_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(acc_rt_round4_test PRIVATE d3d11)
+# Offline check of round 5's pure parts (tests/acc_rt_round5_test.cpp): the A/B's three phases, the held cache, the
+# four-words compare against the word-by-word loop (timed), the load buckets and the round 5 self-check.
+sim_qvfr_test(acc_rt_round5_test tests/acc_rt_round5_test.cpp)
+target_include_directories(acc_rt_round5_test PRIVATE src)
+target_compile_options(acc_rt_round5_test PRIVATE /W4 /permissive- /utf-8)
 # Offline dry run of round 4's logging (tests/acc_rt_round4_log_test.cpp): the A/B's three phases, every 900-frame
 # line, "acc mvr no twin:" and the self-check "acc rt test:", read back from the log.
 sim_qvfr_test(acc_rt_round4_log_test tests/acc_rt_round4_log_test.cpp)
@@ -1330,6 +1335,13 @@ target_include_directories(acc_rt_round4_log_test PRIVATE src ${THIRD_PARTY}/ope
 target_compile_definitions(acc_rt_round4_log_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(acc_rt_round4_log_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(acc_rt_round4_log_test PRIVATE sim_qvfr_core)
+# Offline dry run of round 5's logging (tests/acc_rt_round5_log_test.cpp): acc_rt_ab=3's three phases, every round 5
+# line (dispatch cut, per-eye redraw, load buckets, per 1000 draws, light gates, exact) and the self-check.
+sim_qvfr_test(acc_rt_round5_log_test tests/acc_rt_round5_log_test.cpp)
+target_include_directories(acc_rt_round5_log_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(acc_rt_round5_log_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_rt_round5_log_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(acc_rt_round5_log_test PRIVATE sim_qvfr_core)
 # Offline check of ACC's prefiltered full scan (tests/acc_scan_prefilter_test.cpp): the scan with and without
 # [experiment] acc_rt_scan_prefilter on random buffers from real value maps, bit for bit.
 sim_qvfr_test(acc_scan_prefilter_test tests/acc_scan_prefilter_test.cpp)
