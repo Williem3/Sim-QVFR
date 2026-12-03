@@ -40,7 +40,8 @@ int SIM_QVFR_TEST_MAIN() {
     const float color[4] = {0, 1, 0, 1};
 
     Compositor compositor;
-    compositor.set_look(0.1, 0.0, false, color, 1.0);
+    compositor.set_look(0.1, 0.0, false, color);
+    compositor.set_sharpness(1.0);
     check(compositor.compose(context.Get(), target.Get(), 0, desc.Format, 0, box, layout),
           "rf2 compositor: the HDR CAS shader compiles and composes");
 

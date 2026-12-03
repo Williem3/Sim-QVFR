@@ -122,12 +122,15 @@ public:
         return true;
     }
 
+    // The focus view's sharpening, CAS's sharpness 0..1 (layer side: qvfr_set_sharpness), live and at the start.
+    void set_sharpness(double sharpness) { compositor_.set_sharpness(sharpness); }
+
     // The focus area's look and place, live and at the start (layer side: qvfr_set_focus_look): the feather band, corner
     // radius and outline are the composition's; `offsetDegrees` moves the focus box up (+) or down (-) from the eye's
     // forward axis (the ini's fixed_offset_y).
     void set_focus_look(double feather, double cornerRadius, bool outline, const float (&outlineColor)[4],
-                        double offsetDegrees, double sharpness) {
-        compositor_.set_look(feather, cornerRadius, outline, outlineColor, sharpness);
+                        double offsetDegrees) {
+        compositor_.set_look(feather, cornerRadius, outline, outlineColor);
         offsetDegrees = std::clamp(offsetDegrees, -80.0, 80.0);
         std::lock_guard<std::mutex> lock(focusMutex_);
         if (offsetSet_ && offsetDegrees == offsetY_)

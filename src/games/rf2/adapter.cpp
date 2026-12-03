@@ -80,9 +80,14 @@ public:
     }
     // The ini's feather, corner radius, outline and the focus box's vertical offset (at the start and live).
     void qvfr_set_focus_look(double feather, double cornerRadius, bool outline, const float (&outlineColor)[4],
-                             double offsetDegrees, double sharpness) override {
+                             double offsetDegrees) override {
         if (analysis())
-            renderer.set_focus_look(feather, cornerRadius, outline, outlineColor, offsetDegrees, sharpness);
+            renderer.set_focus_look(feather, cornerRadius, outline, outlineColor, offsetDegrees);
+    }
+    // The ini's sharpen_percent / 100: CAS on the focus view as rF2's compositor composes it (at the start and live).
+    void qvfr_set_sharpness(double sharpness) override {
+        if (analysis())
+            renderer.set_sharpness(sharpness);
     }
     // The overlay badge: how the focus views are drawn. NVIDIA's multi-view is MVR; instancing is the software one (as in LMU).
     simqvfr::games::QvfrMultiView qvfr_multi_view() const override {

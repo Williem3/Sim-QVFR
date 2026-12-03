@@ -26,20 +26,27 @@ public:
     // live from the layer's thread; compose() uses the latest on the render thread. `feather`: the blend band inside
     // the box's edge, a share of the box (0..0.5). `cornerRadius`: a share of half the box's shorter side (0 square).
     // `outline`: a thin line in `color` (linear RGBA) at the box's edge.
-    void set_look(double feather, double cornerRadius, bool outline, const float (&color)[4], double sharpness) {
+    void set_look(double feather, double cornerRadius, bool outline, const float (&color)[4]) {
         Look next;
         next.feather = static_cast<float>(std::clamp(feather, 0.0, 0.5));
         next.corner = static_cast<float>(std::clamp(cornerRadius, 0.0, 1.0));
         next.outline = outline ? 0.008f : 0.0f;
-        next.sharpness = static_cast<float>(std::clamp(sharpness, 0.0, 1.0));
         std::memcpy(next.color, color, sizeof(next.color));
         std::lock_guard<std::mutex> lock(lookMutex_);
+        next.sharpness = look_.sharpness;  // set_sharpness's
         if (lookSet_ && std::memcmp(&next, &look_, sizeof(Look)) == 0)
             return;
         simqvfr::logf("rf2 look: feather %.0f%%, corner radius %.0f%%, outline %s", next.feather * 100, next.corner * 100,
                       outline ? "on" : "off");
         lookSet_ = true;
         look_ = next;
+    }
+    // The focus view's sharpening (the ini's sharpen_percent / 100: CAS's sharpness, 0..1; 0 off), live from the layer's
+    // thread like set_look.
+    void set_sharpness(double sharpness) {
+        const float s = static_cast<float>(std::clamp(sharpness, 0.0, 1.0));
+        std::lock_guard<std::mutex> lock(lookMutex_);
+        look_.sharpness = s;
     }
 
     // `resolved` (subresource `sub`): the eye's resolved scene, the layout's size, single-sampled; `format`: the resolve's
