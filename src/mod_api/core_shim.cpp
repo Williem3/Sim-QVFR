@@ -16,6 +16,7 @@
 #include "../engine/framegen_wanted.h"
 #include "../engine/nvapi_stereo.h"
 #include "../games/identity_adapter.h"
+#include "../games/game_notice.h"
 #include "../games/qvfr_off.h"
 #include "../engine/multi_view_shaders.h"
 #include "../log.h"
@@ -64,6 +65,7 @@ SQVFR_EXTENSION(diagnostics_ext, SqvfrExtDiagnostics, SQVFR_EXT_DIAGNOSTICS)
 SQVFR_EXTENSION(switches_ext, SqvfrExtSwitches, SQVFR_EXT_SWITCHES)
 SQVFR_EXTENSION(counters_ext, SqvfrExtMultiViewCounters, SQVFR_EXT_MULTI_VIEW_COUNTERS)
 SQVFR_EXTENSION(nvapi_shaders_ext, SqvfrExtNvapiShaders, SQVFR_EXT_NVAPI_SHADERS)
+SQVFR_EXTENSION(notice_ext, SqvfrExtNotice, SQVFR_EXT_NOTICE)
 #undef SQVFR_EXTENSION
 // `table()->field(...)`, or `fallback` without the extension.
 #define SQVFR_EXT(table, field, fallback, ...) (table() ? table()->field(__VA_ARGS__) : (fallback))
@@ -404,6 +406,14 @@ int eye_off() { return SQVFR_CALL(eye_off, kEyeOffNone); }
 uint64_t car_lighting_current_bits() {
     return SQVFR_EXT(switches_ext, car_lighting_bits, car_lighting_bits(CarLighting{}));
 }
+
+// ---- games/game_notice.h: a game's notice in the headset, the core's card (an older core: none) ----
+
+namespace games {
+void game_notice(const char* titleUtf8, const char* linesUtf8, uint32_t ms) {
+    SQVFR_EXT_DO(notice_ext, show, titleUtf8, linesUtf8, ms);
+}
+}  // namespace games
 
 // ---- games/identity_adapter.h: its one out-of-line method (adapters.cpp in the core; no local analysis in a mod) ----
 

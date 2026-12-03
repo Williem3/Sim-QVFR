@@ -36,7 +36,7 @@ struct State {
     bool ngxTried = false, ngxOff = false;  // NGX: tried to start; given up for the session
     unsigned width = 0, height = 0, outWidth = 0, outHeight = 0;
     int preset = 0;
-    DXGI_FORMAT colourFormat = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT colourFormat = DXGI_FORMAT_UNKNOWN, outFormat = DXGI_FORMAT_UNKNOWN;
     Slot slots[2];
     ComPtr<ID3D11ComputeShader> inputs;
     ComPtr<ID3D11Buffer> params;
@@ -92,6 +92,12 @@ bool make(ID3D11Device* device, ComPtr<ID3D11Texture2D>& t, unsigned w, unsigned
     return SUCCEEDED(device->CreateTexture2D(&td, nullptr, &t));
 }
 
+DXGI_FORMAT typed(DXGI_FORMAT f);
+}  // namespace
+DXGI_FORMAT focus_dlaa_output_format(DXGI_FORMAT colour, DXGI_FORMAT asked) {
+    return typed(asked != DXGI_FORMAT_UNKNOWN ? asked : colour);
+}
+namespace {
 DXGI_FORMAT typed(DXGI_FORMAT f) {
     switch (f) {
         case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -128,10 +134,10 @@ bool ensure_inputs(ID3D11Device* device, const FocusDlaaFrame& f) {
     }
     D3D11_TEXTURE2D_DESC cd{};
     f.colour->GetDesc(&cd);
-    const DXGI_FORMAT format = typed(cd.Format);
+    const DXGI_FORMAT format = typed(cd.Format), outFormat = focus_dlaa_output_format(cd.Format, f.outFormat);
     const unsigned ow = f.outWidth ? f.outWidth : f.width, oh = f.outHeight ? f.outHeight : f.height;
     if (d.width == f.width && d.height == f.height && d.outWidth == ow && d.outHeight == oh && d.preset == f.preset &&
-        d.colourFormat == format && d.slots[0].depth && d.slots[1].depth)
+        d.colourFormat == format && d.outFormat == outFormat && d.slots[0].depth && d.slots[1].depth)
         return true;
     release_slots();  // a new size, mode or preset: new features (no history)
     d.width = f.width;
@@ -140,11 +146,12 @@ bool ensure_inputs(ID3D11Device* device, const FocusDlaaFrame& f) {
     d.outHeight = oh;
     d.preset = f.preset;
     d.colourFormat = format;
+    d.outFormat = outFormat;
     const UINT rw = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
     for (Slot& s : d.slots)
         if (!make(device, s.depth, f.width, f.height, DXGI_FORMAT_R32_FLOAT, rw) ||
             !make(device, s.vectors, f.width, f.height, DXGI_FORMAT_R16G16_FLOAT, rw) ||
-            !make(device, s.output, ow, oh, format, rw | D3D11_BIND_RENDER_TARGET) ||
+            !make(device, s.output, ow, oh, outFormat, rw | D3D11_BIND_RENDER_TARGET) ||
             FAILED(device->CreateUnorderedAccessView(s.depth.Get(), nullptr, &s.depthUav)) ||
             FAILED(device->CreateUnorderedAccessView(s.vectors.Get(), nullptr, &s.vectorsUav))) {
             d.inputsOff = true;
@@ -194,9 +201,9 @@ bool ensure_features(ID3D11Device* device, ID3D11DeviceContext* context, const F
             return false;
         }
         ++d.totals.featuresMade;
-        simqvfr::logf("acc focus dlaa: view %d's feature made: %s %ux%u -> %ux%u, preset %d, colour format %d, reversed depth "
-                      "(%.0f ms)", e, f.width == d.outWidth && f.height == d.outHeight ? "DLAA" : "super resolution", f.width,
-                      f.height, d.outWidth, d.outHeight, d.preset, static_cast<int>(d.colourFormat),
+        simqvfr::logf("acc focus dlaa: view %d's feature made: %s %ux%u -> %ux%u, preset %d, colour format %d, output format "
+                      "%d, reversed depth (%.0f ms)", e, f.width == d.outWidth && f.height == d.outHeight ? "DLAA" : "super resolution", f.width,
+                      f.height, d.outWidth, d.outHeight, d.preset, static_cast<int>(d.colourFormat), static_cast<int>(d.outFormat),
                       (t1.QuadPart - t0.QuadPart) * 1000.0 / hz.QuadPart);
         if (e == 1)
             simqvfr::logf("acc focus dlaa: nvngx_dlss.dll in use: %ls",
@@ -310,5 +317,7 @@ void focus_dlaa_stop(ID3D11Device*) {
 }
 
 FocusDlaaTotals focus_dlaa_totals() { return d.totals; }
+
+DXGI_FORMAT focus_dlaa_made_output_format() { return d.slots[0].output ? d.outFormat : DXGI_FORMAT_UNKNOWN; }
 
 }  // namespace acc

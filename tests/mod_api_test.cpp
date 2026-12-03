@@ -32,6 +32,7 @@
 #include "mod_api/adapter_mod.h"
 #include "mod_api/host_services.h"
 #include "mod_api/mod_ext.h"
+#include "games/game_notice.h"
 #include "mod_api/mod_loader.h"
 #include "mod_api/mod_trust.h"
 #include "sha256_file.h"
@@ -1052,10 +1053,24 @@ void host_table_filled() {
         sw->note_scene_frame();
         check(simqvfr::scene_frames() == frames + 1, "note_scene_frame through the host counts in the core");
     }
+    {  // a game's notice through the host (games/game_notice.h): the layer takes the latest once
+        const auto* n = static_cast<const SqvfrExtNotice*>(own.extension(&own, SQVFR_EXT_NOTICE, SQVFR_EXT_NOTICE_VERSION));
+        unsigned seen = 0;
+        simqvfr::games::GameNotice before;
+        simqvfr::games::game_notice_take(seen, before);
+        bool shown = false;
+        if (n && n->show) {
+            n->show("ACC fixes ON", "automatic A/B\nframe 1800", 2500);
+            simqvfr::games::GameNotice got;
+            shown = simqvfr::games::game_notice_take(seen, got) && got.title == L"ACC fixes ON" && got.lines.size() == 2 &&
+                    got.lines[1] == L"frame 1800" && got.ms == 2500 && !simqvfr::games::game_notice_take(seen, got);
+        }
+        check(shown, "sqvfr.notice: a first-party mod's headset notice reaches the core's queue, taken once");
+    }
     static SqvfrHost community = simqvfr::mod_api::host_table();
     community.modId = "outsider";
     const char* internals[] = {SQVFR_EXT_DIAGNOSTICS, SQVFR_EXT_SWITCHES, SQVFR_EXT_AFTERMATH, SQVFR_EXT_PASS_CENSUS,
-                               SQVFR_EXT_MULTI_VIEW_COUNTERS};
+                               SQVFR_EXT_MULTI_VIEW_COUNTERS, SQVFR_EXT_NOTICE};
     bool none = true;
     for (const char* name : internals)
         none = none && !community.extension(&community, name, 1);
