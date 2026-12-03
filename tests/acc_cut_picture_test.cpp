@@ -8,6 +8,7 @@
 //   - the brightness probe on WARP (api_focus_test_picture: the probe's own compute pass and readback): a picture with a
 //     darkened right eye and one with a black periphery each give the "was, now" picture line; an even one does not.
 //   - the picture window, the mirrors' window, the step pictures' names, sizes and budget, the constant dump line.
+#include <windows.h>
 #include <d3d11.h>
 #include <wrl/client.h>
 
@@ -313,6 +314,22 @@ int SIM_QVFR_TEST_MAIN() {
         check(wall.find("with the mirror View 0.200/0.200 (2), without 0.450/0.450 (2)") != std::string::npos &&
                   wall.find("focus L 56% darker on frames with the mirror View") != std::string::npos,
               "the focus views darker on the mirror's frames: split in the picture line and named in a was, now line");
+        // the finalisation: every settings resilience fix ON with its key absent (an ini with none of them), the trace and
+        // the guided steps off
+        {
+            wchar_t tmp[MAX_PATH] = {};
+            GetTempPathW(MAX_PATH, tmp);
+            const std::wstring ini = std::wstring(tmp) + L"sqvfr-acc-defaults-" + std::to_wstring(GetCurrentProcessId()) + L".ini";
+            if (FILE* f = nullptr; _wfopen_s(&f, ini.c_str(), L"wb") == 0 && f) {
+                std::fputs("[experiment]\nmode=views4\n", f);
+                std::fclose(f);
+            }
+            const acc::ApiFocusConfig c = acc::api_focus_config(ini.c_str());
+            DeleteFileW(ini.c_str());
+            check(c.sceneColourAnyFormat && c.toneAnyFinalFormat && c.toneNoGapTarget && c.toneSingleClaim && c.cutUvRewrite &&
+                      c.mirrorStaleView && c.dlaaOutputFormat && c.settingsAbSeconds == 0,
+                  "with no key every fix is ON and no A/B runs (acc_room_no_dlss: adapter.cpp, default 1)");
+        }
         // F5: ACC's hang watch 60 s (its first OpenXR session lives about 30 s without a frame)
         check(simqvfr::games::adapter_for(&acc::kGame).hang_watch_s() == 60, "ACC's hang watch waits 60 s for a frame");
         const float f[3] = {0.5f, 0, 1.25f};

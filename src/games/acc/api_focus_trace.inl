@@ -898,7 +898,7 @@ void start() {
     abCutUv = fixCutUv.load(std::memory_order_relaxed);
     abMirrorStale = fixMirrorStale.load(std::memory_order_relaxed);
     abDlaaOut = fixDlaaOutFormat.load(std::memory_order_relaxed);
-    if (config.settingsAbSeconds) {
+    if (config.settingsAbSeconds && on && stepsWanted) {  // (the A/B flips the fixes only while the guided steps run)
         ab.start(config.settingsAbSeconds, qpc_ms());
         st::log("acc pipeline: the fixes' A/B (acc_settings_ab_seconds=" + std::to_string(config.settingsAbSeconds) +
                 "): ON now (scene colour any format " + (abScene ? "1" : "0") + ", tone any final format " +

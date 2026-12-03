@@ -101,6 +101,36 @@ void write(const fs::path& p, const std::string& text) {
 
 int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc > 2 && std::string(argv[2]) == "defaults") {  // a normal package: the fixes ON by their defaults
+        const fs::path folder = argv[1];
+        wchar_t tmp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmp);
+        const fs::path launch = fs::path(tmp) / (L"sqvfr-keys-defaults-" + std::to_wstring(GetCurrentProcessId()) + L".ini");
+        check(simqvfr::launcher::launch_game_settings((folder / L"sim-qvfr.ini").wstring(), L"acc", launch.wstring()),
+              "the launch settings made from the package's sim-qvfr.ini");
+        // each fix as api_focus_config / the adapter read it: the key's value, else its default (1)
+        std::string line;
+        bool allOn = true;
+        for (const wchar_t* k : {L"acc_scene_colour_any_format", L"acc_tone_any_final_format", L"acc_tone_no_gap_target",
+                                 L"acc_tone_single_claim", L"acc_room_no_dlss", L"acc_cut_uv_rewrite", L"acc_mirror_stale_view",
+                                 L"acc_dlaa_output_format"}) {
+            wchar_t v[32] = {};
+            GetPrivateProfileStringW(L"experiment", k, L"(absent: default 1)", v, 32, launch.c_str());
+            const int on = GetPrivateProfileIntW(L"experiment", k, 1, launch.c_str());
+            allOn = allOn && on != 0;
+            line += (line.empty() ? "" : ", ") + narrow(k) + "=" + narrow(v);
+        }
+        const int trace = GetPrivateProfileIntW(L"experiment", L"acc_settings_trace", 0, launch.c_str()),
+                  steps = GetPrivateProfileIntW(L"experiment", L"acc_settings_steps", 0, launch.c_str()),
+                  ab = GetPrivateProfileIntW(L"experiment", L"acc_settings_ab_seconds", 0, launch.c_str());
+        DeleteFileW(launch.c_str());
+        std::printf("     %s: %s; acc_settings_trace=%d acc_settings_steps=%d acc_settings_ab_seconds=%d\n", argv[1], line.c_str(), trace,
+                    steps, ab);
+        check(allOn, "every settings resilience fix resolves ON for the game");
+        check(!trace && !steps && !ab, "the trace, the guided steps and the A/B off");
+        std::printf("%s (%d failed)\n", failures ? "FAILED" : "passed", failures);
+        return failures ? 1 : 0;
+    }
     if (argc > 1) {  // a package
         const fs::path folder = argv[1];
         const auto req = requires_of(folder);

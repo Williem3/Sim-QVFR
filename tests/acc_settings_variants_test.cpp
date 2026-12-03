@@ -406,6 +406,7 @@ int run_variant(const std::string& name, bool fixesOff) {
     config.toneSingleClaim = !fixesOff;
     config.cutUvRewrite = !fixesOff && !noUv;  // (phase 6: acc_cut_uv_rewrite, off for the -nouv runs)
     config.mirrorStaleView = !fixesOff && name.find("-nofix") == std::string::npos;  // (phase 7: acc_mirror_stale_view)
+    config.dlaaOutputFormat = !fixesOff;  // (phase 8: acc_dlaa_output_format)
     if (!acc::api_focus_start(device.Get(), config)) {
         std::printf("SETUP api_focus_start failed\n");
         return 3;

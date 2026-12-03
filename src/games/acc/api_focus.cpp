@@ -618,18 +618,18 @@ std::atomic<bool> fixToneNoGap{true}, fixToneSingle{true};
 // normalised values too: its output ratios (FSR's upscale: W/O, 0.5 W/O - 0.5 + X1, O/W), the right eye's centre in
 // pixels (X1 + W/2: UE's ScreenPosToViewportBias) and the right eye's UV minimum beside its maximum (X1/BW = 0.5, which
 // is never mapped alone). cutOutput: each eye's size as the layer is handed it (api_focus_atlas), the O of those ratios.
-std::atomic<bool> fixCutUv{false};
+std::atomic<bool> fixCutUv{true};
 // Phase 7 (2026-12-02 accset5: the focus area showed bare sky on ACC's mirror frames at the lowest Mirrors quality, those
 // frames' prepass redraws 176 of 253), [experiment] acc_mirror_stale_view (flipped with the others): a View that is no
 // eye's bound only in the pixel stage of a draw with no pixel shader (a depth-only prepass draw after the mirror's base
 // pass left its View there) doesn't make the draw "another View's": the draw is redrawn for the focus views.
-std::atomic<bool> fixMirrorStale{false};
+std::atomic<bool> fixMirrorStale{true};
 // Phase 8 (2026-12-02 accset6, the focus area black at Effects below Epic with DLSS): ACC's scene colour is R11G11B10 there
 // while its DLSS output stays R16G16B16A16; our DLSS output took the scene colour's format, and its copy into the twin of
 // ACC's DLSS output (which ACC's post chain reads for the focus views) was refused: "ACC's DLSS output twin (format 10)
 // can't take the focus DLAA image (format 26)", the twin never written, the focus views black. [experiment]
 // acc_dlaa_output_format (flipped with the others): our DLSS output made in the format of ACC's DLSS output's twin.
-std::atomic<bool> fixDlaaOutFormat{false};
+std::atomic<bool> fixDlaaOutFormat{true};
 float cutOutput[2] = {0, 0};
 uint64_t toneClaimFrame[2] = {~0ull, ~0ull};  // the frame each eye's eye-size tone pass was last taken in (second claims counted)
 // The room lost after it fitted (room_fits): MVR off from then; told in the headset once it has stayed off 5 s
@@ -7112,10 +7112,15 @@ void copy_dlaa_into_outputs(ID3D11DeviceContext* context) {
         twin->GetDesc(&td);
         out->GetDesc(&od);
         if (typeless_family(od.Format) != typeless_family(td.Format)) {
-            ++totals.dlssTwinRefused;  // (phase 8: per window in the ledger; the line below is logged twice a session)
-            if (dlssTwinLogged++ < 2)
-                simqvfr::logf("acc api focus: ACC's DLSS output twin (format %d) can't take the focus DLAA image (format %d)",
-                              static_cast<int>(td.Format), static_cast<int>(od.Format));
+            ++totals.dlssTwinRefused;  // (phase 8: per window in the ledger)
+            // Always logged once per pair of formats a session (accset4-6: a shared counter capped it and the refusal
+            // that blackened the focus views at Effects below Epic went unlogged for two runs)
+            static std::set<std::pair<int, int>> refusedPairs;
+            if (refusedPairs.insert({static_cast<int>(td.Format), static_cast<int>(od.Format)}).second)
+                simqvfr::logf("acc api focus: ACC's DLSS output twin (format %d) can't take the focus DLAA image (format %d): "
+                              "the focus views read an image never written (acc_dlaa_output_format=%d)",
+                              static_cast<int>(td.Format), static_cast<int>(od.Format),
+                              fixDlaaOutFormat.load(std::memory_order_relaxed) ? 1 : 0);
             continue;
         }
         // Where in the twin: each evaluation writes its own texture at its output corner (0,0 for both eyes, 12:04), and
@@ -14280,9 +14285,21 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     c.toneNoGapTarget = GetPrivateProfileIntW(L"experiment", L"acc_tone_no_gap_target", 1, ini) != 0;
     c.toneSingleClaim = GetPrivateProfileIntW(L"experiment", L"acc_tone_single_claim", 1, ini) != 0;
     // Phase 6 (default 0, flipped with the others): the cut rewrites the eye's normalised values (fixCutUv)
-    c.cutUvRewrite = GetPrivateProfileIntW(L"experiment", L"acc_cut_uv_rewrite", 0, ini) != 0;
-    c.mirrorStaleView = GetPrivateProfileIntW(L"experiment", L"acc_mirror_stale_view", 0, ini) != 0;
-    c.dlaaOutputFormat = GetPrivateProfileIntW(L"experiment", L"acc_dlaa_output_format", 0, ini) != 0;
+    // The settings resilience fixes, proven in the accset7 headset run (2026-12-02): every one ON by default; each key
+    // stays as an off switch for debugging (=0), the A/B flips them only while the guided steps run. In one place:
+    //   acc_scene_colour_any_format  scene colour known by identity in R11G11B10 too (Effects below Epic)
+    //   acc_tone_any_final_format    a 10-bit final (tone) image composed into the atlas by a draw
+    //   acc_tone_no_gap_target       ACC's final image two eyes wide with no gap (AA at TAA, FSR's output)
+    //   acc_tone_single_claim        one eye-size tone pass per eye a frame (FSR's FXAA not taken for it)
+    //   acc_room_no_dlss             (adapter.cpp) the layer's room without ACC's DLSS: MVR with DLSS off and with FSR
+    //   acc_cut_uv_rewrite           the cut rewrites the eye's normalised values (FSR's upscale, the right eye's centre
+    //                                and edges: the right eye dark, FSR's periphery missing)
+    //   acc_mirror_stale_view        a View left only in the pixel stage of a depth-only draw into the eye depth isn't
+    //                                another View's (ACC's mirror frames)
+    //   acc_dlaa_output_format       our DLSS output in ACC's DLSS output's format (the focus area black at R11G11B10)
+    c.cutUvRewrite = GetPrivateProfileIntW(L"experiment", L"acc_cut_uv_rewrite", 1, ini) != 0;
+    c.mirrorStaleView = GetPrivateProfileIntW(L"experiment", L"acc_mirror_stale_view", 1, ini) != 0;
+    c.dlaaOutputFormat = GetPrivateProfileIntW(L"experiment", L"acc_dlaa_output_format", 1, ini) != 0;
     // Phase 7 (P1): every [experiment] acc_* key as this process read it, and from which file (accset5: a key set in the
     // per-game copy, which a launch doesn't read for [experiment], never reached the game)
     {

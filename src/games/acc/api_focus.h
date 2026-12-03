@@ -174,13 +174,13 @@ struct ApiFocusConfig {
     bool toneSingleClaim = true;
     // Phase 6 ([experiment] acc_cut_uv_rewrite, default 0; flipped with the others): the cut rewrites the eye's
     // normalised values (output ratios, the right eye's centre in pixels, its UV minimum beside its maximum)
-    bool cutUvRewrite = false;
+    bool cutUvRewrite = true;
     // Phase 7 ([experiment] acc_mirror_stale_view, default 0; flipped with the others): a View that is no eye's, bound
     // only in the pixel stage of a draw with no pixel shader, doesn't make the draw another View's (ACC's mirror frames)
-    bool mirrorStaleView = false;
+    bool mirrorStaleView = true;
     // Phase 8 ([experiment] acc_dlaa_output_format, default 0; flipped with the others): our DLSS output in the format of
     // ACC's DLSS output (R16G16B16A16 while ACC's scene colour is R11G11B10 at Effects below Epic)
-    bool dlaaOutputFormat = false;
+    bool dlaaOutputFormat = true;
     // [experiment] acc_settings_ab_seconds (default 0: off): both fixes flipped together every this many seconds (on,
     // off, on, ...), each flip logged, shown in the headset and captured once; the ledger's fixes= says which.
     unsigned settingsAbSeconds = 0;
