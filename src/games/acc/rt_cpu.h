@@ -357,22 +357,24 @@ struct DiffNotes {
 // ---- Round 5 (2026-12-03, acccpu2): the pure parts, checked offline (tests/acc_rt_round5_test.cpp) ----------------
 
 // [experiment] acc_rt_ab=3: three phases, 10 s each (the first 10 frames after a switch left out), so traffic
-// differences average out: 0 "All cuts OFF" (rounds 1-5 off), 1 "Rounds 1-4" (round 5 off), 2 "Round 5 ON".
+// differences average out. acccpu3: every phase runs rounds 1-5; 0 "Round 5" (acc_rt_fog_twin_keep and
+// acc_rt_state_once off), 1 "plus fog keep", 2 "plus state once" (both on). (acccpu2's phases were "All cuts OFF",
+// "Rounds 1-4", "Round 5 ON".)
 constexpr double kRound5PhaseMs = 10000;
 constexpr int kRound5Settle = 10;
 constexpr int kRound5Phases = 3;
 inline const char* round5_phase_name(int phase) {
-    return phase == 0 ? "All cuts OFF" : phase == 1 ? "Rounds 1-4" : "Round 5 ON";
+    return phase == 0 ? "Round 5" : phase == 1 ? "plus fog keep" : "plus state once";
 }
-// The cuts each phase runs: rounds 1-4 (and round 4's sticky MVR) from phase 1, round 5 in phase 2 only
+// What each phase runs: the cuts and round 5 in all three, fog keep from phase 1, state once in phase 2
 struct Round5Phase {
-    bool cuts = true, round5 = true;
+    bool cuts = true, round5 = true, fogKeep = true, stateOnce = true;
 };
 inline Round5Phase round5_phase(int phase) {
     switch (phase) {
-        case 0: return {false, false};
-        case 1: return {true, false};
-        default: return {true, true};
+        case 0: return {true, true, false, false};
+        case 1: return {true, true, true, false};
+        default: return {true, true, true, true};
     }
 }
 
@@ -527,14 +529,19 @@ struct LoadBuckets {
 };
 
 // The run's self-check for round 5 (acc_rt_ab=3): fix k's uses in each phase (round5_phase_name): 0 clock_lean,
-// 1 dispatch_cut, 2 upload_ring, 3 upload_topup, 4 layout_fast, 5 fog_twin_keep; and in every phase the light gates and
-// the exact compare ran ("acc rt light gates:", "acc rt exact:"). upload_ring: default 0 (left out of this build), not
-// required. fog_twin_keep: used only where a fog volume's twin changes size within a frame (not every track or setting
-// does), so not required to run; it must not run outside "Round 5 ON".
+// 1 dispatch_cut, 2 upload_ring, 3 upload_topup, 4 layout_fast, 5 fog_twin_keep, 6 state_once; and in every phase the
+// light gates and the exact compare ran ("acc rt light gates:", "acc rt exact:"). upload_ring: default 0 (left out of
+// this build), not required. fog_twin_keep: used only where a fog volume's twin changes size within a frame (not every
+// track or setting does), so not required to run. Each fix must run only in its phases (round5_fix_in_phase):
+// fog_twin_keep from "plus fog keep", state_once in "plus state once" (required there), the rest in all three.
+inline bool round5_fix_in_phase(int k, int phase) {
+    const Round5Phase p = round5_phase(phase);
+    return k == 5 ? p.fogKeep : k == 6 ? p.stateOnce : p.cuts && p.round5;
+}
 struct Round5TestFacts {
     int abMode = 0;
     unsigned phasesDone = 0;  // bits 0-2
-    static constexpr int kFixes = 6;
+    static constexpr int kFixes = 7;
     uint64_t uses[3][kFixes] = {};
     uint64_t gates[3] = {}, exact[3] = {};  // light gates run and exact compares made, by phase
     bool keys[kFixes] = {};
@@ -544,7 +551,8 @@ struct Round5TestFacts {
 inline std::string round5_test_problems(const Round5TestFacts& f) {
     static const char* const kFix[Round5TestFacts::kFixes] = {"acc_rt_clock_lean",   "acc_rt_dispatch_cut",
                                                              "acc_rt_upload_ring",  "acc_rt_upload_topup",
-                                                             "acc_rt_layout_fast",  "acc_rt_fog_twin_keep"};
+                                                             "acc_rt_layout_fast",  "acc_rt_fog_twin_keep",
+                                                             "acc_rt_state_once"};
     const auto required = [](int k) { return k != 2 && k != 5; };  // (upload_ring left out; fog_twin_keep: when asked)
     std::string out;
     const auto add = [&out](const std::string& s) { out += (out.empty() ? "" : "; ") + s; };
@@ -571,13 +579,15 @@ inline std::string round5_test_problems(const Round5TestFacts& f) {
         if (!f.exact[ph])
             add(std::string("no exact compare in \"") + round5_phase_name(ph) + "\"");
     }
-    for (int k = 0; k < Round5TestFacts::kFixes; ++k) {
-        for (int ph = 0; ph < 2; ++ph)
-            if (f.uses[ph][k])
-                add(std::string(kFix[k]) + " ran in \"" + round5_phase_name(ph) + "\"");
-        if (f.keys[k] && required(k) && !f.uses[2][k])
-            add(std::string(kFix[k]) + " didn't run in \"Round 5 ON\"");
-    }
+    for (int k = 0; k < Round5TestFacts::kFixes; ++k)
+        for (int ph = 0; ph < 3; ++ph) {
+            if (!round5_fix_in_phase(k, ph)) {
+                if (f.uses[ph][k])
+                    add(std::string(kFix[k]) + " ran in \"" + round5_phase_name(ph) + "\"");
+            } else if (f.keys[k] && required(k) && !f.uses[ph][k]) {
+                add(std::string(kFix[k]) + " didn't run in \"" + round5_phase_name(ph) + "\"");
+            }
+        }
     return out;
 }
 
@@ -731,6 +741,99 @@ struct ChangedFloats {
         if (idx.size() > top)
             out += ", " + std::to_string(idx.size() - top) + " more floats";
         return out.empty() ? "none" : out;
+    }
+};
+
+// ---- acccpu3 change A (2026-12-03): [experiment] acc_rt_state_once, the pure part (tests/acc_rt_state_once_test.cpp) --
+// The cut's bound-state path decided once per state, not once per draw. The old way set the cut's constant buffers
+// (the slots whose cut copy differs from the game's), fog views and viewports before each draw and put the game's back
+// after it. Now the state a draw set is left in the context, the next draw sets only the slots whose wanted binding
+// differs from what the context holds, and the game's own go back only before something else reads the context (a
+// draw we don't cut, the focus views' redraw, a dispatch, a clear, our own work, the frame's end).
+// StateMirror tracks what the context holds in the cut's slots: the game's own (as the game bound them, which the
+// caller tracks) except where `ours` marks the cut's left there. A game bind over a slot puts the game's in it: that
+// slot is the game's again (game_binds), so the next draw sets the cut's there again even when the game re-bound the
+// very buffer it had (the mirror never assumes the slot still holds ours). N slots in each of two stages (VS, PS), and
+// up to 32 views (the pixel shader's: the fog volumes).
+template <int N>
+struct StateMirror {
+    static_assert(N >= 1 && N <= 32, "slots in a 32-bit mask");
+    const void* held[2][N] = {};   // the cut's binding left in slot i (where ours[st] has bit i)
+    uint32_t ours[2] = {};
+    const void* heldView[32] = {};
+    uint32_t oursViews = 0;
+    struct Range {
+        int lo = N, hi = 0;  // the slots to set: [lo, hi) (lo >= hi: none)
+        bool empty() const { return lo >= hi; }
+    };
+    // What slot i of stage st holds now (`game`: the game's own bindings of that stage)
+    const void* now(int st, int i, const void* const* game) const {
+        return (ours[st] >> i) & 1u ? held[st][i] : game[i];
+    }
+    // A draw wants `want` bound (the old way's binding: the cut's copy where it has one, else the game's own): the
+    // range of slots to set (set them to want[lo..hi): a slot inside that already holds its want is set to the same),
+    // and the mirror as it will be once they are set.
+    Range want_slots(int st, const void* const* want, const void* const* game) {
+        Range r;
+        for (int i = 0; i < N; ++i)
+            if (want[i] != now(st, i, game)) {
+                if (r.lo == N)
+                    r.lo = i;
+                r.hi = i + 1;
+            }
+        for (int i = r.lo; i < r.hi; ++i) {
+            if (want[i] != game[i]) {
+                ours[st] |= 1u << i;
+                held[st][i] = want[i];
+            } else {
+                ours[st] &= ~(1u << i);
+            }
+        }
+        return r;
+    }
+    // View slot i wanted as `want` (`game`: the game's view there): true when it must be set (the mirror then as set)
+    bool want_view(int i, const void* want, const void* game) {
+        const void* cur = (oursViews >> i) & 1u ? heldView[i] : game;
+        if (want == cur)
+            return false;
+        if (want != game) {
+            oursViews |= 1u << i;
+            heldView[i] = want;
+        } else {
+            oursViews &= ~(1u << i);
+        }
+        return true;
+    }
+    // The game binds `count` slots from `start` of stage st (or views): its own are there now
+    static uint32_t span(unsigned start, unsigned count, unsigned limit) {
+        if (start >= limit || !count)
+            return 0;
+        const unsigned end = start + count < limit ? start + count : limit;
+        const uint64_t bits = ((uint64_t(1) << end) - 1) & ~((uint64_t(1) << start) - 1);
+        return static_cast<uint32_t>(bits);
+    }
+    void game_binds(int st, unsigned start, unsigned count) { ours[st] &= ~span(start, count, N); }
+    void game_binds_views(unsigned start, unsigned count) { oursViews &= ~span(start, count, 32); }
+    // ClearState: nothing of ours (or the game's) left bound
+    void cleared() { ours[0] = ours[1] = oursViews = 0; }
+    bool any() const { return (ours[0] | ours[1] | oursViews) != 0; }
+    // Putting the game's back: the range of stage st to set to the game's own (empty: none), the mirror then clear
+    Range put_back(int st) {
+        Range r;
+        const uint32_t m = ours[st];
+        ours[st] = 0;
+        for (int i = 0; i < N; ++i)
+            if ((m >> i) & 1u) {
+                if (r.lo == N)
+                    r.lo = i;
+                r.hi = i + 1;
+            }
+        return r;
+    }
+    uint32_t put_back_views() {
+        const uint32_t m = oursViews;
+        oursViews = 0;
+        return m;
     }
 };
 

@@ -43,26 +43,33 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
         log = ss.str().substr(before.size() <= ss.str().size() ? before.size() : 0);
     }
     const auto has = [&log](const char* text) { return log.find(text) != std::string::npos; };
-    check(has("acc rt ab: All cuts OFF from frame"), "the A/B starts at \"All cuts OFF\"");
-    check(has("acc rt ab: Rounds 1-4 from frame"), "then \"Rounds 1-4\"");
-    check(has("acc rt ab: Round 5 ON from frame"), "then \"Round 5 ON\"");
-    check(has("rounds 1-4 save 1.000 ms a frame") && has("round 5 1.000 ms more"),
-          "\"so far\" reports what rounds 1-4 and round 5 save apart");
+    check(has("acc rt ab: Round 5 from frame"), "the A/B starts at \"Round 5\"");
+    check(has("acc rt ab: plus fog keep from frame"), "then \"plus fog keep\"");
+    check(has("acc rt ab: plus state once from frame"), "then \"plus state once\"");
+    check(has("fog keep saves 1.000 ms a frame") && has("state once 1.000 ms more"),
+          "\"so far\" reports what fog keep and state once save apart");
     check(has("acc rt round 5: keys now"), "\"acc rt round 5:\" written");
     check(has("acc rt dispatch cut: 40.0 dispatch hooks a frame"), "\"acc rt dispatch cut:\" written");
     check(has("acc rt per-eye redraw: 300.0 a frame") && has("lights 4.0"), "\"acc rt per-eye redraw:\" with its kinds");
     check(has("acc rt load buckets: this window") && has("<600 draws: "), "\"acc rt load buckets:\" for the window");
-    check(has("acc rt load buckets: by A/B phase since the start: All cuts OFF: "), "\"acc rt load buckets:\" by phase");
-    check(has("acc rt per 1000 draws: since the start, by A/B phase: All cuts OFF: 300 frames"),
+    check(has("acc rt load buckets: by A/B phase since the start: Round 5: "), "\"acc rt load buckets:\" by phase");
+    check(has("acc rt per 1000 draws: since the start, by A/B phase: Round 5: 300 frames"),
           "\"acc rt per 1000 draws:\" by phase");
-    check(has("acc rt light gates: since the start: All cuts OFF: 1 gate frames; depth 1 runs, agree mean 99.90%"),
+    check(has("acc rt light gates: since the start: Round 5: 1 gate frames; depth 1 runs, agree mean 99.90%"),
           "\"acc rt light gates:\" by phase");
-    check(has("acc rt exact: since the start: All cuts OFF: 1 exact frames, 1200 buffers compared"), "\"acc rt exact:\" by phase");
-    check(has("acc rt exact: differs (1 of the first 10): a focus view, lights, eye 0, 8 bytes, path layout (Round 5 ON): "
+    check(has("acc rt exact: since the start: Round 5: 1 exact frames, 1200 buffers compared"), "\"acc rt exact:\" by phase");
+    check(has("acc rt exact: differs (1 of the first 10): a focus view, lights, eye 0, 8 bytes, path layout (plus state once): "
               "1 floats differ: [1] exact 2 bound 2.5"),
           "\"acc rt exact: differs\" names the buffer, its path, its phase and the floats");
     check(has("acc rt check: round5"), "\"acc rt check: round5\" written");
     // acccpu3's lines
+    check(has("acc rt state once: 700.0 draws a frame") && has("500.0 reused") && has("450.0 with the slot work left out") &&
+              has("600.0 put-backs left out (the old way 700.0, made 100.0: a new signature 60.0, the focus views' redraw 40.0)") &&
+              has("2.0 fell back (exact frame 2.0") && has("check: 1 compared, differ 0"),
+          "\"acc rt state once:\" draws, reused, put-backs left out with reasons, fallbacks, the check");
+    check(has("uses by phase, clock_lean/dispatch_cut/upload_ring/upload_topup/layout_fast/fog_twin_keep/state_once"),
+          "\"acc rt test:\" lists state_once's uses");
+    check(has("acc rt test: valid"), "\"acc rt test:\" valid for the dry run's phases");
     check(has("acc rt fog twins: 4.00 made a frame, 2.00 kept"), "\"acc rt fog twins:\" made and kept a frame");
     check(has("acc rt focus passes: AO: ACC drew it for the eyes 2.00 times a frame; the focus views got it resampled from the eye 2.00"),
           "\"acc rt focus passes:\" AO drawn for the eyes and resampled into the focus views");

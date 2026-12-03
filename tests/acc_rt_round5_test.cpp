@@ -44,13 +44,18 @@ int dirty_scalar(const uint32_t* a, const uint32_t* b, size_t n, size_t most, st
 
 int SIM_QVFR_TEST_MAIN(int, char**) {
     using namespace acc::rt;
-    // The phases: every cut off, rounds 1-4, all five
-    check(round5_phase(0).cuts == false && round5_phase(0).round5 == false, "phase 0 \"All cuts OFF\": no cut, no round 5");
-    check(round5_phase(1).cuts && !round5_phase(1).round5, "phase 1 \"Rounds 1-4\": rounds 1-4, round 5 off");
-    check(round5_phase(2).cuts && round5_phase(2).round5, "phase 2 \"Round 5 ON\": all of them");
-    check(std::string(round5_phase_name(0)) == "All cuts OFF" && std::string(round5_phase_name(1)) == "Rounds 1-4" &&
-              std::string(round5_phase_name(2)) == "Round 5 ON",
+    // The phases (acccpu3): round 5 in all three; fog keep from phase 1; state once in phase 2
+    for (int ph = 0; ph < 3; ++ph)
+        check(round5_phase(ph).cuts && round5_phase(ph).round5, "every phase runs the cuts and round 5");
+    check(!round5_phase(0).fogKeep && !round5_phase(0).stateOnce, "phase 0 \"Round 5\": fog keep and state once off");
+    check(round5_phase(1).fogKeep && !round5_phase(1).stateOnce, "phase 1 \"plus fog keep\": fog keep on, state once off");
+    check(round5_phase(2).fogKeep && round5_phase(2).stateOnce, "phase 2 \"plus state once\": both on");
+    check(std::string(round5_phase_name(0)) == "Round 5" && std::string(round5_phase_name(1)) == "plus fog keep" &&
+              std::string(round5_phase_name(2)) == "plus state once",
           "the phases' names");
+    check(round5_fix_in_phase(0, 0) && round5_fix_in_phase(4, 1) && !round5_fix_in_phase(5, 0) && round5_fix_in_phase(5, 1) &&
+              !round5_fix_in_phase(6, 1) && round5_fix_in_phase(6, 2),
+          "each fix's phases");
     {  // the A/B's clock at 10 s a phase, three phases
         AbClock c;
         c.phases = kRound5Phases;
@@ -159,30 +164,38 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
             f.gates[ph] = 4;
             f.exact[ph] = 100;
         }
-        for (int k = 0; k < Round5TestFacts::kFixes; ++k)
-            f.uses[2][k] = k != 2 && k != 5 ? 50 : 0;
+        for (int ph = 0; ph < 3; ++ph)
+            for (int k = 0; k < Round5TestFacts::kFixes; ++k)
+                f.uses[ph][k] = k != 2 && k != 5 && round5_fix_in_phase(k, ph) ? 50 : 0;
         check(round5_test_problems(f).empty(),
-              "whole: valid with every phase's gates and exact compares, the fixes in phase 2 only (fog_twin_keep unused: valid)");
+              "whole: valid with every phase's gates and exact compares, each fix in its phases (fog_twin_keep unused: valid)");
         Round5TestFacts g = f;
         g.exact[1] = 0;
-        check(round5_test_problems(g).find("no exact compare in \"Rounds 1-4\"") != std::string::npos,
+        check(round5_test_problems(g).find("no exact compare in \"plus fog keep\"") != std::string::npos,
               "a phase without an exact compare: INVALID");
         g = f;
         g.gates[0] = 0;
-        check(round5_test_problems(g).find("no light gate in \"All cuts OFF\"") != std::string::npos,
+        check(round5_test_problems(g).find("no light gate in \"Round 5\"") != std::string::npos,
               "a phase without a light gate: INVALID");
         g = f;
-        g.uses[1][4] = 3;
-        check(round5_test_problems(g).find("acc_rt_layout_fast ran in \"Rounds 1-4\"") != std::string::npos,
-              "a round 5 fix used in \"Rounds 1-4\": INVALID");
+        g.uses[1][4] = 0;
+        check(round5_test_problems(g).find("acc_rt_layout_fast didn't run in \"plus fog keep\"") != std::string::npos,
+              "a round 5 fix unused in one of its phases: INVALID");
         g = f;
-        g.uses[2][0] = 0;
-        check(round5_test_problems(g).find("acc_rt_clock_lean didn't run") != std::string::npos,
-              "a fix unused in \"Round 5 ON\": INVALID");
+        g.uses[1][6] = 3;
+        check(round5_test_problems(g).find("acc_rt_state_once ran in \"plus fog keep\"") != std::string::npos,
+              "state_once used outside \"plus state once\": INVALID");
+        g = f;
+        g.uses[2][6] = 0;
+        check(round5_test_problems(g).find("acc_rt_state_once didn't run in \"plus state once\"") != std::string::npos,
+              "state_once unused in its phase: INVALID");
+        g = f;
+        g.keys[6] = false;
+        check(round5_test_problems(g).find("acc_rt_state_once=0") != std::string::npos, "state_once off: INVALID");
         g = f;
         g.uses[0][5] = 2;
-        check(round5_test_problems(g).find("acc_rt_fog_twin_keep ran in \"All cuts OFF\"") != std::string::npos,
-              "fog_twin_keep used in \"All cuts OFF\": INVALID");
+        check(round5_test_problems(g).find("acc_rt_fog_twin_keep ran in \"Round 5\"") != std::string::npos,
+              "fog_twin_keep used in \"Round 5\": INVALID");
         g = f;
         g.keys[5] = false;
         check(round5_test_problems(g).find("acc_rt_fog_twin_keep=0") != std::string::npos, "fog_twin_keep off: INVALID");

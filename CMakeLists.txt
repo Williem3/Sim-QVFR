@@ -1333,6 +1333,11 @@ target_compile_options(acc_rt_round5_test PRIVATE /W4 /permissive- /utf-8)
 sim_qvfr_test(acc_rt_diag_test tests/acc_rt_diag_test.cpp)
 target_include_directories(acc_rt_diag_test PRIVATE src)
 target_compile_options(acc_rt_diag_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of acccpu3 change A's pure part (tests/acc_rt_state_once_test.cpp, [experiment] acc_rt_state_once): the
+# cut's state left in a model context through rt::StateMirror, against the old way's bindings after every draw.
+sim_qvfr_test(acc_rt_state_once_test tests/acc_rt_state_once_test.cpp)
+target_include_directories(acc_rt_state_once_test PRIVATE src)
+target_compile_options(acc_rt_state_once_test PRIVATE /W4 /permissive- /utf-8)
 # Offline dry run of round 4's logging (tests/acc_rt_round4_log_test.cpp): the A/B's three phases, every 900-frame
 # line, "acc mvr no twin:" and the self-check "acc rt test:", read back from the log.
 sim_qvfr_test(acc_rt_round4_log_test tests/acc_rt_round4_log_test.cpp)
