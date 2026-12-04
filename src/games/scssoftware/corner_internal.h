@@ -227,6 +227,8 @@ struct State {
     std::unordered_map<ID3D11ShaderResourceView*, TwinView> twinViews;
     ID3D11Texture2D* boundRt[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};  // raw, compared only
     bool boundMarked = false, boundSwapchain = false;
+    bool blitFull = false;      // this draw: a full-screen pass onto the headset's image, at full size (on_draw)
+    unsigned blitFullLogged = 0;
     bool mvr = false;  // NVIDIA's two views there: the scene draws fill the focus region
     Range vsFocus, psFocus;
     uint64_t replays = 0, twinCopies = 0, twinBytes = 0, finalShots = 0;
