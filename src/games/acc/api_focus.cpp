@@ -536,6 +536,13 @@ bool rt_layout_fast() { return rtLayoutFastOn && rt_layout() && rt5Now; }
 //     parameters, batch mirrors, mip twins) hash a pointer with one multiply instead of the standard library's byte-wise
 //     FNV (accprof1: about 0.65 ms a frame in their lookups); read once a process, before anything is in them
 bool rtRoomInputsOnce = true, rtBoundMirror = true, rtBoundMirrorCheck = false;
+// accprof3, [experiment] acc_rt_trims (default 1; 0 the old way), from accprof1's callee splits, each the same result:
+//   swap_set's value map swapped member by member (std::swap built and destroyed a whole ValueMap at every cut draw's
+//   enter and leave: 0.14 ms a frame); eye_of_viewport_level asks ACC's output size once a call, not once a level
+//   (0.05); a batch mirror's size kept, not asked of d3d11 at every use (0.01); focus_cb_fast's rewrite clock on the
+//   lean counter (0.07)
+bool rtTrimsOn = true;
+uint64_t rtTrimSwaps = 0;
 std::atomic<bool> rtFlatHash{true};
 bool rtFlatHashSet = false;  // read from the ini once a process (the maps' hashing never changes under their entries)
 struct PtrHash {
@@ -3933,6 +3940,39 @@ struct ValueMap {
     } filter;
 } valueMap;
 uint64_t scanFilterBuilds = 0;
+// acc_rt_trims: two value maps swapped member by member, no ValueMap made or destroyed (every member: a new one must be
+// added here; the size check below fails the build when one is)
+void swap_value_maps(ValueMap& a, ValueMap& b) noexcept {
+    using std::swap;
+    swap(a.entries, b.entries);
+    swap(a.pixels, b.pixels);
+    swap(a.buffers, b.buffers);
+    swap(a.ambiguous, b.ambiguous);
+    swap(a.bufferPairs, b.bufferPairs);
+    swap(a.eyePairs, b.eyePairs);
+    swap(a.eyePairMaps, b.eyePairMaps);
+    swap(a.pairs, b.pairs);
+    swap(a.focusW, b.focusW);
+    swap(a.focusH, b.focusH);
+    swap(a.eyeBuffer, b.eyeBuffer);
+    swap(a.hzb, b.hzb);
+    swap(a.projX, b.projX);
+    swap(a.remapA, b.remapA);
+    swap(a.eyeGeom, b.eyeGeom);
+    swap(a.post, b.post);
+    swap(a.fog, b.fog);
+    swap(a.cutUv, b.cutUv);
+    swap(a.cutOut, b.cutOut);
+    swap(a.stamp, b.stamp);
+    swap(a.filter.flags, b.filter.flags);
+    swap(a.filter.off, b.filter.off);
+    swap(a.filter.built, b.filter.built);
+}
+static_assert(sizeof(ValueMap) == 8 * sizeof(std::vector<double>) + 2 * sizeof(int) + 2 * sizeof(float) + 2 * sizeof(UINT) +
+                                      sizeof(float) + 4 /*pad*/ + sizeof(double) + 3 * sizeof(float) + 4 /*bool, pad*/ +
+                                      2 * sizeof(UINT) + 4 /*bool, pad*/ + 2 * sizeof(float) + 4 /*pad*/ + sizeof(uint64_t) +
+                                      sizeof(std::vector<uint8_t>) + 8 /*off, built, pad*/,
+              "ValueMap changed: add its new member to swap_value_maps");
 
 // valueMap's prefilter from its sets (ValueMap::Filter).
 void build_scan_filter(ValueMap& m) {
@@ -5272,7 +5312,12 @@ void swap_set(PhaseSet& o, bool flush = true) {
     std::swap(twinViewOf, o.twinViewOf);
     std::swap(eyeLayoutViews, o.eyeLayoutViews);
     std::swap(twinCbs, o.twinCbs);
-    std::swap(valueMap, o.valueMap);
+    if (rtTrimsOn) {
+        swap_value_maps(valueMap, o.valueMap);
+        ++rtTrimSwaps;
+    } else {
+        std::swap(valueMap, o.valueMap);
+    }
     std::swap(focusW, o.w);
     std::swap(focusH, o.h);
 }
@@ -6197,7 +6242,11 @@ ID3D11Buffer* focus_cb_fast(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeL
         return out;
     };
     rt::Laps laps;
-    const double rewriteT0 = qpc_ms();
+    // (acc_rt_trims: the lean counter, by the window's measured scale, when it has one; the time is the log's only)
+    const bool rewriteLean = rtTrimsOn && rtScale.msPerTick > 0;
+    const uint64_t rewriteK0 = rewriteLean ? rt::ticks() : 0;
+    const double rewriteT0 = rewriteLean ? 0.0 : qpc_ms();
+    const auto rewrite_ms = [&] { return rewriteLean ? rtScale.ms(rt::ticks() - rewriteK0) : qpc_ms() - rewriteT0; };
     const std::vector<float>& src = s->second.floats;
     // [experiment] acc_rt_layout_ops: the last scan of this buffer for this eye, size, value map, cut state and box, run
     // again only near the floats changed since (scan_layout: the full scan's output); its copy isn't memoed (no ops
@@ -6249,7 +6298,7 @@ ID3D11Buffer* focus_cb_fast(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeL
             if (rectAt >= 0)
                 set_rect_rule(src.data(), cbScratch.data(), rectAt);
         }
-        windowRewriteMs += qpc_ms() - rewriteT0;
+        windowRewriteMs += rewrite_ms();
         t.rewritten = inBox || !hit->second.sets.empty() || !hit->second.screens.empty();
         laps.lap(rtw.hitTicks);
         const bool memoable = !inBox && (cutPhase || hit->second.screens.empty());
@@ -6323,7 +6372,7 @@ ID3D11Buffer* focus_cb_fast(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeL
                 set_rect_rule(src.data(), cbScratch.data(), rectAt);
             changed += 16;
         }
-        windowRewriteMs += qpc_ms() - rewriteT0;
+        windowRewriteMs += rewrite_ms();
         t.rewritten = changed > 0;
         laps.lap(rtw.layoutLapTicks);
         const LightGrid grid = gridPatched ? ops.grid : LightGrid{};
@@ -6371,7 +6420,7 @@ ID3D11Buffer* focus_cb_fast(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeL
             set_rect_rule(src.data(), cbScratch.data(), rectAt);
         changed += 16;
     }
-    windowRewriteMs += qpc_ms() - rewriteT0;
+    windowRewriteMs += rewrite_ms();
     t.rewritten = changed > 0;
     rtw.missBytes += src.size() * 4;
     laps.lap(rtw.missTicks);
@@ -6639,6 +6688,15 @@ int eye_of_viewport_level(const D3D11_VIEWPORT& vp, int& level) {
     level = 0;
     if (std::fabs(vp.TopLeftY) > 0.5f)
         return -1;
+    // acc_rt_trims: ACC's output-pair rule asked once a call (it reads ACC's last DLSS evaluation), when first needed
+    int pairRule = -1;
+    const auto pair_rule = [&] {
+        if (!rtTrimsOn)
+            return acc_output_eye_size() || fixToneNoGap.load(std::memory_order_relaxed);
+        if (pairRule < 0)
+            pairRule = acc_output_eye_size() || fixToneNoGap.load(std::memory_order_relaxed) ? 1 : 0;
+        return pairRule == 1;
+    };
     for (int e = 0; e < 2; ++e) {
         const EyeFocus& ef = eyes[e];
         if (!ef.valid)
@@ -6647,8 +6705,7 @@ int eye_of_viewport_level(const D3D11_VIEWPORT& vp, int& level) {
             // The right eye at its View's place, or (periphery DLAA: ACC's output-pair targets) right after the left.
             // (acc_tone_no_gap_target: the same without periphery DLAA, ACC's final image at two eyes' width)
             const bool at = std::fabs(vp.TopLeftX - halved(ef.eyeRectMin[0], k)) < 0.5f ||
-                            (e == 1 && (acc_output_eye_size() || fixToneNoGap.load(std::memory_order_relaxed)) &&
-                             std::fabs(vp.TopLeftX - halved(ef.eyeSize[0], k)) < 0.5f);
+                            (e == 1 && pair_rule() && std::fabs(vp.TopLeftX - halved(ef.eyeSize[0], k)) < 0.5f);
             if (at && std::fabs(vp.Width - halved(ef.eyeSize[0], k)) < 0.5f && std::fabs(vp.Height - halved(ef.eyeSize[1], k)) < 0.5f) {
                 level = k;
                 return e;
@@ -11178,6 +11235,7 @@ bool highSrvTwins = true;  // two-eye draws' inputs at t24-31 from their twins t
 unsigned long long highSrvSwaps = 0;
 struct CbMirror {
     ComPtr<ID3D11Buffer> buffer;
+    UINT bytes = 0;  // acc_rt_trims: its size as made
     uint64_t version = ~0ull, batch = ~0ull;  // the contents mapped, in which list
 };
 // What the list being recorded has set (raw pointers: the deferred context holds them while the list lives).
@@ -11285,15 +11343,20 @@ ID3D11Buffer* mirror_of(ID3D11Buffer* source, const std::vector<float>& data, ui
     CbMirror& m = batch.mirrors[source];
     const UINT bytes = static_cast<UINT>(data.size() * 4);
     if (m.buffer) {
-        D3D11_BUFFER_DESC have{};
-        m.buffer->GetDesc(&have);
-        if (have.ByteWidth != bytes)
+        UINT have = m.bytes;
+        if (!rtTrimsOn) {
+            D3D11_BUFFER_DESC d{};
+            m.buffer->GetDesc(&d);
+            have = d.ByteWidth;
+        }
+        if (have != bytes)
             m.buffer.Reset();
     }
     if (!m.buffer) {
         const D3D11_BUFFER_DESC d = {bytes, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
         if (!bytes || bytes % 16 || FAILED(device->CreateBuffer(&d, nullptr, &m.buffer)))
             return nullptr;
+        m.bytes = bytes;
         m.batch = ~0ull;
     }
     if (m.batch != batch.id || m.version != version) {
@@ -18339,6 +18402,7 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     // accprof2's keys (each default 1; 0 the old way); the flat hash read once a process (its maps keep their entries)
     rtRoomInputsOnce = GetPrivateProfileIntW(L"experiment", L"acc_rt_room_inputs_once", 1, ini) != 0;
     rtBoundMirror = GetPrivateProfileIntW(L"experiment", L"acc_rt_bound_mirror", 1, ini) != 0;
+    rtTrimsOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_trims", 1, ini) != 0;
     rtBoundMirrorCheck = GetPrivateProfileIntW(L"experiment", L"acc_rt_bound_mirror_check", 0, ini) != 0;
     boundMirror = BoundTargets{};
     if (!rtFlatHashSet) {
@@ -18346,8 +18410,9 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
         rtFlatHash = GetPrivateProfileIntW(L"experiment", L"acc_rt_flat_caches", 1, ini) != 0;
     }
     simqvfr::logf("experiment: acc render-thread accprof2: acc_rt_room_inputs_once=%d acc_rt_bound_mirror=%d "
-                  "acc_rt_bound_mirror_check=%d acc_rt_flat_caches=%d (the last read once a process)",
-                  rtRoomInputsOnce ? 1 : 0, rtBoundMirror ? 1 : 0, rtBoundMirrorCheck ? 1 : 0, rtFlatHash.load() ? 1 : 0);
+                  "acc_rt_bound_mirror_check=%d acc_rt_flat_caches=%d (the last read once a process); accprof3: acc_rt_trims=%d",
+                  rtRoomInputsOnce ? 1 : 0, rtBoundMirror ? 1 : 0, rtBoundMirrorCheck ? 1 : 0, rtFlatHash.load() ? 1 : 0,
+                  rtTrimsOn ? 1 : 0);
     rtSameFrameExactOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_same_frame_exact", 1, ini) != 0;
     rtExactOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_exact", 0, ini) != 0;
     rtMarkOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_mark", 0, ini) != 0;
