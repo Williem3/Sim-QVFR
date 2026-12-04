@@ -37,8 +37,13 @@ bool read_stamp(std::istringstream& in, ProcessStamp& p) {
 
 std::wstring status_text(LSTATUS s) { return L"error " + std::to_wstring(s); }
 
-// A value a launch of ours can have added: a .json straight in one of our run folders (logs\run-<stamp>\, beside
-// the ledgers' logs\openxr-registrations\). Ledgers sit in a folder the user can write, and the sweep runs as
+bool same_folder(const fs::path& a, const fs::path& b) {
+    return _wcsicmp(a.lexically_normal().c_str(), b.lexically_normal().c_str()) == 0;
+}
+
+// A value a launch of ours can have added: a .json straight in one of our run folders. Those are logs\run-<stamp>\
+// (beside the ledgers' logs\openxr-registrations\) and, since 2.0.0, each game's games\<id>\logs\run-<stamp>\ under
+// the same folder (profiles.h game_logs_folder). Ledgers sit in a folder the user can write, and the sweep runs as
 // administrator, so a ledger naming anything else (another vendor's layer at DWORD 0) never gets it deleted.
 bool in_a_run_folder(const std::wstring& value, const std::wstring& ledgerPath) {
     const fs::path v(value);
@@ -49,8 +54,15 @@ bool in_a_run_folder(const std::wstring& value, const std::wstring& ledgerPath) 
             return false;
     const fs::path run = v.parent_path(), logs = fs::path(ledgerPath).parent_path().parent_path().lexically_normal();
     const std::wstring folder = run.filename().wstring();
-    return folder.size() > 4 && _wcsnicmp(folder.c_str(), L"run-", 4) == 0 && !logs.empty() &&
-           _wcsicmp(run.parent_path().lexically_normal().c_str(), logs.c_str()) == 0;
+    if (folder.size() <= 4 || _wcsnicmp(folder.c_str(), L"run-", 4) != 0 || logs.empty())
+        return false;
+    const fs::path parent = run.parent_path();
+    if (same_folder(parent, logs))
+        return true;  // logs\run-<stamp>
+    // games\<id>\logs\run-<stamp>: exactly one folder (the game's id) between games and logs.
+    const fs::path game = parent.parent_path();
+    return _wcsicmp(parent.filename().c_str(), L"logs") == 0 && !game.filename().empty() &&
+           same_folder(game.parent_path(), logs.parent_path() / L"games");
 }
 
 }  // namespace

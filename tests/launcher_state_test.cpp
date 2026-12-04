@@ -1875,6 +1875,30 @@ void explicit_layers_checks() {
         check(snapshot() == before, "explicit: the key back to exactly what it held after a forged ledger");
     }
 
+    // 2.0.0 keeps each game's run folders in games\<id>\logs\ beside logs\ (profiles.h game_logs_folder); the ledgers
+    // stay in logs\openxr-registrations\. A launch's values there come out too (a 2.0.0 user's HKLM kept every one).
+    // Only one folder between games and logs: deeper, shallower or another folder's games\ stays as it is.
+    {
+        const fs::path root = dir.parent_path();
+        const std::wstring game = (root / L"games" / L"lmu" / L"logs" / L"run-6" / L"XR_APILAYER_SIM_qvfr.json").wstring(),
+                           deeper = (root / L"games" / L"lmu" / L"x" / L"logs" / L"run-6" / L"a.json").wstring(),
+                           noId = (root / L"games" / L"logs" / L"run-6" / L"b.json").wstring(),
+                           notLogs = (root / L"games" / L"lmu" / L"other" / L"run-6" / L"c.json").wstring(),
+                           otherRoot = (root / L"elsewhere" / L"games" / L"lmu" / L"logs" / L"run-6" / L"d.json").wstring();
+        for (const std::wstring& value : {game, deeper, noId, notLogs, otherRoot})
+            put(value, 0);
+        const std::wstring gameLedger = (dir / L"ledgers" / L"run-6.txt").wstring();
+        write_file(gameLedger, ledger_text(Ledger{{}, {}, {game, deeper, noId, notLogs, otherRoot}}));
+        notes.clear();
+        check(unregister_layers(base, L"Explicit", gameLedger, notes) && !value(game, v) && value(deeper, v) && value(noId, v) &&
+                  value(notLogs, v) && value(otherRoot, v) && !fs::exists(gameLedger) &&
+                  std::any_of(notes.begin(), notes.end(), [&](const std::wstring& n) { return n == L"taken out: " + game; }),
+              "explicit: a launch's value in games\\<id>\\logs\\run-* is taken out; lookalikes around it stay");
+        for (const std::wstring& value : {deeper, noId, notLogs, otherRoot})
+            RegDeleteValueW(key, value.c_str());
+        check(snapshot() == before, "explicit: the key back to exactly what it held after a game's run folder");
+    }
+
     // No key yet: created (never replaced), and it stays after, empty.
     RegCloseKey(key);
     RegDeleteTreeW(base, L"Explicit");
