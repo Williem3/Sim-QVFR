@@ -18722,6 +18722,14 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
         simqvfr::log_line("acc api focus: the immediate context's hooks NOT installed: off");
         return false;
     }
+    {  // accprof3: whether the driver records command lists itself and creates in parallel (the off-thread recorder's
+       // question: a deferred context's recording is real work on its own thread only with DriverCommandLists)
+        D3D11_FEATURE_DATA_THREADING th{};
+        const HRESULT hr = device ? device->CheckFeatureSupport(D3D11_FEATURE_THREADING, &th, sizeof(th)) : E_POINTER;
+        simqvfr::logf("acc api focus: D3D11 threading: DriverConcurrentCreates %d, DriverCommandLists %d%s",
+                      SUCCEEDED(hr) && th.DriverConcurrentCreates ? 1 : 0, SUCCEEDED(hr) && th.DriverCommandLists ? 1 : 0,
+                      SUCCEEDED(hr) ? "" : " (not answered)");
+    }
     // (dump_acc_eval read ACC's DLSS images back inside its evaluation and hung ACC, 2026-11-24 17:48: replaced by
     // periphery_dlaa_capture_arm, which copies there and reads them evaluations later)
     if constexpr (simqvfr::kDevBuild)
