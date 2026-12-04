@@ -28,6 +28,10 @@ inline constexpr uint64_t kReportMaxBytes = 24ull << 20, kReportMaxDumpBytes = 1
 // logs\run-<time>\. The zip takes the newest run's, its last kReportLoaderOutputBytes, and that run's
 // launch.txt (the launch plan).
 inline constexpr wchar_t kLoaderOutputName[] = L"openxr-loader.log";
+// A launch that failed before the game ran (main.cpp run_and_record): what the launcher printed, its "ERROR: " line
+// last, in the game's logs folder; the next launch that starts the game removes it. The zip takes it, and the issue
+// its ERROR line (last_launch_error), since a failed launch leaves no session log and maybe no run folder.
+inline constexpr wchar_t kLaunchFailedName[] = L"launch-failed.txt";
 inline constexpr uint64_t kReportLoaderOutputBytes = 1ull << 20;
 // The game's own crash reports (GameInfo::crashReports): a folder per crash. The zip takes the newest
 // kReportGameCrashes that happened during a session whose log it carries (from the session's start, its log's
@@ -77,6 +81,9 @@ struct Identity {
     std::wstring profile, user, computer;
 };
 Identity current_identity();
+// The ERROR line of `logs`\launch-failed.txt (kLaunchFailedName) without "ERROR: ", `who` taken out (the issue is
+// public); empty when there is none (the last launch started the game).
+std::wstring last_launch_error(const std::wstring& logs, const Identity& who = current_identity());
 // `data` without `who`, in any case, as ASCII/UTF-8 and as UTF-16: the profile folder's name in its paths (with \, /
 // or JSON's \\), the user name in paths (\Users\<name>\) and USERNAME=, the computer name after COMPUTERNAME=,
 // USERDOMAIN= and \\; a name of 4 characters or more also wherever it stands as a word. Text gets <user> and
@@ -135,6 +142,7 @@ struct IssueReport {
     std::vector<Cause> causes;  // likely_causes
     std::wstring gameSettings;  // the newest launch's game graphics (newest_game_settings); empty: none copied
     std::wstring lastCrash;     // whose the last crash or mod fault was (crash_blame.h last_crash_text); empty: none
+    std::wstring launchError;   // why the last launch failed (last_launch_error); empty: it didn't
 };
 // The newest run folder's copy of the game's graphics settings (game_settings_snapshot.h), its summary line; empty when
 // the newest launch made none (a game with no reader yet).
