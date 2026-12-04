@@ -2605,7 +2605,8 @@ uint64_t extraGates[2] = {~0ull, ~0ull};  // development builds: gates after a n
                                           // acc_settings_trace any build: a capture's two (api_focus_trace.inl)
 // acccpu3c: a gate's diagnostics (read-backs, the trail, crops) skipped when the video memory is past
 // acc_rt_gate_vram_cap% of the budget or the last gate frame took over acc_rt_gate_max_ms ("acc api focus: gate skipped:")
-bool gate_guard_ok(uint64_t f) {
+// The GPU's local video memory now (DXGI): false when it can't be read
+bool video_memory(uint64_t& used, uint64_t& budget) {
     static ComPtr<IDXGIAdapter3> adapter3;
     static bool tried = false;
     if (!tried && device) {
@@ -2615,12 +2616,18 @@ bool gate_guard_ok(uint64_t f) {
         if (SUCCEEDED(device.As(&dd)) && SUCCEEDED(dd->GetAdapter(&ad)))
             ad.As(&adapter3);
     }
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    if (!adapter3 || FAILED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) || !info.Budget)
+        return false;
+    used = info.CurrentUsage;
+    budget = info.Budget;
+    return true;
+}
+bool gate_guard_ok(uint64_t f) {
     double pct = -1;
-    if (adapter3) {
-        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-        if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) && info.Budget)
-            pct = 100.0 * static_cast<double>(info.CurrentUsage) / static_cast<double>(info.Budget);
-    }
+    uint64_t used = 0, budget = 0;
+    if (video_memory(used, budget))
+        pct = 100.0 * static_cast<double>(used) / static_cast<double>(budget);
     const bool vram = rtGateVramCap > 0 && pct > rtGateVramCap;
     const bool slow = rtGateMaxMs > 0 && lastGateMs > rtGateMaxMs;
     if (!vram && !slow)
@@ -2631,6 +2638,32 @@ bool gate_guard_ok(uint64_t f) {
                       static_cast<unsigned long long>(f), pct, rtGateVramCap, lastGateMs, rtGateMaxMs);
     lastGateMs = 0;  // (the next gate tries again)
     return false;
+}
+// acccpu4: the video memory QVFR's room needs at these targets, against the GPU's budget. acccpu3b/3c measured about
+// 210 bytes for each pixel of ACC's eye-pair targets with QVFR on (its ~60 scene targets at that size, our twins and
+// copies): 8304x3336 took 12.3 GB where QVFR off at 2776x1112 took 7.2 GB, and above ~90% of the budget the game
+// froze for 0.4-0.8 s every few seconds. Told once a launch ("acc api focus: video memory:"); nothing is changed.
+void vram_estimate_line(double w, double h) {
+    static double lastW = 0, lastH = 0;
+    if (w == lastW && h == lastH)
+        return;
+    lastW = w;
+    lastH = h;
+    const double needMb = w * h * 210.0 / (1024.0 * 1024.0);
+    uint64_t used = 0, budget = 0;
+    if (!video_memory(used, budget)) {
+        simqvfr::logf("acc api focus: video memory: the eye pair's targets %gx%g need about %.0f MB with QVFR (the budget "
+                      "unknown)", w, h, needMb);
+        return;
+    }
+    const double budgetMb = static_cast<double>(budget) / (1024.0 * 1024.0), usedMb = static_cast<double>(used) / (1024.0 * 1024.0);
+    const bool tight = needMb > 0.6 * budgetMb || usedMb > 0.8 * budgetMb;
+    simqvfr::logf("acc api focus: video memory: the eye pair's targets %gx%g (%.1f M pixels) need about %.0f MB with QVFR (about "
+                  "210 B a pixel); %.0f MB in use of a %.0f MB budget now: %s",
+                  w, h, w * h / 1e6, needMb, usedMb, budgetMb,
+                  tight ? "TIGHT: past about 90% of the budget ACC stalls; a lower periphery (the targets scale with its "
+                          "square) or a lower focus density uses less"
+                        : "fits");
 }
 bool is_gate_frame(uint64_t f) {
     if ((simqvfr::kDevBuild || focus_trace::on) && (f == extraGates[0] || f == extraGates[1]))
@@ -15876,6 +15909,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
                 twinDepth.Reset();
                 simqvfr::logf("acc api focus: the eye pair's targets are %gx%g (each eye %gx%g)", eyeBuffer[0], eyeBuffer[1],
                               viewWidth, vec(s->second.floats, fv::kViewSizeAndInvSize)[1]);
+                vram_estimate_line(eyeBuffer[0], eyeBuffer[1]);
             } else if (viewVerdict.kind == pc::ViewKind::kOtherPairSize) {
                 ++otherViews;  // a pair of another size (the half-size targets)
                 continue;
@@ -18395,7 +18429,8 @@ void baseline_size_line() {
     }
     const int pw = best->first.first, ph = best->first.second, ew = pw / 2;  // (two-eye draws: both eyes side by side)
     const bool known = baseMatchW > 0 && baseMatchH > 0;
-    const bool same = known && std::abs(ew - baseMatchW) <= 2 && std::abs(ph - baseMatchH) <= 2;
+    const bool same = known && std::abs(ew - baseMatchW) <= std::max(2, baseMatchW / 100) &&
+                      std::abs(ph - baseMatchH) <= std::max(2, baseMatchH / 100);  // (within 1%: UE rounds its render size)
     simqvfr::logf("acc baseline drawn eyes: the two-eye draws' most common viewport %dx%d (%u of %u), each eye %dx%d drawn; "
                   "the QVFR run's cut eyes %dx%d: %s",
                   pw, ph, best->second, all, ew, ph, baseMatchW, baseMatchH,
