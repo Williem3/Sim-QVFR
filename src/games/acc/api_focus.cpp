@@ -45,6 +45,7 @@
 #include "engine/nvapi_stereo.h"
 #include "focus_view.h"
 #include "room_plan.h"
+#include "edge_rect.h"
 #include "room_census.h"
 #include "rt_cpu.h"
 #include "api_focus_trace.h"
@@ -179,6 +180,11 @@ std::vector<ComPtr<ID3D11RenderTargetView>> roomCleared;  // targets whose room 
 std::vector<ComPtr<ID3D11View>> roomTargets;               // the game's target views the room was drawn into this frame
 uint64_t gbTargetsSerial = 1, roomTargetsSerial = 0, roomInputsSerial = 0;
 std::vector<ComPtr<ID3D11Resource>> roomInputs;            // twins copied into the room this frame (DBuffer)
+// acc_rt_room_inputs_once: the views room_inputs looked at this frame (held: no address reused within it) and the
+// slots as its last call saw them
+std::unordered_set<ID3D11ShaderResourceView*> roomInputViewSeen;
+std::vector<ComPtr<ID3D11ShaderResourceView>> roomInputViewHeld;
+ID3D11ShaderResourceView* roomInputLast[32] = {};
 ComPtr<ID3D11Resource> roomDepth;
 void room_to_twins();
 void mvr_pixel_verdicts();
@@ -519,6 +525,42 @@ bool rt_clock_lean() { return rtClockLeanOn && rtCutsNow && rt5Now; }
 bool rt_dispatch_cut() { return rtDispatchCutOn && rtCutsNow && rt5Now; }
 bool rt_upload_topup() { return rtUploadTopupOn && rt_upload_reuse() && rt5Now; }
 bool rt_layout_fast() { return rtLayoutFastOn && rt_layout() && rt5Now; }
+// accprof2 (2026-12-04, from accprof1's CPU profile of the render thread; each default on, 0: the old way):
+//   acc_rt_room_inputs_once: room_inputs looks at a view once a frame (accprof1: 0.78 ms a frame in it, a GetResource
+//     and a walk of the frame's list for every bound view at every MVR draw whose views changed), and cut_edge_rect
+//     rejects at once what can't be an eye rectangle (0.57 ms: eight scales tried at every even float of a cut scan)
+//   acc_rt_bound_mirror: the game's bound targets (and the depth target's texture) kept when the game binds them, not
+//     read back at every draw (on_draw_call's OMGetRenderTargets, its AddRef/Release and the depth's GetResource and
+//     QueryInterface); acc_rt_bound_mirror_check (default 0) reads them back too and counts any difference
+//   acc_rt_flat_caches: the hottest pointer-keyed maps (the parameter buffers' shadows, twins, light grids, pair
+//     parameters, batch mirrors, mip twins) hash a pointer with one multiply instead of the standard library's byte-wise
+//     FNV (accprof1: about 0.65 ms a frame in their lookups); read once a process, before anything is in them
+bool rtRoomInputsOnce = true, rtBoundMirror = true, rtBoundMirrorCheck = false;
+std::atomic<bool> rtFlatHash{true};
+bool rtFlatHashSet = false;  // read from the ini once a process (the maps' hashing never changes under their entries)
+struct PtrHash {
+    size_t operator()(const void* p) const noexcept {
+        if (!rtFlatHash.load(std::memory_order_relaxed))
+            return std::hash<const void*>{}(p);
+        uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p)) >> 4;  // (16-byte aligned: low bits zero)
+        x *= 0x9E3779B97F4A7C15ull;
+        return static_cast<size_t>(x ^ (x >> 32));
+    }
+};
+template <typename K, typename V>
+using PtrMap = std::unordered_map<K, V, PtrHash>;
+// acc_rt_bound_mirror: the targets the game bound (on_targets), its depth target's texture worked out once there.
+// Raw pointers: the context holds the bound views, a view its texture. Not valid (read back instead) until the game's
+// first bind, and from a bind we don't keep (inside ACC's DLSS: NGX's own) to the game's next. ClearState: none bound.
+// Our own binds go round the hooks and are put back as they were (StateGuard) before the game's next call.
+struct BoundTargets {
+    bool valid = false;
+    ID3D11RenderTargetView* rtv[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+    ID3D11DepthStencilView* dsv = nullptr;
+    ID3D11Texture2D* dsvTex = nullptr;
+} boundMirror;
+uint64_t boundMirrorUses = 0, boundMirrorReads = 0, boundMirrorChecked = 0, boundMirrorDiffer = 0;
+uint64_t roomInputsLooked = 0, roomInputsSkipped = 0, edgeRejected = 0, edgeTried = 0;  // (the window line's counts)
 // [experiment] acc_rt_fog_twin_keep (acccpu3, default 1; 0: the old way; in the A/B from "plus fog keep"): a fog
 // volume's twin is kept at both sizes it alternates between within a frame (the focus views' drawn size, then their
 // shown size once the post set is in: 2026-12-03 run, 6583 "made again" lines, ~29 MB each) instead of made again each
@@ -812,7 +854,7 @@ struct Shadow {
     bool view = false;
     rt::NoneVerdict none;
 };
-std::unordered_map<ID3D11Buffer*, Shadow> shadows;
+PtrMap<ID3D11Buffer*, Shadow> shadows;
 struct PendingMap {
     ID3D11Resource* resource;
     const void* data;
@@ -1546,7 +1588,7 @@ std::unordered_map<ID3D11Resource*, TwinTexture> twinTextures;
 // the base pass, read by AO and SSR; 2026-11-15 10:39 census): game textures a per-eye dispatch with no View wrote,
 // twinned at their own size and mips (the focus view's HZB in their top-left, at the eye's 2:1 scale), with the eye
 // they belong to.
-std::unordered_map<ID3D11Resource*, int> mipTwinEye;
+PtrMap<ID3D11Resource*, int> mipTwinEye;
 UINT hzbSize[2] = {0, 0};  // the HZB's size (its UV factors: view size / (2 x size))
 
 // The twin of game texture `r`, made at the pair's size if `r` is a texture of the eye pair's size (or at its own size
@@ -4336,32 +4378,23 @@ void set_like(float like, double v, float& out) {
 // edges with the same offsets. The four values together are the guard: a lone value near an edge is left to the map.
 // Left uncut the right eye's clamp ran from about 0.5 to the cut's 0.33 (min above max): the right eye read one column,
 // dark (accset4/5 launch 2). out[i..i+3] set; false: not such a rectangle.
-constexpr double kEdgeSlack = 4.0;
 bool cut_edge_rect(const float* src, size_t i, size_t n, int eye, float* out) {
     if (i + 3 >= n || (eye != 0 && eye != 1) || eyeBuffer[0] <= 0 || eyeBuffer[1] <= 0 || !eyes[eye].valid || focusW <= 0)
         return false;
-    for (size_t j = 0; j < 4; ++j)
-        if (!std::isfinite(src[i + j]))
-            return false;
-    const double w = eyes[eye].eyeSize[0], h = eyes[eye].eyeSize[1], x0 = eyes[eye].eyeRectMin[0];
-    for (const bool norm : {true, false})
-        for (int k = 0; k <= 3; ++k) {
-            const double bwk = eyeBuffer[0] / (1 << k), bhk = eyeBuffer[1] / (1 << k);
-            const double sx = norm ? bwk : 1.0, sy = norm ? bhk : 1.0;
-            const double x0k = halved(x0, k), wk = halved(w, k), hk = halved(h, k);
-            const double p0 = src[i] * sx, p1 = src[i + 1] * sy, p2 = src[i + 2] * sx, p3 = src[i + 3] * sy;
-            const double d0 = p0 - x0k, d1 = p1, d2 = p2 - (x0k + wk), d3 = p3 - hk;
-            if (std::fabs(d0) > kEdgeSlack || std::fabs(d1) > kEdgeSlack || std::fabs(d2) > kEdgeSlack ||
-                std::fabs(d3) > kEdgeSlack || !(p2 > p0) || !(p3 > p1) || wk < 4 * kEdgeSlack || hk < 4 * kEdgeSlack)
-                continue;
-            const double cx0 = eye == 1 ? halved(focusW + gap_now(), k) : 0.0, cw = halved(focusW, k), ch = halved(focusH, k);
-            out[i] = static_cast<float>((cx0 + d0) / sx);
-            out[i + 1] = src[i + 1];
-            out[i + 2] = static_cast<float>((cx0 + cw + d2) / sx);
-            out[i + 3] = static_cast<float>((ch + d3) / sy);
-            return true;
-        }
-    return false;
+    // (games/acc/edge_rect.h; acc_rt_room_inputs_once: what no scale can take refused before the eight tries)
+    acc::edge::Frame f;
+    f.bufferW = eyeBuffer[0];
+    f.bufferH = eyeBuffer[1];
+    f.eyeX = eyes[eye].eyeRectMin[0];
+    f.eyeW = eyes[eye].eyeSize[0];
+    f.eyeH = eyes[eye].eyeSize[1];
+    f.cutX = eye == 1 ? focusW + gap_now() : 0.0;
+    f.cutW = focusW;
+    f.cutH = focusH;
+    acc::edge::Quick how;
+    const bool taken = acc::edge::rect(src, i, n, f, rtRoomInputsOnce, out, &how);
+    ++(how == acc::edge::Quick::Refused ? edgeRejected : edgeTried);
+    return taken;
 }
 bool is_ambiguous(double v) {
     const double a = std::fabs(v);
@@ -4413,7 +4446,7 @@ struct PairParams {
     bool patched = false;
     std::vector<float> data;  // as converted (dump_dispatch)
 };
-std::unordered_map<ID3D11Buffer*, PairParams> pairParams[2];  // [0] the focus pair's, [1] the cut's
+PtrMap<ID3D11Buffer*, PairParams> pairParams[2];  // [0] the focus pair's, [1] the cut's
 unsigned long long pairParamsSwaps[2] = {0, 0};
 unsigned pairParamsLogged = 0;
 bool pairParamsOn = true;  // Ctrl+Alt+B (development builds): off for the A/B
@@ -4647,7 +4680,7 @@ struct TwinCb {
     rt::PlainStreak plain[3];  // the skip asked for, counted (rt_cpu.h)
     LayoutScan layout[3];      // by eye (0, 1, other): [experiment] acc_rt_layout_ops
 };
-std::unordered_map<ID3D11Buffer*, TwinCb> twinCbs;
+PtrMap<ID3D11Buffer*, TwinCb> twinCbs;
 std::vector<float> cbScratch;
 
 // Step 8, CPU (2026-11-16): a parameter buffer's rewrite worked out once per content, eye and value map, then replayed:
@@ -4670,7 +4703,7 @@ LightGrid drawGrid;  // the draw being made again binds a light grid's parameter
 // that eye is bound again as it was (focus_cb's early return), and its grid must come with it (2026-11-24 14:35: the
 // right eye's reflection environment pass found "no grid in its parameters" and kept the eye's grid; its pit-wall posts
 // lit as in no other view).
-std::unordered_map<ID3D11Buffer*, LightGrid> cbGrids[2];
+PtrMap<ID3D11Buffer*, LightGrid> cbGrids[2];
 unsigned gridLogged = 0;
 
 // ForwardLightData's grid in `src` (eye `e`'s, as the game wrote it: NumGridCells at .w of one vector, CulledGridSize
@@ -5212,7 +5245,7 @@ unsigned screenLightLogged = 0;
 // phase", from our DLSS run to the frame's end), with focusW x focusH the shown size while it lasts.
 struct PhaseSet {
     std::unordered_map<ID3D11Resource*, TwinTexture> twinTextures;
-    std::unordered_map<ID3D11Resource*, int> mipTwinEye;
+    PtrMap<ID3D11Resource*, int> mipTwinEye;
     std::unordered_map<ID3D11RenderTargetView*, ViewTwin<ID3D11RenderTargetView>> rtvTwins;
     std::unordered_map<ID3D11DepthStencilView*, ViewTwin<ID3D11DepthStencilView>> dsvTwins;
     std::unordered_map<ID3D11ShaderResourceView*, ViewTwin<ID3D11ShaderResourceView>> srvTwins;
@@ -5220,7 +5253,7 @@ struct PhaseSet {
     std::unordered_map<ID3D11Buffer*, TwinView> twinViews;
     std::unordered_map<ID3D11Buffer*, TwinView*> twinViewOf;
     std::unordered_map<ID3D11Buffer*, EyeLayoutView> eyeLayoutViews;
-    std::unordered_map<ID3D11Buffer*, TwinCb> twinCbs;
+    PtrMap<ID3D11Buffer*, TwinCb> twinCbs;
     ValueMap valueMap;
     int w = 0, h = 0;
 } otherPhase;
@@ -10830,6 +10863,9 @@ void new_frame_if_needed() {
     roomTargets.clear();
     roomTargetsSerial = roomInputsSerial = 0;
     roomInputs.clear();
+    roomInputViewSeen.clear();
+    roomInputViewHeld.clear();
+    std::fill(std::begin(roomInputLast), std::end(roomInputLast), nullptr);
     roomDepth.Reset();
     mvrRoomDirty = false;
     drawWasMvr = false;
@@ -11184,7 +11220,7 @@ struct Batch {
     std::unordered_set<ID3D11Resource*> refs;  // what recorded draws read as the game's own (a write: execute first)
     rt::FlatPtrSet refsFlat;  // acc_rt_record_lean: the same, flat (refs then only for acc_rt_check's comparison)
     bool lean = false;        // this list recorded lean (latched at its first draw)
-    std::unordered_map<ID3D11Buffer*, CbMirror> mirrors;
+    PtrMap<ID3D11Buffer*, CbMirror> mirrors;
 } batch;
 uint64_t windowBatches = 0, windowBatched = 0, windowBatchFallback = 0;
 uint64_t windowFlushWhy[8] = {};
@@ -11696,9 +11732,22 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
 
 // The game sets its targets: a pass ends when they differ from the batched draws'.
 void on_targets(ID3D11DeviceContext*, UINT count, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv) {
-    if (periphery_dlaa_in_eval())
+    if (periphery_dlaa_in_eval()) {
+        boundMirror.valid = false;  // (NGX's targets: read back until the game binds its own)
         return;  // NGX's own calls inside ACC's DLSS
+    }
     std::lock_guard guard(mutex);
+    if (rtBoundMirror) {
+        BoundTargets& m = boundMirror;
+        for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
+            m.rtv[i] = rtvs && i < count ? rtvs[i] : nullptr;
+        if (m.dsv != dsv || !m.valid) {
+            ComPtr<ID3D11Resource> hold;
+            m.dsvTex = texture_of(dsv, hold);  // (alive while the view is: the bound view holds it)
+        }
+        m.dsv = dsv;
+        m.valid = true;
+    }
     sticky_flush(kStickyTargets);
     state_put_back(kSoTargets);
     if (room_census_now())
@@ -12118,6 +12167,8 @@ void on_bind(ID3D11DeviceContext*, hooks::Entry entry, UINT start, UINT count, v
                               start + count > 13)))
         sticky_flush(kStickyBind);
     if (entry == E::kClearState) {
+        boundMirror = BoundTargets{};
+        boundMirror.valid = true;  // (nothing bound)
         gb = GameBindings{};
         gb.frame = fs.frame;  // all unbound: nothing to read back
         gb.psSrvSerial = lastOutputSerial + 1;
@@ -13605,6 +13656,21 @@ void room_inputs(ID3D11ShaderResourceView* const* srvs, int n) {
     for (int i = 0; i < n; ++i) {
         if (!srvs[i])
             continue;
+        // acc_rt_room_inputs_once: a view looked at before this frame had its resource done then (the same answer)
+        if (rtRoomInputsOnce) {
+            if (i < 32 && roomInputLast[i] == srvs[i]) {
+                ++roomInputsSkipped;
+                continue;
+            }
+            if (i < 32)
+                roomInputLast[i] = srvs[i];
+            if (!roomInputViewSeen.insert(srvs[i]).second) {
+                ++roomInputsSkipped;
+                continue;
+            }
+            roomInputViewHeld.emplace_back(srvs[i]);
+        }
+        ++roomInputsLooked;
         ComPtr<ID3D11Resource> r;
         srvs[i]->GetResource(&r);
         bool done = false;
@@ -15622,7 +15688,31 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     copy_dlaa_into_outputs(context);  // after ACC's DLSS for the right eye
     ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
     ID3D11DepthStencilView* dsv = nullptr;
-    context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
+    // acc_rt_bound_mirror: the targets as the game bound them (no references taken: none released below)
+    const bool fromMirror = rtBoundMirror && boundMirror.valid && !periphery_dlaa_in_eval();
+    if (fromMirror) {
+        std::memcpy(rtvs, boundMirror.rtv, sizeof(rtvs));
+        dsv = boundMirror.dsv;
+        ++boundMirrorUses;
+        if (rtBoundMirrorCheck) {  // acc_rt_bound_mirror_check: the context's own answer compared
+            ID3D11RenderTargetView* got[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+            ID3D11DepthStencilView* gotDs = nullptr;
+            context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, got, &gotDs);
+            ++boundMirrorChecked;
+            ComPtr<ID3D11Resource> hold;
+            const bool same = std::memcmp(got, rtvs, sizeof(got)) == 0 && gotDs == dsv && texture_of(gotDs, hold) == boundMirror.dsvTex;
+            if (!same && boundMirrorDiffer++ < 8)
+                simqvfr::logf("acc rt bound mirror: DIFFERS at frame %llu: kept rtv0 %p dsv %p, the context's rtv0 %p dsv %p",
+                              static_cast<unsigned long long>(fs.frame), static_cast<void*>(rtvs[0]), static_cast<void*>(dsv),
+                              static_cast<void*>(got[0]), static_cast<void*>(gotDs));
+            release_all(reinterpret_cast<ID3D11View* const*>(got), D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT);
+            if (gotDs)
+                gotDs->Release();
+        }
+    } else {
+        context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
+        ++boundMirrorReads;
+    }
     int rtCount = 0, rtTop = 0;
     for (int i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
         if (rtvs[i]) {
@@ -15630,6 +15720,8 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
             rtTop = i + 1;
         }
     const auto done = [&] {
+        if (fromMirror)
+            return;  // (no references taken)
         release_all(reinterpret_cast<ID3D11View* const*>(rtvs), D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT);
         if (dsv)
             dsv->Release();
@@ -15642,7 +15734,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         census_record(context, kinds[k], call.count, call.instances, call.start, false);
     }
     ComPtr<ID3D11Resource> dsvRes;
-    ID3D11Texture2D* depthTex = texture_of(dsv, dsvRes);
+    ID3D11Texture2D* depthTex = fromMirror ? boundMirror.dsvTex : texture_of(dsv, dsvRes);
     const bool onEyeDepth = depthTex && eyeDepth && depthTex == eyeDepth.Get();
     // Gates. The depth gate at the base pass's first draw (3+ targets on the eye depth) once a real share of the frame's
     // prepass was drawn again (a stray two-eye depth draw before UE's clear made the first build gate too early,
@@ -18244,6 +18336,18 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     rtUploadRingOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_upload_ring", 0, ini) != 0;
     rtUploadTopupOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_upload_topup", 1, ini) != 0;
     rtLayoutFastOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_layout_fast", 1, ini) != 0;
+    // accprof2's keys (each default 1; 0 the old way); the flat hash read once a process (its maps keep their entries)
+    rtRoomInputsOnce = GetPrivateProfileIntW(L"experiment", L"acc_rt_room_inputs_once", 1, ini) != 0;
+    rtBoundMirror = GetPrivateProfileIntW(L"experiment", L"acc_rt_bound_mirror", 1, ini) != 0;
+    rtBoundMirrorCheck = GetPrivateProfileIntW(L"experiment", L"acc_rt_bound_mirror_check", 0, ini) != 0;
+    boundMirror = BoundTargets{};
+    if (!rtFlatHashSet) {
+        rtFlatHashSet = true;
+        rtFlatHash = GetPrivateProfileIntW(L"experiment", L"acc_rt_flat_caches", 1, ini) != 0;
+    }
+    simqvfr::logf("experiment: acc render-thread accprof2: acc_rt_room_inputs_once=%d acc_rt_bound_mirror=%d "
+                  "acc_rt_bound_mirror_check=%d acc_rt_flat_caches=%d (the last read once a process)",
+                  rtRoomInputsOnce ? 1 : 0, rtBoundMirror ? 1 : 0, rtBoundMirrorCheck ? 1 : 0, rtFlatHash.load() ? 1 : 0);
     rtSameFrameExactOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_same_frame_exact", 1, ini) != 0;
     rtExactOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_exact", 0, ini) != 0;
     rtMarkOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_mark", 0, ini) != 0;
@@ -19895,6 +19999,21 @@ void api_focus_frame_end() {
     if (windowFrames >= 900) {
         log_vram("now");
         rt_window_log(static_cast<double>(windowFrames));
+        {  // accprof2's keys at work this window
+            static uint64_t seen[8] = {};
+            const uint64_t now[8] = {roomInputsLooked, roomInputsSkipped, edgeRejected, edgeTried,
+                                     boundMirrorUses, boundMirrorReads, boundMirrorChecked, boundMirrorDiffer};
+            double d[8];
+            for (int k = 0; k < 8; ++k) {
+                d[k] = static_cast<double>(now[k] - seen[k]) / static_cast<double>(windowFrames);
+                seen[k] = now[k];
+            }
+            simqvfr::logf("acc rt accprof2: a frame: room_inputs looked at %.1f views, %.1f skipped (seen this frame); "
+                          "cut_edge_rect %.1f refused at once, %.1f tried; the bound targets kept %.1f draws, read back %.1f%s",
+                          d[0], d[1], d[2], d[3], d[4], d[5],
+                          rtBoundMirrorCheck ? (std::string("; checked ") + std::to_string(now[6] - 0) + " since the start, " +
+                                                std::to_string(now[7]) + " differ").c_str() : "");
+        }
         if (cutDraws || cutDispatches)
             simqvfr::logf("acc api focus: the cut (%dx%d): %llu draws and %llu dispatches of ACC's drawn in the eyes' corner "
                           "over %u frames, the cut's own hooks %.3f ms a frame; since the start %llu ambiguous values "

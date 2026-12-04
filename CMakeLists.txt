@@ -1363,6 +1363,11 @@ target_compile_options(acc_rt_state_once_test PRIVATE /W4 /permissive- /utf-8)
 sim_qvfr_test(acc_room_census_test tests/acc_room_census_test.cpp)
 target_include_directories(acc_room_census_test PRIVATE src)
 target_compile_options(acc_room_census_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of accprof2's acc_rt_room_inputs_once (tests/acc_edge_rect_test.cpp, games/acc/edge_rect.h): the
+# quick refusal before cut_edge_rect's eight tries never changes an answer.
+sim_qvfr_test(acc_edge_rect_test tests/acc_edge_rect_test.cpp)
+target_include_directories(acc_edge_rect_test PRIVATE src)
+target_compile_options(acc_edge_rect_test PRIVATE /W4 /permissive- /utf-8)
 # The unknown-key check (src/ini_known_keys.cpp): the words the sources hold are known, misspelt keys not.
 sim_qvfr_test(ini_known_keys_test tests/ini_known_keys_test.cpp)
 target_include_directories(ini_known_keys_test PRIVATE src)
