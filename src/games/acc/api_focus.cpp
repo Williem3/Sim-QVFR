@@ -683,6 +683,38 @@ size_t ops_bound() { return rt_big() ? 32768 : 8192; }
 size_t pool_bound() { return rt_big() ? 16384 : 4096; }
 size_t pool_byte_bound() { return rt_big() ? size_t(32) << 20 : ~size_t(0); }
 rt::TickScale rtScale;
+// S2 (the off-thread recorder), [experiment] acc_rt_slack (default 0, log only): how long a redraw could wait for a
+// worker before it must be on the context. Each per-eye redraw and each two-eye draw recorded is stamped (the lean
+// counter); at the batch's next flush (any reason; a per-eye redraw's own flush of the batch counts for the two-eye
+// draws only, as if the per-eye redraws were batched too) the time since each stamp goes into a histogram
+// (< 20 us, 20-100 us, 100 us-1 ms, > 1 ms), by the flush's reason. "acc rt slack:" every 900 frames.
+bool rtSlackOn = false;
+struct SlackCount {
+    std::vector<uint64_t> pending[2];  // [0] per-eye redraws, [1] two-eye draws recorded: their stamps
+    uint64_t hist[2][4] = {}, byWhy[2][8] = {}, queued[2] = {}, flushes = 0;
+    bool inEye = false;
+} slack;
+void slack_queue(int kind) {
+    if (rtSlackOn && slack.pending[kind].size() < 4096) {
+        slack.pending[kind].push_back(rt::ticks());
+        ++slack.queued[kind];
+    }
+}
+void slack_flush(int why) {
+    if (!rtSlackOn)
+        return;
+    const uint64_t now = rt::ticks();
+    const double perTick = rtScale.msPerTick;
+    ++slack.flushes;
+    for (int k = slack.inEye ? 1 : 0; k < 2; ++k) {
+        for (const uint64_t t : slack.pending[k]) {
+            const double us = perTick > 0 ? static_cast<double>(now - t) * perTick * 1000.0 : 0.0;
+            ++slack.hist[k][us < 20 ? 0 : us < 100 ? 1 : us < 1000 ? 2 : 3];
+            ++slack.byWhy[k][why & 7];
+        }
+        slack.pending[k].clear();
+    }
+}
 rt::AbClock rtAbClock;
 // acccpu3: who called focus_cb ("acc rt cb by class:"), set around each call site (CallerScope), and this draw's class
 // (rt::draw_class, set by the draw and dispatch hooks)
@@ -7383,6 +7415,11 @@ void trail_flush() {
 bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call, ID3D11RenderTargetView* const* rtvs,
                       int rtTop, ID3D11DepthStencilView* dsv) {
     ObserverClock clock(windowEyeCpuMs);
+    struct InEye {  // (acc_rt_slack: its own flush of the batch is the two-eye draws', not a per-eye redraw's)
+        bool was = slack.inEye;
+        InEye() { slack.inEye = true; }
+        ~InEye() { slack.inEye = was; }
+    } inEye;
     simqvfr::gpu_marks::mark(context, "before our eye draw (frame's eye draws)", fs.eyeDraws);
     // After the base pass started: UE's occlusion boxes (per-eye depth-only draws before it) stay the eye's alone.
     if (!config.eyePasses || !focusW || !eyes[0].valid || !eyes[1].valid || fs.base == 0)
@@ -11286,6 +11323,7 @@ const char* const kFlushWhy[8] = {"targets", "a write", "a clear", "a dispatch",
                                   "the twins made again", "the A/B"};
 
 void flush_batch(int why) {
+    slack_flush(why);
     sticky_flush(kStickyOurWork);  // (our work on the context, and the lists' draws, never under the MVR state)
     state_put_back(kSoOurWork);
     if (!batch.draws)
@@ -15929,6 +15967,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         }
     }
     if (!pair && reissue_eye_draw(context, call, rtvs, rtTop, dsv)) {
+        slack_queue(0);
         if (roomDraw)
             roomCensus.draw(false, true, false);
         done();
@@ -16431,6 +16470,8 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     const bool recorded = !glass && config.batch && fs.abSkip == 0 &&  // 9: interleaved
                           record_two_eye(context, call, rtTop, rtvs, dsv, rtvTwin, dsvTwin, vsTwin, vsFirst, vsNum, psTwin,
                                          psFirst, psNum, prepassDraw ? nullptr : srvTwin, vp, sc);
+    if (recorded)
+        slack_queue(1);
     const bool bindTargets = !recorded && !ab_no_targets(), bindRest = !recorded && !ab_no_binds();  // the A/B's levels
     ComPtr<ID3D11DepthStencilState> keptDss;
     ComPtr<ID3D11RasterizerState> keptRs;
@@ -18403,6 +18444,8 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     rtRoomInputsOnce = GetPrivateProfileIntW(L"experiment", L"acc_rt_room_inputs_once", 1, ini) != 0;
     rtBoundMirror = GetPrivateProfileIntW(L"experiment", L"acc_rt_bound_mirror", 1, ini) != 0;
     rtTrimsOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_trims", 1, ini) != 0;
+    rtSlackOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_slack", 0, ini) != 0;
+    slack = SlackCount{};
     rtBoundMirrorCheck = GetPrivateProfileIntW(L"experiment", L"acc_rt_bound_mirror_check", 0, ini) != 0;
     boundMirror = BoundTargets{};
     if (!rtFlatHashSet) {
@@ -18410,9 +18453,9 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
         rtFlatHash = GetPrivateProfileIntW(L"experiment", L"acc_rt_flat_caches", 1, ini) != 0;
     }
     simqvfr::logf("experiment: acc render-thread accprof2: acc_rt_room_inputs_once=%d acc_rt_bound_mirror=%d "
-                  "acc_rt_bound_mirror_check=%d acc_rt_flat_caches=%d (the last read once a process); accprof3: acc_rt_trims=%d",
+                  "acc_rt_bound_mirror_check=%d acc_rt_flat_caches=%d (the last read once a process); accprof3: acc_rt_trims=%d acc_rt_slack=%d",
                   rtRoomInputsOnce ? 1 : 0, rtBoundMirror ? 1 : 0, rtBoundMirrorCheck ? 1 : 0, rtFlatHash.load() ? 1 : 0,
-                  rtTrimsOn ? 1 : 0);
+                  rtTrimsOn ? 1 : 0, rtSlackOn ? 1 : 0);
     rtSameFrameExactOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_same_frame_exact", 1, ini) != 0;
     rtExactOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_exact", 0, ini) != 0;
     rtMarkOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_mark", 0, ini) != 0;
@@ -20086,6 +20129,35 @@ void api_focus_frame_end() {
                           d[0], d[1], d[2], d[3], d[4], d[5],
                           rtBoundMirrorCheck ? (std::string("; checked ") + std::to_string(now[6] - 0) + " since the start, " +
                                                 std::to_string(now[7]) + " differ").c_str() : "");
+        }
+        if (rtSlackOn) {  // acc_rt_slack: the window's redraws and their time to the flush
+            const double n = static_cast<double>(windowFrames);
+            std::string line = "acc rt slack: a frame";
+            for (int k = 0; k < 2; ++k) {
+                const uint64_t* h = slack.hist[k];
+                const double all = static_cast<double>(h[0] + h[1] + h[2] + h[3]);
+                char b[256];
+                std::snprintf(b, sizeof(b), "; %s %.1f queued, to the flush: < 20 us %.0f%%, 20-100 us %.0f%%, 100 us-1 ms %.0f%%, "
+                              "> 1 ms %.0f%% (by the flush's reason:", k ? "two-eye draws recorded" : "per-eye redraws",
+                              static_cast<double>(slack.queued[k]) / n, all ? 100 * h[0] / all : 0.0, all ? 100 * h[1] / all : 0.0,
+                              all ? 100 * h[2] / all : 0.0, all ? 100 * h[3] / all : 0.0);
+                line += b;
+                for (int w = 0; w < 8; ++w)
+                    if (slack.byWhy[k][w]) {
+                        std::snprintf(b, sizeof(b), " %s %.1f", kFlushWhy[w], static_cast<double>(slack.byWhy[k][w]) / n);
+                        line += b;
+                    }
+                line += ")";
+            }
+            char b[64];
+            std::snprintf(b, sizeof(b), "; flushes %.1f a frame", static_cast<double>(slack.flushes) / n);
+            simqvfr::log_line((line + b).c_str());
+            for (int k = 0; k < 2; ++k) {
+                std::fill(std::begin(slack.hist[k]), std::end(slack.hist[k]), 0);
+                std::fill(std::begin(slack.byWhy[k]), std::end(slack.byWhy[k]), 0);
+                slack.queued[k] = 0;
+            }
+            slack.flushes = 0;
         }
         if (cutDraws || cutDispatches)
             simqvfr::logf("acc api focus: the cut (%dx%d): %llu draws and %llu dispatches of ACC's drawn in the eyes' corner "
