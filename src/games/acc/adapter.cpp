@@ -115,6 +115,8 @@ public:
         // [experiment] acc_baseline_draws (default 1, with baseline=1 only): the game's draws counted a frame ("acc
         // baseline draws:"), to match the baseline's traffic with the QVFR run's (acccpu3)
         baselineDraws_ = baseline && GetPrivateProfileIntW(L"experiment", L"acc_baseline_draws", 1, ini) != 0;
+        if (baselineDraws_)
+            api_focus_baseline_config(ini);  // (acccpu3c: the drawn eyes against the QVFR run's)
         // [experiment] acc_native_probe (default 0, with the baseline's draw hooks only): ACC's own scene targets against
         // its eyes' viewports, one frame in 300 ("acc native room probe:", acccpu3)
         if (baselineDraws_ && GetPrivateProfileIntW(L"experiment", L"acc_native_probe", 0, ini) != 0)

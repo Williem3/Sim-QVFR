@@ -558,6 +558,14 @@ void room_census_cleared(ID3D11View* v);
 void room_census_reads(void* const* items, UINT count);
 void room_census_mvr(ID3D11DeviceContext* context);
 int rtPhasePictureEvery = 0, rtPictureCap = 40, rtLightCrops = 0, rtLightCropEvery = 1;
+// acccpu3c: acc_rt_light_trail_every N (the trail on every Nth gate), acc_rt_picture_scale (50: half size),
+// acc_rt_gate_vram_cap / acc_rt_gate_max_ms (a gate's diagnostics skipped when the video memory is over that share of the
+// budget, or the last gate frame took longer: acccpu3b's run hung at 93% after gate frames of 0.5-4.6 s)
+int rtLightTrailEvery = 1, rtPictureScale = 100, rtGateVramCap = 88, rtGateMaxMs = 1000;
+bool trailActive = true;
+unsigned trailGateCount = 0, gateSkips = 0;
+double gateStartMs = -1, lastGateMs = 0;
+uint64_t gateFrameAt = ~0ull;
 // The round 5 self-check's facts: each fix's uses by round 5's phase (acc_rt_ab=3; -1 none), the phases run to their end
 int rt5PhaseNow = -1;
 unsigned rt5PhasesDone = 0;
@@ -2595,6 +2603,35 @@ std::vector<StageTarget> stageTargets;
 
 uint64_t extraGates[2] = {~0ull, ~0ull};  // development builds: gates after a new size (new_frame's remake); with
                                           // acc_settings_trace any build: a capture's two (api_focus_trace.inl)
+// acccpu3c: a gate's diagnostics (read-backs, the trail, crops) skipped when the video memory is past
+// acc_rt_gate_vram_cap% of the budget or the last gate frame took over acc_rt_gate_max_ms ("acc api focus: gate skipped:")
+bool gate_guard_ok(uint64_t f) {
+    static ComPtr<IDXGIAdapter3> adapter3;
+    static bool tried = false;
+    if (!tried && device) {
+        tried = true;
+        ComPtr<IDXGIDevice> dd;
+        ComPtr<IDXGIAdapter> ad;
+        if (SUCCEEDED(device.As(&dd)) && SUCCEEDED(dd->GetAdapter(&ad)))
+            ad.As(&adapter3);
+    }
+    double pct = -1;
+    if (adapter3) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+        if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) && info.Budget)
+            pct = 100.0 * static_cast<double>(info.CurrentUsage) / static_cast<double>(info.Budget);
+    }
+    const bool vram = rtGateVramCap > 0 && pct > rtGateVramCap;
+    const bool slow = rtGateMaxMs > 0 && lastGateMs > rtGateMaxMs;
+    if (!vram && !slow)
+        return true;
+    if (gateSkips++ < 60)
+        simqvfr::logf("acc api focus: gate skipped: frame %llu (video memory %.0f%% of the budget, cap %d%%; the last gate frame "
+                      "%.0f ms, cap %d ms)",
+                      static_cast<unsigned long long>(f), pct, rtGateVramCap, lastGateMs, rtGateMaxMs);
+    lastGateMs = 0;  // (the next gate tries again)
+    return false;
+}
 bool is_gate_frame(uint64_t f) {
     if ((simqvfr::kDevBuild || focus_trace::on) && (f == extraGates[0] || f == extraGates[1]))
         return true;
@@ -7099,7 +7136,8 @@ unsigned trailPass[2] = {}, trailGateFrames[4] = {};
 bool trailFull = false;                          // this gate frame's every group logged (the first two of each phase)
 std::string trailFirstOff[2];                    // the first group past 3%, per eye
 double trailLast[2] = {1, 1};
-bool trail_on() { return rtLightTrail && fs.gateDue; }
+bool trail_on() { return rtLightTrail && fs.gateDue && trailActive; }
+double trailRefMean[2] = {};  // the frame's first measured group's eye mean (the base pass's scene colour)
 void trail_measure(TrailGroup& g) {
     if (g.e < 0 || !g.game || !g.twin)
         return;
@@ -7135,15 +7173,28 @@ void trail_measure(TrailGroup& g) {
             ++n;
         }
     const auto ratio = [](double a, double b) { return b > 1e-6 ? a / b : 0.0; };
+    // (acccpu3c) a target nearly empty in the box (its eye mean under 2% of the frame's first group's): the ratio of two
+    // near-zero sums, not compared (acccpu3b: 0.0 / 4.5 / 39.8 at the group before the scene colour's next pass)
+    const double eyeMean = n ? (v[0] + v[1] + v[2]) / (3.0 * static_cast<double>(n)) : 0.0;
+    if (trailRefMean[e] <= 0 && eyeMean > 0)
+        trailRefMean[e] = eyeMean;
+    const bool nearEmpty = trailRefMean[e] > 0 && eyeMean < 0.02 * trailRefMean[e];
     const double r = ratio(f[0], v[0]), gr = ratio(f[1], v[1]), b = ratio(f[2], v[2]);
     const double all = ratio(f[0] + f[1] + f[2], v[0] + v[1] + v[2]);
     const unsigned pass = ++trailPass[e];
-    const bool off = all > 0 && std::fabs(all - 1) > 0.03;
-    const bool moved = std::fabs(all - trailLast[e]) > 0.02;  // (against this eye's last group)
-    trailLast[e] = all;
-    char label[160];
-    std::snprintf(label, sizeof(label), "pass %u %s x%u (%u vertices, %d target%s%s, format %d)", pass, g.kind, g.draws, g.count,
-                  g.rtTop, g.rtTop == 1 ? "" : "s", g.dsv ? " + depth" : "", g.format);
+    const bool off = !nearEmpty && all > 0 && std::fabs(all - 1) > 0.03;
+    const bool moved = !nearEmpty && std::fabs(all - trailLast[e]) > 0.02;  // (against this eye's last group)
+    if (!nearEmpty)
+        trailLast[e] = all;
+    char label[200];
+    std::snprintf(label, sizeof(label), "pass %u %s x%u (%u vertices, %d target%s%s, format %d, %ux%u)", pass, g.kind, g.draws,
+                  g.count, g.rtTop, g.rtTop == 1 ? "" : "s", g.dsv ? " + depth" : "", g.format, gd.Width, gd.Height);
+    if (nearEmpty) {
+        if (trailFull)
+            simqvfr::logf("acc rt light trail: frame %llu eye %d %s: eye mean %.4f against %.4f (near-empty target: not compared)",
+                          static_cast<unsigned long long>(fs.frame), e, label, eyeMean, trailRefMean[e]);
+        return;
+    }
     if (off && trailFirstOff[e].empty()) {
         char what[220];
         std::snprintf(what, sizeof(what), "%s ratio %.3f", label, all);
@@ -7166,6 +7217,7 @@ void trail_begin(int e, UINT count, int rtTop, ID3D11RenderTargetView* game, ID3
         trailFirstOff[0].clear();
         trailFirstOff[1].clear();
         trailLast[0] = trailLast[1] = 1;
+        trailRefMean[0] = trailRefMean[1] = 0;
         trailFull = trailGateFrames[rt5_slot()]++ < 2;
     }
     ComPtr<ID3D11Resource> gh, th;
@@ -8735,7 +8787,10 @@ void light_gate() {
                 c = std::isalnum(static_cast<unsigned char>(c)) ? static_cast<char>(std::tolower(static_cast<unsigned char>(c))) : '-';
             // focus | the eye at the same points, at the focus view's size (the lit scene colour, before post) | the
             // brightness ratio (grey 1:1, the focus brighter: yellow, darker: blue, by 32-pixel block)
-            save_panels(L"acc-light-crop-gate" + std::to_wstring(gatesTaken) + L"-eye" + std::to_wstring(e) + L"-" +
+            wchar_t cropNo[8];  // (acccpu3c: numbered by the crops taken, not the stage's gate: acccpu3b's overwrote 8 of 12)
+            swprintf_s(cropNo, L"%03u", lightCropsTaken);
+            save_panels(L"acc-light-crop-" + std::wstring(cropNo) + L"-gate" + std::to_wstring(gatesTaken) + L"-eye" +
+                            std::to_wstring(e) + L"-" +
                             std::wstring(slug.begin(), slug.end()) + L".png",
                         what, agreeEye[e], [&](int x, int y, uint8_t (&px)[3][3]) {
                             int ex, ey;
@@ -10929,7 +10984,17 @@ void new_frame_if_needed() {
         warmFrames = kWarmFrames;
     }
     abWasOff = !shown;
-    fs.gateDue = fs.abSkip == 0 && is_gate_frame(f);
+    if (gateStartMs >= 0 && gateFrameAt + 1 == f) {  // the gate frame just ended: its time (frame start to frame start)
+        lastGateMs = qpc_ms() - gateStartMs;
+        gateStartMs = -1;
+    }
+    fs.gateDue = fs.abSkip == 0 && is_gate_frame(f) && gate_guard_ok(f);
+    if (fs.gateDue) {
+        ++trailGateCount;
+        trailActive = (trailGateCount - 1) % static_cast<unsigned>(rtLightTrailEvery) == 0;
+        gateStartMs = qpc_ms();
+        gateFrameAt = f;
+    }
     censusNow = fs.abSkip == 0 && census_frame(f);
     cutSuppressed = f == cutCensusAt[0];
     if (cutSuppressed) {
@@ -17851,7 +17916,26 @@ void rt_atlas_picture(ID3D11Texture2D* src, const PictureRect (&rects)[settings_
     else
         simqvfr::logf("acc picture: %s.png (the eyes, then the focus views, each at most %u wide) going to logs\\captures",
                       name.c_str(), w);
-    std::thread([path, bgra = std::move(bgra), w, y]() mutable { simqvfr::write_png_bgra(path, bgra, w, y); }).detach();
+    const UINT k = rtPictureScale > 0 && rtPictureScale < 100 ? std::max(1u, static_cast<UINT>(100 / rtPictureScale)) : 1u;
+    std::thread([path, bgra = std::move(bgra), w, y, k]() mutable {
+        if (k > 1) {  // acc_rt_picture_scale: a k x k box average (acccpu3c: 50 = half size)
+            const UINT ow = w / k, oh = y / k;
+            std::vector<uint8_t> o(static_cast<size_t>(ow) * oh * 4);
+            for (UINT yy = 0; yy < oh; ++yy)
+                for (UINT xx = 0; xx < ow; ++xx)
+                    for (int c = 0; c < 4; ++c) {
+                        unsigned sum = 0;
+                        for (UINT j = 0; j < k; ++j)
+                            for (UINT i = 0; i < k; ++i)
+                                sum += bgra[((static_cast<size_t>(yy) * k + j) * w + xx * k + i) * 4 + c];
+                        o[(static_cast<size_t>(yy) * ow + xx) * 4 + c] = static_cast<uint8_t>(sum / (k * k));
+                    }
+            bgra = std::move(o);
+            w = ow;
+            y = oh;
+        }
+        simqvfr::write_png_bgra(path, bgra, w, y);
+    }).detach();
 }
 ID3D11Texture2D* api_focus_atlas(ID3D11Texture2D* const (&eyesIn)[2], const XrRect2Di (&rects)[2], float (&uv)[4][4]) {
     std::lock_guard guard(mutex);
@@ -17968,7 +18052,7 @@ ID3D11Texture2D* api_focus_atlas(ID3D11Texture2D* const (&eyesIn)[2], const XrRe
         picture_probe(atlas.Get(), pr);
         step_pictures(atlas.Get(), pr);
     }
-    if (!rtPictureWanted.empty()) {  // acc_rt_mark / acc_rt_phase_pictures
+    if (!rtPictureWanted.empty() && !fs.gateDue) {  // acc_rt_mark / acc_rt_phase_pictures (acccpu3c: never on a gate frame)
         PictureRect pr[settings_trace::kPictureViews];
         picture_rects(cw, ch, eyeRect, pr);
         rt_atlas_picture(atlas.Get(), pr);
@@ -18139,6 +18223,13 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     // acc_rt_light_crop_every N (acccpu3b, default 1): a crop at every Nth light gate, so they spread over the session
     rtLightCropEvery = std::max(1, static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_light_crop_every", 1, ini)));
     rtLightTrail = GetPrivateProfileIntW(L"experiment", L"acc_rt_light_trail", 0, ini) != 0;
+    rtLightTrailEvery = std::max(1, static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_light_trail_every", 1, ini)));
+    rtPictureScale = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_picture_scale", 100, ini)), 10, 100);
+    rtGateVramCap = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_gate_vram_cap", 88, ini)), 0, 100);
+    rtGateMaxMs = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_gate_max_ms", 1000, ini)), 0, 60000);
+    simqvfr::logf("experiment: acc gate load (acccpu3c): acc_rt_light_trail_every=%d acc_rt_picture_scale=%d "
+                  "acc_rt_gate_vram_cap=%d acc_rt_gate_max_ms=%d (pictures never on a gate frame; crops numbered)",
+                  rtLightTrailEvery, rtPictureScale, rtGateVramCap, rtGateMaxMs);
     rtCensusOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_census", 0, ini) != 0;
     simqvfr::logf("experiment: acc render-thread diagnostics (acccpu3): acc_rt_fog_twin_keep=%d (A/B: from \"plus fog "
                   "keep\") acc_rt_state_once=%d (A/B: in \"plus state once\") acc_rt_picture_full=%d acc_rt_phase_picture_every=%d acc_rt_picture_cap=%d acc_rt_light_crops=%d "
@@ -18267,11 +18358,55 @@ void probe_draw(ID3D11DeviceContext* c, UINT instances) {
     if (dsv)
         dsv->Release();
 }
+// acccpu3c: the eyes as ACC draws them (its own DLSS draws them smaller than offered): one frame in 900 (frame 450 of
+// each window) the two-eye draws' viewports are counted, the most common logged with the QVFR run's cut eyes
+// ([experiment] baseline_match=WxH, the launch file's) as MATCH or DIFFER: "acc baseline drawn eyes:"
+std::atomic<bool> baseSizeNow{false};
+std::mutex baseSizeMutex;
+std::map<std::pair<int, int>, unsigned> baseSizes;
+int baseMatchW = 0, baseMatchH = 0;
+void baseline_size_draw(ID3D11DeviceContext* c) {
+    D3D11_VIEWPORT vp{};
+    UINT nvp = 1;
+    c->RSGetViewports(&nvp, &vp);
+    if (!nvp || vp.Width < 64 || vp.Height < 64)
+        return;
+    std::lock_guard guard(baseSizeMutex);
+    ++baseSizes[{static_cast<int>(vp.Width + 0.5f), static_cast<int>(vp.Height + 0.5f)}];
+}
 void baseline_draw(ID3D11DeviceContext* c, hooks::Entry, UINT, UINT instances) {
     baseDraws.fetch_add(1, std::memory_order_relaxed);
     (instances >= 2 ? basePairs : baseOneEye).fetch_add(1, std::memory_order_relaxed);
     if (probeNow.load(std::memory_order_relaxed) && c)
         probe_draw(c, instances);
+    if (instances >= 2 && c && baseSizeNow.load(std::memory_order_relaxed))
+        baseline_size_draw(c);
+}
+void baseline_size_line() {
+    std::lock_guard guard(baseSizeMutex);
+    if (baseSizes.empty())
+        return;
+    auto best = baseSizes.begin();
+    unsigned all = 0;
+    for (auto it = baseSizes.begin(); it != baseSizes.end(); ++it) {
+        all += it->second;
+        if (it->second > best->second)
+            best = it;
+    }
+    const int pw = best->first.first, ph = best->first.second, ew = pw / 2;  // (two-eye draws: both eyes side by side)
+    const bool known = baseMatchW > 0 && baseMatchH > 0;
+    const bool same = known && std::abs(ew - baseMatchW) <= 2 && std::abs(ph - baseMatchH) <= 2;
+    simqvfr::logf("acc baseline drawn eyes: the two-eye draws' most common viewport %dx%d (%u of %u), each eye %dx%d drawn; "
+                  "the QVFR run's cut eyes %dx%d: %s",
+                  pw, ph, best->second, all, ew, ph, baseMatchW, baseMatchH,
+                  !known ? "no QVFR size given (baseline_match)" : same ? "MATCH" : "DIFFER (not the same pixels drawn)");
+    baseSizes.clear();
+}
+void api_focus_baseline_config(const wchar_t* ini) {
+    wchar_t m[32] = {};
+    GetPrivateProfileStringW(L"experiment", L"baseline_match", L"", m, 32, ini);
+    if (swscanf_s(m, L"%dx%d", &baseMatchW, &baseMatchH) != 2)
+        baseMatchW = baseMatchH = 0;
 }
 // The probe's start line: the eye size asked and UE's scene target cvars in ACC's Engine.ini ([SystemSettings], written
 // by "ACC native room probe (QVFR off).cmd": the targets kept at their largest size, the eyes drawn in their corner)
@@ -18328,6 +18463,7 @@ void api_focus_baseline_frame_end() {
         baseMin = std::min(baseMin, frameDraws);
         baseMax = std::max(baseMax, frameDraws);
     }
+    baseSizeNow.store(baseWindowFrames == 450, std::memory_order_relaxed);  // (the next frame: one in 900 counted)
     if (probeOn) {  // acc_native_probe: the frame from this end to the next sampled (frames 150, 450, 750, ...)
         if (probeNow.load(std::memory_order_relaxed)) {
             probeNow.store(false, std::memory_order_relaxed);
@@ -18355,6 +18491,7 @@ void api_focus_baseline_frame_end() {
                   static_cast<double>(one - baseOneSeen) / n, static_cast<unsigned long long>(baseMin),
                   static_cast<unsigned long long>(baseMax), static_cast<unsigned long long>(baseWindowFrames),
                   static_cast<unsigned long long>(baseFrames));
+    baseline_size_line();
     baseDrawsSeen = now;
     basePairsSeen = pairs;
     baseOneSeen = one;

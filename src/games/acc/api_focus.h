@@ -216,6 +216,8 @@ void api_focus_baseline_stop();
 // [experiment] acc_native_probe=1 (with the above): one frame in 300 sampled, ACC's scene targets against its eyes'
 // viewports, "acc native room probe:" every 900 frames (room_census.h); call before the session starts
 void api_focus_baseline_probe(const wchar_t* ini);
+// acccpu3c: [experiment] baseline_match=WxH, the QVFR run's cut eyes the baseline's drawn eyes are checked against
+void api_focus_baseline_config(const wchar_t* ini);
 // Every stereo xrLocateViews (GameAdapter::qvfr_set_gaze): where each eye looks, as tangents (x right, y up) in that
 // eye's frame; `tracked` false: no gaze sample (straight ahead, with the menu's offset).
 void api_focus_set_gaze(const float (&tan)[2][2], const bool (&valid)[2], bool tracked);
