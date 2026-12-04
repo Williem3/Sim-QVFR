@@ -8,6 +8,12 @@ endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+# A CPU profiler's test build (accprof1, never a release): full debug information (/Zi, the same optimised code) and
+# a PDB beside every DLL, so a sampling capture (WPR/xperf) names our functions, the anonymous-namespace ones too.
+option(SIM_QVFR_PROFILE_SYMBOLS "Full debug information and a PDB for every DLL (a profiler's test build)" OFF)
+if(SIM_QVFR_PROFILE_SYMBOLS)
+  add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/Zi>)
+endif()
 # The build uses Ninja (build.ps1, CONTRIBUTING.md), which runs about one job per logical processor across the
 # whole build. A Visual Studio generator still works, and gets the same cap here (MSBuild's multi-tool task, enforced
 # across projects); /MP per project, which this replaced, started up to one compiler per file per project at once and
@@ -499,6 +505,9 @@ if(SIM_QVFR_ACC_AS_MOD)
   target_include_directories(sim_qvfr_acc PRIVATE src ${THIRD_PARTY}/openxr/include ${THIRD_PARTY}/minhook/include)
   target_compile_definitions(sim_qvfr_acc PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX SIM_QVFR_MOD_BUILD)
   target_compile_options(sim_qvfr_acc PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4 /permissive- /utf-8>)
+  if(SIM_QVFR_PROFILE_SYMBOLS)
+    sim_qvfr_public_pdb(sim_qvfr_acc)
+  endif()
   if(SIM_QVFR_NGX)
     target_include_directories(sim_qvfr_acc PRIVATE "${NGX_SDK_DIR}/include")
     target_compile_definitions(sim_qvfr_acc PRIVATE SIM_QVFR_NGX)
