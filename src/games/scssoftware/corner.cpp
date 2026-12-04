@@ -435,6 +435,23 @@ void on_draw(ID3D11DeviceContext*, ch::Entry entry, UINT count, UINT instances) 
             shoot(tex.Get(), 0, 0, false, false, tag);
         }
     }
+    // A full-screen pass onto the headset's image (the final blit, the tiredness dim over it): at full size, the game's
+    // own constants, as without the corner. Its corner then holds the eye 1:1 for the scale-back (upscale_now). Its
+    // constants rewritten into the corner (rule V3) left ETS2's corner untouched on a Pimax Crystal Super (5288x5360,
+    // taller than wide; 2026-12-01 pass trace: the pre-blit pass had the picture, the headset image's corner 0,0,0 a0):
+    // the black periphery. The focus replay rewrites its own copy (replay), so it stays as it was.
+    if (g.boundSwapchain && g.active && g.cut && count == 3 && entry == ch::kDraw) {
+        g.blitFull = true;
+        if (g.viewportCount)
+            g.context->RSSetViewports(g.viewportCount, g.viewports);
+        if (g.scissorCount)
+            g.context->RSSetScissorRects(g.scissorCount, g.scissors);
+        ++g.stats.notRewritten;
+        if (g.blitFullLogged < 2)
+            simqvfr::logf("scs corner: a full-screen pass onto the headset's image (%ux%u): at full size, the game's own "
+                          "constants (%s)", g.boundW, g.boundH, g.blitFullLogged++ == 0 ? "the final blit" : "and further ones");
+        return;
+    }
     if (!g.cut && !g.smallTarget) {
         ++g.stats.skipped;
         return;
@@ -481,6 +498,8 @@ void on_draw(ID3D11DeviceContext*, ch::Entry entry, UINT count, UINT instances) 
 
 void on_draw_after(ID3D11DeviceContext*, ch::Entry entry, UINT count, UINT, UINT start) {
     const bool skipped = std::exchange(g.dlssSkip, false);  // DLSS took the game's draw: no replay of it
+    if (std::exchange(g.blitFull, false))  // the corner's viewports and scissors again, for the replay and what follows
+        apply_views();
     if (g.gamePs) {  // the game's pixel shader again (its own-pixel-loads twin drew)
         g.context->PSSetShader(g.gamePs, nullptr, 0);
         g.gamePs->Release();
@@ -718,6 +737,8 @@ void release_all() {
     g.mvr = g.instanced = false;
     g.focusPercent = 0;
     g.boundSwapchain = g.boundMarked = false;
+    g.blitFull = false;
+    g.blitFullLogged = 0;
     g.boundChainEye = -1;
     std::fill(std::begin(g.boundRt), std::end(g.boundRt), nullptr);
     g.gbufferTex.Reset();
