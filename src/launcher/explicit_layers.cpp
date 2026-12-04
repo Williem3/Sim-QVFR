@@ -1,5 +1,6 @@
 #include "explicit_layers.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <sstream>
 
@@ -262,6 +263,44 @@ void sweep_ledgers(HKEY root, const wchar_t* subkey, const std::wstring& folder,
         notes.push_back(L"left from an earlier launch: " + it->path().wstring());
         unregister_layers(root, subkey, it->path().wstring(), notes);
     }
+}
+
+void recover_unlisted(HKEY root, const wchar_t* subkey, const std::wstring& folder, std::vector<std::wstring>& notes) {
+    // What the ledgers still list: launches still on (sweep_ledgers took out the finished ones).
+    std::vector<std::wstring> listed;
+    std::error_code ec;
+    for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+        std::string text;
+        Ledger ledger;
+        if (it->is_regular_file(ec) && it->path().extension() == L".txt" && read_file(it->path().wstring(), text) &&
+            parse_ledger(text, ledger))
+            listed.insert(listed.end(), ledger.values.begin(), ledger.values.end());
+    }
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(root, subkey, 0, KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS)
+        return;
+    // in_a_run_folder reads our logs folder from a ledger's path: one named in `folder`, which need not exist.
+    const std::wstring anyLedger = (fs::path(folder) / L"run-0.txt").wstring();
+    std::vector<std::wstring> stale;
+    std::vector<wchar_t> name(32768);  // a value name's limit
+    for (DWORD i = 0;; ++i) {
+        DWORD nameLength = static_cast<DWORD>(name.size()), type = 0, data = 1, size = sizeof(data);
+        const LSTATUS s = RegEnumValueW(key, i, name.data(), &nameLength, nullptr, &type, reinterpret_cast<BYTE*>(&data), &size);
+        if (s == ERROR_NO_MORE_ITEMS)
+            break;
+        if (s != ERROR_SUCCESS || type != REG_DWORD || size != sizeof(data) || data != 0)
+            continue;
+        const std::wstring value(name.data(), nameLength);
+        if (in_a_run_folder(value, anyLedger) &&
+            std::none_of(listed.begin(), listed.end(), [&](const std::wstring& l) { return _wcsicmp(l.c_str(), value.c_str()) == 0; }))
+            stale.push_back(value);
+    }
+    for (const std::wstring& v : stale)  // after the walk: deleting while enumerating shifts the indexes
+        if (const LSTATUS d = RegDeleteValueW(key, v.c_str()); d == ERROR_SUCCESS || d == ERROR_FILE_NOT_FOUND)
+            notes.push_back(L"recovered (no ledger lists it; left by Sim-QVFR 2.0.0): taken out: " + v);
+        else
+            notes.push_back(L"recovered (no ledger lists it): cannot take out " + v + L" (" + status_text(d) + L")");
+    RegCloseKey(key);
 }
 
 }  // namespace simqvfr::launcher

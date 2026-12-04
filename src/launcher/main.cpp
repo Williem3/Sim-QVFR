@@ -1101,10 +1101,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     if (applyRequest)  // nothing else: a request without its hash is refused
         return apply_request(request, requestHash);
     // As administrator: an earlier elevated launch whose registrations were never taken out (the PC went off while
-    // its game ran) is cleared from its ledger.
+    // its game ran) is cleared from its ledger, and values of ours no ledger lists any more are taken out.
     if (launcher_elevated()) {
         std::vector<std::wstring> notes;
         sweep_ledgers(HKEY_LOCAL_MACHINE, kExplicitLayersKey, registrations_folder().wstring(), notes);
+        // And what 2.0.0 left with no ledger (its run folders in games\<id>\logs weren't recognised as ours).
+        recover_unlisted(HKEY_LOCAL_MACHINE, kExplicitLayersKey, registrations_folder().wstring(), notes);
         log_registrations(notes);
     }
     choose_launcher_game();

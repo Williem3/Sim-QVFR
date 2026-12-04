@@ -1895,6 +1895,32 @@ void explicit_layers_checks() {
         check(snapshot() == before, "explicit: the key back to exactly what it held after a game's run folder");
     }
 
+    // What 2.0.0 left (its ledgers gone, its values not): recover_unlisted takes out a value of ours no ledger lists, and
+    // keeps one a live launch's ledger lists, one changed since (DWORD 1), and anything not in our run folders.
+    {
+        const fs::path launcherDir = dir.parent_path();
+        const std::wstring orphan = (launcherDir / L"games" / L"lmu" / L"logs" / L"run-7" / L"XR_APILAYER_SIM_qvfr.json").wstring(),
+                           oldOrphan = (dir / L"run-7" / L"XR_APILAYER_SIM_qvfr.json").wstring(),
+                           live = (launcherDir / L"games" / L"acc" / L"logs" / L"run-8" / L"XR_APILAYER_SIM_qvfr.json").wstring(),
+                           switchedOff = (launcherDir / L"games" / L"lmu" / L"logs" / L"run-9" / L"XR_APILAYER_SIM_qvfr.json").wstring(),
+                           foreign = (dir / L"other" / L"layer.json").wstring();
+        for (const std::wstring& name : {orphan, oldOrphan, live, foreign})
+            put(name, 0);
+        put(switchedOff, 1);
+        const std::wstring liveLedger = (dir / L"ledgers" / L"run-8.txt").wstring();
+        write_file(liveLedger, ledger_text(Ledger{process_stamp(GetCurrentProcess()), {}, {live}}));
+        notes.clear();
+        recover_unlisted(base, L"Explicit", (dir / L"ledgers").wstring(), notes);
+        check(!value(orphan, v) && !value(oldOrphan, v) && value(live, v) && v == 0 && value(switchedOff, v) && v == 1 &&
+                  value(foreign, v) && value(theirs, v) && fs::exists(liveLedger) &&
+                  std::count_if(notes.begin(), notes.end(), [](const std::wstring& n) { return n.find(L"recovered") != std::wstring::npos; }) == 2,
+              "explicit: values of ours no ledger lists are recovered; a live launch's, a changed one and others' stay");
+        for (const std::wstring& name : {live, switchedOff, foreign})
+            RegDeleteValueW(key, name.c_str());
+        fs::remove(liveLedger);
+        check(snapshot() == before, "explicit: the key back to exactly what it held after the recovery");
+    }
+
     // No key yet: created (never replaced), and it stays after, empty.
     RegCloseKey(key);
     RegDeleteTreeW(base, L"Explicit");
