@@ -3,6 +3,8 @@
 // configure, still through the "sqvfr.focus_views" extension, mod_ext.h).
 #include "adapter.h"
 
+#include <windows.h>
+
 #include <cstring>
 
 #include "../../mod_api/adapter_mod.h"
@@ -29,6 +31,14 @@ void read_mod_settings() {
     leafTrees = trees;
     leafFences = fences;
     api_focus_set_leaf_edges(trees, fences);
+}
+
+bool rendering_method_four_views(const wchar_t* ini) {
+    if (modHost)
+        return sqvfr::setting_choice(modHost, "rendering_method", "api") == "four_views";
+    wchar_t v[32] = {};
+    GetPrivateProfileStringW(L"mod_acc", L"rendering_method", L"api", v, 32, ini);
+    return _wcsicmp(v, L"four_views") == 0;
 }
 
 const SqvfrMod* mod_entry(const SqvfrHost* host) {

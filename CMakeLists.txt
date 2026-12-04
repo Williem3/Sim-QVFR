@@ -237,7 +237,8 @@ set(SIM_QVFR_RF2_SOURCES src/games/rf2/adapter.cpp src/games/rf2/mod_entry.cpp)
 # context hooks and NVIDIA's multi-view shaders stay the core's (through the host table in the mod).
 set(SIM_QVFR_ACC_SOURCES
   src/games/acc/adapter.cpp src/games/acc/api_focus.cpp src/games/acc/focus_dlaa.cpp src/games/acc/periphery_dlaa.cpp
-  src/games/acc/mod_entry.cpp src/games/acc/settings_trace.cpp)
+  src/games/acc/mod_entry.cpp src/games/acc/settings_trace.cpp
+  src/games/acc/views.cpp src/games/acc/view_share.cpp src/games/acc/fixation.cpp)  # (the four views: the player's choice)
 
 # Every source the layer shares with its tests except the layer itself (sim_qvfr_layer below), compiled once.
 # A test links this and takes only the objects it references.
@@ -500,7 +501,7 @@ if(SIM_QVFR_ACC_AS_MOD)
   add_library(sim_qvfr_acc SHARED ${SIM_QVFR_ACC_SOURCES} src/games/acc/mod_export.cpp src/mod_api/core_shim.cpp
     src/engine/ngx_dlss.cpp src/engine/dxbc_patch.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp
     src/engine/d3d11_section_timer.cpp src/engine/nvapi_gpus.cpp src/probe/d3d11_capture.cpp
-    src/quad/d3d11_view_resample.cpp src/games/multi_view.cpp
+    src/quad/d3d11_view_resample.cpp src/quad/d3d11_fixation.cpp src/quad/d3d11_depth_probe.cpp src/games/multi_view.cpp
     src/engine/gpu_marks.cpp src/engine/d3d11_copy_guard.cpp)
   target_include_directories(sim_qvfr_acc PRIVATE src ${THIRD_PARTY}/openxr/include ${THIRD_PARTY}/minhook/include)
   target_compile_definitions(sim_qvfr_acc PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX SIM_QVFR_MOD_BUILD)
@@ -1324,6 +1325,13 @@ sim_qvfr_test(xplane_spirv_test tests/xplane_spirv_test.cpp src/games/xplane/spi
 target_include_directories(xplane_spirv_test PRIVATE src)
 target_compile_definitions(xplane_spirv_test PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_compile_options(xplane_spirv_test PRIVATE /W4 /permissive- /utf-8)
+
+# Offline check of ACC's four-view mapping onto UE 4.26's stereo passes (tests/acc_views_test.cpp): the four views
+# method, the player's choice in ACC's tab.
+sim_qvfr_test(acc_views_test tests/acc_views_test.cpp)
+target_include_directories(acc_views_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(acc_views_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_views_test PRIVATE /W4 /permissive- /utf-8)
 
 # Offline check of ACC's focus View synthesis (tests/acc_focus_view_test.cpp); with a folder, the API probe's saved View
 # buffers through the identity remap (the game's data: local).

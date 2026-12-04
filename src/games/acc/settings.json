@@ -2,6 +2,23 @@
   "settings": [
     {
       "type": "section",
+      "id": "method",
+      "label": "Rendering method",
+      "help": "How ACC's four views are drawn. Chosen when the game starts."
+    },
+    {
+      "key": "rendering_method",
+      "type": "choice",
+      "label": "Rendering method",
+      "help": "API route: Sim-QVFR draws the focus views itself at the graphics level, with no change to ACC's code (multi-view rendering, Sim-QVFR's DLSS and DLAA, frame generation). Four views: ACC's own engine draws all four views, the lowest CPU cost, but Sim-QVFR patches ACC's game code to do it, so it works only on the ACC version it was made for (1.10.4); on any other version the API route runs instead and the headset says so. Takes effect at the next start of ACC.",
+      "options": [
+        { "value": "api", "label": "API route" },
+        { "value": "four_views", "label": "Four views (lowest CPU; patches game code)" }
+      ],
+      "default": "api"
+    },
+    {
+      "type": "section",
       "id": "focus",
       "label": "Focus area",
       "help": "ACC's own settings for the focus area: how its sharper textures cut alpha-tested edges."
