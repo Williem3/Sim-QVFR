@@ -67,4 +67,10 @@ bool unregister_layers(HKEY root, const wchar_t* subkey, const std::wstring& led
 void sweep_ledgers(HKEY root, const wchar_t* subkey, const std::wstring& folder, std::vector<std::wstring>& notes,
                    const std::function<bool(const ProcessStamp&)>& running = stamp_running);
 
+// After sweep_ledgers: values no ledger in `folder` lists any more but that are ours (a .json straight in one of our run
+// folders, as unregister_layers takes out) at DWORD 0, taken out. 2.0.0 left every elevated launch's values behind and
+// deleted their ledgers (in_a_run_folder didn't know games\<id>\logs\run-*); every launch registers its own afresh, and
+// a launch still on keeps its ledger, so such a value is no launch's. Each one said in `notes` ("recovered ...").
+void recover_unlisted(HKEY root, const wchar_t* subkey, const std::wstring& folder, std::vector<std::wstring>& notes);
+
 }  // namespace simqvfr::launcher

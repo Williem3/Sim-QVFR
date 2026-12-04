@@ -63,6 +63,7 @@ void export_logs() {
     report.causes = likely_causes(app.s, app.runtime);
     report.gameSettings = newest_game_settings(logs);
     report.lastCrash = last_crash_text(runtime_info_path());
+    report.launchError = last_launch_error(logs);
     std::vector<ReportFile> files = logs_to_zip();
     files.push_back({L"details.md", L"", utf8(issue_details(report))});
     const std::wstring zip = logs + L"\\" + name;
@@ -94,6 +95,7 @@ void report_issue() {
     report.causes = likely_causes(app.s, app.runtime);
     report.gameSettings = newest_game_settings(logs);
     report.lastCrash = last_crash_text(runtime_info_path());
+    report.launchError = last_launch_error(logs);
     std::vector<ReportFile> files = logs_to_zip();
     files.push_back({L"issue.md", L"", utf8(issue_body(report))});
     const std::wstring zip = logs + L"\\" + name;
