@@ -89,7 +89,11 @@ public:
         if (analysis())
             renderer.set_sharpness(sharpness);
     }
-    // The overlay badge: how the focus views are drawn. NVIDIA's multi-view is MVR; instancing is the software one (as in LMU).
+    void qvfr_set_color_grade(const simqvfr::ColorGrade& color) override {
+ if (analysis())
+  renderer.set_color_grade(color);
+ }
+ // The overlay badge: how the focus views are drawn. NVIDIA's multi-view is MVR; instancing is the software one (as in LMU).
     simqvfr::games::QvfrMultiView qvfr_multi_view() const override {
         using simqvfr::games::QvfrMultiView;
         if (!analysis() || !hooked_)
@@ -122,6 +126,7 @@ public:
     void d3d11_session(ID3D11Device* device) override {
         if (!analysis() || !device || !shaderProbe_)
             return;
+ renderer.reset_session();
         lmu::mvr_probe_device(device);
         // NVIDIA's multi-view rendering where the device has it (and multi_view_software=1 isn't set), else instancing
         // where a vertex shader may pick the viewport; neither: the game draws as without Sim-QVFR.

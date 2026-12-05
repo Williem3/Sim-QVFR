@@ -8,6 +8,7 @@
 
 #include "../engine/dlss_settings.h"
 #include "../engine/nr_settings.h"
+#include "../quad/color_grade.h"
 #include "../quad/focus_mask.h"
 #include "../quad/views4_layout.h"
 #include "../xr.h"
@@ -137,6 +138,8 @@ public:
     // sharpness 0..1; 0 off), at the start and live, beside qvfr_set_focus_look. A call of its own, so the mod line's
     // qvfr_set_focus_look keeps its form.
     virtual void qvfr_set_sharpness(double sharpness) { (void)sharpness; }
+ // An adapter_qvfr game's own compositor: colour correction of the complete composed eye, at start and live.
+ virtual void qvfr_set_color_grade(const ColorGrade& color) { (void)color; }
     // xrEnumerateViewConfigurationViews (stereo): the size each eye's view was offered to the game, after the layer's
     // own change to it (LMU: its eye targets' size, on any game build).
     virtual void views_offered(uint32_t width, uint32_t height) {
