@@ -111,6 +111,13 @@ void regulator_checks() {
     for (int i = 0; i < 3; ++i)
         r.feed(12);
     check(r.periphery_cut() == 0 && r.density_cut() == 1, "regulator: an axis switched off stays at its set value");
+ r.set_settings(s);
+ r.set_limits(80, 50);
+ check(!r.feed(12) && !r.feed(12) && r.feed(12) && r.periphery_cut() == 1 && r.density_cut() == 2,
+  "regulator: state exists before a session reset");
+ r.reset();
+ check(r.periphery_cut() == 0 && r.density_cut() == 0 && r.settings() == s,
+  "regulator: a session reset clears dynamic cuts but keeps the player's settings");
 }
 
 void pass_checks() {
