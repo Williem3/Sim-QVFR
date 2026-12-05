@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -113,7 +114,7 @@ bool open_ranges(const void* blob, SIZE_T size, ComPtr<ID3DBlob>* out, bool* fai
             D3D12_DESCRIPTOR_RANGE1& g = ranges[i][j];
             if (g.NumDescriptors == ace_fp::kBindlessDescriptors && g.RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER &&
                 j + 1 == ranges[i].size()) {  // (an unbounded range must be its table's last)
-                g.NumDescriptors = D3D12_DESCRIPTOR_RANGE_NUM_DESCRIPTORS_UNBOUNDED;
+                g.NumDescriptors = UINT_MAX;  // unbounded (d3d12.h has no named constant for it)
                 changed = true;
             }
         }
