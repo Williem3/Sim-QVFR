@@ -233,6 +233,7 @@ public:
         if (!fourViews_)
             return;
         fixes_ = views_fixes(ini);
+        view_share_set_observed(GetPrivateProfileIntW(L"experiment", L"acc_view_share_observed", 1, ini) != 0);
         view_share_configure(GetPrivateProfileIntW(L"experiment", L"acc_ssr_share", 1, ini) != 0,
                              GetPrivateProfileIntW(L"experiment", L"acc_ao_share", 1, ini) != 0,
                              GetPrivateProfileIntW(L"experiment", L"acc_bloom_share", 1, ini) != 0);

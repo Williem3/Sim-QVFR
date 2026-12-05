@@ -12,6 +12,7 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 
+#include "../../engine/context_hooks.h"
 #include "../../log.h"
 #include "../../quad/d3d11_view_resample.h"
 #include "../../quad/focus_turn.h"
@@ -175,6 +176,7 @@ struct HookCalls {
     std::atomic<std::uint64_t> draws{0}, drawsMine{0}, dispatches{0}, dispatchesMine{0}, targets{0}, targetsMine{0};
 };
 HookCalls hookCalls;
+bool observedHooks = true;  // acc_view_share_observed (view_share_start's comment)
 void** sessionVtable = nullptr;  // the session's context's vtable (view_share_start), under `mutex`
 ComPtr<ID3D11DeviceContext> sessionContext;  // under `mutex`
 
@@ -283,8 +285,13 @@ void note_shared(Counts& counts, const char* what, int view, const simqvfr::View
 
 // ---- SSR ----
 
+void dispatch_after_work(ID3D11DeviceContext* ctx);
 void STDMETHODCALLTYPE dispatch_hook(ID3D11DeviceContext* ctx, UINT x, UINT y, UINT z) {
     originals(ctx).dispatch(ctx, x, y, z);
+    dispatch_after_work(ctx);
+}
+// After a Dispatch (the vtable hook, or the core's observed one): an SSR denoiser's output armed for the next draw
+void dispatch_after_work(ID3D11DeviceContext* ctx) {
     hookCalls.dispatches.fetch_add(1, std::memory_order_relaxed);
     if (!on_immediate(ctx))
         return;
@@ -463,6 +470,41 @@ void flush_ao() {
 }
 
 void on_tonemap(ID3D11DeviceContext* ctx, ComPtr<ID3D11ShaderResourceView>& gameDirt);
+
+// The same work for the core's observed hooks (acc_view_share_observed): before and after a DrawIndexed, `gameDirt`
+// the game's dirt mask to put back after it
+void draw_indexed_before(ID3D11DeviceContext* ctx, UINT count, ComPtr<ID3D11ShaderResourceView>& gameDirt) {
+    const bool mine = ctx == immediate.load(std::memory_order_relaxed);
+    hookCalls.draws.fetch_add(1, std::memory_order_relaxed);
+    if (mine)
+        hookCalls.drawsMine.fetch_add(1, std::memory_order_relaxed);
+    if (mine && armed) {
+        ID3D11Resource* written = armed;
+        armed = nullptr;
+        std::lock_guard guard(mutex);
+        if (active.load(std::memory_order_relaxed) && views_focused())
+            on_composite(ctx, written);
+    }
+    if (mine && count == 3 && shareBloom.load(std::memory_order_relaxed)) {
+        tonemapCandidates.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard guard(mutex);
+        if (active.load(std::memory_order_relaxed) && views_focused())
+            on_tonemap(ctx, gameDirt);
+    }
+}
+void draw_indexed_after(ID3D11DeviceContext* ctx, ComPtr<ID3D11ShaderResourceView>& gameDirt) {
+    const bool mine = ctx == immediate.load(std::memory_order_relaxed);
+    if (gameDirt) {  // the game's dirt mask back where its state cache has it
+        ID3D11ShaderResourceView* game = gameDirt.Get();
+        ctx->PSSetShaderResources(2, 1, &game);
+        gameDirt.Reset();
+    }
+    if (mine && aoTarget) {
+        std::lock_guard guard(mutex);
+        if (active.load(std::memory_order_relaxed) && views_focused())
+            on_ao_drawn(ctx, aoTarget);
+    }
+}
 
 void STDMETHODCALLTYPE draw_indexed_hook(ID3D11DeviceContext* ctx, UINT count, UINT start, INT base) {
     // Deferred contexts share the vtable: only the immediate one (the render thread's) touches `armed`, `aoTarget`.
@@ -731,6 +773,8 @@ void report(Counts& c, const char* what) {
 
 }  // namespace
 
+void view_share_set_observed(bool observed) { observedHooks = observed; }
+
 void view_share_configure(bool ssr, bool ao, bool bloom) {
     shareSsr.store(ssr);
     shareAo.store(ao);
@@ -752,6 +796,27 @@ void view_share_set_off(bool off, bool bloomOff) {
     shareBloom.store(!off && !bloomOff && configuredBloom.load());
 }
 
+// [experiment] acc_view_share_observed (default 1; 0: its own vtable patch, as 1.2.4): the core's observed context
+// hooks (MinHook detours on d3d11's own functions, context_hooks.h) instead of patching the context's vtable, which
+// another layer or overlay can patch again after us (accprof4, 2026-12-04: "whose slots are NO LONGER the hooks
+// (replaced)", nothing shared all session).
+thread_local ComPtr<ID3D11ShaderResourceView> observedDirt;  // the game's dirt mask, between a draw's before and after
+namespace hooks = simqvfr::context_hooks;
+void observed_targets(ID3D11DeviceContext* ctx, UINT count, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv) {
+    follow_target(ctx, count, rtvs);
+    if (on_immediate(ctx))
+        fixation_targets(count, dsv);  // the base pass's depth: the scene depth (fixation.h)
+}
+void observed_draw(ID3D11DeviceContext* ctx, hooks::Entry entry, UINT count, UINT) {
+    if (entry == hooks::kDrawIndexed)
+        draw_indexed_before(ctx, count, observedDirt);
+}
+void observed_draw_after(ID3D11DeviceContext* ctx, hooks::Entry entry, UINT, UINT, UINT) {
+    if (entry == hooks::kDrawIndexed)
+        draw_indexed_after(ctx, observedDirt);
+}
+void observed_dispatch_after(ID3D11DeviceContext* ctx) { dispatch_after_work(ctx); }
+
 void view_share_start(ID3D11Device* device) {
     if ((!shareSsr.load() && !shareAo.load() && !shareBloom.load()) || !device)
         return;
@@ -761,6 +826,31 @@ void view_share_start(ID3D11Device* device) {
     void** vtable = *reinterpret_cast<void***>(context.Get());
     if (!resampler.initialize(device)) {
         simqvfr::log_line("acc view share: resampler unavailable; each focus view computes its own effects");
+        return;
+    }
+    if (observedHooks) {
+        hooks::Observers o;
+        o.targets = &observed_targets;
+        o.draw = &observed_draw;
+        o.draw_after = &observed_draw_after;
+        o.dispatch_after = &observed_dispatch_after;
+        uint32_t wanted = 0;
+        for (const hooks::Entry e : {hooks::kOMSetRenderTargets, hooks::kOMSetRenderTargetsAndUavs, hooks::kDrawIndexed,
+                                     hooks::kDispatch})
+            wanted |= 1u << e;
+        if (!hooks::install(context.Get(), wanted, o)) {
+            simqvfr::log_line("acc view share: the core's context hooks couldn't be installed; each focus view computes "
+                              "its own effects");
+            resampler.shutdown();
+            return;
+        }
+        immediate.store(context.Get());
+        sessionContext = context;
+        active.store(true);
+        simqvfr::logf("acc view share: on, through the core's observed context hooks (d3d11's own functions, not the "
+                      "context's vtable: nothing can patch them away) (the focus views take their eyes'%s%s%s)",
+                      shareSsr.load() ? " reflections" : "", shareAo.load() ? " ambient-occlusion" : "",
+                      shareBloom.load() ? " bloom" : "");
         return;
     }
     const int before = hookedCount.load();
@@ -799,7 +889,10 @@ void view_share_stop() {
     std::lock_guard guard(mutex);
     immediate.store(nullptr);
     if (sessionContext) {
-        unhook_vtable(*reinterpret_cast<void***>(sessionContext.Get()));
+        if (observedHooks)
+            hooks::uninstall();
+        else
+            unhook_vtable(*reinterpret_cast<void***>(sessionContext.Get()));
         sessionContext.Reset();
     }
     sessionVtable = nullptr;
@@ -853,7 +946,21 @@ void view_share_frame_end() {
             aoTrace.count = aoTrace.dropped = 0;
         }
     }
-    {
+    if (observedHooks) {  // the core's observed hooks: their calls, and a loud line when none came at all
+        const uint64_t draws = hookCalls.drawsMine.exchange(0), dispatches = hookCalls.dispatchesMine.exchange(0),
+                       targets = hookCalls.targetsMine.exchange(0);
+        hookCalls.draws.store(0);
+        hookCalls.dispatches.store(0);
+        hookCalls.targets.store(0);
+        simqvfr::logf("acc view share: the core's observed hooks over the last 900 frames: draws %llu, dispatches %llu, "
+                      "target sets %llu on the session's context%s",
+                      static_cast<unsigned long long>(draws), static_cast<unsigned long long>(dispatches),
+                      static_cast<unsigned long long>(targets),
+                      draws == 0 || targets == 0
+                          ? " -- !! NONE SEEN: the hooks aren't reaching ACC's draws, nothing is shared (each focus view "
+                            "keeps its own reflections, AO and bloom)"
+                          : "");
+    } else {
         std::lock_guard guard(mutex);
         void** vtable = nullptr;
         if (ID3D11DeviceContext* ctx = immediate.load(std::memory_order_relaxed))

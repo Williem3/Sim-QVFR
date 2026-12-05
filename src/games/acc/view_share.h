@@ -35,6 +35,9 @@ namespace acc {
 
 // [experiment] acc_ssr_share, acc_ao_share, acc_bloom_share (default on), read at xrCreateInstance.
 void view_share_configure(bool ssr, bool ao, bool bloom);
+// [experiment] acc_view_share_observed (default 1): through the core's observed context hooks (d3d11's own functions),
+// not a patch of the context's vtable that another layer can patch away (0: the vtable patch, as 1.2.4). Before view_share_start.
+void view_share_set_observed(bool observed);
 // The session's D3D11 device (xrCreateSession): hooks its immediate context once per vtable, and shares while the
 // four views run with a focus box (views_focused).
 void view_share_start(ID3D11Device* device);
