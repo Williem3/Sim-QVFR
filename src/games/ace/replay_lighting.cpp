@@ -106,7 +106,7 @@ const Twin* focus_tiles_prepare(const Stream::TileDispatch& frustums) {
             focus.tilesBroken = true;
             return nullptr;
         }
-        logd("replay focus: tiles: the game's heap %u descriptors, bindless range from %u, ours %u..%u (the range's top)",
+        logf("replay focus: tiles: the game's heap %u descriptors, bindless range from %u, ours %u..%u (the range's top)",
              focus.heapSize, focus.baseIndex, focus.slotFirst, focus.slotFirst + kTileSlots - 1);
         focus.tilesReady = false;
         focus.frustums[0].Reset();  // views written again below

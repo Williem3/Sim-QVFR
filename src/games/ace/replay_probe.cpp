@@ -2141,12 +2141,17 @@ int tile_view_kind(ID3D12Resource* r) {
     return -1;
 }
 void check_reserved(SIZE_T dest, UINT count) {  // under focus.lock
-    if (!focus.gameHeap || focus.collision)
+    if (!focus.gameHeap)  // (kept watching after a clash: the log shows how far the game goes into our slots)
         return;
     const SIZE_T start = focus.gameHeap->GetCPUDescriptorHandleForHeapStart().ptr;
     if (dest < start || dest >= start + SIZE_T{focus.heapSize} * focus.increment)
         return;
     const UINT first = static_cast<UINT>((dest - start) / focus.increment), last = first + count - 1;
+    if (last >= focus.baseIndex && first < focus.baseIndex + kBindlessRange) {
+        focus.winLo = std::min(focus.winLo, std::max(first, focus.baseIndex));
+        focus.winHi = std::max(focus.winHi, std::min(last, focus.baseIndex + kBindlessRange - 1));
+        ++focus.winWrites;
+    }
     if (last < focus.baseIndex + kBindlessRange)
         focus.maxWritten = std::max<SIZE_T>(focus.maxWritten, last);
     if (first < focus.baseIndex)
@@ -2156,11 +2161,17 @@ void check_reserved(SIZE_T dest, UINT count) {  // under focus.lock
         logf("replay focus: fog: the game wrote descriptors %u..%u, inside our UAVs (%u..%u): focus fog off", first, last,
              focus.fogUavFirst, focus.fogUavFirst + kFogUavSlots - 1);
     }
-    if (first < focus.slotFirst + kTileSlots && last >= focus.slotFirst) {
-        focus.collision = true;
-        focus.tilesBroken = true;
-        logf("replay focus: tiles: the game wrote descriptors %u..%u, inside ours (%u..%u): focus tiles off", first, last,
-             focus.slotFirst, focus.slotFirst + kTileSlots - 1);
+    if (focus.slotFirst && first < focus.slotFirst + kTileSlots && last >= focus.slotFirst) {
+        ++focus.clashWrites;
+        focus.clashHi = std::max(focus.clashHi, std::min(last, focus.slotFirst + kTileSlots - 1));
+        if (!focus.collision) {
+            focus.collision = true;
+            focus.tilesBroken = true;
+            logf("replay focus: tiles: the game wrote descriptors %u..%u, inside ours (%u..%u): focus tiles off (bindless "
+                 "%u..%u; the game's highest write before it %u)",
+                 first, last, focus.slotFirst, focus.slotFirst + kTileSlots - 1, first - focus.baseIndex,
+                 last - focus.baseIndex, static_cast<UINT>(focus.maxWritten > focus.baseIndex ? focus.maxWritten - focus.baseIndex : 0));
+        }
     }
 }
 // The other ways the game writes descriptors (CBVs, UAVs, multi-range copies), against our slots: a range compare,
@@ -3195,6 +3206,23 @@ void replay_probe_frame_end() {
                  "lock again after %.3f; per replay %.0f ops, %.0f draws; the slowest replay %.3f ms",
                  listsN, lockWait, underLock, setup, emit, sky, close, after, ops, draws,
                  static_cast<double>(t.maxList.exchange(0)) * msPerTick);
+        }
+        {  // How the game fills its bindless range: its writes this window, its highest ever, and any into our slots
+            AcquireSRWLockExclusive(&focus.lock);
+            const UINT base = focus.baseIndex, lo = focus.winLo, hi = focus.winHi, ours = focus.slotFirst;
+            const uint64_t writes = focus.winWrites, clash = focus.clashWrites;
+            const SIZE_T top = focus.maxWritten;
+            const UINT clashHi = focus.clashHi;
+            focus.winLo = 0xFFFFFFFFu;
+            focus.winHi = 0;
+            focus.winWrites = 0;
+            ReleaseSRWLockExclusive(&focus.lock);
+            if (ours && (writes || clash))
+                logf("replay heap: the game's writes into its bindless range over the last 900 frames: %llu (bindless "
+                     "%u..%u); its highest ever %u of %u (ours from %u); its writes into ours %llu (up to %u)",
+                     static_cast<unsigned long long>(writes), writes ? lo - base : 0, writes ? hi - base : 0,
+                     static_cast<UINT>(top > base ? top - base : 0), kBindlessRange, ours - base,
+                     static_cast<unsigned long long>(clash), clash ? clashHi - base : 0);
         }
         ++window;
         if (focus.settings.costAb) {  // 2 windows on, 2 off: the first window after each switch settles

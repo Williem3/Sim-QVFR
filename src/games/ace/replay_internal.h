@@ -363,6 +363,11 @@ struct Focus {
     SIZE_T maxWritten = 0;                          // the highest index the game wrote in the bindless range
     SIZE_T maxUavWritten = 0;                       // the highest it wrote below the bindless range (the UAV table)
     bool collision = false;
+    // The game's writes into its bindless range, for the window's "replay heap" line (absolute indices; lo > hi: none)
+    UINT winLo = 0xFFFFFFFFu, winHi = 0;
+    uint64_t winWrites = 0;
+    uint64_t clashWrites = 0;  // the game's writes into our slots since the first one (focus tiles stay off)
+    UINT clashHi = 0;          // the highest of our slots it wrote
     std::unordered_map<ID3D12PipelineState*, int> psoKinds;  // 0 none, 1 tileFrustums, 2 tiledCulling, 3/4 fog
     // psoKinds is keyed by address and read from the pipeline's name once. The game makes its pipelines again on a
     // DLSS mode change, and a new pipeline at a freed one's address took the old answer (05:26 run: tiledCulling no
