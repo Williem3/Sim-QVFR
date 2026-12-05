@@ -239,7 +239,7 @@ float4 PS(VOut i) : SV_Target {
   float w=saturate(e/max(Look.x,1e-4)); w=w*w*(3-2*w);
   float2 uv=float2(FocusTile.x+local.x*FocusTile.z,local.y*FocusTile.w);
   uv=clamp(uv,float2(FocusTile.x,0)+texel*0.5,float2(FocusTile.x+FocusTile.z,FocusTile.w)-texel*0.5);
-  float4 base=Atlas.SampleLevel(LinearClamp,uv,0); float4 focus=base; if(Look.w>0&&w>0){ float4 cs=cas_sample(Atlas,uv,FocusTile,Target.zw,cas_peak(Look.w,w)); focus=float4(max(base.rgb+(1+5*Look.w)*(cs.rgb-base.rgb),0),base.a); }
+  float4 base=Atlas.SampleLevel(LinearClamp,uv,0); float4 focus=base; if(Look.w>0&&w>0){ float4 cs=cas_sample(Atlas,uv,FocusTile,Target.zw,-w*Look.w/5.0); focus=float4(max(cs.rgb,0),base.a); }
   float4 color=lerp(outer,focus,w);
   if(e<Look.y) color=LookColor;
   return color; }

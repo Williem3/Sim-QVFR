@@ -82,7 +82,15 @@ public:
         return false;
     }
 
-    int periphery_cut() const { return cutPeriphery_; }
+    // A new graphics session starts from the player's set values, not the previous session's dynamic cuts.
+ void reset() {
+  cutPeriphery_ = cutDensity_ = 0;
+  over_ = under_ = 0;
+  sum_ = lastMean_ = 0;
+  lastDirection_ = 0;
+  heldNotBound_ = 0;
+ }
+ int periphery_cut() const { return cutPeriphery_; }
     int density_cut() const { return cutDensity_; }
     // The last step's direction (+1 down in quality, -1 up) and the mean GPU time of the frames that made it.
     int last_direction() const { return lastDirection_; }

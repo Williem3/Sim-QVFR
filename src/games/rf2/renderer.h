@@ -72,6 +72,13 @@ public:
     // [experiment] gpu_timing: 0 no timing log (default; the regulator still times when it is on), 1 the GPU timing log,
     // 2 also the passes' pipeline statistics.
     void set_gpu_timing(int mode) { gpu_.set_mode(mode); }
+ // A new D3D11 session starts at the player's set density/periphery, not the previous session's regulator cuts.
+ void reset_session() {
+  std::lock_guard<std::mutex> lock(atlasMutex_);
+  reg_.reset();
+  refresh_limits_locked();
+  atlasDirty_ = true;
+ }
 
     // The sizes of the two views (the ini's periphery_scale and focus density, as shares of the native eye; layer side:
     // qvfr_set_density), live and at the start. The focus view's size sets the pixel density in the focus area, the
@@ -177,6 +184,11 @@ public:
         const bool scene = n && rtvs && rtvs[0] && dsv && scene_target(rtvs[0], true);
         const bool wasOpen = pass_.fullSceneOpen;
         if (scene && !pass_.fullSceneOpen && pass_.fullScenePassInFrame == 0) {
+ if (resetRegulatorOnScene_) {
+  reset_session();
+  resetRegulatorOnScene_ = false;
+  simqvfr::log_line("rf2 regulator: reset to the player's set values as the scene returned");
+ }
             latch();  // one layout and one focus box a frame
             gpu_.frame_open(c);
         }
@@ -365,6 +377,11 @@ public:
     // Every xrEndFrame (the layer's frame_end).
     void end_frame() {
         const unsigned long long frame = frame_.fetch_add(1) + 1;
+ const bool hadScene = pass_.fullScenePassInFrame != 0;
+ if (hadScene)
+  noSceneFrames_ = 0;
+ else if (noSceneFrames_ < 30 && ++noSceneFrames_ == 30)
+  resetRegulatorOnScene_ = true;
         log_marks(frame);
         pass_.frame_end();
         stats_.log_frame(frame, compositor_.frames(0), compositor_.frames(1));
@@ -597,7 +614,9 @@ private:
     Saved saved_;
     Restore restore_ = Restore::none;
     bool instancedDraw_ = false;
-    bool spsOn_ = false;
+    unsigned noSceneFrames_ = 30;
+ bool resetRegulatorOnScene_ = false;
+ bool spsOn_ = false;
     uint64_t spsSwitches_ = 0;
     std::atomic<MultiView> backend_{MultiView::none};
     bool canInstance_ = false;

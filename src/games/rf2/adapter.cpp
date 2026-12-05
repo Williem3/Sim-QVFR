@@ -122,6 +122,7 @@ public:
     void d3d11_session(ID3D11Device* device) override {
         if (!analysis() || !device || !shaderProbe_)
             return;
+ renderer.reset_session();
         lmu::mvr_probe_device(device);
         // NVIDIA's multi-view rendering where the device has it (and multi_view_software=1 isn't set), else instancing
         // where a vertex shader may pick the viewport; neither: the game draws as without Sim-QVFR.
