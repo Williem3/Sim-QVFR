@@ -343,6 +343,7 @@ struct Focus {
     std::atomic<SIZE_T> heapCpuLo{0}, heapCpuHi{0};
     D3D12_GPU_DESCRIPTOR_HANDLE bindlessBase{};  // root table 18 as ACE's stereo scene lists set it
     UINT baseIndex = 0, slotFirst = 0;            // absolute heap indices
+    bool room = false;  // slotFirst is in our own room past ACE's ranges (fingerprint_gate.h), not its bindless top
     UINT tilesX = 0, tilesY = 0;                  // the focus views' tile grid per eye (our lists' size and stride)
     ComPtr<ID3D12PipelineState> framePso;         // kFrameShader on patchRoot
     ComPtr<ID3D12Resource> frustums[2], opaque[2], transparent[2];

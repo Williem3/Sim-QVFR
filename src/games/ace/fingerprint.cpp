@@ -27,6 +27,7 @@
 #include "stereo_flag.h"
 
 extern "C" size_t simqvfr_slot_CreateRootSignature(void);
+extern "C" size_t simqvfr_slot_CreateDescriptorHeap(void);
 
 namespace simqvfr {
 namespace {
@@ -68,6 +69,108 @@ CreateRootFn createRootOriginal = nullptr;
 using DeserializerFn = HRESULT(WINAPI*)(LPCVOID, SIZE_T, REFIID, void**);
 DeserializerFn deserializer = nullptr;
 bool hooked = false;
+
+// Our own room in ACE's shader-visible heap (fingerprint_gate.h). All or nothing: a root signature whose ranges can't
+// be opened, or a refused grown heap, and the room is off for the process (our slots back at the bindless top).
+using SerializerFn = HRESULT(WINAPI*)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC*, ID3DBlob**, ID3DBlob**);
+SerializerFn serializer = nullptr;
+using CreateHeapFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**);
+CreateHeapFn createHeapOriginal = nullptr;
+std::atomic<bool> roomWanted{true};   // [experiment] ace_bindless_room (default 1)
+std::atomic<bool> roomRefused{false};  // a root signature or heap refused it: no room this process
+std::atomic<int> roomsOpened{0};       // root signatures whose 131,072-descriptor ranges run to the heap's end
+SRWLOCK roomLock = SRWLOCK_INIT;
+std::vector<std::pair<ID3D12DescriptorHeap*, UINT>> roomHeaps;  // grown heaps: their room's first index
+// ACE's big heap only (its UAV and SRV bindless tables, 131,072 each): never a small one of its own or ours.
+constexpr UINT kRoomMinHeap = 2 * ace_fp::kBindlessDescriptors;
+
+void room_refuse(const char* why) {
+    if (!roomRefused.exchange(true))
+        logf("ace room: off for this process (%s): our slots go back to the top of ACE's bindless range", why);
+}
+
+// ACE's root signature with each 131,072-descriptor range (the last of its table) opened to the heap's end. False:
+// nothing to open (`out` untouched) or not readable.
+bool open_ranges(const void* blob, SIZE_T size, ComPtr<ID3DBlob>* out, bool* failed) {
+    *failed = false;
+    if (!deserializer || !serializer)
+        return false;
+    ComPtr<ID3D12VersionedRootSignatureDeserializer> reader;
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc = nullptr;
+    if (FAILED(deserializer(blob, size, IID_PPV_ARGS(&reader))) ||
+        FAILED(reader->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1, &desc)) || !desc)
+        return false;
+    const D3D12_ROOT_SIGNATURE_DESC1& r = desc->Desc_1_1;
+    std::vector<D3D12_ROOT_PARAMETER1> params(r.pParameters, r.pParameters + r.NumParameters);
+    std::vector<std::vector<D3D12_DESCRIPTOR_RANGE1>> ranges(params.size());
+    bool changed = false;
+    for (size_t i = 0; i < params.size(); ++i) {
+        if (params[i].ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
+            continue;
+        D3D12_ROOT_DESCRIPTOR_TABLE1& t = params[i].DescriptorTable;
+        ranges[i].assign(t.pDescriptorRanges, t.pDescriptorRanges + t.NumDescriptorRanges);
+        for (size_t j = 0; j < ranges[i].size(); ++j) {
+            D3D12_DESCRIPTOR_RANGE1& g = ranges[i][j];
+            if (g.NumDescriptors == ace_fp::kBindlessDescriptors && g.RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER &&
+                j + 1 == ranges[i].size()) {  // (an unbounded range must be its table's last)
+                g.NumDescriptors = D3D12_DESCRIPTOR_RANGE_NUM_DESCRIPTORS_UNBOUNDED;
+                changed = true;
+            }
+        }
+        t.pDescriptorRanges = ranges[i].data();
+    }
+    if (!changed)
+        return false;
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC v{};
+    v.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    v.Desc_1_1 = r;
+    v.Desc_1_1.pParameters = params.data();
+    ComPtr<ID3DBlob> errors;
+    if (FAILED(serializer(&v, out->ReleaseAndGetAddressOf(), errors.GetAddressOf()))) {
+        logf("ace room: a root signature's ranges couldn't be opened (%s)",
+             errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?");
+        *failed = true;
+        return false;
+    }
+    return true;
+}
+
+HRESULT STDMETHODCALLTYPE createHeapHook(ID3D12Device* d, const D3D12_DESCRIPTOR_HEAP_DESC* desc, REFIID riid, void** out) {
+    const bool want = roomWanted.load() && !roomRefused.load() && desc && out &&
+                      desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+                      (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) && desc->NumDescriptors >= kRoomMinHeap;
+    HRESULT hr = E_FAIL;
+    bool grown = false;
+    if (want) {
+        D3D12_DESCRIPTOR_HEAP_DESC bigger = *desc;
+        bigger.NumDescriptors += kAceRoomSlots;
+        hr = createHeapOriginal(d, &bigger, riid, out);
+        grown = SUCCEEDED(hr) && *out;
+        if (!grown) {
+            logf("ace room: ACE's heap of %u descriptors made %u larger was refused (hr=0x%08lX); made as it asked",
+                 desc->NumDescriptors, kAceRoomSlots, static_cast<unsigned long>(hr));
+            room_refuse("the grown heap was refused");
+        }
+    }
+    if (!grown)
+        hr = createHeapOriginal(d, desc, riid, out);
+    if (FAILED(hr) || !out || !*out)
+        return hr;
+    ComPtr<ID3D12DescriptorHeap> heap;
+    static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&heap));
+    if (!heap)
+        return hr;
+    AcquireSRWLockExclusive(&roomLock);
+    std::erase_if(roomHeaps, [&](const auto& h) { return h.first == heap.Get(); });  // (an address made again)
+    if (grown)
+        roomHeaps.emplace_back(heap.Get(), desc->NumDescriptors);
+    ReleaseSRWLockExclusive(&roomLock);
+    if (grown)
+        logf("ace room: ACE's shader-visible heap of %u descriptors made with %u more: ours from %u (past everything ACE "
+             "hands out; its 131,072-descriptor ranges opened in %d root signatures so far)",
+             desc->NumDescriptors, kAceRoomSlots, desc->NumDescriptors, roomsOpened.load());
+    return hr;
+}
 
 constexpr uint64_t kSceneWaitFrames = 900;  // frames after the replay's start the scene root signature must be seen in
 
@@ -144,7 +247,30 @@ void remember_scene(ID3D12RootSignature* root, bool matches) {
 }
 
 HRESULT STDMETHODCALLTYPE createRootHook(ID3D12Device* d, UINT mask, const void* blob, SIZE_T size, REFIID riid, void** out) {
-    const HRESULT hr = createRootOriginal(d, mask, blob, size, riid, out);
+    // Our room: ACE's 131,072-descriptor ranges run to the heap's end, so its shaders' tables reach our slots past them.
+    // The fingerprints read ACE's own blob below, never the opened one.
+    HRESULT hr = E_FAIL;
+    bool opened = false;
+    if (roomWanted.load() && !roomRefused.load()) {
+        ComPtr<ID3DBlob> wide;
+        bool failed = false;
+        if (open_ranges(blob, size, &wide, &failed)) {
+            hr = createRootOriginal(d, mask, wide->GetBufferPointer(), wide->GetBufferSize(), riid, out);
+            opened = SUCCEEDED(hr);
+            if (opened && roomsOpened.fetch_add(1) == 0)
+                log_line("ace room: ACE's first root signature with a 131,072-descriptor range made with it running to the "
+                         "heap's end");
+            if (!opened) {
+                logf("ace room: a root signature with its ranges opened was refused (hr=0x%08lX); made as ACE asked",
+                     static_cast<unsigned long>(hr));
+                failed = true;
+            }
+        }
+        if (failed)
+            room_refuse("a root signature's ranges couldn't be opened");
+    }
+    if (!opened)
+        hr = createRootOriginal(d, mask, blob, size, riid, out);
     if (SUCCEEDED(hr) && out && *out && riid == __uuidof(ID3D12RootSignature))
         ace_fingerprint_root_created(static_cast<ID3D12RootSignature*>(*out), blob, size);
     return hr;
@@ -166,6 +292,9 @@ bool ace_fingerprints_start(const wchar_t* ini, std::string* why) {
                                                                "scene_root_signature, pass_layout)");
     // Tests of a build Sim-QVFR was tested on: as an unverified one (the fingerprints alone decide, nothing remembered),
     // and a hotkey that fails pass_layout while running (development builds).
+    roomWanted.store(GetPrivateProfileIntW(L"experiment", L"ace_bindless_room", 1, ini ? ini : L"") != 0);
+    if (!roomWanted.load())
+        log_line("ace room: ace_bindless_room=0 (a test): our slots at the top of ACE's bindless range, as before 2.0.1");
     const bool asUnverified = GetPrivateProfileIntW(L"experiment", L"ace_fingerprint_unverified", 0, ini ? ini : L"") != 0;
     hotkey = kDevBuild && GetPrivateProfileIntW(L"experiment", L"ace_fingerprint_hotkey", 0, ini ? ini : L"") != 0;
     hotkeyDown = false;
@@ -256,6 +385,21 @@ void ace_fingerprints_early_hooks() {
     hooked = vtable_hook(*reinterpret_cast<void***>(d.Get()), simqvfr_slot_CreateRootSignature(), &createRootHook,
                          &createRootOriginal);
     logf("ace fingerprint: root signature creation hook %s at instance creation", hooked ? "installed" : "FAILED");
+    // Our room needs ranges that run to the heap's end (resource binding tier 3) and the heap made before ACE's lists.
+    serializer = reinterpret_cast<SerializerFn>(GetProcAddress(d3d12, "D3D12SerializeVersionedRootSignature"));
+    D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
+    const bool tier3 = SUCCEEDED(d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options))) &&
+                       options.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_3;
+    if (!hooked || !serializer || !tier3) {
+        room_refuse(!tier3 ? "the GPU's resource binding tier is below 3" : "no root signature hook or serializer");
+    } else if (roomWanted.load()) {
+        const bool heapHooked = vtable_hook(*reinterpret_cast<void***>(d.Get()), simqvfr_slot_CreateDescriptorHeap(),
+                                            &createHeapHook, &createHeapOriginal);
+        if (!heapHooked)
+            room_refuse("no descriptor heap hook");
+        else
+            log_line("ace room: descriptor heap hook installed at instance creation (our slots get a room of their own)");
+    }
 }
 
 void ace_fingerprint_root_created(ID3D12RootSignature* root, const void* blob, size_t size) {
@@ -425,5 +569,19 @@ void ace_fingerprints_open_for_tests() {
     record(ace_fp::kSceneRootSignature, true, "test", false);
     ReleaseSRWLockExclusive(&lock);
 }
+
+unsigned ace_bindless_room_first(ID3D12DescriptorHeap* heap) {
+    if (!heap || roomRefused.load() || roomsOpened.load() == 0)
+        return 0;
+    unsigned first = 0;
+    AcquireSRWLockShared(&roomLock);
+    for (const auto& h : roomHeaps)
+        if (h.first == heap)
+            first = h.second;
+    ReleaseSRWLockShared(&roomLock);
+    return first;
+}
+
+bool ace_bindless_room_ranges_open() { return !roomRefused.load() && roomsOpened.load() > 0; }
 
 }  // namespace simqvfr
