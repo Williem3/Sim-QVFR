@@ -189,6 +189,7 @@ public:
                 fourViews_ = true;
                 simqvfr::log_line("acc: rendering method: four views: ACC's own engine draws the four views, its game code "
                                   "patched (ACC 1.10.4, Steam build 21257365, the exe's SHA-256 matches)");
+                four_views_dlss_config(ini);
             } else {
                 simqvfr::logf("acc: rendering method: none: this ACC isn't the build the four views' addresses were read from "
                               "(the exe's SHA-256 %s, expected %s): Sim-QVFR off this launch (ACC's own stereo, no foveated "
@@ -265,8 +266,17 @@ public:
     }
     bool defer_swapchain_destroy() const override { return apiPath_; }
     // ACC's DLSS on the eyes (at DLAA: periphery_dlaa.h), ours on the focus views with the player's mode and preset.
-    bool qvfr_focus_dlss() const override { return apiPath_; }
+    bool qvfr_focus_dlss() const override { return apiPath_ || (fourViews_ && ourDlss_); }
     void qvfr_set_dlss(const simqvfr::DlssSettings& s) override {
+        // The headset menu's focus mode and preset, live: applied once the menu settles (kLiveSettleMs), so a run of steps
+        // remakes ACC's focus features once (stepping back to the applied values applies nothing)
+        if (fourViews_ && ourDlss_ && (s.focusScale != (dlssPending_ ? pendingScale_ : dlssScale_) ||
+                                       s.focusPreset != (dlssPending_ ? pendingPreset_ : dlssPreset_))) {
+            dlssChangedAt_ = GetTickCount64();
+            pendingScale_ = s.focusScale;
+            pendingPreset_ = s.focusPreset;
+            dlssPending_ = true;
+        }
         if (apiPath_)
             api_focus_set_dlss(s.focusScale, s.focusPreset);
     }
@@ -338,6 +348,8 @@ public:
     bool qvfr_start(const simqvfr::games::QvfrStart& s) override {
         if (fourViews_) {  // the four views: ACC's stereo device patched to draw them (views.cpp; refused, logged, if not)
             const bool started = views_start(s.layout, s.focusFraction, s.focusFractionY, fixes_);
+            if (started && ourDlss_)
+                views_set_focus_render(dlssScale_ / 100.0);  // the focus views at the focus mode (DLAA: 1)
             if (started && passProbe_.on())
                 pass_probe_start(passProbe_);  // diagnostic: the engine probe, the measurement keys (mesh_passes.h)
             return started;
@@ -451,6 +463,14 @@ public:
     void qvfr_frame_end() override {  // (the API route's api_focus_frame_end runs at frame_end)
         if (!fourViews_)
             return;
+        if (ourDlss_) {
+            if (dlssPending_ && GetTickCount64() - dlssChangedAt_ >= kLiveSettleMs)
+                apply_four_views_dlss();
+            if (peripheryDlaaTry_ && ++peripheryDlaaFrames_ % 90 == 0 && periphery_dlaa_install(true)) {
+                peripheryDlaaTry_ = false;  // _nvngx.dll loaded later than the session (ACC's DLSS switched on)
+                simqvfr::log_line("acc four views dlss: NGX found while ACC runs: its next features made as Sim-QVFR's");
+            }
+        }
         views_frame_end();
         pass_probe_frame_end();
         view_share_frame_end();
@@ -472,6 +492,15 @@ public:
     }
     void d3d11_session(ID3D11Device* device) override {
         if (fourViews_) {
+            if (ourDlss_) {
+                peripheryDlaaTry_ = !periphery_dlaa_install(true);
+                if (peripheryDlaaTry_)
+                    simqvfr::log_line("acc four views dlss: NGX not loaded yet (ACC's DLSS off?); tried again while ACC runs");
+            } else if (dlssOffAtLaunch_) {
+                simqvfr::log_line("acc four views dlss: the headset told ACC's DLSS is off (8 s)");
+                simqvfr::games::game_notice("ACC DLSS is off",
+                                            "Turn on DLSS in ACC's video settings for Sim-QVFR's DLAA and focus DLSS", 8000);
+            }
             view_share_start(device);
             fixation_start(device);
             return;
@@ -513,6 +542,48 @@ public:
     }
 
 private:
+    // Four views: Sim-QVFR's DLAA on the eyes and DLSS on the focus views through ACC's own DLSS (periphery_dlaa.h
+    // periphery_dlaa_four_views, views.h views_set_focus_render). On while ACC's DLSS is on in its menu; [experiment]
+    // acc_four_views_dlss=0 (measurement: run 2b's B step) leaves ACC's DLSS as the player set it.
+    void four_views_dlss_config(const wchar_t* ini) {
+        const simqvfr::DlssSettings dlss = simqvfr::read_dlss_settings(ini);
+        dlssScale_ = dlss.focusScale;
+        dlssPreset_ = dlss.focusPreset;
+        eyePreset_ = dlss.eyePreset;
+        const int accDlss = acc_dlss_setting();
+        const bool key = GetPrivateProfileIntW(L"experiment", L"acc_four_views_dlss", 1, ini) != 0;
+        dlssOffAtLaunch_ = accDlss == 0;
+        ourDlss_ = key && accDlss != 0;
+        if (ourDlss_) {
+            periphery_dlaa_watch(true);  // before ACC's DLSS asks its render size (render = output: the family at 1.0)
+            periphery_dlaa_four_views(true, eyePreset_, dlssPreset_);
+        }
+        simqvfr::logf("acc four views dlss: %s (ACC's DLSS %s in its settings; focus mode %d%%, focus preset %d, eye "
+                      "preset %d)",
+                      ourDlss_ ? "on: the eyes at DLAA, the focus views at Sim-QVFR's focus mode, through ACC's own DLSS"
+                      : !key   ? "off: [experiment] acc_four_views_dlss=0 (ACC's DLSS as the player set it)"
+                               : "off: ACC's DLSS is off, every view rendered at its size with ACC's TAA",
+                      accDlss == 1 ? "on" : accDlss == 0 ? "off" : "unknown (tried)", dlssScale_, dlssPreset_, eyePreset_);
+    }
+    void apply_four_views_dlss() {
+        dlssPending_ = false;
+        if (pendingScale_ == dlssScale_ && pendingPreset_ == dlssPreset_)
+            return;  // (stepped back to what runs)
+        const bool presetChanged = pendingPreset_ != dlssPreset_, scaleChanged = pendingScale_ != dlssScale_;
+        dlssScale_ = pendingScale_;
+        dlssPreset_ = pendingPreset_;
+        periphery_dlaa_four_views(true, eyePreset_, dlssPreset_);
+        views_set_focus_render(dlssScale_ / 100.0);
+        if (presetChanged && !scaleChanged)
+            views_focus_render_renew();  // (a preset alone doesn't change their size: one frame 2 px narrower)
+        simqvfr::logf("acc four views dlss: the headset's focus mode %d%%, preset %d applied (the menu settled %llu ms)",
+                      dlssScale_, dlssPreset_, static_cast<unsigned long long>(kLiveSettleMs));
+    }
+    bool ourDlss_ = false;            // four views: Sim-QVFR's DLAA and focus DLSS through ACC's DLSS
+    int dlssScale_ = 100, dlssPreset_ = 0, eyePreset_ = 11;
+    bool dlssPending_ = false;
+    int pendingScale_ = 100, pendingPreset_ = 0;
+    ULONGLONG dlssChangedAt_ = 0;
     bool peripheryDlaa_ = true, peripheryDlaaTry_ = false;  // [experiment] acc_periphery_dlaa (periphery_dlaa.h)
     uint64_t peripheryDlaaFrames_ = 0;
     uint64_t settingsFrames_ = 0;  // (ACC's own settings read every 45 frames)
