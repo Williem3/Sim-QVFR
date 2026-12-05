@@ -20,17 +20,19 @@ inline constexpr simqvfr::games::GameInfo kGame = {
     // runtime on the session's D3D11 device; its quad roles need a Cheeky build that registers D3D11 game views).
     // Not frame generation: Cheeky's layer can't capture our D3D11 frames for it (native passthrough), so ACC was
     // never paced to the generated rate (docs/recon-acc.md). Sharpening (the D3D11 compositor's CAS).
-    // Leaf edges: ACC's own setting on the mod line (settings.json, read by mod_entry.cpp), not the core's slider.
-    // Multi-view rendering, always on (api_focus.cpp: NVIDIA's or instancing, beside the cut eyes). No showcase, no GPU
-    // regulator.
-    {true, true, true, true, false, false, false, false, true, false, false, false, false, false, false, false, false, false, false, true},
+    // The four views (views.cpp, ACC's only method since 2026-12-04): UE's instanced stereo pairs, so no multi-view
+    // rendering switch (multiViewSwitch false: the API route's MVR/SMVR, [experiment] acc_rendering_method=api only).
+    // Leaf edges (ACC's settings.json) hidden with it: the API route's alone, its defaults kept (mod_entry.cpp).
+    // No showcase, no GPU regulator.
+    {true, true, true, true, false, false, false, false, true, false, false, false, false, false, false, false, false, false, false, false},
     kBuilds, std::size(kBuilds),
     false,
     L"AC2\\Saved\\Crashes",  // UE4CC-Windows-<id>_0000\: UE4Minidump.dmp, CrashContext.runtime-xml, AC2.log
-    // No anti-cheat, the launcher's default sizes. Any build: the API path reads no game memory and patches no game code
-    // (Direct3D, OpenXR and NGX only; its passes recognised by what they bind and draw), so an ACC update keeps QVFR
-    // (the launcher says the build is untested). kBuilds: the builds it was tested on.
-    nullptr, nullptr, {}, true,
+    // No anti-cheat, the launcher's default sizes. Only kBuilds (anyBuild false): the four views patch ACC's code at
+    // addresses read from that build (abi.h), so on any other the adapter turns Sim-QVFR off for the launch and the
+    // launcher says "ACC was updated ... Sim-QVFR stays off" (preflight.cpp). (Before 2026-12-04 the API route ran on any
+    // build: true.)
+    nullptr, nullptr, {}, false,
     simqvfr::games::QvfrImage::SeparateViews,  // adapter.cpp qvfr_separate_views
 };
 

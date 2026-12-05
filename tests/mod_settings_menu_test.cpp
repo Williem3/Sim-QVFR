@@ -335,20 +335,15 @@ void acc_settings() {
 #ifdef SIM_QVFR_ACC_SETTINGS
     const fs::path folder = fs::path(SIM_QVFR_ACC_SETTINGS).parent_path();
     const mod_api::LoadedModSettings acc = mod_api::read_loaded_mod_settings(L"acc", folder.wstring());
-    check(acc.error.empty() && acc.name == L"Assetto Corsa Competizione" && acc.settings.size() == 3,
-          "ACC's settings.json and mod.json read");
+    // (no settings since 2026-12-04: the rendering method went, the four views being ACC's only one, and the leaf-edge
+    // sliders were hidden with the API route they act on; so no page of its own in the headset menu)
+    check(acc.error.empty() && acc.name == L"Assetto Corsa Competizione" && acc.settings.empty(),
+          "ACC's settings.json and mod.json read: no settings");
     SettingsMenu m;
     m.mods.push_back({acc.id, acc.name, acc.settings, {}});
-    for (const auto& s : acc.settings)
-        if (s.has_value())
-            m.mods[0].values[s.key] = s.def;
-    m.page = static_cast<int>(menu_pages(m).size()) - 1;
-    const std::vector<MenuLine> lines = menu_lines(m);
-    check(lines.size() == 4 && lines[1].header && lines[1].label == L"Focus area" &&
-              lines[2].label == L"Leaf edges: trees" && lines[2].value == L"110%" && lines[3].value == L"0%",
-          "ACC's page: Focus area, its two sliders");
-    m.selected = 2;
-    check(menu_key(m, MenuKey::Right) && m.mods[0].values["leaf_edges_trees"] == "120", "trees step by 10%");
+    const std::vector<MenuPage> pages = menu_pages(m);
+    check(!menu_mod_has_page(m.mods[0]) && std::count(pages.begin(), pages.end(), MenuPage::Mod) == 0,
+          "ACC has no page of its own in the headset menu");
 #else
     check(true, "ACC's settings.json (not in this build)");
 #endif

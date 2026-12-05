@@ -559,8 +559,8 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
             add({MenuItem::LeafEdgesTrees, MenuItem::LeafEdgesFences});
         if (l.optimize)
             items.push_back(MenuItem::Optimize);
-        if (l.apiDlss)  // the API path's DLSS: the focus views' mode and preset, live (the periphery: F, fixed)
-            add({MenuItem::HeadDlss, MenuItem::DlssFocusMode, MenuItem::DlssFocusPreset});
+        if (l.apiDlss)  // ACC's DLSS (four views; its API route): the focus views' mode and the two presets, live
+            add({MenuItem::HeadDlss, MenuItem::DlssFocusMode, MenuItem::DlssFocusPreset, MenuItem::DlssEyePreset});
         if (l.ownDlss) {
             add({MenuItem::HeadDlss, MenuItem::DlssOn});
             // AMD FSR has no NGX presets: their rows go while it runs the views. The Upscaler row: an RTX PC where the
@@ -1320,6 +1320,10 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
             notes.push_back(lang::tr(L"Each view: 2 ms of GPU at least, about 2 ms and 130 MB a megapixel worked on"));
         if (n.on)
             notes.push_back(lang::tr(L"Preset, working sizes, coverage and order rebuild it: a short stutter"));
+        return notes;
+    }
+    if (section == MenuItem::HeadDlss && menu.launch.apiDlss && !menu.launch.ownDlss) {  // ACC's DLSS (four views)
+        notes.push_back(lang::tr(L"A preset change restarts DLSS for a moment (a short stutter)"));
         return notes;
     }
     if (section == MenuItem::HeadCheeky || section == MenuItem::HeadVision ||

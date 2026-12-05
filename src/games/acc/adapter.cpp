@@ -4,7 +4,11 @@
 
 #include <shlobj.h>
 
+#include <bcrypt.h>
+
+#include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -14,8 +18,14 @@
 #include "../qvfr_off.h"
 #include "api_focus.h"
 #include "game.h"
+#include "notices.h"
 #include "periphery_dlaa.h"
 #include "room_plan.h"
+#include "fixation.h"
+#include "gates.h"
+#include "mesh_passes.h"
+#include "view_share.h"
+#include "views.h"
 #include "../../engine/d3d11_debug.h"
 
 namespace acc {
@@ -88,6 +98,46 @@ double room_factor(const Views4Layout& l, int setting, double maxFactor) {
     return plan_room_factor(l.outer_width(), l.outer_height(), l.focus, l.focusHeight, maxFactor).factor;
 }
 
+// The four views, ACC's one rendering method (Willie, 2026-12-04): ACC's own engine draws all four views, its stereo
+// device and code patched at fixed addresses (abi.h), so only the ACC build those addresses were read from: ACC 1.10.4,
+// Steam build 21257365. Any other exe, or a patch refused at the start (views.cpp): Sim-QVFR off for the launch (ACC's
+// own stereo), the headset's "Sim-QVFR is off" notice and the log saying why. The API route stays in the tree for
+// measurement only: [experiment] acc_rendering_method=api.
+constexpr const char* kFourViewsBuild = "2b2679c269ad710f61ac5c0fe84439799f770c79535378bc98983268c1f937e0";
+// The running exe's SHA-256 (lower-case hex), "" when it can't be read
+std::string exe_sha256() {
+    wchar_t path[MAX_PATH] = {};
+    if (!GetModuleFileNameW(nullptr, path, MAX_PATH))
+        return {};
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return {};
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    std::string out;
+    if (BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0)) &&
+        BCRYPT_SUCCESS(BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0))) {
+        std::string buffer(1 << 20, '\0');
+        DWORD got = 0;
+        bool ok = true;
+        while (ok && ReadFile(f, buffer.data(), static_cast<DWORD>(buffer.size()), &got, nullptr) && got)
+            ok = BCRYPT_SUCCESS(BCryptHashData(hash, reinterpret_cast<PUCHAR>(buffer.data()), got, 0));
+        unsigned char digest[32] = {};
+        if (ok && BCRYPT_SUCCESS(BCryptFinishHash(hash, digest, sizeof(digest), 0)))
+            for (unsigned char c : digest) {
+                char hex[3];
+                std::snprintf(hex, sizeof(hex), "%02x", c);
+                out += hex;
+            }
+    }
+    if (hash)
+        BCryptDestroyHash(hash);
+    if (alg)
+        BCryptCloseAlgorithmProvider(alg, 0);
+    CloseHandle(f);
+    return out;
+}
+
 class AccAdapter final : public simqvfr::games::GameAdapter {
 public:
     const simqvfr::games::GameInfo* info() const override { return &kGame; }
@@ -96,10 +146,10 @@ public:
     unsigned hang_watch_s() const override { return 60; }
     bool qvfr_composable() const override { return false; }    // not by the D3D12 compositor:
     bool qvfr_compose_d3d11() const override { return true; }  // ACC is D3D11
-    // ACC's QVFR, the API path (api_focus.h): ACC draws its own two eyes at the periphery's size, the focus views are our
-    // textures (drawn in ACC's own passes by multi-view rendering where it can), and the layer composes the four from our
-    // atlas (built-in compositor or the runtime's). The old 4views path (game memory, instanced stereo pairs each its own
-    // width) went on 2026-11-26: branch deprecate/acc-views4-path. [experiment] acc_api_focus=0 or baseline=1: ACC as is.
+    // ACC's QVFR, the four views (views.cpp, kFourViewsBuild above): ACC's own engine draws all four views in instanced
+    // stereo pairs, the layer composes them. The API path (api_focus.h: ACC's own two eyes, our focus views drawn again at
+    // the D3D11 level) only with [experiment] acc_rendering_method=api, for measurement. [experiment] acc_api_focus=0 or
+    // baseline=1: ACC as is.
     void configure(const wchar_t* ini) override {
         // [experiment] acc_d3d11_debug=1 (development diagnostics): ACC's device made with Direct3D's debug layer, its
         // messages in the log (engine/d3d11_debug.h). Costs frame time.
@@ -111,16 +161,53 @@ public:
         GetPrivateProfileStringW(L"experiment", L"mode", L"off", mode, 32, ini);
         const bool baseline = GetPrivateProfileIntW(L"experiment", L"baseline", 0, ini) != 0;
         const ApiFocusConfig focus = api_focus_config(ini);
-        apiPath_ = focus.on && !baseline && _wcsicmp(mode, L"views4") == 0;
-        // [experiment] qvfr_off_test=1 (development builds; games/qvfr_off.h): ACC as is, its start refused (the layer
-        // reports it).
-        if (apiPath_ && simqvfr::games::qvfr_off_test_start()) {
-            simqvfr::log_line("acc: the API path off: [experiment] qvfr_off_test=1");
-            apiPath_ = false;
+        const bool qvfrOn = focus.on && !baseline && _wcsicmp(mode, L"views4") == 0;
+        // [experiment] acc_baseline_draws (default 1, with baseline=1 only): the game's draws counted a frame ("acc
+        // baseline draws:"), to match the baseline's traffic with the QVFR run's (acccpu3)
+        baselineDraws_ = baseline && GetPrivateProfileIntW(L"experiment", L"acc_baseline_draws", 1, ini) != 0;
+        if (baselineDraws_)
+            api_focus_baseline_config(ini);  // (acccpu3c: the drawn eyes against the QVFR run's)
+        // [experiment] acc_native_probe (default 0, with the baseline's draw hooks only): ACC's own scene targets against
+        // its eyes' viewports, one frame in 300 ("acc native room probe:", acccpu3)
+        if (baselineDraws_ && GetPrivateProfileIntW(L"experiment", L"acc_native_probe", 0, ini) != 0)
+            api_focus_baseline_probe(ini);
+        // The rendering method: the four views always; [experiment] acc_rendering_method=api (measurement only, not offered
+        // to players): the API route. qvfr_off_test=1 (development builds): neither (the layer reports it and passes through).
+        wchar_t method[16] = {};
+        GetPrivateProfileStringW(L"experiment", L"acc_rendering_method", L"four_views", method, 16, ini);
+        if (!qvfrOn) {
+        } else if (simqvfr::games::qvfr_off_test_start()) {
+            simqvfr::log_line("acc: rendering method: none, [experiment] qvfr_off_test=1 (ACC as is)");
+        } else if (_wcsicmp(method, L"api") == 0) {
+            apiPath_ = true;
+            simqvfr::log_line("acc: rendering method: the API route ([experiment] acc_rendering_method=api, for measurement; "
+                              "not offered to players): no game code");
+            simqvfr::log_line("report: ACC rendering method: the API route (developer key acc_rendering_method=api)");
+        } else {
+            if (_wcsicmp(method, L"four_views") != 0)
+                simqvfr::logf("acc: [experiment] acc_rendering_method=%ls isn't a method (four_views, api): the four views",
+                              method);
+            const std::string sha = exe_sha256();
+            if (sha == kFourViewsBuild) {
+                fourViews_ = true;
+                simqvfr::log_line("acc: rendering method: four views: ACC's own engine draws the four views, its game code "
+                                  "patched (ACC 1.10.4, Steam build 21257365, the exe's SHA-256 matches)");
+                simqvfr::log_line("report: ACC rendering method: four views (ACC 1.10.4)");
+                four_views_dlss_config(ini);
+            } else {
+                simqvfr::logf("acc: rendering method: none: this ACC isn't the build the four views' addresses were read from "
+                              "(the exe's SHA-256 %s, expected %s): Sim-QVFR off this launch (ACC's own stereo, no foveated "
+                              "rendering); a Sim-QVFR update is needed",
+                              sha.empty() ? "unreadable" : sha.substr(0, 16).c_str(), std::string(kFourViewsBuild).substr(0, 16).c_str());
+                simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::GameBuild,
+                                         "ACC's exe isn't the build the four views were made for (1.10.4, build 21257365)");
+                simqvfr::log_line("report: ACC rendering method: none: another ACC build, Sim-QVFR off (an update is needed)");
+            }
         }
         if (apiPath_) {
             apiFocusConfig_ = focus;
             apiFocusConfig_.composed = true;
+            api_focus_early_hook();  // (acc_mvr_late_twins: before ACC makes its device and first shaders)
             const int dlaaMode = static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_periphery_dlaa", 1, ini));
             peripheryDlaa_ = dlaaMode != 0;
             periphery_dlaa_mode(dlaaMode);
@@ -154,10 +241,60 @@ public:
                               "drawn again at the D3D11 level, the four composed by the layer); no game memory written");
         }
     }
-    bool defer_swapchain_destroy() const override { return apiPath_; }
+    // The four views: the layer composes ACC's instanced stereo pairs, each eye a column of its outer view over its focus
+    // view (views.cpp); the API route: our own focus views in an atlas.
+    bool qvfr_eye_columns() const override { return fourViews_; }
+    // The four views' gates (acc_focus / acc_copies): ACC's own image of the four views at xrEndFrame (gates.h)
+    bool qvfr_copies_layout(const wchar_t* ini) const override { return fourViews_ && gate_run(ini).copies; }
+    bool qvfr_wants_game_image() const override { return fourViews_ && gates_on(); }
+    void qvfr_game_image(ID3D11Texture2D* image, const int (&rects)[4][4]) override {
+        if (fourViews_)
+            gates_image(image, rects);
+    }
+    void instance_created(const wchar_t* ini, const wchar_t*) override {
+        if (!fourViews_)
+            return;
+        fixes_ = views_fixes(ini);
+        view_share_set_observed(GetPrivateProfileIntW(L"experiment", L"acc_view_share_observed", 1, ini) != 0);
+        view_share_set_bloom_rule(GetPrivateProfileIntW(L"experiment", L"acc_bloom_rule", 1, ini) != 0);
+        passProbe_ = pass_probe_config(ini);  // acc_pass_probe, the measurement keys (mesh_passes.h)
+        view_pass_probe_set(GetPrivateProfileIntW(L"experiment", L"acc_view_pass_probe", 0, ini) != 0);
+        gates_ = gate_run(ini);               // acc_focus: the focus gate (gates.h), run 2's picture check
+        if (gates_.on())
+            gates_start(gates_);
+        view_share_configure(GetPrivateProfileIntW(L"experiment", L"acc_ssr_share", 1, ini) != 0,
+                             GetPrivateProfileIntW(L"experiment", L"acc_ao_share", 1, ini) != 0,
+                             GetPrivateProfileIntW(L"experiment", L"acc_bloom_share", 1, ini) != 0);
+    }
+    void session_running(bool running) override {
+        if (fourViews_)
+            views_session_running(running);
+    }
+    // ACC destroys swapchains on its game thread (the menu's stereo layer at every track load, others at the menu and the
+    // session's end) while its render thread acquires and submits: the runtime's destroy then used ACC's immediate context
+    // unprotected (a4497571: the driver crashed at track loads on the API route; run 2b, 2026-12-05: four views deadlocked
+    // in the Pimax runtime, the game thread in xrDestroySwapchain, the render thread in xrAcquireSwapchainImage). Both
+    // methods defer them to the next xrEndFrame on the frame thread (the session's end flushes any left).
+    bool defer_swapchain_destroy() const override {
+        if (fourViews_ && !deferLogged_.exchange(true))
+            simqvfr::log_line("acc: four views: ACC's off-thread swapchain destroys go to the runtime at the next xrEndFrame, "
+                              "on the frame thread (as on the API route: the track-load deadlock of run 2b)");
+        return apiPath_ || fourViews_;
+    }
     // ACC's DLSS on the eyes (at DLAA: periphery_dlaa.h), ours on the focus views with the player's mode and preset.
-    bool qvfr_focus_dlss() const override { return apiPath_; }
+    bool qvfr_focus_dlss() const override { return apiPath_ || (fourViews_ && ourDlss_); }
     void qvfr_set_dlss(const simqvfr::DlssSettings& s) override {
+        // The headset menu's focus mode and preset, live: applied once the menu settles (kLiveSettleMs), so a run of steps
+        // remakes ACC's focus features once (stepping back to the applied values applies nothing)
+        if (fourViews_ && ourDlss_ && (s.focusScale != (dlssPending_ ? pendingScale_ : dlssScale_) ||
+                                       s.focusPreset != (dlssPending_ ? pendingPreset_ : dlssPreset_) ||
+                                       s.eyePreset != (dlssPending_ ? pendingEyePreset_ : eyePreset_))) {
+            dlssChangedAt_ = GetTickCount64();
+            pendingScale_ = s.focusScale;
+            pendingPreset_ = s.focusPreset;
+            pendingEyePreset_ = s.eyePreset;
+            dlssPending_ = true;
+        }
         if (apiPath_)
             api_focus_set_dlss(s.focusScale, s.focusPreset);
     }
@@ -227,6 +364,14 @@ public:
     }
 
     bool qvfr_start(const simqvfr::games::QvfrStart& s) override {
+        if (fourViews_) {  // the four views: ACC's stereo device patched to draw them (views.cpp; refused, logged, if not)
+            const bool started = views_start(s.layout, s.focusFraction, s.focusFractionY, fixes_);
+            if (started && ourDlss_)
+                views_set_focus_render(dlssScale_ / 100.0);  // the focus views at the focus mode (DLAA: 1)
+            if (started && passProbe_.on())
+                pass_probe_start(passProbe_);  // diagnostic: the engine probe, the measurement keys (mesh_passes.h)
+            return started;
+        }
         if (!apiPath_)
             return false;
         // The focus views' sizes, from the layout the layer offered ACC
@@ -241,22 +386,28 @@ public:
     void qvfr_set_gaze(const float (&tan)[2][2], const bool (&valid)[2], bool tracked) override {
         if (apiPath_)
             api_focus_set_gaze(tan, valid, tracked);
+        else if (fourViews_)
+            views_set_gaze(tan, valid);
     }
     bool wants_gaze() const override { return apiPath_ && apiFocusConfig_.gaze; }
     // The focus boxes converge where the eyes look (api_focus_fixation_m), as on the old QVFR route
-    double qvfr_fixation_m() const override { return apiPath_ ? api_focus_fixation_m() : 0.0; }
+    double qvfr_fixation_m() const override { return apiPath_ ? api_focus_fixation_m() : fourViews_ ? fixation_m() : 0.0; }
     void qvfr_set_fixation_aim(const float (&tan)[2], bool valid) override {
         if (apiPath_)
             api_focus_set_fixation_aim(tan, valid);
     }
     // The focus views' sizes live (the periphery stays at ACC's launch size).
-    bool qvfr_live_resolution() const override { return apiPath_; }
+    bool qvfr_live_resolution() const override { return apiPath_ || (fourViews_ && GameAdapter::qvfr_live_resolution()); }
     // Live sizes and the box wait until the menu settles (kLiveSettleMs, 1 s, without a change: menu steps come ~0.4 s apart): a run of steps (300% down to
     // 150%, a box 40% down to 20%) makes the focus views and the cut once, at the size chosen, not at every step on the
     // way (2026-11-28: each step remade the twins and our DLSS's features). The layer composes with the box each
     // recorded frame carries (Views4Frame focusTan), so the picture keeps the old box whole until the new one comes.
     static constexpr ULONGLONG kLiveSettleMs = 1000;
     void qvfr_set_live_layout(const Views4Layout& live) override {
+        if (fourViews_) {  // the views laid out again in the launch target (views.cpp)
+            views_set_live_layout(live);
+            return;
+        }
         if (!apiPath_)
             return;
         pendingLayout_ = live;
@@ -286,6 +437,10 @@ public:
             api_focus_set_cut(std::min(1.0, liveOuter / launchOuter_));
     }
     void qvfr_set_live(double focus, double focusY, double, bool) override {
+        if (fourViews_) {
+            views_set_focus(focus, focusY);
+            return;
+        }
         if (!apiPath_)
             return;
         const double y = focusY > 0 ? focusY : focus;
@@ -305,20 +460,45 @@ public:
     }
     bool qvfr_dlss_held() override { return false; }
     void qvfr_target_sizes(int (&render)[2], int (&output)[2]) override {
-        api_focus_cell(render);  // the atlas's cell (each of the four views inside one)
+        if (fourViews_)
+            views_target(render);
+        else
+            api_focus_cell(render);  // the atlas's cell (each of the four views inside one)
         output[0] = render[0];
         output[1] = render[1];
     }
-    bool qvfr_take_frame(Views4Frame& frame) override { return apiPath_ && api_focus_record(frame); }
-    bool qvfr_latest_frame(Views4Frame& frame) override { return apiPath_ && api_focus_record(frame); }
+    bool qvfr_take_frame(Views4Frame& frame) override {
+        return fourViews_ ? views_take_frame(frame) : apiPath_ && api_focus_record(frame);
+    }
+    bool qvfr_latest_frame(Views4Frame& frame) override {
+        return fourViews_ ? views_latest_frame(frame) : apiPath_ && api_focus_record(frame);
+    }
     ID3D11Texture2D* qvfr_views_atlas_rects(ID3D11Texture2D* const (&eyes)[2], const XrRect2Di (&rects)[2],
                                             float (&uv)[4][4]) override {
         return apiPath_ ? api_focus_atlas(eyes, rects, uv) : nullptr;
     }
     void qvfr_note_views(const XrView*, uint32_t) override {}
-    void qvfr_frame_end() override {}  // (api_focus_frame_end runs at frame_end)
-    bool observes_d3d11() const override { return apiPath_; }
+    void qvfr_frame_end() override {  // (the API route's api_focus_frame_end runs at frame_end)
+        if (!fourViews_)
+            return;
+        if (ourDlss_) {
+            if (dlssPending_ && GetTickCount64() - dlssChangedAt_ >= kLiveSettleMs)
+                apply_four_views_dlss();
+            check_eyes_dlaa();
+            if (peripheryDlaaTry_ && ++peripheryDlaaFrames_ % 90 == 0 && periphery_dlaa_install(true)) {
+                peripheryDlaaTry_ = false;  // _nvngx.dll loaded later than the session (ACC's DLSS switched on)
+                simqvfr::log_line("acc four views dlss: NGX found while ACC runs: its next features made as Sim-QVFR's");
+            }
+        }
+        views_frame_end();
+        pass_probe_frame_end();
+        view_share_frame_end();
+        fixation_frame_end();
+    }
+    bool observes_d3d11() const override { return apiPath_ || baselineDraws_; }
     void frame_end() override {
+        if (baselineDraws_)
+            api_focus_baseline_frame_end();
         if (apiPath_) {
             if ((livePending_ || boxPending_) && GetTickCount64() - liveChangedAt_ >= kLiveSettleMs)
                 apply_live_layout();
@@ -330,6 +510,21 @@ public:
         }
     }
     void d3d11_session(ID3D11Device* device) override {
+        if (fourViews_) {
+            if (ourDlss_) {
+                peripheryDlaaTry_ = !periphery_dlaa_install(true);
+                if (peripheryDlaaTry_)
+                    simqvfr::log_line("acc four views dlss: NGX not loaded yet (ACC's DLSS off?); tried again while ACC runs");
+            } else if (dlssOffAtLaunch_) {
+                simqvfr::log_line("acc four views dlss: the headset told ACC's DLSS is off (8 s)");
+                notice(kNoticeAccDlssOff, kNoticeAccDlssOffLine, 8000);
+            }
+            view_share_start(device);
+            fixation_start(device);
+            return;
+        }
+        if (baselineDraws_ && !apiPath_)
+            api_focus_baseline_start(device);
         if (!apiPath_)
             return;
         // Before our own NGX starts (focus DLAA): ACC's DLSS at DLAA in every mode (periphery_dlaa.h)
@@ -354,11 +549,103 @@ public:
                                      "acc api focus couldn't start (no D3D11.1 context, or its hooks)");
     }
     void session_destroyed() override {
+        if (baselineDraws_)
+            api_focus_baseline_stop();
         if (apiPath_)
             api_focus_stop();
+        if (fourViews_) {
+            fixation_stop();
+            view_share_stop();
+        }
     }
 
 private:
+    // Four views: Sim-QVFR's DLAA on the eyes and DLSS on the focus views through ACC's own DLSS (periphery_dlaa.h
+    // periphery_dlaa_four_views, views.h views_set_focus_render). On while ACC's DLSS is on in its menu; [experiment]
+    // acc_four_views_dlss=0 (measurement: run 2b's B step) leaves ACC's DLSS as the player set it.
+    void four_views_dlss_config(const wchar_t* ini) {
+        const simqvfr::DlssSettings dlss = simqvfr::read_dlss_settings(ini);
+        dlssScale_ = dlss.focusScale;
+        dlssPreset_ = dlss.focusPreset;
+        eyePreset_ = dlss.eyePreset;
+        const int accDlss = acc_dlss_setting();
+        const bool key = GetPrivateProfileIntW(L"experiment", L"acc_four_views_dlss", 1, ini) != 0;
+        dlssOffAtLaunch_ = accDlss == 0;
+        ourDlss_ = key && accDlss != 0;
+        if (ourDlss_ && GetPrivateProfileIntW(L"experiment", L"acc_four_views_dlss_dll", 1, ini) != 0) {
+            // Sim-QVFR's DLSS DLL (or the player's [dlss] folder's) first in the path list ACC's NGX init passes on
+            const std::wstring folder = dlss.folder.empty() ? simqvfr::core_directory() : dlss.folder;
+            const bool there = GetFileAttributesW((folder + L"\\nvngx_dlss.dll").c_str()) != INVALID_FILE_ATTRIBUTES;
+            simqvfr::logf("acc four views dlss: Sim-QVFR's DLSS DLL %ls\\nvngx_dlss.dll %s", folder.c_str(),
+                          there ? "put first in ACC's NGX path list ([experiment] acc_four_views_dlss_dll=1)"
+                                : "NOT there: ACC's own DLSS DLL");
+            periphery_dlaa_dll_folder(there ? folder.c_str() : L"");
+        }
+        if (ourDlss_) {
+            periphery_dlaa_watch(true);  // before ACC's DLSS asks its render size (render = output: the family at 1.0)
+            periphery_dlaa_four_views(true, eyePreset_, dlssPreset_);
+        }
+        simqvfr::logf("acc four views dlss: %s (ACC's DLSS %s in its settings; focus mode %d%%, focus preset %d, eye "
+                      "preset %d)",
+                      ourDlss_ ? "on: the eyes at DLAA, the focus views at Sim-QVFR's focus mode, through ACC's own DLSS"
+                      : !key   ? "off: [experiment] acc_four_views_dlss=0 (ACC's DLSS as the player set it)"
+                               : "off: ACC's DLSS is off, every view rendered at its size with ACC's TAA",
+                      accDlss == 1 ? "on" : accDlss == 0 ? "off" : "unknown (tried)", dlssScale_, dlssPreset_, eyePreset_);
+    }
+    void apply_four_views_dlss() {
+        dlssPending_ = false;
+        if (pendingScale_ == dlssScale_ && pendingPreset_ == dlssPreset_ && pendingEyePreset_ == eyePreset_)
+            return;  // (stepped back to what runs)
+        if (periphery_dlaa_four_views_failed())
+            return;  // (Sim-QVFR's part off this launch: said so)
+        dlssScale_ = pendingScale_;
+        dlssPreset_ = pendingPreset_;
+        eyePreset_ = pendingEyePreset_;
+        // A preset: each feature of its role remade at its next evaluation (periphery_dlaa.h); the focus mode: the focus
+        // views' size (ACC's DLSS takes a smaller input in the same feature, run 2b: no remake needed)
+        periphery_dlaa_four_views(true, eyePreset_, dlssPreset_);
+        views_set_focus_render(dlssScale_ / 100.0);
+        simqvfr::logf("acc four views dlss: the headset's focus mode %d%%, focus preset %d, eye preset %d applied (the menu "
+                      "settled %llu ms)", dlssScale_, dlssPreset_, eyePreset_, static_cast<unsigned long long>(kLiveSettleMs));
+    }
+    // The self-check: with ACC's DLSS and ours on, the eyes must render at their output size (DLAA); two checks in a row 5 s
+    // apart (after the first 900 rendered frames, so ACC's DLSS has made its features) that find them smaller: logged
+    // loudly and the headset told, once (run 2b's step A ran at ACC's own Quality without a word).
+    void check_eyes_dlaa() {
+        if (eyesChecked_ || ++eyeCheckFrames_ % 360 != 0 || views_rendered_frames() < 900 || periphery_dlaa_four_views_failed())
+            return;
+        int rendered[4] = {}, output[4] = {};
+        if (!views_view_rect(0, rendered) || !views_output_rect(0, output))
+            return;
+        if (rendered[2] == output[2] && rendered[3] == output[3]) {
+            eyesShort_ = 0;
+            if (!eyesOkLogged_) {
+                eyesOkLogged_ = true;
+                simqvfr::logf("acc four views dlss: self-check: the eyes render at their output size %dx%d (DLAA)", output[2],
+                              output[3]);
+                simqvfr::logf("report: ACC: DLAA self-check passed: the eyes at their output size %dx%d; focus DLSS at %d%%",
+                              output[2], output[3], dlssScale_);
+            }
+            return;
+        }
+        if (++eyesShort_ < 2)
+            return;
+        eyesChecked_ = true;
+        simqvfr::logf("acc four views dlss: SELF-CHECK FAILED: the eyes render %dx%d of their %dx%d output, not DLAA (ACC's "
+                      "DLSS kept its own render size: the query wasn't answered by ours); Sim-QVFR's focus DLSS off",
+                      rendered[2], rendered[3], output[2], output[3]);
+        views_set_focus_render(0);
+        notice(kNoticeDlaaNotRunning, kNoticeDlaaNotRunningLine, 10000);
+        simqvfr::log_line("report: ACC: DLAA self-check FAILED: the eyes below their output size (ACC's DLSS upscaled them)");
+    }
+    uint64_t eyeCheckFrames_ = 0;
+    int eyesShort_ = 0;
+    bool eyesChecked_ = false, eyesOkLogged_ = false;
+    bool ourDlss_ = false;            // four views: Sim-QVFR's DLAA and focus DLSS through ACC's DLSS
+    int dlssScale_ = 100, dlssPreset_ = 0, eyePreset_ = 11;
+    bool dlssPending_ = false;
+    int pendingScale_ = 100, pendingPreset_ = 0, pendingEyePreset_ = 11;
+    ULONGLONG dlssChangedAt_ = 0;
     bool peripheryDlaa_ = true, peripheryDlaaTry_ = false;  // [experiment] acc_periphery_dlaa (periphery_dlaa.h)
     uint64_t peripheryDlaaFrames_ = 0;
     uint64_t settingsFrames_ = 0;  // (ACC's own settings read every 45 frames)
@@ -411,6 +698,7 @@ private:
     double fsrShare_ = 1.0;            // ... the share of the offer it renders at (aMDFSRQuality)
     mutable double offerScale_ = 1.0;  // qvfr_offer_scale's answer
     bool apiPath_ = false;      // QVFR with the API path (configure): the layer composes
+    bool baselineDraws_ = false;  // baseline=1 with acc_baseline_draws: the game's draws counted (api_focus_baseline_*)
     Views4Layout layout_;       // the focus views' share of the native eye (launch, then live)
     double launchOuter_ = 0;    // the periphery's share at launch (R2's cut scales down from it)
     double box_[2] = {0.3, 0.3};
@@ -421,6 +709,11 @@ private:
     ULONGLONG liveChangedAt_ = 0;
     uint32_t offered_[2] = {0, 0};
     ApiFocusConfig apiFocusConfig_;
+    bool fourViews_ = false;         // the four views run this launch (configure: QVFR on, the build matched)
+    mutable std::atomic<bool> deferLogged_{false};  // defer_swapchain_destroy's first answer in four views logged
+    ViewsFixes fixes_;               // [experiment] acc_* fixes of the four views (views.h)
+    PassProbeConfig passProbe_;      // acc_pass_probe / acc_focus_skip / acc_gather_clear (mesh_passes.h)
+    GateRun gates_;                  // acc_focus / acc_copies (gates.h)
 };
 
 }  // namespace

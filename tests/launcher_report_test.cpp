@@ -492,6 +492,21 @@ int SIM_QVFR_TEST_MAIN() {
               "report: with less room the details go, then the checks, the description last");
     }
 
+    // A game's lines for reports (session_report_notes): "report: " after the time and thread, each once, in order
+    {
+        const std::wstring log = (folder / L"notes.log").wstring();
+        write_file(log, "08:30:24.647 [2392] acc four views dlss: on\n"
+                        "08:30:24.700 [2392] report: ACC rendering method: four views (ACC 1.10.4)\r\n"
+                        "08:30:28.910 [2392] report: ACC rendering method: four views (ACC 1.10.4)\n"
+                        "08:31:02.784 [50016] report: ACC: DLAA self-check passed: the eyes at their output size 1037x833; focus DLSS at 67%\n");
+        const std::vector<std::wstring> notes = session_report_notes(log);
+        check(notes.size() == 2 && notes[0] == L"ACC rendering method: four views (ACC 1.10.4)" &&
+                  notes[1].starts_with(L"ACC: DLAA self-check passed"),
+              "report: a game's report lines from its session log, each once, in order");
+        check(session_report_notes((folder / L"none.log").wstring()).empty() && session_report_notes(L"").empty(),
+              "report: no log, no notes");
+    }
+
     fs::remove_all(folder, ec);
     return test_result();
 }

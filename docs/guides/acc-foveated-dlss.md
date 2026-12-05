@@ -1,5 +1,8 @@
 # Foveated DLSS in Assetto Corsa Competizione (optional, advanced)
 
+> **No longer needed.** Since 2.0.1 Sim-QVFR does this itself in ACC, with nothing to download: see
+> [DLSS in the ACC guide](assetto-corsa-competizione.md#dlss). This page stays for older versions.
+
 > **Is this for me?** Only if you play **ACC** with an **NVIDIA RTX** card and are comfortable with a setup that takes
 > two downloads, one installer and some file copying. Sim-QVFR already works in ACC without it. It isn't used in Le
 > Mans Ultimate (Sim-QVFR has [its own DLSS](le-mans-ultimate.md#dlss-and-fsr) there) or Assetto Corsa EVO.

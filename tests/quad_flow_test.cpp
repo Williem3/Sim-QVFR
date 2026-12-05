@@ -908,6 +908,8 @@ int SIM_QVFR_TEST_MAIN() {
         check(line.find("frames of 1/2/3/4+ display periods 1/2/1/1") != std::string::npos &&
                   line.find("display period 11.10 ms") != std::string::npos && pacing.interval.empty(),
               "pacing: frames counted by the display periods they took, then reset");
+        check(line.find("frame time mean 27.78 ms, p95 50.00") != std::string::npos,
+              "pacing: the mean frame time and its 95th percentile (any mode with measure: baseline=1 too)");
         // Varjo's half rate: the runtime gives a doubled period for a while; the budget stays the refresh's,
         // those frames are counted as half rate and their intervals as two periods each.
         pacing = Pacing{};

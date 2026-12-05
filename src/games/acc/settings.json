@@ -1,32 +1,3 @@
 {
-  "settings": [
-    {
-      "type": "section",
-      "id": "focus",
-      "label": "Focus area",
-      "help": "ACC's own settings for the focus area: how its sharper textures cut alpha-tested edges."
-    },
-    {
-      "key": "leaf_edges_trees",
-      "type": "slider",
-      "label": "Leaf edges: trees",
-      "help": "Fuller tree canopies in the focus area. The focus area's sharper textures cut leaf edges thinner than your side vision does, so trees looked see-through there. 100% cuts them at the periphery's level, 0% is off (the sharpest, the game's own); colour and lighting stay sharp either way. It changes while you drive.",
-      "min": 0,
-      "max": 200,
-      "step": 10,
-      "default": 110,
-      "unit": "%"
-    },
-    {
-      "key": "leaf_edges_fences",
-      "type": "slider",
-      "label": "Leaf edges: fences",
-      "help": "The same for fences, grilles and other cut-out surfaces that aren't trees: higher fills their wires in, lower keeps them thin and crisp. 100% matches the periphery, 0% is off. It changes while you drive.",
-      "min": 0,
-      "max": 200,
-      "step": 10,
-      "default": 0,
-      "unit": "%"
-    }
-  ]
+  "settings": []
 }

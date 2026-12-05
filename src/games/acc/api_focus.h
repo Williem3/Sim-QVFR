@@ -72,6 +72,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "../adapter.h"
@@ -193,11 +194,30 @@ struct ApiFocusConfig {
                               // 4 the batching (the two-eye draws interleaved as before), all  // step 8: GPU timestamps around our work in one frame of this many (acc_api_gpu_timing, 0: off)
 };
 ApiFocusConfig api_focus_config(const wchar_t* ini);
+// [experiment] acc_mvr_late_twins (after api_focus_config): D3D11's device creation hooked until the first frame, so
+// the shaders ACC makes before its session are kept (their MVR twins used while round 4 is on).
+void api_focus_early_hook();
+// Tests: round 4's logging path run dry (no device, no game): the A/B's phases, the 900-frame lines, the self-check.
+void api_focus_test_round4_dry_run();
+// Tests (acc_rt_round5_log_test): round 5's logging path run dry (acc_rt_ab=3's three phases, the gates' and the exact
+// compare's tallies, one buffer that differs), then the 900-frame lines and the self-check; the log file holds them.
+void api_focus_test_round5_dry_run();
 
 // xrCreateSession: the game's device; the immediate context's hooks installed. False: nothing installed.
 bool api_focus_start(ID3D11Device* device, const ApiFocusConfig& config);
 // Every xrEndFrame.
 void api_focus_frame_end();
+// [experiment] baseline=1 (ACC as it is) with acc_baseline_draws=1 (default): the game's direct draws counted, "acc
+// baseline draws:" every 900 frames (to match the QVFR run's traffic). Start at the session (false: not hooked), the
+// frame end at each frame's end, stop at the session's end.
+bool api_focus_baseline_start(ID3D11Device* device);
+void api_focus_baseline_frame_end();
+void api_focus_baseline_stop();
+// [experiment] acc_native_probe=1 (with the above): one frame in 300 sampled, ACC's scene targets against its eyes'
+// viewports, "acc native room probe:" every 900 frames (room_census.h); call before the session starts
+void api_focus_baseline_probe(const wchar_t* ini);
+// acccpu3c: [experiment] baseline_match=WxH, the QVFR run's cut eyes the baseline's drawn eyes are checked against
+void api_focus_baseline_config(const wchar_t* ini);
 // Every stereo xrLocateViews (GameAdapter::qvfr_set_gaze): where each eye looks, as tangents (x right, y up) in that
 // eye's frame; `tracked` false: no gaze sample (straight ahead, with the menu's offset).
 void api_focus_set_gaze(const float (&tan)[2][2], const bool (&valid)[2], bool tracked);
@@ -323,6 +343,33 @@ struct ApiFocusTestMap {
     std::vector<double> ambiguous;
 };
 const ApiFocusTestMap& api_focus_test_last_map();
+// Tests ([experiment] acc_rt_scan_prefilter): focus_cb's full scan with and without the prefilter on `buffers` random
+// parameter buffers made from geometry `g`'s value map (its values exact and at the tolerances' edges, its float2 pairs,
+// screen-to-UV rules, round values, pixel counts as integers' bits, NaN, infinities, denormals), each for eye 0, eye 1
+// and a two-eye pass (in the cut: with and without last frame's DLSS output bound), and as many plain buffers (ordinary
+// floats, a few of the map's), timed. Every float's bits, the screen rules found and the counts compared; true: all equal.
+struct ApiFocusScanCheck {
+    uint64_t buffers = 0, floats = 0, changed = 0, tested = 0, mismatches = 0;
+    uint64_t cutUvRects = 0;  // eye rectangles rewritten (acc_cut_uv_rewrite, the cut), without the prefilter
+    uint64_t plainFloats = 0, plainTested = 0, plainChanged = 0;
+    double plainMsOff = 0, plainMsOn = 0;  // the plain buffers' scans: without, with the prefilter
+    size_t entries = 0, pairSets = 0, bufferValues = 0;  // the map's sizes
+    // [experiment] acc_rt_layout_ops (`layouts` > 0): buffers scanned frame after frame from their layout entry,
+    // against the full scan each frame (mismatches counted in both)
+    uint64_t layoutFrames = 0, layoutHits = 0, layoutFails = 0, layoutRerun = 0, layoutFloats = 0, layoutMismatches = 0;
+    double layoutMsFull = 0, layoutMsLayout = 0;  // those frames: the full scans', the layout path's (with its full scans)
+    // [experiment] acc_rt_layout_fast: the same frames through a second entry as round 5 asks it (first, no key hash, no
+    // scratch copy, the four-words compare), against the full scan; a hit's time both ways (round 4: the key's hash, the
+    // scratch copy and the word-by-word compare before the steps)
+    uint64_t layoutFastHits = 0, layoutFastMismatches = 0;
+    double layoutHitMsRound4 = 0, layoutHitMsRound5 = 0;
+    // acccpu3: the same frames through focus_cb's own scan stage (scan_stage) as it calls it: asked of the entry first
+    // with a stale scratch (it held, it gave up: the hit-then-fail sequence), against the full scan
+    uint64_t stageFirstHits = 0, stageFirstFails = 0, stageMismatches = 0;
+    std::string first;  // the first mismatch, described
+};
+bool api_focus_test_scan_check(const ApiFocusTestGeometry& g, unsigned seed, int buffers, ApiFocusScanCheck& out,
+                               int layouts = 0);
 // The atlas's cell: every view's region fits one (GameAdapter::qvfr_target_sizes).
 void api_focus_cell(int (&cell)[2]);
 // This frame's record for the layer's composition (Views4Frame: tangents left, right, up, down; the focus views

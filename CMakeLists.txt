@@ -8,6 +8,12 @@ endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+# A CPU profiler's test build (accprof1, never a release): full debug information (/Zi, the same optimised code) and
+# a PDB beside every DLL, so a sampling capture (WPR/xperf) names our functions, the anonymous-namespace ones too.
+option(SIM_QVFR_PROFILE_SYMBOLS "Full debug information and a PDB for every DLL (a profiler's test build)" OFF)
+if(SIM_QVFR_PROFILE_SYMBOLS)
+  add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/Zi>)
+endif()
 # The build uses Ninja (build.ps1, CONTRIBUTING.md), which runs about one job per logical processor across the
 # whole build. A Visual Studio generator still works, and gets the same cap here (MSBuild's multi-tool task, enforced
 # across projects); /MP per project, which this replaced, started up to one compiler per file per project at once and
@@ -231,7 +237,9 @@ set(SIM_QVFR_RF2_SOURCES src/games/rf2/adapter.cpp src/games/rf2/mod_entry.cpp)
 # context hooks and NVIDIA's multi-view shaders stay the core's (through the host table in the mod).
 set(SIM_QVFR_ACC_SOURCES
   src/games/acc/adapter.cpp src/games/acc/api_focus.cpp src/games/acc/focus_dlaa.cpp src/games/acc/periphery_dlaa.cpp
-  src/games/acc/mod_entry.cpp src/games/acc/settings_trace.cpp)
+  src/games/acc/mod_entry.cpp src/games/acc/settings_trace.cpp
+  src/games/acc/views.cpp src/games/acc/view_share.cpp src/games/acc/fixation.cpp
+  src/games/acc/mesh_passes.cpp src/games/acc/gates.cpp)  # (the four views: the player's choice)
 
 # Every source the layer shares with its tests except the layer itself (sim_qvfr_layer below), compiled once.
 # A test links this and takes only the objects it references.
@@ -243,12 +251,23 @@ add_library(sim_qvfr_core STATIC
   src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp
   src/quad/compositor.cpp src/quad/helmet_pieces.cpp src/quad/d3d11_compositor.cpp src/quad/d3d11_view_resample.cpp src/quad/d3d11_depth_probe.cpp src/quad/d3d11_fixation.cpp src/quad/focus_outline.cpp src/quad/settings_menu.cpp src/quad/menu_panel.cpp
   src/quad/osd.cpp src/quad/osd_panel.cpp src/quad/showcase.cpp src/quad/shared_state.cpp src/quad/qvfr_optimizer.cpp src/cheeky/cheeky_host.cpp
-  src/input/hotkeys.cpp src/profile/profiles.cpp src/input/pad_input.cpp)
+  src/input/hotkeys.cpp src/profile/profiles.cpp src/input/pad_input.cpp src/ini_known_keys.cpp)
 target_include_directories(sim_qvfr_core PRIVATE src ${THIRD_PARTY}/openxr/include ${CMAKE_CURRENT_BINARY_DIR}/generated)  # launcher_version.h: the core's version (mod_api/mod_loader.cpp)
 target_compile_definitions(sim_qvfr_core PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(sim_qvfr_core PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(sim_qvfr_core PUBLIC minhook bcrypt wintrust crypt32 d3d12 dxgi d3dcompiler windowscodecs ole32 shell32 pdh dinput8 dxguid)
 target_precompile_headers(sim_qvfr_core PRIVATE ${SIM_QVFR_PCH})
+# ini_known_keys.cpp: the words a key can be (every lower-case string literal in src), for the layer's
+# "experiment: unknown key X ignored" line: a launch file that writes a key no code reads (acccpu3's gate_first) shows.
+file(GLOB_RECURSE SIM_QVFR_ALL_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/*.h
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/*.inl ${CMAKE_CURRENT_SOURCE_DIR}/src/*.c)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/generated/ini_known_words.inc
+  COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/src -DOUT=${CMAKE_CURRENT_BINARY_DIR}/generated/ini_known_words.inc
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ini_known_words.cmake
+  DEPENDS ${SIM_QVFR_ALL_SOURCES} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ini_known_words.cmake
+  COMMENT "Collecting the ini key words (ini_known_words.inc)")
+set_source_files_properties(src/ini_known_keys.cpp PROPERTIES OBJECT_DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/generated/ini_known_words.inc)
+target_sources(sim_qvfr_core PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated/ini_known_words.inc)
 if(SIM_QVFR_SCS_AS_MOD)
   target_compile_definitions(sim_qvfr_core PRIVATE SIM_QVFR_SCS_AS_MOD)
 else()
@@ -483,11 +502,14 @@ if(SIM_QVFR_ACC_AS_MOD)
   add_library(sim_qvfr_acc SHARED ${SIM_QVFR_ACC_SOURCES} src/games/acc/mod_export.cpp src/mod_api/core_shim.cpp
     src/engine/ngx_dlss.cpp src/engine/dxbc_patch.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp
     src/engine/d3d11_section_timer.cpp src/engine/nvapi_gpus.cpp src/probe/d3d11_capture.cpp
-    src/quad/d3d11_view_resample.cpp src/games/multi_view.cpp
+    src/quad/d3d11_view_resample.cpp src/quad/d3d11_fixation.cpp src/quad/d3d11_depth_probe.cpp src/games/multi_view.cpp
     src/engine/gpu_marks.cpp src/engine/d3d11_copy_guard.cpp)
   target_include_directories(sim_qvfr_acc PRIVATE src ${THIRD_PARTY}/openxr/include ${THIRD_PARTY}/minhook/include)
   target_compile_definitions(sim_qvfr_acc PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX SIM_QVFR_MOD_BUILD)
   target_compile_options(sim_qvfr_acc PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4 /permissive- /utf-8>)
+  if(SIM_QVFR_PROFILE_SYMBOLS)
+    sim_qvfr_public_pdb(sim_qvfr_acc)
+  endif()
   if(SIM_QVFR_NGX)
     target_include_directories(sim_qvfr_acc PRIVATE "${NGX_SDK_DIR}/include")
     target_compile_definitions(sim_qvfr_acc PRIVATE SIM_QVFR_NGX)
@@ -1305,12 +1327,94 @@ target_include_directories(xplane_spirv_test PRIVATE src)
 target_compile_definitions(xplane_spirv_test PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_compile_options(xplane_spirv_test PRIVATE /W4 /permissive- /utf-8)
 
+# Offline check of ACC's four-view mapping onto UE 4.26's stereo passes (tests/acc_views_test.cpp): the four views
+# method, the player's choice in ACC's tab.
+sim_qvfr_test(acc_views_test tests/acc_views_test.cpp)
+target_include_directories(acc_views_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(acc_views_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_views_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of Sim-QVFR's DLSS on ACC's focus views in four views (tests/acc_focus_render_test.cpp,
+# games/acc/views_map.h focus_render_rects): every periphery x box x density up to 400% x focus mode gives valid rects.
+sim_qvfr_test(acc_focus_render_test tests/acc_focus_render_test.cpp)
+target_include_directories(acc_focus_render_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(acc_focus_render_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_focus_render_test PRIVATE /W4 /permissive- /utf-8)
+
 # Offline check of ACC's focus View synthesis (tests/acc_focus_view_test.cpp); with a folder, the API probe's saved View
 # buffers through the identity remap (the game's data: local).
 # Offline check of ACC's room over the settings a player can pick (tests/acc_room_plan_test.cpp).
 sim_qvfr_test(acc_room_plan_test tests/acc_room_plan_test.cpp)
 target_include_directories(acc_room_plan_test PRIVATE src)
 target_compile_options(acc_room_plan_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of ACC's render-thread CPU pieces (tests/acc_rt_cpu_test.cpp): the A/B's phases, the counted skip,
+# the caches' age bound.
+sim_qvfr_test(acc_rt_cpu_test tests/acc_rt_cpu_test.cpp)
+target_include_directories(acc_rt_cpu_test PRIVATE src)
+target_compile_options(acc_rt_cpu_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of round 4's pure parts (tests/acc_rt_round4_test.cpp): the A/B's three phases, the two-eye slot's
+# "nothing to do", the MVR plan cache's invalidation, the pool's reuse rule, the flat set; and the upload timing
+# (CreateBuffer against UpdateSubresource, printed) on a D3D11 device.
+sim_qvfr_test(acc_rt_round4_test tests/acc_rt_round4_test.cpp)
+target_include_directories(acc_rt_round4_test PRIVATE src)
+target_compile_options(acc_rt_round4_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(acc_rt_round4_test PRIVATE d3d11)
+# Offline check of round 5's pure parts (tests/acc_rt_round5_test.cpp): the A/B's three phases, the held cache, the
+# four-words compare against the word-by-word loop (timed), the load buckets and the round 5 self-check.
+sim_qvfr_test(acc_rt_round5_test tests/acc_rt_round5_test.cpp)
+target_include_directories(acc_rt_round5_test PRIVATE src)
+target_compile_options(acc_rt_round5_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of acccpu3's diagnostics' pure parts (tests/acc_rt_diag_test.cpp): the draw classes, the depth bands,
+# the light gate's band sums and verdict, the band tally, the bound-state repeats and the changed floats.
+sim_qvfr_test(acc_rt_diag_test tests/acc_rt_diag_test.cpp)
+target_include_directories(acc_rt_diag_test PRIVATE src)
+target_compile_options(acc_rt_diag_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of acccpu3 change A's pure part (tests/acc_rt_state_once_test.cpp, [experiment] acc_rt_state_once): the
+# cut's state left in a model context through rt::StateMirror, against the old way's bindings after every draw.
+sim_qvfr_test(acc_rt_state_once_test tests/acc_rt_state_once_test.cpp)
+target_include_directories(acc_rt_state_once_test PRIVATE src)
+target_compile_options(acc_rt_state_once_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of acccpu3's own room measurements (tests/acc_room_census_test.cpp, games/acc/room_census.h): the
+# census of "acc rt own room census:" and the native room probe of "acc native room probe:".
+sim_qvfr_test(acc_room_census_test tests/acc_room_census_test.cpp)
+target_include_directories(acc_room_census_test PRIVATE src)
+target_compile_options(acc_room_census_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of accprof2's acc_rt_room_inputs_once (tests/acc_edge_rect_test.cpp, games/acc/edge_rect.h): the
+# quick refusal before cut_edge_rect's eight tries never changes an answer.
+sim_qvfr_test(acc_edge_rect_test tests/acc_edge_rect_test.cpp)
+target_include_directories(acc_edge_rect_test PRIVATE src)
+target_compile_options(acc_edge_rect_test PRIVATE /W4 /permissive- /utf-8)
+# The unknown-key check (src/ini_known_keys.cpp): the words the sources hold are known, misspelt keys not.
+sim_qvfr_test(ini_known_keys_test tests/ini_known_keys_test.cpp)
+target_include_directories(ini_known_keys_test PRIVATE src)
+target_compile_options(ini_known_keys_test PRIVATE /W4 /permissive- /utf-8)
+# Offline dry run of round 4's logging (tests/acc_rt_round4_log_test.cpp): the A/B's three phases, every 900-frame
+# line, "acc mvr no twin:" and the self-check "acc rt test:", read back from the log.
+sim_qvfr_test(acc_rt_round4_log_test tests/acc_rt_round4_log_test.cpp)
+target_include_directories(acc_rt_round4_log_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(acc_rt_round4_log_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_rt_round4_log_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(acc_rt_round4_log_test PRIVATE sim_qvfr_core)
+# Offline dry run of round 5's logging (tests/acc_rt_round5_log_test.cpp): acc_rt_ab=3's three phases, every round 5
+# line (dispatch cut, per-eye redraw, load buckets, per 1000 draws, light gates, exact) and the self-check.
+sim_qvfr_test(acc_rt_round5_log_test tests/acc_rt_round5_log_test.cpp)
+target_include_directories(acc_rt_round5_log_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(acc_rt_round5_log_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_rt_round5_log_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(acc_rt_round5_log_test PRIVATE sim_qvfr_core)
+# Offline check of ACC's prefiltered full scan (tests/acc_scan_prefilter_test.cpp): the scan with and without
+# [experiment] acc_rt_scan_prefilter on random buffers from real value maps, bit for bit.
+sim_qvfr_test(acc_scan_prefilter_test tests/acc_scan_prefilter_test.cpp)
+target_include_directories(acc_scan_prefilter_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(acc_scan_prefilter_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_scan_prefilter_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(acc_scan_prefilter_test PRIVATE sim_qvfr_core)
+# Offline check of ACC's layout-keyed scan (tests/acc_layout_ops_test.cpp): a buffer scanned again from its last scan,
+# only near the floats that changed ([experiment] acc_rt_layout_ops), bit for bit the full scan's
+sim_qvfr_test(acc_layout_ops_test tests/acc_layout_ops_test.cpp)
+target_include_directories(acc_layout_ops_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(acc_layout_ops_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_layout_ops_test PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(acc_layout_ops_test PRIVATE sim_qvfr_core)
 sim_qvfr_test(acc_focus_view_test tests/acc_focus_view_test.cpp)
 target_include_directories(acc_focus_view_test PRIVATE src)
 target_compile_definitions(acc_focus_view_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -1465,7 +1569,7 @@ set_tests_properties(load_test turbo_test PROPERTIES RUN_SERIAL TRUE)
 # lock (tools\gpu_test_lock.ps1, one package's GPU tests at a time) and the rest beside any other run; 300 s each, as a
 # net under another run's load (accfg14: 20-30 s tests hit 120 s with two packages' replays on the GPU at once).
 set(SIM_QVFR_GPU_TESTS
-  acc_api_focus_test acc_cut_picture_test acc_framegen_vectors_test acc_settings_variants_test cas_sharpen_test
+  acc_api_focus_test acc_cut_picture_test acc_rt_round4_test acc_framegen_vectors_test acc_settings_variants_test cas_sharpen_test
   color_grade_test compositor_test d3d11_compositor_test d3d11_copy_guard_test d3d11_debug_test d3d11_state_test
   d3d12_trace_test depth_probe_test dred_test dxbc_patch_test focus_outline_test framegen_interp_test framegen_test
   framegen_vectors_test gpu_frame_timer_test gpu_marks_test lmu_car_light_test lmu_car_slot_test lmu_car_slots_pass_test

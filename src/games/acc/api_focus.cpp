@@ -32,21 +32,27 @@
 #include "../../engine/d3d11_section_timer.h"
 #include "../../engine/d3d11_state_guard.h"
 #include "../game_notice.h"
+#include "../../engine/code_patch.h"
 #include "../../engine/object_vtable.h"
 #include "../../log.h"
 #include "../../quad/d3d11_view_resample.h"
 #include "../../quad/offaxis_focus.h"
 #include "../../probe/d3d11_capture.h"
 #include "focus_dlaa.h"
+#include "../../engine/ngx_dlss.h"
 #include "periphery_dlaa.h"
 #include "engine/dxbc_patch.h"
 #include "engine/nvapi_stereo.h"
 #include "focus_view.h"
 #include "room_plan.h"
+#include "edge_rect.h"
+#include "room_census.h"
+#include "rt_cpu.h"
 #include "api_focus_trace.h"
 #include "pass_classify.h"
 #include "engine/gpu_marks.h"
 #include "../../quad/d3d11_fixation.h"
+#include "../qvfr_off.h"
 #ifdef SIM_QVFR_MOD_BUILD
 #include "../../mod_api/core_shim.h"
 #include "../../mod_api/mod.hpp"
@@ -141,7 +147,18 @@ const char* const kAbGroupName[kAbGroups] = {"ON", "without the scene draws", "w
                                              "without any draw, upload or bind (clears kept)",
                                              "interleaved (the two-eye draws not batched)"};
 void flush_batch(int why);               // the batched two-eye draws executed (why: kFlushWhy)
-bool postPhase = false;                  // ACC's post chain's twins swapped in (swap_phase)
+bool batch_open();                       // a recorded two-eye list still to run
+uint64_t hook_frame();                   // the frame the hooks are in (fs.frame)
+// [experiment] acc_rt_mvr_sticky: the MVR state kept across back-to-back MVR draws put back (why: StickyWhy)
+enum StickyWhy {
+    kStickyNotMvr, kStickyNotCut, kStickyLegacy, kStickyTargets, kStickyClear, kStickyDispatch, kStickyMap,
+    kStickyBind, kStickyOurWork, kStickyFrameEnd, kStickyOtherDraw, kStickyWhyCount
+};
+void sticky_flush(int why);
+// acccpu3 change A ([experiment] acc_rt_state_once): the cut's state left in the context put back (why: SoWhy)
+void state_put_back(int why);
+bool state_left();
+bool postPhase = false;                 // ACC's post chain's twins swapped in (swap_phase)
 // MVR stage 2: the focus views' prepass and base pass come from the room (ACC's draws with their focus views, the rest
 // redrawn into the room), copied into the twins after them; roomPhase: a redraw into the room (its Views' rectangles
 // in the room, the game's own targets and buffer size).
@@ -163,6 +180,11 @@ std::vector<ComPtr<ID3D11RenderTargetView>> roomCleared;  // targets whose room 
 std::vector<ComPtr<ID3D11View>> roomTargets;               // the game's target views the room was drawn into this frame
 uint64_t gbTargetsSerial = 1, roomTargetsSerial = 0, roomInputsSerial = 0;
 std::vector<ComPtr<ID3D11Resource>> roomInputs;            // twins copied into the room this frame (DBuffer)
+// acc_rt_room_inputs_once: the views room_inputs looked at this frame (held: no address reused within it) and the
+// slots as its last call saw them
+std::unordered_set<ID3D11ShaderResourceView*> roomInputViewSeen;
+std::vector<ComPtr<ID3D11ShaderResourceView>> roomInputViewHeld;
+ID3D11ShaderResourceView* roomInputLast[32] = {};
 ComPtr<ID3D11Resource> roomDepth;
 void room_to_twins();
 void mvr_pixel_verdicts();
@@ -404,8 +426,11 @@ void ab_window_done() {
 double cutHookMs = 0;  // the cut's own hooks (before, after, dispatch), this 900-frame window
 struct ObserverClock {  // an observer's CPU time, into `into`
     double& into;
-    double t0;
+    double t0 = 0;
+    uint64_t tk = 0;    // acc_rt_clock_lean: the time-stamp counter at the start
+    bool lean = false;
     explicit ObserverClock(double& d);
+    ObserverClock(double& d, uint64_t startTicks);  // (a hook's own read of the counter: one read fewer)
     ~ObserverClock();
 };
 void new_frame_if_needed();
@@ -423,9 +448,399 @@ double qpc_ms() {
     return static_cast<double>(t.QuadPart) / perMs;
 }
 
-ObserverClock::ObserverClock(double& d) : into(d), t0(qpc_ms()) {}
+// ---- The render thread's CPU, piece by piece (rt_cpu.h; 2026-12-02 accfg8) ------------------------------------------
+// The cuts, each an [experiment] key (default on), all switched off and on together by the A/B (acc_rt_ab=1, 30 s each):
+//   acc_rt_cb_memo: a parameter buffer whose contents, eye, box and value map are those it was last rewritten with is
+//     bound to the copy made then, without hashing it, looking its ops up, applying them and finding the copy in the pool
+//     again (each frame, every buffer bound: ~1600 a frame in the full grid). Only where that copy is a pure function
+//     of those (no screen-to-UV rule outside the cut: those follow the gaze; no box matrices: they follow the box).
+//   acc_rt_cache_age: the ops cache (8192) and the pool (4096) at their bound let go of what wasn't used this frame or
+//     the last, not everything (the full grid filled them in ~10 frames, and each clear had every buffer bound each
+//     frame worked out and uploaded again).
+//   acc_rt_cached_state: the cut's fog-volume test of the pixel shader's views (32 slots, a map lookup each) kept until
+//     the game binds other views (our own count of the binds we see), not made again at every draw.
+// Round 2 (accfg9; accfg8's run: the three above saved 0.23 ms; 420-780 full scans a frame at 6-9 us each were 3.7-4.6
+// ms, the full grid's working set past both caches' bounds):
+//   acc_rt_cache_size: the ops cache 32768 (was 8192) and the pool 16384 buffers or 32 MB of contents (was 4096), so
+//     neither is cleared on track; with acc_rt_cache_age they still let go of what wasn't used this frame or the last.
+//   acc_rt_scan_prefilter: the full scan tests a float against a value set only when the set has a value in its
+//     magnitude bucket (ValueMap::Filter): the same floats rewritten, bit for bit (acc_scan_prefilter_test).
+//   acc_rt_slot_keep: the cut's per-slot copies are no longer all made again each time the game binds other pixel shader
+//     views; only when what those views decide (last frame's DLSS output read or not, in the slot's key) changes.
+//     acc_rt_slot_check=1 (the debug package): the old way run beside it for every slot kept, logged when it differs.
+// Round 3 (accfg11; accfg10's run: ~825 full scans a frame at ~8.7 us each, 7.1 of the 10.8 ms of parameter buffers,
+// the ops cache missing on buffers whose contents change every frame, the cars'):
+//   acc_rt_layout_ops: a buffer scanned again for the same eye, size, value map, cut state and box runs again only the
+//     scan's steps near the floats that changed since its last scan (LayoutScan): the same output, bit for bit.
+bool rtMemoOn = true, rtAgeOn = true, rtStateOn = true;
+bool rtBigOn = true, rtPrefilterOn = true, rtSlotKeepOn = true, rtSlotCheck = false;
+bool rtLayoutOn = true;  // [experiment] acc_rt_layout_ops (accfg11)
+bool rtAb = false;       // [experiment] acc_rt_ab
+bool rtCutsNow = true;   // this frame: the cuts on (the A/B's phase; always with the A/B off)
+bool rt_memo() { return rtMemoOn && rtCutsNow; }
+bool rt_age() { return rtAgeOn && rtCutsNow; }
+bool rt_state() { return rtStateOn && rtCutsNow; }
+bool rt_big() { return rtBigOn && rtCutsNow; }
+bool rt_prefilter() { return rtPrefilterOn && rtCutsNow; }
+bool rt_slot_keep() { return rtSlotKeepOn && rtCutsNow; }
+bool rt_layout() { return rtLayoutOn && rtCutsNow; }
+// Round 4 (acccpu1, 2026-12-03), each an [experiment] key (default on); with a key at 0 its code path is round 3's:
+//   acc_rt_buffer_info: the View test kept per shadow generation; a two-eye draw's slot looked up once (its shadow) for
+//     the twin View and the translucency parameters, and a slot with nothing to do kept as such while its inputs hold.
+//   acc_rt_mvr_plan: an MVR draw's twins and layout resolved once per (vertex shader, pixel shader, layout) until a table
+//     or setting they come from changes; this frame's boxes decided once.
+//   acc_rt_mvr_sticky: across back-to-back MVR draws NVIDIA's two views, the three viewports and scissors, the vertex
+//     shader's twin and its cb13 stay set; the game's put back once, before anything that isn't the next MVR draw.
+//   acc_rt_upload_reuse: a pooled copy let go by age filled again (UpdateSubresource) instead of a new buffer made.
+//   acc_rt_record_lean: the two-eye draws' recording without allocation per draw (a flat set of the resources read)
+//     and with the views' resources from the srvResource cache.
+//   acc_rt_check (on in test packages): every 64th use of each also made the old way and compared ("acc rt check:").
+bool rtBufInfoOn = true, rtMvrPlanOn = true, rtMvrStickyOn = true, rtUploadReuseOn = true, rtRecordLeanOn = true;
+bool rtCheck = false;
+bool rtSrvExactOn = true;  // [experiment] acc_rt_srv_exact (round 5, A.1: not phase-switched, a correctness fix)
+bool rtSteady = false;  // acc_rt_ab=4 (acccpu3b): round 5's "plus state once" (every fix on) held the whole session
+int rtAbMode = 0;            // acc_rt_ab: 0 off, 1 round 4's three phases, 2 every cut on, then off (accfg8-11)
+rt::Round4Phase rt4Now;      // this frame's round 4 (the A/B's phase; all on with the A/B off)
+bool rt_bufinfo() { return rtBufInfoOn && rtCutsNow && rt4Now.fixes; }
+bool rt_mvr_plan() { return rtMvrPlanOn && rtCutsNow && rt4Now.fixes; }
+bool rt_mvr_sticky() { return rtMvrStickyOn && rtCutsNow && rt4Now.fixes && rt4Now.sticky; }
+bool rt_upload_reuse() { return rtUploadReuseOn && rtCutsNow && rt4Now.fixes; }
+bool rt_record_lean() { return rtRecordLeanOn && rtCutsNow && rt4Now.fixes; }
+// Round 5 (acccpu2, 2026-12-03), each an [experiment] key (default on; at 0 its code path is round 4's):
+//   acc_rt_clock_lean: the CPU clocks on the per-draw paths (ObserverClock) read the time-stamp counter, scaled to ms by
+//     the window's measured scale, instead of QueryPerformanceCounter; a hook's clock starts from the hook's own read.
+//   acc_rt_dispatch_cut: the cut's dispatch hook reads the compute stage's views once (not up to three times) and asks
+//     only the views known to be on a fog volume (srv_is_fog) for their cut twin.
+//   acc_rt_upload_ring: a DYNAMIC constant buffer ring with offsets: LEFT OUT of this build (read and reported only).
+//     focus_cb hands back buffers bound at ~20 call sites and recorded into deferred lists, each binding whole buffers;
+//     offsets would have to go through all of them, and a ring slot written with NO_OVERWRITE can't be proven unread
+//     by a deferred list still open. Not worth the risk against what upload_reuse and the top-up already save.
+//   acc_rt_upload_topup: the pool lets go of copies unused for 8 frames into the free list every 8 frames (not only
+//     when the pool is full), the free list bounded by bytes (16 MB) instead of 8192 buffers: more refills, fewer new.
+//   acc_rt_layout_fast: a buffer whose last scan for this eye was a layout scan goes to the layout entry first (no key
+//     hash, no scratch copy), and the entry's compare runs four words at a time (rt::dirty_words).
+bool rtClockLeanOn = true, rtDispatchCutOn = true, rtUploadRingOn = false, rtUploadTopupOn = true, rtLayoutFastOn = true;
+bool rt5Now = true;  // this frame's round 5 (the A/B's phase; on with the A/B off)
+bool rt_clock_lean() { return rtClockLeanOn && rtCutsNow && rt5Now; }
+bool rt_dispatch_cut() { return rtDispatchCutOn && rtCutsNow && rt5Now; }
+bool rt_upload_topup() { return rtUploadTopupOn && rt_upload_reuse() && rt5Now; }
+bool rt_layout_fast() { return rtLayoutFastOn && rt_layout() && rt5Now; }
+// accprof2 (2026-12-04, from accprof1's CPU profile of the render thread; each default on, 0: the old way):
+//   acc_rt_room_inputs_once: room_inputs looks at a view once a frame (accprof1: 0.78 ms a frame in it, a GetResource
+//     and a walk of the frame's list for every bound view at every MVR draw whose views changed), and cut_edge_rect
+//     rejects at once what can't be an eye rectangle (0.57 ms: eight scales tried at every even float of a cut scan)
+//   acc_rt_bound_mirror: the game's bound targets (and the depth target's texture) kept when the game binds them, not
+//     read back at every draw (on_draw_call's OMGetRenderTargets, its AddRef/Release and the depth's GetResource and
+//     QueryInterface); acc_rt_bound_mirror_check (default 0) reads them back too and counts any difference
+//   acc_rt_flat_caches: the hottest pointer-keyed maps (the parameter buffers' shadows, twins, light grids, pair
+//     parameters, batch mirrors, mip twins) hash a pointer with one multiply instead of the standard library's byte-wise
+//     FNV (accprof1: about 0.65 ms a frame in their lookups); read once a process, before anything is in them
+bool rtRoomInputsOnce = true, rtBoundMirror = true, rtBoundMirrorCheck = false;
+// accprof3, [experiment] acc_rt_trims (default 1; 0 the old way), from accprof1's callee splits, each the same result:
+//   swap_set's value map swapped member by member (std::swap built and destroyed a whole ValueMap at every cut draw's
+//   enter and leave: 0.14 ms a frame); eye_of_viewport_level asks ACC's output size once a call, not once a level
+//   (0.05); a batch mirror's size kept, not asked of d3d11 at every use (0.01); focus_cb_fast's rewrite clock on the
+//   lean counter (0.07)
+bool rtTrimsOn = true;
+uint64_t rtTrimSwaps = 0;
+std::atomic<bool> rtFlatHash{true};
+bool rtFlatHashSet = false;  // read from the ini once a process (the maps' hashing never changes under their entries)
+struct PtrHash {
+    size_t operator()(const void* p) const noexcept {
+        if (!rtFlatHash.load(std::memory_order_relaxed))
+            return std::hash<const void*>{}(p);
+        uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p)) >> 4;  // (16-byte aligned: low bits zero)
+        x *= 0x9E3779B97F4A7C15ull;
+        return static_cast<size_t>(x ^ (x >> 32));
+    }
+};
+template <typename K, typename V>
+using PtrMap = std::unordered_map<K, V, PtrHash>;
+// acc_rt_bound_mirror: the targets the game bound (on_targets), its depth target's texture worked out once there.
+// Raw pointers: the context holds the bound views, a view its texture. Not valid (read back instead) until the game's
+// first bind, and from a bind we don't keep (inside ACC's DLSS: NGX's own) to the game's next. ClearState: none bound.
+// Our own binds go round the hooks and are put back as they were (StateGuard) before the game's next call.
+struct BoundTargets {
+    bool valid = false;
+    ID3D11RenderTargetView* rtv[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+    ID3D11DepthStencilView* dsv = nullptr;
+    ID3D11Texture2D* dsvTex = nullptr;
+} boundMirror;
+uint64_t boundMirrorUses = 0, boundMirrorReads = 0, boundMirrorChecked = 0, boundMirrorDiffer = 0;
+uint64_t roomInputsLooked = 0, roomInputsSkipped = 0, edgeRejected = 0, edgeTried = 0;  // (the window line's counts)
+// [experiment] acc_rt_fog_twin_keep (acccpu3, default 1; 0: the old way; in the A/B from "plus fog keep"): a fog
+// volume's twin is kept at both sizes it alternates between within a frame (the focus views' drawn size, then their
+// shown size once the post set is in: 2026-12-03 run, 6583 "made again" lines, ~29 MB each) instead of made again each
+// time. A kept twin is filled again exactly as a new one would be (fog_twin); see there for what it may reuse.
+bool rtFogKeepOn = true;
+bool rt5FogKeepNow = true, rt5StateOnceNow = true;  // this frame's A/B phase's (acc_rt_ab=3; on with the A/B off)
+bool rt_fog_keep() { return rtFogKeepOn && rt5Now && rt5FogKeepNow; }
+// [experiment] acc_rt_state_once (acccpu3 change A, default 1; 0: the old way; in the A/B's phase "plus state once"):
+// the cut's bound-state path decides once per state, not once per draw (rt::StateMirror, state_put_back): the state a
+// cut draw set is left in the context; the next draw sets only what differs, and skips the slot work outright when its
+// signature (the game's buffers in the slots, their contents' stamp, the cut's key, the frame, the views' serials) is
+// the last one's. The game's own go back before anything else reads the context.
+bool rtStateOnceOn = true;
+bool rt_state_once() { return rtStateOnceOn && rtCutsNow && rt5Now && rt5StateOnceNow; }
+// Why the state left was put back ("acc rt state once:") and why a draw fell back to the old way
+enum SoWhy {
+    kSoSignature, kSoOtherDraw, kSoRedraw, kSoDispatch, kSoClear, kSoTargets, kSoOurWork, kSoFrameEnd, kSoCheck,
+    kSoFellBack, kSoOff, kSoWhyCount
+};
+const char* const kSoWhyNames[kSoWhyCount] = {"a new signature", "a draw not cut",  "the focus views' redraw",
+                                              "a dispatch",      "a clear",         "targets",
+                                              "our work",        "the frame's end", "the binding check",
+                                              "a draw falling back", "state once off"};
+enum SoFell { kSoFellExact, kSoFellDump, kSoFellSlotCheck, kSoFellRound3, kSoFellCount };
+const char* const kSoFellNames[kSoFellCount] = {"exact frame", "dump or isolate frame", "acc_rt_slot_check", "round 3's MVR"};
+// acccpu3's diagnostics (test packages; read with the round 5 keys): acc_rt_picture_full (the A/B's pictures at each
+// view's own size), acc_rt_phase_picture_every (N: a picture halfway through every Nth phase over the whole run; 0: the
+// first nine), acc_rt_picture_cap (pictures a launch), acc_rt_light_crops (the light gate's eye | focus panels saved, at
+// most this many), acc_rt_light_trail (each lighting pass's focus/eye brightness), acc_rt_census (focus_cb's rewrites
+// of the 36-vertex boxes, the bound state's repeats): the last three on gate frames only
+bool rtPictureFull = false, rtLightTrail = false, rtCensusOn = false;
+// acc_rt_census, acccpu3 own room (room_census.h): "acc rt own room census:", fed on gate frames only
+acc::room::Census roomCensus;
+bool room_census_now();
+void room_census_bound(UINT count, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv);
+void room_census_cleared(ID3D11View* v);
+void room_census_reads(void* const* items, UINT count);
+void room_census_mvr(ID3D11DeviceContext* context);
+int rtPhasePictureEvery = 0, rtPictureCap = 40, rtLightCrops = 0, rtLightCropEvery = 1;
+// acccpu3c: acc_rt_light_trail_every N (the trail on every Nth gate), acc_rt_picture_scale (50: half size),
+// acc_rt_gate_vram_cap / acc_rt_gate_max_ms (a gate's diagnostics skipped when the video memory is over that share of the
+// budget, or the last gate frame took longer: acccpu3b's run hung at 93% after gate frames of 0.5-4.6 s)
+int rtLightTrailEvery = 1, rtPictureScale = 100, rtGateVramCap = 88, rtGateMaxMs = 1000;
+bool trailActive = true;
+unsigned trailGateCount = 0, gateSkips = 0;
+double gateStartMs = -1, lastGateMs = 0;
+uint64_t gateFrameAt = ~0ull;
+// The round 5 self-check's facts: each fix's uses by round 5's phase (acc_rt_ab=3; -1 none), the phases run to their end
+int rt5PhaseNow = -1;
+unsigned rt5PhasesDone = 0;
+uint64_t rt5Uses[3][rt::Round5TestFacts::kFixes] = {};
+inline void phase5_use(int k) {
+    if (rt5PhaseNow >= 0 && rt5PhaseNow < 3)
+        ++rt5Uses[rt5PhaseNow][k];
+}
+inline int rt5_slot() { return rt5PhaseNow >= 0 && rt5PhaseNow < 3 ? rt5PhaseNow : 3; }  // [3]: outside the A/B
+// [experiment] acc_rt_exact (on in test packages): every 300th frame (150 after the gates' frames) each parameter buffer
+// rewritten for the cut and the focus views is worked out again from nothing and compared byte for byte with what the
+// fast paths bound ("acc rt exact:"); that frame is left out of the A/B's counts.
+bool rtExactOn = false;
+bool exactFrameNow = false;
+int rtSkipFrames = 0;  // frames still to leave out of the A/B's counts (a picture taken)
+// This frame's game draws and MVR/SMVR draws (rt_frame_end: "acc rt per 1000 draws:", "acc rt load buckets:")
+uint64_t rtDrawsFrame = 0, rtMvrDrawsFrame = 0;
+// "acc rt light gates:" the gates (depth, GBuffer, velocity, light, DLAA) run all session at a low rate, tallied by
+// round 5's phase: runs, mean and worst agreement, the mean focus/eye brightness of the lit scene colour
+struct RtGateTally {
+    static constexpr int kKinds = 5;
+    uint64_t gateFrames = 0, runs[kKinds] = {};
+    double sum[kKinds] = {}, worst[kKinds] = {2, 2, 2, 2, 2};
+    double brightSum = 0;
+    uint64_t brightN = 0;
+    // acccpu3: the depth gate's agreement at 0,0 by depth band (rt::DepthBand: points, agreeing), the light gate's
+    // focus/eye ratios by band and channel (rt::BandTally), the light gates run without a depth read-back
+    uint64_t depthBandN[rt::kBandCount] = {}, depthBandAgree[rt::kBandCount] = {};
+    rt::BandTally light;
+    uint64_t lightNoDepth = 0;
+};
+const char* const kGateKinds[RtGateTally::kKinds] = {"depth", "gbuffer", "velocity", "light", "dlaa"};
+RtGateTally rtGates[4];
+void rt_gate_note(int kind, double agree, double bright = -1) {
+    RtGateTally& t = rtGates[rt5_slot()];
+    ++t.runs[kind];
+    t.sum[kind] += agree;
+    t.worst[kind] = std::min(t.worst[kind], agree);
+    if (bright > 0) {
+        t.brightSum += bright;
+        ++t.brightN;
+    }
+}
+// Round 4's checks ("acc rt check:"): per fix, the uses checked against the old way and those that differed
+rt::DiffNotes rtCheckInfo, rtCheckPlan, rtCheckSticky, rtCheckUpload, rtCheckRecord;
+uint64_t rtCheckCounter[8] = {};  // ([5] layout_fast, [6] dispatch_cut: round 5's)
+rt::DiffNotes rtCheckRound5;  // round 5's checks ("acc rt check: round5")
+// (round 5: every 16th use, was every 64th)
+bool rt_check_now(int k) { return rtCheck && ((++rtCheckCounter[k] & 15) == 0 || exactFrameNow); }  // (every use on exact frames)
+// acc_rt_mvr_plan's entries all stale when this moves: a twin table or setting an MVR draw's plan came from changed
+uint64_t mvrPlanSerial = 1;
+void mvr_plan_stale() { ++mvrPlanSerial; }
+// The test run's self-check ("acc rt test:", rt::round4_test_problems): each fix's uses by the A/B's phase (round 4's
+// three; -1: none running), the phases that ran to their end
+bool rtTestStaticDone = false, rtTestFullDone = false, rtMultiViewSeen = false;
+std::string rtTestProblems;  // (empty: valid so far)
+uint64_t rtPhaseUses[3][6] = {};
+int rtPhaseNow = -1;
+unsigned rtPhasesDone = 0;
+inline void phase_use(int fix) {
+    if (rtPhaseNow >= 0 && rtPhaseNow < 3)
+        ++rtPhaseUses[rtPhaseNow][fix];
+}
+// The caches' bounds (acc_rt_cache_size: the large ones; else accfg8's)
+size_t ops_bound() { return rt_big() ? 32768 : 8192; }
+size_t pool_bound() { return rt_big() ? 16384 : 4096; }
+size_t pool_byte_bound() { return rt_big() ? size_t(32) << 20 : ~size_t(0); }
+rt::TickScale rtScale;
+// S2 (the off-thread recorder), [experiment] acc_rt_slack (default 0, log only): how long a redraw could wait for a
+// worker before it must be on the context. Each per-eye redraw and each two-eye draw recorded is stamped (the lean
+// counter); at the batch's next flush (any reason; a per-eye redraw's own flush of the batch counts for the two-eye
+// draws only, as if the per-eye redraws were batched too) the time since each stamp goes into a histogram
+// (< 20 us, 20-100 us, 100 us-1 ms, > 1 ms), by the flush's reason. "acc rt slack:" every 900 frames.
+bool rtSlackOn = false;
+struct SlackCount {
+    std::vector<uint64_t> pending[2];  // [0] per-eye redraws, [1] two-eye draws recorded: their stamps
+    uint64_t hist[2][4] = {}, byWhy[2][8] = {}, queued[2] = {}, flushes = 0;
+    bool inEye = false;
+} slack;
+void slack_queue(int kind) {
+    if (rtSlackOn && slack.pending[kind].size() < 4096) {
+        slack.pending[kind].push_back(rt::ticks());
+        ++slack.queued[kind];
+    }
+}
+void slack_flush(int why) {
+    if (!rtSlackOn)
+        return;
+    const uint64_t now = rt::ticks();
+    const double perTick = rtScale.msPerTick;
+    ++slack.flushes;
+    for (int k = slack.inEye ? 1 : 0; k < 2; ++k) {
+        for (const uint64_t t : slack.pending[k]) {
+            const double us = perTick > 0 ? static_cast<double>(now - t) * perTick * 1000.0 : 0.0;
+            ++slack.hist[k][us < 20 ? 0 : us < 100 ? 1 : us < 1000 ? 2 : 3];
+            ++slack.byWhy[k][why & 7];
+        }
+        slack.pending[k].clear();
+    }
+}
+rt::AbClock rtAbClock;
+// acccpu3: who called focus_cb ("acc rt cb by class:"), set around each call site (CallerScope), and this draw's class
+// (rt::draw_class, set by the draw and dispatch hooks)
+enum CbCaller { kCallerRedraw, kCallerDispatchRedraw, kCallerCutSlot, kCallerCutLegacy, kCallerDispatchCut, kCallerOther, kCallerCount };
+const char* const kCbCallerNames[kCallerCount] = {"per-eye redraw",       "per-eye dispatch redraw", "the cut's slots",
+                                                  "the cut (per-draw path)", "the dispatch cut",       "other"};
+int cbCallerNow = kCallerOther;
+int drawClassNow = rt::kClassFullScreen;
+struct CallerScope {
+    int was;
+    explicit CallerScope(int c) : was(cbCallerNow) { cbCallerNow = c; }
+    ~CallerScope() { cbCallerNow = was; }
+};
+// This 900-frame window's pieces (ticks unless named otherwise; counts per window)
+struct RtWindow {
+    // acccpu3 change A ("acc rt state once:"): draws through it, those that set nothing of the cut's shared state (the
+    // context held it), those whose slot work was left out (the same signature), the draws the old way would have put
+    // back after, the put-backs made (by SoWhy), the set calls made against the old way's (sets and put-backs), the
+    // draws fallen back (SoFell), the game's binds over a slot holding ours, and the old-way compares
+    uint64_t soDraws = 0, soNothingSet = 0, soSigSame = 0, soOldPutBacks = 0, soPutBacks = 0, soSets = 0, soOldSets = 0;
+    uint64_t soWhy[kSoWhyCount] = {}, soFell[kSoFellCount] = {}, soBindsOver = 0, soTicks = 0;
+    // focus_cb: every call (the prelude: the shadow's lookup, the buffer's size from d3d11, the View test), the ones the
+    // same frame already did, the memo's, the key's hash, the ops replayed (cache hits), the full scans (misses), the
+    // pool (its hash and compare) and the uploads (CreateBuffer)
+    uint64_t cbTicks = 0, cbCalls = 0, sameFrame = 0, memoHits = 0, memoTicks = 0;
+    uint64_t hashTicks = 0, hashBytes = 0, hitTicks = 0, missTicks = 0, missBytes = 0;
+    uint64_t poolTicks = 0, poolCalls = 0, uploadTicks = 0, uploads = 0;
+    // The skip asked for (counted, not applied: rt_cpu.h PlainStreak): scans it would have left out, their time, and
+    // those of them that did rewrite something (the skip would have drawn those wrong)
+    uint64_t skipScans = 0, skipTicks = 0, skipWrong = 0, plainScans = 0;
+    // The caches' bound: cleared whole, or entries let go by age
+    uint64_t opsCleared = 0, opsEvicted = 0, poolCleared = 0, poolEvicted = 0;
+    // The cut's bound-state path a draw (cut_draw_bound / restore_cut_bound): its slot loop (focus_cb / twin_view and
+    // the cut set's swap), the constant buffers set, the fog views, the viewports and scissors (a draw drawn alone), the
+    // MVR branch's reads of the game's state (VS/GS/HS/DS/PS shaders, input layout, PS constant buffers), its lookups
+    // (twins, boxes, remap, leaf and position twins), its sets (shaders, buffers, layout, viewports, scissors), NVIDIA's
+    // two views on; after the draw: the game's bindings put back, NVIDIA's two views off
+    uint64_t cutSlots = 0, cutCbSet = 0, cutFog = 0, cutFogCached = 0, cutRs = 0, cutMvrGets = 0, cutMvrLookups = 0;
+    uint64_t cutMvrSets = 0, cutNvOn = 0, cutRestore = 0, cutNvOff = 0, cutRest = 0, cutBoundDraws = 0;
+    // Round 2: the full scans' floats and those the prefilter let through to any test; the cut's slot loop: its calls
+    // into focus_cb / twin_view / pair_params_cb and their time (the loop's own is cutSlots less this), the slots kept
+    // by acc_rt_slot_keep, and with acc_rt_slot_check those checked against the old way and found different
+    uint64_t scanFloats = 0, scanTested = 0, slotCalls = 0, slotCallTicks = 0, slotKept = 0, slotChecked = 0,
+             slotDiffer = 0;
+    // Round 3: acc_rt_layout_ops' scans from a layout entry (their time: the compare, the steps run again, the copy), the
+    // floats their steps ran again over, and the entries that didn't hold (more than a quarter changed: the full scan)
+    uint64_t layoutHits = 0, layoutTicks = 0, layoutRerun = 0, layoutFloats = 0, layoutFails = 0;
+    uint64_t layoutLapTicks = 0;  // the layout scans' whole path (hash to the pool: the grid, the fog, the box with it)
+    // Round 4, per fix: its uses and their time (ticks)
+    uint64_t infoViewCached = 0, infoViewTests = 0, infoNoneHits = 0, infoNoneSet = 0, infoSlotLooks = 0, infoTicks = 0;
+    uint64_t planHits = 0, planMisses = 0, planTicks = 0, boxesSkipped = 0;
+    uint64_t stickyKept = 0, stickyFlushes = 0, stickyFlushTicks = 0, stickySetsSkipped = 0;
+    uint64_t flushWhy[12] = {};  // the sticky state put back: why (kStickyWhy)
+    uint64_t reuses = 0, reuseTicks = 0, reuseRefused = 0, freeHeld = 0, lateTwinDraws = 0;
+    uint64_t recDraws = 0, recState = 0, recCbs = 0, recSrvs = 0, recSamplers = 0, recRest = 0, recCached = 0;
+    // Round 5: layout_fast's scans asked of the layout entry first (it held, it didn't), the top-up's copies let go;
+    // focus_cb's calls by path (CbPath); the cut's dispatch hook by piece (ticks; "acc rt dispatch cut:") and its
+    // focus_cbs' calls, scans, uploads and bytes; the per-eye redraws by piece ("acc rt per-eye redraw:") and by kind
+    uint64_t layoutFirstHits = 0, layoutFirstFails = 0, topupLetGo = 0, cbByPath[8] = {};
+    uint64_t dspCount = 0, dspCut = 0, dspRead = 0, dspLastOut = 0, dspMap = 0, dspCbs = 0, dspFog = 0, dspSets = 0,
+             dspDispatch = 0, dspRestore = 0, dspRestores = 0, dspFogSwaps = 0;
+    uint64_t dspCbCalls = 0, dspCbScans = 0, dspCbUploads = 0, dspCbBytes = 0;
+    uint64_t eyeRedraws = 0, eyeFlush = 0, eyeMap = 0, eyeTwins = 0, eyeReads = 0, eyeCbs = 0, eyeSets = 0, eyeDraw = 0,
+             eyeRestore = 0;
+    uint64_t eyePath[8] = {}, eyeUploads = 0, kindCount[6] = {}, kindTicks[6] = {};
+    // The layout scans' failures (scan_layout -1) by reason and size: [reason][size class]
+    uint64_t layoutFailBy[4][8] = {};
+    // The cut's hooks besides the bound-state path ("acc rt cut hooks besides:"): ticks per piece
+    uint64_t hookLock = 0, hookNewFrame = 0, hookGpu = 0, hookBefore = 0, hookAfter = 0, hookAfterLock = 0;
+    uint64_t hookDispatch = 0, hookBind = 0, hookBinds = 0, hookVp = 0, hookVps = 0, hookDraws = 0, hookAfters = 0;
+    // acccpu3: the fog twins made (new textures) and kept (the other size's twin swapped back in), "acc rt fog twins:"
+    uint64_t fogMade = 0, fogKept = 0;
+    // "acc rt focus passes:" the eyes' AO and reflection passes ACC drew (the per-eye redraw's verdicts) and what the
+    // focus views got: resampled from the eye, hybrid (resampled, then traced over), or traced / drawn again in the
+    // focus view (not resampled: off, A/B, or the resample refused); float passes reading the eye's HZB not taken for
+    // the tracing pass (their reasons: pass_classify.h)
+    uint64_t aoSeen = 0, aoResampled = 0, aoAgain = 0, traceSeen = 0, traceResampled = 0, traceHybrid = 0,
+             traceAgain = 0, hzbNotTaken = 0;
+    // focus_cb's calls and time by caller (CbCaller) and the draw's class (rt::DrawClass): "acc rt cb by class:"
+    // (calls with a buffer bound: the slots without one aren't counted here)
+    uint64_t cbBy[kCallerCount][rt::kClassCount] = {}, cbByTicks[kCallerCount][rt::kClassCount] = {},
+             cbByRewritten[kCallerCount][rt::kClassCount] = {};
+} rtw;
+// The A/B's phase totals (frames without a gate or a census): frames, wall ms, our observers' and the cut hooks' ms, the
+// parameter-buffer work's
+struct RtPhase {
+    uint64_t frames = 0;
+    double wallMs = 0, observerMs = 0, cutMs = 0;
+    uint64_t cbTicks = 0, cutTicks = 0;
+};
+RtPhase rtPhase;
+double rtLastCpu = 0, rtLastCut = 0, rtLastFrameEnd = 0;
+uint64_t rtLastCb = 0, rtLastCutTicks = 0;
+uint64_t twinViewWrites = 0, pairParamsWrites = 0;  // in-place rewrites of a twin View / translucency copy (acc_rt_slot_check)
+uint64_t rewriteIds = 0;  // the ops cache's entries numbered as made (a memo holds while its entry is the one it came from)
+uint64_t shadowGenerations = 0;  // shadows' generations, unique over the session (an erased and remade shadow too)
+uint64_t rtSrvChanges = 0;   // the pixel shader views bound changed (our own count: the game's binds we saw, ClearState)
+uint64_t srvIsFogEpoch = 0;  // the fog test's map cleared whole this many times
+
+// acc_rt_clock_lean: the counter's ticks in ms by the window's measured scale (rtScale, QPC over each 900 frames: the
+// same unit as before), QPC until the first window measured it
+uint64_t rtLeanClocks = 0, rtQpcClocks = 0;
+ObserverClock::ObserverClock(double& d) : into(d) {
+    lean = rt_clock_lean() && rtScale.msPerTick > 0;
+    if (lean) {
+        tk = rt::ticks();
+        ++rtLeanClocks;
+        phase5_use(0);
+    } else {
+        t0 = qpc_ms();
+        ++rtQpcClocks;
+    }
+}
+ObserverClock::ObserverClock(double& d, uint64_t startTicks) : into(d) {
+    lean = rt_clock_lean() && rtScale.msPerTick > 0;
+    if (lean) {
+        tk = startTicks;
+        ++rtLeanClocks;
+        phase5_use(0);
+    } else {
+        t0 = qpc_ms();
+        ++rtQpcClocks;
+    }
+}
 ObserverClock::~ObserverClock() {
-    into += qpc_ms() - t0;
+    into += lean ? rtScale.ms(rt::ticks() - tk) : qpc_ms() - t0;
     if (&into == &windowObserverMs || &into == &windowMapMs)  // the entries, not the parts timed inside them
         ++windowObserverCalls;
 }
@@ -472,8 +887,13 @@ bool shadow_all() { return config.eyePasses || censusNow || census_frame(frame.l
 struct Shadow {
     std::vector<float> floats;
     uint64_t generation = 0;
+    // [experiment] acc_rt_buffer_info: looks_like_view's answer for `viewGen` (the contents it was made from), and a
+    // two-eye draw's slot with nothing to do (rt::NoneVerdict)
+    uint64_t viewGen = ~0ull;
+    bool view = false;
+    rt::NoneVerdict none;
 };
-std::unordered_map<ID3D11Buffer*, Shadow> shadows;
+PtrMap<ID3D11Buffer*, Shadow> shadows;
 struct PendingMap {
     ID3D11Resource* resource;
     const void* data;
@@ -485,12 +905,17 @@ void cut_buffer_written(ID3D11Buffer* b);
 void write_shadow(ID3D11Buffer* b, const void* data, unsigned offset, unsigned bytes, unsigned total) {
     cut_buffer_written(b);
     Shadow& s = shadows[b];
-    if (s.floats.size() != total / 4)
+    if (s.floats.size() != total / 4) {
         s.floats.assign(total / 4, 0.0f);
+        s.viewGen = ~0ull;  // (acc_rt_buffer_info: the answers kept for the old contents go, generation or not)
+        s.none.clear();
+    }
     if (offset + bytes > total)
         return;
     std::memcpy(reinterpret_cast<uint8_t*>(s.floats.data()) + offset, data, bytes);
-    ++s.generation;
+    // Unique over the session, not per shadow: a shadow erased after a census and made again (or a new buffer at a
+    // released one's address) never repeats a generation an older copy was keyed by (focus_cb's memo holds across frames)
+    s.generation = ++shadowGenerations;
     ++totals.viewWrites;
 }
 
@@ -735,6 +1160,20 @@ bool looks_like_view(const std::vector<float>& f) {
     return simqvfr::projection_shape(shape) && vec(f, fv::kViewSizeAndInvSize)[0] > 16;
 }
 
+// looks_like_view of a shadow; [experiment] acc_rt_buffer_info: kept per generation (its contents never change within one)
+bool shadow_view(Shadow& s) {
+    if (!rt_bufinfo())
+        return looks_like_view(s.floats);
+    if (s.viewGen == s.generation) {
+        ++rtw.infoViewCached;
+        return s.view;
+    }
+    ++rtw.infoViewTests;
+    s.view = looks_like_view(s.floats);
+    s.viewGen = s.generation;
+    return s.view;
+}
+
 int eye_of(const std::vector<float>& f) { return vec(f, fv::kViewRectMin)[0] > 0.5f ? 1 : 0; }
 
 // This frame's remap for the eye of View contents `f` (the first View of each eye in a frame decides it).
@@ -958,7 +1397,13 @@ struct FogVolume {
     ComPtr<ID3D11Texture3D> twin;
     ComPtr<ID3D11ShaderResourceView> twinSrv;
     ComPtr<ID3D11UnorderedAccessView> twinUav;
-    uint64_t resampled = ~0ull;  // the frame the twin was last filled in
+    uint64_t resampled = ~0ull;  // the frame the twin was last filled in (~0: to be filled at its next use)
+    // [experiment] acc_rt_fog_twin_keep: the twin at the other size it alternates with, kept (not made again), and the
+    // frame each was last filled in (~0: never); the kept one is swapped back in and filled again (fog_twin)
+    ComPtr<ID3D11Texture3D> alt;
+    ComPtr<ID3D11ShaderResourceView> altSrv;
+    ComPtr<ID3D11UnorderedAccessView> altUav;
+    uint64_t twinFilled = ~0ull, altFilled = ~0ull;
     // The cut's (R2, 2026-11-26): the eye's fog computed at the cut's grid (ceil(cut / 8) froxels) in a volume of that
     // size, which ACC's fog passes write and its readers read while the cut runs. UE's fog grid follows the View's size
     // (455x365 for the room's 3633x2918 eyes: 2.9x the froxels of the 2076x1667 output), and a partial grid in ACC's own
@@ -969,6 +1414,14 @@ struct FogVolume {
     uint64_t cutWritten = ~0ull;  // the frame ACC's fog last wrote it
 };
 std::unordered_map<ID3D11Resource*, FogVolume> fogVolumes;
+// [experiment] acc_rt_srv_exact (round 5, A.1): moves whenever fogVolumes gains a volume or is cleared, so the answers
+// "is this view on a fog volume" (srvIsFog) made before are made again. Before, a view tested before its volume was
+// known stayed "not fog" for the session's rest (or until 65536 views), and the cut read the eye's full-size volume.
+uint64_t fogVolumesSerial = 0;
+void fog_volumes_clear() {
+    fogVolumes.clear();
+    ++fogVolumesSerial;
+}
 bool cutFogOn = true;      // [experiment] acc_cut_fog (default 1): the fog follows the cut
 UINT fogGrid[2] = {0, 0};  // ACC's grid (its volumes' size), and the cut's
 UINT cutFogGrid[2] = {0, 0};
@@ -1085,11 +1538,20 @@ void clear_twin_views() {  // the batched draws executed first: they hold copies
     twinViewOf.clear();
 }
 
-// The focus twin of game View buffer `b`, current; null: not a View (or not seen written).
+// The focus twin of game View buffer `b`, current; null: not a View (or not seen written). `sh`: its shadow found by the
+// caller (acc_rt_buffer_info: one lookup for the slot), else looked up here.
+ID3D11Buffer* twin_view_of_shadow(ID3D11Buffer* b, Shadow* sh);
 ID3D11Buffer* twin_view(ID3D11Buffer* b) {
     const auto s = shadows.find(b);
-    if (s == shadows.end() || !looks_like_view(s->second.floats))
+    return twin_view_of_shadow(b, s == shadows.end() ? nullptr : &s->second);
+}
+ID3D11Buffer* twin_view_of_shadow(ID3D11Buffer* b, Shadow* sh) {
+    if (!sh || !shadow_view(*sh))
         return nullptr;
+    struct {
+        Shadow& second;
+    } sv{*sh};
+    const auto* s = &sv;
     EyeFocus* ef = cutPhase ? (eyes[eye_of(s->second.floats)].valid ? &eyes[eye_of(s->second.floats)] : nullptr)
                             : focus_for(s->second.floats);
     if (!ef)
@@ -1135,6 +1597,7 @@ ID3D11Buffer* twin_view(ID3D11Buffer* b) {
         context1->UpdateSubresource(t.buffer.Get(), 0, nullptr, scratch.data(), 0, 0);
     t.data = scratch;
     ++t.version;
+    ++twinViewWrites;
     t.generation = s->second.generation;
     t.frame = now;
     ++totals.syntheses;
@@ -1164,7 +1627,7 @@ std::unordered_map<ID3D11Resource*, TwinTexture> twinTextures;
 // the base pass, read by AO and SSR; 2026-11-15 10:39 census): game textures a per-eye dispatch with no View wrote,
 // twinned at their own size and mips (the focus view's HZB in their top-left, at the eye's 2:1 scale), with the eye
 // they belong to.
-std::unordered_map<ID3D11Resource*, int> mipTwinEye;
+PtrMap<ID3D11Resource*, int> mipTwinEye;
 UINT hzbSize[2] = {0, 0};  // the HZB's size (its UV factors: view size / (2 x size))
 
 // The twin of game texture `r`, made at the pair's size if `r` is a texture of the eye pair's size (or at its own size
@@ -1376,6 +1839,8 @@ void note_fog_volume(ID3D11UnorderedAccessView* uav, int eye) {
     if (!(d.BindFlags & D3D11_BIND_SHADER_RESOURCE))
         return;
     const bool first = fogVolumes.empty();
+    if (!fogVolumes.count(r.Get()))
+        ++fogVolumesSerial;
     FogVolume& f = fogVolumes[r.Get()];
     if (f.twin && std::memcmp(&f.game, &d, sizeof(d)) != 0)
         f = FogVolume{};
@@ -1393,6 +1858,8 @@ void note_fog_volume(ID3D11UnorderedAccessView* uav, int eye) {
 // The focus view's fog volume for game volume `game`, filled from it once a frame: the eye's froxels over the
 // focus box, the same depth slices. Null: not makeable (the eye's own volume stays bound).
 ID3D11ShaderResourceView* fog_twin(ID3D11Resource* game) {
+    if (!fogVolumes.count(game))
+        ++fogVolumesSerial;
     FogVolume& f = fogVolumes[game];
     const EyeFocus& ef = eyes[f.eye];
     if (!ef.valid || !focusW)
@@ -1431,12 +1898,55 @@ cbuffer Box : register(b0) { float4 UvScaleBias; float4 SizeAndInvSize; };  // e
         D3D11_TEXTURE3D_DESC cur{};
         f.twin->GetDesc(&cur);
         if (cur.Width != tw || cur.Height != th) {
-            simqvfr::logf("acc api focus: eye %d's fog twin %ux%u made again at %ux%u (focus %dx%d%s)", f.eye, cur.Width,
-                          cur.Height, tw, th, focusW, focusH, postPhase ? ", post set in" : "");
-            f.twin.Reset();
-            f.twinSrv.Reset();
-            f.twinUav.Reset();
-            f.resampled = ~0ull;
+            // [experiment] acc_rt_fog_twin_keep: the twin at the other size kept, swapped back in and filled again below
+            // exactly as a new one would be (the same dispatch over every froxel, the same parameters, from the same
+            // source volume): it holds what the old way's new twin would. Filled again on the immediate context only
+            // when no recorded two-eye list still to run can read it: those lists hold this frame's draws only (each
+            // frame's first hook runs the last frame's), and a twin is bound only in a frame it was filled in (the fill
+            // comes first at each frame's first use), so one last filled before this frame, or no list open, is unread.
+            const bool keep = rt_fog_keep();
+            bool swapped = false;
+            if (keep && f.alt) {
+                D3D11_TEXTURE3D_DESC ad{};
+                f.alt->GetDesc(&ad);
+                const bool unread = !batch_open() || f.altFilled == ~0ull || f.altFilled < hook_frame();
+                if (ad.Width == tw && ad.Height == th && unread) {
+                    std::swap(f.twin, f.alt);
+                    std::swap(f.twinSrv, f.altSrv);
+                    std::swap(f.twinUav, f.altUav);
+                    std::swap(f.twinFilled, f.altFilled);
+                    swapped = true;
+                    ++rtw.fogKept;
+                    phase5_use(5);
+                }
+            }
+            if (!swapped) {
+                // (2026-12-03: 6583 of these lines in one run, the size alternating twice per eye a frame: the first
+                // few, then the count in "acc rt fog twins:")
+                static unsigned remakesLogged = 0;
+                if (remakesLogged < 8) {
+                    ++remakesLogged;
+                    simqvfr::logf("acc api focus: eye %d's fog twin %ux%u made again at %ux%u (focus %dx%d%s)%s", f.eye,
+                                  cur.Width, cur.Height, tw, th, focusW, focusH, postPhase ? ", post set in" : "",
+                                  remakesLogged == 8 ? "; from here on counted only (\"acc rt fog twins:\")" : "");
+                }
+                if (keep) {  // the one at this size kept for when the size comes back
+                    f.alt = std::move(f.twin);
+                    f.altSrv = std::move(f.twinSrv);
+                    f.altUav = std::move(f.twinUav);
+                    f.altFilled = f.twinFilled;
+                } else {
+                    f.alt.Reset();
+                    f.altSrv.Reset();
+                    f.altUav.Reset();
+                    f.altFilled = ~0ull;
+                }
+                f.twin.Reset();
+                f.twinSrv.Reset();
+                f.twinUav.Reset();
+                f.twinFilled = ~0ull;
+            }
+            f.resampled = ~0ull;  // (filled again below, kept or new)
         }
     }
     if (!f.twin) {
@@ -1456,11 +1966,13 @@ cbuffer Box : register(b0) { float4 UvScaleBias; float4 SizeAndInvSize; };  // e
             return nullptr;
         }
         ++totals.fogTwins;
+        ++rtw.fogMade;
     }
     const uint64_t now = frame.load(std::memory_order_relaxed);
     if (f.resampled == now)
         return f.twinSrv.Get();
     f.resampled = now;
+    f.twinFilled = now;
     // Focus UV (0-1 over the focus view) to the eye's: the clip remap backwards; then onto the eye's volume, whose
     // froxels cover (froxels x 8) pixels, a little more than the view.
     // (R2's cut: the cut Views' fog factors are 1 / the cut's size, so the eye's volume spans the cut eye: 1 each way)
@@ -1530,6 +2042,10 @@ void on_clear_depth(ID3D11DeviceContext*, ID3D11DepthStencilView* dsv, UINT flag
     std::lock_guard guard(mutex);
     ObserverClock clock(windowObserverMs);
     new_frame_if_needed();
+    sticky_flush(kStickyClear);
+    state_put_back(kSoClear);
+    if (room_census_now())
+        room_census_cleared(dsv);
     struct BeginAtEnd {
         ID3D11DepthStencilView* v;
         ~BeginAtEnd() {
@@ -1554,6 +2070,10 @@ void on_clear_target(ID3D11DeviceContext*, ID3D11RenderTargetView* rtv, const FL
     std::lock_guard guard(mutex);
     ObserverClock clock(windowObserverMs);
     new_frame_if_needed();
+    sticky_flush(kStickyClear);
+    state_put_back(kSoClear);
+    if (room_census_now())
+        room_census_cleared(rtv);
     struct BeginAtEnd {
         ID3D11RenderTargetView* v;
         ~BeginAtEnd() {
@@ -1591,13 +2111,18 @@ struct Readback {
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 };
 
+// Why the last read_back / read_depth_box failed (acccpu3: the depth gate's "read-back failed" said only "multisampled
+// depth?"; 122 of 127 gates failed in the 2026-12-03 run)
+const char* readBackWhy = "";
 // `box` of `tex` (all of it: null) through a staging texture of the box's size.
 bool read_back(ID3D11Texture2D* tex, const D3D11_BOX* box, Readback& out) {
     flush_batch(4);
     D3D11_TEXTURE2D_DESC d{};
     tex->GetDesc(&d);
-    if (d.SampleDesc.Count != 1)
+    if (d.SampleDesc.Count != 1) {
+        readBackWhy = "multisampled";
         return false;
+    }
     D3D11_TEXTURE2D_DESC sd = d;
     sd.Width = box ? box->right - box->left : d.Width;
     sd.Height = box ? box->bottom - box->top : d.Height;
@@ -1608,12 +2133,19 @@ bool read_back(ID3D11Texture2D* tex, const D3D11_BOX* box, Readback& out) {
     sd.MipLevels = 1;
     sd.ArraySize = 1;
     ComPtr<ID3D11Texture2D> staging;
-    if (FAILED(device->CreateTexture2D(&sd, nullptr, &staging)))
+    if (FAILED(device->CreateTexture2D(&sd, nullptr, &staging))) {
+        readBackWhy = "the staging texture couldn't be made";
         return false;
-    simqvfr::copy_region(context1, staging.Get(), 0, 0, 0, 0, tex, 0, box, "api_focus.cpp:1520");
+    }
+    if (!simqvfr::copy_region(context1, staging.Get(), 0, 0, 0, 0, tex, 0, box, "api_focus.cpp:1520")) {
+        readBackWhy = "the copy was refused (out of bounds)";
+        return false;
+    }
     D3D11_MAPPED_SUBRESOURCE m{};
-    if (FAILED(context1->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m)))
+    if (FAILED(context1->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) {
+        readBackWhy = "Map failed";
         return false;
+    }
     out.rowPitch = m.RowPitch;
     out.width = sd.Width;
     out.height = sd.Height;
@@ -1651,8 +2183,12 @@ bool read_depth_box(ID3D11Texture2D* tex, const D3D11_BOX& box, Readback& out) {
     D3D11_TEXTURE2D_DESC d{};
     tex->GetDesc(&d);
     const DXGI_FORMAT srvFormat = depth_srv_format(d.Format);
-    if (!(d.BindFlags & D3D11_BIND_SHADER_RESOURCE) || srvFormat == DXGI_FORMAT_UNKNOWN || d.SampleDesc.Count != 1)
+    if (!(d.BindFlags & D3D11_BIND_SHADER_RESOURCE) || srvFormat == DXGI_FORMAT_UNKNOWN || d.SampleDesc.Count != 1) {
+        readBackWhy = !(d.BindFlags & D3D11_BIND_SHADER_RESOURCE) ? "the depth has no shader view (box copy)"
+                      : d.SampleDesc.Count != 1                   ? "multisampled (box copy)"
+                                                                  : "a depth format without a view format (box copy)";
         return false;
+    }
     if (!depthCopy) {
         static const char kCs[] = R"(
 Texture2D<float> Source : register(t0);
@@ -1682,8 +2218,10 @@ cbuffer Origin : register(b0) { uint4 OriginAndSize; };
     ComPtr<ID3D11Texture2D> target;
     ComPtr<ID3D11UnorderedAccessView> uav;
     if (FAILED(device->CreateShaderResourceView(tex, &sd, &srv)) || FAILED(device->CreateTexture2D(&td, nullptr, &target)) ||
-        FAILED(device->CreateUnorderedAccessView(target.Get(), nullptr, &uav)))
+        FAILED(device->CreateUnorderedAccessView(target.Get(), nullptr, &uav))) {
+        readBackWhy = "the box copy's views couldn't be made";
         return false;
+    }
     const UINT origin[4] = {box.left, box.top, w, h};
     context1->UpdateSubresource(depthCopyOrigin.Get(), 0, nullptr, origin, 0, 0);
     // The depth is the game's bound depth target here (the base pass's start): Direct3D won't read a texture bound for
@@ -2064,7 +2602,8 @@ void dump_texture(ID3D11Texture2D* tex, const std::string& name) {
 
 // Three panels: the focus view | the eye at the same points | where they disagree.
 template <typename Pixel>
-void save_panels(const std::wstring& name, const char* what, double agree, Pixel pixel, bool asked = false) {
+void save_panels(const std::wstring& name, const char* what, double agree, Pixel pixel, bool asked = false,
+                 const char* legend = nullptr) {
     if (!config.gateImages && !asked)  // no image captures unless asked for (acc_api_gate_images, or the dump key)
         return;
     const int w = focusW, h = focusH;
@@ -2083,9 +2622,9 @@ void save_panels(const std::wstring& name, const char* what, double agree, Pixel
         }
     const std::wstring path = captures_path(name);
     if (simqvfr::write_png_bgra(path, img, static_cast<unsigned>(3 * w), static_cast<unsigned>(h)))
-        simqvfr::logf("acc api focus: %s (%.2f%%): images in %ls (focus | the eye at the same points | red only in the "
-                      "focus, blue only in the eye, yellow apart)",
-                      what, agree * 100, path.c_str());
+        simqvfr::logf("acc api focus: %s (%.2f%%): images in %ls (%s)", what, agree * 100, path.c_str(),
+                      legend ? legend
+                             : "focus | the eye at the same points | red only in the focus, blue only in the eye, yellow apart");
 }
 
 struct FrameState {
@@ -2096,7 +2635,7 @@ struct FrameState {
     int abSkip = 0;      // 0: everything; 1 the scene draws, 2 the per-eye passes, 3 DLAA + tone + paste left out; 4 all
     int abGroup = 0;     // the A/B group this frame counts in; -1: none (a window's first frames, gates)
     int64_t abWindow = -1;  // its A/B window (-1: before the A/B)
-    bool gateDue = false, depthDone = false, depthCounted = false, gbufferDone = false, velocityDone = false,
+    bool gateDue = false, depthDone = false, depthCounted = false, depthSky = false, gbufferDone = false, velocityDone = false,
          lightDone = false, dlaaDone = false, dlaaGated[2] = {false, false}, toneDone[2] = {false, false};
 } fs;
 bool frame_ab_off() { return fs.abOff; }
@@ -2145,6 +2684,68 @@ std::vector<StageTarget> stageTargets;
 
 uint64_t extraGates[2] = {~0ull, ~0ull};  // development builds: gates after a new size (new_frame's remake); with
                                           // acc_settings_trace any build: a capture's two (api_focus_trace.inl)
+// acccpu3c: a gate's diagnostics (read-backs, the trail, crops) skipped when the video memory is past
+// acc_rt_gate_vram_cap% of the budget or the last gate frame took over acc_rt_gate_max_ms ("acc api focus: gate skipped:")
+// The GPU's local video memory now (DXGI): false when it can't be read
+bool video_memory(uint64_t& used, uint64_t& budget) {
+    static ComPtr<IDXGIAdapter3> adapter3;
+    static bool tried = false;
+    if (!tried && device) {
+        tried = true;
+        ComPtr<IDXGIDevice> dd;
+        ComPtr<IDXGIAdapter> ad;
+        if (SUCCEEDED(device.As(&dd)) && SUCCEEDED(dd->GetAdapter(&ad)))
+            ad.As(&adapter3);
+    }
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    if (!adapter3 || FAILED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) || !info.Budget)
+        return false;
+    used = info.CurrentUsage;
+    budget = info.Budget;
+    return true;
+}
+bool gate_guard_ok(uint64_t f) {
+    double pct = -1;
+    uint64_t used = 0, budget = 0;
+    if (video_memory(used, budget))
+        pct = 100.0 * static_cast<double>(used) / static_cast<double>(budget);
+    const bool vram = rtGateVramCap > 0 && pct > rtGateVramCap;
+    const bool slow = rtGateMaxMs > 0 && lastGateMs > rtGateMaxMs;
+    if (!vram && !slow)
+        return true;
+    if (gateSkips++ < 60)
+        simqvfr::logf("acc api focus: gate skipped: frame %llu (video memory %.0f%% of the budget, cap %d%%; the last gate frame "
+                      "%.0f ms, cap %d ms)",
+                      static_cast<unsigned long long>(f), pct, rtGateVramCap, lastGateMs, rtGateMaxMs);
+    lastGateMs = 0;  // (the next gate tries again)
+    return false;
+}
+// acccpu4: the video memory QVFR's room needs at these targets, against the GPU's budget. acccpu3b/3c measured about
+// 210 bytes for each pixel of ACC's eye-pair targets with QVFR on (its ~60 scene targets at that size, our twins and
+// copies): 8304x3336 took 12.3 GB where QVFR off at 2776x1112 took 7.2 GB, and above ~90% of the budget the game
+// froze for 0.4-0.8 s every few seconds. Told once a launch ("acc api focus: video memory:"); nothing is changed.
+void vram_estimate_line(double w, double h) {
+    static double lastW = 0, lastH = 0;
+    if (w == lastW && h == lastH)
+        return;
+    lastW = w;
+    lastH = h;
+    const double needMb = w * h * 210.0 / (1024.0 * 1024.0);
+    uint64_t used = 0, budget = 0;
+    if (!video_memory(used, budget)) {
+        simqvfr::logf("acc api focus: video memory: the eye pair's targets %gx%g need about %.0f MB with QVFR (the budget "
+                      "unknown)", w, h, needMb);
+        return;
+    }
+    const double budgetMb = static_cast<double>(budget) / (1024.0 * 1024.0), usedMb = static_cast<double>(used) / (1024.0 * 1024.0);
+    const bool tight = needMb > 0.6 * budgetMb || usedMb > 0.8 * budgetMb;
+    simqvfr::logf("acc api focus: video memory: the eye pair's targets %gx%g (%.1f M pixels) need about %.0f MB with QVFR (about "
+                  "210 B a pixel); %.0f MB in use of a %.0f MB budget now: %s",
+                  w, h, w * h / 1e6, needMb, usedMb, budgetMb,
+                  tight ? "TIGHT: past about 90% of the budget ACC stalls; a lower periphery (the targets scale with its "
+                          "square) or a lower focus density uses less"
+                        : "fits");
+}
 bool is_gate_frame(uint64_t f) {
     if ((simqvfr::kDevBuild || focus_trace::on) && (f == extraGates[0] || f == extraGates[1]))
         return true;
@@ -2237,10 +2838,31 @@ void dump_pose_check() {
 }
 
 // At the base pass's start: the twin's depth against the eye's. False: skipped (menus, loading) or failed.
+unsigned depthReadFails = 0;
 bool depth_gate() {
     Readback focusR;
-    if (!eyeDepth || !twinDepth || !read_back(twinDepth.Get(), nullptr, focusR)) {
-        simqvfr::log_line("acc api focus: depth gate: read-back failed (multisampled depth?)");
+    // (acccpu3: why it failed, and the twin's depth by box through a shader view when the copy can't be made)
+    const char* why = !eyeDepth ? "no eye depth this frame" : !twinDepth ? "the eye depth has no twin" : nullptr;
+    bool read = !why && read_back(twinDepth.Get(), nullptr, focusR);
+    if (!why && !read) {
+        why = readBackWhy;
+        D3D11_TEXTURE2D_DESC td{};
+        twinDepth->GetDesc(&td);
+        const D3D11_BOX whole = {0, 0, 0, td.Width, td.Height, 1};
+        read = read_depth_box(twinDepth.Get(), whole, focusR);
+        if (depthReadFails < 6 || depthReadFails % 20 == 0) {
+            D3D11_TEXTURE2D_DESC ed{};
+            eyeDepth->GetDesc(&ed);
+            simqvfr::logf("acc api focus: depth gate frame %llu: the twin depth's copy failed (%s; twin %ux%u format %d, %u "
+                          "samples, bind 0x%x; the eye depth %ux%u format %d); through a shader view by box: %s%s",
+                          static_cast<unsigned long long>(fs.frame), why, td.Width, td.Height, static_cast<int>(td.Format),
+                          td.SampleDesc.Count, td.BindFlags, ed.Width, ed.Height, static_cast<int>(ed.Format),
+                          read ? "read" : "failed too, ", read ? "" : readBackWhy);
+        }
+        ++depthReadFails;
+    }
+    if (!read) {
+        simqvfr::logf("acc api focus: depth gate: read-back failed (%s)", why ? why : readBackWhy);
         return false;
     }
     {
@@ -2255,6 +2877,7 @@ bool depth_gate() {
                     sky += df > 0 ? 0 : 1;
                 }
         if (!n || sky * 10 >= n * 9) {
+            fs.depthSky = true;
             if (skyGates++ % 20 == 0)
                 simqvfr::logf("acc api focus: depth gate skipped at frame %llu: the focus boxes are %.0f%% empty (menus or "
                               "loading); %u skipped so far",
@@ -2276,6 +2899,8 @@ bool depth_gate() {
         int best = -1, bestDx = 0, bestDy = 0;
         double agree0 = 0;
         uint64_t skyBoth = 0, focusOnly = 0, eyeOnly = 0, apart = 0, n0 = 0;
+        uint64_t bandN[rt::kBandCount] = {}, bandAgree[rt::kBandCount] = {};  // (at 0,0, by the eye's depth)
+        const double nearCm = eyes[e].proj[14];
         for (int dy = -2; dy <= 2; ++dy)
             for (int dx = -2; dx <= 2; ++dx) {
                 uint64_t n = 0, agree = 0;
@@ -2288,14 +2913,22 @@ bool depth_gate() {
                             continue;
                         ++n;
                         const bool fs0 = !(df > 0), es0 = !(de > 0);
+                        bool ok = false;
                         if (fs0 && es0) {
                             ++agree;
+                            ok = true;
                             if (dx == 0 && dy == 0)
                                 ++skyBoth;
                         } else if (!fs0 && !es0 && std::fabs(df - de) <= 0.02 * std::max(df, de)) {
                             ++agree;
+                            ok = true;
                         } else if (dx == 0 && dy == 0) {
                             ++(fs0 ? eyeOnly : es0 ? focusOnly : apart);
+                        }
+                        if (dx == 0 && dy == 0) {
+                            const int band = rt::depth_band(de, nearCm);
+                            ++bandN[band];
+                            bandAgree[band] += ok ? 1 : 0;
                         }
                     }
                 const int pct = n ? static_cast<int>(agree * 10000 / n) : 0;
@@ -2376,6 +3009,22 @@ bool depth_gate() {
                       gatesTaken, static_cast<unsigned long long>(fs.frame), e, agree0 * 100,
                       static_cast<unsigned long long>(n0), best / 100.0, bestDx, bestDy, n0 ? 100.0 * skyBoth / n0 : 0.0,
                       n0 ? 100.0 * focusOnly / n0 : 0.0, n0 ? 100.0 * eyeOnly / n0 : 0.0, n0 ? 100.0 * apart / n0 : 0.0);
+        rt_gate_note(0, agree0);
+        {  // acccpu3: by depth band (the eye's depth at the point): where the depths that differ are
+            RtGateTally& t = rtGates[rt5_slot()];
+            std::string bands;
+            for (int bd = 0; bd < rt::kBandCount; ++bd) {
+                t.depthBandN[bd] += bandN[bd];
+                t.depthBandAgree[bd] += bandAgree[bd];
+                char part[80];
+                std::snprintf(part, sizeof(part), "%s%s %.2f%% of %llu", bd ? ", " : "", rt::depth_band_name(bd),
+                              bandN[bd] ? 100.0 * static_cast<double>(bandAgree[bd]) / static_cast<double>(bandN[bd]) : 0.0,
+                              static_cast<unsigned long long>(bandN[bd]));
+                bands += part;
+            }
+            simqvfr::logf("acc api focus: depth gate %u eye %d by depth band (near < 1.5 m, mid < 30 m, far, sky; agree at 0,0): "
+                          "%s", gatesTaken, e, bands.c_str());
+        }
         if (agree0 < 0.99 && depthImages[e] < 3) {
             ++depthImages[e];
             char what[64];
@@ -2409,9 +3058,26 @@ bool depth_gate() {
     return true;
 }
 
+// acccpu3b: a booked target's twin looked up again at the gate. With MVR the base pass is booked at its MVR draw, before
+// the twins exist (the scene colour's is made by the first per-eye lighting redraw into it): the 2026-12-03 run's light
+// gates all said "the scene colour has no twin". Returns how many it found now.
+int twins_refresh() {
+    int found = 0;
+    for (int i = 0; i < 8; ++i)
+        if (eyeTargets[i] && !twinTargets[i]) {
+            const auto it = twinTextures.find(eyeTargets[i].Get());
+            if (it != twinTextures.end() && it->second.texture) {
+                twinTargets[i] = it->second.texture;
+                ++found;
+            }
+        }
+    return found;
+}
+
 // At the base pass's end: each GBuffer target's twin against the eye's at the same points.
 void gbuffer_gate() {
     ++totals.gbufferGates;
+    twins_refresh();
     int compared = 0;
     for (int t = 0; t < 8; ++t) {
         if (!eyeTargets[t] || !twinTargets[t])
@@ -2485,6 +3151,8 @@ void gbuffer_gate() {
                       "(eye 0 / eye 1, within 3%%)",
                       gatesTaken, static_cast<unsigned long long>(fs.frame), t, static_cast<int>(d.Format),
                       agreeEye[0] * 100, agreeEye[1] * 100);
+        rt_gate_note(1, agreeEye[0]);
+        rt_gate_note(1, agreeEye[1]);
     }
     totals.gbufferTargets = compared;
 }
@@ -2594,6 +3262,7 @@ void velocity_gate() {
                       rx.size(), ef.now.a, my, ry.size(), ef.now.c, static_cast<int>(eyeR.format),
                       depthN ? 100.0 * static_cast<double>(depthClose) / depthN : 0.0,
                       static_cast<unsigned long long>(depthN));
+        rt_gate_note(2, agree);
         if (agree < 0.95 && velocityImages[e] < 2) {
             ++velocityImages[e];
             char what[80];
@@ -2819,7 +3488,7 @@ unsigned censusDumps = 0;
 
 void dump_cb(const char* stage, int slot, ID3D11Buffer* b, std::string& out) {
     const auto s = shadows.find(b);
-    if (s == shadows.end() || looks_like_view(s->second.floats) || s->second.floats.size() * 4 != buffer_bytes(b))
+    if (s == shadows.end() || shadow_view(s->second) || s->second.floats.size() * 4 != buffer_bytes(b))
         return;
     char t[64];
     auto& seen = censusDumped[b];
@@ -2851,7 +3520,7 @@ void describe_cb(const char* stage, int slot, ID3D11Buffer* b, std::string& out,
     const unsigned bytes = buffer_bytes(b);
     char t[160];
     const auto s = shadows.find(b);
-    if (s != shadows.end() && looks_like_view(s->second.floats)) {
+    if (s != shadows.end() && shadow_view(s->second)) {
         const float* rect = vec(s->second.floats, fv::kViewRectMin);
         const float* size = vec(s->second.floats, fv::kViewSizeAndInvSize);
         std::snprintf(t, sizeof(t), " %s%d:View(%g,%g %gx%g)", stage, slot, rect[0], rect[1], size[0], size[1]);
@@ -3021,7 +3690,7 @@ void census_record(ID3D11DeviceContext* c, const char* kind, UINT a, UINT b, UIN
         for (int i = 0; i < kSlots; ++i)
             if (in[i]) {
                 const auto s = shadows.find(in[i]);
-                if (s != shadows.end() && looks_like_view(s->second.floats)) {
+                if (s != shadows.end() && shadow_view(s->second)) {
                     const float* rect = vec(s->second.floats, fv::kViewRectMin);
                     const float* size = vec(s->second.floats, fv::kViewSizeAndInvSize);
                     for (int e = 0; e < 2; ++e)
@@ -3180,10 +3849,15 @@ void census_write() {
 
 void on_dispatch(ID3D11DeviceContext* c, UINT x, UINT y, UINT z) {
     simqvfr::gpu_marks::mark(c, "before game dispatch", ++marksDispatches);
+    if (state_left()) {  // (acc_rt_state_once: NGX's dispatches inside ACC's DLSS too)
+        std::lock_guard guard(mutex);
+        state_put_back(kSoDispatch);
+    }
     if (periphery_dlaa_in_eval())
         return;  // NGX's own calls inside ACC's DLSS
     std::lock_guard guard(mutex);
     ObserverClock clock(windowObserverMs);
+    drawClassNow = rt::kClassDispatch;
     new_frame_if_needed();
     if (focus_trace::on)
         focus_trace::pass_begin(c, true, x, y, z, -1);
@@ -3275,7 +3949,111 @@ struct ValueMap {
     bool cutUv = false;     // built with acc_cut_uv_rewrite's entries (the cut: fixCutUv)
     float cutOut[2] = {};   // ... for this output size (cutOutput)
     uint64_t stamp = 0;  // which build: rewrites cached for one build hold for it alone
+    // [experiment] acc_rt_scan_prefilter (2026-12-02, accfg9): which of the sets above may hold a value near a float, by
+    // the float's magnitude (its bits >> 15: the exponent and the mantissa's top 8 bits, a bucket 1/256 to 1/128 of the
+    // value wide), so focus_cb's full scan tests a float against a set only when the set has a value in its bucket or
+    // the next. Each value is marked over (1 +- 1e-5) of itself, five times the widest tolerance a test uses (2e-6): a
+    // float any test would match is always in a marked bucket, so the scan rewrites exactly the same floats (the test
+    // acc_scan_prefilter_test compares the two scans bit for bit). Built when a scan first needs it.
+    struct Filter {
+        static constexpr uint8_t kEntries = 1, kPairs = 2, kEyePairs = 4, kCutPairs = 8, kBuffers = 16;
+        std::vector<uint8_t> flags;  // by bucket
+        uint8_t off = 0;             // sets holding a value no bucket stands for (not finite): always tested
+        bool built = false;
+        static uint32_t bucket(uint32_t bits) { return (bits & 0x7fffffffu) >> 15; }
+        static uint32_t bucket(float v) {
+            uint32_t u;
+            std::memcpy(&u, &v, 4);
+            return bucket(u);
+        }
+        // The sets a float with these bits (or this value) may match
+        uint8_t may(uint32_t bits) const { return static_cast<uint8_t>(flags[bucket(bits)] | off); }
+        uint8_t may(float v) const { return static_cast<uint8_t>(flags[bucket(v)] | off); }
+    } filter;
 } valueMap;
+uint64_t scanFilterBuilds = 0;
+// acc_rt_trims: two value maps swapped member by member, no ValueMap made or destroyed (every member: a new one must be
+// added here; the size check below fails the build when one is)
+void swap_value_maps(ValueMap& a, ValueMap& b) noexcept {
+    using std::swap;
+    swap(a.entries, b.entries);
+    swap(a.pixels, b.pixels);
+    swap(a.buffers, b.buffers);
+    swap(a.ambiguous, b.ambiguous);
+    swap(a.bufferPairs, b.bufferPairs);
+    swap(a.eyePairs, b.eyePairs);
+    swap(a.eyePairMaps, b.eyePairMaps);
+    swap(a.pairs, b.pairs);
+    swap(a.focusW, b.focusW);
+    swap(a.focusH, b.focusH);
+    swap(a.eyeBuffer, b.eyeBuffer);
+    swap(a.hzb, b.hzb);
+    swap(a.projX, b.projX);
+    swap(a.remapA, b.remapA);
+    swap(a.eyeGeom, b.eyeGeom);
+    swap(a.post, b.post);
+    swap(a.fog, b.fog);
+    swap(a.cutUv, b.cutUv);
+    swap(a.cutOut, b.cutOut);
+    swap(a.stamp, b.stamp);
+    swap(a.filter.flags, b.filter.flags);
+    swap(a.filter.off, b.filter.off);
+    swap(a.filter.built, b.filter.built);
+}
+static_assert(sizeof(ValueMap) == 8 * sizeof(std::vector<double>) + 2 * sizeof(int) + 2 * sizeof(float) + 2 * sizeof(UINT) +
+                                      sizeof(float) + 4 /*pad*/ + sizeof(double) + 3 * sizeof(float) + 4 /*bool, pad*/ +
+                                      2 * sizeof(UINT) + 4 /*bool, pad*/ + 2 * sizeof(float) + 4 /*pad*/ + sizeof(uint64_t) +
+                                      sizeof(std::vector<uint8_t>) + 8 /*off, built, pad*/,
+              "ValueMap changed: add its new member to swap_value_maps");
+
+// valueMap's prefilter from its sets (ValueMap::Filter).
+void build_scan_filter(ValueMap& m) {
+    using F = ValueMap::Filter;
+    F& f = m.filter;
+    f.flags.assign(65536, 0);
+    f.off = 0;
+    for (uint32_t k = F::bucket(std::numeric_limits<float>::infinity()); k < 65536; ++k)
+        f.flags[k] = 0xff;  // infinity and NaN: always tested
+    const float inf = std::numeric_limits<float>::infinity();
+    const auto mark = [&](uint8_t bit, double t) {
+        if (!std::isfinite(t)) {
+            f.off |= bit;
+            return;
+        }
+        if (t < 0)  // (no test matches a negative value in the sets: each compares a magnitude within a share of it)
+            return;
+        if (t == 0) {
+            f.flags[0] |= bit;
+            return;
+        }
+        const double lo = t * (1 - 1e-5), hi = t * (1 + 1e-5);
+        const double fmax = static_cast<double>(std::numeric_limits<float>::max());
+        float flo = lo >= fmax ? std::numeric_limits<float>::max() : static_cast<float>(lo);
+        if (static_cast<double>(flo) > lo)
+            flo = std::nextafter(flo, 0.0f);
+        float fhi = inf;
+        if (hi < fmax) {
+            fhi = static_cast<float>(hi);
+            if (static_cast<double>(fhi) < hi)
+                fhi = std::nextafter(fhi, inf);
+        }
+        for (uint32_t k = F::bucket(flo), end = F::bucket(fhi); k <= end; ++k)
+            f.flags[k] |= bit;
+    };
+    for (const auto& e : m.entries)
+        mark(F::kEntries, e.first);
+    for (const auto& p : m.pairs)
+        mark(F::kPairs, p.eye[0]);
+    for (const auto& e : m.eyePairMaps)
+        mark(F::kEyePairs, e[0]);
+    for (const auto* v : {&m.bufferPairs, &m.eyePairs})
+        for (const auto& e : *v)
+            mark(F::kCutPairs, e[0]);
+    for (const double b : m.buffers)
+        mark(F::kBuffers, b);
+    f.built = true;
+    ++scanFilterBuilds;
+}
 uint64_t valueMapBuilds = 0;
 
 void build_value_map() {
@@ -3672,32 +4450,23 @@ void set_like(float like, double v, float& out) {
 // edges with the same offsets. The four values together are the guard: a lone value near an edge is left to the map.
 // Left uncut the right eye's clamp ran from about 0.5 to the cut's 0.33 (min above max): the right eye read one column,
 // dark (accset4/5 launch 2). out[i..i+3] set; false: not such a rectangle.
-constexpr double kEdgeSlack = 4.0;
 bool cut_edge_rect(const float* src, size_t i, size_t n, int eye, float* out) {
     if (i + 3 >= n || (eye != 0 && eye != 1) || eyeBuffer[0] <= 0 || eyeBuffer[1] <= 0 || !eyes[eye].valid || focusW <= 0)
         return false;
-    for (size_t j = 0; j < 4; ++j)
-        if (!std::isfinite(src[i + j]))
-            return false;
-    const double w = eyes[eye].eyeSize[0], h = eyes[eye].eyeSize[1], x0 = eyes[eye].eyeRectMin[0];
-    for (const bool norm : {true, false})
-        for (int k = 0; k <= 3; ++k) {
-            const double bwk = eyeBuffer[0] / (1 << k), bhk = eyeBuffer[1] / (1 << k);
-            const double sx = norm ? bwk : 1.0, sy = norm ? bhk : 1.0;
-            const double x0k = halved(x0, k), wk = halved(w, k), hk = halved(h, k);
-            const double p0 = src[i] * sx, p1 = src[i + 1] * sy, p2 = src[i + 2] * sx, p3 = src[i + 3] * sy;
-            const double d0 = p0 - x0k, d1 = p1, d2 = p2 - (x0k + wk), d3 = p3 - hk;
-            if (std::fabs(d0) > kEdgeSlack || std::fabs(d1) > kEdgeSlack || std::fabs(d2) > kEdgeSlack ||
-                std::fabs(d3) > kEdgeSlack || !(p2 > p0) || !(p3 > p1) || wk < 4 * kEdgeSlack || hk < 4 * kEdgeSlack)
-                continue;
-            const double cx0 = eye == 1 ? halved(focusW + gap_now(), k) : 0.0, cw = halved(focusW, k), ch = halved(focusH, k);
-            out[i] = static_cast<float>((cx0 + d0) / sx);
-            out[i + 1] = src[i + 1];
-            out[i + 2] = static_cast<float>((cx0 + cw + d2) / sx);
-            out[i + 3] = static_cast<float>((ch + d3) / sy);
-            return true;
-        }
-    return false;
+    // (games/acc/edge_rect.h; acc_rt_room_inputs_once: what no scale can take refused before the eight tries)
+    acc::edge::Frame f;
+    f.bufferW = eyeBuffer[0];
+    f.bufferH = eyeBuffer[1];
+    f.eyeX = eyes[eye].eyeRectMin[0];
+    f.eyeW = eyes[eye].eyeSize[0];
+    f.eyeH = eyes[eye].eyeSize[1];
+    f.cutX = eye == 1 ? focusW + gap_now() : 0.0;
+    f.cutW = focusW;
+    f.cutH = focusH;
+    acc::edge::Quick how;
+    const bool taken = acc::edge::rect(src, i, n, f, rtRoomInputsOnce, out, &how);
+    ++(how == acc::edge::Quick::Refused ? edgeRejected : edgeTried);
+    return taken;
 }
 bool is_ambiguous(double v) {
     const double a = std::fabs(v);
@@ -3749,7 +4518,7 @@ struct PairParams {
     bool patched = false;
     std::vector<float> data;  // as converted (dump_dispatch)
 };
-std::unordered_map<ID3D11Buffer*, PairParams> pairParams[2];  // [0] the focus pair's, [1] the cut's
+PtrMap<ID3D11Buffer*, PairParams> pairParams[2];  // [0] the focus pair's, [1] the cut's
 unsigned long long pairParamsSwaps[2] = {0, 0};
 unsigned pairParamsLogged = 0;
 bool pairParamsOn = true;  // Ctrl+Alt+B (development builds): off for the A/B
@@ -3759,15 +4528,41 @@ std::vector<float> pairParamsScratch;
 // "0 of 4 mapped", the focus glass "frosted" where the eyes' is glossy).
 float pairPrev[4] = {};
 bool pairPrevSet = false;
-ID3D11Buffer* pair_params_cb(ID3D11Buffer* b) {
+// The previous frame's rule's key (the box's place moves with the room)
+uint64_t pair_prev_key() {
+    return pairPrevSet && !cutPhase ? static_cast<uint64_t>(std::lround(pairPrev[2] * 1e7)) * 131 +
+                                          static_cast<uint64_t>(std::lround(pairPrev[0] * 1e7))
+                                    : 0;
+}
+// pair_params_cb's switches and the HZB's size, packed (acc_rt_buffer_info: part of a slot's "nothing to do")
+uint32_t pair_params_inputs() {
+    return (pairParamsOn ? 1u : 0u) | (valueMap.entries.empty() ? 2u : 0u) |
+           ((static_cast<uint32_t>(hzbSize[0]) & 0x7fffu) << 2) | ((static_cast<uint32_t>(hzbSize[1]) & 0x7fffu) << 17);
+}
+// `sh`: the buffer's shadow found by the caller (acc_rt_buffer_info), else looked up here. `computed`: the answer came
+// from the parameters' own scan of contents that matched the buffer's size (a "nothing to do" that may be kept).
+ID3D11Buffer* pair_params_cb_of_shadow(ID3D11Buffer* b, Shadow* sh, bool lookedUp, bool* computed);
+ID3D11Buffer* pair_params_cb(ID3D11Buffer* b) { return pair_params_cb_of_shadow(b, nullptr, false, nullptr); }
+ID3D11Buffer* pair_params_cb_of_shadow(ID3D11Buffer* b, Shadow* sh, bool lookedUp, bool* computed) {
+    if (computed)
+        *computed = false;
     if (!pairParamsOn || !b || !hzbSize[0] || !hzbSize[1] || valueMap.entries.empty())
         return b;
-    const auto s = shadows.find(b);
-    if (s == shadows.end() || s->second.floats.size() * 4 != buffer_bytes(b) || looks_like_view(s->second.floats))
+    if (!lookedUp) {
+        const auto found = shadows.find(b);
+        sh = found == shadows.end() ? nullptr : &found->second;
+    }
+    if (!sh || sh->floats.size() * 4 != buffer_bytes(b) || shadow_view(*sh))
         return b;
+    struct {
+        Shadow& second;
+    } sv{*sh};
+    const auto* s = &sv;
+    if (computed)
+        *computed = true;
     PairParams& t = pairParams[cutPhase ? 1 : 0][b];
     // (the prev rule's own key: the box's place moves with the room)
-    const uint64_t prevKey = pairPrevSet && !cutPhase ? static_cast<uint64_t>(std::lround(pairPrev[2] * 1e7)) * 131 + static_cast<uint64_t>(std::lround(pairPrev[0] * 1e7)) : 0;
+    const uint64_t prevKey = pair_prev_key();
     if (t.generation != s->second.generation || t.stamp != valueMap.stamp || t.prevKey != prevKey) {
         t.generation = s->second.generation;
         t.stamp = valueMap.stamp;
@@ -3837,6 +4632,7 @@ ID3D11Buffer* pair_params_cb(ID3D11Buffer* b) {
             if (t.buffer && t.patched) {
                 context1->UpdateSubresource(t.buffer.Get(), 0, nullptr, f.data(), 0, 0);
                 t.data = f;
+                ++pairParamsWrites;
             }
         }
     }
@@ -3912,15 +4708,51 @@ ID3D11ShaderResourceView* pair_history_srv() {
     return pairHistorySrv.Get();
 }
 
+// UE's light grid in a parameter buffer (patch_light_grid, below)
+struct LightGrid {
+    bool found = false;
+    uint32_t shift = 0, eye[3] = {}, focus[2] = {};  // cells across the eye and the focus view; depth slices in eye[2]
+    uint32_t focusShift = 0;  // the focus view's own cells: 2^focusShift focus pixels
+    int blocks = 0;           // ForwardLightData copies patched in the buffer (instanced stereo: the eyes' two)
+};
+// [experiment] acc_rt_layout_ops (2026-12-02, accfg11): a game buffer's last full scan for an eye, kept by its layout
+// (size, eye, value map, cut state, box): a car's buffer changes every frame (its transform), so the ops cache, keyed by
+// the contents, missed ~825 times a frame at ~8.7 us each (accfg10). The next scan of that buffer runs again only the
+// steps whose window holds a changed float (ScanStep), until it is back on a step of the last scan; the rest of the
+// last scan's output stands. The same output as the full scan, bit for bit (acc_layout_ops_test).
+struct LayoutScan {
+    std::vector<float> src, out;    // the contents last scanned, the scan's output (before the grid's and the fog's)
+    std::vector<uint8_t> steps;     // scan_step_byte at each step's first float, 0 at the rest
+    std::vector<uint32_t> screens;  // the screen-to-UV rules' first floats
+    std::vector<uint32_t> dirty;    // (scratch: the floats changed since)
+    int changed = 0;                // the floats the scan changed (as scan_floats returns)
+    uint64_t stamp = ~0ull;
+    int eye = -9, toClipAt = -1, fromSvAt = -1, rectAt = -1;
+    bool cutPhase = false, cutLast = false, valid = false;
+    bool lastHit = false;  // acc_rt_layout_fast: this entry answered the last scan of the buffer for this eye
+};
 struct TwinCb {
     ComPtr<ID3D11Buffer> buffer;
     uint64_t generation = ~0ull, frame = ~0ull;
+    uint64_t stamp = ~0ull;  // the value map it was made with (acc_rt_same_frame_exact)
     int eye = -1;            // the eye it was rewritten for (the screen-to-UV rule is the eye's)
     int toClipAt = -1, fromSvAt = -1;  // the draw's own box matrices in it (BoxDraw), as it was rewritten
     int rectAt = -1;                   // and its DrawRectangle's UV rule
     bool rewritten = false;  // false: nothing of the eye's in it (the game's buffer is bound)
+    // [experiment] acc_rt_cb_memo, by eye (0, 1, other): the copy made for these contents (generation), this value map
+    // (stamp), this ops cache (epoch), this box and the cut's state; bound again without the hash, the ops and the pool
+    struct Memo {
+        ComPtr<ID3D11Buffer> out;  // the copy (held: it may leave the pool); null when nothing was rewritten
+        uint64_t generation = ~0ull, stamp = ~0ull;
+        uint64_t key = 0, opsId = 0;  // the ops cache's entry it was made from (its key and number)
+        int toClipAt = -1, fromSvAt = -1, rectAt = -1;
+        bool cutPhase = false, cutLast = false, rewritten = false, valid = false;
+        LightGrid grid;  // the grid it came with (the hit path's cbGrids / drawGrid)
+    } memo[3];
+    rt::PlainStreak plain[3];  // the skip asked for, counted (rt_cpu.h)
+    LayoutScan layout[3];      // by eye (0, 1, other): [experiment] acc_rt_layout_ops
 };
-std::unordered_map<ID3D11Buffer*, TwinCb> twinCbs;
+PtrMap<ID3D11Buffer*, TwinCb> twinCbs;
 std::vector<float> cbScratch;
 
 // Step 8, CPU (2026-11-16): a parameter buffer's rewrite worked out once per content, eye and value map, then replayed:
@@ -3930,23 +4762,20 @@ std::vector<float> cbScratch;
 // eye's screen, `depth` slices): a pass reading it with the focus view's pixels needs a grid of the focus view's cells
 // (2026-11-23 capture: the eye's 17 x 14 grid read with 25 x 20 cells' worth of focus pixels: blocky, wrong or black
 // reflections).
-struct LightGrid {
-    bool found = false;
-    uint32_t shift = 0, eye[3] = {}, focus[2] = {};  // cells across the eye and the focus view; depth slices in eye[2]
-    uint32_t focusShift = 0;  // the focus view's own cells: 2^focusShift focus pixels
-    int blocks = 0;           // ForwardLightData copies patched in the buffer (instanced stereo: the eyes' two)
-};
+// (struct LightGrid: above TwinCb)
 struct RewriteOps {
     std::vector<std::pair<uint32_t, uint32_t>> sets;  // index, the float's new bits
     std::vector<uint32_t> screens;                    // first index of each screen-to-UV rule (4 floats)
     LightGrid grid;                                   // the buffer holds ForwardLightData's grid (patched in `sets`)
+    uint64_t lastFrame = 0;                           // last used (acc_rt_cache_age)
+    uint64_t id = 0;                                  // its number (rewriteIds): a memo of it holds while it is there
 };
 LightGrid drawGrid;  // the draw being made again binds a light grid's parameters (focus_cb sets it)
 // The grid each game parameter buffer held when last rewritten for an eye: a buffer rewritten earlier in the frame for
 // that eye is bound again as it was (focus_cb's early return), and its grid must come with it (2026-11-24 14:35: the
 // right eye's reflection environment pass found "no grid in its parameters" and kept the eye's grid; its pit-wall posts
 // lit as in no other view).
-std::unordered_map<ID3D11Buffer*, LightGrid> cbGrids[2];
+PtrMap<ID3D11Buffer*, LightGrid> cbGrids[2];
 unsigned gridLogged = 0;
 
 // ForwardLightData's grid in `src` (eye `e`'s, as the game wrote it: NumGridCells at .w of one vector, CulledGridSize
@@ -4333,8 +5162,10 @@ std::unordered_map<uint64_t, RewriteOps> rewriteCache;
 struct PooledCb {
     ComPtr<ID3D11Buffer> buffer;
     std::vector<float> data;
+    uint64_t lastFrame = 0;  // last bound (acc_rt_cache_age)
 };
 std::unordered_map<uint64_t, PooledCb> cbPool;
+size_t cbPoolBytes = 0;  // the pool's contents (each held twice: our copy and the buffer)
 uint64_t windowRewriteHits = 0, windowRewriteMisses = 0, windowPoolHits = 0, windowPoolUploads = 0;
 double windowRewriteMs = 0, windowRecordMs = 0, windowExecuteMs = 0;
 
@@ -4409,7 +5240,7 @@ bool find_box_draw(ID3D11Buffer* const* vs, ID3D11Buffer* const* ps, int n, int 
         for (int k = 0; k < n; ++k) {
             ID3D11Buffer* b = (stage == 0 ? vs : ps)[k];
             const auto s = b ? shadows.find(b) : shadows.end();
-            if (s == shadows.end() || s->second.floats.size() < 16 || looks_like_view(s->second.floats))
+            if (s == shadows.end() || s->second.floats.size() < 16 || shadow_view(s->second))
                 continue;
             const std::vector<float>& f = s->second.floats;
             for (size_t i = 0; i + 16 <= f.size(); i += 4) {
@@ -4486,7 +5317,7 @@ unsigned screenLightLogged = 0;
 // phase", from our DLSS run to the frame's end), with focusW x focusH the shown size while it lasts.
 struct PhaseSet {
     std::unordered_map<ID3D11Resource*, TwinTexture> twinTextures;
-    std::unordered_map<ID3D11Resource*, int> mipTwinEye;
+    PtrMap<ID3D11Resource*, int> mipTwinEye;
     std::unordered_map<ID3D11RenderTargetView*, ViewTwin<ID3D11RenderTargetView>> rtvTwins;
     std::unordered_map<ID3D11DepthStencilView*, ViewTwin<ID3D11DepthStencilView>> dsvTwins;
     std::unordered_map<ID3D11ShaderResourceView*, ViewTwin<ID3D11ShaderResourceView>> srvTwins;
@@ -4494,7 +5325,7 @@ struct PhaseSet {
     std::unordered_map<ID3D11Buffer*, TwinView> twinViews;
     std::unordered_map<ID3D11Buffer*, TwinView*> twinViewOf;
     std::unordered_map<ID3D11Buffer*, EyeLayoutView> eyeLayoutViews;
-    std::unordered_map<ID3D11Buffer*, TwinCb> twinCbs;
+    PtrMap<ID3D11Buffer*, TwinCb> twinCbs;
     ValueMap valueMap;
     int w = 0, h = 0;
 } otherPhase;
@@ -4513,7 +5344,12 @@ void swap_set(PhaseSet& o, bool flush = true) {
     std::swap(twinViewOf, o.twinViewOf);
     std::swap(eyeLayoutViews, o.eyeLayoutViews);
     std::swap(twinCbs, o.twinCbs);
-    std::swap(valueMap, o.valueMap);
+    if (rtTrimsOn) {
+        swap_value_maps(valueMap, o.valueMap);
+        ++rtTrimSwaps;
+    } else {
+        std::swap(valueMap, o.valueMap);
+    }
     std::swap(focusW, o.w);
     std::swap(focusH, o.h);
 }
@@ -4598,7 +5434,7 @@ void drop_twins() {
     uavTwins.clear();
     twinTextures.clear();
     mipTwinEye.clear();
-    fogVolumes.clear();
+    fog_volumes_clear();
     eyeDepth.Reset();
     twinDepth.Reset();
     valueMap = ValueMap{};
@@ -4614,7 +5450,7 @@ bool eyeDrawnViewOn = true;  // Ctrl+Alt+U (development builds): the game's View
 unsigned eyeDrawnLogged = 0;
 ID3D11Buffer* eye_drawn_view(ID3D11Buffer* b, int e) {
     const auto s = shadows.find(b);
-    if (!eyeDrawnViewOn || s == shadows.end() || !looks_like_view(s->second.floats) || (e != 0 && e != 1) || !eyes[e].valid)
+    if (!eyeDrawnViewOn || s == shadows.end() || !shadow_view(s->second) || (e != 0 && e != 1) || !eyes[e].valid)
         return b;
     float dmin[2], dsize[2];
     drawn_eye(e, dmin, dsize);
@@ -4662,7 +5498,7 @@ ID3D11Buffer* eye_drawn_view(ID3D11Buffer* b, int e) {
 bool eyeLayoutJitterDrawn = true;
 ID3D11Buffer* eye_layout_view(ID3D11Buffer* b, int e) {
     const auto s = shadows.find(b);
-    if (s == shadows.end() || !looks_like_view(s->second.floats) || (e != 0 && e != 1) || !eyes[e].valid)
+    if (s == shadows.end() || !shadow_view(s->second) || (e != 0 && e != 1) || !eyes[e].valid)
         return nullptr;
     EyeLayoutView& t = eyeLayoutViews[b];
     const uint64_t now = frame.load(std::memory_order_relaxed);
@@ -4709,33 +5545,591 @@ ID3D11Buffer* eye_layout_view(ID3D11Buffer* b, int e) {
 
 // cbScratch (a rewritten buffer's contents) bound from the pool: a buffer of ours already holding exactly that, or a new
 // one uploaded once. Null back to `game` if none could be made.
+// The pool at its bound (4096): acc_rt_cache_age lets go of what wasn't bound this frame or the last (all of it when
+// that isn't enough); without it, all of it. A buffer bound now stays alive while bound or recorded (d3d11 holds it) and
+// in the TwinCb / SlotCut / memo that hold it, so either way no draw sees other contents.
+// (acc_rt_cache_size: 16384 buffers or 32 MB of contents, else 4096 buffers)
+// [experiment] acc_rt_upload_reuse: the buffers the pool let go of, by byte size (rt::pool_reusable decides each use)
+struct FreeCb {
+    ComPtr<ID3D11Buffer> buffer;
+    uint64_t lastFrame = 0;  // last bound from the pool
+};
+std::unordered_map<unsigned, std::vector<FreeCb>> cbFree;
+size_t cbFreeCount = 0, cbFreeBytes = 0;
+constexpr size_t kFreeBound = 8192;
+constexpr size_t kFreeByteBound = size_t(16) << 20;  // acc_rt_upload_topup: the free list by bytes
+void pool_let_go(PooledCb& p) {
+    const size_t bytes = p.data.size() * 4;
+    if (!rt_upload_reuse() || !p.buffer ||
+        (rt_upload_topup() ? cbFreeBytes + bytes > kFreeByteBound : cbFreeCount >= kFreeBound))
+        return;
+    cbFree[static_cast<unsigned>(bytes)].push_back({std::move(p.buffer), p.lastFrame});
+    ++cbFreeCount;
+    cbFreeBytes += bytes;
+}
+// [experiment] acc_rt_upload_topup: every 8 frames the pool's copies unused for 8 frames go to the free list (a copy
+// bound since stays: its lastFrame is recent), so new contents find a buffer of their size to fill again. The pool's
+// own bound and pool_reusable's rule (not used this frame or the last, held by the free list alone, in no open list) as
+// before: a buffer is filled again only when nothing can read its old contents.
+void pool_topup(uint64_t now) {
+    if (!rt_upload_topup() || now % 8 != 0)
+        return;
+    for (auto it = cbPool.begin(); it != cbPool.end();) {
+        if (it->second.lastFrame + 8 < now) {
+            cbPoolBytes -= std::min(cbPoolBytes, it->second.data.size() * 4);
+            pool_let_go(it->second);
+            it = cbPool.erase(it);
+            ++rtw.topupLetGo;
+        } else {
+            ++it;
+        }
+    }
+    phase5_use(3);
+}
+std::unordered_set<ID3D11Buffer*> poolRefilled;  // buffers pool_reuse filled again ("acc rt exact:" names the path)
+void trim_pool() {
+    const uint64_t now = frame.load(std::memory_order_relaxed);
+    if (rt_age()) {
+        if (rt_upload_reuse()) {  // (as evict_older, the buffers kept for reuse)
+            for (auto it = cbPool.begin(); it != cbPool.end();) {
+                if (it->second.lastFrame + 1 < now) {
+                    pool_let_go(it->second);
+                    it = cbPool.erase(it);
+                    ++rtw.poolEvicted;
+                } else {
+                    ++it;
+                }
+            }
+        } else {
+            rtw.poolEvicted += rt::evict_older(cbPool, now, 1, [](const PooledCb& p) { return p.lastFrame; });
+        }
+        cbPoolBytes = 0;
+        for (const auto& [h, p] : cbPool)
+            cbPoolBytes += p.data.size() * 4;
+        if (cbPool.size() <= pool_bound() * 3 / 4 && cbPoolBytes <= pool_byte_bound() / 4 * 3)
+            return;
+    }
+    if (rt_upload_reuse())
+        for (auto& [h, p] : cbPool)
+            pool_let_go(p);
+    cbPool.clear();
+    cbPoolBytes = 0;
+    ++rtw.poolCleared;
+}
+// A let-go buffer of `bytes` filled with cbScratch for its new contents, or null (none may be filled now)
+struct ReuseCheck {  // acc_rt_check: a refilled buffer read back a few frames later and compared with what it was given
+    ComPtr<ID3D11Buffer> staging;
+    std::vector<float> want;
+    uint64_t frame = 0;
+    bool pending = false;
+};
+ReuseCheck reuseChecks[4];
+ComPtr<ID3D11Buffer> pool_reuse(unsigned bytes) {
+    const auto fl = cbFree.find(bytes);
+    if (fl == cbFree.end())
+        return nullptr;
+    const uint64_t now = frame.load(std::memory_order_relaxed);
+    std::vector<FreeCb>& list = fl->second;
+    for (int tries = 0; tries < 4 && !list.empty(); ++tries) {
+        FreeCb& c = list.back();
+        c.buffer->AddRef();
+        const ULONG refs = c.buffer->Release();
+        const bool inList = batch_reads(c.buffer.Get());
+        if (rt::pool_reusable(c.lastFrame, now, refs, inList)) {
+            ComPtr<ID3D11Buffer> out = std::move(c.buffer);
+            list.pop_back();
+            --cbFreeCount;
+            cbFreeBytes -= std::min<size_t>(cbFreeBytes, bytes);
+            hooks::Bypass through;
+            context1->UpdateSubresource(out.Get(), 0, nullptr, cbScratch.data(), 0, 0);
+            if (rtExactOn) {
+                if (poolRefilled.size() > 65536)
+                    poolRefilled.clear();
+                poolRefilled.insert(out.Get());
+            }
+            if (rt_check_now(3))
+                for (ReuseCheck& k : reuseChecks)
+                    if (!k.pending) {
+                        const D3D11_BUFFER_DESC sd = {bytes, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+                        if (SUCCEEDED(device->CreateBuffer(&sd, nullptr, k.staging.ReleaseAndGetAddressOf()))) {
+                            context1->CopyResource(k.staging.Get(), out.Get());
+                            k.want = cbScratch;
+                            k.frame = now;
+                            k.pending = true;
+                        }
+                        break;
+                    }
+            return out;
+        }
+        ++rtw.reuseRefused;
+        if (refs != 1) {  // still held by a copy of ours (its holder keeps it): not ours to fill
+            list.pop_back();
+            --cbFreeCount;
+            cbFreeBytes -= std::min<size_t>(cbFreeBytes, bytes);
+            continue;
+        }
+        break;  // (in the open list, or too new: later)
+    }
+    return nullptr;
+}
+// acc_rt_check: the refilled buffers' contents read back without waiting (DO_NOT_WAIT), at the frame's end
+void pool_reuse_checks() {
+    const uint64_t now = frame.load(std::memory_order_relaxed);
+    for (ReuseCheck& k : reuseChecks) {
+        if (!k.pending || k.frame + 2 > now)
+            continue;
+        D3D11_MAPPED_SUBRESOURCE m{};
+        const HRESULT hr = context1->Map(k.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+        if (hr == DXGI_ERROR_WAS_STILL_DRAWING && k.frame + 30 > now)
+            continue;
+        bool same = false;
+        if (SUCCEEDED(hr)) {
+            same = std::memcmp(m.pData, k.want.data(), k.want.size() * 4) == 0;
+            context1->Unmap(k.staging.Get(), 0);
+        }
+        char what[120];
+        std::snprintf(what, sizeof(what), "a refilled pool buffer (%zu bytes, frame %llu): %s", k.want.size() * 4,
+                      static_cast<unsigned long long>(k.frame), SUCCEEDED(hr) ? "other contents read back" : "not read back");
+        rtCheckUpload.note(same, what);
+        k.pending = false;
+        k.staging.Reset();
+    }
+}
+
 ID3D11Buffer* pooled_cb(TwinCb& t, bool& rewritten, ID3D11Buffer* game) {
+    const uint64_t t0 = rt::ticks();
+    uint64_t uploadSpent = 0;
+    ++rtw.poolCalls;
     const unsigned bytes = static_cast<unsigned>(cbScratch.size() * 4);
     const uint64_t h = hash_words(cbScratch.data(), bytes, bytes);
-    PooledCb& p = cbPool[h];
+    auto found = cbPool.find(h);
+    if (found == cbPool.end() && (cbPool.size() > pool_bound() || cbPoolBytes > pool_byte_bound())) {  // bounded
+        trim_pool();
+        found = cbPool.end();
+    }
+    PooledCb& p = found != cbPool.end() ? found->second : cbPool[h];
+    p.lastFrame = frame.load(std::memory_order_relaxed);
     if (p.buffer && p.data.size() == cbScratch.size() && std::memcmp(p.data.data(), cbScratch.data(), bytes) == 0) {
         ++windowPoolHits;
         ++totals.poolHits;
     } else {
-        if (cbPool.size() > 4096) {  // bounded: made again as needed
-            cbPool.clear();
-            return pooled_cb(t, rewritten, game);
-        }
+        const uint64_t u0 = rt::ticks();
         p.buffer.Reset();
+        if (rt_upload_reuse()) {  // acc_rt_upload_reuse: a let-go buffer of this size filled again
+            if (ComPtr<ID3D11Buffer> again = pool_reuse(bytes)) {
+                p.buffer = std::move(again);
+                cbPoolBytes = cbPoolBytes - p.data.size() * 4 + cbScratch.size() * 4;
+                p.data = cbScratch;
+                ++windowPoolUploads;
+                ++rtw.reuses;
+                phase_use(3);
+                uploadSpent = rt::ticks() - u0;
+                rtw.reuseTicks += uploadSpent;
+                t.buffer = p.buffer;
+                rewritten = true;
+                rtw.poolTicks += rt::ticks() - t0 - uploadSpent;
+                return t.buffer.Get();
+            }
+        }
         const D3D11_BUFFER_DESC d = {bytes, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
         const D3D11_SUBRESOURCE_DATA init = {cbScratch.data(), 0, 0};
         if (FAILED(device->CreateBuffer(&d, &init, &p.buffer))) {
+            cbPoolBytes -= p.data.size() * 4;
             cbPool.erase(h);
             t.rewritten = false;
+            rtw.poolTicks += rt::ticks() - t0;
             return game;
         }
+        cbPoolBytes = cbPoolBytes - p.data.size() * 4 + cbScratch.size() * 4;
         p.data = cbScratch;
         ++windowPoolUploads;
+        ++rtw.uploads;
+        uploadSpent = rt::ticks() - u0;
+        rtw.uploadTicks += uploadSpent;
     }
     t.buffer = p.buffer;
     rewritten = true;
+    rtw.poolTicks += rt::ticks() - t0 - uploadSpent;  // (the upload counted apart)
     return t.buffer.Get();
 }
+
+// The full scan of a parameter buffer's rewrite (focus_cb's cache miss), float by float: `out` (a copy of `src`) with
+// the eye's values taken to the focus view's (or the cut's), the screen-to-UV rules' first floats into `screens`;
+// returns how many floats it changed. Floats of the draw's box matrices (`toClipAt`, `fromSvAt`, `rectAt`; -1: none)
+// are left to the caller. `prefilter` ([experiment] acc_rt_scan_prefilter): each set tested only where valueMap.filter
+// says a float may match it; the same result either way (acc_scan_prefilter_test).
+struct ScanCounts {
+    uint64_t screenRules = 0, cutRulesKept = 0, cutBufferKept = 0, cutPairsMapped = 0, roundPairsMapped = 0;
+    uint64_t floats = 0, tested = 0, cutUvRects = 0;
+};
+// One step of the full scan at float `i` (the scan's state is only where its steps start): the floats it took (1, 2 or
+// 4: a rule takes its whole pair or rectangle), what it set into `out` from them, whether they were a screen-to-UV rule.
+// Each step reads src[i - 2 .. i + 3] and out[i .. i + 3] (still src's there: no step writes past what it takes), so a
+// step whose window holds no changed float takes and sets the same again ([experiment] acc_rt_layout_ops).
+struct ScanStep {
+    const std::vector<float>& src;
+    std::vector<float>& out;
+    int eye, toClipAt, fromSvAt, rectAt;
+    const ValueMap::Filter* filter;
+    std::vector<uint32_t>& screens;
+    ScanCounts& counts;
+    uint64_t tested = 0;
+    bool in_box(size_t i) const {
+        return (rectAt >= 0 && i >= static_cast<size_t>(rectAt) && i < static_cast<size_t>(rectAt) + 4) ||
+               (toClipAt >= 0 && i >= static_cast<size_t>(toClipAt) && i < static_cast<size_t>(toClipAt) + 16) ||
+               (fromSvAt >= 0 && i >= static_cast<size_t>(fromSvAt) && i < static_cast<size_t>(fromSvAt) + 16);
+    }
+    size_t step(size_t i, int& changed, bool& screen);
+};
+size_t ScanStep::step(size_t i, int& changed, bool& screen) {
+    using F = ValueMap::Filter;
+    changed = 0;
+    screen = false;
+    if (in_box(i))  // the draw's own box matrices: taken to the focus view whole, below
+        return 1;
+    float& f = out[i];
+    double m;
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    // The sets this float may match (ValueMap::Filter; all of them without the prefilter). `f` is src[i] here (a
+    // test that rewrites a float steps past it), so the bits are src[i]'s; `number`: as as_number reads it (a pixel
+    // count stored as an integer: its bits' value)
+    const uint8_t may = filter ? filter->may(u) : 0xff;
+    const uint8_t number = filter && u >= 16 && u <= 65536 ? filter->may(static_cast<float>(u)) : may;
+    tested += may != 0 ? 1 : 0;
+    // A screen position to UV rule (scale x, -scale y, offset x, offset y with offset = scale: the whole view
+    // onto a rectangle from 0, 0) into a texture that is not one of the eye pair's, so has no twin: SSR's
+    // previous-frame colour (0.3746, -0.5, 0.3746, 0.5 of the 6928x4168 history) and ACC's own shadow input
+    // (0.0739, -0.0988, ...) in the 2026-11-15 11:14 census. The focus view reads the eye's texture where its
+    // own screen positions fall in the eye: the rule after the clip remap backwards. Rules into the eye
+    // pair's own targets hold values the map knows (W/2BW, H/2BH) and are mapped below instead.
+    if ((eye == 0 || eye == 1) && f > 0 && f < 8 && i + 3 < out.size()) {
+        const float sy = out[i + 1], ox = out[i + 2], oy = out[i + 3];
+        double known;
+        // The cut, a call that binds last frame's DLSS output (full size, each eye at its origin of a target the
+        // pair's size): a screen-to-UV rule of the full eye over that size (W/2BW, H/2BH, offset = scale) is that
+        // texture's and stays as ACC wrote it (the reflections fetched from 60% of their place, 2026-11-25
+        // analysis). Values alone can't tell it from the left eye's rule into the pair's own targets (the same
+        // numbers), nor HZB rules (their own form, mapped): the bound texture decides.
+        if (cutPhase && cutReadsLastOutput && sy < 0 && std::fabs(ox - f) <= 1e-6f * f &&
+            std::fabs(oy + sy) <= 1e-6f * -sy && eyeBuffer[0] > 0 &&
+            std::fabs(f - eyes[0].eyeSize[0] / (2.0 * eyeBuffer[0])) <= 1e-5 * f &&
+            std::fabs(-sy - eyes[0].eyeSize[1] / (2.0 * eyeBuffer[1])) <= 1e-5 * -sy) {
+            ++counts.cutRulesKept;
+            return 4;
+        }
+        if (sy < 0 && sy > -8 && std::fabs(ox - f) <= 1e-6f * f && std::fabs(oy + sy) <= 1e-6f * -sy &&
+            !((may & F::kEntries) && map_value(valueMap.entries, f, known, 2e-6)) &&
+            !map_value(valueMap.entries, sy, known, 2e-6)) {
+            screen_rule(src.data(), i, eye, out.data());
+            screens.push_back(static_cast<uint32_t>(i));
+            changed += 4;
+            ++counts.screenRules;
+            screen = true;
+            return 4;
+        }
+    }
+    if (f > 1 && i + 1 < out.size() && (may & F::kPairs)) {
+        bool paired = false;
+        for (const ValueMap::Pair& p : valueMap.pairs)
+            if (std::fabs(f - p.eye[0]) <= 2e-6 * p.eye[0] && std::fabs(out[i + 1] - p.eye[1]) <= 2e-6 * p.eye[1]) {
+                f = static_cast<float>(p.focus[0]);
+                out[i + 1] = static_cast<float>(p.focus[1]);
+                changed += 2;
+                paired = true;
+                break;
+            }
+        if (paired)
+            return 2;
+    }
+    // Outside the cut: an eye float2 with one value too round to map alone (H/BH 0.5 in ACC's room at 200%), both.
+    if (!cutPhase && (i & 1) == 0 && i + 1 < src.size() && (number & F::kEyePairs) &&
+        map_round_pair(src[i], src[i + 1], out[i], out[i + 1])) {
+        changed += 2;
+        ++counts.roundPairsMapped;
+        return 2;
+    }
+    // The cut: a width/height pair that is the targets' alone (pair_class) is left as ACC wrote it, both values.
+    if (cutPhase && (i & 1) == 0 && i + 1 < src.size() && (number & F::kCutPairs)) {  // (else pair_class is 0)
+        const int cls = pair_class(src[i], src[i + 1]);
+        if (cls == 1) {
+            counts.cutBufferKept += 2;
+            return 2;
+        }
+        double mx, my;
+        if (cls == 2 && eye_pair_map(src[i], src[i + 1], mx, my)) {
+            set_like(src[i], mx, out[i]);
+            set_like(src[i + 1], my, out[i + 1]);
+            changed += 2;
+            ++counts.cutPairsMapped;
+            return 2;
+        }
+    }
+    // acc_cut_uv_rewrite: an eye's rectangle with its edges (cut_edge_rect; not prefiltered: tested at every even float)
+    if (cutPhase && valueMap.cutUv && (i & 1) == 0 && cut_edge_rect(src.data(), i, src.size(), eye, out.data())) {
+        changed += 4;
+        ++counts.cutUvRects;
+        return 4;
+    }
+    // The cut, the right eye: a UV transform of the eye in its target, (scale x, y) one of the targets' pairs then
+    // (offset x, 0) with offset x the right eye's start X1/BW (0.5: never mapped alone). UE's HZB build of the right
+    // eye read depth from the old right eye's place (x 2076 to the clamp), so the right eye's AO and reflections
+    // went dark (2026-11-25 analysis: the right-eye shades).
+    if (cutPhase && eye == 1 && (i & 3) == 2 && i + 1 < src.size() && src[i + 1] == 0 && eyeBuffer[0] > 0 &&
+        std::fabs(src[i] - eyes[1].eyeRectMin[0] / eyeBuffer[0]) <= 1e-6 &&
+        (pair_class(src[i - 2], src[i - 1]) == 1 ||
+         (std::fabs(src[i - 2] - eyes[1].eyeSize[0] / eyeBuffer[0]) <= 1e-6 &&
+          std::fabs(src[i - 1] - eyes[1].eyeSize[1] / eyeBuffer[1]) <= 1e-6))) {  // (or the eye's W/BW, H/BH)
+        out[i] = static_cast<float>((focusW + gap_now()) / static_cast<double>(eyeBuffer[0]));
+        ++changed;
+        ++counts.cutPairsMapped;
+        return 2;
+    }
+    // The cut: a value that is both one of the targets' own and the eye's is the targets' when its float2 partner
+    // is (2/BW beside 2/BH: the AO pass's inverse half-target size, read 1.66x too far when mapped, 2026-11-25).
+    if (cutPhase && f != 0 && std::isfinite(f) && (may & F::kBuffers) && (may & F::kEntries) && is_buffer_value(f) &&
+        map_value(valueMap.entries, f, m, 2e-6)) {
+        const size_t q = (i & 1) ? i - 1 : i + 1;
+        if (q < src.size()) {
+            double mq;
+            const float g = src[q];
+            const bool gb = g != 0 && is_buffer_value(g), ge = g != 0 && map_value(valueMap.entries, g, mq, 2e-6);
+            if (gb && !ge) {
+                ++counts.cutBufferKept;
+                return 1;  // left as ACC wrote it
+            }
+        }
+    }
+    if (f != 0 && std::isfinite(f) && (may & F::kEntries) && map_value(valueMap.entries, f, m, 2e-6)) {
+        f = static_cast<float>(m);
+        ++changed;
+    } else if (u >= 16 && u <= 65536 && map_value(valueMap.pixels, static_cast<double>(u), m, 1e-9)) {
+        const uint32_t n = static_cast<uint32_t>(std::lround(m));  // a pixel count stored as an integer
+        std::memcpy(&f, &n, 4);
+        ++changed;
+    }
+    return 1;
+}
+// A step as the layout entry keeps it (one byte at the float it started at, 0 at the floats it took after it): bits 0-2
+// the floats taken, bit 3 a screen-to-UV rule, bits 4-6 the floats it changed
+inline uint8_t scan_step_byte(size_t len, bool screen, int changed) {
+    return static_cast<uint8_t>(len | (screen ? 8u : 0u) | (static_cast<unsigned>(changed) << 4));
+}
+int scan_floats(const std::vector<float>& src, std::vector<float>& out, int eye, int toClipAt, int fromSvAt, int rectAt,
+                std::vector<uint32_t>& screens, ScanCounts& counts, bool prefilter, uint8_t* steps = nullptr) {
+    if (prefilter && !valueMap.filter.built)
+        build_scan_filter(valueMap);
+    ScanStep s{src, out, eye, toClipAt, fromSvAt, rectAt, prefilter ? &valueMap.filter : nullptr, screens, counts};
+    int changed = 0;
+    for (size_t i = 0; i < out.size();) {
+        int c;
+        bool screen;
+        const size_t len = s.step(i, c, screen);
+        changed += c;
+        if (steps) {
+            steps[i] = scan_step_byte(len, screen, c);
+            for (size_t k = 1; k < len; ++k)
+                steps[i + k] = 0;
+        }
+        i += len;
+    }
+    counts.floats += out.size();
+    counts.tested += s.tested;
+    return changed;
+}
+
+// [experiment] acc_rt_layout_ops: `src` scanned again from layout entry `L` (made by scan_floats for the same size, eye,
+// value map, cut state and box): the steps whose window (src[i - 2 .. i + 3]) holds a float changed since are run again,
+// from the last step before the first such window until the scan is back on a step of the last scan with a window that
+// holds none; every screen-to-UV rule made again (they follow the gaze). `out` gets the scan's output, `screens` its
+// rules, `L` the new scan; returns the floats changed, as scan_floats would. -1 (L untouched): more than a quarter of the
+// floats changed (another layout in the same buffer: the full scan is cheaper). `rerun`: the floats the steps run again
+// took.
+int scan_layout(LayoutScan& L, const std::vector<float>& src, std::vector<float>& out, int eye, int toClipAt, int fromSvAt,
+                int rectAt, std::vector<uint32_t>& screens, ScanCounts& counts, bool prefilter, size_t& rerun,
+                bool fast = false) {
+    const size_t n = src.size();
+    rerun = 0;
+    if (L.src.size() != n || L.out.size() != n || L.steps.size() != n)
+        return -1;
+    L.dirty.clear();
+    if (fast) {  // acc_rt_layout_fast: four words at a time, the same indices (rt::dirty_words)
+        if (rt::dirty_words(reinterpret_cast<const uint32_t*>(src.data()), reinterpret_cast<const uint32_t*>(L.src.data()), n,
+                            n / 4, L.dirty) < 0)
+            return -1;
+    } else {
+        const uint32_t* a = reinterpret_cast<const uint32_t*>(src.data());
+        const uint32_t* b = reinterpret_cast<const uint32_t*>(L.src.data());
+        const size_t most = n / 4;
+        for (size_t i = 0; i < n; ++i)
+            if (a[i] != b[i]) {
+                if (L.dirty.size() >= most)
+                    return -1;
+                L.dirty.push_back(static_cast<uint32_t>(i));
+            }
+    }
+    if (!L.dirty.empty()) {
+        if (prefilter && !valueMap.filter.built)
+            build_scan_filter(valueMap);
+        std::vector<uint32_t> ignored;  // (the screens are read from the steps below)
+        ScanStep s{src, L.out, eye, toClipAt, fromSvAt, rectAt, prefilter ? &valueMap.filter : nullptr, ignored, counts};
+        uint8_t* const st = L.steps.data();
+        const std::vector<uint32_t>& d = L.dirty;
+        size_t p = 0, k = 0;  // p: a step of both scans
+        for (;;) {
+            while (k < d.size() && d[k] + 2 < p)  // (changed floats no window from p on holds)
+                ++k;
+            if (k == d.size())
+                break;
+            if (d[k] > p + 3) {  // the next window with a changed float: the step that holds float d[k] - 3, or later
+                size_t t = d[k] - 3;
+                while (st[t] == 0)
+                    --t;
+                p = t;
+            }
+            // Run again until on a step of the last scan whose window holds no changed float
+            bool more = true;
+            while (more) {
+                const size_t end = std::min(p + 4, n);
+                float kept[4];
+                for (size_t q = p; q < end; ++q) {  // the step reads src's at out[p .. p + 3]
+                    kept[q - p] = L.out[q];
+                    L.out[q] = src[q];
+                }
+                int c;
+                bool screen;
+                const size_t len = s.step(p, c, screen);
+                for (size_t q = p + len; q < end; ++q)  // the floats after it: the last scan's until a step takes them
+                    L.out[q] = kept[q - p];
+                st[p] = scan_step_byte(len, screen, c);
+                for (size_t q = 1; q < len; ++q)
+                    st[p + q] = 0;
+                rerun += len;
+                p += len;
+                if (p >= n)
+                    break;
+                while (k < d.size() && d[k] + 2 < p)
+                    ++k;
+                more = (k < d.size() && d[k] <= p + 3) || st[p] == 0;
+            }
+            if (p >= n)
+                break;
+        }
+        counts.tested += s.tested;
+        std::memcpy(L.src.data(), src.data(), n * 4);
+        if (rerun) {
+            L.screens.clear();
+            int changed = 0;
+            for (size_t i = 0; i < n; ++i)
+                if (st[i]) {
+                    changed += st[i] >> 4;
+                    if (st[i] & 8)
+                        L.screens.push_back(static_cast<uint32_t>(i));
+                }
+            L.changed = changed;
+        }
+    }
+    for (const uint32_t i : L.screens)  // (through this frame's remap, as the full scan makes them)
+        screen_rule(src.data(), i, eye, L.out.data());
+    out.assign(L.out.begin(), L.out.end());
+    screens = L.screens;
+    return L.changed;
+}
+// The layout entry from a full scan (`steps` filled by it)
+void layout_keep(LayoutScan& L, const std::vector<float>& src, const std::vector<float>& out,
+                 const std::vector<uint32_t>& screens, int changed, int eye, int toClipAt, int fromSvAt, int rectAt) {
+    L.src.assign(src.begin(), src.end());
+    L.out.assign(out.begin(), out.end());
+    L.screens = screens;
+    L.changed = changed;
+    L.stamp = valueMap.stamp;
+    L.eye = eye;
+    L.toClipAt = toClipAt;
+    L.fromSvAt = fromSvAt;
+    L.rectAt = rectAt;
+    L.cutPhase = cutPhase;
+    L.cutLast = cutPhase && cutReadsLastOutput;
+    L.valid = true;
+}
+// The entry fits this scan: the same size, eye, value map, cut state and box
+bool layout_fits(const LayoutScan& L, size_t n, int eye, int toClipAt, int fromSvAt, int rectAt) {
+    return L.valid && L.src.size() == n && L.eye == eye && L.stamp == valueMap.stamp && L.toClipAt == toClipAt &&
+           L.fromSvAt == fromSvAt && L.rectAt == rectAt && L.cutPhase == cutPhase &&
+           L.cutLast == (cutPhase && cutReadsLastOutput);
+}
+
+// focus_cb's scan stage (acccpu3: one function for focus_cb_fast and api_focus_test_scan_check, so the test runs the
+// live code): from the layout entry when it fits (`layoutFirst`: asked first, acc_rt_layout_fast, and `out` NOT yet a
+// copy of src: whatever the last call left there), else, or when the entry gives up (more than a quarter of the floats
+// changed), the full scan from src's copy, which keeps the entry. `out`: the rewritten floats.
+struct ScanStage {
+    int changed = -1;
+    bool fromLayout = false;
+};
+ScanStage scan_stage(LayoutScan& layout, bool layoutOn, bool layoutFirst, bool fast, const std::vector<float>& src,
+                     std::vector<float>& out, int eye, int toClipAt, int fromSvAt, int rectAt, std::vector<uint32_t>& screens,
+                     ScanCounts& sc, bool prefilter) {
+    int changed = -1;
+    bool fromLayout = false;
+    if (layoutOn && (layoutFirst || layout_fits(layout, src.size(), eye, toClipAt, fromSvAt, rectAt))) {
+        const uint64_t l0 = rt::ticks();
+        size_t rerun = 0;
+        changed = scan_layout(layout, src, out, eye, toClipAt, fromSvAt, rectAt, screens, sc, prefilter,
+                              rerun, fast);
+        if (changed >= 0) {
+            fromLayout = true;
+            if (layoutFirst) {
+                ++rtw.layoutFirstHits;
+                phase5_use(4);
+            }
+            ++rtw.layoutHits;
+            rtw.layoutTicks += rt::ticks() - l0;
+            rtw.layoutRerun += rerun;
+            rtw.layoutFloats += src.size();
+        } else {
+            ++rtw.layoutFails;
+            {  // "acc rt layout verify failures:" why, by size (the share of floats changed since its last scan)
+                const size_t n = src.size();
+                int reason = 0;
+                if (layout.src.size() == n && layout.out.size() == n && layout.steps.size() == n && n) {
+                    size_t diff = 0;
+                    const uint32_t* a = reinterpret_cast<const uint32_t*>(src.data());
+                    const uint32_t* b2 = reinterpret_cast<const uint32_t*>(layout.src.data());
+                    for (size_t i = 0; i < n; ++i)
+                        diff += a[i] != b2[i] ? 1 : 0;
+                    reason = diff * 10 > n * 9 ? 3 : diff * 2 > n ? 2 : 1;
+                }
+                const size_t bytes = n * 4;
+                int cls = 0;
+                for (size_t lim = 256; cls < 7 && bytes > lim; lim *= 4)
+                    ++cls;
+                ++rtw.layoutFailBy[reason][cls];
+            }
+            out.assign(src.begin(), src.end());  // (untouched; as the full scan starts)
+            rtw.layoutTicks += rt::ticks() - l0;
+        }
+    }
+    layout.lastHit = fromLayout;
+    if (!fromLayout) {
+        if (layoutOn)
+            layout.steps.resize(src.size());
+        changed = scan_floats(src, out, eye, toClipAt, fromSvAt, rectAt, screens, sc, prefilter,
+                              layoutOn ? layout.steps.data() : nullptr);
+        if (layoutOn)
+            layout_keep(layout, src, out, screens, changed, eye, toClipAt, fromSvAt, rectAt);
+        else
+            layout.valid = false;
+    }
+    return {changed, fromLayout};
+}
+
+struct RtCbCall {  // a focus_cb call's whole time (rtw.cbTicks)
+    const uint64_t t0 = rt::ticks();
+    ~RtCbCall() {
+        rtw.cbTicks += rt::ticks() - t0;
+        ++rtw.cbCalls;
+    }
+};
 
 // Phase 7 (P2): on the constant dumps' frame, each game buffer as a rewrite left it (the cut's for ACC's own eye passes,
 // the focus views' for their redraws): focus_trace prints the floats that differ beside ACC's own.
@@ -4756,14 +6150,25 @@ void note_rewrite(ID3D11Buffer* b, int eye) {
     const auto sh = shadows.find(b);
     n.generation = sh != shadows.end() ? sh->second.generation : ~0ull;
 }
-ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout = false, bool eyeParameters = false) {
+// The path focus_cb_fast took for its last call ("acc rt exact:" names it with a buffer that differs)
+enum CbPath { kCbPathNone, kCbPathSame, kCbPathMemo, kCbPathOps, kCbPathLayout, kCbPathFull, kCbPathCount };
+const char* const kCbPathNames[kCbPathCount] = {"none", "same frame", "memo", "ops", "layout", "worked out"};
+int cbPathNow = kCbPathNone;
+// [experiment] acc_rt_same_frame_exact (round 5, item 1's review; not phase-switched): a buffer's copy made earlier in
+// the frame for the same contents, eye and box is bound again only for the same value map too. Before, a value map made
+// again within the frame (an eye's post geometry after its DLSS: mapEye) still got the copy made with the earlier one.
+bool rtSameFrameExactOn = true;
+uint64_t sameFrameStampMisses = 0;
+ID3D11Buffer* focus_cb_fast(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout, bool eyeParameters) {
+    const RtCbCall call;
     rewritten = false;
+    cbPathNow = kCbPathNone;
     if (!b)
         return nullptr;
     const auto s = shadows.find(b);
     if (s == shadows.end() || s->second.floats.size() * 4 != buffer_bytes(b))
         return b;
-    if (looks_like_view(s->second.floats)) {
+    if (shadow_view(s->second)) {
         ID3D11Buffer* t = eyeLayout ? eye_layout_view(b, eye) : nullptr;
         if (!t)
             t = twin_view(b);
@@ -4781,37 +6186,135 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
                            : -1;
     const bool inBox = toClipAt >= 0 || fromSvAt >= 0 || rectAt >= 0;
     const uint64_t now = frame.load(std::memory_order_relaxed);
+    const bool sameStamp = !rtSameFrameExactOn || t.stamp == valueMap.stamp;
     if (t.generation == s->second.generation && t.frame == now && t.eye == eye && t.toClipAt == toClipAt &&
-        t.fromSvAt == fromSvAt && t.rectAt == rectAt) {
+        t.fromSvAt == fromSvAt && t.rectAt == rectAt && !sameStamp)
+        ++sameFrameStampMisses;
+    if (t.generation == s->second.generation && t.frame == now && t.eye == eye && t.toClipAt == toClipAt &&
+        t.fromSvAt == fromSvAt && t.rectAt == rectAt && sameStamp) {
+        cbPathNow = kCbPathSame;
         rewritten = t.rewritten;
         if (eye == 0 || eye == 1)
             if (const auto g = cbGrids[eye].find(b); g != cbGrids[eye].end() && g->second.found)
                 drawGrid = g->second;
+        ++rtw.sameFrame;
         return t.rewritten ? t.buffer.Get() : b;
     }
     t.generation = s->second.generation;
     t.frame = now;
+    t.stamp = valueMap.stamp;
     t.eye = eye;
     t.toClipAt = toClipAt;
     t.fromSvAt = fromSvAt;
     t.rectAt = rectAt;
-    const double rewriteT0 = qpc_ms();
+    // [experiment] acc_rt_cb_memo: these contents (the shadow's generation: unique over the session), for this eye, box,
+    // value map (its stamp) and cut state, made from the ops cache's entry that is still there (its key and number:
+    // the very entry the replay below would use): the replay would make that same copy again, so it is bound as it is.
+    // Only copies that are a function of the contents and that entry alone are kept: none with box matrices (they follow the box), none with a screen-to-UV rule outside the cut
+    // (it follows the gaze's remap; in the cut it is the identity's). The grid it came with goes where the replay puts it.
+    const int memoAt = eye == 0 ? 0 : eye == 1 ? 1 : 2;
+    TwinCb::Memo& memo = t.memo[memoAt];
+    const bool cutLast = cutPhase && cutReadsLastOutput;
+    const uint64_t m0 = rt::ticks();
+    const auto memoEntry =
+        rt_memo() && memo.valid && memo.generation == s->second.generation && memo.stamp == valueMap.stamp &&
+                memo.toClipAt == toClipAt && memo.fromSvAt == fromSvAt && memo.rectAt == rectAt &&
+                memo.cutPhase == cutPhase && memo.cutLast == cutLast
+            ? rewriteCache.find(memo.key)
+            : rewriteCache.end();
+    // (its entry gone, or made again since: the replay or the scan below, as without the memo)
+    if (memoEntry != rewriteCache.end() && memoEntry->second.id == memo.opsId) {
+        memoEntry->second.lastFrame = now;  // (used: kept by the age bound, as a replay keeps it)
+        if (memo.grid.found)
+            drawGrid = memo.grid;
+        if (eye == 0 || eye == 1)
+            cbGrids[eye][b] = memo.grid;
+        t.rewritten = memo.rewritten;
+        if (memo.rewritten)
+            t.buffer = memo.out;
+        rewritten = memo.rewritten;
+        cbPathNow = kCbPathMemo;
+        ++rtw.memoHits;
+        rtw.memoTicks += rt::ticks() - m0;
+        return memo.rewritten ? memo.out.Get() : b;
+    }
+    const unsigned memoBytes = static_cast<unsigned>(s->second.floats.size() * 4);
+    rt::PlainStreak& plain = t.plain[memoAt];
+    const bool skipWould = plain.would_skip(memoBytes, now);
+    const uint64_t scanT0 = rt::ticks();
+    // The copy made below kept for the memo (after the pool gave it)
+    // (`wanted`: the scan or replay rewrote something; the copy is then the pool's, unless it couldn't be made: kept for
+    // nothing, the next call tries again as before)
+    const auto keep = [&](ID3D11Buffer* out, bool memoable, bool wanted, const LightGrid& grid, uint64_t key,
+                          uint64_t opsId) {
+        plain.scanned(memoBytes, now, wanted, skipWould);
+        ++rtw.plainScans;
+        if (skipWould) {
+            ++rtw.skipScans;
+            rtw.skipTicks += rt::ticks() - scanT0;
+            rtw.skipWrong += wanted ? 1 : 0;
+        }
+        memo.valid = memoable && (!wanted || (t.rewritten && out != b));
+        if (!memo.valid) {
+            memo.out.Reset();
+            return out;
+        }
+        memo.out = t.rewritten ? t.buffer : nullptr;
+        memo.generation = s->second.generation;
+        memo.stamp = valueMap.stamp;
+        memo.key = key;
+        memo.opsId = opsId;
+        memo.toClipAt = toClipAt;
+        memo.fromSvAt = fromSvAt;
+        memo.rectAt = rectAt;
+        memo.cutPhase = cutPhase;
+        memo.cutLast = cutLast;
+        memo.rewritten = t.rewritten;
+        memo.grid = grid;
+        return out;
+    };
+    rt::Laps laps;
+    // (acc_rt_trims: the lean counter, by the window's measured scale, when it has one; the time is the log's only)
+    const bool rewriteLean = rtTrimsOn && rtScale.msPerTick > 0;
+    const uint64_t rewriteK0 = rewriteLean ? rt::ticks() : 0;
+    const double rewriteT0 = rewriteLean ? 0.0 : qpc_ms();
+    const auto rewrite_ms = [&] { return rewriteLean ? rtScale.ms(rt::ticks() - rewriteK0) : qpc_ms() - rewriteT0; };
     const std::vector<float>& src = s->second.floats;
-    const uint64_t key = hash_words(src.data(), src.size() * 4,
-                                    (static_cast<uint64_t>(eye + 2) << 48) ^ valueMap.stamp ^
-                                        (cutPhase && cutReadsLastOutput ? 0x5bd1e995ull << 20 : 0) ^
-                                        (static_cast<uint64_t>(toClipAt + 1) * 0x9E3779B97F4A7C15ull) ^
-                                        (static_cast<uint64_t>(fromSvAt + 1) * 0xC2B2AE3D27D4EB4Full) ^
-                                        (static_cast<uint64_t>(rectAt + 1) * 0x165667B19E3779F9ull));
+    // [experiment] acc_rt_layout_ops: the last scan of this buffer for this eye, size, value map, cut state and box, run
+    // again only near the floats changed since (scan_layout: the full scan's output); its copy isn't memoed (no ops
+    // cache entry stands for it)
+    LayoutScan& layout = t.layout[memoAt];
+    const bool layoutOn = rt_layout() && src.size() <= 16384;
+    // [experiment] acc_rt_layout_fast: the layout entry answered this buffer's last scan for this eye (its contents change
+    // each time: the ops cache misses) and still fits: it goes first, without the key's hash and the scratch copy (the
+    // same output: a layout scan is the full scan's, bit for bit; the ops entry it would have found is the same too)
+    const bool layoutFirst =
+        layoutOn && rt_layout_fast() && layout.lastHit && layout_fits(layout, src.size(), eye, toClipAt, fromSvAt, rectAt);
+    const auto key_of = [&] {
+        return hash_words(src.data(), src.size() * 4,
+                          (static_cast<uint64_t>(eye + 2) << 48) ^ valueMap.stamp ^
+                              (cutPhase && cutReadsLastOutput ? 0x5bd1e995ull << 20 : 0) ^
+                              (static_cast<uint64_t>(toClipAt + 1) * 0x9E3779B97F4A7C15ull) ^
+                              (static_cast<uint64_t>(fromSvAt + 1) * 0xC2B2AE3D27D4EB4Full) ^
+                              (static_cast<uint64_t>(rectAt + 1) * 0x165667B19E3779F9ull));
+    };
+    uint64_t key = layoutFirst ? 0 : key_of();
     const auto in_box = [&](size_t i) {
         return (rectAt >= 0 && i >= static_cast<size_t>(rectAt) && i < static_cast<size_t>(rectAt) + 4) ||
                (toClipAt >= 0 && i >= static_cast<size_t>(toClipAt) && i < static_cast<size_t>(toClipAt) + 16) ||
                (fromSvAt >= 0 && i >= static_cast<size_t>(fromSvAt) && i < static_cast<size_t>(fromSvAt) + 16);
     };
-    cbScratch.assign(src.begin(), src.end());
-    if (const auto hit = rewriteCache.find(key); hit != rewriteCache.end()) {
+    if (!layoutFirst) {
+        laps.lap(rtw.hashTicks);
+        rtw.hashBytes += src.size() * 4;
+        cbScratch.assign(src.begin(), src.end());
+    }
+    if (const auto hit = layoutFirst ? rewriteCache.end() : rewriteCache.find(key); hit != rewriteCache.end()) {
+        cbPathNow = kCbPathOps;
+        layout.lastHit = false;
         ++windowRewriteHits;
         ++totals.rewriteHits;
+        hit->second.lastFrame = now;
         if (hit->second.grid.found)
             drawGrid = hit->second.grid;
         if (eye == 0 || eye == 1)
@@ -4827,145 +6330,45 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
             if (rectAt >= 0)
                 set_rect_rule(src.data(), cbScratch.data(), rectAt);
         }
-        windowRewriteMs += qpc_ms() - rewriteT0;
+        windowRewriteMs += rewrite_ms();
         t.rewritten = inBox || !hit->second.sets.empty() || !hit->second.screens.empty();
+        laps.lap(rtw.hitTicks);
+        const bool memoable = !inBox && (cutPhase || hit->second.screens.empty());
+        const bool wanted = t.rewritten;
         note_rewrite(b, eye);
         if (!t.rewritten)
-            return b;
-        return pooled_cb(t, rewritten, b);
+            return keep(b, memoable, wanted, hit->second.grid, key, hit->second.id);
+        ID3D11Buffer* out = pooled_cb(t, rewritten, b);
+        return keep(out, memoable, wanted, hit->second.grid, key, hit->second.id);
     }
-    ++windowRewriteMisses;
-    ++totals.rewriteMisses;
     RewriteOps ops;
-    int changed = 0;
-    for (size_t i = 0; i < cbScratch.size(); ++i) {
-        if (in_box(i))  // the draw's own box matrices: taken to the focus view whole, below
-            continue;
-        float& f = cbScratch[i];
-        double m;
-        uint32_t u;
-        std::memcpy(&u, &f, 4);
-        // A screen position to UV rule (scale x, -scale y, offset x, offset y with offset = scale: the whole view
-        // onto a rectangle from 0, 0) into a texture that is not one of the eye pair's, so has no twin: SSR's
-        // previous-frame colour (0.3746, -0.5, 0.3746, 0.5 of the 6928x4168 history) and ACC's own shadow input
-        // (0.0739, -0.0988, ...) in the 2026-11-15 11:14 census. The focus view reads the eye's texture where its
-        // own screen positions fall in the eye: the rule after the clip remap backwards. Rules into the eye
-        // pair's own targets hold values the map knows (W/2BW, H/2BH) and are mapped below instead.
-        if ((eye == 0 || eye == 1) && f > 0 && f < 8 && i + 3 < cbScratch.size()) {
-            const float sy = cbScratch[i + 1], ox = cbScratch[i + 2], oy = cbScratch[i + 3];
-            double known;
-            // The cut, a call that binds last frame's DLSS output (full size, each eye at its origin of a target the
-            // pair's size): a screen-to-UV rule of the full eye over that size (W/2BW, H/2BH, offset = scale) is that
-            // texture's and stays as ACC wrote it (the reflections fetched from 60% of their place, 2026-11-25
-            // analysis). Values alone can't tell it from the left eye's rule into the pair's own targets (the same
-            // numbers), nor HZB rules (their own form, mapped): the bound texture decides.
-            if (cutPhase && cutReadsLastOutput && sy < 0 && std::fabs(ox - f) <= 1e-6f * f &&
-                std::fabs(oy + sy) <= 1e-6f * -sy && eyeBuffer[0] > 0 &&
-                std::fabs(f - eyes[0].eyeSize[0] / (2.0 * eyeBuffer[0])) <= 1e-5 * f &&
-                std::fabs(-sy - eyes[0].eyeSize[1] / (2.0 * eyeBuffer[1])) <= 1e-5 * -sy) {
-                ++totals.cutRulesKept;
-                i += 3;
-                continue;
-            }
-            if (sy < 0 && sy > -8 && std::fabs(ox - f) <= 1e-6f * f && std::fabs(oy + sy) <= 1e-6f * -sy &&
-                !map_value(valueMap.entries, f, known, 2e-6) && !map_value(valueMap.entries, sy, known, 2e-6)) {
-                screen_rule(src.data(), i, eye, cbScratch.data());
-                ops.screens.push_back(static_cast<uint32_t>(i));
-                changed += 4;
-                ++totals.screenRules;
-                i += 3;
-                continue;
-            }
+    ScanCounts sc;
+    const ScanStage stage = scan_stage(layout, layoutOn, layoutFirst, rt_layout_fast(), src, cbScratch, eye, toClipAt,
+                                       fromSvAt, rectAt, ops.screens, sc, rt_prefilter());
+    int changed = stage.changed;
+    const bool fromLayout = stage.fromLayout;
+    cbPathNow = fromLayout ? kCbPathLayout : kCbPathFull;
+    if (!fromLayout) {
+        if (layoutFirst) {  // (the entry didn't hold: the key for the ops cache's entry made below)
+            key = key_of();
+            ++rtw.layoutFirstFails;
         }
-        if (f > 1 && i + 1 < cbScratch.size()) {
-            bool paired = false;
-            for (const ValueMap::Pair& p : valueMap.pairs)
-                if (std::fabs(f - p.eye[0]) <= 2e-6 * p.eye[0] && std::fabs(cbScratch[i + 1] - p.eye[1]) <= 2e-6 * p.eye[1]) {
-                    f = static_cast<float>(p.focus[0]);
-                    cbScratch[i + 1] = static_cast<float>(p.focus[1]);
-                    changed += 2;
-                    paired = true;
-                    break;
-                }
-            if (paired) {
-                ++i;
-                continue;
-            }
-        }
-        // Outside the cut: an eye float2 with one value too round to map alone (H/BH 0.5 in ACC's room at 200%), both.
-        if (!cutPhase && (i & 1) == 0 && i + 1 < src.size() && map_round_pair(src[i], src[i + 1], cbScratch[i], cbScratch[i + 1])) {
-            changed += 2;
-            ++totals.roundPairsMapped;
-            ++i;
-            continue;
-        }
-        // The cut: a width/height pair that is the targets' alone (pair_class) is left as ACC wrote it, both values.
-        if (cutPhase && (i & 1) == 0 && i + 1 < src.size()) {
-            const int cls = pair_class(src[i], src[i + 1]);
-            if (cls == 1) {
-                totals.cutBufferKept += 2;
-                ++i;
-                continue;
-            }
-            double mx, my;
-            if (cls == 2 && eye_pair_map(src[i], src[i + 1], mx, my)) {
-                set_like(src[i], mx, cbScratch[i]);
-                set_like(src[i + 1], my, cbScratch[i + 1]);
-                changed += 2;
-                ++totals.cutPairsMapped;
-                ++i;
-                continue;
-            }
-        }
-        // acc_cut_uv_rewrite: an eye's rectangle with its edges (cut_edge_rect)
-        if (cutPhase && valueMap.cutUv && (i & 1) == 0 && cut_edge_rect(src.data(), i, src.size(), eye, cbScratch.data())) {
-            changed += 4;
-            ++totals.cutUvRects;
-            i += 3;
-            continue;
-        }
-        // The cut, the right eye: a UV transform of the eye in its target, (scale x, y) one of the targets' pairs then
-        // (offset x, 0) with offset x the right eye's start X1/BW (0.5: never mapped alone). UE's HZB build of the right
-        // eye read depth from the old right eye's place (x 2076 to the clamp), so the right eye's AO and reflections
-        // went dark (2026-11-25 analysis: the right-eye shades).
-        if (cutPhase && eye == 1 && (i & 3) == 2 && i + 1 < src.size() && src[i + 1] == 0 && eyeBuffer[0] > 0 &&
-            std::fabs(src[i] - eyes[1].eyeRectMin[0] / eyeBuffer[0]) <= 1e-6 &&
-            (pair_class(src[i - 2], src[i - 1]) == 1 ||
-             (std::fabs(src[i - 2] - eyes[1].eyeSize[0] / eyeBuffer[0]) <= 1e-6 &&
-              std::fabs(src[i - 1] - eyes[1].eyeSize[1] / eyeBuffer[1]) <= 1e-6))) {  // (or the eye's W/BW, H/BH)
-            cbScratch[i] = static_cast<float>((focusW + gap_now()) / static_cast<double>(eyeBuffer[0]));
-            ++changed;
-            ++totals.cutPairsMapped;
-            ++i;
-            continue;
-        }
-        // The cut: a value that is both one of the targets' own and the eye's is the targets' when its float2 partner
-        // is (2/BW beside 2/BH: the AO pass's inverse half-target size, read 1.66x too far when mapped, 2026-11-25).
-        if (cutPhase && f != 0 && std::isfinite(f) && is_buffer_value(f) && map_value(valueMap.entries, f, m, 2e-6)) {
-            const size_t q = (i & 1) ? i - 1 : i + 1;
-            if (q < src.size()) {
-                double mq;
-                const float g = src[q];
-                const bool gb = g != 0 && is_buffer_value(g), ge = g != 0 && map_value(valueMap.entries, g, mq, 2e-6);
-                if (gb && !ge) {
-                    ++totals.cutBufferKept;
-                    continue;  // left as ACC wrote it
-                }
-            }
-        }
-        if (f != 0 && std::isfinite(f) && map_value(valueMap.entries, f, m, 2e-6)) {
-            f = static_cast<float>(m);
-            ++changed;
-        } else if (u >= 16 && u <= 65536 && map_value(valueMap.pixels, static_cast<double>(u), m, 1e-9)) {
-            const uint32_t n = static_cast<uint32_t>(std::lround(m));  // a pixel count stored as an integer
-            std::memcpy(&f, &n, 4);
-            ++changed;
-        }
+        ++windowRewriteMisses;
+        ++totals.rewriteMisses;
     }
+    totals.screenRules += sc.screenRules;
+    totals.cutRulesKept += sc.cutRulesKept;
+    totals.cutBufferKept += sc.cutBufferKept;
+    totals.cutPairsMapped += sc.cutPairsMapped;
+    totals.roundPairsMapped += sc.roundPairsMapped;
+    totals.cutUvRects += sc.cutUvRects;
+    rtw.scanFloats += sc.floats;
+    rtw.scanTested += sc.tested;
     // UE's light grid in it: the focus view's cells (after the value map, which leaves these integers alone).
     if (eye == 0 || eye == 1)
         cbGrids[eye][b] = LightGrid{};
-    if (patch_light_grid(src, cbScratch, eye, ops.grid)) {
+    const bool gridPatched = patch_light_grid(src, cbScratch, eye, ops.grid);
+    if (gridPatched) {
         drawGrid = ops.grid;
         if (eye == 0 || eye == 1)
             cbGrids[eye][b] = ops.grid;
@@ -4994,6 +6397,23 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
             cbScratch[i + 13] = 1.0f / static_cast<float>(focusH);
             ++changed;
         }
+    if (fromLayout) {  // (no ops cache entry: the next contents differ again)
+        if (inBox) {
+            apply_box_matrices(src.data(), cbScratch.data(), eye, toClipAt, fromSvAt);
+            if (rectAt >= 0)
+                set_rect_rule(src.data(), cbScratch.data(), rectAt);
+            changed += 16;
+        }
+        windowRewriteMs += rewrite_ms();
+        t.rewritten = changed > 0;
+        laps.lap(rtw.layoutLapTicks);
+        const LightGrid grid = gridPatched ? ops.grid : LightGrid{};
+        note_rewrite(b, eye);
+        if (!t.rewritten)
+            return keep(b, false, false, grid, 0, 0);
+        ID3D11Buffer* out = pooled_cb(t, rewritten, b);
+        return keep(out, false, true, grid, 0, 0);
+    }
     // What it set, for the next buffer with this content (the screen rules' spans aside: they follow the box).
     {
         size_t span = 0;
@@ -5010,8 +6430,21 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
                 ops.sets.push_back({static_cast<uint32_t>(i), a});
         }
     }
-    if (rewriteCache.size() > 8192)
-        rewriteCache.clear();
+    if (rewriteCache.size() > ops_bound()) {
+        // acc_rt_cache_age: what wasn't used this frame or the last goes (all of it when that isn't enough); the ops of
+        // a content are the same whenever worked out again (the key holds every input), so only time changes
+        // (acc_rt_cache_size: 32768, else 8192)
+        if (rt_age())
+            rtw.opsEvicted += rt::evict_older(rewriteCache, now, 1, [](const RewriteOps& o) { return o.lastFrame; });
+        if (!rt_age() || rewriteCache.size() > ops_bound() * 3 / 4) {
+            rewriteCache.clear();
+            ++rtw.opsCleared;
+        }
+    }
+    const bool memoable = !inBox && (cutPhase || ops.screens.empty());
+    const LightGrid memoGrid = gridPatched ? ops.grid : LightGrid{};
+    ops.lastFrame = now;
+    const uint64_t opsId = ops.id = ++rewriteIds;
     rewriteCache.emplace(key, std::move(ops));
     if (inBox) {
         apply_box_matrices(src.data(), cbScratch.data(), eye, toClipAt, fromSvAt);
@@ -5019,12 +6452,259 @@ ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout
             set_rect_rule(src.data(), cbScratch.data(), rectAt);
         changed += 16;
     }
-    windowRewriteMs += qpc_ms() - rewriteT0;
+    windowRewriteMs += rewrite_ms();
     t.rewritten = changed > 0;
+    rtw.missBytes += src.size() * 4;
+    laps.lap(rtw.missTicks);
+    const bool wanted = t.rewritten;
     note_rewrite(b, eye);
     if (!t.rewritten)
-        return b;
-    return pooled_cb(t, rewritten, b);
+        return keep(b, memoable, wanted, memoGrid, key, opsId);
+    ID3D11Buffer* out = pooled_cb(t, rewritten, b);
+    return keep(out, memoable, wanted, memoGrid, key, opsId);
+}
+
+// ---- "acc rt exact:" (round 5, acccpu2): the rewritten parameter buffers worked out again from nothing --------------
+// On an exact frame (acc_rt_exact: every 300th, 150 after the gates'), each focus_cb answer (cut and focus views) is
+// made again with no memo, no layout entry, no ops cache, no slot keep and no pool: the full scan, the light grid, the
+// fog's UV and the box, into a fresh vector. A copy bound is read back from the GPU (one staging buffer, read two or
+// more frames later without waiting) and compared byte for byte; the game's own buffer bound is compared with its
+// contents as written. Differences are tallied by round 5's phase and by the path that made the answer.
+int exact_rewrite(const std::vector<float>& src, std::vector<float>& out, int eye, int toClipAt, int fromSvAt, int rectAt) {
+    out.assign(src.begin(), src.end());
+    std::vector<uint32_t> screens;
+    ScanCounts sc;
+    int changed = scan_floats(src, out, eye, toClipAt, fromSvAt, rectAt, screens, sc, false, nullptr);
+    LightGrid grid;
+    if (patch_light_grid(src, out, eye, grid))
+        ++changed;
+    if (!cutPhase && fogGrid[0] && fogGrid[1] && focusW && focusH)  // (focus_cb's fog rule, as it is there)
+        for (size_t i = 0; i + 16 <= src.size(); i += 4) {
+            uint32_t gi[3];
+            std::memcpy(gi, &src[i], sizeof(gi));
+            if (gi[0] != fogGrid[0] || gi[1] != fogGrid[1] || src[i + 4] != static_cast<float>(fogGrid[0]) ||
+                src[i + 5] != static_cast<float>(fogGrid[1]))
+                continue;
+            const double ux = 1.0 / (8.0 * fogGrid[0]), uy = 1.0 / (8.0 * fogGrid[1]);
+            if (std::fabs(src[i + 12] - ux) > 1e-6 * ux || std::fabs(src[i + 13] - uy) > 1e-6 * uy)
+                continue;
+            out[i + 12] = 1.0f / static_cast<float>(focusW);
+            out[i + 13] = 1.0f / static_cast<float>(focusH);
+            ++changed;
+        }
+    if (toClipAt >= 0 || fromSvAt >= 0 || rectAt >= 0) {
+        apply_box_matrices(src.data(), out.data(), eye, toClipAt, fromSvAt);
+        if (rectAt >= 0)
+            set_rect_rule(src.data(), out.data(), rectAt);
+        changed += 16;
+    }
+    return changed;
+}
+struct RtExactTally {
+    uint64_t frames = 0, compared = 0, differ = 0, gpu = 0, notRead = 0;
+    uint64_t byPath[kCbPathCount] = {}, differByPath[kCbPathCount] = {}, refills = 0, refillDiffer = 0;
+    uint64_t keepChecked = 0, keepDiffer = 0, noneChecked = 0, noneDiffer = 0;
+};
+RtExactTally rtExact[4];  // by round 5's phase, [3] outside the A/B
+std::vector<std::string> rtExactFirst;  // the session's first 10 that differ
+unsigned rtExactPrinted = 0;
+// The kind of pass this focus_cb call is for (the per-eye redraw sets it; the cut's draws and dispatches: none)
+int passKindNow = -1;
+const char* const kPassKinds[6] = {"lights", "shadow masks", "reflections", "AO", "post", "other"};
+std::string exact_where(int eye, int path, bool refill, unsigned bytes) {
+    char t[200];
+    std::snprintf(t, sizeof(t), "%s%s%s, eye %d, %u bytes, path %s%s", cutPhase ? "the cut" : "a focus view",
+                  passKindNow >= 0 ? ", " : "", passKindNow >= 0 ? kPassKinds[passKindNow] : "", eye, bytes,
+                  kCbPathNames[path], refill ? " (a refilled pool buffer)" : "");
+    return t;
+}
+void exact_differ(int slot, int path, bool refill, const std::string& where, const float* want, const float* got, size_t n) {
+    RtExactTally& x = rtExact[slot];
+    ++x.differ;
+    ++x.differByPath[path];
+    x.refillDiffer += refill ? 1 : 0;
+    if (rtExactFirst.size() >= 10)
+        return;
+    std::string floats;
+    unsigned shown = 0, total = 0;
+    for (size_t i = 0; i < n; ++i)
+        if (std::memcmp(&want[i], &got[i], 4) != 0) {
+            ++total;
+            if (shown < 6) {
+                char p[96];
+                std::snprintf(p, sizeof(p), "%s[%zu] exact %.9g bound %.9g", shown ? ", " : "", i, want[i], got[i]);
+                floats += p;
+                ++shown;
+            }
+        }
+    char head[64];
+    std::snprintf(head, sizeof(head), " (%s): %u floats differ: ", rt::round5_phase_name(slot < 3 ? slot : 2), total);
+    rtExactFirst.push_back(where + (slot < 3 ? head : std::string(" (outside the A/B): ") + std::to_string(total) +
+                                                          " floats differ: ") +
+                           floats);
+}
+struct ExactGpu {
+    ComPtr<ID3D11Buffer> staging;
+    struct Item {
+        UINT offset = 0;
+        std::vector<float> want;
+        std::string where;
+        int slot = 3, path = 0;
+        bool refill = false;
+    };
+    std::vector<Item> items;
+    UINT used = 0;
+    uint64_t frame = ~0ull;
+    bool waiting = false;  // copied, not read back yet
+} exactGpu;
+constexpr UINT kExactStagingBytes = 8u << 20;
+void exact_check(ID3D11Buffer* b, ID3D11Buffer* out, int eye) {
+    const auto s = shadows.find(b);
+    if (s == shadows.end())
+        return;
+    const std::vector<float>& src = s->second.floats;
+    const bool boxEye = eye == 0 || eye == 1;
+    const int toClipAt = boxEye && drawBox.toClip == b ? drawBox.toClipAt : -1;
+    const int fromSvAt = boxEye && drawBox.fromSv == b ? drawBox.fromSvAt : -1;
+    const int rectAt = boxEye && drawBox.rect == b && drawBox.rectAt >= 0 && static_cast<size_t>(drawBox.rectAt) + 6 <= src.size()
+                           ? drawBox.rectAt
+                           : -1;
+    std::vector<float> fresh;
+    const bool want = exact_rewrite(src, fresh, eye, toClipAt, fromSvAt, rectAt) > 0;
+    const int slot = rt5_slot();
+    const int path = cbPathNow;
+    RtExactTally& x = rtExact[slot];
+    ++x.byPath[path];
+    const bool refill = out != b && poolRefilled.count(out) != 0;
+    x.refills += refill ? 1 : 0;
+    const unsigned bytes = static_cast<unsigned>(src.size() * 4);
+    const std::vector<float>& expect = want ? fresh : src;
+    if (out == b) {  // the game's own buffer bound: its contents as written
+        ++x.compared;
+        if (std::memcmp(expect.data(), src.data(), bytes) != 0)
+            exact_differ(slot, path, refill, exact_where(eye, path, refill, bytes) + " (bound as the game's; a rewrite was due)",
+                         expect.data(), src.data(), src.size());
+        return;
+    }
+    ExactGpu& g = exactGpu;
+    if (g.waiting || g.used + ((bytes + 255) & ~255u) > kExactStagingBytes) {
+        ++x.notRead;
+        return;
+    }
+    if (!g.staging) {
+        const D3D11_BUFFER_DESC sd = {kExactStagingBytes, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+        if (FAILED(device->CreateBuffer(&sd, nullptr, &g.staging))) {
+            ++x.notRead;
+            return;
+        }
+    }
+    D3D11_BUFFER_DESC od{};
+    out->GetDesc(&od);
+    if (od.ByteWidth < bytes) {  // (a copy of another size bound: differs whatever its contents)
+        ++x.compared;
+        exact_differ(slot, path, refill, exact_where(eye, path, refill, bytes) + " (the copy bound is " +
+                                             std::to_string(od.ByteWidth) + " bytes)", expect.data(), src.data(), src.size());
+        return;
+    }
+    hooks::Bypass through;
+    const D3D11_BOX box = {0, 0, 0, bytes, 1, 1};
+    context1->CopySubresourceRegion(g.staging.Get(), 0, g.used, 0, 0, out, 0, &box);
+    ExactGpu::Item it;
+    it.offset = g.used;
+    it.want = expect;
+    it.where = exact_where(eye, path, refill, bytes);
+    it.slot = slot;
+    it.path = path;
+    it.refill = refill;
+    g.items.push_back(std::move(it));
+    g.used += (bytes + 255) & ~255u;
+    g.frame = frame.load(std::memory_order_relaxed);
+}
+// At each frame's end: an exact frame's copies read back once the GPU has them (without waiting; 30 frames at most)
+void exact_read_back() {
+    ExactGpu& g = exactGpu;
+    const uint64_t now = frame.load(std::memory_order_relaxed);
+    if (!g.waiting) {  // (called at the frame's end: an exact frame's copies are all made)
+        if (!g.items.empty()) {
+            g.waiting = true;
+            g.frame = now;
+        }
+        return;
+    }
+    if (now < g.frame + 2)
+        return;
+    hooks::Bypass through;
+    D3D11_MAPPED_SUBRESOURCE m{};
+    const HRESULT hr = context1->Map(g.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING && now < g.frame + 30)
+        return;
+    for (const ExactGpu::Item& it : g.items) {
+        RtExactTally& x = rtExact[it.slot];
+        if (FAILED(hr)) {
+            ++x.notRead;
+            continue;
+        }
+        ++x.compared;
+        ++x.gpu;
+        const float* got = reinterpret_cast<const float*>(static_cast<const uint8_t*>(m.pData) + it.offset);
+        if (std::memcmp(got, it.want.data(), it.want.size() * 4) != 0)
+            exact_differ(it.slot, it.path, it.refill, it.where, it.want.data(), got, it.want.size());
+    }
+    if (SUCCEEDED(hr))
+        context1->Unmap(g.staging.Get(), 0);
+    g.items.clear();
+    g.used = 0;
+    g.waiting = false;
+}
+// [experiment] acc_rt_census (gate frames): focus_cb's rewrites of the 36-vertex depth-only boxes ("acc rt boxes:"): the
+// distinct contents a frame (in and out), the paths, which floats the rewrite changes (rt::ChangedFloats)
+struct BoxCensus {
+    uint64_t frame = ~0ull, frames = 0, calls = 0, byPath[kCbPathCount] = {}, rewritten = 0, distinctSrc = 0,
+             distinctOut = 0, outHashed = 0;
+    std::unordered_set<uint64_t> srcNow, outNow;
+    std::map<size_t, uint64_t> sizes;  // bytes -> calls
+    rt::ChangedFloats changed;
+} boxCensus;
+void box_census_note(ID3D11Buffer* b, bool rewritten) {
+    const auto sh = shadows.find(b);
+    if (sh == shadows.end())
+        return;
+    BoxCensus& c = boxCensus;
+    if (c.frame != fs.frame) {
+        c.frame = fs.frame;
+        ++c.frames;
+        c.srcNow.clear();
+        c.outNow.clear();
+    }
+    const std::vector<float>& src = sh->second.floats;
+    ++c.calls;
+    ++c.byPath[cbPathNow];
+    c.rewritten += rewritten ? 1 : 0;
+    ++c.sizes[src.size() * 4];
+    if (c.srcNow.insert(hash_words(src.data(), src.size() * 4, 0x51)).second)
+        ++c.distinctSrc;
+    // (cbScratch holds the output on the paths that work it out: ops, layout, worked out)
+    if ((cbPathNow == kCbPathOps || cbPathNow == kCbPathLayout || cbPathNow == kCbPathFull) && cbScratch.size() == src.size()) {
+        ++c.outHashed;
+        if (c.outNow.insert(hash_words(cbScratch.data(), cbScratch.size() * 4, 0x52)).second)
+            ++c.distinctOut;
+        c.changed.add(src.data(), cbScratch.data(), src.size());
+    }
+}
+ID3D11Buffer* focus_cb(ID3D11Buffer* b, bool& rewritten, int eye, bool eyeLayout = false, bool eyeParameters = false) {
+    const uint64_t t0 = rt::ticks();
+    ID3D11Buffer* out = focus_cb_fast(b, rewritten, eye, eyeLayout, eyeParameters);
+    if (b) {  // acccpu3: "acc rt cb by class:"
+        ++rtw.cbBy[cbCallerNow][drawClassNow];
+        rtw.cbByTicks[cbCallerNow][drawClassNow] += rt::ticks() - t0;
+        rtw.cbByRewritten[cbCallerNow][drawClassNow] += rewritten ? 1 : 0;
+        if (rtCensusOn && fs.gateDue && drawClassNow == rt::kClassBox36 && cbPathNow != kCbPathNone)
+            box_census_note(b, rewritten);
+    }
+    ++rtw.cbByPath[cbPathNow];
+    if (exactFrameNow && b && cbPathNow != kCbPathNone)
+        exact_check(b, out ? out : b, eye);
+    return out;
 }
 
 // The eye whose rectangle (full or half size) `vp` is, or -1.
@@ -5040,6 +6720,15 @@ int eye_of_viewport_level(const D3D11_VIEWPORT& vp, int& level) {
     level = 0;
     if (std::fabs(vp.TopLeftY) > 0.5f)
         return -1;
+    // acc_rt_trims: ACC's output-pair rule asked once a call (it reads ACC's last DLSS evaluation), when first needed
+    int pairRule = -1;
+    const auto pair_rule = [&] {
+        if (!rtTrimsOn)
+            return acc_output_eye_size() || fixToneNoGap.load(std::memory_order_relaxed);
+        if (pairRule < 0)
+            pairRule = acc_output_eye_size() || fixToneNoGap.load(std::memory_order_relaxed) ? 1 : 0;
+        return pairRule == 1;
+    };
     for (int e = 0; e < 2; ++e) {
         const EyeFocus& ef = eyes[e];
         if (!ef.valid)
@@ -5048,8 +6737,7 @@ int eye_of_viewport_level(const D3D11_VIEWPORT& vp, int& level) {
             // The right eye at its View's place, or (periphery DLAA: ACC's output-pair targets) right after the left.
             // (acc_tone_no_gap_target: the same without periphery DLAA, ACC's final image at two eyes' width)
             const bool at = std::fabs(vp.TopLeftX - halved(ef.eyeRectMin[0], k)) < 0.5f ||
-                            (e == 1 && (acc_output_eye_size() || fixToneNoGap.load(std::memory_order_relaxed)) &&
-                             std::fabs(vp.TopLeftX - halved(ef.eyeSize[0], k)) < 0.5f);
+                            (e == 1 && pair_rule() && std::fabs(vp.TopLeftX - halved(ef.eyeSize[0], k)) < 0.5f);
             if (at && std::fabs(vp.Width - halved(ef.eyeSize[0], k)) < 0.5f && std::fabs(vp.Height - halved(ef.eyeSize[1], k)) < 0.5f) {
                 level = k;
                 return e;
@@ -5581,9 +7269,157 @@ void resample_bloom(int e, ID3D11ShaderResourceView* game, ID3D11ShaderResourceV
 
 // A per-eye draw (not two-eye) at an eye's rectangle into targets of the eye pair's or half size: drawn again for that
 // eye's focus view. True: drawn again.
+// [experiment] acc_rt_light_trail (acccpu3; gate frames only): where the focus view's lighting first departs from the
+// eye's. The per-eye passes drawn again come in groups (the same eye, target, vertex count and kind in a row: 52 light
+// spheres, a shadow mask, a composite); when a group ends (the next redraw starts another, or the light gate), its
+// target's focus box is read back from the focus view's twin and from the eye at the same points, and the focus/eye
+// brightness per channel logged ("acc rt light trail:"). Measured before the next group draws: both hold the group's
+// result (the game's own draw of it ran before; ours too). Two-eye (MVR) draws and dispatches aren't per-eye redraws:
+// a group's ratio includes them where they wrote the same target in between.
+struct TrailGroup {
+    int e = -1;
+    ComPtr<ID3D11Texture2D> game, twin;
+    UINT count = 0;
+    int rtTop = 0, format = 0;
+    bool dsv = false;
+    unsigned draws = 0;
+    const char* kind = "?";
+};
+TrailGroup trailPending;
+uint64_t trailFrame = ~0ull;
+unsigned trailPass[2] = {}, trailGateFrames[4] = {};
+bool trailFull = false;                          // this gate frame's every group logged (the first two of each phase)
+std::string trailFirstOff[2];                    // the first group past 3%, per eye
+double trailLast[2] = {1, 1};
+bool trail_on() { return rtLightTrail && fs.gateDue && trailActive; }
+double trailRefMean[2] = {};  // the frame's first measured group's eye mean (the base pass's scene colour)
+void trail_measure(TrailGroup& g) {
+    if (g.e < 0 || !g.game || !g.twin)
+        return;
+    D3D11_TEXTURE2D_DESC gd{}, td{};
+    g.game->GetDesc(&gd);
+    g.twin->GetDesc(&td);
+    if (!colour_supported(gd.Format) || !colour_supported(td.Format))
+        return;
+    const int e = g.e;
+    const D3D11_BOX eb = eye_box(e, g.game.Get());
+    const UINT fx0 = static_cast<UINT>(focus_x0(e));
+    if (fx0 + static_cast<UINT>(focusW) > td.Width || static_cast<UINT>(focusH) > td.Height)
+        return;
+    const D3D11_BOX fb = {fx0, 0, 0, fx0 + static_cast<UINT>(focusW), static_cast<UINT>(focusH), 1};
+    Readback eyeR, focusR;
+    if (!read_back(g.game.Get(), &eb, eyeR) || !read_back(g.twin.Get(), &fb, focusR))
+        return;
+    double f[3] = {}, v[3] = {};
+    uint64_t n = 0;
+    for (int y = 2; y < focusH - 2; y += 6)
+        for (int x = 2; x < focusW - 2; x += 6) {
+            int ex, ey;
+            eye_texel(e, x, y, ex, ey);
+            float cf[4], ce[4];
+            if (!colour_at(focusR, static_cast<int>(fx0) + x, y, cf) || !colour_at(eyeR, ex, ey, ce))
+                continue;
+            if (!std::isfinite(cf[0] + cf[1] + cf[2]) || !std::isfinite(ce[0] + ce[1] + ce[2]))
+                continue;
+            for (int c = 0; c < 3; ++c) {
+                f[c] += cf[c];
+                v[c] += ce[c];
+            }
+            ++n;
+        }
+    const auto ratio = [](double a, double b) { return b > 1e-6 ? a / b : 0.0; };
+    // (acccpu3c) a target nearly empty in the box (its eye mean under 2% of the frame's first group's): the ratio of two
+    // near-zero sums, not compared (acccpu3b: 0.0 / 4.5 / 39.8 at the group before the scene colour's next pass)
+    const double eyeMean = n ? (v[0] + v[1] + v[2]) / (3.0 * static_cast<double>(n)) : 0.0;
+    if (trailRefMean[e] <= 0 && eyeMean > 0)
+        trailRefMean[e] = eyeMean;
+    const bool nearEmpty = trailRefMean[e] > 0 && eyeMean < 0.02 * trailRefMean[e];
+    const double r = ratio(f[0], v[0]), gr = ratio(f[1], v[1]), b = ratio(f[2], v[2]);
+    const double all = ratio(f[0] + f[1] + f[2], v[0] + v[1] + v[2]);
+    const unsigned pass = ++trailPass[e];
+    const bool off = !nearEmpty && all > 0 && std::fabs(all - 1) > 0.03;
+    const bool moved = !nearEmpty && std::fabs(all - trailLast[e]) > 0.02;  // (against this eye's last group)
+    if (!nearEmpty)
+        trailLast[e] = all;
+    char label[200];
+    std::snprintf(label, sizeof(label), "pass %u %s x%u (%u vertices, %d target%s%s, format %d, %ux%u)", pass, g.kind, g.draws,
+                  g.count, g.rtTop, g.rtTop == 1 ? "" : "s", g.dsv ? " + depth" : "", g.format, gd.Width, gd.Height);
+    if (nearEmpty) {
+        if (trailFull)
+            simqvfr::logf("acc rt light trail: frame %llu eye %d %s: eye mean %.4f against %.4f (near-empty target: not compared)",
+                          static_cast<unsigned long long>(fs.frame), e, label, eyeMean, trailRefMean[e]);
+        return;
+    }
+    if (off && trailFirstOff[e].empty()) {
+        char what[220];
+        std::snprintf(what, sizeof(what), "%s ratio %.3f", label, all);
+        trailFirstOff[e] = what;
+    }
+    if (trailFull || off || moved)
+        simqvfr::logf("acc rt light trail: frame %llu eye %d %s: focus/eye r/g/b %.3f/%.3f/%.3f (all %.3f) over %llu points%s",
+                      static_cast<unsigned long long>(fs.frame), e, label, r, gr, b, all, static_cast<unsigned long long>(n),
+                      off ? " DEPARTS" : moved ? " (moved)" : "");
+}
+// A per-eye redraw starts: the group before measured when this one is another
+void trail_begin(int e, UINT count, int rtTop, ID3D11RenderTargetView* game, ID3D11RenderTargetView* twin, bool dsv,
+                 int format) {
+    if (!trail_on())
+        return;
+    if (trailFrame != fs.frame) {
+        trailFrame = fs.frame;
+        trailPending = TrailGroup{};
+        trailPass[0] = trailPass[1] = 0;
+        trailFirstOff[0].clear();
+        trailFirstOff[1].clear();
+        trailLast[0] = trailLast[1] = 1;
+        trailRefMean[0] = trailRefMean[1] = 0;
+        trailFull = trailGateFrames[rt5_slot()]++ < 2;
+    }
+    ComPtr<ID3D11Resource> gh, th;
+    ID3D11Texture2D* gt = game ? texture_of(game, gh) : nullptr;
+    ID3D11Texture2D* tt = twin ? texture_of(twin, th) : nullptr;
+    TrailGroup& p = trailPending;
+    if (p.e == e && p.game.Get() == gt && p.count == count && p.rtTop == rtTop && p.dsv == dsv) {
+        ++p.draws;
+        return;
+    }
+    trail_measure(p);
+    p = TrailGroup{};
+    p.e = e;
+    p.game = gt;
+    p.twin = tt;
+    p.count = count;
+    p.rtTop = rtTop;
+    p.dsv = dsv;
+    p.format = format;
+    p.draws = 1;
+}
+void trail_kind(const char* kind) {
+    if (trail_on() && trailPending.e >= 0)
+        trailPending.kind = kind;
+}
+// The light gate (the scene's end): the last group measured, the frame's verdict per eye
+void trail_flush() {
+    if (!trail_on() || trailFrame != fs.frame)
+        return;
+    trail_measure(trailPending);
+    trailPending = TrailGroup{};
+    for (int e = 0; e < 2; ++e)
+        simqvfr::logf("acc rt light trail: frame %llu eye %d (%s): %u groups measured; %s", static_cast<unsigned long long>(fs.frame),
+                      e, rt5PhaseNow >= 0 && rt5PhaseNow < 3 ? rt::round5_phase_name(rt5PhaseNow) : "outside the A/B",
+                      trailPass[e],
+                      trailFirstOff[e].empty() ? "no group's focus/eye brightness more than 3% off"
+                                               : ("the first more than 3% off: " + trailFirstOff[e]).c_str());
+}
+
 bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call, ID3D11RenderTargetView* const* rtvs,
                       int rtTop, ID3D11DepthStencilView* dsv) {
     ObserverClock clock(windowEyeCpuMs);
+    struct InEye {  // (acc_rt_slack: its own flush of the batch is the two-eye draws', not a per-eye redraw's)
+        bool was = slack.inEye;
+        InEye() { slack.inEye = true; }
+        ~InEye() { slack.inEye = was; }
+    } inEye;
     simqvfr::gpu_marks::mark(context, "before our eye draw (frame's eye draws)", fs.eyeDraws);
     // After the base pass started: UE's occlusion boxes (per-eye depth-only draws before it) stay the eye's alone.
     if (!config.eyePasses || !focusW || !eyes[0].valid || !eyes[1].valid || fs.base == 0)
@@ -5596,9 +7432,17 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
     const bool half = level > 0;
     if (e < 0 || (rtTop == 0 && !dsv))
         return false;
+    // "acc rt per-eye redraw:" this redraw's pieces (ticks into rtw.eye*), its kind once known
+    const uint64_t redraw0 = rt::ticks();
+    rt::Laps el;
+    struct KindNow {  // (passKindNow: "acc rt exact:" names the kind of a buffer that differs)
+        ~KindNow() { passKindNow = -1; }
+    } kindNow;
     flush_batch(4);
+    el.lap(rtw.eyeFlush);
     mapEye = e;  // (the room: its post geometry after its DLSS)
     build_value_map();
+    el.lap(rtw.eyeMap);
     ID3D11RenderTargetView* rtvTwin[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
     for (int i = 0; i < rtTop; ++i)
         if (rtvs[i] && !(rtvTwin[i] = twin_rtv(rtvs[i]))) {
@@ -5613,6 +7457,13 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
         ++windowEyeSkipped;
         focus_trace::skip(focus_trace::kSkipEye);
         return false;
+    }
+    el.lap(rtw.eyeTwins);
+    if (trail_on()) {  // acc_rt_light_trail (gate frames)
+        D3D11_RENDER_TARGET_VIEW_DESC d0{};
+        if (rtvs[0])
+            rtvs[0]->GetDesc(&d0);
+        trail_begin(e, call.count, rtTop, rtvs[0], rtvTwin[0], dsv != nullptr, static_cast<int>(d0.Format));
     }
     ID3D11Buffer* vs[kSlots] = {};
     ID3D11Buffer* ps[kSlots] = {};
@@ -5702,6 +7553,7 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
         traces = traceVerdict.yes;  // (ownFloatTarget && hzb && (tall || traceNoTall))
         if (focus_trace::on)
             focus_trace::near_miss("traces", traceVerdict);
+        rtw.hzbNotTaken += ownFloatTarget && hzb && !traces ? 1 : 0;
         if (ownFloatTarget && hzb && (traceSeenLogged < 6 || dumpNow)) {  // which float-target passes with the eye's HZB were taken
             ++traceSeenLogged;
             simqvfr::logf("acc api focus: eye %d frame %llu: a float pass reading the eye's HZB (%u vertices): %s (tallest "
@@ -5733,6 +7585,13 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
     if (((traces && config.traceUpscale) || ambient) && !ab_skips(2))
         resampled = resample_trace(e, rtvs[0], rtvTwin[0], ambient);
     const bool hybrid = resampled && traces && !ambient && config.traceHybrid && over_blend() != nullptr;
+    if (ambient) {
+        ++rtw.aoSeen;
+        ++(resampled ? rtw.aoResampled : rtw.aoAgain);
+    } else if (traces) {
+        ++rtw.traceSeen;
+        ++(hybrid ? rtw.traceHybrid : resampled ? rtw.traceResampled : rtw.traceAgain);
+    }
     if (hybrid) {
         // Drawn again below in the focus view's own screen (not the eye's: its own depth pyramid, the value map's
         // parameters), blended over the eye's resampled image by its own coverage (UE's reflections are colour x
@@ -5741,6 +7600,7 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
         dump_pass(e, rtvs[0], rtvTwin[0], "resample", call.count, call.instances);
         ++totals.traceHybrids;
     } else if (resampled) {
+        trail_kind(ambient ? "AO (resampled from the eye)" : "reflections (resampled from the eye)");
         release_all(reinterpret_cast<ID3D11View* const*>(srvs), kSrvSlots);
         release_buffers(vs, kSlots);
         release_buffers(ps, kSlots);
@@ -5936,8 +7796,20 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
                           "shadow mask) drawn with the eye's View laid out around the focus view (its contact shadows the "
                           "eye's)", e);
     }
+    const int kind = screenLight ? 0 : mask ? 1 : traces ? 2 : ambient ? 3 : toneLike ? 4 : 5;
+    passKindNow = kind;
+    trail_kind(hybrid ? "reflections (hybrid)" : kPassKinds[kind]);
+    el.lap(rtw.eyeReads);
+    uint64_t pathBefore[kCbPathCount];
+    std::memcpy(pathBefore, rtw.cbByPath, sizeof(pathBefore));
+    const uint64_t upsBefore = rtw.uploads + rtw.reuses;
+    const CallerScope caller(kCallerRedraw);
     int rewritten = focus_cbs(vs, vsF, e, false, toneEyeVs && toneLike) +
                     focus_cbs(ps, psF, e, mask || traces || screenLight, traces);
+    for (int k = 0; k < kCbPathCount; ++k)
+        rtw.eyePath[k] += rtw.cbByPath[k] - pathBefore[k];
+    rtw.eyeUploads += rtw.uploads + rtw.reuses - upsBefore;
+    el.lap(rtw.eyeCbs);
     if (call.count == 36 && call.instances == 1) {
         ++note36;
         if (drawBox.toClipAt >= 0 || drawBox.fromSvAt >= 0)
@@ -5947,13 +7819,13 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
         for (int i = 0; i < kSlots; ++i)
             if (vs[i] && vsF[i] != vs[i] && buffer_bytes(vs[i]) >= 1024) {
                 const auto sh = shadows.find(vs[i]);
-                if (sh == shadows.end() || !looks_like_view(sh->second.floats))
+                if (sh == shadows.end() || !shadow_view(sh->second))
                     vsF[i] = vs[i];
             }
     if (toneLike && toneVignetteFix && eyeScreen && !toneEyeVs && (e == 0 || e == 1))
         for (int i = 0; i < kSlots; ++i) {
             const auto sh = vs[i] && buffer_bytes(vs[i]) >= 1024 ? shadows.find(vs[i]) : shadows.end();
-            if (sh == shadows.end() || looks_like_view(sh->second.floats))
+            if (sh == shadows.end() || shadow_view(sh->second))
                 continue;
             const std::vector<float>& src = sh->second.floats;
             const double hw = eyes[e].eyeSize[0] / 2, hh = eyes[e].eyeSize[1] / 2;
@@ -6094,7 +7966,7 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
         for (int i = 0; i < kSlots && !view; ++i)
             if (ps[i]) {
                 const auto sh = shadows.find(ps[i]);
-                if (sh != shadows.end() && looks_like_view(sh->second.floats))
+                if (sh != shadows.end() && shadow_view(sh->second))
                     view = ps[i];
             }
         if (ID3D11PixelShader* twinPs = view ? eye_march_ps(marchGamePs.Get()) : nullptr) {
@@ -6127,6 +7999,7 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
         }
         simqvfr::D3D11SectionTimer::Scope timed(gpuTimer, context, mask ? kGpuEyeMask : traces ? kGpuEyeTrace : kGpuEyeDraw,
                                                 label);
+        el.lap(rtw.eyeSets);
         switch (ab_skips(2) ? -1 : static_cast<int>(call.entry)) {
             case -1: break;  // the A/B: the per-eye passes left out
             case hooks::kDrawIndexed: context->DrawIndexed(call.count, call.start, call.baseVertex); break;
@@ -6136,6 +8009,7 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
                 break;
             default: context->DrawInstanced(call.count, call.instances, call.start, call.startInstance); break;
         }
+        el.lap(rtw.eyeDraw);
     }
     if (leafing) {
         context->PSSetShader(leafGamePs.Get(), nullptr, 0);
@@ -6291,6 +8165,10 @@ bool reissue_eye_draw(ID3D11DeviceContext* context, const hooks::DrawCall& call,
     ++totals.eyeDrawsReissued;
     windowCbsRewritten += static_cast<uint64_t>(rewritten);
     totals.cbsRewritten += static_cast<uint64_t>(rewritten);
+    el.lap(rtw.eyeRestore);
+    ++rtw.eyeRedraws;
+    ++rtw.kindCount[kind];
+    rtw.kindTicks[kind] += rt::ticks() - redraw0;
     return true;
 }
 
@@ -6349,7 +8227,7 @@ int hzb_eye(ID3D11Buffer* const (&cs)[kSlots], ID3D11ShaderResourceView* const* 
             bool has1 = false, has0 = false, round1 = false;
             for (ID3D11Buffer* b : cs) {
                 const auto s = b ? shadows.find(b) : shadows.end();
-                if (s == shadows.end() || looks_like_view(s->second.floats))
+                if (s == shadows.end() || shadow_view(s->second))
                     continue;
                 const size_t n = std::min(reach, s->second.floats.size());
                 // When the right eye ends exactly at the targets' edge (a 40% launch: (2076 + 2076) / 4152), its UV
@@ -6420,7 +8298,7 @@ void reissue_eye_dispatch(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) 
     int e = -1;
     for (ID3D11Buffer* b : cs) {
         const auto s = b ? shadows.find(b) : shadows.end();
-        if (s == shadows.end() || !looks_like_view(s->second.floats))
+        if (s == shadows.end() || !shadow_view(s->second))
             continue;
         const int ve = eye_of(s->second.floats);
         const float* size = vec(s->second.floats, fv::kViewSizeAndInvSize);
@@ -6475,6 +8353,7 @@ void reissue_eye_dispatch(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) 
     build_value_map();
     ID3D11Buffer* csF[kSlots];
     drawGrid = LightGrid{};
+    const CallerScope caller(kCallerDispatchRedraw);
     const int rewritten = focus_cbs(cs, csF, e);
     ID3D11ShaderResourceView* srvs[kCsSrvSlots] = {};
     ID3D11ShaderResourceView* srvTwin[kCsSrvSlots] = {};
@@ -6835,12 +8714,31 @@ void stage_gate() {
 }
 
 int lightImages[2] = {0, 0}, flipImages[2] = {0, 0};
+unsigned lightSkips = 0, lightCropsTaken = 0;
+void trail_flush();
 void light_gate() {
     fs.lightDone = true;
+    trail_flush();  // (acc_rt_light_trail: the frame's last lighting pass measured, the frame's verdict)
+    static unsigned refreshLogged = 0;
+    if (const int found = twins_refresh(); found && refreshLogged++ < 3)
+        simqvfr::logf("acc api focus: light gate frame %llu: %d booked target(s) got their twin at the gate (made after "
+                      "the base pass was booked: MVR)", static_cast<unsigned long long>(fs.frame), found);
     stage_gate();
-    if (!eyeTargets[0] || !twinTargets[0])
+    // (2026-12-03 run: 6 gate frames reached here and none measured: with MVR the base pass is drawn two-eye and the
+    // targets were booked only by the per-eye base redraw, which MVR leaves out; now booked by the MVR draw too)
+    if (!eyeTargets[0] || !twinTargets[0]) {
+        if (lightSkips < 6 || lightSkips % 20 == 0)
+            simqvfr::logf("acc api focus: light gate frame %llu skipped: %s (%u skipped so far)",
+                          static_cast<unsigned long long>(fs.frame),
+                          !eyeTargets[0] ? "no scene colour booked for this gate frame (the base pass's target 0)"
+                                         : "the scene colour has no twin",
+                          lightSkips + 1);
+        ++lightSkips;
         return;
+    }
     ++totals.lightGates;
+    if (!fs.depthCounted)
+        ++rtGates[rt5_slot()].lightNoDepth;
     D3D11_TEXTURE2D_DESC d{};
     eyeTargets[0]->GetDesc(&d);
     Readback focusR;
@@ -6854,6 +8752,12 @@ void light_gate() {
         Readback eyeR;
         if (!read_back(eyeTargets[0].Get(), &box, eyeR))
             continue;
+        // acccpu3: each point's depth band from the eye's depth (cockpit, track, scenery, sky), the focus/eye colour per
+        // band and channel (rt::BandSums)
+        Readback depthR;
+        const bool haveDepth = eyeDepth && read_depth_box(eyeDepth.Get(), eye_box(e, eyeDepth.Get()), depthR);
+        const double nearCm = eyes[e].proj[14];
+        rt::BandSums bands;
         const auto close = [](const float (&a)[4], const float (&b)[4]) {
             for (int c = 0; c < 3; ++c) {
                 const float x = a[c], y = b[c];
@@ -6889,6 +8793,8 @@ void light_gate() {
                 agree += close(cf, ce) ? 1 : 0;
                 sumF += cf[0] + cf[1] + cf[2];
                 sumE += ce[0] + ce[1] + ce[2];
+                if (float de = 0; haveDepth && depth_at(depthR, ex, ey, de))
+                    bands.add(rt::depth_band(de, nearCm), cf, ce);
                 const size_t fb = static_cast<size_t>(y / kFlipBlock) * fbw + x / kFlipBlock;
                 flipF[fb] += cf[0] + cf[1] + cf[2];
                 flipE[fb] += ce[0] + ce[1] + ce[2];
@@ -7003,6 +8909,77 @@ void light_gate() {
         ratioEye[e] = sumE > 0 ? sumF / sumE : 0;
         totals.lastLightAgree[e] = agreeEye[e];
         totals.lastLightRatio[e] = ratioEye[e];
+        {  // acccpu3: by depth band and channel; a band more than 3% off logged on its own ("OFF BY")
+            RtGateTally& tally = rtGates[rt5_slot()];
+            tally.light.add(bands);
+            std::string line;
+            for (int bd = 0; bd < rt::kBandCount; ++bd) {
+                char part[120];
+                std::snprintf(part, sizeof(part), "%s%s %.3f/%.3f/%.3f (%llu)", bd ? ", " : "", rt::depth_band_name(bd),
+                              bands.ratio(bd, 0), bands.ratio(bd, 1), bands.ratio(bd, 2),
+                              static_cast<unsigned long long>(bands.n[bd]));
+                line += part;
+            }
+            simqvfr::logf("acc api focus: light gate %u eye %d by depth band (focus/eye r/g/b, points; near < 1.5 m, mid < "
+                          "30 m, far, sky%s): %s", gatesTaken, e, haveDepth ? "" : "; NO eye depth read: no bands",
+                          line.c_str());
+            for (int bd = 0; bd < rt::kBandCount; ++bd) {
+                int ch = -1;
+                const double off = bands.worst_off(bd, &ch);
+                if (bands.n[bd] >= 16 && std::fabs(off) > 0.03)
+                    simqvfr::logf("acc rt light gates: gate %u frame %llu eye %d (%s): %s OFF BY %+.1f%% (%s; r/g/b %.3f/%.3f/%.3f "
+                                  "over %llu points)",
+                                  gatesTaken, static_cast<unsigned long long>(fs.frame), e,
+                                  rt5PhaseNow >= 0 && rt5PhaseNow < 3 ? rt::round5_phase_name(rt5PhaseNow) : "outside the A/B",
+                                  rt::depth_band_name(bd), off * 100, ch == 0 ? "red" : ch == 1 ? "green" : "blue",
+                                  bands.ratio(bd, 0), bands.ratio(bd, 1), bands.ratio(bd, 2),
+                                  static_cast<unsigned long long>(bands.n[bd]));
+            }
+        }
+        if (rtLightCrops > 0 && lightCropsTaken < static_cast<unsigned>(rtLightCrops) &&
+            (totals.lightGates - 1) % static_cast<unsigned>(rtLightCropEvery) == 0) {  // acc_rt_light_crops, _crop_every
+            ++lightCropsTaken;
+            char what[96];
+            std::snprintf(what, sizeof(what), "light crop: gate %u eye %d (%s)", gatesTaken, e,
+                          rt5PhaseNow >= 0 && rt5PhaseNow < 3 ? rt::round5_phase_name(rt5PhaseNow) : "outside the A/B");
+            std::string slug = rt5PhaseNow >= 0 && rt5PhaseNow < 3 ? rt::round5_phase_name(rt5PhaseNow) : "no-ab";
+            for (char& c : slug)
+                c = std::isalnum(static_cast<unsigned char>(c)) ? static_cast<char>(std::tolower(static_cast<unsigned char>(c))) : '-';
+            // focus | the eye at the same points, at the focus view's size (the lit scene colour, before post) | the
+            // brightness ratio (grey 1:1, the focus brighter: yellow, darker: blue, by 32-pixel block)
+            wchar_t cropNo[8];  // (acccpu3c: numbered by the crops taken, not the stage's gate: acccpu3b's overwrote 8 of 12)
+            swprintf_s(cropNo, L"%03u", lightCropsTaken);
+            save_panels(L"acc-light-crop-" + std::wstring(cropNo) + L"-gate" + std::to_wstring(gatesTaken) + L"-eye" +
+                            std::to_wstring(e) + L"-" +
+                            std::wstring(slug.begin(), slug.end()) + L".png",
+                        what, agreeEye[e], [&](int x, int y, uint8_t (&px)[3][3]) {
+                            int ex, ey;
+                            eye_texel(e, x, y, ex, ey);
+                            float cf[4] = {}, ce[4] = {};
+                            colour_at(focusR, focus_x0(e) + x, y, cf);
+                            colour_at(eyeR, ex, ey, ce);
+                            for (int c = 0; c < 3; ++c) {
+                                px[0][c] = tone(cf[c]);
+                                px[1][c] = tone(ce[c]);
+                            }
+                            const size_t b = static_cast<size_t>(y / kBlock) * bw + x / kBlock;
+                            float sf = 0, se = 0;
+                            for (int c = 0; c < 3; ++c) {
+                                sf += blockN[b] ? blockF[b * 3 + c] / blockN[b] : 0;
+                                se += blockN[b] ? blockE[b * 3 + c] / blockN[b] : 0;
+                            }
+                            const double r = se > 1e-4f ? sf / se : 1;
+                            const uint8_t g = static_cast<uint8_t>((px[1][0] + px[1][1] + px[1][2]) / 9 + 60);
+                            const double k = std::clamp(std::fabs(r - 1) * 10, 0.0, 1.0);  // full colour at 10% off
+                            const uint8_t hi[3] = {static_cast<uint8_t>(r > 1 ? 255 : 40), static_cast<uint8_t>(r > 1 ? 220 : 90),
+                                                   static_cast<uint8_t>(r > 1 ? 0 : 255)};
+                            for (int c = 0; c < 3; ++c)
+                                px[2][c] = static_cast<uint8_t>(g + (hi[c] - g) * k);
+                        },
+                        true,
+                        "focus | the eye at the same points, the same scale | per 32-pixel block focus/eye brightness: grey "
+                        "equal, yellow the focus brighter, blue darker, full colour at 10%");
+        }
         if (agreeEye[e] < 0.95 && lightImages[e] < (gatesTaken >= 4 ? 4 : 2)) {
             ++lightImages[e];
             char what[80];
@@ -7034,6 +9011,8 @@ void light_gate() {
                   static_cast<unsigned long long>(fs.eyeDraws), static_cast<unsigned long long>(fs.eyeDispatches),
                   static_cast<unsigned long long>(fs.hzbDispatches), agreeEye[0] * 100, agreeEye[1] * 100, ratioEye[0], ratioEye[1],
                   blockEye[0] * 100, blockEye[1] * 100);
+    for (int e = 0; e < 2; ++e)
+        rt_gate_note(3, agreeEye[e], ratioEye[e]);
 }
 
 // Output resolution: a target or UAV taller than the eye pair's (DLSS's 5190x4168): the per-eye passes are over.
@@ -7420,6 +9399,7 @@ void dlaa_gate(ID3D11DeviceContext* context, const D3D11_VIEWPORT& vp, ID3D11Ren
                   "%.3f, detail one pixel apart focus/eye %.3f",
                   gatesTaken, static_cast<unsigned long long>(fs.frame), e, w, h, od.Width, od.Height, static_cast<int>(od.Format),
                   pointAgree * 100, blockAgree * 100, sumE > 0 ? sumF / sumE : 0.0, edgeE > 0 ? edgeF / edgeE : 0.0);
+    rt_gate_note(4, pointAgree);
     if (dlaaImages[e] < (gatesTaken >= 4 ? 3 : 1)) {
         ++dlaaImages[e];
         char what[80];
@@ -7472,10 +9452,42 @@ size_t shaderCodeBytes = 0;
 simqvfr::ObjectVtable* shaderVtable = nullptr;
 ID3D11Device* shaderDevice = nullptr;  // compared only
 
+// [experiment] acc_mvr_late_twins (round 4's test build): D3D11's device creation hooked from xrCreateInstance to the
+// game's first frame, so the shaders ACC makes before its session (UE's global shaders: "13 shaders without code",
+// accfg10/11) are kept too. Their code is used (twins made) only while round 4 is on (late_twins_gated).
+bool lateTwinsOn = false;          // the key, as read at launch
+std::atomic<bool> beforeSession{false};  // the device creation hook is on: shaders kept now are "early"
+std::unordered_set<void*> earlyShaders;  // (under shaderMutex) kept before the session's own hook
+uint64_t earlyKept = 0;                  // how many (the log)
+std::atomic<bool> earlyAny{false};       // earlyShaders isn't empty (no lock taken when it is)
+// A shader kept before the session whose twins are off now (round 4 off, or acc_mvr_late_twins off): as if no code
+bool late_twin_gated(const void* shader) {
+    if (!earlyAny.load(std::memory_order_relaxed))
+        return false;
+    bool early = false;
+    {
+        std::lock_guard guard(shaderMutex);
+        early = earlyShaders.count(const_cast<void*>(shader)) != 0;
+    }
+    return early && !(lateTwinsOn && rtCutsNow && rt4Now.fixes);
+}
+bool is_early_shader(const void* shader) {
+    if (!earlyAny.load(std::memory_order_relaxed))
+        return false;
+    std::lock_guard guard(shaderMutex);
+    return earlyShaders.count(const_cast<void*>(shader)) != 0;
+}
 void keep_shader(const void* code, SIZE_T size, void* shader) {
     if (!shader || !code || !size)
         return;
     std::lock_guard guard(shaderMutex);
+    if (beforeSession.load(std::memory_order_relaxed)) {
+        earlyShaders.insert(shader);
+        ++earlyKept;
+        earlyAny = true;
+    } else if (!earlyShaders.empty()) {
+        earlyShaders.erase(shader);  // (an address made again after the session: an ordinary shader now)
+    }
     if (shaderCodeBytes + size > (512u << 20))
         return;
     auto& kept = shaderCode[shader];
@@ -7621,9 +9633,19 @@ HRESULT STDMETHODCALLTYPE create_cs(ID3D11Device* dev, const void* code, SIZE_T 
     return hr;
 }
 
+std::unordered_set<ID3D11Device*> shaderDevices;  // every device given our creation hooks (never twice: one chain each)
 void keep_shaders_of(ID3D11Device* dev) {
-    if (!dev || shaderDevice == dev)
+    if (!dev || shaderDevice == dev || shaderDevices.count(dev))
         return;
+    // (one chain of originals for every device: a device whose shader creation is another function, a debug layer's or
+    // a wrapper's, isn't given ours)
+    void* const slot = (*reinterpret_cast<void***>(dev))[kCreateVertexShaderSlot];
+    if (originalCreateVs && slot != reinterpret_cast<void*>(originalCreateVs)) {
+        simqvfr::logf("acc api focus: a device whose shader creation is another function (%p, ours chain %p): not kept",
+                      slot, reinterpret_cast<void*>(originalCreateVs));
+        return;
+    }
+    shaderDevices.insert(dev);
     auto* vtable = new simqvfr::ObjectVtable;  // never put back: the device may outlive us (object_vtable.h)
     const bool ok = vtable->install(dev, simqvfr::kD3D11DeviceSlots,
                                     {{kCreateVertexShaderSlot, reinterpret_cast<void*>(&create_vs), reinterpret_cast<void**>(&originalCreateVs)},
@@ -7637,6 +9659,95 @@ void keep_shaders_of(ID3D11Device* dev) {
 }
 
 
+// acc_mvr_late_twins: D3D11CreateDevice / D3D11CreateDeviceAndSwapChain hooked (the process's one MinHook) from the
+// adapter's configure (xrCreateInstance) to the game's first frame: each device made meanwhile gets our shader creation
+// (keep_shaders_of), as LMU's, rF2's and the SCS games' shader probes do (engine/multi_view_shaders.cpp).
+using CreateDeviceFn = HRESULT(WINAPI*)(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL*, UINT, UINT,
+                                        ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
+using CreateDeviceChainFn = HRESULT(WINAPI*)(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL*, UINT,
+                                             UINT, const DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**, ID3D11Device**,
+                                             D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
+CreateDeviceFn earlyCreateDevice = nullptr;
+CreateDeviceChainFn earlyCreateDeviceChain = nullptr;
+void* earlyTargets[2] = {};
+std::atomic<int> earlyDevices{0};
+HRESULT WINAPI early_create_device(IDXGIAdapter* a, D3D_DRIVER_TYPE t, HMODULE sw, UINT flags, const D3D_FEATURE_LEVEL* fl,
+                                   UINT n, UINT sdk, ID3D11Device** made, D3D_FEATURE_LEVEL* level,
+                                   ID3D11DeviceContext** context) {
+    const HRESULT hr = earlyCreateDevice(a, t, sw, flags, fl, n, sdk, made, level, context);
+    if (SUCCEEDED(hr) && made && *made && beforeSession.load()) {
+        keep_shaders_of(*made);
+        ++earlyDevices;
+    }
+    return hr;
+}
+HRESULT WINAPI early_create_device_chain(IDXGIAdapter* a, D3D_DRIVER_TYPE t, HMODULE sw, UINT flags,
+                                         const D3D_FEATURE_LEVEL* fl, UINT n, UINT sdk, const DXGI_SWAP_CHAIN_DESC* desc,
+                                         IDXGISwapChain** chain, ID3D11Device** made, D3D_FEATURE_LEVEL* level,
+                                         ID3D11DeviceContext** context) {
+    const HRESULT hr = earlyCreateDeviceChain(a, t, sw, flags, fl, n, sdk, desc, chain, made, level, context);
+    if (SUCCEEDED(hr) && made && *made && beforeSession.load()) {
+        keep_shaders_of(*made);
+        ++earlyDevices;
+    }
+    return hr;
+}
+void early_device_hook() {
+    static bool tried = false;  // (once a process: xrCreateInstance may come twice)
+    if (tried)
+        return;
+    tried = true;
+    HMODULE d3d = LoadLibraryW(L"d3d11.dll");  // (the game loads it in any case: its renderer)
+    void* fns[2] = {d3d ? reinterpret_cast<void*>(GetProcAddress(d3d, "D3D11CreateDevice")) : nullptr,
+                    d3d ? reinterpret_cast<void*>(GetProcAddress(d3d, "D3D11CreateDeviceAndSwapChain")) : nullptr};
+    int status[2] = {-1, -1};
+    if (fns[0]) {
+        status[0] = simqvfr::hook_create(fns[0], reinterpret_cast<void*>(&early_create_device),
+                                         reinterpret_cast<void**>(&earlyCreateDevice));
+        if (status[0] == simqvfr::kHookOk)
+            status[0] = simqvfr::hook_enable(fns[0]);
+        if (status[0] == simqvfr::kHookOk)
+            earlyTargets[0] = fns[0];
+    }
+    if (fns[1]) {
+        status[1] = simqvfr::hook_create(fns[1], reinterpret_cast<void*>(&early_create_device_chain),
+                                         reinterpret_cast<void**>(&earlyCreateDeviceChain));
+        if (status[1] == simqvfr::kHookOk)
+            status[1] = simqvfr::hook_enable(fns[1]);
+        if (status[1] == simqvfr::kHookOk)
+            earlyTargets[1] = fns[1];
+    }
+    beforeSession = earlyTargets[0] || earlyTargets[1];
+    simqvfr::logf("acc mvr late twins: D3D11's device creation %s (D3D11CreateDevice %s, D3D11CreateDeviceAndSwapChain %s): "
+                  "shaders made before the session kept, their twins used while round 4 is on",
+                  beforeSession ? "hooked until the first frame" : "NOT hooked (the session's device only, as before)",
+                  status[0] == simqvfr::kHookOk ? "hooked" : status[0] < 0 ? "not found" : simqvfr::hook_status_name(status[0]),
+                  status[1] == simqvfr::kHookOk ? "hooked" : status[1] < 0 ? "not found" : simqvfr::hook_status_name(status[1]));
+}
+void early_device_unhook() {
+    if (!beforeSession.exchange(false))
+        return;
+    int removed = 0;
+    for (void*& t : earlyTargets)
+        if (t) {
+            removed += simqvfr::hook_disable(t) == simqvfr::kHookOk ? 1 : 0;  // (the detour stays: a thread may be in it)
+            t = nullptr;
+        }
+    size_t kept = 0;
+    {
+        std::lock_guard guard(shaderMutex);
+        kept = earlyShaders.size();
+    }
+    simqvfr::logf("acc mvr late twins: device creation unhooked at the first frame (%d hooks off); %d devices seen, %zu "
+                  "shaders kept before the session's own hook", removed, earlyDevices.load(), kept);
+}
+
+}  // namespace (reopened below)
+void api_focus_early_hook() {
+    if (lateTwinsOn)
+        early_device_hook();
+}
+namespace {
 // ---- The glass's own reflection trace over the eye's image (dxbc::add_eye_trace) ----
 // 2026-11-27: inside the focus box the glass's screen-space reflections found nothing to hit (the trees and stands the
 // pit building's glass reflects are outside the box) and fell back to the probes: "frosted" glass in the focus views,
@@ -7777,6 +9888,8 @@ unsigned leafLogged = 0, leafTwinsMade = 0, leafTwinsRefused = 0;
 ID3D11PixelShader* leaf_twin(ID3D11PixelShader* ps, UINT* cbSlot = nullptr) {
     if (!ps || (leafMipPercent[0] <= 0 && leafMipPercent[1] <= 0 && !simqvfr::kDevBuild))  // (dev builds make them at 0% too: dumped, not bound)
         return nullptr;
+    if (late_twin_gated(ps))
+        return nullptr;  // (acc_mvr_late_twins: as mvr_twin)
     if (const auto it = leafTwins.find(ps); it != leafTwins.end()) {
         if (cbSlot)
             *cbSlot = it->second.slot;
@@ -7921,6 +10034,8 @@ uint64_t posCbFrame = ~0ull;
 ID3D11PixelShader* pos_twin(ID3D11PixelShader* base, const std::vector<uint8_t>* baseCode, UINT* cbSlot) {
     if (!base)
         return nullptr;
+    if (late_twin_gated(base))
+        return nullptr;  // (acc_mvr_late_twins: as mvr_twin)
     if (const auto it = posTwins.find(base); it != posTwins.end()) {
         if (cbSlot)
             *cbSlot = it->second.slot;
@@ -8809,7 +10924,10 @@ void tone_gate(int e) {
 }
 
 void light_gate_if_due(ID3D11View* output) {
-    if (fs.gateDue && fs.depthCounted && !fs.lightDone && fs.eyeDraws + fs.eyeDispatches >= 2 && past_scene(output))
+    // (acccpu3: also when the depth gate ran but its read-back failed: not only after a counted one. Not after a gate
+    // skipped for empty boxes (menus, loading).)
+    if (fs.gateDue && (fs.depthCounted || (fs.depthDone && !fs.depthSky)) && !fs.lightDone &&
+        fs.eyeDraws + fs.eyeDispatches >= 2 && past_scene(output))
         light_gate();
 }
 
@@ -8839,6 +10957,9 @@ void new_frame_if_needed() {
     roomTargets.clear();
     roomTargetsSerial = roomInputsSerial = 0;
     roomInputs.clear();
+    roomInputViewSeen.clear();
+    roomInputViewHeld.clear();
+    std::fill(std::begin(roomInputLast), std::end(roomInputLast), nullptr);
     roomDepth.Reset();
     mvrRoomDirty = false;
     drawWasMvr = false;
@@ -9026,7 +11147,17 @@ void new_frame_if_needed() {
         warmFrames = kWarmFrames;
     }
     abWasOff = !shown;
-    fs.gateDue = fs.abSkip == 0 && is_gate_frame(f);
+    if (gateStartMs >= 0 && gateFrameAt + 1 == f) {  // the gate frame just ended: its time (frame start to frame start)
+        lastGateMs = qpc_ms() - gateStartMs;
+        gateStartMs = -1;
+    }
+    fs.gateDue = fs.abSkip == 0 && is_gate_frame(f) && gate_guard_ok(f);
+    if (fs.gateDue) {
+        ++trailGateCount;
+        trailActive = (trailGateCount - 1) % static_cast<unsigned>(rtLightTrailEvery) == 0;
+        gateStartMs = qpc_ms();
+        gateFrameAt = f;
+    }
     censusNow = fs.abSkip == 0 && census_frame(f);
     cutSuppressed = f == cutCensusAt[0];
     if (cutSuppressed) {
@@ -9063,6 +11194,68 @@ void release_all(ID3D11View* const* v, int n) {
             v[i]->Release();
 }
 
+// ---- acccpu3: the own room census (acc_rt_census, gate frames; room_census.h) ----------------------------------------
+uint64_t roomCensusFrame = ~0ull;
+bool room_census_now() {
+    if (!rtCensusOn || !fs.gateDue)
+        return false;
+    if (roomCensusFrame != fs.frame) {
+        roomCensusFrame = fs.frame;
+        roomCensus.frame_begin();
+    }
+    return true;
+}
+acc::room::TexInfo room_tex(ID3D11Texture2D* t) {
+    D3D11_TEXTURE2D_DESC d{};
+    t->GetDesc(&d);
+    return {d.Width, d.Height, static_cast<int>(d.Format), d.SampleDesc.Count};
+}
+void room_census_bound(UINT count, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv) {
+    for (UINT i = 0; rtvs && i < count; ++i) {
+        ComPtr<ID3D11Resource> hold;
+        if (ID3D11Texture2D* t = texture_of(rtvs[i], hold))
+            roomCensus.bound(t, room_tex(t), false, true);
+    }
+    ComPtr<ID3D11Resource> hold;
+    if (ID3D11Texture2D* t = texture_of(dsv, hold)) {
+        D3D11_DEPTH_STENCIL_VIEW_DESC dd{};
+        dsv->GetDesc(&dd);
+        roomCensus.bound(t, room_tex(t), true, (dd.Flags & D3D11_DSV_READ_ONLY_DEPTH) == 0);
+    }
+}
+void room_census_cleared(ID3D11View* v) {
+    ComPtr<ID3D11Resource> hold;
+    if (ID3D11Texture2D* t = texture_of(v, hold))
+        roomCensus.cleared(t, room_tex(t));
+}
+void room_census_reads(void* const* items, UINT count) {
+    const bool dlss = periphery_dlaa_in_eval();
+    for (UINT k = 0; k < count; ++k) {
+        auto* v = static_cast<ID3D11ShaderResourceView*>(items[k]);
+        if (!v)
+            continue;
+        ComPtr<ID3D11Resource> r;
+        v->GetResource(&r);
+        roomCensus.read(r.Get(), dlss);
+    }
+}
+void room_census_mvr(ID3D11DeviceContext* context) {  // an MVR draw: its targets written (the room beside the eyes)
+    ID3D11RenderTargetView* all[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+    ID3D11DepthStencilView* ds = nullptr;
+    context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, all, &ds);
+    for (ID3D11RenderTargetView* v : all) {
+        ComPtr<ID3D11Resource> hold;
+        if (ID3D11Texture2D* t = texture_of(v, hold))
+            roomCensus.mvr_wrote(t, room_tex(t), false);
+    }
+    ComPtr<ID3D11Resource> hold;
+    if (ID3D11Texture2D* t = texture_of(ds, hold))
+        roomCensus.mvr_wrote(t, room_tex(t), true);
+    release_all(reinterpret_cast<ID3D11View* const*>(all), D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT);
+    if (ds)
+        ds->Release();
+}
+
 // ---- R1 step 8: the two-eye re-issues batched per pass (acc_api_focus_batch, default 1) -----------------------------
 // Runs 4-6 (2026-11-16, recon "Step 8 run 6"): switching the game's targets to the twins and back around each re-issued
 // draw cost ~2.8 ms a frame by itself. So the two-eye draws (prepass, base pass, velocity, translucency) are recorded on
@@ -9079,6 +11272,7 @@ bool highSrvTwins = true;  // two-eye draws' inputs at t24-31 from their twins t
 unsigned long long highSrvSwaps = 0;
 struct CbMirror {
     ComPtr<ID3D11Buffer> buffer;
+    UINT bytes = 0;  // acc_rt_trims: its size as made
     uint64_t version = ~0ull, batch = ~0ull;  // the contents mapped, in which list
 };
 // What the list being recorded has set (raw pointers: the deferred context holds them while the list lives).
@@ -9119,7 +11313,9 @@ struct Batch {
     ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};  // the game's, compared only
     ID3D11DepthStencilView* dsv = nullptr;
     std::unordered_set<ID3D11Resource*> refs;  // what recorded draws read as the game's own (a write: execute first)
-    std::unordered_map<ID3D11Buffer*, CbMirror> mirrors;
+    rt::FlatPtrSet refsFlat;  // acc_rt_record_lean: the same, flat (refs then only for acc_rt_check's comparison)
+    bool lean = false;        // this list recorded lean (latched at its first draw)
+    PtrMap<ID3D11Buffer*, CbMirror> mirrors;
 } batch;
 uint64_t windowBatches = 0, windowBatched = 0, windowBatchFallback = 0;
 uint64_t windowFlushWhy[8] = {};
@@ -9127,6 +11323,9 @@ const char* const kFlushWhy[8] = {"targets", "a write", "a clear", "a dispatch",
                                   "the twins made again", "the A/B"};
 
 void flush_batch(int why) {
+    slack_flush(why);
+    sticky_flush(kStickyOurWork);  // (our work on the context, and the lists' draws, never under the MVR state)
+    state_put_back(kSoOurWork);
     if (!batch.draws)
         return;
     const double executeT0 = qpc_ms();
@@ -9141,7 +11340,17 @@ void flush_batch(int why) {
     ++totals.batches;
     ++windowFlushWhy[why];
     batch.draws = 0;
+    if (batch.lean && rtCheck && rt_check_now(4)) {  // the flat set holds what the old one does
+        bool same = batch.refs.size() == batch.refsFlat.size();
+        for (ID3D11Resource* r : batch.refs)
+            same = same && batch.refsFlat.contains(r);
+        char what[120];
+        std::snprintf(what, sizeof(what), "a list's resources read: %zu in the flat set, %zu the old way", batch.refsFlat.size(),
+                      batch.refs.size());
+        rtCheckRecord.note(same, what);
+    }
     batch.refs.clear();
+    batch.refsFlat.clear();
     batch.last = BatchState{};  // the next list starts from the deferred context's defaults
     ++batch.id;
     windowExecuteMs += qpc_ms() - executeT0;
@@ -9149,7 +11358,22 @@ void flush_batch(int why) {
         batch.mirrors.clear();
 }
 
-bool batch_reads(ID3D11Resource* r) { return batch.draws && r && batch.refs.count(r); }
+bool batch_open() { return batch.draws != 0; }
+uint64_t hook_frame() { return fs.frame; }
+bool batch_reads(ID3D11Resource* r) {
+    return batch.draws && r && (batch.lean ? batch.refsFlat.contains(r) : batch.refs.count(r) != 0);
+}
+// A resource a recorded draw reads as the game's own (acc_rt_record_lean: the flat set; acc_rt_check: the old one too)
+void batch_ref(ID3D11Resource* r) {
+    if (batch.lean) {
+        batch.refsFlat.insert(r);
+        if (rtCheck)
+            batch.refs.insert(r);
+    } else {
+        batch.refs.insert(r);
+    }
+}
+ID3D11Resource* srv_resource_cached(ID3D11ShaderResourceView* v);
 
 // Our dynamic copy of `source` (the game's buffer or a View twin) holding `data` (version `version`), mapped on the
 // deferred context if this list doesn't hold that version yet. Null: no copy made.
@@ -9157,15 +11381,20 @@ ID3D11Buffer* mirror_of(ID3D11Buffer* source, const std::vector<float>& data, ui
     CbMirror& m = batch.mirrors[source];
     const UINT bytes = static_cast<UINT>(data.size() * 4);
     if (m.buffer) {
-        D3D11_BUFFER_DESC have{};
-        m.buffer->GetDesc(&have);
-        if (have.ByteWidth != bytes)
+        UINT have = m.bytes;
+        if (!rtTrimsOn) {
+            D3D11_BUFFER_DESC d{};
+            m.buffer->GetDesc(&d);
+            have = d.ByteWidth;
+        }
+        if (have != bytes)
             m.buffer.Reset();
     }
     if (!m.buffer) {
         const D3D11_BUFFER_DESC d = {bytes, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
         if (!bytes || bytes % 16 || FAILED(device->CreateBuffer(&d, nullptr, &m.buffer)))
             return nullptr;
+        m.bytes = bytes;
         m.batch = ~0ull;
     }
     if (m.batch != batch.id || m.version != version) {
@@ -9190,7 +11419,7 @@ ID3D11Buffer* batch_cb(ID3D11Buffer* b) {
     const auto s = shadows.find(b);
     if (s != shadows.end() && s->second.floats.size() * 4 == buffer_bytes(b))
         return mirror_of(b, s->second.floats, s->second.generation);
-    batch.refs.insert(b);
+    batch_ref(b);
     return b;
 }
 
@@ -9306,6 +11535,15 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
         double t0;
         ~Clock() { windowRecordMs += qpc_ms() - t0; }
     } clock{recordT0};
+    // "acc rt two-eye recording:": the draw's time by piece (state reads, constant buffers, inputs, samplers, the rest)
+    struct RecLaps {
+        rt::Laps laps;
+        bool done = false;
+        ~RecLaps() {
+            if (!done)
+                laps.lap(rtw.recRest);
+        }
+    } rec;
     // Shaders: tessellation, geometry and class instances stay interleaved (none seen in ACC).
     ComPtr<ID3D11HullShader> hs;
     ComPtr<ID3D11DomainShader> ds;
@@ -9345,6 +11583,7 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
     if (batch.draws && !same)
         flush_batch(0);
     if (!batch.draws) {
+        batch.lean = rt_record_lean();
         batch.rtCount = static_cast<UINT>(rtTop);
         batch.dsv = gameDsv;
         for (int i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
@@ -9354,6 +11593,7 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
     BatchState& L = batch.last;  // what the list has set so far: only changes are recorded (state is mostly shared)
     const bool first = !L.valid;
     L.valid = true;
+    rec.laps.lap(rtw.recState);
     // Input assembly.
     {
         ComPtr<ID3D11InputLayout> layout;
@@ -9378,7 +11618,7 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
             L.ibFormat = ibFormat;
             L.ibOffset = ibOffset;
             if (ib)
-                batch.refs.insert(ib.Get());
+                batch_ref(ib.Get());
         }
         ID3D11Buffer* vbs[kBatchVbs] = {};
         UINT strides[kBatchVbs] = {}, offsets[kBatchVbs] = {};
@@ -9391,7 +11631,7 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
             std::memcpy(L.offsets, offsets, sizeof(offsets));
             for (ID3D11Buffer* b : vbs)
                 if (b)
-                    batch.refs.insert(b);
+                    batch_ref(b);
         }
         release_buffers(vbs, kBatchVbs);  // the list holds its own references
     }
@@ -9452,8 +11692,10 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
             std::memcpy(lastNum, nums, sizeof(nums));
         }
     };
+    rec.laps.lap(rtw.recState);  // (the input assembly's and the shaders' reads with it)
     stage_cbs(false, cbVs, vsFirst, vsNum);
     stage_cbs(true, cbPs, psFirst, psNum);
+    rec.laps.lap(rtw.recCbs);
     // Inputs: the game's resources noted (a write to one executes the list first) only where a slot changed.
     const auto stage_srvs = [&](bool pixel) {
         ID3D11ShaderResourceView* srvs[kBatchSrvs] = {};
@@ -9489,9 +11731,14 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
                 dc->VSSetShaderResources(0, kBatchSrvs, srvs);
             for (int i = 0; i < kBatchSrvs; ++i)
                 if (srvs[i] && (first || srvs[i] != last[i])) {
+                    if (batch.lean) {  // acc_rt_record_lean: the view's resource from the cache
+                        ++rtw.recCached;
+                        batch_ref(srv_resource_cached(srvs[i]));
+                        continue;
+                    }
                     ComPtr<ID3D11Resource> r;
                     srvs[i]->GetResource(&r);
-                    batch.refs.insert(r.Get());
+                    batch_ref(r.Get());
                 }
             std::memcpy(last, srvs, sizeof(srvs));
         }
@@ -9501,6 +11748,7 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
     };
     stage_srvs(false);
     stage_srvs(true);
+    rec.laps.lap(rtw.recSrvs);
     const auto stage_samplers = [&](bool pixel) {
         ID3D11SamplerState* samplers[kBatchSamplers] = {};
         if (pixel)
@@ -9521,6 +11769,7 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
     };
     stage_samplers(false);
     stage_samplers(true);
+    rec.laps.lap(rtw.recSamplers);
     // Rasterizer, output merger: the game's states, our targets and rectangle (the last two once per list).
     {
         ComPtr<ID3D11RasterizerState> rs;
@@ -9546,7 +11795,12 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
         }
         ComPtr<ID3D11DepthStencilState> dss;
         UINT ref = 0;
-        c->OMGetDepthStencilState(&dss, &ref);
+        if (batch.lean) {  // acc_rt_record_lean: the state read above (one read)
+            dss = gameDss;
+            ref = gameRef;
+        } else {
+            c->OMGetDepthStencilState(&dss, &ref);
+        }
         if (mvrActive)
             dss = tolerant_depth(dss.Get());
         if (first || dss.Get() != L.dss || ref != L.ref) {
@@ -9568,6 +11822,9 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
     else
         dc->DrawInstanced(call.count, call.instances, call.start, call.startInstance);
     ++batch.draws;
+    ++rtw.recDraws;
+    if (batch.lean)
+        phase_use(4);
     ++windowBatched;
     ++noteBatched;
     ++totals.batchedDraws;
@@ -9576,9 +11833,26 @@ bool record_two_eye(ID3D11DeviceContext* c, const hooks::DrawCall& call, int rtT
 
 // The game sets its targets: a pass ends when they differ from the batched draws'.
 void on_targets(ID3D11DeviceContext*, UINT count, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv) {
-    if (periphery_dlaa_in_eval())
+    if (periphery_dlaa_in_eval()) {
+        boundMirror.valid = false;  // (NGX's targets: read back until the game binds its own)
         return;  // NGX's own calls inside ACC's DLSS
+    }
     std::lock_guard guard(mutex);
+    if (rtBoundMirror) {
+        BoundTargets& m = boundMirror;
+        for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
+            m.rtv[i] = rtvs && i < count ? rtvs[i] : nullptr;
+        if (m.dsv != dsv || !m.valid) {
+            ComPtr<ID3D11Resource> hold;
+            m.dsvTex = texture_of(dsv, hold);  // (alive while the view is: the bound view holds it)
+        }
+        m.dsv = dsv;
+        m.valid = true;
+    }
+    sticky_flush(kStickyTargets);
+    state_put_back(kSoTargets);
+    if (room_census_now())
+        room_census_bound(count, rtvs, dsv);
     end_game_piece(context1.Get());
     gbRtCount = 0;
     for (UINT i = 0; rtvs && i < count; ++i)
@@ -9689,10 +11963,86 @@ struct SlotCut {
     ComPtr<ID3D11Buffer> out;  // held: a pooled copy may leave its pool
     int key = -1;
     uint64_t frame = ~0ull;
+    uint64_t soft = 0;  // slotSoftSerial when made (acc_rt_slot_keep: kept past later view binds)
     bool stale = true;
 };
 SlotCut slotCut[2][kSlots];
+// [experiment] acc_rt_slot_keep: the times the game's pixel shader views changed without changing whether the draw reads
+// last frame's DLSS output (note_last_output_bound), each of which made every slot's copy again before. A slot made
+// before the latest is one the old way would have made again.
+uint64_t slotSoftSerial = 0;
+unsigned slotDifferLogged = 0;
 std::unordered_map<ID3D11ShaderResourceView*, ID3D11Resource*> srvResource;  // a view's texture (not held)
+// [experiment] acc_rt_srv_exact (round 5, A.1; =0: round 4's srvResource above): the same answers from views HELD while
+// cached (rt::HeldCache), so a view's address can't be freed and given to another view while its entry answers: the
+// "a view's resource: the cache's X, the view's own Y" of acccpu1 (3.0% of record_lean's checks) can't happen. The
+// resource needs no hold of its own (the view holds it). Entries not used for 90 frames let go (srv_exact_trim).
+rt::HeldCache<ID3D11ShaderResourceView, ID3D11Resource*> srvResourceHeld;
+rt::HeldCache<ID3D11ShaderResourceView, bool> srvIsFogHeld;
+uint64_t srvIsFogSerial = 0;  // fogVolumesSerial when srvIsFogHeld's answers were made
+uint64_t srvExactEvicted = 0, srvExactCleared = 0;
+void srv_exact_trim(uint64_t now) {
+    if (now % 30 != 0)
+        return;
+    srvExactEvicted += srvResourceHeld.evict_older(now, 90);
+    const size_t gone = srvIsFogHeld.evict_older(now, 90);
+    if (gone) {
+        srvExactEvicted += gone;
+        ++srvIsFogEpoch;  // (the fog fast path's mask tested again)
+    }
+}
+void srv_exact_clear() {
+    srvResourceHeld.clear();
+    srvIsFogHeld.clear();
+    ++srvIsFogEpoch;
+}
+ID3D11Resource* srv_resource_lookup(ID3D11ShaderResourceView* v) {
+    const uint64_t now = frame.load(std::memory_order_relaxed);
+    if (ID3D11Resource** r = srvResourceHeld.find(v, now))
+        return *r;
+    if (srvResourceHeld.size() > 65536) {
+        srvResourceHeld.clear();
+        ++srvExactCleared;
+    }
+    ComPtr<ID3D11Resource> r;
+    v->GetResource(&r);
+    return srvResourceHeld.insert(v, r.Get(), now);
+}
+// The resource of a view through srvResource (acc_rt_record_lean); acc_rt_check: every 16th against GetResource
+ID3D11Resource* srv_resource_cached(ID3D11ShaderResourceView* v) {
+    if (!v)
+        return nullptr;
+    if (rtSrvExactOn) {
+        ID3D11Resource* got = srv_resource_lookup(v);
+        if (rt_check_now(4)) {
+            ComPtr<ID3D11Resource> r;
+            v->GetResource(&r);
+            char what[120];
+            std::snprintf(what, sizeof(what), "a view's resource (held): the cache's %p, the view's own %p",
+                          static_cast<void*>(got), static_cast<void*>(r.Get()));
+            rtCheckRecord.note(r.Get() == got, what);
+        }
+        return got;
+    }
+    auto it = srvResource.find(v);
+    if (it == srvResource.end()) {
+        if (srvResource.size() > 65536)
+            srvResource.clear();
+        ComPtr<ID3D11Resource> r;
+        v->GetResource(&r);
+        it = srvResource.emplace(v, r.Get()).first;
+    } else if (rt_check_now(4)) {
+        ComPtr<ID3D11Resource> r;
+        v->GetResource(&r);
+        char what[120];
+        std::snprintf(what, sizeof(what), "a view's resource: the cache's %p, the view's own %p", static_cast<void*>(it->second),
+                      static_cast<void*>(r.Get()));
+        rtCheckRecord.note(r.Get() == it->second, what);
+        if (r.Get() != it->second)
+            it->second = r.Get();  // (a view freed and made again at its address: the cache follows)
+    }
+    return it->second;
+}
 uint64_t lastOutputSerial = 0;
 void* lastOutputs[2] = {};
 bool lastOutputReads = false;
@@ -9701,6 +12051,7 @@ struct FastCut {
     UINT lo[2] = {}, hi[2] = {};  // the slots set per stage: [lo, hi)
     uint32_t fogSrvSlots = 0;     // pixel shader slots given the cut's fog volume
     bool mvr = false;             // drawn with its focus views (NVIDIA's two views): put back after
+    bool mvrSticky = false;       // acc_rt_mvr_sticky: the two views, viewports, scissors, VS and b13 left (MvrSticky)
     ComPtr<ID3D11VertexShader> mvrVs;
     bool mvrRsSet = false;        // its rasterizer state biased (a depth-testing draw): the game's put back after
     ComPtr<ID3D11RasterizerState> mvrRs;
@@ -9715,8 +12066,146 @@ struct FastCut {
     ComPtr<ID3D11PixelShader> posGamePs;
     ComPtr<ID3D11Buffer> posGameCb;
     UINT posSlot = 12;
+    bool vpLeft = false;          // acc_rt_state_once: the cut's viewports left for the next draw (not put back after)
 } fastCut;
+
+// ---- acccpu3 change A: [experiment] acc_rt_state_once (rt::StateMirror: what the context holds in the cut's slots) ---
+// The constant buffer slots (VS, PS) and pixel shader views holding the cut's after a draw; the cut's viewports and
+// scissor left (soVp/soSc: as set). The game's own are gb's (the game's binds tracked as ever).
+rt::StateMirror<kSlots> soMirror;
+bool soVpOurs = false, soScOurs = false;
+D3D11_VIEWPORT soVp[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+UINT soNVp = 0;
+D3D11_RECT soSc = {};
+// The last state-once draw's signature and its slot work's answers (the old way's bindings: out[][], the fog views
+// wanted); valid while the slot copies they name are the ones slotCut holds (any other slot work clears it)
+struct SoSig {
+    ID3D11Buffer* cb[2][kSlots];
+    uint64_t frame, slotStamp, soft, srvSerial, fogEpoch, fogSerial;
+    int64_t key;
+};
+SoSig soSig;
+bool soSigValid = false;
+ID3D11Buffer* soOut[2][kSlots] = {};
+uint64_t slotStaleSerial = 0;  // bumped wherever a slot's cut copy goes stale (the signature's contents stamp)
+rt::DiffNotes rtCheckState;    // acc_rt_check: the state left against the old way's ("acc rt state once:")
+bool state_left() { return soMirror.any() || soVpOurs || soScOurs; }
+// The game's own back in every slot, view, viewport and scissor holding the cut's (why: SoWhy)
+void state_put_back(int why) {
+    if (!state_left())
+        return;
+    const uint64_t t0 = rt::ticks();
+    hooks::Bypass through;  // (outside an observer too: the frame's end)
+    ID3D11DeviceContext1* c = context1.Get();
+    for (int st = 0; st < 2; ++st) {
+        const auto r = soMirror.put_back(st);
+        if (r.empty())
+            continue;
+        const UINT lo = static_cast<UINT>(r.lo), n = static_cast<UINT>(r.hi - r.lo);
+        if (st == 0)
+            c->VSSetConstantBuffers1(lo, n, &gb.cb[0][lo], &gb.first[0][lo], &gb.num[0][lo]);
+        else
+            c->PSSetConstantBuffers1(lo, n, &gb.cb[1][lo], &gb.first[1][lo], &gb.num[1][lo]);
+    }
+    const uint32_t views = soMirror.put_back_views();
+    for (int i = 0; views && i < GameBindings::kSrvs; ++i)
+        if (views & (1u << i))
+            c->PSSetShaderResources(static_cast<UINT>(i), 1, &gb.psSrv[i]);
+    if (soVpOurs)
+        c->RSSetViewports(gb.nVp, gb.vp);
+    if (soScOurs && gb.nSc)
+        c->RSSetScissorRects(gb.nSc, gb.sc);
+    soVpOurs = soScOurs = false;
+    ++rtw.soPutBacks;
+    if (why >= 0 && why < kSoWhyCount)
+        ++rtw.soWhy[why];
+    rtw.soTicks += rt::ticks() - t0;
+}
+
+// [experiment] acc_rt_mvr_sticky: what the last MVR draw left set for the next one (restore_cut_bound skips putting
+// these back; sticky_flush does, once, before anything that isn't the next MVR draw). The vertex shader left bound is
+// our twin: a draw that reads it back takes `gameVs` for the game's (the game's own bind replaces it, seen as the twin
+// no longer bound).
+struct MvrSticky {
+    bool active = false;
+    bool twoViews = false;  // NVIDIA's two views left on (NVIDIA's MVR; SMVR: none)
+    bool vpLive = false, scLive = false;  // our three viewports / scissors still in the context (the game set none since)
+    ID3D11VertexShader* twin = nullptr;   // our twin left bound (held by mvrTwins)
+    ComPtr<ID3D11VertexShader> gameVs;    // the game's, put back while the twin is still bound
+    ID3D11Buffer* cb13 = nullptr;         // our VS b13 left set (mvrRemapCb or a variant: held by us)
+    D3D11_VIEWPORT vp[3] = {};
+    D3D11_RECT sc[3] = {};
+} mvrSticky;
+const char* const kStickyWhy[kStickyWhyCount] = {"a draw that isn't MVR", "a draw outside the cut", "the legacy path",
+                                                 "targets", "a clear", "a dispatch", "a write", "a bind (VS b13, ClearState)",
+                                                 "our work", "the frame's end", "an indirect draw or command list"};
+void sticky_flush(int why) {
+    MvrSticky& s = mvrSticky;
+    if (!s.active)
+        return;
+    const uint64_t t0 = rt::ticks();
+    s.active = false;
+    hooks::Bypass through;  // (outside an observer too: the frame's end)
+    ID3D11DeviceContext1* c = context1.Get();
+    if (s.twoViews)
+        simqvfr::nvapi::set_two_views(c, false);
+    ComPtr<ID3D11VertexShader> cur;
+    c->VSGetShader(&cur, nullptr, nullptr);
+    if (cur.Get() == s.twin)
+        c->VSSetShader(s.gameVs.Get(), nullptr, 0);
+    ID3D11Buffer* none = nullptr;
+    c->VSSetConstantBuffers(13, 1, &none);
+    if (s.vpLive)
+        c->RSSetViewports(gb.nVp, gb.vp);
+    if (s.scLive && gb.nSc)
+        c->RSSetScissorRects(gb.nSc, gb.sc);
+    s.twoViews = s.vpLive = s.scLive = false;
+    s.twin = nullptr;
+    s.cb13 = nullptr;
+    s.gameVs.Reset();
+    ++rtw.stickyFlushes;
+    if (why >= 0 && why < kStickyWhyCount)
+        ++rtw.flushWhy[why];
+    rtw.stickyFlushTicks += rt::ticks() - t0;
+}
 std::unordered_map<ID3D11ShaderResourceView*, bool> srvIsFog;  // ACC's views: on a fog volume (cut twins swapped in)
+// Whether view v is on a fog volume: through srvIsFogHeld (acc_rt_srv_exact: held, and made again whenever a fog volume
+// is found or the volumes cleared) or round 4's srvIsFog (kept until cleared whole)
+bool srv_is_fog(ID3D11ShaderResourceView* v) {
+    if (rtSrvExactOn) {
+        const uint64_t now = frame.load(std::memory_order_relaxed);
+        if (srvIsFogSerial != fogVolumesSerial) {
+            srvIsFogHeld.clear();
+            srvIsFogSerial = fogVolumesSerial;
+            ++srvIsFogEpoch;
+        }
+        if (bool* known = srvIsFogHeld.find(v, now)) {
+            if (rt_check_now(4)) {
+                const bool fresh = fogVolumes.count(view_resource(v)) != 0;
+                char what[120];
+                std::snprintf(what, sizeof(what), "a view on a fog volume (held): the cache's %d, the view's own %d",
+                              *known ? 1 : 0, fresh ? 1 : 0);
+                rtCheckRecord.note(fresh == *known, what);
+            }
+            return *known;
+        }
+        if (srvIsFogHeld.size() > 65536) {
+            srvIsFogHeld.clear();
+            ++srvIsFogEpoch;
+            ++srvExactCleared;
+        }
+        return srvIsFogHeld.insert(v, fogVolumes.count(view_resource(v)) != 0, now);
+    }
+    auto it = srvIsFog.find(v);
+    if (it == srvIsFog.end()) {
+        if (srvIsFog.size() > 65536) {
+            srvIsFog.clear();
+            ++srvIsFogEpoch;
+        }
+        it = srvIsFog.emplace(v, fogVolumes.count(view_resource(v)) != 0).first;
+    }
+    return it->second;
+}
 double cutFastMs = 0, cutLegacyMs = 0;  // this window, per path (the A/B)
 uint64_t cutFastDraws = 0, cutLegacyDraws = 0, cutSlotsWorked = 0, cutSlotsSet = 0;
 uint64_t cutChecks = 0, cutChecked = 0, cutCheckMismatches = 0;
@@ -9724,8 +12213,10 @@ uint64_t cutChecks = 0, cutChecked = 0, cutCheckMismatches = 0;
 void cut_buffer_written(ID3D11Buffer* b) {
     for (auto& stage : slotCut)
         for (SlotCut& c : stage)
-            if (c.game == b)
+            if (c.game == b) {
                 c.stale = true;
+                ++slotStaleSerial;  // (acc_rt_state_once: the signature's contents stamp)
+            }
 }
 
 void read_bindings_back(ID3D11DeviceContext* context) {
@@ -9752,28 +12243,59 @@ void read_bindings_back(ID3D11DeviceContext* context) {
         if (v)
             v->Release();
     ++gb.psSrvSerial;
+    ++rtSrvChanges;
     for (auto& stage : slotCut)
         for (SlotCut& c : stage)
             c.stale = true;
+    ++slotStaleSerial;
 }
 
 void on_bind(ID3D11DeviceContext*, hooks::Entry entry, UINT start, UINT count, void* const* items, const UINT* first,
              const UINT* num) {
+    const uint64_t b0 = rt::ticks();
     std::lock_guard guard(mutex);
+    struct BindLap {  // "acc rt cut hooks besides:" (the bindings' bookkeeping)
+        uint64_t t0;
+        ~BindLap() {
+            rtw.hookBind += rt::ticks() - t0;
+            ++rtw.hookBinds;
+        }
+    } bindLap{b0};
     using E = hooks::Entry;
+    // acc_rt_mvr_sticky: the game's own VS b13 (ours there now) or ClearState: our MVR state put back first
+    if (mvrSticky.active && (entry == E::kClearState ||
+                             ((entry == E::kVSSetConstantBuffers || entry == E::kVSSetConstantBuffers1) && start <= 13 &&
+                              start + count > 13)))
+        sticky_flush(kStickyBind);
     if (entry == E::kClearState) {
+        boundMirror = BoundTargets{};
+        boundMirror.valid = true;  // (nothing bound)
         gb = GameBindings{};
         gb.frame = fs.frame;  // all unbound: nothing to read back
         gb.psSrvSerial = lastOutputSerial + 1;
+        ++rtSrvChanges;
         for (auto& stage : slotCut)
             for (SlotCut& c : stage)
                 c.stale = true;
+        ++slotStaleSerial;
+        if (state_left()) {  // acc_rt_state_once: the game's ClearState unbinds ours too (nothing to put back)
+            soMirror.cleared();
+            soVpOurs = soScOurs = false;
+            ++rtw.soBindsOver;
+        }
         return;
     }
+    if ((entry == E::kPSSetShaderResources || entry == E::kCSSetShaderResources) && items && room_census_now())
+        room_census_reads(items, count);
     if (entry == E::kPSSetShaderResources) {
+        if (soMirror.oursViews && (soMirror.oursViews & rt::StateMirror<kSlots>::span(start, count, 32))) {
+            soMirror.game_binds_views(start, count);  // (acc_rt_state_once: the game's views there now)
+            ++rtw.soBindsOver;
+        }
         for (UINT k = 0; k < count && start + k < GameBindings::kSrvs; ++k)
             gb.psSrv[start + k] = items ? static_cast<ID3D11ShaderResourceView*>(items[k]) : nullptr;
         ++gb.psSrvSerial;
+        ++rtSrvChanges;
         return;
     }
     if (entry == E::kCSSetShaderResources)
@@ -9781,6 +12303,14 @@ void on_bind(ID3D11DeviceContext*, hooks::Entry entry, UINT start, UINT count, v
     const int st = entry == E::kVSSetConstantBuffers || entry == E::kVSSetConstantBuffers1   ? 0
                    : entry == E::kPSSetConstantBuffers || entry == E::kPSSetConstantBuffers1 ? 1
                                                                                              : 2;
+    if (st < 2) {
+        ++slotStaleSerial;
+        // acc_rt_state_once: a bind over a slot holding the cut's puts the game's there (re-bound the same buffer or not)
+        if (soMirror.ours[st] & rt::StateMirror<kSlots>::span(start, count, kSlots)) {
+            soMirror.game_binds(st, start, count);
+            ++rtw.soBindsOver;
+        }
+    }
     for (UINT k = 0; k < count && start + k < kSlots; ++k) {
         const UINT i = start + k;
         gb.cb[st][i] = items ? static_cast<ID3D11Buffer*>(items[k]) : nullptr;
@@ -9792,7 +12322,15 @@ void on_bind(ID3D11DeviceContext*, hooks::Entry entry, UINT start, UINT count, v
 }
 
 bool on_viewports_seen(ID3D11DeviceContext*, UINT count, const D3D11_VIEWPORT* in, D3D11_VIEWPORT*) {
+    const uint64_t v0 = rt::ticks();
     std::lock_guard guard(mutex);
+    mvrSticky.vpLive = false;  // (acc_rt_mvr_sticky: the game's own replace ours: nothing of ours to put back there)
+    soVpOurs = false;          // (acc_rt_state_once: as the sticky MVR's)
+    ++rtw.hookVps;
+    struct VpLap {
+        uint64_t t0;
+        ~VpLap() { rtw.hookVp += rt::ticks() - t0; }
+    } vpLap{v0};
     gb.nVp = std::min<UINT>(count, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE);
     if (in)
         std::memcpy(gb.vp, in, sizeof(D3D11_VIEWPORT) * gb.nVp);
@@ -9801,7 +12339,15 @@ bool on_viewports_seen(ID3D11DeviceContext*, UINT count, const D3D11_VIEWPORT* i
     return false;
 }
 bool on_scissors_seen(ID3D11DeviceContext*, UINT count, const D3D11_RECT* in, D3D11_RECT*) {
+    const uint64_t v0 = rt::ticks();
     std::lock_guard guard(mutex);
+    mvrSticky.scLive = false;  // (acc_rt_mvr_sticky: as the viewports)
+    soScOurs = false;
+    ++rtw.hookVps;
+    struct VpLap {
+        uint64_t t0;
+        ~VpLap() { rtw.hookVp += rt::ticks() - t0; }
+    } vpLap{v0};
     gb.nSc = std::min<UINT>(count, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE);
     if (in)
         std::memcpy(gb.sc, in, sizeof(D3D11_RECT) * gb.nSc);
@@ -9826,22 +12372,36 @@ void note_last_output_bound() {
     for (ID3D11ShaderResourceView* v : gb.psSrv) {
         if (!v)
             continue;
-        auto it = srvResource.find(v);
-        if (it == srvResource.end()) {
-            if (srvResource.size() > 65536)
-                srvResource.clear();
-            ComPtr<ID3D11Resource> r;
-            v->GetResource(&r);
-            it = srvResource.emplace(v, r.Get()).first;
+        ID3D11Resource* res = nullptr;
+        if (rtSrvExactOn) {
+            res = srv_resource_lookup(v);
+        } else {
+            auto it = srvResource.find(v);
+            if (it == srvResource.end()) {
+                if (srvResource.size() > 65536)
+                    srvResource.clear();
+                ComPtr<ID3D11Resource> r;
+                v->GetResource(&r);
+                it = srvResource.emplace(v, r.Get()).first;
+            }
+            res = it->second;
         }
-        if (it->second && (it->second == two[0].output || it->second == two[1].output))
+        if (res && (res == two[0].output || res == two[1].output))
             reads = true;
     }
+    const bool readsChanged = reads != lastOutputReads;
     lastOutputReads = reads;
     cutReadsLastOutput = reads;
-    for (auto& stage : slotCut)  // the rules a copy keeps follow it
-        for (SlotCut& c : stage)
-            c.stale = true;
+    // The rules a copy keeps follow it. It is in every slot's key (cut_draw_bound), so a change makes each slot's copy
+    // again by the key alone; the other views bound are no input of any copy. [experiment] acc_rt_slot_keep: the slots
+    // kept when it didn't change (before: made again at every change of the views, most of the cut's per-eye draws).
+    if (!rt_slot_keep() || readsChanged) {
+        for (auto& stage : slotCut)
+            for (SlotCut& c : stage)
+                c.stale = true;
+    } else {
+        ++slotSoftSerial;
+    }
 }
 
 // ---- NVIDIA's multi-view rendering (R2 step 3; stage 1, 2026-11-26) -------------------------------------------------
@@ -9909,6 +12469,33 @@ TwinInfo twin_info(const simqvfr::dxbc::SecondView& sv, int nvStatus) {
 }
 uint64_t mvrRemapFrame = ~0ull;
 unsigned long long mvrDraws = 0, mvrNoTwin = 0, mvrNoCode = 0, mvrRefused = 0, mvrTessellated = 0, mvrGeometry = 0;
+// "acc mvr no twin:" (once a window): each vertex shader whose two-eye prepass/base draws had no twin, with its draws
+UINT drawCountNow = 0;  // the draw being cut: its index or vertex count (on_draw_before)
+struct NoTwinStat {
+    uint64_t draws = 0, prepass = 0, base = 0;
+    UINT minCount = ~0u, maxCount = 0;
+    int layoutElems = -2;  // -2 not read yet, -1 a layout made before our hook (elements unknown), 0 none bound
+};
+std::unordered_map<void*, NoTwinStat> noTwinStats;
+void note_no_twin(ID3D11DeviceContext* context, ID3D11VertexShader* vs) {
+    if (!vs)
+        return;
+    NoTwinStat& st = noTwinStats[vs];
+    if (st.layoutElems == -2) {  // (once a shader a window: the layout read back)
+        ComPtr<ID3D11InputLayout> layout;
+        context->IAGetInputLayout(&layout);
+        st.layoutElems = 0;
+        if (layout) {
+            std::lock_guard guard(shaderMutex);
+            const auto it = layoutsKept.find(layout.Get());
+            st.layoutElems = it != layoutsKept.end() ? static_cast<int>(it->second.elements.size()) : -1;
+        }
+    }
+    ++st.draws;
+    ++(gbRtCount >= 3 ? st.base : st.prepass);
+    st.minCount = std::min(st.minCount, drawCountNow);
+    st.maxCount = std::max(st.maxCount, drawCountNow);
+}
 
 // View 1's viewport by eye (the twin's NV_VIEWPORT_MASK): left focus view viewport 1, right viewport 2. Both carry the
 // pair's transform; the scissors keep each eye's geometry inside its own focus view (one viewport and one scissor over
@@ -9931,6 +12518,7 @@ bool mvr_ready() {
     const D3D11_BUFFER_DESC bd = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
     const bool nvidia = sup.xyzw && !mvrForceSoftware;
     mvrInstancing = !nvidia && options3;
+    mvr_plan_stale();
     mvrReady = (nvidia || mvrInstancing) && SUCCEEDED(device->CreateBuffer(&bd, nullptr, &mvrRemapCb));
     simqvfr::logf("acc api focus: MVR: NVAPI loaded %d, two views with an own position (XYZW) %d (status %d %s); the "
                   "viewport from any shader (D3D11_OPTIONS3) %d%s: %s",
@@ -9946,6 +12534,8 @@ bool mvr_ready() {
 ID3D11VertexShader* mvr_twin(ID3D11VertexShader* vs) {
     if (mvrShunned.count(vs))
         return nullptr;
+    if (late_twin_gated(vs))
+        return nullptr;  // (acc_mvr_late_twins: made before the session, its twin only while round 4 is on)
     if (const auto it = mvrTwins.find(vs); it != mvrTwins.end())
         return it->second.Get();
     ComPtr<ID3D11VertexShader>& slot = mvrTwins[vs];
@@ -10066,7 +12656,7 @@ bool decide_boxes(ID3D11Buffer* const* cbs, int n) {
     const uint64_t now = frame.load(std::memory_order_relaxed);
     for (int i = 0; i < n; ++i) {
         const auto s = cbs[i] ? shadows.find(cbs[i]) : shadows.end();
-        if (s == shadows.end() || !looks_like_view(s->second.floats))
+        if (s == shadows.end() || !shadow_view(s->second))
             continue;
         const float* bufferSize = vec(s->second.floats, fv::kBufferSizeAndInvSize);
         const float* viewSize = vec(s->second.floats, fv::kViewSizeAndInvSize);
@@ -10105,7 +12695,7 @@ void mvr_remap_update() {
         for (int i = 0; i < kSlots; ++i) {
             ID3D11Buffer* b = gb.cb[0][i];
             const auto sh = b ? shadows.find(b) : shadows.end();
-            if (sh == shadows.end() || !looks_like_view(sh->second.floats) || eye_of(sh->second.floats) != e)
+            if (sh == shadows.end() || !shadow_view(sh->second) || eye_of(sh->second.floats) != e)
                 continue;
             const float* jit = vec(sh->second.floats, fv::kTemporalAAJitter);
             const float* size = vec(sh->second.floats, fv::kViewSizeAndInvSize);
@@ -10141,6 +12731,7 @@ void mvr_remap_update() {
         }
         for (int k = 1; k < 4; ++k) {
             if (!mvrVariantCb[k]) {
+                mvr_plan_stale();
                 const D3D11_BUFFER_DESC bd = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
                 device->CreateBuffer(&bd, nullptr, &mvrVariantCb[k]);
             }
@@ -10422,6 +13013,7 @@ void main(float4 pos : SV_Position) {
     if (unzoomed) {  // that shader's draws go to the room's redraws from now on (the capture's fix, checked in the same run)
         mvrTwins[gameVs].Reset();
         mvrShunned.insert(gameVs);
+        mvr_plan_stale();
     }
     {
         static std::unordered_map<ID3D11VertexShader*, std::pair<unsigned, unsigned>> tally;  // zoomed, unzoomed
@@ -11099,7 +13691,9 @@ bool room_fits() {
         }
     }
     static int logged = -1;
-    if (logged != static_cast<int>(fits)) {
+    // (round 5, A.3: not while the focus views are being made again, focusW 0: acccpu1's "fits ... 2x0" right after the
+    // room refused the full-size pair was that remake's empty pair, not a room that fitted)
+    if (logged != static_cast<int>(fits) && (focusW > 0 || !fits)) {
         logged = static_cast<int>(fits);
         simqvfr::gpu_marks::arm(600);  // MVR and the room on or off: the frames after are watched
         simqvfr::logf("acc api focus: the room %s (ACC's targets %gx%g, the room at x %d, %dx%d)",
@@ -11163,6 +13757,21 @@ void room_inputs(ID3D11ShaderResourceView* const* srvs, int n) {
     for (int i = 0; i < n; ++i) {
         if (!srvs[i])
             continue;
+        // acc_rt_room_inputs_once: a view looked at before this frame had its resource done then (the same answer)
+        if (rtRoomInputsOnce) {
+            if (i < 32 && roomInputLast[i] == srvs[i]) {
+                ++roomInputsSkipped;
+                continue;
+            }
+            if (i < 32)
+                roomInputLast[i] = srvs[i];
+            if (!roomInputViewSeen.insert(srvs[i]).second) {
+                ++roomInputsSkipped;
+                continue;
+            }
+            roomInputViewHeld.emplace_back(srvs[i]);
+        }
+        ++roomInputsLooked;
         ComPtr<ID3D11Resource> r;
         srvs[i]->GetResource(&r);
         bool done = false;
@@ -11378,8 +13987,508 @@ void room_to_twins() {
 }
 
 // The cut from the bindings the game made: true when this draw was cut (fastCut holds what to put back).
+// [experiment] acc_rt_mvr_plan: an MVR draw's resolved twins by (vertex shader, pixel shader, input layout); all stale
+// when mvrPlanSerial moves (a shader shunned, the variants' buffers made, the leaf-edge or position settings, a session)
+struct MvrPlan {
+    ID3D11VertexShader* twin = nullptr;  // mvr_twin(vs)
+    bool layoutOk = true;                // SMVR: smvr_layout's answer, and its twin
+    ID3D11InputLayout* layoutTwin = nullptr;
+    ID3D11Buffer* variantCb = nullptr;   // mvrVariant's buffer, or null (mvrRemapCb)
+    ID3D11PixelShader* leaf = nullptr;   // leaf_twin(ps), its bias slot and code
+    UINT leafSlot = 13;
+    const std::vector<uint8_t>* leafCode = nullptr;
+    bool posDone[2] = {false, false};    // the position twin made from [0] the game's shader, [1] the leaf twin
+    ID3D11PixelShader* pos[2] = {nullptr, nullptr};
+    UINT posSlot[2] = {12, 12};
+    bool late = false;                   // acc_mvr_late_twins: the vertex shader was made before the session
+};
+std::unordered_map<rt::PlanKey, rt::Serialed<MvrPlan>, rt::PlanKeyHash> mvrPlans;
+uint64_t boxesDecidedFrame = ~0ull;  // this frame's boxes decided (acc_rt_mvr_plan: decide_boxes once a frame)
+// The old way's answers for the check (acc_rt_check), as the plan holds them
+MvrPlan mvr_plan_old(ID3D11VertexShader* vs, ID3D11PixelShader* ps, ID3D11InputLayout* layout) {
+    MvrPlan p;
+    p.twin = vs ? mvr_twin(vs) : nullptr;
+    if (p.twin && mvrInstancing)
+        p.layoutOk = smvr_layout(layout, &p.layoutTwin);
+    if (const auto v = mvrVariant.find(vs); v != mvrVariant.end() && v->second > 0 && mvrVariantCb[v->second])
+        p.variantCb = mvrVariantCb[v->second].Get();
+    if (!p.twin)
+        return p;  // (no MVR draw: its pixel shader's twins are never asked for, as before)
+    p.late = is_early_shader(vs);
+    p.leaf = leaf_twin(ps, &p.leafSlot);
+    if (p.leaf)
+        if (const auto lt = leafTwins.find(ps); lt != leafTwins.end() && !lt->second.code.empty())
+            p.leafCode = &lt->second.code;
+    return p;
+}
+ID3D11PixelShader* mvr_plan_pos(MvrPlan& p, ID3D11PixelShader* gamePs, bool onLeaf, UINT& slot) {
+    const int k = onLeaf ? 1 : 0;
+    if (!p.posDone[k]) {
+        p.posDone[k] = true;
+        p.pos[k] = pos_twin(onLeaf ? p.leaf : gamePs, onLeaf ? p.leafCode : nullptr, &p.posSlot[k]);
+    }
+    slot = p.posSlot[k];
+    return p.pos[k];
+}
+MvrPlan* mvr_plan(ID3D11VertexShader* vs, ID3D11PixelShader* ps, ID3D11InputLayout* layout) {
+    const uint64_t t0 = rt::ticks();
+    rt::Serialed<MvrPlan>& e = mvrPlans[rt::PlanKey{vs, ps, layout}];
+    const bool hit = e.fresh(mvrPlanSerial);
+    phase_use(1);
+    if (!hit) {
+        e.value = mvr_plan_old(vs, ps, layout);
+        e.serial = mvrPlanSerial;
+        ++rtw.planMisses;
+    } else {
+        ++rtw.planHits;
+    }
+    rtw.planTicks += rt::ticks() - t0;
+    if (hit && rt_check_now(1)) {
+        MvrPlan o = mvr_plan_old(vs, ps, layout);
+        UINT s0 = 0, s1 = 0;
+        ID3D11PixelShader* posOld = pos_twin(ps, nullptr, &s0);
+        ID3D11PixelShader* posNew = mvr_plan_pos(e.value, ps, false, s1);
+        // Round 5 (A.2): the position twin's slot compared only where there is a twin. Without one pos_twin leaves the
+        // slot as given (0 here) while the plan keeps its default (12): acccpu1's "differs" were all that (the detail
+        // line, cut at 200 characters, didn't show it). Every field compared is printed, each as plan/old.
+        const bool slotSame = !posOld || s0 == s1;
+        const bool same = o.twin == e.value.twin && o.layoutOk == e.value.layoutOk && o.layoutTwin == e.value.layoutTwin &&
+                          o.variantCb == e.value.variantCb && o.leaf == e.value.leaf && o.leafSlot == e.value.leafSlot &&
+                          o.leafCode == e.value.leafCode && o.late == e.value.late && posOld == posNew && slotSame;
+        char what[480];
+        std::snprintf(what, sizeof(what),
+                      "MVR plan (vs %p ps %p layout %p), plan/old: twin %p/%p, layout ok %d/%d, layout twin %p/%p, "
+                      "variant cb %p/%p, leaf %p/%p, leaf slot %u/%u, leaf code %p/%p, late %d/%d, position %p/%p, "
+                      "position slot %u/%u%s",
+                      static_cast<void*>(vs), static_cast<void*>(ps), static_cast<void*>(layout),
+                      static_cast<void*>(e.value.twin), static_cast<void*>(o.twin), e.value.layoutOk ? 1 : 0,
+                      o.layoutOk ? 1 : 0, static_cast<void*>(e.value.layoutTwin), static_cast<void*>(o.layoutTwin),
+                      static_cast<void*>(e.value.variantCb), static_cast<void*>(o.variantCb),
+                      static_cast<void*>(e.value.leaf), static_cast<void*>(o.leaf), e.value.leafSlot, o.leafSlot,
+                      static_cast<const void*>(e.value.leafCode), static_cast<const void*>(o.leafCode),
+                      e.value.late ? 1 : 0, o.late ? 1 : 0, static_cast<void*>(posNew), static_cast<void*>(posOld), s1,
+                      s0, posOld ? "" : " (no position twin: its slot not compared)");
+        rtCheckPlan.note(same, what);
+    }
+    return &e.value;
+}
+bool decide_boxes_r4(ID3D11Buffer* const* cbs, int n) {
+    const uint64_t now = frame.load(std::memory_order_relaxed);
+    if (rt_mvr_plan() && boxesDecidedFrame == now && eyes[0].valid && eyes[1].valid && eyes[0].frame == now &&
+        eyes[1].frame == now) {
+        ++rtw.boxesSkipped;  // (decided: a later View of this frame only counts as another's, focus_for)
+        return true;
+    }
+    const bool ok = decide_boxes(cbs, n);
+    if (ok)
+        boxesDecidedFrame = now;
+    return ok;
+}
+
+// Round 4's MVR draw (acc_rt_mvr_plan and/or acc_rt_mvr_sticky on): the round 3 branch's work with the twins from the
+// plan and the state the last MVR draw left (sticky) set only where it differs. False: not drawn with its focus views
+// (the plain cut follows, the sticky state put back before it).
+bool mvr_draw_r4(ID3D11DeviceContext* context, UINT instances, const D3D11_VIEWPORT* cv, rt::Laps& laps) {
+    FastCut& f = fastCut;
+    MvrSticky& s = mvrSticky;
+    const bool planOn = rt_mvr_plan();
+    const bool stickyOn = rt_mvr_sticky() && !dumpNow && !mvrIsolate;
+    if (!stickyOn)
+        sticky_flush(kStickyNotMvr);
+    ComPtr<ID3D11VertexShader> vs;
+    context->VSGetShader(&vs, nullptr, nullptr);
+    const bool twinStillBound = s.active && vs.Get() == s.twin;
+    if (twinStillBound)
+        vs = s.gameVs;  // (the game bound no other since: its own is the one we put aside)
+    ComPtr<ID3D11GeometryShader> gs;
+    ComPtr<ID3D11HullShader> hs;
+    ComPtr<ID3D11DomainShader> ds;
+    context->GSGetShader(&gs, nullptr, nullptr);
+    context->HSGetShader(&hs, nullptr, nullptr);
+    context->DSGetShader(&ds, nullptr, nullptr);
+    laps.lap(rtw.cutMvrGets);
+    const bool stages = gs || hs || ds;
+    if (stages) {
+        ++(ds || hs ? mvrTessellated : mvrGeometry);
+        vs.Reset();
+    }
+    ComPtr<ID3D11InputLayout> gameLayout;
+    ComPtr<ID3D11PixelShader> gamePs;
+    MvrPlan* plan = nullptr;
+    ID3D11VertexShader* twin = nullptr;
+    ID3D11InputLayout* layoutTwin = nullptr;
+    if (planOn) {
+        if (vs) {
+            if (mvrInstancing) {
+                laps.lap(rtw.cutMvrLookups);
+                context->IAGetInputLayout(&gameLayout);
+            }
+            context->PSGetShader(&gamePs, nullptr, nullptr);
+            laps.lap(rtw.cutMvrGets);
+            plan = mvr_plan(vs.Get(), gamePs.Get(), gameLayout.Get());
+            twin = plan->twin;
+            if (twin && mvrInstancing) {
+                layoutTwin = plan->layoutTwin;
+                if (!plan->layoutOk) {
+                    ++smvrNoLayout;
+                    twin = nullptr;
+                }
+            }
+        }
+    } else {  // (the plan off: round 3's lookups)
+        twin = vs ? mvr_twin(vs.Get()) : nullptr;
+        if (twin && mvrInstancing) {
+            laps.lap(rtw.cutMvrLookups);
+            context->IAGetInputLayout(&gameLayout);
+            laps.lap(rtw.cutMvrGets);
+            if (!smvr_layout(gameLayout.Get(), &layoutTwin)) {
+                ++smvrNoLayout;
+                twin = nullptr;
+            }
+        }
+    }
+    if (twin && !decide_boxes_r4(gb.cb[0], kSlots)) {
+        ++mvrBoxesNotReady;
+        twin = nullptr;
+    }
+    laps.lap(rtw.cutMvrLookups);
+    if (!twin || !room_fits()) {
+        if (!twin && !stages) {
+            ++mvrNoTwin;
+            note_no_twin(context, vs.Get());
+        }
+        laps.lap(rtw.cutMvrLookups);
+        return false;
+    }
+    mvr_remap_update();
+    ID3D11Buffer* variantCb = nullptr;
+    if (plan) {
+        variantCb = plan->variantCb;
+    } else if (const auto v = mvrVariant.find(vs.Get()); v != mvrVariant.end() && v->second > 0 && mvrVariantCb[v->second]) {
+        variantCb = mvrVariantCb[v->second].Get();
+    }
+    if (roomTargetsSerial != gbTargetsSerial) {  // the room: cleared once a frame per target, targets noted
+        sticky_flush(kStickyTargets);  // (room_clear: our own work)
+        roomTargetsSerial = gbTargetsSerial;
+        ID3D11RenderTargetView* rt[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+        ID3D11DepthStencilView* roomDs = nullptr;
+        context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rt, &roomDs);
+        for (ID3D11RenderTargetView* v : rt)
+            if (v) {
+                room_clear(v);
+                room_note_target(v);
+            }
+        room_note_target(roomDs);
+        release_all(reinterpret_cast<ID3D11View* const*>(rt), D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT);
+        if (roomDs)
+            roomDs->Release();
+    }
+    if (gbRtCount >= 3 && roomInputsSerial != gb.psSrvSerial) {  // the pass's twinned inputs in the room
+        sticky_flush(kStickyOurWork);  // (room_inputs: our own copies)
+        roomInputsSerial = gb.psSrvSerial;
+        room_inputs(gb.psSrv, GameBindings::kSrvs);
+    }
+    mvrRoomDirty = true;
+    drawWasMvr = true;
+    laps.lap(rtw.cutMvrLookups);
+    ID3D11Buffer* rcb = variantCb ? variantCb : mvrRemapCb.Get();
+    const bool keepVs = stickyOn && s.active && twinStillBound && s.twin == twin;
+    if (!keepVs)
+        context->VSSetShader(twin, nullptr, 0);
+    if (!(stickyOn && s.active && s.cb13 == rcb))
+        context->VSSetConstantBuffers(13, 1, &rcb);
+    else
+        ++rtw.stickySetsSkipped;
+    laps.lap(rtw.cutMvrSets);
+    {  // the focus views' leaf edges: the discard twin, biased inside the room only (per draw: put back after it)
+        if (!gamePs)
+            context->PSGetShader(&gamePs, nullptr, nullptr);
+        laps.lap(rtw.cutMvrGets);
+        UINT leafSlot = 13;
+        const int leafCls = leaf_class(instances, 1, true);
+        ID3D11PixelShader* lt = plan ? plan->leaf : leaf_twin(gamePs.Get(), &leafSlot);
+        if (plan)
+            leafSlot = plan->leafSlot;
+        if (lt && leafMipPercent[leafCls] > 0) {
+            leaf_update(mvr_room_x(), pair_width(), focusH);
+            if (leafCbRoom[leafCls]) {
+                ++leafBinds[leafCls];
+                f.leafPs = gamePs;
+                f.leafSlot = leafSlot;
+                context->PSGetConstantBuffers(leafSlot, 1, f.leafCb13.ReleaseAndGetAddressOf());
+                context->PSSetShader(lt, nullptr, 0);
+                ID3D11Buffer* cb = leafCbRoom[leafCls].Get();
+                context->PSSetConstantBuffers(leafSlot, 1, &cb);
+                f.leaf = true;
+            }
+        }
+        if (posRemapOn && pos_cb_update()) {
+            laps.lap(rtw.cutMvrLookups);
+            UINT posSlot = 12;
+            ID3D11PixelShader* pt = nullptr;
+            if (plan) {
+                pt = mvr_plan_pos(*plan, gamePs.Get(), f.leaf, posSlot);
+            } else {
+                ComPtr<ID3D11PixelShader> bound;
+                context->PSGetShader(&bound, nullptr, nullptr);
+                laps.lap(rtw.cutMvrGets);
+                const std::vector<uint8_t>* code = nullptr;
+                if (f.leaf)
+                    if (const auto l = leafTwins.find(gamePs.Get()); l != leafTwins.end() && !l->second.code.empty())
+                        code = &l->second.code;
+                pt = pos_twin(bound.Get(), code, &posSlot);
+            }
+            if (pt) {
+                f.pos = true;
+                f.posGamePs = gamePs;
+                f.posSlot = posSlot;
+                context->PSGetConstantBuffers(posSlot, 1, f.posGameCb.ReleaseAndGetAddressOf());
+                context->PSSetShader(pt, nullptr, 0);
+                ID3D11Buffer* cb = posCb.Get();
+                context->PSSetConstantBuffers(posSlot, 1, &cb);
+            }
+        }
+    }
+    laps.lap(rtw.cutMvrLookups);
+    if (mvrInstancing) {
+        f.smvr = true;
+        if (layoutTwin) {
+            f.smvrLayout = gameLayout;
+            f.smvrLayoutSet = true;
+            context->IASetInputLayout(layoutTwin);
+        }
+    } else if (!(stickyOn && s.active && s.twoViews)) {
+        laps.lap(rtw.cutMvrSets);
+        simqvfr::nvapi::set_two_views(context, true);
+        laps.lap(rtw.cutNvOn);
+    }
+    D3D11_VIEWPORT two[3] = {cv[0], cv[0], cv[0]};
+    two[1].TopLeftX = static_cast<float>(mvr_room_x());
+    two[1].TopLeftY = 0;
+    two[1].Width = static_cast<float>(pair_width());
+    two[1].Height = static_cast<float>(focusH);
+    two[2] = two[1];  // the same pair transform; each focus view clipped to its own rectangle by its scissor
+    D3D11_RECT sc[3] = {
+        {static_cast<LONG>(two[0].TopLeftX), static_cast<LONG>(two[0].TopLeftY),
+         static_cast<LONG>(two[0].TopLeftX + two[0].Width), static_cast<LONG>(two[0].TopLeftY + two[0].Height)}};
+    mvr_focus_scissors(mvr_room_x(), sc + 1);
+    if (!(stickyOn && s.active && s.vpLive && std::memcmp(two, s.vp, sizeof(two)) == 0))
+        context->RSSetViewports(3, two);
+    else
+        ++rtw.stickySetsSkipped;
+    if (!(stickyOn && s.active && s.scLive && std::memcmp(sc, s.sc, sizeof(sc)) == 0))
+        context->RSSetScissorRects(3, sc);
+    else
+        ++rtw.stickySetsSkipped;
+    laps.lap(rtw.cutMvrSets);
+    if (stickyOn) {
+        phase_use(2);
+        if (s.active)
+            ++rtw.stickyKept;
+        // (kept across draws from here: restore_cut_bound leaves these for the next MVR draw)
+        s.active = true;
+        s.twoViews = !mvrInstancing;
+        s.vpLive = s.scLive = true;
+        s.twin = twin;
+        s.gameVs = vs;
+        s.cb13 = rcb;
+        std::memcpy(s.vp, two, sizeof(two));
+        std::memcpy(s.sc, sc, sizeof(sc));
+        if (rt_check_now(2)) {  // the context holds what the old way would have set for this draw
+            ComPtr<ID3D11VertexShader> nowVs;
+            context->VSGetShader(&nowVs, nullptr, nullptr);
+            ID3D11Buffer* nowCb = nullptr;
+            context->VSGetConstantBuffers(13, 1, &nowCb);
+            D3D11_VIEWPORT nowVp[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+            UINT nv = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+            context->RSGetViewports(&nv, nowVp);
+            D3D11_RECT nowSc[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+            UINT ns = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+            context->RSGetScissorRects(&ns, nowSc);
+            const bool same = nowVs.Get() == twin && nowCb == rcb && nv == 3 && ns == 3 &&
+                              std::memcmp(nowVp, two, sizeof(two)) == 0 && std::memcmp(nowSc, sc, sizeof(sc)) == 0;
+            char what[200];
+            std::snprintf(what, sizeof(what), "sticky MVR draw: vs %p (want %p), b13 %p (want %p), %u viewports, %u scissors%s",
+                          static_cast<void*>(nowVs.Get()), static_cast<void*>(twin), static_cast<void*>(nowCb),
+                          static_cast<void*>(rcb), nv, ns, std::memcmp(nowVp, two, sizeof(two)) ? ", viewports differ" : "");
+            if (nowCb)
+                nowCb->Release();
+            rtCheckSticky.note(same, what);
+        }
+    }
+    if (plan && plan->late) {  // acc_mvr_late_twins: a shader made before the session drawn with its focus views
+        ++rtw.lateTwinDraws;
+        phase_use(5);
+    }
+    f.mvr = true;
+    f.mvrSticky = stickyOn;
+    f.mvrVs = vs;
+    f.active = true;
+    ++mvrDraws;
+    ++rtMvrDrawsFrame;
+    ++cutDraws;
+    ++cutFastDraws;
+    return true;
+}
+
+// [experiment] acc_rt_buffer_info: a two-eye draw's slot in the cut (twin_view, then the translucency parameters in the
+// pixel stage) with its shadow looked up once, and a slot with nothing to do bound as the game's while its answer's
+// inputs hold (rt::NoneVerdict). acc_rt_check: every 64th answer also made the old way.
+ID3D11Buffer* pair_slot_old(ID3D11Buffer* b, int st) {
+    ID3D11Buffer* o = twin_view(b);
+    if (!o || o == b)
+        o = st == 1 ? pair_params_cb(b) : b;
+    return o;
+}
+ID3D11Buffer* pair_slot_info(ID3D11Buffer* b, int st) {
+    const uint64_t t0 = rt::ticks();
+    ++rtw.infoSlotLooks;
+    phase_use(0);
+    const auto it = shadows.find(b);
+    Shadow* sh = it == shadows.end() ? nullptr : &it->second;
+    ID3D11Buffer* o = nullptr;
+    bool fromVerdict = false;
+    const int phase = cutPhase ? 1 : 0;
+    if (sh && st == 1 && sh->none.holds(sh->generation, valueMap.stamp, pair_prev_key(), phase, pair_params_inputs())) {
+        o = b;
+        fromVerdict = true;
+        ++rtw.infoNoneHits;
+    } else {
+        o = twin_view_of_shadow(b, sh);
+        if (!o || o == b) {
+            bool computed = false;
+            o = st == 1 ? pair_params_cb_of_shadow(b, sh, true, &computed) : b;
+            if (st == 1 && computed && o == b && sh && !shadow_view(*sh)) {
+                sh->none.set(sh->generation, valueMap.stamp, pair_prev_key(), phase, pair_params_inputs());
+                ++rtw.infoNoneSet;
+            }
+        }
+    }
+    rtw.infoTicks += rt::ticks() - t0;
+    if (fromVerdict && rt_check_now(0)) {
+        ID3D11Buffer* old = pair_slot_old(b, st);
+        if (exactFrameNow) {  // ("acc rt exact:" the none-verdicts of an exact frame)
+            ++rtExact[rt5_slot()].noneChecked;
+            rtExact[rt5_slot()].noneDiffer += old != o ? 1 : 0;
+        }
+        char what[160];
+        std::snprintf(what, sizeof(what), "two-eye slot (stage %d): kept %p, the old way %p", st, static_cast<void*>(o),
+                      static_cast<void*>(old));
+        rtCheckInfo.note(old == o, what);
+    }
+    return o;
+}
+
+// [experiment] acc_rt_census (gate frames): "acc rt state repeat:" each cut draw's bound state (the VS/PS constant buffers
+// and their ranges, the pixel shader views' serial, viewport 0, the cut's key, the targets' serial) against the cut draw
+// before: [0] one-eye draws, [1] two-eye. The shaders aren't observed by the cut (no hook on the shader setters): not
+// in the signature, so a repeat is "the same buffers, views, viewport and targets", not the same draw.
+rt::RepeatRun stateRepeat[2];
+uint64_t stateRepeatFrame = ~0ull, stateRepeatFrames = 0;
+void state_repeat_note(bool pair, int key) {
+    if (stateRepeatFrame != fs.frame) {
+        stateRepeatFrame = fs.frame;
+        ++stateRepeatFrames;
+        stateRepeat[0].cut();
+        stateRepeat[1].cut();
+    }
+    struct {
+        ID3D11Buffer* cb[2][kSlots];
+        UINT first[2][kSlots], num[2][kSlots];
+        uint64_t srv, targets;
+        D3D11_VIEWPORT vp;
+        int key;
+    } sig;
+    std::memset(&sig, 0, sizeof(sig));  // (the padding too: hashed whole)
+    std::memcpy(sig.cb, gb.cb, sizeof(sig.cb));
+    std::memcpy(sig.first, gb.first, sizeof(sig.first));
+    std::memcpy(sig.num, gb.num, sizeof(sig.num));
+    sig.srv = gb.psSrvSerial;
+    sig.targets = gbTargetsSerial;
+    sig.vp = gb.vp[0];
+    sig.key = key;
+    stateRepeat[pair ? 1 : 0].add(hash_words(&sig, sizeof(sig), 0x53));
+    stateRepeat[pair ? 0 : 1].cut();  // (the other kind between: not in a row)
+}
+// acc_rt_state_once: a draw's state set (`sets` calls): "reused" when it set nothing of the cut's shared state; and
+// acc_rt_check, every 16th such draw: the context's bindings against the old way's for this draw, slot by slot: the
+// constant buffers and their ranges the old way binds (the slot work's answers `out`, the game's ranges), the pixel
+// shader views (the cut's fog volume where a fog view is bound, worked out here from the fog volumes, not the mirror),
+// the cut's viewports `cv` and scissor `sc` (non-MVR draws; null: MVR's own, not compared)
+void state_once_done(ID3D11DeviceContext* context, ID3D11Buffer* const (&out)[2][kSlots], const D3D11_VIEWPORT* cv,
+                     const D3D11_RECT* sc, uint64_t sets) {
+    rtw.soSets += sets;
+    if (!sets)
+        ++rtw.soNothingSet;
+    if (!rt_check_now(7))
+        return;
+    int differ = 0;
+    std::string what;
+    const auto note = [&](const char* t) {
+        if (!differ++)
+            what = t;
+    };
+    ID3D11Buffer* b[2][kSlots] = {};
+    UINT bf[2][kSlots] = {}, bn[2][kSlots] = {};
+    context1->VSGetConstantBuffers1(0, kSlots, b[0], bf[0], bn[0]);
+    context1->PSGetConstantBuffers1(0, kSlots, b[1], bf[1], bn[1]);
+    char t[160];
+    for (int st = 0; st < 2; ++st)
+        for (int i = 0; i < kSlots; ++i) {
+            if (b[st][i] != out[st][i]) {
+                std::snprintf(t, sizeof(t), "%s b%d: bound %p, the old way %p", st ? "PS" : "VS", i,
+                              static_cast<void*>(b[st][i]), static_cast<void*>(out[st][i]));
+                note(t);
+            } else if (b[st][i] && (bf[st][i] != gb.first[st][i] || bn[st][i] != gb.num[st][i])) {
+                std::snprintf(t, sizeof(t), "%s b%d: range %u+%u, the old way %u+%u", st ? "PS" : "VS", i, bf[st][i],
+                              bn[st][i], gb.first[st][i], gb.num[st][i]);
+                note(t);
+            }
+            if (b[st][i])
+                b[st][i]->Release();
+        }
+    ID3D11ShaderResourceView* v[GameBindings::kSrvs] = {};
+    context->PSGetShaderResources(0, GameBindings::kSrvs, v);
+    for (int i = 0; i < GameBindings::kSrvs; ++i) {
+        ID3D11ShaderResourceView* want = gb.psSrv[i];
+        if (cutFogOn && !fogVolumes.empty() && want && fogVolumes.count(view_resource(want)))
+            if (ID3D11ShaderResourceView* c = cut_fog_srv(want))
+                want = c;
+        if (v[i] != want) {
+            std::snprintf(t, sizeof(t), "PS t%d: bound %p, the old way %p", i, static_cast<void*>(v[i]),
+                          static_cast<void*>(want));
+            note(t);
+        }
+        if (v[i])
+            v[i]->Release();
+    }
+    if (cv) {
+        D3D11_VIEWPORT nv[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+        UINT n = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+        context->RSGetViewports(&n, nv);
+        if (n != gb.nVp || std::memcmp(nv, cv, sizeof(D3D11_VIEWPORT) * n) != 0) {
+            std::snprintf(t, sizeof(t), "viewports: %u bound, 0 at %g,%g %gx%g; the old way %u, %g,%g %gx%g", n,
+                          nv[0].TopLeftX, nv[0].TopLeftY, nv[0].Width, nv[0].Height, gb.nVp, cv[0].TopLeftX,
+                          cv[0].TopLeftY, cv[0].Width, cv[0].Height);
+            note(t);
+        }
+    }
+    if (sc) {
+        D3D11_RECT ns[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+        UINT n = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+        context->RSGetScissorRects(&n, ns);
+        if (n < 1 || std::memcmp(&ns[0], sc, sizeof(D3D11_RECT)) != 0)
+            note("the scissor differs");
+    }
+    if (differ > 1)
+        what += " (and " + std::to_string(differ - 1) + " more)";
+    rtCheckState.note(differ == 0, what);
+}
+
 bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
     if (gb.frame != fs.frame) {
+        sticky_flush(kStickyFrameEnd);  // (the context read back as the game left it)
+        state_put_back(kSoFrameEnd);
         read_bindings_back(context);
         gb.frame = fs.frame;
     }
@@ -11396,12 +14505,19 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
         int bad = -1;
         for (int st = 0; st < 2; ++st)
             for (int i = 0; i < kSlots; ++i) {
-                if (b[st][i] != gb.cb[st][i] && bad < 0)
+                // (acc_rt_state_once: a slot holding the cut's left holds what the mirror says)
+                const void* want = soMirror.now(st, i, reinterpret_cast<const void* const*>(gb.cb[st]));
+                if (b[st][i] != want && bad < 0)
                     bad = st * kSlots + i;
                 if (b[st][i])
                     b[st][i]->Release();
             }
-        const bool vpBad = nv != gb.nVp || (nv && std::memcmp(v, gb.vp, sizeof(D3D11_VIEWPORT) * nv) != 0);
+        // (acc_rt_mvr_sticky: our three viewports may still be set for the next MVR draw: those aren't the game's;
+        // acc_rt_state_once: the cut's viewports left are soVp)
+        const D3D11_VIEWPORT* vpWant = soVpOurs ? soVp : gb.vp;
+        const UINT nvWant = soVpOurs ? soNVp : gb.nVp;
+        const bool vpBad = !(mvrSticky.active && mvrSticky.vpLive) &&
+                           (nv != nvWant || (nv && std::memcmp(v, vpWant, sizeof(D3D11_VIEWPORT) * nv) != 0));
         ++cutChecked;
         if (bad >= 0 || vpBad) {
             ++cutCheckMismatches;
@@ -11409,6 +14525,7 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
                           "the per-draw path from now on", bad >= 0 ? (bad < kSlots ? "a VS constant buffer" : "a PS constant buffer") : "",
                           vpBad ? " the viewports" : "", static_cast<unsigned long long>(cutChecked));
             cutLegacy = true;
+            state_put_back(kSoCheck);
             read_bindings_back(context);
             return false;
         }
@@ -11434,33 +14551,119 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
     const int key = ((cutW * 4096 + cutH) * 4 + (pair ? 2 : e)) * 16 + level * 2 + (cutReadsLastOutput ? 1 : 0);
     ID3D11Buffer* out[2][kSlots];
     bool entered = false;
-    for (int st = 0; st < 2; ++st)
+    rt::Laps laps;  // the draw's pieces (rtw.cut*: the 900-frame line "the cut's per-draw pieces")
+    ++rtw.cutBoundDraws;
+    if (rtCensusOn && fs.gateDue)
+        state_repeat_note(pair, key);
+    // MVR: a two-eye prepass or base pass draw with its focus views, into the room (viewport 1)
+    const bool mvrKind = pair && level == 0 && gbDsv && (gbRtCount == 0 || gbRtCount >= 3);
+    const bool mvrHere =
+        mvrActive && mvrIsolate != 2 && mvrKind && roomScale > 1.001 && focusW > 16 && gb.nVp == 1 && mvr_ready();
+    const bool mvrRound4 = mvrHere && (rt_mvr_plan() || rt_mvr_sticky()) && !dumpNow && !mvrIsolate;
+    // acc_rt_state_once: this draw decided against the state the context holds (the frames and draws that check the old
+    // way's work, and round 3's MVR branch, which reads the game's state back: the old way, counted)
+    bool so = false;
+    if (rt_state_once()) {
+        int fell = -1;
+        if (exactFrameNow)
+            fell = kSoFellExact;
+        else if (dumpNow || mvrIsolate)
+            fell = kSoFellDump;
+        else if (rtSlotCheck)
+            fell = kSoFellSlotCheck;
+        else if (mvrHere && !mvrRound4)
+            fell = kSoFellRound3;
+        if (fell >= 0) {
+            ++rtw.soFell[fell];
+            state_put_back(kSoFellBack);
+        } else {
+            so = true;
+            ++rtw.soDraws;
+            phase5_use(6);
+        }
+    } else if (state_left()) {
+        state_put_back(kSoOff);
+    }
+    bool sigSame = false;
+    SoSig sig{};
+    if (so) {
+        std::memset(&sig, 0, sizeof(sig));  // (the padding too: compared whole)
+        std::memcpy(sig.cb, gb.cb, sizeof(sig.cb));
+        sig.frame = fs.frame;
+        sig.slotStamp = slotStaleSerial;
+        sig.soft = slotSoftSerial;
+        sig.srvSerial = gb.psSrvSerial;
+        sig.fogEpoch = srvIsFogEpoch;
+        sig.fogSerial = fogVolumesSerial;
+        sig.key = key;
+        sigSame = soSigValid && std::memcmp(&sig, &soSig, sizeof(sig)) == 0;
+    }
+    if (sigSame) {  // the slot work's answers: the last draw's (nothing they depend on changed)
+        std::memcpy(out, soOut, sizeof(out));
+        ++rtw.soSigSame;
+    } else for (int st = 0; st < 2; ++st)
         for (int i = 0; i < kSlots; ++i) {
             ID3D11Buffer* b = gb.cb[st][i];
             SlotCut& c = slotCut[st][i];
             out[st][i] = b;
             if (!b)
                 continue;
-            if (c.game != b || c.stale || c.key != key || c.frame != fs.frame) {
+            const bool miss = c.game != b || c.stale || c.key != key || c.frame != fs.frame;
+            const bool kept = !miss && c.soft != slotSoftSerial;  // acc_rt_slot_keep: the old way makes it again
+            if (kept) {
+                ++rtw.slotKept;
+                if (!(rtSlotCheck || exactFrameNow))
+                    c.soft = slotSoftSerial;  // (the old way would make it once, then keep it)
+            }
+            if (miss || (kept && (rtSlotCheck || exactFrameNow))) {  // (an exact frame checks every slot kept)
                 if (!entered) {
                     enter_cut();
                     mapEye = -1;
                     build_value_map();
                     entered = true;
                 }
+                const uint64_t c0 = rt::ticks();
+                const uint64_t writes = twinViewWrites + pairParamsWrites;
                 ID3D11Buffer* o = nullptr;
-                if (pair) {
+                if (pair && rt_bufinfo()) {
+                    o = pair_slot_info(b, st);
+                } else if (pair) {
                     o = twin_view(b);
                     if (!o || o == b)
                         o = st == 1 ? pair_params_cb(b) : b;  // (the glass's reflection march: the cut's scale)
                 } else {
                     bool r = false;
+                    const CallerScope caller(kCallerCutSlot);
                     o = focus_cb(b, r, e);
                 }
+                if (!o)
+                    o = b;
+                ++rtw.slotCalls;
+                rtw.slotCallTicks += rt::ticks() - c0;
+                // acc_rt_slot_check: the slot kept would have bound the very buffer the old way gives, with no copy
+                // rewritten in place (a twin View or a translucency copy: the same buffer, new contents). Pool and memo
+                // copies are never rewritten: the same buffer is the same contents.
+                if (!miss) {
+                    ++rtw.slotChecked;
+                    const bool same = o == c.out.Get() && twinViewWrites + pairParamsWrites == writes;
+                    if (exactFrameNow) {
+                        ++rtExact[rt5_slot()].keepChecked;
+                        rtExact[rt5_slot()].keepDiffer += same ? 0 : 1;
+                    }
+                    if (!same) {
+                        ++rtw.slotDiffer;
+                        if (slotDifferLogged++ < 8)
+                            simqvfr::logf("acc rt: slot check: %s slot %d (%s, eye %d): the old way gives %p%s, the slot kept %p",
+                                          st == 0 ? "VS" : "PS", i, pair ? "two-eye" : "one eye", e, static_cast<void*>(o),
+                                          twinViewWrites + pairParamsWrites != writes ? " rewritten in place" : "",
+                                          static_cast<void*>(c.out.Get()));
+                    }
+                }
                 c.game = b;
-                c.out = o ? o : b;
+                c.out = o;
                 c.key = key;
                 c.frame = fs.frame;
+                c.soft = slotSoftSerial;
                 c.stale = false;
                 ++cutSlotsWorked;
             }
@@ -11468,9 +14671,38 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
         }
     if (entered)
         leave_cut();
+    if (so && !sigSame) {
+        soSig = sig;
+        std::memcpy(soOut, out, sizeof(out));
+        soSigValid = true;
+    } else if (!so) {
+        soSigValid = false;  // (the slot copies may have changed under the answers kept)
+    }
+    laps.lap(rtw.cutSlots);
     FastCut& f = fastCut;
     f = FastCut{};
-    for (int st = 0; st < 2; ++st) {
+    uint64_t soSets = 0;  // acc_rt_state_once: this draw's set calls
+    if (so) {
+        for (int st = 0; st < 2; ++st) {
+            bool oldSets = false;  // (the old way: a set and a put-back for the slots differing from the game's)
+            for (int i = 0; i < kSlots && !oldSets; ++i)
+                oldSets = out[st][i] != gb.cb[st][i];
+            if (oldSets) {
+                rtw.soOldSets += 2;
+                ++rtw.soOldPutBacks;
+            }
+            const auto r = soMirror.want_slots(st, reinterpret_cast<const void* const*>(out[st]),
+                                               reinterpret_cast<const void* const*>(gb.cb[st]));
+            if (r.empty())
+                continue;
+            const UINT lo = static_cast<UINT>(r.lo), n = static_cast<UINT>(r.hi - r.lo);
+            ++soSets;
+            if (st == 0)
+                context1->VSSetConstantBuffers1(lo, n, &out[st][lo], &gb.first[st][lo], &gb.num[st][lo]);
+            else
+                context1->PSSetConstantBuffers1(lo, n, &out[st][lo], &gb.first[st][lo], &gb.num[st][lo]);
+        }
+    } else for (int st = 0; st < 2; ++st) {
         UINT lo = kSlots, hi = 0;
         for (int i = 0; i < kSlots; ++i)
             if (out[st][i] != gb.cb[st][i]) {
@@ -11487,32 +14719,82 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
         else
             context1->PSSetConstantBuffers1(lo, hi - lo, &out[st][lo], &gb.first[st][lo], &gb.num[st][lo]);
     }
+    laps.lap(rtw.cutCbSet);
     // The fog's volumes the pixel shaders read: the cut's own (the fog follows the cut)
     if (cutFogOn && !fogVolumes.empty()) {
-        for (int i = 0; i < GameBindings::kSrvs; ++i) {
-            ID3D11ShaderResourceView* v = gb.psSrv[i];
-            if (!v)
-                continue;
-            auto it = srvIsFog.find(v);
-            if (it == srvIsFog.end()) {
-                if (srvIsFog.size() > 65536)
-                    srvIsFog.clear();
-                it = srvIsFog.emplace(v, fogVolumes.count(view_resource(v)) != 0).first;
+        // Which of the bound views are on a fog volume: srvIsFog's answer for each, a map lookup a view. Those answers
+        // never change while srvIsFog holds them (made once a view, kept until it is cleared whole), so with the same
+        // views bound (our count of the binds we see: rtSrvChanges) and srvIsFog not cleared, the slots are the last
+        // draw's ([experiment] acc_rt_cached_state).
+        static uint32_t fogMask = 0;
+        static uint64_t fogMaskChanges = ~0ull, fogMaskEpoch = ~0ull;
+        if (rt_state() && fogMaskChanges == rtSrvChanges && fogMaskEpoch == srvIsFogEpoch) {
+            ++rtw.cutFogCached;
+        } else {
+            fogMask = 0;
+            const uint64_t epochBefore = srvIsFogEpoch;
+            for (int i = 0; i < GameBindings::kSrvs; ++i) {
+                ID3D11ShaderResourceView* v = gb.psSrv[i];
+                if (!v)
+                    continue;
+                if (srv_is_fog(v))
+                    fogMask |= 1u << i;
             }
-            if (!it->second)
-                continue;
-            if (ID3D11ShaderResourceView* t = cut_fog_srv(v)) {
-                context1->PSSetShaderResources(static_cast<UINT>(i), 1, &t);
-                f.fogSrvSlots |= 1u << i;
+            fogMaskChanges = rtSrvChanges;
+            // (cleared during this test: its earlier answers are gone from srvIsFog, so the next draw tests again)
+            fogMaskEpoch = srvIsFogEpoch == epochBefore ? srvIsFogEpoch : ~0ull;
+        }
+        if (so) {  // acc_rt_state_once: each view slot set only where the context doesn't hold the wanted view
+            const uint32_t look = fogMask | soMirror.oursViews;
+            for (int i = 0; look && i < GameBindings::kSrvs; ++i) {
+                if (!(look & (1u << i)))
+                    continue;
+                ID3D11ShaderResourceView* want = gb.psSrv[i];
+                if (fogMask & (1u << i))
+                    if (ID3D11ShaderResourceView* t = cut_fog_srv(gb.psSrv[i])) {
+                        want = t;
+                        rtw.soOldSets += 2;
+                        ++rtw.soOldPutBacks;
+                    }
+                if (soMirror.want_view(i, want, gb.psSrv[i])) {
+                    context1->PSSetShaderResources(static_cast<UINT>(i), 1, &want);
+                    ++soSets;
+                }
+            }
+        } else {
+            for (int i = 0; fogMask && i < GameBindings::kSrvs; ++i) {
+                if (!(fogMask & (1u << i)))
+                    continue;
+                if (ID3D11ShaderResourceView* t = cut_fog_srv(gb.psSrv[i])) {
+                    context1->PSSetShaderResources(static_cast<UINT>(i), 1, &t);
+                    f.fogSrvSlots |= 1u << i;
+                }
             }
         }
+    } else if (so && soMirror.oursViews) {  // (the fog off now: the views left go back)
+        const uint32_t views = soMirror.oursViews;
+        for (int i = 0; i < GameBindings::kSrvs; ++i)
+            if (views & (1u << i)) {
+                soMirror.want_view(i, gb.psSrv[i], gb.psSrv[i]);
+                context1->PSSetShaderResources(static_cast<UINT>(i), 1, &gb.psSrv[i]);
+                ++soSets;
+            }
     }
+    laps.lap(rtw.cutFog);
     D3D11_VIEWPORT cv[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
     for (UINT i = 0; i < gb.nVp; ++i)
         cv[i] = cut_viewport(vps[i], pair ? -1 : e, level);
-    // MVR: a two-eye prepass or base pass draw with its focus views, into the room (viewport 1)
-    const bool mvrKind = pair && level == 0 && gbDsv && (gbRtCount == 0 || gbRtCount >= 3);
-    if (mvrActive && mvrIsolate != 2 && mvrKind && roomScale > 1.001 && focusW > 16 && gb.nVp == 1 && mvr_ready()) {
+    // round 4 (acc_rt_mvr_plan, acc_rt_mvr_sticky); dump and isolate frames keep round 3's branch (its dumps)
+    if (mvrRound4) {
+        if (mvr_draw_r4(context, instances, cv, laps)) {
+            if (so) {  // (its three viewports and scissors over the cut's left: those are MVR's now, sticky's or put back)
+                soVpOurs = soScOurs = false;
+                state_once_done(context, out, nullptr, nullptr, soSets);
+            }
+            return true;
+        }
+    } else if (mvrHere) {
+        sticky_flush(kStickyNotMvr);  // (round 3's branch reads the game's state back: ours put back first)
         ComPtr<ID3D11VertexShader> vs;
         context->VSGetShader(&vs, nullptr, nullptr);
         // A draw with a geometry or tessellation stage: its position comes from there, not from the vertex shader's
@@ -11524,6 +14806,7 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
         context->GSGetShader(&gs, nullptr, nullptr);
         context->HSGetShader(&hs, nullptr, nullptr);
         context->DSGetShader(&ds, nullptr, nullptr);
+        laps.lap(rtw.cutMvrGets);
         const bool stages = gs || hs || ds;
         if (stages) {
             ++(ds || hs ? mvrTessellated : mvrGeometry);
@@ -11533,7 +14816,9 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
         ComPtr<ID3D11InputLayout> gameLayout;
         ID3D11InputLayout* layoutTwin = nullptr;
         if (twin && mvrInstancing) {
+            laps.lap(rtw.cutMvrLookups);
             context->IAGetInputLayout(&gameLayout);
+            laps.lap(rtw.cutMvrGets);
             if (!smvr_layout(gameLayout.Get(), &layoutTwin)) {  // per-instance data we can't double: the redraws'
                 ++smvrNoLayout;
                 twin = nullptr;
@@ -11544,6 +14829,7 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
             ++mvrBoxesNotReady;
             twin = nullptr;
         }
+        laps.lap(rtw.cutMvrLookups);
         if (twin && room_fits()) {
             mvr_remap_update();
             if (const auto v = mvrVariant.find(vs.Get()); v != mvrVariant.end() && v->second > 0 && mvrVariantCb[v->second])
@@ -11569,12 +14855,15 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
             }
             mvrRoomDirty = true;
             drawWasMvr = true;
+            laps.lap(rtw.cutMvrLookups);
             context->VSSetShader(twin, nullptr, 0);
             ID3D11Buffer* rcb = variantCb ? variantCb : mvrRemapCb.Get();
             context->VSSetConstantBuffers(13, 1, &rcb);
+            laps.lap(rtw.cutMvrSets);
             {  // the focus views' leaf edges: the discard twin, biased inside the room only
                 ComPtr<ID3D11PixelShader> gamePs;
                 context->PSGetShader(&gamePs, nullptr, nullptr);
+                laps.lap(rtw.cutMvrGets);
                 UINT leafSlot = 13;
                 const int leafCls = leaf_class(instances, 1, true);
                 if (ID3D11PixelShader* lt = leaf_twin(gamePs.Get(), &leafSlot); lt && leafMipPercent[leafCls] > 0) {
@@ -11592,8 +14881,10 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
                 }
                 // the focus pixels at the eye's screen position (on top of the leaf twin when that is bound)
                 if (posRemapOn && pos_cb_update()) {
+                    laps.lap(rtw.cutMvrLookups);
                     ComPtr<ID3D11PixelShader> bound;
                     context->PSGetShader(&bound, nullptr, nullptr);
+                    laps.lap(rtw.cutMvrGets);
                     const std::vector<uint8_t>* code = nullptr;
                     if (f.leaf)
                         if (const auto lt = leafTwins.find(gamePs.Get()); lt != leafTwins.end() && !lt->second.code.empty())
@@ -11610,6 +14901,7 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
                     }
                 }
             }
+            laps.lap(rtw.cutMvrLookups);  // (the leaf and position twins: their lookups, binds and buffer)
             if (mvrInstancing) {
                 f.smvr = true;
                 if (layoutTwin) {
@@ -11618,7 +14910,9 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
                     context->IASetInputLayout(layoutTwin);
                 }
             } else {
+                laps.lap(rtw.cutMvrSets);
                 simqvfr::nvapi::set_two_views(context, true);
+                laps.lap(rtw.cutNvOn);
             }
             D3D11_VIEWPORT two[3] = {cv[0], cv[0], cv[0]};
             two[1].TopLeftX = static_cast<float>(mvr_room_x());
@@ -11632,6 +14926,7 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
                  static_cast<LONG>(two[0].TopLeftX + two[0].Width), static_cast<LONG>(two[0].TopLeftY + two[0].Height)}};
             mvr_focus_scissors(mvr_room_x(), sc + 1);
             context->RSSetScissorRects(3, sc);
+            laps.lap(rtw.cutMvrSets);
             if (dumpNow) {
                 static unsigned listed = 0;
                 if (listed++ < 400) {
@@ -11654,6 +14949,7 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
             f.mvrVs = vs;
             f.active = true;
             ++mvrDraws;
+            ++rtMvrDrawsFrame;
             ++cutDraws;
             ++cutFastDraws;
             if ((dumpNow || mvrIsolate) && gbRtCount >= 3) {  // the base pass's first target and depth: dumped after it
@@ -11669,15 +14965,39 @@ bool cut_draw_bound(ID3D11DeviceContext* context, UINT instances) {
             }
             return true;
         }
-        if (!twin && !stages)
+        if (!twin && !stages) {
             ++mvrNoTwin;
+            note_no_twin(context, vs.Get());
+        }
+        laps.lap(rtw.cutMvrLookups);
     }
-    context->RSSetViewports(gb.nVp, cv);
-    if (gb.nSc) {
-        const D3D11_RECT r = {static_cast<LONG>(cv[0].TopLeftX), static_cast<LONG>(cv[0].TopLeftY),
+    sticky_flush(kStickyNotMvr);  // (acc_rt_mvr_sticky: the last MVR draw's state put back before this one's)
+    const D3D11_RECT cutSc = {static_cast<LONG>(cv[0].TopLeftX), static_cast<LONG>(cv[0].TopLeftY),
                               static_cast<LONG>(cv[0].TopLeftX + cv[0].Width), static_cast<LONG>(cv[0].TopLeftY + cv[0].Height)};
-        context->RSSetScissorRects(1, &r);
+    if (so) {  // acc_rt_state_once: set only when the context doesn't hold the cut's viewports / scissor already
+        rtw.soOldSets += gb.nSc ? 4 : 2;
+        if (!(soVpOurs && soNVp == gb.nVp && std::memcmp(soVp, cv, sizeof(D3D11_VIEWPORT) * gb.nVp) == 0)) {
+            context->RSSetViewports(gb.nVp, cv);
+            std::memcpy(soVp, cv, sizeof(D3D11_VIEWPORT) * gb.nVp);
+            soNVp = gb.nVp;
+            soVpOurs = true;
+            ++soSets;
+        }
+        if (gb.nSc && !(soScOurs && std::memcmp(&soSc, &cutSc, sizeof(cutSc)) == 0)) {
+            context->RSSetScissorRects(1, &cutSc);
+            soSc = cutSc;
+            soScOurs = true;
+            ++soSets;
+        }
+        f.vpLeft = true;
+    } else {
+        context->RSSetViewports(gb.nVp, cv);
+        if (gb.nSc)
+            context->RSSetScissorRects(1, &cutSc);
     }
+    laps.lap(rtw.cutRs);
+    if (so)
+        state_once_done(context, out, cv, gb.nSc ? &cutSc : nullptr, soSets);
     f.active = true;
     ++cutDraws;
     ++cutFastDraws;
@@ -11695,6 +15015,7 @@ void restore_cut_bound(ID3D11DeviceContext* context) {
     if (!f.active)
         return;
     f.active = false;
+    rt::Laps laps;
     for (int st = 0; st < 2; ++st) {
         const UINT lo = f.lo[st], hi = f.hi[st];
         if (lo >= hi)
@@ -11704,9 +15025,12 @@ void restore_cut_bound(ID3D11DeviceContext* context) {
         else
             context1->PSSetConstantBuffers1(lo, hi - lo, &gb.cb[st][lo], &gb.first[st][lo], &gb.num[st][lo]);
     }
-    context->RSSetViewports(gb.nVp, gb.vp);
-    if (gb.nSc)
-        context->RSSetScissorRects(gb.nSc, gb.sc);
+    const bool sticky = f.mvr && f.mvrSticky;  // acc_rt_mvr_sticky: these left for the next MVR draw (MvrSticky)
+    if (!sticky && !f.vpLeft) {  // (acc_rt_state_once: the cut's viewports left for the next draw)
+        context->RSSetViewports(gb.nVp, gb.vp);
+        if (gb.nSc)
+            context->RSSetScissorRects(gb.nSc, gb.sc);
+    }
     for (int i = 0; f.fogSrvSlots && i < GameBindings::kSrvs; ++i)
         if (f.fogSrvSlots & (1u << i))
             context1->PSSetShaderResources(static_cast<UINT>(i), 1, &gb.psSrv[i]);
@@ -11718,12 +15042,16 @@ void restore_cut_bound(ID3D11DeviceContext* context) {
             f.smvr = false;
             f.smvrLayoutSet = false;
             f.smvrLayout.Reset();
-        } else {
+        } else if (!sticky) {
+            laps.lap(rtw.cutRestore);
             simqvfr::nvapi::set_two_views(context, false);
+            laps.lap(rtw.cutNvOff);
         }
-        context->VSSetShader(f.mvrVs.Get(), nullptr, 0);
-        ID3D11Buffer* none = nullptr;
-        context->VSSetConstantBuffers(13, 1, &none);
+        if (!sticky) {
+            context->VSSetShader(f.mvrVs.Get(), nullptr, 0);
+            ID3D11Buffer* none = nullptr;
+            context->VSSetConstantBuffers(13, 1, &none);
+        }
         if (f.pos) {
             context->PSSetShader(f.posGamePs.Get(), nullptr, 0);
             ID3D11Buffer* old = f.posGameCb.Get();
@@ -11743,10 +15071,12 @@ void restore_cut_bound(ID3D11DeviceContext* context) {
         if (f.mvrRsSet)
             context->RSSetState(f.mvrRs.Get());
         f.mvr = false;
+        f.mvrSticky = false;
         f.mvrVs.Reset();
         f.mvrRsSet = false;
         f.mvrRs.Reset();
     }
+    laps.lap(rtw.cutRestore);
 }
 
 // SMVR: a two-eye draw cut for its focus views is drawn with twice its instances (each the game's own, its view the
@@ -11761,19 +15091,64 @@ bool on_draw_replace(ID3D11DeviceContext* context, hooks::Entry entry, const hoo
     else
         return false;  // (not reached: two-eye draws are instanced)
     ++smvrDraws;
+    ++rtMvrDrawsFrame;
     return true;
 }
 
-void on_draw_before(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT instances) {
-    if (periphery_dlaa_in_eval())
+// The draws round 3 never observed (indirect, DrawAuto; acc_rt_mvr_sticky hooks them, its state put back before them)
+void on_execute(ID3D11DeviceContext*, ID3D11CommandList*) {
+    if (mvrSticky.active || state_left()) {
+        std::lock_guard guard(mutex);
+        sticky_flush(kStickyOtherDraw);
+        state_put_back(kSoOtherDraw);
+    }
+}
+bool unobserved_draw(hooks::Entry e) {
+    return e == hooks::kDrawIndexedInstancedIndirect || e == hooks::kDrawInstancedIndirect || e == hooks::kDrawAuto;
+}
+void on_draw_before(ID3D11DeviceContext* context, hooks::Entry entry, UINT count, UINT instances) {
+    if (unobserved_draw(entry)) {
+        if (mvrSticky.active || state_left()) {
+            std::lock_guard guard(mutex);
+            sticky_flush(kStickyOtherDraw);
+            state_put_back(kSoOtherDraw);
+        }
         return;
+    }
+    if (periphery_dlaa_in_eval()) {
+        if (mvrSticky.active || state_left()) {
+            std::lock_guard guard(mutex);
+            sticky_flush(kStickyOtherDraw);
+            state_put_back(kSoOtherDraw);
+        }
+        return;
+    }
+    const uint64_t h0 = rt::ticks();
     std::lock_guard guard(mutex);
+    const uint64_t h1 = rt::ticks();
+    rtw.hookLock += h1 - h0;
+    ++rtw.hookDraws;
+    drawCountNow = count;
+    drawClassNow = rt::draw_class(false, instances >= 2, count, static_cast<int>(gbRtCount), gbDsv);
     ++gameDrawsNow;
+    ++rtDrawsFrame;
     if (instances >= 2)
         ++gamePairDrawsNow;
-    ObserverClock cutClock(cutHookMs);
+    ObserverClock cutClock(cutHookMs, h1);
+    struct HookLap {  // "acc rt cut hooks besides:": this hook's time outside its pieces timed apart
+        uint64_t t0;
+        ~HookLap() { rtw.hookBefore += rt::ticks() - t0; }
+    } hookLap{h1};
+    const uint64_t n0 = rt::ticks();
     new_frame_if_needed();
+    const uint64_t n1 = rt::ticks();
+    rtw.hookNewFrame += n1 - n0;
+    struct GpuLap {
+        uint64_t t0;
+        ~GpuLap() { rtw.hookGpu += rt::ticks() - t0; }
+    };
     if (config.gpuGame && gpuTimer.sampling()) {
+        GpuLap gpuLap{rt::ticks()};
         ID3D11RenderTargetView* rt = nullptr;
         ID3D11DepthStencilView* ds = nullptr;
         context->OMGetRenderTargets(1, &rt, &ds);
@@ -11790,13 +15165,23 @@ void on_draw_before(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT insta
     }
     if (trace_frame())
         cutNote = "cut no (off now)";
-    if (!cut_now())
-        return;
-    if (!cutLegacy && !trace_frame()) {  // (trace frames keep the per-draw path: its census notes)
-        ObserverClock fastClock(cutFastMs);
-        cut_draw_bound(context, instances);
+    if (!cut_now()) {
+        sticky_flush(kStickyNotCut);
+        state_put_back(kSoOtherDraw);
         return;
     }
+    if (!cutLegacy && !trace_frame()) {  // (trace frames keep the per-draw path: its census notes)
+        ObserverClock fastClock(cutFastMs);
+        const uint64_t c0 = rt::ticks();
+        if (!cut_draw_bound(context, instances)) {
+            sticky_flush(kStickyNotCut);
+            state_put_back(kSoOtherDraw);
+        }
+        rtw.hookBefore -= rt::ticks() - c0;  // (the bound-state path: timed apart, rtw.cut*)
+        return;
+    }
+    sticky_flush(kStickyLegacy);
+    state_put_back(kSoOtherDraw);
     ObserverClock legacyClock(cutLegacyMs);
     ++cutLegacyDraws;
     UINT nVp = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
@@ -11850,6 +15235,7 @@ void on_draw_before(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT insta
             psC[i] = tp ? tp : c.ps[i];
         }
     } else {
+        const CallerScope caller(kCallerCutLegacy);
         focus_cbs(c.vs, vsC, e);
         focus_cbs(c.ps, psC, e);
     }
@@ -11936,18 +15322,25 @@ void restore_cut(ID3D11DeviceContext* context) {
     release_buffers(c.ps, kSlots);
 }
 
-void on_draw_after_cut(ID3D11DeviceContext* context, hooks::Entry, UINT, UINT, UINT) {
+void on_draw_after_cut(ID3D11DeviceContext* context, hooks::Entry entry, UINT, UINT, UINT) {
+    if (unobserved_draw(entry))
+        return;  // (round 3 never saw these: acc_rt_mvr_sticky's hook only)
     if (gamePieceOpen) {
         std::lock_guard guard(mutex);
         end_game_piece(context);
     }
     if (!cutSaved.active && !fastCut.active)
         return;
+    const uint64_t h0 = rt::ticks();
     std::lock_guard guard(mutex);
+    const uint64_t h1 = rt::ticks();
+    rtw.hookAfterLock += h1 - h0;
+    ++rtw.hookAfters;
     ObserverClock cutClock(cutHookMs);
     if (fastCut.active) {
         ObserverClock fastClock(cutFastMs);
         restore_cut_bound(context);
+        rtw.hookAfter += rt::ticks() - h1;
         return;
     }
     ObserverClock legacyClock(cutLegacyMs);
@@ -11962,8 +15355,14 @@ unsigned cutFogLogged = 0;
 bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
     if (periphery_dlaa_in_eval())
         return false;
+    const uint64_t d0 = rt::ticks();
     std::lock_guard guard(mutex);
-    ObserverClock cutClock(cutHookMs);
+    struct DispatchLap {  // "acc rt cut hooks besides:" (the dispatches' cut hooks)
+        uint64_t t0;
+        ~DispatchLap() { rtw.hookDispatch += rt::ticks() - t0; }
+    } dispatchLap{d0};
+    drawClassNow = rt::kClassDispatch;
+    ObserverClock cutClock(cutHookMs, rt::ticks());
     if (config.gpuGame && gpuTimer.sampling()) {
         char t[64];
         std::snprintf(t, sizeof(t), "%ux%ux%u groups, %s", x, y, z, cut_now() ? "cut on" : "no cut");
@@ -11971,22 +15370,43 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
     }
     if (!cut_now())
         return false;
+    rt::Laps dl;  // "acc rt dispatch cut:" the hook's pieces
+    ++rtw.dspCount;
+    // [experiment] acc_rt_dispatch_cut: the compute stage's views read once (held here), handed on to the HZB's eye and
+    // the fog's swap (round 4 read the UAVs up to three times and the views twice a dispatch)
+    const bool lean = rt_dispatch_cut();
+    if (lean)
+        phase5_use(1);
+    struct CsViews {
+        ID3D11UnorderedAccessView* uav[8] = {};
+        ID3D11ShaderResourceView* srv[32] = {};
+        bool uavHeld = false, srvHeld = false;
+        ~CsViews() {
+            if (uavHeld)
+                release_all(reinterpret_cast<ID3D11View* const*>(uav), 8);
+            if (srvHeld)
+                release_all(reinterpret_cast<ID3D11View* const*>(srv), 32);
+        }
+    } cv;
     cutVolume = false;
     {
         // UE's volumetric fog (froxel volumes, 3D UAVs) is left as ACC issued it: its grid covers the eye's frustum,
         // which the cut keeps, and the cut eye reads that whole grid. Cut, the grid was rewritten to the cut's share
         // and only part of it computed, while the read still spanned all of it: the cells never computed read as zero,
         // an exactly black band at the predicted place in two runs (2026-11-25 root-cause analysis of the cut traces).
-        ID3D11UnorderedAccessView* uavs[8] = {};
+        ID3D11UnorderedAccessView* own[8] = {};
+        ID3D11UnorderedAccessView** uavs = lean ? cv.uav : own;
         context->CSGetUnorderedAccessViews(0, 8, uavs);
+        cv.uavHeld = lean;
         bool volume = false;
-        for (ID3D11UnorderedAccessView* u : uavs)
-            if (u) {
+        for (int i = 0; i < 8; ++i)
+            if (ID3D11UnorderedAccessView* u = uavs[i]) {
                 D3D11_UNORDERED_ACCESS_VIEW_DESC d{};
                 u->GetDesc(&d);
                 volume = volume || d.ViewDimension == D3D11_UAV_DIMENSION_TEXTURE3D;
             }
-        release_all(reinterpret_cast<ID3D11View* const*>(uavs), 8);
+        if (!lean)
+            release_all(reinterpret_cast<ID3D11View* const*>(own), 8);
         if (volume && !cutFogOn) {
             if (trace_frame())
                 census.text += "    > cut no (a 3D volume: the fog, left whole)\n";
@@ -12000,7 +15420,7 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
     int e = -1;
     for (ID3D11Buffer* b : c.cs) {
         const auto sh = b ? shadows.find(b) : shadows.end();
-        if (sh != shadows.end() && looks_like_view(sh->second.floats)) {
+        if (sh != shadows.end() && shadow_view(sh->second)) {
             const float* size = vec(sh->second.floats, fv::kViewSizeAndInvSize);
             const int ve = eye_of(sh->second.floats);
             if (std::fabs(size[0] - eyes[ve].eyeSize[0]) < 0.5f && std::fabs(size[1] - eyes[ve].eyeSize[1]) < 0.5f) {
@@ -12009,7 +15429,15 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
             }
         }
     }
-    if (e < 0) {  // UE's HZB builds bind no View: the eye from what they read and their parameters (hzb_eye)
+    if (e < 0 && lean) {  // (acc_rt_dispatch_cut: the views read above, and the shader views once)
+        if (!cv.srvHeld) {
+            context->CSGetShaderResources(0, 32, cv.srv);
+            cv.srvHeld = true;
+        }
+        e = hzb_eye(c.cs, cv.srv, 32, cv.uav, 8);
+        if (e >= 0 && trace_frame())
+            census.text += "    > an HZB build of eye " + std::to_string(e) + "\n";
+    } else if (e < 0) {  // UE's HZB builds bind no View: the eye from what they read and their parameters (hzb_eye)
         ID3D11ShaderResourceView* srvs[32] = {};
         ID3D11UnorderedAccessView* uavs[8] = {};
         context->CSGetShaderResources(0, 32, srvs);
@@ -12050,14 +15478,26 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
             census.text += e < 0 ? "    > cut no (no eye-size View bound)\n" : "    > cut no (that eye's DLSS ran)\n";
         return false;
     }
+    dl.lap(rtw.dspRead);
     note_last_output(context, true);
+    dl.lap(rtw.dspLastOut);
     // The fog's volumes (written or read): the cut's own, before the value map (its grid pairs come from them)
     ID3D11UnorderedAccessView* fogUav[8] = {};
     ID3D11ShaderResourceView* fogSrv[32] = {};
     bool anyUav = false, anySrv = false;
     if (cutFogOn && !fogVolumes.empty()) {
-        context->CSGetUnorderedAccessViews(0, 8, c.uav);
-        context->CSGetShaderResources(0, 32, c.srv);
+        if (lean) {  // (acc_rt_dispatch_cut: the views read above handed over, c holds them from here)
+            std::copy(std::begin(cv.uav), std::end(cv.uav), c.uav);
+            cv.uavHeld = false;
+            if (cv.srvHeld)
+                std::copy(std::begin(cv.srv), std::end(cv.srv), c.srv);
+            else
+                context->CSGetShaderResources(0, 32, c.srv);
+            cv.srvHeld = false;
+        } else {
+            context->CSGetUnorderedAccessViews(0, 8, c.uav);
+            context->CSGetShaderResources(0, 32, c.srv);
+        }
         for (int i = 0; i < 8; ++i) {
             fogUav[i] = c.uav[i];
             if (ID3D11UnorderedAccessView* t = cut_fog_uav(c.uav[i])) {
@@ -12065,14 +15505,31 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
                 anyUav = true;
             }
         }
+        // (acc_rt_dispatch_cut with acc_rt_srv_exact: only a view on a fog volume asked for its twin: srv_is_fog's held
+        // answer, the very test cut_fog_srv makes through view_resource)
+        const bool known = lean && rtSrvExactOn;
         for (int i = 0; i < 32; ++i) {
             fogSrv[i] = c.srv[i];
+            if (known && (!c.srv[i] || !srv_is_fog(c.srv[i])))
+                continue;
             if (ID3D11ShaderResourceView* t = cut_fog_srv(c.srv[i])) {
                 fogSrv[i] = t;
                 anySrv = true;
             }
         }
+        if (known && rt_check_now(6)) {  // acc_rt_check: the swap the old way (every view asked)
+            int differ = -1;
+            for (int i = 0; i < 32 && differ < 0; ++i) {
+                ID3D11ShaderResourceView* t = cut_fog_srv(c.srv[i]);
+                if ((t ? t : c.srv[i]) != fogSrv[i])
+                    differ = i;
+            }
+            char what[120];
+            std::snprintf(what, sizeof(what), "dispatch_cut: the fog's view swap, slot %d differs from the old way's", differ);
+            rtCheckRound5.note(differ < 0, what);
+        }
     }
+    dl.lap(rtw.dspFog);
     if (cutVolume && !anyUav) {  // a 3D volume that isn't one of the fog's known ones: left whole as before
         release_all(reinterpret_cast<ID3D11View* const*>(c.uav), 8);
         release_all(reinterpret_cast<ID3D11View* const*>(c.srv), 32);
@@ -12085,8 +15542,19 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
     enter_cut();
     mapEye = -1;
     build_value_map();
+    dl.lap(rtw.dspMap);
     ID3D11Buffer* csC[kSlots];
-    focus_cbs(c.cs, csC, e);
+    {
+        const uint64_t calls = rtw.cbCalls, scans = rtw.cbByPath[kCbPathLayout] + rtw.cbByPath[kCbPathFull],
+                       ups = rtw.uploads + rtw.reuses, bytes = rtw.hashBytes;
+        const CallerScope caller(kCallerDispatchCut);
+        focus_cbs(c.cs, csC, e);
+        rtw.dspCbCalls += rtw.cbCalls - calls;
+        rtw.dspCbScans += rtw.cbByPath[kCbPathLayout] + rtw.cbByPath[kCbPathFull] - scans;
+        rtw.dspCbUploads += rtw.uploads + rtw.reuses - ups;
+        rtw.dspCbBytes += rtw.hashBytes - bytes;
+    }
+    dl.lap(rtw.dspCbs);
     leave_cut();
     context1->CSSetConstantBuffers1(0, kSlots, csC, c.csFirst, c.csNum);
     if (anyUav) {
@@ -12098,6 +15566,7 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
         context1->CSSetShaderResources(0, 32, fogSrv);
         c.srvSwapped = true;
     }
+    rtw.dspFogSwaps += (anyUav ? 1 : 0) + (anySrv ? 1 : 0);
     if (!c.uavSwapped)
         release_all(reinterpret_cast<ID3D11View* const*>(c.uav), 8), std::fill(std::begin(c.uav), std::end(c.uav), nullptr);
     if (!c.srvSwapped)
@@ -12124,7 +15593,10 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
             simqvfr::logf("acc api focus: the cut: eye %d's fog dispatch %ux%ux%u drawn at %ux%ux%u over the cut's %ux%u grid "
                           "(ACC's %ux%u)", e, x, y, z, gx, gy, z, cutFogGrid[0], cutFogGrid[1], fogGrid[0], fogGrid[1]);
         }
+        dl.lap(rtw.dspSets);
         context->Dispatch(gx, gy, z);
+        dl.lap(rtw.dspDispatch);
+        ++rtw.dspCut;
         return true;
     }
     // Groups over the eye's pixels (or its half, quarter: UE's lower levels) in tiles of 4 to 64 a side, each axis its
@@ -12163,7 +15635,10 @@ bool on_dispatch_cut(ID3D11DeviceContext* context, UINT x, UINT y, UINT z) {
                       cutReadsLastOutput ? cutOutputSlots.c_str() : "");
         census.text += t;
     }
+    dl.lap(rtw.dspSets);
     context->Dispatch(gx, gy, z);
+    dl.lap(rtw.dspDispatch);
+    ++rtw.dspCut;
     return true;
 }
 
@@ -12174,7 +15649,13 @@ void on_dispatch_after_cut(ID3D11DeviceContext* context) {
     }
     if (cutSaved.active) {
         std::lock_guard guard(mutex);
+        const uint64_t r0 = rt::ticks();
+        const bool compute = cutSaved.compute;
         restore_cut(context);
+        if (compute) {
+            rtw.dspRestore += rt::ticks() - r0;
+            ++rtw.dspRestores;
+        }
     }
     if (pendingFilter.active) {  // ACC's filter has written its output: the focus views' from it now
         std::lock_guard guard(mutex);
@@ -12197,19 +15678,32 @@ void on_dispatch_after_cut(ID3D11DeviceContext* context) {
     }
 }
 
+bool unobserved_draw(hooks::Entry e);
 void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
+    if (unobserved_draw(call.entry))
+        return;  // (round 3 never saw these: acc_rt_mvr_sticky's hook only)
     if (periphery_dlaa_in_eval())
         return;  // NGX's own calls inside ACC's DLSS
     std::lock_guard guard(mutex);
     ObserverClock clock(windowObserverMs);
     renderThread = GetCurrentThreadId();
     new_frame_if_needed();
+    // acc_rt_state_once: everything below but an MVR draw's bookkeeping reads the game's state (the trace's pass record,
+    // the focus views' redraw, the census, the gates, our passes): the game's own back first
+    if (!drawWasMvr || dumpNow || focus_trace::on)
+        state_put_back(kSoRedraw);
     if (focus_trace::on)
         focus_trace::pass_begin(context, false, call.count, call.instances, 0, static_cast<int>(call.entry));
     simqvfr::gpu_marks::mark(context, "before game draw", ++marksDraws);
     room_post_geometry();
     const bool thisMvr = drawWasMvr;
     drawWasMvr = false;
+    // acc_rt_census (own room): this draw with the cut on, and which of MVR, a per-eye redraw, a pair redraw it got
+    const bool roomDraw = room_census_now() && cut_now();
+    if (roomDraw && thisMvr) {
+        room_census_mvr(context);
+        roomCensus.draw(true, false, false);
+    }
     const bool pairPassDraw = call.instances >= 2 && gbDsv && (gbRtCount == 0 || gbRtCount >= 3);
     if (mvrActive && !pairPassDraw)
         room_to_twins();  // MVR's passes are over (for now): the focus views' work reads the twins from here
@@ -12248,6 +15742,17 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
                 }
                 ds->Release();
             }
+            if (base && fs.gateDue) {  // acccpu3: what the gates compare, as the per-eye base redraw books it (MVR has none)
+                ID3D11RenderTargetView* all[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+                context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, all, nullptr);
+                for (int i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+                    ComPtr<ID3D11Resource> hold;
+                    eyeTargets[i] = all[i] ? texture_of(all[i], hold) : nullptr;
+                    const auto it = eyeTargets[i] ? twinTextures.find(eyeTargets[i].Get()) : twinTextures.end();
+                    twinTargets[i] = it != twinTextures.end() ? it->second.texture : nullptr;
+                }
+                release_all(reinterpret_cast<ID3D11View* const*>(all), D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT);
+            }
             if (rt[0]) {
                 if (base && !frameScene)
                     rt[0]->GetResource(&frameScene);
@@ -12276,12 +15781,39 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         simqvfr::logf("acc api focus: MVR dump: the base pass's first target with the room (x %d, focus pair %dx%d) and its "
                       "twin", mvr_room_x(), pair_width(), focusH);
     }
-    if (fs.abOff)
+    if (fs.abOff) {
+        if (roomDraw)
+            roomCensus.draw(false, false, false);
         return;
+    }
     copy_dlaa_into_outputs(context);  // after ACC's DLSS for the right eye
     ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
     ID3D11DepthStencilView* dsv = nullptr;
-    context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
+    // acc_rt_bound_mirror: the targets as the game bound them (no references taken: none released below)
+    const bool fromMirror = rtBoundMirror && boundMirror.valid && !periphery_dlaa_in_eval();
+    if (fromMirror) {
+        std::memcpy(rtvs, boundMirror.rtv, sizeof(rtvs));
+        dsv = boundMirror.dsv;
+        ++boundMirrorUses;
+        if (rtBoundMirrorCheck) {  // acc_rt_bound_mirror_check: the context's own answer compared
+            ID3D11RenderTargetView* got[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+            ID3D11DepthStencilView* gotDs = nullptr;
+            context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, got, &gotDs);
+            ++boundMirrorChecked;
+            ComPtr<ID3D11Resource> hold;
+            const bool same = std::memcmp(got, rtvs, sizeof(got)) == 0 && gotDs == dsv && texture_of(gotDs, hold) == boundMirror.dsvTex;
+            if (!same && boundMirrorDiffer++ < 8)
+                simqvfr::logf("acc rt bound mirror: DIFFERS at frame %llu: kept rtv0 %p dsv %p, the context's rtv0 %p dsv %p",
+                              static_cast<unsigned long long>(fs.frame), static_cast<void*>(rtvs[0]), static_cast<void*>(dsv),
+                              static_cast<void*>(got[0]), static_cast<void*>(gotDs));
+            release_all(reinterpret_cast<ID3D11View* const*>(got), D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT);
+            if (gotDs)
+                gotDs->Release();
+        }
+    } else {
+        context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
+        ++boundMirrorReads;
+    }
     int rtCount = 0, rtTop = 0;
     for (int i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
         if (rtvs[i]) {
@@ -12289,6 +15821,8 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
             rtTop = i + 1;
         }
     const auto done = [&] {
+        if (fromMirror)
+            return;  // (no references taken)
         release_all(reinterpret_cast<ID3D11View* const*>(rtvs), D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT);
         if (dsv)
             dsv->Release();
@@ -12301,7 +15835,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         census_record(context, kinds[k], call.count, call.instances, call.start, false);
     }
     ComPtr<ID3D11Resource> dsvRes;
-    ID3D11Texture2D* depthTex = texture_of(dsv, dsvRes);
+    ID3D11Texture2D* depthTex = fromMirror ? boundMirror.dsvTex : texture_of(dsv, dsvRes);
     const bool onEyeDepth = depthTex && eyeDepth && depthTex == eyeDepth.Get();
     // Gates. The depth gate at the base pass's first draw (3+ targets on the eye depth) once a real share of the frame's
     // prepass was drawn again (a stray two-eye depth draw before UE's clear made the first build gate too early,
@@ -12433,13 +15967,20 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
         }
     }
     if (!pair && reissue_eye_draw(context, call, rtvs, rtTop, dsv)) {
+        slack_queue(0);
+        if (roomDraw)
+            roomCensus.draw(false, true, false);
         done();
         return;
     }
     if (!prepassDraw && !baseDraw && !velocityDraw && !translucentDraw) {
+        if (roomDraw)
+            roomCensus.draw(false, false, false);
         done();
         return;
     }
+    if (roomDraw)  // (a pair draw of the scene passes: drawn again for the focus views below)
+        roomCensus.draw(false, false, true);
     const double t0 = qpc_ms();
     // The View buffers bound: their twins (any slot: UE's slots move per shader).
     ID3D11Buffer* vs[kSlots] = {};
@@ -12470,7 +16011,7 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
             if (!shadowed_size(buffer_bytes(in[i])))
                 continue;
             const auto s = shadows.find(in[i]);
-            if (s == shadows.end() || !looks_like_view(s->second.floats))
+            if (s == shadows.end() || !shadow_view(s->second))
                 continue;
             const float* bufferSize = vec(s->second.floats, fv::kBufferSizeAndInvSize);
             const float viewWidth = vec(s->second.floats, fv::kViewSizeAndInvSize)[0];
@@ -12557,11 +16098,12 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
                 uavTwins.clear();
                 twinTextures.clear();
                 mipTwinEye.clear();
-                fogVolumes.clear();
+                fog_volumes_clear();
                 eyeDepth.Reset();
                 twinDepth.Reset();
                 simqvfr::logf("acc api focus: the eye pair's targets are %gx%g (each eye %gx%g)", eyeBuffer[0], eyeBuffer[1],
                               viewWidth, vec(s->second.floats, fv::kViewSizeAndInvSize)[1]);
+                vram_estimate_line(eyeBuffer[0], eyeBuffer[1]);
             } else if (viewVerdict.kind == pc::ViewKind::kOtherPairSize) {
                 ++otherViews;  // a pair of another size (the half-size targets)
                 continue;
@@ -12928,6 +16470,8 @@ void on_draw_call(ID3D11DeviceContext* context, const hooks::DrawCall& call) {
     const bool recorded = !glass && config.batch && fs.abSkip == 0 &&  // 9: interleaved
                           record_two_eye(context, call, rtTop, rtvs, dsv, rtvTwin, dsvTwin, vsTwin, vsFirst, vsNum, psTwin,
                                          psFirst, psNum, prepassDraw ? nullptr : srvTwin, vp, sc);
+    if (recorded)
+        slack_queue(1);
     const bool bindTargets = !recorded && !ab_no_targets(), bindRest = !recorded && !ab_no_binds();  // the A/B's levels
     ComPtr<ID3D11DepthStencilState> keptDss;
     ComPtr<ID3D11RasterizerState> keptRs;
@@ -13166,6 +16710,7 @@ void api_focus_set_leaf_edges(int trees, int fences) {
     leafMipPercent[0] = trees;
     leafMipPercent[1] = fences;
     leafCbFrame = ~0ull;
+    mvr_plan_stale();
 }
 
 void api_focus_set_dlss(int focusScalePercent, int preset) {
@@ -13266,6 +16811,458 @@ bool api_focus_test_map_float2(const ApiFocusTestGeometry& g, float x, float y, 
     fogGrid[0] = savedFog[0];
     fogGrid[1] = savedFog[1];
     return mapped;
+}
+
+// The scan with and without the prefilter on random buffers made from this geometry's value map
+// (api_focus_test_scan_check; [experiment] acc_rt_scan_prefilter)
+bool api_focus_test_scan_check(const ApiFocusTestGeometry& g, unsigned seed, int buffers, ApiFocusScanCheck& out,
+                               int layouts) {
+    std::lock_guard guard(mutex);
+    const ValueMap savedMap = valueMap;
+    const EyeGeometry savedGeom[2] = {preGeometry[0], preGeometry[1]};
+    const float savedBuffer[2] = {eyeBuffer[0], eyeBuffer[1]};
+    const int savedW = focusW, savedH = focusH, savedMapEye = mapEye;
+    const bool savedCut = cutPhase, savedRoom = roomPhase, savedReads = cutReadsLastOutput;
+    const double savedScale = roomScale;
+    const UINT savedHzb[2] = {hzbSize[0], hzbSize[1]}, savedFog[2] = {fogGrid[0], fogGrid[1]};
+    const EyeFocus savedEyes[2] = {eyes[0], eyes[1]};
+    const bool savedUv = fixCutUv.load();
+    // The geometry as api_focus_test_map_float2 sets it, with an HZB, a fog grid, the projection's x scale and each
+    // eye's gaze remap (more of the map's values, and the screen rules' remap), so every set of the map is filled
+    preGeometry[0].post = preGeometry[1].post = !g.cut;
+    for (int e = 0; e < 2; ++e) {
+        eyes[e].eyeSize[0] = static_cast<float>(g.eyeW);
+        eyes[e].eyeSize[1] = static_cast<float>(g.eyeH);
+        eyes[e].proj[0] = 0.8371f;
+        eyes[e].now.a = e == 0 ? 2.37 : 2.41;
+        eyes[e].now.b = e == 0 ? 0.113 : -0.087;
+        eyes[e].now.c = e == 0 ? 2.02 : 1.98;
+        eyes[e].now.d = e == 0 ? -0.051 : 0.044;
+    }
+    eyes[1].eyeRectMin[0] = static_cast<float>(g.eyeX1);
+    // acc_cut_uv_rewrite on (its default), the eyes valid at their places: the cut's eye rectangles (cut_edge_rect) are
+    // found in the scan, which tests them outside the prefilter
+    fixCutUv = true;
+    for (int e = 0; e < 2; ++e) {
+        eyes[e].valid = true;
+        eyes[e].eyeRectMin[1] = 0;
+    }
+    eyes[0].eyeRectMin[0] = 0;
+    preGeometry[0].size[0] = preGeometry[1].size[0] = static_cast<float>(g.eyeW);
+    preGeometry[0].size[1] = preGeometry[1].size[1] = static_cast<float>(g.eyeH);
+    preGeometry[1].rectMin[0] = static_cast<float>(g.eyeX1);
+    eyeBuffer[0] = static_cast<float>(g.bufferW);
+    eyeBuffer[1] = static_cast<float>(g.bufferH);
+    focusW = g.focusW;
+    focusH = g.focusH;
+    mapEye = -1;
+    cutPhase = g.cut;
+    roomPhase = false;
+    roomScale = 1;
+    hzbSize[0] = static_cast<UINT>((g.bufferW / 2 + 15) / 16 * 16);
+    hzbSize[1] = static_cast<UINT>((g.bufferH / 2 + 15) / 16 * 16);
+    fogGrid[0] = static_cast<UINT>((g.eyeW + 15) / 16);
+    fogGrid[1] = static_cast<UINT>((g.eyeH + 15) / 16);
+    valueMap = ValueMap{};
+    build_value_map();
+    build_scan_filter(valueMap);  // (outside the timing)
+    const ValueMap& vm = valueMap;
+
+    // A buffer's floats: the map's values exact and at its tolerances' edges, its pairs side by side, screen-to-UV rules,
+    // round values, pixel counts as integers' bits, specials, and ordinary floats over many magnitudes
+    uint64_t rng = 0x9E3779B97F4A7C15ull ^ (static_cast<uint64_t>(seed) * 0xD1B54A32D192ED03ull);
+    const auto next = [&rng]() {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        return rng * 2685821657736338717ull;
+    };
+    const auto uni = [&]() { return static_cast<double>(next() >> 11) * (1.0 / 9007199254740992.0); };
+    const auto pick = [&](size_t n) { return static_cast<size_t>(next() % (n ? n : 1)); };
+    const auto sign = [&](double v) { return (next() & 7) == 0 ? -v : v; };
+    const auto bits_float = [](uint32_t u) {
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+    const double edges[] = {0.5e-6, 1e-6, 1.5e-6, 1.9e-6, 1.99e-6, 2e-6, 2.01e-6, 2.1e-6, 3e-6, 5e-6, 9.9e-6, 1e-5, 2e-5};
+    const auto beside = [&](double v) {
+        const double k = edges[pick(std::size(edges))] * ((next() & 1) ? 1 : -1);
+        float f = static_cast<float>(v * (1 + k));
+        const int steps = static_cast<int>(pick(5)) - 2;  // and a few floats beside
+        for (int s = 0; s < std::abs(steps); ++s)
+            f = std::nextafter(f, steps > 0 ? std::numeric_limits<float>::infinity() : 0.0f);
+        return f;
+    };
+    const auto ordinary = [&](bool plain) {
+        const int kind = static_cast<int>(pick(plain ? 6 : 4));
+        if (kind == 0)  // magnitudes from 1e-6 to 1e6
+            return static_cast<float>(sign(std::pow(10.0, uni() * 12 - 6)));
+        if (kind == 1) {  // round values (weights, flags)
+            const float round[] = {0, 1, 2, 0.5f, 0.25f, 0.125f, 3, 4, 8, 16, -1, 1e-4f, 1000, 0.1f};
+            return round[pick(std::size(round))];
+        }
+        if (kind == 2)  // colours, UVs
+            return static_cast<float>(uni());
+        if (kind == 3) {  // specials
+            const float sp[] = {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+                                -std::numeric_limits<float>::infinity(), -0.0f, std::numeric_limits<float>::denorm_min(),
+                                std::numeric_limits<float>::max(), std::numeric_limits<float>::min(), bits_float(15),
+                                bits_float(16), bits_float(65536), bits_float(65537)};
+            return sp[pick(std::size(sp))];
+        }
+        return static_cast<float>(sign(uni() * 2000 - 1000));  // positions
+    };
+    const auto fill = [&](std::vector<float>& f, bool plain) {
+        for (size_t i = 0; i < f.size(); ++i) {
+            const int r = static_cast<int>(pick(100));
+            const bool two = i + 1 < f.size();
+            if (plain ? r < 97 : r < 25) {
+                f[i] = ordinary(plain);
+            } else if (r < 45 && !vm.entries.empty()) {  // the map's values: exact, or beside
+                const double v = vm.entries[pick(vm.entries.size())].first;
+                f[i] = (next() & 1) ? static_cast<float>(sign(v)) : beside(sign(v));
+            } else if (r < 52 && !vm.pixels.empty()) {  // pixel counts: as floats or as integers' bits
+                const double v = vm.pixels[pick(vm.pixels.size())].first;
+                const uint32_t n = static_cast<uint32_t>(std::lround(v)) + static_cast<uint32_t>(pick(3)) - 1;
+                f[i] = (next() & 1) ? static_cast<float>(v) : bits_float(n);
+            } else if (r < 60 && two && !vm.pairs.empty()) {  // the round pairs (extent / 64)
+                const ValueMap::Pair& p = vm.pairs[pick(vm.pairs.size())];
+                f[i] = (next() & 3) ? static_cast<float>(p.eye[0]) : beside(p.eye[0]);
+                f[i + 1] = (next() & 3) ? static_cast<float>(p.eye[1]) : beside(p.eye[1]);
+                ++i;
+            } else if (r < 70 && two && !vm.eyePairMaps.empty()) {  // the eye's float2s
+                const auto& e = vm.eyePairMaps[pick(vm.eyePairMaps.size())];
+                f[i] = (next() & 3) ? static_cast<float>(e[0]) : beside(e[0]);
+                f[i + 1] = (next() & 3) ? static_cast<float>(e[1]) : beside(e[1]);
+                ++i;
+            } else if (r < 76 && two && (!vm.bufferPairs.empty() || !vm.eyePairs.empty())) {  // the cut's pairs
+                const auto& v = vm.bufferPairs.empty() || (!vm.eyePairs.empty() && (next() & 1)) ? vm.eyePairs : vm.bufferPairs;
+                const auto& e = v[pick(v.size())];
+                f[i] = static_cast<float>(e[0]);
+                f[i + 1] = (next() & 3) ? static_cast<float>(e[1]) : static_cast<float>(uni());
+                ++i;
+            } else if (r < 80 && !vm.buffers.empty()) {  // the targets' own values
+                f[i] = static_cast<float>(vm.buffers[pick(vm.buffers.size())]);
+            } else if (r < 88 && i + 3 < f.size()) {  // screen-to-UV rules: the eye's own (W/2BW, H/2BH) or another
+                const double sx = (next() & 1) ? g.eyeW / (2.0 * g.bufferW) : uni() * 8;
+                const double sy = (next() & 1) ? g.eyeH / (2.0 * g.bufferH) : uni() * 8;
+                f[i] = static_cast<float>(sx);
+                f[i + 1] = static_cast<float>(-sy);
+                f[i + 2] = (next() & 7) ? static_cast<float>(sx) : beside(sx);
+                f[i + 3] = static_cast<float>(sy);
+                i += 3;
+            } else if (r < 92 && i + 1 < f.size() && g.bufferW > 0) {  // the right eye's UV offset (the cut)
+                f[i] = static_cast<float>(static_cast<double>(g.eyeX1) / g.bufferW);
+                f[i + 1] = 0;
+                ++i;
+            } else if (r < 96 && g.cut && (i & 1) == 0 && i + 3 < f.size()) {  // an eye's rectangle (acc_cut_uv_rewrite)
+                const int e = static_cast<int>(pick(2)), k = static_cast<int>(pick(4));
+                const bool norm = (next() & 1) != 0;
+                const double x0 = e ? g.eyeX1 : 0, sx = norm ? g.bufferW / static_cast<double>(1 << k) : 1.0,
+                             sy = norm ? g.bufferH / static_cast<double>(1 << k) : 1.0;
+                const auto d = [&]() { return (next() & 1) ? (uni() * 6 - 3) : 0.5 * static_cast<double>(pick(3)); };
+                f[i] = static_cast<float>((halved(x0, k) + d()) / sx);
+                f[i + 1] = static_cast<float>(d() / sy);
+                f[i + 2] = static_cast<float>((halved(x0, k) + halved(g.eyeW, k) + d()) / sx);
+                f[i + 3] = static_cast<float>((halved(g.eyeH, k) + d()) / sy);
+                i += 3;
+            } else {
+                f[i] = ordinary(false);
+            }
+        }
+    };
+    struct One {
+        std::vector<float> out;
+        std::vector<uint32_t> screens;
+        ScanCounts counts;
+        int changed = 0;
+    };
+    const auto run = [&](const std::vector<float>& src, int eye, int toClipAt, int fromSvAt, int rectAt, bool prefilter,
+                         One& r, double& ms) {
+        r.out = src;
+        r.screens.clear();
+        r.counts = ScanCounts{};
+        const double t0 = qpc_ms();
+        r.changed = scan_floats(src, r.out, eye, toClipAt, fromSvAt, rectAt, r.screens, r.counts, prefilter);
+        ms += qpc_ms() - t0;
+    };
+    const auto same = [](const One& a, const One& b) {
+        return a.changed == b.changed && a.screens == b.screens && a.out.size() == b.out.size() &&
+               std::memcmp(a.out.data(), b.out.data(), a.out.size() * 4) == 0 &&
+               a.counts.screenRules == b.counts.screenRules && a.counts.cutRulesKept == b.counts.cutRulesKept &&
+               a.counts.cutBufferKept == b.counts.cutBufferKept && a.counts.cutPairsMapped == b.counts.cutPairsMapped &&
+               a.counts.roundPairsMapped == b.counts.roundPairsMapped && a.counts.cutUvRects == b.counts.cutUvRects;
+    };
+    out = ApiFocusScanCheck{};
+    std::vector<float> src;
+    One a, b;  // a: the old scan, b: the prefiltered one
+    for (int n = 0; n < buffers; ++n) {
+        src.assign(4 * (1 + pick(128)), 0.0f);
+        fill(src, false);
+        const int at = static_cast<int>(pick(src.size()));
+        const int box = static_cast<int>(pick(8));  // now and then a draw's box matrices in it
+        const int toClipAt = box == 1 && (at & ~3) + 16 <= static_cast<int>(src.size()) ? at & ~3 : -1;
+        const int fromSvAt = box == 2 && (at & ~3) + 16 <= static_cast<int>(src.size()) ? at & ~3 : -1;
+        const int rectAt = box == 3 && at + 6 <= static_cast<int>(src.size()) ? at : -1;
+        for (const int eye : {0, 1, -1})
+            for (const bool reads : {false, true}) {
+                if (reads && !g.cut)
+                    continue;
+                cutReadsLastOutput = reads;
+                double unused = 0;
+                run(src, eye, toClipAt, fromSvAt, rectAt, false, a, unused);
+                run(src, eye, toClipAt, fromSvAt, rectAt, true, b, unused);
+                ++out.buffers;
+                out.floats += src.size();
+                out.changed += static_cast<uint64_t>(a.changed);
+                out.tested += b.counts.tested;
+                out.cutUvRects += a.counts.cutUvRects;
+                if (!same(a, b)) {
+                    ++out.mismatches;
+                    if (out.first.empty()) {
+                        size_t k = 0;
+                        while (k < src.size() && std::memcmp(&a.out[k], &b.out[k], 4) == 0)
+                            ++k;
+                        char line[256];
+                        std::snprintf(line, sizeof(line), "buffer %d eye %d reads %d: %d vs %d changed; first float apart [%zu] "
+                                      "%.9g -> %.9g (old) / %.9g (prefilter)", n, eye, reads ? 1 : 0, a.changed, b.changed, k,
+                                      k < src.size() ? src[k] : 0.0f, k < src.size() ? a.out[k] : 0.0f,
+                                      k < src.size() ? b.out[k] : 0.0f);
+                        out.first = line;
+                    }
+                }
+            }
+    }
+    // Plain buffers (most of a frame's full scans: a car's buffer, ordinary floats with a few of the map's), checked the
+    // same way and timed: each mode first half of the time
+    cutReadsLastOutput = false;
+    for (int n = 0; n < buffers; ++n) {
+        src.assign(4 * (8 + pick(120)), 0.0f);
+        fill(src, true);
+        for (const int eye : {0, 1}) {
+            const bool onFirst = ((n + eye) & 1) != 0;
+            run(src, eye, -1, -1, -1, onFirst, onFirst ? b : a, onFirst ? out.plainMsOn : out.plainMsOff);
+            run(src, eye, -1, -1, -1, !onFirst, onFirst ? a : b, onFirst ? out.plainMsOff : out.plainMsOn);
+            out.plainFloats += src.size();
+            out.plainTested += b.counts.tested;
+            out.plainChanged += static_cast<uint64_t>(a.changed);
+            if (!same(a, b)) {
+                ++out.mismatches;
+                if (out.first.empty())
+                    out.first = "a plain buffer";
+            }
+        }
+    }
+    // [experiment] acc_rt_layout_ops: buffers scanned frame after frame from their layout entry against the full scan.
+    // Each a layout of the map's values at fixed floats (the camera's, the eye's: as fill makes them) and floats that
+    // change every frame (a car's transform: ordinary values, now and then one of the map's, so a step starts or ends
+    // there); the gaze remap moved each frame (the screen rules made again). Now and then the layout itself moves
+    // (its contents shifted by a few floats, or the buffer refilled whole: another layout in the same buffer), which
+    // the entry must give up on (more than a quarter changed) or follow (fewer).
+    for (int n = 0; n < layouts; ++n) {
+        src.assign(4 * (2 + pick(96)), 0.0f);
+        fill(src, false);
+        std::vector<uint8_t> moving(src.size(), 0);
+        const size_t share = 1 + pick(10);  // 1 in 2 to 1 in 11 of the float4s change (a matrix's rows)
+        for (size_t i = 0; i < src.size(); i += 4)
+            if (pick(share + 1) == 0)
+                for (size_t k = i; k < i + 4; ++k)
+                    moving[k] = 1;
+        const int at = static_cast<int>(pick(src.size()));
+        const int box = static_cast<int>(pick(8));
+        const int toClipAt = box == 1 && (at & ~3) + 16 <= static_cast<int>(src.size()) ? at & ~3 : -1;
+        const int rectAt = box == 3 && at + 6 <= static_cast<int>(src.size()) ? at : -1;
+        const int eye = static_cast<int>(pick(3)) - 1;  // -1, 0, 1
+        cutReadsLastOutput = g.cut && (next() & 1) != 0;
+        LayoutScan L, L4, L5;  // (L4, L5: a hit timed round 4's way and round 5's, acc_rt_layout_fast)
+        LayoutScan L6;         // (acccpu3: the live stage, scan_stage, as focus_cb_fast calls it)
+        std::vector<float> o6;
+        bool have = false, have4 = false, have5 = false;
+        for (int fr = 0; fr < 24; ++fr) {
+            if (fr > 0) {
+                // (every 4th layout refilled whole at frame 12: after hits, the entry asked first gives up; the live
+                // code must then scan src, not what its scratch held)
+                const unsigned r = fr == 12 && n % 4 == 0 ? 0u : static_cast<unsigned>(pick(40));
+                if (r == 0) {  // the buffer refilled whole
+                    fill(src, false);
+                } else if (r == 1) {  // its contents shifted by a few floats
+                    const size_t by = 1 + pick(3);
+                    std::vector<float> was = src;
+                    for (size_t i = 0; i < src.size(); ++i)
+                        src[i] = was[(i + by) % src.size()];
+                } else {
+                    for (size_t i = 0; i < src.size(); ++i)
+                        if (moving[i]) {
+                            const unsigned c = static_cast<unsigned>(pick(16));
+                            if (c < 11)
+                                src[i] = ordinary(false);
+                            else if (c < 14 && !vm.entries.empty())
+                                src[i] = static_cast<float>(vm.entries[pick(vm.entries.size())].first);
+                            else if (c == 14 && i + 1 < src.size() && !vm.pairs.empty()) {
+                                const ValueMap::Pair& p = vm.pairs[pick(vm.pairs.size())];
+                                src[i] = static_cast<float>(p.eye[0]);
+                                src[i + 1] = static_cast<float>(p.eye[1]);
+                            }  // (else: unchanged this frame)
+                        }
+                }
+                for (int e = 0; e < 2; ++e) {  // the gaze moves
+                    eyes[e].now.b += (uni() - 0.5) * 0.01;
+                    eyes[e].now.d += (uni() - 0.5) * 0.01;
+                }
+            }
+            // The full scan as the reference
+            run(src, eye, toClipAt, -1, rectAt, true, a, out.layoutMsFull);
+            ++out.layoutFrames;
+            const double l0 = qpc_ms();
+            // As focus_cb: from the entry when it fits, else (or when it gives up) the full scan into it
+            b.out = src;
+            b.screens.clear();
+            b.counts = ScanCounts{};
+            int changed = -1;
+            if (have && layout_fits(L, src.size(), eye, toClipAt, -1, rectAt)) {
+                size_t rerun = 0;
+                changed = scan_layout(L, src, b.out, eye, toClipAt, -1, rectAt, b.screens, b.counts, (fr & 1) != 0, rerun);
+                if (changed >= 0) {
+                    ++out.layoutHits;
+                    out.layoutRerun += rerun;
+                    out.layoutFloats += src.size();
+                } else {
+                    ++out.layoutFails;
+                }
+            }
+            if (changed < 0) {
+                L.steps.resize(src.size());
+                b.out = src;
+                changed = scan_floats(src, b.out, eye, toClipAt, -1, rectAt, b.screens, b.counts, true, L.steps.data());
+                layout_keep(L, src, b.out, b.screens, changed, eye, toClipAt, -1, rectAt);
+                have = true;
+            }
+            out.layoutMsLayout += qpc_ms() - l0;
+            {  // acc_rt_layout_fast: round 4's hit (the key's hash, the scratch copy, the word-by-word compare) and round 5's
+                ScanCounts c4, c5;
+                std::vector<float> o4, o5;
+                std::vector<uint32_t> s4, s5;
+                size_t rr = 0;
+                int ch4 = -1, ch5 = -1;
+                if (have4 && layout_fits(L4, src.size(), eye, toClipAt, -1, rectAt)) {
+                    const double t0 = qpc_ms();
+                    volatile uint64_t key = hash_words(src.data(), src.size() * 4, valueMap.stamp);
+                    (void)key;
+                    o4.assign(src.begin(), src.end());
+                    ch4 = scan_layout(L4, src, o4, eye, toClipAt, -1, rectAt, s4, c4, true, rr, false);
+                    if (ch4 >= 0)
+                        out.layoutHitMsRound4 += qpc_ms() - t0;
+                }
+                if (ch4 < 0) {
+                    L4.steps.resize(src.size());
+                    o4 = src;
+                    ch4 = scan_floats(src, o4, eye, toClipAt, -1, rectAt, s4, c4, true, L4.steps.data());
+                    layout_keep(L4, src, o4, s4, ch4, eye, toClipAt, -1, rectAt);
+                    have4 = true;
+                }
+                if (have5 && layout_fits(L5, src.size(), eye, toClipAt, -1, rectAt)) {
+                    const double t0 = qpc_ms();
+                    ch5 = scan_layout(L5, src, o5, eye, toClipAt, -1, rectAt, s5, c5, true, rr, true);
+                    if (ch5 >= 0) {
+                        out.layoutHitMsRound5 += qpc_ms() - t0;
+                        ++out.layoutFastHits;
+                    }
+                }
+                if (ch5 < 0) {
+                    L5.steps.resize(src.size());
+                    o5 = src;
+                    ch5 = scan_floats(src, o5, eye, toClipAt, -1, rectAt, s5, c5, true, L5.steps.data());
+                    layout_keep(L5, src, o5, s5, ch5, eye, toClipAt, -1, rectAt);
+                    have5 = true;
+                }
+                std::vector<uint32_t> sa5 = a.screens;
+                std::sort(sa5.begin(), sa5.end());
+                std::sort(s5.begin(), s5.end());
+                if (ch5 != a.changed || s5 != sa5 || o5.size() != a.out.size() ||
+                    std::memcmp(o5.data(), a.out.data(), o5.size() * 4) != 0) {
+                    ++out.layoutFastMismatches;
+                    ++out.mismatches;
+                    if (out.first.empty())
+                        out.first = "layout_fast: layout " + std::to_string(n) + " frame " + std::to_string(fr) +
+                                    " differs from the full scan";
+                }
+            }
+            {  // acccpu3: the live scan stage. Asked of the entry first while it answered the last scan, with the scratch
+               // then NOT src's copy (as focus_cb_fast leaves it: the last call's output, another buffer's): a stale
+               // copy of the same size here, every float off; else src's copy first, as the live code makes it
+                const bool first6 = L6.lastHit && layout_fits(L6, src.size(), eye, toClipAt, -1, rectAt);
+                if (first6) {
+                    o6.resize(src.size());
+                    for (size_t i = 0; i < o6.size(); ++i)
+                        o6[i] = src[i] * 1.5f + 7.0f;
+                } else {
+                    o6.assign(src.begin(), src.end());
+                }
+                ScanCounts c6;
+                std::vector<uint32_t> s6;
+                const ScanStage st = scan_stage(L6, true, first6, true, src, o6, eye, toClipAt, -1, rectAt, s6, c6, true);
+                if (first6)
+                    ++(st.fromLayout ? out.stageFirstHits : out.stageFirstFails);
+                std::vector<uint32_t> sa6 = a.screens;
+                std::sort(sa6.begin(), sa6.end());
+                std::sort(s6.begin(), s6.end());
+                if (st.changed != a.changed || s6 != sa6 || o6.size() != a.out.size() ||
+                    std::memcmp(o6.data(), a.out.data(), o6.size() * 4) != 0) {
+                    ++out.stageMismatches;
+                    ++out.mismatches;
+                    if (out.first.empty())
+                        out.first = "scan_stage: layout " + std::to_string(n) + " frame " + std::to_string(fr) +
+                                    (first6 ? (st.fromLayout ? " (asked first, held)" : " (asked first, gave up)") : "") +
+                                    " differs from the full scan";
+                }
+            }
+            b.changed = changed;
+            std::vector<uint32_t> sa = a.screens, sb = b.screens;
+            std::sort(sa.begin(), sa.end());
+            std::sort(sb.begin(), sb.end());
+            if (a.changed != b.changed || sa != sb || a.out.size() != b.out.size() ||
+                std::memcmp(a.out.data(), b.out.data(), a.out.size() * 4) != 0) {
+                ++out.layoutMismatches;
+                ++out.mismatches;
+                if (out.first.empty()) {
+                    size_t k = 0;
+                    while (k < src.size() && std::memcmp(&a.out[k], &b.out[k], 4) == 0)
+                        ++k;
+                    char line[256];
+                    std::snprintf(line, sizeof(line), "layout %d frame %d eye %d: %d vs %d changed, %zu vs %zu screens; "
+                                  "first float apart [%zu] %.9g -> %.9g (full) / %.9g (layout)", n, fr, eye, a.changed,
+                                  b.changed, sa.size(), sb.size(), k, k < src.size() ? src[k] : 0.0f,
+                                  k < src.size() ? a.out[k] : 0.0f, k < src.size() ? b.out[k] : 0.0f);
+                    out.first = line;
+                }
+            }
+        }
+    }
+    out.entries = vm.entries.size();
+    out.pairSets = vm.pairs.size() + vm.eyePairMaps.size() + vm.bufferPairs.size() + vm.eyePairs.size();
+    out.bufferValues = vm.buffers.size();
+
+    valueMap = savedMap;
+    eyes[0] = savedEyes[0];
+    eyes[1] = savedEyes[1];
+    preGeometry[0] = savedGeom[0];
+    preGeometry[1] = savedGeom[1];
+    eyeBuffer[0] = savedBuffer[0];
+    eyeBuffer[1] = savedBuffer[1];
+    focusW = savedW;
+    focusH = savedH;
+    mapEye = savedMapEye;
+    cutPhase = savedCut;
+    roomPhase = savedRoom;
+    roomScale = savedScale;
+    cutReadsLastOutput = savedReads;
+    hzbSize[0] = savedHzb[0];
+    hzbSize[1] = savedHzb[1];
+    fogGrid[0] = savedFog[0];
+    fogGrid[1] = savedFog[1];
+    fixCutUv = savedUv;
+    return out.mismatches == 0;
 }
 
 int api_focus_test_cut_floats(const ApiFocusTestGeometry& g, bool uv, int outW_, int outH_, int eye, const float* in, float* out,
@@ -13550,6 +17547,7 @@ ID3D11Texture2D* refuse_atlas(const char* why) {
     return nullptr;
 }
 }  // namespace
+void log_long(const std::string& s);  // below: a line past the log's 2048 bytes written as several
 
 
 // ---- The atlas ring (development builds): the last 120 frames' atlases (eyes and focus views) at 1/8 size, written
@@ -14041,8 +18039,140 @@ bool cut_now_for_atlas() {
     return config.composed && (cutScale < 0.999 || roomScale > 1.001) && cutW > 16 && cutH > 16 && cut_runs() &&
            !cutSuppressed && !cutHeldOff;
 }
+// [experiment] acc_rt_mark (Ctrl+Alt+K: "acc mark: frame N, phase X" and this atlas's picture) and acc_rt_phase_pictures
+// (one atlas picture halfway through each of the A/B's first nine phases): test packages only, off by default (no
+// capture unless asked). The four views at most 640 wide each, one below the other, as one PNG in logs\captures; the
+// frames they cost are left out of the A/B's counts (rtSkipFrames).
+bool rtMarkOn = false, rtPhasePicturesOn = false;
+std::string rtPictureWanted;  // the next atlas's picture (its file name without .png), empty: none
+unsigned rtPicturesTaken = 0;
+struct RtPicture {
+    ComPtr<ID3D11Texture2D> tex, staging;
+    ComPtr<ID3D11UnorderedAccessView> uav;
+} rtPicture;
+// Eye e's focus box within the eye's image, 0-1 (u0, v0, u1, v1): the gaze remap backwards (eye_texel's)
+void focus_box_in_eye(int e, double (&uv)[4]) {
+    const EyeFocus& ef = eyes[e];
+    const double nx[2] = {(-1 - ef.now.b) / ef.now.a, (1 - ef.now.b) / ef.now.a};
+    const double ny[2] = {(1 - ef.now.d) / ef.now.c, (-1 - ef.now.d) / ef.now.c};
+    uv[0] = std::clamp((nx[0] + 1) / 2, 0.0, 1.0);
+    uv[2] = std::clamp((nx[1] + 1) / 2, 0.0, 1.0);
+    uv[1] = std::clamp((1 - ny[0]) / 2, 0.0, 1.0);
+    uv[3] = std::clamp((1 - ny[1]) / 2, 0.0, 1.0);
+}
+void rt_atlas_picture(ID3D11Texture2D* src, const PictureRect (&rects)[settings_trace::kPictureViews]) {
+    const std::string name = std::move(rtPictureWanted);
+    rtPictureWanted.clear();
+    if (rtPicturesTaken >= static_cast<unsigned>(rtPictureCap)) {
+        simqvfr::logf("acc picture: %s not taken (%d pictures this launch already: acc_rt_picture_cap)", name.c_str(),
+                      rtPictureCap);
+        return;
+    }
+    hooks::Bypass through;
+    rtSkipFrames = 3;
+    // The views: the eyes, the focus views; with acc_rt_picture_full each at its own size (no 640-wide cap), the eyes
+    // side by side, and beside each focus view the eye's pixels over the same box drawn at the focus view's size (the
+    // same region at the same scale: the lighting compared by eye)
+    constexpr int kMax = settings_trace::kPictureViews + 2;
+    PictureRect view[kMax];
+    UINT dx[kMax] = {}, dy[kMax] = {}, dw[kMax] = {}, dh[kMax] = {};
+    int n = settings_trace::kPictureViews;
+    UINT w = settings_trace::kPictureWidth, y = 0;
+    for (int v = 0; v < settings_trace::kPictureViews; ++v)
+        view[v] = rects[v];
+    if (rtPictureFull) {
+        n = kMax;
+        const UINT eyesW = rects[0].w + rects[1].w, eyesH = std::max(rects[0].h, rects[1].h);
+        w = std::max(eyesW, rects[2].w + rects[2].w);
+        for (int e = 0; e < 2; ++e) {
+            dx[e] = e ? rects[0].w : 0;
+            dy[e] = 0;
+            dw[e] = rects[e].w;
+            dh[e] = rects[e].h;
+            dx[2 + e] = 0;
+            dy[2 + e] = eyesH + e * rects[2].h;
+            dw[2 + e] = rects[2 + e].w;
+            dh[2 + e] = rects[2 + e].h;
+            double uv[4];
+            focus_box_in_eye(e, uv);
+            view[4 + e] = {rects[e].x + static_cast<UINT>(uv[0] * rects[e].w), rects[e].y + static_cast<UINT>(uv[1] * rects[e].h),
+                           std::max(1u, static_cast<UINT>((uv[2] - uv[0]) * rects[e].w)),
+                           std::max(1u, static_cast<UINT>((uv[3] - uv[1]) * rects[e].h))};
+            dx[4 + e] = rects[2 + e].w;
+            dy[4 + e] = dy[2 + e];
+            dw[4 + e] = rects[2 + e].w;
+            dh[4 + e] = rects[2 + e].h;
+        }
+        y = eyesH + rects[2].h + rects[3].h;
+    } else {
+        for (int v = 0; v < settings_trace::kPictureViews; ++v) {
+            unsigned pw = 0, ph = 0;
+            if (rects[v].w && rects[v].h)
+                settings_trace::picture_size(rects[v].w, rects[v].h, pw, ph);
+            dx[v] = 0;
+            dy[v] = y;
+            dw[v] = pw;
+            dh[v] = ph;
+            y += ph;
+        }
+    }
+    if (!y || !w || !picture_target(device.Get(), w, y, rtPicture.tex, rtPicture.uav, rtPicture.staging) ||
+        !picture_draw(device.Get(), context1.Get(), src, view, n, rtPicture.uav.Get(), dx, dy, dw, dh)) {
+        simqvfr::logf("acc picture: %s not taken (the picture pass couldn't be made)", name.c_str());
+        return;
+    }
+    context1->CopyResource(rtPicture.staging.Get(), rtPicture.tex.Get());
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (FAILED(context1->Map(rtPicture.staging.Get(), 0, D3D11_MAP_READ, 0, &m)))
+        return;
+    std::vector<uint8_t> bgra(static_cast<size_t>(w) * y * 4);
+    for (UINT yy = 0; yy < y; ++yy) {
+        const uint8_t* row = static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(yy) * m.RowPitch;
+        for (unsigned x = 0; x < w; ++x) {
+            uint8_t* o = &bgra[(static_cast<size_t>(yy) * w + x) * 4];
+            o[0] = row[x * 4 + 2];
+            o[1] = row[x * 4 + 1];
+            o[2] = row[x * 4 + 0];
+            o[3] = 255;
+        }
+    }
+    context1->Unmap(rtPicture.staging.Get(), 0);
+    ++rtPicturesTaken;
+    const std::wstring path = captures_path(std::wstring(name.begin(), name.end()) + L".png");
+    if (rtPictureFull)
+        simqvfr::logf("acc picture: %s.png (%ux%u, full size: the eyes side by side; below, each focus view | the eye over "
+                      "the same box at the focus view's size) going to logs\\captures",
+                      name.c_str(), w, y);
+    else
+        simqvfr::logf("acc picture: %s.png (the eyes, then the focus views, each at most %u wide) going to logs\\captures",
+                      name.c_str(), w);
+    const UINT k = rtPictureScale > 0 && rtPictureScale < 100 ? std::max(1u, static_cast<UINT>(100 / rtPictureScale)) : 1u;
+    std::thread([path, bgra = std::move(bgra), w, y, k]() mutable {
+        if (k > 1) {  // acc_rt_picture_scale: a k x k box average (acccpu3c: 50 = half size)
+            const UINT ow = w / k, oh = y / k;
+            std::vector<uint8_t> o(static_cast<size_t>(ow) * oh * 4);
+            for (UINT yy = 0; yy < oh; ++yy)
+                for (UINT xx = 0; xx < ow; ++xx)
+                    for (int c = 0; c < 4; ++c) {
+                        unsigned sum = 0;
+                        for (UINT j = 0; j < k; ++j)
+                            for (UINT i = 0; i < k; ++i)
+                                sum += bgra[((static_cast<size_t>(yy) * k + j) * w + xx * k + i) * 4 + c];
+                        o[(static_cast<size_t>(yy) * ow + xx) * 4 + c] = static_cast<uint8_t>(sum / (k * k));
+                    }
+            bgra = std::move(o);
+            w = ow;
+            y = oh;
+        }
+        simqvfr::write_png_bgra(path, bgra, w, y);
+    }).detach();
+}
 ID3D11Texture2D* api_focus_atlas(ID3D11Texture2D* const (&eyesIn)[2], const XrRect2Di (&rects)[2], float (&uv)[4][4]) {
     std::lock_guard guard(mutex);
+    if (GetCurrentThreadId() == renderThread)
+        sticky_flush(kStickyFrameEnd);  // (acc_rt_mvr_sticky: the layer's work never under our MVR state)
+    if (GetCurrentThreadId() == renderThread)
+        state_put_back(kSoFrameEnd);
     if (!config.composed || !device || !context1)
         return nullptr;
     if (!haveRecord || recordFrame != fs.frame || atlasTaken == recordFrame)
@@ -14151,6 +18281,11 @@ ID3D11Texture2D* api_focus_atlas(ID3D11Texture2D* const (&eyesIn)[2], const XrRe
         picture_rects(cw, ch, eyeRect, pr);
         picture_probe(atlas.Get(), pr);
         step_pictures(atlas.Get(), pr);
+    }
+    if (!rtPictureWanted.empty() && !fs.gateDue) {  // acc_rt_mark / acc_rt_phase_pictures (acccpu3c: never on a gate frame)
+        PictureRect pr[settings_trace::kPictureViews];
+        picture_rects(cw, ch, eyeRect, pr);
+        rt_atlas_picture(atlas.Get(), pr);
     }
     if constexpr (simqvfr::kDevBuild)
         ring_push(atlas.Get(), ed.Format);
@@ -14269,6 +18404,104 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     c.fixation = GetPrivateProfileIntW(L"experiment", L"acc_fixation", 1, ini) != 0;
     c.gpuGame = GetPrivateProfileIntW(L"experiment", L"acc_api_gpu_game", 0, ini) != 0;
     cutFogOn = GetPrivateProfileIntW(L"experiment", L"acc_cut_fog", 1, ini) != 0;
+    // The render thread's CPU cuts (rt_cpu.h; each draws the same images) and their hands-free A/B
+    rtMemoOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_cb_memo", 1, ini) != 0;
+    rtAgeOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_cache_age", 1, ini) != 0;
+    rtStateOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_cached_state", 1, ini) != 0;
+    rtBigOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_cache_size", 1, ini) != 0;
+    rtPrefilterOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_scan_prefilter", 1, ini) != 0;
+    rtSlotKeepOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_slot_keep", 1, ini) != 0;
+    rtSlotCheck = GetPrivateProfileIntW(L"experiment", L"acc_rt_slot_check", 0, ini) != 0;
+    rtLayoutOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_layout_ops", 1, ini) != 0;
+    rtBufInfoOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_buffer_info", 1, ini) != 0;
+    rtMvrPlanOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_mvr_plan", 1, ini) != 0;
+    rtMvrStickyOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_mvr_sticky", 1, ini) != 0;
+    rtUploadReuseOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_upload_reuse", 1, ini) != 0;
+    rtRecordLeanOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_record_lean", 1, ini) != 0;
+    rtCheck = GetPrivateProfileIntW(L"experiment", L"acc_rt_check", 0, ini) != 0;
+    rtSrvExactOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_srv_exact", 1, ini) != 0;
+    // (default 0: the 2026-11-15 probe runs found UE makes its device before xrCreateInstance, so the hook can't catch
+    // it, and a device-creation hook then caught the runtime's own device and Pimax's runtime crashed; kept for a
+    // run on another runtime only)
+    lateTwinsOn = GetPrivateProfileIntW(L"experiment", L"acc_mvr_late_twins", 0, ini) != 0 &&
+                  GetPrivateProfileIntW(L"experiment", L"acc_d3d11_debug", 0, ini) == 0;  // (that one hooks it itself)
+    rtAbMode = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_ab", 0, ini)), 0, 4);
+    // acc_rt_ab=4 (acccpu3b): round 5's machinery with one steady phase, every fix on ("plus state once"), so the gates,
+    // census and pictures cover the whole session; its 10 s "phases" only pace the pictures
+    rtSteady = rtAbMode == 4;
+    if (rtSteady)
+        rtAbMode = 3;
+    rtAb = rtAbMode != 0;
+    rtAbClock.phases = rtSteady ? 1 : rtAbMode == 1 || rtAbMode == 3 ? 3 : 2;
+    rtAbClock.phaseMs = rtAbMode == 3 ? rt::kRound5PhaseMs : rt::AbClock::kPhaseMs;
+    // Round 5 (each default on but upload_ring, left out of this build; the A/B acc_rt_ab=3 switches them by phase)
+    rtClockLeanOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_clock_lean", 1, ini) != 0;
+    rtDispatchCutOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_dispatch_cut", 1, ini) != 0;
+    rtUploadRingOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_upload_ring", 0, ini) != 0;
+    rtUploadTopupOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_upload_topup", 1, ini) != 0;
+    rtLayoutFastOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_layout_fast", 1, ini) != 0;
+    // accprof2's keys (each default 1; 0 the old way); the flat hash read once a process (its maps keep their entries)
+    rtRoomInputsOnce = GetPrivateProfileIntW(L"experiment", L"acc_rt_room_inputs_once", 1, ini) != 0;
+    rtBoundMirror = GetPrivateProfileIntW(L"experiment", L"acc_rt_bound_mirror", 1, ini) != 0;
+    rtTrimsOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_trims", 1, ini) != 0;
+    rtSlackOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_slack", 0, ini) != 0;
+    slack = SlackCount{};
+    rtBoundMirrorCheck = GetPrivateProfileIntW(L"experiment", L"acc_rt_bound_mirror_check", 0, ini) != 0;
+    boundMirror = BoundTargets{};
+    if (!rtFlatHashSet) {
+        rtFlatHashSet = true;
+        rtFlatHash = GetPrivateProfileIntW(L"experiment", L"acc_rt_flat_caches", 1, ini) != 0;
+    }
+    simqvfr::logf("experiment: acc render-thread accprof2: acc_rt_room_inputs_once=%d acc_rt_bound_mirror=%d "
+                  "acc_rt_bound_mirror_check=%d acc_rt_flat_caches=%d (the last read once a process); accprof3: acc_rt_trims=%d acc_rt_slack=%d",
+                  rtRoomInputsOnce ? 1 : 0, rtBoundMirror ? 1 : 0, rtBoundMirrorCheck ? 1 : 0, rtFlatHash.load() ? 1 : 0,
+                  rtTrimsOn ? 1 : 0, rtSlackOn ? 1 : 0);
+    rtSameFrameExactOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_same_frame_exact", 1, ini) != 0;
+    rtExactOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_exact", 0, ini) != 0;
+    rtMarkOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_mark", 0, ini) != 0;
+    rtPhasePicturesOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_phase_pictures", 0, ini) != 0;
+    rtFogKeepOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_fog_twin_keep", 1, ini) != 0;
+    rtStateOnceOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_state_once", 1, ini) != 0;
+    rtPictureFull = GetPrivateProfileIntW(L"experiment", L"acc_rt_picture_full", 0, ini) != 0;
+    rtPhasePictureEvery = std::max(0, static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_phase_picture_every", 0, ini)));
+    rtPictureCap = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_picture_cap", 40, ini)), 0, 400);
+    rtLightCrops = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_light_crops", 0, ini)), 0, 100);
+    // acc_rt_light_crop_every N (acccpu3b, default 1): a crop at every Nth light gate, so they spread over the session
+    rtLightCropEvery = std::max(1, static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_light_crop_every", 1, ini)));
+    rtLightTrail = GetPrivateProfileIntW(L"experiment", L"acc_rt_light_trail", 0, ini) != 0;
+    rtLightTrailEvery = std::max(1, static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_light_trail_every", 1, ini)));
+    rtPictureScale = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_picture_scale", 100, ini)), 10, 100);
+    rtGateVramCap = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_gate_vram_cap", 88, ini)), 0, 100);
+    rtGateMaxMs = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experiment", L"acc_rt_gate_max_ms", 1000, ini)), 0, 60000);
+    simqvfr::logf("experiment: acc gate load (acccpu3c): acc_rt_light_trail_every=%d acc_rt_picture_scale=%d "
+                  "acc_rt_gate_vram_cap=%d acc_rt_gate_max_ms=%d (pictures never on a gate frame; crops numbered)",
+                  rtLightTrailEvery, rtPictureScale, rtGateVramCap, rtGateMaxMs);
+    rtCensusOn = GetPrivateProfileIntW(L"experiment", L"acc_rt_census", 0, ini) != 0;
+    simqvfr::logf("experiment: acc render-thread diagnostics (acccpu3): acc_rt_fog_twin_keep=%d (A/B: from \"plus fog "
+                  "keep\") acc_rt_state_once=%d (A/B: in \"plus state once\") acc_rt_picture_full=%d acc_rt_phase_picture_every=%d acc_rt_picture_cap=%d acc_rt_light_crops=%d "
+                  "acc_rt_light_trail=%d acc_rt_census=%d (the trail, the crops and the census on gate frames only)",
+                  rtFogKeepOn ? 1 : 0, rtStateOnceOn ? 1 : 0, rtPictureFull ? 1 : 0, rtPhasePictureEvery, rtPictureCap, rtLightCrops,
+                  rtLightTrail ? 1 : 0, rtCensusOn ? 1 : 0);
+    simqvfr::logf("experiment: acc render-thread round 5: acc_rt_srv_exact=%d acc_rt_same_frame_exact=%d acc_rt_clock_lean=%d "
+                  "acc_rt_dispatch_cut=%d acc_rt_upload_ring=%d (left out of this build: not used) acc_rt_upload_topup=%d "
+                  "acc_rt_layout_fast=%d; acc_rt_exact=%d acc_rt_mark=%d acc_rt_phase_pictures=%d%s",
+                  rtSrvExactOn ? 1 : 0, rtSameFrameExactOn ? 1 : 0, rtClockLeanOn ? 1 : 0, rtDispatchCutOn ? 1 : 0,
+                  rtUploadRingOn ? 1 : 0, rtUploadTopupOn ? 1 : 0, rtLayoutFastOn ? 1 : 0, rtExactOn ? 1 : 0,
+                  rtMarkOn ? 1 : 0, rtPhasePicturesOn ? 1 : 0,
+                  rtAbMode == 3 ? "; acc_rt_ab=3: \"Round 5 (cut)\", \"plus fog keep\", \"plus state once\", 10 s each from the first "
+                                  "frame with the scene, the first 10 frames after each switch left out" : "");
+    simqvfr::logf("experiment: acc render-thread cuts: acc_rt_cb_memo=%d acc_rt_cache_age=%d acc_rt_cached_state=%d "
+                  "acc_rt_cache_size=%d acc_rt_scan_prefilter=%d acc_rt_slot_keep=%d (acc_rt_slot_check=%d) "
+                  "acc_rt_layout_ops=%d; round 4: acc_rt_buffer_info=%d acc_rt_mvr_plan=%d acc_rt_mvr_sticky=%d "
+                  "acc_rt_upload_reuse=%d acc_rt_record_lean=%d (acc_rt_check=%d); acc_rt_ab=%d%s",
+                  rtMemoOn ? 1 : 0, rtAgeOn ? 1 : 0, rtStateOn ? 1 : 0, rtBigOn ? 1 : 0, rtPrefilterOn ? 1 : 0,
+                  rtSlotKeepOn ? 1 : 0, rtSlotCheck ? 1 : 0, rtLayoutOn ? 1 : 0, rtBufInfoOn ? 1 : 0,
+                  rtMvrPlanOn ? 1 : 0, rtMvrStickyOn ? 1 : 0, rtUploadReuseOn ? 1 : 0, rtRecordLeanOn ? 1 : 0,
+                  rtCheck ? 1 : 0, rtAbMode,
+                  rtAbMode == 1   ? " (round 4's three phases, 30 s each from the first frame with the scene: \"Round 4 OFF\", "
+                                    "\"Round 4 ON, MVR per draw\", \"Round 4 ON\"; rounds 1-3 on throughout; logged as \"acc rt ab\")"
+                  : rtAbMode == 2 ? " (every cut on, then off, 30 s each from the first frame with the scene, logged as \"acc rt ab\")"
+                                  : "");
     // Always on (MVR on an RTX 20 series or newer, SMVR elsewhere); [experiment] acc_mvr=0 turns it off (development)
     mvrOn = GetPrivateProfileIntW(L"experiment", L"acc_mvr", 1, ini) != 0;
     mvrForceSoftware = GetPrivateProfileIntW(L"experiment", L"acc_mvr_software", 0, ini) != 0;
@@ -14322,6 +18555,202 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
         std::min(3600u, static_cast<unsigned>(GetPrivateProfileIntW(L"experiment", L"acc_settings_ab_seconds", 0, ini)));
     focus_trace::configure(ini);  // [experiment] acc_settings_trace (default 0): the settings resilience trace
     return c;
+}
+
+// ---- [experiment] baseline=1 with acc_baseline_draws (acccpu3): ACC as it is, its draws counted -----------------------
+// The QVFR-on run's "acc rt per 1000 draws:" divides the hooks' time by the game's draws; the baseline counts the same
+// draws (every direct draw the API path's draw hook sees: DrawIndexed, Draw, DrawIndexedInstanced, DrawInstanced) so the
+// two runs' traffic can be matched (the same track, grid and moment). Only the draw entries are hooked; the observer
+// counts and returns (no lock, no state read).
+std::atomic<uint64_t> baseDraws{0}, basePairs{0}, baseOneEye{0};
+uint64_t baseFrames = 0, baseDrawsSeen = 0, basePairsSeen = 0, baseOneSeen = 0, baseWindowFrames = 0;
+uint64_t baseMin = ~0ull, baseMax = 0, baseFrameStart = 0;
+bool baselineOn = false;
+// [experiment] acc_native_probe (baseline=1 only, acccpu3): ACC's own scene targets against its eyes' viewports, one frame
+// every 300 ("acc native room probe:" every 900 frames; room_census.h). The draw hook reads the bound targets and
+// viewports only in a sampled frame (probeNow, set and cleared at the frames' ends); otherwise it counts as before.
+bool probeOn = false;
+std::atomic<bool> probeNow{false};
+std::mutex probeMutex;
+acc::room::NativeProbe nativeProbe;
+void probe_draw(ID3D11DeviceContext* c, UINT instances) {
+    ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+    ID3D11DepthStencilView* dsv = nullptr;
+    c->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
+    acc::room::ProbeTargetRef refs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT + 1];
+    ComPtr<ID3D11Resource> holds[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT + 1];
+    unsigned n = 0;
+    const auto add = [&](ID3D11View* v, bool depth) {
+        if (ID3D11Texture2D* t = texture_of(v, holds[n])) {
+            D3D11_TEXTURE2D_DESC d{};
+            t->GetDesc(&d);
+            refs[n++] = {t, {d.Width, d.Height, static_cast<int>(d.Format), d.SampleDesc.Count}, depth};
+        }
+    };
+    for (ID3D11RenderTargetView* v : rtvs)
+        add(v, false);
+    add(dsv, true);
+    D3D11_VIEWPORT vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+    UINT nvp = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    c->RSGetViewports(&nvp, vps);
+    acc::room::Viewport v[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+    for (UINT i = 0; i < nvp; ++i)
+        v[i] = {vps[i].TopLeftX, vps[i].TopLeftY, vps[i].Width, vps[i].Height};
+    {
+        std::lock_guard guard(probeMutex);
+        nativeProbe.draw(refs, n, v, nvp, instances);
+    }
+    release_all(reinterpret_cast<ID3D11View* const*>(rtvs), D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT);
+    if (dsv)
+        dsv->Release();
+}
+// acccpu3c: the eyes as ACC draws them (its own DLSS draws them smaller than offered): one frame in 900 (frame 450 of
+// each window) the two-eye draws' viewports are counted, the most common logged with the QVFR run's cut eyes
+// ([experiment] baseline_match=WxH, the launch file's) as MATCH or DIFFER: "acc baseline drawn eyes:"
+std::atomic<bool> baseSizeNow{false};
+std::mutex baseSizeMutex;
+std::map<std::pair<int, int>, unsigned> baseSizes;
+int baseMatchW = 0, baseMatchH = 0;
+void baseline_size_draw(ID3D11DeviceContext* c) {
+    D3D11_VIEWPORT vp{};
+    UINT nvp = 1;
+    c->RSGetViewports(&nvp, &vp);
+    if (!nvp || vp.Width < 64 || vp.Height < 64)
+        return;
+    std::lock_guard guard(baseSizeMutex);
+    ++baseSizes[{static_cast<int>(vp.Width + 0.5f), static_cast<int>(vp.Height + 0.5f)}];
+}
+void baseline_draw(ID3D11DeviceContext* c, hooks::Entry, UINT, UINT instances) {
+    baseDraws.fetch_add(1, std::memory_order_relaxed);
+    (instances >= 2 ? basePairs : baseOneEye).fetch_add(1, std::memory_order_relaxed);
+    if (probeNow.load(std::memory_order_relaxed) && c)
+        probe_draw(c, instances);
+    if (instances >= 2 && c && baseSizeNow.load(std::memory_order_relaxed))
+        baseline_size_draw(c);
+}
+void baseline_size_line() {
+    std::lock_guard guard(baseSizeMutex);
+    if (baseSizes.empty())
+        return;
+    auto best = baseSizes.begin();
+    unsigned all = 0;
+    for (auto it = baseSizes.begin(); it != baseSizes.end(); ++it) {
+        all += it->second;
+        if (it->second > best->second)
+            best = it;
+    }
+    const int pw = best->first.first, ph = best->first.second, ew = pw / 2;  // (two-eye draws: both eyes side by side)
+    const bool known = baseMatchW > 0 && baseMatchH > 0;
+    const bool same = known && std::abs(ew - baseMatchW) <= std::max(2, baseMatchW / 100) &&
+                      std::abs(ph - baseMatchH) <= std::max(2, baseMatchH / 100);  // (within 1%: UE rounds its render size)
+    simqvfr::logf("acc baseline drawn eyes: the two-eye draws' most common viewport %dx%d (%u of %u), each eye %dx%d drawn; "
+                  "the QVFR run's cut eyes %dx%d: %s",
+                  pw, ph, best->second, all, ew, ph, baseMatchW, baseMatchH,
+                  !known ? "no QVFR size given (baseline_match)" : same ? "MATCH" : "DIFFER (not the same pixels drawn)");
+    baseSizes.clear();
+}
+void api_focus_baseline_config(const wchar_t* ini) {
+    wchar_t m[32] = {};
+    GetPrivateProfileStringW(L"experiment", L"baseline_match", L"", m, 32, ini);
+    if (swscanf_s(m, L"%dx%d", &baseMatchW, &baseMatchH) != 2)
+        baseMatchW = baseMatchH = 0;
+}
+// The probe's start line: the eye size asked and UE's scene target cvars in ACC's Engine.ini ([SystemSettings], written
+// by "ACC native room probe (QVFR off).cmd": the targets kept at their largest size, the eyes drawn in their corner)
+void native_probe_start_line(const wchar_t* ini) {
+    const UINT scale = GetPrivateProfileIntW(L"experiment", L"baseline_eye_scale", 0, ini);
+    wchar_t local[MAX_PATH] = {};
+    std::wstring engine;
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH))
+        engine = std::wstring(local) + L"\\AC2\\Saved\\Config\\WindowsNoEditor\\Engine.ini";
+    const auto cvar = [&](const wchar_t* name) {
+        wchar_t v[32] = {};
+        if (!engine.empty())
+            GetPrivateProfileStringW(L"SystemSettings", name, L"(not set)", v, 32, engine.c_str());
+        std::string s;
+        for (const wchar_t* q = v; *q; ++q)
+            s += static_cast<char>(*q < 128 ? *q : L'?');
+        return s;
+    };
+    simqvfr::logf("acc native room probe: on (baseline=1, acc_native_probe=1): one frame in 300 sampled, every draw's targets "
+                  "and viewports; baseline_eye_scale=%u; ACC's Engine.ini [SystemSettings] r.SceneRenderTargetResizeMethod=%s, "
+                  "r.SceneRenderTargetResizeMethodForceOverride=%s",
+                  scale, cvar(L"r.SceneRenderTargetResizeMethod").c_str(),
+                  cvar(L"r.SceneRenderTargetResizeMethodForceOverride").c_str());
+}
+void api_focus_baseline_probe(const wchar_t* ini) {
+    probeOn = true;
+    native_probe_start_line(ini);
+}
+bool api_focus_baseline_start(ID3D11Device* d) {
+    ComPtr<ID3D11DeviceContext> ctx;
+    d->GetImmediateContext(&ctx);
+    hooks::Observers o;
+    o.draw = &baseline_draw;
+    using E = hooks::Entry;
+    uint32_t wanted = 0;
+    for (const E e : {E::kDrawIndexed, E::kDraw, E::kDrawIndexedInstanced, E::kDrawInstanced})
+        wanted |= 1u << e;
+    baselineOn = ctx && hooks::install(ctx.Get(), wanted, o);
+    simqvfr::logf("acc baseline draws: %s (baseline=1, acc_baseline_draws=1: the game's direct draws counted, nothing else; "
+                  "\"acc baseline draws:\" every 900 frames)",
+                  baselineOn ? "on" : "the draw hooks couldn't be installed: off");
+    return baselineOn;
+}
+void api_focus_baseline_frame_end() {
+    if (!baselineOn)
+        return;
+    hooks::rescan();
+    const uint64_t now = baseDraws.load(std::memory_order_relaxed);
+    const uint64_t frameDraws = now - baseFrameStart;
+    baseFrameStart = now;
+    ++baseFrames;
+    if (baseFrames > 1) {  // (the first frame end: draws since the hooks went on, not a frame)
+        ++baseWindowFrames;
+        baseMin = std::min(baseMin, frameDraws);
+        baseMax = std::max(baseMax, frameDraws);
+    }
+    baseSizeNow.store(baseWindowFrames == 450, std::memory_order_relaxed);  // (the next frame: one in 900 counted)
+    if (probeOn) {  // acc_native_probe: the frame from this end to the next sampled (frames 150, 450, 750, ...)
+        if (probeNow.load(std::memory_order_relaxed)) {
+            probeNow.store(false, std::memory_order_relaxed);
+            std::lock_guard guard(probeMutex);
+            nativeProbe.frame_end();
+        } else if (baseFrames % 300 == 150) {
+            std::lock_guard guard(probeMutex);
+            nativeProbe.frame_begin();
+            probeNow.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (baseWindowFrames < 900)
+        return;
+    if (probeOn) {
+        std::lock_guard guard(probeMutex);
+        log_long(nativeProbe.line(static_cast<unsigned long long>(baseFrames)));
+        nativeProbe.window_reset();
+    }
+    const uint64_t pairs = basePairs.load(std::memory_order_relaxed), one = baseOneEye.load(std::memory_order_relaxed);
+    const double n = static_cast<double>(baseWindowFrames);
+    simqvfr::logf("acc baseline draws: %.1f draws a frame (%.1f two-eye: 2+ instances, %.1f one-eye; least %llu, most %llu) "
+                  "over %llu frames (frame %llu); QVFR off: match with the QVFR run's \"acc rt per 1000 draws:\" game draws a "
+                  "frame",
+                  static_cast<double>(now - baseDrawsSeen) / n, static_cast<double>(pairs - basePairsSeen) / n,
+                  static_cast<double>(one - baseOneSeen) / n, static_cast<unsigned long long>(baseMin),
+                  static_cast<unsigned long long>(baseMax), static_cast<unsigned long long>(baseWindowFrames),
+                  static_cast<unsigned long long>(baseFrames));
+    baseline_size_line();
+    baseDrawsSeen = now;
+    basePairsSeen = pairs;
+    baseOneSeen = one;
+    baseWindowFrames = 0;
+    baseMin = ~0ull;
+    baseMax = 0;
+}
+void api_focus_baseline_stop() {
+    probeNow.store(false, std::memory_order_relaxed);
+    if (baselineOn)
+        hooks::uninstall();
+    baselineOn = false;
 }
 
 bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
@@ -14381,6 +18810,8 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
     o.bind = &on_bind;
     o.viewports = &on_viewports_seen;
     o.scissors = &on_scissors_seen;
+    if (rtMvrStickyOn || rtStateOnceOn)  // (a game's command list never runs under our MVR state or the cut's left)
+        o.execute = &on_execute;
     using E = hooks::Entry;
     uint32_t wanted = 0;
     for (const E e : {E::kOMSetRenderTargets, E::kOMSetRenderTargetsAndUavs, E::kDrawIndexed, E::kDraw,
@@ -14390,9 +18821,22 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
                       E::kVSSetConstantBuffers1, E::kPSSetConstantBuffers, E::kPSSetConstantBuffers1,
                       E::kCSSetConstantBuffers, E::kCSSetConstantBuffers1, E::kPSSetShaderResources, E::kClearState})
         wanted |= 1u << e;
+    // acc_rt_mvr_sticky: the draws round 3 never observed (indirect, DrawAuto) and command lists, observed only to put
+    // the MVR state back before them (unobserved_draw: nothing else of ours runs for them)
+    if (rtMvrStickyOn || rtStateOnceOn)  // (acc_rt_state_once: the same, for the cut's state left)
+        for (const E e : {E::kDrawIndexedInstancedIndirect, E::kDrawInstancedIndirect, E::kDrawAuto, E::kExecuteCommandList})
+            wanted |= 1u << e;
     if (!hooks::install(ctx.Get(), wanted, o)) {
         simqvfr::log_line("acc api focus: the immediate context's hooks NOT installed: off");
         return false;
+    }
+    {  // accprof3: whether the driver records command lists itself and creates in parallel (the off-thread recorder's
+       // question: a deferred context's recording is real work on its own thread only with DriverCommandLists)
+        D3D11_FEATURE_DATA_THREADING th{};
+        const HRESULT hr = device ? device->CheckFeatureSupport(D3D11_FEATURE_THREADING, &th, sizeof(th)) : E_POINTER;
+        simqvfr::logf("acc api focus: D3D11 threading: DriverConcurrentCreates %d, DriverCommandLists %d%s",
+                      SUCCEEDED(hr) && th.DriverConcurrentCreates ? 1 : 0, SUCCEEDED(hr) && th.DriverCommandLists ? 1 : 0,
+                      SUCCEEDED(hr) ? "" : " (not answered)");
     }
     // (dump_acc_eval read ACC's DLSS images back inside its evaluation and hung ACC, 2026-11-24 17:48: replaced by
     // periphery_dlaa_capture_arm, which copies there and reads them evaluations later)
@@ -14409,16 +18853,954 @@ bool api_focus_start(ID3D11Device* d, const ApiFocusConfig& c) {
     return true;
 }
 
+// [experiment] acc_rt_ab: the ended frame into its phase's totals (frames without a gate or a census, the first 30 after
+// a switch left out), then the next frame's phase: at a switch the phase just ended logged and the headset told.
+struct RtAbTotals {
+    uint64_t frames = 0;
+    double wallMs = 0, cpuMs = 0;
+};
+RtAbTotals rtAbTotals[3];  // the session's, by phase (acc_rt_ab=2: [0] cuts ON, [1] OFF; =1: round 4's three)
+int rtSettle = 0;
+
+// Round 5's per-phase totals (acc_rt_ab=3): counted frames, the game's draws and MVR draws, hooks CPU, frame time and
+// the load buckets; the window's load buckets (every frame without a gate, a census, an exact compare or a picture)
+struct Rt5Totals {
+    uint64_t frames = 0, draws = 0, mvrDraws = 0;
+    double hooksMs = 0, wallMs = 0;
+    rt::LoadBuckets buckets;
+};
+Rt5Totals rt5Totals[3];
+rt::LoadBuckets rtWindowBuckets;
+int64_t rtPhasePictured = -1;  // acc_rt_phase_pictures: the last phase (counted from the A/B's start) pictured
+std::string picture_slug(const char* s) {
+    std::string out;
+    for (; *s; ++s)
+        out += *s == ' ' ? '-' : (*s >= 'A' && *s <= 'Z') ? static_cast<char>(*s - 'A' + 'a') : *s;
+    return out;
+}
+const char* rt_ab_phase_name(int phase) {
+    if (rtAbMode == 3)
+        return rt::round5_phase_name(phase);
+    if (rtAbMode == 1)
+        return rt::round4_phase_name(phase);
+    return phase == 0 ? "cuts ON" : "cuts OFF";
+}
+static void rt_ab_switch(int phase) {
+    const uint64_t f = frame.load(std::memory_order_relaxed);
+    const RtPhase& p = rtPhase;
+    const int phases = rtAbClock.phases;
+    if (p.frames && rtAbClock.phase >= 0) {
+        const int ended = (phase + phases - 1) % phases;
+        if (rtAbMode == 1 && ended >= 0 && ended < 3)
+            rtPhasesDone |= 1u << ended;
+        if (rtAbMode == 3 && ended >= 0 && ended < 3)
+            rt5PhasesDone |= 1u << ended;
+        const double n = static_cast<double>(p.frames);
+        simqvfr::logf("acc rt ab: %s from frame %llu; the %s phase before it: %llu frames (the first frames after "
+                      "its switch, gates and censuses left out): frame time %.2f ms, render-thread CPU in our hooks %.3f ms "
+                      "a frame (observers %.3f, the cut's hooks %.3f), of it parameter buffers %.3f ms and the cut's "
+                      "bound-state draws %.3f ms",
+                      rt_ab_phase_name(phase), static_cast<unsigned long long>(f), rt_ab_phase_name(ended),
+                      static_cast<unsigned long long>(p.frames), p.wallMs / n, (p.observerMs + p.cutMs) / n,
+                      p.observerMs / n, p.cutMs / n, rtScale.ms(p.cbTicks) / n, rtScale.ms(p.cutTicks) / n);
+        RtAbTotals& t = rtAbTotals[ended];
+        t.frames += p.frames;
+        t.wallMs += p.wallMs;
+        t.cpuMs += p.observerMs + p.cutMs;
+        bool all = true;
+        for (int k = 0; k < phases; ++k)
+            all = all && rtAbTotals[k].frames > 0;
+        if (all) {
+            std::string line;
+            for (int k = 0; k < phases; ++k) {
+                const RtAbTotals& x = rtAbTotals[k];
+                char part[160];
+                std::snprintf(part, sizeof(part), "%s%s %llu frames, frame time %.2f ms, render-thread CPU %.3f ms",
+                              k ? "; " : "", rt_ab_phase_name(k), static_cast<unsigned long long>(x.frames),
+                              x.wallMs / static_cast<double>(x.frames), x.cpuMs / static_cast<double>(x.frames));
+                line += part;
+            }
+            const auto cpu = [](const RtAbTotals& x) { return x.cpuMs / static_cast<double>(x.frames); };
+            if (rtAbMode == 3) {
+                const double c0 = cpu(rtAbTotals[0]), c1 = cpu(rtAbTotals[1]), c2 = cpu(rtAbTotals[2]);
+                simqvfr::logf("acc rt ab: so far: %s; fog keep saves %.3f ms a frame (%.1f%%), state once %.3f ms more "
+                              "(%.1f%% of the fog keep phase's)", line.c_str(), c0 - c1, c0 > 0 ? 100.0 * (c0 - c1) / c0 : 0.0,
+                              c1 - c2, c1 > 0 ? 100.0 * (c1 - c2) / c1 : 0.0);
+            } else if (phases == 2) {
+                const double cOn = cpu(rtAbTotals[0]), cOff = cpu(rtAbTotals[1]);
+                simqvfr::logf("acc rt ab: so far: %s; the cuts save %.3f ms a frame (%.1f%%)", line.c_str(), cOff - cOn,
+                              cOff > 0 ? 100.0 * (cOff - cOn) / cOff : 0.0);
+            } else {
+                const double c0 = cpu(rtAbTotals[0]), c1 = cpu(rtAbTotals[1]), c2 = cpu(rtAbTotals[2]);
+                simqvfr::logf("acc rt ab: so far: %s; round 4 saves %.3f ms a frame (%.1f%%), of it MVR per draw to sticky "
+                              "%.3f ms", line.c_str(), c0 - c2, c0 > 0 ? 100.0 * (c0 - c2) / c0 : 0.0, c1 - c2);
+            }
+        }
+    } else {
+        simqvfr::logf("acc rt ab: %s from frame %llu (the A/B's start: %.0f s each, %d phases, the first %d frames after "
+                      "each switch left out)", rt_ab_phase_name(phase), static_cast<unsigned long long>(f),
+                      rtAbClock.phaseMs / 1000, phases, rtAbMode == 3 ? rt::kRound5Settle : 30);
+    }
+    rtPhase = RtPhase{};
+    rtSettle = rtAbMode == 3 ? rt::kRound5Settle : 30;
+    char title[64];
+    std::snprintf(title, sizeof(title), "CPU test: %s", rt_ab_phase_name(phase));
+    simqvfr::games::test_label_set(title, rtAbMode == 3   ? "Round 5 render-thread cuts, 10 s each (acc_rt_ab=3)"
+                                          : rtAbMode == 1 ? "Round 4 render-thread cuts, 30 s each (acc_rt_ab)"
+                                                          : "Render-thread cuts, 30 s each (acc_rt_ab)");
+}
+
+static void rt_frame_end() {
+    const double nowMs = qpc_ms();
+    if (rtSrvExactOn)
+        srv_exact_trim(frame.load(std::memory_order_relaxed));
+    if (rtScale.t0 == 0)
+        rtScale.start(rt::ticks(), nowMs);
+    const double cpu = windowObserverMs + windowMapMs, cut = cutHookMs;
+    const uint64_t cbT = rtw.cbTicks;
+    const uint64_t cutT = rtw.cutSlots + rtw.cutCbSet + rtw.cutFog + rtw.cutRs + rtw.cutMvrGets + rtw.cutMvrLookups +
+                          rtw.cutMvrSets + rtw.cutNvOn + rtw.cutRestore + rtw.cutNvOff;
+    // (round 5: the exact compare's frames and the pictures' left out too)
+    const bool clean = rtLastFrameEnd > 0 && fs.frame == frame.load() && !fs.gateDue && !censusNow && !exactFrameNow &&
+                       rtSkipFrames == 0;
+    const double frameMs = nowMs - rtLastFrameEnd, hooksMs = (cpu - rtLastCpu) + (cut - rtLastCut);
+    if (clean)
+        rtWindowBuckets.add(rtDrawsFrame, frameMs, hooksMs);
+    if (fs.frame == frame.load() && fs.gateDue)
+        ++rtGates[rt5_slot()].gateFrames;
+    if (exactFrameNow)
+        ++rtExact[rt5_slot()].frames;
+    if (rtAb && rtAbClock.phase >= 0 && clean) {
+        if (rtSettle > 0) {
+            --rtSettle;
+        } else {
+            ++rtPhase.frames;
+            rtPhase.wallMs += frameMs;
+            rtPhase.observerMs += cpu - rtLastCpu;
+            rtPhase.cutMs += cut - rtLastCut;
+            rtPhase.cbTicks += cbT - rtLastCb;
+            rtPhase.cutTicks += cutT - rtLastCutTicks;
+            if (rtAbMode == 3 && rt5PhaseNow >= 0 && rt5PhaseNow < 3) {
+                Rt5Totals& x = rt5Totals[rt5PhaseNow];
+                ++x.frames;
+                x.draws += rtDrawsFrame;
+                x.mvrDraws += rtMvrDrawsFrame;
+                x.hooksMs += hooksMs;
+                x.wallMs += frameMs;
+                x.buckets.add(rtDrawsFrame, frameMs, hooksMs);
+            }
+        }
+    }
+    if (rtSkipFrames > 0)
+        --rtSkipFrames;
+    rtDrawsFrame = rtMvrDrawsFrame = 0;
+    if (rtExactOn)
+        exact_read_back();
+    pool_topup(frame.load(std::memory_order_relaxed));
+    rtLastFrameEnd = nowMs;
+    rtLastCpu = cpu;
+    rtLastCut = cut;
+    rtLastCb = cbT;
+    rtLastCutTicks = cutT;
+    if (rtAb && (rtAbClock.phase >= 0 || (fs.frame == frame.load() && fs.base > 0))) {  // from the first scene frame
+        bool switched = false;
+        const int clockPhase = rtAbClock.at(nowMs, switched);
+        const int phase = rtSteady ? 2 : clockPhase;  // (acc_rt_ab=4: "plus state once" throughout)
+        if (switched) {
+            sticky_flush(kStickyFrameEnd);  // (a phase may turn acc_rt_mvr_sticky off)
+            state_put_back(kSoOff);         // (and acc_rt_state_once)
+            mvr_plan_stale();               // (acc_mvr_late_twins: the early shaders' twins follow the phase)
+            rt_ab_switch(phase);
+        }
+        rtPhaseNow = rtAbMode == 1 ? phase : -1;
+        rt5PhaseNow = rtAbMode == 3 ? phase : -1;
+        if (rtAbMode == 1) {  // round 4's phases; rounds 1-3 on throughout
+            rtCutsNow = true;
+            rt4Now = rt::round4_phase(phase);
+            rt5Now = true;
+            rt5FogKeepNow = rt5StateOnceNow = true;
+        } else if (rtAbMode == 3) {  // acccpu3's: "Round 5 (cut)", "plus fog keep", "plus state once"
+            const rt::Round5Phase p5 = rt::round5_phase(phase);
+            rtCutsNow = p5.cuts;
+            rt4Now = p5.cuts ? rt::Round4Phase{} : rt::Round4Phase{false, false};
+            rt5Now = p5.round5;
+            rt5FogKeepNow = p5.fogKeep;
+            rt5StateOnceNow = p5.stateOnce;
+        } else {
+            rtCutsNow = phase == 0;
+            rt4Now = rt::Round4Phase{};
+            rt5Now = true;
+            rt5FogKeepNow = rt5StateOnceNow = true;
+        }
+        // acc_rt_phase_pictures: an atlas picture halfway through each of the first nine phases (three rounds)
+        if (rtPhasePicturesOn && rtAbMode == 3 && rtAbClock.startMs >= 0) {
+            const double t = nowMs - rtAbClock.startMs;
+            const int64_t idx = static_cast<int64_t>(t / rtAbClock.phaseMs);
+            // (acc_rt_phase_picture_every N: every Nth phase over the whole run instead, up to acc_rt_picture_cap)
+            const bool wanted = rtPhasePictureEvery > 0 ? idx % rtPhasePictureEvery == 0 : idx < 9;
+            if (wanted && idx != rtPhasePictured && t - static_cast<double>(idx) * rtAbClock.phaseMs >= rtAbClock.phaseMs / 2) {
+                rtPhasePictured = idx;
+                rtPictureWanted = "acc-ab-round" + std::to_string(idx / 3 + 1) + "-" + picture_slug(rt_ab_phase_name(phase)) +
+                                  "-frame" + std::to_string(frame.load(std::memory_order_relaxed) + 1);
+            }
+        }
+    }
+    if (rtMarkOn) {  // acc_rt_mark: Ctrl+Alt+K, the moment the user saw something: logged and pictured
+        static bool markDown = false;
+        const bool held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
+                          (GetAsyncKeyState('K') & 0x8000);
+        if (held && !markDown) {
+            const uint64_t f = frame.load(std::memory_order_relaxed);
+            const char* ph = rtAb && rtAbClock.phase >= 0 ? rt_ab_phase_name(rtAbClock.phase) : "no A/B";
+            simqvfr::logf("acc mark: frame %llu, phase %s", static_cast<unsigned long long>(f), ph);
+            rtPictureWanted = "acc-mark-frame" + std::to_string(f + 1) + "-" + picture_slug(ph);
+            std::thread([] { Beep(1320, 150); }).detach();
+        }
+        markDown = held;
+    }
+    {  // acc_rt_exact: the next frame an exact frame (every 300th, 150 after the gates'; not while copies wait)
+        const uint64_t next = frame.load(std::memory_order_relaxed) + 1;
+        exactFrameNow = rtExactOn && next >= 300 && next % 300 == 150 && !exactGpu.waiting;
+    }
+    {  // acc rt test INVALID: told in the headset every 10 s (over the A/B's own labels)
+        static double lastInvalidMs = -1e9;
+        if (!rtTestProblems.empty() && nowMs - lastInvalidMs > 10000) {
+            lastInvalidMs = nowMs;
+            simqvfr::games::test_label_set("CPU test INVALID", rtTestProblems.c_str());
+        }
+    }
+}
+
+// Why a vertex shader has no MVR twin (the "acc mvr no twin:" line)
+const char* no_twin_why(void* vs) {
+    if (mvrShunned.count(static_cast<ID3D11VertexShader*>(vs)))
+        return "shunned (its view 1 found unzoomed by the raster probe)";
+    bool code = false, early = false;
+    {
+        std::lock_guard guard(shaderMutex);
+        code = shaderCode.count(vs) != 0;
+        early = earlyShaders.count(vs) != 0;
+    }
+    if (!code)
+        return lateTwinsOn ? "no code: made before D3D11's device creation was hooked (or by a device not hooked)"
+                           : "no code: made before the session's shader hook (UE makes them with its device, before "
+                             "xrCreateInstance; no D3D11 call gives a shader's code back)";
+    if (early && !(lateTwinsOn && rtCutsNow && rt4Now.fixes))
+        return "made before the session, its code kept: its twin off in this phase (round 4 off)";
+    const auto it = mvrTwins.find(static_cast<ID3D11VertexShader*>(vs));
+    if (it == mvrTwins.end())
+        return early ? "made before the session, its code kept: no twin asked for yet" : "no twin asked for yet";
+    if (!it->second)
+        return "its twin refused (NVAPI or D3D11 refused the converted shader)";
+    return "its twin made: left out for the frame's boxes or SMVR's layout";
+}
+// "acc mvr no twin:" once a window: the vertex shaders whose two-eye prepass/base draws went without a twin
+static void rt_no_twin_log(double n) {
+    if (noTwinStats.empty()) {
+        simqvfr::log_line("acc mvr no twin: none this window");
+        return;
+    }
+    std::vector<std::pair<void*, NoTwinStat>> rows(noTwinStats.begin(), noTwinStats.end());
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.draws > b.second.draws; });
+    uint64_t all = 0;
+    for (const auto& r : rows)
+        all += r.second.draws;
+    std::string line;
+    for (size_t k = 0; k < rows.size() && k < 24; ++k) {
+        const NoTwinStat& st = rows[k].second;
+        char layout[48];
+        if (st.layoutElems >= 0)
+            std::snprintf(layout, sizeof(layout), "layout %d elements", st.layoutElems);
+        else
+            std::snprintf(layout, sizeof(layout), "layout unknown (made before our hook)");
+        char part[400];
+        std::snprintf(part, sizeof(part), "%svs %p: %.1f draws a frame (%s), counts %u-%u, %s, %s", k ? "; " : "", rows[k].first,
+                      static_cast<double>(st.draws) / n,
+                      st.base && st.prepass ? "prepass and base" : st.base ? "base pass" : "prepass", st.minCount,
+                      st.maxCount, layout, no_twin_why(rows[k].first));
+        line += part;
+    }
+    simqvfr::logf("acc mvr no twin: %zu vertex shaders, %.1f draws a frame (their room redraws); %llu shaders kept before the "
+                  "session (acc_mvr_late_twins %s), %.1f MVR draws a frame of theirs: %s",
+                  rows.size(), static_cast<double>(all) / n, static_cast<unsigned long long>(earlyKept),
+                  lateTwinsOn ? "on" : "off", static_cast<double>(rtw.lateTwinDraws) / n, line.c_str());
+    noTwinStats.clear();
+}
+// "acc rt test:" the run's self-check: at the first window on track (the static checks), then once the A/B has run all
+// three phases (the whole check); INVALID also shown in the headset, every 10 s (rt_frame_end)
+uint64_t rtChecksMade() {
+    return rtCheckInfo.checked + rtCheckPlan.checked + rtCheckSticky.checked + rtCheckUpload.checked + rtCheckRecord.checked;
+}
+rt::Round4TestFacts rt_test_facts(bool full) {
+    rt::Round4TestFacts f;
+    f.abMode = rtAbMode;
+    f.phasesDone = rtPhasesDone;
+    std::memcpy(f.uses, rtPhaseUses, sizeof(f.uses));
+    const bool keys[6] = {rtBufInfoOn, rtMvrPlanOn, rtMvrStickyOn, rtUploadReuseOn, rtRecordLeanOn, lateTwinsOn};
+    std::memcpy(f.keys, keys, sizeof(keys));
+    f.earlyShaders = earlyKept;
+    f.multiView = rtMultiViewSeen;
+    f.dlss = simqvfr::ngx::built_in();
+    f.checkOn = rtCheck;
+    f.checked = rtChecksMade();
+    f.full = full;
+    return f;
+}
+void rt_test_log(const rt::Round4TestFacts& f, const char* when) {
+    rtTestProblems = rt::round4_test_problems(f);
+    std::string uses;
+    for (int ph = 0; ph < 3; ++ph) {
+        char part[160];
+        std::snprintf(part, sizeof(part), "%s%s %llu/%llu/%llu/%llu/%llu/%llu", ph ? ", " : "", rt::round4_phase_name(ph),
+                      static_cast<unsigned long long>(f.uses[ph][0]), static_cast<unsigned long long>(f.uses[ph][1]),
+                      static_cast<unsigned long long>(f.uses[ph][2]), static_cast<unsigned long long>(f.uses[ph][3]),
+                      static_cast<unsigned long long>(f.uses[ph][4]), static_cast<unsigned long long>(f.uses[ph][5]));
+        uses += part;
+    }
+    if (rtTestProblems.empty())
+        simqvfr::logf("acc rt test: valid (%s; uses by phase, buffer_info/mvr_plan/mvr_sticky/upload_reuse/record_lean/late "
+                      "twins: %s; checks made %llu; MVR or SMVR %s; DLSS built in %s)",
+                      when, uses.c_str(), static_cast<unsigned long long>(f.checked), f.multiView ? "yes" : "not yet",
+                      f.dlss ? "yes" : "no");
+    else
+        simqvfr::logf("acc rt test: INVALID (%s) (%s; uses by phase: %s)", rtTestProblems.c_str(), when, uses.c_str());
+}
+rt::Round5TestFacts rt5_test_facts(bool full) {
+    rt::Round5TestFacts f;
+    f.abMode = rtAbMode;
+    f.steady = rtSteady;
+    f.phasesDone = rt5PhasesDone;
+    std::memcpy(f.uses, rt5Uses, sizeof(f.uses));
+    for (int ph = 0; ph < 3; ++ph) {
+        for (int k = 0; k < RtGateTally::kKinds; ++k)
+            f.gates[ph] += rtGates[ph].runs[k];
+        f.exact[ph] = rtExact[ph].compared;
+    }
+    const bool keys[rt::Round5TestFacts::kFixes] = {rtClockLeanOn,   rtDispatchCutOn, rtUploadRingOn,
+                                                    rtUploadTopupOn, rtLayoutFastOn,  rtFogKeepOn, rtStateOnceOn};
+    std::memcpy(f.keys, keys, sizeof(keys));
+    f.multiView = rtMultiViewSeen;
+    f.dlss = simqvfr::ngx::built_in();
+    f.checkOn = rtCheck;
+    f.checked = rtChecksMade() + rtCheckRound5.checked + rtCheckState.checked;
+    f.full = full;
+    return f;
+}
+void rt5_test_log(const rt::Round5TestFacts& f, const char* when) {
+    rtTestProblems = rt::round5_test_problems(f);
+    std::string uses;
+    for (int ph = 0; ph < 3; ++ph) {
+        char part[200];
+        std::snprintf(part, sizeof(part), "%s%s %llu/%llu/%llu/%llu/%llu/%llu/%llu (gates %llu, exact %llu)", ph ? ", " : "",
+                      rt::round5_phase_name(ph), static_cast<unsigned long long>(f.uses[ph][0]),
+                      static_cast<unsigned long long>(f.uses[ph][1]), static_cast<unsigned long long>(f.uses[ph][2]),
+                      static_cast<unsigned long long>(f.uses[ph][3]), static_cast<unsigned long long>(f.uses[ph][4]),
+                      static_cast<unsigned long long>(f.uses[ph][5]), static_cast<unsigned long long>(f.uses[ph][6]),
+                      static_cast<unsigned long long>(f.gates[ph]), static_cast<unsigned long long>(f.exact[ph]));
+        uses += part;
+    }
+    if (rtTestProblems.empty())
+        simqvfr::logf("acc rt test: valid (%s; uses by phase, clock_lean/dispatch_cut/upload_ring/upload_topup/layout_fast/fog_twin_keep/state_once: "
+                      "%s; checks made %llu; MVR or SMVR %s; DLSS built in %s)",
+                      when, uses.c_str(), static_cast<unsigned long long>(f.checked), f.multiView ? "yes" : "not yet",
+                      f.dlss ? "yes" : "no");
+    else
+        simqvfr::logf("acc rt test: INVALID (%s) (%s; uses by phase: %s)", rtTestProblems.c_str(), when, uses.c_str());
+}
+static void rt_test_check(double n) {
+    if (mvrDraws || smvrDraws)
+        rtMultiViewSeen = true;
+    if (!rtAb && !rtCheck)
+        return;  // (not a test run)
+    if (rtAbMode == 3) {  // round 5's run: its own self-check, every window from the first on track (acccpu3b: a short
+                          // run has it too) and at the session's end (api_focus_stop)
+        const bool onTrack = static_cast<double>(rtw.cutBoundDraws) / n > 100;
+        if (!rtTestStaticDone && !onTrack)
+            return;
+        rtTestStaticDone = true;
+        bool evidence = rtSteady || rt5PhasesDone == 7;
+        for (int ph = rtSteady ? 2 : 0; ph < 3 && evidence; ++ph) {
+            uint64_t gates = 0;
+            for (int k = 0; k < RtGateTally::kKinds; ++k)
+                gates += rtGates[ph].runs[k];
+            evidence = gates && rtExact[ph].compared;
+        }
+        if (evidence)
+            rtTestFullDone = true;
+        rt5_test_log(rt5_test_facts(evidence),
+                     evidence ? "this window: the whole check (each phase had a gate and an exact compare)"
+                              : "this window: the static checks; the whole check once each phase has a gate and an exact "
+                                "compare");
+        return;
+    }
+    const bool onTrack = static_cast<double>(rtw.cutBoundDraws) / n > 100;
+    if (!rtTestStaticDone && onTrack) {
+        rtTestStaticDone = true;
+        rt_test_log(rt_test_facts(false), "the first window on track: the static checks; the whole check after the A/B's "
+                                          "first round of three phases");
+    }
+    if (!rtTestFullDone && rtPhasesDone == 7) {
+        rtTestFullDone = true;
+        rt_test_log(rt_test_facts(true), "after the A/B's first round of three phases");
+    }
+}
+
+// Round 4's lines in the 900-frame block (each starts with its words, for a search): "acc rt round 4:", "acc rt check:",
+// "acc rt layout verify failures:", "acc rt cut hooks besides:", "acc rt two-eye recording:"
+static void rt_round4_log(double n) {
+    const RtWindow& w = rtw;
+    const auto per = [n](uint64_t c) { return static_cast<double>(c) / n; };
+    const auto ms = [n](uint64_t t) { return rtScale.ms(t) / n; };
+    const auto us = [](uint64_t t, uint64_t k) { return k ? rtScale.ms(t) * 1000 / static_cast<double>(k) : 0.0; };
+    simqvfr::logf("acc rt round 4: keys now buffer_info %d, mvr_plan %d, mvr_sticky %d, upload_reuse %d, record_lean %d%s%s; "
+                  "buffer_info: %.1f two-eye slot looks a frame (%.2f us each, %.1f kept as nothing to do, %.1f answers kept), "
+                  "View tests %.1f made, %.1f kept; mvr_plan: %.1f plans a frame (%.2f us each, %.1f resolved again), boxes "
+                  "decided once %.1f times; mvr_sticky: %.1f MVR draws kept their state, %.1f sets left out, %.1f put backs "
+                  "(%.2f us each); upload_reuse: %.1f refilled (%.2f us each) against %.1f made (%.2f us each), %.1f "
+                  "refused, %zu let-go buffers held; record_lean: %.1f draws recorded, %.1f views' resources from the cache",
+                  rt_bufinfo() ? 1 : 0, rt_mvr_plan() ? 1 : 0, rt_mvr_sticky() ? 1 : 0, rt_upload_reuse() ? 1 : 0,
+                  rt_record_lean() ? 1 : 0, rtAbMode == 1 ? ", A/B phase " : "",
+                  rtAbMode == 1 && rtAbClock.phase >= 0 ? rt::round4_phase_name(rtAbClock.phase) : "",
+                  per(w.infoSlotLooks), us(w.infoTicks, w.infoSlotLooks), per(w.infoNoneHits), per(w.infoNoneSet),
+                  per(w.infoViewTests), per(w.infoViewCached), per(w.planHits + w.planMisses),
+                  us(w.planTicks, w.planHits + w.planMisses), per(w.planMisses), per(w.boxesSkipped), per(w.stickyKept),
+                  per(w.stickySetsSkipped), per(w.stickyFlushes), us(w.stickyFlushTicks, w.stickyFlushes), per(w.reuses),
+                  us(w.reuseTicks, w.reuses), per(w.uploads), us(w.uploadTicks, w.uploads), per(w.reuseRefused), cbFreeCount,
+                  per(w.recDraws), per(w.recCached));
+    if (w.stickyFlushes) {
+        std::string why;
+        for (int k = 0; k < kStickyWhyCount; ++k)
+            if (w.flushWhy[k]) {
+                char part[96];
+                std::snprintf(part, sizeof(part), "%s%s %.1f", why.empty() ? "" : ", ", kStickyWhy[k], per(w.flushWhy[k]));
+                why += part;
+            }
+        simqvfr::logf("acc rt round 4: mvr_sticky's put backs a frame, by what came next: %s", why.c_str());
+    }
+    if (rtCheck) {
+        const rt::DiffNotes* const notes[5] = {&rtCheckInfo, &rtCheckPlan, &rtCheckSticky, &rtCheckUpload, &rtCheckRecord};
+        const char* const names[5] = {"buffer_info", "mvr_plan", "mvr_sticky", "upload_reuse", "record_lean"};
+        std::string line;
+        for (int k = 0; k < 5; ++k) {
+            char part[96];
+            std::snprintf(part, sizeof(part), "%s%s checked %llu, differ %llu", k ? "; " : "", names[k],
+                          static_cast<unsigned long long>(notes[k]->checked), static_cast<unsigned long long>(notes[k]->differ));
+            line += part;
+        }
+        simqvfr::logf("acc rt check: since the start (every 16th use made the old way too): %s", line.c_str());
+        static unsigned printed[5] = {};
+        for (int k = 0; k < 5; ++k)
+            for (; printed[k] < notes[k]->kept; ++printed[k])
+                simqvfr::logf("acc rt check: %s differs (%u of the first %u): %s", names[k], printed[k] + 1,
+                              rt::DiffNotes::kKeep, notes[k]->first[printed[k]].c_str());
+    }
+    {  // the layout scans' failures: the five most a frame
+        static const char* const kReason[4] = {"its entry sized apart", "25-50% of the floats changed",
+                                               "50-90% of the floats changed", "over 90% of the floats changed"};
+        static const char* const kSize[8] = {"<=256 B", "<=1 KB", "<=4 KB", "<=16 KB", "<=64 KB", "<=256 KB", "<=1 MB", "larger"};
+        struct Row {
+            uint64_t count;
+            int reason, size;
+        };
+        std::vector<Row> rows;
+        for (int r = 0; r < 4; ++r)
+            for (int z = 0; z < 8; ++z)
+                if (w.layoutFailBy[r][z])
+                    rows.push_back({w.layoutFailBy[r][z], r, z});
+        std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.count > b.count; });
+        std::string line;
+        for (size_t k = 0; k < rows.size() && k < 5; ++k) {
+            char part[128];
+            std::snprintf(part, sizeof(part), "%s%s, %s: %.1f a frame", k ? "; " : "", kReason[rows[k].reason],
+                          kSize[rows[k].size], per(rows[k].count));
+            line += part;
+        }
+        simqvfr::logf("acc rt layout verify failures: %.1f a frame (the full scan made instead); the most: %s",
+                      per(w.layoutFails), line.empty() ? "none" : line.c_str());
+    }
+    {  // the cut's hooks outside the bound-state path, and the clocks' own cost
+        static double tickNs = -1, qpcNs = -1;
+        if (tickNs < 0) {
+            const double q0 = qpc_ms();
+            const uint64_t t0 = rt::ticks();
+            uint64_t sink = 0;
+            for (int i = 0; i < 1000; ++i)
+                sink += rt::ticks();
+            const uint64_t t1 = rt::ticks();
+            const double q1 = qpc_ms();
+            double qs = 0;
+            for (int i = 0; i < 1000; ++i)
+                qs += qpc_ms();
+            const double q2 = qpc_ms();
+            tickNs = rtScale.ms(t1 - t0) * 1e6 / 1000 + (sink == 1 ? 1e-9 : 0);
+            qpcNs = (q2 - q1) * 1e6 / 1000 + (qs == 0 ? 1e-9 : 0);
+            (void)q0;
+        }
+        const uint64_t restBefore = w.hookBefore > w.hookNewFrame + w.hookGpu ? w.hookBefore - w.hookNewFrame - w.hookGpu : 0;
+        const uint64_t restorePieces = w.cutRestore + w.cutNvOff;
+        const uint64_t restAfter = w.hookAfter > restorePieces ? w.hookAfter - restorePieces : 0;
+        // QPC reads: each ObserverClock reads it twice; a draw's cut hooks hold four (before) and four (after)
+        const double clocks = (static_cast<double>(w.hookDraws + w.hookAfters) * 4 + windowObserverCalls * 2) / n;
+        simqvfr::logf("acc rt cut hooks besides: per frame the lock %.3f ms (before %.1f, after %.1f a frame), "
+                      "new_frame_if_needed %.3f ms, the GPU timer's labels %.3f ms, the draw hook's rest %.3f ms, the "
+                      "after hook's rest %.3f ms, the dispatches' cut hooks %.3f ms; on_bind %.3f ms (%.1f binds), "
+                      "viewports/scissors hooks %.3f ms (%.1f); the clocks: a tick read %.1f ns, a QPC read %.1f ns, "
+                      "%.0f QPC reads a frame in the observers' clocks = %.3f ms",
+                      ms(w.hookLock + w.hookAfterLock), per(w.hookDraws), per(w.hookAfters), ms(w.hookNewFrame),
+                      ms(w.hookGpu), ms(restBefore), ms(restAfter), ms(w.hookDispatch), ms(w.hookBind), per(w.hookBinds),
+                      ms(w.hookVp), per(w.hookVps), tickNs, qpcNs, clocks, clocks * qpcNs / 1e6);
+    }
+    rt_no_twin_log(n);
+    rt_test_check(n);
+    {
+        const uint64_t d = w.recDraws;
+        simqvfr::logf("acc rt two-eye recording: %.1f draws a frame, us a draw: state reads %.2f (shaders, targets, input "
+                      "assembly), constant buffers %.2f (mirrors mapped), inputs %.2f, samplers %.2f, the rest %.2f "
+                      "(rasterizer, blend, depth, the draw); record_lean %s",
+                      per(d), us(w.recState, d), us(w.recCbs, d), us(w.recSrvs, d), us(w.recSamplers, d), us(w.recRest, d),
+                      rt_record_lean() ? "on" : "off");
+    }
+}
+
+// Round 5's lines in the 900-frame block (each starts with its words, for a search): "acc rt round 5:", "acc rt dispatch
+// cut:", "acc rt per-eye redraw:", "acc rt load buckets:", "acc rt per 1000 draws:", "acc rt light gates:", "acc rt
+// exact:", "acc rt check: round5"
+// A line longer than the log's 2048 bytes is written as several, each after the first headed "<its words> (continued):",
+// split at a "; " where one falls in the second half (acccpu3: a census line over 2048 bytes lost its end and glued the
+// next line onto it)
+void log_long(const std::string& s) {
+    constexpr size_t kMax = 1900;
+    if (s.size() <= kMax) {
+        simqvfr::log_line(s.c_str());
+        return;
+    }
+    const size_t colon = s.find(": ");
+    const std::string head = colon != std::string::npos && colon < 60 ? s.substr(0, colon) : std::string("acc");
+    size_t at = 0;
+    while (at < s.size()) {
+        size_t len = std::min(kMax, s.size() - at);
+        if (at + len < s.size()) {
+            const size_t cut = s.rfind("; ", at + len);
+            if (cut != std::string::npos && cut > at + kMax / 2)
+                len = cut + 2 - at;
+        }
+        const std::string part = at == 0 ? s.substr(at, len) : head + " (continued): " + s.substr(at, len);
+        simqvfr::log_line(part.c_str());
+        at += len;
+    }
+}
+static void rt_round5_log(double n) {
+    const RtWindow& w = rtw;
+    const auto per = [n](uint64_t c) { return static_cast<double>(c) / n; };
+    const auto us = [](uint64_t t, uint64_t k) { return k ? rtScale.ms(t) * 1000 / static_cast<double>(k) : 0.0; };
+    char b[1400];
+    // The clocks: what a read costs here (a few reads of each, timed by the other)
+    double tickNs = 0, qpcNs = 0;
+    {
+        const double q0 = qpc_ms();
+        uint64_t sink = 0;
+        for (int i = 0; i < 64; ++i)
+            sink += rt::ticks();
+        const double q1 = qpc_ms();
+        const uint64_t t0 = rt::ticks();
+        double qs = 0;
+        for (int i = 0; i < 64; ++i)
+            qs += qpc_ms();
+        const uint64_t t1 = rt::ticks();
+        tickNs = (q1 - q0) * 1e6 / 64 + (sink == 1 ? 1e-9 : 0);
+        qpcNs = rtScale.ms(t1 - t0) * 1e6 / 64 + (qs == 0 ? 1e-9 : 0);
+    }
+    static uint64_t leanSeen = 0, qpcSeen = 0;
+    const uint64_t lean = rtLeanClocks - leanSeen, qpcC = rtQpcClocks - qpcSeen;
+    leanSeen = rtLeanClocks;
+    qpcSeen = rtQpcClocks;
+    const double readsMs = (per(lean) * 2 * tickNs + per(qpcC) * 2 * qpcNs) / 1e6;
+    const uint64_t made = w.uploads, refilled = w.reuses;
+    std::snprintf(b, sizeof(b),
+                  "acc rt round 5: keys now clock_lean %d, dispatch_cut %d, upload_ring %d (left out), upload_topup %d, "
+                  "layout_fast %d, srv_exact %d, same_frame_exact %d%s%s; clocks: %.0f lean and %.0f QPC a frame (a tick "
+                  "read %.1f ns, a QPC read %.1f ns: %.4f ms a frame in reads); layout_fast: %.1f scans asked of the layout "
+                  "entry first a frame, %.1f held, %.1f didn't; layout scans %.2f us each (%.1f a frame); uploads: %.1f "
+                  "refilled, %.1f made a frame: refill share %.1f%%; the top-up let go %.1f copies a frame, the free list "
+                  "%zu buffers (%.2f MB); srv_exact: %zu views held (resources), %zu (fog answers), %llu let go, %llu "
+                  "cleared at the bound; same frame: %llu copies not reused for another value map since the start",
+                  rt_clock_lean() ? 1 : 0, rt_dispatch_cut() ? 1 : 0, rtUploadRingOn ? 1 : 0, rt_upload_topup() ? 1 : 0,
+                  rt_layout_fast() ? 1 : 0, rtSrvExactOn ? 1 : 0, rtSameFrameExactOn ? 1 : 0,
+                  rtAbMode == 3 ? ", A/B phase " : "",
+                  rtAbMode == 3 && rtAbClock.phase >= 0 ? rt::round5_phase_name(rtAbClock.phase) : "", per(lean), per(qpcC),
+                  tickNs, qpcNs, readsMs, per(w.layoutFirstHits + w.layoutFirstFails), per(w.layoutFirstHits),
+                  per(w.layoutFirstFails), us(w.layoutTicks, w.layoutHits), per(w.layoutHits), per(refilled), per(made),
+                  made + refilled ? 100.0 * static_cast<double>(refilled) / static_cast<double>(made + refilled) : 0.0,
+                  per(w.topupLetGo), cbFreeCount, cbFreeBytes / 1048576.0, srvResourceHeld.size(), srvIsFogHeld.size(),
+                  static_cast<unsigned long long>(srvExactEvicted), static_cast<unsigned long long>(srvExactCleared),
+                  static_cast<unsigned long long>(sameFrameStampMisses));
+    simqvfr::log_line(b);
+    {
+        const uint64_t d = w.dspCut;
+        std::snprintf(b, sizeof(b),
+                      "acc rt dispatch cut: %.1f dispatch hooks a frame (the cut on), %.1f dispatches cut; us per hook: "
+                      "state reads %.2f (the views, b0-13, the eye); us per dispatch cut: last output %.2f, value map %.2f, "
+                      "focus_cbs %.2f (%.2f calls, %.2f scans, %.2f uploads, %.0f bytes hashed), fog volume swaps %.2f "
+                      "(%.2f swapped), sets %.2f, the dispatch %.2f, restore %.2f (%.1f a frame); dispatch_cut %s",
+                      per(w.dspCount), per(d), us(w.dspRead, w.dspCount), us(w.dspLastOut, d), us(w.dspMap, d),
+                      us(w.dspCbs, d), d ? static_cast<double>(w.dspCbCalls) / d : 0.0,
+                      d ? static_cast<double>(w.dspCbScans) / d : 0.0, d ? static_cast<double>(w.dspCbUploads) / d : 0.0,
+                      d ? static_cast<double>(w.dspCbBytes) / d : 0.0, us(w.dspFog, d),
+                      d ? static_cast<double>(w.dspFogSwaps) / d : 0.0, us(w.dspSets, d), us(w.dspDispatch, d),
+                      us(w.dspRestore, w.dspRestores), per(w.dspRestores), rt_dispatch_cut() ? "on" : "off");
+        simqvfr::log_line(b);
+    }
+    {
+        const uint64_t d = w.eyeRedraws;
+        const auto each = [d](uint64_t c) { return d ? static_cast<double>(c) / d : 0.0; };
+        std::string kinds;
+        for (int k = 0; k < 6; ++k) {
+            char part[96];
+            std::snprintf(part, sizeof(part), "%s%s %.1f (%.2f us)", k ? ", " : "", kPassKinds[k], per(w.kindCount[k]),
+                          us(w.kindTicks[k], w.kindCount[k]));
+            kinds += part;
+        }
+        std::snprintf(b, sizeof(b),
+                      "acc rt per-eye redraw: %.1f a frame; us each: flush_batch %.2f, value map %.2f, twin lookups %.2f, "
+                      "state reads %.2f, focus_cbs %.2f, sets %.2f, draw %.2f, restore %.2f; focus_cbs per redraw: same "
+                      "frame %.2f, memo %.2f, layout %.2f, ops %.2f, worked out %.2f, uploaded %.2f; by kind, a frame (us "
+                      "each): %s (fog: in \"acc rt dispatch cut:\")",
+                      per(d), us(w.eyeFlush, d), us(w.eyeMap, d), us(w.eyeTwins, d), us(w.eyeReads, d), us(w.eyeCbs, d),
+                      us(w.eyeSets, d), us(w.eyeDraw, d), us(w.eyeRestore, d), each(w.eyePath[kCbPathSame]),
+                      each(w.eyePath[kCbPathMemo]), each(w.eyePath[kCbPathLayout]), each(w.eyePath[kCbPathOps]),
+                      each(w.eyePath[kCbPathFull]), each(w.eyeUploads), kinds.c_str());
+        simqvfr::log_line(b);
+    }
+    {  // acccpu3 change A: "acc rt state once:"
+        std::string why, fell;
+        for (int k = 0; k < kSoWhyCount; ++k)
+            if (w.soWhy[k]) {
+                char p[80];
+                std::snprintf(p, sizeof(p), "%s%s %.1f", why.empty() ? "" : ", ", kSoWhyNames[k], per(w.soWhy[k]));
+                why += p;
+            }
+        uint64_t fellAll = 0;
+        for (int k = 0; k < kSoFellCount; ++k) {
+            fellAll += w.soFell[k];
+            char p[80];
+            std::snprintf(p, sizeof(p), "%s%s %.1f", k ? ", " : "", kSoFellNames[k], per(w.soFell[k]));
+            fell += p;
+        }
+        const double leftOut = w.soOldPutBacks > w.soPutBacks ? per(w.soOldPutBacks - w.soPutBacks) : 0.0;
+        std::snprintf(b, sizeof(b),
+                      "acc rt state once: %.1f draws a frame (acc_rt_state_once %s now), %.1f reused (nothing of the cut's "
+                      "constant buffers, fog views, viewports set: the context held them), %.1f with the slot work left out "
+                      "(the same signature); %.1f put-backs left out (the old way %.1f, made %.1f: %s); set calls %.1f a "
+                      "frame (the old way's sets and put-backs %.1f); the game's binds over ours %.1f; %.1f fell back (%s); "
+                      "its own time %.3f ms a frame; check: %llu compared, differ %llu",
+                      per(w.soDraws), rt_state_once() ? "on" : "off", per(w.soNothingSet), per(w.soSigSame), leftOut,
+                      per(w.soOldPutBacks), per(w.soPutBacks), why.empty() ? "none" : why.c_str(), per(w.soSets),
+                      per(w.soOldSets), per(w.soBindsOver), per(fellAll), fell.c_str(), rtScale.ms(w.soTicks) / n,
+                      static_cast<unsigned long long>(rtCheckState.checked), static_cast<unsigned long long>(rtCheckState.differ));
+        simqvfr::log_line(b);
+        static unsigned soPrinted = 0;
+        for (; soPrinted < rtCheckState.kept; ++soPrinted)
+            log_long("acc rt state once: check differs (" + std::to_string(soPrinted + 1) + "): " + rtCheckState.first[soPrinted]);
+    }
+    if (rtCensusOn) {  // acccpu3 own room: "acc rt own room census:"
+        log_long(roomCensus.frames() ? roomCensus.line() : "acc rt own room census: no gate frames in this window");
+        roomCensus.window_reset();
+    }
+    {  // acccpu3
+        std::snprintf(b, sizeof(b),
+                      "acc rt fog twins: %.2f made a frame, %.2f kept (acc_rt_fog_twin_keep %s now; %llu made since the start)",
+                      per(w.fogMade), per(w.fogKept), rt_fog_keep() ? "on" : "off",
+                      static_cast<unsigned long long>(totals.fogTwins));
+        simqvfr::log_line(b);
+        std::snprintf(b, sizeof(b),
+                      "acc rt focus passes: AO: ACC drew it for the eyes %.2f times a frame; the focus views got it resampled "
+                      "from the eye %.2f, drawn again %.2f (the per-eye redraw's \"AO\" counts only those drawn again); "
+                      "reflections (the tracing pass): ACC traced %.2f a frame; the focus views got it resampled %.2f, hybrid "
+                      "%.2f, traced again %.2f; float passes reading the eye's HZB not taken for the tracing pass %.2f a frame",
+                      per(w.aoSeen), per(w.aoResampled), per(w.aoAgain), per(w.traceSeen), per(w.traceResampled),
+                      per(w.traceHybrid), per(w.traceAgain), per(w.hzbNotTaken));
+        simqvfr::log_line(b);
+        std::string line;
+        for (int c = 0; c < kCallerCount; ++c) {
+            std::string parts;
+            for (int k = 0; k < rt::kClassCount; ++k)
+                if (w.cbBy[c][k]) {
+                    char q[160];
+                    std::snprintf(q, sizeof(q), "%s%s %.1f calls (%.1f rewritten) %.3f ms", parts.empty() ? "" : ", ",
+                                  rt::draw_class_name(k), per(w.cbBy[c][k]), per(w.cbByRewritten[c][k]),
+                                  rtScale.ms(w.cbByTicks[c][k]) / n);
+                    parts += q;
+                }
+            if (!parts.empty())
+                line += std::string(line.empty() ? "" : " | ") + kCbCallerNames[c] + ": " + parts;
+        }
+        log_long("acc rt cb by class: a frame (focus_cb calls with a buffer, by caller and the draw's class; those that "
+                 "rewrote; their time): " + (line.empty() ? std::string("none") : line));
+        const BoxCensus& bc = boxCensus;
+        if (bc.frames) {
+            const double f = static_cast<double>(bc.frames);
+            std::string sizes;
+            for (const auto& [bytes, calls] : bc.sizes) {
+                char q[48];
+                std::snprintf(q, sizeof(q), "%s%zu B %.1f", sizes.empty() ? "" : ", ", bytes, static_cast<double>(calls) / f);
+                sizes += q;
+            }
+            std::string paths;
+            for (int k = 1; k < kCbPathCount; ++k)
+                if (bc.byPath[k]) {
+                    char q[48];
+                    std::snprintf(q, sizeof(q), "%s%s %.1f", paths.empty() ? "" : ", ", kCbPathNames[k],
+                                  static_cast<double>(bc.byPath[k]) / f);
+                    paths += q;
+                }
+            log_long("acc rt boxes: (the 36-vertex depth-only boxes' parameter buffers, " + std::to_string(bc.frames) +
+                     " gate frames) a frame: " + std::to_string(static_cast<int>(bc.calls / f + 0.5)) + " focus_cb calls, " +
+                     std::to_string(static_cast<int>(bc.distinctSrc / f + 0.5)) + " distinct contents in, " +
+                     std::to_string(static_cast<int>(bc.distinctOut / f + 0.5)) + " distinct out (of " +
+                     std::to_string(static_cast<int>(bc.outHashed / f + 0.5)) + " worked out); rewritten " +
+                     std::to_string(static_cast<int>(bc.rewritten / f + 0.5)) + "; paths " + paths + "; sizes " + sizes +
+                     "; rewrites that change nothing " + std::to_string(bc.changed.unchanged) + " of " +
+                     std::to_string(bc.changed.rewrites) + ", floats changed per rewrite " +
+                     (bc.changed.rewrites ? std::to_string(static_cast<double>(bc.changed.floatsChanged) /
+                                                           static_cast<double>(bc.changed.rewrites))
+                                          : std::string("0")) +
+                     "; the floats changed most (float4 register.component, times, a value before -> after): " +
+                     bc.changed.text(12));
+        }
+        if (stateRepeatFrames) {
+            const double f = static_cast<double>(stateRepeatFrames);
+            const auto part = [f](const rt::RepeatRun& r, const char* what) {
+                char q[200];
+                std::snprintf(q, sizeof(q), "%s %.0f draws a frame, %.0f the same bound state as the cut draw before (%.1f%%), "
+                              "the longest run %llu", what, static_cast<double>(r.draws) / f, static_cast<double>(r.repeats) / f,
+                              r.draws ? 100.0 * static_cast<double>(r.repeats) / static_cast<double>(r.draws) : 0.0,
+                              static_cast<unsigned long long>(r.longest));
+                return std::string(q);
+            };
+            log_long("acc rt state repeat: (the cut's draws, " + std::to_string(stateRepeatFrames) + " gate frames; the "
+                     "constant buffers and ranges, pixel views, viewport, cut key and targets; shaders not observed) " +
+                     part(stateRepeat[0], "one-eye:") + "; " + part(stateRepeat[1], "two-eye:"));
+        }
+        boxCensus = BoxCensus{};
+        stateRepeat[0] = stateRepeat[1] = rt::RepeatRun{};
+        stateRepeatFrames = 0;
+        stateRepeatFrame = ~0ull;
+    }
+    log_long("acc rt load buckets: this window (frames without a gate, census, exact compare or picture): " +
+             rtWindowBuckets.text());
+    rtWindowBuckets.clear();
+    if (rtAbMode == 3) {
+        std::string line;
+        for (int ph = 0; ph < 3; ++ph)
+            if (rt5Totals[ph].frames)
+                line += std::string(line.empty() ? "" : " | ") + rt::round5_phase_name(ph) + ": " + rt5Totals[ph].buckets.text();
+        if (!line.empty())
+            log_long("acc rt load buckets: by A/B phase since the start: " + line);
+        line.clear();
+        for (int ph = 0; ph < 3; ++ph) {
+            const Rt5Totals& x = rt5Totals[ph];
+            if (!x.frames)
+                continue;
+            const double f = static_cast<double>(x.frames);
+            char part[400];
+            std::snprintf(part, sizeof(part),
+                          "%s%s: %llu frames, %.0f game draws and %.0f MVR draws a frame, frame time %.2f ms, hooks %.3f ms "
+                          "a frame = %.3f ms per 1000 game draws, %.3f ms per 1000 MVR draws",
+                          line.empty() ? "" : "; ", rt::round5_phase_name(ph), static_cast<unsigned long long>(x.frames),
+                          static_cast<double>(x.draws) / f, static_cast<double>(x.mvrDraws) / f, x.wallMs / f, x.hooksMs / f,
+                          x.draws ? x.hooksMs * 1000 / static_cast<double>(x.draws) : 0.0,
+                          x.mvrDraws ? x.hooksMs * 1000 / static_cast<double>(x.mvrDraws) : 0.0);
+            line += part;
+        }
+        if (!line.empty())
+            log_long("acc rt per 1000 draws: since the start, by A/B phase: " + line);
+    }
+    {
+        std::string line;
+        for (int s = 0; s < 4; ++s) {
+            const RtGateTally& t = rtGates[s];
+            uint64_t runs = 0;
+            for (int k = 0; k < RtGateTally::kKinds; ++k)
+                runs += t.runs[k];
+            if (!runs && !t.gateFrames)
+                continue;
+            char part[600];
+            int at = std::snprintf(part, sizeof(part), "%s%s: %llu gate frames", line.empty() ? "" : " | ",
+                                   s < 3 ? rt::round5_phase_name(s) : "outside the A/B",
+                                   static_cast<unsigned long long>(t.gateFrames));
+            for (int k = 0; k < RtGateTally::kKinds && at > 0 && at < static_cast<int>(sizeof(part)); ++k)
+                if (t.runs[k])
+                    at += std::snprintf(part + at, sizeof(part) - at, "; %s %llu runs, agree mean %.2f%% worst %.2f%%",
+                                        kGateKinds[k], static_cast<unsigned long long>(t.runs[k]),
+                                        100.0 * t.sum[k] / static_cast<double>(t.runs[k]), 100.0 * t.worst[k]);
+            if (at > 0 && at < static_cast<int>(sizeof(part)))
+                std::snprintf(part + at, sizeof(part) - at, "; lit scene colour focus/eye brightness %.3f (%llu eyes)",
+                              t.brightN ? t.brightSum / static_cast<double>(t.brightN) : 0.0,
+                              static_cast<unsigned long long>(t.brightN));
+            line += part;
+            // acccpu3: the depth gate's agreement and the light gate's focus/eye colour by depth band
+            std::string bands;
+            for (int bd = 0; bd < rt::kBandCount; ++bd)
+                if (t.depthBandN[bd]) {
+                    char q[80];
+                    std::snprintf(q, sizeof(q), "%s%s %.2f%%", bands.empty() ? "" : " ", rt::depth_band_name(bd),
+                                  100.0 * static_cast<double>(t.depthBandAgree[bd]) / static_cast<double>(t.depthBandN[bd]));
+                    bands += q;
+                }
+            if (!bands.empty())
+                line += "; depth agree by band " + bands;
+            bands.clear();
+            for (int bd = 0; bd < rt::kBandCount; ++bd)
+                if (t.light.n[bd]) {
+                    const double k = static_cast<double>(t.light.n[bd]);
+                    char q[160];
+                    std::snprintf(q, sizeof(q), "%s%s %.3f/%.3f/%.3f worst %+.1f%% (%llu)", bands.empty() ? "" : ", ",
+                                  rt::depth_band_name(bd), t.light.sum[bd][0] / k, t.light.sum[bd][1] / k,
+                                  t.light.sum[bd][2] / k, t.light.worst[bd] * 100, static_cast<unsigned long long>(t.light.n[bd]));
+                    bands += q;
+                }
+            if (!bands.empty())
+                line += "; light by band (focus/eye r/g/b mean, the worst channel's, eyes) " + bands;
+            if (t.lightNoDepth)
+                line += "; " + std::to_string(t.lightNoDepth) + " light gates without a depth read-back";
+        }
+        if (!line.empty())
+            log_long("acc rt light gates: since the start: " + line);
+    }
+    if (rtExactOn) {
+        std::string line;
+        for (int s = 0; s < 4; ++s) {
+            const RtExactTally& x = rtExact[s];
+            if (!x.frames && !x.compared)
+                continue;
+            char part[700];
+            int at = std::snprintf(part, sizeof(part),
+                                   "%s%s: %llu exact frames, %llu buffers compared (%llu read back from the GPU, %llu not "
+                                   "read), %llu differ; by path compared/differ:",
+                                   line.empty() ? "" : " | ", s < 3 ? rt::round5_phase_name(s) : "outside the A/B",
+                                   static_cast<unsigned long long>(x.frames), static_cast<unsigned long long>(x.compared),
+                                   static_cast<unsigned long long>(x.gpu), static_cast<unsigned long long>(x.notRead),
+                                   static_cast<unsigned long long>(x.differ));
+            for (int k = 1; k < kCbPathCount && at > 0 && at < static_cast<int>(sizeof(part)); ++k)
+                at += std::snprintf(part + at, sizeof(part) - at, " %s %llu/%llu", kCbPathNames[k],
+                                    static_cast<unsigned long long>(x.byPath[k]),
+                                    static_cast<unsigned long long>(x.differByPath[k]));
+            if (at > 0 && at < static_cast<int>(sizeof(part)))
+                std::snprintf(part + at, sizeof(part) - at,
+                              ", refilled pool buffers %llu/%llu; slot keep %llu/%llu; none-verdicts %llu/%llu",
+                              static_cast<unsigned long long>(x.refills), static_cast<unsigned long long>(x.refillDiffer),
+                              static_cast<unsigned long long>(x.keepChecked), static_cast<unsigned long long>(x.keepDiffer),
+                              static_cast<unsigned long long>(x.noneChecked), static_cast<unsigned long long>(x.noneDiffer));
+            line += part;
+        }
+        log_long("acc rt exact: since the start: " + (line.empty() ? std::string("no exact frame yet") : line));
+        for (; rtExactPrinted < rtExactFirst.size(); ++rtExactPrinted)
+            log_long("acc rt exact: differs (" + std::to_string(rtExactPrinted + 1) + " of the first 10): " +
+                     rtExactFirst[rtExactPrinted]);
+    }
+    if (rtCheck) {
+        std::snprintf(b, sizeof(b), "acc rt check: round5 (dispatch_cut's fog swap; srv_exact's in record_lean) checked %llu, "
+                      "differ %llu", static_cast<unsigned long long>(rtCheckRound5.checked),
+                      static_cast<unsigned long long>(rtCheckRound5.differ));
+        simqvfr::log_line(b);
+        static unsigned printed = 0;
+        for (; printed < rtCheckRound5.kept; ++printed)
+            log_long("acc rt check: round5 differs (" + std::to_string(printed + 1) + "): " + rtCheckRound5.first[printed]);
+    }
+}
+
+// The 900-frame window's lines on the render thread's pieces (rt_cpu.h); then the window's counters from zero.
+static void rt_window_log(double n) {
+    rtScale.end(rt::ticks(), qpc_ms());
+    const auto ms = [n](uint64_t t) { return rtScale.ms(t) / n; };
+    const auto per = [n](uint64_t c) { return static_cast<double>(c) / n; };
+    const RtWindow& w = rtw;
+    const uint64_t pieces =
+        w.memoTicks + w.hashTicks + w.hitTicks + w.missTicks + w.layoutLapTicks + w.poolTicks + w.uploadTicks;
+    const uint64_t worked = windowRewriteHits + windowRewriteMisses;
+    simqvfr::logf("acc api focus: parameter buffers per frame: %.3f ms over %.1f calls: the prelude (the copy's "
+                  "lookup, d3d11's size, the View test, the same frame's) %.3f ms; %.1f the same frame's, %.1f from the "
+                  "memo %.3f ms; key hash %.3f ms (%.1f KB); %.1f replayed %.3f ms; %.1f worked out %.3f ms (%.1f KB, "
+                  "%.2f us each); layout hits %.1f %.3f ms (verify %.2f us each, %.1f%% of their floats run again), "
+                  "verify failures %.1f; the pool %.3f ms over %.1f, %.1f uploaded %.3f ms (%.2f us each); since the last "
+                  "line the ops cleared %llu times, %llu let go by age, the pool cleared %llu times, %llu let go by age",
+                  ms(w.cbTicks), per(w.cbCalls), ms(w.cbTicks > pieces ? w.cbTicks - pieces : 0), per(w.sameFrame),
+                  per(w.memoHits), ms(w.memoTicks), ms(w.hashTicks), per(w.hashBytes) / 1024.0, per(windowRewriteHits),
+                  ms(w.hitTicks), per(windowRewriteMisses), ms(w.missTicks), per(w.missBytes) / 1024.0,
+                  windowRewriteMisses ? rtScale.ms(w.missTicks) * 1000 / static_cast<double>(windowRewriteMisses) : 0.0,
+                  per(w.layoutHits), ms(w.layoutLapTicks),
+                  w.layoutHits + w.layoutFails
+                      ? rtScale.ms(w.layoutTicks) * 1000 / static_cast<double>(w.layoutHits + w.layoutFails)
+                      : 0.0,
+                  w.layoutFloats ? 100.0 * static_cast<double>(w.layoutRerun) / static_cast<double>(w.layoutFloats) : 0.0,
+                  per(w.layoutFails), ms(w.poolTicks), per(w.poolCalls), per(w.uploads), ms(w.uploadTicks),
+                  w.uploads ? rtScale.ms(w.uploadTicks) * 1000 / static_cast<double>(w.uploads) : 0.0,
+                  static_cast<unsigned long long>(w.opsCleared), static_cast<unsigned long long>(w.opsEvicted),
+                  static_cast<unsigned long long>(w.poolCleared), static_cast<unsigned long long>(w.poolEvicted));
+    simqvfr::logf("acc api focus: the skip of buffers with nothing to rewrite (8 scans, checked every 30 frames; "
+                  "counted, not applied): of %.1f scans a frame (%.1f worked out or replayed) it would leave out %.1f "
+                  "(%.3f ms a frame), %.2f of them rewrote something (the skip would draw those wrong)",
+                  per(w.plainScans), per(worked), per(w.skipScans), ms(w.skipTicks), per(w.skipWrong));
+    {  // round 2 (accfg9): the prefilter, the caches' size, the cut's slot loop apart from what it calls
+        size_t opsBytes = 0;
+        for (const auto& [k, o] : rewriteCache)
+            opsBytes += sizeof(std::pair<const uint64_t, RewriteOps>) + 16 + o.sets.capacity() * 8 + o.screens.capacity() * 4;
+        const double d = std::max<double>(1.0, static_cast<double>(w.cutBoundDraws));
+        simqvfr::logf("acc api focus: round 2: the full scans' floats %.0f a frame, %.1f%% of them let through the prefilter "
+                      "(acc_rt_scan_prefilter %s now; %llu filter builds so far); the ops cache %zu entries (%.1f MB, bound "
+                      "%zu), the pool %zu buffers (%.1f MB of contents, held twice with the GPU's copies; bound %zu, %.0f "
+                      "MB); the cut's slot loop %.2f us a draw, of it %.2f us in %.2f calls (focus_cb, twin_view, "
+                      "pair_params_cb), its own %.2f us; slots kept by acc_rt_slot_keep %.1f a frame (checked against the "
+                      "old way %llu, differ %llu)",
+                      per(w.scanFloats), w.scanFloats ? 100.0 * static_cast<double>(w.scanTested) / static_cast<double>(w.scanFloats) : 0.0,
+                      rt_prefilter() ? "on" : "off", static_cast<unsigned long long>(scanFilterBuilds), rewriteCache.size(),
+                      static_cast<double>(opsBytes) / (1 << 20), ops_bound(), cbPool.size(),
+                      static_cast<double>(cbPoolBytes) / (1 << 20), pool_bound(),
+                      pool_byte_bound() == ~size_t(0) ? 0.0 : static_cast<double>(pool_byte_bound()) / (1 << 20),
+                      rtScale.ms(w.cutSlots) * 1000 / d, rtScale.ms(w.slotCallTicks) * 1000 / d,
+                      static_cast<double>(w.slotCalls) / d,
+                      rtScale.ms(w.cutSlots > w.slotCallTicks ? w.cutSlots - w.slotCallTicks : 0) * 1000 / d,
+                      per(w.slotKept), static_cast<unsigned long long>(w.slotChecked),
+                      static_cast<unsigned long long>(w.slotDiffer));
+    }
+    if (w.cutBoundDraws) {
+        const double d = static_cast<double>(w.cutBoundDraws);
+        const double mvr = std::max(1.0, static_cast<double>(mvrDraws));
+        const auto us = [](uint64_t t, double k) { return rtScale.ms(t) * 1000 / k; };
+        const uint64_t cutT = w.cutSlots + w.cutCbSet + w.cutFog + w.cutRs + w.cutMvrGets + w.cutMvrLookups +
+                              w.cutMvrSets + w.cutNvOn + w.cutRestore + w.cutNvOff;
+        simqvfr::logf("acc api focus: the cut's bound-state pieces (%.1f draws a frame, %.1f of them MVR): a draw: slots "
+                      "%.2f us, constant buffers set %.2f, fog views %.2f (%.0f%% from the last draw's), viewports %.2f, "
+                      "put back after %.2f; an MVR draw: state read back (VS/GS/HS/DS/PS shaders, layout, PS buffers) "
+                      "%.2f us, lookups (twins, boxes, remap, leaf/position twins) %.2f, sets %.2f, NVIDIA's two views "
+                      "on %.2f, off %.2f; per frame: these %.3f ms, the bound-state path's rest %.3f ms, the cut's "
+                      "hooks besides it %.3f ms",
+                      per(w.cutBoundDraws), mvrDraws / n, us(w.cutSlots, d), us(w.cutCbSet, d), us(w.cutFog, d),
+                      100.0 * static_cast<double>(w.cutFogCached) / d, us(w.cutRs, d), us(w.cutRestore, d),
+                      us(w.cutMvrGets, mvr), us(w.cutMvrLookups, mvr), us(w.cutMvrSets, mvr), us(w.cutNvOn, mvr),
+                      us(w.cutNvOff, mvr), ms(cutT), std::max(0.0, cutFastMs / n - ms(cutT)),
+                      std::max(0.0, (cutHookMs - cutFastMs) / n));
+    }
+    rt_round4_log(n);
+    rt_round5_log(n);
+    rtw = RtWindow{};
+    rtLastCb = rtLastCutTicks = 0;
+}
+
 void api_focus_frame_end() {
     if (!hooks::installed())
         return;
     hooks::rescan();
     std::lock_guard guard(mutex);
+    sticky_flush(kStickyFrameEnd);  // (acc_rt_mvr_sticky: never left past the game's frame)
+    state_put_back(kSoFrameEnd);    // (acc_rt_state_once: as the sticky MVR's)
+    early_device_unhook();          // (acc_mvr_late_twins: the game's device is the session's by now)
     {
         hooks::Bypass through;
         end_game_piece(context1.Get());  // (a clear's piece ends before the layer's own work at the frame's end)
         simqvfr::gpu_marks::frame_end(context1.Get(), fs.frame);
         fixation_request();
+        pool_reuse_checks();  // (acc_rt_check: refilled pool buffers read back)
     }
     if constexpr (simqvfr::kDevBuild) {
         const double now = qpc_ms();
@@ -14512,7 +19894,7 @@ void api_focus_frame_end() {
         for (int k = 0; k < 2; ++k) {
             // (Ctrl+Alt+K is the settings trace's marker while acc_settings_trace is on)
             const bool held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
-                              (GetAsyncKeyState(k == 0 ? 'L' : 'K') & 0x8000) && !(k == 1 && focus_trace::on);
+                              (GetAsyncKeyState(k == 0 ? 'L' : 'K') & 0x8000) && !(k == 1 && (focus_trace::on || rtMarkOn));
             if (held && !leafKeyDown[k]) {
                 int& v = leafMipPercent[k];
                 v = v >= 150 ? 0 : v >= 100 ? 50 : v >= 50 ? 150 : 100;
@@ -14624,6 +20006,7 @@ void api_focus_frame_end() {
                               (GetAsyncKeyState('P') & 0x8000);
             if (held && !pDown) {
                 posRemapOn = !posRemapOn;
+                mvr_plan_stale();
                 simqvfr::logf("acc api focus: switch P (frame %llu): MVR's focus pixels at the eye's screen position: %s",
                               static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)), posRemapOn ? "ON" : "off");
                 const int tone = posRemapOn ? 1320 : 440;
@@ -14726,10 +20109,56 @@ void api_focus_frame_end() {
         abLastFrameEnd = now;
         abFrameCpuStart = cpu;
     }
+    rt_frame_end();
 
     frame.fetch_add(1);
     if (windowFrames >= 900) {
         log_vram("now");
+        rt_window_log(static_cast<double>(windowFrames));
+        {  // accprof2's keys at work this window
+            static uint64_t seen[8] = {};
+            const uint64_t now[8] = {roomInputsLooked, roomInputsSkipped, edgeRejected, edgeTried,
+                                     boundMirrorUses, boundMirrorReads, boundMirrorChecked, boundMirrorDiffer};
+            double d[8];
+            for (int k = 0; k < 8; ++k) {
+                d[k] = static_cast<double>(now[k] - seen[k]) / static_cast<double>(windowFrames);
+                seen[k] = now[k];
+            }
+            simqvfr::logf("acc rt accprof2: a frame: room_inputs looked at %.1f views, %.1f skipped (seen this frame); "
+                          "cut_edge_rect %.1f refused at once, %.1f tried; the bound targets kept %.1f draws, read back %.1f%s",
+                          d[0], d[1], d[2], d[3], d[4], d[5],
+                          rtBoundMirrorCheck ? (std::string("; checked ") + std::to_string(now[6] - 0) + " since the start, " +
+                                                std::to_string(now[7]) + " differ").c_str() : "");
+        }
+        if (rtSlackOn) {  // acc_rt_slack: the window's redraws and their time to the flush
+            const double n = static_cast<double>(windowFrames);
+            std::string line = "acc rt slack: a frame";
+            for (int k = 0; k < 2; ++k) {
+                const uint64_t* h = slack.hist[k];
+                const double all = static_cast<double>(h[0] + h[1] + h[2] + h[3]);
+                char b[256];
+                std::snprintf(b, sizeof(b), "; %s %.1f queued, to the flush: < 20 us %.0f%%, 20-100 us %.0f%%, 100 us-1 ms %.0f%%, "
+                              "> 1 ms %.0f%% (by the flush's reason:", k ? "two-eye draws recorded" : "per-eye redraws",
+                              static_cast<double>(slack.queued[k]) / n, all ? 100 * h[0] / all : 0.0, all ? 100 * h[1] / all : 0.0,
+                              all ? 100 * h[2] / all : 0.0, all ? 100 * h[3] / all : 0.0);
+                line += b;
+                for (int w = 0; w < 8; ++w)
+                    if (slack.byWhy[k][w]) {
+                        std::snprintf(b, sizeof(b), " %s %.1f", kFlushWhy[w], static_cast<double>(slack.byWhy[k][w]) / n);
+                        line += b;
+                    }
+                line += ")";
+            }
+            char b[64];
+            std::snprintf(b, sizeof(b), "; flushes %.1f a frame", static_cast<double>(slack.flushes) / n);
+            simqvfr::log_line((line + b).c_str());
+            for (int k = 0; k < 2; ++k) {
+                std::fill(std::begin(slack.hist[k]), std::end(slack.hist[k]), 0);
+                std::fill(std::begin(slack.byWhy[k]), std::end(slack.byWhy[k]), 0);
+                slack.queued[k] = 0;
+            }
+            slack.flushes = 0;
+        }
         if (cutDraws || cutDispatches)
             simqvfr::logf("acc api focus: the cut (%dx%d): %llu draws and %llu dispatches of ACC's drawn in the eyes' corner "
                           "over %u frames, the cut's own hooks %.3f ms a frame; since the start %llu ambiguous values "
@@ -14929,12 +20358,15 @@ void api_focus_frame_end() {
         windowVelocity = windowTranslucent = 0;
         windowEyeDraws = windowEyeDispatches = windowEyeSkipped = windowCbsRewritten = 0;
         windowMs = 0;
+        rtLastCpu = rtLastCut = 0;  // (the A/B's per-frame deltas: the window's sums start from zero again)
     }
 }
 
 void api_focus_stop() {
     hooks::uninstall();
     std::lock_guard guard(mutex);
+    if (rtAbMode == 3 && rtTestStaticDone)  // acccpu3b: the verdict at the session's end too (a run cut short has one)
+        rt5_test_log(rt5_test_facts(true), "the session's end: the whole check");
     focus_trace::stop();
     fixationOn = false;
     fixationDepth.Reset();
@@ -14950,7 +20382,8 @@ void api_focus_stop() {
     uavTwins.clear();
     twinTextures.clear();
     mipTwinEye.clear();
-    fogVolumes.clear();
+    fog_volumes_clear();
+    srv_exact_clear();
     fogFactorIndex = -1;
     fogFactorLogged = false;
     hzbSize[0] = hzbSize[1] = 0;
@@ -15025,7 +20458,16 @@ void api_focus_stop() {
     census = Census{};
     twinCbs.clear();
     rewriteCache.clear();
+    // (the cut set's memos too: their entries are gone. shadowGenerations isn't reset: never repeated)
     cbPool.clear();
+    cbPoolBytes = 0;
+    cbFree.clear();  // (round 4: the let-go buffers, the plans, the sticky state, the reuse checks)
+    cbFreeCount = 0;
+    mvrPlans.clear();
+    mvr_plan_stale();
+    mvrSticky = MvrSticky{};
+    for (ReuseCheck& k : reuseChecks)
+        k = ReuseCheck{};
     focusGrids[0].clear();
     focusGrids[1].clear();
     gridCs.Reset();
@@ -15078,6 +20520,188 @@ bool api_focus_test_picture(ID3D11Device* dev, ID3D11DeviceContext* c, ID3D11Tex
         black[v] = sample.black[v];
     }
     return true;
+}
+
+// Tests (acc_rt_round4_log_test): round 4's logging path run dry, without a device or a game: the A/B's three phases
+// switched as rt_frame_end switches them (rt_ab_switch), each fix's uses counted in its phases, a shader without a twin
+// noted, then the 900-frame lines (rt_round4_log) and the self-check (rt_test_check). The log file holds the lines.
+void api_focus_test_round4_dry_run() {
+    std::lock_guard guard(mutex);
+    rtAbMode = 1;
+    rtAb = true;
+    rtCheck = true;
+    rtBufInfoOn = rtMvrPlanOn = rtMvrStickyOn = rtUploadReuseOn = rtRecordLeanOn = true;
+    lateTwinsOn = false;  // (its default)
+    rtAbClock = rt::AbClock{};
+    rtAbClock.phases = 3;
+    rtPhasesDone = 0;
+    std::memset(rtPhaseUses, 0, sizeof(rtPhaseUses));
+    rtTestStaticDone = rtTestFullDone = false;
+    rtAbTotals[0] = rtAbTotals[1] = rtAbTotals[2] = RtAbTotals{};
+    double t = 1000;
+    for (int step = 0; step < 4; ++step) {  // phases 0, 1, 2, then 0 again: every phase ended once
+        bool switched = false;
+        const int phase = rtAbClock.at(t, switched);
+        if (switched) {
+            if (step > 0) {  // (the phase just ended: its numbers, made up: OFF 13 ms, per draw 12, ON 11)
+                const int ended = (phase + 2) % 3;
+                rtPhase.frames = 900;
+                rtPhase.wallMs = 900 * 30.0;
+                rtPhase.observerMs = 900 * (8.0 - ended);
+                rtPhase.cutMs = 900 * 5.0;
+            }
+            rt_ab_switch(phase);
+        }
+        rtPhaseNow = phase;
+        rt4Now = rt::round4_phase(phase);
+        if (step < 3)  // each fix used where its phase runs it (as the hooks count them)
+            for (int k = 0; k < 6; ++k)
+                if (rt4Now.fixes && (k != 2 || rt4Now.sticky))
+                    phase_use(k);
+        t += rt::AbClock::kPhaseMs;
+    }
+    rtCheckInfo.note(true, "dry run");
+    rtMultiViewSeen = true;
+    rtw.cutBoundDraws = 900 * 1200;  // (on track)
+    rtw.infoSlotLooks = rtw.planHits = rtw.stickyKept = rtw.reuses = rtw.recDraws = 900;
+    rtw.layoutFails = 90;
+    rtw.layoutFailBy[1][2] = 90;
+    NoTwinStat& st = noTwinStats[reinterpret_cast<void*>(static_cast<uintptr_t>(0x1000))];
+    st.draws = 900 * 108;
+    st.prepass = st.draws;
+    st.minCount = 36;
+    st.maxCount = 2376;
+    st.layoutElems = -1;
+    rt_round4_log(900);
+    rtw = RtWindow{};
+}
+
+void api_focus_test_round5_dry_run() {
+    std::lock_guard guard(mutex);
+    rtAbMode = 3;
+    rtAb = true;
+    rtCheck = true;
+    rtExactOn = true;
+    rtClockLeanOn = rtDispatchCutOn = rtUploadTopupOn = rtLayoutFastOn = rtFogKeepOn = rtStateOnceOn = true;
+    rtUploadRingOn = false;
+    rtAbClock = rt::AbClock{};
+    rtAbClock.phases = 3;
+    rtAbClock.phaseMs = rt::kRound5PhaseMs;
+    rt5PhasesDone = 0;
+    std::memset(rt5Uses, 0, sizeof(rt5Uses));
+    rtTestStaticDone = rtTestFullDone = false;
+    rtAbTotals[0] = rtAbTotals[1] = rtAbTotals[2] = RtAbTotals{};
+    double t = 1000;
+    for (int step = 0; step < 4; ++step) {  // phases 0, 1, 2, then 0 again: every phase ended once
+        bool switched = false;
+        const int phase = rtAbClock.at(t, switched);
+        if (switched) {
+            if (step > 0) {  // (the phase just ended: made up, all cuts OFF 13 ms, rounds 1-4 12, round 5 11)
+                const int ended = (phase + 2) % 3;
+                rtPhase.frames = 300;
+                rtPhase.wallMs = 300 * 25.0;
+                rtPhase.observerMs = 300 * (8.0 - ended);
+                rtPhase.cutMs = 300 * 5.0;
+            }
+            rt_ab_switch(phase);
+        }
+        if (step == 3)
+            break;
+        rt5PhaseNow = phase;
+        const rt::Round5Phase p5 = rt::round5_phase(phase);
+        rtCutsNow = p5.cuts;
+        rt5Now = p5.round5;
+        rt5FogKeepNow = p5.fogKeep;
+        rt5StateOnceNow = p5.stateOnce;
+        Rt5Totals& x = rt5Totals[phase];
+        for (int f = 0; f < 300; ++f) {
+            const uint64_t draws = 500 + 4 * static_cast<uint64_t>(f);
+            x.buckets.add(draws, 20.0 + f / 30.0, 13.0 - phase);
+            rtWindowBuckets.add(draws, 20.0 + f / 30.0, 13.0 - phase);
+            ++x.frames;
+            x.draws += draws;
+            x.mvrDraws += draws / 2;
+            x.hooksMs += 13.0 - phase;
+            x.wallMs += 25.0;
+        }
+        for (int k = 0; k < rt::Round5TestFacts::kFixes; ++k)  // each fix used where its phase runs it (as the hooks count them)
+            if (k != 2 && rt::round5_fix_in_phase(k, phase))
+                phase5_use(k);
+        rt_gate_note(0, 0.999);
+        rt_gate_note(3, 0.97, 1.01);
+        {  // acccpu3: the gates by depth band (the far band 5% bright in round 5)
+            RtGateTally& g = rtGates[phase];
+            g.depthBandN[rt::kBandFar] += 100;
+            g.depthBandAgree[rt::kBandFar] += 90;
+            rt::BandSums bs;
+            const float f1[3] = {1.0f, 1.0f, 1.0f}, f2[3] = {1.05f, 1.05f, 1.05f};
+            for (int i = 0; i < 20; ++i)
+                bs.add(rt::kBandFar, phase == 2 ? f2 : f1, f1);
+            g.light.add(bs);
+        }
+        ++rtGates[phase].gateFrames;
+        RtExactTally& e = rtExact[phase];
+        ++e.frames;
+        e.compared += 1200;
+        e.gpu += 1100;
+        e.byPath[kCbPathMemo] += 900;
+        e.byPath[kCbPathLayout] += 300;
+        if (phase == 2) {  // one that differs: its line
+            const float want[2] = {1.0f, 2.0f}, got[2] = {1.0f, 2.5f};
+            exact_differ(phase, kCbPathLayout, false, "a focus view, lights, eye 0, 8 bytes, path layout", want, got, 2);
+        }
+        t += rt::kRound5PhaseMs;
+    }
+    rtCheckInfo.note(true, "dry run");
+    rtCheckRound5.note(true, "dry run");
+    rtMultiViewSeen = true;
+    rtw.cutBoundDraws = 900 * 1200;  // (on track)
+    rtw.dspCount = rtw.dspCut = 900 * 40;
+    rtw.eyeRedraws = 900 * 300;
+    rtw.kindCount[0] = 900 * 4;
+    rtw.soDraws = 900 * 700;  // (acccpu3 change A's line: made up)
+    rtw.soNothingSet = 900 * 500;
+    rtw.soSigSame = 900 * 450;
+    rtw.soOldPutBacks = 900 * 700;
+    rtw.soPutBacks = 900 * 100;
+    rtw.soWhy[kSoSignature] = 900 * 60;
+    rtw.soWhy[kSoRedraw] = 900 * 40;
+    rtw.soFell[kSoFellExact] = 900 * 2;
+    rtCheckState.note(true, "dry run");
+    rtw.fogMade = 900 * 4;  // (acccpu3's lines: made up)
+    {  // acccpu3 own room census: one gate frame, made up (the depth MVR wrote, read once after)
+        rtCensusOn = true;
+        roomCensus.window_reset();
+        roomCensus.frame_begin();
+        static int depthKey = 0, colourKey = 0;
+        const acc::room::TexInfo depth{2080, 832, 19, 1}, colour{2080, 832, 26, 1};
+        roomCensus.bound(&depthKey, depth, true, true);
+        roomCensus.mvr_wrote(&depthKey, depth, true);
+        roomCensus.draw(true, false, false);
+        roomCensus.read(&depthKey, false);
+        roomCensus.bound(&colourKey, colour, false, true);
+        roomCensus.draw(false, true, false);
+        roomCensus.draw(false, false, false);
+        roomCensus.read(&colourKey, true);
+    }
+    rtw.fogKept = 900 * 2;
+    rtw.aoSeen = rtw.aoResampled = 900 * 2;
+    rtw.cbBy[kCallerCutSlot][rt::kClassBox36] = 900 * 355;
+    rtw.cbByRewritten[kCallerCutSlot][rt::kClassBox36] = 900 * 355;
+    boxCensus.frames = 3;
+    boxCensus.calls = 3 * 355;
+    boxCensus.distinctSrc = 3 * 355;
+    {
+        const float a[8] = {1, 2, 3, 4, 5, 6, 7, 8}, c[8] = {1, 2, 3, 4, 5, 6.5f, 7, 8};
+        for (int i = 0; i < 3 * 355; ++i)
+            boxCensus.changed.add(a, c, 8);
+    }
+    stateRepeatFrames = 3;
+    for (int i = 0; i < 30; ++i)
+        stateRepeat[0].add(i < 20 ? 7 : static_cast<uint64_t>(i));
+    rt_round4_log(900);
+    rt_round5_log(900);
+    rtw = RtWindow{};
 }
 
 // The settings resilience trace's side here (api_focus_trace.h): it reads this file's state.

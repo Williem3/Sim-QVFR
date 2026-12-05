@@ -45,7 +45,7 @@ QVFR** starts the game once without it, and the Diagnostics page compares the tw
 | --- | --- | --- |
 | **Le Mans Ultimate** (LMU) | Beta | Steam, version 1.4.2.0. [LMU guide](docs/guides/le-mans-ultimate.md) |
 | **Assetto Corsa EVO** (ACE) | Beta | Steam. Turn off the game's own foveated rendering. [ACE guide](docs/guides/assetto-corsa-evo.md) |
-| **Assetto Corsa Competizione** (ACC) | Beta | Steam, version 1.10.4. Needs a one-time VR setup first. [ACC guide](docs/guides/assetto-corsa-competizione.md) |
+| **Assetto Corsa Competizione** (ACC) | Beta | Steam, version 1.10.4 only (on another version Sim-QVFR stays off until an update). Needs a one-time VR setup first, and DLSS on in ACC's video settings for Sim-QVFR's DLSS. [ACC guide](docs/guides/assetto-corsa-competizione.md) |
 | **X-Plane 12** | Beta | Steam, version 12.4.3-r2. [X-Plane guide](docs/guides/x-plane-12.md) |
 | **American Truck Simulator** (1.62.2.2), **Euro Truck Simulator 2** (1.62.3.3) | Experimental | Steam. [Truck sims guide](docs/guides/truck-simulators.md) |
 | **rFactor 2** (rF2) | Experimental | Steam, in VR through OpenComposite. Tell us how it runs, with a report from the launcher. |
@@ -56,7 +56,7 @@ QVFR** starts the game once without it, and the Diagnostics page compares the tw
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
 | Foveated rendering, eye tracked or fixed | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Headset menu and performance overlay | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Multi-view rendering (fewer passes per frame) | ✅ | ❌ | ✅ | ❌ | ✅ | ❌ |
+| Multi-view rendering (fewer passes per frame) | ✅ | ❌ | ❌ | ❌ | ✅ | ❌ |
 | Foveated DLSS (NVIDIA RTX) | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ |
 | AMD FSR 3.1/4 (other cards) | ✅ | ❌ | ❌ | ❌ | ✅ | ❌ |
 | Frame generation | ✅ | ✅ | Soon | ❌ | Soon | ❌ |

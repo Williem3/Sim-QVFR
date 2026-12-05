@@ -3,6 +3,8 @@
 // configure, still through the "sqvfr.focus_views" extension, mod_ext.h).
 #include "adapter.h"
 
+#include <windows.h>
+
 #include <cstring>
 
 #include "../../mod_api/adapter_mod.h"

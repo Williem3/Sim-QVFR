@@ -977,6 +977,8 @@ std::wstring issue_details(const IssueReport& r) {
         b += L"- **Last crash:** " + r.lastCrash + L"\n";
     if (!r.launchError.empty())  // the game never started: no session to summarise (launch-failed.txt in the zip)
         b += L"- **Last launch failed:** " + r.launchError + L"\n";
+    for (const std::wstring& note : r.gameNotes)  // the game's own lines for reports (ACC: method, DLAA self-check)
+        b += L"- **Game (last session):** " + note + L"\n";
     b += L"\n**Last session**\n```text\n" + without_folders(session_summary_text(rt)) + L"```\n";
     return b;
 }
@@ -991,6 +993,25 @@ std::wstring last_launch_error(const std::wstring& logs, const Identity& who) {
         return L"";
     const size_t end = text.find_first_of("\r\n", at);
     return widen(redact_identity(text.substr(at + 7, end == std::string::npos ? std::string::npos : end - at - 7), who, false));
+}
+
+std::vector<std::wstring> session_report_notes(const std::wstring& logPath) {
+    std::vector<std::wstring> notes;
+    std::string text;
+    if (logPath.empty() || !read_file(logPath, text))
+        return notes;
+    static const char kMark[] = "] report: ";
+    for (size_t at = text.find(kMark); at != std::string::npos && notes.size() < 12; at = text.find(kMark, at + 1)) {
+        const size_t from = at + sizeof(kMark) - 1, end = text.find_first_of("\r\n", from);
+        const std::string line = text.substr(from, (end == std::string::npos ? text.size() : end) - from);
+        const int n = MultiByteToWideChar(CP_UTF8, 0, line.data(), static_cast<int>(line.size()), nullptr, 0);
+        std::wstring w(static_cast<size_t>(n > 0 ? n : 0), L'\0');
+        if (n > 0)
+            MultiByteToWideChar(CP_UTF8, 0, line.data(), static_cast<int>(line.size()), w.data(), n);
+        if (!w.empty() && std::find(notes.begin(), notes.end(), w) == notes.end())
+            notes.push_back(w);
+    }
+    return notes;
 }
 
 std::wstring newest_game_settings(const std::wstring& logs) {

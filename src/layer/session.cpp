@@ -176,6 +176,20 @@ XrResult XRAPI_CALL layerEnumerateViewConfigurationViews(XrInstance instance, Xr
             logf("xrEnumerateViewConfigurationViews type=%d view=%u recommended=%ux%u max=%ux%u samples=%u", type, i,
                  views[i].recommendedImageRectWidth, views[i].recommendedImageRectHeight, views[i].maxImageRectWidth,
                  views[i].maxImageRectHeight, views[i].recommendedSwapchainSampleCount);
+    // A baseline run sized to match a QVFR run's periphery eyes in pixels ([experiment] baseline_match=WxH, written by
+    // the ACC test files from the QVFR run's log): the eye size it got next to the one it is meant to match.
+    if (XR_SUCCEEDED(r) && views && stereo) {
+        const std::wstring ini = experiment_ini();
+        wchar_t match[32] = {};
+        GetPrivateProfileStringW(L"experiment", L"baseline_match", L"", match, 32, ini.c_str());
+        unsigned mw = 0, mh = 0;
+        if (GetPrivateProfileIntW(L"experiment", L"baseline", 0, ini.c_str()) != 0 && swscanf_s(match, L"%ux%u", &mw, &mh) == 2) {
+            const uint32_t w = views[0].recommendedImageRectWidth, h = views[0].recommendedImageRectHeight;
+            const bool same = w == mw && h == mh;
+            logf("experiment: baseline eyes %ux%u, the QVFR run's periphery eyes %ux%u: %s", w, h, mw, mh,
+                 same ? "MATCH" : "DIFFER (the baseline isn't drawing the same pixels: set baseline_eye_scale to match)");
+        }
+    }
     return r;
 }
 

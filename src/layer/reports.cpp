@@ -115,10 +115,10 @@ double report_pacing() {
         outside.push_back(std::max(0.0f, pacing.interval[i] - pacing.wait[i]));
     logf("views4 pacing: display period %.2f ms; ACE frame interval p50 %.2f ms, p90 %.2f, max %.2f (%.1f fps over %zu "
          "frames); in xrWaitFrame p50 %.2f ms, p90 %.2f; outside it p50 %.2f ms, p90 %.2f; frames of 1/2/3/4+ display "
-         "periods %zu/%zu/%zu/%zu",
+         "periods %zu/%zu/%zu/%zu; frame time mean %.2f ms, p95 %.2f",
          pacing.periodMs, at(pacing.interval, 0.5), at(pacing.interval, 0.9), longest, mean > 0 ? 1000 / mean : 0,
          pacing.interval.size(), at(pacing.wait, 0.5), at(pacing.wait, 0.9), at(outside, 0.5), at(outside, 0.9),
-         periods[0], periods[1], periods[2], periods[3]);
+         periods[0], periods[1], periods[2], periods[3], mean, at(pacing.interval, 0.95));
     if (pacing.slowFrames)
         logf("views4 pacing: the runtime gave %llu of these frames a display period of up to %.2f ms (%.0f fps: half "
              "rate or less, its motion smoothing or reprojection), %.1f%% of the session's",
