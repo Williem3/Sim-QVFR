@@ -200,6 +200,7 @@ thread_local Current current;
 }  // namespace
 namespace replay_detail {  // declared in replay_internal.h
 thread_local bool inReplay = false;
+thread_local const char* replayStep = nullptr;
 }  // namespace replay_detail
 namespace {
 thread_local ComPtr<ID3D12CommandAllocator> replayAllocator;
@@ -670,7 +671,16 @@ thread_local uint8_t gpuBatchKind = kStepGame;  // what the batches this thread 
 }  // namespace
 namespace replay_detail {  // declared in replay_internal.h
 // In a list of ours being recorded: a timestamp where `kind` starts.
+const char* step_name(uint8_t kind) {
+    static const char* const names[kStepKinds] = {
+        "scene replay", "one-eye replay", "tiles", "fog", "shadow", "OIT composite", "atmosphere", "refraction (blur)",
+        "MSAA depth/velocity resolve", "post: bloom", "post: DLSS", "post: tonemap", "live periphery copies",
+        "focus culling", "game", "compositor", "gap"};
+    return kind < kStepKinds ? names[kind] : "?";
+}
+
 void gpu_stamp(List* l, uint8_t kind) {
+    replayStep = step_name(kind);
     if (gpuSteps.frame.load(std::memory_order_relaxed) != focus.frame.load(std::memory_order_relaxed))
         return;
     const uint32_t i = gpuSteps.next.fetch_add(1);
@@ -1574,8 +1584,9 @@ void census_log(List* list, const Stream& s) {
 void note_failed_call(const char* call, List* list, HRESULT hr) {
     static std::atomic<int> said{0};
     if (said.fetch_add(1) < 12)
-        logf("replay probe: the game's %s on list %p failed: hr=0x%08lx (our own recording %d, renderdoc.dll %s)", call,
-             static_cast<void*>(list), static_cast<unsigned long>(hr), inReplay ? 1 : 0,
+        logf("replay probe: the game's %s on list %p failed: hr=0x%08lx (our own recording %d%s%s, renderdoc.dll %s)",
+             call, static_cast<void*>(list), static_cast<unsigned long>(hr), inReplay ? 1 : 0,
+             inReplay ? ": our step " : "", inReplay ? (replayStep ? replayStep : "unnamed") : "",
              GetModuleHandleW(L"renderdoc.dll") ? "loaded" : "not loaded");
 }
 

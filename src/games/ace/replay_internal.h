@@ -673,6 +673,10 @@ struct EyeOut {
 // ---- Defined in replay_probe.cpp
 extern ComPtr<ID3D12Device> device;
 extern thread_local bool inReplay;  // our own calls into a list: the hooks pass them through
+// Which of our recordings this thread is in (set by gpu_stamp and the few lists that take no stamp): named in the
+// "Close ... failed" line, so a list of ours the runtime refuses says which step recorded it.
+extern thread_local const char* replayStep;
+const char* step_name(uint8_t kind);
 extern ExecuteFn executeOriginal;
 extern UavFn uavViewOriginal;  // our own UAVs go straight to it (the hook takes focus.lock)
 extern Focus focus;
