@@ -14,6 +14,7 @@ struct PassState {
     unsigned fullScenePassInFrame = 0;
     unsigned drawPassInFrame = 0;
     bool drawnInPass = false;
+ bool auxiliaryPass = false;
     int pendingCompositeEye = -1;
     unsigned long long lastCompositeFrame[2]{~0ull, ~0ull};
 
@@ -22,6 +23,7 @@ struct PassState {
             fullSceneOpen = true;
             ++fullScenePassInFrame;
             drawnInPass = false;
+ auxiliaryPass = false;
         } else if (!full) {
             if (fullSceneOpen && drawnInPass) {
                 if (drawPassInFrame == 2)
@@ -34,14 +36,16 @@ struct PassState {
         }
     }
     // Before every draw: the first draw of a scene pass makes it a drawing pass.
-    void note_draw() {
-        if (fullSceneOpen && !drawnInPass) {
-            drawnInPass = true;
-            ++drawPassInFrame;
-        }
-    }
-    bool real_eye_pass() const {
-        return fullSceneOpen && drawnInPass && drawPassInFrame >= 1 && drawPassInFrame <= 5;
+    void note_draw(bool countAsEyePass = true) {
+ if (fullSceneOpen && !drawnInPass) {
+ drawnInPass = true;
+ auxiliaryPass = !countAsEyePass;
+ if (countAsEyePass)
+  ++drawPassInFrame;
+ }
+ }
+ bool real_eye_pass() const {
+        return fullSceneOpen && drawnInPass && !auxiliaryPass && drawPassInFrame >= 1 && drawPassInFrame <= 5;
     }
     int eye_for_current_pass() const {
         const unsigned p = drawPassInFrame;
@@ -61,6 +65,7 @@ struct PassState {
         fullScenePassInFrame = 0;
         drawPassInFrame = 0;
         drawnInPass = false;
+ auxiliaryPass = false;
     }
 };
 
