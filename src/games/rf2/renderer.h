@@ -196,10 +196,20 @@ public:
     // without a twin is the game's own.
     void draw(ID3D11DeviceContext* c, ch::Entry entry) {
         census_.note_draw();
-        pass_.note_draw();
-        if (pass_.fullSceneOpen)
-            ++passDraws_[pass_.fullScenePassInFrame < 15 ? pass_.fullScenePassInFrame : 15];
-        restore_ = Restore::none;
+ D3D11_VIEWPORT earlyViewport{};
+ UINT earlyViewports = 1;
+ c->RSGetViewports(&earlyViewports, &earlyViewport);
+ const bool firstDrawInPass = pass_.fullSceneOpen && !pass_.drawnInPass;
+ const bool auxiliary2048x128 =
+  firstDrawInPass && pass_.drawPassInFrame == 0 &&
+  earlyViewports && earlyViewport.Width == 2048.0f && earlyViewport.Height == 128.0f;
+ pass_.note_draw(!auxiliary2048x128);
+ if (auxiliary2048x128)
+  simqvfr::logf("rf2 auxiliary pass: physical=%u viewport=2048x128 ignored for eye-pass order",
+   pass_.fullScenePassInFrame);
+ if (pass_.fullSceneOpen)
+  ++passDraws_[pass_.fullScenePassInFrame < 15 ? pass_.fullScenePassInFrame : 15];
+ restore_ = Restore::none;
         if (!pass_.real_eye_pass() || !atlas_.valid() || backend_ == MultiView::none)
             return;
         stats_.note_draw();

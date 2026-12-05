@@ -141,6 +141,21 @@ void pass_checks() {
     PassState q;
     run(q, 10, (1u << 2) | (1u << 3) | (1u << 5) | (1u << 7) | (1u << 9), left, right, composed);
     check(left == 3 && right == 2 && composed == 1, "passes: an empty pass before the right eye (drawing 2, 3, 5, 7, 9) changes nothing");
+ PassState r;
+ r.note_full_scene_bind(true);
+ r.note_draw(false);
+ check(!r.real_eye_pass() && r.drawPassInFrame == 0, "passes: an initial auxiliary drawing pass is not an eye pass");
+ r.note_full_scene_bind(false);
+ r.note_full_scene_bind(true);
+ r.note_draw(false);
+ check(!r.real_eye_pass() && r.drawPassInFrame == 0, "passes: consecutive initial auxiliary passes stay outside eye order");
+ r.note_full_scene_bind(false);
+ r.note_full_scene_bind(true);
+ r.note_draw();
+ check(r.real_eye_pass() && r.eye_for_current_pass() == 0 && r.drawPassInFrame == 1,
+  "passes: the first real drawing pass after auxiliaries starts the left eye");
+ r.frame_end();
+ check(!r.auxiliaryPass, "passes: a frame end clears the auxiliary-pass state");
 }
 }  // namespace
 
