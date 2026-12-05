@@ -20,6 +20,7 @@
 #include "periphery_dlaa.h"
 #include "room_plan.h"
 #include "fixation.h"
+#include "gates.h"
 #include "mesh_passes.h"
 #include "view_share.h"
 #include "views.h"
@@ -230,13 +231,23 @@ public:
     // The four views: the layer composes ACC's instanced stereo pairs, each eye a column of its outer view over its focus
     // view (views.cpp); the API route: our own focus views in an atlas.
     bool qvfr_eye_columns() const override { return fourViews_; }
+    // The four views' gates (acc_focus / acc_copies): ACC's own image of the four views at xrEndFrame (gates.h)
+    bool qvfr_copies_layout(const wchar_t* ini) const override { return fourViews_ && gate_run(ini).copies; }
+    bool qvfr_wants_game_image() const override { return fourViews_ && gates_on(); }
+    void qvfr_game_image(ID3D11Texture2D* image, const int (&rects)[4][4]) override {
+        if (fourViews_)
+            gates_image(image, rects);
+    }
     void instance_created(const wchar_t* ini, const wchar_t*) override {
         if (!fourViews_)
             return;
         fixes_ = views_fixes(ini);
         view_share_set_observed(GetPrivateProfileIntW(L"experiment", L"acc_view_share_observed", 1, ini) != 0);
-        passProbe_ = pass_probe_config(ini);
-        view_pass_probe_set(GetPrivateProfileIntW(L"experiment", L"acc_view_pass_probe", 0, ini) != 0);  // acc_pass_probe, the measurement keys (mesh_passes.h)
+        passProbe_ = pass_probe_config(ini);  // acc_pass_probe, the measurement keys (mesh_passes.h)
+        view_pass_probe_set(GetPrivateProfileIntW(L"experiment", L"acc_view_pass_probe", 0, ini) != 0);
+        gates_ = gate_run(ini);               // acc_focus: the focus gate (gates.h), run 2's picture check
+        if (gates_.on())
+            gates_start(gates_);
         view_share_configure(GetPrivateProfileIntW(L"experiment", L"acc_ssr_share", 1, ini) != 0,
                              GetPrivateProfileIntW(L"experiment", L"acc_ao_share", 1, ini) != 0,
                              GetPrivateProfileIntW(L"experiment", L"acc_bloom_share", 1, ini) != 0);
@@ -564,6 +575,7 @@ private:
     bool fourViewsRefused_ = false;  // ... asked, but another ACC build: the API route, the player told (d3d11_session)
     ViewsFixes fixes_;               // [experiment] acc_* fixes of the four views (views.h)
     PassProbeConfig passProbe_;      // acc_pass_probe / acc_focus_skip / acc_gather_clear (mesh_passes.h)
+    GateRun gates_;                  // acc_focus / acc_copies (gates.h)
 };
 
 }  // namespace
