@@ -559,8 +559,8 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
             add({MenuItem::LeafEdgesTrees, MenuItem::LeafEdgesFences});
         if (l.optimize)
             items.push_back(MenuItem::Optimize);
-        if (l.apiDlss)  // the API path's DLSS: the focus views' mode and preset, live (the periphery: F, fixed)
-            add({MenuItem::HeadDlss, MenuItem::DlssFocusMode, MenuItem::DlssFocusPreset});
+        if (l.apiDlss)  // ACC's DLSS (four views; its API route): the focus views' mode and the two presets, live
+            add({MenuItem::HeadDlss, MenuItem::DlssFocusMode, MenuItem::DlssFocusPreset, MenuItem::DlssEyePreset});
         if (l.ownDlss) {
             add({MenuItem::HeadDlss, MenuItem::DlssOn});
             // AMD FSR has no NGX presets: their rows go while it runs the views. The Upscaler row: an RTX PC where the

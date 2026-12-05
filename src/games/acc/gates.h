@@ -25,9 +25,13 @@ struct GateRun {
     // gate_ab_contact=1 (focus gate): the samples take turns at contact shadows off (views.h
     // ViewsFixes::contactShadowsOff) and on, each state's flips summed up at the end.
     bool abContact = false;
+    // gate_save_sample=N (0: none): sample N's images saved too (1-based), within range or not: a picture of a passing
+    // sample on track for a person to look at (run 2c), not only the first and the out-of-range ones.
+    int saveSample = 0;
     bool on() const { return copies || focus; }
 };
-// [experiment] acc_copies / acc_focus, gate_first, gate_every, gate_samples, gate_hotkey, exit_when_done.
+// [experiment] acc_copies / acc_focus, gate_first, gate_every, gate_samples, gate_hotkey, exit_when_done,
+// gate_save_sample.
 GateRun gate_run(const wchar_t* ini);
 
 void gates_start(const GateRun& run);

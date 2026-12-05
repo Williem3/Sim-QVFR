@@ -32,7 +32,7 @@ unsigned long long endFrames = 0;
 bool savedOut[2] = {};  // each eye's first out-of-range sample saved (besides the first sample)
 // The images of a sample: the first one, and each eye's first out of range.
 bool save_now(int eye, bool within) {
-    if (taken == 0)
+    if (taken == 0 || taken + 1 == cfg.saveSample)
         return true;
     if (within || savedOut[eye])
         return false;
@@ -259,6 +259,7 @@ GateRun gate_run(const wchar_t* ini) {
     g.hotkey = GetPrivateProfileIntW(L"experiment", L"gate_hotkey", 1, ini) != 0;
     g.exitWhenDone = GetPrivateProfileIntW(L"experiment", L"exit_when_done", 0, ini) != 0;
     g.abContact = g.focus && GetPrivateProfileIntW(L"experiment", L"gate_ab_contact", 0, ini) != 0;
+    g.saveSample = static_cast<int>(GetPrivateProfileIntW(L"experiment", L"gate_save_sample", 0, ini));
     return g;
 }
 
