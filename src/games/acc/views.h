@@ -75,9 +75,12 @@ bool views_view_rect(int view, int (&rect)[4]);
 bool views_output_rect(int view, int (&rect)[4]);
 // Sim-QVFR's DLSS on the focus views: the focus pair rendered at `fraction` of its output size each way (the focus mode:
 // 1 DLAA, 0.77, 0.67, 0.58, 0.5), inside the rects UE gave it (views_map.h focus_render_rects), both views or neither
-// each frame; 0 or 1: as UE sizes them. ACC's family must render at 1.0 (its DLSS query answered render = output:
+// each frame; 1: on at DLAA (UE's rects as they are); 0: off. ACC's family must render at 1.0 (its DLSS query answered render = output:
 // periphery_dlaa.h) for the eyes to be DLAA; a rect only ever shrinks. From the next frame UE sets up; any thread.
 void views_set_focus_render(double fraction);
+// One frame with the focus views 2 pixels narrower, so ACC's DLSS remakes their features (with presets set since: a
+// preset alone doesn't change their size). Only while views_set_focus_render is on.
+void views_focus_render_renew();
 // The four views are patched in and views 2-3 narrowed to a focus box (not copies of the eyes).
 bool views_focused();
 // Every xrEndFrame: which passes UE asked for, logged every 900 frames.

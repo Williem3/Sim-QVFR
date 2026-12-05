@@ -16,6 +16,7 @@
 #include "../../engine/context_hooks.h"
 #include "../../engine/ngx_common.h"
 #include "../../log.h"
+#include "views.h"
 
 #if defined(SIM_QVFR_NGX)
 #include <nvsdk_ngx_params.h>
@@ -95,6 +96,18 @@ PeripheryDlaaEval periphery_dlaa_last_eval() {
 
 std::atomic<int> answerMode{1};
 void periphery_dlaa_mode(int mode) { answerMode = mode; }
+// Four views (periphery_dlaa_four_views)
+std::atomic<bool> fourViews{false};
+std::atomic<int> fourEyePreset{0}, fourFocusPreset{0};
+std::atomic<unsigned> fourLogged{0};
+void periphery_dlaa_four_views(bool on, int eyePreset, int focusPreset) {
+    fourEyePreset = eyePreset;
+    fourFocusPreset = focusPreset;
+    if (fourViews.exchange(on) != on || on)
+        simqvfr::logf("acc four views dlss: %s (eye preset %d, focus preset %d; the next features ACC makes)",
+                      on ? "Sim-QVFR's DLAA on the eyes and DLSS on the focus views" : "off: ACC's features as it makes them",
+                      eyePreset, focusPreset);
+}
 // R2's room (option B, 2026-11-26): ACC's render size answered this many percent of its output (0 or 100: the
 // output), so UE makes its targets before its DLSS that much larger on both axes (probe 2026-11-26 02:47: at 170%
 // eyes 2205x1772 in 4416x1772 targets for a 1297x1042 output, the output and the post chain unchanged). The cut
@@ -234,7 +247,47 @@ NVSDK_NGX_Result allocateHook(Bag** out) {
 }
 
 // ACC's features: one rendered at its output size is made with DLAA's quality value (its preset then DLAA's).
+// Four views: each feature by its role (periphery_dlaa_four_views); NGX's answer logged, a refused focus feature's views
+// back to UE's size.
+NVSDK_NGX_Result create_four_views(ID3D11DeviceContext* c, NVSDK_NGX_Feature feature, Bag* bag, NVSDK_NGX_Handle** out) {
+    const unsigned ow = get_ui(bag, NVSDK_NGX_Parameter_OutWidth), oh = get_ui(bag, NVSDK_NGX_Parameter_OutHeight);
+    const unsigned w = get_ui(bag, NVSDK_NGX_Parameter_Width), h = get_ui(bag, NVSDK_NGX_Parameter_Height);
+    const int quality = get_i(bag, NVSDK_NGX_Parameter_PerfQualityValue);
+    int eyeRect[4] = {}, focusRect[4] = {};
+    views_output_rect(0, eyeRect);
+    views_output_rect(2, focusRect);
+    const int eyeOut[2] = {eyeRect[2], eyeRect[3]}, focusOut[2] = {focusRect[2], focusRect[3]};
+    const DlssFeatureRole role = dlss_feature_role(w, h, ow, oh, eyeOut, focusOut);
+    const DlssFeatureMake m = dlss_feature_make(role, w, h, ow, oh, fourEyePreset.load(), fourFocusPreset.load());
+    if (m.change) {
+        bag->Set(NVSDK_NGX_Parameter_PerfQualityValue, m.quality);
+        if (m.preset) {
+            bag->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality, m.preset);
+            bag->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, m.preset);
+        }
+    }
+    featuresMade.fetch_add(1);
+    featuresDlaa.fetch_add(m.dlaa ? 1 : 0);
+    const NVSDK_NGX_Result r = createOriginal(c, feature, bag, out);
+    const char* roleName = role == DlssFeatureRole::Eye ? "an eye" : role == DlssFeatureRole::Focus ? "a focus view" : "an unknown view";
+    if (fourLogged.fetch_add(1) < 64 || !ok(r))
+        simqvfr::logf("acc four views dlss: feature for %s: render %ux%u -> output %ux%u, %s, quality %d -> %d, preset %u%s; "
+                      "NGX 0x%08x%s",
+                      roleName, w, h, ow, oh,
+                      !m.change ? "left as ACC made it" : m.dlaa ? "DLAA" : "super resolution",
+                      quality, m.change ? m.quality : quality, m.preset, m.preset ? "" : " (NGX's default)",
+                      static_cast<unsigned>(r), ok(r) ? "" : " -- REFUSED");
+    if (!ok(r) && role == DlssFeatureRole::Focus && !m.dlaa) {
+        views_set_focus_render(0);
+        simqvfr::logf("acc four views dlss: NGX refused the focus views' feature at %ux%u -> %ux%u: the focus views back to "
+                      "their full size (DLAA) for this launch", w, h, ow, oh);
+    }
+    return r;
+}
+
 NVSDK_NGX_Result createHook(ID3D11DeviceContext* c, NVSDK_NGX_Feature feature, Bag* bag, NVSDK_NGX_Handle** out) {
+    if (feature == NVSDK_NGX_Feature_SuperSampling && bag && !ownDepth && fourViews.load())
+        return create_four_views(c, feature, bag, out);
     if (feature == NVSDK_NGX_Feature_SuperSampling && bag && !ownDepth) {
         const unsigned ow = get_ui(bag, NVSDK_NGX_Parameter_OutWidth), oh = get_ui(bag, NVSDK_NGX_Parameter_OutHeight);
         const int quality = get_i(bag, NVSDK_NGX_Parameter_PerfQualityValue);

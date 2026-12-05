@@ -130,6 +130,9 @@ std::atomic<std::uint64_t> focusRenderWritten{0}, focusRenderUnchanged{0}, focus
 std::atomic<int> focusRenderSize[2] = {0, 0};   // the last size written (width, height)
 std::atomic<int> focusRenderLogged[2] = {0, 0}; // ... and logged
 std::atomic<bool> focusRenderRefusedLogged{false}, focusRenderFamilyLogged{false};
+// views_focus_render_renew: one frame with the focus views 2 pixels narrower, so ACC's DLSS remakes their features
+// (it does when a view's render size changes) with the presets set since, then the next at their size again.
+std::atomic<int> focusRenderRenew{0};
 void focus_render(const int* rect) {
     const int permille = focusRenderPermille.load(std::memory_order_relaxed);
     if (permille <= 0)
@@ -155,7 +158,14 @@ void focus_render(const int* rect) {
                           "rects kept (logged once, counted every 900 frames)", permille / 1000.0, why ? why : "?");
         return;
     }
-    if (answer == FocusRender::Unchanged) {
+    const bool renew = focusRenderRenew.load(std::memory_order_relaxed) > 0 && out[0][2] - out[0][0] > kFocusRenderMin + 2;
+    if (renew) {
+        focusRenderRenew.fetch_sub(1, std::memory_order_relaxed);
+        for (int v = 0; v < 2; ++v)
+            out[v][2] -= 2;
+        simqvfr::log_line("acc views: focus render: one frame 2 px narrower, so ACC's DLSS remakes the focus views' "
+                          "features with the presets set since");
+    } else if (answer == FocusRender::Unchanged) {
         focusRenderUnchanged.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -1121,7 +1131,8 @@ bool views_view_rect(int view, int (&rect)[4]) {
 }
 
 void views_set_focus_render(double fraction) {
-    const int permille = fraction > 0 && fraction < 0.999 ? static_cast<int>(std::lround(std::clamp(fraction, 0.25, 1.0) * 1000)) : 0;
+    // (1.0: on at DLAA, UE's rects left as they are but views_focus_render_renew still works; 0: off)
+    const int permille = fraction > 0 ? static_cast<int>(std::lround(std::clamp(fraction, 0.25, 1.0) * 1000)) : 0;
     if (focusRenderPermille.exchange(permille) != permille) {
         focusRenderRefusedLogged = false;
         if (permille)
@@ -1131,6 +1142,8 @@ void views_set_focus_render(double fraction) {
             simqvfr::log_line("acc views: focus render off: the focus views as UE sizes them, from the next frame");
     }
 }
+
+void views_focus_render_renew() { focusRenderRenew.store(1, std::memory_order_relaxed); }
 
 bool views_focused() { return started.load(std::memory_order_relaxed) && focusX.load(std::memory_order_relaxed) > 0; }
 

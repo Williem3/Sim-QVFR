@@ -75,4 +75,48 @@ void periphery_dlaa_answer(bool on, unsigned w, unsigned h, unsigned& rw, unsign
 // [experiment] acc_periphery_dlaa: 1 render = output, 2 one part in a thousand under it (before the watch starts).
 void periphery_dlaa_mode(int mode);
 
+// Four views (views.cpp; ACC's one method): ACC's DLSS makes a feature per view, and the query's render = output answer
+// puts its whole family at 1.0, so the eyes render at their output size (DLAA) and the focus views at the size
+// views_set_focus_render gives them (super resolution at Sim-QVFR's focus mode, or DLAA at 1.0). Each feature ACC makes
+// is told apart by its output size (an eye's or a focus view's: views_output_rect) and made as Sim-QVFR's DLSS settings
+// ask: quality MaxQuality (its render range 50-100% of the output), the eyes with `eyePreset`, the focus views with
+// `focusPreset` (0: NGX's default for the mode). A focus feature NGX refuses: the focus views back to UE's size
+// (views_set_focus_render(0)), logged, so they render at full size rather than not at all. Presets apply to the next
+// features ACC makes (the adapter has the focus views' remade: views_focus_render_renew). `on` false: ACC's features as
+// the API path makes them (DLAA at render = output, else unchanged).
+void periphery_dlaa_four_views(bool on, int eyePreset, int focusPreset);
+
+// Pure, for the tests: a feature's role by its output size, and how it is made.
+enum class DlssFeatureRole { Unknown, Eye, Focus };
+// (Eyes and focus views one output size, a periphery as dense as the focus box: a feature rendered below its output is
+// a focus view's, one at it an eye's; at focus DLAA both are made alike but for the preset, the eye's taken.)
+inline DlssFeatureRole dlss_feature_role(unsigned w, unsigned h, unsigned ow, unsigned oh, const int (&eyeOut)[2],
+                                         const int (&focusOut)[2]) {
+    if (!ow || !oh)
+        return DlssFeatureRole::Unknown;
+    const bool eye = static_cast<int>(ow) == eyeOut[0] && static_cast<int>(oh) == eyeOut[1];
+    const bool focus = static_cast<int>(ow) == focusOut[0] && static_cast<int>(oh) == focusOut[1];
+    if (eye && focus)
+        return w < ow || h < oh ? DlssFeatureRole::Focus : DlssFeatureRole::Eye;
+    return eye ? DlssFeatureRole::Eye : focus ? DlssFeatureRole::Focus : DlssFeatureRole::Unknown;
+}
+struct DlssFeatureMake {
+    bool change = false;  // the bag rewritten (quality and preset)
+    bool dlaa = false;    // render = output
+    int quality = 0;      // NVSDK_NGX_PerfQuality_Value (MaxQuality 2)
+    unsigned preset = 0;  // the Quality hint (0: left as ACC set it)
+};
+inline DlssFeatureMake dlss_feature_make(DlssFeatureRole role, unsigned w, unsigned h, unsigned ow, unsigned oh,
+                                         int eyePreset, int focusPreset) {
+    DlssFeatureMake m;
+    if (role == DlssFeatureRole::Unknown || !w || !h || w > ow || h > oh)
+        return m;  // (render above output: the room, the API path's)
+    m.change = true;
+    m.dlaa = w == ow && h == oh;
+    m.quality = 2;  // MaxQuality: DLAA at render = output, its range 50-100% of the output below it
+    const int preset = role == DlssFeatureRole::Eye ? eyePreset : focusPreset;
+    m.preset = preset > 0 ? static_cast<unsigned>(preset) : 0;
+    return m;
+}
+
 }  // namespace acc

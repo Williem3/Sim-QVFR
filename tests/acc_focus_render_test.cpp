@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "games/acc/periphery_dlaa.h"
 #include "games/acc/views_map.h"
 
 namespace {
@@ -105,10 +106,36 @@ void refusals() {
           "views smaller than the floor stay at UE's size");
 }
 
+// ACC's features in four views (periphery_dlaa.h): told apart by output size, eyes DLAA with the eye preset, focus
+// views super resolution (or DLAA at 1.0) with the focus preset, NGX's default kept at preset 0.
+void feature_rules() {
+    using acc::DlssFeatureRole;
+    const int eye[2] = {1037, 833}, focus[2] = {1941, 1559};
+    check(acc::dlss_feature_role(1037, 833, 1037, 833, eye, focus) == DlssFeatureRole::Eye &&
+              acc::dlss_feature_role(1294, 1040, 1941, 1559, eye, focus) == DlssFeatureRole::Focus &&
+              acc::dlss_feature_role(1000, 833, 1000, 833, eye, focus) == DlssFeatureRole::Unknown &&
+              acc::dlss_feature_role(0, 0, 0, 0, eye, focus) == DlssFeatureRole::Unknown,
+          "features told apart by their output size");
+    const int same[2] = {1037, 833};
+    check(acc::dlss_feature_role(1037, 833, 1037, 833, same, same) == DlssFeatureRole::Eye &&
+              acc::dlss_feature_role(692, 556, 1037, 833, same, same) == DlssFeatureRole::Focus,
+          "eyes and focus views one size: below its output a focus view's, at it an eye's");
+    const acc::DlssFeatureMake e = acc::dlss_feature_make(DlssFeatureRole::Eye, 1037, 833, 1037, 833, 11, 13);
+    check(e.change && e.dlaa && e.quality == 2 && e.preset == 11, "an eye at its output size: DLAA, the eye preset (K)");
+    const acc::DlssFeatureMake f = acc::dlss_feature_make(DlssFeatureRole::Focus, 1294, 1040, 1941, 1559, 11, 13);
+    check(f.change && !f.dlaa && f.quality == 2 && f.preset == 13, "a focus view at Quality: super resolution, the focus preset (M)");
+    const acc::DlssFeatureMake d = acc::dlss_feature_make(DlssFeatureRole::Focus, 1941, 1559, 1941, 1559, 11, 0);
+    check(d.change && d.dlaa && d.preset == 0, "a focus view at DLAA, preset Default: NGX's default kept");
+    check(!acc::dlss_feature_make(DlssFeatureRole::Unknown, 692, 556, 1037, 833, 11, 13).change &&
+              !acc::dlss_feature_make(DlssFeatureRole::Eye, 2000, 900, 1037, 833, 11, 13).change,
+          "unknown views and render above output: left as ACC made them");
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN(int, char**) {
     refusals();
+    feature_rules();
     Tally t;
     const double natives[][2] = {{1440, 1600}, {1832, 1920}, {2448, 2448}, {3120, 3120}, {4000, 3600}};
     const double modes[] = {1.0, 0.77, 0.67, 0.58, 0.5};
