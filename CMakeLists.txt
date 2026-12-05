@@ -1333,6 +1333,12 @@ sim_qvfr_test(acc_views_test tests/acc_views_test.cpp)
 target_include_directories(acc_views_test PRIVATE src ${THIRD_PARTY}/openxr/include)
 target_compile_definitions(acc_views_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(acc_views_test PRIVATE /W4 /permissive- /utf-8)
+# Offline check of Sim-QVFR's DLSS on ACC's focus views in four views (tests/acc_focus_render_test.cpp,
+# games/acc/views_map.h focus_render_rects): every periphery x box x density up to 400% x focus mode gives valid rects.
+sim_qvfr_test(acc_focus_render_test tests/acc_focus_render_test.cpp)
+target_include_directories(acc_focus_render_test PRIVATE src ${THIRD_PARTY}/openxr/include)
+target_compile_definitions(acc_focus_render_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(acc_focus_render_test PRIVATE /W4 /permissive- /utf-8)
 
 # Offline check of ACC's focus View synthesis (tests/acc_focus_view_test.cpp); with a folder, the API probe's saved View
 # buffers through the identity remap (the game's data: local).

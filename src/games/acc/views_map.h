@@ -7,6 +7,9 @@
 // as Epic's 4.26 OpenXR plugin maps them for quad views (pass = eSSP_LEFT_EYE + view).
 #pragma once
 
+#include <algorithm>
+#include <cmath>
+
 #include "../../quad/focus_turn.h"
 #include "../../quad/views4_layout.h"
 #include "../adapter.h"
@@ -102,6 +105,61 @@ inline int match_layout(const HandedLayout* layouts, int count, const int (&fina
             return i;
     }
     return -1;
+}
+
+// Sim-QVFR's DLSS on the focus views (four views, views_set_focus_render): ACC's family renders at 1.0 (the eyes at
+// their output size, DLAA), and the focus pair's ViewRects are made smaller inside the ones UE gave them, so ACC's
+// DLSS upscales them to their output at the focus mode. UE sized its targets from its own rects already
+// (ComputeFamilySize runs before SetFinalViewRect), so a rect only ever shrinks: never past UE's own.
+// `ue`: the focus pair's rects as UE set them (min x, min y, max x, max y; left then right); `output`: their output
+// rects (x, y, width, height; AdjustViewRect's); `fraction`: the mode's share of the output each way.
+// Each view keeps UE's top-left; both views one size (an instanced pair draws them at one width); each axis even, at
+// least kFocusRenderMin (or UE's own if that is smaller), never larger than UE's (an axis UE already made that small
+// keeps UE's size, odd or not). Answer: Written (out set), Unchanged (out =
+// ue: fraction 1, or UE's already as small), or Refused (`why` says which input; nothing to write).
+inline constexpr int kFocusRenderMin = 64;
+enum class FocusRender { Written, Unchanged, Refused };
+inline FocusRender focus_render_rects(const int (&ue)[2][4], const int (&output)[2][4], double fraction, int (&out)[2][4],
+                                      const char** why = nullptr) {
+    const auto refuse = [&](const char* w) {
+        if (why)
+            *why = w;
+        return FocusRender::Refused;
+    };
+    for (int v = 0; v < 2; ++v)
+        for (int i = 0; i < 4; ++i)
+            out[v][i] = ue[v][i];
+    if (!(fraction > 0.0) || !(fraction <= 1.0))
+        return refuse("the fraction isn't in (0, 1]");
+    int ueW = 0, ueH = 0, outW = 0, outH = 0;
+    for (int v = 0; v < 2; ++v) {
+        const int w = ue[v][2] - ue[v][0], h = ue[v][3] - ue[v][1];
+        if (ue[v][0] < 0 || ue[v][1] < 0 || w <= 0 || h <= 0)
+            return refuse("a focus view's rect from UE is empty");
+        if (output[v][2] <= 0 || output[v][3] <= 0)
+            return refuse("a focus view's output rect isn't known");
+        ueW = v ? std::min(ueW, w) : w;
+        ueH = v ? std::min(ueH, h) : h;
+        outW = v ? std::min(outW, output[v][2]) : output[v][2];
+        outH = v ? std::min(outH, output[v][3]) : output[v][3];
+    }
+    if (ue[1][0] < ue[0][2])
+        return refuse("the right focus view's rect starts inside the left one's");
+    if (fraction >= 0.999)
+        return FocusRender::Unchanged;
+    const auto size = [](int output, double f, int ueSize) {
+        int s = static_cast<int>(std::lround(output * f)) & ~1;  // even
+        s = std::max(s, std::min(kFocusRenderMin, ueSize));
+        return std::min(s, ueSize);
+    };
+    const int w = size(outW, fraction, ueW), h = size(outH, fraction, ueH);
+    bool changed = false;
+    for (int v = 0; v < 2; ++v) {
+        out[v][2] = ue[v][0] + w;
+        out[v][3] = ue[v][1] + h;
+        changed = changed || out[v][2] != ue[v][2] || out[v][3] != ue[v][3];
+    }
+    return changed ? FocusRender::Written : FocusRender::Unchanged;
 }
 
 // The view tangents (left, right, up, down; OpenXR's: x right, y up) a UE 4.26 projection renders. UE's FMatrix is

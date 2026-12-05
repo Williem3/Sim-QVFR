@@ -1,5 +1,6 @@
 #include "views.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -47,8 +48,10 @@ void count(std::atomic<std::uint64_t> (&calls)[5], int pass) {
 }
 
 int desired_views(void*, bool stereo) { return views_for(stereo); }
-// The renderer's final rect per pass (FIntRect: min x, min y, max x, max y), for the log.
+// The renderer's final rect per pass (FIntRect: min x, min y, max x, max y): what each view renders (after the focus
+// render rewrite, views_set_focus_render), and UE's own before it (one fraction for every view: match_layout's).
 std::atomic<int> finalRect[5][4];
+std::atomic<int> ueFinalRect[5][4];
 // Each pass's output rect as adjust_view_rect placed it (x, y, width, height; width 0: not yet).
 std::atomic<int> outputRect[5][4];
 // The render thread's frame boundary: SetFinalViewRect for the right side pass, once per frame, from the main
@@ -97,24 +100,104 @@ std::atomic<std::uint64_t> temporalSynced{0}, temporalMissed{0};
 // sample index), and the last such difference (focus minus eye).
 std::atomic<std::uint64_t> temporalDiffered{0};
 std::atomic<int> temporalFrameDelta{0}, temporalSampleDelta{0};
-void share_temporal_state(const int* rect) {
+// The family's four FViewInfos from the right focus view's ViewRect (`rect`, as SetFinalViewRect gets it), each checked
+// by its StereoPass: only a four-view family whose views are this array, this view last (as record_rendered checks);
+// another family's right side view (a reflection capture's) has no three FViewInfos before it to read. False: not one.
+bool family_views(const int* rect, unsigned char* (&views)[4]) {
     auto* right = reinterpret_cast<unsigned char*>(const_cast<int*>(rect)) - kViewRect;
-    // Only a four-view family whose views are this array, this view last (as record_rendered checks): another family's
-    // right side view (a reflection capture's) has no three FViewInfos before it to read.
+    if (*reinterpret_cast<const int*>(right + kViewStereoPass) != kPassRightSide)
+        return false;
     const auto* family = *reinterpret_cast<const unsigned char* const*>(right);  // FSceneView::Family
     const auto* const* familyViews =
         family ? *reinterpret_cast<const unsigned char* const* const*>(family) : nullptr;  // Views.Data
-    if (!familyViews || *reinterpret_cast<const int*>(family + 8) != kViews) {  // Views.Num
-        temporalMissed.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    unsigned char* views[4];
+    if (!familyViews || *reinterpret_cast<const int*>(family + 8) != kViews)  // Views.Num
+        return false;
     for (int v = 0; v < 4; ++v) {
         views[v] = right - static_cast<std::ptrdiff_t>(3 - v) * kViewInfoSize;
-        if (familyViews[v] != views[v] || *reinterpret_cast<const int*>(views[v] + kViewStereoPass) != kPassLeft + v) {
-            temporalMissed.fetch_add(1, std::memory_order_relaxed);
-            return;
+        if (familyViews[v] != views[v] || *reinterpret_cast<const int*>(views[v] + kViewStereoPass) != kPassLeft + v)
+            return false;
+    }
+    return true;
+}
+
+// Sim-QVFR's DLSS on the focus views (views_set_focus_render): at the right focus view's final rect, the last of the
+// family's, the focus pair's ViewRects made smaller inside UE's (focus_render_rects), both or neither: the family
+// checked first (family_views), the rule's answer for both views before either is written, so a frame's views never
+// mix fractions. Before set_pair_width reads the right view's new edge for the pair's instanced width, and before
+// InitViews sets each view's jitter and uniforms from its ViewRect.
+std::atomic<int> focusRenderPermille{0};  // 0: off (UE's rects as they are)
+std::atomic<std::uint64_t> focusRenderWritten{0}, focusRenderUnchanged{0}, focusRenderRefused{0};
+std::atomic<int> focusRenderSize[2] = {0, 0};   // the last size written (width, height)
+std::atomic<int> focusRenderLogged[2] = {0, 0}; // ... and logged
+std::atomic<bool> focusRenderRefusedLogged{false}, focusRenderFamilyLogged{false};
+void focus_render(const int* rect) {
+    const int permille = focusRenderPermille.load(std::memory_order_relaxed);
+    if (permille <= 0)
+        return;
+    unsigned char* views[4];
+    const char* why = nullptr;
+    int ue[2][4], output[2][4], out[2][4];
+    FocusRender answer = FocusRender::Refused;
+    if (!family_views(rect, views)) {
+        why = "the four views' family wasn't found from the right focus view (its FViewInfos or their StereoPass)";
+    } else {
+        for (int v = 0; v < 2; ++v) {
+            std::memcpy(ue[v], views[2 + v] + kViewRect, sizeof(ue[v]));
+            for (int i = 0; i < 4; ++i)
+                output[v][i] = outputRect[kPassLeftSide + v][i].load(std::memory_order_relaxed);
         }
+        answer = focus_render_rects(ue, output, permille / 1000.0, out, &why);
+    }
+    if (answer == FocusRender::Refused) {
+        focusRenderRefused.fetch_add(1, std::memory_order_relaxed);
+        if (!focusRenderRefusedLogged.exchange(true))
+            simqvfr::logf("acc views: focus render at %.3f NOT written this frame (nor the other focus view): %s; UE's "
+                          "rects kept (logged once, counted every 900 frames)", permille / 1000.0, why ? why : "?");
+        return;
+    }
+    if (answer == FocusRender::Unchanged) {
+        focusRenderUnchanged.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    for (int v = 0; v < 2; ++v) {
+        std::memcpy(views[2 + v] + kViewRect, out[v], sizeof(out[v]));
+        for (int i = 0; i < 4; ++i)
+            finalRect[kPassLeftSide + v][i].store(out[v][i], std::memory_order_relaxed);
+    }
+    focusRenderWritten.fetch_add(1, std::memory_order_relaxed);
+    const int w = out[0][2] - out[0][0], h = out[0][3] - out[0][1];
+    focusRenderSize[0].store(w, std::memory_order_relaxed);
+    focusRenderSize[1].store(h, std::memory_order_relaxed);
+    if (focusRenderLogged[0].exchange(w) != w || focusRenderLogged[1].exchange(h) != h) {
+        int eye[4];
+        std::memcpy(eye, views[0] + kViewRect, sizeof(eye));
+        simqvfr::logf("acc views: focus render: the focus views drawn %dx%d of their %dx%d output (fraction %.3f; UE's "
+                      "rects %dx%d at %d,%d and %d,%d); eyes %dx%d of %dx%d (%s); written through the views' ViewRects",
+                      w, h, output[0][2], output[0][3], permille / 1000.0, ue[0][2] - ue[0][0], ue[0][3] - ue[0][1],
+                      ue[0][0], ue[0][1], ue[1][0], ue[1][1], eye[2] - eye[0], eye[3] - eye[1],
+                      outputRect[kPassLeft][2].load(), outputRect[kPassLeft][3].load(),
+                      eye[2] - eye[0] == outputRect[kPassLeft][2].load() ? "DLAA: at their output size"
+                                                                          : "NOT at their output size: ACC's DLSS upscales them");
+    }
+    if (!focusRenderFamilyLogged.exchange(true)) {
+        // (d) the memory side: UE sized its scene targets for the family's rects at 1.0
+        int maxX = 0, maxY = 0;
+        for (int v = 0; v < 4; ++v) {
+            int r[4];
+            std::memcpy(r, views[v] + kViewRect, sizeof(r));
+            maxX = std::max(maxX, v >= 2 ? ue[v - 2][2] : r[2]);
+            maxY = std::max(maxY, v >= 2 ? ue[v - 2][3] : r[3]);
+        }
+        simqvfr::logf("acc views: focus render: UE's scene targets hold the family's rects at %dx%d (the views' own "
+                      "union), in a %dx%d output target", maxX, maxY, targetWidth.load(), targetHeight.load());
+    }
+}
+
+void share_temporal_state(const int* rect) {
+    unsigned char* views[4];
+    if (!family_views(rect, views)) {
+        temporalMissed.fetch_add(1, std::memory_order_relaxed);
+        return;
     }
     for (int e = 0; e < 2; ++e) {
         auto* eye = *reinterpret_cast<unsigned char**>(views[e] + kViewState);
@@ -142,8 +225,12 @@ void share_temporal_state(const int* rect) {
 
 void final_view_rect(void*, int pass, const int* rect) {
     if (pass >= 0 && pass < 5)
-        for (int i = 0; i < 4; ++i)
+        for (int i = 0; i < 4; ++i) {
             finalRect[pass][i].store(rect[i], std::memory_order_relaxed);
+            ueFinalRect[pass][i].store(rect[i], std::memory_order_relaxed);
+        }
+    if (pass == kPassRightSide)
+        focus_render(rect);  // (both focus views or neither; before the pair's width is read from the right one)
     set_pair_width(pass, rect);
     if (pass == kPassRightSide && temporalShare.load(std::memory_order_relaxed))
         share_temporal_state(rect);
@@ -431,7 +518,7 @@ void record_rendered(const unsigned char* view) {
         int finals[kViews][4];
         for (int v = 0; v < kViews; ++v)
             for (int i = 0; i < 4; ++i)
-                finals[v][i] = finalRect[kPassLeft + v][i].load(std::memory_order_relaxed);
+                finals[v][i] = ueFinalRect[kPassLeft + v][i].load(std::memory_order_relaxed);  // (one fraction)
         {
             std::lock_guard guard(liveLayouts.mutex);
             int found = match_layout(liveLayouts.handed, liveLayouts.count, finals);
@@ -1033,6 +1120,18 @@ bool views_view_rect(int view, int (&rect)[4]) {
     return true;
 }
 
+void views_set_focus_render(double fraction) {
+    const int permille = fraction > 0 && fraction < 0.999 ? static_cast<int>(std::lround(std::clamp(fraction, 0.25, 1.0) * 1000)) : 0;
+    if (focusRenderPermille.exchange(permille) != permille) {
+        focusRenderRefusedLogged = false;
+        if (permille)
+            simqvfr::logf("acc views: focus render: the focus views at %.3f of their output each way, from the next frame",
+                          permille / 1000.0);
+        else
+            simqvfr::log_line("acc views: focus render off: the focus views as UE sizes them, from the next frame");
+    }
+}
+
 bool views_focused() { return started.load(std::memory_order_relaxed) && focusX.load(std::memory_order_relaxed) > 0; }
 
 // abi.h kHeldCvars: each held at its value, both threads' copies, looked at every frame since ACC's graphics settings
@@ -1100,6 +1199,13 @@ void views_frame_end() {
     for (int pass = 1; pass < 5; ++pass)
         simqvfr::logf("acc views: renderer's final rect for pass %d: %d,%d - %d,%d", pass, finalRect[pass][0].load(),
                     finalRect[pass][1].load(), finalRect[pass][2].load(), finalRect[pass][3].load());
+    if (focusRenderPermille.load(std::memory_order_relaxed) || focusRenderWritten.load() || focusRenderRefused.load())
+        simqvfr::logf("acc views: focus render over the last 900 frames: written %llu, unchanged %llu, refused %llu "
+                      "(fraction %.3f, the focus views %dx%d)",
+                      static_cast<unsigned long long>(focusRenderWritten.exchange(0)),
+                      static_cast<unsigned long long>(focusRenderUnchanged.exchange(0)),
+                      static_cast<unsigned long long>(focusRenderRefused.exchange(0)),
+                      focusRenderPermille.load() / 1000.0, focusRenderSize[0].load(), focusRenderSize[1].load());
     if (pairWidths.load(std::memory_order_relaxed))
         simqvfr::logf("acc views: instanced stereo width per pair: eyes %d, focus views %d (pairs set %llu, missed %llu)",
                     pairWidth[0].load(), pairWidth[1].load(),
