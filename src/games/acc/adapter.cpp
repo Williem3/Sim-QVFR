@@ -96,9 +96,11 @@ double room_factor(const Views4Layout& l, int setting, double maxFactor) {
     return plan_room_factor(l.outer_width(), l.outer_height(), l.focus, l.focusHeight, maxFactor).factor;
 }
 
-// The four views (the player's choice in ACC's tab, "Rendering method"): ACC's own engine draws all four views, its
-// stereo device and code patched at fixed addresses (abi.h), so only the ACC build those addresses were read from:
-// ACC 1.10.4, Steam build 21257365. Any other exe: the API route instead, the player told why.
+// The four views, ACC's one rendering method (Willie, 2026-12-04): ACC's own engine draws all four views, its stereo
+// device and code patched at fixed addresses (abi.h), so only the ACC build those addresses were read from: ACC 1.10.4,
+// Steam build 21257365. Any other exe, or a patch refused at the start (views.cpp): Sim-QVFR off for the launch (ACC's
+// own stereo), the headset's "Sim-QVFR is off" notice and the log saying why. The API route stays in the tree for
+// measurement only: [experiment] acc_rendering_method=api.
 constexpr const char* kFourViewsBuild = "2b2679c269ad710f61ac5c0fe84439799f770c79535378bc98983268c1f937e0";
 // The running exe's SHA-256 (lower-case hex), "" when it can't be read
 std::string exe_sha256() {
@@ -142,10 +144,10 @@ public:
     unsigned hang_watch_s() const override { return 60; }
     bool qvfr_composable() const override { return false; }    // not by the D3D12 compositor:
     bool qvfr_compose_d3d11() const override { return true; }  // ACC is D3D11
-    // ACC's QVFR, the API path (api_focus.h): ACC draws its own two eyes at the periphery's size, the focus views are our
-    // textures (drawn in ACC's own passes by multi-view rendering where it can), and the layer composes the four from our
-    // atlas (built-in compositor or the runtime's). The old 4views path (game memory, instanced stereo pairs each its own
-    // width) went on 2026-11-26: branch deprecate/acc-views4-path. [experiment] acc_api_focus=0 or baseline=1: ACC as is.
+    // ACC's QVFR, the four views (views.cpp, kFourViewsBuild above): ACC's own engine draws all four views in instanced
+    // stereo pairs, the layer composes them. The API path (api_focus.h: ACC's own two eyes, our focus views drawn again at
+    // the D3D11 level) only with [experiment] acc_rendering_method=api, for measurement. [experiment] acc_api_focus=0 or
+    // baseline=1: ACC as is.
     void configure(const wchar_t* ini) override {
         // [experiment] acc_d3d11_debug=1 (development diagnostics): ACC's device made with Direct3D's debug layer, its
         // messages in the log (engine/d3d11_debug.h). Costs frame time.
@@ -157,7 +159,7 @@ public:
         GetPrivateProfileStringW(L"experiment", L"mode", L"off", mode, 32, ini);
         const bool baseline = GetPrivateProfileIntW(L"experiment", L"baseline", 0, ini) != 0;
         const ApiFocusConfig focus = api_focus_config(ini);
-        apiPath_ = focus.on && !baseline && _wcsicmp(mode, L"views4") == 0;
+        const bool qvfrOn = focus.on && !baseline && _wcsicmp(mode, L"views4") == 0;
         // [experiment] acc_baseline_draws (default 1, with baseline=1 only): the game's draws counted a frame ("acc
         // baseline draws:"), to match the baseline's traffic with the QVFR run's (acccpu3)
         baselineDraws_ = baseline && GetPrivateProfileIntW(L"experiment", L"acc_baseline_draws", 1, ini) != 0;
@@ -167,29 +169,34 @@ public:
         // its eyes' viewports, one frame in 300 ("acc native room probe:", acccpu3)
         if (baselineDraws_ && GetPrivateProfileIntW(L"experiment", L"acc_native_probe", 0, ini) != 0)
             api_focus_baseline_probe(ini);
-        // The rendering method (ACC's tab, [mod_acc] rendering_method: "api" or "four_views"), chosen at the game's start
-        if (apiPath_ && rendering_method_four_views(ini)) {
+        // The rendering method: the four views always; [experiment] acc_rendering_method=api (measurement only, not offered
+        // to players): the API route. qvfr_off_test=1 (development builds): neither (the layer reports it and passes through).
+        wchar_t method[16] = {};
+        GetPrivateProfileStringW(L"experiment", L"acc_rendering_method", L"four_views", method, 16, ini);
+        if (!qvfrOn) {
+        } else if (simqvfr::games::qvfr_off_test_start()) {
+            simqvfr::log_line("acc: rendering method: none, [experiment] qvfr_off_test=1 (ACC as is)");
+        } else if (_wcsicmp(method, L"api") == 0) {
+            apiPath_ = true;
+            simqvfr::log_line("acc: rendering method: the API route ([experiment] acc_rendering_method=api, for measurement; "
+                              "not offered to players): no game code");
+        } else {
+            if (_wcsicmp(method, L"four_views") != 0)
+                simqvfr::logf("acc: [experiment] acc_rendering_method=%ls isn't a method (four_views, api): the four views",
+                              method);
             const std::string sha = exe_sha256();
             if (sha == kFourViewsBuild) {
                 fourViews_ = true;
-                apiPath_ = false;
-                simqvfr::log_line("acc: rendering method: four views (the player's choice): ACC's own engine draws the four "
-                                  "views, its game code patched (ACC 1.10.4, Steam build 21257365, the exe's SHA-256 matches); "
-                                  "the API route's hooks stay off this launch");
+                simqvfr::log_line("acc: rendering method: four views: ACC's own engine draws the four views, its game code "
+                                  "patched (ACC 1.10.4, Steam build 21257365, the exe's SHA-256 matches)");
             } else {
-                simqvfr::logf("acc: rendering method: four views asked, but this ACC isn't the build its addresses were read "
-                              "from (the exe's SHA-256 %s, expected %s): the API route this launch",
+                simqvfr::logf("acc: rendering method: none: this ACC isn't the build the four views' addresses were read from "
+                              "(the exe's SHA-256 %s, expected %s): Sim-QVFR off this launch (ACC's own stereo, no foveated "
+                              "rendering); a Sim-QVFR update is needed",
                               sha.empty() ? "unreadable" : sha.substr(0, 16).c_str(), std::string(kFourViewsBuild).substr(0, 16).c_str());
-                fourViewsRefused_ = true;
+                simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::GameBuild,
+                                         "ACC's exe isn't the build the four views were made for (1.10.4, build 21257365)");
             }
-        } else if (apiPath_) {
-            simqvfr::log_line("acc: rendering method: the API route (no game code)");
-        }
-        // [experiment] qvfr_off_test=1 (development builds; games/qvfr_off.h): ACC as is, its start refused (the layer
-        // reports it).
-        if (apiPath_ && simqvfr::games::qvfr_off_test_start()) {
-            simqvfr::log_line("acc: the API path off: [experiment] qvfr_off_test=1");
-            apiPath_ = false;
         }
         if (apiPath_) {
             apiFocusConfig_ = focus;
@@ -464,8 +471,6 @@ public:
         }
     }
     void d3d11_session(ID3D11Device* device) override {
-        if (fourViewsRefused_)  // four views asked on another ACC build: told in the headset (the API route runs)
-            simqvfr::games::game_notice("ACC was updated", "Four views needs a Sim-QVFR update; using the API route", 10000);
         if (fourViews_) {
             view_share_start(device);
             fixation_start(device);
@@ -571,8 +576,7 @@ private:
     ULONGLONG liveChangedAt_ = 0;
     uint32_t offered_[2] = {0, 0};
     ApiFocusConfig apiFocusConfig_;
-    bool fourViews_ = false;         // the four views run this launch (configure: the player's choice, the build matched)
-    bool fourViewsRefused_ = false;  // ... asked, but another ACC build: the API route, the player told (d3d11_session)
+    bool fourViews_ = false;         // the four views run this launch (configure: QVFR on, the build matched)
     ViewsFixes fixes_;               // [experiment] acc_* fixes of the four views (views.h)
     PassProbeConfig passProbe_;      // acc_pass_probe / acc_focus_skip / acc_gather_clear (mesh_passes.h)
     GateRun gates_;                  // acc_focus / acc_copies (gates.h)

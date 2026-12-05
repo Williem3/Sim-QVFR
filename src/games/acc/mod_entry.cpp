@@ -33,14 +33,6 @@ void read_mod_settings() {
     api_focus_set_leaf_edges(trees, fences);
 }
 
-bool rendering_method_four_views(const wchar_t* ini) {
-    if (modHost)
-        return sqvfr::setting_choice(modHost, "rendering_method", "api") == "four_views";
-    wchar_t v[32] = {};
-    GetPrivateProfileStringW(L"mod_acc", L"rendering_method", L"api", v, 32, ini);
-    return _wcsicmp(v, L"four_views") == 0;
-}
-
 const SqvfrMod* mod_entry(const SqvfrHost* host) {
     if (!host || host->abi != SQVFR_ABI_VERSION || !host->gameId || _stricmp(host->gameId, kGame.id) != 0)
         return nullptr;

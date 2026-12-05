@@ -13,8 +13,5 @@ simqvfr::games::GameAdapter& adapter();
 const SqvfrMod* mod_entry(const SqvfrHost* host);
 // ACC's own settings (settings.json: leaf edges) read from the host again, applied when they changed.
 void read_mod_settings();
-// The rendering method chosen in ACC's tab (settings.json "rendering_method"; [mod_acc] of sim-qvfr.ini in a build with
-// ACC built in): true for the four views, false for the API route (the default).
-bool rendering_method_four_views(const wchar_t* ini);
 
 }  // namespace acc

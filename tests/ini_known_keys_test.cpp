@@ -22,6 +22,7 @@ int SIM_QVFR_TEST_MAIN(int, char**) {
           "ACC's gate keys are known");
     check(ini_key_known("focus_percent") && ini_key_known("periphery_scale") && ini_key_known("baseline_eye_scale"),
           "the common [experiment] keys are known");
+    check(ini_key_known("acc_rendering_method"), "ACC's developer key for the API route is known");
     check(ini_key_known("acc_rt_ab") && ini_key_known("acc_rt_light_crop_every"), "the round 5 keys are known");
     // (gate_first / gate_every / gate_samples are real keys again since the four views' focus gate came back,
     // games/acc/gates.cpp: a misspelling of the API route's is the check now)
