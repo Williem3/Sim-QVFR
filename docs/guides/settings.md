@@ -112,7 +112,8 @@ These are off until you turn them on.
   game draws much less for it. With both eyes seeing, leave it at None.
 - **DLSS** (Le Mans Ultimate, Assetto Corsa EVO; NVIDIA RTX) **or FSR** (Le Mans Ultimate, other cards): see the
   [LMU guide](le-mans-ultimate.md#dlss-and-fsr) and the [ACE guide](assetto-corsa-evo.md#good-to-know).
-- **Foveated DLSS** (Assetto Corsa Competizione, NVIDIA RTX): see [ACC Foveated DLSS](acc-foveated-dlss.md).
+- **DLSS** (Assetto Corsa Competizione, NVIDIA RTX): DLAA on your side vision and DLSS on the sharp area, through ACC's
+  own DLSS; see the [ACC guide](assetto-corsa-competizione.md#dlss).
 
 ## Profiles
 

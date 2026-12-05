@@ -78,9 +78,6 @@ bool views_output_rect(int view, int (&rect)[4]);
 // each frame; 1: on at DLAA (UE's rects as they are); 0: off. ACC's family must render at 1.0 (its DLSS query answered render = output:
 // periphery_dlaa.h) for the eyes to be DLAA; a rect only ever shrinks. From the next frame UE sets up; any thread.
 void views_set_focus_render(double fraction);
-// One frame with the focus views 2 pixels narrower, so ACC's DLSS remakes their features (with presets set since: a
-// preset alone doesn't change their size). Only while views_set_focus_render is on.
-void views_focus_render_renew();
 // The family's rendered union: the four views' rects' furthest right and bottom edges (width, height), as UE set them
 // (`asUeSetThem`: before the focus render's rewrite, what UE sized its targets for) or as they render. False before.
 bool views_family_union(int (&size)[2], bool asUeSetThem);

@@ -197,7 +197,11 @@ void notice_game_poll() {
     notice = {};
     osd.uploaded = false;
     notice.durationMs = waiting.ms;
-    notice_set(waiting.title, waiting.lines);
+    // (in the player's language where the text is one of lang\*.ini's: a game's English is the key, as ours is)
+    std::vector<std::wstring> lines;
+    for (const std::wstring& l : waiting.lines)
+        lines.push_back(lang::tr(l));
+    notice_set(lang::tr(waiting.title), lines);
     ours = true;
     logf("notice: a game's: %ls", waiting.title.c_str());
 }

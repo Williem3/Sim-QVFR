@@ -143,7 +143,13 @@ struct IssueReport {
     std::wstring gameSettings;  // the newest launch's game graphics (newest_game_settings); empty: none copied
     std::wstring lastCrash;     // whose the last crash or mod fault was (crash_blame.h last_crash_text); empty: none
     std::wstring launchError;   // why the last launch failed (last_launch_error); empty: it didn't
+    // The last session's notes for a report, from its log (session_report_notes): a game's own lines that matter to a
+    // report (ACC: the rendering method, its DLAA self-check)
+    std::vector<std::wstring> gameNotes;
 };
+// A session log's lines a game wrote for reports ("report: <text>" after the log's time and thread), each text once, in
+// order, at most 12; none for an unreadable log.
+std::vector<std::wstring> session_report_notes(const std::wstring& logPath);
 // The newest run folder's copy of the game's graphics settings (game_settings_snapshot.h), its summary line; empty when
 // the newest launch made none (a game with no reader yet).
 std::wstring newest_game_settings(const std::wstring& logs);

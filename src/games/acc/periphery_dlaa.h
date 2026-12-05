@@ -81,8 +81,8 @@ void periphery_dlaa_mode(int mode);
 // is told apart by its output size (an eye's or a focus view's: views_output_rect) and made as Sim-QVFR's DLSS settings
 // ask: quality MaxQuality (its render range 50-100% of the output), the eyes with `eyePreset`, the focus views with
 // `focusPreset` (0: NGX's default for the mode). A focus feature NGX refuses: the focus views back to UE's size
-// (views_set_focus_render(0)), logged, so they render at full size rather than not at all. Presets apply to the next
-// features ACC makes (the adapter has the focus views' remade: views_focus_render_renew). `on` false: ACC's features as
+// (views_set_focus_render(0)), logged, so they render at full size rather than not at all. A preset changed live remakes
+// the features of its role (below). `on` false: ACC's features as
 // the API path makes them (DLAA at render = output, else unchanged).
 void periphery_dlaa_four_views(bool on, int eyePreset, int focusPreset);
 // A piece four views' DLSS needs didn't come up this launch (logged, the headset told, Sim-QVFR's part off).

@@ -18,7 +18,7 @@
 #include "../../engine/context_hooks.h"
 #include "../../engine/ngx_common.h"
 #include "../../log.h"
-#include "../game_notice.h"
+#include "notices.h"
 #include "views.h"
 
 #if defined(SIM_QVFR_NGX)
@@ -117,7 +117,8 @@ void four_views_failed(const char* what, const char* why) {
     views_set_focus_render(0);
     simqvfr::logf("acc four views dlss: NOT STARTED: %s (%s): ACC's own DLSS runs every view as its menu sets it; Sim-QVFR's "
                   "DLAA and focus DLSS are off this launch", what, why);
-    simqvfr::games::game_notice("Sim-QVFR DLSS didn't start", "ACC's own DLSS runs this launch; see the log", 10000);
+    notice(kNoticeDlssNotStarted, kNoticeDlssNotStartedLine, 10000);
+    simqvfr::logf("report: ACC: Sim-QVFR's DLSS did NOT start (%s): ACC's own DLSS ran", what);
 }
 bool periphery_dlaa_four_views_failed() { return fourFailed.load(); }
 

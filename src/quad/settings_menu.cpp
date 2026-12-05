@@ -1322,6 +1322,10 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
             notes.push_back(lang::tr(L"Preset, working sizes, coverage and order rebuild it: a short stutter"));
         return notes;
     }
+    if (section == MenuItem::HeadDlss && menu.launch.apiDlss && !menu.launch.ownDlss) {  // ACC's DLSS (four views)
+        notes.push_back(lang::tr(L"A preset change restarts DLSS for a moment (a short stutter)"));
+        return notes;
+    }
     if (section == MenuItem::HeadCheeky || section == MenuItem::HeadVision ||
         (section == MenuItem::HeadDlss && !menu.launch.ownDlss))
         return notes;

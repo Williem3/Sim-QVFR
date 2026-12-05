@@ -18,6 +18,7 @@
 #include "../qvfr_off.h"
 #include "api_focus.h"
 #include "game.h"
+#include "notices.h"
 #include "periphery_dlaa.h"
 #include "room_plan.h"
 #include "fixation.h"
@@ -181,6 +182,7 @@ public:
             apiPath_ = true;
             simqvfr::log_line("acc: rendering method: the API route ([experiment] acc_rendering_method=api, for measurement; "
                               "not offered to players): no game code");
+            simqvfr::log_line("report: ACC rendering method: the API route (developer key acc_rendering_method=api)");
         } else {
             if (_wcsicmp(method, L"four_views") != 0)
                 simqvfr::logf("acc: [experiment] acc_rendering_method=%ls isn't a method (four_views, api): the four views",
@@ -190,6 +192,7 @@ public:
                 fourViews_ = true;
                 simqvfr::log_line("acc: rendering method: four views: ACC's own engine draws the four views, its game code "
                                   "patched (ACC 1.10.4, Steam build 21257365, the exe's SHA-256 matches)");
+                simqvfr::log_line("report: ACC rendering method: four views (ACC 1.10.4)");
                 four_views_dlss_config(ini);
             } else {
                 simqvfr::logf("acc: rendering method: none: this ACC isn't the build the four views' addresses were read from "
@@ -198,6 +201,7 @@ public:
                               sha.empty() ? "unreadable" : sha.substr(0, 16).c_str(), std::string(kFourViewsBuild).substr(0, 16).c_str());
                 simqvfr::games::qvfr_off(simqvfr::games::QvfrOffReason::GameBuild,
                                          "ACC's exe isn't the build the four views were made for (1.10.4, build 21257365)");
+                simqvfr::log_line("report: ACC rendering method: none: another ACC build, Sim-QVFR off (an update is needed)");
             }
         }
         if (apiPath_) {
@@ -513,8 +517,7 @@ public:
                     simqvfr::log_line("acc four views dlss: NGX not loaded yet (ACC's DLSS off?); tried again while ACC runs");
             } else if (dlssOffAtLaunch_) {
                 simqvfr::log_line("acc four views dlss: the headset told ACC's DLSS is off (8 s)");
-                simqvfr::games::game_notice("ACC DLSS is off",
-                                            "Turn on DLSS in ACC's video settings for Sim-QVFR's DLAA and focus DLSS", 8000);
+                notice(kNoticeAccDlssOff, kNoticeAccDlssOffLine, 8000);
             }
             view_share_start(device);
             fixation_start(device);
@@ -620,6 +623,8 @@ private:
                 eyesOkLogged_ = true;
                 simqvfr::logf("acc four views dlss: self-check: the eyes render at their output size %dx%d (DLAA)", output[2],
                               output[3]);
+                simqvfr::logf("report: ACC: DLAA self-check passed: the eyes at their output size %dx%d; focus DLSS at %d%%",
+                              output[2], output[3], dlssScale_);
             }
             return;
         }
@@ -630,7 +635,8 @@ private:
                       "DLSS kept its own render size: the query wasn't answered by ours); Sim-QVFR's focus DLSS off",
                       rendered[2], rendered[3], output[2], output[3]);
         views_set_focus_render(0);
-        simqvfr::games::game_notice("Sim-QVFR DLAA isn't running", "ACC's own DLSS upscales the eyes; see the log", 10000);
+        notice(kNoticeDlaaNotRunning, kNoticeDlaaNotRunningLine, 10000);
+        simqvfr::log_line("report: ACC: DLAA self-check FAILED: the eyes below their output size (ACC's DLSS upscaled them)");
     }
     uint64_t eyeCheckFrames_ = 0;
     int eyesShort_ = 0;
