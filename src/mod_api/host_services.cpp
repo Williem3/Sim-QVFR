@@ -748,9 +748,6 @@ double host_fixation_metres(void* f) {
 
 // Frame generation wants a mod's motion vectors this launch: the launch's ini (engine/framegen_wanted.h), else the
 // mods' ini.
-// A test's headset label from a mod (games/qvfr_off.h test_label_set: the layer shows it)
-static void host_test_label(const char* title, const char* line) { simqvfr::games::test_label_set(title, line); }
-
 static int32_t host_framegen_wanted() {
     static const bool wanted = [] {
         const wchar_t* ini = host_ini_path();
@@ -802,7 +799,6 @@ const SqvfrHost& host_table() {
         h.fixation_metres = host_fixation_metres;
         h.qvfr_off_test = host_qvfr_off_test;
         h.framegen_wanted = host_framegen_wanted;
-        h.test_label = host_test_label;
         return h;
     }();
     return host;

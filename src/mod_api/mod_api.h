@@ -628,13 +628,6 @@ typedef struct SqvfrHost {
      * draw them (SqvfrMod::framegen_view) only then. Any thread; the same answer for the whole launch. sqvfr::framegen_wanted
      * (mod.hpp) wraps it. A vector helper (the core making vectors from depth and camera matrices) is planned. */
     int32_t (*framegen_wanted)(void);
-
-    /* ---- Appended to ABI 1 (2026-12-02): a test's headset label ---- */
-
-    /* A test build's headset notice from the mod (an A/B's state, e.g. ACC's [experiment] acc_rt_ab): `title` and `line`
-     * (UTF-8, null-terminated; `line` may be null) shown for a few seconds at once, replacing the notice showing. For
-     * tests only, never a player's notice. Any thread, never blocks. sqvfr::test_label (mod.hpp) wraps it. */
-    void (*test_label)(const char* title, const char* line);
 } SqvfrHost;
 
 /* ---- mod -> core ---- */

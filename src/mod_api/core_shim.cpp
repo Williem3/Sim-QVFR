@@ -158,7 +158,8 @@ bool qvfr_off_test_due() { return SQVFR_CALL(qvfr_off_test, 0, SQVFR_QVFR_OFF_TE
 
 int qvfr_off_test_value() { return SQVFR_CALL(qvfr_off_test, 0, SQVFR_QVFR_OFF_TEST_VALUE); }
 
-void test_label_set(const char* title, const char* line) { SQVFR_DO(test_label, title, line); }
+// (a mod's test label goes as a game notice: the ABI's own, no service of its own)
+void test_label_set(const char* title, const char* line) { game_notice(title, line, 4000); }
 
 }  // namespace simqvfr::games
 
