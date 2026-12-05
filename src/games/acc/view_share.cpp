@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <iterator>
 #include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -177,6 +178,7 @@ struct HookCalls {
 };
 HookCalls hookCalls;
 bool observedHooks = true;  // acc_view_share_observed (view_share_start's comment)
+bool passProbeOn = false;   // acc_view_pass_probe (pass_probe_note's comment)
 void** sessionVtable = nullptr;  // the session's context's vtable (view_share_start), under `mutex`
 ComPtr<ID3D11DeviceContext> sessionContext;  // under `mutex`
 
@@ -774,6 +776,7 @@ void report(Counts& c, const char* what) {
 }  // namespace
 
 void view_share_set_observed(bool observed) { observedHooks = observed; }
+void view_pass_probe_set(bool on) { passProbeOn = on; }
 
 void view_share_configure(bool ssr, bool ao, bool bloom) {
     shareSsr.store(ssr);
@@ -807,10 +810,112 @@ void observed_targets(ID3D11DeviceContext* ctx, UINT count, ID3D11RenderTargetVi
     if (on_immediate(ctx))
         fixation_targets(count, dsv);  // the base pass's depth: the scene depth (fixation.h)
 }
+// [experiment] acc_view_pass_probe (default 0, log only; run 2's step B): the render thread's time per view and pass
+// class at the D3D11 level. Every draw and dispatch on ACC's context is placed in its view by its viewport and in a
+// class by what it binds; the time since the previous one (UE's own CPU making it, d3d11's and the driver's) goes to it.
+// No engine anchors: the cost is attributed between calls, so it ranks the views' passes rather than naming functions.
+enum PassClass { kPcDepth, kPcGeometry, kPcLightingOrTranslucency, kPcAo, kPcFullScreen, kPcCompute, kPcOther, kPcCount };
+constexpr const char* kPcNames[kPcCount] = {"depth only", "geometry (3+ targets)", "lighting/translucency (1 target, depth)",
+                                             "AO (R8 target)", "full-screen (post, composites)", "compute", "other"};
+struct PassProbe {
+    std::int64_t last = 0, freq = 0;
+    std::int64_t ticks[5][kPcCount] = {};  // [0] no view (shadow maps, captures), [1..4] views 0-3
+    std::uint64_t calls[5][kPcCount] = {};
+    std::uint64_t frames = 0;
+} passProbe;
+std::int64_t qpc_now() {
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+}
+void pass_probe_note(ID3D11DeviceContext* ctx, bool dispatch, hooks::Entry entry, UINT count) {
+    if (!passProbeOn || ctx != immediate.load(std::memory_order_relaxed))
+        return;
+    const std::int64_t t = qpc_now();
+    const std::int64_t spent = passProbe.last ? t - passProbe.last : 0;
+    passProbe.last = t;
+    int view = -1;
+    {
+        D3D11_VIEWPORT vp{};
+        UINT n = 1;
+        ctx->RSGetViewports(&n, &vp);
+        int rects[4][4] = {};
+        bool have[4] = {};
+        for (int v = 0; v < 4; ++v)
+            have[v] = views_view_rect(v, rects[v]);
+        if (n)
+            view = view_at(rects, have, vp.TopLeftX, vp.TopLeftY, vp.Width, vp.Height);
+    }
+    int cls = kPcCompute;
+    if (!dispatch) {
+        ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+        ID3D11DepthStencilView* dsv = nullptr;
+        ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
+        int rtCount = 0;
+        DXGI_FORMAT rt0 = DXGI_FORMAT_UNKNOWN;
+        for (ID3D11RenderTargetView* v : rtvs)
+            if (v) {
+                if (!rtCount) {
+                    D3D11_RENDER_TARGET_VIEW_DESC d{};
+                    v->GetDesc(&d);
+                    rt0 = d.Format;
+                }
+                ++rtCount;
+                v->Release();
+            }
+        const bool depth = dsv != nullptr;
+        if (dsv)
+            dsv->Release();
+        const bool screenTriangle = count == 3 && (entry == hooks::kDrawIndexed || entry == hooks::kDraw);
+        cls = depth && rtCount == 0          ? kPcDepth
+              : depth && rtCount >= 3        ? kPcGeometry
+              : rt0 == DXGI_FORMAT_R8_UNORM  ? kPcAo
+              : depth && rtCount == 1        ? kPcLightingOrTranslucency
+              : !depth && screenTriangle     ? kPcFullScreen
+                                             : kPcOther;
+    }
+    passProbe.ticks[view + 1][cls] += spent;
+    ++passProbe.calls[view + 1][cls];
+}
+void pass_probe_report() {
+    if (!passProbeOn || ++passProbe.frames < 900)
+        return;
+    if (!passProbe.freq) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        passProbe.freq = f.QuadPart;
+    }
+    const double n = static_cast<double>(passProbe.frames);
+    const char* viewNames[5] = {"no view (shadow maps, captures)", "view 0 (left eye)", "view 1 (right eye)",
+                                "view 2 (left focus)", "view 3 (right focus)"};
+    for (int v = 0; v < 5; ++v) {
+        std::string line = std::string("acc view passes: ") + viewNames[v] + ", ms a frame (calls):";
+        double all = 0;
+        for (int c = 0; c < kPcCount; ++c) {
+            const double ms = 1000.0 * static_cast<double>(passProbe.ticks[v][c]) / static_cast<double>(passProbe.freq) / n;
+            all += ms;
+            if (!passProbe.calls[v][c])
+                continue;
+            char b[128];
+            std::snprintf(b, sizeof(b), " %s %.3f (%.0f);", kPcNames[c], ms, static_cast<double>(passProbe.calls[v][c]) / n);
+            line += b;
+        }
+        char b[64];
+        std::snprintf(b, sizeof(b), " in all %.3f", all);
+        simqvfr::log_line((line + b).c_str());
+    }
+    const std::int64_t keep = passProbe.last, freq = passProbe.freq;
+    passProbe = PassProbe{};
+    passProbe.last = keep;
+    passProbe.freq = freq;
+}
+
 void observed_draw(ID3D11DeviceContext* ctx, hooks::Entry entry, UINT count, UINT) {
+    pass_probe_note(ctx, false, entry, count);
     if (entry == hooks::kDrawIndexed)
         draw_indexed_before(ctx, count, observedDirt);
 }
+void observed_dispatch(ID3D11DeviceContext* ctx, UINT, UINT, UINT) { pass_probe_note(ctx, true, hooks::kDispatch, 0); }
 void observed_draw_after(ID3D11DeviceContext* ctx, hooks::Entry entry, UINT, UINT, UINT) {
     if (entry == hooks::kDrawIndexed)
         draw_indexed_after(ctx, observedDirt);
@@ -838,6 +943,15 @@ void view_share_start(ID3D11Device* device) {
         for (const hooks::Entry e : {hooks::kOMSetRenderTargets, hooks::kOMSetRenderTargetsAndUavs, hooks::kDrawIndexed,
                                      hooks::kDispatch})
             wanted |= 1u << e;
+        if (passProbeOn) {  // acc_view_pass_probe: every draw and dispatch kind, before it
+            o.dispatch = &observed_dispatch;
+            for (const hooks::Entry e : {hooks::kDraw, hooks::kDrawIndexedInstanced, hooks::kDrawInstanced,
+                                         hooks::kDrawIndexedInstancedIndirect, hooks::kDrawInstancedIndirect,
+                                         hooks::kDispatchIndirect})
+                wanted |= 1u << e;
+            simqvfr::log_line("acc view passes: the per-view pass probe on (acc_view_pass_probe=1, log only): the render "
+                              "thread's time per view and pass class at the D3D11 level, every 900 frames");
+        }
         if (!hooks::install(context.Get(), wanted, o)) {
             simqvfr::log_line("acc view share: the core's context hooks couldn't be installed; each focus view computes "
                               "its own effects");
@@ -912,6 +1026,7 @@ void view_share_stop() {
 void view_share_frame_end() {
     if (!active.load(std::memory_order_relaxed))
         return;
+    pass_probe_report();
     {
         std::lock_guard guard(mutex);
         flush_ao();  // any refill still pending (ACC never left the AO texture this frame)

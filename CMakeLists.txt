@@ -238,7 +238,8 @@ set(SIM_QVFR_RF2_SOURCES src/games/rf2/adapter.cpp src/games/rf2/mod_entry.cpp)
 set(SIM_QVFR_ACC_SOURCES
   src/games/acc/adapter.cpp src/games/acc/api_focus.cpp src/games/acc/focus_dlaa.cpp src/games/acc/periphery_dlaa.cpp
   src/games/acc/mod_entry.cpp src/games/acc/settings_trace.cpp
-  src/games/acc/views.cpp src/games/acc/view_share.cpp src/games/acc/fixation.cpp)  # (the four views: the player's choice)
+  src/games/acc/views.cpp src/games/acc/view_share.cpp src/games/acc/fixation.cpp
+  src/games/acc/mesh_passes.cpp)  # (the four views: the player's choice)
 
 # Every source the layer shares with its tests except the layer itself (sim_qvfr_layer below), compiled once.
 # A test links this and takes only the objects it references.

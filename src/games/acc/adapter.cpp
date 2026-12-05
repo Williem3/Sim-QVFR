@@ -20,6 +20,7 @@
 #include "periphery_dlaa.h"
 #include "room_plan.h"
 #include "fixation.h"
+#include "mesh_passes.h"
 #include "view_share.h"
 #include "views.h"
 #include "../../engine/d3d11_debug.h"
@@ -234,6 +235,8 @@ public:
             return;
         fixes_ = views_fixes(ini);
         view_share_set_observed(GetPrivateProfileIntW(L"experiment", L"acc_view_share_observed", 1, ini) != 0);
+        passProbe_ = pass_probe_config(ini);
+        view_pass_probe_set(GetPrivateProfileIntW(L"experiment", L"acc_view_pass_probe", 0, ini) != 0);  // acc_pass_probe, the measurement keys (mesh_passes.h)
         view_share_configure(GetPrivateProfileIntW(L"experiment", L"acc_ssr_share", 1, ini) != 0,
                              GetPrivateProfileIntW(L"experiment", L"acc_ao_share", 1, ini) != 0,
                              GetPrivateProfileIntW(L"experiment", L"acc_bloom_share", 1, ini) != 0);
@@ -315,8 +318,12 @@ public:
     }
 
     bool qvfr_start(const simqvfr::games::QvfrStart& s) override {
-        if (fourViews_)  // the four views: ACC's stereo device patched to draw them (views.cpp; refused, logged, if not)
-            return views_start(s.layout, s.focusFraction, s.focusFractionY, fixes_);
+        if (fourViews_) {  // the four views: ACC's stereo device patched to draw them (views.cpp; refused, logged, if not)
+            const bool started = views_start(s.layout, s.focusFraction, s.focusFractionY, fixes_);
+            if (started && passProbe_.on())
+                pass_probe_start(passProbe_);  // diagnostic: the engine probe, the measurement keys (mesh_passes.h)
+            return started;
+        }
         if (!apiPath_)
             return false;
         // The focus views' sizes, from the layout the layer offered ACC
@@ -427,6 +434,7 @@ public:
         if (!fourViews_)
             return;
         views_frame_end();
+        pass_probe_frame_end();
         view_share_frame_end();
         fixation_frame_end();
     }
@@ -555,6 +563,7 @@ private:
     bool fourViews_ = false;         // the four views run this launch (configure: the player's choice, the build matched)
     bool fourViewsRefused_ = false;  // ... asked, but another ACC build: the API route, the player told (d3d11_session)
     ViewsFixes fixes_;               // [experiment] acc_* fixes of the four views (views.h)
+    PassProbeConfig passProbe_;      // acc_pass_probe / acc_focus_skip / acc_gather_clear (mesh_passes.h)
 };
 
 }  // namespace
