@@ -555,6 +555,15 @@ private:
         const bool key = GetPrivateProfileIntW(L"experiment", L"acc_four_views_dlss", 1, ini) != 0;
         dlssOffAtLaunch_ = accDlss == 0;
         ourDlss_ = key && accDlss != 0;
+        if (ourDlss_ && GetPrivateProfileIntW(L"experiment", L"acc_four_views_dlss_dll", 1, ini) != 0) {
+            // Sim-QVFR's DLSS DLL (or the player's [dlss] folder's) first in the path list ACC's NGX init passes on
+            const std::wstring folder = dlss.folder.empty() ? simqvfr::core_directory() : dlss.folder;
+            const bool there = GetFileAttributesW((folder + L"\\nvngx_dlss.dll").c_str()) != INVALID_FILE_ATTRIBUTES;
+            simqvfr::logf("acc four views dlss: Sim-QVFR's DLSS DLL %ls\\nvngx_dlss.dll %s", folder.c_str(),
+                          there ? "put first in ACC's NGX path list ([experiment] acc_four_views_dlss_dll=1)"
+                                : "NOT there: ACC's own DLSS DLL");
+            periphery_dlaa_dll_folder(there ? folder.c_str() : L"");
+        }
         if (ourDlss_) {
             periphery_dlaa_watch(true);  // before ACC's DLSS asks its render size (render = output: the family at 1.0)
             periphery_dlaa_four_views(true, eyePreset_, dlssPreset_);

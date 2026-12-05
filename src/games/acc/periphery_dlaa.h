@@ -85,6 +85,12 @@ void periphery_dlaa_mode(int mode);
 // features ACC makes (the adapter has the focus views' remade: views_focus_render_renew). `on` false: ACC's features as
 // the API path makes them (DLAA at render = output, else unchanged).
 void periphery_dlaa_four_views(bool on, int eyePreset, int focusPreset);
+// [experiment] acc_four_views_dlss_dll (default 1): `folder` (Sim-QVFR's own nvngx_dlss.dll's, or the player's [dlss]
+// folder) put first in the DLSS DLL path list ACC's NGX init hands the driver (NVSDK_NGX_D3D11_Init_Ext /
+// Init_ProjectID of _nvngx.dll, detoured with the others at its load), ACC's own paths after it; nothing written into
+// the game's folder. The DLL version line (at the first feature) then says which loaded. Before periphery_dlaa_watch;
+// empty: off (ACC's own paths only).
+void periphery_dlaa_dll_folder(const wchar_t* folder);
 
 // Pure, for the tests: a feature's role by its output size, and how it is made.
 enum class DlssFeatureRole { Unknown, Eye, Focus };

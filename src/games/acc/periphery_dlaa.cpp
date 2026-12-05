@@ -101,6 +101,9 @@ void periphery_dlaa_mode(int mode) { answerMode = mode; }
 std::atomic<bool> fourViews{false};
 std::atomic<int> fourEyePreset{0}, fourFocusPreset{0};
 std::atomic<unsigned> fourLogged{0};
+// periphery_dlaa_dll_folder (set before the watch, read at NGX's init)
+std::wstring dllFolder;
+void periphery_dlaa_dll_folder(const wchar_t* folder) { dllFolder = folder ? folder : L""; }
 void periphery_dlaa_four_views(bool on, int eyePreset, int focusPreset) {
     fourEyePreset = eyePreset;
     fourFocusPreset = focusPreset;
@@ -178,6 +181,81 @@ unsigned get_ui(const Bag* b, const char* k) {
 int get_i(const Bag* b, const char* k) {
     int v = 0;
     return ok(b->Get(k, &v)) ? v : 0;
+}
+
+// ACC's NGX init (its UE plugin's NGX library, rel_1_6, AC2 0x32840d0 / 0x3284204): it copies its
+// NVSDK_NGX_FeatureCommonInfo (0x28 bytes: the DLL path list, internal data, logging) to its stack and passes that
+// copy last: Init_Ext(app id, data path, device, SDK version, info), Init_ProjectID(project id, engine type, engine
+// version, data path, device, SDK version, info). The copy handed on here: our folder first, ACC's paths after it.
+using InitExtFn = NVSDK_NGX_Result(NVSDK_CONV*)(unsigned long long, const wchar_t*, ID3D11Device*, int,
+                                                const NVSDK_NGX_FeatureCommonInfo*);
+using InitProjectFn = NVSDK_NGX_Result(NVSDK_CONV*)(const char*, int, const char*, const wchar_t*, ID3D11Device*, int,
+                                                    const NVSDK_NGX_FeatureCommonInfo*);
+InitExtFn initExtOriginal = nullptr;
+InitProjectFn initProjectOriginal = nullptr;
+bool readable(const void* p, size_t n) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!p || !VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || !(mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                                                                        PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)))
+        return false;
+    return static_cast<const char*>(p) + n <= static_cast<const char*>(mbi.BaseAddress) + mbi.RegionSize;
+}
+// `in` with dllFolder first in its path list (`out`, `paths` kept alive through the call); `in` itself when off or when
+// `in` doesn't look like ACC's (unreadable, a path list past 16): logged once either way, with what was passed
+const NVSDK_NGX_FeatureCommonInfo* with_our_folder(const char* call, int version, const NVSDK_NGX_FeatureCommonInfo* in,
+                                                   NVSDK_NGX_FeatureCommonInfo& out, std::vector<const wchar_t*>& paths) {
+    static std::atomic<bool> initLogged{false};
+    if (dllFolder.empty() || ownDepth)
+        return in;
+    if (in && (!readable(in, sizeof(*in)) || in->PathListInfo.Length > 16 ||
+               (in->PathListInfo.Length && !readable(in->PathListInfo.Path, in->PathListInfo.Length * sizeof(void*))))) {
+        if (!initLogged.exchange(true))
+            simqvfr::logf("acc four views dlss: NGX init (%s, SDK version 0x%x): ACC's feature info isn't readable as "
+                          "expected: passed as it is (ACC's own DLSS DLL)", call, version);
+        return in;
+    }
+    out = in ? *in : NVSDK_NGX_FeatureCommonInfo{};
+    paths.clear();
+    paths.push_back(dllFolder.c_str());
+    std::wstring theirs;
+    for (unsigned i = 0; in && i < in->PathListInfo.Length; ++i) {
+        const wchar_t* p = in->PathListInfo.Path[i];
+        if (!p)
+            continue;
+        paths.push_back(p);
+        theirs += (theirs.empty() ? L"" : L"; ") + std::wstring(p);
+    }
+    out.PathListInfo.Path = paths.data();
+    out.PathListInfo.Length = static_cast<unsigned>(paths.size());
+    if (!initLogged.exchange(true))
+        simqvfr::logf("acc four views dlss: NGX init (%s, SDK version 0x%x): the DLSS DLL looked for in %ls first, then "
+                      "ACC's own path%s: %ls", call, version, dllFolder.c_str(), paths.size() > 2 ? "s" : "",
+                      theirs.empty() ? L"(none given)" : theirs.c_str());
+    return &out;
+}
+void log_init(const char* call, NVSDK_NGX_Result r) {
+    static std::atomic<unsigned> n{0};
+    if (n.fetch_add(1) < 4)
+        simqvfr::logf("acc four views dlss: NGX init (%s) answered 0x%08x%s", call, static_cast<unsigned>(r),
+                      ok(r) ? "" : " -- FAILED (ACC's DLSS then off: every view at its size with TAA)");
+}
+NVSDK_NGX_Result NVSDK_CONV initExtHook(unsigned long long app, const wchar_t* data, ID3D11Device* device, int version,
+                                        const NVSDK_NGX_FeatureCommonInfo* info) {
+    NVSDK_NGX_FeatureCommonInfo copy{};
+    std::vector<const wchar_t*> paths;
+    const NVSDK_NGX_Result r = initExtOriginal(app, data, device, version, with_our_folder("Init_Ext", version, info, copy, paths));
+    log_init("Init_Ext", r);
+    return r;
+}
+NVSDK_NGX_Result NVSDK_CONV initProjectHook(const char* project, int engine, const char* engineVersion, const wchar_t* data,
+                                            ID3D11Device* device, int version, const NVSDK_NGX_FeatureCommonInfo* info) {
+    NVSDK_NGX_FeatureCommonInfo copy{};
+    std::vector<const wchar_t*> paths;
+    const NVSDK_NGX_Result r = initProjectOriginal(project, engine, engineVersion, data, device, version,
+                                                   with_our_folder("Init_ProjectID", version, info, copy, paths));
+    log_init("Init_ProjectID", r);
+    return r;
 }
 
 // The query: ACC's render size for its mode. Answered render = output (every dynamic bound too) while on.
@@ -720,6 +798,23 @@ bool hook_exports(HMODULE ngx, bool atLoad) {
     if (good && allocate &&
         simqvfr::hook_create(allocate, reinterpret_cast<void*>(&allocateHook), reinterpret_cast<void**>(&allocateOriginal)) == kHookOk)
         simqvfr::hook_queue_enable(allocate);
+    // ACC's NGX init: its DLSS DLL's path list (periphery_dlaa_dll_folder); only with a folder to put first
+    if (good && !dllFolder.empty()) {
+        void* const initExt = reinterpret_cast<void*>(GetProcAddress(ngx, "NVSDK_NGX_D3D11_Init_Ext"));
+        void* const initProject = reinterpret_cast<void*>(GetProcAddress(ngx, "NVSDK_NGX_D3D11_Init_ProjectID"));
+        int hooked = 0;
+        if (initExt && simqvfr::hook_create(initExt, reinterpret_cast<void*>(&initExtHook),
+                                            reinterpret_cast<void**>(&initExtOriginal)) == kHookOk &&
+            simqvfr::hook_queue_enable(initExt) == kHookOk)
+            ++hooked;
+        if (initProject && simqvfr::hook_create(initProject, reinterpret_cast<void*>(&initProjectHook),
+                                                reinterpret_cast<void**>(&initProjectOriginal)) == kHookOk &&
+            simqvfr::hook_queue_enable(initProject) == kHookOk)
+            ++hooked;
+        simqvfr::logf("acc four views dlss: NGX's D3D11 init exports %s (%d of 2)%s", hooked ? "detoured" : "NOT detoured",
+                      hooked, atLoad ? "" : ": too late for this launch (ACC's NGX started before the layer saw it): ACC's "
+                                            "own DLSS DLL");
+    }
     if (good && evaluate &&
         simqvfr::hook_create(evaluate, reinterpret_cast<void*>(&evaluateHook), reinterpret_cast<void**>(&evaluateOriginal)) == kHookOk)
         simqvfr::hook_queue_enable(evaluate);
@@ -729,6 +824,10 @@ bool hook_exports(HMODULE ngx, bool atLoad) {
     if (!good) {
         simqvfr::hook_remove(capability);
         simqvfr::hook_remove(create);
+        if (void* const p = reinterpret_cast<void*>(GetProcAddress(ngx, "NVSDK_NGX_D3D11_Init_Ext")); p && initExtOriginal)
+            simqvfr::hook_remove(p);
+        if (void* const p = reinterpret_cast<void*>(GetProcAddress(ngx, "NVSDK_NGX_D3D11_Init_ProjectID")); p && initProjectOriginal)
+            simqvfr::hook_remove(p);
         if (allocate)
             simqvfr::hook_remove(allocate);
         if (evaluate)
