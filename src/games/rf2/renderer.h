@@ -131,6 +131,7 @@ public:
 
     // The focus view's sharpening, CAS's sharpness 0..1 (layer side: qvfr_set_sharpness), live and at the start.
     void set_sharpness(double sharpness) { compositor_.set_sharpness(sharpness); }
+ void set_color_grade(const simqvfr::ColorGrade& color) { compositor_.set_color_grade(color); }
 
     // The focus area's look and place, live and at the start (layer side: qvfr_set_focus_look): the feather band, corner
     // radius and outline are the composition's; `offsetDegrees` moves the focus box up (+) or down (-) from the eye's

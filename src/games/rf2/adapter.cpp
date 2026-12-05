@@ -89,7 +89,11 @@ public:
         if (analysis())
             renderer.set_sharpness(sharpness);
     }
-    // The overlay badge: how the focus views are drawn. NVIDIA's multi-view is MVR; instancing is the software one (as in LMU).
+    void qvfr_set_color_grade(const simqvfr::ColorGrade& color) override {
+ if (analysis())
+  renderer.set_color_grade(color);
+ }
+ // The overlay badge: how the focus views are drawn. NVIDIA's multi-view is MVR; instancing is the software one (as in LMU).
     simqvfr::games::QvfrMultiView qvfr_multi_view() const override {
         using simqvfr::games::QvfrMultiView;
         if (!analysis() || !hooked_)
