@@ -169,6 +169,9 @@ std::atomic<std::uint64_t> dirtShared{0}, dirtFailed{0};
 // Three-index draws seen, and those turned down: not into the views' target, no R11G11B10 render target in t1.
 std::atomic<std::uint64_t> tonemapCandidates{0}, notViewsTarget{0}, noBloomTexture{0};
 bool bloomLogged = false, bloomTooSmallLogged = false;
+std::atomic<bool> bloomRule{true};  // acc_bloom_rule (view_share_set_bloom_rule)
+std::atomic<std::uint64_t> bloomRuleHeld{0}, bloomRuleMissed{0};
+bool bloomRuleLogged = false, bloomRuleMissLogged = false;
 std::uint64_t frames = 0;
 
 // Whether the hooks run at all, for the report: calls of each, and how many came on the session's context. The
@@ -631,7 +634,45 @@ void on_tonemap(ID3D11DeviceContext* ctx, ComPtr<ID3D11ShaderResourceView>& game
         return;
     int bw = 0, bh = 0;
     bloom_size(rect.width, rect.height, bw, bh);
-    if (bw > static_cast<int>(bd.Width) || bh > static_cast<int>(bd.Height)) {
+    // The bloom rule: the view's bloom at its rendered rect over 4 in a texture of the family's rendered union over 4
+    // (bloom_region_rule), checked against this texture every draw; UE's union first (what it sized its targets for),
+    // then the one the views render (the focus render's rewrite)
+    simqvfr::ViewRegion region{0, 0, bw, bh};
+    bool ruled = false;
+    if (bloomRule.load(std::memory_order_relaxed)) {
+        int rendered[4] = {}, ueUnion[2] = {}, drawnUnion[2] = {}, r[4] = {};
+        const bool have = views_view_rect(view, rendered) && views_family_union(ueUnion, true) &&
+                          views_family_union(drawnUnion, false);
+        const bool byUe = have && bloom_region_rule(bd.Width, bd.Height, ueUnion[0], ueUnion[1], rendered, r);
+        const bool byDrawn = have && !byUe && bloom_region_rule(bd.Width, bd.Height, drawnUnion[0], drawnUnion[1], rendered, r);
+        ruled = byUe || byDrawn;
+        if (ruled) {
+            region = {r[0], r[1], r[2], r[3]};
+            bloomRuleHeld.fetch_add(1, std::memory_order_relaxed);
+            if (!bloomRuleLogged) {
+                bloomRuleLogged = true;
+                simqvfr::logf("acc view share: bloom rule holds: the bloom texture %ux%u is the family's rendered union %dx%d "
+                              "over 4 (%s); view %d's bloom at %d,%d %dx%d (its rendered rect %d,%d %dx%d over 4)",
+                              bd.Width, bd.Height, byUe ? ueUnion[0] : drawnUnion[0], byUe ? ueUnion[1] : drawnUnion[1],
+                              byUe ? "as UE set the rects" : "as the views render", view, r[0], r[1], r[2], r[3],
+                              rendered[0], rendered[1], rendered[2], rendered[3]);
+            }
+        } else {
+            bloomRuleMissed.fetch_add(1, std::memory_order_relaxed);
+            if (!bloomRuleMissLogged) {
+                bloomRuleMissLogged = true;
+                simqvfr::logf("acc view share: bloom rule does NOT hold for view %d: the bloom texture %ux%u, the family's "
+                              "rendered union %dx%d as UE set it and %dx%d as drawn (over 4: %dx%d / %dx%d), its rendered "
+                              "rect %d,%d %dx%d%s: the bloom left as it is (logged once, counted every 900 frames)",
+                              view, bd.Width, bd.Height, ueUnion[0], ueUnion[1], drawnUnion[0], drawnUnion[1],
+                              (ueUnion[0] + 3) / 4, (ueUnion[1] + 3) / 4, (drawnUnion[0] + 3) / 4, (drawnUnion[1] + 3) / 4,
+                              rendered[0], rendered[1], rendered[2], rendered[3], have ? "" : " (a rect not known yet)");
+            }
+            bloomCounts.failed.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    if (!ruled && (bw > static_cast<int>(bd.Width) || bh > static_cast<int>(bd.Height))) {
         bloomCounts.failed.fetch_add(1, std::memory_order_relaxed);
         // Once per view (run 2, 2026-12-04: every view failed here, 3600 a window): its output rect (what the bloom size
         // is taken from) beside its rendered one (before ACC's DLSS upscales it) and the texture, so the rule UE sizes
@@ -651,7 +692,6 @@ void on_tonemap(ID3D11DeviceContext* ctx, ComPtr<ID3D11ShaderResourceView>& game
         }
         return;
     }
-    const simqvfr::ViewRegion region{0, 0, bw, bh};
     if (view < 2) {
         D3D11_TEXTURE2D_DESC have{};
         if (eyeBloom[view])
@@ -669,9 +709,10 @@ void on_tonemap(ID3D11DeviceContext* ctx, ComPtr<ID3D11ShaderResourceView>& game
                 return;
             }
         }
-        const D3D11_BOX box{0, 0, 0, static_cast<UINT>(bw), static_cast<UINT>(bh), 1};
-        ctx->CopySubresourceRegion(eyeBloom[view].Get(), 0, 0, 0, 0, bloom.Get(), 0, &box);
-        eyeBloomRegion[view] = region;
+        const D3D11_BOX box{static_cast<UINT>(region.x), static_cast<UINT>(region.y), 0,
+                            static_cast<UINT>(region.x + region.width), static_cast<UINT>(region.y + region.height), 1};
+        ctx->CopySubresourceRegion(eyeBloom[view].Get(), 0, 0, 0, 0, bloom.Get(), 0, &box);  // (to 0,0 of its copy)
+        eyeBloomRegion[view] = {0, 0, region.width, region.height};
         eyeBloomFresh[view] = true;
         bloomCounts.eyes.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -702,7 +743,7 @@ void on_tonemap(ID3D11DeviceContext* ctx, ComPtr<ID3D11ShaderResourceView>& game
         }
         simqvfr::logf("acc view share: bloom texture %ux%u, the tonemap at %d,%d %dx%d (view %d), its bloom %dx%d; dirt "
                       "mask %ux%u format %d %s",
-                      bd.Width, bd.Height, rect.x, rect.y, rect.width, rect.height, view, bw, bh, dd.Width, dd.Height,
+                      bd.Width, bd.Height, rect.x, rect.y, rect.width, rect.height, view, region.width, region.height, dd.Width, dd.Height,
                       static_cast<int>(dd.Format), gameDirt ? "resampled for the focus views" : "left as it is");
     }
 }
@@ -787,6 +828,13 @@ void report(Counts& c, const char* what) {
 
 void view_share_set_observed(bool observed) { observedHooks = observed; }
 void view_pass_probe_set(bool on) { passProbeOn = on; }
+
+void view_share_set_bloom_rule(bool on) {
+    bloomRule.store(on);
+    simqvfr::logf("acc view share: bloom rule %s", on ? "on (acc_bloom_rule=1): each view's bloom at its rendered rect over 4, "
+                                                       "checked against the texture"
+                                                     : "off (acc_bloom_rule=0): the half-the-output rule");
+}
 
 void view_share_configure(bool ssr, bool ao, bool bloom) {
     shareSsr.store(ssr);
@@ -1112,6 +1160,10 @@ void view_share_frame_end() {
         report(aoCounts, "ambient occlusion");
     if (shareBloom.load(std::memory_order_relaxed)) {
         report(bloomCounts, "bloom");
+        if (bloomRule.load())
+            simqvfr::logf("acc view share: bloom rule over the last 900 frames: held %llu, missed %llu",
+                          static_cast<unsigned long long>(bloomRuleHeld.exchange(0)),
+                          static_cast<unsigned long long>(bloomRuleMissed.exchange(0)));
         simqvfr::logf("acc view share: dirt mask over the last 900 frames: resampled for a focus view %llu, failed %llu; "
                       "three-index draws %llu, of them not into the views' target %llu, without a bloom texture in t1 %llu",
                       static_cast<unsigned long long>(dirtShared.exchange(0)),

@@ -81,6 +81,9 @@ void views_set_focus_render(double fraction);
 // One frame with the focus views 2 pixels narrower, so ACC's DLSS remakes their features (with presets set since: a
 // preset alone doesn't change their size). Only while views_set_focus_render is on.
 void views_focus_render_renew();
+// The family's rendered union: the four views' rects' furthest right and bottom edges (width, height), as UE set them
+// (`asUeSetThem`: before the focus render's rewrite, what UE sized its targets for) or as they render. False before.
+bool views_family_union(int (&size)[2], bool asUeSetThem);
 // The four views are patched in and views 2-3 narrowed to a focus box (not copies of the eyes).
 bool views_focused();
 // Every xrEndFrame: which passes UE asked for, logged every 900 frames.

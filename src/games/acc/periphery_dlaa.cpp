@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 #include <string_view>
@@ -247,6 +248,45 @@ NVSDK_NGX_Result allocateHook(Bag** out) {
 }
 
 // ACC's features: one rendered at its output size is made with DLAA's quality value (its preset then DLAA's).
+// The nvngx_dlss.dll loaded in ACC's process (the one its DLSS runs): its path and file version from its own version
+// resource (no version.dll needed), logged once at the first feature. NGX's render presets (the hints) came with DLSS
+// 3.1: an older DLL (ACC ships 2.2.15) runs its own model whatever preset is hinted.
+std::atomic<bool> dllLogged{false};
+void log_dlss_dll() {
+    if (dllLogged.exchange(true))
+        return;
+    const HMODULE dll = GetModuleHandleW(L"nvngx_dlss.dll");
+    wchar_t path[MAX_PATH] = {};
+    if (!dll || !GetModuleFileNameW(dll, path, MAX_PATH)) {
+        simqvfr::log_line("acc four views dlss: no nvngx_dlss.dll loaded in ACC's process at its first feature");
+        return;
+    }
+    unsigned v[4] = {};
+    bool have = false;
+    if (HRSRC res = FindResourceW(dll, MAKEINTRESOURCEW(1), MAKEINTRESOURCEW(16)))  // VS_VERSION_INFO, RT_VERSION
+        if (HGLOBAL h = LoadResource(dll, res)) {
+            const auto* p = static_cast<const unsigned char*>(LockResource(h));
+            const DWORD n = SizeofResource(dll, res);
+            for (DWORD i = 0; p && i + 52 <= n && !have; i += 4) {
+                DWORD sig = 0;
+                std::memcpy(&sig, p + i, 4);
+                if (sig != 0xFEEF04BD)
+                    continue;
+                DWORD ms = 0, ls = 0;  // VS_FIXEDFILEINFO dwFileVersionMS / LS
+                std::memcpy(&ms, p + i + 8, 4);
+                std::memcpy(&ls, p + i + 12, 4);
+                v[0] = ms >> 16, v[1] = ms & 0xffff, v[2] = ls >> 16, v[3] = ls & 0xffff;
+                have = true;
+            }
+        }
+    const bool presets = have && (v[0] > 3 || (v[0] == 3 && v[1] >= 1));
+    simqvfr::logf("acc four views dlss: ACC's DLSS runs %ls, version %s%u.%u.%u.%u: %s", path, have ? "" : "unknown ",
+                  v[0], v[1], v[2], v[3],
+                  presets ? "NGX's presets apply (3.1 or newer)"
+                          : "this DLL has no render presets (they came with 3.1): the eye and focus preset hints do nothing, "
+                            "its own model runs every view");
+}
+
 // Four views: each feature by its role (periphery_dlaa_four_views); NGX's answer logged, a refused focus feature's views
 // back to UE's size.
 NVSDK_NGX_Result create_four_views(ID3D11DeviceContext* c, NVSDK_NGX_Feature feature, Bag* bag, NVSDK_NGX_Handle** out) {
@@ -269,6 +309,7 @@ NVSDK_NGX_Result create_four_views(ID3D11DeviceContext* c, NVSDK_NGX_Feature fea
     featuresMade.fetch_add(1);
     featuresDlaa.fetch_add(m.dlaa ? 1 : 0);
     const NVSDK_NGX_Result r = createOriginal(c, feature, bag, out);
+    log_dlss_dll();  // (loaded by now: the feature's creation loads it)
     const char* roleName = role == DlssFeatureRole::Eye ? "an eye" : role == DlssFeatureRole::Focus ? "a focus view" : "an unknown view";
     if (fourLogged.fetch_add(1) < 64 || !ok(r))
         simqvfr::logf("acc four views dlss: feature for %s: render %ux%u -> output %ux%u, %s, quality %d -> %d, preset %u%s; "

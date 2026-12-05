@@ -1143,6 +1143,16 @@ void views_set_focus_render(double fraction) {
     }
 }
 
+bool views_family_union(int (&size)[2], bool asUeSetThem) {
+    size[0] = size[1] = 0;
+    for (int pass = kPassLeft; pass <= kPassRightSide; ++pass) {
+        const auto& r = asUeSetThem ? ueFinalRect[pass] : finalRect[pass];
+        size[0] = std::max(size[0], r[2].load(std::memory_order_relaxed));
+        size[1] = std::max(size[1], r[3].load(std::memory_order_relaxed));
+    }
+    return size[0] > 0 && size[1] > 0;
+}
+
 void views_focus_render_renew() { focusRenderRenew.store(1, std::memory_order_relaxed); }
 
 bool views_focused() { return started.load(std::memory_order_relaxed) && focusX.load(std::memory_order_relaxed) > 0; }
@@ -1212,6 +1222,18 @@ void views_frame_end() {
     for (int pass = 1; pass < 5; ++pass)
         simqvfr::logf("acc views: renderer's final rect for pass %d: %d,%d - %d,%d", pass, finalRect[pass][0].load(),
                     finalRect[pass][1].load(), finalRect[pass][2].load(), finalRect[pass][3].load());
+    {  // Each view rendered against its output: the eyes at their output size = DLAA (the family at 1.0)
+        const auto w = [](std::atomic<int> (&r)[4]) { return r[2].load() - r[0].load(); };
+        const auto h = [](std::atomic<int> (&r)[4]) { return r[3].load() - r[1].load(); };
+        const int ew = w(finalRect[kPassLeft]), eh = h(finalRect[kPassLeft]), ow = outputRect[kPassLeft][2].load(),
+                  oh = outputRect[kPassLeft][3].load();
+        simqvfr::logf("acc views: rendered vs output: eyes %dx%d of %dx%d (%s), focus views %dx%d of %dx%d (%.3f)", ew, eh,
+                      ow, oh, ew == ow && eh == oh ? "at their output size: DLAA with ACC's DLSS on"
+                                                   : "below their output: ACC's DLSS upscales them",
+                      w(finalRect[kPassLeftSide]), h(finalRect[kPassLeftSide]), outputRect[kPassLeftSide][2].load(),
+                      outputRect[kPassLeftSide][3].load(),
+                      outputRect[kPassLeftSide][2].load() > 0 ? static_cast<double>(w(finalRect[kPassLeftSide])) / outputRect[kPassLeftSide][2].load() : 0.0);
+    }
     if (focusRenderPermille.load(std::memory_order_relaxed) || focusRenderWritten.load() || focusRenderRefused.load())
         simqvfr::logf("acc views: focus render over the last 900 frames: written %llu, unchanged %llu, refused %llu "
                       "(fraction %.3f, the focus views %dx%d)",

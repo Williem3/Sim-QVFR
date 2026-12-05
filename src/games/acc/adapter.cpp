@@ -251,6 +251,7 @@ public:
             return;
         fixes_ = views_fixes(ini);
         view_share_set_observed(GetPrivateProfileIntW(L"experiment", L"acc_view_share_observed", 1, ini) != 0);
+        view_share_set_bloom_rule(GetPrivateProfileIntW(L"experiment", L"acc_bloom_rule", 1, ini) != 0);
         passProbe_ = pass_probe_config(ini);  // acc_pass_probe, the measurement keys (mesh_passes.h)
         view_pass_probe_set(GetPrivateProfileIntW(L"experiment", L"acc_view_pass_probe", 0, ini) != 0);
         gates_ = gate_run(ini);               // acc_focus: the focus gate (gates.h), run 2's picture check

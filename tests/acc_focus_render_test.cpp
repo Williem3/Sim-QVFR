@@ -9,6 +9,7 @@
 #include <cstdlib>
 
 #include "games/acc/periphery_dlaa.h"
+#include "games/acc/view_share.h"
 #include "games/acc/views_map.h"
 
 namespace {
@@ -131,11 +132,31 @@ void feature_rules() {
           "unknown views and render above output: left as ACC made them");
 }
 
+// The bloom rule (view_share.h bloom_region_rule) on run 2's numbers and the 25%/150% run's, and a texture it doesn't fit.
+void bloom_rule() {
+    int r[4] = {};
+    const int eye0[4] = {0, 0, 692, 556}, focus1[4] = {1296, 556, 1295, 1040};
+    check(acc::bloom_region_rule(648, 399, 2591, 1596, eye0, r) && r[0] == 0 && r[1] == 0 && r[2] == 173 && r[3] == 139,
+          "run 2: texture 648x399 = union 2591x1596 / 4; view 0's bloom 173x139 at 0,0");
+    check(acc::bloom_region_rule(648, 399, 2591, 1596, focus1, r) && r[0] == 324 && r[1] == 139 && r[2] == 324 && r[3] == 260,
+          "run 2: the right focus view's bloom at 324,139 324x260 (its place over 4 too)");
+    const int eye25[4] = {0, 0, 866, 696};
+    check(acc::bloom_region_rule(650, 435, 2598, 1739, eye25, r), "25%/150%: texture 650x435 for a union about 2598x1739");
+    check(!acc::bloom_region_rule(648, 399, 3882, 2392, eye0, r), "a texture that isn't the union over 4: refused");
+    check(!acc::bloom_region_rule(648, 399, 0, 0, eye0, r), "an unknown union: refused");
+    // Four views with ours: UE's union at 1.0 (3882x2392) and its texture 971x598; the focus views drawn smaller
+    const int focusSmall[4] = {1941, 833, 1294, 1040};
+    check(acc::bloom_region_rule(971, 598, 3882, 2392, focusSmall, r) && r[0] == 485 && r[1] == 208 && r[0] + r[2] <= 971 &&
+              r[1] + r[3] <= 598,
+          "four views at 1.0: a shrunk focus view's bloom inside the texture");
+}
+
 }  // namespace
 
 int SIM_QVFR_TEST_MAIN(int, char**) {
     refusals();
     feature_rules();
+    bloom_rule();
     Tally t;
     const double natives[][2] = {{1440, 1600}, {1832, 1920}, {2448, 2448}, {3120, 3120}, {4000, 3600}};
     const double modes[] = {1.0, 0.77, 0.67, 0.58, 0.5};
