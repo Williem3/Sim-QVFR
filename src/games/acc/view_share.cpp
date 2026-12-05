@@ -633,11 +633,21 @@ void on_tonemap(ID3D11DeviceContext* ctx, ComPtr<ID3D11ShaderResourceView>& game
     bloom_size(rect.width, rect.height, bw, bh);
     if (bw > static_cast<int>(bd.Width) || bh > static_cast<int>(bd.Height)) {
         bloomCounts.failed.fetch_add(1, std::memory_order_relaxed);
-        if (!bloomTooSmallLogged) {
-            bloomTooSmallLogged = true;
-            simqvfr::logf("acc view share: view %d's bloom (%dx%d for its %dx%d) is larger than the tonemap's bloom "
-                          "texture %ux%u: left as it is",
-                          view, bw, bh, rect.width, rect.height, bd.Width, bd.Height);
+        // Once per view (run 2, 2026-12-04: every view failed here, 3600 a window): its output rect (what the bloom size
+        // is taken from) beside its rendered one (before ACC's DLSS upscales it) and the texture, so the rule UE sizes
+        // the bloom by can be read off the next log
+        static unsigned loggedViews = 0;
+        if (!(loggedViews & (1u << view))) {
+            loggedViews |= 1u << view;
+            int rendered[4] = {};
+            const bool haveRendered = views_view_rect(view, rendered);
+            simqvfr::logf("acc view share: view %d's bloom (%dx%d, half its output rect %dx%d at %d,%d) is larger than the "
+                          "tonemap's bloom texture %ux%u (%s): left as it is; its rendered rect %s%dx%d at %d,%d (half: %dx%d)",
+                          view, bw, bh, rect.width, rect.height, rect.x, rect.y, bd.Width, bd.Height,
+                          bd.Width < static_cast<UINT>(bw) ? (bd.Height < static_cast<UINT>(bh) ? "too narrow and too short" : "too narrow")
+                                                           : "too short",
+                          haveRendered ? "" : "(unknown) ", rendered[2], rendered[3], rendered[0], rendered[1],
+                          (rendered[2] + 1) / 2, (rendered[3] + 1) / 2);
         }
         return;
     }
