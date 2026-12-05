@@ -9,14 +9,12 @@
 
 #include "../../log.h"
 #include "fingerprint.h"
-#include "fingerprint_gate.h"
 #include "replay_shaders.h"
 
 namespace simqvfr::replay_detail {
 
 // Our descriptors at the top of ACE's bindless range: the range scene_root_signature checks is the one assumed here.
 static_assert(kBindlessRange == ace_fp::kBindlessDescriptors, "fingerprint.h's bindless range is replay_shaders.h's");
-static_assert(kTileSlots + kFogUavSlots <= kAceRoomSlots, "our tile block and fog UAVs fit in our room");
 
 // ---- R2b: the focus views' light tiles ------------------------------------------------------------------------------
 
@@ -87,11 +85,6 @@ namespace {
 const Twin* focus_tiles_prepare(const Stream::TileDispatch& frustums) {
     if (focus.tilesBroken || !focus.bindlessBase.ptr || !frustums.heap)
         return nullptr;
-    if (focus.room && !ace_bindless_room_ranges_open()) {  // a later root signature of ACE's can't reach our room
-        log_line("replay focus: tiles: our room's no longer reachable from all of ACE's root signatures: focus tiles off");
-        focus.tilesBroken = true;
-        return nullptr;
-    }
     if (focus.gameHeap.Get() != frustums.heap) {
         const D3D12_DESCRIPTOR_HEAP_DESC d = frustums.heap->GetDesc();
         if (d.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || !(d.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
@@ -106,20 +99,15 @@ const Twin* focus_tiles_prepare(const Stream::TileDispatch& frustums) {
         focus.heapCpuLo.store(cpu, std::memory_order_relaxed);
         focus.baseIndex = static_cast<UINT>((focus.bindlessBase.ptr - focus.gameHeap->GetGPUDescriptorHandleForHeapStart().ptr) /
                                             focus.increment);
-        // Our own room past ACE's ranges when the heap was made with one (ACE can't hand those slots out); else the
-        // top of its bindless range, as before 2.0.1 (ACE reached it after a few loads in a 2.0.0 user's log).
-        const UINT room = ace_bindless_room_first(focus.gameHeap.Get());
-        focus.room = room != 0;
-        focus.slotFirst = room ? room : focus.baseIndex + kBindlessRange - kTileSlots;
+        focus.slotFirst = focus.baseIndex + kBindlessRange - kTileSlots;
         if (focus.slotFirst + kTileSlots > focus.heapSize) {
             logf("replay focus: the bindless range (%u + %u) passes the heap's end (%u): no focus tiles", focus.baseIndex,
                  kBindlessRange, focus.heapSize);
             focus.tilesBroken = true;
             return nullptr;
         }
-        logf("replay focus: tiles: the game's heap %u descriptors, bindless range from %u, ours %u..%u (%s)",
-             focus.heapSize, focus.baseIndex, focus.slotFirst, focus.slotFirst + kTileSlots - 1,
-             room ? "our own room, past the game's ranges" : "the range's top: no room of our own");
+        logf("replay focus: tiles: the game's heap %u descriptors, bindless range from %u, ours %u..%u (the range's top)",
+             focus.heapSize, focus.baseIndex, focus.slotFirst, focus.slotFirst + kTileSlots - 1);
         focus.tilesReady = false;
         focus.frustums[0].Reset();  // views written again below
     }
@@ -487,7 +475,7 @@ bool focus_fog_prepare(D3D12_GPU_DESCRIPTOR_HANDLE uavTable) {
         return false;
     }
     focus.uavBaseIndex = uavBase;
-    focus.fogUavFirst = focus.room ? focus.slotFirst + kTileSlots : uavBase + kBindlessRange - kFogUavSlots;
+    focus.fogUavFirst = uavBase + kBindlessRange - kFogUavSlots;
     if (focus.maxUavWritten >= focus.fogUavFirst) {
         logf("replay focus: fog: the game already wrote descriptor %llu in our UAV slots (%u..%u); no focus fog",
              static_cast<unsigned long long>(focus.maxUavWritten), focus.fogUavFirst, focus.fogUavFirst + kFogUavSlots - 1);

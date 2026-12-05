@@ -6,7 +6,6 @@
 #include <string>
 
 struct ID3D12RootSignature;
-struct ID3D12DescriptorHeap;
 
 namespace simqvfr {
 
@@ -37,16 +36,6 @@ bool ace_fingerprint_pass(int kind, ID3D12RootSignature* root);
 void ace_fingerprints_frame_end(uint64_t framesSinceStart);
 // True once after the gate closed while running (the layer's notice, from its frame thread).
 bool ace_fingerprints_take_notice();
-
-// Our own room in ACE's shader-visible heap (the early CreateDescriptorHeap hook): ACE's big CBV/SRV/UAV heap is made
-// kAceRoomSlots larger than it asks for, and every 131,072-descriptor range in its root signatures runs to the heap's
-// end, so our descriptors live past everything ACE hands out (before 2.0.1 they took the top of its bindless range and
-// ACE reached them after a few loads: focus tiles off until a restart). The first index of the room in `heap`, 0 when
-// that heap has none ([experiment] ace_bindless_room=0, a heap ACE didn't ask for, or the grown heap refused).
-constexpr unsigned kAceRoomSlots = 256;  // our tile block (160) and fog UAVs (40), with spare
-unsigned ace_bindless_room_first(ID3D12DescriptorHeap* heap);
-// Whether ACE's 131,072-descriptor ranges were opened to the heap's end (every root signature made since the hook).
-bool ace_bindless_room_ranges_open();
 
 // Offline tests: a fresh gate, as after a start on a build `verified` or not, with exe and stereo_flag OK.
 void ace_fingerprints_reset_for_tests(bool verified, int forced = -1);
