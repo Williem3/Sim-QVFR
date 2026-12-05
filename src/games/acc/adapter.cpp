@@ -6,6 +6,7 @@
 
 #include <bcrypt.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -265,7 +266,17 @@ public:
         if (fourViews_)
             views_session_running(running);
     }
-    bool defer_swapchain_destroy() const override { return apiPath_; }
+    // ACC destroys swapchains on its game thread (the menu's stereo layer at every track load, others at the menu and the
+    // session's end) while its render thread acquires and submits: the runtime's destroy then used ACC's immediate context
+    // unprotected (a4497571: the driver crashed at track loads on the API route; run 2b, 2026-12-05: four views deadlocked
+    // in the Pimax runtime, the game thread in xrDestroySwapchain, the render thread in xrAcquireSwapchainImage). Both
+    // methods defer them to the next xrEndFrame on the frame thread (the session's end flushes any left).
+    bool defer_swapchain_destroy() const override {
+        if (fourViews_ && !deferLogged_.exchange(true))
+            simqvfr::log_line("acc: four views: ACC's off-thread swapchain destroys go to the runtime at the next xrEndFrame, "
+                              "on the frame thread (as on the API route: the track-load deadlock of run 2b)");
+        return apiPath_ || fourViews_;
+    }
     // ACC's DLSS on the eyes (at DLAA: periphery_dlaa.h), ours on the focus views with the player's mode and preset.
     bool qvfr_focus_dlss() const override { return apiPath_ || (fourViews_ && ourDlss_); }
     void qvfr_set_dlss(const simqvfr::DlssSettings& s) override {
@@ -658,6 +669,7 @@ private:
     uint32_t offered_[2] = {0, 0};
     ApiFocusConfig apiFocusConfig_;
     bool fourViews_ = false;         // the four views run this launch (configure: QVFR on, the build matched)
+    mutable std::atomic<bool> deferLogged_{false};  // defer_swapchain_destroy's first answer in four views logged
     ViewsFixes fixes_;               // [experiment] acc_* fixes of the four views (views.h)
     PassProbeConfig passProbe_;      // acc_pass_probe / acc_focus_skip / acc_gather_clear (mesh_passes.h)
     GateRun gates_;                  // acc_focus / acc_copies (gates.h)
