@@ -816,6 +816,7 @@ void forget_view_records(SIZE_T dest, UINT count) {
             if (r->Release() <= 1)  // (the count before our AddRef: 1 is this record's alone)
                 retire(r);
         }
+        focus.srvOffNumber.erase(it->first);
         focus.srvInfo.erase(it);
         focus.srvForgotten.fetch_add(1, std::memory_order_relaxed);
     };
@@ -832,6 +833,64 @@ void forget_view_records(SIZE_T dest, UINT count) {
     for (UINT i = 0; i < count; ++i)
         if (const auto it = focus.srvInfo.find(dest + SIZE_T{i} * step); it != focus.srvInfo.end())
             drop(it);
+}
+
+namespace {
+bool in_game_heap(SIZE_T handle) {
+    const SIZE_T lo = focus.heapCpuLo.load(std::memory_order_relaxed), hi = focus.heapCpuHi.load(std::memory_order_relaxed);
+    return lo && handle >= lo && handle < hi;
+}
+}  // namespace
+
+size_t view_records_off_heap() {
+    return focus.srvOffNumber.size();
+}
+
+bool put_view_record(SIZE_T handle, const std::pair<ComPtr<ID3D12Resource>, D3D12_SHADER_RESOURCE_VIEW_DESC>& info) {
+    const bool inHeap = in_game_heap(handle);
+    if (!inHeap) {
+        // The oldest off-heap records go first (a few a call: the newest record of each resource is moved to the end).
+        for (int tries = 0; focus.srvOffNumber.size() >= kSrvOffHeapCap && !focus.srvOffOrder.empty() && tries < 64;
+             ++tries) {
+            const auto [h, n] = focus.srvOffOrder.front();
+            focus.srvOffOrder.pop_front();
+            const auto num = focus.srvOffNumber.find(h);
+            if (num == focus.srvOffNumber.end() || num->second != n)
+                continue;  // a stale entry: that record went or was made again since
+            const auto rec = focus.srvInfo.find(h);
+            if (rec == focus.srvInfo.end()) {
+                focus.srvOffNumber.erase(num);
+                continue;
+            }
+            const auto newest = focus.srvNewest.find(rec->second.first.Get());
+            if (newest != focus.srvNewest.end() && newest->second == h && tries < 48) {
+                const uint64_t again = focus.srvNextNumber++;
+                num->second = again;
+                focus.srvOffOrder.emplace_back(h, again);
+                continue;
+            }
+            forget_view_records(h, 1);
+            focus.srvEvicted.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (focus.srvNewest.size() > 4 * kSrvOffHeapCap)  // pointers of resources long gone: rebuilt from the records
+            std::erase_if(focus.srvNewest, [](const auto& v) {
+                const auto r = focus.srvInfo.find(v.second);
+                return r == focus.srvInfo.end() || r->second.first.Get() != v.first;
+            });
+    }
+    const auto it = focus.srvInfo.find(handle);
+    if (it == focus.srvInfo.end() && focus.srvInfo.size() >= kSrvRecordCap)
+        return false;
+    if (it != focus.srvInfo.end() && it->second.first.Get() != info.first.Get())
+        forget_view_records(handle, 1);  // (the old resource's last reference waits)
+    focus.srvInfo[handle] = info;
+    if (!inHeap) {
+        const uint64_t n = focus.srvNextNumber++;
+        focus.srvOffNumber[handle] = n;
+        focus.srvOffOrder.emplace_back(handle, n);
+        focus.srvNewest[info.first.Get()] = handle;
+    }
+    return true;
 }
 
 namespace {
