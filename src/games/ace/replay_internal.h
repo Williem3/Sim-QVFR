@@ -430,6 +430,7 @@ struct Focus {
     std::unordered_map<ID3D12Resource*, SIZE_T> srvNewest;  // a resource's newest off-heap record
     uint64_t srvNextNumber = 1;
     std::atomic<uint64_t> srvMadeInHeap{0}, srvEvicted{0};
+    std::atomic<uint64_t> views3dEvicted{0};  // per window: 3D textures let go of to make room (views3d full)
     std::atomic<uint64_t> monoReplays{0}, oitReplays{0};
     // per frame (logged at sample frames): per-eye lists taken by eye, replayed by eye, unfit, broken (draws < 0)
     std::atomic<uint32_t> monoTaken[2]{}, monoDone[2]{}, monoUnfit{0}, monoBroken{0}, monoOit{0}, monoMixed{0}, monoInStereo[2]{},
@@ -761,6 +762,8 @@ void forget_view_records(SIZE_T dest, UINT count);
 // refused (full).
 bool put_view_record(SIZE_T handle, const std::pair<ComPtr<ID3D12Resource>, D3D12_SHADER_RESOURCE_VIEW_DESC>& info);
 size_t view_records_off_heap();
+// Under focus.lock: the OIT composite's input without a twin: its target views watched ("OIT target list").
+void watch_oit_target(ID3D12Resource* r);
 // Under focus.lock: off-heap record numbers of records erased elsewhere (the release sweeps) go too.
 void prune_view_numbers();
 constexpr size_t kSrvOffHeapCap = 6144;

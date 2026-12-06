@@ -1255,6 +1255,11 @@ bool focus_prepare(const Stream& s) {
              "per eye pixel), reference %ux%u per eye",
              t.name.c_str(), t.depth ? "depth" : "colour", static_cast<int>(t.gameDesc.Format), t.gameDesc.SampleDesc.Count,
              t.focusW, t.focusH, focus.settings.boxFraction * 100, focus.settings.pixelScale, t.eyeW, t.eyeH);
+        if (t.name.rfind("oit", 0) == 0)  // which list makes the OIT twins (they came back late or never after a rebuild)
+            logf("replay focus: twin of %s made by a list: stereo %d, draws %u, pass constants %zu, targets %zu, per-eye %d "
+                 "(viewport x %.0f %.0fx%.0f), oit composite %d",
+                 t.name.c_str(), s.stereo ? 1 : 0, s.draws, s.passConstants.size(), s.targets.size(), s.monoSeen ? 1 : 0,
+                 s.monoX, s.monoW, s.monoH, s.oitDraw ? 1 : 0);
         focus.twins.emplace(v.resource.Get(), std::move(t));
         twinsMade.fetch_add(1);
         changed = true;

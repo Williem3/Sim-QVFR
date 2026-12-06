@@ -22,6 +22,7 @@ namespace simqvfr::replay_detail {
 // the same name (another resource: the game made it again). settings2 run 2026-12-06 10:12: after the first live
 // settings change, "no twin of oitAccumulation" at every OIT composite until the end.
 static std::string oit_missing_twin(ID3D12Resource* r) {
+    watch_oit_target(r);
     const D3D12_RESOURCE_DESC d = r->GetDesc();
     const std::string name = debug_name(r);
     size_t rtvs = 0;

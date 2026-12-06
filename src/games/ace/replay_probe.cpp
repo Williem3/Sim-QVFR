@@ -1199,6 +1199,20 @@ bool binds_oit_target(const Stream& s) {
     return false;
 }
 
+// Under focus.lock: the target views of a resource the OIT composite reads but has no twin of are watched (its name
+// was not set yet when the game made them, so note_view can miss them).
+void watch_oit_target(ID3D12Resource* r) {
+    for (const auto& [h, v] : focus.views) {
+        if (v.resource.Get() != r)
+            continue;
+        bool known = false;
+        for (const auto& o : oitRtvs)
+            known = known || o.load(std::memory_order_relaxed) == h;
+        if (!known)
+            oitRtvs[oitRtvNext.fetch_add(1) % oitRtvs.size()].store(h, std::memory_order_relaxed);
+    }
+}
+
 void note_view(ID3D12Resource* resource, DXGI_FORMAT format, D3D12_CPU_DESCRIPTOR_HANDLE handle, bool depth) {
     if (!resource || inReplay || is_back_buffer(resource))
         return;
@@ -2364,18 +2378,18 @@ void STDMETHODCALLTYPE srvViewHook(ID3D12Device* d, ID3D12Resource* r, const D3D
                 retire(v.Get());
                 return true;
             });
-        // ACE's fog grids are always recorded: the oldest other 3D texture makes room. A track's irradiance volumes
-        // (Laguna Seca: ~240) filled the list, and the grids ACE made again at a live settings change were recorded
-        // only when a place happened to be free (settings4 run 2026-12-06 10:26: "not among the 239 3D textures").
-        if (focus.views3d.size() >= 256 && debug_name(r).rfind("voxelGrid", 0) == 0) {
+        // Full: the oldest 3D texture that isn't one of ACE's fog grids makes room, so the newest are always recorded.
+        // Names are read here, not of the new one: ACE names a texture after making its views (settings5 run
+        // 2026-12-06 10:40: the grids ACE made again at every second live settings change were refused, the track's
+        // ~240 irradiance volumes filling the list; a check of the new texture's name never matched).
+        if (focus.views3d.size() >= 256) {
             const auto other = std::find_if(focus.views3d.begin(), focus.views3d.end(), [](const ComPtr<ID3D12Resource>& v) {
                 return debug_name(v.Get()).rfind("voxelGrid", 0) != 0;
             });
             if (other != focus.views3d.end()) {
-                logd("replay focus: fog: ACE's %s recorded in place of %s (our 3D list full)", debug_name(r).c_str(),
-                     debug_name(other->Get()).c_str());
                 retire(other->Get());
                 focus.views3d.erase(other);
+                focus.views3dEvicted.fetch_add(1, std::memory_order_relaxed);
             }
         }
         if (focus.views3d.size() < 256) {
@@ -2395,6 +2409,29 @@ void STDMETHODCALLTYPE srvViewHook(ID3D12Device* d, ID3D12Resource* r, const D3D
 void STDMETHODCALLTYPE copySimpleHook(ID3D12Device* d, UINT n, D3D12_CPU_DESCRIPTOR_HANDLE dest, D3D12_CPU_DESCRIPTOR_HANDLE src,
                                       D3D12_DESCRIPTOR_HEAP_TYPE type) {
     copySimpleOriginal(d, n, dest, src, type);
+    if (!inReplay && n && n <= 64 && (type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV)) {
+        // Target views copied (not made at the handle a list binds): our record follows, and the copy is counted, so a
+        // list binding it is not refused for want of a record. Only logged (the OIT targets' twins came back late or
+        // never after a live settings change; whether ACE binds copied target views is what this tells).
+        const SIZE_T step = d->GetDescriptorHandleIncrementSize(type);
+        AcquireSRWLockExclusive(&focus.lock);
+        for (UINT i = 0; i < n; ++i) {
+            const auto it = focus.views.find(src.ptr + SIZE_T{i} * step);
+            if (it == focus.views.end())
+                continue;
+            const ViewInfo v = it->second;
+            ViewInfo& to = focus.views[dest.ptr + SIZE_T{i} * step];
+            if (to.resource && to.resource.Get() != v.resource.Get() && focus.twins.count(to.resource.Get()))
+                focus.viewsMoved = true;
+            to = v;
+            static int epoch = 0, count = 0;
+            if (miss_allowed(epoch, count, 8))
+                logf("replay focus: the game copied a target view of its %s (%s)", debug_name(v.resource.Get()).c_str(),
+                     type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV ? "RTV" : "DSV");
+        }
+        ReleaseSRWLockExclusive(&focus.lock);
+        return;
+    }
     if (inReplay || type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || !n)
         return;
     const SIZE_T step = d->GetDescriptorHandleIncrementSize(type);
@@ -3354,18 +3391,20 @@ void replay_probe_frame_end() {
              s.hookMs / n, s.gameMs / n);
         {  // our records of the game's shader views (post, atmosphere, fog and OIT find the game's by them)
             AcquireSRWLockShared(&focus.lock);
-            const size_t known = focus.srvInfo.size(), offHeap = view_records_off_heap();
+            const size_t known = focus.srvInfo.size(), offHeap = view_records_off_heap(), known3d = focus.views3d.size();
             ReleaseSRWLockShared(&focus.lock);
             logf("replay focus: view records: %zu of the game's shader views known (cap %zu; %zu in its shader-visible "
                  "heap, %zu outside, cap %zu); this window made %llu (%llu in the heap), copied %llu, forgotten "
-                 "(overwritten) %llu, evicted (oldest outside) %llu, refused (full) %llu",
+                 "(overwritten) %llu, evicted (oldest outside) %llu, refused (full) %llu; ACE's 3D textures %zu of 256 "
+                 "(%llu let go of for room this window)",
                  known, kSrvRecordCap, known >= offHeap ? known - offHeap : 0, offHeap, kSrvOffHeapCap,
                  static_cast<unsigned long long>(focus.srvMade.exchange(0)),
                  static_cast<unsigned long long>(focus.srvMadeInHeap.exchange(0)),
                  static_cast<unsigned long long>(focus.srvCopied.exchange(0)),
                  static_cast<unsigned long long>(focus.srvForgotten.exchange(0)),
                  static_cast<unsigned long long>(focus.srvEvicted.exchange(0)),
-                 static_cast<unsigned long long>(focus.srvRefused.exchange(0)));
+                 static_cast<unsigned long long>(focus.srvRefused.exchange(0)), known3d,
+                 static_cast<unsigned long long>(focus.views3dEvicted.exchange(0)));
         }
         if (recordTiming.on) {
             RecordTiming& t = recordTiming;
