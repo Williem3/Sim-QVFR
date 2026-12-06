@@ -31,7 +31,14 @@ struct SubmitTrace {
     XrSession session = XR_NULL_HANDLE;
     std::vector<uint64_t> shapes;  // the session's frame shapes logged
     bool full = false;
+    // The runtime's refusals of a frame (issue 32: WMR showed black with nothing in the log). A refused frame is not
+    // shown, and the game rarely says so: the first few logged with their result, then a count now and then.
+    uint64_t refused = 0;
+    XrResult lastRefusal = XR_SUCCESS;
 } trace;
+
+constexpr uint64_t kRefusalsLogged = 5;
+constexpr uint64_t kRefusalsEvery = 900;
 
 // The loaded modules a motion compensator goes by (file names only: a path can hold the player's name).
 std::string compensator_modules() {
@@ -114,7 +121,17 @@ XrResult XRAPI_CALL traceEndFrame(XrSession session, const XrFrameEndInfo* info)
             }
         }
     }
-    return trace.endFrame(session, info);
+    const XrResult result = trace.endFrame(session, info);
+    if (XR_FAILED(result)) {
+        ++trace.refused;
+        if (trace.refused <= kRefusalsLogged || result != trace.lastRefusal || trace.refused % kRefusalsEvery == 0)
+            logf("submitted: the runtime refused frame %llu: xrEndFrame result=%d (%llu refused so far); the headset "
+                 "does not show it",
+                 static_cast<unsigned long long>(endFrames), static_cast<int>(result),
+                 static_cast<unsigned long long>(trace.refused));
+        trace.lastRefusal = result;
+    }
+    return result;
 }
 
 }  // namespace
