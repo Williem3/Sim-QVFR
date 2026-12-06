@@ -804,6 +804,36 @@ size_t sweep_released(bool* used = nullptr) {
     return dead.size();
 }
 
+void forget_view_records(SIZE_T dest, UINT count) {
+    if (focus.srvInfo.empty() || !focus.srvIncrement || !count)
+        return;
+    const SIZE_T step = focus.srvIncrement;
+    const auto drop = [](decltype(focus.srvInfo)::iterator it) {
+        // Our record may hold the last reference (the game let the resource go): it waits like everything else we let
+        // go of, as a replay recorded this frame may still read it.
+        if (ID3D12Resource* r = it->second.first.Get()) {
+            r->AddRef();
+            if (r->Release() <= 1)  // (the count before our AddRef: 1 is this record's alone)
+                retire(r);
+        }
+        focus.srvInfo.erase(it);
+        focus.srvForgotten.fetch_add(1, std::memory_order_relaxed);
+    };
+    if (count > 64 && count > focus.srvInfo.size()) {  // a big range: one pass over the records
+        const SIZE_T end = dest + SIZE_T{count} * step;
+        for (auto it = focus.srvInfo.begin(); it != focus.srvInfo.end();) {
+            const auto next = std::next(it);
+            if (it->first >= dest && it->first < end)
+                drop(it);
+            it = next;
+        }
+        return;
+    }
+    for (UINT i = 0; i < count; ++i)
+        if (const auto it = focus.srvInfo.find(dest + SIZE_T{i} * step); it != focus.srvInfo.end())
+            drop(it);
+}
+
 namespace {
 // Under focus.lock. Our fixed descriptor slots (tiles, fog, shadow, atmosphere, post, DLSS...) are written again on the
 // CPU once a rebuild has made their resources again, and D3D12 leaves a descriptor rewritten while a submitted list may
@@ -968,6 +998,10 @@ void focus_rebuild(const char* why) {
     remakeEpoch.fetch_add(1);
     focusRebuilds.fetch_add(1);
     logf("replay focus: rebuilt from nothing (%s): twins, tiles, fog, shadow, atmosphere, post and DLSS are made again", why);
+    logf("replay focus: view records at the rebuild: %zu of the game's shader views known (cap %zu), %zu target views; "
+         "refused at the cap so far this window %llu",
+         focus.srvInfo.size(), kSrvRecordCap, focus.views.size(),
+         static_cast<unsigned long long>(focus.srvRefused.load(std::memory_order_relaxed)));
 }
 
 // Under focus.lock: twins for every target the list binds, each sized from its own game target (two eyes side by

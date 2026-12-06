@@ -2203,14 +2203,58 @@ void check_reserved(SIZE_T dest, UINT count) {  // under focus.lock
 }
 // The other ways the game writes descriptors (CBVs, UAVs, multi-range copies), against our slots: a range compare,
 // the lock only for a write into the game's shader-visible heap.
+// Under focus.lock: a refused record (our records full): counted, logged once a rebuild.
+void note_srv_refused() {
+    focus.srvRefused.fetch_add(1, std::memory_order_relaxed);
+    static int epoch = 0, count = 0;
+    if (miss_allowed(epoch, count, 1))
+        logf("replay focus: our records of the game's shader views are full (%zu): a view the game made is not recorded "
+             "(post, atmosphere, fog or OIT may not find theirs)",
+             focus.srvInfo.size());
+}
+// Under focus.lock: the game copied n descriptors from src to dest: our records follow (a source we have no record of
+// overwrote whatever record the destination had).
+void copy_view_records(SIZE_T dest, SIZE_T src, UINT n) {
+    const SIZE_T step = focus.srvIncrement;
+    if (!step)
+        return;
+    for (UINT i = 0; i < n; ++i) {
+        const SIZE_T to = dest + SIZE_T{i} * step;
+        const auto it = focus.srvInfo.find(src + SIZE_T{i} * step);
+        if (it == focus.srvInfo.end()) {
+            forget_view_records(to, 1);
+            continue;
+        }
+        const auto info = it->second;
+        const auto old = focus.srvInfo.find(to);
+        if (old != focus.srvInfo.end()) {
+            if (old->second.first.Get() == info.first.Get()) {
+                old->second = info;
+                continue;
+            }
+            forget_view_records(to, 1);
+        }
+        if (focus.srvInfo.size() >= kSrvRecordCap) {
+            note_srv_refused();
+            continue;
+        }
+        focus.srvInfo[to] = info;
+        focus.srvCopied.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+// Our records of the game's shader views at those handles go too (the game wrote something else there).
 void note_game_write(SIZE_T dest, UINT count) {
     if (inReplay || !count)
         return;
     const SIZE_T lo = focus.heapCpuLo.load(std::memory_order_relaxed), hi = focus.heapCpuHi.load(std::memory_order_relaxed);
-    if (dest < lo || dest >= hi)
+    const bool inHeap = dest >= lo && dest < hi;
+    if (!inHeap && !focus.srvRecords.load(std::memory_order_relaxed))
         return;
     AcquireSRWLockExclusive(&focus.lock);
-    check_reserved(dest, count);
+    forget_view_records(dest, count);
+    if (inHeap)
+        check_reserved(dest, count);
+    focus.srvRecords.store(focus.srvInfo.size(), std::memory_order_relaxed);
     ReleaseSRWLockExclusive(&focus.lock);
 }
 void STDMETHODCALLTYPE uavViewHook(ID3D12Device* d, ID3D12Resource* r, ID3D12Resource* counter,
@@ -2226,6 +2270,32 @@ void STDMETHODCALLTYPE copyRangesHook(ID3D12Device* d, UINT destRanges, const D3
         return;
     for (UINT i = 0; i < destRanges; ++i)  // (no sizes: one descriptor a range)
         note_game_write(dest[i].ptr, destSizes ? destSizes[i] : 1);
+    // Our records follow the copies (as with the simple copy): the views the game places in its shader-visible heap
+    // this way are the ones its tables name. Source and destination ranges walked side by side.
+    if (inReplay || !src || !focus.srvRecords.load(std::memory_order_relaxed) ||
+        !(focus.settings.transparents || focus.settings.atmosphere || focus.settings.post))
+        return;
+    const SIZE_T step = d->GetDescriptorHandleIncrementSize(type);
+    AcquireSRWLockExclusive(&focus.lock);
+    UINT di = 0, si = 0, dOff = 0, sOff = 0;
+    while (di < destRanges && si < srcRanges) {
+        const UINT dLeft = (destSizes ? destSizes[di] : 1) - dOff, sLeft = (srcSizes ? srcSizes[si] : 1) - sOff;
+        const UINT k = std::min(dLeft, sLeft);
+        if (k)
+            copy_view_records(dest[di].ptr + SIZE_T{dOff} * step, src[si].ptr + SIZE_T{sOff} * step, k);
+        dOff += k;
+        sOff += k;
+        if (dOff >= (destSizes ? destSizes[di] : 1)) {
+            ++di;
+            dOff = 0;
+        }
+        if (sOff >= (srcSizes ? srcSizes[si] : 1)) {
+            ++si;
+            sOff = 0;
+        }
+    }
+    focus.srvRecords.store(focus.srvInfo.size(), std::memory_order_relaxed);
+    ReleaseSRWLockExclusive(&focus.lock);
 }
 void STDMETHODCALLTYPE srvViewHook(ID3D12Device* d, ID3D12Resource* r, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                                    D3D12_CPU_DESCRIPTOR_HANDLE dest) {
@@ -2241,12 +2311,25 @@ void STDMETHODCALLTYPE srvViewHook(ID3D12Device* d, ID3D12Resource* r, const D3D
                       ? tile_view_kind(r)
                       : -1;
     AcquireSRWLockExclusive(&focus.lock);
+    if (!focus.srvIncrement)
+        focus.srvIncrement = d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     if (r && desc && (focus.settings.transparents || focus.settings.atmosphere || focus.settings.post) &&
         (desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D || desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DMS ||
          desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE3D) &&
-        (r->GetDesc().Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) &&
-        focus.srvInfo.size() < 4096)
-        focus.srvInfo[dest.ptr] = {r, *desc};
+        (r->GetDesc().Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))) {
+        const auto it = focus.srvInfo.find(dest.ptr);
+        if (it != focus.srvInfo.end() || focus.srvInfo.size() < kSrvRecordCap) {
+            if (it != focus.srvInfo.end() && it->second.first.Get() != r)
+                forget_view_records(dest.ptr, 1);  // (the old resource's last reference waits, see there)
+            focus.srvInfo[dest.ptr] = {r, *desc};
+            focus.srvMade.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            note_srv_refused();
+        }
+    } else {
+        forget_view_records(dest.ptr, 1);  // another kind of view now: the record of the old one goes
+    }
+    focus.srvRecords.store(focus.srvInfo.size(), std::memory_order_relaxed);
     if (r && desc && desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE3D && focus.settings.fog &&
         focus.views3d.size() < 256 &&
         std::none_of(focus.views3d.begin(), focus.views3d.end(), [&](const ComPtr<ID3D12Resource>& v) { return v.Get() == r; }))
@@ -2280,15 +2363,11 @@ void STDMETHODCALLTYPE copySimpleHook(ID3D12Device* d, UINT n, D3D12_CPU_DESCRIP
         }
         ReleaseSRWLockExclusive(&focus.cbvLock);
     }
-    if ((focus.settings.transparents || focus.settings.atmosphere || focus.settings.post) && !focus.srvInfo.empty() &&
-        n <= 4096)
-        for (UINT i = 0; i < n; ++i) {
-            const auto it = focus.srvInfo.find(src.ptr + SIZE_T{i} * step);
-            if (it != focus.srvInfo.end() && focus.srvInfo.size() < 8192) {
-                const auto info = it->second;
-                focus.srvInfo[dest.ptr + SIZE_T{i} * step] = info;
-            }
-        }
+    if (!focus.srvIncrement)
+        focus.srvIncrement = step;
+    if ((focus.settings.transparents || focus.settings.atmosphere || focus.settings.post) && !focus.srvInfo.empty())
+        copy_view_records(dest.ptr, src.ptr, n);
+    focus.srvRecords.store(focus.srvInfo.size(), std::memory_order_relaxed);
     check_reserved(dest.ptr, n);
     ReleaseSRWLockExclusive(&focus.lock);
 }
@@ -3220,6 +3299,17 @@ void replay_probe_frame_end() {
              s.atmoReplays / n, s.postReplays / n, s.blurReplays / n, s.skyPatches / n, s.dlssEvaluations / n,
              gameDlss / n, static_cast<double>(focus.aaReplays.exchange(0)) / n, s.replayMs / n,
              s.hookMs / n, s.gameMs / n);
+        {  // our records of the game's shader views (post, atmosphere, fog and OIT find the game's by them)
+            AcquireSRWLockShared(&focus.lock);
+            const size_t known = focus.srvInfo.size();
+            ReleaseSRWLockShared(&focus.lock);
+            logf("replay focus: view records: %zu of the game's shader views known (cap %zu); this window made %llu, "
+                 "copied %llu, forgotten (overwritten) %llu, refused (full) %llu",
+                 known, kSrvRecordCap, static_cast<unsigned long long>(focus.srvMade.exchange(0)),
+                 static_cast<unsigned long long>(focus.srvCopied.exchange(0)),
+                 static_cast<unsigned long long>(focus.srvForgotten.exchange(0)),
+                 static_cast<unsigned long long>(focus.srvRefused.exchange(0)));
+        }
         if (recordTiming.on) {
             RecordTiming& t = recordTiming;
             const double lists = static_cast<double>(std::max<uint64_t>(1, t.lists.load()));

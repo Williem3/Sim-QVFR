@@ -411,7 +411,15 @@ struct Focus {
     bool shadowBroken = false, shadowReady = false;
     std::atomic<uint64_t> shadowReplays{0};
     // R2c: SRVs the game made of its render targets (CPU handle -> resource, view), for the OIT composite's tables
+    // A record goes when the game writes anything else at its handle (forget_view_records): records of the game's
+    // ring copies of old views used to pile up to the cap (8192) and the views of targets made again after a live
+    // settings change (ACE's LOD / mirror options, 2026-12-05 22:57 run) were never recorded: post, atmosphere, fog
+    // and OIT stayed off until a restart.
     std::unordered_map<SIZE_T, std::pair<ComPtr<ID3D12Resource>, D3D12_SHADER_RESOURCE_VIEW_DESC>> srvInfo;
+    SIZE_T srvIncrement = 0;  // the CBV/SRV/UAV handle step (set by the first descriptor hook)
+    // per window (the "view records" line): made by the game, copied, forgotten (overwritten), refused at the cap
+    std::atomic<uint64_t> srvMade{0}, srvCopied{0}, srvForgotten{0}, srvRefused{0};
+    std::atomic<size_t> srvRecords{0};  // srvInfo.size(), read without the lock (hooks skip work when none)
     std::atomic<uint64_t> monoReplays{0}, oitReplays{0};
     // per frame (logged at sample frames): per-eye lists taken by eye, replayed by eye, unfit, broken (draws < 0)
     std::atomic<uint32_t> monoTaken[2]{}, monoDone[2]{}, monoUnfit{0}, monoBroken{0}, monoOit{0}, monoMixed{0}, monoInStereo[2]{},
@@ -737,6 +745,9 @@ bool miss_allowed(int& epoch, int& count, int limit);  // the rate-limited "why 
 size_t sweep_released(bool* used);
 bool slots_writable();
 void focus_rebuild(const char* why);
+// Under focus.lock: our records of the game's shader views at dest .. dest + count - 1 go (the game wrote there).
+void forget_view_records(SIZE_T dest, UINT count);
+constexpr size_t kSrvRecordCap = 16384;  // our records of the game's shader views (live ones only: far below)
 bool focus_prepare(const Stream& s);
 Replay* acquire_replay();                         // under focus.lock
 void add_pending(List* gameList, Replay* r);      // under focus.lock
