@@ -18,26 +18,26 @@ namespace simqvfr::launcher::lmu_settings {
 
 namespace {
 
-// The values as LMU's own comments in Settings.JSON name them ("0=Low 1=Medium 2=High 3=Full"); the ini's post effects
-// and MSAA as the game's menu writes them (post effects has no Off: Low is 0; MSAA the sample count).
+// The values as LMU stores them, named as LMU's in-game menu names them (checked against Willie's Settings.JSON and the
+// in-game menu, 2026-12-06). Settings.JSON's own comments are rFactor 2's and lag the menu: the detail ones say
+// "3=Full"/"3=Max", the menu says Ultra; the reflections have no Off in the menu (0 is Low); motion blur is a 3-way
+// choice, not a sample count. The ini's post effects and MSAA as the game's menu writes them (post effects has no Off:
+// Low is 0; MSAA the sample count, None at 0).
 constexpr Option kPost[] = {{"0", I18N(L"Low")}, {"1", I18N(L"Medium")}, {"2", I18N(L"High")}, {"3", I18N(L"Ultra")}};
-constexpr Option kMsaa[] = {{"0", I18N(L"Off")}, {"2", L"2x"}, {"4", L"4x"}, {"8", L"8x"}};
-constexpr Option kDetail[] = {{"0", I18N(L"Low")}, {"1", I18N(L"Medium")}, {"2", I18N(L"High")}, {"3", I18N(L"Full")}};
-constexpr Option kTexture[] = {{"0", I18N(L"Low")}, {"1", I18N(L"Medium")}, {"2", I18N(L"High")}, {"3", I18N(L"Max")}};
-constexpr Option kFilter[] = {{"0", I18N(L"Bilinear")}, {"1", I18N(L"Trilinear")}, {"2", L"2x AF"},
-                              {"3", L"4x AF"},          {"4", L"8x AF"},            {"5", L"16x AF"}};
+constexpr Option kMsaa[] = {{"0", I18N(L"None")}, {"2", L"2x"}, {"4", L"4x"}, {"8", L"8x"}};
+// The four detail settings and both reflections. The reflections have no Off: 0 is Low (a file holding 1 is Medium).
+constexpr Option kLowToUltra[] = {{"0", I18N(L"Low")}, {"1", I18N(L"Medium")}, {"2", I18N(L"High")}, {"3", I18N(L"Ultra")}};
+constexpr Option kFilter[] = {{"0", I18N(L"Bilinear")}, {"1", I18N(L"Trilinear")}, {"2", L"X2 Anisotropic"},
+                              {"3", L"X4 Anisotropic"}, {"4", L"X8 Anisotropic"},  {"5", L"X16 Anisotropic"}};
 constexpr Option kOffToUltra[] = {{"0", I18N(L"Off")},  {"1", I18N(L"Low")},  {"2", I18N(L"Medium")},
                                   {"3", I18N(L"High")}, {"4", I18N(L"Ultra")}};
 constexpr Option kShadowBlur[] = {{"0", I18N(L"Off")}, {"1", I18N(L"Fast")}, {"2", I18N(L"Optimal")}, {"3", I18N(L"Quality")}};
-constexpr Option kSoftParticles[] = {{"0", I18N(L"Off")}, {"1", I18N(L"Cheap soft edges")}, {"2", I18N(L"Depth-buffered")}};
-constexpr Option kMotionBlur[] = {{"0", I18N(L"Off")}, {"1", I18N(L"Low")}, {"2", I18N(L"Medium")}, {"3", I18N(L"High")}};
+constexpr Option kSoftParticles[] = {{"0", I18N(L"Off")}, {"1", I18N(L"Low")}, {"2", I18N(L"High")}};
+constexpr Option kMotionBlur[] = {{"0", I18N(L"Off")}, {"1", I18N(L"Trackside only")}, {"2", I18N(L"On")}};
 constexpr Option kSharpening[] = {{"0", I18N(L"Off")},          {"1", I18N(L"Very blurry")}, {"2", I18N(L"Blurry")},
                                   {"5", I18N(L"Auto")},         {"3", I18N(L"Sharp")},       {"4", I18N(L"Very sharp")}};
 constexpr Option kLiveTv[] = {{"0", I18N(L"Off")}, {"1", I18N(L"Trackside cameras only")}, {"2", I18N(L"On")}};
 constexpr Option kPitcrew[] = {{"0", I18N(L"Off")}, {"1", I18N(L"Player only")}, {"2", I18N(L"Everybody")}};
-constexpr Option kVehicles[] = {{"5", L"5"},   {"10", L"10"}, {"16", L"16"}, {"20", L"20"},
-                                {"30", L"30"}, {"40", L"40"}, {"50", L"50"}, {"60", L"60"}};
-constexpr Option kHeadlights[] = {{"0", L"0"}, {"5", L"5"}, {"10", L"10"}, {"15", L"15"}, {"20", L"20"}};
 // Rearview_Back_Clip, metres, written as LMU writes it ("150.0"); 0.0 = the scene's own default.
 constexpr Option kMirrorDistance[] = {{"0.0", I18N(L"Circuit’s default")}, {"50.0", L"50 m"},   {"75.0", L"75 m"},
                                       {"100.0", L"100 m"},                 {"150.0", L"150 m"}, {"200.0", L"200 m"},
@@ -51,6 +51,14 @@ constexpr Option kUiRate[] = {{"15", L"15 Hz"}, {"20", L"20 Hz"}, {"30", L"30 Hz
 template <std::size_t N>
 Def choice(File f, const char* key, const wchar_t* label, const wchar_t* help, int group, const Option (&options)[N]) {
     return {f, key, Kind::Choice, label, help, group, options, N};
+}
+
+Def stepper(File f, const char* key, const wchar_t* label, const wchar_t* help, int group, int min, int max, int step) {
+    Def d{f, key, Kind::Stepper, label, help, group};
+    d.min = min;
+    d.max = max;
+    d.step = step;
+    return d;
 }
 
 Def toggle(File f, const char* key, const wchar_t* label, const wchar_t* help, int group) {
@@ -222,54 +230,55 @@ bool number(const std::string& s, double& v) {
 const std::vector<Def>& defs() {
     static const std::vector<Def> list = {
         // Image quality (Config_DX11_VR.ini)
-        choice(File::Config, "EPostProcessingSettings", I18N(L"Post effects"),
+        choice(File::Config, "EPostProcessingSettings", I18N(L"Post Effects"),
                I18N(L"Bloom, glare and the rest of LMU’s post-processing. Low has a known zoomed-periphery problem with "
                     L"MSAA off: use Medium or higher with Sim-QVFR."),
                0, kPost),
-        choice(File::Config, "MSAA", L"MSAA",
+        choice(File::Config, "MSAA", L"FSAA",
                I18N(L"LMU’s own anti-aliasing. Turn it off when Sim-QVFR’s DLSS is on: DLSS then does all the "
                     L"anti-aliasing."),
                0, kMsaa),
         toggle(File::Config, "UseFXAA", L"FXAA", I18N(L"A cheap screen-space edge blur on top of the picture."), 0),
-        toggle(File::Config, "VrMirror", I18N(L"Mirror on the monitor"),
+        toggle(File::Config, "VrMirror", I18N(L"Display VR Mirror"),
                I18N(L"Shows the headset’s picture in LMU’s window on the monitor too. Off saves a little GPU time."), 0),
         // Detail (Settings.JSON)
-        choice(File::Player, "Track Detail", I18N(L"Circuit detail"), I18N(L"How much of the circuit’s scenery is drawn."),
-               1, kDetail),
-        choice(File::Player, "Player Detail", I18N(L"Car detail"), I18N(L"The detail of your own car."), 1, kDetail),
-        choice(File::Player, "Opponent Detail", I18N(L"Opponent detail"), I18N(L"The detail of the other cars."), 1,
-               kDetail),
-        choice(File::Player, "Texture Detail", I18N(L"Texture detail"), I18N(L"The textures’ resolution: costs video memory."),
-               1, kTexture),
-        choice(File::Player, "Texture Filter", I18N(L"Texture filtering"),
+        choice(File::Player, "Track Detail", I18N(L"Circuit Detail"), I18N(L"How much of the circuit’s scenery is drawn."),
+               1, kLowToUltra),
+        choice(File::Player, "Player Detail", I18N(L"Player Detail"), I18N(L"The detail of your own car."), 1, kLowToUltra),
+        choice(File::Player, "Opponent Detail", I18N(L"Opponent Detail"), I18N(L"The detail of the other cars."), 1,
+               kLowToUltra),
+        choice(File::Player, "Texture Detail", I18N(L"Texture Detail"), I18N(L"The textures’ resolution: costs video memory."),
+               1, kLowToUltra),
+        choice(File::Player, "Texture Filter", I18N(L"Texture Filter"),
                I18N(L"Anisotropic filtering keeps the road and kerbs sharp at an angle."), 1, kFilter),
         choice(File::Player, "Texture Sharpening", I18N(L"LMU texture sharpening"),
                I18N(L"LMU’s own mip bias. With Sim-QVFR’s DLSS on, leave it on Auto and use DLSS’s Texture sharpening."),
                1, kSharpening),
-        choice(File::Player, "Max Visible Vehicles", I18N(L"Visible cars"),
-               I18N(L"The most cars LMU draws at once: fewer saves CPU time in a full field."), 1, kVehicles),
+        // LMU's own arrows step by 1; up to the biggest grid LMU races (Le Mans, 62 cars).
+        stepper(File::Player, "Max Visible Vehicles", I18N(L"Visible Vehicles"),
+                I18N(L"The most cars LMU draws at once: fewer saves CPU time in a full field."), 1, 1, 62, 1),
         choice(File::Player, "Pitcrew Detail Level", I18N(L"Pit crews"), I18N(L"Whose pit crews are drawn."), 1, kPitcrew),
-        choice(File::Player, "Live TV Displays", I18N(L"Live TV screens"),
+        choice(File::Player, "Live TV Displays", I18N(L"Live TV Displays"),
                I18N(L"The circuit’s big screens showing the race: each one is another view to draw."), 1, kLiveTv),
         // Lighting and effects
         choice(File::Player, "Shadows", I18N(L"Shadows"), I18N(L"Shadow detail."), 2, kOffToUltra),
-        choice(File::Player, "Shadow Blur", I18N(L"Shadow blur"), I18N(L"How soft the shadows’ edges are."), 2,
+        choice(File::Player, "Shadow Blur", I18N(L"Shadow Blur"), I18N(L"How soft the shadows’ edges are."), 2,
                kShadowBlur),
-        choice(File::Player, "Environment Reflections", I18N(L"Environment reflections"),
-               I18N(L"Live reflections of the surroundings on the cars."), 2, kOffToUltra),
-        choice(File::Player, "Road Reflections", I18N(L"Road reflections"),
-               I18N(L"Reflections on a wet road and the heat haze."), 2, kOffToUltra),
+        choice(File::Player, "Environment Reflections", I18N(L"Environment Reflection"),
+               I18N(L"Live reflections of the surroundings on the cars."), 2, kLowToUltra),
+        choice(File::Player, "Road Reflections", I18N(L"Road Reflection"),
+               I18N(L"Reflections on a wet road and the heat haze."), 2, kLowToUltra),
         toggle(File::Player, "Screen Space Ambient Occlusion", I18N(L"Ambient occlusion (SSAO)"),
                I18N(L"Soft contact shadows in corners and under objects."), 2),
-        choice(File::Player, "Special FX", I18N(L"Special effects"), I18N(L"Smoke, sparks, spray and dust."), 2,
+        choice(File::Player, "Special FX", I18N(L"Special Effects"), I18N(L"Smoke, sparks, spray and dust."), 2,
                kOffToUltra),
-        choice(File::Player, "Soft Particles", I18N(L"Soft particles"),
+        choice(File::Player, "Soft Particles", I18N(L"Soft Particles"),
                I18N(L"Softens where smoke and spray meet the scenery."), 2, kSoftParticles),
-        choice(File::Player, "Motion blur", I18N(L"Motion blur"), I18N(L"Usually off in VR."), 2, kMotionBlur),
+        choice(File::Player, "Motion blur", I18N(L"Motion Blur"), I18N(L"Usually off in VR."), 2, kMotionBlur),
         dev_only(toggle(File::Player, "Headlights On Cars", I18N(L"Headlights light other cars"),
                I18N(L"Other cars lit by headlights at night."), 2)),
-        choice(File::Player, "Max Headlights", I18N(L"Headlights"),
-               I18N(L"The most cars whose headlights light the scene (up to 20)."), 2, kHeadlights),
+        stepper(File::Player, "Max Headlights", I18N(L"Headlights"),
+                I18N(L"The most cars whose headlights light the scene (up to 20)."), 2, 0, 20, 2),
         dev_only(toggle(File::Player, "Sun Occlusion", I18N(L"Sun occlusion"), I18N(L"Sunlight dimmed by the clouds."), 2)),
         dev_only(toggle(File::Player, "Wind and Crowd Motion", I18N(L"Wind and crowd motion"),
                I18N(L"Trees in the wind and moving crowds."), 2)),
@@ -291,7 +300,7 @@ const std::vector<Def>& defs() {
         // Virtual reality
         toggle(File::Player, "VR Enable Hidden Area Mask", I18N(L"Hidden area mask"),
                I18N(L"Skips the pixels the headset’s lenses never show."), 4),
-        toggle(File::Player, "Vehicle Occlusion Culling", I18N(L"Vehicle occlusion culling"),
+        toggle(File::Player, "Vehicle Occlusion Culling", I18N(L"Vehicle Occlusion Culling"),
                I18N(L"Skips cars hidden behind other objects: saves CPU time in traffic."), 4),
         // Advanced performance
         dev_only(choice(File::Player, "Auto Detail Framerate", I18N(L"Lower detail under"),
@@ -355,6 +364,26 @@ int option_index(const Def& d, const std::string& value) {
             return static_cast<int>(i);
     }
     return -1;
+}
+
+bool step_value(const Def& d, const std::string& value, int dir, std::string& next) {
+    double v = 0;
+    if (d.kind != Kind::Stepper || d.step <= 0 || dir == 0 || !number(value, v))
+        return false;
+    const long long now = std::llround(v), step = d.step;
+    // The grid's neighbour in that direction (min + k*step), so an off-grid value lands on the grid.
+    const long long off = ((now - d.min) % step + step) % step;
+    long long to = dir < 0 ? now - (off ? off : step) : now + (step - off);
+    if (dir < 0 && (now <= d.min))
+        return false;
+    if (dir > 0 && (now >= d.max))
+        return false;
+    if (to < d.min)
+        to = d.min;
+    if (dir > 0 && to > d.max)
+        to = d.max;
+    next = std::to_string(to);
+    return true;
 }
 
 bool toggle_on(const std::string& value, bool& known) {

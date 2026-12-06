@@ -72,7 +72,22 @@ std::wstring value_name(const ls::Def& d, const std::string& value) {
     return i >= 0 ? std::wstring(tr(d.options[i].name)) : trf(L"Other ({value})", {{L"value", widen_ascii(value)}});
 }
 
-// A setting's row: a switch or a pop-up; read only (its value) while LMU runs; a note when LMU's file lacks it.
+// A stepper's row (Visible Vehicles, Headlights): the number between − and +, as LMU's own arrows; option 0 is −, 1 is +.
+void stepper_row(Body& b, std::size_t i, const std::wstring& label, const std::wstring& help, const std::string& value) {
+    const Ctl id = setting_ctl(i);
+    const std::wstring minus = L"\u2212", plus = L"+", shown = widen_ascii(value);
+    const float bw = t::kControlHeight, vw = 44, gap = 4, tw = bw * 2 + vw + gap * 2;
+    b.trailing(
+        label, help, tw, t::kControlHeight,
+        [=](const Rect& r) {
+            button(id, {r.x, r.y, bw, r.h}, minus, Btn::Secondary, nullptr, 0);
+            app.canvas.text(shown, t::kValue, {r.x + bw + gap, r.y, vw, r.h}, col(app.c->label), Align::Center);
+            button(id, {r.x + bw + gap + vw + gap, r.y, bw, r.h}, plus, Btn::Secondary, nullptr, 1);
+        },
+        label + L": " + shown + L". " + help);
+}
+
+// A setting's row: a switch, a stepper or a pop-up; read only (its value) while LMU runs; a note when LMU's file lacks it.
 void setting_row(Body& b, std::size_t i) {
     const ls::Def& d = ls::defs()[i];
     const std::wstring label = tr(d.label), help = tr(d.help);
@@ -90,7 +105,11 @@ void setting_row(Body& b, std::size_t i) {
         return;
     }
     if (readOnly) {
-        b.row(label, help, value_name(d, value));
+        b.row(label, help, d.kind == ls::Kind::Stepper ? widen_ascii(value) : value_name(d, value));
+        return;
+    }
+    if (d.kind == ls::Kind::Stepper) {
+        stepper_row(b, i, label, help, value);
         return;
     }
     std::vector<std::wstring> items;
@@ -264,6 +283,13 @@ void lmu_game_activate(Ctl id, int option) {
     const ls::Def* d = def_of(id);
     if (!d)
         return;
+    if (d->kind == ls::Kind::Stepper) {  // − (option 0) or + (1; Space on the row without a button focused)
+        const std::size_t at = static_cast<std::size_t>(setting_index(id));
+        std::string next;
+        if (at < app.lmuGame.values.size() && ls::step_value(*d, app.lmuGame.values[at], option == 0 ? -1 : 1, next))
+            write(*d, next);
+        return;
+    }
     if (d->kind == ls::Kind::Choice) {
         if (option >= 0 && setting_index(id) >= 0)
             lmu_game_choose(id, option);

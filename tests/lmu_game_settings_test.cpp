@@ -135,6 +135,52 @@ int SIM_QVFR_TEST_MAIN() {
                   ls::option_index(*mirror, "150") == ls::option_index(*mirror, "150.0") &&
                   ls::option_index(*mirror, "0.0") == 0 && ls::option_index(*mirror, "120.0") == -1,
               "table: mirror draw distance finds LMU's float values, 0.0 is the circuit's default");
+        // What LMU's menu shows for a stored value: Willie's Settings.JSON against his in-game screenshots, 2026-12-06.
+        auto shown_as = [](const char* key, const char* value) -> std::wstring {
+            for (const ls::Def& d : ls::defs())
+                if (std::string(d.key) == key) {
+                    const int i = ls::option_index(d, value);
+                    return i < 0 ? L"?" : d.options[i].name;
+                }
+            return L"(no such setting)";
+        };
+        check(shown_as("Road Reflections", "1") == L"Medium" && shown_as("Environment Reflections", "1") == L"Medium" &&
+                  shown_as("Road Reflections", "0") == L"Low" && shown_as("Road Reflections", "3") == L"Ultra" &&
+                  shown_as("Road Reflections", "4") == L"?",
+              "table: reflections have no Off, 0 is Low, 1 is Medium (the game showed Medium for 1)");
+        check(shown_as("Track Detail", "3") == L"Ultra" && shown_as("Player Detail", "2") == L"High" &&
+                  shown_as("Opponent Detail", "1") == L"Medium" && shown_as("Texture Detail", "3") == L"Ultra",
+              "table: the four detail settings go Low to Ultra");
+        check(shown_as("Soft Particles", "1") == L"Low" && shown_as("Soft Particles", "2") == L"High",
+              "table: soft particles Off, Low, High (the game showed Low for 1)");
+        check(shown_as("Motion blur", "2") == L"On" && shown_as("Motion blur", "1") == L"Trackside only" &&
+                  shown_as("Motion blur", "3") == L"?",
+              "table: motion blur Off, Trackside only, On (the game showed On for 2)");
+        check(shown_as("Texture Filter", "5") == L"X16 Anisotropic" && shown_as("Shadows", "1") == L"Low" &&
+                  shown_as("Special FX", "1") == L"Low" && shown_as("Shadow Blur", "2") == L"Optimal" &&
+                  shown_as("MSAA", "0") == L"None",
+              "table: texture filter, shadows, special effects, shadow blur and MSAA named as the game names them");
+        // Visible Vehicles and Headlights: − / + steppers, as LMU's own arrows (Willie, 2026-12-06).
+        const ls::Def* cars = nullptr;
+        const ls::Def* lights = nullptr;
+        for (const ls::Def& d : ls::defs()) {
+            if (std::string(d.key) == "Max Visible Vehicles")
+                cars = &d;
+            if (std::string(d.key) == "Max Headlights")
+                lights = &d;
+        }
+        auto stepped = [](const ls::Def* d, const char* value, int dir) -> std::string {
+            std::string next;
+            return d && ls::step_value(*d, value, dir, next) ? next : std::string("end");
+        };
+        check(cars && cars->kind == ls::Kind::Stepper && stepped(cars, "16", 1) == "17" && stepped(cars, "16", -1) == "15" &&
+                  stepped(cars, "1", -1) == "end" && stepped(cars, "62", 1) == "end" && stepped(cars, "80", -1) == "79" &&
+                  stepped(cars, "80", 1) == "end" && stepped(cars, "abc", 1) == "end",
+              "table: Visible Vehicles steps by 1 from 1 to 62; a bigger file value steps down from where it is");
+        check(lights && lights->kind == ls::Kind::Stepper && stepped(lights, "10", 1) == "12" &&
+                  stepped(lights, "10", -1) == "8" && stepped(lights, "7", 1) == "8" && stepped(lights, "7", -1) == "6" &&
+                  stepped(lights, "0", -1) == "end" && stepped(lights, "20", 1) == "end" && stepped(lights, "19", 1) == "20",
+              "table: Headlights steps by 2 from 0 to 20; an odd file value lands on the grid");
         bool grouped = true;
         int advanced = 0;
         for (const ls::Def& d : ls::defs()) {

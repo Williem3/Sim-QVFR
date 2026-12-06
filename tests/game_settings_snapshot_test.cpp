@@ -62,21 +62,21 @@ int SIM_QVFR_TEST_MAIN() {
     {
         const std::string t = sl::lmu_settings_text(true, kIni, true, kJson);
         check(has(t, "[Config_DX11_VR.ini]\n") && has(t, "[Settings.JSON Graphic Options]\n"), "lmu: both sections");
-        check(has(t, "EPostProcessingSettings=2 ; Post effects: High\n"), "lmu: a choice with its name");
-        check(has(t, "MSAA=4 ; MSAA: 4x\n"), "lmu: MSAA's sample count");
+        check(has(t, "EPostProcessingSettings=2 ; Post Effects: High\n"), "lmu: a choice with its name");
+        check(has(t, "MSAA=4 ; FSAA: 4x\n"), "lmu: MSAA's sample count");
         check(has(t, "UseFXAA=0 ; FXAA: Off\n") && has(t, "Rearview Cull=true ; Rear-view cull: On\n"),
               "lmu: switches as On/Off, ini and JSON");
         check(has(t, "Shadows=3 ; Shadows: High\n"), "lmu: a JSON choice");
-        check(has(t, "Track Detail=7 ; Circuit detail: other\n"), "lmu: a value the table doesn't know kept as it is");
+        check(has(t, "Track Detail=7 ; Circuit Detail: other\n"), "lmu: a value the table doesn't know kept as it is");
         check(has(t, "RenderScale=1.000\n") && has(t, "VRFOVScaling=(1.000, 1.000)\n") && has(t, "Max Framerate=0.0\n"),
               "lmu: the extras, raw");
         check(has(t, "Opponent Detail= ; not in the file\n"), "lmu: a setting the file lacks");
         check(!has(t, "Jane") && !has(t, "someone") && !has(t, "VideoGUID") && !has(t, "Shadows#"),
               "lmu: no names, livery, chat, paths, GPU id or comments");
         const std::wstring s = sl::game_settings_summary(t);
-        check(s.find(L"Post effects High, MSAA 4x, FXAA Off, Render scale 1.000, Upscaler 0") == 0,
+        check(s.find(L"Post Effects High, FSAA 4x, FXAA Off, Render scale 1.000, Upscaler 0") == 0,
               "lmu: the summary starts with image quality, in order");
-        check(s.find(L"Shadows High") != std::wstring::npos && s.find(L"Circuit detail 7") != std::wstring::npos,
+        check(s.find(L"Shadows High") != std::wstring::npos && s.find(L"Circuit Detail 7") != std::wstring::npos,
               "lmu: the summary names known values, raw unknown ones");
         check(s.find(L"Opponent") == std::wstring::npos, "lmu: the summary leaves out what the file lacks");
     }
@@ -129,7 +129,7 @@ int SIM_QVFR_TEST_MAIN() {
         check(summary == sl::game_settings_summary(newer), "report: the newest launch's summary");
         sl::IssueReport r;
         r.gameSettings = summary;
-        check(sl::issue_details(r).find(L"- **Game graphics (last launch):** Post effects High") != std::wstring::npos,
+        check(sl::issue_details(r).find(L"- **Game graphics (last launch):** Post Effects High") != std::wstring::npos,
               "report: details.md carries it");
         r.gameSettings.clear();
         check(sl::issue_details(r).find(L"Game graphics") == std::wstring::npos, "report: and no line without one");

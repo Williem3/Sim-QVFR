@@ -18,7 +18,7 @@
 namespace simqvfr::launcher::lmu_settings {
 
 enum class File { Config, Player };  // UserData\Config_DX11_VR.ini, UserData\player\Settings.JSON
-enum class Kind { Choice, Toggle };
+enum class Kind { Choice, Toggle, Stepper };  // Stepper: a whole number, − and + by `step` (as LMU's own arrows)
 
 // One of a choice's values: its text in the file and its name (English, the language file's key).
 struct Option {
@@ -37,6 +37,7 @@ struct Def {
     const Option* options = nullptr;  // Choice only
     std::size_t count = 0;
     bool devOnly = false;  // not vetted for players yet: development builds only (dev_build.h)
+    int min = 0, max = 0, step = 1;  // Stepper only
 };
 
 // The cards, in order.
@@ -70,6 +71,10 @@ bool write_value(File file, std::string& text, const char* key, const std::strin
 
 // A choice's option for a value (numbers compared as numbers: "1" is "1.0"); -1 when none is.
 int option_index(const Def& d, const std::string& value);
+// A stepper's next value one step down (dir < 0) or up (dir > 0), within its min and max; false at the end it is at, or
+// when the value isn't a number. A value off the step grid moves to the grid (7 with a step of 2: down to 6, up to 8);
+// one past the max (an older file) steps down from where it is, never jumps.
+bool step_value(const Def& d, const std::string& value, int dir, std::string& next);
 // A switch's state from its value: JSON true/false, the ini's 0/1. `known` false for anything else.
 bool toggle_on(const std::string& value, bool& known);
 // A switch's value for a state in a file: JSON true/false, the ini 1/0.
