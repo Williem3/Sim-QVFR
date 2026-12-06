@@ -103,8 +103,8 @@ void optimize_start(int64_t now) {
          limits.floor.density, limits.floor.width, limits.ceiling.periphery, limits.ceiling.density);
 }
 
-// The budget is the period xrWaitFrame gives ACE: with Cheeky's frame generation already the multiplied
-// one, so `in` leaves frame generation off. The GPU time is the whole GPU's per ACE frame (frame
+// The budget is the period xrWaitFrame gives ACE.
+// The GPU time is the whole GPU's per ACE frame (frame
 // generation, the composition and the runtime's compositor too) when the load sampler has it, else ACE's
 // own queue (90th percentile).
 QvfrWindow optimize_window() {

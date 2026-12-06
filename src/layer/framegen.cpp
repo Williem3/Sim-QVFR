@@ -3716,7 +3716,6 @@ bool framegen_wait(XrSession session, const XrFrameWaitInfo* info, XrFrameState*
     g.composedD3D12 = !g.composited && framegen_d3d12_composited();
     g.nativeQuad = nativeQuad.active;
     g.turbo = experiment.turbo.load(std::memory_order_relaxed);
-    g.frameGeneration = frame_generation_set();
     g.vectorXr = vectorXr;
     g.chained = (info && info->next) || state->next;
     g.waitThread = GetCurrentThreadId();

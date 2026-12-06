@@ -47,7 +47,7 @@ A new game supports QVFR or nothing.
 2. Add it to `kGames` in `games.cpp`, and give it the identity-only adapter in `adapters.cpp`
    (`IdentityAdapter`, `identity_adapter.h`; derive from it for the game's log-only probes, as `lmu/adapter.cpp` does).
    The layer now switches on in the game but **only logs**: it runs as `mode=off` whatever the ini says,
-   turns the session and swapchain logging on, and adds nothing to the game or the headset (no Cheeky,
+   turns the session and swapchain logging on, and adds nothing to the game or the headset (no
    menu, overlay or gaze actions). Its log shows the game's OpenXR session: graphics binding, views,
    swapchain sizes and formats, frame submission. `acc/` and `xplane/` started this way, and `lmu/` did too.
    `python tools/session_report.py <session log>` sums up any test run's log.
@@ -89,7 +89,7 @@ without knowing which:
   (`src/quad/helmet_pieces.h`: each PNG decoded and measured once, each compositor keeping only its
   textures). Its own head-locked layer is a swapchain of the session's API.
 - **D3D12 only for now:** the GPU frame timer (the overlay shows no GPU times on D3D11), the focus outline
-  drawn on uncomposed views, Cheeky Foveated DLSS.
+  drawn on uncomposed views.
 
 ## Still tied to ACE
 

@@ -44,9 +44,9 @@ int SIM_QVFR_TEST_MAIN() {
                                                 L"session-20261103-130000.log",  L"session-20261103-120000.log",
                                                 L"session-20261103-110000.log",  L"cpu-profile-20261103.txt",
                                                 L"cpu-profile-20261102.txt", L"cpu-profile-20261101.txt",
-                                                L"cheeky-snapshot.json",     L"hang-101010.dmp"};
-        check(zipped == want, "report: the inis, the newest three session logs and CPU captures, Cheeky's snapshot, "
-                              "a recent dump under the cap; no old, oversized or other files");
+                                                L"hang-101010.dmp"};
+        check(zipped == want, "report: the inis, the newest three session logs and CPU captures, "
+                              "a recent dump under the cap; no old, oversized or other files (a Cheeky snapshot left)");
         for (const wchar_t* name : {L"session-20261103-100000.log", L"session-20261103-110000.log", L"session-20261103-120000.log",
                                     L"session-20261103-130000.log"})
             fs::remove(logs / name);
@@ -349,22 +349,18 @@ int SIM_QVFR_TEST_MAIN() {
         troubled.eyeTracker = EyeTracker::Missing;
         troubled.vramUsedMb = 11000;
         troubled.vramBudgetMb = 11600;
-        troubled.cheekyStatus = L"missing";
         troubled.session.layersBelow = L"XR_APILAYER_MBUCCHIA_toolkit";
         troubled.session.limited = L"Pacing (frames late, neither saturated)";
         troubled.session.latePercent = 25;
-        Settings dlss;
-        dlss.cheeky.load = true;
-        const std::wstring found = titles(likely_causes(dlss, troubled));
-        check(found.find(L"tracker sent nothing") != std::wstring::npos && found.find(L"Cheeky missing") != std::wstring::npos &&
+        const std::wstring found = titles(likely_causes(healthy, troubled));
+        check(found.find(L"tracker sent nothing") != std::wstring::npos &&
                   found.find(L"VRAM was nearly full (95%") != std::wstring::npos &&
                   found.find(L"OpenXR Toolkit") != std::wstring::npos && found.find(L"25% of frames were late") != std::wstring::npos,
-              "causes: no eye tracker samples, Cheeky missing, VRAM near full, OpenXR Toolkit, late frames");
+              "causes: no eye tracker samples, VRAM near full, OpenXR Toolkit, late frames");
         Settings fixed;
         fixed.eyeTracking = false;
-        check(titles(likely_causes(fixed, troubled)).find(L"tracker") == std::wstring::npos &&
-                  titles(likely_causes(healthy, troubled)).find(L"Cheeky") == std::wstring::npos,
-              "causes: no tracker warning in Fixed, no Cheeky one with Foveated DLSS off");
+        check(titles(likely_causes(fixed, troubled)).find(L"tracker") == std::wstring::npos,
+              "causes: no tracker warning in Fixed");
         RuntimeInfo unfocused = fine;
         unfocused.eyeTracker = EyeTracker::Missing;
         unfocused.sessionFocus = 0;
@@ -421,7 +417,7 @@ int SIM_QVFR_TEST_MAIN() {
         check(issue_title(report) == L"[Problem] Sim-QVFR 1.2.3: ", "title: Not sure and no description: Problem, the version");
 
         report.description = L"The focus area jumps & flickers.";
-        report.causes = likely_causes(dlss, troubled);
+        report.causes = likely_causes(healthy, troubled);
         const std::wstring body = issue_body(report);
         const auto at = [&](const wchar_t* text) { return body.find(text); };
         check(body.starts_with(L"### What happened?\n\nThe focus area jumps & flickers.") &&

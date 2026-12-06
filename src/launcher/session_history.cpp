@@ -254,31 +254,6 @@ std::vector<std::wstring> setting_changes(const Settings& a, const Settings& b) 
     else if (a.shape.custom && !(a.shape == b.shape))
         out.push_back(L"Focus shape points");
     on_off(L"Focus outline", a.outline, b.outline);
-    const CheekySettings &c = a.cheeky, &d = b.cheeky;
-    on_off(L"Cheeky Foveated DLSS", c.load, d.load);
-    if (c.load && d.load) {
-        on_off(L"Foveated DLSS", c.processing, d.processing);
-        on_off(L"Cheaper outer views", c.outerDlaa, d.outerDlaa);
-        if (c.outerDlaa && d.outerDlaa)
-            values(L"Outer DLAA scale", percent(c.outerScale), percent(d.outerScale));
-        values(L"Focus supersampling", percent(c.supersampling), percent(d.supersampling));
-        on_off(L"DLSS-NR", c.nr, d.nr);
-        on_off(L"Frame generation", c.fg, d.fg);
-        if (c.fg && d.fg)
-            values(L"Frame generation", std::to_wstring(c.fgMultiplier) + L"x", std::to_wstring(d.fgMultiplier) + L"x");
-        // The rest (presets, the FG regions' scales, the release point, the motion fix): one line for them all.
-        CheekySettings x = c;
-        x.processing = d.processing;
-        x.outerDlaa = d.outerDlaa;
-        x.outerScale = d.outerScale;
-        x.supersampling = d.supersampling;
-        x.nr = d.nr;
-        x.fg = d.fg;
-        x.fgMultiplier = d.fgMultiplier;
-        x.fgBorder = d.fgBorder;  // an outline for checking, not a cost
-        if (!(x == d))
-            out.push_back(L"Foveated DLSS options");
-    }
     // Sim-QVFR's own DLSS (LMU), or AMD FSR in its place: the switch, then each option, by the DLSS card's names. The
     // DLL's folder isn't compared (which DLL, not a setting of the picture).
     const DlssSettings &e = a.dlss, &f = b.dlss;

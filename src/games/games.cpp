@@ -142,8 +142,8 @@ GameFeatures features_of(const json::Value* f) {
         const json::Value* v = f->find(key);
         return v && v->type == json::Value::Type::Bool && v->boolean;
     };
-    // What a mod's game can offer: the core's own features. Those tied to one game's code (Cheeky's DLSS, the road
-    // focus, car lighting, object detail…) aren't offered.
+    // What a mod's game can offer: the core's own features. Those tied to one game's code (the road focus, car
+    // lighting, object detail…) aren't offered.
     out.liveResolution = on("liveResolution");
     out.helmet = on("helmet");
     out.fovCrop = on("fovCrop");
@@ -248,7 +248,6 @@ int add_games_of(const std::filesystem::path& modFolder) {
         o.info.steamAppId = o.steamAppId.c_str();
         o.info.launchArgs = o.launchArgs.c_str();
         o.info.openComposite = nullptr;
-        o.info.dlssDll = nullptr;
         o.info.features = features_of(g.find("features"));
         o.info.builds = nullptr;
         o.info.buildCount = 0;

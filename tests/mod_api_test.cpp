@@ -63,11 +63,10 @@ void check(bool ok, const char* what) {
     }
 }
 
-// A game for the tests: Foveated DLSS and live resolution on, so the defaults that read GameInfo are visible.
+// A game for the tests: live resolution on, so the defaults that read GameInfo are visible.
 const GameInfo& test_game() {
     static const GameInfo g = [] {
         GameInfo i = {"testgame", L"Test Game", L"TG", L"test.exe", L"Test", L"", L"1", L"-vr"};
-        i.features.foveatedDlss = true;
         i.features.liveResolution = true;
         return i;
     }();
@@ -81,7 +80,6 @@ public:
     int starts = 0, frameEnds = 0;
     int32_t has_qvfr() override { return answer; }
     int32_t qvfr_eye_columns() override { return answer; }
-    int32_t loads_cheeky() override { return answer; }
     int32_t qvfr_live_resolution() override { return answer; }
     int32_t qvfr_composable() override { return answer; }
     uint32_t hang_watch_s() override { return answer > 0 ? 77u : 0u; }
@@ -135,7 +133,6 @@ void defaults_beyond_the_table() {
     check(a->info() == &test_game(), "the identity is the core's");
     check(a->has_qvfr(), "has_qvfr beyond the table: GameAdapter's true");
     check(a->qvfr_composable(), "qvfr_composable beyond the table: has_qvfr's");
-    check(a->loads_cheeky(), "loads_cheeky beyond the table: from GameInfo (Foveated DLSS on)");
     check(a->qvfr_live_resolution(), "qvfr_live_resolution beyond the table: from GameInfo");
     check(!a->qvfr_eye_columns(), "qvfr_eye_columns beyond the table: false");
     check(a->hang_watch_s() == 30, "hang_watch_s beyond the table: 30");
@@ -166,7 +163,7 @@ void defaults_beyond_the_table() {
     t = sqvfr::mod_table(mod, "testgame");
     mod.answer = sqvfr::Mod::kDefault;
     a = PluginAdapter::create(&test_game(), &t, why);
-    check(a && a->has_qvfr() && a->loads_cheeky() && !a->qvfr_eye_columns() && a->hang_watch_s() == 30,
+    check(a && a->has_qvfr() && !a->qvfr_eye_columns() && a->hang_watch_s() == 30,
           "kDefault answers: GameAdapter's");
     mod.answer = 1;
     check(a && a->qvfr_eye_columns() && a->hang_watch_s() == 77, "1: the mod's");
@@ -528,7 +525,7 @@ void scs_through_the_tables() {
         const wchar_t* ini = nullptr;  // no ini: QVFR off, as the SCS adapter reads it
         check(a.has_qvfr() == direct.has_qvfr() && a.qvfr_composable() == direct.qvfr_composable() &&
                   a.qvfr_compose_d3d11() == direct.qvfr_compose_d3d11() &&
-                  a.qvfr_eye_columns() == direct.qvfr_eye_columns() && a.loads_cheeky() == direct.loads_cheeky() &&
+                  a.qvfr_eye_columns() == direct.qvfr_eye_columns() &&
                   a.qvfr_live_resolution() == direct.qvfr_live_resolution() &&
                   a.attaches_action_sets() == direct.attaches_action_sets() &&
                   a.hang_watch_s() == direct.hang_watch_s() && a.observes_d3d11() == direct.observes_d3d11() &&

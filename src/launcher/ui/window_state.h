@@ -70,10 +70,6 @@ enum Ctl {
     // itself: a click there adds a point). kFocusOffsetX: the focus's horizontal place ([quad] fixed_offset_x,
     // gaze_offset_x), as kFocusOffset its vertical.
     kShape, kShapePointPick, kShapePointY, kShapePointX, kShapeReset, kShapeRemove, kShapeCanvas, kFocusOffsetX,
-    // Foveated DLSS (Cheeky Foveated DLSS, [cheeky]).
-    kCheekyUse, kCheekyRuntime, kCheekyOn, kCheekyOuter, kCheekyScale, kCheekyOuterPreset, kCheekyFocusPreset,
-    kCheekySupersampling, kCheekyMotionFix, kCheekyNr, kCheekyNrPreset, kCheekyNrPasses,
-    kFgOn, kFgMultiplier, kFgSize, kFgScale, kFgPeriphery, kFgRelease, kFgBorder,
     // Sim-QVFR's own DLSS ([dlss], DLSS pane; a game with GameFeatures::sideLoadedDlss): on, another nvngx_dlss.dll's
     // folder (Choose…, Use included), the focus views' mode and preset, the eyes' preset, texture sharpening, the other
     // cars' motion, the lights' glow.
@@ -174,9 +170,8 @@ enum Ctl {
     kOverviewProfile, kOverviewCard, kKofiTile,
     // The Preview card's eye: left, both, right (option: its index; app.previewEye).
     kPreviewEye,
-    // A launch check's way out (option: its index in app.checks): turn off the feature it is about, or open the guide to
-    // installing it.
-    kCheckOff, kCheckGuide,
+    // A launch check's way out (option: its index in app.checks): turn off the feature it is about.
+    kCheckOff,
     // Text a screen reader reads (reader_text): never a click target or a Tab stop.
     kText,
     // The undo bar's Undo (the last change).
@@ -230,19 +225,12 @@ enum class ThemeChoice { System, Light, Dark };
 
 inline constexpr wchar_t kLayerProfileNames[2][40] = {I18N(L"Launches from here"), I18N(L"Every app")};
 
-inline constexpr wchar_t kFgMultipliers[3][4] = {L"2x", L"3x", L"4x"};
-
-inline constexpr wchar_t kFgQuarters[4][8] = {L"25%", L"50%", L"75%", L"100%"};
-
 inline constexpr wchar_t kSupportUrl[] = L"https://ko-fi.com/williem3";
 // The community's Discord server (the rail's Discord button, above Ko-fi).
 inline constexpr wchar_t kDiscordUrl[] = L"https://discord.gg/FXsXbJvskk";
 
 // The OpenXR layers card's More (its list, for troubleshooting): Launch checks' Open OpenXR layers opens it.
 inline constexpr wchar_t kLayersMore[] = I18N(L"the add-ons and their order");
-
-// The README's guide to installing Cheeky Foveated DLSS (a launch check's How to install).
-inline constexpr wchar_t kCheekyGuideUrl[] = L"https://github.com/Williem3/Sim-QVFR#foveated-dlss-optional-nvidia-rtx-only";
 
 // The exe's hash, done on a worker: its message carries a new std::string (the hex digest).
 inline constexpr UINT kHashedMessage = WM_APP + 1;
@@ -1055,7 +1043,6 @@ void select_game(int option);
 int game_index();
 void close_popup(bool accept);
 int popup_item_at(float x, float y);
-void choose_cheeky_runtime();
 void choose_dlss_dll();
 void use_included_dlss();
 void choose_nr_dll();

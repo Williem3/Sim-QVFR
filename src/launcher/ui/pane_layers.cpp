@@ -205,15 +205,10 @@ Card layers_card() {
                 for (int i = 0; i < n; ++i) {
                     const PlannedLayer& l = app.layerPlan.layers[i];
                     std::wstring desc = !l.lock.empty() ? widen(l.lock) : l.systemOn ? L"" : tr(L"Off in Windows");
-                    // Cheeky's layer isn't the Picture tab's Use Cheeky Foveated DLSS: say which it is, while that is off.
-                    if (l.name == kCheekyLayer && l.lock.empty()) {
-                        const std::wstring what = !game_has(&games::GameFeatures::foveatedDlss)
-                                ? tr(L"Cheeky’s VR add-on, for Foveated DLSS in ACE and ACC")
-                            : !app.s.cheeky.load ? tr(L"Cheeky’s VR add-on. Foveated DLSS itself is off (Picture tab)")
-                                                 : L"";
-                        if (!what.empty())
-                            desc = what + (desc.empty() ? L"" : L" · " + desc);
-                    }
+                    // Cheeky's layer, left from an install of Cheeky Foveated DLSS: say what it is.
+                    if (l.name == kCheekyLayer && l.lock.empty())
+                        desc = std::wstring(tr(L"Cheeky’s VR add-on: Sim-QVFR no longer uses it")) +
+                               (desc.empty() ? L"" : L" · " + desc);
                     const bool on = l.on, locked = !l.lock.empty();
                     const std::wstring name = friendly_layer(l.name);
                     b.trailing(name, desc, kLayerControlsW, 32,

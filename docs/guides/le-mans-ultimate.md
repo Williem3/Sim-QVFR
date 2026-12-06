@@ -77,7 +77,6 @@ with the same options. Both are also in the headset menu.
 - **Pimax and Varjo:** the headset's software composes the views itself; see [Pimax and Varjo](headsets.md#pimax-and-varjo).
 - **VectorXR** (a separate tool that adds frame generation, made-up in-between frames) works alongside. Turn it on in
   the launcher's **Game › OpenXR layers**. Use one frame generator at a time.
-- **Not in LMU:** Cheeky Foveated DLSS (it builds on a game's own DLSS, which LMU doesn't have).
 
 ## The performance overlay's badge
 

@@ -38,7 +38,6 @@ public:
     bool own_qvfr(const wchar_t* ini) const override;
     bool qvfr_composable() const override;
     bool qvfr_compose_d3d11() const override;
-    bool loads_cheeky() const override;
     bool qvfr_eye_columns() const override;
     bool qvfr_one_view_size() const override;
     bool qvfr_separate_views() const override;

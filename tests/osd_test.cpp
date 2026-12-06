@@ -147,19 +147,6 @@ int SIM_QVFR_TEST_MAIN() {
         check(s.bound == OsdBound::Cpu, "frames over budget with an idle GPU: limited by the CPU");
     }
     {
-        const std::string json =
-            R"({"version":"0.6.3","system_load": {"valid": true, "gpu_valid": true, "cpu_total_percent": 24.1, )"
-            R"("gpu_busy_percent": 78.0024}, "fg": {"layer_present": true, "active": true, "state": "Generating frames", )"
-            R"("automatic": {"cpu_ms": 0, "gpu_ms": 0}, "performance": {"center_ms": 1.07, "total_ms": 1.72236}, )"
-            R"("cadence": {"valid": true, "game_fps": 86.1, "unique_fps": 90.1143, "refresh_hz": 90.0}}})";
-        const OsdCheeky c = osd_cheeky(json);
-        check(c.valid && c.active && c.state == L"Generating frames" && close_to(c.outputFps, 90.1143, 0.001) &&
-                  close_to(c.fgMs, 1.72236, 0.0001) && close_to(c.gpuBusyPercent, 78.0024, 0.0001) &&
-                  close_to(c.refreshHz, 90, 0.001),
-              "Cheeky's snapshot: FG active, its state, output fps, FG time, GPU busy and the headset's refresh");
-        check(!osd_cheeky("{}").valid && !osd_cheeky("").valid, "no snapshot: nothing from Cheeky");
-    }
-    {
         const OsdSummary s = osd_summary(steady(11.111, -1, -1));
         check(s.cpuMs < 0 && s.bound == OsdBound::Unknown, "no CPU or GPU time: the bound is unknown");
     }

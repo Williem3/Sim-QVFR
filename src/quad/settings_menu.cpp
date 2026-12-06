@@ -113,26 +113,8 @@ constexpr Spec kSpecs[] = {
     {MenuItem::MenuYaw, I18N(L"Horizontal"), -kMenuYawMax, kMenuYawMax, 1},
     {MenuItem::MenuPitch, I18N(L"Vertical"), -kMenuPitchMax, kMenuPitchMax, 1},
     {MenuItem::MenuWidth, I18N(L"Size"), kMenuWidthMin, kMenuWidthMax, 1},
-    // The page switch and the Foveated DLSS page (cheeky_settings.h's ranges; presets step through its list).
+    // The page switch.
     {MenuItem::Page, I18N(L"Page"), 0, 1, 1},
-    {MenuItem::CheekyProcessing, I18N(L"Foveated DLSS"), 0, 1, 1},
-    {MenuItem::CheekyOuterDlaa, I18N(L"Cheaper outer views"), 0, 1, 1},
-    {MenuItem::CheekyOuterScale, I18N(L"Outer DLAA scale"), kCheekyScaleMin, kCheekyScaleMax, kCheekyScaleStep},
-    {MenuItem::CheekyOuterPreset, I18N(L"Outer preset"), 0, 0, 1},
-    {MenuItem::CheekyFocusPreset, I18N(L"Focus preset"), 0, 0, 1},
-    {MenuItem::CheekySupersampling, I18N(L"Focus supersampling"), kCheekySupersamplingMin, kCheekySupersamplingMax,
-     kCheekySupersamplingStep},
-    {MenuItem::CheekyMotionFix, I18N(L"Fix motion-vector blur"), 0, 1, 1},
-    {MenuItem::CheekyNr, L"DLSS-NR", 0, 1, 1},
-    {MenuItem::CheekyNrPreset, I18N(L"DLSS-NR preset"), 0, kCheekyNrPresetMax, 1},
-    {MenuItem::CheekyNrPasses, I18N(L"DLSS-NR passes"), 1, kCheekyNrPassesMax, 1},
-    {MenuItem::FgOn, I18N(L"Frame generation"), 0, 1, 1},
-    {MenuItem::FgMultiplier, I18N(L"Multiplier"), 2, kCheekyFgMultiplierMax, 1},
-    {MenuItem::FgSize, I18N(L"Center region"), kCheekyFgSizeMin, kCheekyFgSizeMax, kCheekyFgSizeStep},
-    {MenuItem::FgScale, I18N(L"Center FG scale"), 25, 100, 25},
-    {MenuItem::FgPeriphery, I18N(L"Periphery FG scale"), 25, 100, 25},
-    {MenuItem::FgRelease, I18N(L"Release game"), 0, 2, 1},
-    {MenuItem::FgBorder, I18N(L"Show the center region"), 0, 1, 1},
     {MenuItem::OwnFgAutomatic, I18N(L"Mode"), 0, 1, 1},
     {MenuItem::OwnFgBelow, I18N(L"Use 2x below"), kFramegenAutoBelow.min, kFramegenAutoBelow.max, kFramegenAutoBelow.step},
     {MenuItem::OwnFgHeadroom, I18N(L"Headroom before full rate"), kFramegenAutoHeadroom.min, kFramegenAutoHeadroom.max,
@@ -188,8 +170,6 @@ constexpr Spec kSpecs[] = {
     {MenuItem::HeadView, I18N(L"View & helmet"), 0, 0, 0},
     {MenuItem::HeadDlss, L"DLSS", 0, 0, 0},
     {MenuItem::HeadNr, L"DLSS-NR", 0, 0, 0},
-    {MenuItem::HeadCheeky, I18N(L"Foveated DLSS"), 0, 0, 0},
-    {MenuItem::HeadFg, I18N(L"Frame generation"), 0, 0, 0},
     {MenuItem::HeadOwnFg, I18N(L"Frame generation"), 0, 0, 0},
     {MenuItem::HeadMenu, I18N(L"Headset menu"), 0, 0, 0},
     {MenuItem::HeadOverlay, I18N(L"Performance overlay"), 0, 0, 0},
@@ -580,14 +560,6 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
                 add({MenuItem::DlssFocusMode, MenuItem::DlssFocusPreset, MenuItem::DlssEyePreset, MenuItem::DlssSharpening,
                      MenuItem::DlssLightGlow});
         }
-        if (menu.cheeky.available) {
-            add({MenuItem::HeadCheeky, MenuItem::CheekyProcessing, MenuItem::CheekyOuterDlaa, MenuItem::CheekyOuterScale,
-                 MenuItem::CheekyOuterPreset, MenuItem::CheekyFocusPreset, MenuItem::CheekySupersampling,
-                 MenuItem::CheekyMotionFix, MenuItem::CheekyNr, MenuItem::CheekyNrPreset, MenuItem::CheekyNrPasses});
-            if (l.fgPage)
-                add({MenuItem::HeadFg, MenuItem::FgOn, MenuItem::FgMultiplier, MenuItem::FgSize, MenuItem::FgScale,
-                     MenuItem::FgPeriphery, MenuItem::FgRelease, MenuItem::FgBorder});
-        }
         if (l.eyeOff)  // a game with it (LMU): the Vision card
             add({MenuItem::HeadVision, MenuItem::EyeOff});
     }
@@ -680,7 +652,7 @@ std::wstring menu_subtitle(const SettingsMenu& menu) {
         return lang::tr(L"NVIDIA DLSS, run by Sim-QVFR through NVIDIA's NGX: changes apply at once");
     if (section == MenuItem::HeadNr)
         return lang::tr(L"NVIDIA DLSS neural rendering, your own nvngx_dlssnr.dll (experimental)");
-    return section == MenuItem::HeadCheeky || section == MenuItem::HeadFg ? cheeky_version_label(menu.cheeky.version) : L"";
+    return L"";
 }
 
 bool menu_key(SettingsMenu& menu, MenuKey key) {
@@ -727,7 +699,6 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
         menu.modChanged = mod;
         return true;
     }
-    CheekySettings& c = menu.cheeky.values;
     const int step = key == MenuKey::Right ? 1 : -1;
     DlssSettings& dl = menu.values.dlss;
     if (bool* flag = nr_flag(menu.values.nr, item)) {
@@ -787,31 +758,6 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
                                       : dlss_choice_step(kDlssLightGlow, dl.lightGlow, step);
         return dl.lightGlow != before;
     }
-    case MenuItem::CheekyProcessing: c.processing = !c.processing; return true;
-    case MenuItem::CheekyOuterDlaa: c.outerDlaa = !c.outerDlaa; return true;
-    case MenuItem::CheekyOuterScale: {
-        const int before = c.outerScale;
-        c.outerScale = std::clamp(c.outerScale + step * kCheekyScaleStep, kCheekyScaleMin, kCheekyScaleMax);
-        return c.outerScale != before;
-    }
-    case MenuItem::CheekyOuterPreset: c.outerPreset = cheeky_preset_step(c.outerPreset, step, false); return true;
-    case MenuItem::CheekyFocusPreset: c.focusPreset = cheeky_preset_step(c.focusPreset, step, true); return true;
-    case MenuItem::CheekySupersampling: {
-        const int before = c.supersampling;
-        c.supersampling = std::clamp(c.supersampling + step * kCheekySupersamplingStep, kCheekySupersamplingMin,
-                                     kCheekySupersamplingMax);
-        return c.supersampling != before;
-    }
-    case MenuItem::CheekyMotionFix: c.motionFix = !c.motionFix; return true;
-    case MenuItem::CheekyNr: c.nr = !c.nr; return true;
-    case MenuItem::CheekyNrPreset: c.nrPreset = ((c.nrPreset + step) % (kCheekyNrPresetMax + 1) + kCheekyNrPresetMax + 1) %
-                                                (kCheekyNrPresetMax + 1);
-        return true;
-    case MenuItem::CheekyNrPasses: {
-        const int before = c.nrPasses;
-        c.nrPasses = std::clamp(c.nrPasses + step, 1, kCheekyNrPassesMax);
-        return c.nrPasses != before;
-    }
     case MenuItem::HelmetDepth: {  // far (0), then 3 cm on: 1 cm a step up close, 5 cm from 20 cm
         int& d = menu.values.helmet.depth;
         const int before = d;
@@ -833,26 +779,6 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
         const int before = static_cast<int>(menu.values.helmet.visor);
         menu.values.helmet.visor = static_cast<VisorPosition>(std::clamp(before + step, 0, 2));
         return static_cast<int>(menu.values.helmet.visor) != before;
-    }
-    case MenuItem::FgRelease: {  // never, capture, generated (no wrap)
-        const int before = cheeky_fg_release_index(c.fgRelease);
-        c.fgRelease = kCheekyFgReleasePoints[std::clamp(before + step, 0, 2)];
-        return cheeky_fg_release_index(c.fgRelease) != before;
-    }
-    case MenuItem::FgOn: c.fg = !c.fg; return true;
-    case MenuItem::FgBorder: c.fgBorder = !c.fgBorder; return true;
-    case MenuItem::FgMultiplier:
-    case MenuItem::FgSize:
-    case MenuItem::FgScale:
-    case MenuItem::FgPeriphery: {
-        const Spec& sp = spec(item);
-        int& v = item == MenuItem::FgMultiplier ? c.fgMultiplier
-                 : item == MenuItem::FgSize     ? c.fgSize
-                 : item == MenuItem::FgScale    ? c.fgScale
-                                                : c.fgPeriphery;
-        const int before = v;
-        v = std::clamp(v + step * sp.step, sp.min, sp.max);
-        return v != before;
     }
     default: break;
     }
@@ -1245,11 +1171,8 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
             notes.push_back(L"The table counts each side from its first 1.5 s on: turn it off and on to start again");
         return notes;
     }
-    if (section == MenuItem::HeadCpu) {
-        if (menu.values.turbo && menu.cheeky.available && menu.cheeky.values.fg)
-            notes.push_back(lang::tr(L"Turbo mode stays off while frame generation is on"));
+    if (section == MenuItem::HeadCpu)
         return notes;
-    }
     if (page == MenuPage::Headset || page == MenuPage::Game)
         return notes;
     if (page == MenuPage::Color && section == MenuItem::HeadCarLight) {
@@ -1271,11 +1194,6 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
             notes.push_back(lang::tr(L"Not applied with focus_layer: the runtime shows the game's own periphery"));
         if (menu.values.color.on)
             notes.push_back(lang::tr(L"The whole view, periphery and focus alike; menus show as the game draws them"));
-        return notes;
-    }
-    if (section == MenuItem::HeadFg) {
-        if (menu.cheeky.values.fg)
-            notes.push_back(lang::tr(L"Needs OpenXR Toolkit's Turbo mode and other frame generation off"));
         return notes;
     }
     if (section == MenuItem::HeadDlss && menu.launch.ownDlss && menu.launch.dlssInGameChain) {
@@ -1326,7 +1244,7 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
         notes.push_back(lang::tr(L"A preset change restarts DLSS for a moment (a short stutter)"));
         return notes;
     }
-    if (section == MenuItem::HeadCheeky || section == MenuItem::HeadVision ||
+    if (section == MenuItem::HeadVision ||
         (section == MenuItem::HeadDlss && !menu.launch.ownDlss))
         return notes;
     if (section == MenuItem::HeadFoveation) {
@@ -1410,7 +1328,6 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
     std::vector<MenuLine> lines;
     const std::vector<MenuItem> items = menu_page_items(menu);
     MenuValues v = menu.values;
-    const CheekySettings& c = menu.cheeky.values;
     const MenuFit fit = menu_fit(menu);
     const Words w{shown};  // the panel's language, or English for the log (layer/menu.cpp)
     const auto on_off = [&w](bool on) { return std::wstring(w.t(on ? I18N(L"On") : I18N(L"Off"))); };
@@ -1515,40 +1432,6 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
         else if (items[i] == MenuItem::DlssLightGlow)  // under AMD FSR Low and High read as Off (they don't run there)
             line.value = w.t(fsr_runs(menu) ? dlss_choice_name(kFsrLightGlow, v.dlss.lightGlow)
                                             : dlss_choice_name(kDlssLightGlow, v.dlss.lightGlow));
-        else if (items[i] == MenuItem::FgOn)
-            line.value = on_off(c.fg);
-        else if (items[i] == MenuItem::FgMultiplier)
-            line.value = std::to_wstring(c.fgMultiplier) + L"x";
-        else if (items[i] == MenuItem::FgSize)
-            line.value = std::to_wstring(c.fgSize) + L"%";
-        else if (items[i] == MenuItem::FgScale)
-            line.value = std::to_wstring(c.fgScale) + L"%";
-        else if (items[i] == MenuItem::FgPeriphery)
-            line.value = std::to_wstring(c.fgPeriphery) + L"%";
-        else if (items[i] == MenuItem::FgBorder)
-            line.value = on_off(c.fgBorder);
-        else if (items[i] == MenuItem::FgRelease)
-            line.value = w.t(kCheekyFgReleaseNames[cheeky_fg_release_index(c.fgRelease)]);
-        else if (items[i] == MenuItem::CheekyProcessing)
-            line.value = on_off(c.processing);
-        else if (items[i] == MenuItem::CheekyOuterDlaa)
-            line.value = on_off(c.outerDlaa);
-        else if (items[i] == MenuItem::CheekyOuterScale)
-            line.value = std::to_wstring(c.outerScale) + L"%";
-        else if (items[i] == MenuItem::CheekyOuterPreset)
-            line.value = w.t(cheeky_preset_name(c.outerPreset));
-        else if (items[i] == MenuItem::CheekyFocusPreset)
-            line.value = w.t(cheeky_preset_name(c.focusPreset));
-        else if (items[i] == MenuItem::CheekySupersampling)
-            line.value = std::to_wstring(c.supersampling) + L"%";
-        else if (items[i] == MenuItem::CheekyMotionFix)
-            line.value = on_off(c.motionFix);
-        else if (items[i] == MenuItem::CheekyNr)
-            line.value = on_off(c.nr);
-        else if (items[i] == MenuItem::CheekyNrPreset)
-            line.value = w.t(kCheekyNrPresets[std::clamp(c.nrPreset, 0, kCheekyNrPresetMax)]);
-        else if (items[i] == MenuItem::CheekyNrPasses)
-            line.value = std::to_wstring(c.nrPasses);
         else if (items[i] == MenuItem::Outline)
             line.value = on_off(v.outline);
         else if (items[i] == MenuItem::FocusCorridor)

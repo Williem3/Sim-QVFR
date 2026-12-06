@@ -8,7 +8,6 @@
 #include <string>
 #include <vector>
 
-#include "cheeky/cheeky_host.h"
 #include "games/adapter.h"
 #include "games/game.h"
 #include "games/qvfr_off.h"
@@ -375,23 +374,6 @@ XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info
     }
     if (XR_FAILED(r))
         return r;
-    // Seconds before ACE initialises NGX, so Cheeky's hooks see its DLSS features created. Only in a game
-    // it's made for, and never in one its anti-cheat protects (running, or [launcher] anticheat=1 chosen).
-    std::wstring antiCheat;
-    const bool protectedGame = thisGame && ((thisGame->antiCheatStart && games::anticheat_chosen(live.ini.c_str(), *thisGame)) ||
-                                            games::anticheat_running(*thisGame, antiCheat));
-    if (protectedGame && game->loads_cheeky())
-        log_line("cheeky: off, the game's anti-cheat protects this launch");
-    if (game->loads_cheeky() && !protectedGame) {
-        cheeky_start(cheeky_config(live.ini.c_str(), layer_directory()));
-        {  // for the launcher's Foveated DLSS pane
-            static const wchar_t* const kStatus[] = {L"off", L"missing", L"refused", L"running"};
-            runtime_info(L"cheeky_status", kStatus[static_cast<int>(cheeky_status())]);
-            if (cheeky_running())
-                runtime_info(L"cheeky_version", cheeky_version());
-        }
-        cheeky_apply_ini();
-    }
     // Before ACE creates its D3D12 device and renderer, so renderer init sees the patched mode.
     if (experiment.dred)
         dred_enable();

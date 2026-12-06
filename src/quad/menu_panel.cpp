@@ -192,7 +192,7 @@ std::vector<uint32_t> draw_menu_panel(const std::wstring& title, const MenuResol
              kPanelWidth - kMargin, y + 36, kLabel, DT_RIGHT);
         y += 36;
     }
-    if (!subtitle.empty()) {  // the Foveated DLSS page: Cheeky's credit line
+    if (!subtitle.empty()) {  // a page's line under the title
         text(dc, smallFont, subtitle, kMargin, y, kPanelWidth - kMargin, y + 36, kDim, DT_LEFT | DT_END_ELLIPSIS);
     } else {
         // The focus area's sharpness at its centre and what the foveation saves.

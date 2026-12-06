@@ -420,11 +420,8 @@ Card cpu_card() {
                           L"CPU limits them.")
                      : tr(L"Off (the default): the game waits for the headset at the start of each frame, as it "
                           L"normally does."));
-        if (app.s.turbo && game_has(&games::GameFeatures::frameGeneration) && app.s.cheeky.load && app.s.cheeky.fg)
-            b.note(tr(L"Turbo mode stays off while Cheeky’s frame generation is on: the game can crash with both."));
-        else
-            b.note(tr(L"Don’t turn on OpenXR Toolkit’s Turbo mode as well: one is enough. It may add a little "
-                      L"latency; try it on and watch your frames. The headset menu’s Perf. Enhancers page changes it too."));
+        b.note(tr(L"Don’t turn on OpenXR Toolkit’s Turbo mode as well: one is enough. It may add a little "
+                  L"latency; try it on and watch your frames. The headset menu’s Perf. Enhancers page changes it too."));
     };
     c.reset = [](Settings& s) {
         s.cpuIsolateMain = Settings{}.cpuIsolateMain;
@@ -471,8 +468,6 @@ Card own_fg_card() {
         }
         if (app.s.turbo)
             b.note(tr(L"Frame generation stays off while Turbo mode is on (the CPU card): one of them paces the game."));
-        else if (app.s.cheeky.load && app.s.cheeky.fg)
-            b.note(tr(L"Frame generation stays off while Cheeky’s frame generation is on: one is enough."));
         else if (lmu_game_shown())
             b.note(tr(L"Le Mans Ultimate on Sim-QVFR’s own composition (not native quad views). Don’t use another frame "
                       L"generation (VectorXR, the headset’s own) at the same time: it stays off when it finds one."));

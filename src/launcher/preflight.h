@@ -9,17 +9,14 @@
 // - The launcher running as administrator: the game inherits it, and the OpenXR loader in an elevated game
 //   ignores the launch's layer folder (XR_API_LAYER_PATH). The launch registers its layers in HKLM for the game
 //   (explicit_layers.h), so it's a note; with that off (elevated_registration=0) the game starts on the desktop.
-// - Cheeky Foveated DLSS's loader (dxgi.dll, version.dll) in the game folder: ACE fails to start with it.
-// - With Cheeky on: its runtime and OpenXR layer found; OpenXR Toolkit nearer ACE than Cheeky's layer
-//   (ACE crashes at start otherwise); with its frame generation, Toolkit's Turbo mode off (ACE crashes).
-// - Sim-QVFR's Turbo mode and OpenXR Toolkit's both on (two turbos stacked): Toolkit's off; Sim-QVFR's with Cheeky's
-//   frame generation or VectorXR's layer in the launch: a note that it stays off.
+// - Cheeky Foveated DLSS's loader (dxgi.dll, version.dll) left in the game folder (Sim-QVFR no longer runs Cheeky):
+//   ACE fails to start with it.
+// - Sim-QVFR's Turbo mode and OpenXR Toolkit's both on (two turbos stacked): Toolkit's off; Sim-QVFR's with
+//   VectorXR's layer in the launch: a note that it stays off.
 // - Eye tracked foveation without eye tracking at the last launch.
 // - A game that reaches OpenXR through OpenComposite (ACC): OpenComposite's openvr_api.dll in its folder. A game a mod
 //   adds through OpenVR (its mod.json "openvr"): that, or the mod's own file, which the check's Fix puts in place.
 // - A game the launcher starts through another program (GameInfo::launchExe): that program beside the exe.
-// - With Cheeky on: the game's DLSS (GameInfo::dlssDll) new enough for Cheeky's own DLSS passes (the 310 series;
-//   ACC ships 2.2.15, with which Cheeky's periphery pass can't be made and the game's own DLSS is kept).
 #pragma once
 
 #include <string>
@@ -70,8 +67,6 @@ struct PreflightInput {
     bool gameHasLayer = false;  // the running game loaded Sim-QVFR (runtime.ini's live_pid is that process)
     bool gameStarting = false;  // the running game is the one the window just launched, Sim-QVFR not loaded in it yet
     std::vector<std::wstring> cheekyLoaders;  // Cheeky's loader DLLs in the game folder
-    bool cheekyLoad = false, cheekyFg = false, cheekyRuntimeFound = false;
-    CheekyLayer cheekyLayer = CheekyLayer::Missing;
     LayerPlan layers;      // the launch's layers (plan_layers)
     int toolkitTurbo = -1; // OpenXR Toolkit's Turbo mode for ACE: 1 on, 0 off, -1 not set (or no Toolkit)
     bool turbo = false;    // Sim-QVFR's own Turbo mode ([cpu] turbo, layer/turbo.h)
@@ -89,7 +84,6 @@ struct PreflightInput {
         std::wstring path, source;
         bool modProvides = false;
     } openvr;
-    std::wstring dlssPath, dlssVersion;  // the game's nvngx_dlss.dll and its file version ("2.2.15.0"); empty: unknown
     // Sim-QVFR's own DLSS ([dlss] on, a game with GameFeatures::sideLoadedDlss, QVFR): whether multi-view rendering,
     // which it needs, is on, and its nvngx_dlss.dll (dlss_dll_path): the one Sim-QVFR includes (ownDlssIncluded) or the
     // one the player chose; found, its version.
@@ -100,8 +94,8 @@ struct PreflightInput {
     std::wstring parent;    // the program that started the launcher ("explorer.exe"); empty: unknown
 };
 
-// The lowest DLSS (nvngx_dlss.dll) major version Cheeky's own DLSS passes need: the 310 series, DLSS 4.
-inline constexpr int kCheekyDlssMajor = 310;
+// The lowest DLSS (nvngx_dlss.dll) major version Sim-QVFR's own DLSS is made for: the 310 series, DLSS 4.
+inline constexpr int kDlssMinMajor = 310;
 // A file version's major number ("310.9.1.0" -> 310), -1 for none.
 int version_major(const std::wstring& version);
 

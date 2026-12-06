@@ -22,7 +22,6 @@ inline constexpr simqvfr::games::GameInfo kGame = {
     L"365960",
     L"+path=\"..\" +VR",
     L"Bin64\\openvr_api.dll",
-    nullptr,
     // The launcher offers what the adapter has: sharpening and the GPU regulator (no crop, helmet, focus shape or eye tracking yet).
     {.sharpening = true, .gpuRegulator = true},
     kBuilds,

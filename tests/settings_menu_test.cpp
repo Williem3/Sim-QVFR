@@ -633,13 +633,13 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
     check(read.yaw == -kMenuYawMax && read.pitch == -7 && read.width == MenuPlacement{}.width,
           "menu placement: [menu] reads negative degrees, clamps them and defaults the rest");
 
-    // Foveated DLSS (Cheeky running): its cards on the View page, with Frame generation's.
+    // The pages a game's features give, and the page switch.
     {
         SettingsMenu c;
         c.launch = {50, 39, 39};
-        check(menu_pages(c).size() == 5 && menu_subtitle(c).empty(), "without Cheeky: five pages, nothing under the title");
+        check(menu_pages(c).size() == 5 && menu_subtitle(c).empty(), "five pages, nothing under the title");
         {
-            // A game without the FOV crop, the helmet or live resolution (ACC without Cheeky): no View page, and a note
+            // A game without the FOV crop, the helmet or live resolution (ACC): no View page, and a note
             // that resolution changes apply at the next launch.
             SettingsMenu g = c;
             g.launch.cropPage = g.launch.helmetPage = g.launch.liveResolution = false;
@@ -650,15 +650,13 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
                   "a game without crop, helmet or live resolution: no View page, resolution at the next launch");
         }
         {
-            // X-Plane 12, its pages from its GameFeatures as the layer sets them (xr_layer.cpp): no FOV crop, helmet or
-            // Foveated DLSS, and the layer never loads Cheeky there, so no View page.
+            // X-Plane 12, its pages from its GameFeatures as the layer sets them (xr_layer.cpp): no FOV crop or helmet,
+            // so no View page.
             SettingsMenu g = c;
             const games::GameFeatures& f = xplane::kGame.features;
             g.launch.cropPage = f.fovCrop;
             g.launch.helmetPage = f.helmet;
-            g.launch.fgPage = f.frameGeneration;
-            g.cheeky.available = f.foveatedDlss && g.cheeky.available;
-            check(!f.fovCrop && !f.helmet && !f.foveatedDlss &&
+            check(!f.fovCrop && !f.helmet &&
                       menu_pages(g) == std::vector<MenuPage>{MenuPage::Picture, MenuPage::Foveation, MenuPage::Headset,
                                                              MenuPage::Game},
                   "X-Plane 12: Picture, Foveation, Headset and Game (no View page)");
@@ -782,56 +780,12 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
             go(n, MenuPage::Picture);
             check(menu_subtitle(n) == L"Measuring… keep driving", "the optimizer's line: on the Resolution card");
         }
-        c.cheeky = {true, L"0.6.3-standalone", CheekySettings{}};
-        {
-            // A game without Cheeky's frame generation (ACC): its Foveated DLSS card, no Frame generation card.
-            SettingsMenu g = c;
-            g.launch.fgPage = false;
-            check(has(g, MenuItem::HeadCheeky) && !has(g, MenuItem::HeadFg) && menu_pages(g).size() == menu_pages(c).size(),
-                  "a game without frame generation: the Foveated DLSS card, not the Frame generation one");
-        }
-        check(acc::kGame.features.foveatedDlss && !acc::kGame.features.frameGeneration &&
-                  !ace::kGame.features.foveatedDlss && !ace::kGame.features.frameGeneration,
-              "games: ACC has Foveated DLSS but not its frame generation yet; ACE neither (its API path has DLSS of its own)");
         check(menu_pages(c).size() == 5 && menu_page_items(c).front() == MenuItem::Page && menu_page_name(c) == L"Picture" &&
-                  at(c, MenuItem::HeadCheeky) > at(c, MenuItem::Optimize),
-              "with Cheeky: still five pages; Foveated DLSS on Picture, after the Resolution card");
+                  true,
+              "five pages; the page switch first, on Picture");
         check(!menu_key(c, MenuKey::Right) && c.page == 1 && menu_page_name(c) == L"Foveation" && c.selected == 0 &&
                   (menu_key(c, MenuKey::Left), c.page == 0),
               "the switch turns to Foveation and back");
-        check(pick(c, MenuItem::CheekyProcessing) && menu_section(c) == MenuItem::HeadCheeky &&
-                  menu_subtitle(c) == L"CheekyFoveatedDLSS - v0.6.3" && line_of(c, MenuItem::HeadCheeky).label == L"Foveated DLSS",
-              "on the Foveated DLSS card: Cheeky's credit line and version under the title");
-        check(menu_key(c, MenuKey::Right) && !c.cheeky.values.processing, "Foveated DLSS turns off");
-        pick(c, MenuItem::CheekyOuterScale);
-        for (int i = 0; i < 30; ++i)
-            menu_key(c, MenuKey::Left);
-        check(c.cheeky.values.outerScale == kCheekyScaleMin, "outer DLAA scale stops at Cheeky's minimum");
-        pick(c, MenuItem::CheekyOuterPreset);  // outer preset: E, J, K, L, M, never the game default
-        bool neverDefault = true;
-        for (int i = 0; i < 6; ++i) {
-            menu_key(c, MenuKey::Right);
-            neverDefault &= c.cheeky.values.outerPreset != 0;
-        }
-        check(neverDefault && c.cheeky.values.outerPreset == 10, "the outer preset cycles without the game default");
-        pick(c, MenuItem::CheekyFocusPreset);  // focus preset: from the game default back to M
-        menu_key(c, MenuKey::Left);
-        check(c.cheeky.values.focusPreset == 13 && std::wstring(cheeky_preset_name(13)) == L"M",
-              "the focus preset wraps from the game default to M");
-        check(line_of(c, MenuItem::CheekyProcessing).value == L"Off" && line_of(c, MenuItem::CheekyOuterScale).value == L"20%" &&
-                  line_of(c, MenuItem::CheekyFocusPreset).value == L"M" && menu_notes(c).empty() && !menu_resolution(c).shown,
-              "the card's lines show Cheeky's values; no resolution or notes there");
-        const std::string set = cheeky_set_lines(c.cheeky.values, true);
-        check(set.find("Enabled=0\n") == 0 && set.find("PeripheralDlaaScale=0.20") != std::string::npos &&
-                  set.find("CenterPreset=13") != std::string::npos && set.find("QuadView4Role=4") != std::string::npos &&
-                  cheeky_set_lines(c.cheeky.values, false).find("Quad") == std::string::npos,
-              "Cheeky's set lines carry the values, and the quad roles only for QVFR");
-        const auto cheekyIni = (std::filesystem::temp_directory_path() / L"simqvfr_menu_cheeky.ini").wstring();
-        DeleteFileW(cheekyIni.c_str());
-        write_cheeky_settings(cheekyIni.c_str(), c.cheeky.values, false);
-        const CheekySettings back = read_cheeky_settings(cheekyIni.c_str());
-        DeleteFileW(cheekyIni.c_str());
-        check(back == c.cheeky.values && !back.load, "[cheeky]'s live keys round-trip; enabled is the launcher's");
         go(c, MenuPage::Picture);
         c.launch.dlssHeld = true;
         check(!menu_notes(c).empty() && menu_notes(c).front().find(L"DLSS") == 0,
@@ -839,46 +793,6 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         const std::vector<uint32_t> page = draw_menu_panel(menu_title(c), menu_resolution(c), menu_stats(c),
                                                            menu_lines(c), menu_notes(c), L"hint", L"credit");
         check(page.size() == static_cast<size_t>(kPanelWidth) * kPanelHeight, "the panel draws its lines and a subtitle");
-
-        // The experimental focus-view options: supersampling, motion-vector fix, DLSS-NR.
-        go(c, MenuPage::Picture);
-        pick(c, MenuItem::CheekySupersampling);
-        for (int i = 0; i < 30; ++i)
-            menu_key(c, MenuKey::Right);
-        check(c.cheeky.values.supersampling == kCheekySupersamplingMax, "focus supersampling stops at 200%");
-        menu_key(c, MenuKey::Down);
-        menu_key(c, MenuKey::Right);
-        menu_key(c, MenuKey::Down);
-        menu_key(c, MenuKey::Right);
-        menu_key(c, MenuKey::Down);
-        menu_key(c, MenuKey::Left);  // NR preset: from Default back to B
-        menu_key(c, MenuKey::Down);
-        for (int i = 0; i < 5; ++i)
-            menu_key(c, MenuKey::Right);
-        check(c.cheeky.values.motionFix && c.cheeky.values.nr && c.cheeky.values.nrPreset == 2 &&
-                  c.cheeky.values.nrPasses == kCheekyNrPassesMax && line_of(c, MenuItem::CheekySupersampling).value == L"200%" &&
-                  line_of(c, MenuItem::CheekyNrPreset).value == L"B (Faster)" && line_of(c, MenuItem::CheekyNrPasses).value == L"3" &&
-                  line_of(c, MenuItem::CheekyNr).label == L"DLSS-NR",
-              "motion-vector fix and DLSS-NR turn on; the NR preset wraps; NR passes stop at 3");
-        const std::string nrSet = cheeky_set_lines(c.cheeky.values, true);
-        check(nrSet.find("CenterSupersampling=2.00") != std::string::npos && nrSet.find("FixMotionBlur=1") != std::string::npos &&
-                  nrSet.find("NrEnabled=1") != std::string::npos && nrSet.find("NrPreset=2") != std::string::npos &&
-                  nrSet.find("NrPasses=3") != std::string::npos,
-              "Cheeky's set lines carry supersampling, the motion fix and DLSS-NR");
-        {
-            CheekySettings off = c.cheeky.values;
-            off.nr = false;
-            check(cheeky_set_lines(c.cheeky.values, true, false, true).find("D3D11D3D12Transport=1") != std::string::npos &&
-                      cheeky_set_lines(off, true, false, true).find("D3D11D3D12Transport=0") != std::string::npos &&
-                      nrSet.find("D3D11D3D12Transport") == std::string::npos,
-                  "a D3D11 game: Cheeky's DX12 transport on only with DLSS-NR; a D3D12 game never sets it");
-        }
-        const auto nrIni = (std::filesystem::temp_directory_path() / L"simqvfr_menu_cheeky_nr.ini").wstring();
-        DeleteFileW(nrIni.c_str());
-        write_cheeky_settings(nrIni.c_str(), c.cheeky.values, false);
-        const CheekySettings nrBack = read_cheeky_settings(nrIni.c_str());
-        DeleteFileW(nrIni.c_str());
-        check(nrBack == c.cheeky.values, "the experimental keys round-trip through [cheeky]");
 
         // The pages either way round from the page switch: Left from Picture wraps to Game, then Headset, View, Foveation.
         go(c, MenuPage::Picture);
@@ -891,56 +805,6 @@ int SIM_QVFR_TEST_MAIN(int argc, char** argv) {
         menu_key(c, MenuKey::Left);
         check(c.page == 1 && menu_page_name(c) == L"Foveation", "then Foveation");
         go(c, MenuPage::Picture);
-        check(has(c, MenuItem::HeadFg), "Frame generation's card on Picture, after Foveated DLSS");
-        pick(c, MenuItem::FgOn);
-        check(menu_subtitle(c) == L"CheekyFoveatedDLSS - v0.6.3" && menu_notes(c).empty(),
-              "Frame generation: the credit line; no note while FG is off");
-        menu_key(c, MenuKey::Right);  // FG on
-        pick(c, MenuItem::FgMultiplier);
-        for (int i = 0; i < 5; ++i)
-            menu_key(c, MenuKey::Right);  // multiplier stops at 4x
-        pick(c, MenuItem::FgScale);
-        for (int i = 0; i < 5; ++i)
-            menu_key(c, MenuKey::Left);  // centre FG scale stops at 25%
-        check(c.cheeky.values.fg && c.cheeky.values.fgMultiplier == kCheekyFgMultiplierMax &&
-                  c.cheeky.values.fgScale == 25 && line_of(c, MenuItem::FgMultiplier).value == L"4x" &&
-                  line_of(c, MenuItem::FgScale).value == L"25%" && !menu_notes(c).empty() &&
-                  menu_notes(c).front().find(L"Turbo") != std::wstring::npos,
-              "FG turns on; its multiplier and scales stop at Cheeky's limits; the card warns about Turbo mode");
-        const std::string fgSet = cheeky_set_lines(c.cheeky.values, true);
-        check(fgSet.find("FgEnabled=1") != std::string::npos && fgSet.find("FgMultiplier=4") != std::string::npos &&
-                  fgSet.find("FgReleasePoint=8") != std::string::npos && fgSet.find("FgWidth=0.30") != std::string::npos &&
-                  fgSet.find("FgResolutionPercent=25") != std::string::npos && fgSet.find("FgCenterMethod=0") != std::string::npos,
-              "Cheeky's set lines carry FG with the settings that work in ACE (DLSS-G, release after capture)");
-        check(fgSet.find("CenterMode=0") != std::string::npos &&
-                  cheeky_set_lines(c.cheeky.values, true, true).find("CenterMode=1") != std::string::npos,
-              "the FG region follows the eyes (CenterMode 1) only when QVFR's focus does");
-        // When Cheeky releases ACE: Capture (8) by default, then Generated (3); Never (5) the other way; the set lines carry it.
-        pick(c, MenuItem::FgRelease);
-        const bool captureFirst = line_of(c, MenuItem::FgRelease).label == L"Release game" &&
-                                  line_of(c, MenuItem::FgRelease).value == L"Capture (8)" &&
-                                  cheeky_set_lines(c.cheeky.values, true).find("FgReleasePoint=8") != std::string::npos;
-        menu_key(c, MenuKey::Right);
-        const bool generated = c.cheeky.values.fgRelease == 3 && line_of(c, MenuItem::FgRelease).value == L"Generated (3)" &&
-                               !menu_key(c, MenuKey::Right);  // stops at the end
-        menu_key(c, MenuKey::Left);
-        menu_key(c, MenuKey::Left);
-        check(captureFirst && generated && c.cheeky.values.fgRelease == 5 && line_of(c, MenuItem::FgRelease).value == L"Never (5)" &&
-                  cheeky_set_lines(c.cheeky.values, true).find("FgReleasePoint=5") != std::string::npos,
-              "Release game: Capture (8), Generated (3), Never (5); Cheeky's FgReleasePoint follows");
-        const auto releaseIni = (std::filesystem::temp_directory_path() / L"simqvfr_menu_release.ini").wstring();
-        DeleteFileW(releaseIni.c_str());
-        write_cheeky_settings(releaseIni.c_str(), c.cheeky.values, false);
-        const bool roundTrip = read_cheeky_settings(releaseIni.c_str()).fgRelease == 5;
-        WritePrivateProfileStringW(L"cheeky", L"fg_release", L"4", releaseIni.c_str());
-        const bool unknownIsCapture = read_cheeky_settings(releaseIni.c_str()).fgRelease == 8;
-        DeleteFileW(releaseIni.c_str());
-        check(roundTrip && unknownIsCapture, "fg_release round-trips through [cheeky]; a value not offered is 8");
-        c.cheeky.values.fgRelease = 8;
-        c.cheeky.values.fgBorder = true;
-        check(cheeky_set_lines(c.cheeky.values, true, true).find("FgShowBorder=1") != std::string::npos &&
-                  menu_lines(c).back().label == L"Show the center region" && menu_lines(c).back().value == L"On",
-              "the FG region outline is the page's last row (the launcher's Show the center region), reaching Cheeky");
         go(c, MenuPage::Game);
         menu_key(c, MenuKey::Right);
         check(c.page == 0 && menu_page_name(c) == L"Picture", "Right from Game wraps to Picture");

@@ -350,7 +350,6 @@ void launch_status_checks() {
         Settings mine;
         mine.outer = 30;
         mine.menuYaw = 12;
-        mine.cheeky.load = true;
         mine.crop = true;
         mine.hotkeys[0].key = KeyCombo{'K', true, false, false};
         mine.updateCheck = true;
@@ -358,7 +357,7 @@ void launch_status_checks() {
         mine.gameColors[L"ace"] = 0x123456;
         const Settings back = restored_defaults(mine);
         const Settings d;
-        check(back.outer == d.outer && back.menuYaw == d.menuYaw && back.cheeky.load == d.cheeky.load && back.crop == d.crop,
+        check(back.outer == d.outer && back.menuYaw == d.menuYaw && back.crop == d.crop,
               "restore defaults: the game's settings go back to the defaults");
         check(back.hotkeys == mine.hotkeys && back.updateCheck && back.hiddenGames == L"acc" && back.gameColors.size() == 1 &&
                   back.gameColors.at(L"ace") == 0x123456,
@@ -571,9 +570,9 @@ void session_history_checks() {
     Settings c = b;
     c.crop = true;
     c.inner = 120;
-    c.cheeky.load = true;  // on: its details only once it was on before too
+    c.outline = true;
     const std::vector<std::wstring> three = setting_changes(a, c);
-    check(three.size() == 4 && three[1] == L"Focus density 100% \u2192 120%" && three[2] == L"Crop on" && three[3] == L"Cheeky Foveated DLSS on",
+    check(three.size() == 4 && three[1] == L"Focus density 100% \u2192 120%" && three[2] == L"Crop on" && three[3] == L"Focus outline on",
           "sessions: changes in the panes' order, a switch as on or off");
     check(changes_text(three, 2) == L"Periphery 50% \u2192 40%, Focus density 100% \u2192 120% and 2 more" &&
               changes_text({L"A", L"B"}) == L"A and B" && changes_text({L"A"}) == L"A",
@@ -1262,6 +1261,11 @@ void mod_layout_checks() {
           "layout: unknown ids, Game tab cards, missing sections, twice and malformed cards left out, each said");
     check(notes[0].find(L"core:warp_drive") != std::wstring::npos && notes[1].find(L"Game tab") != std::wstring::npos,
           "layout: the notes name the card and why");
+    // Cheeky's cards (gone in 2.0.1): a layout that still names them loads as before, no note, the cards kept by id.
+    check(parse_mod_layout(R"({"pages":[{"id":"a","label":"A","cards":[{"core":"dlss"},{"core":"foveated_dlss"},
+        {"core":"frame_generation"}]}]})", s, pages, notes, error) &&
+              pages.size() == 1 && pages[0].cards.size() == 3 && notes.empty() && pages[0].cards[1].id == "foveated_dlss",
+          "layout: foveated_dlss and frame_generation still load (Cheeky's cards, shown as nothing)");
     // More tabs than Picture and Headset: up to five, each with its own mark (a shape and a colour), defaults by place.
     check(parse_mod_layout(R"({"pages":[{"id":"a","label":"A","cards":[]},{"id":"b","label":"B","cards":[]},
         {"id":"c","label":"C","icon":"ring","color":"yellow","cards":[{"core":"clock"}]},{"id":"d","label":"D","cards":[]},

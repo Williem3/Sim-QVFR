@@ -299,7 +299,6 @@ int SIM_QVFR_TEST_MAIN() {
         IniSnapshot older;
         older.menu = menu.model.values;
         older.menu.periphery = 40;
-        older.cheeky = menu.model.cheeky.values;
         older.writesBefore = menu.lastWrite - 1;
         menu_values_changed(older);
         const bool keptStep = menu.model.values.periphery == 15;

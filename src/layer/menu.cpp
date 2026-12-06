@@ -10,8 +10,6 @@
 #include <dxgi1_4.h>
 
 #include "probe/frame_parts.h"
-#include "cheeky/cheeky_host.h"
-#include "cheeky/cheeky_settings.h"
 #include "engine/dlss_settings.h"
 #include "engine/ngx_dlss.h"
 #include "engine/nvapi_gpus.h"
@@ -77,7 +75,6 @@ MenuLaunch menu_launch_sizes() {
     const games::GameFeatures features = game_features();  // what the game has: the rest is left out
     m.cropPage = features.fovCrop;
     m.helmetPage = features.helmet;
-    m.fgPage = features.frameGeneration;
     m.objectDetail = features.objectDetail;  // X-Plane only
     m.sharpening = features.sharpening;
     m.textureMatch = features.peripheryTextureMatch && experiment.replayCompose;  // ACE's API path
@@ -146,7 +143,6 @@ void menu_values_changed(const IniSnapshot& s) {
     if (!menu.visible || s.writesBefore < menu.lastWrite)
         return;
     menu.model.values = s.menu;
-    menu.model.cheeky.values = s.cheeky;
     for (MenuMod& m : menu.model.mods)  // the launcher's Mod settings card changed one
         for (const auto& [id, values] : s.mods)
             if (id == m.id)
@@ -286,8 +282,6 @@ void menu_open(int64_t now) {
         if (!stepPending)
             for (MenuMod& m : menu.model.mods)
                 m.values = mod_api::mod_values(live.ini, m.id, m.settings);
-        menu.model.cheeky = {cheeky_running(), cheeky_version(),
-                             stepPending ? menu.model.cheeky.values : read_cheeky_settings(live.ini.c_str())};
         menu.model.launch = menu_launch_sizes();
         menu.model.launch.apiPath = experiment.replayCompose;
         menu.model.launch.apiDlss = experiment.replayCompose && experiment.replayDlss != 0;
@@ -396,7 +390,7 @@ void menu_press(MenuKey key, int64_t now) {
             log_line("optimize: stopped (a setting was changed)");
         }
     }
-    {  // what was set, to check against what applies ("live:", "cheeky: settings applied"); English in any language
+    {  // what was set, to check against what applies ("live:"); English in any language
         const std::vector<MenuLine> lines = menu_lines(menu.model, false);
         const int i = menu.model.selected;
         if (i >= 0 && i < static_cast<int>(lines.size())) {
@@ -427,15 +421,13 @@ void menu_press(MenuKey key, int64_t now) {
     // (the next launch starts from them); the live reload follows within a frame or two. Steps quicker than the
     // worker are written as one (IniWrite::MenuStep).
     menu.lastWrite = ini_write_later([ini = live.ini, settings = menu.settingsIni, values = menu.model.values,
-                     cheeky = menu.model.cheeky, detail = menu.model.launch.objectDetail,
+                     detail = menu.model.launch.objectDetail,
                      quads = menu.model.launch.focusQuads, sharpening = menu.model.launch.sharpening,
                      eyeOff = menu.model.launch.eyeOff, carLighting = menu.model.launch.carLighting,
                      corridor = menu.model.launch.focusCorridor, match = menu.model.launch.textureMatch,
                      showcase = menu.model.launch.showcase, leaf = menu.model.launch.leafEdges,
                      ownDlss = menu.model.launch.ownDlss || menu.model.launch.apiDlss, ownNr = menu.model.launch.ownNr] {
         write_menu_values(ini.c_str(), values, detail, quads, sharpening, eyeOff, carLighting, corridor, match, showcase, leaf);
-        if (cheeky.available)
-            write_cheeky_settings(ini.c_str(), cheeky.values, false);
         if (ownDlss)
             write_dlss_settings(ini.c_str(), values.dlss);
         if (ownNr)
@@ -444,8 +436,6 @@ void menu_press(MenuKey key, int64_t now) {
             const std::wstring target = game_settings_ini(settings);
             write_menu_values(target.c_str(), values, detail, quads, sharpening, eyeOff, carLighting, corridor, match, false,
                               leaf);
-            if (cheeky.available)
-                write_cheeky_settings(target.c_str(), cheeky.values, false);
             if (ownDlss)
                 write_dlss_settings(target.c_str(), values.dlss);
             if (ownNr)

@@ -78,7 +78,6 @@ public:
     int32_t own_qvfr(const wchar_t* ini) override { return to_c(a_.own_qvfr(ini)); }
     int32_t qvfr_composable() override { return to_c(a_.qvfr_composable()); }
     int32_t qvfr_compose_d3d11() override { return to_c(a_.qvfr_compose_d3d11()); }
-    int32_t loads_cheeky() override { return to_c(a_.loads_cheeky()); }
     int32_t qvfr_eye_columns() override { return to_c(a_.qvfr_eye_columns()); }
     int32_t qvfr_one_view_size() override { return to_c(a_.qvfr_one_view_size()); }
     int32_t qvfr_separate_views() override { return to_c(a_.qvfr_separate_views()); }

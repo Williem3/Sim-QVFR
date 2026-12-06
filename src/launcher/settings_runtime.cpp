@@ -11,62 +11,16 @@
 #include "../games/game.h"
 #include "settings_ini.h"
 
-// Cheeky's runtime and layer, the DLSS dll path, the running game's live ini, launch sizes and runtime info.
+// The DLSS dll path, the running game's live ini, launch sizes and runtime info.
 namespace simqvfr::launcher {
 
 using settings_ini::read_int;
 using settings_ini::read_string;
 using settings_ini::write;
 
-std::wstring cheeky_runtime_path(const std::wstring& ini, const std::wstring& layerFolder) {
-    const auto absolute = [&](const std::wstring& path) {
-        const std::filesystem::path p(path);
-        return (p.is_absolute() ? p : std::filesystem::path(layerFolder) / p).lexically_normal().wstring();
-    };
-    const std::wstring runtime = read_string(ini, L"cheeky", L"runtime");
-    if (!runtime.empty())
-        return absolute(runtime);
-    std::wstring configDir = read_string(ini, L"cheeky", L"config_dir");
-    if (configDir.empty())
-        configDir = L"CheekyFoveatedDLSS";
-    return (std::filesystem::path(absolute(configDir)) / L"CheekyFoveatedDLSSRuntime.dll").wstring();
-}
-
-bool save_cheeky_runtime(const std::wstring& ini, const std::wstring& runtime) {
-    return write(ini, L"cheeky", L"runtime", runtime);
-}
-
 std::wstring dlss_dll_path(const std::wstring& folder, const std::wstring& layerFolder) {
     const std::wstring& in = folder.empty() ? layerFolder : folder;
     return in.empty() ? std::wstring() : (std::filesystem::path(in) / L"nvngx_dlss.dll").wstring();
-}
-
-CheekyLayer cheeky_layer_state() {
-    // Implicit layers: value name = manifest path, data 0 = enabled (the OpenXR loader's convention).
-    CheekyLayer state = CheekyLayer::Missing;
-    for (HKEY root : {HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER}) {
-        HKEY key = nullptr;
-        if (RegOpenKeyExW(root, L"SOFTWARE\\Khronos\\OpenXR\\1\\ApiLayers\\Implicit", 0, KEY_READ, &key) != ERROR_SUCCESS)
-            continue;
-        wchar_t name[1024];
-        for (DWORD i = 0;; ++i) {
-            DWORD nameLength = static_cast<DWORD>(std::size(name)), data = 1, dataSize = sizeof(data), type = 0;
-            if (RegEnumValueW(key, i, name, &nameLength, nullptr, &type, reinterpret_cast<BYTE*>(&data), &dataSize) !=
-                ERROR_SUCCESS)
-                break;
-            std::wstring lower(name, nameLength);
-            for (wchar_t& ch : lower)
-                ch = static_cast<wchar_t>(towlower(ch));
-            if (lower.find(L"xr_apilayer_cheeky") == std::wstring::npos)
-                continue;
-            if (type == REG_DWORD && data == 0)
-                state = CheekyLayer::Enabled;
-            else if (state == CheekyLayer::Missing)
-                state = CheekyLayer::Disabled;
-        }
-        RegCloseKey(key);
-    }
-    return state;
 }
 
 std::wstring running_live_ini(const std::wstring& runtimeInfo) {
@@ -130,8 +84,6 @@ RuntimeInfo load_runtime_info(const std::wstring& path) {
     r.eyeTracker = eye == 1 ? EyeTracker::Detected : eye == 0 ? EyeTracker::Missing : EyeTracker::Unknown;
     const std::wstring focus = read_string(path, L"runtime", L"session_focus");  // empty: not known (GetPrivateProfileInt reads 0)
     r.sessionFocus = focus == L"1" ? 1 : focus == L"0" ? 0 : -1;
-    r.cheekyStatus = read_string(path, L"runtime", L"cheeky_status");
-    r.cheekyVersion = read_string(path, L"runtime", L"cheeky_version");
     r.quadViews = read_string(path, L"runtime", L"quad_views");
     r.quadViewsUsed = read_int(path, L"runtime", L"quad_views_used", 0) != 0;
     swscanf_s(read_string(path, L"runtime", L"quad_runtime_focus").c_str(), L"%dx%d", &r.quadFocusWidth, &r.quadFocusHeight);
@@ -165,7 +117,6 @@ RuntimeInfo load_runtime_info(const std::wstring& path) {
     s.cores = number(L"session_cpu_cores");
     s.gazeMs = number(L"session_gaze_ms");
     s.layerMs = number(L"session_layer_ms");
-    s.frameGeneration = read_int(path, L"runtime", L"session_frame_generation", 0) != 0;
     // "GameThread=69|Physics=95|(aSeeVRClient.dll)=97": name, share of one core.
     const std::wstring list = read_string(path, L"runtime", L"session_threads");
     for (size_t at = 0; at < list.size();) {

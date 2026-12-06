@@ -17,10 +17,9 @@ inline constexpr simqvfr::games::GameInfo kGame = {
     // Its own OpenXR; VR has a D3D11 binding only. The default branch turns VR off without -experimental_vr.
     L"-openxr -experimental_vr -rdevice dx11 -nointro",  // -nointro: straight to the menu, no logo videos
     nullptr,                   // OpenXR of its own
-    nullptr,                   // no DLSS
     // QVFR through the D3D11 layer, the focus view by multi-view rendering (layerMultiView); Sim-QVFR's own DLSS
     // in the game's anti-aliasing chain (sideLoadedDlss: scssoftware/corner.h CornerDlss).
-    {false, false, false, false, false, false, false, false, false, true, true, false, false, false, false, false, true},  // ..., the showcase
+    {false, false, false, false, false, false, false, true, true, false, false, false, false, false, true},  // ..., the showcase
     kBuilds, std::size(kBuilds),
     false,                     // no early load
     nullptr, nullptr, nullptr, // no crash reporter of its own, no anti-cheat

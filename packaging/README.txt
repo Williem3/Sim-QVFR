@@ -51,8 +51,8 @@ are kept). An (i) after a name shows, under the pointer, what it does and what i
 change a bar at the bottom says what changed, with Undo; Ctrl+Z and the profile menu undo it too.
 Each card's ... menu has Reset this card... (it asks first).
 
-Each game keeps its own settings: resolution, focus area, object detail, crop, helmet, DLSS or
-Foveated DLSS and the profile in use. Picking another game switches them. Hotkeys, the overlay, the
+Each game keeps its own settings: resolution, focus area, object detail, crop, helmet, DLSS and
+the profile in use. Picking another game switches them. Hotkeys, the overlay, the
 menu's and overlay's places and the launcher's own settings are shared by every game.
 
 Overview
@@ -62,7 +62,7 @@ Overview
   larger area), or Custom. The last session: frame rate against the headset's refresh, slow frames,
   the pixels saved and the last five sessions as a chart. A summary card for each part opens its card.
 - The profile menu (top bar): Save current settings... as your own profile (it holds every setting of
-  the picture: resolution, foveation, the outline, the view crop and helmet, DLSS or Foveated DLSS, but
+  the picture: resolution, foveation, the outline, the view crop and helmet, DLSS, but
   not the menu's and overlay's places, the hotkeys or the OpenXR layers; in the profiles folder),
   Paste a shared profile, Update or Revert a profile you changed after picking it, Manage profiles...
   (Use, Share one as a line of text to paste in a chat, Delete), and Restore defaults for <game>...
@@ -73,7 +73,7 @@ Picture
 - Resolution: Periphery resolution (the full view) and Focus density (pixel density in the focus
   area, 50-400%), each a percent of the headset's recommended resolution and set independently.
   Lowering them applies live; raising them past the size the game started with waits for the next
-  launch, and so does any change with Foveated DLSS on.
+  launch.
   Sharpening (every game, 0% = off, the default): AMD FidelityFX Contrast Adaptive Sharpening of the
   focus area as Sim-QVFR puts the views together, fading out across the feather; the periphery isn't
   sharpened. 1% to 100% is CAS's own sharpness range, so a percentage saved before 1.2.0-beta now
@@ -123,8 +123,7 @@ Picture
   (temple) and Inner side (nose), each a share of the eye's view and set independently. The game
   doesn't render the cropped edges and the headset shows black there, so pixels a helmet would cover
   aren't wasted. The periphery keeps its sharpness and the focus area its size. It applies live, also
-  from the headset menu's View crop page; with Foveated DLSS on, the pixel savings follow at the next
-  launch.
+  from the headset menu's View crop page.
   Helmet overlay (off by default): draws a helmet's visor opening around the view, following the crop,
   lit by the scene. Rim (how far the padding reaches into the view), Corners and Lighting apply live.
   A helmet comes in layer\helmet: top.png (brow), bottom.png (chin bar) and visor.png, PNGs with alpha
@@ -147,9 +146,6 @@ Picture
   detail reaches the display instead of being averaged down first.
 - DLSS and DLSS-NR (LMU, NVIDIA RTX), or FSR (experimental; LMU on other cards): see Le Mans Ultimate
   below. Assetto Corsa EVO's DLSS: see Assetto Corsa EVO below.
-- Foveated DLSS (ACC): optional Cheeky Foveated DLSS (see below), its runtime and OpenXR layer status,
-  and its settings (cheaper outer views, their DLAA scale and preset, the focus preset). The settings
-  apply live; the headset menu has them too.
 
 Headset
 - Headset menu: where the in-headset settings menu floats and its size; Show the hotkeys under the
@@ -178,10 +174,9 @@ Game
 - Launch checks: what would stop Sim-QVFR at the next launch, each with a fix: a game update
   (Sim-QVFR supports specific builds of each game; after an update it stays off and the game runs
   as normal; LMU is the exception, see Le Mans Ultimate), the game not found, Steam not running, the game already running, the launcher running as
-  administrator (a note: each launch registers Sim-QVFR for the game, see Start), ACC without OpenComposite
-  or with a DLSS too old for Foveated DLSS, Cheeky's dxgi.dll or version.dll loader in the game
-  folder, and with Cheeky Foveated DLSS on: its runtime and OpenXR layer, OpenXR Toolkit's place above
-  Cheeky's layer, and Toolkit's Turbo mode with frame generation; with DLSS on in LMU: multi-view
+  administrator (a note: each launch registers Sim-QVFR for the game, see Start), ACC without OpenComposite,
+  Cheeky Foveated DLSS's dxgi.dll or version.dll loader left in the game folder (Sim-QVFR no longer
+  uses Cheeky), Toolkit's Turbo mode with Sim-QVFR's; with DLSS on in LMU: multi-view
   rendering, and its nvngx_dlss.dll found and DLSS 310 or newer. The status in the top bar shows the
   first problem (click it for the checks), and Launch asks before starting a game that would crash or
   run without Sim-QVFR.
@@ -202,7 +197,7 @@ Game
   Turbo mode (off by default): the game doesn't wait for the headset at the start of each frame; it
   starts its next frame's work while the headset runtime waits for the display slot, for more frames
   when the CPU limits them, perhaps with a little more latency. Like OpenXR Toolkit's Turbo mode: turn
-  Toolkit's off with it (the Launch checks say so). It stays off while Cheeky's or VectorXR's frame generation is on.
+  Toolkit's off with it (the Launch checks say so). It stays off while VectorXR's frame generation is on.
   Live, also from the headset menu's Game tab.
 - Diagnostics: the last session's numbers (frame rate against the headset's, slow frames against the
   frame's budget, CPU and GPU time, what limited the frame, the game's busiest threads, and how much
@@ -218,7 +213,7 @@ Game
   headset gets, the game's own image and the composed output, as PNG files in the logs folder's
   captures folder; each press saves one more.
 - OpenXR layers: a line saying what loads, and behind More the OpenXR layers (OpenXR Toolkit, VectorXR,
-  Cheeky's...) in the order the game loads them below Sim-QVFR, each on or off for the game. Layers
+  ...) in the order the game loads them below Sim-QVFR, each on or off for the game. Layers
   for: Launches from here changes them for the launcher's launches only; Every app edits Windows' own
   list, which a game started from Steam uses. Reset this card... goes back to Windows' order.
 - Games in the rail: a switch for each game in the list on the left, and its colour. Only games found
@@ -252,7 +247,7 @@ The headset menu
 Ctrl+Alt+arrows (or your hotkeys) while the game has focus, or a click of the left controller stick,
 opens it; up and down select, left and right change the value. Its pages are tabs named after the
 launcher's, with its cards as sections: Picture (Resolution, the game's upscaler: DLSS or FSR and
-DLSS-NR, or Foveated DLSS; Vision), Foveation, View (View & helmet), Headset (Headset menu,
+DLSS-NR; Vision), Foveation, View (View & helmet), Headset (Headset menu,
 Performance overlay, Clock) and Game (CPU). On the top line, Page, left and right go to the tab before
 or after; a long page scrolls, with arrows at its edge. A game shows only what it has. Changes apply at
 once and save to the game's settings.
@@ -268,44 +263,13 @@ Live changes can go down from what the game started with and back up to it, not 
 your highest settings, then lower them in the headset. A value above the launch size shows in red with
 what renders now, for example "185% (160% now)".
 
-Foveated DLSS (Cheeky Foveated DLSS, optional; ACC)
----------------------------------------------------
-The DLSS features come from Cheeky Foveated DLSS by ClarkCheekyKent, integrated with his permission.
-With DLSS on in the game and the QVFR method, the outer views get a cheaper DLAA pass while the focus
-views keep full DLSS. It also offers focus-view supersampling and DLSS-NR. It is a separate download
-(GNU GPL v3), not included. You need an NVIDIA RTX GPU. Assetto Corsa EVO no longer uses it: Sim-QVFR
-runs the focus views' DLSS there itself (see Assetto Corsa EVO below), and Cheeky's frame generation,
-which was for ACE only, is gone with it for now.
-
-Downloads:
-- CheekyFoveatedDLSS-0.6.3-Standalone-sim-qvfr-support.zip, from
-  https://github.com/Williem3/CheekyFoveatedDLSS/releases/tag/v0.6.3-sim-qvfr-support
-  (Cheeky v0.6.3 with the fixes both games need: official v0.6.3 shows ACE's outer views shrunk and
-  crashes ACC at start; older builds such as v0.6.3-ace.2 don't work with ACC).
-- CheekyFoveatedDLSS-0.6.3-Standalone-TEST-SIGNED.zip, from the official release
-  https://github.com/ClarkCheekyKent/CheekyFoveatedDLSS/releases/tag/v0.6.3
-  (only for OpenXR\CheekyOpenXRSetup.exe, Cheeky's OpenXR layer installer).
-
-Steps:
-1. Turn DLSS on in the game's graphics settings: Foveated DLSS works on the game's own DLSS.
-2. Run OpenXR\CheekyOpenXRSetup.exe from the official ZIP.
-3. From the sim-qvfr-support ZIP, copy the CheekyFoveatedDLSS folder into this package's layer
-   folder, so that you have layer\CheekyFoveatedDLSS\CheekyFoveatedDLSSRuntime.dll. You can also keep
-   it elsewhere and pick the DLL with Choose... in the Foveated DLSS card.
-4. Don't put Cheeky's dxgi.dll or version.dll in the game folder (remove them if they are there).
-   Sim-QVFR loads Cheeky itself.
-5. If you use OpenXR Toolkit, it must be above Cheeky's layer in the OpenXR layer order (earlier in
-   the list, e.g. in OpenXR API Layers GUI). Otherwise the game crashes at start.
-6. In Picture > Foveated DLSS, turn on Use Cheeky Foveated DLSS and launch. The card shows whether it
-   finds the runtime and the layer, and after a launch Cheeky's status and version.
-In ACC, also replace ACC's DLSS (2.2.15, too old: the focus area works but the cheaper outer views
-don't) with DLSS 310 or newer: nvngx_dlss.dll in
-Assetto Corsa Competizione\AC2\Plugins\DLSS\Binaries\ThirdParty\Win64 (a tool such as DLSS Swapper
-does it; Steam's Verify integrity of game files puts the original back). Launch checks tells you when
-it's too old. For DLSS-NR, put NVIDIA's nvngx_dlssnr.dll in the same CheekyFoveatedDLSS folder (ACC
-doesn't come with one; a game that ships DLSS-NR has it in its folder).
-With Foveated DLSS on, resolution changes apply at the next launch (DLSS sizes its views when the game
-starts). The card's other settings apply live, also from the headset menu.
+Cheeky Foveated DLSS (removed in 2.0.1)
+---------------------------------------
+Sim-QVFR no longer runs Cheeky Foveated DLSS: Sim-QVFR's own DLSS replaces it (Assetto Corsa EVO,
+Le Mans Ultimate, the truck games). If you set Cheeky up for an earlier version, remove Cheeky's
+dxgi.dll or version.dll from the game folder (Launch checks tells you when one is there), and turn
+Cheeky's OpenXR layer off in Game > OpenXR layers or uninstall it. Its layer always stays off with
+Run with anti-cheat.
 
 Assetto Corsa EVO
 -----------------
@@ -337,8 +301,8 @@ Assetto Corsa Competizione
 Pick Assetto Corsa Competizione in the game list, then Launch. ACC's VR has to run through OpenComposite
 (one-time setup: docs/acc-opencomposite.md on the project page, https://github.com/Williem3/Sim-QVFR);
 Launch checks tells you if it's missing. The field of view crop, the helmet overlay, resolution
-changes while the game runs, ACC's own DLSS and Foveated DLSS work in ACC; Cheeky's frame generation
-doesn't yet. Eye tracking works without another OpenXR layer.
+changes while the game runs and ACC's own DLSS work in ACC. Eye tracking works without another OpenXR
+layer.
 The two eyes' focus areas point at what you're looking at (ACC measures how far away it is), so
 they line up on the dash as well as down the track. Bloom and lens flares look as they do without
 QVFR (the focus area takes its glow from the view around it). Contact shadows are off while QVFR
@@ -351,7 +315,7 @@ before X-Plane starts, which X-Plane needs: started from Steam or its own shortc
 without QVFR. Sim-QVFR supports X-Plane 12.4.3-r2; on any other build QVFR stays off and X-Plane runs
 as usual. The resolution sliders and the focus size change while you fly, and Object detail (above)
 trades scenery detail for X-Plane's main thread. Not in X-Plane: the field of view crop, the helmet
-overlay and Foveated DLSS (X-Plane has no DLSS). If X-Plane isn't from Steam, Launch checks asks for
+overlay and DLSS (X-Plane has no DLSS). If X-Plane isn't from Steam, Launch checks asks for
 its folder.
 
 American Truck Simulator and Euro Truck Simulator 2 (experimental)
@@ -421,7 +385,7 @@ resolution on top of Sim-QVFR's sliders, and FSR upscales each view. (LMU's own 
 Sim-QVFR's FSR card below.) MFAA (NVIDIA Control Panel) works with multi-view rendering. Runtime
 composition (Picture > Rendering, above) applies to LMU.
 VectorXR works below Sim-QVFR in LMU (its frame generation and overlay were tested; turn it on in
-Game > OpenXR layers). Cheeky Foveated DLSS isn't for LMU (it works on a game's own DLSS).
+Game > OpenXR layers).
 DLSS in LMU (experimental, NVIDIA RTX 20 series and newer): LMU has no DLSS, so Sim-QVFR runs NVIDIA
 DLSS on its views itself, through NVIDIA's NGX, without changing LMU's code. Picture > DLSS (Use DLSS,
 or the headset menu's DLSS page) turns it on and picks the focus area's mode: DLAA, or drawn smaller and
@@ -460,8 +424,8 @@ anti-cheat (Game > Online racing) starts LMU through Easy Anti-Cheat with Sim-QV
 launch; it asks you to accept the risk first. AT YOUR OWN RISK: Sim-QVFR works inside LMU while it
 runs. LMU's code stays unchanged, but Sim-QVFR sits between LMU and its graphics calls. The anti-cheat
 may kick you or ban your account for that. Turning it on, you knowingly take
-responsibility for that. Sim-QVFR doesn't hide from, bypass or change the anti-cheat. Cheeky stays off
-with it on.
+responsibility for that. Sim-QVFR doesn't hide from, bypass or change the anti-cheat. Cheeky's OpenXR
+layer stays off with it on.
 Before each Run with anti-cheat launch the launcher checks that Windows trusts Sim-QVFR's signature
 (Easy Anti-Cheat's "Untrusted system file" otherwise) and, if not, says why and what to do.
 LMU-Quad-View-Mod (by Dan Suzuki, https://github.com/DSuzuki35/LMU-Quad-View-Mod) inspired this work;
@@ -489,8 +453,7 @@ Removing it: delete the folder. Nothing else was changed on your PC.
 Licence: PolyForm Noncommercial 1.0.0 (LICENSE.md): free for noncommercial use; commercial use needs
 the author's permission. If you share any part of it, changed or not, pass on LICENSE.md with its
 line "Required Notice: Copyright (c) 2026 Williem3 (https://github.com/Williem3/Sim-QVFR)".
-Third-party notices: THIRD_PARTY_NOTICES.md. Cheeky Foveated DLSS (optional, separate download) is
-by ClarkCheekyKent, GNU GPL v3: https://github.com/ClarkCheekyKent/CheekyFoveatedDLSS
+Third-party notices: THIRD_PARTY_NOTICES.md.
 NVIDIA's DLSS SDK parts (the NGX library in sim-qvfr.dll and layer\nvngx_dlss.dll, for DLSS in LMU)
 are NVIDIA's and not covered by the PolyForm licence. Your terms for them are in THIRD_PARTY_NOTICES.md
 (NVIDIA's licence: licenses\NVIDIA-RTX-SDKs-LICENSE.txt). In short: use them only as part of Sim-QVFR;

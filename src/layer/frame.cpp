@@ -3,7 +3,6 @@
 #include <mutex>
 #include <vector>
 
-#include "cheeky/cheeky_host.h"
 #include "games/qvfr_off.h"
 #include "log.h"
 #include "probe/cpu_load.h"
@@ -41,7 +40,6 @@ XrResult XRAPI_CALL layerEndFrame(XrSession session, const XrFrameEndInfo* info)
         pacing.lastEnd = now;
     }
     osd_measure(info ? info->displayTime : 0);  // before the layer's own work in the frame
-    cheeky_frame();  // Cheeky's frame callback, after ACE's frame is recorded
     XrResult r;
     if (!cpu.realEndFrame) {
         r = end_frame(session, info);

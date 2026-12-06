@@ -2,7 +2,8 @@
 // in today's order on each page: Picture (0), Headset (1), Game (2). The default layout (every game Sim-QVFR ships, and
 // a mod's game without a layout of its own) is this list, each card shown where its game has the feature, as before;
 // the Game tab is always this list's page 2 (a layout places only Picture and Headset cards).
-// An id is never renamed or reused: a mod's layout names it.
+// An id is never renamed or reused: a mod's layout names it. "foveated_dlss" and "frame_generation" were Cheeky
+// Foveated DLSS's cards, gone in 2.0.1: still known, so a layout naming them loads; no card shows for them.
 #pragma once
 
 #include <cstddef>

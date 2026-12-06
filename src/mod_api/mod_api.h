@@ -664,7 +664,8 @@ typedef struct SqvfrMod {
     /* (query) Sim-QVFR's D3D11 compositor composes the views instead: one image holds all four in eye columns
      * (qvfr_eye_columns), each focus view placed by its frame record (or centred without one). Default 0. */
     int32_t (*qvfr_compose_d3d11)(void* self);
-    /* (query, first-party) Cheeky Foveated DLSS runs in this game. Default: never for a game a mod adds. */
+    /* (unused since 2.0.1) Was: Cheeky Foveated DLSS runs in this game. The core no longer calls it; the entry stays
+     * so the table's layout is unchanged. */
     int32_t (*loads_cheeky)(void* self);
     /* (query) The game lays its views out in eye columns: each eye's image holds its outer view on top and its focus
      * view under it (host->view_rect says where); the core offers that taller eye image. Default 0: double-wide, the

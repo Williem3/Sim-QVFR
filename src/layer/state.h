@@ -20,7 +20,6 @@
 
 #include <dxgi1_4.h>
 
-#include "cheeky/cheeky_settings.h"
 #include "games/adapter.h"
 #include "input/hotkeys.h"
 #include "probe/cpu_load.h"
@@ -99,8 +98,6 @@ struct Experiment {
     std::atomic<bool> turbo{false};  // [cpu] turbo asked for (layer/turbo.h; armed per frame by turbo_block), live
     // [experiment] framegen=1: 2x frame generation, phase 1 (layer/framegen.h; armed per frame by framegen_block).
     bool framegen = false;
-    // Cheeky's frame generation set to run ([cheeky] enabled, processing and fg, a game with it), live: turbo's guard.
-    std::atomic<bool> fgSet{false};
     // VectorXR's layer is loaded (below this one, or above it): its frame generation, turbo's guard (xr_layer.cpp).
     bool vectorXrLoaded = false;
     bool views4ShowCopies = false;         // views4 debug: submit quarters 2-3 (the copies) instead of 0-1
@@ -696,10 +693,9 @@ struct Pacing {
     int64_t lastEnd = 0;
     double periodMs = 0;
     // pacing_waited's state: the shortest period over this run of waits and the one before (a refresh rate change
-    // is taken within two runs), whether frame generation was on (its layer gives ACE a multiplied period).
+    // is taken within two runs).
     XrDuration shortestNs = 0, previousShortestNs = 0;
     uint64_t waits = 0;
-    bool frameGeneration = false;
     // Frames the runtime gave a period half again or more beyond the steady one, and the longest: this report
     // window's, and the whole session's (with all its frames).
     uint64_t slowFrames = 0, sessionSlowFrames = 0, sessionFrames = 0;
@@ -734,7 +730,6 @@ struct V4Helmet {
 // Everything the live reload takes from the ini, read in one go (on the ini worker).
 struct IniSnapshot {
     LiveSettings live;
-    CheekySettings cheeky;
     MenuValues menu;
     MenuPlacement menuPlacement;
     OsdPlacement osd;
@@ -889,9 +884,6 @@ struct Osd {
     uint64_t runtimeGazeMoves = 0;  // nativeQuad.gazeMoves at the last draw
     int64_t runtimeGazeMoved = 0;   // QPC of the last draw that saw the runtime move its focus views
     std::future<std::vector<uint32_t>> drawing;  // the card being drawn
-    CheekySettings cheeky;                         // [cheeky] when last read
-    std::string cheekySnapshot;
-    int64_t nextCheeky = 0;
     IDXGIAdapter3* adapter = nullptr;
     // xrWaitFrame's last return (the render thread's work for the frame runs from it to xrEndFrame).
     int64_t waitReturnQpc = 0;

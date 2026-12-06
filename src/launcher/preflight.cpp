@@ -355,8 +355,8 @@ std::vector<Check> preflight_checks(const PreflightInput& in) {
             Check& c = add("cheeky_loader", CheckTone::Bad,
                            trf(L"Cheeky’s {file} is in the game folder",
                                {{L"file", fs::path(loader).filename().wstring()}}),
-                           tr(L"It’s Cheeky Foveated DLSS’s own loader. The game can fail to start with it there, and "
-                              L"Sim-QVFR loads Cheeky itself. Move it out of the game folder."));
+                           tr(L"It’s Cheeky Foveated DLSS’s own loader, which Sim-QVFR doesn’t use. The game can fail "
+                              L"to start with it there. Move it out of the game folder."));
             c.fix = CheckFix::ShowFile;
             c.fixLabel = tr(L"Show file");
             c.fixTarget = loader;
@@ -385,7 +385,7 @@ std::vector<Check> preflight_checks(const PreflightInput& in) {
                                {{L"path", where}}));
             c.fix = CheckFix::OpenDlss;
             c.fixLabel = tr(L"Open DLSS");
-        } else if (!in.ownDlssVersion.empty() && version_major(in.ownDlssVersion) < kCheekyDlssMajor) {
+        } else if (!in.ownDlssVersion.empty() && version_major(in.ownDlssVersion) < kDlssMinMajor) {
             Check& c = add("own_dlss", CheckTone::Warn,
                            trf(L"DLSS {version} is older than 310", {{L"version", in.ownDlssVersion}}),
                            tr(L"Sim-QVFR is made for DLSS 310 or newer (DLSS 4): with an older nvngx_dlss.dll the "
@@ -402,78 +402,9 @@ std::vector<Check> preflight_checks(const PreflightInput& in) {
         }
     }
 
-    // Cheeky Foveated DLSS, when it is on.
-    if (in.cheekyLoad) {
-        if (!in.cheekyRuntimeFound) {
-            Check& c = add("cheeky_runtime", CheckTone::Bad, tr(L"Foveated DLSS is on, but Cheeky isn’t installed"),
-                           tr(L"Cheeky Foveated DLSS is a separate download, and its files aren’t in Sim-QVFR’s "
-                              L"folder, so the game would run without it. Turn it off, or install it."));
-            c.fix = CheckFix::OpenDlss;
-            c.fixLabel = tr(L"Open Foveated DLSS");
-        }
-        if (in.cheekyLayer != CheekyLayer::Enabled) {
-            Check& c = add("cheeky_layer", CheckTone::Bad,
-                           in.cheekyLayer == CheekyLayer::Disabled
-                               ? tr(L"Foveated DLSS is on, but Cheeky’s VR add-on is turned off")
-                               : tr(L"Foveated DLSS is on, but Cheeky’s VR add-on isn’t installed"),
-                           tr(L"Cheeky needs its own small VR add-on, which its installer (CheekyOpenXRSetup.exe, in "
-                              L"Cheeky’s official download) sets up. Turn Foveated DLSS off, or install it."));
-            c.fix = CheckFix::OpenDlss;
-            c.fixLabel = tr(L"Open Foveated DLSS");
-        }
-        if (in.cheekyRuntimeFound && in.cheekyLayer == CheekyLayer::Enabled)
-            add("cheeky", CheckTone::Ok, tr(L"Cheeky Foveated DLSS ready"),
-                tr(L"Its runtime and its OpenXR layer were found."));
-
-        // The game's DLSS: Cheeky's own passes (its periphery pass, its presets) need the 310 series.
-        if (!in.dlssVersion.empty()) {
-            if (version_major(in.dlssVersion) >= kCheekyDlssMajor) {
-                add("dlss_version", CheckTone::Ok,
-                    trf(L"{game}’s DLSS is {version}", {{L"game", shortName}, {L"version", in.dlssVersion}}),
-                    tr(L"New enough for Foveated DLSS."));
-            } else {
-                Check& c = add("dlss_version", CheckTone::Warn,
-                               trf(L"{game}’s DLSS is too old for Foveated DLSS", {{L"game", shortName}}),
-                               trf(L"{game} has DLSS {version}. Foveated DLSS needs DLSS 310 or newer "
-                                   L"(DLSS 4): with an older one Cheeky can’t make its own periphery pass, and the "
-                                   L"game’s DLSS runs as it is. Replace nvngx_dlss.dll with a newer one (a tool such "
-                                   L"as DLSS Swapper does it, or the NVIDIA app’s DLSS override); Steam’s file check "
-                                   L"puts the original back.",
-                                   {{L"game", shortName}, {L"version", in.dlssVersion}}));
-                c.fix = CheckFix::ShowFile;
-                c.fixLabel = tr(L"Show the file");
-                c.fixTarget = in.dlssPath;
-            }
-        }
-
-        const int toolkit = rank(in.layers, kToolkitLayer), cheeky = rank(in.layers, kCheekyLayer);
-        if (toolkit >= 0 && cheeky >= 0 && toolkit > cheeky) {
-            Check& c = add("toolkit_order", CheckTone::Bad, tr(L"OpenXR Toolkit is below Cheeky’s layer"),
-                           tr(L"The game can crash at start in this order. Move OpenXR Toolkit above Cheeky’s layer."));
-            c.fix = CheckFix::OpenLayers;
-            c.fixLabel = tr(L"Open OpenXR layers");
-            c.confirm = true;
-        }
-        if (in.cheekyFg && toolkit >= 0 && in.toolkitTurbo == 1) {
-            Check& c = add("toolkit_turbo", CheckTone::Bad, tr(L"OpenXR Toolkit’s Turbo mode is on"),
-                           trf(L"{game} crashes with Turbo mode and Cheeky’s frame generation together. Turning it off "
-                               L"changes Toolkit’s setting for {game} only.",
-                               {{L"game", shortName}}));
-            c.fix = CheckFix::TurboOff;
-            c.fixLabel = tr(L"Turn off");
-            c.confirm = true;
-        }
-    }
-
     // Turbo mode: Sim-QVFR's and OpenXR Toolkit's would stack (each takes the game's xrWaitFrame off the runtime's
-    // throttle); with Cheeky's frame generation the layer keeps Sim-QVFR's off (the game crashed with Toolkit's).
+    // throttle).
     if (in.turbo) {
-        if (in.cheekyFg && in.cheekyLoad) {
-            add("turbo_fg", CheckTone::Warn, tr(L"Turbo mode stays off with frame generation"),
-                trf(L"{game} can crash with a Turbo mode and Cheeky’s frame generation together, so Sim-QVFR keeps "
-                    L"its Turbo mode off while frame generation is on.",
-                    {{L"game", shortName}}));
-        }
         if (rank(in.layers, kFrameGenerationLayer) >= 0) {
             add("turbo_vectorxr", CheckTone::Warn, tr(L"Turbo mode stays off with VectorXR"),
                 tr(L"VectorXR’s frame generation is loaded for this launch, so Sim-QVFR keeps its Turbo mode off. Turn "

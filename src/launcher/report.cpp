@@ -517,9 +517,6 @@ std::vector<ReportFile> report_files(const ReportSources& sources, uint64_t now)
     for (size_t i = 0; i < profiles.size() && i < kReportCpuProfiles; ++i)
         if (profiles[i].time >= since)
             add(profiles[i].path, profiles[i].path.filename().wstring(), profiles[i].size);
-    for (const Found& f : find(sources.logs, L"cheeky-snapshot", L".json"))
-        if (f.path.filename() == L"cheeky-snapshot.json")
-            add(f.path, L"cheeky-snapshot.json", f.size);
     int dumps = 0;
     for (const Found& f : find(sources.logs, L"hang-", L".dmp"))
         if (dumps < kReportDumps && f.time >= since && f.size <= kReportMaxDumpBytes) {
@@ -848,11 +845,6 @@ std::vector<Cause> likely_causes(const Settings& s, const RuntimeInfo& rt) {
         add(I18N(L"Eye tracking is on, but the tracker sent nothing last session"), {},
             I18N(L"The focus area stayed in the centre. Start the headset's eye tracking (and calibrate it) "
                  L"before the game, or choose Fixed in Foveation."));
-    if (s.cheeky.load && (rt.cheekyStatus == L"missing" || rt.cheekyStatus == L"refused"))
-        add(I18N(L"Foveated DLSS did not start at the last launch (Cheeky {status})"), {{L"status", rt.cheekyStatus}},
-            rt.cheekyStatus == L"missing"
-                ? I18N(L"Choose Cheeky's runtime (CheekyFoveatedDLSSRuntime.dll) in Foveated DLSS.")
-                : I18N(L"Cheeky's runtime refused to load: use the build the README lists, and check the session log."));
     if (rt.known() && readouts(s, rt).overRuntimeLimit)
         add(I18N(L"The view is larger than the headset runtime allows"), {},
             I18N(L"Lower the outer resolution or the focus density in Resolution."));
@@ -958,12 +950,6 @@ std::wstring issue_details(const IssueReport& r) {
          formatted(L", gaze dead-zone %.1f°", s.gazeDeadzone / 10.0) + L", offset " +
          number(s.offset.for_mode(s.eyeTracking)) + L"° up, " + number(s.offset.for_mode_x(s.eyeTracking)) + L"° right\n";
     b += L"- **FOV crop:** " + (s.crop ? crop_key(s) + L" % (top, bottom, outer, inner)" : std::wstring(L"off")) + L"\n";
-    std::wstring dlss = s.cheeky.load ? L"on" : L"off";
-    if (!rt.cheekyStatus.empty())
-        dlss += L" (last launch: " + rt.cheekyStatus + (rt.cheekyVersion.empty() ? L"" : L" " + rt.cheekyVersion) + L")";
-    if (s.cheeky.load)
-        dlss += s.cheeky.fg ? L", frame generation " + number(s.cheeky.fgMultiplier) + L"x" : L", frame generation off";
-    b += L"- **Foveated DLSS:** " + dlss + L"\n";
     if (!rt.quadViews.empty())  // the runtime composing the views (Pimax, Varjo): what the last launch did
         b += L"- **Runtime composition:** " + std::wstring(s.nativeQuad ? L"auto" : L"off") + L" (last launch: " +
              (rt.quadViewsUsed               ? L"the runtime composed the views"

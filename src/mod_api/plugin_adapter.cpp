@@ -125,7 +125,6 @@ template <class T, class Fn> GuardedEntry<Fn> PluginAdapter::ext(const T* t, Fn 
 SQVFR_QUERY(has_qvfr, has_qvfr)
 SQVFR_QUERY(qvfr_composable, qvfr_composable)
 SQVFR_QUERY(qvfr_compose_d3d11, qvfr_compose_d3d11)
-SQVFR_QUERY(loads_cheeky, loads_cheeky)
 SQVFR_QUERY(qvfr_eye_columns, qvfr_eye_columns)
 SQVFR_QUERY(qvfr_one_view_size, qvfr_one_view_size)
 SQVFR_QUERY(qvfr_separate_views, qvfr_separate_views)

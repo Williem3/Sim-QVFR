@@ -66,14 +66,10 @@ XrResult XRAPI_CALL timedLocateViewsBelow(XrSession session, const XrViewLocateI
 // last one or two runs of kCpuReportFrames waits. Varjo's runtime gives ACE a doubled period (22.2 ms at 90 Hz)
 // for a few seconds when frames run late, and back; taking that as the budget hid those frames from the late
 // count and gave the overlay and the optimizer twice the budget (2026-11-09 report: 81 fps, "2.8% late",
-// "Neither"). Frame generation switching on or off starts afresh: its layer gives ACE the multiplied period.
+// "Neither").
 XrDuration pacing_waited(XrDuration predicted) {
     if (predicted <= 0)
         return predicted;
-    if (const bool fg = frame_generation_on(); fg != pacing.frameGeneration) {
-        pacing.frameGeneration = fg;
-        pacing.shortestNs = pacing.previousShortestNs = 0;
-    }
     if (pacing.waits++ % kCpuReportFrames == 0 && pacing.waits > 1) {
         pacing.previousShortestNs = pacing.shortestNs;
         pacing.shortestNs = 0;
@@ -456,7 +452,6 @@ void write_session_summary(double layerMs) {
     wchar_t time[32];
     swprintf_s(time, L"%04u-%02u-%02u %02u:%02u", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute);
     const std::wstring mode = experiment.views4 || experiment.ownQvfr ? L"QVFR" : L"Off (the game's own two views)";
-    const bool fg = frame_generation_on();
     double gazeMs = -1;
     {
         std::lock_guard guard(gazeThread.mutex);
@@ -467,7 +462,7 @@ void write_session_summary(double layerMs) {
     GetEnvironmentVariableW(L"SIM_QVFR_LOG", log, MAX_PATH);
     const std::wstring profile = cpu_profile_last_report();
     const std::wstring layers(layersBelow.begin(), layersBelow.end());
-    ini_write_later([s, st, limited = std::wstring(limited), threads, time = std::wstring(time), mode, fg, gazeMs, layerMs,
+    ini_write_later([s, st, limited = std::wstring(limited), threads, time = std::wstring(time), mode, gazeMs, layerMs,
                      log = std::wstring(log), profile, layers] {
         const auto number = [](double v, int digits) {
             if (v < 0)
@@ -492,7 +487,6 @@ void write_session_summary(double layerMs) {
         runtime_info(L"session_cpu_cores", number(s.cores, 1));
         runtime_info(L"session_limited", limited);
         runtime_info(L"session_threads", threads);
-        runtime_info(L"session_frame_generation", fg ? L"1" : L"0");
         runtime_info(L"session_gaze_ms", number(gazeMs, 3));
         runtime_info(L"session_layer_ms", number(layerMs, 2));
         runtime_info(L"session_layers_below", layers);
