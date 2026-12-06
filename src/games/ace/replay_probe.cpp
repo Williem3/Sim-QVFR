@@ -1201,6 +1201,8 @@ bool binds_oit_target(const Stream& s) {
 
 // Under focus.lock: the target views of a resource the OIT composite reads but has no twin of are watched (its name
 // was not set yet when the game made them, so note_view can miss them).
+}  // namespace
+namespace replay_detail {  // declared in replay_internal.h
 void watch_oit_target(ID3D12Resource* r) {
     for (const auto& [h, v] : focus.views) {
         if (v.resource.Get() != r)
@@ -1212,6 +1214,8 @@ void watch_oit_target(ID3D12Resource* r) {
             oitRtvs[oitRtvNext.fetch_add(1) % oitRtvs.size()].store(h, std::memory_order_relaxed);
     }
 }
+}  // namespace replay_detail
+namespace {
 
 void note_view(ID3D12Resource* resource, DXGI_FORMAT format, D3D12_CPU_DESCRIPTOR_HANDLE handle, bool depth) {
     if (!resource || inReplay || is_back_buffer(resource))
