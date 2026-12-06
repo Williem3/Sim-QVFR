@@ -444,6 +444,17 @@ struct Focus {
     // our low-res sky maps and the upscaling intermediates, per eye [in low, out low, in intermediate, out
     // intermediate] (SRV at slot 112 + 8 e + 2 k, UAV + 1); our grid constants.
     ComPtr<ID3D12Resource> atmoSkyWork[2][4];
+    // The right-eye match (replay_right_atmo, focus_right_atmo_on). ACE's single-pass stereo scene draws name ONE set of
+    // atmosphere maps, eye 0's, for both eyes: its sky shader reads the sky maps at each eye's own screen place, its
+    // scene shaders the 3D maps (and the fog grid) at (SV_Position - row 84.xy) / row 84.zw, clamped, so its right eye
+    // gets eye 0's last column. Our right focus view read our LEFT box's maps instead: 30% brighter (45% on the sky),
+    // 2026-12-06 bright1 run. atmoRight: set 2, eye 0's camera through the right box (maps 0-3 like atmo[0-3], its sky
+    // work textures); the right half of the focus sky draws names its sky maps (Substitution::skyRight). atmoWide: our
+    // eye-0 3D maps widened, the last column ACE's eye-0 edge (kEdgeColumnShader). Frames: when last made.
+    ComPtr<ID3D12Resource> atmoRight[4], atmoRightWork[4], atmoWide[2];
+    ComPtr<ID3D12PipelineState> edgePso;
+    bool atmoRightMade = false, atmoWideMade = false, atmoRightBroken = false;
+    std::atomic<uint64_t> atmoRightFrame{UINT64_MAX}, atmoWideFrame{UINT64_MAX};
     ComPtr<ID3D12PipelineState> atmoGridPso;
     ComPtr<ID3D12Resource> atmoGridConstants;
     UINT atmoGridSlot = 0;
@@ -616,6 +627,9 @@ struct Substitution {
     const std::vector<std::pair<SIZE_T, SIZE_T>>* targets = nullptr;
     const std::vector<std::pair<UINT64, UINT64>>* tables = nullptr;  // descriptor tables (GPU handles) -> ours
     const std::vector<std::pair<UINT64, UINT64>>* skyTables = nullptr;  // root 4 -> ours, only around sky draws
+    // The right-eye match: a sky draw drawn per half, the right half with these pass constants (ours -> the right
+    // half's), which name eye 0's sky maps made for the right box.
+    const std::vector<std::pair<D3D12_GPU_VIRTUAL_ADDRESS, D3D12_GPU_VIRTUAL_ADDRESS>>* skyRight = nullptr;
     int skip = 0;  // replay_cull_probe (diagnostic): 1 the indirect draws left out, 2 the direct draws
     // Focus culling: the game's indirect command buffer -> ours, and vertex buffer views inside its visible-instances
     // buffer -> the same place in ours.
@@ -708,6 +722,9 @@ extern std::atomic<unsigned> liveDiag;
 // sky maps made for the RIGHT eye's box (ACE's stereo lists read eye 0's for both eyes), 4 our fog grid not used
 // (ACE's own index), 8 our scattering and sky maps not used (ACE's own).
 extern std::atomic<unsigned> brightTest;
+// The right-eye match ([experiment] replay_right_atmo, default 1; ace_brightness_steps=2: Ctrl+Alt+B turns it off/on).
+extern std::atomic<bool> rightAtmo;
+inline bool focus_right_atmo_on() { return rightAtmo.load(std::memory_order_relaxed); }
 extern RecordTiming recordTiming;
 extern thread_local uint64_t skyCheckTicks, emitOps;
 extern std::atomic<int> cullProbePhase;

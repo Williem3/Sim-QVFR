@@ -162,6 +162,10 @@ constexpr UINT kFadeDepthSlot = 79;  // the depth fade's copy of our focus depth
 constexpr UINT kTileSlots = 160, kBindlessRange = 131072, kTileStride = 64;  // 16 uints a tile
 // the sky: 80.. our CBV table sets (kSkyRing x kSkyTable), 110/111 our clouds' SRV / UAV
 constexpr UINT kSkyTable = 10, kSkyRing = 3, kSkySlotsFirst = 80, kSkyCloudSrv = 110, kSkySlots = 16, kSkyCloudSize = 512;
+// The right-eye match (replay_right_atmo): 136.. set 2's maps (eye 0's camera through the right box) SRV, 140.. UAV,
+// 144..151 its sky work textures (SRV 2k, UAV 2k + 1), 152/153 the wide 3D maps' SRVs, 154/155 their UAVs.
+constexpr UINT kRightMapSrv = 136, kRightMapUav = 140, kRightWorkSlots = 144, kWideSrv = 152, kWideUav = 154;
+constexpr UINT kWideFactor = 4;  // the wide 3D maps: this many columns per column of ours, plus ACE's edge column
 constexpr UINT kFogFirst = 16, kFogUavSlots = 40;  // 0-11 fog, 24-27 packing, 28 CAS, 29-31 resolves, 32 MSAA AA
 constexpr UINT kShadowSlots = 48, kShadowSlotBytes = 1024;
 constexpr UINT kPostSlots = 16;  // 256 B each
@@ -292,6 +296,25 @@ RWTexture2D<float4> dst : register(u0);
 #else
     dst[id.xy] = src.SampleLevel(lin, ue, mipLevel);
 #endif
+}
+)";
+
+// The right-eye match: one column `col` of a 3D map of ours written from ACE's eye-0 map (or fog grid) at its right
+// edge (u = 1), at the right focus box's heights. ACE's stereo scene shaders read the 3D in-scatter / out-scatter and
+// the fog grid at (SV_Position - row 84.xy) / row 84.zw with a clamp sampler: in the right half u runs 1..2, so ACE's
+// right eye gets eye 0's last column, and so does our right focus view (our row 84 is the focus view's size): the
+// column it clamps to is made ACE's.
+constexpr char kEdgeColumnShader[] = R"(
+cbuffer P : register(b0) { uint col; uint sy; uint sz; float cy; float boxY; float ux; float uy; };
+SamplerState lin : register(s0);
+Texture3D<float4> src : register(t0);
+RWTexture3D<float4> dst : register(u0);
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= sy || id.y >= sz) return;
+    const float vf = (id.x + 0.5) / sy;
+    float2 ue = float2(1.0, 0.5 - (cy + boxY * (1 - vf * 2)) * 0.5);
+    if (ux > 0) ue *= float2(ux, uy);  // the source's region in use (the live periphery)
+    dst[uint3(col, id.x, id.y)] = src.SampleLevel(lin, float3(ue, (id.y + 0.5) / sz), 0);
 }
 )";
 

@@ -218,6 +218,7 @@ thread_local uint64_t emitOps = 0;
 std::atomic<uint64_t> twinsMade{0}, twinsRemade{0};
 std::atomic<unsigned> liveDiag{0};
 std::atomic<unsigned> brightTest{0};
+std::atomic<bool> rightAtmo{true};
 }  // namespace replay_detail
 namespace {
 uint64_t windowFrames = 0, window = 0;
@@ -253,6 +254,16 @@ void bright_step(uint64_t ended) {
     brightKeyDown = down;
     if (!pressed)
         return;
+    if (focus.settings.brightSteps == 2) {  // the fix's A/B: the right-eye match off, then on again
+        const bool on = !rightAtmo.load(std::memory_order_relaxed);
+        rightAtmo.store(on, std::memory_order_relaxed);
+        focus.sampleFrame = ended + 180;
+        logf("brightness A/B: right-eye match %s from frame %llu; sample at frame %llu", on ? "ON" : "OFF",
+             static_cast<unsigned long long>(ended), static_cast<unsigned long long>(ended + 180));
+        simqvfr::games::game_notice(on ? "Right-eye match ON" : "Right-eye match OFF",
+                                    "Close each eye: does the focus box edge show on the sky?", 6000);
+        return;
+    }
     brightStep = (brightStep + 1) % kBrightStepCount;
     const BrightStep& st = kBrightSteps[brightStep];
     brightTest.store(st.bits, std::memory_order_relaxed);
@@ -329,6 +340,7 @@ void tyre_right_draw(List* l, std::vector<std::pair<D3D12_GPU_VIRTUAL_ADDRESS, D
                      D3D12_GPU_VIRTUAL_ADDRESS constants, ID3D12PipelineState* pso, const D3D12_VIEWPORT* vp, UINT vpCount,
                      const D3D12_RECT* sc, UINT scCount, UINT indices, UINT start, INT base, UINT firstInstance);
 std::atomic<uint64_t> skyPatchCount{0};    // focus sky draws given our cbSky
+std::atomic<uint64_t> skyRightDraws{0};    // focus sky draws split per half (the right-eye match)
 }  // namespace
 namespace replay_detail {  // declared in replay_internal.h
 // Re-emits a stream into `l` (open). Returns the draws emitted, or -1 on a broken stream or a target without a twin.
@@ -355,9 +367,32 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
                 return to;
         return 0;
     };
+    // The right-eye match: the pass constants of the right half for a sky draw, or 0 (drawn once, as recorded).
+    const auto skyRightCbv = [&]() -> D3D12_GPU_VIRTUAL_ADDRESS {
+        if (!sub || !sub->skyRight || sub->count != 2 || !sub->scissors || !curCbv1)
+            return 0;
+        for (const auto& [mine, right] : *sub->skyRight)
+            if (mine == curCbv1)
+                return right;
+        return 0;
+    };
+    // A sky draw per half: the left half with the constants bound, the right half with `right`, then both back.
+    const auto skySplit = [&](D3D12_GPU_VIRTUAL_ADDRESS right, const auto& draw) {
+        const D3D12_RECT none{0, 0, 0, 0};
+        const D3D12_RECT left[2] = {sub->scissors[0], none}, rightOnly[2] = {none, sub->scissors[1]};
+        l->RSSetScissorRects(2, left);
+        draw();
+        l->SetGraphicsRootConstantBufferView(kPassConstantsRoot, right);
+        l->RSSetScissorRects(2, rightOnly);
+        draw();
+        l->SetGraphicsRootConstantBufferView(kPassConstantsRoot, curCbv1);
+        l->RSSetScissorRects(sub->count, sub->scissors);
+        skyRightDraws.fetch_add(1, std::memory_order_relaxed);
+    };
     while (p < end) {
         const Op op = static_cast<Op>(*p++);
         UINT64 skyMine = 0;
+        D3D12_GPU_VIRTUAL_ADDRESS skyRight = 0;
         if (op == kDraw || op == kDrawIndexed || op == kIndirect) {
             if (recordTiming.on) {
                 const int64_t t = now_ticks();
@@ -371,6 +406,7 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
         if (skyMine) {
             l->SetGraphicsRootDescriptorTable(4, D3D12_GPU_DESCRIPTOR_HANDLE{skyMine});
             skyPatchCount.fetch_add(1, std::memory_order_relaxed);
+            skyRight = skyRightCbv();
         }
         switch (op) {
         case kRootSig: { ID3D12RootSignature* r; get(r); l->SetGraphicsRootSignature(r); break; }
@@ -502,7 +538,10 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
             UINT a, b, c, d; get(a); get(b); get(c); get(d);
             if (sub && sub->skip == 2)
                 break;
-            l->DrawInstanced(a, b, c, d);
+            if (skyRight)
+                skySplit(skyRight, [&] { l->DrawInstanced(a, b, c, d); });
+            else
+                l->DrawInstanced(a, b, c, d);
             ++draws;
             break;
         }
@@ -512,7 +551,10 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
                 break;
             if (sub && sub->targets)
                 probeDirect.fetch_add(1, std::memory_order_relaxed);
-            l->DrawIndexedInstanced(a, b, c, d, e);
+            if (skyRight)
+                skySplit(skyRight, [&] { l->DrawIndexedInstanced(a, b, c, d, e); });
+            else
+                l->DrawIndexedInstanced(a, b, c, d, e);
             ++draws;
             if (curTyre && b == 1 && curCbv1)
                 tyre_right_draw(l, tyreConstants, curCbv1, curPso, sub->viewports, 2, sub->scissors, 2, a, c, d, e);
@@ -528,7 +570,10 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
                 probeIndirect.fetch_add(1, std::memory_order_relaxed);
             if (sub && sub->argsFrom && args == sub->argsFrom)
                 args = sub->argsTo;  // focus culling: our draw arguments
-            l->ExecuteIndirect(sig, max, args, argsOffset, count, countOffset);
+            if (skyRight)
+                skySplit(skyRight, [&] { l->ExecuteIndirect(sig, max, args, argsOffset, count, countOffset); });
+            else
+                l->ExecuteIndirect(sig, max, args, argsOffset, count, countOffset);
             ++draws;
             break;
         }
@@ -2655,6 +2700,7 @@ bool replay_probe_start(ID3D12Device* d, int mode, ID3D12CommandQueue* queue, co
     calibrate();
     if (mode == 3)
         focus.settings = settings;  // before any hook reads it
+        replay_detail::rightAtmo.store(settings.rightAtmo, std::memory_order_relaxed);
     focus.renderScale = settings.dlss ? std::clamp(settings.dlssScale, 0.4, 1.0) : 1.0;
     focus.outK = settings.boxFraction * settings.pixelScale;
     focus.outKy = (settings.boxFractionY > 0 ? settings.boxFractionY : settings.boxFraction) *
@@ -2929,6 +2975,10 @@ void replay_probe_frame_end() {
         focus_fixation_frame_end(ended);
         if (focus.settings.brightSteps)
             bright_step(ended);
+        if (focus.settings.brightSteps && ended % 900 == 0)  // the right-eye match at work (0: the sky not split)
+            logf("replay focus: right-eye match: %.2f sky draws a frame split per half (the right half with eye 0's sky "
+                 "maps for the right box), match %s",
+                 skyRightDraws.exchange(0) / 900.0, replay_detail::focus_right_atmo_on() ? "on" : "off");
         if (focus.settings.cullProbe && ended % 900 == 0) {  // the window that just ended, then the next one's phase
             static const char* const kPhase[] = {"everything drawn", "the indirect draws left out", "the direct draws left out"};
             const int was = cullProbePhase.load();

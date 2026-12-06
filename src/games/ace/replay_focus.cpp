@@ -230,6 +230,19 @@ bool focus_compile() {
                 ok3 = SUCCEEDED(device->CreateComputePipelineState(&pso3, IID_PPV_ARGS(&focus.atmoPso[dim])));
             }
         }
+        if (ok3) {  // the right-eye match's edge column (no pipeline: no match, logged at its first use)
+            ComPtr<ID3DBlob> code5, errors5;
+            D3D12_COMPUTE_PIPELINE_STATE_DESC pso5{};
+            if (SUCCEEDED(D3DCompile(kEdgeColumnShader, sizeof(kEdgeColumnShader) - 1, "focus-edge-column", nullptr,
+                                     nullptr, "main", "cs_5_0", 0, 0, &code5, &errors5))) {
+                pso5.pRootSignature = focus.atmoRoot.Get();
+                pso5.CS = {code5->GetBufferPointer(), code5->GetBufferSize()};
+                device->CreateComputePipelineState(&pso5, IID_PPV_ARGS(&focus.edgePso));
+            }
+            if (!focus.edgePso)
+                logf("replay focus: right-eye match: the edge column shader failed (%s); the right focus haze as before",
+                     errors5 ? static_cast<const char*>(errors5->GetBufferPointer()) : "?");
+        }
         if (!ok3) {
             logf("replay focus: atmosphere: the resample shader failed (%s); no focus atmosphere",
                  errors3 ? static_cast<const char*>(errors3->GetBufferPointer()) : "?");
@@ -898,6 +911,14 @@ void focus_rebuild(const char* why) {
     for (auto& eye : focus.atmoSkyWork)
         for (ComPtr<ID3D12Resource>& r : eye)
             drop(r);
+    for (ComPtr<ID3D12Resource>& r : focus.atmoRight)
+        drop(r);
+    for (ComPtr<ID3D12Resource>& r : focus.atmoRightWork)
+        drop(r);
+    for (ComPtr<ID3D12Resource>& r : focus.atmoWide)
+        drop(r);
+    focus.atmoRightMade = focus.atmoWideMade = focus.atmoRightBroken = false;
+    focus.atmoRightFrame = focus.atmoWideFrame = UINT64_MAX;
     focus.atmoWorkMade = focus.atmoReplayLogged = focus.atmoMade = focus.atmoReady = focus.atmoMissLogged = false;
     focus.centresKnown = false;
     // post
@@ -1390,7 +1411,26 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     std::memcpy(params + 36, gazeNow, sizeof(gazeNow));
     std::memcpy(params + 40, gazeBefore, sizeof(gazeBefore));
     params[33] = fogSrv && focus.settings.fog == 2 ? focus.slotFirst + kFogFirst + 6 + 1 - focus.baseIndex : 0;
+    // The right-eye match (replay_right_atmo): ACE's stereo lists read eye 0's maps for both eyes. Its right eye reads the
+    // haze maps (73.y/z) past their right edge, clamped to eye 0's last column, and the sky maps (75.x/y) at its own
+    // place. Our focus views do the same: the haze from our left box maps widened by that column (focus_atmo_record),
+    // the right half's sky from eye 0's sky maps made for the right box (a second constants copy, the sky draw split).
+    const uint64_t frameNow = focus.frame.load(std::memory_order_relaxed);
+    const auto recent = [frameNow](uint64_t f) { return f != UINT64_MAX && f + 1 >= frameNow; };
+    const bool rightMatch = atmoOn && !mono && focus_right_atmo_on();
+    const bool wideOn = rightMatch && recent(focus.atmoWideFrame.load(std::memory_order_relaxed));
+    const bool skyRightOn = rightMatch && atmoSky && !skyPatches.empty() &&
+                            recent(focus.atmoRightFrame.load(std::memory_order_relaxed));
+    if (wideOn)
+        for (int m = 0; m < 2; ++m)
+            params[24 + m] = focus.slotFirst + kWideSrv + static_cast<UINT>(m) - focus.baseIndex;
+    static std::atomic<int> rightState{-1};  // logged as it changes (the A/B)
+    const int rs = (wideOn ? 1 : 0) | (skyRightOn ? 2 : 0);
+    if (!mono && rightState.exchange(rs) != rs)
+        logf("replay focus: right-eye match: haze %s, sky %s (frame %llu)", wideOn ? "eye 0's edge column (ACE's right eye)" : "off",
+             skyRightOn ? "eye 0's maps for the right box" : "off", static_cast<unsigned long long>(frameNow));
     l->SetComputeRoot32BitConstants(1, kPatchParams, params, 0);
+    std::vector<D3D12_GPU_VIRTUAL_ADDRESS> passMine;
     for (const D3D12_GPU_VIRTUAL_ADDRESS va : s.passConstants) {
         const uint32_t slot = focus.nextSlot.fetch_add(1) % kSlots;
         if (sample && !mono) {  // the sample's eye centres come from a stereo list's constants (per-eye lists differ)
@@ -1402,6 +1442,22 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
         l->SetComputeRootUnorderedAccessView(2, mine);
         l->Dispatch(3, 1, 1);
         slots.push_back(mine);
+        passMine.push_back(mine);
+    }
+    // The right half's sky constants: the same, with eye 0's sky maps for the right box.
+    std::vector<std::pair<D3D12_GPU_VIRTUAL_ADDRESS, D3D12_GPU_VIRTUAL_ADDRESS>> skyRight;
+    if (skyRightOn) {
+        params[26] = focus.slotFirst + kRightMapSrv + 2 - focus.baseIndex;
+        params[27] = focus.slotFirst + kRightMapSrv + 3 - focus.baseIndex;
+        l->SetComputeRoot32BitConstants(1, kPatchParams, params, 0);
+        for (size_t i = 0; i < s.passConstants.size(); ++i) {
+            const uint32_t slot = focus.nextSlot.fetch_add(1) % kSlots;
+            const D3D12_GPU_VIRTUAL_ADDRESS mine = focus.constants->GetGPUVirtualAddress() + UINT64{slot} * kSlotBytes;
+            l->SetComputeRootConstantBufferView(0, s.passConstants[i]);
+            l->SetComputeRootUnorderedAccessView(2, mine);
+            l->Dispatch(3, 1, 1);
+            skyRight.emplace_back(passMine[i], mine);
+        }
     }
     // frameData with the focus tile grid (tileCount: the stride of our tile lists), one copy per root-0 address.
     std::vector<D3D12_GPU_VIRTUAL_ADDRESS> constantsFrom = s.passConstants;
@@ -1431,6 +1487,8 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     Substitution sub{fv, fr, views, &constantsFrom, &slots, &focusTargets};
     if (!skyMap.empty())
         sub.skyTables = &skyMap;
+    if (!skyRight.empty())
+        sub.skyRight = &skyRight;
     sub.skip = cullProbePhase.load(std::memory_order_relaxed);
     // Focus culling's buffers hold what ACE's two-eye (dual frustum) culling makes: the stereo scene lists' draws. The
     // per-eye lists (transparents, the particles' OIT lists) draw from the same command buffer, but their commands are
