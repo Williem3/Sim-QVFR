@@ -177,8 +177,8 @@ inline void warp_head_removal_scale(int mode, float& sx, float& sy) {
 // throughout; no capture; done: the ini's settings again.
 inline constexpr int kWarpSweepTrims = 1, kWarpSweepGlass = 2, kWarpSweepAutomatic = 3;
 inline constexpr int kWarpSweepSteps = 6, kWarpSweepAutoSteps = 4;
-// framegen_sweep=3's step k (1-based): its kick-in ("use 2x below N%") and headroom. 1 and 3 the defaults (90 / 25: the
-// refresh held with the headroom spare), 2 and 4 below 55 headroom 10 (the full rate while it delivers 61% or more).
+// framegen_sweep=3's step k (1-based): its kick-in ("use 2x below N%") and headroom. 1 and 3 the defaults (90 / 25: back
+// under 89% of a refresh), 2 and 4 below 55 headroom 10 (the full rate while it delivers 61% or more).
 struct WarpSweepAuto {
     int belowPercent = 90, headroomPercent = 25;
 };

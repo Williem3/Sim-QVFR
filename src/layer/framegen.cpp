@@ -2894,27 +2894,18 @@ std::string stall_slot_text(FramegenPacer::Kind kind, int64_t lateNs, int64_t be
 }
 
 // Automatic 2x's two thresholds as its lines give them: the kick-in (2x below N% of the refresh, in fps) and the return
-// (the full rate's predicted share over belowShare x (1 + headroom); at 100% or more, the refresh held with the headroom
-// spare: the need under (1 - headroom) of a refresh).
+// (the full rate's predicted share over belowShare x (1 + headroom), put as the need p90 it takes: a refresh / that).
 std::string auto_thresholds_text(double periodMs) {
     const FramegenAutomatic& a = fg.automatic;
     char fps[32] = "", need[48] = "";  // with the refresh known
     if (periodMs > 0) {
         std::snprintf(fps, sizeof(fps), " (%.0f fps)", warpSettings.autoBelowPercent * 10.0 / periodMs);
-        std::snprintf(need, sizeof(need), ": the need p90 under %.2f ms",
-                      a.return_holds_refresh() ? (1.0 - a.headroomShare) * periodMs : periodMs / a.return_share());
+        std::snprintf(need, sizeof(need), ": the need p90 under %.2f ms", periodMs / a.return_share());
     }
     char text[256];
-    if (a.return_holds_refresh())
-        std::snprintf(text, sizeof(text),
-                      "2x below %d%%%s; the full rate again at a predicted 100%% with %d%% headroom spare (%d%% x %.2f = "
-                      "%.0f%%, capped at the refresh held%s)",
-                      warpSettings.autoBelowPercent, fps, warpSettings.autoHeadroomPercent, warpSettings.autoBelowPercent,
-                      1.0 + a.headroomShare, 100.0 * a.return_share(), need);
-    else
-        std::snprintf(text, sizeof(text), "2x below %d%%%s; the full rate again at a predicted %.0f%% (%d%% x %.2f%s)",
-                      warpSettings.autoBelowPercent, fps, 100.0 * a.return_share(), warpSettings.autoBelowPercent,
-                      1.0 + a.headroomShare, need);
+    std::snprintf(text, sizeof(text), "2x below %d%%%s; the full rate again at a predicted %.0f%% (%d%% x %.2f%s)",
+                  warpSettings.autoBelowPercent, fps, 100.0 * a.return_share(), warpSettings.autoBelowPercent,
+                  1.0 + a.headroomShare, need);
     return text;
 }
 
@@ -3087,9 +3078,10 @@ void framegen_real_ended(XrResult result, XrTime displayTime, bool kept) {
                 if (fg.autoGpuBusy >= 0)
                     std::snprintf(busy, sizeof(busy), "%.0f%%", fg.autoGpuBusy);
                 const double predictedNow = fg.automatic.last_predicted_share();
-                char predicted[64] = "not read (at the full rate, or the 2x window not full yet)";
-                if (predictedNow >= 0)
-                    std::snprintf(predicted, sizeof(predicted), "%.0f%%", 100.0 * predictedNow);
+                char predicted[96] = "not read (at the full rate, or the 2x window not full yet)";
+                if (predictedNow >= 0)  // at 2x: the need p90 it went on, against the return's need in the line's end
+                    std::snprintf(predicted, sizeof(predicted), "%.0f%% (need p90 %.2f ms)", 100.0 * predictedNow,
+                                  fg.automatic.last_need_p90_ms());
                 logf("framegen automatic: window %.0f s: %.0f%% at 2x (%.1f s), %.0f%% at the full rate (%.1f s), %d "
                      "switches; now %s; interval p50 %.2f ms (a refresh %.2f ms), the last frame's CPU %.2f ms (waiting "
                      "thread %.2f, ending thread %.2f), GPU busy %s; the full rate's predicted share %s; %s",
