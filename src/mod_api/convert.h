@@ -250,6 +250,9 @@ inline SqvfrLiveView to_c(const games::GameAdapter::LiveView& v) {
     for (int i = 0; i < 4; ++i)
         c.borderColor[i] = v.borderColor[i];
     c.gaze = to_c(v.gaze);
+    c.sharpness = v.sharpness;
+    for (int i = 0; i < 3; ++i)
+        c.grade[i] = v.grade[i];
     return c;
 }
 
@@ -265,6 +268,9 @@ inline games::GameAdapter::LiveView from_c(const SqvfrLiveView& c) {
     for (int i = 0; i < 4; ++i)
         v.borderColor[i] = c.borderColor[i];
     v.gaze = c.gaze != 0;
+    v.sharpness = c.sharpness;
+    for (int i = 0; i < 3; ++i)
+        v.grade[i] = c.grade[i];
     return v;
 }
 

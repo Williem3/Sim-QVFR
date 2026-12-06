@@ -200,6 +200,10 @@ void live_apply(const LiveSettings& l) {
         v.border = l.border;
         std::memcpy(v.borderColor, l.borderColor, sizeof(v.borderColor));
         v.gaze = l.gaze;
+        if (game_features().sharpening) {  // a game composing its own box sharpens and grades it itself (SCS)
+            v.sharpness = l.sharpen / 100.0;
+            color_grade_constants(l.color, v.grade);
+        }
         game->live_view(v);
     }
     logf("live: focus box %.0f%% x %.0f%%, feather %.0f%%, corners %.0f%%, outline %d, gaze %d, offset fixed %d deg, "

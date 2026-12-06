@@ -93,6 +93,10 @@ void corner_set_live(int percent, int focusPercent, int focusPercentY, int densi
 // How the box sits on the eye (any thread): its blended edge and rounded corners as shares of half its shorter side,
 // the outline and its colour (linear RGB).
 void corner_set_look(float feather, float cornerRadius, bool border, const float (&color)[4]);
+// The headset image's finish, live: CAS's sharpness 0..1 on the focus view as it is composed over its box (0 off), and
+// the colour correction's shader constants (quad/color_grade.h color_grade_constants; [0] 0: off) on the eye and the
+// focus view alike, so the box never stands out.
+void corner_set_finish(float sharpness, const float (&grade)[3]);
 // How the focus view's scene draws go out this frame (any thread; the overlay's badge): 0 no focus view, 1 NVIDIA's
 // multi-view rendering, 2 Sim-QVFR's own (instancing), 3 the focus view switched off (dev builds' Ctrl+Alt+G).
 int corner_way();

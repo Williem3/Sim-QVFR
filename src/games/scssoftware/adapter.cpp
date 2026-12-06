@@ -14,6 +14,7 @@
 #include "../../engine/dlss_settings.h"
 #include "../../log.h"
 #include "../../probe/aftermath.h"
+#include "../../quad/color_grade.h"
 #include "../identity_adapter.h"
 #include "../../engine/multi_view_shaders.h"
 #include "corner.h"
@@ -112,6 +113,13 @@ public:
         // the boxes left parallel.
         fixation_wanted(focusPercent_ > 0 && GetPrivateProfileIntW(L"experiment", L"scs_fixation", 1, ini) != 0,
                         GetPrivateProfileIntW(L"experiment", L"scs_fixation_converge", 1, ini) != 0);
+        // Sharpening (CAS on the focus view as it is composed over its box) and colour correction (the whole headset
+        // image), from the ini at launch; the headset menu's changes come through live_view.
+        if (cornerPercent_ && ini) {
+            float grade[3];
+            simqvfr::color_grade_constants(simqvfr::read_color_grade(ini), grade);
+            finish(simqvfr::ini_int(ini, simqvfr::kSharpenPercent) / 100.0, grade, "at launch");
+        }
         // Sim-QVFR's own DLSS (corner.h CornerDlss): with the corner, [dlss] (live), unless [experiment] scs_dlss=0.
         if (cornerPercent_ && shaderProbe_ && GetPrivateProfileIntW(L"experiment", L"scs_dlss", 1, ini) != 0)
             configure_dlss(ini);
@@ -157,6 +165,7 @@ public:
             corner_set_live(corner, fx, fy, density);
         }
         corner_set_look(static_cast<float>(v.feather), static_cast<float>(v.cornerRadius), v.border, v.borderColor);
+        finish(v.sharpness, v.grade, "live");
         liveSeen_ = true;
         liveCorner_ = corner;
         liveFocus_ = fx;
@@ -379,6 +388,31 @@ private:
         dlssConfigured_ = true;
     }
 
+    // The focus view's sharpening and the image's colour correction into the corner (corner_set_finish), logged when
+    // they change: "scs: sharpening 40%, colour correction on (exposure x1.41, brightness ^0.84, contrast/saturation
+    // 1100/1000) live".
+    void finish(double sharpness, const float (&grade)[3], const char* when) {
+        const double s = std::clamp(sharpness, 0.0, 1.0);
+        if (finishSeen_ && s == sharpness_ && std::equal(grade, grade + 3, grade_))
+            return;
+        finishSeen_ = true;
+        sharpness_ = s;
+        std::copy(grade, grade + 3, grade_);
+        corner_set_finish(static_cast<float>(s), grade);
+        const int packed = static_cast<int>(grade[2]);
+        if (grade[0] > 0)
+            simqvfr::logf("scs: sharpening %.0f%%, colour correction on (exposure x%.2f, brightness ^%.2f, "
+                          "contrast/saturation %d/%d) %s",
+                          s * 100, grade[0], grade[1], packed % simqvfr::kColorPackShift,
+                          packed / simqvfr::kColorPackShift, when);
+        else
+            simqvfr::logf("scs: sharpening %.0f%%%s, colour correction off %s", s * 100, s > 0 ? " (CAS)" : " (off)",
+                          when);
+    }
+
+    bool finishSeen_ = false;
+    double sharpness_ = 0;
+    float grade_[3] = {};
     bool dlssConfigured_ = false;
     bool fsrForced3_ = false;  // [experiment] scs_fsr_provider=3 (a test): FSR 3.1 whatever [dlss] fsr_version says
     simqvfr::DlssSettings dlssSettings_;

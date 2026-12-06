@@ -787,7 +787,7 @@ void release_all() {
     g.focusScratch.Reset(), g.focusScratchView.Reset();
     g.focusScratchDesc = {};
     g.blitVs.Reset();
-    g.blitPs.Reset(), g.featherPs.Reset(), g.squashPs.Reset();
+    g.blitPs.Reset(), g.featherPs.Reset(), g.squashPs.Reset(), g.gradePs.Reset();
     g.featherBlend.Reset();
     g.linear.Reset();
     g.raster.Reset();
@@ -897,8 +897,9 @@ bool install_now(ID3D11Device* device, int percent, int focusPercent) {
         g.focusPercent = focusPercent;  // the full-screen passes' replays need neither way
         g.focusPercentY = focusPercent;
         g.density = 1;
-        const D3D11_BUFFER_DESC ld = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
-        // The composed box's edge (the feather shader's b1): without it the shader would read whatever the game bound.
+        const D3D11_BUFFER_DESC ld = {64, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        // The composed box's edge, its sharpening and the colour correction (the present shaders' b1): without it the
+        // shaders would read whatever the game bound.
         const bool lookCb = SUCCEEDED(device->CreateBuffer(&ld, nullptr, &g.lookCb));
         const bool remapCb = lookCb && SUCCEEDED(device->CreateBuffer(&rd, &ri, &g.remapCb));
         // The two ways to the scene draws' second view: NVIDIA's (the probe attached its twins unless
@@ -1034,6 +1035,12 @@ void corner_set_look(float feather, float cornerRadius, bool border, const float
     g.lookBorder.store(border, std::memory_order_relaxed);
     for (int i = 0; i < 3; ++i)
         g.lookColor[i].store(color[i], std::memory_order_relaxed);
+}
+
+void corner_set_finish(float sharpness, const float (&grade)[3]) {
+    g.sharpness.store(sharpness, std::memory_order_relaxed);
+    for (int i = 0; i < 3; ++i)
+        g.grade[i].store(grade[i], std::memory_order_relaxed);
 }
 
 int corner_way() { return g.context ? g.way.load(std::memory_order_relaxed) : 0; }

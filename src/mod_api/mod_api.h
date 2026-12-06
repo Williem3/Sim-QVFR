@@ -157,6 +157,12 @@ typedef struct SqvfrLiveView {
     int32_t border;
     float borderColor[4];
     int32_t gaze;
+    /* Appended in 2.0.1 (sized: an older core's struct reads them as 0): for a game with the "sharpening" feature, CAS's
+     * sharpness 0..1 on the focus view as you compose it ([quad] sharpen_percent / 100; 0 off), and the colour
+     * correction's three shader constants (Sim-QVFR's quad/color_grade.h color_grade_constants: the exposure's scale, 0
+     * off; the brightness's power; the contrast and saturation packed). All 0: leave the image as it is. */
+    double sharpness;
+    float grade[3];
 } SqvfrLiveView;
 
 /* OpenXR's XrView, without OpenXR's headers: the pose and the field of view. Passed as an array (qvfr_note_views,
