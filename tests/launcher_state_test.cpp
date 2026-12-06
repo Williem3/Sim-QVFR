@@ -979,7 +979,7 @@ void settings_upgrade_checks() {
     const std::wstring freshIni = (fresh / L"sim-qvfr.ini").wstring();
     WritePrivateProfileStringW(L"launcher", L"settings_version", L"2", freshIni.c_str());
     WritePrivateProfileStringW(L"mods", L"picked", L"1", freshIni.c_str());
-    WritePrivateProfileStringW(L"mod_acc", L"leaf_edges_trees", L"50", freshIni.c_str());
+    WritePrivateProfileStringW(L"mod_acc", L"example_setting", L"50", freshIni.c_str());
     WritePrivateProfileStringW(L"experiment", L"focus_density", L"100", freshIni.c_str());
     check(!upgrade_settings(freshIni).ran && !fs::exists(fresh / L"backup"), "settings upgrade: a fresh ini has nothing to upgrade");
 
@@ -992,7 +992,7 @@ void settings_upgrade_checks() {
     check(ini_int((fs::path(imported.backup) / L"sim-qvfr.ini").wstring(), L"experiment", L"focus_density") == 100,
           "settings import: what was here is backed up first");
     check(ini_int(freshIni, L"experiment", L"focus_density") == 130, "settings import: the earlier settings are in use");
-    check(ini_int(freshIni, L"mods", L"picked") == 1 && ini_int(freshIni, L"mod_acc", L"leaf_edges_trees") == 50,
+    check(ini_int(freshIni, L"mods", L"picked") == 1 && ini_int(freshIni, L"mod_acc", L"example_setting") == 50,
           "settings import: this folder's mods sections stay");
     check(ini_int(game_settings_file(freshIni, L"acc"), L"experiment", L"focus_density") == 140,
           "settings import: each game's copy comes along");

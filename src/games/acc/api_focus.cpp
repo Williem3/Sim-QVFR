@@ -5300,8 +5300,9 @@ std::unordered_map<ID3D11PixelShader*, ComPtr<ID3D11PixelShader>> eyeMarchPs;
 unsigned eyeMarchLogged = 0;
 ID3D11PixelShader* eye_march_ps(ID3D11PixelShader* ps);
 // The focus views' leaf edges, percent of the eye's coarseness (leaf_twin below), by kind of draw: [0] instanced
-// foliage (ACC's trees: many copies a draw), [1] the rest (fences, grilles: single meshes)
-int leafMipPercent[2] = {110, 0};
+// foliage (ACC's trees: many copies a draw), [1] the rest (fences, grilles: single meshes). Off since 2.0.1 (the
+// setting went: no ini key, no switch); the twin code stays, the position twins are built on it.
+int leafMipPercent[2] = {0, 0};
 inline int leaf_class(UINT instances, UINT count, bool pair) {  // indirect draws (count 0): foliage
     return count == 0 || instances > (pair ? 2u : 1u) ? 0 : 1;
 }
@@ -16700,19 +16701,6 @@ void api_focus_set_cut(double scale) {
 
 int api_focus_multi_view_way() { return multiViewWay.load(std::memory_order_relaxed); }
 
-void api_focus_set_leaf_edges(int trees, int fences) {
-    std::lock_guard guard(mutex);
-    trees = std::clamp(trees, 0, 200);
-    fences = std::clamp(fences, 0, 200);
-    if (trees == leafMipPercent[0] && fences == leafMipPercent[1])
-        return;
-    simqvfr::logf("acc api focus: leaf edges: trees %d%%, fences %d%% of the way to the eyes' cut", trees, fences);
-    leafMipPercent[0] = trees;
-    leafMipPercent[1] = fences;
-    leafCbFrame = ~0ull;
-    mvr_plan_stale();
-}
-
 void api_focus_set_dlss(int focusScalePercent, int preset) {
     std::lock_guard guard(mutex);
     if (focusScalePercent != wantScale || preset != wantPreset)
@@ -18370,10 +18358,6 @@ ApiFocusConfig api_focus_config(const wchar_t* ini) {
     c.maskEyeLayout = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_mask_eye", 1, ini) != 0;
     c.lightEyeLayout = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_light_eye", 1, ini) != 0;
     c.lightEyeMarch = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_light_eye_march", 1, ini) != 0;
-    // The focus views' leaf edges: percent of the eye's coarseness (100: the periphery's, 0: as sharp as before)
-    // ([quad] leaf_edges_trees / leaf_edges_fences: quad/qvfr_settings.h; live through api_focus_set_leaf_edges)
-    leafMipPercent[0] = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"quad", L"leaf_edges_trees", 110, ini)), 0, 200);
-    leafMipPercent[1] = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"quad", L"leaf_edges_fences", 0, ini)), 0, 200);
     c.traceInEye = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_trace_eye", 1, ini) != 0;
     c.traceUpscale = GetPrivateProfileIntW(L"experiment", L"acc_api_focus_trace_upscale", 1, ini) != 0;
     // Off since 2026-11-26: the hybrid's own trace over the eye's image left the focus views' reflections at 40-45% of
@@ -19887,26 +19871,6 @@ void api_focus_frame_end() {
                 std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
             }
             extraDown[k] = held;
-        }
-        // Ctrl+Alt+L (foliage) / Ctrl+Alt+K (the rest: fences, grilles): the focus views' leaf edges,
-        // 0% (sharp) -> 100% (the periphery's coarseness) -> 50% -> 150% -> 0%
-        static bool leafKeyDown[2] = {false, false};
-        for (int k = 0; k < 2; ++k) {
-            // (Ctrl+Alt+K is the settings trace's marker while acc_settings_trace is on)
-            const bool held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
-                              (GetAsyncKeyState(k == 0 ? 'L' : 'K') & 0x8000) && !(k == 1 && (focus_trace::on || rtMarkOn));
-            if (held && !leafKeyDown[k]) {
-                int& v = leafMipPercent[k];
-                v = v >= 150 ? 0 : v >= 100 ? 50 : v >= 50 ? 150 : 100;
-                leafCbFrame = ~0ull;
-                simqvfr::logf("acc api focus: switch %c (frame %llu): the focus views' leaf edges (%s) at %d%% of the eye's "
-                              "coarseness", k == 0 ? 'L' : 'K',
-                              static_cast<unsigned long long>(frame.load(std::memory_order_relaxed)),
-                              k == 0 ? "foliage" : "fences and the rest", v);
-                const int tone = v == 0 ? 440 : v == 50 ? 660 : v == 100 ? 880 : 1320;
-                std::thread([tone] { Beep(static_cast<DWORD>(tone), 150); }).detach();
-            }
-            leafKeyDown[k] = held;
         }
         {  // Ctrl+Alt+G: the focus views' light grid made again at every use (the A/B above gridEveryUse)
             static bool gDown = false;

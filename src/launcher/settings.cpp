@@ -45,8 +45,6 @@ Settings load_settings(const std::wstring& ini) {
     s.objectDetail = ini_int(f, kObjectDetail);
     s.sharpen = ini_int(f, kSharpenPercent);
     s.textureMatch = ini_int(f, kPeripheryTextureMatch);
-    s.leafTrees = ini_int(f, kLeafEdgesTrees);
-    s.leafFences = ini_int(f, kLeafEdgesFences);
     s.grade = read_color_grade(f);
     s.carLight = read_car_lighting(f);
     s.developer = GetPrivateProfileIntW(L"launcher", L"developer", 0, f) != 0;
@@ -224,8 +222,6 @@ bool save_live_settings(const std::wstring& ini, const Settings& in) {
     ok &= write(ini, kObjectDetail, n(clamp_to(s.objectDetail, kObjectDetailRange)));  // X-Plane's
     ok &= write(ini, kSharpenPercent, n(clamp_to(s.sharpen, kSharpenRange)));
     ok &= write(ini, kPeripheryTextureMatch, n(clamp_to(s.textureMatch, kTextureMatchRange)));
-    ok &= write(ini, kLeafEdgesTrees, n(clamp_to(s.leafTrees, kLeafEdgesRange)));
-    ok &= write(ini, kLeafEdgesFences, n(clamp_to(s.leafFences, kLeafEdgesRange)));
     ok &= write_color_grade(ini.c_str(), s.grade);
     ok &= write_car_lighting(ini.c_str(), s.carLight);
     ok &= write(ini, kFocusCorridor, s.corridor ? L"1" : L"0");  // road focus (a game without it ignores them)

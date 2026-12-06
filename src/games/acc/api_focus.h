@@ -288,8 +288,6 @@ void api_focus_set_layout(int width, int height, double boxX, double boxY);
 // their size each way and upscaled to it by our DLSS (100: DLAA), with NGX preset `preset` (0: its default). Drawn at
 // the size shown while ACC's own DLSS is off or ours can't run. Taken at a frame's start (a new mode: every twin again).
 void api_focus_set_dlss(int focusScalePercent, int preset);
-// The focus views' leaf edges, percent of the way to the eyes' coarser cut: trees (instanced foliage), fences (the rest).
-void api_focus_set_leaf_edges(int trees, int fences);
 // How the last frame drew the focus views: 0 multi-view off, 1 NVIDIA's multi-view rendering, 2 Sim-QVFR's own
 // (instancing), 3 on but in passes of their own (the overlay's Fallback).
 int api_focus_multi_view_way();

@@ -298,12 +298,6 @@ public:
     // QVFR: object and tree detail, percent (GameFeatures::objectDetail; [experiment] object_detail), at launch and
     // live. 100: the LOD the focus views' pixel density needs, 0: the game's own for its render size.
     virtual void qvfr_set_object_detail(int percent) { (void)percent; }
-    // QVFR: leaf edges, percent of the way to the periphery's coarser cut (GameFeatures::leafEdges; [quad]
-    // leaf_edges_trees, leaf_edges_fences), at launch and live.
-    virtual void qvfr_set_leaf_edges(int trees, int fences) {
-        (void)trees;
-        (void)fences;
-    }
     // QVFR: Sim-QVFR's own DLSS ([dlss], GameFeatures::sideLoadedDlss; engine/dlss_settings.h), live: called with the
     // ini's at every reload; the adapter applies what changed (the DLL's folder at the next launch).
     virtual void qvfr_set_dlss(const DlssSettings& settings) { (void)settings; }

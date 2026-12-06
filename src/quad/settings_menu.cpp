@@ -44,8 +44,6 @@ constexpr Spec kSpecs[] = {
     spec_of(MenuItem::ObjectDetail, I18N(L"Object detail"), kObjectDetail),
     spec_of(MenuItem::Sharpening, I18N(L"Sharpening"), kSharpenPercent),
     spec_of(MenuItem::TextureMatch, I18N(L"Periphery texture match"), kPeripheryTextureMatch),
-    spec_of(MenuItem::LeafEdgesTrees, I18N(L"Leaf edges: trees"), kLeafEdgesTrees),
-    spec_of(MenuItem::LeafEdgesFences, I18N(L"Leaf edges: fences"), kLeafEdgesFences),
     // The Colour page (color_grade.h): the switch, exposure in tenths of a stop, the rest in percent.
     spec_of(MenuItem::ColorOn, I18N(L"Color correction"), kColorCorrection),
     spec_of(MenuItem::ColorExposure, I18N(L"Exposure"), kColorExposure),
@@ -246,8 +244,6 @@ int* value_of(MenuValues& v, MenuItem item) {
     case MenuItem::ObjectDetail: return &v.objectDetail;
     case MenuItem::Sharpening: return &v.sharpen;
     case MenuItem::TextureMatch: return &v.textureMatch;
-    case MenuItem::LeafEdgesTrees: return &v.leafTrees;
-    case MenuItem::LeafEdgesFences: return &v.leafFences;
     case MenuItem::ColorExposure: return &v.color.exposure;
     case MenuItem::ColorBrightness: return &v.color.brightness;
     case MenuItem::ColorContrast: return &v.color.contrast;
@@ -555,8 +551,6 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
             items.push_back(MenuItem::Sharpening);
         if (l.textureMatch)
             items.push_back(MenuItem::TextureMatch);
-        if (l.leafEdges)
-            add({MenuItem::LeafEdgesTrees, MenuItem::LeafEdgesFences});
         if (l.optimize)
             items.push_back(MenuItem::Optimize);
         if (l.apiDlss)  // ACC's DLSS (four views; its API route): the focus views' mode and the two presets, live
@@ -981,8 +975,6 @@ MenuValues read_menu_values(const wchar_t* ini) {
     v.objectDetail = ini_int(ini, kObjectDetail);
     v.sharpen = ini_int(ini, kSharpenPercent);
     v.textureMatch = ini_int(ini, kPeripheryTextureMatch);
-    v.leafTrees = ini_int(ini, kLeafEdgesTrees);
-    v.leafFences = ini_int(ini, kLeafEdgesFences);
     v.color = read_color_grade(ini);
     v.carLight = read_car_lighting(ini);
     v.eyeOff = ini_int(ini, kEyeOff);
@@ -994,15 +986,10 @@ MenuValues read_menu_values(const wchar_t* ini) {
 }
 
 bool write_menu_values(const wchar_t* ini, const MenuValues& v, bool objectDetail, bool focusQuads,
-                       bool sharpening, bool eyeOff, bool carLighting, bool focusCorridor, bool textureMatch, bool showcase,
-                       bool leafEdges) {
+                       bool sharpening, bool eyeOff, bool carLighting, bool focusCorridor, bool textureMatch, bool showcase) {
     bool ok = true;
     if (showcase)
         ok &= write(ini, kStock, v.stock ? 1 : 0);
-    if (leafEdges) {
-        ok &= write(ini, kLeafEdgesTrees, kLeafEdgesTrees.clamp(v.leafTrees));
-        ok &= write(ini, kLeafEdgesFences, kLeafEdgesFences.clamp(v.leafFences));
-    }
     if (textureMatch)
         ok &= write(ini, kPeripheryTextureMatch, kPeripheryTextureMatch.clamp(v.textureMatch));
     if (focusCorridor) {
@@ -1678,9 +1665,7 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
         else if (items[i] == MenuItem::FocusQuadDistance)
             line.value = std::to_wstring(focus_quad_metres(v.focusQuadStep)) + L" m";
         else if ((items[i] == MenuItem::Sharpening && v.sharpen == 0) ||
-                 (items[i] == MenuItem::TextureMatch && v.textureMatch == 0) ||
-                 (items[i] == MenuItem::LeafEdgesTrees && v.leafTrees == 0) ||
-                 (items[i] == MenuItem::LeafEdgesFences && v.leafFences == 0))
+                 (items[i] == MenuItem::TextureMatch && v.textureMatch == 0))
             line.value = w.t(I18N(L"Off"));
         else if (items[i] == MenuItem::EyeOff)
             line.value = w.t(v.eyeOff == 1   ? I18N(L"Left (right eye only)")

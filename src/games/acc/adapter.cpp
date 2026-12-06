@@ -310,10 +310,6 @@ public:
             default: return QvfrMultiView::none;
         }
     }
-    void qvfr_set_leaf_edges(int trees, int fences) override {
-        if (apiPath_)
-            api_focus_set_leaf_edges(trees, fences);
-    }
     bool qvfr_separate_views() const override { return apiPath_; }
     bool qvfr_focus_own_targets() const override { return apiPath_; }
     double qvfr_offer_scale(const Views4Layout& l) const override {
@@ -503,8 +499,6 @@ public:
             if ((livePending_ || boxPending_) && GetTickCount64() - liveChangedAt_ >= kLiveSettleMs)
                 apply_live_layout();
             api_focus_frame_end();
-            if (++settingsFrames_ % 45 == 1)
-                read_mod_settings();  // leaf edges: ACC's own settings (settings.json)
             if (peripheryDlaaTry_ && ++peripheryDlaaFrames_ % 90 == 0 && periphery_dlaa_install(peripheryDlaa_))
                 peripheryDlaaTry_ = false;  // _nvngx.dll loaded later than the session (ACC's DLSS switched on)
         }
@@ -648,7 +642,6 @@ private:
     ULONGLONG dlssChangedAt_ = 0;
     bool peripheryDlaa_ = true, peripheryDlaaTry_ = false;  // [experiment] acc_periphery_dlaa (periphery_dlaa.h)
     uint64_t peripheryDlaaFrames_ = 0;
-    uint64_t settingsFrames_ = 0;  // (ACC's own settings read every 45 frames)
     // The API path's focus views: each the box's share of the native eye at the focus density (layout.focus x the
     // native width; the native size from what ACC was offered, outer x native).
     void send_focus_size() {
