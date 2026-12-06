@@ -416,6 +416,7 @@ void focus_copy_sample() {
         return out;
     };
     inReplay = true;
+    replayStep = "sample-frame copies";
     // Depth twins first (the colour comparison skips sky edges by the depth).
     std::vector<const Twin*> order;
     for (const auto& [game, t] : focus.twins)

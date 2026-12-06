@@ -349,6 +349,7 @@ void focus_prev_copy(ID3D12CommandQueue* queue) {
         v.Texture2D.MipLevels = 1;
         srvViewOriginal(device.Get(), focus.prevColour.Get(), &v, game_cpu(focus.slotFirst + 13));
         inReplay = true;
+        replayStep = "previous-frame colour copy";
         List* l = focus.prevList.Get();
         barrier(l, colour->focus.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
         barrier(l, focus.prevColour.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
