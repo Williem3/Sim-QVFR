@@ -540,13 +540,13 @@ void focus_copy_sample() {
     if (focus.atmoMade) {  // the sky maps of eye 0 (ours resampled, the game's): pictures for the sky investigation
         const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
                                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        for (int m : {2, 3}) {
+        for (int m : {2, 3, 6, 7}) {  // eye 0's and eye 1's (names "1")
             for (int which = 0; which < 2; ++which) {
                 ID3D12Resource* res = which ? focus.atmoGame[m] : focus.atmo[m].Get();
                 if (!res)
                     continue;
                 SampleJob::Extra x;
-                x.name = std::string(m == 2 ? "skyIn" : "skyOut") + (which ? "-game" : "-ours");
+                x.name = std::string(m % 4 == 2 ? "skyIn" : "skyOut") + (which ? "-game" : "-ours") + (m >= 4 ? "1" : "");
                 const D3D12_RESOURCE_DESC d = res->GetDesc();
                 x.format = d.Format;
                 UINT64 bytes = 0;

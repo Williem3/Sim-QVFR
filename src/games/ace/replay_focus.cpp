@@ -1489,7 +1489,8 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
         params[44] = params[45] = params[46] = params[47] = 0;
         if (ownOn)
             copies(lefts);
-        if (ownOn && eyeLive.skyNow.load(std::memory_order_relaxed)) {
+        const int pick = focusRightSky.load(std::memory_order_relaxed);
+        if (pick == 2 || (pick == 0 && ownOn && eyeLive.skyNow.load(std::memory_order_relaxed))) {
             // fix C: ACE's right eye draws its sky from its own (eye 1's) maps: ours, the right box's eye-1 sky maps
             params[26] = focus.slotFirst + 40 + 6 - focus.baseIndex;
             params[27] = focus.slotFirst + 40 + 7 - focus.baseIndex;

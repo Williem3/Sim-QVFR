@@ -220,6 +220,8 @@ std::atomic<unsigned> liveDiag{0};
 std::atomic<unsigned> brightTest{0};
 std::atomic<bool> rightAtmo{true};
 std::atomic<bool> rightOwn{true};
+std::atomic<bool> rightSky{true};
+std::atomic<int> focusRightSky{0};
 }  // namespace replay_detail
 namespace {
 uint64_t windowFrames = 0, window = 0;
@@ -247,12 +249,67 @@ constexpr int kBrightStepCount = static_cast<int>(sizeof(kBrightSteps) / sizeof(
 int brightStep = -1;
 bool brightKeyDown = false;
 
+// The bright5 sweep (ace_brightness_steps=4): Ctrl+Alt+B runs these one after another, kSweepFrames each, with a
+// sample (ACE's eyes left / right, ours / the eye's per eye, the sky map pictures of both eyes) kSweepSample frames
+// into each. Fix A's match (replay_right_atmo) stays on throughout.
+struct SweepStep {
+    bool own, sky;  // fix B (rightOwn), fix C (rightSky)
+    int focusSky;   // focusRightSky
+    const char* name;
+};
+constexpr SweepStep kSweep[] = {
+    {true, false, 1, "fix B; ACE's right sky as ACE draws it (eye 0's maps); focus right: eye 0's maps for the right box"},
+    {true, false, 2, "fix B; ACE's right sky as ACE draws it (eye 0's maps); focus right: eye 1's maps"},
+    {true, true, 2, "fix B + C; ACE's right sky from eye 1's maps; focus right: eye 1's maps"},
+    {true, true, 1, "fix B + C; ACE's right sky from eye 1's maps; focus right: eye 0's maps for the right box"},
+    {false, false, 0, "fix A only (both eyes' haze and sky from eye 0's, as ACE draws them)"},
+};
+constexpr int kSweepCount = static_cast<int>(sizeof(kSweep) / sizeof(kSweep[0]));
+constexpr uint64_t kSweepFrames = 360, kSweepSample = 240;
+int sweepStep = -1;
+uint64_t sweepStart = 0;
+
+void sweep_apply(int k, uint64_t ended) {
+    using namespace replay_detail;
+    const SweepStep& st = kSweep[k];
+    rightOwn.store(st.own, std::memory_order_relaxed);
+    rightSky.store(st.sky, std::memory_order_relaxed);
+    focusRightSky.store(st.focusSky, std::memory_order_relaxed);
+    sweepStart = ended;
+    focus.sampleFrame = ended + kSweepSample;
+    logf("brightness sweep step %d/%d from frame %llu: %s; sample at frame %llu", k + 1, kSweepCount,
+         static_cast<unsigned long long>(ended), st.name, static_cast<unsigned long long>(ended + kSweepSample));
+    char title[64];
+    std::snprintf(title, sizeof(title), "Brightness sweep %d of %d", k + 1, kSweepCount);
+    simqvfr::games::game_notice(title, "Hold still, look at the sky", 3000);
+}
+
 void bright_step(uint64_t ended) {
     using namespace replay_detail;
     const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
                       (GetAsyncKeyState('B') & 0x8000);
     const bool pressed = down && !brightKeyDown;
     brightKeyDown = down;
+    if (focus.settings.brightSteps == 4) {  // the bright5 sweep
+        if (sweepStep >= 0 && ended >= sweepStart + kSweepFrames) {
+            if (++sweepStep < kSweepCount) {
+                sweep_apply(sweepStep, ended);
+            } else {
+                sweepStep = -1;
+                rightOwn.store(focus.settings.rightOwn, std::memory_order_relaxed);
+                rightSky.store(true, std::memory_order_relaxed);
+                focusRightSky.store(0, std::memory_order_relaxed);
+                logf("brightness sweep done at frame %llu: back to the settings (fix B %s, fix C on)",
+                     static_cast<unsigned long long>(ended), focus.settings.rightOwn ? "on" : "off");
+                simqvfr::games::game_notice("Brightness sweep done", "You can move again", 4000);
+            }
+        }
+        if (pressed && sweepStep < 0) {
+            sweepStep = 0;
+            sweep_apply(0, ended);
+        }
+        return;
+    }
     if (!pressed)
         return;
     if (focus.settings.brightSteps == 3) {  // fix B's A/B: the right eye's own haze off (fix A's match), then on again
@@ -3276,7 +3333,7 @@ void replay_probe_frame_end() {
                 static int whyOwnSaid = -1;
                 eyeLive.ownNow.store(ownNext, std::memory_order_relaxed);
                 // Fix C, the right eye's own sky: with the own haze, ACE's eye-1 sky maps' views in its heap still ours.
-                const bool skyNext = ownNext && focus.ownSkyMade && !(watched & 3);
+                const bool skyNext = ownNext && focus.ownSkyMade && !(watched & 3) && rightSky.load(std::memory_order_relaxed);
                 if (skyNext != eyeLive.skyNow.exchange(skyNext, std::memory_order_relaxed))
                     logf("replay eye: right eye's own sky %s (frame %llu)",
                          skyNext ? "ON: ACE's stereo sky draw drawn per half, the right half from eye 1's sky maps"

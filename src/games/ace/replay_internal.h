@@ -755,6 +755,11 @@ inline bool focus_right_atmo_on() { return rightAtmo.load(std::memory_order_rela
 // turns it off/on). Asked: rightOwn; in effect this frame (asked, made, ACE's slots still ours): eyeLive.ownNow.
 extern std::atomic<bool> rightOwn;
 inline bool focus_right_own_on() { return rightOwn.load(std::memory_order_relaxed); }
+// The bright5 sweep (ace_brightness_steps=4): fix C (ACE's right sky from eye 1's maps) on/off apart from fix B, and
+// which sky maps the focus right box reads: 0 as the fixes pick, 1 eye 0's made for the right box (fix A's set),
+// 2 ours from eye 1's (the right box's own).
+extern std::atomic<bool> rightSky;
+extern std::atomic<int> focusRightSky;
 extern RecordTiming recordTiming;
 extern thread_local uint64_t skyCheckTicks, emitOps;
 extern std::atomic<int> cullProbePhase;
