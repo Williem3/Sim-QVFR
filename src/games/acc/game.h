@@ -22,9 +22,8 @@ inline constexpr simqvfr::games::GameInfo kGame = {
     // never paced to the generated rate (docs/recon-acc.md). Sharpening (the D3D11 compositor's CAS).
     // The four views (views.cpp, ACC's only method since 2026-12-04): UE's instanced stereo pairs, so no multi-view
     // rendering switch (multiViewSwitch false: the API route's MVR/SMVR, [experiment] acc_rendering_method=api only).
-    // Leaf edges (ACC's settings.json) hidden with it: the API route's alone, its defaults kept (mod_entry.cpp).
     // No showcase, no GPU regulator.
-    {true, true, true, true, false, false, false, false, true, false, false, false, false, false, false, false, false, false, false, false},
+    {true, true, true, true, false, false, false, false, true, false, false, false, false, false, false, false, false, false, false},
     kBuilds, std::size(kBuilds),
     false,
     L"AC2\\Saved\\Crashes",  // UE4CC-Windows-<id>_0000\: UE4Minidump.dmp, CrashContext.runtime-xml, AC2.log

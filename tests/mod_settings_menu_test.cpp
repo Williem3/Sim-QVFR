@@ -330,13 +330,13 @@ void long_choice_and_many_entries() {
     check(image.size() == static_cast<size_t>(kPanelWidth) * kPanelHeight, "the panel draws the long page");
 }
 
-// ACC's own settings.json (the first mod with settings): its leaf-edge sliders on its page.
+// ACC's own settings.json (the first mod with settings): empty, so no page of its own.
 void acc_settings() {
 #ifdef SIM_QVFR_ACC_SETTINGS
     const fs::path folder = fs::path(SIM_QVFR_ACC_SETTINGS).parent_path();
     const mod_api::LoadedModSettings acc = mod_api::read_loaded_mod_settings(L"acc", folder.wstring());
-    // (no settings since 2026-12-04: the rendering method went, the four views being ACC's only one, and the leaf-edge
-    // sliders were hidden with the API route they act on; so no page of its own in the headset menu)
+    // (no settings since 2026-12-04: the rendering method went, the four views being ACC's only one; the leaf-edge
+    // sliders were removed in 2.0.1; so no page of its own in the headset menu)
     check(acc.error.empty() && acc.name == L"Assetto Corsa Competizione" && acc.settings.empty(),
           "ACC's settings.json and mod.json read: no settings");
     SettingsMenu m;

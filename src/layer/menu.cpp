@@ -81,7 +81,6 @@ MenuLaunch menu_launch_sizes() {
     m.objectDetail = features.objectDetail;  // X-Plane only
     m.sharpening = features.sharpening;
     m.textureMatch = features.peripheryTextureMatch && experiment.replayCompose;  // ACE's API path
-    m.leafEdges = features.leafEdges && experiment.views4;  // ACC's focus views
     m.eyeOff = features.eyeOff;
     m.showcase = features.showcase;
     if (const char* why = m.showcase ? stock_refusal() : nullptr)
@@ -431,9 +430,9 @@ void menu_press(MenuKey key, int64_t now) {
                      quads = menu.model.launch.focusQuads, sharpening = menu.model.launch.sharpening,
                      eyeOff = menu.model.launch.eyeOff, carLighting = menu.model.launch.carLighting,
                      corridor = menu.model.launch.focusCorridor, match = menu.model.launch.textureMatch,
-                     showcase = menu.model.launch.showcase, leaf = menu.model.launch.leafEdges,
+                     showcase = menu.model.launch.showcase,
                      ownDlss = menu.model.launch.ownDlss || menu.model.launch.apiDlss, ownNr = menu.model.launch.ownNr] {
-        write_menu_values(ini.c_str(), values, detail, quads, sharpening, eyeOff, carLighting, corridor, match, showcase, leaf);
+        write_menu_values(ini.c_str(), values, detail, quads, sharpening, eyeOff, carLighting, corridor, match, showcase);
         if (cheeky.available)
             write_cheeky_settings(ini.c_str(), cheeky.values, false);
         if (ownDlss)
@@ -442,8 +441,7 @@ void menu_press(MenuKey key, int64_t now) {
             write_nr_settings(ini.c_str(), values.nr);
         if (!settings.empty()) {
             const std::wstring target = game_settings_ini(settings);
-            write_menu_values(target.c_str(), values, detail, quads, sharpening, eyeOff, carLighting, corridor, match, false,
-                              leaf);
+            write_menu_values(target.c_str(), values, detail, quads, sharpening, eyeOff, carLighting, corridor, match, false);
             if (cheeky.available)
                 write_cheeky_settings(target.c_str(), cheeky.values, false);
             if (ownDlss)
