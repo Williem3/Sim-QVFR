@@ -84,6 +84,7 @@ struct ReplayFocusSettings {
     bool tyres = false;           // ACE's tyre pipeline has no single-pass-stereo variant (one instance, viewport 0: the left
                                   // eye only): each tyre draw in a stereo list drawn again for the right eye, in ACE's own
                                   // lists and in the focus replays
+    int brightSteps = 0;          // [experiment] ace_brightness_steps=1: the right-eye brightness steps (Ctrl+Alt+B)
     bool fixation = true;         // replay_fixation: the left focus view's depth at its centre read (replay_fixation.cpp),
                                   // the layer converging both eyes' boxes at that distance (qvfr_fixation_m)
     int cull = 0;                 // replay_cull: ACE's instance visibility pass replayed with the focus frustums, the focus

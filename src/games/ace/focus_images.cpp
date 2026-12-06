@@ -55,6 +55,7 @@ simqvfr::ReplayFocusSettings read_switches(const FocusImagesStart& s) {
     f.flagsWidth = read_uint(ini, L"replay_flags_width", 1) != 0;
     f.depthFade = read_uint(ini, L"replay_depth_fade", 1) != 0;
     f.fixation = read_uint(ini, L"replay_fixation", 1) != 0;
+    f.brightSteps = static_cast<int>(read_uint(ini, L"ace_brightness_steps", 0));
     f.diagMode = static_cast<int>(read_uint(ini, L"replay_diag", 0));
     f.diag = f.diagMode == 1;
     f.gpuSteps = read_uint(ini, L"replay_gpu_steps", 0) != 0;

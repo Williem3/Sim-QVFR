@@ -641,11 +641,15 @@ void focus_fog_record(List* gameList, const Stream& s) {
         const float box = static_cast<float>(focus.settings.boxFraction), boxY = focus_box_y();
     const uint32_t boxYBits = float_bits(boxY);
     (void)boxYBits;
+        // Brightness step (brightTest bit 1): eye 0's grid, which ACE's stereo lists read for both focus eyes, through
+        // the RIGHT eye's box: the right focus eye then reads it where ACE's right eye does (its own screen position).
+        const bool fogRightBox = (brightTest.load(std::memory_order_relaxed) & 1) != 0;
         for (int e = 0; e < 2; ++e) {
             ID3D12Resource* grid = focus.fogGrid[e].Get();
             const D3D12_RESOURCE_DESC d = grid->GetDesc();
             uint32_t p[10] = {};
-            const float f0[3] = {box, centre[e][0], centre[e][1]};
+            const int c = e == 0 && fogRightBox ? 1 : e;
+            const float f0[3] = {box, centre[c][0], centre[c][1]};
             std::memcpy(p, f0, sizeof(f0));
             p[3] = static_cast<uint32_t>(d.Width);
             p[4] = d.Height;
@@ -1158,6 +1162,12 @@ void focus_atmo_record(List* gameList, const Stream& s) {
     ReleaseSRWLockExclusive(&focus.lock);
     if (!r)
         return;
+    // Brightness step (brightTest bit 2): eye 0's maps, which ACE's stereo lists read for both focus eyes, made for
+    // the RIGHT eye's box (eye 0's camera, the right eye's screen position: as ACE's right eye reads ACE's eye 0 maps).
+    if (brightTest.load(std::memory_order_relaxed) & 2) {
+        centre[0][0] = centre[1][0];
+        centre[0][1] = centre[1][1];
+    }
     inReplay = true;
     r->allocator->Reset();
     List* l = r->list.Get();

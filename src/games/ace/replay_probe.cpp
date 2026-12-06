@@ -28,6 +28,7 @@
 #include "../../probe/d3d11_capture.h"  // write_png_bgra
 #include "../../probe/focus_ngx.h"
 #include "../../quad/showcase.h"
+#include "../game_notice.h"
 #include "replay_internal.h"
 #include "replay_shaders.h"
 #include "fingerprint_gate.h"
@@ -216,9 +217,61 @@ thread_local uint64_t skyCheckTicks = 0;  // emit's sky checks on this thread (r
 thread_local uint64_t emitOps = 0;
 std::atomic<uint64_t> twinsMade{0}, twinsRemade{0};
 std::atomic<unsigned> liveDiag{0};
+std::atomic<unsigned> brightTest{0};
 }  // namespace replay_detail
 namespace {
 uint64_t windowFrames = 0, window = 0;
+
+// The right-eye brightness diagnostic ([experiment] ace_brightness_steps=1): Ctrl+Alt+B goes to the next step, each
+// shown in the headset, logged, and measured by a sample 180 frames later ("brightness <target> (ours / the eye's)":
+// per eye, our focus image's luminance over ACE's at the same places). The first press is step 1 (as shipped).
+struct BrightStep {
+    unsigned bits;    // replay_detail::brightTest
+    bool ownInputs;   // focus_ngx right_own_inputs (replay_dlss_right_own_inputs)
+    bool flipY;       // the right eye's vertical jitter drawn with the left's sign (replay_dlss_right_jitter_y_flip)
+    const char* name;
+};
+constexpr BrightStep kBrightSteps[] = {
+    {0, true, true, "as shipped"},
+    {1, true, true, "fog: eye 0's grid through the right box"},
+    {2, true, true, "sky + haze: eye 0's maps for the right box"},
+    {3, true, true, "fog + sky + haze for the right box"},
+    {4, true, true, "our fog grid off (ACE's own)"},
+    {8, true, true, "our sky + haze maps off (ACE's own)"},
+    {0, false, true, "right DLSS from ACE's wide inputs"},
+    {0, true, false, "right jitter as ACE draws it"},
+};
+constexpr int kBrightStepCount = static_cast<int>(sizeof(kBrightSteps) / sizeof(kBrightSteps[0]));
+int brightStep = -1;
+bool brightKeyDown = false;
+
+void bright_step(uint64_t ended) {
+    using namespace replay_detail;
+    const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
+                      (GetAsyncKeyState('B') & 0x8000);
+    const bool pressed = down && !brightKeyDown;
+    brightKeyDown = down;
+    if (!pressed)
+        return;
+    brightStep = (brightStep + 1) % kBrightStepCount;
+    const BrightStep& st = kBrightSteps[brightStep];
+    brightTest.store(st.bits, std::memory_order_relaxed);
+    focus_ngx::set_right_own_inputs(st.ownInputs);
+    eyeLive.rightFlipY.store(st.flipY, std::memory_order_relaxed);
+    float centre[2][2] = {};
+    AcquireSRWLockExclusive(&focus.lock);
+    focus_centres(centre);
+    ReleaseSRWLockExclusive(&focus.lock);
+    focus.sampleFrame = ended + 180;  // the fog, sky and DLSS histories settled first
+    logf("brightness step %d/%d: %s (bits %u, right DLSS own inputs %d, right jitter flip %d); box centres (NDC) left "
+         "%.4f,%.4f right %.4f,%.4f; sample at frame %llu",
+         brightStep + 1, kBrightStepCount, st.name, st.bits, st.ownInputs ? 1 : 0, st.flipY ? 1 : 0, centre[0][0],
+         centre[0][1], centre[1][0], centre[1][1], static_cast<unsigned long long>(ended + 180));
+    char title[64];
+    std::snprintf(title, sizeof(title), "Brightness step %d of %d", brightStep + 1, kBrightStepCount);
+    simqvfr::games::game_notice(title, (std::string(st.name) + "\nClose each eye: which eye shows the edge?").c_str(),
+                                6000);
+}
 }  // namespace
 namespace replay_detail {  // declared in replay_internal.h
 int64_t now_ticks() {
@@ -2874,6 +2927,8 @@ void replay_probe_frame_end() {
             simqvfr::note_scene_frame();
         const uint64_t ended = focus.frame.fetch_add(1);  // the frame that just ended
         focus_fixation_frame_end(ended);
+        if (focus.settings.brightSteps)
+            bright_step(ended);
         if (focus.settings.cullProbe && ended % 900 == 0) {  // the window that just ended, then the next one's phase
             static const char* const kPhase[] = {"everything drawn", "the indirect draws left out", "the direct draws left out"};
             const int was = cullProbePhase.load();

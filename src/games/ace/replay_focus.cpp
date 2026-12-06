@@ -1296,7 +1296,8 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     int pairs = 4;
     // replay_diag: sample 1 as set, 2 our fog off, 3 our 3D atmosphere maps on, 4 the sky maps too
     const uint32_t diagPhase = focus.settings.diag ? focus.samplesTaken.load() : UINT32_MAX;
-    const bool atmoOn = focus.atmoReady && !focus.atmoBroken && !focus.tilesBroken &&
+    const unsigned bright = brightTest.load(std::memory_order_relaxed);  // the brightness steps (bits 4, 8: ours off)
+    const bool atmoOn = !(bright & 8) && focus.atmoReady && !focus.atmoBroken && !focus.tilesBroken &&
                         (focus.settings.diag ? diagPhase >= 2
                                              : focus.settings.atmosphere != 2 || focus.samplesTaken.load() % 2 == 0);
     // replay_diag=3 (the sky): by sample, bit 0 our sky maps, bit 1 our cbSky copy: 0 ACE's both, 1 our maps, 2 our
@@ -1334,7 +1335,7 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     float gazeNow[4], gazeBefore[4];  // this frame's box centres off the eyes' axes, and last frame's
     std::memcpy(gazeNow, focus.gazeOffset, sizeof(gazeNow));
     std::memcpy(gazeBefore, focus.gazePrev, sizeof(gazeBefore));
-    const uint32_t fogSrv = focus.fogMade && focus.fogReady && !focus.fogBroken && !focus.tilesBroken && diagPhase != 1
+    const uint32_t fogSrv = !(bright & 4) && focus.fogMade && focus.fogReady && !focus.fogBroken && !focus.tilesBroken && diagPhase != 1
                                 ? focus.slotFirst + kFogFirst + 1 - focus.baseIndex
                                 : 0;
     if (focus.prevReady && !focus.tilesBroken)

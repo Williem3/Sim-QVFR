@@ -703,6 +703,11 @@ extern std::atomic<uint64_t> listsReplayed, callsReplayed, drawsReplayed, replay
 // 1 the depth-fade remap off, 2 the OIT composite not replayed, 4 per-eye lists not replayed, 8 per-eye lists of at
 // most 4 draws (the particles' OIT lists) not replayed, 16 the flags pass's viewports not widened.
 extern std::atomic<unsigned> liveDiag;
+// The right-eye brightness diagnostic ([experiment] ace_brightness_steps=1, Ctrl+Alt+B steps; replay_probe.cpp
+// bright_step). Bits: 1 eye 0's focus fog grid resampled through the RIGHT eye's box, 2 eye 0's focus scattering and
+// sky maps made for the RIGHT eye's box (ACE's stereo lists read eye 0's for both eyes), 4 our fog grid not used
+// (ACE's own index), 8 our scattering and sky maps not used (ACE's own).
+extern std::atomic<unsigned> brightTest;
 extern RecordTiming recordTiming;
 extern thread_local uint64_t skyCheckTicks, emitOps;
 extern std::atomic<int> cullProbePhase;

@@ -267,6 +267,19 @@ void focus_save(std::shared_ptr<SampleJob> job) {
             // at the block's centre.
             const UINT k = std::max(1u, static_cast<UINT>(std::lround(t.fw / std::max(1.0, t.ew * job->box))));
             uint64_t eyeCompared = 0, eyeAgree = 0, hoodAgree = 0;
+            // Brightness by eye (the right-eye brightness diagnostic): luminance sums of ours and the eye's over the
+            // compared blocks, all of them, the sky's (the eye's depth 0) and the outer ring (the box's outer 15%).
+            struct Lum {
+                double ours = 0, eye = 0;
+                uint64_t n = 0;
+                void add(const float* a, const float* b) {
+                    ours += 0.2126 * a[0] + 0.7152 * a[1] + 0.0722 * a[2];
+                    eye += 0.2126 * b[0] + 0.7152 * b[1] + 0.0722 * b[2];
+                    ++n;
+                }
+                double ratio() const { return eye > 0 ? ours / eye : 0; }
+            };
+            Lum lumAll[2], lumSky[2], lumRing[2];
             for (int eye = 0; eye < 2; ++eye)
                 for (UINT v0 = k; v0 + 2 * k <= t.fh; v0 += k)
                     for (UINT u0 = k; u0 + 2 * k <= t.fw; u0 += k) {
@@ -286,6 +299,16 @@ void focus_save(std::shared_ptr<SampleJob> job) {
                         for (int c = 0; c < 3; ++c) {
                             a[c] /= static_cast<float>(k * k);
                             same = same && std::fabs(a[c] - b[c]) <= 0.03f * std::max(std::fabs(a[c]), std::fabs(b[c])) + 0.003f;
+                        }
+                        lumAll[eye].add(a, b);
+                        if (u0 < t.fw * 0.15 || u0 + k > t.fw * 0.85 || v0 < t.fh * 0.15 || v0 + k > t.fh * 0.85)
+                            lumRing[eye].add(a, b);
+                        if (skyMask) {
+                            const long sx = std::clamp(std::lround(x + result.shiftX), 0L, static_cast<long>(t.ew) - 1);
+                            const long sy = std::clamp(std::lround(y + result.shiftY), 0L, static_cast<long>(t.eh) - 1);
+                            if (eyeDepth[static_cast<size_t>(sy) * eStride + static_cast<size_t>(eye) * t.ew +
+                                         static_cast<size_t>(sx)] <= 0)
+                                lumSky[eye].add(a, b);
                         }
                         if (same)
                             ++eyeAgree;
@@ -332,6 +355,14 @@ void focus_save(std::shared_ptr<SampleJob> job) {
                  "compared, %.1f%% agree; %.1f%% within the eye's 3x3 neighbourhood (edge-tolerant)",
                  static_cast<unsigned long long>(job->frame), t.name.c_str(), k, k,
                  static_cast<unsigned long long>(eyeCompared), result.colourEyeAgree * 100, result.colourHoodAgree * 100);
+            // ours / the eye's luminance: 1.000 = the same brightness; < 1 our focus darker than the periphery there.
+            logf("replay focus: sample frame %llu: brightness %s (ours / the eye's): left eye %.4f (sky %.4f, outer ring "
+                 "%.4f; %llu blocks, %llu sky), right eye %.4f (sky %.4f, outer ring %.4f; %llu blocks, %llu sky)%s",
+                 static_cast<unsigned long long>(job->frame), t.name.c_str(), lumAll[0].ratio(), lumSky[0].ratio(),
+                 lumRing[0].ratio(), static_cast<unsigned long long>(lumAll[0].n),
+                 static_cast<unsigned long long>(lumSky[0].n), lumAll[1].ratio(), lumSky[1].ratio(), lumRing[1].ratio(),
+                 static_cast<unsigned long long>(lumAll[1].n), static_cast<unsigned long long>(lumSky[1].n),
+                 skyMask ? "" : " (no eye depth: no sky split)");
             logd("replay focus: sample frame %llu: colour %s: %llu pixels compared, %.1f%% agree (every channel within 3%%)",
                  static_cast<unsigned long long>(job->frame), t.name.c_str(), static_cast<unsigned long long>(compared),
                  result.colourAgree * 100);
