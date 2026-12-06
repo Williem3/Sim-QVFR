@@ -333,6 +333,28 @@ void focus_save(std::shared_ptr<SampleJob> job) {
                         if (inHood)
                             ++hoodAgree;
                     }
+            // ACE's own eyes against each other (the right eye's own haze, fix B): mean luminance of its whole left eye
+            // over its right, all, sky (its depth 0) and the rest. 1.000 = equally bright.
+            {
+                double sum[2][3] = {};
+                uint64_t cnt[2][3] = {};
+                for (int eye = 0; eye < 2; ++eye)
+                    for (UINT y = 0; y < t.eh; y += 2)
+                        for (UINT x = 0; x < t.ew; x += 2) {
+                            const size_t at = static_cast<size_t>(y) * eStride + static_cast<size_t>(eye) * t.ew + x;
+                            const float* c = &e[at * 3];
+                            const double lum = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+                            const int part = skyMask ? (eyeDepth[at] <= 0 ? 1 : 2) : 2;
+                            sum[eye][0] += lum, ++cnt[eye][0];
+                            sum[eye][part] += lum, ++cnt[eye][part];
+                        }
+                const auto ratio = [&](int part) {
+                    const double l = cnt[0][part] ? sum[0][part] / cnt[0][part] : 0, r = cnt[1][part] ? sum[1][part] / cnt[1][part] : 0;
+                    return r > 0 ? l / r : 0.0;
+                };
+                logf("replay focus: sample frame %llu: ACE's eyes %s, left / right: %.4f (sky %.4f, the rest %.4f)",
+                     static_cast<unsigned long long>(job->frame), t.name.c_str(), ratio(0), ratio(1), ratio(2));
+            }
             if (focus.settings.diag) {
                 static const char* const kPhase[4] = {"as set", "our fog OFF", "our 3D atmosphere ON",
                                                       "our 3D atmosphere + sky maps ON"};

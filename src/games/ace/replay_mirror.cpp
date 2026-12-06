@@ -60,6 +60,10 @@ SRWLOCK lock = SRWLOCK_INIT;
 std::vector<Mirrored> heaps;
 std::atomic<bool> any{false};
 std::atomic<uint64_t> mirrored{0}, reservedHits{0}, ticks{0};
+// The watch (replay_mirror_watch): our descriptors written into ACE's OWN heap there; a bit set once ACE writes over one.
+std::atomic<uint32_t> watchFirst{0}, watchCount{0};
+std::atomic<uint64_t> watchHits{0};
+thread_local bool ourWrite = false;  // (our own writes into ACE's heap pass through these hooks too)
 
 // Under the lock (shared): the mirrored heap whose ACE CPU range holds `ptr`, and its index there.
 Mirrored* find(SIZE_T ptr, UINT* index) {
@@ -81,6 +85,13 @@ int64_t now() {
 
 // Under the lock: staging [first, first + n) copied into the mirror, our reserved blocks left out.
 void to_mirror(const Mirrored& m, UINT first, UINT n) {
+    if (const uint32_t wf = watchFirst.load(std::memory_order_relaxed), wc = watchCount.load(std::memory_order_relaxed);
+        wc && !ourWrite && first < wf + wc && first + n > wf) {
+        uint64_t bits = 0;
+        for (uint32_t i = std::max<uint32_t>(first, wf); i < std::min<uint32_t>(first + n, wf + wc); ++i)
+            bits |= uint64_t{1} << (i - wf);
+        watchHits.fetch_or(bits, std::memory_order_relaxed);
+    }
     const uint32_t inside = mirror_math::outside(first, n, m.reserved, 2, [&](uint32_t from, uint32_t k) {
         copySimpleOriginal(m.device, k, at(m.mirrorCpu, m, from), at(m.stagingCpu, m, from), kType);
     });
@@ -278,6 +289,18 @@ void replay_mirror_reserve(ID3D12DescriptorHeap* ace, int which, uint32_t first,
     }
     ReleaseSRWLockExclusive(&lock);
 }
+
+void replay_mirror_watch(uint32_t first, uint32_t count) {
+    count = std::min<uint32_t>(count, 64);
+    if (watchFirst.load() == first && watchCount.load() == count)
+        return;  // (the same slots again, after a rebuild: what ACE wrote there stays known)
+    watchCount.store(0);
+    watchHits.store(0);
+    watchFirst.store(first);
+    watchCount.store(count);
+}
+uint64_t replay_mirror_watch_hits() { return watchHits.load(std::memory_order_relaxed); }
+void replay_mirror_our_write(bool on) { ourWrite = on; }
 
 MirrorWindow replay_mirror_window() {
     static const double msPerTick = [] {

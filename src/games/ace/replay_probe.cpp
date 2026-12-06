@@ -219,6 +219,7 @@ std::atomic<uint64_t> twinsMade{0}, twinsRemade{0};
 std::atomic<unsigned> liveDiag{0};
 std::atomic<unsigned> brightTest{0};
 std::atomic<bool> rightAtmo{true};
+std::atomic<bool> rightOwn{true};
 }  // namespace replay_detail
 namespace {
 uint64_t windowFrames = 0, window = 0;
@@ -254,6 +255,17 @@ void bright_step(uint64_t ended) {
     brightKeyDown = down;
     if (!pressed)
         return;
+    if (focus.settings.brightSteps == 3) {  // fix B's A/B: the right eye's own haze off (fix A's match), then on again
+        const bool on = !rightOwn.load(std::memory_order_relaxed);
+        rightOwn.store(on, std::memory_order_relaxed);
+        focus.sampleFrame = ended + 180;
+        logf("brightness A/B: the right eye's own haze %s from frame %llu (%s); sample at frame %llu", on ? "ON" : "OFF",
+             static_cast<unsigned long long>(ended), on ? "fix B" : "fix A: both eyes read eye 0's, as ACE draws it",
+             static_cast<unsigned long long>(ended + 180));
+        simqvfr::games::game_notice(on ? "Right eye's own haze ON" : "Right eye's own haze OFF",
+                                    "Close each eye: are both eyes equally bright?", 6000);
+        return;
+    }
     if (focus.settings.brightSteps == 2) {  // the fix's A/B: the right-eye match off, then on again
         const bool on = !rightAtmo.load(std::memory_order_relaxed);
         rightAtmo.store(on, std::memory_order_relaxed);
@@ -368,21 +380,24 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
         return 0;
     };
     // The right-eye match: the pass constants of the right half for a sky draw, or 0 (drawn once, as recorded).
-    const auto skyRightCbv = [&]() -> D3D12_GPU_VIRTUAL_ADDRESS {
+    const auto skyRightCbv = [&]() -> const SkySplit* {
         if (!sub || !sub->skyRight || sub->count != 2 || !sub->scissors || !curCbv1)
-            return 0;
-        for (const auto& [mine, right] : *sub->skyRight)
-            if (mine == curCbv1)
-                return right;
-        return 0;
+            return nullptr;
+        for (const SkySplit& k : *sub->skyRight)
+            if (k.mine == curCbv1)
+                return &k;
+        return nullptr;
     };
-    // A sky draw per half: the left half with the constants bound, the right half with `right`, then both back.
-    const auto skySplit = [&](D3D12_GPU_VIRTUAL_ADDRESS right, const auto& draw) {
+    // A sky draw per half: the left half with its constants (those bound, or `split->left`), the right half with
+    // `split->right`, then both back.
+    const auto skySplit = [&](const SkySplit* split, const auto& draw) {
         const D3D12_RECT none{0, 0, 0, 0};
         const D3D12_RECT left[2] = {sub->scissors[0], none}, rightOnly[2] = {none, sub->scissors[1]};
         l->RSSetScissorRects(2, left);
+        if (split->left)
+            l->SetGraphicsRootConstantBufferView(kPassConstantsRoot, split->left);
         draw();
-        l->SetGraphicsRootConstantBufferView(kPassConstantsRoot, right);
+        l->SetGraphicsRootConstantBufferView(kPassConstantsRoot, split->right);
         l->RSSetScissorRects(2, rightOnly);
         draw();
         l->SetGraphicsRootConstantBufferView(kPassConstantsRoot, curCbv1);
@@ -392,7 +407,7 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
     while (p < end) {
         const Op op = static_cast<Op>(*p++);
         UINT64 skyMine = 0;
-        D3D12_GPU_VIRTUAL_ADDRESS skyRight = 0;
+        const SkySplit* skyRight = nullptr;
         if (op == kDraw || op == kDrawIndexed || op == kIndirect) {
             if (recordTiming.on) {
                 const int64_t t = now_ticks();
@@ -1050,7 +1065,7 @@ void eye_apply(List* l, Stream* s) {
     // The periphery texture bias without the live periphery: an eye scene draw at its own size reads our copy too. So
     // does a stereo one for the right eye's previous projection (eyeFix: DLSS on).
     bool biased = false;
-    if (!now.on && (s->eyeBias != 0 || (s->eyeFix && s->vpN == 2)) && scene && s->vpN >= 1 && s->vpN <= 2) {
+    if (!now.on && (s->eyeBias != 0 || ((s->eyeFix || s->eyeOwn) && s->vpN == 2)) && scene && s->vpN >= 1 && s->vpN <= 2) {
         const float ew = focus.sceneEyeW.load(std::memory_order_relaxed), eh = focus.sceneEyeH.load(std::memory_order_relaxed);
         biased = ew >= 64;
         for (UINT i = 0; biased && i < s->vpN; ++i) {
@@ -1065,8 +1080,10 @@ void eye_apply(List* l, Stream* s) {
         eyeLive.stereoOther.fetch_add(1, std::memory_order_relaxed);
     if ((want && scene) || biased) {
         const float fx = want ? now.fx : 1.0f, fy = want ? now.fy : 1.0f;
+        // (the sky's own copy without the own haze: its screen clouds take the screen uv when 84.z is the target's width)
         cbvOriginal(l, kPassConstantsRoot,
-                    eye_slot(s, s->gfxCbvs[kPassConstantsRoot], 0, s->vpAll[0].Width * fx, s->vpAll[0].Height * fy));
+                    eye_slot(s, s->gfxCbvs[kPassConstantsRoot], s->eyeOwn && s->skyBound ? 8 : 0, s->vpAll[0].Width * fx,
+                             s->vpAll[0].Height * fy));
         s->eyeCbv1 = true;
     } else if (s->eyeCbv1) {
         if (s->gfxRoot == s->cbv1Root)
@@ -1383,6 +1400,7 @@ HRESULT STDMETHODCALLTYPE resetHook(List* list, ID3D12CommandAllocator* allocato
         s->eyeOut = eyeLive.out.load(std::memory_order_relaxed);
         s->eyeBias = eyeLive.biasNow.load(std::memory_order_relaxed);
         s->eyeFix = eyeLive.fixNow.load(std::memory_order_relaxed);
+        s->eyeOwn = eyeLive.ownNow.load(std::memory_order_relaxed);
     }
     if (probeMode == 3 && !focusActive.load(std::memory_order_relaxed)) {
         s->active = false;  // cost A/B off: the hooks pass straight through (no recording)
@@ -2701,6 +2719,7 @@ bool replay_probe_start(ID3D12Device* d, int mode, ID3D12CommandQueue* queue, co
     if (mode == 3)
         focus.settings = settings;  // before any hook reads it
         replay_detail::rightAtmo.store(settings.rightAtmo, std::memory_order_relaxed);
+        replay_detail::rightOwn.store(settings.rightOwn, std::memory_order_relaxed);
     focus.renderScale = settings.dlss ? std::clamp(settings.dlssScale, 0.4, 1.0) : 1.0;
     focus.outK = settings.boxFraction * settings.pixelScale;
     focus.outKy = (settings.boxFractionY > 0 ? settings.boxFractionY : settings.boxFraction) *
@@ -3166,6 +3185,42 @@ void replay_probe_frame_end() {
             if (fixNext != eyeLive.fixNow.exchange(fixNext, std::memory_order_relaxed))
                 logf("replay eye: ACE's stereo draws read our pass constants for the right eye's vertical jitter: %s",
                      fixNext ? "on" : "off");
+            {  // The right eye's own haze (fix B): asked, its copies made last frame or this one, ACE's slots still ours.
+                const auto recent = [ended](uint64_t f) { return f != UINT64_MAX && f + 2 >= ended; };
+                const uint64_t hits = replay_mirror_watch_hits() & 7;
+                static bool hitSaid = false;
+                if (hits && focus.ownMade && !hitSaid) {
+                    hitSaid = true;
+                    logf("replay eye: right eye's own haze: ACE wrote its own descriptors over ours in its heap (bits %llu of "
+                         "slots %u..%u, its bindless range full after several loads): off for the rest of the session, the "
+                         "focus views match ACE's eye-0 edge again (fix A)",
+                         static_cast<unsigned long long>(hits), focus.slotFirst + kOwnAceSrv, focus.slotFirst + kOwnAceSrv + 2);
+                }
+                int whyOwn = 0;
+                if (!focus_right_own_on())
+                    whyOwn = 1;
+                else if (!focus.mirror || !eye_ready() || !focus.settings.sky || stockOn.load(std::memory_order_relaxed) ||
+                         !ace_fingerprints_open())
+                    whyOwn = 2;
+                else if (hits || focus.ownBroken)
+                    whyOwn = 3;
+                else if (!focus.ownMade || !recent(focus.ownAtmoFrame.load()) || !recent(focus.ownFogFrame.load()))
+                    whyOwn = 4;
+                const bool ownNext = whyOwn == 0;
+                static int whyOwnSaid = -1;
+                eyeLive.ownNow.store(ownNext, std::memory_order_relaxed);
+                if (whyOwn != whyOwnSaid) {
+                    whyOwnSaid = whyOwn;
+                    static const char* const kWhyOwn[] = {
+                        "ON: ACE's stereo draws and the focus views read side-by-side [eye 0 | eye 1] haze and fog",
+                        "off (replay_right_eye_own 0, or the A/B's OFF)",
+                        "off (no mirror heap, no constants pipeline, replay_sky 0, Stock, or a fingerprint gate shut)",
+                        "off (ACE's descriptors took our slots in its heap)",
+                        "waiting for its side-by-side copies (made with the atmosphere and fog passes)"};
+                    logf("replay eye: right eye's own haze %s (frame %llu)", kWhyOwn[whyOwn],
+                         static_cast<unsigned long long>(ended));
+                }
+            }
             if (next != reported || why != eyeLive.whyNot) {
                 reported = next;
                 eyeLive.whyNot = why;

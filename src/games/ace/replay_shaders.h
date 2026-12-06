@@ -17,7 +17,7 @@ namespace simqvfr::replay_detail {
 // (the eye's NDC jitter x eye size / focus size), not the box's magnification of it: DLSS takes sub-pixel jitter.
 constexpr char kPatchShader[] = R"(
 cbuffer Source : register(b0) { float4 src[128]; };
-cbuffer Params : register(b1) { float2 halfExtent; float2 focusSize; uint4 from0; uint4 from1; uint4 to0; uint4 to1; uint fogSrv; uint shadowSrv; uint flipRightY; uint rawCopy; uint4 atmo0; uint4 atmo1; uint blurSrv; uint fogSrv1; uint eyeMode; float mipBias; float4 gaze; float4 gazePrev; };
+cbuffer Params : register(b1) { float2 halfExtent; float2 focusSize; uint4 from0; uint4 from1; uint4 to0; uint4 to1; uint fogSrv; uint shadowSrv; uint flipRightY; uint rawCopy; uint4 atmo0; uint4 atmo1; uint blurSrv; uint fogSrv1; uint eyeMode; float mipBias; float4 gaze; float4 gazePrev; uint4 sbs; };
 RWByteAddressBuffer dst : register(u0);
 bool is_in(uint r, uint a, uint b, uint c, uint d) { return r == a || r == b || r == c || r == d; }
 // flipRightY: ACE's single-pass stereo lists (eyeHalfWidthPixels, 112.z, set) draw the right eye with its vertical
@@ -100,14 +100,24 @@ float4 row(uint r) {
         if (i == 73) { v.y = asfloat(a.x); v.z = asfloat(a.y); }
         else if (a.z != 0) { v.x = asfloat(a.z); v.y = asfloat(a.w); }  // sky maps: 0 = keep ACE's
     }
+    // sbs (the right eye's own haze, replay_right_eye_own): a single-pass-stereo list (112.z set) reads side-by-side
+    // [eye 0 | eye 1] copies of the 3D in-scatter (73.y), out-scatter (73.z) and fog grid (76.w), at the whole width
+    // (84.z doubled): ACE's own shaders read them at (pos - 84.xy) / 84.zw, so each eye's half reads its own eye's
+    // data instead of eye 0's clamped last column. (The sky's copies leave sbs 0: its screen clouds read the screen uv
+    // when 84.z equals the target's width, 38.x.)
+    if (sbs.w != 0 && src[112].z != 0) {
+        if (i == 84) v.z = 2 * v.z;
+        if (i == 73) { v.y = asfloat(sbs.x); v.z = asfloat(sbs.y); }
+        if (i == 76) v.w = asfloat(sbs.z);
+    }
     dst.Store4(i * 16, asuint(v));
 }
 )";
 
 // kPatchShader's Params as 32-bit values, at HLSL's packing (a vector never straddles a 16-byte register): 0-3 the
 // floats, 4-11 from, 12-19 to, 20 fogSrv, 21 shadowSrv, 22 flipRightY, 23 rawCopy, 24-27 atmo0, 28-31 atmo1, 32 blurSrv, 33
-// fogSrv1, 34 eyeMode, 35 mipBias, 36-39 gaze, 40-43 gazePrev.
-constexpr UINT kPatchParams = 44;
+// fogSrv1, 34 eyeMode, 35 mipBias, 36-39 gaze, 40-43 gazePrev, 44-47 sbs (in, out, fog, on).
+constexpr UINT kPatchParams = 48;
 // ACE's tyre shaders have no single-pass-stereo variant (the vertex shader takes no instance id and writes no viewport
 // index; 16:43 capture): the pass constants copied with the right eye's matrices in the left eye's rows, for a second
 // draw into the right eye's viewport. The tyre VS reads view (5-8), prevView (9-12), projection (13-16) and
@@ -166,7 +176,21 @@ constexpr UINT kSkyTable = 10, kSkyRing = 3, kSkySlotsFirst = 80, kSkyCloudSrv =
 // 144..151 its sky work textures (SRV 2k, UAV 2k + 1), 152/153 the wide 3D maps' SRVs, 154/155 their UAVs.
 constexpr UINT kRightMapSrv = 136, kRightMapUav = 140, kRightWorkSlots = 144, kWideSrv = 152, kWideUav = 154;
 constexpr UINT kWideFactor = 4;  // the wide 3D maps: this many columns per column of ours, plus ACE's edge column
-constexpr UINT kFogFirst = 16, kFogUavSlots = 40;  // 0-11 fog, 24-27 packing, 28 CAS, 29-31 resolves, 32 MSAA AA
+// The right eye's own haze (fix B, replay_right_eye_own): side-by-side [eye 0 | eye 1] copies. SRVs: ACE's (in, out, fog)
+// at kOwnAceSrv.. (also written into ACE's own heap: its own stereo lists read them), the focus views' at kOwnFocusSrv,
+// kOwnFocusSrv + 1 (in, out) and kOwnFocusFogSrv. UAVs in the fog UAV block (focus.fogUavFirst + kOwnUav + k, k 0-5:
+// ACE's in, out, our in, out, ACE's fog, our fog).
+constexpr UINT kOwnAceSrv = 156, kOwnFocusSrv = 128, kOwnFocusFogSrv = 159, kOwnUav = 12;
+// One eye's 3D map into its half of a side-by-side one (u0 at x = off).
+constexpr char kSideBySideShader[] = R"(
+cbuffer P : register(b0) { uint off; uint sx; uint sy; uint sz; };
+Texture3D<float4> src : register(t0);
+RWTexture3D<float4> dst : register(u0);
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= sx || id.y >= sy || id.z >= sz) return;
+    dst[uint3(id.x + off, id.y, id.z)] = src.Load(int4(id, 0));
+}
+)";constexpr UINT kFogFirst = 16, kFogUavSlots = 40;  // 0-11 fog, 24-27 packing, 28 CAS, 29-31 resolves, 32 MSAA AA
 constexpr UINT kShadowSlots = 48, kShadowSlotBytes = 1024;
 constexpr UINT kPostSlots = 16;  // 256 B each
 constexpr UINT kFogSlots = 32, kFogSlotBytes = 16384;  // the injection constants are 15,840 B

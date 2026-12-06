@@ -242,6 +242,17 @@ bool focus_compile() {
             if (!focus.edgePso)
                 logf("replay focus: right-eye match: the edge column shader failed (%s); the right focus haze as before",
                      errors5 ? static_cast<const char*>(errors5->GetBufferPointer()) : "?");
+            ComPtr<ID3DBlob> code6, errors6;
+            D3D12_COMPUTE_PIPELINE_STATE_DESC pso6{};
+            if (SUCCEEDED(D3DCompile(kSideBySideShader, sizeof(kSideBySideShader) - 1, "focus-side-by-side", nullptr,
+                                     nullptr, "main", "cs_5_0", 0, 0, &code6, &errors6))) {
+                pso6.pRootSignature = focus.atmoRoot.Get();
+                pso6.CS = {code6->GetBufferPointer(), code6->GetBufferSize()};
+                device->CreateComputePipelineState(&pso6, IID_PPV_ARGS(&focus.sbsPso));
+            }
+            if (!focus.sbsPso)
+                logf("replay focus: right eye's own haze: the side-by-side shader failed (%s); fix A's match stays",
+                     errors6 ? static_cast<const char*>(errors6->GetBufferPointer()) : "?");
         }
         if (!ok3) {
             logf("replay focus: atmosphere: the resample shader failed (%s); no focus atmosphere",
@@ -918,6 +929,11 @@ void focus_rebuild(const char* why) {
     for (ComPtr<ID3D12Resource>& r : focus.atmoWide)
         drop(r);
     focus.atmoRightMade = focus.atmoWideMade = focus.atmoRightBroken = false;
+    for (ComPtr<ID3D12Resource>& r : focus.own)
+        drop(r);
+    focus.ownMade = focus.ownBroken = false;
+    eyeLive.ownNow.store(false, std::memory_order_relaxed);  // (its frame end would take it off: before that, now)
+    focus.ownAtmoFrame = focus.ownFogFrame = UINT64_MAX;
     focus.atmoRightFrame = focus.atmoWideFrame = UINT64_MAX;
     focus.atmoWorkMade = focus.atmoReplayLogged = focus.atmoMade = focus.atmoReady = focus.atmoMissLogged = false;
     focus.centresKnown = false;
@@ -1419,7 +1435,7 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     const auto recent = [frameNow](uint64_t f) { return f != UINT64_MAX && f + 1 >= frameNow; };
     const bool rightMatch = atmoOn && !mono && focus_right_atmo_on();
     const bool wideOn = rightMatch && recent(focus.atmoWideFrame.load(std::memory_order_relaxed));
-    const bool skyRightOn = rightMatch && atmoSky && !skyPatches.empty() &&
+    const bool skyRightOn = rightMatch && atmoSky &&
                             recent(focus.atmoRightFrame.load(std::memory_order_relaxed));
     if (wideOn)
         for (int m = 0; m < 2; ++m)
@@ -1429,6 +1445,15 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
     if (!mono && rightState.exchange(rs) != rs)
         logf("replay focus: right-eye match: haze %s, sky %s (frame %llu)", wideOn ? "eye 0's edge column (ACE's right eye)" : "off",
              skyRightOn ? "eye 0's maps for the right box" : "off", static_cast<unsigned long long>(frameNow));
+    // The right eye's own haze (fix B, eyeLive.ownNow): the stereo lists read side-by-side [left box | right box] haze
+    // and fog at the whole width, as ACE's own stereo draws then read [eye 0 | eye 1] (kPatchShader sbs).
+    const bool ownOn = !mono && atmoOn && fogSrv && focus.settings.fog == 2 && eyeLive.ownNow.load(std::memory_order_relaxed);
+    if (ownOn) {
+        params[44] = focus.slotFirst + kOwnFocusSrv - focus.baseIndex;
+        params[45] = focus.slotFirst + kOwnFocusSrv + 1 - focus.baseIndex;
+        params[46] = focus.slotFirst + kOwnFocusFogSrv - focus.baseIndex;
+        params[47] = 1;
+    }
     l->SetComputeRoot32BitConstants(1, kPatchParams, params, 0);
     std::vector<D3D12_GPU_VIRTUAL_ADDRESS> passMine;
     for (const D3D12_GPU_VIRTUAL_ADDRESS va : s.passConstants) {
@@ -1444,20 +1469,32 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
         slots.push_back(mine);
         passMine.push_back(mine);
     }
-    // The right half's sky constants: the same, with eye 0's sky maps for the right box.
-    std::vector<std::pair<D3D12_GPU_VIRTUAL_ADDRESS, D3D12_GPU_VIRTUAL_ADDRESS>> skyRight;
-    if (skyRightOn) {
-        params[26] = focus.slotFirst + kRightMapSrv + 2 - focus.baseIndex;
-        params[27] = focus.slotFirst + kRightMapSrv + 3 - focus.baseIndex;
-        l->SetComputeRoot32BitConstants(1, kPatchParams, params, 0);
-        for (size_t i = 0; i < s.passConstants.size(); ++i) {
-            const uint32_t slot = focus.nextSlot.fetch_add(1) % kSlots;
-            const D3D12_GPU_VIRTUAL_ADDRESS mine = focus.constants->GetGPUVirtualAddress() + UINT64{slot} * kSlotBytes;
-            l->SetComputeRootConstantBufferView(0, s.passConstants[i]);
-            l->SetComputeRootUnorderedAccessView(2, mine);
-            l->Dispatch(3, 1, 1);
-            skyRight.emplace_back(passMine[i], mine);
+    // The sky drawn per half: the right half's constants with eye 0's sky maps for the right box (fix A's match); with
+    // the own haze, both halves' without it (the sky's screen clouds take the screen uv when 84.z is the target's width).
+    std::vector<SkySplit> skyRight;
+    if ((skyRightOn || ownOn) && !skyPatches.empty()) {
+        const auto copies = [&](std::vector<D3D12_GPU_VIRTUAL_ADDRESS>& out) {
+            l->SetComputeRoot32BitConstants(1, kPatchParams, params, 0);
+            for (size_t i = 0; i < s.passConstants.size(); ++i) {
+                const uint32_t slot = focus.nextSlot.fetch_add(1) % kSlots;
+                const D3D12_GPU_VIRTUAL_ADDRESS mine = focus.constants->GetGPUVirtualAddress() + UINT64{slot} * kSlotBytes;
+                l->SetComputeRootConstantBufferView(0, s.passConstants[i]);
+                l->SetComputeRootUnorderedAccessView(2, mine);
+                l->Dispatch(3, 1, 1);
+                out.push_back(mine);
+            }
+        };
+        std::vector<D3D12_GPU_VIRTUAL_ADDRESS> lefts, rights;
+        params[44] = params[45] = params[46] = params[47] = 0;
+        if (ownOn)
+            copies(lefts);
+        if (skyRightOn) {
+            params[26] = focus.slotFirst + kRightMapSrv + 2 - focus.baseIndex;
+            params[27] = focus.slotFirst + kRightMapSrv + 3 - focus.baseIndex;
         }
+        copies(rights);
+        for (size_t i = 0; i < s.passConstants.size(); ++i)
+            skyRight.push_back({passMine[i], ownOn ? lefts[i] : 0, rights[i]});
     }
     // frameData with the focus tile grid (tileCount: the stride of our tile lists), one copy per root-0 address.
     std::vector<D3D12_GPU_VIRTUAL_ADDRESS> constantsFrom = s.passConstants;

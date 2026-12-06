@@ -159,9 +159,10 @@ struct Stream {
     uint64_t eyeOut = 0;                       // and the region after the game's DLSS upscale (eye_out), taken with it
     float eyeBias = 0;                         // the periphery texture bias this list records with (0: off), taken with it
     bool eyeFix = false;                       // the right eye's previous projection corrected (fixNow), taken with it
+    bool eyeOwn = false;                       // the right eye's own haze (ownNow), taken with it
     struct EyePatch {
         D3D12_GPU_VIRTUAL_ADDRESS from, to;
-        int mode;    // 0 pass constants, 1 tile culling, 2 normal reconstruction, 3 deferred shadows, 4 velocity packing
+        int mode;    // 0 pass constants (8: the sky's, without the own haze), 1 tile culling, 2 normal reconstruction, 3 deferred shadows, 4 velocity packing
         float w, h;  // mode 0: the list's live view size
     };
     std::vector<EyePatch> eyePatches;
@@ -226,6 +227,7 @@ struct Stream {
         eyeState = eyeOut = 0;
         eyeBias = 0;
         eyeFix = false;
+        eyeOwn = false;
         eyePatches.clear();
     }
     template <class T> void put(const T& v) {
@@ -455,6 +457,16 @@ struct Focus {
     ComPtr<ID3D12PipelineState> edgePso;
     bool atmoRightMade = false, atmoWideMade = false, atmoRightBroken = false;
     std::atomic<uint64_t> atmoRightFrame{UINT64_MAX}, atmoWideFrame{UINT64_MAX};
+    // The right eye's own haze (fix B, replay_right_eye_own, focus_right_own_on): ACE's right eye given its own data
+    // instead of eye 0's clamped edge (it came out ~10% darker than the left, every bright1/bright2 picture). Side-by-side
+    // [eye 0 | eye 1] copies, each frame: own[0] / own[1] ACE's 3D in / out-scatter (_0 | _1), own[2] / own[3] ours
+    // (left box | right box), own[4] ACE's fog (voxelGrid0 | 1), own[5] ours (our grids 0 | 1). ACE's stereo scene draws
+    // read own[0], own[1], own[4] through their constants copy (eye_record, 84.z doubled), from descriptors in ACE's
+    // own heap (kOwnAceSrv..+2: our reserved block, watched: replay_mirror_watch); the focus stereo draws own[2, 3, 5].
+    ComPtr<ID3D12Resource> own[6];
+    ComPtr<ID3D12PipelineState> sbsPso;
+    bool ownMade = false, ownBroken = false;
+    std::atomic<uint64_t> ownAtmoFrame{UINT64_MAX}, ownFogFrame{UINT64_MAX};
     ComPtr<ID3D12PipelineState> atmoGridPso;
     ComPtr<ID3D12Resource> atmoGridConstants;
     UINT atmoGridSlot = 0;
@@ -618,6 +630,11 @@ struct RecordTiming {
 
 // What a replay changes: its viewports and scissors (all of them), root-1 addresses (by the stream's order) and the
 // targets it binds (the game's CPU handles -> ours).
+// A focus sky draw drawn per half (Substitution::skyRight): for pass constants `mine`, the left half's (0: `mine`) and
+// the right half's.
+struct SkySplit {
+    D3D12_GPU_VIRTUAL_ADDRESS mine = 0, left = 0, right = 0;
+};
 struct Substitution {
     const D3D12_VIEWPORT* viewports = nullptr;
     const D3D12_RECT* scissors = nullptr;
@@ -627,9 +644,9 @@ struct Substitution {
     const std::vector<std::pair<SIZE_T, SIZE_T>>* targets = nullptr;
     const std::vector<std::pair<UINT64, UINT64>>* tables = nullptr;  // descriptor tables (GPU handles) -> ours
     const std::vector<std::pair<UINT64, UINT64>>* skyTables = nullptr;  // root 4 -> ours, only around sky draws
-    // The right-eye match: a sky draw drawn per half, the right half with these pass constants (ours -> the right
-    // half's), which name eye 0's sky maps made for the right box.
-    const std::vector<std::pair<D3D12_GPU_VIRTUAL_ADDRESS, D3D12_GPU_VIRTUAL_ADDRESS>>* skyRight = nullptr;
+    // The right-eye match: a sky draw drawn per half (SkySplit), the right half naming eye 0's sky maps made for the
+    // right box; with the own haze, both halves without it.
+    const std::vector<SkySplit>* skyRight = nullptr;
     int skip = 0;  // replay_cull_probe (diagnostic): 1 the indirect draws left out, 2 the direct draws
     // Focus culling: the game's indirect command buffer -> ours, and vertex buffer views inside its visible-instances
     // buffer -> the same place in ours.
@@ -660,6 +677,7 @@ struct EyeLive {
     // (replay_dlss_right_jitter_y_flip), and as a frame's end took it (with DLSS on and the copies ready). With it ACE's
     // stereo scene draws read our copy.
     std::atomic<bool> rightFlipY{false}, fixNow{false};
+    std::atomic<bool> ownNow{false};  // the right eye's own haze in effect (focus_right_own_on, taken at a frame's end)
     std::atomic<uint64_t> stereoOther{0};  // stereo draws with root 1 bound outside ACE's scene root (not ours)
     std::atomic<uint64_t> fixDraws{0};  // stereo scene draws that read our copy for it alone (eye_apply)
     // Detailed logs: ACE's pass constants as given and as our copy has them, for one list a frame over kDumps frames
@@ -725,6 +743,10 @@ extern std::atomic<unsigned> brightTest;
 // The right-eye match ([experiment] replay_right_atmo, default 1; ace_brightness_steps=2: Ctrl+Alt+B turns it off/on).
 extern std::atomic<bool> rightAtmo;
 inline bool focus_right_atmo_on() { return rightAtmo.load(std::memory_order_relaxed); }
+// The right eye's own haze (fix B, [experiment] replay_right_eye_own, default 1; ace_brightness_steps=3: Ctrl+Alt+B
+// turns it off/on). Asked: rightOwn; in effect this frame (asked, made, ACE's slots still ours): eyeLive.ownNow.
+extern std::atomic<bool> rightOwn;
+inline bool focus_right_own_on() { return rightOwn.load(std::memory_order_relaxed); }
 extern RecordTiming recordTiming;
 extern thread_local uint64_t skyCheckTicks, emitOps;
 extern std::atomic<int> cullProbePhase;
