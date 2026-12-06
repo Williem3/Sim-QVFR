@@ -9,6 +9,7 @@
 
 #include "../../log.h"
 #include "../../quad/cas_hlsl.h"
+#include "../../quad/color_grade_hlsl.h"
 
 namespace scs {
 namespace detail {
@@ -33,22 +34,9 @@ float4 squash(O i) : SV_Target {
 // box's width over its height in pixels; `lookColor` the outline's; `finish.x` CAS's sharpness on the focus view (0
 // off); `grade` the colour correction's constants (quad/color_grade.h color_grade_constants; x 0: off).
 cbuffer Look : register(b1) { float4 look; float4 lookColor; float4 finish; float4 grade; };
-// Colour correction of a linear colour, as the core's compositor does it (quad/compose_shader.h color_grade): the
-// exposure scales the light, brightness a power curve in display terms, contrast an S-curve of the luminance about mid
-// grey, then the saturation (Rec. 709). The eye and the focus view alike, so the box never stands out.
-float3 color_grade(float3 c) {
-    if (grade.x <= 0)
-        return c;
-    const float saturation1000 = floor(grade.z / 2048);
-    const float contrast = (grade.z - saturation1000 * 2048) / 1000.0, saturation = saturation1000 / 1000.0;
-    c = max(c, 0) * grade.x;
-    float3 d = pow(pow(c, 1 / 2.2), grade.y);
-    const float l = saturate(dot(d, float3(0.2126, 0.7152, 0.0722)));
-    const float k = l < 0.5 ? 0.5 * pow(2 * l, contrast) : 1 - 0.5 * pow(2 - 2 * l, contrast);
-    c = pow(max(d + (k - l), 0), 2.2);
-    const float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
-    return max(lerp(luma.xxx, c, saturation), 0);
-}
+)";
+// color_grade comes from the core's own source (quad/color_grade_hlsl.h kColorGradeHlsl), joined in between.
+constexpr char kBlitGraded[] = R"(
 // The eye's corner scaled back over the image, colour corrected (used only with the correction on).
 float4 graded(O i) : SV_Target {
     const float4 c = src.SampleLevel(s, i.uv, 0);
@@ -108,7 +96,7 @@ float4 feather(O i) : SV_Target {
 }
 )";
 // One source: the shaders above with CAS (quad/cas_hlsl.h) between them, joined at compile time.
-constexpr auto kBlit = simqvfr::hlsl_join(kBlitHead, simqvfr::kCasHlsl, kBlitFocus);
+constexpr auto kBlit = simqvfr::hlsl_join(kBlitHead, simqvfr::kColorGradeHlsl, kBlitGraded, simqvfr::kCasHlsl, kBlitFocus);
 constexpr std::size_t kBlitLength = sizeof(kBlit.text) - 1;
 
 DXGI_FORMAT srgb_view(DXGI_FORMAT f) {

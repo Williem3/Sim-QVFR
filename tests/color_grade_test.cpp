@@ -13,6 +13,7 @@
 #include <wrl/client.h>
 
 #include "quad/color_grade.h"
+#include "quad/color_grade_hlsl.h"
 #include "quad/compose_shader.h"
 #include "quad/d3d11_compositor.h"
 #include "quad/settings_menu.h"
@@ -114,6 +115,8 @@ int SIM_QVFR_TEST_MAIN() {
     {
         const ColorGrade none;
         check(!none.on && !none.active(), "defaults: off, nothing changed");
+        check(std::strstr(kComposeShader, kColorGradeHlsl) != nullptr,
+              "the compose shader grades with the shared source (color_grade_hlsl.h), as ATS/ETS2's corner does");
         ColorGrade g{true, -7, 12, -30, 45};
         check(color_grade_from_bits(color_grade_bits(g)) == g && color_grade_from_bits(kColorGradeNone) == none &&
                   color_grade_bits(none) == kColorGradeNone,

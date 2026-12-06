@@ -15,6 +15,7 @@
 #include <cstring>
 
 #include "cas_hlsl.h"
+#include "color_grade_hlsl.h"
 #include "compositor.h"
 
 namespace simqvfr {
@@ -164,25 +165,8 @@ float2 inside(float2 uv, float4 src, float2 size) {
     const float2 h = 0.5 / size;
     return clamp(uv, src.xy + h, src.xy + src.zw - h);
 }
-// Colour correction of a linear colour (`grade`; off: as it was), in OpenXR Toolkit's manner but exposure first, as a
-// camera's: the exposure scales the light; brightness is a power curve in display terms (gamma 2.2), so black stays
-// black and white white (an offset would grey an OLED's blacks); contrast is an S-curve of the luminance about mid grey
-// with its ends fixed, the colour following it (no hue shift, no clipping); then the saturation moves the colour from
-// or towards its luminance (Rec. 709). The same for every view, so the focus area matches.
-float3 color_grade(float3 c) {
-    if (grade.x <= 0)
-        return c;
-    const float saturation1000 = floor(grade.z / 2048);
-    const float contrast = (grade.z - saturation1000 * 2048) / 1000.0, saturation = saturation1000 / 1000.0;
-    c = max(c, 0) * grade.x;
-    float3 d = pow(pow(c, 1 / 2.2), grade.y);
-    const float l = saturate(dot(d, float3(0.2126, 0.7152, 0.0722)));
-    const float s = l < 0.5 ? 0.5 * pow(2 * l, contrast) : 1 - 0.5 * pow(2 - 2 * l, contrast);
-    c = pow(max(d + (s - l), 0), 2.2);
-    const float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
-    return max(lerp(luma.xxx, c, saturation), 0);
-}
 )",
+    kColorGradeHlsl,  // colour correction: color_grade (color_grade_hlsl.h; the same in ATS/ETS2's corner)
     kCasHlsl,  // sharpening: cas_peak, cas_sample (cas_hlsl.h; AMD FidelityFX CAS)
     R"(// Only the focus view is sharpened: the periphery is upscaled past CAS's scaling limit (4x area) and seen by
 // peripheral vision, where sharpening adds shimmer more than detail; it is one bilinear tap. The focus view's sharpening
