@@ -18,19 +18,22 @@ namespace simqvfr::launcher::lmu_settings {
 
 namespace {
 
-// The values as LMU's own comments in Settings.JSON name them ("0=Low 1=Medium 2=High 3=Full"); the ini's post effects
-// and MSAA as the game's menu writes them (post effects has no Off: Low is 0; MSAA the sample count).
+// The values as LMU stores them, named as LMU's in-game menu names them (checked against Willie's Settings.JSON and the
+// in-game menu, 2026-12-06). Settings.JSON's own comments are rFactor 2's and lag the menu: the detail ones say
+// "3=Full"/"3=Max", the menu says Ultra; the reflections have no Off in the menu (0 is Low); motion blur is a 3-way
+// choice, not a sample count. The ini's post effects and MSAA as the game's menu writes them (post effects has no Off:
+// Low is 0; MSAA the sample count, None at 0).
 constexpr Option kPost[] = {{"0", I18N(L"Low")}, {"1", I18N(L"Medium")}, {"2", I18N(L"High")}, {"3", I18N(L"Ultra")}};
-constexpr Option kMsaa[] = {{"0", I18N(L"Off")}, {"2", L"2x"}, {"4", L"4x"}, {"8", L"8x"}};
-constexpr Option kDetail[] = {{"0", I18N(L"Low")}, {"1", I18N(L"Medium")}, {"2", I18N(L"High")}, {"3", I18N(L"Full")}};
-constexpr Option kTexture[] = {{"0", I18N(L"Low")}, {"1", I18N(L"Medium")}, {"2", I18N(L"High")}, {"3", I18N(L"Max")}};
-constexpr Option kFilter[] = {{"0", I18N(L"Bilinear")}, {"1", I18N(L"Trilinear")}, {"2", L"2x AF"},
-                              {"3", L"4x AF"},          {"4", L"8x AF"},            {"5", L"16x AF"}};
+constexpr Option kMsaa[] = {{"0", I18N(L"None")}, {"2", L"2x"}, {"4", L"4x"}, {"8", L"8x"}};
+// The four detail settings and both reflections. The reflections have no Off: 0 is Low (a file holding 1 is Medium).
+constexpr Option kLowToUltra[] = {{"0", I18N(L"Low")}, {"1", I18N(L"Medium")}, {"2", I18N(L"High")}, {"3", I18N(L"Ultra")}};
+constexpr Option kFilter[] = {{"0", I18N(L"Bilinear")}, {"1", I18N(L"Trilinear")}, {"2", L"X2 Anisotropic"},
+                              {"3", L"X4 Anisotropic"}, {"4", L"X8 Anisotropic"},  {"5", L"X16 Anisotropic"}};
 constexpr Option kOffToUltra[] = {{"0", I18N(L"Off")},  {"1", I18N(L"Low")},  {"2", I18N(L"Medium")},
                                   {"3", I18N(L"High")}, {"4", I18N(L"Ultra")}};
 constexpr Option kShadowBlur[] = {{"0", I18N(L"Off")}, {"1", I18N(L"Fast")}, {"2", I18N(L"Optimal")}, {"3", I18N(L"Quality")}};
-constexpr Option kSoftParticles[] = {{"0", I18N(L"Off")}, {"1", I18N(L"Cheap soft edges")}, {"2", I18N(L"Depth-buffered")}};
-constexpr Option kMotionBlur[] = {{"0", I18N(L"Off")}, {"1", I18N(L"Low")}, {"2", I18N(L"Medium")}, {"3", I18N(L"High")}};
+constexpr Option kSoftParticles[] = {{"0", I18N(L"Off")}, {"1", I18N(L"Low")}, {"2", I18N(L"High")}};
+constexpr Option kMotionBlur[] = {{"0", I18N(L"Off")}, {"1", I18N(L"Trackside only")}, {"2", I18N(L"On")}};
 constexpr Option kSharpening[] = {{"0", I18N(L"Off")},          {"1", I18N(L"Very blurry")}, {"2", I18N(L"Blurry")},
                                   {"5", I18N(L"Auto")},         {"3", I18N(L"Sharp")},       {"4", I18N(L"Very sharp")}};
 constexpr Option kLiveTv[] = {{"0", I18N(L"Off")}, {"1", I18N(L"Trackside cameras only")}, {"2", I18N(L"On")}};
@@ -235,12 +238,12 @@ const std::vector<Def>& defs() {
                I18N(L"Shows the headset’s picture in LMU’s window on the monitor too. Off saves a little GPU time."), 0),
         // Detail (Settings.JSON)
         choice(File::Player, "Track Detail", I18N(L"Circuit detail"), I18N(L"How much of the circuit’s scenery is drawn."),
-               1, kDetail),
-        choice(File::Player, "Player Detail", I18N(L"Car detail"), I18N(L"The detail of your own car."), 1, kDetail),
+               1, kLowToUltra),
+        choice(File::Player, "Player Detail", I18N(L"Car detail"), I18N(L"The detail of your own car."), 1, kLowToUltra),
         choice(File::Player, "Opponent Detail", I18N(L"Opponent detail"), I18N(L"The detail of the other cars."), 1,
-               kDetail),
+               kLowToUltra),
         choice(File::Player, "Texture Detail", I18N(L"Texture detail"), I18N(L"The textures’ resolution: costs video memory."),
-               1, kTexture),
+               1, kLowToUltra),
         choice(File::Player, "Texture Filter", I18N(L"Texture filtering"),
                I18N(L"Anisotropic filtering keeps the road and kerbs sharp at an angle."), 1, kFilter),
         choice(File::Player, "Texture Sharpening", I18N(L"LMU texture sharpening"),
@@ -256,9 +259,9 @@ const std::vector<Def>& defs() {
         choice(File::Player, "Shadow Blur", I18N(L"Shadow blur"), I18N(L"How soft the shadows’ edges are."), 2,
                kShadowBlur),
         choice(File::Player, "Environment Reflections", I18N(L"Environment reflections"),
-               I18N(L"Live reflections of the surroundings on the cars."), 2, kOffToUltra),
+               I18N(L"Live reflections of the surroundings on the cars."), 2, kLowToUltra),
         choice(File::Player, "Road Reflections", I18N(L"Road reflections"),
-               I18N(L"Reflections on a wet road and the heat haze."), 2, kOffToUltra),
+               I18N(L"Reflections on a wet road and the heat haze."), 2, kLowToUltra),
         toggle(File::Player, "Screen Space Ambient Occlusion", I18N(L"Ambient occlusion (SSAO)"),
                I18N(L"Soft contact shadows in corners and under objects."), 2),
         choice(File::Player, "Special FX", I18N(L"Special effects"), I18N(L"Smoke, sparks, spray and dust."), 2,
