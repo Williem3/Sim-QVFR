@@ -47,6 +47,11 @@ simqvfr::ReplayFocusSettings read_switches(const FocusImagesStart& s) {
     f.allTargets = _wcsicmp(targets, L"all") == 0;
     f.tiles = read_uint(ini, L"replay_tiles", api) != 0;
     f.fog = static_cast<int>(read_uint(ini, L"replay_fog", api * 2));
+    // The OIT composite makes its inputs' twins itself when no list made them since a rebuild (7aa8bf7e). On: with
+    // forgotten view records held until the GPU is past them (b380ba1f), 4 live applies incl. the main menu ran clean
+    // with fog and OIT at 1.00 every window (settings8-oit run 2026-12-06 11:41; glass fine in the headset). 0 turns
+    // it off (transparents then wait for ACE's own per-eye OIT list to come back after a settings change).
+    f.oitOwnTwins = read_uint(ini, L"replay_oit_own_twins", 1) != 0;
     f.shadows = static_cast<int>(read_uint(ini, L"replay_shadows", api));
     f.transparents = static_cast<int>(read_uint(ini, L"replay_transparents", api));
     f.costAb = read_uint(ini, L"replay_cost_ab", 0) != 0;

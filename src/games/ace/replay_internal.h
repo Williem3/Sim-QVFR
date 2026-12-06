@@ -25,6 +25,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -415,7 +416,25 @@ struct Focus {
     bool shadowBroken = false, shadowReady = false;
     std::atomic<uint64_t> shadowReplays{0};
     // R2c: SRVs the game made of its render targets (CPU handle -> resource, view), for the OIT composite's tables
+    // A record goes when the game writes anything else at its handle (forget_view_records): records of the game's
+    // ring copies of old views used to pile up to the cap (8192) and the views of targets made again after a live
+    // settings change (ACE's LOD / mirror options, 2026-12-05 22:57 run) were never recorded: post, atmosphere, fog
+    // and OIT stayed off until a restart.
     std::unordered_map<SIZE_T, std::pair<ComPtr<ID3D12Resource>, D3D12_SHADER_RESOURCE_VIEW_DESC>> srvInfo;
+    SIZE_T srvIncrement = 0;  // the CBV/SRV/UAV handle step (set by the first descriptor hook)
+    // per window (the "view records" line): made by the game, copied, forgotten (overwritten), refused at the cap
+    std::atomic<uint64_t> srvMade{0}, srvCopied{0}, srvForgotten{0}, srvRefused{0};
+    std::atomic<size_t> srvRecords{0};  // srvInfo.size(), read without the lock (hooks skip work when none)
+    // Records outside the game's shader-visible heap (its CPU-only heaps: copy sources, found by name) are kept
+    // oldest-first and the oldest go past kSrvOffHeapCap, except the newest record of each resource (by-name lookups
+    // find every live resource). ACE makes ~4800 views a window at handles it never writes again (bright7 run
+    // 2026-12-06 00:48: table full after ~3 min with overwrite tracking alone).
+    std::deque<std::pair<SIZE_T, uint64_t>> srvOffOrder;  // (handle, its record's number), oldest first
+    std::unordered_map<SIZE_T, uint64_t> srvOffNumber;      // the handle's current record number
+    std::unordered_map<ID3D12Resource*, SIZE_T> srvNewest;  // a resource's newest off-heap record
+    uint64_t srvNextNumber = 1;
+    std::atomic<uint64_t> srvMadeInHeap{0}, srvEvicted{0};
+    std::atomic<uint64_t> views3dEvicted{0};  // per window: 3D textures let go of to make room (views3d full)
     std::atomic<uint64_t> monoReplays{0}, oitReplays{0};
     // per frame (logged at sample frames): per-eye lists taken by eye, replayed by eye, unfit, broken (draws < 0)
     std::atomic<uint32_t> monoTaken[2]{}, monoDone[2]{}, monoUnfit{0}, monoBroken{0}, monoOit{0}, monoMixed{0}, monoInStereo[2]{},
@@ -801,6 +820,20 @@ bool miss_allowed(int& epoch, int& count, int limit);  // the rate-limited "why 
 size_t sweep_released(bool* used);
 bool slots_writable();
 void focus_rebuild(const char* why);
+// Under focus.lock: our records of the game's shader views at dest .. dest + count - 1 go (the game wrote there).
+void forget_view_records(SIZE_T dest, UINT count);
+// Under focus.lock: a record of the game's shader view at `handle` (cap, the oldest off-heap ones evicted). False when
+// refused (full).
+bool put_view_record(SIZE_T handle, const std::pair<ComPtr<ID3D12Resource>, D3D12_SHADER_RESOURCE_VIEW_DESC>& info);
+size_t view_records_off_heap();
+// Under focus.lock: the OIT composite's input without a twin: its target views watched ("OIT target list").
+void watch_oit_target(ID3D12Resource* r);
+// Under focus.lock: twins of a game target the OIT composite reads, from a target view of it seen (false: none / failed).
+bool focus_oit_twins(ID3D12Resource* game);
+// Under focus.lock: off-heap record numbers of records erased elsewhere (the release sweeps) go too.
+void prune_view_numbers();
+constexpr size_t kSrvOffHeapCap = 6144;
+constexpr size_t kSrvRecordCap = 16384;  // our records of the game's shader views (live ones only: far below)
 bool focus_prepare(const Stream& s);
 Replay* acquire_replay();                         // under focus.lock
 void add_pending(List* gameList, Replay* r);      // under focus.lock

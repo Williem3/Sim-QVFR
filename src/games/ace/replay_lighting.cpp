@@ -652,8 +652,32 @@ void focus_fog_record(List* gameList, const Stream& s) {
         bool ownFog = false;
         float centre[2][2] = {};
         AcquireSRWLockExclusive(&focus.lock);
-        if (inj[0]->tables[5].ptr == sc[0]->tables[2].ptr && focus_fog_prepare(inj[0]->tables[5]) && focus.atmoPso[1] &&
-            focus.centresKnown && focus.gameGrid[0] && focus.gameGrid[1]) {
+        const bool sameTable = inj[0]->tables[5].ptr == sc[0]->tables[2].ptr;
+        const bool prepared = sameTable && focus_fog_prepare(inj[0]->tables[5]);
+        // Our grids made but ACE's current voxelGrid0 / 1 not known (ACE made them again after our rebuild): looked
+        // for again among its 3D views, every 30 frames.
+        static uint64_t gridLookFrame = 0;
+        if (prepared && (!focus.gameGrid[0] || !focus.gameGrid[1]) && focus.frame.load() - gridLookFrame >= 30) {
+            gridLookFrame = focus.frame.load();
+            for (const ComPtr<ID3D12Resource>& v : focus.views3d) {
+                const std::string n = debug_name(v.Get());
+                if ((n == "voxelGrid0" || n == "voxelGrid1") && !focus.gameGrid[n.back() - '0']) {
+                    focus.gameGrid[n.back() - '0'] = v;
+                    focus.fogResampleViews = false;  // the resampling's views of them written again
+                    logf("replay focus: fog: ACE's %s found again among its %zu 3D views", n.c_str(), focus.views3d.size());
+                }
+            }
+        }
+        if (!(prepared && focus.atmoPso[1] && focus.centresKnown && focus.gameGrid[0] && focus.gameGrid[1])) {
+            static int epoch = 0, count = 0;
+            if (miss_allowed(epoch, count, 2))
+                logf("replay focus: fog: not resampled (ACE's injection/scatter tables %s, our grids %s, atmosphere "
+                     "pipeline %s, centres %s, ACE's voxelGrid0 %s, voxelGrid1 %s; %zu 3D views known)",
+                     sameTable ? "match" : "differ", prepared ? "ready" : "not ready", focus.atmoPso[1] ? "yes" : "no",
+                     focus.centresKnown ? "known" : "not yet", focus.gameGrid[0] ? "known" : "missing",
+                     focus.gameGrid[1] ? "known" : "missing", focus.views3d.size());
+        }
+        if (prepared && focus.atmoPso[1] && focus.centresKnown && focus.gameGrid[0] && focus.gameGrid[1]) {
             if (!focus.fogResampleViews) {
                 inReplay = true;
                 for (int e = 0; e < 2; ++e) {
