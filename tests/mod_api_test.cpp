@@ -383,11 +383,15 @@ void structs_round_trip() {
     v.border = true;
     v.borderColor[2] = 0.5f;
     v.gaze = false;
+    v.sharpness = 0.45;
+    v.grade[0] = 1.5f;
+    v.grade[2] = 1002048.0f;
     a->live_view(v);
     check(rec.view.periphery == v.periphery && rec.view.focusX == v.focusX && rec.view.focusY == v.focusY &&
               rec.view.density == v.density && rec.view.feather == v.feather &&
               rec.view.cornerRadius == v.cornerRadius && rec.view.border == v.border &&
-              std::memcmp(rec.view.borderColor, v.borderColor, sizeof(v.borderColor)) == 0 && rec.view.gaze == v.gaze,
+              std::memcmp(rec.view.borderColor, v.borderColor, sizeof(v.borderColor)) == 0 && rec.view.gaze == v.gaze &&
+              rec.view.sharpness == v.sharpness && std::memcmp(rec.view.grade, v.grade, sizeof(v.grade)) == 0,
           "LiveView round-trips");
 
     for (int e = 0; e < 2; ++e) {
@@ -446,6 +450,14 @@ void sized_structs() {
     const SqvfrLiveView read = sqvfr::read_sized(&older);
     check(read.size == sizeof(SqvfrLiveView) && read.periphery == 0.5 && read.focusX == 0.3 && read.border == 0,
           "read_sized: the fields the size covers, zero past it");
+    SqvfrLiveView core200 = sqvfr::sized<SqvfrLiveView>();  // a 2.0.0 core's struct: no sharpness or grade yet
+    core200.gaze = 1;
+    core200.sharpness = 0.7;
+    core200.grade[0] = 2;
+    core200.size = static_cast<uint32_t>(offsetof(SqvfrLiveView, sharpness));
+    const SqvfrLiveView read200 = sqvfr::read_sized(&core200);
+    check(read200.gaze == 1 && read200.sharpness == 0 && read200.grade[0] == 0,
+          "read_sized: a 2.0.0 core's LiveView reads no sharpening and no colour correction");
     SqvfrLiveView none = sqvfr::read_sized(static_cast<const SqvfrLiveView*>(nullptr));
     check(none.size == sizeof(SqvfrLiveView) && none.periphery == 0, "read_sized of nothing: a zeroed struct");
 

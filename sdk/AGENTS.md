@@ -572,7 +572,7 @@ for your game. Turn one on only once your mod supports it:
 | `liveResolution` | resolution changes while playing (else: at the next launch) |
 | `helmet` | the helmet overlay |
 | `fovCrop` | the view crop |
-| `sharpening` | CAS sharpening and colour correction |
+| `sharpening` | CAS sharpening and colour correction (the core's compositor applies them; a mod composing its own box gets them in `SqvfrLiveView`'s `sharpness` and `grade`, since 2.0.1) |
 | `focusMask` | the focus mask (pixels outside the focus shape skipped) |
 | `eyeOff` | one eye off, for a player who sees with one eye (`host->eye_off` says which) |
 | `multiView` | NVIDIA multi-view rendering |

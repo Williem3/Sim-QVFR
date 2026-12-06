@@ -61,8 +61,8 @@ QVFR** starts the game once without it, and the Diagnostics page compares the tw
 | AMD FSR 3.1/4 (other cards) | ✅ | ❌ | ❌ | ❌ | ✅ | ❌ |
 | Frame generation | ✅ | ✅ | Soon | ❌ | Soon | ❌ |
 | Game Lighting Enhancement | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| CAS sharpening | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ |
-| Color correction | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ |
+| CAS sharpening | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Color correction | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | View crop and helmet overlay | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ |
 | GPU regulator | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ |
 
