@@ -61,6 +61,7 @@ struct ReplayFocusSettings {
     uint32_t saveCount = 3;
     bool allTargets = false;      // R2: replay every stereo scene list (depth, velocity, colour), not only depth-only ones
     bool tiles = false;           // R2b: the focus views' own light tiles (ACE's tileFrustums + tiledCulling replayed)
+    bool oitOwnTwins = false;     // the OIT composite makes its inputs' twins itself (replay_oit_own_twins)
     int fog = 0;                  // R2c: the focus views' own volumetric fog grids (needs `tiles`: its descriptors):
                                   // 1 ACE's fog passes replayed with focus constants; 2 ACE's grids resampled through
                                   // each focus box (its values, far scatter included, at the focus positions)

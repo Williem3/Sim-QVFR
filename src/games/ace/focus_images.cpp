@@ -47,6 +47,10 @@ simqvfr::ReplayFocusSettings read_switches(const FocusImagesStart& s) {
     f.allTargets = _wcsicmp(targets, L"all") == 0;
     f.tiles = read_uint(ini, L"replay_tiles", api) != 0;
     f.fog = static_cast<int>(read_uint(ini, L"replay_fog", api * 2));
+    // The OIT composite makes its inputs' twins itself when no list made them since a rebuild (7aa8bf7e). Off by
+    // default until a system crash at a main-menu settings apply with it on (settings7 run 2026-12-06 11:14,
+    // nvlddmkm 0x139) is ruled out or explained.
+    f.oitOwnTwins = read_uint(ini, L"replay_oit_own_twins", 0) != 0;
     f.shadows = static_cast<int>(read_uint(ini, L"replay_shadows", api));
     f.transparents = static_cast<int>(read_uint(ini, L"replay_transparents", api));
     f.costAb = read_uint(ini, L"replay_cost_ab", 0) != 0;

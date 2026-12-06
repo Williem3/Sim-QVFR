@@ -810,13 +810,12 @@ void forget_view_records(SIZE_T dest, UINT count) {
         return;
     const SIZE_T step = focus.srvIncrement;
     const auto drop = [](decltype(focus.srvInfo)::iterator it) {
-        // Our record may hold the last reference (the game let the resource go): it waits like everything else we let
-        // go of, as a replay recorded this frame may still read it.
-        if (ID3D12Resource* r = it->second.first.Get()) {
-            r->AddRef();
-            if (r->Release() <= 1)  // (the count before our AddRef: 1 is this record's alone)
-                retire(r);
-        }
+        // Our reference waits like everything else we let go of: a replay recorded this frame may still read the
+        // resource, and the game may release its own reference right after ours went (so even a record that isn't
+        // the last reference now is held until the GPU is past this frame). A use-after-free class bug is what a
+        // driver bugcheck like settings7's (nvlddmkm 0x139, a corrupted list at a live settings apply) can come from.
+        if (ID3D12Resource* r = it->second.first.Get())
+            retire(r);
         focus.srvOffNumber.erase(it->first);
         focus.srvInfo.erase(it);
         focus.srvForgotten.fetch_add(1, std::memory_order_relaxed);
