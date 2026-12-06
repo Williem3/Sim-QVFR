@@ -8,9 +8,14 @@
 #    keeps sim-qvfr.ini, profiles\, games\ and logs\, and removes its uninstall entry and shortcut.
 # 4. A second silent install with /COPYFROM=<a portable folder> copies its settings (sim-qvfr.ini, profiles\, games\),
 #    never its mods\ or program files, and leaves the portable folder as it was; /KEEPDATA=0 then removes everything.
+# 5. With -PreviousSetup <the last release's setup>: that release installed and used, then this setup run over it with no
+#    /DIR (as a user runs the new setup): it lands in the same folder, the program files are this package's, the
+#    settings, profiles, games\, logs\ and mods\ stay, Apps shows one entry with this version, and files the last release
+#    had that this one doesn't are listed (left behind: Inno Setup removes nothing it no longer ships).
 # Refuses to run while Sim-QVFR is installed for this user (the same AppId would be replaced, then removed).
 param([Parameter(Mandatory = $true)][string]$Setup,
-      [Parameter(Mandatory = $true)][string]$Stage)
+      [Parameter(Mandatory = $true)][string]$Stage,
+      [string]$PreviousSetup)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $appId = '{A15D5C86-8B48-4FC6-87CF-4C414F94F710}_is1'
@@ -103,6 +108,44 @@ try {
     Wait-Gone { Test-Path -LiteralPath $app }
     Check (-not (Test-Path -LiteralPath $app)) 'uninstall with /KEEPDATA=0 removes the whole folder'
     Check ((Test-Path (Join-Path $portable 'mods\scs\mod.json')) -and (Test-Path (Join-Path $portable 'sim-qvfr-launcher.exe'))) 'and never touches the portable folder'
+    # 5. The last release installed, then this setup run over it (an update by installer).
+    if ($PreviousSetup) {
+        $PreviousSetup = (Resolve-Path -LiteralPath $PreviousSetup).Path
+        if (Test-Path -LiteralPath $app) { Remove-Item -LiteralPath $app -Recurse -Force }
+        $p = Start-Process -FilePath $PreviousSetup -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER',
+                                                                      "/DIR=`"$app`"", '/TASKS=""') -PassThru -Wait
+        Check ($p.ExitCode -eq 0) "the last release installs ($(Split-Path -Leaf $PreviousSetup), exit $($p.ExitCode))"
+        $oldFiles = Files $app | Where-Object { $_ -notlike 'unins000.*' -and $_ -ne 'sim-qvfr.ini' }
+        $oldVersion = (Get-ItemProperty -LiteralPath $uninstallKey -ErrorAction SilentlyContinue).DisplayVersion
+        Add-Content -LiteralPath (Join-Path $app 'sim-qvfr.ini') -Value "`r`n[test]`r`nmine=1"
+        foreach ($f in 'profiles\Night.ini', 'games\lmu\sim-qvfr-lmu.ini', 'logs\session-1.log', 'mods\lmu\mod.json') {
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent (Join-Path $app $f)) | Out-Null
+            Set-Content -LiteralPath (Join-Path $app $f) -Value 'mine'
+        }
+        $p = Start-Process -FilePath $Setup -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER',
+                                                              "/LOG=`"$scratch\update.log`"") -PassThru -Wait
+        Check ($p.ExitCode -eq 0) "this setup over it exits 0 ($($p.ExitCode))"
+        $entry = Get-ItemProperty -LiteralPath $uninstallKey -ErrorAction SilentlyContinue
+        Check ($entry -and $entry.InstallLocation.TrimEnd('\') -eq $app) "it updates the same folder (Apps: $($entry.InstallLocation))"
+        $hashOk = $true
+        foreach ($f in $packaged) {
+            if ($f -eq 'sim-qvfr.ini') { continue }
+            $t = Join-Path $app $f
+            if (-not (Test-Path -LiteralPath $t) -or (Get-FileHash -LiteralPath (Join-Path $Stage $f)).Hash -ne (Get-FileHash -LiteralPath $t).Hash) { $hashOk = $false }
+        }
+        Check $hashOk "every program file is this package's ($($packaged.Count))"
+        Check ((Select-String -LiteralPath (Join-Path $app 'sim-qvfr.ini') -Pattern 'mine=1' -Quiet) -and
+               (Test-Path (Join-Path $app 'profiles\Night.ini')) -and (Test-Path (Join-Path $app 'games\lmu\sim-qvfr-lmu.ini')) -and
+               (Test-Path (Join-Path $app 'logs\session-1.log')) -and (Test-Path (Join-Path $app 'mods\lmu\mod.json'))) 'sim-qvfr.ini, profiles\, games\, logs\ and mods\ kept'
+        $want = (Get-Content -LiteralPath (Join-Path $Stage 'VERSION.txt') -ErrorAction SilentlyContinue | Select-Object -First 1)
+        Check ($entry -and $entry.DisplayVersion -ne $oldVersion) "Apps shows the new version ($oldVersion -> $($entry.DisplayVersion); VERSION.txt $want)"
+        $stale = @($oldFiles | Where-Object { $packaged -notcontains $_ })
+        Write-Host "note $($stale.Count) file(s) of the last release left behind$(if ($stale) { ': ' + ($stale -join ', ') })"
+        $p = Start-Process -FilePath (Join-Path $app 'unins000.exe') -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/KEEPDATA=0') -PassThru -Wait
+        Wait-Gone { Test-Path -LiteralPath $uninstallKey }
+        Wait-Gone { Test-Path -LiteralPath $app }
+        Check (-not (Test-Path -LiteralPath $uninstallKey)) 'and one uninstall removes it'
+    }
 } finally {
     if (Test-Path -LiteralPath $uninstallKey) {  # a failed run: its install removed, nothing of this user's touched
         $u = (Get-ItemProperty -LiteralPath $uninstallKey).UninstallString -replace '"', ''
