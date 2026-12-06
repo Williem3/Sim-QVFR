@@ -931,7 +931,8 @@ void focus_rebuild(const char* why) {
     focus.atmoRightMade = focus.atmoWideMade = focus.atmoRightBroken = false;
     for (ComPtr<ID3D12Resource>& r : focus.own)
         drop(r);
-    focus.ownMade = focus.ownBroken = false;
+    focus.ownMade = focus.ownBroken = focus.ownSkyMade = false;
+    eyeLive.skyNow.store(false, std::memory_order_relaxed);
     eyeLive.ownNow.store(false, std::memory_order_relaxed);  // (its frame end would take it off: before that, now)
     focus.ownAtmoFrame = focus.ownFogFrame = UINT64_MAX;
     focus.atmoRightFrame = focus.atmoWideFrame = UINT64_MAX;
@@ -1488,7 +1489,11 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
         params[44] = params[45] = params[46] = params[47] = 0;
         if (ownOn)
             copies(lefts);
-        if (skyRightOn) {
+        if (ownOn && eyeLive.skyNow.load(std::memory_order_relaxed)) {
+            // fix C: ACE's right eye draws its sky from its own (eye 1's) maps: ours, the right box's eye-1 sky maps
+            params[26] = focus.slotFirst + 40 + 6 - focus.baseIndex;
+            params[27] = focus.slotFirst + 40 + 7 - focus.baseIndex;
+        } else if (skyRightOn) {
             params[26] = focus.slotFirst + kRightMapSrv + 2 - focus.baseIndex;
             params[27] = focus.slotFirst + kRightMapSrv + 3 - focus.baseIndex;
         }

@@ -160,9 +160,10 @@ struct Stream {
     float eyeBias = 0;                         // the periphery texture bias this list records with (0: off), taken with it
     bool eyeFix = false;                       // the right eye's previous projection corrected (fixNow), taken with it
     bool eyeOwn = false;                       // the right eye's own haze (ownNow), taken with it
+    bool eyeSky = false;                       // and its own sky (skyNow), taken with it
     struct EyePatch {
         D3D12_GPU_VIRTUAL_ADDRESS from, to;
-        int mode;    // 0 pass constants (8: the sky's, without the own haze), 1 tile culling, 2 normal reconstruction, 3 deferred shadows, 4 velocity packing
+        int mode;    // 0 pass constants (8: the sky's, without the own haze; 9: the sky's right half, eye 1's sky maps), 1 tile culling, 2 normal reconstruction, 3 deferred shadows, 4 velocity packing
         float w, h;  // mode 0: the list's live view size
     };
     std::vector<EyePatch> eyePatches;
@@ -228,6 +229,7 @@ struct Stream {
         eyeBias = 0;
         eyeFix = false;
         eyeOwn = false;
+        eyeSky = false;
         eyePatches.clear();
     }
     template <class T> void put(const T& v) {
@@ -424,6 +426,7 @@ struct Focus {
     ComPtr<ID3D12PipelineState> atmoPso[2];  // 2D, 3D
     ComPtr<ID3D12Resource> atmo[8];
     ID3D12Resource* atmoGame[8] = {};
+    D3D12_SHADER_RESOURCE_VIEW_DESC atmoGameView[8] = {};  // ACE's own views of them
     float eyeCentre[2][2] = {};
     // The focus box's centre off each eye's forward axis, in the eye's NDC (the gaze): asked for by the layer
     // (replay_probe_set_gaze), taken at the frame's end for the next frame's lists (every pass of a frame uses one
@@ -466,6 +469,9 @@ struct Focus {
     ComPtr<ID3D12Resource> own[6];
     ComPtr<ID3D12PipelineState> sbsPso;
     bool ownMade = false, ownBroken = false;
+    // Fix C (the right eye's own sky): ACE's eye-1 sky maps (atmoGame[6], [7]) at kOwnAceSkySrv, + 1 in ACE's own heap
+    // (our reserved block, watched); ACE's stereo sky draw drawn per half, the right half's constants naming them.
+    bool ownSkyMade = false;
     std::atomic<uint64_t> ownAtmoFrame{UINT64_MAX}, ownFogFrame{UINT64_MAX};
     ComPtr<ID3D12PipelineState> atmoGridPso;
     ComPtr<ID3D12Resource> atmoGridConstants;
@@ -678,6 +684,8 @@ struct EyeLive {
     // stereo scene draws read our copy.
     std::atomic<bool> rightFlipY{false}, fixNow{false};
     std::atomic<bool> ownNow{false};  // the right eye's own haze in effect (focus_right_own_on, taken at a frame's end)
+    std::atomic<bool> skyNow{false};  // and its own sky (fix C: ACE's stereo sky draw per half)
+    std::atomic<uint64_t> skySplits{0};  // ACE's sky draws drawn per half
     std::atomic<uint64_t> stereoOther{0};  // stereo draws with root 1 bound outside ACE's scene root (not ours)
     std::atomic<uint64_t> fixDraws{0};  // stereo scene draws that read our copy for it alone (eye_apply)
     // Detailed logs: ACE's pass constants as given and as our copy has them, for one list a frame over kDumps frames

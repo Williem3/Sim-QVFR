@@ -145,7 +145,7 @@ const Twin* focus_tiles_prepare(const Stream::TileDispatch& frustums) {
             replay_mirror_reserve(focus.gameHeap.Get(), 0, focus.slotFirst, kTileSlots);
             // The right eye's own haze writes three of ours into ACE's own heap too: watched from here, so that an ACE
             // write there (its range full after several loads) turns it off.
-            replay_mirror_watch(focus.slotFirst + kOwnAceSrv, 3);
+            replay_mirror_watch(focus.slotFirst + kOwnWatch, kOwnWatchCount);
             logf("replay mirror: our focus lists run on the mirror of ACE's heap (%u descriptors); our slots %u..%u reserved "
                  "in it, ACE's writes there kept in its own heap",
                  focus.heapSize, focus.slotFirst, focus.slotFirst + kTileSlots - 1);
@@ -1010,6 +1010,7 @@ bool focus_atmo_prepare() {
             if (!game[m] && n == std::string(kAtmoNames[m % 4]) + std::to_string(m / 4)) {
                 game[m] = info.first.Get();
                 views[m] = info.second;
+                focus.atmoGameView[m] = info.second;
             }
     }
     for (int m = 0; m < 8; ++m)
@@ -1241,7 +1242,7 @@ bool focus_own_prepare() {
     if (focus.ownBroken || !focus.atmoMade || !focus.fogMade || !focus.sbsPso || !focus.mirror || !focus.gameGrid[0] ||
         !focus.atmoGame[0] || !focus.atmoGame[1] || !focus.fogGrid[0] || !focus.fogUavFirst)
         return false;
-    if (replay_mirror_watch_hits() & 7) {
+    if ((replay_mirror_watch_hits() >> (kOwnAceSrv - kOwnWatch)) & 7) {
         logf("replay focus: right eye's own haze: ACE already uses our slots %u..%u in its own heap: not made (fix A's "
              "match stays)",
              focus.slotFirst + kOwnAceSrv, focus.slotFirst + kOwnAceSrv + 2);
@@ -1290,6 +1291,18 @@ bool focus_own_prepare() {
         log_line("replay focus: right eye's own haze: the side-by-side maps could not be made; fix A's match stays");
         focus.ownBroken = true;
         return false;
+    }
+    // Fix C: ACE's eye-1 sky maps, ACE's own view of each, into ACE's heap (unless ACE has written there already).
+    if (!(replay_mirror_watch_hits() & 3) && focus.atmoGame[6] && focus.atmoGame[7]) {
+        replay_mirror_our_write(true);
+        for (int k = 0; k < 2; ++k)
+            srvViewOriginal(device.Get(), focus.atmoGame[6 + k], &focus.atmoGameView[6 + k],
+                            ace_cpu(focus.slotFirst + kOwnAceSkySrv + k));
+        replay_mirror_our_write(false);
+        focus.ownSkyMade = true;
+        logf("replay focus: right eye's own sky: ACE's eye-1 sky maps at bindless %u, %u in its own heap (its stereo sky "
+             "draw's right half reads them)",
+             focus.slotFirst + kOwnAceSkySrv - focus.baseIndex, focus.slotFirst + kOwnAceSkySrv + 1 - focus.baseIndex);
     }
     const D3D12_RESOURCE_DESC a = focus.own[0]->GetDesc(), f = focus.own[4]->GetDesc();
     logf("replay focus: right eye's own haze: side-by-side maps made: haze %llux%ux%u, fog %llux%ux%u; ACE's at bindless "

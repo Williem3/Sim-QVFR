@@ -105,18 +105,21 @@ float4 row(uint r) {
     // (84.z doubled): ACE's own shaders read them at (pos - 84.xy) / 84.zw, so each eye's half reads its own eye's
     // data instead of eye 0's clamped last column. (The sky's copies leave sbs 0: its screen clouds read the screen uv
     // when 84.z equals the target's width, 38.x.)
-    if (sbs.w != 0 && src[112].z != 0) {
+    if (sbs.w == 1 && src[112].z != 0) {
         if (i == 84) v.z = 2 * v.z;
         if (i == 73) { v.y = asfloat(sbs.x); v.z = asfloat(sbs.y); }
         if (i == 76) v.w = asfloat(sbs.z);
     }
+    // sbs.w 2 (the right eye's own sky, fix C): the right half of a stereo sky draw drawn again with these constants:
+    // the sky maps (75.x in-scatter, 75.y out-scatter) eye 1's, which the sky shader reads at its eye's own uv.
+    if (sbs.w == 2 && i == 75) { v.x = asfloat(sbs.x); v.y = asfloat(sbs.y); }
     dst.Store4(i * 16, asuint(v));
 }
 )";
 
 // kPatchShader's Params as 32-bit values, at HLSL's packing (a vector never straddles a 16-byte register): 0-3 the
 // floats, 4-11 from, 12-19 to, 20 fogSrv, 21 shadowSrv, 22 flipRightY, 23 rawCopy, 24-27 atmo0, 28-31 atmo1, 32 blurSrv, 33
-// fogSrv1, 34 eyeMode, 35 mipBias, 36-39 gaze, 40-43 gazePrev, 44-47 sbs (in, out, fog, on).
+// fogSrv1, 34 eyeMode, 35 mipBias, 36-39 gaze, 40-43 gazePrev, 44-47 sbs (in, out, fog, 1 on; or sky in, sky out, -, 2).
 constexpr UINT kPatchParams = 48;
 // ACE's tyre shaders have no single-pass-stereo variant (the vertex shader takes no instance id and writes no viewport
 // index; 16:43 capture): the pass constants copied with the right eye's matrices in the left eye's rows, for a second
@@ -181,6 +184,9 @@ constexpr UINT kWideFactor = 4;  // the wide 3D maps: this many columns per colu
 // kOwnFocusSrv + 1 (in, out) and kOwnFocusFogSrv. UAVs in the fog UAV block (focus.fogUavFirst + kOwnUav + k, k 0-5:
 // ACE's in, out, our in, out, ACE's fog, our fog).
 constexpr UINT kOwnAceSrv = 156, kOwnFocusSrv = 128, kOwnFocusFogSrv = 159, kOwnUav = 12;
+// Fix C: ACE's eye-1 sky maps' SRVs in ACE's own heap only (the mirror keeps fix A's wide maps there). The watch covers
+// kOwnWatch..kOwnAceSrv + 2: bit 0, 1 these, bits 6-8 kOwnAceSrv's.
+constexpr UINT kOwnAceSkySrv = 150, kOwnWatch = 150, kOwnWatchCount = 9;
 // One eye's 3D map into its half of a side-by-side one (u0 at x = off).
 constexpr char kSideBySideShader[] = R"(
 cbuffer P : register(b0) { uint off; uint sx; uint sy; uint sz; };

@@ -1401,6 +1401,7 @@ HRESULT STDMETHODCALLTYPE resetHook(List* list, ID3D12CommandAllocator* allocato
         s->eyeBias = eyeLive.biasNow.load(std::memory_order_relaxed);
         s->eyeFix = eyeLive.fixNow.load(std::memory_order_relaxed);
         s->eyeOwn = eyeLive.ownNow.load(std::memory_order_relaxed);
+        s->eyeSky = eyeLive.skyNow.load(std::memory_order_relaxed);
     }
     if (probeMode == 3 && !focusActive.load(std::memory_order_relaxed)) {
         s->active = false;  // cost A/B off: the hooks pass straight through (no recording)
@@ -2415,6 +2416,64 @@ void note_sky_draw(Stream* s) {
         std::find(s->skyTables.begin(), s->skyTables.end(), s->gfxTables[4].ptr) == s->skyTables.end())
         s->skyTables.push_back(s->gfxTables[4].ptr);
 }
+// Fix C, the right eye's own sky: ACE's stereo sky draw (reading our constants copy, mode 8) drawn per half in its own
+// list: the left eye's half as it is, the right eye's half again with the copy naming eye 1's sky maps (mode 9). ACE's
+// sky shader reads ONE pair of sky maps (eye 0's) at each eye's own screen uv: its right eye showed eye 0's sky
+// gradient at the wrong place (left / right 1.17-1.19 on the sky, bright3 run). True when it drew.
+template <class Draw> bool ace_sky_split(List* l, Stream* s, Draw draw) {
+    if (!s->eyeSky || !s->skyBound || !s->eyeCbv1 || s->vpN != 2 || !s->gfxCbvs[kPassConstantsRoot] ||
+        s->gfxRoot != s->cbv1Root)
+        return false;
+    const EyeNow now = eye_now(s->eyeState);
+    const float fx = s->eyeScaled ? now.fx : 1.0f, fy = s->eyeScaled ? now.fy : 1.0f;
+    D3D12_RECT half[2];
+    for (int k = 0; k < 2; ++k) {
+        const D3D12_VIEWPORT& v = s->vpAll[k];
+        half[k] = {static_cast<LONG>(std::floor(v.TopLeftX * fx)), static_cast<LONG>(std::floor(v.TopLeftY * fy)),
+                   static_cast<LONG>(std::ceil((v.TopLeftX + v.Width) * fx)),
+                   static_cast<LONG>(std::ceil((v.TopLeftY + v.Height) * fy))};
+        if (k < static_cast<int>(s->scN)) {  // within ACE's own (scaled as eye_apply scales it)
+            const D3D12_RECT& g = s->scAll[k];
+            half[k].left = std::max(half[k].left, static_cast<LONG>(std::floor(g.left * fx)));
+            half[k].top = std::max(half[k].top, static_cast<LONG>(std::floor(g.top * fy)));
+            half[k].right = std::min(half[k].right, static_cast<LONG>(std::ceil(g.right * fx)));
+            half[k].bottom = std::min(half[k].bottom, static_cast<LONG>(std::ceil(g.bottom * fy)));
+        }
+    }
+    const D3D12_RECT none{0, 0, 0, 0};
+    const D3D12_RECT left[2] = {half[0], none}, right[2] = {none, half[1]};
+    const float w = s->vpAll[0].Width * fx, h = s->vpAll[0].Height * fy;
+    const bool was = inReplay;
+    inReplay = true;
+    scissorsOriginal(l, 2, left);
+    draw();
+    cbvOriginal(l, kPassConstantsRoot, eye_slot(s, s->gfxCbvs[kPassConstantsRoot], 9, w, h));
+    scissorsOriginal(l, 2, right);
+    draw();
+    cbvOriginal(l, kPassConstantsRoot, eye_slot(s, s->gfxCbvs[kPassConstantsRoot], 8, w, h));
+    // the scissors back: ACE's, or ours as eye_apply scaled them
+    if (s->eyeScaled && s->scN) {
+        D3D12_RECT sc[4];
+        for (UINT i = 0; i < s->scN; ++i)
+            sc[i] = {static_cast<LONG>(std::floor(s->scAll[i].left * now.fx)), static_cast<LONG>(std::floor(s->scAll[i].top * now.fy)),
+                     static_cast<LONG>(std::ceil(s->scAll[i].right * now.fx)),
+                     static_cast<LONG>(std::ceil(s->scAll[i].bottom * now.fy))};
+        scissorsOriginal(l, s->scN, sc);
+    } else if (s->scN) {
+        scissorsOriginal(l, s->scN, s->scAll);
+    } else {
+        s->eyeDirty = true;
+    }
+    inReplay = was;
+    eyeLive.skySplits.fetch_add(1, std::memory_order_relaxed);
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true))
+        logf("replay eye: right eye's own sky: ACE's stereo sky draw drawn per half (left %ld..%ld, right %ld..%ld), the "
+             "right half from eye 1's sky maps",
+             half[0].left, half[0].right, half[1].left, half[1].right);
+    return true;
+}
+
 void STDMETHODCALLTYPE drawHook(List* l, UINT a, UINT b, UINT c, UINT d) {
     if (Stream* s = stream_of(l)) {
         HookTimer t(s);
@@ -2441,6 +2500,8 @@ void STDMETHODCALLTYPE drawHook(List* l, UINT a, UINT b, UINT c, UINT d) {
             s->shadowDraws.push_back(sd);
         }
         eye_apply(l, s);
+        if (ace_sky_split(l, s, [&] { drawOriginal(l, a, b, c, d); }))
+            return;
     }
     drawOriginal(l, a, b, c, d);
 }
@@ -2454,6 +2515,8 @@ void STDMETHODCALLTYPE drawIndexedHook(List* l, UINT a, UINT b, UINT c, INT d, U
                         focus.tyrePso && !s->computeRoot);
         note_sky_draw(s);
         eye_apply(l, s);
+        if (ace_sky_split(l, s, [&] { drawIndexedOriginal(l, a, b, c, d, e); }))
+            return;
         // ACE's tyres in a stereo list (one instance: the left eye only): again for the right eye, in ACE's own list.
         if (b == 1 && s->vpCount == 2 && focus.settings.tyres) {  // diagnostics: what a one-instance stereo-list draw met
             static std::atomic<int> logged{0};
@@ -2524,6 +2587,8 @@ void STDMETHODCALLTYPE indirectHook(List* l, ID3D12CommandSignature* sig, UINT m
         census_draw(s, 2, max, 0, false);
         note_sky_draw(s);
         eye_apply(l, s);
+        if (ace_sky_split(l, s, [&] { indirectOriginal(l, sig, max, args, argsOffset, count, countOffset); }))
+            return;
     }
     indirectOriginal(l, sig, max, args, argsOffset, count, countOffset);
 }
@@ -3187,7 +3252,8 @@ void replay_probe_frame_end() {
                      fixNext ? "on" : "off");
             {  // The right eye's own haze (fix B): asked, its copies made last frame or this one, ACE's slots still ours.
                 const auto recent = [ended](uint64_t f) { return f != UINT64_MAX && f + 2 >= ended; };
-                const uint64_t hits = replay_mirror_watch_hits() & 7;
+                const uint64_t watched = replay_mirror_watch_hits();
+                const uint64_t hits = (watched >> (kOwnAceSrv - kOwnWatch)) & 7;
                 static bool hitSaid = false;
                 if (hits && focus.ownMade && !hitSaid) {
                     hitSaid = true;
@@ -3209,6 +3275,17 @@ void replay_probe_frame_end() {
                 const bool ownNext = whyOwn == 0;
                 static int whyOwnSaid = -1;
                 eyeLive.ownNow.store(ownNext, std::memory_order_relaxed);
+                // Fix C, the right eye's own sky: with the own haze, ACE's eye-1 sky maps' views in its heap still ours.
+                const bool skyNext = ownNext && focus.ownSkyMade && !(watched & 3);
+                if (skyNext != eyeLive.skyNow.exchange(skyNext, std::memory_order_relaxed))
+                    logf("replay eye: right eye's own sky %s (frame %llu)",
+                         skyNext ? "ON: ACE's stereo sky draw drawn per half, the right half from eye 1's sky maps"
+                         : (watched & 3) ? "off: ACE wrote its own descriptors over our sky map views"
+                                         : "off",
+                         static_cast<unsigned long long>(ended));
+                if (ended % 900 == 0 && skyNext)
+                    logd("replay eye: right eye's own sky: %.2f of ACE's sky draws a frame drawn per half",
+                         eyeLive.skySplits.exchange(0) / 900.0);
                 if (whyOwn != whyOwnSaid) {
                     whyOwnSaid = whyOwn;
                     static const char* const kWhyOwn[] = {
