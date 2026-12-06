@@ -203,14 +203,17 @@ inline const char* framegen_log_line(FramegenBlock b) {
 //   fps"): over the last kAutoFullWindow frames (~1 s), or by kAutoBurstMargin more over the last kAutoBurstWindow (a
 //   burst of missed refreshes; it scales with the setting, so a player who set it low rides out dips). No hold: a
 //   missed refresh is visible.
-// - At 2x, the full rate when the full rate's predicted delivered share, min(1, a refresh / the game's need) with the
-//   need the larger of CPU and GPU at the 90th percentile of the last kAutoTwoXWindow frames, reaches the return
-//   threshold: belowShare x (1 + headroomShare), the headroom a margin over the kick-in so the full rate it returns to
-//   sits above it (a player who set "2x below 55%" runs a game at 80% at the full rate). Where that threshold reaches
-//   100% (the setting asks for the refresh held, as at the defaults 90-95% / 25%), the refresh held with the headroom
-//   spare: the need under (1 - headroomShare) of a refresh, the rule before trim2 unchanged. At least kAutoHoldNs since
-//   the last switch and the backoff since the last fall back. The predicted share is over the kick-in by the margin,
-//   so the two rules don't flap on each other; the backoff catches a prediction that was wrong.
+// - At 2x, the full rate when the full rate's predicted delivered share, the refresh / the game's need (read as a need,
+//   so a threshold over 100% still means something) with the need the larger of CPU and GPU at the 90th percentile of
+//   the last kAutoTwoXWindow frames, reaches the return threshold: belowShare x (1 + headroomShare), the headroom a margin over the kick-in so the full rate it
+//   returns to sits above it (a player who set "2x below 55%" runs a game at 80% at the full rate). Put as a need: under
+//   a refresh / (belowShare x (1 + headroomShare)), 9.66 ms of 11.1 at 92% / 25% (90 Hz), 12.1 of 13.9 at 72 Hz. Before
+//   2.0.1 a threshold of 100% or more was capped at "the refresh held with the headroom spare" (the need under
+//   (1 - headroomShare) of a refresh: 8.33 ms at 90 Hz) while the kick-in only fires over a refresh / belowShare (12.1
+//   ms): a game needing 8.4 to 12 ms held 90 Hz at the full rate but, once at 2x, never returned (a user's report: fine at
+//   72 Hz, stuck at 2x at 90 until the kick-in was lowered and raised again). At least kAutoHoldNs since the last switch
+//   and the backoff since the last fall back. The return sits over the kick-in by the margin, so the two rules don't flap
+//   on each other; the backoff catches a prediction that was wrong.
 // - Backoff: a full-rate stretch shorter than kAutoShortFullNs that fell back doubles the wait before the next try
 //   (kAutoBackoffNs to kAutoBackoffMaxNs); a long one resets it.
 // - Loading and menus: an interval past kAutoStallPeriods periods isn't counted, and nothing switches on it.
@@ -236,22 +239,22 @@ public:
     int64_t cycleNs = 0;
 
     Mode mode() const { return mode_; }
-    // The return threshold: belowShare x (1 + headroomShare); 1.0 or more means the refresh held with the headroom spare.
+    // The return threshold: belowShare x (1 + headroomShare), as a share of the refresh the full rate is predicted to
+    // deliver (over 1.0: the refresh held with that much to spare).
     double return_share() const { return belowShare * (1.0 + headroomShare); }
-    bool return_holds_refresh() const { return return_share() >= 1.0; }
-    // The full rate again from 2x: the need (the larger of CPU and GPU at the 90th percentile) against a refresh.
-    bool return_ok(int64_t needNs, int64_t periodNs) const {
-        if (periodNs <= 0)
-            return false;
-        if (return_holds_refresh())
-            return needNs < static_cast<int64_t>((1.0 - headroomShare) * static_cast<double>(periodNs));
-        return predicted_share(needNs, periodNs) >= return_share();
+    // The full rate again from 2x: the need (the larger of CPU and GPU at the 90th percentile) under a refresh / the
+    // return threshold.
+    int64_t return_need_ns(int64_t periodNs) const {
+        return static_cast<int64_t>(static_cast<double>(periodNs) / return_share());
     }
+    bool return_ok(int64_t needNs, int64_t periodNs) const { return periodNs > 0 && needNs < return_need_ns(periodNs); }
     static double predicted_share(int64_t needNs, int64_t periodNs) {
         return needNs > 0 ? std::min(1.0, static_cast<double>(periodNs) / static_cast<double>(needNs)) : 1.0;
     }
     // The last predicted share read at 2x (its window full), -1 before one or at the full rate.
     double last_predicted_share() const { return mode_ == Mode::TwoX ? predicted_ : -1.0; }
+    // The last need p90 read at 2x (its window full; the larger of CPU and GPU), -1 before one or at the full rate.
+    double last_need_p90_ms() const { return mode_ == Mode::TwoX ? needP90Ms_ : -1.0; }
     // The settings changed (the menu, the sweep): the backoff starts over, so the new setting is tried after the hold.
     void settings_changed() { backoffNs_ = 0; }
     double interval_p50_ms() const { return static_cast<double>(interval_p50()) / 1e6; }
@@ -319,12 +322,10 @@ public:
         s.gpuP90Ms = static_cast<double>(gpu) / 1e6;
         s.needP90Ms = std::max(s.cpuP90Ms, s.gpuP90Ms);
         predicted_ = predicted_share(std::max(cpu, gpu), periodNs);
+        needP90Ms_ = s.needP90Ms;
         s.predictedShare = predicted_;
         if (return_ok(std::max(cpu, gpu), periodNs) && nowNs - sinceNs_ >= kAutoHoldNs && nowNs - sinceNs_ >= backoffNs_)
-            switch_to(Mode::Full, nowNs,
-                      return_holds_refresh() ? "the game's need fits a refresh with the headroom"
-                                             : "the full rate's predicted share over the kick-in by the headroom",
-                      s);
+            switch_to(Mode::Full, nowNs, "the game's need under a refresh / (kick-in x (1 + headroom))", s);
         return s;
     }
 
@@ -333,7 +334,7 @@ private:
         s.intervalP50Ms = static_cast<double>(interval_p50()) / 1e6;
         mode_ = to;
         if (to == Mode::TwoX)
-            predicted_ = -1;  // read again once the 2x window fills
+            predicted_ = needP90Ms_ = -1;  // read again once the 2x window fills
         sinceNs_ = nowNs;
         needCount_ = intervalCount_ = 0;
         ++time_.switches;
@@ -351,7 +352,7 @@ private:
         return v[n / 2];
     }
     Mode mode_ = Mode::TwoX;
-    double predicted_ = -1;
+    double predicted_ = -1, needP90Ms_ = -1;
     int64_t lastNs_ = 0, sinceNs_ = 0, backoffNs_ = 0;
     std::array<int64_t, kAutoFullWindow> recent_{};
     uint64_t recentCount_ = 0;

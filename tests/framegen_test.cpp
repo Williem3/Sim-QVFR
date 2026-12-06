@@ -899,7 +899,7 @@ int SIM_QVFR_TEST_MAIN() {
     }
     {  // Automatic on one thread (LMU's path: the need is the interval less the time held in xrWaitFrame,
        // framegen_cpu_need(false, ...)), 90 Hz. At 2x the pacing holds the game to two refreshes, the hold the rest.
-       // The defaults (95 / 25 in the code, 90 / 25 in the packages): the return as before trim2 (under 8.33 ms of 11.1).
+       // The defaults (95 / 25 in the code, 90 / 25 in the packages): the return under 11.1 / (kick-in x 1.25).
        // "2x below 55%", headroom 10%: a game needing 13 ms (77 fps of 90) runs at the full rate.
         const auto run = [](double below, double headroom, int64_t work) {
             FramegenAutomatic a;
@@ -914,9 +914,13 @@ int SIM_QVFR_TEST_MAIN() {
             }
             return a.mode() == FramegenAutomatic::Mode::Full;
         };
-        check(run(0.90, 0.25, 8'000'000) && !run(0.90, 0.25, 8'500'000) && run(0.95, 0.25, 8'000'000) &&
-                  !run(0.95, 0.25, 9'000'000),
-              "Automatic, one thread (LMU-like) at the defaults: the full rate under 8.33 ms of 11.1, as before");
+        check(run(0.90, 0.25, 9'500'000) && !run(0.90, 0.25, 10'200'000) && run(0.95, 0.25, 9'000'000) &&
+                  !run(0.95, 0.25, 9'600'000),
+              "Automatic, one thread (LMU-like) at the defaults: the full rate under 9.88 ms (90%) / 9.36 ms (95%) of 11.1");
+        // The 2.0.1 report: "2x below 92%" / 25%, a game needing 9.5 ms. It holds 90 Hz (86% of a refresh, the kick-in
+        // fires only over 12.1 ms) and must leave 2x; before 2.0.1 the return wanted under 8.33 ms and it stayed at 2x
+        // for good (fine at 72 Hz, where 75% of a refresh is 10.4 ms).
+        check(run(0.92, 0.25, 9'500'000), "Automatic, one thread, 92%/25% at 90 Hz: a 9.5 ms game leaves 2x");
         check(run(0.55, 0.10, 13'000'000) && run(0.55, 0.10, 17'000'000) && !run(0.55, 0.10, 19'000'000),
               "Automatic, one thread, 55%/10%: 13 and 17 ms the full rate (85%, 65%), 19 ms (58%) stays at 2x");
     }
@@ -957,7 +961,7 @@ int SIM_QVFR_TEST_MAIN() {
             check(a.mode() == FramegenAutomatic::Mode::Full && sw == 1,
                   "Automatic: a light game goes to the full rate and stays there while it holds it");
         }
-        {  // A heavy game (work 12 ms of a 13.9 ms refresh, over the 75% target): stays at 2x.
+        {  // A heavy game (work 12 ms of a 13.9 ms refresh, over the return's 11.7 ms at 95% / 25%): stays at 2x.
             FramegenAutomatic a;
             int64_t now = 0;
             int sw = 0;
@@ -1015,7 +1019,8 @@ int SIM_QVFR_TEST_MAIN() {
             }
             check(a.mode() == FramegenAutomatic::Mode::TwoX && sw == 2, "Automatic at 60 fps of 72: under 60 for a second: 2x");
         }
-        {  // The headroom's edges: at 10% the full rate with a need of 12 ms of 13.9; at 50% not with 8 ms, yes with 6.
+        {  // The headroom's edges: at 10% the full rate with a need of 12 ms of 13.9; at 50% (return under 9.75 ms) not
+           // with 10 ms, yes with 6.
             FramegenAutomatic a;
             a.headroomShare = 0.10;
             int64_t now = 0;
@@ -1025,8 +1030,8 @@ int SIM_QVFR_TEST_MAIN() {
             FramegenAutomatic b;
             b.headroomShare = 0.50;
             now = 0, sw = 0;
-            drive(b, now, 72 * 10, P, 8'000'000, 8'000'000, sw);
-            check(b.mode() == FramegenAutomatic::Mode::TwoX, "Automatic, 50% headroom: 8 ms of 13.9 stays at 2x");
+            drive(b, now, 72 * 10, P, 10'000'000, 10'000'000, sw);
+            check(b.mode() == FramegenAutomatic::Mode::TwoX, "Automatic, 50% headroom: 10 ms of 13.9 stays at 2x");
             drive(b, now, 72 * 10, P, 6'000'000, 6'000'000, sw);
             check(b.mode() == FramegenAutomatic::Mode::Full, "Automatic, 50% headroom: 6 ms is the full rate");
         }
@@ -1062,24 +1067,26 @@ int SIM_QVFR_TEST_MAIN() {
             int swb = 0;
             drive(b, now, 72 * 30, 15'500'000, 15'500'000, 9'000'000, swb);
             check(a.mode() == FramegenAutomatic::Mode::Full && b.mode() == FramegenAutomatic::Mode::TwoX &&
-                      !a.return_holds_refresh() && std::abs(a.return_share() - 0.9375) < 1e-9,
+                      std::abs(a.return_share() - 0.9375) < 1e-9,
                   "Automatic 75%/25%: 14.5 ms (predicted 96%) the full rate, 15.5 ms (90%) stays at 2x");
         }
-        {  // The defaults (90 or 95 / 25) reach the refresh held: the rule before trim2, unchanged (the need under 75%
-           // of a refresh, 10.4 ms at 72 Hz).
-            bool same = true;
-            for (const double below : {0.90, 0.95, 0.85}) {
-                for (const int64_t need : {9'000'000ll, 10'300'000ll, 10'500'000ll, 12'000'000ll, 13'000'000ll}) {
+        {  // A threshold over 100% (the defaults, 90-95 / 25) is one rule with the rest since 2.0.1: the need under a
+           // refresh / (kick-in x (1 + headroom)), 12.1 ms of 13.9 at 92% / 25%. Before, it was capped at the need under
+           // 75% of a refresh (10.4 ms), far under the kick-in's 15.1 ms: a game between held the refresh at the full
+           // rate but never left 2x.
+            bool ok = true;
+            for (const double below : {0.90, 0.92, 0.95, 0.85}) {
+                for (const int64_t need : {9'000'000ll, 10'300'000ll, 10'500'000ll, 11'500'000ll, 12'000'000ll, 13'000'000ll}) {
                     FramegenAutomatic a;
                     a.belowShare = below;
                     int64_t now = 0;
                     int sw = 0;
                     drive(a, now, 72 * 20, P, need, need, sw);
-                    const bool before = need < static_cast<int64_t>(0.75 * P);  // the rule before trim2
-                    same = same && a.return_holds_refresh() && (a.mode() == FramegenAutomatic::Mode::Full) == before;
+                    const bool expect = static_cast<double>(need) < static_cast<double>(P) / (below * 1.25);
+                    ok = ok && (a.mode() == FramegenAutomatic::Mode::Full) == expect;
                 }
             }
-            check(same, "Automatic at 85-95% / 25%: the return exactly as before trim2 (need under 75% of a refresh)");
+            check(ok, "Automatic at 85-95% / 25%: the full rate again with the need under a refresh / (kick-in x 1.25)");
         }
         {  // A settings change starts the backoff over: a borderline scene backed off to a minute, then the player lowers
            // the kick-in and it's tried after the 5 s hold, not the minute.
