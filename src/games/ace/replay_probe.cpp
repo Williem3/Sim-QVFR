@@ -5,6 +5,7 @@
 #include <intrin.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -1184,9 +1185,28 @@ bool is_back_buffer(ID3D12Resource* resource) {
     return resource && SUCCEEDED(resource->GetPrivateData(kBackBufferTag, &size, &tag));
 }
 
+// The game's target views of its OIT targets (oitAccumulation / oitReveal), for the "OIT target list" line: which of
+// its lists draw into them and which path each takes. settings4 run 2026-12-06 10:26: their twins were made once at
+// the start and never again after a live settings change (the msaa / velocity / flags twins were), so the OIT
+// composite stayed off. Lock-free: compared at every list's Close.
+std::array<std::atomic<SIZE_T>, 8> oitRtvs{};
+std::atomic<unsigned> oitRtvNext{0};
+bool binds_oit_target(const Stream& s) {
+    for (const SIZE_T h : s.targets)
+        for (const auto& o : oitRtvs)
+            if (h && o.load(std::memory_order_relaxed) == h)
+                return true;
+    return false;
+}
+
 void note_view(ID3D12Resource* resource, DXGI_FORMAT format, D3D12_CPU_DESCRIPTOR_HANDLE handle, bool depth) {
     if (!resource || inReplay || is_back_buffer(resource))
         return;
+    if (!depth && debug_name(resource).rfind("oit", 0) == 0) {
+        oitRtvs[oitRtvNext.fetch_add(1) % oitRtvs.size()].store(handle.ptr, std::memory_order_relaxed);
+        logd("replay focus: the game made a target view of its %s (%llux%u)", debug_name(resource).c_str(),
+             static_cast<unsigned long long>(resource->GetDesc().Width), resource->GetDesc().Height);
+    }
     AcquireSRWLockExclusive(&focus.lock);
     ViewInfo& v = focus.views[handle.ptr];
     if (v.resource && v.resource.Get() != resource && focus.twins.count(v.resource.Get()))
@@ -1657,6 +1677,21 @@ HRESULT STDMETHODCALLTYPE closeHook(List* list) {
             std::any_of(s->tileDispatches.begin(), s->tileDispatches.end(),
                         [](const Stream::TileDispatch& d) { return d.kind == 8; }))
             focus_atmo_record(list, *s);
+        if (SUCCEEDED(hr) && binds_oit_target(*s)) {  // a list drawing into the OIT targets: its path (6 a rebuild)
+            static int oitEpoch = 0, oitCount = 0;
+            AcquireSRWLockExclusive(&focus.lock);
+            const bool say = miss_allowed(oitEpoch, oitCount, 6);
+            ReleaseSRWLockExclusive(&focus.lock);
+            if (say)
+                logf("replay focus: OIT target list: stereo %d, draws %u, pass constants %zu, targets %zu, rtv %d dsv %d, "
+                     "oit composite %d, per-eye %d (viewport x %.0f %.0fx%.0f, scene eye %.0fx%.0f), mixed %d: %s",
+                     s->stereo ? 1 : 0, s->draws, s->passConstants.size(), s->targets.size(), s->sawRtv ? 1 : 0,
+                     s->sawDsv ? 1 : 0, s->oitDraw ? 1 : 0, s->monoSeen ? 1 : 0, s->monoX, s->monoW, s->monoH,
+                     focus.sceneEyeW.load(), focus.sceneEyeH.load(), s->monoMixed ? 1 : 0,
+                     s->replayable(focus.settings.allTargets) ? "replayed as a stereo list"
+                     : s->oitDraw                              ? "the composite path"
+                                                               : "not a stereo replay (per-eye path or skipped)");
+        }
         static std::atomic<int> monoLogged{0};
         static std::atomic<int> monoEpoch{0};
         if (const int e = remakeEpoch.load(); monoEpoch.exchange(e) != e)
@@ -2329,6 +2364,20 @@ void STDMETHODCALLTYPE srvViewHook(ID3D12Device* d, ID3D12Resource* r, const D3D
                 retire(v.Get());
                 return true;
             });
+        // ACE's fog grids are always recorded: the oldest other 3D texture makes room. A track's irradiance volumes
+        // (Laguna Seca: ~240) filled the list, and the grids ACE made again at a live settings change were recorded
+        // only when a place happened to be free (settings4 run 2026-12-06 10:26: "not among the 239 3D textures").
+        if (focus.views3d.size() >= 256 && debug_name(r).rfind("voxelGrid", 0) == 0) {
+            const auto other = std::find_if(focus.views3d.begin(), focus.views3d.end(), [](const ComPtr<ID3D12Resource>& v) {
+                return debug_name(v.Get()).rfind("voxelGrid", 0) != 0;
+            });
+            if (other != focus.views3d.end()) {
+                logd("replay focus: fog: ACE's %s recorded in place of %s (our 3D list full)", debug_name(r).c_str(),
+                     debug_name(other->Get()).c_str());
+                retire(other->Get());
+                focus.views3d.erase(other);
+            }
+        }
         if (focus.views3d.size() < 256) {
             focus.views3d.emplace_back(r);
         } else {
