@@ -39,6 +39,12 @@ inline constexpr uint64_t kReportLoaderOutputBytes = 1ull << 20;
 // kReportMaxDumpBytes), CrashContext.runtime-xml and the game's log (its last kReportLoaderOutputBytes), all
 // three redacted, since the zip goes into a public issue.
 inline constexpr int kReportGameCrashes = 2;
+// The captures a zipped session saved (logs\captures\, any folder below it: a burst's images, a frame gen capture's,
+// ACC's gate shots): the newest kReportCaptures of its pictures and notes (.png, .txt, .csv, .json) written from a
+// zipped session's start to kReportCrashSlackSeconds after its last line, kReportCaptureBytes in all, as
+// captures/<their path below it>. Last in the zip, so the size cap drops them before anything else.
+inline constexpr int kReportCaptures = 16;
+inline constexpr uint64_t kReportCaptureBytes = 8ull << 20;
 inline constexpr uint64_t kReportCrashSlackSeconds = 300;
 inline constexpr wchar_t kCrashContextName[] = L"CrashContext.runtime-xml";
 
@@ -61,7 +67,7 @@ struct ReportSources {
 // launch's copy of the game's graphics settings, game-settings-<time>.txt, where the launch made one), the
 // two ini files, the game's crash reports during those sessions (kReportGameCrashes), the newest
 // kReportCpuProfiles CPU captures and kReportDumps hang dumps (each under kReportMaxDumpBytes) of the last
-// kReportMaxAgeDays; kReportMaxBytes in all.
+// kReportMaxAgeDays, then those sessions' picture captures (kReportCaptures); kReportMaxBytes in all.
 std::vector<ReportFile> report_files(const ReportSources& sources, uint64_t now);
 // %LOCALAPPDATA%\<crashReports>; empty when the game names none.
 std::wstring game_crashes_folder(const wchar_t* crashReports);

@@ -523,6 +523,47 @@ std::vector<ReportFile> report_files(const ReportSources& sources, uint64_t now)
             add(f.path, f.path.filename().wstring(), f.size);
             ++dumps;
         }
+    // The pictures and notes the zipped sessions captured (logs\captures\ and below), newest first.
+    const auto during_session = [&](uint64_t t) {
+        return std::any_of(sessions.begin(), sessions.end(), [&](const auto& s) {
+            return t >= s.first && t <= s.second + kReportCrashSlackSeconds * kTicksPerSecond;
+        });
+    };
+    std::vector<Found> captures;
+    {
+        const fs::path root = fs::path(sources.logs) / L"captures";
+        std::error_code ec;
+        for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
+             !ec && it != end; it.increment(ec)) {
+            std::error_code e;
+            if (!it->is_regular_file(e))
+                continue;
+            const std::wstring ext = it->path().extension().wstring();
+            if (_wcsicmp(ext.c_str(), L".png") != 0 && _wcsicmp(ext.c_str(), L".txt") != 0 &&
+                _wcsicmp(ext.c_str(), L".csv") != 0 && _wcsicmp(ext.c_str(), L".json") != 0)
+                continue;
+            const uint64_t time = static_cast<uint64_t>(it->last_write_time(e).time_since_epoch().count());
+            const uint64_t size = e ? 0 : it->file_size(e);
+            if (!e && during_session(time))
+                captures.push_back({it->path(), time, size});
+        }
+        std::sort(captures.begin(), captures.end(), [](const Found& a, const Found& b) { return a.time > b.time; });
+        int taken = 0;
+        uint64_t captureBytes = 0;
+        for (const Found& c : captures) {
+            if (taken >= kReportCaptures)
+                break;
+            if (captureBytes + c.size > kReportCaptureBytes)
+                continue;
+            std::wstring name = L"captures/" + c.path.lexically_relative(root).generic_wstring();
+            const size_t before = out.size();
+            add(c.path, name, c.size);
+            if (out.size() > before) {
+                captureBytes += c.size;
+                ++taken;
+            }
+        }
+    }
     return out;
 }
 

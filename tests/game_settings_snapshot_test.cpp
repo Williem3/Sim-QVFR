@@ -135,6 +135,24 @@ int SIM_QVFR_TEST_MAIN() {
         check(sl::issue_details(r).find(L"Game graphics") == std::wstring::npos, "report: and no line without one");
     }
 
+    // ATS/ETS2: every renderer line of config.cfg (uset r_...), r_aa named; nothing else of the file (the profile's
+    // name, the player's keys), the summary; an unreadable file said so.
+    {
+        const std::string cfg = "# prism3d variable config data\r\n\r\nuset g_lang \"en_us\"\r\nuset r_aa \"5\"\r\n"
+                                "uset r_scale_x \"1.000000\"\r\nuset\tr_vr_fov_extend \"0\"\r\n"
+                                "uset g_profile_name \"Alice\"\r\nuset r_broken\r\n";
+        const std::string t = sl::scs_settings_text("American Truck Simulator", true, cfg);
+        check(t.find("r_aa=5 ; anti-aliasing: TAA\n") != std::string::npos && t.find("r_scale_x=1.000000\n") != std::string::npos &&
+                  t.find("r_vr_fov_extend=0\n") != std::string::npos && t.find("Alice") == std::string::npos &&
+                  t.find("g_lang") == std::string::npos && t.find("r_broken") == std::string::npos,
+              "scs: the renderer's lines, r_aa named; no other line, none without a value");
+        check(sl::game_settings_summary(t) == L"Anti-aliasing TAA, scaling 1.000000", "scs: the summary");
+        const std::string bad = sl::scs_settings_text("Euro Truck Simulator 2", false, "");
+        check(bad.find("; could not read the file") != std::string::npos &&
+                  sl::game_settings_summary(bad) == L"config.cfg could not be read",
+              "scs: an unreadable config.cfg said so");
+    }
+
     fs::remove_all(folder, ec);
     return test_result();
 }

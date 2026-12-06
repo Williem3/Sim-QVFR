@@ -24,6 +24,12 @@ inline constexpr wchar_t kGameSettingsName[] = L"game-settings.txt";
 // The copy for the game `gameId` (GameInfo::id) at `exe`; empty for a game with no reader yet.
 std::string game_settings_text(const char* gameId, const std::wstring& exe);
 
+// American Truck Simulator's or Euro Truck Simulator 2's copy (`game`: the name for its header) from config.cfg's bytes
+// (pure, for the test): every `uset r_<name> "<value>"` line (the renderer's settings: nothing names the player),
+// as r_<name>=<value>, r_aa with its name; the summary the anti-aliasing and the scaling. `ok` false: the file
+// could not be read.
+std::string scs_settings_text(const char* game, bool ok, const std::string& config);
+
 // Le Mans Ultimate's copy from its two files' bytes (pure, for the test): UserData\Config_DX11_VR.ini's [COMPONENTS]
 // and UserData\player\Settings.JSON's "Graphic Options".
 std::string lmu_settings_text(bool configOk, const std::string& config, bool playerOk, const std::string& player);

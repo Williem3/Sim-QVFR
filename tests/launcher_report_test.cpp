@@ -182,6 +182,32 @@ int SIM_QVFR_TEST_MAIN() {
                   "report: the game's log without the computer, user, account and Steam names or SteamID64s, "
                   "wherever they appear; longer numbers and a short user name outside paths kept");
             check(redact_game_log("no names here\r\n") == "no names here\r\n", "report: a log with no names is unchanged");
+
+            // The captures the zipped sessions saved (logs\captures\ and below): pictures and notes written during a
+            // session, newest first, as captures/<path>; not those between sessions, nor other kinds of file.
+            const fs::path shots = crashLogs / L"captures";
+            fs::create_directories(shots / L"framegen-232354");
+            const auto shot = [&](const fs::path& p, fs::file_time_type::duration age, size_t size = 10) {
+                write_file(p.wstring(), std::string(size, 'p'));
+                fs::last_write_time(p, now - age);
+            };
+            shot(shots / L"burst-1.png", minutes(45));                         // during session 3
+            shot(shots / L"framegen-232354" / L"panel.png", hours(2) + minutes(30));  // during session 2
+            shot(shots / L"framegen-232354" / L"notes.txt", hours(2) + minutes(31));  // during session 2
+            shot(shots / L"between.png", hours(3) + minutes(30));              // between sessions 1 and 2
+            shot(shots / L"burst-1.raw", minutes(45));                         // not a picture or a note
+            shot(shots / L"huge.png", minutes(44), static_cast<size_t>(kReportCaptureBytes) + 1);  // over the cap
+            const std::vector<ReportFile> withShots =
+                report_files({crashLogs.wstring(), reportRuntime, settingsIni, crashes.wstring()}, nowTicks);
+            std::vector<std::wstring> shotNames;
+            for (const ReportFile& f : withShots)
+                if (f.name.starts_with(L"captures/"))
+                    shotNames.push_back(f.name);
+            const std::vector<std::wstring> wantShots = {L"captures/burst-1.png", L"captures/framegen-232354/panel.png",
+                                                         L"captures/framegen-232354/notes.txt"};
+            check(shotNames == wantShots && withShots.back().name.starts_with(L"captures/"),
+                  "report: the zipped sessions' captures, newest first, last in the zip; none between sessions, "
+                  "over the cap or of other kinds");
         }
 
         check(crc32("123456789", 9) == 0xcbf43926u, "report: CRC-32 check value");

@@ -6,6 +6,7 @@
 
 #include "../text.h"
 #include "lmu_game_settings.h"
+#include "scs_game_config.h"
 
 namespace simqvfr::launcher {
 
@@ -125,7 +126,58 @@ std::string lmu_settings_text(bool configOk, const std::string& config, bool pla
            summary + "\n" + body;
 }
 
+std::string scs_settings_text(const char* game, bool ok, const std::string& config) {
+    std::string body = "[config.cfg]\n", summary;
+    if (!ok) {
+        body += "; could not read the file\n";
+        summary = "config.cfg could not be read";
+    } else {
+        std::string aa, scale;
+        for (std::size_t at = 0; at < config.size();) {
+            const std::size_t nl = config.find('\n', at), end = nl == std::string::npos ? config.size() : nl;
+            std::string line = config.substr(at, end - at);
+            at = nl == std::string::npos ? config.size() : nl + 1;
+            const std::size_t first = line.find_first_not_of(" \t");
+            if (first == std::string::npos || (line.compare(first, 5, "uset ") != 0 && line.compare(first, 5, "uset\t") != 0))
+                continue;
+            const std::size_t name = line.find_first_not_of(" \t", first + 4);
+            if (name == std::string::npos || line.compare(name, 2, "r_") != 0)
+                continue;
+            const std::size_t nameEnd = line.find_first_of(" \t", name);
+            if (nameEnd == std::string::npos)
+                continue;
+            const std::string key = line.substr(name, nameEnd - name);
+            const std::size_t open = line.find('"', nameEnd), close = open == std::string::npos ? open : line.find('"', open + 1);
+            if (close == std::string::npos)
+                continue;
+            const std::string value = line.substr(open + 1, close - open - 1);
+            body += key + "=" + value;
+            if (key == "r_aa") {
+                aa = value;
+                body += std::string(" ; anti-aliasing: ") + scs_aa_name(value);
+            } else if (key == "r_scale_x" || key == "r_scale") {
+                scale = value;
+            }
+            body += "\n";
+        }
+        summary = aa.empty() ? "anti-aliasing not in the file" : std::string("Anti-aliasing ") + scs_aa_name(aa);
+        if (!scale.empty())
+            summary += ", scaling " + scale;
+    }
+    return std::string("; ") + game + "'s graphics settings at this launch, read from its config.cfg as the launch "
+           "starts (before the launcher sets r_aa to TAA for Sim-QVFR's DLSS)\n; summary: " + summary + "\n" + body;
+}
+
 std::string game_settings_text(const char* gameId, const std::wstring& exe) {
+    if (gameId && (std::strcmp(gameId, "ats") == 0 || std::strcmp(gameId, "ets2") == 0)) {
+        const std::wstring folder = scs_documents_folder(gameId);
+        if (folder.empty())
+            return "";
+        std::string config;
+        const bool ok = lmu::read_file(folder + L"\\config.cfg", config);
+        return scs_settings_text(std::strcmp(gameId, "ats") == 0 ? "American Truck Simulator" : "Euro Truck Simulator 2",
+                                 ok, config);
+    }
     if (!gameId || std::strcmp(gameId, "lmu") != 0)
         return "";
     const std::wstring folder = lmu::user_folder(exe);
