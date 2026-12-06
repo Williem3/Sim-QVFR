@@ -9,6 +9,7 @@
 
 #include "../../log.h"
 #include "fingerprint.h"
+#include "replay_mirror.h"
 #include "replay_shaders.h"
 
 namespace simqvfr::replay_detail {
@@ -19,14 +20,34 @@ static_assert(kBindlessRange == ace_fp::kBindlessDescriptors, "fingerprint.h's b
 // ---- R2b: the focus views' light tiles ------------------------------------------------------------------------------
 
 D3D12_CPU_DESCRIPTOR_HANDLE game_cpu(UINT index) {
-    D3D12_CPU_DESCRIPTOR_HANDLE h = focus.gameHeap->GetCPUDescriptorHandleForHeapStart();
+    D3D12_CPU_DESCRIPTOR_HANDLE h = (focus.mirror ? focus.mirror : focus.gameHeap)->GetCPUDescriptorHandleForHeapStart();
     h.ptr += static_cast<SIZE_T>(index) * focus.increment;
     return h;
 }
 D3D12_GPU_DESCRIPTOR_HANDLE game_gpu(UINT index) {
+    D3D12_GPU_DESCRIPTOR_HANDLE h = (focus.mirror ? focus.mirror : focus.gameHeap)->GetGPUDescriptorHandleForHeapStart();
+    h.ptr += UINT64{index} * focus.increment;
+    return h;
+}
+D3D12_CPU_DESCRIPTOR_HANDLE ace_cpu(UINT index) {
+    D3D12_CPU_DESCRIPTOR_HANDLE h = focus.gameHeap->GetCPUDescriptorHandleForHeapStart();
+    h.ptr += static_cast<SIZE_T>(index) * focus.increment;
+    return h;
+}
+D3D12_GPU_DESCRIPTOR_HANDLE ace_gpu(UINT index) {
     D3D12_GPU_DESCRIPTOR_HANDLE h = focus.gameHeap->GetGPUDescriptorHandleForHeapStart();
     h.ptr += UINT64{index} * focus.increment;
     return h;
+}
+ID3D12DescriptorHeap* list_heap() {
+    ID3D12DescriptorHeap* const mirror = focus.mirrorHeap.load(std::memory_order_acquire);
+    return mirror ? mirror : focus.gameHeap.Get();
+}
+D3D12_GPU_DESCRIPTOR_HANDLE listed(D3D12_GPU_DESCRIPTOR_HANDLE aceTable) {
+    if (focus.mirrorHeap.load(std::memory_order_acquire) && aceTable.ptr >= focus.aceGpuLo.load(std::memory_order_relaxed) &&
+        aceTable.ptr < focus.aceGpuHi.load(std::memory_order_relaxed))
+        aceTable.ptr += focus.mirrorOffset.load(std::memory_order_relaxed);  // (unsigned: wraps to a lower mirror too)
+    return aceTable;
 }
 
 namespace {
@@ -90,9 +111,20 @@ const Twin* focus_tiles_prepare(const Stream::TileDispatch& frustums) {
         if (d.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || !(d.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
             return nullptr;
         retire(focus.gameHeap.Get());  // our lists recorded with it may still be ahead on the GPU
+        retire(focus.mirror.Get());
+        focus.mirrorHeap.store(nullptr, std::memory_order_release);  // emit: ACE's heap until the new mirror is set up
         focus.gameHeap = frustums.heap;
+        focus.mirror = replay_mirror_of(frustums.heap);
         focus.heapSize = d.NumDescriptors;
         focus.increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        if (focus.mirror) {
+            const UINT64 aceGpu = focus.gameHeap->GetGPUDescriptorHandleForHeapStart().ptr;
+            focus.aceGpuLo.store(aceGpu, std::memory_order_relaxed);
+            focus.aceGpuHi.store(aceGpu + UINT64{focus.heapSize} * focus.increment, std::memory_order_relaxed);
+            focus.mirrorOffset.store(focus.mirror->GetGPUDescriptorHandleForHeapStart().ptr - aceGpu, std::memory_order_relaxed);
+            focus.mirrorAce.store(focus.gameHeap.Get(), std::memory_order_relaxed);
+            focus.mirrorHeap.store(focus.mirror.Get(), std::memory_order_release);
+        }
         const SIZE_T cpu = focus.gameHeap->GetCPUDescriptorHandleForHeapStart().ptr;
         focus.heapCpuLo.store(0, std::memory_order_relaxed);
         focus.heapCpuHi.store(cpu + SIZE_T{focus.heapSize} * focus.increment, std::memory_order_relaxed);
@@ -106,8 +138,17 @@ const Twin* focus_tiles_prepare(const Stream::TileDispatch& frustums) {
             focus.tilesBroken = true;
             return nullptr;
         }
-        logd("replay focus: tiles: the game's heap %u descriptors, bindless range from %u, ours %u..%u (the range's top)",
-             focus.heapSize, focus.baseIndex, focus.slotFirst, focus.slotFirst + kTileSlots - 1);
+        logf("replay focus: tiles: the game's heap %u descriptors, bindless range from %u, ours %u..%u (the range's top%s)",
+             focus.heapSize, focus.baseIndex, focus.slotFirst, focus.slotFirst + kTileSlots - 1,
+             focus.mirror ? ", in our mirror of the heap only" : "");
+        if (focus.mirror) {  // reserved before our descriptors go in: from here ACE's writes there stay out of the mirror
+            replay_mirror_reserve(focus.gameHeap.Get(), 0, focus.slotFirst, kTileSlots);
+            logf("replay mirror: our focus lists run on the mirror of ACE's heap (%u descriptors); our slots %u..%u reserved "
+                 "in it, ACE's writes there kept in its own heap",
+                 focus.heapSize, focus.slotFirst, focus.slotFirst + kTileSlots - 1);
+        } else {
+            log_line("replay mirror: none for ACE's heap: our slots in ACE's own heap (a clash turns focus tiles off)");
+        }
         focus.tilesReady = false;
         focus.frustums[0].Reset();  // views written again below
     }
@@ -242,7 +283,7 @@ void focus_tiles_record(List* gameList, const Stream& s) {
     List* l = r->list.Get();
     l->Reset(r->allocator.Get(), nullptr);
     gpu_stamp(l, kStepTiles);
-    ID3D12DescriptorHeap* heaps[] = {focus.gameHeap.Get()};
+    ID3D12DescriptorHeap* heaps[] = {list_heap()};
     l->SetDescriptorHeaps(1, heaps);
     barrier(l, depth, rest_of(depth, D3D12_RESOURCE_STATE_DEPTH_WRITE), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     if (fromShaderResource)
@@ -312,8 +353,8 @@ void focus_tiles_record(List* gameList, const Stream& s) {
         l->SetComputeRootConstantBufferView(0, mine);
         l->SetComputeRootDescriptorTable(1, game_gpu(at + 1));
         l->SetComputeRootDescriptorTable(2, game_gpu(focus.slotFirst + 12));
-        l->SetComputeRootDescriptorTable(3, c.tables[3]);
-        l->SetComputeRootDescriptorTable(4, c.tables[4]);
+        l->SetComputeRootDescriptorTable(3, listed(c.tables[3]));
+        l->SetComputeRootDescriptorTable(4, listed(c.tables[4]));
         l->SetComputeRootDescriptorTable(5, game_gpu(at + 2));
         l->SetComputeRootDescriptorTable(6, game_gpu(at + 4));
         l->Dispatch(ftx, fty, 1);
@@ -412,7 +453,7 @@ std::vector<SkyPatch> focus_sky_prepare(const Stream& s) {
 void focus_sky_record(List* l, const std::vector<SkyPatch>& patches, const float (&centre)[2]) {
     if (patches.empty())
         return;
-    ID3D12DescriptorHeap* heaps[] = {focus.gameHeap.Get()};
+    ID3D12DescriptorHeap* heaps[] = {list_heap()};
     l->SetDescriptorHeaps(1, heaps);
     const float box = static_cast<float>(focus.settings.boxFraction), boxY = focus_box_y();
     const uint32_t boxYBits = float_bits(boxY);
@@ -476,7 +517,9 @@ bool focus_fog_prepare(D3D12_GPU_DESCRIPTOR_HANDLE uavTable) {
     }
     focus.uavBaseIndex = uavBase;
     focus.fogUavFirst = uavBase + kBindlessRange - kFogUavSlots;
-    if (focus.maxUavWritten >= focus.fogUavFirst) {
+    if (focus.mirror) {  // ours in the mirror only: what ACE wrote there before stays in its own heap
+        replay_mirror_reserve(focus.gameHeap.Get(), 1, focus.fogUavFirst, kFogUavSlots);
+    } else if (focus.maxUavWritten >= focus.fogUavFirst) {
         logf("replay focus: fog: the game already wrote descriptor %llu in our UAV slots (%u..%u); no focus fog",
              static_cast<unsigned long long>(focus.maxUavWritten), focus.fogUavFirst, focus.fogUavFirst + kFogUavSlots - 1);
         focus.fogBroken = true;
@@ -591,7 +634,7 @@ void focus_fog_record(List* gameList, const Stream& s) {
         rr->allocator->Reset();
         List* l = rr->list.Get();
         l->Reset(rr->allocator.Get(), nullptr);
-        ID3D12DescriptorHeap* heaps[] = {focus.gameHeap.Get()};
+        ID3D12DescriptorHeap* heaps[] = {list_heap()};
         l->SetDescriptorHeaps(1, heaps);
         l->SetComputeRootSignature(focus.atmoRoot.Get());
         l->SetPipelineState(focus.atmoPso[1].Get());
@@ -648,7 +691,7 @@ void focus_fog_record(List* gameList, const Stream& s) {
     List* l = r->list.Get();
     l->Reset(r->allocator.Get(), nullptr);
     gpu_stamp(l, kStepFog);
-    ID3D12DescriptorHeap* heaps[] = {focus.gameHeap.Get()};
+    ID3D12DescriptorHeap* heaps[] = {list_heap()};
     l->SetDescriptorHeaps(1, heaps);
     for (size_t e = 0; e < eyes; ++e) {
         const Stream::TileDispatch& in = *inj[e];
@@ -694,7 +737,7 @@ void focus_fog_record(List* gameList, const Stream& s) {
         l->SetComputeRootConstantBufferView(0, mineA);
         for (UINT t = 1; t < 6; ++t)  // ACE's injection root signature: CBV + 5 tables
             if (in.tables[t].ptr)
-                l->SetComputeRootDescriptorTable(t, in.tables[t]);
+                l->SetComputeRootDescriptorTable(t, listed(in.tables[t]));
         l->Dispatch(in.dims[0], in.dims[1], in.dims[2]);
         barrier(l, history, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
         // 3. ACE's scatter into our grid.
@@ -704,7 +747,7 @@ void focus_fog_record(List* gameList, const Stream& s) {
         l->SetComputeRootConstantBufferView(0, mineB);
         for (UINT t = 1; t < 3; ++t)  // ACE's scatter root signature: CBV + 2 tables
             if (out.tables[t].ptr)
-                l->SetComputeRootDescriptorTable(t, out.tables[t]);
+                l->SetComputeRootDescriptorTable(t, listed(out.tables[t]));
         l->Dispatch(out.dims[0], out.dims[1], out.dims[2]);
         barrier(l, grid, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
         barrier(l, focus.fogConstants.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
@@ -806,7 +849,7 @@ void focus_shadow_record(List* gameList, const Stream& s) {
     List* l = r->list.Get();
     l->Reset(r->allocator.Get(), nullptr);
     gpu_stamp(l, kStepShadow);
-    ID3D12DescriptorHeap* heaps[] = {focus.gameHeap.Get()};
+    ID3D12DescriptorHeap* heaps[] = {list_heap()};
     l->SetDescriptorHeaps(1, heaps);
     // 1. The constants: normals', then each eye's shadow.
     const D3D12_GPU_VIRTUAL_ADDRESS base = focus.shadowConstants->GetGPUVirtualAddress();
@@ -860,11 +903,11 @@ void focus_shadow_record(List* gameList, const Stream& s) {
         l->RSSetScissorRects(1, &rc);
         l->SetGraphicsRootSignature(d.root);
         l->SetPipelineState(d.pso);
-        l->SetGraphicsRootDescriptorTable(0, d.tables[0]);
+        l->SetGraphicsRootDescriptorTable(0, listed(d.tables[0]));
         l->SetGraphicsRootDescriptorTable(1, game_gpu(focus.slotFirst + 12));
         l->SetGraphicsRootDescriptorTable(2, game_gpu(focus.slotFirst + 14));
-        l->SetGraphicsRootDescriptorTable(3, d.tables[3]);
-        l->SetGraphicsRootDescriptorTable(4, d.tables[4]);
+        l->SetGraphicsRootDescriptorTable(3, listed(d.tables[3]));
+        l->SetGraphicsRootDescriptorTable(4, listed(d.tables[4]));
         l->SetGraphicsRootConstantBufferView(5, mine[1 + e]);
         l->DrawInstanced(3, 1, 0, 0);
     }
@@ -1073,7 +1116,7 @@ bool focus_atmo_replay(List* l, const Stream& s, const float (&centre)[2][2]) {
         l->SetComputeRootDescriptorTable(4, game_gpu(focus.slotFirst + 48 + e * 4 + 1));
         l->SetComputeRootDescriptorTable(5, game_gpu(focus.slotFirst + 112 + 8 * e + 3));
         for (int t = 6; t <= 8; ++t)
-            l->SetComputeRootDescriptorTable(t, d.tables[t]);
+            l->SetComputeRootDescriptorTable(t, listed(d.tables[t]));
         l->Dispatch(d.dims[0], d.dims[1], d.dims[2]);
         for (ID3D12Resource* r : outs)
             barrier(l, r, uav, srv);
@@ -1120,7 +1163,7 @@ void focus_atmo_record(List* gameList, const Stream& s) {
     List* l = r->list.Get();
     l->Reset(r->allocator.Get(), nullptr);
     gpu_stamp(l, kStepAtmo);
-    ID3D12DescriptorHeap* heaps[] = {focus.gameHeap.Get()};
+    ID3D12DescriptorHeap* heaps[] = {list_heap()};
     l->SetDescriptorHeaps(1, heaps);
     const bool replayed = replayMaps && focus_atmo_replay(l, s, centre);
     l->SetComputeRootSignature(focus.atmoRoot.Get());

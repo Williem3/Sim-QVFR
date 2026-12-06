@@ -31,6 +31,7 @@
 #include "replay_internal.h"
 #include "replay_shaders.h"
 #include "fingerprint_gate.h"
+#include "replay_mirror.h"
 
 extern "C" size_t simqvfr_slot_SetPipelineState(void);
 extern "C" size_t simqvfr_slot_CreateConstantBufferView(void);
@@ -200,6 +201,7 @@ thread_local Current current;
 }  // namespace
 namespace replay_detail {  // declared in replay_internal.h
 thread_local bool inReplay = false;
+thread_local const char* replayStep = nullptr;
 }  // namespace replay_detail
 namespace {
 thread_local ComPtr<ID3D12CommandAllocator> replayAllocator;
@@ -286,7 +288,7 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
     };
     int64_t draws = 0;
     ID3D12PipelineState* curPso = nullptr;
-    UINT64 curTable4 = 0;
+    UINT64 curTable4 = 0, curTable4Set = 0;  // root 4 as ACE set it, and as our list set it
     // ACE's tyres (one instance, the left eye only): drawn again for the right focus view
     bool curTyre = false;
     D3D12_GPU_VIRTUAL_ADDRESS curCbv1 = 0;
@@ -331,20 +333,32 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
             UINT n; get(n);
             ID3D12DescriptorHeap* heaps[2] = {};
             for (UINT i = 0; i < n; ++i) get(heaps[i]);
+            // Our focus replays run on the mirror of ACE's heap (replay_mirror.h), when there is one.
+            ID3D12DescriptorHeap* const mirror = sub ? focus.mirrorHeap.load(std::memory_order_acquire) : nullptr;
+            for (UINT i = 0; i < n && i < 2; ++i)
+                if (mirror && heaps[i] == focus.mirrorAce.load(std::memory_order_relaxed))
+                    heaps[i] = mirror;
             l->SetDescriptorHeaps(n, heaps);
             break;
         }
         case kTable: {
             UINT i; D3D12_GPU_DESCRIPTOR_HANDLE h; get(i); get(h);
+            const UINT64 game = h.ptr;  // (the sky's table is known by ACE's)
+            bool ours = false;
             if (sub && sub->tables)
                 for (const auto& [from, to] : *sub->tables)
                     if (from == h.ptr) {
                         h.ptr = to;
+                        ours = true;
                         break;
                     }
+            if (sub && !ours)
+                h = listed(h);
             l->SetGraphicsRootDescriptorTable(i, h);
-            if (i == 4)
-                curTable4 = h.ptr;
+            if (i == 4) {
+                curTable4 = game;
+                curTable4Set = h.ptr;
+            }
             break;
         }
         case kConst1: { UINT i, v, o; get(i); get(v); get(o); l->SetGraphicsRoot32BitConstant(i, v, o); break; }
@@ -469,7 +483,7 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
             return -1;
         }
         if (skyMine)  // the game's table back for the draws after
-            l->SetGraphicsRootDescriptorTable(4, D3D12_GPU_DESCRIPTOR_HANDLE{curTable4});
+            l->SetGraphicsRootDescriptorTable(4, D3D12_GPU_DESCRIPTOR_HANDLE{curTable4Set});
     }
     return draws;
 }
@@ -670,7 +684,16 @@ thread_local uint8_t gpuBatchKind = kStepGame;  // what the batches this thread 
 }  // namespace
 namespace replay_detail {  // declared in replay_internal.h
 // In a list of ours being recorded: a timestamp where `kind` starts.
+const char* step_name(uint8_t kind) {
+    static const char* const names[kStepKinds] = {
+        "scene replay", "one-eye replay", "tiles", "fog", "shadow", "OIT composite", "atmosphere", "refraction (blur)",
+        "MSAA depth/velocity resolve", "post: bloom", "post: DLSS", "post: tonemap", "live periphery copies",
+        "focus culling", "game", "compositor", "gap"};
+    return kind < kStepKinds ? names[kind] : "?";
+}
+
 void gpu_stamp(List* l, uint8_t kind) {
+    replayStep = step_name(kind);
     if (gpuSteps.frame.load(std::memory_order_relaxed) != focus.frame.load(std::memory_order_relaxed))
         return;
     const uint32_t i = gpuSteps.next.fetch_add(1);
@@ -1574,8 +1597,9 @@ void census_log(List* list, const Stream& s) {
 void note_failed_call(const char* call, List* list, HRESULT hr) {
     static std::atomic<int> said{0};
     if (said.fetch_add(1) < 12)
-        logf("replay probe: the game's %s on list %p failed: hr=0x%08lx (our own recording %d, renderdoc.dll %s)", call,
-             static_cast<void*>(list), static_cast<unsigned long>(hr), inReplay ? 1 : 0,
+        logf("replay probe: the game's %s on list %p failed: hr=0x%08lx (our own recording %d%s%s, renderdoc.dll %s)",
+             call, static_cast<void*>(list), static_cast<unsigned long>(hr), inReplay ? 1 : 0,
+             inReplay ? ": our step " : "", inReplay ? (replayStep ? replayStep : "unnamed") : "",
              GetModuleHandleW(L"renderdoc.dll") ? "loaded" : "not loaded");
 }
 
@@ -2141,26 +2165,40 @@ int tile_view_kind(ID3D12Resource* r) {
     return -1;
 }
 void check_reserved(SIZE_T dest, UINT count) {  // under focus.lock
-    if (!focus.gameHeap || focus.collision)
+    if (!focus.gameHeap)  // (kept watching after a clash: the log shows how far the game goes into our slots)
         return;
     const SIZE_T start = focus.gameHeap->GetCPUDescriptorHandleForHeapStart().ptr;
     if (dest < start || dest >= start + SIZE_T{focus.heapSize} * focus.increment)
         return;
     const UINT first = static_cast<UINT>((dest - start) / focus.increment), last = first + count - 1;
+    if (last >= focus.baseIndex && first < focus.baseIndex + kBindlessRange) {
+        focus.winLo = std::min(focus.winLo, std::max(first, focus.baseIndex));
+        focus.winHi = std::max(focus.winHi, std::min(last, focus.baseIndex + kBindlessRange - 1));
+        ++focus.winWrites;
+    }
     if (last < focus.baseIndex + kBindlessRange)
         focus.maxWritten = std::max<SIZE_T>(focus.maxWritten, last);
     if (first < focus.baseIndex)
         focus.maxUavWritten = std::max<SIZE_T>(focus.maxUavWritten, std::min<UINT>(last, focus.baseIndex - 1));
+    // With the mirror (replay_mirror.h) ACE's writes into our blocks stay in its own heap: counted there, nothing off.
+    if (focus.mirror)
+        return;
     if (focus.fogUavFirst && !focus.fogBroken && first < focus.fogUavFirst + kFogUavSlots && last >= focus.fogUavFirst) {
         focus.fogBroken = true;
         logf("replay focus: fog: the game wrote descriptors %u..%u, inside our UAVs (%u..%u): focus fog off", first, last,
              focus.fogUavFirst, focus.fogUavFirst + kFogUavSlots - 1);
     }
-    if (first < focus.slotFirst + kTileSlots && last >= focus.slotFirst) {
-        focus.collision = true;
-        focus.tilesBroken = true;
-        logf("replay focus: tiles: the game wrote descriptors %u..%u, inside ours (%u..%u): focus tiles off", first, last,
-             focus.slotFirst, focus.slotFirst + kTileSlots - 1);
+    if (focus.slotFirst && first < focus.slotFirst + kTileSlots && last >= focus.slotFirst) {
+        ++focus.clashWrites;
+        focus.clashHi = std::max(focus.clashHi, std::min(last, focus.slotFirst + kTileSlots - 1));
+        if (!focus.collision) {
+            focus.collision = true;
+            focus.tilesBroken = true;
+            logf("replay focus: tiles: the game wrote descriptors %u..%u, inside ours (%u..%u): focus tiles off (bindless "
+                 "%u..%u; the game's highest write before it %u)",
+                 first, last, focus.slotFirst, focus.slotFirst + kTileSlots - 1, first - focus.baseIndex,
+                 last - focus.baseIndex, static_cast<UINT>(focus.maxWritten > focus.baseIndex ? focus.maxWritten - focus.baseIndex : 0));
+        }
     }
 }
 // The other ways the game writes descriptors (CBVs, UAVs, multi-range copies), against our slots: a range compare,
@@ -3195,6 +3233,34 @@ void replay_probe_frame_end() {
                  "lock again after %.3f; per replay %.0f ops, %.0f draws; the slowest replay %.3f ms",
                  listsN, lockWait, underLock, setup, emit, sky, close, after, ops, draws,
                  static_cast<double>(t.maxList.exchange(0)) * msPerTick);
+        }
+        {  // How the game fills its bindless range: its writes this window, its highest ever, and any into our slots
+            AcquireSRWLockExclusive(&focus.lock);
+            const UINT base = focus.baseIndex, lo = focus.winLo, hi = focus.winHi, ours = focus.slotFirst;
+            const uint64_t writes = focus.winWrites, clash = focus.clashWrites;
+            const SIZE_T top = focus.maxWritten;
+            const UINT clashHi = focus.clashHi;
+            focus.winLo = 0xFFFFFFFFu;
+            focus.winHi = 0;
+            focus.winWrites = 0;
+            ReleaseSRWLockExclusive(&focus.lock);
+            if (ours && (writes || clash))
+                logf("replay heap: the game's writes into its bindless range over the last 900 frames: %llu (bindless "
+                     "%u..%u); its highest ever %u of %u (ours from %u); its writes into ours %llu (up to %u)",
+                     static_cast<unsigned long long>(writes), writes ? lo - base : 0, writes ? hi - base : 0,
+                     static_cast<UINT>(top > base ? top - base : 0), kBindlessRange, ours - base,
+                     static_cast<unsigned long long>(clash), clash ? clashHi - base : 0);
+            // The mirror (replay_mirror.h): what it took over the window. ACE's writes into our reserved blocks stayed
+            // in its own heap: a descriptor of ACE's at one of those indices reads ours in the focus views only.
+            const MirrorWindow mw = replay_mirror_window();
+            AcquireSRWLockShared(&focus.lock);
+            const bool mirrored = focus.mirror != nullptr;
+            ReleaseSRWLockShared(&focus.lock);
+            if (mirrored)
+                logf("replay mirror: ACE wrote %llu descriptors (mirrored) over the last 900 frames, %llu of its descriptors "
+                     "into our reserved block (focus views only); mirroring cost %.4f ms a frame",
+                     static_cast<unsigned long long>(mw.mirrored), static_cast<unsigned long long>(mw.reservedHits),
+                     mw.ms / 900.0);
         }
         ++window;
         if (focus.settings.costAb) {  // 2 windows on, 2 off: the first window after each switch settles

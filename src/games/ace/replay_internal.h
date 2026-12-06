@@ -13,6 +13,7 @@
 //   replay_cull.cpp         focus culling's record: ACE's instance visibility pass again for the focus views
 //   replay_samples.cpp      samples: twins and their eye references read back, saved as pictures, compared
 //   replay_shaders.h        the HLSL sources of our compute passes and our slot / descriptor layout constants
+//   replay_mirror.cpp       the mirror of ACE's shader-visible heap our lists run on (hooks from instance creation)
 #pragma once
 
 #include "replay_probe.h"
@@ -339,6 +340,12 @@ struct Focus {
     // before retired on a change
     ComPtr<ID3D12DescriptorHeap> gameHeap;
     UINT heapSize = 0, increment = 0;
+    // The mirror of gameHeap (replay_mirror.h), null without one: our lists and passes run on it, our slots reserved in
+    // it. Read by emit without the lock: the heaps (raw, held by gameHeap / mirror) and ACE's GPU range with the
+    // mirror's offset from it.
+    ComPtr<ID3D12DescriptorHeap> mirror;
+    std::atomic<ID3D12DescriptorHeap*> mirrorAce{nullptr}, mirrorHeap{nullptr};
+    std::atomic<UINT64> aceGpuLo{0}, aceGpuHi{0}, mirrorOffset{0};
     // gameHeap's CPU range, for the descriptor hooks' check without the lock (0, 0: none yet)
     std::atomic<SIZE_T> heapCpuLo{0}, heapCpuHi{0};
     D3D12_GPU_DESCRIPTOR_HANDLE bindlessBase{};  // root table 18 as ACE's stereo scene lists set it
@@ -363,6 +370,11 @@ struct Focus {
     SIZE_T maxWritten = 0;                          // the highest index the game wrote in the bindless range
     SIZE_T maxUavWritten = 0;                       // the highest it wrote below the bindless range (the UAV table)
     bool collision = false;
+    // The game's writes into its bindless range, for the window's "replay heap" line (absolute indices; lo > hi: none)
+    UINT winLo = 0xFFFFFFFFu, winHi = 0;
+    uint64_t winWrites = 0;
+    uint64_t clashWrites = 0;  // the game's writes into our slots since the first one (focus tiles stay off)
+    UINT clashHi = 0;          // the highest of our slots it wrote
     std::unordered_map<ID3D12PipelineState*, int> psoKinds;  // 0 none, 1 tileFrustums, 2 tiledCulling, 3/4 fog
     // psoKinds is keyed by address and read from the pipeline's name once. The game makes its pipelines again on a
     // DLSS mode change, and a new pipeline at a freed one's address took the old answer (05:26 run: tiledCulling no
@@ -673,6 +685,10 @@ struct EyeOut {
 // ---- Defined in replay_probe.cpp
 extern ComPtr<ID3D12Device> device;
 extern thread_local bool inReplay;  // our own calls into a list: the hooks pass them through
+// Which of our recordings this thread is in (set by gpu_stamp and the few lists that take no stamp): named in the
+// "Close ... failed" line, so a list of ours the runtime refuses says which step recorded it.
+extern thread_local const char* replayStep;
+const char* step_name(uint8_t kind);
 extern ExecuteFn executeOriginal;
 extern UavFn uavViewOriginal;  // our own UAVs go straight to it (the hook takes focus.lock)
 extern Focus focus;
@@ -730,8 +746,17 @@ void focus_centres(float (&centre)[2][2]);        // under focus.lock
 void focus_record(List* gameList, const Stream& s, bool mono = false);
 
 // ---- replay_lighting.cpp
+// Index `index` of the heap our lists run on: the mirror when there is one, else ACE's heap (our own descriptors are
+// written and our tables set here).
 D3D12_CPU_DESCRIPTOR_HANDLE game_cpu(UINT index);
 D3D12_GPU_DESCRIPTOR_HANDLE game_gpu(UINT index);
+// Index `index` of ACE's own heap (what ACE wrote: the descriptor hooks' maps are keyed by its handles).
+D3D12_CPU_DESCRIPTOR_HANDLE ace_cpu(UINT index);
+D3D12_GPU_DESCRIPTOR_HANDLE ace_gpu(UINT index);
+// The heap our lists set (the mirror, else ACE's); a table ACE set, as our lists set it (moved into the mirror when it
+// is in ACE's heap). Lock-free: emit calls them.
+ID3D12DescriptorHeap* list_heap();
+D3D12_GPU_DESCRIPTOR_HANDLE listed(D3D12_GPU_DESCRIPTOR_HANDLE aceTable);
 void structured_views(ID3D12Resource* r, UINT elements, UINT stride, UINT uavSlot, UINT srvSlot);
 const Twin* scene_depth_twin();
 D3D12_RESOURCE_STATES rest_of(ID3D12Resource* r, D3D12_RESOURCE_STATES otherwise);

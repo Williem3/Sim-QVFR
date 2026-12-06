@@ -129,7 +129,7 @@ void focus_resolve_record(List* gameList, const Stream& s) {
     List* l = r->list.Get();
     l->Reset(r->allocator.Get(), nullptr);
     gpu_stamp(l, kStepResolve);
-    ID3D12DescriptorHeap* heaps[] = {focus.gameHeap.Get()};
+    ID3D12DescriptorHeap* heaps[] = {list_heap()};
     l->SetDescriptorHeaps(1, heaps);
     const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     barrier(l, msDepth, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -333,7 +333,7 @@ bool focus_dlss_record(List* l, const Stream& s, ID3D12Resource* colour, UINT fw
         return false;
     if (!why.empty())
         return miss(why.c_str());
-    if (pack[0]->tables[2].ptr != game_gpu(focus.uavBaseIndex).ptr)
+    if (pack[0]->tables[2].ptr != ace_gpu(focus.uavBaseIndex).ptr)
         return miss("ACE's packing UAV table isn't the bindless UAV range our outputs are in");
     // Our NGX features at the focus eye size (made again on a size change: the old ones are left to NGX's shutdown).
     if (!focus.ngx[0] || !focus.ngx[1] || focus.ngxW != fw || focus.ngxH != fh || focus.ngxOutW != ow2 / 2 || focus.ngxOutH != oh ||
@@ -360,7 +360,7 @@ bool focus_dlss_record(List* l, const Stream& s, ID3D12Resource* colour, UINT fw
             focus.dlssBroken = true;
             return false;
         }
-        ID3D12DescriptorHeap* heaps[] = {focus.gameHeap.Get()};  // NGX may set its own heaps
+        ID3D12DescriptorHeap* heaps[] = {list_heap()};  // NGX may set its own heaps
         l->SetDescriptorHeaps(1, heaps);
     }
     const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -487,7 +487,7 @@ bool focus_dlss_record(List* l, const Stream& s, ID3D12Resource* colour, UINT fw
         l->SetPipelineState(d.pso);
         l->SetComputeRootConstantBufferView(0, cb[e]);
         for (int t = 1; t <= 4; ++t)
-            l->SetComputeRootDescriptorTable(t, d.tables[t]);
+            l->SetComputeRootDescriptorTable(t, listed(d.tables[t]));
         l->Dispatch((fw + 7) / 8, (fh + 7) / 8, 1);
     }
     barrier(l, focus.packConstants.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -606,7 +606,7 @@ bool focus_dlss_record(List* l, const Stream& s, ID3D12Resource* colour, UINT fw
         }
         focus.ngxUsed[e] = game[e].sequence;
     }
-    ID3D12DescriptorHeap* heaps[] = {focus.gameHeap.Get()};  // NGX sets its own heaps
+    ID3D12DescriptorHeap* heaps[] = {list_heap()};  // NGX sets its own heaps
     l->SetDescriptorHeaps(1, heaps);
     barrier(l, focus.dlssOut.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
     if (autoPair)
@@ -852,7 +852,7 @@ bool table_view(D3D12_GPU_DESCRIPTOR_HANDLE table, ComPtr<ID3D12Resource>& r, D3
     const UINT64 heapGpu = focus.gameHeap->GetGPUDescriptorHandleForHeapStart().ptr;
     if (table.ptr < heapGpu)
         return false;
-    const auto it = focus.srvInfo.find(game_cpu(static_cast<UINT>((table.ptr - heapGpu) / focus.increment)).ptr);
+    const auto it = focus.srvInfo.find(ace_cpu(static_cast<UINT>((table.ptr - heapGpu) / focus.increment)).ptr);
     if (it == focus.srvInfo.end())
         return false;
     r = it->second.first;
@@ -1084,7 +1084,7 @@ void focus_post_record(List* gameList, const Stream& s) {
     List* l = r->list.Get();
     l->Reset(r->allocator.Get(), nullptr);
     gpu_stamp(l, kStepPostVeil);
-    ID3D12DescriptorHeap* heaps[] = {focus.gameHeap.Get()};
+    ID3D12DescriptorHeap* heaps[] = {list_heap()};
     l->SetDescriptorHeaps(1, heaps);
     // 0. MSAA: our multisampled colour twin resolved into our single-sample colour (as ACE resolves msaaColor into
     // upscaling before its DLSS).
@@ -1154,11 +1154,11 @@ void focus_post_record(List* gameList, const Stream& s) {
     l->SetPipelineState(s.tonemapDraw.pso);
     const UINT postSource = aaUsed ? 78 : !dlssUsed ? 56 : focus.casDone ? 73 : 71;
     l->SetGraphicsRootDescriptorTable(0, game_gpu(focus.slotFirst + postSource));
-    l->SetGraphicsRootDescriptorTable(1, s.tonemapDraw.tables[1]);
-    l->SetGraphicsRootDescriptorTable(2, s.tonemapDraw.tables[2]);
+    l->SetGraphicsRootDescriptorTable(1, listed(s.tonemapDraw.tables[1]));
+    l->SetGraphicsRootDescriptorTable(2, listed(s.tonemapDraw.tables[2]));
     l->SetGraphicsRootDescriptorTable(3, game_gpu(focus.slotFirst + 59));
-    l->SetGraphicsRootDescriptorTable(4, s.tonemapDraw.tables[4]);
-    l->SetGraphicsRootDescriptorTable(5, s.tonemapDraw.tables[5]);
+    l->SetGraphicsRootDescriptorTable(4, listed(s.tonemapDraw.tables[4]));
+    l->SetGraphicsRootDescriptorTable(5, listed(s.tonemapDraw.tables[5]));
     l->SetGraphicsRootConstantBufferView(6, mine);
     l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     l->DrawInstanced(3, 1, 0, 0);

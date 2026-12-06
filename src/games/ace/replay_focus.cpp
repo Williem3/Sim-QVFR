@@ -680,6 +680,7 @@ bool record_clear() {
             FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a.Get(), nullptr, IID_PPV_ARGS(&l))))
             return false;
         inReplay = true;
+        replayStep = "clear lists (twins and mask)";
         const float zero[4] = {}, one[4] = {1, 1, 1, 1};
         for (const auto& [game, t] : focus.twins) {
             const D3D12_CPU_DESCRIPTOR_HANDLE v = which == 1 ? t.eyeView : t.focusView;
@@ -1051,6 +1052,10 @@ bool focus_prepare(const Stream& s) {
             changed = true;
         }
     }
+    struct {
+        std::string name;
+        UINT from = 0, to = 0;
+    } msaaSwitch;  // a game target made again with another sample count (ACE's MSAA setting changed live)
     for (const SIZE_T h : s.targets) {
         const auto v = focus.views.find(h);
         if (v == focus.views.end()) {
@@ -1068,8 +1073,13 @@ bool focus_prepare(const Stream& s) {
         if (t == focus.twins.end())
             continue;
         const D3D12_RESOURCE_DESC d = v->second.resource->GetDesc();
-        if (d.Format != t->second.gameDesc.Format || d.SampleDesc.Count != t->second.gameDesc.SampleDesc.Count ||
-            d.Width != t->second.gameDesc.Width || d.Height != t->second.gameDesc.Height) {
+        if (d.SampleDesc.Count != t->second.gameDesc.SampleDesc.Count) {  // MSAA switched live: see below
+            if (msaaSwitch.name.empty())  // (the loop goes on: every target must still have a view record)
+                msaaSwitch = {t->second.name, t->second.gameDesc.SampleDesc.Count, d.SampleDesc.Count};
+            continue;
+        }
+        if (d.Format != t->second.gameDesc.Format || d.Width != t->second.gameDesc.Width ||
+            d.Height != t->second.gameDesc.Height) {
             logf("replay focus: the game's %s changed (%llux%u -> %llux%u, format %d -> %d, %u -> %u sample(s)): its twins "
                  "are made again",
                  t->second.name.c_str(), static_cast<unsigned long long>(t->second.gameDesc.Width), t->second.gameDesc.Height,
@@ -1084,34 +1094,43 @@ bool focus_prepare(const Stream& s) {
             changed = true;
         }
     }
+    // A new game target with the name of an older one of another sample count: the game's MSAA was switched live.
+    // (only another sample count: the game keeps same-named targets of different sizes side by side)
+    for (const SIZE_T h : s.targets) {
+        if (!msaaSwitch.name.empty())
+            break;
+        const ViewInfo& v = focus.views[h];
+        if (focus.twins.count(v.resource.Get()))
+            continue;
+        const std::string newName = debug_name(v.resource.Get());
+        const UINT samples = v.resource->GetDesc().SampleDesc.Count;
+        for (const auto& [game, o] : focus.twins)
+            if (o.name == newName && o.depth == v.depth && o.gameDesc.SampleDesc.Count != samples) {
+                msaaSwitch = {newName, o.gameDesc.SampleDesc.Count, samples};
+                break;
+            }
+    }
+    // Everything of ours goes, not only that target's twins. Our resolves, antialiasing, refraction copy, previous-frame
+    // colour, depth fade copy and the bindless views of them were all made for the old sample count, and each only
+    // checks its own source: retiring the twins alone left them naming freed or mismatched resources (2.0.0 user log
+    // 2026-12-04 22:51, 8x -> 4x while driving: msaaColor and msaaDepth twins swapped 6 s apart, then one of our lists'
+    // Close failed with E_INVALIDARG and the device was removed). The rebuild is the path every resolution and DLSS
+    // mode change already takes.
+    if (!msaaSwitch.name.empty()) {
+        logf("replay focus: the game's MSAA changed live (its %s made again, %u -> %u sample(s)): everything of ours is "
+             "made again",
+             msaaSwitch.name.c_str(), msaaSwitch.from, msaaSwitch.to);
+        twinsRemade.fetch_add(focus.twins.size());
+        focus_rebuild("the game's MSAA changed");
+        changed = true;
+        if (!slots_writable())
+            return false;
+    }
     const double k = focus.sizeK;
     for (const SIZE_T h : s.targets) {
         const ViewInfo& v = focus.views[h];
         if (focus.twins.count(v.resource.Get()))
             continue;
-        // A new game target with the name of an older one of another sample count (MSAA switched live): the older
-        // twins go, so lookups by name find the current ones.
-        const std::string newName = debug_name(v.resource.Get());
-        const D3D12_RESOURCE_DESC nd = v.resource->GetDesc();
-        for (auto it = focus.twins.begin(); it != focus.twins.end();) {
-            Twin& o = it->second;
-            // (only another sample count: the game keeps same-named targets of different sizes side by side)
-            if (o.name == newName && o.depth == v.depth && o.gameDesc.SampleDesc.Count != nd.SampleDesc.Count) {
-                logf("replay focus: the game made %s again (%u -> %u sample(s), %llux%u -> %llux%u): its older twins go",
-                     newName.c_str(), o.gameDesc.SampleDesc.Count, nd.SampleDesc.Count,
-                     static_cast<unsigned long long>(o.gameDesc.Width), o.gameDesc.Height,
-                     static_cast<unsigned long long>(nd.Width), nd.Height);
-                retire(o.focus.Get());
-                retire(o.eye.Get());
-                free_slot(o.depth, o.focusSlot);
-                free_slot(o.depth, o.eyeSlot);
-                it = focus.twins.erase(it);
-                twinsRemade.fetch_add(1);
-                changed = true;
-            } else {
-                ++it;
-            }
-        }
         Twin t;
         t.gameDesc = v.resource->GetDesc();
         t.viewFormat = v.viewFormat != DXGI_FORMAT_UNKNOWN ? v.viewFormat : t.gameDesc.Format;
