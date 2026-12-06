@@ -219,7 +219,7 @@ std::atomic<uint64_t> twinsMade{0}, twinsRemade{0};
 std::atomic<unsigned> liveDiag{0};
 std::atomic<unsigned> brightTest{0};
 std::atomic<bool> rightAtmo{true};
-std::atomic<bool> rightOwn{true};
+std::atomic<bool> rightOwn{false};
 std::atomic<int> rightSkyFog{1};
 }  // namespace replay_detail
 namespace {

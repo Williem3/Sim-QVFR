@@ -756,7 +756,7 @@ extern std::atomic<unsigned> brightTest;
 // The right-eye match ([experiment] replay_right_atmo, default 1; ace_brightness_steps=2: Ctrl+Alt+B turns it off/on).
 extern std::atomic<bool> rightAtmo;
 inline bool focus_right_atmo_on() { return rightAtmo.load(std::memory_order_relaxed); }
-// The right eye's own haze (fix B, [experiment] replay_right_eye_own, default 1; ace_brightness_steps=3: Ctrl+Alt+B
+// The right eye's own haze (fix B, [experiment] replay_right_eye_own, default 0; ace_brightness_steps=3: Ctrl+Alt+B
 // turns it off/on). Asked: rightOwn; in effect this frame (asked, made, ACE's slots still ours): eyeLive.ownNow.
 extern std::atomic<bool> rightOwn;
 inline bool focus_right_own_on() { return rightOwn.load(std::memory_order_relaxed); }

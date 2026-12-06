@@ -86,7 +86,7 @@ struct ReplayFocusSettings {
                                   // lists and in the focus replays
     int brightSteps = 0;          // [experiment] ace_brightness_steps=1: the right-eye brightness steps (Ctrl+Alt+B);
                                   // 2: Ctrl+Alt+B turns the right-eye match (rightAtmo) off and on
-    bool rightOwn = true;         // replay_right_eye_own: ACE's right eye gets its own haze and fog (fix B; when off or
+    bool rightOwn = false;        // replay_right_eye_own (default off: no measurable gain, bright7): ACE's right eye gets its own haze and fog (fix B; when off or
                                   // unavailable, rightAtmo's match of ACE's eye-0 edge takes over); 3 in
                                   // ace_brightness_steps: Ctrl+Alt+B turns it off and on
     int rightSkyFog = 1;          // replay_right_sky_fog: the fog over the right focus box's sky (fix D): 0 off, 1 match
