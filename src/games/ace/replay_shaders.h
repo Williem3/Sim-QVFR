@@ -184,10 +184,12 @@ constexpr UINT kWideFactor = 4;  // the wide 3D maps: this many columns per colu
 // kOwnFocusSrv + 1 (in, out) and kOwnFocusFogSrv. UAVs in the fog UAV block (focus.fogUavFirst + kOwnUav + k, k 0-5:
 // ACE's in, out, our in, out, ACE's fog, our fog).
 constexpr UINT kOwnAceSrv = 156, kOwnFocusSrv = 128, kOwnFocusFogSrv = 159, kOwnUav = 12;
-// Fix D: ACE's voxelGrid1 SRV in ACE's own heap (own mode); in our mirror the same slot holds eye 0's grid through the
-// right box (match mode), UAV kRightFogUav of the fog UAV block. The watch covers kOwnWatch..kOwnAceSrv + 2: bit 0
-// kOwnAceFogSrv, bits 6-8 kOwnAceSrv's.
-constexpr UINT kOwnAceFogSrv = 150, kRightFogSrv = 150, kRightFogUav = 18, kOwnWatch = 150, kOwnWatchCount = 9;
+// Fix D: ACE's voxelGrid1 SRV in ACE's own heap only (own mode; in our mirror slot 150 is the right box's sky work
+// texture 3, kRightWorkSlots + 6). Eye 0's grid through the right box (match mode) at kRightFogSrv in our mirror (a slot
+// nothing else writes: bright6's 150 was overwritten by that work texture, a 2D view read as 3D -> black sky), UAV
+// kRightFogUav of the fog UAV block. The watch covers kOwnWatch..kOwnAceSrv + 2: bit 0 kOwnAceFogSrv, bits 6-8
+// kOwnAceSrv's.
+constexpr UINT kOwnAceFogSrv = 150, kRightFogSrv = 135, kRightFogUav = 18, kOwnWatch = 150, kOwnWatchCount = 9;
 // One eye's 3D map into its half of a side-by-side one (u0 at x = off).
 constexpr char kSideBySideShader[] = R"(
 cbuffer P : register(b0) { uint off; uint sx; uint sy; uint sz; };
