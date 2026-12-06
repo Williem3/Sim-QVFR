@@ -27,6 +27,12 @@ namespace simqvfr::launcher::ui::win {
 
 namespace {
 
+// What the report's zip holds, said where it is made and where it is attached: the issue is public.
+constexpr const wchar_t* kReportZipPublic =
+    I18N(L"The zip holds your logs, game settings and recent captures (screenshots of the game). Anyone can see it once "
+         L"it is in the issue.");
+
+
 // "<prefix>-<local time>.zip".
 std::wstring zip_name(const wchar_t* prefix) {
     SYSTEMTIME now;
@@ -312,6 +318,7 @@ Card help_card() {
                       L"filled in, and zips the logs for you to drag into it."));
             break;
         }
+        b.note(tr(kReportZipPublic));
         // No GitHub account, or asked for the logs alone: other ways, behind a More.
         b.more(tr(L"other ways to share"), {tr(L"Export logs"), tr(L"Copy summary"), tr(L"Open logs folder")},
                [](Body& m) {
@@ -360,7 +367,9 @@ float report_zip_section(float x, float y, float w, bool draw) {
         app.hits.push_back({kDiagZip, tile});
     };
     return section(x, y, w, tr(L"Attach the logs"), {zip},
-                   tr(L"GitHub can’t attach it for you: drop it into the issue’s “Screenshots and logs” box."), draw);
+                   tr(L"GitHub can’t attach it for you: drop it into the issue’s “Screenshots and logs” box.") +
+                       std::wstring(L" ") + tr(kReportZipPublic),
+                   draw);
 }
 
 }  // namespace
