@@ -51,6 +51,8 @@ std::wstring value_name(const lmu::Def& d, const std::string& value) {
         const bool on = lmu::toggle_on(value, known);
         return known ? (on ? L"On" : L"Off") : L"";
     }
+    if (d.kind == lmu::Kind::Stepper)
+        return std::wstring(value.begin(), value.end());  // a number: shown as it is
     const int i = lmu::option_index(d, value);
     return i < 0 ? L"" : d.options[i].name;
 }
@@ -82,7 +84,7 @@ std::string section(const char* title, bool ok, lmu::File file, const std::strin
     return out;
 }
 
-// A summary setting's short text: "Post effects High", "Render scale 1.000".
+// A summary setting's short text: "Post Effects High", "Render scale 1.000".
 std::string summary_item(const Line& l) {
     if (const lmu::Def* d = lmu_def(l.key)) {
         const std::wstring name = value_name(*d, l.value);

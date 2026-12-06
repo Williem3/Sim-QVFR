@@ -5,9 +5,9 @@
 //
 // The file:
 //   ; <game>'s graphics settings at this launch, read from its files (Sim-QVFR changed nothing in them)
-//   ; summary: Post effects High, MSAA Off, ...        (the report's details.md line)
+//   ; summary: Post Effects High, FSAA None, ...        (the report's details.md line)
 //   [Config_DX11_VR.ini]
-//   EPostProcessingSettings=2 ; Post effects: High
+//   EPostProcessingSettings=2 ; Post Effects: High
 //   RenderScale=1.000
 //   [Settings.JSON Graphic Options]
 //   ...
