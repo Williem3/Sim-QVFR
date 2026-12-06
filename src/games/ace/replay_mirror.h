@@ -91,6 +91,13 @@ ID3D12DescriptorHeap* replay_mirror_of(ID3D12DescriptorHeap* ace);
 // A block that moves gets ACE's descriptors back where it was (from the staging copy).
 void replay_mirror_reserve(ID3D12DescriptorHeap* ace, int which, uint32_t first, uint32_t count);
 
+// The right eye's own haze (fix B): our descriptors at [first, first + count) (at most 64) of ACE's OWN heap. Once
+// ACE writes one of them itself, replay_mirror_watch_hits has its bit (k = index - first) and ours there are gone.
+// replay_mirror_our_write(true) around our own writes there (this thread), so they aren't taken for ACE's.
+void replay_mirror_watch(uint32_t first, uint32_t count);
+uint64_t replay_mirror_watch_hits();
+void replay_mirror_our_write(bool on);
+
 // Since the last call: descriptors ACE wrote that were mirrored, its writes into our reserved blocks, and the CPU time
 // the mirroring took (ms).
 struct MirrorWindow {

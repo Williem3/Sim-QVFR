@@ -107,7 +107,7 @@ bool eye_ready() {
 void eye_dump_log(int k, uint64_t at) {
     const auto rows = [&](int half, const char* which) {
         const float* f = reinterpret_cast<const float*>(eyeLive.dumpMapped + size_t(k) * 4096 + size_t(half) * 2048);
-        static const int kRows[] = {84, 85, 112, 13, 17, 21, 25, 14, 18, 22, 26, 16, 95, 103, 107, 96, 104, 108, 98, 110};
+        static const int kRows[] = {84, 85, 112, 73, 75, 76, 13, 17, 21, 25, 14, 18, 22, 26, 16, 95, 103, 107, 96, 104, 108, 98, 110};
         std::string line;
         char cell[96];
         for (const int r : kRows) {
@@ -166,12 +166,21 @@ void eye_record(List* gameList, const Stream& s) {
     uint64_t dumpFrameAt = 0;
     for (const Stream::EyePatch& p : s.eyePatches) {
         uint32_t params[kPatchParams] = {};
-        if (p.mode == 0) {
+        if (p.mode == 0 || p.mode == 8 || p.mode == 9) {
             const float floats[4] = {1.0f, 1.0f, p.w, p.h};  // the whole eye, at the list's live view size
             std::memcpy(params, floats, sizeof(floats));
             params[34] = 1;  // eyeMode
             std::memcpy(params + 35, &s.eyeBias, 4);  // mipBias
             params[22] = right_eye_fix_flags();  // flipRightY
+            if (p.mode == 0 && s.eyeOwn) {  // the right eye's own haze: the side-by-side copies (stereo lists only)
+                for (UINT k = 0; k < 3; ++k)
+                    params[44 + k] = focus.slotFirst + kOwnAceSrv + k - focus.baseIndex;
+                params[47] = 1;
+            }
+            if (p.mode == 9) {  // fix D own: the right half of ACE's stereo sky draw reads voxelGrid1
+                params[46] = focus.slotFirst + kOwnAceFogSrv - focus.baseIndex;
+                params[47] = 2;
+            }
             l->SetPipelineState(focus.patchPso.Get());
         } else {
             params[0] = static_cast<uint32_t>(p.mode);
@@ -182,9 +191,9 @@ void eye_record(List* gameList, const Stream& s) {
         l->SetComputeRoot32BitConstants(1, kPatchParams, params, 0);
         l->SetComputeRootConstantBufferView(0, p.from);
         l->SetComputeRootUnorderedAccessView(2, p.to);
-        l->Dispatch(p.mode == 0 ? 3 : 1, 1, 1);
+        l->Dispatch(p.mode == 0 || p.mode == 8 || p.mode == 9 ? 3 : 1, 1, 1);
         // Detailed logs: this list's pass constants as ACE gave them and as ours, one list a frame
-        if (p.mode == 0 && !dump && eyeLive.dumpMapped && eyeLive.dumpLeft.load(std::memory_order_relaxed) > 0) {
+        if ((p.mode == 0 || p.mode == 8) && !dump && eyeLive.dumpMapped && eyeLive.dumpLeft.load(std::memory_order_relaxed) > 0) {
             const uint64_t f = focus.frame.load(std::memory_order_relaxed);
             uint64_t was = eyeLive.dumpFrame.load();
             if (was != f && eyeLive.dumpFrame.compare_exchange_strong(was, f)) {

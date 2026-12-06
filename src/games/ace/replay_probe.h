@@ -84,6 +84,16 @@ struct ReplayFocusSettings {
     bool tyres = false;           // ACE's tyre pipeline has no single-pass-stereo variant (one instance, viewport 0: the left
                                   // eye only): each tyre draw in a stereo list drawn again for the right eye, in ACE's own
                                   // lists and in the focus replays
+    int brightSteps = 0;          // [experiment] ace_brightness_steps=1: the right-eye brightness steps (Ctrl+Alt+B);
+                                  // 2: Ctrl+Alt+B turns the right-eye match (rightAtmo) off and on
+    bool rightOwn = false;        // replay_right_eye_own (default off: no measurable gain, bright7): ACE's right eye gets its own haze and fog (fix B; when off or
+                                  // unavailable, rightAtmo's match of ACE's eye-0 edge takes over); 3 in
+                                  // ace_brightness_steps: Ctrl+Alt+B turns it off and on
+    int rightSkyFog = 1;          // replay_right_sky_fog: the fog over the right focus box's sky (fix D): 0 off, 1 match
+                                  // (eye 0's grid through the right box, as ACE's right eye reads it), 2 own (voxelGrid1
+                                  // for ACE's right sky half and the right box)
+    bool rightAtmo = true;        // replay_right_atmo: the focus views' sky and haze match ACE's right eye, which reads
+                                  // eye 0's maps (the sky at its own place, the haze at their right edge)
     bool fixation = true;         // replay_fixation: the left focus view's depth at its centre read (replay_fixation.cpp),
                                   // the layer converging both eyes' boxes at that distance (qvfr_fixation_m)
     int cull = 0;                 // replay_cull: ACE's instance visibility pass replayed with the focus frustums, the focus
