@@ -764,6 +764,8 @@ bool put_view_record(SIZE_T handle, const std::pair<ComPtr<ID3D12Resource>, D3D1
 size_t view_records_off_heap();
 // Under focus.lock: the OIT composite's input without a twin: its target views watched ("OIT target list").
 void watch_oit_target(ID3D12Resource* r);
+// Under focus.lock: twins of a game target the OIT composite reads, from a target view of it seen (false: none / failed).
+bool focus_oit_twins(ID3D12Resource* game);
 // Under focus.lock: off-heap record numbers of records erased elsewhere (the release sweeps) go too.
 void prune_view_numbers();
 constexpr size_t kSrvOffHeapCap = 6144;

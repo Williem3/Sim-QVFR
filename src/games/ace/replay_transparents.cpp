@@ -65,7 +65,9 @@ void focus_oit_record(List* gameList, const Stream& s) {
             const UINT64 g = s.oitTables[k].ptr;
             const auto info = g >= heapGpu ? focus.srvInfo.find(ace_cpu(static_cast<UINT>((g - heapGpu) / focus.increment)).ptr)
                                            : focus.srvInfo.end();
-            const auto twin = info == focus.srvInfo.end() ? focus.twins.end() : focus.twins.find(info->second.first.Get());
+            auto twin = info == focus.srvInfo.end() ? focus.twins.end() : focus.twins.find(info->second.first.Get());
+            if (twin == focus.twins.end() && info != focus.srvInfo.end() && focus_oit_twins(info->second.first.Get()))
+                twin = focus.twins.find(info->second.first.Get());
             if (twin == focus.twins.end()) {
                 why = info == focus.srvInfo.end()
                           ? "table " + std::to_string(k) + "'s view (heap index " +

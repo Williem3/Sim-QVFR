@@ -1072,6 +1072,61 @@ void focus_rebuild(const char* why) {
          static_cast<unsigned long long>(focus.srvRefused.load(std::memory_order_relaxed)));
 }
 
+// Under focus.lock: our twins of one game target (focus size and eye size), made from its target view. `s`: the list
+// that binds it (for the log), or none (made for the OIT composite, focus_oit_twins).
+bool add_twin(const ViewInfo& v, const Stream* s) {
+    const double k = focus.sizeK;
+    Twin t;
+    t.gameDesc = v.resource->GetDesc();
+    t.viewFormat = v.viewFormat != DXGI_FORMAT_UNKNOWN ? v.viewFormat : t.gameDesc.Format;
+    t.depth = v.depth;
+    t.name = debug_name(v.resource.Get());
+    t.eyeW = static_cast<UINT>(t.gameDesc.Width / 2);
+    t.eyeH = t.gameDesc.Height;
+    t.focusW = std::max(16u, static_cast<UINT>(std::lround(t.eyeW * k)));
+    t.focusH = std::max(16u, static_cast<UINT>(std::lround(t.eyeH * focus.sizeKy)));
+    t.focus = make_twin(t, t.focusW * 2, t.focusH, t.focusView, t.focusSlot);
+    t.eye = make_twin(t, t.eyeW * 2, t.eyeH, t.eyeView, t.eyeSlot);
+    if (!t.focus || !t.eye) {
+        free_slot(t.depth, t.focusSlot);
+        free_slot(t.depth, t.eyeSlot);
+        logf("replay focus: could not make twins of %s", t.name.c_str());
+        return false;
+    }
+    logd("replay focus: twin of %s (%s, format %d, %u sample(s)): focus %ux%u per eye (box %.0f%%, %.2f focus pixels "
+         "per eye pixel), reference %ux%u per eye",
+         t.name.c_str(), t.depth ? "depth" : "colour", static_cast<int>(t.gameDesc.Format), t.gameDesc.SampleDesc.Count,
+         t.focusW, t.focusH, focus.settings.boxFraction * 100, focus.settings.pixelScale, t.eyeW, t.eyeH);
+    if (t.name.rfind("oit", 0) == 0 && s)  // which list makes the OIT twins (they came back late or never after a rebuild)
+        logf("replay focus: twin of %s made by a list: stereo %d, draws %u, pass constants %zu, targets %zu, per-eye %d "
+             "(viewport x %.0f %.0fx%.0f), oit composite %d",
+             t.name.c_str(), s->stereo ? 1 : 0, s->draws, s->passConstants.size(), s->targets.size(), s->monoSeen ? 1 : 0,
+             s->monoX, s->monoW, s->monoH, s->oitDraw ? 1 : 0);
+    else if (t.name.rfind("oit", 0) == 0)
+        logf("replay focus: twin of %s made for the OIT composite (no list drawing into it was replayed since the rebuild)",
+             t.name.c_str());
+    focus.twins.emplace(v.resource.Get(), std::move(t));
+    twinsMade.fetch_add(1);
+    return true;
+}
+
+// Under focus.lock: twins of a game target the OIT composite reads, made from a target view of it we saw. After a live
+// settings change the per-eye transparents list that made them at the start may not come back for a long time or at
+// all (settings6 run 2026-12-06 11:01: made once at 11:01:12, never after three rebuilds; OIT composites 0.00 to the
+// end). The composite needs them at once: our per-eye replays draw into them when ACE's transparents come, the
+// composite of cleared twins changes nothing until then.
+bool focus_oit_twins(ID3D12Resource* game) {
+    if (focus.twins.count(game))
+        return true;
+    for (const auto& [h, v] : focus.views)
+        if (v.resource.Get() == game && !v.depth) {
+            if (!add_twin(v, nullptr))
+                return false;
+            return record_clear();
+        }
+    return false;
+}
+
 // Under focus.lock: twins for every target the list binds, each sized from its own game target (two eyes side by
 // side); a twin is made again when its game target's format, size or samples change (a resolution or MSAA change in
 // the game's settings).
@@ -1229,39 +1284,12 @@ bool focus_prepare(const Stream& s) {
         if (!slots_writable())
             return false;
     }
-    const double k = focus.sizeK;
     for (const SIZE_T h : s.targets) {
         const ViewInfo& v = focus.views[h];
         if (focus.twins.count(v.resource.Get()))
             continue;
-        Twin t;
-        t.gameDesc = v.resource->GetDesc();
-        t.viewFormat = v.viewFormat != DXGI_FORMAT_UNKNOWN ? v.viewFormat : t.gameDesc.Format;
-        t.depth = v.depth;
-        t.name = debug_name(v.resource.Get());
-        t.eyeW = static_cast<UINT>(t.gameDesc.Width / 2);
-        t.eyeH = t.gameDesc.Height;
-        t.focusW = std::max(16u, static_cast<UINT>(std::lround(t.eyeW * k)));
-        t.focusH = std::max(16u, static_cast<UINT>(std::lround(t.eyeH * focus.sizeKy)));
-        t.focus = make_twin(t, t.focusW * 2, t.focusH, t.focusView, t.focusSlot);
-        t.eye = make_twin(t, t.eyeW * 2, t.eyeH, t.eyeView, t.eyeSlot);
-        if (!t.focus || !t.eye) {
-            free_slot(t.depth, t.focusSlot);
-            free_slot(t.depth, t.eyeSlot);
-            logf("replay focus: could not make twins of %s", t.name.c_str());
+        if (!add_twin(v, &s))
             return false;
-        }
-        logd("replay focus: twin of %s (%s, format %d, %u sample(s)): focus %ux%u per eye (box %.0f%%, %.2f focus pixels "
-             "per eye pixel), reference %ux%u per eye",
-             t.name.c_str(), t.depth ? "depth" : "colour", static_cast<int>(t.gameDesc.Format), t.gameDesc.SampleDesc.Count,
-             t.focusW, t.focusH, focus.settings.boxFraction * 100, focus.settings.pixelScale, t.eyeW, t.eyeH);
-        if (t.name.rfind("oit", 0) == 0)  // which list makes the OIT twins (they came back late or never after a rebuild)
-            logf("replay focus: twin of %s made by a list: stereo %d, draws %u, pass constants %zu, targets %zu, per-eye %d "
-                 "(viewport x %.0f %.0fx%.0f), oit composite %d",
-                 t.name.c_str(), s.stereo ? 1 : 0, s.draws, s.passConstants.size(), s.targets.size(), s.monoSeen ? 1 : 0,
-                 s.monoX, s.monoW, s.monoH, s.oitDraw ? 1 : 0);
-        focus.twins.emplace(v.resource.Get(), std::move(t));
-        twinsMade.fetch_add(1);
         changed = true;
     }
     if ((changed || !focus.clearList) && !record_clear())
