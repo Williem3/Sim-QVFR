@@ -185,7 +185,7 @@ void json_flatten(const std::string& t, std::size_t open, const std::string& pre
     json_members(t, open, [&](const std::string& name, std::size_t b, std::size_t e) {
         if (t[b] == '{') {
             json_flatten(t, b, prefix + name + ".", out, values);
-        } else if (t[b] != '[') {
+        } else if (t[b] != '[' && name != "lastLoadedPresetName") {  // a preset's name is the player's own text
             std::string v = t.substr(b, e - b);
             if (v.size() >= 2 && v.front() == '"')
                 v = v.substr(1, v.size() - 2);

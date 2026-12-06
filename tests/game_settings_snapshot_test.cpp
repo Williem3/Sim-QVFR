@@ -169,8 +169,8 @@ int SIM_QVFR_TEST_MAIN() {
                   t.find("customGraphicOptions.shadowQuality=3\n") != std::string::npos &&
                   t.find("texCap=1\n") != std::string::npos && t.find("spectatorScreenMode=5\n") != std::string::npos &&
                   t.find("Alice") == std::string::npos && t.find("seasonRaceEventData") == std::string::npos &&
-                  t.find("list") == std::string::npos,
-              "acc: the graphics objects flattened and the top-level texture keys; no drivers, no arrays");
+                  t.find("list") == std::string::npos && t.find("lastLoadedPresetName") == std::string::npos,
+              "acc: the graphics objects flattened and the top-level texture keys; no drivers, arrays or preset name");
         check(sl::game_settings_summary(t) ==
                   L"DLSS true, DLSS quality 1, FSR false, Temporal AA false, Resolution 100, Pixel density 1, Preset 4",
               "acc: the summary");

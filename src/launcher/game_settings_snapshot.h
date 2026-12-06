@@ -33,7 +33,8 @@ std::string scs_settings_text(const char* game, bool ok, const std::string& conf
 // Assetto Corsa Competizione's copy from Documents\Assetto Corsa Competizione\Config\menuSettings.json's bytes (pure, for
 // the test; UTF-8 with or without a BOM, or UTF-16LE): its "graphicOptions" and "customGraphicOptions" objects, each
 // value as <object>.<key>=<value> (a nested object's keys joined by '.'), and the top-level texCap, texDDS, texMips and
-// spectatorScreenMode. Nothing else of the file: the rest of it holds the championship's drivers and cars.
+// spectatorScreenMode. Nothing else of the file: the rest of it holds the championship's drivers and cars (and
+// lastLoadedPresetName, a name the player typed, is left out too).
 std::string acc_settings_text(bool ok, const std::string& menuSettings);
 
 // rFactor 2's copy from its UserData's Config_DX11_VR.ini (or Config_DX11.ini) and player\player.JSON bytes (pure, for
