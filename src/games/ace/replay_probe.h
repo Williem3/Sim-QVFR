@@ -89,6 +89,9 @@ struct ReplayFocusSettings {
     bool rightOwn = true;         // replay_right_eye_own: ACE's right eye gets its own haze and fog (fix B; when off or
                                   // unavailable, rightAtmo's match of ACE's eye-0 edge takes over); 3 in
                                   // ace_brightness_steps: Ctrl+Alt+B turns it off and on
+    int rightSkyFog = 1;          // replay_right_sky_fog: the fog over the right focus box's sky (fix D): 0 off, 1 match
+                                  // (eye 0's grid through the right box, as ACE's right eye reads it), 2 own (voxelGrid1
+                                  // for ACE's right sky half and the right box)
     bool rightAtmo = true;        // replay_right_atmo: the focus views' sky and haze match ACE's right eye, which reads
                                   // eye 0's maps (the sky at its own place, the haze at their right edge)
     bool fixation = true;         // replay_fixation: the left focus view's depth at its centre read (replay_fixation.cpp),

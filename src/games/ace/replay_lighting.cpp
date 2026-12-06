@@ -668,6 +668,33 @@ void focus_fog_record(List* gameList, const Stream& s) {
                 focus.fogResampleViews = true;
                 log_line("replay focus: fog: resampling ACE's voxelGrid0 / 1 through each focus box (replay_fog=2)");
             }
+            if (!focus.fogRight && !focus.fogRightBroken && focus.fogGrid[0]) {  // fix D match: its grid, once
+                D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+                D3D12_RESOURCE_DESC d = focus.fogGrid[0]->GetDesc();
+                if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                                                           nullptr, IID_PPV_ARGS(&focus.fogRight)))) {
+                    focus.fogRightBroken = true;
+                    log_line("replay focus: right-eye sky fog: could not make eye 0's grid for the right box (match off)");
+                } else {
+                    inReplay = true;
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+                    u.Format = d.Format;
+                    u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+                    u.Texture3D.WSize = d.DepthOrArraySize;
+                    uavViewOriginal(device.Get(), focus.fogRight.Get(), nullptr, &u, game_cpu(focus.fogUavFirst + kRightFogUav));
+                    D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+                    v.Format = d.Format;
+                    v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+                    v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    v.Texture3D.MipLevels = 1;
+                    srvViewOriginal(device.Get(), focus.fogRight.Get(), &v, game_cpu(focus.slotFirst + kRightFogSrv));
+                    inReplay = false;
+                    logf("replay focus: right-eye sky fog: eye 0's grid through the right box %llux%ux%u at bindless %u (match "
+                         "mode: the right half of the focus sky reads it, as ACE's right eye reads voxelGrid0 there)",
+                         static_cast<unsigned long long>(d.Width), d.Height, static_cast<unsigned>(d.DepthOrArraySize),
+                         focus.slotFirst + kRightFogSrv - focus.baseIndex);
+                }
+            }
             rr = acquire_replay();
             focus_centres(centre);
             ownFog = rr && focus.ownMade && !focus.ownBroken && focus.sbsPso && focus_right_own_on();
@@ -714,6 +741,26 @@ void focus_fog_record(List* gameList, const Stream& s) {
                 l->SetPipelineState(focus.atmoPso[1].Get());
             }
             barrier(l, grid, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+        }
+        // Fix D match: eye 0's grid through the right box, for the right half of the focus sky.
+        if (focus.fogRight && rightSkyFog.load(std::memory_order_relaxed) == 1) {
+            ID3D12Resource* grid = focus.fogRight.Get();
+            const D3D12_RESOURCE_DESC d = grid->GetDesc();
+            uint32_t p[10] = {};
+            const float f0[3] = {box, centre[1][0], centre[1][1]};
+            std::memcpy(p, f0, sizeof(f0));
+            p[3] = static_cast<uint32_t>(d.Width);
+            p[4] = d.Height;
+            p[5] = d.DepthOrArraySize;
+            barrier(l, grid, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            l->SetComputeRoot32BitConstants(0, 10, p, 0);
+            l->SetComputeRoot32BitConstants(0, 1, &boxYBits, 10);
+            atmo_source_region(l, false);
+            l->SetComputeRootDescriptorTable(1, game_gpu(focus.slotFirst + 67));
+            l->SetComputeRootDescriptorTable(2, game_gpu(focus.fogUavFirst + kRightFogUav));
+            l->Dispatch((p[3] + 7) / 8, (p[4] + 7) / 8, p[5]);
+            barrier(l, grid, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+            focus.fogRightFrame.store(focus.frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
         }
         // The right eye's own haze: the fog grids side by side, ACE's (voxelGrid0 | 1) and ours (box 0 | box 1).
         if (ownFog) {
@@ -1292,17 +1339,20 @@ bool focus_own_prepare() {
         focus.ownBroken = true;
         return false;
     }
-    // Fix C: ACE's eye-1 sky maps, ACE's own view of each, into ACE's heap (unless ACE has written there already).
-    if (!(replay_mirror_watch_hits() & 3) && focus.atmoGame[6] && focus.atmoGame[7]) {
+    // Fix D own: ACE's voxelGrid1 into ACE's heap (unless ACE has written there already).
+    if (!(replay_mirror_watch_hits() & 1) && focus.gameGrid[1]) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+        v.Format = focus.gameGrid[1]->GetDesc().Format;
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+        v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        v.Texture3D.MipLevels = 1;
         replay_mirror_our_write(true);
-        for (int k = 0; k < 2; ++k)
-            srvViewOriginal(device.Get(), focus.atmoGame[6 + k], &focus.atmoGameView[6 + k],
-                            ace_cpu(focus.slotFirst + kOwnAceSkySrv + k));
+        srvViewOriginal(device.Get(), focus.gameGrid[1].Get(), &v, ace_cpu(focus.slotFirst + kOwnAceFogSrv));
         replay_mirror_our_write(false);
         focus.ownSkyMade = true;
-        logf("replay focus: right eye's own sky: ACE's eye-1 sky maps at bindless %u, %u in its own heap (its stereo sky "
-             "draw's right half reads them)",
-             focus.slotFirst + kOwnAceSkySrv - focus.baseIndex, focus.slotFirst + kOwnAceSkySrv + 1 - focus.baseIndex);
+        logf("replay focus: right-eye sky fog: ACE's voxelGrid1 at bindless %u in its own heap (own mode: its stereo sky "
+             "draw's right half reads it)",
+             focus.slotFirst + kOwnAceFogSrv - focus.baseIndex);
     }
     const D3D12_RESOURCE_DESC a = focus.own[0]->GetDesc(), f = focus.own[4]->GetDesc();
     logf("replay focus: right eye's own haze: side-by-side maps made: haze %llux%ux%u, fog %llux%ux%u; ACE's at bindless "

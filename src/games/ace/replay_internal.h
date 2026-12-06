@@ -163,7 +163,7 @@ struct Stream {
     bool eyeSky = false;                       // and its own sky (skyNow), taken with it
     struct EyePatch {
         D3D12_GPU_VIRTUAL_ADDRESS from, to;
-        int mode;    // 0 pass constants (8: the sky's, without the own haze; 9: the sky's right half, eye 1's sky maps), 1 tile culling, 2 normal reconstruction, 3 deferred shadows, 4 velocity packing
+        int mode;    // 0 pass constants (8: the sky's, without the own haze; 9: the sky's right half, voxelGrid1 as its fog), 1 tile culling, 2 normal reconstruction, 3 deferred shadows, 4 velocity packing
         float w, h;  // mode 0: the list's live view size
     };
     std::vector<EyePatch> eyePatches;
@@ -469,9 +469,14 @@ struct Focus {
     ComPtr<ID3D12Resource> own[6];
     ComPtr<ID3D12PipelineState> sbsPso;
     bool ownMade = false, ownBroken = false;
-    // Fix C (the right eye's own sky): ACE's eye-1 sky maps (atmoGame[6], [7]) at kOwnAceSkySrv, + 1 in ACE's own heap
-    // (our reserved block, watched); ACE's stereo sky draw drawn per half, the right half's constants naming them.
+    // Fix D's own mode: ACE's voxelGrid1 at kOwnAceFogSrv in ACE's own heap (our reserved block, watched); ACE's stereo
+    // sky draw drawn per half, the right half's constants naming it (76.w).
     bool ownSkyMade = false;
+    // Fix D's match: eye 0's grid (voxelGrid0) resampled through the right box (SRV kRightFogSrv, UAV kRightFogUav of
+    // the fog UAV block), made each frame by the fog resample when asked.
+    ComPtr<ID3D12Resource> fogRight;
+    bool fogRightBroken = false;
+    std::atomic<uint64_t> fogRightFrame{UINT64_MAX};
     std::atomic<uint64_t> ownAtmoFrame{UINT64_MAX}, ownFogFrame{UINT64_MAX};
     ComPtr<ID3D12PipelineState> atmoGridPso;
     ComPtr<ID3D12Resource> atmoGridConstants;
@@ -684,7 +689,7 @@ struct EyeLive {
     // stereo scene draws read our copy.
     std::atomic<bool> rightFlipY{false}, fixNow{false};
     std::atomic<bool> ownNow{false};  // the right eye's own haze in effect (focus_right_own_on, taken at a frame's end)
-    std::atomic<bool> skyNow{false};  // and its own sky (fix C: ACE's stereo sky draw per half)
+    std::atomic<bool> skyNow{false};  // and its own sky fog (fix D own: ACE's stereo sky draw per half)
     std::atomic<uint64_t> skySplits{0};  // ACE's sky draws drawn per half
     std::atomic<uint64_t> stereoOther{0};  // stereo draws with root 1 bound outside ACE's scene root (not ours)
     std::atomic<uint64_t> fixDraws{0};  // stereo scene draws that read our copy for it alone (eye_apply)
@@ -755,11 +760,13 @@ inline bool focus_right_atmo_on() { return rightAtmo.load(std::memory_order_rela
 // turns it off/on). Asked: rightOwn; in effect this frame (asked, made, ACE's slots still ours): eyeLive.ownNow.
 extern std::atomic<bool> rightOwn;
 inline bool focus_right_own_on() { return rightOwn.load(std::memory_order_relaxed); }
-// The bright5 sweep (ace_brightness_steps=4): fix C (ACE's right sky from eye 1's maps) on/off apart from fix B, and
-// which sky maps the focus right box reads: 0 as the fixes pick, 1 eye 0's made for the right box (fix A's set),
-// 2 ours from eye 1's (the right box's own).
-extern std::atomic<bool> rightSky;
-extern std::atomic<int> focusRightSky;
+// Fix D, the fog over the right eye's sky ([experiment] replay_right_sky_fog, default 1). ACE's sky shader reads the
+// fog grid (76.w) at each eye's own screen uv; its stereo draw names eye 0's grid for both eyes, and so did our focus
+// sky for both boxes: the right focus box got the LEFT box's resample of it (bright5: right focus sky 1.09 / 1.33 of
+// ACE's). 0 off (as bright4); 1 match: the right half of the focus sky reads eye 0's grid resampled through the RIGHT
+// box (where ACE's right eye reads it); 2 own: ACE's right sky half and the right focus box read voxelGrid1 (ACE's
+// right eye's own grid). The bright6 sweep (ace_brightness_steps=4) steps through them.
+extern std::atomic<int> rightSkyFog;
 extern RecordTiming recordTiming;
 extern thread_local uint64_t skyCheckTicks, emitOps;
 extern std::atomic<int> cullProbePhase;

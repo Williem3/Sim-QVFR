@@ -177,9 +177,8 @@ void eye_record(List* gameList, const Stream& s) {
                     params[44 + k] = focus.slotFirst + kOwnAceSrv + k - focus.baseIndex;
                 params[47] = 1;
             }
-            if (p.mode == 9) {  // the right eye's own sky (fix C): the right half of ACE's stereo sky draw
-                params[44] = focus.slotFirst + kOwnAceSkySrv - focus.baseIndex;
-                params[45] = focus.slotFirst + kOwnAceSkySrv + 1 - focus.baseIndex;
+            if (p.mode == 9) {  // fix D own: the right half of ACE's stereo sky draw reads voxelGrid1
+                params[46] = focus.slotFirst + kOwnAceFogSrv - focus.baseIndex;
                 params[47] = 2;
             }
             l->SetPipelineState(focus.patchPso.Get());

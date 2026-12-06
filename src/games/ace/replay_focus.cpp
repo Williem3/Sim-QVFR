@@ -905,6 +905,9 @@ void focus_rebuild(const char* why) {
         drop(focus.fogHistory[e][1]);
         focus.gameGrid[e].Reset();
     }
+    drop(focus.fogRight);
+    focus.fogRightBroken = false;
+    focus.fogRightFrame = UINT64_MAX;
     focus.fogMade = focus.fogHistoryValid = focus.fogReady = focus.fogMissLogged = focus.fogResampleViews = false;
     focus.uavBaseIndex = focus.fogUavFirst = 0;
     // shadow
@@ -1489,16 +1492,28 @@ void focus_record(List* gameList, const Stream& s, bool mono) {
         params[44] = params[45] = params[46] = params[47] = 0;
         if (ownOn)
             copies(lefts);
-        const int pick = focusRightSky.load(std::memory_order_relaxed);
-        if (pick == 2 || (pick == 0 && ownOn && eyeLive.skyNow.load(std::memory_order_relaxed))) {
-            // fix C: ACE's right eye draws its sky from its own (eye 1's) maps: ours, the right box's eye-1 sky maps
-            params[26] = focus.slotFirst + 40 + 6 - focus.baseIndex;
-            params[27] = focus.slotFirst + 40 + 7 - focus.baseIndex;
-        } else if (skyRightOn) {
+        if (skyRightOn) {
             params[26] = focus.slotFirst + kRightMapSrv + 2 - focus.baseIndex;
             params[27] = focus.slotFirst + kRightMapSrv + 3 - focus.baseIndex;
         }
+        // Fix D: the fog over the right half's sky (76.w, read at the box's own uv): eye 0's grid through the RIGHT box
+        // (match), or voxelGrid1 through it (own), instead of the left box's grid.
+        const uint32_t fogLeft = params[20];
+        const int skyFog = rightSkyFog.load(std::memory_order_relaxed);
+        uint32_t fogPick = 0;
+        if (fogLeft && skyFog == 1 && recent(focus.fogRightFrame.load(std::memory_order_relaxed)))
+            fogPick = 1, params[20] = focus.slotFirst + kRightFogSrv - focus.baseIndex;
+        else if (fogLeft && skyFog == 2 && params[33])
+            fogPick = 2, params[20] = params[33];
         copies(rights);
+        params[20] = fogLeft;
+        static std::atomic<int> fogSaid{-1};
+        if (static_cast<int>(fogPick) != fogSaid.exchange(static_cast<int>(fogPick)))
+            logf("replay focus: right-eye sky fog: the right half of the focus sky reads %s (frame %llu)",
+                 fogPick == 1   ? "eye 0's grid through the right box (match)"
+                 : fogPick == 2 ? "voxelGrid1 through the right box (own)"
+                                : "the left box's grid (off)",
+                 static_cast<unsigned long long>(frameNow));
         for (size_t i = 0; i < s.passConstants.size(); ++i)
             skyRight.push_back({passMine[i], ownOn ? lefts[i] : 0, rights[i]});
     }

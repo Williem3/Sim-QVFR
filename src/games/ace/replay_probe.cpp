@@ -220,8 +220,7 @@ std::atomic<unsigned> liveDiag{0};
 std::atomic<unsigned> brightTest{0};
 std::atomic<bool> rightAtmo{true};
 std::atomic<bool> rightOwn{true};
-std::atomic<bool> rightSky{true};
-std::atomic<int> focusRightSky{0};
+std::atomic<int> rightSkyFog{1};
 }  // namespace replay_detail
 namespace {
 uint64_t windowFrames = 0, window = 0;
@@ -249,20 +248,19 @@ constexpr int kBrightStepCount = static_cast<int>(sizeof(kBrightSteps) / sizeof(
 int brightStep = -1;
 bool brightKeyDown = false;
 
-// The bright5 sweep (ace_brightness_steps=4): Ctrl+Alt+B runs these one after another, kSweepFrames each, with a
-// sample (ACE's eyes left / right, ours / the eye's per eye, the sky map pictures of both eyes) kSweepSample frames
-// into each. Fix A's match (replay_right_atmo) stays on throughout.
+// The bright6 sweep (ace_brightness_steps=4): Ctrl+Alt+B runs these one after another, kSweepFrames each, with a
+// sample (ACE's eyes left / right, ours / the eye's per eye, the sky map pictures) kSweepSample frames into each. Fix
+// A's match (replay_right_atmo) stays on throughout.
 struct SweepStep {
-    bool own, sky;  // fix B (rightOwn), fix C (rightSky)
-    int focusSky;   // focusRightSky
+    bool own;    // fix B (rightOwn)
+    int skyFog;  // fix D (rightSkyFog)
     const char* name;
 };
 constexpr SweepStep kSweep[] = {
-    {true, false, 1, "fix B; ACE's right sky as ACE draws it (eye 0's maps); focus right: eye 0's maps for the right box"},
-    {true, false, 2, "fix B; ACE's right sky as ACE draws it (eye 0's maps); focus right: eye 1's maps"},
-    {true, true, 2, "fix B + C; ACE's right sky from eye 1's maps; focus right: eye 1's maps"},
-    {true, true, 1, "fix B + C; ACE's right sky from eye 1's maps; focus right: eye 0's maps for the right box"},
-    {false, false, 0, "fix A only (both eyes' haze and sky from eye 0's, as ACE draws them)"},
+    {true, 0, "fix B; sky fog off: the right focus sky reads the left box's fog grid (as bright4/5)"},
+    {true, 1, "fix B; sky fog MATCH: the right focus sky reads eye 0's grid through the right box (ACE's right eye as it is)"},
+    {true, 2, "fix B; sky fog OWN: ACE's right sky half and the right focus sky read voxelGrid1"},
+    {false, 1, "fix A only; sky fog MATCH"},
 };
 constexpr int kSweepCount = static_cast<int>(sizeof(kSweep) / sizeof(kSweep[0]));
 constexpr uint64_t kSweepFrames = 360, kSweepSample = 240;
@@ -273,8 +271,7 @@ void sweep_apply(int k, uint64_t ended) {
     using namespace replay_detail;
     const SweepStep& st = kSweep[k];
     rightOwn.store(st.own, std::memory_order_relaxed);
-    rightSky.store(st.sky, std::memory_order_relaxed);
-    focusRightSky.store(st.focusSky, std::memory_order_relaxed);
+    rightSkyFog.store(st.skyFog, std::memory_order_relaxed);
     sweepStart = ended;
     focus.sampleFrame = ended + kSweepSample;
     logf("brightness sweep step %d/%d from frame %llu: %s; sample at frame %llu", k + 1, kSweepCount,
@@ -290,17 +287,17 @@ void bright_step(uint64_t ended) {
                       (GetAsyncKeyState('B') & 0x8000);
     const bool pressed = down && !brightKeyDown;
     brightKeyDown = down;
-    if (focus.settings.brightSteps == 4) {  // the bright5 sweep
+    if (focus.settings.brightSteps == 4) {  // the bright6 sweep
         if (sweepStep >= 0 && ended >= sweepStart + kSweepFrames) {
             if (++sweepStep < kSweepCount) {
                 sweep_apply(sweepStep, ended);
             } else {
                 sweepStep = -1;
                 rightOwn.store(focus.settings.rightOwn, std::memory_order_relaxed);
-                rightSky.store(true, std::memory_order_relaxed);
-                focusRightSky.store(0, std::memory_order_relaxed);
-                logf("brightness sweep done at frame %llu: back to the settings (fix B %s, fix C on)",
-                     static_cast<unsigned long long>(ended), focus.settings.rightOwn ? "on" : "off");
+                rightSkyFog.store(focus.settings.rightSkyFog, std::memory_order_relaxed);
+                logf("brightness sweep done at frame %llu: back to the settings (fix B %s, sky fog %d)",
+                     static_cast<unsigned long long>(ended), focus.settings.rightOwn ? "on" : "off",
+                     focus.settings.rightSkyFog);
                 simqvfr::games::game_notice("Brightness sweep done", "You can move again", 4000);
             }
         }
@@ -2473,10 +2470,10 @@ void note_sky_draw(Stream* s) {
         std::find(s->skyTables.begin(), s->skyTables.end(), s->gfxTables[4].ptr) == s->skyTables.end())
         s->skyTables.push_back(s->gfxTables[4].ptr);
 }
-// Fix C, the right eye's own sky: ACE's stereo sky draw (reading our constants copy, mode 8) drawn per half in its own
-// list: the left eye's half as it is, the right eye's half again with the copy naming eye 1's sky maps (mode 9). ACE's
-// sky shader reads ONE pair of sky maps (eye 0's) at each eye's own screen uv: its right eye showed eye 0's sky
-// gradient at the wrong place (left / right 1.17-1.19 on the sky, bright3 run). True when it drew.
+// Fix D own: ACE's stereo sky draw (reading our constants copy, mode 8) drawn per half in its own list: the left eye's
+// half as it is, the right eye's half again with the copy naming voxelGrid1 as its fog grid (mode 9). ACE's sky shader
+// reads the fog grid (76.w) at each eye's own screen uv, and its stereo draw names eye 0's grid for both eyes. (Its
+// eye-1 sky maps are a copy of eye 0's, bright5 run: those stay.) True when it drew.
 template <class Draw> bool ace_sky_split(List* l, Stream* s, Draw draw) {
     if (!s->eyeSky || !s->skyBound || !s->eyeCbv1 || s->vpN != 2 || !s->gfxCbvs[kPassConstantsRoot] ||
         s->gfxRoot != s->cbv1Root)
@@ -2525,8 +2522,8 @@ template <class Draw> bool ace_sky_split(List* l, Stream* s, Draw draw) {
     eyeLive.skySplits.fetch_add(1, std::memory_order_relaxed);
     static std::atomic<bool> said{false};
     if (!said.exchange(true))
-        logf("replay eye: right eye's own sky: ACE's stereo sky draw drawn per half (left %ld..%ld, right %ld..%ld), the "
-             "right half from eye 1's sky maps",
+        logf("replay eye: right-eye sky fog own: ACE's stereo sky draw drawn per half (left %ld..%ld, right %ld..%ld), the "
+             "right half's fog voxelGrid1",
              half[0].left, half[0].right, half[1].left, half[1].right);
     return true;
 }
@@ -2842,6 +2839,7 @@ bool replay_probe_start(ID3D12Device* d, int mode, ID3D12CommandQueue* queue, co
         focus.settings = settings;  // before any hook reads it
         replay_detail::rightAtmo.store(settings.rightAtmo, std::memory_order_relaxed);
         replay_detail::rightOwn.store(settings.rightOwn, std::memory_order_relaxed);
+        replay_detail::rightSkyFog.store(settings.rightSkyFog, std::memory_order_relaxed);
     focus.renderScale = settings.dlss ? std::clamp(settings.dlssScale, 0.4, 1.0) : 1.0;
     focus.outK = settings.boxFraction * settings.pixelScale;
     focus.outKy = (settings.boxFractionY > 0 ? settings.boxFractionY : settings.boxFraction) *
@@ -3332,16 +3330,17 @@ void replay_probe_frame_end() {
                 const bool ownNext = whyOwn == 0;
                 static int whyOwnSaid = -1;
                 eyeLive.ownNow.store(ownNext, std::memory_order_relaxed);
-                // Fix C, the right eye's own sky: with the own haze, ACE's eye-1 sky maps' views in its heap still ours.
-                const bool skyNext = ownNext && focus.ownSkyMade && !(watched & 3) && rightSky.load(std::memory_order_relaxed);
+                // Fix D own: with the own haze, ACE's voxelGrid1 view in its heap still ours.
+                const bool skyNext = ownNext && focus.ownSkyMade && !(watched & 1) &&
+                                     rightSkyFog.load(std::memory_order_relaxed) == 2;
                 if (skyNext != eyeLive.skyNow.exchange(skyNext, std::memory_order_relaxed))
-                    logf("replay eye: right eye's own sky %s (frame %llu)",
-                         skyNext ? "ON: ACE's stereo sky draw drawn per half, the right half from eye 1's sky maps"
-                         : (watched & 3) ? "off: ACE wrote its own descriptors over our sky map views"
+                    logf("replay eye: right-eye sky fog own %s (frame %llu)",
+                         skyNext ? "ON: ACE's stereo sky draw drawn per half, the right half's fog voxelGrid1"
+                         : (watched & 1) ? "off: ACE wrote its own descriptor over our voxelGrid1 view"
                                          : "off",
                          static_cast<unsigned long long>(ended));
                 if (ended % 900 == 0 && skyNext)
-                    logd("replay eye: right eye's own sky: %.2f of ACE's sky draws a frame drawn per half",
+                    logd("replay eye: right-eye sky fog own: %.2f of ACE's sky draws a frame drawn per half",
                          eyeLive.skySplits.exchange(0) / 900.0);
                 if (whyOwn != whyOwnSaid) {
                     whyOwnSaid = whyOwn;
