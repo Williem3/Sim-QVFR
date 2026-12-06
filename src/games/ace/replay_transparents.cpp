@@ -17,6 +17,31 @@ namespace simqvfr::replay_detail {
 
 // At the game's Close of the list with oitComposite (one full-target draw): again on our twins, with its three tables
 // (accumulation, reveal, flags: fixed descriptors, not bindless) pointing at our views of our twins (slots 29-31).
+// Under focus.lock: why the OIT composite's input has no twin, for its "not replayed" line: the game's resource (size,
+// format, samples), whether a render-target view of ours names it (a list drawing into it was seen), and the twins of
+// the same name (another resource: the game made it again). settings2 run 2026-12-06 10:12: after the first live
+// settings change, "no twin of oitAccumulation" at every OIT composite until the end.
+static std::string oit_missing_twin(ID3D12Resource* r) {
+    const D3D12_RESOURCE_DESC d = r->GetDesc();
+    const std::string name = debug_name(r);
+    size_t rtvs = 0;
+    for (const auto& [h, v] : focus.views)
+        rtvs += v.resource.Get() == r;
+    std::string text = name + " (" + std::to_string(d.Width) + "x" + std::to_string(d.Height) + ", format " +
+                       std::to_string(static_cast<int>(d.Format)) + ", " + std::to_string(d.SampleDesc.Count) +
+                       " sample(s); " + std::to_string(rtvs) + " target view(s) of it seen; twins named so:";
+    size_t same = 0;
+    for (const auto& [game, t] : focus.twins)
+        if (t.name == name) {
+            ++same;
+            text += " " + std::to_string(t.gameDesc.Width) + "x" + std::to_string(t.gameDesc.Height) + " s" +
+                    std::to_string(t.gameDesc.SampleDesc.Count);
+        }
+    text += same ? "" : " none";
+    text += "; " + std::to_string(focus.twins.size()) + " twins in all)";
+    return text;
+}
+
 void focus_oit_record(List* gameList, const Stream& s) {
     Replay* r = nullptr;
     std::vector<std::pair<SIZE_T, SIZE_T>> focusTargets;
@@ -45,7 +70,7 @@ void focus_oit_record(List* gameList, const Stream& s) {
                           ? "table " + std::to_string(k) + "'s view (heap index " +
                                 std::to_string((g - heapGpu) / focus.increment) + ") wasn't seen; " +
                                 std::to_string(focus.srvInfo.size()) + " render-target views known"
-                          : "no twin of " + debug_name(info->second.first.Get());
+                          : "no twin of " + oit_missing_twin(info->second.first.Get());
                 ok = false;
                 break;
             }
