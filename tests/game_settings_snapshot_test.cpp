@@ -153,6 +153,55 @@ int SIM_QVFR_TEST_MAIN() {
               "scs: an unreadable config.cfg said so");
     }
 
+    // ACC: menuSettings.json's two graphics objects (nested keys joined) and the four top-level keys; the
+    // championship's drivers and cars left out; UTF-16LE read too; a broken file said so.
+    {
+        const std::string json =
+            "\xEF\xBB\xBF{\r\n  \"texCap\": 1,\r\n  \"seasonRaceEventData\": {\"driverName\": \"Alice Example\", \"cars\": [1, 2]},\r\n"
+            "  \"graphicOptions\": {\"lastLoadedPresetName\": \"\", \"resolution\": {\"x\": 2560, \"y\": 1440},\r\n"
+            "    \"dLSSEnable\": true, \"dLSSQuality\": 1, \"aMDFSREnable\": false, \"isAATemporal\": false,\r\n"
+            "    \"pixelDensity\": 1, \"gfxPreset\": 4, \"list\": [3, 4]},\r\n"
+            "  \"customGraphicOptions\": {\"resolutionQuality\": 100, \"shadowQuality\": 3},\r\n"
+            "  \"spectatorScreenMode\": 5\r\n}\r\n";
+        const std::string t = sl::acc_settings_text(true, json);
+        check(t.find("graphicOptions.resolution.x=2560\n") != std::string::npos &&
+                  t.find("graphicOptions.dLSSEnable=true\n") != std::string::npos &&
+                  t.find("customGraphicOptions.shadowQuality=3\n") != std::string::npos &&
+                  t.find("texCap=1\n") != std::string::npos && t.find("spectatorScreenMode=5\n") != std::string::npos &&
+                  t.find("Alice") == std::string::npos && t.find("seasonRaceEventData") == std::string::npos &&
+                  t.find("list") == std::string::npos,
+              "acc: the graphics objects flattened and the top-level texture keys; no drivers, no arrays");
+        check(sl::game_settings_summary(t) ==
+                  L"DLSS true, DLSS quality 1, FSR false, Temporal AA false, Resolution 100, Pixel density 1, Preset 4",
+              "acc: the summary");
+        std::string utf16 = "\xFF\xFE";
+        for (const char c : std::string("{\"graphicOptions\": {\"dLSSEnable\": false}}"))
+            utf16 += std::string{c, '\0'};
+        check(sl::acc_settings_text(true, utf16).find("graphicOptions.dLSSEnable=false\n") != std::string::npos,
+              "acc: a UTF-16LE file read too");
+        const std::string broken = sl::acc_settings_text(true, "{\"graphicOptions\": {\"x\": ");
+        check(broken.find("not a whole JSON object") != std::string::npos && broken.find("\"x\"") == std::string::npos,
+              "acc: a broken file left out, said so");
+    }
+
+    // rF2: LMU's layouts, rF2's rendering keys only; the GPU id and HUD keys left out.
+    {
+        const std::string ini = "//[[gMa1.002f (c)2016    ]]\r\n[COMPONENTS]\r\nVideoGUID=00002C05-0000\r\n"
+                                "EPostProcessingSettings=1\r\nMSAA=0\r\nUseFXAA=0\r\n";
+        const std::string player = "{\r\n  \"Graphic Options\":{\r\n    \"Shadows\":3,\r\n    \"Shadows#\":\"desc\",\r\n"
+                                   "    \"Track Detail\":2,\r\n    \"HUD file\":\"Ponscreen.ini\",\r\n"
+                                   "    \"Max Visible Vehicles\":12\r\n  },\r\n  \"DRIVER\":{\r\n    \"Player Name\":\"Alice\"\r\n  }\r\n}\r\n";
+        const std::string t = sl::rf2_settings_text(true, ini, true, player);
+        check(t.find("EPostProcessingSettings=1\n") != std::string::npos && t.find("Shadows=3\n") != std::string::npos &&
+                  t.find("Track Detail=2\n") != std::string::npos && t.find("VideoGUID") == std::string::npos &&
+                  t.find("HUD file") == std::string::npos && t.find("Alice") == std::string::npos &&
+                  t.find("Special FX= ; not in the file\n") != std::string::npos,
+              "rf2: the rendering keys only, a missing one said so; no GPU id, HUD or driver");
+        check(sl::game_settings_summary(t) ==
+                  L"EPostProcessingSettings 1, MSAA 0, UseFXAA 0, Track Detail 2, Shadows 3, Max Visible Vehicles 12",
+              "rf2: the summary");
+    }
+
     fs::remove_all(folder, ec);
     return test_result();
 }

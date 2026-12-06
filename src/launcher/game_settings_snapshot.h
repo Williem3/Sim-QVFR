@@ -30,6 +30,16 @@ std::string game_settings_text(const char* gameId, const std::wstring& exe);
 // could not be read.
 std::string scs_settings_text(const char* game, bool ok, const std::string& config);
 
+// Assetto Corsa Competizione's copy from Documents\Assetto Corsa Competizione\Config\menuSettings.json's bytes (pure, for
+// the test; UTF-8 with or without a BOM, or UTF-16LE): its "graphicOptions" and "customGraphicOptions" objects, each
+// value as <object>.<key>=<value> (a nested object's keys joined by '.'), and the top-level texCap, texDDS, texMips and
+// spectatorScreenMode. Nothing else of the file: the rest of it holds the championship's drivers and cars.
+std::string acc_settings_text(bool ok, const std::string& menuSettings);
+
+// rFactor 2's copy from its UserData's Config_DX11_VR.ini (or Config_DX11.ini) and player\player.JSON bytes (pure, for
+// the test): the rendering keys of [COMPONENTS] and "Graphic Options" only (LMU's file layouts: rFactor 2 is its engine).
+std::string rf2_settings_text(bool configOk, const std::string& config, bool playerOk, const std::string& player);
+
 // Le Mans Ultimate's copy from its two files' bytes (pure, for the test): UserData\Config_DX11_VR.ini's [COMPONENTS]
 // and UserData\player\Settings.JSON's "Graphic Options".
 std::string lmu_settings_text(bool configOk, const std::string& config, bool playerOk, const std::string& player);
