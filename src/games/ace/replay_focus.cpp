@@ -801,6 +801,7 @@ size_t sweep_released(bool* used = nullptr) {
     std::erase_if(focus.views, [&](const auto& v) { return dead.count(v.second.resource.Get()) != 0; });
     std::erase_if(focus.srvInfo, [&](const auto& v) { return dead.count(v.second.first.Get()) != 0; });
     std::erase_if(focus.views3d, [&](const ComPtr<ID3D12Resource>& r) { return dead.count(r.Get()) != 0; });
+    prune_view_numbers();
     return dead.size();
 }
 
@@ -841,6 +842,10 @@ bool in_game_heap(SIZE_T handle) {
     return lo && handle >= lo && handle < hi;
 }
 }  // namespace
+
+void prune_view_numbers() {
+    std::erase_if(focus.srvOffNumber, [](const auto& v) { return !focus.srvInfo.count(v.first); });
+}
 
 size_t view_records_off_heap() {
     return focus.srvOffNumber.size();
@@ -972,6 +977,10 @@ void focus_rebuild(const char* why) {
     }
     focus.fogMade = focus.fogHistoryValid = focus.fogReady = focus.fogMissLogged = focus.fogResampleViews = false;
     focus.uavBaseIndex = focus.fogUavFirst = 0;
+    // ACE's grid descriptions are read again from its current grids: kept, our grids were made from the old ones with
+    // no current voxelGrid0 / 1 found, and the resampling fog never started (settings2 run 2026-12-06 08:40:50: "our
+    // grids" logged, no "resampling" line, fog 0.00 until the next rebuild).
+    focus.gameGridDesc = focus.gameHistoryDesc = D3D12_RESOURCE_DESC{};
     // shadow
     drop(focus.normals);
     drop(focus.shadow);
@@ -1116,6 +1125,7 @@ bool focus_prepare(const Stream& s) {
             std::erase_if(focus.views, [&](const auto& v) { return v.second.resource.Get() == game; });
             std::erase_if(focus.srvInfo, [&](const auto& v) { return v.second.first.Get() == game; });
         }
+        prune_view_numbers();
         twinsRemade.fetch_add(released.size());
         focus_rebuild("the game made its targets again");
         changed = true;

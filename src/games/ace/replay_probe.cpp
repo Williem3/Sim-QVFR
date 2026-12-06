@@ -2320,9 +2320,24 @@ void STDMETHODCALLTYPE srvViewHook(ID3D12Device* d, ID3D12Resource* r, const D3D
     }
     focus.srvRecords.store(focus.srvInfo.size(), std::memory_order_relaxed);
     if (r && desc && desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE3D && focus.settings.fog &&
-        focus.views3d.size() < 256 &&
-        std::none_of(focus.views3d.begin(), focus.views3d.end(), [&](const ComPtr<ID3D12Resource>& v) { return v.Get() == r; }))
-        focus.views3d.emplace_back(r);
+        std::none_of(focus.views3d.begin(), focus.views3d.end(), [&](const ComPtr<ID3D12Resource>& v) { return v.Get() == r; })) {
+        if (focus.views3d.size() >= 256)  // full: 3D textures only we still hold go first (they wait, as in the sweep)
+            std::erase_if(focus.views3d, [](const ComPtr<ID3D12Resource>& v) {
+                v->AddRef();
+                if (v->Release() > 1)  // (the count before our AddRef: more than ours)
+                    return false;
+                retire(v.Get());
+                return true;
+            });
+        if (focus.views3d.size() < 256) {
+            focus.views3d.emplace_back(r);
+        } else {
+            static int epoch = 0, count = 0;
+            if (miss_allowed(epoch, count, 1))
+                logf("replay focus: fog: our records of ACE's 3D textures are full (%zu): a new one is not recorded",
+                     focus.views3d.size());
+        }
+    }
     if (k >= 0 && k < 5)
         focus.tileViews.emplace_back(dest.ptr, k);
     check_reserved(dest.ptr, 1);
@@ -3295,7 +3310,7 @@ void replay_probe_frame_end() {
             logf("replay focus: view records: %zu of the game's shader views known (cap %zu; %zu in its shader-visible "
                  "heap, %zu outside, cap %zu); this window made %llu (%llu in the heap), copied %llu, forgotten "
                  "(overwritten) %llu, evicted (oldest outside) %llu, refused (full) %llu",
-                 known, kSrvRecordCap, known - offHeap, offHeap, kSrvOffHeapCap,
+                 known, kSrvRecordCap, known >= offHeap ? known - offHeap : 0, offHeap, kSrvOffHeapCap,
                  static_cast<unsigned long long>(focus.srvMade.exchange(0)),
                  static_cast<unsigned long long>(focus.srvMadeInHeap.exchange(0)),
                  static_cast<unsigned long long>(focus.srvCopied.exchange(0)),

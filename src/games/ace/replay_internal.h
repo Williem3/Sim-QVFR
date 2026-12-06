@@ -761,6 +761,8 @@ void forget_view_records(SIZE_T dest, UINT count);
 // refused (full).
 bool put_view_record(SIZE_T handle, const std::pair<ComPtr<ID3D12Resource>, D3D12_SHADER_RESOURCE_VIEW_DESC>& info);
 size_t view_records_off_heap();
+// Under focus.lock: off-heap record numbers of records erased elsewhere (the release sweeps) go too.
+void prune_view_numbers();
 constexpr size_t kSrvOffHeapCap = 6144;
 constexpr size_t kSrvRecordCap = 16384;  // our records of the game's shader views (live ones only: far below)
 bool focus_prepare(const Stream& s);
