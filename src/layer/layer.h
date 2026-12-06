@@ -6,7 +6,6 @@
 #include <string>
 #include <vector>
 
-#include "cheeky/cheeky_settings.h"
 #include "input/hotkeys.h"
 #include "quad/compositor.h"
 #include "quad/eye_off.h"
@@ -302,7 +301,6 @@ XrResult XRAPI_CALL layerLocateViews(XrSession session, const XrViewLocateInfo* 
                                      uint32_t capacity, uint32_t* countOutput, XrView* views);
 
 // live_ini.cpp
-void cheeky_apply_ini();
 uint64_t ini_write_later(std::function<void()> write, IniWrite kind = IniWrite::Once);
 void ini_worker_sync();
 void live_reload();
@@ -366,10 +364,6 @@ void notice_game_test_poll();
 // flow_cars.h): its notice once, at the first frame no other notice holds.
 void notice_car_light_flow_poll();
 void osd_waited(XrDuration period);
-bool frame_generation_on();
-bool frame_generation_set();  // turbo's guard: Cheeky's frame generation on, or set to run
-// [cheeky] asks for frame generation in a game with it (enabled, processing and fg): turbo's guard (Experiment::fgSet).
-bool cheeky_fg_set(const CheekySettings& c);
 bool osd_shown(OsdSummary& out);
 void osd_wait_returned(double waitMs);
 // Turbo (layer/turbo.h): the runtime's wait held the game in xrBeginFrame for `heldMs` (`heldTicks` QPC ticks) after
@@ -377,7 +371,7 @@ void osd_wait_returned(double waitMs);
 void osd_wait_held(double heldMs, int64_t heldTicks);
 void osd_measure(XrTime displayTime);  // xrEndFrame's: the frame's display time
 void osd_placement_changed();
-void osd_placement_changed(const OsdPlacement& placement, const CheekySettings& cheeky);
+void osd_placement_changed(const OsdPlacement& placement);
 const XrCompositionLayerBaseHeader* osd_frame(XrSession session, int64_t now);
 void osd_shutdown();
 void clock_placement_changed(const ClockPlacement& placement);

@@ -13,8 +13,6 @@
 #include <dxgi1_4.h>
 #include <intrin.h>
 
-#include "cheeky/cheeky_host.h"
-#include "cheeky/cheeky_settings.h"
 #include "engine/dlss_views.h"
 #include "games/game_notice.h"
 #include "games/qvfr_off.h"
@@ -42,7 +40,7 @@ namespace simqvfr::layer {
 
 namespace {
 
-constexpr int64_t kOsdDrawMs = 500, kOsdCheekyMs = 1000;
+constexpr int64_t kOsdDrawMs = 500;
 // The runtime's focus views held still this long: the card says so (a steady gaze still jitters them a little; on
 // Pimax's runtime they moved on ~60% of frames while menus were looked at, 2026-11-11).
 constexpr int64_t kOsdRuntimeGazeStillMs = 3000;
@@ -213,14 +211,6 @@ constexpr size_t kOsdHistory = 150;
 }  // namespace
 
 void osd_waited(XrDuration period) { osd.periodNs.store(period, std::memory_order_relaxed); }
-
-bool frame_generation_on() { return cheeky_running() && osd.cheeky.processing && osd.cheeky.fg; }
-
-// Turbo's guard (layer/turbo.h): Cheeky's frame generation set to run (the ini's, kept by config.cpp and live_ini.cpp),
-// or running.
-bool cheeky_fg_set(const CheekySettings& c) { return game_features().frameGeneration && c.load && c.processing && c.fg; }
-
-bool frame_generation_set() { return experiment.fgSet.load(std::memory_order_relaxed) || frame_generation_on(); }
 
 int64_t menu_hide_ms() { return osd.placement.enabled ? kMenuHideOverlayMs : kMenuHideMs; }
 
@@ -437,11 +427,10 @@ void card_look_reset(CardLook& look) {
 }  // namespace
 
 void osd_placement_changed() {
-    osd_placement_changed(read_osd_placement(live.ini.c_str()), read_cheeky_settings(live.ini.c_str()));
+    osd_placement_changed(read_osd_placement(live.ini.c_str()));
 }
 
-void osd_placement_changed(const OsdPlacement& placement, const CheekySettings& cheeky) {
-    osd.cheeky = cheeky;  // frame generation on or off, its multiplier
+void osd_placement_changed(const OsdPlacement& placement) {
     if (osd.read && placement == osd.placement)
         return;
     if (osd.read || placement.enabled)
@@ -524,7 +513,7 @@ void osd_hotkey() {
             if (!settings.empty())
                 write_osd_placement(settings.c_str(), placement);
         });
-        osd_placement_changed(placement, osd.cheeky);  // at once; the ini on the worker
+        osd_placement_changed(placement);  // at once; the ini on the worker
     }
     osd.hotkeyHeld = held;
 }
@@ -674,23 +663,7 @@ OsdInput osd_input(int64_t now) {
             in.gaze = tracked * 10 >= queries * 9 ? OsdGaze::Tracking : tracked * 2 >= queries ? OsdGaze::Partial : OsdGaze::Lost;
         }
     }
-    // Frame generation: Cheeky's, when the layer runs it with [cheeky] fg on.
-    const CheekySettings& cheeky = osd.cheeky;
-    if (cheeky_running() && cheeky.processing && cheeky.fg) {
-        if (now >= osd.nextCheeky) {
-            osd.cheekySnapshot = cheeky_snapshot();
-            osd.nextCheeky = now + qpc_ms(kOsdCheekyMs);
-        }
-        const OsdCheeky c = osd_cheeky(osd.cheekySnapshot);
-        in.fg = c.active ? OsdFg::On : OsdFg::Starting;
-        in.fgMultiplier = cheeky.fgMultiplier;
-        in.fgOutputFps = c.outputFps;
-        in.fgMs = c.fgMs;
-        in.fgState = c.state;
-        in.gpuBusyPercent = c.gpuBusyPercent;
-        if (c.refreshHz > 0)
-            in.refreshMs = 1000.0 / c.refreshHz;  // the headset's own refresh (ACE's period may be multiplied)
-    } else {
+    {
         // Sim-QVFR's own frame generation (layer/framegen.h): the game at half the refresh on purpose, every slot between
         // filled. Judged against two refreshes, the frame rate as the real frames and all the frames shown (measured).
         double realFps = 0, totalFps = 0, slotGpuMs = -1, refreshMs = 0;
@@ -710,7 +683,7 @@ OsdInput osd_input(int64_t now) {
                 in.refreshMs = refreshMs;
         }
     }
-    // The whole GPU and ACE's threads, from the layer's own samplers (Cheeky's GPU share only without them),
+    // The whole GPU and ACE's threads, from the layer's own samplers,
     // averaged over the card's window (since its last draw).
     int samples = 0;
     if (const GpuLoad gpu = gpu_load_window(samples, 0); gpu.valid) {

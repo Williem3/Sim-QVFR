@@ -15,15 +15,12 @@ inline constexpr simqvfr::games::GameInfo kGame = {
     "acc", L"Assetto Corsa Competizione", L"ACC", L"AC2-Win64-Shipping.exe", L"Assetto Corsa Competizione",
     L"AC2\\Binaries\\Win64", L"805550", L"-vr hmd=SteamVR",
     L"Engine\\Binaries\\ThirdParty\\OpenVR\\OpenVRv1_5_17\\Win64\\openvr_api.dll",  // VR through OpenComposite
-    L"AC2\\Plugins\\DLSS\\Binaries\\ThirdParty\\Win64\\nvngx_dlss.dll",  // DLSS 2.2.15 as shipped: too old for Cheeky
-    // QVFR, gaze, the headset menu and overlay, the FOV crop, the helmet, live resolution, Foveated DLSS (Cheeky's
-    // runtime on the session's D3D11 device; its quad roles need a Cheeky build that registers D3D11 game views).
-    // Not frame generation: Cheeky's layer can't capture our D3D11 frames for it (native passthrough), so ACC was
-    // never paced to the generated rate (docs/recon-acc.md). Sharpening (the D3D11 compositor's CAS).
+    // QVFR, gaze, the headset menu and overlay, the FOV crop, the helmet, live resolution, sharpening (the D3D11
+    // compositor's CAS).
     // The four views (views.cpp, ACC's only method since 2026-12-04): UE's instanced stereo pairs, so no multi-view
     // rendering switch (multiViewSwitch false: the API route's MVR/SMVR, [experiment] acc_rendering_method=api only).
     // No showcase, no GPU regulator.
-    {true, true, true, true, false, false, false, false, true, false, false, false, false, false, false, false, false, false, false},
+    {true, true, true, false, false, false, true, false, false, false, false, false, false, false, false, false, false},
     kBuilds, std::size(kBuilds),
     false,
     L"AC2\\Saved\\Crashes",  // UE4CC-Windows-<id>_0000\: UE4Minidump.dmp, CrashContext.runtime-xml, AC2.log

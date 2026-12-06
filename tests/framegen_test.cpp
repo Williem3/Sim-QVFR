@@ -225,15 +225,13 @@ int SIM_QVFR_TEST_MAIN() {
         g.vectors = true;
         check(framegen_block(g) == FramegenBlock::NotComposited, "off without the layer's composition");
         g.composited = true;
-        g.nativeQuad = g.turbo = g.frameGeneration = g.vectorXr = g.chained = g.failed = true;
+        g.nativeQuad = g.turbo = g.vectorXr = g.chained = g.failed = true;
         g.waitThread = 100, g.endThread = 200;  // two threads, on the D3D11 composition
         g.automaticIdle = true;
         check(framegen_block(g) == FramegenBlock::NativeQuad, "off under native quad views");
         g.nativeQuad = false;
         check(framegen_block(g) == FramegenBlock::Turbo, "off with turbo mode");
         g.turbo = false;
-        check(framegen_block(g) == FramegenBlock::FrameGeneration, "off with Cheeky's frame generation");
-        g.frameGeneration = false;
         check(framegen_block(g) == FramegenBlock::VectorXr, "off with VectorXR's frame generation");
         g.vectorXr = false;
         check(framegen_block(g) == FramegenBlock::Chained, "off with chained structures");

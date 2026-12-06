@@ -31,8 +31,6 @@ std::wstring thread_note(const std::wstring& name) {
     if (name.find(L"virtualdesktop-openxr") != std::wstring::npos)
         return tr(L"Virtual Desktop's frame pacing: it waits for each frame by spinning on the clock, so it always "
                   L"looks busy.");
-    if (name.find(L"Cheeky") != std::wstring::npos)
-        return tr(L"Cheeky Foveated DLSS's frame generation.");
     return L"";
 }
 
@@ -189,8 +187,6 @@ Card diagnostics_card() {
             std::wstring head = s.time + L"  ·  " + s.mode;
             if (s.refreshHz > 0)
                 head += formatted(L"  ·  %.0f Hz", s.refreshHz);
-            head += L"  ·  ";
-            head += s.frameGeneration ? tr(L"frame generation on") : tr(L"frame generation off");
             b.note(head);
             const double budget = s.refreshHz > 0 ? 1000 / s.refreshHz : 0;
             b.row(tr(L"Frame rate"),

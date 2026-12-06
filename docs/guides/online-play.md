@@ -22,8 +22,8 @@ turns on.
 **This is entirely at your own risk.** Sim-QVFR works inside LMU while it runs: it leaves LMU's code unchanged, but
 it sits between LMU and its graphics calls. The anti-cheat may kick you or **ban your account** for that. By turning the option on, you knowingly take responsibility for it.
 
-Sim-QVFR doesn't hide from, bypass or change the anti-cheat. Cheeky Foveated DLSS always stays off with this option
-on.
+Sim-QVFR doesn't hide from, bypass or change the anti-cheat. Cheeky Foveated DLSS's OpenXR layer, if
+still installed, always stays off with this option on.
 
 ## The other games
 

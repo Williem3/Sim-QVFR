@@ -71,7 +71,7 @@ void views_target(int (&size)[2]);
 // before it did.
 bool views_view_rect(int view, int (&rect)[4]);
 // View v's output rect in the target (x, y, width, height) as AdjustViewRect last placed it: where post-processing
-// after an upscaler (ACC's DLSS, Cheeky's) draws it; the same as views_view_rect without one. False before the first.
+// after an upscaler (ACC's DLSS) draws it; the same as views_view_rect without one. False before the first.
 bool views_output_rect(int view, int (&rect)[4]);
 // Sim-QVFR's DLSS on the focus views: the focus pair rendered at `fraction` of its output size each way (the focus mode:
 // 1 DLAA, 0.77, 0.67, 0.58, 0.5), inside the rects UE gave it (views_map.h focus_render_rects), both views or neither

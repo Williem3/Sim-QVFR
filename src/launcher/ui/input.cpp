@@ -146,7 +146,6 @@ void activate(Ctl id, int option) {
         if (option >= 0 && option < static_cast<int>(app.checks.size()))
             turn_off_for(app.checks[option]);
         return;
-    case kCheckGuide: ShellExecuteW(app.hwnd, L"open", kCheekyGuideUrl, nullptr, nullptr, SW_SHOWNORMAL); return;
     case kDiagCapture: app.s.cpuProfile = !app.s.cpuProfile; changed(); return;
     case kDiagFrameCapture: app.s.frameCapture = !app.s.frameCapture; changed(); return;
     case kDiagBaseline: app.s.baselineNext = !app.s.baselineNext; changed(); return;
@@ -240,9 +239,6 @@ void activate(Ctl id, int option) {
     case kDlssUpscaler:
     case kDlssFsrVersion:
     case kNrOrder:
-    case kFgMultiplier:
-    case kFgScale:
-    case kFgPeriphery:
     case kLayerProfile:
     case kOverviewProfile:
     case kPreviewEye: {  // segmented: the segment clicked, or (the keyboard's Space) the next one
@@ -267,11 +263,6 @@ void activate(Ctl id, int option) {
         ShellExecuteW(app.hwnd, L"explore", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return;
     }
-    case kCheekyOuterPreset:
-    case kCheekyFocusPreset:
-    case kCheekyNrPreset:
-    case kCheekyNrPasses:
-    case kFgRelease:
     case kDlssFocusMode:
     case kDlssSharpening:
     case kDlssGlow:
@@ -318,12 +309,6 @@ void activate(Ctl id, int option) {
         return;
     case kDlssFolder: choose_dlss_dll(); return;
     case kDlssIncluded: use_included_dlss(); return;
-    case kFgOn:
-        if (game_has(&games::GameFeatures::frameGeneration)) {  // greyed out for a game without it
-            app.s.cheeky.fg = !app.s.cheeky.fg;
-            changed();
-        }
-        return;
     case kOsdOn: app.s.osd.enabled = !app.s.osd.enabled; changed(); return;
     case kOsdCompact: app.s.osd.compact = !app.s.osd.compact; changed(); return;
     case kLookToShow: app.s.osd.lookToShow = !app.s.osd.lookToShow; changed(); return;
@@ -398,9 +383,6 @@ void activate(Ctl id, int option) {
             changed();
         }
         return;
-    case kFgBorder: app.s.cheeky.fgBorder = !app.s.cheeky.fgBorder; changed(); return;
-    case kCheekyMotionFix: app.s.cheeky.motionFix = !app.s.cheeky.motionFix; changed(); return;
-    case kCheekyNr: app.s.cheeky.nr = !app.s.cheeky.nr; changed(); return;
     case kOutline: app.s.outline = !app.s.outline; changed(); return;
     case kCorridorShow:
         if (game_has(&games::GameFeatures::focusCorridor)) {
@@ -443,10 +425,6 @@ void activate(Ctl id, int option) {
     case kNightHeadlights: app.s.carLight.headlights = !app.s.carLight.headlights; changed(); return;
     case kNightGround: app.s.carLight.ground = !app.s.carLight.ground; changed(); return;
     case kNightVision: app.s.carLight.nightVision = !app.s.carLight.nightVision; changed(); return;
-    case kCheekyUse: app.s.cheeky.load = !app.s.cheeky.load; changed(); return;
-    case kCheekyOn: app.s.cheeky.processing = !app.s.cheeky.processing; changed(); return;
-    case kCheekyOuter: app.s.cheeky.outerDlaa = !app.s.cheeky.outerDlaa; changed(); return;
-    case kCheekyRuntime: choose_cheeky_runtime(); return;
     case kColor: app.s.color = static_cast<OutlineColor>(option); changed(); return;
     case kRestore: {
         const Settings before = app.s;
@@ -491,7 +469,6 @@ bool push_button(Ctl id) {
     switch (id) {
     case kShapeRemove:
     case kShapeReset:
-    case kCheekyRuntime:
     case kDlssFolder:
     case kDlssIncluded:
     case kNrFolder:
@@ -532,7 +509,6 @@ bool push_button(Ctl id) {
     case kProfilePaste:
     case kCheckFix:
     case kCheckOff:
-    case kCheckGuide:
     case kChecksBadge:
     case kUndoBadge:
     case kUndoChange:
@@ -580,21 +556,6 @@ bool space_control(Ctl id) {
     case kNightHeadlights:
     case kNightGround:
     case kNightVision:
-    case kCheekyUse:
-    case kCheekyOn:
-    case kCheekyOuter:
-    case kCheekyOuterPreset:
-    case kCheekyFocusPreset:
-    case kCheekyMotionFix:
-    case kCheekyNr:
-    case kCheekyNrPreset:
-    case kCheekyNrPasses:
-    case kFgOn:
-    case kFgBorder:
-    case kFgMultiplier:
-    case kFgScale:
-    case kFgPeriphery:
-    case kFgRelease:
     case kDlssOn:
     case kDlssCarVectors:
     case kDlssCarMotion:

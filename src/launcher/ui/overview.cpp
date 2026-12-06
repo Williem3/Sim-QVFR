@@ -436,9 +436,8 @@ std::vector<Tile> picture_tiles() {
         out.push_back({tr(L"View & helmet"), line, crop && app.s.crop ? tr(L"Edges cropped") : tr(L"Whole view rendered"),
                        L"", 3, I18N(L"View & helmet")});
     }
-    const bool ownDlss = game_has(&games::GameFeatures::sideLoadedDlss), cheeky = game_has(&games::GameFeatures::foveatedDlss),
-               multiView = multi_view_game();
-    if (ownDlss || cheeky || multiView) {
+    const bool ownDlss = game_has(&games::GameFeatures::sideLoadedDlss), multiView = multi_view_game();
+    if (ownDlss || multiView) {
         std::wstring line;
         const auto add = [&line](const std::wstring& part) { line += (line.empty() ? L"" : L" · ") + part; };
         if (multiView)
@@ -446,15 +445,11 @@ std::vector<Tile> picture_tiles() {
         if (ownDlss)
             add(own_upscaler_available() && app.s.dlss.on ? trf(L"{upscaler} on", {{L"upscaler", upscaler_name()}})
                                                           : trf(L"{upscaler} off", {{L"upscaler", upscaler_name()}}));
-        if (cheeky)
-            add(app.s.cheeky.load ? tr(L"Foveated DLSS on") : tr(L"Foveated DLSS off"));
         if (line.empty())
             line = tr(L"Sim-QVFR draws the views");
         // It opens the DLSS card where the game has one (its switch is there), else Rendering.
         out.push_back({tr(L"Rendering"), line, L"", L"", 3,
-                       ownDlss  ? (fsr_pc() ? I18N(L"FSR (experimental)") : I18N(L"DLSS"))
-                       : cheeky ? I18N(L"Foveated DLSS")
-                                : I18N(L"Rendering")});
+                       ownDlss ? (fsr_pc() ? I18N(L"FSR (experimental)") : I18N(L"DLSS")) : I18N(L"Rendering")});
     }
     for (Tile& tile : out)
         tile.pane = Pane::Picture;

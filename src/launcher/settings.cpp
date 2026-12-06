@@ -12,8 +12,8 @@
 #include "game_tabs.h"
 #include "settings_ini.h"
 
-// Load, save and defaults, and profiles of the settings. Per-game copies: settings_per_game.cpp; Cheeky, launch
-// sizes and runtime info: settings_runtime.cpp; readouts and slider maths: settings_readouts.cpp.
+// Load, save and defaults, and profiles of the settings. Per-game copies: settings_per_game.cpp; launch sizes and
+// runtime info: settings_runtime.cpp; readouts and slider maths: settings_readouts.cpp.
 namespace simqvfr::launcher {
 
 using settings_ini::clamp_to;
@@ -107,7 +107,6 @@ Settings load_settings(const std::wstring& ini) {
     s.ownFgAuto = ini_flag(f, kFramegenAutomatic);
     s.ownFgBelow = ini_int(f, kFramegenAutoBelow);
     s.ownFgHeadroom = ini_int(f, kFramegenAutoHeadroom);
-    s.cheeky = read_cheeky_settings(ini.c_str());
     s.dlss = read_dlss_settings(ini.c_str());
     s.nr = read_nr_settings(ini.c_str());
     s.osd = read_osd_placement(ini.c_str());
@@ -199,7 +198,6 @@ bool save_settings(const std::wstring& ini, const Settings& in) {
     }
     for (int i = 0; i < kDevSwitchCount; ++i)  // the Developer tab's (at the next launch; [launcher] developer is the user's)
         ok &= write(ini, kDevSwitches[i].section, kDevSwitches[i].key, n(s.dev[i]));
-    ok &= write_cheeky_settings(ini.c_str(), s.cheeky, true);
     return save_live_settings(ini, s) && ok;
 }
 
@@ -254,7 +252,6 @@ bool save_live_settings(const std::wstring& ini, const Settings& in) {
     ok &= write(ini, kFramegenAutomatic, s.ownFgAuto ? L"1" : L"0");
     ok &= write(ini, kFramegenAutoBelow, n(kFramegenAutoBelow.clamp(s.ownFgBelow)));
     ok &= write(ini, kFramegenAutoHeadroom, n(kFramegenAutoHeadroom.clamp(s.ownFgHeadroom)));
-    ok &= write_cheeky_settings(ini.c_str(), s.cheeky, false);  // the layer applies them to Cheeky live
     ok &= write_dlss_settings(ini.c_str(), s.dlss);  // and Sim-QVFR's own DLSS to the game (but the folder: next launch)
     ok &= write_nr_settings(ini.c_str(), s.nr);      // and DLSS-NR on its views (the folder likewise)
     ok &= write_osd_placement(ini.c_str(), s.osd);
@@ -291,7 +288,6 @@ bool per_game_key(const std::wstring& section, const std::wstring& key) {
         return false;
     return !(section == L"menu" || section == L"osd" || section == L"clock" || section == L"hotkeys" || section == L"launcher" ||
              section == L"profiles" || (section == L"experiment" && (key == L"cpu_profile" || key == L"d3d11_capture_hotkey")) ||
-             (section == L"cheeky" && (key == L"runtime" || key == L"config_dir")) ||
              (section == L"dlss" && key == L"folder") || (section == L"dlss_nr" && key == L"folder"));
 }
 

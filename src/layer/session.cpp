@@ -10,7 +10,6 @@
 
 #include <dxgi1_4.h>
 
-#include "cheeky/cheeky_host.h"
 #include "log.h"
 #include "probe/cpu_load.h"
 #include "probe/cpu_placement.h"
@@ -224,7 +223,6 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
                      game->info()->name);
             if (experiment.views4ComposeD3D11 || game->observes_d3d11() || game->adapter_qvfr())
                 game->d3d11_session(device);
-            cheeky_session_d3d11(device);  // when Cheeky runs in this game (loads_cheeky)
             if (experiment.views4 || experiment.measure) {  // as D3D12 below: the overlay's GPU split and busiest thread
                 const SessionGraphics graphics{nullptr, nullptr, device};
                 if (LUID adapter{}; graphics.adapter_luid(adapter))
@@ -271,7 +269,6 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
                 cpu_load_start();
                 cpu_placement_start();
             }
-            cheeky_session(d3d12->device, d3d12->queue);
         }
     }
     return r;
@@ -405,7 +402,6 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
         gaze.attached = false;
         gaze.appSyncs = 0;
     }
-    cheeky_session(nullptr, nullptr);
     log_line("xrDestroySession");
     return next.DestroySession(session);
 }
@@ -422,8 +418,7 @@ bool turbo_armed(const XrFrameWaitInfo* info, const XrFrameState* state) {
     const bool vectorXr = experiment.vectorXrLoaded ||
                           turbo_frames_generated(gameBegins.load(std::memory_order_relaxed),
                                                  gameEnds.load(std::memory_order_relaxed));
-    const TurboBlock b = turbo_block(wanted, experiment.cpuSettings, wanted && frame_generation_set(), vectorXr,
-                                     (info && info->next) || state->next);
+    const TurboBlock b = turbo_block(wanted, experiment.cpuSettings, vectorXr, (info && info->next) || state->next);
     if (b != turboShown) {
         // Off from the start is the default: said once at load (config.cpp), not here.
         log_line(turbo_log_line(b));

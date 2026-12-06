@@ -202,13 +202,6 @@ bool native_quad_wanted(std::string* why) {
             *why = "off ([experiment] native_quad_views=0)";
         return false;
     }
-    // Cheeky's frame generation works on one composed image: composed then, as before.
-    if (GetPrivateProfileIntW(L"cheeky", L"enabled", 0, ini.c_str()) != 0 &&
-        GetPrivateProfileIntW(L"cheeky", L"fg", 0, ini.c_str()) != 0) {
-        if (why)
-            *why = "off with Cheeky's frame generation (it works on one composed image)";
-        return false;
-    }
     if (why)
         *why = "auto";
     return true;
@@ -507,7 +500,6 @@ void load_experiment() {
     else if (!experiment.cpuSettings)
         log_line("cpu: the game's CPU scheduling left as it is (a baseline or log-only run)");
     experiment.turbo = settings.turbo;  // armed per frame (layer/session.cpp): logged there when it arms
-    experiment.fgSet = cheeky_fg_set(read_cheeky_settings(ini.c_str()));
     // [experiment] framegen=1 (layer/framegen.h): 2x frame generation, phase 1 (pacing). Armed per frame (logged there).
     experiment.framegen = GetPrivateProfileIntW(L"experiment", L"framegen", 0, ini.c_str()) != 0;
     if (experiment.framegen)

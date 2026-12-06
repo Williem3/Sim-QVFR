@@ -4,8 +4,8 @@
 // its xrBeginFrame holds until the runtime's wait is done; the runtime always sees wait, begin, wait, begin; an error
 // from the wait on the worker comes back from xrBeginFrame and the next wait is the game's own; xrEndSession's drain
 // and xrDestroySession's stop leave nothing running. Plus the guards' order (turbo_block), and the layer's own
-// xrWaitFrame and xrBeginFrame with [cpu] turbo on: armed once the first frame read the settings, off with Cheeky's
-// frame generation set, again without it, and xrEndSession drains.
+// xrWaitFrame and xrBeginFrame with [cpu] turbo on: armed once the first frame read the settings, off with VectorXR's
+// layer loaded, again without it, and xrEndSession drains.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -163,21 +163,17 @@ int SIM_QVFR_TEST_MAIN() {
               "no period: unchanged");
     }
     {  // The guards, in order.
-        check(turbo_block(false, true, false, false, false) == TurboBlock::Off, "off when not asked for");
-        check(turbo_block(true, false, true, true, false) == TurboBlock::BaselineRun, "off in a baseline run");
-        check(turbo_block(true, true, true, true, false) == TurboBlock::FrameGeneration,
-              "off with frame generation");
-        check(turbo_block(true, true, false, true, false) == TurboBlock::VectorXr,
-              "off with VectorXR's frame generation");
-        check(turbo_block(true, true, false, false, true) == TurboBlock::Chained, "off with chained structures");
-        check(turbo_block(true, true, false, false, false) == TurboBlock::None, "armed otherwise");
+        check(turbo_block(false, true, false, false) == TurboBlock::Off, "off when not asked for");
+        check(turbo_block(true, false, true, false) == TurboBlock::BaselineRun, "off in a baseline run");
+        check(turbo_block(true, true, true, false) == TurboBlock::VectorXr, "off with VectorXR's frame generation");
+        check(turbo_block(true, true, false, true) == TurboBlock::Chained, "off with chained structures");
+        check(turbo_block(true, true, false, false) == TurboBlock::None, "armed otherwise");
         check(!turbo_frames_generated(100, 100) && !turbo_frames_generated(100, 102) && turbo_frames_generated(100, 103) &&
                   turbo_frames_generated(100, 200),
               "a frame generator above: more xrEndFrame than xrBeginFrame calls, beyond two");
         check(std::string(turbo_log_line(TurboBlock::VectorXr)) == "turbo: off (VectorXR frame generation)",
               "VectorXR's log line");
-        check(std::string(turbo_log_line(TurboBlock::FrameGeneration)) == "turbo: off (frame generation on)" &&
-                  std::string(turbo_log_line(TurboBlock::Off)) == "turbo: off" &&
+        check(std::string(turbo_log_line(TurboBlock::Off)) == "turbo: off" &&
                   std::string(turbo_log_line(TurboBlock::None)).rfind("turbo: on", 0) == 0,
               "the log lines");
     }
@@ -312,10 +308,10 @@ int SIM_QVFR_TEST_MAIN() {
         int errors = 0;
         const int onWorker = layer_frames(30, errors);
         check(errors == 0 && onWorker >= 25, "turbo on: the runtime's waits run on the worker after the first frames");
-        experiment.fgSet = true;  // [cheeky] fg=1 read (config.cpp, live_ini.cpp)
+        experiment.vectorXrLoaded = true;  // VectorXR's layer loaded (xr_layer.cpp)
         const int withFg = layer_frames(20, errors);
-        check(errors == 0 && withFg <= 1, "Cheeky's frame generation set: turbo off, the game's own waits");
-        experiment.fgSet = false;
+        check(errors == 0 && withFg <= 1, "VectorXR's frame generation: turbo off, the game's own waits");
+        experiment.vectorXrLoaded = false;
         const int again = layer_frames(20, errors);
         check(errors == 0 && again >= 18, "frame generation off again: turbo back on");
         XrFrameState state{XR_TYPE_FRAME_STATE};

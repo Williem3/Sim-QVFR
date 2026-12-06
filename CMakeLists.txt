@@ -251,7 +251,7 @@ add_library(sim_qvfr_core STATIC
   src/probe/d3d12_vtable_index.c
   src/engine/d3d11_section_timer.cpp src/engine/multi_view_shaders.cpp src/engine/context_hooks.cpp src/engine/dlss_views.cpp src/engine/nvof_flow.cpp src/engine/ngx_dlss.cpp src/engine/nr_views.cpp src/engine/ngx_nr.cpp src/engine/d3d12_bridge.cpp src/engine/fsr_upscale.cpp src/games/adapters.cpp src/mod_api/plugin_adapter.cpp src/mod_api/mod_guard.cpp src/mod_api/host_services.cpp src/mod_api/mod_loader.cpp src/mod_api/mod_trust.cpp src/mod_api/mod_settings.cpp src/engine/code_patch.cpp src/engine/code_shapes.cpp src/engine/object_vtable.cpp src/engine/d3d11_vtables.cpp src/engine/dxbc_patch.cpp src/engine/nvapi_stereo.cpp src/engine/nvapi_gpus.cpp src/engine/gpu_marks.cpp src/engine/d3d11_debug.cpp src/engine/d3d11_copy_guard.cpp
   src/quad/compositor.cpp src/quad/helmet_pieces.cpp src/quad/d3d11_compositor.cpp src/quad/d3d11_view_resample.cpp src/quad/d3d11_depth_probe.cpp src/quad/d3d11_fixation.cpp src/quad/focus_outline.cpp src/quad/settings_menu.cpp src/quad/menu_panel.cpp
-  src/quad/osd.cpp src/quad/osd_panel.cpp src/quad/showcase.cpp src/quad/shared_state.cpp src/quad/qvfr_optimizer.cpp src/cheeky/cheeky_host.cpp
+  src/quad/osd.cpp src/quad/osd_panel.cpp src/quad/showcase.cpp src/quad/shared_state.cpp src/quad/qvfr_optimizer.cpp
   src/input/hotkeys.cpp src/profile/profiles.cpp src/input/pad_input.cpp src/ini_known_keys.cpp)
 target_include_directories(sim_qvfr_core PRIVATE src ${THIRD_PARTY}/openxr/include ${CMAKE_CURRENT_BINARY_DIR}/generated)  # launcher_version.h: the core's version (mod_api/mod_loader.cpp)
 target_compile_definitions(sim_qvfr_core PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -1122,16 +1122,6 @@ target_include_directories(gpu_frame_timer_test PRIVATE src ${THIRD_PARTY}/openx
 target_compile_definitions(gpu_frame_timer_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(gpu_frame_timer_test PRIVATE sim_qvfr_core)
 
-# Offline check of the Cheeky runtime host against a fake runtime DLL (tests/cheeky_host_test.cpp); with
-# SIM_QVFR_CHEEKY_RUNTIME set to a real CheekyFoveatedDLSSRuntime.dll it also starts that one.
-add_library(cheeky_fake_runtime SHARED tests/cheeky_fake_runtime.cpp)
-sim_qvfr_test(cheeky_host_test tests/cheeky_host_test.cpp)
-target_include_directories(cheeky_host_test PRIVATE src ${THIRD_PARTY}/openxr/include)
-target_compile_definitions(cheeky_host_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(cheeky_host_test PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(cheeky_host_test PRIVATE sim_qvfr_core)
-add_dependencies(cheeky_host_test cheeky_fake_runtime)
-
 # Offline check of the layer's log levels, size limit and rotation (tests/log_level_test.cpp).
 sim_qvfr_test(log_level_test tests/log_level_test.cpp)
 target_include_directories(log_level_test PRIVATE src)
@@ -1518,8 +1508,8 @@ endif()
 if(SIM_QVFR_ACC_AS_MOD)
   target_link_libraries(sim_qvfr_tests PRIVATE sim_qvfr_acc_inproc)
 endif()
-# What the tests load or start from beside the program: the layer, the launcher (the dump helper), the fake runtime.
-add_dependencies(sim_qvfr_tests sim_qvfr sim_qvfr_launcher cheeky_fake_runtime)
+# What the tests load or start from beside the program: the layer, the launcher (the dump helper).
+add_dependencies(sim_qvfr_tests sim_qvfr sim_qvfr_launcher)
 # A deterministic link (no time stamp in the exe): a build that changed nothing the tests use relinks to the same
 # bytes, which Windows Defender has already checked.
 target_link_options(sim_qvfr_tests PRIVATE /Brepro)

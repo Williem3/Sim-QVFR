@@ -12,8 +12,6 @@
 #include <utility>
 
 #include "probe/cpu_isolation.h"
-#include "cheeky/cheeky_host.h"
-#include "cheeky/cheeky_settings.h"
 #include "input/hotkeys.h"
 #include "ini.h"
 #include "lang.h"
@@ -254,24 +252,6 @@ void live_apply(const LiveSettings& l) {
         log_line("live: debug_border without views4_compose starts at the next launch");
 }
 
-// Cheeky's runtime gets [cheeky]'s live settings and, in QVFR, the quad view roles (cheeky_settings.h).
-void cheeky_apply_settings(const CheekySettings& settings, bool gazeOn) {
-    if (!cheeky_running())
-        return;
-    CheekySettings c = settings;
-    c.fg = c.fg && game_features().frameGeneration;  // a game without it: off, whatever the ini says
-    cheeky_apply(cheeky_set_lines(c, experiment.views4, gazeOn, experiment.views4ComposeD3D11));
-}
-
-}  // namespace
-
-void cheeky_apply_ini() {
-    if (!live.ini.empty())
-        cheeky_apply_settings(read_cheeky_settings(live.ini.c_str()), read_live(live.ini.c_str()).gaze);
-}
-
-namespace {
-
 constexpr int64_t kLiveCheckMs = 250;
 // A headset menu step's write waits this long after the last step (a slider held or clicked through: one write, one
 // re-read, not one per step).
@@ -351,7 +331,6 @@ namespace {
 IniSnapshot read_snapshot(const wchar_t* ini) {
     IniSnapshot s;
     s.live = read_live(ini);
-    s.cheeky = read_cheeky_settings(ini);
     s.menu = read_menu_values(ini);
     s.menuPlacement = read_menu_placement(ini);
     s.osd = read_osd_placement(ini);
@@ -425,31 +404,30 @@ void ini_worker_loop() {
 // launch is compared with the ini as the launch read it (read once, here).
 struct StintKey {
     MenuValues menu;
-    CheekySettings cheeky;
     bool operator==(const StintKey&) const = default;
 };
 std::optional<StintKey> stintKey;
 
-StintKey stint_key(MenuValues values, const CheekySettings& cheeky) {
+StintKey stint_key(MenuValues values) {
     values.overlay = {};
     values.clock = {};
     values.placement = {};
     values.hotkeyFooter = true;
     values.outline = false;
-    return {values, cheeky};
+    return {values};
 }
 
 }  // namespace
 
 void stint_key_init() {
     if (!stintKey && !live.ini.empty())
-        stintKey = stint_key(read_menu_values(live.ini.c_str()), read_cheeky_settings(live.ini.c_str()));
+        stintKey = stint_key(read_menu_values(live.ini.c_str()));
 }
 
 namespace {
 
 void stint_check(const IniSnapshot& s) {
-    const StintKey key = stint_key(s.menu, s.cheeky);
+    const StintKey key = stint_key(s.menu);
     if (stintKey && *stintKey == key)
         return;
     stintKey = key;  // without a key from the launch (a change before the first report): a new stint all the same
@@ -532,10 +510,7 @@ void live_reload() {
         }
     } else {
         live_apply(s->live);
-        cheeky_apply_settings(s->cheeky, s->live.gaze);
     }
-    if (const bool fg = cheeky_fg_set(s->cheeky); experiment.fgSet.exchange(fg) != fg)
-        logf("live: Cheeky's frame generation %s", fg ? "set to run (turbo stays off)" : "off");
     // (The SCS games run their QVFR in the D3D11 layer, views4 off: their own DLSS takes the settings too.)
     if ((experiment.views4 || game_features().layerMultiView) &&
         (game_features().sideLoadedDlss || game->qvfr_focus_dlss())) {
@@ -558,7 +533,7 @@ void live_reload() {
     menu_values_changed(*s);
     ab_values_changed(s->menu);
     menu_placement_changed(s->menuPlacement);
-    osd_placement_changed(s->osd, s->cheeky);
+    osd_placement_changed(s->osd);
     clock_placement_changed(s->clock);
     hotkeys_changed(s->hotkeys);
     if (s->restartKeys != live.restartKeys) {

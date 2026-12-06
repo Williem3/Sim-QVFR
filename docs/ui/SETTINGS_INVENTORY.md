@@ -41,7 +41,7 @@ Phase 1 of the UI overhaul (`OVERHAUL_PLAN.md`). This file lists every control, 
 | Tab strip | Game tab colour dot and underline | info | `[launcher] color_<id>` (or the built-in palette) | — | — | No | Rail (see plan, open question 1) |
 | Tab strip | Short names when full names don't fit | info | — | — | Window width | — | Rail collapses to abbreviations under 1024 px |
 | Tab strip (new in phase 2) | Theme: following Windows / Light / Dark (sun, moon, half circle; Return or click cycles) | button | `[launcher] ui_theme` (`system`, `light`, `dark`) | Launcher | `SIM_QVFR_LAUNCHER_THEME` overrides it | No | Top bar › ☾ / ☀ |
-| Sidebar | 13 pane rows in 5 groups | nav | — | — | DLSS row only for games with Cheeky or Sim-QVFR's own DLSS (`pane_shown`) | — | Top bar tabs: Overview, Picture, Headset, Game |
+| Sidebar | 13 pane rows in 5 groups | nav | — | — | DLSS row only for games with Sim-QVFR's own DLSS (`pane_shown`) | — | Top bar tabs: Overview, Picture, Headset, Game |
 | Sidebar | Attention mark on Foveation (eye tracker missing) | info | runtime.ini `eye_tracking` | — | Eye tracked on and tracker missing | — | Picture tab dot with a word; Overview › Foveation chip |
 | Sidebar | Attention mark on Launch checks (warn or problem) | info | — | — | A check is Warn or Bad | — | Top bar status (opens Game › Launch checks) |
 | Pane header | Group eyebrow, title, one-line description | info | — | — | — | — | Card headers (Jost uppercase) with ⓘ for the longer text |
@@ -72,12 +72,8 @@ Refreshed every 2 s and on every launch (`preflight.cpp`). Each check shows a ti
 | Launch checks | Sim-QVFR is running as administrator / Not running as administrator · Open the guide | info + button | — | — | — | — | Game › Launch checks |
 | Launch checks | <game> is running with Sim-QVFR / is starting / is already running | info | — | — | — | — | Game › Launch checks |
 | Launch checks | OpenComposite installed / isn't installed · Open the guide | info + button | — | — | ACC (`openComposite`) | — | Game › Launch checks |
-| Launch checks | Cheeky loader in the game folder · Show file / No Cheeky loader | info + button | — | — | — | — | Game › Launch checks |
+| Launch checks | Cheeky loader left in the game folder (Cheeky no longer used) · Show file / No Cheeky loader | info + button | — | — | — | — | Game › Launch checks |
 | Launch checks | Included nvngx_dlss.dll missing / chosen one isn't there / DLSS older than 310 / ready · Open DLSS | info + button | `[dlss] folder` | — | LMU, DLSS on | — | Game › Launch checks; the fix opens Picture › DLSS |
-| Launch checks | Cheeky's runtime not found / Cheeky's layer not installed / Cheeky Foveated DLSS ready · Open Foveated DLSS | info + button | `[cheeky] enabled`, `runtime` | — | ACE/ACC, Cheeky on | — | Game › Launch checks; the fix opens Picture › Foveated DLSS |
-| Launch checks | <game>'s DLSS is X / too old for Foveated DLSS · Show the file | info + button | — | — | Cheeky on | — | Game › Launch checks |
-| Launch checks | OpenXR Toolkit is below Cheeky's layer · Open OpenXR layers | info + button | — | — | Cheeky on, Toolkit present | — | Game › Launch checks; the fix opens Game › OpenXR layers |
-| Launch checks | OpenXR Toolkit's Turbo mode is on · Turn off | info + button | Toolkit's own settings for the game (`toolkit_turbo_off`) | — | Cheeky frame generation | — | Game › Launch checks |
 | Launch checks | No eye tracking at the last launch · Open Foveation | info + button | runtime.ini `eye_tracking` | — | Eye tracked on | — | Game › Launch checks; the fix opens Picture › Foveation |
 | Launch checks | Badge in the action bar: first problem "· N more" | info | — | — | Warn/Bad | — | Top bar status (click → Game › Launch checks) |
 | Launch | "Launch <game> anyway?" sheet: Show Checks / Launch Anyway | button | — | — | A check with `confirm` | — | Kept (sheet) |
@@ -162,36 +158,12 @@ Profiles live in the profiles folder next to the ini (`profile/profiles.h`). The
 | Preview | Pixels per frame (M of M) with a meter; "N % fewer / more pixels than full resolution" | info | computed (`readouts`) | — | — | — | Picture › Preview; Overview › Resolution card |
 | Preview | VRAM, estimated (GB of GB) with a meter (amber > 75 %, red > 90 %) | info | runtime.ini `vram_*` | — | After a QVFR launch | — | Picture › Preview |
 
-## 8. DLSS pane, Cheeky Foveated DLSS (ACE and ACC)
+## 8. Cheeky Foveated DLSS (removed in 2.0.1)
 
-Shown as "Foveated DLSS" for games with `foveatedDlss`. For a game with neither kind of DLSS the sidebar row is hidden.
-
-| Current page | Control label | Type | Config key | Applies | Depends on | Per-game? | New location |
-|---|---|---|---|---|---|---|---|
-| Foveated DLSS | Credit "Cheeky Foveated DLSS <version>" (Cheeky's author asked for it) | info | runtime.ini `cheeky_version` | — | — | — | Picture › Foveated DLSS (card header, kept) |
-| Foveated DLSS | Use Cheeky Foveated DLSS | toggle | `[cheeky] enabled` | Next launch | — | Yes | Picture › Rendering (switch); its options in Picture › Foveated DLSS |
-| Foveated DLSS | Runtime · Choose… (shows the path; "Not found:") | button | `[cheeky] runtime` (default from `config_dir`) | Next launch | — | No | Picture › Foveated DLSS ("Found" / "Not found" with a Choose… button; the path in a tooltip) |
-| Foveated DLSS | OpenXR layer: Installed / Turned off / Not installed | info | registry (Khronos implicit layers) | — | — | — | Picture › Foveated DLSS |
-| Foveated DLSS | Last launch: Cheeky ran / runtime not found / did not start | info | runtime.ini `cheeky_status` | — | After a launch | — | Picture › Foveated DLSS |
-| Foveated DLSS | Foveated DLSS (processing) | toggle | `[cheeky] processing` | Live | Today: always editable | Yes | Picture › Foveated DLSS (shown when Cheeky is on) |
-| Foveated DLSS | Cheaper outer views | toggle | `[cheeky] outer_dlaa` | Live | — | Yes | Picture › Foveated DLSS |
-| Foveated DLSS | Outer DLAA scale (20–100 %, step 5) | slider | `[cheeky] outer_scale` | Live | Cheaper outer views on | Yes | Picture › Foveated DLSS |
-| Foveated DLSS | Outer preset: E, J, K, L, M | select | `[cheeky] outer_preset` | Live | Cheaper outer views on | Yes | Picture › Foveated DLSS |
-| Foveated DLSS | Focus preset: Game default, E, J, K, L, M | select | `[cheeky] focus_preset` | Live | — | Yes | Picture › Foveated DLSS |
-| Foveated DLSS | Focus supersampling (100–200 %) | slider | `[cheeky] center_supersampling` | Live | — | Yes | Picture › Foveated DLSS › More (experimental) |
-| Foveated DLSS | Fix motion-vector blur | toggle | `[cheeky] fix_motion_blur` | Live | — | Yes | Picture › Foveated DLSS › More |
-| Foveated DLSS | DLSS-NR | toggle | `[cheeky] nr` | Live | — | Yes | Picture › Foveated DLSS › More |
-| Foveated DLSS | DLSS-NR preset: Default, A (Original), B (Faster) | select | `[cheeky] nr_preset` | Live | DLSS-NR on | Yes | Picture › Foveated DLSS › More |
-| Foveated DLSS | DLSS-NR passes: 1, 2, 3 | select | `[cheeky] nr_passes` | Live | DLSS-NR on | Yes | Picture › Foveated DLSS › More |
-| Foveated DLSS | Frame generation | toggle | `[cheeky] fg` | Live | ACE only (`frameGeneration`); ACC shows it greyed with a "not yet" note | Yes | Picture › Frame generation (card shown when on; switch in Foveated DLSS) |
-| Foveated DLSS | Multiplier: 2x, 3x, 4x | select | `[cheeky] fg_multiplier` | Live | Frame generation on | Yes | Picture › Frame generation |
-| Foveated DLSS | Center region (10–100 %) | slider | `[cheeky] fg_size` | Live | Frame generation on | Yes | Picture › Frame generation |
-| Foveated DLSS | Center FG scale: 25, 50, 75, 100 % | select | `[cheeky] fg_scale` | Live | Frame generation on | Yes | Picture › Frame generation |
-| Foveated DLSS | Periphery FG scale: 25, 50, 75, 100 % | select | `[cheeky] fg_periphery` | Live | Frame generation on | Yes | Picture › Frame generation |
-| Foveated DLSS | Release game: Never (5), Capture (8), Generated (3) | select | `[cheeky] fg_release` | Live | Frame generation on | Yes | Picture › Frame generation › More |
-| Foveated DLSS | Show the center region | toggle | `[cheeky] fg_border` | Live | Frame generation on | Yes | Picture › Frame generation |
-| Foveated DLSS | Licence line (GPL v3, ClarkCheekyKent, repository) | info | — | — | — | — | Picture › Foveated DLSS footer (kept); also in the About sheet |
-| Foveated DLSS | No DLSS for this game: "not yet" note | info | — | — | Game without either kind | — | Not shown (§19: "say so once") |
+Removed: Sim-QVFR's own DLSS replaced it. Nothing of Cheeky's is loaded, configured or shown; a `[cheeky]` section left in an
+ini is ignored. What stays: the launch check for Cheeky's dxgi.dll/version.dll loader left in the game folder, and Cheeky's
+OpenXR layer handled as a foreign layer (listed in OpenXR layers, kept off with Run with anti-cheat). The layout card ids
+`foveated_dlss` and `frame_generation` stay known so a mod's layout.json naming them still loads; no card shows for them.
 
 ## 9. DLSS pane, Sim-QVFR's own DLSS and DLSS-NR (LMU)
 
@@ -319,7 +291,7 @@ The overlay's content has no options in the launcher (the brief mentions "conten
 
 | Current page | Control label | Type | Config key | Applies | Depends on | Per-game? | New location |
 |---|---|---|---|---|---|---|---|
-| Report | Before you report: likely causes (eye tracker silent, Foveated DLSS didn't start, larger than the runtime allows, focus area too large, OpenXR Toolkit under Sim-QVFR, CPU-limited) | info | — | — | Causes found | — | Game › Get help (top 2, "More") and the Report sheet |
+| Report | Before you report: likely causes (eye tracker silent, larger than the runtime allows, focus area too large, OpenXR Toolkit under Sim-QVFR, CPU-limited) | info | — | — | Causes found | — | Game › Get help (top 2, "More") and the Report sheet |
 | Report | Kind of problem (7 kinds) | select | — | — | — | — | Report sheet |
 | Report | What happened? (native multi-line edit, 4000 characters) | text | — | — | — | — | Report sheet |
 | Report | Report an issue (zip + GitHub issue with the fields filled in) | button | `[launcher] issue_repo` (ini only, for testing) | — | — | — | Report sheet (opened from Game › Get help and from the launch status link) |
@@ -368,7 +340,6 @@ These keys are read or written elsewhere (the headset menu, by hand, or for test
 
 - `[helmet] top_image`, `bottom_image`, `visor_image`, `visor_travel`, `visor_blend`, `debug_light`
 - `[dlss_nr] exposure`, `input_gamma`, `auto_exposure`, `max_gain`; `[experiment] dlss_nr_save`
-- `[cheeky] config_dir`
 - `[experiment] multi_view_software` (the launcher's console output reads it); the old `[experiment] lmu_dlss*` keys (read as fallbacks)
 - `[launcher] issue_repo`, `game_dir`, `game_dir_<id>` (set by Choose folder…)
 - The fixed QVFR keys `[experiment] views4_compose`, `views4_show_copies` (written with the method)
@@ -392,10 +363,8 @@ Multi-view rendering has no launcher option on `development` (it was removed; mu
 | 8 | Foveated mode = Fixed | Vertical position (`fixed_offset_y`) takes the offset slider's place | swapped | swapped (not hidden: it is the same slot with another key) |
 | 9 | Method = Two-loop (legacy) | Method picker shown; Inner resolution derived and greyed; Object detail, Sharpening, Runtime composition, Crop, Helmet, own DLSS unavailable | greyed with "Available in QVFR" | method row and one note "Available in Quad View Foveated Rendering" per card; dependents hidden |
 | 10 | Runtime composition on | last-launch line | always | shown only when on |
-| 11 | Frame generation on (last session's `session_frame_generation`, or Cheeky `fg`) | "Off with frame generation" note under Runtime composition | always in the footer | shown only when frame generation is on |
-| 12 | Use Cheeky Foveated DLSS on | Runtime, layer status, last-launch status, Processing, Cheaper outer views, Focus preset, the experimental options, Frame generation | always editable | Foveated DLSS card hidden; Rendering card shows "Off" |
+| 11 | Frame generation on (VectorXR's frame generation) | "Off with frame generation" note under Runtime composition | always in the footer | shown only when frame generation is on |
 | 13 | Cheaper outer views on | Outer DLAA scale, Outer preset | greyed | hidden |
-| 14 | Cheeky DLSS-NR on | DLSS-NR preset, passes | greyed | hidden |
 | 15 | Frame generation on (and game has it) | Multiplier, Center region, Center FG scale, Periphery FG scale, Release game, Show the center region | greyed | Frame generation card hidden |
 | 16 | Game has frame generation (ACE only) | Frame generation switch | ACC: greyed with a note | ACC: hidden, "Not available in ACC yet" once |
 | 17 | Own DLSS available (QVFR, RTX 20+, LMU) | Use DLSS | greyed with the reason | reason shown once in place of the switch |
@@ -406,7 +375,7 @@ Multi-view rendering has no launcher option on `development` (it was removed; mu
 | 22 | Another nvngx_dlss.dll chosen | Use included | hidden | hidden |
 | 23 | Game has an anti-cheat bootstrapper (LMU) | Run with anti-cheat row | hidden for others | hidden for others; the risk warning only when on |
 | 24 | Game has a helmet | Helmet visor hotkey row | hidden for others | hidden for others |
-| 25 | Game features (`objectDetail`, `sharpening`, `nativeQuadViews`, `fovCrop`, `helmet`, `foveatedDlss`, `sideLoadedDlss`) | their controls | hidden for others | hidden for others |
+| 25 | Game features (`objectDetail`, `sharpening`, `nativeQuadViews`, `fovCrop`, `helmet`, `sideLoadedDlss`) | their controls | hidden for others | hidden for others |
 | 26 | Runtime size known (after the first launch) | px readouts, preview labels | empty | empty, with "after the first launch" once |
 | 27 | Eye tracker missing (eye tracked on) | warning; preview shows a fixed focus | badge | chip on Foveation, top bar status |
 | 28 | Session measured | Diagnostics sections; Compared with (two sessions); Recent sessions (more than one) | hidden | hidden; friendly empty state |
@@ -446,7 +415,6 @@ Multi-view rendering has no launcher option on `development` (it was removed; mu
 - Foveation: "Eye tracker not detected…".
 - Resolution: runtime composition last-launch lines; "Available in Quad View Foveated Rendering."
 - Preview: "% more pixels than full resolution" (warning colour); VRAM meter amber over 75 %, red over 90 %.
-- Foveated DLSS: Cheeky runtime "Not found:", layer Installed / Turned off / Not installed, last-launch status.
 - DLSS: availability reasons; DLL found / missing / "your choice" / "Not found in …"; DLSS-NR reasons and DLL states.
 - Hotkeys: clashes, wheels found, DirectInput unavailable.
 - Games: "Not found" badge; per-row notes (last tab, no tab, choose folder).
@@ -466,8 +434,6 @@ Multi-view rendering has no launcher option on `development` (it was removed; mu
 | Runtime composition (Pimax, Varjo) | — | — | — | ✓ |
 | FOV crop | ✓ | ✓ | — | ✓ |
 | Helmet overlay (+ Visor hotkey) | ✓ | ✓ | — | ✓ |
-| Cheeky Foveated DLSS | ✓ | ✓ | — | — |
-| Cheeky frame generation | ✓ | shown greyed today | — | — |
 | Sim-QVFR's own DLSS + DLSS-NR | — | — | — | ✓ |
 | Run with anti-cheat | — | — | — | ✓ |
 | OpenComposite check | — | ✓ | — | — |

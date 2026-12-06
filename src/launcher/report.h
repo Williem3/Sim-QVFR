@@ -51,7 +51,7 @@ struct ReportFile {
 };
 
 struct ReportSources {
-    std::wstring logs;         // the logs folder: ace-*.log, cpu-profile-*.txt, cheeky-snapshot.json, hang-*.dmp
+    std::wstring logs;         // the logs folder: ace-*.log, cpu-profile-*.txt, hang-*.dmp
     std::wstring runtimeIni;   // runtime.ini
     std::wstring settingsIni;  // the sim-qvfr.ini in use
     std::wstring gameCrashes;  // the game's crash reports folder (game_crashes_folder); empty: none
@@ -61,7 +61,7 @@ struct ReportSources {
 // launch's copy of the game's graphics settings, game-settings-<time>.txt, where the launch made one), the
 // two ini files, the game's crash reports during those sessions (kReportGameCrashes), the newest
 // kReportCpuProfiles CPU captures and kReportDumps hang dumps (each under kReportMaxDumpBytes) of the last
-// kReportMaxAgeDays, Cheeky's snapshot; kReportMaxBytes in all.
+// kReportMaxAgeDays; kReportMaxBytes in all.
 std::vector<ReportFile> report_files(const ReportSources& sources, uint64_t now);
 // %LOCALAPPDATA%\<crashReports>; empty when the game names none.
 std::wstring game_crashes_folder(const wchar_t* crashReports);

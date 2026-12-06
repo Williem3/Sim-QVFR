@@ -6,7 +6,6 @@
 #include <string>
 #include <vector>
 
-#include "../cheeky/cheeky_settings.h"
 #include "../engine/dlss_settings.h"
 #include "../engine/nr_settings.h"
 #include "../mod_api/mod_settings.h"
@@ -35,11 +34,8 @@ enum class MenuItem {
     // The Headset page: the performance overlay ([osd], osd.h), the clock ([clock]; ClockWidth its size) and the
     // panels' places.
     Overlay, OverlayYaw, OverlayPitch, OverlayWidth, Clock, ClockYaw, ClockPitch, MenuYaw, MenuPitch, MenuWidth,
-    // The page switch, and with Cheeky running the Foveated DLSS page ([cheeky], cheeky_settings.h).
-    Page, CheekyProcessing, CheekyOuterDlaa, CheekyOuterScale, CheekyOuterPreset, CheekyFocusPreset,
-    CheekySupersampling, CheekyMotionFix, CheekyNr, CheekyNrPreset, CheekyNrPasses,
-    // The Frame generation page (Cheeky's DLSS-G).
-    FgOn, FgMultiplier, FgSize, FgScale, FgPeriphery, FgRelease, FgBorder,
+    // The page switch.
+    Page,
     // Sim-QVFR's own frame generation (layer/framegen.h): Automatic or Fixed 2x, its kick-in and its headroom.
     OwnFgAutomatic, OwnFgBelow, OwnFgHeadroom,
     // The View crop page (QVFR, [crop], fov_crop.h), and the Helmet page ([helmet], helmet.h).
@@ -95,7 +91,7 @@ enum class MenuItem {
     OverlayStyle, LookToShow, LookToShowDim, ClockLookToShow, ClockLookDim,
     // The pages' section headers: the launcher's card names, drawn as small headings, never selected (menu_key skips
     // them). Each page is a launcher tab, its sections that tab's cards.
-    HeadResolution, HeadFoveation, HeadView, HeadDlss, HeadNr, HeadCheeky, HeadFg, HeadOwnFg, HeadMenu, HeadOverlay, HeadClock,
+    HeadResolution, HeadFoveation, HeadView, HeadDlss, HeadNr, HeadOwnFg, HeadMenu, HeadOverlay, HeadClock,
     HeadVision, HeadShowcase, HeadCpu, HeadColor, HeadCarLight
 };
 // A loaded mod's own settings (its settings.json, mod_api/mod_settings.h) on a page of its own: entry k of the page's
@@ -198,7 +194,6 @@ struct MenuLaunch {
     // What the game has (games/game.h GameFeatures): the View crop and Helmet pages, and resolution changes applied
     // while it runs (otherwise at the next launch).
     bool cropPage = true, helmetPage = true, liveResolution = true;
-    bool fgPage = true;  // Cheeky's frame generation page (GameFeatures::frameGeneration)
     // The Focus shape page and the optimizer: off for a game whose path has neither (ATS).
     bool shapePage = true, optimize = true;
     // The sizes follow the corner path's rule (quad/corner_fit.h: the SCS games), not the four views' fit.
@@ -268,13 +263,6 @@ struct MenuLaunch {
     bool adapterQvfr = false;
 };
 
-// Cheeky Foveated DLSS, when the layer runs it: its version (for the credit line) and [cheeky]'s live keys.
-struct MenuCheeky {
-    bool available = false;
-    std::wstring version;
-    CheekySettings values;
-};
-
 // A mod the game runs with that has settings of its own (the core read its settings.json beside its DLL at load): a
 // page named after it, its entries as the launcher's Mod settings card has them, its values as [mod_<id>] holds them.
 struct MenuMod {
@@ -288,7 +276,6 @@ bool menu_mod_has_page(const MenuMod& mod);
 struct SettingsMenu {
     MenuLaunch launch;
     MenuValues values;
-    MenuCheeky cheeky;
     std::vector<MenuMod> mods;
     // Set by menu_key when it changed a mod's values (its index in `mods`): the layer writes that mod's [mod_<id>].
     int modChanged = -1;
@@ -344,8 +331,8 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu);
 // The current page's name, as its tab shows it ("Picture", "View & DLSS", "Headset", "Game"): in the player's language
 // (lang.h), or with `shown` false in English (the log's "settings menu: ..." lines).
 std::wstring menu_page_name(const SettingsMenu& menu, bool shown = true);
-// The panel's title ("Headset menu", the method added for the API path), and its line under it: Cheeky's pages their credit ("CheekyFoveatedDLSS - v0.6.3"),
-// the settings page the optimizer's detail while it has one; else empty.
+// The panel's title ("Headset menu", the method added for the API path), and its line under it: the settings page the
+// optimizer's detail while it has one; else empty.
 std::wstring menu_title(const SettingsMenu& menu);
 std::wstring menu_subtitle(const SettingsMenu& menu);
 // One key: Up/Down select (wrapping), Left/Right step the value. True when a value changed.

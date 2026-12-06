@@ -71,29 +71,6 @@ bool write_clock_placement(const wchar_t* ini, const ClockPlacement& p) {
 
 namespace {
 
-// The value after the first "key": at or after `from` (npos: none). Cheeky's snapshot is flat
-// enough, and its keys ordered, for a scan: each section's key comes before the fields read from it.
-size_t value_at(const std::string& json, const char* key, size_t from) {
-    if (from == std::string::npos)
-        return from;
-    const std::string quoted = std::string("\"") + key + "\":";
-    const size_t at = json.find(quoted, from);
-    if (at == std::string::npos)
-        return at;
-    size_t i = at + quoted.size();
-    while (i < json.size() && json[i] == ' ')
-        ++i;
-    return i;
-}
-
-double number_at(const std::string& json, size_t at, double fallback) {
-    if (at == std::string::npos || at >= json.size())
-        return fallback;
-    char* end = nullptr;
-    const double v = std::strtod(json.c_str() + at, &end);
-    return end != json.c_str() + at ? v : fallback;
-}
-
 double headroom(double ms, double budget) { return budget > 0 && ms >= 0 ? (budget - ms) / budget * 100 : 0; }
 
 // Per frame in xrWaitFrame, on average: the runtime held ACE (the display paced the frame, not ACE's own work).
@@ -112,30 +89,6 @@ std::wstring format(const wchar_t* pattern, double a, double b = 0) {
 }
 
 }  // namespace
-
-OsdCheeky osd_cheeky(const std::string& json) {
-    OsdCheeky c;
-    const size_t fg = value_at(json, "fg", 0);
-    if (fg == std::string::npos || fg >= json.size() || json[fg] != '{')
-        return c;
-    c.valid = true;
-    const size_t active = value_at(json, "active", fg);
-    c.active = active != std::string::npos && json.compare(active, 4, "true") == 0;
-    if (const size_t state = value_at(json, "state", fg); state != std::string::npos && json[state] == '"') {
-        const size_t end = json.find('"', state + 1);
-        if (end != std::string::npos)
-            for (size_t i = state + 1; i < end; ++i)  // Cheeky's states are ASCII
-                c.state += static_cast<wchar_t>(static_cast<unsigned char>(json[i]));
-    }
-    c.outputFps = number_at(json, value_at(json, "unique_fps", value_at(json, "cadence", fg)), 0);
-    c.refreshHz = number_at(json, value_at(json, "refresh_hz", value_at(json, "cadence", fg)), 0);
-    c.fgMs = number_at(json, value_at(json, "total_ms", value_at(json, "performance", fg)), -1);
-    const size_t load = value_at(json, "system_load", 0);
-    const size_t gpuValid = value_at(json, "gpu_valid", load);
-    if (gpuValid != std::string::npos && json.compare(gpuValid, 4, "true") == 0)
-        c.gpuBusyPercent = number_at(json, value_at(json, "gpu_busy_percent", load), -1);
-    return c;
-}
 
 int osd_refreshes_between(int64_t previousNs, int64_t displayNs, int64_t periodNs) {
     if (previousNs <= 0 || periodNs <= 0 || displayNs <= previousNs)
@@ -186,8 +139,8 @@ OsdSummary osd_summary(const OsdInput& in) {
         s.low1Fps = at(0.99) > 0 ? 1000.0 / at(0.99) : 0;
     }
     // With frame generation running, ACE only has to deliver every multiplier-th displayed frame.
-    // The budget: the headset's refresh period times the frame generation multiplier. Cheeky's layer below
-    // gives ACE the multiplied period already, so with the refresh known the period is not multiplied again;
+    // The budget: the headset's refresh period times the frame generation multiplier. A frame generator's layer
+    // below may give ACE the multiplied period already, so with the refresh known the period is not multiplied again;
     // without it, the period is taken as the refresh's.
     const int multiplier = in.fg == OsdFg::On ? std::max(1, in.fgMultiplier) : 1;
     s.multiplier = multiplier;
@@ -459,7 +412,7 @@ std::vector<OsdRow> osd_rows(const OsdInput& in, const OsdSummary& s) {
                 r.value += format(L" · %.0f fps", in.fgOutputFps);
             r.tone = OsdTone::Good;
         } else if (in.fg == OsdFg::Starting) {
-            r.value = in.fgState.empty() ? std::wstring(lang::tr(L"Starting")) : in.fgState;  // Cheeky's own words
+            r.value = in.fgState.empty() ? std::wstring(lang::tr(L"Starting")) : in.fgState;  // the frame generator's own words
             r.tone = OsdTone::Warn;
         } else {
             r.value = lang::tr(L"Off");

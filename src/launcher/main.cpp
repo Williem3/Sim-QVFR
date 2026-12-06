@@ -33,7 +33,6 @@
 #include <shellapi.h>
 #include <tlhelp32.h>
 
-#include "../cheeky/cheeky_settings.h"
 #include "../engine/nvapi_gpus.h"
 #include "../games/game.h"
 #include "../ini.h"
@@ -237,15 +236,12 @@ std::vector<std::wstring> variable_names(const std::vector<std::wstring>& enviro
     return names;
 }
 
-// The launch's layer options from the ini: the launcher's profile and what the method and Cheeky lock.
+// The launch's layer options from the ini: the launcher's profile and what the method locks.
 Options ini_layer_options(const std::wstring& ini, const std::vector<std::wstring>& environment) {
-    const simqvfr::CheekySettings cheeky = simqvfr::read_cheeky_settings(ini.c_str());
     const games::GameInfo& game = games::launcher_game();
-    const bool dlss = game.features.foveatedDlss;  // Cheeky only in a game that has it
     // Through the game's anti-cheat (Run with anti-cheat, [launcher] anticheat_<id>): Cheeky's layer off (games/game.h antiCheatStart).
     const bool antiCheat = game.antiCheatStart && games::anticheat_chosen(ini.c_str(), game);
-    return launch_options(read_launcher_layers(ini), dlss && cheeky.load, dlss && cheeky.fg, variable_names(environment),
-                          antiCheat);
+    return launch_options(read_launcher_layers(ini), variable_names(environment), antiCheat);
 }
 
 std::wstring stamp_now() {
@@ -1018,19 +1014,9 @@ PreflightInput launcher_preflight(const std::wstring& exe, BuildState build) {
         const std::wstring folder = game_folder(ini);
         in.openComposite = folder.empty() ? OpenComposite::Unknown : open_composite((fs::path(folder) / openvr).wstring());
     }
-    if (!exe.empty() && games::launcher_game().features.foveatedDlss)
+    // Cheeky Foveated DLSS's loader left in any game's folder (Sim-QVFR no longer runs Cheeky).
+    if (!exe.empty())
         in.cheekyLoaders = cheeky_loaders(fs::path(exe).parent_path().wstring());
-    const simqvfr::CheekySettings cheeky = simqvfr::read_cheeky_settings(ini.c_str());
-    const bool dlss = games::launcher_game().features.foveatedDlss;
-    in.cheekyLoad = dlss && cheeky.load;
-    if (const wchar_t* dlssDll = games::launcher_game().dlssDll; in.cheekyLoad && dlssDll) {
-        const std::wstring folder = game_folder(ini);
-        if (!folder.empty()) {
-            in.dlssPath = (fs::path(folder) / dlssDll).wstring();
-            in.dlssVersion = file_version(in.dlssPath);
-        }
-    }
-    in.cheekyFg = dlss && cheeky.fg && games::launcher_game().features.frameGeneration;
     // Sim-QVFR's own DLSS: on for a QVFR launch of a game with it; its DLL where the layer will look.
     const simqvfr::DlssSettings own = simqvfr::read_dlss_settings(ini.c_str());
     // Without an NVIDIA RTX card the layer runs AMD FSR in DLSS's place: no nvngx_dlss.dll to check.
@@ -1043,8 +1029,6 @@ PreflightInput launcher_preflight(const std::wstring& exe, BuildState build) {
         if (in.ownDlssFound)
             in.ownDlssVersion = file_version(in.ownDlssPath);
     }
-    in.cheekyRuntimeFound = GetFileAttributesW(cheeky_runtime_path(ini, layer_folder()).c_str()) != INVALID_FILE_ATTRIBUTES;
-    in.cheekyLayer = cheeky_layer_state();
     in.layers = launcher_layer_plan();
     in.toolkitTurbo = exe.empty() ? -1 : toolkit_turbo(exe);
     {

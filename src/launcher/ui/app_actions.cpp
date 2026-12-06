@@ -391,7 +391,6 @@ int* slider_value(Ctl id) {
     case kMenuWidth: return &app.s.menuWidth;
     case kOwnFgBelow: return &app.s.ownFgBelow;
     case kOwnFgHeadroom: return &app.s.ownFgHeadroom;
-    case kCheekyScale: return &app.s.cheeky.outerScale;
     case kNrIntensity: return &app.s.nr.intensity;
     case kNrLocalTone: return &app.s.nr.localTone;
     case kNrLocalStructure: return &app.s.nr.localStructure;
@@ -400,8 +399,6 @@ int* slider_value(Ctl id) {
     case kNrPeripheryScale: return &app.s.nr.peripheryScale;
     case kNrPeripheryCoverage: return &app.s.nr.peripheryCoverage;
     case kNrLimit: return &app.s.nr.workingLimit;
-    case kCheekySupersampling: return &app.s.cheeky.supersampling;
-    case kFgSize: return &app.s.cheeky.fgSize;
     case kOsdYaw: return &app.s.osd.yaw;
     case kOsdPitch: return &app.s.osd.pitch;
     case kOsdSize: return &app.s.osd.width;
@@ -463,7 +460,6 @@ Range slider_range(Ctl id) {
     case kMenuWidth: return kMenuWidthRange;
     case kOwnFgBelow: return {kFramegenAutoBelow.min, kFramegenAutoBelow.max};
     case kOwnFgHeadroom: return {kFramegenAutoHeadroom.min, kFramegenAutoHeadroom.max};
-    case kCheekyScale: return {kCheekyScaleMin, kCheekyScaleMax};
     case kNrIntensity: return {0, 100};
     case kNrLocalTone:
     case kNrLocalStructure: return {0, 200};
@@ -472,8 +468,6 @@ Range slider_range(Ctl id) {
     case kNrEdgeBlend: return {0, kNrEdgeMax};
     case kNrPeripheryCoverage: return {kNrCoverageMin, 100};
     case kNrLimit: return {kNrLimitMin, kNrLimitMax};
-    case kCheekySupersampling: return {kCheekySupersamplingMin, kCheekySupersamplingMax};
-    case kFgSize: return {kCheekyFgSizeMin, kCheekyFgSizeMax};
     case kOsdYaw: return {-kOsdYawMax, kOsdYawMax};
     case kOsdPitch: return {-kOsdPitchMax, kOsdPitchMax};
     case kOsdSize: return {kOsdWidthMin, kOsdWidthMax};
@@ -512,7 +506,7 @@ std::vector<FocusStop> drawn_order(bool panel = false) {
         if (h.r.bottom() < app.scrollArea.y - 2000 || h.r.y > app.scrollArea.bottom() + 2000)
             continue;  // not this page's (an index pass draws far away)
         const bool several = h.id == kCardMenu || h.id == kMore || h.id == kHotkeyKey || h.id == kHotkeyPad ||
-                             h.id == kCheckFix || h.id == kCheckOff || h.id == kCheckGuide || h.id == kGameShown ||
+                             h.id == kCheckFix || h.id == kCheckOff || h.id == kGameShown ||
                              h.id == kColorGame || h.id == kColorPreset ||
                              h.id == kOverviewCard || (h.id >= kProfileUse && h.id <= kProfileRevert);
         // A layer's switch and moves: one stop, the list (the arrows pick a row, Space and Ctrl+arrows act on it).

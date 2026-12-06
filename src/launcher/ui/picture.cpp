@@ -511,7 +511,7 @@ Card view_card() {
 
 // ---- Rendering ---------------------------------------------------------------------------------
 
-// How a multi-view game (LMU, ATS, ETS2) draws its focus views; DLSS and Foveated DLSS are their own cards, each with
+// How a multi-view game (LMU, ATS, ETS2) draws its focus views; DLSS is its own card, with
 // its switch. The runtime composing the views (Pimax, Varjo) has no switch: it is automatic ([experiment]
 // native_quad_views, the report bundle says what the last launch did).
 bool rendering_shown() { return multi_view_game(); }
@@ -776,155 +776,6 @@ Card fsr_card() {
     return c;
 }
 
-// ---- Cheeky Foveated DLSS and its frame generation (ACE, ACC) ----------------------------------
-
-void cheeky_rows(Body& b) {
-    {
-        const CheekySettings& k = app.s.cheeky;
-        const std::wstring runtime = cheeky_runtime_path(app.ini, layer_folder());
-        const bool found = GetFileAttributesW(runtime.c_str()) != INVALID_FILE_ATTRIBUTES;
-        b.buttons(tr(L"Runtime"),
-                  found ? tr(L"Found.")
-                        : tr(L"Not installed: Cheeky is a separate download (see Launch checks’ How to install it), or "
-                             L"choose where it is."),
-                  {{kCheekyRuntime, tr(L"Choose…")}}, Applies::NextLaunch);
-        const CheekyLayer layer = cheeky_layer_state();
-        b.info(tr(L"OpenXR layer"), layer == CheekyLayer::Enabled    ? tr(L"Installed")
-                                    : layer == CheekyLayer::Disabled ? tr(L"Turned off")
-                                                                     : tr(L"Not installed"));
-        if (layer != CheekyLayer::Enabled)
-            b.note(layer == CheekyLayer::Disabled
-                       ? tr(L"Registered but turned off: run CheekyOpenXRSetup.exe again.")
-                       : tr(L"Install it with CheekyOpenXRSetup.exe from Cheeky’s release."));
-        const std::wstring& status = app.runtime.cheekyStatus;
-        if (status == L"missing")
-            b.note(tr(L"At the last launch, Cheeky’s runtime was not found."));
-        else if (status == L"refused")
-            b.note(tr(L"At the last launch, Cheeky did not start: see its log next to its runtime."));
-        b.divider();
-        b.toggle(kCheekyOn, tr(L"Foveated DLSS"), k.processing, tr(L"Off leaves the game’s own DLSS on every view."));
-        b.toggle(kCheekyOuter, tr(L"Cheaper outer views"), k.outerDlaa,
-                 k.outerDlaa ? tr(L"Cheeky’s own DLAA pass on the periphery, at a lower resolution.") : tr(L"Off"));
-        b.reveal(kCheekyOuter, k.outerDlaa, tr(L"Cheaper outer views"),
-                 {tr(L"Outer DLAA scale"), tr(L"Outer preset")}, [](Body& r) {
-            r.slider({kCheekyScale, tr(L"Outer DLAA scale"), app.s.cheeky.outerScale});
-            r.popup(kCheekyOuterPreset, tr(L"Outer preset"), tr(cheeky_preset_name(app.s.cheeky.outerPreset)),
-                    items_of(kCheekyOuterPreset));
-        });
-        b.popup(kCheekyFocusPreset, tr(L"Focus preset"), tr(cheeky_preset_name(k.focusPreset)),
-                items_of(kCheekyFocusPreset));
-        b.more(tr(L"experimental options"),
-               {tr(L"Focus supersampling"), tr(L"Fix motion-vector blur"), L"DLSS-NR", tr(L"DLSS-NR preset"),
-                tr(L"DLSS-NR passes")},
-               [](Body& m) {
-                   const CheekySettings& ck = app.s.cheeky;
-                   m.slider({kCheekySupersampling, tr(L"Focus supersampling"), ck.supersampling});
-                   m.toggle(kCheekyMotionFix, tr(L"Fix motion-vector blur"), ck.motionFix,
-                            tr(L"Cheeky’s workaround for smearing; adds GPU work."));
-                   m.toggle(kCheekyNr, L"DLSS-NR", ck.nr,
-                            ck.nr ? tr(L"On the focus views (nvngx_dlssnr.dll next to the game).") : tr(L"Off"));
-                   m.reveal(kCheekyNr, ck.nr, L"DLSS-NR", {tr(L"DLSS-NR preset"), tr(L"DLSS-NR passes")}, [](Body& r) {
-                       r.popup(kCheekyNrPreset, tr(L"DLSS-NR preset"),
-                               items_of(kCheekyNrPreset)[std::clamp(app.s.cheeky.nrPreset, 0, 2)],
-                               items_of(kCheekyNrPreset));
-                       r.popup(kCheekyNrPasses, tr(L"DLSS-NR passes"),
-                               items_of(kCheekyNrPasses)[std::clamp(app.s.cheeky.nrPasses - 1, 0, 2)],
-                               items_of(kCheekyNrPasses));
-                   });
-               });
-        if (!game_has(&games::GameFeatures::frameGeneration))
-            b.note(trf(L"Frame generation: {reason}", {{L"reason", not_yet()}}));
-    }
-}
-
-// Cheeky Foveated DLSS (ACE, ACC): its credit, its switch, the rest under the switch while it is on, its licence.
-Card cheeky_card() {
-    Card c{Tab::Picture, tr(L"Foveated DLSS"), Applies::Live};  // its switch: the next launch
-    c.body = [](Body& b) {
-        // Cheeky's author asked for this credit, with the version, wherever the UI controls Cheeky.
-        b.note(cheeky_version_label(app.runtime.cheekyVersion) +
-               (app.runtime.cheekyVersion.empty()
-                    ? L"  ·  " + std::wstring(tr(L"its version shows after a launch with it"))
-                    : std::wstring()));
-        const bool on = app.s.cheeky.load;
-        b.toggle(kCheekyUse, tr(L"Use Cheeky Foveated DLSS"), on,
-                 on ? tr(L"Cheeky’s DLSS runtime in the game: a cheaper periphery.") : tr(L"Off"),
-                 false, Applies::NextLaunch);
-        b.reveal(kCheekyUse, on, tr(L"Use Cheeky Foveated DLSS"),
-                 {tr(L"Runtime"), tr(L"OpenXR layer"), tr(L"Foveated DLSS"), tr(L"Cheaper outer views"),
-                  tr(L"Outer DLAA scale"), tr(L"Outer preset"), tr(L"Focus preset"), tr(L"Focus supersampling"),
-                  tr(L"Fix motion-vector blur"), L"DLSS-NR", tr(L"DLSS-NR preset"), tr(L"DLSS-NR passes"),
-                  tr(L"Frame generation")},
-                 cheeky_rows);
-        b.note(tr(L"Cheeky Foveated DLSS is made by ClarkCheekyKent and is free software under the GNU GPL v3 "
-                  L"(github.com/ClarkCheekyKent/CheekyFoveatedDLSS)."));
-    };
-    c.reset = [](Settings& s) {  // its switch and processing options; frame generation is its own card
-        const CheekySettings d;
-        CheekySettings& k = s.cheeky;
-        k.load = d.load;
-        k.processing = d.processing;
-        k.outerDlaa = d.outerDlaa;
-        k.outerScale = d.outerScale;
-        k.outerPreset = d.outerPreset;
-        k.focusPreset = d.focusPreset;
-        k.supersampling = d.supersampling;
-        k.motionFix = d.motionFix;
-        k.nr = d.nr;
-        k.nrPreset = d.nrPreset;
-        k.nrPasses = d.nrPasses;
-    };
-    return c;
-}
-
-void frame_generation_rows(Body& b) {
-    {
-        const CheekySettings& k = app.s.cheeky;
-        std::vector<std::wstring> items;
-        b.segments(kFgMultiplier, tr(L"Multiplier"), items_of(kFgMultiplier), choice_items(kFgMultiplier, items));
-        b.slider({kFgSize, tr(L"Center region"), k.fgSize});
-        b.segments(kFgScale, tr(L"Center FG scale"), items_of(kFgScale), choice_items(kFgScale, items));
-        b.segments(kFgPeriphery, tr(L"Periphery FG scale"), items_of(kFgPeriphery), choice_items(kFgPeriphery, items));
-        b.toggle(kFgBorder, tr(L"Show the center region"), k.fgBorder,
-                 tr(L"Outlines it in the headset, to check it follows your eyes."));
-        b.more(tr(L"timing"), {tr(L"Release game")}, [](Body& m) {
-            std::vector<std::wstring> releases;
-            const int i = choice_items(kFgRelease, releases);
-            m.popup(kFgRelease, tr(L"Release game"), releases[static_cast<size_t>(i)], releases);
-        });
-        b.note(tr(L"Turn OpenXR Toolkit’s Turbo mode and other frame generation (VectorXR’s) off. Lower scales use "
-                  L"less GPU time and memory."));
-    }
-}
-
-// Cheeky's frame generation (ACE): its switch, its options under it while it is on. It follows Foveated DLSS, whose
-// switch shows it.
-Card frame_generation_card() {
-    Card c{Tab::Picture, tr(L"Frame generation"), Applies::Live};
-    c.follows = true;
-    c.body = [](Body& b) {
-        const bool on = app.s.cheeky.fg;
-        b.toggle(kFgOn, tr(L"Frame generation"), on,
-                 on ? tr(L"Generated frames between the game’s, from its depth and motion.") : tr(L"Off"));
-        b.reveal(kFgOn, on, tr(L"Frame generation"),
-                 {tr(L"Multiplier"), tr(L"Center region"), tr(L"Center FG scale"), tr(L"Periphery FG scale"),
-                  tr(L"Show the center region"), tr(L"Release game")},
-                 frame_generation_rows);
-    };
-    c.reset = [](Settings& s) {  // its switch and options
-        const CheekySettings d;
-        CheekySettings& k = s.cheeky;
-        k.fg = d.fg;
-        k.fgMultiplier = d.fgMultiplier;
-        k.fgSize = d.fgSize;
-        k.fgScale = d.fgScale;
-        k.fgPeriphery = d.fgPeriphery;
-        k.fgBorder = d.fgBorder;
-        k.fgRelease = d.fgRelease;
-    };
-    return c;
-}
-
 // The cards this game and these settings show, in reading order.
 }  // namespace
 
@@ -957,11 +808,7 @@ bool picture_core_card(const std::string& id, Card& out) {
         out = nr_card();
     else if (id == "sim_qvfr_frame_generation" && own_fg_game_shown())  // Sim-QVFR's own (LMU, ACE): after the upscaler's
         out = own_fg_card();
-    else if (id == "foveated_dlss" && game_has(&games::GameFeatures::foveatedDlss))
-        out = cheeky_card();
-    else if (id == "frame_generation" && game_has(&games::GameFeatures::foveatedDlss) &&
-             game_has(&games::GameFeatures::frameGeneration) && app.s.cheeky.load)
-        out = frame_generation_card();
+    // "foveated_dlss" and "frame_generation" (Cheeky's, gone in 2.0.1): known ids a layout may still name, no card.
     else
         return false;
     return true;

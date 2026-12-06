@@ -199,7 +199,7 @@ public:
     virtual int32_t own_qvfr(const wchar_t*) { return kDefault; }
     virtual int32_t qvfr_composable() { return kDefault; }
     virtual int32_t qvfr_compose_d3d11() { return kDefault; }
-    virtual int32_t loads_cheeky() { return kDefault; }
+    virtual int32_t loads_cheeky() { return kDefault; }  // (unused since 2.0.1: the table's entry kept, never called)
     virtual int32_t qvfr_eye_columns() { return kDefault; }
     virtual int32_t qvfr_one_view_size() { return kDefault; }
     virtual int32_t qvfr_separate_views() { return kDefault; }

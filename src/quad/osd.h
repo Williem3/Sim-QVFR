@@ -86,7 +86,7 @@ int osd_refreshes_between(int64_t previousNs, int64_t displayNs, int64_t periodN
 // its refreshes counted in game frames' worth (a 2x frame shown two refreshes after the last is on time).
 int osd_refreshes(const OsdFrame& frame, double budgetMs, int multiplier = 1);
 
-// Frame generation as Cheeky reports it (its snapshot's "fg").
+// Frame generation's state on the card.
 enum class OsdFg { Off, Starting, On };
 // Eye tracking: off in the settings, not offered by the runtime, delivering samples or not.
 // Runtime / RuntimeStill: the runtime composes quad views and its own foveated rendering puts the focus views where the
@@ -101,8 +101,8 @@ enum class OsdMultiView { None, Mvr, Smvr, Fallback, EyesOnly, Stock };
 struct OsdInput {
     std::vector<OsdFrame> frames;  // this window's frames, oldest first
     double periodMs = 0;           // the frame period xrWaitFrame gives ACE, 0: unknown (with frame generation
-                                   // below the layer, Cheeky's layer may already give the multiplied period)
-    double refreshMs = -1;         // the headset's own refresh period (Cheeky's cadence), -1: unknown
+                                   // below the layer, its layer may already give the multiplied period)
+    double refreshMs = -1;         // the headset's own refresh period, -1: unknown
     double gpuMs = -1;             // ACE's GPU time per frame (D3D12 timestamps), -1: unknown
     double composeMs = -1;         // the layer's own GPU work per frame (QVFR composition), -1: unknown
     double gpuBusyPercent = -1;    // the whole GPU: its busiest render engine, every process (probe/gpu_load.h), -1: unknown
@@ -114,12 +114,12 @@ struct OsdInput {
     int fgMultiplier = 1;          // displayed frames per ACE frame while generating
     double fgOutputFps = 0;        // frames shown per second with generated ones (0: unknown)
     double fgMs = -1;              // frame generation's GPU time per generated frame, -1: unknown
-    bool fgOwn = false;            // Sim-QVFR's own frame generation (not Cheeky's)
+    bool fgOwn = false;            // Sim-QVFR's own frame generation
     bool fgAuto = false;           // its Automatic 2x
     bool fgAutoFull = false;       // Automatic at the full rate (nothing generated, the game holds the refresh)
     double fgAutoBelowFps = 0;     // its kick-in: 2x below this delivered fps (0 not known)
     double fgRealFps = 0;          // with it: the game's real frames the runtime took per second (0: unknown)
-    std::wstring fgState;          // Cheeky's own words while not generating ("Waiting for guides")
+    std::wstring fgState;          // the frame generator's own words while not generating
     OsdGaze gaze = OsdGaze::Off;
     uint64_t vramUsed = 0, vramBudget = 0;  // bytes, 0: unknown
     OsdMultiView multiView = OsdMultiView::None;
@@ -131,21 +131,9 @@ struct OsdInput {
     int regulatorCutPeriphery = 0, regulatorCutDensity = 0;
     std::wstring upscaler = L"DLSS";  // what evaluated them: "DLSS", "FSR4", "FSR3.1" (engine/dlss_views.h)
     // Night car lighting's cost per frame (games/adapter.h qvfr_car_light_costs), -1 unknown: shown in frame
-    // generation's cell while frame generation is off (a game with it has no Cheeky: LMU).
+    // generation's cell while frame generation is off (LMU).
     double carLightGpuMs = -1, carLightCpuMs = -1;
 };
-
-// What the card takes from Cheeky's runtime snapshot (CheekyRuntime_Snapshot's JSON): whether frame
-// generation is generating ("fg" "active") or what it is doing instead ("state"), the frames shown
-// per second ("cadence" "unique_fps"), its GPU time ("performance" "total_ms") and the GPU's busy
-// share ("system_load" "gpu_busy_percent"). `valid` false when the snapshot has no "fg".
-struct OsdCheeky {
-    bool valid = false, active = false;
-    std::wstring state;
-    double outputFps = 0, fgMs = -1, gpuBusyPercent = -1;
-    double refreshHz = 0;  // "cadence" "refresh_hz": the headset's refresh (0: unknown)
-};
-OsdCheeky osd_cheeky(const std::string& snapshot);
 
 // Pacing: frames over budget with neither processor full (the runtime or frame generation holds ACE back).
 enum class OsdBound { Unknown, None, Cpu, Gpu, Pacing };

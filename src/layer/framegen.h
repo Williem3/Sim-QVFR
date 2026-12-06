@@ -69,7 +69,6 @@ enum class FramegenBlock {
                       // replay compose with the D3D11On12 backend: composedD3D12)
     NativeQuad,       // native quad views: the runtime composes the four views itself
     Turbo,            // [cpu] turbo: its own wait on a worker and this pacing can't share the frame loop
-    FrameGeneration,  // Cheeky's frame generation (fg=1)
     VectorXr,         // VectorXR's frame generation: its layer loaded, or xrEndFrame outnumbering xrBeginFrame
     Chained,          // the game chains structures into xrWaitFrame
     OtherThread,      // the game waits on another thread than it ends frames on, not on a split-capable path
@@ -127,7 +126,6 @@ struct FramegenGuards {
     bool composedD3D12 = false;
     bool nativeQuad = false;
     bool turbo = false;
-    bool frameGeneration = false;
     bool vectorXr = false;
     bool chained = false;
     uint32_t waitThread = 0, endThread = 0;  // the game's waiting thread and ending thread (framegen_threads)
@@ -151,8 +149,6 @@ inline FramegenBlock framegen_block(const FramegenGuards& g) {
         return FramegenBlock::NativeQuad;
     if (g.turbo)
         return FramegenBlock::Turbo;
-    if (g.frameGeneration)
-        return FramegenBlock::FrameGeneration;
     if (g.vectorXr)
         return FramegenBlock::VectorXr;
     if (g.chained)
@@ -181,7 +177,6 @@ inline const char* framegen_log_line(FramegenBlock b) {
     case FramegenBlock::NotComposited: return "framegen: off (not QVFR composed by the layer)";
     case FramegenBlock::NativeQuad: return "framegen: off (native quad views: the runtime composes the views)";
     case FramegenBlock::Turbo: return "framegen: off (turbo mode is on)";
-    case FramegenBlock::FrameGeneration: return "framegen: off (Cheeky's frame generation is on)";
     case FramegenBlock::VectorXr: return "framegen: off (VectorXR frame generation)";
     case FramegenBlock::Chained: return "framegen: off (the game chains structures into xrWaitFrame)";
     case FramegenBlock::OtherThread:

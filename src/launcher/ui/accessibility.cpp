@@ -121,11 +121,6 @@ bool popup_ctl(Ctl id) {
         return true;
     switch (id) {
     case kTabMenu:
-    case kCheekyOuterPreset:
-    case kCheekyFocusPreset:
-    case kCheekyNrPreset:
-    case kCheekyNrPasses:
-    case kFgRelease:
     case kDlssFocusMode:
     case kDlssSharpening:
     case kDlssGlow:

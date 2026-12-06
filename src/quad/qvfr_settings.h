@@ -117,7 +117,7 @@ inline constexpr IniInt kHotkeyFooter{L"menu", L"hotkey_footer", 1, 0, 1, 1};
 // they share every core (the default). Live; not in a baseline or a log-only run. [experiment] cpu_isolate > 0 overrides it.
 inline constexpr IniInt kCpuIsolateMain{L"cpu", L"isolate_main_thread", 0, 0, 1, 1};
 // [cpu] turbo (layer/turbo.h): 1 the game's xrWaitFrame returns at once and the runtime's wait runs beside the game's
-// CPU work, joined in its xrBeginFrame; 0 off (the default). Live; off with Cheeky's frame generation and in a baseline
+// CPU work, joined in its xrBeginFrame; 0 off (the default). Live; off with VectorXR's frame generation and in a baseline
 // or a log-only run.
 inline constexpr IniInt kTurbo{L"cpu", L"turbo", 0, 0, 1, 1};
 // Sim-QVFR's frame generation's Automatic 2x (layer/framegen.h FramegenAutomatic), live: on (else Fixed 2x); 2x below this

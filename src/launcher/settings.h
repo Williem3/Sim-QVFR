@@ -11,7 +11,6 @@
 #include <string>
 
 #include "dev_switches.h"
-#include "../cheeky/cheeky_settings.h"
 #include "../engine/dlss_settings.h"
 #include "../engine/nr_settings.h"
 #include "../games/game.h"
@@ -109,8 +108,6 @@ struct Settings {
     // The outer views' kept share of the eye's width and height (1 without a crop).
     double crop_width() const;
     double crop_height() const;
-    // Cheeky Foveated DLSS ([cheeky], cheeky_settings.h); its keys but `load` apply live.
-    CheekySettings cheeky;
     // Sim-QVFR's own DLSS ([dlss], engine/dlss_settings.h; a game with GameFeatures::sideLoadedDlss: LMU); its keys but
     // the DLL's folder apply live. The folder is every game's (not in a game's copy or a profile).
     DlssSettings dlss;
@@ -205,11 +202,11 @@ bool save_live_settings(const std::wstring& ini, const Settings& settings);
 // panels' places ([menu], [osd]), the hotkeys, the launcher's own keys and the CPU capture switch.
 Profile settings_profile(const Settings& settings, const std::wstring& name);
 // Whether an ini key is one a profile (and a game's own settings) holds: not [menu], [osd], [hotkeys], [launcher],
-// [profiles], the CPU and frame capture switches or Cheeky's install keys.
+// [profiles] or the CPU and frame capture switches.
 bool per_game_key(const std::wstring& section, const std::wstring& key);
 
 // Per-game settings (profile/profiles.h game_settings_file): each game remembers its own resolution, focus area,
-// object detail, crop, helmet, Cheeky settings and profile in use, so a value set for one never changes another.
+// object detail, crop, helmet and profile in use, so a value set for one never changes another.
 // The ini's per-game keys and its [profiles] current, as `gameId`'s copy (written afresh).
 bool store_game_settings(const std::wstring& ini, const std::wstring& gameId);
 // `gameId`'s copy into the ini: its per-game keys and [profiles] current only. False, the ini unchanged, without one.
@@ -267,7 +264,6 @@ struct SessionInfo {
     double fps = -1, frameP50 = -1, frameP90 = -1, latePercent = -1, refreshHz = -1;
     double halfRatePercent = -1;  // the session's frames the runtime ran the game at half rate (or slower)
     double cpuMs = -1, gpuMs = -1, gpuBusy = -1, cores = -1, gazeMs = -1, layerMs = -1;
-    bool frameGeneration = false;
     std::vector<std::pair<std::wstring, double>> threads;  // name, share of one core (percent), busiest first
     bool known() const { return fps > 0; }
 };
@@ -282,8 +278,6 @@ struct RuntimeInfo {
     // Whether the last launch's session got input focus from the runtime (FOCUSED): 1 yes, 0 VISIBLE only, -1 not known.
     // OpenXR actions, the eye gaze among them, are inactive without it (SteamVR with the Steam Frame, issue 37).
     int sessionFocus = -1;
-    // Cheeky at the last launch: off, missing, refused or running (empty: no launch yet), and its version.
-    std::wstring cheekyStatus, cheekyVersion;
     // Quad views at the last launch: the runtime offered them ("offered", "none", "unknown": a layer between; empty: no
     // launch yet), and whether the session ran as a quad view one (the runtime composing).
     std::wstring quadViews;
@@ -299,14 +293,6 @@ struct RuntimeInfo {
     bool known() const { return width > 0 && height > 0; }
 };
 
-// Cheeky's runtime as the layer will look for it: [cheeky] runtime, or CheekyFoveatedDLSSRuntime.dll in
-// [cheeky] config_dir (default CheekyFoveatedDLSS), relative paths against the layer's folder.
-std::wstring cheeky_runtime_path(const std::wstring& ini, const std::wstring& layerFolder);
-// Sets [cheeky] runtime (an absolute path). False if the file cannot be written.
-bool save_cheeky_runtime(const std::wstring& ini, const std::wstring& runtime);
-// Cheeky's OpenXR layer (CheekyOpenXRSetup.exe): registered as an implicit layer, and enabled.
-enum class CheekyLayer { Missing, Disabled, Enabled };
-CheekyLayer cheeky_layer_state();
 // Sim-QVFR's own DLSS: the nvngx_dlss.dll the layer gives NGX first: [dlss] folder's (the player's choice), or without
 // one the DLL Sim-QVFR includes beside its layer (in `layerFolder`). NGX takes the included one when the chosen one isn't
 // there (ngx_dlss.h). Empty if neither folder is known; whether the file is there is the caller's to check.
