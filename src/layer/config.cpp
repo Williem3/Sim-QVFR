@@ -659,7 +659,7 @@ void load_experiment() {
         logf("experiment: sharpening %d%%%s", settings.sharpen, settings.sharpen ? " (CAS on the focus views as they are composed)" : " (off)");
     if (game_features().sharpening)
         logf("experiment: colour correction %s%s", color_grade_log(settings.color).c_str(),
-             settings.color.active() && !experiment.views4 ? " (not applied: QVFR only)" : "");
+             settings.color.active() && !experiment.views4 ? " (core compositor off: applied by the game's mod if it composes its own focus box, as ATS/ETS2 do)" : "");
     if (experiment.composing())
         logf("experiment: output density up to %d%% of the native eye%s", settings.outputDensityMax,
              settings.outputDensityMax <= 100 ? " (composed at native size, [quad] output_density_max=100)"
