@@ -6,8 +6,10 @@
 // The first time the window hides, a notice says the launcher still runs there ([launcher] tray_hint_shown).
 //
 // The icon goes back when Explorer restarts (its "TaskbarCreated" message) and is taken out when the window closes, so
-// no icon is left behind. A second launch while the window is hidden shows it (show_hidden_launcher).
+// no icon is left behind. A second launch while the window is hidden shows it (show_hidden_launcher), when both are the
+// same launcher exe: one from another folder (another install, a test package) is left alone and this one starts.
 #include <cwchar>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -27,6 +29,19 @@ constexpr UINT kTrayId = 1;
 constexpr UINT kMenuOpen = 1, kMenuQuit = 2;
 constexpr UINT kMenuRunFirst = 100;  // Run <game>: kMenuRunFirst + its index in games::all_games
 constexpr size_t kMenuRunMost = 5;
+
+// The full path of process `pid`'s exe, or empty when it can't be read.
+std::wstring process_exe(DWORD pid) {
+    std::wstring path;
+    if (HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+        wchar_t buffer[MAX_PATH * 2] = {};
+        DWORD size = static_cast<DWORD>(std::size(buffer));
+        if (QueryFullProcessImageNameW(p, 0, buffer, &size))
+            path.assign(buffer, size);
+        CloseHandle(p);
+    }
+    return path;
+}
 
 // start_launch got the game going (count_launch): Run from the tray leaves the window where it was then.
 bool launchedNow = false;
@@ -262,6 +277,14 @@ bool show_hidden_launcher() {
         DWORD pid = 0;
         GetWindowThreadProcessId(w, &pid);
         if (pid == GetCurrentProcessId())
+            continue;
+        // Only this same exe: a launcher hidden from another folder (an older install, a test package) would show its own
+        // window and this launch (a new install's first start) would end without ever opening.
+        wchar_t mine[MAX_PATH * 2] = {};
+        const DWORD mineSize = GetModuleFileNameW(nullptr, mine, static_cast<DWORD>(std::size(mine)));
+        const std::wstring theirs = process_exe(pid);
+        if (mineSize == 0 || theirs.empty() ||
+            CompareStringOrdinal(theirs.c_str(), -1, mine, static_cast<int>(mineSize), TRUE) != CSTR_EQUAL)
             continue;
         AllowSetForegroundWindow(pid);  // it may come to the front: this launch is the user's
         if (PostMessageW(w, restore_request(), 0, 0))
