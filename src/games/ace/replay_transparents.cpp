@@ -37,7 +37,7 @@ void focus_oit_record(List* gameList, const Stream& s) {
         std::string why;
         for (UINT k = 1; k <= 3 && ok; ++k) {
             const UINT64 g = s.oitTables[k].ptr;
-            const auto info = g >= heapGpu ? focus.srvInfo.find(game_cpu(static_cast<UINT>((g - heapGpu) / focus.increment)).ptr)
+            const auto info = g >= heapGpu ? focus.srvInfo.find(ace_cpu(static_cast<UINT>((g - heapGpu) / focus.increment)).ptr)
                                            : focus.srvInfo.end();
             const auto twin = info == focus.srvInfo.end() ? focus.twins.end() : focus.twins.find(info->second.first.Get());
             if (twin == focus.twins.end()) {
@@ -248,7 +248,7 @@ void focus_blur_record(List* gameList) {
     List* l = r->list.Get();
     l->Reset(r->allocator.Get(), nullptr);
     gpu_stamp(l, kStepBlur);
-    ID3D12DescriptorHeap* heaps[] = {focus.gameHeap.Get()};
+    ID3D12DescriptorHeap* heaps[] = {list_heap()};
     l->SetDescriptorHeaps(1, heaps);
     if (colour == focus.resolvedColour.Get())
         resolve_focus_colour(l);

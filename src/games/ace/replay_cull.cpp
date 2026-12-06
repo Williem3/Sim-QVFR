@@ -119,7 +119,7 @@ void focus_cull_record(List* gameList, const Stream& s) {
     List* l = r->list.Get();
     l->Reset(r->allocator.Get(), nullptr);
     gpu_stamp(l, kStepCull);
-    ID3D12DescriptorHeap* heaps[] = {focus.gameHeap.Get()};
+    ID3D12DescriptorHeap* heaps[] = {list_heap()};
     l->SetDescriptorHeaps(1, heaps);
     barrier(l, cull.counts.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
     barrier(l, cull.commands.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -139,10 +139,10 @@ void focus_cull_record(List* gameList, const Stream& s) {
         l->SetPipelineState(d->pso);
         l->SetComputeRoot32BitConstants(0, 52, c, 0);
         for (UINT t = 1; t <= 4; ++t)
-            l->SetComputeRootDescriptorTable(t, d->tables[t]);
+            l->SetComputeRootDescriptorTable(t, listed(d->tables[t]));
         l->SetComputeRootDescriptorTable(5, game_gpu(focus.slotFirst + kCullSlot));
         l->SetComputeRootDescriptorTable(6, game_gpu(focus.slotFirst + kCullSlot + 1));
-        l->SetComputeRootDescriptorTable(7, d->tables[7]);  // ACE's stats
+        l->SetComputeRootDescriptorTable(7, listed(d->tables[7]));  // ACE's stats
         l->Dispatch(d->dims[0], d->dims[1], d->dims[2]);
     }
     D3D12_RESOURCE_BARRIER uav{};
@@ -151,10 +151,10 @@ void focus_cull_record(List* gameList, const Stream& s) {
     barrier(l, cull.counts.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     l->SetComputeRootSignature(finalize->root);
     l->SetPipelineState(finalize->pso);
-    l->SetComputeRootDescriptorTable(0, finalize->tables[0]);
+    l->SetComputeRootDescriptorTable(0, listed(finalize->tables[0]));
     l->SetComputeRootDescriptorTable(1, game_gpu(focus.slotFirst + kCullSlot + 2));
     l->SetComputeRootDescriptorTable(2, game_gpu(focus.slotFirst + kCullSlot + 3));
-    l->SetComputeRootDescriptorTable(3, finalize->tables[3]);
+    l->SetComputeRootDescriptorTable(3, listed(finalize->tables[3]));
     l->Dispatch(finalize->dims[0], finalize->dims[1], finalize->dims[2]);
     barrier(l, cull.instances.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
     barrier(l, cull.commands.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);

@@ -209,6 +209,7 @@ set(SIM_QVFR_ACE_SOURCES
   src/games/ace/replay_probe.cpp
   src/games/ace/replay_focus.cpp src/games/ace/replay_lighting.cpp src/games/ace/replay_transparents.cpp src/games/ace/replay_post.cpp
   src/games/ace/replay_eye_live.cpp src/games/ace/replay_fixation.cpp src/games/ace/replay_samples.cpp src/games/ace/replay_cull.cpp
+  src/games/ace/replay_mirror.cpp
   src/games/ace/stereo_flag.cpp src/games/ace/fingerprint.cpp src/games/ace/adapter.cpp
   src/games/ace/focus_images.cpp
   src/games/ace/mod_entry.cpp src/probe/focus_ngx.cpp)
@@ -733,6 +734,10 @@ target_compile_definitions(scs_dlss_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND
 target_compile_options(scs_dlss_test PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(scs_dlss_test PRIVATE sim_qvfr_core)
 
+# Offline check of the mirror heap's bookkeeping: our reserved blocks and CopyDescriptors' runs (tests/ace_mirror_test.cpp).
+sim_qvfr_test(ace_mirror_test tests/ace_mirror_test.cpp)
+target_include_directories(ace_mirror_test PRIVATE src)
+target_compile_options(ace_mirror_test PRIVATE /W4 /permissive- /utf-8)
 # Offline check of the API path's depth terms from a focus view's inverse projection (tests/ace_fixation_test.cpp).
 sim_qvfr_test(ace_fixation_test tests/ace_fixation_test.cpp)
 target_include_directories(ace_fixation_test PRIVATE src ${THIRD_PARTY}/openxr/include)

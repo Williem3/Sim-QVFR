@@ -15,6 +15,7 @@
 #include "../../log.h"
 #include "../../probe/focus_ngx.h"
 #include "fingerprint_gate.h"
+#include "replay_mirror.h"
 #include "replay_probe.h"
 #include "stereo_flag.h"
 
@@ -90,6 +91,12 @@ public:
             simqvfr::replay_probe_early_swap_chain();  // before the game makes its window swap chain
         const bool sky = read_uint(ini, L"replay_sky", api) != 0, tiles = read_uint(ini, L"replay_tiles", api) != 0;
         const bool tyres = read_uint(ini, L"replay_tyres", 1) != 0;
+        // The mirror of ACE's heap (replay_mirror.h): its hooks before the sky's, so theirs sit on top of ours and our
+        // staging writes never reach them. replay_mirror=0 (a test): our slots in ACE's own heap, as before 2.0.1.
+        if (s.mode == 3 && tiles && read_uint(ini, L"replay_mirror", 1) != 0)
+            simqvfr::replay_mirror_early_hooks();
+        else if (s.mode == 3 && tiles)
+            simqvfr::log_line("replay mirror: replay_mirror=0 (a test): our slots in ACE's own heap, as before 2.0.1");
         if (s.mode == 3 && ((sky && tiles) || tyres))
             simqvfr::replay_probe_early_sky();  // before the game makes its device and loads its pipelines
         if (s.mode == 3 && s.dlss) {

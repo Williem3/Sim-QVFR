@@ -31,6 +31,7 @@
 #include "replay_internal.h"
 #include "replay_shaders.h"
 #include "fingerprint_gate.h"
+#include "replay_mirror.h"
 
 extern "C" size_t simqvfr_slot_SetPipelineState(void);
 extern "C" size_t simqvfr_slot_CreateConstantBufferView(void);
@@ -286,7 +287,7 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
     };
     int64_t draws = 0;
     ID3D12PipelineState* curPso = nullptr;
-    UINT64 curTable4 = 0;
+    UINT64 curTable4 = 0, curTable4Set = 0;  // root 4 as ACE set it, and as our list set it
     // ACE's tyres (one instance, the left eye only): drawn again for the right focus view
     bool curTyre = false;
     D3D12_GPU_VIRTUAL_ADDRESS curCbv1 = 0;
@@ -331,20 +332,32 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
             UINT n; get(n);
             ID3D12DescriptorHeap* heaps[2] = {};
             for (UINT i = 0; i < n; ++i) get(heaps[i]);
+            // Our focus replays run on the mirror of ACE's heap (replay_mirror.h), when there is one.
+            ID3D12DescriptorHeap* const mirror = sub ? focus.mirrorHeap.load(std::memory_order_acquire) : nullptr;
+            for (UINT i = 0; i < n && i < 2; ++i)
+                if (mirror && heaps[i] == focus.mirrorAce.load(std::memory_order_relaxed))
+                    heaps[i] = mirror;
             l->SetDescriptorHeaps(n, heaps);
             break;
         }
         case kTable: {
             UINT i; D3D12_GPU_DESCRIPTOR_HANDLE h; get(i); get(h);
+            const UINT64 game = h.ptr;  // (the sky's table is known by ACE's)
+            bool ours = false;
             if (sub && sub->tables)
                 for (const auto& [from, to] : *sub->tables)
                     if (from == h.ptr) {
                         h.ptr = to;
+                        ours = true;
                         break;
                     }
+            if (sub && !ours)
+                h = listed(h);
             l->SetGraphicsRootDescriptorTable(i, h);
-            if (i == 4)
-                curTable4 = h.ptr;
+            if (i == 4) {
+                curTable4 = game;
+                curTable4Set = h.ptr;
+            }
             break;
         }
         case kConst1: { UINT i, v, o; get(i); get(v); get(o); l->SetGraphicsRoot32BitConstant(i, v, o); break; }
@@ -469,7 +482,7 @@ int64_t emit(List* l, const Stream& s, const Substitution* sub) {
             return -1;
         }
         if (skyMine)  // the game's table back for the draws after
-            l->SetGraphicsRootDescriptorTable(4, D3D12_GPU_DESCRIPTOR_HANDLE{curTable4});
+            l->SetGraphicsRootDescriptorTable(4, D3D12_GPU_DESCRIPTOR_HANDLE{curTable4Set});
     }
     return draws;
 }
@@ -2156,6 +2169,9 @@ void check_reserved(SIZE_T dest, UINT count) {  // under focus.lock
         focus.maxWritten = std::max<SIZE_T>(focus.maxWritten, last);
     if (first < focus.baseIndex)
         focus.maxUavWritten = std::max<SIZE_T>(focus.maxUavWritten, std::min<UINT>(last, focus.baseIndex - 1));
+    // With the mirror (replay_mirror.h) ACE's writes into our blocks stay in its own heap: counted there, nothing off.
+    if (focus.mirror)
+        return;
     if (focus.fogUavFirst && !focus.fogBroken && first < focus.fogUavFirst + kFogUavSlots && last >= focus.fogUavFirst) {
         focus.fogBroken = true;
         logf("replay focus: fog: the game wrote descriptors %u..%u, inside our UAVs (%u..%u): focus fog off", first, last,
@@ -3223,6 +3239,17 @@ void replay_probe_frame_end() {
                      static_cast<unsigned long long>(writes), writes ? lo - base : 0, writes ? hi - base : 0,
                      static_cast<UINT>(top > base ? top - base : 0), kBindlessRange, ours - base,
                      static_cast<unsigned long long>(clash), clash ? clashHi - base : 0);
+            // The mirror (replay_mirror.h): what it took over the window. ACE's writes into our reserved blocks stayed
+            // in its own heap: a descriptor of ACE's at one of those indices reads ours in the focus views only.
+            const MirrorWindow mw = replay_mirror_window();
+            AcquireSRWLockShared(&focus.lock);
+            const bool mirrored = focus.mirror != nullptr;
+            ReleaseSRWLockShared(&focus.lock);
+            if (mirrored)
+                logf("replay mirror: ACE wrote %llu descriptors (mirrored) over the last 900 frames, %llu of its descriptors "
+                     "into our reserved block (focus views only); mirroring cost %.4f ms a frame",
+                     static_cast<unsigned long long>(mw.mirrored), static_cast<unsigned long long>(mw.reservedHits),
+                     mw.ms / 900.0);
         }
         ++window;
         if (focus.settings.costAb) {  // 2 windows on, 2 off: the first window after each switch settles
