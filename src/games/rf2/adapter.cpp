@@ -89,6 +89,12 @@ public:
         if (analysis())
             renderer.set_sharpness(sharpness);
     }
+    // The ini's colour correction (live_ini.cpp: at the start and live): only the grade is RF2's to use (its sizes come
+    // through qvfr_set_live). A mod gets it through the mod ABI's live_view (SqvfrLiveView.grade, 2.0.1).
+    void live_view(const LiveView& view) override {
+        if (analysis())
+            renderer.set_color_grade(view.grade);
+    }
     // The overlay badge: how the focus views are drawn. NVIDIA's multi-view is MVR; instancing is the software one (as in LMU).
     simqvfr::games::QvfrMultiView qvfr_multi_view() const override {
         using simqvfr::games::QvfrMultiView;
@@ -122,6 +128,7 @@ public:
     void d3d11_session(ID3D11Device* device) override {
         if (!analysis() || !device || !shaderProbe_)
             return;
+        renderer.reset_session();
         simqvfr::mvs::mvr_probe_device(device);
         // NVIDIA's multi-view rendering where the device has it (and multi_view_software=1 isn't set), else instancing
         // where a vertex shader may pick the viewport; neither: the game draws as without Sim-QVFR.

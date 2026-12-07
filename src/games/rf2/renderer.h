@@ -72,6 +72,13 @@ public:
     // [experiment] gpu_timing: 0 no timing log (default; the regulator still times when it is on), 1 the GPU timing log,
     // 2 also the passes' pipeline statistics.
     void set_gpu_timing(int mode) { gpu_.set_mode(mode); }
+ // A new D3D11 session starts at the player's set density/periphery, not the previous session's regulator cuts.
+ void reset_session() {
+  std::lock_guard<std::mutex> lock(atlasMutex_);
+  reg_.reset();
+  refresh_limits_locked();
+  atlasDirty_ = true;
+ }
 
     // The sizes of the two views (the ini's periphery_scale and focus density, as shares of the native eye; layer side:
     // qvfr_set_density), live and at the start. The focus view's size sets the pixel density in the focus area, the
@@ -124,6 +131,8 @@ public:
 
     // The focus view's sharpening, CAS's sharpness 0..1 (layer side: qvfr_set_sharpness), live and at the start.
     void set_sharpness(double sharpness) { compositor_.set_sharpness(sharpness); }
+    // Colour correction of the composed eye: quad/color_grade.h color_grade_constants (all 0: off), live and at the start.
+    void set_color_grade(const float (&grade)[3]) { compositor_.set_color_grade(grade); }
 
     // The focus area's look and place, live and at the start (layer side: qvfr_set_focus_look): the feather band, corner
     // radius and outline are the composition's; `offsetDegrees` moves the focus box up (+) or down (-) from the eye's
@@ -177,6 +186,11 @@ public:
         const bool scene = n && rtvs && rtvs[0] && dsv && scene_target(rtvs[0], true);
         const bool wasOpen = pass_.fullSceneOpen;
         if (scene && !pass_.fullSceneOpen && pass_.fullScenePassInFrame == 0) {
+ if (resetRegulatorOnScene_) {
+  reset_session();
+  resetRegulatorOnScene_ = false;
+  simqvfr::log_line("rf2 regulator: reset to the player's set values as the scene returned");
+ }
             latch();  // one layout and one focus box a frame
             gpu_.frame_open(c);
         }
@@ -196,10 +210,20 @@ public:
     // without a twin is the game's own.
     void draw(ID3D11DeviceContext* c, ch::Entry entry) {
         census_.note_draw();
-        pass_.note_draw();
-        if (pass_.fullSceneOpen)
-            ++passDraws_[pass_.fullScenePassInFrame < 15 ? pass_.fullScenePassInFrame : 15];
-        restore_ = Restore::none;
+ D3D11_VIEWPORT earlyViewport{};
+ UINT earlyViewports = 1;
+ c->RSGetViewports(&earlyViewports, &earlyViewport);
+ const bool firstDrawInPass = pass_.fullSceneOpen && !pass_.drawnInPass;
+ const bool auxiliary2048x128 =
+  firstDrawInPass && pass_.drawPassInFrame == 0 &&
+  earlyViewports && earlyViewport.Width == 2048.0f && earlyViewport.Height == 128.0f;
+ pass_.note_draw(!auxiliary2048x128);
+ if (auxiliary2048x128)
+  simqvfr::logf("rf2 auxiliary pass: physical=%u viewport=2048x128 ignored for eye-pass order",
+   pass_.fullScenePassInFrame);
+ if (pass_.fullSceneOpen)
+  ++passDraws_[pass_.fullScenePassInFrame < 15 ? pass_.fullScenePassInFrame : 15];
+ restore_ = Restore::none;
         if (!pass_.real_eye_pass() || !atlas_.valid() || backend_ == MultiView::none)
             return;
         stats_.note_draw();
@@ -355,6 +379,11 @@ public:
     // Every xrEndFrame (the layer's frame_end).
     void end_frame() {
         const unsigned long long frame = frame_.fetch_add(1) + 1;
+ const bool hadScene = pass_.fullScenePassInFrame != 0;
+ if (hadScene)
+  noSceneFrames_ = 0;
+ else if (noSceneFrames_ < 30 && ++noSceneFrames_ == 30)
+  resetRegulatorOnScene_ = true;
         log_marks(frame);
         pass_.frame_end();
         stats_.log_frame(frame, compositor_.frames(0), compositor_.frames(1));
@@ -587,7 +616,9 @@ private:
     Saved saved_;
     Restore restore_ = Restore::none;
     bool instancedDraw_ = false;
-    bool spsOn_ = false;
+    unsigned noSceneFrames_ = 30;
+ bool resetRegulatorOnScene_ = false;
+ bool spsOn_ = false;
     uint64_t spsSwitches_ = 0;
     std::atomic<MultiView> backend_{MultiView::none};
     bool canInstance_ = false;

@@ -80,6 +80,27 @@ void live_apply_framegen(const LiveSettings& l) {
     }
 }
 
+// The headset menu's view as a game composing its own box takes it (GameAdapter::live_view; a mod: SqvfrLiveView):
+// the sizes, the look and, for a game with GameFeatures::sharpening, its sharpening and colour correction.
+games::GameAdapter::LiveView live_view_of(const LiveSettings& l, const wchar_t* ini) {
+    const Views4Sizes wanted = views4_sizes(ini, l.focusFraction, l.focusFractionY);
+    games::GameAdapter::LiveView v;
+    v.periphery = wanted.outer;
+    v.focusX = l.focusFraction;
+    v.focusY = l.focusFractionY > 0 ? l.focusFractionY : l.focusFraction;
+    v.density = wanted.density;
+    v.feather = l.feather;
+    v.cornerRadius = l.cornerRadius;
+    v.border = l.border;
+    std::memcpy(v.borderColor, l.borderColor, sizeof(v.borderColor));
+    v.gaze = l.gaze;
+    if (game_features().sharpening) {  // a game composing its own box sharpens and grades it itself (SCS, RF2)
+        v.sharpness = l.sharpen / 100.0;
+        color_grade_constants(l.color, v.grade);
+    }
+    return v;
+}
+
 // Live settings: applies the ini's live keys (LiveSettings). Called between display frames.
 void live_apply(const LiveSettings& l) {
     live_apply_framegen(l);
@@ -178,6 +199,10 @@ void live_apply(const LiveSettings& l) {
         // The look, and the offset of the mode the menu edits (focus_offset.h: eye tracked or fixed).
         game->qvfr_set_focus_look(l.feather, l.cornerRadius, l.border, l.borderColor, l.offset.for_mode(l.gaze));
         game->qvfr_set_sharpness(l.sharpen / 100.0);  // [quad] sharpen_percent: CAS in the game's own composition
+        // Colour correction in the game's own composition, as a mod takes it: live_view's grade (mod ABI 1 since 2.0.1;
+        // RF2 reads only that). The whole view as an overlay game gets it, so a mod reading its sizes reads true ones.
+        if (!game->shows_overlay())
+            game->live_view(live_view_of(l, live.ini.c_str()));
     }
     if (experiment.views4 && game_features().gpuRegulator) { const Views4Sizes sizes = views4_sizes(live.ini.c_str(), l.focusFraction, l.focusFractionY); game->qvfr_set_regulator(read_regulator(live.ini.c_str()), sizes.density); }
     if (experiment.views4 && !experiment.views4EyeCamera) {  // the focus mask: the shape as the compositor has it
@@ -189,22 +214,7 @@ void live_apply(const LiveSettings& l) {
                                       l.focusCorridorBlend, l.focusCorridorShow);
     }
     if (game->shows_overlay()) {
-        const Views4Sizes wanted = views4_sizes(live.ini.c_str(), l.focusFraction, l.focusFractionY);
-        games::GameAdapter::LiveView v;
-        v.periphery = wanted.outer;
-        v.focusX = l.focusFraction;
-        v.focusY = l.focusFractionY > 0 ? l.focusFractionY : l.focusFraction;
-        v.density = wanted.density;
-        v.feather = l.feather;
-        v.cornerRadius = l.cornerRadius;
-        v.border = l.border;
-        std::memcpy(v.borderColor, l.borderColor, sizeof(v.borderColor));
-        v.gaze = l.gaze;
-        if (game_features().sharpening) {  // a game composing its own box sharpens and grades it itself (SCS)
-            v.sharpness = l.sharpen / 100.0;
-            color_grade_constants(l.color, v.grade);
-        }
-        game->live_view(v);
+        game->live_view(live_view_of(l, live.ini.c_str()));
     }
     logf("live: focus box %.0f%% x %.0f%%, feather %.0f%%, corners %.0f%%, outline %d, gaze %d, offset fixed %d deg, "
          "gaze %d deg, across fixed %d deg, gaze %d deg, gaze dead-zone %.1f deg",

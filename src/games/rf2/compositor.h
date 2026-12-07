@@ -16,6 +16,7 @@
 
 #include "../../log.h"
 #include "../../quad/cas_hlsl.h"
+#include "../../quad/color_grade_hlsl.h"
 #include "render_backend.h"
 
 namespace simqvfr::games::rf2 {
@@ -51,6 +52,17 @@ public:
 
     // `resolved` (subresource `sub`): the eye's resolved scene, the layout's size, single-sampled; `format`: the resolve's
     // (a typed format, for the views). `focusRect`: the eye's box as shares of the image.
+    // Colour correction of the complete composed eye (color_grade_constants; all 0: off), live and at the start. RF2
+    // composes the HDR scene before its tone mapping, which bends brightness the other way: its power is inverted
+    // (2^(1.5 x brightness)), so the menu's direction holds.
+    void set_color_grade(const float (&grade)[3]) {
+        float g[3] = {grade[0], grade[1], grade[2]};
+        if (g[0] > 0 && g[1] > 0)
+            g[1] = 1.0f / g[1];
+        std::lock_guard<std::mutex> lock(lookMutex_);
+        std::memcpy(look_.grade, g, sizeof(g));
+    }
+
     bool compose(ID3D11DeviceContext* c, ID3D11Resource* resolved, UINT sub, DXGI_FORMAT format, int eye,
                  const float (&focusRect)[4], const AtlasLayout& layout) {
         using Microsoft::WRL::ComPtr;
@@ -98,13 +110,14 @@ public:
         const float w = static_cast<float>(layout.width), h = static_cast<float>(layout.height);
         // The focus box (lo, hi), the focus view's tile and the outer view's size, as shares of the scene target; the
         // look: feather, outline width, corner radius (x, y, z), the outline's colour; the target's texel and size.
-        const float constants[24] = {focusRect[0], focusRect[1], focusRect[2], focusRect[3],
+        const float constants[28] = {focusRect[0], focusRect[1], focusRect[2], focusRect[3],
                                      static_cast<float>(layout.focus_x()) / w, 0.0f, static_cast<float>(layout.focusW) / w,
                                      static_cast<float>(layout.focusH) / h,
                                      static_cast<float>(layout.outerW) / w, static_cast<float>(layout.outerH) / h, 0.0f, 0.0f,
                                      look.feather, look.outline, look.corner, look.sharpness,
                                      look.color[0], look.color[1], look.color[2], look.color[3],
-                                     1.0f / w, 1.0f / h, w, h};
+                                     1.0f / w, 1.0f / h, w, h,
+                                     look.grade[0], look.grade[1], look.grade[2], 0.0f};
         c->UpdateSubresource(focusBoxCb_.Get(), 0, nullptr, constants, 0, 0);
         ID3D11Buffer* focusBox = focusBoxCb_.Get();
         c->PSSetConstantBuffers(13, 1, &focusBox);
@@ -211,7 +224,7 @@ private:
             static constexpr auto shaderText = hlsl_join(R"HLSL(
 Texture2D<float4> Atlas : register(t0);
 SamplerState LinearClamp : register(s0);
-cbuffer FocusBox : register(b13) { float4 FocusLoHi; float4 FocusTile; float4 OuterTile; float4 Look; float4 LookColor; float4 Target; };
+cbuffer FocusBox : register(b13) { float4 FocusLoHi; float4 FocusTile; float4 OuterTile; float4 Look; float4 LookColor; float4 Target; float4 grade; };
 struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 VOut VS(uint id : SV_VertexID) { VOut o; float2 p=float2((id<<1)&2,id&2); o.uv=p; o.pos=float4(p.x*2-1,1-p.y*2,0,1); return o; }
 // How far inside the focus box a point is (f: 0..1 across it), as a share of the box; negative outside. Square corners:
@@ -225,12 +238,14 @@ float inside_box(float2 f, float2 size) {
  return -d/min(size.x,size.y);
 }
 )HLSL",
+                kColorGradeHlsl,  // colour correction (quad/color_grade_hlsl.h, as the core's compose shader)
                 "#define CAS_HDR 1\n", kCasHlsl,  // sharpening on the HDR scene (quad/cas_hlsl.h; AMD FidelityFX CAS)
                 R"HLSL(
 float4 PS(VOut i) : SV_Target {
  float2 texel=Target.xy;
  float2 ouv=clamp(i.uv*OuterTile.xy,texel*0.5,OuterTile.xy-texel*0.5);
  float4 outer=Atlas.SampleLevel(LinearClamp,ouv,0);
+ outer.rgb=color_grade(outer.rgb);
  float2 lo=FocusLoHi.xy,hi=FocusLoHi.zw;
  bool inside=all(i.uv>=lo)&&all(i.uv<=hi);
  if(inside){ float2 local=(i.uv-lo)/(hi-lo);
@@ -239,7 +254,8 @@ float4 PS(VOut i) : SV_Target {
   float w=saturate(e/max(Look.x,1e-4)); w=w*w*(3-2*w);
   float2 uv=float2(FocusTile.x+local.x*FocusTile.z,local.y*FocusTile.w);
   uv=clamp(uv,float2(FocusTile.x,0)+texel*0.5,float2(FocusTile.x+FocusTile.z,FocusTile.w)-texel*0.5);
-  float4 base=Atlas.SampleLevel(LinearClamp,uv,0); float4 focus=base; if(Look.w>0&&w>0){ float4 cs=cas_sample(Atlas,uv,FocusTile,Target.zw,cas_peak(Look.w,w)); focus=float4(max(base.rgb+(1+5*Look.w)*(cs.rgb-base.rgb),0),base.a); }
+  float4 base=Atlas.SampleLevel(LinearClamp,uv,0); float4 focus=base; if(Look.w>0&&w>0){ float4 cs=cas_sample(Atlas,uv,FocusTile,Target.zw,-w*Look.w/5.0); focus=float4(max(cs.rgb,0),base.a); }
+  focus.rgb=color_grade(focus.rgb);
   float4 color=lerp(outer,focus,w);
   if(e<Look.y) color=LookColor;
   return color; }
@@ -264,7 +280,7 @@ float4 PS(VOut i) : SV_Target {
             if (FAILED(device->CreateVertexShader(vsCode->GetBufferPointer(), vsCode->GetBufferSize(), nullptr, &vs_)) ||
                 FAILED(device->CreatePixelShader(psCode->GetBufferPointer(), psCode->GetBufferSize(), nullptr, &ps_)))
                 return false;
-            const D3D11_BUFFER_DESC cbd = {96, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+            const D3D11_BUFFER_DESC cbd = {112, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
             if (FAILED(device->CreateBuffer(&cbd, nullptr, &focusBoxCb_)))
                 return false;
             D3D11_SAMPLER_DESC sd{};
@@ -326,6 +342,7 @@ float4 PS(VOut i) : SV_Target {
     struct Look {
         float feather = 0.0f, outline = 0.0f, corner = 0.0f, sharpness = 0.0f;
         float color[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+        float grade[3] = {};  // set_color_grade's (all 0: off)
     };
     std::mutex lookMutex_;
     Look look_;

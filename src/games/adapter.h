@@ -418,7 +418,8 @@ public:
         bool border = false;            // the outline
         float borderColor[4] = {0, 1, 0, 1};
         bool gaze = true;               // eye tracking
-        // A game composing its own box with GameFeatures::sharpening (the SCS corner): [quad] sharpen_percent / 100 (CAS's
+        // A game composing its own box with GameFeatures::sharpening (the SCS corner; RF2's compositor, which takes only
+        // the grade from it, live_ini.cpp): [quad] sharpen_percent / 100 (CAS's
         // sharpness 0..1 on the focus view as it is composed; 0 off) and the colour correction as
         // quad/color_grade.h color_grade_constants gives it (all 0: off). 0 for a game without sharpening.
         double sharpness = 0;
