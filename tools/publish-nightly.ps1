@@ -107,6 +107,38 @@ if ($Stable) {
 }
 $lastTag = if ($tags.Count) { $tags[0] } else { '' }
 
+# The mods to release, decided before anything is built, so only what is published gets signed: a mod whose sources
+# (or the core's mod ABI and engine) changed since the last tag, at a version (its mod.json) not released yet.
+$range = if ($lastTag) { "$lastTag..$commit" } else { $commit }
+$modSources = @{
+    scs    = @('src/games/scssoftware/')
+    xplane = @('src/games/xplane/')
+    ace    = @('src/games/ace/', 'src/probe/focus_ngx.cpp', 'src/probe/d3d11_capture.cpp', 'src/probe/d3d11_capture.h')
+    lmu    = @('src/games/lmu/')
+    rf2    = @('src/games/rf2/')
+    acc    = @('src/games/acc/', 'src/quad/d3d11_view_resample.cpp', 'src/quad/d3d11_view_resample.h',
+               'src/probe/d3d11_capture.cpp', 'src/probe/d3d11_capture.h', 'src/games/multi_view.cpp', 'src/games/multi_view.h')
+}
+$shared = @('src/mod_api/', 'src/engine/')  # what every mod links or is built against
+$changed = @(Invoke-Git diff --name-only $(if ($lastTag) { $range } else { "$commit~1..$commit" }) |
+             ForEach-Object { $_.ToString().Trim() })
+$modsChanged = foreach ($id in $modSources.Keys | Sort-Object) {
+    if (-not $lastTag) { $id; continue }
+    $paths = $modSources[$id] + $shared
+    if ($changed | Where-Object { $p = $_; $paths | Where-Object { $p.StartsWith($_) } }) { $id }
+}
+$modDirs = @{ scs = 'scssoftware'; xplane = 'xplane'; ace = 'ace'; lmu = 'lmu'; rf2 = 'rf2'; acc = 'acc' }
+$modReleased = @(Invoke-Git tag --list 'mod-*-v*' | ForEach-Object { $_.ToString().Trim() })
+$modUnchanged = @()
+$modVersions = @{}
+$modsToRelease = @(foreach ($id in $modsChanged) {
+    $modVersion = ((Invoke-Git show "${commit}:src/games/$($modDirs[$id])/mod.json") -join "`n" | ConvertFrom-Json).version
+    if ($modReleased -contains "mod-$id-v$modVersion") { $modUnchanged += "$id $modVersion"; continue }
+    $modVersions[$id] = $modVersion
+    $id
+})
+Write-Host "== To release: the core$(if ($modsToRelease) { ' and the mods ' + (($modsToRelease | ForEach-Object { "$_ $($modVersions[$_])" }) -join ', ') } else { ', no mod' })$(if ($modUnchanged) { "; changed but released already: $($modUnchanged -join ', ')" })"
+
 # 2. The stable configuration, then the nightly package (signed).
 $package = Join-Path $repo 'package.ps1'
 $common = @('-Commit', $commit, '-NgxSdk', $NgxSdk)
@@ -125,7 +157,7 @@ Write-Host "== The $kind package of $short ($version)"
 if (Test-Path -LiteralPath $OutputDirectory) { Remove-Item -LiteralPath $OutputDirectory -Recurse -Force }
 $nightlyArgs = $common + @('-Installer', '-OutputDirectory', $OutputDirectory)  # the setup too (Inno Setup 6)
 if (-not $Stable) { $nightlyArgs += '-Nightly' }
-if (-not $NoSign) { $nightlyArgs += '-Sign' }
+if (-not $NoSign) { $nightlyArgs += @('-Sign', '-SignOnly', ((@('core') + $modsToRelease) -join ',')) }  # only what is published
 & powershell -ExecutionPolicy Bypass -File $package @nightlyArgs
 if ($LASTEXITCODE -ne 0) { throw "The $kind package failed (build, tests, scan or signing): nothing is published" }
 
@@ -135,16 +167,19 @@ $packaged = ((Get-Content -LiteralPath (Join-Path $stage.FullName 'VERSION.txt')
 if ($packaged -ne $version) { throw "The package says $packaged, not $version" }
 
 if (Test-Path -LiteralPath (Join-Path $stage.FullName 'mods')) { throw "The $kind package has mods\ in it: it must be core only" }
-# The mods from their own zips (sqvfr-mod-<id>-<version>.zip), unpacked to be checked: <modsRoot>\mods\<id>.
+# The released mods from their own zips (sqvfr-mod-<id>-<version>.zip), unpacked to be checked: <modsRoot>\mods\<id>.
+# The other mods' zips (built for the tests, unsigned, not published) are deleted, so no local zip stands beside a
+# published one of the same version with other contents.
 $modsRoot = Join-Path $OutputDirectory 'mods-unpacked'
 foreach ($modZip in Get-ChildItem -LiteralPath $OutputDirectory -Filter 'sqvfr-mod-*.zip') {
     if ($modZip.Name -notmatch '^sqvfr-mod-([a-z0-9]+)-(.+)\.zip$') { continue }
+    if ($modsToRelease -notcontains $Matches[1]) { Remove-Item -LiteralPath $modZip.FullName; continue }
     Expand-Archive -LiteralPath $modZip.FullName -DestinationPath (Join-Path $modsRoot "mods\$($Matches[1])")
 }
 
 # 3. Every binary of ours signed with Sim-QVFR's own certificate.
 $ours = @('sim-qvfr-launcher.exe', 'layer\sim-qvfr.dll') +
-        @(Get-ChildItem -LiteralPath (Join-Path $modsRoot 'mods') -Recurse -Filter '*.dll' |
+        @(Get-ChildItem -LiteralPath (Join-Path $modsRoot 'mods') -Recurse -Filter '*.dll' -ErrorAction SilentlyContinue |
           ForEach-Object { $_.FullName.Substring($modsRoot.Length + 1) })
 $signatures = foreach ($rel in $ours) {
     $s = Get-AuthenticodeSignature -LiteralPath (Join-Path $(if ($rel -like 'mods\*') { $modsRoot } else { $stage.FullName }) $rel)
@@ -153,8 +188,7 @@ $signatures = foreach ($rel in $ours) {
     [pscustomobject]@{ File = $rel; Signature = if ($ok) { 'signed' } else { "UNSIGNED ($($s.Status))" } }
 }
 
-# 4. Release notes and the mods changed since the last nightly.
-$range = if ($lastTag) { "$lastTag..$commit" } else { $commit }
+# 4. Release notes.
 # The first nightly (no tag yet): the nightly line's own commits, those development doesn't have (the mod manager
 # work), not development's history merged in.
 $base = ''
@@ -169,23 +203,6 @@ if (-not $lastTag) {
 }
 $logRange = if ($lastTag) { $range } elseif ($base) { "$base..$commit" } else { @('-n', '40', $commit) }
 $log = @(Invoke-Git log --no-merges --format='- %s (%h)' $logRange)
-$modSources = @{
-    scs    = @('src/games/scssoftware/')
-    xplane = @('src/games/xplane/')
-    ace    = @('src/games/ace/', 'src/probe/focus_ngx.cpp', 'src/probe/d3d11_capture.cpp', 'src/probe/d3d11_capture.h')
-    lmu    = @('src/games/lmu/')
-    rf2    = @('src/games/rf2/')
-    acc    = @('src/games/acc/', 'src/quad/d3d11_view_resample.cpp', 'src/quad/d3d11_view_resample.h',
-               'src/probe/d3d11_capture.cpp', 'src/probe/d3d11_capture.h', 'src/games/multi_view.cpp', 'src/games/multi_view.h')
-}
-$shared = @('src/mod_api/', 'src/engine/')  # what every mod links or is built against
-$changed = @(Invoke-Git diff --name-only $(if ($lastTag) { $range } else { "$commit~1..$commit" }) |
-             ForEach-Object { $_.ToString().Trim() })
-$modsChanged = foreach ($id in $modSources.Keys | Sort-Object) {
-    if (-not $lastTag) { $id; continue }
-    $paths = $modSources[$id] + $shared
-    if ($changed | Where-Object { $p = $_; $paths | Where-Object { $p.StartsWith($_) } }) { $id }
-}
 $intro = if ($Stable) {
     "Sim-QVFR $version (commit $short), signed. Every game is a mod now: pick yours at the first start, or later in " +
     'Settings > Mods. Launchers offer it in Check for Updates; Settings > Mods goes back to the previous release.'
@@ -211,11 +228,9 @@ function Asset([string]$file) {
 $mainAssets = @(Asset (Join-Path $OutputDirectory "$($stage.Name).zip")) +
               @(Get-ChildItem -LiteralPath $OutputDirectory -Filter "sqvfr-sdk-$version.zip" | ForEach-Object { Asset $_.FullName }) +
               @(Get-ChildItem -LiteralPath $OutputDirectory -Filter "sim-qvfr-setup-$($version -replace '-nightly$', '').exe" | ForEach-Object { Asset $_.FullName })
-$modReleased = @(Invoke-Git tag --list 'mod-*-v*' | ForEach-Object { $_.ToString().Trim() })
-$modUnchanged = @()
-$modReleases = foreach ($id in $modsChanged) {
+$modReleases = foreach ($id in $modsToRelease) {
     $modVersion = (Get-Content -LiteralPath (Join-Path $modsRoot "mods\$id\mod.json") -Raw | ConvertFrom-Json).version
-    if ($modReleased -contains "mod-$id-v$modVersion") { $modUnchanged += "$id $modVersion"; continue }
+    if ($modVersion -ne $modVersions[$id]) { throw "The packaged $id mod says $modVersion, its source $($modVersions[$id])" }
     $zip = Join-Path $OutputDirectory "sqvfr-mod-$id-$modVersion.zip"
     if (-not (Test-Path -LiteralPath $zip)) { throw "No $zip for the changed mod $id" }
     [pscustomobject]@{ Tag = "mod-$id-v$modVersion"; Asset = Asset $zip }

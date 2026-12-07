@@ -235,8 +235,9 @@ Options:
 powershell -ExecutionPolicy Bypass -File tools\publish-mod.ps1 -Mod lmu -NgxSdk <your DLSS SDK folder> -FfxSdk <your FSR SDK folder> -DryRun
 ```
 
-`-Local` is the default. It builds the whole nightly package on your PC (every test, Defender, every DLL signed), then
-publishes only this mod's zip. Same checks, same typed `yes`.
+`-Local` is the default. It builds the whole nightly package on your PC (every test, Defender), signs only this mod's
+DLL (`package.ps1 -SignOnly <id>`), deletes the package's other zips, and publishes only this mod's zip. Same checks,
+same typed `yes`.
 
 ## 9. Releasing a nightly
 
@@ -272,13 +273,13 @@ A mod whose `minSimQvfr` is the new release shows "Update Sim-QVFR first" until 
 
 1. Refuses a dirty tree, a commit GitHub doesn't have, and a version whose tag `v<release>-nightly` exists.
 2. Builds the stable configuration of the same commit and runs its tests (output thrown away).
-3. Builds the nightly package from a clean checkout: every test, Defender's scan, the launcher, the layer and every
-   mod DLL signed, the installer (`sim-qvfr-setup-<release>.exe`, signed with its uninstaller), the SDK zip, and one
-   zip per mod.
-4. Checks every signature against the pinned thumbprint.
-5. Writes notes from the commits since the last nightly tag. Every mod whose sources (or `src/mod_api/`,
-   `src/engine/`) changed gets a `mod-<id>-v<version>` release at its own `mod.json` version. A mod whose version is
-   released already is left out and named: raise it and release it with `publish-mod.ps1`.
+3. Decides what it releases, before building: the core, and every mod whose sources (or `src/mod_api/`,
+   `src/engine/`) changed since the last tag, at its own `mod.json` version. A mod whose version is released already
+   is left out and named: raise it and release it with `publish-mod.ps1`.
+4. Builds the package from a clean checkout: every mod is built and tested, but **only what is released is signed**
+   (`package.ps1 -SignOnly core,<ids>`): the launcher, the layer, the installer and the released mods' DLLs. The other
+   mods' zips are deleted from the output folder (unsigned, never published).
+5. Checks those signatures against the pinned thumbprint, and writes notes from the commits since the last tag.
 6. Prints the tags, assets, sizes and SHA-256s, and asks you to **type `yes`**.
 7. Then: pushes the tags, creates the pre-releases, and updates the mods index.
 

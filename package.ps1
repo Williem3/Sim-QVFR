@@ -40,6 +40,9 @@ param([string]$Version = '',
       [string]$NvofSdk = '',  # test builds: NVIDIA's Optical Flow SDK headers (its NvOFInterface folder); the driver's DLL at run time
       [string[]]$SkipTest = @(),  # test builds only: ctest names left out of the run (VERSION.txt says so)
       [switch]$Sign,
+      # With -Sign: only these are signed, comma-separated: 'core' (the launcher, the layer and the setup) and mod ids
+      # ('acc,scs'). Empty: everything. The release scripts sign only what they publish; the rest stays unsigned.
+      [string]$SignOnly = '',
       [switch]$Nightly,
       [switch]$IncludeMods,  # local test packages only: mods\ inside the package too
       [switch]$TestBuild,    # local test packages only: SIM_QVFR_TEST_BUILD (the game picker's local stand-in)
@@ -49,6 +52,12 @@ param([string]$Version = '',
       [string]$TimestampUrl = 'http://time.certum.pl')
 $ErrorActionPreference = 'Stop'
 if ($TestBuild -and $Sign) { throw '-TestBuild is never signed: a test package is for trying things on this PC' }
+if ($SignOnly -and -not $Sign) { throw '-SignOnly goes with -Sign' }
+$signList = @($SignOnly -split '[,\s]+' | Where-Object { $_ })
+$knownSign = @('core', 'scs', 'xplane', 'ace', 'lmu', 'rf2', 'acc')
+foreach ($name in $signList) { if ($knownSign -notcontains $name) { throw "-SignOnly: no '$name' (one of $($knownSign -join ', '))" } }
+# Whether -Sign signs this part: 'core' or a mod id.
+function Signs([string]$part) { $Sign -and (-not $signList.Count -or $signList -contains $part) }
 if ($Installer -and $IncludeMods) { throw '-Installer installs the core only: not with -IncludeMods' }
 # Inno Setup 6's compiler, checked before anything is built.
 $iscc = ''
@@ -367,8 +376,10 @@ try {
         # Signed before SHA256.txt is written, so its hashes are of the signed files. Ours only: nvngx_dlss.dll keeps
         # NVIDIA's signature.
         # The first-party mod DLLs too: the guard above made sure mods\ holds nothing else.
-        $ours = @('sim-qvfr-launcher.exe', 'layer\sim-qvfr.dll')
-        $ours += $firstPartyMods | Where-Object { $_ -like '*.dll' }
+        # -SignOnly: only the parts being released (the release scripts); the rest stays unsigned and isn't published.
+        $ours = @()
+        if (Signs 'core') { $ours += @('sim-qvfr-launcher.exe', 'layer\sim-qvfr.dll') }
+        $ours += $firstPartyMods | Where-Object { $_ -like '*.dll' -and (Signs (($_ -split '\\')[1])) }
         $binaries = $ours | ForEach-Object { Join-Path $stage $_ }
         foreach ($binary in $binaries) {
             Invoke-Native "signing $binary" {
@@ -377,6 +388,7 @@ try {
             Invoke-Native "verifying $binary" { & $signtool verify /pa $binary } | Out-Null
             Write-Host "  signed $(Split-Path -Leaf $binary)"
         }
+        if ($signList.Count) { Write-Host "  signed only: $($signList -join ', ') (-SignOnly; the rest is unsigned)" }
     }
     $dlssLine = if ($NgxSdk) { "DLSS: built with NVIDIA's DLSS SDK $dlssSdk, its nvngx_dlss.dll $dlssVersion included" } else { 'DLSS: not built in' }
     $versionText = "Sim-QVFR $Version`r`ncommit $hash`r`n$dlssLine"
@@ -412,14 +424,14 @@ try {
         $setupVersion = $Version -replace '-nightly$', ''  # sim-qvfr-setup-2.0.0.exe for 2.0.0-nightly
         $isccArgs = @('/Q', "/DAppVersion=$Version", "/DSetupVersion=$setupVersion", "/DStageDir=$stage",
                       "/DOutputDir=$(Split-Path -Parent $archive)")
-        if ($Sign) {
+        if (Signs 'core') {
             $isccArgs += @('/DSignSetup=1',
                            "/Ssqvfrsign=`$q$signtool`$q sign /sha1 $CertificateThumbprint /fd sha256 /tr $TimestampUrl /td sha256 /d `$qSim-QVFR`$q `$f")
         }
         Invoke-Native 'ISCC' { & $iscc @isccArgs (Join-Path $work 'packaging\installer\sim-qvfr.iss') } | Out-Null
         $setup = Join-Path (Split-Path -Parent $archive) "sim-qvfr-setup-$setupVersion.exe"
         if (-not (Test-Path -LiteralPath $setup)) { throw "ISCC made no $setup" }
-        if ($Sign) {
+        if (Signs 'core') {
             $s = Get-AuthenticodeSignature -LiteralPath $setup
             if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Thumbprint -ne $CertificateThumbprint) { throw "$setup isn't signed ($($s.Status))" }
         }

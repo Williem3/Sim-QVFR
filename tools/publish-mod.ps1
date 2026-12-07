@@ -156,7 +156,7 @@ if (-not $FromCI) {
     $package = Join-Path $repo 'package.ps1'
     $packageArgs = @('-Commit', $commit, '-NgxSdk', $NgxSdk, '-Nightly', '-OutputDirectory', $OutputDirectory)
     if ($FfxSdk) { $packageArgs += @('-FfxSdk', $FfxSdk) }
-    if (-not $NoSign) { $packageArgs += '-Sign' }
+    if (-not $NoSign) { $packageArgs += @('-Sign', '-SignOnly', $Mod) }  # only this mod: nothing else is published
     if (Test-Path -LiteralPath $OutputDirectory) { Remove-Item -LiteralPath $OutputDirectory -Recurse -Force }
     Write-Host "== The nightly package of $short (for the $Mod mod $version)"
     & powershell -ExecutionPolicy Bypass -File $package @packageArgs
@@ -166,6 +166,9 @@ if (-not $FromCI) {
     $coreVersion = ((Get-Content -LiteralPath (Join-Path $stage.FullName 'VERSION.txt') -TotalCount 1) -replace '^Sim-QVFR\s+', '').Trim()
     $zip = Join-Path $OutputDirectory "sqvfr-mod-$Mod-$version.zip"
     if (-not (Test-Path -LiteralPath $zip)) { throw "No ${zip}: the package didn't make this mod's zip" }
+    # The package's other zips (the core's, the other mods'): built for the tests, unsigned, never published. Deleted, so
+    # no local zip stands beside a published one of the same version with other contents.
+    Get-ChildItem -LiteralPath $OutputDirectory -Filter '*.zip' | Where-Object { $_.FullName -ne $zip } | Remove-Item
     $modDir = Join-Path $OutputDirectory "mod\$Mod"  # the mod's zip unpacked (the package is core only)
     Expand-Archive -LiteralPath $zip -DestinationPath $modDir
     Remove-Item -LiteralPath (Join-Path $modDir 'SHA256.txt') -ErrorAction SilentlyContinue
