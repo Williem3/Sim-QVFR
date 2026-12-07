@@ -92,7 +92,7 @@ $localTag = @(Invoke-Git tag --list $tag | ForEach-Object { $_.ToString().Trim()
 $remoteTag = @(Invoke-Git ls-remote --tags origin "refs/tags/$tag" | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ })
 if ($localTag -or $remoteTag) {
     throw ("$tag is released already$(if ($remoteTag) { ' (on GitHub)' } else { ' (a local tag)' }): raise SIM_QVFR_RELEASE in " +
-           "CMakeLists.txt (2.0.0 -> 2.0.1), commit and push, then publish again")
+           "CMakeLists.txt (now $($Matches[1])), commit and push, then publish again")
 }
 
 # The last signed nightly (tags v<release>-nightly, and the older dated v<release>-nightly.<date>[.<n>]). For a stable
