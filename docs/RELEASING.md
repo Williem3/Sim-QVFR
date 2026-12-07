@@ -288,7 +288,10 @@ Options: `-DryRun`, `-SignDryRun`, `-NotesFile <file.md>`, `-OutputDirectory <fo
 ### Checking the installer
 
 `tools\installer-check.ps1 -Setup <sim-qvfr-setup-<release>.exe> -Stage <the package folder>` installs, uses, updates
-and uninstalls it in a scratch folder (18 checks).
+and uninstalls it in a scratch folder (18 checks). Add `-PreviousSetup <the last release's setup .exe>` to also install
+the last release and run the new setup over it, as a user updating by installer does (7 more checks: same folder, the
+new program files, settings/profiles/games/logs/mods kept, Apps shows the new version; files the last release had and
+this one doesn't are listed, since the installer leaves them).
 
 > [!CAUTION]
 > Run it only on a PC or Windows account **without Sim-QVFR installed**. Windows keeps one Apps entry per installer
